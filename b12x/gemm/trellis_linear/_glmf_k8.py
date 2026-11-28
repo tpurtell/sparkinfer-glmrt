@@ -1,6 +1,6 @@
-"""Specialized K8 MCG BF16 decode kernels for GLM 5.3 Flash (exact rows 1..64).
+"""Specialized K8 MCG/MUL1 BF16 decode kernels for GLM 5.3 Flash (exact rows 1..64).
 
-Only the ten GLM 5.3 Flash standalone K8 MCG BF16 projections reach this module.
+Only the ten GLM 5.3 Flash standalone K8 MCG/MUL1 BF16 projections reach this module.
 All other trellis shapes, bitrates, codebooks, dtypes, and grouped paths stay on
 the unchanged stock paths in ``_native.py``.
 
@@ -46,7 +46,7 @@ _GLMF_K8_SHAPES = frozenset({
 def is_glmf_k8_mcg(g) -> bool:
     return (
         g["bits"] == 8
-        and g["codebook"] == "mcg"
+        and g["codebook"] in ("mcg", "mul1")
         and g.get("input_dtype") == "bf16"
         and g.get("groups", 1) == 1
         and g.get("rotation_count") == 1
@@ -87,12 +87,13 @@ def _route_for_shape(k: int, n: int, splits: int):
 
 
 class GlmfK8Decode:
-    """Cliff-free K8 MCG BF16 decode kernels for rows 1..64 on GLM 5.3 Flash shapes."""
+    """Cliff-free K8 MCG/MUL1 BF16 decode kernels for rows 1..64 on GLM 5.3 Flash shapes."""
 
     def __init__(self, g):
         self.k = g["input_features"]
         self.n = g["output_features"]
         self.splits = g["splits"]
+        self.mul1 = g["codebook"] == "mul1"
         self.input_units = g["sharded_side"] == 2
         self.routes, self.stock_narrow = _route_for_shape(self.k, self.n, self.splits)
 
@@ -222,7 +223,7 @@ class GlmfK8Decode:
                         for ki in cutlass.range_constexpr(prefetch_k16):
                             k16 = k_base + ki
                             b0, b1, b2, b3 = _decode_k8_words_shfl(
-                                u0_buf[ki], u1_buf[ki], prev_lane, False, False, True
+                                u0_buf[ki], u1_buf[ki], prev_lane, False, self.mul1, True
                             )
                             for mb in cutlass.range_constexpr(active):
                                 a0 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16) * 16))
@@ -356,7 +357,7 @@ class GlmfK8Decode:
                         a0 = ld_global_nc_u32_offset(x0_kb, k16 * 32)
                         a2 = ld_global_nc_u32_offset(x0_kb, k16 * 32 + 16)
                         b0, b1, b2, b3 = _decode_k8_words_shfl(
-                            u0_buf[k16], u1_buf[k16], prev_lane, False, False, True
+                            u0_buf[k16], u1_buf[k16], prev_lane, False, self.mul1, True
                         )
                         d0, d1, _, _ = bf16_mma_m16n8k16_f32(
                             acc[0, 0], acc[0, 1], Float32(0.0), Float32(0.0),
@@ -564,7 +565,7 @@ class GlmfK8Decode:
                                 a3 = ld_global_nc_u32_offset(x_base_kb + Int64(8 * self.k * 2), k_off + 16)
 
                             b0, b1, b2, b3 = _decode_k8_words_shfl(
-                                u0_buf[ki], u1_buf[ki], prev_lane, False, False, True
+                                u0_buf[ki], u1_buf[ki], prev_lane, False, self.mul1, True
                             )
 
                             for mb in cutlass.range_constexpr(active):

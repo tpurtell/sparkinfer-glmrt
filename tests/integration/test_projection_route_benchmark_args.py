@@ -406,7 +406,10 @@ def _native_route_policy():
             nodes.append(node)
         elif isinstance(node, ast.FunctionDef) and node.name in ("decode_rows", "decode_route_thresholds", "_k6_selective_routes"):
             nodes.append(node)
-    namespace = {}
+    namespace = {
+        "__name__": "b12x.gemm.trellis_linear._native",
+        "__package__": "b12x.gemm.trellis_linear",
+    }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), namespace)
     return namespace
 
@@ -416,13 +419,14 @@ def test_measured_decode_rows_are_scoped_to_qualified_format_and_storage_sides()
     build = policy["decode_rows"]
     for (bits, n, k), (edge, sides) in policy["DECODE_ROWS_BY_SHAPE"].items():
         for side in (1, 2):
-            g = dict(bits=bits, output_features=n, input_features=k, sharded_side=side,
-                     codebook="mcg", input_dtype="bf16", groups=1)
-            assert build(g) == (edge if side in sides else 16)
-            for key, value in (("codebook", "mul1"), ("input_dtype", "f16"), ("groups", 4)):
-                # K8 F16 MCG shares the BF16 table (opt-in input dtype, same routes).
-                shared = bits == 8 and key == "input_dtype" and side in sides
-                assert build(dict(g, **{key: value})) == (edge if shared else 16)
+            for codebook in ("mcg", "mul1"):
+                g = dict(bits=bits, output_features=n, input_features=k, sharded_side=side,
+                         codebook=codebook, input_dtype="bf16", groups=1)
+                assert build(g) == (edge if side in sides else 16)
+                for key, value in (("codebook", "e4m3"), ("input_dtype", "f16"), ("groups", 4)):
+                    # K8 F16 MCG/MUL1 share the BF16 table (opt-in input dtype, same routes).
+                    shared = bits == 8 and key == "input_dtype" and side in sides
+                    assert build(dict(g, **{key: value})) == (edge if shared else 16)
     assert build(dict(bits=6, output_features=3072, input_features=7168,
                       sharded_side=1, codebook="mcg", input_dtype="bf16")) == 16
 
@@ -448,10 +452,11 @@ def test_native_route_metadata_describes_each_actual_program(bits, n, k, groups,
 
 @pytest.mark.parametrize("book,k,n,side,expected", [
     ("mcg", 7168, 3072, 1, ("fused_narrow", True)),
-    ("mul1", 7168, 3072, 1, ("", True)),
+    ("mul1", 7168, 3072, 1, ("fused_narrow", True)),
     ("mcg", 3072, 7168, 2, ("folded_three", False)),
+    ("mul1", 3072, 7168, 2, ("folded_three", False)),
     ("mcg", 7168, 3584, 1, ("fused_narrow", False)),
-    ("mul1", 7168, 3584, 1, ("", False)),
+    ("mul1", 7168, 3584, 1, ("fused_narrow", False)),
     ("mcg", 7168, 1536, 1, ("fused_narrow", False)),
     ("mcg", 7168, 640, 1, ("fused_narrow", False)),
     ("mcg", 1536, 18432, 1, ("wide_one", False)),

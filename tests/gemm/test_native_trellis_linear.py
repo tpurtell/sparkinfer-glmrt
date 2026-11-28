@@ -357,7 +357,7 @@ def baseline_native_type():
                      rows: Int32, rotation_id: Int32, cta_limit: Int32,
                      stream: cuda.CUstream):
             tiles = Int32(self.n // 128 * self.splits)
-            self.multiply(inputs, payload, scales, partial, rows, rotation_id).launch(
+            self.multiply(inputs, payload, scales, partial, rows, rotation_id, False).launch(
                 grid=(min(((rows + Int32(15)) // Int32(16)) * tiles, cta_limit), 1, 1),
                 block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
             self.reduce(partial, output, rows).launch(
@@ -555,7 +555,7 @@ def test_prefill_vs_base_bitwise_and_row_invariance(side, bits, codebook, monkey
                      rows: Int32, rotation_id: Int32, cta_limit: Int32,
                      stream: cuda.CUstream):
             tiles = Int32(self.n // 128 * self.splits)
-            self.multiply(inputs, payload, scales, partial, rows, rotation_id).launch(
+            self.multiply(inputs, payload, scales, partial, rows, rotation_id, False).launch(
                 grid=(min(((rows + Int32(15)) // Int32(16)) * tiles, cta_limit), 1, 1),
                 block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
             self.reduce(partial, output, rows).launch(
@@ -674,3 +674,66 @@ def test_inkling_head_output_shards_byte_exact(bits):
             actual = torch.cat((left(rows), right(rows)), dim=1)
             assert torch.isfinite(expected).all(), (bits, cut, rows)
             assert torch.equal(expected.view(torch.int32), actual.view(torch.int32)), (bits, cut, rows)
+
+
+@pytest.mark.parametrize("bits", [6, 8])
+@pytest.mark.parametrize("k,n,side", [
+    (4096, 4096, 1),
+    (6144, 4096, 2),
+    (3072, 6912, 1),
+    (4096, 3072, 2),
+])
+def test_prefill_128_body_mul1_bitwise_equality(bits, k, n, side, monkeypatch):
+    from b12x.gemm.trellis_linear import _native
+    from b12x.integration.cuteafd import exportable_compilation
+    from b12x._lib.runtime_control import kernel_resolution_guard
+
+    orig_init = _native.NativeTrellisLinear.__init__
+
+    def no_128_init(self, g):
+        orig_init(self, g)
+        self.prefill_128_body = False
+
+    cap = 4096
+    with exportable_compilation(), monkeypatch.context() as patch:
+        patch.setattr(_native.NativeTrellisLinear, "__init__", no_128_init)
+        base = Case(k=k, n=n, side=side, bits=bits, rows=cap, codebook="mul1", input_dtype="bf16")
+    with exportable_compilation():
+        cand = Case(k=k, n=n, side=side, bits=bits, rows=cap, codebook="mul1", input_dtype="bf16")
+    base.launch(cap)
+    ref_full = base.output.clone()
+    with kernel_resolution_guard("prefill_128_body mul1 uses precompiled kernels"):
+        for rows in (1, 16, 64, 129, 130, 256, 2048, 2088, 2752, 4056, 4096):
+            cand.partial.fill_(float("nan"))
+            cand.output.fill_(float("nan"))
+            cand.launch(rows)
+            assert torch.equal(cand.output[:rows].view(torch.int32), ref_full[:rows].view(torch.int32)), (bits, k, n, side, rows)
+            assert torch.isnan(cand.output[rows:]).all()
+
+
+@pytest.mark.parametrize("k,n,side", [
+    (4096, 4096, 1),
+    (4096, 4096, 2),
+    (4096, 6144, 1),
+    (6144, 4096, 2),
+    (8192, 4096, 2),
+])
+def test_glmf_k8_decode_mul1_bitwise_equality(k, n, side, monkeypatch):
+    from b12x.gemm.trellis_linear import _glmf_k8
+    from b12x.integration.cuteafd import exportable_compilation
+    from b12x._lib.runtime_control import kernel_resolution_guard
+
+    with exportable_compilation(), monkeypatch.context() as patch:
+        patch.setattr(_glmf_k8, "is_glmf_k8_mcg", lambda g: False)
+        base = Case(k=k, n=n, side=side, bits=8, rows=64, codebook="mul1", input_dtype="bf16")
+    with exportable_compilation():
+        cand = Case(k=k, n=n, side=side, bits=8, rows=64, codebook="mul1", input_dtype="bf16")
+    base.launch(64)
+    ref_64 = base.output.clone()
+    with kernel_resolution_guard("glmf_k8 mul1 decode uses precompiled kernels"):
+        for rows in (1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64):
+            cand.partial.fill_(float("nan"))
+            cand.output.fill_(float("nan"))
+            cand.launch(rows)
+            assert torch.equal(cand.output[:rows].view(torch.int32), ref_64[:rows].view(torch.int32)), (k, n, side, rows)
+            assert torch.isnan(cand.output[rows:]).all()

@@ -1,5 +1,27 @@
 # Changes
 
+- MUL1 dense-core trellis parity with MCG across K6/K8 prefill and decode
+  (tracking tpurtell/cuteafd#2937):
+  - **`b12x/gemm/trellis_linear/_native.py`:** extend `prefill_128_body`,
+    `decode_rows`, `decode_route_thresholds`, `_k6_selective_routes` and
+    `verify_wide1` from `codebook == "mcg"` to `("mcg", "mul1")`; wire K6 MUL1
+    dequant (`packed_dequant_trellis_mul1_to_half2x4`) into the 128-wide prefill
+    helpers (`_prefill_produce_tile_128`, `multiply_prefill_x64`,
+    `multiply_prefill_128x96`); expand `prefill_128_body` to measured wide
+    GLM Flash (`kda_qkv`, `kda_o`, `q_b`), Hy4-flash (`gate`, `q_b`, `o`,
+    `dense_gate_up`, `dense_down`) and Hy4 (`gate_dsa_tp2`, `dense_gate_up_tp2`,
+    `dense_down_tp2`) projections.
+  - **`b12x/gemm/trellis_linear/_glmf_k8.py`:** extend `is_glmf_k8_mcg` and
+    `GlmfK8Decode` to `("mcg", "mul1")`, passing `self.mul1` to every
+    `_decode_k8_words_shfl` call.
+  - **Verification (SM120 RTX PRO 6000):** bit-exact against stock
+    `multiply_prefill` (K6 and K8 MUL1, rows 1..4096) and stock `_decode_k8`
+    (all 10 GLM Flash K8 shapes, rows 1..64); SM120 row curves (`2048..4096`
+    plus real tails) show `mul1_128 / mcg_128 = 0.98-1.01` across every shape
+    and +8-12% prefill speedup at 4096 rows vs stock 64-wide MUL1.
+  - **Expected changed placement groups:** `programs` (coordinator
+    `dense_trellis_k6` K6/K8 MUL1 and expanded `prefill_128_body` stems).
+
 - SM121 persistent K4 routed decode scheduler caching (Hy4-flash Duel 1A
   winner, Navie R2; tracking tpurtell/cuteafd#2540):
   - **`mixed_trellis_k4.py` (SM121 `W4A16MixedTrellisK4Decode` persistent

@@ -137,8 +137,7 @@ def _k6_selective_routes(g):
         return "", False
     shape = (g["input_features"], g["output_features"], g["sharded_side"])
     gate_up = shape == (7168, 3072, 1)
-    if shape in ((7168, 1536, 1), (7168, 640, 1)) or (
-            g["codebook"] == "mcg" and shape in ((7168, 3072, 1), (7168, 3584, 1))):
+    if shape in ((7168, 1536, 1), (7168, 640, 1), (7168, 3072, 1), (7168, 3584, 1)):
         return "fused_narrow", gate_up
     if shape == (3072, 7168, 2):
         return "folded_three", False
@@ -149,7 +148,7 @@ def _k6_selective_routes(g):
 
 def decode_rows(g):
     measured = DECODE_ROWS_BY_SHAPE.get((g["bits"], g["output_features"], g["input_features"]))
-    if (measured is not None and g.get("groups", 1) == 1 and g["codebook"] == "mcg"
+    if (measured is not None and g.get("groups", 1) == 1 and g["codebook"] in ("mcg", "mul1")
             and (g.get("input_dtype", "f16") == "bf16"
                  or (g["bits"] == 8 and g.get("input_dtype", "f16") == "f16"))
             and g["sharded_side"] in measured[1]):
@@ -180,7 +179,7 @@ def decode_route_thresholds(g):
                 narrow = splits in (2, 4, 8)
         edge = decode_rows(g)
         edges = [edge, _K6_WIDE2_ROWS, _K6_WIDE3_ROWS]
-        if (g["codebook"] == "mcg" and g.get("input_dtype") == "bf16" and
+        if (g["codebook"] in ("mcg", "mul1") and g.get("input_dtype") == "bf16" and
                 (k, n, g["sharded_side"]) in _K6_VERIFY_WIDE1):
             narrow = True
         if (g.get("compact_head_shard") or
@@ -1001,7 +1000,7 @@ class NativeTrellisLinear:
         self.compact_head = self.compact_head_shard or (self.k == 4608 and self.n == 201088 and self.bits in (6, 8)
                              and self.input_bf16 and g["codebook"] == "mcg"
                              and g["sharded_side"] == 1 and g.get("groups", 1) == 1)
-        self.verify_wide1 = (self.input_bf16 and g["codebook"] == "mcg" and
+        self.verify_wide1 = (self.input_bf16 and g["codebook"] in ("mcg", "mul1") and
                              (self.k, self.n, g["sharded_side"]) in _K6_VERIFY_WIDE1)
         # High-rate windows need more live registers than the frozen K2--K4 path.
         self.min_blocks_per_mp = 2 if self.bits >= 5 else self.CTAS_PER_SM
@@ -1012,13 +1011,26 @@ class NativeTrellisLinear:
         self.prefill_stages = _K8_PREFILL_STAGES if self.bits == 8 else _PREFILL_STAGES
         # Keep the first body route confined to measured, wide projections.
         self.prefill_128_body = (self.bits in (6, 8) and self.input_bf16
-                                 and g["codebook"] == "mcg"
+                                 and g["codebook"] in ("mcg", "mul1")
                                  and (self.k, self.n, g["sharded_side"]) in {
+                                     # GLM Flash / GLM 5.3 / Hy4 / Kimi measured wide projections
                                      (16384, 4096, 1), (8192, 4096, 2),
                                      (4096, 12288, 1), (4096, 6144, 1),
                                      (12288, 4096, 1), (6144, 4096, 2),
                                      (16384, 6144, 1), (8192, 6144, 2),
                                      (12288, 7168, 1),
+                                     # GLM Flash KDA & MLA q_b (TP1/TP2)
+                                     (4096, 4096, 1), (4096, 4096, 2),
+                                     (4096, 8192, 1), (8192, 4096, 1),
+                                     (1536, 8192, 1), (1536, 16384, 1),
+                                     # Hy4-flash wide attention & dense FFN (TP1/TP2)
+                                     (3072, 4096, 1), (3072, 8192, 1), (3072, 16384, 1),
+                                     (3072, 6912, 1), (3072, 13824, 1),
+                                     (1024, 4096, 1), (1024, 8192, 1), (1024, 16384, 1),
+                                     (4096, 3072, 2), (8192, 3072, 2), (8192, 3072, 1),
+                                     (6912, 3072, 2), (16384, 3072, 1), (13824, 3072, 1),
+                                     # Hy4 wide attention & dense FFN (TP2)
+                                     (6144, 8192, 1), (6144, 9216, 1), (9216, 6144, 2),
                                  })
         self.ws_b_stage_bytes = 4096 if self.e4m3 else 8192
         self.ws_stage_bytes = _WS_A_STAGE_BYTES + self.ws_b_stage_bytes
@@ -4394,7 +4406,10 @@ class NativeTrellisLinear:
                         t = 2 * dk + j
                         if cutlass.const_expr(self.bits == 6):
                             lo, hi = _k6_align_shfl(cur_u0[t], cur_u1[t], prev_lane, shift)
-                            b0, b1, b2, b3 = packed_dequant_trellis_stream_to_half2x4(lo, hi, 6)
+                            if cutlass.const_expr(self.mul1):
+                                b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(lo, hi, 6)
+                            else:
+                                b0, b1, b2, b3 = packed_dequant_trellis_stream_to_half2x4(lo, hi, 6)
                         else:
                             z0 = _k8_shfl_prev(cur_u1[t], prev_lane)
                             b0, b1, b2, b3 = _dequant_k8_words_to_half2x4(
@@ -4831,7 +4846,10 @@ class NativeTrellisLinear:
                     for dk in cutlass.range_constexpr(2):
                         if cutlass.const_expr(self.bits == 6):
                             lo, hi = _k6_align_shfl(cur_u0[dk], cur_u1[dk], prev_lane, shift)
-                            b0, b1, b2, b3 = packed_dequant_trellis_stream_to_half2x4(lo, hi, 6)
+                            if cutlass.const_expr(self.mul1):
+                                b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(lo, hi, 6)
+                            else:
+                                b0, b1, b2, b3 = packed_dequant_trellis_stream_to_half2x4(lo, hi, 6)
                         else:
                             z0 = _k8_shfl_prev(cur_u1[dk], prev_lane)
                             b0, b1, b2, b3 = _dequant_k8_words_to_half2x4(
@@ -5058,7 +5076,10 @@ class NativeTrellisLinear:
                     for t in cutlass.range_constexpr(3):
                         if cutlass.const_expr(self.bits == 6):
                             lo, hi = _k6_align_shfl(cur_u0[t], cur_u1[t], prev_lane, shift)
-                            b0, b1, b2, b3 = packed_dequant_trellis_stream_to_half2x4(lo, hi, 6)
+                            if cutlass.const_expr(self.mul1):
+                                b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(lo, hi, 6)
+                            else:
+                                b0, b1, b2, b3 = packed_dequant_trellis_stream_to_half2x4(lo, hi, 6)
                         else:
                             z0 = _k8_shfl_prev(cur_u1[t], prev_lane)
                             b0, b1, b2, b3 = _dequant_k8_words_to_half2x4(
