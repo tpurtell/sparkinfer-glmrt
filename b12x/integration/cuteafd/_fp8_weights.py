@@ -378,8 +378,14 @@ def gemv_warps(k: int) -> int:
     """K-splitting warps per CTA (SM120, L2-cold weights, us at M=1/5/16):
     hidden-width inputs (K=6144) take 8 (q_a+kv_a 14/16/18 vs 18/18/23 with 4;
     dense gate/up 98/98/100 vs 104/104/106), longer and shorter K take 4
-    (o_proj 68/70/76 vs 76/76/80; dense down 53/57/63 vs 57/59/59)."""
-    return 8 if int(k) == 6144 else 4
+    (o_proj 68/70/76 vs 76/76/80; dense down 53/57/63 vs 57/59/59).
+    Preserve that split whenever it divides the 128-element K blocks; for
+    other block-aligned widths, split over two or one warp instead."""
+    k = int(k)
+    warps = 8 if k == 6144 else 4
+    if k % (128 * warps) == 0:
+        return warps
+    return 2 if k % 256 == 0 else 1
 
 
 # Most decode columns one ``MmaFp8Gemv`` CTA owns: ``8 * groups``. The GEMV is weight-stream

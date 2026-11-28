@@ -112,6 +112,8 @@ _NATIVE_SHAPES = (
     ('muse_head', 202112, 8192),
     ('glm_q_b', 16384, 2048), ('glm_q_b_half', 8192, 2048),
     ('glm_o', 6144, 16384), ('glm_o_half', 6144, 8192),
+    ('hy4f_dense_down', 3072, 13824), ('hy4f_dense_down_half', 3072, 6912),
+    ('hy4f_shared_down_half', 3072, 768),
 )
 _CASES += tuple((f'native_{name}', 'native', 'plain', n, k) for name, n, k in _NATIVE_SHAPES)
 
@@ -622,7 +624,7 @@ def test_native_attention_fp8_projection(case, output):
     seed = 31_027 + n + k
     w8, scale, dequant = _weights(n, k, 'block', seed, dequant=True)
     # Vocabulary heads are called in at most64-row microbatches by the engine.
-    capacity = 64 if case_id == 'native_muse_head' else 2048
+    capacity = 64 if case_id == 'native_muse_head' else (4096 if case_id.startswith('native_hy4f_') else 2048)
     x, row0 = _rows(k, capacity, seed + 3)
     offsets = tuple(i for i in (0, 1, 17, 63, 64, 65, 127, 139, 511, 1023, 2047) if i < capacity)
     for offset in offsets:

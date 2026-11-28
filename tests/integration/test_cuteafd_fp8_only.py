@@ -42,6 +42,15 @@ def _weights(n, k, seed, row_scales=False):
     return w8, s, (w8.float() * grown).bfloat16()
 
 
+def test_fp8_gemv_warp_alignment():
+    from b12x.integration.cuteafd._fp8_weights import gemv_warps
+
+    for k in range(128, 65537, 128):
+        original = 8 if k == 6144 else 4
+        expected = next(w for w in (original, 2, 1) if k % (128 * w) == 0)
+        assert gemv_warps(k) == expected
+
+
 @pytest.mark.parametrize("tile_n", [128, 64, 32])
 @pytest.mark.parametrize("scales", ["block", "row", "row_kmajor"])
 @pytest.mark.parametrize("n,k,rows", [(13568, 4096, 40), (2624, 6144, 300), (1000, 1024, 17)])
