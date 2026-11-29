@@ -16,6 +16,7 @@ import torch
 from b12x._lib.utils import mxfp6_tile_k, mxfp6_num_k_blocks
 from b12x.moe._shared.kernels import mxfp6_moe
 from b12x.moe._shared.kernels.dynamic import MoEDynamicKernelBackend
+from ..conftest import require_module
 
 
 def test_mxfp6_moe_helpers_import():
@@ -59,6 +60,7 @@ def test_fp6_element_types_exist():
 def test_fp6_preparation_declares_producing_calls_for_every_capacity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    require_module("vllm")
     from b12x.integration.vllm.fp6_serving import B12XFP6MoEMethod
     from b12x.moe import fused_moe
 

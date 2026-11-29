@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from ..conftest import require_module
+from ..conftest import require_module, require_mount
 
 SNAPSHOT = Path(os.environ.get(
     "CUTEAFD_QWEN4_SNAPSHOT",
@@ -110,6 +110,7 @@ def text_tokens() -> list[int]:
     parts = []
     for path in sorted((root / "b12x" / "integration" / "cuteafd").glob("*.py"))[:12]:
         parts.append(path.read_text())
+    require_mount(SNAPSHOT)
     tok = Tokenizer.from_file(str(SNAPSHOT / "tokenizer.json"))
     return tok.encode("\n\n".join(parts), add_special_tokens=False).ids
 
