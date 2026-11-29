@@ -715,10 +715,13 @@ def _u8x4_cand_asym_to_bf16x2x2(
 
 
 @cute.jit
-def snapshot_int_pv_meta(base: Int32, tok_view: cute.Tensor, warp: Int32, lane: Int32, *,
+def snapshot_int_pv_meta(base: Int32, index0: Int32, index32: Int32, warp: Int32, lane: Int32, *,
                          stride: cutlass.Constexpr, scales_offset: cutlass.Constexpr,
                          zps_offset: cutlass.Constexpr, i4: cutlass.Constexpr):
     """Per-lane ``bits(scale) | zp`` of candidates ``lane`` and ``lane + 32``.
+
+    ``index0`` / ``index32`` are those candidates' selected slots (negative =
+    masked).
 
     A math warp owns one 64-wide quantization group (output dims
     ``[64 * warp, 64 * warp + 64)``), so each candidate has exactly one
@@ -739,7 +742,7 @@ def snapshot_int_pv_meta(base: Int32, tok_view: cute.Tensor, warp: Int32, lane: 
         else:
             zp = ld_shared_u8_zext(rec + Int32(zps_offset) + warp)
         packed = _f32_to_bits(scale) | zp
-        if Int32(tok_view[cand]) < Int32(0):
+        if (index32 if cutlass.const_expr(half == 1) else index0) < Int32(0):
             packed = Uint32(0)
         meta.append(packed)
     return meta
@@ -748,7 +751,7 @@ def snapshot_int_pv_meta(base: Int32, tok_view: cute.Tensor, warp: Int32, lane: 
 @cute.jit
 def apply_int_pv(acc, meta, pbuf: Int32, ring_base: Int32, warp: Int32, lane: Int32, *,
                  pstride: cutlass.Constexpr, record_stride: cutlass.Constexpr,
-                 i4: cutlass.Constexpr):
+                 i4: cutlass.Constexpr, acc1=None, pbuf1=None):
     """BF16 P.V over K1 asymmetric-int V read straight from the record ring.
 
     Same tile geometry as ``apply_glm_pv``: heads are the MMA M dimension, the
@@ -756,6 +759,8 @@ def apply_int_pv(acc, meta, pbuf: Int32, ring_base: Int32, warp: Int32, lane: In
     each lane's four candidate codes of one output column. INT4 bytes hold two
     adjacent dims, so one transposed load covers four n8 tiles and the lane
     owning column ``g`` takes byte ``g >> 1`` of the tile pair from its peer.
+    ``acc1`` / ``pbuf1`` (MG prefill): a second head group reuses every decoded
+    V fragment. Returns ``acc`` (and ``acc1`` when given).
     """
     pbase = pbuf + ((lane & Int32(15)) * Int32(pstride) + (lane >> Int32(4)) * Int32(8)) * Int32(2)
     l = lane & Int32(15)
@@ -770,6 +775,8 @@ def apply_int_pv(acc, meta, pbuf: Int32, ring_base: Int32, warp: Int32, lane: In
         peer_hi = peer_lo + Int32(16)
     for ks in cutlass.range_constexpr(4):
         a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(pbase + Int32(ks * 32))
+        if cutlass.const_expr(acc1 is not None):
+            c0, c1, c2, c3 = ldmatrix_m8n8x4_b16(pbase + (pbuf1 - pbuf) + Int32(ks * 32))
         src = tid * Int32(2) + Int32((ks % 2) * 16)
         s0, fz0 = _int_scale_zp_unpack(cute.arch.shuffle_sync(meta[ks // 2], src))
         s1, fz1 = _int_scale_zp_unpack(cute.arch.shuffle_sync(meta[ks // 2], src + Int32(1)))
@@ -792,6 +799,11 @@ def apply_int_pv(acc, meta, pbuf: Int32, ring_base: Int32, warp: Int32, lane: In
             b0, b1 = _u8x4_cand_asym_to_bf16x2x2(code, s0, s1, s8, s9, fz0, fz1, fz8, fz9)
             acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3] = mma_m16n8k16_f32_bf16(
                 acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3], a0, a1, a2, a3, b0, b1)
+            if cutlass.const_expr(acc1 is not None):
+                acc1[nt][0], acc1[nt][1], acc1[nt][2], acc1[nt][3] = mma_m16n8k16_f32_bf16(
+                    acc1[nt][0], acc1[nt][1], acc1[nt][2], acc1[nt][3], c0, c1, c2, c3, b0, b1)
+    if cutlass.const_expr(acc1 is not None):
+        return acc, acc1
     return acc
 
 

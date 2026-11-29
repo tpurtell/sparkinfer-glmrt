@@ -108,13 +108,25 @@ class SmemLayoutMG:
 
 def max_mg_head_groups(traits: UnifiedMLATraits) -> int:
     """Head groups one CTA can stage: BF16 Q for two groups plus the 528-byte
-    double-buffered KV rows exceeds the SM120 carveout."""
+    double-buffered KV rows exceeds the SM120 carveout. K1 int records stage
+    two groups beside as many whole-record buffers as then fit (two for i4,
+    one for i8): the groups share the gather and every decoded K/V fragment."""
+    if int(traits.scale_format) in (
+        int(ScaleFormat.INT8_ASYM_G64), int(ScaleFormat.INT4_ASYM_G64)
+    ):
+        return _MG_N_HG
     return 1 if traits.pv_bf16 else _MG_N_HG
 
 
 def make_smem_layout_mg(
-    traits: UnifiedMLATraits, mg_n_hg: int = _MG_N_HG
+    traits: UnifiedMLATraits, mg_n_hg: int = _MG_N_HG, *, _packed_bufs: int | None = None
 ) -> SmemLayoutMG:
+    if traits.packed_record_smem and _packed_bufs is None:
+        # Two whole-record buffers when the layout fits the SM120 carveout.
+        double = make_smem_layout_mg(traits, mg_n_hg, _packed_bufs=2)
+        if double.total_bytes <= 101376:
+            return double
+        return make_smem_layout_mg(traits, mg_n_hg, _packed_bufs=1)
     # DSV4 (has_extra_cache) staged the 448B NoPE only (rope from global, UE8M0
     # footer in kv_sc). GLM (ARBITRARY_FP32, no extra cache) stages the 528B
     # NoPE+inline-fp32-scales row (scales inline, NO footer) PLUS a kv_rope buffer
@@ -162,7 +174,7 @@ def make_smem_layout_mg(
             kv_smem_stride = 2 * d_nope
         else:
             kv_smem_stride = traits.kv_smem_stride
-        bufs = 2 if (mg_n_hg == 1 and 2 * bi * kv_smem_stride + 21504 <= 101376) else 1
+        bufs = int(_packed_bufs)
     else:
         kv_smem_stride = traits.kv_smem_stride
         bufs = _KV_BUF_COUNT

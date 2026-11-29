@@ -2420,7 +2420,9 @@ class UnifiedDecodeKernel:
                             # The other record buffer is already being filled:
                             # read V per MMA and release this one per warp.
                             v_meta = snapshot_int_pv_meta(
-                                kv_fp8_b, tok_buf_view, warp_id, lane, stride=staged_kv_stride,
+                                kv_fp8_b, Int32(tok_buf_view[lane]),
+                                Int32(tok_buf_view[lane + Int32(32)]), warp_id, lane,
+                                stride=staged_kv_stride,
                                 scales_offset=t.latent_scales_offset,
                                 zps_offset=t.latent_zps_offset,
                                 i4=t.scale_format == ScaleFormat.INT4_ASYM_G64)

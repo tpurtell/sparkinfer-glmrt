@@ -76,6 +76,8 @@ from .decode_math import (
     s1_qk_nope_kv_int_or_bf16_mg2,
     s6_xv_nope,
     s6_xv_nope_nvfp4_bf16,
+    apply_int_pv,
+    snapshot_int_pv_meta,
     st_shared_f32,
     s7_epilogue,
 )
@@ -2169,7 +2171,9 @@ class UnifiedPrefillMGKernel:
                 f"compute_mode={traits.compute_mode!r}, pv_bf16={traits.pv_bf16!r}, "
                 f"scale_format={traits.scale_format!r}"
             )
-        if traits.pv_bf16 and int(layout.mg_n_hg) != 1:
+        if traits.pv_bf16 and int(layout.mg_n_hg) != 1 and int(traits.scale_format) not in (
+            int(ScaleFormat.INT8_ASYM_G64), int(ScaleFormat.INT4_ASYM_G64)
+        ):
             raise ValueError(
                 "BF16 Q for two head groups plus the 528-byte double-buffered KV "
                 "stage exceeds the SM120 shared-memory carveout; use mg_n_hg=1"
@@ -2474,6 +2478,9 @@ class UnifiedPrefillMGKernel:
         # dequantized in registers for the BF16 P.V MMA.
         glm_bf16 = cutlass.const_expr(t.pv_bf16 and t.scale_format == ScaleFormat.ARBITRARY_FP32)
         kv_int_or_bf16 = cutlass.const_expr(is_kv_int_or_bf16(t.scale_format))
+        int_ring = cutlass.const_expr(
+            t.scale_format in (ScaleFormat.INT8_ASYM_G64, ScaleFormat.INT4_ASYM_G64)
+        )
         dsv41_fp8_pv = cutlass.const_expr(
             t.model_type == ModelType.DSV41 and t.fp8_internal
         )
@@ -3604,6 +3611,46 @@ class UnifiedPrefillMGKernel:
                             sm_p_stride=L.sm_p_full_stride,
                             latent_scale_per_token=t.latent_scale_per_token,
                         )
+                elif cutlass.const_expr(int_ring):
+                    # K1 asymmetric-int V: read from the staged records as each
+                    # MMA needs it, both head groups sharing every decoded
+                    # fragment. A masked candidate takes a zero scale in
+                    # registers, so nothing writes the staged rows.
+                    tile_length = split_cand_end - split_cand_start
+                    index0 = Int32(-1)
+                    if lane < tile_length:
+                        index0 = _ld_global_index_i32(index_base_ptr, lane)
+                    index32 = Int32(-1)
+                    if lane + Int32(32) < tile_length:
+                        index32 = _ld_global_index_i32(index_base_ptr, lane + Int32(32))
+                    v_meta = snapshot_int_pv_meta(
+                        kv_fp8_b, index0, index32, warp_id, lane, stride=L.kv_smem_stride,
+                        scales_offset=t.latent_scales_offset, zps_offset=t.latent_zps_offset,
+                        i4=t.scale_format == ScaleFormat.INT4_ASYM_G64)
+                    s5_fill_sm_p_full_mg2_nvfp4(
+                        w_pre0,
+                        w_pre1,
+                        w_fp8_addr,
+                        warp_id,
+                        lane,
+                        bi=t.bi,
+                        hpb=t.hpb,
+                        sm_p_stride=L.sm_p_full_stride,
+                        num_threads=self.math_threads,
+                        barrier_id=3,
+                        n_hg=n_hg,
+                    )
+                    if cutlass.const_expr(n_hg == 2):
+                        acc0, acc1 = apply_int_pv(
+                            acc0, v_meta, w_fp8_addr, kv_fp8_b, warp_id, lane,
+                            pstride=L.sm_p_full_stride, record_stride=L.kv_smem_stride,
+                            i4=t.scale_format == ScaleFormat.INT4_ASYM_G64, acc1=acc1,
+                            pbuf1=w_fp8_addr + Int32(L.sm_p_full_stride * t.hpb * 2))
+                    else:
+                        acc0 = apply_int_pv(
+                            acc0, v_meta, w_fp8_addr, kv_fp8_b, warp_id, lane,
+                            pstride=L.sm_p_full_stride, record_stride=L.kv_smem_stride,
+                            i4=t.scale_format == ScaleFormat.INT4_ASYM_G64)
                 elif cutlass.const_expr(kv_int_or_bf16):
                     tile_length = split_cand_end - split_cand_start
                     for part in cutlass.range_constexpr(
@@ -4072,6 +4119,7 @@ class UnifiedPrefillMGKernel:
                     self.output_stride_dim == 1 and self.output_stride_head == t.d_v
                 ),
                 natural_lse=self.natural_lse,
+                contiguous_glm_warp=int_ring,
             )
 
             # Group-1 epilogue: const_expr-elided for n_hg==1 (single-group MG ->
@@ -4137,6 +4185,7 @@ class UnifiedPrefillMGKernel:
                         self.output_stride_dim == 1 and self.output_stride_head == t.d_v
                     ),
                     natural_lse=self.natural_lse,
+                    contiguous_glm_warp=int_ring,
                 )
 
 
