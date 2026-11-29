@@ -417,9 +417,10 @@ def compile_glm_sparse_mla_aot(g: GLMGeometry = GLM53, *, route: str = "prefill"
     else:
         raise ValueError("route must be 'prefill' or 'decode'")
     n, k = g.heads, _topk(g)
+    kv_page_bytes = getattr(launch, "kv_page_bytes", g.kv_page_bytes)
     operands = (
         Operand("q", torch.bfloat16, f"[rows,{n},{_qk(g)}]"),
-        Operand("kv_cache", torch.uint8, f"[pages,{launch.kv_page_bytes}]"),
+        Operand("kv_cache", torch.uint8, f"[pages,{kv_page_bytes}]"),
         Operand("indices", torch.int32, f"[rows,{k}]", align=4),
         Operand("lengths", torch.int32, "[rows]", align=4),
         Operand("out", torch.bfloat16, f"[rows,{n},{_DV}]", "out"),
@@ -441,7 +442,7 @@ def compile_glm_sparse_mla_aot(g: GLMGeometry = GLM53, *, route: str = "prefill"
                   **({"zero_masked_v": True} if zero_masked_v else {}),
                   **({"attention_precision": "bf16"} if precision == "bf16" else {}),
                   **({"kv_cache": launch.kv_tag, "record_bytes": launch.kv_layout.record_bytes}
-                     if launch.kv_layout.content_fmt != "fp8" else {})},
+                     if kv_cache != "fp8" else {})},
         scratch={"scratch": lambda rows: sparse_mla_scratch_bytes(g, route=route, rows=rows, buckets=buckets,
                                                                fp32_partials=fp32_partials)},
         doc=__doc__,

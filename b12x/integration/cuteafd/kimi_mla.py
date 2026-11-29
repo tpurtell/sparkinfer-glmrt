@@ -46,6 +46,15 @@ def _kv_cache_layout(kv_cache: str):
     return parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=64)
 
 
+def _validate_kimi_kv_cache(kv_cache: str, *, label: str) -> None:
+    try:
+        _kv_cache_layout(kv_cache)
+    except ValueError as exc:
+        raise ValueError(
+            f"{label} cache must be 'bf16', 'fp8', 'i8[:bf16|i8]', or 'i4[:bf16|i8]'; {exc}"
+        ) from exc
+
+
 def _kv_cache_operand(g, direction: str = "in"):
     if g.kv_cache == "bf16":
         return Operand("kv_cache", torch.bfloat16, "[pages,64,576]", direction)
@@ -67,7 +76,7 @@ class KimiMlaGeometry:
     kv_cache: str = "bf16"
 
     def __post_init__(self):
-        _kv_cache_layout(self.kv_cache)
+        _validate_kimi_kv_cache(self.kv_cache, label="Kimi MLA")
         if self.heads not in (48, 96):
             raise ValueError("Kimi MLA requires 48 or 96 heads")
         if (self.hidden, self.q_lora_rank, self.kv_lora_rank, self.qk_nope_dim,
@@ -104,7 +113,7 @@ class MlaDraftGeometry(KimiMlaGeometry):
     window_size: int | None = None
 
     def __post_init__(self):
-        _kv_cache_layout(self.kv_cache)
+        _validate_kimi_kv_cache(self.kv_cache, label="MLA draft")
         if (self.hidden, self.heads, self.q_lora_rank, self.kv_lora_rank,
             self.qk_nope_dim, self.qk_rope_dim, self.v_head_dim,
             self.page_rows, self.norm_eps) != (
@@ -130,7 +139,7 @@ class CausalMlaDraftGeometry(MlaDraftGeometry):
         return True
 
     def __post_init__(self):
-        _kv_cache_layout(self.kv_cache)
+        _validate_kimi_kv_cache(self.kv_cache, label="MLA draft")
         if (self.hidden, self.heads, self.q_lora_rank, self.kv_lora_rank,
             self.qk_nope_dim, self.qk_rope_dim, self.v_head_dim,
             self.page_rows, self.norm_eps, self.window_size) != (
@@ -731,6 +740,19 @@ def compile_kimi_dense_mla_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=
             scratch={"scratch": lambda rows: 0},
             geometry={**vars(g), **layout, "mode": mode, "max_context": max_context,
                       "native_fp8_prefill": DEFAULT_FP8_PREFILL_TILE})
+    kv_lay = _kv_cache_layout(g.kv_cache)
+    native_int_extend = (kv_lay.content_fmt in ("i8", "i4") and mode == "extend"
+                         and not isinstance(g, MlaDraftGeometry))
+    if native_int_extend:
+        from .kimi_mla_prefill_int import _IntPrefillAsDenseMla
+        layout = {**layout, "num_splits": 1, "chunks_per_split": layout["num_splits"] * layout["chunks_per_split"],
+                  "partial_output_bytes": 0, "partial_lse_bytes": 0, "scratch_bytes": 0}
+        return compile_program(_IntPrefillAsDenseMla(g), name="kimi_dense_mla",
+            operands=operands, scalars=(Scalar("rows"), Scalar("batch"), Scalar("page_table_width", "int64"), Scalar("active_splits")),
+            key=(g, max_rows, max_context, mode, "native_int_prefill", g.kv_cache),
+            scratch={"scratch": lambda rows: 0},
+            geometry={**vars(g), **layout, "mode": mode, "max_context": max_context,
+                      "native_int_prefill": g.kv_cache})
     return compile_program(_Attention(g, max_rows, max_context, mode), name="kimi_dense_mla",
         operands=operands, scalars=(Scalar("rows"), Scalar("batch"), Scalar("page_table_width", "int64"), Scalar("active_splits")),
         # The tile is part of the compiled kernel, so it has to be part of the

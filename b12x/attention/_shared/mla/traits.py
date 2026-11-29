@@ -166,6 +166,15 @@ def make_unified_traits(
         )
         rope_fmt = None if d_rope == 0 else ("i8" if i8_rope else "bf16")
         lay = mla_record_layout(content_fmt, rope_fmt, latent_dim=512, rope_dim=d_rope)
+        # 672 B i8:bf16 uses 2*64*672 = 86,016 B for double-buffered KV staging;
+        # dropping the first 256 Q-NoPE bf16 dims from SMEM (loaded via L1 .nc
+        # reads during blk<4) keeps CUTE_SH at 100,352 B (+1024 PTX = 101,376 B)
+        # so kv_bufs=2 fits within the SM120 opt-in SMEM limit.
+        skip_q_prefix = (
+            model_type == ModelType.GLM_NSA
+            and scale_format == ScaleFormat.INT8_ASYM_G64
+            and lay.rope_fmt == "bf16"
+        )
         return UnifiedMLATraits(
             model_type=model_type,
             compute_mode=ComputeMode.BF16,
@@ -179,7 +188,7 @@ def make_unified_traits(
             nt_per_warp_xv=1,
             kv_gmem_stride=lay.record_bytes,
             kv_smem_stride=lay.record_bytes,
-            q_nope_stride=520,
+            q_nope_stride=264 if skip_q_prefix else 520,
             bi=64,
             hpb=16,
             block_threads=288,

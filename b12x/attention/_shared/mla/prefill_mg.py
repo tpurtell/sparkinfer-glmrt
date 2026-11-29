@@ -46,6 +46,7 @@ from b12x._lib.intrinsics import (
     ld_global_v4_f32,
     ld_shared_f32_offset,
     ld_shared_u16_offset,
+    ld_shared_u32,
     ld_shared_u8_offset,
     ld_shared_v4_u32,
     ldmatrix_m8n8x4_b16,
@@ -75,11 +76,16 @@ from .decode_math import (
     s1_qk_nope_bf16_mg2,
     s1_qk_nope_kv_int_or_bf16_mg2,
     s6_xv_nope,
+    s6_xv_nope_kv_int_mg2,
     s6_xv_nope_nvfp4_bf16,
     st_shared_f32,
     s7_epilogue,
 )
-from b12x.attention._shared.kv_int_quant import u8x2_rope_to_bf16x2
+from b12x.attention._shared.kv_int_quant import (
+    ld_shared_u16_zext,
+    ld_shared_v2_f32,
+    u8x2_rope_to_bf16x2,
+)
 from .io_mg import _GLM_NOPE_SCALE_BYTES, io_issue_gather_dsv4_nope, io_issue_gather_glm_mg
 from .smem_mg import get_prefill_mg_shared_storage_cls, make_smem_layout_mg
 from .traits import (
@@ -652,6 +658,87 @@ def s2_qk_rope_regs_mg_glm(
     return qk0, qk1
 
 
+@cute.jit
+def s2_qk_rope_regs_smem_kv(
+    qk0,
+    qk1,
+    q_rope_regs0,
+    q_rope_regs1,
+    kv_base_addr: Int32,
+    warp_first_cand: Int32,
+    lane: Int32,
+    *,
+    d_rope: cutlass.Constexpr,
+    n_hg: cutlass.Constexpr = 2,
+    valid_hpb: cutlass.Constexpr = 16,
+    kv_smem_stride: cutlass.Constexpr = 0,
+    rope_smem_offset: cutlass.Constexpr = 0,
+    i8_rope: cutlass.Constexpr = False,
+    rope_meta_offset: cutlass.Constexpr = 0,
+):
+    """GLM MG QK-RoPE consuming full TMA-staged KV records directly from SMEM."""
+    gid = lane >> Int32(2)
+    tid = lane & Int32(3)
+    entry = warp_first_cand + gid
+    row_addr = kv_base_addr + entry * Int32(kv_smem_stride)
+    hi0 = cutlass.const_expr(valid_hpb > 8)
+    rope_scale = Float32(1.0)
+    rope_offset = Float32(0.0)
+    if cutlass.const_expr(i8_rope):
+        rope_scale, rope_offset = ld_shared_v2_f32(row_addr + Int32(rope_meta_offset))
+
+    for ks in cutlass.range_constexpr(d_rope // 16):
+        ko = Int32(ks) * Int32(16)
+        if cutlass.const_expr(i8_rope):
+            p0 = ld_shared_u16_zext(row_addr + Int32(rope_smem_offset) + ko + tid * Int32(2))
+            p1 = ld_shared_u16_zext(
+                row_addr + Int32(rope_smem_offset) + ko + tid * Int32(2) + Int32(8)
+            )
+            b0 = u8x2_rope_to_bf16x2(p0, rope_scale, rope_offset)
+            b1 = u8x2_rope_to_bf16x2(p1, rope_scale, rope_offset)
+        else:
+            b0 = ld_shared_u32(
+                row_addr + Int32(rope_smem_offset) + (ko + tid * Int32(2)) * Int32(2)
+            )
+            b1 = ld_shared_u32(
+                row_addr
+                + Int32(rope_smem_offset)
+                + (ko + tid * Int32(2) + Int32(8)) * Int32(2)
+            )
+        base = Int32(ks) * Int32(4)
+        d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
+            qk0[0],
+            qk0[1],
+            qk0[2],
+            qk0[3],
+            q_rope_regs0[base + 0],
+            q_rope_regs0[base + 1],
+            q_rope_regs0[base + 2],
+            q_rope_regs0[base + 3],
+            b0,
+            b1,
+        )
+        qk0[0] = d0
+        qk0[1] = d1
+        if cutlass.const_expr(hi0):
+            qk0[2] = d2
+            qk0[3] = d3
+        if cutlass.const_expr(n_hg == 2):
+            qk1[0], qk1[1], qk1[2], qk1[3] = mma_m16n8k16_f32_bf16(
+                qk1[0],
+                qk1[1],
+                qk1[2],
+                qk1[3],
+                q_rope_regs1[base + 0],
+                q_rope_regs1[base + 1],
+                q_rope_regs1[base + 2],
+                q_rope_regs1[base + 3],
+                b0,
+                b1,
+            )
+    return qk0, qk1
+
+
 # =============================================================================
 # BF16-QK (ComputeMode.BF16) MG specialization
 #
@@ -681,6 +768,7 @@ def s0_load_q_bf16_to_smem_mg(
     barrier_id: cutlass.Constexpr,
     n_hg: cutlass.Constexpr = 2,
     valid_hpb: cutlass.Constexpr = 16,
+    permute_int_q: cutlass.Constexpr = False,
 ):
     """S0 (BF16): cooperative gmem->smem BF16 copy of Q-NoPE + Q-rope for the
     ``n_hg`` head groups. Counterpart to ``s0_quantize_q_to_smem`` -- NO FP8
@@ -711,8 +799,17 @@ def s0_load_q_bf16_to_smem_mg(
             val = Float32(0.0)
             if h < valid_hpb:
                 val = Float32(q_token[head_base + g * Int32(hpb) + h, d])
+        d_smem = d
+        if cutlass.const_expr(permute_int_q):
+            d_smem = (
+                (d & ~Int32(63))
+                | ((d & Int32(8)) << Int32(2))
+                | ((d & Int32(6)) << Int32(2))
+                | ((d & Int32(48)) >> Int32(3))
+                | (d & Int32(1))
+            )
         st_shared_bf16_from_f32(
-            dst + (h * Int32(q_nope_bf16_stride) + d) * Int32(2), val
+            dst + (h * Int32(q_nope_bf16_stride) + d_smem) * Int32(2), val
         )
         i += Int32(num_threads)
 
@@ -978,36 +1075,22 @@ def s5_fill_sm_p_full_mg2_nvfp4(
     sm_p_g1_addr = weight_smem_addr + group_stride
 
     cute.arch.barrier(barrier_id=barrier_id, number_of_threads=num_threads)
-    st_shared_bf16_from_f32(
-        sm_p_g0_addr + (gid * Int32(sm_p_stride) + c0) * Int32(2), w_pre0[0]
+    st_shared_u32(
+        sm_p_g0_addr + (gid * Int32(sm_p_stride) + c0) * Int32(2),
+        pack_f32x2_to_bfloat2(w_pre0[0], w_pre0[1]),
     )
-    st_shared_bf16_from_f32(
-        sm_p_g0_addr + (gid * Int32(sm_p_stride) + c1) * Int32(2), w_pre0[1]
-    )
-    st_shared_bf16_from_f32(
+    st_shared_u32(
         sm_p_g0_addr + ((gid + Int32(8)) * Int32(sm_p_stride) + c0) * Int32(2),
-        w_pre0[2],
-    )
-    st_shared_bf16_from_f32(
-        sm_p_g0_addr + ((gid + Int32(8)) * Int32(sm_p_stride) + c1) * Int32(2),
-        w_pre0[3],
+        pack_f32x2_to_bfloat2(w_pre0[2], w_pre0[3]),
     )
     if cutlass.const_expr(n_hg == 2):
-        st_shared_bf16_from_f32(
+        st_shared_u32(
             sm_p_g1_addr + (gid * Int32(sm_p_stride) + c0) * Int32(2),
-            w_pre1[0],
+            pack_f32x2_to_bfloat2(w_pre1[0], w_pre1[1]),
         )
-        st_shared_bf16_from_f32(
-            sm_p_g1_addr + (gid * Int32(sm_p_stride) + c1) * Int32(2),
-            w_pre1[1],
-        )
-        st_shared_bf16_from_f32(
+        st_shared_u32(
             sm_p_g1_addr + ((gid + Int32(8)) * Int32(sm_p_stride) + c0) * Int32(2),
-            w_pre1[2],
-        )
-        st_shared_bf16_from_f32(
-            sm_p_g1_addr + ((gid + Int32(8)) * Int32(sm_p_stride) + c1) * Int32(2),
-            w_pre1[3],
+            pack_f32x2_to_bfloat2(w_pre1[2], w_pre1[3]),
         )
     cute.arch.barrier(barrier_id=barrier_id, number_of_threads=num_threads)
 
@@ -2169,7 +2252,11 @@ class UnifiedPrefillMGKernel:
                 f"compute_mode={traits.compute_mode!r}, pv_bf16={traits.pv_bf16!r}, "
                 f"scale_format={traits.scale_format!r}"
             )
-        if traits.pv_bf16 and int(layout.mg_n_hg) != 1:
+        is_compressed_kv_int = int(traits.scale_format) in (
+            int(ScaleFormat.INT8_ASYM_G64),
+            int(ScaleFormat.INT4_ASYM_G64),
+        )
+        if traits.pv_bf16 and not is_compressed_kv_int and int(layout.mg_n_hg) != 1:
             raise ValueError(
                 "BF16 Q for two head groups plus the 528-byte double-buffered KV "
                 "stage exceeds the SM120 shared-memory carveout; use mg_n_hg=1"
@@ -2474,6 +2561,10 @@ class UnifiedPrefillMGKernel:
         # dequantized in registers for the BF16 P.V MMA.
         glm_bf16 = cutlass.const_expr(t.pv_bf16 and t.scale_format == ScaleFormat.ARBITRARY_FP32)
         kv_int_or_bf16 = cutlass.const_expr(is_kv_int_or_bf16(t.scale_format))
+        is_kv_int_compressed = cutlass.const_expr(
+            int(t.scale_format) in (int(ScaleFormat.INT8_ASYM_G64), int(ScaleFormat.INT4_ASYM_G64))
+        )
+        is_kv_int_i4 = cutlass.const_expr(int(t.scale_format) == int(ScaleFormat.INT4_ASYM_G64))
         dsv41_fp8_pv = cutlass.const_expr(
             t.model_type == ModelType.DSV41 and t.fp8_internal
         )
@@ -2893,6 +2984,7 @@ class UnifiedPrefillMGKernel:
                     barrier_id=2,
                     n_hg=n_hg,
                     valid_hpb=self.valid_hpb,
+                    permute_int_q=is_kv_int_compressed,
                 )
                 if cutlass.const_expr((is_nvfp4 or glm_bf16 or kv_int_or_bf16) and has_rope):
                     # NVFP4 / GLM BF16 / KV int/BF16 QK-RoPE uses the GLM B-operand packing,
@@ -3209,27 +3301,45 @@ class UnifiedPrefillMGKernel:
                         n_hg=n_hg,
                     )
                     if cutlass.const_expr(has_rope):
-                        qk0, qk1 = s2_qk_rope_regs_mg_glm(
-                            qk0,
-                            qk1,
-                            q_rope_regs0,
-                            q_rope_regs1,
-                            rope_cache_base_ptr,
-                            index_base_ptr,
-                            warp_first_cand,
-                            lane,
-                            rope_pbs,
-                            rope_stride,
-                            d_rope=t.d_rope,
-                            n_hg=n_hg,
-                            valid_hpb=self.valid_hpb,
-                            scale_format=t.scale_format,
-                            fp8_rope=False,
-                            kv_gmem_stride=t.kv_gmem_stride,
-                            rope_gmem_offset=t.rope_gmem_offset,
-                            i8_rope=t.i8_rope,
-                            rope_scale_offset=t.rope_scale_offset,
-                        )
+                        if cutlass.const_expr(is_kv_int_compressed):
+                            qk0, qk1 = s2_qk_rope_regs_smem_kv(
+                                qk0,
+                                qk1,
+                                q_rope_regs0,
+                                q_rope_regs1,
+                                kv_fp8_b,
+                                warp_first_cand,
+                                lane,
+                                d_rope=t.d_rope,
+                                n_hg=n_hg,
+                                valid_hpb=self.valid_hpb,
+                                kv_smem_stride=L.kv_smem_stride,
+                                rope_smem_offset=t.rope_gmem_offset,
+                                i8_rope=t.i8_rope,
+                                rope_meta_offset=t.rope_scale_offset,
+                            )
+                        else:
+                            qk0, qk1 = s2_qk_rope_regs_mg_glm(
+                                qk0,
+                                qk1,
+                                q_rope_regs0,
+                                q_rope_regs1,
+                                rope_cache_base_ptr,
+                                index_base_ptr,
+                                warp_first_cand,
+                                lane,
+                                rope_pbs,
+                                rope_stride,
+                                d_rope=t.d_rope,
+                                n_hg=n_hg,
+                                valid_hpb=self.valid_hpb,
+                                scale_format=t.scale_format,
+                                fp8_rope=False,
+                                kv_gmem_stride=t.kv_gmem_stride,
+                                rope_gmem_offset=t.rope_gmem_offset,
+                                i8_rope=t.i8_rope,
+                                rope_scale_offset=t.rope_scale_offset,
+                            )
                 elif cutlass.const_expr(glm_bf16):
                     qk0, qk1 = s1_qk_nope_bf16_mg2(
                         qk0, qk1, q_nope_bf16_g0, q_nope_bf16_g1,
@@ -3634,24 +3744,42 @@ class UnifiedPrefillMGKernel:
                         barrier_id=3,
                         n_hg=n_hg,
                     )
-                    acc0 = s6_xv_nope_nvfp4_bf16(
-                        acc0,
-                        w_fp8_addr,
-                        kv_fp8_b,
-                        warp_id,
-                        lane,
-                        latent_scale,
-                        n_v_chunks=t.n_v_chunks,
-                        v_chunk=t.quant_tile,
-                        bi=t.bi,
-                        kv_smem_stride=L.kv_smem_stride,
-                        n_warps=8,
-                        nt_per_warp_xv=t.nt_per_warp_xv,
-                        sm_p_stride=L.sm_p_full_stride,
-                        kv_scale_format=t.scale_format,
-                        latent_scales_offset=t.latent_scales_offset,
-                        latent_zps_offset=t.latent_zps_offset,
-                    )
+                    if cutlass.const_expr(is_kv_int_compressed):
+                        acc0, acc1 = s6_xv_nope_kv_int_mg2(
+                            acc0,
+                            acc1,
+                            w_fp8_addr,
+                            w_fp8_addr + Int32(L.sm_p_full_group_bytes),
+                            kv_fp8_b,
+                            warp_id,
+                            lane,
+                            bi=t.bi,
+                            kv_smem_stride=L.kv_smem_stride,
+                            sm_p_stride=L.sm_p_full_stride,
+                            scale_format=t.scale_format,
+                            latent_scales_offset=t.latent_scales_offset,
+                            latent_zps_offset=t.latent_zps_offset,
+                            n_hg=n_hg,
+                        )
+                    else:
+                        acc0 = s6_xv_nope_nvfp4_bf16(
+                            acc0,
+                            w_fp8_addr,
+                            kv_fp8_b,
+                            warp_id,
+                            lane,
+                            latent_scale,
+                            n_v_chunks=t.n_v_chunks,
+                            v_chunk=t.quant_tile,
+                            bi=t.bi,
+                            kv_smem_stride=L.kv_smem_stride,
+                            n_warps=8,
+                            nt_per_warp_xv=t.nt_per_warp_xv,
+                            sm_p_stride=L.sm_p_full_stride,
+                            kv_scale_format=t.scale_format,
+                            latent_scales_offset=t.latent_scales_offset,
+                            latent_zps_offset=t.latent_zps_offset,
+                        )
                 elif cutlass.const_expr(glm_bf16):
                     # BF16 P.V over E4M3 V x inline FP32 group scale. A masked
                     # candidate stages record slot 0 and is weighted by zero;
@@ -4072,6 +4200,8 @@ class UnifiedPrefillMGKernel:
                     self.output_stride_dim == 1 and self.output_stride_head == t.d_v
                 ),
                 natural_lse=self.natural_lse,
+                contiguous_glm_warp=is_kv_int_compressed,
+                interleaved_i4_warp=is_kv_int_i4,
             )
 
             # Group-1 epilogue: const_expr-elided for n_hg==1 (single-group MG ->
@@ -4137,6 +4267,8 @@ class UnifiedPrefillMGKernel:
                         self.output_stride_dim == 1 and self.output_stride_head == t.d_v
                     ),
                     natural_lse=self.natural_lse,
+                    contiguous_glm_warp=is_kv_int_compressed,
+                    interleaved_i4_warp=is_kv_int_i4,
                 )
 
 
@@ -4356,7 +4488,8 @@ def _sparse_mla_prefill_mg_flat_launch(
         # v5: latent_scale_per_token joins the key (per-candidate fp32 scale
         # read from kv_sc smem). In that mode the launch scalar is dead, so the
         # identity fold is forced ON -- no per-scalar variants get compiled.
-        5,
+        # v6: Compressed i8/i4 MG prefill mg_n_hg=2, SMEM RoPE, and ldmatrix PV.
+        6,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

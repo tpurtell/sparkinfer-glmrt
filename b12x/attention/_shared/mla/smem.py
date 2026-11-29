@@ -208,8 +208,13 @@ def make_smem_layout(traits: UnifiedMLATraits) -> SmemLayout:
     if traits.pv_bf16 and traits.scale_format == ScaleFormat.UE8M0_BYTE:
         kv_smem_stride = 2 * (traits.d_nope + (d_rope if traits.packed_bf16_decode else 0))
     q_nope_stride = traits.q_nope_stride
+    q_rope_stride = (
+        d_rope + (8 if traits.has_extra_cache else 0) if d_rope else 8
+    )
     if traits.packed_record_smem:
-        bufs = 2 if (2 * bi * kv_smem_stride + 23552 <= 101376) else 1
+        head_bytes = _align_up(hpb * q_rope_stride * 2 + hpb * q_nope_stride * 2 + 16, 128)
+        tail_bytes = 3840 if traits.model_type == ModelType.GLM_NEXT else 3712
+        bufs = 2 if (head_bytes + 2 * bi * kv_smem_stride + tail_bytes < SM120_SMEM_CARVEOUT_BYTES) else 1
     else:
         bufs = 1 if traits.pv_bf16 and not traits.glm_record_ring else _KV_BUF_COUNT
 
@@ -222,9 +227,6 @@ def make_smem_layout(traits: UnifiedMLATraits) -> SmemLayout:
     # CUTLASS typed shared storage cannot expose a zero-length MemRange. The
     # GLM_NEXT recipe has d_rope==0, so reserve one unused padded row while all
     # RoPE math and IO remain const-expr-elided by d_rope.
-    q_rope_stride = (
-        d_rope + (8 if traits.has_extra_cache else 0) if d_rope else 8
-    )
     q_rope_bytes = hpb * q_rope_stride * 2
     off = q_rope_off + q_rope_bytes  # FlashInfer packs Q regions back-to-back
 
@@ -731,7 +733,7 @@ def _assert_model(
 
 
 def _run_module_asserts() -> None:
-    from .traits import ComputeMode, ModelType, ScaleFormat
+    from .traits import ComputeMode, ModelType, ScaleFormat, make_unified_traits
 
     dsv4 = _assert_model(ModelType.DSV4, ComputeMode.FP8, ScaleFormat.UE8M0_BYTE)
     _assert_model(ModelType.DSV4, ComputeMode.BF16, ScaleFormat.UE8M0_BYTE)
@@ -759,6 +761,16 @@ def _run_module_asserts() -> None:
     assert 80 * 1024 <= glm_next <= SM120_SMEM_CARVEOUT_BYTES, (
         f"GLM_NEXT smem {glm_next}B outside the expected band"
     )
+    for mt in (ModelType.GLM_NSA, ModelType.GLM_NEXT):
+        for sf in (ScaleFormat.INT8_ASYM_G64, ScaleFormat.INT4_ASYM_G64):
+            _assert_model(mt, ComputeMode.BF16, sf)
+            if mt == ModelType.GLM_NSA:
+                tr_i8r = make_unified_traits(mt, ComputeMode.BF16, sf, i8_rope=True)
+                lo_i8r = make_smem_layout(tr_i8r)
+                assert lo_i8r.kv_bufs == 2 and lo_i8r.total_bytes < SM120_SMEM_CARVEOUT_BYTES
+                get_unified_shared_storage_cls(tr_i8r)
+            tr_def = make_unified_traits(mt, ComputeMode.BF16, sf)
+            assert make_smem_layout(tr_def).kv_bufs == 2
 
 
 _run_module_asserts()
