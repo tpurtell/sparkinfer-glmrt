@@ -3233,6 +3233,7 @@ class PagedForwardKernel:
         selection_groups: int = 1,
         inline_scale_offsets: tuple[int, int] | None = None,
         int_layout=None,
+        int_value_layout=None,
     ):
         """Build the selected-position ABI of the paged forward engine.
 
@@ -3258,6 +3259,7 @@ class PagedForwardKernel:
             selection_groups=selection_groups,
             inline_scale_offsets=inline_scale_offsets,
             int_layout=int_layout,
+            int_value_layout=int_value_layout,
         )
 
     def __init__(

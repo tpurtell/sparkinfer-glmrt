@@ -176,6 +176,7 @@ class _SelectedPositionPagedForwardKernel:
         selection_groups: int = 1,
         inline_scale_offsets: tuple[int, int] | None = None,
         int_layout=None,
+        int_value_layout=None,
     ) -> None:
         self.q_heads = int(q_heads)
         self.selection_width = int(selection_width)
@@ -193,14 +194,22 @@ class _SelectedPositionPagedForwardKernel:
         self.heads_per_kv = self.q_heads // self.kv_heads
         self.kv_is_fp8 = bool(kv_is_fp8)
         self.int_layout = int_layout
+        self.int_value_layout = int_value_layout
         self.async_kv = not self.kv_is_fp8 and int_layout is None
         if int_layout is not None:
+            planar = int_value_layout is not None
+            value_layout = int_value_layout if planar else int_layout
             if (self.kv_is_fp8 or inline_scale_offsets is not None
                     or int_layout.kv_heads != kv_heads or int_layout.k_dim != head_dim
-                    or int_layout.v_dim != head_dim
+                    or int_layout.v_dim != (0 if planar else head_dim)
+                    or value_layout.kv_heads != kv_heads
+                    or value_layout.k_dim != head_dim
+                    or (planar and value_layout.v_dim != 0)
                     or tuple(key_strides) != (page_size * int_layout.record_bytes, int_layout.record_bytes, 0)
-                    or key_strides != value_strides):
-                raise ValueError("integer selected KV requires shared byte-record strides")
+                    or tuple(value_strides) != (page_size * value_layout.record_bytes, value_layout.record_bytes, 0)):
+                raise ValueError("integer selected KV requires byte-record strides")
+        elif int_value_layout is not None:
+            raise ValueError("integer value layout requires integer key layout")
         self.inline_scale_offsets = inline_scale_offsets
         if inline_scale_offsets is not None and not self.kv_is_fp8:
             raise ValueError("inline descales require FP8 KV")
@@ -508,7 +517,10 @@ class _SelectedPositionPagedForwardKernel:
                 record = Int64(-1)
                 if offset >= Int64(0):
                     record = _pointer_as_int64(cache, offset)
-                b0, b1, b2, b3 = load_int_head8(record, kv_head, dim, self.int_layout, is_k)
+                if const_expr(not is_k and self.int_value_layout is not None):
+                    b0, b1, b2, b3 = load_int_head8(record, kv_head, dim, self.int_value_layout, True)
+                else:
+                    b0, b1, b2, b3 = load_int_head8(record, kv_head, dim, self.int_layout, is_k)
                 dst = shared_ptr_to_u32(destination.iterator + cute.crd2idx((token, dim), destination.layout))
                 st_shared_v4_u32(dst, b0, b1, b2, b3)
 
@@ -619,7 +631,10 @@ class _SelectedPositionPagedForwardKernel:
         thread: Int32,
     ) -> None:
         if const_expr(self.int_layout is not None):
-            self._issue_int_load(stage, kv_head, value_cache, key_bases, shared_value, thread, False)
+            if const_expr(self.shared_cache_strides):
+                self._issue_int_load(stage, kv_head, value_cache, key_bases, shared_value, thread, False)
+            else:
+                self._issue_int_load(stage, kv_head, value_cache, value_bases, shared_value, thread, False)
         elif const_expr(self.async_kv):
             tokens_per_iter = self.threads // 8
             sub_token = thread // Int32(8)
