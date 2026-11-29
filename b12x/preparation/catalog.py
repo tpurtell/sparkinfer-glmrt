@@ -24,7 +24,6 @@ class KernelTuningRegistration:
 
 
 TUNING_COMPONENTS = (
-    KernelTuningRegistration(op_qualname="sequence.embedding", contract_ref="b12x.sequence.embedding._tuning:TUNING"),
     KernelTuningRegistration(op_qualname="attention.compressed_sparse_mla", contract_ref="b12x.attention.compressed_sparse_mla.cast:TUNING", variant="cast"),
     KernelTuningRegistration(op_qualname='attention.compressed_sparse_mla', contract_ref='b12x.attention.compressed_sparse_mla._tuning:TUNING', variant='default'),
     KernelTuningRegistration(op_qualname='attention.compressed_sparse_mla', contract_ref='b12x.attention.compressed_sparse_mla.rotary:TUNING', variant='rotate'),

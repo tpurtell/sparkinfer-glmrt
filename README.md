@@ -119,12 +119,6 @@ prefill transactions; use `--tokens 8 --seqs 8` for batch-eight decode.
 comparisons, independently recording its hash and the current source hashes.
 These are hash/D2H/disk/GPU-decode timings, not full-model or TP-collective timings.
 
-`sequence.embedding` provides exact unquantized BF16/FP32 row lookup into
-caller-owned output, with Int32/Int64 IDs and Int64 table offsets. Its
-`EmbeddingQuery` declares capacity, geometry and pointer dtypes. A
-`PreparationSession` prepares the plan before binding or capture; live row
-counts and table extents within that capacity remain runtime values.
-
 The V4.1 serving adapter retains checkpoint-native BF16 weights and activations.
 Internal accumulation, normalization, routing scores, and ratio-two
 softmax-pooling state remain FP32 where used by the common implementations.

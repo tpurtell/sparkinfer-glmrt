@@ -63,7 +63,6 @@ _OPS: tuple[str, ...] = (
     "sequence.ple_embedding",
     "sequence.ple",
     "sequence.engram",
-    "sequence.embedding",
     "sequence.gdn_decode",
     "sequence.kda_prefill",
     "sequence.gdn_prefill",
