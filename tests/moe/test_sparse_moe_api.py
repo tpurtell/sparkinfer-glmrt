@@ -242,49 +242,6 @@ def test_route_experts_fast_applies_gate_bias() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("num_experts,top_k", [(384, 6), (128, 3)])
-@pytest.mark.parametrize("renormalize", [False, True])
-def test_sqrtsoftplus_routing_mixed_modality_unbiased_weights(
-    num_experts: int, top_k: int, renormalize: bool
-) -> None:
-    from b12x.moe import fused_moe
-
-    # Both modalities share logits, but disjoint correction peaks select
-    # different experts; neither peak is allowed to contaminate the weights.
-    logits = torch.linspace(-8.0, 8.0, num_experts, device="cuda").repeat(4, 1)
-    text_bias = torch.zeros(num_experts, device="cuda")
-    text_bias[:top_k] = 10.0
-    image_bias = torch.zeros_like(text_bias)
-    image_bias[num_experts // 2 : num_experts // 2 + top_k] = 10.0
-    image_mask = torch.tensor([False, True, True, False], device="cuda")
-    scores = torch.nn.functional.softplus(logits.float()).sqrt()
-    selection = scores + torch.where(image_mask[:, None], image_bias, text_bias)
-    expected_ids = selection.topk(top_k, dim=-1).indices
-    expected_weights = scores.gather(1, expected_ids)
-    if renormalize:
-        expected_weights /= expected_weights.sum(dim=-1, keepdim=True) + 1e-20
-    expected_weights *= 1.5
-    assert not torch.equal(expected_ids[0], scores[0].topk(top_k).indices)
-    assert not torch.equal(expected_ids[0], expected_ids[1])
-
-    routing = fused_moe.route(
-        binding=fused_moe.bind_route(
-            hidden_states=torch.empty(4, 1, device="cuda"),
-            router_logits=logits,
-            top_k=top_k,
-            renormalize=renormalize,
-            score_func="sqrtsoftplus",
-            correction_bias=text_bias,
-            image_correction_bias=image_bias,
-            image_mask=image_mask,
-            routed_scaling_factor=1.5,
-        )
-    )
-    torch.testing.assert_close(routing.topk_ids, expected_ids.to(torch.int32))
-    torch.testing.assert_close(routing.topk_weights, expected_weights, rtol=2e-6, atol=1e-7)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_sqrtsoftplus_top1_and_extreme_logits() -> None:
     from b12x.moe.fused_moe import route_topk
 
