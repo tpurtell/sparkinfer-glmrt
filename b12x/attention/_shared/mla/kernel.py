@@ -62,6 +62,7 @@ from .decode_math import (
     s6_xv_nope,
     s6_xv_nope_dsv4_h8_swap_ab,
     s6_xv_nope_glm_h8_swap_ab,
+    s6_xv_nope_kv_int_mg2,
     s6_xv_nope_nvfp4_bf16,
     s6b_xv_rope,
     s6b_xv_rope_h8_swap_ab,
@@ -528,15 +529,17 @@ class UnifiedDecodeKernel:
             and int(traits.scale_format) == int(ScaleFormat.ARBITRARY_FP32)
             and not self.native_glm_h8
         )
+        self.kv_int_or_bf16 = bool(is_kv_int_or_bf16(traits.scale_format))
         self.packed_io = (
             self.native_glm_h8 or self.native_dsv4_h8
-            or self.packed_glm_next or self.packed_glm_generic or traits.packed_bf16_decode
+            or self.packed_glm_next or self.packed_glm_generic
+            or traits.packed_bf16_decode or self.kv_int_or_bf16
         )
         # First-chunk copies may be issued before the per-token length is
         # known only when the first active chunk is fixed (no extra section).
         self.speculative_first_chunk = self.packed_io and not bool(has_extra)
         # Global bytes per candidate record copied by the packed producer.
-        if self.packed_glm_next:
+        if self.packed_glm_next or self.kv_int_or_bf16:
             self.packed_record_bytes = int(traits.kv_gmem_stride)
         elif self.native_glm_h8 or self.packed_glm_generic:
             self.packed_record_bytes = _GLM_KV_GMEM_STRIDE
@@ -559,7 +562,6 @@ class UnifiedDecodeKernel:
             and int(traits.d_rope) == 0
         )
         self.glm_bf16 = bool(traits.pv_bf16 and traits.scale_format == ScaleFormat.ARBITRARY_FP32)
-        self.kv_int_or_bf16 = bool(is_kv_int_or_bf16(traits.scale_format))
         self.vector_decode_bf16 = bool(vector_q and traits.pv_bf16)
         self.vector_q_hpb = 8 if self.native_h8 else int(traits.hpb)
         # A masked candidate stages record slot 0 (the producer copies row 0
@@ -1441,6 +1443,16 @@ class UnifiedDecodeKernel:
         #    above, so they are issued before the length-dependent chunk
         #    bookkeeping and the empty-split exit; their latency overlaps the
         #    length load instead of following it. ──
+        skip_q_int = (
+            (t.d_nope + 8 - t.q_nope_stride)
+            if (self.kv_int_or_bf16 and t.q_nope_stride < t.d_nope)
+            else 0
+        )
+        permute_int_q = (
+            self.kv_int_or_bf16
+            and int(t.scale_format)
+            in (int(ScaleFormat.INT8_ASYM_G64), int(ScaleFormat.INT4_ASYM_G64))
+        )
         if cutlass.const_expr(self.vector_q):
             if not is_io:
                 s0_quantize_q_vec(
@@ -1468,7 +1480,8 @@ class UnifiedDecodeKernel:
                     d_nope=(512 if t.packed_bf16_decode else t.d_nope),
                     d_rope=(0 if t.packed_bf16_decode else t.d_rope), hpb=t.hpb, valid_hpb=self.valid_hpb, q_stride=t.q_nope_stride,
                     rope_stride=L.q_rope_stride, threads=self.math_threads,
-                    skip=(192 if t.glm_record_ring and t.d_rope else 0),
+                    skip=(192 if t.glm_record_ring and t.d_rope else skip_q_int),
+                    permute_int_q=permute_int_q,
                 )
         elif cutlass.const_expr(self.vector_q_bf16):
             if not is_io:
@@ -1878,6 +1891,7 @@ class UnifiedDecodeKernel:
                     hpb=t.hpb, q_nope_bf16_stride=t.q_nope_stride,
                     q_rope_stride=L.q_rope_stride, num_threads=nt_stage,
                     barrier_id=2, barrier_threads=bt_stage,
+                    skip=skip_q_int, permute_int_q=permute_int_q,
                 )
             else:
                 s0_quantize_q_to_smem(
@@ -2226,6 +2240,11 @@ class UnifiedDecodeKernel:
                             latent_scales_offset=t.latent_scales_offset,
                             latent_zps_offset=t.latent_zps_offset,
                             n_hg=1,
+                            q_token=q_token,
+                            head_base=head_base_stage,
+                            valid_hpb=self.valid_hpb,
+                            skip_q=skip_q_int,
+                            vector_q_prefix=self.vector_decode_bf16,
                         )
                     elif cutlass.const_expr(t.pv_bf16):
                         qk, _unused = s1_qk_nope_bf16_mg2(
@@ -2393,24 +2412,45 @@ class UnifiedDecodeKernel:
                             acc_nope = apply_glm_pv(acc_nope, v_codes, v_scales, sm_p_full_addr,
                                                     lane, pstride=L.sm_p_full_stride)
                         elif cutlass.const_expr(self.kv_int_or_bf16):
-                            acc_nope = s6_xv_nope_nvfp4_bf16(
-                                acc_nope,
-                                sm_p_full_addr,
-                                kv_fp8_b,
-                                warp_id,
-                                lane,
-                                latent_scale,
-                                n_v_chunks=t.n_v_chunks,
-                                v_chunk=t.quant_tile,
-                                bi=t.bi,
-                                kv_smem_stride=staged_kv_stride,
-                                n_warps=8,
-                                nt_per_warp_xv=t.nt_per_warp_xv,
-                                sm_p_stride=L.sm_p_full_stride,
-                                kv_scale_format=t.scale_format,
-                                latent_scales_offset=t.latent_scales_offset,
-                                latent_zps_offset=t.latent_zps_offset,
-                            )
+                            if cutlass.const_expr(
+                                int(t.scale_format)
+                                in (int(ScaleFormat.INT8_ASYM_G64), int(ScaleFormat.INT4_ASYM_G64))
+                            ):
+                                acc_nope, _unused_acc1 = s6_xv_nope_kv_int_mg2(
+                                    acc_nope,
+                                    acc_nope,
+                                    sm_p_full_addr,
+                                    sm_p_full_addr,
+                                    kv_fp8_b,
+                                    warp_id,
+                                    lane,
+                                    bi=t.bi,
+                                    kv_smem_stride=staged_kv_stride,
+                                    sm_p_stride=L.sm_p_full_stride,
+                                    scale_format=t.scale_format,
+                                    latent_scales_offset=t.latent_scales_offset,
+                                    latent_zps_offset=t.latent_zps_offset,
+                                    n_hg=1,
+                                )
+                            else:
+                                acc_nope = s6_xv_nope_nvfp4_bf16(
+                                    acc_nope,
+                                    sm_p_full_addr,
+                                    kv_fp8_b,
+                                    warp_id,
+                                    lane,
+                                    latent_scale,
+                                    n_v_chunks=t.n_v_chunks,
+                                    v_chunk=t.quant_tile,
+                                    bi=t.bi,
+                                    kv_smem_stride=staged_kv_stride,
+                                    n_warps=8,
+                                    nt_per_warp_xv=t.nt_per_warp_xv,
+                                    sm_p_stride=L.sm_p_full_stride,
+                                    kv_scale_format=t.scale_format,
+                                    latent_scales_offset=t.latent_scales_offset,
+                                    latent_zps_offset=t.latent_zps_offset,
+                                )
                         else:
                             acc_nope = s6_pv_dsv41_bf16_smem(
                                 acc_nope, sm_p_full_addr, kv_fp8_b, warp_id, lane,
@@ -2553,6 +2593,11 @@ class UnifiedDecodeKernel:
                 + split_idx.to(Int64) * Int64(self.mid_lse_stride_split),
                 cute.make_layout((t.hpb,), stride=(self.mid_lse_stride_head,)),
             )
+            is_kv_int_compressed = (
+                self.kv_int_or_bf16
+                and int(t.scale_format)
+                in (int(ScaleFormat.INT8_ASYM_G64), int(ScaleFormat.INT4_ASYM_G64))
+            )
             s7_epilogue(
                 fin_acc_nope,
                 fin_acc_rope,
@@ -2571,7 +2616,10 @@ class UnifiedDecodeKernel:
                 nt_per_warp_xv=t.nt_per_warp_xv,
                 v_has_rope=t.v_has_rope,
                 single_split_partial_bf16=self.single_split_partial_bf16,
-                contiguous_glm_warp=self.glm_bf16,
+                contiguous_glm_warp=cutlass.const_expr(self.glm_bf16 or is_kv_int_compressed),
+                interleaved_i4_warp=cutlass.const_expr(
+                    self.kv_int_or_bf16 and int(t.scale_format) == int(ScaleFormat.INT4_ASYM_G64)
+                ),
                 rope_tiles_per_warp=(
                     2 if (self.native_dsv4_h8 or self.native_dsv4_h16) else 1
                 ),
@@ -2985,7 +3033,8 @@ def _sparse_mla_decode_grid_flat_launch(
         # v35: native shared byte loads for packed dequantization.
         # v53: V4.1 execution precision and head grouping are plan-specialized.
         # v54: V4.1 BF16 tile-once swizzled SMEM decode and ldmatrix QK/PV reuse.
-        54,
+        # v55: Compressed i8/i4 decode packed_io, kv_bufs=2 for i8:bf16, permuted Q + ldmatrix PV.
+        55,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

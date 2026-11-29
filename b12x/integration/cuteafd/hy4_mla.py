@@ -84,7 +84,9 @@ from b12x.attention._shared.kv_int_quant import (
     u4x8_asym_sub_zp_to_bf16x2x4,
     u8x2_rope_to_bf16x2,
     u8x4_asym_sub_zp_to_bf16x2x2,
+    u8x4_per_elem_asym_fmz_to_bf16x2x2,
     u8x4_per_elem_asym_to_bf16x2x2,
+    zp_to_magic_f32,
 )
 from b12x.attention.dense_mla._forward import DenseMlaForwardKernel, _exit_thread
 from b12x.attention.dense_mla._layout import choose_layout, make_smem_layout
@@ -2977,10 +2979,10 @@ class _Hy4Fp8MlaForward:
                         s2 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + k2 * Int32(self.record_bytes) + s_off))
                         s3 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + k3 * Int32(self.record_bytes) + s_off))
                         if cutlass.const_expr(self.content_fmt == "i8"):
-                            z0 = ld_shared_u8_zext(kv_buf + k0 * Int32(self.record_bytes) + z_off)
-                            z1 = ld_shared_u8_zext(kv_buf + k1 * Int32(self.record_bytes) + z_off)
-                            z2 = ld_shared_u8_zext(kv_buf + k2 * Int32(self.record_bytes) + z_off)
-                            z3 = ld_shared_u8_zext(kv_buf + k3 * Int32(self.record_bytes) + z_off)
+                            fmz0 = zp_to_magic_f32(ld_shared_u8_zext(kv_buf + k0 * Int32(self.record_bytes) + z_off))
+                            fmz1 = zp_to_magic_f32(ld_shared_u8_zext(kv_buf + k1 * Int32(self.record_bytes) + z_off))
+                            fmz2 = zp_to_magic_f32(ld_shared_u8_zext(kv_buf + k2 * Int32(self.record_bytes) + z_off))
+                            fmz3 = zp_to_magic_f32(ld_shared_u8_zext(kv_buf + k3 * Int32(self.record_bytes) + z_off))
                             next_code = Uint32(0)
                             for nt in cutlass.range_constexpr(8):
                                 code = Uint32(0)
@@ -2990,7 +2992,7 @@ class _Hy4Fp8MlaForward:
                                     )
                                 else:
                                     code = next_code
-                                vb0, vb1 = u8x4_per_elem_asym_to_bf16x2x2(code, s0, s1, s2, s3, z0, z1, z2, z3)
+                                vb0, vb1 = u8x4_per_elem_asym_fmz_to_bf16x2x2(code, s0, s1, s2, s3, fmz0, fmz1, fmz2, fmz3)
                                 bi0: cutlass.Constexpr = nt * 4
                                 d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
                                     acc_frag[bi0 + 0], acc_frag[bi0 + 1], acc_frag[bi0 + 2], acc_frag[bi0 + 3],
@@ -3011,10 +3013,10 @@ class _Hy4Fp8MlaForward:
                                     acc_frag[bi1 + 2] = e2
                                     acc_frag[bi1 + 3] = e3
                         else:
-                            z0 = (ld_shared_u8_zext(kv_buf + k0 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF)
-                            z1 = (ld_shared_u8_zext(kv_buf + k1 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF)
-                            z2 = (ld_shared_u8_zext(kv_buf + k2 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF)
-                            z3 = (ld_shared_u8_zext(kv_buf + k3 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF)
+                            fmz0 = zp_to_magic_f32((ld_shared_u8_zext(kv_buf + k0 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF))
+                            fmz1 = zp_to_magic_f32((ld_shared_u8_zext(kv_buf + k1 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF))
+                            fmz2 = zp_to_magic_f32((ld_shared_u8_zext(kv_buf + k2 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF))
+                            fmz3 = zp_to_magic_f32((ld_shared_u8_zext(kv_buf + k3 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF))
                             next_code = Uint32(0)
                             for p_idx in cutlass.range_constexpr(4):
                                 code = Uint32(0)
@@ -3026,7 +3028,7 @@ class _Hy4Fp8MlaForward:
                                     code = next_code
                                 lo_code = code & Uint32(0x0F0F0F0F)
                                 hi_code = (code >> Uint32(4)) & Uint32(0x0F0F0F0F)
-                                vb_e0, vb_e1 = u8x4_per_elem_asym_to_bf16x2x2(lo_code, s0, s1, s2, s3, z0, z1, z2, z3)
+                                vb_e0, vb_e1 = u8x4_per_elem_asym_fmz_to_bf16x2x2(lo_code, s0, s1, s2, s3, fmz0, fmz1, fmz2, fmz3)
                                 bi_e0: cutlass.Constexpr = (p_idx * 2) * 4
                                 d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
                                     acc_frag[bi_e0 + 0], acc_frag[bi_e0 + 1], acc_frag[bi_e0 + 2], acc_frag[bi_e0 + 3],
@@ -3046,7 +3048,7 @@ class _Hy4Fp8MlaForward:
                                     acc_frag[bi_e1 + 1] = e1
                                     acc_frag[bi_e1 + 2] = e2
                                     acc_frag[bi_e1 + 3] = e3
-                                vb_o0, vb_o1 = u8x4_per_elem_asym_to_bf16x2x2(hi_code, s0, s1, s2, s3, z0, z1, z2, z3)
+                                vb_o0, vb_o1 = u8x4_per_elem_asym_fmz_to_bf16x2x2(hi_code, s0, s1, s2, s3, fmz0, fmz1, fmz2, fmz3)
                                 bi_o0: cutlass.Constexpr = (p_idx * 2 + 1) * 4
                                 d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
                                     acc_frag[bi_o0 + 0], acc_frag[bi_o0 + 1], acc_frag[bi_o0 + 2], acc_frag[bi_o0 + 3],
@@ -3546,10 +3548,10 @@ class _Hy4Swa2WgForward:
                     s3 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + k3 * Int32(self.record_bytes) + s_off))
                     v_ks_base = vbase + ks * Int32(16 * self.record_bytes)
                     if cutlass.const_expr(self.content_fmt == "i8"):
-                        z0 = ld_shared_u8_zext(kv_buf + k0 * Int32(self.record_bytes) + z_off)
-                        z1 = ld_shared_u8_zext(kv_buf + k1 * Int32(self.record_bytes) + z_off)
-                        z2 = ld_shared_u8_zext(kv_buf + k2 * Int32(self.record_bytes) + z_off)
-                        z3 = ld_shared_u8_zext(kv_buf + k3 * Int32(self.record_bytes) + z_off)
+                        fmz0 = zp_to_magic_f32(ld_shared_u8_zext(kv_buf + k0 * Int32(self.record_bytes) + z_off))
+                        fmz1 = zp_to_magic_f32(ld_shared_u8_zext(kv_buf + k1 * Int32(self.record_bytes) + z_off))
+                        fmz2 = zp_to_magic_f32(ld_shared_u8_zext(kv_buf + k2 * Int32(self.record_bytes) + z_off))
+                        fmz3 = zp_to_magic_f32(ld_shared_u8_zext(kv_buf + k3 * Int32(self.record_bytes) + z_off))
                         next_code = Uint32(0)
                         for nt in cutlass.range_constexpr(8):
                             code = Uint32(0)
@@ -3557,7 +3559,7 @@ class _Hy4Swa2WgForward:
                                 code, next_code = ldmatrix_m16n16x1_trans_b8(v_ks_base + Int32((nt // 2) * 16))
                             else:
                                 code = next_code
-                            vb0, vb1 = u8x4_per_elem_asym_to_bf16x2x2(code, s0, s1, s2, s3, z0, z1, z2, z3)
+                            vb0, vb1 = u8x4_per_elem_asym_fmz_to_bf16x2x2(code, s0, s1, s2, s3, fmz0, fmz1, fmz2, fmz3)
                             d0, d1, _, _ = mma_m16n8k16_f32_bf16(
                                 acc_frag[nt * 2 + 0], acc_frag[nt * 2 + 1], Float32(0.0), Float32(0.0),
                                 pa0, Uint32(0), pa2, Uint32(0), vb0, vb1,
@@ -3565,10 +3567,10 @@ class _Hy4Swa2WgForward:
                             acc_frag[nt * 2 + 0] = d0
                             acc_frag[nt * 2 + 1] = d1
                     else:
-                        z0 = (ld_shared_u8_zext(kv_buf + k0 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF)
-                        z1 = (ld_shared_u8_zext(kv_buf + k1 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF)
-                        z2 = (ld_shared_u8_zext(kv_buf + k2 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF)
-                        z3 = (ld_shared_u8_zext(kv_buf + k3 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF)
+                        fmz0 = zp_to_magic_f32((ld_shared_u8_zext(kv_buf + k0 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF))
+                        fmz1 = zp_to_magic_f32((ld_shared_u8_zext(kv_buf + k1 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF))
+                        fmz2 = zp_to_magic_f32((ld_shared_u8_zext(kv_buf + k2 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF))
+                        fmz3 = zp_to_magic_f32((ld_shared_u8_zext(kv_buf + k3 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF))
                         next_code = Uint32(0)
                         for p_idx in cutlass.range_constexpr(4):
                             code = Uint32(0)
@@ -3578,7 +3580,7 @@ class _Hy4Swa2WgForward:
                                 code = next_code
                             lo_code = code & Uint32(0x0F0F0F0F)
                             hi_code = (code >> Uint32(4)) & Uint32(0x0F0F0F0F)
-                            vb_e0, vb_e1 = u8x4_per_elem_asym_to_bf16x2x2(lo_code, s0, s1, s2, s3, z0, z1, z2, z3)
+                            vb_e0, vb_e1 = u8x4_per_elem_asym_fmz_to_bf16x2x2(lo_code, s0, s1, s2, s3, fmz0, fmz1, fmz2, fmz3)
                             ev: cutlass.Constexpr = (p_idx * 2) * 2
                             d0, d1, _, _ = mma_m16n8k16_f32_bf16(
                                 acc_frag[ev + 0], acc_frag[ev + 1], Float32(0.0), Float32(0.0),
@@ -3586,7 +3588,7 @@ class _Hy4Swa2WgForward:
                             )
                             acc_frag[ev + 0] = d0
                             acc_frag[ev + 1] = d1
-                            vb_o0, vb_o1 = u8x4_per_elem_asym_to_bf16x2x2(hi_code, s0, s1, s2, s3, z0, z1, z2, z3)
+                            vb_o0, vb_o1 = u8x4_per_elem_asym_fmz_to_bf16x2x2(hi_code, s0, s1, s2, s3, fmz0, fmz1, fmz2, fmz3)
                             od: cutlass.Constexpr = (p_idx * 2 + 1) * 2
                             d0, d1, _, _ = mma_m16n8k16_f32_bf16(
                                 acc_frag[od + 0], acc_frag[od + 1], Float32(0.0), Float32(0.0),

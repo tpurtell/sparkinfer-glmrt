@@ -107,8 +107,13 @@ class SmemLayoutMG:
 
 
 def max_mg_head_groups(traits: UnifiedMLATraits) -> int:
-    """Head groups one CTA can stage: BF16 Q for two groups plus the 528-byte
-    double-buffered KV rows exceeds the SM120 carveout."""
+    """Head groups one CTA can stage: packed int8/int4 records allow 2 head
+    groups; legacy FP8->BF16 and raw-BF16 KV fit only 1."""
+    if traits.packed_record_smem and traits.scale_format in (
+        ScaleFormat.INT8_ASYM_G64,
+        ScaleFormat.INT4_ASYM_G64,
+    ):
+        return _MG_N_HG
     return 1 if traits.pv_bf16 else _MG_N_HG
 
 
@@ -153,6 +158,10 @@ def make_smem_layout_mg(
     # not merely copy padding; FlashInfer retains it for BF16 QK as well.  The
     # XV-RoPE weights alias W_FP8 below, so the padded double buffer still fits
     # the SM120 carveout.
+    compact_kv_int = traits.packed_record_smem and traits.scale_format in (
+        ScaleFormat.INT8_ASYM_G64,
+        ScaleFormat.INT4_ASYM_G64,
+    )
     if traits.packed_record_smem:
         # BF16 MG prefill reads RoPE directly from global/L2 and has no trailing
         # per-group metadata, so it only needs to stage the 2 * d_nope payload.
@@ -162,7 +171,22 @@ def make_smem_layout_mg(
             kv_smem_stride = 2 * d_nope
         else:
             kv_smem_stride = traits.kv_smem_stride
-        bufs = 2 if (mg_n_hg == 1 and 2 * bi * kv_smem_stride + 21504 <= 101376) else 1
+        if compact_kv_int:
+            q_bytes_est = mg_n_hg * hpb * (d_nope + 8) * 2
+            tail_est = (
+                _MBAR_BYTES
+                + mg_n_hg * 2 * _MATH_WARPS * hpb * 4
+                + mg_n_hg * 16
+                + mg_n_hg * hpb * (bi + 8) * 2
+            )
+            bufs = (
+                2
+                if _align_up(q_bytes_est + 2 * bi * kv_smem_stride + tail_est, 128)
+                < SM120_SMEM_CARVEOUT_BYTES
+                else 1
+            )
+        else:
+            bufs = 2 if (mg_n_hg == 1 and 2 * bi * kv_smem_stride + 21504 <= 101376) else 1
     else:
         kv_smem_stride = traits.kv_smem_stride
         bufs = _KV_BUF_COUNT
@@ -277,15 +301,15 @@ def make_smem_layout_mg(
 
     w_head_sc_off = off
     w_head_sc_stride = hpb
-    w_head_sc_group_bytes = n_v_chunks * hpb * 4
+    w_head_sc_group_bytes = 16 if compact_kv_int else (n_v_chunks * hpb * 4)
     w_head_sc_bytes = mg_n_hg * w_head_sc_group_bytes
     off = w_head_sc_off + w_head_sc_bytes
 
     w_fp8_off = off
     w_fp8_stride = bi + _W_FP8_PAD
-    w_fp8_group_bytes = hpb * w_fp8_stride
+    w_fp8_group_bytes = hpb * (bi + 8) * 2 if compact_kv_int else (hpb * w_fp8_stride)
     w_fp8_parity_bytes = mg_n_hg * w_fp8_group_bytes
-    w_fp8_bufs = _W_FP8_BUF_COUNT
+    w_fp8_bufs = 1 if compact_kv_int else _W_FP8_BUF_COUNT
     off = w_fp8_off + w_fp8_parity_bytes * w_fp8_bufs
 
     if alias_qrope:
@@ -636,6 +660,20 @@ def _run_module_asserts() -> None:
         assert gl.q_rope_stride == 8  # Dummy aliased storage; no RoPE math runs.
         assert gl.total_bytes < SM120_SMEM_CARVEOUT_BYTES
         get_prefill_mg_shared_storage_cls(glm_next, mg_n_hg=nhg)
+
+    for mt in (ModelType.GLM_NSA, ModelType.GLM_NEXT):
+        for sf in (ScaleFormat.INT8_ASYM_G64, ScaleFormat.INT4_ASYM_G64):
+            tr = make_unified_traits(mt, ComputeMode.BF16, sf)
+            assert max_mg_head_groups(tr) == _MG_N_HG
+            for nhg in (1, 2):
+                ml = make_smem_layout_mg(tr, mg_n_hg=nhg)
+                assert ml.total_bytes < SM120_SMEM_CARVEOUT_BYTES
+                get_prefill_mg_shared_storage_cls(tr, mg_n_hg=nhg)
+            if mt == ModelType.GLM_NSA:
+                tr_i8r = make_unified_traits(mt, ComputeMode.BF16, sf, i8_rope=True)
+                ml_i8r = make_smem_layout_mg(tr_i8r, mg_n_hg=2)
+                assert ml_i8r.total_bytes < SM120_SMEM_CARVEOUT_BYTES
+                get_prefill_mg_shared_storage_cls(tr_i8r, mg_n_hg=2)
 
 
 _run_module_asserts()
