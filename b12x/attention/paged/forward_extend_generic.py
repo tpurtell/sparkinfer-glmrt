@@ -28,6 +28,7 @@ from b12x.attention._shared.cute import (
     pipeline as cute_pipeline,
 )
 from b12x.attention._shared.cute import ops as attention_ops
+from b12x.attention._shared.gqa_int_cache import load_int_head8
 from b12x._lib.intrinsics import (
     get_ptr_as_int64,
     shared_ptr_to_u32,
@@ -3282,6 +3283,7 @@ class PagedForwardKernel:
         use_fp8_pv_repack: bool = False,
         inline_scale_offsets: tuple[int, int] | None = None,
         inline_scale_stride: int | None = None,
+        int_plane_layouts=None,
     ):
         self.dtype_q = dtype_q
         self.dtype_kv = dtype_kv
@@ -3296,6 +3298,18 @@ class PagedForwardKernel:
         self.msa_union_tile = bool(msa_union_tile)
         self.inline_scale_offsets = inline_scale_offsets
         self.inline_scale_stride = inline_scale_stride
+        self.int_plane_layouts = int_plane_layouts
+        if int_plane_layouts is not None and (
+            not msa_block_sparse or dtype_kv != cutlass.BFloat16
+            or dtype_kv_storage != cutlass.BFloat16
+            or enable_paged_kv_tma or use_native_fp8_qk or use_native_fp8_pv
+            or use_fp8_pv_repack or inline_scale_offsets is not None
+            or len(int_plane_layouts) != 2
+            or any(l.k_dim != 128 or l.v_dim != 0 or l.k_fmt not in ("i8", "i4")
+                   for l in int_plane_layouts)
+            or traits.head_dim_qk != 128 or traits.head_dim_vo != 128
+        ):
+            raise ValueError("integer MSA planes require D128 BF16 compute tiles")
         if inline_scale_offsets is not None and (
             not msa_block_sparse or dtype_kv != cutlass.Float8E4M3FN
             or enable_paged_kv_tma or use_native_fp8_qk or use_native_fp8_pv
@@ -3326,7 +3340,7 @@ class PagedForwardKernel:
         )
         self.num_stages = (
             1
-            if traits.num_warps_kv > 1 or self.kv_is_fp8
+            if traits.num_warps_kv > 1 or self.kv_is_fp8 or int_plane_layouts is not None
             else (
                 2
                 if q_stage_bytes + 2 * kv_stage_bytes <= traits.max_smem_per_threadblock
@@ -4019,7 +4033,17 @@ class PagedForwardKernel:
                         + _permuted_offset_128b(row_idx, vec_idx, upcast_stride) * 16
                     )
                     vec_valid = row_valid and (vec_idx * Int32(16) < row_bytes)
-                    if const_expr(fill_zero):
+                    if const_expr(self.int_plane_layouts is not None):
+                        if vec_idx * Int32(16) < row_bytes:
+                            record = Int64(-1)
+                            if row_valid:
+                                record = get_ptr_as_int64(mCacheBytes, row_byte_base)
+                            layout = self.int_plane_layouts[1 if fill_zero else 0]
+                            b0, b1, b2, b3 = load_int_head8(record, Int32(kv_head_idx),
+                                vec_idx * Int32(8), layout, True)
+                            st_shared_v4_u32(shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
+                                            b0, b1, b2, b3)
+                    elif const_expr(fill_zero):
                         _cp_async_load_128b_zfill(
                             shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
                             get_ptr_as_int64(mCacheBytes, src_byte_idx),
@@ -4363,11 +4387,9 @@ class PagedForwardKernel:
             )
         if const_expr(mQ.element_type != self.dtype_q):
             raise TypeError("mQ dtype must match dtype_q")
-        if const_expr(
-            mKCache.element_type != self.dtype_kv_storage
-            or mVCache.element_type != self.dtype_kv_storage
-        ):
-            raise TypeError("mKCache/mVCache dtype must match dtype_kv_storage")
+        cache_dtype = cutlass.Uint8 if const_expr(self.int_plane_layouts is not None) else self.dtype_kv_storage
+        if const_expr(mKCache.element_type != cache_dtype or mVCache.element_type != cache_dtype):
+            raise TypeError("mKCache/mVCache dtype must match physical cache storage")
         if const_expr(mO.element_type != self.dtype_o):
             raise TypeError("mO dtype must match dtype_o")
         if const_expr(mLSE.element_type != Float32):
@@ -5124,12 +5146,13 @@ class PagedForwardKernel:
             sVTC = None
         k_row_bytes = self.traits.head_dim_qk * (self.dtype_kv_storage.width // 8)
         v_row_bytes = self.traits.head_dim_vo * (self.dtype_kv_storage.width // 8)
-        k_page_stride_bytes = mKCache.stride[0] * kv_storage_bytes
-        k_token_stride_bytes = mKCache.stride[1] * kv_storage_bytes
-        k_head_stride_bytes = mKCache.stride[2] * kv_storage_bytes
-        v_page_stride_bytes = mVCache.stride[0] * kv_storage_bytes
-        v_token_stride_bytes = mVCache.stride[1] * kv_storage_bytes
-        v_head_stride_bytes = mVCache.stride[2] * kv_storage_bytes
+        cache_storage_bytes = mKCache.element_type.width // 8
+        k_page_stride_bytes = mKCache.stride[0] * cache_storage_bytes
+        k_token_stride_bytes = mKCache.stride[1] * cache_storage_bytes
+        k_head_stride_bytes = mKCache.stride[2] * cache_storage_bytes
+        v_page_stride_bytes = mVCache.stride[0] * cache_storage_bytes
+        v_token_stride_bytes = mVCache.stride[1] * cache_storage_bytes
+        v_head_stride_bytes = mVCache.stride[2] * cache_storage_bytes
         q_storage_bytes = self.dtype_q.width // 8
         q_token_stride_bytes = mQ.stride[0] * q_storage_bytes
         q_head_stride_bytes = mQ.stride[1] * q_storage_bytes
