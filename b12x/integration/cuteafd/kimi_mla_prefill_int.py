@@ -3,12 +3,18 @@
 The extend route of ``kimi_mla`` for ``kv_cache`` content ``i8`` / ``i4``: one
 split, causal, no scratch, reading the record natively (exact ``code - zp``
 BF16 score operands with the FP16 group-64 scale applied in FP32; values
-dequantized to BF16 in registers).
+from the stored codes in registers).
+
+Two builds of the latent math, selected at compile time (``int_extend_math``):
+``"bf16"`` is BF16 tensor-core math over values dequantized to BF16;
+``"f16"`` is FP16 tensor-core math that keeps every FP16 operand in range by
+construction (see ``dense_mla._prefill_int``).
 """
 
 from __future__ import annotations
 
 import math
+import os
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -23,18 +29,46 @@ from b12x.attention.dense_mla._prefill_int import (
     DenseMlaIntPrefillKernel,
 )
 
+from b12x.attention.dense_mla._prefill_int_bf16 import (
+    DenseMlaIntPrefillKernel as DenseMlaIntPrefillKernelBf16,
+)
+
 # (chunk, query_tile, heads_per_tile, min_blocks): part of the program key.
 DEFAULT_INT_PREFILL_TILE = (CHUNK, QUERY_TILE, HEADS_PER_TILE, 1)
+
+INT_EXTEND_MATH_ENV = "B12X_KIMI_INT_EXTEND_MATH"
+INT_EXTEND_MATHS = ("f16", "bf16")
+# "bf16" is exact for every BF16 query.  "f16" never overflows, but its FP16
+# query operand keeps BF16-tier precision only for latent features within
+# 2^-30 of their (query, head) row maximum (smaller ones lose bits, those
+# 2^-39 below vanish), so it stays opt-in until that range is accepted.
+DEFAULT_INT_EXTEND_MATH = "bf16"
+
+
+def resolve_int_extend_math(int_extend_math: str | None = None) -> str:
+    """The latent-math build: the argument, else ``B12X_KIMI_INT_EXTEND_MATH``,
+    else the default.  Static program identity (key and geometry)."""
+    value = int_extend_math
+    if value is None:
+        value = os.environ.get(INT_EXTEND_MATH_ENV) or DEFAULT_INT_EXTEND_MATH
+    if value not in INT_EXTEND_MATHS:
+        raise ValueError(f"int_extend_math must be one of {INT_EXTEND_MATHS}, got {value!r}")
+    return value
 
 
 class _IntPrefillAsDenseMla:
     """The ``kimi_dense_mla`` extend ABI: scratch and active_splits are unused
     (the route never splits), so the engine's call site is unchanged."""
 
-    def __init__(self, g):
+    def __init__(self, g, int_extend_math: str | None = None):
         self.g = g
+        self.int_extend_math = resolve_int_extend_math(int_extend_math)
         self.kv_layout = parse_mla_kv_cache(g.kv_cache, latent_dim=512, rope_dim=64)
-        self.kernel = DenseMlaIntPrefillKernel(
+        kernel_cls = (
+            DenseMlaIntPrefillKernel if self.int_extend_math == "f16"
+            else DenseMlaIntPrefillKernelBf16
+        )
+        self.kernel = kernel_cls(
             num_heads=g.heads, kv_layout=self.kv_layout, page_size=g.page_rows,
             min_blocks=DEFAULT_INT_PREFILL_TILE[3],
         )
@@ -58,4 +92,10 @@ class _IntPrefillAsDenseMla:
                     page_table_width, rows, batch, stream)
 
 
-__all__ = ["DEFAULT_INT_PREFILL_TILE", "_IntPrefillAsDenseMla"]
+__all__ = [
+    "DEFAULT_INT_EXTEND_MATH",
+    "DEFAULT_INT_PREFILL_TILE",
+    "INT_EXTEND_MATH_ENV",
+    "_IntPrefillAsDenseMla",
+    "resolve_int_extend_math",
+]
