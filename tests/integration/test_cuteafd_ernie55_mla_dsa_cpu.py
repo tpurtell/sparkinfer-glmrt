@@ -1,0 +1,147 @@
+"""CPU math/ABI witnesses, not GPU kernel execution or parity qualification.
+
+Set ERNIE55_REFERENCE_ROOT to the pinned CuteAFD python/reference directory.
+The generated fixture uses the target attention geometry, with small input
+projection width to keep the independent reference test inexpensive.
+"""
+import importlib
+import os
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+
+@pytest.fixture(scope="module")
+def ref():
+    path = os.environ.get("ERNIE55_REFERENCE_ROOT")
+    if not path:
+        pytest.skip("set ERNIE55_REFERENCE_ROOT to the pinned reference")
+    sys.path.insert(0, path)
+    try:
+        yield importlib.import_module("families.ernie55_flash.model")
+    finally:
+        sys.path.remove(path)
+
+
+def _geometry():
+    return SimpleNamespace(index_n_heads=64, index_head_dim=128, index_topk=2048,
+        sliding_window=128, hybrid_mla_qk_rope_head_dim=64, rope_theta=8e6,
+        hybrid_mla_num_attention_heads=64, hybrid_mla_kv_lora_rank=512,
+        hybrid_mla_qk_nope_head_dim=192, hybrid_mla_v_head_dim=256,
+        rms_norm_eps=1e-6)
+
+
+def test_reference_prefix_selection(ref):
+    g = torch.Generator().manual_seed(89)
+    n = 2178
+    x, qc = torch.randn(n, 8, generator=g), torch.randn(n, 8, generator=g)
+    p = "self_attn.core_attention.indexer."
+    weights = {p+"wq_b.weight": torch.randn(8192, 8, generator=g)*0.2,
+               p+"wk.weight": torch.randn(128, 8, generator=g)*0.2,
+               p+"weights_proj.weight": torch.randn(64, 8, generator=g)*0.2,
+               p+"k_norm.weight": torch.ones(128),
+               p+"k_norm.bias": torch.randn(128, generator=g)*0.1}
+    positions = torch.arange(n)
+    ids = ref.dsa_select_topk(x, qc, weights, _geometry(), positions)
+    assert (ids[:2176] == -1).all()
+    assert ids.shape == (n, 2048)
+
+    # Independent direct matmul + split-half rotation at real absolute positions.
+    theta = (8e6 ** (-torch.arange(32, dtype=torch.float64)/32)).float()
+    angle = positions[:, None]*theta
+    c, s = angle.cos(), angle.sin()
+    def rotate_leading(v, c, s):
+        a, b, tail = v.split((32,32,64), dim=-1)
+        return torch.cat((a*c-b*s,b*c+a*s,tail), dim=-1)
+    iq = rotate_leading((qc[-2:] @ weights[p+"wq_b.weight"].T).reshape(2,64,128),
+                         c[-2:,None], s[-2:,None])
+    ik = torch.nn.functional.layer_norm(x @ weights[p+"wk.weight"].T, (128,),
+            weights[p+"k_norm.weight"], weights[p+"k_norm.bias"], 1e-6)
+    ik = rotate_leading(ik,c,s)
+    iw = x[-2:] @ weights[p+"weights_proj.weight"].T * (128*64)**-0.5
+    for i in range(2):
+        pos = 2176+i
+        prefix = pos+1-128
+        score = (torch.relu(iq[i] @ ik[:prefix].T)*iw[i,:,None]).sum(0)
+        expected = score.topk(2048).indices.sort().values
+        torch.testing.assert_close(ids[pos].sort().values, expected)
+        union = torch.cat((expected, torch.arange(prefix,pos+1)))
+        assert union.numel() == union.unique().numel() == 2176
+        assert union.max() == pos
+
+
+def test_absorbed_attention_reference(ref):
+    g = torch.Generator().manual_seed(13)
+    n, hidden, rank = 5, 8, 16
+    x = torch.randn(n,hidden,generator=g)
+    def w(*shape):
+        return (torch.randn(*shape,generator=g)*0.07).bfloat16().float()
+    p = "self_attn."
+    weights = {p+"q_a_proj.weight":w(rank,hidden), p+"q_a_layernorm.weight":torch.ones(rank),
+        p+"q_b_proj.weight":w(64*256,rank), p+"kv_a_proj_with_mqa.weight":w(576,hidden),
+        p+"kv_a_layernorm.weight":torch.ones(512), p+"kv_b_proj.weight":w(64*448,512),
+        p+"core_attention.softmax_offset":w(64), p+"vha_postmix_U":torch.zeros(64,16),
+        p+"vha_postmix_V":torch.zeros(64,16), p+"gate_proj.weight":torch.zeros(64*256,rank),
+        p+"o_proj.weight":w(hidden,64*256)}
+    pos = torch.arange(n)
+    expected = ref.mla_dsa_attention(x, weights, _geometry(), pos)
+    qc = ref.norm(x @ weights[p+"q_a_proj.weight"].T, weights[p+"q_a_layernorm.weight"],1e-6)
+    q = (qc @ weights[p+"q_b_proj.weight"].T).reshape(n,64,256)
+    kv, kr = (x @ weights[p+"kv_a_proj_with_mqa.weight"].T).split((512,64),-1)
+    kv = ref.norm(kv, weights[p+"kv_a_layernorm.weight"],1e-6)
+    cos,sin = ref.phase(pos,64,8e6)
+    q = ref.rotate_tail(q,cos,sin)
+    kr = ref.rotate(kr[:,None],cos,sin).squeeze(1)
+    wk,wv = weights[p+"kv_b_proj.weight"].reshape(64,448,512).split((192,256),1)
+    # W_UK is the transposed K plane; W_UV is the original V plane.
+    query = torch.cat((torch.einsum("thd,hdk->thk",q[:,:,:192],wk), q[:,:,192:]),-1)
+    key = torch.cat((kv,kr),-1)
+    scores = torch.einsum("thd,sd->hts",query,key)*256**-0.5
+    scores = scores.masked_fill(torch.arange(n)[None,:]>pos[:,None],-torch.inf)
+    sink = weights[p+"core_attention.softmax_offset"][:,None,None].expand(-1,n,1)
+    probs = torch.cat((scores,sink),-1).softmax(-1)[...,:-1]
+    latent = torch.einsum("hts,sk->thk",probs,kv)
+    out = torch.einsum("thk,hvk->thv",latent,wv)
+    actual = (out.reshape(n,-1)*0.5) @ weights[p+"o_proj.weight"].T
+    assert torch.isfinite(actual).all() and torch.count_nonzero(actual)
+    torch.testing.assert_close(actual,expected,atol=2e-5,rtol=2e-4)
+
+
+def test_native_record_geometry():
+    from b12x.integration.cuteafd import ernie55_mla_dsa as m
+    assert (m.PAGE,m.TOPK,m.WINDOW,m.UNION)==(256,2048,128,2176)
+    assert m._cache_kind("fp8")[2]==512+4*4+64*2==656
+    assert m._cache_kind("bf16")[2]==576*2==1152
+    # Ordinary physical page permutation, no unallocated records.
+    pages = torch.tensor([3,1,4,0,2,6,5,8,7])
+    logical = torch.arange(2176)
+    slots = pages[logical//m.PAGE]*m.PAGE+logical%m.PAGE
+    assert slots.unique().numel()==2176
+    assert slots.min()>=0 and slots.max()<9*m.PAGE
+    # FP8 record's independent native K128 groups and BF16 tail.
+    g = torch.Generator().manual_seed(1)
+    x = torch.randn(4,128,generator=g).bfloat16().float()
+    scale = x.abs().amax(-1)/448
+    payload = (x/scale[:,None]).to(torch.float8_e4m3fn)
+    decoded = payload.float()*scale[:,None]
+    assert payload.numel()+scale.numel()*4+64*2==656
+    assert torch.isfinite(decoded).all()
+    assert torch.nn.functional.cosine_similarity(decoded.flatten(),x.flatten(),dim=0)>0.999
+
+
+def test_phase_tables_against_reference(ref):
+    from b12x.integration.cuteafd.ernie55_output import _Phase
+    positions = torch.tensor([0,1,127,128,2176,4096])
+    for plain in (True,False):
+        angle = positions[:,None].float()*torch.tensor(_Phase(plain).inverse)
+        if plain:
+            cos,sin = ref.phase(positions,64,8e6)
+            nc,ns = ref.phase_split_half(positions,64,8e6)
+            torch.testing.assert_close(angle.cos(),nc[:,0,:32],atol=1e-6,rtol=0)
+            torch.testing.assert_close(angle.sin(),ns[:,0,:32],atol=1e-6,rtol=0)
+        else:
+            cos,sin = ref.yarn_phase(positions,64,160000.,65536,16.,32.,1.)
+        torch.testing.assert_close(angle.cos(),cos[:,0,::2],atol=1e-6,rtol=0)
+        torch.testing.assert_close(angle.sin(),sin[:,0,::2],atol=1e-6,rtol=0)
