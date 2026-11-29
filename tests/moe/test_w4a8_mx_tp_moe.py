@@ -18,6 +18,7 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from benchmarks.benchmark_ds4_moe import make_synthetic_mxfp4_moe
+from tests._reference.helpers import default_tp_moe_decode_config
 
 _E = 16
 _K = 4096
@@ -571,6 +572,8 @@ def test_w4a8_mx_small_band_matches_fp32_oracle(m: int, n: int) -> None:
         device=torch.device("cuda"),
         weight_plan=weight_plan,
         quant_mode="w4a8_mx",
+        decode_config=default_tp_moe_decode_config(
+            weight_plan, quant_mode="w4a8_mx", num_tokens=m, num_topk=_TOPK, device=torch.device("cuda")),
     )
     assert plan.implementation == "micro"
 

@@ -5,6 +5,7 @@ import torch
 
 import b12x.moe.fused_moe._impl as tp_moe_impl
 from b12x.moe.fused_moe._impl import plan_b12x_fp4_moe_weights, plan_tp_moe_execution
+from tests._reference.helpers import default_tp_moe_decode_config
 from b12x.moe._shared.execution import (
     GemmEngine,
     MoERegime,
@@ -189,6 +190,8 @@ def test_workspace_plan_maps_kernel_family_to_execution_contract() -> None:
         device=torch.device("cpu"),
         weight_plan=dynamic_weights,
         quant_mode="nvfp4",
+        decode_config=default_tp_moe_decode_config(
+            dynamic_weights, quant_mode="nvfp4", num_tokens=64, num_topk=4, device=torch.device("cpu")),
     )
     w4a16_weights = _weight_plan("w4a16", source_format="fp4_e8m0_k32")
     w4a16 = plan_tp_moe_execution(
@@ -197,6 +200,8 @@ def test_workspace_plan_maps_kernel_family_to_execution_contract() -> None:
         device=torch.device("cpu"),
         weight_plan=w4a16_weights,
         quant_mode="w4a16",
+        decode_config=default_tp_moe_decode_config(
+            w4a16_weights, quant_mode="w4a16", num_tokens=64, num_topk=4, device=torch.device("cpu")),
     )
 
     assert dynamic.implementation == "dynamic"
@@ -226,6 +231,8 @@ def test_workspace_plan_uses_weight_plan_source_contract() -> None:
         device=torch.device("cpu"),
         weight_plan=weights,
         quant_mode="w4a8_mx",
+        decode_config=default_tp_moe_decode_config(
+            weights, quant_mode="w4a8_mx", num_tokens=4, num_topk=2, device=torch.device("cpu")),
     )
 
     assert plan.spec.source_format == "fp4_e8m0_k32"
