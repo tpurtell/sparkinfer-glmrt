@@ -77,6 +77,8 @@ from .decode_math import (
     s6_xv_nope,
     s6_xv_nope_nvfp4_bf16,
     apply_int_pv,
+    deinterleave_i4_acc,
+    _q_group64_position,
     snapshot_int_pv_meta,
     st_shared_f32,
     s7_epilogue,
@@ -688,6 +690,7 @@ def s0_load_q_bf16_to_smem_mg(
     barrier_id: cutlass.Constexpr,
     n_hg: cutlass.Constexpr = 2,
     valid_hpb: cutlass.Constexpr = 16,
+    permute64: cutlass.Constexpr = False,  # int-record K order (_q_group64_position)
 ):
     """S0 (BF16): cooperative gmem->smem BF16 copy of Q-NoPE + Q-rope for the
     ``n_hg`` head groups. Counterpart to ``s0_quantize_q_to_smem`` -- NO FP8
@@ -718,6 +721,8 @@ def s0_load_q_bf16_to_smem_mg(
             val = Float32(0.0)
             if h < valid_hpb:
                 val = Float32(q_token[head_base + g * Int32(hpb) + h, d])
+        if cutlass.const_expr(permute64):
+            d = _q_group64_position(d)
         st_shared_bf16_from_f32(
             dst + (h * Int32(q_nope_bf16_stride) + d) * Int32(2), val
         )
@@ -2486,6 +2491,7 @@ class UnifiedPrefillMGKernel:
         int_ring = cutlass.const_expr(
             t.scale_format in (ScaleFormat.INT8_ASYM_G64, ScaleFormat.INT4_ASYM_G64)
         )
+        int_i4 = cutlass.const_expr(t.scale_format == ScaleFormat.INT4_ASYM_G64)
         dsv41_fp8_pv = cutlass.const_expr(
             t.model_type == ModelType.DSV41 and t.fp8_internal
         )
@@ -2919,6 +2925,7 @@ class UnifiedPrefillMGKernel:
                     barrier_id=2,
                     n_hg=n_hg,
                     valid_hpb=self.valid_hpb,
+                    permute64=int_ring,
                 )
                 if cutlass.const_expr((is_nvfp4 or glm_bf16 or kv_int_or_bf16) and has_rope):
                     # NVFP4 / GLM BF16 / KV int/BF16 QK-RoPE uses the GLM B-operand packing,
@@ -4108,6 +4115,8 @@ class UnifiedPrefillMGKernel:
                 + head_base.to(Int64) * Int64(self.out_lse_stride_head),
                 cute.make_layout((self.valid_hpb,), stride=(self.out_lse_stride_head,)),
             )
+            if cutlass.const_expr(int_i4):
+                fin0 = deinterleave_i4_acc(fin0)
             s7_epilogue(
                 fin0,
                 rope0,
@@ -4139,6 +4148,7 @@ class UnifiedPrefillMGKernel:
                 ),
                 natural_lse=self.natural_lse,
                 contiguous_glm_warp=int_ring,
+                i4_span_warp=int_i4,
             )
 
             # Group-1 epilogue: const_expr-elided for n_hg==1 (single-group MG ->
@@ -4174,6 +4184,8 @@ class UnifiedPrefillMGKernel:
                     + head_base1.to(Int64) * Int64(self.out_lse_stride_head),
                     cute.make_layout((t.hpb,), stride=(self.out_lse_stride_head,)),
                 )
+                if cutlass.const_expr(int_i4):
+                    fin1 = deinterleave_i4_acc(fin1)
                 s7_epilogue(
                     fin1,
                     rope1,
@@ -4205,6 +4217,7 @@ class UnifiedPrefillMGKernel:
                     ),
                     natural_lse=self.natural_lse,
                     contiguous_glm_warp=int_ring,
+                    i4_span_warp=int_i4,
                 )
 
 

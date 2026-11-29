@@ -50,6 +50,8 @@ from .decode_math import (
     snapshot_glm_scales,
     apply_glm_pv,
     apply_int_pv,
+    deinterleave_i4_acc,
+    load_int_q_prefix,
     snapshot_int_pv_meta,
     stage_decode_q_bf16_vec,
     s1_qk_nope_block_scaled_dsv4_h8_swap_ab,
@@ -569,6 +571,7 @@ class UnifiedDecodeKernel:
             int(traits.scale_format)
             in (int(ScaleFormat.INT8_ASYM_G64), int(ScaleFormat.INT4_ASYM_G64))
         )
+        self.int_i4 = int(traits.scale_format) == int(ScaleFormat.INT4_ASYM_G64)
         self.vector_decode_bf16 = bool(vector_q and traits.pv_bf16)
         self.q_reg_prefix = int(traits.q_reg_prefix)
         if self.q_reg_prefix and not (
@@ -1488,6 +1491,7 @@ class UnifiedDecodeKernel:
                     d_rope=(0 if t.packed_bf16_decode else t.d_rope), hpb=t.hpb, valid_hpb=self.valid_hpb, q_stride=t.q_nope_stride,
                     rope_stride=L.q_rope_stride, threads=self.math_threads,
                     skip=(192 if t.glm_record_ring and t.d_rope else self.q_reg_prefix),
+                    permute64=self.int_ring,
                 )
         elif cutlass.const_expr(self.vector_q_bf16):
             if not is_io:
@@ -1897,6 +1901,7 @@ class UnifiedDecodeKernel:
                     hpb=t.hpb, q_nope_bf16_stride=t.q_nope_stride,
                     q_rope_stride=L.q_rope_stride, num_threads=nt_stage,
                     barrier_id=2, barrier_threads=bt_stage,
+                    permute64=self.int_ring,
                 )
             else:
                 s0_quantize_q_to_smem(
@@ -1918,7 +1923,7 @@ class UnifiedDecodeKernel:
             if cutlass.const_expr(t.glm_record_ring and t.d_rope):
                 q_prefix = load_glm_q_prefix(q_token, head_base, lane)
             if cutlass.const_expr(self.q_reg_prefix):
-                q_prefix = load_glm_q_prefix(q_token, head_base, lane, self.q_reg_prefix // 16)
+                q_prefix = load_int_q_prefix(q_token, head_base, lane, self.q_reg_prefix // 64)
 
             accn_frag = cute.make_rmem_tensor(n_acc_tiles * 4, Float32)
             rope_acc_elems = 8 if (self.native_dsv4_h8 or self.native_dsv4_h16) else 4
@@ -2598,6 +2603,8 @@ class UnifiedDecodeKernel:
                 + split_idx.to(Int64) * Int64(self.mid_lse_stride_split),
                 cute.make_layout((t.hpb,), stride=(self.mid_lse_stride_head,)),
             )
+            if cutlass.const_expr(self.int_i4):
+                fin_acc_nope = deinterleave_i4_acc(fin_acc_nope)
             s7_epilogue(
                 fin_acc_nope,
                 fin_acc_rope,
@@ -2617,6 +2624,7 @@ class UnifiedDecodeKernel:
                 v_has_rope=t.v_has_rope,
                 single_split_partial_bf16=self.single_split_partial_bf16,
                 contiguous_glm_warp=self.glm_bf16 or self.int_ring,
+                i4_span_warp=self.int_i4,
                 rope_tiles_per_warp=(
                     2 if (self.native_dsv4_h8 or self.native_dsv4_h16) else 1
                 ),
