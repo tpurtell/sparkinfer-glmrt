@@ -191,6 +191,38 @@ class _Producer:
                   query, query, gate, query, rows, stream)
 
 
+class _AttentionProjection:
+    def __init__(self, g: QwenDenseGeometry, max_rows: int):
+        self.g = g
+        self.proj = _projection(g.attn_in_width, g.hidden, max_rows)
+
+    def scratch_bytes(self, rows: int):
+        return _align(max(rows, 1) * self.g.attn_in_width * 2) + self.proj.prefill_scratch_bytes(rows)
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer,
+                 scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        base = Int64(scratch.toint())
+        projected = _ptr(cutlass.BFloat16, base)
+        qscratch = base + (Int64(rows) * Int64(self.g.attn_in_width * 2) + Int64(1023)) // Int64(1024) * Int64(1024)
+        self.proj(x, w_in_fp8, w_in_scale, projected, rows, Int32(255), qscratch, stream)
+
+
+def compile_qwen_dense_projection_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, max_rows: int):
+    launch = _AttentionProjection(g, max_rows)
+    return compile_program(
+        launch, name="qwen_dense_projection_fp8", operands=(
+            Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
+            *fp8_only_operands("w_in", g.attn_in_width, g.hidden, prefill=_prefill(max_rows)),
+            Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"),
+        ),
+        scalars=(Scalar("rows"),),
+        key=(max_rows, launch.proj.key()),
+        geometry={**_geometry(g, max_rows), "in_width": g.attn_in_width},
+        scratch={"scratch": launch.scratch_bytes},
+    )
+
+
 def compile_qwen_dense_producer_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, max_rows: int,
                                       kv_format: str = "bf16"):
     record_bytes = g.kv_record_bytes(kv_format)

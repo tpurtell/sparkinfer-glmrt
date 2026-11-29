@@ -163,6 +163,74 @@ def test_qwen4_gdn_w8_prefill(rows, fp8_rows):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("kv_format", ["bf16", "fp8"])
+@pytest.mark.parametrize("recipe,cap,rows,fp8_rows", [
+    ("bf16", 64, 5, 0), ("fp8", 128, 65, 0),
+    ("decode", 64, 17, 0), ("decode", 128, 65, 0),
+    ("prefill", 4096, 65, 0), ("prefill", 4096, 65, 1),
+])
+def test_qwen4_split_attention_producer_matches_fused_bytes(kv_format, recipe, cap, rows, fp8_rows):
+    from b12x.integration.cuteafd import qwen4_attention as attn
+
+    g = _g()
+    h, n, d = g.hidden, g.heads, g.head_dim
+    w8, scale, wd = _w(g.attn_in_width, h, rows + cap)
+    gen = torch.Generator(device="cuda").manual_seed(rows)
+    x = torch.randn((rows, h), generator=gen, device="cuda").bfloat16()
+    norms = [(1 + .1 * torch.randn((dim,), generator=gen, device="cuda")).bfloat16()
+             for dim in (d, d, 128, 128)]
+    positions = torch.arange(rows, dtype=torch.int64, device="cuda")
+    rope = positions.to(torch.int32)[:, None].expand(-1, 3).contiguous()
+    block_rope = (positions - positions % 4).to(torch.int32)[:, None].expand(-1, 3).contiguous()
+    kv_slots = positions.clone()
+    pool_slots = torch.where(positions % 4 == 3, positions // 4, torch.full_like(positions, -1))
+    kv_slots[-1] = -1
+    pool_slots[-1] = -1
+    pages = -(-rows // g.page_rows)
+    kwargs = {"fp8": True} if recipe == "fp8" else {"fp8_only": recipe} if recipe != "bf16" else {}
+    weights = (wd,) if recipe == "bf16" else (wd, w8, scale) if recipe == "fp8" else (w8, scale)
+    scalars = [rows, fp8_rows] if recipe == "prefill" else [rows]
+    fused = P("producer", max_rows=cap, kv_format=kv_format, **kwargs)
+    projection = attn.compile_qwen4_attn_projection_aot(g, max_rows=cap, **kwargs)
+    post = attn.compile_qwen4_attn_post_aot(g, max_rows=4096, kv_format=kv_format)
+    assert projection.scratch_bytes(cap) == fused.scratch_bytes(cap)
+    assert not post.scratch_bytes(cap)
+    scratch = _scratch(projection, cap)
+
+    def outputs():
+        return (
+            torch.full((pages, g.page_rows * g.kv_record_bytes(kv_format)), 17, device="cuda", dtype=torch.uint8),
+            torch.full((pages * g.page_rows, 128), 17, device="cuda", dtype=torch.bfloat16),
+            torch.full((pages * g.page_rows, 128), 17, device="cuda", dtype=torch.bfloat16),
+            torch.empty((rows, n, d), device="cuda", dtype=torch.bfloat16),
+            torch.empty((rows, n * d), device="cuda", dtype=torch.bfloat16),
+            torch.empty((rows, g.index_heads, 128), device="cuda", dtype=torch.bfloat16),
+        )
+
+    old, new = outputs(), outputs()
+
+    def split():
+        projection.launch(x, *weights, scratch, scalars=scalars)
+        post.launch(scratch, *norms, rope, block_rope, kv_slots, pool_slots, *new, scalars=[rows])
+
+    split()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        split()
+    for _ in range(2):
+        x.normal_()
+        for a, b in zip(old[:3], new[:3]):
+            a.fill_(17)
+            b.fill_(17)
+        graph.replay()
+        fused.launch(x, *weights, *norms, positions, rope, block_rope, kv_slots, pool_slots,
+                     *old, scratch, scalars=scalars)
+        torch.cuda.synchronize()
+        for a, b in zip(old, new):
+            assert torch.equal(a, b)
+
+
 def _producer_case(rows, cap, fp8_rows):
     g = _g()
     h, n, d = g.hidden, g.heads, g.head_dim

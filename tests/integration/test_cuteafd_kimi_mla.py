@@ -111,6 +111,8 @@ def test_mla_cache_geometry_and_abi_cpu(monkeypatch, heads, kv_cache):
         assert cache.dtype == dtype
         assert cache.shape == ("[pages,64,656]" if kv_cache == "fp8" else "[pages,64,576]")
         assert abi["geometry"]["kv_cache"] == kv_cache
+        if compile_fn is kimi_split.compile_kimi_mla_rank_norm_aot:
+            assert "heads" not in abi["geometry"]
     for mode in ("decode", "verify", "extend"):
         kernel, abi = mla.compile_kimi_dense_mla_aot(g, max_rows=64, max_context=524288, mode=mode)
         if kv_cache == "fp8" and mode == "extend":

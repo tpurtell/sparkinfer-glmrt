@@ -362,7 +362,13 @@ def _mla_geometry(g, max_rows):
 
 def compile_kimi_mla_rank_norm_aot(g=KimiMlaGeometry(), *, max_rows=64, kv_stride=576):
     """Separate q_a [rows,1536], kv_a [rows,576|640]; padded kv tail is ignored."""
+    # Rank norm consumes replicated q/kv-LoRA rows, not query heads. Its
+    # two launches and scratch use the live row count, so one exported
+    # capacity can serve both head geometries and all row buckets.
+    from dataclasses import replace
+    g = replace(g, heads=96)
     geometry = _mla_geometry(g, max_rows)
+    del geometry["heads"]
     if kv_stride not in (576, 640):
         raise ValueError("kv_stride must be logical 576 or padded 640")
     operands = (

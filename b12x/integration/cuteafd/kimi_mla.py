@@ -256,6 +256,36 @@ class _QueryTail:
         query[h * Int64(576) + Int64(512) + d] = q[h * Int64(192) + Int64(128) + d]
 
 
+class _ProducerQkv:
+    def __init__(self, g, wide_capacity: int = 0):
+        self.qkv = glm_projection(g.qkv_a_width, g.hidden,
+                                  **_wide(g.qkv_a_width, g.hidden, wide_capacity))
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_qkv_a: cute.Pointer, qkv: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.qkv(x, w_qkv_a, qkv, rows, stream)
+
+
+class _ProducerQuery:
+    def __init__(self, g, wide_capacity: int = 0):
+        self.g = g
+        self.q_b = glm_projection(g.heads * 192, g.q_lora_rank,
+                                  **_wide(g.heads * 192, g.q_lora_rank, wide_capacity))
+        self.uk = BatchedBf16Gemm(n=512, k=128, batch=g.heads, a_row=g.heads * 192,
+                                   a_batch=192, o_row=g.heads * 576, o_batch=576)
+        self.tail = _QueryTail(g.heads)
+
+    @cute.jit
+    def __call__(self, q_resid: cute.Pointer, w_q_b: cute.Pointer, w_uk: cute.Pointer,
+                 query: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        q = cute.make_ptr(BFloat16, Int64(scratch.toint()) + _offset(Int64(rows) * Int64(self.g.qkv_a_width * 2)),
+                          cute.AddressSpace.gmem, assumed_align=16)
+        self.q_b(q_resid, w_q_b, q, rows, stream)
+        self.uk(q, w_uk, query, rows, stream)
+        self.tail(q, query, rows, stream)
+
+
 class _Producer:
     def __init__(self, g, wide_capacity: int = 0):
         self.g = g
@@ -604,6 +634,54 @@ def compile_mla_draft_attention_aot(g: MlaDraftGeometry, *, max_rows=64, max_con
         scratch={"scratch": lambda rows: attention_layout(g, rows, max_context=max_context, mode="verify")["scratch_bytes"]},
         geometry={**vars(g), **layout, "noncausal_block": not isinstance(g, CausalMlaDraftGeometry),
                   "max_context": max_context})
+
+
+def compile_kimi_mla_stock_qkv_aot(*, max_rows):
+    """Joint BF16 Q/KV projection, independent of heads and KV record format."""
+    g = KimiMlaGeometry()
+    operands = (
+        Operand("x", torch.bfloat16, "[rows,7168]"),
+        Operand("w_qkv_a", torch.bfloat16, "[2112,7168]"),
+        Operand("qkv", torch.bfloat16, "[rows,2112]", "out"))
+    return compile_program(_ProducerQkv(g, max_rows), name="kimi_mla_stock_qkv", operands=operands,
+        scalars=(Scalar("rows"),), key=(max_rows,),
+        geometry={"hidden": 7168, "qkv_width": 2112, "max_rows": max_rows})
+
+
+def compile_kimi_mla_packed_rank_norm_aot(g=KimiMlaGeometry(), *, max_rows=4096):
+    """Replicated rank writer over contiguous [q_a|kv_a] BF16 projection rows."""
+    from dataclasses import replace
+    g = replace(g, heads=96)
+    if type(g) is not KimiMlaGeometry:
+        raise ValueError("packed target rank norm requires KimiMlaGeometry (NoPE)")
+    operands = (
+        Operand("qkv", torch.bfloat16, "[rows,2112]"),
+        Operand("q_norm", torch.bfloat16, "[1536]"),
+        Operand("kv_norm", torch.bfloat16, "[512]"),
+        Operand("slots", torch.int64, "[rows]", align=8),
+        Operand("q_resid", torch.bfloat16, "[rows,1536]", "out"),
+        Operand("cache", torch.uint8 if g.kv_cache == "fp8" else torch.bfloat16,
+                "[pages,64,656]" if g.kv_cache == "fp8" else "[pages,64,576]", "inout"))
+    return compile_program(_RankNormPack(g), name="kimi_mla_packed_rank_norm", operands=operands,
+        scalars=(Scalar("rows"),), key=(g.norm_eps, g.kv_cache, max_rows),
+        geometry={"q_lora_rank": 1536, "kv_lora_rank": 512, "page_rows": 64, "qkv_width": 2112,
+                  "norm_eps": g.norm_eps, "kv_cache": g.kv_cache, "max_rows": max_rows})
+
+
+def compile_kimi_mla_stock_query_aot(*, heads, max_rows):
+    """Query projection/absorb/tail with the original live-row scratch offsets."""
+    g = KimiMlaGeometry(heads=heads)
+    operands = (
+        Operand("q_resid", torch.bfloat16, "[rows,1536]"),
+        Operand("w_q_b", torch.bfloat16, f"[{heads * 192},1536]"),
+        Operand("w_uk", torch.bfloat16, f"[{heads},512,128]"),
+        Operand("query", torch.bfloat16, f"[rows,{heads},576]", "out"),
+        Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"))
+    return compile_program(_ProducerQuery(g, max_rows), name="kimi_mla_stock_query", operands=operands,
+        scalars=(Scalar("rows"),), key=(heads, max_rows),
+        scratch={"scratch": lambda rows: producer_scratch_bytes(g, rows)},
+        geometry={"heads": heads, "q_lora_rank": 1536, "qkv_width": 2112, "query_dim": 576,
+                  "max_rows": max_rows})
 
 
 def compile_kimi_mla_producer_aot(g=KimiMlaGeometry(), *, max_rows=64):

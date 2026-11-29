@@ -19,7 +19,7 @@ from ._fp8_weights import projection
 from ._mimo_kernels import MAX_SPLITS, MimoGqaAttention, MimoSplitMerge
 from ._qwen4_attention_kernels import Qwen4AttnPost
 from ._qwen4_kernels import Qwen4Add, Qwen4HcNorm, Qwen4SwiGLU
-from .qwen4_attention import compile_qwen4_attn_o_aot
+from .qwen4_attention import compile_qwen4_attn_o_aot, compile_qwen4_attn_projection_aot
 from .qwen4_gdn import compile_qwen4_gdn_aot, compile_qwen4_gdn_commit_aot
 
 
@@ -70,6 +70,47 @@ class _Producer:
         # No index items are launched, so these ABI placeholders are never read.
         self.post(proj, q_norm, k_norm, q_norm, k_norm, rope_positions, kv_slots, kv_cache,
                   query, query, gate, query, rows, stream)
+
+
+def compile_qwen_dense_projection_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_rows: int):
+    """The BF16 in-projection has one row-dynamic program for both step capacities."""
+    return replace(compile_qwen4_attn_projection_aot(g, max_rows=max_rows),
+                   name="qwen_dense_projection")
+
+
+class _AttentionPost:
+    def __init__(self, g: QwenDenseGeometry, kv_format: str):
+        self.post = Qwen4AttnPost(g, kv_format=kv_format, indexed=False)
+
+    @cute.jit
+    def __call__(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer,
+                 rope_positions: cute.Pointer, kv_slots: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, gate: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.post(proj, q_norm, k_norm, q_norm, k_norm, rope_positions, kv_slots, kv_cache,
+                  query, query, gate, query, rows, stream)
+
+
+def compile_qwen_dense_post_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_rows: int,
+                                kv_format: str = "bf16"):
+    max_rows = _rows(max_rows)
+    record_bytes = g.kv_record_bytes(kv_format)
+    return compile_program(
+        _AttentionPost(g, kv_format), name="qwen_dense_post", operands=(
+            Operand("proj", torch.bfloat16, f"[rows,{g.attn_in_width}]"),
+            Operand("q_norm", torch.bfloat16, f"[{g.head_dim}]"),
+            Operand("k_norm", torch.bfloat16, f"[{g.head_dim}]"),
+            Operand("rope_positions", torch.int32, "[rows,3]", align=4),
+            Operand("kv_slots", torch.int64, "[rows]", align=8),
+            Operand("kv_cache", torch.uint8, f"[record_slots,{record_bytes}]", "inout"),
+            Operand("query", torch.bfloat16, f"[rows,{g.heads},{g.head_dim}]", "out"),
+            Operand("gate", torch.bfloat16, f"[rows,{g.heads * g.head_dim}]", "out"),
+        ),
+        scalars=(Scalar("rows"),), key=(max_rows, g, kv_format, "unrestricted"),
+        geometry={"hidden": g.hidden, "heads": g.heads, "kv_heads": g.kv_heads,
+                  "head_dim": g.head_dim, "in_width": g.attn_in_width, "record_bytes": record_bytes,
+                  "kv_format": kv_format, "max_rows": max_rows, "rope_dim": g.rope_dim,
+                  "rope_theta": g.rope_theta, "indexed": False},
+    )
 
 
 def compile_qwen_dense_producer_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_rows: int,

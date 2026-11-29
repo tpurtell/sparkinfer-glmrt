@@ -63,6 +63,18 @@ def test_stage_abi(stage, names):
         assert p["scratch"]["scratch"](17) == 17*2048*4
 
 
+@pytest.mark.parametrize("capacity", [64, 128, 4096])
+def test_rank_norm_stage_abi_and_scratch_are_head_independent(capacity):
+    compile_stage = compiler()
+    half = Geometry(**{**vars(G), "heads": 32})
+    whole = compile_stage(G, stage="rank_norm", max_rows=capacity)
+    split = compile_stage(half, stage="rank_norm", max_rows=capacity)
+    assert whole["operands"] == split["operands"]
+    assert whole["scalars"] == split["scalars"]
+    for rows in (1, 17, capacity):
+        assert whole["scratch"]["scratch"](rows) == split["scratch"]["scratch"](rows) == rows*2048*2
+
+
 @pytest.mark.parametrize("capacity,rows,replay", [(64, 1, None), (64, 17, None), (4096, 257, 128)])
 def test_projected_index_contract(capacity, rows, replay):
     g = Geometry(index_heads=32, index_kpool=4, page_rows=64, index_norm_eps=1e-6)

@@ -139,6 +139,8 @@ __all__ = [
     "compile_mimo_head_fp8_aot",
     "compile_mimo_o_aot",
     "compile_mimo_producer_aot",
+    "compile_mimo_qkv_projection_aot",
+    "compile_mimo_qkv_post_aot",
     "producer_scratch_bytes",
     "prefill_tokens",
     "record_bytes",
@@ -268,6 +270,101 @@ def mimo_w8_scratch_bytes(k: int, rows: int, prefill: bool) -> int:
     return quant_scratch_bytes(k, rows) if prefill else 0
 
 
+class _QkvProjectionW8:
+    """The native FP8 projection, independent of the destination KV record."""
+
+    def __init__(self, g: MiMoGeometry, kind: str, max_rows: int, prefill: bool):
+        self.width = g.qkv_width(kind)
+        self.qkv = mimo_w8(self.width, g.hidden, int(max_rows) if prefill else None)
+
+    def key(self):
+        return self.qkv.key()
+
+    @cute.jit
+    def body(self, x: cute.Pointer, w_qkv_fp8: cute.Pointer, w_qkv_scale: cute.Pointer,
+             scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+        qkv = cute.make_ptr(cutlass.BFloat16, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
+        qkv_bytes = Int64(rows) * Int64(self.width * 2)
+        qscratch = Int64(scratch.toint()) + (qkv_bytes + Int64(_ALIGN - 1)) // Int64(_ALIGN) * Int64(_ALIGN)
+        self.qkv(x, w_qkv_fp8, w_qkv_scale, qkv, rows, fp8_rows, qscratch, stream)
+
+
+class _QkvProjectionW8Decode(_QkvProjectionW8):
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_qkv_fp8: cute.Pointer, w_qkv_scale: cute.Pointer,
+                 scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+        self.body(x, w_qkv_fp8, w_qkv_scale, scratch, rows, fp8_rows, stream)
+
+
+class _QkvProjectionW8Prefill(_QkvProjectionW8):
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_qkv_fp8: cute.Pointer, w_qkv_kscale: cute.Pointer,
+                 scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+        self.body(x, w_qkv_fp8, w_qkv_kscale, scratch, rows, fp8_rows, stream)
+
+
+def compile_mimo_qkv_projection_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, max_rows: int,
+                                    fp8_only: str):
+    """Publish the projected BF16 rows at the start of the shared producer scratch."""
+    from ._fp8_weights import check_w8_mode, fp8_only_operands
+
+    max_rows = _check(kind, max_rows)
+    prefill = check_w8_mode(fp8_only) == "prefill"
+    launch = (_QkvProjectionW8Prefill if prefill else _QkvProjectionW8Decode)(g, kind, max_rows, prefill)
+    return compile_program(
+        launch, name=f"mimo_{kind}_qkv_projection", operands=(
+            Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
+            *fp8_only_operands("w_qkv", g.qkv_width(kind), g.hidden, row_scales=True, prefill=prefill),
+            Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"),
+        ),
+        scalars=(Scalar("rows"), Scalar("fp8_rows")),
+        key=(max_rows, fp8_only, launch.key()),
+        geometry={"kind": kind, "hidden": g.hidden, "qkv_width": g.qkv_width(kind),
+                  "max_rows": max_rows, "fp8_weights": "only", "mode": fp8_only},
+        # Both projected rows and quantization workspace are live during the projection.
+        scratch={"scratch": lambda rows: producer_scratch_bytes(g, kind, rows)
+                 + mimo_w8_scratch_bytes(g.hidden, rows, prefill)},
+    )
+
+
+class _QkvPost:
+    def __init__(self, g: MiMoGeometry, kind: str, kv: str, kv_group: int):
+        self.post = MimoQkvRope(heads=g.heads, kv_heads=g.kv_heads(kind), v_scale=g.v_scale,
+                                head=g.qk_head_dim, v_head=g.v_head_dim, k_stride=g.qkv_k_stride,
+                                kv8=_KV8[kv], kv_group=kv_group)
+
+    @cute.jit
+    def __call__(self, qkv: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
+                 kv_slots: cute.Pointer, query: cute.Pointer, kv_cache: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.post(qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream)
+
+
+def compile_mimo_qkv_post_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, max_rows: int,
+                              kv: str = "bf16", kv_group: int | None = None):
+    """Apply the same RoPE and KV writer to the projection's BF16 scratch prefix."""
+    max_rows = _check(kind, max_rows)
+    kv = _check_kv(kv)
+    kv_group = _group(kv, kv_group)
+    launch = _QkvPost(g, kind, kv, kv_group)
+    return compile_program(
+        launch, name=f"mimo_{kind}_qkv_post", operands=(
+            Operand("qkv", torch.bfloat16, f"[rows,{g.qkv_width(kind)}]"),
+            Operand("positions", torch.int64, "[rows]", align=8),
+            Operand("cos_sin", torch.float32, "[P,64]", align=4),
+            Operand("kv_slots", torch.int64, "[rows]", align=8),
+            Operand("query", torch.bfloat16, f"[rows,{g.heads},{g.qk_head_dim}]", "out"),
+            _kv_operand("kv_cache", g, kind, kv, "slots", "inout", kv_group),
+        ),
+        scalars=(Scalar("rows"),), key=(max_rows, g, kind, kv, kv_group),
+        geometry={"kind": kind, "hidden": g.hidden, "heads": g.heads, "kv_heads": g.kv_heads(kind),
+                  "record_elems": g.record_elems(kind), "max_rows": max_rows,
+                  "qkv_width": g.qkv_width(kind), "k_stride": g.qkv_k_stride,
+                  "v_scale": g.v_scale, "rope_theta": g.rope_theta(kind),
+                  **_kv_geometry(g, kind, kv, kv_group)},
+    )
+
+
 class _ProducerW8(_Producer):
     """The QKV producer over the FP8-only ``w_qkv`` (no BF16 copy)."""
 
@@ -275,17 +372,15 @@ class _ProducerW8(_Producer):
                  kv_group: int | None = None):
         super().__init__(g, kind, fp8=False, kv=kv, kv_group=kv_group)
         self.fp8 = "only"
-        self.qkv = mimo_w8(g.qkv_width(kind), g.hidden, int(max_rows) if prefill else None)
+        self.project = _QkvProjectionW8(g, kind, max_rows, prefill)
+        self.qkv = self.project.qkv
 
     @cute.jit
     def body(self, x: cute.Pointer, positions: cute.Pointer, kv_slots: cute.Pointer, cos_sin: cute.Pointer,
              w_qkv_fp8: cute.Pointer, w_qkv_scale: cute.Pointer, kv_cache: cute.Pointer, query: cute.Pointer,
              scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
         qkv = cute.make_ptr(cutlass.BFloat16, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
-        # The quantized rows follow the projection output (producer_scratch_bytes).
-        qkv_bytes = Int64(rows) * Int64(self.g.qkv_width(self.kind) * 2)
-        qscratch = Int64(scratch.toint()) + (qkv_bytes + Int64(_ALIGN - 1)) // Int64(_ALIGN) * Int64(_ALIGN)
-        self.qkv(x, w_qkv_fp8, w_qkv_scale, qkv, rows, fp8_rows, qscratch, stream)
+        self.project.body(x, w_qkv_fp8, w_qkv_scale, scratch, rows, fp8_rows, stream)
         self.post(qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream)
 
 

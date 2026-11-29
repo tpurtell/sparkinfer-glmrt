@@ -122,8 +122,12 @@ def test_native_dense_fp8_gdn_preserves_bf16_gates(rows):
 def test_native_dense_fp8_producer_matches_bf16_projection_kv_bytes(rows, kv_format):
     require_b12x()
     from b12x.integration.cuteafd._common import QwenDenseGeometry
-    from b12x.integration.cuteafd.qwen_dense import compile_qwen_dense_producer_aot
-    from b12x.integration.cuteafd.qwen_dense_fp8 import compile_qwen_dense_producer_fp8_aot
+    from b12x.integration.cuteafd.qwen_dense import (
+        compile_qwen_dense_producer_aot, compile_qwen_dense_projection_aot, compile_qwen_dense_post_aot,
+    )
+    from b12x.integration.cuteafd.qwen_dense_fp8 import (
+        compile_qwen_dense_producer_fp8_aot, compile_qwen_dense_projection_fp8_aot,
+    )
 
     g = QwenDenseGeometry(hidden=512, heads=4, kv_heads=1)
     capacity = 64 if rows <= 64 else 128
@@ -141,6 +145,7 @@ def test_native_dense_fp8_producer_matches_bf16_projection_kv_bytes(rows, kv_for
     slots = torch.arange(rows, device="cuda", dtype=torch.int64) * 2
     slots[-1] = -1
     outputs = []
+    post = compile_qwen_dense_post_aot(g, max_rows=4096, kv_format=kv_format)
     for program, weights in ((native, (fp8, scales)), (reference, (weight,))):
         cache = torch.full((2 * rows, g.kv_record_bytes(kv_format)), 0xA5, device="cuda", dtype=torch.uint8)
         query = torch.empty(rows, g.heads, g.head_dim, device="cuda", dtype=torch.bfloat16)
@@ -148,6 +153,27 @@ def test_native_dense_fp8_producer_matches_bf16_projection_kv_bytes(rows, kv_for
         scratch = torch.empty(program.scratch_bytes(capacity)["scratch"], device="cuda", dtype=torch.uint8)
         program.launch(x, *weights, q_norm, k_norm, positions, slots, cache, query, gate, scratch, scalars=[rows])
         outputs.append((cache, query, gate))
+        projection = (compile_qwen_dense_projection_fp8_aot(g, max_rows=capacity) if len(weights) == 2
+                      else compile_qwen_dense_projection_aot(g, max_rows=4096))
+        assert projection.scratch_bytes(capacity) == program.scratch_bytes(capacity)
+        split_scratch = torch.empty_like(scratch)
+        split_cache = torch.full_like(cache, 0xA5)
+        split_query, split_gate = torch.empty_like(query), torch.empty_like(gate)
+
+        def split():
+            projection.launch(x, *weights, split_scratch, scalars=[rows])
+            post.launch(split_scratch, q_norm, k_norm, positions, slots, split_cache,
+                        split_query, split_gate, scalars=[rows])
+
+        split()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            split()
+        graph.replay()
+        torch.cuda.synchronize()
+        for actual, expected in zip((split_cache, split_query, split_gate), outputs[-1]):
+            assert torch.equal(actual, expected)
     for actual, expected in zip(outputs[0], outputs[1]):
         assert torch.equal(actual, expected)
     assert torch.all(outputs[0][0][1::2] == 0xA5)

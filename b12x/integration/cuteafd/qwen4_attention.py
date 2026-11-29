@@ -136,6 +136,8 @@ __all__ = [
     "attn_producer_scratch_bytes",
     "compile_qwen4_attn_o_aot",
     "compile_qwen4_attn_producer_aot",
+    "compile_qwen4_attn_projection_aot",
+    "compile_qwen4_attn_post_aot",
     "compile_qwen4_index_expand_aot",
     "compile_qwen4_index_topk_aot",
     "compile_qwen4_sparse_gqa_aot",
@@ -181,6 +183,133 @@ def split_count(rows: int) -> int:
 
 def attn_producer_scratch_bytes(g: Qwen4Geometry, rows: int) -> int:
     return _align(max(int(rows), 1) * g.attn_in_width * 2)
+
+
+class _AttentionProjection:
+    def __init__(self, g: Qwen4Geometry, fp8: bool = False):
+        self.proj = projection(g.attn_in_width, g.hidden, fp8)
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in: cute.Pointer, scratch: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.proj(x, w_in, w_in, w_in, _ptr(cutlass.BFloat16, Int64(scratch.toint())), rows, stream)
+
+
+class _AttentionProjectionFp8(_AttentionProjection):
+    def __init__(self, g: Qwen4Geometry):
+        super().__init__(g, fp8=True)
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in: cute.Pointer, w_in_fp8: cute.Pointer,
+                 w_in_scale: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.proj(x, w_in, w_in_fp8, w_in_scale,
+                  _ptr(cutlass.BFloat16, Int64(scratch.toint())), rows, stream)
+
+
+class _AttentionProjectionW8:
+    def __init__(self, g: Qwen4Geometry, max_rows: int, prefill: bool):
+        self.width = g.attn_in_width
+        self.proj = Fp8Projection(g.attn_in_width, g.hidden, prefill_rows=int(max_rows) if prefill else None)
+
+    @cute.jit
+    def body(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer,
+             scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+        base = Int64(scratch.toint())
+        proj = _ptr(cutlass.BFloat16, base)
+        qscratch = base + _align_i64(Int64(rows) * Int64(self.width * 2))
+        self.proj(x, w_in_fp8, w_in_scale, proj, rows, fp8_rows, qscratch, stream)
+
+
+class _AttentionProjectionW8Decode(_AttentionProjectionW8):
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer,
+                 scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.body(x, w_in_fp8, w_in_scale, scratch, rows, Int32(FP8_DECODE_ROWS), stream)
+
+
+class _AttentionProjectionW8Prefill(_AttentionProjectionW8):
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer,
+                 scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+        self.body(x, w_in_fp8, w_in_scale, scratch, rows, fp8_rows, stream)
+
+
+def compile_qwen4_attn_projection_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: int,
+                                     fp8: bool = False, fp8_only: str | None = None) -> AotProgram:
+    """Only the native in-projection; output is the BF16 prefix of producer scratch."""
+    max_rows = _check_rows(max_rows)
+    if fp8_only is not None and fp8:
+        raise ValueError("fp8 and fp8_only are exclusive")
+    prefill = fp8_only is not None and check_w8_mode(fp8_only) == "prefill"
+    if fp8_only is not None:
+        launch = (_AttentionProjectionW8Prefill if prefill else _AttentionProjectionW8Decode)(g, max_rows, prefill)
+        weights = fp8_only_operands("w_in", g.attn_in_width, g.hidden, prefill=prefill)
+    else:
+        launch = _AttentionProjectionFp8(g) if fp8 else _AttentionProjection(g)
+        weights = (Operand("w_in", torch.bfloat16, f"[{g.attn_in_width},{g.hidden}]"),
+                   *(fp8_operands("w_in", g.attn_in_width, g.hidden) if fp8 else ()))
+    geometry = {"hidden": g.hidden, "in_width": g.attn_in_width, "max_rows": max_rows,
+                "fp8_weights": "only" if fp8_only is not None else fp8}
+    if fp8_only is not None:
+        geometry["mode"] = fp8_only
+    return compile_program(
+        launch, name="qwen4_attn_projection", operands=(
+            Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"), *weights,
+            Operand("scratch", torch.uint8, "[attn_producer_scratch_bytes]", "scratch"),
+        ),
+        scalars=w8_scalars(prefill) if fp8_only is not None else (Scalar("rows"),),
+        key=(max_rows, fp8_only, fp8, launch.proj.key()), geometry=geometry,
+        scratch={"scratch": lambda rows: attn_producer_scratch_bytes(g, rows)
+                 + (launch.proj.prefill_scratch_bytes(rows) if fp8_only is not None else 0)},
+    )
+
+
+class _AttentionPost:
+    def __init__(self, g: Qwen4Geometry, kv_format: str):
+        self.post = Qwen4AttnPost(g, kv_format)
+        self.pool = Qwen4PoolKeys(g)
+
+    @cute.jit
+    def __call__(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer, iq_norm: cute.Pointer,
+                 ik_norm: cute.Pointer, rope_positions: cute.Pointer, block_rope_positions: cute.Pointer,
+                 kv_slots: cute.Pointer, pool_slots: cute.Pointer, kv_cache: cute.Pointer,
+                 token_keys: cute.Pointer, index_cache: cute.Pointer, query: cute.Pointer, gate: cute.Pointer,
+                 index_q: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.post(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache, token_keys,
+                  query, gate, index_q, rows, stream)
+        self.pool(block_rope_positions, kv_slots, pool_slots, ik_norm, token_keys, index_cache, rows, stream)
+
+
+def compile_qwen4_attn_post_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: int,
+                                kv_format: str = "bf16") -> AotProgram:
+    """Format-specific writer and index pool, independent of projection weights or row capacity."""
+    max_rows = _check_rows(max_rows)
+    launch = _AttentionPost(g, kv_format)
+    return compile_program(
+        launch, name="qwen4_attn_post", operands=(
+            Operand("proj", torch.bfloat16, f"[rows,{g.attn_in_width}]"),
+            Operand("q_norm", torch.bfloat16, f"[{g.head_dim}]"),
+            Operand("k_norm", torch.bfloat16, f"[{g.head_dim}]"),
+            Operand("iq_norm", torch.bfloat16, f"[{g.index_head_dim}]"),
+            Operand("ik_norm", torch.bfloat16, f"[{g.index_head_dim}]"),
+            Operand("rope_positions", torch.int32, "[rows,3]", align=4),
+            Operand("block_rope_positions", torch.int32, "[rows,3]", align=4),
+            Operand("kv_slots", torch.int64, "[rows]", align=8),
+            Operand("pool_slots", torch.int64, "[rows]", align=8),
+            Operand("kv_cache", torch.uint8, f"[pages,{g.page_rows * g.kv_record_bytes(kv_format)}]", "inout"),
+            Operand("token_keys", torch.bfloat16, f"[record_slots,{g.index_head_dim}]", "inout"),
+            Operand("index_cache", torch.bfloat16, f"[pool_slots,{g.index_head_dim}]", "inout"),
+            Operand("query", torch.bfloat16, f"[rows,{g.heads},{g.head_dim}]", "out"),
+            Operand("gate", torch.bfloat16, f"[rows,{g.heads * g.head_dim}]", "out"),
+            Operand("index_q", torch.bfloat16, f"[rows,{g.index_heads},{g.index_head_dim}]", "out"),
+        ),
+        scalars=(Scalar("rows"),),
+        key=("mrope-v1", max_rows, g, kv_format),
+        geometry={"hidden": g.hidden, "heads": g.heads, "kv_heads": g.kv_heads, "head_dim": g.head_dim,
+                  "index_heads": g.index_heads, "rope_dim": g.rope_dim, "rope_theta": g.rope_theta,
+                  "mrope_section": [11, 11, 10], "record_bytes": g.kv_record_bytes(kv_format),
+                  "kv_format": kv_format, "page_rows": g.page_rows, "eps": g.norm_eps, "max_rows": max_rows},
+    )
 
 
 class _Producer:

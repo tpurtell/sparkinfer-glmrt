@@ -103,10 +103,11 @@ def test_kda_split_bitwise(rows, decode, heads):
 @pytest.mark.parametrize("heads", [48, 96])
 @pytest.mark.parametrize("kv_stride", [576, 640])
 @pytest.mark.parametrize("kv_cache", ["bf16", "fp8"])
-def test_mla_producer_split_bitwise(rows, heads, kv_stride, kv_cache):
+@pytest.mark.parametrize("norm_eps", [1e-6, 1e-5])
+def test_mla_producer_split_bitwise(rows, heads, kv_stride, kv_cache, norm_eps):
     from b12x.integration.cuteafd.kimi_mla import KimiMlaGeometry, compile_kimi_mla_producer_aot
     from b12x.integration.cuteafd.kimi_split import compile_kimi_mla_rank_norm_aot, compile_kimi_mla_query_aot
-    g = KimiMlaGeometry(heads=heads, kv_cache=kv_cache)
+    g = KimiMlaGeometry(heads=heads, kv_cache=kv_cache, norm_eps=norm_eps)
     fused = compile_kimi_mla_producer_aot(g, max_rows=4096)
     norm = compile_kimi_mla_rank_norm_aot(g, max_rows=4096, kv_stride=kv_stride)
     query = compile_kimi_mla_query_aot(g, max_rows=4096)
@@ -139,6 +140,50 @@ def test_mla_producer_split_bitwise(rows, heads, kv_stride, kv_cache):
     graph.replay(); graph.replay()
     same(qr, resid); same(cache, cref); same(q, ref)
     assert torch.isfinite(q).all() and torch.count_nonzero(q) > 0
+
+
+@pytest.mark.parametrize("capacity,rows", [(64, 1), (128, 65), (4096, 2752)])
+@pytest.mark.parametrize("heads", [48, 96])
+@pytest.mark.parametrize("kv_cache", ["bf16", "fp8"])
+@pytest.mark.parametrize("norm_eps", [1e-6, 1e-5])
+def test_stock_mla_producer_split_bitwise(capacity, rows, heads, kv_cache, norm_eps):
+    from b12x.integration.cuteafd.kimi_mla import (
+        KimiMlaGeometry, compile_kimi_mla_producer_aot, compile_kimi_mla_stock_qkv_aot,
+        compile_kimi_mla_packed_rank_norm_aot, compile_kimi_mla_stock_query_aot)
+
+    g = KimiMlaGeometry(heads=heads, kv_cache=kv_cache, norm_eps=norm_eps)
+    fused = compile_kimi_mla_producer_aot(g, max_rows=capacity)
+    qkv = compile_kimi_mla_stock_qkv_aot(max_rows=capacity)
+    rank = compile_kimi_mla_packed_rank_norm_aot(g, max_rows=4096)
+    query = compile_kimi_mla_stock_query_aot(heads=heads, max_rows=capacity)
+    x, w, wb = rand(rows, 7168), rand(2112, 7168), rand(heads * 192, 1536)
+    uk, qn, kn = rand(heads, 512, 128), rand(1536, scale=1), rand(512, scale=1)
+    slots = torch.arange(rows - 1, -1, -1, dtype=torch.int64, device="cuda")
+    if rows > 1:
+        slots[-1] = -1
+    cache = (torch.full((rows, 656), 173, device="cuda", dtype=torch.uint8)
+             if kv_cache == "fp8" else rand(rows, 576))
+    cref = cache.clone()
+    q, qr = empty(rows, heads, 576), empty(rows, 1536)
+    ref, resid = torch.empty_like(q), torch.empty_like(qr)
+    fs, ss = scratch(fused, rows), scratch(query, rows)
+    assert fs.numel() == ss.numel()
+    fused.launch(x, slots, w, qn, kn, wb, uk, cref, ref, resid, fs, scalars=(rows,))
+
+    def run():
+        # Same caller-owned scratch, same live offsets as the fused producer.
+        packed = ss[:rows * 2112 * 2].view(torch.bfloat16)
+        qkv.launch(x, w, packed, scalars=(rows,))
+        rank.launch(packed, qn, kn, slots, qr, cache, scalars=(rows,))
+        query.launch(qr, wb, uk, q, ss, scalars=(rows,))
+
+    run()
+    same(qr, resid); same(cache, cref); same(q, ref)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    graph.replay(); graph.replay()
+    same(qr, resid); same(cache, cref); same(q, ref)
 
 
 @pytest.mark.parametrize("rows", [1, 16, 64, 4096])

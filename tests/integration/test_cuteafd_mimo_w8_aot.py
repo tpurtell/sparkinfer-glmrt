@@ -91,6 +91,66 @@ def test_mimo_producer_w8(geo, kind, mode, cap, rows, fp8_rows):
     _cmp(new, old, mode, fp8_rows)
 
 
+@pytest.mark.parametrize("geo,kind,kv", [
+    ("flash", "full", "bf16"), ("flash", "full", "int8"),
+    ("flash", "swa", "bf16"), ("flash", "swa", "int8"), ("flash", "swa", "fp8"),
+    ("pro", "full", "int8"), ("pro", "swa", "fp8"),
+    ("flash_tp2", "swa", "int8"), ("pro_tp2", "full", "bf16"),
+])
+@pytest.mark.parametrize("mode,cap,rows,fp8_rows", [
+    ("decode", 64, 17, 32), ("prefill", 4096, 65, 0), ("prefill", 4096, 65, 1),
+])
+def test_mimo_split_qkv_matches_fused_bytes(geo, kind, kv, mode, cap, rows, fp8_rows):
+    from dataclasses import replace
+    from b12x.integration.cuteafd import mimo_attention as attn
+
+    g = _geometry(geo.removesuffix("_tp2"))
+    if geo.endswith("_tp2"):
+        g = replace(g, heads=g.heads // 2, full_kv_heads=g.full_kv_heads // 2,
+                    swa_kv_heads=g.swa_kv_heads // 2, dense_inter=g.dense_inter // 2)
+    w8, scale, _ = _w(g.qkv_width(kind), g.hidden, rows)
+    scale = scale if mode == "decode" else scale.t().contiguous()
+    x = torch.randn(rows, g.hidden, device="cuda").bfloat16()
+    positions = torch.arange(rows, dtype=torch.int64, device="cuda") + 7
+    slots = torch.arange(rows, dtype=torch.int64, device="cuda")
+    slots[-1] = -1
+    table = cos_sin(int(positions.max()) + 1, kind)
+    record = attn.record_bytes(g, kind, kv)
+    dtype = torch.bfloat16 if kv == "bf16" else torch.uint8
+    width = record // 2 if kv == "bf16" else record
+    fused = attn.compile_mimo_producer_aot(g, kind=kind, max_rows=cap, fp8_only=mode, kv=kv)
+    projection = attn.compile_mimo_qkv_projection_aot(g, kind=kind, max_rows=cap, fp8_only=mode)
+    post = attn.compile_mimo_qkv_post_aot(g, kind=kind, max_rows=4096, kv=kv)
+    assert projection.scratch_bytes(cap) == fused.scratch_bytes(cap)
+    assert not post.scratch_bytes(cap)
+    scratch = _scratch(projection, cap)
+    old_cache = torch.full((rows, width), 17, device="cuda", dtype=dtype)
+    new_cache = old_cache.clone()
+    old_q = torch.empty(rows, g.heads, g.qk_head_dim, device="cuda", dtype=torch.bfloat16)
+    new_q = torch.empty_like(old_q)
+
+    def split():
+        projection.launch(x, w8, scale, scratch, scalars=[rows, fp8_rows])
+        post.launch(scratch, positions, table, slots, new_q, new_cache, scalars=[rows])
+
+    split()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        split()
+    for _ in range(2):
+        x.normal_()
+        new_cache.fill_(17)
+        old_cache.fill_(17)
+        graph.replay()
+        fused.launch(x, positions, slots, table, w8, scale, old_cache, old_q, scratch,
+                     scalars=[rows, fp8_rows])
+        torch.cuda.synchronize()
+        assert torch.equal(new_q, old_q)
+        assert torch.equal(new_cache, old_cache)
+        assert torch.all(new_cache[-1] == 17)
+
+
 @pytest.mark.parametrize("geo", ["flash", "pro", "pro_tp2"])
 @pytest.mark.parametrize("mode,cap,rows,fp8_rows", CASES)
 def test_mimo_output_w8(geo, mode, cap, rows, fp8_rows):

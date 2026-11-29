@@ -118,7 +118,9 @@ def test_flash_mla_stages_bitwise(rows, heads):
     g = replace(GLM53_FLASH, heads=heads)
     cap, h, q = max(rows, 64), g.hidden, g.q_lora_rank
     fused = compile_glmf_mla_producer_aot(g, max_rows=cap)
-    norm = compile_glmf_stage_aot(g, stage="rank_norm", max_rows=cap)
+    # Both TP1 and TP2 consume the whole-model rank_norm artifact; the writer
+    # sees replicated q_a and kv_a, not the attention heads being partitioned.
+    norm = compile_glmf_stage_aot(GLM53_FLASH, stage="rank_norm", max_rows=cap)
     absorb = compile_glmf_stage_aot(g, stage="absorb", max_rows=cap)
     values = compile_glmf_stage_aot(g, stage="values", max_rows=cap)
     output = compile_glmf_o_aot(g, max_rows=cap)
@@ -153,6 +155,50 @@ def test_flash_mla_stages_bitwise(rows, heads):
         run()
     graph.replay(); graph.replay()
     same(cache, cref); same(query, ref); same(out, oref)
+
+
+@pytest.mark.parametrize("cap,rows", [(64, 17), (128, 128), (4096, 2752)])
+def test_flash_rank_norm_shared_writer_matches_head_split_bitwise(cap, rows):
+    from b12x.integration.cuteafd._common import GLM53_FLASH as full
+    from b12x.integration.cuteafd.glmf_split import compile_glmf_stage_aot
+    from b12x._lib.runtime_control import kernel_resolution_guard
+
+    # Recreate the exporter's historical head-split geometry as the oracle.
+    half = replace(full, name="glmf_tp2", heads=full.heads // 2, kda_heads=full.kda_heads // 2,
+                   dense_inter=full.dense_inter // 2, moe_inter=full.moe_inter // 2)
+    canonical = compile_glmf_stage_aot(full, stage="rank_norm", max_rows=cap)
+    previous = compile_glmf_stage_aot(half, stage="rank_norm", max_rows=cap)
+    q, k = full.q_lora_rank, full.kv_lora_rank
+    qa, ka = rand(rows, q), rand(rows, k)
+    qn, kn = rand(q, scale=1), rand(k, scale=1)
+    slots = torch.arange(rows, device="cuda", dtype=torch.int64)
+    slots[-1] = -1
+    cache = torch.full(((rows + 63) // 64 * 64, full.record_bytes), 173,
+                       device="cuda", dtype=torch.uint8)
+    cref = cache.clone()
+    qr, ref = empty(rows, q), empty(rows, q)
+    ns, rs = scratch(canonical, cap), scratch(previous, cap)
+    assert ns.numel() == rs.numel() == cap * (q + k) * 2
+
+    def run():
+        canonical.launch(qa, ka, qn, kn, slots, qr, cache, ns, scalars=(rows,))
+        previous.launch(qa, ka, qn, kn, slots, ref, cref, rs, scalars=(rows,))
+
+    run()
+    same(qr, ref)
+    same(cache, cref)
+    assert torch.all(cache[rows-1:] == 173)  # Negative slot and unused page tail.
+    with kernel_resolution_guard("Flash shared writer is precompiled"):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+        cache.fill_(173)
+        cref.fill_(173)
+        graph.replay()
+        graph.replay()
+    same(qr, ref)
+    same(cache, cref)
+    assert torch.all(cache[rows-1:] == 173)
 
 
 @pytest.mark.parametrize("heads", [32, 64])
