@@ -14,11 +14,16 @@ primitive (``#2942 K1``):
      ``zp = 0``, ``q_i = 0``.
    - Non-zero group (``hi > lo``):
      ``raw_scale = div.rn.f32(hi - lo, 255.0)``, clamped to
-     ``[2^-24 (FP16 min subnormal), 65504.0 (FP16 max)]``, rounded with IEEE
-     RNE (``cvt.rn.f16.f32``, no ``.ftz``), and widened back via
-     ``cvt.f32.f16`` (no ``.ftz``).
+     ``[2^-24 (FP16 min subnormal), 65504.0 (FP16 max)]``, rounded UP toward
+     ``+inf`` (``cvt.rp.f16.f32``, no ``.ftz``) so group endpoints never clip
+     even under subnormal FP16 scales, and widened back via ``cvt.f32.f16``
+     (no ``.ftz``).
    - ``zp = cvt.rni.s32.f32(clamp(div.rn.f32(0.0 - lo, scale), 0.0, 255.0))``
-   - ``q = clamp(cvt.rni.s32.f32(clamp(div.rn.f32(x, scale), -255.0, 255.0)) + zp, 0, 255)``
+   - Frozen integer quantization formula:
+     ``q = clamp(cvt.rni.s32.f32(clamp(div.rn.f32(x, scale), -255.0, 255.0)) + zp, 0, 255)``
+     (intentionally ``rni(x / s) + zp`` rather than ``rni(x / s + zp)`` so
+     half-integer tie rounding stays sign-symmetric around ``0.0`` regardless
+     of ``zp`` parity, while preserving ``x == 0.0 => q == zp => x_hat == 0.0``).
    - ``prmt``-widen unpack (no ``xor 0x80808080`` bias ops):
      ``magic_z = 0x4B000000 | zp`` (exact FP32 ``2^23 + zp``),
      ``prmt 0x744{0..3}`` + ``sub.f32 magic_z`` + ``mul.rn.f32 scale`` +
@@ -114,7 +119,9 @@ KV_INT4_QMAX = 15
 
 _MLA_CONTENT_FORMATS = ("bf16", "fp8", "i8", "i4")
 _MLA_ROPE_FORMATS = (None, "bf16", "i8")
-_GQA_PLANE_FORMATS = ("bf16", "fp8", "i8", "i4")
+# "fp8_mimo_g64" is explicitly named for MiMo's per-64 FP32-scale E4M3 layout
+# (distinct from Qwen/Muse per-head FP8 layouts).
+_GQA_PLANE_FORMATS = ("bf16", "fp8_mimo_g64", "i8", "i4")
 
 
 @dataclass(frozen=True)
@@ -132,6 +139,8 @@ class MlaRecordLayout:
     rope_payload_bytes: int
     latent_scales_offset: int
     latent_scales_bytes: int
+    rope_meta_gap_offset: int
+    rope_meta_gap_bytes: int
     rope_meta_offset: int
     rope_meta_bytes: int
     latent_zps_offset: int
@@ -208,7 +217,7 @@ def _plane_elem_geometry(head_dim: int, fmt: str) -> tuple[int, int, int, int]:
     groups = head_dim // KV_INT_GROUP_SIZE
     if fmt == "bf16":
         return 0, head_dim * 2, 0, 0
-    if fmt == "fp8":
+    if fmt == "fp8_mimo_g64":
         return groups, head_dim, 4, 0
     if fmt == "i8":
         return groups, head_dim, 2, groups
@@ -288,9 +297,14 @@ def mla_record_layout(
             rope_payload_offset = cursor
             rope_payload_bytes = rope_dim
             cursor += rope_payload_bytes
+            rope_meta_gap_offset = cursor
             rope_meta_offset = align_up(cursor, 8)
+            rope_meta_gap_bytes = rope_meta_offset - rope_meta_gap_offset
             rope_meta_bytes = 8
             cursor = rope_meta_offset + rope_meta_bytes
+        if rope_fmt != "i8":
+            rope_meta_gap_offset = cursor
+            rope_meta_gap_bytes = 0
         record_bytes = align_up(cursor, KV_RECORD_ALIGN)
         return MlaRecordLayout(
             latent_dim=latent_dim,
@@ -304,6 +318,8 @@ def mla_record_layout(
             rope_payload_bytes=rope_payload_bytes,
             latent_scales_offset=latent_scales_offset,
             latent_scales_bytes=latent_scales_bytes,
+            rope_meta_gap_offset=rope_meta_gap_offset,
+            rope_meta_gap_bytes=rope_meta_gap_bytes,
             rope_meta_offset=rope_meta_offset,
             rope_meta_bytes=rope_meta_bytes,
             latent_zps_offset=cursor,
@@ -314,7 +330,7 @@ def mla_record_layout(
         )
 
     # Payload-first, metadata-last layout for bf16, i8, i4:
-    # [latent_payload (16B)] [rope_payload (16B)] [latent_scales (FP16)] [rope_meta (FP32x2, 8B)] [latent_zps] [zero_pad]
+    # [latent_payload (16B)] [rope_payload (16B)] [latent_scales (FP16)] [gap (0..6B)] [rope_meta (FP32x2, 8B)] [latent_zps] [zero_pad]
     latent_groups = 0 if content_fmt == "bf16" else latent_dim // KV_INT_GROUP_SIZE
     latent_payload_offset = 0
     if content_fmt == "bf16":
@@ -346,7 +362,9 @@ def mla_record_layout(
     latent_scales_offset = align_up(cursor, 2) if latent_scales_bytes > 0 else cursor
     cursor = latent_scales_offset + latent_scales_bytes
 
+    rope_meta_gap_offset = cursor
     rope_meta_offset = align_up(cursor, 8) if rope_meta_bytes > 0 else cursor
+    rope_meta_gap_bytes = rope_meta_offset - rope_meta_gap_offset
     cursor = rope_meta_offset + rope_meta_bytes
 
     latent_zps_offset = cursor
@@ -365,6 +383,8 @@ def mla_record_layout(
         rope_payload_bytes=rope_payload_bytes,
         latent_scales_offset=latent_scales_offset,
         latent_scales_bytes=latent_scales_bytes,
+        rope_meta_gap_offset=rope_meta_gap_offset,
+        rope_meta_gap_bytes=rope_meta_gap_bytes,
         rope_meta_offset=rope_meta_offset,
         rope_meta_bytes=rope_meta_bytes,
         latent_zps_offset=latent_zps_offset,
@@ -555,6 +575,29 @@ def cvt_f32_to_f16_bits(x: Float32, *, loc=None, ip=None) -> Uint32:
             T.i32(),
             [Float32(x).ir_value(loc=loc, ip=ip)],
             "{ .reg .f16 h; .reg .b16 b; cvt.rn.f16.f32 h, $1; mov.b16 b, h; cvt.u32.u16 $0, b; }",
+            "=r,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def cvt_f32_to_f16_bits_rp(x: Float32, *, loc=None, ip=None) -> Uint32:
+    """IEEE round-toward-+inf convert float32 -> float16 (no .ftz), raw u16 bits in u32.
+
+    Used for per-64 FP16 scales (clamped to <= 65504.0 before conversion so the
+    result never overflows to +inf) to guarantee ``scale >= span / qmax`` and
+    eliminate endpoint clipping even under subnormal FP16 scales.
+    """
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "{ .reg .f16 h; .reg .b16 b; cvt.rp.f16.f32 h, $1; mov.b16 b, h; cvt.u32.u16 $0, b; }",
             "=r,f",
             has_side_effects=False,
             is_align_stack=False,
@@ -1005,6 +1048,52 @@ def quantize_value_u8_rope(x: Float32, scale: Float32, offset: Float32) -> Int32
 
 
 @cute.jit
+def compute_asym_scale_zp(lo: Float32, hi: Float32, qmax: cutlass.Constexpr):
+    """Thread-layout-agnostic asymmetric per-64 parameter solver.
+
+    Given sanitized zero-included group bounds ``lo <= 0.0 <= hi`` and
+    ``qmax`` (255 for ``i8``, 15 for ``i4``), returns
+    ``(scale_f16_bits: Uint32, scale: Float32, zp: Int32)`` using
+    ``cvt.rp.f16.f32`` (round-toward-``+inf``, clamped at ``65504.0``).
+
+    Any K2/K3 writer regardless of warp/CTA lane layout calls this helper plus
+    :func:`quantize_value_u_asym` to guarantee byte-identical KV records.
+    """
+    span = hi - lo
+    scale_f16_bits = Uint32(0)
+    scale = Float32(0.0)
+    zp = Int32(0)
+    if span > Float32(0.0):
+        raw_scale = div_rn_f32(span, Float32(float(qmax)))
+        clamped_scale = fmin_f32(
+            fmax_f32(raw_scale, Float32(KV_FP16_MIN_SUBNORMAL)),
+            Float32(KV_FP16_MAX),
+        )
+        scale_f16_bits = cvt_f32_to_f16_bits_rp(clamped_scale)
+        scale = cvt_f16_bits_to_f32(scale_f16_bits)
+        zp_f = fmin_f32(
+            fmax_f32(div_rn_f32(Float32(0.0) - lo, scale), Float32(0.0)),
+            Float32(float(qmax)),
+        )
+        zp = cvt_rni_s32_f32(zp_f)
+    return scale_f16_bits, scale, zp
+
+
+@cute.jit
+def compute_rope_i8_scale_offset(xmin: Float32, xmax: Float32):
+    """Thread-layout-agnostic MLA RoPE ``i8`` parameter solver.
+
+    Given sanitized group bounds ``xmin <= xmax``, returns ``(scale, offset)``.
+    """
+    offset = xmin
+    span = xmax - offset
+    scale = Float32(0.0)
+    if span > Float32(0.0):
+        scale = div_rn_f32(span, Float32(255.0))
+    return scale, offset
+
+
+@cute.jit
 def quantize_group64_asym(v0: Float32, v1: Float32, qmax: cutlass.Constexpr):
     """Warp-cooperative asymmetric per-64 quantizer (32 lanes x 2 values/lane).
 
@@ -1015,24 +1104,10 @@ def quantize_group64_asym(v0: Float32, v1: Float32, qmax: cutlass.Constexpr):
     x1 = sanitize_f32_for_kv_quant(v1)
     lo = warp_min_f32(fmin_f32(Float32(0.0), fmin_f32(x0, x1)))
     hi = warp_max_f32(fmax_f32(Float32(0.0), fmax_f32(x0, x1)))
-    span = hi - lo
-    scale_f16_bits = Uint32(0)
-    zp = Int32(0)
+    scale_f16_bits, scale, zp = compute_asym_scale_zp(lo, hi, qmax)
     q0 = Int32(0)
     q1 = Int32(0)
-    if span > Float32(0.0):
-        raw_scale = div_rn_f32(span, Float32(float(qmax)))
-        clamped_scale = fmin_f32(
-            fmax_f32(raw_scale, Float32(KV_FP16_MIN_SUBNORMAL)),
-            Float32(KV_FP16_MAX),
-        )
-        scale_f16_bits = cvt_f32_to_f16_bits(clamped_scale)
-        scale = cvt_f16_bits_to_f32(scale_f16_bits)
-        zp_f = fmin_f32(
-            fmax_f32(div_rn_f32(Float32(0.0) - lo, scale), Float32(0.0)),
-            Float32(float(qmax)),
-        )
-        zp = cvt_rni_s32_f32(zp_f)
+    if scale > Float32(0.0):
         q0 = quantize_value_u_asym(x0, scale, zp, qmax)
         q1 = quantize_value_u_asym(x1, scale, zp, qmax)
     return q0, q1, scale_f16_bits, zp
@@ -1049,16 +1124,12 @@ def quantize_group64_rope_i8(v0: Float32, v1: Float32):
     x1 = sanitize_f32_for_kv_quant(v1)
     xmin = warp_min_f32(fmin_f32(x0, x1))
     xmax = warp_max_f32(fmax_f32(x0, x1))
-    offset = xmin
-    span = xmax - offset
-    scale = Float32(0.0)
+    scale, offset = compute_rope_i8_scale_offset(xmin, xmax)
     q0 = Int32(0)
     q1 = Int32(0)
-    if span > Float32(0.0):
-        scale = div_rn_f32(span, Float32(255.0))
-        if scale > Float32(0.0):
-            q0 = quantize_value_u8_rope(x0, scale, offset)
-            q1 = quantize_value_u8_rope(x1, scale, offset)
+    if scale > Float32(0.0):
+        q0 = quantize_value_u8_rope(x0, scale, offset)
+        q1 = quantize_value_u8_rope(x1, scale, offset)
     return q0, q1, scale, offset
 
 
@@ -1129,11 +1200,15 @@ def _slot_to_record_ptr(
 
 
 @cute.jit
-def _zero_pad_bytes(record_ptr: Int64, unaligned_bytes: cutlass.Constexpr, pad_bytes: cutlass.Constexpr, lane: Int32):
-    """Zero trailing record alignment padding bytes ``[unaligned_bytes, unaligned_bytes + pad_bytes)``."""
-    if const_expr(pad_bytes > 0):
-        if lane < Int32(pad_bytes):
-            st_global_u8(record_ptr + Int64(unaligned_bytes) + lane.to(Int64), Uint8(0))
+def _zero_byte_range(
+    record_ptr: Int64, start_offset: cutlass.Constexpr, num_bytes: cutlass.Constexpr, lane: Int32
+):
+    """Zero alignment gap or trailing padding bytes ``[start_offset, start_offset + num_bytes)``."""
+    if const_expr(num_bytes > 0):
+        for it in cutlass.range_constexpr((num_bytes + 31) // 32):
+            idx = Int32(it * 32) + lane
+            if idx < Int32(num_bytes):
+                st_global_u8(record_ptr + Int64(start_offset) + idx.to(Int64), Uint8(0))
 
 
 # =============================================================================
@@ -1360,7 +1435,13 @@ class _MlaIntPackKernel:
                                     r_scale,
                                     r_offset,
                                 )
-                        _zero_pad_bytes(
+                        _zero_byte_range(
+                            rec_ptr,
+                            self.layout.rope_meta_gap_offset,
+                            self.layout.rope_meta_gap_bytes,
+                            lane,
+                        )
+                        _zero_byte_range(
                             rec_ptr, self.layout.unaligned_bytes, self.layout.pad_bytes, lane
                         )
 
@@ -1739,7 +1820,7 @@ class _GqaIntPackKernel:
                                     lane,
                                 )
                     if warp_id == Int32(0):
-                        _zero_pad_bytes(
+                        _zero_byte_range(
                             rec_ptr, self.layout.unaligned_bytes, self.layout.pad_bytes, lane
                         )
 
@@ -1973,25 +2054,57 @@ def _slot_cutlass_dtype(slots: torch.Tensor):
     raise TypeError(f"slots must be int32 or int64, got {slots.dtype}")
 
 
+def _validate_aligned_bf16(tensor: torch.Tensor, name: str) -> None:
+    """Validate 16 B base-pointer and row-stride alignment before assumed_align=16 loads/stores."""
+    if tensor.data_ptr() % KV_RECORD_ALIGN != 0:
+        raise ValueError(
+            f"{name} base pointer ({tensor.data_ptr()}) must be {KV_RECORD_ALIGN}-byte aligned"
+        )
+    if (int(tensor.stride(0)) * 2) % KV_RECORD_ALIGN != 0:
+        raise ValueError(
+            f"{name} row byte stride ({int(tensor.stride(0)) * 2}) must be {KV_RECORD_ALIGN}-byte aligned"
+        )
+
+
+def _validate_slots(slots: torch.Tensor, expected_len: int | None = None) -> None:
+    if slots.ndim != 1 or not slots.is_contiguous():
+        raise ValueError("slots must be contiguous 1D")
+    if expected_len is not None and slots.shape[0] != expected_len:
+        raise ValueError(f"slots length ({slots.shape[0]}) must match token count ({expected_len})")
+    align = 8 if slots.dtype == torch.int64 else 4
+    if slots.data_ptr() % align != 0:
+        raise ValueError(f"slots base pointer ({slots.data_ptr()}) must be {align}-byte aligned")
+
+
 def _validate_cache_pool(kv_cache: torch.Tensor, record_bytes: int) -> tuple[int, int, int]:
-    """Validate 3D paged uint8 cache ``[num_pages, page_size, row_stride]`` and return
+    """Validate 3D paged uint8 cache ``[num_pages, page_size, record_bytes]`` and return
     ``(page_size, page_stride_bytes, slot_capacity)``."""
     if kv_cache.dtype != torch.uint8 or kv_cache.ndim != 3:
-        raise TypeError("kv_cache must be a 3D uint8 tensor [num_pages, page_size, row_bytes]")
-    if kv_cache.stride(2) != 1 or kv_cache.shape[2] < record_bytes:
+        raise TypeError("kv_cache must be a 3D uint8 tensor [num_pages, page_size, record_bytes]")
+    if kv_cache.data_ptr() % KV_RECORD_ALIGN != 0:
         raise ValueError(
-            f"kv_cache last dim must be contiguous with >= {record_bytes} bytes, got shape={tuple(kv_cache.shape)}"
+            f"kv_cache base pointer ({kv_cache.data_ptr()}) must be {KV_RECORD_ALIGN}-byte aligned"
         )
-    if kv_cache.stride(1) != kv_cache.shape[2]:
+    if kv_cache.stride(2) != 1 or kv_cache.shape[2] != record_bytes:
         raise ValueError(
-            f"kv_cache must be contiguous within a page (stride(1)={kv_cache.stride(1)}, shape(2)={kv_cache.shape[2]})"
+            f"kv_cache last dim must be contiguous with exact size {record_bytes}, got shape={tuple(kv_cache.shape)}, stride(2)={kv_cache.stride(2)}"
         )
-    if kv_cache.stride(1) != record_bytes and kv_cache.shape[2] != record_bytes:
+    if kv_cache.stride(1) != record_bytes:
         raise ValueError(
-            f"kv_cache inner row stride ({kv_cache.stride(1)}) must equal record_bytes ({record_bytes})"
+            f"kv_cache must be contiguous within a page (stride(1)={kv_cache.stride(1)} != record_bytes={record_bytes})"
         )
     num_pages, page_size, _ = kv_cache.shape
-    return int(page_size), int(kv_cache.stride(0)), int(num_pages) * int(page_size)
+    min_page_stride = int(page_size) * int(record_bytes)
+    page_stride_bytes = int(kv_cache.stride(0))
+    if num_pages > 1 and page_stride_bytes < min_page_stride:
+        raise ValueError(
+            f"kv_cache page stride ({page_stride_bytes}) must be >= page_size * record_bytes ({min_page_stride})"
+        )
+    if page_stride_bytes % KV_RECORD_ALIGN != 0:
+        raise ValueError(
+            f"kv_cache page stride ({page_stride_bytes}) must be {KV_RECORD_ALIGN}-byte aligned"
+        )
+    return int(page_size), page_stride_bytes, int(num_pages) * int(page_size)
 
 
 def _mla_pack_signature(
@@ -2030,8 +2143,8 @@ def _mla_pack_launch(
         )
     if latent.stride(1) != 1:
         raise ValueError("latent must be contiguous along the last dimension")
-    if slots.ndim != 1 or slots.shape[0] != latent.shape[0] or not slots.is_contiguous():
-        raise ValueError("slots must be contiguous 1D matching latent.shape[0]")
+    _validate_aligned_bf16(latent, "latent")
+    _validate_slots(slots, latent.shape[0])
     if layout.rope_fmt is not None:
         if (
             rope is None
@@ -2043,6 +2156,7 @@ def _mla_pack_launch(
             raise ValueError(
                 f"rope must be contiguous-last BF16 [{latent.shape[0]}, {layout.rope_dim}]"
             )
+        _validate_aligned_bf16(rope, "rope")
         rope_ptr_tensor = _byte_base_pointer(rope)
         rope_row_stride_bytes = int(rope.stride(0)) * 2
     else:
@@ -2188,8 +2302,8 @@ def _mla_unpack_launch(
         raise ValueError(
             f"latent_out must be contiguous-last BF16 [{slots.shape[0]}, {layout.latent_dim}]"
         )
-    if slots.ndim != 1 or not slots.is_contiguous():
-        raise ValueError("slots must be contiguous 1D")
+    _validate_aligned_bf16(latent_out, "latent_out")
+    _validate_slots(slots)
     if layout.rope_fmt is not None:
         if (
             rope_out is None
@@ -2201,6 +2315,7 @@ def _mla_unpack_launch(
             raise ValueError(
                 f"rope_out must be contiguous-last BF16 [{slots.shape[0]}, {layout.rope_dim}]"
             )
+        _validate_aligned_bf16(rope_out, "rope_out")
         rope_ptr_tensor = _byte_base_pointer(rope_out)
         rope_row_stride_bytes = int(rope_out.stride(0)) * 2
     else:
@@ -2318,8 +2433,8 @@ def _gqa_pack_launch(
         raise ValueError(
             f"k must be contiguous BF16 [tokens, {layout.kv_heads}, {layout.k_dim}]"
         )
-    if slots.ndim != 1 or slots.shape[0] != k.shape[0] or not slots.is_contiguous():
-        raise ValueError("slots must be contiguous 1D matching k.shape[0]")
+    _validate_aligned_bf16(k, "k")
+    _validate_slots(slots, k.shape[0])
     if layout.v_dim > 0:
         if (
             v is None
@@ -2331,6 +2446,7 @@ def _gqa_pack_launch(
             raise ValueError(
                 f"v must be contiguous BF16 [{k.shape[0]}, {layout.kv_heads}, {layout.v_dim}]"
             )
+        _validate_aligned_bf16(v, "v")
         v_ptr_tensor = _byte_base_pointer(v)
         v_row_stride_bytes = int(v.stride(0)) * 2
     else:
@@ -2478,8 +2594,8 @@ def _gqa_unpack_launch(
         raise ValueError(
             f"k_out must be contiguous BF16 [{slots.shape[0]}, {layout.kv_heads}, {layout.k_dim}]"
         )
-    if slots.ndim != 1 or not slots.is_contiguous():
-        raise ValueError("slots must be contiguous 1D")
+    _validate_aligned_bf16(k_out, "k_out")
+    _validate_slots(slots)
     if layout.v_dim > 0:
         if (
             v_out is None
@@ -2491,6 +2607,7 @@ def _gqa_unpack_launch(
             raise ValueError(
                 f"v_out must be contiguous BF16 [{slots.shape[0]}, {layout.kv_heads}, {layout.v_dim}]"
             )
+        _validate_aligned_bf16(v_out, "v_out")
         v_ptr_tensor = _byte_base_pointer(v_out)
         v_row_stride_bytes = int(v_out.stride(0)) * 2
     else:
@@ -2620,6 +2737,18 @@ def _div_rn_f32_torch(num: torch.Tensor, denom: float) -> torch.Tensor:
     return torch.div(num, torch.tensor(float(denom), dtype=torch.float32, device=num.device))
 
 
+def f32_to_fp16_rp_torch(x: torch.Tensor) -> torch.Tensor:
+    """Bit-exact IEEE-754 round-toward-+inf (``cvt.rp.f16.f32``) for finite ``x in [0, 65504.0]``.
+
+    Steps up by 1 FP16 ULP whenever round-to-nearest lands strictly below ``x``,
+    guaranteeing ``scale_fp16 >= x`` without ever overflowing ``65504.0`` to ``+inf``.
+    """
+    f16_rn = x.to(torch.float16)
+    u16 = f16_rn.view(torch.uint16).to(torch.int32)
+    needs_up = (f16_rn.to(torch.float32) < x) & (u16 < 0x7BFF)
+    return torch.where(needs_up, u16 + 1, u16).to(torch.uint16).view(torch.float16)
+
+
 def quantize_group64_asym_torch(
     x: torch.Tensor, *, bits: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -2645,7 +2774,7 @@ def quantize_group64_asym_torch(
     clamped_scale = raw_scale.clamp(KV_FP16_MIN_SUBNORMAL, KV_FP16_MAX)
     scale_f16 = torch.where(
         nonzero,
-        clamped_scale.to(torch.float16),
+        f32_to_fp16_rp_torch(clamped_scale),
         torch.zeros_like(clamped_scale, dtype=torch.float16),
     )
     scale = scale_f16.to(torch.float32)
@@ -2989,11 +3118,15 @@ __all__ = [
     "compile_gqa_int_unpack",
     "compile_mla_int_pack",
     "compile_mla_int_unpack",
+    "compute_asym_scale_zp",
+    "compute_rope_i8_scale_offset",
     "cvt_f16_bits_to_f32",
     "cvt_f32_to_f16_bits",
+    "cvt_f32_to_f16_bits_rp",
     "cvt_rni_s32_f32",
     "dequantize_group64_asym_torch",
     "dequantize_group64_rope_i8_torch",
+    "f32_to_fp16_rp_torch",
     "fma_rn_f32_torch",
     "gqa_plane_layout",
     "gqa_record_layout",
