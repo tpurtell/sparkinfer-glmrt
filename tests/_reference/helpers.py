@@ -548,7 +548,7 @@ def default_tp_moe_decode_config(
     if isinstance(device, (str, torch.device)):
         device = None if torch.device(device).type != "cuda" else detect_device(torch.device(device)).identity
 
-    plan = weight_plan
+    plan = getattr(weight_plan, "_impl", weight_plan)  # public WeightPlan wraps the native plan
     w4a16_layout = plan.required_weight_layout("w4a16") if "w4a16" in plan.quant_modes else None
     fields = dict(
         quant_mode=quant_mode,
