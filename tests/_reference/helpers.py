@@ -549,7 +549,6 @@ def default_tp_moe_decode_config(
         device = None if torch.device(device).type != "cuda" else detect_device(torch.device(device)).identity
 
     plan = getattr(weight_plan, "_impl", weight_plan)  # public WeightPlan wraps the native plan
-    w4a16_layout = plan.required_weight_layout("w4a16") if "w4a16" in plan.quant_modes else None
     fields = dict(
         quant_mode=quant_mode,
         quant_modes=tuple(sorted(plan.quant_modes)),
@@ -572,8 +571,8 @@ def default_tp_moe_decode_config(
         swiglu_beta=swiglu_beta,
         w13_layout=plan.w13_layout,
         weight_layouts=tuple(sorted(layout.value for layout in plan.weight_layouts)),
-        w4a16_weight_layout=None if w4a16_layout is None else w4a16_layout.value,
-        w4a16_scale_format=getattr(plan, "w4a16_scale_format", None),
+        w4a16_weight_layout=plan.w4a16_weight_layout,
+        w4a16_scale_format=plan.w4a16_scale_format,
         w4a16_block_size_m=None,
         fast_math=True,
         numerical_recipe=None,

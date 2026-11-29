@@ -69,6 +69,7 @@ def _default_decode(values: dict):
         quant_mode=values["quant_mode"],
         num_tokens=values["max_tokens"],
         num_topk=values["num_topk"],
+        device=values.get("device"),
         deterministic_output=values.get("deterministic_output"),
         swiglu_limit=values.get("swiglu_limit"),
         swiglu_alpha=values.get("swiglu_alpha"),
@@ -457,7 +458,7 @@ def test_w4a8_mx_tp6_prefill_scratch_uses_repacked_n128_extent(
         weight_plan=weight_plan,
         quant_mode="w4a8_mx",
         decode_config=default_tp_moe_decode_config(
-            weight_plan, quant_mode="w4a8_mx", num_tokens=4096, num_topk=8),
+            weight_plan, quant_mode="w4a8_mx", num_tokens=4096, num_topk=8, device="cpu"),
     )
     core = tp_moe_impl._plan_core_workspace(
         execution.implementation,
