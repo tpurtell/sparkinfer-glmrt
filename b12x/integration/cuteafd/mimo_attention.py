@@ -79,6 +79,14 @@ prefill program takes ``kv_wide bf16 [keys, R]`` and the scalar ``keys`` (last
 row position + 1) after ``table_stride``: it widens the sequence's keys there
 once, then runs the BF16 prefill attention over that copy.
 
+The K1-v1 integer records are selected with ``"i8"``, ``"i8:i4"``,
+or ``"i4"`` (full attention); SWA accepts ``"i8"``. They use
+asymmetric unsigned per-64 codes and FP16 scales with packed zero points,
+not the legacy signed ``"int8"`` layout. All integer routes read the
+physical records directly into BF16 tiles, including full prefill, which
+does not take a ``kv_wide`` operand. The legacy BF16/FP8/signed-int8
+routes retain their previous ABI.
+
 Softmax: ``softmax(q.k * 192^-0.5 [; sink]) . v`` (the sink is a raw extra
 logit that takes probability mass but no value), FP32 scores, BF16
 probabilities, FP32 PV accumulation.
@@ -118,6 +126,9 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64
+
+from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, integer_record_layout
+from b12x.attention._shared.kv_int_quant import KV_INT_LAYOUT_VERSION
 
 from ._common import MIMO_V2_FLASH, MiMoGeometry, Operand, Scalar, compile_program
 from ._glm_kernels import glm_projection
@@ -179,19 +190,28 @@ def prefill_tokens(g: MiMoGeometry, kind: str) -> int:
     return 64 // (g.heads // g.kv_heads(kind))
 
 
-def _check_kv(kv: str) -> str:
-    if kv not in _KV8:
-        raise ValueError(f"kv is one of {tuple(_KV8)}")
+def _check_kv(kv: str, kind: str) -> str:
+    if kv not in _KV8 and kv not in GQA_INT_FORMATS:
+        raise ValueError(f"kv is one of {tuple(_KV8) + GQA_INT_FORMATS}")
+    if kind == "swa" and kv in ("i8:i4", "i4"):
+        raise ValueError("integer SWA supports only i8")
     return kv
 
 
 def _group(kv: str, kv_group: int | None) -> int:
+    if kv in GQA_INT_FORMATS and kv_group not in (None, 64):
+        raise ValueError("integer KV group size is fixed at 64")
     return KV_GROUPS.get(kv, KV_FP8_GROUP) if kv_group is None else int(kv_group)
 
 
 def record_bytes(g: MiMoGeometry, kind: str, kv: str = "bf16", kv_group: int | None = None) -> int:
-    """Bytes of one token's KV record of ``kind`` (``kv`` "bf16", "fp8" or "int8", see ``_mimo_kernels``)."""
-    if _check_kv(kv) != "bf16":
+    """Bytes of one token's physical KV record, including K1 integer padding."""
+    _check_kv(kv, kind)
+    if kv in GQA_INT_FORMATS:
+        _group(kv, kv_group)
+        return integer_record_layout(g.kv_heads(kind), g.qk_head_dim, g.v_head_dim, kv,
+                                     swa=kind == "swa").record_bytes
+    if kv != "bf16":
         return fp8_record_bytes(g.kv_heads(kind), _group(kv, kv_group), g.qk_head_dim, g.v_head_dim)
     return g.record_elems(kind) * 2
 
@@ -206,7 +226,12 @@ def _kv_operand(name: str, g: MiMoGeometry, kind: str, kv: str, rows: str, mode:
 def _kv_geometry(g: MiMoGeometry, kind: str, kv: str, kv_group: int | None) -> dict:
     kv_group = _group(kv, kv_group)
     out = {"kv": kv, "record_bytes": record_bytes(g, kind, kv, kv_group)}
-    if kv != "bf16":
+    if kv in GQA_INT_FORMATS:
+        layout = integer_record_layout(g.kv_heads(kind), g.qk_head_dim, g.v_head_dim, kv, swa=kind == "swa")
+        out.update({"kv_group": 64, "kv_layout_version": KV_INT_LAYOUT_VERSION, "k_format": layout.k_fmt,
+                    "v_format": layout.v_fmt, "key_scales": layout.k_groups_per_head,
+                    "value_scales": layout.v_groups_per_head})
+    elif kv != "bf16":
         sk, sv = fp8_scale_counts(kv_group, g.qk_head_dim, g.v_head_dim)
         out.update({"kv_group": kv_group, "key_scales": sk, "value_scales": sv})
     return out
@@ -215,13 +240,14 @@ def _kv_geometry(g: MiMoGeometry, kind: str, kv: str, kv_group: int | None) -> d
 class _Producer:
     def __init__(self, g: MiMoGeometry, kind: str, fp8: bool = False, kv: str = "bf16", kv_group: int | None = None):
         self.g, self.kind, self.fp8 = g, kind, bool(fp8)
-        self.kv = _check_kv(kv)
+        self.kv = _check_kv(kv, kind)
         self.kv_group = _group(kv, kv_group)
         self.qkv = _Fp8Switch(g.qkv_width(kind), g.hidden, fp8=True, row_scales=True) if fp8 \
             else glm_projection(g.qkv_width(kind), g.hidden)
         self.post = MimoQkvRope(heads=g.heads, kv_heads=g.kv_heads(kind), v_scale=g.v_scale,
                                 head=g.qk_head_dim, v_head=g.v_head_dim, k_stride=g.qkv_k_stride,
-                                kv8=_KV8[self.kv], kv_group=self.kv_group)
+                                kv8=_KV8.get(self.kv), kv_group=self.kv_group,
+                                kv_int=self.kv if self.kv in GQA_INT_FORMATS else None)
 
     def key(self) -> tuple:
         return (self.qkv.key(), self.kind, self.g, self.fp8, self.kv, self.kv_group)
@@ -331,7 +357,8 @@ class _QkvPost:
     def __init__(self, g: MiMoGeometry, kind: str, kv: str, kv_group: int):
         self.post = MimoQkvRope(heads=g.heads, kv_heads=g.kv_heads(kind), v_scale=g.v_scale,
                                 head=g.qk_head_dim, v_head=g.v_head_dim, k_stride=g.qkv_k_stride,
-                                kv8=_KV8[kv], kv_group=kv_group)
+                                kv8=_KV8.get(kv), kv_group=kv_group,
+                                kv_int=kv if kv in GQA_INT_FORMATS else None)
 
     @cute.jit
     def __call__(self, qkv: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
@@ -344,7 +371,7 @@ def compile_mimo_qkv_post_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, max
                               kv: str = "bf16", kv_group: int | None = None):
     """Apply the same RoPE and KV writer to the projection's BF16 scratch prefix."""
     max_rows = _check(kind, max_rows)
-    kv = _check_kv(kv)
+    kv = _check_kv(kv, kind)
     kv_group = _group(kv, kv_group)
     launch = _QkvPost(g, kind, kv, kv_group)
     return compile_program(
@@ -438,7 +465,7 @@ def compile_mimo_producer_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, max
     ``"prefill"``: ``w_qkv`` as E4M3 + per-row scales only, see ``mimo_w8``; ``kv``:
     ``"int8"`` / ``"fp8"`` write 8-bit records, see ``_mimo_kernels``)."""
     max_rows = _check(kind, max_rows)
-    _check_kv(kv)
+    _check_kv(kv, kind)
     if fp8_only is not None:
         return _compile_mimo_producer_w8(g, kind, max_rows, fp8_only, kv, kv_group)
     launch = (_ProducerFp8(g, kind, kv, kv_group) if fp8 else _Producer(g, kind, kv=kv, kv_group=kv_group))
@@ -474,7 +501,8 @@ class _FullAttention:
             heads=g.heads, kv_heads=g.full_kv_heads, tokens=1 if decode else prefill_tokens(g, "full"),
             window=0, paged=True, sink=False, direct=not decode, softmax_scale=g.softmax_scale,
             page_rows=g.page_rows, ring_rows=g.ring_rows, head=g.qk_head_dim, v_head=g.v_head_dim,
-            kv8=_KV8[_check_kv(kv)], kv_group=_group(kv, kv_group))
+            kv8=_KV8.get(kv), kv_group=_group(kv, kv_group),
+            kv_int=kv if kv in GQA_INT_FORMATS else None)
         self.merge = MimoSplitMerge(heads=g.heads, v_head=g.v_head_dim, sink=False) if decode else None
         self.max_splits = int(max_splits)
 
@@ -525,7 +553,8 @@ class _SwaAttention:
             heads=g.heads, kv_heads=g.swa_kv_heads, tokens=1 if route == "decode" else prefill_tokens(g, "swa"),
             window=g.window, paged=False, sink=True, direct=True, softmax_scale=g.softmax_scale,
             page_rows=g.page_rows, ring_rows=g.ring_rows, head=g.qk_head_dim, v_head=g.v_head_dim,
-            kv8=_KV8[_check_kv(kv)], kv_group=_group(kv, kv_group))
+            kv8=_KV8.get(kv), kv_group=_group(kv, kv_group),
+            kv_int=kv if kv in GQA_INT_FORMATS else None)
         self.commit = MimoRingCommit(record=g.record_elems("swa"), ring_rows=g.ring_rows,
                                      record_bytes=record_bytes(g, "swa", kv, kv_group))
 
@@ -573,7 +602,7 @@ def compile_mimo_attention_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, ro
     """GQA attention of ``kind`` for ``rows <= max_rows``; see the module docstring (``kv``
     ``"int8"`` / ``"fp8"``: 8-bit records, see ``_mimo_kernels``)."""
     max_rows = _check(kind, max_rows)
-    _check_kv(kv)
+    _check_kv(kv, kind)
     if route not in ("decode", "prefill"):
         raise ValueError("route is 'decode' or 'prefill'")
     if not 1 <= int(max_splits) <= MAX_SPLITS:
@@ -583,7 +612,7 @@ def compile_mimo_attention_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, ro
     out = Operand("out", torch.bfloat16, f"[rows,{n},{g.v_head_dim}]", "out")
     scratch = Operand("scratch", torch.uint8, "[attention_scratch_bytes]", "scratch")
     if kind == "full":
-        wide = route == "prefill" and kv != "bf16"
+        wide = route == "prefill" and kv in ("fp8", "int8")
         cls = _FullAttentionDecode if route == "decode" else _FullAttentionPrefillWide if wide else _FullAttentionPrefill
         launch = cls(g, route, max_splits, kv, kv_group)
         operands = (q, _kv_operand("kv_cache", g, kind, kv, f"pages*{g.page_rows}", "in", kv_group),

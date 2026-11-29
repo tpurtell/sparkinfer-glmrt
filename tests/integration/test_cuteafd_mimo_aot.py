@@ -225,6 +225,14 @@ def _quantize_records(g, kind, records, kv):
     """Torch 8-bit records of BF16 ``records`` (``_mimo_kernels``: per ``KV_GROUPS[kv]`` dims of each
     head's key and value, FP32 ``amax / 448`` E4M3 or ``amax / 127`` int8)."""
     from b12x.integration.cuteafd.mimo_attention import KV_GROUPS, record_bytes
+    from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, integer_record_layout
+    from b12x.attention._shared.kv_int_quant import pack_gqa_record_torch
+
+    if kv in GQA_INT_FORMATS:
+        G = g.kv_heads(kind)
+        k = records[:, :G * 192].reshape(-1, G, 192).contiguous()
+        v = records[:, G * 192:].reshape(-1, G, 128).contiguous()
+        return pack_gqa_record_torch(k, v, integer_record_layout(G, 192, 128, kv, swa=kind=="swa"))
 
     rows, G, group = records.shape[0], g.kv_heads(kind), KV_GROUPS[kv]
     k = records[:, :G * 192].float().view(rows, G, 192 // group, group)
@@ -251,30 +259,49 @@ def _quantize_records(g, kind, records, kv):
 
 @pytest.mark.parametrize("layer", [0, 1])
 @pytest.mark.parametrize("capacity,rows", [(DECODE, 16), (PREFILL, 1571)])
-def test_mimo_producer_kv8_records(g, layer, capacity, rows):
-    """FP8 records against a torch quantization of the BF16 program's records (same inputs)."""
-    kind = layer_kind(layer)
-    attn = _attention_module(layer)
-    x = _layer_input(layer, rows)
+def test_mimo_producer_kv8_records(layer, capacity, rows):
+    """Physical bytes against a Torch quantization of the BF16 writer's records.
+
+    This gate uses the same real de-interleaved checkpoint weights directly;
+    the separate attention-chain tests own the Transformers module oracle.
+    """
+    require_b12x()
+    from b12x.integration.cuteafd import MIMO_V26_FLASH as g
+    from ._mimo import fused_qkv
+
+    raw = checkpoint_config()
+    kind = "swa" if raw["hybrid_layer_pattern"][layer] else "full"
+    assert raw["num_attention_heads"] == g.heads
+    assert raw["head_dim"] == g.qk_head_dim and raw["v_head_dim"] == g.v_head_dim
+    assert raw["layernorm_epsilon"] == g.norm_eps
+    assert raw["sliding_window"] == g.window
+    weight = torch.cat(fused_qkv(f"model.layers.{layer}.self_attn.qkv_proj.weight",
+                                 g.heads, g.kv_heads(kind), g.qk_head_dim, g.v_head_dim), 0).contiguous()
+    x = rms_norm(golden_rows(max(layer - 1, 0), rows),
+                 tensor(f"model.layers.{layer}.input_layernorm.weight"), eps=g.norm_eps)
     positions = torch.arange(rows, device="cuda") + 7
     slots = torch.randperm(rows + 8, device="cuda")[:rows]
     table = cos_sin(int(positions.max()) + 1, kind, theta=g.rope_theta(kind))
     caches = {}
-    for kv in KVS:
+    modes = KVS + (["i8", "i8:i4", "i4"] if kind == "full" else ["i8"])
+    for kv in modes:
         program = _program("producer", kind=kind, max_rows=capacity, kv=kv)
         caches[kv] = _records(g, kind, kv, rows + 8)
         query = torch.empty((rows, 64, 192), dtype=torch.bfloat16, device="cuda")
-        program.launch(x, positions, slots, table, _qkv(attn), caches[kv], query, _scratch(program, rows),
+        program.launch(x, positions, slots, table, weight, caches[kv], query, _scratch(program, rows),
                        scalars=(rows,))
     torch.cuda.synchronize()
-    for kv in KVS[1:]:
+    for kv in modes[1:]:
         want = _quantize_records(g, kind, caches["bf16"][slots], kv)
         got = caches[kv][slots]
-        same = float((want == got).float().mean())
+        mismatches = int(torch.count_nonzero(want != got))
         unwritten = int(caches[kv][torch.ones(rows + 8, dtype=torch.bool, device="cuda").index_fill_(0, slots, False)]
                         .count_nonzero())
-        print(f"mimo_{kind}_producer {kv} m{capacity} rows={rows}: bytes equal {same:.6f}")
-        assert same == 1.0 and unwritten == 0
+        print(f"mimo_{kind}_producer {kv} m{capacity} rows={rows}: "
+              f"{got.numel() - mismatches}/{got.numel()} bytes equal")
+        # Integer counts and exact tensor equality: a float reduction of an
+        # all-true mask need not round to exactly 1.0 on CUDA.
+        assert torch.equal(want, got) and mismatches == 0 and unwritten == 0
 
 
 class _Sequence:

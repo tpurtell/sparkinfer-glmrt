@@ -96,6 +96,9 @@ def test_mimo_producer_w8(geo, kind, mode, cap, rows, fp8_rows):
     ("flash", "swa", "bf16"), ("flash", "swa", "int8"), ("flash", "swa", "fp8"),
     ("pro", "full", "int8"), ("pro", "swa", "fp8"),
     ("flash_tp2", "swa", "int8"), ("pro_tp2", "full", "bf16"),
+    ("flash", "full", "i8"), ("flash", "full", "i8:i4"),
+    ("flash", "full", "i4"), ("flash", "swa", "i8"),
+    ("pro_tp2", "full", "i4"),
 ])
 @pytest.mark.parametrize("mode,cap,rows,fp8_rows", [
     ("decode", 64, 17, 32), ("prefill", 4096, 65, 0), ("prefill", 4096, 65, 1),

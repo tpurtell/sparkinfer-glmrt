@@ -15,6 +15,8 @@ from b12x._lib.intrinsics import ld_shared_f32, ld_shared_v4_u32, shared_ptr_to_
 from b12x.attention.paged._selected_forward import _cp_async_load_128b_zfill
 from ._fp8_weights import _e4m3x8_scaled_bf16
 
+from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, integer_record_layout
+from b12x.attention._shared.kv_int_quant import KV_INT_LAYOUT_VERSION
 from b12x.attention._shared.contiguous import layout_utils
 from b12x.attention._shared.contiguous.forward import warp_mma_gemm
 from b12x.attention._shared.contiguous.softmax import Softmax
@@ -108,7 +110,9 @@ class MuseGqaAttention(MimoGqaAttention):
         self._resolve(tile, Int32(0), lo, hi, cache, kv_step, page_table, table_base, seq_start, step_first,
                       ring_base, key_addr, key_pos, thread)
         cute.arch.sync_threads()
-        if cutlass.const_expr(self.scaled_records):
+        if cutlass.const_expr(self.int_layout is not None):
+            self._load_int(key_addr, Int32(0), kv_head, s_k, s_v, thread)
+        elif cutlass.const_expr(self.scaled_records):
             # K/V and P are not read by MMA until this ingress completes.
             self._load_scaled(key_addr, kv_head, cache, s_k, s_v, s_p, thread)
         else:
@@ -160,7 +164,7 @@ class FullAttention:
         # Scaling is performed before the softmax, including its BF16 boundary.
         self.attn = MuseGqaAttention(heads=heads, kv_heads=kv_heads, tokens=1, window=0,
             paged=True, sink=False, direct=True, softmax_scale=1.0, head=64, v_head=64,
-            scaled_records=kv_cache == "fp8")
+            scaled_records=kv_cache == "fp8", kv_int=kv_cache if kv_cache in GQA_INT_FORMATS else None)
 
     @cute.jit
     def run(self, q: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer, page_table: cute.Pointer,
@@ -190,7 +194,7 @@ class SwaAttention:
     def __init__(self, heads, kv_heads, ring_rows, window, kv_cache="bf16"):
         self.attn = MuseGqaAttention(heads=heads, kv_heads=kv_heads, tokens=1, window=window,
             paged=False, sink=False, direct=True, softmax_scale=1.0, ring_rows=ring_rows,
-            head=64, v_head=64, scaled_records=kv_cache == "fp8")
+            head=64, v_head=64, scaled_records=kv_cache == "fp8", kv_int=kv_cache if kv_cache in GQA_INT_FORMATS else None)
 
     @cute.jit
     def __call__(self, q: cute.Pointer, kv_step: cute.Pointer, ring: cute.Pointer, positions: cute.Pointer,
@@ -207,6 +211,22 @@ def _check(heads, max_rows):
     return heads // 8
 
 
+def _record_bytes(kv_heads, kind, kv_cache):
+    if kv_cache == "bf16":
+        return kv_heads * 256
+    if kv_cache == "fp8":
+        return kv_heads * 136
+    return integer_record_layout(kv_heads, 64, 64, kv_cache, swa=kind == "swa").record_bytes
+
+
+def _integer_geometry(kv_heads, kind, kv_cache):
+    if kv_cache not in GQA_INT_FORMATS:
+        return {}
+    layout = integer_record_layout(kv_heads, 64, 64, kv_cache, swa=kind == "swa")
+    return dict(kv_layout_version=KV_INT_LAYOUT_VERSION, kv_group=64,
+                k_format=layout.k_fmt, v_format=layout.v_fmt)
+
+
 def attention_scratch_bytes(*args, **kwargs):
     return 1024
 
@@ -221,14 +241,13 @@ def compile_attention_aot(*, heads=128, kind, route, max_rows=4096, ring_rows=61
         raise ValueError("Muse attention requires full/swa and prefill/decode")
     if window <= 0 or ring_rows < window or ring_rows % 64:
         raise ValueError("Muse ring capacity must be page-aligned and at least the positive window")
-    if kv_cache not in ("bf16", "fp8"):
-        raise ValueError("Muse KV cache must be bf16 or fp8")
-    dtype = torch.uint8 if kv_cache == "fp8" else torch.bfloat16
+    record_bytes = _record_bytes(kv_heads, kind, kv_cache)
+    dtype = torch.bfloat16 if kv_cache == "bf16" else torch.uint8
     q = Operand("q", torch.bfloat16, f"[rows,{heads},64]")
     positions = Operand("positions", torch.int64, "[rows]", align=8)
     out = Operand("out", torch.bfloat16, f"[rows,{heads},64]", "out")
     scratch = Operand("scratch", torch.uint8, "[1024]", "scratch")
-    record = kv_heads * (136 if kv_cache == "fp8" else 128)
+    record = record_bytes // 2 if kv_cache == "bf16" else record_bytes
     if kind == "full":
         launch = (FullDecode if route == "decode" else FullPrefill)(heads, kv_heads, kv_cache)
         operands = (q, Operand("kv_cache", dtype, f"[pages*64,{record}]", "inout"),
@@ -248,16 +267,15 @@ def compile_attention_aot(*, heads=128, kind, route, max_rows=4096, ring_rows=61
         geometry=dict(heads=heads, kv_heads=kv_heads, head_dim=64, kind=kind, route=route,
                       max_rows=max_rows, ring_rows=ring_rows, window=window if kind == "swa" else 0,
                       max_splits=1, rows_per_cta=1, kv_cache=kv_cache,
-                      record_bytes=kv_heads * (136 if kv_cache == "fp8" else 256)), scratch={"scratch": lambda rows: 1024})
+                      record_bytes=record_bytes, **_integer_geometry(kv_heads, kind, kv_cache)),
+        scratch={"scratch": lambda rows: 1024})
 
 
 def compile_swa_commit_aot(*, heads=128, max_rows=4096, ring_rows=6144, kv_cache="bf16"):
     kv_heads = _check(heads, max_rows)
-    if kv_cache not in ("bf16", "fp8"):
-        raise ValueError("Muse KV cache must be bf16 or fp8")
-    record_bytes = kv_heads * (136 if kv_cache == "fp8" else 256)
-    dtype = torch.uint8 if kv_cache == "fp8" else torch.bfloat16
-    record = record_bytes if kv_cache == "fp8" else record_bytes // 2
+    record_bytes = _record_bytes(kv_heads, "swa", kv_cache)
+    dtype = torch.bfloat16 if kv_cache == "bf16" else torch.uint8
+    record = record_bytes // 2 if kv_cache == "bf16" else record_bytes
     return compile_program(MimoRingCommit(record=kv_heads * 128, ring_rows=ring_rows,
                                          record_bytes=record_bytes),
         name="muse_swa_commit", operands=(
@@ -267,4 +285,5 @@ def compile_swa_commit_aot(*, heads=128, max_rows=4096, ring_rows=6144, kv_cache
             Operand("seq_first", torch.int32, "[rows]", align=4)),
         scalars=(Scalar("rows"),), key=(heads, ring_rows, max_rows, kv_cache),
         geometry=dict(heads=heads, kv_heads=kv_heads, ring_rows=ring_rows, max_rows=max_rows,
-                      kv_cache=kv_cache, record_bytes=record_bytes))
+                      kv_cache=kv_cache, record_bytes=record_bytes,
+                      **_integer_geometry(kv_heads, "swa", kv_cache)))

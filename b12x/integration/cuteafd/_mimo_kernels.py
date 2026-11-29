@@ -46,6 +46,9 @@ from b12x._lib.intrinsics import (
     st_global_v4_u32,
     st_shared_v4_u32,
 )
+from b12x.attention._shared.gqa_int_cache import (
+    integer_record_layout, load_int_head8, store_int_head_strided32, zero_record_pad,
+)
 from b12x.attention._shared.contiguous import layout_utils
 from b12x.attention._shared.contiguous.forward import warp_mma_gemm
 from b12x.attention._shared.contiguous.softmax import Softmax
@@ -166,15 +169,22 @@ class MimoQkvRope:
     threads = 256
 
     def __init__(self, *, heads: int, kv_heads: int, v_scale: float, head: int = 192, v_head: int = 128,
-                 k_stride: int | None = None, kv8: str | None = None, kv_group: int = 64):
+                 k_stride: int | None = None, kv8: str | None = None, kv_group: int = 64,
+                 kv_int: str | None = None):
         self.heads, self.kv_heads = int(heads), int(kv_heads)
         self.head, self.v_head = int(head), int(v_head)
         if kv8 is not None and kv8 not in KV8_FORMATS:
             raise ValueError(f"kv8 is one of {KV8_FORMATS}")
         self.kv8, self.kv_fp8, self.kv_group = kv8, kv8 is not None, int(kv_group)
+        if kv_int is not None and (kv8 is not None or kv_group != 64):
+            raise ValueError("integer KV requires group 64 and no legacy KV format")
+        self.int_layout = (integer_record_layout(self.kv_heads, head, v_head, kv_int)
+                           if kv_int is not None else None)
         self.k_scales, self.v_scales = fp8_scale_counts(self.kv_group, self.head, self.v_head)
         self.record_bytes = fp8_record_bytes(self.kv_heads, self.kv_group, self.head, self.v_head) if self.kv_fp8 \
             else self.kv_heads * (self.head + self.v_head) * 2
+        if self.int_layout is not None:
+            self.record_bytes = self.int_layout.record_bytes
         # Key heads are k_stride apart in qkv (zero padding past each 192-wide key).
         self.k_stride = self.head if k_stride is None else int(k_stride)
         self.v_scale = float(v_scale)
@@ -230,7 +240,12 @@ class MimoQkvRope:
                 d = Int64(2 * ROPE_HALF) + Int64(idx % Int32(pass_width))
                 query[token, h * Int64(self.head) + d] = qkv[token, h * Int64(self.head) + d]
         slot = Int64(slots[token])
-        if const_expr(self.kv_fp8):
+        if const_expr(self.int_layout is not None):
+            if slot >= Int64(0):
+                rec = Int64(cache.toint()) + slot * Int64(self.record_bytes)
+                self._record_fp8(qkv, token, rec, cs, tidx)
+                zero_record_pad(rec, tidx, self.int_layout)
+        elif const_expr(self.kv_fp8):
             if slot >= Int64(0):
                 self._record_fp8(qkv, token, Int64(cache.toint()) + slot * Int64(self.record_bytes), cs, tidx)
         elif slot >= Int64(0):
@@ -265,8 +280,8 @@ class MimoQkvRope:
 
     @cute.jit
     def _record_fp8(self, qkv: cute.Tensor, token: Int64, record: Int64, cs: cute.Pointer, tidx: Int32):
-        """The token's FP8 record: one warp per (KV head, key | value); lane ``l`` holds dims
-        ``l + 32 j`` (RoPE pairs stay in one lane), BF16-rounded, then E4M3 per scale group."""
+        """Quantized record: one warp per (KV head, key | value); lane ``l`` holds dims
+        ``l + 32 j`` (RoPE pairs stay in one lane), BF16-rounded before quantization."""
         warp_id = tidx // Int32(32)
         lane = tidx % Int32(32)
         k0 = Int64(self.q_width)
@@ -291,16 +306,22 @@ class MimoQkvRope:
                 vals[1] = _bf16(x2 * cos_v + x1 * sin_v)
                 for j in cutlass.range_constexpr(2, k_per):
                     vals[j] = Float32(qkv[token, src + Int64(32 * j) + Int64(lane)])
-                self._store_fp8(vals, k_per, record + h * Int64(self.head), k_scales + h * Int64(4 * self.k_scales),
-                                lane)
+                if const_expr(self.int_layout is not None):
+                    store_int_head_strided32(vals, record, unit, lane, self.int_layout, True)
+                else:
+                    self._store_fp8(vals, k_per, record + h * Int64(self.head), k_scales + h * Int64(4 * self.k_scales),
+                                    lane)
             elif unit < Int32(units):
                 h = Int64(unit - Int32(self.kv_heads))
                 vals = cute.make_rmem_tensor(cute.make_layout((v_per,)), Float32)
                 for j in cutlass.range_constexpr(v_per):
                     vals[j] = _bf16(Float32(qkv[token, v_src + h * Int64(self.v_head) + Int64(32 * j) + Int64(lane)])
                                     * Float32(self.v_scale))
-                self._store_fp8(vals, v_per, record + Int64(self.kv_heads * self.head) + h * Int64(self.v_head),
-                                v_scales + h * Int64(4 * self.v_scales), lane)
+                if const_expr(self.int_layout is not None):
+                    store_int_head_strided32(vals, record, Int32(h), lane, self.int_layout, False)
+                else:
+                    self._store_fp8(vals, v_per, record + Int64(self.kv_heads * self.head) + h * Int64(self.v_head),
+                                    v_scales + h * Int64(4 * self.v_scales), lane)
 
     @cute.jit
     def _store_fp8(self, vals: cute.Tensor, per: cutlass.Constexpr, dst: Int64, scale_dst: Int64, lane: Int32):
@@ -369,12 +390,16 @@ class MimoGqaAttention:
     def __init__(self, *, heads: int, kv_heads: int, tokens: int, window: int, paged: bool, sink: bool,
                  direct: bool, softmax_scale: float, page_rows: int = 64, ring_rows: int = 256,
                  head: int = 192, v_head: int = 128, kv_warps: int = 4, kv8: str | None = None,
-                 kv_group: int = 64, contiguous: bool = False):
+                 kv_group: int = 64, contiguous: bool = False, kv_int: str | None = None):
         self.heads, self.kv_heads = int(heads), int(kv_heads)
         self.contiguous = bool(contiguous)
         if kv8 is not None and kv8 not in KV8_FORMATS:
             raise ValueError(f"kv8 is one of {KV8_FORMATS}")
         self.kv8, self.kv_fp8, self.kv_group = kv8, kv8 is not None, int(kv_group)
+        if kv_int is not None and (kv8 is not None or kv_group != 64):
+            raise ValueError("integer KV requires group 64 and no legacy KV format")
+        self.int_layout = (integer_record_layout(self.kv_heads, head, v_head, kv_int)
+                           if kv_int is not None else None)
         self.group = self.heads // self.kv_heads
         self.tokens = int(tokens)
         self.window = int(window)
@@ -386,6 +411,10 @@ class MimoGqaAttention:
         self.k_scales, self.v_scales = fp8_scale_counts(self.kv_group, self.head, self.v_head)
         self.record_bytes = fp8_record_bytes(self.kv_heads, self.kv_group, self.head, self.v_head) if self.kv_fp8 \
             else self.record * 2
+        if self.int_layout is not None:
+            self.record_bytes = self.int_layout.record_bytes
+            if contiguous or (window > 0 and kv_int != "i8"):
+                raise ValueError("integer attention requires paged or i8 ring storage")
         self.tile_n = 16 * int(kv_warps)
         self.qk_warps = _ceil(self.tokens * self.group, 16)
         # Wide compact decode prefetches both K/V into registers. Multi-query
@@ -418,13 +447,13 @@ class MimoGqaAttention:
         # and fuse sink prefetch + softmax.finalize into the last tile's QK phase before wait_v.
         # Subclasses (e.g. MuseGqaAttention) override _tile and must stay on the _tile path.
         self.pipe2 = (type(self) is MimoGqaAttention and self.tokens == 1 and self.window > 0
-                      and not self.kv_fp8 and not self.paged and self.direct
+                      and not self.kv_fp8 and self.int_layout is None and not self.paged and self.direct
                       and self.window <= 2 * self.tile_n and self.threads >= 2 * self.tile_n)
 
     def key(self) -> tuple:
         return (self.heads, self.kv_heads, self.tokens, self.window, self.paged, self.sink, self.direct,
                 self.softmax_scale, self.page_rows, self.ring_rows, self.head, self.v_head, self.tile_n,
-                self.kv8, self.kv_group, self.contiguous)
+                self.kv8, self.kv_group, self.contiguous) + ((self.int_layout,) if self.int_layout is not None else ())
 
     def _tiled_mma_qk(self):
         return cute.make_tiled_mma(warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16)), (self.qk_warps, 1, 1),
@@ -505,7 +534,10 @@ class MimoGqaAttention:
             self._resolve(tile, buf, lo, hi, cache, kv_step, page_table, table_base, seq_start, step_first,
                           ring_base, key_addr, key_pos, thread)
             cute.arch.sync_threads()
-            self._load_bf16(key_addr, kv_head, cache, s_k, s_v, buf=buf)
+            if const_expr(self.int_layout is not None):
+                self._load_int(key_addr, buf, kv_head, s_k, s_v, thread)
+            else:
+                self._load_bf16(key_addr, kv_head, cache, s_k, s_v, buf=buf)
             cute.arch.sync_threads()
         self._mask(buf, token_pos, key_pos, s_p, s_scale, thread, tiled_mma_qk, tiled_mma_pv, r_q, r_k, r_p, r_v,
                    c_q, c_k, c_p, c_v, cs_q, cs_k, cs_p, cs_v, acc_o, softmax, is_first)
@@ -619,6 +651,22 @@ class MimoGqaAttention:
         cute.arch.cp_async_commit_group()
         if const_expr(wait):
             cute.arch.cp_async_wait_group(0)
+
+    @cute.jit
+    def _load_int(self, key_addr: cute.Tensor, buf: Int32, kv_head: Int32,
+                  s_k: cute.Tensor, s_v: cute.Tensor, thread: Int32):
+        # Direct widen into the same swizzled BF16 tiles used by native MMA.
+        for plane in cutlass.range_constexpr(2):
+            width = self.head if plane == 0 else self.v_head
+            tile = s_k if plane == 0 else s_v
+            for it in cutlass.range_constexpr(self.tile_n * (width // 8) // self.threads):
+                linear = thread + Int32(it * self.threads)
+                token = linear // Int32(width // 8)
+                dim = (linear % Int32(width // 8)) * Int32(8)
+                base = Int64(key_addr[buf, token])
+                b0, b1, b2, b3 = load_int_head8(base, kv_head, dim, self.int_layout, plane == 0)
+                st_shared_v4_u32(shared_ptr_to_u32(tile.iterator + cute.crd2idx((token, dim),
+                                                                              tile.layout)), b0, b1, b2, b3)
 
     @cute.jit
     def _load_raw(self, key_addr: cute.Tensor, buf: Int32, kv_head: Int32, cache: cute.Pointer, raw: cute.Tensor,
