@@ -209,7 +209,10 @@ def make_smem_layout(traits: UnifiedMLATraits) -> SmemLayout:
         kv_smem_stride = 2 * (traits.d_nope + (d_rope if traits.packed_bf16_decode else 0))
     q_nope_stride = traits.q_nope_stride
     if traits.packed_record_smem:
-        bufs = 2 if (2 * bi * kv_smem_stride + 23552 <= 101376) else 1
+        # 23552 bytes cover everything but the record buffers with a fully
+        # staged BF16 Q; a register-resident Q prefix returns its share.
+        fixed = 23552 - 2 * hpb * traits.q_reg_prefix
+        bufs = 2 if (2 * bi * kv_smem_stride + fixed <= 101376) else 1
     else:
         bufs = 1 if traits.pv_bf16 and not traits.glm_record_ring else _KV_BUF_COUNT
 

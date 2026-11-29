@@ -280,6 +280,9 @@ class _Decode:
             from dataclasses import replace
             from b12x.attention._shared.mla.traits import with_bf16_attention
             traits = replace(with_bf16_attention(traits), q_nope_stride=traits.d_nope + 8)
+        if self.kv_layout.content_fmt in ("i8", "i4"):
+            from b12x.attention._shared.mla.traits import with_int_decode_record_ring
+            traits = with_int_decode_record_ring(traits)
         layout = make_smem_layout(traits)
         hpb = int(traits.hpb)
         if self.heads % hpb:

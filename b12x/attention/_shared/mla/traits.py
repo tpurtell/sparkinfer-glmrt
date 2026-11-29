@@ -116,6 +116,9 @@ class UnifiedMLATraits:
     latent_scales_offset: int = 0
     latent_zps_offset: int = 0
     packed_record_smem: bool = False
+    # Leading Q features a decode warp keeps as register A fragments instead of
+    # staging them (whole 64-wide groups; the staged Q row starts after them).
+    q_reg_prefix: int = 0
 
 
 def make_unified_traits(
@@ -587,4 +590,26 @@ def resolve_unplanned_traits(
             "sparse MLA cache record width does not match its recipe: "
             f"got {int(record_bytes)}, expected {int(traits.kv_gmem_stride)}"
         )
+    return traits
+
+
+def with_int_decode_record_ring(traits: UnifiedMLATraits) -> UnifiedMLATraits:
+    """Smallest register-resident Q prefix that lets two K1 int record buffers fit.
+
+    Decode alternates two whole-record buffers so the producer gathers a tile
+    while math consumes the previous one. A 672-byte ``i8:bf16`` record needs
+    8 KiB more than the SM120 carveout leaves beside a fully staged Q, so its
+    first 256 Q features move to registers. The choice is a function of the
+    record geometry alone.
+    """
+    if int(traits.scale_format) not in (
+        int(ScaleFormat.INT8_ASYM_G64), int(ScaleFormat.INT4_ASYM_G64)
+    ):
+        return traits
+    from .smem import make_smem_layout
+
+    for prefix in (0, 64, 128, 192, 256):
+        arm = replace(traits, q_reg_prefix=prefix, q_nope_stride=traits.q_nope_stride - prefix)
+        if make_smem_layout(arm).kv_bufs == 2:
+            return arm
     return traits
