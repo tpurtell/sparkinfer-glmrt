@@ -63,11 +63,10 @@ def rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 def _modeling():
-    try:
-        require_module("transformers")
-        from transformers.models.qwen4_exp import modeling_qwen4_exp as ref
-    except ImportError:
-        pytest.skip("transformers with qwen4_exp is not importable")
+    # Skip only when transformers is absent; an installed build without
+    # qwen4_exp, or one that fails to import, is a real failure.
+    require_module("transformers")
+    from transformers.models.qwen4_exp import modeling_qwen4_exp as ref
     return ref
 
 

@@ -30,7 +30,6 @@ def test_vendor_fma_preserves_runtime_row_reuse_and_previous_mismatch():
     require_b12x()
     require_module("sglang")
     from sglang.srt.models.kimi_k3_vl import Rope2DPosEmbRepeated
-    require_module("sglang")
     from sglang.kernels.ops.attention.vision_rope import apply_fused_qk_complex_rope
     from b12x.integration.cuteafd.vision_vendor_rotary import compile_vendor_vision_qkv_rotary_aot
     from b12x._lib.runtime_control import kernel_resolution_guard

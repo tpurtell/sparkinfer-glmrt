@@ -60,7 +60,6 @@ class Layer:
     def __init__(self, layer: int):
         require_module("transformers")
         from transformers import AutoConfig
-        require_module("transformers")
         from transformers.models.qwen4_exp import modeling_qwen4_exp as ref
 
         self.ref = ref
