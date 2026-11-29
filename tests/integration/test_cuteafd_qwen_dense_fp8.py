@@ -147,6 +147,7 @@ def test_native_dense_fp8_producer_matches_bf16_projection_kv_bytes(rows, kv_for
     outputs = []
     post = compile_qwen_dense_post_aot(g, max_rows=4096, kv_format=kv_format)
     for program, weights in ((native, (fp8, scales)), (reference, (weight,))):
+        x.abs_()
         cache = torch.full((2 * rows, g.kv_record_bytes(kv_format)), 0xA5, device="cuda", dtype=torch.uint8)
         query = torch.empty(rows, g.heads, g.head_dim, device="cuda", dtype=torch.bfloat16)
         gate = torch.empty(rows, g.heads * g.head_dim, device="cuda", dtype=torch.bfloat16)
@@ -170,10 +171,25 @@ def test_native_dense_fp8_producer_matches_bf16_projection_kv_bytes(rows, kv_for
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             split()
+        x.neg_()  # Preserve exact FP8/BF16 projection inputs, but change them.
+        split_cache.fill_(0xA5); cache.fill_(0xA5)
+        split_query.fill_(float("nan")); split_gate.fill_(float("nan"))
         graph.replay()
+        program.launch(x, *weights, q_norm, k_norm, positions, slots, cache, query, gate,
+                       scratch, scalars=[rows])
         torch.cuda.synchronize()
         for actual, expected in zip((split_cache, split_query, split_gate), outputs[-1]):
             assert torch.equal(actual, expected)
+        if rows == 3:
+            width = g.kv_record_bytes(kv_format)
+            high_slot = (1 << 31) // width + 1
+            high = torch.empty((high_slot + 2 * rows, width), device="cuda", dtype=torch.uint8)
+            high[high_slot:].fill_(0xA5)
+            slots[:-1].add_(high_slot)
+            post.launch(split_scratch, q_norm, k_norm, positions, slots, high,
+                        split_query, split_gate, scalars=[rows])
+            assert torch.equal(high[high_slot:], cache)
+            slots[:-1].sub_(high_slot)
     for actual, expected in zip(outputs[0], outputs[1]):
         assert torch.equal(actual, expected)
     assert torch.all(outputs[0][0][1::2] == 0xA5)

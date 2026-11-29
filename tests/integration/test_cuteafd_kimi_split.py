@@ -161,8 +161,9 @@ def test_stock_mla_producer_split_bitwise(capacity, rows, heads, kv_cache, norm_
     slots = torch.arange(rows - 1, -1, -1, dtype=torch.int64, device="cuda")
     if rows > 1:
         slots[-1] = -1
-    cache = (torch.full((rows, 656), 173, device="cuda", dtype=torch.uint8)
-             if kv_cache == "fp8" else rand(rows, 576))
+    width = 656 if kv_cache == "fp8" else 576
+    dtype = torch.uint8 if kv_cache == "fp8" else torch.bfloat16
+    cache = torch.full((rows, width), 173, device="cuda", dtype=dtype)
     cref = cache.clone()
     q, qr = empty(rows, heads, 576), empty(rows, 1536)
     ref, resid = torch.empty_like(q), torch.empty_like(qr)
@@ -182,8 +183,26 @@ def test_stock_mla_producer_split_bitwise(capacity, rows, heads, kv_cache, norm_
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         run()
-    graph.replay(); graph.replay()
-    same(qr, resid); same(cache, cref); same(q, ref)
+    for _ in range(2):
+        x.copy_(rand(rows, 7168))
+        qr.fill_(float("nan")); q.fill_(float("nan"))
+        cache.fill_(173); cref.fill_(173)
+        graph.replay()
+        fused.launch(x, slots, w, qn, kn, wb, uk, cref, ref, resid, fs, scalars=(rows,))
+        same(qr, resid); same(cache, cref); same(q, ref)
+        if rows > 1:
+            assert torch.all(cache[0] == 173)  # Slot 0 is skipped by the -1 row.
+
+    if capacity == 128 and heads == 48 and norm_eps == 1e-6:
+        high_slot = (1 << 31) // width + 1
+        high = torch.empty((high_slot + rows, width), device="cuda", dtype=dtype)
+        high[high_slot:].fill_(173)
+        slots[:-1].add_(high_slot)
+        packed = ss[:rows * 2112 * 2].view(torch.bfloat16)
+        qkv.launch(x, w, packed, scalars=(rows,))
+        rank.launch(packed, qn, kn, slots, qr, high, scalars=(rows,))
+        same(high[high_slot:], cref)
+        same(qr, resid)
 
 
 @pytest.mark.parametrize("rows", [1, 16, 64, 4096])

@@ -230,6 +230,25 @@ def test_qwen4_split_attention_producer_matches_fused_bytes(kv_format, recipe, c
         for a, b in zip(old, new):
             assert torch.equal(a, b)
 
+    if recipe == "bf16":
+        stride = g.page_rows * g.kv_record_bytes(kv_format)
+        # Both the record pool and the BF16 token-key pool need valid high offsets.
+        high_page = max((1 << 31) // stride, (1 << 31) // (g.page_rows * 256)) + 1
+        high_slot = high_page * g.page_rows
+        high_kv = torch.empty((high_page + pages, stride), device="cuda", dtype=torch.uint8)
+        high_keys = torch.empty((high_slot + pages * g.page_rows, 128), device="cuda", dtype=torch.bfloat16)
+        high_index = torch.empty_like(high_keys)
+        high_kv[high_page:].fill_(17)
+        high_keys[high_slot:].fill_(17)
+        high_index[high_slot:].fill_(17)
+        kv_slots[kv_slots >= 0] += high_slot
+        pool_slots[pool_slots >= 0] += high_slot
+        projection.launch(x, *weights, scratch, scalars=scalars)
+        post.launch(scratch, *norms, rope, block_rope, kv_slots, pool_slots,
+                    high_kv, high_keys, high_index, *new[3:], scalars=[rows])
+        for a, b in zip((high_kv[high_page:], high_keys[high_slot:], high_index[high_slot:], *new[3:]), old):
+            assert torch.equal(a, b)
+
 
 def _producer_case(rows, cap, fp8_rows):
     g = _g()

@@ -200,6 +200,16 @@ def test_flash_rank_norm_shared_writer_matches_head_split_bitwise(cap, rows):
     same(cache, cref)
     assert torch.all(cache[rows-1:] == 173)
 
+    if cap == 64:
+        high_slot = ((1 << 31) // full.record_bytes // 64 + 1) * 64
+        high = torch.empty((high_slot + cache.shape[0], full.record_bytes),
+                           device="cuda", dtype=torch.uint8)
+        high[high_slot:].fill_(173)
+        slots[:-1].add_(high_slot)
+        canonical.launch(qa, ka, qn, kn, slots, qr, high, ns, scalars=(rows,))
+        same(high[high_slot:], cref)
+        same(qr, ref)
+
 
 @pytest.mark.parametrize("heads", [32, 64])
 @pytest.mark.parametrize("stage", ["absorb", "values"])

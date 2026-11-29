@@ -150,6 +150,17 @@ def test_mimo_split_qkv_matches_fused_bytes(geo, kind, kv, mode, cap, rows, fp8_
         assert torch.equal(new_cache, old_cache)
         assert torch.all(new_cache[-1] == 17)
 
+    if geo == "flash" and mode == "decode":
+        # Initialize and compare only the live tail of a large serving pool.
+        high_slot = (1 << 31) // width + 1
+        high = torch.empty((high_slot + rows, width), device="cuda", dtype=dtype)
+        high[high_slot:].fill_(17)
+        slots[:-1].add_(high_slot)
+        projection.launch(x, w8, scale, scratch, scalars=[rows, fp8_rows])
+        post.launch(scratch, positions, table, slots, new_q, high, scalars=[rows])
+        assert torch.equal(high[high_slot:], old_cache)
+        assert torch.equal(new_q, old_q)
+
 
 @pytest.mark.parametrize("geo", ["flash", "pro", "pro_tp2"])
 @pytest.mark.parametrize("mode,cap,rows,fp8_rows", CASES)

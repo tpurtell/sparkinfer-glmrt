@@ -258,7 +258,7 @@ def compile_qwen4_attn_projection_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, m
             Operand("scratch", torch.uint8, "[attn_producer_scratch_bytes]", "scratch"),
         ),
         scalars=w8_scalars(prefill) if fp8_only is not None else (Scalar("rows"),),
-        key=(max_rows, fp8_only, fp8, launch.proj.key()), geometry=geometry,
+        key=(g.attn_in_width, g.hidden, max_rows, fp8_only, fp8, launch.proj.key()), geometry=geometry,
         scratch={"scratch": lambda rows: attn_producer_scratch_bytes(g, rows)
                  + (launch.proj.prefill_scratch_bytes(rows) if fp8_only is not None else 0)},
     )
