@@ -80,9 +80,8 @@ recurrent decode), `sequence.gdn_prefill` (research-only scalar-gated prefill;
 see [GDN prefill](docs/gdn-prefill.md)), `sequence.kda_prefill` (KDA prefill),
 `sequence.mtp_feedback` (MTP token/multi-stream feedback fusion),
 `quantization.{nvfp4,mxfp8}` (row quantizers), `comm.roce` (RoCEnante: one-shot
-RDMA all-reduce/all-gather for multi-node DGX Spark TP, see `docs/rocenante.md`),
-and `comm.pcie` (IPC-backed PCIe
-collectives). The Qwen3.8-Flash-Next QSA, HyperConnection, PLE, GDN decode,
+RDMA all-reduce/all-gather for multi-node DGX Spark TP, see `docs/rocenante.md`).
+The Qwen3.8-Flash-Next QSA, HyperConnection, PLE, GDN decode,
 and MTP feedback Triton implementations are correctness references and are
 not throughput-qualified production kernels.
 `sequence.engram` implements V4.1's compressed-token, DEAD-bounded n-gram
@@ -193,101 +192,12 @@ The [RAM investigation record](validation/deepseek_v41/ram_engram.json) retains
 successful shard/replay smoke checks but is marked unsafe after a later host OOM.
 Use SSD storage while full-RAM peak memory remains unqualified.
 
-`comm.pcie.PCIeDmaAllReduce.prepare_eager_replay(dtype, max_elements=...)`
-prepares a lossless graph for a planned element bound. A larger FP32 workspace
-does not inflate the BF16 replay size. Exact-capacity eager inputs use fixed
-staging buffers; other supported sizes use raw DMA instead of transferring
-padding. Outputs remain independent. All ranks prepare the same dtype bounds
-before capture; compressed wire modes and outer captures keep their existing paths.
-
-`b12x` owns planning, scratch layout, and startup selection, so serving stacks only supply
-metadata and capacity limits.
-
-## Using it
-
-Native execution follows one lifecycle: a plan declares the work, a session
-prepares it, and the family binds and runs from the prepared plan. A plan
-allocates no CUDA storage and compiles nothing. The component owns its legal
-configurations, default, compiler extraction and memory formulas.
-
-```python
-import torch
-from b12x.gemm import bf16_gemv
-from b12x.preparation import PreparationSession, PreparedCall
-
-def main():
-    x = torch.randn(1, 4096, device="cuda", dtype=torch.bfloat16)
-    weight = torch.randn(8, 4096, device="cuda", dtype=torch.bfloat16)
-    plan = bf16_gemv.plan(bf16_gemv.query_from_call(x, weight))
-    request = plan.request(
-        name="small_linear",
-        prepare_call=lambda state: PreparedCall(run=lambda: state.run(x, weight)),
-    )
-    with PreparationSession(device=x.device) as session:
-        session.prepare((request,))
-        y = bf16_gemv.mm(x, weight, plan=plan)
-        torch.cuda.synchronize()
-        print(y.shape)  # torch.Size([1, 8])
-
-if __name__ == "__main__":
-    main()
-```
-
-The callback receives the selected component's private materialized state and
-returns a `PreparedCall` that runs the real operation with actual parameters.
-Multi-candidate search needs a representative activation producer; stateful
-calls restore touched state after trials. Public `bind` and functional entry
-points take the plan.
-
-Cache misses autotune by default. A valid explicit config pin wins; completed
-cached choices are reused. Disabled or cancelled search still prepares the
-validated default. Fixed operations prime without a race. Families that opt
-into sharing prepare one state for equal declarations.
-
-An unprepared plan is materialized with its default configuration on first
-use, with a warning; after `session.freeze()` or during a CUDA graph capture
-that is an error. Exact-M paths prepare every planned count.
 Capture under `session.capture()`, keep the plans alive for the graph lifetime,
 and destroy graphs before `session.release(plan)` or closing the session.
 
 See [GPU preparation and startup autotuning](docs/gpu-profiles.md) for the
 selection, memory, cooperative startup and vLLM integration contracts. Prefer
 the Python component API over private `b12x::` custom ops.
-
-## PCIe DMA wire modes
-
-`PCIeDmaAllReduce` can compress eligible BF16 all-reduces. Configure it with
-`B12X_PCIE_DMA_FP8`, or pass the same value as the `fp8=` constructor
-argument. Integrations such as vLLM can forward their own launch setting to
-that constructor.
-
-| Mode | Reduce-scatter | All-gather | When to use it |
-|---|---|---|---|
-| `0` | BF16 ring | BF16 ring | Unquantized baseline |
-| `ag` | BF16 ring | block E4M3 ring | Limit E4M3 quantization to the final broadcast |
-| `ring` | block E4M3 ring, requantized per hop | block E4M3 ring | Compress both phases with the neighbor ring |
-| `a2a` | block E4M3 scatter with FP32 accumulation | block E4M3 broadcast | Quantize each input once and overlap direct peer transfers |
-| `i8` | BF16 ring | block INT8 ring | Limit INT8 quantization to the final broadcast |
-| `i8_ring` | block INT8 ring, requantized per hop | block INT8 ring | Compress both phases with the INT8 codec |
-| `i8_a2a` | block INT8 scatter with FP32 accumulation | block INT8 broadcast | Use the quantize-once all-to-all topology with INT8 |
-| `mx` | BF16 ring | MXFP8 ring | Limit MXFP8 quantization to the final broadcast |
-| `mx_ring` | MXFP8 ring, requantized per hop | MXFP8 ring | Compress both phases with standard E4M3/E8M0 MXFP8 |
-| `mx_a2a` | MXFP8 scatter with FP32 accumulation | MXFP8 broadcast | Use the quantize-once all-to-all topology with MXFP8 |
-
-Every compressed mode uses 132 bytes per 128 values instead of 256 bytes for
-BF16, a 48.4% wire-byte reduction. E4M3 and INT8 store one FP32 scale per 128
-values; MXFP8 stores four E8M0 scales, one per 32 values. These modes are most
-useful for large prefill collectives on PCIe-only multi-GPU systems where peer
-transport is the bottleneck; they do not change the KV-cache format and usually
-do not affect small decode collectives. Choose a codec by model quality gates,
-then benchmark the ring and all-to-all variants on the target PCIe topology.
-
-Compressed transport requires BF16 input and a per-rank shard divisible by
-128 elements; other shapes use the BF16 path:
-
-```bash
-B12X_PCIE_DMA_FP8=i8_ring python -m your_server
-```
 
 Specializations follow static geometry, dtype, planned capacity and
 device/toolchain identity. Prepare the declared operations with real inputs,

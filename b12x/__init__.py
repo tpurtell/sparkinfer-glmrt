@@ -2,8 +2,8 @@
 
 CuTe-DSL and Triton kernels for NVFP4/MXFP4/MXFP8 GEMM, fused MoE, attention
 (paged, dense/sparse/compressed MLA, DSA indexing, and QSA decode),
-quantization, multi-stream residual mixing, recurrent/sequence features, and
-PCIe collectives. One grammar everywhere:
+quantization, multi-stream residual mixing and recurrent/sequence features.
+One grammar everywhere:
 
 - ops live at ``b12x.<group>.<op>`` and declare themselves via ``META``;
 - operations declare ``Plan`` values without allocating or compiling;
@@ -42,7 +42,6 @@ _OPS: tuple[str, ...] = (
     "attention.mla_compress",
     "attention.qsa",
     "attention.varlen",
-    "comm.pcie",
     "comm.roce",
     "gemm.bf16_gemv",
     "gemm.bf16_vocab_projection",

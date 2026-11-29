@@ -376,7 +376,7 @@ class RoceOneshotAllReduce:
         max_gather_bytes: int = DEFAULT_MAX_GATHER_BYTES,
         **_ignored: Any,
     ) -> "RoceOneshotAllReduce":
-        """Mirror ``comm.pcie.AllReduce.from_exchange_group``; PCIe-only knobs are ignored."""
+        """Build from an exchange group; knobs of other fabrics are ignored."""
 
         capacity = max(int(max_size), int(eager_buffer_bytes or 0))
         return cls(

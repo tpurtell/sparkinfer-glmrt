@@ -27,7 +27,7 @@ NAMES = {
     "gemm": ("mxfp8_linear", "blockscaled", "mm", "wo_projection", "bf16_gemv"),
     "moe": ("fused_moe", "ep_moe"), "norm": ("mhc", "hyperconnection"),
     "sequence": ("gdn_decode", "ple", "gdn_prefill"), "quantization": ("nvfp4", "mxfp8"),
-    "comm": ("pcie",),
+    "comm": ("roce",),
 }
 
 

@@ -60,7 +60,7 @@ pass the wait before a slower block has staged).
 ## Interface
 
 `AllReduce.from_exchange_group(exchange_group=<gloo group>, device=..., max_size=,
-max_gather_bytes=)` mirrors `comm.pcie.AllReduce`: `should_allreduce`,
+max_gather_bytes=)` exposes `should_allreduce`,
 `all_reduce`, `should_all_gather`, `all_gather(inp, dim=)`,
 `prepare(dtypes, padded_gather=)` (compile and allocate before graph capture),
 `for_stream`, `capture`, `check_health`, `poisoned`, `close`. `API_VERSION` is

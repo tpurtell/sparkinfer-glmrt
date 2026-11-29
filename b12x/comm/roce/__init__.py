@@ -5,7 +5,7 @@ one GPU per node.  The GB10's unified memory lets the NIC RDMA-write straight
 into pinned host memory that the GPU kernel then reads in place, so no
 GPUDirect RDMA (dmabuf/peermem) support is required.
 
-``AllReduce`` mirrors the ``comm.pcie.AllReduce`` surface (``from_exchange_group``,
+``AllReduce`` keeps the ``AllReduce`` surface (``from_exchange_group``,
 ``should_allreduce``, ``all_reduce``, ``for_stream``, ``capture``, ``close``) plus
 ``should_all_gather``/``all_gather`` for dim-0 and last-dim concatenation, so
 integrations can dispatch to it behind the same adapter.  See

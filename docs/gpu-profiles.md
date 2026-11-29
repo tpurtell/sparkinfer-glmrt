@@ -369,10 +369,7 @@ These nested totals must not be added together.
 
 ## Native benchmark consumers
 
-`benchmarks/benchmark_startup_autotuner.py` uses the same declarations and
-session with explicit retained benchmark calls. Its optional group subsets are
-diagnostics, not full-model serving acceptance. `benchmarks/startup_quality.py`
-independently checks complete eligible sets, numerical correctness and
+`benchmarks/startup_quality.py` checks complete eligible sets, numerical correctness and
 selection regret through cache-only pinned sessions. Fixed paths receive
 numerical qualification rather than fictitious races.
 

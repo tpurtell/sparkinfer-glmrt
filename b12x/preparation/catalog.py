@@ -52,7 +52,6 @@ TUNING_COMPONENTS = (
     KernelTuningRegistration(op_qualname='gemm.blockscaled', contract_ref='b12x.gemm.blockscaled._tuning:TUNING', variant='default'),
     KernelTuningRegistration(op_qualname='sequence.gdn_prefill', contract_ref='b12x.sequence.gdn_prefill._tuning:TUNING', variant='default'),
     KernelTuningRegistration(op_qualname='sequence.kda_prefill', contract_ref='b12x.sequence.kda_prefill._tuning:TUNING', variant='default'),
-    KernelTuningRegistration(op_qualname='comm.pcie', contract_ref='b12x.comm.pcie._tuning:TUNING', variant='default'),
     KernelTuningRegistration(op_qualname='comm.roce', contract_ref='b12x.comm.roce._tuning:TUNING', variant='default'),
     KernelTuningRegistration(op_qualname='gemm.bf16_gemv', contract_ref='b12x.gemm.bf16_gemv._tuning:TUNING', variant='default'),
     KernelTuningRegistration(op_qualname='gemm.bmm', contract_ref='b12x.gemm._bmm._tuning:TUNING', variant='default'),

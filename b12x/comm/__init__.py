@@ -1,8 +1,5 @@
 """Communication ops for b12x.
 
-- ``pcie``: collectives for consumer PCIe fabrics (no NVLink) — one-shot and
-  DMA/CE-ring all-reduce, FP8-transport two-shot reduce-scatter, and the DCP
-  attention all-to-all with fused LSE merge.
 - ``roce`` (RoCEnante): one-shot RDMA all-reduce and all-gather for tensor
   parallelism across DGX Spark nodes over their ConnectX-7 RoCE ports.
 """
@@ -12,7 +9,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-_OP_MODULES = ("pcie", "roce")
+_OP_MODULES = ("roce",)
 
 
 def __getattr__(name: str) -> Any:
