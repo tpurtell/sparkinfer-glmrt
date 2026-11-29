@@ -20,6 +20,7 @@ from b12x.moe._shared.kernels.reference import (
 )
 
 from tests._reference.helpers import (
+    default_tp_moe_decode_config,
     prepare_tp_moe_fp4_experts,
     require_b12x,
     swizzle_block_scale_reference,
@@ -323,6 +324,8 @@ def _prepare_and_bind(
             route_num_experts=0,
             swiglu_limit=swiglu_limit,
             frozen=True,
+            decode_config=default_tp_moe_decode_config(
+                experts.plan, quant_mode=quant_mode, num_tokens=int(inputs.a.shape[0]), num_topk=num_topk, device=inputs.a.device, swiglu_limit=swiglu_limit),
         )
     )
     scratch = tuple(
@@ -1321,6 +1324,8 @@ def test_standard_moe_glm53_tp4_nvfp4_multishape_graph_replay(
                 route_num_experts=0,
                 swiglu_limit=10.0,
                 frozen=True,
+                decode_config=default_tp_moe_decode_config(
+                    owner.experts.plan, quant_mode="nvfp4", num_tokens=tokens, num_topk=topk, device=owner.experts.w1_fp4.device, swiglu_limit=10.0),
             )
         )
         output_nbytes = tokens * hidden_size * torch.bfloat16.itemsize

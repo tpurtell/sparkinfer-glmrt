@@ -19,6 +19,7 @@ from b12x.moe.fused_moe._impl import (
     prepare_b12x_fp4_moe_weights,
 )
 from b12x.moe._shared.execution import PreparedWeightLayout
+from tests._reference.helpers import default_tp_moe_decode_config
 from b12x.moe._shared.kernels.w4a8.weights import repack_w4a8_weights
 def _weight_plan(
     quant_mode: str = "nvfp4",
@@ -52,7 +53,28 @@ def _caps(**overrides) -> TPMoEScratchCaps:
         quant_mode=next(iter(weight_plan.quant_modes)),
     )
     values.update(overrides)
+    return _declared_caps(**values)
+
+
+def _declared_caps(**values) -> TPMoEScratchCaps:
+    """Scratch caps with the planner's default decode config unless one is given."""
+    values.setdefault("decode_config", _default_decode(values))
     return TPMoEScratchCaps(**values)
+
+
+def _default_decode(values: dict):
+    """The planner's default backend for these caps (declared since 77351c13)."""
+    return default_tp_moe_decode_config(
+        values["weight_plan"],
+        quant_mode=values["quant_mode"],
+        num_tokens=values["max_tokens"],
+        num_topk=values["num_topk"],
+        device=values.get("device"),
+        deterministic_output=values.get("deterministic_output"),
+        swiglu_limit=values.get("swiglu_limit"),
+        swiglu_alpha=values.get("swiglu_alpha"),
+        swiglu_beta=values.get("swiglu_beta"),
+    )
 
 
 def _clear_moe_force_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -435,6 +457,8 @@ def test_w4a8_mx_tp6_prefill_scratch_uses_repacked_n128_extent(
         device="cpu",
         weight_plan=weight_plan,
         quant_mode="w4a8_mx",
+        decode_config=default_tp_moe_decode_config(
+            weight_plan, quant_mode="w4a8_mx", num_tokens=4096, num_topk=8, device="cpu"),
     )
     core = tp_moe_impl._plan_core_workspace(
         execution.implementation,
@@ -537,13 +561,13 @@ def test_w4a16_scratch_plan_uses_route_pack_capacity_buckets(
         route_num_experts=0,
     )
     plan_4080 = plan_tp_moe_scratch(
-        TPMoEScratchCaps(max_tokens=4080, core_token_counts=(4080,), **base_caps)
+        _declared_caps(max_tokens=4080, core_token_counts=(4080,), **base_caps)
     )
     plan_4096 = plan_tp_moe_scratch(
-        TPMoEScratchCaps(max_tokens=4096, core_token_counts=(4096,), **base_caps)
+        _declared_caps(max_tokens=4096, core_token_counts=(4096,), **base_caps)
     )
     plan_topk6 = plan_tp_moe_scratch(
-        TPMoEScratchCaps(
+        _declared_caps(
             max_tokens=4080,
             core_token_counts=(4080,),
             **{**base_caps, "num_topk": 6},
@@ -576,7 +600,7 @@ def test_trellis_scratch_plan_preserves_exact_fixed_capacity(
         trellis_tile_config=(64, 256, 64, 256),
     )
     plan = plan_tp_moe_scratch(
-        TPMoEScratchCaps(
+        _declared_caps(
             max_tokens=3072,
             core_token_counts=(3072,),
             num_topk=8,
@@ -625,7 +649,7 @@ def test_trellis_scratch_plan_resolves_default_route_block(
         trellis_bits=3,
         trellis_tile_config=(64, 256, 64, 256),
     )
-    caps = TPMoEScratchCaps(
+    caps = _declared_caps(
         max_tokens=3072,
         core_token_counts=(3072,),
         num_topk=8,
@@ -664,7 +688,7 @@ def test_trellis_scratch_plan_can_own_bf16_epilogue_output(
         trellis_tile_config=(64, 128, 64, 128),
     )
     plan = plan_tp_moe_scratch(
-        TPMoEScratchCaps(
+        _declared_caps(
             max_tokens=4,
             core_token_counts=(4,),
             num_topk=2,
@@ -710,7 +734,7 @@ def test_full_rotation_binds_bf16_input_to_fp16_prepared_weights(
         trellis_tile_config=(64, 128, 64, 128),
     )
     plan = plan_tp_moe_scratch(
-        TPMoEScratchCaps(
+        _declared_caps(
             max_tokens=4,
             core_token_counts=(4,),
             num_topk=2,
@@ -772,7 +796,7 @@ def test_trellis_launch_planner_compiles_fixed_launch_matrix() -> None:
         trellis_tile_config=(64, 128, 64, 128),
     )
     plan = plan_tp_moe_scratch(
-        TPMoEScratchCaps(
+        _declared_caps(
             max_tokens=4,
             core_token_counts=(4,),
             num_topk=2,
@@ -829,7 +853,7 @@ def test_trellis_scratch_plan_prewarms_without_forcing_runtime_dispatch(
         trellis_tile_config=(64, 128, 64, 128),
     )
     plan = plan_tp_moe_scratch(
-        TPMoEScratchCaps(
+        _declared_caps(
             max_tokens=4,
             core_token_counts=(4,),
             num_topk=2,

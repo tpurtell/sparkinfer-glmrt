@@ -515,3 +515,68 @@ def require_b12x() -> torch.device:
     if major != 12 or minor not in (0, 1):
         pytest.skip(f"SM12x (SM120/SM121) GPU required, found sm_{major}{minor}")
     return torch.device("cuda")
+
+
+def default_tp_moe_decode_config(
+    weight_plan,
+    *,
+    quant_mode: str,
+    num_tokens: int,
+    num_topk: int,
+    device=None,
+    deterministic_output: bool | None = None,
+    swiglu_limit=None,
+    swiglu_alpha=None,
+    swiglu_beta=None,
+    **query_fields,
+):
+    """The decode config the library selects by default for a raw weight plan.
+
+    Since the preparation refactor (77351c13) the backend, tile and route mode
+    are a declared ``MoeDecodeConfig`` rather than something the scratch caps
+    pick. Tests that build the low-level caps directly use this to obtain the
+    same default the planner resolves: it builds the ``MoeDecodeQuery`` the way
+    ``fused_moe._preparation._query`` does and asks ``_tuning._default_config``.
+    ``device`` may be a ``DeviceIdentity``, a torch device or device string
+    (resolved to the identity of that CUDA device; CPU means no identity), or
+    None for the device-independent default.
+    """
+    from b12x.moe.fused_moe._tuning import MoeDecodeQuery, _default_config
+    from b12x.preparation import FrozenMapping
+    from b12x.preparation.device import detect_device
+
+    if isinstance(device, (str, torch.device)):
+        device = None if torch.device(device).type != "cuda" else detect_device(torch.device(device)).identity
+
+    plan = getattr(weight_plan, "_impl", weight_plan)  # public WeightPlan wraps the native plan
+    fields = dict(
+        quant_mode=quant_mode,
+        quant_modes=tuple(sorted(plan.quant_modes)),
+        source_format=plan.source_format,
+        activation=plan.activation,
+        io_dtype=plan.io_dtype,
+        num_experts=plan.num_experts,
+        hidden_size=plan.hidden_size,
+        intermediate_size=plan.intermediate_size,
+        top_k=int(num_topk),
+        num_tokens=int(num_tokens),
+        routed_rows=int(num_tokens) * int(num_topk),
+        route_num_experts=None,
+        route_logits_dtype=None,
+        apply_router_weight_on_input=False,
+        collect_activation_amax=False,
+        deterministic_output=deterministic_output,
+        swiglu_limit=swiglu_limit,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_beta=swiglu_beta,
+        w13_layout=plan.w13_layout,
+        weight_layouts=tuple(sorted(layout.value for layout in plan.weight_layouts)),
+        w4a16_weight_layout=plan.w4a16_weight_layout,
+        w4a16_scale_format=plan.w4a16_scale_format,
+        w4a16_block_size_m=None,
+        fast_math=True,
+        numerical_recipe=None,
+        controls=FrozenMapping(),
+    )
+    fields.update(query_fields)
+    return _default_config(MoeDecodeQuery(**fields), device)
