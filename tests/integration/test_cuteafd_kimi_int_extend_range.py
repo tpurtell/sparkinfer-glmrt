@@ -35,10 +35,13 @@ CASES = {
     "query_7e4": (None, 7.0e4),
     "query_1e6": (None, 1.0e6),
 }
-# One group's query features are 1e12 against 0.3 elsewhere (and its latents
-# 1e-13, so the FP32 scores stay ordinary): any operand format narrower than
-# BF16's exponent range drops the other groups' score terms.
-SPAN_CASES = {"query_1e12_span": (None, 1.0e12)}
+# Query spans.  ``query_1e12_span``: one group's query features are 1e12 against
+# 0.3 elsewhere (its latents 1e-13, so the FP32 scores stay ordinary); an
+# operand format narrower than BF16's exponent range, scaled per row, drops the
+# other groups' score terms.  ``query_1e12_in_group``: every other feature of
+# that group is 1e12 (their latents exactly zero) and the rest stay 0.3 against
+# ordinary latents, so a per-group scaling fails as well.
+SPAN_CASES = {"query_1e12_span": (None, 1.0e12), "query_1e12_in_group": (None, -1.0e12)}
 CASES_ALL = {**CASES, **SPAN_CASES}
 # BF16-tier bound against the FP32 oracle: the reader measures 0.0023-0.0026 on
 # every case; the K2 reader gate is 0.008.
@@ -58,7 +61,11 @@ def _inputs(kv_cache: str, case: str):
         lat[:, 128:192] = torch.randn((slots, 64), generator=gen, device="cuda") * (lat_mag / 3.0)
         lat[:, 128:192].clamp_(-lat_mag, lat_mag)
         q[:, :, 128:192] *= 0.1 / lat_mag
-    if q_mag is not None:
+    if q_mag is not None and q_mag < 0:
+        big = -q_mag
+        q[:, :, 320:384:2] = torch.randn((ROWS, 96, 32), generator=gen, device="cuda").clamp_(-3, 3) * (big / 3.0)
+        lat[:, 320:384:2] = 0.0
+    elif q_mag is not None:
         q[:, :, 320:384] = torch.randn((ROWS, 96, 64), generator=gen, device="cuda") * (q_mag / 3.0)
         q[:, :, 320:384].clamp_(-q_mag, q_mag)
         lat[:, 320:384] *= 0.1 / q_mag
