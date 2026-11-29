@@ -11,7 +11,16 @@ import torch
 from cutlass import Float32, Int32, Int64, Uint32
 
 import b12x.attention._shared.kv_int_quant as kvq
-from b12x._lib.intrinsics import get_ptr_as_int64, ld_global_nc_u32, st_global_v2_u32
+from b12x._lib.intrinsics import (
+    fmax_f32,
+    fmin_f32,
+    get_ptr_as_int64,
+    ld_global_nc_u32,
+    st_global_u16,
+    st_global_u8,
+    st_global_v2_f32,
+    st_global_v2_u32,
+)
 from b12x._lib.utils import current_cuda_stream
 from b12x.attention._shared.kv_int_quant import (
     KV_FP16_MAX,
@@ -19,23 +28,31 @@ from b12x.attention._shared.kv_int_quant import (
     KV_INT_GROUP_SIZE,
     KV_INT_MAX_ABS_INPUT,
     KV_RECORD_ALIGN,
+    bf16_bits_to_f32,
     clear_kv_int_quant_caches,
     compile_gqa_int_pack,
     compile_gqa_int_unpack,
     compile_mla_int_pack,
     compile_mla_int_unpack,
+    compute_asym_scale_zp,
+    compute_rope_i8_scale_offset,
     cvt_f16_bits_to_f32,
     dequantize_group64_asym_torch,
     dequantize_group64_rope_i8_torch,
+    f32_to_fp16_rp_torch,
     gqa_plane_layout,
     gqa_record_layout,
     kv_int_quant_cache_size,
+    ld_global_nc_u16,
     mla_record_layout,
     pack_gqa_int_kv,
     pack_gqa_record_torch,
     pack_mla_int_kv,
     pack_mla_record_torch,
     quantize_group64_asym_torch,
+    quantize_value_u8_rope,
+    quantize_value_u_asym,
+    sanitize_f32_for_kv_quant,
     slot_byte_offset,
     u8x4_asym_to_bf16x2x2,
     u8x4_rope_to_bf16x2x2,
@@ -119,7 +136,7 @@ def test_mla_frozen_record_sizes_and_alignment() -> None:
 )
 @pytest.mark.parametrize(
     "k_fmt,v_fmt",
-    [("bf16", "bf16"), ("fp8", "fp8"), ("i8", "i8"), ("i8", "i4"), ("i4", "i4")],
+    [("bf16", "bf16"), ("fp8_mimo_g64", "fp8_mimo_g64"), ("i8", "i8"), ("i8", "i4"), ("i4", "i4")],
 )
 def test_gqa_payload_first_alignment_and_disjointness(
     kv_heads: int, k_dim: int, v_dim: int, k_fmt: str, v_fmt: str
@@ -160,8 +177,16 @@ def test_gqa_payload_first_alignment_and_disjointness(
         assert plane.record_bytes == lay.record_bytes
 
     # MiMo legacy FP8 g64 size parity check: 4 heads, K=192, V=128 -> 1360 B.
-    if (kv_heads, k_dim, v_dim, k_fmt, v_fmt) == (4, 192, 128, "fp8", "fp8"):
+    if (kv_heads, k_dim, v_dim, k_fmt, v_fmt) == (4, 192, 128, "fp8_mimo_g64", "fp8_mimo_g64"):
         assert lay.record_bytes == 1360
+
+
+def test_gqa_ambiguous_fp8_name_rejected() -> None:
+    """Plain 'fp8' must be rejected in GQA layout helpers so MiMo g64 is never confused with Qwen/Muse per-head FP8."""
+    with pytest.raises(ValueError, match="unsupported GQA plane format"):
+        gqa_plane_layout(4, 128, "fp8")
+    with pytest.raises(ValueError, match="unsupported GQA plane format"):
+        gqa_record_layout(4, 192, 128, "fp8", "fp8")
 
 
 def test_sub_mul_vs_naive_fma_precision_rationale() -> None:
@@ -349,11 +374,16 @@ def test_mla_pack_unpack_bit_exact_oracle_and_edge_cases(
                     f"MLA {content_fmt}:{rope_fmt} unpacked rope bits mismatch at token={t}"
                 )
 
-    # Verify exact zero preservation on token 0 group 0 (all zero) and skewed group 13.
-    # Group 13 lives at token 1, group 5 (dims 320:384) -> slots[1] = -1, so test on active token 2:
-    # Also explicitly check RoPE constant positive/negative exact reconstruction on rope_fmt == "i8".
+    # Explicitly assert exact bitwise zero preservation (0x0000) on active token 0:
+    # - Group 0 (dims 0:64): all +0.0
+    # - Group 1 (dims 64:128): mixed +0.0 / -0.0
+    # - Group 4 (dims 256:320): tie group containing 0.0 at index 32
+    assert bool((lat_out[0, 0:128].view(torch.uint16) == 0).all().item())
+    assert int(lat_out[0, 256 + 32].view(torch.uint16).item()) == 0
+    # Explicitly assert RoPE constant positive/negative exact reconstruction on rope_fmt == "i8".
     if rope_fmt == "i8" and rope_out is not None:
-        # Token 2 = constant positive 3.5; Token 3 = constant negative -7.25.
+        # Token 0 = all +0.0; Token 2 = constant positive 3.5; Token 3 = constant negative -7.25.
+        assert bool((rope_out[0].view(torch.uint16) == 0).all().item())
         assert bool((rope_out[2] == 3.5).all().item())
         assert bool((rope_out[3] == -7.25).all().item())
 
@@ -983,3 +1013,390 @@ def test_cuda_graph_capture_and_replay_stability() -> None:
             assert ref_v is not None
             assert torch.equal(v_out[t].view(torch.uint16), ref_v[t].view(torch.uint16))
     del graph
+
+
+# =============================================================================
+# 6. Independent Round-Trip Accuracy, Subnormal cvt.rp, Exact Zero & M0 Tie Check
+# =============================================================================
+
+
+def _bf16_half_ulp(x: torch.Tensor) -> torch.Tensor:
+    """Upper bound on BF16 rounding error (0.5 ULP of BF16, 7 mantissa bits -> 2^-8 * |x| + min_subnormal)."""
+    return x.abs().double() * (2.0**-7) + (2.0**-133)
+
+
+@torch.inference_mode()
+def test_independent_roundtrip_accuracy_subnormal_rp_and_exact_zero() -> None:
+    """Independent accuracy anchor (no shared oracle helpers): verifies |x - x_hat| <= 0.5*s + bf16_eps
+    for normal & subnormal FP16 scales, MiMo-V +-1e-4 non-clipping via cvt.rp, bitwise exact zero,
+    and standalone naive float64 round-trip cosine/sign parity."""
+    device = require_b12x()
+    gen = torch.Generator(device="cpu").manual_seed(20261130)
+
+    # --- A. MLA i8:i8 & i4:bf16 normal scales + subnormal +-1e-4 MiMo-V case + exact zeros ---
+    for content_fmt, rope_fmt, qmax in (("i8", "i8", 255), ("i4", "bf16", 15)):
+        layout = mla_record_layout(content_fmt, rope_fmt, latent_dim=512, rope_dim=64)
+        num_tokens = 8
+        # Build realistic mixed-magnitude + skewed groups with explicit +0.0 / -0.0 entries.
+        lat_cpu = torch.randn((num_tokens, 8, 64), generator=gen, dtype=torch.float32) * 3.0
+        lat_cpu[0, 0] = torch.linspace(-1e-4, 1e-4, 64)  # Review #13 MiMo-V subnormal case!
+        lat_cpu[0, 1] = torch.linspace(-5e-5, 5e-5, 64)  # Deeper subnormal FP16 scale
+        lat_cpu[0, 2] = torch.linspace(-2e-3, 3e-3, 64)  # Subnormal i8 / normal i4 boundary
+        lat_cpu[0, 3] = torch.linspace(-0.25, 19.75, 64)  # Strongly skewed positive
+        lat_cpu[0, 4] = torch.linspace(-30.0, 0.5, 64)  # Strongly skewed negative
+        # Inject explicit +0.0 and -0.0 into every group to verify bitwise exact zero preservation.
+        lat_cpu[:, :, 7] = 0.0
+        lat_cpu[:, :, 39] = -0.0
+        latent = lat_cpu.reshape(num_tokens, 512).to(dtype=torch.bfloat16, device=device).contiguous()
+
+        rope_cpu = torch.randn((num_tokens, 64), generator=gen, dtype=torch.float32) * 2.5
+        rope_cpu[0] = torch.linspace(0.0, 4.0, 64)  # xmin == 0.0 -> index 0 must reconstruct exact 0.0
+        rope_cpu[1] = 0.0  # all-zero RoPE group
+        rope = rope_cpu.to(dtype=torch.bfloat16, device=device).contiguous()
+
+        pool = torch.zeros((2, 4, layout.record_bytes), dtype=torch.uint8, device=device)
+        slots = torch.arange(num_tokens, dtype=torch.int32, device=device)
+        pack_mla_int_kv(latent, rope, pool, slots, layout)
+        lat_out = torch.empty_like(latent)
+        rope_out = torch.empty_like(rope)
+        unpack_mla_int_kv(pool, slots, lat_out, rope_out, layout)
+        torch.cuda.synchronize(device)
+
+        # Read raw FP16 scales directly from GPU cache bytes (independent of oracle code).
+        flat_pool = pool.reshape(num_tokens, layout.record_bytes)
+        raw_scales = (
+            flat_pool[:, layout.latent_scales_offset : layout.latent_scales_offset + layout.latent_scales_bytes]
+            .contiguous()
+            .view(torch.float16)
+            .reshape(num_tokens, 8)
+            .double()
+        )
+        # Verify cvt.rp guarantees stored scale >= (hi - lo) / qmax on every group (zero clipping!).
+        x_g = latent.double().reshape(num_tokens, 8, 64)
+        lo_g = x_g.amin(dim=-1).clamp_max(0.0)
+        hi_g = x_g.amax(dim=-1).clamp_min(0.0)
+        ideal_scale = (hi_g - lo_g) / float(qmax)
+        assert bool((raw_scales >= ideal_scale - 1e-12).all().item())
+
+        # Explicitly check Review #13's exact MiMo-V +-1e-4 i8 group: scale must be 14*2^-24 (not RN 13*2^-24).
+        if content_fmt == "i8":
+            got_mimo_s = float(raw_scales[0, 0].item())
+            assert got_mimo_s == pytest.approx(14.0 * (2.0**-24), rel=0, abs=1e-12)
+
+        # Every element across BOTH normal and subnormal scales must satisfy |x - x_hat| <= 0.5*s + bf16_eps!
+        xhat_g = lat_out.double().reshape(num_tokens, 8, 64)
+        err = (x_g - xhat_g).abs()
+        bound = 0.5 * raw_scales.unsqueeze(-1) + _bf16_half_ulp(xhat_g)
+        assert bool((err <= bound).all().item()), (
+            f"MLA {content_fmt} exceeded 0.5*scale bound: max excess={(err - bound).max().item()}"
+        )
+
+        # Independent sign/cosine check against raw input (catches any shared sign/zp bug!).
+        cos = torch.nn.functional.cosine_similarity(
+            latent.float().reshape(-1), lat_out.float().reshape(-1), dim=0
+        ).item()
+        assert cos > (0.9999 if content_fmt == "i8" else 0.99), f"unexpected cosine={cos}"
+
+        # Exact bitwise zero preservation (0x0000) on ALL injected +0.0 and -0.0 entries!
+        z_bits = lat_out.reshape(num_tokens, 8, 64)[:, :, [7, 39]].view(torch.uint16)
+        assert bool((z_bits == 0).all().item()), f"MLA {content_fmt} broke exact zero preservation"
+
+        # Independent RoPE i8 round-trip bound + exact zero check.
+        if rope_fmt == "i8":
+            r_meta = (
+                flat_pool[:, layout.rope_meta_offset : layout.rope_meta_offset + 8]
+                .contiguous()
+                .view(torch.float32)
+            )
+            r_scale = r_meta[:, 0].double().unsqueeze(-1)
+            r_err = (rope.double() - rope_out.double()).abs()
+            r_bound = 0.5 * r_scale + _bf16_half_ulp(rope_out.double()) + 1e-6
+            assert bool((r_err <= r_bound).all().item())
+            assert int(rope_out[0, 0].view(torch.uint16).item()) == 0
+            assert bool((rope_out[1].view(torch.uint16) == 0).all().item())
+            r_cos = torch.nn.functional.cosine_similarity(
+                rope.float().reshape(-1), rope_out.float().reshape(-1), dim=0
+            ).item()
+            assert r_cos > 0.9999
+
+    # --- B. GQA 192/128 i8:i4 independent accuracy, subnormal non-clipping, & exact zero ---
+    gqa_lay = gqa_record_layout(4, 192, 128, "i8", "i4")
+    num_tokens = 6
+    k_cpu = torch.randn((num_tokens, 4, 3, 64), generator=gen, dtype=torch.float32) * 4.0
+    v_cpu = torch.randn((num_tokens, 4, 2, 64), generator=gen, dtype=torch.float32) * 2.0
+    k_cpu[0, 0, 0] = torch.linspace(-1e-4, 1e-4, 64)
+    v_cpu[0, 0, 0] = torch.linspace(-1e-4, 1e-4, 64)
+    k_cpu[:, :, :, 11] = 0.0
+    k_cpu[:, :, :, 53] = -0.0
+    v_cpu[:, :, :, 5] = 0.0
+    v_cpu[:, :, :, 61] = -0.0
+    k = k_cpu.reshape(num_tokens, 4, 192).to(dtype=torch.bfloat16, device=device).contiguous()
+    v = v_cpu.reshape(num_tokens, 4, 128).to(dtype=torch.bfloat16, device=device).contiguous()
+
+    gqa_pool = torch.zeros((2, 4, gqa_lay.record_bytes), dtype=torch.uint8, device=device)
+    slots = torch.arange(num_tokens, dtype=torch.int32, device=device)
+    pack_gqa_int_kv(k, v, gqa_pool, slots, gqa_lay)
+    k_out = torch.empty_like(k)
+    v_out = torch.empty_like(v)
+    unpack_gqa_int_kv(gqa_pool, slots, k_out, v_out, gqa_lay)
+    torch.cuda.synchronize(device)
+
+    flat_gqa = gqa_pool.reshape(-1, gqa_lay.record_bytes)[:num_tokens]
+    ks = (
+        flat_gqa[:, gqa_lay.k_scales_offset : gqa_lay.k_scales_offset + gqa_lay.k_scales_bytes]
+        .contiguous()
+        .view(torch.float16)
+        .reshape(num_tokens, 4, 3)
+        .double()
+    )
+    vs = (
+        flat_gqa[:, gqa_lay.v_scales_offset : gqa_lay.v_scales_offset + gqa_lay.v_scales_bytes]
+        .contiguous()
+        .view(torch.float16)
+        .reshape(num_tokens, 4, 2)
+        .double()
+    )
+    k_err = (k.double().reshape(num_tokens, 4, 3, 64) - k_out.double().reshape(num_tokens, 4, 3, 64)).abs()
+    v_err = (v.double().reshape(num_tokens, 4, 2, 64) - v_out.double().reshape(num_tokens, 4, 2, 64)).abs()
+    assert bool((k_err <= 0.5 * ks.unsqueeze(-1) + _bf16_half_ulp(k_out.double().reshape(num_tokens, 4, 3, 64))).all().item())
+    assert bool((v_err <= 0.5 * vs.unsqueeze(-1) + _bf16_half_ulp(v_out.double().reshape(num_tokens, 4, 2, 64))).all().item())
+    assert bool((k_out.reshape(num_tokens, 4, 3, 64)[:, :, :, [11, 53]].view(torch.uint16) == 0).all().item())
+    assert bool((v_out.reshape(num_tokens, 4, 2, 64)[:, :, :, [5, 61]].view(torch.uint16) == 0).all().item())
+    assert torch.nn.functional.cosine_similarity(k.float().reshape(-1), k_out.float().reshape(-1), dim=0).item() > 0.9999
+    assert torch.nn.functional.cosine_similarity(v.float().reshape(-1), v_out.float().reshape(-1), dim=0).item() > 0.99
+
+
+def test_tie_rounding_vs_m0_rni_x_over_s_plus_zp() -> None:
+    """Reconcile K1's frozen ``clamp(rni(x/s) + zp, 0, qmax)`` vs M0's ``clamp(rni(x/s + zp), 0, qmax)``.
+
+    Both preserve exact zero and satisfy ``|x - x_hat| <= 0.5*s + bf16_eps``; they differ only by
+    <= 1 code on exact half-integer ties with odd ``zp`` (~0.02% of random BF16 codes).
+    """
+    gen = torch.Generator(device="cpu").manual_seed(777)
+    x = (torch.randn((2048, 64), generator=gen) * 3.5 + 0.4).to(torch.bfloat16)
+
+    for bits in (8, 4):
+        qmax = (1 << bits) - 1
+        q_k1, s_f16, zp_u8 = quantize_group64_asym_torch(x, bits=bits)
+        s = s_f16.float().unsqueeze(-1)
+        zp_f = zp_u8.float().unsqueeze(-1)
+        xf = x.float().reshape(2048, 1, 64)
+        q_m0 = torch.round(xf / s + zp_f).clamp(0.0, float(qmax)).to(torch.uint8)
+
+        diff = (q_k1.to(torch.int32) - q_m0.to(torch.int32)).abs()
+        assert int(diff.max().item()) <= 1
+        frac_diff = float((diff > 0).float().mean().item())
+        assert frac_diff < 0.002, f"bits={bits} unexpected disagreement rate {frac_diff}"
+
+        # Both formulas satisfy the exact 0.5*scale + bf16_eps reconstruction bound.
+        xhat_k1 = dequantize_group64_asym_torch(q_k1, s_f16, zp_u8).reshape(2048, 64)
+        xhat_m0 = dequantize_group64_asym_torch(q_m0, s_f16, zp_u8).reshape(2048, 64)
+        s_flat = s_f16.double()
+        assert bool(((x.double() - xhat_k1.double()).abs() <= 0.5 * s_flat + _bf16_half_ulp(xhat_k1.double())).all().item())
+        assert bool(((x.double() - xhat_m0.double()).abs() <= 0.5 * s_flat + _bf16_half_ulp(xhat_m0.double())).all().item())
+
+
+# =============================================================================
+# 7. Non-512 Latent Internal Gap Zeroing, Thread-Layout Helper & Alignment Checks
+# =============================================================================
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("content_fmt", ["i8", "i4"])
+def test_mla_non512_latent_internal_gap_zeroed(content_fmt: str) -> None:
+    """Non-512 latent widths (e.g. latent_dim=192, G=3) have a 2 B internal gap before 8 B-aligned
+    RoPE metadata; pack must zero that gap so stale pool bytes never leak."""
+    device = require_b12x()
+    layout = mla_record_layout(content_fmt, "i8", latent_dim=192, rope_dim=64)
+    assert layout.rope_meta_gap_bytes == 2
+    assert layout.rope_meta_offset % 8 == 0
+
+    num_tokens = 4
+    latent = _make_adversarial_groups(device, num_tokens * 3).reshape(num_tokens, 192).contiguous()
+    rope = _make_adversarial_groups(device, num_tokens).contiguous()
+    pool = torch.full((1, 4, layout.record_bytes), 0xCC, dtype=torch.uint8, device=device)
+    slots = torch.arange(num_tokens, dtype=torch.int32, device=device)
+
+    pack_mla_int_kv(latent, rope, pool, slots, layout)
+    lat_out = torch.empty_like(latent)
+    rope_out = torch.empty_like(rope)
+    unpack_mla_int_kv(pool, slots, lat_out, rope_out, layout)
+    torch.cuda.synchronize(device)
+
+    ref_rec = pack_mla_record_torch(latent, rope, layout)
+    ref_lat, ref_rope = unpack_mla_record_torch(ref_rec, layout)
+    got_rec = pool.reshape(num_tokens, layout.record_bytes)
+
+    gap = got_rec[:, layout.rope_meta_gap_offset : layout.rope_meta_gap_offset + layout.rope_meta_gap_bytes]
+    assert int(gap.sum().item()) == 0, "internal alignment gap before rope_meta was not zeroed"
+    assert torch.equal(got_rec, ref_rec)
+    assert torch.equal(lat_out.view(torch.uint16), ref_lat.view(torch.uint16))
+    assert ref_rope is not None
+    assert torch.equal(rope_out.view(torch.uint16), ref_rope.view(torch.uint16))
+
+
+@torch.inference_mode()
+def test_thread_layout_agnostic_scale_zp_helpers_bit_exact() -> None:
+    """A 1-thread-per-group writer calling compute_asym_scale_zp + quantize_value_u_asym and
+    compute_rope_i8_scale_offset + quantize_value_u8_rope must match the 32-lane warp kernel byte-for-byte."""
+    device = require_b12x()
+
+    class _SingleThreadPerGroupPack:
+        @cute.jit
+        def __call__(
+            self,
+            lat_u8: cute.Tensor,
+            rope_u8: cute.Tensor,
+            out_lat_q: cute.Tensor,
+            out_lat_s: cute.Tensor,
+            out_lat_z: cute.Tensor,
+            out_rope_q: cute.Tensor,
+            out_rope_meta: cute.Tensor,
+            stream: cuda.CUstream,
+        ):
+            self.kernel(
+                lat_u8, rope_u8, out_lat_q, out_lat_s, out_lat_z, out_rope_q, out_rope_meta
+            ).launch(grid=(1, 1, 1), block=(8, 1, 1), stream=stream)
+
+        @cute.kernel
+        def kernel(
+            self,
+            lat_u8: cute.Tensor,
+            rope_u8: cute.Tensor,
+            out_lat_q: cute.Tensor,
+            out_lat_s: cute.Tensor,
+            out_lat_z: cute.Tensor,
+            out_rope_q: cute.Tensor,
+            out_rope_meta: cute.Tensor,
+        ):
+            g = Int32(cute.arch.thread_idx()[0])
+            src = get_ptr_as_int64(lat_u8, g.to(Int64) * Int64(128))
+            lo = Float32(0.0)
+            hi = Float32(0.0)
+            for i in range(64):
+                v = sanitize_f32_for_kv_quant(
+                    bf16_bits_to_f32(ld_global_nc_u16(src + Int64(i) * Int64(2)))
+                )
+                lo = fmin_f32(lo, v)
+                hi = fmax_f32(hi, v)
+            s_bits, scale, zp = compute_asym_scale_zp(lo, hi, 255)
+            st_global_u16(get_ptr_as_int64(out_lat_s, g.to(Int64) * Int64(2)), s_bits)
+            st_global_u8(get_ptr_as_int64(out_lat_z, g.to(Int64)), cutlass.Uint8(zp & Int32(0xFF)))
+            for i in range(64):
+                v = sanitize_f32_for_kv_quant(
+                    bf16_bits_to_f32(ld_global_nc_u16(src + Int64(i) * Int64(2)))
+                )
+                q = Int32(0)
+                if scale > Float32(0.0):
+                    q = quantize_value_u_asym(v, scale, zp, 255)
+                st_global_u8(
+                    get_ptr_as_int64(out_lat_q, g.to(Int64) * Int64(64) + Int64(i)),
+                    cutlass.Uint8(q & Int32(0xFF)),
+                )
+            if g == Int32(0):
+                rsrc = get_ptr_as_int64(rope_u8, Int64(0))
+                v0 = sanitize_f32_for_kv_quant(bf16_bits_to_f32(ld_global_nc_u16(rsrc)))
+                xmin = v0
+                xmax = v0
+                for i in range(1, 64):
+                    v = sanitize_f32_for_kv_quant(
+                        bf16_bits_to_f32(ld_global_nc_u16(rsrc + Int64(i) * Int64(2)))
+                    )
+                    xmin = fmin_f32(xmin, v)
+                    xmax = fmax_f32(xmax, v)
+                rs, ro = compute_rope_i8_scale_offset(xmin, xmax)
+                st_global_v2_f32(get_ptr_as_int64(out_rope_meta, Int64(0)), rs, ro)
+                for i in range(64):
+                    v = sanitize_f32_for_kv_quant(
+                        bf16_bits_to_f32(ld_global_nc_u16(rsrc + Int64(i) * Int64(2)))
+                    )
+                    q = Int32(0)
+                    if rs > Float32(0.0):
+                        q = quantize_value_u8_rope(v, rs, ro)
+                    st_global_u8(
+                        get_ptr_as_int64(out_rope_q, Int64(i)), cutlass.Uint8(q & Int32(0xFF))
+                    )
+
+    layout = mla_record_layout("i8", "i8", latent_dim=512, rope_dim=64)
+    latent = _make_adversarial_groups(device, 8).reshape(1, 512).contiguous()
+    rope = _make_adversarial_groups(device, 1).contiguous()
+    out_lat_q = torch.empty(512, dtype=torch.uint8, device=device)
+    out_lat_s = torch.empty(8, dtype=torch.float16, device=device)
+    out_lat_z = torch.empty(8, dtype=torch.uint8, device=device)
+    out_rope_q = torch.empty(64, dtype=torch.uint8, device=device)
+    out_rope_meta = torch.empty(2, dtype=torch.float32, device=device)
+
+    probe = _SingleThreadPerGroupPack()
+    compiled = cute.compile(
+        probe,
+        kvq._to_cute_1d(kvq._byte_base_pointer(latent), cutlass.Uint8, align=16),
+        kvq._to_cute_1d(kvq._byte_base_pointer(rope), cutlass.Uint8, align=16),
+        kvq._to_cute_1d(kvq._byte_base_pointer(out_lat_q), cutlass.Uint8, align=16),
+        kvq._to_cute_1d(kvq._byte_base_pointer(out_lat_s), cutlass.Uint8, align=16),
+        kvq._to_cute_1d(kvq._byte_base_pointer(out_lat_z), cutlass.Uint8, align=16),
+        kvq._to_cute_1d(kvq._byte_base_pointer(out_rope_q), cutlass.Uint8, align=16),
+        kvq._to_cute_1d(kvq._byte_base_pointer(out_rope_meta), cutlass.Uint8, align=16),
+        current_cuda_stream(),
+    )
+    compiled(
+        kvq._to_cute_1d(kvq._byte_base_pointer(latent), cutlass.Uint8, align=16),
+        kvq._to_cute_1d(kvq._byte_base_pointer(rope), cutlass.Uint8, align=16),
+        kvq._to_cute_1d(kvq._byte_base_pointer(out_lat_q), cutlass.Uint8, align=16),
+        kvq._to_cute_1d(kvq._byte_base_pointer(out_lat_s), cutlass.Uint8, align=16),
+        kvq._to_cute_1d(kvq._byte_base_pointer(out_lat_z), cutlass.Uint8, align=16),
+        kvq._to_cute_1d(kvq._byte_base_pointer(out_rope_q), cutlass.Uint8, align=16),
+        kvq._to_cute_1d(kvq._byte_base_pointer(out_rope_meta), cutlass.Uint8, align=16),
+        current_cuda_stream(),
+    )
+
+    pool = torch.zeros((1, 1, layout.record_bytes), dtype=torch.uint8, device=device)
+    slots = torch.tensor([0], dtype=torch.int32, device=device)
+    pack_mla_int_kv(latent, rope, pool, slots, layout)
+    torch.cuda.synchronize(device)
+
+    warp_rec = pool[0, 0]
+    assert torch.equal(out_lat_q, warp_rec[layout.latent_payload_offset : layout.latent_payload_offset + 512])
+    assert torch.equal(
+        out_lat_s.view(torch.uint8),
+        warp_rec[layout.latent_scales_offset : layout.latent_scales_offset + 16],
+    )
+    assert torch.equal(out_lat_z, warp_rec[layout.latent_zps_offset : layout.latent_zps_offset + 8])
+    assert torch.equal(out_rope_q, warp_rec[layout.rope_payload_offset : layout.rope_payload_offset + 64])
+    assert torch.equal(
+        out_rope_meta.view(torch.uint8),
+        warp_rec[layout.rope_meta_offset : layout.rope_meta_offset + 8],
+    )
+
+
+@torch.inference_mode()
+def test_launcher_rejects_misaligned_pointers_and_strides() -> None:
+    """Launchers must fail closed with ValueError on misaligned base pointers or strides."""
+    device = require_b12x()
+    mla_lay = mla_record_layout("i8", "i8", latent_dim=512, rope_dim=64)
+    lat = torch.zeros((2, 512), dtype=torch.bfloat16, device=device)
+    rope = torch.zeros((2, 64), dtype=torch.bfloat16, device=device)
+    slots = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    good_pool = torch.zeros((2, 4, mla_lay.record_bytes), dtype=torch.uint8, device=device)
+
+    # 1. Misaligned kv_cache base pointer (+4 bytes)
+    raw = torch.zeros(2 * 4 * mla_lay.record_bytes + 16, dtype=torch.uint8, device=device)
+    bad_base_pool = raw[4 : 4 + 2 * 4 * mla_lay.record_bytes].view(2, 4, mla_lay.record_bytes)
+    with pytest.raises(ValueError, match="base pointer"):
+        pack_mla_int_kv(lat, rope, bad_base_pool, slots, mla_lay)
+
+    # 2. Misaligned kv_cache page stride (tail_pad = 4 bytes)
+    raw_stride = torch.zeros((2, 4 * mla_lay.record_bytes + 4), dtype=torch.uint8, device=device)
+    bad_stride_pool = raw_stride[:, : 4 * mla_lay.record_bytes].view(2, 4, mla_lay.record_bytes)
+    with pytest.raises(ValueError, match="page stride"):
+        pack_mla_int_kv(lat, rope, bad_stride_pool, slots, mla_lay)
+
+    # 3. Misaligned BF16 input base pointer (+2 bytes)
+    raw_bf16 = torch.zeros(2 * 512 + 8, dtype=torch.bfloat16, device=device)
+    bad_lat_base = raw_bf16[1 : 1 + 2 * 512].view(2, 512)
+    with pytest.raises(ValueError, match="base pointer"):
+        pack_mla_int_kv(bad_lat_base, rope, good_pool, slots, mla_lay)
+
+    # 4. Misaligned BF16 row byte stride (row_stride = 513 BF16 = 1026 bytes, not multiple of 16)
+    bad_lat_stride = torch.zeros((2, 513), dtype=torch.bfloat16, device=device)[:, :512]
+    with pytest.raises(ValueError, match="row byte stride"):
+        pack_mla_int_kv(bad_lat_stride, rope, good_pool, slots, mla_lay)
