@@ -5,8 +5,7 @@
 - ``blockscaled``: prepared dense block-scaled GEMM (NVFP4 / MXFP4 / MXFP8).
 - ``block_fp8_linear``: DeepSeek-style serialized block-FP8 linear via MXFP8.
 - ``bf16_vocab_projection``: prepared decode-time BF16 vocabulary projection.
-- ``mxfp8_linear`` / ``tensor_fp8_linear``: compatibility aliases for
-  ``blockscaled`` packed-weight calls.
+- ``mxfp8_linear``: compatibility alias for ``blockscaled`` packed-weight calls.
 - ``mla_query_projection``: fused MXFP8 MLA query projection and assembly.
 - ``trellis_linear``: native EXL3 Trellis W4A16/direct-W4A8 dense linear.
 - ``wo_projection``: fused MLA WO-A/WO-B projections (+ inverse-RoPE variant).
@@ -22,7 +21,6 @@ _OP_MODULES = (
     "blockscaled",
     "block_fp8_linear",
     "mxfp8_linear",
-    "tensor_fp8_linear",
     "mla_query_projection",
     "trellis_linear",
     "wo_projection",

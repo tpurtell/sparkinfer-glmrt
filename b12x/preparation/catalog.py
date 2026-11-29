@@ -57,7 +57,6 @@ TUNING_COMPONENTS = (
     KernelTuningRegistration(op_qualname='gemm.mla_query_projection', contract_ref='b12x.gemm.mla_query_projection._tuning:TUNING', variant='default'),
     KernelTuningRegistration(op_qualname='gemm.mxfp8_linear', contract_ref='b12x.gemm.mxfp8_linear._tuning:TUNING', variant='default'),
     KernelTuningRegistration(op_qualname='gemm.mxfp8_linear', contract_ref='b12x.gemm.mxfp8_linear._tuning:FIXED_TUNING', variant='fixed'),
-    KernelTuningRegistration(op_qualname='gemm.tensor_fp8_linear', contract_ref='b12x.gemm.tensor_fp8_linear._tuning:TUNING', variant='default'),
     KernelTuningRegistration(op_qualname='gemm.trellis_linear', contract_ref='b12x.gemm.trellis_linear._tuning:TUNING', variant='default'),
     KernelTuningRegistration(op_qualname='gemm.mm', contract_ref='b12x.gemm._tuning:TUNING', variant='default'),
     KernelTuningRegistration(op_qualname='gemm.blockscaled', contract_ref='b12x.gemm._tuning:TUNING', variant='native'),

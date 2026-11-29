@@ -34,8 +34,7 @@ kernel guts sit in `_impl.py`/`_kernel*.py`; cross-op lowering lives in
 **`gemm`** — `gemm.blockscaled` is the common dense interface for raw
 NVFP4/MXFP4/MXFP8/block-FP8 operands and packed MXFP8/tensor-FP8 weights; it
 owns declarative planning, `mm`, and `pack_weight`. The fixed
-`gemm.mxfp8_linear` and `gemm.tensor_fp8_linear` interfaces also require prepared
-execution. `gemm.block_fp8_linear` retains a separate interface because
+`gemm.mxfp8_linear` interface also requires prepared execution. `gemm.block_fp8_linear` retains a separate interface because
 it owns caller-provided scratch and inline requantization. The fused MLA query
 projection (`gemm.mla_query_projection`) and grouped WO projection
 (`gemm.wo_projection`) are used around MLA attention.
