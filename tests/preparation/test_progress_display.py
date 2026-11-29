@@ -68,10 +68,10 @@ def _timeline():
     # Request 5: waits for other ranks, then completes as a fixed selection.
     class Requirement:
         key = ("allreduce", 8)
-    yield _progress(phase="waiting for ranks", component_id="comm.pcie", request_name="pcie", candidate_count=1,
+    yield _progress(phase="waiting for ranks", component_id="comm.roce", request_name="roce", candidate_count=1,
                     completed_requests=5, measured_candidates=4, cache_hits=3, compilations=7,
                     ready_collectives=(Requirement(),), tuning_stopped=True)
-    yield _progress(phase="priming", component_id="comm.pcie", request_name="pcie", candidate_count=1,
+    yield _progress(phase="priming", component_id="comm.roce", request_name="roce", candidate_count=1,
                     completed_requests=6, measured_candidates=4, cache_hits=3, compilations=7, tuning_stopped=True)
     yield _progress(phase="finishing", completed_requests=6, measured_candidates=4, cache_hits=3, compilations=7,
                     tuning_stopped=True)

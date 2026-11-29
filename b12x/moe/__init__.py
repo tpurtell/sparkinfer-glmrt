@@ -5,7 +5,7 @@
   w4a16, including the canonical TP-independent ``b12x_trellis`` checkpoint
   encoding.
 - ``ep_moe``: expert-parallel MoE (replicated input -> local partial;
-  cross-rank reduction is the caller's job, done by the caller).
+  cross-rank reduction is the caller's job).
 """
 
 from __future__ import annotations

@@ -192,6 +192,53 @@ The [RAM investigation record](validation/deepseek_v41/ram_engram.json) retains
 successful shard/replay smoke checks but is marked unsafe after a later host OOM.
 Use SSD storage while full-RAM peak memory remains unqualified.
 
+`b12x` owns planning, scratch layout, and startup selection, so serving stacks only supply
+metadata and capacity limits.
+
+## Using it
+
+Native execution follows one lifecycle: a plan declares the work, a session
+prepares it, and the family binds and runs from the prepared plan. A plan
+allocates no CUDA storage and compiles nothing. The component owns its legal
+configurations, default, compiler extraction and memory formulas.
+
+```python
+import torch
+from b12x.gemm import bf16_gemv
+from b12x.preparation import PreparationSession, PreparedCall
+
+def main():
+    x = torch.randn(1, 4096, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(8, 4096, device="cuda", dtype=torch.bfloat16)
+    plan = bf16_gemv.plan(bf16_gemv.query_from_call(x, weight))
+    request = plan.request(
+        name="small_linear",
+        prepare_call=lambda state: PreparedCall(run=lambda: state.run(x, weight)),
+    )
+    with PreparationSession(device=x.device) as session:
+        session.prepare((request,))
+        y = bf16_gemv.mm(x, weight, plan=plan)
+        torch.cuda.synchronize()
+        print(y.shape)  # torch.Size([1, 8])
+
+if __name__ == "__main__":
+    main()
+```
+
+The callback receives the selected component's private materialized state and
+returns a `PreparedCall` that runs the real operation with actual parameters.
+Multi-candidate search needs a representative activation producer; stateful
+calls restore touched state after trials. Public `bind` and functional entry
+points take the plan.
+
+Cache misses autotune by default. A valid explicit config pin wins; completed
+cached choices are reused. Disabled or cancelled search still prepares the
+validated default. Fixed operations prime without a race. Families that opt
+into sharing prepare one state for equal declarations.
+
+An unprepared plan is materialized with its default configuration on first
+use, with a warning; after `session.freeze()` or during a CUDA graph capture
+that is an error. Exact-M paths prepare every planned count.
 Capture under `session.capture()`, keep the plans alive for the graph lifetime,
 and destroy graphs before `session.release(plan)` or closing the session.
 
