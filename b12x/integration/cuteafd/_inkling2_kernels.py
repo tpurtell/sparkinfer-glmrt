@@ -47,6 +47,7 @@ from b12x._lib.intrinsics import (
     shared_ptr_to_u32,
     st_shared_v4_u32,
 )
+from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, load_int_head8
 from b12x.attention._shared.contiguous import layout_utils
 from b12x.attention._shared.contiguous.forward import warp_mma_gemm
 from b12x.attention._shared.contiguous.softmax import Softmax
@@ -125,17 +126,19 @@ class InklingGqaAttention(MimoGqaAttention):
                  split_chunk: int = DEFAULT_SPLIT_CHUNK):
         super().__init__(heads=heads, kv_heads=kv_heads, tokens=tokens, window=window, paged=paged, sink=True,
                          direct=direct, softmax_scale=softmax_scale, page_rows=page_rows, ring_rows=ring_rows,
-                         head=128, v_head=128, kv_warps=kv_warps)
+                         head=128, v_head=128, kv_warps=kv_warps,
+                         kv_int=kv_format if kv_format in GQA_INT_FORMATS else None)
         self.kv_format = kv_format
-        if kv_format not in ("bf16", "fp8") or (kv_format == "fp8" and not paged):
-            raise ValueError("Inkling FP8 records are global only")
+        if kv_format not in (("bf16", "fp8", *GQA_INT_FORMATS) if paged else ("bf16", "i8")):
+            raise ValueError("unsupported Inkling global/local KV format")
         self.per_row_splits = bool(per_row_splits)
         self.split_chunk = int(split_chunk)
         if self.split_chunk <= 0:
             raise ValueError("split_chunk must be positive")
         if self.per_row_splits and (self.tokens != 1 or not self.paged or self.direct):
             raise ValueError("per_row_splits requires paged single-row non-direct decode")
-        self.record_bytes = self.record + self.kv_heads * 8 if kv_format == "fp8" else self.record * 2
+        if kv_format == "fp8":
+            self.record_bytes = self.record + self.kv_heads * 8
         self.scale_offset = self.record if kv_format == "fp8" else 0
         self.extent = int(extent)
         if self.extent <= 0:
@@ -183,6 +186,8 @@ class InklingGqaAttention(MimoGqaAttention):
         cache_fallback = Int64(cache.toint())
         if const_expr(self.kv_format == "fp8"):
             self._stage_fp8_plane_async(key_addr, buf, kv_head, cache_fallback, s_k, s_k_sc, thread, False)
+        elif const_expr(self.int_layout is not None):
+            self._stage_int_plane(key_addr, buf, kv_head, s_k, thread, True)
         else:
             for it_k in cutlass.range_constexpr(self.tile_n * k_vectors // self.threads):
                 linear_k = thread + Int32(it_k * self.threads)
@@ -245,6 +250,8 @@ class InklingGqaAttention(MimoGqaAttention):
         cache_fallback = Int64(cache.toint())
         if const_expr(self.kv_format == "fp8"):
             self._stage_fp8_plane_async(key_addr, buf, kv_head, cache_fallback, s_v, s_v_sc, thread, True)
+        elif const_expr(self.int_layout is not None):
+            self._stage_int_plane(key_addr, buf, kv_head, s_v, thread, False)
         else:
             for it_v in cutlass.range_constexpr(self.tile_n * v_vectors // self.threads):
                 linear_v = thread + Int32(it_v * self.threads)
@@ -275,6 +282,21 @@ class InklingGqaAttention(MimoGqaAttention):
         self._stage_k_rel(tile, buf, lo, p_min, row0, kv_head, cache, rel, live, token_pos,
                           key_addr, s_k, s_rel, s_k_sc, thread)
         self._stage_v(buf, kv_head, cache, key_addr, s_v, s_v_sc, thread)
+
+    @cute.jit
+    def _stage_int_plane(self, key_addr: cute.Tensor, buf: Int32, kv_head: Int32,
+                         tile: cute.Tensor, thread: Int32, is_k: cutlass.Constexpr):
+        # Direct register widening into native swizzled BF16 tiles. Existing
+        # CTA barriers order these shared stores before MMA.
+        vectors = self.head // 8
+        for it in cutlass.range_constexpr(self.tile_n * vectors // self.threads):
+            linear = thread + Int32(it * self.threads)
+            token = linear // Int32(vectors)
+            dim = (linear % Int32(vectors)) * Int32(8)
+            a, b, c, d = load_int_head8(Int64(key_addr[buf, token]), kv_head,
+                                       dim, self.int_layout, is_k)
+            st_shared_v4_u32(shared_ptr_to_u32(tile.iterator + cute.crd2idx((token, dim), tile.layout)),
+                             a, b, c, d)
 
     @cute.jit
     def _stage_fp8_plane_async(self, key_addr: cute.Tensor, buf: Int32, kv_head: Int32, cache_fallback: Int64,
