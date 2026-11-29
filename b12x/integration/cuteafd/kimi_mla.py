@@ -68,7 +68,15 @@ class KimiMlaGeometry:
     kv_cache: str = "bf16"
 
     def __post_init__(self):
-        object.__setattr__(self, "kv_cache", canonical_mla_kv_cache(self.kv_cache, latent_dim=512, rope_dim=64))
+        if self.kv_cache not in ("bf16", "fp8"):
+            from b12x.attention._shared.kv_int_quant import canonical_mla_kv_cache
+            try:
+                canon = canonical_mla_kv_cache(self.kv_cache, latent_dim=512, rope_dim=64)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Kimi MLA cache must be 'bf16', 'fp8', 'i8[:bf16|i8]', or 'i4[:bf16|i8]'; {exc}"
+                ) from exc
+            object.__setattr__(self, "kv_cache", canon)
         if self.heads not in (48, 96):
             raise ValueError("Kimi MLA requires 48 or 96 heads")
         if (self.hidden, self.q_lora_rank, self.kv_lora_rank, self.qk_nope_dim,
@@ -105,7 +113,15 @@ class MlaDraftGeometry(KimiMlaGeometry):
     window_size: int | None = None
 
     def __post_init__(self):
-        object.__setattr__(self, "kv_cache", canonical_mla_kv_cache(self.kv_cache, latent_dim=512, rope_dim=64))
+        if self.kv_cache not in ("bf16", "fp8"):
+            from b12x.attention._shared.kv_int_quant import canonical_mla_kv_cache
+            try:
+                canon = canonical_mla_kv_cache(self.kv_cache, latent_dim=512, rope_dim=64)
+            except ValueError as exc:
+                raise ValueError(
+                    f"MLA draft cache must be 'bf16', 'fp8', 'i8[:bf16|i8]', or 'i4[:bf16|i8]'; {exc}"
+                ) from exc
+            object.__setattr__(self, "kv_cache", canon)
         if (self.hidden, self.heads, self.q_lora_rank, self.kv_lora_rank,
             self.qk_nope_dim, self.qk_rope_dim, self.v_head_dim,
             self.page_rows, self.norm_eps) != (
@@ -131,7 +147,15 @@ class CausalMlaDraftGeometry(MlaDraftGeometry):
         return True
 
     def __post_init__(self):
-        object.__setattr__(self, "kv_cache", canonical_mla_kv_cache(self.kv_cache, latent_dim=512, rope_dim=64))
+        if self.kv_cache not in ("bf16", "fp8"):
+            from b12x.attention._shared.kv_int_quant import canonical_mla_kv_cache
+            try:
+                canon = canonical_mla_kv_cache(self.kv_cache, latent_dim=512, rope_dim=64)
+            except ValueError as exc:
+                raise ValueError(
+                    f"MLA draft cache must be 'bf16', 'fp8', 'i8[:bf16|i8]', or 'i4[:bf16|i8]'; {exc}"
+                ) from exc
+            object.__setattr__(self, "kv_cache", canon)
         if (self.hidden, self.heads, self.q_lora_rank, self.kv_lora_rank,
             self.qk_nope_dim, self.qk_rope_dim, self.v_head_dim,
             self.page_rows, self.norm_eps, self.window_size) != (
