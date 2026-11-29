@@ -7,7 +7,7 @@ import sys
 import pytest
 import torch
 
-from ..conftest import require_b12x
+from ..conftest import require_b12x, require_env
 from tests.moe.segment_aot import ExportedProgram
 
 try:
@@ -22,7 +22,7 @@ except ImportError:
 def _exact_geometry(name):
     from b12x.integration.cuteafd.fp8_moe import GEOMETRIES
 
-    root = Path(os.environ['CUTEAFD_SOURCE_ROOT'])
+    root = Path(require_env("CUTEAFD_SOURCE_ROOT"))
     sys.path.insert(0, str(root / 'python/tools/lib'))
     spec = importlib.util.spec_from_file_location('inkling_tp4_packager',
         root / 'python/tools/aot/package_fp8_moe_aot.py')

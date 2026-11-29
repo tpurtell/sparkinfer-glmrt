@@ -11,6 +11,7 @@ import hashlib
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from ..conftest import require_env, require_module
 
 PINS={
     "step3_processor.py":"ce0265261a6bffaf40b98911ef5b9babe30d20443af83a4c8ecf251ce6a861fa",
@@ -21,7 +22,7 @@ PINS={
 
 
 def tree(name):
-    p=Path(os.environ["CUTEAFD_PE_VENDOR_DIR"])/name;raw=p.read_bytes()
+    p=Path(require_env("CUTEAFD_PE_VENDOR_DIR"))/name;raw=p.read_bytes()
     if hashlib.sha256(raw).hexdigest()!=PINS[name]:raise ValueError(f"Step processor source changed:{name}")
     return ast.parse(raw,filename=str(p))
 
@@ -34,6 +35,7 @@ def construct(config,tokenizer):
     from PIL import Image
     from torchvision import transforms
     from torchvision.transforms.functional import InterpolationMode
+    require_module("transformers")
     from transformers import BatchFeature,ImageProcessingMixin,ProcessorMixin,TensorType
     five=next(n for n in tree("step5_vl.py").body if isinstance(n,ast.ClassDef) and n.name=="Step5ForConditionalGeneration")
     seven=next(n for n in tree("step3p7.py").body if isinstance(n,ast.ClassDef) and n.name=="Step3p7ForConditionalGeneration")
@@ -50,11 +52,11 @@ def construct(config,tokenizer):
         MAX_IMAGE_SIZE=3024,ImageWithPatches=tuple,__name__="step5_vendor_processor")
     classes={"Step3VisionProcessor","ImagePatcher","Step3VLImageProcessor","Step3VLProcessor"}
     nodes=[n for n in tree("step3_processor.py").body if isinstance(n,ast.ClassDef) and n.name in classes]
-    filename=str(Path(os.environ["CUTEAFD_PE_VENDOR_DIR"])/"step3_processor.py")
+    filename=str(Path(require_env("CUTEAFD_PE_VENDOR_DIR"))/"step3_processor.py")
     exec(compile(ast.Module(body=nodes,type_ignores=[]),filename,"exec",flags=__future__.annotations.compiler_flag),namespace)
     info=next(n for n in third.body if isinstance(n,ast.ClassDef) and n.name=="Step3VLProcessingInfo")
     methods=[n for n in info.body if isinstance(n,ast.FunctionDef) and n.name in {"get_image_processor","get_hf_processor"}]
-    exec(compile(ast.Module(body=methods,type_ignores=[]),str(Path(os.environ["CUTEAFD_PE_VENDOR_DIR"])/"step3_vl.py"),"exec",flags=__future__.annotations.compiler_flag),namespace)
+    exec(compile(ast.Module(body=methods,type_ignores=[]),str(Path(require_env("CUTEAFD_PE_VENDOR_DIR"))/"step3_vl.py"),"exec",flags=__future__.annotations.compiler_flag),namespace)
     class Info:
         def get_hf_config(self):return config
         def get_tokenizer(self):return tokenizer

@@ -18,7 +18,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from ..conftest import require_b12x
+from ..conftest import require_b12x, require_module, require_mount
 from ._glm import GOLDEN, config, cos_sin, cosine, tensor
 
 DECODE, PREFILL = 64, 4096
@@ -161,6 +161,7 @@ def routed_experts(layer: int, x: torch.Tensor, logits: torch.Tensor, bias: torc
     weights = scores.gather(1, idx)
     weights = weights / (weights.sum(-1, keepdim=True) + 1e-20) * cfg.routed_scaling_factor
     if layer not in _EXPERTS:
+        require_module("transformers")
         from transformers.models.glm_moe_dsa import modeling_glm_moe_dsa as ref
 
         torch.set_default_dtype(torch.bfloat16)
@@ -253,6 +254,7 @@ def test_glm_layer_chain(layer, schedule):
     if layer == 0:
         from tokenizers import Tokenizer  # noqa: F401
 
+        require_mount(GOLDEN)
         ids = torch.frombuffer(bytearray((GOLDEN / "tokens.bin").read_bytes()), dtype=torch.int32).long()
         embed = tensor("model.embed_tokens.weight")
         h_in = torch.nn.functional.embedding(ids.cuda(), embed)

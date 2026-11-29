@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from ..conftest import require_module
 
 SNAPSHOT = Path(os.environ.get(
     "CUTEAFD_QWEN4_SNAPSHOT",
@@ -63,6 +64,7 @@ def rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
 
 def _modeling():
     try:
+        require_module("transformers")
         from transformers.models.qwen4_exp import modeling_qwen4_exp as ref
     except ImportError:
         pytest.skip("transformers with qwen4_exp is not importable")
@@ -72,6 +74,7 @@ def _modeling():
 @lru_cache(maxsize=1)
 def config():
     ref = _modeling()
+    require_module("transformers")
     from transformers import AutoConfig
 
     cfg = AutoConfig.from_pretrained(SNAPSHOT).text_config

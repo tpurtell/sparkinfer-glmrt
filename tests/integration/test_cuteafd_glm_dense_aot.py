@@ -11,7 +11,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from ..conftest import require_b12x
+from ..conftest import require_b12x, require_module
 from ._glm import (
     config, cos_sin, cosine, golden_rows, reference_module, reference_rope, rms_norm, tensor,
     unpack_latent_records,
@@ -143,6 +143,7 @@ def test_glm_router_scores(g, rows):
 
 
 def _attention(layer):
+    require_module("transformers")
     from transformers.models.glm_moe_dsa import modeling_glm_moe_dsa as ref  # noqa: F401
 
     return reference_module("GlmMoeDsaAttention", config(), layer, prefix=f"model.layers.{layer}.self_attn.")

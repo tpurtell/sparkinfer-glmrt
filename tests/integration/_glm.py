@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from ..conftest import require_module
 
 SNAPSHOT = Path(os.environ.get(
     "CUTEAFD_GLM_SNAPSHOT",
@@ -63,6 +64,7 @@ def config():
     weights = _weight_map()
     if weights is None:
         pytest.skip(f"GLM 5.3 snapshot not mounted at {SNAPSHOT}")
+    require_module("transformers")
     from transformers import AutoConfig
 
     cfg = AutoConfig.from_pretrained(SNAPSHOT)
@@ -72,6 +74,7 @@ def config():
 
 def reference_module(cls_name: str, *args, prefix: str, device="cuda"):
     """Build a transformers GLM module in BF16 and load its checkpoint tensors."""
+    require_module("transformers")
     from transformers.models.glm_moe_dsa import modeling_glm_moe_dsa as ref
 
     torch.set_default_dtype(torch.bfloat16)
@@ -103,6 +106,7 @@ def cos_sin(positions: int, device="cuda", theta: float | None = None) -> torch.
 
 def reference_rope(positions: torch.Tensor, dtype=torch.bfloat16):
     """(cos, sin) exactly as GlmMoeDsaRotaryEmbedding returns them, [1, T, 64]."""
+    require_module("transformers")
     from transformers.models.glm_moe_dsa import modeling_glm_moe_dsa as ref
 
     rotary = ref.GlmMoeDsaRotaryEmbedding(config=config()).to(positions.device)

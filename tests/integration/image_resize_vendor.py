@@ -4,6 +4,7 @@ import functools
 import hashlib
 import os
 from pathlib import Path
+from ..conftest import require_env
 
 REVISION="5aff3928d8"
 SHA256="0d91b9e2b3f76a18c2028aa98232c20e45fc7759d40acb60c4385156bf338e1e"
@@ -12,7 +13,7 @@ SHA256="0d91b9e2b3f76a18c2028aa98232c20e45fc7759d40acb60c4385156bf338e1e"
 @functools.cache
 def coefficients(filter="bicubic"):
     from torch.utils.cpp_extension import load_inline
-    path=Path(os.environ["CUTEAFD_PE_VENDOR_DIR"])/"UpSample-pinned.cuh"
+    path=Path(require_env("CUTEAFD_PE_VENDOR_DIR"))/"UpSample-pinned.cuh"
     raw=path.read_bytes()
     if hashlib.sha256(raw).hexdigest()!=SHA256:
         raise ValueError("installed ATen CUDA resize source differs")

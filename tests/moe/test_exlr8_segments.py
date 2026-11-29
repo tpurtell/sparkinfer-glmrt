@@ -11,10 +11,11 @@ from b12x.integration.cuteafd.exlr8_glue import compile_exlr8_group_aot
 from benchmarks.benchmark_exlr8_a16 import compact_unit_descriptors
 from tests.moe.exlr8_oracle import Case, make_wire
 from tests.moe.test_exlr8_grouped import buffers, run
+from ..conftest import require_env
 
 
 def _run_exlr8_segments(activation, aot_dir=None):
-    case = Case(os.environ["CUTEAFD_EXLR8_SNAPSHOT"], layer=40, hidden=6144, units=4)
+    case = Case(require_env("CUTEAFD_EXLR8_SNAPSHOT"), layer=40, hidden=6144, units=4)
     rows, hidden, topk = 8192, case.h, case.topk
     torch.manual_seed(844)
     wire, _ = make_wire(torch.randn((rows, hidden), device="cuda") * 0.02)

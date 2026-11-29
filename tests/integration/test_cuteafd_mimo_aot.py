@@ -21,7 +21,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from ..conftest import require_b12x
+from ..conftest import require_b12x, require_module
 from ._mimo import (
     checkpoint_config, config, cos_sin, cosine, golden_rows, layer_kind, masks, reference_module, reference_rope,
     rms_norm, tensor,
@@ -185,6 +185,7 @@ def _layer_input(layer, rows, seed=0):
 @pytest.mark.parametrize("layer", [0, 1])
 @pytest.mark.parametrize("capacity,rows", ROWS)
 def test_mimo_producer(g, layer, capacity, rows):
+    require_module("transformers")
     from transformers.models.glm4_moe.modeling_glm4_moe import apply_rotary_pos_emb
 
     kind = layer_kind(layer)

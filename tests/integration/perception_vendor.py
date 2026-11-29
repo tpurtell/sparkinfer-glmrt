@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import types
+from ..conftest import require_env
 
 REVISION = "d664cd1e96052857aea2aa844eeba571c24758b4"
 SOURCES = {
@@ -18,7 +19,7 @@ SOURCES = {
 
 
 def _tree(name):
-    root = Path(os.environ["CUTEAFD_PE_VENDOR_DIR"])
+    root = Path(require_env("CUTEAFD_PE_VENDOR_DIR"))
     raw = (root/name).read_bytes()
     if hashlib.sha256(raw).hexdigest() != SOURCES[name]:
         raise ValueError(f"PE vendor source hash mismatch: {name}")
@@ -35,7 +36,7 @@ def inkling():
         "apply_rotary_qk_","_scaled_residual_norm_kernel","scaled_residual_norm_",
         "_source_coords","_lerp","_embed_kernel","embed_tokens","_gather_patches_kernel","gather_patches"}
     module = types.ModuleType("perception_vendor_inkling")
-    module.__file__ = str(Path(os.environ["CUTEAFD_PE_VENDOR_DIR"])/"vision.py")
+    module.__file__ = str(Path(require_env("CUTEAFD_PE_VENDOR_DIR"))/"vision.py")
     import sys
     sys.modules[module.__name__] = module
     namespace = module.__dict__
@@ -45,7 +46,7 @@ def inkling():
         raise ValueError("incomplete pinned Inkling PE definitions")
     # Triton inspects source by filename; write no generated source and execute
     # the original AST nodes with the original source filename/line positions.
-    filename = str(Path(os.environ["CUTEAFD_PE_VENDOR_DIR"])/"vision.py")
+    filename = str(Path(require_env("CUTEAFD_PE_VENDOR_DIR"))/"vision.py")
     exec(compile(ast.Module(body=nodes,type_ignores=[]),filename,"exec"),namespace)
     return types.SimpleNamespace(**namespace)
 
@@ -60,7 +61,7 @@ def step5():
     if {node.name for node in nodes} != names:
         raise ValueError("incomplete pinned Step PE definitions")
     namespace = dict(torch=torch,nn=nn,rearrange=rearrange,repeat=repeat,__name__="perception_vendor_step5")
-    filename = str(Path(os.environ["CUTEAFD_PE_VENDOR_DIR"])/"step_vl.py")
+    filename = str(Path(require_env("CUTEAFD_PE_VENDOR_DIR"))/"step_vl.py")
     exec(compile(ast.Module(body=nodes,type_ignores=[]),filename,"exec"),namespace)
     quick = next(node for node in _tree("activation.py").body if isinstance(node,ast.ClassDef) and node.name=="QuickGELU")
     method = next(node for node in quick.body if isinstance(node,ast.FunctionDef) and node.name=="forward_native")
@@ -77,7 +78,7 @@ def step5():
 def fused_quick_gelu():
     """Compile the actual pinned CUDA scalar body, not its eager approximation."""
     from torch.utils.cpp_extension import load_inline
-    raw = (Path(os.environ["CUTEAFD_PE_VENDOR_DIR"])/"activation_kernels.cu").read_bytes()
+    raw = (Path(require_env("CUTEAFD_PE_VENDOR_DIR"))/"activation_kernels.cu").read_bytes()
     if hashlib.sha256(raw).hexdigest() != SOURCES["activation_kernels.cu"]:
         raise ValueError("PE vendor CUDA source hash mismatch")
     source = raw.decode()

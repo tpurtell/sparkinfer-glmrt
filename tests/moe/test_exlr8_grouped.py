@@ -10,6 +10,7 @@ from benchmarks.benchmark_exlr8_a16 import compact_unit_descriptors, compact_pro
 from b12x.integration.cuteafd.exlr8_glue import compile_exlr8_group_aot
 from b12x._lib.runtime_control import kernel_resolution_guard
 from .exlr8_oracle import Case, make_wire
+from ..conftest import require_env
 
 
 def assert_matches_decode(actual, expected, weights):
@@ -152,7 +153,7 @@ def reverse_packing(state, rows):
 @pytest.mark.skipif(not os.environ.get("CUTEAFD_EXLR8_SNAPSHOT"), reason="checkpoint fixture required")
 def test_checkpoint_grouped_matches_chunks(group_rows, units):
     torch.cuda.set_per_process_memory_fraction(0.25)
-    case = Case(os.environ["CUTEAFD_EXLR8_SNAPSHOT"], layer=40, hidden=1152, units=units)
+    case = Case(require_env("CUTEAFD_EXLR8_SNAPSHOT"), layer=40, hidden=1152, units=units)
     rows, hidden, topk = 129, case.h, case.topk
     gen = torch.Generator().manual_seed(408)
     wire, _ = make_wire(torch.randn((rows, hidden), generator=gen).cuda() * 0.02)
@@ -508,7 +509,7 @@ def test_every_live_row_count_matches_decode(units):
 @pytest.mark.skipif(not os.environ.get("CUTEAFD_EXLR8_SNAPSHOT"), reason="checkpoint fixture required")
 def test_checkpoint_grouped_a8_oracle_and_invariance(group_rows, units):
     torch.cuda.set_per_process_memory_fraction(0.25)
-    case = Case(os.environ["CUTEAFD_EXLR8_SNAPSHOT"], layer=40, hidden=1152, units=units)
+    case = Case(require_env("CUTEAFD_EXLR8_SNAPSHOT"), layer=40, hidden=1152, units=units)
     rows, hidden, topk = 129, case.h, case.topk
     gen = torch.Generator().manual_seed(408)
     wire, _ = make_wire(torch.randn((rows, hidden), generator=gen).cuda() * 0.02)
