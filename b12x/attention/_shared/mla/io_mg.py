@@ -16,6 +16,7 @@ from b12x._lib.intrinsics import (
     cp_async_bulk_g2s_mbar_l2hint,
     get_ptr_as_int64,
     ld_global_nc_v2_u32,
+    prefetch_bulk_global_l2,
     shared_ptr_to_u32,
     st_shared_u32,
 )
@@ -284,4 +285,46 @@ def io_issue_gather_glm_mg(
                 full_mbar_u32,
                 cache_policy,
             )
+        eo += Int32(io_threads)
+
+
+@cute.jit
+def io_prefetch_records_l2(
+    kv_cache_u8: cute.Tensor,
+    topk_indices: cute.Tensor,
+    g_start: Int32,
+    g_end: Int32,
+    page_block_size: Int32,
+    stride_kv_block: Int64,
+    io_lane: Int32,
+    *,
+    bi: cutlass.Constexpr,
+    record_bytes: cutlass.Constexpr,
+    io_threads: cutlass.Constexpr = _IO_THREADS,
+):
+    """Pull one tile's selected records into L2 ahead of its gather.
+
+    A single-buffer kernel cannot gather tile ``n + 1`` while math still reads
+    tile ``n``; the idle producer warps warm L2 instead, so the bulk copies
+    issued after the hand-off no longer wait on device memory. A hint only:
+    masked and out-of-range entries are skipped and nothing is staged.
+    """
+    eo = Int32(0)
+    for _ in cutlass.range_constexpr((bi + io_threads - 1) // io_threads):
+        entry = eo + io_lane
+        if entry < Int32(bi):
+            cand_pos = g_start + entry
+            if cand_pos < g_end:
+                idx = Int32(topk_indices[cand_pos])
+                if idx >= Int32(0):
+                    block_idx = idx // page_block_size
+                    local_idx = idx - block_idx * page_block_size
+                    prefetch_bulk_global_l2(
+                        get_ptr_as_int64(
+                            kv_cache_u8,
+                            Int64(block_idx) * stride_kv_block
+                            + Int64(local_idx) * Int64(record_bytes),
+                        ),
+                        Int32(record_bytes),
+                    )
         eo += Int32(io_threads)

@@ -82,7 +82,12 @@ from .decode_math import (
     s7_epilogue,
 )
 from b12x.attention._shared.kv_int_quant import u8x2_rope_to_bf16x2
-from .io_mg import _GLM_NOPE_SCALE_BYTES, io_issue_gather_dsv4_nope, io_issue_gather_glm_mg
+from .io_mg import (
+    _GLM_NOPE_SCALE_BYTES,
+    io_issue_gather_dsv4_nope,
+    io_issue_gather_glm_mg,
+    io_prefetch_records_l2,
+)
 from .smem_mg import get_prefill_mg_shared_storage_cls, make_smem_layout_mg
 from .traits import (
     ComputeMode,
@@ -2707,6 +2712,20 @@ class UnifiedPrefillMGKernel:
             for lc in cutlass.range(loop_tiles, unroll=1):
                 next_lc = Int32(lc) + Int32(1)
                 if cutlass.const_expr(n_buf == 1):
+                    if cutlass.const_expr(int_ring):
+                        # The one record buffer is busy until math retires
+                        # tile lc: warm L2 with tile lc + 1 meanwhile.
+                        if next_lc < loop_tiles:
+                            p_start = next_lc * Int32(_CAND_WINDOW)
+                            p_end = p_start + Int32(_CAND_WINDOW)
+                            if p_end > section_len:
+                                p_end = section_len
+                            io_prefetch_records_l2(
+                                kv_cache_u8, topk_row, p_start, p_end,
+                                Int32(self.page_block_size), stride_kv_block, io_lane,
+                                bi=t.bi, record_bytes=t.kv_gmem_stride,
+                                io_threads=_PREFILL_IO_THREADS,
+                            )
                     # Single-buffer KV (e.g. raw BF16): wait for Math to finish
                     # consuming tile lc before overwriting buffer 0 with next_lc.
                     cute.arch.barrier(barrier_id=1, number_of_threads=self.block_threads)
