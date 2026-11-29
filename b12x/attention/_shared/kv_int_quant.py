@@ -1,0 +1,3033 @@
+"""Shared asymmetric per-64 integer KV-cache layout spec, CuTe DSL pack/unpack
+primitives, paged graph-safe kernels, and bit-exact Torch oracle.
+
+This module implements the v8 standard-attention uniform-only integer KV-cache
+primitive (``#2942 K1``):
+
+1. **Asymmetric per-64 ``i8`` (``u8`` codes ``0..255``, FP16 scale + ``u8`` zp):**
+   - Zero-included group range ``[lo, hi] = [min(0, xmin), max(0, xmax)]`` so
+     ``0.0`` is always representable exactly (``q == zp => 0.0``).
+   - Non-finite/extreme sanitization on write: ``NaN -> +0.0``, ``-0.0 -> +0.0``,
+     clamp to ``[-2^126, +2^126]`` (exact BF16/FP32 ``0x7E800000``) so
+     ``hi - lo <= 2^127 < FLT_MAX`` never overflows FP32.
+   - All-zero group (``hi == lo == 0.0``): ``scale_f16 = 0x0000 (+0.0)``,
+     ``zp = 0``, ``q_i = 0``.
+   - Non-zero group (``hi > lo``):
+     ``raw_scale = div.rn.f32(hi - lo, 255.0)``, clamped to
+     ``[2^-24 (FP16 min subnormal), 65504.0 (FP16 max)]``, rounded with IEEE
+     RNE (``cvt.rn.f16.f32``, no ``.ftz``), and widened back via
+     ``cvt.f32.f16`` (no ``.ftz``).
+   - ``zp = cvt.rni.s32.f32(clamp(div.rn.f32(0.0 - lo, scale), 0.0, 255.0))``
+   - ``q = clamp(cvt.rni.s32.f32(clamp(div.rn.f32(x, scale), -255.0, 255.0)) + zp, 0, 255)``
+   - ``prmt``-widen unpack (no ``xor 0x80808080`` bias ops):
+     ``magic_z = 0x4B000000 | zp`` (exact FP32 ``2^23 + zp``),
+     ``prmt 0x744{0..3}`` + ``sub.f32 magic_z`` + ``mul.rn.f32 scale`` +
+     ``cvt.rn.bf16x2.f32``.
+
+2. **Asymmetric per-64 ``i4`` (``u4`` codes ``0..15``, FP16 scale + packed 2-per-byte ``u4`` zp):**
+   - Same exact group math with ``qmax = 15``.
+   - Payload nibble order: byte ``k`` stores ``(q[2k] & 0xF) | ((q[2k+1] & 0xF) << 4)``.
+   - Per-head ZP packing: ``ceil(G / 2)`` bytes per head so parallel per-head
+     writers have zero cross-head write races; byte ``j`` stores
+     ``(zp[2j] & 0xF) | ((zp[2j+1] & 0xF) << 4)`` (unused high nibble is ``0``
+     when ``G`` is odd).
+   - ``prmt``-widen unpack extracts low/high nibbles (``& 0x0F0F0F0F``,
+     ``>> 4``) and runs the identical ``prmt + sub magic_z + mul s`` pipeline
+     (16 BF16 values per 8 B load).
+
+3. **MLA RoPE ``i8`` (64 dims, ``u8`` codes ``0..255``, FP32 scale + FP32 offset, 72 B):**
+   - Sanitized range ``[xmin, xmax]`` (no zero-inclusion required).
+   - ``offset = xmin`` (FP32); if ``xmax == xmin``, ``scale = 0.0``, ``q_i = 0``
+     (exact reconstruction of any constant group).
+   - Else ``scale = div.rn.f32(xmax - offset, 255.0)``; if ``scale > 0.0``,
+     ``q = cvt.rni.s32.f32(clamp(div.rn.f32(x - offset, scale), 0.0, 255.0))``.
+   - ``prmt``-widen unpack: ``prmt 0x744{0..3}`` + ``sub.f32 0f4B000000`` +
+     ``fma.rn.f32(q_f, scale, offset)`` + ``cvt.rn.bf16x2.f32``.
+
+4. **Payload-first, metadata-last 16 B-aligned record layouts:**
+   - Every head's quantized payload is 16 B-aligned for ``Uint128`` vector loads
+     and ``paged_staging_gather_kv``; every metadata array is naturally aligned;
+     trailing record padding bytes are explicitly zeroed on write so prefill,
+     decode, and verify routes produce byte-identical records.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from threading import RLock
+from typing import Tuple
+
+import cuda.bindings.driver as cuda
+import cutlass
+import cutlass.cute as cute
+import torch
+from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32, const_expr
+from cutlass._mlir.dialects import llvm
+from cutlass.cute.runtime import from_dlpack
+from cutlass.cutlass_dsl import T, dsl_user_op
+
+from b12x._lib.compiler import (
+    KernelCompileSpec,
+    compile as compile_cute,
+    key_field,
+    run_compiled,
+)
+from b12x._lib.intrinsics import (
+    align_up,
+    div_rn_f32,
+    fmax_f32,
+    fmin_f32,
+    get_ptr_as_int64,
+    ld_global_nc_u8,
+    ld_global_nc_u32,
+    ld_global_nc_v2_u32,
+    ld_global_v2_u32,
+    ld_global_v4_u32,
+    st_global_u8,
+    st_global_u16,
+    st_global_u32,
+    st_global_v2_f32,
+    st_global_v2_u32,
+    st_global_v4_u32,
+)
+from b12x._lib.program_cache import register_program_cache
+from b12x._lib.utils import current_cuda_stream
+
+
+# =============================================================================
+# Frozen Binary Layout Constants & Specifications
+# =============================================================================
+
+KV_INT_LAYOUT_VERSION = 1
+KV_INT_GROUP_SIZE = 64
+KV_RECORD_ALIGN = 16
+
+# Exact BF16/FP32 clamp bound: 2^126 (0x7E800000). Guarantees hi - lo <= 2^127 < FLT_MAX.
+KV_INT_MAX_ABS_INPUT = float(2**126)
+# Exact FP16 minimum positive subnormal: 2^-24 (FP16 0x0001, FP32 0x33800000).
+KV_FP16_MIN_SUBNORMAL = float(2**-24)
+# Exact FP16 maximum finite value: 65504.0 (FP16 0x7BFF, FP32 0x477FE000).
+KV_FP16_MAX = 65504.0
+
+KV_INT8_QMAX = 255
+KV_INT4_QMAX = 15
+
+_MLA_CONTENT_FORMATS = ("bf16", "fp8", "i8", "i4")
+_MLA_ROPE_FORMATS = (None, "bf16", "i8")
+_GQA_PLANE_FORMATS = ("bf16", "fp8", "i8", "i4")
+
+
+@dataclass(frozen=True)
+class MlaRecordLayout:
+    """16 B-aligned payload-first binary layout for a single MLA token record."""
+
+    latent_dim: int
+    rope_dim: int
+    content_fmt: str
+    rope_fmt: str | None
+    latent_groups: int
+    latent_payload_offset: int
+    latent_payload_bytes: int
+    rope_payload_offset: int
+    rope_payload_bytes: int
+    latent_scales_offset: int
+    latent_scales_bytes: int
+    rope_meta_offset: int
+    rope_meta_bytes: int
+    latent_zps_offset: int
+    latent_zps_bytes: int
+    unaligned_bytes: int
+    record_bytes: int
+    pad_bytes: int
+
+
+@dataclass(frozen=True)
+class GqaPlaneLayout:
+    """16 B-aligned payload-first binary layout for one GQA/SWA plane (K or V)."""
+
+    kv_heads: int
+    head_dim: int
+    fmt: str
+    groups_per_head: int
+    head_payload_bytes: int
+    payload_offset: int
+    payload_bytes: int
+    scale_elem_bytes: int
+    scales_offset: int
+    scales_bytes: int
+    zp_bytes_per_head: int
+    zps_offset: int
+    zps_bytes: int
+    unaligned_bytes: int
+    record_bytes: int
+    pad_bytes: int
+
+
+@dataclass(frozen=True)
+class GqaRecordLayout:
+    """16 B-aligned payload-first binary layout for a combined GQA/SWA K+V token record."""
+
+    kv_heads: int
+    k_dim: int
+    v_dim: int
+    k_fmt: str
+    v_fmt: str
+    k_groups_per_head: int
+    v_groups_per_head: int
+    k_head_payload_bytes: int
+    v_head_payload_bytes: int
+    k_payload_offset: int
+    k_payload_bytes: int
+    v_payload_offset: int
+    v_payload_bytes: int
+    k_scale_elem_bytes: int
+    v_scale_elem_bytes: int
+    k_scales_offset: int
+    k_scales_bytes: int
+    v_scales_offset: int
+    v_scales_bytes: int
+    k_zp_bytes_per_head: int
+    v_zp_bytes_per_head: int
+    k_zps_offset: int
+    k_zps_bytes: int
+    v_zps_offset: int
+    v_zps_bytes: int
+    unaligned_bytes: int
+    record_bytes: int
+    pad_bytes: int
+
+
+def _plane_elem_geometry(head_dim: int, fmt: str) -> tuple[int, int, int, int]:
+    """Return (groups_per_head, head_payload_bytes, scale_elem_bytes, zp_bytes_per_head)."""
+    if head_dim <= 0 or head_dim % KV_INT_GROUP_SIZE != 0:
+        raise ValueError(
+            f"head_dim must be a positive multiple of {KV_INT_GROUP_SIZE}, got {head_dim}"
+        )
+    if fmt not in _GQA_PLANE_FORMATS:
+        raise ValueError(f"unsupported GQA plane format {fmt!r}; expected one of {_GQA_PLANE_FORMATS}")
+    groups = head_dim // KV_INT_GROUP_SIZE
+    if fmt == "bf16":
+        return 0, head_dim * 2, 0, 0
+    if fmt == "fp8":
+        return groups, head_dim, 4, 0
+    if fmt == "i8":
+        return groups, head_dim, 2, groups
+    # i4: packed 2 codes/byte and per-head packed 2 zero points/byte (ceil(G/2)).
+    return groups, head_dim // 2, 2, (groups + 1) // 2
+
+
+def mla_record_layout(
+    content_fmt: str,
+    rope_fmt: str | None = "bf16",
+    *,
+    latent_dim: int = 512,
+    rope_dim: int = 64,
+) -> MlaRecordLayout:
+    """Compute exact 16 B-aligned byte offsets for an MLA token record.
+
+    Supported formats:
+    - ``content_fmt`` in ``{"bf16", "fp8", "i8", "i4"}``
+    - ``rope_fmt`` in ``{None, "bf16", "i8"}`` (use ``rope_dim=0`` or ``rope_fmt=None`` for NoPE)
+
+    Record sizes for 512 latent + 64 RoPE (16 B-aligned):
+    - ``bf16:bf16`` = 1152 B, ``bf16:i8`` = 1104 B
+    - ``fp8:bf16`` = 656 B (shipped GLM/Hy4/Kimi layout), ``fp8:i8`` = 608 B
+    - ``i8:bf16`` = 672 B, ``i8:i8`` = 608 B
+    - ``i4:bf16`` = 416 B, ``i4:i8`` = 352 B
+
+    Record sizes for 512 NoPE (``rope_dim=0`` or ``rope_fmt=None``):
+    - ``bf16`` = 1024 B, ``fp8`` = 528 B, ``i8`` = 544 B, ``i4`` = 288 B
+    """
+    latent_dim = int(latent_dim)
+    rope_dim = int(rope_dim)
+    if latent_dim <= 0 or latent_dim % KV_INT_GROUP_SIZE != 0:
+        raise ValueError(
+            f"latent_dim must be a positive multiple of {KV_INT_GROUP_SIZE}, got {latent_dim}"
+        )
+    if content_fmt not in _MLA_CONTENT_FORMATS:
+        raise ValueError(
+            f"unsupported MLA content_fmt {content_fmt!r}; expected one of {_MLA_CONTENT_FORMATS}"
+        )
+    if rope_fmt not in _MLA_ROPE_FORMATS:
+        raise ValueError(
+            f"unsupported MLA rope_fmt {rope_fmt!r}; expected one of {_MLA_ROPE_FORMATS}"
+        )
+    if rope_fmt is None:
+        rope_dim = 0
+    elif rope_dim == 0:
+        rope_fmt = None
+    elif rope_dim != KV_INT_GROUP_SIZE:
+        raise ValueError(
+            f"MLA rope_dim must be 0 or {KV_INT_GROUP_SIZE}, got {rope_dim}"
+        )
+
+    # Preserve exact shipped FP8 (E4M3 per-128 + FP32 scales) layout:
+    # [0, latent_dim) latent E4M3 | [latent_dim, latent_dim + 4*(latent_dim/128)) FP32 scales
+    # | [scales_end, ...) RoPE payload | (RoPE i8 meta if i8).
+    if content_fmt == "fp8":
+        if latent_dim % 128 != 0:
+            raise ValueError(f"MLA fp8 requires latent_dim divisible by 128, got {latent_dim}")
+        latent_groups = latent_dim // 128
+        latent_payload_offset = 0
+        latent_payload_bytes = latent_dim
+        latent_scales_offset = latent_payload_bytes
+        latent_scales_bytes = latent_groups * 4
+        cursor = latent_scales_offset + latent_scales_bytes
+        if rope_fmt is None:
+            rope_payload_offset = cursor
+            rope_payload_bytes = 0
+            rope_meta_offset = cursor
+            rope_meta_bytes = 0
+        elif rope_fmt == "bf16":
+            rope_payload_offset = cursor
+            rope_payload_bytes = rope_dim * 2
+            cursor += rope_payload_bytes
+            rope_meta_offset = cursor
+            rope_meta_bytes = 0
+        else:  # rope_fmt == "i8"
+            rope_payload_offset = cursor
+            rope_payload_bytes = rope_dim
+            cursor += rope_payload_bytes
+            rope_meta_offset = align_up(cursor, 8)
+            rope_meta_bytes = 8
+            cursor = rope_meta_offset + rope_meta_bytes
+        record_bytes = align_up(cursor, KV_RECORD_ALIGN)
+        return MlaRecordLayout(
+            latent_dim=latent_dim,
+            rope_dim=rope_dim,
+            content_fmt=content_fmt,
+            rope_fmt=rope_fmt,
+            latent_groups=latent_groups,
+            latent_payload_offset=latent_payload_offset,
+            latent_payload_bytes=latent_payload_bytes,
+            rope_payload_offset=rope_payload_offset,
+            rope_payload_bytes=rope_payload_bytes,
+            latent_scales_offset=latent_scales_offset,
+            latent_scales_bytes=latent_scales_bytes,
+            rope_meta_offset=rope_meta_offset,
+            rope_meta_bytes=rope_meta_bytes,
+            latent_zps_offset=cursor,
+            latent_zps_bytes=0,
+            unaligned_bytes=cursor,
+            record_bytes=record_bytes,
+            pad_bytes=record_bytes - cursor,
+        )
+
+    # Payload-first, metadata-last layout for bf16, i8, i4:
+    # [latent_payload (16B)] [rope_payload (16B)] [latent_scales (FP16)] [rope_meta (FP32x2, 8B)] [latent_zps] [zero_pad]
+    latent_groups = 0 if content_fmt == "bf16" else latent_dim // KV_INT_GROUP_SIZE
+    latent_payload_offset = 0
+    if content_fmt == "bf16":
+        latent_payload_bytes = latent_dim * 2
+        latent_scales_bytes = 0
+        latent_zps_bytes = 0
+    elif content_fmt == "i8":
+        latent_payload_bytes = latent_dim
+        latent_scales_bytes = latent_groups * 2
+        latent_zps_bytes = latent_groups
+    else:  # i4
+        latent_payload_bytes = latent_dim // 2
+        latent_scales_bytes = latent_groups * 2
+        latent_zps_bytes = (latent_groups + 1) // 2
+
+    cursor = latent_payload_bytes
+    rope_payload_offset = cursor
+    if rope_fmt is None:
+        rope_payload_bytes = 0
+        rope_meta_bytes = 0
+    elif rope_fmt == "bf16":
+        rope_payload_bytes = rope_dim * 2
+        rope_meta_bytes = 0
+    else:  # rope_fmt == "i8"
+        rope_payload_bytes = rope_dim
+        rope_meta_bytes = 8  # FP32 scale + FP32 offset
+    cursor += rope_payload_bytes
+
+    latent_scales_offset = align_up(cursor, 2) if latent_scales_bytes > 0 else cursor
+    cursor = latent_scales_offset + latent_scales_bytes
+
+    rope_meta_offset = align_up(cursor, 8) if rope_meta_bytes > 0 else cursor
+    cursor = rope_meta_offset + rope_meta_bytes
+
+    latent_zps_offset = cursor
+    cursor += latent_zps_bytes
+
+    record_bytes = align_up(cursor, KV_RECORD_ALIGN)
+    return MlaRecordLayout(
+        latent_dim=latent_dim,
+        rope_dim=rope_dim,
+        content_fmt=content_fmt,
+        rope_fmt=rope_fmt,
+        latent_groups=latent_groups,
+        latent_payload_offset=latent_payload_offset,
+        latent_payload_bytes=latent_payload_bytes,
+        rope_payload_offset=rope_payload_offset,
+        rope_payload_bytes=rope_payload_bytes,
+        latent_scales_offset=latent_scales_offset,
+        latent_scales_bytes=latent_scales_bytes,
+        rope_meta_offset=rope_meta_offset,
+        rope_meta_bytes=rope_meta_bytes,
+        latent_zps_offset=latent_zps_offset,
+        latent_zps_bytes=latent_zps_bytes,
+        unaligned_bytes=cursor,
+        record_bytes=record_bytes,
+        pad_bytes=record_bytes - cursor,
+    )
+
+
+def gqa_plane_layout(kv_heads: int, head_dim: int, fmt: str) -> GqaPlaneLayout:
+    """Compute payload-first 16 B-aligned layout for a single GQA/SWA plane (K or V)."""
+    kv_heads = int(kv_heads)
+    head_dim = int(head_dim)
+    if kv_heads <= 0:
+        raise ValueError(f"kv_heads must be positive, got {kv_heads}")
+    groups, head_payload_bytes, scale_elem_bytes, zp_bytes_per_head = _plane_elem_geometry(
+        head_dim, fmt
+    )
+    payload_offset = 0
+    payload_bytes = kv_heads * head_payload_bytes
+    cursor = payload_bytes
+    scales_bytes = kv_heads * groups * scale_elem_bytes
+    scales_offset = align_up(cursor, scale_elem_bytes) if scales_bytes > 0 else cursor
+    cursor = scales_offset + scales_bytes
+    zps_bytes = kv_heads * zp_bytes_per_head
+    zps_offset = cursor
+    cursor += zps_bytes
+    record_bytes = align_up(cursor, KV_RECORD_ALIGN)
+    return GqaPlaneLayout(
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        fmt=fmt,
+        groups_per_head=groups,
+        head_payload_bytes=head_payload_bytes,
+        payload_offset=payload_offset,
+        payload_bytes=payload_bytes,
+        scale_elem_bytes=scale_elem_bytes,
+        scales_offset=scales_offset,
+        scales_bytes=scales_bytes,
+        zp_bytes_per_head=zp_bytes_per_head,
+        zps_offset=zps_offset,
+        zps_bytes=zps_bytes,
+        unaligned_bytes=cursor,
+        record_bytes=record_bytes,
+        pad_bytes=record_bytes - cursor,
+    )
+
+
+def gqa_record_layout(
+    kv_heads: int,
+    k_dim: int,
+    v_dim: int,
+    k_fmt: str,
+    v_fmt: str | None = None,
+) -> GqaRecordLayout:
+    """Compute payload-first 16 B-aligned layout for a combined GQA/SWA K+V record.
+
+    Supports equal head dims (D=64, 128, 192, 256) and unequal K/V dims (e.g.
+    MiMo K=192, V=128) as well as asymmetric K:V formats (e.g. ``i8:i4``).
+    Every head's K and V payload is 16 B-aligned because ``head_dim % 64 == 0``
+    implies every head payload is a multiple of 32 B.
+    """
+    kv_heads = int(kv_heads)
+    k_dim = int(k_dim)
+    v_dim = int(v_dim)
+    v_fmt_resolved = k_fmt if v_fmt is None else v_fmt
+    if kv_heads <= 0:
+        raise ValueError(f"kv_heads must be positive, got {kv_heads}")
+    k_groups, k_head_bytes, k_scale_elem, k_zp_per_head = _plane_elem_geometry(k_dim, k_fmt)
+    if v_dim == 0:
+        v_groups = v_head_bytes = v_scale_elem = v_zp_per_head = 0
+    else:
+        v_groups, v_head_bytes, v_scale_elem, v_zp_per_head = _plane_elem_geometry(
+            v_dim, v_fmt_resolved
+        )
+
+    k_payload_offset = 0
+    k_payload_bytes = kv_heads * k_head_bytes
+    v_payload_offset = k_payload_bytes
+    v_payload_bytes = kv_heads * v_head_bytes
+    cursor = v_payload_offset + v_payload_bytes
+
+    k_scales_bytes = kv_heads * k_groups * k_scale_elem
+    k_scales_offset = align_up(cursor, k_scale_elem) if k_scales_bytes > 0 else cursor
+    cursor = k_scales_offset + k_scales_bytes
+
+    v_scales_bytes = kv_heads * v_groups * v_scale_elem
+    v_scales_offset = align_up(cursor, v_scale_elem) if v_scales_bytes > 0 else cursor
+    cursor = v_scales_offset + v_scales_bytes
+
+    k_zps_bytes = kv_heads * k_zp_per_head
+    k_zps_offset = cursor
+    cursor += k_zps_bytes
+
+    v_zps_bytes = kv_heads * v_zp_per_head
+    v_zps_offset = cursor
+    cursor += v_zps_bytes
+
+    record_bytes = align_up(cursor, KV_RECORD_ALIGN)
+    return GqaRecordLayout(
+        kv_heads=kv_heads,
+        k_dim=k_dim,
+        v_dim=v_dim,
+        k_fmt=k_fmt,
+        v_fmt=v_fmt_resolved,
+        k_groups_per_head=k_groups,
+        v_groups_per_head=v_groups,
+        k_head_payload_bytes=k_head_bytes,
+        v_head_payload_bytes=v_head_bytes,
+        k_payload_offset=k_payload_offset,
+        k_payload_bytes=k_payload_bytes,
+        v_payload_offset=v_payload_offset,
+        v_payload_bytes=v_payload_bytes,
+        k_scale_elem_bytes=k_scale_elem,
+        v_scale_elem_bytes=v_scale_elem,
+        k_scales_offset=k_scales_offset,
+        k_scales_bytes=k_scales_bytes,
+        v_scales_offset=v_scales_offset,
+        v_scales_bytes=v_scales_bytes,
+        k_zp_bytes_per_head=k_zp_per_head,
+        v_zp_bytes_per_head=v_zp_per_head,
+        k_zps_offset=k_zps_offset,
+        k_zps_bytes=k_zps_bytes,
+        v_zps_offset=v_zps_offset,
+        v_zps_bytes=v_zps_bytes,
+        unaligned_bytes=cursor,
+        record_bytes=record_bytes,
+        pad_bytes=record_bytes - cursor,
+    )
+
+
+def slot_byte_offset(
+    slot: int,
+    *,
+    page_size: int,
+    page_stride_bytes: int,
+    record_bytes: int,
+) -> int:
+    """Host mirror of the 64-bit paged slot-to-byte offset calculation."""
+    if slot < 0:
+        raise ValueError("slot must be non-negative")
+    if page_size <= 0 or page_stride_bytes <= 0 or record_bytes <= 0:
+        raise ValueError("page_size, page_stride_bytes, and record_bytes must be positive")
+    page_id, in_page = divmod(int(slot), int(page_size))
+    return page_id * int(page_stride_bytes) + in_page * int(record_bytes)
+
+
+# =============================================================================
+# Device-Side PTX & CuTe DSL Primitives (Reusable by K2 / K3 / K4)
+# =============================================================================
+
+
+@dsl_user_op
+def sanitize_f32_for_kv_quant(x: Float32, *, loc=None, ip=None) -> Float32:
+    """Map NaN -> +0.0, -0.0 -> +0.0, and clamp to [-2^126, +2^126]."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            """
+            {
+                .reg .pred p_ord, p_zero;
+                .reg .f32 r;
+                setp.eq.f32 p_ord, $1, $1;
+                selp.f32 r, $1, 0f00000000, p_ord;
+                setp.eq.f32 p_zero, r, 0f00000000;
+                selp.f32 r, 0f00000000, r, p_zero;
+                max.f32 r, r, 0fFE800000;
+                min.f32 $0, r, 0f7E800000;
+            }
+            """,
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def cvt_f32_to_f16_bits(x: Float32, *, loc=None, ip=None) -> Uint32:
+    """IEEE RNE convert float32 -> float16 (no .ftz) returning raw u16 bits in u32."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "{ .reg .f16 h; .reg .b16 b; cvt.rn.f16.f32 h, $1; mov.b16 b, h; cvt.u32.u16 $0, b; }",
+            "=r,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def cvt_f16_bits_to_f32(bits: Uint32, *, loc=None, ip=None) -> Float32:
+    """Exact IEEE float16 -> float32 widen (no .ftz, preserves FP16 subnormals)."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Uint32(bits).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b16 b; .reg .f16 h; cvt.u16.u32 b, $1; mov.b16 h, b; cvt.f32.f16 $0, h; }",
+            "=f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def cvt_rni_s32_f32(x: Float32, *, loc=None, ip=None) -> Int32:
+    """IEEE round-to-nearest-integer (ties to even) float32 -> int32."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "cvt.rni.s32.f32 $0, $1;",
+            "=r,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_global_nc_u16(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
+    """Load 16 bits from global memory via non-coherent cache (.nc), zero-extended."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+            "ld.global.nc.u16 $0, [$1];",
+            "=r,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_global_nc_v2_f32(base_ptr: Int64, *, loc=None, ip=None) -> Tuple[Float32, Float32]:
+    """Load 64 bits (2 x float32) from global memory via non-coherent cache (.nc)."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.v2.f32 {$0, $1}, [$2];",
+        "=f,=f,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def u8x8_asym_to_bf16x2x4(
+    lo: Uint32, hi: Uint32, scale: Float32, zp: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """``prmt``-widen 8 unsigned ``u8`` codes ``(lo, hi)`` with ``(scale, zp)``
+    into 4 ``bf16x2`` words: ``bf16((q - zp) * scale)``.
+
+    Drops the two ``xor.b32 ..., 0x80808080`` bias ops required by signed ``s8``
+    by encoding ``magic_z = 0x4B000000 | zp`` (exact FP32 ``2^23 + zp``).
+    Uses exact ``sub.f32 + mul.rn.f32`` (never ``fma(2^23+q, s, -(2^23+z)*s)``,
+    which loses 11 bits of precision and breaks ``q == zp => 0.0``).
+    """
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(lo).ir_value(loc=loc, ip=ip),
+            Uint32(hi).ir_value(loc=loc, ip=ip),
+            Float32(scale).ir_value(loc=loc, ip=ip),
+            Uint32(zp).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 m, mz, u0, u1, u2, u3, u4, u5, u6, u7;
+            .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7, fmz;
+            mov.b32 m, 0x4B000000;
+            or.b32 mz, m, $7;
+            mov.b32 fmz, mz;
+            prmt.b32 u0, $4, m, 0x7440;
+            prmt.b32 u1, $4, m, 0x7441;
+            prmt.b32 u2, $4, m, 0x7442;
+            prmt.b32 u3, $4, m, 0x7443;
+            prmt.b32 u4, $5, m, 0x7440;
+            prmt.b32 u5, $5, m, 0x7441;
+            prmt.b32 u6, $5, m, 0x7442;
+            prmt.b32 u7, $5, m, 0x7443;
+            mov.b32 f0, u0;
+            mov.b32 f1, u1;
+            mov.b32 f2, u2;
+            mov.b32 f3, u3;
+            mov.b32 f4, u4;
+            mov.b32 f5, u5;
+            mov.b32 f6, u6;
+            mov.b32 f7, u7;
+            sub.f32 f0, f0, fmz;
+            sub.f32 f1, f1, fmz;
+            sub.f32 f2, f2, fmz;
+            sub.f32 f3, f3, fmz;
+            sub.f32 f4, f4, fmz;
+            sub.f32 f5, f5, fmz;
+            sub.f32 f6, f6, fmz;
+            sub.f32 f7, f7, fmz;
+            mul.rn.f32 f0, f0, $6;
+            mul.rn.f32 f1, f1, $6;
+            mul.rn.f32 f2, f2, $6;
+            mul.rn.f32 f3, f3, $6;
+            mul.rn.f32 f4, f4, $6;
+            mul.rn.f32 f5, f5, $6;
+            mul.rn.f32 f6, f6, $6;
+            mul.rn.f32 f7, f7, $6;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+            cvt.rn.bf16x2.f32 $1, f3, f2;
+            cvt.rn.bf16x2.f32 $2, f5, f4;
+            cvt.rn.bf16x2.f32 $3, f7, f6;
+        }
+        """,
+        "=r,=r,=r,=r,r,r,f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def u8x4_asym_to_bf16x2x2(
+    word: Uint32, scale: Float32, zp: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32]:
+    """``prmt``-widen 4 unsigned ``u8`` codes in one ``u32`` into 2 ``bf16x2`` words."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Float32(scale).ir_value(loc=loc, ip=ip),
+            Uint32(zp).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 m, mz, u0, u1, u2, u3;
+            .reg .f32 f0, f1, f2, f3, fmz;
+            mov.b32 m, 0x4B000000;
+            or.b32 mz, m, $4;
+            mov.b32 fmz, mz;
+            prmt.b32 u0, $2, m, 0x7440;
+            prmt.b32 u1, $2, m, 0x7441;
+            prmt.b32 u2, $2, m, 0x7442;
+            prmt.b32 u3, $2, m, 0x7443;
+            mov.b32 f0, u0;
+            mov.b32 f1, u1;
+            mov.b32 f2, u2;
+            mov.b32 f3, u3;
+            sub.f32 f0, f0, fmz;
+            sub.f32 f1, f1, fmz;
+            sub.f32 f2, f2, fmz;
+            sub.f32 f3, f3, fmz;
+            mul.rn.f32 f0, f0, $3;
+            mul.rn.f32 f1, f1, $3;
+            mul.rn.f32 f2, f2, $3;
+            mul.rn.f32 f3, f3, $3;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+            cvt.rn.bf16x2.f32 $1, f3, f2;
+        }
+        """,
+        "=r,=r,r,f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def u4x8_asym_to_bf16x2x4(
+    word: Uint32, scale: Float32, zp: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """``prmt``-widen 8 packed ``u4`` codes (4 bytes in one ``u32``) into 4 ``bf16x2`` words.
+
+    Low nibble of each byte is the even element, high nibble is the odd element.
+    """
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Float32(scale).ir_value(loc=loc, ip=ip),
+            Uint32(zp).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 xlo, xhi, m, mz, u0, u1, u2, u3, u4, u5, u6, u7;
+            .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7, fmz;
+            and.b32 xlo, $4, 0x0F0F0F0F;
+            shr.b32 xhi, $4, 4;
+            and.b32 xhi, xhi, 0x0F0F0F0F;
+            mov.b32 m, 0x4B000000;
+            or.b32 mz, m, $6;
+            mov.b32 fmz, mz;
+            prmt.b32 u0, xlo, m, 0x7440;
+            prmt.b32 u1, xhi, m, 0x7440;
+            prmt.b32 u2, xlo, m, 0x7441;
+            prmt.b32 u3, xhi, m, 0x7441;
+            prmt.b32 u4, xlo, m, 0x7442;
+            prmt.b32 u5, xhi, m, 0x7442;
+            prmt.b32 u6, xlo, m, 0x7443;
+            prmt.b32 u7, xhi, m, 0x7443;
+            mov.b32 f0, u0;
+            mov.b32 f1, u1;
+            mov.b32 f2, u2;
+            mov.b32 f3, u3;
+            mov.b32 f4, u4;
+            mov.b32 f5, u5;
+            mov.b32 f6, u6;
+            mov.b32 f7, u7;
+            sub.f32 f0, f0, fmz;
+            sub.f32 f1, f1, fmz;
+            sub.f32 f2, f2, fmz;
+            sub.f32 f3, f3, fmz;
+            sub.f32 f4, f4, fmz;
+            sub.f32 f5, f5, fmz;
+            sub.f32 f6, f6, fmz;
+            sub.f32 f7, f7, fmz;
+            mul.rn.f32 f0, f0, $5;
+            mul.rn.f32 f1, f1, $5;
+            mul.rn.f32 f2, f2, $5;
+            mul.rn.f32 f3, f3, $5;
+            mul.rn.f32 f4, f4, $5;
+            mul.rn.f32 f5, f5, $5;
+            mul.rn.f32 f6, f6, $5;
+            mul.rn.f32 f7, f7, $5;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+            cvt.rn.bf16x2.f32 $1, f3, f2;
+            cvt.rn.bf16x2.f32 $2, f5, f4;
+            cvt.rn.bf16x2.f32 $3, f7, f6;
+        }
+        """,
+        "=r,=r,=r,=r,r,f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@cute.jit
+def u4x16_asym_to_bf16x2x8(lo: Uint32, hi: Uint32, scale: Float32, zp: Uint32):
+    """``prmt``-widen 16 packed ``u4`` codes (8 B load ``(lo, hi)``) into 8 ``bf16x2`` words."""
+    b0, b1, b2, b3 = u4x8_asym_to_bf16x2x4(lo, scale, zp)
+    b4, b5, b6, b7 = u4x8_asym_to_bf16x2x4(hi, scale, zp)
+    return b0, b1, b2, b3, b4, b5, b6, b7
+
+
+@dsl_user_op
+def u8x8_rope_to_bf16x2x4(
+    lo: Uint32, hi: Uint32, scale: Float32, offset: Float32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """``prmt``-widen 8 unsigned ``u8`` RoPE codes ``(lo, hi)`` with FP32
+    ``(scale, offset)`` into 4 ``bf16x2`` words: ``bf16(fma.rn.f32(q, scale, offset))``.
+    """
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(lo).ir_value(loc=loc, ip=ip),
+            Uint32(hi).ir_value(loc=loc, ip=ip),
+            Float32(scale).ir_value(loc=loc, ip=ip),
+            Float32(offset).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 m, u0, u1, u2, u3, u4, u5, u6, u7;
+            .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7;
+            mov.b32 m, 0x4B000000;
+            prmt.b32 u0, $4, m, 0x7440;
+            prmt.b32 u1, $4, m, 0x7441;
+            prmt.b32 u2, $4, m, 0x7442;
+            prmt.b32 u3, $4, m, 0x7443;
+            prmt.b32 u4, $5, m, 0x7440;
+            prmt.b32 u5, $5, m, 0x7441;
+            prmt.b32 u6, $5, m, 0x7442;
+            prmt.b32 u7, $5, m, 0x7443;
+            mov.b32 f0, u0;
+            mov.b32 f1, u1;
+            mov.b32 f2, u2;
+            mov.b32 f3, u3;
+            mov.b32 f4, u4;
+            mov.b32 f5, u5;
+            mov.b32 f6, u6;
+            mov.b32 f7, u7;
+            sub.f32 f0, f0, 0f4B000000;
+            sub.f32 f1, f1, 0f4B000000;
+            sub.f32 f2, f2, 0f4B000000;
+            sub.f32 f3, f3, 0f4B000000;
+            sub.f32 f4, f4, 0f4B000000;
+            sub.f32 f5, f5, 0f4B000000;
+            sub.f32 f6, f6, 0f4B000000;
+            sub.f32 f7, f7, 0f4B000000;
+            fma.rn.f32 f0, f0, $6, $7;
+            fma.rn.f32 f1, f1, $6, $7;
+            fma.rn.f32 f2, f2, $6, $7;
+            fma.rn.f32 f3, f3, $6, $7;
+            fma.rn.f32 f4, f4, $6, $7;
+            fma.rn.f32 f5, f5, $6, $7;
+            fma.rn.f32 f6, f6, $6, $7;
+            fma.rn.f32 f7, f7, $6, $7;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+            cvt.rn.bf16x2.f32 $1, f3, f2;
+            cvt.rn.bf16x2.f32 $2, f5, f4;
+            cvt.rn.bf16x2.f32 $3, f7, f6;
+        }
+        """,
+        "=r,=r,=r,=r,r,r,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def u8x4_rope_to_bf16x2x2(
+    word: Uint32, scale: Float32, offset: Float32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32]:
+    """``prmt``-widen 4 unsigned ``u8`` RoPE codes in one ``u32`` into 2 ``bf16x2`` words."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Float32(scale).ir_value(loc=loc, ip=ip),
+            Float32(offset).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 m, u0, u1, u2, u3;
+            .reg .f32 f0, f1, f2, f3;
+            mov.b32 m, 0x4B000000;
+            prmt.b32 u0, $2, m, 0x7440;
+            prmt.b32 u1, $2, m, 0x7441;
+            prmt.b32 u2, $2, m, 0x7442;
+            prmt.b32 u3, $2, m, 0x7443;
+            mov.b32 f0, u0;
+            mov.b32 f1, u1;
+            mov.b32 f2, u2;
+            mov.b32 f3, u3;
+            sub.f32 f0, f0, 0f4B000000;
+            sub.f32 f1, f1, 0f4B000000;
+            sub.f32 f2, f2, 0f4B000000;
+            sub.f32 f3, f3, 0f4B000000;
+            fma.rn.f32 f0, f0, $3, $4;
+            fma.rn.f32 f1, f1, $3, $4;
+            fma.rn.f32 f2, f2, $3, $4;
+            fma.rn.f32 f3, f3, $3, $4;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+            cvt.rn.bf16x2.f32 $1, f3, f2;
+        }
+        """,
+        "=r,=r,r,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@cute.jit
+def warp_min_f32(value: Float32) -> Float32:
+    """Full-warp 32-lane butterfly min reduction."""
+    for shift in cutlass.range_constexpr(5):
+        value = fmin_f32(value, Float32(cute.arch.shuffle_sync_bfly(value, offset=1 << shift)))
+    return value
+
+
+@cute.jit
+def warp_max_f32(value: Float32) -> Float32:
+    """Full-warp 32-lane butterfly max reduction."""
+    for shift in cutlass.range_constexpr(5):
+        value = fmax_f32(value, Float32(cute.arch.shuffle_sync_bfly(value, offset=1 << shift)))
+    return value
+
+
+@cute.jit
+def quantize_value_u_asym(
+    x: Float32, scale: Float32, zp: Int32, qmax: cutlass.Constexpr
+) -> Int32:
+    """Quantize one sanitized FP32 value to ``[0, qmax]`` with exact zero preservation."""
+    qf = div_rn_f32(x, scale)
+    qf = fmin_f32(fmax_f32(qf, Float32(-float(qmax))), Float32(float(qmax)))
+    qi = cvt_rni_s32_f32(qf) + zp
+    if qi < Int32(0):
+        qi = Int32(0)
+    if qi > Int32(qmax):
+        qi = Int32(qmax)
+    return qi
+
+
+@cute.jit
+def quantize_value_u8_rope(x: Float32, scale: Float32, offset: Float32) -> Int32:
+    """Quantize one sanitized FP32 RoPE value to ``[0, 255]``."""
+    qf = div_rn_f32(x - offset, scale)
+    qf = fmin_f32(fmax_f32(qf, Float32(0.0)), Float32(255.0))
+    return cvt_rni_s32_f32(qf)
+
+
+@cute.jit
+def quantize_group64_asym(v0: Float32, v1: Float32, qmax: cutlass.Constexpr):
+    """Warp-cooperative asymmetric per-64 quantizer (32 lanes x 2 values/lane).
+
+    Returns ``(q0: Int32, q1: Int32, scale_f16_bits: Uint32, zp: Int32)`` where
+    ``scale_f16_bits`` and ``zp`` are uniform across all 32 lanes.
+    """
+    x0 = sanitize_f32_for_kv_quant(v0)
+    x1 = sanitize_f32_for_kv_quant(v1)
+    lo = warp_min_f32(fmin_f32(Float32(0.0), fmin_f32(x0, x1)))
+    hi = warp_max_f32(fmax_f32(Float32(0.0), fmax_f32(x0, x1)))
+    span = hi - lo
+    scale_f16_bits = Uint32(0)
+    zp = Int32(0)
+    q0 = Int32(0)
+    q1 = Int32(0)
+    if span > Float32(0.0):
+        raw_scale = div_rn_f32(span, Float32(float(qmax)))
+        clamped_scale = fmin_f32(
+            fmax_f32(raw_scale, Float32(KV_FP16_MIN_SUBNORMAL)),
+            Float32(KV_FP16_MAX),
+        )
+        scale_f16_bits = cvt_f32_to_f16_bits(clamped_scale)
+        scale = cvt_f16_bits_to_f32(scale_f16_bits)
+        zp_f = fmin_f32(
+            fmax_f32(div_rn_f32(Float32(0.0) - lo, scale), Float32(0.0)),
+            Float32(float(qmax)),
+        )
+        zp = cvt_rni_s32_f32(zp_f)
+        q0 = quantize_value_u_asym(x0, scale, zp, qmax)
+        q1 = quantize_value_u_asym(x1, scale, zp, qmax)
+    return q0, q1, scale_f16_bits, zp
+
+
+@cute.jit
+def quantize_group64_rope_i8(v0: Float32, v1: Float32):
+    """Warp-cooperative MLA RoPE 64-dim ``i8`` quantizer (FP32 scale + FP32 offset).
+
+    Returns ``(q0: Int32, q1: Int32, scale: Float32, offset: Float32)`` where
+    ``scale`` and ``offset`` are uniform across all 32 lanes.
+    """
+    x0 = sanitize_f32_for_kv_quant(v0)
+    x1 = sanitize_f32_for_kv_quant(v1)
+    xmin = warp_min_f32(fmin_f32(x0, x1))
+    xmax = warp_max_f32(fmax_f32(x0, x1))
+    offset = xmin
+    span = xmax - offset
+    scale = Float32(0.0)
+    q0 = Int32(0)
+    q1 = Int32(0)
+    if span > Float32(0.0):
+        scale = div_rn_f32(span, Float32(255.0))
+        if scale > Float32(0.0):
+            q0 = quantize_value_u8_rope(x0, scale, offset)
+            q1 = quantize_value_u8_rope(x1, scale, offset)
+    return q0, q1, scale, offset
+
+
+@cute.jit
+def store_group64_u8_pairs(payload_ptr: Int64, q0: Int32, q1: Int32, lane: Int32):
+    """Store 64 ``u8`` codes when lane ``l`` holds contiguous pair ``(2l, 2l+1)``."""
+    packed16 = Uint32(q0 & Int32(0xFF)) | (Uint32(q1 & Int32(0xFF)) << Uint32(8))
+    st_global_u16(payload_ptr + lane.to(Int64) * Int64(2), packed16)
+
+
+@cute.jit
+def store_group64_u8_strided32(payload_ptr: Int64, q0: Int32, q1: Int32, lane: Int32):
+    """Store 64 ``u8`` codes when lane ``l`` holds strided pair ``(l, l+32)``."""
+    st_global_u8(payload_ptr + lane.to(Int64), Uint8(q0 & Int32(0xFF)))
+    st_global_u8(payload_ptr + (lane + Int32(32)).to(Int64), Uint8(q1 & Int32(0xFF)))
+
+
+@cute.jit
+def store_group64_u4_pairs(payload_ptr: Int64, q0: Int32, q1: Int32, lane: Int32):
+    """Store 64 packed ``u4`` codes (32 B) when lane ``l`` holds contiguous pair ``(2l, 2l+1)``."""
+    packed8 = Uint8((q0 & Int32(0xF)) | ((q1 & Int32(0xF)) << Int32(4)))
+    st_global_u8(payload_ptr + lane.to(Int64), packed8)
+
+
+@cute.jit
+def store_group64_u4_strided32(payload_ptr: Int64, q0: Int32, q1: Int32, lane: Int32):
+    """Store 64 packed ``u4`` codes (32 B) when lane ``l`` holds strided pair ``(l, l+32)``."""
+    q0_other = Int32(cute.arch.shuffle_sync_bfly(q0, offset=1))
+    q1_other = Int32(cute.arch.shuffle_sync_bfly(q1, offset=1))
+    if (lane & Int32(1)) == Int32(0):
+        half_idx = (lane >> Int32(1)).to(Int64)
+        b0 = Uint8((q0 & Int32(0xF)) | ((q0_other & Int32(0xF)) << Int32(4)))
+        b1 = Uint8((q1 & Int32(0xF)) | ((q1_other & Int32(0xF)) << Int32(4)))
+        st_global_u8(payload_ptr + half_idx, b0)
+        st_global_u8(payload_ptr + Int64(16) + half_idx, b1)
+
+
+@dsl_user_op
+def bf16_bits_to_f32(bits: Uint32, *, loc=None, ip=None) -> Float32:
+    """Exact BF16 raw u16 bits (in low 16 bits of u32) -> float32."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Uint32(bits).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b32 t; shl.b32 t, $1, 16; mov.b32 $0, t; }",
+            "=f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def _slot_to_record_ptr(
+    cache_base: Int64,
+    slot: Int64,
+    page_size: Int64,
+    page_stride_bytes: Int64,
+    record_bytes: Int64,
+) -> Int64:
+    """64-bit paged slot address: ``cache_base + page_id * page_stride + in_page * record_bytes``."""
+    page_id = slot // page_size
+    in_page = slot - page_id * page_size
+    return cache_base + page_id * page_stride_bytes + in_page * record_bytes
+
+
+@cute.jit
+def _zero_pad_bytes(record_ptr: Int64, unaligned_bytes: cutlass.Constexpr, pad_bytes: cutlass.Constexpr, lane: Int32):
+    """Zero trailing record alignment padding bytes ``[unaligned_bytes, unaligned_bytes + pad_bytes)``."""
+    if const_expr(pad_bytes > 0):
+        if lane < Int32(pad_bytes):
+            st_global_u8(record_ptr + Int64(unaligned_bytes) + lane.to(Int64), Uint8(0))
+
+
+# =============================================================================
+# Standalone Graph-Safe Paged Pack & Unpack Kernels (MLA + GQA)
+# =============================================================================
+
+
+class _MlaIntPackKernel:
+    """Quantize-on-write paged MLA record packer (``i8``/``i4`` latent, ``None``/``bf16``/``i8`` RoPE)."""
+
+    def __init__(
+        self,
+        layout: MlaRecordLayout,
+        *,
+        tokens_per_cta: int = 1,
+        strided32_lanes: bool = False,
+    ):
+        if layout.content_fmt not in ("i8", "i4"):
+            raise ValueError(f"_MlaIntPackKernel expects i8/i4 content, got {layout.content_fmt!r}")
+        if layout.rope_fmt not in (None, "bf16", "i8"):
+            raise ValueError(f"unsupported MLA rope_fmt {layout.rope_fmt!r}")
+        self.layout = layout
+        self.tokens_per_cta = int(tokens_per_cta)
+        self.strided32_lanes = bool(strided32_lanes)
+        self.warps_per_token = 4
+        self.threads = 32 * self.warps_per_token
+        self.qmax = KV_INT8_QMAX if layout.content_fmt == "i8" else KV_INT4_QMAX
+        self.group_pairs = (layout.latent_groups + 1) // 2
+
+    @cute.jit
+    def __call__(
+        self,
+        latent_bytes: cute.Tensor,
+        rope_bytes: cute.Tensor,
+        cache_bytes: cute.Tensor,
+        slots: cute.Tensor,
+        latent_row_stride_bytes: Int64,
+        rope_row_stride_bytes: Int64,
+        page_size: Int64,
+        page_stride_bytes: Int64,
+        slot_capacity: Int64,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        grid_x = (num_tokens + Int32(self.tokens_per_cta - 1)) // Int32(self.tokens_per_cta)
+        self.kernel(
+            latent_bytes,
+            rope_bytes,
+            cache_bytes,
+            slots,
+            latent_row_stride_bytes,
+            rope_row_stride_bytes,
+            page_size,
+            page_stride_bytes,
+            slot_capacity,
+            num_tokens,
+        ).launch(grid=(grid_x, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
+    def _pack_group(
+        self,
+        src_group_ptr: Int64,
+        dst_payload_ptr: Int64,
+        lane: Int32,
+    ):
+        if const_expr(self.strided32_lanes):
+            v0 = bf16_bits_to_f32(ld_global_nc_u16(src_group_ptr + lane.to(Int64) * Int64(2)))
+            v1 = bf16_bits_to_f32(
+                ld_global_nc_u16(src_group_ptr + (lane + Int32(32)).to(Int64) * Int64(2))
+            )
+            q0, q1, scale_bits, zp = quantize_group64_asym(v0, v1, self.qmax)
+            if const_expr(self.layout.content_fmt == "i8"):
+                store_group64_u8_strided32(dst_payload_ptr, q0, q1, lane)
+            else:
+                store_group64_u4_strided32(dst_payload_ptr, q0, q1, lane)
+        else:
+            v0 = bf16_bits_to_f32(ld_global_nc_u16(src_group_ptr + lane.to(Int64) * Int64(4)))
+            v1 = bf16_bits_to_f32(
+                ld_global_nc_u16(src_group_ptr + lane.to(Int64) * Int64(4) + Int64(2))
+            )
+            q0, q1, scale_bits, zp = quantize_group64_asym(v0, v1, self.qmax)
+            if const_expr(self.layout.content_fmt == "i8"):
+                store_group64_u8_pairs(dst_payload_ptr, q0, q1, lane)
+            else:
+                store_group64_u4_pairs(dst_payload_ptr, q0, q1, lane)
+        return scale_bits, zp
+
+    @cute.kernel
+    def kernel(
+        self,
+        latent_bytes: cute.Tensor,
+        rope_bytes: cute.Tensor,
+        cache_bytes: cute.Tensor,
+        slots: cute.Tensor,
+        latent_row_stride_bytes: Int64,
+        rope_row_stride_bytes: Int64,
+        page_size: Int64,
+        page_stride_bytes: Int64,
+        slot_capacity: Int64,
+        num_tokens: Int32,
+    ):
+        tidx = Int32(cute.arch.thread_idx()[0])
+        warp_id = tidx // Int32(32)
+        lane = tidx % Int32(32)
+        bidx = Int32(cute.arch.block_idx()[0])
+
+        latent_base = get_ptr_as_int64(latent_bytes, Int64(0))
+        rope_base = get_ptr_as_int64(rope_bytes, Int64(0))
+        cache_base = get_ptr_as_int64(cache_bytes, Int64(0))
+        group_payload_bytes = 64 if self.layout.content_fmt == "i8" else 32
+
+        for local_t in cutlass.range_constexpr(self.tokens_per_cta):
+            tok = bidx * Int32(self.tokens_per_cta) + Int32(local_t)
+            if tok < num_tokens:
+                slot = Int64(slots[tok])
+                if slot >= Int64(0) and slot < slot_capacity:
+                    tok64 = tok.to(Int64)
+                    src_lat = latent_base + tok64 * latent_row_stride_bytes
+                    rec_ptr = _slot_to_record_ptr(
+                        cache_base,
+                        slot,
+                        page_size,
+                        page_stride_bytes,
+                        Int64(self.layout.record_bytes),
+                    )
+                    # Process consecutive pairs of 64-dim groups per warp so i4 ZPs pack race-free.
+                    for p_it in cutlass.range_constexpr(
+                        (self.group_pairs + self.warps_per_token - 1) // self.warps_per_token
+                    ):
+                        pair_idx = Int32(p_it * self.warps_per_token) + warp_id
+                        if pair_idx < Int32(self.group_pairs):
+                            g_even = pair_idx * Int32(2)
+                            g_odd = g_even + Int32(1)
+                            s0, z0 = self._pack_group(
+                                src_lat + g_even.to(Int64) * Int64(128),
+                                rec_ptr
+                                + Int64(self.layout.latent_payload_offset)
+                                + g_even.to(Int64) * Int64(group_payload_bytes),
+                                lane,
+                            )
+                            if lane == Int32(0):
+                                st_global_u16(
+                                    rec_ptr
+                                    + Int64(self.layout.latent_scales_offset)
+                                    + g_even.to(Int64) * Int64(2),
+                                    s0,
+                                )
+                                if const_expr(self.layout.content_fmt == "i8"):
+                                    st_global_u8(
+                                        rec_ptr
+                                        + Int64(self.layout.latent_zps_offset)
+                                        + g_even.to(Int64),
+                                        Uint8(z0 & Int32(0xFF)),
+                                    )
+                            z1 = Int32(0)
+                            if g_odd < Int32(self.layout.latent_groups):
+                                s1, z1 = self._pack_group(
+                                    src_lat + g_odd.to(Int64) * Int64(128),
+                                    rec_ptr
+                                    + Int64(self.layout.latent_payload_offset)
+                                    + g_odd.to(Int64) * Int64(group_payload_bytes),
+                                    lane,
+                                )
+                                if lane == Int32(0):
+                                    st_global_u16(
+                                        rec_ptr
+                                        + Int64(self.layout.latent_scales_offset)
+                                        + g_odd.to(Int64) * Int64(2),
+                                        s1,
+                                    )
+                                    if const_expr(self.layout.content_fmt == "i8"):
+                                        st_global_u8(
+                                            rec_ptr
+                                            + Int64(self.layout.latent_zps_offset)
+                                            + g_odd.to(Int64),
+                                            Uint8(z1 & Int32(0xFF)),
+                                        )
+                            if const_expr(self.layout.content_fmt == "i4"):
+                                if lane == Int32(0):
+                                    zp_byte = Uint8((z0 & Int32(0xF)) | ((z1 & Int32(0xF)) << Int32(4)))
+                                    st_global_u8(
+                                        rec_ptr
+                                        + Int64(self.layout.latent_zps_offset)
+                                        + pair_idx.to(Int64),
+                                        zp_byte,
+                                    )
+
+                    # Warp 0 handles RoPE payload + metadata and record tail zero-padding.
+                    if warp_id == Int32(0):
+                        if const_expr(self.layout.rope_fmt == "bf16"):
+                            src_rope = rope_base + tok64 * rope_row_stride_bytes
+                            dst_rope = rec_ptr + Int64(self.layout.rope_payload_offset)
+                            # 32 lanes x 4 bytes (2 BF16) = 128 B.
+                            w = ld_global_nc_u32(src_rope + lane.to(Int64) * Int64(4))
+                            st_global_u32(dst_rope + lane.to(Int64) * Int64(4), w)
+                        elif const_expr(self.layout.rope_fmt == "i8"):
+                            src_rope = rope_base + tok64 * rope_row_stride_bytes
+                            dst_rope = rec_ptr + Int64(self.layout.rope_payload_offset)
+                            if const_expr(self.strided32_lanes):
+                                r0 = bf16_bits_to_f32(
+                                    ld_global_nc_u16(src_rope + lane.to(Int64) * Int64(2))
+                                )
+                                r1 = bf16_bits_to_f32(
+                                    ld_global_nc_u16(
+                                        src_rope + (lane + Int32(32)).to(Int64) * Int64(2)
+                                    )
+                                )
+                                rq0, rq1, r_scale, r_offset = quantize_group64_rope_i8(r0, r1)
+                                store_group64_u8_strided32(dst_rope, rq0, rq1, lane)
+                            else:
+                                r0 = bf16_bits_to_f32(
+                                    ld_global_nc_u16(src_rope + lane.to(Int64) * Int64(4))
+                                )
+                                r1 = bf16_bits_to_f32(
+                                    ld_global_nc_u16(
+                                        src_rope + lane.to(Int64) * Int64(4) + Int64(2)
+                                    )
+                                )
+                                rq0, rq1, r_scale, r_offset = quantize_group64_rope_i8(r0, r1)
+                                store_group64_u8_pairs(dst_rope, rq0, rq1, lane)
+                            if lane == Int32(0):
+                                st_global_v2_f32(
+                                    rec_ptr + Int64(self.layout.rope_meta_offset),
+                                    r_scale,
+                                    r_offset,
+                                )
+                        _zero_pad_bytes(
+                            rec_ptr, self.layout.unaligned_bytes, self.layout.pad_bytes, lane
+                        )
+
+
+class _MlaIntUnpackKernel:
+    """``prmt``-widen paged MLA record unpacker (``i8``/``i4`` latent, ``None``/``bf16``/``i8`` RoPE)."""
+
+    def __init__(self, layout: MlaRecordLayout):
+        if layout.content_fmt not in ("i8", "i4"):
+            raise ValueError(f"_MlaIntUnpackKernel expects i8/i4 content, got {layout.content_fmt!r}")
+        if layout.rope_fmt not in (None, "bf16", "i8"):
+            raise ValueError(f"unsupported MLA rope_fmt {layout.rope_fmt!r}")
+        self.layout = layout
+        # 64 threads: for i8 (8 vals/thread -> 512 vals), for i4 (16 vals/thread -> 32 threads active).
+        self.threads = 64
+
+    @cute.jit
+    def __call__(
+        self,
+        cache_bytes: cute.Tensor,
+        slots: cute.Tensor,
+        latent_out_bytes: cute.Tensor,
+        rope_out_bytes: cute.Tensor,
+        latent_row_stride_bytes: Int64,
+        rope_row_stride_bytes: Int64,
+        page_size: Int64,
+        page_stride_bytes: Int64,
+        slot_capacity: Int64,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            cache_bytes,
+            slots,
+            latent_out_bytes,
+            rope_out_bytes,
+            latent_row_stride_bytes,
+            rope_row_stride_bytes,
+            page_size,
+            page_stride_bytes,
+            slot_capacity,
+            num_tokens,
+        ).launch(grid=(num_tokens, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        cache_bytes: cute.Tensor,
+        slots: cute.Tensor,
+        latent_out_bytes: cute.Tensor,
+        rope_out_bytes: cute.Tensor,
+        latent_row_stride_bytes: Int64,
+        rope_row_stride_bytes: Int64,
+        page_size: Int64,
+        page_stride_bytes: Int64,
+        slot_capacity: Int64,
+        num_tokens: Int32,
+    ):
+        tok = Int32(cute.arch.block_idx()[0])
+        tidx = Int32(cute.arch.thread_idx()[0])
+        if tok < num_tokens:
+            slot = Int64(slots[tok])
+            if slot >= Int64(0) and slot < slot_capacity:
+                tok64 = tok.to(Int64)
+                cache_base = get_ptr_as_int64(cache_bytes, Int64(0))
+                lat_out = get_ptr_as_int64(latent_out_bytes, Int64(0)) + tok64 * latent_row_stride_bytes
+                rec_ptr = _slot_to_record_ptr(
+                    cache_base,
+                    slot,
+                    page_size,
+                    page_stride_bytes,
+                    Int64(self.layout.record_bytes),
+                )
+
+                if const_expr(self.layout.content_fmt == "i8"):
+                    # Each thread unpacks 8 u8 codes -> 4 bf16x2 (16 B store).
+                    total_chunks = self.layout.latent_dim // 8
+                    for it in cutlass.range_constexpr((total_chunks + self.threads - 1) // self.threads):
+                        chunk = Int32(it * self.threads) + tidx
+                        if chunk < Int32(total_chunks):
+                            g = chunk // Int32(8)
+                            lo, hi = ld_global_nc_v2_u32(
+                                rec_ptr
+                                + Int64(self.layout.latent_payload_offset)
+                                + chunk.to(Int64) * Int64(8)
+                            )
+                            s_bits = ld_global_nc_u16(
+                                rec_ptr
+                                + Int64(self.layout.latent_scales_offset)
+                                + g.to(Int64) * Int64(2)
+                            )
+                            zp = ld_global_nc_u8(
+                                rec_ptr + Int64(self.layout.latent_zps_offset) + g.to(Int64)
+                            )
+                            scale = cvt_f16_bits_to_f32(s_bits)
+                            b0, b1, b2, b3 = u8x8_asym_to_bf16x2x4(lo, hi, scale, zp)
+                            st_global_v4_u32(lat_out + chunk.to(Int64) * Int64(16), b0, b1, b2, b3)
+                else:
+                    # i4: each thread unpacks 16 u4 codes (8 B load) -> 8 bf16x2 (32 B store).
+                    total_chunks = self.layout.latent_dim // 16
+                    for it in cutlass.range_constexpr((total_chunks + self.threads - 1) // self.threads):
+                        chunk = Int32(it * self.threads) + tidx
+                        if chunk < Int32(total_chunks):
+                            g = chunk // Int32(4)
+                            lo, hi = ld_global_nc_v2_u32(
+                                rec_ptr
+                                + Int64(self.layout.latent_payload_offset)
+                                + chunk.to(Int64) * Int64(8)
+                            )
+                            s_bits = ld_global_nc_u16(
+                                rec_ptr
+                                + Int64(self.layout.latent_scales_offset)
+                                + g.to(Int64) * Int64(2)
+                            )
+                            zp_byte = ld_global_nc_u8(
+                                rec_ptr
+                                + Int64(self.layout.latent_zps_offset)
+                                + (g >> Int32(1)).to(Int64)
+                            )
+                            zp = (zp_byte >> Uint32((g & Int32(1)) * Int32(4))) & Uint32(0xF)
+                            scale = cvt_f16_bits_to_f32(s_bits)
+                            b0, b1, b2, b3, b4, b5, b6, b7 = u4x16_asym_to_bf16x2x8(
+                                lo, hi, scale, zp
+                            )
+                            dst = lat_out + chunk.to(Int64) * Int64(32)
+                            st_global_v4_u32(dst, b0, b1, b2, b3)
+                            st_global_v4_u32(dst + Int64(16), b4, b5, b6, b7)
+
+                if const_expr(self.layout.rope_fmt == "bf16"):
+                    if tidx < Int32(8):
+                        rope_out = (
+                            get_ptr_as_int64(rope_out_bytes, Int64(0))
+                            + tok64 * rope_row_stride_bytes
+                        )
+                        w0, w1, w2, w3 = ld_global_v4_u32(
+                            rec_ptr
+                            + Int64(self.layout.rope_payload_offset)
+                            + tidx.to(Int64) * Int64(16)
+                        )
+                        st_global_v4_u32(rope_out + tidx.to(Int64) * Int64(16), w0, w1, w2, w3)
+                elif const_expr(self.layout.rope_fmt == "i8"):
+                    if tidx < Int32(8):
+                        rope_out = (
+                            get_ptr_as_int64(rope_out_bytes, Int64(0))
+                            + tok64 * rope_row_stride_bytes
+                        )
+                        r_scale, r_offset = ld_global_nc_v2_f32(
+                            rec_ptr + Int64(self.layout.rope_meta_offset)
+                        )
+                        lo, hi = ld_global_nc_v2_u32(
+                            rec_ptr
+                            + Int64(self.layout.rope_payload_offset)
+                            + tidx.to(Int64) * Int64(8)
+                        )
+                        b0, b1, b2, b3 = u8x8_rope_to_bf16x2x4(lo, hi, r_scale, r_offset)
+                        st_global_v4_u32(rope_out + tidx.to(Int64) * Int64(16), b0, b1, b2, b3)
+
+
+class _GqaIntPackKernel:
+    """Quantize-on-write paged GQA/SWA K+V record packer (supports ``bf16``/``i8``/``i4``,
+    equal or unequal K/V head dims, and mixed ``k_fmt:v_fmt`` such as ``i8:i4``)."""
+
+    def __init__(
+        self,
+        layout: GqaRecordLayout,
+        *,
+        tokens_per_cta: int = 1,
+        strided32_lanes: bool = False,
+    ):
+        for name, fmt in (("k_fmt", layout.k_fmt), ("v_fmt", layout.v_fmt)):
+            if fmt not in ("bf16", "i8", "i4"):
+                raise ValueError(f"_GqaIntPackKernel expects bf16/i8/i4 for {name}, got {fmt!r}")
+        self.layout = layout
+        self.tokens_per_cta = int(tokens_per_cta)
+        self.strided32_lanes = bool(strided32_lanes)
+        self.warps_per_token = 4
+        self.threads = 32 * self.warps_per_token
+        self.k_qmax = KV_INT8_QMAX if layout.k_fmt == "i8" else KV_INT4_QMAX
+        self.v_qmax = KV_INT8_QMAX if layout.v_fmt == "i8" else KV_INT4_QMAX
+
+    @cute.jit
+    def __call__(
+        self,
+        k_bytes: cute.Tensor,
+        v_bytes: cute.Tensor,
+        cache_bytes: cute.Tensor,
+        slots: cute.Tensor,
+        k_row_stride_bytes: Int64,
+        v_row_stride_bytes: Int64,
+        page_size: Int64,
+        page_stride_bytes: Int64,
+        slot_capacity: Int64,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        grid_x = (num_tokens + Int32(self.tokens_per_cta - 1)) // Int32(self.tokens_per_cta)
+        self.kernel(
+            k_bytes,
+            v_bytes,
+            cache_bytes,
+            slots,
+            k_row_stride_bytes,
+            v_row_stride_bytes,
+            page_size,
+            page_stride_bytes,
+            slot_capacity,
+            num_tokens,
+        ).launch(grid=(grid_x, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
+    def _pack_plane_head(
+        self,
+        src_head_ptr: Int64,
+        dst_payload_head_ptr: Int64,
+        dst_scales_head_ptr: Int64,
+        dst_zps_head_ptr: Int64,
+        fmt: cutlass.Constexpr,
+        head_dim: cutlass.Constexpr,
+        lane: Int32,
+    ):
+        if const_expr(fmt == "bf16"):
+            # Copy head_dim * 2 bytes in 4-byte steps across 32 lanes (128 B/iter).
+            total_u32 = head_dim // 2
+            for it in cutlass.range_constexpr((total_u32 + 31) // 32):
+                idx = Int32(it * 32) + lane
+                if idx < Int32(total_u32):
+                    w = ld_global_nc_u32(src_head_ptr + idx.to(Int64) * Int64(4))
+                    st_global_u32(dst_payload_head_ptr + idx.to(Int64) * Int64(4), w)
+        else:
+            qmax = KV_INT8_QMAX if fmt == "i8" else KV_INT4_QMAX
+            group_payload_bytes = 64 if fmt == "i8" else 32
+            num_groups = head_dim // KV_INT_GROUP_SIZE
+            num_pairs = (num_groups + 1) // 2
+            for pair_idx in cutlass.range_constexpr(num_pairs):
+                g_even = pair_idx * 2
+                g_odd = g_even + 1
+                src0 = src_head_ptr + Int64(g_even * 128)
+                dst0 = dst_payload_head_ptr + Int64(g_even * group_payload_bytes)
+                if const_expr(self.strided32_lanes):
+                    x0 = bf16_bits_to_f32(ld_global_nc_u16(src0 + lane.to(Int64) * Int64(2)))
+                    x1 = bf16_bits_to_f32(
+                        ld_global_nc_u16(src0 + (lane + Int32(32)).to(Int64) * Int64(2))
+                    )
+                    q0, q1, s0, z0 = quantize_group64_asym(x0, x1, qmax)
+                    if const_expr(fmt == "i8"):
+                        store_group64_u8_strided32(dst0, q0, q1, lane)
+                    else:
+                        store_group64_u4_strided32(dst0, q0, q1, lane)
+                else:
+                    x0 = bf16_bits_to_f32(ld_global_nc_u16(src0 + lane.to(Int64) * Int64(4)))
+                    x1 = bf16_bits_to_f32(
+                        ld_global_nc_u16(src0 + lane.to(Int64) * Int64(4) + Int64(2))
+                    )
+                    q0, q1, s0, z0 = quantize_group64_asym(x0, x1, qmax)
+                    if const_expr(fmt == "i8"):
+                        store_group64_u8_pairs(dst0, q0, q1, lane)
+                    else:
+                        store_group64_u4_pairs(dst0, q0, q1, lane)
+                if lane == Int32(0):
+                    st_global_u16(dst_scales_head_ptr + Int64(g_even * 2), s0)
+                    if const_expr(fmt == "i8"):
+                        st_global_u8(dst_zps_head_ptr + Int64(g_even), Uint8(z0 & Int32(0xFF)))
+
+                z1 = Int32(0)
+                if const_expr(g_odd < num_groups):
+                    src1 = src_head_ptr + Int64(g_odd * 128)
+                    dst1 = dst_payload_head_ptr + Int64(g_odd * group_payload_bytes)
+                    if const_expr(self.strided32_lanes):
+                        y0 = bf16_bits_to_f32(ld_global_nc_u16(src1 + lane.to(Int64) * Int64(2)))
+                        y1 = bf16_bits_to_f32(
+                            ld_global_nc_u16(src1 + (lane + Int32(32)).to(Int64) * Int64(2))
+                        )
+                        p0, p1, s1, z1 = quantize_group64_asym(y0, y1, qmax)
+                        if const_expr(fmt == "i8"):
+                            store_group64_u8_strided32(dst1, p0, p1, lane)
+                        else:
+                            store_group64_u4_strided32(dst1, p0, p1, lane)
+                    else:
+                        y0 = bf16_bits_to_f32(ld_global_nc_u16(src1 + lane.to(Int64) * Int64(4)))
+                        y1 = bf16_bits_to_f32(
+                            ld_global_nc_u16(src1 + lane.to(Int64) * Int64(4) + Int64(2))
+                        )
+                        p0, p1, s1, z1 = quantize_group64_asym(y0, y1, qmax)
+                        if const_expr(fmt == "i8"):
+                            store_group64_u8_pairs(dst1, p0, p1, lane)
+                        else:
+                            store_group64_u4_pairs(dst1, p0, p1, lane)
+                    if lane == Int32(0):
+                        st_global_u16(dst_scales_head_ptr + Int64(g_odd * 2), s1)
+                        if const_expr(fmt == "i8"):
+                            st_global_u8(dst_zps_head_ptr + Int64(g_odd), Uint8(z1 & Int32(0xFF)))
+
+                if const_expr(fmt == "i4"):
+                    if lane == Int32(0):
+                        zp_byte = Uint8((z0 & Int32(0xF)) | ((z1 & Int32(0xF)) << Int32(4)))
+                        st_global_u8(dst_zps_head_ptr + Int64(pair_idx), zp_byte)
+
+    @cute.kernel
+    def kernel(
+        self,
+        k_bytes: cute.Tensor,
+        v_bytes: cute.Tensor,
+        cache_bytes: cute.Tensor,
+        slots: cute.Tensor,
+        k_row_stride_bytes: Int64,
+        v_row_stride_bytes: Int64,
+        page_size: Int64,
+        page_stride_bytes: Int64,
+        slot_capacity: Int64,
+        num_tokens: Int32,
+    ):
+        tidx = Int32(cute.arch.thread_idx()[0])
+        warp_id = tidx // Int32(32)
+        lane = tidx % Int32(32)
+        bidx = Int32(cute.arch.block_idx()[0])
+
+        k_base = get_ptr_as_int64(k_bytes, Int64(0))
+        v_base = get_ptr_as_int64(v_bytes, Int64(0))
+        cache_base = get_ptr_as_int64(cache_bytes, Int64(0))
+
+        has_v = self.layout.v_dim > 0
+        units = self.layout.kv_heads * (2 if has_v else 1)
+
+        for local_t in cutlass.range_constexpr(self.tokens_per_cta):
+            tok = bidx * Int32(self.tokens_per_cta) + Int32(local_t)
+            if tok < num_tokens:
+                slot = Int64(slots[tok])
+                if slot >= Int64(0) and slot < slot_capacity:
+                    tok64 = tok.to(Int64)
+                    rec_ptr = _slot_to_record_ptr(
+                        cache_base,
+                        slot,
+                        page_size,
+                        page_stride_bytes,
+                        Int64(self.layout.record_bytes),
+                    )
+                    for it in cutlass.range_constexpr(
+                        (units + self.warps_per_token - 1) // self.warps_per_token
+                    ):
+                        unit = Int32(it * self.warps_per_token) + warp_id
+                        if unit < Int32(self.layout.kv_heads):
+                            h = unit.to(Int64)
+                            self._pack_plane_head(
+                                k_base + tok64 * k_row_stride_bytes + h * Int64(self.layout.k_dim * 2),
+                                rec_ptr
+                                + Int64(self.layout.k_payload_offset)
+                                + h * Int64(self.layout.k_head_payload_bytes),
+                                rec_ptr
+                                + Int64(self.layout.k_scales_offset)
+                                + h * Int64(self.layout.k_groups_per_head * 2),
+                                rec_ptr
+                                + Int64(self.layout.k_zps_offset)
+                                + h * Int64(self.layout.k_zp_bytes_per_head),
+                                self.layout.k_fmt,
+                                self.layout.k_dim,
+                                lane,
+                            )
+                        elif const_expr(has_v):
+                            if unit < Int32(units):
+                                h = (unit - Int32(self.layout.kv_heads)).to(Int64)
+                                self._pack_plane_head(
+                                    v_base
+                                    + tok64 * v_row_stride_bytes
+                                    + h * Int64(self.layout.v_dim * 2),
+                                    rec_ptr
+                                    + Int64(self.layout.v_payload_offset)
+                                    + h * Int64(self.layout.v_head_payload_bytes),
+                                    rec_ptr
+                                    + Int64(self.layout.v_scales_offset)
+                                    + h * Int64(self.layout.v_groups_per_head * 2),
+                                    rec_ptr
+                                    + Int64(self.layout.v_zps_offset)
+                                    + h * Int64(self.layout.v_zp_bytes_per_head),
+                                    self.layout.v_fmt,
+                                    self.layout.v_dim,
+                                    lane,
+                                )
+                    if warp_id == Int32(0):
+                        _zero_pad_bytes(
+                            rec_ptr, self.layout.unaligned_bytes, self.layout.pad_bytes, lane
+                        )
+
+
+class _GqaIntUnpackKernel:
+    """``prmt``-widen paged GQA/SWA K+V record unpacker."""
+
+    def __init__(self, layout: GqaRecordLayout):
+        for name, fmt in (("k_fmt", layout.k_fmt), ("v_fmt", layout.v_fmt)):
+            if fmt not in ("bf16", "i8", "i4"):
+                raise ValueError(f"_GqaIntUnpackKernel expects bf16/i8/i4 for {name}, got {fmt!r}")
+        self.layout = layout
+        self.threads = 128
+
+    @cute.jit
+    def __call__(
+        self,
+        cache_bytes: cute.Tensor,
+        slots: cute.Tensor,
+        k_out_bytes: cute.Tensor,
+        v_out_bytes: cute.Tensor,
+        k_row_stride_bytes: Int64,
+        v_row_stride_bytes: Int64,
+        page_size: Int64,
+        page_stride_bytes: Int64,
+        slot_capacity: Int64,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            cache_bytes,
+            slots,
+            k_out_bytes,
+            v_out_bytes,
+            k_row_stride_bytes,
+            v_row_stride_bytes,
+            page_size,
+            page_stride_bytes,
+            slot_capacity,
+            num_tokens,
+        ).launch(grid=(num_tokens, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
+    def _unpack_plane(
+        self,
+        rec_ptr: Int64,
+        out_row_ptr: Int64,
+        fmt: cutlass.Constexpr,
+        head_dim: cutlass.Constexpr,
+        head_payload_bytes: cutlass.Constexpr,
+        payload_offset: cutlass.Constexpr,
+        groups_per_head: cutlass.Constexpr,
+        scales_offset: cutlass.Constexpr,
+        zp_bytes_per_head: cutlass.Constexpr,
+        zps_offset: cutlass.Constexpr,
+        tidx: Int32,
+    ):
+        kv_heads = self.layout.kv_heads
+        if const_expr(fmt == "bf16"):
+            chunks_per_head = head_dim // 8
+            total_chunks = kv_heads * chunks_per_head
+            for it in cutlass.range_constexpr((total_chunks + self.threads - 1) // self.threads):
+                chunk = Int32(it * self.threads) + tidx
+                if chunk < Int32(total_chunks):
+                    w0, w1, w2, w3 = ld_global_v4_u32(
+                        rec_ptr + Int64(payload_offset) + chunk.to(Int64) * Int64(16)
+                    )
+                    st_global_v4_u32(out_row_ptr + chunk.to(Int64) * Int64(16), w0, w1, w2, w3)
+        elif const_expr(fmt == "i8"):
+            chunks_per_head = head_dim // 8
+            total_chunks = kv_heads * chunks_per_head
+            for it in cutlass.range_constexpr((total_chunks + self.threads - 1) // self.threads):
+                chunk = Int32(it * self.threads) + tidx
+                if chunk < Int32(total_chunks):
+                    h = chunk // Int32(chunks_per_head)
+                    c_in_h = chunk - h * Int32(chunks_per_head)
+                    g = c_in_h // Int32(8)
+                    lo, hi = ld_global_nc_v2_u32(
+                        rec_ptr
+                        + Int64(payload_offset)
+                        + h.to(Int64) * Int64(head_payload_bytes)
+                        + c_in_h.to(Int64) * Int64(8)
+                    )
+                    s_bits = ld_global_nc_u16(
+                        rec_ptr
+                        + Int64(scales_offset)
+                        + (h * Int32(groups_per_head) + g).to(Int64) * Int64(2)
+                    )
+                    zp = ld_global_nc_u8(
+                        rec_ptr
+                        + Int64(zps_offset)
+                        + (h * Int32(zp_bytes_per_head) + g).to(Int64)
+                    )
+                    scale = cvt_f16_bits_to_f32(s_bits)
+                    b0, b1, b2, b3 = u8x8_asym_to_bf16x2x4(lo, hi, scale, zp)
+                    st_global_v4_u32(out_row_ptr + chunk.to(Int64) * Int64(16), b0, b1, b2, b3)
+        else:  # i4
+            chunks_per_head = head_dim // 16
+            total_chunks = kv_heads * chunks_per_head
+            for it in cutlass.range_constexpr((total_chunks + self.threads - 1) // self.threads):
+                chunk = Int32(it * self.threads) + tidx
+                if chunk < Int32(total_chunks):
+                    h = chunk // Int32(chunks_per_head)
+                    c_in_h = chunk - h * Int32(chunks_per_head)
+                    g = c_in_h // Int32(4)
+                    lo, hi = ld_global_nc_v2_u32(
+                        rec_ptr
+                        + Int64(payload_offset)
+                        + h.to(Int64) * Int64(head_payload_bytes)
+                        + c_in_h.to(Int64) * Int64(8)
+                    )
+                    s_bits = ld_global_nc_u16(
+                        rec_ptr
+                        + Int64(scales_offset)
+                        + (h * Int32(groups_per_head) + g).to(Int64) * Int64(2)
+                    )
+                    zp_byte = ld_global_nc_u8(
+                        rec_ptr
+                        + Int64(zps_offset)
+                        + h.to(Int64) * Int64(zp_bytes_per_head)
+                        + (g >> Int32(1)).to(Int64)
+                    )
+                    zp = (zp_byte >> Uint32((g & Int32(1)) * Int32(4))) & Uint32(0xF)
+                    scale = cvt_f16_bits_to_f32(s_bits)
+                    b0, b1, b2, b3, b4, b5, b6, b7 = u4x16_asym_to_bf16x2x8(lo, hi, scale, zp)
+                    dst = out_row_ptr + chunk.to(Int64) * Int64(32)
+                    st_global_v4_u32(dst, b0, b1, b2, b3)
+                    st_global_v4_u32(dst + Int64(16), b4, b5, b6, b7)
+
+    @cute.kernel
+    def kernel(
+        self,
+        cache_bytes: cute.Tensor,
+        slots: cute.Tensor,
+        k_out_bytes: cute.Tensor,
+        v_out_bytes: cute.Tensor,
+        k_row_stride_bytes: Int64,
+        v_row_stride_bytes: Int64,
+        page_size: Int64,
+        page_stride_bytes: Int64,
+        slot_capacity: Int64,
+        num_tokens: Int32,
+    ):
+        tok = Int32(cute.arch.block_idx()[0])
+        tidx = Int32(cute.arch.thread_idx()[0])
+        if tok < num_tokens:
+            slot = Int64(slots[tok])
+            if slot >= Int64(0) and slot < slot_capacity:
+                tok64 = tok.to(Int64)
+                cache_base = get_ptr_as_int64(cache_bytes, Int64(0))
+                rec_ptr = _slot_to_record_ptr(
+                    cache_base,
+                    slot,
+                    page_size,
+                    page_stride_bytes,
+                    Int64(self.layout.record_bytes),
+                )
+                self._unpack_plane(
+                    rec_ptr,
+                    get_ptr_as_int64(k_out_bytes, Int64(0)) + tok64 * k_row_stride_bytes,
+                    self.layout.k_fmt,
+                    self.layout.k_dim,
+                    self.layout.k_head_payload_bytes,
+                    self.layout.k_payload_offset,
+                    self.layout.k_groups_per_head,
+                    self.layout.k_scales_offset,
+                    self.layout.k_zp_bytes_per_head,
+                    self.layout.k_zps_offset,
+                    tidx,
+                )
+                if const_expr(self.layout.v_dim > 0):
+                    self._unpack_plane(
+                        rec_ptr,
+                        get_ptr_as_int64(v_out_bytes, Int64(0)) + tok64 * v_row_stride_bytes,
+                        self.layout.v_fmt,
+                        self.layout.v_dim,
+                        self.layout.v_head_payload_bytes,
+                        self.layout.v_payload_offset,
+                        self.layout.v_groups_per_head,
+                        self.layout.v_scales_offset,
+                        self.layout.v_zp_bytes_per_head,
+                        self.layout.v_zps_offset,
+                        tidx,
+                    )
+
+
+# =============================================================================
+# Graph-Safe Program Cache & Public Launchers (Zero Live Counts in Keys)
+# =============================================================================
+
+_LOCK = RLock()
+_CACHE: dict[tuple, object] = {}
+register_program_cache(_CACHE, lock=_LOCK)
+
+
+def clear_kv_int_quant_caches() -> None:
+    with _LOCK:
+        _CACHE.clear()
+
+
+def kv_int_quant_cache_size() -> int:
+    with _LOCK:
+        return len(_CACHE)
+
+
+def _device_index(tensor: torch.Tensor) -> int:
+    idx = tensor.device.index
+    return int(torch.cuda.current_device() if idx is None else idx)
+
+
+def _byte_base_pointer(tensor: torch.Tensor) -> torch.Tensor:
+    byte_view = tensor.view(torch.uint8)
+    return torch.as_strided(byte_view, size=(1,), stride=(1,))
+
+
+def _to_cute_1d(tensor: torch.Tensor, dtype, *, align: int) -> cute.Tensor:
+    if hasattr(tensor, "fake_mode"):
+        from cutlass.cute.runtime import make_fake_tensor
+
+        return make_fake_tensor(dtype, (cute.sym_int(32),), (1,), assumed_align=align)
+    converted = from_dlpack(tensor, assumed_align=align)
+    converted.element_type = dtype
+    return converted.mark_layout_dynamic(leading_dim=0)
+
+
+def _slot_cutlass_dtype(slots: torch.Tensor):
+    if slots.dtype == torch.int32:
+        return cutlass.Int32
+    if slots.dtype == torch.int64:
+        return cutlass.Int64
+    raise TypeError(f"slots must be int32 or int64, got {slots.dtype}")
+
+
+def _validate_cache_pool(kv_cache: torch.Tensor, record_bytes: int) -> tuple[int, int, int]:
+    """Validate 3D paged uint8 cache ``[num_pages, page_size, row_stride]`` and return
+    ``(page_size, page_stride_bytes, slot_capacity)``."""
+    if kv_cache.dtype != torch.uint8 or kv_cache.ndim != 3:
+        raise TypeError("kv_cache must be a 3D uint8 tensor [num_pages, page_size, row_bytes]")
+    if kv_cache.stride(2) != 1 or kv_cache.shape[2] < record_bytes:
+        raise ValueError(
+            f"kv_cache last dim must be contiguous with >= {record_bytes} bytes, got shape={tuple(kv_cache.shape)}"
+        )
+    if kv_cache.stride(1) != kv_cache.shape[2]:
+        raise ValueError(
+            f"kv_cache must be contiguous within a page (stride(1)={kv_cache.stride(1)}, shape(2)={kv_cache.shape[2]})"
+        )
+    if kv_cache.stride(1) != record_bytes and kv_cache.shape[2] != record_bytes:
+        raise ValueError(
+            f"kv_cache inner row stride ({kv_cache.stride(1)}) must equal record_bytes ({record_bytes})"
+        )
+    num_pages, page_size, _ = kv_cache.shape
+    return int(page_size), int(kv_cache.stride(0)), int(num_pages) * int(page_size)
+
+
+def _mla_pack_signature(
+    device_idx: int,
+    layout: MlaRecordLayout,
+    slot_dtype: torch.dtype,
+    tokens_per_cta: int,
+    strided32_lanes: bool,
+) -> tuple:
+    return (
+        "mla_pack",
+        int(device_idx),
+        layout.latent_dim,
+        layout.rope_dim,
+        layout.content_fmt,
+        layout.rope_fmt,
+        slot_dtype,
+        int(tokens_per_cta),
+        bool(strided32_lanes),
+    )
+
+
+def _mla_pack_launch(
+    latent: torch.Tensor,
+    rope: torch.Tensor | None,
+    kv_cache: torch.Tensor,
+    slots: torch.Tensor,
+    layout: MlaRecordLayout,
+    *,
+    tokens_per_cta: int,
+    strided32_lanes: bool,
+):
+    if latent.dtype != torch.bfloat16 or latent.ndim != 2 or latent.shape[1] != layout.latent_dim:
+        raise ValueError(
+            f"latent must be BF16 [tokens, {layout.latent_dim}], got {latent.dtype} {tuple(latent.shape)}"
+        )
+    if latent.stride(1) != 1:
+        raise ValueError("latent must be contiguous along the last dimension")
+    if slots.ndim != 1 or slots.shape[0] != latent.shape[0] or not slots.is_contiguous():
+        raise ValueError("slots must be contiguous 1D matching latent.shape[0]")
+    if layout.rope_fmt is not None:
+        if (
+            rope is None
+            or rope.dtype != torch.bfloat16
+            or rope.ndim != 2
+            or rope.shape != (latent.shape[0], layout.rope_dim)
+            or rope.stride(1) != 1
+        ):
+            raise ValueError(
+                f"rope must be contiguous-last BF16 [{latent.shape[0]}, {layout.rope_dim}]"
+            )
+        rope_ptr_tensor = _byte_base_pointer(rope)
+        rope_row_stride_bytes = int(rope.stride(0)) * 2
+    else:
+        rope_ptr_tensor = _byte_base_pointer(latent)
+        rope_row_stride_bytes = 0
+
+    page_size, page_stride_bytes, slot_capacity = _validate_cache_pool(
+        kv_cache, layout.record_bytes
+    )
+    kernel = _MlaIntPackKernel(
+        layout, tokens_per_cta=tokens_per_cta, strided32_lanes=strided32_lanes
+    )
+    args = (
+        _to_cute_1d(_byte_base_pointer(latent), cutlass.Uint8, align=16),
+        _to_cute_1d(rope_ptr_tensor, cutlass.Uint8, align=16),
+        _to_cute_1d(_byte_base_pointer(kv_cache), cutlass.Uint8, align=16),
+        _to_cute_1d(slots, _slot_cutlass_dtype(slots), align=8 if slots.dtype == torch.int64 else 4),
+        Int64(int(latent.stride(0)) * 2),
+        Int64(rope_row_stride_bytes),
+        Int64(page_size),
+        Int64(page_stride_bytes),
+        Int64(slot_capacity),
+        Int32(int(slots.shape[0])),
+        current_cuda_stream(),
+    )
+    spec = KernelCompileSpec.from_fields(
+        "attention.kv_int_quant.mla_pack",
+        KV_INT_LAYOUT_VERSION,
+        key_field("latent_dim", layout.latent_dim),
+        key_field("rope_dim", layout.rope_dim),
+        key_field("content_fmt", layout.content_fmt),
+        key_field("rope_fmt", layout.rope_fmt or "none"),
+        key_field("slot_dtype", str(slots.dtype)),
+        key_field("tokens_per_cta", int(tokens_per_cta)),
+        key_field("strided32_lanes", bool(strided32_lanes)),
+    )
+    return kernel, args, spec
+
+
+def compile_mla_int_pack(
+    latent: torch.Tensor,
+    rope: torch.Tensor | None,
+    kv_cache: torch.Tensor,
+    slots: torch.Tensor,
+    layout: MlaRecordLayout,
+    *,
+    tokens_per_cta: int = 1,
+    strided32_lanes: bool = False,
+) -> object:
+    sig = _mla_pack_signature(
+        _device_index(latent), layout, slots.dtype, tokens_per_cta, strided32_lanes
+    )
+    with _LOCK:
+        compiled = _CACHE.get(sig)
+    if compiled is None:
+        kernel, args, spec = _mla_pack_launch(
+            latent,
+            rope,
+            kv_cache,
+            slots,
+            layout,
+            tokens_per_cta=tokens_per_cta,
+            strided32_lanes=strided32_lanes,
+        )
+        compiled = compile_cute(kernel, *args, compile_spec=spec)
+        with _LOCK:
+            _CACHE[sig] = compiled
+    return compiled
+
+
+def pack_mla_int_kv(
+    latent: torch.Tensor,
+    rope: torch.Tensor | None,
+    kv_cache: torch.Tensor,
+    slots: torch.Tensor,
+    layout: MlaRecordLayout,
+    *,
+    tokens_per_cta: int = 1,
+    strided32_lanes: bool = False,
+) -> None:
+    """Pack BF16 MLA latent (+ optional RoPE) into a paged uint8 KV cache."""
+    if int(slots.shape[0]) == 0:
+        return
+    sig = _mla_pack_signature(
+        _device_index(latent), layout, slots.dtype, tokens_per_cta, strided32_lanes
+    )
+    with _LOCK:
+        compiled = _CACHE.get(sig)
+    if compiled is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "MLA int KV pack compile miss during CUDA graph capture; "
+                "precompile with compile_mla_int_pack before capture"
+            )
+        compiled = compile_mla_int_pack(
+            latent,
+            rope,
+            kv_cache,
+            slots,
+            layout,
+            tokens_per_cta=tokens_per_cta,
+            strided32_lanes=strided32_lanes,
+        )
+    _, args, _ = _mla_pack_launch(
+        latent,
+        rope,
+        kv_cache,
+        slots,
+        layout,
+        tokens_per_cta=tokens_per_cta,
+        strided32_lanes=strided32_lanes,
+    )
+    run_compiled(compiled, args)
+
+
+def _mla_unpack_signature(
+    device_idx: int, layout: MlaRecordLayout, slot_dtype: torch.dtype
+) -> tuple:
+    return (
+        "mla_unpack",
+        int(device_idx),
+        layout.latent_dim,
+        layout.rope_dim,
+        layout.content_fmt,
+        layout.rope_fmt,
+        slot_dtype,
+    )
+
+
+def _mla_unpack_launch(
+    kv_cache: torch.Tensor,
+    slots: torch.Tensor,
+    latent_out: torch.Tensor,
+    rope_out: torch.Tensor | None,
+    layout: MlaRecordLayout,
+):
+    if (
+        latent_out.dtype != torch.bfloat16
+        or latent_out.ndim != 2
+        or latent_out.shape != (slots.shape[0], layout.latent_dim)
+        or latent_out.stride(1) != 1
+    ):
+        raise ValueError(
+            f"latent_out must be contiguous-last BF16 [{slots.shape[0]}, {layout.latent_dim}]"
+        )
+    if slots.ndim != 1 or not slots.is_contiguous():
+        raise ValueError("slots must be contiguous 1D")
+    if layout.rope_fmt is not None:
+        if (
+            rope_out is None
+            or rope_out.dtype != torch.bfloat16
+            or rope_out.ndim != 2
+            or rope_out.shape != (slots.shape[0], layout.rope_dim)
+            or rope_out.stride(1) != 1
+        ):
+            raise ValueError(
+                f"rope_out must be contiguous-last BF16 [{slots.shape[0]}, {layout.rope_dim}]"
+            )
+        rope_ptr_tensor = _byte_base_pointer(rope_out)
+        rope_row_stride_bytes = int(rope_out.stride(0)) * 2
+    else:
+        rope_ptr_tensor = _byte_base_pointer(latent_out)
+        rope_row_stride_bytes = 0
+
+    page_size, page_stride_bytes, slot_capacity = _validate_cache_pool(
+        kv_cache, layout.record_bytes
+    )
+    kernel = _MlaIntUnpackKernel(layout)
+    args = (
+        _to_cute_1d(_byte_base_pointer(kv_cache), cutlass.Uint8, align=16),
+        _to_cute_1d(slots, _slot_cutlass_dtype(slots), align=8 if slots.dtype == torch.int64 else 4),
+        _to_cute_1d(_byte_base_pointer(latent_out), cutlass.Uint8, align=16),
+        _to_cute_1d(rope_ptr_tensor, cutlass.Uint8, align=16),
+        Int64(int(latent_out.stride(0)) * 2),
+        Int64(rope_row_stride_bytes),
+        Int64(page_size),
+        Int64(page_stride_bytes),
+        Int64(slot_capacity),
+        Int32(int(slots.shape[0])),
+        current_cuda_stream(),
+    )
+    spec = KernelCompileSpec.from_fields(
+        "attention.kv_int_quant.mla_unpack",
+        KV_INT_LAYOUT_VERSION,
+        key_field("latent_dim", layout.latent_dim),
+        key_field("rope_dim", layout.rope_dim),
+        key_field("content_fmt", layout.content_fmt),
+        key_field("rope_fmt", layout.rope_fmt or "none"),
+        key_field("slot_dtype", str(slots.dtype)),
+    )
+    return kernel, args, spec
+
+
+def compile_mla_int_unpack(
+    kv_cache: torch.Tensor,
+    slots: torch.Tensor,
+    latent_out: torch.Tensor,
+    rope_out: torch.Tensor | None,
+    layout: MlaRecordLayout,
+) -> object:
+    sig = _mla_unpack_signature(_device_index(kv_cache), layout, slots.dtype)
+    with _LOCK:
+        compiled = _CACHE.get(sig)
+    if compiled is None:
+        kernel, args, spec = _mla_unpack_launch(kv_cache, slots, latent_out, rope_out, layout)
+        compiled = compile_cute(kernel, *args, compile_spec=spec)
+        with _LOCK:
+            _CACHE[sig] = compiled
+    return compiled
+
+
+def unpack_mla_int_kv(
+    kv_cache: torch.Tensor,
+    slots: torch.Tensor,
+    latent_out: torch.Tensor,
+    rope_out: torch.Tensor | None,
+    layout: MlaRecordLayout,
+) -> None:
+    """Unpack paged uint8 MLA int records into BF16 latent (+ optional RoPE) tensors."""
+    if int(slots.shape[0]) == 0:
+        return
+    sig = _mla_unpack_signature(_device_index(kv_cache), layout, slots.dtype)
+    with _LOCK:
+        compiled = _CACHE.get(sig)
+    if compiled is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "MLA int KV unpack compile miss during CUDA graph capture; "
+                "precompile with compile_mla_int_unpack before capture"
+            )
+        compiled = compile_mla_int_unpack(kv_cache, slots, latent_out, rope_out, layout)
+    _, args, _ = _mla_unpack_launch(kv_cache, slots, latent_out, rope_out, layout)
+    run_compiled(compiled, args)
+
+
+def _gqa_pack_signature(
+    device_idx: int,
+    layout: GqaRecordLayout,
+    slot_dtype: torch.dtype,
+    tokens_per_cta: int,
+    strided32_lanes: bool,
+) -> tuple:
+    return (
+        "gqa_pack",
+        int(device_idx),
+        layout.kv_heads,
+        layout.k_dim,
+        layout.v_dim,
+        layout.k_fmt,
+        layout.v_fmt,
+        slot_dtype,
+        int(tokens_per_cta),
+        bool(strided32_lanes),
+    )
+
+
+def _gqa_pack_launch(
+    k: torch.Tensor,
+    v: torch.Tensor | None,
+    kv_cache: torch.Tensor,
+    slots: torch.Tensor,
+    layout: GqaRecordLayout,
+    *,
+    tokens_per_cta: int,
+    strided32_lanes: bool,
+):
+    if (
+        k.dtype != torch.bfloat16
+        or k.ndim != 3
+        or k.shape[1:] != (layout.kv_heads, layout.k_dim)
+        or not k.is_contiguous()
+    ):
+        raise ValueError(
+            f"k must be contiguous BF16 [tokens, {layout.kv_heads}, {layout.k_dim}]"
+        )
+    if slots.ndim != 1 or slots.shape[0] != k.shape[0] or not slots.is_contiguous():
+        raise ValueError("slots must be contiguous 1D matching k.shape[0]")
+    if layout.v_dim > 0:
+        if (
+            v is None
+            or v.dtype != torch.bfloat16
+            or v.ndim != 3
+            or v.shape != (k.shape[0], layout.kv_heads, layout.v_dim)
+            or not v.is_contiguous()
+        ):
+            raise ValueError(
+                f"v must be contiguous BF16 [{k.shape[0]}, {layout.kv_heads}, {layout.v_dim}]"
+            )
+        v_ptr_tensor = _byte_base_pointer(v)
+        v_row_stride_bytes = int(v.stride(0)) * 2
+    else:
+        v_ptr_tensor = _byte_base_pointer(k)
+        v_row_stride_bytes = 0
+
+    page_size, page_stride_bytes, slot_capacity = _validate_cache_pool(
+        kv_cache, layout.record_bytes
+    )
+    kernel = _GqaIntPackKernel(
+        layout, tokens_per_cta=tokens_per_cta, strided32_lanes=strided32_lanes
+    )
+    args = (
+        _to_cute_1d(_byte_base_pointer(k), cutlass.Uint8, align=16),
+        _to_cute_1d(v_ptr_tensor, cutlass.Uint8, align=16),
+        _to_cute_1d(_byte_base_pointer(kv_cache), cutlass.Uint8, align=16),
+        _to_cute_1d(slots, _slot_cutlass_dtype(slots), align=8 if slots.dtype == torch.int64 else 4),
+        Int64(int(k.stride(0)) * 2),
+        Int64(v_row_stride_bytes),
+        Int64(page_size),
+        Int64(page_stride_bytes),
+        Int64(slot_capacity),
+        Int32(int(slots.shape[0])),
+        current_cuda_stream(),
+    )
+    spec = KernelCompileSpec.from_fields(
+        "attention.kv_int_quant.gqa_pack",
+        KV_INT_LAYOUT_VERSION,
+        key_field("kv_heads", layout.kv_heads),
+        key_field("k_dim", layout.k_dim),
+        key_field("v_dim", layout.v_dim),
+        key_field("k_fmt", layout.k_fmt),
+        key_field("v_fmt", layout.v_fmt),
+        key_field("slot_dtype", str(slots.dtype)),
+        key_field("tokens_per_cta", int(tokens_per_cta)),
+        key_field("strided32_lanes", bool(strided32_lanes)),
+    )
+    return kernel, args, spec
+
+
+def compile_gqa_int_pack(
+    k: torch.Tensor,
+    v: torch.Tensor | None,
+    kv_cache: torch.Tensor,
+    slots: torch.Tensor,
+    layout: GqaRecordLayout,
+    *,
+    tokens_per_cta: int = 1,
+    strided32_lanes: bool = False,
+) -> object:
+    sig = _gqa_pack_signature(
+        _device_index(k), layout, slots.dtype, tokens_per_cta, strided32_lanes
+    )
+    with _LOCK:
+        compiled = _CACHE.get(sig)
+    if compiled is None:
+        kernel, args, spec = _gqa_pack_launch(
+            k,
+            v,
+            kv_cache,
+            slots,
+            layout,
+            tokens_per_cta=tokens_per_cta,
+            strided32_lanes=strided32_lanes,
+        )
+        compiled = compile_cute(kernel, *args, compile_spec=spec)
+        with _LOCK:
+            _CACHE[sig] = compiled
+    return compiled
+
+
+def pack_gqa_int_kv(
+    k: torch.Tensor,
+    v: torch.Tensor | None,
+    kv_cache: torch.Tensor,
+    slots: torch.Tensor,
+    layout: GqaRecordLayout,
+    *,
+    tokens_per_cta: int = 1,
+    strided32_lanes: bool = False,
+) -> None:
+    """Pack BF16 GQA/SWA K (+ optional V) into a paged uint8 KV cache."""
+    if int(slots.shape[0]) == 0:
+        return
+    sig = _gqa_pack_signature(
+        _device_index(k), layout, slots.dtype, tokens_per_cta, strided32_lanes
+    )
+    with _LOCK:
+        compiled = _CACHE.get(sig)
+    if compiled is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "GQA int KV pack compile miss during CUDA graph capture; "
+                "precompile with compile_gqa_int_pack before capture"
+            )
+        compiled = compile_gqa_int_pack(
+            k,
+            v,
+            kv_cache,
+            slots,
+            layout,
+            tokens_per_cta=tokens_per_cta,
+            strided32_lanes=strided32_lanes,
+        )
+    _, args, _ = _gqa_pack_launch(
+        k,
+        v,
+        kv_cache,
+        slots,
+        layout,
+        tokens_per_cta=tokens_per_cta,
+        strided32_lanes=strided32_lanes,
+    )
+    run_compiled(compiled, args)
+
+
+def _gqa_unpack_signature(
+    device_idx: int, layout: GqaRecordLayout, slot_dtype: torch.dtype
+) -> tuple:
+    return (
+        "gqa_unpack",
+        int(device_idx),
+        layout.kv_heads,
+        layout.k_dim,
+        layout.v_dim,
+        layout.k_fmt,
+        layout.v_fmt,
+        slot_dtype,
+    )
+
+
+def _gqa_unpack_launch(
+    kv_cache: torch.Tensor,
+    slots: torch.Tensor,
+    k_out: torch.Tensor,
+    v_out: torch.Tensor | None,
+    layout: GqaRecordLayout,
+):
+    if (
+        k_out.dtype != torch.bfloat16
+        or k_out.ndim != 3
+        or k_out.shape != (slots.shape[0], layout.kv_heads, layout.k_dim)
+        or not k_out.is_contiguous()
+    ):
+        raise ValueError(
+            f"k_out must be contiguous BF16 [{slots.shape[0]}, {layout.kv_heads}, {layout.k_dim}]"
+        )
+    if slots.ndim != 1 or not slots.is_contiguous():
+        raise ValueError("slots must be contiguous 1D")
+    if layout.v_dim > 0:
+        if (
+            v_out is None
+            or v_out.dtype != torch.bfloat16
+            or v_out.ndim != 3
+            or v_out.shape != (slots.shape[0], layout.kv_heads, layout.v_dim)
+            or not v_out.is_contiguous()
+        ):
+            raise ValueError(
+                f"v_out must be contiguous BF16 [{slots.shape[0]}, {layout.kv_heads}, {layout.v_dim}]"
+            )
+        v_ptr_tensor = _byte_base_pointer(v_out)
+        v_row_stride_bytes = int(v_out.stride(0)) * 2
+    else:
+        v_ptr_tensor = _byte_base_pointer(k_out)
+        v_row_stride_bytes = 0
+
+    page_size, page_stride_bytes, slot_capacity = _validate_cache_pool(
+        kv_cache, layout.record_bytes
+    )
+    kernel = _GqaIntUnpackKernel(layout)
+    args = (
+        _to_cute_1d(_byte_base_pointer(kv_cache), cutlass.Uint8, align=16),
+        _to_cute_1d(slots, _slot_cutlass_dtype(slots), align=8 if slots.dtype == torch.int64 else 4),
+        _to_cute_1d(_byte_base_pointer(k_out), cutlass.Uint8, align=16),
+        _to_cute_1d(v_ptr_tensor, cutlass.Uint8, align=16),
+        Int64(int(k_out.stride(0)) * 2),
+        Int64(v_row_stride_bytes),
+        Int64(page_size),
+        Int64(page_stride_bytes),
+        Int64(slot_capacity),
+        Int32(int(slots.shape[0])),
+        current_cuda_stream(),
+    )
+    spec = KernelCompileSpec.from_fields(
+        "attention.kv_int_quant.gqa_unpack",
+        KV_INT_LAYOUT_VERSION,
+        key_field("kv_heads", layout.kv_heads),
+        key_field("k_dim", layout.k_dim),
+        key_field("v_dim", layout.v_dim),
+        key_field("k_fmt", layout.k_fmt),
+        key_field("v_fmt", layout.v_fmt),
+        key_field("slot_dtype", str(slots.dtype)),
+    )
+    return kernel, args, spec
+
+
+def compile_gqa_int_unpack(
+    kv_cache: torch.Tensor,
+    slots: torch.Tensor,
+    k_out: torch.Tensor,
+    v_out: torch.Tensor | None,
+    layout: GqaRecordLayout,
+) -> object:
+    sig = _gqa_unpack_signature(_device_index(kv_cache), layout, slots.dtype)
+    with _LOCK:
+        compiled = _CACHE.get(sig)
+    if compiled is None:
+        kernel, args, spec = _gqa_unpack_launch(kv_cache, slots, k_out, v_out, layout)
+        compiled = compile_cute(kernel, *args, compile_spec=spec)
+        with _LOCK:
+            _CACHE[sig] = compiled
+    return compiled
+
+
+def unpack_gqa_int_kv(
+    kv_cache: torch.Tensor,
+    slots: torch.Tensor,
+    k_out: torch.Tensor,
+    v_out: torch.Tensor | None,
+    layout: GqaRecordLayout,
+) -> None:
+    """Unpack paged uint8 GQA/SWA int records into BF16 K (+ optional V) tensors."""
+    if int(slots.shape[0]) == 0:
+        return
+    sig = _gqa_unpack_signature(_device_index(kv_cache), layout, slots.dtype)
+    with _LOCK:
+        compiled = _CACHE.get(sig)
+    if compiled is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "GQA int KV unpack compile miss during CUDA graph capture; "
+                "precompile with compile_gqa_int_unpack before capture"
+            )
+        compiled = compile_gqa_int_unpack(kv_cache, slots, k_out, v_out, layout)
+    _, args, _ = _gqa_unpack_launch(kv_cache, slots, k_out, v_out, layout)
+    run_compiled(compiled, args)
+
+
+# =============================================================================
+# Bit-Exact Pure-Torch Reference Oracle
+# =============================================================================
+
+
+def sanitize_f32_for_kv_quant_torch(x: torch.Tensor) -> torch.Tensor:
+    """Exact Torch mirror of ``sanitize_f32_for_kv_quant``."""
+    xf = x.to(torch.float32)
+    xf = torch.where(torch.isnan(xf), torch.zeros_like(xf), xf)
+    xf = torch.where(xf == 0.0, torch.zeros_like(xf), xf)
+    return xf.clamp(-KV_INT_MAX_ABS_INPUT, KV_INT_MAX_ABS_INPUT)
+
+
+def fma_rn_f32_torch(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    """Bit-exact IEEE-754 ``fma.rn.f32(a, b, c)`` via Boldo-Melquiond round-to-odd in FP64."""
+    ad = a.to(torch.float64)
+    bd = b.to(torch.float64)
+    cd = c.to(torch.float64)
+    # 24-bit * 24-bit = 48-bit <= 53-bit: product is 100% exact in FP64.
+    p = ad * bd
+    # Exact TwoSum of p and cd in FP64.
+    s = p + cd
+    v = s - p
+    err = (p - (s - v)) + (cd - v)
+    # Boldo-Melquiond round-to-odd: whenever err != 0 and s has even FP64 LSB
+    # (which covers every normal and subnormal FP32 midpoint), nudge by 1 FP64 ULP
+    # toward the exact sum so converting to FP32 has zero double-rounding error.
+    s_bits = s.view(torch.int64)
+    needs_nudge = torch.isfinite(s) & (err != 0.0) & ((s_bits & 1) == 0)
+    if bool(needs_nudge.any().item()):
+        nudge = torch.where(
+            (err > 0.0) == (s >= 0.0),
+            torch.ones_like(s_bits),
+            -torch.ones_like(s_bits),
+        )
+        s_bits = torch.where(needs_nudge, s_bits + nudge, s_bits)
+        s = s_bits.view(torch.float64)
+    return s.to(torch.float32)
+
+
+def _div_rn_f32_torch(num: torch.Tensor, denom: float) -> torch.Tensor:
+    """Exact IEEE-754 ``div.rn.f32`` against a scalar denominator.
+
+    PyTorch's CUDA ``tensor / float_scalar`` kernel lowers scalar division to
+    ``tensor * float32(1.0 / scalar)``, which can differ by 1 ULP from true
+    IEEE ``div.rn.f32`` (e.g., ``30.5 / 255.0``). Dividing by a ``float32``
+    tensor forces true IEEE division on both CPU and CUDA.
+    """
+    return torch.div(num, torch.tensor(float(denom), dtype=torch.float32, device=num.device))
+
+
+def quantize_group64_asym_torch(
+    x: torch.Tensor, *, bits: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Bit-exact Torch oracle for asymmetric per-64 ``i8``/``i4`` quantization.
+
+    Returns ``(codes_u8 [..., G, 64], scale_f16 [..., G], zp_u8 [..., G])``.
+    """
+    if bits not in (4, 8):
+        raise ValueError(f"bits must be 4 or 8, got {bits}")
+    qmax = (1 << bits) - 1
+    xf = sanitize_f32_for_kv_quant_torch(x)
+    d = xf.shape[-1]
+    if d % KV_INT_GROUP_SIZE != 0:
+        raise ValueError(f"last dim {d} must be divisible by {KV_INT_GROUP_SIZE}")
+    grouped = xf.reshape(*xf.shape[:-1], d // KV_INT_GROUP_SIZE, KV_INT_GROUP_SIZE)
+
+    lo = grouped.amin(dim=-1, keepdim=True).clamp_max(0.0)
+    hi = grouped.amax(dim=-1, keepdim=True).clamp_min(0.0)
+    span = hi - lo
+    nonzero = span > 0.0
+
+    raw_scale = _div_rn_f32_torch(span, float(qmax))
+    clamped_scale = raw_scale.clamp(KV_FP16_MIN_SUBNORMAL, KV_FP16_MAX)
+    scale_f16 = torch.where(
+        nonzero,
+        clamped_scale.to(torch.float16),
+        torch.zeros_like(clamped_scale, dtype=torch.float16),
+    )
+    scale = scale_f16.to(torch.float32)
+    safe_scale = torch.where(nonzero, scale, torch.ones_like(scale))
+
+    zp_f = ((0.0 - lo) / safe_scale).clamp(0.0, float(qmax))
+    zp_i = torch.where(nonzero, torch.round(zp_f).to(torch.int32), torch.zeros_like(zp_f, dtype=torch.int32))
+
+    q_f = (grouped / safe_scale).clamp(-float(qmax), float(qmax))
+    q_i = torch.where(
+        nonzero,
+        (torch.round(q_f).to(torch.int32) + zp_i).clamp(0, qmax),
+        torch.zeros_like(grouped, dtype=torch.int32),
+    )
+    return q_i.to(torch.uint8), scale_f16.squeeze(-1), zp_i.squeeze(-1).to(torch.uint8)
+
+
+def dequantize_group64_asym_torch(
+    codes_u8: torch.Tensor, scale_f16: torch.Tensor, zp_u8: torch.Tensor
+) -> torch.Tensor:
+    """Bit-exact Torch oracle for asymmetric per-64 ``prmt``-widen unpack -> BF16."""
+    q = codes_u8.to(torch.float32)
+    z = zp_u8.to(torch.float32).unsqueeze(-1)
+    s = scale_f16.to(torch.float32).unsqueeze(-1)
+    deq = ((q - z) * s).to(torch.bfloat16)
+    return deq.reshape(*codes_u8.shape[:-2], codes_u8.shape[-2] * codes_u8.shape[-1])
+
+
+def quantize_group64_rope_i8_torch(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Bit-exact Torch oracle for MLA RoPE 64-dim ``i8`` (FP32 scale + FP32 offset)."""
+    xf = sanitize_f32_for_kv_quant_torch(x)
+    if xf.shape[-1] != KV_INT_GROUP_SIZE:
+        raise ValueError(f"MLA RoPE last dim must be {KV_INT_GROUP_SIZE}, got {xf.shape[-1]}")
+    xmin = xf.amin(dim=-1, keepdim=True)
+    xmax = xf.amax(dim=-1, keepdim=True)
+    offset = xmin
+    span = xmax - offset
+    scale = torch.where(span > 0.0, _div_rn_f32_torch(span, 255.0), torch.zeros_like(span))
+    active = scale > 0.0
+    safe_scale = torch.where(active, scale, torch.ones_like(scale))
+    q_f = ((xf - offset) / safe_scale).clamp(0.0, 255.0)
+    q_u8 = torch.where(active, torch.round(q_f).to(torch.int32), torch.zeros_like(xf, dtype=torch.int32)).to(
+        torch.uint8
+    )
+    return q_u8, scale.squeeze(-1), offset.squeeze(-1)
+
+
+def dequantize_group64_rope_i8_torch(
+    codes_u8: torch.Tensor, scale_f32: torch.Tensor, offset_f32: torch.Tensor
+) -> torch.Tensor:
+    """Bit-exact Torch oracle for MLA RoPE ``i8`` ``prmt``-widen unpack -> BF16."""
+    q = codes_u8.to(torch.float32)
+    s = scale_f32.to(torch.float32).unsqueeze(-1)
+    o = offset_f32.to(torch.float32).unsqueeze(-1)
+    return fma_rn_f32_torch(q, s, o).to(torch.bfloat16)
+
+
+def _pack_u4_nibbles_torch(values_u8: torch.Tensor) -> torch.Tensor:
+    """Pack low 4 bits of consecutive pairs along the last dim (zero-pads odd length)."""
+    n = values_u8.shape[-1]
+    if n % 2 != 0:
+        pad = torch.zeros((*values_u8.shape[:-1], 1), dtype=torch.uint8, device=values_u8.device)
+        values_u8 = torch.cat([values_u8, pad], dim=-1)
+    pairs = values_u8.reshape(*values_u8.shape[:-1], values_u8.shape[-1] // 2, 2)
+    return (pairs[..., 0] & 0xF) | ((pairs[..., 1] & 0xF) << 4)
+
+
+def _unpack_u4_nibbles_torch(packed_u8: torch.Tensor, count: int) -> torch.Tensor:
+    """Unpack ``count`` 4-bit unsigned codes from packed bytes along the last dim."""
+    lo = packed_u8 & 0xF
+    hi = (packed_u8 >> 4) & 0xF
+    unpacked = torch.stack([lo, hi], dim=-1).reshape(*packed_u8.shape[:-1], packed_u8.shape[-1] * 2)
+    return unpacked[..., :count]
+
+
+def pack_mla_record_torch(
+    latent: torch.Tensor, rope: torch.Tensor | None, layout: MlaRecordLayout
+) -> torch.Tensor:
+    """Bit-exact Torch reference packer returning ``uint8 [num_tokens, layout.record_bytes]``."""
+    if layout.content_fmt not in ("i8", "i4"):
+        raise ValueError(f"pack_mla_record_torch supports i8/i4, got {layout.content_fmt!r}")
+    num_tokens = latent.shape[0]
+    out = torch.zeros((num_tokens, layout.record_bytes), dtype=torch.uint8, device=latent.device)
+    bits = 8 if layout.content_fmt == "i8" else 4
+    codes, scales_f16, zps_u8 = quantize_group64_asym_torch(latent, bits=bits)
+    flat_codes = codes.reshape(num_tokens, layout.latent_dim)
+    if bits == 8:
+        out[:, layout.latent_payload_offset : layout.latent_payload_offset + layout.latent_payload_bytes] = flat_codes
+        out[:, layout.latent_zps_offset : layout.latent_zps_offset + layout.latent_zps_bytes] = zps_u8
+    else:
+        out[:, layout.latent_payload_offset : layout.latent_payload_offset + layout.latent_payload_bytes] = (
+            _pack_u4_nibbles_torch(flat_codes)
+        )
+        out[:, layout.latent_zps_offset : layout.latent_zps_offset + layout.latent_zps_bytes] = (
+            _pack_u4_nibbles_torch(zps_u8)
+        )
+    out[:, layout.latent_scales_offset : layout.latent_scales_offset + layout.latent_scales_bytes] = (
+        scales_f16.contiguous().view(torch.uint8).reshape(num_tokens, layout.latent_scales_bytes)
+    )
+
+    if layout.rope_fmt == "bf16":
+        assert rope is not None
+        out[:, layout.rope_payload_offset : layout.rope_payload_offset + layout.rope_payload_bytes] = (
+            rope.to(torch.bfloat16).contiguous().view(torch.uint8).reshape(num_tokens, layout.rope_payload_bytes)
+        )
+    elif layout.rope_fmt == "i8":
+        assert rope is not None
+        r_codes, r_scale, r_offset = quantize_group64_rope_i8_torch(rope)
+        out[:, layout.rope_payload_offset : layout.rope_payload_offset + layout.rope_payload_bytes] = r_codes
+        r_meta = torch.stack([r_scale, r_offset], dim=-1).contiguous().view(torch.uint8)
+        out[:, layout.rope_meta_offset : layout.rope_meta_offset + layout.rope_meta_bytes] = r_meta
+    return out
+
+
+def unpack_mla_record_torch(
+    records: torch.Tensor, layout: MlaRecordLayout
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Bit-exact Torch reference unpacker returning ``(latent_bf16, rope_bf16 | None)``."""
+    if layout.content_fmt not in ("i8", "i4"):
+        raise ValueError(f"unpack_mla_record_torch supports i8/i4, got {layout.content_fmt!r}")
+    num_tokens = records.shape[0]
+    raw_payload = records[
+        :, layout.latent_payload_offset : layout.latent_payload_offset + layout.latent_payload_bytes
+    ].contiguous()
+    scales_f16 = (
+        records[
+            :, layout.latent_scales_offset : layout.latent_scales_offset + layout.latent_scales_bytes
+        ]
+        .contiguous()
+        .view(torch.float16)
+        .reshape(num_tokens, layout.latent_groups)
+    )
+    raw_zps = records[
+        :, layout.latent_zps_offset : layout.latent_zps_offset + layout.latent_zps_bytes
+    ].contiguous()
+    if layout.content_fmt == "i8":
+        codes = raw_payload.reshape(num_tokens, layout.latent_groups, KV_INT_GROUP_SIZE)
+        zps = raw_zps.reshape(num_tokens, layout.latent_groups)
+    else:
+        codes = _unpack_u4_nibbles_torch(raw_payload, layout.latent_dim).reshape(
+            num_tokens, layout.latent_groups, KV_INT_GROUP_SIZE
+        )
+        zps = _unpack_u4_nibbles_torch(raw_zps, layout.latent_groups)
+    latent = dequantize_group64_asym_torch(codes, scales_f16, zps)
+
+    rope: torch.Tensor | None = None
+    if layout.rope_fmt == "bf16":
+        rope = (
+            records[:, layout.rope_payload_offset : layout.rope_payload_offset + layout.rope_payload_bytes]
+            .contiguous()
+            .view(torch.bfloat16)
+            .reshape(num_tokens, layout.rope_dim)
+        )
+    elif layout.rope_fmt == "i8":
+        r_codes = records[
+            :, layout.rope_payload_offset : layout.rope_payload_offset + layout.rope_payload_bytes
+        ].contiguous()
+        r_meta = (
+            records[:, layout.rope_meta_offset : layout.rope_meta_offset + layout.rope_meta_bytes]
+            .contiguous()
+            .view(torch.float32)
+            .reshape(num_tokens, 2)
+        )
+        rope = dequantize_group64_rope_i8_torch(r_codes, r_meta[:, 0], r_meta[:, 1])
+    return latent, rope
+
+
+def _pack_gqa_plane_into_torch(
+    tensor: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    fmt: str,
+    kv_heads: int,
+    head_dim: int,
+    payload_offset: int,
+    payload_bytes: int,
+    scales_offset: int,
+    scales_bytes: int,
+    zps_offset: int,
+    zps_bytes: int,
+) -> None:
+    num_tokens = tensor.shape[0]
+    if fmt == "bf16":
+        out[:, payload_offset : payload_offset + payload_bytes] = (
+            tensor.to(torch.bfloat16).contiguous().view(torch.uint8).reshape(num_tokens, payload_bytes)
+        )
+        return
+    bits = 8 if fmt == "i8" else 4
+    codes, scales_f16, zps_u8 = quantize_group64_asym_torch(tensor, bits=bits)
+    # codes: [T, H, G, 64], scales_f16: [T, H, G], zps_u8: [T, H, G]
+    if bits == 8:
+        out[:, payload_offset : payload_offset + payload_bytes] = codes.reshape(
+            num_tokens, payload_bytes
+        )
+        out[:, zps_offset : zps_offset + zps_bytes] = zps_u8.reshape(num_tokens, zps_bytes)
+    else:
+        packed_codes = _pack_u4_nibbles_torch(codes.reshape(num_tokens, kv_heads, head_dim))
+        out[:, payload_offset : payload_offset + payload_bytes] = packed_codes.reshape(
+            num_tokens, payload_bytes
+        )
+        packed_zps = _pack_u4_nibbles_torch(zps_u8)
+        out[:, zps_offset : zps_offset + zps_bytes] = packed_zps.reshape(num_tokens, zps_bytes)
+    out[:, scales_offset : scales_offset + scales_bytes] = (
+        scales_f16.contiguous().view(torch.uint8).reshape(num_tokens, scales_bytes)
+    )
+
+
+def _unpack_gqa_plane_from_torch(
+    records: torch.Tensor,
+    *,
+    fmt: str,
+    kv_heads: int,
+    head_dim: int,
+    groups_per_head: int,
+    head_payload_bytes: int,
+    payload_offset: int,
+    payload_bytes: int,
+    scales_offset: int,
+    scales_bytes: int,
+    zp_bytes_per_head: int,
+    zps_offset: int,
+    zps_bytes: int,
+) -> torch.Tensor:
+    num_tokens = records.shape[0]
+    raw_payload = records[:, payload_offset : payload_offset + payload_bytes].contiguous()
+    if fmt == "bf16":
+        return raw_payload.view(torch.bfloat16).reshape(num_tokens, kv_heads, head_dim)
+    scales_f16 = (
+        records[:, scales_offset : scales_offset + scales_bytes]
+        .contiguous()
+        .view(torch.float16)
+        .reshape(num_tokens, kv_heads, groups_per_head)
+    )
+    raw_zps = records[:, zps_offset : zps_offset + zps_bytes].contiguous().reshape(
+        num_tokens, kv_heads, zp_bytes_per_head
+    )
+    if fmt == "i8":
+        codes = raw_payload.reshape(num_tokens, kv_heads, groups_per_head, KV_INT_GROUP_SIZE)
+        zps = raw_zps
+    else:
+        codes = _unpack_u4_nibbles_torch(
+            raw_payload.reshape(num_tokens, kv_heads, head_payload_bytes), head_dim
+        ).reshape(num_tokens, kv_heads, groups_per_head, KV_INT_GROUP_SIZE)
+        zps = _unpack_u4_nibbles_torch(raw_zps, groups_per_head)
+    return dequantize_group64_asym_torch(codes, scales_f16, zps)
+
+
+def pack_gqa_record_torch(
+    k: torch.Tensor, v: torch.Tensor | None, layout: GqaRecordLayout
+) -> torch.Tensor:
+    """Bit-exact Torch reference packer returning ``uint8 [num_tokens, layout.record_bytes]``."""
+    num_tokens = k.shape[0]
+    out = torch.zeros((num_tokens, layout.record_bytes), dtype=torch.uint8, device=k.device)
+    _pack_gqa_plane_into_torch(
+        k,
+        out,
+        fmt=layout.k_fmt,
+        kv_heads=layout.kv_heads,
+        head_dim=layout.k_dim,
+        payload_offset=layout.k_payload_offset,
+        payload_bytes=layout.k_payload_bytes,
+        scales_offset=layout.k_scales_offset,
+        scales_bytes=layout.k_scales_bytes,
+        zps_offset=layout.k_zps_offset,
+        zps_bytes=layout.k_zps_bytes,
+    )
+    if layout.v_dim > 0:
+        assert v is not None
+        _pack_gqa_plane_into_torch(
+            v,
+            out,
+            fmt=layout.v_fmt,
+            kv_heads=layout.kv_heads,
+            head_dim=layout.v_dim,
+            payload_offset=layout.v_payload_offset,
+            payload_bytes=layout.v_payload_bytes,
+            scales_offset=layout.v_scales_offset,
+            scales_bytes=layout.v_scales_bytes,
+            zps_offset=layout.v_zps_offset,
+            zps_bytes=layout.v_zps_bytes,
+        )
+    return out
+
+
+def unpack_gqa_record_torch(
+    records: torch.Tensor, layout: GqaRecordLayout
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Bit-exact Torch reference unpacker returning ``(k_bf16, v_bf16 | None)``."""
+    k = _unpack_gqa_plane_from_torch(
+        records,
+        fmt=layout.k_fmt,
+        kv_heads=layout.kv_heads,
+        head_dim=layout.k_dim,
+        groups_per_head=layout.k_groups_per_head,
+        head_payload_bytes=layout.k_head_payload_bytes,
+        payload_offset=layout.k_payload_offset,
+        payload_bytes=layout.k_payload_bytes,
+        scales_offset=layout.k_scales_offset,
+        scales_bytes=layout.k_scales_bytes,
+        zp_bytes_per_head=layout.k_zp_bytes_per_head,
+        zps_offset=layout.k_zps_offset,
+        zps_bytes=layout.k_zps_bytes,
+    )
+    v: torch.Tensor | None = None
+    if layout.v_dim > 0:
+        v = _unpack_gqa_plane_from_torch(
+            records,
+            fmt=layout.v_fmt,
+            kv_heads=layout.kv_heads,
+            head_dim=layout.v_dim,
+            groups_per_head=layout.v_groups_per_head,
+            head_payload_bytes=layout.v_head_payload_bytes,
+            payload_offset=layout.v_payload_offset,
+            payload_bytes=layout.v_payload_bytes,
+            scales_offset=layout.v_scales_offset,
+            scales_bytes=layout.v_scales_bytes,
+            zp_bytes_per_head=layout.v_zp_bytes_per_head,
+            zps_offset=layout.v_zps_offset,
+            zps_bytes=layout.v_zps_bytes,
+        )
+    return k, v
+
+
+__all__ = [
+    "KV_FP16_MAX",
+    "KV_FP16_MIN_SUBNORMAL",
+    "KV_INT4_QMAX",
+    "KV_INT8_QMAX",
+    "KV_INT_GROUP_SIZE",
+    "KV_INT_LAYOUT_VERSION",
+    "KV_INT_MAX_ABS_INPUT",
+    "KV_RECORD_ALIGN",
+    "GqaPlaneLayout",
+    "GqaRecordLayout",
+    "MlaRecordLayout",
+    "bf16_bits_to_f32",
+    "clear_kv_int_quant_caches",
+    "compile_gqa_int_pack",
+    "compile_gqa_int_unpack",
+    "compile_mla_int_pack",
+    "compile_mla_int_unpack",
+    "cvt_f16_bits_to_f32",
+    "cvt_f32_to_f16_bits",
+    "cvt_rni_s32_f32",
+    "dequantize_group64_asym_torch",
+    "dequantize_group64_rope_i8_torch",
+    "fma_rn_f32_torch",
+    "gqa_plane_layout",
+    "gqa_record_layout",
+    "kv_int_quant_cache_size",
+    "ld_global_nc_u16",
+    "ld_global_nc_v2_f32",
+    "mla_record_layout",
+    "pack_gqa_int_kv",
+    "pack_gqa_record_torch",
+    "pack_mla_int_kv",
+    "pack_mla_record_torch",
+    "quantize_group64_asym",
+    "quantize_group64_asym_torch",
+    "quantize_group64_rope_i8",
+    "quantize_group64_rope_i8_torch",
+    "quantize_value_u8_rope",
+    "quantize_value_u_asym",
+    "sanitize_f32_for_kv_quant",
+    "sanitize_f32_for_kv_quant_torch",
+    "slot_byte_offset",
+    "store_group64_u4_pairs",
+    "store_group64_u4_strided32",
+    "store_group64_u8_pairs",
+    "store_group64_u8_strided32",
+    "u4x16_asym_to_bf16x2x8",
+    "u4x8_asym_to_bf16x2x4",
+    "u8x4_asym_to_bf16x2x2",
+    "u8x4_rope_to_bf16x2x2",
+    "u8x8_asym_to_bf16x2x4",
+    "u8x8_rope_to_bf16x2x4",
+    "unpack_gqa_int_kv",
+    "unpack_gqa_record_torch",
+    "unpack_mla_int_kv",
+    "unpack_mla_record_torch",
+    "warp_max_f32",
+    "warp_min_f32",
+]
