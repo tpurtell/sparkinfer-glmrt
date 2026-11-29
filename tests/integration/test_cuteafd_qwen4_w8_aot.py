@@ -456,8 +456,10 @@ def test_qwen4_head_fp8_spans(rows):
         program.launch(x[r:r + 1], w8, scale, alone[r:r + 1], scalars=(1,))
     torch.cuda.synchronize()
     assert torch.equal(full, alone) and torch.equal(spans, alone), "a row's logits depend on its span"
-    wd = (w8.float() * scale.repeat_interleave(128, 1)).bfloat16().float()
-    reference = x.float() @ wd.t()
-    err = (spans - reference).abs().max().item() / reference.abs().max().item()
+    # The head runs MmaFp8Gemv with native block-scale accumulation (182aae05): the
+    # E4M3 weight is widened unscaled and the FP32 scale applied to the accumulator,
+    # so the oracle is the exact checkpoint product, not one through bf16(w * s).
+    reference = x.double() @ (w8.double() * scale.repeat_interleave(128, 1).double()).t()
+    err = (spans.double() - reference).abs().max().item() / reference.abs().max().item()
     print(f"head spans rows={rows}: max rel err {err:.3e}")
     assert err < 1e-4
