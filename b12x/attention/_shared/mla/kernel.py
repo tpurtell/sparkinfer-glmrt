@@ -43,6 +43,7 @@ from .decode_math import (
     s0_quantize_q_vec,
     s1_qk_nope_block_scaled,
     s1_qk_nope_bf16_mg2,
+    s1_qk_nope_kv_int_or_bf16_mg2,
     expand_v4_tile,
     load_glm_q_prefix,
     snapshot_glm_pv,
@@ -61,6 +62,7 @@ from .decode_math import (
     s6_xv_nope,
     s6_xv_nope_dsv4_h8_swap_ab,
     s6_xv_nope_glm_h8_swap_ab,
+    s6_xv_nope_nvfp4_bf16,
     s6b_xv_rope,
     s6b_xv_rope_h8_swap_ab,
     s7_epilogue,
@@ -100,6 +102,7 @@ from .traits import (
     ScaleFormat,
     UnifiedMLATraits,
     is_glm_model_type,
+    is_kv_int_or_bf16,
     make_unified_traits,
     resolve_unplanned_traits,
 )
@@ -556,6 +559,7 @@ class UnifiedDecodeKernel:
             and int(traits.d_rope) == 0
         )
         self.glm_bf16 = bool(traits.pv_bf16 and traits.scale_format == ScaleFormat.ARBITRARY_FP32)
+        self.kv_int_or_bf16 = bool(is_kv_int_or_bf16(traits.scale_format))
         self.vector_decode_bf16 = bool(vector_q and traits.pv_bf16)
         self.vector_q_hpb = 8 if self.native_h8 else int(traits.hpb)
         # A masked candidate stages record slot 0 (the producer copies row 0
@@ -568,10 +572,13 @@ class UnifiedDecodeKernel:
         self.zero_masked_v = bool(zero_masked_v)
         if self.zero_masked_v and not (
             int(traits.model_type) in (int(ModelType.GLM_NSA), int(ModelType.GLM_NEXT))
-            and int(traits.scale_format) == int(ScaleFormat.ARBITRARY_FP32)
+            and (
+                int(traits.scale_format) == int(ScaleFormat.ARBITRARY_FP32)
+                or self.kv_int_or_bf16
+            )
         ):
             raise ValueError(
-                "zero_masked_v applies to GLM ARBITRARY_FP32 records (UE8M0 "
+                "zero_masked_v applies to GLM ARBITRARY_FP32/int/BF16 records (UE8M0 "
                 "records always zero a masked candidate's V)"
             )
         if self.native_dsv4_h8 or self.native_dsv4_h16:
@@ -1355,6 +1362,9 @@ class UnifiedDecodeKernel:
             # RoPE follows the 528 nope+scale bytes inside each 656-byte row.
             kv_rope_addr = kv_fp8_addr + Int32(t.kv_smem_stride)
             kv_rope_buf = kv_fp8_buf
+        if cutlass.const_expr(self.kv_int_or_bf16):
+            kv_rope_addr = kv_fp8_addr + Int32(t.rope_gmem_offset)
+            kv_rope_buf = kv_fp8_buf
         tok_buf_elems = Int32(L.token_idx_buf_bytes // 4)
 
         # mbarrier array: full[0..n_buf-1], empty[0..n_buf-1] (u64 each).
@@ -2009,7 +2019,20 @@ class UnifiedDecodeKernel:
                                 st_shared_u32(
                                     kv_rope_b + entry * rope_stride + offset, Uint32(0)
                                 )
-                if cutlass.const_expr(self.zero_masked_v):
+                if cutlass.const_expr(self.kv_int_or_bf16):
+                    # Zero masked staged KV rows before QK/PV so slot 0 cannot inject NaNs.
+                    for part in cutlass.range_constexpr(
+                        (t.bi * 4 + self.math_threads - 1) // self.math_threads
+                    ):
+                        entry = tid // Int32(4) + Int32(part * self.math_threads // 4)
+                        if entry < Int32(t.bi) and tok_buf_view[entry] < Int32(0):
+                            for chunk in cutlass.range_constexpr(staged_kv_stride // 16):
+                                offset = (tid % Int32(4)) * Int32(4) + Int32(chunk * 16)
+                                st_shared_u32(
+                                    kv_fp8_b + entry * Int32(staged_kv_stride) + offset,
+                                    Uint32(0),
+                                )
+                elif cutlass.const_expr(self.zero_masked_v):
                     # The same for GLM (opt-in): zero a masked candidate's E4M3 V
                     # and its inline FP32 group scales, bytes [0, 528) of the
                     # staged row. S3 replaces the masked score, so QK needs
@@ -2186,6 +2209,24 @@ class UnifiedDecodeKernel:
                             d_nope=(512 if t.packed_bf16_decode else t.d_nope),
                             q_nope_bf16_stride=t.q_nope_stride, kv_bf16_stride=staged_kv_stride,
                         )
+                    elif cutlass.const_expr(self.kv_int_or_bf16):
+                        qk, _unused = s1_qk_nope_kv_int_or_bf16_mg2(
+                            qk,
+                            [Float32(0.0)] * 4,
+                            q_fp8_addr,
+                            q_fp8_addr,
+                            kv_fp8_b,
+                            warp_first_cand,
+                            lane,
+                            num_scales=t.num_scales,
+                            quant_tile=t.quant_tile,
+                            q_nope_bf16_stride=t.q_nope_stride,
+                            kv_smem_stride=staged_kv_stride,
+                            scale_format=t.scale_format,
+                            latent_scales_offset=t.latent_scales_offset,
+                            latent_zps_offset=t.latent_zps_offset,
+                            n_hg=1,
+                        )
                     elif cutlass.const_expr(t.pv_bf16):
                         qk, _unused = s1_qk_nope_bf16_mg2(
                             qk, [Float32(0.0)] * 4, q_fp8_addr, q_fp8_addr,
@@ -2230,9 +2271,15 @@ class UnifiedDecodeKernel:
                             d_rope=t.d_rope,
                             q_rope_stride=L.q_rope_stride,
                             fp8_rope=t.fp8_rope,
+                            i8_rope=t.i8_rope,
+                            rope_meta_offset_bytes=(
+                                t.rope_scale_offset - t.rope_gmem_offset
+                                if t.i8_rope
+                                else 64
+                            ),
                             kv_rope_stride_bytes=(
                                 staged_kv_stride
-                                if self.packed_glm_generic
+                                if (self.packed_glm_generic or self.kv_int_or_bf16)
                                 else t.d_rope * 2
                             ),
                         )
@@ -2345,6 +2392,25 @@ class UnifiedDecodeKernel:
                         elif cutlass.const_expr(self.glm_bf16):
                             acc_nope = apply_glm_pv(acc_nope, v_codes, v_scales, sm_p_full_addr,
                                                     lane, pstride=L.sm_p_full_stride)
+                        elif cutlass.const_expr(self.kv_int_or_bf16):
+                            acc_nope = s6_xv_nope_nvfp4_bf16(
+                                acc_nope,
+                                sm_p_full_addr,
+                                kv_fp8_b,
+                                warp_id,
+                                lane,
+                                latent_scale,
+                                n_v_chunks=t.n_v_chunks,
+                                v_chunk=t.quant_tile,
+                                bi=t.bi,
+                                kv_smem_stride=staged_kv_stride,
+                                n_warps=8,
+                                nt_per_warp_xv=t.nt_per_warp_xv,
+                                sm_p_stride=L.sm_p_full_stride,
+                                kv_scale_format=t.scale_format,
+                                latent_scales_offset=t.latent_scales_offset,
+                                latent_zps_offset=t.latent_zps_offset,
+                            )
                         else:
                             acc_nope = s6_pv_dsv41_bf16_smem(
                                 acc_nope, sm_p_full_addr, kv_fp8_b, warp_id, lane,
@@ -2651,7 +2717,7 @@ def _sparse_mla_decode_grid_flat_launch(
             and heads == 8 and int(valid_hpb) == 8
             and int(grid_h_blocks) == 1 and int(head_block_offset) == 0
             and not bool(has_extra)
-            and int(scale_format) != int(ScaleFormat.NVFP4_E4M3)
+            and int(scale_format) == int(ScaleFormat.ARBITRARY_FP32)
             and _env_glm_h8_native_enabled()
         )
     )
@@ -2812,6 +2878,11 @@ def _sparse_mla_decode_grid_flat_launch(
         key_field("compute_mode", traits.compute_mode),
         key_field("scale_format", traits.scale_format),
         key_field("fp8_rope", int(traits.fp8_rope)),
+        *(
+            (key_field("i8_rope", 1),)
+            if traits.i8_rope
+            else ()
+        ),
         key_field("latent_scale_per_token", int(traits.latent_scale_per_token)),
         key_field("num_heads", heads),
         key_field("hpb", hpb),
@@ -3170,7 +3241,7 @@ def prepare_unified_decode_launch(
         int(traits.model_type) == int(ModelType.GLM_NSA)
         and heads == 8
         and not has_extra
-        and int(traits.scale_format) != int(ScaleFormat.NVFP4_E4M3)
+        and int(traits.scale_format) == int(ScaleFormat.ARBITRARY_FP32)
         and _env_glm_h8_native_enabled()
     )
     native_dsv41_fp8 = bool(
@@ -3590,7 +3661,7 @@ def run_unified_decode(
             int(model_type) == int(ModelType.GLM_NSA)
             and int(heads) == 8
             and not has_extra
-            and int(traits.scale_format) != int(ScaleFormat.NVFP4_E4M3)
+            and int(traits.scale_format) == int(ScaleFormat.ARBITRARY_FP32)
             and _env_glm_h8_native_enabled()
         )
     native_h8 = native_glm_h8 or native_dsv4_h8

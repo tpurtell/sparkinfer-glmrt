@@ -16,9 +16,15 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32
-from b12x._lib.intrinsics import cvt_f32x4_to_e4m3x4, div_rn_f32, fabs_f32, fmax_f32
+from b12x._lib.intrinsics import cvt_f32x4_to_e4m3x4, div_rn_f32, fabs_f32, fmax_f32, shared_ptr_to_u32
 import torch
 
+from b12x.attention._shared.kv_int_quant import (
+    finish_mla_int_i4_zps,
+    parse_mla_kv_cache,
+    store_mla_int_latent_group64,
+    store_mla_rope_and_pad,
+)
 from b12x.attention.dense_mla._forward import DenseMlaForwardKernel
 from b12x.attention.dense_mla._layout import choose_layout, make_smem_layout
 from b12x.attention.dense_mla._merge import DenseMlaMergeKernel
@@ -36,6 +42,16 @@ def _wide(n: int, k: int, capacity: int) -> dict:
     return {"wide": floor is not None, "wide_min_rows": floor}
 
 
+def _kv_cache_layout(kv_cache: str):
+    return parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=64)
+
+
+def _kv_cache_operand(g, direction: str = "in"):
+    if g.kv_cache == "bf16":
+        return Operand("kv_cache", torch.bfloat16, "[pages,64,576]", direction)
+    return Operand("kv_cache", torch.uint8, f"[pages,64,{g.record_bytes}]", direction)
+
+
 @dataclass(frozen=True)
 class KimiMlaGeometry:
     name: str = "kimi_k3_mla"
@@ -51,8 +67,7 @@ class KimiMlaGeometry:
     kv_cache: str = "bf16"
 
     def __post_init__(self):
-        if self.kv_cache not in ("bf16", "fp8"):
-            raise ValueError("MLA KV cache must be bf16 or fp8")
+        _kv_cache_layout(self.kv_cache)
         if self.heads not in (48, 96):
             raise ValueError("Kimi MLA requires 48 or 96 heads")
         if (self.hidden, self.q_lora_rank, self.kv_lora_rank, self.qk_nope_dim,
@@ -68,7 +83,7 @@ class KimiMlaGeometry:
 
     @property
     def record_bytes(self):
-        return 656 if self.kv_cache == "fp8" else 1152
+        return _kv_cache_layout(self.kv_cache).record_bytes
 
     @property
     def softmax_scale(self):
@@ -89,8 +104,7 @@ class MlaDraftGeometry(KimiMlaGeometry):
     window_size: int | None = None
 
     def __post_init__(self):
-        if self.kv_cache not in ("bf16", "fp8"):
-            raise ValueError("MLA draft KV cache must be bf16 or fp8")
+        _kv_cache_layout(self.kv_cache)
         if (self.hidden, self.heads, self.q_lora_rank, self.kv_lora_rank,
             self.qk_nope_dim, self.qk_rope_dim, self.v_head_dim,
             self.page_rows, self.norm_eps) != (
@@ -116,8 +130,7 @@ class CausalMlaDraftGeometry(MlaDraftGeometry):
         return True
 
     def __post_init__(self):
-        if self.kv_cache not in ("bf16", "fp8"):
-            raise ValueError("MLA draft KV cache must be bf16 or fp8")
+        _kv_cache_layout(self.kv_cache)
         if (self.hidden, self.heads, self.q_lora_rank, self.kv_lora_rank,
             self.qk_nope_dim, self.qk_rope_dim, self.v_head_dim,
             self.page_rows, self.norm_eps, self.window_size) != (
@@ -176,6 +189,7 @@ class _RankNormPack:
 
     def __init__(self, g):
         self.g = g
+        self.kv_layout = _kv_cache_layout(g.kv_cache)
 
     @cute.jit
     def __call__(self, qkv: cute.Pointer, q_norm: cute.Pointer, kv_norm: cute.Pointer,
@@ -209,7 +223,7 @@ class _RankNormPack:
             q_resid[row * Int64(1536) + d] = (Float32(q_norm[d]) * _bf16(q[j] * qi)).to(BFloat16)
         slot = Int64(slots[row])
         if slot >= Int64(0):
-            if cutlass.const_expr(self.g.kv_cache == "fp8"):
+            if cutlass.const_expr(self.kv_layout.content_fmt == "fp8"):
                 record = Int64(cache.toint()) + slot * Int64(self.g.record_bytes)
                 # Preserve Kimi's rank-norm sum order; only its rounded result
                 # is regrouped into GLM's four independent 128-value blocks.
@@ -232,12 +246,35 @@ class _RankNormPack:
                 if tid < Int32(64):
                     tail = cute.make_ptr(BFloat16, record + Int64(528), cute.AddressSpace.gmem, assumed_align=2)
                     tail[tid] = qkv[row * Int64(2112) + Int64(2048) + Int64(tid)]
-            else:
+            elif cutlass.const_expr(self.kv_layout.content_fmt == "bf16"):
                 for j in cutlass.range_constexpr(2):
                     d = Int64(j * 256) + Int64(tid)
                     cache[slot * Int64(576) + d] = (Float32(kv_norm[d]) * _bf16(kv[j] * ki)).to(BFloat16)
                 if tid < Int32(64):
                     cache[slot * Int64(576) + Int64(512) + Int64(tid)] = qkv[row * Int64(2112) + Int64(2048) + Int64(tid)]
+            else:
+                record = Int64(cache.toint()) + slot * Int64(self.g.record_bytes)
+                warp_id = tid // Int32(32)
+                lane = tid % Int32(32)
+                d0 = warp_id * Int32(64) + lane * Int32(2)
+                d1 = d0 + Int32(1)
+                v0 = _bf16(Float32(kv_norm[d0]) * _bf16(Float32(qkv[row * Int64(2112) + Int64(1536) + Int64(d0)]) * ki))
+                v1 = _bf16(Float32(kv_norm[d1]) * _bf16(Float32(qkv[row * Int64(2112) + Int64(1536) + Int64(d1)]) * ki))
+                zp_smem = shared_ptr_to_u32(storage.sums.data_ptr())
+                if cutlass.const_expr(self.kv_layout.content_fmt == "i4"):
+                    cute.arch.sync_threads()
+                store_mla_int_latent_group64(
+                    record, v0, v1, warp_id, lane, zp_smem, layout=self.kv_layout
+                )
+                if cutlass.const_expr(self.kv_layout.content_fmt == "i4"):
+                    cute.arch.sync_threads()
+                    finish_mla_int_i4_zps(record, tid, zp_smem, layout=self.kv_layout)
+                if warp_id == Int32(0):
+                    r0 = Float32(qkv[row * Int64(2112) + Int64(2048) + Int64(2) * Int64(lane)])
+                    r1 = Float32(qkv[row * Int64(2112) + Int64(2048) + Int64(2) * Int64(lane) + Int64(1)])
+                    store_mla_rope_and_pad(
+                        record, r0, r1, lane, layout=self.kv_layout, strided32=False
+                    )
 
 
 class _QueryTail:
@@ -288,14 +325,19 @@ class _DraftRotary:
     def __init__(self, g):
         self.heads = g.heads
         self.record_bytes = g.record_bytes
-        self.tail_offset = 528 if g.kv_cache == "fp8" else 1024
+        self.kv_layout = _kv_cache_layout(g.kv_cache)
+        self.tail_offset = self.kv_layout.rope_payload_offset
 
     @cute.jit
     def __call__(self, query: cute.Pointer, cache: cute.Pointer, slots: cute.Pointer,
                  positions: cute.Pointer, inv_freq: cute.Pointer, factor: Float32,
-                 rows: Int32, stream: cuda.CUstream):
-        self.kernel(query, cache, slots, positions, inv_freq, factor).launch(
-            grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+                 rows: Int32, stream: cuda.CUstream, qkv: cute.Pointer = None):
+        if cutlass.const_expr(self.kv_layout.rope_fmt == "i8"):
+            self.kernel_i8(query, cache, slots, positions, inv_freq, factor, qkv).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+        else:
+            self.kernel(query, cache, slots, positions, inv_freq, factor).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, query: cute.Pointer, cache: cute.Pointer, slots: cute.Pointer,
@@ -318,6 +360,28 @@ class _DraftRotary:
             tail[base] = (_bf16(x * c) - _bf16(y * s)).to(BFloat16)
             tail[base + Int64(1)] = (_bf16(y * c) + _bf16(x * s)).to(BFloat16)
 
+    @cute.kernel
+    def kernel_i8(self, query: cute.Pointer, cache: cute.Pointer, slots: cute.Pointer,
+                  positions: cute.Pointer, inv_freq: cute.Pointer, factor: Float32, qkv: cute.Pointer):
+        row, head, _ = cute.arch.block_idx()
+        lane = Int32(cute.arch.thread_idx()[0])
+        pair = Int64(lane)
+        angle = Float32(positions[Int64(row)]) * Float32(inv_freq[pair])
+        c = _bf16(cute.math.cos(angle, fastmath=False) * factor)
+        s = _bf16(cute.math.sin(angle, fastmath=False) * factor)
+        base = (Int64(row) * Int64(self.heads) + Int64(head)) * Int64(576) + Int64(512) + pair * Int64(2)
+        x, y = Float32(query[base]), Float32(query[base + Int64(1)])
+        query[base] = (_bf16(x * c) - _bf16(y * s)).to(BFloat16)
+        query[base + Int64(1)] = (_bf16(y * c) + _bf16(x * s)).to(BFloat16)
+        slot = Int64(slots[Int64(row)])
+        if head == Int32(0) and slot >= Int64(0):
+            qkv_base = Int64(row) * Int64(2112) + Int64(2048) + pair * Int64(2)
+            kx, ky = Float32(qkv[qkv_base]), Float32(qkv[qkv_base + Int64(1)])
+            r0 = _bf16(_bf16(kx * c) - _bf16(ky * s))
+            r1 = _bf16(_bf16(ky * c) + _bf16(kx * s))
+            record = Int64(cache.toint()) + slot * Int64(self.record_bytes)
+            store_mla_rope_and_pad(record, r0, r1, lane, layout=self.kv_layout, strided32=False)
+
 
 class _DraftProducer:
     def __init__(self, g):
@@ -332,7 +396,8 @@ class _DraftProducer:
                  scratch: cute.Pointer, rotary_factor: Float32, rows: Int32, stream: cuda.CUstream):
         self.producer(x, kv_slots, w_qkv_a, q_a_norm, kv_a_norm, w_q_b, w_uk,
                       kv_cache, query, q_resid, scratch, rows, stream)
-        self.rotary(query, kv_cache, kv_slots, positions, inv_freq, rotary_factor, rows, stream)
+        qkv = cute.recast_ptr(scratch, dtype=BFloat16)
+        self.rotary(query, kv_cache, kv_slots, positions, inv_freq, rotary_factor, rows, stream, qkv=qkv)
 
 
 class _DraftOutput:
@@ -380,7 +445,7 @@ class _DraftProducerFp8:
         self.q_b(q_resid, w_q_b, s_q_b, q, rows, Int32(64), Int64(0), stream)
         self.uk(q, w_uk, s_uk, query, rows, stream)
         self.tail(q, query, rows, stream)
-        self.rotary(query, kv_cache, kv_slots, positions, inv_freq, rotary_factor, rows, stream)
+        self.rotary(query, kv_cache, kv_slots, positions, inv_freq, rotary_factor, rows, stream, qkv=qkv)
 
 
 class _DraftOutputFp8:
@@ -434,6 +499,7 @@ class _Attention:
         # Decode and verify keep one query row per tile; a prefill tile shares
         # one gathered KV window across all of its query rows.
         self.smem = dense_mla_layout(g, rows, mode=mode)
+        kv_lay = _kv_cache_layout(g.kv_cache)
         self.forward = DenseMlaForwardKernel(layout=self.smem,
             page_size=self.page_size, num_heads=g.heads, num_splits=self.splits,
             chunks_per_split=self.layout["chunks_per_split"],
@@ -441,7 +507,9 @@ class _Attention:
             qk_dim=576, value_dim=512,
             window_size=g.window_size if isinstance(g, MlaDraftGeometry) else None,
             noncausal_block=isinstance(g, MlaDraftGeometry) and not isinstance(g, CausalMlaDraftGeometry),
-            ds_mla_record=g.kv_cache == "fp8", singleton_requests=singleton_requests)
+            ds_mla_record=(kv_lay.content_fmt == "fp8"),
+            kv_record_layout=(kv_lay if kv_lay.content_fmt in ("i8", "i4") else None),
+            singleton_requests=singleton_requests)
         self.merge = DenseMlaMergeKernel(num_splits=self.splits, value_dim=512) if self.splits > 1 else None
 
     @cute.jit
@@ -508,8 +576,7 @@ def compile_mla_draft_producer_aot(g: MlaDraftGeometry, *, max_rows=64):
         Operand("kv_a_norm", torch.bfloat16, "[512]"),
         Operand("w_q_b", torch.bfloat16, f"[{g.heads * 192},1536]"),
         Operand("w_uk", torch.bfloat16, f"[{g.heads},512,128]"),
-        Operand("kv_cache", torch.uint8 if g.kv_cache == "fp8" else torch.bfloat16,
-                "[pages,64,656]" if g.kv_cache == "fp8" else "[pages,64,576]", "inout"),
+        _kv_cache_operand(g, "inout"),
         Operand("query", torch.bfloat16, f"[rows,{g.heads},576]", "out"),
         Operand("q_resid", torch.bfloat16, "[rows,1536]", "out"),
         Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"))
@@ -551,8 +618,7 @@ def compile_mla_draft_producer_fp8_weights_aot(g: MlaDraftGeometry, *, max_rows=
         Operand("s_q_b", torch.float32, f"[{g.heads * 192},12]"),
         Operand("w_uk", torch.uint8, f"[{g.heads},512,128]"),
         Operand("s_uk", torch.float32, f"[{g.heads},512,2]"),
-        Operand("kv_cache", torch.uint8 if g.kv_cache == "fp8" else torch.bfloat16,
-                "[pages,64,656]" if g.kv_cache == "fp8" else "[pages,64,576]", "inout"),
+        _kv_cache_operand(g, "inout"),
         Operand("query", torch.bfloat16, f"[rows,{g.heads},576]", "out"),
         Operand("q_resid", torch.bfloat16, "[rows,1536]", "out"),
         Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"))
@@ -588,8 +654,7 @@ def compile_mla_draft_attention_aot(g: MlaDraftGeometry, *, max_rows=64, max_con
     layout = attention_layout(g, max_rows, max_context=max_context, mode="verify")
     operands = (
         Operand("query", torch.bfloat16, f"[rows,{g.heads},576]"),
-        Operand("kv_cache", torch.uint8 if g.kv_cache == "fp8" else torch.bfloat16,
-                "[pages,64,656]" if g.kv_cache == "fp8" else "[pages,64,576]"),
+        _kv_cache_operand(g),
         Operand("page_table", torch.int32, "[batch,page_table_width]", align=4),
         Operand("cache_seqlens", torch.int32, "[batch]", align=4),
         Operand("cu_seqlens_q", torch.int32, "[batch+1]", align=4),
@@ -615,8 +680,7 @@ def compile_kimi_mla_producer_aot(g=KimiMlaGeometry(), *, max_rows=64):
         Operand("kv_a_norm", torch.bfloat16, "[512]"),
         Operand("w_q_b", torch.bfloat16, f"[{g.heads * 192},1536]"),
         Operand("w_uk", torch.bfloat16, f"[{g.heads},512,128]"),
-        Operand("kv_cache", torch.uint8 if g.kv_cache == "fp8" else torch.bfloat16,
-                "[pages,64,656]" if g.kv_cache == "fp8" else "[pages,64,576]", "inout"),
+        _kv_cache_operand(g, "inout"),
         Operand("query", torch.bfloat16, f"[rows,{g.heads},576]", "out"),
         Operand("q_resid", torch.bfloat16, "[rows,1536]", "out"),
         Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"))
@@ -646,8 +710,7 @@ def compile_kimi_dense_mla_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=
     smem = dense_mla_layout(g, max_rows, mode=mode)
     operands = (
         Operand("query", torch.bfloat16, f"[rows,{g.heads},576]"),
-        Operand("kv_cache", torch.uint8 if g.kv_cache == "fp8" else torch.bfloat16,
-                "[pages,64,656]" if g.kv_cache == "fp8" else "[pages,64,576]"),
+        _kv_cache_operand(g),
         Operand("page_table", torch.int32, "[batch,page_table_width]", align=4),
         Operand("cache_seqlens", torch.int32, "[batch]", align=4),
         Operand("cu_seqlens_q", torch.int32, "[batch+1]", align=4),
@@ -823,11 +886,14 @@ class _ContextPartial:
         self.smem = make_smem_layout(query_tile=1, fp8=False, heads_per_tile=heads_per_tile)
         chunks = (max_context + self.smem.candidates_per_chunk - 1) // self.smem.candidates_per_chunk
         self.chunks_per_split = (chunks + splits - 1) // splits
+        kv_lay = _kv_cache_layout(g.kv_cache)
         self.forward = DenseMlaForwardKernel(
             layout=self.smem, page_size=self.page_size, num_heads=heads,
             num_splits=splits, chunks_per_split=self.chunks_per_split,
             query_tile=1, fp8=False, qk_dim=576, value_dim=512, window_size=None,
-            ds_mla_record=g.kv_cache == "fp8", dynamic_split_chunks=True, device_splits=device_splits,
+            ds_mla_record=(kv_lay.content_fmt == "fp8"),
+            kv_record_layout=(kv_lay if kv_lay.content_fmt in ("i8", "i4") else None),
+            dynamic_split_chunks=True, device_splits=device_splits,
             explicit_intervals=explicit_intervals, singleton_requests=singleton_requests)
         self.merge = _ContextPartialMerge(heads, splits, device_splits)
 
@@ -930,11 +996,14 @@ class _DraftContextPartial(_ContextPartial):
             candidates_per_chunk=32, kv_stages=2, math_warps_per_query=4)
         chunks = (max_context + self.smem.candidates_per_chunk - 1) // self.smem.candidates_per_chunk
         self.chunks_per_split = (chunks + splits - 1) // splits
+        kv_lay = _kv_cache_layout(g.kv_cache)
         self.forward = DenseMlaForwardKernel(
             layout=self.smem, page_size=g.page_rows, num_heads=heads,
             num_splits=splits, chunks_per_split=self.chunks_per_split,
             query_tile=1, fp8=False, qk_dim=576, value_dim=512, window_size=None,
-            ds_mla_record=g.kv_cache == "fp8", dynamic_split_chunks=True, device_splits=device_splits,
+            ds_mla_record=(kv_lay.content_fmt == "fp8"),
+            kv_record_layout=(kv_lay if kv_lay.content_fmt in ("i8", "i4") else None),
+            dynamic_split_chunks=True, device_splits=device_splits,
             explicit_intervals=explicit_intervals)
         self.merge = _ContextPartialMerge(heads, splits, device_splits)
 
@@ -1006,8 +1075,7 @@ def compile_kimi_mla_partial_aot(g=KimiMlaGeometry(), *, max_rows=64, max_contex
                              device_splits, heads_per_tile)
     operands = (
         Operand("query", torch.bfloat16, "[rows,96,576]"),
-        Operand("kv_cache", torch.uint8 if g.kv_cache == "fp8" else torch.bfloat16,
-                "[pages,64,656]" if g.kv_cache == "fp8" else "[pages,64,576]"),
+        _kv_cache_operand(g),
         Operand("page_table", torch.int32, "[rows,page_table_width]", align=4),
         Operand("cache_seqlens", torch.int32, "[rows]", align=4),
         Operand("cu_seqlens_q", torch.int32, "[rows+1]", align=4),
@@ -1054,8 +1122,7 @@ def compile_mla_draft_partial_aot(g: MlaDraftGeometry, *, max_rows=64, max_conte
                                   explicit_intervals=True)
     operands = (
         Operand("query", torch.bfloat16, "[rows,64,576]"),
-        Operand("kv_cache", torch.uint8 if g.kv_cache == "fp8" else torch.bfloat16,
-                "[pages,64,656]" if g.kv_cache == "fp8" else "[pages,64,576]"),
+        _kv_cache_operand(g),
         Operand("page_table", torch.int32, "[rows,page_table_width]", align=4),
         Operand("visible_intervals", torch.int32, "[rows,2]", align=4),
         Operand("cu_seqlens_q", torch.int32, "[rows+1]", align=4),

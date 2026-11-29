@@ -46,6 +46,18 @@ class ScaleFormat:
     UE8M0_BYTE = 0  # DSV4: power-of-2 exponent bytes in an 8B footer.
     ARBITRARY_FP32 = 1  # GLM: arbitrary FP32 inline scales (reference.py).
     NVFP4_E4M3 = 2  # GLM/DS MLA latent: E2M1 data + E4M3 group-16 scales.
+    KV_BF16 = 3  # Raw BF16 MLA KV cache (1152B GLM_NSA / 1024B GLM_NEXT).
+    INT8_ASYM_G64 = 4  # K1 asymmetric per-64 i8 (672B/608B GLM_NSA, 544B GLM_NEXT).
+    INT4_ASYM_G64 = 5  # K1 asymmetric per-64 i4 (416B/352B GLM_NSA, 288B GLM_NEXT).
+
+
+def is_kv_int_or_bf16(scale_format: int) -> bool:
+    """Return whether ``scale_format`` is a K2 raw-BF16 or K1 asymmetric-int MLA format."""
+    return int(scale_format) in (
+        int(ScaleFormat.KV_BF16),
+        int(ScaleFormat.INT8_ASYM_G64),
+        int(ScaleFormat.INT4_ASYM_G64),
+    )
 
 
 @dataclass(frozen=True)
@@ -99,6 +111,11 @@ class UnifiedMLATraits:
     packed_bf16_decode: bool = False
     # Multi-chunk GLM BF16 producer runs one full raw record tile ahead.
     glm_record_ring: bool = False
+    # K2 MLA integer / raw-BF16 record metadata (defaults keep existing PTX/hashes identical).
+    i8_rope: bool = False
+    latent_scales_offset: int = 0
+    latent_zps_offset: int = 0
+    packed_record_smem: bool = False
 
 
 def make_unified_traits(
@@ -107,6 +124,8 @@ def make_unified_traits(
     scale_format: int,
     fp8_rope: bool | None = None,
     latent_scale_per_token: bool = False,
+    *,
+    i8_rope: bool = False,
 ) -> UnifiedMLATraits:
     """Build the trait bundle for one specialization tuple.
 
@@ -132,6 +151,51 @@ def make_unified_traits(
         raise ValueError(
             "latent_scale_per_token requires ScaleFormat.NVFP4_E4M3; "
             f"got scale_format={scale_format!r}"
+        )
+
+    if model_type in (ModelType.GLM_NSA, ModelType.GLM_NEXT) and is_kv_int_or_bf16(scale_format):
+        from b12x.attention._shared.kv_int_quant import mla_record_layout
+
+        d_rope = 64 if model_type == ModelType.GLM_NSA else 0
+        if d_rope == 0 and i8_rope:
+            raise ValueError("GLM_NEXT has no RoPE cache payload")
+        content_fmt = (
+            "bf16"
+            if scale_format == ScaleFormat.KV_BF16
+            else ("i8" if scale_format == ScaleFormat.INT8_ASYM_G64 else "i4")
+        )
+        rope_fmt = None if d_rope == 0 else ("i8" if i8_rope else "bf16")
+        lay = mla_record_layout(content_fmt, rope_fmt, latent_dim=512, rope_dim=d_rope)
+        return UnifiedMLATraits(
+            model_type=model_type,
+            compute_mode=ComputeMode.BF16,
+            scale_format=scale_format,
+            d_nope=512,
+            d_rope=d_rope,
+            d_v=512,
+            quant_tile=64,
+            num_scales=8,
+            n_v_chunks=8,
+            nt_per_warp_xv=1,
+            kv_gmem_stride=lay.record_bytes,
+            kv_smem_stride=lay.record_bytes,
+            q_nope_stride=520,
+            bi=64,
+            hpb=16,
+            block_threads=288,
+            math_threads=256,
+            bulk_tx_bytes=64 * lay.record_bytes,
+            v_has_rope=False,
+            has_extra_cache=False,
+            fp8_rope=False,
+            rope_gmem_offset=lay.rope_payload_offset,
+            rope_payload_bytes=lay.rope_payload_bytes,
+            rope_scale_offset=lay.rope_meta_offset if lay.rope_meta_bytes > 0 else -1,
+            pv_bf16=True,
+            i8_rope=(lay.rope_fmt == "i8"),
+            latent_scales_offset=lay.latent_scales_offset,
+            latent_zps_offset=lay.latent_zps_offset,
+            packed_record_smem=True,
         )
 
     if model_type == ModelType.DSV41:
@@ -450,6 +514,8 @@ def with_bf16_attention(traits: UnifiedMLATraits) -> UnifiedMLATraits:
     dequantized to BF16 in registers, P is BF16 and both products accumulate
     in FP32.
     """
+    if is_kv_int_or_bf16(traits.scale_format):
+        return replace(traits, compute_mode=ComputeMode.BF16, pv_bf16=True)
     if int(traits.scale_format) not in (int(ScaleFormat.ARBITRARY_FP32), int(ScaleFormat.UE8M0_BYTE)):
         raise ValueError(
             "with_bf16_attention applies to inline-FP32 or UE8M0-scale records; "

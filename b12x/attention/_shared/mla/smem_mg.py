@@ -133,7 +133,6 @@ def make_smem_layout_mg(
     num_scales = traits.num_scales
     n_v_chunks = traits.n_v_chunks
     q_nope_stride = traits.q_nope_stride
-    bufs = _KV_BUF_COUNT
     # MG head-group count: 2 (heads % 32 == 0, the validated path) or 1 (heads ==
     # 16, the small-TP shard). All *_bytes (group buffers) below are mg_n_hg *
     # *_group_bytes, so mg_n_hg==1 allocates exactly one head group's smem (half
@@ -154,7 +153,19 @@ def make_smem_layout_mg(
     # not merely copy padding; FlashInfer retains it for BF16 QK as well.  The
     # XV-RoPE weights alias W_FP8 below, so the padded double buffer still fits
     # the SM120 carveout.
-    kv_smem_stride = traits.kv_smem_stride
+    if traits.packed_record_smem:
+        # BF16 MG prefill reads RoPE directly from global/L2 and has no trailing
+        # per-group metadata, so it only needs to stage the 2 * d_nope payload.
+        # Packed int8/int4 records store latent scales and zero points AFTER the
+        # RoPE payload (K1 payload-first layout), so keep the full record stride.
+        if traits.scale_format == ScaleFormat.KV_BF16:
+            kv_smem_stride = 2 * d_nope
+        else:
+            kv_smem_stride = traits.kv_smem_stride
+        bufs = 2 if (mg_n_hg == 1 and 2 * bi * kv_smem_stride + 21504 <= 101376) else 1
+    else:
+        kv_smem_stride = traits.kv_smem_stride
+        bufs = _KV_BUF_COUNT
 
     off = 0
 

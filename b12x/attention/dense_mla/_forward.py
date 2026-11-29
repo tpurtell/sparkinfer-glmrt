@@ -20,7 +20,9 @@ from ._io import (
     issue_dense_page_gather,
     issue_ds_mla_page_gather,
     issue_ds_mla_page_gather_pipelined,
+    issue_int_mla_page_gather_pipelined,
 )
+from b12x.attention._shared.kv_int_quant import MlaRecordLayout
 from ._layout import (
     SmemLayout,
     get_shared_storage_cls,
@@ -74,6 +76,7 @@ class DenseMlaForwardKernel:
         window_size: int | None,
         noncausal_block: bool = False,
         ds_mla_record: bool = False,
+        kv_record_layout: MlaRecordLayout | None = None,
         block_window: bool = False,
         dynamic_split_chunks: bool = False,
         device_splits: bool = False,
@@ -115,8 +118,21 @@ class DenseMlaForwardKernel:
         ):
             raise ValueError("dense MLA FP8 only supports the 8/64/4 tile")
         self.ds_mla_record = bool(ds_mla_record)
+        self.kv_record_layout = kv_record_layout
+        self.int_mla_record = (
+            kv_record_layout is not None and kv_record_layout.content_fmt in ("i8", "i4")
+        )
+        if self.ds_mla_record and self.int_mla_record:
+            raise ValueError("ds_mla_record and int kv_record_layout are mutually exclusive")
         if self.ds_mla_record and (self.fp8 or qk_dim != 576 or value_dim != 512):
             raise ValueError("DS-MLA records require BF16 queries and 576/512 math")
+        if self.int_mla_record:
+            expected_qk = kv_record_layout.latent_dim + kv_record_layout.rope_dim
+            if self.fp8 or qk_dim != expected_qk or value_dim != kv_record_layout.latent_dim:
+                raise ValueError(
+                    f"int MLA records require BF16 queries matching ({expected_qk}, {kv_record_layout.latent_dim})"
+                )
+        self.compact_mla_record = self.ds_mla_record or self.int_mla_record
         self.qk_dim = int(qk_dim)
         self.value_dim = int(value_dim)
         self.window_size = None if window_size is None else int(window_size)
@@ -131,7 +147,7 @@ class DenseMlaForwardKernel:
         self.math_warps = self.math_warps_per_query * self.query_tile
         self.math_threads = self.math_warps * 32
         self.group_threads = self.math_warps_per_query * 32
-        self.io_warps = 4 if self.ds_mla_record else 1
+        self.io_warps = 4 if self.compact_mla_record else 1
         self.io_threads = self.io_warps * 32
         self.block_threads = self.math_threads + self.io_threads
         self.value_tiles = self.value_dim // (16 * self.math_warps_per_query)
@@ -732,7 +748,7 @@ class DenseMlaForwardKernel:
                 # compact records publish synchronous stores from all producer lanes.
                 cute.arch.mbarrier_init(
                     mbar_base + stage,
-                    Int32(self.io_threads if self.ds_mla_record else 1),
+                    Int32(self.io_threads if self.compact_mla_record else 1),
                 )
                 cute.arch.mbarrier_init(
                     mbar_base + Int32(self.kv_stages + stage),
@@ -750,7 +766,7 @@ class DenseMlaForwardKernel:
             )
             row_table_offset = Int64(0)
             zero_source = Int64(0)
-            if cutlass.const_expr(self.ds_mla_record):
+            if cutlass.const_expr(self.compact_mla_record):
                 row_table_offset = request.to(Int64) * page_table_stride
                 zero_physical = Int32(page_table[row_table_offset])
                 zero_source = get_ptr_as_int64(
@@ -782,6 +798,28 @@ class DenseMlaForwardKernel:
                         record_stride_bytes=self.layout.record_stride_bytes,
                         candidates_per_chunk=self.candidates_per_chunk,
                         io_warps=self.io_warps,
+                    )
+                elif cutlass.const_expr(self.int_mla_record):
+                    issue_int_mla_page_gather_pipelined(
+                        cache_bytes,
+                        page_table,
+                        kv_smem_addr + buffer * kv_buffer_bytes,
+                        mbar_base + Int32(self.kv_stages) + producer_index,
+                        producer_phase,
+                        mbar_base + buffer,
+                        row_table_offset,
+                        zero_source,
+                        token_begin,
+                        cache_length,
+                        io_warp,
+                        io_lane,
+                        page_stride_bytes,
+                        cache_record_stride_bytes,
+                        page_size=self.page_size,
+                        record_stride_bytes=self.layout.record_stride_bytes,
+                        candidates_per_chunk=self.candidates_per_chunk,
+                        io_warps=self.io_warps,
+                        kv_layout=self.kv_record_layout,
                     )
                 else:
                     cute.arch.mbarrier_wait(

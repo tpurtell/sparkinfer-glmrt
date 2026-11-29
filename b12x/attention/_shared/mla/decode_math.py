@@ -99,6 +99,17 @@ from b12x._lib.intrinsics import (
     st_global_v4_u32,
     store_bf16x2,
 )
+from b12x.attention._shared.kv_int_quant import (
+    cvt_f16_bits_to_f32,
+    ld_shared_u8_zext,
+    ld_shared_u16_zext,
+    ld_shared_v2_f32,
+    u4x2_asym_sub_zp_to_bf16x2,
+    u4x2_asym_to_bf16x2,
+    u8x2_asym_sub_zp_to_bf16x2,
+    u8x2_asym_to_bf16x2,
+    u8x2_rope_to_bf16x2,
+)
 
 
 @dsl_user_op
@@ -1325,6 +1336,8 @@ def s2_qk_rope_bf16(
     q_rope_stride: cutlass.Constexpr,
     valid_hpb: cutlass.Constexpr = 16,
     fp8_rope: cutlass.Constexpr = False,
+    i8_rope: cutlass.Constexpr = False,
+    rope_meta_offset_bytes: cutlass.Constexpr = 64,
     kv_rope_stride_bytes: cutlass.Constexpr = 0,  # K-rope row stride; 0 -> D_ROPE * 2
 ):
     """S2: accumulate Q_rope . K_rope into qk[0..3] via D_ROPE/16=4 bf16 MMAs.
@@ -1341,6 +1354,13 @@ def s2_qk_rope_bf16(
     entry = warp_first_cand + gid
     hi = cutlass.const_expr(valid_hpb > 8)
 
+    if cutlass.const_expr(i8_rope):
+        row_stride_i8 = kv_rope_stride_bytes if kv_rope_stride_bytes else 72
+        i8_row_addr = kv_rope_base_addr + entry * Int32(row_stride_i8)
+        rope_scale, rope_offset = ld_shared_v2_f32(
+            i8_row_addr + Int32(rope_meta_offset_bytes)
+        )
+
     for ks in cutlass.range_constexpr(d_rope // 16):
         ko = Int32(ks) * Int32(16)
         # A: Q-rope (bf16) at q_rope + ks*16 (elems).
@@ -1349,7 +1369,12 @@ def s2_qk_rope_bf16(
         # B: flag-off retains the exact BF16 scalar loads.  Flag-on interprets
         # the staged 80-byte tail as fp32 scale at +0, pad through +15, then
         # 64 E4M3 values at +16 and reconstructs each pair to BF16 registers.
-        if cutlass.const_expr(fp8_rope):
+        if cutlass.const_expr(i8_rope):
+            p0 = ld_shared_u16_zext(i8_row_addr + ko + tid * Int32(2))
+            p1 = ld_shared_u16_zext(i8_row_addr + ko + tid * Int32(2) + Int32(8))
+            b0 = u8x2_rope_to_bf16x2(p0, rope_scale, rope_offset)
+            b1 = u8x2_rope_to_bf16x2(p1, rope_scale, rope_offset)
+        elif cutlass.const_expr(fp8_rope):
             b0 = _fp8_rope_pair_bfloat2(
                 kv_rope_base_addr,
                 entry,
@@ -2637,11 +2662,15 @@ def s6_xv_nope_nvfp4_bf16(
     kv_sc_base_addr: Int32 = Int32(0),
     inline_fp32_scale_offset: cutlass.Constexpr = 0,
     ue8m0_scales: cutlass.Constexpr = False,
+    kv_scale_format: cutlass.Constexpr = 0,
+    latent_scales_offset: cutlass.Constexpr = 0,
+    latent_zps_offset: cutlass.Constexpr = 0,
 ):
-    """S6 (NVFP4): BF16 P.V over in-register dequantized E2M1 V.
+    """S6 (NVFP4 / KV_BF16 / INT8 / INT4): BF16 P.V over in-register dequantized V.
 
     ``inline_fp32_scale_offset`` (nonzero) instead reads an inline-FP32-scale
     FP8 row: E4M3 V times the FP32 scale of its V chunk at that row offset.
+    ``kv_scale_format`` in (3, 4, 5) reads raw BF16, INT8_ASYM_G64, or INT4_ASYM_G64.
 
     V is the same 512-dim MLA latent as K-NoPE. Adjacent output-column lanes
     exchange decoded pairs, so each pair is dequantized once rather than once
@@ -2669,7 +2698,50 @@ def s6_xv_nope_nvfp4_bf16(
                 a_byte = (a_row * Int32(p_stride) + (k_base + a_col)) * Int32(2)
                 a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(sm_p_full_addr + a_byte)
                 ent0 = k_base + tid * Int32(2)
-                if cutlass.const_expr(inline_fp32_scale_offset):
+                if cutlass.const_expr(kv_scale_format == 3):
+                    pair0 = ld_shared_u32(
+                        kv_fp4_base_addr
+                        + (ent0 + entry_parity) * Int32(kv_smem_stride)
+                        + (col & ~Int32(1)) * Int32(2)
+                    )
+                    pair8 = ld_shared_u32(
+                        kv_fp4_base_addr
+                        + (ent0 + Int32(8) + entry_parity) * Int32(kv_smem_stride)
+                        + (col & ~Int32(1)) * Int32(2)
+                    )
+                elif cutlass.const_expr(kv_scale_format == 4):
+                    r0 = kv_fp4_base_addr + (ent0 + entry_parity) * Int32(kv_smem_stride)
+                    r8 = kv_fp4_base_addr + (ent0 + Int32(8) + entry_parity) * Int32(kv_smem_stride)
+                    s0 = cvt_f16_bits_to_f32(
+                        ld_shared_u16_zext(r0 + Int32(latent_scales_offset + vc * 2))
+                    )
+                    z0 = ld_shared_u8_zext(r0 + Int32(latent_zps_offset + vc))
+                    s8 = cvt_f16_bits_to_f32(
+                        ld_shared_u16_zext(r8 + Int32(latent_scales_offset + vc * 2))
+                    )
+                    z8 = ld_shared_u8_zext(r8 + Int32(latent_zps_offset + vc))
+                    raw0 = ld_shared_u16_zext(r0 + (col & ~Int32(1)))
+                    raw8 = ld_shared_u16_zext(r8 + (col & ~Int32(1)))
+                    pair0 = u8x2_asym_to_bf16x2(raw0, s0, z0)
+                    pair8 = u8x2_asym_to_bf16x2(raw8, s8, z8)
+                elif cutlass.const_expr(kv_scale_format == 5):
+                    r0 = kv_fp4_base_addr + (ent0 + entry_parity) * Int32(kv_smem_stride)
+                    r8 = kv_fp4_base_addr + (ent0 + Int32(8) + entry_parity) * Int32(kv_smem_stride)
+                    s0 = cvt_f16_bits_to_f32(
+                        ld_shared_u16_zext(r0 + Int32(latent_scales_offset + vc * 2))
+                    )
+                    zb0 = ld_shared_u8_zext(r0 + Int32(latent_zps_offset + (vc >> 1)))
+                    z0 = (zb0 >> Uint32(4)) if cutlass.const_expr((vc & 1) == 1) else (zb0 & Uint32(0xF))
+                    s8 = cvt_f16_bits_to_f32(
+                        ld_shared_u16_zext(r8 + Int32(latent_scales_offset + vc * 2))
+                    )
+                    zb8 = ld_shared_u8_zext(r8 + Int32(latent_zps_offset + (vc >> 1)))
+                    z8 = (zb8 >> Uint32(4)) if cutlass.const_expr((vc & 1) == 1) else (zb8 & Uint32(0xF))
+                    raw0 = ld_shared_u8_zext(r0 + (col >> Int32(1)))
+                    raw8 = ld_shared_u8_zext(r8 + (col >> Int32(1)))
+                    pair0 = u4x2_asym_to_bf16x2(raw0, s0, z0)
+                    pair8 = u4x2_asym_to_bf16x2(raw8, s8, z8)
+                elif cutlass.const_expr(inline_fp32_scale_offset):
                     pair0 = _e4m3_fp32_pair_bfloat2(
                         kv_fp4_base_addr, ent0 + entry_parity, col & ~Int32(1),
                         Int32(vc), kv_smem_stride=kv_smem_stride,
@@ -3832,4 +3904,122 @@ def s1_qk_nope_bf16_mg2(
                     qk1[0], qk1[1], qk1[2], qk1[3] = mma_m16n8k16_f32_bf16(
                         qk1[0], qk1[1], qk1[2], qk1[3], a10, a11, a12, a13, b0, b1
                     )
+    return qk0, qk1
+
+
+@cute.jit
+def s1_qk_nope_kv_int_or_bf16_mg2(
+    qk0,
+    qk1,
+    q_nope_bf16_g0_addr: Int32,
+    q_nope_bf16_g1_addr: Int32,
+    kv_base_addr: Int32,
+    warp_first_cand: Int32,
+    lane: Int32,
+    *,
+    num_scales: cutlass.Constexpr,
+    quant_tile: cutlass.Constexpr,
+    q_nope_bf16_stride: cutlass.Constexpr,
+    kv_smem_stride: cutlass.Constexpr,
+    scale_format: cutlass.Constexpr,
+    latent_scales_offset: cutlass.Constexpr = 0,
+    latent_zps_offset: cutlass.Constexpr = 0,
+    n_hg: cutlass.Constexpr = 1,
+):
+    """S1 (KV_BF16 / INT8_ASYM_G64 / INT4_ASYM_G64): BF16 QK-NoPE MMA.
+
+    - ``scale_format == 3`` (KV_BF16): direct BF16 K loads from SMEM.
+    - ``scale_format == 4`` (INT8_ASYM_G64): exact ``(q - zp)`` in BF16, post-MMA
+      FP16 group-64 scale in FP32.
+    - ``scale_format == 5`` (INT4_ASYM_G64): exact ``(q - zp)`` in BF16 from packed
+      nibbles, post-MMA FP16 group-64 scale in FP32.
+    """
+    gid = lane >> Int32(2)
+    tid = lane & Int32(3)
+    a_row = (lane & Int32(7)) + ((lane >> Int32(3)) & Int32(1)) * Int32(8)
+    a_col = (lane >> Int32(4)) * Int32(8)
+    kv_gid_row = warp_first_cand + gid
+    kv_row_addr = kv_base_addr + kv_gid_row * Int32(kv_smem_stride)
+
+    if cutlass.const_expr(scale_format == 3):
+        for blk in cutlass.range_constexpr(num_scales):
+            for ks in cutlass.range_constexpr(quant_tile // 16):
+                ko = Int32(blk) * Int32(quant_tile) + Int32(ks) * Int32(16)
+                b0 = ld_shared_u32(kv_row_addr + (ko + tid * Int32(2)) * Int32(2))
+                b1 = ld_shared_u32(
+                    kv_row_addr + (ko + tid * Int32(2) + Int32(8)) * Int32(2)
+                )
+                a_byte = a_row * Int32(q_nope_bf16_stride * 2) + (ko + a_col) * Int32(2)
+                a00, a01, a02, a03 = ldmatrix_m8n8x4_b16(
+                    _smem_byte(q_nope_bf16_g0_addr, a_byte)
+                )
+                qk0[0], qk0[1], qk0[2], qk0[3] = mma_m16n8k16_f32_bf16(
+                    qk0[0], qk0[1], qk0[2], qk0[3], a00, a01, a02, a03, b0, b1
+                )
+                if cutlass.const_expr(n_hg == 2):
+                    a10, a11, a12, a13 = ldmatrix_m8n8x4_b16(
+                        _smem_byte(q_nope_bf16_g1_addr, a_byte)
+                    )
+                    qk1[0], qk1[1], qk1[2], qk1[3] = mma_m16n8k16_f32_bf16(
+                        qk1[0], qk1[1], qk1[2], qk1[3], a10, a11, a12, a13, b0, b1
+                    )
+        return qk0, qk1
+
+    c0 = warp_first_cand + tid * Int32(2)
+    for blk in cutlass.range_constexpr(num_scales):
+        t0 = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
+        t1 = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
+        if cutlass.const_expr(scale_format == 4):
+            zp = ld_shared_u8_zext(kv_row_addr + Int32(latent_zps_offset + blk))
+        else:
+            zp_byte = ld_shared_u8_zext(
+                kv_row_addr + Int32(latent_zps_offset + (blk >> 1))
+            )
+            zp = (
+                (zp_byte >> Uint32(4))
+                if cutlass.const_expr((blk & 1) == 1)
+                else (zp_byte & Uint32(0xF))
+            )
+        for ks in cutlass.range_constexpr(quant_tile // 16):
+            ko = Int32(blk) * Int32(quant_tile) + Int32(ks) * Int32(16)
+            if cutlass.const_expr(scale_format == 4):
+                p0 = ld_shared_u16_zext(kv_row_addr + ko + tid * Int32(2))
+                p1 = ld_shared_u16_zext(kv_row_addr + ko + tid * Int32(2) + Int32(8))
+                b0 = u8x2_asym_sub_zp_to_bf16x2(p0, zp)
+                b1 = u8x2_asym_sub_zp_to_bf16x2(p1, zp)
+            else:
+                p0 = ld_shared_u8_zext(kv_row_addr + Int32(blk * 32 + ks * 8) + tid)
+                p1 = ld_shared_u8_zext(kv_row_addr + Int32(blk * 32 + ks * 8 + 4) + tid)
+                b0 = u4x2_asym_sub_zp_to_bf16x2(p0, zp)
+                b1 = u4x2_asym_sub_zp_to_bf16x2(p1, zp)
+            a_byte = a_row * Int32(q_nope_bf16_stride * 2) + (ko + a_col) * Int32(2)
+            a00, a01, a02, a03 = ldmatrix_m8n8x4_b16(
+                _smem_byte(q_nope_bf16_g0_addr, a_byte)
+            )
+            t0[0], t0[1], t0[2], t0[3] = mma_m16n8k16_f32_bf16(
+                t0[0], t0[1], t0[2], t0[3], a00, a01, a02, a03, b0, b1
+            )
+            if cutlass.const_expr(n_hg == 2):
+                a10, a11, a12, a13 = ldmatrix_m8n8x4_b16(
+                    _smem_byte(q_nope_bf16_g1_addr, a_byte)
+                )
+                t1[0], t1[1], t1[2], t1[3] = mma_m16n8k16_f32_bf16(
+                    t1[0], t1[1], t1[2], t1[3], a10, a11, a12, a13, b0, b1
+                )
+        scale_at = kv_base_addr + Int32(latent_scales_offset + blk * 2)
+        ks0 = cvt_f16_bits_to_f32(
+            ld_shared_u16_zext(scale_at + c0 * Int32(kv_smem_stride))
+        )
+        ks1 = cvt_f16_bits_to_f32(
+            ld_shared_u16_zext(scale_at + (c0 + Int32(1)) * Int32(kv_smem_stride))
+        )
+        qk0[0] = qk0[0] + t0[0] * ks0
+        qk0[1] = qk0[1] + t0[1] * ks1
+        qk0[2] = qk0[2] + t0[2] * ks0
+        qk0[3] = qk0[3] + t0[3] * ks1
+        if cutlass.const_expr(n_hg == 2):
+            qk1[0] = qk1[0] + t1[0] * ks0
+            qk1[1] = qk1[1] + t1[1] * ks1
+            qk1[2] = qk1[2] + t1[2] * ks0
+            qk1[3] = qk1[3] + t1[3] * ks1
     return qk0, qk1

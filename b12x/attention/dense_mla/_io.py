@@ -13,12 +13,23 @@ from b12x._lib.intrinsics import (
     cvt_e4m3x4_to_f32x4,
     get_ptr_as_int64,
     ld_global_nc_f32,
+    ld_global_nc_u8,
     ld_global_nc_u32,
+    ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
     pack_f32x2_to_bfloat2,
     shared_ptr_to_u32,
     st_shared_u32,
     st_shared_v4_u32,
+)
+from b12x.attention._shared.kv_int_quant import (
+    MlaRecordLayout,
+    cvt_f16_bits_to_f32,
+    ld_global_nc_u16,
+    ld_global_nc_v2_f32,
+    u4x16_asym_to_bf16x2x8,
+    u8x2_rope_to_bf16x2,
+    u8x8_asym_to_bf16x2x4,
 )
 
 
@@ -375,8 +386,169 @@ def issue_ds_mla_page_gather_pipelined(
     cute.arch.mbarrier_arrive(full_mbar_ptr)
 
 
+@cute.jit
+def issue_int_mla_page_gather_pipelined(
+    cache_bytes: cute.Tensor,
+    page_table: cute.Tensor,
+    kv_dst_addr: Int32,
+    empty_mbar_ptr,
+    producer_phase: Int32,
+    full_mbar_ptr,
+    row_table_offset: Int64,
+    zero_source: Int64,
+    token_begin: Int32,
+    token_end: Int32,
+    io_warp: Int32,
+    io_lane: Int32,
+    page_stride_bytes: Int64,
+    record_stride_bytes_global: Int64,
+    *,
+    page_size: cutlass.Constexpr,
+    record_stride_bytes: cutlass.Constexpr,
+    candidates_per_chunk: cutlass.Constexpr,
+    io_warps: cutlass.Constexpr,
+    kv_layout: MlaRecordLayout,
+):
+    """Multi-warp vectorized i8/i4 MLA gather with K1 prmt-widen into BF16 SMEM."""
+    records_per_warp: cutlass.Constexpr = candidates_per_chunk // io_warps
+    batches_per_warp: cutlass.Constexpr = records_per_warp // 4
+
+    warp_entry_base = io_warp * Int32(records_per_warp)
+    warp_token_begin = token_begin + warp_entry_base
+    warp_dst_base = kv_dst_addr + warp_entry_base * Int32(record_stride_bytes)
+
+    grp = io_lane >> Int32(2)  # 0..7 (32 lanes x 16 dims = 512 dims)
+    if cutlass.const_expr(kv_layout.content_fmt == "i8"):
+        lat_lane_off = Int64(kv_layout.latent_payload_offset) + (io_lane * Int32(16)).to(Int64)
+        zp_lane_off = Int64(kv_layout.latent_zps_offset) + grp.to(Int64)
+    else:
+        lat_lane_off = Int64(kv_layout.latent_payload_offset) + (io_lane * Int32(8)).to(Int64)
+        zp_lane_off = Int64(kv_layout.latent_zps_offset) + (grp >> Int32(1)).to(Int64)
+    zp_nibble_shift = Uint32((grp & Int32(1)) * Int32(4))
+    scale_lane_off = Int64(kv_layout.latent_scales_offset) + (grp * Int32(2)).to(Int64)
+    if cutlass.const_expr(kv_layout.rope_fmt == "bf16"):
+        rope_lane_off = Int64(kv_layout.rope_payload_offset) + (io_lane * Int32(4)).to(Int64)
+    elif cutlass.const_expr(kv_layout.rope_fmt == "i8"):
+        rope_lane_off = Int64(kv_layout.rope_payload_offset) + (io_lane * Int32(2)).to(Int64)
+    else:
+        rope_lane_off = Int64(0)
+
+    smem_v4_lane_off = io_lane * Int32(32)
+    smem_rope_lane_off = Int32(1024) + io_lane * Int32(4)
+
+    prefetch_o = cute.make_rmem_tensor((records_per_warp * 8,), Uint32)
+    prefetch_r = cute.make_rmem_tensor((records_per_warp,), Uint32)
+
+    warp_source_base = Int64(0)
+    if cutlass.const_expr(
+        page_size >= records_per_warp
+        and page_size % records_per_warp == 0
+        and candidates_per_chunk % records_per_warp == 0
+    ):
+        safe_warp_token = _select_int32_lt(
+            warp_token_begin, token_end, warp_token_begin, Int32(0)
+        )
+        warp_page = safe_warp_token // Int32(page_size)
+        warp_in_page = safe_warp_token - warp_page * Int32(page_size)
+        warp_physical = Int32(page_table[row_table_offset + warp_page.to(Int64)])
+        warp_source_base = get_ptr_as_int64(
+            cache_bytes,
+            warp_physical.to(Int64) * page_stride_bytes
+            + warp_in_page.to(Int64) * record_stride_bytes_global,
+        )
+
+    for b in cutlass.range_constexpr(batches_per_warp):
+        for sub in cutlass.range_constexpr(4):
+            r: cutlass.Constexpr = b * 4 + sub
+            rec_src = Int64(0)
+            if cutlass.const_expr(
+                page_size >= records_per_warp
+                and page_size % records_per_warp == 0
+                and candidates_per_chunk % records_per_warp == 0
+            ):
+                rec_src = _select_int64_lt(
+                    warp_token_begin + Int32(r),
+                    token_end,
+                    warp_source_base + Int64(r) * record_stride_bytes_global,
+                    zero_source,
+                )
+            else:
+                tok = _select_int32_lt(
+                    warp_token_begin + Int32(r),
+                    token_end,
+                    warp_token_begin + Int32(r),
+                    Int32(0),
+                )
+                rec_page = tok // Int32(page_size)
+                rec_in_page = tok - rec_page * Int32(page_size)
+                rec_phys = Int32(page_table[row_table_offset + rec_page.to(Int64)])
+                rec_src = get_ptr_as_int64(
+                    cache_bytes,
+                    rec_phys.to(Int64) * page_stride_bytes
+                    + rec_in_page.to(Int64) * record_stride_bytes_global,
+                )
+            scale = cvt_f16_bits_to_f32(ld_global_nc_u16(rec_src + scale_lane_off))
+            if cutlass.const_expr(kv_layout.content_fmt == "i8"):
+                w0, w1, w2, w3 = ld_global_nc_v4_u32(rec_src + lat_lane_off)
+                zp = ld_global_nc_u8(rec_src + zp_lane_off)
+                o0, o1, o2, o3 = u8x8_asym_to_bf16x2x4(w0, w1, scale, zp)
+                o4, o5, o6, o7 = u8x8_asym_to_bf16x2x4(w2, w3, scale, zp)
+            else:
+                w0, w1 = ld_global_nc_v2_u32(rec_src + lat_lane_off)
+                zp_byte = ld_global_nc_u8(rec_src + zp_lane_off)
+                zp = (zp_byte >> zp_nibble_shift) & Uint32(0xF)
+                o0, o1, o2, o3, o4, o5, o6, o7 = u4x16_asym_to_bf16x2x8(w0, w1, scale, zp)
+
+            r_val = Uint32(0)
+            if cutlass.const_expr(kv_layout.rope_fmt == "bf16"):
+                r_val = ld_global_nc_u32(rec_src + rope_lane_off)
+            elif cutlass.const_expr(kv_layout.rope_fmt == "i8"):
+                r_scale, r_offset = ld_global_nc_v2_f32(
+                    rec_src + Int64(kv_layout.rope_meta_offset)
+                )
+                r_pair = ld_global_nc_u16(rec_src + rope_lane_off)
+                r_val = u8x2_rope_to_bf16x2(r_pair, r_scale, r_offset)
+
+            o0, o1, o2, o3, o4, o5, o6, o7, r_val = _anchor_prefetch_record(
+                o0, o1, o2, o3, o4, o5, o6, o7, r_val
+            )
+            prefetch_o[r * 8 + 0] = o0
+            prefetch_o[r * 8 + 1] = o1
+            prefetch_o[r * 8 + 2] = o2
+            prefetch_o[r * 8 + 3] = o3
+            prefetch_o[r * 8 + 4] = o4
+            prefetch_o[r * 8 + 5] = o5
+            prefetch_o[r * 8 + 6] = o6
+            prefetch_o[r * 8 + 7] = o7
+            prefetch_r[r] = r_val
+
+    cute.arch.mbarrier_wait(empty_mbar_ptr, phase=producer_phase)
+
+    for r in cutlass.range_constexpr(records_per_warp):
+        dst = warp_dst_base + Int32(r * record_stride_bytes)
+        st_shared_v4_u32(
+            dst + smem_v4_lane_off,
+            prefetch_o[r * 8 + 0],
+            prefetch_o[r * 8 + 1],
+            prefetch_o[r * 8 + 2],
+            prefetch_o[r * 8 + 3],
+        )
+        st_shared_v4_u32(
+            dst + smem_v4_lane_off + Int32(16),
+            prefetch_o[r * 8 + 4],
+            prefetch_o[r * 8 + 5],
+            prefetch_o[r * 8 + 6],
+            prefetch_o[r * 8 + 7],
+        )
+        if cutlass.const_expr(kv_layout.rope_fmt is not None):
+            st_shared_u32(dst + smem_rope_lane_off, prefetch_r[r])
+
+    cute.arch.mbarrier_arrive(full_mbar_ptr)
+
+
 __all__ = [
     "issue_dense_page_gather",
     "issue_ds_mla_page_gather",
     "issue_ds_mla_page_gather_pipelined",
+    "issue_int_mla_page_gather_pipelined",
 ]

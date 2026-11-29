@@ -44,6 +44,13 @@ from b12x._lib.intrinsics import (
     st_shared_v4_u32,
 )
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo, _ld_cached
+from b12x.attention._shared.kv_int_quant import (
+    finish_mla_int_i4_zps,
+    mla_kv_cache_tag,
+    parse_mla_kv_cache,
+    store_mla_int_latent_group64,
+    store_mla_rope_and_pad,
+)
 
 from ._fp8_weights import _e4m3x8_scaled_bf16, _ld_f32
 
@@ -236,11 +243,13 @@ class GlmRankNormPackKV:
 
     threads = 256
 
-    def __init__(self, *, q_rank: int, eps: float, page_rows: int = 64, record_bytes: int = 656,
-                 rope: int = 2 * ROPE_PAIRS):
+    def __init__(self, *, q_rank: int, eps: float, page_rows: int = 64, record_bytes: int | None = None,
+                 rope: int = 2 * ROPE_PAIRS, kv_cache: str = "fp8"):
         self.rope = int(rope)
         if self.rope not in (0, 2 * ROPE_PAIRS):
             raise ValueError("the latent record carries 64 RoPE dims or none (GLM 5.3 Flash)")
+        self.kv_layout = parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=self.rope)
+        self.kv_cache = mla_kv_cache_tag(self.kv_layout)
         # q_rank 0: MLA without q-LoRA (Mistral Large 4); no q_resid is written.
         self.q_rank = int(q_rank)
         if self.q_rank % self.threads:
@@ -249,7 +258,12 @@ class GlmRankNormPackKV:
         self.eps = float(eps)
         self.warps = self.threads // 32
         self.page_rows = int(page_rows)
-        self.record_bytes = int(record_bytes)
+        self.record_bytes = self.kv_layout.record_bytes if record_bytes is None else int(record_bytes)
+        if self.record_bytes != self.kv_layout.record_bytes:
+            raise ValueError(
+                f"record_bytes={self.record_bytes} mismatches kv_cache={self.kv_cache!r} "
+                f"(expected {self.kv_layout.record_bytes})"
+            )
 
     @cute.jit
     def __call__(self, qkv: cute.Pointer, q_norm: cute.Pointer, kv_norm: cute.Pointer,
@@ -311,37 +325,90 @@ class GlmRankNormPackKV:
             row = slot - page * Int64(self.page_rows)
             record = Int64(cache.toint()) + page * Int64(self.page_rows * self.record_bytes) \
                 + row * Int64(self.record_bytes)
-            if tidx < Int32(128):
-                normalized = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), Float32)
-                local = Float32(0.0)
-                for e in cutlass.range_constexpr(4):
-                    dk = Int32(4) * tidx + Int32(e)
-                    normalized[e] = _bf16(Float32(kv_norm[dk]) * _bf16(kv[e] * k_inv))
-                    local = fmax_f32(local, fabs_f32(normalized[e]))
-                scale = _fp8_scale(_warp_max(local))
-                packed = cvt_f32x4_to_e4m3x4(
-                    div_rn_f32(normalized[0], scale), div_rn_f32(normalized[1], scale),
-                    div_rn_f32(normalized[2], scale), div_rn_f32(normalized[3], scale))
-                words = cute.make_ptr(Uint32, record + Int64(4) * Int64(tidx),
-                                      cute.AddressSpace.gmem, assumed_align=4)
-                words[0] = packed
-                if lane == Int32(0):
-                    scale_ptr = cute.make_ptr(Float32, record + Int64(512) + Int64(4) * Int64(tidx // Int32(32)),
-                                              cute.AddressSpace.gmem, assumed_align=4)
-                    scale_ptr[0] = scale
-            elif cutlass.const_expr(self.rope > 0) and tidx < Int32(128 + ROPE_PAIRS):
-                pair = tidx - Int32(128)
-                position = Int64(positions[token])
-                cs = cute.make_ptr(Float32, Int64(cos_sin.toint()) + position * Int64(64 * 4),
-                                   cute.AddressSpace.gmem, assumed_align=4)
-                cos_v = Float32(cs[pair])
-                sin_v = Float32(cs[Int32(ROPE_PAIRS) + pair])
-                base = Int64(self.q_rank + 512) + Int64(2) * Int64(pair)
-                even = Float32(qkv[token, base])
-                odd = Float32(qkv[token, base + Int64(1)])
-                rope = cute.make_ptr(BFloat16, record + Int64(528), cute.AddressSpace.gmem, assumed_align=2)
-                rope[pair] = (even * cos_v - odd * sin_v).to(BFloat16)
-                rope[Int32(ROPE_PAIRS) + pair] = (odd * cos_v + even * sin_v).to(BFloat16)
+            if cutlass.const_expr(self.kv_layout.content_fmt == "fp8"):
+                if tidx < Int32(128):
+                    normalized = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), Float32)
+                    local = Float32(0.0)
+                    for e in cutlass.range_constexpr(4):
+                        dk = Int32(4) * tidx + Int32(e)
+                        normalized[e] = _bf16(Float32(kv_norm[dk]) * _bf16(kv[e] * k_inv))
+                        local = fmax_f32(local, fabs_f32(normalized[e]))
+                    scale = _fp8_scale(_warp_max(local))
+                    packed = cvt_f32x4_to_e4m3x4(
+                        div_rn_f32(normalized[0], scale), div_rn_f32(normalized[1], scale),
+                        div_rn_f32(normalized[2], scale), div_rn_f32(normalized[3], scale))
+                    words = cute.make_ptr(Uint32, record + Int64(4) * Int64(tidx),
+                                          cute.AddressSpace.gmem, assumed_align=4)
+                    words[0] = packed
+                    if lane == Int32(0):
+                        scale_ptr = cute.make_ptr(Float32, record + Int64(512) + Int64(4) * Int64(tidx // Int32(32)),
+                                                  cute.AddressSpace.gmem, assumed_align=4)
+                        scale_ptr[0] = scale
+                elif cutlass.const_expr(self.rope > 0) and tidx < Int32(128 + ROPE_PAIRS):
+                    pair = tidx - Int32(128)
+                    position = Int64(positions[token])
+                    cs = cute.make_ptr(Float32, Int64(cos_sin.toint()) + position * Int64(64 * 4),
+                                       cute.AddressSpace.gmem, assumed_align=4)
+                    cos_v = Float32(cs[pair])
+                    sin_v = Float32(cs[Int32(ROPE_PAIRS) + pair])
+                    base = Int64(self.q_rank + 512) + Int64(2) * Int64(pair)
+                    even = Float32(qkv[token, base])
+                    odd = Float32(qkv[token, base + Int64(1)])
+                    rope = cute.make_ptr(BFloat16, record + Int64(528), cute.AddressSpace.gmem, assumed_align=2)
+                    rope[pair] = (even * cos_v - odd * sin_v).to(BFloat16)
+                    rope[Int32(ROPE_PAIRS) + pair] = (odd * cos_v + even * sin_v).to(BFloat16)
+            elif cutlass.const_expr(self.kv_layout.content_fmt == "bf16"):
+                if tidx < Int32(128):
+                    out_bf16 = cute.make_ptr(BFloat16, record, cute.AddressSpace.gmem, assumed_align=2)
+                    for e in cutlass.range_constexpr(4):
+                        dk = Int32(4) * tidx + Int32(e)
+                        out_bf16[dk] = _bf16(Float32(kv_norm[dk]) * _bf16(kv[e] * k_inv)).to(BFloat16)
+                elif cutlass.const_expr(self.rope > 0) and tidx < Int32(128 + ROPE_PAIRS):
+                    pair = tidx - Int32(128)
+                    position = Int64(positions[token])
+                    cs = cute.make_ptr(Float32, Int64(cos_sin.toint()) + position * Int64(64 * 4),
+                                       cute.AddressSpace.gmem, assumed_align=4)
+                    cos_v = Float32(cs[pair])
+                    sin_v = Float32(cs[Int32(ROPE_PAIRS) + pair])
+                    base = Int64(self.q_rank + 512) + Int64(2) * Int64(pair)
+                    even = Float32(qkv[token, base])
+                    odd = Float32(qkv[token, base + Int64(1)])
+                    rope = cute.make_ptr(BFloat16, record + Int64(1024), cute.AddressSpace.gmem, assumed_align=2)
+                    rope[pair] = (even * cos_v - odd * sin_v).to(BFloat16)
+                    rope[Int32(ROPE_PAIRS) + pair] = (odd * cos_v + even * sin_v).to(BFloat16)
+            else:
+                # 8 warps x 32 lanes = 256 pairs = 512 latent dims (one 64-dim group per warp).
+                warp_id = tidx // Int32(32)
+                d0 = warp_id * Int32(64) + lane * Int32(2)
+                d1 = d0 + Int32(1)
+                v0 = _bf16(Float32(kv_norm[d0]) * _bf16(Float32(qkv[token, Int64(self.q_rank) + Int64(d0)]) * k_inv))
+                v1 = _bf16(Float32(kv_norm[d1]) * _bf16(Float32(qkv[token, Int64(self.q_rank) + Int64(d1)]) * k_inv))
+                zp_smem = shared_ptr_to_u32(storage.sums.data_ptr())
+                if cutlass.const_expr(self.kv_layout.content_fmt == "i4"):
+                    cute.arch.sync_threads()
+                store_mla_int_latent_group64(
+                    record, v0, v1, warp_id, lane, zp_smem, layout=self.kv_layout
+                )
+                if cutlass.const_expr(self.kv_layout.content_fmt == "i4"):
+                    cute.arch.sync_threads()
+                    finish_mla_int_i4_zps(record, tidx, zp_smem, layout=self.kv_layout)
+                if warp_id == Int32(0):
+                    r0 = Float32(0.0)
+                    r1 = Float32(0.0)
+                    if cutlass.const_expr(self.rope > 0):
+                        position = Int64(positions[token])
+                        cs = cute.make_ptr(Float32, Int64(cos_sin.toint()) + position * Int64(64 * 4),
+                                           cute.AddressSpace.gmem, assumed_align=4)
+                        cos_v = Float32(cs[lane])
+                        sin_v = Float32(cs[Int32(ROPE_PAIRS) + lane])
+                        base = Int64(self.q_rank + 512) + Int64(2) * Int64(lane)
+                        even = Float32(qkv[token, base])
+                        odd = Float32(qkv[token, base + Int64(1)])
+                        r0 = _bf16(even * cos_v - odd * sin_v)
+                        r1 = _bf16(odd * cos_v + even * sin_v)
+                    store_mla_rope_and_pad(
+                        record, r0, r1, lane, layout=self.kv_layout, strided32=True
+                    )
 
 
 class GlmQueryRope:

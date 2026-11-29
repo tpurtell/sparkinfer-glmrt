@@ -291,12 +291,15 @@ def compile_index_post_aot(g: Ml4Geometry = ML4, *, rope: bool, max_rows: int):
 class _RankPack:
     """``GlmRankNormPackKV`` without the q part (no q-LoRA, no q_resid)."""
 
-    def __init__(self, rope: bool, eps: float, page_rows: int):
+    def __init__(self, rope: bool, eps: float, page_rows: int, kv_cache: str = "fp8"):
         self.pack = GlmRankNormPackKV(q_rank=0, eps=eps, page_rows=page_rows,
-                                      record_bytes=656 if rope else 528, rope=64 if rope else 0)
+                                      rope=64 if rope else 0, kv_cache=kv_cache)
 
     def key(self) -> tuple:
-        return ("rank_pack", self.pack.rope, self.pack.eps, self.pack.page_rows)
+        key = ("rank_pack", self.pack.rope, self.pack.eps, self.pack.page_rows)
+        if self.pack.kv_layout.content_fmt != "fp8":
+            key = key + (("kv_cache", self.pack.kv_cache),)
+        return key
 
     @cute.jit
     def __call__(self, kv: cute.Pointer, kv_a_norm: cute.Pointer, positions: cute.Pointer, slots: cute.Pointer,
@@ -305,23 +308,26 @@ class _RankPack:
         self.pack(kv, kv_a_norm, kv_a_norm, positions, slots, cos_sin, kv, cache, rows, stream)
 
 
-def compile_rank_pack_aot(g: Ml4Geometry = ML4, *, rope: bool, max_rows: int):
+def compile_rank_pack_aot(g: Ml4Geometry = ML4, *, rope: bool, max_rows: int, kv_cache: str = "fp8"):
     if int(max_rows) <= 0:
         raise ValueError("max_rows must be positive")
-    launch = _RankPack(rope, g.norm_eps, g.page_rows)
+    launch = _RankPack(rope, g.norm_eps, g.page_rows, kv_cache=kv_cache)
     width = g.kv_lora_rank + (g.qk_rope_dim if rope else 0)
-    record = 656 if rope else 528
+    record = launch.pack.record_bytes
     operands = (Operand("kv", torch.bfloat16, f"[rows,{width}]"),
                 Operand("kv_a_norm", torch.bfloat16, f"[{g.kv_lora_rank}]"),
                 Operand("positions", torch.int64, "[rows]", align=8),
                 Operand("slots", torch.int64, "[rows]", align=8),
                 Operand("cos_sin", torch.float32, "[P,64]" if rope else "unused", align=4),
                 Operand("cache", torch.uint8, f"[pages,{g.page_rows * record}]", "inout"))
+    geometry = dict(rope=bool(rope), record_bytes=record, page_rows=g.page_rows, norm_eps=g.norm_eps,
+                    max_rows=int(max_rows))
+    if launch.pack.kv_layout.content_fmt != "fp8":
+        geometry["kv_cache"] = launch.pack.kv_cache
     return compile_program(
         launch, name="ml4_rank_pack" + ("" if rope else "_nope"), operands=operands, scalars=(Scalar("rows"),),
         key=(launch.key(), int(max_rows)),
-        geometry=dict(rope=bool(rope), record_bytes=record, page_rows=g.page_rows, norm_eps=g.norm_eps,
-                      max_rows=int(max_rows)), doc=__doc__)
+        geometry=geometry, doc=__doc__)
 
 
 def compile_kv_b_aot(g: Ml4Geometry = ML4, *, stage: str, rope: bool, max_rows: int, query_row: int | None = None):
@@ -432,10 +438,11 @@ class Ml4DraftGeometry(_draft_base()):
     the 2048 records before its block (``block_window``, the trained mask)."""
 
     def __init__(self, *, heads: int = 64, kv_cache: str = "fp8", name: str | None = None):
+        from b12x.attention._shared.kv_int_quant import parse_mla_kv_cache
+
         if heads not in (32, 64):
             raise ValueError("ML4 draft heads must be 32 or 64")
-        if kv_cache not in ("bf16", "fp8"):
-            raise ValueError("ML4 draft KV cache must be bf16 or fp8")
+        parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=64)
         label = name if name is not None else ("ml4_draft" if heads == 64 else "ml4_draft2")
         # The base's dataclass __init__/__post_init__ admit only the Kimi-K3-sized
         # draft; this geometry sets its own fields (frozen: through object.__setattr__).
@@ -478,7 +485,7 @@ class _Ml4DraftProducer:
         self.uk = BatchedBf16Gemm(n=512, k=64, batch=g.heads, a_row=g.heads * 128, a_batch=128,
                                   o_row=g.heads * 576, o_batch=576)
         self.kv_a = glm_projection(576, g.hidden)
-        self.pack = _RankPack(rope=True, eps=g.norm_eps, page_rows=g.page_rows)
+        self.pack = _RankPack(rope=True, eps=g.norm_eps, page_rows=g.page_rows, kv_cache=g.kv_cache)
 
     def key(self) -> tuple:
         return (f"{self.g.name}_producer", self.g.kv_cache)
@@ -507,9 +514,8 @@ def compile_draft_producer_aot(g: Ml4DraftGeometry = ML4_DRAFT, *, max_rows: int
     """``ml4_draft_producer`` / ``ml4_draft2_producer``: one draft layer's absorbed query and records."""
     if int(max_rows) <= 0:
         raise ValueError("max_rows must be positive")
-    record = "[pages,64,656]" if g.kv_cache == "fp8" else "[pages,64,576]"
-    if g.kv_cache != "fp8":
-        raise ValueError("the ML4 draft producer packs the 656-byte FP8 record")
+    kv_dtype = torch.bfloat16 if g.kv_cache == "bf16" else torch.uint8
+    record = "[pages,64,576]" if g.kv_cache == "bf16" else f"[pages,64,{g.record_bytes}]"
     operands = (
         Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
         Operand("kv_slots", torch.int64, "[rows]", align=8),
@@ -521,22 +527,25 @@ def compile_draft_producer_aot(g: Ml4DraftGeometry = ML4_DRAFT, *, max_rows: int
         Operand("w_kv_a", torch.bfloat16, f"[576,{g.hidden}]"),
         Operand("kv_a_norm", torch.bfloat16, "[512]"),
         Operand("w_uk", torch.bfloat16, f"[{g.heads},512,64]"),
-        Operand("kv_cache", torch.uint8, record, "inout"),
+        Operand("kv_cache", kv_dtype, record, "inout"),
         Operand("query", torch.bfloat16, f"[rows,{g.heads},576]", "out"),
         Operand("scratch", torch.uint8, "[draft_producer_scratch_bytes]", "scratch"))
     key = (g.kv_cache, int(max_rows)) if g.heads == 64 else (g.heads, g.kv_cache, int(max_rows))
     return compile_program(_Ml4DraftProducer(g), name=f"{g.name}_producer", operands=operands,
         scalars=(Scalar("rows"),), key=key,
         scratch={"scratch": lambda rows: _draft_producer_scratch(g, rows)},
-        geometry={**vars(g), "max_rows": int(max_rows)})
+        geometry={**vars(g), "record_bytes": g.record_bytes, "max_rows": int(max_rows)})
 
 
 def compile_draft_attention_aot(g: Ml4DraftGeometry = ML4_DRAFT, *, max_rows: int = 64,
                                 max_context: int = 1048576):
     """``ml4_draft_attention`` / ``ml4_draft2_attention``: the shared MLA block-draft
     attention with every block row windowed to the records before its block."""
+    from b12x.attention._shared.kv_int_quant import parse_mla_kv_cache
     from b12x.attention.dense_mla._forward import DenseMlaForwardKernel
     from . import kimi_mla
+
+    kv_lay = parse_mla_kv_cache(g.kv_cache, latent_dim=512, rope_dim=64)
 
     class _Attention(kimi_mla._DraftAttention):
         def __init__(self, g, rows, max_context, mode):
@@ -545,13 +554,17 @@ def compile_draft_attention_aot(g: Ml4DraftGeometry = ML4_DRAFT, *, max_rows: in
                 page_size=64, num_heads=g.heads, num_splits=self.splits,
                 chunks_per_split=self.layout["chunks_per_split"],
                 query_tile=self.smem.query_tile, fp8=False, qk_dim=576, value_dim=512,
-                window_size=g.window_size, noncausal_block=True, ds_mla_record=g.kv_cache == "fp8",
+                window_size=g.window_size, noncausal_block=True,
+                ds_mla_record=(kv_lay.content_fmt == "fp8"),
+                kv_record_layout=(kv_lay if kv_lay.content_fmt in ("i8", "i4") else None),
                 block_window=True)
 
     layout = kimi_mla.attention_layout(g, max_rows, max_context=max_context, mode="verify")
+    kv_dtype = torch.bfloat16 if g.kv_cache == "bf16" else torch.uint8
+    kv_shape = "[pages,64,576]" if g.kv_cache == "bf16" else f"[pages,64,{g.record_bytes}]"
     operands = (
         Operand("query", torch.bfloat16, f"[rows,{g.heads},576]"),
-        Operand("kv_cache", torch.uint8, "[pages,64,656]"),
+        Operand("kv_cache", kv_dtype, kv_shape),
         Operand("page_table", torch.int32, "[batch,page_table_width]", align=4),
         Operand("cache_seqlens", torch.int32, "[batch]", align=4),
         Operand("cu_seqlens_q", torch.int32, "[batch+1]", align=4),
@@ -565,7 +578,8 @@ def compile_draft_attention_aot(g: Ml4DraftGeometry = ML4_DRAFT, *, max_rows: in
         key=(g, max_rows, max_context, "block_window"),
         scratch={"scratch": lambda rows: kimi_mla.attention_layout(
             g, rows, max_context=max_context, mode="verify")["scratch_bytes"]},
-        geometry={**vars(g), **layout, "noncausal_block": True, "block_window": True, "max_context": max_context})
+        geometry={**vars(g), **layout, "record_bytes": g.record_bytes, "noncausal_block": True,
+                  "block_window": True, "max_context": max_context})
 
 
 def compile_draft_output_aot(g: Ml4DraftGeometry = ML4_DRAFT, *, max_rows: int = 64):

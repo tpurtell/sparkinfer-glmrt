@@ -166,6 +166,7 @@ def io_issue_gather_glm_mg(
     dsv41_fp8: cutlass.Constexpr = False,
     ratio_dst_addr: Int32 = Int32(0),
     ratio_stride: cutlass.Constexpr = 0,
+    kv_gmem_stride: cutlass.Constexpr = 0,
 ):
     """Gather one BI=64 GLM prefill tile into MG smem.
 
@@ -220,6 +221,9 @@ def io_issue_gather_glm_mg(
         else:
             _ios = Int64(_GLM_NEXT_NVFP4_IO_STRIDE)
         _nope = Int32(_NVFP4_NOPE_SCALE_BYTES)
+    elif cutlass.const_expr(scale_format in (3, 4, 5)):
+        _ios = Int64(kv_gmem_stride)
+        _nope = Int32(kv_smem_stride)
     else:
         _ios = Int64(_GLM_IO_STRIDE if has_rope else _GLM_NEXT_IO_STRIDE)
         _nope = Int32(_GLM_NOPE_SCALE_BYTES)

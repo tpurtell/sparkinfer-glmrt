@@ -86,12 +86,39 @@ def _topk(g) -> int:
     return int(getattr(g, "sparse_topk", g.index_topk))
 
 
-def _traits(g=GLM53):
-    from b12x.attention._shared.mla.traits import ModelType, resolve_unplanned_traits
+def _kv_layout(g, kv_cache: str = "fp8"):
+    from b12x.attention._shared.kv_int_quant import parse_mla_kv_cache
 
-    if _qk(g) == 512:
-        return resolve_unplanned_traits(512, torch.uint8, g.record_bytes, model_type=ModelType.GLM_NEXT)
-    return resolve_unplanned_traits(_QK, torch.uint8, 656)
+    rope_dim = 0 if _qk(g) == 512 else 64
+    return parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=rope_dim)
+
+
+def _traits(g=GLM53, kv_cache: str = "fp8"):
+    from b12x.attention._shared.mla.traits import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        make_unified_traits,
+        resolve_unplanned_traits,
+    )
+
+    lay = _kv_layout(g, kv_cache)
+    if lay.content_fmt == "fp8":
+        if _qk(g) == 512:
+            return resolve_unplanned_traits(512, torch.uint8, g.record_bytes, model_type=ModelType.GLM_NEXT)
+        return resolve_unplanned_traits(_QK, torch.uint8, 656)
+    model_type = ModelType.GLM_NEXT if _qk(g) == 512 else ModelType.GLM_NSA
+    scale_format = {
+        "bf16": ScaleFormat.KV_BF16,
+        "i8": ScaleFormat.INT8_ASYM_G64,
+        "i4": ScaleFormat.INT4_ASYM_G64,
+    }[lay.content_fmt]
+    return make_unified_traits(
+        model_type,
+        ComputeMode.BF16,
+        scale_format,
+        i8_rope=(lay.rope_fmt == "i8"),
+    )
 
 
 _QK = 576
@@ -160,9 +187,10 @@ def sparse_mla_scratch_bytes(g: GLMGeometry, *, route: str, rows: int, buckets=(
 
 
 class _Prefill:
-    def __init__(self, g: GLMGeometry, zero_masked_v=False, precision="fp8"):
+    def __init__(self, g: GLMGeometry, zero_masked_v=False, precision="fp8", kv_cache: str = "fp8"):
         from dataclasses import replace
 
+        from b12x.attention._shared.kv_int_quant import mla_kv_cache_tag
         from b12x.attention._shared.mla.prefill import _mg_head_partitions
         from b12x.attention._shared.mla.prefill_mg import UnifiedPrefillMGKernel
         from b12x.attention._shared.mla.smem_mg import make_smem_layout_mg, max_mg_head_groups
@@ -170,10 +198,16 @@ class _Prefill:
 
         self.g = g
         self.heads, self.topk, self.qk = g.heads, _topk(g), _qk(g)
-        traits = replace(_traits(g), compute_mode=ComputeMode.FP8)
-        if precision == "bf16":
-            # BF16 P.V zeroes a masked candidate's V itself.
-            traits, zero_masked_v = with_bf16_attention(traits), False
+        self.kv_layout = _kv_layout(g, kv_cache)
+        self.kv_tag = mla_kv_cache_tag(self.kv_layout)
+        self.kv_page_bytes = g.page_rows * self.kv_layout.record_bytes
+        if self.kv_layout.content_fmt == "fp8":
+            traits = replace(_traits(g, kv_cache), compute_mode=ComputeMode.FP8)
+            if precision == "bf16":
+                # BF16 P.V zeroes a masked candidate's V itself.
+                traits, zero_masked_v = with_bf16_attention(traits), False
+        else:
+            traits, zero_masked_v = _traits(g, kv_cache), False
         partitions = _mg_head_partitions(self.heads, int(traits.hpb), max_mg_head_groups(traits))
         tiles = -(-self.topk // _CAND)
         self.kernels = []
@@ -197,6 +231,8 @@ class _Prefill:
             self.key += ("zero_masked_v",)
         if precision == "bf16":
             self.key += ("bf16",)
+        if self.kv_layout.content_fmt != "fp8":
+            self.key += ("kv_cache", self.kv_tag)
         self.zero_masked_v = zero_masked_v
 
     @cute.jit
@@ -219,13 +255,14 @@ class _Prefill:
         scale = Float32(float(self.g.softmax_scale) * LOG2_E)
         for k in cutlass.range_constexpr(len(self.kernels)):
             self.kernels[k](qt, kv, idx, lens, sink, ot, lse, scale, Float32(1.0),
-                            Int64(self.g.kv_page_bytes), rows, stream)
+                            Int64(self.kv_page_bytes), rows, stream)
 
 
 class _Decode:
     def __init__(self, g: GLMGeometry, max_rows: int, fp32_partials=False, full_launch_splits=None,
                  sm_count: int | None = None, plan_capacity_rows: int | None = None,
-                 zero_masked_v=False, elide_single_split=True, precision="fp8"):
+                 zero_masked_v=False, elide_single_split=True, precision="fp8", kv_cache: str = "fp8"):
+        from b12x.attention._shared.kv_int_quant import mla_kv_cache_tag
         from b12x.attention._shared.mla.kernel import UnifiedDecodeKernel
         from b12x.attention._shared.mla.merge import SparseMLASplitDecodeMergeKernel
         from b12x.attention._shared.mla.smem import make_smem_layout
@@ -235,8 +272,11 @@ class _Decode:
         self.partial_type = Float32 if fp32_partials else cutlass.BFloat16
         self.partial_bytes = 4 if fp32_partials else 2
         self.heads, self.topk, self.qk = g.heads, _topk(g), _qk(g)
-        traits = _traits(g)
-        if precision == "bf16":
+        self.kv_layout = _kv_layout(g, kv_cache)
+        self.kv_tag = mla_kv_cache_tag(self.kv_layout)
+        self.kv_page_bytes = g.page_rows * self.kv_layout.record_bytes
+        traits = _traits(g, kv_cache)
+        if self.kv_layout.content_fmt == "fp8" and precision == "bf16":
             from dataclasses import replace
             from b12x.attention._shared.mla.traits import with_bf16_attention
             traits = replace(with_bf16_attention(traits), q_nope_stride=traits.d_nope + 8)
@@ -250,7 +290,7 @@ class _Decode:
         self.kernels, self.merges = [], []
         for _, splits, per_split in self.buckets:
             arm, arm_layout = traits, layout
-            if precision == "bf16" and per_split >= (4 if traits.d_rope else 3):
+            if self.kv_layout.content_fmt == "fp8" and precision == "bf16" and per_split >= (4 if traits.d_rope else 3):
                 # Short splits cannot amortize an extra gather stage or a
                 # register-resident Q prefix (required only with RoPE).
                 # For 656-byte records keep the first 192 Q features in warp
@@ -278,6 +318,8 @@ class _Decode:
             self.key += ("zero_masked_v",)
         if self.elide_single_split and any(s == 1 for _, s, _ in self.buckets):
             self.key += ("elide_single_split",)
+        if self.kv_layout.content_fmt != "fp8":
+            self.key += ("kv_cache", self.kv_tag)
 
     @cute.jit
     def _run(self, b: cutlass.Constexpr, q: cute.Pointer, kv_cache: cute.Pointer,
@@ -303,10 +345,10 @@ class _Decode:
             # destination and rounding-preserving epilogue change.
             direct = cute.make_tensor(out, cute.make_layout((m, n, 1, _DV), stride=(n * _DV, _DV, _DV, 1)))
             self.kernels[b].call_pertok(qt, kv, idx, direct, partial_lse, scale, Float32(1.0), lens,
-                                      Int64(self.g.kv_page_bytes), rows, stream)
+                                      Int64(self.kv_page_bytes), rows, stream)
             return
         self.kernels[b].call_pertok(qt, kv, idx, partials, partial_lse, scale, Float32(1.0), lens,
-                                    Int64(self.g.kv_page_bytes), rows, stream)
+                                    Int64(self.kv_page_bytes), rows, stream)
         # Static split count: the merge never reads its count operand.
         self.merges[b](partials, partial_lse, lens,
                        cute.make_tensor(out, cute.make_layout((m, n, _DV), stride=(n * _DV, _DV, 1))),
@@ -337,7 +379,8 @@ def compile_glm_sparse_mla_aot(g: GLMGeometry = GLM53, *, route: str = "prefill"
                                name: str = "glm_sparse_mla", fp32_partials: bool = False,
                                full_launch_splits: int | None = None, sm_count: int | None = None,
                                plan_capacity_rows: int | None = None, zero_masked_v: bool = True,
-                               elide_single_split: bool = True, precision: str = "fp8"):
+                               elide_single_split: bool = True, precision: str = "fp8",
+                               kv_cache: str = "fp8"):
     """GLM latent sparse MLA; see the module docstring for the ABI. A GLM 5.3
     Flash geometry (``GLMFGeometry``) selects the 512-wide query, 528-byte
     records (``ModelType.GLM_NEXT``) and its 2112-slot index rows. The opt-in
@@ -363,20 +406,20 @@ def compile_glm_sparse_mla_aot(g: GLMGeometry = GLM53, *, route: str = "prefill"
     if precision not in ("fp8", "bf16"):
         raise ValueError("precision is 'fp8' or 'bf16'")
     if route == "prefill":
-        launch = _Prefill(g, zero_masked_v, precision)
+        launch = _Prefill(g, zero_masked_v, precision, kv_cache=kv_cache)
         zero_masked_v = launch.zero_masked_v
         buckets = ()
     elif route == "decode":
         launch = _Decode(g, int(max_rows), fp32_partials, full_launch_splits, sm_count,
                          plan_capacity_rows, zero_masked_v=zero_masked_v, elide_single_split=elide_single_split,
-                         precision=precision)
+                         precision=precision, kv_cache=kv_cache)
         buckets = launch.buckets
     else:
         raise ValueError("route must be 'prefill' or 'decode'")
     n, k = g.heads, _topk(g)
     operands = (
         Operand("q", torch.bfloat16, f"[rows,{n},{_qk(g)}]"),
-        Operand("kv_cache", torch.uint8, f"[pages,{g.kv_page_bytes}]"),
+        Operand("kv_cache", torch.uint8, f"[pages,{launch.kv_page_bytes}]"),
         Operand("indices", torch.int32, f"[rows,{k}]", align=4),
         Operand("lengths", torch.int32, "[rows]", align=4),
         Operand("out", torch.bfloat16, f"[rows,{n},{_DV}]", "out"),
@@ -396,7 +439,9 @@ def compile_glm_sparse_mla_aot(g: GLMGeometry = GLM53, *, route: str = "prefill"
                   **({"elide_single_split": True} if route == "decode" and elide_single_split
                      and any(s == 1 for _, s, _ in buckets) else {}),
                   **({"zero_masked_v": True} if zero_masked_v else {}),
-                  **({"attention_precision": "bf16"} if precision == "bf16" else {})},
+                  **({"attention_precision": "bf16"} if precision == "bf16" else {}),
+                  **({"kv_cache": launch.kv_tag, "record_bytes": launch.kv_layout.record_bytes}
+                     if launch.kv_layout.content_fmt != "fp8" else {})},
         scratch={"scratch": lambda rows: sparse_mla_scratch_bytes(g, route=route, rows=rows, buckets=buckets,
                                                                fp32_partials=fp32_partials)},
         doc=__doc__,

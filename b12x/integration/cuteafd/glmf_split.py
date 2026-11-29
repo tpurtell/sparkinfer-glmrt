@@ -44,9 +44,9 @@ class _Join:
 
 
 class _RankNorm:
-    def __init__(self, g, max_rows):
+    def __init__(self, g, max_rows, kv_cache: str = "fp8"):
         self.pack = _Join(g.q_lora_rank, g.kv_lora_rank)
-        self.norm = _MlaProducer(g, max_rows=max_rows).pack
+        self.norm = _MlaProducer(g, max_rows=max_rows, kv_cache=kv_cache).pack
 
     @cute.jit
     def __call__(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_a_norm: cute.Pointer,
@@ -71,14 +71,26 @@ class _SwiGLU:
         self.activation(packed, hidden, rows, stream)
 
 
-def compile_glmf_stage_aot(g=GLM53_FLASH, *, stage, max_rows=64, inter=2048):
+def compile_glmf_stage_aot(g=GLM53_FLASH, *, stage, max_rows=64, inter=2048, kv_cache: str = "fp8"):
     """Projection-free stages, keeping the fused Flash geometry and numerics."""
     if not isinstance(g, GLMFGeometry):
         raise ValueError("GLM Flash stages require GLMFGeometry")
     max_rows = _check_rows(max_rows)
+    if kv_cache != "fp8" and stage != "rank_norm":
+        raise ValueError("kv_cache applies only to stage='rank_norm'")
     scratch = {}
+    kv_extra = {}
+    key = (g, stage, max_rows, inter)
     if stage == "rank_norm":
-        launch = _RankNorm(g, max_rows)
+        launch = _RankNorm(g, max_rows, kv_cache=kv_cache)
+        kv_page_bytes = (
+            g.kv_page_bytes
+            if kv_cache == "fp8"
+            else g.page_rows * launch.norm.record_bytes
+        )
+        if kv_cache != "fp8":
+            kv_extra = {"kv_cache": launch.norm.kv_cache, "record_bytes": launch.norm.record_bytes}
+            key = key + (("kv_cache", launch.norm.kv_cache),)
         operands = (
             Operand("q_a", torch.bfloat16, f"[rows,{g.q_lora_rank}]"),
             Operand("kv_a", torch.bfloat16, f"[rows,{g.kv_lora_rank}]"),
@@ -86,7 +98,7 @@ def compile_glmf_stage_aot(g=GLM53_FLASH, *, stage, max_rows=64, inter=2048):
             Operand("kv_a_norm", torch.bfloat16, f"[{g.kv_lora_rank}]"),
             Operand("kv_slots", torch.int64, "[rows]", align=8),
             Operand("q_resid", torch.bfloat16, f"[rows,{g.q_lora_rank}]", "out"),
-            Operand("kv_cache", torch.uint8, f"[pages,{g.kv_page_bytes}]", "inout"),
+            Operand("kv_cache", torch.uint8, f"[pages,{kv_page_bytes}]", "inout"),
             Operand("scratch", torch.uint8, "[rank_norm_scratch]", "scratch"))
         scratch = {"scratch": lambda rows: _align(rows * g.qkv_a_width * 2)}
     elif stage in ("absorb", "values"):
@@ -111,8 +123,8 @@ def compile_glmf_stage_aot(g=GLM53_FLASH, *, stage, max_rows=64, inter=2048):
     else:
         raise ValueError("unknown GLM Flash stage")
     return compile_program(launch, name="glmf_stage_" + stage, operands=operands,
-        scalars=(Scalar("rows"),), key=(g, stage, max_rows, inter), scratch=scratch,
-        geometry={**vars(g), "stage": stage, "max_rows": max_rows, "inter": inter})
+        scalars=(Scalar("rows"),), key=key, scratch=scratch,
+        geometry={**vars(g), "stage": stage, "max_rows": max_rows, "inter": inter, **kv_extra})
 
 
 class _ProjectedIndexKeys:
