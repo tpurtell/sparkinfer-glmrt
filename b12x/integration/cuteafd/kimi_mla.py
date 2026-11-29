@@ -756,6 +756,23 @@ def compile_kimi_dense_mla_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=
             scratch={"scratch": lambda rows: 0},
             geometry={**vars(g), **layout, "mode": mode, "max_context": max_context,
                       "native_fp8_prefill": DEFAULT_FP8_PREFILL_TILE})
+    native_int_extend = (_kv_cache_layout(g.kv_cache).content_fmt in ("i8", "i4") and mode == "extend"
+                         and not isinstance(g, MlaDraftGeometry))
+    if native_int_extend:
+        # K1 int records on the causal extend route are read natively by the
+        # four-query tile (no split, no scratch); decode/verify keep the
+        # shared widening reader.
+        from b12x.attention._shared.kv_int_quant import mla_kv_cache_tag
+        from .kimi_mla_prefill_int import DEFAULT_INT_PREFILL_TILE, _IntPrefillAsDenseMla
+        layout = {**layout, "num_splits": 1, "chunks_per_split": layout["num_splits"] * layout["chunks_per_split"],
+                  "partial_output_bytes": 0, "partial_lse_bytes": 0, "scratch_bytes": 0}
+        kv_tag = mla_kv_cache_tag(_kv_cache_layout(g.kv_cache))
+        return compile_program(_IntPrefillAsDenseMla(g), name="kimi_dense_mla",
+            operands=operands, scalars=(Scalar("rows"), Scalar("batch"), Scalar("page_table_width", "int64"), Scalar("active_splits")),
+            key=(g, max_rows, max_context, mode, "native_int_prefill", DEFAULT_INT_PREFILL_TILE, kv_tag),
+            scratch={"scratch": lambda rows: 0},
+            geometry={**vars(g), **layout, "mode": mode, "max_context": max_context,
+                      "native_int_prefill": DEFAULT_INT_PREFILL_TILE})
     return compile_program(_Attention(g, max_rows, max_context, mode), name="kimi_dense_mla",
         operands=operands, scalars=(Scalar("rows"), Scalar("batch"), Scalar("page_table_width", "int64"), Scalar("active_splits")),
         # The tile is part of the compiled kernel, so it has to be part of the
