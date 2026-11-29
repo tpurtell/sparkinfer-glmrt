@@ -31,7 +31,7 @@ from cutlass.cute.nvgpu import warp, warpgroup
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import LayoutEnum
 
-from b12x.attention._shared.gqa_int_cache import load_int_head8
+from b12x.attention._shared.gqa_int_cache import stage_int_plane, widen_int_plane
 from b12x.attention._shared.contiguous import layout_utils
 from b12x.attention._shared.contiguous.forward import (
     warp_mma_gemm,
@@ -195,7 +195,7 @@ class _SelectedPositionPagedForwardKernel:
         self.kv_is_fp8 = bool(kv_is_fp8)
         self.int_layout = int_layout
         self.int_value_layout = int_value_layout
-        self.async_kv = not self.kv_is_fp8 and int_layout is None
+        self.async_kv = not self.kv_is_fp8
         if int_layout is not None:
             planar = int_value_layout is not None
             value_layout = int_value_layout if planar else int_layout
@@ -507,22 +507,17 @@ class _SelectedPositionPagedForwardKernel:
     def _issue_int_load(self, stage: Int32, kv_head: Int32, cache: cute.Pointer,
                         bases: cute.Tensor, destination: cute.Tensor, thread: Int32,
                         is_k: cutlass.Constexpr):
-        vectors_per_row = self.head_dim // 8
-        for vi in cutlass.range_constexpr((self.tile_n * vectors_per_row + self.threads - 1) // self.threads):
-            linear = thread + Int32(vi * self.threads)
-            if linear < Int32(self.tile_n * vectors_per_row):
-                token = linear // Int32(vectors_per_row)
-                dim = (linear % Int32(vectors_per_row)) * Int32(8)
-                offset = Int64(bases[stage, token])
-                record = Int64(-1)
-                if offset >= Int64(0):
-                    record = _pointer_as_int64(cache, offset)
-                if const_expr(not is_k and self.int_value_layout is not None):
-                    b0, b1, b2, b3 = load_int_head8(record, kv_head, dim, self.int_value_layout, True)
-                else:
-                    b0, b1, b2, b3 = load_int_head8(record, kv_head, dim, self.int_layout, is_k)
-                dst = shared_ptr_to_u32(destination.iterator + cute.crd2idx((token, dim), destination.layout))
-                st_shared_v4_u32(dst, b0, b1, b2, b3)
+        layout = self.int_layout if is_k or self.int_value_layout is None else self.int_value_layout
+        key_plane = is_k or self.int_value_layout is not None
+        stage_int_plane(destination, bases, stage, cache, kv_head, thread, self.tile_n, self.threads,
+                        layout, key_plane, relative=True)
+        cute.arch.cp_async_commit_group()
+
+    @cute.jit
+    def _widen_int_value(self, shared_value, kv_head, thread):
+        planar = self.int_value_layout is not None
+        layout = self.int_value_layout if planar else self.int_layout
+        widen_int_plane(shared_value, kv_head, thread, self.tile_n, self.threads, layout, planar)
 
     @cute.jit
     def _issue_key_load(
@@ -1082,6 +1077,8 @@ class _SelectedPositionPagedForwardKernel:
         if const_expr(self.async_kv):
             cute.arch.cp_async_wait_group(1)
         cute.arch.sync_threads()
+        if const_expr(self.int_layout is not None):
+            widen_int_plane(shared_key, kv_head, thread, self.tile_n, self.threads, self.int_layout, True)
 
         self._selected_qk_softmax(
             Int32(0),
@@ -1143,6 +1140,8 @@ class _SelectedPositionPagedForwardKernel:
         if const_expr(self.async_kv):
             cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
+        if const_expr(self.int_layout is not None):
+            self._widen_int_value(shared_value, kv_head, thread)
 
         num_extra = Int32(shared_num_extra[0])
         if num_extra > Int32(0):
@@ -1184,6 +1183,8 @@ class _SelectedPositionPagedForwardKernel:
             if const_expr(self.async_kv):
                 cute.arch.cp_async_wait_group(1)
             cute.arch.sync_threads()
+            if const_expr(self.int_layout is not None):
+                widen_int_plane(shared_key, kv_head, thread, self.tile_n, self.threads, self.int_layout, True)
 
             self._selected_qk_softmax(
                 stage,
@@ -1226,6 +1227,8 @@ class _SelectedPositionPagedForwardKernel:
             if const_expr(self.async_kv):
                 cute.arch.cp_async_wait_group(0)
             cute.arch.sync_threads()
+            if const_expr(self.int_layout is not None):
+                self._widen_int_value(shared_value, kv_head, thread)
 
             if extra_idx + Int32(1) < num_extra:
                 self._issue_key_load(

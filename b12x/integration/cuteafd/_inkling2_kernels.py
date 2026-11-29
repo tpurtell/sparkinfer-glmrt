@@ -47,7 +47,7 @@ from b12x._lib.intrinsics import (
     shared_ptr_to_u32,
     st_shared_v4_u32,
 )
-from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, load_int_head8
+from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, stage_int_plane, widen_int_plane
 from b12x.attention._shared.contiguous import layout_utils
 from b12x.attention._shared.contiguous.forward import warp_mma_gemm
 from b12x.attention._shared.contiguous.softmax import Softmax
@@ -187,7 +187,8 @@ class InklingGqaAttention(MimoGqaAttention):
         if const_expr(self.kv_format == "fp8"):
             self._stage_fp8_plane_async(key_addr, buf, kv_head, cache_fallback, s_k, s_k_sc, thread, False)
         elif const_expr(self.int_layout is not None):
-            self._stage_int_plane(key_addr, buf, kv_head, s_k, thread, True)
+            stage_int_plane(s_k, key_addr, buf, cache, kv_head, thread, self.tile_n, self.threads,
+                            self.int_layout, True)
         else:
             for it_k in cutlass.range_constexpr(self.tile_n * k_vectors // self.threads):
                 linear_k = thread + Int32(it_k * self.threads)
@@ -251,7 +252,8 @@ class InklingGqaAttention(MimoGqaAttention):
         if const_expr(self.kv_format == "fp8"):
             self._stage_fp8_plane_async(key_addr, buf, kv_head, cache_fallback, s_v, s_v_sc, thread, True)
         elif const_expr(self.int_layout is not None):
-            self._stage_int_plane(key_addr, buf, kv_head, s_v, thread, False)
+            stage_int_plane(s_v, key_addr, buf, cache, kv_head, thread, self.tile_n, self.threads,
+                            self.int_layout, False)
         else:
             for it_v in cutlass.range_constexpr(self.tile_n * v_vectors // self.threads):
                 linear_v = thread + Int32(it_v * self.threads)
@@ -282,21 +284,6 @@ class InklingGqaAttention(MimoGqaAttention):
         self._stage_k_rel(tile, buf, lo, p_min, row0, kv_head, cache, rel, live, token_pos,
                           key_addr, s_k, s_rel, s_k_sc, thread)
         self._stage_v(buf, kv_head, cache, key_addr, s_v, s_v_sc, thread)
-
-    @cute.jit
-    def _stage_int_plane(self, key_addr: cute.Tensor, buf: Int32, kv_head: Int32,
-                         tile: cute.Tensor, thread: Int32, is_k: cutlass.Constexpr):
-        # Direct register widening into native swizzled BF16 tiles. Existing
-        # CTA barriers order these shared stores before MMA.
-        vectors = self.head // 8
-        for it in cutlass.range_constexpr(self.tile_n * vectors // self.threads):
-            linear = thread + Int32(it * self.threads)
-            token = linear // Int32(vectors)
-            dim = (linear % Int32(vectors)) * Int32(8)
-            a, b, c, d = load_int_head8(Int64(key_addr[buf, token]), kv_head,
-                                       dim, self.int_layout, is_k)
-            st_shared_v4_u32(shared_ptr_to_u32(tile.iterator + cute.crd2idx((token, dim), tile.layout)),
-                             a, b, c, d)
 
     @cute.jit
     def _stage_fp8_plane_async(self, key_addr: cute.Tensor, buf: Int32, kv_head: Int32, cache_fallback: Int64,
@@ -565,6 +552,8 @@ class InklingGqaAttention(MimoGqaAttention):
         cute.arch.sync_threads()
         if const_expr(self.kv_format == "fp8"):
             self._widen_fp8_plane(s_v_cur, s_v_sc_cur, thread)
+        elif const_expr(self.int_layout is not None):
+            widen_int_plane(s_v_cur, kv_head, thread, self.tile_n, self.threads, self.int_layout, False)
         if has_next2:
             self._resolve(tile_cur + Int32(2) * splits, Int32(cur_buf), lo, hi, cache, kv_step, page_table,
                           table_base, seq_start, step_first, ring_base, key_addr, key_pos, thread)
@@ -575,6 +564,8 @@ class InklingGqaAttention(MimoGqaAttention):
         if has_next:
             if const_expr(self.kv_format == "fp8"):
                 self._widen_fp8_plane(s_k_next, s_k_sc_next, thread)
+            elif const_expr(self.int_layout is not None):
+                widen_int_plane(s_k_next, kv_head, thread, self.tile_n, self.threads, self.int_layout, True)
 
     @cute.jit
     def _single_step(self, idx: Int32, my_tiles: Int32, split: Int32, splits: Int32, buf: Int32, lo: Int64,
@@ -594,6 +585,8 @@ class InklingGqaAttention(MimoGqaAttention):
         has_next = (idx + Int32(1)) < my_tiles
         if const_expr(self.kv_format == "fp8"):
             self._widen_fp8_plane(s_k, s_k_sc, thread)
+        elif const_expr(self.int_layout is not None):
+            widen_int_plane(s_k, kv_head, thread, self.tile_n, self.threads, self.int_layout, True)
         k0 = lo + Int64(tile_cur) * Int64(self.tile_n)
         self._qk_bias_softmax(buf, k0, p_min, p_max, live, token_pos, key_pos, s_p, s_scale, s_rel, thread,
                               tiled_mma_qk, r_q, r_k, c_q, c_k, cs_q, cs_k, softmax, is_first)
@@ -604,6 +597,8 @@ class InklingGqaAttention(MimoGqaAttention):
         cute.arch.sync_threads()
         if const_expr(self.kv_format == "fp8"):
             self._widen_fp8_plane(s_v, s_v_sc, thread)
+        elif const_expr(self.int_layout is not None):
+            widen_int_plane(s_v, kv_head, thread, self.tile_n, self.threads, self.int_layout, False)
         if has_next:
             self._stage_k_rel(tile_cur + splits, Int32(1) - buf, lo, p_min, row0, kv_head, cache, rel, live,
                               token_pos, key_addr, s_k, s_rel, s_k_sc, thread)
@@ -732,6 +727,8 @@ class InklingGqaAttention(MimoGqaAttention):
                 cute.arch.sync_threads()
                 if const_expr(self.kv_format == "fp8"):
                     self._widen_fp8_plane(s_k0, s_k_sc0, thread)
+                elif const_expr(self.int_layout is not None):
+                    widen_int_plane(s_k0, kv_head, thread, self.tile_n, self.threads, self.int_layout, True)
 
                 self._pipe_step(Int32(0), my_tiles, split, row_splits, lo, hi, p_min, p_max, row0, kv_head, cache,
                                 kv_step, page_table, table_base, seq_start, step_first, ring_base, rel, live,

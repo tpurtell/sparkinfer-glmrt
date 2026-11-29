@@ -47,7 +47,7 @@ from b12x._lib.intrinsics import (
     st_shared_v4_u32,
 )
 from b12x.attention._shared.gqa_int_cache import (
-    integer_record_layout, load_int_head8, store_int_head_strided32, zero_record_pad,
+    integer_record_layout, stage_int_plane, store_int_head_strided32, widen_int_plane, zero_record_pad,
 )
 from b12x.attention._shared.contiguous import layout_utils
 from b12x.attention._shared.contiguous.forward import warp_mma_gemm
@@ -521,7 +521,14 @@ class MimoGqaAttention:
               c_p: cute.TiledCopy, c_v: cute.TiledCopy, cs_q: cute.Tensor, cs_k: cute.Tensor, cs_p: cute.Tensor,
               cs_v: cute.Tensor, acc_o: cute.Tensor, softmax: Softmax, raw: cute.Tensor, raw_s: cute.Tensor,
               is_first: cutlass.Constexpr):
-        if const_expr(self.kv_fp8):
+        int_pipe = None
+        if const_expr(self.int_layout is not None):
+            self._begin_int_tile(buf, kv_head, cache, key_addr, s_k, s_v, thread)
+            if has_next:
+                self._resolve(next_tile, Int32(1) - buf, lo, hi, cache, kv_step, page_table, table_base,
+                              seq_start, step_first, ring_base, key_addr, key_pos, thread)
+            int_pipe = (has_next, buf, kv_head, cache, key_addr, s_k, s_v)
+        elif const_expr(self.kv_fp8):
             # `raw` holds this tile's bytes (slot `buf`); widen them, then start the next tile's loads.
             self._widen(raw, raw_s, s_k, s_v, thread)
             if has_next:
@@ -534,13 +541,10 @@ class MimoGqaAttention:
             self._resolve(tile, buf, lo, hi, cache, kv_step, page_table, table_base, seq_start, step_first,
                           ring_base, key_addr, key_pos, thread)
             cute.arch.sync_threads()
-            if const_expr(self.int_layout is not None):
-                self._load_int(key_addr, buf, kv_head, s_k, s_v, thread)
-            else:
-                self._load_bf16(key_addr, kv_head, cache, s_k, s_v, buf=buf)
+            self._load_bf16(key_addr, kv_head, cache, s_k, s_v, buf=buf)
             cute.arch.sync_threads()
         self._mask(buf, token_pos, key_pos, s_p, s_scale, thread, tiled_mma_qk, tiled_mma_pv, r_q, r_k, r_p, r_v,
-                   c_q, c_k, c_p, c_v, cs_q, cs_k, cs_p, cs_v, acc_o, softmax, is_first)
+                   c_q, c_k, c_p, c_v, cs_q, cs_k, cs_p, cs_v, acc_o, softmax, is_first, int_pipe=int_pipe)
 
     @cute.jit
     def _mask(self, buf: Int32, token_pos: cute.Tensor, key_pos: cute.Tensor, s_p: cute.Tensor,
@@ -551,7 +555,7 @@ class MimoGqaAttention:
               is_first: cutlass.Constexpr, wait_v: cutlass.Constexpr = -1,
               wait_next_k: cutlass.Constexpr = -1, use_row_pos_reg: cutlass.Constexpr = False,
               row_pos_reg: Int64 = Int64(-1), is_last: cutlass.Constexpr = False,
-              kv_head: Int32 = Int32(0), sinks: cute.Pointer = None):
+              kv_head: Int32 = Int32(0), sinks: cute.Pointer = None, int_pipe=None):
         """QK over the staged tile in slot ``buf``'s positions: mask, online softmax, PV accumulate."""
         if thread < Int32(self.qk_warps * 32):
             if const_expr(is_last and self.direct and self.sink):
@@ -598,9 +602,12 @@ class MimoGqaAttention:
                 if coords[0, 0][1] == Int32(0):
                     for m in cutlass.range_constexpr(cute.size(softmax.row_sum)):
                         s_scale[Int32(self.tile_m) + coords[m, 0][0]] = fin_scale[m]
-        if const_expr(wait_v >= 0):
-            cute.arch.cp_async_wait_group(wait_v)
-        cute.arch.sync_threads()
+        if const_expr(int_pipe is not None):
+            self._before_int_pv(thread, *int_pipe)
+        else:
+            if const_expr(wait_v >= 0):
+                cute.arch.cp_async_wait_group(wait_v)
+            cute.arch.sync_threads()
 
         o_mn = layout_utils.reshape_acc_to_mn(acc_o)
         o_coords = layout_utils.reshape_acc_to_mn(
@@ -653,20 +660,24 @@ class MimoGqaAttention:
             cute.arch.cp_async_wait_group(0)
 
     @cute.jit
-    def _load_int(self, key_addr: cute.Tensor, buf: Int32, kv_head: Int32,
-                  s_k: cute.Tensor, s_v: cute.Tensor, thread: Int32):
-        # Direct widen into the same swizzled BF16 tiles used by native MMA.
-        for plane in cutlass.range_constexpr(2):
-            width = self.head if plane == 0 else self.v_head
-            tile = s_k if plane == 0 else s_v
-            for it in cutlass.range_constexpr(self.tile_n * (width // 8) // self.threads):
-                linear = thread + Int32(it * self.threads)
-                token = linear // Int32(width // 8)
-                dim = (linear % Int32(width // 8)) * Int32(8)
-                base = Int64(key_addr[buf, token])
-                b0, b1, b2, b3 = load_int_head8(base, kv_head, dim, self.int_layout, plane == 0)
-                st_shared_v4_u32(shared_ptr_to_u32(tile.iterator + cute.crd2idx((token, dim),
-                                                                              tile.layout)), b0, b1, b2, b3)
+    def _begin_int_tile(self, buf, head, cache, bases, s_k, s_v, thread):
+        # K was issued by the prologue or during the previous PV. V can stay
+        # in flight throughout this tile's QK and softmax.
+        stage_int_plane(s_v, bases, buf, cache, head, thread, self.tile_n, self.threads, self.int_layout, False)
+        cute.arch.cp_async_commit_group()
+        cute.arch.cp_async_wait_group(1)
+        cute.arch.sync_threads()
+        widen_int_plane(s_k, head, thread, self.tile_n, self.threads, self.int_layout, True)
+
+    @cute.jit
+    def _before_int_pv(self, thread, has_next, buf, head, cache, bases, s_k, s_v):
+        cute.arch.cp_async_wait_group(0)
+        cute.arch.sync_threads()
+        if has_next:
+            stage_int_plane(s_k, bases, Int32(1) - buf, cache, head, thread,
+                            self.tile_n, self.threads, self.int_layout, True)
+            cute.arch.cp_async_commit_group()
+        widen_int_plane(s_v, head, thread, self.tile_n, self.threads, self.int_layout, False)
 
     @cute.jit
     def _load_raw(self, key_addr: cute.Tensor, buf: Int32, kv_head: Int32, cache: cute.Pointer, raw: cute.Tensor,
@@ -915,11 +926,16 @@ class MimoGqaAttention:
                 cute.arch.sync_threads()
         else:
             if my_tiles > Int32(0):
-                if const_expr(self.kv_fp8):
+                if const_expr(self.kv_fp8 or self.int_layout is not None):
                     self._resolve(split, Int32(0), lo, hi, cache, kv_step, page_table, table_base, seq_start,
                                   step_first, ring_base, key_addr, key_pos, thread)
                     cute.arch.sync_threads()
-                    self._load_raw(key_addr, Int32(0), kv_head, cache, raw, raw_s, thread)
+                    if const_expr(self.int_layout is not None):
+                        stage_int_plane(s_k, key_addr, Int32(0), cache, kv_head, thread,
+                                        self.tile_n, self.threads, self.int_layout, True)
+                        cute.arch.cp_async_commit_group()
+                    else:
+                        self._load_raw(key_addr, Int32(0), kv_head, cache, raw, raw_s, thread)
                 self._tile(split, split + splits, my_tiles > Int32(1), Int32(0), lo, hi, row0, kv_head, cache,
                            kv_step, page_table, table_base, seq_start,
                            step_first, ring_base, token_pos, key_addr, key_pos, s_k, s_v, s_p, s_scale, thread,
@@ -928,7 +944,7 @@ class MimoGqaAttention:
                 for local in cutlass.range(my_tiles - Int32(1), unroll=1):
                     tile = split + (Int32(local) + Int32(1)) * splits
                     buf = (Int32(local) + Int32(1)) % Int32(2)
-                    if const_expr(not self.kv_fp8):
+                    if const_expr(not self.kv_fp8 and self.int_layout is None):
                         buf = Int32(0)
                     self._tile(tile, tile + splits, Int32(local) + Int32(2) < my_tiles, buf, lo, hi, row0,
                                kv_head, cache, kv_step, page_table, table_base, seq_start,

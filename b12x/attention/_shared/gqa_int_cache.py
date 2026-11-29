@@ -11,7 +11,11 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Int64, Uint8, Uint32, const_expr
 
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import dsl_user_op
+
 from b12x._lib.intrinsics import (
+    ld_shared_u32, ld_shared_v2_u32, shared_ptr_to_u32, st_shared_v4_u32,
     ld_global_nc_u8, ld_global_nc_u32, ld_global_nc_v2_u32,
     st_global_u8, st_global_u16,
 )
@@ -110,3 +114,112 @@ def load_int_head8(record: Int64, head: Int32, dim: Int32,
             word = ld_global_nc_u32(payload + Int64(dim // Int32(2)))
             b0, b1, b2, b3 = u4x8_asym_to_bf16x2x4(word, s, zp)
     return b0, b1, b2, b3
+
+
+@dsl_user_op
+def _copy_zfill(dst: Int32, src: Int64, size: int, valid_bytes: Int32, *, loc=None, ip=None):
+    policy = "cg" if size == 16 else "ca"
+    llvm.inline_asm(
+        None, [dst.ir_value(loc=loc, ip=ip), src.ir_value(loc=loc, ip=ip),
+               valid_bytes.ir_value(loc=loc, ip=ip)],
+        f"cp.async.{policy}.shared.global [$0], [$1], {size}, $2;", "r,l,r",
+        has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc, ip=ip,
+    )
+
+
+@cute.jit
+def _tile_addr(tile, row, dim):
+    return shared_ptr_to_u32(tile.iterator + cute.crd2idx((row, dim), tile.layout))
+
+
+@cute.jit
+def _meta_offsets(head, group, layout: cutlass.Constexpr, is_k: cutlass.Constexpr):
+    groups = layout.k_groups_per_head if is_k else layout.v_groups_per_head
+    stride = layout.k_zp_bytes_per_head if is_k else layout.v_zp_bytes_per_head
+    fmt = layout.k_fmt if is_k else layout.v_fmt
+    scale = (layout.k_scales_offset if is_k else layout.v_scales_offset) + (head * groups + group) * 2
+    zp = (layout.k_zps_offset if is_k else layout.v_zps_offset) + head * stride
+    zp += group if const_expr(fmt == "i8") else group // 2
+    return scale, zp
+
+
+@cute.jit
+def stage_int_group(tile, row, group, record: Int64, fallback: Int64, head,
+                    layout: cutlass.Constexpr, is_k: cutlass.Constexpr):
+    """One thread issues the compressed payload and metadata for 64 BF16 destinations.
+
+    Their eight destination vectors are exclusive to this group. Use the first
+    two or four for payload and vector four for the two aligned metadata words.
+    The containing record is 16-byte padded, including planar final heads.
+    """
+    fmt = layout.k_fmt if is_k else layout.v_fmt
+    head_bytes = layout.k_head_payload_bytes if is_k else layout.v_head_payload_bytes
+    offset = layout.k_payload_offset if is_k else layout.v_payload_offset
+    chunks = 4 if fmt == "i8" else 2
+    valid = record >= Int64(0)
+    payload = record + Int64(offset) + Int64(head) * Int64(head_bytes) + Int64(group * chunks * 16)
+    dim = group * 64
+    for c in cutlass.range_constexpr(chunks):
+        src = cutlass.select_(valid, payload + Int64(c * 16), fallback)
+        _copy_zfill(_tile_addr(tile, row, dim + c * 8), src, 16,
+                    cutlass.select_(valid, Int32(16), Int32(0)))
+    scale, zp = _meta_offsets(head, group, layout, is_k)
+    meta = _tile_addr(tile, row, dim + 32)
+    count = cutlass.select_(valid, Int32(4), Int32(0))
+    _copy_zfill(meta, cutlass.select_(valid, record + Int64(scale & ~3), fallback), 4, count)
+    _copy_zfill(meta + Int32(4), cutlass.select_(valid, record + Int64(zp & ~3), fallback), 4, count)
+
+
+@cute.jit
+def stage_int_plane(tile, bases, buf, cache, head, thread, rows: cutlass.Constexpr,
+                    threads: cutlass.Constexpr, layout: cutlass.Constexpr, is_k: cutlass.Constexpr,
+                    relative: cutlass.Constexpr = False):
+    groups = layout.k_groups_per_head if is_k else layout.v_groups_per_head
+    for i in cutlass.range_constexpr((rows * groups + threads - 1) // threads):
+        index = thread + Int32(i * threads)
+        if const_expr(rows * groups % threads == 0) or index < Int32(rows * groups):
+            row, group = index // groups, index % groups
+            record = Int64(bases[buf, row])
+            if const_expr(relative):
+                record = cutlass.select_(record >= Int64(0), Int64(cache.toint()) + record, Int64(-1))
+            stage_int_group(tile, row, group, record, Int64(cache.toint()), head, layout, is_k)
+
+
+@cute.jit
+def widen_int_plane(tile, head, thread, rows: cutlass.Constexpr, threads: cutlass.Constexpr,
+                    layout: cutlass.Constexpr, is_k: cutlass.Constexpr):
+    """Widen in place after the caller's async wait and CTA barrier.
+
+    Eight adjacent lanes own each group. Publish the BF16 tile to every MMA
+    warp before returning.
+    """
+    groups = layout.k_groups_per_head if is_k else layout.v_groups_per_head
+    fmt = layout.k_fmt if is_k else layout.v_fmt
+    # Each conditional iteration is warp-uniform for the supported attention tiles.
+    assert (rows * groups * 8) % 32 == 0 and threads % 32 == 0
+    # A decode thread can own many vectors. Keep only the current vector's
+    # addresses and unpack temporaries live across the in-place store.
+    for i in cutlass.range((rows * groups * 8 + threads - 1) // threads, unroll=1):
+        index = thread + Int32(i * threads)
+        if const_expr(rows * groups * 8 % threads == 0) or index < Int32(rows * groups * 8):
+            row, group = index // (groups * 8), (index // 8) % groups
+            lane = index % 8
+            dim = group * 64
+            scale_off, zp_off = _meta_offsets(head, group, layout, is_k)
+            scales, zps = ld_shared_v2_u32(_tile_addr(tile, row, dim + 32))
+            scale = cvt_f16_bits_to_f32(scales >> Uint32((scale_off & 2) * 8))
+            if const_expr(fmt == "i8"):
+                zp = (zps >> Uint32((zp_off & 3) * 8)) & Uint32(255)
+                addr = _tile_addr(tile, row, dim + (lane // 2) * 8) + (lane % 2) * 8
+                lo, hi = ld_shared_v2_u32(addr)
+                words = u8x8_asym_to_bf16x2x4(lo, hi, scale, zp)
+            else:
+                shift = (zp_off & 3) * 8 + (group % 2) * 4
+                zp = (zps >> Uint32(shift)) & Uint32(15)
+                addr = _tile_addr(tile, row, dim + (lane // 4) * 8) + (lane % 4) * 4
+                words = u4x8_asym_to_bf16x2x4(ld_shared_u32(addr), scale, zp)
+            # All readers of these aliased vectors belong to this warp.
+            cute.arch.sync_warp()
+            st_shared_v4_u32(_tile_addr(tile, row, dim + lane * 8), *words)
+    cute.arch.sync_threads()

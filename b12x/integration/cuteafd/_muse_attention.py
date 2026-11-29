@@ -107,17 +107,20 @@ class MuseGqaAttention(MimoGqaAttention):
               c_p: cute.TiledCopy, c_v: cute.TiledCopy, cs_q: cute.Tensor, cs_k: cute.Tensor, cs_p: cute.Tensor,
               cs_v: cute.Tensor, acc_o: cute.Tensor, softmax: Softmax, raw: cute.Tensor, raw_s: cute.Tensor,
               is_first: cutlass.Constexpr):
-        self._resolve(tile, Int32(0), lo, hi, cache, kv_step, page_table, table_base, seq_start, step_first,
-                      ring_base, key_addr, key_pos, thread)
-        cute.arch.sync_threads()
         if cutlass.const_expr(self.int_layout is not None):
-            self._load_int(key_addr, Int32(0), kv_head, s_k, s_v, thread)
-        elif cutlass.const_expr(self.scaled_records):
-            # K/V and P are not read by MMA until this ingress completes.
-            self._load_scaled(key_addr, kv_head, cache, s_k, s_v, s_p, thread)
+            self._begin_int_tile(buf, kv_head, cache, key_addr, s_k, s_v, thread)
+            if has_next:
+                self._resolve(next_tile, Int32(1) - buf, lo, hi, cache, kv_step, page_table, table_base,
+                              seq_start, step_first, ring_base, key_addr, key_pos, thread)
         else:
-            self._load_bf16(key_addr, kv_head, cache, s_k, s_v)
-        cute.arch.sync_threads()
+            self._resolve(tile, Int32(0), lo, hi, cache, kv_step, page_table, table_base, seq_start, step_first,
+                          ring_base, key_addr, key_pos, thread)
+            cute.arch.sync_threads()
+            if cutlass.const_expr(self.scaled_records):
+                self._load_scaled(key_addr, kv_head, cache, s_k, s_v, s_p, thread)
+            else:
+                self._load_bf16(key_addr, kv_head, cache, s_k, s_v)
+            cute.arch.sync_threads()
         if thread < Int32(self.qk_warps * 32):
             acc_s = cute.make_rmem_tensor(
                 tiled_mma_qk.get_slice(thread).partition_shape_C((self.tile_m, self.tile_n)), Float32)
@@ -147,7 +150,10 @@ class MuseGqaAttention(MimoGqaAttention):
                     s_p[c[0], c[1]] = BFloat16(s_mn[m, n])
                 if coords[m, 0][1] == Int32(0):
                     s_scale[coords[m, 0][0]] = row_scale[m]
-        cute.arch.sync_threads()
+        if cutlass.const_expr(self.int_layout is not None):
+            self._before_int_pv(thread, has_next, buf, kv_head, cache, key_addr, s_k, s_v)
+        else:
+            cute.arch.sync_threads()
         o_mn = layout_utils.reshape_acc_to_mn(acc_o)
         o_coords = layout_utils.reshape_acc_to_mn(
             tiled_mma_pv.get_slice(thread).partition_C(cute.make_identity_tensor((self.tile_m, self.v_head))))

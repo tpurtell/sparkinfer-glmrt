@@ -28,7 +28,7 @@ from b12x.attention._shared.cute import (
     pipeline as cute_pipeline,
 )
 from b12x.attention._shared.cute import ops as attention_ops
-from b12x.attention._shared.gqa_int_cache import load_int_head8
+from b12x.attention._shared.gqa_int_cache import load_int_head8, stage_int_group, widen_int_plane
 from b12x._lib.intrinsics import (
     get_ptr_as_int64,
     shared_ptr_to_u32,
@@ -3299,6 +3299,9 @@ class PagedForwardKernel:
         self.inline_scale_offsets = inline_scale_offsets
         self.inline_scale_stride = inline_scale_stride
         self.int_plane_layouts = int_plane_layouts
+        self.stage_int_decode = (int_plane_layouts is not None and not msa_union_tile
+                                 and traits.num_warps_kv > 1
+                                 and traits.upcast_stride_k == traits.upcast_stride_v == 16)
         if int_plane_layouts is not None and (
             not msa_block_sparse or dtype_kv != cutlass.BFloat16
             or dtype_kv_storage != cutlass.BFloat16
@@ -3967,6 +3970,14 @@ class PagedForwardKernel:
             )
 
     @cute.jit
+    def _int_decode_tile(self, stage_bytes, offset):
+        # D128, stride 16 vectors per row. In BF16 units this swizzle is
+        # exactly vec_idx ^ (row_idx % 8) from _permuted_offset_128b.
+        layout = cute.make_composed_layout(cute.make_swizzle(3, 3, 4), 0,
+            cute.make_layout((self.stage_tile_rows, 128), stride=(128, 1)))
+        return cute.make_tensor(cute.recast_ptr(stage_bytes.iterator + offset, dtype=cutlass.BFloat16), layout)
+
+    @cute.jit
     def _async_copy_paged_tile_permuted_128b(
         self,
         mCacheBytes: cute.Tensor,
@@ -3992,7 +4003,23 @@ class PagedForwardKernel:
         page_size = Int32(self.page_size)
         lane_row = lane // 8
         lane_col = lane % 8
-        if const_expr(self.msa_block_sparse):
+        if const_expr(self.stage_int_decode):
+            layout = self.int_plane_layouts[1 if fill_zero else 0]
+            tile = self._int_decode_tile(sStageBytes, stage_byte_offset)
+            page_id = (mPageTable[request_idx, page_idx] if const_expr(preloaded_page_id is None)
+                       else preloaded_page_id)
+            base = Int64(mCacheBytes.iterator.toint())
+            tid = warp_linear_idx * 32 + lane
+            for i in cutlass.range_constexpr((self.stage_tile_rows * 2 + self.traits.num_threads - 1)
+                                              // self.traits.num_threads):
+                idx = tid + Int32(i * self.traits.num_threads)
+                row, group = idx // 2, idx % 2
+                if row < Int32(self.stage_tile_rows):
+                    row_offset = Int64(tile_token_base % page_size + row) * Int64(token_stride_bytes)
+                    record = cutlass.select_((row < valid_rows) & (page_id >= 0),
+                        base + Int64(page_id) * Int64(page_stride_bytes) + row_offset, Int64(-1))
+                    stage_int_group(tile, row, group, record, base, Int32(kv_head_idx), layout, True)
+        elif const_expr(self.msa_block_sparse):
             sparse_page_id = (
                 mPageTable[request_idx, page_idx]
                 if const_expr(preloaded_page_id is None)
@@ -6018,6 +6045,10 @@ class PagedForwardKernel:
                 else:
                     cute.arch.cp_async_wait_group(0)
             cute.arch.sync_threads()
+            if const_expr(self.stage_int_decode):
+                tile = self._int_decode_tile(sKStageBytes, Int32(consume_stage_idx * k_stage_bytes))
+                widen_int_plane(tile, Int32(kv_head_idx), tidx, self.stage_tile_rows,
+                                self.traits.num_threads, self.int_plane_layouts[0], True)
             if const_expr(self.use_kv_repack):
                 _repack_fp8_tile_to_16b(
                     shared_ptr_to_u32(
@@ -6978,6 +7009,10 @@ class PagedForwardKernel:
                 elif const_expr(self.use_paged_k_tma):
                     cute.arch.cp_async_wait_group(0)
                     cute.arch.sync_threads()
+                if const_expr(self.stage_int_decode):
+                    tile = self._int_decode_tile(sVStageBytes, Int32(consume_stage_idx * v_stage_bytes))
+                    widen_int_plane(tile, Int32(kv_head_idx), tidx, self.stage_tile_rows,
+                                    self.traits.num_threads, self.int_plane_layouts[1], True)
                 if const_expr(self.use_kv_repack):
                     _repack_fp8_tile_to_16b(
                         shared_ptr_to_u32(
