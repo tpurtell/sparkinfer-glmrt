@@ -69,8 +69,9 @@ def test_residual_gate(rows):
     x = randn(rows, 8192, generator=gen).bfloat16()
     gate = (randn(8192, generator=gen) * 0.2).bfloat16()
     w = gate.float() / 0.3
-    beta = 1 / (1 + torch.exp(-w))
-    alpha = sqrt_rn(((1 / (1 + torch.exp(w))) * (1 + beta)).clamp_min(1e-3))
+    # exp in float64, rounded once: the same alpha/beta bytes on every host.
+    beta = 1 / (1 + torch.exp(-w.double()).float())
+    alpha = sqrt_rn(((1 / (1 + torch.exp(w.double()).float())) * (1 + beta)).clamp_min(1e-3))
     expected = (alpha * residual.float() + beta * x.float()).bfloat16()
     r, h, a, b = (t.cuda() for t in (residual, x, alpha, beta))
     out = torch.empty_like(r)
@@ -200,7 +201,7 @@ def test_qk_half_table_matches_full_above_million(heads):
     position, kv_heads = (1 << 20) + 137, heads // 8
     q = randn(1, heads, 64, generator=gen).bfloat16()
     k = randn(1, kv_heads, 64, generator=gen).bfloat16()
-    v = torch.randn_like(k)
+    v = randn(*k.shape, generator=gen).bfloat16()
     freq = torch.tensor(position, dtype=torch.float32) / (
         500000 ** (torch.arange(0, 64, 2).float() / 64))
     c, s = freq.cos().bfloat16(), freq.sin().bfloat16()
