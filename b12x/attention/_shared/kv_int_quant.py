@@ -79,6 +79,7 @@ from b12x._lib.compiler import (
 )
 from b12x._lib.intrinsics import (
     align_up,
+    cvt_f32_to_bf16_bits,
     div_rn_f32,
     fmax_f32,
     fmin_f32,
@@ -88,12 +89,14 @@ from b12x._lib.intrinsics import (
     ld_global_nc_v2_u32,
     ld_global_v2_u32,
     ld_global_v4_u32,
+    ld_shared_i32,
     st_global_u8,
     st_global_u16,
     st_global_u32,
     st_global_v2_f32,
     st_global_v2_u32,
     st_global_v4_u32,
+    st_shared_i32,
 )
 from b12x._lib.program_cache import register_program_cache
 from b12x._lib.utils import current_cuda_stream
@@ -395,6 +398,47 @@ def mla_record_layout(
     )
 
 
+def parse_mla_kv_cache(
+    kv_cache: str,
+    *,
+    latent_dim: int = 512,
+    rope_dim: int = 64,
+) -> MlaRecordLayout:
+    """Parse canonical MLA KV cache format strings (e.g. ``'bf16'``, ``'fp8'``,
+    ``'i8'``, ``'i8:bf16'``, ``'i8:i8'``, ``'i4'``, ``'i4:bf16'``, ``'i4:i8'``)
+    into the frozen :class:`MlaRecordLayout`."""
+    if not isinstance(kv_cache, str) or not kv_cache:
+        raise ValueError(f"kv_cache must be a non-empty string, got {kv_cache!r}")
+    if ":" in kv_cache:
+        parts = kv_cache.split(":")
+        if len(parts) != 2:
+            raise ValueError(f"invalid MLA kv_cache format {kv_cache!r}")
+        content_fmt, rope_fmt_raw = parts
+        if rope_dim == 0:
+            raise ValueError(
+                f"NoPE MLA (rope_dim=0) does not accept explicit RoPE format in {kv_cache!r}"
+            )
+        rope_fmt: str | None = rope_fmt_raw
+    else:
+        content_fmt = kv_cache
+        rope_fmt = "bf16" if rope_dim > 0 else None
+    return mla_record_layout(
+        content_fmt, rope_fmt, latent_dim=latent_dim, rope_dim=rope_dim
+    )
+
+
+def mla_kv_cache_tag(kv_cache: str | MlaRecordLayout, *, rope_dim: int = 64) -> str:
+    """Return a filesystem/symbol-safe canonical tag for an MLA KV format string or layout."""
+    lay = (
+        kv_cache
+        if isinstance(kv_cache, MlaRecordLayout)
+        else parse_mla_kv_cache(kv_cache, rope_dim=rope_dim)
+    )
+    if lay.rope_fmt is None or lay.rope_fmt == "bf16":
+        return lay.content_fmt
+    return f"{lay.content_fmt}_{lay.rope_fmt}"
+
+
 def gqa_plane_layout(kv_heads: int, head_dim: int, fmt: str) -> GqaPlaneLayout:
     """Compute payload-first 16 B-aligned layout for a single GQA/SWA plane (K or V)."""
     kv_heads = int(kv_heads)
@@ -645,6 +689,449 @@ def cvt_rni_s32_f32(x: Float32, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
+def ld_shared_u8_zext(smem_addr: Int32, *, loc=None, ip=None) -> Uint32:
+    """Load one byte from shared memory, zero-extended to u32."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
+            "ld.shared.u8 $0, [$1];",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_shared_u16_zext(smem_addr: Int32, *, loc=None, ip=None) -> Uint32:
+    """Load 16 bits from shared memory, zero-extended to u32."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
+            "ld.shared.u16 $0, [$1];",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_shared_v2_f32(smem_addr: Int32, *, loc=None, ip=None) -> Tuple[Float32, Float32]:
+    """Load 64 bits (2 x float32) from shared memory."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.shared.v2.f32 {$0, $1}, [$2];",
+        "=f,=f,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def u8x2_asym_sub_zp_to_bf16x2(
+    pair_u16: Uint32, zp: Uint32, *, loc=None, ip=None
+) -> Uint32:
+    """``prmt``-widen 2 unsigned ``u8`` codes (low 16 bits) to exact ``bf16x2(q - zp)``."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(pair_u16).ir_value(loc=loc, ip=ip),
+                Uint32(zp).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .b32 m, mz, u0, u1;
+                .reg .f32 f0, f1, fmz;
+                mov.b32 m, 0x4B000000;
+                or.b32 mz, m, $2;
+                mov.b32 fmz, mz;
+                prmt.b32 u0, $1, m, 0x7440;
+                prmt.b32 u1, $1, m, 0x7441;
+                mov.b32 f0, u0;
+                mov.b32 f1, u1;
+                sub.f32 f0, f0, fmz;
+                sub.f32 f1, f1, fmz;
+                cvt.rn.bf16x2.f32 $0, f1, f0;
+            }
+            """,
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def u8x2_asym_to_bf16x2(
+    pair_u16: Uint32, scale: Float32, zp: Uint32, *, loc=None, ip=None
+) -> Uint32:
+    """``prmt``-widen 2 unsigned ``u8`` codes (low 16 bits) to ``bf16x2((q - zp) * scale)``."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(pair_u16).ir_value(loc=loc, ip=ip),
+                Float32(scale).ir_value(loc=loc, ip=ip),
+                Uint32(zp).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .b32 m, mz, u0, u1;
+                .reg .f32 f0, f1, fmz;
+                mov.b32 m, 0x4B000000;
+                or.b32 mz, m, $3;
+                mov.b32 fmz, mz;
+                prmt.b32 u0, $1, m, 0x7440;
+                prmt.b32 u1, $1, m, 0x7441;
+                mov.b32 f0, u0;
+                mov.b32 f1, u1;
+                sub.f32 f0, f0, fmz;
+                sub.f32 f1, f1, fmz;
+                mul.rn.f32 f0, f0, $2;
+                mul.rn.f32 f1, f1, $2;
+                cvt.rn.bf16x2.f32 $0, f1, f0;
+            }
+            """,
+            "=r,r,f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def u4x2_asym_sub_zp_to_bf16x2(
+    byte_u8: Uint32, zp: Uint32, *, loc=None, ip=None
+) -> Uint32:
+    """``prmt``-widen 2 packed ``u4`` nibbles in low byte to exact ``bf16x2(q - zp)``."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(byte_u8).ir_value(loc=loc, ip=ip),
+                Uint32(zp).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .b32 lo, hi, m, mz, u0, u1;
+                .reg .f32 f0, f1, fmz;
+                and.b32 lo, $1, 0x0F;
+                shr.b32 hi, $1, 4;
+                and.b32 hi, hi, 0x0F;
+                mov.b32 m, 0x4B000000;
+                or.b32 mz, m, $2;
+                mov.b32 fmz, mz;
+                or.b32 u0, m, lo;
+                or.b32 u1, m, hi;
+                mov.b32 f0, u0;
+                mov.b32 f1, u1;
+                sub.f32 f0, f0, fmz;
+                sub.f32 f1, f1, fmz;
+                cvt.rn.bf16x2.f32 $0, f1, f0;
+            }
+            """,
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def u4x2_asym_to_bf16x2(
+    byte_u8: Uint32, scale: Float32, zp: Uint32, *, loc=None, ip=None
+) -> Uint32:
+    """``prmt``-widen 2 packed ``u4`` nibbles in low byte to ``bf16x2((q - zp) * scale)``."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(byte_u8).ir_value(loc=loc, ip=ip),
+                Float32(scale).ir_value(loc=loc, ip=ip),
+                Uint32(zp).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .b32 lo, hi, m, mz, u0, u1;
+                .reg .f32 f0, f1, fmz;
+                and.b32 lo, $1, 0x0F;
+                shr.b32 hi, $1, 4;
+                and.b32 hi, hi, 0x0F;
+                mov.b32 m, 0x4B000000;
+                or.b32 mz, m, $3;
+                mov.b32 fmz, mz;
+                or.b32 u0, m, lo;
+                or.b32 u1, m, hi;
+                mov.b32 f0, u0;
+                mov.b32 f1, u1;
+                sub.f32 f0, f0, fmz;
+                sub.f32 f1, f1, fmz;
+                mul.rn.f32 f0, f0, $2;
+                mul.rn.f32 f1, f1, $2;
+                cvt.rn.bf16x2.f32 $0, f1, f0;
+            }
+            """,
+            "=r,r,f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def u8x2_rope_to_bf16x2(
+    pair_u16: Uint32, scale: Float32, offset: Float32, *, loc=None, ip=None
+) -> Uint32:
+    """``prmt``-widen 2 unsigned ``u8`` RoPE codes (low 16 bits) to ``bf16x2(fma(q, s, o))``."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(pair_u16).ir_value(loc=loc, ip=ip),
+                Float32(scale).ir_value(loc=loc, ip=ip),
+                Float32(offset).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .b32 m, u0, u1;
+                .reg .f32 f0, f1;
+                mov.b32 m, 0x4B000000;
+                prmt.b32 u0, $1, m, 0x7440;
+                prmt.b32 u1, $1, m, 0x7441;
+                mov.b32 f0, u0;
+                mov.b32 f1, u1;
+                sub.f32 f0, f0, 0f4B000000;
+                sub.f32 f1, f1, 0f4B000000;
+                fma.rn.f32 f0, f0, $2, $3;
+                fma.rn.f32 f1, f1, $2, $3;
+                cvt.rn.bf16x2.f32 $0, f1, f0;
+            }
+            """,
+            "=r,r,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def u8x4_asym_sub_zp_to_bf16x2x2(
+    word: Uint32, zp: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32]:
+    """``prmt``-widen 4 unsigned ``u8`` codes in one ``u32`` to 2 exact ``bf16x2(q - zp)`` words."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Uint32(zp).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 m, mz, u0, u1, u2, u3;
+            .reg .f32 f0, f1, f2, f3, fmz;
+            mov.b32 m, 0x4B000000;
+            or.b32 mz, m, $3;
+            mov.b32 fmz, mz;
+            prmt.b32 u0, $2, m, 0x7440;
+            prmt.b32 u1, $2, m, 0x7441;
+            prmt.b32 u2, $2, m, 0x7442;
+            prmt.b32 u3, $2, m, 0x7443;
+            mov.b32 f0, u0;
+            mov.b32 f1, u1;
+            mov.b32 f2, u2;
+            mov.b32 f3, u3;
+            sub.f32 f0, f0, fmz;
+            sub.f32 f1, f1, fmz;
+            sub.f32 f2, f2, fmz;
+            sub.f32 f3, f3, fmz;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+            cvt.rn.bf16x2.f32 $1, f3, f2;
+        }
+        """,
+        "=r,=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def u4x8_asym_sub_zp_to_bf16x2x4(
+    word: Uint32, zp: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """``prmt``-widen 8 packed ``u4`` codes in one ``u32`` to 4 exact ``bf16x2(q - zp)`` words."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Uint32(zp).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 xlo, xhi, m, mz, u0, u1, u2, u3, u4, u5, u6, u7;
+            .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7, fmz;
+            and.b32 xlo, $4, 0x0F0F0F0F;
+            shr.b32 xhi, $4, 4;
+            and.b32 xhi, xhi, 0x0F0F0F0F;
+            mov.b32 m, 0x4B000000;
+            or.b32 mz, m, $5;
+            mov.b32 fmz, mz;
+            prmt.b32 u0, xlo, m, 0x7440;
+            prmt.b32 u1, xhi, m, 0x7440;
+            prmt.b32 u2, xlo, m, 0x7441;
+            prmt.b32 u3, xhi, m, 0x7441;
+            prmt.b32 u4, xlo, m, 0x7442;
+            prmt.b32 u5, xhi, m, 0x7442;
+            prmt.b32 u6, xlo, m, 0x7443;
+            prmt.b32 u7, xhi, m, 0x7443;
+            mov.b32 f0, u0;
+            mov.b32 f1, u1;
+            mov.b32 f2, u2;
+            mov.b32 f3, u3;
+            mov.b32 f4, u4;
+            mov.b32 f5, u5;
+            mov.b32 f6, u6;
+            mov.b32 f7, u7;
+            sub.f32 f0, f0, fmz;
+            sub.f32 f1, f1, fmz;
+            sub.f32 f2, f2, fmz;
+            sub.f32 f3, f3, fmz;
+            sub.f32 f4, f4, fmz;
+            sub.f32 f5, f5, fmz;
+            sub.f32 f6, f6, fmz;
+            sub.f32 f7, f7, fmz;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+            cvt.rn.bf16x2.f32 $1, f3, f2;
+            cvt.rn.bf16x2.f32 $2, f5, f4;
+            cvt.rn.bf16x2.f32 $3, f7, f6;
+        }
+        """,
+        "=r,=r,=r,=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def u8x4_per_elem_asym_to_bf16x2x2(
+    word: Uint32,
+    s0: Float32,
+    s1: Float32,
+    s2: Float32,
+    s3: Float32,
+    z0: Uint32,
+    z1: Uint32,
+    z2: Uint32,
+    z3: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Uint32, Uint32]:
+    """``prmt``-widen 4 unsigned ``u8`` codes from 4 distinct tokens (e.g. from
+    ``ldmatrix_m16n16x1_trans_b8``) with per-token ``(s_i, z_i)`` into 2 ``bf16x2`` words."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Float32(s0).ir_value(loc=loc, ip=ip),
+            Float32(s1).ir_value(loc=loc, ip=ip),
+            Float32(s2).ir_value(loc=loc, ip=ip),
+            Float32(s3).ir_value(loc=loc, ip=ip),
+            Uint32(z0).ir_value(loc=loc, ip=ip),
+            Uint32(z1).ir_value(loc=loc, ip=ip),
+            Uint32(z2).ir_value(loc=loc, ip=ip),
+            Uint32(z3).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 m, mz0, mz1, mz2, mz3, u0, u1, u2, u3;
+            .reg .f32 f0, f1, f2, f3, fmz0, fmz1, fmz2, fmz3;
+            mov.b32 m, 0x4B000000;
+            or.b32 mz0, m, $7;
+            or.b32 mz1, m, $8;
+            or.b32 mz2, m, $9;
+            or.b32 mz3, m, $10;
+            mov.b32 fmz0, mz0;
+            mov.b32 fmz1, mz1;
+            mov.b32 fmz2, mz2;
+            mov.b32 fmz3, mz3;
+            prmt.b32 u0, $2, m, 0x7440;
+            prmt.b32 u1, $2, m, 0x7441;
+            prmt.b32 u2, $2, m, 0x7442;
+            prmt.b32 u3, $2, m, 0x7443;
+            mov.b32 f0, u0;
+            mov.b32 f1, u1;
+            mov.b32 f2, u2;
+            mov.b32 f3, u3;
+            sub.f32 f0, f0, fmz0;
+            sub.f32 f1, f1, fmz1;
+            sub.f32 f2, f2, fmz2;
+            sub.f32 f3, f3, fmz3;
+            mul.rn.f32 f0, f0, $3;
+            mul.rn.f32 f1, f1, $4;
+            mul.rn.f32 f2, f2, $5;
+            mul.rn.f32 f3, f3, $6;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+            cvt.rn.bf16x2.f32 $1, f3, f2;
+        }
+        """,
+        "=r,=r,r,f,f,f,f,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def ld_global_nc_u16(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
     """Load 16 bits from global memory via non-coherent cache (.nc), zero-extended."""
     return Uint32(
@@ -653,7 +1140,7 @@ def ld_global_nc_u16(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
             [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
             "ld.global.nc.u16 $0, [$1];",
             "=r,l",
-            has_side_effects=False,
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -670,7 +1157,7 @@ def ld_global_nc_v2_f32(base_ptr: Int64, *, loc=None, ip=None) -> Tuple[Float32,
         [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
         "ld.global.nc.v2.f32 {$0, $1}, [$2];",
         "=f,=f,l",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -1209,6 +1696,108 @@ def _zero_byte_range(
             idx = Int32(it * 32) + lane
             if idx < Int32(num_bytes):
                 st_global_u8(record_ptr + Int64(start_offset) + idx.to(Int64), Uint8(0))
+
+
+@cute.jit
+def store_mla_int_latent_group64(
+    record_ptr: Int64,
+    v0: Float32,
+    v1: Float32,
+    warp_id: Int32,
+    lane: Int32,
+    zp_smem_addr: Int32,
+    *,
+    layout: MlaRecordLayout,
+):
+    """Warp-cooperative packer for one 64-dim MLA latent group (8 warps x 32 lanes = 512 dims).
+
+    Lane ``l`` of warp ``warp_id`` holds contiguous pair ``(warp_id*64 + 2*l, warp_id*64 + 2*l + 1)``.
+    For ``i4``, stores per-group zero points into ``zp_smem_addr[warp_id]`` (8 x i32 = 32 B) so
+    :func:`finish_mla_int_i4_zps` can pack pairs race-free after a CTA barrier.
+    """
+    qmax: cutlass.Constexpr = KV_INT8_QMAX if layout.content_fmt == "i8" else KV_INT4_QMAX
+    group_payload_bytes: cutlass.Constexpr = 64 if layout.content_fmt == "i8" else 32
+    q0, q1, s_bits, zp = quantize_group64_asym(v0, v1, qmax)
+    dst_payload = (
+        record_ptr
+        + Int64(layout.latent_payload_offset)
+        + warp_id.to(Int64) * Int64(group_payload_bytes)
+    )
+    if const_expr(layout.content_fmt == "i8"):
+        store_group64_u8_pairs(dst_payload, q0, q1, lane)
+    else:
+        store_group64_u4_pairs(dst_payload, q0, q1, lane)
+    if lane == Int32(0):
+        st_global_u16(
+            record_ptr + Int64(layout.latent_scales_offset) + warp_id.to(Int64) * Int64(2),
+            s_bits,
+        )
+        if const_expr(layout.content_fmt == "i8"):
+            st_global_u8(
+                record_ptr + Int64(layout.latent_zps_offset) + warp_id.to(Int64),
+                Uint8(zp & Int32(0xFF)),
+            )
+        else:
+            st_shared_i32(zp_smem_addr + warp_id * Int32(4), zp)
+
+
+@cute.jit
+def finish_mla_int_i4_zps(
+    record_ptr: Int64,
+    tid: Int32,
+    zp_smem_addr: Int32,
+    *,
+    layout: MlaRecordLayout,
+):
+    """After a CTA barrier following :func:`store_mla_int_latent_group64`, pack ``i4`` ZP pairs."""
+    if const_expr(layout.content_fmt == "i4"):
+        num_pairs: cutlass.Constexpr = (layout.latent_groups + 1) // 2
+        if tid < Int32(num_pairs):
+            z0 = ld_shared_i32(zp_smem_addr + (tid * Int32(2)) * Int32(4))
+            z1 = Int32(0)
+            if tid * Int32(2) + Int32(1) < Int32(layout.latent_groups):
+                z1 = ld_shared_i32(zp_smem_addr + (tid * Int32(2) + Int32(1)) * Int32(4))
+            zp_byte = Uint8((z0 & Int32(0xF)) | ((z1 & Int32(0xF)) << Int32(4)))
+            st_global_u8(record_ptr + Int64(layout.latent_zps_offset) + tid.to(Int64), zp_byte)
+
+
+@cute.jit
+def store_mla_rope_and_pad(
+    record_ptr: Int64,
+    r0: Float32,
+    r1: Float32,
+    lane: Int32,
+    *,
+    layout: MlaRecordLayout,
+    strided32: cutlass.Constexpr = False,
+):
+    """Single-warp (32-lane) MLA RoPE writer + gap/tail zeroing for ``MlaRecordLayout``.
+
+    Inputs ``r0, r1`` should already be BF16-quantized FP32 values (i.e. ``Float32(x.to(BFloat16))``)
+    so fused writers match ``pack_mla_record_torch`` bit-for-bit.
+    When ``strided32=False``, lane ``l`` holds ``(2*l, 2*l+1)``; when ``True``, ``(l, l+32)``.
+    """
+    if const_expr(layout.rope_fmt == "bf16"):
+        dst_rope = record_ptr + Int64(layout.rope_payload_offset)
+        b0 = cvt_f32_to_bf16_bits(r0)
+        b1 = cvt_f32_to_bf16_bits(r1)
+        if const_expr(strided32):
+            st_global_u16(dst_rope + lane.to(Int64) * Int64(2), b0)
+            st_global_u16(dst_rope + (lane + Int32(32)).to(Int64) * Int64(2), b1)
+        else:
+            packed = (b0 & Uint32(0xFFFF)) | ((b1 & Uint32(0xFFFF)) << Uint32(16))
+            st_global_u32(dst_rope + lane.to(Int64) * Int64(4), packed)
+    elif const_expr(layout.rope_fmt == "i8"):
+        dst_rope = record_ptr + Int64(layout.rope_payload_offset)
+        rq0, rq1, r_scale, r_offset = quantize_group64_rope_i8(r0, r1)
+        if const_expr(strided32):
+            store_group64_u8_strided32(dst_rope, rq0, rq1, lane)
+        else:
+            store_group64_u8_pairs(dst_rope, rq0, rq1, lane)
+        if lane == Int32(0):
+            st_global_v2_f32(record_ptr + Int64(layout.rope_meta_offset), r_scale, r_offset)
+    _zero_byte_range(record_ptr, layout.rope_meta_gap_offset, layout.rope_meta_gap_bytes, lane)
+    _zero_byte_range(record_ptr, layout.unaligned_bytes, layout.pad_bytes, lane)
 
 
 # =============================================================================
@@ -2054,11 +2643,19 @@ def _slot_cutlass_dtype(slots: torch.Tensor):
     raise TypeError(f"slots must be int32 or int64, got {slots.dtype}")
 
 
+def _live_data_ptr(tensor: torch.Tensor) -> int:
+    """Return ``tensor.data_ptr()`` for real tensors, or ``0`` under FakeTensorMode."""
+    if hasattr(tensor, "fake_mode"):
+        return 0
+    return int(tensor.data_ptr())
+
+
 def _validate_aligned_bf16(tensor: torch.Tensor, name: str) -> None:
     """Validate 16 B base-pointer and row-stride alignment before assumed_align=16 loads/stores."""
-    if tensor.data_ptr() % KV_RECORD_ALIGN != 0:
+    ptr = _live_data_ptr(tensor)
+    if ptr != 0 and ptr % KV_RECORD_ALIGN != 0:
         raise ValueError(
-            f"{name} base pointer ({tensor.data_ptr()}) must be {KV_RECORD_ALIGN}-byte aligned"
+            f"{name} base pointer ({ptr}) must be {KV_RECORD_ALIGN}-byte aligned"
         )
     if (int(tensor.stride(0)) * 2) % KV_RECORD_ALIGN != 0:
         raise ValueError(
@@ -2072,8 +2669,9 @@ def _validate_slots(slots: torch.Tensor, expected_len: int | None = None) -> Non
     if expected_len is not None and slots.shape[0] != expected_len:
         raise ValueError(f"slots length ({slots.shape[0]}) must match token count ({expected_len})")
     align = 8 if slots.dtype == torch.int64 else 4
-    if slots.data_ptr() % align != 0:
-        raise ValueError(f"slots base pointer ({slots.data_ptr()}) must be {align}-byte aligned")
+    ptr = _live_data_ptr(slots)
+    if ptr != 0 and ptr % align != 0:
+        raise ValueError(f"slots base pointer ({ptr}) must be {align}-byte aligned")
 
 
 def _validate_cache_pool(kv_cache: torch.Tensor, record_bytes: int) -> tuple[int, int, int]:
@@ -2081,9 +2679,10 @@ def _validate_cache_pool(kv_cache: torch.Tensor, record_bytes: int) -> tuple[int
     ``(page_size, page_stride_bytes, slot_capacity)``."""
     if kv_cache.dtype != torch.uint8 or kv_cache.ndim != 3:
         raise TypeError("kv_cache must be a 3D uint8 tensor [num_pages, page_size, record_bytes]")
-    if kv_cache.data_ptr() % KV_RECORD_ALIGN != 0:
+    ptr = _live_data_ptr(kv_cache)
+    if ptr != 0 and ptr % KV_RECORD_ALIGN != 0:
         raise ValueError(
-            f"kv_cache base pointer ({kv_cache.data_ptr()}) must be {KV_RECORD_ALIGN}-byte aligned"
+            f"kv_cache base pointer ({ptr}) must be {KV_RECORD_ALIGN}-byte aligned"
         )
     if kv_cache.stride(2) != 1 or kv_cache.shape[2] != record_bytes:
         raise ValueError(
@@ -3127,17 +3726,23 @@ __all__ = [
     "dequantize_group64_asym_torch",
     "dequantize_group64_rope_i8_torch",
     "f32_to_fp16_rp_torch",
+    "finish_mla_int_i4_zps",
     "fma_rn_f32_torch",
     "gqa_plane_layout",
     "gqa_record_layout",
     "kv_int_quant_cache_size",
     "ld_global_nc_u16",
     "ld_global_nc_v2_f32",
+    "ld_shared_u16_zext",
+    "ld_shared_u8_zext",
+    "ld_shared_v2_f32",
+    "mla_kv_cache_tag",
     "mla_record_layout",
     "pack_gqa_int_kv",
     "pack_gqa_record_torch",
     "pack_mla_int_kv",
     "pack_mla_record_torch",
+    "parse_mla_kv_cache",
     "quantize_group64_asym",
     "quantize_group64_asym_torch",
     "quantize_group64_rope_i8",
@@ -3151,9 +3756,19 @@ __all__ = [
     "store_group64_u4_strided32",
     "store_group64_u8_pairs",
     "store_group64_u8_strided32",
+    "store_mla_int_latent_group64",
+    "store_mla_rope_and_pad",
     "u4x16_asym_to_bf16x2x8",
+    "u4x2_asym_sub_zp_to_bf16x2",
+    "u4x2_asym_to_bf16x2",
+    "u4x8_asym_sub_zp_to_bf16x2x4",
     "u4x8_asym_to_bf16x2x4",
+    "u8x2_asym_sub_zp_to_bf16x2",
+    "u8x2_asym_to_bf16x2",
+    "u8x2_rope_to_bf16x2",
+    "u8x4_asym_sub_zp_to_bf16x2x2",
     "u8x4_asym_to_bf16x2x2",
+    "u8x4_per_elem_asym_to_bf16x2x2",
     "u8x4_rope_to_bf16x2x2",
     "u8x8_asym_to_bf16x2x4",
     "u8x8_rope_to_bf16x2x4",

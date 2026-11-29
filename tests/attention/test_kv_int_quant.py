@@ -1170,7 +1170,8 @@ def test_tie_rounding_vs_m0_rni_x_over_s_plus_zp() -> None:
     """Reconcile K1's frozen ``clamp(rni(x/s) + zp, 0, qmax)`` vs M0's ``clamp(rni(x/s + zp), 0, qmax)``.
 
     Both preserve exact zero and satisfy ``|x - x_hat| <= 0.5*s + bf16_eps``; they differ only by
-    <= 1 code on exact half-integer ties with odd ``zp`` (~0.02% of random BF16 codes).
+    <= 1 code on exact half-integer ties with odd ``zp`` (~0.03-0.04% on normal data, up to
+    ~0.41% on tiny-group data).
     """
     gen = torch.Generator(device="cpu").manual_seed(777)
     x = (torch.randn((2048, 64), generator=gen) * 3.5 + 0.4).to(torch.bfloat16)
