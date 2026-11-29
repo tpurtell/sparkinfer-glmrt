@@ -9,6 +9,7 @@ import cutlass.cute as cute
 from cutlass import Int32, Int64
 
 from ..conftest import require_b12x
+from b12x.integration.cuteafd._fp8_weights import FP8_DECODE_ROWS
 from .test_cuteafd_glmf_kda_w8_aot import _quant_rows
 from .test_cuteafd_glmf_split_w8_aot import case
 
@@ -20,7 +21,8 @@ class _ProjectionOracle:
     @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, s: cute.Pointer, out: cute.Pointer,
                  scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.projection(x, w, s, out, rows, Int32(32), Int64(scratch.toint()), stream)
+        # The engine's decode gate: every width up to the program capacity runs the GEMV route.
+        self.projection(x, w, s, out, rows, Int32(FP8_DECODE_ROWS), Int64(scratch.toint()), stream)
 
 
 def _guarded(rows, width):

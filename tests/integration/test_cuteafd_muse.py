@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import torch
 from ..conftest import require_b12x
+from .._reference.host_stable import randn, sqrt_rn
 
 ROWS = (1, 16, 80, 2752, 4096)
 
@@ -27,7 +28,7 @@ def _canonical_norm(x, eps=1e-5):
     total = torch.zeros(work.shape[0])
     for warp in range(8):
         total = total + lanes[:, warp, 0]
-    inv = 1.0 / ((total / width) + eps).sqrt()
+    inv = 1.0 / sqrt_rn((total / width) + eps)
     return (work * inv[:, None]).reshape_as(x)
 
 
@@ -64,12 +65,12 @@ def test_residual_gate(rows):
     require_b12x()
     from b12x.integration.cuteafd.muse import compile_residual_gate_aot
     gen = torch.Generator().manual_seed(31)
-    residual = torch.randn(rows, 8192, generator=gen).bfloat16()
-    x = torch.randn(rows, 8192, generator=gen).bfloat16()
-    gate = (torch.randn(8192, generator=gen) * 0.2).bfloat16()
+    residual = randn(rows, 8192, generator=gen).bfloat16()
+    x = randn(rows, 8192, generator=gen).bfloat16()
+    gate = (randn(8192, generator=gen) * 0.2).bfloat16()
     w = gate.float() / 0.3
     beta = 1 / (1 + torch.exp(-w))
-    alpha = ((1 / (1 + torch.exp(w))) * (1 + beta)).clamp_min(1e-3).sqrt()
+    alpha = sqrt_rn(((1 / (1 + torch.exp(w))) * (1 + beta)).clamp_min(1e-3))
     expected = (alpha * residual.float() + beta * x.float()).bfloat16()
     r, h, a, b = (t.cuda() for t in (residual, x, alpha, beta))
     out = torch.empty_like(r)
@@ -88,8 +89,8 @@ def test_route_select(rows):
     require_b12x()
     from b12x.integration.cuteafd.muse import compile_route_select_aot
     gen = torch.Generator().manual_seed(32)
-    logits = torch.randn(rows, 256, generator=gen)
-    bias = torch.randn(256, generator=gen) * 0.01
+    logits = randn(rows, 256, generator=gen)
+    bias = randn(256, generator=gen) * 0.01
     logits[0] = 0
     bias[:16] = 0.25
     # Rust f32::exp uses scalar libm expf, unlike Torch CPU's vector exp.
@@ -131,8 +132,8 @@ def test_qk_norm_rope(rows, kind, heads):
     from b12x.integration.cuteafd.muse import compile_qk_norm_rope_aot
     gen = torch.Generator().manual_seed(33)
     kv_heads = heads // 8
-    q = torch.randn(rows, heads, 64, generator=gen).bfloat16()
-    k = torch.randn(rows, kv_heads, 64, generator=gen).bfloat16()
+    q = randn(rows, heads, 64, generator=gen).bfloat16()
+    k = randn(rows, kv_heads, 64, generator=gen).bfloat16()
     # Include signed zeros, NaNs and subnormals: V is a bitwise copy, not math.
     v = torch.randint(-32768, 32768, (rows, kv_heads, 64), generator=gen,
                       dtype=torch.int16).view(torch.bfloat16)
@@ -197,8 +198,8 @@ def test_qk_half_table_matches_full_above_million(heads):
     from b12x.integration.cuteafd.muse import compile_qk_norm_rope_aot
     gen = torch.Generator().manual_seed(133)
     position, kv_heads = (1 << 20) + 137, heads // 8
-    q = torch.randn(1, heads, 64, generator=gen).bfloat16()
-    k = torch.randn(1, kv_heads, 64, generator=gen).bfloat16()
+    q = randn(1, heads, 64, generator=gen).bfloat16()
+    k = randn(1, kv_heads, 64, generator=gen).bfloat16()
     v = torch.randn_like(k)
     freq = torch.tensor(position, dtype=torch.float32) / (
         500000 ** (torch.arange(0, 64, 2).float() / 64))
@@ -230,8 +231,8 @@ def test_attention_output(rows):
     require_b12x()
     from b12x.integration.cuteafd.muse import compile_attention_output_aot
     gen = torch.Generator().manual_seed(34)
-    x = torch.randn(rows, 128, 64, generator=gen).bfloat16()
-    gate = torch.randn(rows, 128, 64, generator=gen).bfloat16()
+    x = randn(rows, 128, 64, generator=gen).bfloat16()
+    gate = randn(rows, 128, 64, generator=gen).bfloat16()
     norm = _canonical_norm(x).bfloat16()
     expected = norm * gate.sigmoid()
     xd, gd = x.cuda(), gate.cuda()
@@ -251,8 +252,8 @@ def test_row_norms(rows, op):
     from b12x.integration.cuteafd.muse import NORMS, compile_norm_aot
     width, mode, eps = NORMS[op]
     gen = torch.Generator().manual_seed(36)
-    x = torch.randn(rows, width, generator=gen).bfloat16()
-    weight = (torch.randn(width, generator=gen) * 0.1).bfloat16()
+    x = randn(rows, width, generator=gen).bfloat16()
+    weight = (randn(width, generator=gen) * 0.1).bfloat16()
     scale = (1 + weight).float()
     source = (x.float() * scale).bfloat16() if mode == "input_scaled" else x
     expected = _canonical_norm(source, eps)
@@ -299,8 +300,8 @@ def test_native_f32_router(rows):
     require_b12x()
     from b12x.integration.cuteafd.muse import compile_router_aot
     gen = torch.Generator().manual_seed(37)
-    x = torch.randn(rows, 8192, generator=gen).bfloat16()
-    weight = torch.randn(256, 8192, generator=gen) * 0.01
+    x = randn(rows, 8192, generator=gen).bfloat16()
+    weight = randn(256, 8192, generator=gen) * 0.01
     # The checkpoint's low F32 bits must influence the result.
     expected = x.float() @ weight.T
     xd, wd = x.cuda(), weight.cuda()
@@ -333,8 +334,8 @@ def _router_bits(out):
 
 def _router_inputs(rows, seed=37):
     gen = torch.Generator().manual_seed(seed)
-    return (torch.randn(rows, 8192, generator=gen).bfloat16().cuda(),
-            (torch.randn(256, 8192, generator=gen) * 0.01).cuda())
+    return (randn(rows, 8192, generator=gen).bfloat16().cuda(),
+            (randn(256, 8192, generator=gen) * 0.01).cuda())
 
 
 @pytest.mark.parametrize("rows", ROUTER_ROWS)
@@ -444,9 +445,9 @@ def test_attention_oracle_and_unit_invariance(kind, history, heads):
     gen = torch.Generator().manual_seed(35)
     rows, kv_heads, ring_rows = 17, heads // 8, 6144
     end = history + rows
-    query = torch.randn(rows, heads, 64, generator=gen).bfloat16().cuda()
-    keys = torch.randn(end, kv_heads, 64, generator=gen).bfloat16()
-    values = torch.randn(end, kv_heads, 64, generator=gen).bfloat16()
+    query = randn(rows, heads, 64, generator=gen).bfloat16().cuda()
+    keys = randn(end, kv_heads, 64, generator=gen).bfloat16()
+    values = randn(end, kv_heads, 64, generator=gen).bfloat16()
     records = torch.cat((keys.flatten(1), values.flatten(1)), -1).cuda()
     positions = torch.arange(history, end, dtype=torch.int64, device="cuda")
     scratch = torch.empty(1024, dtype=torch.uint8, device="cuda")
