@@ -2078,7 +2078,9 @@ class UnifiedDecodeKernel:
                                     kv_fp8_b + entry * Int32(staged_kv_stride) + offset,
                                     Uint32(0),
                                 )
-                if cutlass.const_expr(not t.packed_bf16_decode):
+                if cutlass.const_expr(not t.packed_bf16_decode and not self.int_ring):
+                    # Orders the masked-row stores above before QK reads; the
+                    # int ring writes nothing here.
                     cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
 
                 # P10f: GLM keeps RAW e4m3 K/V (no S0b dequant+requant -- that
