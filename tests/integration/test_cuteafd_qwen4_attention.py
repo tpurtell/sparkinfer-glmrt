@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from ..conftest import require_module, require_mount
 
 SNAPSHOT = Path(os.environ.get(
     "CUTEAFD_QWEN4_SNAPSHOT",
@@ -62,16 +63,17 @@ def rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 def _modeling():
-    try:
-        from transformers.models.qwen4_exp import modeling_qwen4_exp as ref
-    except ImportError:
-        pytest.skip("transformers with qwen4_exp is not importable")
+    # Skip only when transformers is absent; an installed build without
+    # qwen4_exp, or one that fails to import, is a real failure.
+    require_module("transformers")
+    from transformers.models.qwen4_exp import modeling_qwen4_exp as ref
     return ref
 
 
 @lru_cache(maxsize=1)
 def config():
     ref = _modeling()
+    require_module("transformers")
     from transformers import AutoConfig
 
     cfg = AutoConfig.from_pretrained(SNAPSHOT).text_config
@@ -108,6 +110,7 @@ def text_tokens() -> list[int]:
     parts = []
     for path in sorted((root / "b12x" / "integration" / "cuteafd").glob("*.py"))[:12]:
         parts.append(path.read_text())
+    require_mount(SNAPSHOT)
     tok = Tokenizer.from_file(str(SNAPSHOT / "tokenizer.json"))
     return tok.encode("\n\n".join(parts), add_special_tokens=False).ids
 

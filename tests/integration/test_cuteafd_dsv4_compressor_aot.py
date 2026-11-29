@@ -19,6 +19,8 @@ import torch
 from ..conftest import require_b12x
 from ._cuteafd import assert_bitwise, check_export, checkpoint_tensor, cosine, has_checkpoint
 
+pytestmark = pytest.mark.requires_sm120(reason="coordinator program: exported and qualified on SM120 only")
+
 EPS = 1.0e-6
 C4_PAGE_BYTES = 37_440
 C128_PAGE_BYTES = 1_728

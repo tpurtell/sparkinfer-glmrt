@@ -8,11 +8,13 @@ import numpy as np
 import torch
 from PIL import Image
 from .step5_processor_vendor import construct
+from ..conftest import require_env, require_module
 
 
 def test_checkpoint_selected_step5_processor_uses_actual_global_and_local_filter():
+    require_module("transformers")
     from transformers import PreTrainedTokenizerFast
-    snapshot=Path(os.environ["CUTEAFD_PE_STEP5_SNAPSHOT"])
+    snapshot=Path(require_env("CUTEAFD_PE_STEP5_SNAPSHOT"))
     cfg=json.loads((snapshot/"config.json").read_text())
     assert cfg["model_type"]=="step5_vl"
     tokenizer=PreTrainedTokenizerFast(tokenizer_file=str(snapshot/"tokenizer.json"))
@@ -24,7 +26,7 @@ def test_checkpoint_selected_step5_processor_uses_actual_global_and_local_filter
         filters.append(resize.interpolation.value)
     print(f"STEP5_PROCESSOR filters={filters} global={chosen.image_size} local={chosen.patch_size}",flush=True)
     assert filters==["bilinear","bilinear"]
-    root=Path(os.environ["CUTEAFD_PE_REAL_IMAGES"])
+    root=Path(require_env("CUTEAFD_PE_REAL_IMAGES"))
     files=sorted(root.glob("*.png"))+sorted(root.glob("*.jpg"))
     image=max((Image.open(path).convert("RGB") for path in files),key=lambda value:max(value.size))
     # Actual natural fixture already has a long side>728 and triggers crops.

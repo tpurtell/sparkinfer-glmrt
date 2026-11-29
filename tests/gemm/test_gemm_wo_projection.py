@@ -29,6 +29,8 @@ from tests._reference.helpers import require_b12x
 from b12x.gemm import wo_projection as wo
 from b12x.preparation import PreparationSession, PreparedCall
 
+pytestmark = pytest.mark.requires_sm120(reason="coordinator program: exported and qualified on SM120 only")
+
 
 def _assert_close_bf16(actual: torch.Tensor, expected: torch.Tensor) -> None:
     torch.testing.assert_close(

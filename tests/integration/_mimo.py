@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from ..conftest import require_module
 
 REPO = "XiaomiMiMo/MiMo-V2.6-Flash-MOPD"
 GOLDEN = Path(os.environ.get("CUTEAFD_MIMO_GOLDEN", "/golden"))
@@ -164,6 +165,7 @@ def checkpoint_config() -> dict:
 
 @lru_cache(maxsize=1)
 def config():
+    require_module("transformers")
     from transformers.models.mimo_v2_flash import MiMoV2FlashConfig
 
     raw = checkpoint_config()
@@ -221,6 +223,7 @@ def reference_module(cls_name: str, *args, prefix: str, device="cuda", fp32: tup
     (parameters named in ``fp32`` stay FP32, as the checkpoint stores them).
     A fused ``qkv_proj`` feeds the module's q/k/v projections through
     ``fused_qkv``."""
+    require_module("transformers")
     from transformers.models.mimo_v2_flash import modeling_mimo_v2_flash as ref
 
     torch.set_default_dtype(torch.bfloat16)
@@ -267,6 +270,7 @@ def cos_sin(positions: int, kind: str, device="cuda", theta: float | None = None
 
 def reference_rope(positions: torch.Tensor, kind: str, dtype=torch.bfloat16):
     """(cos, sin) exactly as MiMoV2FlashRotaryEmbedding returns them, [1, T, 64]."""
+    require_module("transformers")
     from transformers.models.mimo_v2_flash import modeling_mimo_v2_flash as ref
 
     rotary = ref.MiMoV2FlashRotaryEmbedding(config=config()).to(positions.device)

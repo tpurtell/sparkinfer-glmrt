@@ -14,6 +14,7 @@ import pytest
 import torch
 
 from b12x.integration.cuteafd import kimi_mla as mla
+from ..conftest import require_mount
 
 
 SCORE_SCALE = 192 ** -0.5 * 1.3465735902799727 ** 2
@@ -193,6 +194,8 @@ def test_draft_real_weights_gpu_hf_eager_absorption_and_output(kv_cache, candida
         pytest.skip("DFlash2 checkpoint not mounted")
     # Execute only the pinned, reviewed HF eager attention definition, not
     # checkpoint Python. Keeping the oracle expanded detects absorption errors.
+    if "CUTEAFD_HF_MLA_REFERENCE" not in os.environ:
+        require_mount("/workspace/cuteafd")
     hf_source = Path(os.environ.get("CUTEAFD_HF_MLA_REFERENCE",
         "/workspace/cuteafd/third_party/transformers/src/transformers/models/deepseek_v3/modeling_deepseek_v3.py"))
     tree = ast.parse(hf_source.read_text())

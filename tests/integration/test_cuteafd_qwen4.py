@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from ..conftest import require_module
 
 SNAPSHOT = Path(os.environ.get(
     "CUTEAFD_QWEN4_SNAPSHOT",
@@ -63,6 +64,7 @@ def report(name: str, ours: torch.Tensor, ref: torch.Tensor) -> float:
 
 @lru_cache(maxsize=1)
 def config():
+    require_module("transformers")
     from transformers import AutoConfig
 
     text = AutoConfig.from_pretrained(SNAPSHOT).text_config
@@ -85,6 +87,7 @@ def streams_for(t: int) -> torch.Tensor:
 
 
 def gated_residual(site: str, layer: int | None, use_combine: bool = True):
+    require_module("transformers")
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextGatedResidual
 
     torch.set_default_dtype(torch.bfloat16)
@@ -169,6 +172,7 @@ def test_hc_pre_post_head():
 
 
 def test_shared_router():
+    require_module("transformers")
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextSparseMoeBlock
 
     p = programs()
@@ -209,6 +213,7 @@ def test_shared_router():
 
 
 def ple_module():
+    require_module("transformers")
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextPLELayer
 
     cfg = config()

@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from .exlr8_oracle import Case, make_wire
+from ..conftest import require_env
 
 pytestmark = pytest.mark.skipif(not os.environ.get("CUTEAFD_EXLR8_SNAPSHOT"),
                                 reason="EXLR8 component gate requires checkpoint and E1 reference")
@@ -18,7 +19,7 @@ pytestmark = pytest.mark.skipif(not os.environ.get("CUTEAFD_EXLR8_SNAPSHOT"),
 
 @pytest.fixture(scope="module", params=[3, 40, 77])
 def case(request):
-    return Case(os.environ["CUTEAFD_EXLR8_SNAPSHOT"], layer=request.param)
+    return Case(require_env("CUTEAFD_EXLR8_SNAPSHOT"), layer=request.param)
 
 
 def program(case, device_count=False):
@@ -185,7 +186,7 @@ def test_exact_trellis_decode(case):
 
 @pytest.mark.parametrize("units,hidden", [(5, 6144), (7, 6016)])
 def test_fc2_chunk_tail_and_odd_blocks(units, hidden):
-    case = Case(os.environ["CUTEAFD_EXLR8_SNAPSHOT"], units=units, hidden=hidden,
+    case = Case(require_env("CUTEAFD_EXLR8_SNAPSHOT"), units=units, hidden=hidden,
                 nonresident=((1, 1), (1, 3), (1, 4)))
     compiled = program(case)
     case.routing(16)

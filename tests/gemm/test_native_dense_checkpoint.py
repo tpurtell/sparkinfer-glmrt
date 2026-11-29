@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from ..conftest import require_env
 
 pytestmark = pytest.mark.skipif(not os.environ.get("CUTEAFD_EXLR8_SNAPSHOT"),
                                 reason="requires real EXLR8 checkpoint")
@@ -24,7 +25,7 @@ def reference():
 def test_real_dense_unit(stem):
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
     ref = reference()
-    snapshot = os.environ["CUTEAFD_EXLR8_SNAPSHOT"]
+    snapshot = require_env("CUTEAFD_EXLR8_SNAPSHOT")
     tensors = ref.Tensors(Path(snapshot) / "dense/exlr8-dense-001.safetensors")
     # Tensor stems in the dense shard are the checkpoint's short projection names.
     if stem + ".record" not in tensors.meta:

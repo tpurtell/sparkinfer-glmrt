@@ -10,12 +10,12 @@ import sys
 import pytest
 import torch
 
-from ..conftest import require_b12x
+from ..conftest import require_b12x, require_env
 from ..moe.segment_aot import ExportedProgram
 
 
 def _baseline_module(name):
-    root = Path(os.environ["CUTEAFD_DEV_BASELINE_SOURCE"]) / "third_party/sparkinfer/b12x/integration/cuteafd"
+    root = Path(require_env("CUTEAFD_DEV_BASELINE_SOURCE")) / "third_party/sparkinfer/b12x/integration/cuteafd"
     package = "b12x.integration.cuteafd"
     if name != "inkling2_attention":
         spec = importlib.util.spec_from_file_location(package + "." + name + "_baseline", root / (name + ".py"))

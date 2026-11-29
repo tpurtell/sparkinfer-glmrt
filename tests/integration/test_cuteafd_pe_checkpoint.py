@@ -13,7 +13,7 @@ from pathlib import Path
 import types
 import pytest
 import torch
-from ..conftest import require_b12x
+from ..conftest import require_b12x, require_env
 from . import perception_vendor as vendor
 
 VISION_SHA="34525c3b6afb44851de1f0341f60f6006760256c5e507b18cf5167a17497117c"
@@ -26,7 +26,7 @@ def _official(cfg):
     from typing import Any,NamedTuple
     from collections.abc import Mapping,Iterable
     from collections import Counter
-    path=Path(os.environ["CUTEAFD_PE_VENDOR_DIR"])/"inkling_vision.py"
+    path=Path(require_env("CUTEAFD_PE_VENDOR_DIR"))/"inkling_vision.py"
     raw=path.read_bytes()
     if hashlib.sha256(raw).hexdigest()!=VISION_SHA:raise ValueError("Inkling tower source changed")
     namespace=dict(torch=torch,np=np,F=F,nn=nn,Any=Any,NamedTuple=NamedTuple,Mapping=Mapping,
@@ -131,7 +131,7 @@ def test_inkling_full_checkpoint_native_transformer(image_index):
     from b12x.integration.cuteafd.perception import compile_scaled_residual_aot,compile_rotary_2d_aot,compile_merge2_aot
     from b12x.integration.cuteafd.perception_forward import compile_layer_norm_aot,compile_normalized_patches_aot,compile_learned_position_aot
     from cuda.bindings import runtime
-    snapshot=Path(os.environ["CUTEAFD_PE_INKLING_SNAPSHOT"])
+    snapshot=Path(require_env("CUTEAFD_PE_INKLING_SNAPSHOT"))
     cfg=json.loads((snapshot/"config.json").read_text());weights=_weights(snapshot)
     reference=_official(cfg).cuda().eval()
     state={}
@@ -142,7 +142,7 @@ def test_inkling_full_checkpoint_native_transformer(image_index):
         for suffix in ["weight","bias"]:
             state[f"backbone.layers.{i}.self_attn.qkv_proj.{suffix}"]=torch.cat([weights[f"backbone.layers.{i}.self_attn.{p}_proj.{suffix}"] for p in "qkv"]).cuda()
     reference.load_state_dict(state,strict=True)
-    paths=sorted(Path(os.environ["CUTEAFD_PE_REAL_IMAGES"]).glob("*.png"))
+    paths=sorted(Path(require_env("CUTEAFD_PE_REAL_IMAGES")).glob("*.png"))
     # Use a genuine image crop without resize, bounding initial correctness
     # work while retaining natural pixels and sentinel edge padding.
     image=Image.open(paths[image_index]).convert("RGB").crop((0,0,197,157))

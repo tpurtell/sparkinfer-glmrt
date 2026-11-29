@@ -1,12 +1,13 @@
 """Vendor fused-FMA ordering is intentionally not ATen complex64 ordering."""
 import pytest
 import torch
-from ..conftest import require_b12x
+from ..conftest import require_b12x, require_module
 
 
 @pytest.mark.parametrize("rows", [1, 17, 60, 257])
 def test_vendor_fma_rotation_matches_pinned_sglang(rows):
     require_b12x()
+    require_module("sglang")
     from sglang.kernels.ops.attention.vision_rope import apply_fused_qk_complex_rope
     from b12x.integration.cuteafd.vision_vendor_rotary import compile_vendor_vision_qkv_rotary_aot
     from b12x._lib.runtime_control import kernel_resolution_guard
@@ -27,6 +28,7 @@ def test_vendor_fma_rotation_matches_pinned_sglang(rows):
 
 def test_vendor_fma_preserves_runtime_row_reuse_and_previous_mismatch():
     require_b12x()
+    require_module("sglang")
     from sglang.srt.models.kimi_k3_vl import Rope2DPosEmbRepeated
     from sglang.kernels.ops.attention.vision_rope import apply_fused_qk_complex_rope
     from b12x.integration.cuteafd.vision_vendor_rotary import compile_vendor_vision_qkv_rotary_aot

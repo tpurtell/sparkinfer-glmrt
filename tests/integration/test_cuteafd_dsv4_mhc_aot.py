@@ -8,6 +8,8 @@ import torch
 from ..conftest import require_b12x
 from ._cuteafd import assert_bitwise, check_export, checkpoint_tensor, cosine, has_checkpoint, prepare
 
+pytestmark = pytest.mark.requires_sm120(reason="coordinator program: exported and qualified on SM120 only")
+
 EPS, HC_EPS, ITERS = 1.0e-6, 1.0e-6, 20
 LAYER = 2
 

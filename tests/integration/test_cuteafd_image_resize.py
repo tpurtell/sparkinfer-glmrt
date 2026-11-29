@@ -5,13 +5,13 @@ import os
 from pathlib import Path
 import pytest
 import torch
-from ..conftest import require_b12x
+from ..conftest import require_b12x, require_env
 
 
 def _images():
     from PIL import Image
     import numpy as np
-    root=Path(os.environ["CUTEAFD_PE_REAL_IMAGES"])
+    root=Path(require_env("CUTEAFD_PE_REAL_IMAGES"))
     files=sorted(root.glob("*.png"))+sorted(root.glob("*.jpg"))
     if not files:
         raise ValueError("real image fixture directory must contain PNG/JPEG images")

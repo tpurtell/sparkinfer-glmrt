@@ -93,6 +93,7 @@ def _interleaved_mrope_tail64(x: torch.Tensor, positions_thw: torch.Tensor, thet
     return torch.cat([prefix, rot], dim=-1)
 
 
+@pytest.mark.requires_sm120(reason="Hy4 coordinator program: oracle bound is qualified on SM120 only")
 @pytest.mark.parametrize("rows", [1, 7, 64])
 def test_hy4_ihc_6144_oracle(rows: int):
     dev = require_b12x()
@@ -200,6 +201,7 @@ def test_hy4_ihc_6144_oracle(rows: int):
     assert (out_h.float() - out_href.float()).abs().max().item() <= 0.04
 
 
+@pytest.mark.requires_sm120(reason="Hy4 coordinator program: oracle bound is qualified on SM120 only")
 @pytest.mark.parametrize("kv_cache", ["bf16", "fp8"])
 @pytest.mark.parametrize("heads", [32, 64])
 def test_hy4_mla_2048_end_to_end_oracle(kv_cache: str, heads: int):

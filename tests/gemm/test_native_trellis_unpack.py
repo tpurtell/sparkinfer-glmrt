@@ -8,6 +8,7 @@ import torch
 
 from tests._reference.native_trellis import Reference
 from tests.gemm.test_native_dense_checkpoint import reference
+from ..conftest import require_env
 
 
 def qualify(raw, core, side, *, rows=65):
@@ -80,7 +81,7 @@ def test_synthetic_unpack(side):
     "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"])
 def test_real_unpack(stem):
     ref = reference()
-    snapshot = os.environ["CUTEAFD_EXLR8_SNAPSHOT"]
+    snapshot = require_env("CUTEAFD_EXLR8_SNAPSHOT")
     tensors = ref.Tensors(Path(snapshot) / "dense/exlr8-dense-001.safetensors")
     if stem + ".record" not in tensors.meta:
         stem = "model.layers.1." + stem

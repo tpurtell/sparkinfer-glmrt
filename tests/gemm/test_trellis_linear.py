@@ -20,6 +20,7 @@ from b12x.moe._shared.kernels.activations import (
     SITU_DEFAULT_LINEAR_BETA,
 )
 from b12x.moe._shared.kernels.w4a16.kernel import _trellis256_dense_launch_geometry
+from ..conftest import require_module
 _MCG = np.uint64(0xCBAC1FED)
 _MUL1 = np.uint64(0x83DCD12D)
 _MASK = np.uint32(0x8FFF8FFF)
@@ -304,6 +305,7 @@ def test_dense_launch_geometry_avoids_short_spill_waves(
 
 @pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")
 def test_trellis_dense_cuda_graph_replay_is_stable() -> None:
+    require_module("exllamav3_ext")  # the EXL3 input/output rotations
     device = torch.device("cuda", torch.cuda.current_device())
     m = 3
     features = 128

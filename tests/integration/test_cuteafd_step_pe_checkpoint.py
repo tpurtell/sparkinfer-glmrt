@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import pytest
 import torch
-from ..conftest import require_b12x
+from ..conftest import require_b12x, require_env
 from . import perception_vendor as vendor
 
 SHA="348a7e4d5260d68232d91fe13a3b1a9a6badca4799457f1b7c8a1a8a112adcb2"
@@ -46,7 +46,7 @@ def _reference(cfg,mode):
                 p=(scores-scores.max(-1,keepdim=True).values).exp()
                 out=(p.bfloat16().float()@v)/p.sum(-1,keepdim=True)
             return out.transpose(1,2).flatten(-2).contiguous().bfloat16()
-    path=Path(os.environ["CUTEAFD_PE_VENDOR_DIR"])/"step_vl.py";raw=path.read_bytes()
+    path=Path(require_env("CUTEAFD_PE_VENDOR_DIR"))/"step_vl.py";raw=path.read_bytes()
     if hashlib.sha256(raw).hexdigest()!=SHA:raise ValueError("Step PE vendor source changed")
     scope=dict(torch=torch,nn=nn,F=F,rearrange=rearrange,repeat=repeat,
         ColumnParallelLinear=Linear,RowParallelLinear=Linear,QKVParallelLinear=QKV,Conv2dLayer=Conv,
@@ -88,7 +88,7 @@ def test_step_full_checkpoint_native_tower(side):
     import numpy as np
     from b12x.integration.cuteafd import media,perception,perception_forward,image_resize
     from cuda.bindings import runtime
-    snapshot=Path(os.environ["CUTEAFD_PE_STEP5_SNAPSHOT"]);config=json.loads((snapshot/"config.json").read_text())
+    snapshot=Path(require_env("CUTEAFD_PE_STEP5_SNAPSHOT"));config=json.loads((snapshot/"config.json").read_text())
     settings=dict(config["vision_config"],use_abs_posemb=True,use_rope2d=True,use_ln_pre=True,mlp_ratio=8960/1536)
     cfg=SimpleNamespace(**settings);mode=["math"]
     old_tf32=torch.backends.cuda.matmul.allow_tf32;old_reduce=torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
@@ -117,7 +117,7 @@ def test_step_full_checkpoint_native_tower(side):
         layer.attn.rope=vendor.step5().PerceptionEncoderRope2D(96,52,52).cuda()
     # Natural crop source; the official PIL crop source stage is separately
     # qualified. Exercise the actual504local tower grid first.
-    files=list(Path(os.environ["CUTEAFD_PE_REAL_IMAGES"]).glob("*.jpg"))
+    files=list(Path(require_env("CUTEAFD_PE_REAL_IMAGES")).glob("*.jpg"))
     raw=Image.open(files[0]).convert("RGB").crop((0,0,504,504));rgb=torch.from_numpy(np.array(raw)).cuda()
     mean=torch.tensor([.48145466,.4578275,.40821073],device="cuda");std=torch.tensor([.26862954,.26130258,.27577711],device="cuda")
     normalized=torch.empty(504,504,3,device="cuda")

@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from ..conftest import require_module
 
 SNAPSHOT = Path(os.environ.get(
     "CUTEAFD_QWEN4_SNAPSHOT",
@@ -57,6 +58,7 @@ class Layer:
     """One GDN layer: the transformers reference module and the program operands."""
 
     def __init__(self, layer: int):
+        require_module("transformers")
         from transformers import AutoConfig
         from transformers.models.qwen4_exp import modeling_qwen4_exp as ref
 
