@@ -26,7 +26,8 @@ from ._common import GLM53, GLM53_FLASH, FLASH, Operand, Scalar, compile_program
 
 __all__ = ["compile_scored_index_topk_aot", "compile_dsa_candidate_merge_aot",
            "compile_sparse_mla_partial_aot", "compile_lse_combine2_aot",
-           "compile_paged_staging_gather_aot", "sparse_mla_partial_split_plan"]
+           "compile_paged_staging_gather_aot", "compile_mla_paged_staging_gather_aot",
+           "sparse_mla_partial_split_plan"]
 
 
 @cute.jit
@@ -452,11 +453,12 @@ def sparse_mla_partial_split_plan(g=GLM53, *, max_rows: int, head_count: int, sm
 
 
 class _Partial:
-    def __init__(self, g, max_rows: int, begin: int, heads: int, num_splits: int | None, precision: str):
+    def __init__(self, g, max_rows: int, begin: int, heads: int, num_splits: int | None, precision: str, kv_cache: str = "fp8"):
         from b12x.attention._shared.mla.kernel import UnifiedDecodeKernel, plan_unified_decode_splits
         from b12x.attention._shared.mla.smem import make_smem_layout
         from ._common import DSV4Geometry
-        from .glm_sparse_mla import _traits, _topk
+        from .glm_sparse_mla import _traits, _topk, _kv_layout
+        from b12x.attention._shared.kv_int_quant import mla_kv_cache_tag
         from .dsv4_sparse_mla import _traits as v4_traits
         self.v4 = isinstance(g, DSV4Geometry)
         self.begin, self.heads, self.total_heads = begin, heads, g.heads
@@ -464,12 +466,17 @@ class _Partial:
         self.topk = 128 if self.v4 else _topk(g)
         self.extra_topk = g.index_topk if self.v4 else 0
         self.page_rows = 256 if self.v4 else g.page_rows
-        self.record_bytes = 584 if self.v4 else g.record_bytes
-        self.page_bytes = 149760 if self.v4 else g.kv_page_bytes
+        if self.v4 and kv_cache != "fp8":
+            raise ValueError("DeepSeek V4 ContextSplit uses its fixed native cache")
+        kv_layout = None if self.v4 else _kv_layout(g, kv_cache)
+        self.kv_tag = "fp8" if self.v4 else mla_kv_cache_tag(kv_layout)
+        native_fp8 = self.v4 or kv_layout.content_fmt == "fp8"
+        self.record_bytes = 584 if self.v4 else kv_layout.record_bytes
+        self.page_bytes = 149760 if self.v4 else self.page_rows * self.record_bytes
         self.extra_page_bytes = 37440 if self.v4 else 0
         self.scale = (512 ** -0.5) if self.v4 else g.softmax_scale
-        traits = v4_traits() if self.v4 else _traits(g)
-        if precision == "bf16":
+        traits = v4_traits() if self.v4 else _traits(g, kv_cache)
+        if native_fp8 and precision == "bf16":
             from b12x.attention._shared.mla.traits import with_bf16_attention
             traits = replace(with_bf16_attention(traits), q_nope_stride=traits.d_nope + 8)
         hpb = traits.hpb
@@ -483,9 +490,9 @@ class _Partial:
                       torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count))
         # In the ML4 RoPE three-chunk recipe, at least one split per rank
         # is typically empty and active splits can fill the next record tile.
-        medium_rope = (precision == "bf16" and not self.v4 and traits.d_rope == 64
+        medium_rope = (native_fp8 and precision == "bf16" and not self.v4 and traits.d_rope == 64
                        and g.qk_head_dim == 128 and chunks == 3)
-        if precision == "bf16":
+        if native_fp8 and precision == "bf16":
             from b12x.attention._shared.mla.traits import with_bf16_attention
             # Same producers as full decode, using this shard's frozen split
             # length. The local slot indices, split boundaries and merge stay local.
@@ -509,7 +516,7 @@ class _Partial:
             valid_hpb=hpb, head_block_offset=0, per_token_len=True,
             native_glm_h8=False, native_dsv4_h8=False, native_dsv4_h16=False,
             native_dsv41_fp8=False, vector_q=True,
-            zero_masked_v=(not self.v4 and precision == "bf16"),
+            zero_masked_v=(not self.v4 and (not native_fp8 or precision == "bf16")),
             skip_empty_context_split=medium_rope)
         self.merge = _PartialMerge(n, s)
 
@@ -550,7 +557,7 @@ class _Partial:
 
 def compile_sparse_mla_partial_aot(g=GLM53, *, max_rows: int, head_begin: int = 0,
                                    head_count: int | None = None, num_splits: int | None = None,
-                                   precision: str = "fp8"):
+                                   precision: str = "fp8", kv_cache: str = "fp8"):
     """Normalized partial + base2 LSE, no sink. ABI: q BF16 [R,H,D],
     cache u8 [P,page_bytes], indices i32 [R,K], lengths i32 [R], extra_cache,
     extra_indices, extra_lengths (ignored for GLM), out BF16 [R,N,512],
@@ -560,6 +567,9 @@ def compile_sparse_mla_partial_aot(g=GLM53, *, max_rows: int, head_begin: int = 
     Empty lists produce zero output and -inf LSE. Caller supplies shard slots.
     Export explicit num_splits variants for each supported device, choose once
     at load via sparse_mla_partial_split_plan; never choose by live rows.
+    kv_cache selects the K1 physical record for GLM-family targets. precision
+    selects the native FP8 record's compute mode; BF16/int records always
+    use their K2 BF16 reader. V4 retains its fixed native cache.
     """
     head_count = g.heads - head_begin if head_count is None else int(head_count)
     if max_rows <= 0 or head_begin < 0 or head_count <= 0 or head_begin + head_count > g.heads:
@@ -568,7 +578,7 @@ def compile_sparse_mla_partial_aot(g=GLM53, *, max_rows: int, head_begin: int = 
         raise ValueError("num_splits must be positive")
     if precision not in ("fp8", "bf16"):
         raise ValueError("precision must be 'fp8' or 'bf16'")
-    launch = _Partial(g, int(max_rows), int(head_begin), head_count, num_splits, precision)
+    launch = _Partial(g, int(max_rows), int(head_begin), head_count, num_splits, precision, kv_cache)
     operands = (Operand("q", torch.bfloat16, f"[rows,{g.heads},{launch.qk}]"),
                 Operand("cache", torch.uint8, f"[pages,{launch.page_bytes}]"),
                 Operand("indices", torch.int32, f"[rows,{launch.topk}]", align=4),
@@ -585,10 +595,13 @@ def compile_sparse_mla_partial_aot(g=GLM53, *, max_rows: int, head_begin: int = 
                                 head_begin, head_count, max_rows, launch.splits, launch.record_bytes,
                                 # The softmax scale is a geometry fact (GLM's 256^-0.5, Mistral Large 4's
                                 # 128^-0.5 at the same record): two scales are two programs.
-                                float(launch.scale)) + (("bf16",) if precision == "bf16" else ()),
+                                float(launch.scale)) + (("bf16",) if precision == "bf16" and launch.kv_tag == "fp8" else ())
+                               + (("kv_cache", launch.kv_tag) if launch.kv_tag != "fp8" else ()),
                            geometry={"heads": g.heads, "head_begin": head_begin, "head_count": head_count,
                                      "record_bytes": launch.record_bytes, "num_splits": launch.splits,
-                                     **({"attention_precision": "bf16"} if precision == "bf16" else {})},
+                                     **({"attention_precision": "bf16"} if precision == "bf16" or launch.kv_tag != "fp8" else {}),
+                                     **({"kv_cache": launch.kv_tag, "page_bytes": launch.page_bytes}
+                                        if launch.kv_tag != "fp8" else {})},
                            scratch={"scratch": launch.scratch_bytes}, doc=compile_sparse_mla_partial_aot.__doc__)
 
 
@@ -611,3 +624,18 @@ def compile_paged_staging_gather_aot(*, row_bytes: int, page_rows: int, page_byt
                            key=(row_bytes, page_rows, page_bytes),
                            geometry={"row_bytes": row_bytes, "page_rows": page_rows, "page_bytes": page_bytes},
                            doc=compile_paged_staging_gather_aot.__doc__)
+
+
+def compile_mla_paged_staging_gather_aot(*, kv_cache: str, rope_dim: int = 64,
+                                         page_rows: int = 64):
+    """Gather complete K1 MLA records without conversion or metadata loss.
+
+    Use the same raw page-copy program and ABI as the native gather. All
+    widths come from the frozen layout, including padding. This entry point
+    is for MLA record pages, not native planar indexer or DeepSeek pages.
+    """
+    from b12x.attention._shared.kv_int_quant import parse_mla_kv_cache
+
+    layout = parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=rope_dim)
+    return compile_paged_staging_gather_aot(row_bytes=layout.record_bytes,
+                                           page_rows=page_rows)
