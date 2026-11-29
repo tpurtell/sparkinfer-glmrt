@@ -106,9 +106,7 @@ from b12x.attention._shared.kv_int_quant import (
     ld_shared_u8_zext,
     ld_shared_u16_zext,
     ld_shared_v2_f32,
-    u4x2_asym_sub_zp_to_bf16x2,
     u4x2_asym_to_bf16x2,
-    u8x2_asym_sub_zp_to_bf16x2,
     u8x2_asym_to_bf16x2,
     u8x2_rope_to_bf16x2,
 )
@@ -776,16 +774,16 @@ def _u4x8_sub_fmz_to_bf16x2x4(
 
 
 @cute.jit
-def load_glm_q_prefix(q: cute.Tensor, head: Int32, lane: Int32, n_ks: cutlass.Constexpr = 12):
+def load_glm_q_prefix(q: cute.Tensor, head: Int32, lane: Int32):
     # Same A register order as ldmatrix.x4 on a row-major 16x16 BF16 tile.
-    # Every warp reads the same immutable 16*n_ks-feature prefix once per split.
+    # Every warp reads the same immutable 192-feature prefix once per split.
     r = lane >> Int32(2)
     col = (lane & Int32(3)) * Int32(2)
     lo = get_ptr_as_int64(q, cute.crd2idx((head + r, col), q.layout))
     hi = get_ptr_as_int64(q, cute.crd2idx((head + r + Int32(8), col), q.layout))
     return [(ld_global_nc_u32(lo + Int64(ks * 32)), ld_global_nc_u32(hi + Int64(ks * 32)),
              ld_global_nc_u32(lo + Int64(ks * 32 + 16)), ld_global_nc_u32(hi + Int64(ks * 32 + 16)))
-            for ks in range(n_ks)]
+            for ks in range(12)]
 
 
 @dsl_user_op
