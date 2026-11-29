@@ -124,7 +124,7 @@ def make_smem_layout_mg(
     if traits.packed_record_smem and _packed_bufs is None:
         # Two whole-record buffers when the layout fits the SM120 carveout.
         double = make_smem_layout_mg(traits, mg_n_hg, _packed_bufs=2)
-        if double.total_bytes <= 101376:
+        if double.total_bytes < 101376:
             return double
         return make_smem_layout_mg(traits, mg_n_hg, _packed_bufs=1)
     # DSV4 (has_extra_cache) staged the 448B NoPE only (rope from global, UE8M0

@@ -574,9 +574,11 @@ class UnifiedDecodeKernel:
         if self.q_reg_prefix and not (
             self.int_ring and self.vector_decode_bf16
             and self.q_reg_prefix % 64 == 0 and self.q_reg_prefix < int(traits.d_nope)
+            and int(valid_hpb) == int(traits.hpb)
         ):
             raise ValueError(
-                "q_reg_prefix needs the vector-Q int-record decode arm and whole 64-wide groups"
+                "q_reg_prefix needs the vector-Q int-record decode arm, a full head "
+                "block (the prefix loads all sixteen Q rows) and whole 64-wide groups"
             )
         self.vector_q_hpb = 8 if self.native_h8 else int(traits.hpb)
         # A masked candidate stages record slot 0 (the producer copies row 0
