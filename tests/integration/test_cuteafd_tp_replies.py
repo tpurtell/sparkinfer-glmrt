@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import torch
 from ..conftest import require_b12x
+from .._reference.host_stable import randn
 from .test_cuteafd_muse import _canonical_norm
 
 ROWS = (1, 8, 16, 64, 65, 80, 2752, 4096)
@@ -100,7 +101,7 @@ def test_empty_regions_in_uniform_wave(wide_format, active_format):
     from b12x.integration.cuteafd.muse_tp import compile_tp_combine_aot
     rows, width, topk = 16, 4096, 8
     gen = torch.Generator().manual_seed(155)
-    x = torch.randn(rows, topk, width, generator=gen)
+    x = randn(rows, topk, width, generator=gen)
     weights = torch.full((rows, topk), 1.0 / topk)
     norm = torch.zeros(width, dtype=torch.bfloat16)
     selected = "bf16" if active_format == "bf16" else wide_format
@@ -158,7 +159,7 @@ def test_partial_codec(rows, format):
     # unrotation is qualified separately against the existing epilogue.
     gen = torch.Generator().manual_seed(51)
     width = 512  # Every format's unpadded record is 16-byte aligned.
-    x = torch.randn(rows, 8, width, generator=gen)
+    x = randn(rows, 8, width, generator=gen)
     x[0, 0] = -0.
     x[0, 1, :16] = torch.linspace(-1e-5, 1e-5, 16)
     x[0, 2, :16] = torch.tensor([0., -.0, .25, .75, 1.25, 1.75, 2.5, 3.5, 5., 6., -6., -.25, -.75, -1.25, -3.5, -5.])
@@ -186,12 +187,12 @@ def test_tp_combine(rows, format):
     from b12x.integration.cuteafd.muse_tp import compile_tp_combine_aot
     gen = torch.Generator().manual_seed(52)
     ranks, topk, width = 2, 8, 4096
-    partials = torch.randn(ranks, rows, topk, width, generator=gen)
+    partials = randn(ranks, rows, topk, width, generator=gen)
     encoded = _encode(partials, format)
     dequantized = _decode(encoded, format, width)
     weights = torch.rand(rows, topk, generator=gen)
     weights /= weights.sum(-1, keepdim=True)
-    norm = (torch.randn(width, generator=gen) * .1).bfloat16()
+    norm = (randn(width, generator=gen) * .1).bfloat16()
     expected = _combine(dequantized, weights, norm)
     program = compile_tp_combine_aot(format=format)
     data, w, n = encoded.cuda(), weights.cuda(), norm.cuda()
@@ -228,8 +229,8 @@ def test_rotated_partial_and_mixed_maps(format):
     from b12x.moe._shared.kernels.w4a16.expert_partial import compile_expert_partial_aot
     gen = torch.Generator().manual_seed(53)
     rows, topk, width, experts = 145, 8, 4096, 16
-    x = torch.randn(rows, topk, width, generator=gen).half()
-    svh = (torch.randn(experts, width, generator=gen) * .2 + 1).half()
+    x = randn(rows, topk, width, generator=gen).half()
+    svh = (randn(experts, width, generator=gen) * .2 + 1).half()
     ids = torch.randint(experts, (rows, topk), generator=gen, dtype=torch.int32)
     expert_map = torch.randperm(experts, generator=gen).int()
     ids[0, 0], ids[0, 1] = -1, experts
@@ -304,7 +305,7 @@ def test_combine_format_neutrality_and_wave_mix(ranks):
     partials = grid[torch.randint(len(grid), (ranks, rows, topk, width), generator=gen)]
     partials[..., ::16] = 6.
     weights = torch.rand(rows, topk, generator=gen)
-    norm = (torch.randn(width, generator=gen) * .1).bfloat16().cuda()
+    norm = (randn(width, generator=gen) * .1).bfloat16().cuda()
     reference = None
     for format in FORMATS:
         data = _encode(partials, format)
@@ -351,10 +352,10 @@ def test_combine_disjoint_rank_regions_and_table_replay(ranks, format):
     from b12x._lib.runtime_control import kernel_resolution_guard
     gen = torch.Generator().manual_seed(156)
     rows, topk, width = 17, 8, 4096
-    encoded = _encode(torch.randn(ranks, rows, topk, width, generator=gen), format)
+    encoded = _encode(randn(ranks, rows, topk, width, generator=gen), format)
     contiguous = encoded.cuda()
     w = torch.rand(rows, topk, generator=gen).cuda()
-    n = (torch.randn(width, generator=gen) * .1).bfloat16().cuda()
+    n = (randn(width, generator=gen) * .1).bfloat16().cuda()
     rowmap = torch.arange(rows, dtype=torch.int32, device="cuda").view(torch.uint32)
     expected = torch.empty(rows, width, dtype=torch.bfloat16, device="cuda")
     compile_contiguous_oracle_aot(format=format).launch(
@@ -380,7 +381,7 @@ def test_combine_disjoint_rank_regions_and_table_replay(ranks, format):
     assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
     # Mutate the fixed-address table from pinned staging before graph replay.
     # Different data proves the replay actually dereferences the new addresses.
-    replacement = _encode(torch.randn(ranks, rows, topk, width, generator=gen), format).cuda()
+    replacement = _encode(randn(ranks, rows, topk, width, generator=gen), format).cuda()
     next_expected = torch.empty_like(expected)
     compile_contiguous_oracle_aot(format=format).launch(
         replacement, rowmap, w, n, next_expected, scalars=[ranks, rows, rows])

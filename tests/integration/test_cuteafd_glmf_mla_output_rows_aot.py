@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from ..conftest import require_b12x
+from b12x.integration.cuteafd._fp8_weights import FP8_DECODE_ROWS
 from .test_cuteafd_glmf_output_shard_aot import _guarded, _guard
 
 
@@ -64,7 +65,8 @@ def test_mla_values_exported_header_matches_abi(tmp_path, max_rows):
     assert checked["argument_count"] == 5
 
 
-CASES = [("decode", n, 16) for n in [1, 22, 63, 64]] + [
+# Decode launches the full consumer with the engine's gate (FP8_DECODE_ROWS), not the pre-canonical 16.
+CASES = [("decode", n, FP8_DECODE_ROWS) for n in [1, 22, 63, 64]] + [
     ("prefill", n, a8) for n in [1, 22, 63, 64, 512, 513, 4096] for a8 in [0, 1]]
 
 
