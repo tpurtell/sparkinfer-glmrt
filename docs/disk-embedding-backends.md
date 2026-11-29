@@ -88,7 +88,6 @@ files on the filesystem being qualified:
 
 ```bash
 B12X_DISK_BACKEND=gds python -m pytest \
-  tests/sequence/test_disk_row_cache.py \
   tests/sequence/test_engram.py tests/sequence/test_ple_embedding.py \
   -k 'disk or file_offsets or source_and_read or backend_is_fixed or close_waits' \
   --basetemp=/path/on/gds-filesystem/b12x-tests
