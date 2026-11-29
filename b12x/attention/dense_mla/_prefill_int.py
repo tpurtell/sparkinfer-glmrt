@@ -6,36 +6,18 @@ payload-first ``i8`` / ``i4`` MLA records of ``kv_int_quant``:
     [latent codes][RoPE tail (BF16 or u8)][FP16 group-64 scales]
     [RoPE FP32 scale+offset when u8][group-64 zero points][pad]
 
-The latent math is FP16 tensor-core math that is range-safe by construction:
-no FP16 operand can exceed the FP16 range for any BF16 query or K1 record.
-
-* A stored code ``c`` becomes ``(1024 + c) * 2^e`` with one byte permute and
-  one FP16 subtract against the equally biased zero point leaves the exact
-  ``(c - zp) * 2^e``, ``e <= 0`` (``e == 0`` in QK): at most 255 in magnitude.
-* QK feeds that as the B operand and applies the FP16 group-64 scale to each
-  group's FP32 partial, so the score carries no key rounding.  The query's
-  latent features are staged in FP16 after a per-(query, head) power-of-two
-  normalization (row maximum in ``[2^14, 2^15)``); the exact ``2^e`` comes
-  back on the FP32 partial.
-* PV keeps V unscaled and folds each record's group scale into the FP16
-  probabilities held in registers: ``P' = P * f <= 65504`` since ``P <= 1``.
-  A scale below one splits exactly as ``f * 2^e`` with ``f`` in ``[1, 2)``
-  (``_scale_split``), so ``P'`` never loses bits to a small scale.
-
-The RoPE tail stays BF16 math: a u8 tail is ``bf16(fma(code, s, o))``.
-
-Accuracy limit of the FP16 query operand: one power of two normalizes a whole
-(query, head) row, so a latent feature keeps at least BF16's eight bits only
-down to ``2^-30`` of the row maximum; below that it loses bits and ``2^-39``
-below it is staged as zero.  Nothing overflows, but a query whose score rests
-on features that far under its largest one is not reproduced (the BF16 build
-in ``_prefill_int_bf16`` is exact there).
+Arithmetic is BF16 tensor-core math with exact widening.  QK feeds the exact
+``code - zp`` (at most nine significant bits) as the BF16 B operand and applies
+the FP16 group-64 scale to each group's FP32 partial, so the score carries no
+key rounding.  PV dequantizes each value to ``bf16((code - zp) * scale)`` in
+registers with the per-candidate scale and zero point, the same value the
+shared widening reader stages.  A u8 RoPE tail is ``bf16(fma(code, s, o))``.
 
 Four query rows share every gathered half chunk of 32 records.  Each warp
 scores eight candidates for its query pair and owns one 64-wide latent group
 of the value product for all four rows.  The value bytes of a half chunk are
 snapshotted into registers; the record buffer then stages the first half's
-FP16 probabilities, the second half's use their own area, and the next gather
+BF16 probabilities, the second half's use their own area, and the next gather
 overlaps the second half's value product.  A half chunk that reaches past ``cache_length`` is
 gathered per record with the request's token zero substituted for the invalid
 tail (masked by the consumer, never poisoning PV).
@@ -55,21 +37,17 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import (
     cp_async_bulk_g2s_mbar,
-    f16_mma_m16n8k16_f32,
     fmax_f32,
     byte_perm,
     get_ptr_as_int64,
     ld_global_nc_v4_u32,
-    atomic_max_shared_f32,
     ld_shared_f32,
-    ld_shared_u32,
     ld_shared_v4_f32,
     ld_shared_v4_u32,
     ldmatrix_m16n16x1_trans_b8,
     ldmatrix_m8n8x4_b16,
     mma_m16n8k16_f32_bf16,
     pack_f32x2_to_bfloat2,
-    pack_f32x2_to_half2,
     shared_ptr_to_u32,
     st_global_u32,
     st_shared_u32,
@@ -98,7 +76,7 @@ CHUNK = 64
 # BF16 query row in shared memory: 576 dims + 8 elements so successive head
 # rows rotate across bank groups for ldmatrix (1168 = 9*128 + 16).
 Q_ROW_BYTES = QK_DIM * 2 + 16
-# One 16-record slab of FP16 probabilities: four queries x sixteen heads.
+# One 16-record slab of BF16 probabilities: four queries x sixteen heads.
 P_SLAB_BYTES = 2048
 P_HALF_BYTES = 2 * P_SLAB_BYTES
 # The first half's probabilities and the row sums reuse the record buffer once
@@ -117,239 +95,20 @@ _STATIC_SMEM = 1024
 _MASK = -1.0e30
 
 
-@dsl_user_op
-def _bf16x2_scaled_to_f16x2(packed: Uint32, factor: Float32, *, loc=None, ip=None) -> Uint32:
-    """Two BF16 values times a power of two, to FP16.
-
-    ``factor`` is the row's ``2^-e`` normalizer (``_q_row_factors``): the row
-    maximum lands in ``[2^14, 2^15)``, so no query value can overflow FP16.
-    """
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Uint32(packed).ir_value(loc=loc, ip=ip), Float32(factor).ir_value(loc=loc, ip=ip)],
-            """
-            {
-                .reg .b16 blo, bhi;
-                .reg .f32 flo, fhi;
-                mov.b32 {blo, bhi}, $1;
-                cvt.f32.bf16 flo, blo;
-                cvt.f32.bf16 fhi, bhi;
-                mul.f32 flo, flo, $2;
-                mul.f32 fhi, fhi, $2;
-                cvt.rn.f16x2.f32 $0, fhi, flo;
-            }
-            """,
-            "=r,r,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
+# The widening helpers below are ``kv_int_quant``'s ``prmt`` widens with the
+# zero point passed as its float bias ``2^23 + zp``, hoisted out of the
+# per-word conversion.  Results are bit-identical to the ``*_asym_*`` forms.
 
 
 @dsl_user_op
-def _bf16x2_absmax(acc: Uint32, packed: Uint32, *, loc=None, ip=None) -> Uint32:
-    """``max(acc, |a|, |b|)`` over the magnitude bits of two BF16 values."""
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Uint32(acc).ir_value(loc=loc, ip=ip), Uint32(packed).ir_value(loc=loc, ip=ip)],
-            """
-            {
-                .reg .b32 lo, hi;
-                and.b32 lo, $2, 0x7FFF;
-                shr.b32 hi, $2, 16;
-                and.b32 hi, hi, 0x7FFF;
-                max.u32 lo, lo, hi;
-                max.u32 $0, $1, lo;
-            }
-            """,
-            "=r,r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _q_row_post_factor_bits(amax_bits: Uint32, *, loc=None, ip=None) -> Uint32:
-    """FP32 bits of ``2^e`` with ``e = exponent(row max) - 14`` (clamped so both
-    ``2^e`` and ``2^-e`` are normal FP32): the row is staged times ``2^-e``."""
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Uint32(amax_bits).ir_value(loc=loc, ip=ip)],
-            """
-            {
-                .reg .b32 e;
-                shr.b32 e, $1, 23;
-                and.b32 e, e, 255;
-                max.u32 e, e, 15;
-                sub.u32 e, e, 14;
-                shl.b32 $0, e, 23;
-            }
-            """,
-            "=r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _bits_to_f32(bits: Uint32, *, loc=None, ip=None) -> Float32:
+def _zp_bias(zp: Uint32, *, loc=None, ip=None) -> Float32:
+    """``float(2^23 + zp)`` for a zero point below 2^23."""
     return Float32(
         llvm.inline_asm(
-            T.f32(), [Uint32(bits).ir_value(loc=loc, ip=ip)], "mov.b32 $0, $1;", "=f,r",
-            has_side_effects=False, is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _scale_split(sc: Uint32, *, loc=None, ip=None):
-    """Split two stored FP16 group scales into a P factor and a V exponent.
-
-    For scale ``s = m * 2^(E-15)``: ``e_v = clamp(E, 1, 15) - 15`` in
-    ``[-14, 0]``, the returned ``f16x2`` factor is ``s * 2^-e_v`` (exact: the
-    scale itself for ``s >= 1``, its mantissa in ``[1, 2)`` for normal
-    ``s < 1``, ``s * 2^14`` for a subnormal one) and the returned bytes are the
-    FP16 exponent bytes ``(10 + clamp(E)) << 2`` that widen a code to
-    ``(1024 + c) * 2^e_v``.  An Inf/NaN scale (a record of arbitrary bytes)
-    splits as zero, so a zero probability times it stays zero.
-    """
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32(), T.i32()]),
-        [Uint32(sc).ir_value(loc=loc, ip=ip)],
-        """
-        {
-            .reg .b32 h0, h1, e0, e1, f0, f1, s, fac;
-            .reg .pred p0, p1;
-            and.b32 h0, $2, 0xFFFF;
-            shr.b32 h1, $2, 16;
-            shr.b32 e0, h0, 10;
-            and.b32 e0, e0, 31;
-            shr.b32 e1, h1, 10;
-            and.b32 e1, e1, 31;
-            setp.eq.u32 p0, e0, 31;
-            setp.eq.u32 p1, e1, 31;
-            selp.b32 h0, 0, h0, p0;
-            selp.b32 h1, 0, h1, p1;
-            max.u32 e0, e0, 1;
-            min.u32 e0, e0, 15;
-            max.u32 e1, e1, 1;
-            min.u32 e1, e1, 15;
-            sub.u32 f0, 30, e0;
-            sub.u32 f1, 30, e1;
-            shl.b32 f0, f0, 10;
-            shl.b32 f1, f1, 26;
-            or.b32 fac, f0, f1;
-            shl.b32 h1, h1, 16;
-            or.b32 s, h0, h1;
-            mul.f16x2 $0, s, fac;
-            add.u32 e0, e0, 10;
-            add.u32 e1, e1, 10;
-            shl.b32 e0, e0, 2;
-            shl.b32 e1, e1, 10;
-            or.b32 $1, e0, e1;
-        }
-        """,
-        "=r,=r,r",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
-def _mul_f16x2(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(), [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
-            "mul.f16x2 $0, $1, $2;", "=r,r,r",
-            has_side_effects=False, is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _bias_pairs_exp(word: Uint32, exps: Uint32, *, loc=None, ip=None):
-    """Bytes ``(c0..c3)`` under exponent bytes ``(x0..x3)``: ``f16x2`` pairs
-    ``((1024 + c_i) * 2^e_i)`` for records 0, 1 and 2, 3."""
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32(), T.i32()]),
-        [Uint32(word).ir_value(loc=loc, ip=ip), Uint32(exps).ir_value(loc=loc, ip=ip)],
-        "{ prmt.b32 $0, $2, $3, 0x5140; prmt.b32 $1, $2, $3, 0x7362; }",
-        "=r,=r,r,r",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
-def _u8x4_sub_exp_to_f16x2x2(
-    word: Uint32, z01: Uint32, z89: Uint32, exps: Uint32, *, loc=None, ip=None,
-):
-    """Four ``u8`` codes of four records to two exact ``f16x2((code - zp_i) * 2^e_i)``
-    words (``|.| <= 255``: unscaled, it cannot overflow)."""
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32(), T.i32()]),
-        [Uint32(v).ir_value(loc=loc, ip=ip) for v in (word, z01, z89, exps)],
-        """
-        {
-            .reg .b32 p0, p1;
-            prmt.b32 p0, $2, $5, 0x5140;
-            prmt.b32 p1, $2, $5, 0x7362;
-            sub.f16x2 $0, p0, $3;
-            sub.f16x2 $1, p1, $4;
-        }
-        """,
-        "=r,=r,r,r,r,r",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
-def _zp_bias_pair(zp: Uint32, *, loc=None, ip=None) -> Uint32:
-    """``f16x2(1024 + zp, 1024 + zp)`` for a zero point below 1024."""
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
+            T.f32(),
             [Uint32(zp).ir_value(loc=loc, ip=ip)],
-            "{ .reg .b32 t; shl.b32 t, $1, 16; or.b32 t, t, $1; or.b32 $0, t, 0x64006400; }",
-            "=r,r",
+            "{ .reg .b32 t; or.b32 t, $1, 0x4B000000; mov.b32 $0, t; }",
+            "=f,r",
             has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -360,22 +119,33 @@ def _zp_bias_pair(zp: Uint32, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
-def _u8x4_sub_bias_to_f16x2x2(word: Uint32, bias: Uint32, *, loc=None, ip=None):
-    """Four ``u8`` codes to two exact ``f16x2(code - zp)`` words."""
+def _u8x4_sub_bias_to_bf16x2x2(word: Uint32, bias: Float32, *, loc=None, ip=None):
+    """Four ``u8`` codes to two exact ``bf16x2(code - zp)`` words."""
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32()]),
-        [Uint32(word).ir_value(loc=loc, ip=ip), Uint32(bias).ir_value(loc=loc, ip=ip)],
+        [Uint32(word).ir_value(loc=loc, ip=ip), Float32(bias).ir_value(loc=loc, ip=ip)],
         """
         {
-            .reg .b32 m, p0, p1;
-            mov.b32 m, 0x64646464;
-            prmt.b32 p0, $2, m, 0x5140;
-            prmt.b32 p1, $2, m, 0x5342;
-            sub.f16x2 $0, p0, $3;
-            sub.f16x2 $1, p1, $3;
+            .reg .b32 m, u0, u1, u2, u3;
+            .reg .f32 f0, f1, f2, f3;
+            mov.b32 m, 0x4B000000;
+            prmt.b32 u0, $2, m, 0x7440;
+            prmt.b32 u1, $2, m, 0x7441;
+            prmt.b32 u2, $2, m, 0x7442;
+            prmt.b32 u3, $2, m, 0x7443;
+            mov.b32 f0, u0;
+            mov.b32 f1, u1;
+            mov.b32 f2, u2;
+            mov.b32 f3, u3;
+            sub.f32 f0, f0, $3;
+            sub.f32 f1, f1, $3;
+            sub.f32 f2, f2, $3;
+            sub.f32 f3, f3, $3;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+            cvt.rn.bf16x2.f32 $1, f3, f2;
         }
         """,
-        "=r,=r,r,r",
+        "=r,=r,r,f",
         has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -389,30 +159,50 @@ def _u8x4_sub_bias_to_f16x2x2(word: Uint32, bias: Uint32, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _u4x8_sub_bias_to_f16x2x4(word: Uint32, bias: Uint32, *, loc=None, ip=None):
-    """Eight packed ``u4`` codes ``d0..d7`` to exact ``f16x2(code - zp)`` words
-    ``(d0, d2)``, ``(d1, d3)``, ``(d4, d6)``, ``(d5, d7)``."""
+def _u4x8_sub_bias_to_bf16x2x4(word: Uint32, bias: Float32, *, loc=None, ip=None):
+    """Eight packed ``u4`` codes to four exact ``bf16x2(code - zp)`` words."""
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
-        [Uint32(word).ir_value(loc=loc, ip=ip), Uint32(bias).ir_value(loc=loc, ip=ip)],
+        [Uint32(word).ir_value(loc=loc, ip=ip), Float32(bias).ir_value(loc=loc, ip=ip)],
         """
         {
-            .reg .b32 xlo, xhi, m, p0, p1, p2, p3;
+            .reg .b32 xlo, xhi, m, u0, u1, u2, u3, u4, u5, u6, u7;
+            .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7;
             and.b32 xlo, $4, 0x0F0F0F0F;
             shr.b32 xhi, $4, 4;
             and.b32 xhi, xhi, 0x0F0F0F0F;
-            mov.b32 m, 0x64646464;
-            prmt.b32 p0, xlo, m, 0x5140;
-            prmt.b32 p1, xhi, m, 0x5140;
-            prmt.b32 p2, xlo, m, 0x5342;
-            prmt.b32 p3, xhi, m, 0x5342;
-            sub.f16x2 $0, p0, $5;
-            sub.f16x2 $1, p1, $5;
-            sub.f16x2 $2, p2, $5;
-            sub.f16x2 $3, p3, $5;
+            mov.b32 m, 0x4B000000;
+            prmt.b32 u0, xlo, m, 0x7440;
+            prmt.b32 u1, xhi, m, 0x7440;
+            prmt.b32 u2, xlo, m, 0x7441;
+            prmt.b32 u3, xhi, m, 0x7441;
+            prmt.b32 u4, xlo, m, 0x7442;
+            prmt.b32 u5, xhi, m, 0x7442;
+            prmt.b32 u6, xlo, m, 0x7443;
+            prmt.b32 u7, xhi, m, 0x7443;
+            mov.b32 f0, u0;
+            mov.b32 f1, u1;
+            mov.b32 f2, u2;
+            mov.b32 f3, u3;
+            mov.b32 f4, u4;
+            mov.b32 f5, u5;
+            mov.b32 f6, u6;
+            mov.b32 f7, u7;
+            sub.f32 f0, f0, $5;
+            sub.f32 f1, f1, $5;
+            sub.f32 f2, f2, $5;
+            sub.f32 f3, f3, $5;
+            sub.f32 f4, f4, $5;
+            sub.f32 f5, f5, $5;
+            sub.f32 f6, f6, $5;
+            sub.f32 f7, f7, $5;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+            cvt.rn.bf16x2.f32 $1, f3, f2;
+            cvt.rn.bf16x2.f32 $2, f5, f4;
+            cvt.rn.bf16x2.f32 $3, f7, f6;
         }
         """,
-        "=r,=r,=r,=r,r,r",
+        "=r,=r,=r,=r,r,f",
         has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -420,6 +210,56 @@ def _u4x8_sub_bias_to_f16x2x4(word: Uint32, bias: Uint32, *, loc=None, ip=None):
         ip=ip,
     )
     return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _u8x4_per_elem_bias_to_bf16x2x2(
+    word: Uint32,
+    s0: Float32, s1: Float32, s2: Float32, s3: Float32,
+    z0: Float32, z1: Float32, z2: Float32, z3: Float32,
+    *, loc=None, ip=None,
+):
+    """Four ``u8`` codes of four records to two ``bf16x2((code - zp_i) * s_i)`` words."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(word).ir_value(loc=loc, ip=ip)]
+        + [Float32(v).ir_value(loc=loc, ip=ip) for v in (s0, s1, s2, s3, z0, z1, z2, z3)],
+        """
+        {
+            .reg .b32 m, u0, u1, u2, u3;
+            .reg .f32 f0, f1, f2, f3;
+            mov.b32 m, 0x4B000000;
+            prmt.b32 u0, $2, m, 0x7440;
+            prmt.b32 u1, $2, m, 0x7441;
+            prmt.b32 u2, $2, m, 0x7442;
+            prmt.b32 u3, $2, m, 0x7443;
+            mov.b32 f0, u0;
+            mov.b32 f1, u1;
+            mov.b32 f2, u2;
+            mov.b32 f3, u3;
+            sub.f32 f0, f0, $7;
+            sub.f32 f1, f1, $8;
+            sub.f32 f2, f2, $9;
+            sub.f32 f3, f3, $10;
+            mul.rn.f32 f0, f0, $3;
+            mul.rn.f32 f1, f1, $4;
+            mul.rn.f32 f2, f2, $5;
+            mul.rn.f32 f3, f3, $6;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+            cvt.rn.bf16x2.f32 $1, f3, f2;
+        }
+        """,
+        "=r,=r,r,f,f,f,f,f,f,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
 
 
 def smem_bytes(record_bytes: int) -> int:
@@ -536,21 +376,6 @@ class DenseMlaIntPrefillKernel:
             row = Int32(0)
         units_per_head = QK_DIM // 32
         latent_units = LATENT_DIM // 32
-        # Per-(query, head) power-of-two normalization of the latent features:
-        # FP16 holds every staged value whatever the BF16 query.  Pass 1 stages
-        # the raw BF16 words and reduces each row's maximum into the table in
-        # the pads of the first eight rows after each query pair's first
-        # (addressable from the pair's own base); pass 2 converts the staged words in
-        # place, scaled by the row's 2^-e.
-        fac_base = q_addr + Int32(Q_ROW_BYTES + QK_DIM * 2)
-        if tid < Int32(QUERY_TILE * HEADS_PER_TILE):
-            st_shared_u32(
-                fac_base
-                + ((tid >> Int32(5)) * Int32(2 * HEADS_PER_TILE) + ((tid >> Int32(2)) & Int32(7)))
-                * Int32(Q_ROW_BYTES)
-                + (tid & Int32(3)) * Int32(4),
-                Uint32(0))
-        cute.arch.barrier(barrier_id=1, number_of_threads=256)
         unit = t
         while unit < Int32(HEADS_PER_TILE * units_per_head):
             head = unit // Int32(units_per_head)
@@ -572,33 +397,16 @@ class DenseMlaIntPrefillKernel:
                 + ub * Int32(64)
             )
             if ub < Int32(latent_units):
-                h = (w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15)
-                amax = Uint32(0)
-                for i in cutlass.range_constexpr(16):
-                    amax = _bf16x2_absmax(amax, h[i])
-                entry = group * Int32(HEADS_PER_TILE) + head
-                atomic_max_shared_f32(
-                    fac_base
-                    + ((entry >> Int32(5)) * Int32(2 * HEADS_PER_TILE) + ((entry >> Int32(2)) & Int32(7)))
-                    * Int32(Q_ROW_BYTES)
-                    + (entry & Int32(3)) * Int32(4),
-                    _bits_to_f32(amax << Uint32(16)))
                 if cutlass.const_expr(self.i4):
-                    # Lane t's nibbles d0..d7 pair as (d0, d2), (d1, d3) and
-                    # (d4, d6), (d5, d7): regroup the query words to match.
-                    lo_a = [byte_perm(h[4 * t], h[4 * t + 1], Int32(0x5410)) for t in range(4)]
-                    hi_a = [byte_perm(h[4 * t], h[4 * t + 1], Int32(0x7632)) for t in range(4)]
-                    lo_b = [byte_perm(h[4 * t + 2], h[4 * t + 3], Int32(0x5410)) for t in range(4)]
-                    hi_b = [byte_perm(h[4 * t + 2], h[4 * t + 3], Int32(0x7632)) for t in range(4)]
-                    st_shared_v4_u32(dst, lo_a[0], lo_a[1], lo_a[2], lo_a[3])
-                    st_shared_v4_u32(dst + Int32(16), hi_a[0], hi_a[1], hi_a[2], hi_a[3])
-                    st_shared_v4_u32(dst + Int32(32), lo_b[0], lo_b[1], lo_b[2], lo_b[3])
-                    st_shared_v4_u32(dst + Int32(48), hi_b[0], hi_b[1], hi_b[2], hi_b[3])
+                    st_shared_v4_u32(dst, w0, w4, w8, w12)
+                    st_shared_v4_u32(dst + Int32(16), w1, w5, w9, w13)
+                    st_shared_v4_u32(dst + Int32(32), w2, w6, w10, w14)
+                    st_shared_v4_u32(dst + Int32(48), w3, w7, w11, w15)
                 else:
-                    st_shared_v4_u32(dst, h[0], h[2], h[4], h[6])
-                    st_shared_v4_u32(dst + Int32(16), h[1], h[3], h[5], h[7])
-                    st_shared_v4_u32(dst + Int32(32), h[8], h[10], h[12], h[14])
-                    st_shared_v4_u32(dst + Int32(48), h[9], h[11], h[13], h[15])
+                    st_shared_v4_u32(dst, w0, w2, w4, w6)
+                    st_shared_v4_u32(dst + Int32(16), w1, w3, w5, w7)
+                    st_shared_v4_u32(dst + Int32(32), w8, w10, w12, w14)
+                    st_shared_v4_u32(dst + Int32(48), w9, w11, w13, w15)
             else:
                 if cutlass.const_expr(self.i8_rope):
                     st_shared_v4_u32(dst, w0, w2, w4, w6)
@@ -610,34 +418,6 @@ class DenseMlaIntPrefillKernel:
                     st_shared_v4_u32(dst + Int32(16), w4, w5, w6, w7)
                     st_shared_v4_u32(dst + Int32(32), w8, w9, w10, w11)
                     st_shared_v4_u32(dst + Int32(48), w12, w13, w14, w15)
-            unit += Int32(64)
-        cute.arch.barrier(barrier_id=1, number_of_threads=256)
-        unit = t
-        while unit < Int32(HEADS_PER_TILE * units_per_head):
-            head = unit // Int32(units_per_head)
-            ub = unit - head * Int32(units_per_head)
-            if ub < Int32(latent_units):
-                dst = (
-                    q_addr
-                    + group * Int32(HEADS_PER_TILE * Q_ROW_BYTES)
-                    + head * Int32(Q_ROW_BYTES)
-                    + ub * Int32(64)
-                )
-                entry = group * Int32(HEADS_PER_TILE) + head
-                # 2^-e: FP32 exponent fields of 2^e and 2^-e sum to 254.
-                inv = _bits_to_f32(
-                    Uint32(254 << 23)
-                    - _q_row_post_factor_bits(ld_shared_u32(
-                        fac_base
-                        + ((entry >> Int32(5)) * Int32(2 * HEADS_PER_TILE) + ((entry >> Int32(2)) & Int32(7)))
-                        * Int32(Q_ROW_BYTES)
-                        + (entry & Int32(3)) * Int32(4))))
-                for part in cutlass.range_constexpr(4):
-                    r0, r1, r2, r3 = ld_shared_v4_u32(dst + Int32(part * 16))
-                    st_shared_v4_u32(
-                        dst + Int32(part * 16),
-                        _bf16x2_scaled_to_f16x2(r0, inv), _bf16x2_scaled_to_f16x2(r1, inv),
-                        _bf16x2_scaled_to_f16x2(r2, inv), _bf16x2_scaled_to_f16x2(r3, inv))
             unit += Int32(64)
 
     # ------------------------------------------------------------------ gather
@@ -704,10 +484,6 @@ class DenseMlaIntPrefillKernel:
         rec_c = s_kv + (first_in_half + tid * Int32(2)) * Int32(rec)
         qk0 = [Float32(0.0) for _ in range(4)]
         qk1 = [Float32(0.0) for _ in range(4)]
-        if cutlass.const_expr(not self.i4):
-            # The two candidates' eight FP16 group scales: one 16-byte load each.
-            sc_c0 = ld_shared_v4_u32(rec_c + Int32(self.scales_offset))
-            sc_c1 = ld_shared_v4_u32(rec_c + Int32(rec + self.scales_offset))
         for slab in cutlass.range_constexpr(self.kv_layout.latent_payload_bytes // 64):
             k0, k1, k2, k3 = ldmatrix_m8n8x4_b16(k_lane + Int32(slab * 64))
             k_slab = (k0, k1, k2, k3)
@@ -718,46 +494,39 @@ class DenseMlaIntPrefillKernel:
                 part0 = [Float32(0.0) for _ in range(4)]
                 part1 = [Float32(0.0) for _ in range(4)]
                 if cutlass.const_expr(self.i4):
-                    zp = _zp_bias_pair((
+                    zp = _zp_bias((
                         ld_shared_u8_zext(rec_b + Int32(self.zps_offset + g // 2))
                         >> Uint32(4 * (g % 2))
                     ) & Uint32(0xF))
                 else:
-                    zp = _zp_bias_pair(ld_shared_u8_zext(rec_b + Int32(self.zps_offset + g)))
+                    zp = _zp_bias(ld_shared_u8_zext(rec_b + Int32(self.zps_offset + g)))
                 for step in cutlass.range_constexpr(2 if self.i4 else 4):
                     operands = []
                     if cutlass.const_expr(self.i4):
                         j = sub * 2 + step
-                        o0, o1, o2, o3 = _u4x8_sub_bias_to_f16x2x4(k_slab[j], zp)
+                        o0, o1, o2, o3 = _u4x8_sub_bias_to_bf16x2x4(k_slab[j], zp)
                         dims = (slab * 4 + j) * 32
                         operands.append((dims, o0, o1))
                         operands.append((dims + 16, o2, o3))
                     else:
-                        b0, b1 = _u8x4_sub_bias_to_f16x2x2(k_slab[step], zp)
+                        b0, b1 = _u8x4_sub_bias_to_bf16x2x2(k_slab[step], zp)
                         operands.append((g * 64 + step * 16, b0, b1))
                     for i in cutlass.range_constexpr(len(operands)):
                         dims, b0, b1 = operands[i]
                         a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q0_lane + Int32(dims * 2))
-                        part0[0], part0[1], part0[2], part0[3] = f16_mma_m16n8k16_f32(
+                        part0[0], part0[1], part0[2], part0[3] = mma_m16n8k16_f32_bf16(
                             part0[0], part0[1], part0[2], part0[3], a0, a1, a2, a3, b0, b1,
                         )
                         c0, c1, c2, c3 = ldmatrix_m8n8x4_b16(q1_lane + Int32(dims * 2))
-                        part1[0], part1[1], part1[2], part1[3] = f16_mma_m16n8k16_f32(
+                        part1[0], part1[1], part1[2], part1[3] = mma_m16n8k16_f32_bf16(
                             part1[0], part1[1], part1[2], part1[3], c0, c1, c2, c3, b0, b1,
                         )
-                if cutlass.const_expr(self.i4):
-                    s0 = cvt_f16_bits_to_f32(
-                        ld_shared_u16_zext(rec_c + Int32(self.scales_offset + 2 * g))
-                    )
-                    s1 = cvt_f16_bits_to_f32(
-                        ld_shared_u16_zext(rec_c + Int32(rec + self.scales_offset + 2 * g))
-                    )
-                elif cutlass.const_expr(g % 2 == 0):
-                    s0 = cvt_f16_bits_to_f32(sc_c0[g // 2])
-                    s1 = cvt_f16_bits_to_f32(sc_c1[g // 2])
-                else:
-                    s0 = cvt_f16_bits_to_f32(sc_c0[g // 2] >> Uint32(16))
-                    s1 = cvt_f16_bits_to_f32(sc_c1[g // 2] >> Uint32(16))
+                s0 = cvt_f16_bits_to_f32(
+                    ld_shared_u16_zext(rec_c + Int32(self.scales_offset + 2 * g))
+                )
+                s1 = cvt_f16_bits_to_f32(
+                    ld_shared_u16_zext(rec_c + Int32(rec + self.scales_offset + 2 * g))
+                )
                 qk0[0] = qk0[0] + part0[0] * s0
                 qk0[1] = qk0[1] + part0[1] * s1
                 qk0[2] = qk0[2] + part0[2] * s0
@@ -766,25 +535,6 @@ class DenseMlaIntPrefillKernel:
                 qk1[1] = qk1[1] + part1[1] * s1
                 qk1[2] = qk1[2] + part1[2] * s0
                 qk1[3] = qk1[3] + part1[3] * s1
-        # Undo the staged rows' power-of-two normalization (exact) before the
-        # RoPE tail, whose query features are staged unscaled.
-        f_lane = (
-            q_addr + Int32(Q_ROW_BYTES + QK_DIM * 2)
-            + (gid >> Int32(2)) * Int32(Q_ROW_BYTES) + (gid & Int32(3)) * Int32(4)
-        )
-        # The table holds each row's maximum; 2^e follows from its exponent.
-        f0_lo = _bits_to_f32(_q_row_post_factor_bits(ld_shared_u32(f_lane)))
-        f0_hi = _bits_to_f32(_q_row_post_factor_bits(ld_shared_u32(f_lane + Int32(2 * Q_ROW_BYTES))))
-        f1_lo = _bits_to_f32(_q_row_post_factor_bits(ld_shared_u32(f_lane + Int32(4 * Q_ROW_BYTES))))
-        f1_hi = _bits_to_f32(_q_row_post_factor_bits(ld_shared_u32(f_lane + Int32(6 * Q_ROW_BYTES))))
-        qk0[0] = qk0[0] * f0_lo
-        qk0[1] = qk0[1] * f0_lo
-        qk0[2] = qk0[2] * f0_hi
-        qk0[3] = qk0[3] * f0_hi
-        qk1[0] = qk1[0] * f1_lo
-        qk1[1] = qk1[1] * f1_lo
-        qk1[2] = qk1[2] * f1_hi
-        qk1[3] = qk1[3] * f1_hi
         if cutlass.const_expr(self.i8_rope):
             r_scale = ld_shared_f32(rec_b + Int32(self.rope_meta_offset))
             r_offset = ld_shared_f32(rec_b + Int32(self.rope_meta_offset + 4))
@@ -856,25 +606,29 @@ class DenseMlaIntPrefillKernel:
 
     @cute.jit
     def _value_scales(self, sc01: Uint32, sc89: Uint32, zps: Uint32):
-        """P factors, biased zero points and V exponent bytes of four records."""
-        pf01, x01 = _scale_split(sc01)
-        pf89, x89 = _scale_split(sc89)
-        exps = x01 | (x89 << Uint32(16))
-        z01, z89 = _bias_pairs_exp(zps, exps)
-        return pf01, pf89, z01, z89, exps
+        return (
+            cvt_f16_bits_to_f32(sc01),
+            cvt_f16_bits_to_f32(sc01 >> Uint32(16)),
+            cvt_f16_bits_to_f32(sc89),
+            cvt_f16_bits_to_f32(sc89 >> Uint32(16)),
+            _zp_bias(zps & Uint32(0xFF)),
+            _zp_bias((zps >> Uint32(8)) & Uint32(0xFF)),
+            _zp_bias((zps >> Uint32(16)) & Uint32(0xFF)),
+            _zp_bias(zps >> Uint32(24)),
+        )
 
     @cute.jit
     def _value_operand(self, codes, n: cutlass.Constexpr, sz):
-        """FP16 B operand ``(b0, b1)`` of accumulator tile ``n`` of the group."""
-        _pf01, _pf89, z01, z89, exps = sz
+        """BF16 B operand ``(b0, b1)`` of accumulator tile ``n`` of the group."""
+        s0, s1, s8, s9, z0, z1, z8, z9 = sz
         if cutlass.const_expr(self.i4):
             code = codes[n // 2]
             if cutlass.const_expr(n % 2 == 0):
                 nib = code & Uint32(0x0F0F0F0F)
             else:
                 nib = (code >> Uint32(4)) & Uint32(0x0F0F0F0F)
-            return _u8x4_sub_exp_to_f16x2x2(nib, z01, z89, exps)
-        return _u8x4_sub_exp_to_f16x2x2(codes[n], z01, z89, exps)
+            return _u8x4_per_elem_bias_to_bf16x2x2(nib, s0, s1, s8, s9, z0, z1, z8, z9)
+        return _u8x4_per_elem_bias_to_bf16x2x2(codes[n], s0, s1, s8, s9, z0, z1, z8, z9)
 
     @cute.jit
     def _run_quad(
@@ -1098,15 +852,15 @@ class DenseMlaIntPrefillKernel:
             p_lane = q_pair * Int32(1024) + lane * Int32(16) + s_my * Int32(P_SLAB_BYTES)
             dst_p_h0 = kv_base + p_lane + sub * Int32(8)
             dst_p_h1 = p_base + p_lane + (sub ^ Int32(1)) * Int32(8)
-            st_shared_u32(dst_p_h0, pack_f32x2_to_half2(prob_h0_a[0], prob_h0_a[1]))
+            st_shared_u32(dst_p_h0, pack_f32x2_to_bfloat2(prob_h0_a[0], prob_h0_a[1]))
             st_shared_u32(
-                dst_p_h0 + Int32(4), pack_f32x2_to_half2(prob_h0_a[2], prob_h0_a[3])
+                dst_p_h0 + Int32(4), pack_f32x2_to_bfloat2(prob_h0_a[2], prob_h0_a[3])
             )
             st_shared_u32(
-                dst_p_h0 + Int32(512), pack_f32x2_to_half2(prob_h0_b[0], prob_h0_b[1])
+                dst_p_h0 + Int32(512), pack_f32x2_to_bfloat2(prob_h0_b[0], prob_h0_b[1])
             )
             st_shared_u32(
-                dst_p_h0 + Int32(516), pack_f32x2_to_half2(prob_h0_b[2], prob_h0_b[3])
+                dst_p_h0 + Int32(516), pack_f32x2_to_bfloat2(prob_h0_b[2], prob_h0_b[3])
             )
 
             dst_sum = (
@@ -1157,15 +911,15 @@ class DenseMlaIntPrefillKernel:
                 stat[11] = stat[11] * alpha1_b + ((s1_b + prob_h1_b[2]) + prob_h1_b[3])
 
             # P of the second half's slabs, read after barrier C.
-            st_shared_u32(dst_p_h1, pack_f32x2_to_half2(prob_h1_a[0], prob_h1_a[1]))
+            st_shared_u32(dst_p_h1, pack_f32x2_to_bfloat2(prob_h1_a[0], prob_h1_a[1]))
             st_shared_u32(
-                dst_p_h1 + Int32(4), pack_f32x2_to_half2(prob_h1_a[2], prob_h1_a[3])
+                dst_p_h1 + Int32(4), pack_f32x2_to_bfloat2(prob_h1_a[2], prob_h1_a[3])
             )
             st_shared_u32(
-                dst_p_h1 + Int32(512), pack_f32x2_to_half2(prob_h1_b[0], prob_h1_b[1])
+                dst_p_h1 + Int32(512), pack_f32x2_to_bfloat2(prob_h1_b[0], prob_h1_b[1])
             )
             st_shared_u32(
-                dst_p_h1 + Int32(516), pack_f32x2_to_half2(prob_h1_b[2], prob_h1_b[3])
+                dst_p_h1 + Int32(516), pack_f32x2_to_bfloat2(prob_h1_b[2], prob_h1_b[3])
             )
 
             for half in cutlass.range_constexpr(2):
@@ -1183,6 +937,11 @@ class DenseMlaIntPrefillKernel:
                 if cutlass.const_expr(half == 1):
                     src_p = p_base + lane * Int32(16)
                 for slab in cutlass.range_constexpr(2):
+                    p_regs = []
+                    for q in cutlass.range_constexpr(QUERY_TILE):
+                        p_regs.append(
+                            ld_shared_v4_u32(src_p + Int32(slab * P_SLAB_BYTES + q * 512))
+                        )
                     if cutlass.const_expr(half == 0 and slab == 0):
                         codes = codes0
                         sz = self._value_scales(sc01_0, sc89_0, zps0)
@@ -1195,16 +954,6 @@ class DenseMlaIntPrefillKernel:
                     else:
                         codes = codes3
                         sz = self._value_scales(sc01_3, sc89_3, zps3)
-                    # The record's group scale rides the probabilities:
-                    # P' = P * factor <= 65504 (P <= 1), V stays unscaled.
-                    p_regs = []
-                    for q in cutlass.range_constexpr(QUERY_TILE):
-                        r0, r1, r2, r3 = ld_shared_v4_u32(
-                            src_p + Int32(slab * P_SLAB_BYTES + q * 512))
-                        p_regs.append((
-                            _mul_f16x2(r0, sz[0]), _mul_f16x2(r1, sz[0]),
-                            _mul_f16x2(r2, sz[1]), _mul_f16x2(r3, sz[1]),
-                        ))
                     for n in cutlass.range_constexpr(8):
                         b0, b1 = self._value_operand(codes, n, sz)
                         for q in cutlass.range_constexpr(QUERY_TILE):
@@ -1212,7 +961,7 @@ class DenseMlaIntPrefillKernel:
                             (
                                 acc[q][n * 4], acc[q][n * 4 + 1],
                                 acc[q][n * 4 + 2], acc[q][n * 4 + 3],
-                            ) = f16_mma_m16n8k16_f32(
+                            ) = mma_m16n8k16_f32_bf16(
                                 acc[q][n * 4], acc[q][n * 4 + 1],
                                 acc[q][n * 4 + 2], acc[q][n * 4 + 3],
                                 a0, a1, a2, a3, b0, b1,

@@ -1,17 +1,13 @@
-"""Range safety of the Kimi K1 int extend latent math.
+"""Range safety of the Kimi K1 int extend reader.
 
 A K1 record is legal for any BF16 latent (its FP16 group scale reaches 65504,
 so a dequantized value can reach 255 * 65504) and a query is arbitrary BF16.
-The ``f16`` build must stay finite on all of it and must not be less accurate
-against the FP32 oracle than the ``bf16`` build on the same inputs.
+The extend kernel runs BF16 tensor-core math with FP32 accumulation, so it
+must stay finite and BF16-tier accurate against the FP32 oracle on all of it:
+latent groups up to 1e6, groups down to 1e-6, queries up to 1e6, and a query
+row whose features span twelve decades.
 
-Two references are scored.  ``_dense_mla_fp32_oracle`` attends the K1 unpack
-oracle's values, which are the dequantized latents rounded to BF16 (exactly
-what the ``bf16`` build feeds its value MMA).  The exact-record reference
-attends ``(code - zp) * scale`` unrounded, which is what the ``f16`` build
-feeds: against it the f16 build must be at least as accurate outright.
-
-Run as a script to print the comparison table:
+Run as a script to print the table:
     python3 tests/integration/test_cuteafd_kimi_int_extend_range.py
 """
 
@@ -39,20 +35,14 @@ CASES = {
     "query_7e4": (None, 7.0e4),
     "query_1e6": (None, 1.0e6),
 }
-# Known accuracy limit of an FP16 query operand (see dense_mla._prefill_int):
-# the row is normalized by one power of two, so latent features more than 2^28
-# below the row maximum lose bits and those 2^39 below it vanish.  Here one
-# group's features are 1e12 against 0.3 elsewhere (and its latents 1e-13, so
-# the FP32 scores stay ordinary): the f16 build stays finite but drops the
-# other groups' score terms; the bf16 build is exact.  Finite-only for f16.
+# One group's query features are 1e12 against 0.3 elsewhere (and its latents
+# 1e-13, so the FP32 scores stay ordinary): any operand format narrower than
+# BF16's exponent range drops the other groups' score terms.
 SPAN_CASES = {"query_1e12_span": (None, 1.0e12)}
 CASES_ALL = {**CASES, **SPAN_CASES}
-# Against the BF16-rounded unpack oracle the f16 build is charged the oracle's
-# own rounding of V, which it does not reproduce: one BF16 round-to-nearest,
-# at most 2^-9 relative and 2^-9 / sqrt(3) RMS per value, uncorrelated with
-# every other error.  The allowance adds exactly that in quadrature (about
-# +10% at the shared 0.0024 floor); measured excess is 2-9%.
-V_ROUNDING_RMS = 2.0 ** -9 / 3.0 ** 0.5
+# BF16-tier bound against the FP32 oracle: the reader measures 0.0023-0.0026 on
+# every case; the K2 reader gate is 0.008.
+RMSE_BOUND = 0.004
 ROWS, CTX, PAGES = 8, 200, 4
 
 
@@ -110,12 +100,10 @@ def _exact_record_reference(q, cache, page_table, kv_cache, softmax_scale):
     return torch.stack(out)
 
 
-def _run(kv_cache: str, case: str, math: str):
+def _run(kv_cache: str, case: str):
     q, cache, page_table, cache_seqlens, cu = _inputs(kv_cache, case)
     g = KimiMlaGeometry(heads=96, kv_cache=kv_cache)
-    prog = compile_kimi_dense_mla_aot(g, max_rows=ROWS, max_context=256, mode="extend",
-                                      int_extend_math=math)
-    assert prog.geometry["int_extend_math"] == math
+    prog = compile_kimi_dense_mla_aot(g, max_rows=ROWS, max_context=256, mode="extend")
     attn = torch.full((ROWS, 96, 512), float("nan"), dtype=torch.bfloat16, device="cuda")
     lse = torch.empty((ROWS, 96), dtype=torch.float32, device="cuda")
     scratch = torch.empty((1024,), dtype=torch.uint8, device="cuda")
@@ -141,58 +129,18 @@ def _run(kv_cache: str, case: str, math: str):
             "max_abs_ref": float(oracle.abs().max().item())}
 
 
-@pytest.mark.parametrize("case", list(CASES))
+@pytest.mark.parametrize("case", list(CASES_ALL))
 @pytest.mark.parametrize("kv_cache", FORMATS)
-def test_f16_extend_is_finite_and_no_worse_than_bf16(kv_cache, case):
-    f16 = _run(kv_cache, case, "f16")
-    bf16 = _run(kv_cache, case, "bf16")
-    assert bf16["finite"], f"{kv_cache} {case}: bf16 build non-finite ({bf16})"
-    assert f16["finite"], f"{kv_cache} {case}: f16 build produced {f16['nonfinite']} Inf/NaN"
-    allowed = (bf16["rmse"] ** 2 + V_ROUNDING_RMS ** 2) ** 0.5
-    assert f16["rmse"] <= allowed, (
-        f"{kv_cache} {case}: f16 rRMSE {f16['rmse']:.6f} > bf16 {bf16['rmse']:.6f} (+V rounding {allowed:.6f})"
-    )
-    assert f16["rmse_exact"] <= bf16["rmse_exact"], (
-        f"{kv_cache} {case}: exact-record rRMSE f16 {f16['rmse_exact']:.6f} > bf16 {bf16['rmse_exact']:.6f}"
-    )
-    assert f16["cos"] > 0.9999
-
-
-@pytest.mark.parametrize("kv_cache", FORMATS)
-def test_f16_extend_query_span_beyond_fp16_is_finite(kv_cache):
-    f16 = _run(kv_cache, "query_1e12_span", "f16")
-    bf16 = _run(kv_cache, "query_1e12_span", "bf16")
-    assert bf16["finite"] and bf16["cos"] > 0.9999
-    assert f16["finite"], f"{kv_cache}: f16 build produced {f16['nonfinite']} Inf/NaN"
-
-
-def test_default_and_switch_identity():
-    from b12x.integration.cuteafd.kimi_mla_prefill_int import (
-        DEFAULT_INT_EXTEND_MATH, INT_EXTEND_MATH_ENV, resolve_int_extend_math)
-
-    assert DEFAULT_INT_EXTEND_MATH == "bf16"
-    import os
-    if not os.environ.get(INT_EXTEND_MATH_ENV):
-        assert resolve_int_extend_math(None) == DEFAULT_INT_EXTEND_MATH
-    assert resolve_int_extend_math("bf16") == "bf16"
-    assert resolve_int_extend_math("f16") == "f16"
-    with pytest.raises(ValueError):
-        resolve_int_extend_math("fp32")
-    g = KimiMlaGeometry(heads=96, kv_cache="i8:bf16")
-    a = compile_kimi_dense_mla_aot(g, max_rows=ROWS, max_context=256, mode="extend", int_extend_math="f16")
-    b = compile_kimi_dense_mla_aot(g, max_rows=ROWS, max_context=256, mode="extend", int_extend_math="bf16")
-    assert a.compiled is not b.compiled
+def test_extend_is_finite_and_bf16_tier_over_the_legal_range(kv_cache, case):
+    r = _run(kv_cache, case)
+    assert r["finite"], f"{kv_cache} {case}: {r['nonfinite']} Inf/NaN outputs"
+    assert r["cos"] > 0.9999, f"{kv_cache} {case}: cos {r['cos']:.7f}"
+    assert r["rmse"] < RMSE_BOUND, f"{kv_cache} {case}: rRMSE {r['rmse']:.6f}"
 
 
 if __name__ == "__main__":
-    import sys
-
-    maths = sys.argv[1].split(",") if len(sys.argv) > 1 else ["bf16", "f16"]
-    print(f"{'format':<8} {'case':<12} " + " | ".join(f"{m:>5}: finite rRMSE(unpack) rRMSE(exact) max|err|" for m in maths))
+    print(f"{'format':<8} {'case':<16} finite rRMSE(unpack) rRMSE(exact) max|err|")
     for kv in FORMATS:
         for case in CASES_ALL:
-            cells = []
-            for m in maths:
-                r = _run(kv, case, m)
-                cells.append(f"{m:>5}: {str(r['finite']):<6} {r['rmse']:.6f}      {r['rmse_exact']:.6f}     {r['max_abs_err']:.3e}")
-            print(f"{kv:<8} {case:<12} " + " | ".join(cells), flush=True)
+            r = _run(kv, case)
+            print(f"{kv:<8} {case:<16} {str(r['finite']):<6} {r['rmse']:.6f}      {r['rmse_exact']:.6f}     {r['max_abs_err']:.3e}", flush=True)

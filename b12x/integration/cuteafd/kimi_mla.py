@@ -730,11 +730,7 @@ def compile_kimi_mla_output_aot(g=KimiMlaGeometry(), *, max_rows=64):
         geometry=vars(g))
 
 
-def compile_kimi_dense_mla_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=1048576, mode="decode",
-                               int_extend_math=None):
-    """``int_extend_math`` ("f16" | "bf16"; ``None`` reads ``B12X_KIMI_INT_EXTEND_MATH``,
-    then the default) selects the latent math of the native K1 int extend route;
-    other routes ignore it."""
+def compile_kimi_dense_mla_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=1048576, mode="decode"):
     layout = attention_layout(g, max_rows, max_context=max_context, mode=mode)
     smem = dense_mla_layout(g, max_rows, mode=mode)
     operands = (
@@ -767,19 +763,16 @@ def compile_kimi_dense_mla_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=
         # four-query tile (no split, no scratch); decode/verify keep the
         # shared widening reader.
         from b12x.attention._shared.kv_int_quant import mla_kv_cache_tag
-        from .kimi_mla_prefill_int import (DEFAULT_INT_PREFILL_TILE, _IntPrefillAsDenseMla,
-                                           resolve_int_extend_math)
-        int_math = resolve_int_extend_math(int_extend_math)
+        from .kimi_mla_prefill_int import DEFAULT_INT_PREFILL_TILE, _IntPrefillAsDenseMla
         layout = {**layout, "num_splits": 1, "chunks_per_split": layout["num_splits"] * layout["chunks_per_split"],
                   "partial_output_bytes": 0, "partial_lse_bytes": 0, "scratch_bytes": 0}
         kv_tag = mla_kv_cache_tag(_kv_cache_layout(g.kv_cache))
-        return compile_program(_IntPrefillAsDenseMla(g, int_math), name="kimi_dense_mla",
+        return compile_program(_IntPrefillAsDenseMla(g), name="kimi_dense_mla",
             operands=operands, scalars=(Scalar("rows"), Scalar("batch"), Scalar("page_table_width", "int64"), Scalar("active_splits")),
-            key=(g, max_rows, max_context, mode, "native_int_prefill", DEFAULT_INT_PREFILL_TILE, kv_tag, int_math),
+            key=(g, max_rows, max_context, mode, "native_int_prefill", DEFAULT_INT_PREFILL_TILE, kv_tag),
             scratch={"scratch": lambda rows: 0},
             geometry={**vars(g), **layout, "mode": mode, "max_context": max_context,
-                      "native_int_prefill": DEFAULT_INT_PREFILL_TILE,
-                      "int_extend_math": int_math})
+                      "native_int_prefill": DEFAULT_INT_PREFILL_TILE})
     return compile_program(_Attention(g, max_rows, max_context, mode), name="kimi_dense_mla",
         operands=operands, scalars=(Scalar("rows"), Scalar("batch"), Scalar("page_table_width", "int64"), Scalar("active_splits")),
         # The tile is part of the compiled kernel, so it has to be part of the
