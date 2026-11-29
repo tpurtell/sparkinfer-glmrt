@@ -438,11 +438,11 @@ class Ml4DraftGeometry(_draft_base()):
     the 2048 records before its block (``block_window``, the trained mask)."""
 
     def __init__(self, *, heads: int = 64, kv_cache: str = "fp8", name: str | None = None):
-        from b12x.attention._shared.kv_int_quant import parse_mla_kv_cache
+        from b12x.attention._shared.kv_int_quant import canonical_mla_kv_cache
 
         if heads not in (32, 64):
             raise ValueError("ML4 draft heads must be 32 or 64")
-        parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=64)
+        kv_cache = canonical_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=64)
         label = name if name is not None else ("ml4_draft" if heads == 64 else "ml4_draft2")
         # The base's dataclass __init__/__post_init__ admit only the Kimi-K3-sized
         # draft; this geometry sets its own fields (frozen: through object.__setattr__).
@@ -534,7 +534,8 @@ def compile_draft_producer_aot(g: Ml4DraftGeometry = ML4_DRAFT, *, max_rows: int
     return compile_program(_Ml4DraftProducer(g), name=f"{g.name}_producer", operands=operands,
         scalars=(Scalar("rows"),), key=key,
         scratch={"scratch": lambda rows: _draft_producer_scratch(g, rows)},
-        geometry={**vars(g), "record_bytes": g.record_bytes, "max_rows": int(max_rows)})
+        geometry={**vars(g), **({"record_bytes": g.record_bytes} if g.kv_cache != "fp8" else {}),
+                  "max_rows": int(max_rows)})
 
 
 def compile_draft_attention_aot(g: Ml4DraftGeometry = ML4_DRAFT, *, max_rows: int = 64,
@@ -578,8 +579,8 @@ def compile_draft_attention_aot(g: Ml4DraftGeometry = ML4_DRAFT, *, max_rows: in
         key=(g, max_rows, max_context, "block_window"),
         scratch={"scratch": lambda rows: kimi_mla.attention_layout(
             g, rows, max_context=max_context, mode="verify")["scratch_bytes"]},
-        geometry={**vars(g), **layout, "record_bytes": g.record_bytes, "noncausal_block": True,
-                  "block_window": True, "max_context": max_context})
+        geometry={**vars(g), **layout, **({"record_bytes": g.record_bytes} if g.kv_cache != "fp8" else {}),
+                  "noncausal_block": True, "block_window": True, "max_context": max_context})
 
 
 def compile_draft_output_aot(g: Ml4DraftGeometry = ML4_DRAFT, *, max_rows: int = 64):

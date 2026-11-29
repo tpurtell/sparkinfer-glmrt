@@ -218,18 +218,19 @@ def run_smem_audit() -> None:
             # Note: dynamic SMEM in CuTe DSL is requested at launch (cute_smem) while static PTXAS SHARED is small/0;
             # total SMEM = max(cute_smem, static_smem) or static + dynamic.
             ptx_static_smem = int(fwd_res["smem"])
+            lmem_bytes = int(fwd_res["lmem"])
             total_smem = cute_smem + ptx_static_smem
             margin = SM120_SMEM_LIMIT - total_smem
-            ok = total_smem <= SM120_SMEM_LIMIT
+            ok = ptx_static_smem >= 0 and total_smem <= SM120_SMEM_LIMIT and lmem_bytes == 0
             all_ok = all_ok and ok
             print(
                 f"{label:<34} {kv_cache:<8} {lay.record_bytes:>5} {cute_smem:>10,} "
-                f"{ptx_static_smem:>11,} {int(fwd_res['reg']):>5} {int(fwd_res['lmem']):>6} "
+                f"{ptx_static_smem:>11,} {int(fwd_res['reg']):>5} {lmem_bytes:>6} "
                 f"{margin:>+9,} {'PASS' if ok else 'FAIL':>7}",
                 flush=True,
             )
     if not all_ok:
-        raise RuntimeError("Hy4 SMEM compile gate FAILED (> 101,376 B)!")
+        raise RuntimeError("Hy4 SMEM/LMEM compile gate FAILED (SMEM > 101,376 B or LMEM != 0)!")
 
 
 def _time_graph_us(fn, *, warmup: int = 8, iters: int = 40) -> tuple[float, float]:

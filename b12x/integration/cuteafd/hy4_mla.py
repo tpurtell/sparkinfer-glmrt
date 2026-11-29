@@ -70,6 +70,7 @@ from b12x._lib.intrinsics import (
 from b12x._lib.utils import runtime_num_sm
 from b12x.attention._shared.kv_int_quant import (
     MlaRecordLayout,
+    canonical_mla_kv_cache,
     cvt_f16_bits_to_f32,
     finish_mla_int_i4_zps,
     ld_shared_u8_zext,
@@ -229,10 +230,15 @@ class Hy4MlaGeometry:
     mrope_section: tuple = (12, 10, 10)
 
     def __post_init__(self) -> None:
-        if self.kv_cache not in _HY4_ALLOWED_KV_CACHES:
+        if self.kv_cache not in _HY4_ALLOWED_KV_CACHES and self.kv_cache not in ("bf16:bf16", "fp8:bf16"):
             raise ValueError(
                 f"Hy4 MLA kv_cache must be one of {_HY4_ALLOWED_KV_CACHES}; got {self.kv_cache!r}"
             )
+        object.__setattr__(
+            self,
+            "kv_cache",
+            canonical_mla_kv_cache(self.kv_cache, latent_dim=self.kv_lora_rank, rope_dim=self.qk_rope_dim),
+        )
         if self.heads not in (16, 32, 64):
             raise ValueError(f"Hy4 MLA heads must be 16, 32, or 64; got {self.heads}")
         if self.q_lora_rank not in (1024, 2048):
@@ -1845,6 +1851,10 @@ class _Hy4DsaPartial:
         num_splits: int,
         heads_per_tile: int = 8,
     ):
+        if g.is_int_kv:
+            raise ValueError(
+                f"Hy4 DSA partial does not support int kv_cache={g.kv_cache!r} yet (deferred to K4)"
+            )
         self.g = g
         self.begin = int(head_begin)
         self.heads = int(head_count)
@@ -4224,6 +4234,10 @@ def compile_hy4_mla_dsa_partial_aot(
     ``active_splits`` is clamped to ``[2, num_splits]`` at launch so base-2 partial LSE is always
     emitted. Empty rows (``cache_seqlens[r] == 0``) produce zero output and ``-inf`` LSE.
     """
+    if g.is_int_kv:
+        raise ValueError(
+            f"Hy4 DSA partial does not support int kv_cache={g.kv_cache!r} yet (deferred to K4)"
+        )
     if g.heads not in (32, 64) or g.window_size is not None:
         raise ValueError("Hy4 DSA partial requires 32-head or 64-head full-context DSA geometry")
     half = g.heads // 2

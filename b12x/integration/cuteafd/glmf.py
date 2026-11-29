@@ -1109,10 +1109,8 @@ class _MlaProducerW8(_MlaProducer):
     """The MLA producer over FP8-only ``q_a|kv_a`` and ``q_b`` (``Fp8Projection``)."""
 
     def __init__(self, g: GLMFGeometry, max_rows: int, prefill: bool, kv_cache: str = "fp8"):
-        if kv_cache == "fp8":
-            super().__init__(g, "prefill" if prefill else False, max_rows)
-        else:
-            super().__init__(g, "prefill" if prefill else False, max_rows, kv_cache=kv_cache)
+        # Pass kv_cache only when non-default so AST contract test's 3-arg mock Parent stays compatible.
+        super().__init__(g, "prefill" if prefill else False, max_rows, **({} if kv_cache == "fp8" else {"kv_cache": kv_cache}))
         prefill_rows = int(max_rows) if prefill else None
         self.qkv_a = _w8(g.qkv_a_width, g.hidden, prefill_rows)
         self.q_b = _w8(g.heads * g.qk_head_dim, g.q_lora_rank, prefill_rows)

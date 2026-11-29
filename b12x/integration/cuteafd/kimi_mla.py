@@ -20,6 +20,7 @@ from b12x._lib.intrinsics import cvt_f32x4_to_e4m3x4, div_rn_f32, fabs_f32, fmax
 import torch
 
 from b12x.attention._shared.kv_int_quant import (
+    canonical_mla_kv_cache,
     finish_mla_int_i4_zps,
     parse_mla_kv_cache,
     store_mla_int_latent_group64,
@@ -67,7 +68,7 @@ class KimiMlaGeometry:
     kv_cache: str = "bf16"
 
     def __post_init__(self):
-        _kv_cache_layout(self.kv_cache)
+        object.__setattr__(self, "kv_cache", canonical_mla_kv_cache(self.kv_cache, latent_dim=512, rope_dim=64))
         if self.heads not in (48, 96):
             raise ValueError("Kimi MLA requires 48 or 96 heads")
         if (self.hidden, self.q_lora_rank, self.kv_lora_rank, self.qk_nope_dim,
@@ -104,7 +105,7 @@ class MlaDraftGeometry(KimiMlaGeometry):
     window_size: int | None = None
 
     def __post_init__(self):
-        _kv_cache_layout(self.kv_cache)
+        object.__setattr__(self, "kv_cache", canonical_mla_kv_cache(self.kv_cache, latent_dim=512, rope_dim=64))
         if (self.hidden, self.heads, self.q_lora_rank, self.kv_lora_rank,
             self.qk_nope_dim, self.qk_rope_dim, self.v_head_dim,
             self.page_rows, self.norm_eps) != (
@@ -130,7 +131,7 @@ class CausalMlaDraftGeometry(MlaDraftGeometry):
         return True
 
     def __post_init__(self):
-        _kv_cache_layout(self.kv_cache)
+        object.__setattr__(self, "kv_cache", canonical_mla_kv_cache(self.kv_cache, latent_dim=512, rope_dim=64))
         if (self.hidden, self.heads, self.q_lora_rank, self.kv_lora_rank,
             self.qk_nope_dim, self.qk_rope_dim, self.v_head_dim,
             self.page_rows, self.norm_eps, self.window_size) != (

@@ -418,6 +418,11 @@ def parse_mla_kv_cache(
             raise ValueError(
                 f"NoPE MLA (rope_dim=0) does not accept explicit RoPE format in {kv_cache!r}"
             )
+        if content_fmt in ("fp8", "bf16") and rope_fmt_raw != "bf16":
+            raise ValueError(
+                f"unsupported MLA kv_cache format {kv_cache!r}: "
+                f"{content_fmt!r} only supports BF16 RoPE (explicit ':i8' RoPE requires 'i8' or 'i4' latents)"
+            )
         rope_fmt: str | None = rope_fmt_raw
     else:
         content_fmt = kv_cache
@@ -425,6 +430,21 @@ def parse_mla_kv_cache(
     return mla_record_layout(
         content_fmt, rope_fmt, latent_dim=latent_dim, rope_dim=rope_dim
     )
+
+
+def canonical_mla_kv_cache(
+    kv_cache: str,
+    *,
+    latent_dim: int = 512,
+    rope_dim: int = 64,
+) -> str:
+    """Canonicalize an MLA KV cache format string so equivalent aliases share one
+    geometry, compile key, and program name (e.g. ``'i8'`` -> ``'i8:bf16'``,
+    ``'fp8:bf16'`` -> ``'fp8'``, ``'bf16:bf16'`` -> ``'bf16'``)."""
+    lay = parse_mla_kv_cache(kv_cache, latent_dim=latent_dim, rope_dim=rope_dim)
+    if lay.rope_fmt is None or lay.content_fmt in ("bf16", "fp8"):
+        return lay.content_fmt
+    return f"{lay.content_fmt}:{lay.rope_fmt}"
 
 
 def mla_kv_cache_tag(kv_cache: str | MlaRecordLayout, *, rope_dim: int = 64) -> str:
@@ -1140,7 +1160,7 @@ def ld_global_nc_u16(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
             [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
             "ld.global.nc.u16 $0, [$1];",
             "=r,l",
-            has_side_effects=True,
+            has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -1157,7 +1177,7 @@ def ld_global_nc_v2_f32(base_ptr: Int64, *, loc=None, ip=None) -> Tuple[Float32,
         [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
         "ld.global.nc.v2.f32 {$0, $1}, [$2];",
         "=f,=f,l",
-        has_side_effects=True,
+        has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -3712,6 +3732,7 @@ __all__ = [
     "GqaRecordLayout",
     "MlaRecordLayout",
     "bf16_bits_to_f32",
+    "canonical_mla_kv_cache",
     "clear_kv_int_quant_caches",
     "compile_gqa_int_pack",
     "compile_gqa_int_unpack",

@@ -865,3 +865,270 @@ def test_cuda_graph_capture_replay_and_live_count_reuse():
                 scalars=(live_rows, 8),
             )
             assert torch.equal(out_sub, out_eager[:live_rows])
+
+
+# =============================================================================
+# 5. R2 Review Gates: Unsupported Format Rejection, Cross-Program Byte-Identity
+#    with Scattered/Page-Crossing/-1 Slots, and Heavy-Tailed Outlier Oracles
+# =============================================================================
+
+
+def test_mla_kv_cache_rejects_unsupported_rope_and_canonicalizes():
+    from b12x.attention._shared.kv_int_quant import canonical_mla_kv_cache
+    from b12x.integration.cuteafd._glm_kernels import GlmRankNormPackKV
+    from b12x.integration.cuteafd.kimi_mla import CausalMlaDraftGeometry, MlaDraftGeometry
+
+    for bad in ("fp8:i8", "bf16:i8", "fp8:i4", "bf16:i4", "i8:fp8"):
+        with pytest.raises(ValueError):
+            parse_mla_kv_cache(bad, latent_dim=512, rope_dim=64)
+        with pytest.raises(ValueError):
+            GlmRankNormPackKV(q_rank=2048, eps=1e-5, kv_cache=bad)
+        with pytest.raises(ValueError):
+            KimiMlaGeometry(kv_cache=bad)
+        with pytest.raises(ValueError):
+            MlaDraftGeometry(kv_cache=bad)
+        with pytest.raises(ValueError):
+            CausalMlaDraftGeometry(kv_cache=bad)
+        with pytest.raises(ValueError):
+            Ml4DraftGeometry(kv_cache=bad)
+
+    assert canonical_mla_kv_cache("i8", rope_dim=64) == "i8:bf16"
+    assert canonical_mla_kv_cache("i4", rope_dim=64) == "i4:bf16"
+    assert canonical_mla_kv_cache("fp8:bf16", rope_dim=64) == "fp8"
+    assert canonical_mla_kv_cache("bf16:bf16", rope_dim=64) == "bf16"
+    assert KimiMlaGeometry(kv_cache="i8") == KimiMlaGeometry(kv_cache="i8:bf16")
+    assert KimiMlaGeometry(kv_cache="fp8:bf16") == KimiMlaGeometry(kv_cache="fp8")
+    assert Ml4DraftGeometry(kv_cache="i4").kv_cache == "i4:bf16"
+    assert Ml4DraftGeometry(kv_cache="bf16:bf16").kv_cache == "bf16"
+
+
+@pytest.mark.parametrize("kv_cache", ["bf16", "i8:bf16", "i8:i8", "i4:bf16", "i4:i8"])
+def test_glm53_cross_program_writer_byte_identity_scattered_slots(kv_cache):
+    """Real cross-program byte-identity gate: glm_producer (W8 decode vs W8 prefill vs BF16)
+    == glm_stage rank_pack with page-crossing, out-of-order, and -1 masked slots."""
+    from b12x.integration.cuteafd.glm_attention import compile_glm_producer_aot
+
+    torch.manual_seed(501)
+    g = GLM53
+    lay = parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=64)
+    n_pages = 4
+    n_tok = 16
+    # Scattered across all 4 pages, crossing page boundaries (63/64, 127/128, 191/192) + -1 masked slots.
+    slots = torch.tensor(
+        [131, -1, 63, 64, 192, 5, -1, 127, 128, 255, 0, 191, 77, -1, 200, 12],
+        dtype=torch.int64,
+        device="cuda",
+    )
+    positions = torch.arange(n_tok, dtype=torch.int64, device="cuda") + 33
+    cos_sin = torch.randn((128, 64), dtype=torch.float32, device="cuda") * 0.5
+    x = torch.randn((n_tok, g.hidden), dtype=torch.bfloat16, device="cuda") * 0.6
+    # Exact 1-hot embedding: w_qkv_a[r, r] = 1.0 -> x @ w_qkv_a.T == x[:, :qkv_a_width] bit-exact across all GEMMs.
+    w_qkv_a = torch.zeros((g.qkv_a_width, g.hidden), dtype=torch.bfloat16, device="cuda")
+    w_qkv_a[torch.arange(g.qkv_a_width, device="cuda"), torch.arange(g.qkv_a_width, device="cuda")] = 1.0
+    w_qkv_a_fp8 = w_qkv_a.to(torch.float8_e4m3fn)
+    w_qkv_a_sc = torch.ones(((g.qkv_a_width + 127) // 128, (g.hidden + 127) // 128), dtype=torch.float32, device="cuda")
+    w_qkv_a_ksc = torch.ones(((g.hidden + 127) // 128, g.qkv_a_width), dtype=torch.float32, device="cuda")
+    q_norm = torch.randn((g.q_lora_rank,), dtype=torch.bfloat16, device="cuda") * 0.2 + 1.0
+    kv_norm = torch.randn((512,), dtype=torch.bfloat16, device="cuda") * 0.2 + 1.0
+    w_q_b = torch.zeros((g.heads * g.qk_head_dim, g.q_lora_rank), dtype=torch.bfloat16, device="cuda")
+    w_q_b_fp8 = w_q_b.to(torch.float8_e4m3fn)
+    w_q_b_sc = torch.ones(((g.heads * g.qk_head_dim + 127) // 128, (g.q_lora_rank + 127) // 128), dtype=torch.float32, device="cuda")
+    w_uk = torch.zeros((g.heads, 512, g.qk_nope_dim), dtype=torch.bfloat16, device="cuda")
+    w_uk_fp8 = w_uk.to(torch.float8_e4m3fn)
+    w_uk_sc = torch.ones((g.heads, 512, g.qk_nope_dim // 64), dtype=torch.float32, device="cuda")
+
+    sentinel = torch.full((n_pages, g.page_rows * lay.record_bytes), 0xA5, dtype=torch.uint8, device="cuda")
+    cache_stage = sentinel.clone()
+    cache_prod_bf16 = sentinel.clone()
+    cache_prod_w8_dec = sentinel.clone()
+    cache_prod_w8_pre = sentinel.clone()
+
+    qkv = x[:, : g.qkv_a_width].contiguous()
+    q_resid = torch.empty((n_tok, g.q_lora_rank), dtype=torch.bfloat16, device="cuda")
+    query = torch.empty((n_tok, g.heads, g.latent_dim), dtype=torch.bfloat16, device="cuda")
+
+    p_stage = compile_glm_attention_stage_aot(g, stage="rank_pack", max_rows=32, kv_cache=kv_cache)
+    p_stage.launch(qkv, q_norm, kv_norm, positions, slots, cos_sin, q_resid, cache_stage, scalars=(n_tok,))
+
+    p_bf16 = compile_glm_producer_aot(g, max_rows=32, fp8=False, kv_cache=kv_cache)
+    s_bf16 = torch.empty((p_bf16.scratch_bytes(32)["scratch"],), dtype=torch.uint8, device="cuda")
+    p_bf16.launch(
+        x, positions, slots, cos_sin, w_qkv_a, q_norm, kv_norm, w_q_b, w_uk,
+        cache_prod_bf16, query, q_resid, s_bf16, scalars=(n_tok,),
+    )
+
+    p_w8_dec = compile_glm_producer_aot(g, max_rows=32, fp8_only="decode", kv_cache=kv_cache)
+    s_w8_dec = torch.empty((p_w8_dec.scratch_bytes(32)["scratch"],), dtype=torch.uint8, device="cuda")
+    p_w8_dec.launch(
+        x, positions, slots, cos_sin, w_qkv_a_fp8, w_qkv_a_sc, q_norm, kv_norm,
+        w_q_b_fp8, w_q_b_sc, w_uk_fp8, w_uk_sc, cache_prod_w8_dec, query, q_resid, s_w8_dec,
+        scalars=(n_tok,),
+    )
+
+    p_w8_pre = compile_glm_producer_aot(g, max_rows=32, fp8_only="prefill", kv_cache=kv_cache)
+    s_w8_pre = torch.empty((p_w8_pre.scratch_bytes(32)["scratch"],), dtype=torch.uint8, device="cuda")
+    p_w8_pre.launch(
+        x, positions, slots, cos_sin, w_qkv_a_fp8, w_qkv_a_ksc, q_norm, kv_norm,
+        w_q_b_fp8, w_q_b_sc, w_uk_fp8, w_uk_sc, cache_prod_w8_pre, query, q_resid, s_w8_pre,
+        scalars=(n_tok, 0),
+    )
+    torch.cuda.synchronize()
+
+    assert torch.equal(cache_prod_bf16, cache_stage)
+    assert torch.equal(cache_prod_w8_dec, cache_stage)
+    assert torch.equal(cache_prod_w8_pre, cache_stage)
+    # Untouched slots (including masked -1 rows) must keep sentinel 0xA5 untouched.
+    written_set = {int(s.item()) for s in slots if int(s.item()) >= 0}
+    flat = cache_stage.view(n_pages * g.page_rows, lay.record_bytes)
+    for idx in range(n_pages * g.page_rows):
+        if idx not in written_set:
+            assert (flat[idx] == 0xA5).all()
+
+
+@pytest.mark.parametrize("kv_cache", ["bf16", "i8", "i4"])
+def test_glmf_cross_program_writer_byte_identity_scattered_slots(kv_cache):
+    """Real cross-program byte-identity gate: glmf_mla_producer (BF16 & W8 decode/prefill)
+    == glmf_stage rank_norm (TP2 seam) with page-crossing, out-of-order, and -1 slots."""
+    from b12x.integration.cuteafd.glmf import compile_glmf_mla_producer_aot
+
+    torch.manual_seed(502)
+    g = GLM53_FLASH
+    lay = parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=0)
+    n_pages = 4
+    n_tok = 16
+    slots = torch.tensor(
+        [131, -1, 63, 64, 192, 5, -1, 127, 128, 255, 0, 191, 77, -1, 200, 12],
+        dtype=torch.int64,
+        device="cuda",
+    )
+    x = torch.randn((n_tok, g.hidden), dtype=torch.bfloat16, device="cuda") * 0.6
+    w_qkv_a = torch.zeros((g.qkv_a_width, g.hidden), dtype=torch.bfloat16, device="cuda")
+    w_qkv_a[torch.arange(g.qkv_a_width, device="cuda"), torch.arange(g.qkv_a_width, device="cuda")] = 1.0
+    q_norm = torch.randn((g.q_lora_rank,), dtype=torch.bfloat16, device="cuda") * 0.2 + 1.0
+    kv_norm = torch.randn((512,), dtype=torch.bfloat16, device="cuda") * 0.2 + 1.0
+    w_q_b = torch.zeros((g.heads * g.qk_head_dim, g.q_lora_rank), dtype=torch.bfloat16, device="cuda")
+    w_uk = torch.zeros((g.heads, 512, g.qk_nope_dim), dtype=torch.bfloat16, device="cuda")
+
+    sentinel = torch.full((n_pages, g.page_rows * lay.record_bytes), 0xA5, dtype=torch.uint8, device="cuda")
+    cache_stage = sentinel.clone()
+    cache_prod = sentinel.clone()
+
+    q_a = x[:, : g.q_lora_rank].contiguous()
+    kv_a = x[:, g.q_lora_rank : g.qkv_a_width].contiguous()
+    q_resid = torch.empty((n_tok, g.q_lora_rank), dtype=torch.bfloat16, device="cuda")
+    query = torch.empty((n_tok, g.heads, g.latent_dim), dtype=torch.bfloat16, device="cuda")
+
+    p_stage = compile_glmf_stage_aot(g, stage="rank_norm", max_rows=32, kv_cache=kv_cache)
+    s_stage = torch.empty((p_stage.scratch_bytes(32)["scratch"],), dtype=torch.uint8, device="cuda")
+    p_stage.launch(q_a, kv_a, q_norm, kv_norm, slots, q_resid, cache_stage, s_stage, scalars=(n_tok,))
+
+    p_prod = compile_glmf_mla_producer_aot(g, max_rows=32, fp8=False, kv_cache=kv_cache)
+    s_prod = torch.empty((p_prod.scratch_bytes(32)["scratch"],), dtype=torch.uint8, device="cuda")
+    p_prod.launch(x, slots, w_qkv_a, q_norm, kv_norm, w_q_b, w_uk, cache_prod, query, q_resid, s_prod, scalars=(n_tok,))
+    torch.cuda.synchronize()
+
+    assert torch.equal(cache_prod, cache_stage)
+    written_set = {int(s.item()) for s in slots if int(s.item()) >= 0}
+    flat = cache_stage.view(n_pages * g.page_rows, lay.record_bytes)
+    for idx in range(n_pages * g.page_rows):
+        if idx not in written_set:
+            assert (flat[idx] == 0xA5).all()
+
+
+@pytest.mark.parametrize("kv_cache", ["i8:bf16", "i8:i8", "i4:bf16", "i4:i8"])
+def test_kimi_cross_program_writer_byte_identity_scattered_slots(kv_cache):
+    """Real cross-program byte-identity gate: kimi_mla_producer == kimi_mla_rank_norm
+    with page-crossing, out-of-order, and -1 masked slots."""
+    from b12x.integration.cuteafd.kimi_mla import compile_kimi_mla_producer_aot
+
+    torch.manual_seed(503)
+    g = KimiMlaGeometry(kv_cache=kv_cache)
+    lay = parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=64)
+    n_pages = 4
+    n_tok = 16
+    slots = torch.tensor(
+        [131, -1, 63, 64, 192, 5, -1, 127, 128, 255, 0, 191, 77, -1, 200, 12],
+        dtype=torch.int64,
+        device="cuda",
+    )
+    x = torch.randn((n_tok, g.hidden), dtype=torch.bfloat16, device="cuda") * 0.6
+    w_qkv_a = torch.zeros((g.qkv_a_width, g.hidden), dtype=torch.bfloat16, device="cuda")
+    w_qkv_a[torch.arange(g.qkv_a_width, device="cuda"), torch.arange(g.qkv_a_width, device="cuda")] = 1.0
+    q_norm = torch.randn((g.q_lora_rank,), dtype=torch.bfloat16, device="cuda") * 0.2 + 1.0
+    kv_norm = torch.randn((512,), dtype=torch.bfloat16, device="cuda") * 0.2 + 1.0
+    w_q_b = torch.zeros((g.heads * 192, g.q_lora_rank), dtype=torch.bfloat16, device="cuda")
+    w_uk = torch.zeros((g.heads, 512, 128), dtype=torch.bfloat16, device="cuda")
+
+    sentinel = torch.full((n_pages, 64, lay.record_bytes), 0xA5, dtype=torch.uint8, device="cuda")
+    cache_stage = sentinel.clone()
+    cache_prod = sentinel.clone()
+
+    q_a = x[:, : g.q_lora_rank].contiguous()
+    kv_a = x[:, g.q_lora_rank : g.qkv_a_width].contiguous()
+    q_resid = torch.empty((n_tok, g.q_lora_rank), dtype=torch.bfloat16, device="cuda")
+    query = torch.empty((n_tok, g.heads, 576), dtype=torch.bfloat16, device="cuda")
+
+    p_stage = compile_kimi_mla_rank_norm_aot(g, max_rows=32)
+    s_stage = torch.empty((p_stage.scratch_bytes(32)["scratch"],), dtype=torch.uint8, device="cuda")
+    p_stage.launch(q_a, kv_a, q_norm, kv_norm, slots, q_resid, cache_stage, s_stage, scalars=(n_tok,))
+
+    p_prod = compile_kimi_mla_producer_aot(g, max_rows=32)
+    s_prod = torch.empty((p_prod.scratch_bytes(32)["scratch"],), dtype=torch.uint8, device="cuda")
+    p_prod.launch(x, slots, w_qkv_a, q_norm, kv_norm, w_q_b, w_uk, cache_prod, query, q_resid, s_prod, scalars=(n_tok,))
+    torch.cuda.synchronize()
+
+    assert torch.equal(cache_prod, cache_stage)
+    written_set = {int(s.item()) for s in slots if int(s.item()) >= 0}
+    flat = cache_stage.view(n_pages * 64, lay.record_bytes)
+    for idx in range(n_pages * 64):
+        if idx not in written_set:
+            assert (flat[idx] == 0xA5).all()
+
+
+@pytest.mark.parametrize("kv_cache", ["bf16", "i8:bf16", "i8:i8", "i4:bf16", "i4:i8"])
+def test_heavy_tailed_outlier_channels_and_long_context_oracle(kv_cache):
+    """Heavy-tailed outlier channels (25x-50x spikes + exact zero rows) + 1024-candidate context."""
+    torch.manual_seed(601)
+    g = GLM53
+    lay = parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=64)
+    num_pages = 20
+    total_slots = num_pages * g.page_rows
+    lat = torch.randn((total_slots, 512), dtype=torch.bfloat16, device="cuda") * 0.25
+    rope = torch.randn((total_slots, 64), dtype=torch.bfloat16, device="cuda") * 0.25
+    # Inject heavy-tailed outlier channels & exact zero rows.
+    outlier_cols = [3, 63, 64, 191, 256, 383, 448, 511]
+    lat[:, outlier_cols] *= 30.0
+    rope[:, [0, 17, 63]] *= 25.0
+    lat[::47].zero_()
+    rope[::47].zero_()
+
+    recs = (
+        torch.cat([lat, rope], dim=-1).view(torch.uint8)
+        if lay.content_fmt == "bf16"
+        else pack_mla_record_torch(lat, rope, lay)
+    )
+    cache = recs.view(num_pages, g.page_rows * lay.record_bytes).contiguous()
+
+    rows = 2
+    q = torch.randn((rows, g.heads, 576), dtype=torch.bfloat16, device="cuda") * 0.2
+    indices = torch.full((rows, g.index_topk), -1, dtype=torch.int32, device="cuda")
+    lengths = torch.tensor([1024, 777], dtype=torch.int32, device="cuda")
+    indices[0, :1024] = torch.randint(0, total_slots, (1024,), dtype=torch.int32, device="cuda")
+    indices[1, :777] = torch.randint(0, total_slots, (777,), dtype=torch.int32, device="cuda")
+
+    oracle = _sparse_mla_fp32_oracle(
+        q, cache, indices, lengths, kv_cache=kv_cache, page_rows=g.page_rows,
+        softmax_scale=g.softmax_scale, rope_dim=64,
+    )
+    for route in ("decode", "prefill"):
+        prog = compile_glm_sparse_mla_aot(g, route=route, max_rows=4, kv_cache=kv_cache)
+        out = torch.empty((rows, g.heads, 512), dtype=torch.bfloat16, device="cuda")
+        scratch = torch.empty((prog.scratch_bytes(4)["scratch"],), dtype=torch.uint8, device="cuda")
+        if route == "decode":
+            prog.launch(q, cache, indices, lengths, out, scratch, scalars=(rows, 4))
+        else:
+            prog.launch(q, cache, indices, lengths, out, scratch, scalars=(rows,))
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all()
+        assert _cosine(out, oracle) > 0.9999
+        assert _rel_rmse(out, oracle) < 0.008

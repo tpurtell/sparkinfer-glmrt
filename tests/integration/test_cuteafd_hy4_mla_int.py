@@ -16,9 +16,11 @@ from b12x.attention._shared.kv_int_quant import (
 )
 from b12x.integration.cuteafd.hy4_mla import (
     Hy4MlaGeometry,
+    _Hy4DsaPartial,
     _Hy4Fp8MlaForward,
     _Hy4Swa2WgForward,
     compile_hy4_mla_attention_aot,
+    compile_hy4_mla_dsa_partial_aot,
     compile_hy4_mla_rank_norm_pack_aot,
     hy4_attention_layout,
 )
@@ -304,7 +306,7 @@ def test_hy4_mla_reader_fp32_oracle(
     assert torch.isfinite(out).all() and (out.abs().max().item() > 0.0)
     assert torch.isfinite(lse).all()
 
-    for r in range(min(query_rows, 4)):
+    for r in range(query_rows):
         if page_size == 1:
             idx = pt[r].long()
             ref_o, ref_lse = _exact_fp32_attention_from_unpacked(
@@ -327,54 +329,117 @@ def test_hy4_mla_reader_fp32_oracle(
         assert lse_err < 0.02, f"{kv_cache} h={heads} w={window} m={mode} r={r} lse_err={lse_err}"
 
 
+def test_hy4_rejects_unsupported_rope_formats_and_canonicalizes() -> None:
+    """Reject fp8:i8 / bf16:i8 and canonicalize bare aliases so keys and names never collide."""
+    for bad in ("fp8:i8", "bf16:i8", "fp8:i4", "i8:fp8"):
+        with pytest.raises(ValueError):
+            Hy4MlaGeometry(kv_cache=bad)
+    assert Hy4MlaGeometry(kv_cache="i8") == Hy4MlaGeometry(kv_cache="i8:bf16")
+    assert Hy4MlaGeometry(kv_cache="i4") == Hy4MlaGeometry(kv_cache="i4:bf16")
+    assert Hy4MlaGeometry(kv_cache="fp8:bf16") == Hy4MlaGeometry(kv_cache="fp8")
+    assert Hy4MlaGeometry(kv_cache="bf16:bf16") == Hy4MlaGeometry(kv_cache="bf16")
+    assert Hy4MlaGeometry(kv_cache="i8").kv_cache == "i8:bf16"
+    assert Hy4MlaGeometry(kv_cache="i4").kv_cache == "i4:bf16"
+
+
+@pytest.mark.parametrize("kv_cache", INT_FORMATS)
+def test_hy4_dsa_partial_fails_closed_for_int_kv(kv_cache: str) -> None:
+    """Hy4 TP2 DSA context-split partial must fail closed on int KV until K4 parameterizes it."""
+    g = Hy4MlaGeometry(heads=32, window_size=None, kv_cache=kv_cache)
+    with pytest.raises(ValueError, match="int kv_cache"):
+        _Hy4DsaPartial(g, head_begin=0, head_count=16, num_splits=16)
+    with pytest.raises(ValueError, match="int kv_cache"):
+        compile_hy4_mla_dsa_partial_aot(g, max_rows=64, head_begin=0, head_count=16, num_splits=16)
+
+
 @torch.inference_mode()
-@pytest.mark.parametrize("kv_cache", ("i8:bf16", "i4:i8"))
-@pytest.mark.parametrize("heads,window,page_size", [(32, None, 1), (64, 512, 64)])
-def test_hy4_spec_equals_decode_bitwise_invariance(kv_cache: str, heads: int, window: int | None, page_size: int) -> None:
-    """Strict lossless speculation: decode (rows=1) and verify (rows=4, rows=8) must be 100% bitwise identical."""
+@pytest.mark.parametrize("kv_cache", INT_FORMATS)
+@pytest.mark.parametrize(
+    "heads,window,page_size",
+    [
+        (32, None, 1),   # hpb=32 DSA TP1
+        (16, None, 1),   # hpb=16 DSA TP2
+        (64, 512, 64),   # hpb=32 SWA-512 TP1 decode
+        (32, 512, 64),   # hpb=16 SWA-512 TP2 decode
+    ],
+)
+def test_hy4_spec_equals_decode_bitwise_invariance(
+    kv_cache: str, heads: int, window: int | None, page_size: int
+) -> None:
+    """Strict lossless speculation across ALL 4 int formats, hpb=32 & hpb=16, rows 1..64,
+    heterogeneous per-row seqlens, checking EVERY row bitwise against singleton decode."""
     dev = require_b12x()
-    torch.manual_seed(314)
+    torch.manual_seed(314 + heads)
     g = Hy4MlaGeometry(heads=heads, window_size=window, kv_cache=kv_cache)
     lay = g.kv_layout
-    seq_len = 135
-    num_pages = (seq_len + 63) // 64
-    lat = torch.randn(seq_len, 512, dtype=torch.bfloat16, device=dev) * 0.4
-    rope = torch.randn(seq_len, 64, dtype=torch.bfloat16, device=dev) * 0.4
+    max_seq = 512
+    num_pages = max_seq // 64
+    lat = torch.randn(max_seq, 512, dtype=torch.bfloat16, device=dev) * 0.4
+    rope = torch.randn(max_seq, 64, dtype=torch.bfloat16, device=dev) * 0.4
     cache = torch.zeros(num_pages, 64, lay.record_bytes, dtype=torch.uint8, device=dev)
-    cache.reshape(-1, lay.record_bytes)[:seq_len].copy_(pack_mla_record_torch(lat, rope, lay))
+    cache.reshape(-1, lay.record_bytes)[:max_seq].copy_(pack_mla_record_torch(lat, rope, lay))
 
-    prog = compile_hy4_mla_attention_aot(g, max_rows=16, max_context=2048, mode="decode", page_size=page_size)
-    scratch = torch.empty(
-        max(1024, hy4_attention_layout(g, 16, max_context=2048, mode="decode")["scratch_bytes"]),
-        dtype=torch.uint8,
-        device=dev,
-    )
-    q_all = torch.randn(8, heads, 576, dtype=torch.bfloat16, device=dev) * 0.3
+    prog = compile_hy4_mla_attention_aot(g, max_rows=64, max_context=2048, mode="decode", page_size=page_size)
+    layout = hy4_attention_layout(g, 64, max_context=2048, mode="decode")
+    scratch = torch.empty(max(1024, layout["scratch_bytes"]), dtype=torch.uint8, device=dev)
+    splits = layout["num_splits"]
+    q_all = torch.randn(64, heads, 576, dtype=torch.bfloat16, device=dev) * 0.3
 
-    def _run(n_rows: int):
-        if page_size == 1:
-            pt = torch.arange(seq_len, dtype=torch.int32, device=dev).unsqueeze(0).expand(n_rows, seq_len).contiguous()
-            seqlens = torch.full((n_rows,), seq_len, dtype=torch.int32, device=dev)
-            cu = torch.arange(n_rows + 1, dtype=torch.int32, device=dev)
-            batch, ptw = n_rows, seq_len
-        else:
-            pt = torch.arange(num_pages, dtype=torch.int32, device=dev).unsqueeze(0).expand(n_rows, num_pages).contiguous()
-            seqlens = torch.full((n_rows,), seq_len, dtype=torch.int32, device=dev)
-            cu = torch.arange(n_rows + 1, dtype=torch.int32, device=dev)
-            batch, ptw = n_rows, num_pages
+    # Heterogeneous per-row seqlens spanning sub-tile, exact-page, and full-window boundaries.
+    het_lens = [135, 37, 256, 81, 512, 19, 199, 64, 301, 444, 1, 63, 65, 128, 384, 511]
+    all_seqlens = torch.tensor([het_lens[i % len(het_lens)] for i in range(64)], dtype=torch.int32, device=dev)
+
+    if page_size == 1:
+        pt_full = torch.full((64, max_seq), -1, dtype=torch.int32, device=dev)
+        for r in range(64):
+            ln = int(all_seqlens[r].item())
+            pt_full[r, :ln] = torch.arange(ln, dtype=torch.int32, device=dev)
+        ptw = max_seq
+    else:
+        pt_full = torch.arange(num_pages, dtype=torch.int32, device=dev).unsqueeze(0).expand(64, num_pages).contiguous()
+        ptw = num_pages
+
+    # Compute singleton (rows=1) reference for every row r in 0..63.
+    ref_out = torch.empty(64, heads, 512, dtype=torch.bfloat16, device=dev)
+    ref_lse = torch.empty(64, heads, dtype=torch.float32, device=dev)
+    cu1 = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+    for r in range(64):
+        prog.launch(
+            q_all[r : r + 1].contiguous(),
+            cache,
+            pt_full[r : r + 1].contiguous(),
+            all_seqlens[r : r + 1].contiguous(),
+            cu1,
+            ref_out[r : r + 1],
+            ref_lse[r : r + 1],
+            scratch,
+            scalars=(1, 1, ptw, splits),
+        )
+    torch.cuda.synchronize(dev)
+
+    # Compare EVERY row r in [0, n_rows) across representative batch sizes 2..64.
+    for n_rows in (2, 4, 8, 16, 32, 64):
+        cu = torch.arange(n_rows + 1, dtype=torch.int32, device=dev)
         out = torch.empty(n_rows, heads, 512, dtype=torch.bfloat16, device=dev)
         lse = torch.empty(n_rows, heads, dtype=torch.float32, device=dev)
-        prog.launch(q_all[:n_rows].contiguous(), cache, pt, seqlens, cu, out, lse, scratch, scalars=(n_rows, batch, ptw, 4))
+        prog.launch(
+            q_all[:n_rows].contiguous(),
+            cache,
+            pt_full[:n_rows].contiguous(),
+            all_seqlens[:n_rows].contiguous(),
+            cu,
+            out,
+            lse,
+            scratch,
+            scalars=(n_rows, n_rows, ptw, splits),
+        )
         torch.cuda.synchronize(dev)
-        return out, lse
-
-    out1, lse1 = _run(1)
-    out4, lse4 = _run(4)
-    out8, lse8 = _run(8)
-    assert torch.equal(out1[0].view(torch.uint16), out4[0].view(torch.uint16))
-    assert torch.equal(out1[0].view(torch.uint16), out8[0].view(torch.uint16))
-    assert torch.equal(lse1[0], lse4[0])
-    assert torch.equal(lse1[0], lse8[0])
+        assert torch.equal(out.view(torch.uint16), ref_out[:n_rows].view(torch.uint16)), (
+            f"spec!=decode out mismatch: {kv_cache} h={heads} w={window} n_rows={n_rows}"
+        )
+        assert torch.equal(lse, ref_lse[:n_rows]), (
+            f"spec!=decode lse mismatch: {kv_cache} h={heads} w={window} n_rows={n_rows}"
+        )
 
 
 # =============================================================================
