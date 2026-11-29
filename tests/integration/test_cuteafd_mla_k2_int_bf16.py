@@ -1132,3 +1132,134 @@ def test_heavy_tailed_outlier_channels_and_long_context_oracle(kv_cache):
         assert torch.isfinite(out).all()
         assert _cosine(out, oracle) > 0.9999
         assert _rel_rmse(out, oracle) < 0.008
+
+
+@pytest.mark.parametrize("route", ["decode", "prefill"])
+@pytest.mark.parametrize("kv_cache", ["i8:bf16", "i8:i8", "i4:bf16", "i4:i8"])
+def test_glm53_sparse_mla_extreme_magnitudes_and_poisoned_slots(route, kv_cache):
+    """Range-safety & accuracy gate for |x|=1e5, |x|=1e-5, zeros, mixed groups, and 0xFF slot 0."""
+    torch.manual_seed(602)
+    g = GLM53
+    lay = parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=64)
+    prog = compile_glm_sparse_mla_aot(g, route=route, max_rows=8, kv_cache=kv_cache)
+
+    num_pages = 4
+    total_slots = num_pages * g.page_rows
+    rows = 4
+    indices = torch.full((rows, g.index_topk), -1, dtype=torch.int32, device="cuda")
+    lengths = torch.tensor([137, 64, 193, 25], dtype=torch.int32, device="cuda")
+    for r in range(rows):
+        ln = int(lengths[r].item())
+        indices[r, :ln] = torch.randint(1, total_slots, (ln,), dtype=torch.int32, device="cuda")
+        if ln > 10:
+            indices[r, 3] = -1
+            indices[r, 7] = -1
+
+    def _run_case(q: torch.Tensor, lat: torch.Tensor, rope: torch.Tensor, *, saturated: bool = False):
+        recs = pack_mla_record_torch(lat, rope, lay)
+        cache = recs.view(num_pages, g.page_rows * lay.record_bytes).contiguous()
+        cache[0, : lay.record_bytes].fill_(0xFF)
+        out = torch.empty((rows, g.heads, 512), dtype=torch.bfloat16, device="cuda")
+        scratch = torch.empty((prog.scratch_bytes(8)["scratch"],), dtype=torch.uint8, device="cuda")
+        if route == "decode":
+            prog.launch(q, cache, indices, lengths, out, scratch, scalars=(rows, 8))
+        else:
+            prog.launch(q, cache, indices, lengths, out, scratch, scalars=(rows,))
+        oracle = _sparse_mla_fp32_oracle(
+            q, cache, indices, lengths, kv_cache=kv_cache, page_rows=g.page_rows,
+            softmax_scale=g.softmax_scale, rope_dim=64,
+        )
+        assert torch.isfinite(out).all(), f"GLM53 {route} {kv_cache}: non-finite out"
+        assert out.abs().max().item() > 0.0
+        if not saturated:
+            cos = _cosine(out, oracle)
+            rmse = _rel_rmse(out, oracle)
+            assert cos > 0.9999, f"GLM53 {route} {kv_cache}: cos={cos:.6f}, rmse={rmse:.6f}"
+            assert rmse < 0.008, f"GLM53 {route} {kv_cache}: rmse={rmse:.6f}"
+        else:
+            lu, ru = unpack_mla_record_torch(cache.view(total_slots, lay.record_bytes), lay)
+            kv_all = torch.cat([lu, ru], dim=-1).float()
+            untied = torch.zeros((rows, g.heads), dtype=torch.bool, device="cuda")
+            for r in range(rows):
+                ln = int(lengths[r].item())
+                idx_v = indices[r, :ln][indices[r, :ln] >= 0].long()
+                top2 = (torch.matmul(q[r].float(), kv_all[idx_v].T) * g.softmax_scale).topk(2, dim=-1).values
+                untied[r] = ((top2[:, 0] - top2[:, 1]) / top2[:, 0].abs().clamp_min(1e-6)) > 0.02
+            assert untied.sum().item() > (rows * g.heads) // 2
+            cos = _cosine(out[untied], oracle[untied])
+            rmse = _rel_rmse(out[untied], oracle[untied])
+            assert cos > 0.9999, f"GLM53 {route} {kv_cache} untied: cos={cos:.6f}, rmse={rmse:.6f}"
+            assert rmse < 0.008, f"GLM53 {route} {kv_cache} untied: rmse={rmse:.6f}"
+        if route == "decode":
+            out1 = torch.empty((1, g.heads, 512), dtype=torch.bfloat16, device="cuda")
+            prog.launch(
+                q[:1].contiguous(), cache, indices[:1].contiguous(), lengths[:1].contiguous(),
+                out1, scratch, scalars=(1, 8),
+            )
+            assert torch.equal(out1[0], out[0]), f"GLM53 decode {kv_cache}: spec != decode bitwise!"
+
+    # Case A: |K| = 1e5, exact zeros, and mixed 1e5/1e-3 inside same 64-dim group; Q ~ 1e-5.
+    lat_a = torch.randn((total_slots, 512), dtype=torch.bfloat16, device="cuda") * 1e5
+    rope_a = torch.randn((total_slots, 64), dtype=torch.bfloat16, device="cuda") * 1e5
+    lat_a[::11].zero_()
+    rope_a[::11].zero_()
+    lat_a[1::3, 2:] *= 1e-8
+    q_a = torch.randn((rows, g.heads, 576), dtype=torch.bfloat16, device="cuda") * 1e-5
+    q_a[:, 0].zero_()
+    _run_case(q_a, lat_a, rope_a)
+
+    # Case B: |Q| = 1e5, |K| = 1e-5.
+    lat_b = torch.randn((total_slots, 512), dtype=torch.bfloat16, device="cuda") * 1e-5
+    rope_b = torch.randn((total_slots, 64), dtype=torch.bfloat16, device="cuda") * 1e-5
+    q_b = torch.randn((rows, g.heads, 576), dtype=torch.bfloat16, device="cuda") * 1e5
+    q_b[:, 3].zero_()
+    _run_case(q_b, lat_b, rope_b)
+
+    # Case C: |Q| = 1e5 and |K| = 1e5.
+    lat_c = torch.randn((total_slots, 512), dtype=torch.bfloat16, device="cuda") * 1e5
+    rope_c = torch.randn((total_slots, 64), dtype=torch.bfloat16, device="cuda") * 1e5
+    q_c = torch.randn((rows, g.heads, 576), dtype=torch.bfloat16, device="cuda") * 1e5
+    _run_case(q_c, lat_c, rope_c, saturated=True)
+
+
+@pytest.mark.parametrize("route", ["decode", "prefill"])
+@pytest.mark.parametrize("kv_cache", ["i8", "i4"])
+def test_glmf_sparse_mla_extreme_magnitudes_and_poisoned_slots(route, kv_cache):
+    """Range-safety & accuracy gate for GLMF NoPE |x|=1e5, |x|=1e-5, zeros, and 0xFF slot 0."""
+    torch.manual_seed(603)
+    g = GLM53_FLASH
+    lay = parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=0)
+    prog = compile_glm_sparse_mla_aot(g, route=route, max_rows=8, kv_cache=kv_cache)
+
+    num_pages = 4
+    total_slots = num_pages * g.page_rows
+    rows = 4
+    indices = torch.full((rows, g.sparse_topk), -1, dtype=torch.int32, device="cuda")
+    lengths = torch.tensor([145, 73, 199, 19], dtype=torch.int32, device="cuda")
+    for r in range(rows):
+        ln = int(lengths[r].item())
+        indices[r, :ln] = torch.randint(1, total_slots, (ln,), dtype=torch.int32, device="cuda")
+        if ln > 10:
+            indices[r, 4] = -1
+
+    lat_a = torch.randn((total_slots, 512), dtype=torch.bfloat16, device="cuda") * 1e5
+    lat_a[::13].zero_()
+    lat_a[1::3, 2:] *= 1e-8
+    recs = pack_mla_record_torch(lat_a, None, lay)
+    cache = recs.view(num_pages, g.page_rows * lay.record_bytes).contiguous()
+    cache[0, : lay.record_bytes].fill_(0xFF)
+    q_a = torch.randn((rows, g.heads, 512), dtype=torch.bfloat16, device="cuda") * 1e-5
+    out = torch.empty((rows, g.heads, 512), dtype=torch.bfloat16, device="cuda")
+    scratch = torch.empty((prog.scratch_bytes(8)["scratch"],), dtype=torch.uint8, device="cuda")
+    if route == "decode":
+        prog.launch(q_a, cache, indices, lengths, out, scratch, scalars=(rows, 8))
+    else:
+        prog.launch(q_a, cache, indices, lengths, out, scratch, scalars=(rows,))
+    oracle = _sparse_mla_fp32_oracle(
+        q_a, cache, indices, lengths, kv_cache=kv_cache, page_rows=g.page_rows,
+        softmax_scale=g.softmax_scale, rope_dim=0,
+    )
+    assert torch.isfinite(out).all()
+    assert out.abs().max().item() > 0.0
+    assert _cosine(out, oracle) > 0.9999
+    assert _rel_rmse(out, oracle) < 0.008

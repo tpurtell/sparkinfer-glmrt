@@ -753,7 +753,7 @@ def compile_kimi_dense_mla_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=
                   "partial_output_bytes": 0, "partial_lse_bytes": 0, "scratch_bytes": 0}
         return compile_program(_IntPrefillAsDenseMla(g), name="kimi_dense_mla",
             operands=operands, scalars=(Scalar("rows"), Scalar("batch"), Scalar("page_table_width", "int64"), Scalar("active_splits")),
-            key=(g, max_rows, max_context, mode, "native_int_prefill", g.kv_cache),
+            key=(g, max_rows, max_context, mode, "native_int_prefill_v2", g.kv_cache),
             scratch={"scratch": lambda rows: 0},
             geometry={**vars(g), **layout, "mode": mode, "max_context": max_context,
                       "native_int_prefill": g.kv_cache})

@@ -107,10 +107,12 @@ from b12x.attention._shared.kv_int_quant import (
     u4x2_asym_sub_zp_to_bf16x2,
     u4x2_asym_to_bf16x2,
     u4x8_asym_sub_zp_fmz_to_bf16x2x4,
+    u8_zp_to_neg_magic_fma_f32,
     u8x2_asym_sub_zp_to_bf16x2,
     u8x2_asym_to_bf16x2,
     u8x2_rope_to_bf16x2,
     u8x4_asym_sub_zp_fmz_to_bf16x2x2,
+    u8x4_per_elem_asym_fma_bf16x2x2,
     u8x4_per_elem_asym_fmz_to_bf16x2x2,
     zp_to_magic_f32,
 )
@@ -631,6 +633,54 @@ def load_glm_q_prefix(q: cute.Tensor, head: Int32, lane: Int32):
     return [(ld_global_nc_u32(lo + Int64(ks * 32)), ld_global_nc_u32(hi + Int64(ks * 32)),
              ld_global_nc_u32(lo + Int64(ks * 32 + 16)), ld_global_nc_u32(hi + Int64(ks * 32 + 16)))
             for ks in range(12)]
+
+
+@cute.jit
+def load_int_q_prefix(
+    q_token: cute.Tensor,
+    head_base: Int32,
+    lane: Int32,
+    *,
+    valid_hpb: cutlass.Constexpr = 16,
+    skip_blks: cutlass.Constexpr = 4,
+    vector_q_prefix: cutlass.Constexpr = True,
+):
+    """Load the leading ``skip_blks * 64`` Q-NoPE BF16 features once per split."""
+    gid = lane >> Int32(2)
+    tid = lane & Int32(3)
+    row0_ok = True if cutlass.const_expr(valid_hpb >= 8) else (gid < Int32(valid_hpb))
+    row1_ok = True if cutlass.const_expr(valid_hpb >= 16) else (gid + Int32(8) < Int32(valid_hpb))
+    halves = []
+    for blk in cutlass.range_constexpr(skip_blks):
+        d_lo = Int32(blk * 64) + tid * Int32(16)
+        for half_k in cutlass.range_constexpr(2):
+            lo0, lo1, lo2, lo3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            hi0, hi1, hi2, hi3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            d_off = d_lo + Int32(half_k * 8)
+            if cutlass.const_expr(vector_q_prefix):
+                if row0_ok:
+                    p_lo = get_ptr_as_int64(
+                        q_token, cute.crd2idx((head_base + gid, d_off), q_token.layout)
+                    )
+                    lo0, lo1, lo2, lo3 = ld_global_nc_v4_u32(p_lo)
+                if cutlass.const_expr(valid_hpb > 8) and row1_ok:
+                    p_hi = get_ptr_as_int64(
+                        q_token, cute.crd2idx((head_base + gid + Int32(8), d_off), q_token.layout)
+                    )
+                    hi0, hi1, hi2, hi3 = ld_global_nc_v4_u32(p_hi)
+            else:
+                if row0_ok:
+                    lo0 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid, d_off + Int32(0)]), Float32(q_token[head_base + gid, d_off + Int32(1)]))
+                    lo1 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid, d_off + Int32(2)]), Float32(q_token[head_base + gid, d_off + Int32(3)]))
+                    lo2 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid, d_off + Int32(4)]), Float32(q_token[head_base + gid, d_off + Int32(5)]))
+                    lo3 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid, d_off + Int32(6)]), Float32(q_token[head_base + gid, d_off + Int32(7)]))
+                if cutlass.const_expr(valid_hpb > 8) and row1_ok:
+                    hi0 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid + Int32(8), d_off + Int32(0)]), Float32(q_token[head_base + gid + Int32(8), d_off + Int32(1)]))
+                    hi1 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid + Int32(8), d_off + Int32(2)]), Float32(q_token[head_base + gid + Int32(8), d_off + Int32(3)]))
+                    hi2 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid + Int32(8), d_off + Int32(4)]), Float32(q_token[head_base + gid + Int32(8), d_off + Int32(5)]))
+                    hi3 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid + Int32(8), d_off + Int32(6)]), Float32(q_token[head_base + gid + Int32(8), d_off + Int32(7)]))
+            halves.append((lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3))
+    return halves
 
 
 @cute.jit
@@ -2853,6 +2903,8 @@ def s6_xv_nope_kv_int_mg2(
     latent_scales_offset: cutlass.Constexpr,
     latent_zps_offset: cutlass.Constexpr,
     n_hg: cutlass.Constexpr = 1,
+    cand_mask0=None,
+    cand_mask1=None,
 ):
     """S6 (INT8_ASYM_G64 / INT4_ASYM_G64): warp-contiguous XV via ``ldmatrix.m16n16.x1.trans.b8``.
 
@@ -2889,16 +2941,41 @@ def s6_xv_nope_kv_int_mg2(
         k1 = k0 + Int32(1)
         k2 = k0 + Int32(8)
         k3 = k0 + Int32(9)
-        s0 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k0 * Int32(kv_smem_stride) + s_off))
-        s1 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k1 * Int32(kv_smem_stride) + s_off))
-        s2 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k2 * Int32(kv_smem_stride) + s_off))
-        s3 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k3 * Int32(kv_smem_stride) + s_off))
         v_ks_base = vbase + Int32(ks * 16 * kv_smem_stride)
         if cutlass.const_expr(scale_format == 4):
-            fmz0 = zp_to_magic_f32(ld_shared_u8_zext(kv_base_addr + k0 * Int32(kv_smem_stride) + z_off))
-            fmz1 = zp_to_magic_f32(ld_shared_u8_zext(kv_base_addr + k1 * Int32(kv_smem_stride) + z_off))
-            fmz2 = zp_to_magic_f32(ld_shared_u8_zext(kv_base_addr + k2 * Int32(kv_smem_stride) + z_off))
-            fmz3 = zp_to_magic_f32(ld_shared_u8_zext(kv_base_addr + k3 * Int32(kv_smem_stride) + z_off))
+            if cutlass.const_expr(cand_mask0 is not None):
+                m_cur = cand_mask0 if cutlass.const_expr(ks < 2) else cand_mask1
+                m_lo = m_cur >> (Uint32((ks & 1) * 16) + Uint32(tid * 2))
+                m_hi = m_lo >> Uint32(8)
+                s0 = Float32(0.0)
+                s1 = Float32(0.0)
+                s2 = Float32(0.0)
+                s3 = Float32(0.0)
+                n0 = Float32(0.0)
+                n1 = Float32(0.0)
+                n2 = Float32(0.0)
+                n3 = Float32(0.0)
+                if (m_lo & Uint32(1)) != Uint32(0):
+                    s0 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k0 * Int32(kv_smem_stride) + s_off))
+                    n0 = u8_zp_to_neg_magic_fma_f32(ld_shared_u8_zext(kv_base_addr + k0 * Int32(kv_smem_stride) + z_off)) * s0
+                if (m_lo & Uint32(2)) != Uint32(0):
+                    s1 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k1 * Int32(kv_smem_stride) + s_off))
+                    n1 = u8_zp_to_neg_magic_fma_f32(ld_shared_u8_zext(kv_base_addr + k1 * Int32(kv_smem_stride) + z_off)) * s1
+                if (m_hi & Uint32(1)) != Uint32(0):
+                    s2 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k2 * Int32(kv_smem_stride) + s_off))
+                    n2 = u8_zp_to_neg_magic_fma_f32(ld_shared_u8_zext(kv_base_addr + k2 * Int32(kv_smem_stride) + z_off)) * s2
+                if (m_hi & Uint32(2)) != Uint32(0):
+                    s3 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k3 * Int32(kv_smem_stride) + s_off))
+                    n3 = u8_zp_to_neg_magic_fma_f32(ld_shared_u8_zext(kv_base_addr + k3 * Int32(kv_smem_stride) + z_off)) * s3
+            else:
+                s0 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k0 * Int32(kv_smem_stride) + s_off))
+                s1 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k1 * Int32(kv_smem_stride) + s_off))
+                s2 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k2 * Int32(kv_smem_stride) + s_off))
+                s3 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k3 * Int32(kv_smem_stride) + s_off))
+                n0 = u8_zp_to_neg_magic_fma_f32(ld_shared_u8_zext(kv_base_addr + k0 * Int32(kv_smem_stride) + z_off)) * s0
+                n1 = u8_zp_to_neg_magic_fma_f32(ld_shared_u8_zext(kv_base_addr + k1 * Int32(kv_smem_stride) + z_off)) * s1
+                n2 = u8_zp_to_neg_magic_fma_f32(ld_shared_u8_zext(kv_base_addr + k2 * Int32(kv_smem_stride) + z_off)) * s2
+                n3 = u8_zp_to_neg_magic_fma_f32(ld_shared_u8_zext(kv_base_addr + k3 * Int32(kv_smem_stride) + z_off)) * s3
             next_code = Uint32(0)
             for nt in cutlass.range_constexpr(8):
                 code = Uint32(0)
@@ -2908,8 +2985,8 @@ def s6_xv_nope_kv_int_mg2(
                     )
                 else:
                     code = next_code
-                vb0, vb1 = u8x4_per_elem_asym_fmz_to_bf16x2x2(
-                    code, s0, s1, s2, s3, fmz0, fmz1, fmz2, fmz3
+                vb0, vb1 = u8x4_per_elem_asym_fma_bf16x2x2(
+                    code, s0, s1, s2, s3, n0, n1, n2, n3
                 )
                 acc0[nt][0], acc0[nt][1], acc0[nt][2], acc0[nt][3] = mma_m16n8k16_f32_bf16(
                     acc0[nt][0], acc0[nt][1], acc0[nt][2], acc0[nt][3],
@@ -2921,10 +2998,39 @@ def s6_xv_nope_kv_int_mg2(
                         pb0, pb1, pb2, pb3, vb0, vb1,
                     )
         else:
-            fmz0 = zp_to_magic_f32((ld_shared_u8_zext(kv_base_addr + k0 * Int32(kv_smem_stride) + z_off) >> z_shift) & Uint32(0xF))
-            fmz1 = zp_to_magic_f32((ld_shared_u8_zext(kv_base_addr + k1 * Int32(kv_smem_stride) + z_off) >> z_shift) & Uint32(0xF))
-            fmz2 = zp_to_magic_f32((ld_shared_u8_zext(kv_base_addr + k2 * Int32(kv_smem_stride) + z_off) >> z_shift) & Uint32(0xF))
-            fmz3 = zp_to_magic_f32((ld_shared_u8_zext(kv_base_addr + k3 * Int32(kv_smem_stride) + z_off) >> z_shift) & Uint32(0xF))
+            if cutlass.const_expr(cand_mask0 is not None):
+                m_cur = cand_mask0 if cutlass.const_expr(ks < 2) else cand_mask1
+                m_lo = m_cur >> (Uint32((ks & 1) * 16) + Uint32(tid * 2))
+                m_hi = m_lo >> Uint32(8)
+                s0 = Float32(0.0)
+                s1 = Float32(0.0)
+                s2 = Float32(0.0)
+                s3 = Float32(0.0)
+                fmz0 = Float32(8388608.0)
+                fmz1 = Float32(8388608.0)
+                fmz2 = Float32(8388608.0)
+                fmz3 = Float32(8388608.0)
+                if (m_lo & Uint32(1)) != Uint32(0):
+                    s0 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k0 * Int32(kv_smem_stride) + s_off))
+                    fmz0 = zp_to_magic_f32((ld_shared_u8_zext(kv_base_addr + k0 * Int32(kv_smem_stride) + z_off) >> z_shift) & Uint32(0xF))
+                if (m_lo & Uint32(2)) != Uint32(0):
+                    s1 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k1 * Int32(kv_smem_stride) + s_off))
+                    fmz1 = zp_to_magic_f32((ld_shared_u8_zext(kv_base_addr + k1 * Int32(kv_smem_stride) + z_off) >> z_shift) & Uint32(0xF))
+                if (m_hi & Uint32(1)) != Uint32(0):
+                    s2 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k2 * Int32(kv_smem_stride) + s_off))
+                    fmz2 = zp_to_magic_f32((ld_shared_u8_zext(kv_base_addr + k2 * Int32(kv_smem_stride) + z_off) >> z_shift) & Uint32(0xF))
+                if (m_hi & Uint32(2)) != Uint32(0):
+                    s3 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k3 * Int32(kv_smem_stride) + s_off))
+                    fmz3 = zp_to_magic_f32((ld_shared_u8_zext(kv_base_addr + k3 * Int32(kv_smem_stride) + z_off) >> z_shift) & Uint32(0xF))
+            else:
+                s0 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k0 * Int32(kv_smem_stride) + s_off))
+                s1 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k1 * Int32(kv_smem_stride) + s_off))
+                s2 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k2 * Int32(kv_smem_stride) + s_off))
+                s3 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_base_addr + k3 * Int32(kv_smem_stride) + s_off))
+                fmz0 = zp_to_magic_f32((ld_shared_u8_zext(kv_base_addr + k0 * Int32(kv_smem_stride) + z_off) >> z_shift) & Uint32(0xF))
+                fmz1 = zp_to_magic_f32((ld_shared_u8_zext(kv_base_addr + k1 * Int32(kv_smem_stride) + z_off) >> z_shift) & Uint32(0xF))
+                fmz2 = zp_to_magic_f32((ld_shared_u8_zext(kv_base_addr + k2 * Int32(kv_smem_stride) + z_off) >> z_shift) & Uint32(0xF))
+                fmz3 = zp_to_magic_f32((ld_shared_u8_zext(kv_base_addr + k3 * Int32(kv_smem_stride) + z_off) >> z_shift) & Uint32(0xF))
             next_code = Uint32(0)
             for p_idx in cutlass.range_constexpr(4):
                 code = Uint32(0)
@@ -4165,6 +4271,7 @@ def s1_qk_nope_kv_int_or_bf16_mg2(
     valid_hpb: cutlass.Constexpr = 16,
     skip_q: cutlass.Constexpr = 0,
     vector_q_prefix: cutlass.Constexpr = True,
+    int_q_prefix=None,
 ):
     """S1 (KV_BF16 / INT8_ASYM_G64 / INT4_ASYM_G64): BF16 QK-NoPE MMA.
 
@@ -4224,27 +4331,30 @@ def s1_qk_nope_kv_int_or_bf16_mg2(
                 row0_ok = True if cutlass.const_expr(valid_hpb >= 8) else (gid < Int32(valid_hpb))
                 row1_ok = True if cutlass.const_expr(valid_hpb >= 16) else (gid + Int32(8) < Int32(valid_hpb))
                 for half_k in cutlass.range_constexpr(2):
-                    lo0, lo1, lo2, lo3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                    hi0, hi1, hi2, hi3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                    d_off = d_lo + Int32(half_k * 8)
-                    if cutlass.const_expr(vector_q_prefix):
-                        if row0_ok:
-                            p_lo = get_ptr_as_int64(q_token, cute.crd2idx((head_base + gid, d_off), q_token.layout))
-                            lo0, lo1, lo2, lo3 = ld_global_nc_v4_u32(p_lo)
-                        if cutlass.const_expr(valid_hpb > 8) and row1_ok:
-                            p_hi = get_ptr_as_int64(q_token, cute.crd2idx((head_base + gid + Int32(8), d_off), q_token.layout))
-                            hi0, hi1, hi2, hi3 = ld_global_nc_v4_u32(p_hi)
+                    if cutlass.const_expr(int_q_prefix is not None):
+                        lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3 = int_q_prefix[blk * 2 + half_k]
                     else:
-                        if row0_ok:
-                            lo0 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid, d_off + Int32(0)]), Float32(q_token[head_base + gid, d_off + Int32(1)]))
-                            lo1 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid, d_off + Int32(2)]), Float32(q_token[head_base + gid, d_off + Int32(3)]))
-                            lo2 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid, d_off + Int32(4)]), Float32(q_token[head_base + gid, d_off + Int32(5)]))
-                            lo3 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid, d_off + Int32(6)]), Float32(q_token[head_base + gid, d_off + Int32(7)]))
-                        if cutlass.const_expr(valid_hpb > 8) and row1_ok:
-                            hi0 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid + Int32(8), d_off + Int32(0)]), Float32(q_token[head_base + gid + Int32(8), d_off + Int32(1)]))
-                            hi1 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid + Int32(8), d_off + Int32(2)]), Float32(q_token[head_base + gid + Int32(8), d_off + Int32(3)]))
-                            hi2 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid + Int32(8), d_off + Int32(4)]), Float32(q_token[head_base + gid + Int32(8), d_off + Int32(5)]))
-                            hi3 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid + Int32(8), d_off + Int32(6)]), Float32(q_token[head_base + gid + Int32(8), d_off + Int32(7)]))
+                        lo0, lo1, lo2, lo3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        hi0, hi1, hi2, hi3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        d_off = d_lo + Int32(half_k * 8)
+                        if cutlass.const_expr(vector_q_prefix):
+                            if row0_ok:
+                                p_lo = get_ptr_as_int64(q_token, cute.crd2idx((head_base + gid, d_off), q_token.layout))
+                                lo0, lo1, lo2, lo3 = ld_global_nc_v4_u32(p_lo)
+                            if cutlass.const_expr(valid_hpb > 8) and row1_ok:
+                                p_hi = get_ptr_as_int64(q_token, cute.crd2idx((head_base + gid + Int32(8), d_off), q_token.layout))
+                                hi0, hi1, hi2, hi3 = ld_global_nc_v4_u32(p_hi)
+                        else:
+                            if row0_ok:
+                                lo0 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid, d_off + Int32(0)]), Float32(q_token[head_base + gid, d_off + Int32(1)]))
+                                lo1 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid, d_off + Int32(2)]), Float32(q_token[head_base + gid, d_off + Int32(3)]))
+                                lo2 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid, d_off + Int32(4)]), Float32(q_token[head_base + gid, d_off + Int32(5)]))
+                                lo3 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid, d_off + Int32(6)]), Float32(q_token[head_base + gid, d_off + Int32(7)]))
+                            if cutlass.const_expr(valid_hpb > 8) and row1_ok:
+                                hi0 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid + Int32(8), d_off + Int32(0)]), Float32(q_token[head_base + gid + Int32(8), d_off + Int32(1)]))
+                                hi1 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid + Int32(8), d_off + Int32(2)]), Float32(q_token[head_base + gid + Int32(8), d_off + Int32(3)]))
+                                hi2 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid + Int32(8), d_off + Int32(4)]), Float32(q_token[head_base + gid + Int32(8), d_off + Int32(5)]))
+                                hi3 = pack_f32x2_to_bfloat2(Float32(q_token[head_base + gid + Int32(8), d_off + Int32(6)]), Float32(q_token[head_base + gid + Int32(8), d_off + Int32(7)]))
                     b00, b01 = u8x4_asym_sub_zp_fmz_to_bf16x2x2(k_words[half_k * 2 + 0], fmz)
                     t0[0], t0[1], t0[2], t0[3] = mma_m16n8k16_f32_bf16(
                         t0[0], t0[1], t0[2], t0[3], lo0, hi0, lo1, hi1, b00, b01

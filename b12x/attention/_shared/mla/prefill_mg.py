@@ -17,7 +17,7 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
 import torch
-from cutlass import Float32, Int32, Int64, Uint32
+from cutlass import Boolean, Float32, Int32, Int64, Uint32
 from cutlass.cute.runtime import from_dlpack
 
 from b12x.attention._shared.cute.ops import LOG2_E
@@ -86,7 +86,12 @@ from b12x.attention._shared.kv_int_quant import (
     ld_shared_v2_f32,
     u8x2_rope_to_bf16x2,
 )
-from .io_mg import _GLM_NOPE_SCALE_BYTES, io_issue_gather_dsv4_nope, io_issue_gather_glm_mg
+from .io_mg import (
+    _GLM_NOPE_SCALE_BYTES,
+    io_issue_gather_dsv4_nope,
+    io_issue_gather_glm_mg,
+    io_prefetch_records_l2,
+)
 from .smem_mg import get_prefill_mg_shared_storage_cls, make_smem_layout_mg
 from .traits import (
     ComputeMode,
@@ -2791,6 +2796,25 @@ class UnifiedPrefillMGKernel:
             for lc in cutlass.range(loop_tiles, unroll=1):
                 next_lc = Int32(lc) + Int32(1)
                 if cutlass.const_expr(n_buf == 1):
+                    if cutlass.const_expr(is_kv_int_compressed and not has_extra):
+                        # Warm L2 with next single-buffer tile's records before waiting on barrier(1).
+                        if next_lc < loop_tiles:
+                            p_start = next_lc * Int32(_CAND_WINDOW)
+                            p_end = p_start + Int32(_CAND_WINDOW)
+                            if p_end > section_len:
+                                p_end = section_len
+                            io_prefetch_records_l2(
+                                kv_cache_u8,
+                                topk_row,
+                                p_start,
+                                p_end,
+                                Int32(self.page_block_size),
+                                stride_kv_block,
+                                io_lane,
+                                bi=t.bi,
+                                record_bytes=t.kv_gmem_stride,
+                                io_threads=_PREFILL_IO_THREADS,
+                            )
                     # Single-buffer KV (e.g. raw BF16): wait for Math to finish
                     # consuming tile lc before overwriting buffer 0 with next_lc.
                     cute.arch.barrier(barrier_id=1, number_of_threads=self.block_threads)
@@ -3716,21 +3740,22 @@ class UnifiedPrefillMGKernel:
                         )
                 elif cutlass.const_expr(kv_int_or_bf16):
                     tile_length = split_cand_end - split_cand_start
-                    for part in cutlass.range_constexpr(
-                        (t.bi * 4 + self.math_threads - 1) // self.math_threads
-                    ):
-                        entry = tid // Int32(4) + Int32(part * self.math_threads // 4)
-                        if entry < Int32(t.bi):
-                            index = Int32(-1)
-                            if entry < tile_length:
-                                index = _ld_global_index_i32(index_base_ptr, entry)
-                            if index < Int32(0):
-                                for chunk in cutlass.range_constexpr(L.kv_smem_stride // 16):
-                                    offset = (tid % Int32(4)) * Int32(4) + Int32(chunk * 16)
-                                    st_shared_u32(
-                                        kv_fp8_b + entry * Int32(L.kv_smem_stride) + offset,
-                                        Uint32(0),
-                                    )
+                    if cutlass.const_expr(not is_kv_int_compressed):
+                        for part in cutlass.range_constexpr(
+                            (t.bi * 4 + self.math_threads - 1) // self.math_threads
+                        ):
+                            entry = tid // Int32(4) + Int32(part * self.math_threads // 4)
+                            if entry < Int32(t.bi):
+                                index = Int32(-1)
+                                if entry < tile_length:
+                                    index = _ld_global_index_i32(index_base_ptr, entry)
+                                if index < Int32(0):
+                                    for chunk in cutlass.range_constexpr(L.kv_smem_stride // 16):
+                                        offset = (tid % Int32(4)) * Int32(4) + Int32(chunk * 16)
+                                        st_shared_u32(
+                                            kv_fp8_b + entry * Int32(L.kv_smem_stride) + offset,
+                                            Uint32(0),
+                                        )
                     s5_fill_sm_p_full_mg2_nvfp4(
                         w_pre0,
                         w_pre1,
@@ -3745,6 +3770,14 @@ class UnifiedPrefillMGKernel:
                         n_hg=n_hg,
                     )
                     if cutlass.const_expr(is_kv_int_compressed):
+                        idx0 = Int32(-1)
+                        if lane < tile_length:
+                            idx0 = _ld_global_index_i32(index_base_ptr, lane)
+                        idx32 = Int32(-1)
+                        if lane + Int32(32) < tile_length:
+                            idx32 = _ld_global_index_i32(index_base_ptr, lane + Int32(32))
+                        cand_mask0 = Uint32(cute.arch.vote_ballot_sync(Boolean(idx0 >= Int32(0))))
+                        cand_mask1 = Uint32(cute.arch.vote_ballot_sync(Boolean(idx32 >= Int32(0))))
                         acc0, acc1 = s6_xv_nope_kv_int_mg2(
                             acc0,
                             acc1,
@@ -3760,6 +3793,8 @@ class UnifiedPrefillMGKernel:
                             latent_scales_offset=t.latent_scales_offset,
                             latent_zps_offset=t.latent_zps_offset,
                             n_hg=n_hg,
+                            cand_mask0=cand_mask0,
+                            cand_mask1=cand_mask1,
                         )
                     else:
                         acc0 = s6_xv_nope_nvfp4_bf16(
@@ -4488,8 +4523,9 @@ def _sparse_mla_prefill_mg_flat_launch(
         # v5: latent_scale_per_token joins the key (per-candidate fp32 scale
         # read from kv_sc smem). In that mode the launch scalar is dead, so the
         # identity fold is forced ON -- no per-scalar variants get compiled.
-        # v6: Compressed i8/i4 MG prefill mg_n_hg=2, SMEM RoPE, and ldmatrix PV.
-        6,
+        # v7: L2 prefetch on n_buf==1 int MG prefill, ballot-masked S6 scale, fast u4x8 sub.bf16x2.
+        # v8: Dual u8_fma / u4_fmz decode_math synthesis (r2).
+        8,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

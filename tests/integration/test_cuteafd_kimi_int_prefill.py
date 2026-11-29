@@ -212,3 +212,108 @@ def test_kimi_int_prefill_int64_big_pid_and_graph_replay(kv_cache):
 
     del cache
     torch.cuda.empty_cache()
+
+
+@pytest.mark.parametrize("kv_cache", ["i8:bf16", "i8:i8", "i4:bf16", "i4:i8"])
+def test_kimi_int_prefill_adversarial_magnitude_and_poisoned_tail(kv_cache):
+    """Range-safety & accuracy gate for huge (|x|=1e5), tiny (|x|=1e-5), zero, and poisoned tails."""
+    torch.manual_seed(709)
+    g = KimiMlaGeometry(heads=96, kv_cache=kv_cache)
+    lay = parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=64)
+    prog = compile_kimi_dense_mla_aot(g, max_rows=128, max_context=512, mode="extend")
+
+    # 3 pages (192 slots); active ctx=133, slots [133..192) stay 0xFF-poisoned on tail page.
+    num_pages = 3
+    ctx = 133
+    pt = torch.tensor([[2, 0, 1]], dtype=torch.int32, device="cuda")
+
+    def _exact_f32_lat(packed: torch.Tensor) -> torch.Tensor:
+        sc = packed[:, lay.latent_scales_offset : lay.latent_scales_offset + 16].view(torch.float16).float()
+        if lay.content_fmt == "i4":
+            raw = packed[:, : lay.latent_payload_bytes]
+            codes = torch.stack([(raw & 0xF).float(), (raw >> 4).float()], dim=-1).reshape(-1, 8, 64)
+            zp_b = packed[:, lay.latent_zps_offset : lay.latent_zps_offset + 4]
+            zps = torch.stack([(zp_b & 0xF).float(), (zp_b >> 4).float()], dim=-1).reshape(-1, 8)
+        else:
+            codes = packed[:, : lay.latent_payload_bytes].float().reshape(-1, 8, 64)
+            zps = packed[:, lay.latent_zps_offset : lay.latent_zps_offset + 8].float()
+        return ((codes - zps.unsqueeze(-1)) * sc.unsqueeze(-1)).reshape(-1, 512)
+
+    def _run_case(rows: int, q: torch.Tensor, lat: torch.Tensor, rope: torch.Tensor, *, saturated: bool):
+        packed = pack_mla_record_torch(lat, rope, lay)
+        cache = torch.full((num_pages, 64, lay.record_bytes), 0xFF, dtype=torch.uint8, device="cuda")
+        # Write only the active causal positions [0..ctx) according to page table pt.
+        pos = torch.arange(ctx, device="cuda", dtype=torch.int64)
+        pages = pt[0, pos // 64].long()
+        offsets = pos % 64
+        cache[pages, offsets] = packed[:ctx]
+
+        cu = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
+        seqlens = torch.tensor([ctx], dtype=torch.int32, device="cuda")
+        attn = torch.empty((rows, g.heads, 512), dtype=torch.bfloat16, device="cuda")
+        lse = torch.empty((rows, g.heads), dtype=torch.float32, device="cuda")
+        scratch = torch.empty((1024,), dtype=torch.uint8, device="cuda")
+        prog.launch(q, cache, pt, seqlens, cu, attn, lse, scratch, scalars=(rows, 1, 3, 1))
+        torch.cuda.synchronize()
+
+        assert torch.isfinite(attn).all(), f"Kimi {kv_cache} rows={rows}: non-finite attn"
+        assert torch.isfinite(lse).all(), f"Kimi {kv_cache} rows={rows}: non-finite lse"
+        assert attn.abs().max().item() > 0.0
+
+        oracle, _ = _dense_oracle(
+            q, cache, pt, seqlens, cu, kv_cache=kv_cache, softmax_scale=g.softmax_scale
+        )
+        if not saturated:
+            cos = _cosine(attn, oracle)
+            rmse = _rel_rmse(attn, oracle)
+            assert cos > 0.9999, f"Kimi {kv_cache} rows={rows}: cos={cos:.6f}, rmse={rmse:.6f}"
+            assert rmse < 0.008, f"Kimi {kv_cache} rows={rows}: rmse={rmse:.6f}"
+            # Verify LSE against exact F32 K1 dequant (kernels multiply t0 * s0 in FP32 without BF16 rounding).
+            _, rope_u = unpack_mla_record_torch(packed, lay)
+            kv_ex = torch.cat([_exact_f32_lat(packed), rope_u.float()], dim=-1)
+            oracle_lse = torch.empty((rows, g.heads), dtype=torch.float32, device="cuda")
+            for qi in range(rows):
+                hi = ctx - rows + qi + 1
+                oracle_lse[qi] = torch.logsumexp(
+                    torch.matmul(q[qi].float(), kv_ex[:hi].T) * g.softmax_scale, dim=-1
+                )
+            torch.testing.assert_close(lse, oracle_lse, atol=3e-3, rtol=5e-4)
+        else:
+            # At |Q|=1e5, |K|=1e5 (scores ~1e10), exclude razor-thin argmax near-ties (<2% margin).
+            lu, ru = unpack_mla_record_torch(packed, lay)
+            kv_all = torch.cat([lu, ru], dim=-1).float()
+            untied = torch.zeros((rows, g.heads), dtype=torch.bool, device="cuda")
+            for qi in range(rows):
+                hi = ctx - rows + qi + 1
+                top2 = (torch.matmul(q[qi].float(), kv_all[:hi].T) * g.softmax_scale).topk(2, dim=-1).values
+                untied[qi] = ((top2[:, 0] - top2[:, 1]) / top2[:, 0].abs().clamp_min(1e-6)) > 0.02
+            assert untied.sum().item() > (rows * g.heads) // 2
+            cos = _cosine(attn[untied], oracle[untied])
+            rmse = _rel_rmse(attn[untied], oracle[untied])
+            assert cos > 0.9999, f"Kimi {kv_cache} rows={rows} untied: cos={cos:.6f}, rmse={rmse:.6f}"
+            assert rmse < 0.008, f"Kimi {kv_cache} rows={rows} untied: rmse={rmse:.6f}"
+
+    for rows in (2, 66):
+        # Case A: |K| = 1e5 (scale_fp16 ~ 392), zeros, and mixed 1e5/1e-3 in same 64-dim group; Q ~ 1e-5.
+        lat_a = torch.randn((ctx, 512), dtype=torch.bfloat16, device="cuda") * 1e5
+        rope_a = torch.randn((ctx, 64), dtype=torch.bfloat16, device="cuda") * 1e5
+        lat_a[16:32].zero_()
+        rope_a[16:32].zero_()
+        lat_a[32:64, 2:] *= 1e-8  # dims 0..1 stay ~1e5 while dims 2..511 drop to ~1e-3
+        q_a = torch.randn((rows, g.heads, 576), dtype=torch.bfloat16, device="cuda") * 1e-5
+        q_a[:, 0].zero_()
+        _run_case(rows, q_a, lat_a, rope_a, saturated=False)
+
+        # Case B: |Q| = 1e5 (exercises FP16 Q normalization + mixed head scales), |K| = 1e-5.
+        lat_b = torch.randn((ctx, 512), dtype=torch.bfloat16, device="cuda") * 1e-5
+        rope_b = torch.randn((ctx, 64), dtype=torch.bfloat16, device="cuda") * 1e-5
+        q_b = torch.randn((rows, g.heads, 576), dtype=torch.bfloat16, device="cuda") * 1e5
+        q_b[:, 1::4, 2:] *= 1e-8
+        q_b[:, 3].zero_()
+        _run_case(rows, q_b, lat_b, rope_b, saturated=False)
+
+        # Case C: both |Q| = 1e5 and |K| = 1e5 (saturation & range-safety gate).
+        lat_c = torch.randn((ctx, 512), dtype=torch.bfloat16, device="cuda") * 1e5
+        rope_c = torch.randn((ctx, 64), dtype=torch.bfloat16, device="cuda") * 1e5
+        q_c = torch.randn((rows, g.heads, 576), dtype=torch.bfloat16, device="cuda") * 1e5
+        _run_case(rows, q_c, lat_c, rope_c, saturated=True)

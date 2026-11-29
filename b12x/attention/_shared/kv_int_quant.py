@@ -1281,6 +1281,315 @@ def u4x8_asym_sub_zp_fmz_to_bf16x2x4(
 
 
 @dsl_user_op
+def u4_zp_to_bf16x2_128(zp: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Pack ``bf16x2(128 + zp, 128 + zp)`` for 4-bit zero-points ``0 <= zp <= 15``."""
+    z_lo = Uint32(0x4300) + (Uint32(zp) & Uint32(0xF))
+    return z_lo | (z_lo << Uint32(16))
+
+
+@dsl_user_op
+def u4x8_sub_zp_bf16x2x4_fast(
+    word: Uint32, zp_128_bf16x2: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Unpack 8 packed ``u4`` codes to four ``bf16x2(code - zp)`` words via ``sub.rn.bf16x2``."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Uint32(zp_128_bf16x2).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 xlo, xhi, t01, t23, m, p0, p1, p2, p3;
+            and.b32 xlo, $4, 0x0F0F0F0F;
+            shr.b32 xhi, $4, 4;
+            and.b32 xhi, xhi, 0x0F0F0F0F;
+            prmt.b32 t01, xlo, xhi, 0x5140;
+            prmt.b32 t23, xlo, xhi, 0x7362;
+            mov.b32 m, 0x43434343;
+            prmt.b32 p0, t01, m, 0x4140;
+            prmt.b32 p1, t01, m, 0x4342;
+            prmt.b32 p2, t23, m, 0x4140;
+            prmt.b32 p3, t23, m, 0x4342;
+            sub.rn.bf16x2 $0, p0, $5;
+            sub.rn.bf16x2 $1, p1, $5;
+            sub.rn.bf16x2 $2, p2, $5;
+            sub.rn.bf16x2 $3, p3, $5;
+        }
+        """,
+        "=r,=r,=r,=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def u8_zp_to_neg_magic_fma_f32(zp: Uint32, *, loc=None, ip=None) -> Float32:
+    """Convert ``zp`` in ``[0, 255]`` to FP32 ``-(32768.0 + zp)`` via bit-OR with ``0xC7000000``."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Uint32(zp).ir_value(loc=loc, ip=ip)],
+            """
+            {
+                .reg .b32 z8, mz;
+                and.b32 z8, $1, 0xFF;
+                shl.b32 z8, z8, 8;
+                or.b32 mz, z8, 0xC7000000;
+                mov.b32 $0, mz;
+            }
+            """,
+            "=f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def u8x4_per_elem_asym_fma_bf16x2x2(
+    word: Uint32,
+    s0: Float32,
+    s1: Float32,
+    s2: Float32,
+    s3: Float32,
+    neg_mzs0: Float32,
+    neg_mzs1: Float32,
+    neg_mzs2: Float32,
+    neg_mzs3: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Uint32, Uint32]:
+    """Fused-FMA ``prmt``-widen 4 ``u8`` codes from 4 tokens using precomputed ``neg_mzs_i = -(32768+zp_i)*s_i``."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Float32(s0).ir_value(loc=loc, ip=ip),
+            Float32(s1).ir_value(loc=loc, ip=ip),
+            Float32(s2).ir_value(loc=loc, ip=ip),
+            Float32(s3).ir_value(loc=loc, ip=ip),
+            Float32(neg_mzs0).ir_value(loc=loc, ip=ip),
+            Float32(neg_mzs1).ir_value(loc=loc, ip=ip),
+            Float32(neg_mzs2).ir_value(loc=loc, ip=ip),
+            Float32(neg_mzs3).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 m, u0, u1, u2, u3;
+            .reg .f32 f0, f1, f2, f3;
+            mov.b32 m, 0x47000000;
+            prmt.b32 u0, $2, m, 0x7404;
+            prmt.b32 u1, $2, m, 0x7414;
+            prmt.b32 u2, $2, m, 0x7424;
+            prmt.b32 u3, $2, m, 0x7434;
+            fma.rn.f32 f0, u0, $3, $7;
+            fma.rn.f32 f1, u1, $4, $8;
+            fma.rn.f32 f2, u2, $5, $9;
+            fma.rn.f32 f3, u3, $6, $10;
+            cvt.rn.satfinite.bf16x2.f32 $0, f1, f0;
+            cvt.rn.satfinite.bf16x2.f32 $1, f3, f2;
+        }
+        """,
+        "=r,=r,r,f,f,f,f,f,f,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def u4_zp_u16_pair_to_neg16_bf16x2(zp01_u16: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Pack ``bf16x2(-16 - zp0, -16 - zp1)`` from ``u16`` holding ``zp0`` in low byte and ``zp1`` in high byte."""
+    z = Uint32(zp01_u16)
+    return Uint32(0xC180C180) | ((z & Uint32(0xF)) << Uint32(3)) | ((z & Uint32(0xF00)) << Uint32(11))
+
+
+def _u4x4_per_elem_asym_bf16x2x2(
+    word: Uint32,
+    zb01: Uint32,
+    zb23: Uint32,
+    sb01: Uint32,
+    sb23: Uint32,
+    *,
+    hi_nibble: bool,
+    loc=None,
+    ip=None,
+) -> Tuple[Uint32, Uint32]:
+    shift_inst = "shr.b32 sh, $2, 1;" if hi_nibble else "shl.b32 sh, $2, 3;"
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Uint32(zb01).ir_value(loc=loc, ip=ip),
+            Uint32(zb23).ir_value(loc=loc, ip=ip),
+            Uint32(sb01).ir_value(loc=loc, ip=ip),
+            Uint32(sb23).ir_value(loc=loc, ip=ip),
+        ],
+        f"""
+        {{
+            .reg .b32 sh, m, b0, b1;
+            {shift_inst}
+            lop3.b32 sh, sh, 0x78787878, 0x80808080, 0xEA;
+            mov.b32 m, 0x00000041;
+            prmt.b32 b0, sh, m, 0x4140;
+            prmt.b32 b1, sh, m, 0x4342;
+            add.rn.bf16x2 b0, b0, $3;
+            add.rn.bf16x2 b1, b1, $4;
+            mul.rn.bf16x2 $0, b0, $5;
+            mul.rn.bf16x2 $1, b1, $6;
+        }}
+        """,
+        "=r,=r,r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def u4x4_per_elem_asym_bf16x2x2_lo(
+    word: Uint32,
+    zb01: Uint32,
+    zb23: Uint32,
+    sb01: Uint32,
+    sb23: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Uint32, Uint32]:
+    """Decode low nibbles of 4 packed ``u4`` bytes using ``bf16x2(-16 - zp)`` and ``bf16x2(scale)``."""
+    return _u4x4_per_elem_asym_bf16x2x2(
+        word, zb01, zb23, sb01, sb23, hi_nibble=False, loc=loc, ip=ip
+    )
+
+
+@dsl_user_op
+def u4x4_per_elem_asym_bf16x2x2_hi(
+    word: Uint32,
+    zb01: Uint32,
+    zb23: Uint32,
+    sb01: Uint32,
+    sb23: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Uint32, Uint32]:
+    """Decode high nibbles of 4 packed ``u4`` bytes using ``bf16x2(-16 - zp)`` and ``bf16x2(scale)``."""
+    return _u4x4_per_elem_asym_bf16x2x2(
+        word, zb01, zb23, sb01, sb23, hi_nibble=True, loc=loc, ip=ip
+    )
+
+
+@dsl_user_op
+def bf16x2_scale_to_f16x2(
+    word: Uint32, inv_scale: Float32, *, loc=None, ip=None
+) -> Uint32:
+    """Convert ``bf16x2`` word scaled by ``inv_scale`` to packed ``f16x2``."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(word).ir_value(loc=loc, ip=ip), Float32(inv_scale).ir_value(loc=loc, ip=ip)],
+            """
+            {
+                .reg .f32 f0, f1;
+                shl.b32 f0, $1, 16;
+                and.b32 f1, $1, 0xFFFF0000;
+                mul.rn.f32 f0, f0, $2;
+                mul.rn.f32 f1, f1, $2;
+                cvt.rn.f16x2.f32 $0, f1, f0;
+            }
+            """,
+            "=r,r,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def u8_zp_to_f16x2_1024(zp: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Pack ``f16x2(1024 + zp, 1024 + zp)`` for ``zp`` in ``[0, 255]``."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(zp).ir_value(loc=loc, ip=ip)],
+            """
+            {
+                .reg .b32 z;
+                and.b32 z, $1, 0xFF;
+                or.b32 z, z, 0x6400;
+                prmt.b32 $0, z, z, 0x1010;
+            }
+            """,
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def u8x4_sub_zp_f16x2x2(
+    word: Uint32, magic_64: Uint32, zp_1024_f16x2: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32]:
+    """Decode 4 ``u8`` codes to two exact ``f16x2(code - zp)`` registers via ``prmt`` + ``sub.rn.f16x2``."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Uint32(magic_64).ir_value(loc=loc, ip=ip),
+            Uint32(zp_1024_f16x2).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 p0, p1;
+            prmt.b32 p0, $2, $3, 0x4140;
+            prmt.b32 p1, $2, $3, 0x4342;
+            sub.rn.f16x2 $0, p0, $4;
+            sub.rn.f16x2 $1, p1, $4;
+        }
+        """,
+        "=r,=r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def u8x4_per_elem_asym_fmz_to_bf16x2x2(
     word: Uint32,
     s0: Float32,
@@ -3928,6 +4237,7 @@ __all__ = [
     "GqaRecordLayout",
     "MlaRecordLayout",
     "bf16_bits_to_f32",
+    "bf16x2_scale_to_f16x2",
     "canonical_mla_kv_cache",
     "clear_kv_int_quant_caches",
     "compile_gqa_int_pack",
@@ -3975,21 +4285,30 @@ __all__ = [
     "store_group64_u8_strided32",
     "store_mla_int_latent_group64",
     "store_mla_rope_and_pad",
+    "u4_zp_to_bf16x2_128",
+    "u4_zp_u16_pair_to_neg16_bf16x2",
     "u4x16_asym_to_bf16x2x8",
     "u4x2_asym_sub_zp_to_bf16x2",
     "u4x2_asym_to_bf16x2",
+    "u4x4_per_elem_asym_bf16x2x2_hi",
+    "u4x4_per_elem_asym_bf16x2x2_lo",
     "u4x8_asym_sub_zp_fmz_to_bf16x2x4",
     "u4x8_asym_sub_zp_to_bf16x2x4",
     "u4x8_asym_to_bf16x2x4",
+    "u4x8_sub_zp_bf16x2x4_fast",
+    "u8_zp_to_f16x2_1024",
+    "u8_zp_to_neg_magic_fma_f32",
     "u8x2_asym_sub_zp_to_bf16x2",
     "u8x2_asym_to_bf16x2",
     "u8x2_rope_to_bf16x2",
     "u8x4_asym_sub_zp_fmz_to_bf16x2x2",
     "u8x4_asym_sub_zp_to_bf16x2x2",
     "u8x4_asym_to_bf16x2x2",
+    "u8x4_per_elem_asym_fma_bf16x2x2",
     "u8x4_per_elem_asym_fmz_to_bf16x2x2",
     "u8x4_per_elem_asym_to_bf16x2x2",
     "u8x4_rope_to_bf16x2x2",
+    "u8x4_sub_zp_f16x2x2",
     "u8x8_asym_to_bf16x2x4",
     "u8x8_rope_to_bf16x2x4",
     "unpack_gqa_int_kv",

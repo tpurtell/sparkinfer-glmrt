@@ -17,7 +17,7 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
 import torch
-from cutlass import Float32, Int32, Int64, Uint32
+from cutlass import Boolean, Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.cute.runtime import from_dlpack
@@ -46,6 +46,7 @@ from .decode_math import (
     s1_qk_nope_kv_int_or_bf16_mg2,
     expand_v4_tile,
     load_glm_q_prefix,
+    load_int_q_prefix,
     snapshot_glm_pv,
     snapshot_glm_scales,
     apply_glm_pv,
@@ -562,6 +563,10 @@ class UnifiedDecodeKernel:
             and int(traits.d_rope) == 0
         )
         self.glm_bf16 = bool(traits.pv_bf16 and traits.scale_format == ScaleFormat.ARBITRARY_FP32)
+        self.int_ring = bool(
+            int(traits.scale_format)
+            in (int(ScaleFormat.INT8_ASYM_G64), int(ScaleFormat.INT4_ASYM_G64))
+        )
         self.vector_decode_bf16 = bool(vector_q and traits.pv_bf16)
         self.vector_q_hpb = 8 if self.native_h8 else int(traits.hpb)
         # A masked candidate stages record slot 0 (the producer copies row 0
@@ -1435,7 +1440,12 @@ class UnifiedDecodeKernel:
         if tid == Int32(0):
             for s in cutlass.range_constexpr(n_buf):
                 cute.arch.mbarrier_init(mbar_base + s, Int32(full_arrivals))
-                cute.arch.mbarrier_init(mbar_base + n_buf + s, Int32(8 if t.glm_record_ring else 1))  # empty[s]
+                cute.arch.mbarrier_init(
+                    mbar_base + n_buf + s,
+                    Int32(self.math_threads // 32)
+                    if (t.glm_record_ring or self.int_ring)
+                    else Int32(1),
+                )  # empty[s]
         cute.arch.barrier()  # Full-CTA structural fence.
 
         # ── Length-independent prologue work. The Q staging and the first
@@ -1910,8 +1920,18 @@ class UnifiedDecodeKernel:
                 )
 
             q_prefix = None
+            int_q_prefix = None
             if cutlass.const_expr(t.glm_record_ring and t.d_rope):
                 q_prefix = load_glm_q_prefix(q_token, head_base, lane)
+            elif cutlass.const_expr(skip_q_int > 0):
+                int_q_prefix = load_int_q_prefix(
+                    q_token,
+                    head_base_stage,
+                    lane,
+                    valid_hpb=self.valid_hpb,
+                    skip_blks=skip_q_int // t.quant_tile,
+                    vector_q_prefix=self.vector_decode_bf16,
+                )
 
             accn_frag = cute.make_rmem_tensor(n_acc_tiles * 4, Float32)
             rope_acc_elems = 8 if (self.native_dsv4_h8 or self.native_dsv4_h16) else 4
@@ -2033,7 +2053,10 @@ class UnifiedDecodeKernel:
                                 st_shared_u32(
                                     kv_rope_b + entry * rope_stride + offset, Uint32(0)
                                 )
-                if cutlass.const_expr(self.kv_int_or_bf16):
+                if cutlass.const_expr(self.int_ring):
+                    # Masked candidates use scale=0 in registers inside S6 instead of SMEM zeroing.
+                    pass
+                elif cutlass.const_expr(self.kv_int_or_bf16):
                     # Zero masked staged KV rows before QK/PV so slot 0 cannot inject NaNs.
                     for part in cutlass.range_constexpr(
                         (t.bi * 4 + self.math_threads - 1) // self.math_threads
@@ -2245,6 +2268,7 @@ class UnifiedDecodeKernel:
                             valid_hpb=self.valid_hpb,
                             skip_q=skip_q_int,
                             vector_q_prefix=self.vector_decode_bf16,
+                            int_q_prefix=int_q_prefix,
                         )
                     elif cutlass.const_expr(t.pv_bf16):
                         qk, _unused = s1_qk_nope_bf16_mg2(
@@ -2412,10 +2436,15 @@ class UnifiedDecodeKernel:
                             acc_nope = apply_glm_pv(acc_nope, v_codes, v_scales, sm_p_full_addr,
                                                     lane, pstride=L.sm_p_full_stride)
                         elif cutlass.const_expr(self.kv_int_or_bf16):
-                            if cutlass.const_expr(
-                                int(t.scale_format)
-                                in (int(ScaleFormat.INT8_ASYM_G64), int(ScaleFormat.INT4_ASYM_G64))
-                            ):
+                            if cutlass.const_expr(self.int_ring):
+                                cand_mask0 = Uint32(
+                                    cute.arch.vote_ballot_sync(Boolean(Int32(tok_buf_view[lane]) >= Int32(0)))
+                                )
+                                cand_mask1 = Uint32(
+                                    cute.arch.vote_ballot_sync(
+                                        Boolean(Int32(tok_buf_view[lane + Int32(32)]) >= Int32(0))
+                                    )
+                                )
                                 acc_nope, _unused_acc1 = s6_xv_nope_kv_int_mg2(
                                     acc_nope,
                                     acc_nope,
@@ -2431,7 +2460,12 @@ class UnifiedDecodeKernel:
                                     latent_scales_offset=t.latent_scales_offset,
                                     latent_zps_offset=t.latent_zps_offset,
                                     n_hg=1,
+                                    cand_mask0=cand_mask0,
+                                    cand_mask1=cand_mask1,
                                 )
+                                cute.arch.sync_warp()
+                                if lane == Int32(0):
+                                    cute.arch.mbarrier_arrive(mbar_base + n_buf + cons_idx)
                             else:
                                 acc_nope = s6_xv_nope_nvfp4_bf16(
                                     acc_nope,
@@ -2531,7 +2565,9 @@ class UnifiedDecodeKernel:
                 gsum_frag[0] = global_sum[0]
                 gsum_frag[1] = global_sum[1]
 
-                if cutlass.const_expr(not t.packed_bf16_decode and not self.glm_bf16):
+                if cutlass.const_expr(
+                    not t.packed_bf16_decode and not self.glm_bf16 and not self.int_ring
+                ):
                     cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
                     if tid == Int32(0):
                         cute.arch.mbarrier_arrive(mbar_base + n_buf + cons_idx)
@@ -3033,8 +3069,9 @@ def _sparse_mla_decode_grid_flat_launch(
         # v35: native shared byte loads for packed dequantization.
         # v53: V4.1 execution precision and head grouping are plan-specialized.
         # v54: V4.1 BF16 tile-once swizzled SMEM decode and ldmatrix QK/PV reuse.
-        # v55: Compressed i8/i4 decode packed_io, kv_bufs=2 for i8:bf16, permuted Q + ldmatrix PV.
-        55,
+        # v56: Register-hoisted int Q prefix, ballot-masked S6 scale, per-warp empty arrival, fast u4x8 sub.bf16x2.
+        # v57: Dual u8_fma / u4_fmz decode_math synthesis (r2).
+        57,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),
