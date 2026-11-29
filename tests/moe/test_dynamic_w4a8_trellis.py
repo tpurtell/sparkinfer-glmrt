@@ -430,6 +430,7 @@ def test_dynamic_w4a8_shared_input_ignores_inactive_routes() -> None:
     assert torch.count_nonzero(packed_a).item() == 0
 
 
+@pytest.mark.requires_sm120(reason="cooperative launch grid is sized for SM120; too large for the 48 SMs of SM121")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("m", [33, 64])
 def test_dynamic_trellis_split_materialized_matches_scaffold(m: int) -> None:
@@ -454,6 +455,7 @@ def test_dynamic_trellis_split_materialized_matches_scaffold(m: int) -> None:
     assert rel_l2 < 0.12, rel_l2
 
 
+@pytest.mark.requires_sm120(reason="cooperative launch grid is sized for SM120; too large for the 48 SMs of SM121")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("m", [33])
 def test_dynamic_trellis_coupled_split_matches_scaffold(m: int) -> None:

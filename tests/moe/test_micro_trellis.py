@@ -131,7 +131,8 @@ def _run_micro_trellis(
 @pytest.mark.parametrize("m", [1])
 # mac=8 pins the single-CTA FC1 path (trellis_ksplit=1); mac=64 exercises
 # the K-split global-scratch merge at the maximum split factor.
-@pytest.mark.parametrize("mac", [8, 64])
+@pytest.mark.parametrize("mac", [8, pytest.param(64, marks=pytest.mark.requires_sm120(
+    reason="64 cooperative CTAs exceed the 48 SMs of SM121"))])
 @pytest.mark.parametrize("coupled", [False, True])
 def test_micro_trellis_matches_reference(
     m: int, mac: int, coupled: bool

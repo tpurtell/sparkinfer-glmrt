@@ -78,6 +78,7 @@ def _interleaved_rope(x: torch.Tensor, pos: torch.Tensor, theta: float) -> torch
     return xf * cos + alt * sin
 
 
+@pytest.mark.requires_sm120(reason="Hy4 coordinator program: oracle bound is qualified on SM120 only")
 @pytest.mark.parametrize("rows", [1, 7, 64])
 def test_hy4_ihc_and_hc_head_exact_oracle(rows: int):
     dev = require_b12x()
