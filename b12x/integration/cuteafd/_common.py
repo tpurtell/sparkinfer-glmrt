@@ -560,6 +560,12 @@ class Qwen4Geometry(QwenHybridGeometry):
     ngram_size: int = 3
     page_rows: int = 64
 
+    def kv_record_bytes(self, kv_format: str = "bf16") -> int:
+        from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, integer_record_layout
+        if kv_format in GQA_INT_FORMATS:
+            return integer_record_layout(self.kv_heads, self.head_dim, self.head_dim, kv_format).record_bytes
+        return super().kv_record_bytes(kv_format)
+
     def __post_init__(self) -> None:
         if (self.gdn_head_dim, self.conv_kernel, self.hc_count) != (128, 4, 4):
             raise ValueError("Qwen4 programs require 128-wide GDN heads, a 4-tap conv and 4 streams")

@@ -31,6 +31,7 @@ from cutlass.cute.nvgpu import warp, warpgroup
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import LayoutEnum
 
+from b12x.attention._shared.gqa_int_cache import load_int_head8
 from b12x.attention._shared.contiguous import layout_utils
 from b12x.attention._shared.contiguous.forward import (
     warp_mma_gemm,
@@ -174,6 +175,7 @@ class _SelectedPositionPagedForwardKernel:
         head_dim: int = _HEAD_DIM,
         selection_groups: int = 1,
         inline_scale_offsets: tuple[int, int] | None = None,
+        int_layout=None,
     ) -> None:
         self.q_heads = int(q_heads)
         self.selection_width = int(selection_width)
@@ -190,6 +192,15 @@ class _SelectedPositionPagedForwardKernel:
             raise ValueError("selection groups must divide KV heads")
         self.heads_per_kv = self.q_heads // self.kv_heads
         self.kv_is_fp8 = bool(kv_is_fp8)
+        self.int_layout = int_layout
+        self.async_kv = not self.kv_is_fp8 and int_layout is None
+        if int_layout is not None:
+            if (self.kv_is_fp8 or inline_scale_offsets is not None
+                    or int_layout.kv_heads != kv_heads or int_layout.k_dim != head_dim
+                    or int_layout.v_dim != head_dim
+                    or tuple(key_strides) != (page_size * int_layout.record_bytes, int_layout.record_bytes, 0)
+                    or key_strides != value_strides):
+                raise ValueError("integer selected KV requires shared byte-record strides")
         self.inline_scale_offsets = inline_scale_offsets
         if inline_scale_offsets is not None and not self.kv_is_fp8:
             raise ValueError("inline descales require FP8 KV")
@@ -484,6 +495,24 @@ class _SelectedPositionPagedForwardKernel:
                     value_bases[stage, column] = value_base
 
     @cute.jit
+    def _issue_int_load(self, stage: Int32, kv_head: Int32, cache: cute.Pointer,
+                        bases: cute.Tensor, destination: cute.Tensor, thread: Int32,
+                        is_k: cutlass.Constexpr):
+        vectors_per_row = self.head_dim // 8
+        for vi in cutlass.range_constexpr((self.tile_n * vectors_per_row + self.threads - 1) // self.threads):
+            linear = thread + Int32(vi * self.threads)
+            if linear < Int32(self.tile_n * vectors_per_row):
+                token = linear // Int32(vectors_per_row)
+                dim = (linear % Int32(vectors_per_row)) * Int32(8)
+                offset = Int64(bases[stage, token])
+                record = Int64(-1)
+                if offset >= Int64(0):
+                    record = _pointer_as_int64(cache, offset)
+                b0, b1, b2, b3 = load_int_head8(record, kv_head, dim, self.int_layout, is_k)
+                dst = shared_ptr_to_u32(destination.iterator + cute.crd2idx((token, dim), destination.layout))
+                st_shared_v4_u32(dst, b0, b1, b2, b3)
+
+    @cute.jit
     def _issue_key_load(
         self,
         stage: Int32,
@@ -493,7 +522,9 @@ class _SelectedPositionPagedForwardKernel:
         shared_key: cute.Tensor,
         thread: Int32,
     ) -> None:
-        if const_expr(not self.kv_is_fp8):
+        if const_expr(self.int_layout is not None):
+            self._issue_int_load(stage, kv_head, key_cache, key_bases, shared_key, thread, True)
+        elif const_expr(self.async_kv):
             tokens_per_iter = self.threads // 8
             sub_token = thread // Int32(8)
             dimension_col = (thread % Int32(8)) * Int32(8)
@@ -587,7 +618,9 @@ class _SelectedPositionPagedForwardKernel:
         shared_value: cute.Tensor,
         thread: Int32,
     ) -> None:
-        if const_expr(not self.kv_is_fp8):
+        if const_expr(self.int_layout is not None):
+            self._issue_int_load(stage, kv_head, value_cache, key_bases, shared_value, thread, False)
+        elif const_expr(self.async_kv):
             tokens_per_iter = self.threads // 8
             sub_token = thread // Int32(8)
             dimension_col = (thread % Int32(8)) * Int32(8)
@@ -1031,7 +1064,7 @@ class _SelectedPositionPagedForwardKernel:
                 splits,
                 thread,
             )
-        if const_expr(not self.kv_is_fp8):
+        if const_expr(self.async_kv):
             cute.arch.cp_async_wait_group(1)
         cute.arch.sync_threads()
 
@@ -1092,7 +1125,7 @@ class _SelectedPositionPagedForwardKernel:
                         table_width,
                         resolver_lane,
                     )
-        if const_expr(not self.kv_is_fp8):
+        if const_expr(self.async_kv):
             cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
 
@@ -1133,7 +1166,7 @@ class _SelectedPositionPagedForwardKernel:
                 shared_value,
                 thread,
             )
-            if const_expr(not self.kv_is_fp8):
+            if const_expr(self.async_kv):
                 cute.arch.cp_async_wait_group(1)
             cute.arch.sync_threads()
 
@@ -1175,7 +1208,7 @@ class _SelectedPositionPagedForwardKernel:
                         table_width,
                         resolver_lane,
                     )
-            if const_expr(not self.kv_is_fp8):
+            if const_expr(self.async_kv):
                 cute.arch.cp_async_wait_group(0)
             cute.arch.sync_threads()
 
