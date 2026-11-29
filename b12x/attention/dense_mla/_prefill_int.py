@@ -12,6 +12,10 @@ the FP16 group-64 scale to each group's FP32 partial, so the score carries no
 key rounding.  PV dequantizes each value to ``bf16((code - zp) * scale)`` in
 registers with the per-candidate scale and zero point, the same value the
 shared widening reader stages.  A u8 RoPE tail is ``bf16(fma(code, s, o))``.
+INT4 codes skip FP32 altogether: a nibble is placed straight into a BF16
+mantissa and the zero point, scale and rounding are packed BF16 operations
+(the scale split into its BF16 half and exact residual so the product is still
+rounded once).
 
 Four query rows share every gathered half chunk of 32 records.  Each warp
 scores eight candidates for its query pair and owns one 64-wide latent group
@@ -158,51 +162,41 @@ def _u8x4_sub_bias_to_bf16x2x2(word: Uint32, bias: Float32, *, loc=None, ip=None
     )
 
 
+# INT4 codes are built directly as BF16: a nibble ``n`` under exponent byte 0x43
+# is the value ``128 + n`` and under 0x41 (shifted three bits into the mantissa)
+# ``16 + n``, so a zero point biased the same way leaves the exact ``n - zp``
+# after one packed BF16 add.  Technique from Entrant A (Neon XHigh), Duel #1 R2.
+
+
 @dsl_user_op
-def _u4x8_sub_bias_to_bf16x2x4(word: Uint32, bias: Float32, *, loc=None, ip=None):
-    """Eight packed ``u4`` codes to four exact ``bf16x2(code - zp)`` words."""
+def _u4x8_sub_zp128_to_bf16x2x4(word: Uint32, zp128: Uint32, *, loc=None, ip=None):
+    """Eight packed ``u4`` codes to four exact ``bf16x2(code - zp)`` words.
+
+    ``zp128`` is ``bf16x2(128 + zp, 128 + zp)``.
+    """
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
-        [Uint32(word).ir_value(loc=loc, ip=ip), Float32(bias).ir_value(loc=loc, ip=ip)],
+        [Uint32(word).ir_value(loc=loc, ip=ip), Uint32(zp128).ir_value(loc=loc, ip=ip)],
         """
         {
-            .reg .b32 xlo, xhi, m, u0, u1, u2, u3, u4, u5, u6, u7;
-            .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7;
+            .reg .b32 xlo, xhi, t01, t23, m, p0, p1, p2, p3;
             and.b32 xlo, $4, 0x0F0F0F0F;
             shr.b32 xhi, $4, 4;
             and.b32 xhi, xhi, 0x0F0F0F0F;
-            mov.b32 m, 0x4B000000;
-            prmt.b32 u0, xlo, m, 0x7440;
-            prmt.b32 u1, xhi, m, 0x7440;
-            prmt.b32 u2, xlo, m, 0x7441;
-            prmt.b32 u3, xhi, m, 0x7441;
-            prmt.b32 u4, xlo, m, 0x7442;
-            prmt.b32 u5, xhi, m, 0x7442;
-            prmt.b32 u6, xlo, m, 0x7443;
-            prmt.b32 u7, xhi, m, 0x7443;
-            mov.b32 f0, u0;
-            mov.b32 f1, u1;
-            mov.b32 f2, u2;
-            mov.b32 f3, u3;
-            mov.b32 f4, u4;
-            mov.b32 f5, u5;
-            mov.b32 f6, u6;
-            mov.b32 f7, u7;
-            sub.f32 f0, f0, $5;
-            sub.f32 f1, f1, $5;
-            sub.f32 f2, f2, $5;
-            sub.f32 f3, f3, $5;
-            sub.f32 f4, f4, $5;
-            sub.f32 f5, f5, $5;
-            sub.f32 f6, f6, $5;
-            sub.f32 f7, f7, $5;
-            cvt.rn.bf16x2.f32 $0, f1, f0;
-            cvt.rn.bf16x2.f32 $1, f3, f2;
-            cvt.rn.bf16x2.f32 $2, f5, f4;
-            cvt.rn.bf16x2.f32 $3, f7, f6;
+            prmt.b32 t01, xlo, xhi, 0x5140;
+            prmt.b32 t23, xlo, xhi, 0x7362;
+            mov.b32 m, 0x43434343;
+            prmt.b32 p0, t01, m, 0x4140;
+            prmt.b32 p1, t01, m, 0x4342;
+            prmt.b32 p2, t23, m, 0x4140;
+            prmt.b32 p3, t23, m, 0x4342;
+            sub.rn.bf16x2 $0, p0, $5;
+            sub.rn.bf16x2 $1, p1, $5;
+            sub.rn.bf16x2 $2, p2, $5;
+            sub.rn.bf16x2 $3, p3, $5;
         }
         """,
-        "=r,=r,=r,=r,r,f",
+        "=r,=r,=r,=r,r,r",
         has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -210,6 +204,110 @@ def _u4x8_sub_bias_to_bf16x2x4(word: Uint32, bias: Float32, *, loc=None, ip=None
         ip=ip,
     )
     return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _bf16x2_split_scales(sc: Uint32, *, loc=None, ip=None):
+    """Two packed FP16 scales as ``(bf16x2(s), bf16x2(s - bf16(s)))``.
+
+    The residual of an 11-bit FP16 significand against its BF16 rounding has
+    at most four significant bits, so both halves are exact and
+    ``hi + lo == s``.
+    """
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(sc).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b16 b0, b1;
+            .reg .f16 h0, h1;
+            .reg .b32 t, r0, r1;
+            .reg .f32 s0, s1, f0, f1;
+            cvt.u16.u32 b0, $2;
+            shr.b32 t, $2, 16;
+            cvt.u16.u32 b1, t;
+            mov.b16 h0, b0;
+            mov.b16 h1, b1;
+            cvt.f32.f16 s0, h0;
+            cvt.f32.f16 s1, h1;
+            cvt.rn.bf16x2.f32 $0, s1, s0;
+            shl.b32 r0, $0, 16;
+            and.b32 r1, $0, 0xFFFF0000;
+            mov.b32 f0, r0;
+            mov.b32 f1, r1;
+            sub.f32 s0, s0, f0;
+            sub.f32 s1, s1, f1;
+            cvt.rn.bf16x2.f32 $1, s1, s0;
+        }
+        """,
+        "=&r,=&r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+def _u4x4_cand_to_bf16x2x2_impl(word, zb01, zb89, sh01, sh89, sl01, sl89, *, hi_nibble, loc, ip):
+    shift = "shr.b32 sh, $2, 1;" if hi_nibble else "shl.b32 sh, $2, 3;"
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(v).ir_value(loc=loc, ip=ip) for v in (word, zb01, zb89, sh01, sh89, sl01, sl89)],
+        f"""
+        {{
+            .reg .b32 sh, m, d0, d1, t0, t1;
+            {shift}
+            lop3.b32 sh, sh, 0x78787878, 0x80808080, 0xEA;
+            mov.b32 m, 0x00000041;
+            prmt.b32 d0, sh, m, 0x4140;
+            prmt.b32 d1, sh, m, 0x4342;
+            add.rn.bf16x2 d0, d0, $3;
+            add.rn.bf16x2 d1, d1, $4;
+            mul.rn.bf16x2 t0, d0, $7;
+            mul.rn.bf16x2 t1, d1, $8;
+            fma.rn.bf16x2 $0, d0, $5, t0;
+            fma.rn.bf16x2 $1, d1, $6, t1;
+        }}
+        """,
+        "=r,=r,r,r,r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _u4x4_cand_lo_to_bf16x2x2(word: Uint32, zb01: Uint32, zb89: Uint32, sh01: Uint32,
+                               sh89: Uint32, sl01: Uint32, sl89: Uint32, *, loc=None, ip=None):
+    """Low nibbles of four records' bytes to two ``bf16x2((code - zp_i) * s_i)`` words.
+
+    ``zb`` is ``bf16x2(-16 - zp)`` and ``(sh, sl)`` the split scale: the exact
+    difference times the scale's BF16 half, plus its (few-bit) product with the
+    residual, is one fused rounding of the true product, the value the FP32
+    dequant rounds to (the residual product can round in its ninth bit, 2^-17
+    of the value).
+    """
+    return _u4x4_cand_to_bf16x2x2_impl(word, zb01, zb89, sh01, sh89, sl01, sl89,
+                                       hi_nibble=False, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _u4x4_cand_hi_to_bf16x2x2(word: Uint32, zb01: Uint32, zb89: Uint32, sh01: Uint32,
+                               sh89: Uint32, sl01: Uint32, sl89: Uint32, *, loc=None, ip=None):
+    """High-nibble counterpart of ``_u4x4_cand_lo_to_bf16x2x2``."""
+    return _u4x4_cand_to_bf16x2x2_impl(word, zb01, zb89, sh01, sh89, sl01, sl89,
+                                       hi_nibble=True, loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -494,17 +592,17 @@ class DenseMlaIntPrefillKernel:
                 part0 = [Float32(0.0) for _ in range(4)]
                 part1 = [Float32(0.0) for _ in range(4)]
                 if cutlass.const_expr(self.i4):
-                    zp = _zp_bias((
+                    zp = Uint32(0x43004300) | ((
                         ld_shared_u8_zext(rec_b + Int32(self.zps_offset + g // 2))
                         >> Uint32(4 * (g % 2))
-                    ) & Uint32(0xF))
+                    ) & Uint32(0xF)) * Uint32(0x00010001)
                 else:
                     zp = _zp_bias(ld_shared_u8_zext(rec_b + Int32(self.zps_offset + g)))
                 for step in cutlass.range_constexpr(2 if self.i4 else 4):
                     operands = []
                     if cutlass.const_expr(self.i4):
                         j = sub * 2 + step
-                        o0, o1, o2, o3 = _u4x8_sub_bias_to_bf16x2x4(k_slab[j], zp)
+                        o0, o1, o2, o3 = _u4x8_sub_zp128_to_bf16x2x4(k_slab[j], zp)
                         dims = (slab * 4 + j) * 32
                         operands.append((dims, o0, o1))
                         operands.append((dims + 16, o2, o3))
@@ -606,6 +704,14 @@ class DenseMlaIntPrefillKernel:
 
     @cute.jit
     def _value_scales(self, sc01: Uint32, sc89: Uint32, zps: Uint32):
+        if cutlass.const_expr(self.i4):
+            sh01, sl01 = _bf16x2_split_scales(sc01)
+            sh89, sl89 = _bf16x2_split_scales(sc89)
+            zb01 = Uint32(0xC180C180) | ((zps & Uint32(0xF)) << Uint32(3)) | (
+                (zps & Uint32(0xF00)) << Uint32(11))
+            zb89 = Uint32(0xC180C180) | ((zps & Uint32(0xF0000)) >> Uint32(13)) | (
+                (zps & Uint32(0xF000000)) >> Uint32(5))
+            return (zb01, zb89, sh01, sh89, sl01, sl89)
         return (
             cvt_f16_bits_to_f32(sc01),
             cvt_f16_bits_to_f32(sc01 >> Uint32(16)),
@@ -620,14 +726,12 @@ class DenseMlaIntPrefillKernel:
     @cute.jit
     def _value_operand(self, codes, n: cutlass.Constexpr, sz):
         """BF16 B operand ``(b0, b1)`` of accumulator tile ``n`` of the group."""
-        s0, s1, s8, s9, z0, z1, z8, z9 = sz
         if cutlass.const_expr(self.i4):
-            code = codes[n // 2]
+            zb01, zb89, sh01, sh89, sl01, sl89 = sz
             if cutlass.const_expr(n % 2 == 0):
-                nib = code & Uint32(0x0F0F0F0F)
-            else:
-                nib = (code >> Uint32(4)) & Uint32(0x0F0F0F0F)
-            return _u8x4_per_elem_bias_to_bf16x2x2(nib, s0, s1, s8, s9, z0, z1, z8, z9)
+                return _u4x4_cand_lo_to_bf16x2x2(codes[n // 2], zb01, zb89, sh01, sh89, sl01, sl89)
+            return _u4x4_cand_hi_to_bf16x2x2(codes[n // 2], zb01, zb89, sh01, sh89, sl01, sl89)
+        s0, s1, s8, s9, z0, z1, z8, z9 = sz
         return _u8x4_per_elem_bias_to_bf16x2x2(codes[n], s0, s1, s8, s9, z0, z1, z8, z9)
 
     @cute.jit
