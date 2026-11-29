@@ -26,6 +26,7 @@ def main():
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--rows", type=int, default=64)
     p.add_argument("--context", type=int, default=4096)
+    p.add_argument("--selector-only", action="store_true", help="export only the ERNIE selector")
     a = p.parse_args()
     if os.environ.get("CUDA_VISIBLE_DEVICES"):
         p.error("CUDA_VISIBLE_DEVICES must be empty")
@@ -51,6 +52,8 @@ def main():
         (m.compile_ernie55_hca_query_aot, {"heads":64}),
         (m.compile_ernie55_hca_query_aot, {"heads":32}),
     ]
+    if a.selector_only:
+        factories = [(m.compile_ernie55_index_select_aot, {"max_rows": a.rows, "max_context": a.context})]
     receipt = {"arch":a.arch,"rows":a.rows,"context":a.context,
         "source_sha256":hashlib.sha256(Path(m.__file__).read_bytes()).hexdigest(),
         "cutlass_version":importlib.metadata.version("nvidia-cutlass-dsl"),

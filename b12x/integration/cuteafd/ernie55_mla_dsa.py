@@ -28,6 +28,7 @@ PAGE = 256
 TOPK = 2048
 WINDOW = 128
 UNION = TOPK + WINDOW
+SELECT_CHUNK = 2048
 EPS = 1e-6
 
 
@@ -199,33 +200,65 @@ class _IndexPost:
 
 class _Select:
     def __init__(self):
-        from b12x.attention.dsa_indexer.tiled_topk import _build_row_topk_kernel, _resolve_smem_candidate_capacity
+        from b12x.attention.dsa_indexer.tiled_topk import (
+            DSATiledTopkKernel, _build_row_topk_kernel, _resolve_smem_candidate_capacity,
+        )
         self.candidates = _resolve_smem_candidate_capacity(topk=TOPK)
-        self.topk = _build_row_topk_kernel(TOPK, False, self.candidates)
+        self.first = _build_row_topk_kernel(TOPK, False, self.candidates, deterministic=True)
+        self.fold = DSATiledTopkKernel(
+            topk=TOPK, zero_row_start=True, is_first=False,
+            smem_candidate_capacity=self.candidates, deterministic=True,
+        )
 
     @cute.jit
     def __call__(self, query: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer,
                  positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
                  logits: cute.Pointer, prefix: cute.Pointer, values: cute.Pointer,
-                 indices: cute.Pointer, selected: cute.Pointer, lengths: cute.Pointer,
+                 indices: cute.Pointer, values_alt: cute.Pointer, indices_alt: cute.Pointer,
+                 selected: cute.Pointer, lengths: cute.Pointer,
                  rows: Int32, width: Int32, table_stride: Int32, stream: cuda.CUstream):
-        self.score(query, weights, cache, positions, sequence_ids, pages, logits, prefix,
-                   width, table_stride).launch(grid=(width, rows, 1), block=(256,1,1), stream=stream)
         p = cute.make_tensor(prefix, cute.make_layout((rows,)))
-        l = cute.make_tensor(logits, cute.make_layout((Int64(rows)*Int64(width),)))
+        l = cute.make_tensor(logits, cute.make_layout((Int64(rows)*SELECT_CHUNK,)))
         v = cute.make_tensor(values, cute.make_layout((Int64(rows)*TOPK,)))
         i = cute.make_tensor(indices, cute.make_layout((Int64(rows)*TOPK,)))
-        self.topk(l, p, p, v, i, v, i, p, Int32(0), rows, width,
-                  Int32(0), Int32(0), Int32(1), Int32(1), Int32(TOPK),
-                  Int32(0), width, Int32(0), Int32(1), Int32(1), Int32(0), stream)
-        self.union(positions, sequence_ids, pages, indices, selected, lengths, table_stride).launch(
-            grid=(rows,1,1), block=(256,1,1), stream=stream)
+        va = cute.make_tensor(values_alt, cute.make_layout((Int64(rows)*TOPK,)))
+        ia = cute.make_tensor(indices_alt, cute.make_layout((Int64(rows)*TOPK,)))
+        extent = cutlass.min(width, Int32(SELECT_CHUNK))
+        self.score(query, weights, cache, positions, sequence_ids, pages, logits, prefix,
+                   Int32(0), table_stride).launch(grid=(extent, rows, 1), block=(256,1,1), stream=stream)
+        self.first(l, p, p, v, i, va, ia, p, Int32(0), rows, Int32(SELECT_CHUNK),
+                   Int32(0), Int32(0), Int32(1), Int32(1), Int32(TOPK),
+                   Int32(0), extent, Int32(0), Int32(1), Int32(1), Int32(0), stream)
+        # Fold consecutive logical chunks. Input/output carry banks must not alias.
+        # The shared selector clips each row against its full prefix length, and
+        # emits carried winners before local winners, both in logical-ID order.
+        chunks = (width + SELECT_CHUNK - 1) // SELECT_CHUNK
+        for chunk in range(1, chunks):
+            offset = chunk * SELECT_CHUNK
+            extent = cutlass.min(width-offset, Int32(SELECT_CHUNK))
+            self.score(query, weights, cache, positions, sequence_ids, pages, logits, prefix,
+                       offset, table_stride).launch(grid=(extent, rows, 1), block=(256,1,1), stream=stream)
+            if chunk % 2 == 1:
+                self.fold(l, p, p, va, ia, v, i, p, Int32(0), rows, Int32(SELECT_CHUNK),
+                          Int32(0), Int32(0), Int32(1), Int32(1), Int32(TOPK),
+                          offset, extent, offset, Int32(1), Int32(1), Int32(0), stream)
+            else:
+                self.fold(l, p, p, v, i, va, ia, p, Int32(0), rows, Int32(SELECT_CHUNK),
+                          Int32(0), Int32(0), Int32(1), Int32(1), Int32(TOPK),
+                          offset, extent, offset, Int32(1), Int32(1), Int32(0), stream)
+        if chunks % 2 == 0:
+            self.union(positions, sequence_ids, pages, indices_alt, selected, lengths, table_stride).launch(
+                grid=(rows,1,1), block=(256,1,1), stream=stream)
+        else:
+            self.union(positions, sequence_ids, pages, indices, selected, lengths, table_stride).launch(
+                grid=(rows,1,1), block=(256,1,1), stream=stream)
 
     @cute.kernel
     def score(self, query: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer,
               positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
-              logits: cute.Pointer, prefix: cute.Pointer, width: Int32, table_stride: Int32):
-        token, r, _ = cute.arch.block_idx()
+              logits: cute.Pointer, prefix: cute.Pointer, offset: Int32, table_stride: Int32):
+        local, r, _ = cute.arch.block_idx()
+        token = offset + local
         row = Int64(r)
         tid = Int32(cute.arch.thread_idx()[0])
         lane, warp = tid % 32, tid // 32
@@ -234,7 +267,7 @@ class _Select:
         live = Int32(0)
         if n > TOPK:
             live = n
-        if token == 0 and tid == 0:
+        if local == 0 and tid == 0:
             prefix[row] = live
         if token < live:
             slot = _physical(pages, sequence_ids[row], table_stride, token)
@@ -259,7 +292,7 @@ class _Select:
                 total = Float32(0)
                 for j in cutlass.range_constexpr(8):
                     total += sums[j]
-                logits[row*Int64(width)+Int64(token)] = total
+                logits[row*SELECT_CHUNK+Int64(local)] = total
 
     @cute.kernel
     def union(self, positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
@@ -451,20 +484,24 @@ def compile_ernie55_index_post_aot():
 
 
 def compile_ernie55_index_select_aot(*, max_rows, max_context):
-    if not 1 <= max_rows <= 4096 or not 1 <= max_context <= 1048576 or max_rows*max_context >= 2**31:
+    if not 1 <= max_rows <= 4096 or not 1 <= max_context <= 1048576:
         raise ValueError("unsupported selector capacity")
     launch = _Select()
     return _compile(launch,"index_select",(
         _op("query",BF,"[rows,64,128]"),_op("weights",FP,"[rows,64]"),_op("cache",U,"[pool_tokens,132]"),
         _op("positions",I,"[rows]"),_op("sequence_ids",I,"[rows]"),_op("pages",I,"[sequences,table_stride]"),
-        _op("logits",FP,"[rows,width]","scratch"),_op("prefix",I,"[rows]","scratch"),
+        _op("logits",FP,f"[rows,{SELECT_CHUNK}]","scratch"),_op("prefix",I,"[rows]","scratch"),
         _op("values",FP,"[rows,2048]","scratch"),_op("indices",I,"[rows,2048]","scratch"),
+        _op("values_alt",FP,"[rows,2048]","scratch"),_op("indices_alt",I,"[rows,2048]","scratch"),
         _op("selected",I,"[rows,2176]","out"),_op("lengths",I,"[rows]","out")),
         geometry={"heads":64,"page_rows":PAGE,"topk":TOPK,"window":WINDOW,"union":UNION,
-                  "max_rows":max_rows,"max_context":max_context,"smem_candidates":launch.candidates},
-        key=(max_rows,max_context,launch.candidates),scalars=("rows","width","table_stride"),
-        scratch={"logits":lambda rows: max_rows*max_context*4,"prefix":lambda rows:max_rows*4,
-                 "values":lambda rows:max_rows*TOPK*4,"indices":lambda rows:max_rows*TOPK*4})
+                  "max_rows":max_rows,"max_context":max_context,"smem_candidates":launch.candidates,
+                  "score_chunk":SELECT_CHUNK,"deterministic":True,"carry_banks":2},
+        key=("chunk_fold_v1",max_rows,max_context,SELECT_CHUNK,launch.candidates),
+        scalars=("rows","width","table_stride"),
+        scratch={"logits":lambda rows:max_rows*SELECT_CHUNK*4,"prefix":lambda rows:max_rows*4,
+                 "values":lambda rows:max_rows*TOPK*4,"indices":lambda rows:max_rows*TOPK*4,
+                 "values_alt":lambda rows:max_rows*TOPK*4,"indices_alt":lambda rows:max_rows*TOPK*4})
 
 
 def compile_ernie55_mla_attention_aot(*, kind):

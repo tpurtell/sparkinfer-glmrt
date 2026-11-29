@@ -35,7 +35,7 @@ def _geometry():
 
 def test_reference_prefix_selection(ref):
     g = torch.Generator().manual_seed(89)
-    n = 2178
+    n = 2304
     x, qc = torch.randn(n, 8, generator=g), torch.randn(n, 8, generator=g)
     p = "self_attn.core_attention.indexer."
     weights = {p+"wq_b.weight": torch.randn(8192, 8, generator=g)*0.2,
@@ -62,7 +62,7 @@ def test_reference_prefix_selection(ref):
     ik = rotate_leading(ik,c,s)
     iw = x[-2:] @ weights[p+"weights_proj.weight"].T * (128*64)**-0.5
     for i in range(2):
-        pos = 2176+i
+        pos = n-2+i
         prefix = pos+1-128
         score = (torch.relu(iq[i] @ ik[:prefix].T)*iw[i,:,None]).sum(0)
         expected = score.topk(2048).indices.sort().values
@@ -145,3 +145,122 @@ def test_phase_tables_against_reference(ref):
             cos,sin = ref.yarn_phase(positions,64,160000.,65536,16.,32.,1.)
         torch.testing.assert_close(angle.cos(),cos[:,0,::2],atol=1e-6,rtol=0)
         torch.testing.assert_close(angle.sin(),sin[:,0,::2],atol=1e-6,rtol=0)
+
+
+def _row_scores(query, weights, keys):
+    # Fixed per-token CPU reductions, independent of the enclosing extent.
+    # A GEMM may round its last column differently for a partial tile, which
+    # would introduce spurious differences in the equal-key tie witness.
+    return torch.cat([
+        ((k[:, None, :] * query[None, :, :]).sum(-1).relu() * weights).sum(-1)
+        for k in keys.split(256)
+    ])
+
+
+def _chunked_cpu_union(query, weights, records, pages, position, width):
+    """Numerical witness for the row-local fold, not a runtime implementation."""
+    from b12x.integration.cuteafd import ernie55_mla_dsa as m
+
+    prefix = max(0, position + 1 - m.WINDOW)
+    if prefix <= m.TOPK:
+        logical = torch.arange(position + 1)
+    else:
+        carry_ids = torch.zeros(0, dtype=torch.long)
+        carry_values = torch.zeros(0, dtype=torch.float32)
+        for offset in range(0, width, m.SELECT_CHUNK):
+            end = min(offset + m.SELECT_CHUNK, width, prefix)
+            ids = torch.arange(offset, max(offset, end))
+            slots = pages[ids // m.PAGE] * m.PAGE + ids % m.PAGE
+            # Ordinary 132-byte interleaved record: FP8 payload, then F32 scale.
+            record = records[slots]
+            keys = record[:, :128].contiguous().view(torch.float8_e4m3fn).float()
+            scales = record[:, 128:].contiguous().view(torch.float32)
+            scores = _row_scores(query, weights, keys * scales)
+            ids = torch.cat((carry_ids, ids))
+            scores = torch.cat((carry_values, scores))
+            # Input IDs are ordered, so stable score ranking breaks ties by ID.
+            picks = scores.argsort(descending=True, stable=True)[:m.TOPK].sort().values
+            carry_ids, carry_values = ids[picks], scores[picks]
+        logical = torch.cat((carry_ids, torch.arange(prefix, position + 1)))
+    physical = pages[logical // m.PAGE] * m.PAGE + logical % m.PAGE
+    return torch.nn.functional.pad(physical, (0, m.UNION - physical.numel()), value=-1)
+
+
+@pytest.mark.parametrize("context", [2304, 4096, 8192])
+def test_bounded_chunk_fold_native_records(context):
+    from b12x.integration.cuteafd import ernie55_mla_dsa as m
+
+    g = torch.Generator().manual_seed(120 + context)
+    # Repeated, finite initialized keys exercise logical-ID ties across chunks.
+    # The ordinary random sequence exercises unequal scores and signed weights.
+    pages = torch.randperm(context // m.PAGE, generator=g)
+    tokens = torch.arange(context)
+    slots = pages[tokens // m.PAGE] * m.PAGE + tokens % m.PAGE
+    for tied in (False, True):
+        keys = torch.randn(1 if tied else context, 128, generator=g).bfloat16().float()
+        keys = keys.expand(context, -1)
+        scales = keys.abs().amax(-1, keepdim=True) / 448
+        payload = (keys / scales).to(torch.float8_e4m3fn)
+        records = torch.zeros(context, 132, dtype=torch.uint8)
+        records[slots, :128] = payload.contiguous().view(torch.uint8)
+        records[slots, 128:] = scales.contiguous().view(torch.uint8)
+        decoded = payload.float() * scales
+        assert torch.isfinite(decoded).all() and torch.count_nonzero(decoded)
+        positions = (127, 2175, 2176, context - 1)
+        queries = torch.randn(len(positions), 64, 128, generator=g).bfloat16().float()
+        weights = torch.randn(len(positions), 64, generator=g) * (128 * 64)**-0.5
+        for pos, query, weight in zip(positions, queries, weights):
+            prefix = max(0, pos + 1 - m.WINDOW)
+            if prefix <= m.TOPK:
+                logical = torch.arange(pos + 1)
+                own_width = 1
+            else:
+                scores = _row_scores(query, weight, decoded[:prefix])
+                assert torch.isfinite(scores).all() and torch.count_nonzero(scores)
+                if tied:
+                    # Equal keys have equal scores; select the lowest IDs.
+                    torch.testing.assert_close(scores, scores[0].expand_as(scores), rtol=0, atol=0)
+                # Independent full-prefix oracle: rank by score then logical ID.
+                ids = sorted(range(prefix), key=lambda j: (-float(scores[j]), j))[:m.TOPK]
+                if tied:
+                    assert ids == list(range(m.TOPK))
+                logical = torch.cat((torch.tensor(sorted(ids)), torch.arange(prefix, pos + 1)))
+                own_width = prefix
+            want = torch.nn.functional.pad(slots[logical], (0, m.UNION-logical.numel()), value=-1)
+            single = _chunked_cpu_union(query, weight, records, pages, pos, own_width)
+            # Shared-batch width may add partial or entirely empty chunks for this row.
+            batched = _chunked_cpu_union(query, weight, records, pages, pos, context)
+            assert torch.equal(single, want) and torch.equal(batched, want)
+            assert single[:logical.numel()].unique().numel() == logical.numel()
+            assert torch.equal(single[logical.numel()-min(m.WINDOW, pos+1):logical.numel()],
+                               slots[max(0, pos+1-m.WINDOW):pos+1])
+
+
+def test_selector_capacity_contract(monkeypatch):
+    from b12x.integration.cuteafd import ernie55_mla_dsa as m
+
+    # Inspect factory metadata without resolving or loading a CUDA callable.
+    def capture(launch, name, operands, **kwargs):
+        return name, operands, kwargs
+
+    monkeypatch.setattr(m, "_compile", capture)
+    for rows in (1, 64):
+        for context in (4096, 8192):
+            name, operands, spec = m.compile_ernie55_index_select_aot(
+                max_rows=rows, max_context=context)
+            assert name == "index_select"
+            assert [op.name for op in operands] == [
+                "query", "weights", "cache", "positions", "sequence_ids", "pages",
+                "logits", "prefix", "values", "indices", "values_alt", "indices_alt",
+                "selected", "lengths",
+            ]
+            assert spec["scalars"] == ("rows", "width", "table_stride")
+            assert spec["geometry"]["score_chunk"] == 2048
+            assert spec["geometry"]["deterministic"] is True
+            assert spec["geometry"]["carry_banks"] == 2
+            for live_rows in (1, rows):
+                sizes = {name: fn(live_rows) for name, fn in spec["scratch"].items()}
+                assert sizes == {"logits": 8192*rows, "prefix": 4*rows,
+                                 "values": 8192*rows, "indices": 8192*rows,
+                                 "values_alt": 8192*rows, "indices_alt": 8192*rows}
+                assert sum(sizes.values()) == 40964*rows
