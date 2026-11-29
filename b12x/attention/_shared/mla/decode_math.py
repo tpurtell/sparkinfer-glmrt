@@ -789,11 +789,17 @@ def load_glm_q_prefix(q: cute.Tensor, head: Int32, lane: Int32, n_ks: cutlass.Co
 
 
 @dsl_user_op
-def _int_scale_zp_unpack(packed: Uint32, *, loc=None, ip=None) -> Tuple[Float32, Float32]:
-    """Split ``bits(fp16-exact scale) | zp`` into ``(scale, 2^23 + zp)`` FP32 values.
+def _int_scale_zp_unpack(
+    packed: Uint32, *, i4: bool = False, loc=None, ip=None
+) -> Tuple[Float32, Float32]:
+    """Split ``bits(fp16-exact scale) | zp`` into ``(scale, -(M + zp) * scale)``.
 
     An FP16 scale widened to FP32 has 13 zero low mantissa bits, so the 8-bit
-    zero point rides in the low byte and one warp shuffle moves both.
+    zero point rides in the low byte and one warp shuffle moves both. The
+    second value is the addend of the fused widening below; ``M`` is its
+    magic, 32768 for 8-bit codes and 128 for 4-bit codes (the smallest power
+    of two whose mantissa takes the code on a byte boundary, which keeps the
+    addend's rounding far below one quantization step).
     """
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.f32(), T.f32()]),
@@ -801,13 +807,18 @@ def _int_scale_zp_unpack(packed: Uint32, *, loc=None, ip=None) -> Tuple[Float32,
         """
         {
             .reg .b32 z, sb;
+            .reg .f32 fs, fz;
             and.b32 z, $2, 0xFF;
-            or.b32 z, z, 0x4B000000;
+            shl.b32 z, z, ZSHIFT;
+            or.b32 z, z, ZMAGIC;
             and.b32 sb, $2, 0xFFFFFF00;
-            mov.b32 $0, sb;
-            mov.b32 $1, z;
+            mov.b32 fs, sb;
+            mov.b32 fz, z;
+            mov.f32 $0, fs;
+            mul.rn.f32 $1, fz, fs;
         }
-        """,
+        """.replace("ZSHIFT", "16" if i4 else "8").replace(
+            "ZMAGIC", "0xC3000000" if i4 else "0xC7000000"),
         "=f,=f,r",
         has_side_effects=False,
         is_align_stack=False,
@@ -825,14 +836,15 @@ def _int_scale_zp_unpack(packed: Uint32, *, loc=None, ip=None) -> Tuple[Float32,
 def _u8x4_cand_asym_to_bf16x2x2(
     word: Uint32,
     s0: Float32, s1: Float32, s2: Float32, s3: Float32,
-    fz0: Float32, fz1: Float32, fz2: Float32, fz3: Float32,
-    *, loc=None, ip=None,
+    c0: Float32, c1: Float32, c2: Float32, c3: Float32,
+    *, i4: bool = False, loc=None, ip=None,
 ) -> Tuple[Uint32, Uint32]:
-    """Four ``u8`` codes of four candidates -> two ``bf16x2((q_i - zp_i) * s_i)``.
+    """Four codes of four candidates -> two ``bf16x2((q_i - zp_i) * s_i)``.
 
-    ``fz_i`` is ``2^23 + zp_i`` (``_int_scale_zp_unpack``): the difference is
-    exact, the product rounds once in FP32 and once to BF16, exactly as
-    ``u8x2_asym_to_bf16x2`` does.
+    Fused widening (after Entrant A, Neon XHigh, Duel #1 R2): ``prmt`` places
+    the code in the mantissa of the magic ``M`` and one FMA against ``c_i =
+    -(M + zp_i) * s_i`` (``_int_scale_zp_unpack``) yields the dequantized
+    value. ``i4``: the bytes hold 4-bit codes and ``M`` is 128.
     """
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32()]),
@@ -842,36 +854,36 @@ def _u8x4_cand_asym_to_bf16x2x2(
             Float32(s1).ir_value(loc=loc, ip=ip),
             Float32(s2).ir_value(loc=loc, ip=ip),
             Float32(s3).ir_value(loc=loc, ip=ip),
-            Float32(fz0).ir_value(loc=loc, ip=ip),
-            Float32(fz1).ir_value(loc=loc, ip=ip),
-            Float32(fz2).ir_value(loc=loc, ip=ip),
-            Float32(fz3).ir_value(loc=loc, ip=ip),
+            Float32(c0).ir_value(loc=loc, ip=ip),
+            Float32(c1).ir_value(loc=loc, ip=ip),
+            Float32(c2).ir_value(loc=loc, ip=ip),
+            Float32(c3).ir_value(loc=loc, ip=ip),
         ],
         """
         {
             .reg .b32 m, u0, u1, u2, u3;
             .reg .f32 f0, f1, f2, f3;
-            mov.b32 m, 0x4B000000;
-            prmt.b32 u0, $2, m, 0x7440;
-            prmt.b32 u1, $2, m, 0x7441;
-            prmt.b32 u2, $2, m, 0x7442;
-            prmt.b32 u3, $2, m, 0x7443;
+            mov.b32 m, MAGIC;
+            prmt.b32 u0, $2, m, SEL0;
+            prmt.b32 u1, $2, m, SEL1;
+            prmt.b32 u2, $2, m, SEL2;
+            prmt.b32 u3, $2, m, SEL3;
             mov.b32 f0, u0;
             mov.b32 f1, u1;
             mov.b32 f2, u2;
             mov.b32 f3, u3;
-            sub.f32 f0, f0, $7;
-            sub.f32 f1, f1, $8;
-            sub.f32 f2, f2, $9;
-            sub.f32 f3, f3, $10;
-            mul.rn.f32 f0, f0, $3;
-            mul.rn.f32 f1, f1, $4;
-            mul.rn.f32 f2, f2, $5;
-            mul.rn.f32 f3, f3, $6;
+            fma.rn.f32 f0, f0, $3, $7;
+            fma.rn.f32 f1, f1, $4, $8;
+            fma.rn.f32 f2, f2, $5, $9;
+            fma.rn.f32 f3, f3, $6, $10;
             cvt.rn.bf16x2.f32 $0, f1, f0;
             cvt.rn.bf16x2.f32 $1, f3, f2;
         }
-        """,
+        """.replace("MAGIC", "0x43000000" if i4 else "0x47000000")
+        .replace("SEL0", "0x7044" if i4 else "0x7404")
+        .replace("SEL1", "0x7144" if i4 else "0x7414")
+        .replace("SEL2", "0x7244" if i4 else "0x7424")
+        .replace("SEL3", "0x7344" if i4 else "0x7434"),
         "=r,=r,r,f,f,f,f,f,f,f,f",
         has_side_effects=False,
         is_align_stack=False,
@@ -964,10 +976,10 @@ def apply_int_pv(acc, meta, pbuf: Int32, ring_base: Int32, warp: Int32, lane: In
         if cutlass.const_expr(acc1 is not None):
             c0, c1, c2, c3 = ldmatrix_m8n8x4_b16(pbase + (pbuf1 - pbuf) + Int32(ks * 32))
         src = tid * Int32(2) + Int32((ks % 2) * 16)
-        s0, fz0 = _int_scale_zp_unpack(cute.arch.shuffle_sync(meta[ks // 2], src))
-        s1, fz1 = _int_scale_zp_unpack(cute.arch.shuffle_sync(meta[ks // 2], src + Int32(1)))
-        s8, fz8 = _int_scale_zp_unpack(cute.arch.shuffle_sync(meta[ks // 2], src + Int32(8)))
-        s9, fz9 = _int_scale_zp_unpack(cute.arch.shuffle_sync(meta[ks // 2], src + Int32(9)))
+        s0, fz0 = _int_scale_zp_unpack(cute.arch.shuffle_sync(meta[ks // 2], src), i4=i4)
+        s1, fz1 = _int_scale_zp_unpack(cute.arch.shuffle_sync(meta[ks // 2], src + Int32(1)), i4=i4)
+        s8, fz8 = _int_scale_zp_unpack(cute.arch.shuffle_sync(meta[ks // 2], src + Int32(8)), i4=i4)
+        s9, fz9 = _int_scale_zp_unpack(cute.arch.shuffle_sync(meta[ks // 2], src + Int32(9)), i4=i4)
         for nt in cutlass.range_constexpr(8):
             if cutlass.const_expr(i4):
                 # Byte 8 * (nt // 2) + g holds dims 16 * (nt // 2) + 2g (+1):
@@ -986,7 +998,7 @@ def apply_int_pv(acc, meta, pbuf: Int32, ring_base: Int32, warp: Int32, lane: In
                         vbase + Int32(ks * 16 * record_stride + (nt // 2) * 16))
                 else:
                     code = next_code
-            b0, b1 = _u8x4_cand_asym_to_bf16x2x2(code, s0, s1, s8, s9, fz0, fz1, fz8, fz9)
+            b0, b1 = _u8x4_cand_asym_to_bf16x2x2(code, s0, s1, s8, s9, fz0, fz1, fz8, fz9, i4=i4)
             acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3] = mma_m16n8k16_f32_bf16(
                 acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3], a0, a1, a2, a3, b0, b1)
             if cutlass.const_expr(acc1 is not None):

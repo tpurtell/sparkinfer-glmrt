@@ -18,6 +18,8 @@ import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
 import torch
 from cutlass import Float32, Int32, Int64, Uint32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.cute.runtime import from_dlpack
 
 from b12x.attention._shared.cute.ops import LOG2_E
@@ -30,6 +32,7 @@ from b12x._lib.compiler import (
 from b12x._lib.compiler import launch as b12x_launch, run_compiled
 from b12x._lib.compile_plan import compile_only_launches_enabled
 from b12x._lib.intrinsics import (
+    ld_shared_u32,
     atomic_max_shared_f32_offset,
     byte_perm,
     create_l2_evict_first_policy,
@@ -83,7 +86,11 @@ from .decode_math import (
     st_shared_f32,
     s7_epilogue,
 )
-from b12x.attention._shared.kv_int_quant import u8x2_rope_to_bf16x2
+from b12x.attention._shared.kv_int_quant import (
+    ld_shared_u16_zext,
+    ld_shared_v2_f32,
+    u8x2_rope_to_bf16x2,
+)
 from .io_mg import (
     _GLM_NOPE_SCALE_BYTES,
     io_issue_gather_dsv4_nope,
@@ -130,6 +137,26 @@ _NVFP4_FP8_ROPE_IO_STRIDE = 368
 _NVFP4_FP8_ROPE_SCALE_OFFSET = 288
 _NVFP4_SCALE_OFFSET = 256
 _NVFP4_SCALE_GROUP = 16
+
+
+@dsl_user_op
+def _rederive_i32(value: Int32, *, loc=None, ip=None) -> Int32:
+    """``value`` as a new SSA definition the optimizer does not merge with its
+    source, so a quantity can be re-derived inside one register region instead
+    of living across ``setmaxnreg``."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(value).ir_value(loc=loc, ip=ip)],
+            "mov.b32 $0, $1;",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @cute.jit
@@ -657,6 +684,64 @@ def s2_qk_rope_regs_mg_glm(
                 q_rope_regs1[base + 3],
                 b0,
                 b1,
+            )
+    return qk0, qk1
+
+
+@cute.jit
+def s2_qk_rope_regs_smem(
+    qk0,
+    qk1,
+    q_rope_regs0,
+    q_rope_regs1,
+    kv_base_addr: Int32,
+    warp_first_cand: Int32,
+    lane: Int32,
+    *,
+    d_rope: cutlass.Constexpr,
+    kv_smem_stride: cutlass.Constexpr,
+    rope_offset_bytes: cutlass.Constexpr,
+    n_hg: cutlass.Constexpr = 2,
+    valid_hpb: cutlass.Constexpr = 16,
+    i8_rope: cutlass.Constexpr = False,
+    rope_meta_offset: cutlass.Constexpr = 0,
+):
+    """MG QK-RoPE over whole staged K1 records: the KV-RoPE B operand comes from
+    the record already in shared memory instead of a second global read
+    (Entrant A, Neon XHigh, Duel #1 R2). Same operands and MMA order as
+    ``s2_qk_rope_regs_mg_glm``."""
+    gid = lane >> Int32(2)
+    tid = lane & Int32(3)
+    row = kv_base_addr + (warp_first_cand + gid) * Int32(kv_smem_stride) + Int32(rope_offset_bytes)
+    hi0 = cutlass.const_expr(valid_hpb > 8)
+    if cutlass.const_expr(i8_rope):
+        rope_scale, rope_offset = ld_shared_v2_f32(
+            row + Int32(rope_meta_offset - rope_offset_bytes))
+    for ks in cutlass.range_constexpr(d_rope // 16):
+        if cutlass.const_expr(i8_rope):
+            b0 = u8x2_rope_to_bf16x2(
+                ld_shared_u16_zext(row + Int32(ks * 16) + tid * Int32(2)), rope_scale, rope_offset)
+            b1 = u8x2_rope_to_bf16x2(
+                ld_shared_u16_zext(row + Int32(ks * 16 + 8) + tid * Int32(2)), rope_scale, rope_offset)
+        else:
+            b0 = ld_shared_u32(row + Int32(ks * 32) + tid * Int32(4))
+            b1 = ld_shared_u32(row + Int32(ks * 32 + 16) + tid * Int32(4))
+        base = Int32(ks) * Int32(4)
+        d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
+            qk0[0], qk0[1], qk0[2], qk0[3],
+            q_rope_regs0[base + 0], q_rope_regs0[base + 1],
+            q_rope_regs0[base + 2], q_rope_regs0[base + 3], b0, b1,
+        )
+        qk0[0] = d0
+        qk0[1] = d1
+        if cutlass.const_expr(hi0):
+            qk0[2] = d2
+            qk0[3] = d3
+        if cutlass.const_expr(n_hg == 2):
+            qk1[0], qk1[1], qk1[2], qk1[3] = mma_m16n8k16_f32_bf16(
+                qk1[0], qk1[1], qk1[2], qk1[3],
+                q_rope_regs1[base + 0], q_rope_regs1[base + 1],
+                q_rope_regs1[base + 2], q_rope_regs1[base + 3], b0, b1,
             )
     return qk0, qk1
 
@@ -2902,6 +2987,25 @@ class UnifiedPrefillMGKernel:
                 cute.arch.setmaxregister_increase(_H32_MATH_REGS)
             else:
                 cute.arch.setmaxregister_increase(_MATH_REGS)
+            if cutlass.const_expr(int_ring and not has_extra):
+                # Re-derive the row length here: values computed before the
+                # producer/math split otherwise stay live across the register
+                # reallocation and get parked on the stack.
+                section_len = Int32(
+                    ld_global_nc_u32(get_ptr_as_int64(topk_length, token_idx.to(Int64)))
+                )
+                if section_len < Int32(0):
+                    section_len = Int32(0)
+                if section_len > Int32(self.topk):
+                    section_len = Int32(self.topk)
+                is_empty_row = section_len == Int32(0)
+                actual_tiles = (section_len + Int32(_CAND_WINDOW - 1)) // Int32(_CAND_WINDOW)
+                extra_section_len = section_len
+                loop_tiles = actual_tiles
+                # Likewise the record-buffer address: derive it from the Q
+                # buffer the math warps hold anyway.
+                kv_fp8_addr = _rederive_i32(q_nope_bf16_addr) + Int32(
+                    L.kv_fp8_off - L.q_nope_bf16_off)
             n_acc_tiles = int(t.n_v_chunks) * int(t.nt_per_warp_xv)
             if cutlass.const_expr(bf16_qk):
                 # S0 (BF16): stage Q-NoPE and Q-RoPE in shared memory.  The
@@ -3241,7 +3345,17 @@ class UnifiedPrefillMGKernel:
                         latent_zps_offset=t.latent_zps_offset,
                         n_hg=n_hg,
                     )
-                    if cutlass.const_expr(has_rope):
+                    if cutlass.const_expr(
+                        has_rope and int_ring and L.kv_smem_stride == t.kv_gmem_stride
+                    ):
+                        qk0, qk1 = s2_qk_rope_regs_smem(
+                            qk0, qk1, q_rope_regs0, q_rope_regs1, kv_fp8_b, warp_first_cand, lane,
+                            d_rope=t.d_rope, kv_smem_stride=L.kv_smem_stride,
+                            rope_offset_bytes=t.rope_gmem_offset, n_hg=n_hg,
+                            valid_hpb=self.valid_hpb, i8_rope=t.i8_rope,
+                            rope_meta_offset=t.rope_scale_offset,
+                        )
+                    elif cutlass.const_expr(has_rope):
                         qk0, qk1 = s2_qk_rope_regs_mg_glm(
                             qk0,
                             qk1,
