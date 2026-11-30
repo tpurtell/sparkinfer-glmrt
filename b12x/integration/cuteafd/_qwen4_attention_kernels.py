@@ -25,6 +25,9 @@ from b12x._lib.intrinsics import (
     pack_f32x2_to_bfloat2,
     st_global_v4_u32,
 )
+from b12x.attention._shared.gqa_int_cache import (
+    GQA_INT_FORMATS, integer_record_layout, store_int_head_strided32, zero_record_pad,
+)
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
 from ._glm_kernels import _fp8_scale, _rsqrt, _warp_max, _warp_sum
@@ -99,6 +102,8 @@ class Qwen4AttnPost:
         self.g = g
         self.kv_format = kv_format
         self.record_bytes = g.kv_record_bytes(kv_format)
+        self.int_layout = (integer_record_layout(g.kv_heads, g.head_dim, g.head_dim, kv_format)
+                           if kv_format in GQA_INT_FORMATS else None)
         self.heads, self.kv_heads, self.d = g.heads, g.kv_heads, g.head_dim
         self.ih, self.id = (g.index_heads, g.index_head_dim) if indexed else (0, 128)
         self.width = g.attn_in_width
@@ -153,8 +158,24 @@ class Qwen4AttnPost:
                 values[j * 4 + 2] * inverse, values[j * 4 + 3] * inverse)
 
     @cute.jit
+    def _store_int_head(self, record: Int64, head: Int32, lane: Int32, values: cute.Tensor,
+                        is_k: cutlass.Constexpr):
+        # Transpose norm/RoPE lane layout (8*l+j) into K1 layout (l+32*j).
+        vals = cute.make_rmem_tensor(cute.make_layout((8,)), Float32)
+        for j in cutlass.range_constexpr(8):
+            source = lane // Int32(8) + Int32(4*j)
+            value = Float32(0)
+            for i in cutlass.range_constexpr(8):
+                candidate = cute.arch.shuffle_sync(values[i], source)
+                if lane % Int32(8) == Int32(i):
+                    value = candidate
+            vals[j] = _bf16(value)
+        store_int_head_strided32(vals, record, head, lane, self.int_layout, is_k)
+
+    @cute.jit
     def _head256(self, src: Int64, weight: cute.Pointer, position: cute.Tensor, lane: Int32, out: Int64,
-                 scale_out: Int64 = Int64(0), fp8: cutlass.Constexpr = False):
+                 scale_out: Int64 = Int64(0), fp8: cutlass.Constexpr = False,
+                 integer: cutlass.Constexpr = False, head: Int32 = Int32(0)):
         """Norm (1 + w) + RoPE of one 256-wide head at ``src``; lane owns dims 8l..8l+7."""
         x = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), Float32)
         self._load8(src + Int64(lane) * Int64(16), x)
@@ -170,7 +191,9 @@ class Qwen4AttnPost:
             dim = Int32(8) * lane + Int32(j)
             if lane < Int32(8):
                 x[j] = self.rope.apply(x[j], partner, dim, position)
-        if cutlass.const_expr(fp8):
+        if cutlass.const_expr(integer):
+            self._store_int_head(out, head, lane, x, True)
+        elif cutlass.const_expr(fp8):
             self._store_fp8_head(out, scale_out, lane, x)
         else:
             self._store8(out + Int64(lane) * Int64(16), x)
@@ -224,7 +247,13 @@ class Qwen4AttnPost:
                 record = Int64(kv_cache.toint()) + slot * Int64(self.record_bytes)
                 v = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), Float32)
                 self._load8(base + Int64(self.v_off * 2) + kh * Int64(self.d * 2) + Int64(lane) * Int64(16), v)
-                if cutlass.const_expr(self.kv_format == "fp8"):
+                if cutlass.const_expr(self.int_layout is not None):
+                    self._head256(base + Int64(self.k_off * 2) + kh * Int64(self.d * 2), k_norm,
+                                  position, lane, record, integer=True, head=Int32(kh))
+                    self._store_int_head(record, Int32(kh), lane, v, False)
+                    if kh == Int64(0):
+                        zero_record_pad(record, lane, self.int_layout)
+                elif cutlass.const_expr(self.kv_format == "fp8"):
                     scales = record + Int64(2 * self.kv_heads * self.d)
                     self._head256(base + Int64(self.k_off * 2) + kh * Int64(self.d * 2), k_norm,
                                   position, lane, record + kh * Int64(self.d), scales + kh * Int64(4), True)

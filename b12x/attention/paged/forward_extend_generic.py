@@ -28,6 +28,30 @@ from b12x.attention._shared.cute import (
     pipeline as cute_pipeline,
 )
 from b12x.attention._shared.cute import ops as attention_ops
+from b12x.attention._shared.gqa_int_cache import (
+    cp_async_load_128b_zfill,
+    decode_packed_int_group_scale,
+    decode_packed_int_group_zp,
+    load_staged_int_group_neg_128_zp_bf16x2,
+    load_staged_int_group_neg_zp_bf16x2,
+    load_staged_int_group_scale,
+    load_staged_int_group_scale_zp,
+    stage_int_head_meta_async,
+)
+from b12x.attention._shared.kv_int_quant import (
+    cvt_f16_bits_to_f32,
+    ld_global_nc_u16,
+    scale_bf16x2_by_f32x2,
+    u4x4x2_per_elem_sub_zp_bf16x2x4,
+    u4x8_asym_fmz_to_bf16x2x4,
+    u4x8_sub_zp_bf16x2x4,
+    u8_zp_to_neg_bf16x2,
+    u8x4_per_elem_sub_zp_bf16x2x2,
+    u8x4_zp_to_neg_bf16x2x2,
+    u8x8_asym_fmz_to_bf16x2x4,
+    u8x8_sub_zp_bf16x2x4,
+    zp_to_magic_f32,
+)
 from b12x._lib.intrinsics import (
     get_ptr_as_int64,
     shared_ptr_to_u32,
@@ -46,6 +70,12 @@ from b12x._lib.intrinsics import (
     fp8x4_e4m3_to_half2x2,
     f16_mma_m16n8k16_f32,
     f16_rowsum_m16k16_f32,
+    ld_global_nc_u8,
+    ld_global_nc_u32,
+    ld_global_nc_v2_u32,
+    ld_global_nc_v4_u32,
+    ld_shared_u32,
+    ld_shared_v2_u32,
     ld_shared_v4_u32,
     ldmatrix_m8n8x4_b16,
     ldmatrix_m8n8x4_left_half_b16,
@@ -60,6 +90,7 @@ from b12x._lib.intrinsics import (
     frag_layout_swizzle_16b_to_8b,
     frag_layout_swizzle_16b_to_8b_trans,
     st_global_v4_u32,
+    st_shared_u32,
     st_shared_v4_u32,
 )
 
@@ -2880,6 +2911,403 @@ def _literal_pv_mma_into_ofrag_mxfp8_raw(
         v_offset = _advance_offset_by_row_128b(v_offset, 32, upcast_stride_v)
 
 
+@cute.jit
+def _load_q_permuted_int_decode(
+    mQBytes: cute.Tensor,
+    q_start: Int32,
+    packed_tile_start: Int32,
+    packed_tile_rows: Int32,
+    kv_head_idx: Int32,
+    group_size: Int32,
+    num_q_heads: Int32,
+    q_token_stride_bytes: Int32,
+    q_head_stride_bytes: Int32,
+    q_smem_base_addr: Int32,
+    tidx: Int32,
+):
+    """Stage D128 BF16 query [16, 128] into Swizzle<3,3,3> SMEM permuted per-64 group for K1 raw MMA."""
+    for vec_iter in cutlass.range_constexpr(2):
+        lin = tidx + Int32(vec_iter * 128)
+        m = lin >> Int32(4)
+        v_idx = lin & Int32(15)
+        d = v_idx * Int32(8)
+        a, b, c, e = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+        if m < packed_tile_rows:
+            packed_q = packed_tile_start + m
+            q_tok = packed_q // group_size
+            q_lane = packed_q - q_tok * group_size
+            q_head = kv_head_idx * group_size + q_lane
+            if q_head < num_q_heads:
+                src_byte = (
+                    (q_start + q_tok).to(Int64) * Int64(q_token_stride_bytes)
+                    + q_head.to(Int64) * Int64(q_head_stride_bytes)
+                    + d.to(Int64) * Int64(2)
+                )
+                a, b, c, e = ld_global_nc_v4_u32(get_ptr_as_int64(mQBytes, src_byte))
+        grp = v_idx >> Int32(3)
+        in_grp = v_idx & Int32(7)
+        tid = in_grp >> Int32(1)
+        u = in_grp & Int32(1)
+        c8 = grp * Int32(8) + u * Int32(4)
+        row_swiz = m & Int32(7)
+        dst_base = q_smem_base_addr + m * Int32(256) + tid * Int32(4)
+        st_shared_u32(dst_base + ((c8 + Int32(0)) ^ row_swiz) * Int32(16), a)
+        st_shared_u32(dst_base + ((c8 + Int32(1)) ^ row_swiz) * Int32(16), b)
+        st_shared_u32(dst_base + ((c8 + Int32(2)) ^ row_swiz) * Int32(16), c)
+        st_shared_u32(dst_base + ((c8 + Int32(3)) ^ row_swiz) * Int32(16), e)
+
+
+@cute.jit
+def _literal_qk_mma_into_sfrag_int_raw(
+    s_frag: cute.Tensor,
+    q_smem_base_addr: Int32,
+    k_raw_addr: Int32,
+    k_meta_addr: Int32,
+    kv_head_idx: Int32,
+    lane: Int32,
+    warp_kv_idx: Int32,
+    k_layout: cutlass.Constexpr,
+    q_regs_int: cute.Tensor | None = None,
+    meta_bytes: cutlass.Constexpr = 16,
+):
+    """D128 decode Q @ K^T from preloaded Q regs (or 1-step SMEM ``ldmatrix``) + raw K1 SMEM."""
+    k_fmt = k_layout.k_fmt
+    warp_kv_base = warp_kv_idx * Int32(16)
+    gid = lane >> Int32(2)
+    tid = lane & Int32(3)
+    pair = tid * Int32(2)
+    row0 = warp_kv_base + gid
+    row1 = row0 + Int32(8)
+    k_raw_row_bytes: cutlass.Constexpr = 64 if k_fmt == "i4" else 128
+
+    if const_expr(q_regs_int is None):
+        q_row_int = lane & Int32(15)
+        q_col_half_int = lane >> Int32(4)
+        qa0, qa1, qa2, qa3 = ldmatrix_m8n8x4_b16(
+            _smem_addr_from_b128_offset(
+                q_smem_base_addr, _permuted_offset_128b(q_row_int, q_col_half_int, 16)
+            )
+        )
+
+    for grp in cutlass.range_constexpr(2):
+        t0, t1, t2, t3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+        t4, t5, t6, t7 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+        if const_expr(k_fmt == "i4"):
+            if const_expr(meta_bytes == 8):
+                zw0 = ld_shared_u32(k_meta_addr + row0 * Int32(8) + Int32(4))
+                zw1 = ld_shared_u32(k_meta_addr + row1 * Int32(8) + Int32(4))
+                zp0 = decode_packed_int_group_zp(zw0, kv_head_idx, grp, k_layout, True)
+                zp1 = decode_packed_int_group_zp(zw1, kv_head_idx, grp, k_layout, True)
+                nz0 = Uint32(0xC300C300) | zp0 | (zp0 << Uint32(16))
+                nz1 = Uint32(0xC300C300) | zp1 | (zp1 << Uint32(16))
+            else:
+                nz0 = load_staged_int_group_neg_128_zp_bf16x2(
+                    k_meta_addr + row0 * Int32(meta_bytes), kv_head_idx, grp, k_layout, True, meta_bytes=meta_bytes
+                )
+                nz1 = load_staged_int_group_neg_128_zp_bf16x2(
+                    k_meta_addr + row1 * Int32(meta_bytes), kv_head_idx, grp, k_layout, True, meta_bytes=meta_bytes
+                )
+            chunk = Int32(grp * 2) + (tid >> Int32(1))
+            in_chunk = (tid & Int32(1)) * Int32(8)
+            u0_r0, u1_r0 = ld_shared_v2_u32(
+                k_raw_addr + row0 * Int32(k_raw_row_bytes) + (chunk ^ (row0 & Int32(3))) * Int32(16) + in_chunk
+            )
+            u0_r1, u1_r1 = ld_shared_v2_u32(
+                k_raw_addr + row1 * Int32(k_raw_row_bytes) + (chunk ^ (row1 & Int32(3))) * Int32(16) + in_chunk
+            )
+            for half_u in cutlass.range_constexpr(2):
+                b0, b1, b2, b3 = u4x8_sub_zp_bf16x2x4(
+                    u0_r0 if const_expr(half_u == 0) else u1_r0, nz0
+                )
+                c0, c1, c2, c3 = u4x8_sub_zp_bf16x2x4(
+                    u0_r1 if const_expr(half_u == 0) else u1_r1, nz1
+                )
+                for ks_pair in cutlass.range_constexpr(2):
+                    ks = grp * 4 + half_u * 2 + ks_pair
+                    if const_expr(q_regs_int is not None):
+                        t0, t1, t2, t3, t4, t5, t6, t7 = bf16_mma_m16n16k16_f32(
+                            t0, t1, t2, t3, t4, t5, t6, t7,
+                            q_regs_int[ks, 0], q_regs_int[ks, 1], q_regs_int[ks, 2], q_regs_int[ks, 3],
+                            b0 if const_expr(ks_pair == 0) else b2,
+                            b1 if const_expr(ks_pair == 0) else b3,
+                            c0 if const_expr(ks_pair == 0) else c2,
+                            c1 if const_expr(ks_pair == 0) else c3,
+                        )
+                    else:
+                        na0, na1, na2, na3 = qa0, qa1, qa2, qa3
+                        if const_expr(ks < 7):
+                            na0, na1, na2, na3 = ldmatrix_m8n8x4_b16(
+                                _smem_addr_from_b128_offset(
+                                    q_smem_base_addr,
+                                    _permuted_offset_128b(q_row_int, Int32((ks + 1) * 2) + q_col_half_int, 16),
+                                )
+                            )
+                        t0, t1, t2, t3, t4, t5, t6, t7 = bf16_mma_m16n16k16_f32(
+                            t0, t1, t2, t3, t4, t5, t6, t7,
+                            qa0, qa1, qa2, qa3,
+                            b0 if const_expr(ks_pair == 0) else b2,
+                            b1 if const_expr(ks_pair == 0) else b3,
+                            c0 if const_expr(ks_pair == 0) else c2,
+                            c1 if const_expr(ks_pair == 0) else c3,
+                        )
+                        qa0, qa1, qa2, qa3 = na0, na1, na2, na3
+        else:
+            if const_expr(meta_bytes == 8):
+                zw0 = ld_shared_u32(k_meta_addr + row0 * Int32(8) + Int32(4))
+                zw1 = ld_shared_u32(k_meta_addr + row1 * Int32(8) + Int32(4))
+                nz0 = u8_zp_to_neg_bf16x2(decode_packed_int_group_zp(zw0, kv_head_idx, grp, k_layout, True))
+                nz1 = u8_zp_to_neg_bf16x2(decode_packed_int_group_zp(zw1, kv_head_idx, grp, k_layout, True))
+            else:
+                nz0 = load_staged_int_group_neg_zp_bf16x2(
+                    k_meta_addr + row0 * Int32(meta_bytes), kv_head_idx, grp, k_layout, True, meta_bytes=meta_bytes
+                )
+                nz1 = load_staged_int_group_neg_zp_bf16x2(
+                    k_meta_addr + row1 * Int32(meta_bytes), kv_head_idx, grp, k_layout, True, meta_bytes=meta_bytes
+                )
+            chunk = Int32(grp * 4) + tid
+            row_perm = ((row0 & Int32(1)) << Int32(2)) | ((row0 >> Int32(1)) & Int32(3))
+            k0_r0, k1_r0, k2_r0, k3_r0 = ld_shared_v4_u32(
+                k_raw_addr + row0 * Int32(k_raw_row_bytes) + (chunk ^ row_perm) * Int32(16)
+            )
+            k0_r1, k1_r1, k2_r1, k3_r1 = ld_shared_v4_u32(
+                k_raw_addr + row1 * Int32(k_raw_row_bytes) + (chunk ^ row_perm) * Int32(16)
+            )
+            k_pairs_r0 = ((k0_r0, k1_r0), (k2_r0, k3_r0))
+            k_pairs_r1 = ((k0_r1, k1_r1), (k2_r1, k3_r1))
+            for half_u in cutlass.range_constexpr(2):
+                b0, b1, b2, b3 = u8x8_sub_zp_bf16x2x4(
+                    k_pairs_r0[half_u][0], k_pairs_r0[half_u][1], nz0
+                )
+                c0, c1, c2, c3 = u8x8_sub_zp_bf16x2x4(
+                    k_pairs_r1[half_u][0], k_pairs_r1[half_u][1], nz1
+                )
+                for ks_pair in cutlass.range_constexpr(2):
+                    ks = grp * 4 + half_u * 2 + ks_pair
+                    if const_expr(q_regs_int is not None):
+                        t0, t1, t2, t3, t4, t5, t6, t7 = bf16_mma_m16n16k16_f32(
+                            t0, t1, t2, t3, t4, t5, t6, t7,
+                            q_regs_int[ks, 0], q_regs_int[ks, 1], q_regs_int[ks, 2], q_regs_int[ks, 3],
+                            b0 if const_expr(ks_pair == 0) else b2,
+                            b1 if const_expr(ks_pair == 0) else b3,
+                            c0 if const_expr(ks_pair == 0) else c2,
+                            c1 if const_expr(ks_pair == 0) else c3,
+                        )
+                    else:
+                        na0, na1, na2, na3 = qa0, qa1, qa2, qa3
+                        if const_expr(ks < 7):
+                            na0, na1, na2, na3 = ldmatrix_m8n8x4_b16(
+                                _smem_addr_from_b128_offset(
+                                    q_smem_base_addr,
+                                    _permuted_offset_128b(q_row_int, Int32((ks + 1) * 2) + q_col_half_int, 16),
+                                )
+                            )
+                        t0, t1, t2, t3, t4, t5, t6, t7 = bf16_mma_m16n16k16_f32(
+                            t0, t1, t2, t3, t4, t5, t6, t7,
+                            qa0, qa1, qa2, qa3,
+                            b0 if const_expr(ks_pair == 0) else b2,
+                            b1 if const_expr(ks_pair == 0) else b3,
+                            c0 if const_expr(ks_pair == 0) else c2,
+                            c1 if const_expr(ks_pair == 0) else c3,
+                        )
+                        qa0, qa1, qa2, qa3 = na0, na1, na2, na3
+        if const_expr(meta_bytes == 8):
+            ks_w0, _, ks_w1, _ = ld_shared_v4_u32(k_meta_addr + (warp_kv_base + pair) * Int32(8))
+            ks_w2, _, ks_w3, _ = ld_shared_v4_u32(k_meta_addr + (warp_kv_base + pair + Int32(8)) * Int32(8))
+            ks0 = decode_packed_int_group_scale(ks_w0, kv_head_idx, grp, k_layout, True)
+            ks1 = decode_packed_int_group_scale(ks_w1, kv_head_idx, grp, k_layout, True)
+            ks2 = decode_packed_int_group_scale(ks_w2, kv_head_idx, grp, k_layout, True)
+            ks3 = decode_packed_int_group_scale(ks_w3, kv_head_idx, grp, k_layout, True)
+        else:
+            ks0 = load_staged_int_group_scale(
+                k_meta_addr + (warp_kv_base + pair + Int32(0)) * Int32(meta_bytes),
+                kv_head_idx, grp, k_layout, True, meta_bytes=meta_bytes,
+            )
+            ks1 = load_staged_int_group_scale(
+                k_meta_addr + (warp_kv_base + pair + Int32(1)) * Int32(meta_bytes),
+                kv_head_idx, grp, k_layout, True, meta_bytes=meta_bytes,
+            )
+            ks2 = load_staged_int_group_scale(
+                k_meta_addr + (warp_kv_base + pair + Int32(8)) * Int32(meta_bytes),
+                kv_head_idx, grp, k_layout, True, meta_bytes=meta_bytes,
+            )
+            ks3 = load_staged_int_group_scale(
+                k_meta_addr + (warp_kv_base + pair + Int32(9)) * Int32(meta_bytes),
+                kv_head_idx, grp, k_layout, True, meta_bytes=meta_bytes,
+            )
+        if const_expr(grp == 0):
+            s_frag[0, 0, 0] = t0 * ks0
+            s_frag[0, 0, 1] = t1 * ks1
+            s_frag[0, 0, 2] = t2 * ks0
+            s_frag[0, 0, 3] = t3 * ks1
+            s_frag[0, 0, 4] = t4 * ks2
+            s_frag[0, 0, 5] = t5 * ks3
+            s_frag[0, 0, 6] = t6 * ks2
+            s_frag[0, 0, 7] = t7 * ks3
+        else:
+            s_frag[0, 0, 0] = s_frag[0, 0, 0] + t0 * ks0
+            s_frag[0, 0, 1] = s_frag[0, 0, 1] + t1 * ks1
+            s_frag[0, 0, 2] = s_frag[0, 0, 2] + t2 * ks0
+            s_frag[0, 0, 3] = s_frag[0, 0, 3] + t3 * ks1
+            s_frag[0, 0, 4] = s_frag[0, 0, 4] + t4 * ks2
+            s_frag[0, 0, 5] = s_frag[0, 0, 5] + t5 * ks3
+            s_frag[0, 0, 6] = s_frag[0, 0, 6] + t6 * ks2
+            s_frag[0, 0, 7] = s_frag[0, 0, 7] + t7 * ks3
+
+
+@cute.jit
+def _literal_pv_mma_into_ofrag_int_raw(
+    o_frag: cute.Tensor,
+    p_frag: cute.Tensor,
+    v_raw_addr: Int32,
+    v_meta_addr: Int32,
+    kv_head_idx: Int32,
+    lane: Int32,
+    warp_kv_idx: Int32,
+    v_layout: cutlass.Constexpr,
+    meta_bytes: cutlass.Constexpr = 16,
+):
+    """D128 decode P @ V directly from staged raw K1 SMEM via pre-scaled P + unscaled V FMZ widen.
+
+    When ``v_fmt == "i4"``, ``o_frag[0, 2*p]`` accumulates the 16 even dims and
+    ``o_frag[0, 2*p+1]`` accumulates the 16 odd dims of each 32-dim slice ``p``.
+    """
+    v_fmt = v_layout.k_fmt
+    warp_kv_base = warp_kv_idx * Int32(16)
+    tid = lane & Int32(3)
+    k0 = warp_kv_base + tid * Int32(2)
+    k1 = k0 + Int32(1)
+    k2 = k0 + Int32(8)
+    k3 = k0 + Int32(9)
+    l16 = lane & Int32(15)
+    v_perm_row = (l16 & Int32(1)) | ((l16 & Int32(12)) >> Int32(1)) | ((l16 & Int32(2)) << Int32(2))
+    v_row = warp_kv_base + v_perm_row
+    p0, p1, p2, p3 = p_frag[0, 0, 0], p_frag[0, 0, 1], p_frag[0, 0, 2], p_frag[0, 0, 3]
+    v_raw_row_bytes: cutlass.Constexpr = 64 if v_fmt == "i4" else 128
+
+    for grp in cutlass.range_constexpr(2):
+        if const_expr(v_fmt == "i8"):
+            if const_expr(meta_bytes == 8):
+                vs01_0, vz01_0, vs01_1, vz01_1 = ld_shared_v4_u32(v_meta_addr + k0 * Int32(8))
+                vs01_2, vz01_2, vs01_3, vz01_3 = ld_shared_v4_u32(v_meta_addr + k2 * Int32(8))
+                s0 = decode_packed_int_group_scale(vs01_0, kv_head_idx, grp, v_layout, True)
+                s1 = decode_packed_int_group_scale(vs01_1, kv_head_idx, grp, v_layout, True)
+                s2 = decode_packed_int_group_scale(vs01_2, kv_head_idx, grp, v_layout, True)
+                s3 = decode_packed_int_group_scale(vs01_3, kv_head_idx, grp, v_layout, True)
+                zp0 = decode_packed_int_group_zp(vz01_0, kv_head_idx, grp, v_layout, True)
+                zp1 = decode_packed_int_group_zp(vz01_1, kv_head_idx, grp, v_layout, True)
+                zp2 = decode_packed_int_group_zp(vz01_2, kv_head_idx, grp, v_layout, True)
+                zp3 = decode_packed_int_group_zp(vz01_3, kv_head_idx, grp, v_layout, True)
+            else:
+                s0, zp0 = load_staged_int_group_scale_zp(
+                    v_meta_addr + k0 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, True, meta_bytes=meta_bytes
+                )
+                s1, zp1 = load_staged_int_group_scale_zp(
+                    v_meta_addr + k1 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, True, meta_bytes=meta_bytes
+                )
+                s2, zp2 = load_staged_int_group_scale_zp(
+                    v_meta_addr + k2 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, True, meta_bytes=meta_bytes
+                )
+                s3, zp3 = load_staged_int_group_scale_zp(
+                    v_meta_addr + k3 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, True, meta_bytes=meta_bytes
+                )
+            ps0 = scale_bf16x2_by_f32x2(p0, s0, s1)
+            ps1 = scale_bf16x2_by_f32x2(p1, s0, s1)
+            ps2 = scale_bf16x2_by_f32x2(p2, s2, s3)
+            ps3 = scale_bf16x2_by_f32x2(p3, s2, s3)
+            nz01, nz23 = u8x4_zp_to_neg_bf16x2x2(zp0, zp1, zp2, zp3)
+            v_row_base = v_raw_addr + v_row * Int32(v_raw_row_bytes)
+            v_swiz = v_row & Int32(7)
+            for sub in cutlass.range_constexpr(4):
+                mma_d = grp * 4 + sub
+                c0, c1 = ldmatrix_m16n16x1_trans_b8(
+                    v_row_base + (Int32(mma_d) ^ v_swiz) * Int32(16)
+                )
+                vb0, vb1 = u8x4_per_elem_sub_zp_bf16x2x2(c0, nz01, nz23)
+                vb2, vb3 = u8x4_per_elem_sub_zp_bf16x2x2(c1, nz01, nz23)
+                o0, o1, o2, o3, o4, o5, o6, o7 = bf16_mma_m16n16k16_f32(
+                    o_frag[0, mma_d, 0], o_frag[0, mma_d, 1], o_frag[0, mma_d, 2], o_frag[0, mma_d, 3],
+                    o_frag[0, mma_d, 4], o_frag[0, mma_d, 5], o_frag[0, mma_d, 6], o_frag[0, mma_d, 7],
+                    ps0, ps1, ps2, ps3, vb0, vb1, vb2, vb3,
+                )
+                o_frag[0, mma_d, 0] = o0
+                o_frag[0, mma_d, 1] = o1
+                o_frag[0, mma_d, 2] = o2
+                o_frag[0, mma_d, 3] = o3
+                o_frag[0, mma_d, 4] = o4
+                o_frag[0, mma_d, 5] = o5
+                o_frag[0, mma_d, 6] = o6
+                o_frag[0, mma_d, 7] = o7
+        else:
+            if const_expr(meta_bytes == 8):
+                vs01_0, vz01_0, vs01_1, vz01_1 = ld_shared_v4_u32(v_meta_addr + k0 * Int32(8))
+                vs01_2, vz01_2, vs01_3, vz01_3 = ld_shared_v4_u32(v_meta_addr + k2 * Int32(8))
+                s0 = decode_packed_int_group_scale(vs01_0, kv_head_idx, grp, v_layout, True)
+                s1 = decode_packed_int_group_scale(vs01_1, kv_head_idx, grp, v_layout, True)
+                s2 = decode_packed_int_group_scale(vs01_2, kv_head_idx, grp, v_layout, True)
+                s3 = decode_packed_int_group_scale(vs01_3, kv_head_idx, grp, v_layout, True)
+                zp0 = decode_packed_int_group_zp(vz01_0, kv_head_idx, grp, v_layout, True)
+                zp1 = decode_packed_int_group_zp(vz01_1, kv_head_idx, grp, v_layout, True)
+                zp2 = decode_packed_int_group_zp(vz01_2, kv_head_idx, grp, v_layout, True)
+                zp3 = decode_packed_int_group_zp(vz01_3, kv_head_idx, grp, v_layout, True)
+            else:
+                s0, zp0 = load_staged_int_group_scale_zp(
+                    v_meta_addr + k0 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, True, meta_bytes=meta_bytes
+                )
+                s1, zp1 = load_staged_int_group_scale_zp(
+                    v_meta_addr + k1 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, True, meta_bytes=meta_bytes
+                )
+                s2, zp2 = load_staged_int_group_scale_zp(
+                    v_meta_addr + k2 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, True, meta_bytes=meta_bytes
+                )
+                s3, zp3 = load_staged_int_group_scale_zp(
+                    v_meta_addr + k3 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, True, meta_bytes=meta_bytes
+                )
+            ps0 = scale_bf16x2_by_f32x2(p0, s0, s1)
+            ps1 = scale_bf16x2_by_f32x2(p1, s0, s1)
+            ps2 = scale_bf16x2_by_f32x2(p2, s2, s3)
+            ps3 = scale_bf16x2_by_f32x2(p3, s2, s3)
+            nz01 = Uint32(0xC300C300) | zp0 | (zp1 << Uint32(16))
+            nz23 = Uint32(0xC300C300) | zp2 | (zp3 << Uint32(16))
+            v_row_base = v_raw_addr + v_row * Int32(v_raw_row_bytes)
+            v_swiz = v_row & Int32(3)
+            for sub in cutlass.range_constexpr(2):
+                p_idx = grp * 2 + sub
+                code0, code1 = ldmatrix_m16n16x1_trans_b8(
+                    v_row_base + (Int32(p_idx) ^ v_swiz) * Int32(16)
+                )
+                vb_e0, vb_e1, vb_o0, vb_o1 = u4x4x2_per_elem_sub_zp_bf16x2x4(code0, nz01, nz23)
+                vb_e2, vb_e3, vb_o2, vb_o3 = u4x4x2_per_elem_sub_zp_bf16x2x4(code1, nz01, nz23)
+                ev: cutlass.Constexpr = p_idx * 2
+                e0, e1, e2, e3, e4, e5, e6, e7 = bf16_mma_m16n16k16_f32(
+                    o_frag[0, ev, 0], o_frag[0, ev, 1], o_frag[0, ev, 2], o_frag[0, ev, 3],
+                    o_frag[0, ev, 4], o_frag[0, ev, 5], o_frag[0, ev, 6], o_frag[0, ev, 7],
+                    ps0, ps1, ps2, ps3, vb_e0, vb_e1, vb_e2, vb_e3,
+                )
+                o_frag[0, ev, 0] = e0
+                o_frag[0, ev, 1] = e1
+                o_frag[0, ev, 2] = e2
+                o_frag[0, ev, 3] = e3
+                o_frag[0, ev, 4] = e4
+                o_frag[0, ev, 5] = e5
+                o_frag[0, ev, 6] = e6
+                o_frag[0, ev, 7] = e7
+
+                od: cutlass.Constexpr = p_idx * 2 + 1
+                d0, d1, d2, d3, d4, d5, d6, d7 = bf16_mma_m16n16k16_f32(
+                    o_frag[0, od, 0], o_frag[0, od, 1], o_frag[0, od, 2], o_frag[0, od, 3],
+                    o_frag[0, od, 4], o_frag[0, od, 5], o_frag[0, od, 6], o_frag[0, od, 7],
+                    ps0, ps1, ps2, ps3, vb_o0, vb_o1, vb_o2, vb_o3,
+                )
+                o_frag[0, od, 0] = d0
+                o_frag[0, od, 1] = d1
+                o_frag[0, od, 2] = d2
+                o_frag[0, od, 3] = d3
+                o_frag[0, od, 4] = d4
+                o_frag[0, od, 5] = d5
+                o_frag[0, od, 6] = d6
+                o_frag[0, od, 7] = d7
+
+
 @dsl_user_op
 def _mask_exact_fp8_boundary_scores_8(
     s0: Float32,
@@ -3232,6 +3660,8 @@ class PagedForwardKernel:
         head_dim: int = 256,
         selection_groups: int = 1,
         inline_scale_offsets: tuple[int, int] | None = None,
+        int_layout=None,
+        int_value_layout=None,
     ):
         """Build the selected-position ABI of the paged forward engine.
 
@@ -3256,6 +3686,8 @@ class PagedForwardKernel:
             head_dim=head_dim,
             selection_groups=selection_groups,
             inline_scale_offsets=inline_scale_offsets,
+            int_layout=int_layout,
+            int_value_layout=int_value_layout,
         )
 
     def __init__(
@@ -3278,6 +3710,7 @@ class PagedForwardKernel:
         use_fp8_pv_repack: bool = False,
         inline_scale_offsets: tuple[int, int] | None = None,
         inline_scale_stride: int | None = None,
+        int_plane_layouts=None,
     ):
         self.dtype_q = dtype_q
         self.dtype_kv = dtype_kv
@@ -3292,6 +3725,18 @@ class PagedForwardKernel:
         self.msa_union_tile = bool(msa_union_tile)
         self.inline_scale_offsets = inline_scale_offsets
         self.inline_scale_stride = inline_scale_stride
+        self.int_plane_layouts = int_plane_layouts
+        if int_plane_layouts is not None and (
+            not msa_block_sparse or dtype_kv != cutlass.BFloat16
+            or dtype_kv_storage != cutlass.BFloat16
+            or enable_paged_kv_tma or use_native_fp8_qk or use_native_fp8_pv
+            or use_fp8_pv_repack or inline_scale_offsets is not None
+            or len(int_plane_layouts) != 2
+            or any(l.k_dim != 128 or l.v_dim != 0 or l.k_fmt not in ("i8", "i4")
+                   for l in int_plane_layouts)
+            or traits.head_dim_qk != 128 or traits.head_dim_vo != 128
+        ):
+            raise ValueError("integer MSA planes require D128 BF16 compute tiles")
         if inline_scale_offsets is not None and (
             not msa_block_sparse or dtype_kv != cutlass.Float8E4M3FN
             or enable_paged_kv_tma or use_native_fp8_qk or use_native_fp8_pv
@@ -3320,14 +3765,64 @@ class PagedForwardKernel:
             * (traits.head_dim_qk + traits.head_dim_vo)
             * (dtype_kv_storage.width // 8)
         )
-        self.num_stages = (
-            1
-            if traits.num_warps_kv > 1 or self.kv_is_fp8
-            else (
-                2
-                if q_stage_bytes + 2 * kv_stage_bytes <= traits.max_smem_per_threadblock
-                else 1
+        self.use_int_raw_decode = bool(
+            int_plane_layouts is not None
+            and not msa_union_tile
+            and traits.num_warps_kv == 4
+            and traits.num_warps_q == 1
+            and traits.cta_tile_q == 16
+            and traits.cta_tile_kv == 64
+        )
+        self.int_raw_meta_bytes = (
+            8
+            if (
+                self.use_int_raw_decode
+                and all(
+                    L.k_groups_per_head <= 2
+                    and all(
+                        ((off + h * stride) & 3) + stride <= 4
+                        for h in range(L.kv_heads)
+                        for off, stride in (
+                            (L.k_scales_offset, 2 * L.k_groups_per_head),
+                            (L.k_zps_offset, L.k_zp_bytes_per_head),
+                        )
+                    )
+                    for L in int_plane_layouts
+                )
             )
+            else 16
+        )
+        int_raw_stage_bytes = (
+            self.stage_tile_rows
+            * (
+                (64 if int_plane_layouts[0].k_fmt == "i4" else 128)
+                + (64 if int_plane_layouts[1].k_fmt == "i4" else 128)
+                + 2 * self.int_raw_meta_bytes
+            )
+            if self.use_int_raw_decode
+            else 0
+        )
+        self.num_stages = (
+            3
+            if self.use_int_raw_decode
+            else (
+                1
+                if traits.num_warps_kv > 1 or self.kv_is_fp8 or int_plane_layouts is not None
+                else (
+                    2
+                    if q_stage_bytes + 2 * kv_stage_bytes <= traits.max_smem_per_threadblock
+                    else 1
+                )
+            )
+        )
+        epilogue_sync_bytes = (
+            traits.num_warps_kv * traits.cta_tile_q * traits.head_dim_vo * 4
+            + traits.num_warps_kv * traits.cta_tile_q * 8
+        )
+        self.payload_alloc_bytes = (
+            max(epilogue_sync_bytes, q_stage_bytes + self.num_stages * int_raw_stage_bytes)
+            if self.use_int_raw_decode
+            else int(traits.shared_storage_bytes)
         )
         self.inline_scale_row_elems = 4
         self.inline_scale_row_bytes = self.inline_scale_row_elems * 4
@@ -3607,7 +4102,7 @@ class PagedForwardKernel:
             payload_struct = cute.struct.Align[
                 cute.struct.MemRange[
                     cutlass.Uint8,
-                    int(self.traits.shared_storage_bytes),
+                    int(self.payload_alloc_bytes),
                 ],
                 payload_alignment,
             ]
@@ -4007,26 +4502,96 @@ class PagedForwardKernel:
                     sparse_page_byte_base
                     + Int64(entry_idx) * Int64(token_stride_bytes)
                 )
-                for vec_iter in cutlass.range_constexpr((row_bytes + 127) // 128):
-                    vec_idx = Int32(lane_col + vec_iter * 8)
-                    src_byte_idx = row_byte_base + vec_idx * 16
-                    dst_byte_idx = (
-                        stage_byte_offset
-                        + _permuted_offset_128b(row_idx, vec_idx, upcast_stride) * 16
+                if const_expr(self.int_plane_layouts is not None):
+                    layout = self.int_plane_layouts[1 if fill_zero else 0]
+                    fmt = layout.k_fmt
+                    is_leader = (lane & Int32(7)) == Int32(0)
+                    group_leader = lane & Int32(24)
+                    rec_ptr = get_ptr_as_int64(mCacheBytes, row_byte_base)
+                    sc_pack = Uint32(0)
+                    zp_pack = Uint32(0)
+                    if is_leader and row_valid:
+                        sc_pack = ld_global_nc_u32(
+                            rec_ptr + Int64(layout.k_scales_offset) + Int64(kv_head_idx) * Int64(4)
+                        )
+                        z_ptr = (
+                            rec_ptr
+                            + Int64(layout.k_zps_offset)
+                            + Int64(kv_head_idx) * Int64(layout.k_zp_bytes_per_head)
+                        )
+                        if const_expr(fmt == "i8"):
+                            zp_pack = ld_global_nc_u16(z_ptr)
+                        else:
+                            zp_pack = Uint32(ld_global_nc_u8(z_ptr))
+                    sc_pack = Uint32(cute.arch.shuffle_sync(sc_pack, group_leader))
+                    zp_pack = Uint32(cute.arch.shuffle_sync(zp_pack, group_leader))
+                    payload_head_off = Int64(layout.k_payload_offset) + Int64(kv_head_idx) * Int64(
+                        layout.k_head_payload_bytes
                     )
-                    vec_valid = row_valid and (vec_idx * Int32(16) < row_bytes)
-                    if const_expr(fill_zero):
-                        _cp_async_load_128b_zfill(
-                            shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
-                            get_ptr_as_int64(mCacheBytes, src_byte_idx),
-                            cutlass.select_(vec_valid, Int32(16), Int32(0)),
+                    for vec_iter in cutlass.range_constexpr((row_bytes + 127) // 128):
+                        vec_idx = Int32(lane_col + vec_iter * 8)
+                        dst_byte_idx = (
+                            stage_byte_offset
+                            + _permuted_offset_128b(row_idx, vec_idx, upcast_stride) * 16
                         )
-                    else:
-                        _cp_async_load_128b_pred(
+                        b0, b1, b2, b3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        if row_valid and (vec_idx * Int32(16) < row_bytes):
+                            sc_bits = (
+                                (sc_pack & Uint32(0xFFFF))
+                                if const_expr(vec_iter == 0)
+                                else (sc_pack >> Uint32(16))
+                            )
+                            s = cvt_f16_bits_to_f32(sc_bits)
+                            if const_expr(fmt == "i8"):
+                                zp = (
+                                    (zp_pack & Uint32(0xFF))
+                                    if const_expr(vec_iter == 0)
+                                    else ((zp_pack >> Uint32(8)) & Uint32(0xFF))
+                                )
+                                fmz = zp_to_magic_f32(zp)
+                                lo, hi = ld_global_nc_v2_u32(
+                                    rec_ptr + payload_head_off + Int64(vec_idx * 8)
+                                )
+                                b0, b1, b2, b3 = u8x8_asym_fmz_to_bf16x2x4(lo, hi, s, fmz)
+                            else:
+                                zp = (
+                                    (zp_pack & Uint32(15))
+                                    if const_expr(vec_iter == 0)
+                                    else ((zp_pack >> Uint32(4)) & Uint32(15))
+                                )
+                                fmz = zp_to_magic_f32(zp)
+                                word = ld_global_nc_u32(
+                                    rec_ptr + payload_head_off + Int64(vec_idx * 4)
+                                )
+                                b0, b1, b2, b3 = u4x8_asym_fmz_to_bf16x2x4(word, s, fmz)
+                        st_shared_v4_u32(
                             shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
-                            get_ptr_as_int64(mCacheBytes, src_byte_idx),
-                            Int32(vec_valid),
+                            b0,
+                            b1,
+                            b2,
+                            b3,
                         )
+                else:
+                    for vec_iter in cutlass.range_constexpr((row_bytes + 127) // 128):
+                        vec_idx = Int32(lane_col + vec_iter * 8)
+                        src_byte_idx = row_byte_base + vec_idx * 16
+                        dst_byte_idx = (
+                            stage_byte_offset
+                            + _permuted_offset_128b(row_idx, vec_idx, upcast_stride) * 16
+                        )
+                        vec_valid = row_valid and (vec_idx * Int32(16) < row_bytes)
+                        if const_expr(fill_zero):
+                            _cp_async_load_128b_zfill(
+                                shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
+                                get_ptr_as_int64(mCacheBytes, src_byte_idx),
+                                cutlass.select_(vec_valid, Int32(16), Int32(0)),
+                            )
+                        else:
+                            _cp_async_load_128b_pred(
+                                shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
+                                get_ptr_as_int64(mCacheBytes, src_byte_idx),
+                                Int32(vec_valid),
+                            )
         else:
             for tile_iter in cutlass.range_constexpr(
                 self.traits.num_mma_kv * 4 // self.traits.num_warps_q
@@ -4089,6 +4654,405 @@ class PagedForwardKernel:
                             get_ptr_as_int64(mCacheBytes, src_byte_idx),
                             Int32(vec_valid),
                         )
+
+    @cute.jit
+    def _async_copy_int_raw_warp_tile(
+        self,
+        mCacheBytes: cute.Tensor,
+        page_id: Int32,
+        tile_token_base: Int32,
+        kv_head_idx: Int32,
+        page_stride_bytes,
+        token_stride_bytes,
+        s_raw_addr: Int32,
+        fallback_ptr: Int64,
+        lane: Int32,
+        warp_kv_idx: Int32,
+        valid_rows: Int32,
+        layout: cutlass.Constexpr,
+        is_k: cutlass.Constexpr,
+        use_bank_perm: cutlass.Constexpr = False,
+    ):
+        """Copy one 16-row warp tile of raw K1 plane payload via ``cp.async`` with hoisted Int64 stepping."""
+        page_size = Int32(self.page_size)
+        page_valid = page_id >= Int32(0)
+        safe_page_id = cutlass.select_(page_valid, page_id, Int32(0))
+        page_byte_base = Int64(safe_page_id) * Int64(page_stride_bytes)
+        page_row_base = (
+            Int32(0)
+            if const_expr(not self.split_kv and self.stage_tile_rows == self.page_size)
+            else tile_token_base - (tile_token_base // page_size) * page_size
+        )
+        fmt = layout.k_fmt if is_k else layout.v_fmt
+        payload_offset = layout.k_payload_offset if is_k else layout.v_payload_offset
+        head_bytes = layout.k_head_payload_bytes if is_k else layout.v_head_payload_bytes
+        head_payload_off = Int64(payload_offset) + Int64(kv_head_idx) * Int64(head_bytes)
+        token_stride_64 = Int64(token_stride_bytes)
+        base_ptr_i64 = get_ptr_as_int64(mCacheBytes, Int64(0)) + page_byte_base + head_payload_off
+        if const_expr(fmt == "i4"):
+            chunk = lane & Int32(3)
+            lane_row = lane >> Int32(2)
+            row0_idx = warp_kv_idx * Int32(16) + lane_row
+            src_cur = base_ptr_i64 + Int64(page_row_base + row0_idx) * token_stride_64 + Int64(chunk * 16)
+            row_step = Int64(8) * token_stride_64
+            for row_it in cutlass.range_constexpr(2):
+                row_idx = row0_idx + Int32(row_it * 8)
+                row_valid = (row_idx < valid_rows) and page_valid
+                src_ptr = cutlass.select_(row_valid, src_cur, fallback_ptr)
+                dst_addr = s_raw_addr + row_idx * Int32(64) + (chunk ^ (row_idx & Int32(3))) * Int32(16)
+                cp_async_load_128b_zfill(
+                    dst_addr, src_ptr, cutlass.select_(row_valid, Int32(16), Int32(0))
+                )
+                if const_expr(row_it < 1):
+                    src_cur = src_cur + row_step
+        else:
+            chunk = lane & Int32(7)
+            lane_row = lane >> Int32(3)
+            row0_idx = warp_kv_idx * Int32(16) + lane_row
+            src_cur = base_ptr_i64 + Int64(page_row_base + row0_idx) * token_stride_64 + Int64(chunk * 16)
+            row_step = Int64(4) * token_stride_64
+            for row_it in cutlass.range_constexpr(4):
+                row_idx = row0_idx + Int32(row_it * 4)
+                row_valid = (row_idx < valid_rows) and page_valid
+                src_ptr = cutlass.select_(row_valid, src_cur, fallback_ptr)
+                if const_expr(use_bank_perm):
+                    swiz = ((row_idx & Int32(1)) << Int32(2)) | ((row_idx >> Int32(1)) & Int32(3))
+                else:
+                    swiz = row_idx & Int32(7)
+                dst_addr = s_raw_addr + row_idx * Int32(128) + (chunk ^ swiz) * Int32(16)
+                cp_async_load_128b_zfill(
+                    dst_addr, src_ptr, cutlass.select_(row_valid, Int32(16), Int32(0))
+                )
+                if const_expr(row_it < 3):
+                    src_cur = src_cur + row_step
+
+    @cute.jit
+    def _async_copy_int_raw_warp_meta(
+        self,
+        mKBytes: cute.Tensor,
+        mVBytes: cute.Tensor,
+        page_id: Int32,
+        tile_token_base: Int32,
+        kv_head_idx: Int32,
+        k_page_stride_bytes,
+        k_token_stride_bytes,
+        v_page_stride_bytes,
+        v_token_stride_bytes,
+        s_k_meta_addr: Int32,
+        s_v_meta_addr: Int32,
+        k_fallback_ptr: Int64,
+        v_fallback_ptr: Int64,
+        lane: Int32,
+        warp_kv_idx: Int32,
+        valid_rows: Int32,
+        k_layout: cutlass.Constexpr,
+        v_layout: cutlass.Constexpr,
+        meta_bytes: cutlass.Constexpr = 16,
+    ):
+        """Stage both K and V K1 metadata for a 16-row warp tile under one ``lane < 16`` guard."""
+        if lane < Int32(16):
+            page_size = Int32(self.page_size)
+            page_valid = page_id >= Int32(0)
+            safe_page_id = cutlass.select_(page_valid, page_id, Int32(0))
+            page_row_base = (
+                Int32(0)
+                if const_expr(not self.split_kv and self.stage_tile_rows == self.page_size)
+                else tile_token_base - (tile_token_base // page_size) * page_size
+            )
+            row_idx = warp_kv_idx * Int32(16) + lane
+            row_valid = (row_idx < valid_rows) and page_valid
+            page_row = Int64(page_row_base + row_idx)
+            k_off = Int64(safe_page_id) * Int64(k_page_stride_bytes) + page_row * Int64(k_token_stride_bytes)
+            v_off = Int64(safe_page_id) * Int64(v_page_stride_bytes) + page_row * Int64(v_token_stride_bytes)
+            k_rec = cutlass.select_(row_valid, get_ptr_as_int64(mKBytes, k_off), Int64(-1))
+            v_rec = cutlass.select_(row_valid, get_ptr_as_int64(mVBytes, v_off), Int64(-1))
+            stage_int_head_meta_async(
+                k_rec, k_fallback_ptr, kv_head_idx, s_k_meta_addr + row_idx * Int32(meta_bytes),
+                k_layout, True, meta_bytes=meta_bytes,
+            )
+            stage_int_head_meta_async(
+                v_rec, v_fallback_ptr, kv_head_idx, s_v_meta_addr + row_idx * Int32(meta_bytes),
+                v_layout, True, meta_bytes=meta_bytes,
+            )
+
+    @cute.jit
+    def _run_int_raw_decode_mainloop(
+        self,
+        mKBytes: cute.Tensor,
+        mVBytes: cute.Tensor,
+        mPageTable: cute.Tensor,
+        mQ2KIndices: cute.Tensor | None,
+        mMSAUnionBlocks: cute.Tensor | None,
+        request_idx: Int32,
+        work_idx: Int32,
+        kv_head_idx: Int32,
+        msa_q_row_idx: Int32,
+        msa_visible_len: Int32,
+        chunk_start: Int32,
+        chunk_end: Int32,
+        page_size: Int32,
+        k_page_stride_bytes,
+        k_token_stride_bytes,
+        v_page_stride_bytes,
+        v_token_stride_bytes,
+        q_smem_base_addr: Int32,
+        s_k_raw_base: Int32,
+        s_v_raw_base: Int32,
+        s_k_meta_base: Int32,
+        s_v_meta_base: Int32,
+        k_fallback_ptr: Int64,
+        v_fallback_ptr: Int64,
+        lane: Int32,
+        warp_kv_idx: Int32,
+        warp_kv_base: Int32,
+        lane_pair_base: Int32,
+        row_valid: cute.Tensor,
+        causal_k_limit: cute.Tensor,
+        s_frag: cute.Tensor,
+        o_frag: cute.Tensor,
+        m_frag: cute.Tensor,
+        d_frag: cute.Tensor,
+        p_frag: cute.Tensor,
+        score_scale_log2: Float32,
+    ):
+        """Multi-stage async SMEM raw K1 decode mainloop with SMEM Q + warp-local FMZ QK/PV MMA."""
+        k_layout = self.int_plane_layouts[0]
+        v_layout = self.int_plane_layouts[1]
+        meta_bytes: cutlass.Constexpr = self.int_raw_meta_bytes
+        k_raw_stage_bytes = Int32(self.stage_tile_rows * (64 if k_layout.k_fmt == "i4" else 128))
+        v_raw_stage_bytes = Int32(self.stage_tile_rows * (64 if v_layout.k_fmt == "i4" else 128))
+        meta_stage_bytes = Int32(self.stage_tile_rows * meta_bytes)
+        num_mma_d_vo = self.traits.num_mma_d_vo
+
+        q_regs_int = None
+
+        kb_stage0, kb_stage1, kb_stage2 = Int32(0), Int32(0), Int32(0)
+        vr_stage0, vr_stage1, vr_stage2 = Int32(0), Int32(0), Int32(0)
+
+        prefetch_base = chunk_start
+        preload_stage_idx = Int32(0)
+        preload_count = 0
+        while preload_count < self.num_stages and prefetch_base < chunk_end:
+            tile_limit = cutlass.select_(
+                prefetch_base + Int32(self.stage_tile_rows) < chunk_end,
+                prefetch_base + Int32(self.stage_tile_rows),
+                chunk_end,
+            )
+            page_idx = self._tile_page_idx(
+                mQ2KIndices, mMSAUnionBlocks, work_idx, kv_head_idx, msa_q_row_idx, prefetch_base, page_size
+            )
+            page_id = mPageTable[request_idx, page_idx]
+            key_base = self._tile_key_base(
+                mQ2KIndices, mMSAUnionBlocks, work_idx, kv_head_idx, msa_q_row_idx, prefetch_base
+            )
+            live_tokens = cutlass.select_(
+                key_base < msa_visible_len, msa_visible_len - key_base, Int32(0)
+            )
+            valid_rows = cutlass.select_(
+                live_tokens < (tile_limit - prefetch_base), live_tokens, tile_limit - prefetch_base
+            )
+            if preload_stage_idx == Int32(0):
+                kb_stage0 = key_base
+                vr_stage0 = valid_rows
+            elif preload_stage_idx == Int32(1):
+                kb_stage1 = key_base
+                vr_stage1 = valid_rows
+            else:
+                kb_stage2 = key_base
+                vr_stage2 = valid_rows
+            self._async_copy_int_raw_warp_tile(
+                mKBytes, page_id, prefetch_base, kv_head_idx, k_page_stride_bytes, k_token_stride_bytes,
+                s_k_raw_base + preload_stage_idx * k_raw_stage_bytes,
+                k_fallback_ptr, lane, warp_kv_idx, valid_rows, k_layout, True, use_bank_perm=True,
+            )
+            self._async_copy_int_raw_warp_tile(
+                mVBytes, page_id, prefetch_base, kv_head_idx, v_page_stride_bytes, v_token_stride_bytes,
+                s_v_raw_base + preload_stage_idx * v_raw_stage_bytes,
+                v_fallback_ptr, lane, warp_kv_idx, valid_rows, v_layout, True, use_bank_perm=False,
+            )
+            self._async_copy_int_raw_warp_meta(
+                mKBytes, mVBytes, page_id, prefetch_base, kv_head_idx,
+                k_page_stride_bytes, k_token_stride_bytes, v_page_stride_bytes, v_token_stride_bytes,
+                s_k_meta_base + preload_stage_idx * meta_stage_bytes,
+                s_v_meta_base + preload_stage_idx * meta_stage_bytes,
+                k_fallback_ptr, v_fallback_ptr, lane, warp_kv_idx, valid_rows,
+                k_layout, v_layout, meta_bytes=meta_bytes,
+            )
+            cute.arch.cp_async_commit_group()
+            prefetch_base += Int32(self.stage_tile_rows)
+            preload_count += 1
+            if const_expr(self.num_stages == 2):
+                preload_stage_idx = Int32(1) - preload_stage_idx
+            else:
+                nxt_p = preload_stage_idx + Int32(1)
+                preload_stage_idx = cutlass.select_(nxt_p == Int32(self.num_stages), Int32(0), nxt_p)
+
+        consume_stage_idx = Int32(0)
+        tile_base = chunk_start
+        both_rows_valid = (row_valid[0, 0] != Int32(0)) & (row_valid[0, 1] != Int32(0))
+        min_causal_limit = cutlass.select_(
+            causal_k_limit[0, 0] < causal_k_limit[0, 1],
+            causal_k_limit[0, 0],
+            causal_k_limit[0, 1],
+        )
+        while tile_base < chunk_end:
+            next_tile_base = prefetch_base
+            if const_expr(self.num_stages >= 3):
+                if tile_base + Int32(2 * self.stage_tile_rows) < chunk_end:
+                    cute.arch.cp_async_wait_group(2)
+                elif tile_base + Int32(self.stage_tile_rows) < chunk_end:
+                    cute.arch.cp_async_wait_group(1)
+                else:
+                    cute.arch.cp_async_wait_group(0)
+            else:
+                if tile_base + Int32(self.stage_tile_rows) < chunk_end:
+                    cute.arch.cp_async_wait_group(1)
+                else:
+                    cute.arch.cp_async_wait_group(0)
+            cute.arch.sync_warp()
+
+            if const_expr(self.num_stages == 2):
+                tile_key_base = cutlass.select_(consume_stage_idx == Int32(0), kb_stage0, kb_stage1)
+                tile_tokens = cutlass.select_(consume_stage_idx == Int32(0), vr_stage0, vr_stage1)
+            else:
+                tile_key_base = cutlass.select_(
+                    consume_stage_idx == Int32(0),
+                    kb_stage0,
+                    cutlass.select_(consume_stage_idx == Int32(1), kb_stage1, kb_stage2),
+                )
+                tile_tokens = cutlass.select_(
+                    consume_stage_idx == Int32(0),
+                    vr_stage0,
+                    cutlass.select_(consume_stage_idx == Int32(1), vr_stage1, vr_stage2),
+                )
+
+            _literal_qk_mma_into_sfrag_int_raw(
+                s_frag,
+                q_smem_base_addr,
+                s_k_raw_base + consume_stage_idx * k_raw_stage_bytes,
+                s_k_meta_base + consume_stage_idx * meta_stage_bytes,
+                kv_head_idx,
+                lane,
+                warp_kv_idx,
+                k_layout,
+                q_regs_int=q_regs_int,
+                meta_bytes=meta_bytes,
+            )
+
+            if warp_kv_base < tile_tokens:
+                tile_fully_visible_i32 = cutlass.select_(
+                    both_rows_valid
+                    & (tile_tokens == Int32(self.stage_tile_rows))
+                    & (tile_key_base + Int32(self.stage_tile_rows - 1) <= min_causal_limit),
+                    Int32(1),
+                    Int32(0),
+                )
+                _mask_exact_fp8_boundary_scores(
+                    s_frag,
+                    row_valid,
+                    causal_k_limit,
+                    tile_tokens,
+                    tile_key_base,
+                    warp_kv_base,
+                    lane_pair_base,
+                    tile_fully_visible_i32,
+                    1,
+                    1,
+                )
+                _literal_update_mdo_states_fp32_pack_p(
+                    s_frag,
+                    o_frag,
+                    m_frag,
+                    d_frag,
+                    p_frag,
+                    score_scale_log2,
+                    1,
+                    1,
+                    num_mma_d_vo,
+                    None,
+                    False,
+                )
+                d0, d1 = bf16_rowsum_m16k16_f32(
+                    d_frag[0, 0],
+                    d_frag[0, 1],
+                    p_frag[0, 0, 0],
+                    p_frag[0, 0, 1],
+                    p_frag[0, 0, 2],
+                    p_frag[0, 0, 3],
+                )
+                d_frag[0, 0] = d0
+                d_frag[0, 1] = d1
+                _literal_pv_mma_into_ofrag_int_raw(
+                    o_frag,
+                    p_frag,
+                    s_v_raw_base + consume_stage_idx * v_raw_stage_bytes,
+                    s_v_meta_base + consume_stage_idx * meta_stage_bytes,
+                    kv_head_idx,
+                    lane,
+                    warp_kv_idx,
+                    v_layout,
+                    meta_bytes=meta_bytes,
+                )
+
+            if next_tile_base < chunk_end:
+                cute.arch.sync_warp()
+                next_tile_limit = cutlass.select_(
+                    next_tile_base + Int32(self.stage_tile_rows) < chunk_end,
+                    next_tile_base + Int32(self.stage_tile_rows),
+                    chunk_end,
+                )
+                next_page_idx = self._tile_page_idx(
+                    mQ2KIndices, mMSAUnionBlocks, work_idx, kv_head_idx, msa_q_row_idx, next_tile_base, page_size
+                )
+                next_page_id = mPageTable[request_idx, next_page_idx]
+                next_key_base = self._tile_key_base(
+                    mQ2KIndices, mMSAUnionBlocks, work_idx, kv_head_idx, msa_q_row_idx, next_tile_base
+                )
+                next_live = cutlass.select_(
+                    next_key_base < msa_visible_len, msa_visible_len - next_key_base, Int32(0)
+                )
+                next_valid_rows = cutlass.select_(
+                    next_live < (next_tile_limit - next_tile_base), next_live, next_tile_limit - next_tile_base
+                )
+                if consume_stage_idx == Int32(0):
+                    kb_stage0 = next_key_base
+                    vr_stage0 = next_valid_rows
+                elif consume_stage_idx == Int32(1):
+                    kb_stage1 = next_key_base
+                    vr_stage1 = next_valid_rows
+                else:
+                    kb_stage2 = next_key_base
+                    vr_stage2 = next_valid_rows
+                self._async_copy_int_raw_warp_tile(
+                    mKBytes, next_page_id, next_tile_base, kv_head_idx, k_page_stride_bytes, k_token_stride_bytes,
+                    s_k_raw_base + consume_stage_idx * k_raw_stage_bytes,
+                    k_fallback_ptr, lane, warp_kv_idx, next_valid_rows, k_layout, True, use_bank_perm=True,
+                )
+                self._async_copy_int_raw_warp_tile(
+                    mVBytes, next_page_id, next_tile_base, kv_head_idx, v_page_stride_bytes, v_token_stride_bytes,
+                    s_v_raw_base + consume_stage_idx * v_raw_stage_bytes,
+                    v_fallback_ptr, lane, warp_kv_idx, next_valid_rows, v_layout, True, use_bank_perm=False,
+                )
+                self._async_copy_int_raw_warp_meta(
+                    mKBytes, mVBytes, next_page_id, next_tile_base, kv_head_idx,
+                    k_page_stride_bytes, k_token_stride_bytes, v_page_stride_bytes, v_token_stride_bytes,
+                    s_k_meta_base + consume_stage_idx * meta_stage_bytes,
+                    s_v_meta_base + consume_stage_idx * meta_stage_bytes,
+                    k_fallback_ptr, v_fallback_ptr, lane, warp_kv_idx, next_valid_rows,
+                    k_layout, v_layout, meta_bytes=meta_bytes,
+                )
+                cute.arch.cp_async_commit_group()
+                prefetch_base += Int32(self.stage_tile_rows)
+
+            if const_expr(self.num_stages == 2):
+                consume_stage_idx = Int32(1) - consume_stage_idx
+            else:
+                nxt_c = consume_stage_idx + Int32(1)
+                consume_stage_idx = cutlass.select_(nxt_c == Int32(self.num_stages), Int32(0), nxt_c)
+            tile_base += Int32(self.stage_tile_rows)
+
+        # All warps must finish reading sQ before epilogue overwrites payload[0..] with sSyncO.
+        cute.arch.sync_threads()
 
     @cute.jit
     def _issue_paged_kv_tma_copy_planes(
@@ -4359,11 +5323,9 @@ class PagedForwardKernel:
             )
         if const_expr(mQ.element_type != self.dtype_q):
             raise TypeError("mQ dtype must match dtype_q")
-        if const_expr(
-            mKCache.element_type != self.dtype_kv_storage
-            or mVCache.element_type != self.dtype_kv_storage
-        ):
-            raise TypeError("mKCache/mVCache dtype must match dtype_kv_storage")
+        cache_dtype = cutlass.Uint8 if const_expr(self.int_plane_layouts is not None) else self.dtype_kv_storage
+        if const_expr(mKCache.element_type != cache_dtype or mVCache.element_type != cache_dtype):
+            raise TypeError("mKCache/mVCache dtype must match physical cache storage")
         if const_expr(mO.element_type != self.dtype_o):
             raise TypeError("mO dtype must match dtype_o")
         if const_expr(mLSE.element_type != Float32):
@@ -4654,6 +5616,10 @@ class PagedForwardKernel:
         sKScaleBytes = None
         sVScale = None
         sVScaleBytes = None
+        int_raw_k_base_addr = Int32(0)
+        int_raw_v_base_addr = Int32(0)
+        int_raw_k_meta_addr = Int32(0)
+        int_raw_v_meta_addr = Int32(0)
         warp_linear_idx = warp_kv_idx * self.traits.num_warps_q + warp_q_idx
         tidx = lane + 32 * (warp_q_idx + self.traits.num_warps_q * warp_kv_idx)
 
@@ -4686,7 +5652,7 @@ class PagedForwardKernel:
                         cute.arch.mbarrier_init(mbar_ptr_V + tidx, Int32(1))
                 cute.arch.sync_threads()
             payload_u8 = storage.payload.get_tensor(
-                cute.make_layout((self.traits.shared_storage_bytes,), stride=(1,))
+                cute.make_layout((self.payload_alloc_bytes,), stride=(1,))
             )
             sQ = _make_payload_tensor(
                 payload_u8,
@@ -4698,36 +5664,58 @@ class PagedForwardKernel:
                 ),
             )
             sQTile = sQ
-            sK = _make_payload_tensor(
-                payload_u8,
-                self.dtype_kv_storage,
-                q_bytes,
-                cute.make_layout(
-                    (stage_tile_rows, self.traits.head_dim_qk, self.num_stages),
-                    stride=(k_smem_row_elems, 1, stage_tile_rows * k_smem_row_elems),
-                ),
-            )
-            sKStageBytes = _make_payload_tensor(
-                payload_u8,
-                cutlass.Uint8,
-                q_bytes,
-                cute.make_layout((k_bytes,), stride=(1,)),
-            )
-            sV = _make_payload_tensor(
-                payload_u8,
-                self.dtype_kv_storage,
-                q_bytes + k_bytes,
-                cute.make_layout(
-                    (stage_tile_rows, self.traits.head_dim_vo, self.num_stages),
-                    stride=(v_smem_row_elems, 1, stage_tile_rows * v_smem_row_elems),
-                ),
-            )
-            sVStageBytes = _make_payload_tensor(
-                payload_u8,
-                cutlass.Uint8,
-                q_bytes + k_bytes,
-                cute.make_layout((v_bytes,), stride=(1,)),
-            )
+            if const_expr(self.use_int_raw_decode):
+                sK = sQ
+                sKStageBytes = payload_u8
+                sV = sQ
+                sVStageBytes = payload_u8
+                k_raw_stage_bytes = self.num_stages * stage_tile_rows * (
+                    64 if self.int_plane_layouts[0].k_fmt == "i4" else 128
+                )
+                v_raw_stage_bytes = self.num_stages * stage_tile_rows * (
+                    64 if self.int_plane_layouts[1].k_fmt == "i4" else 128
+                )
+                meta_total_bytes = self.num_stages * stage_tile_rows * self.int_raw_meta_bytes
+                k_raw_off = q_bytes
+                v_raw_off = k_raw_off + k_raw_stage_bytes
+                k_meta_off = v_raw_off + v_raw_stage_bytes
+                v_meta_off = k_meta_off + meta_total_bytes
+                payload_base_addr = shared_ptr_to_u32(payload_u8.iterator)
+                int_raw_k_base_addr = payload_base_addr + Int32(k_raw_off)
+                int_raw_v_base_addr = payload_base_addr + Int32(v_raw_off)
+                int_raw_k_meta_addr = payload_base_addr + Int32(k_meta_off)
+                int_raw_v_meta_addr = payload_base_addr + Int32(v_meta_off)
+            else:
+                sK = _make_payload_tensor(
+                    payload_u8,
+                    self.dtype_kv_storage,
+                    q_bytes,
+                    cute.make_layout(
+                        (stage_tile_rows, self.traits.head_dim_qk, self.num_stages),
+                        stride=(k_smem_row_elems, 1, stage_tile_rows * k_smem_row_elems),
+                    ),
+                )
+                sKStageBytes = _make_payload_tensor(
+                    payload_u8,
+                    cutlass.Uint8,
+                    q_bytes,
+                    cute.make_layout((k_bytes,), stride=(1,)),
+                )
+                sV = _make_payload_tensor(
+                    payload_u8,
+                    self.dtype_kv_storage,
+                    q_bytes + k_bytes,
+                    cute.make_layout(
+                        (stage_tile_rows, self.traits.head_dim_vo, self.num_stages),
+                        stride=(v_smem_row_elems, 1, stage_tile_rows * v_smem_row_elems),
+                    ),
+                )
+                sVStageBytes = _make_payload_tensor(
+                    payload_u8,
+                    cutlass.Uint8,
+                    q_bytes + k_bytes,
+                    cute.make_layout((v_bytes,), stride=(1,)),
+                )
             if const_expr(self.use_staged_inline_scales):
                 # Decode payload_u8 alias lifetimes (shared_storage_bytes = 65536 B):
                 # - Mainloop phase: sQ uses [0, q_bytes), sK [q_bytes, +k_bytes),
@@ -5120,12 +6108,13 @@ class PagedForwardKernel:
             sVTC = None
         k_row_bytes = self.traits.head_dim_qk * (self.dtype_kv_storage.width // 8)
         v_row_bytes = self.traits.head_dim_vo * (self.dtype_kv_storage.width // 8)
-        k_page_stride_bytes = mKCache.stride[0] * kv_storage_bytes
-        k_token_stride_bytes = mKCache.stride[1] * kv_storage_bytes
-        k_head_stride_bytes = mKCache.stride[2] * kv_storage_bytes
-        v_page_stride_bytes = mVCache.stride[0] * kv_storage_bytes
-        v_token_stride_bytes = mVCache.stride[1] * kv_storage_bytes
-        v_head_stride_bytes = mVCache.stride[2] * kv_storage_bytes
+        cache_storage_bytes = mKCache.element_type.width // 8
+        k_page_stride_bytes = mKCache.stride[0] * cache_storage_bytes
+        k_token_stride_bytes = mKCache.stride[1] * cache_storage_bytes
+        k_head_stride_bytes = mKCache.stride[2] * cache_storage_bytes
+        v_page_stride_bytes = mVCache.stride[0] * cache_storage_bytes
+        v_token_stride_bytes = mVCache.stride[1] * cache_storage_bytes
+        v_head_stride_bytes = mVCache.stride[2] * cache_storage_bytes
         q_storage_bytes = self.dtype_q.width // 8
         q_token_stride_bytes = mQ.stride[0] * q_storage_bytes
         q_head_stride_bytes = mQ.stride[1] * q_storage_bytes
@@ -5395,7 +6384,22 @@ class PagedForwardKernel:
         tc_upcast_elems_plane = 16 // (self.dtype_kv_storage.width // 8)
         tc_upcast_stride_vo = self.traits.head_dim_vo // tc_upcast_elems_vo
         tc_upcast_stride_plane = self.kv_tma_plane_head_dim // tc_upcast_elems_plane
-        if const_expr(self.traits.num_warps_kv > 1):
+        if const_expr(self.use_int_raw_decode):
+            _load_q_permuted_int_decode(
+                mQBytes,
+                q_start,
+                packed_tile_start,
+                packed_tile_rows,
+                kv_head_idx,
+                group_size,
+                mQ.shape[1],
+                q_token_stride_bytes,
+                q_head_stride_bytes,
+                shared_ptr_to_u32(sQ.iterator),
+                tidx,
+            )
+            cute.arch.sync_threads()
+        elif const_expr(self.traits.num_warps_kv > 1):
             sQBytes = cute.flatten(cute.recast_tensor(sQ, cutlass.Uint8))
             if warp_kv_idx == Int32(0):
                 self._async_copy_q_tile_permuted_128b(
@@ -5632,118 +6636,226 @@ class PagedForwardKernel:
                 m_frag[mma_q, row_slot] = Float32(-Float32.inf)
                 d_frag[mma_q, row_slot] = Float32(1.0)
 
-        prefetch_base = chunk_start
-        preload_count = 0
-        preload_stage_idx = Int32(0)
-        if const_expr(self.use_paged_k_tma or self.use_paged_v_tma):
-            kv_producer_state = cute_pipeline.make_pipeline_state(
-                cutlass.pipeline.PipelineUserType.Producer, self.num_stages
-            )
-            kv_consumer_state = cute_pipeline.make_pipeline_state(
-                cutlass.pipeline.PipelineUserType.Consumer, self.num_stages
+        if const_expr(self.use_int_raw_decode):
+            self._run_int_raw_decode_mainloop(
+                mKBytes,
+                mVBytes,
+                mPageTable,
+                mQ2KIndices,
+                mMSAUnionBlocks,
+                request_idx,
+                work_idx,
+                kv_head_idx,
+                msa_q_row_idx,
+                msa_visible_len,
+                chunk_start,
+                chunk_end,
+                page_size,
+                k_page_stride_bytes,
+                k_token_stride_bytes,
+                v_page_stride_bytes,
+                v_token_stride_bytes,
+                q_smem_base_addr,
+                int_raw_k_base_addr,
+                int_raw_v_base_addr,
+                int_raw_k_meta_addr,
+                int_raw_v_meta_addr,
+                get_ptr_as_int64(mKBytes, Int64(0)),
+                get_ptr_as_int64(mVBytes, Int64(0)),
+                lane,
+                warp_kv_idx,
+                warp_kv_base,
+                lane_pair_base,
+                row_valid,
+                causal_k_limit,
+                s_frag,
+                o_frag,
+                m_frag,
+                d_frag,
+                p_frag,
+                score_scale_log2,
             )
         else:
-            kv_producer_state = None
-            kv_consumer_state = None
-        if const_expr(self.use_paged_k_tma or self.use_paged_v_tma):
-            if prefetch_base < chunk_end:
-                tile_limit = cutlass.select_(
-                    prefetch_base + stage_tile_rows < chunk_end,
-                    prefetch_base + stage_tile_rows,
-                    chunk_end,
+            prefetch_base = chunk_start
+            preload_count = 0
+            preload_stage_idx = Int32(0)
+            if const_expr(self.use_paged_k_tma or self.use_paged_v_tma):
+                kv_producer_state = cute_pipeline.make_pipeline_state(
+                    cutlass.pipeline.PipelineUserType.Producer, self.num_stages
                 )
-                tile_tokens = tile_limit - prefetch_base
-                prefetch_page_idx = self._tile_page_idx(
-                    mQ2KIndices,
-                    mMSAUnionBlocks,
-                    work_idx,
-                    kv_head_idx,
-                    msa_q_row_idx,
-                    prefetch_base,
-                    page_size,
+                kv_consumer_state = cute_pipeline.make_pipeline_state(
+                    cutlass.pipeline.PipelineUserType.Consumer, self.num_stages
                 )
-                if warp_linear_idx == Int32(0):
-                    if const_expr(self.use_paged_k_tma):
-                        if const_expr(self.use_paged_kv_tma_fp8_raw_issue):
-                            self._issue_paged_kv_tma_copy_2planes_fp8_raw(
-                                mKTmaDescFlat,
-                                kv_head_idx,
-                                sKStageBytes,
-                                Int32(preload_stage_idx * kv_plane_stage_bytes),
-                                kv_plane_total_bytes,
-                                kv_producer_state,
-                                mbar_ptr_K,
-                                self.kv_tma_copy_bytes_k,
-                                mPageTable,
-                                request_idx,
-                                prefetch_base,
-                                page_size,
-                            )
-                        elif const_expr(self.kv_tma_plane_count > 2):
-                            self._issue_paged_kv_tma_copy_planes(
-                                load_K_tma0,
-                                load_K_tma1,
-                                load_K_tma2,
-                                load_K_tma3,
-                                pipeline_k,
-                                kv_producer_state,
-                                mPageTable,
-                                request_idx,
-                                prefetch_base,
-                                page_size,
-                            )
-                        else:
-                            self._issue_paged_kv_tma_copy_2planes(
-                                load_K_tma0,
-                                load_K_tma1,
-                                pipeline_k,
-                                kv_producer_state,
-                                mPageTable,
-                                request_idx,
-                                prefetch_base,
-                                page_size,
-                            )
-                    if const_expr(self.use_paged_v_tma):
-                        if const_expr(self.use_paged_kv_tma_fp8_raw_issue):
-                            self._issue_paged_kv_tma_copy_2planes_fp8_raw(
-                                mVTmaDescFlat,
-                                kv_head_idx,
-                                sVStageBytes,
-                                Int32(preload_stage_idx * kv_plane_stage_bytes),
-                                kv_plane_total_bytes,
-                                kv_producer_state,
-                                mbar_ptr_V,
-                                self.kv_tma_copy_bytes_v,
-                                mPageTable,
-                                request_idx,
-                                prefetch_base,
-                                page_size,
-                            )
-                        elif const_expr(self.kv_tma_plane_count > 2):
-                            self._issue_paged_kv_tma_copy_planes(
-                                load_V_tma0,
-                                load_V_tma1,
-                                load_V_tma2,
-                                load_V_tma3,
-                                pipeline_v,
-                                kv_producer_state,
-                                mPageTable,
-                                request_idx,
-                                prefetch_base,
-                                page_size,
-                            )
-                        else:
-                            self._issue_paged_kv_tma_copy_2planes(
-                                load_V_tma0,
-                                load_V_tma1,
-                                pipeline_v,
-                                kv_producer_state,
-                                mPageTable,
-                                request_idx,
-                                prefetch_base,
-                                page_size,
-                            )
-                if const_expr(not self.use_paged_k_tma):
+            else:
+                kv_producer_state = None
+                kv_consumer_state = None
+            if const_expr(self.use_paged_k_tma or self.use_paged_v_tma):
+                if prefetch_base < chunk_end:
+                    tile_limit = cutlass.select_(
+                        prefetch_base + stage_tile_rows < chunk_end,
+                        prefetch_base + stage_tile_rows,
+                        chunk_end,
+                    )
+                    tile_tokens = tile_limit - prefetch_base
+                    prefetch_page_idx = self._tile_page_idx(
+                        mQ2KIndices,
+                        mMSAUnionBlocks,
+                        work_idx,
+                        kv_head_idx,
+                        msa_q_row_idx,
+                        prefetch_base,
+                        page_size,
+                    )
+                    if warp_linear_idx == Int32(0):
+                        if const_expr(self.use_paged_k_tma):
+                            if const_expr(self.use_paged_kv_tma_fp8_raw_issue):
+                                self._issue_paged_kv_tma_copy_2planes_fp8_raw(
+                                    mKTmaDescFlat,
+                                    kv_head_idx,
+                                    sKStageBytes,
+                                    Int32(preload_stage_idx * kv_plane_stage_bytes),
+                                    kv_plane_total_bytes,
+                                    kv_producer_state,
+                                    mbar_ptr_K,
+                                    self.kv_tma_copy_bytes_k,
+                                    mPageTable,
+                                    request_idx,
+                                    prefetch_base,
+                                    page_size,
+                                )
+                            elif const_expr(self.kv_tma_plane_count > 2):
+                                self._issue_paged_kv_tma_copy_planes(
+                                    load_K_tma0,
+                                    load_K_tma1,
+                                    load_K_tma2,
+                                    load_K_tma3,
+                                    pipeline_k,
+                                    kv_producer_state,
+                                    mPageTable,
+                                    request_idx,
+                                    prefetch_base,
+                                    page_size,
+                                )
+                            else:
+                                self._issue_paged_kv_tma_copy_2planes(
+                                    load_K_tma0,
+                                    load_K_tma1,
+                                    pipeline_k,
+                                    kv_producer_state,
+                                    mPageTable,
+                                    request_idx,
+                                    prefetch_base,
+                                    page_size,
+                                )
+                        if const_expr(self.use_paged_v_tma):
+                            if const_expr(self.use_paged_kv_tma_fp8_raw_issue):
+                                self._issue_paged_kv_tma_copy_2planes_fp8_raw(
+                                    mVTmaDescFlat,
+                                    kv_head_idx,
+                                    sVStageBytes,
+                                    Int32(preload_stage_idx * kv_plane_stage_bytes),
+                                    kv_plane_total_bytes,
+                                    kv_producer_state,
+                                    mbar_ptr_V,
+                                    self.kv_tma_copy_bytes_v,
+                                    mPageTable,
+                                    request_idx,
+                                    prefetch_base,
+                                    page_size,
+                                )
+                            elif const_expr(self.kv_tma_plane_count > 2):
+                                self._issue_paged_kv_tma_copy_planes(
+                                    load_V_tma0,
+                                    load_V_tma1,
+                                    load_V_tma2,
+                                    load_V_tma3,
+                                    pipeline_v,
+                                    kv_producer_state,
+                                    mPageTable,
+                                    request_idx,
+                                    prefetch_base,
+                                    page_size,
+                                )
+                            else:
+                                self._issue_paged_kv_tma_copy_2planes(
+                                    load_V_tma0,
+                                    load_V_tma1,
+                                    pipeline_v,
+                                    kv_producer_state,
+                                    mPageTable,
+                                    request_idx,
+                                    prefetch_base,
+                                    page_size,
+                                )
+                    if const_expr(not self.use_paged_k_tma):
+                        self._async_copy_paged_tile_permuted_128b(
+                            mKBytes,
+                            mPageTable,
+                            request_idx,
+                            prefetch_base,
+                            prefetch_page_idx,
+                            kv_head_idx,
+                            mKCache.shape[2],
+                            k_row_bytes,
+                            k_page_stride_bytes,
+                            k_token_stride_bytes,
+                            k_head_stride_bytes,
+                            sKStageBytes,
+                            Int32(preload_stage_idx * k_stage_bytes),
+                            lane,
+                            warp_linear_idx,
+                            tile_tokens,
+                            self.traits.upcast_stride_k,
+                            False,
+                        )
+                        cute.arch.cp_async_commit_group()
+                    if const_expr(not self.use_paged_v_tma):
+                        self._async_copy_paged_tile_permuted_128b(
+                            mVBytes,
+                            mPageTable,
+                            request_idx,
+                            prefetch_base,
+                            prefetch_page_idx,
+                            kv_head_idx,
+                            mVCache.shape[2],
+                            v_row_bytes,
+                            v_page_stride_bytes,
+                            v_token_stride_bytes,
+                            v_head_stride_bytes,
+                            sVStageBytes,
+                            Int32(preload_stage_idx * v_stage_bytes),
+                            lane,
+                            warp_linear_idx,
+                            tile_tokens,
+                            self.traits.upcast_stride_v,
+                            True,
+                        )
+                        cute.arch.cp_async_commit_group()
+                    kv_producer_state.advance()
+                    prefetch_base += stage_tile_rows
+                    preload_count = 1
+            else:
+                while preload_count < self.num_stages and prefetch_base < chunk_end:
+                    tile_limit = cutlass.select_(
+                        prefetch_base + stage_tile_rows < chunk_end,
+                        prefetch_base + stage_tile_rows,
+                        chunk_end,
+                    )
+                    tile_tokens = tile_limit - prefetch_base
+                    prefetch_page_idx = self._tile_page_idx(
+                        mQ2KIndices,
+                        mMSAUnionBlocks,
+                        work_idx,
+                        kv_head_idx,
+                        msa_q_row_idx,
+                        prefetch_base,
+                        page_size,
+                    )
+                    prefetch_page_id = (
+                        mPageTable[request_idx, prefetch_page_idx]
+                        if const_expr(self.msa_block_sparse)
+                        else None
+                    )
                     self._async_copy_paged_tile_permuted_128b(
                         mKBytes,
                         mPageTable,
@@ -5763,9 +6875,20 @@ class PagedForwardKernel:
                         tile_tokens,
                         self.traits.upcast_stride_k,
                         False,
+                        prefetch_page_id,
                     )
-                    cute.arch.cp_async_commit_group()
-                if const_expr(not self.use_paged_v_tma):
+                    if const_expr(self.use_staged_inline_scales):
+                        self._async_copy_inline_scale_tile_128b(
+                            mKBytes,
+                            prefetch_page_id,
+                            prefetch_base,
+                            k_page_stride_bytes,
+                            self.inline_scale_offsets[0],
+                            sKScaleBytes,
+                            Int32(preload_stage_idx * scale_stage_bytes),
+                            tidx,
+                            tile_tokens,
+                        )
                     self._async_copy_paged_tile_permuted_128b(
                         mVBytes,
                         mPageTable,
@@ -5785,260 +6908,46 @@ class PagedForwardKernel:
                         tile_tokens,
                         self.traits.upcast_stride_v,
                         True,
+                        prefetch_page_id,
                     )
+                    if const_expr(self.use_staged_inline_scales):
+                        self._async_copy_inline_scale_tile_128b(
+                            mVBytes,
+                            prefetch_page_id,
+                            prefetch_base,
+                            v_page_stride_bytes,
+                            self.inline_scale_offsets[1],
+                            sVScaleBytes,
+                            Int32(preload_stage_idx * scale_stage_bytes),
+                            tidx,
+                            tile_tokens,
+                        )
                     cute.arch.cp_async_commit_group()
-                kv_producer_state.advance()
-                prefetch_base += stage_tile_rows
-                preload_count = 1
-        else:
-            while preload_count < self.num_stages and prefetch_base < chunk_end:
-                tile_limit = cutlass.select_(
-                    prefetch_base + stage_tile_rows < chunk_end,
-                    prefetch_base + stage_tile_rows,
-                    chunk_end,
-                )
-                tile_tokens = tile_limit - prefetch_base
-                prefetch_page_idx = self._tile_page_idx(
-                    mQ2KIndices,
-                    mMSAUnionBlocks,
-                    work_idx,
-                    kv_head_idx,
-                    msa_q_row_idx,
-                    prefetch_base,
-                    page_size,
-                )
-                prefetch_page_id = (
-                    mPageTable[request_idx, prefetch_page_idx]
-                    if const_expr(self.msa_block_sparse)
-                    else None
-                )
-                self._async_copy_paged_tile_permuted_128b(
-                    mKBytes,
-                    mPageTable,
-                    request_idx,
-                    prefetch_base,
-                    prefetch_page_idx,
-                    kv_head_idx,
-                    mKCache.shape[2],
-                    k_row_bytes,
-                    k_page_stride_bytes,
-                    k_token_stride_bytes,
-                    k_head_stride_bytes,
-                    sKStageBytes,
-                    Int32(preload_stage_idx * k_stage_bytes),
-                    lane,
-                    warp_linear_idx,
-                    tile_tokens,
-                    self.traits.upcast_stride_k,
-                    False,
-                    prefetch_page_id,
-                )
-                if const_expr(self.use_staged_inline_scales):
-                    self._async_copy_inline_scale_tile_128b(
-                        mKBytes,
-                        prefetch_page_id,
-                        prefetch_base,
-                        k_page_stride_bytes,
-                        self.inline_scale_offsets[0],
-                        sKScaleBytes,
-                        Int32(preload_stage_idx * scale_stage_bytes),
-                        tidx,
-                        tile_tokens,
-                    )
-                self._async_copy_paged_tile_permuted_128b(
-                    mVBytes,
-                    mPageTable,
-                    request_idx,
-                    prefetch_base,
-                    prefetch_page_idx,
-                    kv_head_idx,
-                    mVCache.shape[2],
-                    v_row_bytes,
-                    v_page_stride_bytes,
-                    v_token_stride_bytes,
-                    v_head_stride_bytes,
-                    sVStageBytes,
-                    Int32(preload_stage_idx * v_stage_bytes),
-                    lane,
-                    warp_linear_idx,
-                    tile_tokens,
-                    self.traits.upcast_stride_v,
-                    True,
-                    prefetch_page_id,
-                )
-                if const_expr(self.use_staged_inline_scales):
-                    self._async_copy_inline_scale_tile_128b(
-                        mVBytes,
-                        prefetch_page_id,
-                        prefetch_base,
-                        v_page_stride_bytes,
-                        self.inline_scale_offsets[1],
-                        sVScaleBytes,
-                        Int32(preload_stage_idx * scale_stage_bytes),
-                        tidx,
-                        tile_tokens,
-                    )
-                cute.arch.cp_async_commit_group()
-                prefetch_base += stage_tile_rows
-                preload_count += 1
-                if const_expr(self.num_stages == 2):
-                    preload_stage_idx = Int32(1) - preload_stage_idx
+                    prefetch_base += stage_tile_rows
+                    preload_count += 1
+                    if const_expr(self.num_stages == 2):
+                        preload_stage_idx = Int32(1) - preload_stage_idx
 
-        if const_expr(
-            self.debug_dump_paged_kv_planewords
-            and self.kv_is_fp8
-            and not self.use_paged_k_tma
-            and self.use_paged_v_tma
-        ):
-            if const_expr(self.use_paged_kv_tma_fp8_raw_issue):
-                cute.arch.mbarrier_wait(mbar_ptr_V + Int32(0), phase=Int32(0))
-            else:
-                pipeline_v.consumer_wait(
-                    kv_consumer_state,
-                    pipeline_v.consumer_try_wait(kv_consumer_state),
-                )
-            cute.arch.sync_threads()
-            if work_idx == Int32(0) and kv_head_idx == Int32(0):
-                mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
-                _dump_plane_stage_words_u32(
-                    mDebugU32,
-                    sVStageBytes,
-                    Int32(0),
-                    kv_plane_stage_bytes,
-                    kv_plane_total_bytes,
-                    self.kv_tma_plane_count,
-                    tidx,
-                    self.traits.num_threads,
-                )
-            _exit_thread()
-
-        consume_stage_idx = Int32(0)
-        tile_base = chunk_start
-        while tile_base < chunk_end:
-            tile_limit = cutlass.select_(
-                tile_base + stage_tile_rows < chunk_end,
-                tile_base + stage_tile_rows,
-                chunk_end,
-            )
-            tile_key_base = self._tile_key_base(
-                mQ2KIndices,
-                mMSAUnionBlocks,
-                work_idx,
-                kv_head_idx,
-                msa_q_row_idx,
-                tile_base,
-            )
-            tile_tokens = tile_limit - tile_base
-            if const_expr(self.msa_block_sparse):
-                live_limit = (
-                    msa_tile_max_visible_len
-                    if const_expr(self.msa_union_tile)
-                    else msa_visible_len
-                )
-                live_tokens = live_limit - tile_key_base
-                live_tokens = cutlass.select_(
-                    live_tokens < Int32(0), Int32(0), live_tokens
-                )
-                tile_tokens = cutlass.select_(
-                    live_tokens < tile_tokens, live_tokens, tile_tokens
-                )
-            if const_expr(self.use_kv_repack_fp16):
-                # Most full-prefill KV tiles precede the first causal limit in
-                # this packed Q tile.  Only the final causal/partial tile needs
-                # per-score predicates.  This remains graph-safe: both the
-                # live tile extent and causal boundary are device scalars.
-                tile_tokens_uniform = cute.arch.make_warp_uniform(tile_tokens)
-                tile_key_base_uniform = cute.arch.make_warp_uniform(tile_key_base)
-                score_tile_fully_visible = (
-                    packed_tile_rows_uniform == Int32(self.traits.cta_tile_q)
-                    and tile_tokens_uniform == Int32(stage_tile_rows)
-                    and tile_key_base_uniform + Int32(stage_tile_rows - 1)
-                    <= tile_causal_start_uniform
-                )
-                score_tile_fully_visible_i32 = cutlass.select_(
-                    score_tile_fully_visible, Int32(1), Int32(0)
-                )
-            elif const_expr(use_compact_dense_bf16_mask):
-                tile_tokens_uniform = cute.arch.make_warp_uniform(tile_tokens)
-                tile_key_base_uniform = cute.arch.make_warp_uniform(tile_key_base)
-                score_tile_fully_visible = (
-                    cute.arch.make_warp_uniform(packed_tile_rows)
-                    == Int32(self.traits.cta_tile_q)
-                ) & (tile_tokens_uniform == Int32(stage_tile_rows)) & (
-                    tile_key_base_uniform + Int32(stage_tile_rows - 1)
-                    <= cute.arch.make_warp_uniform(tile_causal_start)
-                )
-            if const_expr(self.use_paged_k_tma):
+            if const_expr(
+                self.debug_dump_paged_kv_planewords
+                and self.kv_is_fp8
+                and not self.use_paged_k_tma
+                and self.use_paged_v_tma
+            ):
                 if const_expr(self.use_paged_kv_tma_fp8_raw_issue):
-                    cute.arch.mbarrier_wait(
-                        mbar_ptr_K + kv_consumer_state.index,
-                        phase=kv_consumer_state.phase,
-                    )
+                    cute.arch.mbarrier_wait(mbar_ptr_V + Int32(0), phase=Int32(0))
                 else:
-                    pipeline_k.consumer_wait(
+                    pipeline_v.consumer_wait(
                         kv_consumer_state,
-                        pipeline_k.consumer_try_wait(kv_consumer_state),
+                        pipeline_v.consumer_try_wait(kv_consumer_state),
                     )
-            else:
-                # Direct K and V copies share one committed group per stage.
-                # Keep one group queued in the two-stage BF16 steady state,
-                # but drain the final (or only) group before reading it.
-                if const_expr(self.num_stages == 2):
-                    if tile_base + Int32(stage_tile_rows) >= chunk_end:
-                        cute.arch.cp_async_wait_group(0)
-                    else:
-                        cute.arch.cp_async_wait_group(1)
-                else:
-                    cute.arch.cp_async_wait_group(0)
-            cute.arch.sync_threads()
-            if const_expr(self.use_kv_repack):
-                _repack_fp8_tile_to_16b(
-                    shared_ptr_to_u32(
-                        sKStageBytes.iterator
-                        + Int32(consume_stage_idx * k_stage_bytes)
-                    ),
-                    kv_repack_base_addr,
-                    tidx,
-                    self.stage_tile_rows,
-                    self.traits.head_dim_qk,
-                    self.traits.num_threads,
-                    self.use_kv_repack_fp16,
-                )
                 cute.arch.sync_threads()
-
-            if const_expr(
-                self.debug_dump_paged_kv_tma_k or self.debug_dump_paged_kv_tma_v
-            ):
                 if work_idx == Int32(0) and kv_head_idx == Int32(0):
-                    _dump_tma_stage_rows(
-                        mO,
-                        sKTma if const_expr(self.debug_dump_paged_kv_tma_k) else sVTma,
-                        tidx,
-                        stage_tile_rows,
-                        self.traits.head_dim_qk
-                        if const_expr(self.debug_dump_paged_kv_tma_k)
-                        else self.traits.head_dim_vo,
-                        self.traits.num_threads,
-                        Int32(24),
-                    )
-                _exit_thread()
-
-            if const_expr(
-                self.debug_dump_paged_kv_extend_kwords
-                or self.debug_dump_paged_kv_extend_vwords
-            ):
-                if (
-                    work_idx == Int32(0)
-                    and kv_head_idx == Int32(0)
-                    and tile_base == chunk_start
-                ):
                     mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
                     _dump_plane_stage_words_u32(
                         mDebugU32,
-                        sKStageBytes
-                        if const_expr(self.debug_dump_paged_kv_extend_kwords)
-                        else sVStageBytes,
-                        consume_stage_idx,
+                        sVStageBytes,
+                        Int32(0),
                         kv_plane_stage_bytes,
                         kv_plane_total_bytes,
                         self.kv_tma_plane_count,
@@ -6047,71 +6956,232 @@ class PagedForwardKernel:
                     )
                 _exit_thread()
 
-            if const_expr(self.inline_scale_offsets is not None):
-                token_k_scales = cute.make_rmem_tensor(cute.make_layout((num_mma_kv, 4)), Float32)
-                token_k_scales.fill(Float32(0.0))
-                if const_expr(self.use_staged_inline_scales):
-                    for mma_kv in cutlass.range_constexpr(num_mma_kv):
-                        for column in cutlass.range_constexpr(4):
-                            local = (
-                                warp_kv_base
-                                + mma_kv * 16
-                                + lane_pair_base
-                                + (column // 2) * 8
-                                + column % 2
-                            )
-                            if local < tile_tokens:
-                                token_k_scales[mma_kv, column] = Float32(
-                                    sKScale[local, kv_head_idx, consume_stage_idx]
-                                )
+            consume_stage_idx = Int32(0)
+            tile_base = chunk_start
+            while tile_base < chunk_end:
+                tile_limit = cutlass.select_(
+                    tile_base + stage_tile_rows < chunk_end,
+                    tile_base + stage_tile_rows,
+                    chunk_end,
+                )
+                tile_key_base = self._tile_key_base(
+                    mQ2KIndices,
+                    mMSAUnionBlocks,
+                    work_idx,
+                    kv_head_idx,
+                    msa_q_row_idx,
+                    tile_base,
+                )
+                tile_tokens = tile_limit - tile_base
+                if const_expr(self.msa_block_sparse):
+                    live_limit = (
+                        msa_tile_max_visible_len
+                        if const_expr(self.msa_union_tile)
+                        else msa_visible_len
+                    )
+                    live_tokens = live_limit - tile_key_base
+                    live_tokens = cutlass.select_(
+                        live_tokens < Int32(0), Int32(0), live_tokens
+                    )
+                    tile_tokens = cutlass.select_(
+                        live_tokens < tile_tokens, live_tokens, tile_tokens
+                    )
+                if const_expr(self.use_kv_repack_fp16):
+                    # Most full-prefill KV tiles precede the first causal limit in
+                    # this packed Q tile.  Only the final causal/partial tile needs
+                    # per-score predicates.  This remains graph-safe: both the
+                    # live tile extent and causal boundary are device scalars.
+                    tile_tokens_uniform = cute.arch.make_warp_uniform(tile_tokens)
+                    tile_key_base_uniform = cute.arch.make_warp_uniform(tile_key_base)
+                    score_tile_fully_visible = (
+                        packed_tile_rows_uniform == Int32(self.traits.cta_tile_q)
+                        and tile_tokens_uniform == Int32(stage_tile_rows)
+                        and tile_key_base_uniform + Int32(stage_tile_rows - 1)
+                        <= tile_causal_start_uniform
+                    )
+                    score_tile_fully_visible_i32 = cutlass.select_(
+                        score_tile_fully_visible, Int32(1), Int32(0)
+                    )
+                elif const_expr(use_compact_dense_bf16_mask):
+                    tile_tokens_uniform = cute.arch.make_warp_uniform(tile_tokens)
+                    tile_key_base_uniform = cute.arch.make_warp_uniform(tile_key_base)
+                    score_tile_fully_visible = (
+                        cute.arch.make_warp_uniform(packed_tile_rows)
+                        == Int32(self.traits.cta_tile_q)
+                    ) & (tile_tokens_uniform == Int32(stage_tile_rows)) & (
+                        tile_key_base_uniform + Int32(stage_tile_rows - 1)
+                        <= cute.arch.make_warp_uniform(tile_causal_start)
+                    )
+                if const_expr(self.use_paged_k_tma):
+                    if const_expr(self.use_paged_kv_tma_fp8_raw_issue):
+                        cute.arch.mbarrier_wait(
+                            mbar_ptr_K + kv_consumer_state.index,
+                            phase=kv_consumer_state.phase,
+                        )
+                    else:
+                        pipeline_k.consumer_wait(
+                            kv_consumer_state,
+                            pipeline_k.consumer_try_wait(kv_consumer_state),
+                        )
                 else:
-                    # An MSA tile never crosses a physical page. Resolve it once,
-                    # then reuse each token's K scale across both query row slots.
-                    scale_page = mPageTable[request_idx, tile_key_base // self.page_size]
-                    scale_row = tile_key_base % self.page_size
-                    for mma_kv in cutlass.range_constexpr(num_mma_kv):
-                        for column in cutlass.range_constexpr(4):
-                            local = warp_kv_base + mma_kv * 16 + lane_pair_base + (column // 2) * 8 + column % 2
-                            if local < tile_tokens:
-                                token_k_scales[mma_kv, column] = self._inline_scale(
-                                    mKBytes, scale_page, scale_row + local, kv_head_idx,
-                                    k_page_stride_bytes, k_token_stride_bytes, self.inline_scale_offsets[0])
-            subtile_base = (
-                Int32(0) if const_expr(self.traits.num_warps_kv == 1) else warp_kv_base
-            )
-            for _ in cutlass.range_constexpr(1):
-                p_frag.fill(Uint32(0))
-                if const_expr(self.use_native_fp8_qk_mma):
-                    k_smem_base_addr = shared_ptr_to_u32(
-                        sKStageBytes.iterator + Int32(consume_stage_idx * k_stage_bytes)
-                    )
-                    frag_S = cute.make_rmem_tensor(
-                        cute.make_layout(
-                            (num_mma_q, num_mma_kv, 8),
-                            stride=(num_mma_kv * 8, 8, 1),
+                    # Direct K and V copies share one committed group per stage.
+                    # Keep one group queued in the two-stage BF16 steady state,
+                    # but drain the final (or only) group before reading it.
+                    if const_expr(self.num_stages == 2):
+                        if tile_base + Int32(stage_tile_rows) >= chunk_end:
+                            cute.arch.cp_async_wait_group(0)
+                        else:
+                            cute.arch.cp_async_wait_group(1)
+                    else:
+                        cute.arch.cp_async_wait_group(0)
+                cute.arch.sync_threads()
+                if const_expr(self.use_kv_repack):
+                    _repack_fp8_tile_to_16b(
+                        shared_ptr_to_u32(
+                            sKStageBytes.iterator
+                            + Int32(consume_stage_idx * k_stage_bytes)
                         ),
-                        Float32,
+                        kv_repack_base_addr,
+                        tidx,
+                        self.stage_tile_rows,
+                        self.traits.head_dim_qk,
+                        self.traits.num_threads,
+                        self.use_kv_repack_fp16,
                     )
-                    frag_S.fill(0.0)
-                    _literal_qk_mma_into_sfrag_mxfp8_raw(
-                        frag_S,
-                        q_smem_base_addr,
-                        k_smem_base_addr,
-                        lane,
-                        warp_q_idx,
-                        warp_kv_idx,
-                        Int32(0)
-                        if const_expr(self.traits.num_warps_kv > 1)
-                        else subtile_base,
-                        num_mma_q,
-                        num_mma_kv,
-                        self.traits.num_mma_d_qk,
-                        tc_upcast_stride_qk,
-                        self.traits.upcast_stride_k,
-                    )
-                    # Native-FP8 score policy.
-                    if const_expr(self.use_kv_repack_fp16):
-                        if not score_tile_fully_visible:
+                    cute.arch.sync_threads()
+
+                if const_expr(
+                    self.debug_dump_paged_kv_tma_k or self.debug_dump_paged_kv_tma_v
+                ):
+                    if work_idx == Int32(0) and kv_head_idx == Int32(0):
+                        _dump_tma_stage_rows(
+                            mO,
+                            sKTma if const_expr(self.debug_dump_paged_kv_tma_k) else sVTma,
+                            tidx,
+                            stage_tile_rows,
+                            self.traits.head_dim_qk
+                            if const_expr(self.debug_dump_paged_kv_tma_k)
+                            else self.traits.head_dim_vo,
+                            self.traits.num_threads,
+                            Int32(24),
+                        )
+                    _exit_thread()
+
+                if const_expr(
+                    self.debug_dump_paged_kv_extend_kwords
+                    or self.debug_dump_paged_kv_extend_vwords
+                ):
+                    if (
+                        work_idx == Int32(0)
+                        and kv_head_idx == Int32(0)
+                        and tile_base == chunk_start
+                    ):
+                        mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
+                        _dump_plane_stage_words_u32(
+                            mDebugU32,
+                            sKStageBytes
+                            if const_expr(self.debug_dump_paged_kv_extend_kwords)
+                            else sVStageBytes,
+                            consume_stage_idx,
+                            kv_plane_stage_bytes,
+                            kv_plane_total_bytes,
+                            self.kv_tma_plane_count,
+                            tidx,
+                            self.traits.num_threads,
+                        )
+                    _exit_thread()
+
+                if const_expr(self.inline_scale_offsets is not None):
+                    token_k_scales = cute.make_rmem_tensor(cute.make_layout((num_mma_kv, 4)), Float32)
+                    token_k_scales.fill(Float32(0.0))
+                    if const_expr(self.use_staged_inline_scales):
+                        for mma_kv in cutlass.range_constexpr(num_mma_kv):
+                            for column in cutlass.range_constexpr(4):
+                                local = (
+                                    warp_kv_base
+                                    + mma_kv * 16
+                                    + lane_pair_base
+                                    + (column // 2) * 8
+                                    + column % 2
+                                )
+                                if local < tile_tokens:
+                                    token_k_scales[mma_kv, column] = Float32(
+                                        sKScale[local, kv_head_idx, consume_stage_idx]
+                                    )
+                    else:
+                        # An MSA tile never crosses a physical page. Resolve it once,
+                        # then reuse each token's K scale across both query row slots.
+                        scale_page = mPageTable[request_idx, tile_key_base // self.page_size]
+                        scale_row = tile_key_base % self.page_size
+                        for mma_kv in cutlass.range_constexpr(num_mma_kv):
+                            for column in cutlass.range_constexpr(4):
+                                local = warp_kv_base + mma_kv * 16 + lane_pair_base + (column // 2) * 8 + column % 2
+                                if local < tile_tokens:
+                                    token_k_scales[mma_kv, column] = self._inline_scale(
+                                        mKBytes, scale_page, scale_row + local, kv_head_idx,
+                                        k_page_stride_bytes, k_token_stride_bytes, self.inline_scale_offsets[0])
+                subtile_base = (
+                    Int32(0) if const_expr(self.traits.num_warps_kv == 1) else warp_kv_base
+                )
+                for _ in cutlass.range_constexpr(1):
+                    p_frag.fill(Uint32(0))
+                    if const_expr(self.use_native_fp8_qk_mma):
+                        k_smem_base_addr = shared_ptr_to_u32(
+                            sKStageBytes.iterator + Int32(consume_stage_idx * k_stage_bytes)
+                        )
+                        frag_S = cute.make_rmem_tensor(
+                            cute.make_layout(
+                                (num_mma_q, num_mma_kv, 8),
+                                stride=(num_mma_kv * 8, 8, 1),
+                            ),
+                            Float32,
+                        )
+                        frag_S.fill(0.0)
+                        _literal_qk_mma_into_sfrag_mxfp8_raw(
+                            frag_S,
+                            q_smem_base_addr,
+                            k_smem_base_addr,
+                            lane,
+                            warp_q_idx,
+                            warp_kv_idx,
+                            Int32(0)
+                            if const_expr(self.traits.num_warps_kv > 1)
+                            else subtile_base,
+                            num_mma_q,
+                            num_mma_kv,
+                            self.traits.num_mma_d_qk,
+                            tc_upcast_stride_qk,
+                            self.traits.upcast_stride_k,
+                        )
+                        # Native-FP8 score policy.
+                        if const_expr(self.use_kv_repack_fp16):
+                            if not score_tile_fully_visible:
+                                for mma_q in cutlass.range_constexpr(num_mma_q):
+                                    for mma_kv in cutlass.range_constexpr(num_mma_kv):
+                                        for reg_id in cutlass.range_constexpr(8):
+                                            row_slot = (reg_id % 4) // 2
+                                            key_local = (
+                                                warp_kv_base
+                                                + mma_kv * 16
+                                                + lane_pair_base
+                                                + 8 * (reg_id // 4)
+                                                + (reg_id % 2)
+                                            )
+                                            valid = row_valid[mma_q, row_slot] != 0
+                                            if valid:
+                                                valid = valid and key_local < tile_tokens
+                                            if valid:
+                                                key_pos = tile_key_base + key_local
+                                                valid = (
+                                                    valid
+                                                    and key_pos
+                                                    <= causal_k_limit[mma_q, row_slot]
+                                                )
+                                            if not valid:
+                                                frag_S[mma_q, mma_kv, reg_id] = Float32(
+                                                    -Float32.inf
+                                                )
+                        else:
                             for mma_q in cutlass.range_constexpr(num_mma_q):
                                 for mma_kv in cutlass.range_constexpr(num_mma_kv):
                                     for reg_id in cutlass.range_constexpr(8):
@@ -6128,863 +7198,882 @@ class PagedForwardKernel:
                                             valid = valid and key_local < tile_tokens
                                         if valid:
                                             key_pos = tile_key_base + key_local
+                                            if const_expr(self.msa_union_tile):
+                                                valid = (
+                                                    valid
+                                                    and self._msa_union_row_has_block(
+                                                        mMSAUnionMasks,
+                                                        work_idx,
+                                                        kv_head_idx,
+                                                        tile_base,
+                                                        q_token_local[mma_q, row_slot],
+                                                        msa_tile_first_token,
+                                                    )
+                                                )
                                             valid = (
                                                 valid
                                                 and key_pos
                                                 <= causal_k_limit[mma_q, row_slot]
                                             )
-                                        if not valid:
+                                            if const_expr(self.window_left >= 0):
+                                                window_start = causal_k_limit[
+                                                    mma_q, row_slot
+                                                ] - Int32(self.window_left)
+                                                window_start = cutlass.select_(
+                                                    window_start > Int32(0),
+                                                    window_start,
+                                                    Int32(0),
+                                                )
+                                                valid = valid and key_pos >= window_start
+                                        if valid:
+                                            token_k_scale = k_scale
+                                            if const_expr(self.inline_scale_offsets is not None):
+                                                token_k_scale = token_k_scales[mma_kv, (reg_id // 4) * 2 + reg_id % 2]
+                                            frag_S[mma_q, mma_kv, reg_id] = (
+                                                frag_S[mma_q, mma_kv, reg_id] * token_k_scale
+                                            )
+                                        else:
                                             frag_S[mma_q, mma_kv, reg_id] = Float32(
                                                 -Float32.inf
                                             )
-                    else:
-                        for mma_q in cutlass.range_constexpr(num_mma_q):
-                            for mma_kv in cutlass.range_constexpr(num_mma_kv):
-                                for reg_id in cutlass.range_constexpr(8):
-                                    row_slot = (reg_id % 4) // 2
-                                    key_local = (
-                                        warp_kv_base
-                                        + mma_kv * 16
-                                        + lane_pair_base
-                                        + 8 * (reg_id // 4)
-                                        + (reg_id % 2)
-                                    )
-                                    valid = row_valid[mma_q, row_slot] != 0
-                                    if valid:
-                                        valid = valid and key_local < tile_tokens
-                                    if valid:
-                                        key_pos = tile_key_base + key_local
-                                        if const_expr(self.msa_union_tile):
-                                            valid = (
-                                                valid
-                                                and self._msa_union_row_has_block(
-                                                    mMSAUnionMasks,
-                                                    work_idx,
-                                                    kv_head_idx,
-                                                    tile_base,
-                                                    q_token_local[mma_q, row_slot],
-                                                    msa_tile_first_token,
-                                                )
-                                            )
-                                        valid = (
-                                            valid
-                                            and key_pos
-                                            <= causal_k_limit[mma_q, row_slot]
-                                        )
-                                        if const_expr(self.window_left >= 0):
-                                            window_start = causal_k_limit[
-                                                mma_q, row_slot
-                                            ] - Int32(self.window_left)
-                                            window_start = cutlass.select_(
-                                                window_start > Int32(0),
-                                                window_start,
-                                                Int32(0),
-                                            )
-                                            valid = valid and key_pos >= window_start
-                                    if valid:
-                                        token_k_scale = k_scale
-                                        if const_expr(self.inline_scale_offsets is not None):
-                                            token_k_scale = token_k_scales[mma_kv, (reg_id // 4) * 2 + reg_id % 2]
-                                        frag_S[mma_q, mma_kv, reg_id] = (
-                                            frag_S[mma_q, mma_kv, reg_id] * token_k_scale
-                                        )
-                                    else:
-                                        frag_S[mma_q, mma_kv, reg_id] = Float32(
-                                            -Float32.inf
-                                        )
-                    if const_expr(self.has_relative_attention_bias):
-                        _apply_relative_attention_bias(
-                            frag_S,
-                            mRelativeAttentionBias,
-                            q_row_idx_frag,
-                            q_head_idx_frag,
-                            causal_k_limit,
-                            tile_key_base,
-                            warp_kv_base,
-                            lane_pair_base,
-                            self.inverse_softmax_scale,
-                            num_mma_q,
-                            num_mma_kv,
+                        if const_expr(self.has_relative_attention_bias):
+                            _apply_relative_attention_bias(
+                                frag_S,
+                                mRelativeAttentionBias,
+                                q_row_idx_frag,
+                                q_head_idx_frag,
+                                causal_k_limit,
+                                tile_key_base,
+                                warp_kv_base,
+                                lane_pair_base,
+                                self.inverse_softmax_scale,
+                                num_mma_q,
+                                num_mma_kv,
+                            )
+                        p_frag_scalar = (
+                            p_frag_scalar_debug
+                            if const_expr(self.debug_dump_paged_kv_extend_pscalars)
+                            else None
                         )
-                    p_frag_scalar = (
-                        p_frag_scalar_debug
-                        if const_expr(self.debug_dump_paged_kv_extend_pscalars)
-                        else None
-                    )
-                    if const_expr(self.debug_dump_paged_kv_extend_pscalars):
-                        p_frag_scalar.fill(cutlass.BFloat16(0.0))
-                    if (
-                        const_expr(self.traits.num_warps_kv == 1)
-                        or warp_kv_base < tile_tokens
-                    ):
-                        _literal_update_mdo_states_fp32_pack_p(
-                            frag_S,
-                            o_frag,
-                            m_frag,
-                            d_frag,
-                            p_frag,
-                            score_scale_log2,
-                            num_mma_q,
-                            num_mma_kv,
-                            num_mma_d_vo,
-                            p_frag_scalar,
-                            self.use_kv_repack_fp16,
+                        if const_expr(self.debug_dump_paged_kv_extend_pscalars):
+                            p_frag_scalar.fill(cutlass.BFloat16(0.0))
+                        if (
+                            const_expr(self.traits.num_warps_kv == 1)
+                            or warp_kv_base < tile_tokens
+                        ):
+                            _literal_update_mdo_states_fp32_pack_p(
+                                frag_S,
+                                o_frag,
+                                m_frag,
+                                d_frag,
+                                p_frag,
+                                score_scale_log2,
+                                num_mma_q,
+                                num_mma_kv,
+                                num_mma_d_vo,
+                                p_frag_scalar,
+                                self.use_kv_repack_fp16,
+                            )
+                    elif const_expr(self.kv_is_fp8):
+                        k_smem_base_addr = shared_ptr_to_u32(
+                            sKStageBytes.iterator + Int32(consume_stage_idx * k_stage_bytes)
                         )
-                elif const_expr(self.kv_is_fp8):
-                    k_smem_base_addr = shared_ptr_to_u32(
-                        sKStageBytes.iterator + Int32(consume_stage_idx * k_stage_bytes)
-                    )
-                    frag_S = cute.make_rmem_tensor(
-                        cute.make_layout(
-                            (num_mma_q, num_mma_kv, 8),
-                            stride=(num_mma_kv * 8, 8, 1),
-                        ),
-                        Float32,
-                    )
-                    frag_S.fill(0.0)
-                    if const_expr(self.use_qwen_fp8_qk_quarter_repack):
-                        _literal_qk_mma_into_sfrag_fp8_quarter_repack(
-                            frag_S,
-                            q_regs_q0,
-                            q_smem_base_addr,
-                            k_smem_base_addr,
-                            q_smem_base_addr,
-                            lane,
-                            tidx,
-                            warp_q_idx,
-                            warp_kv_idx,
-                            subtile_base,
-                            num_mma_q,
-                            num_mma_kv,
-                        )
-                    elif const_expr(self.use_kv_repack_fp16):
-                        _literal_qk_mma_into_sfrag_qregs(
-                            frag_S,
-                            q_regs_qk,
-                            kv_repack_base_addr,
-                            lane,
-                            warp_kv_idx,
-                            subtile_base,
-                            num_mma_q,
-                            num_mma_kv,
-                            self.traits.num_mma_d_qk,
-                            tc_upcast_stride_qk,
-                        )
-                    elif const_expr(self.use_kv_repack_bf16):
-                        _literal_qk_mma_into_sfrag(
-                            frag_S,
-                            q_smem_base_addr,
-                            kv_repack_base_addr,
-                            lane,
-                            warp_q_idx,
-                            warp_kv_idx,
-                            subtile_base,
-                            num_mma_q,
-                            num_mma_kv,
-                            self.traits.num_mma_d_qk,
-                            tc_upcast_stride_qk,
-                            tc_upcast_stride_qk,
-                        )
-                    elif const_expr(self.use_paged_k_tma):
-                        k_stage_plane_offset = Int32(
-                            consume_stage_idx * kv_plane_stage_bytes
-                        )
-                        _literal_qk_mma_into_sfrag_plane_fp8_raw(
-                            frag_S,
-                            q_smem_base_addr,
-                            shared_ptr_to_u32(
-                                sKStageBytes.iterator
-                                + k_stage_plane_offset
-                                + Int32(0 * kv_plane_total_bytes)
-                            ),
-                            shared_ptr_to_u32(
-                                sKStageBytes.iterator
-                                + k_stage_plane_offset
-                                + Int32(1 * kv_plane_total_bytes)
-                            ),
-                            lane,
-                            warp_q_idx,
-                            warp_kv_idx,
-                            Int32(0)
-                            if const_expr(self.traits.num_warps_kv > 1)
-                            else subtile_base,
-                            num_mma_q,
-                            num_mma_kv,
-                            self.traits.num_mma_d_qk,
-                            tc_upcast_stride_qk,
-                            tc_upcast_stride_plane,
-                        )
-                    else:
-                        _literal_qk_mma_into_sfrag_fp8_raw_paired(
-                            frag_S,
-                            q_smem_base_addr,
-                            k_smem_base_addr,
-                            lane,
-                            warp_q_idx,
-                            warp_kv_idx,
-                            Int32(0)
-                            if const_expr(self.traits.num_warps_kv > 1)
-                            else subtile_base,
-                            num_mma_q,
-                            num_mma_kv,
-                            self.traits.num_mma_d_qk,
-                            tc_upcast_stride_qk,
-                            self.traits.upcast_stride_k,
-                    )
-                    # Exact cooperative-repack boundary mask.
-                    if const_expr(self.use_kv_repack_fp16):
-                        _mask_exact_fp8_boundary_scores(
-                            frag_S,
-                            row_valid,
-                            causal_k_limit,
-                            tile_tokens,
-                            tile_key_base,
-                            warp_kv_base,
-                            lane_pair_base,
-                            score_tile_fully_visible_i32,
-                            num_mma_q,
-                            num_mma_kv,
-                        )
-                    else:
-                        for mma_q in cutlass.range_constexpr(num_mma_q):
-                            for mma_kv in cutlass.range_constexpr(num_mma_kv):
-                                for reg_id in cutlass.range_constexpr(8):
-                                    row_slot = (reg_id % 4) // 2
-                                    key_local = (
-                                        warp_kv_base
-                                        + mma_kv * 16
-                                        + lane_pair_base
-                                        + 8 * (reg_id // 4)
-                                        + (reg_id % 2)
-                                    )
-                                    valid = row_valid[mma_q, row_slot] != 0
-                                    if valid:
-                                        valid = valid and key_local < tile_tokens
-                                    if valid:
-                                        key_pos = tile_key_base + key_local
-                                        if const_expr(self.msa_union_tile):
-                                            valid = (
-                                                valid
-                                                and self._msa_union_row_has_block(
-                                                    mMSAUnionMasks,
-                                                    work_idx,
-                                                    kv_head_idx,
-                                                    tile_base,
-                                                    q_token_local[mma_q, row_slot],
-                                                    msa_tile_first_token,
-                                                )
-                                            )
-                                        valid = (
-                                            valid
-                                            and key_pos
-                                            <= causal_k_limit[mma_q, row_slot]
-                                        )
-                                        if const_expr(self.window_left >= 0):
-                                            window_start = causal_k_limit[
-                                                mma_q, row_slot
-                                            ] - Int32(self.window_left)
-                                            window_start = cutlass.select_(
-                                                window_start > Int32(0),
-                                                window_start,
-                                                Int32(0),
-                                            )
-                                            valid = valid and key_pos >= window_start
-                                    if valid:
-                                        token_k_scale = k_scale
-                                        if const_expr(self.inline_scale_offsets is not None):
-                                            token_k_scale = token_k_scales[mma_kv, (reg_id // 4) * 2 + reg_id % 2]
-                                        frag_S[mma_q, mma_kv, reg_id] = (
-                                            frag_S[mma_q, mma_kv, reg_id] * token_k_scale
-                                        )
-                                    else:
-                                        frag_S[mma_q, mma_kv, reg_id] = Float32(
-                                            -Float32.inf
-                                        )
-                    if const_expr(self.has_relative_attention_bias):
-                        _apply_relative_attention_bias(
-                            frag_S,
-                            mRelativeAttentionBias,
-                            q_row_idx_frag,
-                            q_head_idx_frag,
-                            causal_k_limit,
-                            tile_key_base,
-                            warp_kv_base,
-                            lane_pair_base,
-                            self.inverse_softmax_scale,
-                            num_mma_q,
-                            num_mma_kv,
-                        )
-                    p_frag_scalar = (
-                        p_frag_scalar_debug
-                        if const_expr(self.debug_dump_paged_kv_extend_pscalars)
-                        else None
-                    )
-                    if const_expr(self.debug_dump_paged_kv_extend_pscalars):
-                        p_frag_scalar.fill(cutlass.BFloat16(0.0))
-                    if (
-                        const_expr(self.traits.num_warps_kv == 1)
-                        or warp_kv_base < tile_tokens
-                    ):
-                        _literal_update_mdo_states_fp32_pack_p(
-                            frag_S,
-                            o_frag,
-                            m_frag,
-                            d_frag,
-                            p_frag,
-                            score_scale_log2,
-                            num_mma_q,
-                            num_mma_kv,
-                            num_mma_d_vo,
-                            p_frag_scalar,
-                            self.use_kv_repack_fp16,
-                        )
-                else:
-                    literal_key_base = (
-                        Int32(0)
-                        if const_expr(self.traits.num_warps_kv > 1)
-                        else subtile_base
-                    )
-                    k_smem_base_addr = shared_ptr_to_u32(
-                        sKStageBytes.iterator + Int32(consume_stage_idx * k_stage_bytes)
-                    )
-                    p_frag_scalar = None
-                    if const_expr(self.use_paged_k_tma):
                         frag_S = cute.make_rmem_tensor(
-                            frag_s_layout,
+                            cute.make_layout(
+                                (num_mma_q, num_mma_kv, 8),
+                                stride=(num_mma_kv * 8, 8, 1),
+                            ),
                             Float32,
                         )
                         frag_S.fill(0.0)
-                        k_stage_plane_offset = Int32(
-                            consume_stage_idx * kv_plane_stage_bytes
+                        if const_expr(self.use_qwen_fp8_qk_quarter_repack):
+                            _literal_qk_mma_into_sfrag_fp8_quarter_repack(
+                                frag_S,
+                                q_regs_q0,
+                                q_smem_base_addr,
+                                k_smem_base_addr,
+                                q_smem_base_addr,
+                                lane,
+                                tidx,
+                                warp_q_idx,
+                                warp_kv_idx,
+                                subtile_base,
+                                num_mma_q,
+                                num_mma_kv,
+                            )
+                        elif const_expr(self.use_kv_repack_fp16):
+                            _literal_qk_mma_into_sfrag_qregs(
+                                frag_S,
+                                q_regs_qk,
+                                kv_repack_base_addr,
+                                lane,
+                                warp_kv_idx,
+                                subtile_base,
+                                num_mma_q,
+                                num_mma_kv,
+                                self.traits.num_mma_d_qk,
+                                tc_upcast_stride_qk,
+                            )
+                        elif const_expr(self.use_kv_repack_bf16):
+                            _literal_qk_mma_into_sfrag(
+                                frag_S,
+                                q_smem_base_addr,
+                                kv_repack_base_addr,
+                                lane,
+                                warp_q_idx,
+                                warp_kv_idx,
+                                subtile_base,
+                                num_mma_q,
+                                num_mma_kv,
+                                self.traits.num_mma_d_qk,
+                                tc_upcast_stride_qk,
+                                tc_upcast_stride_qk,
+                            )
+                        elif const_expr(self.use_paged_k_tma):
+                            k_stage_plane_offset = Int32(
+                                consume_stage_idx * kv_plane_stage_bytes
+                            )
+                            _literal_qk_mma_into_sfrag_plane_fp8_raw(
+                                frag_S,
+                                q_smem_base_addr,
+                                shared_ptr_to_u32(
+                                    sKStageBytes.iterator
+                                    + k_stage_plane_offset
+                                    + Int32(0 * kv_plane_total_bytes)
+                                ),
+                                shared_ptr_to_u32(
+                                    sKStageBytes.iterator
+                                    + k_stage_plane_offset
+                                    + Int32(1 * kv_plane_total_bytes)
+                                ),
+                                lane,
+                                warp_q_idx,
+                                warp_kv_idx,
+                                Int32(0)
+                                if const_expr(self.traits.num_warps_kv > 1)
+                                else subtile_base,
+                                num_mma_q,
+                                num_mma_kv,
+                                self.traits.num_mma_d_qk,
+                                tc_upcast_stride_qk,
+                                tc_upcast_stride_plane,
+                            )
+                        else:
+                            _literal_qk_mma_into_sfrag_fp8_raw_paired(
+                                frag_S,
+                                q_smem_base_addr,
+                                k_smem_base_addr,
+                                lane,
+                                warp_q_idx,
+                                warp_kv_idx,
+                                Int32(0)
+                                if const_expr(self.traits.num_warps_kv > 1)
+                                else subtile_base,
+                                num_mma_q,
+                                num_mma_kv,
+                                self.traits.num_mma_d_qk,
+                                tc_upcast_stride_qk,
+                                self.traits.upcast_stride_k,
                         )
-                        _literal_qk_mma_into_sfrag_plane_bf16(
-                            frag_S,
-                            q_smem_base_addr,
-                            shared_ptr_to_u32(
-                                sKStageBytes.iterator
-                                + k_stage_plane_offset
-                                + Int32(0 * kv_plane_total_bytes)
-                            ),
-                            shared_ptr_to_u32(
-                                sKStageBytes.iterator
-                                + k_stage_plane_offset
-                                + Int32(1 * kv_plane_total_bytes)
-                            ),
-                            shared_ptr_to_u32(
-                                sKStageBytes.iterator
-                                + k_stage_plane_offset
-                                + Int32(2 * kv_plane_total_bytes)
-                            ),
-                            shared_ptr_to_u32(
-                                sKStageBytes.iterator
-                                + k_stage_plane_offset
-                                + Int32(3 * kv_plane_total_bytes)
-                            ),
-                            lane,
-                            warp_q_idx,
-                            warp_kv_idx,
-                            literal_key_base,
-                            num_mma_q,
-                            num_mma_kv,
-                            self.traits.num_mma_d_qk,
-                            tc_upcast_stride_qk,
-                            tc_upcast_stride_plane,
-                        )
-                    else:
-                        frag_S = cute.make_rmem_tensor(
-                            frag_s_layout,
-                            Float32,
-                        )
-                        frag_S.fill(0.0)
-                        _literal_qk_mma_into_sfrag(
-                            frag_S,
-                            q_smem_base_addr,
-                            k_smem_base_addr,
-                            lane,
-                            warp_q_idx,
-                            warp_kv_idx,
-                            literal_key_base,
-                            num_mma_q,
-                            num_mma_kv,
-                            self.traits.num_mma_d_qk,
-                            tc_upcast_stride_qk,
-                            tc_upcast_stride_qk,
-                        )
-                    if const_expr(use_compact_dense_bf16_mask):
-                        if not score_tile_fully_visible:
-                            # Keep an actual warp control-flow operation in the
-                            # boundary path so PTXAS cannot if-convert the
-                            # common full-tile branch back into per-score FSELs.
-                            cute.arch.sync_warp()
-                            token_limit = tile_tokens - Int32(1)
+                        # Exact cooperative-repack boundary mask.
+                        if const_expr(self.use_kv_repack_fp16):
+                            _mask_exact_fp8_boundary_scores(
+                                frag_S,
+                                row_valid,
+                                causal_k_limit,
+                                tile_tokens,
+                                tile_key_base,
+                                warp_kv_base,
+                                lane_pair_base,
+                                score_tile_fully_visible_i32,
+                                num_mma_q,
+                                num_mma_kv,
+                            )
+                        else:
                             for mma_q in cutlass.range_constexpr(num_mma_q):
-                                limit0 = causal_k_limit[mma_q, 0] - tile_key_base
-                                limit1 = causal_k_limit[mma_q, 1] - tile_key_base
-                                limit0 = cutlass.select_(
-                                    limit0 < token_limit, limit0, token_limit
-                                )
-                                limit1 = cutlass.select_(
-                                    limit1 < token_limit, limit1, token_limit
-                                )
                                 for mma_kv in cutlass.range_constexpr(num_mma_kv):
-                                    key_pair_base = (
-                                        warp_kv_base + mma_kv * 16 + lane_pair_base
-                                    )
                                     for reg_id in cutlass.range_constexpr(8):
                                         row_slot = (reg_id % 4) // 2
-                                        row_limit = (
-                                            limit0 if row_slot == 0 else limit1
-                                        )
                                         key_local = (
-                                            key_pair_base
+                                            warp_kv_base
+                                            + mma_kv * 16
+                                            + lane_pair_base
                                             + 8 * (reg_id // 4)
                                             + (reg_id % 2)
                                         )
-                                        valid = (
-                                            row_valid[mma_q, row_slot] != Int32(0)
-                                        ) & (key_local <= row_limit)
+                                        valid = row_valid[mma_q, row_slot] != 0
+                                        if valid:
+                                            valid = valid and key_local < tile_tokens
+                                        if valid:
+                                            key_pos = tile_key_base + key_local
+                                            if const_expr(self.msa_union_tile):
+                                                valid = (
+                                                    valid
+                                                    and self._msa_union_row_has_block(
+                                                        mMSAUnionMasks,
+                                                        work_idx,
+                                                        kv_head_idx,
+                                                        tile_base,
+                                                        q_token_local[mma_q, row_slot],
+                                                        msa_tile_first_token,
+                                                    )
+                                                )
+                                            valid = (
+                                                valid
+                                                and key_pos
+                                                <= causal_k_limit[mma_q, row_slot]
+                                            )
+                                            if const_expr(self.window_left >= 0):
+                                                window_start = causal_k_limit[
+                                                    mma_q, row_slot
+                                                ] - Int32(self.window_left)
+                                                window_start = cutlass.select_(
+                                                    window_start > Int32(0),
+                                                    window_start,
+                                                    Int32(0),
+                                                )
+                                                valid = valid and key_pos >= window_start
+                                        if valid:
+                                            token_k_scale = k_scale
+                                            if const_expr(self.inline_scale_offsets is not None):
+                                                token_k_scale = token_k_scales[mma_kv, (reg_id // 4) * 2 + reg_id % 2]
+                                            frag_S[mma_q, mma_kv, reg_id] = (
+                                                frag_S[mma_q, mma_kv, reg_id] * token_k_scale
+                                            )
+                                        else:
+                                            frag_S[mma_q, mma_kv, reg_id] = Float32(
+                                                -Float32.inf
+                                            )
+                        if const_expr(self.has_relative_attention_bias):
+                            _apply_relative_attention_bias(
+                                frag_S,
+                                mRelativeAttentionBias,
+                                q_row_idx_frag,
+                                q_head_idx_frag,
+                                causal_k_limit,
+                                tile_key_base,
+                                warp_kv_base,
+                                lane_pair_base,
+                                self.inverse_softmax_scale,
+                                num_mma_q,
+                                num_mma_kv,
+                            )
+                        p_frag_scalar = (
+                            p_frag_scalar_debug
+                            if const_expr(self.debug_dump_paged_kv_extend_pscalars)
+                            else None
+                        )
+                        if const_expr(self.debug_dump_paged_kv_extend_pscalars):
+                            p_frag_scalar.fill(cutlass.BFloat16(0.0))
+                        if (
+                            const_expr(self.traits.num_warps_kv == 1)
+                            or warp_kv_base < tile_tokens
+                        ):
+                            _literal_update_mdo_states_fp32_pack_p(
+                                frag_S,
+                                o_frag,
+                                m_frag,
+                                d_frag,
+                                p_frag,
+                                score_scale_log2,
+                                num_mma_q,
+                                num_mma_kv,
+                                num_mma_d_vo,
+                                p_frag_scalar,
+                                self.use_kv_repack_fp16,
+                            )
+                    else:
+                        literal_key_base = (
+                            Int32(0)
+                            if const_expr(self.traits.num_warps_kv > 1)
+                            else subtile_base
+                        )
+                        k_smem_base_addr = shared_ptr_to_u32(
+                            sKStageBytes.iterator + Int32(consume_stage_idx * k_stage_bytes)
+                        )
+                        p_frag_scalar = None
+                        if const_expr(self.use_paged_k_tma):
+                            frag_S = cute.make_rmem_tensor(
+                                frag_s_layout,
+                                Float32,
+                            )
+                            frag_S.fill(0.0)
+                            k_stage_plane_offset = Int32(
+                                consume_stage_idx * kv_plane_stage_bytes
+                            )
+                            _literal_qk_mma_into_sfrag_plane_bf16(
+                                frag_S,
+                                q_smem_base_addr,
+                                shared_ptr_to_u32(
+                                    sKStageBytes.iterator
+                                    + k_stage_plane_offset
+                                    + Int32(0 * kv_plane_total_bytes)
+                                ),
+                                shared_ptr_to_u32(
+                                    sKStageBytes.iterator
+                                    + k_stage_plane_offset
+                                    + Int32(1 * kv_plane_total_bytes)
+                                ),
+                                shared_ptr_to_u32(
+                                    sKStageBytes.iterator
+                                    + k_stage_plane_offset
+                                    + Int32(2 * kv_plane_total_bytes)
+                                ),
+                                shared_ptr_to_u32(
+                                    sKStageBytes.iterator
+                                    + k_stage_plane_offset
+                                    + Int32(3 * kv_plane_total_bytes)
+                                ),
+                                lane,
+                                warp_q_idx,
+                                warp_kv_idx,
+                                literal_key_base,
+                                num_mma_q,
+                                num_mma_kv,
+                                self.traits.num_mma_d_qk,
+                                tc_upcast_stride_qk,
+                                tc_upcast_stride_plane,
+                            )
+                        else:
+                            frag_S = cute.make_rmem_tensor(
+                                frag_s_layout,
+                                Float32,
+                            )
+                            frag_S.fill(0.0)
+                            _literal_qk_mma_into_sfrag(
+                                frag_S,
+                                q_smem_base_addr,
+                                k_smem_base_addr,
+                                lane,
+                                warp_q_idx,
+                                warp_kv_idx,
+                                literal_key_base,
+                                num_mma_q,
+                                num_mma_kv,
+                                self.traits.num_mma_d_qk,
+                                tc_upcast_stride_qk,
+                                tc_upcast_stride_qk,
+                            )
+                        if const_expr(use_compact_dense_bf16_mask):
+                            if not score_tile_fully_visible:
+                                # Keep an actual warp control-flow operation in the
+                                # boundary path so PTXAS cannot if-convert the
+                                # common full-tile branch back into per-score FSELs.
+                                cute.arch.sync_warp()
+                                token_limit = tile_tokens - Int32(1)
+                                for mma_q in cutlass.range_constexpr(num_mma_q):
+                                    limit0 = causal_k_limit[mma_q, 0] - tile_key_base
+                                    limit1 = causal_k_limit[mma_q, 1] - tile_key_base
+                                    limit0 = cutlass.select_(
+                                        limit0 < token_limit, limit0, token_limit
+                                    )
+                                    limit1 = cutlass.select_(
+                                        limit1 < token_limit, limit1, token_limit
+                                    )
+                                    for mma_kv in cutlass.range_constexpr(num_mma_kv):
+                                        key_pair_base = (
+                                            warp_kv_base + mma_kv * 16 + lane_pair_base
+                                        )
+                                        for reg_id in cutlass.range_constexpr(8):
+                                            row_slot = (reg_id % 4) // 2
+                                            row_limit = (
+                                                limit0 if row_slot == 0 else limit1
+                                            )
+                                            key_local = (
+                                                key_pair_base
+                                                + 8 * (reg_id // 4)
+                                                + (reg_id % 2)
+                                            )
+                                            valid = (
+                                                row_valid[mma_q, row_slot] != Int32(0)
+                                            ) & (key_local <= row_limit)
+                                            frag_S[mma_q, mma_kv, reg_id] = cutlass.select_(
+                                                valid,
+                                                frag_S[mma_q, mma_kv, reg_id],
+                                                Float32(-Float32.inf),
+                                            )
+                        else:
+                            for mma_q in cutlass.range_constexpr(num_mma_q):
+                                for mma_kv in cutlass.range_constexpr(num_mma_kv):
+                                    for reg_id in cutlass.range_constexpr(8):
+                                        row_slot = (reg_id % 4) // 2
+                                        key_local = (
+                                            warp_kv_base
+                                            + mma_kv * 16
+                                            + lane_pair_base
+                                            + 8 * (reg_id // 4)
+                                            + (reg_id % 2)
+                                        )
+                                        valid = row_valid[mma_q, row_slot] != 0
+                                        if valid:
+                                            valid = valid and key_local < tile_tokens
+                                        if valid:
+                                            key_pos = tile_key_base + key_local
+                                            if const_expr(self.msa_union_tile):
+                                                valid = valid and self._msa_union_row_has_block(
+                                                    mMSAUnionMasks,
+                                                    work_idx,
+                                                    kv_head_idx,
+                                                    tile_base,
+                                                    q_token_local[mma_q, row_slot],
+                                                    msa_tile_first_token,
+                                                )
+                                            valid = (
+                                                valid
+                                                and key_pos
+                                                <= causal_k_limit[mma_q, row_slot]
+                                            )
+                                            if const_expr(self.window_left >= 0):
+                                                window_start = causal_k_limit[
+                                                    mma_q, row_slot
+                                                ] - Int32(self.window_left)
+                                                window_start = cutlass.select_(
+                                                    window_start > Int32(0),
+                                                    window_start,
+                                                    Int32(0),
+                                                )
+                                                valid = valid and key_pos >= window_start
+                                        # Keep each score selection scalar.  CUTLASS DSL 4.6
+                                        # otherwise combines the unrolled branches into b64
+                                        # selects, extending pair lifetimes and adding three
+                                        # registers to this prefill specialization.
                                         frag_S[mma_q, mma_kv, reg_id] = cutlass.select_(
                                             valid,
                                             frag_S[mma_q, mma_kv, reg_id],
                                             Float32(-Float32.inf),
                                         )
-                    else:
-                        for mma_q in cutlass.range_constexpr(num_mma_q):
-                            for mma_kv in cutlass.range_constexpr(num_mma_kv):
-                                for reg_id in cutlass.range_constexpr(8):
-                                    row_slot = (reg_id % 4) // 2
-                                    key_local = (
-                                        warp_kv_base
-                                        + mma_kv * 16
-                                        + lane_pair_base
-                                        + 8 * (reg_id // 4)
-                                        + (reg_id % 2)
-                                    )
-                                    valid = row_valid[mma_q, row_slot] != 0
-                                    if valid:
-                                        valid = valid and key_local < tile_tokens
-                                    if valid:
-                                        key_pos = tile_key_base + key_local
-                                        if const_expr(self.msa_union_tile):
-                                            valid = valid and self._msa_union_row_has_block(
-                                                mMSAUnionMasks,
-                                                work_idx,
-                                                kv_head_idx,
-                                                tile_base,
-                                                q_token_local[mma_q, row_slot],
-                                                msa_tile_first_token,
-                                            )
-                                        valid = (
-                                            valid
-                                            and key_pos
-                                            <= causal_k_limit[mma_q, row_slot]
-                                        )
-                                        if const_expr(self.window_left >= 0):
-                                            window_start = causal_k_limit[
-                                                mma_q, row_slot
-                                            ] - Int32(self.window_left)
-                                            window_start = cutlass.select_(
-                                                window_start > Int32(0),
-                                                window_start,
-                                                Int32(0),
-                                            )
-                                            valid = valid and key_pos >= window_start
-                                    # Keep each score selection scalar.  CUTLASS DSL 4.6
-                                    # otherwise combines the unrolled branches into b64
-                                    # selects, extending pair lifetimes and adding three
-                                    # registers to this prefill specialization.
-                                    frag_S[mma_q, mma_kv, reg_id] = cutlass.select_(
-                                        valid,
-                                        frag_S[mma_q, mma_kv, reg_id],
-                                        Float32(-Float32.inf),
-                                    )
 
-                    if const_expr(self.debug_dump_paged_kv_tma_s):
-                        if work_idx == Int32(0) and kv_head_idx == Int32(0):
-                            _dump_s_frag_tile(
-                                mO,
+                        if const_expr(self.debug_dump_paged_kv_tma_s):
+                            if work_idx == Int32(0) and kv_head_idx == Int32(0):
+                                _dump_s_frag_tile(
+                                    mO,
+                                    frag_S,
+                                    lane,
+                                    warp_q_idx,
+                                    warp_kv_idx,
+                                    num_mma_q,
+                                    num_mma_kv,
+                                    packed_tile_rows,
+                                    tile_tokens,
+                                )
+                            _exit_thread()
+
+                        if const_expr(self.has_relative_attention_bias):
+                            _apply_relative_attention_bias(
                                 frag_S,
-                                lane,
-                                warp_q_idx,
-                                warp_kv_idx,
+                                mRelativeAttentionBias,
+                                q_row_idx_frag,
+                                q_head_idx_frag,
+                                causal_k_limit,
+                                tile_key_base,
+                                warp_kv_base,
+                                lane_pair_base,
+                                self.inverse_softmax_scale,
                                 num_mma_q,
                                 num_mma_kv,
-                                packed_tile_rows,
-                                tile_tokens,
+                            )
+                        p_frag_scalar = (
+                            p_frag_scalar_debug
+                            if const_expr(self.debug_dump_paged_kv_extend_pscalars)
+                            else None
+                        )
+                        if const_expr(self.debug_dump_paged_kv_extend_pscalars):
+                            p_frag_scalar.fill(cutlass.BFloat16(0.0))
+                        _literal_update_mdo_states_fp32_pack_p(
+                            frag_S,
+                            o_frag,
+                            m_frag,
+                            d_frag,
+                            p_frag,
+                            score_scale_log2,
+                            num_mma_q,
+                            num_mma_kv,
+                            num_mma_d_vo,
+                            p_frag_scalar,
+                            self.use_kv_repack,
+                        )
+                    if const_expr(self.debug_dump_paged_kv_pregs):
+                        if (
+                            work_idx == Int32(0)
+                            and kv_head_idx == Int32(0)
+                            and warp_q_idx == Int32(0)
+                            and warp_kv_idx == Int32(0)
+                        ):
+                            mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
+                            _dump_p_frag_regs_raw(
+                                mDebugU32,
+                                p_frag,
+                                lane,
+                            )
+                        _exit_thread()
+                    if const_expr(self.debug_dump_paged_kv_sregs):
+                        if (
+                            work_idx == Int32(0)
+                            and kv_head_idx == Int32(0)
+                            and warp_q_idx == Int32(0)
+                            and warp_kv_idx == Int32(0)
+                        ):
+                            mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
+                            _dump_s_frag_regs_raw(
+                                mDebugU32,
+                                frag_S,
+                                lane,
+                            )
+                        _exit_thread()
+                    if const_expr(self.debug_dump_paged_kv_extend_sregs):
+                        if (
+                            work_idx == Int32(0)
+                            and kv_head_idx == Int32(0)
+                            and tile_base == chunk_start
+                        ):
+                            mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
+                            lane_words = num_mma_q * num_mma_kv * 8
+                            dst_word_offset = (
+                                (warp_q_idx * Int32(self.traits.num_warps_kv) + warp_kv_idx)
+                                * Int32(32)
+                                * lane_words
+                            )
+                            _dump_s_frag_regs_raw_offset(
+                                mDebugU32,
+                                frag_S,
+                                lane,
+                                dst_word_offset,
+                            )
+                        _exit_thread()
+                    for mma_q in cutlass.range_constexpr(num_mma_q):
+                        for mma_kv in cutlass.range_constexpr(num_mma_kv):
+                            if const_expr(self.use_kv_repack_fp16):
+                                d0, d1 = f16_rowsum_m16k16_f32(
+                                    d_frag[mma_q, 0],
+                                    d_frag[mma_q, 1],
+                                    p_frag[mma_q, mma_kv, 0],
+                                    p_frag[mma_q, mma_kv, 1],
+                                    p_frag[mma_q, mma_kv, 2],
+                                    p_frag[mma_q, mma_kv, 3],
+                                )
+                            else:
+                                d0, d1 = bf16_rowsum_m16k16_f32(
+                                    d_frag[mma_q, 0],
+                                    d_frag[mma_q, 1],
+                                    p_frag[mma_q, mma_kv, 0],
+                                    p_frag[mma_q, mma_kv, 1],
+                                    p_frag[mma_q, mma_kv, 2],
+                                    p_frag[mma_q, mma_kv, 3],
+                                )
+                            d_frag[mma_q, 0] = d0
+                            d_frag[mma_q, 1] = d1
+                    # Preserve the unscaled softmax denominator, then fold each
+                    # token's V descale into P, before the existing tensor-core PV.
+                    if const_expr(self.inline_scale_offsets is not None):
+                        for mma_kv in cutlass.range_constexpr(num_mma_kv):
+                            for pair in cutlass.range_constexpr(2):
+                                key_local = warp_kv_base + mma_kv * 16 + lane_pair_base + pair * 8
+                                vs0, vs1 = Float32(0.0), Float32(0.0)
+                                if const_expr(self.use_staged_inline_scales):
+                                    if key_local < tile_tokens:
+                                        vs0 = Float32(
+                                            sVScale[key_local, kv_head_idx, consume_stage_idx]
+                                        )
+                                    if key_local + 1 < tile_tokens:
+                                        vs1 = Float32(
+                                            sVScale[
+                                                key_local + 1,
+                                                kv_head_idx,
+                                                consume_stage_idx,
+                                            ]
+                                        )
+                                else:
+                                    if key_local < tile_tokens:
+                                        vs0 = self._inline_scale(
+                                            mVBytes, scale_page, scale_row + key_local,
+                                            kv_head_idx, v_page_stride_bytes, v_token_stride_bytes,
+                                            self.inline_scale_offsets[1])
+                                    if key_local + 1 < tile_tokens:
+                                        vs1 = self._inline_scale(
+                                            mVBytes, scale_page, scale_row + key_local + 1,
+                                            kv_head_idx, v_page_stride_bytes, v_token_stride_bytes,
+                                            self.inline_scale_offsets[1])
+                                for mma_q in cutlass.range_constexpr(num_mma_q):
+                                    for row_slot in cutlass.range_constexpr(2):
+                                        index = row_slot + pair * 2
+                                        p0, p1 = bfloat2_to_float2_scaled(
+                                            p_frag[mma_q, mma_kv, index], Float32(1.0))
+                                        p_frag[mma_q, mma_kv, index] = pack_f32x2_to_bfloat2(
+                                            p0 * vs0, p1 * vs1)
+                    # Inactive KV warps have zero P for this tile and skip the
+                    # softmax update. Preserve their accumulated earlier-page state.
+
+                    if const_expr(self.debug_dump_paged_kv_extend_state):
+                        if (
+                            work_idx == Int32(0)
+                            and kv_head_idx == Int32(0)
+                            and tile_base == chunk_start
+                        ):
+                            dump_base = (
+                                warp_q_idx * Int32(self.traits.num_warps_kv) + warp_kv_idx
+                            ) * Int32(4)
+                            if lane == Int32(0):
+                                mLSE[dump_base + 0, 0] = m_frag[0, 0]
+                                mLSE[dump_base + 1, 0] = d_frag[0, 0]
+                                mLSE[dump_base + 2, 0] = m_frag[0, 1]
+                                mLSE[dump_base + 3, 0] = d_frag[0, 1]
+                        _exit_thread()
+                    if const_expr(self.debug_dump_paged_kv_extend_pregs):
+                        if (
+                            work_idx == Int32(0)
+                            and kv_head_idx == Int32(0)
+                            and tile_base == chunk_start
+                        ):
+                            mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
+                            lane_words = num_mma_kv * 4
+                            dst_idx = (
+                                (warp_q_idx * Int32(self.traits.num_warps_kv) + warp_kv_idx)
+                                * Int32(32)
+                                + lane
+                            ) * lane_words
+                            for mma_kv in cutlass.range_constexpr(num_mma_kv):
+                                word_base = dst_idx + mma_kv * 4
+                                mDebugU32[word_base + 0] = p_frag[0, mma_kv, 0]
+                                mDebugU32[word_base + 1] = p_frag[0, mma_kv, 1]
+                                mDebugU32[word_base + 2] = p_frag[0, mma_kv, 2]
+                                mDebugU32[word_base + 3] = p_frag[0, mma_kv, 3]
+                        _exit_thread()
+                    if const_expr(self.debug_dump_paged_kv_extend_pscalars):
+                        if (
+                            work_idx == Int32(0)
+                            and kv_head_idx == Int32(0)
+                            and tile_base == chunk_start
+                        ):
+                            mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
+                            lane_words = num_mma_q * num_mma_kv * 4
+                            dst_word_offset = (
+                                (warp_q_idx * Int32(self.traits.num_warps_kv) + warp_kv_idx)
+                                * Int32(32)
+                                * lane_words
+                            )
+                            _dump_flat_u32_words_offset(
+                                mDebugU32,
+                                cute.flatten(
+                                    cute.recast_tensor(p_frag_scalar_debug, cutlass.Uint32)
+                                ),
+                                dst_word_offset,
+                                lane,
+                                Int32(32),
                             )
                         _exit_thread()
 
-                    if const_expr(self.has_relative_attention_bias):
-                        _apply_relative_attention_bias(
-                            frag_S,
-                            mRelativeAttentionBias,
-                            q_row_idx_frag,
-                            q_head_idx_frag,
-                            causal_k_limit,
-                            tile_key_base,
-                            warp_kv_base,
-                            lane_pair_base,
-                            self.inverse_softmax_scale,
-                            num_mma_q,
-                            num_mma_kv,
-                        )
-                    p_frag_scalar = (
-                        p_frag_scalar_debug
-                        if const_expr(self.debug_dump_paged_kv_extend_pscalars)
-                        else None
-                    )
-                    if const_expr(self.debug_dump_paged_kv_extend_pscalars):
-                        p_frag_scalar.fill(cutlass.BFloat16(0.0))
-                    _literal_update_mdo_states_fp32_pack_p(
-                        frag_S,
-                        o_frag,
-                        m_frag,
-                        d_frag,
-                        p_frag,
-                        score_scale_log2,
-                        num_mma_q,
-                        num_mma_kv,
-                        num_mma_d_vo,
-                        p_frag_scalar,
-                        self.use_kv_repack,
-                    )
-                if const_expr(self.debug_dump_paged_kv_pregs):
-                    if (
-                        work_idx == Int32(0)
-                        and kv_head_idx == Int32(0)
-                        and warp_q_idx == Int32(0)
-                        and warp_kv_idx == Int32(0)
+                    if const_expr(
+                        self.use_paged_k_tma and not self.use_paged_kv_tma_fp8_raw_issue
                     ):
-                        mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
-                        _dump_p_frag_regs_raw(
-                            mDebugU32,
-                            p_frag,
-                            lane,
-                        )
-                    _exit_thread()
-                if const_expr(self.debug_dump_paged_kv_sregs):
-                    if (
-                        work_idx == Int32(0)
-                        and kv_head_idx == Int32(0)
-                        and warp_q_idx == Int32(0)
-                        and warp_kv_idx == Int32(0)
-                    ):
-                        mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
-                        _dump_s_frag_regs_raw(
-                            mDebugU32,
-                            frag_S,
-                            lane,
-                        )
-                    _exit_thread()
-                if const_expr(self.debug_dump_paged_kv_extend_sregs):
-                    if (
-                        work_idx == Int32(0)
-                        and kv_head_idx == Int32(0)
-                        and tile_base == chunk_start
-                    ):
-                        mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
-                        lane_words = num_mma_q * num_mma_kv * 8
-                        dst_word_offset = (
-                            (warp_q_idx * Int32(self.traits.num_warps_kv) + warp_kv_idx)
-                            * Int32(32)
-                            * lane_words
-                        )
-                        _dump_s_frag_regs_raw_offset(
-                            mDebugU32,
-                            frag_S,
-                            lane,
-                            dst_word_offset,
-                        )
-                    _exit_thread()
-                for mma_q in cutlass.range_constexpr(num_mma_q):
-                    for mma_kv in cutlass.range_constexpr(num_mma_kv):
-                        if const_expr(self.use_kv_repack_fp16):
-                            d0, d1 = f16_rowsum_m16k16_f32(
-                                d_frag[mma_q, 0],
-                                d_frag[mma_q, 1],
-                                p_frag[mma_q, mma_kv, 0],
-                                p_frag[mma_q, mma_kv, 1],
-                                p_frag[mma_q, mma_kv, 2],
-                                p_frag[mma_q, mma_kv, 3],
+                        cute.arch.fence_view_async_shared()
+                        pipeline_k.consumer_release(kv_consumer_state)
+
+                    next_tile_base = prefetch_base
+                    next_tile_tokens = Int32(0)
+                    next_page_idx = Int32(0)
+                    next_page_id = Int32(0)
+                    if const_expr(not self.use_paged_k_tma):
+                        # Every query warp reads the same K stage.  Do not let an
+                        # early warp recycle it while another warp is still in QK.
+                        cute.arch.sync_threads()
+                        if const_expr(self.traits.num_warps_kv > 1):
+                            if next_tile_base < chunk_end:
+                                next_tile_limit = cutlass.select_(
+                                    next_tile_base + stage_tile_rows < chunk_end,
+                                    next_tile_base + stage_tile_rows,
+                                    chunk_end,
+                                )
+                                next_tile_tokens = next_tile_limit - next_tile_base
+                                next_page_idx = self._tile_page_idx(
+                                    mQ2KIndices,
+                                    mMSAUnionBlocks,
+                                    work_idx,
+                                    kv_head_idx,
+                                    msa_q_row_idx,
+                                    next_tile_base,
+                                    page_size,
+                                )
+                                if const_expr(self.msa_block_sparse):
+                                    next_page_id = mPageTable[request_idx, next_page_idx]
+                                self._async_copy_paged_tile_permuted_128b(
+                                    mKBytes,
+                                    mPageTable,
+                                    request_idx,
+                                    next_tile_base,
+                                    next_page_idx,
+                                    kv_head_idx,
+                                    mKCache.shape[2],
+                                    k_row_bytes,
+                                    k_page_stride_bytes,
+                                    k_token_stride_bytes,
+                                    k_head_stride_bytes,
+                                    sKStageBytes,
+                                    Int32(consume_stage_idx * k_stage_bytes),
+                                    lane,
+                                    warp_linear_idx,
+                                    next_tile_tokens,
+                                    self.traits.upcast_stride_k,
+                                    False,
+                                    next_page_id if const_expr(self.msa_block_sparse) else None,
+                                )
+                                if const_expr(self.use_staged_inline_scales):
+                                    self._async_copy_inline_scale_tile_128b(
+                                        mKBytes,
+                                        next_page_id,
+                                        next_tile_base,
+                                        k_page_stride_bytes,
+                                        self.inline_scale_offsets[0],
+                                        sKScaleBytes,
+                                        Int32(consume_stage_idx * scale_stage_bytes),
+                                        tidx,
+                                        next_tile_tokens,
+                                    )
+                        elif const_expr(self.traits.num_warps_kv == 1):
+                            if next_tile_base < chunk_end:
+                                next_tile_limit = cutlass.select_(
+                                    next_tile_base + stage_tile_rows < chunk_end,
+                                    next_tile_base + stage_tile_rows,
+                                    chunk_end,
+                                )
+                                next_tile_tokens = next_tile_limit - next_tile_base
+                                next_page_idx = self._tile_page_idx(
+                                    mQ2KIndices,
+                                    mMSAUnionBlocks,
+                                    work_idx,
+                                    kv_head_idx,
+                                    msa_q_row_idx,
+                                    next_tile_base,
+                                    page_size,
+                                )
+                                if const_expr(self.msa_block_sparse):
+                                    next_page_id = mPageTable[request_idx, next_page_idx]
+                                self._async_copy_paged_tile_permuted_128b(
+                                    mKBytes,
+                                    mPageTable,
+                                    request_idx,
+                                    next_tile_base,
+                                    next_page_idx,
+                                    kv_head_idx,
+                                    mKCache.shape[2],
+                                    k_row_bytes,
+                                    k_page_stride_bytes,
+                                    k_token_stride_bytes,
+                                    k_head_stride_bytes,
+                                    sKStageBytes,
+                                    Int32(consume_stage_idx * k_stage_bytes),
+                                    lane,
+                                    warp_linear_idx,
+                                    next_tile_tokens,
+                                    self.traits.upcast_stride_k,
+                                    False,
+                                    next_page_id if const_expr(self.msa_block_sparse) else None,
+                                )
+                                if const_expr(self.use_staged_inline_scales):
+                                    self._async_copy_inline_scale_tile_128b(
+                                        mKBytes,
+                                        next_page_id,
+                                        next_tile_base,
+                                        k_page_stride_bytes,
+                                        self.inline_scale_offsets[0],
+                                        sKScaleBytes,
+                                        Int32(consume_stage_idx * scale_stage_bytes),
+                                        tidx,
+                                        next_tile_tokens,
+                                    )
+
+                    if const_expr(self.use_paged_v_tma):
+                        if const_expr(self.use_paged_kv_tma_fp8_raw_issue):
+                            cute.arch.mbarrier_wait(
+                                mbar_ptr_V + kv_consumer_state.index,
+                                phase=kv_consumer_state.phase,
                             )
                         else:
-                            d0, d1 = bf16_rowsum_m16k16_f32(
-                                d_frag[mma_q, 0],
-                                d_frag[mma_q, 1],
-                                p_frag[mma_q, mma_kv, 0],
-                                p_frag[mma_q, mma_kv, 1],
-                                p_frag[mma_q, mma_kv, 2],
-                                p_frag[mma_q, mma_kv, 3],
+                            pipeline_v.consumer_wait(
+                                kv_consumer_state,
+                                pipeline_v.consumer_try_wait(kv_consumer_state),
                             )
-                        d_frag[mma_q, 0] = d0
-                        d_frag[mma_q, 1] = d1
-                # Preserve the unscaled softmax denominator, then fold each
-                # token's V descale into P, before the existing tensor-core PV.
-                if const_expr(self.inline_scale_offsets is not None):
-                    for mma_kv in cutlass.range_constexpr(num_mma_kv):
-                        for pair in cutlass.range_constexpr(2):
-                            key_local = warp_kv_base + mma_kv * 16 + lane_pair_base + pair * 8
-                            vs0, vs1 = Float32(0.0), Float32(0.0)
-                            if const_expr(self.use_staged_inline_scales):
-                                if key_local < tile_tokens:
-                                    vs0 = Float32(
-                                        sVScale[key_local, kv_head_idx, consume_stage_idx]
-                                    )
-                                if key_local + 1 < tile_tokens:
-                                    vs1 = Float32(
-                                        sVScale[
-                                            key_local + 1,
-                                            kv_head_idx,
-                                            consume_stage_idx,
-                                        ]
-                                    )
-                            else:
-                                if key_local < tile_tokens:
-                                    vs0 = self._inline_scale(
-                                        mVBytes, scale_page, scale_row + key_local,
-                                        kv_head_idx, v_page_stride_bytes, v_token_stride_bytes,
-                                        self.inline_scale_offsets[1])
-                                if key_local + 1 < tile_tokens:
-                                    vs1 = self._inline_scale(
-                                        mVBytes, scale_page, scale_row + key_local + 1,
-                                        kv_head_idx, v_page_stride_bytes, v_token_stride_bytes,
-                                        self.inline_scale_offsets[1])
-                            for mma_q in cutlass.range_constexpr(num_mma_q):
-                                for row_slot in cutlass.range_constexpr(2):
-                                    index = row_slot + pair * 2
-                                    p0, p1 = bfloat2_to_float2_scaled(
-                                        p_frag[mma_q, mma_kv, index], Float32(1.0))
-                                    p_frag[mma_q, mma_kv, index] = pack_f32x2_to_bfloat2(
-                                        p0 * vs0, p1 * vs1)
-                # Inactive KV warps have zero P for this tile and skip the
-                # softmax update. Preserve their accumulated earlier-page state.
-
-                if const_expr(self.debug_dump_paged_kv_extend_state):
-                    if (
-                        work_idx == Int32(0)
-                        and kv_head_idx == Int32(0)
-                        and tile_base == chunk_start
-                    ):
-                        dump_base = (
-                            warp_q_idx * Int32(self.traits.num_warps_kv) + warp_kv_idx
-                        ) * Int32(4)
-                        if lane == Int32(0):
-                            mLSE[dump_base + 0, 0] = m_frag[0, 0]
-                            mLSE[dump_base + 1, 0] = d_frag[0, 0]
-                            mLSE[dump_base + 2, 0] = m_frag[0, 1]
-                            mLSE[dump_base + 3, 0] = d_frag[0, 1]
-                    _exit_thread()
-                if const_expr(self.debug_dump_paged_kv_extend_pregs):
-                    if (
-                        work_idx == Int32(0)
-                        and kv_head_idx == Int32(0)
-                        and tile_base == chunk_start
-                    ):
-                        mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
-                        lane_words = num_mma_kv * 4
-                        dst_idx = (
-                            (warp_q_idx * Int32(self.traits.num_warps_kv) + warp_kv_idx)
-                            * Int32(32)
-                            + lane
-                        ) * lane_words
-                        for mma_kv in cutlass.range_constexpr(num_mma_kv):
-                            word_base = dst_idx + mma_kv * 4
-                            mDebugU32[word_base + 0] = p_frag[0, mma_kv, 0]
-                            mDebugU32[word_base + 1] = p_frag[0, mma_kv, 1]
-                            mDebugU32[word_base + 2] = p_frag[0, mma_kv, 2]
-                            mDebugU32[word_base + 3] = p_frag[0, mma_kv, 3]
-                    _exit_thread()
-                if const_expr(self.debug_dump_paged_kv_extend_pscalars):
-                    if (
-                        work_idx == Int32(0)
-                        and kv_head_idx == Int32(0)
-                        and tile_base == chunk_start
-                    ):
-                        mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
-                        lane_words = num_mma_q * num_mma_kv * 4
-                        dst_word_offset = (
-                            (warp_q_idx * Int32(self.traits.num_warps_kv) + warp_kv_idx)
-                            * Int32(32)
-                            * lane_words
-                        )
-                        _dump_flat_u32_words_offset(
-                            mDebugU32,
-                            cute.flatten(
-                                cute.recast_tensor(p_frag_scalar_debug, cutlass.Uint32)
+                    elif const_expr(self.use_paged_k_tma):
+                        cute.arch.cp_async_wait_group(0)
+                        cute.arch.sync_threads()
+                    if const_expr(self.use_kv_repack):
+                        _repack_fp8_tile_to_16b(
+                            shared_ptr_to_u32(
+                                sVStageBytes.iterator
+                                + Int32(consume_stage_idx * v_stage_bytes)
                             ),
-                            dst_word_offset,
-                            lane,
-                            Int32(32),
+                            kv_repack_base_addr,
+                            tidx,
+                            self.stage_tile_rows,
+                            self.traits.head_dim_vo,
+                            self.traits.num_threads,
+                            self.use_kv_repack_fp16,
                         )
-                    _exit_thread()
+                        cute.arch.sync_threads()
 
-                if const_expr(
-                    self.use_paged_k_tma and not self.use_paged_kv_tma_fp8_raw_issue
-                ):
-                    cute.arch.fence_view_async_shared()
-                    pipeline_k.consumer_release(kv_consumer_state)
-
-                next_tile_base = prefetch_base
-                next_tile_tokens = Int32(0)
-                next_page_idx = Int32(0)
-                next_page_id = Int32(0)
-                if const_expr(not self.use_paged_k_tma):
-                    # Every query warp reads the same K stage.  Do not let an
-                    # early warp recycle it while another warp is still in QK.
-                    cute.arch.sync_threads()
-                    if const_expr(self.traits.num_warps_kv > 1):
-                        if next_tile_base < chunk_end:
-                            next_tile_limit = cutlass.select_(
-                                next_tile_base + stage_tile_rows < chunk_end,
-                                next_tile_base + stage_tile_rows,
-                                chunk_end,
+                    if const_expr(self.debug_dump_paged_kv_pvregs):
+                        if (
+                            work_idx == Int32(0)
+                            and kv_head_idx == Int32(0)
+                            and warp_q_idx == Int32(0)
+                            and warp_kv_idx == Int32(0)
+                        ):
+                            mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
+                            pv_row_base = (
+                                Int32(0)
+                                if const_expr(self.traits.num_warps_kv > 1)
+                                else subtile_base
                             )
-                            next_tile_tokens = next_tile_limit - next_tile_base
-                            next_page_idx = self._tile_page_idx(
-                                mQ2KIndices,
-                                mMSAUnionBlocks,
-                                work_idx,
-                                kv_head_idx,
-                                msa_q_row_idx,
-                                next_tile_base,
-                                page_size,
-                            )
-                            if const_expr(self.msa_block_sparse):
-                                next_page_id = mPageTable[request_idx, next_page_idx]
-                            self._async_copy_paged_tile_permuted_128b(
-                                mKBytes,
-                                mPageTable,
-                                request_idx,
-                                next_tile_base,
-                                next_page_idx,
-                                kv_head_idx,
-                                mKCache.shape[2],
-                                k_row_bytes,
-                                k_page_stride_bytes,
-                                k_token_stride_bytes,
-                                k_head_stride_bytes,
-                                sKStageBytes,
-                                Int32(consume_stage_idx * k_stage_bytes),
-                                lane,
-                                warp_linear_idx,
-                                next_tile_tokens,
-                                self.traits.upcast_stride_k,
-                                False,
-                                next_page_id if const_expr(self.msa_block_sparse) else None,
-                            )
-                            if const_expr(self.use_staged_inline_scales):
-                                self._async_copy_inline_scale_tile_128b(
-                                    mKBytes,
-                                    next_page_id,
-                                    next_tile_base,
-                                    k_page_stride_bytes,
-                                    self.inline_scale_offsets[0],
-                                    sKScaleBytes,
-                                    Int32(consume_stage_idx * scale_stage_bytes),
-                                    tidx,
-                                    next_tile_tokens,
-                                )
-                    elif const_expr(self.traits.num_warps_kv == 1):
-                        if next_tile_base < chunk_end:
-                            next_tile_limit = cutlass.select_(
-                                next_tile_base + stage_tile_rows < chunk_end,
-                                next_tile_base + stage_tile_rows,
-                                chunk_end,
-                            )
-                            next_tile_tokens = next_tile_limit - next_tile_base
-                            next_page_idx = self._tile_page_idx(
-                                mQ2KIndices,
-                                mMSAUnionBlocks,
-                                work_idx,
-                                kv_head_idx,
-                                msa_q_row_idx,
-                                next_tile_base,
-                                page_size,
-                            )
-                            if const_expr(self.msa_block_sparse):
-                                next_page_id = mPageTable[request_idx, next_page_idx]
-                            self._async_copy_paged_tile_permuted_128b(
-                                mKBytes,
-                                mPageTable,
-                                request_idx,
-                                next_tile_base,
-                                next_page_idx,
-                                kv_head_idx,
-                                mKCache.shape[2],
-                                k_row_bytes,
-                                k_page_stride_bytes,
-                                k_token_stride_bytes,
-                                k_head_stride_bytes,
-                                sKStageBytes,
-                                Int32(consume_stage_idx * k_stage_bytes),
-                                lane,
-                                warp_linear_idx,
-                                next_tile_tokens,
-                                self.traits.upcast_stride_k,
-                                False,
-                                next_page_id if const_expr(self.msa_block_sparse) else None,
-                            )
-                            if const_expr(self.use_staged_inline_scales):
-                                self._async_copy_inline_scale_tile_128b(
-                                    mKBytes,
-                                    next_page_id,
-                                    next_tile_base,
-                                    k_page_stride_bytes,
-                                    self.inline_scale_offsets[0],
-                                    sKScaleBytes,
-                                    Int32(consume_stage_idx * scale_stage_bytes),
-                                    tidx,
-                                    next_tile_tokens,
-                                )
-
-                if const_expr(self.use_paged_v_tma):
-                    if const_expr(self.use_paged_kv_tma_fp8_raw_issue):
-                        cute.arch.mbarrier_wait(
-                            mbar_ptr_V + kv_consumer_state.index,
-                            phase=kv_consumer_state.phase,
-                        )
-                    else:
-                        pipeline_v.consumer_wait(
-                            kv_consumer_state,
-                            pipeline_v.consumer_try_wait(kv_consumer_state),
-                        )
-                elif const_expr(self.use_paged_k_tma):
-                    cute.arch.cp_async_wait_group(0)
-                    cute.arch.sync_threads()
-                if const_expr(self.use_kv_repack):
-                    _repack_fp8_tile_to_16b(
-                        shared_ptr_to_u32(
-                            sVStageBytes.iterator
-                            + Int32(consume_stage_idx * v_stage_bytes)
-                        ),
-                        kv_repack_base_addr,
-                        tidx,
-                        self.stage_tile_rows,
-                        self.traits.head_dim_vo,
-                        self.traits.num_threads,
-                        self.use_kv_repack_fp16,
-                    )
-                    cute.arch.sync_threads()
-
-                if const_expr(self.debug_dump_paged_kv_pvregs):
-                    if (
-                        work_idx == Int32(0)
-                        and kv_head_idx == Int32(0)
-                        and warp_q_idx == Int32(0)
-                        and warp_kv_idx == Int32(0)
-                    ):
-                        mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
-                        pv_row_base = (
-                            Int32(0)
-                            if const_expr(self.traits.num_warps_kv > 1)
-                            else subtile_base
-                        )
-                        if const_expr(self.kv_is_fp8):
-                            if const_expr(self.use_paged_v_tma):
+                            if const_expr(self.kv_is_fp8):
+                                if const_expr(self.use_paged_v_tma):
+                                    v_stage_plane_offset = Int32(
+                                        consume_stage_idx * kv_plane_stage_bytes
+                                    )
+                                    _literal_pv_mma_into_ofrag_plane_fp8_raw(
+                                        o_frag,
+                                        p_frag,
+                                        shared_ptr_to_u32(
+                                            sVStageBytes.iterator
+                                            + v_stage_plane_offset
+                                            + Int32(0 * kv_plane_total_bytes)
+                                        ),
+                                        shared_ptr_to_u32(
+                                            sVStageBytes.iterator
+                                            + v_stage_plane_offset
+                                            + Int32(1 * kv_plane_total_bytes)
+                                        ),
+                                        lane,
+                                        warp_kv_idx,
+                                        pv_row_base,
+                                        num_mma_q,
+                                        num_mma_kv,
+                                        num_mma_d_vo,
+                                        tc_upcast_stride_plane,
+                                        v_scale,
+                                        mDebugU32,
+                                    )
+                                else:
+                                    _literal_pv_mma_into_ofrag_fp8_raw(
+                                        o_frag,
+                                        p_frag,
+                                        shared_ptr_to_u32(
+                                            sVStageBytes.iterator
+                                            + Int32(consume_stage_idx * v_stage_bytes)
+                                        ),
+                                        lane,
+                                        warp_kv_idx,
+                                        pv_row_base,
+                                        num_mma_q,
+                                        num_mma_kv,
+                                        num_mma_d_vo,
+                                        tc_upcast_stride_vo,
+                                        v_scale,
+                                        mDebugU32,
+                                    )
+                            elif const_expr(self.use_paged_v_tma):
                                 v_stage_plane_offset = Int32(
                                     consume_stage_idx * kv_plane_stage_bytes
                                 )
-                                _literal_pv_mma_into_ofrag_plane_fp8_raw(
+                                _literal_pv_mma_into_ofrag_plane_bf16_packed(
                                     o_frag,
                                     p_frag,
                                     shared_ptr_to_u32(
@@ -6997,6 +8086,16 @@ class PagedForwardKernel:
                                         + v_stage_plane_offset
                                         + Int32(1 * kv_plane_total_bytes)
                                     ),
+                                    shared_ptr_to_u32(
+                                        sVStageBytes.iterator
+                                        + v_stage_plane_offset
+                                        + Int32(2 * kv_plane_total_bytes)
+                                    ),
+                                    shared_ptr_to_u32(
+                                        sVStageBytes.iterator
+                                        + v_stage_plane_offset
+                                        + Int32(3 * kv_plane_total_bytes)
+                                    ),
                                     lane,
                                     warp_kv_idx,
                                     pv_row_base,
@@ -7008,7 +8107,7 @@ class PagedForwardKernel:
                                     mDebugU32,
                                 )
                             else:
-                                _literal_pv_mma_into_ofrag_fp8_raw(
+                                _literal_pv_mma_into_ofrag_bf16_packed(
                                     o_frag,
                                     p_frag,
                                     shared_ptr_to_u32(
@@ -7023,9 +8122,174 @@ class PagedForwardKernel:
                                     num_mma_d_vo,
                                     tc_upcast_stride_vo,
                                     v_scale,
+                                    True,
                                     mDebugU32,
                                 )
+                        _exit_thread()
+
+                    if const_expr(self.debug_dump_paged_kv_svwords):
+                        if work_idx == Int32(0) and kv_head_idx == Int32(0):
+                            mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
+                            _dump_flat_u32_words(
+                                mDebugU32,
+                                cute.recast_tensor(
+                                    sV[None, None, consume_stage_idx],
+                                    cutlass.Uint32,
+                                ),
+                                tidx,
+                                self.traits.num_threads,
+                            )
+                        _exit_thread()
+
+                    if const_expr(self.debug_dump_paged_kv_planewords):
+                        if work_idx == Int32(0) and kv_head_idx == Int32(0):
+                            mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
+                            _dump_plane_stage_words_u32(
+                                mDebugU32,
+                                sVStageBytes,
+                                consume_stage_idx,
+                                kv_plane_stage_bytes,
+                                kv_plane_total_bytes,
+                                self.kv_tma_plane_count,
+                                tidx,
+                                self.traits.num_threads,
+                            )
+                        _exit_thread()
+
+                    if const_expr(self.use_native_fp8_pv_mma):
+                        v_smem_base_addr = shared_ptr_to_u32(
+                            sVStageBytes.iterator + Int32(consume_stage_idx * v_stage_bytes)
+                        )
+                        _literal_pv_mma_into_ofrag_mxfp8_raw(
+                            o_frag,
+                            p_frag,
+                            v_smem_base_addr,
+                            lane,
+                            warp_kv_idx,
+                            Int32(0)
+                            if const_expr(self.traits.num_warps_kv > 1)
+                            else subtile_base,
+                            num_mma_q,
+                            num_mma_kv,
+                            num_mma_d_vo,
+                            self.traits.upcast_stride_v,
+                            v_scale,
+                        )
+                    elif const_expr(self.kv_is_fp8):
+                        v_smem_base_addr = shared_ptr_to_u32(
+                            sVStageBytes.iterator + Int32(consume_stage_idx * v_stage_bytes)
+                        )
+                        if const_expr(self.use_qwen_fp8_pv_repack):
+                            _literal_pv_mma_into_ofrag_fp8_quarter_repack(
+                                o_frag,
+                                p_frag,
+                                v_smem_base_addr,
+                                q_smem_base_addr,
+                                lane,
+                                tidx,
+                                warp_kv_idx,
+                                subtile_base,
+                                num_mma_q,
+                                num_mma_kv,
+                                v_scale,
+                            )
+                        elif const_expr(self.use_kv_repack):
+                            if const_expr(self.use_kv_repack_fp16):
+                                _literal_pv_mma_into_ofrag_bf16_packed(
+                                    o_frag,
+                                    p_frag,
+                                    kv_repack_base_addr,
+                                    lane,
+                                    warp_kv_idx,
+                                    subtile_base,
+                                    num_mma_q,
+                                    num_mma_kv,
+                                    num_mma_d_vo,
+                                    tc_upcast_stride_vo,
+                                    v_scale,
+                                    False,
+                                )
+                            else:
+                                _literal_pv_mma_into_ofrag_bf16_packed(
+                                    o_frag,
+                                    p_frag,
+                                    kv_repack_base_addr,
+                                    lane,
+                                    warp_kv_idx,
+                                    subtile_base,
+                                    num_mma_q,
+                                    num_mma_kv,
+                                    num_mma_d_vo,
+                                    tc_upcast_stride_vo,
+                                    v_scale,
+                                    True,
+                                )
                         elif const_expr(self.use_paged_v_tma):
+                            v_stage_plane_offset = Int32(
+                                consume_stage_idx * kv_plane_stage_bytes
+                            )
+                            _literal_pv_mma_into_ofrag_plane_fp8_raw(
+                                o_frag,
+                                p_frag,
+                                shared_ptr_to_u32(
+                                    sVStageBytes.iterator
+                                    + v_stage_plane_offset
+                                    + Int32(0 * kv_plane_total_bytes)
+                                ),
+                                shared_ptr_to_u32(
+                                    sVStageBytes.iterator
+                                    + v_stage_plane_offset
+                                    + Int32(1 * kv_plane_total_bytes)
+                                ),
+                                lane,
+                                warp_kv_idx,
+                                Int32(0)
+                                if const_expr(self.traits.num_warps_kv > 1)
+                                else subtile_base,
+                                num_mma_q,
+                                num_mma_kv,
+                                num_mma_d_vo,
+                                tc_upcast_stride_plane,
+                                v_scale,
+                            )
+                        else:
+                            if const_expr(self.use_m16n16_b8_fp8_pv):
+                                _literal_pv_mma_into_ofrag_fp8_raw_m16n16_b8(
+                                    o_frag,
+                                    p_frag,
+                                    v_smem_base_addr,
+                                    lane,
+                                    warp_kv_idx,
+                                    Int32(0)
+                                    if const_expr(self.traits.num_warps_kv > 1)
+                                    else subtile_base,
+                                    num_mma_q,
+                                    num_mma_kv,
+                                    num_mma_d_vo,
+                                    self.traits.upcast_stride_v,
+                                    v_scale,
+                                )
+                            else:
+                                _literal_pv_mma_into_ofrag_fp8_raw(
+                                    o_frag,
+                                    p_frag,
+                                    v_smem_base_addr,
+                                    lane,
+                                    warp_kv_idx,
+                                    Int32(0)
+                                    if const_expr(self.traits.num_warps_kv > 1)
+                                    else subtile_base,
+                                    num_mma_q,
+                                    num_mma_kv,
+                                    num_mma_d_vo,
+                                    self.traits.upcast_stride_v,
+                                    v_scale,
+                                )
+                    else:
+                        v_smem_base_addr = shared_ptr_to_u32(
+                            sVStageBytes.iterator + Int32(consume_stage_idx * v_stage_bytes)
+                        )
+                        if const_expr(self.use_paged_v_tma):
                             v_stage_plane_offset = Int32(
                                 consume_stage_idx * kv_plane_stage_bytes
                             )
@@ -7054,163 +8318,17 @@ class PagedForwardKernel:
                                 ),
                                 lane,
                                 warp_kv_idx,
-                                pv_row_base,
+                                Int32(0)
+                                if const_expr(self.traits.num_warps_kv > 1)
+                                else subtile_base,
                                 num_mma_q,
                                 num_mma_kv,
                                 num_mma_d_vo,
                                 tc_upcast_stride_plane,
                                 v_scale,
-                                mDebugU32,
                             )
                         else:
                             _literal_pv_mma_into_ofrag_bf16_packed(
-                                o_frag,
-                                p_frag,
-                                shared_ptr_to_u32(
-                                    sVStageBytes.iterator
-                                    + Int32(consume_stage_idx * v_stage_bytes)
-                                ),
-                                lane,
-                                warp_kv_idx,
-                                pv_row_base,
-                                num_mma_q,
-                                num_mma_kv,
-                                num_mma_d_vo,
-                                tc_upcast_stride_vo,
-                                v_scale,
-                                True,
-                                mDebugU32,
-                            )
-                    _exit_thread()
-
-                if const_expr(self.debug_dump_paged_kv_svwords):
-                    if work_idx == Int32(0) and kv_head_idx == Int32(0):
-                        mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
-                        _dump_flat_u32_words(
-                            mDebugU32,
-                            cute.recast_tensor(
-                                sV[None, None, consume_stage_idx],
-                                cutlass.Uint32,
-                            ),
-                            tidx,
-                            self.traits.num_threads,
-                        )
-                    _exit_thread()
-
-                if const_expr(self.debug_dump_paged_kv_planewords):
-                    if work_idx == Int32(0) and kv_head_idx == Int32(0):
-                        mDebugU32 = cute.flatten(cute.recast_tensor(mO, cutlass.Uint32))
-                        _dump_plane_stage_words_u32(
-                            mDebugU32,
-                            sVStageBytes,
-                            consume_stage_idx,
-                            kv_plane_stage_bytes,
-                            kv_plane_total_bytes,
-                            self.kv_tma_plane_count,
-                            tidx,
-                            self.traits.num_threads,
-                        )
-                    _exit_thread()
-
-                if const_expr(self.use_native_fp8_pv_mma):
-                    v_smem_base_addr = shared_ptr_to_u32(
-                        sVStageBytes.iterator + Int32(consume_stage_idx * v_stage_bytes)
-                    )
-                    _literal_pv_mma_into_ofrag_mxfp8_raw(
-                        o_frag,
-                        p_frag,
-                        v_smem_base_addr,
-                        lane,
-                        warp_kv_idx,
-                        Int32(0)
-                        if const_expr(self.traits.num_warps_kv > 1)
-                        else subtile_base,
-                        num_mma_q,
-                        num_mma_kv,
-                        num_mma_d_vo,
-                        self.traits.upcast_stride_v,
-                        v_scale,
-                    )
-                elif const_expr(self.kv_is_fp8):
-                    v_smem_base_addr = shared_ptr_to_u32(
-                        sVStageBytes.iterator + Int32(consume_stage_idx * v_stage_bytes)
-                    )
-                    if const_expr(self.use_qwen_fp8_pv_repack):
-                        _literal_pv_mma_into_ofrag_fp8_quarter_repack(
-                            o_frag,
-                            p_frag,
-                            v_smem_base_addr,
-                            q_smem_base_addr,
-                            lane,
-                            tidx,
-                            warp_kv_idx,
-                            subtile_base,
-                            num_mma_q,
-                            num_mma_kv,
-                            v_scale,
-                        )
-                    elif const_expr(self.use_kv_repack):
-                        if const_expr(self.use_kv_repack_fp16):
-                            _literal_pv_mma_into_ofrag_bf16_packed(
-                                o_frag,
-                                p_frag,
-                                kv_repack_base_addr,
-                                lane,
-                                warp_kv_idx,
-                                subtile_base,
-                                num_mma_q,
-                                num_mma_kv,
-                                num_mma_d_vo,
-                                tc_upcast_stride_vo,
-                                v_scale,
-                                False,
-                            )
-                        else:
-                            _literal_pv_mma_into_ofrag_bf16_packed(
-                                o_frag,
-                                p_frag,
-                                kv_repack_base_addr,
-                                lane,
-                                warp_kv_idx,
-                                subtile_base,
-                                num_mma_q,
-                                num_mma_kv,
-                                num_mma_d_vo,
-                                tc_upcast_stride_vo,
-                                v_scale,
-                                True,
-                            )
-                    elif const_expr(self.use_paged_v_tma):
-                        v_stage_plane_offset = Int32(
-                            consume_stage_idx * kv_plane_stage_bytes
-                        )
-                        _literal_pv_mma_into_ofrag_plane_fp8_raw(
-                            o_frag,
-                            p_frag,
-                            shared_ptr_to_u32(
-                                sVStageBytes.iterator
-                                + v_stage_plane_offset
-                                + Int32(0 * kv_plane_total_bytes)
-                            ),
-                            shared_ptr_to_u32(
-                                sVStageBytes.iterator
-                                + v_stage_plane_offset
-                                + Int32(1 * kv_plane_total_bytes)
-                            ),
-                            lane,
-                            warp_kv_idx,
-                            Int32(0)
-                            if const_expr(self.traits.num_warps_kv > 1)
-                            else subtile_base,
-                            num_mma_q,
-                            num_mma_kv,
-                            num_mma_d_vo,
-                            tc_upcast_stride_plane,
-                            v_scale,
-                        )
-                    else:
-                        if const_expr(self.use_m16n16_b8_fp8_pv):
-                            _literal_pv_mma_into_ofrag_fp8_raw_m16n16_b8(
                                 o_frag,
                                 p_frag,
                                 v_smem_base_addr,
@@ -7222,197 +8340,152 @@ class PagedForwardKernel:
                                 num_mma_q,
                                 num_mma_kv,
                                 num_mma_d_vo,
-                                self.traits.upcast_stride_v,
+                                tc_upcast_stride_vo,
                                 v_scale,
+                                True,
                             )
-                        else:
-                            _literal_pv_mma_into_ofrag_fp8_raw(
-                                o_frag,
-                                p_frag,
-                                v_smem_base_addr,
-                                lane,
-                                warp_kv_idx,
-                                Int32(0)
-                                if const_expr(self.traits.num_warps_kv > 1)
-                                else subtile_base,
-                                num_mma_q,
-                                num_mma_kv,
-                                num_mma_d_vo,
-                                self.traits.upcast_stride_v,
-                                v_scale,
-                            )
-                else:
-                    v_smem_base_addr = shared_ptr_to_u32(
-                        sVStageBytes.iterator + Int32(consume_stage_idx * v_stage_bytes)
-                    )
-                    if const_expr(self.use_paged_v_tma):
-                        v_stage_plane_offset = Int32(
-                            consume_stage_idx * kv_plane_stage_bytes
-                        )
-                        _literal_pv_mma_into_ofrag_plane_bf16_packed(
-                            o_frag,
-                            p_frag,
-                            shared_ptr_to_u32(
-                                sVStageBytes.iterator
-                                + v_stage_plane_offset
-                                + Int32(0 * kv_plane_total_bytes)
-                            ),
-                            shared_ptr_to_u32(
-                                sVStageBytes.iterator
-                                + v_stage_plane_offset
-                                + Int32(1 * kv_plane_total_bytes)
-                            ),
-                            shared_ptr_to_u32(
-                                sVStageBytes.iterator
-                                + v_stage_plane_offset
-                                + Int32(2 * kv_plane_total_bytes)
-                            ),
-                            shared_ptr_to_u32(
-                                sVStageBytes.iterator
-                                + v_stage_plane_offset
-                                + Int32(3 * kv_plane_total_bytes)
-                            ),
-                            lane,
-                            warp_kv_idx,
-                            Int32(0)
-                            if const_expr(self.traits.num_warps_kv > 1)
-                            else subtile_base,
-                            num_mma_q,
-                            num_mma_kv,
-                            num_mma_d_vo,
-                            tc_upcast_stride_plane,
-                            v_scale,
-                        )
-                    else:
-                        _literal_pv_mma_into_ofrag_bf16_packed(
-                            o_frag,
-                            p_frag,
-                            v_smem_base_addr,
-                            lane,
-                            warp_kv_idx,
-                            Int32(0)
-                            if const_expr(self.traits.num_warps_kv > 1)
-                            else subtile_base,
-                            num_mma_q,
-                            num_mma_kv,
-                            num_mma_d_vo,
-                            tc_upcast_stride_vo,
-                            v_scale,
-                            True,
-                        )
 
-                if const_expr(
-                    self.use_paged_v_tma and not self.use_paged_kv_tma_fp8_raw_issue
-                ):
-                    cute.arch.fence_view_async_shared()
-                    pipeline_v.consumer_release(kv_consumer_state)
-                if const_expr(self.use_paged_k_tma or self.use_paged_v_tma):
-                    kv_consumer_state.advance()
-                    if next_tile_base < chunk_end:
-                        if warp_linear_idx == Int32(0):
-                            if const_expr(self.use_paged_k_tma):
-                                if const_expr(self.use_paged_kv_tma_fp8_raw_issue):
-                                    self._issue_paged_kv_tma_copy_2planes_fp8_raw(
-                                        mKTmaDescFlat,
-                                        kv_head_idx,
-                                        sKStageBytes,
-                                        Int32(consume_stage_idx * kv_plane_stage_bytes),
-                                        kv_plane_total_bytes,
-                                        kv_producer_state,
-                                        mbar_ptr_K,
-                                        self.kv_tma_copy_bytes_k,
-                                        mPageTable,
-                                        request_idx,
-                                        next_tile_base,
-                                        page_size,
-                                    )
-                                elif const_expr(self.kv_tma_plane_count > 2):
-                                    self._issue_paged_kv_tma_copy_planes(
-                                        load_K_tma0,
-                                        load_K_tma1,
-                                        load_K_tma2,
-                                        load_K_tma3,
-                                        pipeline_k,
-                                        kv_producer_state,
-                                        mPageTable,
-                                        request_idx,
-                                        next_tile_base,
-                                        page_size,
-                                    )
-                                else:
-                                    self._issue_paged_kv_tma_copy_2planes(
-                                        load_K_tma0,
-                                        load_K_tma1,
-                                        pipeline_k,
-                                        kv_producer_state,
-                                        mPageTable,
-                                        request_idx,
-                                        next_tile_base,
-                                        page_size,
-                                    )
-                            if const_expr(self.use_paged_v_tma):
-                                if const_expr(self.use_paged_kv_tma_fp8_raw_issue):
-                                    self._issue_paged_kv_tma_copy_2planes_fp8_raw(
-                                        mVTmaDescFlat,
-                                        kv_head_idx,
-                                        sVStageBytes,
-                                        Int32(consume_stage_idx * kv_plane_stage_bytes),
-                                        kv_plane_total_bytes,
-                                        kv_producer_state,
-                                        mbar_ptr_V,
-                                        self.kv_tma_copy_bytes_v,
-                                        mPageTable,
-                                        request_idx,
-                                        next_tile_base,
-                                        page_size,
-                                    )
-                                elif const_expr(self.kv_tma_plane_count > 2):
-                                    self._issue_paged_kv_tma_copy_planes(
-                                        load_V_tma0,
-                                        load_V_tma1,
-                                        load_V_tma2,
-                                        load_V_tma3,
-                                        pipeline_v,
-                                        kv_producer_state,
-                                        mPageTable,
-                                        request_idx,
-                                        next_tile_base,
-                                        page_size,
-                                    )
-                                else:
-                                    self._issue_paged_kv_tma_copy_2planes(
-                                        load_V_tma0,
-                                        load_V_tma1,
-                                        pipeline_v,
-                                        kv_producer_state,
-                                        mPageTable,
-                                        request_idx,
-                                        next_tile_base,
-                                        page_size,
-                                    )
-                        if const_expr(not self.use_paged_k_tma):
-                            self._async_copy_paged_tile_permuted_128b(
-                                mKBytes,
-                                mPageTable,
-                                request_idx,
-                                next_tile_base,
-                                next_page_idx,
-                                kv_head_idx,
-                                mKCache.shape[2],
-                                k_row_bytes,
-                                k_page_stride_bytes,
-                                k_token_stride_bytes,
-                                k_head_stride_bytes,
-                                sKStageBytes,
-                                Int32(consume_stage_idx * k_stage_bytes),
-                                lane,
-                                warp_linear_idx,
-                                next_tile_tokens,
-                                self.traits.upcast_stride_k,
-                                False,
-                            )
-                            cute.arch.cp_async_commit_group()
-                        if const_expr(not self.use_paged_v_tma):
+                    if const_expr(
+                        self.use_paged_v_tma and not self.use_paged_kv_tma_fp8_raw_issue
+                    ):
+                        cute.arch.fence_view_async_shared()
+                        pipeline_v.consumer_release(kv_consumer_state)
+                    if const_expr(self.use_paged_k_tma or self.use_paged_v_tma):
+                        kv_consumer_state.advance()
+                        if next_tile_base < chunk_end:
+                            if warp_linear_idx == Int32(0):
+                                if const_expr(self.use_paged_k_tma):
+                                    if const_expr(self.use_paged_kv_tma_fp8_raw_issue):
+                                        self._issue_paged_kv_tma_copy_2planes_fp8_raw(
+                                            mKTmaDescFlat,
+                                            kv_head_idx,
+                                            sKStageBytes,
+                                            Int32(consume_stage_idx * kv_plane_stage_bytes),
+                                            kv_plane_total_bytes,
+                                            kv_producer_state,
+                                            mbar_ptr_K,
+                                            self.kv_tma_copy_bytes_k,
+                                            mPageTable,
+                                            request_idx,
+                                            next_tile_base,
+                                            page_size,
+                                        )
+                                    elif const_expr(self.kv_tma_plane_count > 2):
+                                        self._issue_paged_kv_tma_copy_planes(
+                                            load_K_tma0,
+                                            load_K_tma1,
+                                            load_K_tma2,
+                                            load_K_tma3,
+                                            pipeline_k,
+                                            kv_producer_state,
+                                            mPageTable,
+                                            request_idx,
+                                            next_tile_base,
+                                            page_size,
+                                        )
+                                    else:
+                                        self._issue_paged_kv_tma_copy_2planes(
+                                            load_K_tma0,
+                                            load_K_tma1,
+                                            pipeline_k,
+                                            kv_producer_state,
+                                            mPageTable,
+                                            request_idx,
+                                            next_tile_base,
+                                            page_size,
+                                        )
+                                if const_expr(self.use_paged_v_tma):
+                                    if const_expr(self.use_paged_kv_tma_fp8_raw_issue):
+                                        self._issue_paged_kv_tma_copy_2planes_fp8_raw(
+                                            mVTmaDescFlat,
+                                            kv_head_idx,
+                                            sVStageBytes,
+                                            Int32(consume_stage_idx * kv_plane_stage_bytes),
+                                            kv_plane_total_bytes,
+                                            kv_producer_state,
+                                            mbar_ptr_V,
+                                            self.kv_tma_copy_bytes_v,
+                                            mPageTable,
+                                            request_idx,
+                                            next_tile_base,
+                                            page_size,
+                                        )
+                                    elif const_expr(self.kv_tma_plane_count > 2):
+                                        self._issue_paged_kv_tma_copy_planes(
+                                            load_V_tma0,
+                                            load_V_tma1,
+                                            load_V_tma2,
+                                            load_V_tma3,
+                                            pipeline_v,
+                                            kv_producer_state,
+                                            mPageTable,
+                                            request_idx,
+                                            next_tile_base,
+                                            page_size,
+                                        )
+                                    else:
+                                        self._issue_paged_kv_tma_copy_2planes(
+                                            load_V_tma0,
+                                            load_V_tma1,
+                                            pipeline_v,
+                                            kv_producer_state,
+                                            mPageTable,
+                                            request_idx,
+                                            next_tile_base,
+                                            page_size,
+                                        )
+                            if const_expr(not self.use_paged_k_tma):
+                                self._async_copy_paged_tile_permuted_128b(
+                                    mKBytes,
+                                    mPageTable,
+                                    request_idx,
+                                    next_tile_base,
+                                    next_page_idx,
+                                    kv_head_idx,
+                                    mKCache.shape[2],
+                                    k_row_bytes,
+                                    k_page_stride_bytes,
+                                    k_token_stride_bytes,
+                                    k_head_stride_bytes,
+                                    sKStageBytes,
+                                    Int32(consume_stage_idx * k_stage_bytes),
+                                    lane,
+                                    warp_linear_idx,
+                                    next_tile_tokens,
+                                    self.traits.upcast_stride_k,
+                                    False,
+                                )
+                                cute.arch.cp_async_commit_group()
+                            if const_expr(not self.use_paged_v_tma):
+                                self._async_copy_paged_tile_permuted_128b(
+                                    mVBytes,
+                                    mPageTable,
+                                    request_idx,
+                                    next_tile_base,
+                                    next_page_idx,
+                                    kv_head_idx,
+                                    mVCache.shape[2],
+                                    v_row_bytes,
+                                    v_page_stride_bytes,
+                                    v_token_stride_bytes,
+                                    v_head_stride_bytes,
+                                    sVStageBytes,
+                                    Int32(consume_stage_idx * v_stage_bytes),
+                                    lane,
+                                    warp_linear_idx,
+                                    next_tile_tokens,
+                                    self.traits.upcast_stride_v,
+                                    True,
+                                )
+                                cute.arch.cp_async_commit_group()
+                            kv_producer_state.advance()
+                            prefetch_base += stage_tile_rows
+                    elif const_expr(self.traits.num_warps_kv > 1):
+                        # K for the next stage is already in flight.  Recycle the
+                        # current V stage only after every query warp finishes PV,
+                        # then commit K+V together as the next stage group.
+                        cute.arch.sync_threads()
+                        if next_tile_base < chunk_end:
                             self._async_copy_paged_tile_permuted_128b(
                                 mVBytes,
                                 mPageTable,
@@ -7432,106 +8505,77 @@ class PagedForwardKernel:
                                 next_tile_tokens,
                                 self.traits.upcast_stride_v,
                                 True,
+                                next_page_id if const_expr(self.msa_block_sparse) else None,
                             )
+                            if const_expr(self.use_staged_inline_scales):
+                                self._async_copy_inline_scale_tile_128b(
+                                    mVBytes,
+                                    next_page_id,
+                                    next_tile_base,
+                                    v_page_stride_bytes,
+                                    self.inline_scale_offsets[1],
+                                    sVScaleBytes,
+                                    Int32(consume_stage_idx * scale_stage_bytes),
+                                    tidx,
+                                    next_tile_tokens,
+                                )
                             cute.arch.cp_async_commit_group()
-                        kv_producer_state.advance()
-                        prefetch_base += stage_tile_rows
-                elif const_expr(self.traits.num_warps_kv > 1):
-                    # K for the next stage is already in flight.  Recycle the
-                    # current V stage only after every query warp finishes PV,
-                    # then commit K+V together as the next stage group.
-                    cute.arch.sync_threads()
-                    if next_tile_base < chunk_end:
-                        self._async_copy_paged_tile_permuted_128b(
-                            mVBytes,
-                            mPageTable,
-                            request_idx,
-                            next_tile_base,
-                            next_page_idx,
-                            kv_head_idx,
-                            mVCache.shape[2],
-                            v_row_bytes,
-                            v_page_stride_bytes,
-                            v_token_stride_bytes,
-                            v_head_stride_bytes,
-                            sVStageBytes,
-                            Int32(consume_stage_idx * v_stage_bytes),
-                            lane,
-                            warp_linear_idx,
-                            next_tile_tokens,
-                            self.traits.upcast_stride_v,
-                            True,
-                            next_page_id if const_expr(self.msa_block_sparse) else None,
-                        )
-                        if const_expr(self.use_staged_inline_scales):
-                            self._async_copy_inline_scale_tile_128b(
+                            prefetch_base += stage_tile_rows
+                    elif const_expr(self.traits.num_warps_kv == 1):
+                        cute.arch.sync_threads()
+                        if next_tile_base < chunk_end:
+                            self._async_copy_paged_tile_permuted_128b(
                                 mVBytes,
-                                next_page_id,
+                                mPageTable,
+                                request_idx,
                                 next_tile_base,
+                                next_page_idx,
+                                kv_head_idx,
+                                mVCache.shape[2],
+                                v_row_bytes,
                                 v_page_stride_bytes,
-                                self.inline_scale_offsets[1],
-                                sVScaleBytes,
-                                Int32(consume_stage_idx * scale_stage_bytes),
-                                tidx,
+                                v_token_stride_bytes,
+                                v_head_stride_bytes,
+                                sVStageBytes,
+                                Int32(consume_stage_idx * v_stage_bytes),
+                                lane,
+                                warp_linear_idx,
                                 next_tile_tokens,
+                                self.traits.upcast_stride_v,
+                                True,
+                                next_page_id if const_expr(self.msa_block_sparse) else None,
                             )
-                        cute.arch.cp_async_commit_group()
-                        prefetch_base += stage_tile_rows
-                elif const_expr(self.traits.num_warps_kv == 1):
+                            if const_expr(self.use_staged_inline_scales):
+                                self._async_copy_inline_scale_tile_128b(
+                                    mVBytes,
+                                    next_page_id,
+                                    next_tile_base,
+                                    v_page_stride_bytes,
+                                    self.inline_scale_offsets[1],
+                                    sVScaleBytes,
+                                    Int32(consume_stage_idx * scale_stage_bytes),
+                                    tidx,
+                                    next_tile_tokens,
+                                )
+                            cute.arch.cp_async_commit_group()
+                            prefetch_base += stage_tile_rows
+
+                if const_expr(self.use_paged_k_tma or self.use_paged_v_tma):
                     cute.arch.sync_threads()
-                    if next_tile_base < chunk_end:
-                        self._async_copy_paged_tile_permuted_128b(
-                            mVBytes,
-                            mPageTable,
-                            request_idx,
-                            next_tile_base,
-                            next_page_idx,
-                            kv_head_idx,
-                            mVCache.shape[2],
-                            v_row_bytes,
-                            v_page_stride_bytes,
-                            v_token_stride_bytes,
-                            v_head_stride_bytes,
-                            sVStageBytes,
-                            Int32(consume_stage_idx * v_stage_bytes),
-                            lane,
-                            warp_linear_idx,
-                            next_tile_tokens,
-                            self.traits.upcast_stride_v,
-                            True,
-                            next_page_id if const_expr(self.msa_block_sparse) else None,
-                        )
-                        if const_expr(self.use_staged_inline_scales):
-                            self._async_copy_inline_scale_tile_128b(
-                                mVBytes,
-                                next_page_id,
-                                next_tile_base,
-                                v_page_stride_bytes,
-                                self.inline_scale_offsets[1],
-                                sVScaleBytes,
-                                Int32(consume_stage_idx * scale_stage_bytes),
-                                tidx,
-                                next_tile_tokens,
-                            )
-                        cute.arch.cp_async_commit_group()
-                        prefetch_base += stage_tile_rows
+                if const_expr(self.num_stages == 2):
+                    consume_stage_idx = Int32(1) - consume_stage_idx
+                tile_base += stage_tile_rows
 
             if const_expr(self.use_paged_k_tma or self.use_paged_v_tma):
-                cute.arch.sync_threads()
-            if const_expr(self.num_stages == 2):
-                consume_stage_idx = Int32(1) - consume_stage_idx
-            tile_base += stage_tile_rows
-
-        if const_expr(self.use_paged_k_tma or self.use_paged_v_tma):
-            if warp_linear_idx == Int32(0):
-                if const_expr(
-                    self.use_paged_k_tma and not self.use_paged_kv_tma_fp8_raw_issue
-                ):
-                    pipeline_k.producer_tail(kv_producer_state.clone())
-                if const_expr(
-                    self.use_paged_v_tma and not self.use_paged_kv_tma_fp8_raw_issue
-                ):
-                    pipeline_v.producer_tail(kv_producer_state.clone())
+                if warp_linear_idx == Int32(0):
+                    if const_expr(
+                        self.use_paged_k_tma and not self.use_paged_kv_tma_fp8_raw_issue
+                    ):
+                        pipeline_k.producer_tail(kv_producer_state.clone())
+                    if const_expr(
+                        self.use_paged_v_tma and not self.use_paged_kv_tma_fp8_raw_issue
+                    ):
+                        pipeline_v.producer_tail(kv_producer_state.clone())
 
         if const_expr(not self.has_attention_sink_bias):
             for mma_q in cutlass.range_constexpr(num_mma_q):
@@ -7573,23 +8617,39 @@ class PagedForwardKernel:
                         sSyncMD[warp_kv_idx, packed_row_local, 1] = d_frag[
                             mma_q, row_slot
                         ]
-                    for mma_d in cutlass.range_constexpr(num_mma_d_vo):
-                        dim_low = mma_d * 16 + lane_pair_base
-                        dim_high = dim_low + 8
-                        reg_base = row_slot * 2
-                        if row_valid[mma_q, row_slot] != 0:
-                            sSyncO[warp_kv_idx, packed_row_local, dim_low + 0] = o_frag[
-                                mma_q, mma_d, reg_base + 0
-                            ]
-                            sSyncO[warp_kv_idx, packed_row_local, dim_low + 1] = o_frag[
-                                mma_q, mma_d, reg_base + 1
-                            ]
-                            sSyncO[warp_kv_idx, packed_row_local, dim_high + 0] = (
-                                o_frag[mma_q, mma_d, reg_base + 4]
-                            )
-                            sSyncO[warp_kv_idx, packed_row_local, dim_high + 1] = (
-                                o_frag[mma_q, mma_d, reg_base + 5]
-                            )
+                    if const_expr(self.use_int_raw_decode and self.int_plane_layouts[1].k_fmt == "i4"):
+                        for p_idx in cutlass.range_constexpr(num_mma_d_vo // 2):
+                            ev = p_idx * 2
+                            od = p_idx * 2 + 1
+                            d_base = p_idx * 32 + 2 * lane_pair_base
+                            reg_base = row_slot * 2
+                            if row_valid[mma_q, row_slot] != 0:
+                                sSyncO[warp_kv_idx, packed_row_local, d_base + 0] = o_frag[mma_q, ev, reg_base + 0]
+                                sSyncO[warp_kv_idx, packed_row_local, d_base + 1] = o_frag[mma_q, od, reg_base + 0]
+                                sSyncO[warp_kv_idx, packed_row_local, d_base + 2] = o_frag[mma_q, ev, reg_base + 1]
+                                sSyncO[warp_kv_idx, packed_row_local, d_base + 3] = o_frag[mma_q, od, reg_base + 1]
+                                sSyncO[warp_kv_idx, packed_row_local, d_base + 16] = o_frag[mma_q, ev, reg_base + 4]
+                                sSyncO[warp_kv_idx, packed_row_local, d_base + 17] = o_frag[mma_q, od, reg_base + 4]
+                                sSyncO[warp_kv_idx, packed_row_local, d_base + 18] = o_frag[mma_q, ev, reg_base + 5]
+                                sSyncO[warp_kv_idx, packed_row_local, d_base + 19] = o_frag[mma_q, od, reg_base + 5]
+                    else:
+                        for mma_d in cutlass.range_constexpr(num_mma_d_vo):
+                            dim_low = mma_d * 16 + lane_pair_base
+                            dim_high = dim_low + 8
+                            reg_base = row_slot * 2
+                            if row_valid[mma_q, row_slot] != 0:
+                                sSyncO[warp_kv_idx, packed_row_local, dim_low + 0] = o_frag[
+                                    mma_q, mma_d, reg_base + 0
+                                ]
+                                sSyncO[warp_kv_idx, packed_row_local, dim_low + 1] = o_frag[
+                                    mma_q, mma_d, reg_base + 1
+                                ]
+                                sSyncO[warp_kv_idx, packed_row_local, dim_high + 0] = (
+                                    o_frag[mma_q, mma_d, reg_base + 4]
+                                )
+                                sSyncO[warp_kv_idx, packed_row_local, dim_high + 1] = (
+                                    o_frag[mma_q, mma_d, reg_base + 5]
+                                )
             cute.arch.sync_threads()
             if const_expr(self.debug_dump_paged_kv_extend_partials):
                 if (
@@ -7654,7 +8714,21 @@ class PagedForwardKernel:
         q_row_idx = Int32(0)
         token_local = Int32(0)
         partial_row_idx = Int32(0)
+        dim_low = Int32(0)
+        dim_high = Int32(0)
         if const_expr(self.traits.num_warps_kv > 1):
+            split_epilogue_sync_stage = const_expr(
+                self.int_plane_layouts is not None
+                and self.dtype_o == cutlass.BFloat16
+            )
+            if const_expr(split_epilogue_sync_stage):
+                out_packed_sync = cute.make_rmem_tensor(
+                    cute.make_layout(
+                        (num_mma_q, 2, num_mma_d_vo, 2),
+                        stride=(4 * num_mma_d_vo, 2 * num_mma_d_vo, 2, 1),
+                    ),
+                    Uint32,
+                )
             if store_enabled:
                 for mma_q in cutlass.range_constexpr(num_mma_q):
                     for row_slot in cutlass.range_constexpr(2):
@@ -7737,7 +8811,15 @@ class PagedForwardKernel:
                                 out_high0 = acc_high0 * inv_d
                                 out_high1 = acc_high1 * inv_d
 
-                            if valid_row_store:
+                            if const_expr(split_epilogue_sync_stage):
+                                if valid_row_store:
+                                    out_packed_sync[mma_q, row_slot, mma_d, 0] = (
+                                        pack_f32x2_to_bfloat2(out_low0, out_low1)
+                                    )
+                                    out_packed_sync[mma_q, row_slot, mma_d, 1] = (
+                                        pack_f32x2_to_bfloat2(out_high0, out_high1)
+                                    )
+                            elif valid_row_store:
                                 if const_expr(self.dtype_o == cutlass.BFloat16):
                                     sFinalStageU32[
                                         0, packed_row_local, dim_low // 2
@@ -7807,6 +8889,23 @@ class PagedForwardKernel:
                                 mLSE[partial_row_idx, q_head_idx] = row_lse
                             else:
                                 mLSE[q_head_idx, q_row_idx] = row_lse
+            if const_expr(split_epilogue_sync_stage):
+                # Separate all warp-0 sSyncO loads from aliased sFinalStageU32[0] stores.
+                cute.arch.sync_threads()
+                if store_enabled:
+                    for mma_q in cutlass.range_constexpr(num_mma_q):
+                        for row_slot in cutlass.range_constexpr(2):
+                            packed_row_local = row_local_idx[mma_q, row_slot]
+                            if row_valid[mma_q, row_slot] != 0:
+                                for mma_d in cutlass.range_constexpr(num_mma_d_vo):
+                                    dim_low = mma_d * 16 + lane_pair_base
+                                    dim_high = dim_low + 8
+                                    sFinalStageU32[
+                                        0, packed_row_local, dim_low // 2
+                                    ] = out_packed_sync[mma_q, row_slot, mma_d, 0]
+                                    sFinalStageU32[
+                                        0, packed_row_local, dim_high // 2
+                                    ] = out_packed_sync[mma_q, row_slot, mma_d, 1]
         else:
             for mma_q in cutlass.range_constexpr(num_mma_q):
                 for row_slot in cutlass.range_constexpr(2):

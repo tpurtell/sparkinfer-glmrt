@@ -629,13 +629,16 @@ class _SparseGqa:
         self.plan_capacity_rows = int(plan_capacity_rows)
         self.layout = _gqa_layout(g, max_rows, route=route)
         self.kv_format = kv_format
-        token = g.kv_record_bytes(kv_format) // (1 if kv_format == "fp8" else 2)
-        strides = (g.page_rows * token, token, g.head_dim)
+        from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, integer_record_layout
+        self.int_layout = (integer_record_layout(g.kv_heads, g.head_dim, g.head_dim, kv_format)
+                           if kv_format in GQA_INT_FORMATS else None)
+        token = g.kv_record_bytes(kv_format) // (1 if kv_format == "fp8" or self.int_layout is not None else 2)
+        strides = (g.page_rows * token, token, 0 if self.int_layout is not None else g.head_dim)
         common = dict(q_heads=g.heads, kv_heads=g.kv_heads, kv_is_fp8=kv_format == "fp8", page_size=g.page_rows,
                       key_strides=strides, value_strides=strides, selection_width=g.sparse_topk,
                       inline_scale_offsets=(2 * g.kv_heads * g.head_dim,
                                             g.kv_heads * g.head_dim + g.kv_heads * 4)
-                      if kv_format == "fp8" else None)
+                      if kv_format == "fp8" else None, int_layout=self.int_layout)
         self.kv_warps = (int(split_kv_warps), int(direct_kv_warps))
         self.split = PagedForwardKernel.selected_positions(direct_output=False, kv_warps=self.kv_warps[0], **common)
         self.direct = (PagedForwardKernel.selected_positions(direct_output=True, kv_warps=self.kv_warps[1], **common)
@@ -670,7 +673,10 @@ class _SparseGqa:
             shared = Int32(1)
             width = table_width
         self.tables(positions, requests, lengths, rows, shared, stream)
-        if cutlass.const_expr(self.kv_format == "fp8"):
+        if cutlass.const_expr(self.int_layout is not None):
+            keys = _ptr(cutlass.Uint8, Int64(kv_cache.toint()))
+            values = keys
+        elif cutlass.const_expr(self.kv_format == "fp8"):
             keys = _ptr(cutlass.Float8E4M3FN, Int64(kv_cache.toint()))
             values = _ptr(cutlass.Float8E4M3FN, Int64(kv_cache.toint()) + Int64(g.kv_heads * g.head_dim))
         else:

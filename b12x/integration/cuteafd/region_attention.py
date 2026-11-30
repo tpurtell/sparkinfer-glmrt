@@ -61,27 +61,45 @@ def compile_selected_gqa_aot(*, query_heads, kv_heads, page_rows=64,
         selection_groups = kv_heads
     if head_dim not in (192, 256) or min(query_heads, kv_heads, page_rows, selection_width) <= 0:
         raise ValueError("positive selected GQA geometry and D192/D256 required")
-    if kv_format not in ("bf16", "fp8"):
-        raise ValueError("KV format must be bf16 or fp8")
+    from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS
+    from b12x.attention._shared.kv_int_quant import gqa_record_layout
+
+    if kv_format not in ("bf16", "fp8", *GQA_INT_FORMATS):
+        raise ValueError("KV format must be bf16, fp8, i8, i8:i4 or i4")
+    integer = kv_format in GQA_INT_FORMATS
+    k_layout = v_layout = None
+    if integer:
+        k_fmt, _, v_fmt = kv_format.partition(":")
+        k_layout = gqa_record_layout(kv_heads, head_dim, 0, k_fmt)
+        v_layout = gqa_record_layout(kv_heads, head_dim, 0, v_fmt or k_fmt)
     fp8 = kv_format == "fp8"
     token_stride = int(kv_heads) * int(head_dim)
     if fp8:
         from .pointwise import fp8_kv_plane_bytes
         token_stride = fp8_kv_plane_bytes(kv_heads, head_dim)
-    strides = (int(page_rows) * token_stride, token_stride, int(head_dim))
+    if integer:
+        token_stride = k_layout.record_bytes
+        value_stride = v_layout.record_bytes
+        strides = (int(page_rows) * token_stride, token_stride, 0)
+        value_strides = (int(page_rows) * value_stride, value_stride, 0)
+    else:
+        strides = (int(page_rows) * token_stride, token_stride, int(head_dim))
+        value_stride, value_strides = token_stride, strides
     scale_offset = int(kv_heads) * int(head_dim)
     launch = PagedForwardKernel.selected_positions(q_heads=int(query_heads), kv_heads=int(kv_heads),
         kv_is_fp8=fp8, direct_output=True, kv_warps=2, page_size=int(page_rows),
-        key_strides=strides, value_strides=strides, selection_width=int(selection_width),
+        key_strides=strides, value_strides=value_strides, selection_width=int(selection_width),
         head_dim=int(head_dim), selection_groups=int(selection_groups),
-        inline_scale_offsets=(scale_offset, scale_offset) if fp8 else None)
-    cache_dtype = torch.uint8 if fp8 else torch.bfloat16
-    cache_shape = (f"[num_cache_pages,{page_rows},{token_stride}]" if fp8 else
+        inline_scale_offsets=(scale_offset, scale_offset) if fp8 else None,
+        int_layout=k_layout, int_value_layout=v_layout)
+    cache_dtype = torch.uint8 if fp8 or integer else torch.bfloat16
+    cache_shape = (f"[num_cache_pages,{page_rows},{token_stride}]" if fp8 or integer else
                    f"[num_cache_pages,{page_rows},{kv_heads},{head_dim}]")
+    value_shape = f"[num_cache_pages,{page_rows},{value_stride}]" if integer else cache_shape
     operands = (
         Operand("query", torch.bfloat16, f"[rows,{query_heads},{head_dim}]"),
         Operand("key_cache", cache_dtype, cache_shape),
-        Operand("value_cache", cache_dtype, cache_shape),
+        Operand("value_cache", cache_dtype, value_shape),
         Operand("k_descale", torch.float32, "ignored: BF16 or inline token/head descales"),
         Operand("v_descale", torch.float32, "ignored: BF16 or inline token/head descales"),
         Operand("block_table", torch.int32, "[table_batch,table_width]", align=4),
@@ -100,5 +118,6 @@ def compile_selected_gqa_aot(*, query_heads, kv_heads, page_rows=64,
              int(selection_groups), int(head_dim), kv_format),
         geometry=dict(query_heads=int(query_heads), kv_heads=int(kv_heads), page_rows=int(page_rows),
                       selection_width=int(selection_width), selection_groups=int(selection_groups),
-                      head_dim=int(head_dim), key_strides=strides, value_strides=strides,
-                      kv_format=kv_format, record_bytes=token_stride * (1 if fp8 else 2)))
+                      head_dim=int(head_dim), key_strides=strides, value_strides=value_strides,
+                      kv_format=kv_format, record_bytes=token_stride * (1 if fp8 or integer else 2),
+                      **({"value_record_bytes": value_stride} if integer else {})))

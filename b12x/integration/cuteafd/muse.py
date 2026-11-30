@@ -15,6 +15,9 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import cvt_f32x4_to_e4m3x4, div_rn_f32, ld_global_nc_v2_u32
+from b12x.attention._shared.gqa_int_cache import (
+    GQA_INT_FORMATS, integer_record_layout, store_int_head_strided32, zero_record_pad,
+)
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _bf16, _fp8_scale, _warp_sum, _warp_max
@@ -607,6 +610,8 @@ class HeadNorm:
 class KvRecordNorm:
     def __init__(self, heads, rotary, kv_cache="bf16"):
         self.heads, self.rotary, self.fp8 = heads, rotary, kv_cache == "fp8"
+        self.int_layout = (integer_record_layout(heads, 64, 64, kv_cache, swa=rotary)
+                           if kv_cache in GQA_INT_FORMATS else None)
 
     @cute.kernel
     def kernel(self, k_raw: cute.Pointer, v: cute.Pointer, positions: cute.Pointer,
@@ -635,7 +640,16 @@ class KvRecordNorm:
                 rb = _bf16(_add(_bf16(_mul(b, Float32(cos[at]))),
                                 _bf16(_mul(a, Float32(sin[at])))))
                 a, b = ra, rb
-            if cutlass.const_expr(self.fp8):
+            if cutlass.const_expr(self.int_layout is not None):
+                record = Int64(destination.toint()) + slot * Int64(self.int_layout.record_bytes)
+                vals = cute.make_rmem_tensor(cute.make_layout((2,)), Float32)
+                vals[0], vals[1] = a, b
+                store_int_head_strided32(vals, record, Int32(head), Int32(lane), self.int_layout, True)
+                vals[0], vals[1] = Float32(v[base + lane]), Float32(v[base + lane + Int64(32)])
+                store_int_head_strided32(vals, record, Int32(head), Int32(lane), self.int_layout, False)
+                if head == Int64(0):
+                    zero_record_pad(record, Int32(lane), self.int_layout)
+            elif cutlass.const_expr(self.fp8):
                 va, vb = Float32(v[base + lane]), Float32(v[base + lane + Int64(32)])
                 ks = _fp8_scale(_warp_max(cutlass.max(cute.math.abs(a), cute.math.abs(b))))
                 vs = _fp8_scale(_warp_max(cutlass.max(cute.math.abs(va), cute.math.abs(vb))))
@@ -696,9 +710,9 @@ def compile_qk_norm_rope_aot(*, heads=128, kind="swa", kv_cache="bf16"):
     heads, kv_heads = _heads(heads)
     if kind not in ("swa", "full"):
         raise ValueError("Muse attention kind must be swa or full")
-    if kv_cache not in ("bf16", "fp8"):
-        raise ValueError("Muse KV cache must be bf16 or fp8")
-    record = kv_heads * (136 if kv_cache == "fp8" else 256)
+    from ._muse_attention import _record_bytes, _integer_geometry
+
+    record = _record_bytes(kv_heads, kind, kv_cache)
     return compile_program(QkNormRope(heads, kv_heads, kind == "swa", kv_cache),
         name="muse_qk_norm_rope_swa" if kind == "swa" else "muse_qk_norm_nope_full", operands=(
             Operand("q_raw", torch.bfloat16, f"[rows,{heads},64]"),
@@ -708,10 +722,11 @@ def compile_qk_norm_rope_aot(*, heads=128, kind="swa", kv_cache="bf16"):
             Operand("cos", torch.bfloat16, "[P,32]"), Operand("sin", torch.bfloat16, "[P,32]"),
             Operand("kv_slots", torch.int64, "[rows]", align=8),
             Operand("q", torch.bfloat16, f"[rows,{heads},64]", "out"),
-            Operand("kv_dst", torch.uint8 if kv_cache == "fp8" else torch.bfloat16,
-                    f"[records,{record if kv_cache == 'fp8' else record // 2}]", "inout")),
+            Operand("kv_dst", torch.bfloat16 if kv_cache == "bf16" else torch.uint8,
+                    f"[records,{record // 2 if kv_cache == 'bf16' else record}]", "inout")),
         scalars=(Scalar("rows"),), key=(heads, kind, kv_cache), geometry=dict(heads=heads,
-            kv_heads=kv_heads, kind=kind, kv_cache=kv_cache, record_bytes=record))
+            kv_heads=kv_heads, kind=kind, kv_cache=kv_cache, record_bytes=record,
+            **_integer_geometry(kv_heads, kind, kv_cache)))
 
 
 class AttentionOutput:

@@ -40,14 +40,27 @@ def minimax_attention_scratch_bytes(*, max_rows, max_batch, mode="decode", query
 
 
 class _Attention:
-    def __init__(self, max_rows, max_batch, mode, query_heads=64, kv_heads=4):
+    def __init__(self, max_rows, max_batch, mode, query_heads=64, kv_heads=4, kv_format="fp8"):
         from b12x.attention.paged.forward_extend_generic import PagedForwardKernel
         from b12x.attention.paged.traits import PagedForwardTraits
 
         self.rows, self.batch, self.mode = max_rows, max_batch, mode
         from .pointwise import fp8_kv_plane_bytes
         self.query_heads, self.kv_heads = query_heads, kv_heads
-        self.record_bytes = fp8_kv_plane_bytes(kv_heads, 128)
+        from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS
+        from b12x.attention._shared.kv_int_quant import gqa_record_layout
+        self.kv_format = kv_format
+        self.int_layouts = None
+        if kv_format == "fp8":
+            self.record_bytes = self.value_record_bytes = fp8_kv_plane_bytes(kv_heads, 128)
+        elif kv_format in GQA_INT_FORMATS:
+            kfmt, _, vfmt = kv_format.partition(":")
+            self.int_layouts = (gqa_record_layout(kv_heads, 128, 0, kfmt),
+                                gqa_record_layout(kv_heads, 128, 0, vfmt or kfmt))
+            self.record_bytes, self.value_record_bytes = (l.record_bytes for l in self.int_layouts)
+        else:
+            raise ValueError(f"unsupported MiniMax KV format {kv_format!r}")
+        integer = self.int_layouts is not None
         self.work, self.offsets, self.nbytes = _layout(max_rows, max_batch, mode, query_heads, kv_heads)
         union = mode == "extend"
         self.tokens = 8 if union else 1
@@ -58,15 +71,17 @@ class _Attention:
             num_mma_d_qk=8, num_mma_d_vo=8, num_warps_q=4 if union else 1,
             num_warps_kv=1 if union else 4, num_threads=128,
             head_dim_qk=128, head_dim_vo=128, upcast_stride_q=16,
-            upcast_stride_k=8, upcast_stride_v=8, upcast_stride_o=16,
-            q_dtype=torch.bfloat16, kv_dtype=torch.float8_e4m3fn, o_dtype=torch.bfloat16,
+            upcast_stride_k=16 if integer else 8, upcast_stride_v=16 if integer else 8, upcast_stride_o=16,
+            q_dtype=torch.bfloat16, kv_dtype=torch.bfloat16 if integer else torch.float8_e4m3fn, o_dtype=torch.bfloat16,
             q_smem_bytes=(128 if union else 16) * 256, shared_storage_bytes=65536,
             max_smem_per_sm=102400, num_ctas_per_sm=1, max_smem_per_threadblock=101376)
-        self.forward = PagedForwardKernel(cutlass.BFloat16, cutlass.Float8E4M3FN,
-            cutlass.Uint8, cutlass.BFloat16, traits=traits,
+        self.forward = PagedForwardKernel(cutlass.BFloat16,
+            cutlass.BFloat16 if integer else cutlass.Float8E4M3FN,
+            cutlass.BFloat16 if integer else cutlass.Uint8, cutlass.BFloat16, traits=traits,
             msa_block_sparse=True, msa_union_tile=union, page_size=64,
-            inline_scale_offsets=(64 * kv_heads * 128, 64 * kv_heads * 128),
-            inline_scale_stride=self.record_bytes - kv_heads * 128)
+            inline_scale_offsets=None if integer else (64 * kv_heads * 128, 64 * kv_heads * 128),
+            inline_scale_stride=None if integer else self.record_bytes - kv_heads * 128,
+            int_plane_layouts=self.int_layouts)
 
     @cute.jit
     def _tensor(self, ptr, shape, strides):
@@ -101,11 +116,20 @@ class _Attention:
             union_blocks = self._tensor(blocks, (work, self.kv_heads, 128), (self.kv_heads * 128, 128, 1))
             union_masks = self._tensor(masks, (work, self.kv_heads, 128), (self.kv_heads * 128, 128, 1))
             union_counts = self._tensor(counts, (work, self.kv_heads), (self.kv_heads, 1))
-        cache_layout = cute.make_layout((Int32(pool_pages), 64, self.kv_heads, 128),
-                                        stride=(64 * self.record_bytes, self.kv_heads * 128, 128, 1))
+        if const_expr(self.int_layouts is not None):
+            # Logical head shape over physical record bases. The tile loader owns
+            # head/payload/metadata addressing, hence the zero head stride.
+            kl = cute.make_layout((Int32(pool_pages), 64, self.kv_heads, 128),
+                                  stride=(64 * self.record_bytes, self.record_bytes, 0, 1))
+            vl = cute.make_layout((Int32(pool_pages), 64, self.kv_heads, 128),
+                                  stride=(64 * self.value_record_bytes, self.value_record_bytes, 0, 1))
+        else:
+            kl = cute.make_layout((Int32(pool_pages), 64, self.kv_heads, 128),
+                                  stride=(64 * self.record_bytes, self.kv_heads * 128, 128, 1))
+            vl = kl
         # Raw-pointer lowering erases byte signedness; restore it at the adapter boundary.
-        k = cute.recast_tensor(cute.make_tensor(key_cache, cache_layout), cutlass.Uint8)
-        v = cute.recast_tensor(cute.make_tensor(value_cache, cache_layout), cutlass.Uint8)
+        k = cute.recast_tensor(cute.make_tensor(key_cache, kl), cutlass.Uint8)
+        v = cute.recast_tensor(cute.make_tensor(value_cache, vl), cutlass.Uint8)
         dummy_float = self._tensor(cute.recast_ptr(zeros, dtype=cutlass.Float32), (1,), (1,))
         dummy_desc = self._tensor(cute.recast_ptr(zeros, dtype=Int64), (1,), (1,))
         self.forward(
@@ -186,13 +210,17 @@ class _Attention:
             counts[Int64(wi) * self.kv_heads + head] = count
 
 
-def compile_minimax_attention_aot(*, max_rows, max_batch, mode="decode", query_heads=64, kv_heads=4):
-    launch = _Attention(int(max_rows), int(max_batch), mode, query_heads, kv_heads)
-    record_bytes = (kv_heads * 132 + 15) // 16 * 16
+def compile_minimax_attention_aot(*, max_rows, max_batch, mode="decode", query_heads=64, kv_heads=4, kv_format="fp8"):
+    launch = _Attention(int(max_rows), int(max_batch), mode, query_heads, kv_heads, kv_format)
+    legacy = kv_format == "fp8"
+    if legacy:
+        record_bytes = value_bytes = (kv_heads * 132 + 15) // 16 * 16
+    else:
+        record_bytes, value_bytes = launch.record_bytes, launch.value_record_bytes
     operands = (
         Operand("query", torch.bfloat16, f"[rows,{query_heads},128]"),
-        Operand("key_cache", torch.uint8, f"[pool_pages,64,{record_bytes}] scaled E4M3 records"),
-        Operand("value_cache", torch.uint8, f"[pool_pages,64,{record_bytes}] scaled E4M3 records"),
+        Operand("key_cache", torch.uint8, f"[pool_pages,64,{record_bytes}]" + (" scaled E4M3 records" if legacy else "")),
+        Operand("value_cache", torch.uint8, f"[pool_pages,64,{value_bytes}]" + (" scaled E4M3 records" if legacy else "")),
         Operand("page_table", torch.int32, "[batch,table_stride]", align=4),
         Operand("cache_lengths", torch.int32, "[batch] including appended queries", align=4),
         Operand("cu_seqlens_q", torch.int32, "[batch+1] packed query offsets; decode arange", align=4),
@@ -202,10 +230,11 @@ def compile_minimax_attention_aot(*, max_rows, max_batch, mode="decode", query_h
         Operand("scratch", torch.uint8, f"[{launch.nbytes}]", "scratch"))
     return compile_program(launch, name=f"minimax_attention_{mode}", operands=operands,
         scalars=(Scalar("rows"), Scalar("batch"), Scalar("table_stride"), Scalar("pool_pages", "int64", "must fit signed int32 page extent")),
-        key=(int(max_rows), int(max_batch), mode) + ((query_heads, kv_heads) if kv_heads != 4 else ()),
+        key=(int(max_rows), int(max_batch), mode) + ((query_heads, kv_heads) if kv_heads != 4 else ()) + (() if legacy else (kv_format,)),
         scratch={"scratch": lambda rows: launch.nbytes}, version=3,
         geometry=dict(max_rows=int(max_rows), max_batch=int(max_batch), page_rows=64,
                       query_heads=query_heads, kv_heads=kv_heads, head_dim=128, block_tokens=128,
                       topk=16, mode=mode, softmax_scale=128 ** -0.5,
-                      record_bytes=record_bytes, scale_offset=64 * kv_heads * 128,
-                      scale_stride=record_bytes - kv_heads * 128), doc=__doc__)
+                      record_bytes=record_bytes,
+                      **(dict(scale_offset=64 * kv_heads * 128, scale_stride=record_bytes - kv_heads * 128)
+                         if legacy else dict(kv_format=kv_format, value_record_bytes=value_bytes))), doc=__doc__)

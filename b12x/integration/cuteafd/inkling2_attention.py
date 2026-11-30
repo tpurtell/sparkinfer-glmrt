@@ -15,10 +15,11 @@ so a row's reduction order is independent of batch composition and rows with
 1 split write directly without touching scratch. FP8 records contain K[1024]
 and V[1024] E4M3 payloads then K-scale[8] and V-scale[8] FP32 descales in
 one 2112-byte physical record. BF16 records retain their 4096-byte layout.
+Integer global formats i8, i8:i4 and i4 use the frozen K1 record layout.
 
 Local operands are q, kv_step, ring, positions, ring_slots, seq_first,
 tile_rows, rel, sinks, out, scratch; scalars are rows and tiles. Local
-records remain BF16. ring_slots are absolute record indices into a strided
+records are BF16 or K1 i8. ring_slots are absolute record indices into a strided
 request bank, not a dense array of fixed-sized rings.
 
 tile_rows[cta] gives the absolute packed query start; seq_first[row] is
@@ -35,9 +36,15 @@ import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64
 
+from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, integer_record_layout
+
 from ._common import INKLING2_MINI, INKLING2_SMALL, Inkling2Geometry, Operand, Scalar, compile_program
 from ._inkling2_kernels import DEFAULT_SPLIT_CHUNK, InklingGqaAttention, InklingSplitMerge
-from ._inkling2_mini_prefill import InklingMiniGlobalFp8Prefill, InklingMiniLocalBf16Prefill
+from ._inkling2_mini_prefill import (
+    InklingM128IntPrefill,
+    InklingMiniGlobalFp8Prefill,
+    InklingMiniLocalBf16Prefill,
+)
 from ._mimo_kernels import MAX_SPLITS, MimoRingCommit
 
 __all__ = [
@@ -71,7 +78,11 @@ def _check(kind: str, route: str, max_rows: int) -> int:
 
 
 def record_bytes(g: Inkling2Geometry, kv_format: str = "bf16") -> int:
-    """Bytes of one token's BF16 KV record."""
+    """Bytes of one token's physical KV record."""
+    if kv_format in GQA_INT_FORMATS:
+        return integer_record_layout(g.kv_heads, g.head_dim, g.head_dim, kv_format).record_bytes
+    if kv_format not in ("bf16", "fp8"):
+        raise ValueError("unsupported Inkling KV format")
     return g.record_elems + g.kv_heads * 8 if kv_format == "fp8" else g.record_elems * 2
 
 
@@ -130,6 +141,20 @@ def _is_inkling2_mini_geometry(g: Inkling2Geometry) -> bool:
     )
 
 
+def _is_m128_int_prefill_supported(g: Inkling2Geometry, kind: str) -> bool:
+    """Return True when Inkling 2 geometry fits M=128 paired SMEM-staged integer prefill."""
+    group = g.heads // g.kv_heads
+    abi_tokens = 64 // group
+    return (
+        g.head_dim == 128
+        and g.page_rows == 64
+        and g.extent(kind) % 8 == 0
+        and abi_tokens > 0
+        and 2 * abi_tokens * group <= 128
+        and (kind == "global" or g.ring_rows >= 64)
+    )
+
+
 class _GlobalAttention:
     def __init__(self, g: Inkling2Geometry, route: str, max_splits: int, split_chunk: int, kv_format: str):
         self.g, self.route = g, route
@@ -139,7 +164,13 @@ class _GlobalAttention:
         per_row = decode and self.max_splits > 1
         self.runtime_sm_count = per_row
         if not decode and kv_format == "fp8" and _is_inkling2_mini_geometry(g):
-            self.attn = InklingMiniGlobalFp8Prefill(softmax_scale=g.softmax_scale)
+            self.attn = InklingMiniGlobalFp8Prefill(softmax_scale=g.softmax_scale, kv_format="fp8")
+        elif not decode and kv_format in GQA_INT_FORMATS and _is_m128_int_prefill_supported(g, "global"):
+            self.attn = InklingM128IntPrefill(
+                heads=g.heads, kv_heads=g.kv_heads, window=0, paged=True,
+                extent=g.extent("global"), softmax_scale=g.softmax_scale,
+                kv_format=kv_format, page_rows=g.page_rows, ring_rows=g.ring_rows,
+            )
         else:
             self.attn = InklingGqaAttention(
                 heads=g.heads, kv_heads=g.kv_heads, tokens=1 if decode else prefill_tokens(g), window=0, paged=True,
@@ -208,16 +239,22 @@ class _GlobalAttentionDirect(_GlobalAttention):
 
 
 class _LocalAttention:
-    def __init__(self, g: Inkling2Geometry, route: str):
+    def __init__(self, g: Inkling2Geometry, route: str, kv_format: str):
         self.g, self.route = g, route
-        if route == "prefill" and _is_inkling2_mini_geometry(g):
-            self.attn = InklingMiniLocalBf16Prefill(softmax_scale=g.softmax_scale)
+        if route == "prefill" and kv_format == "bf16" and _is_inkling2_mini_geometry(g):
+            self.attn = InklingMiniLocalBf16Prefill(softmax_scale=g.softmax_scale, kv_format="bf16")
+        elif route == "prefill" and kv_format == "i8" and _is_m128_int_prefill_supported(g, "local"):
+            self.attn = InklingM128IntPrefill(
+                heads=g.heads, kv_heads=g.kv_heads, window=g.window, paged=False,
+                extent=g.extent("local"), softmax_scale=g.softmax_scale,
+                kv_format=kv_format, page_rows=g.page_rows, ring_rows=g.ring_rows,
+            )
         else:
             self.attn = InklingGqaAttention(
                 heads=g.heads, kv_heads=g.kv_heads, tokens=1 if route == "decode" else prefill_tokens(g),
                 window=g.window, paged=False, extent=g.extent("local"), softmax_scale=g.softmax_scale, direct=True,
-                page_rows=g.page_rows, ring_rows=g.ring_rows)
-        self.commit = MimoRingCommit(record=g.record_elems, ring_rows=g.ring_rows, record_bytes=record_bytes(g))
+                page_rows=g.page_rows, ring_rows=g.ring_rows, kv_format=kv_format)
+        self.commit = MimoRingCommit(record=g.record_elems, ring_rows=g.ring_rows, record_bytes=record_bytes(g, kv_format))
 
     def key(self) -> tuple:
         return (self.attn.key(), self.route)
@@ -238,8 +275,8 @@ def compile_inkling2_attention_aot(g: Inkling2Geometry = INKLING2_SMALL, *, kind
                                    kv_format: str = "bf16"):
     """Biased-sink GQA attention of ``kind`` for ``rows <= max_rows``; see the module docstring."""
     max_rows = _check(kind, route, max_rows)
-    if kv_format not in ("bf16", "fp8") or (kind == "local" and kv_format != "bf16"):
-        raise ValueError("FP8 KV is global only")
+    if kv_format not in (("bf16", "fp8", *GQA_INT_FORMATS) if kind == "global" else ("bf16", "i8")):
+        raise ValueError("unsupported Inkling global/local KV format")
     if not 1 <= int(max_splits) <= MAX_SPLITS:
         raise ValueError(f"max_splits must be in 1..{MAX_SPLITS}")
     if int(split_chunk) <= 0:
@@ -255,7 +292,7 @@ def compile_inkling2_attention_aot(g: Inkling2Geometry = INKLING2_SMALL, *, kind
     if kind == "global":
         cls = _GlobalAttentionDecode if runtime_sm_count else _GlobalAttentionDirect
         launch = cls(g, route, max_splits, split_chunk, kv_format)
-        operands = (q, Operand("kv_cache", torch.uint8 if kv_format == "fp8" else torch.bfloat16,
+        operands = (q, Operand("kv_cache", torch.uint8 if kv_format != "bf16" else torch.bfloat16,
                                   f"[pages*{g.page_rows},{record_bytes(g, kv_format)} bytes]"),
                     Operand("positions", torch.int64, "[rows]", align=8),
                     Operand("page_table", torch.int32, "[tables,table_stride]", align=4),
@@ -266,9 +303,11 @@ def compile_inkling2_attention_aot(g: Inkling2Geometry = INKLING2_SMALL, *, kind
         if runtime_sm_count:
             scalars += (Scalar("device_sm_count"),)
     else:
-        launch = _LocalAttention(g, route)
-        operands = (q, Operand("kv_step", torch.bfloat16, f"[rows,{r}]"),
-                    Operand("ring", torch.bfloat16, f"[rings*{g.ring_rows},{r}]", "inout"),
+        launch = _LocalAttention(g, route, kv_format)
+        dtype = torch.bfloat16 if kv_format == "bf16" else torch.uint8
+        width = r if kv_format == "bf16" else record_bytes(g, kv_format)
+        operands = (q, Operand("kv_step", dtype, f"[rows,{width}]"),
+                    Operand("ring", dtype, f"[rings*{g.ring_rows},{width}]", "inout"),
                     Operand("positions", torch.int64, "[rows]", align=8),
                     Operand("ring_slots", torch.int64, "[rows]", align=8),
                     Operand("seq_first", torch.int32, "[rows]", align=4),

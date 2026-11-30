@@ -24,6 +24,8 @@ from b12x._lib.intrinsics import (
     st_global_v2_u32, st_global_v4_u32,
 )
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
+from b12x.attention._shared.gqa_int_cache import store_int_head_strided32, zero_record_pad
+
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _bf16, _fp8_scale, _warp_max, _warp_sum
 from ._fp8_moe_kernels import _post_silu_product
@@ -682,6 +684,52 @@ class PackFp8KvPlane:
                     scale_address + Int64(self.heads * 4),
                     cute.AddressSpace.gmem, assumed_align=1), cute.make_layout((max(1, tail),)))
                 padding[lane] = Uint8(0)
+
+
+class PackIntKvPlane:
+    """K1 single-plane token records; one warp owns all metadata for a head."""
+
+    def __init__(self, kv_heads, head_dim, kv_format):
+        from b12x.attention._shared.kv_int_quant import gqa_record_layout
+        if kv_format not in ("i8", "i4") or head_dim not in (64, 128, 192, 256):
+            raise ValueError("integer plane requires i8/i4 and D64/128/192/256")
+        self.heads, self.dim = int(kv_heads), int(head_dim)
+        self.layout = gqa_record_layout(self.heads, self.dim, 0, kv_format)
+        self.row_bytes = self.layout.record_bytes
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.kernel(x, out).launch(grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(self, x: cute.Pointer, out: cute.Pointer):
+        row, head, _ = cute.arch.block_idx()
+        lane, _, _ = cute.arch.thread_idx()
+        self.pack_row(x, out, row, head, lane, Int64(row))
+
+    @cute.jit
+    def pack_row(self, x: cute.Pointer, out: cute.Pointer, row, head, lane, slot: Int64):
+        values = cute.make_rmem_tensor(cute.make_layout((self.dim // 32,)), Float32)
+        source = _view(x)
+        base = (Int64(row) * Int64(self.heads) + Int64(head)) * Int64(self.dim)
+        for item in cutlass.range_constexpr(self.dim // 32):
+            values[item] = Float32(source[base + Int64(lane) + Int64(item * 32)])
+        record = Int64(out.toint()) + slot * Int64(self.row_bytes)
+        store_int_head_strided32(values, record, Int32(head), Int32(lane), self.layout, True)
+        if head == Int32(0):
+            zero_record_pad(record, Int32(lane), self.layout)
+
+
+def compile_pack_int_kv_plane_aot(*, kv_heads, head_dim=192, kv_format="i8"):
+    """Native contiguous staging writer used by separate K/V cache owners."""
+    launch = PackIntKvPlane(kv_heads, head_dim, kv_format)
+    return compile_program(launch, name="pack_int_kv_plane", operands=(
+        Operand("x", torch.bfloat16, f"[rows,{kv_heads},{head_dim}]"),
+        Operand("out", torch.uint8, f"[rows,{launch.row_bytes}]", "out")),
+        scalars=(Scalar("rows"),), key=(int(kv_heads), int(head_dim), kv_format),
+        geometry=dict(kv_heads=int(kv_heads), head_dim=int(head_dim), kv_format=kv_format,
+                      record_bytes=launch.row_bytes, scale_offset=launch.layout.k_scales_offset,
+                      zp_offset=launch.layout.k_zps_offset))
 
 
 def compile_pack_fp8_kv_plane_aot(*, kv_heads, head_dim=192):
