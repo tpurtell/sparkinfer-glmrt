@@ -97,6 +97,14 @@ class MuseGqaAttention(MimoGqaAttention):
                     st_shared_v4_u32(destination, x0, x1, x2, x3)
 
     @cute.jit
+    def _round_qk_scores(self, s_mn: cute.Tensor):
+        """Materialize BF16 QK score and 0.125-scale rounding parity for Muse."""
+        for m in cutlass.range_constexpr(cute.size(s_mn.shape[0])):
+            for n in cutlass.range_constexpr(cute.size(s_mn.shape[1])):
+                # Eager QK matmul and scaling each materialize a BF16 tensor.
+                s_mn[m, n] = _bf16(_mul(_bf16(s_mn[m, n]), Float32(0.125)))
+
+    @cute.jit
     def _tile(self, tile: Int32, next_tile: Int32, has_next, buf: Int32, lo: Int64, hi: Int64, row0: Int64,
               kv_head: Int32, cache: cute.Pointer,
               kv_step: cute.Pointer, page_table: cute.Pointer, table_base: Int64, seq_start: Int64,
@@ -110,9 +118,7 @@ class MuseGqaAttention(MimoGqaAttention):
         self._resolve(tile, Int32(0), lo, hi, cache, kv_step, page_table, table_base, seq_start, step_first,
                       ring_base, key_addr, key_pos, thread)
         cute.arch.sync_threads()
-        if cutlass.const_expr(self.int_layout is not None):
-            self._load_int(key_addr, Int32(0), kv_head, s_k, s_v, thread)
-        elif cutlass.const_expr(self.scaled_records):
+        if cutlass.const_expr(self.scaled_records):
             # K/V and P are not read by MMA until this ingress completes.
             self._load_scaled(key_addr, kv_head, cache, s_k, s_v, s_p, thread)
         else:

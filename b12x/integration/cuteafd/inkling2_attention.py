@@ -40,7 +40,11 @@ from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, integer_record
 
 from ._common import INKLING2_MINI, INKLING2_SMALL, Inkling2Geometry, Operand, Scalar, compile_program
 from ._inkling2_kernels import DEFAULT_SPLIT_CHUNK, InklingGqaAttention, InklingSplitMerge
-from ._inkling2_mini_prefill import InklingMiniGlobalFp8Prefill, InklingMiniLocalBf16Prefill
+from ._inkling2_mini_prefill import (
+    InklingM128IntPrefill,
+    InklingMiniGlobalFp8Prefill,
+    InklingMiniLocalBf16Prefill,
+)
 from ._mimo_kernels import MAX_SPLITS, MimoRingCommit
 
 __all__ = [
@@ -137,6 +141,20 @@ def _is_inkling2_mini_geometry(g: Inkling2Geometry) -> bool:
     )
 
 
+def _is_m128_int_prefill_supported(g: Inkling2Geometry, kind: str) -> bool:
+    """Return True when Inkling 2 geometry fits M=128 paired SMEM-staged integer prefill."""
+    group = g.heads // g.kv_heads
+    abi_tokens = 64 // group
+    return (
+        g.head_dim == 128
+        and g.page_rows == 64
+        and g.extent(kind) % 8 == 0
+        and abi_tokens > 0
+        and 2 * abi_tokens * group <= 128
+        and (kind == "global" or g.ring_rows >= 64)
+    )
+
+
 class _GlobalAttention:
     def __init__(self, g: Inkling2Geometry, route: str, max_splits: int, split_chunk: int, kv_format: str):
         self.g, self.route = g, route
@@ -146,7 +164,13 @@ class _GlobalAttention:
         per_row = decode and self.max_splits > 1
         self.runtime_sm_count = per_row
         if not decode and kv_format == "fp8" and _is_inkling2_mini_geometry(g):
-            self.attn = InklingMiniGlobalFp8Prefill(softmax_scale=g.softmax_scale)
+            self.attn = InklingMiniGlobalFp8Prefill(softmax_scale=g.softmax_scale, kv_format="fp8")
+        elif not decode and kv_format in GQA_INT_FORMATS and _is_m128_int_prefill_supported(g, "global"):
+            self.attn = InklingM128IntPrefill(
+                heads=g.heads, kv_heads=g.kv_heads, window=0, paged=True,
+                extent=g.extent("global"), softmax_scale=g.softmax_scale,
+                kv_format=kv_format, page_rows=g.page_rows, ring_rows=g.ring_rows,
+            )
         else:
             self.attn = InklingGqaAttention(
                 heads=g.heads, kv_heads=g.kv_heads, tokens=1 if decode else prefill_tokens(g), window=0, paged=True,
@@ -218,7 +242,13 @@ class _LocalAttention:
     def __init__(self, g: Inkling2Geometry, route: str, kv_format: str):
         self.g, self.route = g, route
         if route == "prefill" and kv_format == "bf16" and _is_inkling2_mini_geometry(g):
-            self.attn = InklingMiniLocalBf16Prefill(softmax_scale=g.softmax_scale)
+            self.attn = InklingMiniLocalBf16Prefill(softmax_scale=g.softmax_scale, kv_format="bf16")
+        elif route == "prefill" and kv_format == "i8" and _is_m128_int_prefill_supported(g, "local"):
+            self.attn = InklingM128IntPrefill(
+                heads=g.heads, kv_heads=g.kv_heads, window=g.window, paged=False,
+                extent=g.extent("local"), softmax_scale=g.softmax_scale,
+                kv_format=kv_format, page_rows=g.page_rows, ring_rows=g.ring_rows,
+            )
         else:
             self.attn = InklingGqaAttention(
                 heads=g.heads, kv_heads=g.kv_heads, tokens=1 if route == "decode" else prefill_tokens(g),

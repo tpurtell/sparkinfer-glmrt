@@ -7,9 +7,13 @@ remain owned by their existing family kernels.
 """
 from __future__ import annotations
 
+import math
+
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Uint8, Uint32, const_expr
+from cutlass import Float32, Int32, Int64, Uint8, Uint32, const_expr
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import dsl_user_op
 
 from b12x._lib.intrinsics import (
     ld_global_nc_u8, ld_global_nc_u32, ld_global_nc_v2_u32,
@@ -18,7 +22,8 @@ from b12x._lib.intrinsics import (
 from .kv_int_quant import (
     GqaRecordLayout, gqa_record_layout, quantize_group64_asym, store_group64_u8_strided32,
     store_group64_u4_strided32, ld_global_nc_u16, cvt_f16_bits_to_f32,
-    u8x8_asym_to_bf16x2x4, u4x8_asym_to_bf16x2x4,
+    ld_shared_u8_zext, ld_shared_u16_zext, zp_to_magic_f32,
+    u8_zp_to_neg_bf16x2, u8x8_asym_to_bf16x2x4, u4x8_asym_to_bf16x2x4,
 )
 
 GQA_INT_FORMATS = ("i8", "i8:i4", "i4")
@@ -110,3 +115,392 @@ def load_int_head8(record: Int64, head: Int32, dim: Int32,
             word = ld_global_nc_u32(payload + Int64(dim // Int32(2)))
             b0, b1, b2, b3 = u4x8_asym_to_bf16x2x4(word, s, zp)
     return b0, b1, b2, b3
+
+
+@dsl_user_op
+def cp_async_load_32b_zfill(
+    smem_addr: Int32,
+    gmem_addr: Int64,
+    src_bytes: Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """4-byte ``cp.async.ca`` copy with zero-fill past ``src_bytes``."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+            Int32(src_bytes).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.ca.shared.global [$0], [$1], 4, $2;",
+        "r,l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def cp_async_load_64b_zfill(
+    smem_addr: Int32,
+    gmem_addr: Int64,
+    src_bytes: Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """8-byte ``cp.async.ca`` copy with zero-fill past ``src_bytes``."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+            Int32(src_bytes).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.ca.shared.global [$0], [$1], 8, $2;",
+        "r,l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def cp_async_load_128b_zfill(
+    smem_addr: Int32,
+    gmem_addr: Int64,
+    src_bytes: Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """16-byte ``cp.async.cg.L2::128B`` copy with zero-fill past ``src_bytes``."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+            Int32(src_bytes).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.cg.shared.global.L2::128B [$0], [$1], 16, $2;",
+        "r,l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@cute.jit
+def stage_int_head_meta_async(
+    record: Int64,
+    fallback_ptr: Int64,
+    kv_head: Int32,
+    s_meta_addr: Int32,
+    layout: cutlass.Constexpr,
+    is_k: cutlass.Constexpr,
+    meta_bytes: cutlass.Constexpr = 16,
+):
+    """Stage per-head FP16 scales + packed ZPs via 4B ``cp.async`` into an 8B or 16B ``s_meta`` slot.
+
+    ``s_meta_addr`` is 8B/16B-aligned:
+      When ``meta_bytes == 16``:
+        bytes ``[0..8)``  hold 1 or 2 4B-aligned global words covering ``scales``;
+        bytes ``[8..16)`` hold 1 or 2 4B-aligned global words covering ``zps``.
+      When ``meta_bytes == 8`` (valid when ``groups <= 2``):
+        bytes ``[0..4)`` hold 1 4B-aligned word covering ``scales``;
+        bytes ``[4..8)`` hold 1 4B-aligned word covering ``zps``.
+    Since ``record_bytes`` is a multiple of 16, ``align_up(field_end, 4)`` never
+    crosses the token record boundary.
+    """
+    groups = layout.k_groups_per_head if is_k else layout.v_groups_per_head
+    scales_offset = layout.k_scales_offset if is_k else layout.v_scales_offset
+    zps_offset = layout.k_zps_offset if is_k else layout.v_zps_offset
+    zp_stride = layout.k_zp_bytes_per_head if is_k else layout.v_zp_bytes_per_head
+    scale_bytes: cutlass.Constexpr = 2 * groups
+    zp_slot_off: cutlass.Constexpr = 4 if meta_bytes == 8 else 8
+
+    s_align: cutlass.Constexpr = math.gcd(scales_offset, scale_bytes, 4)
+    z_align: cutlass.Constexpr = math.gcd(zps_offset, zp_stride, 4)
+
+    valid = record >= Int64(0)
+    safe_rec = cutlass.select_(valid, record, fallback_ptr)
+    src_b = cutlass.select_(valid, Int32(4), Int32(0))
+
+    s_ptr = safe_rec + Int64(scales_offset) + Int64(kv_head) * Int64(scale_bytes)
+    s_aligned = s_ptr & ~Int64(3)
+    cp_async_load_32b_zfill(s_meta_addr, s_aligned, src_b)
+    if const_expr(meta_bytes == 16 and scale_bytes > 4):
+        cp_async_load_32b_zfill(s_meta_addr + Int32(4), s_aligned + Int64(4), src_b)
+    elif const_expr(meta_bytes == 16 and scale_bytes > s_align):
+        if ((Int32(s_ptr) & Int32(3)) + Int32(scale_bytes)) > Int32(4):
+            cp_async_load_32b_zfill(s_meta_addr + Int32(4), s_aligned + Int64(4), src_b)
+
+    z_ptr = safe_rec + Int64(zps_offset) + Int64(kv_head) * Int64(zp_stride)
+    z_aligned = z_ptr & ~Int64(3)
+    cp_async_load_32b_zfill(s_meta_addr + Int32(zp_slot_off), z_aligned, src_b)
+    if const_expr(meta_bytes == 16 and zp_stride > 4):
+        cp_async_load_32b_zfill(s_meta_addr + Int32(12), z_aligned + Int64(4), src_b)
+    elif const_expr(meta_bytes == 16 and zp_stride > z_align):
+        if ((Int32(z_ptr) & Int32(3)) + Int32(zp_stride)) > Int32(4):
+            cp_async_load_32b_zfill(s_meta_addr + Int32(12), z_aligned + Int64(4), src_b)
+
+
+@cute.jit
+def load_staged_int_group_zp(
+    s_meta_addr: Int32,
+    kv_head: Int32,
+    group_idx,
+    layout: cutlass.Constexpr,
+    is_k: cutlass.Constexpr,
+    meta_bytes: cutlass.Constexpr = 16,
+) -> Uint32:
+    """Read only integer ``zp`` from 8B/16B ``s_meta`` staged by ``stage_int_head_meta_async``."""
+    fmt = layout.k_fmt if is_k else layout.v_fmt
+    zps_offset = layout.k_zps_offset if is_k else layout.v_zps_offset
+    zp_stride = layout.k_zp_bytes_per_head if is_k else layout.v_zp_bytes_per_head
+    zp_slot_off: cutlass.Constexpr = 4 if meta_bytes == 8 else 8
+    z_shift = (
+        Int32(0)
+        if const_expr(zps_offset % 4 == 0 and zp_stride % 4 == 0)
+        else ((Int32(zps_offset) + kv_head * Int32(zp_stride)) & Int32(3))
+    )
+    if const_expr(fmt == "i8"):
+        zp = ld_shared_u8_zext(s_meta_addr + Int32(zp_slot_off) + z_shift + Int32(group_idx))
+    else:
+        packed = ld_shared_u8_zext(
+            s_meta_addr + Int32(zp_slot_off) + z_shift + (Int32(group_idx) >> Int32(1))
+        )
+        zp = (packed >> Uint32((Int32(group_idx) & Int32(1)) * Int32(4))) & Uint32(15)
+    return zp
+
+
+@cute.jit
+def load_staged_int_group_scale_zp(
+    s_meta_addr: Int32,
+    kv_head: Int32,
+    group_idx,
+    layout: cutlass.Constexpr,
+    is_k: cutlass.Constexpr,
+    meta_bytes: cutlass.Constexpr = 16,
+):
+    """Read raw ``(scale: Float32, zp: Uint32)`` from 8B/16B ``s_meta`` staged by ``stage_int_head_meta_async``."""
+    groups = layout.k_groups_per_head if is_k else layout.v_groups_per_head
+    scales_offset = layout.k_scales_offset if is_k else layout.v_scales_offset
+    s_shift = (
+        Int32(0)
+        if const_expr(scales_offset % 4 == 0 and (2 * groups) % 4 == 0)
+        else ((Int32(scales_offset) + kv_head * Int32(2 * groups)) & Int32(3))
+    )
+    scale = cvt_f16_bits_to_f32(
+        ld_shared_u16_zext(s_meta_addr + s_shift + Int32(group_idx) * Int32(2))
+    )
+    zp = load_staged_int_group_zp(
+        s_meta_addr, kv_head, group_idx, layout, is_k, meta_bytes=meta_bytes
+    )
+    return scale, zp
+
+
+@cute.jit
+def load_staged_int_group_scale_fmz(
+    s_meta_addr: Int32,
+    kv_head: Int32,
+    group_idx: Int32,
+    layout: cutlass.Constexpr,
+    is_k: cutlass.Constexpr,
+    meta_bytes: cutlass.Constexpr = 16,
+):
+    """Read ``(scale: Float32, fmz: Float32)`` from 8B/16B ``s_meta`` staged by ``stage_int_head_meta_async``."""
+    scale, zp = load_staged_int_group_scale_zp(
+        s_meta_addr, kv_head, group_idx, layout, is_k, meta_bytes=meta_bytes
+    )
+    return scale, zp_to_magic_f32(zp)
+
+
+@cute.jit
+def load_staged_int_group_scale_f16_bias(
+    s_meta_addr: Int32,
+    kv_head: Int32,
+    group_idx: Int32,
+    layout: cutlass.Constexpr,
+    is_k: cutlass.Constexpr,
+    meta_bytes: cutlass.Constexpr = 16,
+):
+    """Read ``(scale: Float32, neg_1024_zp_scale: Float32)`` from 8B/16B ``s_meta``."""
+    scale, zp = load_staged_int_group_scale_zp(
+        s_meta_addr, kv_head, group_idx, layout, is_k, meta_bytes=meta_bytes
+    )
+    return scale, -(Float32(Int32(1024) + Int32(zp)) * scale)
+
+
+@cute.jit
+def load_staged_int_group_scale_f16_bias_noshift(
+    s_meta_addr: Int32,
+    kv_head: Int32,
+    group_idx: Int32,
+    layout: cutlass.Constexpr,
+    is_k: cutlass.Constexpr,
+    meta_bytes: cutlass.Constexpr = 16,
+):
+    """Read ``(scale, scale/16, -(1024+zp)*scale, -(64+zp)*scale)`` from 8B/16B ``s_meta``."""
+    scale, zp = load_staged_int_group_scale_zp(
+        s_meta_addr, kv_head, group_idx, layout, is_k, meta_bytes=meta_bytes
+    )
+    zp_i32 = Int32(zp)
+    return (
+        scale,
+        scale * Float32(0.0625),
+        -(Float32(Int32(1024) + zp_i32) * scale),
+        -(Float32(Int32(64) + zp_i32) * scale),
+    )
+
+
+@cute.jit
+def load_staged_int_group_fmz(
+    s_meta_addr: Int32,
+    kv_head: Int32,
+    group_idx: cutlass.Constexpr,
+    layout: cutlass.Constexpr,
+    is_k: cutlass.Constexpr,
+    meta_bytes: cutlass.Constexpr = 16,
+) -> Float32:
+    """Read only ``fmz: Float32`` from 8B/16B ``s_meta`` (constant group_idx)."""
+    zp = load_staged_int_group_zp(
+        s_meta_addr, kv_head, group_idx, layout, is_k, meta_bytes=meta_bytes
+    )
+    return zp_to_magic_f32(zp)
+
+
+@cute.jit
+def load_staged_int_group_neg_128_zp_bf16x2(
+    s_meta_addr: Int32,
+    kv_head: Int32,
+    group_idx,
+    layout: cutlass.Constexpr,
+    is_k: cutlass.Constexpr,
+    meta_bytes: cutlass.Constexpr = 16,
+) -> Uint32:
+    """Read packed ``bf16x2(-(128 + zp))`` (``0xC300C300 | zp | (zp << 16)``) for ``u4x8_sub_zp_bf16x2x4``."""
+    zp = load_staged_int_group_zp(
+        s_meta_addr, kv_head, group_idx, layout, is_k, meta_bytes=meta_bytes
+    )
+    return Uint32(0xC300C300) | zp | (zp << Uint32(16))
+
+
+@cute.jit
+def load_staged_int_group_neg_zp_bf16x2(
+    s_meta_addr: Int32,
+    kv_head: Int32,
+    group_idx,
+    layout: cutlass.Constexpr,
+    is_k: cutlass.Constexpr,
+    meta_bytes: cutlass.Constexpr = 16,
+) -> Uint32:
+    """Read packed ``bf16x2(-float(zp))`` for ``u8x8_sub_zp_bf16x2x4``."""
+    zp = load_staged_int_group_zp(
+        s_meta_addr, kv_head, group_idx, layout, is_k, meta_bytes=meta_bytes
+    )
+    return u8_zp_to_neg_bf16x2(zp)
+
+
+@cute.jit
+def load_staged_int_group_scale(
+    s_meta_addr: Int32,
+    kv_head: Int32,
+    group_idx,
+    layout: cutlass.Constexpr,
+    is_k: cutlass.Constexpr,
+    meta_bytes: cutlass.Constexpr = 16,
+) -> Float32:
+    """Read only FP16->FP32 ``scale`` from 8B/16B ``s_meta``."""
+    groups = layout.k_groups_per_head if is_k else layout.v_groups_per_head
+    scales_offset = layout.k_scales_offset if is_k else layout.v_scales_offset
+    s_shift = (
+        Int32(0)
+        if const_expr(scales_offset % 4 == 0 and (2 * groups) % 4 == 0)
+        else ((Int32(scales_offset) + kv_head * Int32(2 * groups)) & Int32(3))
+    )
+    return cvt_f16_bits_to_f32(
+        ld_shared_u16_zext(s_meta_addr + Int32(group_idx) * Int32(2) + s_shift)
+    )
+
+
+@cute.jit
+def decode_packed_int_group_scale(
+    s_word: Uint32,
+    kv_head: Int32,
+    group_idx,
+    layout: cutlass.Constexpr,
+    is_k: cutlass.Constexpr,
+) -> Float32:
+    """Extract FP16->FP32 ``scale`` from a preloaded 32-bit packed scale word (``groups <= 2``)."""
+    groups = layout.k_groups_per_head if is_k else layout.v_groups_per_head
+    scales_offset = layout.k_scales_offset if is_k else layout.v_scales_offset
+    s_shift_bits = (
+        Int32(0)
+        if const_expr(scales_offset % 4 == 0 and (2 * groups) % 4 == 0)
+        else (((Int32(scales_offset) + kv_head * Int32(2 * groups)) & Int32(3)) * Int32(8))
+    )
+    bit_off = s_shift_bits + Int32(group_idx) * Int32(16)
+    bits = (s_word >> Uint32(bit_off)) & Uint32(0xFFFF)
+    return cvt_f16_bits_to_f32(bits)
+
+
+@cute.jit
+def decode_packed_int_group_zp(
+    z_word: Uint32,
+    kv_head: Int32,
+    group_idx,
+    layout: cutlass.Constexpr,
+    is_k: cutlass.Constexpr,
+) -> Uint32:
+    """Extract integer ``zp`` from a preloaded 32-bit packed ZP word (``groups <= 2``)."""
+    fmt = layout.k_fmt if is_k else layout.v_fmt
+    zps_offset = layout.k_zps_offset if is_k else layout.v_zps_offset
+    zp_stride = layout.k_zp_bytes_per_head if is_k else layout.v_zp_bytes_per_head
+    z_shift = (
+        Int32(0)
+        if const_expr(zps_offset % 4 == 0 and zp_stride % 4 == 0)
+        else ((Int32(zps_offset) + kv_head * Int32(zp_stride)) & Int32(3))
+    )
+    if const_expr(fmt == "i8"):
+        return (z_word >> Uint32((z_shift + Int32(group_idx)) * Int32(8))) & Uint32(0xFF)
+    bit_off = (z_shift + (Int32(group_idx) >> Int32(1))) * Int32(8) + (Int32(group_idx) & Int32(1)) * Int32(4)
+    return (z_word >> Uint32(bit_off)) & Uint32(15)
+
+
+@cute.jit
+def decode_packed_int_group_scale_fmz(
+    s_word: Uint32,
+    z_word: Uint32,
+    kv_head: Int32,
+    group_idx,
+    layout: cutlass.Constexpr,
+    is_k: cutlass.Constexpr,
+):
+    """Extract ``(scale, zp_to_magic_f32(zp))`` from preloaded 8B-slot ``(s_word, z_word)``."""
+    scale = decode_packed_int_group_scale(s_word, kv_head, group_idx, layout, is_k)
+    zp = decode_packed_int_group_zp(z_word, kv_head, group_idx, layout, is_k)
+    return scale, zp_to_magic_f32(zp)
+
+
+@cute.jit
+def decode_packed_int_group_scale_f16_bias(
+    s_word: Uint32,
+    z_word: Uint32,
+    kv_head: Int32,
+    group_idx,
+    layout: cutlass.Constexpr,
+    is_k: cutlass.Constexpr,
+):
+    """Extract ``(scale, -(1024 + zp) * scale)`` from preloaded 8B-slot ``(s_word, z_word)``."""
+    scale = decode_packed_int_group_scale(s_word, kv_head, group_idx, layout, is_k)
+    zp = decode_packed_int_group_zp(z_word, kv_head, group_idx, layout, is_k)
+    return scale, -(Float32(Int32(1024) + Int32(zp)) * scale)

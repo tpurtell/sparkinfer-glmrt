@@ -42,12 +42,15 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import LayoutEnum
 
 from b12x._lib.intrinsics import (
-    div_rn_f32, fabs_f32, fmax_f32, ld_global_nc_v2_u32, ld_global_nc_v4_u32, ld_global_v4_u32, shared_ptr_to_u32,
-    st_global_v4_u32,
-    st_shared_v4_u32,
+    div_rn_f32, fabs_f32, fmax_f32, ld_global_nc_v2_u32, ld_global_nc_v4_u32, ld_global_v4_u32,
+    ld_shared_v2_u32, ld_shared_v4_u32, shared_ptr_to_u32, st_global_v4_u32, st_shared_v4_u32,
 )
 from b12x.attention._shared.gqa_int_cache import (
-    integer_record_layout, load_int_head8, store_int_head_strided32, zero_record_pad,
+    decode_packed_int_group_scale_f16_bias, integer_record_layout, load_staged_int_group_scale_f16_bias,
+    stage_int_head_meta_async, store_int_head_strided32, zero_record_pad,
+)
+from b12x.attention._shared.kv_int_quant import (
+    shfl_idx_f32, u4x8_asym_f16_1024_fma_to_bf16x2x4, u8x8_asym_f16_1024_fma_to_bf16x2x4,
 )
 from b12x.attention._shared.contiguous import layout_utils
 from b12x.attention._shared.contiguous.forward import warp_mma_gemm
@@ -64,6 +67,15 @@ MAX_SPLITS = 64
 
 def _ceil(a: int, b: int) -> int:
     return (int(a) + int(b) - 1) // int(b)
+
+
+@cute.jit
+def _i4_bankfree_tok_stripe(linear: Int32):
+    """Map linear 16B-chunk index (0..255) to bank-conflict-free (token, 32-elem stripe) for width=128."""
+    half_l = (linear >> Int32(3)) & Int32(1)
+    token = ((linear >> Int32(4)) << Int32(2)) | ((linear >> Int32(1)) & Int32(3))
+    stripe = (half_l << Int32(1)) | (linear & Int32(1))
+    return token, stripe
 
 
 KV8_FORMATS = ("e4m3", "s8")
@@ -387,6 +399,9 @@ class MimoGqaAttention:
     double-buffered).
     """
 
+    allow_scalar_page_tile = True
+    dec_k_row_strided = False
+
     def __init__(self, *, heads: int, kv_heads: int, tokens: int, window: int, paged: bool, sink: bool,
                  direct: bool, softmax_scale: float, page_rows: int = 64, ring_rows: int = 256,
                  head: int = 192, v_head: int = 128, kv_warps: int = 4, kv8: str | None = None,
@@ -435,6 +450,9 @@ class MimoGqaAttention:
             self.chunk = 8
         self.k_iters = self.tile_n * self.head // self.chunk // self.threads
         self.v_iters = self.tile_n * self.v_head // self.chunk // self.threads
+        self.one_page_per_tile = (
+            self.window == 0 and self.paged and not self.contiguous and self.tile_n == self.page_rows
+        )
         if self.head % 64 or self.v_head % 64:
             raise ValueError("head dims must be multiples of 64")
         if (self.tile_n * self.head // 8) % self.threads or (self.tile_n * self.v_head // 8) % self.threads:
@@ -447,13 +465,80 @@ class MimoGqaAttention:
         # and fuse sink prefetch + softmax.finalize into the last tile's QK phase before wait_v.
         # Subclasses (e.g. MuseGqaAttention) override _tile and must stay on the _tile path.
         self.pipe2 = (type(self) is MimoGqaAttention and self.tokens == 1 and self.window > 0
-                      and not self.kv_fp8 and self.int_layout is None and not self.paged and self.direct
+                      and not self.kv_fp8 and not self.paged and self.direct
                       and self.window <= 2 * self.tile_n and self.threads >= 2 * self.tile_n)
+        # Overlapped SMEM async pipeline for non-pipe2 K1 integer routes (MiMo full/SWA
+        # prefill + full decode, and Muse full/SWA decode + prefill). Subclasses with
+        # <= 24 KiB 4-CTA occupancy budget (Muse) keep 8B/token metadata in allocator,
+        # stage i4 planes unaliased (reusing dead s_q + up to 2 KiB s_v_raw within 24 KiB),
+        # and keep row-strided raw staging inside s_k/s_v for i8 planes.
+        self.smem_int_pipe = (self.int_layout is not None and not self.pipe2)
+        self.scalar_page_tile = (
+            self.smem_int_pipe and self.one_page_per_tile and self.allow_scalar_page_tile
+        )
+        self.scalar_key_bounds = (self.smem_int_pipe and (self.tokens == 1 or self.scalar_page_tile))
+        L = self.int_layout
+        meta_fits_8b = (
+            L is not None
+            and L.k_groups_per_head <= 2
+            and L.v_groups_per_head <= 2
+            and all(
+                ((off + h * stride) & 3) + stride <= 4
+                for h in range(self.kv_heads)
+                for off, stride in (
+                    (L.k_scales_offset, 2 * L.k_groups_per_head),
+                    (L.v_scales_offset, 2 * L.v_groups_per_head),
+                    (L.k_zps_offset, L.k_zp_bytes_per_head),
+                    (L.v_zps_offset, L.v_zp_bytes_per_head),
+                )
+            )
+        )
+        self.int_meta_bytes = 8 if meta_fits_8b else 16
+        k_is_i4 = self.int_layout is not None and self.int_layout.k_fmt == "i4"
+        v_is_i4 = self.int_layout is not None and self.int_layout.v_fmt == "i4"
+        muse_sram = (
+            self.smem_int_pipe and self.head == 64 and self.v_head == 64 and self.tokens == 1
+        )
+        self.int_k_in_sq = (muse_sram and k_is_i4)
+        self.int_v_in_sq = (muse_sram and v_is_i4 and not self.int_k_in_sq)
+        self.int_v_alloc = (muse_sram and v_is_i4 and self.int_k_in_sq and self.scalar_key_bounds)
+        self.int_v_sq_tail = (
+            muse_sram and self.scalar_key_bounds and not k_is_i4 and not v_is_i4
+        )
+        self.int_k_unaliased = (self.smem_int_pipe and self.head > 64) or self.int_k_in_sq
+        self.int_v_unaliased = (
+            (self.smem_int_pipe and self.head > 64)
+            or self.int_v_in_sq
+            or self.int_v_alloc
+            or self.int_v_sq_tail
+        )
+        self.int_uses_sq = (self.int_k_in_sq or self.int_v_in_sq or self.int_v_sq_tail)
+        self.int_row_strided_widen = (
+            muse_sram and self.threads == 128
+            and (self.tile_n * (self.head // 16)) % self.threads == 0
+            and not (self.int_k_unaliased and self.int_v_unaliased)
+        )
+        self.pipe_v_in_qk_warps = (
+            self.smem_int_pipe
+            and self.qk_warps == 1
+            and self.threads == 128
+            and self.int_v_unaliased
+        )
+        self.use_m_row0_only = (
+            self.smem_int_pipe
+            and self.tokens * self.group <= 8
+            and self.tile_m == 16
+        )
+        self.min_blocks_per_mp_hint = 4 if (muse_sram and self.threads == 128) else 0
+
+    def _int_plane_unaliased(self, is_k: cutlass.Constexpr) -> bool:
+        return self.int_k_unaliased if is_k else self.int_v_unaliased
 
     def key(self) -> tuple:
         return (self.heads, self.kv_heads, self.tokens, self.window, self.paged, self.sink, self.direct,
                 self.softmax_scale, self.page_rows, self.ring_rows, self.head, self.v_head, self.tile_n,
-                self.kv8, self.kv_group, self.contiguous) + ((self.int_layout,) if self.int_layout is not None else ())
+                self.kv8, self.kv_group, self.contiguous) + (
+                    (self.int_layout, self.pipe_v_in_qk_warps, "mimo_int_v8") if self.int_layout is not None else ())
 
     def _tiled_mma_qk(self):
         return cute.make_tiled_mma(warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16)), (self.qk_warps, 1, 1),
@@ -479,18 +564,42 @@ class MimoGqaAttention:
                  sinks: cute.Pointer, out: cute.Pointer, partial_out: cute.Pointer, partial_lse: cute.Pointer,
                  rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream):
         q_layout, k_layout, v_layout, p_layout = self._layouts()
-        self.kernel(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
-                    partial_lse, rows, table_stride, splits, q_layout, k_layout, v_layout, p_layout,
-                    self._tiled_mma_qk(), self._tiled_mma_pv()).launch(
-            grid=((rows + Int32(self.tokens - 1)) // Int32(self.tokens), self.kv_heads, splits),
-            block=(self.threads, 1, 1), stream=stream)
+        k = self.kernel(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
+                        partial_lse, rows, table_stride, splits, q_layout, k_layout, v_layout, p_layout,
+                        self._tiled_mma_qk(), self._tiled_mma_pv())
+        if const_expr(self.min_blocks_per_mp_hint > 0):
+            k.launch(
+                grid=((rows + Int32(self.tokens - 1)) // Int32(self.tokens), self.kv_heads, splits),
+                block=(self.threads, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp_hint, stream=stream)
+        else:
+            k.launch(
+                grid=((rows + Int32(self.tokens - 1)) // Int32(self.tokens), self.kv_heads, splits),
+                block=(self.threads, 1, 1), stream=stream)
 
     @cute.jit
     def _resolve(self, tile: Int32, buf: Int32, lo: Int64, hi: Int64, cache: cute.Pointer, kv_step: cute.Pointer,
                  page_table: cute.Pointer, table_base: Int64, seq_start: Int64, step_first: Int64, ring_base: Int64,
                  key_addr: cute.Tensor, key_pos: cute.Tensor, thread: Int32):
         """Tile ``tile``'s keys into slot ``buf``: absolute record address (or -1) and position."""
-        if thread < Int32(self.tile_n):
+        if const_expr(self.scalar_page_tile):
+            if thread == Int32(0):
+                page = Int64(cute.make_ptr(Int32, Int64(page_table.toint()) + (table_base + Int64(tile)) * Int64(4),
+                                           cute.AddressSpace.gmem, assumed_align=4)[0])
+                key_addr[buf, Int32(0)] = (
+                    Int64(cache.toint()) + page * Int64(self.page_rows) * Int64(self.record_bytes)
+                )
+        elif const_expr(self.int_layout is not None and self.one_page_per_tile):
+            page = Int64(cute.make_ptr(Int32, Int64(page_table.toint()) + (table_base + Int64(tile)) * Int64(4),
+                                       cute.AddressSpace.gmem, assumed_align=4)[0])
+            page_rec_base = Int64(cache.toint()) + page * Int64(self.page_rows) * Int64(self.record_bytes)
+            if thread < Int32(self.tile_n):
+                k = Int64(tile) * Int64(self.tile_n) + Int64(thread)
+                valid = k <= hi
+                key_addr[buf, thread] = cutlass.select_(
+                    valid, page_rec_base + Int64(thread) * Int64(self.record_bytes), Int64(-1))
+                if const_expr(not self.scalar_key_bounds):
+                    key_pos[buf, thread] = cutlass.select_(valid, k, Int64(-1))
+        elif thread < Int32(self.tile_n):
             k = lo + Int64(tile) * Int64(self.tile_n) + Int64(thread)
             address = Int64(-1)
             if k <= hi:
@@ -508,7 +617,8 @@ class MimoGqaAttention:
                     else:
                         address = Int64(cache.toint()) + (ring_base + k % Int64(self.ring_rows)) * record_bytes
             key_addr[buf, thread] = address
-            key_pos[buf, thread] = cutlass.select_(address >= Int64(0), k, Int64(-1))
+            if const_expr(not self.scalar_key_bounds):
+                key_pos[buf, thread] = cutlass.select_(address >= Int64(0), k, Int64(-1))
 
     @cute.jit
     def _tile(self, tile: Int32, next_tile: Int32, has_next, buf: Int32, lo: Int64, hi: Int64, row0: Int64,
@@ -534,13 +644,15 @@ class MimoGqaAttention:
             self._resolve(tile, buf, lo, hi, cache, kv_step, page_table, table_base, seq_start, step_first,
                           ring_base, key_addr, key_pos, thread)
             cute.arch.sync_threads()
-            if const_expr(self.int_layout is not None):
-                self._load_int(key_addr, buf, kv_head, s_k, s_v, thread)
-            else:
-                self._load_bf16(key_addr, kv_head, cache, s_k, s_v, buf=buf)
+            self._load_bf16(key_addr, kv_head, cache, s_k, s_v, buf=buf)
             cute.arch.sync_threads()
         self._mask(buf, token_pos, key_pos, s_p, s_scale, thread, tiled_mma_qk, tiled_mma_pv, r_q, r_k, r_p, r_v,
                    c_q, c_k, c_p, c_v, cs_q, cs_k, cs_p, cs_v, acc_o, softmax, is_first)
+
+    @cute.jit
+    def _round_qk_scores(self, s_mn: cute.Tensor):
+        """Hook for subclasses requiring score rounding before causal/window masking."""
+        pass
 
     @cute.jit
     def _mask(self, buf: Int32, token_pos: cute.Tensor, key_pos: cute.Tensor, s_p: cute.Tensor,
@@ -551,7 +663,9 @@ class MimoGqaAttention:
               is_first: cutlass.Constexpr, wait_v: cutlass.Constexpr = -1,
               wait_next_k: cutlass.Constexpr = -1, use_row_pos_reg: cutlass.Constexpr = False,
               row_pos_reg: Int64 = Int64(-1), is_last: cutlass.Constexpr = False,
-              kv_head: Int32 = Int32(0), sinks: cute.Pointer = None):
+              kv_head: Int32 = Int32(0), sinks: cute.Pointer = None,
+              s_v_widen: cute.Tensor = None, s_v_meta: cute.Tensor = None,
+              widen_v: cutlass.Constexpr = False):
         """QK over the staged tile in slot ``buf``'s positions: mask, online softmax, PV accumulate."""
         if thread < Int32(self.qk_warps * 32):
             if const_expr(is_last and self.direct and self.sink):
@@ -566,6 +680,7 @@ class MimoGqaAttention:
             acc_s.fill(0.0)
             warp_mma_gemm(tiled_mma_qk, acc_s, r_q, r_k, cs_q, cs_k, c_q, c_k, A_in_regs=not is_first)
             s_mn = layout_utils.reshape_acc_to_mn(acc_s)
+            self._round_qk_scores(s_mn)
             coords = layout_utils.reshape_acc_to_mn(
                 tiled_mma_qk.get_slice(thread).partition_C(cute.make_identity_tensor((self.tile_m, self.tile_n))))
             for m in cutlass.range_constexpr(cute.size(s_mn.shape[0])):
@@ -601,6 +716,8 @@ class MimoGqaAttention:
         if const_expr(wait_v >= 0):
             cute.arch.cp_async_wait_group(wait_v)
         cute.arch.sync_threads()
+        if const_expr(widen_v and self.int_layout is not None):
+            self._widen_int_plane(kv_head, s_v_widen, s_v_widen, s_v_meta, thread, False)
 
         o_mn = layout_utils.reshape_acc_to_mn(acc_o)
         o_coords = layout_utils.reshape_acc_to_mn(
@@ -653,20 +770,569 @@ class MimoGqaAttention:
             cute.arch.cp_async_wait_group(0)
 
     @cute.jit
-    def _load_int(self, key_addr: cute.Tensor, buf: Int32, kv_head: Int32,
-                  s_k: cute.Tensor, s_v: cute.Tensor, thread: Int32):
-        # Direct widen into the same swizzled BF16 tiles used by native MMA.
-        for plane in cutlass.range_constexpr(2):
-            width = self.head if plane == 0 else self.v_head
-            tile = s_k if plane == 0 else s_v
-            for it in cutlass.range_constexpr(self.tile_n * (width // 8) // self.threads):
+    def _stage_int_plane_async(self, key_addr: cute.Tensor, buf: Int32, kv_head: Int32, cache: cute.Pointer,
+                               shared: cute.Tensor, s_plane_meta: cute.Tensor, thread: Int32,
+                               is_k: cutlass.Constexpr, stage_tile: Int32 = Int32(0),
+                               hi: Int64 = Int64(0), stage_threads: cutlass.Constexpr = 0,
+                               stage_meta: cutlass.Constexpr = True, s_extra_meta: cute.Tensor = None):
+        """Stage raw K1 K or V plane into ``shared`` and 8B/16B per-token metadata via ``cp.async``."""
+        L = self.int_layout
+        payload_offset = L.k_payload_offset if is_k else L.v_payload_offset
+        head_bytes = L.k_head_payload_bytes if is_k else L.v_head_payload_bytes
+        width: cutlass.Constexpr = self.head if is_k else self.v_head
+        fmt = L.k_fmt if is_k else L.v_fmt
+        active_threads: cutlass.Constexpr = stage_threads if stage_threads > 0 else self.threads
+        chunks16_per_row: cutlass.Constexpr = head_bytes // 16
+        total_chunks16: cutlass.Constexpr = self.tile_n * chunks16_per_row
+        payload_off = Int64(payload_offset) + Int64(kv_head) * Int64(head_bytes)
+        dst_base = shared_ptr_to_u32(shared.iterator)
+        cache_fallback = Int64(cache.toint())
+        plane_unaliased: cutlass.Constexpr = self._int_plane_unaliased(is_k)
+        plane_i4_half_bankfree: cutlass.Constexpr = (
+            plane_unaliased and fmt == "i4" and width == 128 and self.tile_n == 64 and active_threads % 8 == 0
+        )
+        plane_row_strided: cutlass.Constexpr = (
+            self.int_row_strided_widen and not plane_unaliased
+        )
+        plane_dec_k_strided: cutlass.Constexpr = (is_k and self.dec_k_row_strided)
+        page_rec_base = Int64(0)
+        tile_k0 = Int64(0)
+        if const_expr(self.scalar_page_tile):
+            page_rec_base = Int64(key_addr[buf, Int32(0)])
+            tile_k0 = Int64(stage_tile) * Int64(self.tile_n)
+        for it in cutlass.range_constexpr(_ceil(total_chunks16, active_threads)):
+            linear = thread + Int32(it * active_threads)
+            if const_expr(total_chunks16 % active_threads == 0) or linear < Int32(total_chunks16):
+                if const_expr(plane_i4_half_bankfree):
+                    token, stripe = _i4_bankfree_tok_stripe(linear)
+                else:
+                    token = linear // Int32(chunks16_per_row)
+                    stripe = linear % Int32(chunks16_per_row)
+                if const_expr(self.scalar_page_tile):
+                    valid = (tile_k0 + Int64(token)) <= hi
+                    base = page_rec_base + Int64(token) * Int64(self.record_bytes)
+                else:
+                    base = Int64(key_addr[buf, token])
+                    valid = base >= Int64(0)
+                src = cutlass.select_(valid, base + payload_off + Int64(stripe * 16), cache_fallback)
+                if const_expr(plane_dec_k_strided):
+                    # `s_k` (`order=(0, 1)`, `K_SW128`) stores dim 0..63 in [0..8191] (`128B/tok`)
+                    # and dim 64..127 in [8192..16383] (`128B/tok`). Place each 64B raw half strictly
+                    # inside its matching `(token, half)` 128B widened BF16 slot (`(token & 1) * 64`)
+                    # so 4-thread groups widening `(token, half)` never race across warps and stay 0-conflict.
+                    half = stripe >> Int32(2)
+                    sub_stripe = stripe & Int32(3)
+                    dst = (
+                        dst_base
+                        + half * Int32(8192)
+                        + token * Int32(128)
+                        + (token & Int32(1)) * Int32(64)
+                        + sub_stripe * Int32(16)
+                    )
+                elif const_expr(plane_row_strided):
+                    # Stagger raw offsets inside each 128B token row so warp-local reads avoid
+                    # bank conflicts while keeping token rows strictly disjoint for sync_warp.
+                    if const_expr(fmt == "i8" and width == 64 and self.tile_n == 64 and self.threads == 128):
+                        dst = (
+                            dst_base
+                            + token * Int32(128)
+                            + (token & Int32(1)) * Int32(64)
+                            + (stripe ^ ((token >> Int32(1)) & Int32(3))) * Int32(16)
+                        )
+                    else:
+                        row_sub = (
+                            ((token & Int32(1)) * Int32(64))
+                            if const_expr(fmt == "i8")
+                            else ((token & Int32(3)) * Int32(32))
+                        )
+                        dst = dst_base + token * Int32(width * 2) + row_sub + stripe * Int32(16)
+                else:
+                    dst = dst_base + linear * Int32(16)
+                _cp_async_load_128b_zfill(
+                    dst,
+                    src,
+                    cutlass.select_(valid, Int32(16), Int32(0)),
+                )
+        if const_expr(stage_meta or s_extra_meta is not None) and thread < Int32(self.tile_n):
+            if const_expr(self.scalar_page_tile):
+                m_valid = (tile_k0 + Int64(thread)) <= hi
+                meta_rec = cutlass.select_(
+                    m_valid, page_rec_base + Int64(thread) * Int64(self.record_bytes), Int64(-1)
+                )
+            else:
+                meta_rec = Int64(key_addr[buf, thread])
+            if const_expr(stage_meta):
+                stage_int_head_meta_async(
+                    meta_rec,
+                    cache_fallback,
+                    kv_head,
+                    shared_ptr_to_u32(s_plane_meta.iterator) + thread * Int32(self.int_meta_bytes),
+                    L,
+                    is_k,
+                    meta_bytes=self.int_meta_bytes,
+                )
+            if const_expr(s_extra_meta is not None):
+                stage_int_head_meta_async(
+                    meta_rec,
+                    cache_fallback,
+                    kv_head,
+                    shared_ptr_to_u32(s_extra_meta.iterator) + thread * Int32(self.int_meta_bytes),
+                    L,
+                    not is_k,
+                    meta_bytes=self.int_meta_bytes,
+                )
+
+    @cute.jit
+    def _stage_int_split(self, key_addr: cute.Tensor, buf: Int32, kv_head: Int32, cache: cute.Pointer,
+                         s_k: cute.Tensor, s_v: cute.Tensor, s_k_meta: cute.Tensor, s_v_meta: cute.Tensor,
+                         thread: Int32):
+        """Stage K and V K1 records as separate ``cp.async`` commit groups for progressive SWA ``pipe2`` drain."""
+        self._stage_int_plane_async(key_addr, buf, kv_head, cache, s_k, s_k_meta, thread, True)
+        cute.arch.cp_async_commit_group()
+        self._stage_int_plane_async(key_addr, buf, kv_head, cache, s_v, s_v_meta, thread, False)
+        cute.arch.cp_async_commit_group()
+
+    @cute.jit
+    def _widen_int_chunk16_vals(self, dst_shared: cute.Tensor, token: Int32, dim: Int32,
+                                fmt: cutlass.Constexpr, s: Float32, neg_b: Float32,
+                                a: Uint32, b: Uint32, c: Uint32 = Uint32(0), d: Uint32 = Uint32(0)):
+        """Widen one 16-element K1 chunk into swizzled BF16 ``dst_shared`` using predecoded ``(s, neg_b)``."""
+        if const_expr(fmt == "i8"):
+            w0, w1, w2, w3 = u8x8_asym_f16_1024_fma_to_bf16x2x4(a, b, s, neg_b)
+            w4, w5, w6, w7 = u8x8_asym_f16_1024_fma_to_bf16x2x4(c, d, s, neg_b)
+        else:
+            w0, w1, w2, w3 = u4x8_asym_f16_1024_fma_to_bf16x2x4(a, s, neg_b)
+            w4, w5, w6, w7 = u4x8_asym_f16_1024_fma_to_bf16x2x4(b, s, neg_b)
+        st_shared_v4_u32(
+            shared_ptr_to_u32(dst_shared.iterator + cute.crd2idx((token, dim), dst_shared.layout)),
+            w0, w1, w2, w3,
+        )
+        st_shared_v4_u32(
+            shared_ptr_to_u32(dst_shared.iterator + cute.crd2idx((token, dim + Int32(8)), dst_shared.layout)),
+            w4, w5, w6, w7,
+        )
+
+    @cute.jit
+    def _load_meta_f16_bias(self, meta_addr: Int32, kv_head: Int32, group_idx,
+                            L: cutlass.Constexpr, is_k: cutlass.Constexpr):
+        """Read ``(scale, -(1024 + zp) * scale)`` using 8B packed vector load when eligible."""
+        if const_expr(self.int_meta_bytes == 8):
+            s_w, z_w = ld_shared_v2_u32(meta_addr)
+            return decode_packed_int_group_scale_f16_bias(s_w, z_w, kv_head, group_idx, L, is_k)
+        return load_staged_int_group_scale_f16_bias(
+            meta_addr, kv_head, group_idx, L, is_k, meta_bytes=self.int_meta_bytes,
+        )
+
+    @cute.jit
+    def _widen_int_chunk16(self, dst_shared: cute.Tensor, meta_addr: Int32, kv_head: Int32,
+                           token: Int32, grp: Int32, dim: Int32, L: cutlass.Constexpr,
+                           is_k: cutlass.Constexpr, fmt: cutlass.Constexpr,
+                           a: Uint32, b: Uint32, c: Uint32 = Uint32(0), d: Uint32 = Uint32(0)):
+        """Widen one 16-element K1 chunk into swizzled BF16 ``dst_shared`` using FP16->FMA."""
+        s, neg_b = self._load_meta_f16_bias(meta_addr, kv_head, grp, L, is_k)
+        self._widen_int_chunk16_vals(dst_shared, token, dim, fmt, s, neg_b, a, b, c, d)
+
+    @cute.jit
+    def _widen_int_plane(self, kv_head: Int32, src_shared: cute.Tensor, dst_shared: cute.Tensor,
+                         s_plane_meta: cute.Tensor, thread: Int32, is_k: cutlass.Constexpr,
+                         unaliased: cutlass.Constexpr = False, sync: cutlass.Constexpr = True,
+                         widen_threads: cutlass.Constexpr = 0):
+        """Widen staged K1 payload + metadata from ``src_shared`` into swizzled BF16 ``dst_shared``."""
+        L = self.int_layout
+        fmt = L.k_fmt if is_k else L.v_fmt
+        width: cutlass.Constexpr = self.head if is_k else self.v_head
+        active_threads: cutlass.Constexpr = widen_threads if widen_threads > 0 else self.threads
+        chunks16_per_row: cutlass.Constexpr = width // 16
+        total_chunks: cutlass.Constexpr = self.tile_n * chunks16_per_row
+        iters: cutlass.Constexpr = _ceil(total_chunks, active_threads)
+        src_base = shared_ptr_to_u32(src_shared.iterator)
+        meta_base = shared_ptr_to_u32(s_plane_meta.iterator)
+        groups: cutlass.Constexpr = L.k_groups_per_head if is_k else L.v_groups_per_head
+        if const_expr(
+            not unaliased and width == 64 and self.tile_n == 64 and active_threads == 128
+            and groups == 1 and self.int_row_strided_widen and fmt == "i8"
+        ):
+            sub = thread & Int32(3)
+            quad_base = thread & Int32(28)
+            stripe = sub
+            s_m = Float32(0.0)
+            nb_m = Float32(0.0)
+            if sub < Int32(2):
+                tok_m = (thread >> Int32(2)) + sub * Int32(32)
+                s_m, nb_m = self._load_meta_f16_bias(
+                    meta_base + tok_m * Int32(self.int_meta_bytes), kv_head, Int32(0), L, is_k,
+                )
+            tok0 = thread >> Int32(2)
+            tok1 = tok0 + Int32(32)
+            raw_base0 = src_base + tok0 * Int32(128) + (tok0 & Int32(1)) * Int32(64)
+            raw_base1 = src_base + tok1 * Int32(128) + (tok1 & Int32(1)) * Int32(64)
+            swiz0 = stripe ^ ((tok0 >> Int32(1)) & Int32(3))
+            swiz1 = stripe ^ ((tok1 >> Int32(1)) & Int32(3))
+            a0, b0, c0, d0 = ld_shared_v4_u32(raw_base0 + swiz0 * Int32(16))
+            a1, b1, c1, d1 = ld_shared_v4_u32(raw_base1 + swiz1 * Int32(16))
+            cute.arch.sync_warp()
+            s0 = shfl_idx_f32(s_m, quad_base)
+            nb0 = shfl_idx_f32(nb_m, quad_base)
+            s1 = shfl_idx_f32(s_m, quad_base + Int32(1))
+            nb1 = shfl_idx_f32(nb_m, quad_base + Int32(1))
+            self._widen_int_chunk16_vals(
+                dst_shared, tok0, stripe * Int32(16), fmt, s0, nb0, a0, b0, c0, d0,
+            )
+            self._widen_int_chunk16_vals(
+                dst_shared, tok1, stripe * Int32(16), fmt, s1, nb1, a1, b1, c1, d1,
+            )
+        elif const_expr(is_k and self.dec_k_row_strided and not unaliased):
+            sub_stripe = thread & Int32(3)
+            quad_base = thread & Int32(28)
+            half = (thread >> Int32(3)) & Int32(1)
+            tok_base = ((thread >> Int32(4)) << Int32(1)) | ((thread >> Int32(2)) & Int32(1))
+            stripe = half * Int32(4) + sub_stripe
+            tok_m = tok_base + sub_stripe * Int32(16)
+            s_m, nb_m = self._load_meta_f16_bias(
+                meta_base + tok_m * Int32(self.int_meta_bytes), kv_head, half, L, is_k,
+            )
+            half_off = half * Int32(8192) + sub_stripe * Int32(16)
+            t0, t1 = tok_base, tok_base + Int32(16)
+            t2, t3 = tok_base + Int32(32), tok_base + Int32(48)
+            a0, b0, c0, d0 = ld_shared_v4_u32(src_base + half_off + t0 * Int32(128) + (t0 & Int32(1)) * Int32(64))
+            a1, b1, c1, d1 = ld_shared_v4_u32(src_base + half_off + t1 * Int32(128) + (t1 & Int32(1)) * Int32(64))
+            a2, b2, c2, d2 = ld_shared_v4_u32(src_base + half_off + t2 * Int32(128) + (t2 & Int32(1)) * Int32(64))
+            a3, b3, c3, d3 = ld_shared_v4_u32(src_base + half_off + t3 * Int32(128) + (t3 & Int32(1)) * Int32(64))
+            cute.arch.sync_warp()
+            s0, nb0 = shfl_idx_f32(s_m, quad_base + Int32(0)), shfl_idx_f32(nb_m, quad_base + Int32(0))
+            s1, nb1 = shfl_idx_f32(s_m, quad_base + Int32(1)), shfl_idx_f32(nb_m, quad_base + Int32(1))
+            s2, nb2 = shfl_idx_f32(s_m, quad_base + Int32(2)), shfl_idx_f32(nb_m, quad_base + Int32(2))
+            s3, nb3 = shfl_idx_f32(s_m, quad_base + Int32(3)), shfl_idx_f32(nb_m, quad_base + Int32(3))
+            self._widen_int_chunk16_vals(dst_shared, t0, stripe * Int32(16), fmt, s0, nb0, a0, b0, c0, d0)
+            self._widen_int_chunk16_vals(dst_shared, t1, stripe * Int32(16), fmt, s1, nb1, a1, b1, c1, d1)
+            self._widen_int_chunk16_vals(dst_shared, t2, stripe * Int32(16), fmt, s2, nb2, a2, b2, c2, d2)
+            self._widen_int_chunk16_vals(dst_shared, t3, stripe * Int32(16), fmt, s3, nb3, a3, b3, c3, d3)
+        elif const_expr(
+            unaliased and fmt == "i4" and width % 32 == 0 and active_threads % 2 == 0
+            and (width // 32) % 2 == 0
+        ):
+            chunks32_per_row: cutlass.Constexpr = width // 32
+            total_chunks32: cutlass.Constexpr = self.tile_n * chunks32_per_row
+            iters32: cutlass.Constexpr = _ceil(total_chunks32, active_threads)
+            plane_i4_half_bankfree: cutlass.Constexpr = (
+                width == 128 and self.tile_n == 64 and active_threads % 8 == 0
+            )
+            sub2 = thread & Int32(1)
+            pair_base = thread & Int32(30)
+            for batch_start in cutlass.range_constexpr(0, iters32, 2):
+                batch_sz: cutlass.Constexpr = min(2, iters32 - batch_start)
+                linear_m = thread + Int32((batch_start + sub2) * active_threads)
+                s_m = Float32(0.0)
+                nb_m = Float32(0.0)
+                if (const_expr(batch_sz == 2) or sub2 == Int32(0)) and (
+                    const_expr(total_chunks32 % active_threads == 0) or linear_m < Int32(total_chunks32)
+                ):
+                    if const_expr(plane_i4_half_bankfree):
+                        tok_m, stripe_m = _i4_bankfree_tok_stripe(linear_m)
+                        grp_m = Int32(0) if const_expr(groups == 1) else (stripe_m >> Int32(1))
+                    else:
+                        tok_m = linear_m // Int32(chunks32_per_row)
+                        grp_m = (
+                            Int32(0)
+                            if const_expr(groups == 1)
+                            else ((linear_m % Int32(chunks32_per_row)) >> Int32(1))
+                        )
+                    s_m, nb_m = self._load_meta_f16_bias(
+                        meta_base + tok_m * Int32(self.int_meta_bytes), kv_head, grp_m, L, is_k,
+                    )
+                for k in cutlass.range_constexpr(batch_sz):
+                    it = batch_start + k
+                    linear32 = thread + Int32(it * active_threads)
+                    s = shfl_idx_f32(s_m, pair_base + Int32(k))
+                    nb = shfl_idx_f32(nb_m, pair_base + Int32(k))
+                    if const_expr(total_chunks32 % active_threads == 0) or linear32 < Int32(total_chunks32):
+                        if const_expr(plane_i4_half_bankfree):
+                            token, stripe32 = _i4_bankfree_tok_stripe(linear32)
+                            dim32 = stripe32 * Int32(32)
+                        else:
+                            token = linear32 // Int32(chunks32_per_row)
+                            dim32 = (linear32 % Int32(chunks32_per_row)) * Int32(32)
+                        a, b, c, d = ld_shared_v4_u32(src_base + linear32 * Int32(16))
+                        self._widen_int_chunk16_vals(
+                            dst_shared, token, dim32, fmt, s, nb, a, b,
+                        )
+                        self._widen_int_chunk16_vals(
+                            dst_shared, token, dim32 + Int32(16), fmt, s, nb, c, d,
+                        )
+        elif const_expr(unaliased and active_threads % 4 == 0 and chunks16_per_row % 4 == 0):
+            sub = thread & Int32(3)
+            quad_base = thread & Int32(28)
+            for batch_start in cutlass.range_constexpr(0, iters, 4):
+                batch_sz: cutlass.Constexpr = min(4, iters - batch_start)
+                linear_m = thread + Int32((batch_start + sub) * active_threads)
+                s_m = Float32(0.0)
+                nb_m = Float32(0.0)
+                if (sub < Int32(batch_sz)) and (
+                    const_expr(total_chunks % active_threads == 0) or linear_m < Int32(total_chunks)
+                ):
+                    tok_m = linear_m // Int32(chunks16_per_row)
+                    grp_m = (
+                        Int32(0)
+                        if const_expr(groups == 1)
+                        else ((linear_m % Int32(chunks16_per_row)) >> Int32(2))
+                    )
+                    s_m, nb_m = self._load_meta_f16_bias(
+                        meta_base + tok_m * Int32(self.int_meta_bytes), kv_head, grp_m, L, is_k,
+                    )
+                for k in cutlass.range_constexpr(batch_sz):
+                    it = batch_start + k
+                    linear = thread + Int32(it * active_threads)
+                    s = shfl_idx_f32(s_m, quad_base + Int32(k))
+                    nb = shfl_idx_f32(nb_m, quad_base + Int32(k))
+                    if const_expr(total_chunks % active_threads == 0) or linear < Int32(total_chunks):
+                        token = linear // Int32(chunks16_per_row)
+                        dim = (linear % Int32(chunks16_per_row)) * Int32(16)
+                        if const_expr(fmt == "i8"):
+                            a, b, c, d = ld_shared_v4_u32(src_base + linear * Int32(16))
+                        else:
+                            a, b = ld_shared_v2_u32(src_base + linear * Int32(8))
+                            c, d = Uint32(0), Uint32(0)
+                        self._widen_int_chunk16_vals(
+                            dst_shared, token, dim, fmt, s, nb, a, b, c, d,
+                        )
+        elif const_expr(unaliased):
+            for it in cutlass.range_constexpr(iters):
+                linear = thread + Int32(it * active_threads)
+                if const_expr(total_chunks % active_threads == 0) or linear < Int32(total_chunks):
+                    token = linear // Int32(chunks16_per_row)
+                    vec16 = linear % Int32(chunks16_per_row)
+                    grp = Int32(0) if const_expr(groups == 1) else (vec16 >> Int32(2))
+                    dim = vec16 * Int32(16)
+                    if const_expr(fmt == "i8"):
+                        a, b, c, d = ld_shared_v4_u32(src_base + linear * Int32(16))
+                    else:
+                        a, b = ld_shared_v2_u32(src_base + linear * Int32(8))
+                        c, d = Uint32(0), Uint32(0)
+                    self._widen_int_chunk16(
+                        dst_shared, meta_base + token * Int32(self.int_meta_bytes),
+                        kv_head, token, grp, dim, L, is_k, fmt, a, b, c, d,
+                    )
+        elif const_expr(self.int_row_strided_widen):
+            for it in cutlass.range_constexpr(iters):
                 linear = thread + Int32(it * self.threads)
-                token = linear // Int32(width // 8)
-                dim = (linear % Int32(width // 8)) * Int32(8)
-                base = Int64(key_addr[buf, token])
-                b0, b1, b2, b3 = load_int_head8(base, kv_head, dim, self.int_layout, plane == 0)
-                st_shared_v4_u32(shared_ptr_to_u32(tile.iterator + cute.crd2idx((token, dim),
-                                                                              tile.layout)), b0, b1, b2, b3)
+                token = linear // Int32(chunks16_per_row)
+                vec16 = linear % Int32(chunks16_per_row)
+                grp = Int32(0) if const_expr(groups == 1) else (vec16 >> Int32(2))
+                dim = vec16 * Int32(16)
+                row_sub = (
+                    ((token & Int32(1)) * Int32(64))
+                    if const_expr(fmt == "i8")
+                    else ((token & Int32(3)) * Int32(32))
+                )
+                row_raw_base = src_base + token * Int32(width * 2) + row_sub
+                if const_expr(fmt == "i8"):
+                    a, b, c, d = ld_shared_v4_u32(row_raw_base + vec16 * Int32(16))
+                else:
+                    a, b = ld_shared_v2_u32(row_raw_base + vec16 * Int32(8))
+                    c, d = Uint32(0), Uint32(0)
+                # Every 4-thread token quad shares one warp; sync_warp replaces a mid-widen
+                # CTA barrier and frees the packed words register array.
+                cute.arch.sync_warp()
+                self._widen_int_chunk16(
+                    dst_shared, meta_base + token * Int32(self.int_meta_bytes),
+                    kv_head, token, grp, dim, L, is_k, fmt, a, b, c, d,
+                )
+        else:
+            words_per_chunk: cutlass.Constexpr = 4 if fmt == "i8" else 2
+            words = cute.make_rmem_tensor(cute.make_layout((iters, words_per_chunk)), Uint32)
+            for it in cutlass.range_constexpr(iters):
+                linear = thread + Int32(it * self.threads)
+                if const_expr(total_chunks % self.threads == 0) or linear < Int32(total_chunks):
+                    if const_expr(fmt == "i8"):
+                        a, b, c, d = ld_shared_v4_u32(src_base + linear * Int32(16))
+                        words[it, 0], words[it, 1], words[it, 2], words[it, 3] = a, b, c, d
+                    else:
+                        a, b = ld_shared_v2_u32(src_base + linear * Int32(8))
+                        words[it, 0], words[it, 1] = a, b
+            cute.arch.sync_threads()
+            for it in cutlass.range_constexpr(iters):
+                linear = thread + Int32(it * self.threads)
+                if const_expr(total_chunks % self.threads == 0) or linear < Int32(total_chunks):
+                    token = linear // Int32(chunks16_per_row)
+                    vec16 = linear % Int32(chunks16_per_row)
+                    grp = Int32(0) if const_expr(groups == 1) else (vec16 >> Int32(2))
+                    dim = vec16 * Int32(16)
+                    # Metadata lives in a disjoint SMEM buffer, so loading it after sync
+                    # avoids holding live scale/bias registers across the barrier.
+                    c_w = words[it, 2] if const_expr(fmt == "i8") else Uint32(0)
+                    d_w = words[it, 3] if const_expr(fmt == "i8") else Uint32(0)
+                    self._widen_int_chunk16(
+                        dst_shared, meta_base + token * Int32(self.int_meta_bytes),
+                        kv_head, token, grp, dim, L, is_k, fmt,
+                        words[it, 0], words[it, 1], c_w, d_w,
+                    )
+        if const_expr(sync):
+            cute.arch.sync_threads()
+
+    @cute.jit
+    def _tile_smem_int(self, cur_tile: Int32, next_tile: Int32, has_next, buf: Int32, lo: Int64, hi: Int64,
+                       kv_head: Int32, cache: cute.Pointer, kv_step: cute.Pointer, page_table: cute.Pointer,
+                       table_base: Int64, seq_start: Int64, step_first: Int64, ring_base: Int64,
+                       token_pos: cute.Tensor, key_addr: cute.Tensor, key_pos: cute.Tensor,
+                       s_k: cute.Tensor, s_v: cute.Tensor, s_k_stage: cute.Tensor, s_v_stage: cute.Tensor,
+                       s_k_meta: cute.Tensor, s_v_meta: cute.Tensor, s_p: cute.Tensor, s_scale: cute.Tensor,
+                       thread: Int32, tiled_mma_qk: cute.TiledMma, tiled_mma_pv: cute.TiledMma, r_q: cute.Tensor,
+                       r_k: cute.Tensor, r_p: cute.Tensor, r_v: cute.Tensor, c_q: cute.TiledCopy,
+                       c_k: cute.TiledCopy, c_p: cute.TiledCopy, c_v: cute.TiledCopy, cs_q: cute.Tensor,
+                       cs_k: cute.Tensor, cs_p: cute.Tensor, cs_v: cute.Tensor, acc_o: cute.Tensor,
+                       softmax: Softmax, is_first: cutlass.Constexpr):
+        """Overlapped K/V SMEM-staged tile for non-pipe2 K1 integer routes."""
+        if thread < Int32(self.qk_warps * 32):
+            acc_s = cute.make_rmem_tensor(
+                tiled_mma_qk.get_slice(thread).partition_shape_C((self.tile_m, self.tile_n)), Float32)
+            acc_s.fill(0.0)
+            warp_mma_gemm(
+                tiled_mma_qk, acc_s, r_q, r_k, cs_q, cs_k, c_q, c_k,
+                A_in_regs=(not is_first) or self.int_uses_sq,
+            )
+            s_mn = layout_utils.reshape_acc_to_mn(acc_s)
+            coords = layout_utils.reshape_acc_to_mn(
+                tiled_mma_qk.get_slice(thread).partition_C(cute.make_identity_tensor((self.tile_m, self.tile_n))))
+            qk_m_rows: cutlass.Constexpr = 1 if self.use_m_row0_only else cute.size(s_mn.shape[0])
+            self._round_qk_scores(s_mn)
+            k0_cur = lo + Int64(cur_tile) * Int64(self.tile_n)
+            if const_expr(self.scalar_key_bounds):
+                for m in cutlass.range_constexpr(qk_m_rows):
+                    t_local = coords[m, 0][0] // Int32(self.group)
+                    p = Int64(-1)
+                    if t_local < Int32(self.tokens):
+                        p = Int64(token_pos[t_local])
+                    k_lim = cutlass.select_(
+                        p >= k0_cur + Int64(self.tile_n - 1),
+                        Int32(self.tile_n),
+                        cutlass.select_(p >= k0_cur, Int32(p - k0_cur), Int32(-1)),
+                    )
+                    if k_lim < Int32(self.tile_n):
+                        for n in cutlass.range_constexpr(cute.size(s_mn.shape[1])):
+                            s_mn[m, n] = cutlass.select_(Int32(coords[m, n][1]) > k_lim, -Float32.inf, s_mn[m, n])
+            else:
+                n_cols: cutlass.Constexpr = cute.size(s_mn.shape[1])
+                kp_arr = cute.make_rmem_tensor((n_cols,), Int64)
+                for n in cutlass.range_constexpr(n_cols):
+                    kp_arr[n] = Int64(key_pos[buf, coords[0, n][1]])
+                for m in cutlass.range_constexpr(qk_m_rows):
+                    t_local = coords[m, 0][0] // Int32(self.group)
+                    p = Int64(-1)
+                    if t_local < Int32(self.tokens):
+                        p = Int64(token_pos[t_local])
+                    p_bad = p < Int64(0)
+                    p_win = p - Int64(self.window)
+                    for n in cutlass.range_constexpr(n_cols):
+                        kp = kp_arr[n]
+                        masked = p_bad | (kp < Int64(0)) | (kp > p)
+                        if const_expr(self.window > 0):
+                            masked = masked | (kp <= p_win)
+                        s_mn[m, n] = cutlass.select_(masked, -Float32.inf, s_mn[m, n])
+            row_scale = softmax.online_softmax(acc_s, is_first=is_first, check_inf=True)
+            for m in cutlass.range_constexpr(qk_m_rows):
+                for n in cutlass.range_constexpr(cute.size(s_mn.shape[1])):
+                    c = coords[m, n]
+                    s_p[c[0], c[1]] = BFloat16(s_mn[m, n])
+                if coords[m, 0][1] == Int32(0):
+                    s_scale[coords[m, 0][0]] = row_scale[m]
+        else:
+            r_thread = thread - Int32(self.qk_warps * 32)
+            if has_next:
+                self._resolve(next_tile, Int32(1) - buf, lo, hi, cache, kv_step, page_table, table_base,
+                              seq_start, step_first, ring_base, key_addr, key_pos, r_thread)
+            if const_expr(self.pipe_v_in_qk_warps):
+                # Warps 1-3 exclusively own V payload cp.async (16B chunk-matched for both
+                # i8 and i4) and s_v_meta came in Group 1, so no mid-CTA barrier is needed.
+                cute.arch.cp_async_wait_group(0)
+                self._widen_int_plane(
+                    kv_head, s_v_stage, s_v, s_v_meta, r_thread, False, unaliased=True, sync=False,
+                    widen_threads=self.threads - self.qk_warps * 32,
+                )
+        if const_expr(self.pipe_v_in_qk_warps):
+            cute.arch.sync_threads()
+            if has_next:
+                self._stage_int_plane_async(
+                    key_addr, Int32(1) - buf, kv_head, cache, s_k_stage, s_k_meta, thread, True,
+                    stage_tile=next_tile, hi=hi, s_extra_meta=s_v_meta,
+                )
+                cute.arch.cp_async_commit_group()
+                qk_threads: cutlass.Constexpr = self.qk_warps * 32
+                if thread >= Int32(qk_threads):
+                    self._stage_int_plane_async(
+                        key_addr, Int32(1) - buf, kv_head, cache, s_v_stage, s_v_meta,
+                        thread - Int32(qk_threads), False, stage_tile=next_tile, hi=hi,
+                        stage_threads=self.threads - qk_threads, stage_meta=False,
+                    )
+                    cute.arch.cp_async_commit_group()
+            o_mn = layout_utils.reshape_acc_to_mn(acc_o)
+            o_coords = layout_utils.reshape_acc_to_mn(
+                tiled_mma_pv.get_slice(thread).partition_C(cute.make_identity_tensor((self.tile_m, self.v_head))))
+            if const_expr(not is_first):
+                o_rows: cutlass.Constexpr = 1 if self.use_m_row0_only else cute.size(o_mn.shape[0])
+                for m in cutlass.range_constexpr(o_rows):
+                    scale = Float32(s_scale[o_coords[m, 0][0]])
+                    o_mn[m, None].store(o_mn[m, None].load() * scale)
+            warp_mma_gemm(tiled_mma_pv, acc_o, r_p, r_v, cs_p, cs_v, c_p, c_v)
+            if has_next:
+                if thread < Int32(self.qk_warps * 32):
+                    cute.arch.cp_async_wait_group(0)
+                else:
+                    cute.arch.cp_async_wait_group(1)
+                cute.arch.sync_threads()
+                self._widen_int_plane(
+                    kv_head, s_k_stage, s_k, s_k_meta, thread, True,
+                    unaliased=self.int_k_unaliased,
+                )
+        else:
+            cute.arch.cp_async_wait_group(0)
+            cute.arch.sync_threads()
+            if has_next:
+                self._stage_int_plane_async(
+                    key_addr, Int32(1) - buf, kv_head, cache, s_k_stage, s_k_meta, thread, True,
+                    stage_tile=next_tile, hi=hi,
+                )
+                cute.arch.cp_async_commit_group()
+            self._widen_int_plane(kv_head, s_v_stage, s_v, s_v_meta, thread, False, unaliased=self.int_v_unaliased)
+            if const_expr(self.int_v_unaliased):
+                if has_next:
+                    self._stage_int_plane_async(
+                        key_addr, Int32(1) - buf, kv_head, cache, s_v_stage, s_v_meta, thread, False,
+                        stage_tile=next_tile, hi=hi,
+                    )
+                    cute.arch.cp_async_commit_group()
+            o_mn = layout_utils.reshape_acc_to_mn(acc_o)
+            o_coords = layout_utils.reshape_acc_to_mn(
+                tiled_mma_pv.get_slice(thread).partition_C(cute.make_identity_tensor((self.tile_m, self.v_head))))
+            if const_expr(not is_first):
+                o_rows: cutlass.Constexpr = 1 if self.use_m_row0_only else cute.size(o_mn.shape[0])
+                for m in cutlass.range_constexpr(o_rows):
+                    scale = Float32(s_scale[o_coords[m, 0][0]])
+                    o_mn[m, None].store(o_mn[m, None].load() * scale)
+            warp_mma_gemm(tiled_mma_pv, acc_o, r_p, r_v, cs_p, cs_v, c_p, c_v)
+            if const_expr(self.int_v_unaliased):
+                if has_next:
+                    cute.arch.cp_async_wait_group(1)
+                    cute.arch.sync_threads()
+                    self._widen_int_plane(
+                        kv_head, s_k_stage, s_k, s_k_meta, thread, True,
+                        unaliased=self.int_k_unaliased,
+                    )
+                elif const_expr(not is_first):
+                    cute.arch.sync_threads()
+            else:
+                cute.arch.sync_threads()
+                if has_next:
+                    self._stage_int_plane_async(
+                        key_addr, Int32(1) - buf, kv_head, cache, s_v_stage, s_v_meta, thread, False,
+                        stage_tile=next_tile, hi=hi,
+                    )
+                    cute.arch.cp_async_commit_group()
+                    cute.arch.cp_async_wait_group(1)
+                    cute.arch.sync_threads()
+                    self._widen_int_plane(
+                        kv_head, s_k_stage, s_k, s_k_meta, thread, True,
+                        unaliased=self.int_k_unaliased,
+                    )
 
     @cute.jit
     def _load_raw(self, key_addr: cute.Tensor, buf: Int32, kv_head: Int32, cache: cute.Pointer, raw: cute.Tensor,
@@ -747,7 +1413,16 @@ class MimoGqaAttention:
             live = Int32(self.tokens)
 
         allocator = cutlass.utils.SmemAllocator()
-        s_q = allocator.allocate_tensor(element_type=BFloat16, layout=q_layout, byte_alignment=1024)
+        if const_expr(self.int_v_sq_tail):
+            # Reuse dead s_q (2 KiB) + 2 KiB tail as contiguous 4 KiB unaliased V_i8 raw staging.
+            s_v_raw = allocator.allocate_tensor(
+                element_type=cutlass.Uint8,
+                layout=cute.make_layout((self.tile_n * self.int_layout.v_head_payload_bytes,)),
+                byte_alignment=1024,
+            )
+            s_q = cute.make_tensor(cute.recast_ptr(s_v_raw.iterator, dtype=BFloat16), q_layout)
+        else:
+            s_q = allocator.allocate_tensor(element_type=BFloat16, layout=q_layout, byte_alignment=1024)
         s_k = allocator.allocate_tensor(element_type=BFloat16, layout=k_layout, byte_alignment=1024)
         s_v = allocator.allocate_tensor(element_type=BFloat16, layout=v_layout, byte_alignment=1024)
         # Second K/V slot for the two-tile SWA decode pipeline; every other shape stages one tile.
@@ -760,12 +1435,62 @@ class MimoGqaAttention:
             element_type=Float32, layout=cute.make_layout((2 * self.tile_m if self.pipe2 else self.tile_m,)),
             byte_alignment=16)
         # Two slots: an 8-bit-record CTA resolves the next tile's keys while this one computes.
-        key_addr = allocator.allocate_tensor(element_type=Int64, layout=cute.make_layout(
-            (2, self.tile_n), stride=(self.tile_n, 1)), byte_alignment=16)
-        key_pos = allocator.allocate_tensor(element_type=Int64, layout=cute.make_layout(
-            (2, self.tile_n), stride=(self.tile_n, 1)), byte_alignment=16)
+        if const_expr(self.scalar_page_tile):
+            key_addr = allocator.allocate_tensor(element_type=Int64, layout=cute.make_layout(
+                (2, 1), stride=(1, 1)), byte_alignment=16)
+        else:
+            key_addr = allocator.allocate_tensor(element_type=Int64, layout=cute.make_layout(
+                (2, self.tile_n), stride=(self.tile_n, 1)), byte_alignment=16)
+        if const_expr(self.scalar_key_bounds):
+            key_pos = allocator.allocate_tensor(element_type=Int64, layout=cute.make_layout(
+                (1, 1), stride=(1, 1)), byte_alignment=16)
+        else:
+            key_pos = allocator.allocate_tensor(element_type=Int64, layout=cute.make_layout(
+                (2, self.tile_n), stride=(self.tile_n, 1)), byte_alignment=16)
         token_pos = allocator.allocate_tensor(element_type=Int64, layout=cute.make_layout((self.tokens,)),
                                               byte_alignment=16)
+        s_k0_meta = s_v0_meta = s_k1_meta = s_v1_meta = s_scale
+        s_k_raw = s_k
+        if const_expr(not self.int_v_sq_tail):
+            s_v_raw = s_v
+        if const_expr(self.pipe2 and self.int_layout is not None):
+            meta_layout = cute.make_layout((self.tile_n * 4,))
+            s_k0_meta = allocator.allocate_tensor(element_type=Float32, layout=meta_layout, byte_alignment=16)
+            s_v0_meta = allocator.allocate_tensor(element_type=Float32, layout=meta_layout, byte_alignment=16)
+            s_k1_meta = allocator.allocate_tensor(element_type=Float32, layout=meta_layout, byte_alignment=16)
+            s_v1_meta = allocator.allocate_tensor(element_type=Float32, layout=meta_layout, byte_alignment=16)
+        elif const_expr(self.smem_int_pipe):
+            meta_layout = cute.make_layout((self.tile_n * (self.int_meta_bytes // 4),))
+            s_k0_meta = allocator.allocate_tensor(element_type=Float32, layout=meta_layout, byte_alignment=16)
+            s_v0_meta = allocator.allocate_tensor(element_type=Float32, layout=meta_layout, byte_alignment=16)
+            if const_expr(self.head > 64):
+                s_k_raw = allocator.allocate_tensor(
+                    element_type=cutlass.Uint8,
+                    layout=cute.make_layout((self.tile_n * self.int_layout.k_head_payload_bytes,)),
+                    byte_alignment=128,
+                )
+                s_v_raw = allocator.allocate_tensor(
+                    element_type=cutlass.Uint8,
+                    layout=cute.make_layout((self.tile_n * self.int_layout.v_head_payload_bytes,)),
+                    byte_alignment=128,
+                )
+            else:
+                if const_expr(self.int_k_in_sq):
+                    s_k_raw = cute.make_tensor(
+                        cute.recast_ptr(s_q.iterator, dtype=cutlass.Uint8),
+                        cute.make_layout((self.tile_n * self.int_layout.k_head_payload_bytes,)),
+                    )
+                if const_expr(self.int_v_in_sq):
+                    s_v_raw = cute.make_tensor(
+                        cute.recast_ptr(s_q.iterator, dtype=cutlass.Uint8),
+                        cute.make_layout((self.tile_n * self.int_layout.v_head_payload_bytes,)),
+                    )
+                elif const_expr(self.int_v_alloc):
+                    s_v_raw = allocator.allocate_tensor(
+                        element_type=cutlass.Uint8,
+                        layout=cute.make_layout((self.tile_n * self.int_layout.v_head_payload_bytes,)),
+                        byte_alignment=128,
+                    )
 
         pos_t = cute.make_tensor(positions, cute.make_layout((Int64(rows),)))
         if const_expr(not self.pipe2):
@@ -798,6 +1523,14 @@ class MimoGqaAttention:
                 source = cutlass.select_(valid, source, Int64(q.toint()))
                 _cp_async_load_128b_zfill(shared_ptr_to_u32(s_q.iterator + cute.crd2idx((m, dim), s_q.layout)),
                                           source, cutlass.select_(valid, Int32(16), Int32(0)))
+        if const_expr(self.use_m_row0_only):
+            for it_p in cutlass.range_constexpr(_ceil(self.tile_m * self.tile_n // 8, self.threads)):
+                linear_p = thread + Int32(it_p * self.threads)
+                if const_expr((self.tile_m * self.tile_n // 8) % self.threads == 0) or linear_p < Int32(self.tile_m * self.tile_n // 8):
+                    st_shared_v4_u32(
+                        shared_ptr_to_u32(s_p.iterator) + linear_p * Int32(16),
+                        Uint32(0), Uint32(0), Uint32(0), Uint32(0),
+                    )
         cute.arch.cp_async_commit_group()
         if const_expr(not self.pipe2):
             cute.arch.cp_async_wait_group(0)
@@ -877,42 +1610,131 @@ class MimoGqaAttention:
         acc_o.fill(0.0)
         s_layout = layout_utils.convert_layout_acc_mn(
             thr_qk.partition_C(cute.make_identity_tensor((self.tile_m, self.tile_n))).layout)
-        softmax = Softmax.create(Float32(self.softmax_scale * LOG2_E), cute.size(s_layout.shape[0]), arch=120)
+        sm_rows: cutlass.Constexpr = 1 if self.use_m_row0_only else cute.size(s_layout.shape[0])
+        softmax = Softmax.create(Float32(self.softmax_scale * LOG2_E), sm_rows, arch=120)
         softmax.reset()
 
         tile_count = Int32((hi - lo + Int64(self.tile_n)) // Int64(self.tile_n))
         if live <= Int32(0):
             tile_count = Int32(0)
         my_tiles = tile_count if const_expr(self.pipe2) else (tile_count - split + splits - Int32(1)) // splits
-        raw_words = max((self.k_iters + self.v_iters) * self.chunk // 4, 1) if self.kv_fp8 else 1
+        raw_words = (
+            max((self.k_iters + self.v_iters) * self.chunk // 4, 1) if self.kv_fp8 else 1
+        )
         raw = cute.make_rmem_tensor(cute.make_layout((raw_words,)), Uint32)
-        raw_s = cute.make_rmem_tensor(cute.make_layout((max(self.k_iters + self.v_iters, 1),)), Float32)
+        raw_s = cute.make_rmem_tensor(
+            cute.make_layout((max(self.k_iters + self.v_iters, 1) if self.kv_fp8 else 1,)),
+            Float32,
+        )
         if const_expr(self.pipe2):
             cute.arch.sync_threads()
             if my_tiles > Int32(0):
-                self._load_bf16(key_addr, kv_head, cache, s_k, s_v, buf=Int32(0), wait=False, split_kv=True)
-                if my_tiles > Int32(1):
-                    self._load_bf16(key_addr, kv_head, cache, s_k1, s_v1, buf=Int32(1), wait=False, split_kv=True)
-                    cute.arch.cp_async_wait_group(3)
-                    cute.arch.sync_threads()
-                    self._mask(Int32(0), token_pos, key_pos, s_p, s_scale, thread, tiled_mma_qk, tiled_mma_pv,
-                               r_q, r_k, r_p, r_v, c_q, c_k, c_p, c_v, cs_q, cs_k, cs_p, cs_v, acc_o, softmax,
-                               is_first=True, wait_v=2, wait_next_k=1, use_row_pos_reg=True, row_pos_reg=p_first)
-                    self._mask(Int32(1), token_pos, key_pos, s_p, s_scale, thread, tiled_mma_qk, tiled_mma_pv,
-                               r_q, r_k, r_p, r_v, c_q, c_k, c_p, c_v, cs_q, cs_k1, cs_p, cs_v1, acc_o,
-                               softmax, is_first=False, wait_v=0, wait_next_k=-1, use_row_pos_reg=True,
-                               row_pos_reg=p_first, is_last=True, kv_head=kv_head, sinks=sinks)
+                if const_expr(self.int_layout is not None):
+                    self._stage_int_split(key_addr, Int32(0), kv_head, cache, s_k, s_v, s_k0_meta, s_v0_meta, thread)
+                    if my_tiles > Int32(1):
+                        self._stage_int_split(
+                            key_addr, Int32(1), kv_head, cache, s_k1, s_v1, s_k1_meta, s_v1_meta, thread
+                        )
+                        cute.arch.cp_async_wait_group(3)
+                        cute.arch.sync_threads()
+                        self._widen_int_plane(kv_head, s_k, s_k, s_k0_meta, thread, True)
+                        self._mask(Int32(0), token_pos, key_pos, s_p, s_scale, thread, tiled_mma_qk, tiled_mma_pv,
+                                   r_q, r_k, r_p, r_v, c_q, c_k, c_p, c_v, cs_q, cs_k, cs_p, cs_v, acc_o, softmax,
+                                   is_first=True, wait_v=2, wait_next_k=1, use_row_pos_reg=True, row_pos_reg=p_first,
+                                   kv_head=kv_head, s_v_widen=s_v, s_v_meta=s_v0_meta, widen_v=True)
+                        self._widen_int_plane(kv_head, s_k1, s_k1, s_k1_meta, thread, True)
+                        self._mask(Int32(1), token_pos, key_pos, s_p, s_scale, thread, tiled_mma_qk, tiled_mma_pv,
+                                   r_q, r_k, r_p, r_v, c_q, c_k, c_p, c_v, cs_q, cs_k1, cs_p, cs_v1, acc_o,
+                                   softmax, is_first=False, wait_v=0, wait_next_k=-1, use_row_pos_reg=True,
+                                   row_pos_reg=p_first, is_last=True, kv_head=kv_head, sinks=sinks,
+                                   s_v_widen=s_v1, s_v_meta=s_v1_meta, widen_v=True)
+                    else:
+                        cute.arch.cp_async_wait_group(1)
+                        cute.arch.sync_threads()
+                        self._widen_int_plane(kv_head, s_k, s_k, s_k0_meta, thread, True)
+                        self._mask(Int32(0), token_pos, key_pos, s_p, s_scale, thread, tiled_mma_qk, tiled_mma_pv,
+                                   r_q, r_k, r_p, r_v, c_q, c_k, c_p, c_v, cs_q, cs_k, cs_p, cs_v, acc_o, softmax,
+                                   is_first=True, wait_v=0, wait_next_k=-1, use_row_pos_reg=True, row_pos_reg=p_first,
+                                   is_last=True, kv_head=kv_head, sinks=sinks,
+                                   s_v_widen=s_v, s_v_meta=s_v0_meta, widen_v=True)
                 else:
-                    cute.arch.cp_async_wait_group(1)
-                    cute.arch.sync_threads()
-                    self._mask(Int32(0), token_pos, key_pos, s_p, s_scale, thread, tiled_mma_qk, tiled_mma_pv,
-                               r_q, r_k, r_p, r_v, c_q, c_k, c_p, c_v, cs_q, cs_k, cs_p, cs_v, acc_o, softmax,
-                               is_first=True, wait_v=0, wait_next_k=-1, use_row_pos_reg=True, row_pos_reg=p_first,
-                               is_last=True, kv_head=kv_head, sinks=sinks)
+                    self._load_bf16(key_addr, kv_head, cache, s_k, s_v, buf=Int32(0), wait=False, split_kv=True)
+                    if my_tiles > Int32(1):
+                        self._load_bf16(key_addr, kv_head, cache, s_k1, s_v1, buf=Int32(1), wait=False, split_kv=True)
+                        cute.arch.cp_async_wait_group(3)
+                        cute.arch.sync_threads()
+                        self._mask(Int32(0), token_pos, key_pos, s_p, s_scale, thread, tiled_mma_qk, tiled_mma_pv,
+                                   r_q, r_k, r_p, r_v, c_q, c_k, c_p, c_v, cs_q, cs_k, cs_p, cs_v, acc_o, softmax,
+                                   is_first=True, wait_v=2, wait_next_k=1, use_row_pos_reg=True, row_pos_reg=p_first)
+                        self._mask(Int32(1), token_pos, key_pos, s_p, s_scale, thread, tiled_mma_qk, tiled_mma_pv,
+                                   r_q, r_k, r_p, r_v, c_q, c_k, c_p, c_v, cs_q, cs_k1, cs_p, cs_v1, acc_o,
+                                   softmax, is_first=False, wait_v=0, wait_next_k=-1, use_row_pos_reg=True,
+                                   row_pos_reg=p_first, is_last=True, kv_head=kv_head, sinks=sinks)
+                    else:
+                        cute.arch.cp_async_wait_group(1)
+                        cute.arch.sync_threads()
+                        self._mask(Int32(0), token_pos, key_pos, s_p, s_scale, thread, tiled_mma_qk, tiled_mma_pv,
+                                   r_q, r_k, r_p, r_v, c_q, c_k, c_p, c_v, cs_q, cs_k, cs_p, cs_v, acc_o, softmax,
+                                   is_first=True, wait_v=0, wait_next_k=-1, use_row_pos_reg=True, row_pos_reg=p_first,
+                                   is_last=True, kv_head=kv_head, sinks=sinks)
             else:
                 if thread < Int32(self.tile_m):
                     s_scale[Int32(self.tile_m) + thread] = Float32(0.0)
                 cute.arch.sync_threads()
+        elif const_expr(self.smem_int_pipe):
+            if my_tiles > Int32(0):
+                if const_expr(self.int_uses_sq):
+                    if thread < Int32(self.qk_warps * 32):
+                        r_q_copy = c_q.retile(r_q)
+                        for k in cutlass.range_constexpr(cute.size(cs_q.shape[2])):
+                            cute.copy(c_q, cs_q[None, None, k], r_q_copy[None, None, k])
+                self._resolve(split, Int32(0), lo, hi, cache, kv_step, page_table, table_base, seq_start,
+                              step_first, ring_base, key_addr, key_pos, thread)
+                cute.arch.sync_threads()
+                self._stage_int_plane_async(
+                    key_addr, Int32(0), kv_head, cache, s_k_raw, s_k0_meta, thread, True,
+                    stage_tile=split, hi=hi, s_extra_meta=s_v0_meta if self.pipe_v_in_qk_warps else None,
+                )
+                cute.arch.cp_async_commit_group()
+                if const_expr(self.pipe_v_in_qk_warps):
+                    qk_threads: cutlass.Constexpr = self.qk_warps * 32
+                    if thread >= Int32(qk_threads):
+                        self._stage_int_plane_async(
+                            key_addr, Int32(0), kv_head, cache, s_v_raw, s_v0_meta,
+                            thread - Int32(qk_threads), False, stage_tile=split, hi=hi,
+                            stage_threads=self.threads - qk_threads, stage_meta=False,
+                        )
+                        cute.arch.cp_async_commit_group()
+                    if thread < Int32(qk_threads):
+                        cute.arch.cp_async_wait_group(0)
+                    else:
+                        cute.arch.cp_async_wait_group(1)
+                else:
+                    self._stage_int_plane_async(
+                        key_addr, Int32(0), kv_head, cache, s_v_raw, s_v0_meta, thread, False,
+                        stage_tile=split, hi=hi,
+                    )
+                    cute.arch.cp_async_commit_group()
+                    cute.arch.cp_async_wait_group(1)
+                cute.arch.sync_threads()
+                self._widen_int_plane(
+                    kv_head, s_k_raw, s_k, s_k0_meta, thread, True,
+                    unaliased=self.int_k_unaliased,
+                )
+                self._tile_smem_int(split, split + splits, my_tiles > Int32(1), Int32(0), lo, hi, kv_head, cache,
+                                    kv_step, page_table, table_base, seq_start, step_first, ring_base, token_pos,
+                                    key_addr, key_pos, s_k, s_v, s_k_raw, s_v_raw, s_k0_meta, s_v0_meta, s_p,
+                                    s_scale, thread, tiled_mma_qk, tiled_mma_pv, r_q, r_k, r_p, r_v, c_q, c_k,
+                                    c_p, c_v, cs_q, cs_k, cs_p, cs_v, acc_o, softmax, is_first=True)
+                for local in cutlass.range(my_tiles - Int32(1), unroll=1):
+                    tile = split + (Int32(local) + Int32(1)) * splits
+                    buf = (Int32(local) + Int32(1)) % Int32(2)
+                    self._tile_smem_int(tile, tile + splits, Int32(local) + Int32(2) < my_tiles, buf, lo, hi,
+                                        kv_head, cache, kv_step, page_table, table_base, seq_start, step_first,
+                                        ring_base, token_pos, key_addr, key_pos, s_k, s_v, s_k_raw, s_v_raw,
+                                        s_k0_meta, s_v0_meta, s_p, s_scale, thread, tiled_mma_qk, tiled_mma_pv,
+                                        r_q, r_k, r_p, r_v, c_q, c_k, c_p, c_v, cs_q, cs_k, cs_p, cs_v, acc_o,
+                                        softmax, is_first=False)
         else:
             if my_tiles > Int32(0):
                 if const_expr(self.kv_fp8):
@@ -938,20 +1760,22 @@ class MimoGqaAttention:
 
         # Final scale per M row (and LSE for split partials).
         if const_expr(not self.pipe2):
+            if my_tiles > Int32(1):
+                cute.arch.sync_threads()
             if thread < Int32(self.qk_warps * 32):
                 coords = layout_utils.reshape_acc_to_mn(
                     tiled_mma_qk.get_slice(qk_thread).partition_C(
                         cute.make_identity_tensor((self.tile_m, self.tile_n))))
                 if const_expr(self.direct and self.sink):
-                    sink_vals = cute.make_rmem_tensor(cute.size(s_layout.shape[0]), Float32)
-                    for m in cutlass.range_constexpr(cute.size(s_layout.shape[0])):
+                    sink_vals = cute.make_rmem_tensor(sm_rows, Float32)
+                    for m in cutlass.range_constexpr(sm_rows):
                         sink_head = kv_head * Int32(self.group) + coords[m, 0][0] % Int32(self.group)
                         sink_vals[m] = Float32(cute.make_tensor(sinks, cute.make_layout((self.heads,)))[sink_head])
                     scale = softmax.finalize(sink_val=sink_vals)
                 else:
                     scale = softmax.finalize()
                 if my_tiles <= Int32(0):
-                    for m in cutlass.range_constexpr(cute.size(s_layout.shape[0])):
+                    for m in cutlass.range_constexpr(sm_rows):
                         scale[m] = Float32(0.0)
                         softmax.row_sum[m] = -Float32.inf
                 if coords[0, 0][1] == Int32(0):
@@ -971,7 +1795,8 @@ class MimoGqaAttention:
         o_mn = layout_utils.reshape_acc_to_mn(acc_o)
         o_coords = layout_utils.reshape_acc_to_mn(
             tiled_mma_pv.get_slice(thread).partition_C(cute.make_identity_tensor((self.tile_m, self.v_head))))
-        for m in cutlass.range_constexpr(cute.size(o_mn.shape[0])):
+        o_rows: cutlass.Constexpr = 1 if self.use_m_row0_only else cute.size(o_mn.shape[0])
+        for m in cutlass.range_constexpr(o_rows):
             o_row = o_coords[m, 0][0]
             o_scale = Float32(s_scale[Int32(self.tile_m) + o_row]) if const_expr(self.pipe2) \
                 else Float32(s_scale[o_row])
