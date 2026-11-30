@@ -4294,20 +4294,23 @@ class PagedForwardKernel:
         tile_token_count,
     ):
         block_count = mMSAUnionCounts[work_idx, kv_head_idx]
-        block_count = cutlass.select_(block_count > Int32(0), block_count, Int32(1))
-        if const_expr(self.page_size == 128):
-            # Whole-page walk at page_size=128 (no tail compaction).
-            return block_count * Int32(self.MSA_BLOCK_TOKENS)
-        last_block_id = mMSAUnionBlocks[work_idx, kv_head_idx, block_count - Int32(1)]
-        max_visible_len = cache_len - qo_len + tile_first_token + tile_token_count
-        max_visible_len = cutlass.select_(
-            max_visible_len > Int32(0), max_visible_len, Int32(1)
-        )
-        tail_tokens = max_visible_len - last_block_id * Int32(self.MSA_BLOCK_TOKENS)
-        tail_pages = (tail_tokens + Int32(63)) // Int32(64)
-        tail_pages = cutlass.select_(tail_pages < Int32(1), Int32(1), tail_pages)
-        tail_pages = cutlass.select_(tail_pages > Int32(2), Int32(2), tail_pages)
-        return ((block_count - Int32(1)) * Int32(2) + tail_pages) * Int32(64)
+        result = Int32(0)
+        if block_count > Int32(0):
+            if const_expr(self.page_size == 128):
+                # Whole-page walk at page_size=128 (no tail compaction).
+                result = block_count * Int32(self.MSA_BLOCK_TOKENS)
+            else:
+                last_block_id = mMSAUnionBlocks[work_idx, kv_head_idx, block_count - Int32(1)]
+                max_visible_len = cache_len - qo_len + tile_first_token + tile_token_count
+                max_visible_len = cutlass.select_(
+                    max_visible_len > Int32(0), max_visible_len, Int32(1)
+                )
+                tail_tokens = max_visible_len - last_block_id * Int32(self.MSA_BLOCK_TOKENS)
+                tail_pages = (tail_tokens + Int32(63)) // Int32(64)
+                tail_pages = cutlass.select_(tail_pages < Int32(1), Int32(1), tail_pages)
+                tail_pages = cutlass.select_(tail_pages > Int32(2), Int32(2), tail_pages)
+                result = ((block_count - Int32(1)) * Int32(2) + tail_pages) * Int32(64)
+        return result
 
     @cute.jit
     def _tile_page_idx(
@@ -8718,7 +8721,10 @@ class PagedForwardKernel:
         dim_high = Int32(0)
         if const_expr(self.traits.num_warps_kv > 1):
             split_epilogue_sync_stage = const_expr(
-                self.int_plane_layouts is not None
+                (
+                    self.int_plane_layouts is not None
+                    or (self.msa_block_sparse and self.dtype_kv == cutlass.BFloat16)
+                )
                 and self.dtype_o == cutlass.BFloat16
             )
             if const_expr(split_epilogue_sync_stage):

@@ -489,7 +489,11 @@ class QwenHybridGeometry:
         return self.page_rows * self.record_bytes
 
     def kv_record_bytes(self, kv_format: str = "bf16") -> int:
-        """K/V payload plus immutable per-token/per-head FP32 descales."""
+        """Bytes of one physical token KV record (BF16, FP8, or K3 integer)."""
+        from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, integer_record_layout
+
+        if kv_format in GQA_INT_FORMATS:
+            return integer_record_layout(self.kv_heads, self.head_dim, self.head_dim, kv_format).record_bytes
         if kv_format == "bf16":
             return self.record_bytes
         if kv_format == "fp8":
@@ -559,12 +563,6 @@ class Qwen4Geometry(QwenHybridGeometry):
     ple_conv: int = 4
     ngram_size: int = 3
     page_rows: int = 64
-
-    def kv_record_bytes(self, kv_format: str = "bf16") -> int:
-        from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, integer_record_layout
-        if kv_format in GQA_INT_FORMATS:
-            return integer_record_layout(self.kv_heads, self.head_dim, self.head_dim, kv_format).record_bytes
-        return super().kv_record_bytes(kv_format)
 
     def __post_init__(self) -> None:
         if (self.gdn_head_dim, self.conv_kernel, self.hc_count) != (128, 4, 4):

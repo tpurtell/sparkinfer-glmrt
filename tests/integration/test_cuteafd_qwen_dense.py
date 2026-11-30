@@ -39,16 +39,21 @@ def test_shared_compact_wide_tile_preserves_narrow_and_bf16_geometry(head, v_hea
 
 @pytest.mark.parametrize("heads", [16, 24])
 @pytest.mark.parametrize("max_rows", [8, 64, 4096])
-@pytest.mark.parametrize("kv_format", ["bf16", "fp8"])
+@pytest.mark.parametrize("kv_format", ["bf16", "fp8", "i8", "i8:i4", "i4"])
 def test_dense_full_attention_query_reuse_geometry(heads, max_rows, kv_format):
+    from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS
     from b12x.integration.cuteafd._common import QwenDenseGeometry
     from b12x.integration.cuteafd.qwen_dense import _FullAttention
-    attention = _FullAttention(QwenDenseGeometry(heads=heads), 32, kv_format, max_rows=max_rows).attn
-    prefill = kv_format == "fp8" and max_rows > 64
+    g = QwenDenseGeometry(heads=heads)
+    attention = _FullAttention(g, 32, kv_format, max_rows=max_rows).attn
+    is_int = kv_format in GQA_INT_FORMATS
+    prefill = (kv_format == "fp8" or is_int) and max_rows > 64
     assert attention.tokens == ((8 if heads == 16 else 4) if prefill else 1)
-    assert attention.tile_n == (32 if kv_format == "fp8" and not prefill else 64)
-    expected_groups = 2 if kv_format == "fp8" else 1
+    assert attention.tile_n == (32 if (is_int or (kv_format == "fp8" and not prefill)) else 64)
+    expected_groups = 2 if (kv_format == "fp8" or prefill) else 1
     assert attention.qk_warps == expected_groups
+    expected_record = {"bf16": 4096, "fp8": 2080, "i8": 2144, "i8:i4": 1632, "i4": 1104}[kv_format]
+    assert g.kv_record_bytes(kv_format) == expected_record
 
 
 @pytest.mark.parametrize("hidden", [4096, 5120])

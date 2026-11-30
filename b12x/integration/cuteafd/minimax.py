@@ -137,12 +137,14 @@ class _RouterScores:
 
 class _KvPack:
     def __init__(self, heads=4, kv_format="fp8"):
-        from .pointwise import PackFp8KvPlane, PackIntKvPlane
+        from .pointwise import PackBf16KvPlane, PackFp8KvPlane, PackIntKvPlane
         from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS
         self.heads = heads
         self.kv_format = kv_format
         if kv_format == "fp8":
             self.k_plane = self.v_plane = PackFp8KvPlane(heads, 128, page_rows=64)
+        elif kv_format == "bf16":
+            self.k_plane = self.v_plane = PackBf16KvPlane(heads, 128)
         elif kv_format in GQA_INT_FORMATS:
             kfmt, _, vfmt = kv_format.partition(":")
             self.k_plane = PackIntKvPlane(heads, 128, kfmt)
@@ -201,21 +203,29 @@ def compile_minimax_router_scores_aot():
 
 
 def compile_minimax_kv_pack_aot(*, heads=4, kv_format="fp8"):
-    """Write immutable per-token/head scaled records, skipping negative slots."""
+    """Write immutable per-token/head scaled, BF16, or integer records, skipping negative slots."""
     if type(heads) is not int or heads not in (2, 4):
         raise ValueError("MiniMax KV pack requires 2 or 4 heads")
     launch = _KvPack(heads, kv_format)
     legacy = kv_format == "fp8"
+    bf16 = kv_format == "bf16"
     if legacy:
         record_bytes = value_bytes = (heads * 132 + 15) // 16 * 16
+    elif bf16:
+        record_bytes = value_bytes = heads * 256
     else:
         record_bytes, value_bytes = launch.k_plane.row_bytes, launch.v_plane.row_bytes
+    cache_dtype = torch.bfloat16 if bf16 else torch.uint8
+    key_shape = (f"[pages,64,{heads},128]" if bf16 else
+                 f"[pages,64,{record_bytes}]" + (" scaled E4M3 records" if legacy else ""))
+    value_shape = (f"[pages,64,{heads},128]" if bf16 else
+                   f"[pages,64,{value_bytes}]" + (" scaled E4M3 records" if legacy else ""))
     return compile_program(launch, name="minimax_kv_pack", operands=(
         Operand("k", torch.bfloat16, f"[rows,{heads},128]"),
         Operand("v", torch.bfloat16, f"[rows,{heads},128]"),
         Operand("slots", torch.int64, "[rows] (physical slots; negative skips writes)"),
-        Operand("key_cache", torch.uint8, f"[pages,64,{record_bytes}]" + (" scaled E4M3 records" if legacy else ""), "out"),
-        Operand("value_cache", torch.uint8, f"[pages,64,{value_bytes}]" + (" scaled E4M3 records" if legacy else ""), "out")),
+        Operand("key_cache", cache_dtype, key_shape, "out"),
+        Operand("value_cache", cache_dtype, value_shape, "out")),
         scalars=(Scalar("rows"),), key=((heads,) if heads != 4 else ()) if legacy else (heads, kv_format), version=3,
         geometry=dict(heads=heads, head_dim=128, page_rows=64, record_bytes=record_bytes,
                       **(dict(scale_offset=64 * heads * 128, scale_stride=record_bytes - heads * 128)
