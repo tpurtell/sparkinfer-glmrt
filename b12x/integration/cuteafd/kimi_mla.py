@@ -739,7 +739,11 @@ def compile_kimi_mla_stock_qkv_aot(*, max_rows):
 
 
 def compile_kimi_mla_packed_rank_norm_aot(g=KimiMlaGeometry(), *, max_rows=4096):
-    """Replicated rank writer over contiguous [q_a|kv_a] BF16 projection rows."""
+    """Replicated rank writer over contiguous [q_a|kv_a] BF16 projection rows.
+
+    The packed input is independent of the cache record format. Keep the F4
+    operand name ``cache`` while using the canonical Kimi cache dtype/shape.
+    """
     from dataclasses import replace
     g = replace(g, heads=96)
     if type(g) is not KimiMlaGeometry:
@@ -750,8 +754,7 @@ def compile_kimi_mla_packed_rank_norm_aot(g=KimiMlaGeometry(), *, max_rows=4096)
         Operand("kv_norm", torch.bfloat16, "[512]"),
         Operand("slots", torch.int64, "[rows]", align=8),
         Operand("q_resid", torch.bfloat16, "[rows,1536]", "out"),
-        Operand("cache", torch.uint8 if g.kv_cache == "fp8" else torch.bfloat16,
-                "[pages,64,656]" if g.kv_cache == "fp8" else "[pages,64,576]", "inout"))
+        replace(_kv_cache_operand(g, "inout"), name="cache"))
     return compile_program(_RankNormPack(g), name="kimi_mla_packed_rank_norm", operands=operands,
         scalars=(Scalar("rows"),), key=(g.norm_eps, g.kv_cache, max_rows),
         geometry={"q_lora_rank": 1536, "kv_lora_rank": 512, "page_rows": 64, "qkv_width": 2112,
