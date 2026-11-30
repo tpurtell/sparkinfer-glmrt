@@ -116,10 +116,16 @@ def test_packed_rank_norm_exact_records_big_pid(kv_cache, record_bytes, heads, e
         want = _bytes(expected[logical_page])
         assert torch.equal(a, b), (kv_cache, physical_page, "split writer mismatch")
         assert torch.equal(a, want), (kv_cache, physical_page, "reference record/padding mismatch")
-    # A second nonzero live row count uses the same compiled capacity. The
-    # skipped rows must leave their existing records and residuals unchanged.
+    # Re-poison the pages and residuals before the smaller live launch so a
+    # kernel that accidentally writes any of the seven inactive rows fails.
+    for page in pages:
+        cache_a[page].fill_(sentinel)
+    res_a.fill_(-77)
+    expected.fill_(sentinel)
+    expected.view(-1, width)[logical_slots[0]] = records[0]
     packed.launch(qkv, q_norm, kv_norm, slots, res_a, cache_a, scalars=(1,))
     torch.cuda.synchronize()
-    assert torch.equal(_bytes(res_a), _bytes(res_ref))
+    assert torch.equal(_bytes(res_a[:1]), _bytes(res_ref[:1]))
+    assert (res_a[1:] == -77).all()
     for logical_page, physical_page in enumerate(pages):
         assert torch.equal(_bytes(cache_a[physical_page]).cpu(), _bytes(expected[logical_page]))
