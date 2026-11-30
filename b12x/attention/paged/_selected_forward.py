@@ -73,6 +73,7 @@ from ._selected_forward_config import SELECTION_WIDTH as _SELECTION_WIDTH
 
 _THREADS = 128
 _WARPS = _THREADS // 32
+_MAX_SELECTED_FORWARD_SMEM_BYTES = 101_376
 _LOG2_E = 1.4426950408889634
 _LOCK = RLock()
 _KERNEL_CACHE: dict[tuple[object, ...], Callable[..., None]] = {}
@@ -258,6 +259,74 @@ class _SelectedPositionPagedForwardKernel:
         self.tile_m = self.qk_warps * 16
         self.rows_per_cta = self.tile_m // self.slot_m
         self.threads = self.pv_warps * 32
+        self._validate_static_smem_budget()
+
+    def _int_payload_bytes(self) -> tuple[int, int]:
+        """Return per-token key/value payload bytes per head for integer caches."""
+        if self.int_layout is None:
+            return 0, 0
+        v_raw_layout = (
+            self.int_value_layout if self.int_value_layout is not None else self.int_layout
+        )
+        k_bytes = self.int_layout.k_head_payload_bytes
+        v_bytes = (
+            v_raw_layout.k_head_payload_bytes
+            if self.int_value_layout is not None
+            else v_raw_layout.v_head_payload_bytes
+        )
+        return k_bytes, v_bytes
+
+    def _kv_format_label(self) -> str:
+        """Return a canonical format label for SMEM diagnostics."""
+        if self.int_layout is None:
+            return "fp8" if self.kv_is_fp8 else "bf16"
+        k_fmt = self.int_layout.k_fmt
+        v_fmt = (
+            self.int_value_layout.k_fmt
+            if self.int_value_layout is not None
+            else self.int_layout.v_fmt
+        )
+        return k_fmt if k_fmt == v_fmt else f"{k_fmt}:{v_fmt}"
+
+    def static_smem_bytes(self) -> int:
+        """Compute exact static SMEM bytes allocated by ``kernel()``."""
+        offset = 0
+
+        def _alloc(nbytes: int, align: int = 1) -> None:
+            nonlocal offset
+            offset = ((offset + align - 1) // align) * align + nbytes
+
+        _alloc(self.tile_m * self.head_dim * 2, 1024)
+        _alloc(self.tile_n * self.head_dim * 2, 1024)
+        _alloc(self.tile_n * self.head_dim * 2, 1024)
+        _alloc(self.tile_m * self.tile_n * 2, 1024)
+        _alloc(self.tile_m * 4, 16)
+        _alloc(2 * self.tile_n * 8, 16)
+        _alloc(2 * self.tile_n * 8, 16)
+        _alloc(self.tile_count * 4, 4)
+        _alloc(self.tile_count * 4, 4)
+        _alloc(4, 4)
+        if self.int_layout is not None:
+            k_head_bytes, v_head_bytes = self._int_payload_bytes()
+            _alloc(self.tile_n * k_head_bytes, 16)
+            _alloc(self.tile_n * v_head_bytes, 16)
+            _alloc(self.tile_n * 16, 16)
+            _alloc(self.tile_n * 16, 16)
+        if self.rows_per_cta != 1:
+            _alloc(self.pv_warps * 4, 16)
+        return offset
+
+    def _validate_static_smem_budget(self) -> None:
+        smem_bytes = self.static_smem_bytes()
+        if smem_bytes > _MAX_SELECTED_FORWARD_SMEM_BYTES:
+            kv_format = self._kv_format_label()
+            raise ValueError(
+                f"selected-position paged forward requires {smem_bytes} B static SMEM "
+                f"(exceeds {_MAX_SELECTED_FORWARD_SMEM_BYTES} B SM120/SM121 opt-in limit) "
+                f"for head_dim={self.head_dim}, kv_format={kv_format!r}, "
+                f"kv_warps={self.kv_warps}, tile_m={self.tile_m}, tile_n={self.tile_n}; "
+                "use kv_warps=2"
+            )
 
     def _tiled_mma_qk(self) -> cute.TiledMma:
         return cute.make_tiled_mma(
