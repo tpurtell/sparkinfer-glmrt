@@ -281,7 +281,8 @@ class StreamNvfp4LinearA4:
     tile_n = 128
 
     def __init__(self, *, n: int, k: int, experts: int, tile_m: int = 128, tile_n: int = 128,
-                 live_min: int = 1, live_max: int = 128, scale_convention: str = "multiplier"):
+                 live_min: int = 1, live_max: int = 128, scale_convention: str = "multiplier",
+                 k_block: int | None = None):
         self.divisor = scale_convention == "divisor"
         self.n, self.k, self.experts = int(n), int(k), int(experts)
         self.tile_m, self.tile_n = int(tile_m), int(tile_n)
@@ -298,7 +299,11 @@ class StreamNvfp4LinearA4:
         self.frags = 4 * self.m_tiles * self.n_tiles
         if self.n <= 0 or self.n % 16 or self.k <= 0 or self.k % 16:
             raise ValueError("NVFP4 A4 linear needs positive N16-aligned N and K % 16 == 0")
-        self.k_block = 256 if self.k % 256 == 0 else 128 if self.k % 128 == 0 else 64 if self.k % 64 == 0 else 128
+        if k_block is None:
+            k_block = 256 if self.k % 256 == 0 else 128 if self.k % 128 == 0 else 64 if self.k % 64 == 0 else 128
+        if k_block not in (64, 128, 256):
+            raise ValueError("NVFP4 K block must be 64, 128 or 256")
+        self.k_block = int(k_block)
         self.blocks = _ceil(self.k, self.k_block)
         self.row_bytes = self.k_block // 2
         # Shared rows retain a power-of-two pitch; global rows never gain padding.
@@ -573,18 +578,13 @@ class StreamNvfp4GateUpA4(StreamNvfp4LinearA4):
                  live_min: int = 1, live_max: int = 128, activation: str = "silu_bf16_product", alpha: float | None = None, beta: float | None = None,
                  scale_convention: str = "multiplier"):
         super().__init__(n=2 * int(inter), k=hidden, experts=experts, tile_m=tile_m, tile_n=tile_n,
-                         live_min=live_min, live_max=live_max, scale_convention=scale_convention)
+                         live_min=live_min, live_max=live_max, scale_convention=scale_convention, k_block=k_block)
         self.half_n = self.tile_n // 2
         self.x_stride = 2 * self.tile_n + 16
         self.inter, self.limit = int(inter), float(limit)
         self.post_silu = activation == "silu_post_clamp_fp32_product"
         self.oai = activation == "swigluoai"
         self.alpha, self.beta = alpha, beta
-        if k_block is None:
-            k_block = self.k_block
-        if k_block not in (64, 128, 256):
-            raise ValueError("NVFP4 K block must be 64, 128 or 256")
-        self._set_k_block(k_block)
         self.stages = int(stages)
         if self.inter <= 0 or self.inter % 16:
             raise ValueError("the fused NVFP4 A4 gate/up needs positive I % 16 == 0")
@@ -594,19 +594,6 @@ class StreamNvfp4GateUpA4(StreamNvfp4LinearA4):
         self.down_in_offset = nvfp4_input_scale_offset(experts, hidden, self.inter)
         if self.stages < 2 or self.stages > 8:
             raise ValueError("NVFP4 gate/up needs 2..8 pipeline stages")
-
-    def _set_k_block(self, k_block: int):
-        self.k_block = int(k_block)
-        self.blocks = _ceil(self.k, self.k_block)
-        self.row_bytes = self.k_block // 2
-        self.stride = self.row_bytes
-        self.s_bytes = self.k_block // 16
-        self.s_stride = self.s_bytes + 4
-        self.tile_bytes = self.tile_m * self.stride
-        self.weight_bytes = self.tile_n * self.stride
-        self.sc_bytes = self.tile_m * self.s_stride
-        self.weight_sc_bytes = self.tile_n * self.s_stride
-        self.stage_bytes = self.tile_bytes + self.weight_bytes + self.sc_bytes + self.weight_sc_bytes
 
     def key(self) -> tuple:
         return ("stream_gate_up_nvfp4_a4", 6, self.inter, self.k, self.experts, self.k_block, self.stages,

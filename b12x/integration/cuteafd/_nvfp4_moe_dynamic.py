@@ -294,9 +294,10 @@ class StreamNvfp4LinearDyn(StreamNvfp4LinearA4):
     with the per-row factor read from ``row_amax`` and the scale operand's amax tail."""
 
     def __init__(self, *, n: int, k: int, experts: int, tile_m: int = 128, tile_n: int = 128,
-                 live_min: int = 1, live_max: int = 128, mini_prefill: bool = False):
+                 live_min: int = 1, live_max: int = 128, mini_prefill: bool = False,
+                 k_block: int | None = None):
         super().__init__(n=n, k=k, experts=experts, tile_m=tile_m, tile_n=tile_n, live_min=live_min,
-                         live_max=live_max)
+                         live_max=live_max, k_block=k_block)
         self.mini_prefill = bool(mini_prefill)
         self.amax_offset = nvfp4_amax_offset(experts, self.n, self.k)
         self.denominator_offset = nvfp4_denominator_offset(experts, self.n, self.k)
