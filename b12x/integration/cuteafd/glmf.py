@@ -1046,7 +1046,7 @@ def _mla_decode_weight_evict_first(g: GLMFGeometry, max_rows: int, prefill: bool
 
 
 class _MlaProducer:
-    def __init__(self, g: GLMFGeometry, fp8=False, max_rows: int = 64):
+    def __init__(self, g: GLMFGeometry, fp8=False, max_rows: int = 64, kv_cache: str = "fp8"):
         self.g = g
         n, q = g.heads, g.q_lora_rank
         fp8, prefill = _fp8_mode(fp8)
@@ -1054,14 +1054,17 @@ class _MlaProducer:
         self.qkv_a = _Fp8Switch(g.qkv_a_width, g.hidden, fp8=fp8, prefill_rows=prefill_rows)
         self.q_b = _Fp8Switch(n * g.qk_head_dim, q, fp8=fp8, prefill_rows=prefill_rows)
         self.pack = GlmRankNormPackKV(q_rank=q, eps=g.norm_eps, page_rows=g.page_rows,
-                                      record_bytes=g.record_bytes, rope=0)
+                                      rope=0, kv_cache=kv_cache)
         self.absorb = BatchedBf16Gemm(n=g.kv_lora_rank, k=g.qk_nope_dim, batch=n, a_row=n * g.qk_head_dim,
                                       a_batch=g.qk_head_dim, o_row=n * g.latent_dim, o_batch=g.latent_dim,
                                       compute_warps=_batched_warps(max_rows),
                                       weight_evict_first=_mla_decode_weight_evict_first(g, max_rows, prefill))
 
     def key(self) -> tuple:
-        return (self.qkv_a.key(), self.q_b.key(), self.absorb.key(), self.g)
+        key = (self.qkv_a.key(), self.q_b.key(), self.absorb.key(), self.g)
+        if self.pack.kv_layout.content_fmt != "fp8":
+            key = key + (("kv_cache", self.pack.kv_cache),)
+        return key
 
     @cute.jit
     def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a: cute.Pointer, q_a_norm: cute.Pointer,
@@ -1105,8 +1108,9 @@ class _MlaProducerFp8(_MlaProducer):
 class _MlaProducerW8(_MlaProducer):
     """The MLA producer over FP8-only ``q_a|kv_a`` and ``q_b`` (``Fp8Projection``)."""
 
-    def __init__(self, g: GLMFGeometry, max_rows: int, prefill: bool):
-        super().__init__(g, "prefill" if prefill else False, max_rows)
+    def __init__(self, g: GLMFGeometry, max_rows: int, prefill: bool, kv_cache: str = "fp8"):
+        # Pass kv_cache only when non-default so AST contract test's 3-arg mock Parent stays compatible.
+        super().__init__(g, "prefill" if prefill else False, max_rows, **({} if kv_cache == "fp8" else {"kv_cache": kv_cache}))
         prefill_rows = int(max_rows) if prefill else None
         self.qkv_a = _w8(g.qkv_a_width, g.hidden, prefill_rows)
         self.q_b = _w8(g.heads * g.qk_head_dim, g.q_lora_rank, prefill_rows)
@@ -1134,7 +1138,7 @@ class _MlaProducerW8(_MlaProducer):
 
 
 def compile_glmf_mla_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: int, fp8=False,
-                                  fp8_only: str | None = None) -> AotProgram:
+                                  fp8_only: str | None = None, kv_cache: str = "fp8") -> AotProgram:
     """MLA producer for ``rows <= max_rows``; see the module docstring. ``fp8``
     adds the checkpoint's E4M3 ``w_qkv_a``/``w_q_b`` with 128x128 scales and ``fp8_rows``
     (``fp8="prefill"``: ``fp8_rows`` switches block-FP8 GEMMs). ``fp8_only`` (``"decode"`` /
@@ -1144,8 +1148,9 @@ def compile_glmf_mla_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: in
     max_rows = _check_rows(max_rows)
     w8_prefill = _w8_mode(fp8_only)
     if w8_prefill is not None:
-        launch = _MlaProducerW8(g, max_rows, w8_prefill)
+        launch = _MlaProducerW8(g, max_rows, w8_prefill, kv_cache=kv_cache)
         h, q, n = g.hidden, g.q_lora_rank, g.heads
+        kv_page_bytes = g.page_rows * launch.pack.record_bytes
         operands = (
             Operand("x", torch.bfloat16, f"[rows,{h}]"),
             Operand("kv_slots", torch.int64, "[rows]", align=8),
@@ -1154,22 +1159,27 @@ def compile_glmf_mla_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: in
             Operand("kv_a_norm", torch.bfloat16, f"[{g.kv_lora_rank}]"),
             *_w8_operands("w_q_b", n * g.qk_head_dim, q, w8_prefill),
             Operand("w_uk", torch.bfloat16, f"[{n},{g.kv_lora_rank},{g.qk_nope_dim}]"),
-            Operand("kv_cache", torch.uint8, f"[pages,{g.kv_page_bytes}]", "inout"),
+            Operand("kv_cache", torch.uint8, f"[pages,{kv_page_bytes}]", "inout"),
             Operand("query", torch.bfloat16, f"[rows,{n},{g.latent_dim}]", "out"),
             Operand("q_resid", torch.bfloat16, f"[rows,{q}]", "out"),
             Operand("scratch", torch.uint8, "[mla_producer_scratch_bytes]", "scratch"),
         )
+        geometry = {"exact_row_cap": min(launch.qkv_a.exact_row_cap, launch.q_b.exact_row_cap),
+                    "hidden": h, "q_lora_rank": q, "heads": n, "max_rows": max_rows, "fp8_weights": "only",
+                    "record_bytes": launch.pack.record_bytes, "page_rows": g.page_rows, "eps": g.norm_eps}
+        if launch.pack.kv_layout.content_fmt != "fp8":
+            geometry["kv_cache"] = launch.pack.kv_cache
         return compile_program(
             launch, name="glmf_mla_producer", operands=operands, scalars=_fp8_scalars(True, w8_prefill),
             key=(max_rows, "w8", fp8_only, launch.key()),
-            geometry={"exact_row_cap": min(launch.qkv_a.exact_row_cap, launch.q_b.exact_row_cap), "hidden": h, "q_lora_rank": q, "heads": n, "max_rows": max_rows, "fp8_weights": "only",
-                      "record_bytes": g.record_bytes, "page_rows": g.page_rows, "eps": g.norm_eps},
+            geometry=geometry,
             scratch={"scratch": lambda rows: mla_producer_scratch_bytes(g, rows, w8_prefill)},
             doc=__doc__,
         )
     fp8_on, prefill = _fp8_mode(fp8)
-    launch = (_MlaProducerFp8 if fp8_on else _MlaProducer)(g, fp8, max_rows)
+    launch = (_MlaProducerFp8 if fp8_on else _MlaProducer)(g, fp8, max_rows, kv_cache=kv_cache)
     h, q, n = g.hidden, g.q_lora_rank, g.heads
+    kv_page_bytes = g.page_rows * launch.pack.record_bytes
     operands = (
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
         Operand("kv_slots", torch.int64, "[rows]", align=8),
@@ -1180,16 +1190,20 @@ def compile_glmf_mla_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: in
         Operand("w_q_b", torch.bfloat16, f"[{n * g.qk_head_dim},{q}]"),
         *(fp8_ops("w_q_b", n * g.qk_head_dim, q, False, prefill) if fp8_on else ()),
         Operand("w_uk", torch.bfloat16, f"[{n},{g.kv_lora_rank},{g.qk_nope_dim}]"),
-        Operand("kv_cache", torch.uint8, f"[pages,{g.kv_page_bytes}]", "inout"),
+        Operand("kv_cache", torch.uint8, f"[pages,{kv_page_bytes}]", "inout"),
         Operand("query", torch.bfloat16, f"[rows,{n},{g.latent_dim}]", "out"),
         Operand("q_resid", torch.bfloat16, f"[rows,{q}]", "out"),
         Operand("scratch", torch.uint8, "[mla_producer_scratch_bytes]", "scratch"),
     )
+    geometry = {"exact_row_cap": min(launch.qkv_a.exact_row_cap, launch.q_b.exact_row_cap),
+                "hidden": h, "q_lora_rank": q, "heads": n, "max_rows": max_rows,
+                "record_bytes": launch.pack.record_bytes, "page_rows": g.page_rows, "eps": g.norm_eps}
+    if launch.pack.kv_layout.content_fmt != "fp8":
+        geometry["kv_cache"] = launch.pack.kv_cache
     return compile_program(
         launch, name="glmf_mla_producer", operands=operands, scalars=_fp8_scalars(fp8_on, prefill),
         key=(max_rows, fp8, launch.key()),
-        geometry={"exact_row_cap": min(launch.qkv_a.exact_row_cap, launch.q_b.exact_row_cap), "hidden": h, "q_lora_rank": q, "heads": n, "max_rows": max_rows,
-                  "record_bytes": g.record_bytes, "page_rows": g.page_rows, "eps": g.norm_eps},
+        geometry=geometry,
         scratch={"scratch": lambda rows: mla_producer_scratch_bytes(g, rows, prefill)},
         doc=__doc__,
     )

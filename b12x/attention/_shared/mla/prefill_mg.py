@@ -18,6 +18,8 @@ import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
 import torch
 from cutlass import Float32, Int32, Int64, Uint32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.cute.runtime import from_dlpack
 
 from b12x.attention._shared.cute.ops import LOG2_E
@@ -30,6 +32,7 @@ from b12x._lib.compiler import (
 from b12x._lib.compiler import launch as b12x_launch, run_compiled
 from b12x._lib.compile_plan import compile_only_launches_enabled
 from b12x._lib.intrinsics import (
+    ld_shared_u32,
     atomic_max_shared_f32_offset,
     byte_perm,
     create_l2_evict_first_policy,
@@ -66,18 +69,34 @@ from .decode_math import (
     _exp2_approx_ftz_f32,
     _ld_u8_zext,
     _nvfp4_pair_bfloat2,
+    _u32_to_f32,
     _ue8m0_zext_byte_to_fp32,
     ld_shared_f32,
     s0_quantize_q_to_smem,
     s0_normalize_dsv41_kv_to_fp8,
     s1_qk_nope_block_scaled,
     s1_qk_nope_bf16_mg2,
+    s1_qk_nope_kv_int_or_bf16_mg2,
     s6_xv_nope,
     s6_xv_nope_nvfp4_bf16,
+    apply_int_pv,
+    deinterleave_i4_acc,
+    _q_group64_position,
+    snapshot_int_pv_meta,
     st_shared_f32,
     s7_epilogue,
 )
-from .io_mg import _GLM_NOPE_SCALE_BYTES, io_issue_gather_dsv4_nope, io_issue_gather_glm_mg
+from b12x.attention._shared.kv_int_quant import (
+    ld_shared_u16_zext,
+    ld_shared_v2_f32,
+    u8x2_rope_to_bf16x2,
+)
+from .io_mg import (
+    _GLM_NOPE_SCALE_BYTES,
+    io_issue_gather_dsv4_nope,
+    io_issue_gather_glm_mg,
+    io_prefetch_records_l2,
+)
 from .smem_mg import get_prefill_mg_shared_storage_cls, make_smem_layout_mg
 from .traits import (
     ComputeMode,
@@ -85,6 +104,7 @@ from .traits import (
     ScaleFormat,
     UnifiedMLATraits,
     is_glm_model_type,
+    is_kv_int_or_bf16,
     make_unified_traits,
     resolve_unplanned_traits,
 )
@@ -117,6 +137,26 @@ _NVFP4_FP8_ROPE_IO_STRIDE = 368
 _NVFP4_FP8_ROPE_SCALE_OFFSET = 288
 _NVFP4_SCALE_OFFSET = 256
 _NVFP4_SCALE_GROUP = 16
+
+
+@dsl_user_op
+def _rederive_i32(value: Int32, *, loc=None, ip=None) -> Int32:
+    """``value`` as a new SSA definition the optimizer does not merge with its
+    source, so a quantity can be re-derived inside one register region instead
+    of living across ``setmaxnreg``."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(value).ir_value(loc=loc, ip=ip)],
+            "mov.b32 $0, $1;",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @cute.jit
@@ -521,6 +561,10 @@ def s2_qk_rope_regs_mg_glm(
     valid_hpb: cutlass.Constexpr = 16,
     scale_format: cutlass.Constexpr = 1,
     fp8_rope: cutlass.Constexpr = False,
+    kv_gmem_stride: cutlass.Constexpr = 0,
+    rope_gmem_offset: cutlass.Constexpr = 0,
+    i8_rope: cutlass.Constexpr = False,
+    rope_scale_offset: cutlass.Constexpr = 0,
 ):
     """GLM MG QK-RoPE. Mirrors ``s2_qk_rope_regs_mg_dsv4`` (registerized Q-rope A,
     KV-rope B from global) but with the GLM record geometry and the GLM B-operand
@@ -531,13 +575,26 @@ def s2_qk_rope_regs_mg_glm(
     reused across both head groups (n_hg==2).
 
     ``scale_format`` (const_expr) selects the record geometry: ARBITRARY_FP32
-    (1, 656B record, rope at 528) or NVFP4_E4M3 (2, 432B record, rope at 304).
-    The rope payload itself is BF16 in BOTH formats -- bit-identical loads."""
+    (1, 656B record, rope at 528), NVFP4_E4M3 (2, 432B record, rope at 304), or
+    KV_BF16 / INT8_ASYM_G64 / INT4_ASYM_G64 (3/4/5 with explicit ``kv_gmem_stride``
+    and ``rope_gmem_offset``, optionally with ``i8_rope``)."""
     gid = lane >> Int32(2)
     tid = lane & Int32(3)
     entry = warp_first_cand + gid
     idx = _ld_global_index_i32(index_base_ptr, entry)
-    if cutlass.const_expr(scale_format == 2):
+    rec_base = Int64(0)
+    if cutlass.const_expr(kv_gmem_stride > 0):
+        idx_clamped = idx
+        if idx_clamped < Int32(0):
+            idx_clamped = Int32(0)
+        block_idx = idx_clamped // page_block_size
+        local_idx = idx_clamped - block_idx * page_block_size
+        rec_base = (
+            Int64(block_idx) * stride_kv_block
+            + Int64(local_idx) * Int64(kv_gmem_stride)
+        )
+        rope_base = rec_base + Int64(rope_gmem_offset)
+    elif cutlass.const_expr(scale_format == 2):
         rope_base = _nvfp4_rope_base_off(
             idx,
             page_block_size,
@@ -548,7 +605,17 @@ def s2_qk_rope_regs_mg_glm(
         rope_base = _glm_rope_base_off(idx, page_block_size, stride_kv_block)
     hi0 = cutlass.const_expr(valid_hpb > 8)
 
-    if cutlass.const_expr(scale_format == 2 and fp8_rope):
+    rope_offset = Float32(0.0)
+    if cutlass.const_expr(i8_rope):
+        rope_scale = _u32_to_f32(
+            ld_global_nc_u32(kv_cache_base_ptr + rec_base + Int64(rope_scale_offset))
+        )
+        rope_offset = _u32_to_f32(
+            ld_global_nc_u32(
+                kv_cache_base_ptr + rec_base + Int64(rope_scale_offset + 4)
+            )
+        )
+    elif cutlass.const_expr(scale_format == 2 and fp8_rope):
         rope_scale, _, _, _ = ld_global_v4_f32(
             kv_cache_base_ptr
             + rope_base
@@ -561,7 +628,16 @@ def s2_qk_rope_regs_mg_glm(
         ko = Int32(ks) * Int32(16)
         # decode_math.s2_qk_rope_bf16 B packing: b0 = rope[ko + tid*2 .. +1],
         # b1 = rope[ko + tid*2 + 8 .. +9] of this entry's rope row.
-        if cutlass.const_expr(scale_format == 2 and fp8_rope):
+        if cutlass.const_expr(i8_rope):
+            p0 = ld_global_b16(
+                kv_cache_base_ptr + rope_base + Int64(ko + tid * Int32(2))
+            )
+            p1 = ld_global_b16(
+                kv_cache_base_ptr + rope_base + Int64(ko + tid * Int32(2) + Int32(8))
+            )
+            b0 = u8x2_rope_to_bf16x2(p0, rope_scale, rope_offset)
+            b1 = u8x2_rope_to_bf16x2(p1, rope_scale, rope_offset)
+        elif cutlass.const_expr(scale_format == 2 and fp8_rope):
             b0 = _ld_global_nvfp4_fp8_rope_bfloat2(
                 kv_cache_base_ptr, rope_base, ko + tid * Int32(2), rope_scale
             )
@@ -612,6 +688,64 @@ def s2_qk_rope_regs_mg_glm(
     return qk0, qk1
 
 
+@cute.jit
+def s2_qk_rope_regs_smem(
+    qk0,
+    qk1,
+    q_rope_regs0,
+    q_rope_regs1,
+    kv_base_addr: Int32,
+    warp_first_cand: Int32,
+    lane: Int32,
+    *,
+    d_rope: cutlass.Constexpr,
+    kv_smem_stride: cutlass.Constexpr,
+    rope_offset_bytes: cutlass.Constexpr,
+    n_hg: cutlass.Constexpr = 2,
+    valid_hpb: cutlass.Constexpr = 16,
+    i8_rope: cutlass.Constexpr = False,
+    rope_meta_offset: cutlass.Constexpr = 0,
+):
+    """MG QK-RoPE over whole staged K1 records: the KV-RoPE B operand comes from
+    the record already in shared memory instead of a second global read
+    (Entrant A, Neon XHigh, Duel #1 R2). Same operands and MMA order as
+    ``s2_qk_rope_regs_mg_glm``."""
+    gid = lane >> Int32(2)
+    tid = lane & Int32(3)
+    row = kv_base_addr + (warp_first_cand + gid) * Int32(kv_smem_stride) + Int32(rope_offset_bytes)
+    hi0 = cutlass.const_expr(valid_hpb > 8)
+    if cutlass.const_expr(i8_rope):
+        rope_scale, rope_offset = ld_shared_v2_f32(
+            row + Int32(rope_meta_offset - rope_offset_bytes))
+    for ks in cutlass.range_constexpr(d_rope // 16):
+        if cutlass.const_expr(i8_rope):
+            b0 = u8x2_rope_to_bf16x2(
+                ld_shared_u16_zext(row + Int32(ks * 16) + tid * Int32(2)), rope_scale, rope_offset)
+            b1 = u8x2_rope_to_bf16x2(
+                ld_shared_u16_zext(row + Int32(ks * 16 + 8) + tid * Int32(2)), rope_scale, rope_offset)
+        else:
+            b0 = ld_shared_u32(row + Int32(ks * 32) + tid * Int32(4))
+            b1 = ld_shared_u32(row + Int32(ks * 32 + 16) + tid * Int32(4))
+        base = Int32(ks) * Int32(4)
+        d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
+            qk0[0], qk0[1], qk0[2], qk0[3],
+            q_rope_regs0[base + 0], q_rope_regs0[base + 1],
+            q_rope_regs0[base + 2], q_rope_regs0[base + 3], b0, b1,
+        )
+        qk0[0] = d0
+        qk0[1] = d1
+        if cutlass.const_expr(hi0):
+            qk0[2] = d2
+            qk0[3] = d3
+        if cutlass.const_expr(n_hg == 2):
+            qk1[0], qk1[1], qk1[2], qk1[3] = mma_m16n8k16_f32_bf16(
+                qk1[0], qk1[1], qk1[2], qk1[3],
+                q_rope_regs1[base + 0], q_rope_regs1[base + 1],
+                q_rope_regs1[base + 2], q_rope_regs1[base + 3], b0, b1,
+            )
+    return qk0, qk1
+
+
 # =============================================================================
 # BF16-QK (ComputeMode.BF16) MG specialization
 #
@@ -641,6 +775,7 @@ def s0_load_q_bf16_to_smem_mg(
     barrier_id: cutlass.Constexpr,
     n_hg: cutlass.Constexpr = 2,
     valid_hpb: cutlass.Constexpr = 16,
+    permute64: cutlass.Constexpr = False,  # int-record K order (_q_group64_position)
 ):
     """S0 (BF16): cooperative gmem->smem BF16 copy of Q-NoPE + Q-rope for the
     ``n_hg`` head groups. Counterpart to ``s0_quantize_q_to_smem`` -- NO FP8
@@ -671,6 +806,8 @@ def s0_load_q_bf16_to_smem_mg(
             val = Float32(0.0)
             if h < valid_hpb:
                 val = Float32(q_token[head_base + g * Int32(hpb) + h, d])
+        if cutlass.const_expr(permute64):
+            d = _q_group64_position(d)
         st_shared_bf16_from_f32(
             dst + (h * Int32(q_nope_bf16_stride) + d) * Int32(2), val
         )
@@ -2109,23 +2246,29 @@ class UnifiedPrefillMGKernel:
         self.natural_lse = bool(natural_lse)
         if self.zero_masked_v and not (
             int(traits.model_type) in (int(ModelType.GLM_NSA), int(ModelType.GLM_NEXT))
-            and int(traits.scale_format) == int(ScaleFormat.ARBITRARY_FP32)
+            and (
+                int(traits.scale_format) == int(ScaleFormat.ARBITRARY_FP32)
+                or is_kv_int_or_bf16(traits.scale_format)
+            )
         ):
             raise ValueError(
-                "zero_masked_v applies to GLM ARBITRARY_FP32 records (UE8M0 "
+                "zero_masked_v applies to GLM ARBITRARY_FP32/int/BF16 records (UE8M0 "
                 "records always zero a masked candidate's V)"
             )
         inline_fp32 = int(traits.scale_format) == int(ScaleFormat.ARBITRARY_FP32)
         if ((inline_fp32 and int(traits.compute_mode) == int(ComputeMode.BF16) and not traits.pv_bf16)
                 or (traits.pv_bf16 and (int(traits.compute_mode) != int(ComputeMode.BF16)
-                    or int(traits.scale_format) not in (int(ScaleFormat.ARBITRARY_FP32), int(ScaleFormat.UE8M0_BYTE))))):
+                    or (int(traits.scale_format) not in (int(ScaleFormat.ARBITRARY_FP32), int(ScaleFormat.UE8M0_BYTE))
+                        and not is_kv_int_or_bf16(traits.scale_format))))):
             raise ValueError(
                 "inline-FP32-scale MG prefill is FP8 QK/PV or BF16 QK/PV "
                 "(traits.with_bf16_attention); got "
                 f"compute_mode={traits.compute_mode!r}, pv_bf16={traits.pv_bf16!r}, "
                 f"scale_format={traits.scale_format!r}"
             )
-        if traits.pv_bf16 and int(layout.mg_n_hg) != 1:
+        if traits.pv_bf16 and int(layout.mg_n_hg) != 1 and int(traits.scale_format) not in (
+            int(ScaleFormat.INT8_ASYM_G64), int(ScaleFormat.INT4_ASYM_G64)
+        ):
             raise ValueError(
                 "BF16 Q for two head groups plus the 528-byte double-buffered KV "
                 "stage exceeds the SM120 shared-memory carveout; use mg_n_hg=1"
@@ -2429,6 +2572,11 @@ class UnifiedPrefillMGKernel:
         # BF16 QK MMA with its group scale on the FP32 partial, and V
         # dequantized in registers for the BF16 P.V MMA.
         glm_bf16 = cutlass.const_expr(t.pv_bf16 and t.scale_format == ScaleFormat.ARBITRARY_FP32)
+        kv_int_or_bf16 = cutlass.const_expr(is_kv_int_or_bf16(t.scale_format))
+        int_ring = cutlass.const_expr(
+            t.scale_format in (ScaleFormat.INT8_ASYM_G64, ScaleFormat.INT4_ASYM_G64)
+        )
+        int_i4 = cutlass.const_expr(t.scale_format == ScaleFormat.INT4_ASYM_G64)
         dsv41_fp8_pv = cutlass.const_expr(
             t.model_type == ModelType.DSV41 and t.fp8_internal
         )
@@ -2632,6 +2780,7 @@ class UnifiedPrefillMGKernel:
                         dsv41_fp8=dsv41_fp8_pv,
                         ratio_dst_addr=kv_ratio_addr,
                         ratio_stride=L.kv_ratio_stride,
+                        kv_gmem_stride=t.kv_gmem_stride,
                     )
                 else:
                     io_issue_gather_dsv4_nope(
@@ -2653,8 +2802,26 @@ class UnifiedPrefillMGKernel:
 
             for lc in cutlass.range(loop_tiles, unroll=1):
                 next_lc = Int32(lc) + Int32(1)
+                if cutlass.const_expr(n_buf == 1):
+                    if cutlass.const_expr(int_ring):
+                        # The one record buffer is busy until math retires
+                        # tile lc: warm L2 with tile lc + 1 meanwhile.
+                        if next_lc < loop_tiles:
+                            p_start = next_lc * Int32(_CAND_WINDOW)
+                            p_end = p_start + Int32(_CAND_WINDOW)
+                            if p_end > section_len:
+                                p_end = section_len
+                            io_prefetch_records_l2(
+                                kv_cache_u8, topk_row, p_start, p_end,
+                                Int32(self.page_block_size), stride_kv_block, io_lane,
+                                bi=t.bi, record_bytes=t.kv_gmem_stride,
+                                io_threads=_PREFILL_IO_THREADS,
+                            )
+                    # Single-buffer KV (e.g. raw BF16): wait for Math to finish
+                    # consuming tile lc before overwriting buffer 0 with next_lc.
+                    cute.arch.barrier(barrier_id=1, number_of_threads=self.block_threads)
                 if next_lc < loop_tiles:
-                    buf = next_lc & Int32(1)
+                    buf = Int32(0) if cutlass.const_expr(n_buf == 1) else (next_lc & Int32(1))
                     # Per-tile section dispatch (DSV4 dual-cache). The OUTER guard
                     # is const_expr(has_extra) so the whole dual arm is compile-time
                     # elided when not has_extra -> the no-extra `else` branch traces
@@ -2793,6 +2960,7 @@ class UnifiedPrefillMGKernel:
                                 dsv41_fp8=dsv41_fp8_pv,
                                 ratio_dst_addr=kv_ratio_addr + buf * kv_ratio_buf,
                                 ratio_stride=L.kv_ratio_stride,
+                                kv_gmem_stride=t.kv_gmem_stride,
                             )
                         else:
                             io_issue_gather_dsv4_nope(
@@ -2811,13 +2979,33 @@ class UnifiedPrefillMGKernel:
                                 kv_smem_stride=L.kv_smem_stride,
                                 io_threads=_PREFILL_IO_THREADS,
                             )
-                cute.arch.barrier(barrier_id=1, number_of_threads=self.block_threads)
+                if cutlass.const_expr(n_buf > 1):
+                    cute.arch.barrier(barrier_id=1, number_of_threads=self.block_threads)
 
         else:
             if cutlass.const_expr(self.use_h32_240_24_reg_budget):
                 cute.arch.setmaxregister_increase(_H32_MATH_REGS)
             else:
                 cute.arch.setmaxregister_increase(_MATH_REGS)
+            if cutlass.const_expr(int_ring and not has_extra):
+                # Re-derive the row length here: values computed before the
+                # producer/math split otherwise stay live across the register
+                # reallocation and get parked on the stack.
+                section_len = Int32(
+                    ld_global_nc_u32(get_ptr_as_int64(topk_length, token_idx.to(Int64)))
+                )
+                if section_len < Int32(0):
+                    section_len = Int32(0)
+                if section_len > Int32(self.topk):
+                    section_len = Int32(self.topk)
+                is_empty_row = section_len == Int32(0)
+                actual_tiles = (section_len + Int32(_CAND_WINDOW - 1)) // Int32(_CAND_WINDOW)
+                extra_section_len = section_len
+                loop_tiles = actual_tiles
+                # Likewise the record-buffer address: derive it from the Q
+                # buffer the math warps hold anyway.
+                kv_fp8_addr = _rederive_i32(q_nope_bf16_addr) + Int32(
+                    L.kv_fp8_off - L.q_nope_bf16_off)
             n_acc_tiles = int(t.n_v_chunks) * int(t.nt_per_warp_xv)
             if cutlass.const_expr(bf16_qk):
                 # S0 (BF16): stage Q-NoPE and Q-RoPE in shared memory.  The
@@ -2841,12 +3029,11 @@ class UnifiedPrefillMGKernel:
                     barrier_id=2,
                     n_hg=n_hg,
                     valid_hpb=self.valid_hpb,
+                    permute64=int_ring,
                 )
-                if cutlass.const_expr((is_nvfp4 or glm_bf16) and has_rope):
-                    # NVFP4 QK-RoPE uses the GLM B-operand packing, so keep the
-                    # Q-rope A operands as the GLM-style register ARRAYS (not
-                    # the DSV4 scalar snapshot). W_FP8 is then free for the
-                    # BF16 P staging in S5/S6.
+                if cutlass.const_expr((is_nvfp4 or glm_bf16 or kv_int_or_bf16) and has_rope):
+                    # NVFP4 / GLM BF16 / KV int/BF16 QK-RoPE uses the GLM B-operand packing,
+                    # so keep Q-rope A operands in registers. W_FP8 is free for BF16 P in S5/S6.
                     q_rope_regs0 = preload_q_rope_regs_mg(
                         q_rope_g0,
                         lane,
@@ -2864,7 +3051,7 @@ class UnifiedPrefillMGKernel:
                         q_rope_regs1 = q_rope_regs0  # never read when n_hg==1.
                     cute.arch.barrier(barrier_id=2, number_of_threads=self.math_threads)
                 elif cutlass.const_expr(
-                    not is_nvfp4 and not glm_bf16 and not reload_bf16_qrope
+                    not is_nvfp4 and not glm_bf16 and not kv_int_or_bf16 and not reload_bf16_qrope
                 ):
                     (
                         q000,
@@ -3031,7 +3218,7 @@ class UnifiedPrefillMGKernel:
                 split_cand_end = split_cand_start + Int32(_CAND_WINDOW)
                 if split_cand_end > sec_len_now:
                     split_cand_end = sec_len_now
-                buf = ci & Int32(1)
+                buf = Int32(0) if cutlass.const_expr(n_buf == 1) else (ci & Int32(1))
                 kv_fp8_b = kv_fp8_addr + buf * kv_fp8_buf
                 kv_sc_b = kv_sc_addr + buf * kv_sc_buf
                 # Match FI's ``ib``: math reads the selected-index tile directly
@@ -3139,6 +3326,56 @@ class UnifiedPrefillMGKernel:
                             valid_hpb=self.valid_hpb,
                             scale_format=t.scale_format,
                             fp8_rope=t.fp8_rope,
+                        )
+                elif cutlass.const_expr(kv_int_or_bf16):
+                    qk0, qk1 = s1_qk_nope_kv_int_or_bf16_mg2(
+                        qk0,
+                        qk1,
+                        q_nope_bf16_g0,
+                        q_nope_bf16_g1,
+                        kv_fp8_b,
+                        warp_first_cand,
+                        lane,
+                        num_scales=t.num_scales,
+                        quant_tile=t.quant_tile,
+                        q_nope_bf16_stride=L.q_nope_bf16_stride,
+                        kv_smem_stride=L.kv_smem_stride,
+                        scale_format=t.scale_format,
+                        latent_scales_offset=t.latent_scales_offset,
+                        latent_zps_offset=t.latent_zps_offset,
+                        n_hg=n_hg,
+                    )
+                    if cutlass.const_expr(
+                        has_rope and int_ring and L.kv_smem_stride == t.kv_gmem_stride
+                    ):
+                        qk0, qk1 = s2_qk_rope_regs_smem(
+                            qk0, qk1, q_rope_regs0, q_rope_regs1, kv_fp8_b, warp_first_cand, lane,
+                            d_rope=t.d_rope, kv_smem_stride=L.kv_smem_stride,
+                            rope_offset_bytes=t.rope_gmem_offset, n_hg=n_hg,
+                            valid_hpb=self.valid_hpb, i8_rope=t.i8_rope,
+                            rope_meta_offset=t.rope_scale_offset,
+                        )
+                    elif cutlass.const_expr(has_rope):
+                        qk0, qk1 = s2_qk_rope_regs_mg_glm(
+                            qk0,
+                            qk1,
+                            q_rope_regs0,
+                            q_rope_regs1,
+                            rope_cache_base_ptr,
+                            index_base_ptr,
+                            warp_first_cand,
+                            lane,
+                            rope_pbs,
+                            rope_stride,
+                            d_rope=t.d_rope,
+                            n_hg=n_hg,
+                            valid_hpb=self.valid_hpb,
+                            scale_format=t.scale_format,
+                            fp8_rope=False,
+                            kv_gmem_stride=t.kv_gmem_stride,
+                            rope_gmem_offset=t.rope_gmem_offset,
+                            i8_rope=t.i8_rope,
+                            rope_scale_offset=t.rope_scale_offset,
                         )
                 elif cutlass.const_expr(glm_bf16):
                     qk0, qk1 = s1_qk_nope_bf16_mg2(
@@ -3514,6 +3751,94 @@ class UnifiedPrefillMGKernel:
                             sm_p_stride=L.sm_p_full_stride,
                             latent_scale_per_token=t.latent_scale_per_token,
                         )
+                elif cutlass.const_expr(int_ring):
+                    # K1 asymmetric-int V: read from the staged records as each
+                    # MMA needs it, both head groups sharing every decoded
+                    # fragment. A masked candidate takes a zero scale in
+                    # registers, so nothing writes the staged rows.
+                    tile_length = split_cand_end - split_cand_start
+                    index0 = Int32(-1)
+                    if lane < tile_length:
+                        index0 = _ld_global_index_i32(index_base_ptr, lane)
+                    index32 = Int32(-1)
+                    if lane + Int32(32) < tile_length:
+                        index32 = _ld_global_index_i32(index_base_ptr, lane + Int32(32))
+                    v_meta = snapshot_int_pv_meta(
+                        kv_fp8_b, index0, index32, warp_id, lane, stride=L.kv_smem_stride,
+                        scales_offset=t.latent_scales_offset, zps_offset=t.latent_zps_offset,
+                        i4=t.scale_format == ScaleFormat.INT4_ASYM_G64)
+                    s5_fill_sm_p_full_mg2_nvfp4(
+                        w_pre0,
+                        w_pre1,
+                        w_fp8_addr,
+                        warp_id,
+                        lane,
+                        bi=t.bi,
+                        hpb=t.hpb,
+                        sm_p_stride=L.sm_p_full_stride,
+                        num_threads=self.math_threads,
+                        barrier_id=3,
+                        n_hg=n_hg,
+                    )
+                    if cutlass.const_expr(n_hg == 2):
+                        acc0, acc1 = apply_int_pv(
+                            acc0, v_meta, w_fp8_addr, kv_fp8_b, warp_id, lane,
+                            pstride=L.sm_p_full_stride, record_stride=L.kv_smem_stride,
+                            i4=t.scale_format == ScaleFormat.INT4_ASYM_G64, acc1=acc1,
+                            pbuf1=w_fp8_addr + Int32(L.sm_p_full_stride * t.hpb * 2))
+                    else:
+                        acc0 = apply_int_pv(
+                            acc0, v_meta, w_fp8_addr, kv_fp8_b, warp_id, lane,
+                            pstride=L.sm_p_full_stride, record_stride=L.kv_smem_stride,
+                            i4=t.scale_format == ScaleFormat.INT4_ASYM_G64)
+                elif cutlass.const_expr(kv_int_or_bf16):
+                    tile_length = split_cand_end - split_cand_start
+                    for part in cutlass.range_constexpr(
+                        (t.bi * 4 + self.math_threads - 1) // self.math_threads
+                    ):
+                        entry = tid // Int32(4) + Int32(part * self.math_threads // 4)
+                        if entry < Int32(t.bi):
+                            index = Int32(-1)
+                            if entry < tile_length:
+                                index = _ld_global_index_i32(index_base_ptr, entry)
+                            if index < Int32(0):
+                                for chunk in cutlass.range_constexpr(L.kv_smem_stride // 16):
+                                    offset = (tid % Int32(4)) * Int32(4) + Int32(chunk * 16)
+                                    st_shared_u32(
+                                        kv_fp8_b + entry * Int32(L.kv_smem_stride) + offset,
+                                        Uint32(0),
+                                    )
+                    s5_fill_sm_p_full_mg2_nvfp4(
+                        w_pre0,
+                        w_pre1,
+                        w_fp8_addr,
+                        warp_id,
+                        lane,
+                        bi=t.bi,
+                        hpb=t.hpb,
+                        sm_p_stride=L.sm_p_full_stride,
+                        num_threads=self.math_threads,
+                        barrier_id=3,
+                        n_hg=n_hg,
+                    )
+                    acc0 = s6_xv_nope_nvfp4_bf16(
+                        acc0,
+                        w_fp8_addr,
+                        kv_fp8_b,
+                        warp_id,
+                        lane,
+                        latent_scale,
+                        n_v_chunks=t.n_v_chunks,
+                        v_chunk=t.quant_tile,
+                        bi=t.bi,
+                        kv_smem_stride=L.kv_smem_stride,
+                        n_warps=8,
+                        nt_per_warp_xv=t.nt_per_warp_xv,
+                        sm_p_stride=L.sm_p_full_stride,
+                        kv_scale_format=t.scale_format,
+                        latent_scales_offset=t.latent_scales_offset,
+                        latent_zps_offset=t.latent_zps_offset,
+                    )
                 elif cutlass.const_expr(glm_bf16):
                     # BF16 P.V over E4M3 V x inline FP32 group scale. A masked
                     # candidate stages record slot 0 and is weighted by zero;
@@ -3813,10 +4138,13 @@ class UnifiedPrefillMGKernel:
                 cute.arch.barrier(barrier_id=1, number_of_threads=self.block_threads)
                 next_lc = ci + Int32(1)
                 if next_lc < loop_tiles:
-                    next_phase = (next_lc >> Int32(1)) & Int32(1)
-                    cute.arch.mbarrier_wait(
-                        mbar_base + (next_lc & Int32(1)), phase=next_phase
-                    )
+                    if cutlass.const_expr(n_buf == 1):
+                        cute.arch.mbarrier_wait(mbar_base, phase=(next_lc & Int32(1)))
+                    else:
+                        next_phase = (next_lc >> Int32(1)) & Int32(1)
+                        cute.arch.mbarrier_wait(
+                            mbar_base + (next_lc & Int32(1)), phase=next_phase
+                        )
 
             final_gid = lane >> Int32(2)
             final_gmax0 = [
@@ -3901,6 +4229,8 @@ class UnifiedPrefillMGKernel:
                 + head_base.to(Int64) * Int64(self.out_lse_stride_head),
                 cute.make_layout((self.valid_hpb,), stride=(self.out_lse_stride_head,)),
             )
+            if cutlass.const_expr(int_i4):
+                fin0 = deinterleave_i4_acc(fin0)
             s7_epilogue(
                 fin0,
                 rope0,
@@ -3931,6 +4261,8 @@ class UnifiedPrefillMGKernel:
                     self.output_stride_dim == 1 and self.output_stride_head == t.d_v
                 ),
                 natural_lse=self.natural_lse,
+                contiguous_glm_warp=int_ring,
+                i4_span_warp=int_i4,
             )
 
             # Group-1 epilogue: const_expr-elided for n_hg==1 (single-group MG ->
@@ -3966,6 +4298,8 @@ class UnifiedPrefillMGKernel:
                     + head_base1.to(Int64) * Int64(self.out_lse_stride_head),
                     cute.make_layout((t.hpb,), stride=(self.out_lse_stride_head,)),
                 )
+                if cutlass.const_expr(int_i4):
+                    fin1 = deinterleave_i4_acc(fin1)
                 s7_epilogue(
                     fin1,
                     rope1,
@@ -3996,6 +4330,8 @@ class UnifiedPrefillMGKernel:
                         self.output_stride_dim == 1 and self.output_stride_head == t.d_v
                     ),
                     natural_lse=self.natural_lse,
+                    contiguous_glm_warp=int_ring,
+                    i4_span_warp=int_i4,
                 )
 
 
@@ -4143,6 +4479,11 @@ def _sparse_mla_prefill_mg_flat_launch(
         key_field("compute_mode", int(compute_mode)),
         key_field("scale_format", int(scale_format)),
         key_field("fp8_rope", int(traits.fp8_rope)),
+        *(
+            (key_field("i8_rope", 1),)
+            if traits.i8_rope
+            else ()
+        ),
         key_field("latent_scale_per_token", int(traits.latent_scale_per_token)),
         key_field("fp8_internal", int(traits.fp8_internal)),
         key_field("num_heads", total_heads),

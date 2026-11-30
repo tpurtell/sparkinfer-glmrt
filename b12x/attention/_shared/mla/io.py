@@ -313,6 +313,12 @@ def io_issue_gather(
             _IOS = Int64(_GLM_NEXT_NVFP4_GMEM_STRIDE)
             _ROPE = Int32(0)
             _ROPE_SRC = Int64(_GLM_NEXT_NVFP4_GMEM_STRIDE)
+    elif cutlass.const_expr(scale_format in (3, 4, 5)):
+        # K2 raw BF16 or K1 asymmetric int MLA: entire record staged contiguously in kv_fp8.
+        _IOS = Int64(kv_smem_stride)
+        _NOPE = Int32(kv_smem_stride)
+        _ROPE = Int32(0)
+        _ROPE_SRC = Int64(0)
     else:
         _IOS = Int64(_GLM_GMEM_STRIDE if rope_smem_stride else _GLM_NEXT_GMEM_STRIDE)
         _NOPE = Int32(_GLM_NOPE_SCALE_BYTES)  # 528 nope+inline-fp32 -> kv_fp8
@@ -351,7 +357,7 @@ def io_issue_gather(
                 _NOPE,
                 full_mbar_u32,
             )
-            if cutlass.const_expr(rope_smem_stride > 0):
+            if cutlass.const_expr(rope_smem_stride > 0 and scale_format not in (3, 4, 5)):
                 cp_async_bulk_g2s_mbar(
                     kv_rope_dst_addr + entry * Int32(rope_smem_stride * 2),
                     data_base_i64 + _ROPE_SRC,
@@ -400,7 +406,7 @@ def io_issue_gather(
                         _NOPE,
                         full_mbar_u32,
                     )
-                    if cutlass.const_expr(rope_smem_stride > 0):
+                    if cutlass.const_expr(rope_smem_stride > 0 and scale_format not in (3, 4, 5)):
                         cp_async_bulk_g2s_mbar(
                             kv_rope_dst_addr + entry * Int32(rope_smem_stride * 2),
                             data_base_i64 + _ROPE_SRC,

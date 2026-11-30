@@ -108,13 +108,25 @@ class SmemLayoutMG:
 
 def max_mg_head_groups(traits: UnifiedMLATraits) -> int:
     """Head groups one CTA can stage: BF16 Q for two groups plus the 528-byte
-    double-buffered KV rows exceeds the SM120 carveout."""
+    double-buffered KV rows exceeds the SM120 carveout. K1 int records stage
+    two groups beside as many whole-record buffers as then fit (two for i4,
+    one for i8): the groups share the gather and every decoded K/V fragment."""
+    if int(traits.scale_format) in (
+        int(ScaleFormat.INT8_ASYM_G64), int(ScaleFormat.INT4_ASYM_G64)
+    ):
+        return _MG_N_HG
     return 1 if traits.pv_bf16 else _MG_N_HG
 
 
 def make_smem_layout_mg(
-    traits: UnifiedMLATraits, mg_n_hg: int = _MG_N_HG
+    traits: UnifiedMLATraits, mg_n_hg: int = _MG_N_HG, *, _packed_bufs: int | None = None
 ) -> SmemLayoutMG:
+    if traits.packed_record_smem and _packed_bufs is None:
+        # Two whole-record buffers when the layout fits the SM120 carveout.
+        double = make_smem_layout_mg(traits, mg_n_hg, _packed_bufs=2)
+        if double.total_bytes < 101376:
+            return double
+        return make_smem_layout_mg(traits, mg_n_hg, _packed_bufs=1)
     # DSV4 (has_extra_cache) staged the 448B NoPE only (rope from global, UE8M0
     # footer in kv_sc). GLM (ARBITRARY_FP32, no extra cache) stages the 528B
     # NoPE+inline-fp32-scales row (scales inline, NO footer) PLUS a kv_rope buffer
@@ -133,7 +145,6 @@ def make_smem_layout_mg(
     num_scales = traits.num_scales
     n_v_chunks = traits.n_v_chunks
     q_nope_stride = traits.q_nope_stride
-    bufs = _KV_BUF_COUNT
     # MG head-group count: 2 (heads % 32 == 0, the validated path) or 1 (heads ==
     # 16, the small-TP shard). All *_bytes (group buffers) below are mg_n_hg *
     # *_group_bytes, so mg_n_hg==1 allocates exactly one head group's smem (half
@@ -154,7 +165,19 @@ def make_smem_layout_mg(
     # not merely copy padding; FlashInfer retains it for BF16 QK as well.  The
     # XV-RoPE weights alias W_FP8 below, so the padded double buffer still fits
     # the SM120 carveout.
-    kv_smem_stride = traits.kv_smem_stride
+    if traits.packed_record_smem:
+        # BF16 MG prefill reads RoPE directly from global/L2 and has no trailing
+        # per-group metadata, so it only needs to stage the 2 * d_nope payload.
+        # Packed int8/int4 records store latent scales and zero points AFTER the
+        # RoPE payload (K1 payload-first layout), so keep the full record stride.
+        if traits.scale_format == ScaleFormat.KV_BF16:
+            kv_smem_stride = 2 * d_nope
+        else:
+            kv_smem_stride = traits.kv_smem_stride
+        bufs = int(_packed_bufs)
+    else:
+        kv_smem_stride = traits.kv_smem_stride
+        bufs = _KV_BUF_COUNT
 
     off = 0
 

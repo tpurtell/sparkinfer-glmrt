@@ -131,9 +131,9 @@ def o_scratch_bytes(g: GLMGeometry, rows: int) -> int:
     return _align(max(int(rows), 1) * g.heads * g.v_head_dim * 2)
 
 
-def _rank_pack(g: GLMGeometry):
+def _rank_pack(g: GLMGeometry, kv_cache: str = "fp8"):
     return GlmRankNormPackKV(q_rank=g.q_lora_rank, eps=g.norm_eps,
-                             page_rows=g.page_rows, record_bytes=g.record_bytes)
+                             page_rows=g.page_rows, kv_cache=kv_cache)
 
 
 def _query_rope(g: GLMGeometry, query_row: int):
@@ -163,21 +163,25 @@ def _kv_projection(g: GLMGeometry, kind: str, query_row: int, *, fp8: bool = Fal
 
 
 class _Producer:
-    def __init__(self, g: GLMGeometry, fp8: bool = False, query_row: int | None = None):
+    def __init__(self, g: GLMGeometry, fp8: bool = False, query_row: int | None = None, kv_cache: str = "fp8"):
         self.g = g
         n, q = g.heads, g.q_lora_rank
         # Query rows: contiguous by default, or the head-split half of an assembled query.
         self.query_row = int(query_row) if query_row is not None else n * g.latent_dim
         self.qkv_a = projection(g.qkv_a_width, g.hidden, fp8)
         self.q_b = projection(n * g.qk_head_dim, q, fp8)
-        self.pack = _rank_pack(g)
+        self.pack = _rank_pack(g, kv_cache=kv_cache)
         # q_nope [rows, N, 192] (row stride N*256) @ W_UK^T -> query[:, :, :512].
         self.absorb = _kv_projection(g, "absorb", self.query_row)
         self.rope = _query_rope(g, self.query_row)
 
     def key(self) -> tuple:
         key = (self.qkv_a.key(), self.q_b.key(), self.absorb.key(), self.g)
-        return key if self.query_row == self.g.heads * self.g.latent_dim else key + (("query_row", self.query_row),)
+        if self.query_row != self.g.heads * self.g.latent_dim:
+            key = key + (("query_row", self.query_row),)
+        if self.pack.kv_layout.content_fmt != "fp8":
+            key = key + (("kv_cache", self.pack.kv_cache),)
+        return key
 
     @cute.jit
     def __call__(self, x: cute.Pointer, positions: cute.Pointer, kv_slots: cute.Pointer,
@@ -335,19 +339,23 @@ class _ProducerW8:
     """MLA producer over FP8-only weights. Prefill programs take ``q_a|kv_a`` (2624 rows: the
     block-FP8 GEMM wants whole 128-row blocks) with per-row scales, K-block major."""
 
-    def __init__(self, g: GLMGeometry, prefill_rows: int | None, query_row: int | None = None):
+    def __init__(self, g: GLMGeometry, prefill_rows: int | None, query_row: int | None = None, kv_cache: str = "fp8"):
         self.g = g
         n, q = g.heads, g.q_lora_rank
         self.query_row = int(query_row) if query_row is not None else n * g.latent_dim
         self.qkv_a = _w8_projection(g.qkv_a_width, g.hidden, prefill_rows, row_scales=True)
         self.q_b = _w8_projection(n * g.qk_head_dim, q, prefill_rows)
-        self.pack = _rank_pack(g)
+        self.pack = _rank_pack(g, kv_cache=kv_cache)
         self.absorb = _kv_projection(g, "absorb", self.query_row, fp8=True, prefill_rows=prefill_rows)
         self.rope = _query_rope(g, self.query_row)
 
     def key(self) -> tuple:
         key = ("w8", self.qkv_a.key(), self.q_b.key(), self.absorb.key(), self.g)
-        return key if self.query_row == self.g.heads * self.g.latent_dim else key + (("query_row", self.query_row),)
+        if self.query_row != self.g.heads * self.g.latent_dim:
+            key = key + (("query_row", self.query_row),)
+        if self.pack.kv_layout.content_fmt != "fp8":
+            key = key + (("kv_cache", self.pack.kv_cache),)
+        return key
 
     def scratch_bytes(self, rows: int) -> int:
         return producer_scratch_bytes(self.g, rows) + self.qkv_a.prefill_scratch_bytes(rows)
@@ -488,7 +496,8 @@ class _OutputW8Prefill(_OutputW8):
         self.body(attn, w_uv_fp8, w_uv_scale, w_o_fp8, w_o_scale, out, scratch, rows, fp8_rows, stream)
 
 
-def _compile_w8(kind: str, g: GLMGeometry, max_rows: int, mode: str, query_row: int | None = None):
+def _compile_w8(kind: str, g: GLMGeometry, max_rows: int, mode: str, query_row: int | None = None,
+                kv_cache: str = "fp8"):
     prefill = check_w8_mode(mode) == "prefill"
     if query_row is not None and kind != "producer":
         raise ValueError("query_row applies to the producer only")
@@ -497,7 +506,8 @@ def _compile_w8(kind: str, g: GLMGeometry, max_rows: int, mode: str, query_row: 
     w8 = lambda name, n_, k_, row=False: fp8_only_operands(name, n_, k_, row_scales=row and prefill,  # noqa: E731
                                                          prefill=prefill)
     if kind == "producer":
-        launch = (_ProducerW8Prefill if prefill else _ProducerW8Decode)(g, rows_cap, query_row)
+        launch = (_ProducerW8Prefill if prefill else _ProducerW8Decode)(g, rows_cap, query_row, kv_cache=kv_cache)
+        kv_page_bytes = g.page_rows * launch.pack.record_bytes
         operands = (
             Operand("x", torch.bfloat16, f"[rows,{h}]"),
             Operand("positions", torch.int64, "[rows]", align=8),
@@ -508,14 +518,17 @@ def _compile_w8(kind: str, g: GLMGeometry, max_rows: int, mode: str, query_row: 
             Operand("kv_a_norm", torch.bfloat16, "[512]"),
             *w8("w_q_b", n * g.qk_head_dim, q),
             *kv_b_fp8_operands("w_uk", g),
-            Operand("kv_cache", torch.uint8, f"[pages,{g.kv_page_bytes}]", "inout"),
+            Operand("kv_cache", torch.uint8, f"[pages,{kv_page_bytes}]", "inout"),
             Operand("query", torch.bfloat16, f"[rows,{n},{g.latent_dim}]" if query_row is None
                     else f"[rows,{n},{g.latent_dim}] (rows {query_row} apart)", "out"),
             Operand("q_resid", torch.bfloat16, f"[rows,{q}]", "out"),
             Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"),
         )
-        name, geometry = "glm_producer", {"hidden": h, "q_lora_rank": q, "heads": n, "record_bytes": g.record_bytes,
+        name, geometry = "glm_producer", {"hidden": h, "q_lora_rank": q, "heads": n,
+                                          "record_bytes": launch.pack.record_bytes,
                                           "page_rows": g.page_rows, "eps": g.norm_eps}
+        if launch.pack.kv_layout.content_fmt != "fp8":
+            geometry["kv_cache"] = launch.pack.kv_cache
         if query_row is not None:
             geometry["query_row"] = int(query_row)
     elif kind == "index_producer":
@@ -555,7 +568,8 @@ def _compile_w8(kind: str, g: GLMGeometry, max_rows: int, mode: str, query_row: 
 
 
 def compile_glm_attention_stage_aot(g: GLMGeometry = GLM53, *, stage: str, max_rows: int,
-                                    fp8_only: str | None = None, query_row: int | None = None):
+                                    fp8_only: str | None = None, query_row: int | None = None,
+                                    kv_cache: str = "fp8"):
     """Expose existing primitive boundaries without splitting official fused launches.
 
     Projection callers supply BF16 intermediates. No stage owns storage, changes
@@ -569,6 +583,8 @@ def compile_glm_attention_stage_aot(g: GLMGeometry = GLM53, *, stage: str, max_r
         raise ValueError("FP8 mode applies only to absorb/values: decode or prefill")
     if query_row is not None and stage not in ("query_rope", "absorb"):
         raise ValueError("query_row applies only to query_rope/absorb")
+    if kv_cache != "fp8" and stage != "rank_pack":
+        raise ValueError("kv_cache applies only to stage='rank_pack'")
     pitch = g.heads * g.latent_dim if query_row is None else int(query_row)
     if pitch < g.heads * g.latent_dim:
         raise ValueError("query rows must not overlap")
@@ -578,14 +594,20 @@ def compile_glm_attention_stage_aot(g: GLMGeometry = GLM53, *, stage: str, max_r
         query_shape += f" (rows {pitch} apart)"
     pos = Operand("positions", torch.int64, "[rows]", align=8)
     cs = Operand("cos_sin", torch.float32, "[P,64]", align=4)
+    record_bytes = g.record_bytes
+    kv_tag = None
     if stage == "rank_pack":
-        launch = _rank_pack(g)
+        launch = _rank_pack(g, kv_cache=kv_cache)
+        record_bytes = getattr(launch, "record_bytes", g.record_bytes)
+        kv_page_bytes = g.page_rows * record_bytes
+        if kv_cache != "fp8":
+            kv_tag = launch.kv_cache
         operands = (Operand("qkv", torch.bfloat16, f"[rows,{g.qkv_a_width}]"),
                     Operand("q_a_norm", torch.bfloat16, f"[{q}]"),
                     Operand("kv_a_norm", torch.bfloat16, "[512]"), pos,
                     Operand("kv_slots", torch.int64, "[rows]", align=8), cs,
                     Operand("q_resid", torch.bfloat16, f"[rows,{q}]", "out"),
-                    Operand("kv_cache", torch.uint8, f"[pages,{g.kv_page_bytes}]", "inout"))
+                    Operand("kv_cache", torch.uint8, f"[pages,{kv_page_bytes}]", "inout"))
     elif stage == "query_rope":
         launch = _query_rope(g, pitch)
         operands = (Operand("q", torch.bfloat16, f"[rows,{n},{g.qk_head_dim}]"), pos, cs,
@@ -626,16 +648,21 @@ def compile_glm_attention_stage_aot(g: GLMGeometry = GLM53, *, stage: str, max_r
 
     operands = tuple(replace(operand, name=name) for operand, name in zip(operands, names))
     geometry = dict(stage=stage, max_rows=max_rows, heads=n, index_heads=i,
-                    q_lora_rank=q, record_bytes=g.record_bytes, page_rows=g.page_rows,
+                    q_lora_rank=q, record_bytes=record_bytes, page_rows=g.page_rows,
                     norm_eps=g.norm_eps, index_norm_eps=g.index_norm_eps,
                     fp8_weights=fp8_only is not None, mode=fp8_only, query_row=pitch)
+    key = (g, stage, max_rows, fp8_only, pitch)
+    if kv_tag is not None:
+        geometry["kv_cache"] = kv_tag
+        key = key + (("kv_cache", kv_tag),)
     return compile_program(launch, name="glm_stage_" + stage, operands=operands,
-                           scalars=(Scalar("rows"),), key=(g, stage, max_rows, fp8_only, pitch),
+                           scalars=(Scalar("rows"),), key=key,
                            geometry=geometry, doc=compile_glm_attention_stage_aot.__doc__)
 
 
 def compile_glm_producer_aot(g: GLMGeometry = GLM53, *, max_rows: int, fp8: bool = False,
-                             fp8_only: str | None = None, query_row: int | None = None):
+                             fp8_only: str | None = None, query_row: int | None = None,
+                             kv_cache: str = "fp8"):
     """MLA producer for ``rows <= max_rows``; see the module docstring. ``fp8``
     adds the decode FP8 weight operands. ``query_row`` (elements) writes ``query`` rows that far
     apart: a context-split producer writes its heads straight into its half of the two-GPU
@@ -643,10 +670,11 @@ def compile_glm_producer_aot(g: GLMGeometry = GLM53, *, max_rows: int, fp8: bool
     if query_row is not None and int(query_row) < g.heads * g.latent_dim:
         raise ValueError("query rows must not overlap")
     if fp8_only is not None:
-        return _compile_w8("producer", g, max_rows, fp8_only, query_row)
+        return _compile_w8("producer", g, max_rows, fp8_only, query_row, kv_cache=kv_cache)
     max_rows = _check_rows(max_rows)
-    launch = (_ProducerFp8 if fp8 else _Producer)(g, fp8, query_row)
+    launch = (_ProducerFp8 if fp8 else _Producer)(g, fp8, query_row, kv_cache=kv_cache)
     h, q, n = g.hidden, g.q_lora_rank, g.heads
+    kv_page_bytes = g.page_rows * launch.pack.record_bytes
     extra = lambda name, n_, k_: fp8_operands(name, n_, k_) if fp8 else ()  # noqa: E731
     operands = (
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
@@ -660,14 +688,16 @@ def compile_glm_producer_aot(g: GLMGeometry = GLM53, *, max_rows: int, fp8: bool
         Operand("w_q_b", torch.bfloat16, f"[{n * g.qk_head_dim},{q}]"),
         *extra("w_q_b", n * g.qk_head_dim, q),
         Operand("w_uk", torch.bfloat16, f"[{n},512,{g.qk_nope_dim}]"),
-        Operand("kv_cache", torch.uint8, f"[pages,{g.kv_page_bytes}]", "inout"),
+        Operand("kv_cache", torch.uint8, f"[pages,{kv_page_bytes}]", "inout"),
         Operand("query", torch.bfloat16, f"[rows,{n},{g.latent_dim}]" if query_row is None
                 else f"[rows,{n},{g.latent_dim}] (rows {query_row} apart)", "out"),
         Operand("q_resid", torch.bfloat16, f"[rows,{q}]", "out"),
         Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"),
     )
     geometry = {"hidden": h, "q_lora_rank": q, "heads": n, "max_rows": max_rows, "fp8_weights": fp8,
-                "record_bytes": g.record_bytes, "page_rows": g.page_rows, "eps": g.norm_eps}
+                "record_bytes": launch.pack.record_bytes, "page_rows": g.page_rows, "eps": g.norm_eps}
+    if launch.pack.kv_layout.content_fmt != "fp8":
+        geometry["kv_cache"] = launch.pack.kv_cache
     if query_row is not None:
         geometry["query_row"] = int(query_row)
     return compile_program(
