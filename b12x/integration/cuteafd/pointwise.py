@@ -621,6 +621,39 @@ def fp8_kv_plane_bytes(kv_heads, head_dim):
     return (int(kv_heads) * (int(head_dim) + 4) + 15) // 16 * 16
 
 
+class PackBf16KvPlane:
+    """Native BF16 single-plane token records; one warp copies one head via 16B vectors."""
+
+    def __init__(self, kv_heads, head_dim):
+        if head_dim not in (64, 128, 192, 256) or (head_dim * 2) % 16:
+            raise ValueError("BF16 plane requires D64/128/192/256 aligned to 16B")
+        self.heads, self.dim = int(kv_heads), int(head_dim)
+        self.head_bytes = self.dim * 2
+        self.row_bytes = self.heads * self.head_bytes
+        self.vectors = self.head_bytes // 16
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.kernel(x, out).launch(grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(self, x: cute.Pointer, out: cute.Pointer):
+        row, head, _ = cute.arch.block_idx()
+        lane, _, _ = cute.arch.thread_idx()
+        self.pack_row(x, out, row, head, lane, Int64(row))
+
+    @cute.jit
+    def pack_row(self, x: cute.Pointer, out: cute.Pointer, row, head, lane, slot: Int64):
+        src_base = Int64(x.toint()) + (Int64(row) * Int64(self.heads) + Int64(head)) * Int64(self.head_bytes)
+        dst_base = Int64(out.toint()) + slot * Int64(self.row_bytes) + Int64(head) * Int64(self.head_bytes)
+        for it in cutlass.range_constexpr((self.vectors + 31) // 32):
+            vec = Int32(lane) + Int32(it * 32)
+            if vec < Int32(self.vectors):
+                offset = Int64(vec) * Int64(16)
+                w0, w1, w2, w3 = ld_global_v4_u32(src_base + offset)
+                st_global_v4_u32(dst_base + offset, w0, w1, w2, w3)
+
+
 class PackFp8KvPlane:
     """Qwen's per-token/head FP8 contract with a planar, aligned storage owner."""
 

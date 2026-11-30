@@ -440,6 +440,9 @@ class MimoGqaAttention:
             # Power-of-two CTA widths divide the K/V vector loads; extra M
             # rows are masked by the existing tokens*group predicates.
             self.qk_warps = max(2, 1 << (self.qk_warps - 1).bit_length())
+        if self.int_layout is not None and (self.head >= 256 or self.v_head >= 256):
+            # Wide K1 raw + widened SMEM tiles exceed the 101,376 B opt-in limit at N=64.
+            self.tile_n = min(self.tile_n, 32)
         self.tile_m = 16 * self.qk_warps
         self.pv_warps = 4 * self.qk_warps
         self.threads = 32 * self.pv_warps

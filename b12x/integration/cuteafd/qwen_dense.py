@@ -14,6 +14,8 @@ import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64
 
+from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS
+
 from ._common import QWEN35_9B, QwenDenseGeometry, Operand, Scalar, compile_program
 from ._fp8_weights import projection
 from ._mimo_kernels import MAX_SPLITS, MimoGqaAttention, MimoSplitMerge
@@ -153,12 +155,14 @@ class _FullAttention:
         # Large programs serve one contiguous prefill; decode keeps mixed-lane
         # queries independent. Preserve the existing BF16 reduction geometry.
         tokens = 1
-        if kv_format == "fp8" and max_rows > 64:
+        if (kv_format == "fp8" or kv_format in GQA_INT_FORMATS) and max_rows > 64:
             tokens = 1 << (max(1, 32 // (g.heads // g.kv_heads)).bit_length() - 1)
         self.attn = MimoGqaAttention(heads=g.heads, kv_heads=g.kv_heads, tokens=tokens,
             window=0, paged=True, sink=False, direct=False, softmax_scale=g.softmax_scale,
             page_rows=g.page_rows, head=g.head_dim, v_head=g.head_dim,
-            kv8="e4m3" if kv_format == "fp8" else None, kv_group=0)
+            kv8="e4m3" if kv_format == "fp8" else None,
+            kv_group=64 if kv_format in GQA_INT_FORMATS else 0,
+            kv_int=kv_format if kv_format in GQA_INT_FORMATS else None)
         self.merge = MimoSplitMerge(heads=g.heads, v_head=g.head_dim, empty_rows_zero=True)
 
     def key(self) -> tuple:
@@ -180,7 +184,7 @@ class _FullAttention:
 
 def compile_qwen_dense_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_rows: int, max_splits: int = 32,
                                      kv_format: str = "bf16"):
-    """Unrestricted causal paged GQA over BF16 or per-head E4M3 records.
+    """Unrestricted causal paged GQA over BF16, per-head E4M3, or K3 integer records.
 
     Compact records use the shared MiMo reader: on-chip reconstruction only,
     with no global BF16 shadow or context-sized widening allocation.

@@ -1,10 +1,11 @@
-"""MSA paged GQA pointer ABI: FP8 planar KV, D128, 16 Q heads per KV head.
+"""MSA paged GQA pointer ABI: FP8, BF16, or K3 integer planar KV, D128, 16 Q heads per KV head.
 
 Selections retain a fixed [kv_heads,max_rows,16] allocation. pool_pages must fit
 signed Int32; physical page offsets use Int64. Cache pages contain 64
-rows; each selected 128-token block addresses two logical pages. Each token's
-record stores E4M3 payloads and inline FP32 descales per KV head. Output LSE
-is base 2, as in PagedForwardKernel.
+rows; each selected 128-token block addresses two logical pages. FP8 records store
+E4M3 payloads and inline FP32 descales per KV head; BF16 stores [pages,64,kv_heads,128]
+native planes; K3 integers use K1 planar records. Output LSE is base 2, as in
+PagedForwardKernel.
 """
 from __future__ import annotations
 
@@ -53,6 +54,8 @@ class _Attention:
         self.int_layouts = None
         if kv_format == "fp8":
             self.record_bytes = self.value_record_bytes = fp8_kv_plane_bytes(kv_heads, 128)
+        elif kv_format == "bf16":
+            self.record_bytes = self.value_record_bytes = kv_heads * 256
         elif kv_format in GQA_INT_FORMATS:
             kfmt, _, vfmt = kv_format.partition(":")
             self.int_layouts = (gqa_record_layout(kv_heads, 128, 0, kfmt),
@@ -60,7 +63,9 @@ class _Attention:
             self.record_bytes, self.value_record_bytes = (l.record_bytes for l in self.int_layouts)
         else:
             raise ValueError(f"unsupported MiniMax KV format {kv_format!r}")
+        bf16 = kv_format == "bf16"
         integer = self.int_layouts is not None
+        native16 = integer or bf16
         self.work, self.offsets, self.nbytes = _layout(max_rows, max_batch, mode, query_heads, kv_heads)
         union = mode == "extend"
         self.tokens = 8 if union else 1
@@ -71,16 +76,16 @@ class _Attention:
             num_mma_d_qk=8, num_mma_d_vo=8, num_warps_q=4 if union else 1,
             num_warps_kv=1 if union else 4, num_threads=128,
             head_dim_qk=128, head_dim_vo=128, upcast_stride_q=16,
-            upcast_stride_k=16 if integer else 8, upcast_stride_v=16 if integer else 8, upcast_stride_o=16,
-            q_dtype=torch.bfloat16, kv_dtype=torch.bfloat16 if integer else torch.float8_e4m3fn, o_dtype=torch.bfloat16,
+            upcast_stride_k=16 if native16 else 8, upcast_stride_v=16 if native16 else 8, upcast_stride_o=16,
+            q_dtype=torch.bfloat16, kv_dtype=torch.bfloat16 if native16 else torch.float8_e4m3fn, o_dtype=torch.bfloat16,
             q_smem_bytes=(128 if union else 16) * 256, shared_storage_bytes=65536,
             max_smem_per_sm=102400, num_ctas_per_sm=1, max_smem_per_threadblock=101376)
         self.forward = PagedForwardKernel(cutlass.BFloat16,
-            cutlass.BFloat16 if integer else cutlass.Float8E4M3FN,
-            cutlass.BFloat16 if integer else cutlass.Uint8, cutlass.BFloat16, traits=traits,
+            cutlass.BFloat16 if native16 else cutlass.Float8E4M3FN,
+            cutlass.BFloat16 if native16 else cutlass.Uint8, cutlass.BFloat16, traits=traits,
             msa_block_sparse=True, msa_union_tile=union, page_size=64,
-            inline_scale_offsets=None if integer else (64 * kv_heads * 128, 64 * kv_heads * 128),
-            inline_scale_stride=None if integer else self.record_bytes - kv_heads * 128,
+            inline_scale_offsets=None if native16 else (64 * kv_heads * 128, 64 * kv_heads * 128),
+            inline_scale_stride=None if native16 else self.record_bytes - kv_heads * 128,
             int_plane_layouts=self.int_layouts)
 
     @cute.jit
@@ -123,13 +128,19 @@ class _Attention:
                                   stride=(64 * self.record_bytes, self.record_bytes, 0, 1))
             vl = cute.make_layout((Int32(pool_pages), 64, self.kv_heads, 128),
                                   stride=(64 * self.value_record_bytes, self.value_record_bytes, 0, 1))
+            k = cute.recast_tensor(cute.make_tensor(key_cache, kl), cutlass.Uint8)
+            v = cute.recast_tensor(cute.make_tensor(value_cache, vl), cutlass.Uint8)
+        elif const_expr(self.kv_format == "bf16"):
+            kl = cute.make_layout((Int32(pool_pages), 64, self.kv_heads, 128),
+                                  stride=(64 * self.kv_heads * 128, self.kv_heads * 128, 128, 1))
+            k = cute.make_tensor(key_cache, kl)
+            v = cute.make_tensor(value_cache, kl)
         else:
             kl = cute.make_layout((Int32(pool_pages), 64, self.kv_heads, 128),
                                   stride=(64 * self.record_bytes, self.kv_heads * 128, 128, 1))
-            vl = kl
-        # Raw-pointer lowering erases byte signedness; restore it at the adapter boundary.
-        k = cute.recast_tensor(cute.make_tensor(key_cache, kl), cutlass.Uint8)
-        v = cute.recast_tensor(cute.make_tensor(value_cache, vl), cutlass.Uint8)
+            # Raw-pointer lowering erases byte signedness; restore it at the adapter boundary.
+            k = cute.recast_tensor(cute.make_tensor(key_cache, kl), cutlass.Uint8)
+            v = cute.recast_tensor(cute.make_tensor(value_cache, kl), cutlass.Uint8)
         dummy_float = self._tensor(cute.recast_ptr(zeros, dtype=cutlass.Float32), (1,), (1,))
         dummy_desc = self._tensor(cute.recast_ptr(zeros, dtype=Int64), (1,), (1,))
         self.forward(
@@ -207,20 +218,31 @@ class _Attention:
                                     count += 1
                                 else:
                                     masks[base + found] = masks[base + found] | Int32(1 << token)
+            if count == Int32(0):
+                blocks[base] = Int32(-1)
+                masks[base] = Int32(0)
             counts[Int64(wi) * self.kv_heads + head] = count
 
 
 def compile_minimax_attention_aot(*, max_rows, max_batch, mode="decode", query_heads=64, kv_heads=4, kv_format="fp8"):
     launch = _Attention(int(max_rows), int(max_batch), mode, query_heads, kv_heads, kv_format)
     legacy = kv_format == "fp8"
+    bf16 = kv_format == "bf16"
     if legacy:
         record_bytes = value_bytes = (kv_heads * 132 + 15) // 16 * 16
+    elif bf16:
+        record_bytes = value_bytes = kv_heads * 256
     else:
         record_bytes, value_bytes = launch.record_bytes, launch.value_record_bytes
+    cache_dtype = torch.bfloat16 if bf16 else torch.uint8
+    key_shape = (f"[pool_pages,64,{kv_heads},128]" if bf16 else
+                 f"[pool_pages,64,{record_bytes}]" + (" scaled E4M3 records" if legacy else ""))
+    value_shape = (f"[pool_pages,64,{kv_heads},128]" if bf16 else
+                   f"[pool_pages,64,{value_bytes}]" + (" scaled E4M3 records" if legacy else ""))
     operands = (
         Operand("query", torch.bfloat16, f"[rows,{query_heads},128]"),
-        Operand("key_cache", torch.uint8, f"[pool_pages,64,{record_bytes}]" + (" scaled E4M3 records" if legacy else "")),
-        Operand("value_cache", torch.uint8, f"[pool_pages,64,{value_bytes}]" + (" scaled E4M3 records" if legacy else "")),
+        Operand("key_cache", cache_dtype, key_shape),
+        Operand("value_cache", cache_dtype, value_shape),
         Operand("page_table", torch.int32, "[batch,table_stride]", align=4),
         Operand("cache_lengths", torch.int32, "[batch] including appended queries", align=4),
         Operand("cu_seqlens_q", torch.int32, "[batch+1] packed query offsets; decode arange", align=4),
