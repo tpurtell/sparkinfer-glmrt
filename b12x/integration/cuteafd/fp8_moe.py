@@ -998,7 +998,7 @@ class _StreamNvfp4DynRoute:
             # GB10 Inkling TP4 prefill stages its native K576 as 256 + 256 + 64.
             # The final masked load keeps packed weight and scale strides exact.
             inkling_rank = (h, i, e, k) == (4608, 576, 384, 8)
-            down_k = 256 if inkling_rank and max_rows == 4096 and input_kind == "nvfp4" and _sm121() else None
+            down_k = 256 if inkling_rank and max_rows == 4096 and _sm121() else None
             self.down = StreamNvfp4LinearDyn(n=h, k=i, experts=e, live_min=17, k_block=down_k)
             self.small_down = tuple(StreamNvfp4LinearDyn(n=h, k=i, experts=e, tile_m=16, tile_n=n,
                                                          live_max=16, k_block=down_k)
