@@ -130,6 +130,9 @@ class InklingGqaAttention(MimoGqaAttention):
                          direct=direct, softmax_scale=softmax_scale, page_rows=page_rows, ring_rows=ring_rows,
                          head=128, v_head=128, kv_warps=kv_warps,
                          kv_int=kv_format if kv_format in GQA_INT_FORMATS else None)
+        # Inkling's kernel allocates full (2, tile_n) key_pos and _qk_bias_softmax always
+        # consumes key_pos[buf, col] on boundary/partial tiles, so _resolve must populate it.
+        self.scalar_key_bounds = False
         self.kv_format = kv_format
         if kv_format not in (("bf16", "fp8", *GQA_INT_FORMATS) if paged else ("bf16", "i8")):
             raise ValueError("unsupported Inkling global/local KV format")
@@ -183,7 +186,7 @@ class InklingGqaAttention(MimoGqaAttention):
         )
 
     def key(self) -> tuple:
-        return (*super().key(), "inkling2_cache_v11", self.extent, self.kv_format, self.per_row_splits, self.split_chunk)
+        return (*super().key(), "inkling2_cache_v12", self.extent, self.kv_format, self.per_row_splits, self.split_chunk)
 
     def _int_plane_unaliased(self, is_k: cutlass.Constexpr) -> bool:
         if self.pipe_kv or self.int_layout is None:
