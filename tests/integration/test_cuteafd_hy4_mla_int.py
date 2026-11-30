@@ -343,13 +343,18 @@ def test_hy4_rejects_unsupported_rope_formats_and_canonicalizes() -> None:
 
 
 @pytest.mark.parametrize("kv_cache", INT_FORMATS)
-def test_hy4_dsa_partial_fails_closed_for_int_kv(kv_cache: str) -> None:
-    """Hy4 TP2 DSA context-split partial must fail closed on int KV until K4 parameterizes it."""
+def test_hy4_dsa_partial_uses_frozen_int_layout(kv_cache: str, monkeypatch) -> None:
+    """K4 replaces the temporary K2 rejection with the shared integer reader."""
+    from b12x.integration.cuteafd import hy4_mla
+
     g = Hy4MlaGeometry(heads=32, window_size=None, kv_cache=kv_cache)
-    with pytest.raises(ValueError, match="int kv_cache"):
-        _Hy4DsaPartial(g, head_begin=0, head_count=16, num_splits=16)
-    with pytest.raises(ValueError, match="int kv_cache"):
-        compile_hy4_mla_dsa_partial_aot(g, max_rows=64, head_begin=0, head_count=16, num_splits=16)
+    core = _Hy4DsaPartial(g, head_begin=0, head_count=16, num_splits=16)
+    assert core.forward.kv_record_layout == g.kv_layout
+    monkeypatch.setattr(hy4_mla, "compile_program", lambda launch, **kw: kw)
+    p = compile_hy4_mla_dsa_partial_aot(g, max_rows=64, head_begin=0, head_count=16, num_splits=16)
+    cache = next(o for o in p["operands"] if o.name == "kv_cache")
+    assert cache.dtype == torch.uint8 and cache.shape == f"[pool_tokens,{g.record_bytes}]"
+    assert p["geometry"]["record_bytes"] == g.record_bytes
 
 
 @torch.inference_mode()

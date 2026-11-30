@@ -1851,10 +1851,6 @@ class _Hy4DsaPartial:
         num_splits: int,
         heads_per_tile: int = 8,
     ):
-        if g.is_int_kv:
-            raise ValueError(
-                f"Hy4 DSA partial does not support int kv_cache={g.kv_cache!r} yet (deferred to K4)"
-            )
         self.g = g
         self.begin = int(head_begin)
         self.heads = int(head_count)
@@ -1875,6 +1871,7 @@ class _Hy4DsaPartial:
             window_size=None,
             noncausal_block=False,
             ds_mla_record=(g.kv_cache == "fp8"),
+            kv_record_layout=g.kv_layout if g.is_int_kv else None,
             dynamic_split_chunks=True,
             singleton_requests=True,
         )
@@ -4234,10 +4231,6 @@ def compile_hy4_mla_dsa_partial_aot(
     ``active_splits`` is clamped to ``[2, num_splits]`` at launch so base-2 partial LSE is always
     emitted. Empty rows (``cache_seqlens[r] == 0``) produce zero output and ``-inf`` LSE.
     """
-    if g.is_int_kv:
-        raise ValueError(
-            f"Hy4 DSA partial does not support int kv_cache={g.kv_cache!r} yet (deferred to K4)"
-        )
     if g.heads not in (32, 64) or g.window_size is not None:
         raise ValueError("Hy4 DSA partial requires 32-head or 64-head full-context DSA geometry")
     half = g.heads // 2
@@ -4259,8 +4252,8 @@ def compile_hy4_mla_dsa_partial_aot(
         Operand("query", torch.bfloat16, f"[rows,{g.heads},576]"),
         Operand(
             "kv_cache",
-            torch.uint8 if g.kv_cache == "fp8" else torch.bfloat16,
-            "[pool_tokens,656]" if g.kv_cache == "fp8" else "[pool_tokens,576]",
+            torch.bfloat16 if g.kv_cache == "bf16" else torch.uint8,
+            "[pool_tokens,576]" if g.kv_cache == "bf16" else f"[pool_tokens,{g.record_bytes}]",
         ),
         Operand("page_table", torch.int32, "[rows,page_table_width]", align=4),
         Operand("cache_seqlens", torch.int32, "[rows]", align=4),
@@ -4271,7 +4264,7 @@ def compile_hy4_mla_dsa_partial_aot(
     )
     return compile_program(
         launch,
-        name=f"hy4_mla_dsa_partial_{g.kv_cache}_h{head_begin}",
+        name=f"hy4_mla_dsa_partial_{g.kv_cache_tag}_h{head_begin}",
         operands=operands,
         scalars=(Scalar("rows"), Scalar("page_table_width", "int64"), Scalar("active_splits")),
         key=(
@@ -4300,6 +4293,7 @@ def compile_hy4_mla_dsa_partial_aot(
             "page_size": 1,
             "row_chunk_size": launch.row_chunk_size,
             "lse_base": 2,
+            **({"record_bytes": g.record_bytes} if g.is_int_kv else {}),
         },
         scratch={"scratch": launch.scratch_bytes},
         doc=compile_hy4_mla_dsa_partial_aot.__doc__,

@@ -177,7 +177,7 @@ def compile_kimi_sparse_mla_partial_aot(g=None, *, max_rows=64, head_begin=0, ro
              + (() if chunk is None else ("row-chunks", min(int(max_rows), chunk)))),
         geometry={**vars(g), "max_rows": int(max_rows), "topk": 2048,
                   "head_begin": head_begin, "head_count": 48, "num_splits": 16,
-                  "page_size": 1, "lse_base": 2,
+                  "page_size": 1, "lse_base": 2, "record_bytes": g.record_bytes,
                   **({} if chunk is None else {"row_chunk_size": min(int(max_rows), chunk)})},
         scratch={"scratch": launch.scratch_bytes}, doc=compile_kimi_sparse_mla_partial_aot.__doc__)
 
