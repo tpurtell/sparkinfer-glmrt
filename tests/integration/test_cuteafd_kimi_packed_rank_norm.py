@@ -28,6 +28,7 @@ def test_packed_rank_norm_cache_abi(monkeypatch, kv_cache, record_bytes, heads, 
     assert abi["geometry"]["norm_eps"] == eps
     assert [o.name for o in abi["operands"]] == ["qkv", "q_norm", "kv_norm", "slots", "q_resid", "cache"]
     cache = abi["operands"][-1]
+    assert cache == kimi_mla.kimi_mla_packed_rank_norm_cache_operand(g)
     assert cache.dtype == (torch.bfloat16 if kv_cache == "bf16" else torch.uint8)
     width = 576 if kv_cache == "bf16" else record_bytes
     assert cache.shape == f"[pages,64,{width}]"

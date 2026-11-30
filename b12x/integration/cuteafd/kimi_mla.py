@@ -738,6 +738,14 @@ def compile_kimi_mla_stock_qkv_aot(*, max_rows):
         geometry={"hidden": 7168, "qkv_width": 2112, "max_rows": max_rows})
 
 
+def kimi_mla_packed_rank_norm_cache_operand(g: KimiMlaGeometry) -> Operand:
+    """Static F4 packed-writer cache ABI, shared by catalog planning and compilation."""
+    from dataclasses import replace
+    if type(g) is not KimiMlaGeometry:
+        raise ValueError("packed target rank norm requires KimiMlaGeometry (NoPE)")
+    return replace(_kv_cache_operand(g, "inout"), name="cache")
+
+
 def compile_kimi_mla_packed_rank_norm_aot(g=KimiMlaGeometry(), *, max_rows=4096):
     """Replicated rank writer over contiguous [q_a|kv_a] BF16 projection rows.
 
@@ -754,7 +762,7 @@ def compile_kimi_mla_packed_rank_norm_aot(g=KimiMlaGeometry(), *, max_rows=4096)
         Operand("kv_norm", torch.bfloat16, "[512]"),
         Operand("slots", torch.int64, "[rows]", align=8),
         Operand("q_resid", torch.bfloat16, "[rows,1536]", "out"),
-        replace(_kv_cache_operand(g, "inout"), name="cache"))
+        kimi_mla_packed_rank_norm_cache_operand(g))
     return compile_program(_RankNormPack(g), name="kimi_mla_packed_rank_norm", operands=operands,
         scalars=(Scalar("rows"),), key=(g.norm_eps, g.kv_cache, max_rows),
         geometry={"q_lora_rank": 1536, "kv_lora_rank": 512, "page_rows": 64, "qkv_width": 2112,
