@@ -3340,7 +3340,9 @@ class MHCFinalizeGramKernel:
         active_source_splits: int = 0,
         lagged_mix: bool = False,
         lagged_prepared: bool = False,
+        eps_outside_sqrt: bool = False,
     ):
+        self.eps_outside_sqrt = bool(eps_outside_sqrt)
         self.lagged_prepared = bool(lagged_prepared)
         if self.lagged_prepared and (
             not lagged_mix or compact_partials or single_cta or active_source_splits not in (0, _source_tiles_for_hidden(hidden_size))
@@ -3443,6 +3445,14 @@ class MHCFinalizeGramKernel:
                 f"hidden_size={self.hidden_size} must be divisible by "
                 f"2 * vectorized finalize threads={2 * self.num_threads}"
             )
+
+    @cute.jit
+    def _projection_inv_rms(self, square_sum: Float32):
+        mean = square_sum / Float32(self.total_k)
+        if const_expr(self.eps_outside_sqrt):
+            return Float32(1.0) / (cute.math.sqrt(mean) + Float32(self.rms_eps))
+        else:
+            return cute.math.rsqrt(mean + Float32(self.rms_eps), fastmath=True)
 
     @cute.jit
     def __call__(
@@ -3678,11 +3688,7 @@ class MHCFinalizeGramKernel:
         if const_expr(self.single_cta):
             lane = tidx % Int32(32)
             if tidx == Int32(0):
-                s_post[0] = cute.math.rsqrt(
-                    Float32(source_values[0]) / Float32(self.total_k)
-                    + Float32(self.rms_eps),
-                    fastmath=True,
-                )
+                s_post[0] = self._projection_inv_rms(Float32(source_values[0]))
             cute.arch.sync_threads()
 
             mix_value = Float32(0.0)
@@ -3795,10 +3801,7 @@ class MHCFinalizeGramKernel:
             )
             for mix in cutlass.range_constexpr(_MIXES):
                 mixes[mix] = Float32(sums[mix + 1])
-            inv_rms = cute.math.rsqrt(
-                total_sqsum / Float32(self.total_k) + Float32(self.rms_eps),
-                fastmath=True,
-            )
+            inv_rms = self._projection_inv_rms(total_sqsum)
             for mix in cutlass.range_constexpr(_MIXES):
                 mixes[mix] = mixes[mix] * inv_rms
 
