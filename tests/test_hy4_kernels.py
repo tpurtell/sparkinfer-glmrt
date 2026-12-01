@@ -1427,8 +1427,8 @@ def test_hy4_mla_dsa_fp8_row_invariant_1_to_64(heads: int, q_lora_rank: int, seq
         assert torch.equal(out_l[0], ref_l[0]), f"dsa_fp8 H={heads} q_lora={q_lora_rank} L={seq_len} lse diverged at rows={rows}"
 
 
-def test_hy4_mla_tp2_fast_gate_and_swa_extend_branches():
-    """Hy4-flash TP2 (16H DSA / 32H SWA) enables the fast MLA path and matches F32 across all SWA extend branches."""
+def test_hy4_mla_tp2_fast_gate_and_swa_extend_oracle():
+    """Hy4-flash TP2 (16H DSA / 32H SWA) enables the fast MLA path and matches F32 across SWA extend widths."""
     for g in (
         Hy4MlaGeometry(heads=16, q_lora_rank=1024, window_size=None, kv_cache="fp8"),
         Hy4MlaGeometry(heads=32, q_lora_rank=1024, window_size=512, kv_cache="fp8"),
@@ -1447,8 +1447,7 @@ def test_hy4_mla_tp2_fast_gate_and_swa_extend_branches():
     theta = 10_000.0
     inv_freq = (1.0 / (theta ** (torch.arange(0, 64, 2, dtype=torch.float32, device=dev) / 64.0))).contiguous()
 
-    # Exercise all 3 _Hy4Attention swa_extend branches on SM120/SM121:
-    # rows=8 (fwd_swa_2wg), rows=64 (fwd_h16 on SM120 / fwd_h32 on SM121), rows=256 (fwd_h32).
+    # Exercise SWA extend at former dispatch boundaries on SM120/SM121.
     prog_pack = compile_hy4_mla_rank_norm_pack_aot(g)
     prog_q = compile_hy4_mla_q_absorb_aot(g)
     prog_attn = compile_hy4_mla_attention_aot(g, max_rows=512, max_context=2048, mode="extend", page_size=64)

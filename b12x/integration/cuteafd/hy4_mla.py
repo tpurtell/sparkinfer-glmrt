@@ -67,7 +67,6 @@ from b12x._lib.intrinsics import (
     st_shared_v4_u32,
     store_bf16x2,
 )
-from b12x._lib.utils import runtime_num_sm
 from b12x.attention._shared.kv_int_quant import (
     MlaRecordLayout,
     canonical_mla_kv_cache,
@@ -3944,14 +3943,13 @@ class _Hy4Attention:
         self.use_fast_fp8 = g.kv_layout.content_fmt in ("fp8", "i8", "i4") and _use_fast_mla(g)
         if self.use_fast_fp8:
             self.has_h32 = (g.heads >= 32 and g.heads % 32 == 0)
-            self.has_swa_2wg = (self.page_size == 64 and self.splits == 1 and g.heads % 8 == 0)
             self.fwd_h16 = (
                 _Hy4Fp8MlaForward(
                     num_heads=g.heads, hpb=16, bi=32, page_size=self.page_size,
                     window_size=g.window_size, max_splits=self.splits,
                     kv_layout=g.kv_layout,
                 )
-                if (self.page_size != 1 or not self.has_h32) else None
+                if (not self.has_h32 or (self.page_size != 1 and self.splits > 1)) else None
             )
             self.fwd_h32 = (
                 _Hy4Fp8MlaForward(
@@ -3960,13 +3958,6 @@ class _Hy4Attention:
                     kv_layout=g.kv_layout,
                 )
                 if self.has_h32 else None
-            )
-            self.fwd_swa_2wg = (
-                _Hy4Swa2WgForward(
-                    num_heads=g.heads, page_size=self.page_size, window_size=g.window_size,
-                    kv_layout=g.kv_layout,
-                )
-                if self.has_swa_2wg else None
             )
             self.merge = _Hy4MergeKernel(num_splits=self.splits, value_dim=512) if self.splits > 1 else None
         else:
@@ -4061,8 +4052,6 @@ class _Hy4Attention:
                             self.merge(po, pl, out, lse_out, eff, stream)
                 else:
                     # SWA-512 (page_size=64): decode (splits>1) or extend (splits=1).
-                    h8_tiles: cutlass.Constexpr = g.heads // 8
-                    h16_tiles: cutlass.Constexpr = g.heads // 16
                     if cutlass.const_expr(self.splits > 1):
                         # swa_decode: one fixed split-K (4) across every decode/verify width
                         # (rows 1..64) so decode and verify share one reduction order.
@@ -4079,15 +4068,10 @@ class _Hy4Attention:
                         if eff > Int32(1):
                             self.merge(po, pl, out, lse_out, eff, stream)
                     else:
-                        sm_count = runtime_num_sm()
-                        # swa_extend: 2-WG hpb=8 (1 wave up to sm_count/8 rows, e.g. rows=2..16 on SM120),
-                        # hpb=16 (up to sm_count/4 rows, e.g. rows=32), hpb=32 above (rows=64 and prefill).
-                        if cutlass.const_expr(self.has_swa_2wg) and rows * Int32(h8_tiles) <= sm_count:
-                            self.fwd_swa_2wg(
-                                query, kv_cache, table, lengths, cu, out, lse_out,
-                                scale_log2, page_table_width, rows, batch, stream,
-                            )
-                        elif cutlass.const_expr(self.has_h32) and rows * Int32(h16_tiles) > sm_count:
+                        # SWA extend uses one static reduction order for every batch
+                        # width. Selecting on live rows changes QK accumulation
+                        # (h16 split-K versus h32 unsplit) for identical requests.
+                        if cutlass.const_expr(self.has_h32):
                             self.fwd_h32(
                                 query, kv_cache, table, lengths, cu, out, lse_out, po, pl,
                                 scale_log2, page_table_width, rows, batch, Int32(1), stream,
