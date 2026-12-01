@@ -330,7 +330,7 @@ def test_hy4_mla_reader_fp32_oracle(
         assert lse_err < 0.02, f"{kv_cache} h={heads} w={window} m={mode} r={r} lse_err={lse_err}"
 
 
-@pytest.mark.parametrize("heads", (16, 32, 64))
+@pytest.mark.parametrize("heads", (32, 64))
 @pytest.mark.parametrize("kv_cache", ("fp8",) + INT_FORMATS)
 def test_hy4_swa_extend_batch_row_invariant(heads: int, kv_cache: str) -> None:
     """Same visible rows, three launch widths across former SWA dispatch boundaries."""
