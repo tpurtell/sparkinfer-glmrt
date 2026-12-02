@@ -63,3 +63,23 @@ def test_situ_reference_matches_kimi_k3_beta_scaled_contract() -> None:
     expected = situ_gate * situ_up
     torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
     assert torch.isfinite(actual).all()
+
+@pytest.mark.parametrize("n64_repacked", [False, True])
+def test_situ_dynamic_w4a8_forwards_native_repack_metadata(n64_repacked: bool) -> None:
+    """Both factory-emitted layouts preserve SiTU and the base N64 contract."""
+    from b12x.moe._shared.kernels.situ import MoEDynamicKernelSitu
+
+    kernel = MoEDynamicKernelSitu(
+        sf_vec_size=16,
+        mma_tiler_mn=(16, 128),
+        quant_recipe="w4a8_mx",
+        w4a8_repacked=True,
+        w4a8_n64_repacked=n64_repacked,
+        w4a8_n64_tail=n64_repacked,
+        materialize_intermediate=n64_repacked,
+    )
+    assert kernel.activation == SITU
+    assert kernel.w4a8_repacked
+    assert kernel.w4a8_n64_repacked is n64_repacked
+    assert kernel.w4a8_n64_tail is n64_repacked
+    assert kernel.w4a8_m16_materialized is n64_repacked
