@@ -29,6 +29,7 @@ from b12x.attention._shared.kv_int_quant import pack_mla_record_torch, parse_mla
 from b12x.attention._shared.mla.reference import pack_mla_kv_cache_reference
 from b12x.attention.dsv4_compressor._cute import main_page_bytes
 from b12x.integration.cuteafd._common import exportable_compilation
+from b12x.integration.cuteafd.ernie55_compressor import compile_ernie55_compressor_pool_aot
 from b12x.integration.cuteafd.ernie55_hca import compile_ernie55_hca_aot
 from b12x.integration.cuteafd.ernie55_mla_dsa import (
     HEADS,
@@ -181,6 +182,7 @@ def run_resource_audit(mla_formats: tuple[str, ...]) -> list[dict[str, object]]:
     ] + [
         ("ernie55_hca_h32", lambda: compile_ernie55_hca_aot(heads=32)),
         ("ernie55_hca_h64", lambda: compile_ernie55_hca_aot(heads=64)),
+        ("ernie55_compressor_pool", lambda: compile_ernie55_compressor_pool_aot()),
     ]
     for label, fn in targets:
         for res in _dump_resources(fn, label):
@@ -276,6 +278,12 @@ def bench_mla_attention(
     sink = torch.randn((HEADS,), dtype=torch.bfloat16, device=dev) * 0.3
     latent_all = torch.empty((max_rows, HEADS, 512), dtype=torch.bfloat16, device=dev)
     lse_all = torch.empty((max_rows, HEADS), dtype=torch.float32, device=dev)
+    prog_ref = compile_ernie55_mla_attention_aot(kind=formats[0])
+    mla_scratch = (
+        torch.empty((prog_ref.scratch_bytes(max_rows)["scratch"],), dtype=torch.uint8, device=dev)
+        if "scratch" in prog_ref.scratch
+        else None
+    )
 
     print("\n### ERNIE 5.5 Flash MLA-DSA Attention (`ernie55_mla_attention_*`)", flush=True)
     print(
@@ -326,9 +334,16 @@ def bench_mla_attention(
                     q_sub = query_all[:rows]
                     lat_sub = latent_all[:rows]
                     lse_sub = lse_all[:rows]
-                    fn = lambda qs=q_sub, sel=selected, lens=lengths, lo=lat_sub, ls=lse_sub, r=rows: prog.launch(
-                        qs, cache, sel, lens, sink, lo, ls, scalars=(r,)
-                    )
+                    if "scratch" in prog.scratch:
+                        sc_bytes = prog.scratch_bytes(rows)["scratch"]
+                        sc_sub = mla_scratch[:sc_bytes] if mla_scratch is not None and mla_scratch.numel() >= sc_bytes else torch.empty((sc_bytes,), dtype=torch.uint8, device=dev)
+                        fn = lambda qs=q_sub, sel=selected, lens=lengths, lo=lat_sub, ls=lse_sub, sc=sc_sub, r=rows: prog.launch(
+                            qs, cache, sel, lens, sink, lo, ls, sc, scalars=(r,)
+                        )
+                    else:
+                        fn = lambda qs=q_sub, sel=selected, lens=lengths, lo=lat_sub, ls=lse_sub, r=rows: prog.launch(
+                            qs, cache, sel, lens, sink, lo, ls, scalars=(r,)
+                        )
                     med_us, min_us, mean_us = _time_graph_us(
                         fn, flush_buf=flush_buf, warmup=warmup, iters=iters
                     )
@@ -409,6 +424,11 @@ def bench_hca(
 
     for heads in heads_list:
         prog = compile_ernie55_hca_aot(heads=heads)
+        hca_scratch = (
+            torch.empty((prog.scratch_bytes(max_rows)["scratch"],), dtype=torch.uint8, device=dev)
+            if "scratch" in prog.scratch
+            else None
+        )
         q_all = torch.randn((max_rows, heads, 512), dtype=torch.bfloat16, device=dev) * 0.25
         sink = torch.randn((heads,), dtype=torch.float32, device=dev) * 0.3
         out_all = torch.empty((max_rows, heads, 512), dtype=torch.bfloat16, device=dev)
@@ -452,9 +472,16 @@ def bench_hca(
                     q_sub = q_all[:rows]
                     out_sub = out_all[:rows]
                     lse_sub = lse_all[:rows]
-                    fn = lambda qs=q_sub, ps=positions, sids=seq_ids, sw=swa_slots, oo=out_sub, ls=lse_sub, r=rows: prog.launch(
-                        qs, ps, sids, comp_pages, comp_cache, sw, swa_cache, sink, oo, ls, scalars=(r, table_stride)
-                    )
+                    if "scratch" in prog.scratch:
+                        sc_bytes = prog.scratch_bytes(rows)["scratch"]
+                        sc_sub = hca_scratch[:sc_bytes]
+                        fn = lambda qs=q_sub, ps=positions, sids=seq_ids, sw=swa_slots, oo=out_sub, ls=lse_sub, sc=sc_sub, r=rows: prog.launch(
+                            qs, ps, sids, comp_pages, comp_cache, sw, swa_cache, sink, oo, ls, sc, scalars=(r, table_stride)
+                        )
+                    else:
+                        fn = lambda qs=q_sub, ps=positions, sids=seq_ids, sw=swa_slots, oo=out_sub, ls=lse_sub, r=rows: prog.launch(
+                            qs, ps, sids, comp_pages, comp_cache, sw, swa_cache, sink, oo, ls, scalars=(r, table_stride)
+                        )
                     med_us, min_us, mean_us = _time_graph_us(
                         fn, flush_buf=flush_buf, warmup=warmup, iters=iters
                     )
@@ -554,12 +581,80 @@ def bench_rank_pack(
     return results
 
 
+def bench_hca_pool(
+    concurrencies: tuple[int, ...],
+    q_widths: tuple[int, ...],
+    contexts: tuple[int, ...],
+    *,
+    flush_buf: torch.Tensor | None,
+    warmup: int,
+    iters: int,
+) -> list[dict[str, object]]:
+    dev = torch.device("cuda")
+    results: list[dict[str, object]] = []
+    max_c = max(concurrencies)
+    max_q = max(q_widths)
+    max_rows = max_c * max_q
+    comp_page_bytes = main_page_bytes(128)
+
+    prog = compile_ernie55_compressor_pool_aot()
+    kv = torch.randn((max_rows, 512), dtype=torch.bfloat16, device=dev) * 0.4
+    gate = torch.randn((max_rows, 512), dtype=torch.bfloat16, device=dev) * 0.4
+    ape = torch.randn((128, 512), dtype=torch.float32, device=dev) * 0.2
+    norm = torch.randn((512,), dtype=torch.bfloat16, device=dev) * 0.2 + 1.0
+    phase = torch.randn((max(contexts) + 128, 64), dtype=torch.float32, device=dev)
+    kv_state = torch.randn((max_c, 256, 512), dtype=torch.float32, device=dev) * 0.3
+    sc_state = torch.randn((max_c, 256, 512), dtype=torch.float32, device=dev) * 0.3
+    comp_cache = torch.empty((max_c * 4, comp_page_bytes), dtype=torch.uint8, device=dev)
+
+    print("\n### ERNIE 5.5 Flash HCA Compressor Pool (`ernie55_compressor_pool`)", flush=True)
+    print(f"{'C':>3} {'Q':>2} {'Rows':>4} {'Ctx':>6} {'Med_us':>8} {'Min_us':>8}", flush=True)
+    print("-" * 40, flush=True)
+
+    for ctx in contexts:
+        base_pos = ctx - 128 + 127
+        for c in concurrencies:
+            for q_w in q_widths:
+                rows = c * q_w
+                meta = torch.empty((rows, 5), dtype=torch.int32, device=dev)
+                for ci in range(c):
+                    r0 = ci * q_w
+                    r1 = r0 + q_w
+                    for qi in range(q_w):
+                        r = r0 + qi
+                        meta[r, 0] = base_pos - (q_w - 1 - qi)
+                        meta[r, 1] = ci
+                        meta[r, 2] = r0
+                        meta[r, 3] = r1
+                        meta[r, 4] = ci * 2 if qi == (q_w - 1) else -1
+                fn = lambda r=rows, m=meta: prog.launch(
+                    kv[:r], gate[:r], ape, norm, phase, m, kv_state, sc_state, comp_cache, scalars=(r,)
+                )
+                med_us, min_us, mean_us = _time_graph_us(
+                    fn, flush_buf=flush_buf, warmup=warmup, iters=iters
+                )
+                print(f"{c:>3} {q_w:>2} {rows:>4} {ctx:>6} {med_us:>8.2f} {min_us:>8.2f}", flush=True)
+                results.append(
+                    {
+                        "op": "hca_pool",
+                        "c": c,
+                        "q": q_w,
+                        "rows": rows,
+                        "ctx": ctx,
+                        "med_us": round(med_us, 4),
+                        "min_us": round(min_us, 4),
+                        "mean_us": round(mean_us, 4),
+                    }
+                )
+    return results
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--label", default="run")
     p.add_argument("--commit", default=None)
     p.add_argument("--json-out", type=Path, default=None)
-    p.add_argument("--sections", default="all", help="Comma list: audit,mla,hca,rank_pack or all")
+    p.add_argument("--sections", default="all", help="Comma list: audit,mla,hca,hca_pool,rank_pack or all")
     p.add_argument("--mla-formats", default="fp8,i8,i8:i8")
     p.add_argument("--hca-heads", default="64,32")
     p.add_argument("--concurrencies", default="1,4,8,16")
@@ -573,7 +668,7 @@ def main() -> None:
     args = p.parse_args()
 
     sections = (
-        {"audit", "mla", "hca", "rank_pack"}
+        {"audit", "mla", "hca", "hca_pool", "rank_pack"}
         if args.sections == "all"
         else {s.strip() for s in args.sections.split(",") if s.strip()}
     )
@@ -612,6 +707,13 @@ def main() -> None:
         payload["timings"].extend(
             bench_hca(
                 hca_heads, concurrencies, q_widths, contexts,
+                flush_buf=flush_buf, warmup=args.warmup, iters=args.iters,
+            )
+        )
+    if "hca_pool" in sections:
+        payload["timings"].extend(
+            bench_hca_pool(
+                concurrencies, q_widths, contexts,
                 flush_buf=flush_buf, warmup=args.warmup, iters=args.iters,
             )
         )

@@ -198,6 +198,55 @@ def _oracle_select_union(
     return count, padded
 
 
+def _make_valid_hca_caches(num_comp_pages: int, num_swa_slots: int, dev: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build finite valid E4M3 + BF16 RoPE + UE8M0 HCA compressed pages and SWA slots."""
+    comp_cache = torch.empty((num_comp_pages, main_page_bytes(128)), dtype=torch.uint8, device=dev)
+    c_fp8 = (torch.randn((num_comp_pages, 2, 448), dtype=torch.bfloat16, device=dev) * 0.4).to(torch.float8_e4m3fn).view(torch.uint8)
+    c_rope = (torch.randn((num_comp_pages, 2, 64), dtype=torch.bfloat16, device=dev) * 0.4).view(torch.uint8)
+    for slot in range(2):
+        comp_cache[:, slot * 576 : slot * 576 + 448] = c_fp8[:, slot]
+        comp_cache[:, slot * 576 + 448 : (slot + 1) * 576] = c_rope[:, slot]
+    comp_cache[:, 1152:].fill_(123)
+    swa_cache = torch.empty((num_swa_slots, 584), dtype=torch.uint8, device=dev)
+    swa_cache[:, :448] = (torch.randn((num_swa_slots, 448), dtype=torch.bfloat16, device=dev) * 0.4).to(torch.float8_e4m3fn).view(torch.uint8)
+    swa_cache[:, 448:576] = (torch.randn((num_swa_slots, 64), dtype=torch.bfloat16, device=dev) * 0.4).view(torch.uint8)
+    swa_cache[:, 576:584].fill_(123)
+    return comp_cache, swa_cache
+
+
+def _alloc_prog_scratch(prog, max_rows: int, dev: torch.device) -> torch.Tensor | None:
+    if "scratch" not in prog.scratch:
+        return None
+    s1 = prog.scratch_bytes(1)["scratch"]
+    s3 = prog.scratch_bytes(3)["scratch"]
+    assert s1 > 0 and s3 == 3 * s1, f"{prog.name}: non-linear scratch {s1}, {s3}"
+    return torch.full((s1 * max_rows,), 0xA5, dtype=torch.uint8, device=dev)
+
+
+def _poison_scratch(scratch: torch.Tensor | None) -> None:
+    if scratch is not None:
+        scratch.fill_(0xA5)
+
+
+def _launch_mla(prog, q, cache, sel, lens, sink, lat, lse, rows: int, scratch: torch.Tensor | None = None) -> None:
+    if "scratch" in prog.scratch:
+        assert scratch is not None
+        prog.launch(q, cache, sel, lens, sink, lat, lse, scratch, scalars=(rows,))
+    else:
+        prog.launch(q, cache, sel, lens, sink, lat, lse, scalars=(rows,))
+
+
+def _launch_hca(
+    prog, q, pos, seq_ids, pages, ccache, swa_slots, scache, sink, out, lse,
+    rows: int, table_stride: int, scratch: torch.Tensor | None = None,
+) -> None:
+    if "scratch" in prog.scratch:
+        assert scratch is not None
+        prog.launch(q, pos, seq_ids, pages, ccache, swa_slots, scache, sink, out, lse, scratch, scalars=(rows, table_stride))
+    else:
+        prog.launch(q, pos, seq_ids, pages, ccache, swa_slots, scache, sink, out, lse, scalars=(rows, table_stride))
+
+
 # =============================================================================
 # 1. MLA Rank Pack (fp8/bf16, stride 576 & poisoned stride 640, slot=-1, graph)
 # =============================================================================
@@ -722,6 +771,7 @@ def test_ernie55_mla_attention_parity_boundaries_frozen_and_graph(kind: str) -> 
     selected[3, :UNION] = perm[:UNION]
 
     prog = compile_ernie55_mla_attention_aot(kind=kind)
+    scratch = _alloc_prog_scratch(prog, max_rows, dev)
     latent = torch.full((max_rows, HEADS, 512), float("nan"), dtype=torch.bfloat16, device=dev)
     lse = torch.full((max_rows, HEADS), float("nan"), dtype=torch.float32, device=dev)
 
@@ -729,7 +779,8 @@ def test_ernie55_mla_attention_parity_boundaries_frozen_and_graph(kind: str) -> 
         for r in (1, 2, live_rows):
             latent.fill_(float("nan"))
             lse.fill_(float("nan"))
-            prog.launch(query, cache, selected, lengths, sink, latent, lse, scalars=(r,))
+            _poison_scratch(scratch)
+            _launch_mla(prog, query, cache, selected, lengths, sink, latent, lse, r, scratch)
     torch.cuda.synchronize(dev)
 
     # Tail canaries untouched; live finite.
@@ -757,16 +808,18 @@ def test_ernie55_mla_attention_parity_boundaries_frozen_and_graph(kind: str) -> 
     # CUDA graph capture/replay + in-place mutation!
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        prog.launch(query, cache, selected, lengths, sink, latent, lse, scalars=(live_rows,))
+        _launch_mla(prog, query, cache, selected, lengths, sink, latent, lse, live_rows, scratch)
     query[:live_rows].copy_(torch.randn((live_rows, HEADS, 576), dtype=torch.bfloat16, device=dev) * 0.25)
     latent.fill_(float("nan"))
     lse.fill_(float("nan"))
+    _poison_scratch(scratch)
     g.replay()
     torch.cuda.synchronize(dev)
     del g
 
     lat_e, lse_e = torch.full_like(latent, float("nan")), torch.full_like(lse, float("nan"))
-    prog.launch(query, cache, selected, lengths, sink, lat_e, lse_e, scalars=(live_rows,))
+    _poison_scratch(scratch)
+    _launch_mla(prog, query, cache, selected, lengths, sink, lat_e, lse_e, live_rows, scratch)
     torch.cuda.synchronize(dev)
     assert torch.equal(latent[:live_rows].view(torch.uint16), lat_e[:live_rows].view(torch.uint16))
     assert torch.equal(lse[:live_rows], lse_e[:live_rows])
@@ -880,9 +933,9 @@ def test_ernie55_mla_dsa_int64_big_pid_past_2gib(kind: str) -> None:
         sink = torch.randn((HEADS,), dtype=torch.bfloat16, device=dev) * 0.3
         latent = torch.full((sel_rows, HEADS, 512), float("nan"), dtype=torch.bfloat16, device=dev)
         lse = torch.full((sel_rows, HEADS), float("nan"), dtype=torch.float32, device=dev)
-        compile_ernie55_mla_attention_aot(kind=kind).launch(
-            q_attn, mla_pool, selected_mla, lengths, sink, latent, lse, scalars=(sel_rows,)
-        )
+        p_mla_hi = compile_ernie55_mla_attention_aot(kind=kind)
+        sc_mla_hi = _alloc_prog_scratch(p_mla_hi, sel_rows, dev)
+        _launch_mla(p_mla_hi, q_attn, mla_pool, selected_mla, lengths, sink, latent, lse, sel_rows, sc_mla_hi)
         torch.cuda.synchronize(dev)
 
         # Verify against independent FP32 oracle reading directly from the high MLA slice!
@@ -1008,6 +1061,7 @@ def test_ernie55_hca_and_compressor_parity_boundaries_big_pid_and_graph() -> Non
         swa_slots[2, :128] = torch.arange(10, 138, dtype=torch.int32, device=dev)
         swa_slots[3, :128] = torch.arange(10, 138, dtype=torch.int32, device=dev)
         sink = torch.randn((heads,), dtype=torch.float32, device=dev) * 0.4
+        scratch_hca = _alloc_prog_scratch(p_hca, max_r, dev)
         out = torch.full((max_r, heads, 512), float("nan"), dtype=torch.bfloat16, device=dev)
         lse = torch.full((max_r, heads), float("nan"), dtype=torch.float32, device=dev)
 
@@ -1015,7 +1069,8 @@ def test_ernie55_hca_and_compressor_parity_boundaries_big_pid_and_graph() -> Non
             for r in (1, 2, live_r):
                 out.fill_(float("nan"))
                 lse.fill_(float("nan"))
-                p_hca.launch(q_hca, pos_hca, seq_hca, comp_pages, comp_cache, swa_slots, swa_cache, sink, out, lse, scalars=(r, 4))
+                _poison_scratch(scratch_hca)
+                _launch_hca(p_hca, q_hca, pos_hca, seq_hca, comp_pages, comp_cache, swa_slots, swa_cache, sink, out, lse, r, 4, scratch_hca)
         torch.cuda.synchronize(dev)
 
         # Tail canaries untouched!
@@ -1050,15 +1105,17 @@ def test_ernie55_hca_and_compressor_parity_boundaries_big_pid_and_graph() -> Non
         if heads == 64:
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g):
-                p_hca.launch(q_hca, pos_hca, seq_hca, comp_pages, comp_cache, swa_slots, swa_cache, sink, out, lse, scalars=(live_r, 4))
+                _launch_hca(p_hca, q_hca, pos_hca, seq_hca, comp_pages, comp_cache, swa_slots, swa_cache, sink, out, lse, live_r, 4, scratch_hca)
             q_hca[:live_r].copy_(torch.randn((live_r, heads, 512), dtype=torch.bfloat16, device=dev) * 0.25)
             out.fill_(float("nan"))
             lse.fill_(float("nan"))
+            _poison_scratch(scratch_hca)
             g.replay()
             torch.cuda.synchronize(dev)
             del g
             o_e, l_e = torch.full_like(out, float("nan")), torch.full_like(lse, float("nan"))
-            p_hca.launch(q_hca, pos_hca, seq_hca, comp_pages, comp_cache, swa_slots, swa_cache, sink, o_e, l_e, scalars=(live_r, 4))
+            _poison_scratch(scratch_hca)
+            _launch_hca(p_hca, q_hca, pos_hca, seq_hca, comp_pages, comp_cache, swa_slots, swa_cache, sink, o_e, l_e, live_r, 4, scratch_hca)
             torch.cuda.synchronize(dev)
             assert torch.equal(out[:live_r].view(torch.uint16), o_e[:live_r].view(torch.uint16))
             assert torch.equal(lse[:live_r], l_e[:live_r])
@@ -1103,7 +1160,8 @@ def test_ernie55_hca_and_compressor_parity_boundaries_big_pid_and_graph() -> Non
         sink_hi = torch.randn((32,), dtype=torch.float32, device=dev) * 0.3
         out_hi = torch.full((1, 32, 512), float("nan"), dtype=torch.bfloat16, device=dev)
         lse_hi = torch.full((1, 32), float("nan"), dtype=torch.float32, device=dev)
-        p_hca32.launch(q_hi, pos_hi, seq_hi, pt_hi, big_comp, sw_hi, big_swa, sink_hi, out_hi, lse_hi, scalars=(1, 1))
+        sc_hi_hca = _alloc_prog_scratch(p_hca32, 1, dev)
+        _launch_hca(p_hca32, q_hi, pos_hi, seq_hi, pt_hi, big_comp, sw_hi, big_swa, sink_hi, out_hi, lse_hi, 1, 1, sc_hi_hca)
         torch.cuda.synchronize(dev)
 
         c_rec = _decode_hca_compressed_page(big_comp[high_comp_page : high_comp_page + 1])[0, 0]
@@ -1334,9 +1392,9 @@ def test_ernie55_mla_attention_layer7_unsigned_k1_gpu(kind: str) -> None:
 
     latent = torch.full((2, HEADS, 512), float("nan"), dtype=torch.bfloat16, device=dev)
     lse = torch.full((2, HEADS), float("nan"), dtype=torch.float32, device=dev)
-    compile_ernie55_mla_attention_aot(kind=kind).launch(
-        query, cache, selected, lengths, sink, latent, lse, scalars=(2,)
-    )
+    p_l7 = compile_ernie55_mla_attention_aot(kind=kind)
+    sc_l7 = _alloc_prog_scratch(p_l7, 2, dev)
+    _launch_mla(p_l7, query, cache, selected, lengths, sink, latent, lse, 2, sc_l7)
     torch.cuda.synchronize(dev)
 
     for r in range(2):
@@ -1354,19 +1412,20 @@ def test_ernie55_mla_attention_layer7_unsigned_k1_gpu(kind: str) -> None:
 
 @torch.inference_mode()
 def test_ernie55_spec_decode_bitwise_invariance() -> None:
-    """Verify rows=1 single decode equals batched speculative rows=64 bit-for-bit."""
+    """Verify rows=1 single decode equals batched speculative rows=64 bit-for-bit across mixed splits."""
     dev = torch.device("cuda")
     torch.manual_seed(204)
     batch_rows = 64
-    probe_indices = (0, 1, 7, 31, 63)
+    probe_indices = (0, 1, 2, 3, 4, 7, 31, 63)
 
-    # --- 9a. MLA attention across all KV cache formats ---
+    # --- 9a. MLA attention across all KV cache formats (0/1/2/6/8-split mix) ---
     pool_tokens = UNION + 64
     kv_f32 = torch.randn((pool_tokens, 576), dtype=torch.bfloat16, device=dev).float() * 0.3
     query_mla = torch.randn((batch_rows, HEADS, 576), dtype=torch.bfloat16, device=dev) * 0.25
     sink_mla = torch.randn((HEADS,), dtype=torch.bfloat16, device=dev) * 0.4
+    mla_len_cycle = (0, 1, 33, 500, 1600, UNION)
     lengths_mla = torch.tensor(
-        [0 if i % 16 == 0 else (1 if i % 16 == 1 else (33 if i % 16 == 2 else UNION)) for i in range(batch_rows)],
+        [mla_len_cycle[i % len(mla_len_cycle)] for i in range(batch_rows)],
         dtype=torch.int32, device=dev,
     )
     perm = torch.randperm(pool_tokens, dtype=torch.int32, device=dev)
@@ -1390,48 +1449,55 @@ def test_ernie55_spec_decode_bitwise_invariance() -> None:
             cache = kv_f32.to(torch.bfloat16).contiguous()
 
         prog = compile_ernie55_mla_attention_aot(kind=kind)
+        sc_batch = _alloc_prog_scratch(prog, batch_rows, dev)
+        sc_single = _alloc_prog_scratch(prog, 1, dev)
         lat_batched = torch.full((batch_rows, HEADS, 512), float("nan"), dtype=torch.bfloat16, device=dev)
         lse_batched = torch.full((batch_rows, HEADS), float("nan"), dtype=torch.float32, device=dev)
-        prog.launch(query_mla, cache, selected_mla, lengths_mla, sink_mla, lat_batched, lse_batched, scalars=(batch_rows,))
+        _launch_mla(prog, query_mla, cache, selected_mla, lengths_mla, sink_mla, lat_batched, lse_batched, batch_rows, sc_batch)
         torch.cuda.synchronize(dev)
 
         for r in probe_indices:
             lat1 = torch.full((1, HEADS, 512), float("nan"), dtype=torch.bfloat16, device=dev)
             lse1 = torch.full((1, HEADS), float("nan"), dtype=torch.float32, device=dev)
-            prog.launch(
+            _poison_scratch(sc_single)
+            _launch_mla(
+                prog,
                 query_mla[r : r + 1].contiguous(), cache,
                 selected_mla[r : r + 1].contiguous(), lengths_mla[r : r + 1].contiguous(),
-                sink_mla, lat1, lse1, scalars=(1,),
+                sink_mla, lat1, lse1, 1, sc_single,
             )
             torch.cuda.synchronize(dev)
             assert torch.equal(lat1[0].view(torch.uint16), lat_batched[r].view(torch.uint16)), f"mla {kind} spec!=decode row {r}"
             assert torch.equal(lse1[0], lse_batched[r]), f"mla {kind} lse spec!=decode row {r}"
 
-    # --- 9b. HCA heads=32 and heads=64 ---
-    comp_page_bytes = main_page_bytes(128)
-    comp_cache = torch.randint(0, 120, (8, comp_page_bytes), dtype=torch.uint8, device=dev)
-    swa_cache = torch.randint(0, 120, (256, 584), dtype=torch.uint8, device=dev)
+    # --- 9b. HCA heads=32 and heads=64 (0/1/2/4-split mixed batch!) ---
+    comp_cache, swa_cache = _make_valid_hca_caches(520, 256, dev)
+    hca_pos_cycle = (-1, 0, 50, 255, 2047, 131071)
     pos_hca = torch.tensor(
-        [-1 if i % 8 == 0 else (0 if i % 8 == 1 else (127 if i % 8 == 2 else 383)) for i in range(batch_rows)],
+        [hca_pos_cycle[i % len(hca_pos_cycle)] for i in range(batch_rows)],
         dtype=torch.int32, device=dev,
     )
     seq_hca = torch.zeros((batch_rows,), dtype=torch.int32, device=dev)
-    comp_pages = torch.tensor([[0, 1]], dtype=torch.int32, device=dev)
+    comp_pages = torch.arange(512, dtype=torch.int32, device=dev).unsqueeze(0).contiguous()
     swa_slots = torch.arange(128, dtype=torch.int32, device=dev).unsqueeze(0).repeat(batch_rows, 1).contiguous()
     for heads in (32, 64):
         prog_hca = compile_ernie55_hca_aot(heads=heads)
+        sc_hca_b = _alloc_prog_scratch(prog_hca, batch_rows, dev)
+        sc_hca_1 = _alloc_prog_scratch(prog_hca, 1, dev)
         q_hca = torch.randn((batch_rows, heads, 512), dtype=torch.bfloat16, device=dev) * 0.25
         sink_hca = torch.randn((heads,), dtype=torch.float32, device=dev) * 0.4
         out_b = torch.full((batch_rows, heads, 512), float("nan"), dtype=torch.bfloat16, device=dev)
         lse_b = torch.full((batch_rows, heads), float("nan"), dtype=torch.float32, device=dev)
-        prog_hca.launch(q_hca, pos_hca, seq_hca, comp_pages, comp_cache, swa_slots, swa_cache, sink_hca, out_b, lse_b, scalars=(batch_rows, 2))
+        _launch_hca(prog_hca, q_hca, pos_hca, seq_hca, comp_pages, comp_cache, swa_slots, swa_cache, sink_hca, out_b, lse_b, batch_rows, 512, sc_hca_b)
         torch.cuda.synchronize(dev)
         for r in probe_indices:
             out1 = torch.full((1, heads, 512), float("nan"), dtype=torch.bfloat16, device=dev)
             lse1 = torch.full((1, heads), float("nan"), dtype=torch.float32, device=dev)
-            prog_hca.launch(
+            _poison_scratch(sc_hca_1)
+            _launch_hca(
+                prog_hca,
                 q_hca[r : r + 1].clone(), pos_hca[r : r + 1].clone(), seq_hca[r : r + 1].clone(),
-                comp_pages, comp_cache, swa_slots[r : r + 1].clone(), swa_cache, sink_hca, out1, lse1, scalars=(1, 2),
+                comp_pages, comp_cache, swa_slots[r : r + 1].clone(), swa_cache, sink_hca, out1, lse1, 1, 512, sc_hca_1,
             )
             torch.cuda.synchronize(dev)
             assert torch.equal(out1[0].view(torch.uint16), out_b[r].view(torch.uint16)), f"hca h{heads} spec!=decode row {r}"
@@ -1462,3 +1528,320 @@ def test_ernie55_spec_decode_bitwise_invariance() -> None:
             torch.cuda.synchronize(dev)
             assert torch.equal(qc1[0].view(torch.uint16), qc_b[r].view(torch.uint16))
             assert torch.equal(cache1[r], cache_b[r])
+
+
+@torch.inference_mode()
+def test_ernie55_long_context_splitk_strict_oracle_and_compressor_accuracy() -> None:
+    """Verify multi-split 128K HCA/MLA strict oracle bounds and 8-group compressor pool accuracy."""
+    dev = torch.device("cuda")
+    torch.manual_seed(205)
+
+    # Multi-split HCA up to 1152 keys (pos=131071) including unaligned odd SWA slots + poisoned scratch!
+    n_comp_toks = 1024
+    n_swa = 160
+    comp_raw = torch.randn((n_comp_toks, 512), dtype=torch.bfloat16, device=dev).float() * 0.3
+    swa_raw = torch.randn((n_swa, 512), dtype=torch.bfloat16, device=dev).float() * 0.3
+
+    def _pack_hca_records(rows_f32: torch.Tensor):
+        blocks = rows_f32[:, :448].reshape(-1, 7, 64)
+        power = (blocks.abs().amax(dim=-1).clamp_min(1e-4) / 448.0).log2().ceil()
+        scale = power.exp2().unsqueeze(-1)
+        fp8 = (blocks / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        rope = rows_f32[:, 448:].to(torch.bfloat16)
+        sc_u8 = torch.nn.functional.pad((power + 127.0).to(torch.uint8), (0, 1))
+        decoded = torch.cat(((fp8.float() * scale).reshape(-1, 448), rope.float()), dim=-1)
+        return fp8.view(torch.uint8).reshape(-1, 448), rope.view(torch.uint8), sc_u8, decoded
+
+    c_fp8, c_rope, c_sc, comp_dec = _pack_hca_records(comp_raw)
+    comp_pages_n = n_comp_toks // 2
+    comp_cache = torch.empty((comp_pages_n, main_page_bytes(128)), dtype=torch.uint8, device=dev)
+    for sub in range(2):
+        comp_cache[:, sub * 576 : sub * 576 + 448] = c_fp8[sub::2]
+        comp_cache[:, sub * 576 + 448 : (sub + 1) * 576] = c_rope[sub::2]
+        comp_cache[:, 1152 + sub * 8 : 1152 + (sub + 1) * 8] = c_sc[sub::2]
+
+    s_fp8, s_rope, s_sc, swa_dec = _pack_hca_records(swa_raw)
+    swa_cache = torch.empty((n_swa, 584), dtype=torch.uint8, device=dev)
+    swa_cache[:, :448] = s_fp8
+    swa_cache[:, 448:576] = s_rope
+    swa_cache[:, 576:584] = s_sc
+
+    # Permuted page table and unaligned odd SWA slots (starts at 1..128)
+    page_table = torch.randperm(comp_pages_n, dtype=torch.int32, device=dev).unsqueeze(0).contiguous()
+    positions = torch.tensor([127, 255, 2047, 131071], dtype=torch.int32, device=dev)
+    rows = int(positions.numel())
+    seq_ids = torch.zeros((rows,), dtype=torch.int32, device=dev)
+    swa_slots = torch.full((rows, 128), -1, dtype=torch.int32, device=dev)
+    for r in range(rows):
+        swa_slots[r] = torch.arange(1 + r, 129 + r, dtype=torch.int32, device=dev) % n_swa
+
+    for heads in (32, 64):
+        prog = compile_ernie55_hca_aot(heads=heads)
+        sc = _alloc_prog_scratch(prog, rows, dev)
+        q = torch.randn((rows, heads, 512), dtype=torch.bfloat16, device=dev) * 0.25
+        sink = torch.randn((heads,), dtype=torch.float32, device=dev) * 0.3
+        out = torch.full((rows, heads, 512), float("nan"), dtype=torch.bfloat16, device=dev)
+        lse = torch.full((rows, heads), float("nan"), dtype=torch.float32, device=dev)
+        _poison_scratch(sc)
+        _launch_hca(prog, q, positions, seq_ids, page_table, comp_cache, swa_slots, swa_cache, sink, out, lse, rows, comp_pages_n, sc)
+        torch.cuda.synchronize(dev)
+
+        for r in range(rows):
+            ncomp = (int(positions[r].item()) + 1) // 128
+            pg_ids = page_table[0, torch.arange(ncomp, device=dev) // 2].long()
+            tok_order = pg_ids * 2 + (torch.arange(ncomp, device=dev) % 2)
+            keys = torch.cat([comp_dec[tok_order], swa_dec[swa_slots[r].long()]], dim=0)
+            scores = (q[r].float() @ keys.T) * (512.0 ** -0.5)
+            ws = torch.cat([scores, sink[:, None]], dim=-1)
+            ref = ws.softmax(-1)[:, :-1] @ keys
+            ref_lse = ws.logsumexp(-1)
+            bf_scores = (q[r] @ keys.bfloat16().T).float() * (512.0 ** -0.5)
+            bf_ws = torch.cat([bf_scores, sink[:, None]], dim=-1)
+            bf_ref = (bf_ws.softmax(-1)[:, :-1].bfloat16() @ keys.bfloat16()).float()
+            rmse = (out[r].float() - ref).square().mean().sqrt()
+            bf_rmse = (bf_ref - ref).square().mean().sqrt()
+            assert rmse <= bf_rmse + 2e-7, f"hca h{heads} r{r} pos={positions[r]}: rmse={rmse} > bf_rmse={bf_rmse}"
+            torch.testing.assert_close(lse[r], ref_lse, rtol=2e-6, atol=2e-5)
+
+    # Exact 8-group compressor pool oracle across multiple sequence boundaries + tail residual
+    p_pool = compile_ernie55_compressor_pool_aot()
+    kv_in = torch.randn((300, 512), dtype=torch.bfloat16, device=dev) * 0.4
+    gate_in = torch.randn((300, 512), dtype=torch.bfloat16, device=dev) * 0.4
+    ape = torch.randn((128, 512), dtype=torch.float32, device=dev) * 0.2
+    norm = torch.randn((512,), dtype=torch.bfloat16, device=dev) * 0.2 + 1.0
+    phase = _yarn_phase_torch(512, dev)
+    kv_state = torch.full((2, 256, 512), 0.0, dtype=torch.float32, device=dev)
+    sc_state = torch.full((2, 256, 512), 0.0, dtype=torch.float32, device=dev)
+    comp_pool_out = torch.full((4, main_page_bytes(128)), 0xA5, dtype=torch.uint8, device=dev)
+
+    # Seq 0: 270 tokens starting at pos=0 (completes boundaries pos=127 -> slot 2, pos=255 -> slot 3, leaves 14 tail)
+    meta = torch.zeros((270, 5), dtype=torch.int32, device=dev)
+    meta[:, 0] = torch.arange(270, dtype=torch.int32, device=dev)
+    meta[:, 1] = 0
+    meta[:, 2] = 0
+    meta[:, 3] = 270
+    meta[:, 4] = -1
+    meta[127, 4] = 2
+    meta[255, 4] = 3
+    p_pool.launch(kv_in[:270], gate_in[:270], ape, norm, phase, meta, kv_state, sc_state, comp_pool_out, scalars=(270,))
+    torch.cuda.synchronize(dev)
+
+    dec = _decode_hca_compressed_page(comp_pool_out)
+    for b_idx, slot_sub in ((0, 0), (1, 1)):
+        s0, s1 = b_idx * 128, (b_idx + 1) * 128
+        logits = gate_in[s0:s1].float() + ape
+        w = torch.softmax(logits, dim=0)
+        pooled = (w * kv_in[s0:s1].float()).sum(dim=0)
+        normed = pooled * torch.rsqrt(pooled.pow(2).mean() + EPS) * norm.float()
+        a, b = normed[448::2], normed[449::2]
+        c, s = phase[s0, :32], phase[s0, 32:]
+        rot = torch.stack([a * c - b * s, b * c + a * s], dim=-1).reshape(64)
+        ideal = torch.cat([normed[:448], rot], dim=0)
+        got = dec[1, slot_sub]
+        assert _cosine(got, ideal) > 0.999
+        torch.testing.assert_close(got, ideal, rtol=0.1, atol=0.1)
+
+
+@torch.inference_mode()
+def test_ernie55_compressor_strict_ue8m0_and_prefill_decode_verify_bitwise() -> None:
+    """Enforce qualify/compressor.py exact UE8M0 bytes, distance-to-nearest, Big-PID, and dense==decode==verify."""
+    dev = torch.device("cuda")
+    torch.manual_seed(206)
+
+    p_pool = compile_ernie55_compressor_pool_aot()
+    p_commit = compile_ernie55_compressor_commit_aot()
+
+    seq_lens = (514, 261)
+    max_len = max(seq_lens)
+    kv = [torch.randn((n, 512), dtype=torch.bfloat16, device=dev) * 0.4 for n in seq_lens]
+    gate = [torch.randn((n, 512), dtype=torch.bfloat16, device=dev) * 0.4 for n in seq_lens]
+    ape = torch.randn((128, 512), dtype=torch.float32, device=dev) * 0.25
+    norm = torch.randn((512,), dtype=torch.bfloat16, device=dev) * 0.2 + 1.0
+    phase = _yarn_phase_torch(max_len, dev)
+
+    def _physical_584(ref_f32: torch.Tensor):
+        blocks = ref_f32[:, :448].reshape(-1, 7, 64)
+        power = (blocks.abs().amax(dim=-1).clamp_min(1e-4) / 448.0).log2().ceil()
+        scale = power.exp2().unsqueeze(-1)
+        fp8 = (blocks / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        rope = ref_f32[:, 448:].to(torch.bfloat16).contiguous()
+        sc_u8 = torch.nn.functional.pad((power + 127.0).to(torch.uint8), (0, 1))
+        rec = torch.cat((fp8.view(torch.uint8).flatten(1), rope.view(torch.uint8), sc_u8), dim=1)
+        dec = torch.cat(((fp8.float() * scale).flatten(1), rope.float()), dim=1)
+        return rec, dec
+
+    def _packed_rows(pages_u8: torch.Tensor, slots_list: list[int]) -> torch.Tensor:
+        return torch.stack(
+            [torch.cat((pages_u8[s // 2, (s % 2) * 576 : (s % 2 + 1) * 576],
+                        pages_u8[s // 2, 1152 + (s % 2) * 8 : 1152 + (s % 2 + 1) * 8]))
+             for s in slots_list]
+        )
+
+    first_page = 2**31 // 1728 + 1
+    per_seq = (seq_lens[0] // 128 + 1) // 2
+    live_pages = 2 * per_seq
+    pages = torch.empty((first_page + live_pages, 1728), dtype=torch.uint8, device=dev)
+    try:
+        pages[:4].fill_(0xFF)
+        pages[first_page:].fill_(0xA5)
+
+        def new_state():
+            return [torch.full((2, 256, 512), poison, dtype=torch.float32, device=dev) for poison in (-13.5, 27.25)]
+
+        def slot(s: int, pos: int) -> int:
+            return (first_page + s * per_seq) * 2 + pos // 128
+
+        def run_batch(spans, state, *, emit: bool = True, accept=None):
+            meta, v, g = [], [], []
+            for s, start, end in spans:
+                first = len(meta)
+                accepted = (end - start) if accept is None else accept[s]
+                meta.extend(
+                    (p, s, first, first + accepted, slot(s, p) if p % 128 == 127 else -1)
+                    for p in range(start, end)
+                )
+                v.append(kv[s][start:end])
+                g.append(gate[s][start:end])
+            meta_t = torch.tensor(meta, dtype=torch.int32, device=dev)
+            v_t, g_t = torch.cat(v), torch.cat(g)
+            if emit:
+                p_pool.launch(v_t, g_t, ape, norm, phase, meta_t, *state, pages, scalars=(len(v_t),))
+            p_commit.launch(v_t, g_t, ape, meta_t, *state, scalars=(len(v_t),))
+            torch.cuda.synchronize(dev)
+
+        dense = new_state()
+        run_batch([(s, 0, n) for s, n in enumerate(seq_lens)], dense)
+        assert bool((pages[:4] == 0xFF).all().item())
+        all_pages = pages[first_page:].clone()
+        assert torch.all(all_pages[:, 1168:] == 0xA5)
+
+        records, refs = [], []
+        for s, n in enumerate(seq_lens):
+            p_idx = torch.arange(n - 256, n, device=dev)
+            assert torch.equal(dense[0][s, p_idx % 256], kv[s][p_idx].float())
+            assert torch.equal(dense[1][s, p_idx % 256], gate[s][p_idx].float() + ape[p_idx % 128])
+            groups = n // 128
+            v_grp = kv[s][: groups * 128].float().reshape(groups, 128, 512)
+            g_grp = gate[s][: groups * 128].float().reshape_as(v_grp)
+            pooled = (v_grp * (g_grp + ape).softmax(1)).sum(1)
+            pooled = pooled * torch.rsqrt(pooled.pow(2).mean(-1, keepdim=True) + EPS) * norm.float()
+            starts = torch.arange(groups, device=dev) * 128
+            c, sn = phase[starts, :32], phase[starts, 32:]
+            a, b = pooled[:, 448::2], pooled[:, 449::2]
+            rot = torch.stack([a * c - b * sn, b * c + a * sn], dim=-1).reshape(groups, 64)
+            refs.append(torch.cat([pooled[:, :448], rot], dim=-1))
+            records.append(_packed_rows(pages, [slot(s, i * 128) for i in range(groups)]))
+
+        got_rec = torch.cat(records, dim=0)
+        ref_f32 = torch.cat(refs, dim=0)
+        expected_rec, rounded_f32 = _physical_584(ref_f32)
+        assert torch.equal(got_rec[:, 576:], expected_rec[:, 576:]), "incorrect UE8M0 scale/pad bytes"
+        actual_f32 = _decode_hca_record_584(got_rec)
+        error = (ref_f32 - actual_f32).abs()
+        ideal = (ref_f32 - rounded_f32).abs()
+        torch.testing.assert_close(error, ideal, rtol=5e-4, atol=2e-5)
+
+        # Bitwise equivalence across prefill, 1-token sequential decode, and verify+rollback!
+        pages[first_page:].fill_(0xA5)
+        seq_st = new_state()
+        run_batch([(0, 0, 126), (1, 0, 124)], seq_st)
+        prefix_st = [t.clone() for t in seq_st]
+        prefix_pages = pages[first_page:].clone()
+        for d in range(4):
+            run_batch([(0, 126 + d, 127 + d), (1, 124 + d, 125 + d)], seq_st)
+        short_st = [t.clone() for t in seq_st]
+        short_pages = pages[first_page:].clone()
+        for t, saved in zip(seq_st, prefix_st):
+            t.copy_(saved)
+        pages[first_page:].copy_(prefix_pages)
+        run_batch([(0, 126, 130), (1, 124, 128)], seq_st, accept={0: 1, 1: 2})
+        pages[first_page:].copy_(prefix_pages)
+        accepted = [t.clone() for t in prefix_st]
+        run_batch([(0, 126, 127), (1, 124, 126)], accepted)
+        assert all(torch.equal(x, y) for x, y in zip(accepted, seq_st))
+        assert torch.equal(prefix_pages, pages[first_page:])
+        run_batch([(1, 126, 128), (0, 127, 130)], seq_st)
+        assert all(torch.equal(x, y) for x, y in zip(short_st, seq_st))
+        assert torch.equal(short_pages, pages[first_page:])
+        run_batch([(0, 130, 510), (1, 128, 261)], seq_st)
+        for p in range(510, 514):
+            run_batch([(0, p, p + 1)], seq_st)
+        assert all(torch.equal(x, y) for x, y in zip(dense, seq_st))
+        assert torch.equal(all_pages, pages[first_page:])
+    finally:
+        del pages
+        torch.cuda.empty_cache()
+
+
+@torch.inference_mode()
+def test_ernie55_split_policy_and_zero_scratch_single_split_fallback() -> None:
+    """Verify SM-dependent split bounds and zero-scratch _max_splits=1 parity for MLA & HCA."""
+    from b12x.integration.cuteafd._ernie55_attn_common import device_max_splits, row_split_count
+
+    assert device_max_splits(48, 8) == 4
+    assert device_max_splits(188, 8) == 8
+    assert device_max_splits(48, 4) == 4
+    assert device_max_splits(188, 4) == 4
+    assert row_split_count(0, 8, 288, 188) == 1
+    assert row_split_count(288, 8, 288, 188) == 1
+    assert row_split_count(289, 8, 288, 188) == 2
+    assert row_split_count(2176, 8, 288, 188) == 8
+    assert row_split_count(2176, 8, 288, 48) == 4
+    assert row_split_count(64, 4, 64, 188) == 1
+    assert row_split_count(65, 4, 64, 188) == 2
+
+    dev = torch.device("cuda")
+    torch.manual_seed(207)
+
+    p_mla_s1 = compile_ernie55_mla_attention_aot(kind="fp8", _max_splits=1)
+    assert not p_mla_s1.scratch and not p_mla_s1.geometry.get("runtime_sm_count")
+    p_mla_s8 = compile_ernie55_mla_attention_aot(kind="fp8")
+    assert "scratch" in p_mla_s8.scratch and p_mla_s8.geometry.get("runtime_sm_count") is True
+
+    n_tok = 600
+    lat = torch.randn((n_tok, 4, 128), dtype=torch.bfloat16, device=dev).float() * 0.3
+    sc = _fp8_scale_torch(lat.abs().amax(dim=-1, keepdim=True))
+    mla_cache = torch.empty((n_tok, 656), dtype=torch.uint8, device=dev)
+    mla_cache[:, :512] = (lat / sc).to(torch.float8_e4m3fn).view(n_tok, 512).view(torch.uint8)
+    mla_cache[:, 512:528] = sc.view(n_tok, 4).float().view(torch.uint8)
+    mla_cache[:, 528:656] = (torch.randn((n_tok, 64), dtype=torch.bfloat16, device=dev) * 0.3).view(torch.uint8)
+    q_mla = torch.randn((1, HEADS, 576), dtype=torch.bfloat16, device=dev) * 0.25
+    sink_mla = torch.randn((HEADS,), dtype=torch.bfloat16, device=dev) * 0.3
+    sel = torch.full((1, UNION), -1, dtype=torch.int32, device=dev)
+    sel[0, :n_tok] = torch.arange(n_tok, dtype=torch.int32, device=dev)
+    lens = torch.tensor([n_tok], dtype=torch.int32, device=dev)
+    o1 = torch.empty((1, HEADS, 512), dtype=torch.bfloat16, device=dev)
+    l1 = torch.empty((1, HEADS), dtype=torch.float32, device=dev)
+    o8 = torch.empty_like(o1)
+    l8 = torch.empty_like(l1)
+    sc8 = _alloc_prog_scratch(p_mla_s8, 1, dev)
+    _launch_mla(p_mla_s1, q_mla, mla_cache, sel, lens, sink_mla, o1, l1, 1, None)
+    _launch_mla(p_mla_s8, q_mla, mla_cache, sel, lens, sink_mla, o8, l8, 1, sc8)
+    torch.cuda.synchronize(dev)
+    assert _cosine(o1, o8) > 0.99999
+    torch.testing.assert_close(l1, l8, atol=1e-4, rtol=1e-4)
+
+    p_hca_s1 = compile_ernie55_hca_aot(heads=64, _max_splits=1)
+    assert not p_hca_s1.scratch and not p_hca_s1.geometry.get("runtime_sm_count")
+    p_hca_s4 = compile_ernie55_hca_aot(heads=64)
+    assert "scratch" in p_hca_s4.scratch and p_hca_s4.geometry.get("runtime_sm_count") is True
+
+    comp_cache, swa_cache = _make_valid_hca_caches(4, 128, dev)
+    q_hca = torch.randn((1, 64, 512), dtype=torch.bfloat16, device=dev) * 0.25
+    sink_hca = torch.randn((64,), dtype=torch.float32, device=dev) * 0.3
+    pos_hca = torch.tensor([511], dtype=torch.int32, device=dev)
+    seq_hca = torch.zeros((1,), dtype=torch.int32, device=dev)
+    pt = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=dev)
+    sw = torch.arange(128, dtype=torch.int32, device=dev).unsqueeze(0).contiguous()
+    ho1 = torch.empty((1, 64, 512), dtype=torch.bfloat16, device=dev)
+    hl1 = torch.empty((1, 64), dtype=torch.float32, device=dev)
+    ho4 = torch.empty_like(ho1)
+    hl4 = torch.empty_like(hl1)
+    hca_sc4 = _alloc_prog_scratch(p_hca_s4, 1, dev)
+    _launch_hca(p_hca_s1, q_hca, pos_hca, seq_hca, pt, comp_cache, sw, swa_cache, sink_hca, ho1, hl1, 1, 4, None)
+    _launch_hca(p_hca_s4, q_hca, pos_hca, seq_hca, pt, comp_cache, sw, swa_cache, sink_hca, ho4, hl4, 1, 4, hca_sc4)
+    torch.cuda.synchronize(dev)
+    assert torch.isfinite(ho1).all() and torch.isfinite(ho4).all()
+    assert torch.isfinite(hl1).all() and torch.isfinite(hl4).all()
+    assert _cosine(ho1, ho4) > 0.99999
+    torch.testing.assert_close(hl1, hl4, atol=1e-4, rtol=1e-4)

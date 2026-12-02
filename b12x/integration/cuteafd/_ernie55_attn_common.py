@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 
+import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
@@ -11,15 +12,24 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import (
+    div_full_f32,
     fmax_f32,
+    half2_to_float2_scaled,
+    ld_global_nc_v2_u32,
+    ld_global_nc_v4_u32,
+    pack_f32x2_to_bfloat2,
+    st_global_v2_u32,
     st_global_v4_u32,
     st_shared_v4_u32,
+    u32_as_f32,
 )
 from b12x.attention.dense_mla._forward import _exit_thread
 from b12x.attention.dense_mla._math import exp2_approx, log2_approx
+from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
 _LN2 = math.log(2.0)
 _LOG2E = math.log2(math.e)
+SCRATCH_ALIGN = 1024
 
 
 @dsl_user_op
@@ -73,50 +83,6 @@ def ue8m0_zext_byte_to_fp32(byte: Uint32, *, loc=None, ip=None) -> Float32:
             loc=loc,
             ip=ip,
         )
-    )
-
-
-@dsl_user_op
-def st_shared_v2_f32(
-    smem_addr: Int32, v0: Float32, v1: Float32, *, loc=None, ip=None
-):
-    """Store 64 bits (2 x float32) to shared memory."""
-    llvm.inline_asm(
-        None,
-        [
-            Int32(smem_addr).ir_value(loc=loc, ip=ip),
-            Float32(v0).ir_value(loc=loc, ip=ip),
-            Float32(v1).ir_value(loc=loc, ip=ip),
-        ],
-        "st.shared.v2.f32 [$0], {$1, $2};",
-        "r,f,f",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def ld_shared_v2_f32(
-    smem_addr: Int32, *, loc=None, ip=None
-) -> tuple[Float32, Float32]:
-    """Load 64 bits (2 x float32) from shared memory."""
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32(), T.f32()]),
-        [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
-        "ld.shared.v2.f32 {$0, $1}, [$2];",
-        "=f,=f,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
     )
 
 
@@ -176,7 +142,6 @@ def write_empty_row_and_exit(
     """Zero BF16 output row-head slice and emit exact Float32 sink LSE when length == 0."""
     # Total BF16 elements = hpb * dim; 16-byte stores cover 8 BF16 elements each.
     total_v4: cutlass.Constexpr = (hpb * dim) // 8
-    vecs_per_head: cutlass.Constexpr = dim // 8
     out_base = Int64(out_ptr.toint()) + (Int64(query_row) * Int64(num_heads) + Int64(head_base)) * Int64(dim * 2)
     z = Uint32(0)
     idx = tid
@@ -188,44 +153,6 @@ def write_empty_row_and_exit(
         lse_addr = Int64(query_row) * Int64(num_heads) + Int64(h)
         lse_ptr[lse_addr] = Float32(sink_ptr[h])
     _exit_thread()
-
-
-@cute.jit
-def mbarrier_step_2wg_3stage(slot: Int32, phase: Int32):
-    """Advance ``slot = (slot + 2) % 3`` and toggle ``phase`` when crossing a 3-chunk boundary."""
-    next_slot = Int32(2)
-    next_phase = phase
-    if slot != Int32(0):
-        next_slot = slot - Int32(1)
-        next_phase = phase ^ Int32(1)
-    return next_slot, next_phase
-
-
-@cute.jit
-def qk_mask_and_local_softmax_hpb8(
-    qk0: Float32,
-    qk1: Float32,
-    valid_mask: Uint32,
-    c0: Int32,
-    c1: Int32,
-    sm_scale_log2: Float32,
-):
-    """Mask & reduce 8-candidate-per-warp QK scores for ``hpb=8`` (m8 row)."""
-    v0 = (valid_mask >> Uint32(c0)) & Uint32(1)
-    v1 = (valid_mask >> Uint32(c1)) & Uint32(1)
-    s0 = (qk0 * sm_scale_log2) if v0 != Uint32(0) else Float32(-1.0e30)
-    s1 = (qk1 * sm_scale_log2) if v1 != Uint32(0) else Float32(-1.0e30)
-
-    lmax = fmax_f32(s0, s1)
-    lmax = fmax_f32(lmax, cute.arch.shuffle_sync_bfly(lmax, offset=2))
-    lmax = fmax_f32(lmax, cute.arch.shuffle_sync_bfly(lmax, offset=1))
-
-    p0 = exp2_approx(s0 - lmax) if (v0 != Uint32(0) and lmax > Float32(-1.0e29)) else Float32(0.0)
-    p1 = exp2_approx(s1 - lmax) if (v1 != Uint32(0) and lmax > Float32(-1.0e29)) else Float32(0.0)
-    lsum = p0 + p1
-    lsum = lsum + cute.arch.shuffle_sync_bfly(lsum, offset=2)
-    lsum = lsum + cute.arch.shuffle_sync_bfly(lsum, offset=1)
-    return lmax, lsum, p0, p1
 
 
 @cute.jit
@@ -284,7 +211,7 @@ def finalize_with_sink_log2(gmax2: Float32, gsum2: Float32, sink_val: Float32):
         alpha_acc = exp2_approx(gmax2 - m_fin2) if gmax2 > Float32(-1.0e29) else Float32(0.0)
         sink_w = exp2_approx(sink_log2 - m_fin2)
         denom = gsum2 * alpha_acc + sink_w
-        inv_denom = Float32(1.0) / denom if denom > Float32(0.0) else Float32(0.0)
+        inv_denom = div_full_f32(Float32(1.0), denom) if denom > Float32(0.0) else Float32(0.0)
         lse_ln = (m_fin2 + log2_approx(denom)) * Float32(_LN2)
     return alpha_acc, inv_denom, lse_ln
 
@@ -495,3 +422,375 @@ def fence_mbarrier_init_release_cluster(*, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
+
+
+def device_max_splits(sm_count: int, max_splits: int) -> int:
+    """Static per-device split cap derived solely from ``cudaDevAttrMultiProcessorCount``."""
+    cap = max(1, int(max_splits))
+    sms = int(sm_count)
+    if sms <= 0:
+        return cap
+    if sms < 64:
+        limit = 4
+    elif sms < 128:
+        limit = 8
+    else:
+        limit = 32
+    return max(1, min(cap, limit))
+
+
+def row_split_count(
+    eff_keys: int,
+    max_splits: int,
+    split_chunk: int,
+    sm_count: int | None = None,
+) -> int:
+    """Deterministic per-row split count dependent only on ``eff_keys`` and static SM count."""
+    cap = max(1, int(max_splits)) if sm_count is None else device_max_splits(sm_count, max_splits)
+    if int(eff_keys) <= 0 or cap <= 1:
+        return 1
+    splits = (int(eff_keys) + int(split_chunk) - 1) // int(split_chunk)
+    return max(1, min(cap, splits))
+
+
+def align_scratch_bytes(value: int) -> int:
+    """Round byte size up to a 1024-byte boundary."""
+    return ((int(value) + SCRATCH_ALIGN - 1) // SCRATCH_ALIGN) * SCRATCH_ALIGN
+
+
+def scratch_per_row_bytes(
+    heads: int,
+    dim: int,
+    max_splits: int,
+    partial_fmt: str = "fp32",
+) -> tuple[int, int, int]:
+    """Return strictly linear ``(total, acc, lse)`` per-row scratch byte sizes."""
+    splits = int(max_splits)
+    if splits <= 1:
+        return 0, 0, 0
+    if partial_fmt not in ("fp32", "fp16", "bf16"):
+        raise ValueError(f"unsupported partial_fmt={partial_fmt!r}")
+    elem_bytes = 4 if partial_fmt == "fp32" else 2
+    acc_bytes = align_scratch_bytes(int(heads) * splits * int(dim) * elem_bytes)
+    lse_bytes = align_scratch_bytes(int(heads) * splits * 8)
+    return acc_bytes + lse_bytes, acc_bytes, lse_bytes
+
+
+@cute.jit
+def compute_device_max_splits(device_sm_count: Int32, *, max_splits: cutlass.Constexpr) -> Int32:
+    """Device-side mirror of :func:`device_max_splits` (uses only static SM count)."""
+    cap = Int32(max_splits)
+    limit = cap
+    if device_sm_count > Int32(0):
+        if device_sm_count < Int32(64):
+            limit = Int32(4)
+        elif device_sm_count < Int32(128):
+            limit = Int32(8)
+        else:
+            limit = Int32(32)
+    return limit if limit < cap else cap
+
+
+@cute.jit
+def compute_row_splits(
+    eff_keys: Int32,
+    device_sm_count: Int32,
+    *,
+    max_splits: cutlass.Constexpr,
+    split_chunk: cutlass.Constexpr,
+) -> Int32:
+    """Compute per-row split count independent of live batch ``rows`` (``spec == decode`` safe)."""
+    cap = compute_device_max_splits(device_sm_count, max_splits=max_splits)
+    splits = Int32(1)
+    if eff_keys > Int32(split_chunk) and cap > Int32(1):
+        splits = (eff_keys + Int32(split_chunk - 1)) // Int32(split_chunk)
+        if splits > cap:
+            splits = cap
+    return splits
+
+
+@cute.jit
+def split_chunk_range(active_chunks: Int32, row_splits: Int32, split_idx: Int32):
+    """Balanced partition of ``active_chunks`` across ``row_splits`` contiguous splits."""
+    base_c = active_chunks // row_splits
+    rem_c = active_chunks - base_c * row_splits
+    extra = Int32(1) if split_idx < rem_c else Int32(0)
+    tail_rem = split_idx if split_idx < rem_c else rem_c
+    chunk_begin = split_idx * base_c + tail_rem
+    chunk_count = base_c + extra
+    return chunk_begin, chunk_count
+
+
+@dsl_user_op
+def shfl_idx_f32(val: Float32, src_lane: Int32, *, loc=None, ip=None) -> Float32:
+    """Warp-wide indexed shuffle (`shfl.sync.idx.b32`) without shared-memory staging."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(val).ir_value(loc=loc, ip=ip), Int32(src_lane).ir_value(loc=loc, ip=ip)],
+            "shfl.sync.idx.b32 $0, $1, $2, 0x1f, 0xffffffff;",
+            "=f,f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def _accum_split_512_packed_loaded(
+    acc,
+    w: Float32,
+    u0: Uint32,
+    u1: Uint32,
+    u2: Uint32,
+    u3: Uint32,
+    v0: Uint32,
+    v1: Uint32,
+    v2: Uint32,
+    v3: Uint32,
+    *,
+    partial_fmt: cutlass.Constexpr,
+):
+    """Scale and accumulate pre-fetched 16-element FP16/BF16 partial slice."""
+    if cutlass.const_expr(partial_fmt == "fp16"):
+        a0, a1 = half2_to_float2_scaled(u0, w)
+        a2, a3 = half2_to_float2_scaled(u1, w)
+        a4, a5 = half2_to_float2_scaled(u2, w)
+        a6, a7 = half2_to_float2_scaled(u3, w)
+        b0, b1 = half2_to_float2_scaled(v0, w)
+        b2, b3 = half2_to_float2_scaled(v1, w)
+        b4, b5 = half2_to_float2_scaled(v2, w)
+        b6, b7 = half2_to_float2_scaled(v3, w)
+        acc[0], acc[1], acc[2], acc[3] = acc[0] + a0, acc[1] + a1, acc[2] + a2, acc[3] + a3
+        acc[4], acc[5], acc[6], acc[7] = acc[4] + a4, acc[5] + a5, acc[6] + a6, acc[7] + a7
+        acc[8], acc[9], acc[10], acc[11] = acc[8] + b0, acc[9] + b1, acc[10] + b2, acc[11] + b3
+        acc[12], acc[13], acc[14], acc[15] = acc[12] + b4, acc[13] + b5, acc[14] + b6, acc[15] + b7
+    else:
+        u_tup = (u0, u1, u2, u3, v0, v1, v2, v3)
+        for p_i in cutlass.range_constexpr(8):
+            acc[p_i * 2 + 0] = acc[p_i * 2 + 0] + w * _bf16_lo(u_tup[p_i])
+            acc[p_i * 2 + 1] = acc[p_i * 2 + 1] + w * _bf16_hi(u_tup[p_i])
+
+
+class Ernie55SplitMerge:
+    """Zero-SMEM, barrier-free warp-per-head split-K partial merge for ERNIE 5.5 Flash.
+
+    Two independent warps per CTA merge two heads (`grid=(heads // 2, rows, 1)`),
+    reading split weights directly via warp shuffles and issuing 128-bit coalesced
+    partial loads and BF16 output stores. Single-split rows (`row_splits <= 1`)
+    return immediately without reading scratch or rewriting outputs.
+    """
+
+    def __init__(
+        self,
+        *,
+        heads: int,
+        max_splits: int,
+        split_chunk: int,
+        is_hca: bool,
+        partial_fmt: str = "fp32",
+        dim: int = 512,
+        chunk_tokens: int = 128,
+        window_tokens: int = 128,
+    ):
+        self.heads = int(heads)
+        self.max_splits = int(max_splits)
+        self.split_chunk = int(split_chunk)
+        self.is_hca = bool(is_hca)
+        self.partial_fmt = str(partial_fmt)
+        self.dim = int(dim)
+        self.chunk_tokens = int(chunk_tokens)
+        self.window_tokens = int(window_tokens)
+        if self.partial_fmt not in ("fp32", "fp16", "bf16"):
+            raise ValueError(f"unsupported partial_fmt={self.partial_fmt!r}")
+        if not 1 <= self.max_splits <= 32:
+            raise ValueError(f"max_splits must be in 1..32, got {self.max_splits}")
+        if self.dim != 512:
+            raise ValueError(f"Ernie55SplitMerge expects dim=512, got {self.dim}")
+        if self.heads % 2 != 0:
+            raise ValueError(f"Ernie55SplitMerge expects even heads, got {self.heads}")
+
+    @cute.jit
+    def __call__(
+        self,
+        acc_part: cute.Pointer,
+        lse_part: cute.Pointer,
+        meta_len_or_pos: cute.Pointer,
+        sink: cute.Pointer,
+        out: cute.Pointer,
+        lse: cute.Pointer,
+        rows: Int32,
+        device_sm_count: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(acc_part, lse_part, meta_len_or_pos, sink, out, lse, device_sm_count).launch(
+            grid=(self.heads // 2, rows, 1),
+            block=(64, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        acc_part: cute.Pointer,
+        lse_part: cute.Pointer,
+        meta_len_or_pos: cute.Pointer,
+        sink: cute.Pointer,
+        out: cute.Pointer,
+        lse: cute.Pointer,
+        device_sm_count: Int32,
+    ):
+        tid = Int32(cute.arch.thread_idx()[0])
+        lane = tid & Int32(31)
+        warp_id = tid >> Int32(5)
+        head = Int32(cute.arch.block_idx()[0]) * Int32(2) + warp_id
+        row = Int32(cute.arch.block_idx()[1])
+        row64 = Int64(row)
+
+        eff_keys = Int32(0)
+        if cutlass.const_expr(self.is_hca):
+            pos = Int32(meta_len_or_pos[row64])
+            if pos >= Int32(0):
+                length = pos + Int32(1)
+                eff_keys = (length // Int32(self.chunk_tokens)) + cutlass.min(length, Int32(self.window_tokens))
+        else:
+            eff_keys = Int32(meta_len_or_pos[row64])
+
+        row_splits = compute_row_splits(
+            eff_keys,
+            device_sm_count,
+            max_splits=self.max_splits,
+            split_chunk=self.split_chunk,
+        )
+        if row_splits <= Int32(1):
+            _exit_thread()
+
+        gmax_s = Float32(-1.0e30)
+        gsum_s = Float32(0.0)
+        if lane < row_splits:
+            lse_off = (
+                (row64 * Int64(self.heads) + Int64(head)) * Int64(self.max_splits) + Int64(lane)
+            ) * Int64(8)
+            u_m, u_s = ld_global_nc_v2_u32(Int64(lse_part.toint()) + lse_off)
+            gmax_s = u32_as_f32(u_m)
+            gsum_s = u32_as_f32(u_s)
+
+        active = Int32(1) if (lane < row_splits and gsum_s > Float32(0.0) and gmax_s > Float32(-1.0e29)) else Int32(0)
+        m_lane = gmax_s if active != Int32(0) else Float32(-1.0e30)
+        m_splits = m_lane
+        for shift in cutlass.range_constexpr(5):
+            m_splits = fmax_f32(m_splits, Float32(cute.arch.shuffle_sync_bfly(m_splits, offset=1 << shift)))
+
+        sink_val = Float32(sink[head])
+        sink_log2 = sink_val * Float32(_LOG2E)
+        m_fin = fmax_f32(m_splits, sink_log2)
+        rel_w = exp2_approx(m_lane - m_fin) if active != Int32(0) else Float32(0.0)
+        term = gsum_s * rel_w if active != Int32(0) else Float32(0.0)
+        split_w = rel_w if cutlass.const_expr(self.partial_fmt == "fp32") else term
+
+        denom_splits = term
+        for shift in cutlass.range_constexpr(5):
+            denom_splits = denom_splits + Float32(cute.arch.shuffle_sync_bfly(denom_splits, offset=1 << shift))
+
+        inv_d = Float32(0.0)
+        if m_splits > Float32(-1.0e29):
+            sink_w = exp2_approx(sink_log2 - m_fin)
+            denom = denom_splits + sink_w
+            if denom > Float32(0.0):
+                inv_d = div_full_f32(Float32(1.0), denom)
+            if lane == Int32(0):
+                lse[row64 * Int64(self.heads) + Int64(head)] = (m_fin + log2_approx(denom)) * Float32(_LN2)
+        elif lane == Int32(0):
+            lse[row64 * Int64(self.heads) + Int64(head)] = sink_val
+
+        acc = cute.make_rmem_tensor((16,), Float32)
+        for i in cutlass.range_constexpr(16):
+            acc[i] = Float32(0.0)
+
+        elem_bytes: cutlass.Constexpr = 4 if self.partial_fmt == "fp32" else 2
+        row_head_base = (
+            Int64(acc_part.toint())
+            + (row64 * Int64(self.heads) + Int64(head)) * Int64(self.max_splits * self.dim * elem_bytes)
+        )
+        split_stride = Int64(self.dim * elem_bytes)
+        out_head_base = (
+            Int64(out.toint())
+            + (row64 * Int64(self.heads) + Int64(head)) * Int64(self.dim * 2)
+        )
+
+        if cutlass.const_expr(self.partial_fmt == "fp32"):
+            d_base = row_head_base + Int64(lane * 16)
+            for s in cutlass.range(row_splits, unroll=1):
+                w = shfl_idx_f32(split_w, s)
+                if w > Float32(0.0):
+                    addr = d_base + Int64(s) * split_stride
+                    for q in cutlass.range_constexpr(4):
+                        u0, u1, u2, u3 = ld_global_nc_v4_u32(addr + Int64(q * 512))
+                        acc[q * 4 + 0] = acc[q * 4 + 0] + w * u32_as_f32(u0)
+                        acc[q * 4 + 1] = acc[q * 4 + 1] + w * u32_as_f32(u1)
+                        acc[q * 4 + 2] = acc[q * 4 + 2] + w * u32_as_f32(u2)
+                        acc[q * 4 + 3] = acc[q * 4 + 3] + w * u32_as_f32(u3)
+            out_base = out_head_base + Int64(lane * 8)
+            for q in cutlass.range_constexpr(4):
+                st_global_v2_u32(
+                    out_base + Int64(q * 256),
+                    pack_f32x2_to_bfloat2(acc[q * 4 + 0] * inv_d, acc[q * 4 + 1] * inv_d),
+                    pack_f32x2_to_bfloat2(acc[q * 4 + 2] * inv_d, acc[q * 4 + 3] * inv_d),
+                )
+        else:
+            d_base = row_head_base + Int64(lane * 16)
+            s = Int32(0)
+            while (s + Int32(1)) < row_splits:
+                w0 = shfl_idx_f32(split_w, s)
+                w1 = shfl_idx_f32(split_w, s + Int32(1))
+                addr0 = d_base + Int64(s) * split_stride
+                addr1 = addr0 + split_stride
+                u0_0, u0_1, u0_2, u0_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                v0_0, v0_1, v0_2, v0_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                u1_0, u1_1, u1_2, u1_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                v1_0, v1_1, v1_2, v1_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                if w0 > Float32(0.0):
+                    u0_0, u0_1, u0_2, u0_3 = ld_global_nc_v4_u32(addr0)
+                    v0_0, v0_1, v0_2, v0_3 = ld_global_nc_v4_u32(addr0 + Int64(512))
+                if w1 > Float32(0.0):
+                    u1_0, u1_1, u1_2, u1_3 = ld_global_nc_v4_u32(addr1)
+                    v1_0, v1_1, v1_2, v1_3 = ld_global_nc_v4_u32(addr1 + Int64(512))
+                if w0 > Float32(0.0):
+                    _accum_split_512_packed_loaded(
+                        acc, w0, u0_0, u0_1, u0_2, u0_3, v0_0, v0_1, v0_2, v0_3,
+                        partial_fmt=self.partial_fmt,
+                    )
+                if w1 > Float32(0.0):
+                    _accum_split_512_packed_loaded(
+                        acc, w1, u1_0, u1_1, u1_2, u1_3, v1_0, v1_1, v1_2, v1_3,
+                        partial_fmt=self.partial_fmt,
+                    )
+                s = s + Int32(2)
+            if s < row_splits:
+                w = shfl_idx_f32(split_w, s)
+                if w > Float32(0.0):
+                    addr = d_base + Int64(s) * split_stride
+                    u0, u1, u2, u3 = ld_global_nc_v4_u32(addr)
+                    v0, v1, v2, v3 = ld_global_nc_v4_u32(addr + Int64(512))
+                    _accum_split_512_packed_loaded(
+                        acc, w, u0, u1, u2, u3, v0, v1, v2, v3,
+                        partial_fmt=self.partial_fmt,
+                    )
+            out_base = out_head_base + Int64(lane * 16)
+            st_global_v4_u32(
+                out_base,
+                pack_f32x2_to_bfloat2(acc[0] * inv_d, acc[1] * inv_d),
+                pack_f32x2_to_bfloat2(acc[2] * inv_d, acc[3] * inv_d),
+                pack_f32x2_to_bfloat2(acc[4] * inv_d, acc[5] * inv_d),
+                pack_f32x2_to_bfloat2(acc[6] * inv_d, acc[7] * inv_d),
+            )
+            st_global_v4_u32(
+                out_base + Int64(512),
+                pack_f32x2_to_bfloat2(acc[8] * inv_d, acc[9] * inv_d),
+                pack_f32x2_to_bfloat2(acc[10] * inv_d, acc[11] * inv_d),
+                pack_f32x2_to_bfloat2(acc[12] * inv_d, acc[13] * inv_d),
+                pack_f32x2_to_bfloat2(acc[14] * inv_d, acc[15] * inv_d),
+            )
