@@ -146,6 +146,39 @@ def test_native_record_geometry():
     assert torch.nn.functional.cosine_similarity(decoded.flatten(),x.flatten(),dim=0)>0.999
 
 
+@pytest.mark.parametrize("kind", ("i8", "i8:i8"))
+def test_native_i8_record_unsigned_affine_values(kind):
+    from b12x.attention._shared.kv_int_quant import (
+        fma_rn_f32_torch, pack_mla_record_torch, parse_mla_kv_cache, unpack_mla_record_torch,
+    )
+
+    # Row 0 of the E2 layer-7 fixture (sha256 dc2643d9e5cb553282b4fb228271f55f7bf13d52017f1abbb007d55195aca001).
+    # Source: baidu/ERNIE-5.5-Flash-Preview-BF16@33a9925b17506c5ff57accac2b31a6520c951c4e.
+    # Stored after KV-A projection, BF16 latent RMSNorm, and position-zero interleaved RoPE.
+    path = Path(__file__).with_name("fixtures") / "ernie55_layer7_r0.bf16"
+    row = torch.frombuffer(bytearray(path.read_bytes()), dtype=torch.bfloat16).reshape(1, 576)
+    layout = parse_mla_kv_cache(kind)
+    record = pack_mla_record_torch(row[:, :512], row[:, 512:], layout)
+    expected, expected_rope = unpack_mla_record_torch(record, layout)
+    codes = record[:, :512].reshape(1, 8, 64)
+    scales = record[:, layout.latent_scales_offset:layout.latent_scales_offset + 16].view(torch.float16)
+    zeros = record[:, layout.latent_zps_offset:layout.latent_zps_offset + 8]
+    opposite = (codes >= 128) != (zeros[:, :, None] >= 128)
+    assert (zeros >= 128).any() and (codes >= 128).any() and opposite.any()
+    def latent(q, z):
+        return ((q.float() - z[:, :, None].float()) * scales[:, :, None]).reshape(1, 512).bfloat16()
+    assert torch.equal(latent(codes, zeros), expected)
+    # Reproduce the old sign extension. Exactly the opposite-high-bit pairs break.
+    assert torch.equal(latent(codes.view(torch.int8), zeros.view(torch.int8)) != expected, opposite.flatten(1))
+
+    if kind == "i8:i8":
+        tail = record[:, layout.rope_payload_offset:layout.rope_payload_offset + 64]
+        meta = record[:, layout.rope_meta_offset:layout.rope_meta_offset + 8].view(torch.float32)
+        assert (tail >= 128).any()
+        assert torch.equal(fma_rn_f32_torch(tail.float(), meta[:, :1], meta[:, 1:]).bfloat16(), expected_rope)
+        assert not torch.equal(fma_rn_f32_torch(tail.view(torch.int8).float(), meta[:, :1], meta[:, 1:]).bfloat16(), expected_rope)
+
+
 @pytest.mark.parametrize("kind", ("i8", "i8_i8"))
 def test_native_i8_attention_widens_unsigned_codes(tmp_path, kind):
     """Check compiled SM120/121 readers on a CPU host with an offline export."""
@@ -161,7 +194,6 @@ def test_native_i8_attention_widens_unsigned_codes(tmp_path, kind):
     sass = subprocess.check_output(["nvdisasm", "-c", cubin], text=True)
     assert re.search(r"\bLDG\.[^ ;]*\.U8\b", sass)
     assert not re.search(r"\bLDG\.[^ ;]*\.S8\b", sass), f"signed K1 byte load in {obj}"
-
 
 
 def test_phase_tables_against_reference(ref):
