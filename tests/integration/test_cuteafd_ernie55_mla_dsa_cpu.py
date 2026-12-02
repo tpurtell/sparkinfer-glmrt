@@ -192,8 +192,14 @@ def test_native_i8_attention_widens_unsigned_codes(tmp_path, kind):
     cubin = tmp_path / f"{kind}.cubin"
     cubin.write_bytes(image)
     sass = subprocess.check_output(["nvdisasm", "-c", cubin], text=True)
-    assert re.search(r"\bLDG\.[^ ;]*\.U8\b", sass)
-    assert not re.search(r"\bLDG\.[^ ;]*\.S8\b", sass), f"signed K1 byte load in {obj}"
+    has_direct_u8 = bool(re.search(r"\bLDG\.[^ ;]*\.U8\b", sass))
+    has_smem_u8 = bool(
+        re.search(r"\bUBLKCP\b", sass)
+        and re.search(r"\bLDS\.U8\b", sass)
+        and re.search(r"\bPRMT\b", sass)
+    )
+    assert has_direct_u8 or has_smem_u8, f"missing unsigned K1 byte widen path in {obj}"
+    assert not re.search(r"\b(?:LDG|LDS)\.[^ ;]*\.S8\b", sass), f"signed K1 byte load in {obj}"
 
 
 def test_phase_tables_against_reference(ref):

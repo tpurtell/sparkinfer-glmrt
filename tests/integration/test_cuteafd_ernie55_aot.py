@@ -14,6 +14,7 @@ Closes Review #55 I1/I2 and Review #103 I1/I2 owned GPU coverage requirements.
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import pytest
 import torch
@@ -777,7 +778,7 @@ def test_ernie55_mla_attention_parity_boundaries_frozen_and_graph(kind: str) -> 
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("kind", ["fp8", "bf16"])
+@pytest.mark.parametrize("kind", ["fp8", "bf16", "i8", "i8:i8"])
 def test_ernie55_mla_dsa_int64_big_pid_past_2gib(kind: str) -> None:
     """Park live index & MLA pages past the 2^31 byte boundary and run rank_pack -> index_post -> index_select -> mla_attention."""
     dev = torch.device("cuda")
@@ -790,16 +791,17 @@ def test_ernie55_mla_dsa_int64_big_pid_past_2gib(kind: str) -> None:
     high_idx_page = torch.iinfo(torch.int32).max // idx_page_bytes + 5
     assert high_idx_page * idx_page_bytes > torch.iinfo(torch.int32).max
 
-    mla_rec_bytes = 656 if kind == "fp8" else 1152
+    layout = parse_mla_kv_cache(kind)
+    mla_rec_bytes = layout.record_bytes
     mla_page_bytes = PAGE * mla_rec_bytes
     high_mla_page = torch.iinfo(torch.int32).max // mla_page_bytes + 5
     assert high_mla_page * mla_page_bytes > torch.iinfo(torch.int32).max
 
     idx_pool = torch.empty((high_idx_page + live_pages + 2, PAGE, 132), dtype=torch.uint8, device=dev)
     mla_pool = (
-        torch.empty((high_mla_page + live_pages + 2, PAGE, 656), dtype=torch.uint8, device=dev)
-        if kind == "fp8"
-        else torch.empty((high_mla_page + live_pages + 2, PAGE, 576), dtype=torch.bfloat16, device=dev)
+        torch.empty((high_mla_page + live_pages + 2, PAGE, 576), dtype=torch.bfloat16, device=dev)
+        if kind == "bf16"
+        else torch.empty((high_mla_page + live_pages + 2, PAGE, mla_rec_bytes), dtype=torch.uint8, device=dev)
     )
     try:
         # Poison low pages so any Int32 overflow explodes loudly!
@@ -885,7 +887,12 @@ def test_ernie55_mla_dsa_int64_big_pid_past_2gib(kind: str) -> None:
 
         # Verify against independent FP32 oracle reading directly from the high MLA slice!
         mla_high_flat = mla_pool[high_mla_page : high_mla_page + live_pages].reshape(n_tok, -1)
-        decoded_high = _decode_mla_fp8_records(mla_high_flat) if kind == "fp8" else mla_high_flat.float()
+        if kind == "fp8":
+            decoded_high = _decode_mla_fp8_records(mla_high_flat)
+        elif kind.startswith("i"):
+            decoded_high = torch.cat(unpack_mla_record_torch(mla_high_flat, layout), dim=1).float()
+        else:
+            decoded_high = mla_high_flat.float()
         for r in range(sel_rows):
             rel_slots = (selected_mla[r].long() - high_mla_page * PAGE)
             k = decoded_high[rel_slots]
@@ -1293,3 +1300,165 @@ def test_ernie55_mhc_output_and_router_parity_poison_graph_frozen() -> None:
     torch.cuda.synchronize(dev)
     assert torch.equal(rids[:live_rows], ids_e[:live_rows])
     assert torch.equal(rwts[:live_rows], wts_e[:live_rows])
+
+
+# =============================================================================
+# 9. Layer-7 Unsigned K1 Byte Fixture on GPU & Spec == Decode Bitwise Parity
+# =============================================================================
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("kind", ["i8", "i8:i8"])
+def test_ernie55_mla_attention_layer7_unsigned_k1_gpu(kind: str) -> None:
+    """Verify published ERNIE layer-7 unsigned K1 codes/ZPs (>=128) end-to-end on GPU."""
+    dev = torch.device("cuda")
+    torch.manual_seed(203)
+    path = Path(__file__).with_name("fixtures") / "ernie55_layer7_r0.bf16"
+    row_bf16 = torch.frombuffer(bytearray(path.read_bytes()), dtype=torch.bfloat16).reshape(1, 576).to(dev)
+    layout = parse_mla_kv_cache(kind)
+
+    n_tok = 64
+    base_rec = pack_mla_record_torch(row_bf16[:, :512], row_bf16[:, 512:], layout)
+    codes = base_rec[:, :512].reshape(1, 8, 64)
+    zeros = base_rec[:, layout.latent_zps_offset : layout.latent_zps_offset + 8]
+    assert bool((codes >= 128).any().item()) and bool((zeros >= 128).any().item())
+
+    cache = base_rec.repeat(n_tok, 1).contiguous()
+    decoded_k = torch.cat(unpack_mla_record_torch(cache, layout), dim=1).float()
+    query = torch.randn((2, HEADS, 576), dtype=torch.bfloat16, device=dev) * 0.2
+    sink = torch.randn((HEADS,), dtype=torch.bfloat16, device=dev) * 0.3
+    lengths = torch.tensor([1, n_tok], dtype=torch.int32, device=dev)
+    selected = torch.full((2, UNION), -1, dtype=torch.int32, device=dev)
+    selected[0, 0] = 0
+    selected[1, :n_tok] = torch.arange(n_tok, dtype=torch.int32, device=dev)
+
+    latent = torch.full((2, HEADS, 512), float("nan"), dtype=torch.bfloat16, device=dev)
+    lse = torch.full((2, HEADS), float("nan"), dtype=torch.float32, device=dev)
+    compile_ernie55_mla_attention_aot(kind=kind).launch(
+        query, cache, selected, lengths, sink, latent, lse, scalars=(2,)
+    )
+    torch.cuda.synchronize(dev)
+
+    for r in range(2):
+        ln = int(lengths[r].item())
+        k = decoded_k[:ln]
+        scores = torch.matmul(query[r].float(), k.T) * (256.0 ** -0.5)
+        with_sink = torch.cat([scores, sink.float()[:, None]], dim=-1)
+        lse_ref = torch.logsumexp(with_sink, dim=-1)
+        out_ref = torch.matmul(torch.softmax(with_sink, dim=-1)[:, :-1], k[:, :512])
+        assert torch.isfinite(latent[r]).all() and torch.count_nonzero(latent[r]) > 0
+        assert _cosine(latent[r], out_ref) > 0.9999
+        assert _rel_rmse(latent[r], out_ref) < 0.008
+        torch.testing.assert_close(lse[r], lse_ref, atol=2e-3, rtol=1e-3)
+
+
+@torch.inference_mode()
+def test_ernie55_spec_decode_bitwise_invariance() -> None:
+    """Verify rows=1 single decode equals batched speculative rows=64 bit-for-bit."""
+    dev = torch.device("cuda")
+    torch.manual_seed(204)
+    batch_rows = 64
+    probe_indices = (0, 1, 7, 31, 63)
+
+    # --- 9a. MLA attention across all KV cache formats ---
+    pool_tokens = UNION + 64
+    kv_f32 = torch.randn((pool_tokens, 576), dtype=torch.bfloat16, device=dev).float() * 0.3
+    query_mla = torch.randn((batch_rows, HEADS, 576), dtype=torch.bfloat16, device=dev) * 0.25
+    sink_mla = torch.randn((HEADS,), dtype=torch.bfloat16, device=dev) * 0.4
+    lengths_mla = torch.tensor(
+        [0 if i % 16 == 0 else (1 if i % 16 == 1 else (33 if i % 16 == 2 else UNION)) for i in range(batch_rows)],
+        dtype=torch.int32, device=dev,
+    )
+    perm = torch.randperm(pool_tokens, dtype=torch.int32, device=dev)
+    selected_mla = torch.full((batch_rows, UNION), -1, dtype=torch.int32, device=dev)
+    for i in range(batch_rows):
+        ln = int(lengths_mla[i].item())
+        if ln > 0:
+            selected_mla[i, :ln] = torch.roll(perm, i)[:ln]
+
+    for kind in MLA_KV_CACHES:
+        if kind == "fp8":
+            lat = kv_f32[:, :512].view(pool_tokens, 4, 128)
+            sc = _fp8_scale_torch(lat.abs().amax(dim=-1, keepdim=True))
+            cache = torch.empty((pool_tokens, 656), dtype=torch.uint8, device=dev)
+            cache[:, :512] = (lat / sc).to(torch.float8_e4m3fn).view(pool_tokens, 512).view(torch.uint8)
+            cache[:, 512:528] = sc.view(pool_tokens, 4).float().view(torch.uint8)
+            cache[:, 528:656] = kv_f32[:, 512:].to(torch.bfloat16).view(torch.uint8)
+        elif kind.startswith("i"):
+            cache = pack_mla_record_torch(kv_f32[:, :512].bfloat16(), kv_f32[:, 512:].bfloat16(), parse_mla_kv_cache(kind))
+        else:
+            cache = kv_f32.to(torch.bfloat16).contiguous()
+
+        prog = compile_ernie55_mla_attention_aot(kind=kind)
+        lat_batched = torch.full((batch_rows, HEADS, 512), float("nan"), dtype=torch.bfloat16, device=dev)
+        lse_batched = torch.full((batch_rows, HEADS), float("nan"), dtype=torch.float32, device=dev)
+        prog.launch(query_mla, cache, selected_mla, lengths_mla, sink_mla, lat_batched, lse_batched, scalars=(batch_rows,))
+        torch.cuda.synchronize(dev)
+
+        for r in probe_indices:
+            lat1 = torch.full((1, HEADS, 512), float("nan"), dtype=torch.bfloat16, device=dev)
+            lse1 = torch.full((1, HEADS), float("nan"), dtype=torch.float32, device=dev)
+            prog.launch(
+                query_mla[r : r + 1].contiguous(), cache,
+                selected_mla[r : r + 1].contiguous(), lengths_mla[r : r + 1].contiguous(),
+                sink_mla, lat1, lse1, scalars=(1,),
+            )
+            torch.cuda.synchronize(dev)
+            assert torch.equal(lat1[0].view(torch.uint16), lat_batched[r].view(torch.uint16)), f"mla {kind} spec!=decode row {r}"
+            assert torch.equal(lse1[0], lse_batched[r]), f"mla {kind} lse spec!=decode row {r}"
+
+    # --- 9b. HCA heads=32 and heads=64 ---
+    comp_page_bytes = main_page_bytes(128)
+    comp_cache = torch.randint(0, 120, (8, comp_page_bytes), dtype=torch.uint8, device=dev)
+    swa_cache = torch.randint(0, 120, (256, 584), dtype=torch.uint8, device=dev)
+    pos_hca = torch.tensor(
+        [-1 if i % 8 == 0 else (0 if i % 8 == 1 else (127 if i % 8 == 2 else 383)) for i in range(batch_rows)],
+        dtype=torch.int32, device=dev,
+    )
+    seq_hca = torch.zeros((batch_rows,), dtype=torch.int32, device=dev)
+    comp_pages = torch.tensor([[0, 1]], dtype=torch.int32, device=dev)
+    swa_slots = torch.arange(128, dtype=torch.int32, device=dev).unsqueeze(0).repeat(batch_rows, 1).contiguous()
+    for heads in (32, 64):
+        prog_hca = compile_ernie55_hca_aot(heads=heads)
+        q_hca = torch.randn((batch_rows, heads, 512), dtype=torch.bfloat16, device=dev) * 0.25
+        sink_hca = torch.randn((heads,), dtype=torch.float32, device=dev) * 0.4
+        out_b = torch.full((batch_rows, heads, 512), float("nan"), dtype=torch.bfloat16, device=dev)
+        lse_b = torch.full((batch_rows, heads), float("nan"), dtype=torch.float32, device=dev)
+        prog_hca.launch(q_hca, pos_hca, seq_hca, comp_pages, comp_cache, swa_slots, swa_cache, sink_hca, out_b, lse_b, scalars=(batch_rows, 2))
+        torch.cuda.synchronize(dev)
+        for r in probe_indices:
+            out1 = torch.full((1, heads, 512), float("nan"), dtype=torch.bfloat16, device=dev)
+            lse1 = torch.full((1, heads), float("nan"), dtype=torch.float32, device=dev)
+            prog_hca.launch(
+                q_hca[r : r + 1].clone(), pos_hca[r : r + 1].clone(), seq_hca[r : r + 1].clone(),
+                comp_pages, comp_cache, swa_slots[r : r + 1].clone(), swa_cache, sink_hca, out1, lse1, scalars=(1, 2),
+            )
+            torch.cuda.synchronize(dev)
+            assert torch.equal(out1[0].view(torch.uint16), out_b[r].view(torch.uint16)), f"hca h{heads} spec!=decode row {r}"
+            assert torch.equal(lse1[0], lse_b[r]), f"hca h{heads} lse spec!=decode row {r}"
+
+    # --- 9c. MLA rank_pack stride=640 across fp8, i8, i8:i8 ---
+    q_a_rp = torch.randn((batch_rows, 1024), dtype=torch.bfloat16, device=dev) * 0.4
+    kv_a_rp = torch.randn((batch_rows, 640), dtype=torch.bfloat16, device=dev) * 0.4
+    q_w_rp = torch.randn((1024,), dtype=torch.bfloat16, device=dev) * 0.2 + 1.0
+    kv_w_rp = torch.randn((512,), dtype=torch.bfloat16, device=dev) * 0.2 + 1.0
+    pos_rp = torch.arange(batch_rows, dtype=torch.int32, device=dev)
+    slots_rp = torch.arange(batch_rows, dtype=torch.int32, device=dev)
+    phase_rp = _plain_phase_torch(batch_rows, dev)
+    for kind in ("fp8", "i8", "i8:i8"):
+        lay_rp = parse_mla_kv_cache(kind)
+        prog_rp = compile_ernie55_mla_rank_pack_aot(kind=kind, kv_a_stride=640)
+        qc_b = torch.empty((batch_rows, 1024), dtype=torch.bfloat16, device=dev)
+        cache_b = torch.empty((batch_rows, lay_rp.record_bytes), dtype=torch.uint8, device=dev)
+        prog_rp.launch(q_a_rp, kv_a_rp, q_w_rp, kv_w_rp, pos_rp, slots_rp, phase_rp, qc_b, cache_b, scalars=(batch_rows,))
+        torch.cuda.synchronize(dev)
+        for r in probe_indices:
+            qc1 = torch.empty((1, 1024), dtype=torch.bfloat16, device=dev)
+            cache1 = torch.empty((batch_rows, lay_rp.record_bytes), dtype=torch.uint8, device=dev)
+            prog_rp.launch(
+                q_a_rp[r : r + 1].clone(), kv_a_rp[r : r + 1].clone(), q_w_rp, kv_w_rp,
+                pos_rp[r : r + 1].clone(), slots_rp[r : r + 1].clone(), phase_rp, qc1, cache1, scalars=(1,),
+            )
+            torch.cuda.synchronize(dev)
+            assert torch.equal(qc1[0].view(torch.uint16), qc_b[r].view(torch.uint16))
+            assert torch.equal(cache1[r], cache_b[r])
