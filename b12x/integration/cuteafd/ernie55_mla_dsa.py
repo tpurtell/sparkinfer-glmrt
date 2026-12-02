@@ -2,7 +2,7 @@
 
 Physical pages contain 256 contiguous token records in both banks. Index
 records are [128 E4M3 bytes, one F32 scale]; MLA records are the existing
-656-byte FP8 or 1152-byte BF16 layout. All metadata is device-resident.
+shared 512-latent + 64-RoPE layouts. All metadata is device-resident.
 Projection inputs are logical BF16 outputs, not widened checkpoint weights.
 """
 from __future__ import annotations
@@ -12,9 +12,13 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
 import torch
-from cutlass import BFloat16, Float8E4M3FN, Float32, Int32, Int64, Uint8
+from cutlass import BFloat16, Float8E4M3FN, Float16, Float32, Int32, Int64, Uint8
 
-from b12x._lib.intrinsics import div_rn_f32, fabs_f32, fmax_f32
+from b12x._lib.intrinsics import div_rn_f32, fabs_f32, fmax_f32, shared_ptr_to_u32
+from b12x.attention._shared.kv_int_quant import (
+    canonical_mla_kv_cache, finish_mla_int_i4_zps, mla_kv_cache_tag,
+    parse_mla_kv_cache, store_mla_int_latent_group64, store_mla_rope_and_pad,
+)
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import (BatchedBf16Gemm, _block_sum, _fp8_scale,
                           _reduction_storage, _rsqrt, _warp_max, _warp_sum)
@@ -30,6 +34,7 @@ WINDOW = 128
 UNION = TOPK + WINDOW
 SELECT_CHUNK = 2048
 EPS = 1e-6
+MLA_KV_CACHES = ("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8")
 
 
 @cute.jit
@@ -45,8 +50,8 @@ def _physical(pages: cute.Pointer, seq: Int32, stride: Int32, token: Int32):
 
 
 class _RankPack:
-    def __init__(self, fp8, kv_a_stride):
-        self.fp8 = fp8
+    def __init__(self, layout, kv_a_stride):
+        self.layout = layout
         self.kv_a_stride = kv_a_stride
 
     @cute.jit
@@ -82,35 +87,57 @@ class _RankPack:
             q_c[row * 1024 + d] = BFloat16(q[j] * qi * Float32(q_weight[d]))
         slot = Int64(slots[row])
         if slot >= 0:
-            if cutlass.const_expr(self.fp8):
-                record = Int64(cache.toint()) + slot * 656
-                fp = cute.make_ptr(Float8E4M3FN, record, cute.AddressSpace.gmem, assumed_align=4)
-                scales = cute.make_ptr(Float32, record + 512, cute.AddressSpace.gmem, assumed_align=4)
-                if tid < 128:
-                    vals = cute.make_rmem_tensor((4,), Float32)
-                    amax = Float32(0)
-                    for j in cutlass.range_constexpr(4):
-                        d = tid * 4 + j
-                        vals[j] = Float32(BFloat16(Float32(kv_a[row * self.kv_a_stride + d]) * ki * Float32(kv_weight[d])))
-                        amax = fmax_f32(amax, fabs_f32(vals[j]))
-                    scale = _fp8_scale(_warp_max(amax))
-                    for j in cutlass.range_constexpr(4):
-                        fp[tid * 4 + j] = Float8E4M3FN(div_rn_f32(vals[j], scale))
-                    if tid % 32 == 0:
-                        scales[tid // 32] = scale
-                rope = cute.make_ptr(BFloat16, record + 528, cute.AddressSpace.gmem, assumed_align=4)
+            if cutlass.const_expr(self.layout.content_fmt in ("i4", "i8")):
+                record = Int64(cache.toint()) + slot * self.layout.record_bytes
+                warp, lane = tid // 32, tid % 32
+                d = warp * 64 + lane * 2
+                kv = row * self.kv_a_stride
+                v0 = Float32(BFloat16(Float32(kv_a[kv + d]) * ki * Float32(kv_weight[d])))
+                v1 = Float32(BFloat16(Float32(kv_a[kv + d + 1]) * ki * Float32(kv_weight[d + 1])))
+                zps = shared_ptr_to_u32(storage.sums.data_ptr())
+                if cutlass.const_expr(self.layout.content_fmt == "i4"):
+                    cute.arch.barrier()  # reuse the completed RMSNorm reduction storage
+                store_mla_int_latent_group64(record, v0, v1, warp, lane, zps, layout=self.layout)
+                if cutlass.const_expr(self.layout.content_fmt == "i4"):
+                    cute.arch.barrier()
+                    finish_mla_int_i4_zps(record, tid, zps, layout=self.layout)
+                if tid < 32:
+                    c, s = _phase(phase, positions, row, tid)
+                    a = Float32(kv_a[kv + 512 + 2 * tid])
+                    b = Float32(kv_a[kv + 513 + 2 * tid])
+                    r0 = Float32(BFloat16(a * c - b * s))
+                    r1 = Float32(BFloat16(b * c + a * s))
+                    store_mla_rope_and_pad(record, r0, r1, tid, layout=self.layout)
             else:
-                for j in cutlass.range_constexpr(2):
-                    d = tid + 256 * j
-                    cache[slot * 576 + d] = BFloat16(k[j] * ki * Float32(kv_weight[d]))
-                rope = cute.make_ptr(BFloat16, Int64(cache.toint()) + slot * 1152 + 1024,
-                                     cute.AddressSpace.gmem, assumed_align=4)
-            if tid < 32:
-                c, s = _phase(phase, positions, row, tid)
-                a = Float32(kv_a[row * self.kv_a_stride + 512 + tid * 2])
-                b = Float32(kv_a[row * self.kv_a_stride + 513 + tid * 2])
-                rope[tid * 2] = BFloat16(a * c - b * s)
-                rope[tid * 2 + 1] = BFloat16(b * c + a * s)
+                if cutlass.const_expr(self.layout.content_fmt == "fp8"):
+                    record = Int64(cache.toint()) + slot * 656
+                    fp = cute.make_ptr(Float8E4M3FN, record, cute.AddressSpace.gmem, assumed_align=4)
+                    scales = cute.make_ptr(Float32, record + 512, cute.AddressSpace.gmem, assumed_align=4)
+                    if tid < 128:
+                        vals = cute.make_rmem_tensor((4,), Float32)
+                        amax = Float32(0)
+                        for j in cutlass.range_constexpr(4):
+                            d = tid * 4 + j
+                            vals[j] = Float32(BFloat16(Float32(kv_a[row * self.kv_a_stride + d]) * ki * Float32(kv_weight[d])))
+                            amax = fmax_f32(amax, fabs_f32(vals[j]))
+                        scale = _fp8_scale(_warp_max(amax))
+                        for j in cutlass.range_constexpr(4):
+                            fp[tid * 4 + j] = Float8E4M3FN(div_rn_f32(vals[j], scale))
+                        if tid % 32 == 0:
+                            scales[tid // 32] = scale
+                    rope = cute.make_ptr(BFloat16, record + 528, cute.AddressSpace.gmem, assumed_align=4)
+                else:
+                    for j in cutlass.range_constexpr(2):
+                        d = tid + 256 * j
+                        cache[slot * 576 + d] = BFloat16(k[j] * ki * Float32(kv_weight[d]))
+                    rope = cute.make_ptr(BFloat16, Int64(cache.toint()) + slot * 1152 + 1024,
+                                         cute.AddressSpace.gmem, assumed_align=4)
+                if tid < 32:
+                    c, s = _phase(phase, positions, row, tid)
+                    a = Float32(kv_a[row * self.kv_a_stride + 512 + tid * 2])
+                    b = Float32(kv_a[row * self.kv_a_stride + 513 + tid * 2])
+                    rope[tid * 2] = BFloat16(a * c - b * s)
+                    rope[tid * 2 + 1] = BFloat16(b * c + a * s)
 
 
 class _QAbsorb:
@@ -319,8 +346,8 @@ class _Select:
 
 
 class _Attention:
-    def __init__(self, fp8):
-        self.fp8 = fp8
+    def __init__(self, layout):
+        self.layout = layout
 
     @cute.jit
     def __call__(self, query: cute.Pointer, cache: cute.Pointer, selected: cute.Pointer,
@@ -354,7 +381,34 @@ class _Attention:
         mass = Float32(0)
         for key in range(split*chunk, cutlass.min(length,(split+1)*chunk)):
             slot = Int64(selected[row64*UNION+key])
-            if cutlass.const_expr(self.fp8):
+            if cutlass.const_expr(self.layout.content_fmt in ("i4", "i8")):
+                addr = Int64(cache.toint()) + slot * self.layout.record_bytes
+                codes = cute.make_ptr(Uint8, addr + self.layout.latent_payload_offset, cute.AddressSpace.gmem)
+                scales = cute.make_ptr(Float16, addr + self.layout.latent_scales_offset, cute.AddressSpace.gmem)
+                zps = cute.make_ptr(Uint8, addr + self.layout.latent_zps_offset, cute.AddressSpace.gmem)
+                for group in cutlass.range_constexpr(8):
+                    scale = Float32(scales[group])
+                    if cutlass.const_expr(self.layout.content_fmt == "i4"):
+                        zp = (Int32(zps[group // 2]) >> (4 * (group % 2))) & 15
+                    else:
+                        zp = Int32(zps[group])
+                    for half in cutlass.range_constexpr(2):
+                        d = group * 64 + half * 32 + lane
+                        if cutlass.const_expr(self.layout.content_fmt == "i4"):
+                            code = (Int32(codes[d // 2]) >> (4 * (lane % 2))) & 15
+                        else:
+                            code = Int32(codes[d])
+                        v[2 * group + half] = Float32(BFloat16(Float32(code - zp) * scale))
+                if cutlass.const_expr(self.layout.rope_fmt == "i8"):
+                    rope = cute.make_ptr(Uint8, addr + self.layout.rope_payload_offset, cute.AddressSpace.gmem)
+                    meta = cute.make_ptr(Float32, addr + self.layout.rope_meta_offset, cute.AddressSpace.gmem)
+                    for j in cutlass.range_constexpr(2):
+                        v[16+j] = Float32(BFloat16(cute.math.fma(Float32(rope[lane+32*j]), meta[0], meta[1])))
+                else:
+                    rope = cute.make_ptr(BFloat16, addr + self.layout.rope_payload_offset, cute.AddressSpace.gmem)
+                    for j in cutlass.range_constexpr(2):
+                        v[16+j] = Float32(rope[lane+32*j])
+            elif cutlass.const_expr(self.layout.content_fmt == "fp8"):
                 addr = Int64(cache.toint()) + slot*656
                 k = cute.make_ptr(Float8E4M3FN, addr, cute.AddressSpace.gmem, assumed_align=4)
                 sc = cute.make_ptr(Float32, addr+512, cute.AddressSpace.gmem, assumed_align=4)
@@ -449,22 +503,25 @@ def _compile(launch, name, operands, *, geometry=None, key=(), scalars=("rows",)
 
 
 def _cache_kind(kind):
-    if kind not in ("fp8","bf16"):
-        raise ValueError("MLA cache must be fp8 or bf16")
-    return (U,"[pool_tokens,656]",656) if kind=="fp8" else (BF,"[pool_tokens,576]",1152)
+    layout = parse_mla_kv_cache(kind)
+    if layout.content_fmt == "bf16":
+        return layout, BF, "[pool_tokens,576]"
+    return layout, U, f"[pool_tokens,{layout.record_bytes}]"
+
 
 
 def compile_ernie55_mla_rank_pack_aot(*, kind, kv_a_stride=576):
     if kv_a_stride not in (576, 640):
         raise ValueError("KV-A projection stride must be logical 576 or checkpoint-native 640")
-    dtype, shape, size = _cache_kind(kind)
+    kind = canonical_mla_kv_cache(kind)
+    layout, dtype, shape = _cache_kind(kind)
     suffix = "_s640" if kv_a_stride == 640 else ""
-    return _compile(_RankPack(kind=="fp8",kv_a_stride),"mla_rank_pack_"+kind+suffix,(
+    return _compile(_RankPack(layout,kv_a_stride),"mla_rank_pack_"+mla_kv_cache_tag(layout)+suffix,(
         _op("q_a",BF,"[rows,1024]"),_op("kv_a",BF,f"[rows,{kv_a_stride}]"),
         _op("q_weight",BF,"[1024]"),_op("kv_weight",BF,"[512]"),
         _op("positions",I,"[rows]"),_op("slots",I,"[rows]"),_op("phase",FP,"[positions,64]"),
         _op("q_c",BF,"[rows,1024]","out"),_op("cache",dtype,shape,"inout")),
-        geometry={"q_rank":1024,"kv_rank":512,"eps":EPS,"record_bytes":size,"kv_cache":kind,"kv_a_stride":kv_a_stride},key=(kind,kv_a_stride))
+        geometry={"q_rank":1024,"kv_rank":512,"eps":EPS,"record_bytes":layout.record_bytes,"kv_cache":kind,"kv_a_stride":kv_a_stride},key=(kind,kv_a_stride))
 
 
 def compile_ernie55_mla_q_absorb_aot():
@@ -505,13 +562,14 @@ def compile_ernie55_index_select_aot(*, max_rows, max_context):
 
 
 def compile_ernie55_mla_attention_aot(*, kind):
-    dtype,shape,size = _cache_kind(kind)
-    return _compile(_Attention(kind=="fp8"),"mla_attention_"+kind,(
+    kind = canonical_mla_kv_cache(kind)
+    layout, dtype, shape = _cache_kind(kind)
+    return _compile(_Attention(layout),"mla_attention_"+mla_kv_cache_tag(layout),(
         _op("query",BF,"[rows,64,576]"),_op("cache",dtype,shape),
         _op("selected",I,"[rows,2176]"),_op("lengths",I,"[rows]"),_op("sink",BF,"[64]"),
         _op("latent",BF,"[rows,64,512]","out"),_op("lse",FP,"[rows,64]","out")),
         geometry={"heads":64,"latent":512,"rope":64,"union":UNION,"scale":256**-0.5,
-                  "record_bytes":size,"kv_cache":kind},key=(kind,))
+                  "record_bytes":layout.record_bytes,"kv_cache":kind},key=(kind,))
 
 
 def compile_ernie55_mla_uv_aot():

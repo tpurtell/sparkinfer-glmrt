@@ -19,6 +19,9 @@ import pytest
 import torch
 
 from b12x._lib.runtime_control import kernel_resolution_guard as _frozen
+from b12x.attention._shared.kv_int_quant import (
+    pack_mla_record_torch, parse_mla_kv_cache, unpack_mla_record_torch,
+)
 from b12x.attention.dsv4_compressor._cute import (
     MAIN_NOPE,
     PAYLOAD_BYTES,
@@ -38,6 +41,7 @@ from b12x.integration.cuteafd.ernie55_mhc import (
 from b12x.integration.cuteafd.ernie55_mla_dsa import (
     EPS,
     HEADS,
+    MLA_KV_CACHES,
     PAGE,
     SELECT_CHUNK,
     TOPK,
@@ -199,7 +203,7 @@ def _oracle_select_union(
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("kind", ["fp8", "bf16"])
+@pytest.mark.parametrize("kind", MLA_KV_CACHES)
 def test_ernie55_mla_rank_pack_parity_stride640_poison_masked_and_graph(kind: str) -> None:
     dev = torch.device("cuda")
     torch.manual_seed(101 + (0 if kind == "fp8" else 1))
@@ -229,8 +233,9 @@ def test_ernie55_mla_rank_pack_parity_stride640_poison_masked_and_graph(kind: st
     positions = torch.tensor([0, -1, 19, 127, 255, -1, 7, 13, -1, 200, 31, 0, 1, 2, 3, 4], dtype=torch.int32, device=dev)
 
     sentinel_byte = 0xA5
-    if kind == "fp8":
-        cache_576 = torch.full((pool_tokens, 656), sentinel_byte, dtype=torch.uint8, device=dev)
+    layout = parse_mla_kv_cache(kind)
+    if kind != "bf16":
+        cache_576 = torch.full((pool_tokens, layout.record_bytes), sentinel_byte, dtype=torch.uint8, device=dev)
         cache_640 = cache_576.clone()
     else:
         cache_576 = torch.full((pool_tokens, 576), float("nan"), dtype=torch.bfloat16, device=dev)
@@ -271,6 +276,15 @@ def test_ernie55_mla_rank_pack_parity_stride640_poison_masked_and_graph(kind: st
 
     k_f = kv_a_576[:live_rows, :512].float()
     k_norm = (k_f * torch.rsqrt(k_f.pow(2).mean(-1, keepdim=True) + EPS) * kv_w.float()).to(torch.bfloat16).float()
+    if layout.content_fmt in ("i4", "i8"):
+        # Capture the exact pre-quantization BF16 producer output, including its
+        # RMSNorm reduction and interleaved RoPE rounding.
+        bf = torch.empty((pool_tokens, 576), dtype=torch.bfloat16, device=dev)
+        compile_ernie55_mla_rank_pack_aot(kind="bf16", kv_a_stride=640).launch(
+            q_a, kv_a_640, q_w, kv_w, positions, slots, phase, q_c_576, bf, scalars=(live_rows,))
+        valid = slots[:live_rows][slots[:live_rows] >= 0].long()
+        expected = pack_mla_record_torch(bf[valid, :512], bf[valid, 512:], layout)
+        assert torch.equal(cache_640[valid], expected)
     for row in range(live_rows):
         sl = int(slots[row].item())
         if sl < 0:
@@ -283,7 +297,7 @@ def test_ernie55_mla_rank_pack_parity_stride640_poison_masked_and_graph(kind: st
             got = _decode_mla_fp8_records(cache_640[sl : sl + 1])[0]
             assert _cosine(got[:512], k_norm[row]) > 0.998
             torch.testing.assert_close(got[512:], rope_ref, atol=1e-2, rtol=1e-2)
-        else:
+        elif kind == "bf16":
             got = cache_640[sl].float()
             assert _cosine(got[:512], k_norm[row]) > 0.99999
             torch.testing.assert_close(got[512:], rope_ref, atol=1e-2, rtol=1e-2)
@@ -670,7 +684,7 @@ def test_ernie55_index_select_bounded_fold_multiseq_permuted_and_boundaries() ->
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("kind", ["fp8", "bf16"])
+@pytest.mark.parametrize("kind", MLA_KV_CACHES)
 def test_ernie55_mla_attention_parity_boundaries_frozen_and_graph(kind: str) -> None:
     dev = torch.device("cuda")
     torch.manual_seed(105 + (0 if kind == "fp8" else 1))
@@ -688,6 +702,10 @@ def test_ernie55_mla_attention_parity_boundaries_frozen_and_graph(kind: str) -> 
         cache[:, 512:528] = sc.view(pool_tokens, 4).float().view(torch.uint8)
         cache[:, 528:656] = kv_f32[:, 512:].to(torch.bfloat16).view(torch.uint8)
         decoded_kv = _decode_mla_fp8_records(cache)
+    elif kind.startswith("i"):
+        layout = parse_mla_kv_cache(kind)
+        cache = pack_mla_record_torch(kv_f32[:, :512].bfloat16(), kv_f32[:, 512:].bfloat16(), layout)
+        decoded_kv = torch.cat(unpack_mla_record_torch(cache, layout), dim=1).float()
     else:
         cache = kv_f32.to(torch.bfloat16).contiguous()
         decoded_kv = cache.float()

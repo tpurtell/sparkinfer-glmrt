@@ -112,8 +112,19 @@ def test_absorbed_attention_reference(ref):
 def test_native_record_geometry():
     from b12x.integration.cuteafd import ernie55_mla_dsa as m
     assert (m.PAGE,m.TOPK,m.WINDOW,m.UNION)==(256,2048,128,2176)
-    assert m._cache_kind("fp8")[2]==512+4*4+64*2==656
-    assert m._cache_kind("bf16")[2]==576*2==1152
+    expected = {"fp8": 656, "bf16": 1152, "i8": 672, "i8:i8": 608, "i4": 416, "i4:i8": 352}
+    assert set(m.MLA_KV_CACHES) == set(expected)
+    for kind, size in expected.items():
+        layout, dtype, shape = m._cache_kind(kind)
+        assert layout.record_bytes == size
+        assert dtype == (torch.bfloat16 if kind == "bf16" else torch.uint8)
+        assert shape == f"[pool_tokens,{576 if kind == 'bf16' else size}]"
+        assert m.mla_kv_cache_tag(layout) == kind.replace(":", "_")
+        if ":" not in kind:
+            assert m._cache_kind(kind + ":bf16") == (layout, dtype, shape)
+    for invalid in ("fp8:i8", "bf16:i8", "i8:i4", "i4:i4"):
+        with pytest.raises(ValueError):
+            m._cache_kind(invalid)
     # Ordinary physical page permutation, no unallocated records.
     pages = torch.tensor([3,1,4,0,2,6,5,8,7])
     logical = torch.arange(2176)

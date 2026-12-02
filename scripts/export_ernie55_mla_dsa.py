@@ -39,15 +39,14 @@ def main():
     a.output.mkdir(parents=True, exist_ok=True)
     factories = [
         (m.compile_ernie55_mla_rank_pack_aot, {"kind": k, "kv_a_stride": stride})
-        for stride in (576,640) for k in ("bf16","fp8")
+        for stride in (576,640) for k in m.MLA_KV_CACHES
     ] + [
         (m.compile_ernie55_mla_phase_aot, {}),
         (m.compile_ernie55_mla_q_absorb_aot, {}),
         (m.compile_ernie55_index_project_aot, {}),
         (m.compile_ernie55_index_post_aot, {}),
         (m.compile_ernie55_index_select_aot, {"max_rows": a.rows,"max_context": a.context}),
-        (m.compile_ernie55_mla_attention_aot, {"kind":"bf16"}),
-        (m.compile_ernie55_mla_attention_aot, {"kind":"fp8"}),
+        *((m.compile_ernie55_mla_attention_aot, {"kind": k}) for k in m.MLA_KV_CACHES),
         (m.compile_ernie55_mla_uv_aot, {}),
         (m.compile_ernie55_hca_query_aot, {"heads":64}),
         (m.compile_ernie55_hca_query_aot, {"heads":32}),
