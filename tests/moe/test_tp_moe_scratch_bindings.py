@@ -711,6 +711,31 @@ def test_trellis_scratch_plan_can_own_bf16_epilogue_output(
     assert output_spec.dtype == torch.bfloat16
 
 
+def _fixture_full_rotation_launches():
+    # Only selector metadata is needed for these CPU binding tests; no kernel
+    # is launched. The real planner's compile matrix is tested separately.
+    return (
+        tuple((tokens, SimpleNamespace(broadcast_suh=broadcast))
+              for tokens in range(1, 5) for broadcast in (False, True)),
+        tuple((dtype, mapped, SimpleNamespace(broadcast_svh=broadcast))
+              for dtype in (torch.int32, torch.int64)
+              for mapped in (False, True) for broadcast in (False, True)),
+    )
+
+
+def _fixture_full_rotation_payload(tensors):
+    # The binding selects the retained launch using the rotation-table extent.
+    # Reuse this binding fixture's existing per-expert scale tensors.
+    hidden = tensors["a"].shape[1]
+    return SimpleNamespace(
+        params_dtype=torch.float16,
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        gate_suh=tensors["a1_gscale"][:, None].expand(-1, hidden),
+        down_svh=tensors["a2_gscale"][:, None].expand(-1, hidden),
+    )
+
+
 @pytest.mark.parametrize("plan_dtype", [torch.float16, torch.bfloat16])
 def test_full_rotation_binds_bf16_input_to_fp16_prepared_weights(
     monkeypatch: pytest.MonkeyPatch, plan_dtype: torch.dtype,
@@ -719,7 +744,7 @@ def test_full_rotation_binds_bf16_input_to_fp16_prepared_weights(
     monkeypatch.setattr(
         tp_moe_impl,
         "_plan_full_rotation_w4a16_launches",
-        lambda **_kwargs: ((), ()),
+        lambda **_kwargs: _fixture_full_rotation_launches(),
     )
     weight_plan = plan_b12x_fp4_moe_weights(
         quant_modes="w4a16",
@@ -747,11 +772,7 @@ def test_full_rotation_binds_bf16_input_to_fp16_prepared_weights(
         )
     )
     tensors = _runtime_tensors(m=3, n=128)
-    payload = SimpleNamespace(
-        params_dtype=torch.float16,
-        weight_layout="trellis_t256",
-        scale_format="e4m3_k32",
-    )
+    payload = _fixture_full_rotation_payload(tensors)
     experts = _experts(tensors, weight_plan, payload)
 
     assert (
@@ -808,32 +829,25 @@ def test_trellis_launch_planner_compiles_fixed_launch_matrix() -> None:
         )
     )
 
-    assert tuple(tokens for tokens, _launch in plan._prewarmed_fused_launches) == (
-        1,
-        2,
-        3,
-        4,
+    assert tuple((tokens, launch.broadcast_suh)
+                 for tokens, launch in plan._prewarmed_fused_launches) == tuple(
+        (tokens, broadcast) for tokens in range(1, 5) for broadcast in (False, True)
     )
     assert {
-        (ids_dtype, mapped)
-        for ids_dtype, mapped, _launch in plan._prewarmed_topk_sum_launches
+        (ids_dtype, mapped, launch.broadcast_svh)
+        for ids_dtype, mapped, launch in plan._prewarmed_topk_sum_launches
     } == {
-        (torch.int32, False),
-        (torch.int32, True),
-        (torch.int64, False),
-        (torch.int64, True),
+        (ids_dtype, mapped, broadcast)
+        for ids_dtype in (torch.int32, torch.int64)
+        for mapped in (False, True) for broadcast in (False, True)
     }
+    assert len(plan._prewarmed_topk_sum_launches) == 8
 
 
-def test_trellis_scratch_plan_prewarms_without_forcing_runtime_dispatch(
+def test_trellis_scratch_plan_selects_retained_runtime_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fused_launches = tuple((tokens, object()) for tokens in range(1, 5))
-    sums = tuple(
-        (ids_dtype, mapped, object())
-        for ids_dtype in (torch.int32, torch.int64)
-        for mapped in (False, True)
-    )
+    fused_launches, sums = _fixture_full_rotation_launches()
     monkeypatch.setattr(tp_moe_impl, "get_num_sm", lambda _device: 188)
     monkeypatch.setattr(
         tp_moe_impl,
@@ -879,14 +893,22 @@ def test_trellis_scratch_plan_prewarms_without_forcing_runtime_dispatch(
     output_expert_map = torch.arange(8, dtype=torch.int32)
     plan.bind(
         scratch=_scratch_for_plan(plan),
-        **_binding_args(tensors, _experts(tensors, weight_plan)),
+        **_binding_args(tensors, _experts(tensors, weight_plan,
+                                          _fixture_full_rotation_payload(tensors))),
         output_expert_map=output_expert_map,
     )
 
     assert plan._prewarmed_fused_launches == fused_launches
     assert plan._prewarmed_topk_sum_launches == sums
-    assert captured["fused_launch"] is None
-    assert captured["topk_sum_launch"] is None
+    # Three live tokens, int32 route IDs, an output map, per-expert rotations.
+    assert captured["fused_launch"] is next(
+        launch for tokens, launch in fused_launches
+        if tokens == 3 and not launch.broadcast_suh
+    )
+    assert captured["topk_sum_launch"] is next(
+        launch for dtype, mapped, launch in sums
+        if dtype == torch.int32 and mapped and not launch.broadcast_svh
+    )
 
 
 @pytest.mark.parametrize("tokens", (1, 2))
