@@ -225,23 +225,25 @@ class _FullGqa:
 
 
 class _SlidingGqa:
-    def __init__(self, attention, record_bytes, kv_heads, ring_rows):
+    def __init__(self, attention, record_bytes, kv_heads, max_rows):
         from ._mimo_kernels import MimoRingCommit
         self.attention = attention
-        self.commit = MimoRingCommit(record=2*kv_heads*128, record_bytes=record_bytes, ring_rows=ring_rows)
+        # Each member appends at most one unit and the physical ring holds
+        # window + step rows. Every active row has a different destination.
+        self.commit = MimoRingCommit(record=2*kv_heads*128, record_bytes=record_bytes, ring_rows=max_rows)
 
     @cute.jit
     def __call__(self, q: cute.Pointer, step: cute.Pointer, ring: cute.Pointer, positions: cute.Pointer,
                  ring_slots: cute.Pointer, first: cute.Pointer, out: cute.Pointer,
-                 rows: Int32, stream: cuda.CUstream):
+                 rows: Int32, ring_rows: Int32, stream: cuda.CUstream):
         # The direct epilogue ignores its FP32 partial and LSE pointers.
         dummy = cute.make_ptr(Float32, Int64(out.toint()), cute.AddressSpace.gmem, assumed_align=16)
         self.attention(q, ring, step, positions, first, ring_slots, first, q, out, dummy, dummy,
-                       rows, Int32(0), Int32(1), stream)
+                       rows, ring_rows, Int32(1), stream)
         self.commit(step, ring, ring_slots, first, rows, stream)
 
 
-def compile_gqa(*, kv_heads: int, fmt: str, max_rows: int, ring_rows=0, max_splits=32):
+def compile_gqa(*, kv_heads: int, fmt: str, max_rows: int, sliding=False, max_splits=32):
     """Paged GQA or window-256 attention over native BF16/FP8/K1 records.
 
     Each physical query independently selects its page table. Set splits by
@@ -251,16 +253,16 @@ def compile_gqa(*, kv_heads: int, fmt: str, max_rows: int, ring_rows=0, max_spli
     """
     from ._mimo_kernels import MAX_SPLITS, MimoGqaAttention
     size = _gqa_record(kv_heads, fmt)
-    local = ring_rows != 0
+    local = sliding
     if not 1 <= max_rows <= 2**31 - 1 or not 1 <= max_splits <= MAX_SPLITS:
         raise ValueError("invalid LFM3 attention capacity")
-    if local and (ring_rows < 256 or ring_rows % 64 or fmt not in ("bf16", "fp8", "i8")):
+    if local and fmt not in ("bf16", "fp8", "i8"):
         raise ValueError("unsupported LFM3 ring extent or format")
     heads = 4 * kv_heads
     fp8 = fmt == "fp8"
     integer = fmt not in ("fp8", "bf16")
     attention = MimoGqaAttention(heads=heads, kv_heads=kv_heads, tokens=1, window=256 if local else 0,
-        paged=not local, sink=False, direct=local, softmax_scale=128**-0.5, page_rows=64, ring_rows=ring_rows or 256,
+        paged=not local, sink=False, direct=local, softmax_scale=128**-0.5, page_rows=64, ring_rows=0 if local else 256,
         head=128, v_head=128, kv8="e4m3" if fp8 else None, kv_group=64 if integer else 0,
         kv_int=fmt if integer else None)
     dtype = torch.bfloat16 if fmt == "bf16" else torch.uint8
@@ -272,11 +274,12 @@ def compile_gqa(*, kv_heads: int, fmt: str, max_rows: int, ring_rows=0, max_spli
     geometry = {"heads": heads, "kv_heads": kv_heads, "head_dim": 128, "kv_format": fmt,
                 "record_bytes": size, "max_rows": max_rows, "page_rows": 64, "window": 256 if local else 0}
     if local:
-        kernel = _SlidingGqa(attention, size, kv_heads, ring_rows)
-        operands = (q, Operand("step", dtype, f"[rows,{width}]"), Operand("ring", dtype, f"[slots*{ring_rows},{width}]", "inout"),
+        kernel = _SlidingGqa(attention, size, kv_heads, max_rows)
+        operands = (q, Operand("step", dtype, f"[rows,{width}]"), Operand("ring", dtype, f"[slots*ring_rows,{width}]", "inout"),
                     pos, Operand("ring_slots", torch.int64, "[rows]", align=8), Operand("first", torch.int32, "[rows]", align=4), out)
         scratch = {}
-        geometry["ring_rows"] = ring_rows
+        geometry["runtime_ring_stride"] = True
+        scalars += (Scalar("ring_rows"),)
     else:
         kernel = _FullGqa(attention, heads)
         operands = (q, Operand("cache", dtype, f"[page_slots,{width}]"), pos, Operand("pages", torch.int32, "[rows|1,table_stride]", align=4),
@@ -291,4 +294,4 @@ def compile_gqa(*, kv_heads: int, fmt: str, max_rows: int, ring_rows=0, max_spli
         # A launch subdivides rows before rows*splits exceeds this scratch extent.
         geometry["split_row_capacity"] = max(max_rows, max_splits)
     return compile_program(kernel, name="lfm3_swa" if local else "lfm3_gqa", operands=operands, scalars=scalars,
-        key=(kv_heads, fmt, max_rows, ring_rows, max_splits), geometry=geometry, scratch=scratch)
+        key=(kv_heads, fmt, max_rows, sliding, max_splits), geometry=geometry, scratch=scratch)
