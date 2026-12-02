@@ -36,7 +36,7 @@ COS, REL, LSE = 0.9999, 0.015, 0.02
 def _case(family, kind, window, **kw):
     from duel4_gqa_swa_i8 import Case
 
-    return Case(family, kind, ctx=CTX if kind == "full" else 0, conc=CONC, window=window, arm="r1", **kw)
+    return Case(family, kind, ctx=CTX if kind == "full" else 0, conc=CONC, window=window, arm="r2", **kw)
 
 
 def _ends(kind):
@@ -50,6 +50,14 @@ def _run(case, q=Q, **kw):
     return case.out[:CONC * q].clone()
 
 
+def _lse_rows(case, lay, first, count):
+    """LSE bits ``[heads]`` per valid split of rows ``[first, first + count)`` after a launch of them."""
+    table = case.lse_table(count)
+    if table is None:
+        return None
+    return [table[i, :case.lse_splits(int(lay["positions"][first + i]))].clone() for i in range(count)]
+
+
 @pytest.mark.parametrize("family,kind,window", CASES, ids=IDS)
 def test_oracle_and_lse(family, kind, window):
     require_b12x()
@@ -61,14 +69,16 @@ def test_oracle_and_lse(family, kind, window):
     oracle, lse = case.oracle(CONC, Q, _ends(kind))
     cos, rel = compare(out, oracle)
     got = case.partial_lse(CONC, Q, _ends(kind))
-    lse_err = None if got is None else (got - lse).abs().max().item()
+    lse_err = None
+    if got is not None and bool(got[1].any()):
+        assert torch.isfinite(got[0][got[1]]).all()
+        lse_err = (got[0] - lse)[got[1]].abs().max().item()
     splits = sorted({case.row_splits(min(int(p) + 1, window) if kind == "swa" else int(p) + 1)
                      for p in case.rows_layout(CONC, Q, _ends(kind))["positions"]})
     print("DUEL4_GATE " + json.dumps(dict(gate="oracle", family=family, kind=kind, window=window, min_cos=cos,
                                           max_rel=rel, max_lse_err=lse_err, row_splits=splits)))
     assert cos >= COS and rel < REL, (cos, rel)
-    if got is not None:
-        assert torch.isfinite(got).all() and lse_err < LSE, lse_err
+    assert lse_err is None or lse_err < LSE, lse_err
 
 
 @pytest.mark.parametrize("family", ["muse", "inkling2_small", "inkling2_mini", "qwen38_dense"])
@@ -77,7 +87,7 @@ def test_long_context_oracle(family):
     require_b12x()
     from duel4_gqa_swa_i8 import Case, compare
 
-    case = Case(family, "full", ctx=131072, conc=1, arm="r1")
+    case = Case(family, "full", ctx=131072, conc=1, arm="r2")
     case.out.fill_(float("nan"))
     case.launch(1, 2)
     torch.cuda.synchronize()
@@ -86,12 +96,11 @@ def test_long_context_oracle(family):
     oracle, lse = case.oracle(1, 2)
     cos, rel = compare(out, oracle)
     got = case.partial_lse(1, 2)
-    lse_err = None if got is None else (got - lse).abs().max().item()
+    lse_err = None if got is None or not bool(got[1].any()) else (got[0] - lse)[got[1]].abs().max().item()
     print("DUEL4_GATE " + json.dumps(dict(gate="oracle-128k", family=family, min_cos=cos, max_rel=rel,
                                           max_lse_err=lse_err, row_splits=case.row_splits(131072))))
     assert cos >= COS and rel < REL, (cos, rel)
-    if got is not None:
-        assert lse_err < LSE, lse_err
+    assert lse_err is None or lse_err < LSE, lse_err
 
 
 @pytest.mark.parametrize("kind,window", [("full", 0), ("swa", 512), ("swa", 4096)])
@@ -124,7 +133,7 @@ def test_muse_k1_bytes_equal_bf16_program(kind, window):
         for r, n in enumerate(splits):
             if n > 1:
                 assert torch.equal(pa[r, :n], pb[r, :n]), r
-            worst = max(worst, (la[r, :n] - lb[r, :n]).abs().max().item())
+                worst = max(worst, (la[r, :n] - lb[r, :n]).abs().max().item())
         assert worst < 1e-4, worst
         # Last-bit agreement of the merged output: one BF16 ulp is 2^-8 relative; an element that
         # cancels between splits is bounded by the head's magnitude instead.
@@ -167,27 +176,46 @@ def test_spec_equals_decode_and_graph_replay(family, kind, window):
     burst = _run(case)
     with kernel_resolution_guard("duel4: every live row count reuses the compiled programs"):
         # Verify bursts of every width, sequence by sequence and all together.
+        lse_checked = 0
         for q in (1, 2, 4, 8):
+            lay = case.rows_layout(CONC, q, _ends(kind))
             together = _run(case, q)
+            lse_all = _lse_rows(case, lay, 0, CONC * q)
             alone = torch.full_like(together, float("nan"))
             for c in range(CONC):
                 case.launch(CONC, q, _ends(kind), start=c * q, stop=(c + 1) * q, out=alone)
-            torch.cuda.synchronize()
+                torch.cuda.synchronize()
+                part = _lse_rows(case, lay, c * q, q)
+                for i in range(q if part is not None else 0):
+                    assert torch.equal(part[i], lse_all[c * q + i]), (family, kind, q, c, i)
+                    lse_checked += part[i].numel()
             assert torch.equal(together, alone), (family, kind, q)
             if kind == "full":
-                # Each verify row equals the same position decoded by itself (the keys are paged).
+                # Each verify row equals the same position decoded by itself (the keys are paged),
+                # in its output and in every split's LSE.
                 single = torch.full_like(together, float("nan"))
                 for r in range(CONC * q):
                     case.launch(CONC, q, _ends(kind), start=r, stop=r + 1, out=single)
-                torch.cuda.synchronize()
+                    torch.cuda.synchronize()
+                    one = _lse_rows(case, lay, r, 1)
+                    if one is not None:
+                        assert torch.equal(one[0], lse_all[r]), (family, kind, q, r)
+                        lse_checked += one[0].numel()
                 assert torch.equal(together, single), (family, kind, q)
         if kind == "swa":
             # Decode after commit: the burst's earlier keys now come from the ring, not kv_step.
+            lay = case.rows_layout(CONC, Q)
+            _run(case)
+            lse_all = _lse_rows(case, lay, 0, rows)
             case.commit_ring(CONC, Q)
             decoded = torch.full_like(burst, float("nan"))
             for r in range(rows):
                 case.launch(CONC, Q, start=r, stop=r + 1, out=decoded, alone=True)
-            torch.cuda.synchronize()
+                torch.cuda.synchronize()
+                one = _lse_rows(case, lay, r, 1)
+                if one is not None:
+                    assert torch.equal(one[0], lse_all[r]), (family, kind, r)
+                    lse_checked += one[0].numel()
             assert torch.equal(burst, decoded), (family, kind)
         # Graph capture and replay at several live row counts, no allocation, same bits.
         for n in (1, Q, rows):
@@ -204,6 +232,7 @@ def test_spec_equals_decode_and_graph_replay(family, kind, window):
             assert torch.isnan(case.out[n:rows]).all()
     geometry = case.program.geometry
     print("DUEL4_GATE " + json.dumps(dict(gate="invariance+graph", family=family, kind=kind, window=window,
+                                          lse_values_bitwise=lse_checked,
                                           max_splits=geometry.get("max_splits"),
                                           split_chunk=geometry.get("split_chunk"))))
 
@@ -265,17 +294,17 @@ def test_dense_qwen_inactive_row_is_zero():
 
 
 def test_duel4_table():
-    """Interleaved baseline-versus-candidate timing; needs the baseline tree."""
+    """Interleaved four-arm timing in one process; needs the other arms' source trees."""
     require_b12x()
-    base = os.environ.get("B12X_DUEL4_BASELINE_SOURCE")
-    if not base:
+    roots = {"base": os.environ.get("B12X_DUEL4_BASELINE_SOURCE"), "neon": os.environ.get("B12X_DUEL4_NEON_SOURCE"),
+             "r1": os.environ.get("B12X_DUEL4_R1_SOURCE")}
+    if not roots["base"]:
         pytest.skip("environment variable B12X_DUEL4_BASELINE_SOURCE is not set")
     from duel4_gqa_swa_i8 import drive
 
+    roots = {arm: root for arm, root in roots.items() if root}
+    roots["r2"] = str(Path(__file__).resolve().parents[2])
     out_dir = Path("/out") if os.access("/out", os.W_OK) else Path("/tmp")
     output = out_dir / os.environ.get("B12X_DUEL4_TABLE", "duel4-table.json")
-    kw = {}
-    if os.environ.get("B12X_DUEL4_SUBSET"):
-        kw = json.loads(os.environ["B12X_DUEL4_SUBSET"])
-    results = drive(base, str(Path(__file__).resolve().parents[2]), output, **kw)
-    assert results
+    kw = json.loads(os.environ.get("B12X_DUEL4_SUBSET", "{}"))
+    assert drive(roots, output, **kw)

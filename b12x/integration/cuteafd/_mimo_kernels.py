@@ -42,8 +42,10 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import LayoutEnum
 
 from b12x._lib.intrinsics import (
-    div_rn_f32, fabs_f32, fmax_f32, ld_global_nc_v2_u32, ld_global_nc_v4_u32, ld_global_v4_u32,
-    ld_shared_v2_u32, ld_shared_v4_u32, shared_ptr_to_u32, st_global_v4_u32, st_shared_v4_u32,
+    div_rn_f32, fabs_f32, fmax_f32, ld_global_nc_f32, ld_global_nc_v2_u32, ld_global_nc_v4_u32,
+    ld_global_v4_u32, ld_shared_f32, ld_shared_v2_u32, ld_shared_v4_f32, ld_shared_v4_u32,
+    pack_f32x2_to_bfloat2, shared_ptr_to_u32, st_global_u32, st_global_v2_f32, st_global_v4_u32,
+    st_shared_f32, st_shared_v4_f32, st_shared_v4_u32, u32_as_f32,
 )
 from b12x.attention._shared.gqa_int_cache import (
     decode_packed_int_group_scale_f16_bias, integer_record_layout, load_staged_int_group_scale_f16_bias,
@@ -59,6 +61,11 @@ from b12x.attention.paged._selected_forward import _cp_async_load_128b_zfill
 
 from ._fp8_weights import _e4m3x8_scaled_bf16, _ld_f32
 from ._glm_kernels import _bf16, _warp_max
+from ._gqa_warp_verify import (
+    finalize_scale_warp, load_q_regs_slice, online_softmax_pack_warp_alpha,
+    online_softmax_pack_warp_n32_sp, pv_bf16_rs_swiz_warp, pv_bf16_sp_swiz_warp_n32_q64,
+    qk_bf16_swiz_warp, qk_bf16_swiz_warp_d256_n32, rcp_approx_ftz_f32,
+)
 
 ROPE_HALF = 32
 LOG2_E = 1.4426950408889634
@@ -563,6 +570,21 @@ class MimoGqaAttention:
             and self.tile_m == 16
         )
         self.min_blocks_per_mp_hint = 4 if (muse_sram and self.threads == 128) else 0
+        self.use_d256_verify_i8 = (
+            (type(self) is MimoGqaAttention)
+            and (self.head == 256)
+            and (self.v_head == 256)
+            and self.paged
+            and (not self.contiguous)
+            and (not self.sink)
+            and (not self.direct)
+            and (self.window == 0)
+            and (self.tokens == 1)
+            and (self.page_rows == 64)
+            and (self.int_layout is not None)
+            and (self.int_layout.k_fmt == "i8")
+            and (self.int_layout.v_fmt == "i8")
+        )
 
     def _int_plane_unaliased(self, is_k: cutlass.Constexpr) -> bool:
         return self.int_k_unaliased if is_k else self.int_v_unaliased
@@ -571,7 +593,7 @@ class MimoGqaAttention:
         return (self.heads, self.kv_heads, self.tokens, self.window, self.paged, self.sink, self.direct,
                 self.softmax_scale, self.page_rows, self.ring_rows, self.head, self.v_head, self.tile_n,
                 self.kv8, self.kv_group, self.contiguous) + (
-                    (self.int_layout, self.pipe_v_in_qk_warps, "mimo_int_v8") if self.int_layout is not None else ()) + (
+                    (self.int_layout, self.pipe_v_in_qk_warps, "mimo_int_v12") if self.int_layout is not None else ()) + (
                     ("row_splits_v1", self.split_chunk) if self.per_row_splits else ())
 
     def _tiled_mma_qk(self):
@@ -597,6 +619,21 @@ class MimoGqaAttention:
                  page_table: cute.Pointer, ring_slots: cute.Pointer, seq_first: cute.Pointer,
                  sinks: cute.Pointer, out: cute.Pointer, partial_out: cute.Pointer, partial_lse: cute.Pointer,
                  rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream):
+        if const_expr(self.use_d256_verify_i8):
+            if (rows > Int32(0)) & (splits > Int32(0)):
+                self.verify_i8_d256_kernel(
+                    q, cache, positions, page_table, partial_out, partial_lse, rows, table_stride, splits,
+                ).launch(grid=(rows, self.kv_heads, splits), block=(256, 1, 1), stream=stream)
+        else:
+            self._launch_tiled(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out,
+                               partial_out, partial_lse, rows, table_stride, splits, stream)
+
+    @cute.jit
+    def _launch_tiled(self, q: cute.Pointer, cache: cute.Pointer, kv_step: cute.Pointer, positions: cute.Pointer,
+                      page_table: cute.Pointer, ring_slots: cute.Pointer, seq_first: cute.Pointer,
+                      sinks: cute.Pointer, out: cute.Pointer, partial_out: cute.Pointer, partial_lse: cute.Pointer,
+                      rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream):
+        """The tiled kernel: one CTA per (``tokens`` rows, KV head, split)."""
         q_layout, k_layout, v_layout, p_layout = self._layouts()
         k = self.kernel(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
                         partial_lse, rows, table_stride, splits, q_layout, k_layout, v_layout, p_layout,
@@ -609,6 +646,530 @@ class MimoGqaAttention:
             k.launch(
                 grid=((rows + Int32(self.tokens - 1)) // Int32(self.tokens), self.kv_heads, splits),
                 block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
+    def _pair_mergeable_d256(
+        self,
+        r: Int64,
+        pos_t: cute.Tensor,
+        pt_t: cute.Tensor,
+        table_stride: Int32,
+        thread: Int32,
+        s_flag: cute.Tensor,
+        max_chunk_tokens: cutlass.Constexpr,
+        splits: Int32,
+    ) -> Int32:
+        """Purely local verify coalescing predicate for ``D=256`` paged causal GQA."""
+        can = Int32(0)
+        if r > Int64(0):
+            p_cur = Int64(pos_t[r])
+            p_prev = Int64(pos_t[r - Int64(1)])
+            aligned_ok = (
+                ((p_cur & Int64(7)) != Int64(0))
+                if const_expr(max_chunk_tokens == 8)
+                else ((p_cur % Int64(max_chunk_tokens)) != Int64(0))
+            )
+            if (p_cur >= Int64(0)) & (p_cur == p_prev + Int64(1)) & aligned_ok:
+                can = Int32(1)
+                if const_expr(self.per_row_splits):
+                    # Rows share a CTA only when their own split counts agree: a row keeps
+                    # the tiles its position alone assigns to each split.
+                    if (row_split_count(p_cur, splits, self.split_chunk, 0)
+                            != row_split_count(p_prev, splits, self.split_chunk, 0)):
+                        can = Int32(0)
+        if (table_stride != Int32(0)) & (can != Int32(0)):
+            if thread == Int32(0):
+                s_flag[0] = Int32(1)
+            cute.arch.sync_threads()
+            num_pages = Int32(pos_t[r] // Int64(self.page_rows)) + Int32(1)
+            base_prev = (r - Int64(1)) * Int64(table_stride)
+            base_cur = r * Int64(table_stride)
+            for it in cutlass.range((num_pages + Int32(255)) // Int32(256), unroll=1):
+                if Int32(s_flag[0]) != Int32(0):
+                    p_idx = Int32(it * 256) + thread
+                    if p_idx < num_pages:
+                        if pt_t[base_prev + Int64(p_idx)] != pt_t[base_cur + Int64(p_idx)]:
+                            s_flag[0] = Int32(0)
+                    cute.arch.sync_threads()
+            can = Int32(s_flag[0])
+            # Ensure all warps finish reading s_flag[0] before the next _pair_mergeable_d256 call resets it.
+            cute.arch.sync_threads()
+        return can
+
+    @cute.jit
+    def _stage_i8_d256_n32_kv_cpasync(
+        self,
+        tile: Int32,
+        hi_max: Int64,
+        kv_head: Int32,
+        cache: cute.Pointer,
+        pt_t: cute.Tensor,
+        table_base: Int64,
+        s_k_raw_base: Int32,
+        s_v_raw_base: Int32,
+        s_k_meta_base: Int32,
+        s_v_meta_base: Int32,
+        thread: Int32,
+        is_leader,
+        v_tid: Int32,
+        v_stride: Int32,
+    ):
+        """Stage Group 1 (`K_i8 + meta` across all threads) and Group 2 (`V_i8` on V-widen threads)."""
+        L = self.int_layout
+        fallback = Int64(cache.toint())
+        k0 = Int64(tile) * Int64(32)
+        page = Int64(pt_t[table_base + Int64(tile >> Int32(1))])
+        row_in_page = (tile & Int32(1)) * Int32(32)
+        valid_page = page >= Int64(0)
+        page_base = fallback + page * Int64(64) * Int64(self.record_bytes)
+        k_pay_base = Int64(L.k_payload_offset) + Int64(kv_head * L.k_head_payload_bytes)
+        v_pay_base = Int64(L.v_payload_offset) + Int64(kv_head * L.v_head_payload_bytes)
+        tok0 = thread >> Int32(4)
+        tok1 = tok0 + Int32(16)
+        stripe = thread & Int32(15)
+        rec0 = Int64(-1)
+        rec1 = Int64(-1)
+        if valid_page:
+            if (k0 + Int64(tok0)) <= hi_max:
+                rec0 = page_base + Int64(row_in_page + tok0) * Int64(self.record_bytes)
+            if (k0 + Int64(tok1)) <= hi_max:
+                rec1 = page_base + Int64(row_in_page + tok1) * Int64(self.record_bytes)
+        v0 = rec0 >= Int64(0)
+        v1 = rec1 >= Int64(0)
+        st_off = Int64(stripe * 16)
+        _cp_async_load_128b_zfill(
+            s_k_raw_base + thread * Int32(16),
+            cutlass.select_(v0, rec0 + k_pay_base + st_off, fallback),
+            cutlass.select_(v0, Int32(16), Int32(0)),
+        )
+        _cp_async_load_128b_zfill(
+            s_k_raw_base + (thread + Int32(256)) * Int32(16),
+            cutlass.select_(v1, rec1 + k_pay_base + st_off, fallback),
+            cutlass.select_(v1, Int32(16), Int32(0)),
+        )
+        if stripe == Int32(0):
+            stage_int_head_meta_async(rec0, fallback, kv_head, s_k_meta_base + tok0 * Int32(16), L, True, meta_bytes=16)
+        elif stripe == Int32(1):
+            stage_int_head_meta_async(rec0, fallback, kv_head, s_v_meta_base + tok0 * Int32(16), L, False, meta_bytes=16)
+        elif stripe == Int32(2):
+            stage_int_head_meta_async(rec1, fallback, kv_head, s_k_meta_base + tok1 * Int32(16), L, True, meta_bytes=16)
+        elif stripe == Int32(3):
+            stage_int_head_meta_async(rec1, fallback, kv_head, s_v_meta_base + tok1 * Int32(16), L, False, meta_bytes=16)
+        cute.arch.cp_async_commit_group()
+        if not is_leader:
+            for it in cutlass.range_constexpr(3):
+                v_lin = v_tid + Int32(it) * v_stride
+                if v_lin < Int32(512):
+                    v_tok = v_lin >> Int32(4)
+                    v_str = v_lin & Int32(15)
+                    v_rec = Int64(-1)
+                    if valid_page & ((k0 + Int64(v_tok)) <= hi_max):
+                        v_rec = page_base + Int64(row_in_page + v_tok) * Int64(self.record_bytes)
+                    v_ok = v_rec >= Int64(0)
+                    _cp_async_load_128b_zfill(
+                        s_v_raw_base + v_lin * Int32(16),
+                        cutlass.select_(v_ok, v_rec + v_pay_base + Int64(v_str * 16), fallback),
+                        cutlass.select_(v_ok, Int32(16), Int32(0)),
+                    )
+            cute.arch.cp_async_commit_group()
+
+    @cute.jit
+    def _widen_i8_d256_n32_plane(
+        self,
+        kv_head: Int32,
+        s_raw_base: Int32,
+        s_half0_base: Int32,
+        s_half1_base: Int32,
+        s_meta_base: Int32,
+        w_tid: Int32,
+        stride_threads: Int32,
+        iters: cutlass.Constexpr,
+        is_k: cutlass.Constexpr,
+        check_bounds: cutlass.Constexpr = True,
+    ):
+        """Widen unaliased raw ``32 x 256`` ``i8`` into Swizzle<3,3,3> BF16 halves."""
+        L = self.int_layout
+        for it in cutlass.range_constexpr(iters):
+            linear = w_tid + Int32(it) * stride_threads
+            if (not const_expr(check_bounds)) or (linear < Int32(512)):
+                tok = linear >> Int32(4)
+                stripe = linear & Int32(15)
+                half = stripe >> Int32(3)
+                grp = stripe >> Int32(2)
+                sub_half = grp & Int32(1)
+                sub_s = stripe & Int32(3)
+                a, b, c, d = ld_shared_v4_u32(s_raw_base + linear * Int32(16))
+                xs, xb = load_staged_int_group_scale_f16_bias(
+                    s_meta_base + tok * Int32(16), kv_head, grp, L, is_k, meta_bytes=16
+                )
+                w0, w1, w2, w3 = u8x8_asym_f16_1024_fma_to_bf16x2x4(a, b, xs, xb)
+                w4, w5, w6, w7 = u8x8_asym_f16_1024_fma_to_bf16x2x4(c, d, xs, xb)
+                row_swiz = tok & Int32(7)
+                hi_bit = sub_half * Int32(8)
+                c0 = hi_bit | ((sub_s * Int32(2)) ^ row_swiz)
+                c1 = hi_bit | ((sub_s * Int32(2) + Int32(1)) ^ row_swiz)
+                dst_row = cutlass.select_(half == Int32(0), s_half0_base, s_half1_base) + tok * Int32(256)
+                st_shared_v4_u32(dst_row + c0 * Int32(16), w0, w1, w2, w3)
+                st_shared_v4_u32(dst_row + c1 * Int32(16), w4, w5, w6, w7)
+
+    @cute.kernel
+    def verify_i8_d256_kernel(
+        self,
+        q: cute.Pointer,
+        cache: cute.Pointer,
+        positions: cute.Pointer,
+        page_table: cute.Pointer,
+        partial_out: cute.Pointer,
+        partial_lse: cute.Pointer,
+        rows: Int32,
+        table_stride: Int32,
+        splits: Int32,
+    ):
+        row_i, kv_head_idx, split_idx = cute.arch.block_idx()
+        thread = Int32(cute.arch.thread_idx()[0])
+        row0 = Int64(row_i)
+        kv_head = Int32(kv_head_idx)
+        split = Int32(split_idx)
+
+        max_chunk_tokens: cutlass.Constexpr = 4
+        pos_t = cute.make_tensor(positions, cute.make_layout((Int64(rows),)))
+        pt_t = cute.make_tensor(page_table, cute.make_layout((Int64(1) << Int64(50),)))
+
+        allocator = cutlass.utils.SmemAllocator()
+        s_k0 = allocator.allocate_tensor(
+            element_type=BFloat16, layout=cute.make_layout((32 * 128,)), byte_alignment=1024
+        )
+        s_k1 = allocator.allocate_tensor(
+            element_type=BFloat16, layout=cute.make_layout((32 * 128,)), byte_alignment=1024
+        )
+        s_v0 = allocator.allocate_tensor(
+            element_type=BFloat16, layout=cute.make_layout((32 * 128,)), byte_alignment=1024
+        )
+        s_v1 = allocator.allocate_tensor(
+            element_type=BFloat16, layout=cute.make_layout((32 * 128,)), byte_alignment=1024
+        )
+        s_k_raw = allocator.allocate_tensor(
+            element_type=cutlass.Uint8, layout=cute.make_layout((2 * 32 * 256,)), byte_alignment=128
+        )
+        s_v_raw = allocator.allocate_tensor(
+            element_type=cutlass.Uint8, layout=cute.make_layout((2 * 32 * 256,)), byte_alignment=128
+        )
+        s_k_meta = allocator.allocate_tensor(
+            element_type=cutlass.Uint8, layout=cute.make_layout((2 * 32 * 16,)), byte_alignment=16
+        )
+        s_v_meta = allocator.allocate_tensor(
+            element_type=cutlass.Uint8, layout=cute.make_layout((2 * 32 * 16,)), byte_alignment=16
+        )
+        s_p = allocator.allocate_tensor(
+            element_type=BFloat16, layout=cute.make_layout((2 * 16 * 32,)), byte_alignment=128
+        )
+        s_alpha = allocator.allocate_tensor(
+            element_type=Float32, layout=cute.make_layout((32,)), byte_alignment=16
+        )
+        s_flag = allocator.allocate_tensor(
+            element_type=Int32, layout=cute.make_layout((4,)), byte_alignment=16
+        )
+
+        # The launch's ``splits`` is a static cap under per_row_splits; CTAs past the row's own
+        # count leave before any chunk discovery.
+        row_splits = splits
+        if const_expr(self.per_row_splits):
+            row_splits = row_split_count(Int64(pos_t[row0]), splits, self.split_chunk, 0)
+        non_leader = Int32(1)
+        if split < row_splits:
+            non_leader = self._pair_mergeable_d256(
+                row0, pos_t, pt_t, table_stride, thread, s_flag, max_chunk_tokens, splits
+            )
+        if non_leader == Int32(0):
+            p_self = Int64(pos_t[row0])
+            rem_chunk = Int64(4) - (p_self & Int64(3))
+            rem_rows = Int64(rows) - row0
+            max_cand = Int32(cutlass.select_(rem_chunk < rem_rows, rem_chunk, rem_rows))
+            if p_self < Int64(0):
+                max_cand = Int32(1)
+            chunk_tokens = Int32(1)
+            keep_going = Int32(1)
+            for off in cutlass.range(Int32(1), max_cand, unroll=1):
+                if keep_going != Int32(0):
+                    if (
+                        self._pair_mergeable_d256(
+                            row0 + Int64(off), pos_t, pt_t, table_stride, thread, s_flag, max_chunk_tokens, splits
+                        )
+                        != Int32(0)
+                    ):
+                        chunk_tokens = off + Int32(1)
+                    else:
+                        keep_going = Int32(0)
+
+            s_k0_base = shared_ptr_to_u32(s_k0.iterator)
+            s_k1_base = shared_ptr_to_u32(s_k1.iterator)
+            s_v0_base = shared_ptr_to_u32(s_v0.iterator)
+            s_v1_base = shared_ptr_to_u32(s_v1.iterator)
+            s_k_raw_base = shared_ptr_to_u32(s_k_raw.iterator)
+            s_v_raw_base = shared_ptr_to_u32(s_v_raw.iterator)
+            s_k_meta_base = shared_ptr_to_u32(s_k_meta.iterator)
+            s_v_meta_base = shared_ptr_to_u32(s_v_meta.iterator)
+            s_p_base = shared_ptr_to_u32(s_p.iterator)
+            s_alpha_base = shared_ptr_to_u32(s_alpha.iterator)
+
+            hi_max = cutlass.select_(p_self >= Int64(0), p_self + Int64(chunk_tokens - Int32(1)), Int64(-1))
+            table_base = row0 * Int64(table_stride)
+            tile_count = Int32(0)
+            if p_self >= Int64(0):
+                tile_count = Int32((hi_max + Int64(32)) // Int64(32))
+            my_tiles = (tile_count - split + row_splits - Int32(1)) // row_splits
+
+            warp_id = thread >> Int32(5)
+            lane = thread & Int32(31)
+            m_grp = warp_id >> Int32(2)
+            # Stagger leader warp across SM sub-partitions (`m_grp=0 -> warp 0`, `m_grp=1 -> warp 5`)
+            # so active M-groups do not collide on Warp Scheduler 0 Tensor Core/MUFU issue slots.
+            pv_w = (warp_id & Int32(3)) ^ m_grp
+            d_half = pv_w >> Int32(1)
+            d_q_half = pv_w & Int32(1)
+            group_id = lane >> Int32(2)
+            tid_in_group = lane & Int32(3)
+            b_row = lane & Int32(7)
+            b_chunk = lane >> Int32(3)
+            v_row = lane & Int32(15)
+            v_row_lo = lane & Int32(7)
+            v_chunk = lane >> Int32(4)
+
+            m0 = m_grp * Int32(16) + group_id
+            m1 = m0 + Int32(8)
+            t_local0 = m0 // Int32(self.group)
+            t_local1 = m1 // Int32(self.group)
+            head0 = kv_head * Int32(self.group) + (m0 % Int32(self.group))
+            head1 = kv_head * Int32(self.group) + (m1 % Int32(self.group))
+            valid0 = Int32(t_local0 < chunk_tokens)
+            valid1 = Int32(t_local1 < chunk_tokens)
+            m_grp1_active = Int32(Int32(16) // Int32(self.group) < chunk_tokens)
+            m_grp_active = Int32((m_grp == Int32(0)) | (m_grp1_active != Int32(0)))
+            is_leader = (pv_w == Int32(0)) & (m_grp_active != Int32(0))
+            s_p_grp_base = s_p_base + m_grp * Int32(1024)
+
+            v_stride = cutlass.select_(m_grp1_active != Int32(0), Int32(192), Int32(224))
+            v_warp = cutlass.select_(
+                m_grp1_active != Int32(0),
+                m_grp * Int32(3) + pv_w - Int32(1),
+                warp_id - Int32(1),
+            )
+            v_tid = v_warp * Int32(32) + lane
+
+            r_q0 = cute.make_rmem_tensor(cute.make_layout((16,)), Uint32)
+            r_q1 = cute.make_rmem_tensor(cute.make_layout((16,)), Uint32)
+            r_q2 = cute.make_rmem_tensor(cute.make_layout((16,)), Uint32)
+            r_q3 = cute.make_rmem_tensor(cute.make_layout((16,)), Uint32)
+            if is_leader & (p_self >= Int64(0)):
+                load_q_regs_slice(
+                    Int64(q.toint()), row0, t_local0, t_local1, head0, head1, valid0, valid1,
+                    tid_in_group, r_q0, r_q1, r_q2, r_q3, self.heads, 256, 256, 0,
+                )
+
+            acc_o = cute.make_rmem_tensor(cute.make_layout((32,)), Float32)
+            acc_o.fill(0.0)
+            m0_max = Float32(-Float32.inf)
+            m1_max = Float32(-Float32.inf)
+            l0_sum = Float32(0.0)
+            l1_sum = Float32(0.0)
+            scale_log2 = Float32(self.softmax_scale * LOG2_E)
+
+            if my_tiles > Int32(0):
+                self._stage_i8_d256_n32_kv_cpasync(
+                    split, hi_max, kv_head, cache, pt_t, table_base,
+                    s_k_raw_base, s_v_raw_base, s_k_meta_base, s_v_meta_base, thread, is_leader, v_tid, v_stride,
+                )
+                if my_tiles > Int32(1):
+                    t1 = split + row_splits
+                    self._stage_i8_d256_n32_kv_cpasync(
+                        t1, hi_max, kv_head, cache, pt_t, table_base,
+                        s_k_raw_base + Int32(8192),
+                        s_v_raw_base + Int32(8192),
+                        s_k_meta_base + Int32(512),
+                        s_v_meta_base + Int32(512),
+                        thread,
+                        is_leader,
+                        v_tid,
+                        v_stride,
+                    )
+                    if is_leader:
+                        cute.arch.cp_async_wait_group(1)
+                    else:
+                        cute.arch.cp_async_wait_group(3)
+                else:
+                    if is_leader:
+                        cute.arch.cp_async_wait_group(0)
+                    else:
+                        cute.arch.cp_async_wait_group(1)
+                cute.arch.sync_threads()
+                self._widen_i8_d256_n32_plane(
+                    kv_head, s_k_raw_base, s_k0_base, s_k1_base, s_k_meta_base,
+                    thread, Int32(256), 2, True, check_bounds=False,
+                )
+                cute.arch.sync_threads()
+
+                for local_idx in cutlass.range(my_tiles, unroll=1):
+                    b = local_idx & Int32(1)
+                    nb = Int32(1) - b
+                    cur_tile = split + local_idx * row_splits
+                    next2_tile = cur_tile + Int32(2) * row_splits
+                    has_next = (local_idx + Int32(1)) < my_tiles
+                    has_next2 = (local_idx + Int32(2)) < my_tiles
+                    b_raw_off = b * Int32(8192)
+                    b_meta_off = b * Int32(512)
+
+                    if is_leader:
+                        acc_s = cute.make_rmem_tensor(cute.make_layout((16,)), Float32)
+                        qk_bf16_swiz_warp_d256_n32(
+                            r_q0, r_q1, r_q2, r_q3, acc_s, s_k0_base, s_k1_base, b_row, b_chunk
+                        )
+                        k0 = Int64(cur_tile) * Int64(32)
+                        pos0 = cutlass.select_(valid0 != Int32(0), p_self + Int64(t_local0), Int64(-1))
+                        pos1 = cutlass.select_(valid1 != Int32(0), p_self + Int64(t_local1), Int64(-1))
+                        for nt in cutlass.range_constexpr(4):
+                            kc0 = k0 + Int64(nt * 8) + Int64(tid_in_group * Int32(2))
+                            kc1 = kc0 + Int64(1)
+                            if (valid0 == Int32(0)) | (kc0 > pos0):
+                                acc_s[nt * 4 + 0] = -Float32.inf
+                            if (valid0 == Int32(0)) | (kc1 > pos0):
+                                acc_s[nt * 4 + 1] = -Float32.inf
+                            if (valid1 == Int32(0)) | (kc0 > pos1):
+                                acc_s[nt * 4 + 2] = -Float32.inf
+                            if (valid1 == Int32(0)) | (kc1 > pos1):
+                                acc_s[nt * 4 + 3] = -Float32.inf
+                        m0_max, m1_max, l0_sum, l1_sum, alpha0, alpha1 = online_softmax_pack_warp_n32_sp(
+                            acc_s, acc_o, s_p_grp_base, lane, m0_max, m1_max, l0_sum, l1_sum, scale_log2, 8
+                        )
+                        if tid_in_group == Int32(0):
+                            st_shared_f32(s_alpha_base + m0 * Int32(4), alpha0)
+                            st_shared_f32(s_alpha_base + m1 * Int32(4), alpha1)
+                    else:
+                        if has_next:
+                            cute.arch.cp_async_wait_group(2)
+                        else:
+                            cute.arch.cp_async_wait_group(0)
+                        self._widen_i8_d256_n32_plane(
+                            kv_head,
+                            s_v_raw_base + b_raw_off,
+                            s_v0_base,
+                            s_v1_base,
+                            s_v_meta_base + b_meta_off,
+                            v_tid,
+                            v_stride,
+                            3,
+                            False,
+                            check_bounds=True,
+                        )
+                    cute.arch.sync_threads()
+
+                    if has_next2:
+                        self._stage_i8_d256_n32_kv_cpasync(
+                            next2_tile, hi_max, kv_head, cache, pt_t, table_base,
+                            s_k_raw_base + b_raw_off,
+                            s_v_raw_base + b_raw_off,
+                            s_k_meta_base + b_meta_off,
+                            s_v_meta_base + b_meta_off,
+                            thread,
+                            is_leader,
+                            v_tid,
+                            v_stride,
+                        )
+
+                    if m_grp_active != Int32(0):
+                        if pv_w != Int32(0):
+                            a0 = ld_shared_f32(s_alpha_base + m0 * Int32(4))
+                            if cute.arch.vote_any_sync(a0 != Float32(1.0)):
+                                for nt in cutlass.range_constexpr(8):
+                                    acc_o[nt * 4 + 0] = acc_o[nt * 4 + 0] * a0
+                                    acc_o[nt * 4 + 1] = acc_o[nt * 4 + 1] * a0
+                            a1 = ld_shared_f32(s_alpha_base + m1 * Int32(4))
+                            if cute.arch.vote_any_sync(a1 != Float32(1.0)):
+                                for nt in cutlass.range_constexpr(8):
+                                    acc_o[nt * 4 + 2] = acc_o[nt * 4 + 2] * a1
+                                    acc_o[nt * 4 + 3] = acc_o[nt * 4 + 3] * a1
+                        sv_half_base = cutlass.select_(d_half == Int32(0), s_v0_base, s_v1_base)
+                        pv_bf16_sp_swiz_warp_n32_q64(
+                            s_p_grp_base, acc_o, sv_half_base, lane, v_row, v_row_lo, v_chunk, d_q_half
+                        )
+                        if pv_w == Int32(0):
+                            if m0_max == -Float32.inf:
+                                for nt in cutlass.range_constexpr(8):
+                                    acc_o[nt * 4 + 0] = Float32(0.0)
+                                    acc_o[nt * 4 + 1] = Float32(0.0)
+                            if m1_max == -Float32.inf:
+                                for nt in cutlass.range_constexpr(8):
+                                    acc_o[nt * 4 + 2] = Float32(0.0)
+                                    acc_o[nt * 4 + 3] = Float32(0.0)
+
+                    if has_next:
+                        if is_leader:
+                            if has_next2:
+                                cute.arch.cp_async_wait_group(1)
+                            else:
+                                cute.arch.cp_async_wait_group(0)
+                        else:
+                            if has_next2:
+                                cute.arch.cp_async_wait_group(3)
+                            else:
+                                cute.arch.cp_async_wait_group(1)
+                        cute.arch.sync_threads()
+                        nb_raw_off = nb * Int32(8192)
+                        nb_meta_off = nb * Int32(512)
+                        self._widen_i8_d256_n32_plane(
+                            kv_head,
+                            s_k_raw_base + nb_raw_off,
+                            s_k0_base,
+                            s_k1_base,
+                            s_k_meta_base + nb_meta_off,
+                            thread,
+                            Int32(256),
+                            2,
+                            True,
+                            check_bounds=False,
+                        )
+                        cute.arch.sync_threads()
+
+            cute.arch.sync_threads()
+            if is_leader:
+                inv0 = Float32(0.0)
+                inv1 = Float32(0.0)
+                lse0 = -Float32.inf
+                lse1 = -Float32.inf
+                if my_tiles > Int32(0):
+                    inv0, inv1, lse0, lse1 = finalize_scale_warp(
+                        m0_max, m1_max, l0_sum, l1_sum, valid0, valid1, Float32(0.0), Float32(0.0), False
+                    )
+                if tid_in_group == Int32(0):
+                    st_shared_f32(s_alpha_base + m0 * Int32(4), inv0)
+                    st_shared_f32(s_alpha_base + m1 * Int32(4), inv1)
+                    lse_t = cute.make_tensor(partial_lse, cute.make_layout((Int64(1) << Int64(40),)))
+                    if valid0 != Int32(0):
+                        row_s0 = (row0 + Int64(t_local0)) * Int64(splits) + Int64(split)
+                        lse_t[row_s0 * Int64(self.heads) + Int64(head0)] = lse0
+                    if valid1 != Int32(0):
+                        row_s1 = (row0 + Int64(t_local1)) * Int64(splits) + Int64(split)
+                        lse_t[row_s1 * Int64(self.heads) + Int64(head1)] = lse1
+            cute.arch.sync_threads()
+
+            if m_grp_active != Int32(0):
+                inv0 = ld_shared_f32(s_alpha_base + m0 * Int32(4))
+                inv1 = ld_shared_f32(s_alpha_base + m1 * Int32(4))
+                po_ptr = Int64(partial_out.toint())
+                col_off = Int64(pv_w * Int32(64)) + Int64(tid_in_group * Int32(2))
+                if valid0 != Int32(0):
+                    row_s0 = (row0 + Int64(t_local0)) * Int64(splits) + Int64(split)
+                    pb0 = po_ptr + ((row_s0 * Int64(self.heads) + Int64(head0)) * Int64(256) + col_off) * Int64(4)
+                    for nt in cutlass.range_constexpr(8):
+                        st_global_v2_f32(
+                            pb0 + Int64(nt * 32), acc_o[nt * 4 + 0] * inv0, acc_o[nt * 4 + 1] * inv0
+                        )
+                if valid1 != Int32(0):
+                    row_s1 = (row0 + Int64(t_local1)) * Int64(splits) + Int64(split)
+                    pb1 = po_ptr + ((row_s1 * Int64(self.heads) + Int64(head1)) * Int64(256) + col_off) * Int64(4)
+                    for nt in cutlass.range_constexpr(8):
+                        st_global_v2_f32(
+                            pb1 + Int64(nt * 32), acc_o[nt * 4 + 2] * inv1, acc_o[nt * 4 + 3] * inv1
+                        )
 
     @cute.jit
     def _resolve(self, tile: Int32, buf: Int32, lo: Int64, hi: Int64, cache: cute.Pointer, kv_step: cute.Pointer,
@@ -1975,7 +2536,7 @@ class MimoSplitMerge:
     """Merge split partials: ``out = sum_s w_s o_s / (sum_s w_s + [exp(sink - M)])``
     with ``w_s = exp(lse_s - M)``, ``M`` the max over the splits (and the
     sink). With empty_rows_zero, an empty row produces zero without reading its
-    partials. One CTA per (head, row), one thread per value dim."""
+    partials. Uses a vectorized 32-thread warp merge for ``v_head == 256``."""
 
     def __init__(self, *, heads: int, v_head: int = 128, sink: bool = False,
                  empty_rows_zero: bool = False):
@@ -1985,8 +2546,91 @@ class MimoSplitMerge:
     @cute.jit
     def __call__(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, sinks: cute.Pointer,
                  out: cute.Pointer, rows: Int32, splits: Int32, stream: cuda.CUstream):
-        self.kernel(partial_out, partial_lse, sinks, out, splits).launch(
-            grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
+        if const_expr(self.v_head == 256):
+            if (rows > Int32(0)) & (splits > Int32(0)):
+                self.warp_kernel_d256(partial_out, partial_lse, sinks, out, splits).launch(
+                    grid=(self.heads, rows, 1), block=(32, 1, 1), stream=stream
+                )
+        else:
+            self.kernel(partial_out, partial_lse, sinks, out, splits).launch(
+                grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
+
+    @cute.kernel
+    def warp_kernel_d256(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, sinks: cute.Pointer,
+                         out: cute.Pointer, splits: Int32):
+        head_i, row_i, _ = cute.arch.block_idx()
+        lane = Int32(cute.arch.thread_idx()[0])
+        head, row = Int64(head_i), Int64(row_i)
+        lse_ptr = Int64(partial_lse.toint())
+        po_ptr = Int64(partial_out.toint())
+        dim_base = Int64(lane * Int32(8))
+        out_base = Int64(out.toint()) + ((row * Int64(self.heads) + head) * Int64(256) + dim_base) * Int64(2)
+
+        lse_base = row * Int64(splits) * Int64(self.heads) + head
+        lse_step = Int64(self.heads) * Int64(4)
+        top = Float32(-Float32.inf)
+        sink = Float32(0.0)
+        if const_expr(self.sink):
+            sink = Float32(cute.make_tensor(sinks, cute.make_layout((self.heads,)))[head])
+            top = sink
+
+        for p in cutlass.range((splits + Int32(31)) // Int32(32), unroll=1):
+            s = p * Int32(32) + lane
+            if s < splits:
+                v = ld_global_nc_f32(lse_ptr + lse_base * Int64(4) + Int64(s) * lse_step)
+                if v > top:
+                    top = v
+        for off in cutlass.range_constexpr(5):
+            other = Float32(cute.arch.shuffle_sync_bfly(top, offset=1 << off))
+            if other > top:
+                top = other
+
+        total = Float32(0.0)
+        if const_expr(self.sink):
+            total = cute.math.exp2((sink - top) * Float32(LOG2_E), fastmath=False)
+        a0, a1, a2, a3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+        a4, a5, a6, a7 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+        for p in cutlass.range((splits + Int32(31)) // Int32(32), unroll=1):
+            s_lane = p * Int32(32) + lane
+            w_lane = Float32(0.0)
+            if s_lane < splits:
+                v = ld_global_nc_f32(lse_ptr + lse_base * Int64(4) + Int64(s_lane) * lse_step)
+                if v > -Float32.inf:
+                    w_lane = cute.math.exp2((v - top) * Float32(LOG2_E), fastmath=False)
+            w_sum = w_lane
+            for off in cutlass.range_constexpr(5):
+                w_sum = w_sum + Float32(cute.arch.shuffle_sync_bfly(w_sum, offset=1 << off))
+            total = total + w_sum
+            valid_in_pass = splits - p * Int32(32)
+            if valid_in_pass > Int32(32):
+                valid_in_pass = Int32(32)
+            for s_off in cutlass.range(valid_in_pass, unroll=1):
+                w = shfl_idx_f32(w_lane, s_off)
+                if w > Float32(0.0):
+                    s_cur = Int64(p * Int32(32) + s_off)
+                    src = po_ptr + (((row * Int64(splits) + s_cur) * Int64(self.heads) + head) * Int64(256) + dim_base) * Int64(4)
+                    u0, u1, u2, u3 = ld_global_nc_v4_u32(src)
+                    u4, u5, u6, u7 = ld_global_nc_v4_u32(src + Int64(16))
+                    a0 = a0 + w * u32_as_f32(u0)
+                    a1 = a1 + w * u32_as_f32(u1)
+                    a2 = a2 + w * u32_as_f32(u2)
+                    a3 = a3 + w * u32_as_f32(u3)
+                    a4 = a4 + w * u32_as_f32(u4)
+                    a5 = a5 + w * u32_as_f32(u5)
+                    a6 = a6 + w * u32_as_f32(u6)
+                    a7 = a7 + w * u32_as_f32(u7)
+
+        if const_expr(self.empty_rows_zero):
+            inv = cutlass.select_(total > Float32(0.0), rcp_approx_ftz_f32(total), Float32(0.0))
+        else:
+            inv = Float32(1.0) / total
+        st_global_v4_u32(
+            out_base,
+            pack_f32x2_to_bfloat2(a0 * inv, a1 * inv),
+            pack_f32x2_to_bfloat2(a2 * inv, a3 * inv),
+            pack_f32x2_to_bfloat2(a4 * inv, a5 * inv),
+            pack_f32x2_to_bfloat2(a6 * inv, a7 * inv),
+        )
 
     @cute.kernel
     def kernel(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, sinks: cute.Pointer,
@@ -2036,14 +2680,18 @@ class MimoRowSplitMerge:
     order. One CTA per (head, row), one thread per value dim.
     """
 
-    def __init__(self, *, heads: int, v_head: int, split_chunk: int, window: int = 0):
+    def __init__(self, *, heads: int, v_head: int, split_chunk: int, window: int = 0,
+                 merge_single: bool = False):
         self.heads, self.v_head = int(heads), int(v_head)
         self.split_chunk, self.window = int(split_chunk), int(window)
+        # The attention kernel left partials for one-split rows too (no direct BF16 write).
+        self.merge_single = bool(merge_single)
         if self.split_chunk <= 0:
             raise ValueError("split_chunk must be positive")
 
     def key(self) -> tuple:
-        return ("mimo_row_split_merge_v1", self.heads, self.v_head, self.split_chunk, self.window)
+        return ("mimo_row_split_merge_v2", self.heads, self.v_head, self.split_chunk, self.window,
+                self.merge_single)
 
     @cute.jit
     def __call__(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
@@ -2059,7 +2707,10 @@ class MimoRowSplitMerge:
         head, row = Int64(head_i), Int64(row_i)
         pos_t = cute.make_tensor(positions, cute.make_layout((Int64(rows),)))
         row_splits = row_split_count(Int64(pos_t[row]), splits, self.split_chunk, self.window)
-        if row_splits > Int32(1):
+        pending = row_splits > Int32(1)
+        if const_expr(self.merge_single):
+            pending = row_splits > Int32(0)
+        if pending:
             lse = cute.make_tensor(partial_lse, cute.make_layout((Int64(1) << Int64(40),)))
             po = cute.make_tensor(partial_out, cute.make_layout((Int64(1) << Int64(40),)))
             top = Float32(-Float32.inf)

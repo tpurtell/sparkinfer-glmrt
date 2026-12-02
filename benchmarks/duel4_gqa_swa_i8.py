@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
 """Duel #4: shared GQA/SWA i8-KV decode and speculative-verify attention.
 
-One file, three roles:
-
 * ``Case`` builds the native i8 programs of Muse Spark, Inkling 2 Small,
   Inkling 2 Mini and dense Qwen 3.8 with their real head geometries, K1 packed
   records (``pack_gqa_record_torch``), paged caches with shuffled physical
   pages, SWA rings and verify bursts (``Q`` consecutive rows per sequence).
-* ``worker`` serves build/time/digest commands as JSON lines, so a driver can
-  hold one process per source tree and alternate them case by case.
-* ``drive`` runs the interleaved baseline-versus-candidate table.
+* ``drive`` compiles every arm's programs from its own source tree into one
+  process (one CUDA context), shares one set of inputs between them and times
+  them case by case in rotating order.
+* ``export`` (CPU only) exports an arm's programs for resource and SASS checks.
 
-The same file runs against the baseline tree (``PYTHONPATH`` selects which
-``b12x`` is imported); only ``arm == "r1"`` passes the per-row split options.
-Run inside the coordinator dev image under a GPU lease.
+Arms: ``base`` and ``neon`` use the unchanged program ABIs; ``r1`` and ``r2``
+ask for per-row splits. Run inside the coordinator dev image under a GPU lease.
 """
 from __future__ import annotations
 
@@ -35,7 +33,8 @@ WINDOWS = (512, 4096)
 CONCURRENCY = (1, 4, 8, 16)
 VERIFY_ROWS = (1, 2, 4, 8)
 SWA_HISTORY = 8192
-# Candidate (r1) split policy: per-row split count is
+SPLIT_ARMS = ("r1", "r2")
+# Split policy of the r1/r2 arms: per-row split count is
 # clamp(ceil(keys / SPLIT_CHUNK), 1, MAX_SPLITS), keys from the row's position only.
 R1_MAX_SPLITS = 32
 R1_SPLIT_CHUNK = 2048
@@ -72,11 +71,11 @@ def geometry(family: str):
 
 def build_program(family: str, kind: str, window: int, *, arm: str, max_splits: int | None = None,
                   split_chunk: int | None = None, fmt: str = "i8"):
-    """The family's native decode program; only ``arm == "r1"`` asks for per-row splits."""
+    """The family's native decode program; only the r1/r2 arms ask for per-row splits."""
     policy = r1_policy(family)
     max_splits = policy[0] if max_splits is None else max_splits
     split_chunk = policy[1] if split_chunk is None else split_chunk
-    split = arm == "r1" and max_splits > 1
+    split = arm in SPLIT_ARMS and max_splits > 1
     geo = geometry(family)
     if family == "muse":
         from b12x.integration.cuteafd._muse_attention import compile_attention_aot
@@ -108,7 +107,8 @@ class Case:
     def __init__(self, family: str, kind: str, *, ctx: int, conc: int, window: int = 0, arm: str = "base",
                  max_q: int = 8, seed: int = 20261202, page_bias: int = 0, shuffle_pages: bool = True,
                  max_splits: int | None = None, split_chunk: int | None = None, amplitude: float = 1.0,
-                 fmt: str = "i8"):
+                 fmt: str = "i8", program=None, shared: "Case | None" = None):
+        """``shared``: another arm's Case of the same group; its inputs are reused, not rebuilt."""
         from b12x.attention._shared.gqa_int_cache import integer_record_layout
         from b12x.attention._shared.kv_int_quant import pack_gqa_record_torch, unpack_gqa_record_torch
 
@@ -130,6 +130,16 @@ class Case:
         tokens = ctx if kind == "full" else SWA_HISTORY + max_q
         if kind == "full" and ctx < max_q:
             raise ValueError("context shorter than the verify burst")
+        self.rows_max = conc * max_q
+        self.sms = torch.cuda.get_device_properties(0).multi_processor_count
+        if shared is not None:
+            for name in ("packed", "packed_i8", "width", "q", "pages", "table", "cache", "ring_rows", "ring_bias",
+                         "ring", "extent", "rel", "sinks", "_layouts"):
+                if hasattr(shared, name):
+                    setattr(self, name, getattr(shared, name))
+            self.out = torch.empty_like(self.q)
+            self._finish(program)
+            return
         # One packed sequence, replicated into physically distinct regions per sequence.
         packed = torch.empty(tokens, width, dtype=torch.uint8, device=dev)
         for start in range(0, tokens, 16384):
@@ -183,16 +193,19 @@ class Case:
             extent = self.extent = window if kind == "swa" else self.g.rel_extent
             self.rel = (torch.randn(rows_max, self.heads, extent, device=dev, generator=gen) * 0.5).bfloat16()
             self.sinks = torch.randn(rows_max, self.heads, device=dev, generator=gen)
-        self.program = self._compile()
+        self._layouts = {}
+        self._finish(program)
+
+    def _finish(self, program):
+        self.program = self._compile() if program is None else program
         # The program's own split cap (an SWA window bounds it below the requested cap).
         self.cap = int(self.program.geometry.get("max_splits", 1)) if self.program.geometry.get("per_row_splits") else 1
-        self.scratch = torch.empty(self._scratch_bytes(), dtype=torch.uint8, device=dev)
-        self._layouts = {}
+        self.scratch = torch.empty(self._scratch_bytes(), dtype=torch.uint8, device="cuda")
         self._graphs = {}
 
     # ---- programs -----------------------------------------------------------------
     def _r1(self) -> bool:
-        return self.arm == "r1"
+        return self.arm in SPLIT_ARMS
 
     def _compile(self):
         return build_program(self.family, self.kind, self.window, arm=self.arm, max_splits=self.max_splits,
@@ -375,27 +388,49 @@ class Case:
             outs[r], lses[r] = o, lse
         return outs, lses
 
-    def partial_lse(self, conc: int, q: int, ctx=None, rows: int | None = None):
-        """Natural-log LSE per (row, head) of the last launch of the layout's first ``rows`` rows,
-        merged over each row's splits from the program's split scratch; None when the program
-        keeps no LSE (single-scan direct programs, Inkling)."""
-        if self.family.startswith("inkling2") or self.cap <= 1:
+    def lse_stride(self) -> int:
+        """Splits per row in the program's LSE scratch table; 0 when it keeps none."""
+        if self.family.startswith("inkling2"):
+            return int(self.program.geometry.get("max_splits", 1)) if self.kind == "full" else 0
+        return self.cap if self.cap > 1 else 0
+
+    def lse_table(self, rows: int):
+        """Raw FP32 LSE ``[rows, stride, heads]`` left in scratch by the last launch of ``rows`` rows."""
+        stride = self.lse_stride()
+        if not stride or stride == 1 or (self.family == "qwen38_dense" and rows > QWEN_DECODE_ROWS):
             return None
+        base = (rows * stride * self.heads * self.dim * 4 + 1023) // 1024 * 1024
+        return self.scratch[base:base + rows * stride * self.heads * 4].view(torch.float32).reshape(
+            rows, stride, self.heads)
+
+    def lse_splits(self, position: int) -> int:
+        """Splits of this row that hold an LSE (0: the row was written directly)."""
+        keys = position + 1
+        if self.kind == "swa":
+            keys = min(keys, self.window)
+        n = self.row_splits(keys)
+        if n == 1 and not (self.family == "qwen38_dense" and self.arm == "r2"):
+            return 0
+        return n
+
+    def partial_lse(self, conc: int, q: int, ctx=None, rows: int | None = None):
+        """(merged natural-log LSE per (row, head), row mask) from the last launch, or None.
+
+        The mask marks rows whose program kept an LSE (split rows; every dense Qwen r2 row).
+        """
         lay = self.rows_layout(conc, q, ctx)
         rows = lay["rows"] if rows is None else rows
-        if self.family == "qwen38_dense" and rows > QWEN_DECODE_ROWS:
+        table = self.lse_table(rows)
+        if table is None:
             return None
-        base = rows * self.cap * self.heads * self.dim * 4
-        base = (base + 1023) // 1024 * 1024
-        lse = self.scratch[base:base + rows * self.cap * self.heads * 4].view(torch.float32)
-        lse = lse.reshape(rows, self.cap, self.heads).double()
-        merged = torch.empty(rows, self.heads, dtype=torch.float64, device="cuda")
+        merged = torch.zeros(rows, self.heads, dtype=torch.float64, device="cuda")
+        mask = torch.zeros(rows, dtype=torch.bool, device="cuda")
         for r in range(rows):
-            keys = int(lay["positions"][r]) + 1
-            if self.kind == "swa":
-                keys = min(keys, self.window)
-            merged[r] = torch.logsumexp(lse[r, :self.row_splits(keys)], 0)
-        return merged
+            n = self.lse_splits(int(lay["positions"][r]))
+            if n:
+                merged[r] = torch.logsumexp(table[r, :n].double(), 0)
+                mask[r] = True
+        return merged, mask
 
 
 def inspect(compile_fn, directory: Path, keep_sass: bool = False) -> list[dict]:
@@ -448,6 +483,7 @@ def inspect(compile_fn, directory: Path, keep_sass: bool = False) -> list[dict]:
                 counts[name][found[1].split(".")[0]] += 1
         for fn, histogram in counts.items():
             kernels.append(dict(function=fn[-48:], resources=usage.get(fn), instructions=sum(histogram.values()),
+                                ldl=histogram.get("LDL", 0), stl=histogram.get("STL", 0),
                                 opcodes=dict(histogram.most_common(28)),
                                 sha256=hashlib.sha256(blob).hexdigest()[:16]))
     return kernels
@@ -461,81 +497,31 @@ def compare(out: torch.Tensor, oracle: torch.Tensor):
     return cos, rel
 
 
-# ---- worker ---------------------------------------------------------------------------
-def worker(arm: str, expect_root: str | None):
-    import b12x
-
-    root = str(Path(b12x.__file__).resolve().parents[1])
-    if expect_root and Path(expect_root).resolve() != Path(root):
-        raise SystemExit(f"b12x resolved to {root}, expected {expect_root}")
-    torch.backends.cuda.matmul.allow_tf32 = False
-    case = None
-    out = sys.stdout
-    print(json.dumps(dict(ready=True, arm=arm, root=root, device=torch.cuda.get_device_name(0))), file=out, flush=True)
-    for line in sys.stdin:
-        cmd = json.loads(line)
-        op = cmd["op"]
-        try:
-            if op == "build":
-                case = None
-                torch.cuda.empty_cache()
-                case = Case(cmd["family"], cmd["kind"], ctx=cmd.get("ctx", 0), conc=cmd["conc"],
-                            window=cmd.get("window", 0), arm=arm)
-                reply = dict(ok=True)
-            elif op == "time":
-                reply = dict(ok=True, us=case.time(cmd["conc"], cmd["q"], cmd["iters"]))
-            elif op == "digest":
-                reply = dict(ok=True, sha=case.digest(cmd["conc"], cmd["q"]),
-                             splits=case.row_splits(case.ctx if case.kind == "full" else min(case.window, SWA_HISTORY + 1)))
-            elif op == "inspect":
-                reply = dict(ok=True, kernels=inspect(case._compile, Path(cmd["directory"])))
-            elif op == "quit":
-                print(json.dumps(dict(ok=True)), file=out, flush=True)
-                return
-            else:
-                reply = dict(ok=False, error=f"unknown op {op}")
-        except Exception as error:  # report and keep serving; the driver decides
-            import traceback
-
-            reply = dict(ok=False, error=f"{type(error).__name__}: {error}", trace=traceback.format_exc()[-2000:])
-        print(json.dumps(reply), file=out, flush=True)
+# ---- arms ------------------------------------------------------------------------------
+def group_key(group) -> tuple:
+    return (group["family"], group["kind"], group["window"])
 
 
-class Arm:
-    def __init__(self, arm: str, root: str, cache_dir: str):
-        env = dict(os.environ)
-        extra = [p for p in env.get("PYTHONPATH", "").split(":") if p and "transformers" in p]
-        env["PYTHONPATH"] = ":".join([root, *extra])
-        env["B12X_COMPILE_CACHE_DIR"] = cache_dir
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        self.arm = arm
-        self.proc = subprocess.Popen([sys.executable, "-I", str(Path(__file__).resolve()), "worker", "--arm", arm,
-                                      "--expect-root", root, "--path", root, *sum((["--path", p] for p in extra), [])],
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
-        self.hello = self._read()
+def load_programs(arm: str, root: str, cache_dir: str, groups) -> dict:
+    """Compile one arm's programs from its own source tree, in this process.
 
-    def _read(self):
-        while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                raise RuntimeError(f"{self.arm} worker exited (rc={self.proc.poll()})")
-            line = line.strip()
-            if line.startswith("{"):
-                return json.loads(line)
+    Every ``b12x`` module is dropped and re-imported from ``root``; the compiled programs keep
+    their own modules alive. The arm gets a private compile cache (cache keys carry no source
+    identity).
+    """
+    for name in [m for m in sys.modules if m == "b12x" or m.startswith("b12x.")]:
+        del sys.modules[name]
+    os.environ["B12X_COMPILE_CACHE_DIR"] = cache_dir
+    sys.path.insert(0, root)
+    try:
+        import b12x
 
-    def call(self, **cmd):
-        self.proc.stdin.write(json.dumps(cmd) + "\n")
-        self.proc.stdin.flush()
-        reply = self._read()
-        if not reply.get("ok"):
-            raise RuntimeError(f"{self.arm} {cmd}: {reply.get('error')}\n{reply.get('trace', '')}")
-        return reply
-
-    def close(self):
-        try:
-            self.call(op="quit")
-        finally:
-            self.proc.wait(timeout=60)
+        found = Path(b12x.__file__).resolve().parents[1]
+        if found != Path(root).resolve():
+            raise RuntimeError(f"{arm}: b12x resolved to {found}, expected {root}")
+        return {group_key(g): build_program(g["family"], g["kind"], g["window"], arm=arm) for g in groups}
+    finally:
+        sys.path.remove(root)
 
 
 def nvml_snapshot():
@@ -543,7 +529,8 @@ def nvml_snapshot():
         import pynvml as nv
 
         nv.nvmlInit()
-        h = nv.nvmlDeviceGetHandleByUUID(str(torch.cuda.get_device_properties(0).uuid))
+        uuid = str(torch.cuda.get_device_properties(0).uuid)
+        h = nv.nvmlDeviceGetHandleByUUID(uuid if uuid.startswith("GPU-") else "GPU-" + uuid)
 
         def read(fn):
             try:
@@ -551,10 +538,12 @@ def nvml_snapshot():
             except nv.NVMLError:
                 return None
 
-        return dict(temperature_c=read(lambda: nv.nvmlDeviceGetTemperature(h, nv.NVML_TEMPERATURE_GPU)),
+        return dict(uuid=uuid,
+                    temperature_c=read(lambda: nv.nvmlDeviceGetTemperature(h, nv.NVML_TEMPERATURE_GPU)),
                     power_w=read(lambda: nv.nvmlDeviceGetPowerUsage(h) / 1000),
                     power_limit_w=read(lambda: nv.nvmlDeviceGetEnforcedPowerLimit(h) / 1000),
                     sm_clock_mhz=read(lambda: nv.nvmlDeviceGetClockInfo(h, nv.NVML_CLOCK_SM)),
+                    mem_clock_mhz=read(lambda: nv.nvmlDeviceGetClockInfo(h, nv.NVML_CLOCK_MEM)),
                     throttle_reasons=read(lambda: nv.nvmlDeviceGetCurrentClocksThrottleReasons(h)))
     except Exception as error:
         return dict(error=str(error))
@@ -569,58 +558,58 @@ def plan(families, contexts, windows):
                 yield dict(family=family, kind="swa", ctx=0, window=window)
 
 
-def drive(base_root: str, r1_root: str, output: Path, *, families=FAMILIES, contexts=CONTEXTS, windows=WINDOWS,
+def drive(roots: dict, output: Path, *, families=FAMILIES, contexts=CONTEXTS, windows=WINDOWS,
           concurrency=CONCURRENCY, verify_rows=VERIFY_ROWS, pairs: int = 7, target_ms: float = 20.0,
-          cache_root: str = "/tmp/duel4-cc", inspect_programs: bool = True):
-    """Interleaved A/B table: per case, ``pairs`` alternating (base, r1) samples on one GPU."""
-    arms = dict(base=Arm("base", base_root, f"{cache_root}/base"), r1=Arm("r1", r1_root, f"{cache_root}/r1"))
-    results, meta = [], dict(device=torch.cuda.get_device_name(0), base=arms["base"].hello, r1=arms["r1"].hello,
-                             pairs=pairs, target_ms=target_ms,
-                             r1_policy={family: r1_policy(family) for family in ("muse", "qwen38_dense")},
-                             nvml=[], inspect={})
-    try:
-        for group in plan(families, contexts, windows):
-            conc_max = max(concurrency)
-            for arm in arms.values():
-                arm.call(op="build", conc=conc_max, **group)
-            meta["nvml"].append(dict(group=group, before=nvml_snapshot()))
-            for conc in concurrency:
-                for q in verify_rows:
-                    sha = {name: arm.call(op="digest", conc=conc, q=q) for name, arm in arms.items()}
-                    probe = {name: arm.call(op="time", conc=conc, q=q, iters=2)["us"] for name, arm in arms.items()}
-                    iters = {name: max(3, min(2000, int(target_ms * 1000 / max(us, 1.0))))
-                             for name, us in probe.items()}
-                    samples = dict(base=[], r1=[])
-                    for pair in range(pairs):
-                        order = ("base", "r1") if pair % 2 == 0 else ("r1", "base")
-                        for name in order:
-                            samples[name].append(arms[name].call(op="time", conc=conc, q=q, iters=iters[name])["us"])
-                    med = {name: statistics.median(v) for name, v in samples.items()}
-                    ratios = [b / r for b, r in zip(samples["base"], samples["r1"])]
-                    row = dict(**group, conc=conc, q=q, rows=conc * q, base_us=med["base"], r1_us=med["r1"],
-                               base_min=min(samples["base"]), base_max=max(samples["base"]),
-                               r1_min=min(samples["r1"]), r1_max=max(samples["r1"]),
-                               speedup=statistics.median(ratios), speedup_min=min(ratios), speedup_max=max(ratios),
-                               iters=iters, same_bits=sha["base"]["sha"] == sha["r1"]["sha"],
-                               base_splits=sha["base"]["splits"], r1_splits=sha["r1"]["splits"],
-                               samples=samples)
-                    results.append(row)
-                    print("DUEL4 " + json.dumps({k: v for k, v in row.items() if k != "samples"}), flush=True)
-                    output.write_text(json.dumps(dict(meta=meta, results=results), indent=1) + "\n")
-            meta["nvml"][-1]["after"] = nvml_snapshot()
-        # Exported-program diagnostics last: export pins the AOT host target for the process.
-        for group in plan(families, contexts[:1], windows) if inspect_programs else ():
-            label = f"{group['family']}-{group['kind']}{group['window'] or ''}"
-            for name, arm in arms.items():
-                try:
-                    arm.call(op="build", conc=1, **group)
-                    meta["inspect"][f"{label}/{name}"] = arm.call(
-                        op="inspect", directory=f"{cache_root}/inspect/{name}/{label}")["kernels"]
-                except RuntimeError as error:  # diagnostics never fail the table
-                    meta["inspect"][f"{label}/{name}"] = dict(error=str(error)[-600:])
-    finally:
-        for arm in arms.values():
-            arm.close()
+          cache_root: str = "/tmp/duel4-cc"):
+    """Interleaved table: per case, ``pairs`` rounds over every arm in rotating order.
+
+    ``roots`` maps arm name to source tree, the reference arm first. All arms run in this
+    process on the same inputs.
+    """
+    arms = list(roots)
+    ref = arms[0]
+    groups = list(plan(families, contexts, windows))
+    programs = {arm: load_programs(arm, roots[arm], f"{cache_root}/{arm}", groups) for arm in arms}
+    results = []
+    meta = dict(device=torch.cuda.get_device_name(0), roots=roots, pairs=pairs, target_ms=target_ms,
+                policy={family: r1_policy(family) for family in ("muse", "qwen38_dense")},
+                gpu=nvml_snapshot(), nvml=[])
+    for group in groups:
+        conc_max = max(concurrency)
+        data = Case(group["family"], group["kind"], ctx=group["ctx"], conc=conc_max, window=group["window"],
+                    arm=ref, program=programs[ref][group_key(group)])
+        cases = {ref: data}
+        for arm in arms[1:]:
+            cases[arm] = Case(group["family"], group["kind"], ctx=group["ctx"], conc=conc_max,
+                              window=group["window"], arm=arm, program=programs[arm][group_key(group)],
+                              shared=data)
+        meta["nvml"].append(dict(group=group, before=nvml_snapshot()))
+        keys = group["ctx"] if group["kind"] == "full" else group["window"]
+        for conc in concurrency:
+            for q in verify_rows:
+                sha = {arm: case.digest(conc, q) for arm, case in cases.items()}
+                iters = {arm: max(3, min(2000, int(target_ms * 1000 / max(case.time(conc, q, 2), 1.0))))
+                         for arm, case in cases.items()}
+                samples = {arm: [] for arm in arms}
+                for pair in range(pairs):
+                    for arm in arms[pair % len(arms):] + arms[:pair % len(arms)]:
+                        samples[arm].append(cases[arm].time(conc, q, iters[arm]))
+                row = dict(**group, conc=conc, q=q, rows=conc * q)
+                for arm in arms:
+                    v = samples[arm]
+                    ratios = [b / x for b, x in zip(samples[ref], v)]
+                    row[arm] = dict(us=statistics.median(v), min=min(v), max=max(v),
+                                    speedup=statistics.median(ratios), speedup_min=min(ratios),
+                                    speedup_max=max(ratios), same_bits=sha[arm] == sha[ref],
+                                    splits=cases[arm].row_splits(keys), samples=v)
+                results.append(row)
+                print("DUEL4 " + json.dumps({k: (v if not isinstance(v, dict) or k not in arms else
+                                                 dict(us=round(v["us"], 1), x=round(v["speedup"], 3)))
+                                             for k, v in row.items()}), flush=True)
+                output.write_text(json.dumps(dict(meta=meta, results=results), indent=1) + "\n")
+        meta["nvml"][-1]["after"] = nvml_snapshot()
+        del cases, data
+        torch.cuda.empty_cache()
     output.write_text(json.dumps(dict(meta=meta, results=results), indent=1) + "\n")
     return results
 
@@ -642,17 +631,12 @@ def export(arm: str, output: Path, families=FAMILIES, windows=WINDOWS):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="role", required=True)
-    w = sub.add_parser("worker")
-    w.add_argument("--arm", choices=("base", "r1"), required=True)
-    w.add_argument("--expect-root")
-    w.add_argument("--path", action="append", default=[])
     d = sub.add_parser("drive")
-    d.add_argument("--base-root", required=True)
-    d.add_argument("--r1-root", required=True)
+    d.add_argument("--arm", action="append", required=True, help="name=source-root, the reference arm first")
     d.add_argument("--output", type=Path, required=True)
     d.add_argument("--pairs", type=int, default=7)
     e = sub.add_parser("export")
-    e.add_argument("--arm", choices=("base", "r1"), required=True)
+    e.add_argument("--arm", choices=("base", "neon", "r1", "r2"), required=True)
     e.add_argument("--path", action="append", default=[])
     e.add_argument("--output", type=Path, required=True)
     e.add_argument("--policy", help="JSON per-family (max_splits, split_chunk) override, as B12X_DUEL4_R1")
@@ -661,14 +645,11 @@ def main():
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
         if args.policy:
             os.environ["B12X_DUEL4_R1"] = args.policy
-        sys.path[:0] = args.path
-        export(args.arm, args.output)
-    elif args.role == "worker":
         # Isolated interpreter (-I): the source tree is selected explicitly, never by the cwd.
         sys.path[:0] = args.path
-        worker(args.arm, args.expect_root)
+        export(args.arm, args.output)
     else:
-        drive(args.base_root, args.r1_root, args.output, pairs=args.pairs)
+        drive(dict(item.split("=", 1) for item in args.arm), args.output, pairs=args.pairs)
 
 
 if __name__ == "__main__":

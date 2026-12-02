@@ -168,7 +168,8 @@ class _FullAttention:
             kv_group=64 if kv_format in GQA_INT_FORMATS else 0,
             kv_int=kv_format if kv_format in GQA_INT_FORMATS else None,
             per_row_splits=per_row, split_chunk=self.split_chunk)
-        self.merge = (MimoRowSplitMerge(heads=g.heads, v_head=g.head_dim, split_chunk=self.split_chunk)
+        self.merge = (MimoRowSplitMerge(heads=g.heads, v_head=g.head_dim, split_chunk=self.split_chunk,
+                                        merge_single=self.attn.use_d256_verify_i8)
                       if per_row else MimoSplitMerge(heads=g.heads, v_head=g.head_dim, empty_rows_zero=True))
 
     def key(self) -> tuple:
