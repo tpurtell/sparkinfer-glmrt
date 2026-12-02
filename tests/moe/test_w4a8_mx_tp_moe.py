@@ -1,4 +1,4 @@
-"""End-to-end w4a8_mx dispatch through b12x_moe_fp4 on synthetic MXFP4 weights.
+"""End-to-end w4a8_mx dispatch through the public fused_moe API on synthetic MXFP4 weights.
 
 ([E, rows, K//32] bytes) feed the w4a8_mx kernels directly — no vec16 scale
 stack, no residual grids. Tiny decode uses compile-time direct regimes inside
@@ -18,7 +18,6 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from benchmarks.benchmark_ds4_moe import make_synthetic_mxfp4_moe
-from tests._reference.helpers import default_tp_moe_decode_config
 
 _E = 16
 _K = 4096
@@ -129,41 +128,48 @@ def _prepare(
     n: int = _N,
     w13_layout: str = "w13",
     activation: str = "silu",
+    num_experts: int = _E,
+    hidden_size: int = _K,
 ):
     """Destructively turn checkpoint storage into the sole runtime layout."""
 
-    from b12x.moe.fused_moe._impl import (
-        plan_b12x_fp4_moe_weights,
-        prepare_b12x_fp4_moe_weights,
-    )
+    from b12x.moe import fused_moe
 
-    plan = plan_b12x_fp4_moe_weights(
-        quant_modes="w4a8_mx",
-        source_format="fp4_e8m0_k32",
-        activation=activation,
-        params_dtype=torch.bfloat16,
-        num_experts=_E,
-        hidden_size=_K,
-        intermediate_size=n,
-        w13_layout=w13_layout,
+    plan = fused_moe.plan_weights(
+        source=fused_moe.PackedSource(
+            format=fused_moe.PackedSourceFormat.MXFP4_E8M0_K32,
+            w13_layout=fused_moe.W13Layout(w13_layout),
+        ),
+        activation=fused_moe.ActivationSpec(
+            mode=fused_moe.ActivationMode.A8,
+            nonlinearity=activation,
+            io_dtype=torch.bfloat16,
+        ),
+        geometry=fused_moe.MoEGeometry(
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=n,
+        ),
     )
     source_ptrs = tuple(
         weights[name].untyped_storage().data_ptr()
         for name in ("w13_fp4", "w13_mx", "w2_fp4", "w2_mx")
     )
-    prepared = prepare_b12x_fp4_moe_weights(
+    prepared = fused_moe.prepare_weights(
         plan=plan,
-        w1_fp4=weights["w13_fp4"],
-        w1_blockscale=weights["w13_mx"],
-        w1_global_scale=weights["alphas"],
-        a1_gscale=weights["input_scale"],
-        w2_fp4=weights["w2_fp4"],
-        w2_blockscale=weights["w2_mx"],
-        w2_global_scale=weights["alphas"],
-        a2_gscale=weights["input_scale"],
-        params_dtype=torch.bfloat16,
+        weights=fused_moe.PackedWeights(
+            w13=weights["w13_fp4"],
+            w13_block_scales=weights["w13_mx"],
+            w13_global_scales=weights["alphas"],
+            input_scale=weights["input_scale"],
+            w2=weights["w2_fp4"],
+            w2_block_scales=weights["w2_mx"],
+            w2_global_scales=weights["alphas"],
+            intermediate_scale=weights["input_scale"],
+        ),
     )
-    runtime = prepared.representation_for("w4a8_mx")
+    # Inspect checkpoint storage identity on its canonical prepared owner.
+    runtime = prepared._impl.representation_for("w4a8_mx")
     runtime_ptrs = tuple(
         tensor.untyped_storage().data_ptr()
         for tensor in (
@@ -202,10 +208,10 @@ def _run(
     *,
     seed: int = 33,
 ) -> torch.Tensor:
-    from b12x.moe.fused_moe._impl import clear_tp_moe_caches
+    from b12x.moe.fused_moe import clear_caches
     from tests._reference.helpers import run_tp_moe_fp4
 
-    clear_tp_moe_caches()
+    clear_caches()
     x, topk_ids, topk_weights = _routed_inputs(m, seed)
     out = run_tp_moe_fp4(
         a=x,
@@ -297,7 +303,7 @@ def test_w4a8_mx_situ_public_path_matches_oracle(m: int) -> None:
 def test_w4a8_mx_situ_cuda_graph_replay_matches_oracle(m: int) -> None:
     _skip_if_unavailable()
     from b12x.moe._shared.kernels.reference import moe_reference_w4a8_mx
-    from b12x.moe.fused_moe._impl import b12x_moe_fp4
+    from b12x.moe.fused_moe import run
     from tests._reference.helpers import make_tp_moe_fp4_binding
 
     n = 128
@@ -334,13 +340,13 @@ def test_w4a8_mx_situ_cuda_graph_replay_matches_oracle(m: int) -> None:
         quant_mode="w4a8_mx",
     ))
 
-    b12x_moe_fp4(binding=binding)
+    run(binding=binding)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     capture_stream = torch.cuda.Stream()
     capture_stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(capture_stream), torch.cuda.graph(graph):
-        b12x_moe_fp4(binding=binding)
+        run(binding=binding)
     torch.cuda.current_stream().wait_stream(capture_stream)
     torch.cuda.synchronize()
 
@@ -366,11 +372,7 @@ def test_w4a8_mx_kimi_k3_tp8_situ_reuses_checkpoint_storage() -> None:
 
     _skip_if_unavailable()
     from b12x.moe._shared.kernels.reference import moe_reference_w4a8_mx
-    from b12x.moe.fused_moe import (
-        plan_weights,
-        prepare_weights,
-        run,
-    )
+    from b12x.moe.fused_moe import run
     from tests._reference.helpers import make_tp_moe_fp4_binding
 
     experts_count = 16
@@ -429,29 +431,15 @@ def test_w4a8_mx_kimi_k3_tp8_situ_reuses_checkpoint_storage() -> None:
         weights[name].untyped_storage().data_ptr()
         for name in ("w13_fp4", "w13_mx", "w2_fp4", "w2_mx")
     )
-    weight_plan = plan_weights(
-        quant_modes="w4a8_mx",
-        source_format="fp4_e8m0_k32",
+    prepared = _prepare(
+        weights,
+        n=intermediate_size,
+        w13_layout="w31",
         activation="situ",
-        params_dtype=torch.bfloat16,
         num_experts=experts_count,
         hidden_size=hidden_size,
-        intermediate_size=intermediate_size,
-        w13_layout="w31",
     )
-    prepared = prepare_weights(
-        plan=weight_plan,
-        w1_fp4=weights["w13_fp4"],
-        w1_blockscale=weights["w13_mx"],
-        w1_global_scale=weights["alphas"],
-        a1_gscale=weights["input_scale"],
-        w2_fp4=weights["w2_fp4"],
-        w2_blockscale=weights["w2_mx"],
-        w2_global_scale=weights["alphas"],
-        a2_gscale=weights["input_scale"],
-        params_dtype=torch.bfloat16,
-    )
-    runtime = prepared.representation_for("w4a8_mx")
+    runtime = prepared._impl.representation_for("w4a8_mx")
     runtime_ptrs = tuple(
         tensor.untyped_storage().data_ptr()
         for tensor in (
@@ -550,33 +538,13 @@ def test_w4a8_mx_w31_layout_flip(activation: str) -> None:
 @pytest.mark.parametrize("n", [_N, 384, 352, 192, 320])
 def test_w4a8_mx_small_band_matches_fp32_oracle(m: int, n: int) -> None:
     _skip_if_unavailable()
-    from b12x.moe.fused_moe._impl import plan_b12x_fp4_moe_weights
-    import b12x.moe.fused_moe._impl as tp_moe
+    from b12x.moe.fused_moe import clear_caches, run
+    from tests._reference.helpers import make_tp_moe_fp4_binding
     from b12x.moe._shared.kernels.reference import (
         moe_reference_w4a16_fp4_e8m0_k32,
     )
 
     weights = _weights(n=n)
-    weight_plan = plan_b12x_fp4_moe_weights(
-        quant_modes="w4a8_mx",
-        source_format="fp4_e8m0_k32",
-        activation="silu",
-        params_dtype=torch.bfloat16,
-        num_experts=_E,
-        hidden_size=_K,
-        intermediate_size=n,
-    )
-    plan = tp_moe.plan_tp_moe_execution(
-        num_tokens=m,
-        num_topk=_TOPK,
-        device=torch.device("cuda"),
-        weight_plan=weight_plan,
-        quant_mode="w4a8_mx",
-        decode_config=default_tp_moe_decode_config(
-            weight_plan, quant_mode="w4a8_mx", num_tokens=m, num_topk=_TOPK, device=torch.device("cuda")),
-    )
-    assert plan.implementation == "micro"
-
     x, topk_ids, topk_weights = _routed_inputs(m, 33)
     ref = moe_reference_w4a16_fp4_e8m0_k32(
         x.float(),
@@ -595,7 +563,18 @@ def test_w4a8_mx_small_band_matches_fp32_oracle(m: int, n: int) -> None:
         w13_layout="w13",
     )
     prepared = _prepare(weights, n=n)
-    out = _run(m, prepared)
+    clear_caches()
+    with make_tp_moe_fp4_binding(
+        a=x,
+        experts=prepared,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        input_scales_static=True,
+        quant_mode="w4a8_mx",
+    ) as binding:
+        assert binding.implementation == "micro"
+        out = run(binding=binding)
+        torch.cuda.synchronize()
     n_out = out.float().norm().item()
     assert n_out > 0.01, f"w4a8_mx tiny output near-zero (norm={n_out})"
     cos = torch.nn.functional.cosine_similarity(
@@ -679,10 +658,6 @@ def test_w4a8_mx_prepared_dynamic_runs_with_compacted_sources() -> None:
     """The serving representation must not retain logical checkpoint weights."""
 
     _skip_if_unavailable()
-    from b12x.moe.fused_moe._impl import (
-        plan_b12x_fp4_moe_weights,
-        prepare_b12x_fp4_moe_weights,
-    )
     from b12x.moe._shared.kernels.reference import moe_reference_w4a8_mx
     from tests._reference.helpers import run_tp_moe_fp4
 
@@ -707,29 +682,8 @@ def test_w4a8_mx_prepared_dynamic_runs_with_compacted_sources() -> None:
         n,
         activation="silu",
     )
-    weight_plan = plan_b12x_fp4_moe_weights(
-        quant_modes="w4a8_mx",
-        source_format="fp4_e8m0_k32",
-        activation="silu",
-        params_dtype=torch.bfloat16,
-        num_experts=_E,
-        hidden_size=_K,
-        intermediate_size=n,
-        w13_layout="w13",
-    )
-    prepared = prepare_b12x_fp4_moe_weights(
-        plan=weight_plan,
-        w1_fp4=weights["w13_fp4"],
-        w1_blockscale=weights["w13_mx"],
-        w1_global_scale=weights["alphas"],
-        a1_gscale=weights["input_scale"],
-        w2_fp4=weights["w2_fp4"],
-        w2_blockscale=weights["w2_mx"],
-        w2_global_scale=weights["alphas"],
-        a2_gscale=weights["input_scale"],
-        params_dtype=torch.bfloat16,
-    )
-    runtime = prepared.representation_for("w4a8_mx")
+    prepared = _prepare(weights, n=n)
+    runtime = prepared._impl.representation_for("w4a8_mx")
     assert tuple(
         tensor.untyped_storage().data_ptr()
         for tensor in (
@@ -764,10 +718,10 @@ def test_w4a8_mx_dynamic_graph_replay_tracks_routing_updates() -> None:
     replay with routing/activations mutated IN PLACE must track the update
     (vs a fresh eager call on the same inputs, and vs the oracle)."""
     _skip_if_unavailable()
-    from b12x.moe.fused_moe._impl import b12x_moe_fp4, clear_tp_moe_caches
+    from b12x.moe.fused_moe import run, clear_caches
     from tests._reference.helpers import make_tp_moe_fp4_binding
 
-    clear_tp_moe_caches()
+    clear_caches()
     device = torch.device("cuda")
     weights = _weights()
     m = 256
@@ -819,7 +773,7 @@ def test_w4a8_mx_dynamic_graph_replay_tracks_routing_updates() -> None:
     eager_binding = _make_binding(eager_out)
 
     def _launch(binding) -> None:
-        b12x_moe_fp4(binding=binding)
+        run(binding=binding)
 
     # Warm the compiled dynamic launch, then capture.
     _launch(graph_binding)
@@ -871,10 +825,10 @@ def test_w4a8_mx_m9_graph_replay_with_aux_stream_work() -> None:
     shared-expert work is active on another stream.
     """
     _skip_if_unavailable()
-    from b12x.moe.fused_moe._impl import b12x_moe_fp4, clear_tp_moe_caches
+    from b12x.moe.fused_moe import run, clear_caches
     from tests._reference.helpers import make_tp_moe_fp4_binding
 
-    clear_tp_moe_caches()
+    clear_caches()
     device = torch.device("cuda")
     m = 9
     weights = _weights(seed=91)
@@ -893,7 +847,7 @@ def test_w4a8_mx_m9_graph_replay_with_aux_stream_work() -> None:
     ))
 
     def _launch() -> None:
-        b12x_moe_fp4(binding=binding)
+        run(binding=binding)
 
     _launch()
     torch.cuda.synchronize()
@@ -930,11 +884,11 @@ def test_w4a8_mx_dynamic_glm_shard_geometry() -> None:
     """GLM per-rank shard geometry: E=16, K=4096, n=256 (FC1 N=512, FC2
     N=4096 with K=256) through unified dynamic, gated vs the oracle."""
     _skip_if_unavailable()
-    from b12x.moe.fused_moe._impl import clear_tp_moe_caches
+    from b12x.moe.fused_moe import clear_caches
     from b12x.moe._shared.kernels.reference import moe_reference_w4a8_mx
     from tests._reference.helpers import run_tp_moe_fp4
 
-    clear_tp_moe_caches()
+    clear_caches()
     n = 256
     weights = _weights(n=n, seed=77)
     m = 256
@@ -1102,7 +1056,7 @@ def test_compact_n64_micro_zero_and_tiny_blocks_use_common_mxfp8_scales() -> Non
         * (2.0**-8)
     ).to(torch.bfloat16)
     experts = _prepare(weights, n=n)
-    runtime = experts.representation_for("w4a8_mx")
+    runtime = experts._impl.representation_for("w4a8_mx")
     scratch = torch.empty(
         micro_scratch_nbytes(capacity, _K, n, _TOPK),
         dtype=torch.uint8,

@@ -8,6 +8,7 @@ IDs for direct micro, dynamic prefill, and both tiny-decode phases.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 
 import pytest
@@ -20,7 +21,6 @@ from b12x.moe._shared.kernels.reference import (
 )
 
 from tests._reference.helpers import (
-    default_tp_moe_decode_config,
     prepare_tp_moe_fp4_experts,
     require_b12x,
     swizzle_block_scale_reference,
@@ -58,6 +58,7 @@ class _BoundCase:
 
     source_weights: _Weights
     experts: object
+    plan: object
     scratch_plan: object
     scratch: tuple[torch.Tensor, ...]
     binding: object
@@ -283,22 +284,77 @@ def _mxfp4_oracle(weights: _Weights, inputs: _Inputs) -> torch.Tensor:
     )
 
 
-def _prepare_and_bind(
+def _prepare_execution(request, experts, inputs_by_count, *, num_topk, fast_math):
+    """Retain prepared plans and their launch owners until the test finishes."""
+    from b12x.moe import fused_moe
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    counts = tuple(sorted(inputs_by_count))
+    plan = fused_moe.plan_execution(
+        experts=experts,
+        capacity=fused_moe.ExecutionCapacity(
+            max_tokens=counts[-1],
+            top_k=num_topk,
+            warmup_token_counts=counts[:-1],
+            route_num_experts=0,
+        ),
+        invocation={"fast_math": True if fast_math is None else fast_math},
+    )
+
+    def prepare_for(inputs):
+        def prepare(state):
+            scratch = tuple(
+                torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+                for spec in state.scratch.scratch_specs()
+            )
+            output = torch.empty_like(inputs.a)
+            binding = state.bind(
+                scratch=scratch,
+                a=inputs.a,
+                topk_ids=inputs.topk_ids,
+                topk_weights=inputs.topk_weights,
+                output=output,
+                input_scales_static=True,
+                fast_math=fast_math,
+            )
+            return PreparedCall(
+                run=lambda: state.run(binding),
+                output=output,
+                owners=(*scratch, binding),
+            )
+        return prepare
+
+    kwargs = (
+        {"prepare_call": prepare_for(inputs_by_count[counts[0]])}
+        if len(counts) == 1
+        else {
+            "prepare_calls": {
+                count: prepare_for(inputs_by_count[count]) for count in counts
+            }
+        }
+    )
+    stack = ExitStack()
+    request.addfinalizer(stack.close)
+    session = stack.enter_context(
+        PreparationSession(device=experts.device, autotune=False, compile_workers=2)
+    )
+    result = session.prepare((plan.request(name="standard-moe", **kwargs),))
+    stack.enter_context(result)
+    stack.callback(torch.cuda.synchronize, experts.device)
+    return plan
+
+
+def _prepare_experts(
     weights: _Weights,
     inputs: _Inputs,
     *,
     quant_mode: str,
     source_format: str,
-    num_topk: int = _TOPK,
     w13_layout: str = "w13",
-    fast_math: bool | None = False,
     swiglu_limit: float | None = None,
-) -> _BoundCase:
-    """Prepare checkpoint weights and bind caller-owned launch storage."""
-
-    from b12x.moe.fused_moe._impl import TPMoEScratchCaps, plan_tp_moe_scratch
-
-    experts = prepare_tp_moe_fp4_experts(
+):
+    """Prepare the canonical checkpoint owner before declaring execution."""
+    return prepare_tp_moe_fp4_experts(
         a=inputs.a,
         a1_gscale=weights.a1_scale,
         w1_fp4=weights.w1_fp4,
@@ -312,28 +368,42 @@ def _prepare_and_bind(
         quant_mode=quant_mode,
         source_format=source_format,
         w13_layout=w13_layout,
+        swiglu_limit=swiglu_limit,
     )
-    scratch_plan = plan_tp_moe_scratch(
-        TPMoEScratchCaps(
-            max_tokens=int(inputs.a.shape[0]),
-            num_topk=num_topk,
-            device=inputs.a.device,
-            weight_plan=experts.plan,
-            quant_mode=quant_mode,
-            core_token_counts=(int(inputs.a.shape[0]),),
-            route_num_experts=0,
-            swiglu_limit=swiglu_limit,
-            frozen=True,
-            decode_config=default_tp_moe_decode_config(
-                experts.plan, quant_mode=quant_mode, num_tokens=int(inputs.a.shape[0]), num_topk=num_topk, device=inputs.a.device, swiglu_limit=swiglu_limit),
-        )
+
+
+def _prepare_and_bind(
+    request: pytest.FixtureRequest,
+    weights: _Weights,
+    inputs: _Inputs,
+    *,
+    quant_mode: str,
+    source_format: str,
+    num_topk: int = _TOPK,
+    w13_layout: str = "w13",
+    fast_math: bool | None = False,
+    swiglu_limit: float | None = None,
+) -> _BoundCase:
+    """Prepare checkpoint weights and bind caller-owned launch storage."""
+
+    from b12x.moe import fused_moe
+
+    experts = _prepare_experts(
+        weights, inputs, quant_mode=quant_mode, source_format=source_format,
+        w13_layout=w13_layout, swiglu_limit=swiglu_limit,
     )
+    plan = _prepare_execution(
+        request, experts, {int(inputs.a.shape[0]): inputs},
+        num_topk=num_topk, fast_math=fast_math,
+    )
+    scratch_plan = plan.prepared.state.scratch
     scratch = tuple(
         torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
-        for spec in scratch_plan.scratch_specs()
+        for spec in plan.scratch_specs()
     )
     output = torch.empty_like(inputs.a)
-    binding = scratch_plan.bind(
+    binding = fused_moe.bind(
+        plan,
         scratch=scratch,
         a=inputs.a,
         experts=experts,
@@ -347,6 +417,7 @@ def _prepare_and_bind(
     return _BoundCase(
         source_weights=weights,
         experts=experts,
+        plan=plan,
         scratch_plan=scratch_plan,
         scratch=scratch,
         binding=binding,
@@ -395,7 +466,7 @@ def _run_live_graph_check(
 ) -> None:
     """Validate eager execution and in-place graph replay against GPU oracles."""
 
-    from b12x.moe.fused_moe._impl import b12x_moe_fp4
+    from b12x.moe.fused_moe import run
 
     binding = case.binding
     output = binding.output
@@ -403,7 +474,7 @@ def _run_live_graph_check(
 
     # Eager warmup resolves and compiles the production specialization before
     # capture.  No workspace or output allocation occurs inside the graph.
-    b12x_moe_fp4(binding=binding)
+    run(binding=binding)
     torch.cuda.synchronize()
     _assert_oracle(
         output,
@@ -418,7 +489,7 @@ def _run_live_graph_check(
     capture_stream = torch.cuda.Stream()
     capture_stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(capture_stream), torch.cuda.graph(graph):
-        b12x_moe_fp4(binding=binding)
+        run(binding=binding)
     torch.cuda.current_stream().wait_stream(capture_stream)
     torch.cuda.synchronize()
     _assert_oracle(
@@ -503,13 +574,14 @@ def _reset_dispatch_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("B12X_DYNAMIC_TILE_MN", raising=False)
     monkeypatch.delenv("B12X_DYNAMIC_EXTERNAL_ROUTE_PLAN", raising=False)
     monkeypatch.delenv("B12X_W4A8_TINY_DECODE", raising=False)
-    from b12x.moe.fused_moe._impl import clear_tp_moe_caches
+    from b12x.moe.fused_moe import clear_caches
 
-    clear_tp_moe_caches()
+    clear_caches()
 
 
 def test_standard_moe_micro_live_graph_oracle(
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
     """Reach ``integration.tp_moe.micro_direct`` through production dispatch."""
 
@@ -538,6 +610,7 @@ def test_standard_moe_micro_live_graph_oracle(
         "seed 103 must retain the reciprocal/division FP4 tie boundary"
     )
     case = _prepare_and_bind(
+        request,
         weights,
         initial,
         quant_mode="nvfp4",
@@ -561,6 +634,7 @@ def test_standard_moe_micro_live_graph_oracle(
 
 def test_standard_moe_glm53_m1_rowpair_live_graph_oracle(
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
     """Exercise GLM-5.3's native M1 row-pair FC2 path through dispatch."""
 
@@ -612,6 +686,7 @@ def test_standard_moe_glm53_m1_rowpair_live_graph_oracle(
         intermediate_size=intermediate_size,
     )
     case = _prepare_and_bind(
+        request,
         weights,
         initial,
         quant_mode="nvfp4",
@@ -638,6 +713,7 @@ def test_standard_moe_glm53_m1_rowpair_live_graph_oracle(
 def test_standard_moe_qwen38_nvfp4_padding_live_graph_oracle(
     monkeypatch: pytest.MonkeyPatch,
     m: int,
+    request: pytest.FixtureRequest,
 ) -> None:
     """Ignore a fully padded row at Qwen3.8 TP4 decode geometry."""
 
@@ -694,6 +770,7 @@ def test_standard_moe_qwen38_nvfp4_padding_live_graph_oracle(
     if m > 1:
         assert torch.count_nonzero(changed_reference[-1]).item() == 0
     case = _prepare_and_bind(
+        request,
         weights,
         initial,
         quant_mode="nvfp4",
@@ -736,6 +813,7 @@ def test_standard_moe_micro_masks_source_native_w2_tail(
     monkeypatch: pytest.MonkeyPatch,
     m: int,
     intermediate_size: int,
+    request: pytest.FixtureRequest,
 ) -> None:
     """Bound micro FC2 loads by logical W2 rows, not padded scale rows."""
 
@@ -786,6 +864,7 @@ def test_standard_moe_micro_masks_source_native_w2_tail(
         intermediate_size=intermediate_size,
     )
     case = _prepare_and_bind(
+        request,
         weights,
         initial,
         quant_mode="nvfp4",
@@ -808,6 +887,7 @@ def test_standard_moe_micro_masks_source_native_w2_tail(
 
 def test_standard_moe_dynamic_prefill_live_graph_oracle(
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
     """Reach ``integration.tp_moe.dynamic`` at a prefill-sized standard M."""
 
@@ -819,6 +899,7 @@ def test_standard_moe_dynamic_prefill_live_graph_oracle(
     initial_reference = _nvfp4_oracle(weights, initial)
     changed_reference = _nvfp4_oracle(weights, changed)
     case = _prepare_and_bind(
+        request,
         weights,
         initial,
         quant_mode="nvfp4",
@@ -847,6 +928,7 @@ def test_standard_moe_nvfp4_n16_tail_dynamic_live_graph_oracle(
     monkeypatch: pytest.MonkeyPatch,
     tile_m: int,
     intermediate_size: int,
+    request: pytest.FixtureRequest,
 ) -> None:
     """Keep a 16-mod-32 gated FC1 half boundary exact in dynamic MoE."""
 
@@ -872,6 +954,7 @@ def test_standard_moe_nvfp4_n16_tail_dynamic_live_graph_oracle(
         intermediate_size=intermediate_size,
     )
     case = _prepare_and_bind(
+        request,
         weights,
         initial,
         quant_mode="nvfp4",
@@ -899,6 +982,7 @@ def test_standard_moe_external_route_plan_live_graph_oracle(
     monkeypatch: pytest.MonkeyPatch,
     m: int,
     work_source: str,
+    request: pytest.FixtureRequest,
 ) -> None:
     """Consume a Triton-planned grouped route layout under live replay."""
 
@@ -952,6 +1036,7 @@ def test_standard_moe_external_route_plan_live_graph_oracle(
         intermediate_size=intermediate_size,
     )
     case = _prepare_and_bind(
+        request,
         weights,
         initial,
         quant_mode="nvfp4",
@@ -991,6 +1076,7 @@ def test_standard_moe_dynamic_scale_graph_reads_canonical_owner_updates(
     monkeypatch: pytest.MonkeyPatch,
     layout: str,
     work_source: str,
+    request: pytest.FixtureRequest,
 ) -> None:
     from b12x.moe.fused_moe import run
 
@@ -1032,6 +1118,7 @@ def test_standard_moe_dynamic_scale_graph_reads_canonical_owner_updates(
         for source in (weights, changed_weights)
     ]
     case = _prepare_and_bind(
+        request,
         weights,
         inputs,
         quant_mode="nvfp4",
@@ -1039,11 +1126,12 @@ def test_standard_moe_dynamic_scale_graph_reads_canonical_owner_updates(
         num_topk=10,
     )
     binding = case.binding
-    assert (binding.input_gs.data_ptr() == case.experts.a1_gscale.data_ptr()) == (
+    # Inspect the canonical prepared allocation only; plan/bind/run stay public.
+    assert (binding.input_gs.data_ptr() == case.experts._impl.a1_gscale.data_ptr()) == (
         layout == "vector"
     )
     assert (
-        binding.down_input_scale.data_ptr() == case.experts.a2_gscale.data_ptr()
+        binding.down_input_scale.data_ptr() == case.experts._impl.a2_gscale.data_ptr()
     ) == (layout == "vector")
     run(binding=binding)
     graph = torch.cuda.CUDAGraph()
@@ -1051,8 +1139,8 @@ def test_standard_moe_dynamic_scale_graph_reads_canonical_owner_updates(
         run(binding=binding)
     for index, reference in enumerate(references):
         if index:
-            case.experts.a1_gscale.copy_(changed_weights.a1_scale)
-            case.experts.a2_gscale.copy_(changed_weights.a2_scale)
+            case.experts._impl.a1_gscale.copy_(changed_weights.a1_scale)
+            case.experts._impl.a2_gscale.copy_(changed_weights.a2_scale)
         allocation_count = torch.cuda.memory_stats()["allocation.all.allocated"]
         graph.replay()
         torch.cuda.synchronize()
@@ -1079,7 +1167,8 @@ def test_standard_moe_glm53_tp4_nvfp4_live_graph_replay(
     """
 
     from b12x._lib.runtime_control import kernel_resolution_guard
-    from b12x.moe.fused_moe._impl import b12x_moe_fp4
+    from b12x.moe import fused_moe
+    from b12x.moe.fused_moe import run
 
     num_experts = 288
     hidden_size = 4096
@@ -1119,6 +1208,7 @@ def test_standard_moe_glm53_tp4_nvfp4_live_graph_replay(
         topk=topk,
     )
     case = _prepare_and_bind(
+        request,
         weights,
         initial,
         quant_mode="nvfp4",
@@ -1144,7 +1234,8 @@ def test_standard_moe_glm53_tp4_nvfp4_live_graph_replay(
             topk=topk,
         )
         layer_output = torch.empty_like(layer_input.a)
-        layer_binding = case.scratch_plan.bind(
+        layer_binding = fused_moe.bind(
+            case.plan,
             scratch=case.scratch,
             a=layer_input.a,
             experts=case.experts,
@@ -1159,7 +1250,7 @@ def test_standard_moe_glm53_tp4_nvfp4_live_graph_replay(
         bindings.append(layer_binding)
 
     for binding in bindings:
-        b12x_moe_fp4(binding=binding)
+        run(binding=binding)
     torch.cuda.synchronize()
     assert all(
         bool(binding.output.float().isfinite().all().item()) for binding in bindings
@@ -1173,7 +1264,7 @@ def test_standard_moe_glm53_tp4_nvfp4_live_graph_replay(
     capture_stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(capture_stream), torch.cuda.graph(graph):
         for binding in bindings:
-            b12x_moe_fp4(binding=binding)
+            run(binding=binding)
     torch.cuda.current_stream().wait_stream(capture_stream)
     torch.cuda.synchronize()
 
@@ -1191,7 +1282,7 @@ def test_standard_moe_glm53_tp4_nvfp4_live_graph_replay(
         layer_input.topk_ids.copy_(layer_changed.topk_ids)
         layer_input.topk_weights.copy_(layer_changed.topk_weights)
     for binding in bindings:
-        b12x_moe_fp4(binding=binding)
+        run(binding=binding)
     torch.cuda.synchronize()
     expected = tuple(binding.output.clone() for binding in bindings)
     assert all(bool(output.float().isfinite().all().item()) for output in expected)
@@ -1257,11 +1348,8 @@ def test_standard_moe_glm53_tp4_nvfp4_multishape_graph_replay(
     """
 
     from b12x._lib.runtime_control import kernel_resolution_guard
-    from b12x.moe.fused_moe._impl import (
-        TPMoEScratchCaps,
-        b12x_moe_fp4,
-        plan_tp_moe_scratch,
-    )
+    from b12x.moe import fused_moe
+    from b12x.moe.fused_moe import run
 
     num_experts = 288
     hidden_size = 4096
@@ -1299,47 +1387,17 @@ def test_standard_moe_glm53_tp4_nvfp4_multishape_graph_replay(
         hidden_size=hidden_size,
         topk=topk,
     )
-    owner = _prepare_and_bind(
+    experts = _prepare_experts(
         weights,
         owner_input,
         quant_mode="nvfp4",
         source_format="modelopt_nvfp4",
-        num_topk=topk,
         w13_layout="w31",
-        fast_math=None,
         swiglu_limit=10.0,
     )
 
-    plans = []
-    workspace_sizes = []
-    for tokens in range(8, 129, 8):
-        plan = plan_tp_moe_scratch(
-            TPMoEScratchCaps(
-                max_tokens=tokens,
-                num_topk=topk,
-                device=owner.experts.w1_fp4.device,
-                weight_plan=owner.experts.plan,
-                quant_mode="nvfp4",
-                core_token_counts=(tokens,),
-                route_num_experts=0,
-                swiglu_limit=10.0,
-                frozen=True,
-                decode_config=default_tp_moe_decode_config(
-                    owner.experts.plan, quant_mode="nvfp4", num_tokens=tokens, num_topk=topk, device=owner.experts.w1_fp4.device, swiglu_limit=10.0),
-            )
-        )
-        output_nbytes = tokens * hidden_size * torch.bfloat16.itemsize
-        output_workspace_nbytes = (output_nbytes + 255) // 256 * 256
-        scratch_nbytes = plan.scratch_specs()[0].nbytes
-        assert plan.launch_plan.implementation == "dynamic", tokens
-        plans.append((tokens, plan, output_workspace_nbytes))
-        workspace_sizes.append(output_workspace_nbytes + scratch_nbytes)
-
-    workspace = torch.empty(max(workspace_sizes), dtype=torch.uint8, device=device)
-    graphs = []
-    graph_owners = []
-    for graph_idx, (tokens, plan, scratch_offset) in enumerate(plans):
-        inputs = _make_inputs(
+    shape_inputs = {
+        tokens: _make_inputs(
             device,
             m=tokens,
             seed=253 + graph_idx,
@@ -1348,16 +1406,38 @@ def test_standard_moe_glm53_tp4_nvfp4_multishape_graph_replay(
             hidden_size=hidden_size,
             topk=topk,
         )
+        for graph_idx, tokens in enumerate(range(8, 129, 8))
+    }
+    plan = _prepare_execution(
+        request, experts, shape_inputs, num_topk=topk, fast_math=None,
+    )
+    variants = plan.prepared.state.variants
+    scratch_offsets = []
+    workspace_sizes = []
+    for tokens in shape_inputs:
+        output_nbytes = tokens * hidden_size * torch.bfloat16.itemsize
+        output_workspace_nbytes = (output_nbytes + 255) // 256 * 256
+        scratch_plan = variants[tokens].scratch
+        scratch_nbytes = scratch_plan.scratch_specs()[0].nbytes
+        assert scratch_plan.launch_plan.implementation == "dynamic", tokens
+        scratch_offsets.append(output_workspace_nbytes)
+        workspace_sizes.append(output_workspace_nbytes + scratch_nbytes)
+
+    workspace = torch.empty(max(workspace_sizes), dtype=torch.uint8, device=device)
+    graphs = []
+    graph_owners = []
+    for (tokens, inputs), scratch_offset in zip(shape_inputs.items(), scratch_offsets, strict=True):
         output = torch.empty_like(inputs.a)
         scratch = workspace.narrow(
             0,
             scratch_offset,
             workspace.numel() - scratch_offset,
         )
-        binding = plan.bind(
+        binding = fused_moe.bind(
+            plan,
             scratch=scratch,
             a=inputs.a,
-            experts=owner.experts,
+            experts=experts,
             topk_weights=inputs.topk_weights,
             topk_ids=inputs.topk_ids,
             output=output,
@@ -1365,17 +1445,18 @@ def test_standard_moe_glm53_tp4_nvfp4_multishape_graph_replay(
             fast_math=None,
         )
         assert binding.implementation == "dynamic", tokens
-        b12x_moe_fp4(binding=binding)
+        run(binding=binding)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         capture_stream = torch.cuda.Stream()
         capture_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(capture_stream), torch.cuda.graph(graph):
             workspace.fill_(0xA5)
-            captured_binding = plan.bind(
+            captured_binding = fused_moe.bind(
+                plan,
                 scratch=scratch,
                 a=inputs.a,
-                experts=owner.experts,
+                experts=experts,
                 topk_weights=inputs.topk_weights,
                 topk_ids=inputs.topk_ids,
                 output=output,
@@ -1383,7 +1464,7 @@ def test_standard_moe_glm53_tp4_nvfp4_multishape_graph_replay(
                 fast_math=None,
             )
             assert captured_binding.implementation == "dynamic", tokens
-            b12x_moe_fp4(binding=captured_binding)
+            run(binding=captured_binding)
         torch.cuda.current_stream().wait_stream(capture_stream)
         torch.cuda.synchronize()
         graphs.append(graph)
@@ -1422,7 +1503,7 @@ def test_standard_moe_glm53_tp4_nvfp4_multishape_graph_replay(
                 inputs.topk_weights[live_tokens:].zero_()
 
             workspace.fill_(0xA5)
-            b12x_moe_fp4(binding=binding)
+            run(binding=binding)
             torch.cuda.synchronize()
             expected = output.clone()
 
@@ -1468,6 +1549,7 @@ def test_standard_moe_glm53_tp4_nvfp4_multishape_graph_replay(
 def test_standard_moe_nvfp4_tp4_padded_prefill_live_graph_oracle(
     monkeypatch: pytest.MonkeyPatch,
     m: int,
+    request: pytest.FixtureRequest,
 ) -> None:
     """Exercise the TP4 N160-to-N192 padded expert prefill contract."""
 
@@ -1518,6 +1600,7 @@ def test_standard_moe_nvfp4_tp4_padded_prefill_live_graph_oracle(
         intermediate_size=intermediate_size,
     )
     case = _prepare_and_bind(
+        request,
         weights,
         initial,
         quant_mode="nvfp4",
@@ -1547,6 +1630,7 @@ def test_standard_moe_nvfp4_tp4_padded_prefill_live_graph_oracle(
 
 def test_standard_moe_dynamic_inactive_route_live_graph_oracle(
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
     """Ignore inactive routes in the production NVFP4 dynamic graph path."""
 
@@ -1559,6 +1643,7 @@ def test_standard_moe_dynamic_inactive_route_live_graph_oracle(
     initial_reference = _nvfp4_oracle(weights, initial)
     changed_reference = _nvfp4_oracle(weights, changed)
     case = _prepare_and_bind(
+        request,
         weights,
         initial,
         quant_mode="nvfp4",
@@ -1585,6 +1670,7 @@ def test_standard_moe_dynamic_inactive_route_live_graph_oracle(
 
 def test_standard_moe_tiny_decode_live_graph_oracle(
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
     """Reach both ``integration.tp_moe.tiny_decode`` production phases."""
 
@@ -1599,6 +1685,7 @@ def test_standard_moe_tiny_decode_live_graph_oracle(
     initial_reference = _mxfp4_oracle(weights, initial)
     changed_reference = _mxfp4_oracle(weights, changed)
     case = _prepare_and_bind(
+        request,
         weights,
         initial,
         quant_mode="w4a8_mx",
@@ -1623,6 +1710,7 @@ def test_standard_moe_tiny_decode_live_graph_oracle(
 
 def test_standard_moe_tiny_decode_inactive_route_live_graph_oracle(
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
     """Ignore scheduler-padding routes during tiny-decode graph replay."""
 
@@ -1636,6 +1724,7 @@ def test_standard_moe_tiny_decode_inactive_route_live_graph_oracle(
     initial_reference = _mxfp4_oracle(weights, initial)
     changed_reference = _mxfp4_oracle(weights, changed)
     case = _prepare_and_bind(
+        request,
         weights,
         initial,
         quant_mode="w4a8_mx",
