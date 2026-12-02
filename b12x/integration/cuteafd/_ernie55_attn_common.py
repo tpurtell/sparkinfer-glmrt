@@ -17,6 +17,7 @@ from b12x._lib.intrinsics import (
     half2_to_float2_scaled,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
+    ld_shared_v4_u32,
     pack_f32x2_to_bfloat2,
     st_global_v2_u32,
     st_global_v4_u32,
@@ -108,6 +109,48 @@ def st_shared_v2_u32(
     )
 
 
+@dsl_user_op
+def st_shared_v2_f32(
+    smem_addr: Int32, v0: Float32, v1: Float32, *, loc=None, ip=None
+):
+    """Store 64 bits (2 x float32) to shared memory."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Float32(v0).ir_value(loc=loc, ip=ip),
+            Float32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.shared.v2.f32 [$0], {$1, $2};",
+        "r,f,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def ld_shared_v2_f32(smem_addr: Int32, *, loc=None, ip=None) -> tuple[Float32, Float32]:
+    """Load 64 bits (2 x float32) from shared memory."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.shared.v2.f32 {$0, $1}, [$2];",
+        "=f,=f,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
 @cute.jit
 def zero_smem_bytes(dst_addr: Int32, *, num_bytes: cutlass.Constexpr):
     """Zero ``num_bytes`` (multiple of 16, optionally +8) in shared memory."""
@@ -192,6 +235,55 @@ def qk_mask_and_local_softmax_hpb16(
     lsum0 = lsum0 + cute.arch.shuffle_sync_bfly(lsum0, offset=1)
     lsum1 = lsum1 + cute.arch.shuffle_sync_bfly(lsum1, offset=1)
     return lmax0, lsum0, lmax1, lsum1, p0, p1, p2, p3
+
+
+@cute.jit
+def qk_mask_and_local_softmax_1row(
+    qk0: Float32,
+    qk1: Float32,
+    valid_mask: Uint32,
+    c0: Int32,
+    c1: Int32,
+    sm_scale_log2: Float32,
+):
+    """Mask & reduce 8-candidate-per-warp QK scores for one head row (parallel 8-warp split)."""
+    v0 = (valid_mask >> Uint32(c0)) & Uint32(1)
+    v1 = (valid_mask >> Uint32(c1)) & Uint32(1)
+    s0 = (qk0 * sm_scale_log2) if v0 != Uint32(0) else Float32(-1.0e30)
+    s1 = (qk1 * sm_scale_log2) if v1 != Uint32(0) else Float32(-1.0e30)
+
+    lmax = fmax_f32(s0, s1)
+    lmax = fmax_f32(lmax, cute.arch.shuffle_sync_bfly(lmax, offset=2))
+    lmax = fmax_f32(lmax, cute.arch.shuffle_sync_bfly(lmax, offset=1))
+
+    p0 = exp2_approx(s0 - lmax) if (v0 != Uint32(0) and lmax > Float32(-1.0e29)) else Float32(0.0)
+    p1 = exp2_approx(s1 - lmax) if (v1 != Uint32(0) and lmax > Float32(-1.0e29)) else Float32(0.0)
+    lsum = p0 + p1
+    lsum = lsum + cute.arch.shuffle_sync_bfly(lsum, offset=2)
+    lsum = lsum + cute.arch.shuffle_sync_bfly(lsum, offset=1)
+    return lmax, lsum, p0, p1
+
+
+@cute.jit
+def coalesced_emit_16x512_u16_from_smem(
+    kv_base_addr: Int32,
+    dst_head0_ptr: Int64,
+    dst_head_stride: Int64,
+    w_in_wg: Int32,
+    lane: Int32,
+):
+    """Barrier on staged 16x512 XOR-swizzled u16 SMEM and emit coalesced 128-bit stores."""
+    cute.arch.barrier(barrier_id=3, number_of_threads=256)
+    h_idx0 = w_in_wg * Int32(2)
+    for h_delta in cutlass.range_constexpr(2):
+        h_loc = h_idx0 + Int32(h_delta)
+        h_xor = h_loc & Int32(7)
+        sm_h = kv_base_addr + h_loc * Int32(1024)
+        dst_h = dst_head0_ptr + Int64(h_loc) * dst_head_stride
+        for half_i in cutlass.range_constexpr(2):
+            swiz_c = (Int32(half_i * 32) + lane) ^ h_xor
+            v0, v1, v2, v3 = ld_shared_v4_u32(sm_h + swiz_c * Int32(16))
+            st_global_v4_u32(dst_h + Int64(half_i * 512 + lane * 16), v0, v1, v2, v3)
 
 
 @cute.jit
@@ -409,6 +501,150 @@ def u8x4_per_elem_sub_fmz_to_bf16x2x2(
 
 
 @dsl_user_op
+def pack_two_f16_scaled_to_half2(
+    pab_h2: Uint32,
+    w0: Uint32,
+    w1: Uint32,
+    is_hi: int,
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Multiply packed FP16 pair ``pab_h2`` by lane-matched FP16 scales from ``w0, w1``."""
+    sel = "0x7632" if int(is_hi) else "0x5410"
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(pab_h2).ir_value(loc=loc, ip=ip),
+                Uint32(w0).ir_value(loc=loc, ip=ip),
+                Uint32(w1).ir_value(loc=loc, ip=ip),
+            ],
+            f"""
+            {{
+                .reg .b32 gs;
+                prmt.b32 gs, $2, $3, {sel};
+                mul.rn.f16x2 $0, $1, gs;
+            }}
+            """,
+            "=r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def u8_zp_word_to_neg_half2(
+    zp_word: Uint32,
+    grp_idx: cutlass.Constexpr,
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Broadcast one byte from ``zp_word`` into ``half2(-(1024 + zp), -(1024 + zp))``."""
+    sel = 0x5050 + int(grp_idx) * 0x0101
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(zp_word).ir_value(loc=loc, ip=ip)],
+            f"{{ .reg .b32 m; mov.b32 m, 0x0000E400; prmt.b32 $0, $1, m, {sel:#x}; }}",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def u8_zps_to_neg_half2x2(
+    z0: Uint32,
+    z1: Uint32,
+    z2: Uint32,
+    z3: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32]:
+    """Pack 4 scalar ``u8`` zero points into two ``half2(-(1024 + zp))`` registers."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(z0).ir_value(loc=loc, ip=ip),
+            Uint32(z1).ir_value(loc=loc, ip=ip),
+            Uint32(z2).ir_value(loc=loc, ip=ip),
+            Uint32(z3).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 m, p01, p23;
+            mov.b32 m, 0x0000E400;
+            prmt.b32 p01, $2, $3, 0x0040;
+            prmt.b32 $0, p01, m, 0x5150;
+            prmt.b32 p23, $4, $5, 0x0040;
+            prmt.b32 $1, p23, m, 0x5150;
+        }
+        """,
+        "=r,=r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def u8x4_to_half2x2(
+    word: Uint32,
+    neg01: Uint32,
+    neg23: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32]:
+    """4-op exact integer ``u8 - zp`` to ``half2x2`` via ``0x6400 + u8`` + ``add.f16x2``."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Uint32(neg01).ir_value(loc=loc, ip=ip),
+            Uint32(neg23).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 m, h01, h23;
+            mov.b32 m, 0x00000064;
+            prmt.b32 h01, $2, m, 0x4140;
+            prmt.b32 h23, $2, m, 0x4342;
+            add.f16x2 $0, h01, $3;
+            add.f16x2 $1, h23, $4;
+        }
+        """,
+        "=r,=r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def fence_mbarrier_init_release_cluster(*, loc=None, ip=None):
     """Order ``mbarrier.init`` writes before async proxy (``cp.async.bulk``) arrivals."""
     llvm.inline_asm(
@@ -575,10 +811,156 @@ def _accum_split_512_packed_loaded(
             acc[p_i * 2 + 1] = acc[p_i * 2 + 1] + w * _bf16_hi(u_tup[p_i])
 
 
+@cute.jit
+def _reduce_head_splits(
+    acc_part: cute.Pointer,
+    lse_part: cute.Pointer,
+    sink: cute.Pointer,
+    out: cute.Pointer,
+    lse: cute.Pointer,
+    row64: Int64,
+    head: Int32,
+    row_splits: Int32,
+    lane: Int32,
+    acc,
+    *,
+    heads: cutlass.Constexpr,
+    max_splits: cutlass.Constexpr,
+    dim: cutlass.Constexpr,
+    partial_fmt: cutlass.Constexpr,
+):
+    """Merge ``row_splits`` deterministic partials for one `(row, head)` in warp `lane`."""
+    gmax_s = Float32(-1.0e30)
+    gsum_s = Float32(0.0)
+    if lane < row_splits:
+        lse_off = (
+            (row64 * Int64(heads) + Int64(head)) * Int64(max_splits) + Int64(lane)
+        ) * Int64(8)
+        u_m, u_s = ld_global_nc_v2_u32(Int64(lse_part.toint()) + lse_off)
+        gmax_s = u32_as_f32(u_m)
+        gsum_s = u32_as_f32(u_s)
+
+    active = Int32(1) if (lane < row_splits and gsum_s > Float32(0.0) and gmax_s > Float32(-1.0e29)) else Int32(0)
+    m_lane = gmax_s if active != Int32(0) else Float32(-1.0e30)
+    m_splits = m_lane
+    for shift in cutlass.range_constexpr(5):
+        m_splits = fmax_f32(m_splits, Float32(cute.arch.shuffle_sync_bfly(m_splits, offset=1 << shift)))
+
+    sink_val = Float32(sink[head])
+    sink_log2 = sink_val * Float32(_LOG2E)
+    m_fin = fmax_f32(m_splits, sink_log2)
+    rel_w = exp2_approx(m_lane - m_fin) if active != Int32(0) else Float32(0.0)
+    term = gsum_s * rel_w if active != Int32(0) else Float32(0.0)
+    split_w = rel_w if cutlass.const_expr(partial_fmt == "fp32") else term
+
+    denom_splits = term
+    for shift in cutlass.range_constexpr(5):
+        denom_splits = denom_splits + Float32(cute.arch.shuffle_sync_bfly(denom_splits, offset=1 << shift))
+
+    inv_d = Float32(0.0)
+    if m_splits > Float32(-1.0e29):
+        sink_w = exp2_approx(sink_log2 - m_fin)
+        denom = denom_splits + sink_w
+        if denom > Float32(0.0):
+            inv_d = div_full_f32(Float32(1.0), denom)
+        if lane == Int32(0):
+            lse[row64 * Int64(heads) + Int64(head)] = (m_fin + log2_approx(denom)) * Float32(_LN2)
+    elif lane == Int32(0):
+        lse[row64 * Int64(heads) + Int64(head)] = sink_val
+
+    for i in cutlass.range_constexpr(16):
+        acc[i] = Float32(0.0)
+
+    elem_bytes: cutlass.Constexpr = 4 if partial_fmt == "fp32" else 2
+    row_head_base = (
+        Int64(acc_part.toint())
+        + (row64 * Int64(heads) + Int64(head)) * Int64(max_splits * dim * elem_bytes)
+    )
+    split_stride = Int64(dim * elem_bytes)
+    out_head_base = (
+        Int64(out.toint())
+        + (row64 * Int64(heads) + Int64(head)) * Int64(dim * 2)
+    )
+
+    if cutlass.const_expr(partial_fmt == "fp32"):
+        d_base = row_head_base + Int64(lane * 16)
+        for s in cutlass.range(row_splits, unroll=1):
+            w = shfl_idx_f32(split_w, s)
+            if w > Float32(0.0):
+                addr = d_base + Int64(s) * split_stride
+                for q in cutlass.range_constexpr(4):
+                    u0, u1, u2, u3 = ld_global_nc_v4_u32(addr + Int64(q * 512))
+                    acc[q * 4 + 0] = acc[q * 4 + 0] + w * u32_as_f32(u0)
+                    acc[q * 4 + 1] = acc[q * 4 + 1] + w * u32_as_f32(u1)
+                    acc[q * 4 + 2] = acc[q * 4 + 2] + w * u32_as_f32(u2)
+                    acc[q * 4 + 3] = acc[q * 4 + 3] + w * u32_as_f32(u3)
+        out_base = out_head_base + Int64(lane * 8)
+        for q in cutlass.range_constexpr(4):
+            st_global_v2_u32(
+                out_base + Int64(q * 256),
+                pack_f32x2_to_bfloat2(acc[q * 4 + 0] * inv_d, acc[q * 4 + 1] * inv_d),
+                pack_f32x2_to_bfloat2(acc[q * 4 + 2] * inv_d, acc[q * 4 + 3] * inv_d),
+            )
+    else:
+        d_base = row_head_base + Int64(lane * 16)
+        s = Int32(0)
+        while (s + Int32(1)) < row_splits:
+            w0 = shfl_idx_f32(split_w, s)
+            w1 = shfl_idx_f32(split_w, s + Int32(1))
+            addr0 = d_base + Int64(s) * split_stride
+            addr1 = addr0 + split_stride
+            u0_0, u0_1, u0_2, u0_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            v0_0, v0_1, v0_2, v0_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            u1_0, u1_1, u1_2, u1_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            v1_0, v1_1, v1_2, v1_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            if w0 > Float32(0.0):
+                u0_0, u0_1, u0_2, u0_3 = ld_global_nc_v4_u32(addr0)
+                v0_0, v0_1, v0_2, v0_3 = ld_global_nc_v4_u32(addr0 + Int64(512))
+            if w1 > Float32(0.0):
+                u1_0, u1_1, u1_2, u1_3 = ld_global_nc_v4_u32(addr1)
+                v1_0, v1_1, v1_2, v1_3 = ld_global_nc_v4_u32(addr1 + Int64(512))
+            if w0 > Float32(0.0):
+                _accum_split_512_packed_loaded(
+                    acc, w0, u0_0, u0_1, u0_2, u0_3, v0_0, v0_1, v0_2, v0_3,
+                    partial_fmt=partial_fmt,
+                )
+            if w1 > Float32(0.0):
+                _accum_split_512_packed_loaded(
+                    acc, w1, u1_0, u1_1, u1_2, u1_3, v1_0, v1_1, v1_2, v1_3,
+                    partial_fmt=partial_fmt,
+                )
+            s = s + Int32(2)
+        if s < row_splits:
+            w = shfl_idx_f32(split_w, s)
+            if w > Float32(0.0):
+                addr = d_base + Int64(s) * split_stride
+                u0, u1, u2, u3 = ld_global_nc_v4_u32(addr)
+                v0, v1, v2, v3 = ld_global_nc_v4_u32(addr + Int64(512))
+                _accum_split_512_packed_loaded(
+                    acc, w, u0, u1, u2, u3, v0, v1, v2, v3,
+                    partial_fmt=partial_fmt,
+                )
+        out_base = out_head_base + Int64(lane * 16)
+        st_global_v4_u32(
+            out_base,
+            pack_f32x2_to_bfloat2(acc[0] * inv_d, acc[1] * inv_d),
+            pack_f32x2_to_bfloat2(acc[2] * inv_d, acc[3] * inv_d),
+            pack_f32x2_to_bfloat2(acc[4] * inv_d, acc[5] * inv_d),
+            pack_f32x2_to_bfloat2(acc[6] * inv_d, acc[7] * inv_d),
+        )
+        st_global_v4_u32(
+            out_base + Int64(512),
+            pack_f32x2_to_bfloat2(acc[8] * inv_d, acc[9] * inv_d),
+            pack_f32x2_to_bfloat2(acc[10] * inv_d, acc[11] * inv_d),
+            pack_f32x2_to_bfloat2(acc[12] * inv_d, acc[13] * inv_d),
+            pack_f32x2_to_bfloat2(acc[14] * inv_d, acc[15] * inv_d),
+        )
+
+
 class Ernie55SplitMerge:
     """Zero-SMEM, barrier-free warp-per-head split-K partial merge for ERNIE 5.5 Flash.
 
-    Two independent warps per CTA merge two heads (`grid=(heads // 2, rows, 1)`),
+    Independent warps per CTA merge `heads_per_cta` heads (`grid=(heads // hpc, rows, 1)`),
     reading split weights directly via warp shuffles and issuing 128-bit coalesced
     partial loads and BF16 output stores. Single-split rows (`row_splits <= 1`)
     return immediately without reading scratch or rewriting outputs.
@@ -595,6 +977,7 @@ class Ernie55SplitMerge:
         dim: int = 512,
         chunk_tokens: int = 128,
         window_tokens: int = 128,
+        heads_per_cta: int = 2,
     ):
         self.heads = int(heads)
         self.max_splits = int(max_splits)
@@ -604,14 +987,15 @@ class Ernie55SplitMerge:
         self.dim = int(dim)
         self.chunk_tokens = int(chunk_tokens)
         self.window_tokens = int(window_tokens)
+        self.heads_per_cta = int(heads_per_cta)
         if self.partial_fmt not in ("fp32", "fp16", "bf16"):
             raise ValueError(f"unsupported partial_fmt={self.partial_fmt!r}")
         if not 1 <= self.max_splits <= 32:
             raise ValueError(f"max_splits must be in 1..32, got {self.max_splits}")
         if self.dim != 512:
             raise ValueError(f"Ernie55SplitMerge expects dim=512, got {self.dim}")
-        if self.heads % 2 != 0:
-            raise ValueError(f"Ernie55SplitMerge expects even heads, got {self.heads}")
+        if self.heads % self.heads_per_cta != 0:
+            raise ValueError(f"Ernie55SplitMerge expects heads % {self.heads_per_cta} == 0, got {self.heads}")
 
     @cute.jit
     def __call__(
@@ -627,8 +1011,8 @@ class Ernie55SplitMerge:
         stream: cuda.CUstream,
     ):
         self.kernel(acc_part, lse_part, meta_len_or_pos, sink, out, lse, device_sm_count).launch(
-            grid=(self.heads // 2, rows, 1),
-            block=(64, 1, 1),
+            grid=(self.heads // self.heads_per_cta, rows, 1),
+            block=(self.heads_per_cta * 32, 1, 1),
             stream=stream,
         )
 
@@ -646,7 +1030,7 @@ class Ernie55SplitMerge:
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
         warp_id = tid >> Int32(5)
-        head = Int32(cute.arch.block_idx()[0]) * Int32(2) + warp_id
+        head = Int32(cute.arch.block_idx()[0]) * Int32(self.heads_per_cta) + warp_id
         row = Int32(cute.arch.block_idx()[1])
         row64 = Int64(row)
 
@@ -668,129 +1052,20 @@ class Ernie55SplitMerge:
         if row_splits <= Int32(1):
             _exit_thread()
 
-        gmax_s = Float32(-1.0e30)
-        gsum_s = Float32(0.0)
-        if lane < row_splits:
-            lse_off = (
-                (row64 * Int64(self.heads) + Int64(head)) * Int64(self.max_splits) + Int64(lane)
-            ) * Int64(8)
-            u_m, u_s = ld_global_nc_v2_u32(Int64(lse_part.toint()) + lse_off)
-            gmax_s = u32_as_f32(u_m)
-            gsum_s = u32_as_f32(u_s)
-
-        active = Int32(1) if (lane < row_splits and gsum_s > Float32(0.0) and gmax_s > Float32(-1.0e29)) else Int32(0)
-        m_lane = gmax_s if active != Int32(0) else Float32(-1.0e30)
-        m_splits = m_lane
-        for shift in cutlass.range_constexpr(5):
-            m_splits = fmax_f32(m_splits, Float32(cute.arch.shuffle_sync_bfly(m_splits, offset=1 << shift)))
-
-        sink_val = Float32(sink[head])
-        sink_log2 = sink_val * Float32(_LOG2E)
-        m_fin = fmax_f32(m_splits, sink_log2)
-        rel_w = exp2_approx(m_lane - m_fin) if active != Int32(0) else Float32(0.0)
-        term = gsum_s * rel_w if active != Int32(0) else Float32(0.0)
-        split_w = rel_w if cutlass.const_expr(self.partial_fmt == "fp32") else term
-
-        denom_splits = term
-        for shift in cutlass.range_constexpr(5):
-            denom_splits = denom_splits + Float32(cute.arch.shuffle_sync_bfly(denom_splits, offset=1 << shift))
-
-        inv_d = Float32(0.0)
-        if m_splits > Float32(-1.0e29):
-            sink_w = exp2_approx(sink_log2 - m_fin)
-            denom = denom_splits + sink_w
-            if denom > Float32(0.0):
-                inv_d = div_full_f32(Float32(1.0), denom)
-            if lane == Int32(0):
-                lse[row64 * Int64(self.heads) + Int64(head)] = (m_fin + log2_approx(denom)) * Float32(_LN2)
-        elif lane == Int32(0):
-            lse[row64 * Int64(self.heads) + Int64(head)] = sink_val
-
         acc = cute.make_rmem_tensor((16,), Float32)
-        for i in cutlass.range_constexpr(16):
-            acc[i] = Float32(0.0)
-
-        elem_bytes: cutlass.Constexpr = 4 if self.partial_fmt == "fp32" else 2
-        row_head_base = (
-            Int64(acc_part.toint())
-            + (row64 * Int64(self.heads) + Int64(head)) * Int64(self.max_splits * self.dim * elem_bytes)
+        _reduce_head_splits(
+            acc_part,
+            lse_part,
+            sink,
+            out,
+            lse,
+            row64,
+            head,
+            row_splits,
+            lane,
+            acc,
+            heads=self.heads,
+            max_splits=self.max_splits,
+            dim=self.dim,
+            partial_fmt=self.partial_fmt,
         )
-        split_stride = Int64(self.dim * elem_bytes)
-        out_head_base = (
-            Int64(out.toint())
-            + (row64 * Int64(self.heads) + Int64(head)) * Int64(self.dim * 2)
-        )
-
-        if cutlass.const_expr(self.partial_fmt == "fp32"):
-            d_base = row_head_base + Int64(lane * 16)
-            for s in cutlass.range(row_splits, unroll=1):
-                w = shfl_idx_f32(split_w, s)
-                if w > Float32(0.0):
-                    addr = d_base + Int64(s) * split_stride
-                    for q in cutlass.range_constexpr(4):
-                        u0, u1, u2, u3 = ld_global_nc_v4_u32(addr + Int64(q * 512))
-                        acc[q * 4 + 0] = acc[q * 4 + 0] + w * u32_as_f32(u0)
-                        acc[q * 4 + 1] = acc[q * 4 + 1] + w * u32_as_f32(u1)
-                        acc[q * 4 + 2] = acc[q * 4 + 2] + w * u32_as_f32(u2)
-                        acc[q * 4 + 3] = acc[q * 4 + 3] + w * u32_as_f32(u3)
-            out_base = out_head_base + Int64(lane * 8)
-            for q in cutlass.range_constexpr(4):
-                st_global_v2_u32(
-                    out_base + Int64(q * 256),
-                    pack_f32x2_to_bfloat2(acc[q * 4 + 0] * inv_d, acc[q * 4 + 1] * inv_d),
-                    pack_f32x2_to_bfloat2(acc[q * 4 + 2] * inv_d, acc[q * 4 + 3] * inv_d),
-                )
-        else:
-            d_base = row_head_base + Int64(lane * 16)
-            s = Int32(0)
-            while (s + Int32(1)) < row_splits:
-                w0 = shfl_idx_f32(split_w, s)
-                w1 = shfl_idx_f32(split_w, s + Int32(1))
-                addr0 = d_base + Int64(s) * split_stride
-                addr1 = addr0 + split_stride
-                u0_0, u0_1, u0_2, u0_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                v0_0, v0_1, v0_2, v0_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                u1_0, u1_1, u1_2, u1_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                v1_0, v1_1, v1_2, v1_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                if w0 > Float32(0.0):
-                    u0_0, u0_1, u0_2, u0_3 = ld_global_nc_v4_u32(addr0)
-                    v0_0, v0_1, v0_2, v0_3 = ld_global_nc_v4_u32(addr0 + Int64(512))
-                if w1 > Float32(0.0):
-                    u1_0, u1_1, u1_2, u1_3 = ld_global_nc_v4_u32(addr1)
-                    v1_0, v1_1, v1_2, v1_3 = ld_global_nc_v4_u32(addr1 + Int64(512))
-                if w0 > Float32(0.0):
-                    _accum_split_512_packed_loaded(
-                        acc, w0, u0_0, u0_1, u0_2, u0_3, v0_0, v0_1, v0_2, v0_3,
-                        partial_fmt=self.partial_fmt,
-                    )
-                if w1 > Float32(0.0):
-                    _accum_split_512_packed_loaded(
-                        acc, w1, u1_0, u1_1, u1_2, u1_3, v1_0, v1_1, v1_2, v1_3,
-                        partial_fmt=self.partial_fmt,
-                    )
-                s = s + Int32(2)
-            if s < row_splits:
-                w = shfl_idx_f32(split_w, s)
-                if w > Float32(0.0):
-                    addr = d_base + Int64(s) * split_stride
-                    u0, u1, u2, u3 = ld_global_nc_v4_u32(addr)
-                    v0, v1, v2, v3 = ld_global_nc_v4_u32(addr + Int64(512))
-                    _accum_split_512_packed_loaded(
-                        acc, w, u0, u1, u2, u3, v0, v1, v2, v3,
-                        partial_fmt=self.partial_fmt,
-                    )
-            out_base = out_head_base + Int64(lane * 16)
-            st_global_v4_u32(
-                out_base,
-                pack_f32x2_to_bfloat2(acc[0] * inv_d, acc[1] * inv_d),
-                pack_f32x2_to_bfloat2(acc[2] * inv_d, acc[3] * inv_d),
-                pack_f32x2_to_bfloat2(acc[4] * inv_d, acc[5] * inv_d),
-                pack_f32x2_to_bfloat2(acc[6] * inv_d, acc[7] * inv_d),
-            )
-            st_global_v4_u32(
-                out_base + Int64(512),
-                pack_f32x2_to_bfloat2(acc[8] * inv_d, acc[9] * inv_d),
-                pack_f32x2_to_bfloat2(acc[10] * inv_d, acc[11] * inv_d),
-                pack_f32x2_to_bfloat2(acc[12] * inv_d, acc[13] * inv_d),
-                pack_f32x2_to_bfloat2(acc[14] * inv_d, acc[15] * inv_d),
-            )

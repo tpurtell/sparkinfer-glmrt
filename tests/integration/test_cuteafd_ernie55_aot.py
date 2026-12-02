@@ -1825,6 +1825,10 @@ def test_ernie55_split_policy_and_zero_scratch_single_split_fallback() -> None:
     assert not p_hca_s1.scratch and not p_hca_s1.geometry.get("runtime_sm_count")
     p_hca_s4 = compile_ernie55_hca_aot(heads=64)
     assert "scratch" in p_hca_s4.scratch and p_hca_s4.geometry.get("runtime_sm_count") is True
+    assert p_hca_s4.geometry.get("max_splits") == 4
+    p_hca32_s1 = compile_ernie55_hca_aot(heads=32, _max_splits=1)
+    p_hca32_s4 = compile_ernie55_hca_aot(heads=32)
+    assert p_hca32_s4.geometry.get("max_splits") == 4
 
     comp_cache, swa_cache = _make_valid_hca_caches(4, 128, dev)
     q_hca = torch.randn((1, 64, 512), dtype=torch.bfloat16, device=dev) * 0.25
@@ -1840,8 +1844,19 @@ def test_ernie55_split_policy_and_zero_scratch_single_split_fallback() -> None:
     hca_sc4 = _alloc_prog_scratch(p_hca_s4, 1, dev)
     _launch_hca(p_hca_s1, q_hca, pos_hca, seq_hca, pt, comp_cache, sw, swa_cache, sink_hca, ho1, hl1, 1, 4, None)
     _launch_hca(p_hca_s4, q_hca, pos_hca, seq_hca, pt, comp_cache, sw, swa_cache, sink_hca, ho4, hl4, 1, 4, hca_sc4)
+    q_h32 = q_hca[:, :32].contiguous()
+    s_h32 = sink_hca[:32].contiguous()
+    ho32_1 = torch.empty((1, 32, 512), dtype=torch.bfloat16, device=dev)
+    hl32_1 = torch.empty((1, 32), dtype=torch.float32, device=dev)
+    ho32_4 = torch.empty_like(ho32_1)
+    hl32_4 = torch.empty_like(hl32_1)
+    hca_sc32_4 = _alloc_prog_scratch(p_hca32_s4, 1, dev)
+    _launch_hca(p_hca32_s1, q_h32, pos_hca, seq_hca, pt, comp_cache, sw, swa_cache, s_h32, ho32_1, hl32_1, 1, 4, None)
+    _launch_hca(p_hca32_s4, q_h32, pos_hca, seq_hca, pt, comp_cache, sw, swa_cache, s_h32, ho32_4, hl32_4, 1, 4, hca_sc32_4)
     torch.cuda.synchronize(dev)
     assert torch.isfinite(ho1).all() and torch.isfinite(ho4).all()
     assert torch.isfinite(hl1).all() and torch.isfinite(hl4).all()
     assert _cosine(ho1, ho4) > 0.99999
     torch.testing.assert_close(hl1, hl4, atol=1e-4, rtol=1e-4)
+    assert _cosine(ho32_1, ho32_4) > 0.99999
+    torch.testing.assert_close(hl32_1, hl32_4, atol=1e-4, rtol=1e-4)
