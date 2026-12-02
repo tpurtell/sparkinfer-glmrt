@@ -6,6 +6,10 @@ projection width to keep the independent reference test inexpensive.
 """
 import importlib
 import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -140,6 +144,24 @@ def test_native_record_geometry():
     assert payload.numel()+scale.numel()*4+64*2==656
     assert torch.isfinite(decoded).all()
     assert torch.nn.functional.cosine_similarity(decoded.flatten(),x.flatten(),dim=0)>0.999
+
+
+@pytest.mark.parametrize("kind", ("i8", "i8_i8"))
+def test_native_i8_attention_widens_unsigned_codes(tmp_path, kind):
+    """Check compiled SM120/121 readers on a CPU host with an offline export."""
+    directory = os.environ.get("ERNIE55_MLA_EXPORT_DIR")
+    inspector = os.environ.get("CUTEAFD_INSPECT_OBJECT")
+    if not directory or not inspector:
+        pytest.skip("requires ERNIE55_MLA_EXPORT_DIR and CUTEAFD_INSPECT_OBJECT")
+    obj = Path(directory) / f"ernie55_mla_attention_{kind}.o"
+    images = runpy.run_path(inspector)["cuda_images"]
+    [(_, image)] = images(obj.read_bytes())
+    cubin = tmp_path / f"{kind}.cubin"
+    cubin.write_bytes(image)
+    sass = subprocess.check_output(["nvdisasm", "-c", cubin], text=True)
+    assert re.search(r"\bLDG\.[^ ;]*\.U8\b", sass)
+    assert not re.search(r"\bLDG\.[^ ;]*\.S8\b", sass), f"signed K1 byte load in {obj}"
+
 
 
 def test_phase_tables_against_reference(ref):

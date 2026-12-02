@@ -14,7 +14,7 @@ import cutlass.utils as utils
 import torch
 from cutlass import BFloat16, Float8E4M3FN, Float16, Float32, Int32, Int64, Uint8
 
-from b12x._lib.intrinsics import div_rn_f32, fabs_f32, fmax_f32, shared_ptr_to_u32
+from b12x._lib.intrinsics import div_rn_f32, fabs_f32, fmax_f32, ld_global_nc_u8, shared_ptr_to_u32
 from b12x.attention._shared.kv_int_quant import (
     canonical_mla_kv_cache, finish_mla_int_i4_zps, mla_kv_cache_tag,
     parse_mla_kv_cache, store_mla_int_latent_group64, store_mla_rope_and_pad,
@@ -391,19 +391,22 @@ class _Attention:
                     if cutlass.const_expr(self.layout.content_fmt == "i4"):
                         zp = (Int32(zps[group // 2]) >> (4 * (group % 2))) & 15
                     else:
-                        zp = Int32(zps[group])
+                        # K1 stores unsigned affine codes and zero points. CuTe's
+                        # generic uint8 pointer cast widens through signed i8.
+                        zp = Int32(ld_global_nc_u8(addr + self.layout.latent_zps_offset + group))
                     for half in cutlass.range_constexpr(2):
                         d = group * 64 + half * 32 + lane
                         if cutlass.const_expr(self.layout.content_fmt == "i4"):
                             code = (Int32(codes[d // 2]) >> (4 * (lane % 2))) & 15
                         else:
-                            code = Int32(codes[d])
+                            code = Int32(ld_global_nc_u8(addr + self.layout.latent_payload_offset + Int64(d)))
                         v[2 * group + half] = Float32(BFloat16(Float32(code - zp) * scale))
                 if cutlass.const_expr(self.layout.rope_fmt == "i8"):
-                    rope = cute.make_ptr(Uint8, addr + self.layout.rope_payload_offset, cute.AddressSpace.gmem)
+                    rope = addr + self.layout.rope_payload_offset
                     meta = cute.make_ptr(Float32, addr + self.layout.rope_meta_offset, cute.AddressSpace.gmem)
                     for j in cutlass.range_constexpr(2):
-                        v[16+j] = Float32(BFloat16(cute.math.fma(Float32(rope[lane+32*j]), meta[0], meta[1])))
+                        code = ld_global_nc_u8(rope + Int64(lane + 32*j))
+                        v[16+j] = Float32(BFloat16(cute.math.fma(Float32(code), meta[0], meta[1])))
                 else:
                     rope = cute.make_ptr(BFloat16, addr + self.layout.rope_payload_offset, cute.AddressSpace.gmem)
                     for j in cutlass.range_constexpr(2):
