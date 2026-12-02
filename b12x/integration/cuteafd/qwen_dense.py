@@ -167,9 +167,9 @@ class _FullAttention:
             kv8="e4m3" if kv_format == "fp8" else None,
             kv_group=64 if kv_format in GQA_INT_FORMATS else 0,
             kv_int=kv_format if kv_format in GQA_INT_FORMATS else None,
-            per_row_splits=per_row, split_chunk=self.split_chunk)
+            per_row_splits=per_row, split_chunk=self.split_chunk, split_cap=max_splits if per_row else 0)
         self.merge = (MimoRowSplitMerge(heads=g.heads, v_head=g.head_dim, split_chunk=self.split_chunk,
-                                        merge_single=self.attn.use_d256_verify_i8)
+                                        split_cap=max_splits, merge_single=self.attn.use_d256_verify_i8)
                       if per_row else MimoSplitMerge(heads=g.heads, v_head=g.head_dim, empty_rows_zero=True))
 
     def key(self) -> tuple:
@@ -185,11 +185,17 @@ class _FullAttention:
         size = Int64(rows) * Int64(self.max_splits * self.g.heads * self.g.head_dim * 4)
         lse = cute.make_ptr(cutlass.Float32, base + (size + Int64(1023)) // Int64(1024) * Int64(1024),
                             cute.AddressSpace.gmem, assumed_align=16)
-        self.attn(query, kv_cache, kv_cache, positions, page_table, page_table, page_table, query,
-                  out, partial, lse, rows, table_stride, splits, stream)
         if cutlass.const_expr(self.split_chunk > 0):
-            self.merge(partial, lse, positions, out, rows, splits, stream)
+            # ``splits`` is the grid depth; outside 1..max_splits it means the cap.
+            depth = splits
+            if (depth < Int32(1)) | (depth > Int32(self.max_splits)):
+                depth = Int32(self.max_splits)
+            self.attn(query, kv_cache, kv_cache, positions, page_table, page_table, page_table, query,
+                      out, partial, lse, rows, table_stride, depth, stream)
+            self.merge(partial, lse, positions, out, rows, depth, stream)
         else:
+            self.attn(query, kv_cache, kv_cache, positions, page_table, page_table, page_table, query,
+                      out, partial, lse, rows, table_stride, splits, stream)
             self.merge(partial, lse, query, out, rows, splits, stream)
 
 
@@ -205,10 +211,11 @@ def compile_qwen_dense_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_row
     Int64. A negative position is an inactive query with zero output and no KV
     reads. Caller chooses 1 <= splits <= max_splits before capture.
 
-    With ``split_chunk > 0`` (decode program, ``max_rows <= 64``) ``splits`` is
-    a cap, constant for the device, and each row uses ``clamp(ceil((position +
-    1) / split_chunk), 1, splits)`` splits from its own position alone. A
-    one-split row is the single ordered scan, written directly.
+    With ``split_chunk > 0`` (decode program, ``max_rows <= 64``) each row uses
+    ``clamp(ceil((position + 1) / split_chunk), 1, max_splits)`` splits from its
+    own position alone, and ``splits`` is only the launch's grid depth: at
+    least the largest row split count in the launch (0 or ``max_splits`` when
+    unknown). A row needing more splits than the depth is written as NaN.
     """
     max_rows = _rows(max_rows)
     if not 1 <= int(max_splits) <= MAX_SPLITS:

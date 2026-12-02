@@ -9,6 +9,7 @@
   process (one CUDA context), shares one set of inputs between them and times
   them case by case in rotating order.
 * ``export`` (CPU only) exports an arm's programs for resource and SASS checks.
+* ``sanitize`` launches every r2 program once, small, under compute-sanitizer.
 
 Arms: ``base`` and ``neon`` use the unchanged program ABIs; ``r1`` and ``r2``
 ask for per-row splits. Run inside the coordinator dev image under a GPU lease.
@@ -34,17 +35,19 @@ CONCURRENCY = (1, 4, 8, 16)
 VERIFY_ROWS = (1, 2, 4, 8)
 SWA_HISTORY = 8192
 SPLIT_ARMS = ("r1", "r2")
-# Split policy of the r1/r2 arms: per-row split count is
-# clamp(ceil(keys / SPLIT_CHUNK), 1, MAX_SPLITS), keys from the row's position only.
-R1_MAX_SPLITS = 32
-R1_SPLIT_CHUNK = 2048
+# Split policy (max_splits, split_chunk) of the split arms: a row's split count is
+# clamp(ceil(keys / split_chunk), 1, max_splits), keys from the row's position only.
+R1_POLICY = (32, 2048)
+R2_POLICY = {"muse": (32, 1024), "qwen38_dense": (32, 512)}
 QWEN_DECODE_ROWS = 64
 
 
-def r1_policy(family: str) -> tuple[int, int]:
-    """(max_splits, split_chunk) of the candidate; ``B12X_DUEL4_R1`` overrides per family for sweeps."""
-    override = json.loads(os.environ.get("B12X_DUEL4_R1", "{}"))
-    return tuple(override.get(family, (R1_MAX_SPLITS, R1_SPLIT_CHUNK)))
+def split_policy(family: str, arm: str) -> tuple[int, int]:
+    """(max_splits, split_chunk); ``B12X_DUEL4_R2`` overrides the r2 arm per family for sweeps."""
+    if arm != "r2":
+        return R1_POLICY
+    override = json.loads(os.environ.get("B12X_DUEL4_R2", "{}"))
+    return tuple(override.get(family, R2_POLICY.get(family, R1_POLICY)))
 
 
 def ring_rows_for(window: int) -> int:
@@ -72,7 +75,7 @@ def geometry(family: str):
 def build_program(family: str, kind: str, window: int, *, arm: str, max_splits: int | None = None,
                   split_chunk: int | None = None, fmt: str = "i8"):
     """The family's native decode program; only the r1/r2 arms ask for per-row splits."""
-    policy = r1_policy(family)
+    policy = split_policy(family, arm)
     max_splits = policy[0] if max_splits is None else max_splits
     split_chunk = policy[1] if split_chunk is None else split_chunk
     split = arm in SPLIT_ARMS and max_splits > 1
@@ -114,7 +117,7 @@ class Case:
 
         self.family, self.kind, self.ctx, self.conc, self.window, self.arm = family, kind, ctx, conc, window, arm
         self.fmt = fmt
-        policy = r1_policy(family)
+        policy = split_policy(family, arm)
         max_splits = policy[0] if max_splits is None else max_splits
         split_chunk = policy[1] if split_chunk is None else split_chunk
         self.max_q, self.max_splits, self.split_chunk = max_q, max_splits, split_chunk
@@ -243,11 +246,24 @@ class Case:
                           first=(seq * q).to(torch.int32),
                           step=self.packed[SWA_HISTORY + step].contiguous())
         layout["tiles"] = torch.arange(rows, device=dev, dtype=torch.int32)
+        layout["position_list"] = positions.tolist()
         self._layouts[key] = layout
         return layout
 
+    def grid_depth(self, lay, start: int, stop: int) -> int:
+        """Split grid depth the host passes for rows ``[start, stop)``.
+
+        r2 programs take the largest row split count of the launch (the host knows every
+        row's position); r1 programs take their cap; unsplit programs one.
+        """
+        if self.cap <= 1 or self.kind != "full":
+            return 1
+        if self.arm != "r2":
+            return self.max_splits
+        return max(self.row_splits(p + 1) for p in lay["position_list"][start:stop])
+
     def launch(self, conc: int, q: int, ctx=None, *, start: int = 0, stop: int | None = None,
-               out: torch.Tensor | None = None, alone: bool = False):
+               out: torch.Tensor | None = None, alone: bool = False, depth: int | None = None):
         """Launch rows ``[start, stop)`` of the (conc, q) layout into ``out`` (default ``self.out``).
 
         A full-attention slice may start anywhere (the keys are in the paged cache). An SWA
@@ -272,9 +288,9 @@ class Case:
         first = first if alone else first[s]
         if f == "muse":
             if self.kind == "full":
-                # Per-row tables [rows, pages]; the decode split hint is ignored by the program.
+                # Per-row tables [rows, pages].
                 p.launch(self.q[s], self.cache, lay["positions"][s], lay["row_table"][s], out[s], self.scratch,
-                         scalars=[n, self.pages, 1])
+                         scalars=[n, self.pages, self.grid_depth(lay, start, stop) if depth is None else depth])
             else:
                 p.launch(self.q[s], lay["step"][s], self.ring, lay["positions"][s], lay["slots"][s], first,
                          out[s], self.scratch, scalars=[n])
@@ -291,7 +307,7 @@ class Case:
                 b = min(stop, a + QWEN_DECODE_ROWS)
                 c = slice(a, b)
                 p.launch(self.q[c], self.cache, lay["positions"][c], lay["row_table"][c], out[c], self.scratch,
-                         scalars=[b - a, self.pages, self.max_splits if self._r1() else 1])
+                         scalars=[b - a, self.pages, self.grid_depth(lay, a, b) if depth is None else depth])
 
     def commit_ring(self, conc: int, q: int):
         """Write the burst's records into each sequence's ring (the engine's commit, by value)."""
@@ -572,7 +588,8 @@ def drive(roots: dict, output: Path, *, families=FAMILIES, contexts=CONTEXTS, wi
     programs = {arm: load_programs(arm, roots[arm], f"{cache_root}/{arm}", groups) for arm in arms}
     results = []
     meta = dict(device=torch.cuda.get_device_name(0), roots=roots, pairs=pairs, target_ms=target_ms,
-                policy={family: r1_policy(family) for family in ("muse", "qwen38_dense")},
+                policy={arm: {family: split_policy(family, arm) for family in ("muse", "qwen38_dense")}
+                        for arm in arms if arm in SPLIT_ARMS},
                 gpu=nvml_snapshot(), nvml=[])
     for group in groups:
         conc_max = max(concurrency)
@@ -628,6 +645,26 @@ def export(arm: str, output: Path, families=FAMILIES, windows=WINDOWS):
     (output / f"{arm}-programs.json").write_text(json.dumps(report, indent=1) + "\n")
 
 
+def sanitize():
+    """Small launches of every r2 program, for a compute-sanitizer run of this process.
+
+    Two sequences with different split counts, bursts of 1, 2 and 8 rows; outputs must be finite.
+    """
+    torch.backends.cuda.matmul.allow_tf32 = False
+    for group in plan(FAMILIES, (3000,), WINDOWS):
+        case = Case(group["family"], group["kind"], ctx=group["ctx"], conc=2, window=group["window"], arm="r2")
+        ends = (3000, 1500) if group["kind"] == "full" else None
+        for q in (1, 2, 8):
+            case.out.fill_(float("nan"))
+            case.launch(2, q, ends)
+            torch.cuda.synchronize()
+            if not bool(torch.isfinite(case.out[:2 * q]).all()):
+                raise SystemExit(f"non-finite output: {group} q={q}")
+        print("DUEL4_SANITIZE " + json.dumps(dict(**group, geometry_max_splits=case.program.geometry.get("max_splits"))),
+              flush=True)
+        del case
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="role", required=True)
@@ -639,12 +676,15 @@ def main():
     e.add_argument("--arm", choices=("base", "neon", "r1", "r2"), required=True)
     e.add_argument("--path", action="append", default=[])
     e.add_argument("--output", type=Path, required=True)
-    e.add_argument("--policy", help="JSON per-family (max_splits, split_chunk) override, as B12X_DUEL4_R1")
+    e.add_argument("--policy", help="JSON per-family (max_splits, split_chunk) override, as B12X_DUEL4_R2")
+    sub.add_parser("sanitize")
     args = parser.parse_args()
-    if args.role == "export":
+    if args.role == "sanitize":
+        sanitize()
+    elif args.role == "export":
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
         if args.policy:
-            os.environ["B12X_DUEL4_R1"] = args.policy
+            os.environ["B12X_DUEL4_R2"] = args.policy
         # Isolated interpreter (-I): the source tree is selected explicitly, never by the cwd.
         sys.path[:0] = args.path
         export(args.arm, args.output)

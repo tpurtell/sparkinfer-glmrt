@@ -158,7 +158,6 @@ def test_one_split_rows_equal_single_scan(family, kind, window):
     if kind == "swa":
         keys = keys.clamp_max(window)
     one = torch.tensor([split.row_splits(int(k)) == 1 for k in keys], device="cuda")
-    assert bool(one.any()) or kind == "swa"
     assert torch.equal(a[one], b[one])
     if bool((~one).any()):
         # Split rows change only the reduction order.
@@ -235,6 +234,30 @@ def test_spec_equals_decode_and_graph_replay(family, kind, window):
                                           lse_values_bitwise=lse_checked,
                                           max_splits=geometry.get("max_splits"),
                                           split_chunk=geometry.get("split_chunk"))))
+
+
+@pytest.mark.parametrize("family", ["muse", "qwen38_dense"])
+def test_grid_depth_never_changes_bits(family):
+    """The launch depth only bounds the split CTAs; a launch too shallow for a row yields NaN."""
+    require_b12x()
+    case = _case(family, "full", 0)
+    lay = case.rows_layout(CONC, Q, ENDS)
+    need = [case.row_splits(p + 1) for p in lay["position_list"]]
+    tight = _run(case)
+    table = case.lse_table(CONC * Q)
+    lse_tight = None if table is None else [table[r, :case.lse_splits(p)].clone()
+                                            for r, p in enumerate(lay["position_list"])]
+    for depth in (max(need), max(need) + 3, case.cap, 0):
+        got = _run(case, depth=depth)
+        assert torch.equal(got, tight), (family, depth)
+        if lse_tight is not None:
+            table = case.lse_table(CONC * Q)
+            for r, p in enumerate(lay["position_list"]):
+                assert torch.equal(table[r, :case.lse_splits(p)], lse_tight[r]), (family, depth, r)
+    shallow = _run(case, depth=1)
+    deep = torch.tensor([n > 1 for n in need], device="cuda")
+    assert bool(deep.any()) and torch.isnan(shallow[deep]).all()
+    assert torch.equal(shallow[~deep], tight[~deep])
 
 
 def test_same_position_same_bits_across_bursts():

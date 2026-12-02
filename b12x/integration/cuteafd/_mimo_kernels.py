@@ -420,10 +420,12 @@ class MimoGqaAttention:
     ``[rows, splits, N, 128]`` and natural-log LSE ``[rows, splits, N]``
     (empty splits: LSE -inf, zero partial) for :class:`MimoSplitMerge`.
 
-    ``per_row_splits`` (one row per CTA, no sink, not ``direct``): the launch's
-    ``splits`` is a static cap and each row uses :func:`row_split_count` splits
-    of its own, tile ``t`` going to split ``t % row_splits``. CTAs past a row's
-    count exit at once. A one-split row writes its BF16 output directly, the
+    ``per_row_splits`` (one row per CTA, no sink, not ``direct``): each row uses
+    :func:`row_split_count` splits of its own under the compile-time
+    ``split_cap``, tile ``t`` going to split ``t % row_splits``. The launch's
+    ``splits`` is only the grid depth: the caller passes at least the largest
+    count among the launch's rows (``split_cap`` when unknown), and CTAs past a
+    row's count exit at once. Partials and LSE are laid out ``split_cap`` wide. A one-split row writes its BF16 output directly, the
     same ordered scan as the ``direct`` program; longer rows leave partials and
     LSE for :class:`MimoRowSplitMerge`. LSE is written for every row.
 
@@ -439,12 +441,15 @@ class MimoGqaAttention:
                  direct: bool, softmax_scale: float, page_rows: int = 64, ring_rows: int = 256,
                  head: int = 192, v_head: int = 128, kv_warps: int = 4, kv8: str | None = None,
                  kv_group: int = 64, contiguous: bool = False, kv_int: str | None = None,
-                 per_row_splits: bool = False, split_chunk: int = 0):
+                 per_row_splits: bool = False, split_chunk: int = 0, split_cap: int = 0):
         self.heads, self.kv_heads = int(heads), int(kv_heads)
         self.contiguous = bool(contiguous)
         self.per_row_splits, self.split_chunk = bool(per_row_splits), int(split_chunk)
-        if self.per_row_splits and (int(tokens) != 1 or direct or sink or self.split_chunk <= 0):
-            raise ValueError("per_row_splits requires single-row sinkless split partials and a positive split_chunk")
+        self.split_cap = int(split_cap)
+        if self.per_row_splits and (int(tokens) != 1 or direct or sink or self.split_chunk <= 0
+                                    or not 1 <= self.split_cap <= MAX_SPLITS):
+            raise ValueError("per_row_splits requires single-row sinkless split partials, a positive "
+                             f"split_chunk and a split_cap in 1..{MAX_SPLITS}")
         if kv8 is not None and kv8 not in KV8_FORMATS:
             raise ValueError(f"kv8 is one of {KV8_FORMATS}")
         self.kv8, self.kv_fp8, self.kv_group = kv8, kv8 is not None, int(kv_group)
@@ -594,7 +599,7 @@ class MimoGqaAttention:
                 self.softmax_scale, self.page_rows, self.ring_rows, self.head, self.v_head, self.tile_n,
                 self.kv8, self.kv_group, self.contiguous) + (
                     (self.int_layout, self.pipe_v_in_qk_warps, "mimo_int_v12") if self.int_layout is not None else ()) + (
-                    ("row_splits_v1", self.split_chunk) if self.per_row_splits else ())
+                    ("row_splits_v2", self.split_chunk, self.split_cap) if self.per_row_splits else ())
 
     def _tiled_mma_qk(self):
         return cute.make_tiled_mma(warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16)), (self.qk_warps, 1, 1),
@@ -823,8 +828,13 @@ class MimoGqaAttention:
         partial_lse: cute.Pointer,
         rows: Int32,
         table_stride: Int32,
-        splits: Int32,
+        depth: Int32,
     ):
+        # Without per-row splits the grid depth is the split count of every row; with them the
+        # count comes from the row and the layout is split_cap wide.
+        splits = depth
+        if const_expr(self.per_row_splits):
+            splits = Int32(self.split_cap)
         row_i, kv_head_idx, split_idx = cute.arch.block_idx()
         thread = Int32(cute.arch.thread_idx()[0])
         row0 = Int64(row_i)
@@ -1999,14 +2009,15 @@ class MimoGqaAttention:
                v_layout: cute.ComposedLayout, p_layout: cute.ComposedLayout, tiled_mma_qk: cute.TiledMma,
                tiled_mma_pv: cute.TiledMma):
         if const_expr(self.per_row_splits):
-            # One row per CTA: the grid's z extent is the static cap; CTAs past the
-            # row's own split count leave before touching shared memory.
+            # One row per CTA: CTAs past the row's own split count leave before touching
+            # shared memory.
             row_idx, _, split_z = cute.arch.block_idx()
             row_pos = cute.make_tensor(positions, cute.make_layout((Int64(rows),)))
-            row_splits = row_split_count(Int64(row_pos[Int64(row_idx)]), splits, self.split_chunk, self.window)
+            cap = Int32(self.split_cap)
+            row_splits = row_split_count(Int64(row_pos[Int64(row_idx)]), cap, self.split_chunk, self.window)
             if Int32(split_z) < row_splits:
                 self._cta(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
-                          partial_lse, rows, table_stride, splits, row_splits, q_layout, k_layout, v_layout,
+                          partial_lse, rows, table_stride, cap, row_splits, q_layout, k_layout, v_layout,
                           p_layout, tiled_mma_qk, tiled_mma_pv)
         else:
             self._cta(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
@@ -2677,31 +2688,34 @@ class MimoRowSplitMerge:
     its attention CTAs did. A one-split row was written by the attention CTA
     and exits here; a longer row is ``out = sum_s w_s o_s / sum_s w_s`` with
     ``w_s = exp(lse_s - M)``, ``M`` the max over its splits, summed in split
-    order. One CTA per (head, row), one thread per value dim.
+    order. One CTA per (head, row), one thread per value dim. ``depth`` is the
+    grid depth the attention kernel was launched with; a row needing more
+    splits than that is written as NaN.
     """
 
-    def __init__(self, *, heads: int, v_head: int, split_chunk: int, window: int = 0,
+    def __init__(self, *, heads: int, v_head: int, split_chunk: int, split_cap: int, window: int = 0,
                  merge_single: bool = False):
         self.heads, self.v_head = int(heads), int(v_head)
-        self.split_chunk, self.window = int(split_chunk), int(window)
+        self.split_chunk, self.split_cap, self.window = int(split_chunk), int(split_cap), int(window)
         # The attention kernel left partials for one-split rows too (no direct BF16 write).
         self.merge_single = bool(merge_single)
         if self.split_chunk <= 0:
             raise ValueError("split_chunk must be positive")
 
     def key(self) -> tuple:
-        return ("mimo_row_split_merge_v2", self.heads, self.v_head, self.split_chunk, self.window,
-                self.merge_single)
+        return ("mimo_row_split_merge_v3", self.heads, self.v_head, self.split_chunk, self.split_cap,
+                self.window, self.merge_single)
 
     @cute.jit
     def __call__(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
-                 out: cute.Pointer, rows: Int32, splits: Int32, stream: cuda.CUstream):
-        self.kernel(partial_out, partial_lse, positions, out, rows, splits).launch(
+                 out: cute.Pointer, rows: Int32, depth: Int32, stream: cuda.CUstream):
+        self.kernel(partial_out, partial_lse, positions, out, rows, depth).launch(
             grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
-               out: cute.Pointer, rows: Int32, splits: Int32):
+               out: cute.Pointer, rows: Int32, depth: Int32):
+        splits = Int32(self.split_cap)
         head_i, row_i, _ = cute.arch.block_idx()
         dim = Int64(cute.arch.thread_idx()[0])
         head, row = Int64(head_i), Int64(row_i)
@@ -2730,6 +2744,10 @@ class MimoRowSplitMerge:
             result = Float32(0.0)
             if total > Float32(0.0):
                 result = acc / total
+            if row_splits > depth:
+                # The launch was shallower than this row's split count: fail loudly, never
+                # return attention over a subset of the keys.
+                result = Float32(float("nan"))
             o = cute.make_tensor(out, cute.make_layout((Int64(1) << Int64(40),)))
             o[(row * Int64(self.heads) + head) * Int64(self.v_head) + dim] = BFloat16(result)
 

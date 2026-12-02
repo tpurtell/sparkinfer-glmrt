@@ -68,7 +68,6 @@ class MuseGqaAttention(MimoGqaAttention):
             self._launch_tiled(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out,
                                partial_out, partial_lse, rows, table_stride, splits, stream)
         elif rows > Int32(0):
-            # Under per_row_splits the grid depth is the static cap; every row uses its own count.
             if cutlass.const_expr(self.per_row_splits):
                 self.verify_kernel(
                     q, cache, kv_step, positions, page_table, ring_slots, seq_first, out, partial_out, partial_lse,
@@ -620,8 +619,13 @@ class MuseGqaAttention(MimoGqaAttention):
         partial_lse: cute.Pointer,
         rows: Int32,
         table_stride: Int32,
-        splits: Int32,
+        depth: Int32,
     ):
+        # The grid depth only bounds the launched split CTAs; counts and the partial layout
+        # use the compile-time cap.
+        splits = depth
+        if cutlass.const_expr(self.per_row_splits):
+            splits = Int32(self.split_cap)
         block, kv_head_idx, split_idx = cute.arch.block_idx()
         thread = Int32(cute.arch.thread_idx()[0])
         kv_head = Int32(kv_head_idx)
@@ -1055,14 +1059,21 @@ class FullAttention:
         self.attn = MuseGqaAttention(heads=heads, kv_heads=kv_heads, tokens=1, window=0,
             paged=True, sink=False, direct=not per_row, softmax_scale=1.0, head=64, v_head=64,
             scaled_records=kv_cache == "fp8", kv_int=kv_cache if kv_cache in GQA_INT_FORMATS else None,
-            per_row_splits=per_row, split_chunk=split_chunk if per_row else 0)
-        self.merge = MimoRowSplitMerge(heads=heads, v_head=64, split_chunk=split_chunk) if per_row else None
+            per_row_splits=per_row, split_chunk=split_chunk if per_row else 0,
+            split_cap=self.max_splits if per_row else 0)
+        self.merge = (MimoRowSplitMerge(heads=heads, v_head=64, split_chunk=split_chunk, split_cap=self.max_splits)
+                      if per_row else None)
 
     @cute.jit
     def run(self, q: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer, page_table: cute.Pointer,
-            out: cute.Pointer, scratch: cute.Pointer, rows: Int32, table_stride: Int32, stream: cuda.CUstream):
+            out: cute.Pointer, scratch: cute.Pointer, rows: Int32, table_stride: Int32, splits: Int32,
+            stream: cuda.CUstream):
         if cutlass.const_expr(self.merge is not None):
             # The split count is each row's own (row_split_count); the cap is a compile constant.
+            # ``splits`` is the grid depth: outside 1..max_splits it means the cap.
+            depth = splits
+            if (depth < Int32(1)) | (depth > Int32(self.max_splits)):
+                depth = Int32(self.max_splits)
             # Scratch: FP32 partials [rows, max_splits, heads, 64], then LSE [rows, max_splits, heads].
             base = Int64(scratch.toint())
             size = Int64(rows) * Int64(self.max_splits * self.heads * 64 * 4)
@@ -1070,8 +1081,8 @@ class FullAttention:
             lse = cute.make_ptr(Float32, base + (size + Int64(1023)) // Int64(1024) * Int64(1024),
                                 cute.AddressSpace.gmem, assumed_align=16)
             self.attn(q, kv_cache, kv_cache, positions, page_table, page_table, page_table, q, out,
-                      partial, lse, rows, table_stride, Int32(self.max_splits), stream)
-            self.merge(partial, lse, positions, out, rows, Int32(self.max_splits), stream)
+                      partial, lse, rows, table_stride, depth, stream)
+            self.merge(partial, lse, positions, out, rows, depth, stream)
         else:
             f32 = cute.make_ptr(Float32, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
             self.attn(q, kv_cache, kv_cache, positions, page_table, page_table, page_table, q, out,
@@ -1082,7 +1093,7 @@ class FullPrefill(FullAttention):
     @cute.jit
     def __call__(self, q: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer, page_table: cute.Pointer,
                  out: cute.Pointer, scratch: cute.Pointer, rows: Int32, table_stride: Int32, stream: cuda.CUstream):
-        self.run(q, kv_cache, positions, page_table, out, scratch, rows, table_stride, stream)
+        self.run(q, kv_cache, positions, page_table, out, scratch, rows, table_stride, Int32(1), stream)
 
 
 class FullDecode(FullAttention):
@@ -1090,8 +1101,9 @@ class FullDecode(FullAttention):
     def __call__(self, q: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer, page_table: cute.Pointer,
                  out: cute.Pointer, scratch: cute.Pointer, rows: Int32, table_stride: Int32, splits: Int32,
                  stream: cuda.CUstream):
-        # The split hint is ignored: a row's reduction order comes from its own position only.
-        self.run(q, kv_cache, positions, page_table, out, scratch, rows, table_stride, stream)
+        # A row's reduction order comes from its own position only. Under row splits ``splits``
+        # is the grid depth: at least the largest row split count in the launch (0: the cap).
+        self.run(q, kv_cache, positions, page_table, out, scratch, rows, table_stride, splits, stream)
 
 
 class SwaAttention:
@@ -1101,9 +1113,10 @@ class SwaAttention:
         self.attn = MuseGqaAttention(heads=heads, kv_heads=kv_heads, tokens=1, window=window,
             paged=False, sink=False, direct=not per_row, softmax_scale=1.0, ring_rows=ring_rows,
             head=64, v_head=64, scaled_records=kv_cache == "fp8", kv_int=kv_cache if kv_cache in GQA_INT_FORMATS else None,
-            per_row_splits=per_row, split_chunk=split_chunk if per_row else 0)
-        self.merge = (MimoRowSplitMerge(heads=heads, v_head=64, split_chunk=split_chunk, window=window)
-                      if per_row else None)
+            per_row_splits=per_row, split_chunk=split_chunk if per_row else 0,
+            split_cap=self.max_splits if per_row else 0)
+        self.merge = (MimoRowSplitMerge(heads=heads, v_head=64, split_chunk=split_chunk,
+                                        split_cap=self.max_splits, window=window) if per_row else None)
 
     @cute.jit
     def __call__(self, q: cute.Pointer, kv_step: cute.Pointer, ring: cute.Pointer, positions: cute.Pointer,
