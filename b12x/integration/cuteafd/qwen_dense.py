@@ -169,7 +169,7 @@ class _FullAttention:
             kv_int=kv_format if kv_format in GQA_INT_FORMATS else None,
             per_row_splits=per_row, split_chunk=self.split_chunk, split_cap=max_splits if per_row else 0)
         self.merge = (MimoRowSplitMerge(heads=g.heads, v_head=g.head_dim, split_chunk=self.split_chunk,
-                                        split_cap=max_splits, merge_single=self.attn.use_d256_verify_i8)
+                                        split_cap=max_splits)
                       if per_row else MimoSplitMerge(heads=g.heads, v_head=g.head_dim, empty_rows_zero=True))
 
     def key(self) -> tuple:
@@ -213,9 +213,10 @@ def compile_qwen_dense_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_row
 
     With ``split_chunk > 0`` (decode program, ``max_rows <= 64``) each row uses
     ``clamp(ceil((position + 1) / split_chunk), 1, max_splits)`` splits from its
-    own position alone, and ``splits`` is only the launch's grid depth: at
-    least the largest row split count in the launch (0 or ``max_splits`` when
-    unknown). A row needing more splits than the depth is written as NaN.
+    own position alone, and ``splits`` is only the launch's grid depth: at least
+    the largest row split count in the launch (0 or ``max_splits`` when
+    unknown). A row needing more splits than the depth is written as NaN. A
+    one-split row is the single ordered scan, written directly.
     """
     max_rows = _rows(max_rows)
     if not 1 <= int(max_splits) <= MAX_SPLITS:
