@@ -1,7 +1,10 @@
 """Muse-specific score rounding on MiMo's allocation-free online GQA structure.
 
 Both routes use one query token per CTA: a row's key tiles and reduction order
-cannot depend on how prefill units were split. Shared MiMo code stays untouched.
+cannot depend on how prefill units were split. The decode route can split a
+long row's key scan across CTAs (``max_splits``, ``split_chunk``): the split
+count comes from the row's own position, so it is the same for a decode step
+and for any row of a verify burst.
 """
 from __future__ import annotations
 
@@ -22,7 +25,7 @@ from b12x.attention._shared.contiguous.forward import warp_mma_gemm
 from b12x.attention._shared.contiguous.softmax import Softmax
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _bf16
-from ._mimo_kernels import MimoGqaAttention, MimoRingCommit
+from ._mimo_kernels import MAX_SPLITS, MimoGqaAttention, MimoRingCommit, MimoRowSplitMerge
 from .pointwise import _mul
 
 
@@ -165,19 +168,39 @@ class MuseGqaAttention(MimoGqaAttention):
         cute.arch.sync_threads()
 
 
+def _align(value):
+    return (int(value) + 1023) // 1024 * 1024
+
+
 class FullAttention:
-    def __init__(self, heads, kv_heads, kv_cache="bf16"):
+    def __init__(self, heads, kv_heads, kv_cache="bf16", max_splits=1, split_chunk=0):
         # Scaling is performed before the softmax, including its BF16 boundary.
+        self.heads, self.max_splits = heads, int(max_splits)
+        per_row = self.max_splits > 1
         self.attn = MuseGqaAttention(heads=heads, kv_heads=kv_heads, tokens=1, window=0,
-            paged=True, sink=False, direct=True, softmax_scale=1.0, head=64, v_head=64,
-            scaled_records=kv_cache == "fp8", kv_int=kv_cache if kv_cache in GQA_INT_FORMATS else None)
+            paged=True, sink=False, direct=not per_row, softmax_scale=1.0, head=64, v_head=64,
+            scaled_records=kv_cache == "fp8", kv_int=kv_cache if kv_cache in GQA_INT_FORMATS else None,
+            per_row_splits=per_row, split_chunk=split_chunk if per_row else 0)
+        self.merge = MimoRowSplitMerge(heads=heads, v_head=64, split_chunk=split_chunk) if per_row else None
 
     @cute.jit
     def run(self, q: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer, page_table: cute.Pointer,
             out: cute.Pointer, scratch: cute.Pointer, rows: Int32, table_stride: Int32, stream: cuda.CUstream):
-        f32 = cute.make_ptr(Float32, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
-        self.attn(q, kv_cache, kv_cache, positions, page_table, page_table, page_table, q, out,
-                  f32, f32, rows, table_stride, Int32(1), stream)
+        if cutlass.const_expr(self.merge is not None):
+            # The split count is each row's own (row_split_count); the cap is a compile constant.
+            # Scratch: FP32 partials [rows, max_splits, heads, 64], then LSE [rows, max_splits, heads].
+            base = Int64(scratch.toint())
+            size = Int64(rows) * Int64(self.max_splits * self.heads * 64 * 4)
+            partial = cute.make_ptr(Float32, base, cute.AddressSpace.gmem, assumed_align=16)
+            lse = cute.make_ptr(Float32, base + (size + Int64(1023)) // Int64(1024) * Int64(1024),
+                                cute.AddressSpace.gmem, assumed_align=16)
+            self.attn(q, kv_cache, kv_cache, positions, page_table, page_table, page_table, q, out,
+                      partial, lse, rows, table_stride, Int32(self.max_splits), stream)
+            self.merge(partial, lse, positions, out, rows, Int32(self.max_splits), stream)
+        else:
+            f32 = cute.make_ptr(Float32, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
+            self.attn(q, kv_cache, kv_cache, positions, page_table, page_table, page_table, q, out,
+                      f32, f32, rows, table_stride, Int32(1), stream)
 
 
 class FullPrefill(FullAttention):
@@ -192,23 +215,38 @@ class FullDecode(FullAttention):
     def __call__(self, q: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer, page_table: cute.Pointer,
                  out: cute.Pointer, scratch: cute.Pointer, rows: Int32, table_stride: Int32, splits: Int32,
                  stream: cuda.CUstream):
-        # A single ordered scan deliberately ignores the split hint for row invariance.
+        # The split hint is ignored: a row's reduction order comes from its own position only.
         self.run(q, kv_cache, positions, page_table, out, scratch, rows, table_stride, stream)
 
 
 class SwaAttention:
-    def __init__(self, heads, kv_heads, ring_rows, window, kv_cache="bf16"):
+    def __init__(self, heads, kv_heads, ring_rows, window, kv_cache="bf16", max_splits=1, split_chunk=0):
+        self.heads, self.max_splits = heads, int(max_splits)
+        per_row = self.max_splits > 1
         self.attn = MuseGqaAttention(heads=heads, kv_heads=kv_heads, tokens=1, window=window,
-            paged=False, sink=False, direct=True, softmax_scale=1.0, ring_rows=ring_rows,
-            head=64, v_head=64, scaled_records=kv_cache == "fp8", kv_int=kv_cache if kv_cache in GQA_INT_FORMATS else None)
+            paged=False, sink=False, direct=not per_row, softmax_scale=1.0, ring_rows=ring_rows,
+            head=64, v_head=64, scaled_records=kv_cache == "fp8", kv_int=kv_cache if kv_cache in GQA_INT_FORMATS else None,
+            per_row_splits=per_row, split_chunk=split_chunk if per_row else 0)
+        self.merge = (MimoRowSplitMerge(heads=heads, v_head=64, split_chunk=split_chunk, window=window)
+                      if per_row else None)
 
     @cute.jit
     def __call__(self, q: cute.Pointer, kv_step: cute.Pointer, ring: cute.Pointer, positions: cute.Pointer,
                  ring_slots: cute.Pointer, seq_first: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        f32 = cute.make_ptr(Float32, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
-        self.attn(q, ring, kv_step, positions, seq_first, ring_slots, seq_first, q, out,
-                  f32, f32, rows, Int32(0), Int32(1), stream)
+        if cutlass.const_expr(self.merge is not None):
+            base = Int64(scratch.toint())
+            size = Int64(rows) * Int64(self.max_splits * self.heads * 64 * 4)
+            partial = cute.make_ptr(Float32, base, cute.AddressSpace.gmem, assumed_align=16)
+            lse = cute.make_ptr(Float32, base + (size + Int64(1023)) // Int64(1024) * Int64(1024),
+                                cute.AddressSpace.gmem, assumed_align=16)
+            self.attn(q, ring, kv_step, positions, seq_first, ring_slots, seq_first, q, out,
+                      partial, lse, rows, Int32(0), Int32(self.max_splits), stream)
+            self.merge(partial, lse, positions, out, rows, Int32(self.max_splits), stream)
+        else:
+            f32 = cute.make_ptr(Float32, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
+            self.attn(q, ring, kv_step, positions, seq_first, ring_slots, seq_first, q, out,
+                      f32, f32, rows, Int32(0), Int32(1), stream)
 
 
 def _check(heads, max_rows):
@@ -233,12 +271,22 @@ def _integer_geometry(kv_heads, kind, kv_cache):
                 k_format=layout.k_fmt, v_format=layout.v_fmt)
 
 
-def attention_scratch_bytes(*args, **kwargs):
-    return 1024
+def attention_scratch_bytes(heads=128, rows=1, max_splits=1):
+    """Scratch of ``rows`` rows: nothing is read at one split; else FP32 partials and LSE."""
+    if int(max_splits) <= 1:
+        return 1024
+    rows = max(int(rows), 1)
+    return _align(rows * max_splits * heads * 64 * 4) + _align(rows * max_splits * heads * 4)
 
 
 def compile_attention_aot(*, heads=128, kind, route, max_rows=4096, ring_rows=6144,
-                          kv_heads=None, window=2048, kv_cache="bf16"):
+                          kv_heads=None, window=2048, kv_cache="bf16", max_splits=1, split_chunk=0):
+    """``max_splits > 1`` (decode route only) splits each row's key scan across CTAs.
+
+    A row with ``keys`` visible keys uses ``clamp(ceil(keys / split_chunk), 1,
+    max_splits)`` splits, from its own position alone; one-split rows keep the
+    single ordered scan bit for bit. Prefill keeps the single scan.
+    """
     if kv_heads is None:
         kv_heads = _check(heads, max_rows)
     elif heads <= 0 or kv_heads <= 0 or heads % kv_heads or max_rows <= 0:
@@ -247,34 +295,46 @@ def compile_attention_aot(*, heads=128, kind, route, max_rows=4096, ring_rows=61
         raise ValueError("Muse attention requires full/swa and prefill/decode")
     if window <= 0 or ring_rows < window or ring_rows % 64:
         raise ValueError("Muse ring capacity must be page-aligned and at least the positive window")
+    max_splits, split_chunk = int(max_splits), int(split_chunk)
+    if not 1 <= max_splits <= MAX_SPLITS or (max_splits > 1 and (route != "decode" or split_chunk <= 0)):
+        raise ValueError(f"Muse row splits require the decode route, 1..{MAX_SPLITS} splits and a positive chunk")
+    if kind == "swa" and max_splits > 1:
+        # A window holds at most ceil(window / chunk) splits: no CTA is launched beyond that.
+        max_splits = min(max_splits, (window + split_chunk - 1) // split_chunk)
+    if max_splits == 1:
+        split_chunk = 0
     record_bytes = _record_bytes(kv_heads, kind, kv_cache)
     dtype = torch.bfloat16 if kv_cache == "bf16" else torch.uint8
     q = Operand("q", torch.bfloat16, f"[rows,{heads},64]")
     positions = Operand("positions", torch.int64, "[rows]", align=8)
     out = Operand("out", torch.bfloat16, f"[rows,{heads},64]", "out")
-    scratch = Operand("scratch", torch.uint8, "[1024]", "scratch")
+    scratch = Operand("scratch", torch.uint8, "[attention_scratch_bytes]" if max_splits > 1 else "[1024]",
+                      "scratch")
     record = record_bytes // 2 if kv_cache == "bf16" else record_bytes
     if kind == "full":
-        launch = (FullDecode if route == "decode" else FullPrefill)(heads, kv_heads, kv_cache)
+        launch = (FullDecode if route == "decode" else FullPrefill)(heads, kv_heads, kv_cache, max_splits,
+                                                                    split_chunk)
         operands = (q, Operand("kv_cache", dtype, f"[pages*64,{record}]", "inout"),
                     positions, Operand("page_table", torch.int32, "[rows|1,table_stride]", align=4), out, scratch)
         scalars = (Scalar("rows"), Scalar("table_stride"))
         if route == "decode":
             scalars += (Scalar("splits"),)
     else:
-        launch = SwaAttention(heads, kv_heads, ring_rows, window, kv_cache)
+        launch = SwaAttention(heads, kv_heads, ring_rows, window, kv_cache, max_splits, split_chunk)
         operands = (q, Operand("kv_step", dtype, f"[rows,{record}]"),
                     Operand("ring", dtype, f"[rings*{ring_rows},{record}]", "inout"), positions,
                     Operand("ring_slots", torch.int64, "[rows]", align=8),
                     Operand("seq_first", torch.int32, "[rows]", align=4), out, scratch)
         scalars = (Scalar("rows"),)
     return compile_program(launch, name=f"muse_attention_{kind}", operands=operands, scalars=scalars,
-        key=(heads, kv_heads, kind, route, max_rows, ring_rows, window, kv_cache),
+        key=(heads, kv_heads, kind, route, max_rows, ring_rows, window, kv_cache) + (
+            (max_splits, split_chunk, launch.attn.key(), launch.merge.key()) if max_splits > 1 else ()),
         geometry=dict(heads=heads, kv_heads=kv_heads, head_dim=64, kind=kind, route=route,
                       max_rows=max_rows, ring_rows=ring_rows, window=window if kind == "swa" else 0,
-                      max_splits=1, rows_per_cta=1, kv_cache=kv_cache,
+                      max_splits=max_splits, split_chunk=split_chunk, per_row_splits=max_splits > 1,
+                      rows_per_cta=1, kv_cache=kv_cache,
                       record_bytes=record_bytes, **_integer_geometry(kv_heads, kind, kv_cache)),
-        scratch={"scratch": lambda rows: 1024})
+        scratch={"scratch": lambda rows: attention_scratch_bytes(heads, rows, max_splits)})
 
 
 def compile_swa_commit_aot(*, heads=128, max_rows=4096, ring_rows=6144, kv_cache="bf16"):

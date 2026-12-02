@@ -18,7 +18,7 @@ from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS
 
 from ._common import QWEN35_9B, QwenDenseGeometry, Operand, Scalar, compile_program
 from ._fp8_weights import projection
-from ._mimo_kernels import MAX_SPLITS, MimoGqaAttention, MimoSplitMerge
+from ._mimo_kernels import MAX_SPLITS, MimoGqaAttention, MimoRowSplitMerge, MimoSplitMerge
 from ._qwen4_attention_kernels import Qwen4AttnPost
 from ._qwen4_kernels import Qwen4Add, Qwen4HcNorm, Qwen4SwiGLU
 from .qwen4_attention import compile_qwen4_attn_o_aot, compile_qwen4_attn_projection_aot
@@ -149,24 +149,31 @@ def full_attention_scratch_bytes(g: QwenDenseGeometry, rows: int, max_splits: in
 
 
 class _FullAttention:
-    def __init__(self, g: QwenDenseGeometry, max_splits: int, kv_format: str = "bf16", *, max_rows: int):
-        self.g, self.max_splits = g, max_splits
+    def __init__(self, g: QwenDenseGeometry, max_splits: int, kv_format: str = "bf16", *, max_rows: int,
+                 split_chunk: int = 0):
+        self.g, self.max_splits, self.split_chunk = g, max_splits, int(split_chunk)
         g.kv_record_bytes(kv_format)
         # Large programs serve one contiguous prefill; decode keeps mixed-lane
         # queries independent. Preserve the existing BF16 reduction geometry.
         tokens = 1
         if (kv_format == "fp8" or kv_format in GQA_INT_FORMATS) and max_rows > 64:
             tokens = 1 << (max(1, 32 // (g.heads // g.kv_heads)).bit_length() - 1)
+        per_row = self.split_chunk > 0
+        if per_row and tokens != 1:
+            raise ValueError("row splits need the one-row-per-CTA decode program (max_rows <= 64)")
         self.attn = MimoGqaAttention(heads=g.heads, kv_heads=g.kv_heads, tokens=tokens,
             window=0, paged=True, sink=False, direct=False, softmax_scale=g.softmax_scale,
             page_rows=g.page_rows, head=g.head_dim, v_head=g.head_dim,
             kv8="e4m3" if kv_format == "fp8" else None,
             kv_group=64 if kv_format in GQA_INT_FORMATS else 0,
-            kv_int=kv_format if kv_format in GQA_INT_FORMATS else None)
-        self.merge = MimoSplitMerge(heads=g.heads, v_head=g.head_dim, empty_rows_zero=True)
+            kv_int=kv_format if kv_format in GQA_INT_FORMATS else None,
+            per_row_splits=per_row, split_chunk=self.split_chunk)
+        self.merge = (MimoRowSplitMerge(heads=g.heads, v_head=g.head_dim, split_chunk=self.split_chunk)
+                      if per_row else MimoSplitMerge(heads=g.heads, v_head=g.head_dim, empty_rows_zero=True))
 
     def key(self) -> tuple:
-        return (self.g, self.max_splits, self.attn.key(), "empty_rows_zero")
+        return (self.g, self.max_splits, self.attn.key(), "empty_rows_zero") + (
+            (self.merge.key(),) if self.split_chunk > 0 else ())
 
     @cute.jit
     def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer,
@@ -179,11 +186,14 @@ class _FullAttention:
                             cute.AddressSpace.gmem, assumed_align=16)
         self.attn(query, kv_cache, kv_cache, positions, page_table, page_table, page_table, query,
                   out, partial, lse, rows, table_stride, splits, stream)
-        self.merge(partial, lse, query, out, rows, splits, stream)
+        if cutlass.const_expr(self.split_chunk > 0):
+            self.merge(partial, lse, positions, out, rows, splits, stream)
+        else:
+            self.merge(partial, lse, query, out, rows, splits, stream)
 
 
 def compile_qwen_dense_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_rows: int, max_splits: int = 32,
-                                     kv_format: str = "bf16"):
+                                     kv_format: str = "bf16", split_chunk: int = 0):
     """Unrestricted causal paged GQA over BF16, per-head E4M3, or K3 integer records.
 
     Compact records use the shared MiMo reader: on-chip reconstruction only,
@@ -193,12 +203,19 @@ def compile_qwen_dense_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_row
     or a single shared row when table_stride=0. All page-scaled addresses are
     Int64. A negative position is an inactive query with zero output and no KV
     reads. Caller chooses 1 <= splits <= max_splits before capture.
+
+    With ``split_chunk > 0`` (decode program, ``max_rows <= 64``) ``splits`` is
+    a cap, constant for the device, and each row uses ``clamp(ceil((position +
+    1) / split_chunk), 1, splits)`` splits from its own position alone. A
+    one-split row is the single ordered scan, written directly.
     """
     max_rows = _rows(max_rows)
     if not 1 <= int(max_splits) <= MAX_SPLITS:
         raise ValueError(f"max_splits must be in 1..{MAX_SPLITS}")
     record_bytes = g.kv_record_bytes(kv_format)
-    launch = _FullAttention(g, int(max_splits), kv_format, max_rows=max_rows)
+    if int(split_chunk) < 0:
+        raise ValueError("split_chunk must not be negative")
+    launch = _FullAttention(g, int(max_splits), kv_format, max_rows=max_rows, split_chunk=int(split_chunk))
     return compile_program(launch, name="qwen_dense_full_gqa", operands=(
         Operand("query", torch.bfloat16, f"[rows,{g.heads},{g.head_dim}]"),
         Operand("kv_cache", torch.uint8, f"[record_slots,{record_bytes}]"),
@@ -211,7 +228,8 @@ def compile_qwen_dense_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_row
         geometry={"heads": g.heads, "kv_heads": g.kv_heads, "head_dim": g.head_dim,
                   "page_rows": g.page_rows, "record_bytes": record_bytes, "kv_format": kv_format, "max_rows": max_rows,
                   "max_splits": int(max_splits), "causal": True, "indexed": False,
-                  "empty_rows_zero": True},
+                  "empty_rows_zero": True, "split_chunk": int(split_chunk),
+                  "per_row_splits": int(split_chunk) > 0},
         scratch={"scratch": lambda rows: full_attention_scratch_bytes(g, rows, int(max_splits))})
 
 

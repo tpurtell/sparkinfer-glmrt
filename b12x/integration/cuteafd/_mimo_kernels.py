@@ -65,6 +65,25 @@ LOG2_E = 1.4426950408889634
 MAX_SPLITS = 64
 
 
+@cute.jit
+def row_split_count(position: Int64, cap: Int32, split_chunk: cutlass.Constexpr, window: cutlass.Constexpr):
+    """Split count of one row: ``clamp(ceil(keys / split_chunk), 1, cap)``.
+
+    ``keys`` is the row's visible key count (``position + 1``, at most the
+    window). Nothing else enters: the count cannot depend on which other rows
+    share the launch, so a row's tiles and reduction order are the same in
+    decode and in any verify burst. ``cap`` is a static device limit, the same
+    for every launch.
+    """
+    keys = position + Int64(1)
+    if const_expr(window > 0):
+        keys = cutlass.select_(keys > Int64(window), Int64(window), keys)
+    n = (keys + Int64(split_chunk - 1)) // Int64(split_chunk)
+    n = cutlass.select_(n < Int64(1), Int64(1), n)
+    n = cutlass.select_(n > Int64(cap), Int64(cap), n)
+    return Int32(n)
+
+
 def _ceil(a: int, b: int) -> int:
     return (int(a) + int(b) - 1) // int(b)
 
@@ -394,6 +413,13 @@ class MimoGqaAttention:
     ``[rows, splits, N, 128]`` and natural-log LSE ``[rows, splits, N]``
     (empty splits: LSE -inf, zero partial) for :class:`MimoSplitMerge`.
 
+    ``per_row_splits`` (one row per CTA, no sink, not ``direct``): the launch's
+    ``splits`` is a static cap and each row uses :func:`row_split_count` splits
+    of its own, tile ``t`` going to split ``t % row_splits``. CTAs past a row's
+    count exit at once. A one-split row writes its BF16 output directly, the
+    same ordered scan as the ``direct`` program; longer rows leave partials and
+    LSE for :class:`MimoRowSplitMerge`. LSE is written for every row.
+
     FP32 scores (MMA m16n8k16, FP32 accumulation), online softmax in base 2,
     BF16 probabilities into the PV MMA. Loads are cp.async per tile (not yet
     double-buffered).
@@ -405,9 +431,13 @@ class MimoGqaAttention:
     def __init__(self, *, heads: int, kv_heads: int, tokens: int, window: int, paged: bool, sink: bool,
                  direct: bool, softmax_scale: float, page_rows: int = 64, ring_rows: int = 256,
                  head: int = 192, v_head: int = 128, kv_warps: int = 4, kv8: str | None = None,
-                 kv_group: int = 64, contiguous: bool = False, kv_int: str | None = None):
+                 kv_group: int = 64, contiguous: bool = False, kv_int: str | None = None,
+                 per_row_splits: bool = False, split_chunk: int = 0):
         self.heads, self.kv_heads = int(heads), int(kv_heads)
         self.contiguous = bool(contiguous)
+        self.per_row_splits, self.split_chunk = bool(per_row_splits), int(split_chunk)
+        if self.per_row_splits and (int(tokens) != 1 or direct or sink or self.split_chunk <= 0):
+            raise ValueError("per_row_splits requires single-row sinkless split partials and a positive split_chunk")
         if kv8 is not None and kv8 not in KV8_FORMATS:
             raise ValueError(f"kv8 is one of {KV8_FORMATS}")
         self.kv8, self.kv_fp8, self.kv_group = kv8, kv8 is not None, int(kv_group)
@@ -541,7 +571,8 @@ class MimoGqaAttention:
         return (self.heads, self.kv_heads, self.tokens, self.window, self.paged, self.sink, self.direct,
                 self.softmax_scale, self.page_rows, self.ring_rows, self.head, self.v_head, self.tile_n,
                 self.kv8, self.kv_group, self.contiguous) + (
-                    (self.int_layout, self.pipe_v_in_qk_warps, "mimo_int_v8") if self.int_layout is not None else ())
+                    (self.int_layout, self.pipe_v_in_qk_warps, "mimo_int_v8") if self.int_layout is not None else ()) + (
+                    ("row_splits_v1", self.split_chunk) if self.per_row_splits else ())
 
     def _tiled_mma_qk(self):
         return cute.make_tiled_mma(warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16)), (self.qk_warps, 1, 1),
@@ -1406,6 +1437,30 @@ class MimoGqaAttention:
                table_stride: Int32, splits: Int32, q_layout: cute.ComposedLayout, k_layout: cute.ComposedLayout,
                v_layout: cute.ComposedLayout, p_layout: cute.ComposedLayout, tiled_mma_qk: cute.TiledMma,
                tiled_mma_pv: cute.TiledMma):
+        if const_expr(self.per_row_splits):
+            # One row per CTA: the grid's z extent is the static cap; CTAs past the
+            # row's own split count leave before touching shared memory.
+            row_idx, _, split_z = cute.arch.block_idx()
+            row_pos = cute.make_tensor(positions, cute.make_layout((Int64(rows),)))
+            row_splits = row_split_count(Int64(row_pos[Int64(row_idx)]), splits, self.split_chunk, self.window)
+            if Int32(split_z) < row_splits:
+                self._cta(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
+                          partial_lse, rows, table_stride, splits, row_splits, q_layout, k_layout, v_layout,
+                          p_layout, tiled_mma_qk, tiled_mma_pv)
+        else:
+            self._cta(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
+                      partial_lse, rows, table_stride, splits, splits, q_layout, k_layout, v_layout, p_layout,
+                      tiled_mma_qk, tiled_mma_pv)
+
+    @cute.jit
+    def _cta(self, q: cute.Pointer, cache: cute.Pointer, kv_step: cute.Pointer, positions: cute.Pointer,
+             page_table: cute.Pointer, ring_slots: cute.Pointer, seq_first: cute.Pointer, sinks: cute.Pointer,
+             out: cute.Pointer, partial_out: cute.Pointer, partial_lse: cute.Pointer, rows: Int32,
+             table_stride: Int32, splits: Int32, row_splits: Int32, q_layout: cute.ComposedLayout,
+             k_layout: cute.ComposedLayout, v_layout: cute.ComposedLayout, p_layout: cute.ComposedLayout,
+             tiled_mma_qk: cute.TiledMma, tiled_mma_pv: cute.TiledMma):
+        """One CTA. Tile ``t`` of the row belongs to split ``t % row_splits``; partials and LSE
+        are laid out with the launch-wide ``splits`` stride."""
         block, kv_head_idx, split_idx = cute.arch.block_idx()
         thread = Int32(cute.arch.thread_idx()[0])
         kv_head = Int32(kv_head_idx)
@@ -1620,7 +1675,7 @@ class MimoGqaAttention:
         tile_count = Int32((hi - lo + Int64(self.tile_n)) // Int64(self.tile_n))
         if live <= Int32(0):
             tile_count = Int32(0)
-        my_tiles = tile_count if const_expr(self.pipe2) else (tile_count - split + splits - Int32(1)) // splits
+        my_tiles = tile_count if const_expr(self.pipe2) else (tile_count - split + row_splits - Int32(1)) // row_splits
         raw_words = (
             max((self.k_iters + self.v_iters) * self.chunk // 4, 1) if self.kv_fp8 else 1
         )
@@ -1724,15 +1779,15 @@ class MimoGqaAttention:
                     kv_head, s_k_raw, s_k, s_k0_meta, thread, True,
                     unaliased=self.int_k_unaliased,
                 )
-                self._tile_smem_int(split, split + splits, my_tiles > Int32(1), Int32(0), lo, hi, kv_head, cache,
+                self._tile_smem_int(split, split + row_splits, my_tiles > Int32(1), Int32(0), lo, hi, kv_head, cache,
                                     kv_step, page_table, table_base, seq_start, step_first, ring_base, token_pos,
                                     key_addr, key_pos, s_k, s_v, s_k_raw, s_v_raw, s_k0_meta, s_v0_meta, s_p,
                                     s_scale, thread, tiled_mma_qk, tiled_mma_pv, r_q, r_k, r_p, r_v, c_q, c_k,
                                     c_p, c_v, cs_q, cs_k, cs_p, cs_v, acc_o, softmax, is_first=True)
                 for local in cutlass.range(my_tiles - Int32(1), unroll=1):
-                    tile = split + (Int32(local) + Int32(1)) * splits
+                    tile = split + (Int32(local) + Int32(1)) * row_splits
                     buf = (Int32(local) + Int32(1)) % Int32(2)
-                    self._tile_smem_int(tile, tile + splits, Int32(local) + Int32(2) < my_tiles, buf, lo, hi,
+                    self._tile_smem_int(tile, tile + row_splits, Int32(local) + Int32(2) < my_tiles, buf, lo, hi,
                                         kv_head, cache, kv_step, page_table, table_base, seq_start, step_first,
                                         ring_base, token_pos, key_addr, key_pos, s_k, s_v, s_k_raw, s_v_raw,
                                         s_k0_meta, s_v0_meta, s_p, s_scale, thread, tiled_mma_qk, tiled_mma_pv,
@@ -1745,17 +1800,17 @@ class MimoGqaAttention:
                                   step_first, ring_base, key_addr, key_pos, thread)
                     cute.arch.sync_threads()
                     self._load_raw(key_addr, Int32(0), kv_head, cache, raw, raw_s, thread)
-                self._tile(split, split + splits, my_tiles > Int32(1), Int32(0), lo, hi, row0, kv_head, cache,
+                self._tile(split, split + row_splits, my_tiles > Int32(1), Int32(0), lo, hi, row0, kv_head, cache,
                            kv_step, page_table, table_base, seq_start,
                            step_first, ring_base, token_pos, key_addr, key_pos, s_k, s_v, s_p, s_scale, thread,
                            tiled_mma_qk, tiled_mma_pv, r_q, r_k, r_p, r_v, c_q, c_k, c_p, c_v, cs_q, cs_k,
                            cs_p, cs_v, acc_o, softmax, raw, raw_s, is_first=True)
                 for local in cutlass.range(my_tiles - Int32(1), unroll=1):
-                    tile = split + (Int32(local) + Int32(1)) * splits
+                    tile = split + (Int32(local) + Int32(1)) * row_splits
                     buf = (Int32(local) + Int32(1)) % Int32(2)
                     if const_expr(not self.kv_fp8):
                         buf = Int32(0)
-                    self._tile(tile, tile + splits, Int32(local) + Int32(2) < my_tiles, buf, lo, hi, row0,
+                    self._tile(tile, tile + row_splits, Int32(local) + Int32(2) < my_tiles, buf, lo, hi, row0,
                                kv_head, cache, kv_step, page_table, table_base, seq_start,
                                step_first, ring_base, token_pos, key_addr, key_pos, s_k, s_v, s_p, s_scale,
                                thread, tiled_mma_qk, tiled_mma_pv, r_q, r_k, r_p, r_v, c_q, c_k, c_p, c_v,
@@ -1813,6 +1868,18 @@ class MimoGqaAttention:
                     if const_expr(self.direct):
                         o_t = cute.make_tensor(out, cute.make_layout((Int64(rows) * Int64(self.heads * self.v_head),)))
                         o_t[(row * Int64(self.heads) + o_head) * Int64(self.v_head) + dim] = BFloat16(value)
+                    elif const_expr(self.per_row_splits):
+                        # A one-split row is final here (its merge CTAs exit); longer rows leave
+                        # normalized FP32 partials for MimoRowSplitMerge.
+                        if row_splits == Int32(1):
+                            o_t = cute.make_tensor(
+                                out, cute.make_layout((Int64(rows) * Int64(self.heads * self.v_head),)))
+                            o_t[(row * Int64(self.heads) + o_head) * Int64(self.v_head) + dim] = BFloat16(value)
+                        else:
+                            po = cute.make_tensor(partial_out, cute.make_layout((Int64(rows) * Int64(
+                                MAX_SPLITS * self.heads * self.v_head),)))
+                            po[((row * Int64(splits) + Int64(split)) * Int64(self.heads) + o_head)
+                               * Int64(self.v_head) + dim] = value
                     else:
                         po = cute.make_tensor(partial_out, cute.make_layout((Int64(rows) * Int64(
                             MAX_SPLITS * self.heads * self.v_head),)))
@@ -1957,6 +2024,63 @@ class MimoSplitMerge:
             o[(row * Int64(self.heads) + head) * Int64(self.v_head) + dim] = BFloat16(result)
         else:
             o[(row * Int64(self.heads) + head) * Int64(self.v_head) + dim] = BFloat16(acc / total)
+
+
+class MimoRowSplitMerge:
+    """Merge of a per-row split program (:class:`MimoGqaAttention` ``per_row_splits``).
+
+    Each row derives its split count with :func:`row_split_count`, exactly as
+    its attention CTAs did. A one-split row was written by the attention CTA
+    and exits here; a longer row is ``out = sum_s w_s o_s / sum_s w_s`` with
+    ``w_s = exp(lse_s - M)``, ``M`` the max over its splits, summed in split
+    order. One CTA per (head, row), one thread per value dim.
+    """
+
+    def __init__(self, *, heads: int, v_head: int, split_chunk: int, window: int = 0):
+        self.heads, self.v_head = int(heads), int(v_head)
+        self.split_chunk, self.window = int(split_chunk), int(window)
+        if self.split_chunk <= 0:
+            raise ValueError("split_chunk must be positive")
+
+    def key(self) -> tuple:
+        return ("mimo_row_split_merge_v1", self.heads, self.v_head, self.split_chunk, self.window)
+
+    @cute.jit
+    def __call__(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
+                 out: cute.Pointer, rows: Int32, splits: Int32, stream: cuda.CUstream):
+        self.kernel(partial_out, partial_lse, positions, out, rows, splits).launch(
+            grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
+               out: cute.Pointer, rows: Int32, splits: Int32):
+        head_i, row_i, _ = cute.arch.block_idx()
+        dim = Int64(cute.arch.thread_idx()[0])
+        head, row = Int64(head_i), Int64(row_i)
+        pos_t = cute.make_tensor(positions, cute.make_layout((Int64(rows),)))
+        row_splits = row_split_count(Int64(pos_t[row]), splits, self.split_chunk, self.window)
+        if row_splits > Int32(1):
+            lse = cute.make_tensor(partial_lse, cute.make_layout((Int64(1) << Int64(40),)))
+            po = cute.make_tensor(partial_out, cute.make_layout((Int64(1) << Int64(40),)))
+            top = Float32(-Float32.inf)
+            for s in cutlass.range(row_splits, unroll=1):
+                value = Float32(lse[(row * Int64(splits) + Int64(s)) * Int64(self.heads) + head])
+                if value > top:
+                    top = value
+            total = Float32(0.0)
+            acc = Float32(0.0)
+            for s in cutlass.range(row_splits, unroll=1):
+                value = Float32(lse[(row * Int64(splits) + Int64(s)) * Int64(self.heads) + head])
+                if value > -Float32.inf:
+                    w = cute.math.exp2((value - top) * Float32(LOG2_E), fastmath=False)
+                    total = total + w
+                    acc = acc + w * Float32(po[((row * Int64(splits) + Int64(s)) * Int64(self.heads) + head)
+                                               * Int64(self.v_head) + dim])
+            result = Float32(0.0)
+            if total > Float32(0.0):
+                result = acc / total
+            o = cute.make_tensor(out, cute.make_layout((Int64(1) << Int64(40),)))
+            o[(row * Int64(self.heads) + head) * Int64(self.v_head) + dim] = BFloat16(result)
 
 
 class MimoRingCommit:
