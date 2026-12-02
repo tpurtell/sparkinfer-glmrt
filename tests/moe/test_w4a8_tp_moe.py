@@ -240,24 +240,30 @@ def test_nvfp4_fused_micro_graph_replay_with_prequeued_aux_work() -> None:
         expected = output.clone()
 
         graph = torch.cuda.CUDAGraph()
-        capture_stream = torch.cuda.Stream()
-        capture_stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(capture_stream), torch.cuda.graph(graph):
-            fused_moe.run(binding=binding)
-        torch.cuda.current_stream().wait_stream(capture_stream)
-        torch.cuda.synchronize()
+        try:
+            capture_stream = torch.cuda.Stream()
+            capture_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(capture_stream), torch.cuda.graph(graph):
+                fused_moe.run(binding=binding)
+            torch.cuda.current_stream().wait_stream(capture_stream)
+            torch.cuda.synchronize()
 
-        aux_stream = torch.cuda.Stream()
-        aux_a = torch.randn(4096, 4096, dtype=torch.bfloat16, device=device)
-        aux_b = torch.randn(4096, 4096, dtype=torch.bfloat16, device=device)
-        aux_out = torch.empty_like(aux_a)
-        output.zero_()
-        with torch.cuda.stream(aux_stream):
-            for _ in range(16):
-                torch.mm(aux_a, aux_b, out=aux_out)
-        graph.replay()
-        torch.cuda.current_stream().wait_stream(aux_stream)
-        torch.cuda.synchronize()
+            aux_stream = torch.cuda.Stream()
+            aux_a = torch.randn(4096, 4096, dtype=torch.bfloat16, device=device)
+            aux_b = torch.randn(4096, 4096, dtype=torch.bfloat16, device=device)
+            aux_out = torch.empty_like(aux_a)
+            output.zero_()
+            with torch.cuda.stream(aux_stream):
+                for _ in range(16):
+                    torch.mm(aux_a, aux_b, out=aux_out)
+            graph.replay()
+            torch.cuda.current_stream().wait_stream(aux_stream)
+            torch.cuda.synchronize()
+        finally:
+            # Retire queued graph work and its native program references before
+            # the enclosing preparation session releases the binding owners.
+            torch.cuda.synchronize(device)
+            graph.reset()
 
     assert output.isfinite().all()
     assert output.abs().sum().item() > 0

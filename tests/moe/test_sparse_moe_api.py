@@ -391,11 +391,15 @@ def test_sqrtsoftplus_routing_graph_replays_modality_and_strided_outputs() -> No
         launch(0)
         launch(1)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            launch(1)
-        image_mask[1::2] = True
-        logits.add_(0.25)
-        graph.replay()
+        try:
+            with torch.cuda.graph(graph):
+                launch(1)
+            image_mask[1::2] = True
+            logits.add_(0.25)
+            graph.replay()
+        finally:
+            torch.cuda.synchronize(logits.device)
+            graph.reset()
     scores = torch.nn.functional.softplus(logits.float()).sqrt()
     selection = scores + torch.where(image_mask[:, None], image_bias, text_bias)
     expected_ids = selection.topk(6, dim=-1).indices

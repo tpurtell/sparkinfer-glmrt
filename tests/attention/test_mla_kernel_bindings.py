@@ -231,8 +231,7 @@ def test_dsv4_bf16_prefill_partitions_24_heads(monkeypatch) -> None:
 
 @pytest.mark.parametrize(
     ("heads", "expected_active", "expected_offsets"),
-    # DSV4.1 heterogeneous staging uses one MG launch.
-    [(24, [24], [0]), (32, [32], [0])],
+    [(24, [16, 8], [0, 16]), (32, [32], [0])],
 )
 def test_dsv41_prefill_partitions_tp_shards(
     monkeypatch, heads, expected_active, expected_offsets
