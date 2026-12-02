@@ -199,45 +199,6 @@ def write_empty_row_and_exit(
 
 
 @cute.jit
-def qk_mask_and_local_softmax_hpb16(
-    qk0: Float32,
-    qk1: Float32,
-    qk2: Float32,
-    qk3: Float32,
-    valid_mask: Uint32,
-    c0: Int32,
-    c1: Int32,
-    sm_scale_log2: Float32,
-):
-    """Mask & reduce 8-candidate-per-warp QK scores for ``hpb=16`` (two m8 head rows)."""
-    v0 = (valid_mask >> Uint32(c0)) & Uint32(1)
-    v1 = (valid_mask >> Uint32(c1)) & Uint32(1)
-    s0 = (qk0 * sm_scale_log2) if v0 != Uint32(0) else Float32(-1.0e30)
-    s2 = (qk2 * sm_scale_log2) if v0 != Uint32(0) else Float32(-1.0e30)
-    s1 = (qk1 * sm_scale_log2) if v1 != Uint32(0) else Float32(-1.0e30)
-    s3 = (qk3 * sm_scale_log2) if v1 != Uint32(0) else Float32(-1.0e30)
-
-    lmax0 = fmax_f32(s0, s1)
-    lmax1 = fmax_f32(s2, s3)
-    lmax0 = fmax_f32(lmax0, cute.arch.shuffle_sync_bfly(lmax0, offset=2))
-    lmax1 = fmax_f32(lmax1, cute.arch.shuffle_sync_bfly(lmax1, offset=2))
-    lmax0 = fmax_f32(lmax0, cute.arch.shuffle_sync_bfly(lmax0, offset=1))
-    lmax1 = fmax_f32(lmax1, cute.arch.shuffle_sync_bfly(lmax1, offset=1))
-
-    p0 = exp2_approx(s0 - lmax0) if (v0 != Uint32(0) and lmax0 > Float32(-1.0e29)) else Float32(0.0)
-    p1 = exp2_approx(s1 - lmax0) if (v1 != Uint32(0) and lmax0 > Float32(-1.0e29)) else Float32(0.0)
-    p2 = exp2_approx(s2 - lmax1) if (v0 != Uint32(0) and lmax1 > Float32(-1.0e29)) else Float32(0.0)
-    p3 = exp2_approx(s3 - lmax1) if (v1 != Uint32(0) and lmax1 > Float32(-1.0e29)) else Float32(0.0)
-    lsum0 = p0 + p1
-    lsum1 = p2 + p3
-    lsum0 = lsum0 + cute.arch.shuffle_sync_bfly(lsum0, offset=2)
-    lsum1 = lsum1 + cute.arch.shuffle_sync_bfly(lsum1, offset=2)
-    lsum0 = lsum0 + cute.arch.shuffle_sync_bfly(lsum0, offset=1)
-    lsum1 = lsum1 + cute.arch.shuffle_sync_bfly(lsum1, offset=1)
-    return lmax0, lsum0, lmax1, lsum1, p0, p1, p2, p3
-
-
-@cute.jit
 def qk_mask_and_local_softmax_1row(
     qk0: Float32,
     qk1: Float32,
@@ -442,61 +403,6 @@ def ld_shared_u64(smem_addr: Int32, *, loc=None, ip=None) -> Int64:
             loc=loc,
             ip=ip,
         )
-    )
-
-
-@dsl_user_op
-def u8x4_per_elem_sub_fmz_to_bf16x2x2(
-    word: Uint32,
-    fmz0: Float32,
-    fmz1: Float32,
-    fmz2: Float32,
-    fmz3: Float32,
-    *,
-    loc=None,
-    ip=None,
-) -> tuple[Uint32, Uint32]:
-    """``prmt``-widen 4 ``u8`` codes from 4 tokens as exact BF16 ``(q_i - zp_i)`` (scale prescaled in ``sm_p``)."""
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32(), T.i32()]),
-        [
-            Uint32(word).ir_value(loc=loc, ip=ip),
-            Float32(fmz0).ir_value(loc=loc, ip=ip),
-            Float32(fmz1).ir_value(loc=loc, ip=ip),
-            Float32(fmz2).ir_value(loc=loc, ip=ip),
-            Float32(fmz3).ir_value(loc=loc, ip=ip),
-        ],
-        """
-        {
-            .reg .b32 m, u0, u1, u2, u3;
-            .reg .f32 f0, f1, f2, f3;
-            mov.b32 m, 0x4B000000;
-            prmt.b32 u0, $2, m, 0x7440;
-            prmt.b32 u1, $2, m, 0x7441;
-            prmt.b32 u2, $2, m, 0x7442;
-            prmt.b32 u3, $2, m, 0x7443;
-            mov.b32 f0, u0;
-            mov.b32 f1, u1;
-            mov.b32 f2, u2;
-            mov.b32 f3, u3;
-            sub.f32 f0, f0, $3;
-            sub.f32 f1, f1, $4;
-            sub.f32 f2, f2, $5;
-            sub.f32 f3, f3, $6;
-            cvt.rn.bf16x2.f32 $0, f1, f0;
-            cvt.rn.bf16x2.f32 $1, f3, f2;
-        }
-        """,
-        "=r,=r,r,f,f,f,f",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
     )
 
 

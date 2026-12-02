@@ -1416,7 +1416,7 @@ def test_ernie55_spec_decode_bitwise_invariance() -> None:
     dev = torch.device("cuda")
     torch.manual_seed(204)
     batch_rows = 64
-    probe_indices = (0, 1, 2, 3, 4, 7, 31, 63)
+    probe_indices = (0, 1, 2, 3, 4, 5, 7, 31, 63)
 
     # --- 9a. MLA attention across all KV cache formats (0/1/2/6/8-split mix) ---
     pool_tokens = UNION + 64
@@ -1424,6 +1424,7 @@ def test_ernie55_spec_decode_bitwise_invariance() -> None:
     query_mla = torch.randn((batch_rows, HEADS, 576), dtype=torch.bfloat16, device=dev) * 0.25
     sink_mla = torch.randn((HEADS,), dtype=torch.bfloat16, device=dev) * 0.4
     mla_len_cycle = (0, 1, 33, 500, 1600, UNION)
+    assert {r % len(mla_len_cycle) for r in probe_indices} == set(range(len(mla_len_cycle)))
     lengths_mla = torch.tensor(
         [mla_len_cycle[i % len(mla_len_cycle)] for i in range(batch_rows)],
         dtype=torch.int32, device=dev,
@@ -1473,6 +1474,7 @@ def test_ernie55_spec_decode_bitwise_invariance() -> None:
     # --- 9b. HCA heads=32 and heads=64 (0/1/2/4-split mixed batch!) ---
     comp_cache, swa_cache = _make_valid_hca_caches(520, 256, dev)
     hca_pos_cycle = (-1, 0, 50, 255, 2047, 131071)
+    assert {r % len(hca_pos_cycle) for r in probe_indices} == set(range(len(hca_pos_cycle)))
     pos_hca = torch.tensor(
         [hca_pos_cycle[i % len(hca_pos_cycle)] for i in range(batch_rows)],
         dtype=torch.int32, device=dev,
