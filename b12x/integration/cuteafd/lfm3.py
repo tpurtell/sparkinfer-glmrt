@@ -174,20 +174,50 @@ def compile_kv_pack(*, kv_heads, fmt):
         geometry={"kv_heads": kv_heads, "head_dim": 128, "kv_format": fmt, "record_bytes": size})
 
 
+class _Embedding:
+    def __init__(self, vocab):
+        self.vocab = vocab
+
+    @cute.jit
+    def __call__(self, table: cute.Pointer, tokens: cute.Pointer, out: cute.Pointer,
+                 rows: Int32, vocab_start: Int32, stream: cuda.CUstream):
+        self.kernel(table, tokens, out, vocab_start).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(self, table: cute.Pointer, tokens: cute.Pointer, out: cute.Pointer, vocab_start: Int32):
+        row = Int64(cute.arch.block_idx()[0])
+        token = Int64(tokens[row]) - Int64(vocab_start)
+        for tile in cutlass.range_constexpr(8):
+            col = Int64(tile * 256) + Int64(cute.arch.thread_idx()[0])
+            value = BFloat16(0)
+            if token >= 0 and token < self.vocab:
+                value = table[token * 2048 + col]
+            out[row * 2048 + col] = value
+
+
+def compile_embedding(*, vocab):
+    """Gather local tied-vocabulary rows before the shared TP all-reduce."""
+    if vocab not in (64000, 128000):
+        raise ValueError("invalid LFM3 local vocabulary")
+    return compile_program(_Embedding(vocab), name="lfm3_embedding", operands=(
+        Operand("table", torch.bfloat16, f"[{vocab},2048]"), Operand("tokens", torch.int32, "[rows]", align=4),
+        Operand("out", torch.bfloat16, "[rows,2048]", "out")),
+        scalars=(Scalar("rows"), Scalar("vocab_start")), key=(vocab,), geometry={"vocab": vocab, "width": 2048})
+
+
 class _FullGqa:
-    def __init__(self, attention, heads, max_splits):
+    def __init__(self, attention, heads):
         from ._mimo_kernels import MimoSplitMerge
         self.attention = attention
         self.merge = MimoSplitMerge(heads=heads, v_head=128, empty_rows_zero=True)
         self.heads = heads
-        self.max_splits = max_splits
 
     @cute.jit
     def __call__(self, q: cute.Pointer, cache: cute.Pointer, positions: cute.Pointer,
                  pages: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
                  rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream):
         addr = Int64(scratch.toint())
-        uv_bytes = Int64(rows) * self.max_splits * self.heads * 128 * 4
+        uv_bytes = Int64(rows) * Int64(splits) * self.heads * 128 * 4
         uv = cute.make_ptr(Float32, addr, cute.AddressSpace.gmem, assumed_align=16)
         lse = cute.make_ptr(Float32, addr + ((uv_bytes + 1023) // 1024) * 1024, cute.AddressSpace.gmem, assumed_align=16)
         self.attention(q, cache, cache, positions, pages, pages, pages, q, out, uv, lse, rows, table_stride, splits, stream)
@@ -248,15 +278,17 @@ def compile_gqa(*, kv_heads: int, fmt: str, max_rows: int, ring_rows=0, max_spli
         scratch = {}
         geometry["ring_rows"] = ring_rows
     else:
-        kernel = _FullGqa(attention, heads, max_splits)
+        kernel = _FullGqa(attention, heads)
         operands = (q, Operand("cache", dtype, f"[page_slots,{width}]"), pos, Operand("pages", torch.int32, "[rows|1,table_stride]", align=4),
                     out, Operand("scratch", torch.uint8, "[attention_scratch_bytes]", "scratch"))
         scalars += (Scalar("table_stride"), Scalar("splits"))
         def scratch_bytes(rows):
             align = lambda n: (n + 1023) // 1024 * 1024
-            records = max(1, rows) * max_splits * heads
+            records = min(max(1, rows) * max_splits, max(max_rows, max_splits)) * heads
             return align(records * 128 * 4) + align(records * 4)
         scratch = {"scratch": scratch_bytes}
         geometry["max_splits"] = max_splits
+        # A launch subdivides rows before rows*splits exceeds this scratch extent.
+        geometry["split_row_capacity"] = max(max_rows, max_splits)
     return compile_program(kernel, name="lfm3_swa" if local else "lfm3_gqa", operands=operands, scalars=scalars,
         key=(kv_heads, fmt, max_rows, ring_rows, max_splits), geometry=geometry, scratch=scratch)
