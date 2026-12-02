@@ -444,6 +444,9 @@ GEOMETRIES = {
                                  swiglu_limit=10.0, weights="nvfp4", activations="a4"),
     "qwen4_nvfp4": Fp8MoeGeometry("qwen4_nvfp4", hidden=2560, experts=512, top_k=10, intermediate=640,
                                   weights="nvfp4", activations="a4"),
+    # LiquidAI's dense SwiGLU uses the fused single-expert SM120 W4A4 path.
+    "lfm3_dense_nvfp4": Fp8MoeGeometry("lfm3_dense_nvfp4", hidden=2048, experts=1, top_k=1,
+                                         intermediate=7680, weights="nvfp4", activations="a4"),
     # GLM 5.3 Flash's NVFP4 dense MLPs (layers 0-2 of nvidia/GLM-5.3-Flash-NVFP4)
     # as one always-selected expert: the coordinator runs them with ids 0, weight 1.
     "glmfdense_nvfp4": Fp8MoeGeometry("glmfdense_nvfp4", hidden=4096, experts=1, top_k=1, intermediate=12288,
