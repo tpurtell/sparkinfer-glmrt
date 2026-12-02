@@ -15,12 +15,6 @@ from types import SimpleNamespace
 import pytest
 
 compiler = importlib.import_module("b12x._lib.compiler")
-kernel_resources = importlib.import_module(
-    "validation.cutlass_migration.evidence.kernel_resources"
-)
-ptx_capture = importlib.import_module(
-    "validation.cutlass_migration.acceptance.corpus.ptx_capture"
-)
 
 
 def test_package_root_is_the_b12x_package():
@@ -346,7 +340,7 @@ def test_frozen_memory_miss_rejects_before_disk_cache_load(monkeypatch):
             )
 
 
-def test_v6_semantic_payload_matches_independent_validators(monkeypatch):
+def test_v6_semantic_payload_matches_manifest_contract(monkeypatch):
     device_uuid = ("device_uuid", "gpu-contract")
     monkeypatch.setattr(compiler, "_current_device_ordinal", lambda: 0)
     monkeypatch.setattr(compiler, "_device_uuid_key", lambda ordinal: device_uuid)
@@ -367,21 +361,33 @@ def test_v6_semantic_payload_matches_independent_validators(monkeypatch):
     )
     payload = compiler._compile_disk_cache_payload(
         object(),
-        test_v6_semantic_payload_matches_independent_validators,
+        test_v6_semantic_payload_matches_manifest_contract,
         (),
         {"mode": "test"},
         compile_spec,
     )
-    serialized_payload = compiler._manifest_json_value(payload)
-    expected = compiler._semantic_compile_manifest_payload(payload)
-
-    assert (
-        ptx_capture._semantic_payload_from_cache_payload(serialized_payload) == expected
-    )
-    assert (
-        kernel_resources._semantic_payload_from_cache_payload(serialized_payload)
-        == expected
-    )
+    # The historical validation.cutlass_migration importers were removed.
+    # Assert the published semantic manifest directly against its inputs;
+    # do not use the serializer under test to construct the expected fields.
+    target = test_v6_semantic_payload_matches_manifest_contract
+    kwargs_json = '{"mode":"test"}'
+    expected = {
+        "cache_format": "b12x_cute_compile_cache_v6_explicit_spec",
+        "target": {"kind": "function", "module": target.__module__,
+                   "qualname": target.__qualname__},
+        "device_uuid": ["device_uuid", "gpu-contract"],
+        "compile_spec_hash": compile_spec.hash_key,
+        "compile_spec": json.loads(compile_spec.json_key),
+        "compile_kwargs_hash": hashlib.sha256(kwargs_json.encode()).hexdigest(),
+        "compile_kwargs": {"mode": "test"},
+        "compile_options": ["--opt-level=2"],
+        "compile_environment": [["CUTE_DSL_ARCH", "sm_120"]],
+    }
+    manifest = compiler._build_compile_manifest("a" * 64, payload, target, b"ELF fixture")
+    assert manifest["semantic_payload"] == expected
+    encoded = json.dumps(expected, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=True, allow_nan=False)
+    assert manifest["semantic_key"] == hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def _write_cache_fixture(

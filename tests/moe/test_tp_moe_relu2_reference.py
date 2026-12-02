@@ -8,7 +8,12 @@ import b12x.moe.fused_moe._impl as tp_moe
 from b12x.moe.fused_moe._impl import clear_tp_moe_caches
 from b12x.moe._shared.kernels.reference import compare_to_reference, moe_reference_nvfp4
 
-from tests._reference.helpers import prepare_tp_moe_fp4_experts, require_b12x, run_tp_moe_fp4
+from tests._reference.helpers import (
+    default_tp_moe_decode_config,
+    prepare_tp_moe_fp4_experts,
+    require_b12x,
+    run_tp_moe_fp4,
+)
 
 
 BACKEND_CASES = [
@@ -296,6 +301,14 @@ def test_single_token_multi_expert_micro_matches_int32_with_int64_topk_ids(
 
 
 def test_single_token_multi_expert_situ_avoids_micro_and_matches_reference() -> None:
+    weights = tp_moe.plan_b12x_fp4_moe_weights(
+        quant_modes="nvfp4", source_format="modelopt_nvfp4",
+        activation="situ", params_dtype=torch.bfloat16,
+        num_experts=4, hidden_size=128, intermediate_size=128,
+    )
+    decode_config = default_tp_moe_decode_config(
+        weights, quant_mode="nvfp4", num_tokens=1, num_topk=3,
+    )
     implementation, _, _ = tp_moe._resolve_workspace_layout(
         num_tokens=1,
         weight_E=4,
@@ -304,6 +317,7 @@ def test_single_token_multi_expert_situ_avoids_micro_and_matches_reference() -> 
         n=128,
         activation="situ",
         quant_mode="nvfp4",
+        decode_config=decode_config,
     )
     assert implementation == "dynamic"
 

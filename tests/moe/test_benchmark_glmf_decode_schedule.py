@@ -100,9 +100,13 @@ def test_compact_widths_use_balanced_rotated_ownership():
     ("qwen4", 4, True, (2560, 256, 512, 10, "silu", None)),
 ])
 def test_shipping_geometry_comes_from_engine_policy(geometry, world, compact, expected):
-    root = Path(__file__).resolve().parents[4]
-    policy = root / "python/tools/aot/package_exl3_aot.py"
-    if not policy.is_file():
+    policy = next(
+        (root / "python/tools/aot/package_exl3_aot.py"
+         for root in Path(__file__).resolve().parents
+         if (root / "python/tools/aot/package_exl3_aot.py").is_file()),
+        None,
+    )
+    if policy is None:
         pytest.skip("engine packaging policy is not available in a standalone fork")
     args = argparse.Namespace(package_policy=policy, geometry=geometry, role="spark",
                               world=world, rank=0, compact_weights=compact, bits=None, profile=None)
@@ -135,7 +139,17 @@ def test_inspection_extracts_embedded_cubins_before_cuobjdump(monkeypatch, tmp_p
 
     inspector = SimpleNamespace(cuda_images=lambda data: [(12, b"device-elf")])
     spec = SimpleNamespace(loader=SimpleNamespace(exec_module=lambda module: None))
-    monkeypatch.setattr(bench.importlib.util, "spec_from_file_location", lambda *args: spec)
+    # The inspector is an engine-side script; model the supported nested
+    # fork layout even when the test is run from a standalone checkout.
+    engine = tmp_path / "cuteafd"
+    monkeypatch.setattr(
+        bench, "__file__", str(engine / "third_party/sparkinfer/benchmarks/benchmark_glmf_decode_schedule.py"),
+    )
+    def resolve_inspector(name, path):
+        assert name == "schedule_cuda_images"
+        assert path == engine / "scripts/qualify/deepseek_v41/inspect-cute-object.py"
+        return spec
+    monkeypatch.setattr(bench.importlib.util, "spec_from_file_location", resolve_inspector)
     monkeypatch.setattr(bench.importlib.util, "module_from_spec", lambda spec: inspector)
     calls = []
 

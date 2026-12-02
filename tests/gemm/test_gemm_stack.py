@@ -562,12 +562,14 @@ def test_default_dense_tile_selector_handles_small_m_wide_n(
 @pytest.mark.parametrize(
     ("m", "n", "k", "expected_tile", "expected_swap"),
     [
-        (1, 4096, 5376, (64, 128), False),
-        (1, 2048, 5376, (64, 128), False),
-        (1, 1536, 4096, (64, 128), False),
+        # High-SM (188 SMs) K>=4096 short-row specialization takes
+        # precedence over the general one-row probe policy.
+        (1, 4096, 5376, (64, 64), False),
+        (1, 2048, 5376, (64, 64), False),
+        (1, 1536, 4096, (64, 64), False),
         (1, 1024, 5376, (64, 64), False),
-        (1, 512, 5376, (64, 32), True),
-        (1, 512, 4096, (64, 32), True),
+        (1, 512, 5376, (64, 64), False),
+        (1, 512, 4096, (64, 64), False),
         (1, 512, 1024, (64, 64), False),
         (2, 512, 5376, (64, 64), False),
     ],

@@ -14,27 +14,24 @@ WS = SOURCE.with_name("mixed_trellis_ws.py")
 @pytest.mark.parametrize("width", [1536, 3072])
 @pytest.mark.parametrize("prerotate", [False, True])
 def test_rotation_workspace_has_exact_capacity_and_retains_fc2_alias(rows, width, prerotate):
-    node = next(n for n in ast.parse(SOURCE.read_text()).body
-                if isinstance(n, ast.FunctionDef) and n.name == "_make_mixed_trellis_buffers")
-    node.returns = None
-    for arg in node.args.args + node.args.kwonlyargs:
-        arg.annotation = None
-    def allocate(shape, **kwargs):
-        return SimpleNamespace(shape=shape, dtype=kwargs["dtype"])
-    torch = SimpleNamespace(empty=allocate, zeros=allocate, float16="f16",
-                            bfloat16="bf16", float32="f32", int32="i32")
-    scope = dict(torch=torch, MixedTrellisBuffers=SimpleNamespace,
-                 max_packed_route_slots=lambda rows, block, experts: rows + experts * block,
-                 packed_gemm_scratch_elements=lambda **kw: 1)
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), "exec"), scope)
+    import torch
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import _make_mixed_trellis_buffers
+
+    # Meta tensors exercise the actual allocation/alias logic without materializing
+    # these multi-GiB capacity shapes or running a CUDA kernel.
     launch = SimpleNamespace(workspace_sms=None, size_m=rows, top_k=16,
                              direct_topk_routes=False, moe_block_size=64,
                              max_m_blocks=100000, intermediate_size=width,
                              hidden_size=3584, fused_input_rotation=False,
                              warp_specialized=True, ws_prerotate=prerotate,
+                             row_addresses=False,
                              topk_sum=SimpleNamespace(full_rotation_output_dtype="fp32"),
                              blocks_per_sm=1)
-    buffers = scope[node.name](launch, device="cpu", sms=170, route_num_experts=896)
+    buffers = _make_mixed_trellis_buffers(
+        launch, device=torch.device("meta"), sms=170, route_num_experts=896,
+    )
+    assert buffers.output.shape == (rows, 3584)
+    assert buffers.output.dtype == torch.float32
     assert buffers.fc2 is buffers.rotation_gate
     assert (buffers.rotation_up is not buffers.rotation_gate) == prerotate
     assert buffers.rotation_up.shape == (rows * 16, 3584)

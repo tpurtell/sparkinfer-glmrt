@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import pytest
 import torch
 
+from b12x.moe import fused_moe
+from b12x.preparation import PreparationSession, PreparedCall
+from b12x.preparation.types import require_prepared
 import b12x.moe.fused_moe._impl as tp_moe
 from b12x.moe.fused_moe._impl import (
     B12XFP4ExpertWeights,
@@ -148,13 +152,68 @@ def _make_sparse_binding(
     )
 
 
-def test_route_experts_fast_from_gate_weight_renormalizes() -> None:
+@contextmanager
+def _prepared_topk(*cases):
+    """Retain exact-M native route plans across graph capture and replay.
+
+    Cases provide the real test buffers and runtime controls. The preparation
+    requests describe their strides and optional tensors before compilation.
+    """
+    requests = []
+    for index, (logits, selected, ids, weights, controls) in enumerate(cases):
+        invocation = fused_moe.RouteTopKInvocation(
+            num_tokens=logits.shape[0], num_experts=logits.shape[1],
+            top_k=selected.shape[1], logits_dtype=str(logits.dtype).removeprefix("torch."),
+            score_func=controls.get("score_func", "softmax"),
+            renormalize=controls.get("renormalize", True),
+            routed_scaling_factor=controls.get("routed_scaling_factor", 1.0),
+            has_correction_bias=controls.get("correction_bias") is not None,
+            has_image_correction_bias=controls.get("image_correction_bias") is not None,
+            has_image_mask=controls.get("image_mask") is not None,
+            logits_row_stride=logits.stride(0), topk_row_stride=selected.stride(0),
+            ids_row_stride=ids.stride(0), weights_row_stride=weights.stride(0),
+        )
+        declaration = fused_moe.plan_route_topk(invocation)
+        def prepare_call(state, args=(logits, selected, ids, weights), kwargs=controls):
+            return PreparedCall(run=lambda: state.run(*args, **kwargs), owners=args)
+        requests.append(declaration.request(name=f"route-{index}", prepare_call=prepare_call))
+    with PreparationSession(device=cases[0][0].device, autotune=False, compile_workers=2) as session:
+        result = session.prepare(tuple(requests))
+        try:
+            yield tuple(request.plan for request in requests)
+        finally:
+            torch.cuda.synchronize(cases[0][0].device)
+            result.close()
+
+
+@contextmanager
+def _prepared_legacy_route(binding):
+    # The gate wrapper's own linear/bias projection is still the operation
+    # under test. Prepare only its route launcher, without fake expert math.
+    logits = binding.router_logits
+    if logits is None:
+        logits = binding.hidden_states @ binding.gate_weight.t()
+        if binding.gate_bias is not None:
+            logits = logits + binding.gate_bias
+    topk_shape = (logits.shape[0], binding.top_k)
+    selected = torch.empty(topk_shape, dtype=torch.float32, device=logits.device)
+    ids = torch.empty(topk_shape, dtype=torch.int32, device=logits.device)
+    weights = torch.empty_like(selected)
+    controls = {"renormalize": binding.renormalize, "score_func": binding.score_func}
+    with _prepared_topk((logits, selected, ids, weights, controls)) as (plan,):
+        yield require_prepared(plan, "moe.route_topk").launcher
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_route_experts_fast_from_gate_weight_renormalizes(device) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
     hidden_states = torch.tensor(
         [
             [1.0, 0.0],
             [0.0, 1.0],
         ],
-        dtype=torch.float32,
+        dtype=torch.float32, device=device,
     )
     gate_weight = torch.tensor(
         [
@@ -162,7 +221,7 @@ def test_route_experts_fast_from_gate_weight_renormalizes() -> None:
             [0.0, 10.0],
             [-1.0, -1.0],
         ],
-        dtype=torch.float32,
+        dtype=torch.float32, device=device,
     )
 
     binding = build_tp_moe_route_binding(
@@ -170,7 +229,12 @@ def test_route_experts_fast_from_gate_weight_renormalizes() -> None:
         top_k=2,
         gate_weight=gate_weight,
     )
-    routing = b12x_route_experts_fast(binding=binding)
+    if device == "cpu":
+        with pytest.raises(ValueError, match="prepared native routing requires CUDA"):
+            b12x_route_experts_fast(binding=binding)
+        return
+    with _prepared_legacy_route(binding) as launcher:
+        routing = b12x_route_experts_fast(binding=binding, route_topk_launcher=launcher)
 
     assert routing.router_logits is not None
     assert routing.topk_ids.dtype == torch.int32
@@ -183,7 +247,7 @@ def test_route_experts_fast_from_gate_weight_renormalizes() -> None:
                 [10.0, 0.0],
                 [10.0, 0.0],
             ],
-            dtype=torch.float32,
+            dtype=torch.float32, device=device,
         ),
         dim=-1,
     )
@@ -209,7 +273,12 @@ def test_route_experts_fast_without_renormalize_returns_topk_logits(device: str)
         router_logits=router_logits,
         renormalize=False,
     )
-    routing = b12x_route_experts_fast(binding=binding)
+    if device == "cpu":
+        with pytest.raises(ValueError, match="prepared native routing requires CUDA"):
+            b12x_route_experts_fast(binding=binding)
+        return
+    with _prepared_legacy_route(binding) as launcher:
+        routing = b12x_route_experts_fast(binding=binding, route_topk_launcher=launcher)
 
     assert routing.topk_ids.tolist() == [[1, 0]]
     torch.testing.assert_close(
@@ -218,16 +287,19 @@ def test_route_experts_fast_without_renormalize_returns_topk_logits(device: str)
     )
 
 
-def test_route_experts_fast_applies_gate_bias() -> None:
-    hidden_states = torch.tensor([[1.0, 0.0]], dtype=torch.float32)
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_route_experts_fast_applies_gate_bias(device) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    hidden_states = torch.tensor([[1.0, 0.0]], dtype=torch.float32, device=device)
     gate_weight = torch.tensor(
         [
             [0.0, 0.0],
             [1.0, 0.0],
         ],
-        dtype=torch.float32,
+        dtype=torch.float32, device=device,
     )
-    gate_bias = torch.tensor([5.0, 0.0], dtype=torch.float32)
+    gate_bias = torch.tensor([5.0, 0.0], dtype=torch.float32, device=device)
 
     binding = build_tp_moe_route_binding(
         hidden_states=hidden_states,
@@ -235,56 +307,54 @@ def test_route_experts_fast_applies_gate_bias() -> None:
         gate_weight=gate_weight,
         gate_bias=gate_bias,
     )
-    routing = b12x_route_experts_fast(binding=binding)
+    if device == "cpu":
+        with pytest.raises(ValueError, match="prepared native routing requires CUDA"):
+            b12x_route_experts_fast(binding=binding)
+        return
+    with _prepared_legacy_route(binding) as launcher:
+        routing = b12x_route_experts_fast(binding=binding, route_topk_launcher=launcher)
 
     assert routing.topk_ids.tolist() == [[0]]
-    torch.testing.assert_close(routing.router_logits, torch.tensor([[5.0, 1.0]]))
+    torch.testing.assert_close(routing.router_logits, torch.tensor([[5.0, 1.0]], device=device))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_sqrtsoftplus_top1_and_extreme_logits() -> None:
-    from b12x.moe.fused_moe import route_topk
-
     logits = torch.tensor(
         [[-80.0, -25.0, 0.0, 25.0, 80.0, 1000.0]], device="cuda"
     )
     # Force selection across softplus's tiny-value, transition, and linear regions.
-    for expert in range(6):
-        bias = torch.zeros(6, device="cuda")
-        bias[expert] = 100.0
-        selected_logits = torch.empty(1, 1, device="cuda")
-        ids = torch.empty(1, 1, dtype=torch.int32, device="cuda")
-        weights = torch.empty_like(selected_logits)
-        route_topk(
-            logits, selected_logits, ids, weights,
-            renormalize=True,
-            score_func="sqrtsoftplus",
-            correction_bias=bias,
-            routed_scaling_factor=1.5,
-        )
-        expected = torch.nn.functional.softplus(logits[:, expert : expert + 1]).sqrt() * 1.5
-        torch.testing.assert_close(ids, torch.full_like(ids, expert))
-        torch.testing.assert_close(selected_logits, logits[:, expert : expert + 1])
-        torch.testing.assert_close(weights, expected, rtol=2e-6, atol=0.0)
+    bias = torch.zeros(6, device="cuda")
+    selected_logits = torch.empty(1, 1, device="cuda")
+    ids = torch.empty(1, 1, dtype=torch.int32, device="cuda")
+    weights = torch.empty_like(selected_logits)
+    controls = dict(renormalize=True, score_func="sqrtsoftplus",
+                    correction_bias=bias, routed_scaling_factor=1.5)
+    with _prepared_topk((logits, selected_logits, ids, weights, controls)) as (plan,):
+        for expert in range(6):
+            bias.zero_()
+            bias[expert] = 100.0
+            fused_moe.route_topk(plan, logits, selected_logits, ids, weights, **controls)
+            expected = torch.nn.functional.softplus(logits[:, expert : expert + 1]).sqrt() * 1.5
+            torch.testing.assert_close(ids, torch.full_like(ids, expert))
+            torch.testing.assert_close(selected_logits, logits[:, expert : expert + 1])
+            torch.testing.assert_close(weights, expected, rtol=2e-6, atol=0.0)
+
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("score_func", ["softmax", "sqrtsoftplus"])
 def test_route_topk_ties_exclude_padded_and_selected_lanes(score_func: str) -> None:
-    from b12x.moe.fused_moe import route_topk
-
     # A 384-expert row is padded to 512. Real scores tie at -inf for the legacy
     # route and zero for sqrtsoftplus; padding must never win either selection.
     logits = torch.full((2, 384), -float("inf"), device="cuda")
     selected_logits = torch.empty(2, 6, device="cuda")
     ids = torch.empty(2, 6, dtype=torch.int32, device="cuda")
     weights = torch.empty_like(selected_logits)
-    route_topk(
-        logits, selected_logits, ids, weights,
-        renormalize=score_func == "sqrtsoftplus",
-        score_func=score_func,
-        routed_scaling_factor=1.5,
-    )
+    controls = dict(renormalize=score_func == "sqrtsoftplus",
+                    score_func=score_func, routed_scaling_factor=1.5)
+    with _prepared_topk((logits, selected_logits, ids, weights, controls)) as (plan,):
+        fused_moe.route_topk(plan, logits, selected_logits, ids, weights, **controls)
     expected_ids = torch.arange(383, 377, -1, dtype=torch.int32, device="cuda").expand(2, -1)
     torch.testing.assert_close(ids, expected_ids)
     torch.testing.assert_close(selected_logits, logits[:, :6])
@@ -294,8 +364,6 @@ def test_route_topk_ties_exclude_padded_and_selected_lanes(score_func: str) -> N
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_sqrtsoftplus_routing_graph_replays_modality_and_strided_outputs() -> None:
-    from b12x.moe.fused_moe import route_topk
-
     logits = torch.linspace(-6.0, 6.0, 384, device="cuda").repeat(7, 1)
     text_bias = torch.zeros(384, device="cuda")
     text_bias[:6] = 10.0
@@ -306,25 +374,28 @@ def test_sqrtsoftplus_routing_graph_replays_modality_and_strided_outputs() -> No
     ids = torch.empty(7, 8, dtype=torch.int32, device="cuda")[:, :6]
     weights = torch.empty(7, 10, device="cuda")[:, :6]
 
-    def launch(rows: int) -> None:
-        route_topk(
-            logits[:rows], selected_logits[:rows], ids[:rows], weights[:rows],
-            renormalize=True,
-            score_func="sqrtsoftplus",
-            correction_bias=text_bias,
-            image_correction_bias=image_bias,
-            image_mask=image_mask[:rows],
-            routed_scaling_factor=1.5,
+    def case(rows):
+        controls = dict(
+            renormalize=True, score_func="sqrtsoftplus",
+            correction_bias=text_bias, image_correction_bias=image_bias,
+            image_mask=image_mask[:rows], routed_scaling_factor=1.5,
         )
+        return (logits[:rows], selected_logits[:rows], ids[:rows], weights[:rows], controls)
 
-    launch(1)
-    launch(7)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        launch(7)
-    image_mask[1::2] = True
-    logits.add_(0.25)
-    graph.replay()
+    cases = (case(1), case(7))
+    with _prepared_topk(*cases) as plans:
+        def launch(index):
+            *buffers, controls = cases[index]
+            fused_moe.route_topk(plans[index], *buffers, **controls)
+
+        launch(0)
+        launch(1)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            launch(1)
+        image_mask[1::2] = True
+        logits.add_(0.25)
+        graph.replay()
     scores = torch.nn.functional.softplus(logits.float()).sqrt()
     selection = scores + torch.where(image_mask[:, None], image_bias, text_bias)
     expected_ids = selection.topk(6, dim=-1).indices
@@ -335,8 +406,11 @@ def test_sqrtsoftplus_routing_graph_replays_modality_and_strided_outputs() -> No
     torch.testing.assert_close(weights, expected_weights, rtol=2e-6, atol=1e-7)
 
 
-def test_sparse_moe_fp4_accepts_precomputed_router_logits() -> None:
-    hidden_states = torch.randn(2, 4)
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_sparse_moe_fp4_accepts_precomputed_router_logits(device) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    hidden_states = torch.randn(2, 4, device=device)
     experts = _make_experts(hidden_size=4)
     captured: dict[str, torch.Tensor | object] = {}
 
@@ -357,7 +431,7 @@ def test_sparse_moe_fp4_accepts_precomputed_router_logits() -> None:
             [0.5, 3.0, -1.0],
             [2.0, 0.5, 1.0],
         ],
-        dtype=torch.float32,
+        dtype=torch.float32, device=device,
     )
     binding = _make_sparse_binding(
         hidden_states,
@@ -366,11 +440,21 @@ def test_sparse_moe_fp4_accepts_precomputed_router_logits() -> None:
         router_logits=router_logits,
         return_routing=True,
     )
+    if device == "cpu":
+        with pytest.raises(ValueError, match="prepared native routing requires CUDA"):
+            b12x_sparse_moe_fp4(binding=binding)
+        return
+    route_binding = build_tp_moe_route_binding(
+        hidden_states=hidden_states, top_k=2, router_logits=router_logits,
+    )
+    # This remains a wiring test: native routing selects the original IDs and
+    # weights; expert launch is intentionally mocked by the existing test.
     with (
+        _prepared_legacy_route(route_binding) as launcher,
         patch.object(tp_moe, "build_tp_moe_fp4_binding", fake_build_tp_moe_fp4_binding),
         patch.object(tp_moe, "b12x_moe_fp4", fake_b12x_moe_fp4),
     ):
-        out, routing = b12x_sparse_moe_fp4(binding=binding)
+        out, routing = b12x_sparse_moe_fp4(binding=binding, route_topk_launcher=launcher)
 
     assert captured["a"] is hidden_states
     assert out.shape == hidden_states.shape
@@ -443,19 +527,20 @@ def test_sparse_moe_fp4_forwards_prepared_contract_and_launch_options() -> None:
 
 
 def test_moe_fp4_rejects_compressed_tensors_with_nvfp4() -> None:
-    from b12x.moe import fused_moe
-
     # Reject the incompatible numerical recipe before constructing execution
     # buffers; an incomplete hand-built run binding tests a different error.
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="A4 activations require ModelOpt NVFP4"):
         fused_moe.plan_weights(
-            quant_modes="nvfp4",
-            source_format="compressed_tensors",
-            activation="silu",
-            params_dtype=torch.bfloat16,
-            num_experts=4,
-            hidden_size=256,
-            intermediate_size=128,
+            source=fused_moe.PackedSource(
+                format=fused_moe.PackedSourceFormat.COMPRESSED_TENSORS_FP4,
+            ),
+            activation=fused_moe.ActivationSpec(
+                mode=fused_moe.ActivationMode.A4, nonlinearity="silu",
+                io_dtype=torch.bfloat16,
+            ),
+            geometry=fused_moe.MoEGeometry(
+                num_experts=4, hidden_size=256, intermediate_size=128,
+            ),
         )
 
 
