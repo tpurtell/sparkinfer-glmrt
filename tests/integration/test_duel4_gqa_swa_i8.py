@@ -31,14 +31,14 @@ CASES = [
     ("qwen38_dense", "full", 0),
 ]
 IDS = [f"{f}-{k}{w or ''}" for f, k, w in CASES]
-CTX, ENDS, CONC, Q = 6200, (6200, 2052, 700), 3, 8
+CTX, ENDS, CONC, Q = 6200, (6200, 2052, 400), 3, 8
 COS, REL, LSE = 0.9999, 0.015, 0.02
 
 
 def _case(family, kind, window, **kw):
     from duel4_gqa_swa_i8 import Case
 
-    return Case(family, kind, ctx=CTX if kind == "full" else 0, conc=CONC, window=window, arm="r2", **kw)
+    return Case(family, kind, ctx=CTX if kind == "full" else 0, conc=CONC, window=window, arm="r3", **kw)
 
 
 def _ends(kind):
@@ -79,7 +79,7 @@ def test_long_context_oracle(family):
     require_b12x()
     from duel4_gqa_swa_i8 import Case, compare
 
-    case = Case(family, "full", ctx=131072, conc=1, arm="r2")
+    case = Case(family, "full", ctx=131072, conc=1, arm="r3")
     case.out.fill_(float("nan"))
     case.launch(1, 2)
     torch.cuda.synchronize()
@@ -197,16 +197,40 @@ def test_spec_equals_decode_and_graph_replay(family, kind, window):
                                           split_chunk=geometry.get("split_chunk"))))
 
 
+@pytest.mark.parametrize("family", ["muse", "qwen38_dense"])
+def test_grid_depth_never_changes_bits(family):
+    """The launch depth only bounds the split CTAs; a launch too shallow for a row yields NaN."""
+    require_b12x()
+    case = _case(family, "full", 0)
+    lay = case.rows_layout(CONC, Q, ENDS)
+    need = [case.row_splits(p + 1) for p in lay["position_list"]]
+    tight = _run(case)
+    table = case.lse_table(CONC * Q)
+    lse_tight = None if table is None else [table[r, :case.lse_splits(p)].clone()
+                                            for r, p in enumerate(lay["position_list"])]
+    for depth in (max(need), max(need) + 3, case.cap, 0):
+        got = _run(case, depth=depth)
+        assert torch.equal(got, tight), (family, depth)
+        if lse_tight is not None:
+            table = case.lse_table(CONC * Q)
+            for r, p in enumerate(lay["position_list"]):
+                assert torch.equal(table[r, :case.lse_splits(p)], lse_tight[r]), (family, depth, r)
+    shallow = _run(case, depth=1)
+    deep = torch.tensor([n > 1 for n in need], device="cuda")
+    assert bool(deep.any()) and torch.isnan(shallow[deep]).all()
+    assert torch.equal(shallow[~deep], tight[~deep])
+
+
 @pytest.mark.parametrize("family", ["muse", "inkling2_small", "inkling2_mini", "qwen38_dense"])
 def test_split_boundary_coalescing_spec_decode(family):
     """8-aligned burst straddling a split-count increment matches Q=1 decode bit for bit."""
     require_b12x()
-    from duel4_gqa_swa_i8 import Case
+    from duel4_gqa_swa_i8 import Case, split_policy
 
-    chunk = 512 if family.startswith("inkling2") else 2048
+    chunk = 512 if family.startswith("inkling2") else split_policy(family, "r3")[1]
     # [chunk-4 .. chunk+3] has 4 tokens at splits=1 (positions chunk-4..chunk-1)
     # and 4 tokens at splits=2 (positions chunk..chunk+3) in one aligned burst!
-    case = Case(family, "full", ctx=chunk * 2 + 4, conc=2, arm="r2")
+    case = Case(family, "full", ctx=chunk * 2 + 4, conc=2, arm="r3")
     ends = (chunk + 4, chunk * 2 + 4)
     burst = case.out[:2 * 8]
     burst.fill_(float("nan"))
@@ -231,7 +255,7 @@ def test_swa_lo_tile_boundary_invariance(family):
     old_hist = d4.SWA_HISTORY
     d4.SWA_HISTORY = 4152
     try:
-        case = d4.Case(family, "swa", ctx=0, conc=2, window=4096, arm="r2")
+        case = d4.Case(family, "swa", ctx=0, conc=2, window=4096, arm="r3")
         case.out.fill_(float("nan"))
         case.launch(2, 8)
         torch.cuda.synchronize()

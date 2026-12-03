@@ -27,15 +27,30 @@ VERIFY_ROWS = (1, 2, 4, 8)
 SWA_HISTORY = 8192
 R1_MAX_SPLITS = 32
 R1_SPLIT_CHUNK = 2048
+R1_POLICY = (R1_MAX_SPLITS, R1_SPLIT_CHUNK)
+R2_POLICY = {"muse": (32, 1024), "qwen38_dense": (32, 512)}
+R3_POLICY = {"muse": (32, 1024), "qwen38_dense": (32, 512)}
 QWEN_DECODE_ROWS = 64
-SPLIT_ARMS = ("r1", "r2", "fable_r1", "neon_r2")
-ALL_ARMS = ("base", "r1", "r2", "neon_r1", "fable_r1", "neon_r2")
+SPLIT_ARMS = ("r1", "r2", "r3", "neon_r1", "fable_r1", "neon_r2", "fable_r2", "neon_r3")
+DEPTH_ARMS = ("r2", "r3", "fable_r2", "neon_r3")
+ALL_ARMS = ("base", "r1", "r2", "r3", "neon_r1", "fable_r1", "neon_r2", "fable_r2", "neon_r3")
+
+
+def split_policy(family: str, arm: str) -> tuple[int, int]:
+    """(max_splits, split_chunk) of split arms."""
+    if arm in ("r1", "neon_r1", "fable_r1", "neon_r2"):
+        override = json.loads(os.environ.get("B12X_DUEL4_R1", "{}"))
+        return tuple(override.get(family, R1_POLICY))
+    if arm == "fable_r2":
+        override = json.loads(os.environ.get("B12X_DUEL4_R2", "{}"))
+        return tuple(override.get(family, R2_POLICY.get(family, R1_POLICY)))
+    override = json.loads(os.environ.get("B12X_DUEL4_R3", os.environ.get("B12X_DUEL4_R2", "{}")))
+    return tuple(override.get(family, R3_POLICY.get(family, R1_POLICY)))
 
 
 def r1_policy(family: str) -> tuple[int, int]:
-    """(max_splits, split_chunk) of split arms; ``B12X_DUEL4_R1`` overrides per family."""
-    override = json.loads(os.environ.get("B12X_DUEL4_R1", "{}"))
-    return tuple(override.get(family, (R1_MAX_SPLITS, R1_SPLIT_CHUNK)))
+    """(max_splits, split_chunk) of r1-style split arms."""
+    return split_policy(family, "r1")
 
 
 def ring_rows_for(window: int) -> int:
@@ -64,7 +79,7 @@ def geometry(family: str):
 def build_program(family: str, kind: str, window: int, *, arm: str, max_splits: int | None = None,
                   split_chunk: int | None = None, fmt: str = "i8"):
     """Build the family's native decode program for ``arm``."""
-    policy = r1_policy(family)
+    policy = split_policy(family, arm)
     max_splits = policy[0] if max_splits is None else max_splits
     split_chunk = policy[1] if split_chunk is None else split_chunk
     split = (arm in SPLIT_ARMS) and max_splits > 1
@@ -107,7 +122,7 @@ class Case:
 
         self.family, self.kind, self.ctx, self.conc, self.window, self.arm = family, kind, ctx, conc, window, arm
         self.fmt = fmt
-        policy = r1_policy(family)
+        policy = split_policy(family, arm)
         max_splits = policy[0] if max_splits is None else max_splits
         split_chunk = policy[1] if split_chunk is None else split_chunk
         self.max_q, self.max_splits, self.split_chunk = max_q, max_splits, split_chunk
@@ -214,11 +229,20 @@ class Case:
                           first=(seq * q).to(torch.int32),
                           step=self.packed[SWA_HISTORY + step].contiguous())
         layout["tiles"] = torch.arange(rows, device=dev, dtype=torch.int32)
+        layout["position_list"] = positions.tolist()
         self._layouts[key] = layout
         return layout
 
+    def grid_depth(self, lay, start: int, stop: int) -> int:
+        """Split grid depth the host passes for rows ``[start, stop)``."""
+        if self.cap <= 1 or self.kind != "full":
+            return 1
+        if self.arm not in DEPTH_ARMS:
+            return self.max_splits
+        return max(self.row_splits(p + 1) for p in lay["position_list"][start:stop])
+
     def launch(self, conc: int, q: int, ctx=None, *, start: int = 0, stop: int | None = None,
-               out: torch.Tensor | None = None, alone: bool = False):
+               out: torch.Tensor | None = None, alone: bool = False, depth: int | None = None):
         """Launch rows ``[start, stop)`` of the ``(conc, q)`` layout."""
         lay = self.rows_layout(conc, q, ctx)
         stop = lay["rows"] if stop is None else stop
@@ -236,7 +260,7 @@ class Case:
         if f == "muse":
             if self.kind == "full":
                 p.launch(self.q[s], self.cache, lay["positions"][s], lay["row_table"][s], out[s], self.scratch,
-                         scalars=[n, self.pages, 1])
+                         scalars=[n, self.pages, self.grid_depth(lay, start, stop) if depth is None else depth])
             else:
                 p.launch(self.q[s], lay["step"][s], self.ring, lay["positions"][s], lay["slots"][s], first,
                          out[s], self.scratch, scalars=[n])
@@ -253,7 +277,7 @@ class Case:
                 b = min(stop, a + QWEN_DECODE_ROWS)
                 c = slice(a, b)
                 p.launch(self.q[c], self.cache, lay["positions"][c], lay["row_table"][c], out[c], self.scratch,
-                         scalars=[b - a, self.pages, self.max_splits if self._split_arm() else 1])
+                         scalars=[b - a, self.pages, self.grid_depth(lay, a, b) if depth is None else depth])
 
     def commit_ring(self, conc: int, q: int):
         """Write the burst records into each sequence's ring."""
@@ -350,24 +374,41 @@ class Case:
             outs[r], lses[r] = o, lse
         return outs, lses
 
+    def lse_stride(self) -> int:
+        """Splits per row in the program's LSE scratch table; 0 when it keeps none."""
+        if self.family.startswith("inkling2"):
+            return int(self.program.geometry.get("max_splits", 1)) if self.kind == "full" else 0
+        return self.cap if self.cap > 1 else 0
+
+    def lse_table(self, rows: int):
+        """Raw FP32 LSE ``[rows, stride, heads]`` left in scratch by the last launch of ``rows`` rows."""
+        stride = self.lse_stride()
+        if not stride or stride == 1 or (self.family == "qwen38_dense" and rows > QWEN_DECODE_ROWS):
+            return None
+        base = (rows * stride * self.heads * self.dim * 4 + 1023) // 1024 * 1024
+        return self.scratch[base:base + rows * stride * self.heads * 4].view(torch.float32).reshape(
+            rows, stride, self.heads)
+
+    def lse_splits(self, position: int) -> int:
+        """Splits of this row that hold an LSE in ``lse_table``."""
+        keys = position + 1
+        if self.kind == "swa":
+            keys = min(keys, self.window)
+        return self.row_splits(keys)
+
     def partial_lse(self, conc: int, q: int, ctx=None, rows: int | None = None):
         """Return merged natural-log LSE over splits from split scratch, or ``None``."""
         if self.family.startswith("inkling2") or self.cap <= 1:
             return None
         lay = self.rows_layout(conc, q, ctx)
         rows = lay["rows"] if rows is None else rows
-        if self.family == "qwen38_dense" and rows > QWEN_DECODE_ROWS:
+        lse = self.lse_table(rows)
+        if lse is None:
             return None
-        base = rows * self.cap * self.heads * self.dim * 4
-        base = (base + 1023) // 1024 * 1024
-        lse = self.scratch[base:base + rows * self.cap * self.heads * 4].view(torch.float32)
-        lse = lse.reshape(rows, self.cap, self.heads).double()
+        lse = lse.double()
         merged = torch.empty(rows, self.heads, dtype=torch.float64, device="cuda")
         for r in range(rows):
-            keys = int(lay["positions"][r]) + 1
-            if self.kind == "swa":
-                keys = min(keys, self.window)
-            merged[r] = torch.logsumexp(lse[r, :self.row_splits(keys)], 0)
+            merged[r] = torch.logsumexp(lse[r, :self.lse_splits(int(lay["positions"][r]))], 0)
         return merged
 
 
@@ -577,6 +618,8 @@ def drive_multi(arm_roots: dict[str, str], output: Path, *, families=FAMILIES, c
         pairs=pairs,
         target_ms=target_ms,
         r1_policy={family: r1_policy(family) for family in ("muse", "qwen38_dense")},
+        arm_policy={name: {family: split_policy(family, name) for family in ("muse", "qwen38_dense")}
+                    for name in arm_names if name in SPLIT_ARMS},
         nvml=[],
         inspect={},
     )
@@ -655,18 +698,35 @@ def drive_multi(arm_roots: dict[str, str], output: Path, *, families=FAMILIES, c
     return results
 
 
-def export(arm: str, output: Path, families=FAMILIES, windows=WINDOWS):
+def export(arm: str, output: Path, families=FAMILIES, windows=WINDOWS, target: int = 120):
     """CPU-only: compile and export every program of one arm, with resources and SASS."""
     from b12x._lib.aot_target import describe_target
 
-    describe_target(120)
+    describe_target(target)
     report = {}
     for group in plan(families, CONTEXTS[:1], windows):
         label = f"{group['family']}-{group['kind']}{group['window'] or ''}"
         report[label] = inspect(lambda: build_program(group["family"], group["kind"], group["window"], arm=arm),
                                 output / arm / label, keep_sass=True)
-        print("DUEL4_EXPORT " + json.dumps(dict(arm=arm, program=label, kernels=report[label])), flush=True)
+        print("DUEL4_EXPORT " + json.dumps(dict(arm=arm, target=target, program=label, kernels=report[label])), flush=True)
     (output / f"{arm}-programs.json").write_text(json.dumps(report, indent=1) + "\n")
+
+
+def sanitize():
+    """Small launches of every r3 program for compute-sanitizer."""
+    torch.backends.cuda.matmul.allow_tf32 = False
+    for group in plan(FAMILIES, (3000,), WINDOWS):
+        case = Case(group["family"], group["kind"], ctx=group["ctx"], conc=2, window=group["window"], arm="r3")
+        ends = (3000, 1500) if group["kind"] == "full" else None
+        for q in (1, 2, 8):
+            case.out.fill_(float("nan"))
+            case.launch(2, q, ends)
+            torch.cuda.synchronize()
+            if not bool(torch.isfinite(case.out[:2 * q]).all()):
+                raise SystemExit(f"non-finite output: {group} q={q}")
+        print("DUEL4_SANITIZE " + json.dumps(dict(**group, geometry_max_splits=case.program.geometry.get("max_splits"))),
+              flush=True)
+        del case
 
 
 def main():
@@ -695,14 +755,21 @@ def main():
     e.add_argument("--arm", choices=ALL_ARMS, required=True)
     e.add_argument("--path", action="append", default=[])
     e.add_argument("--output", type=Path, required=True)
-    e.add_argument("--policy", help="JSON per-family (max_splits, split_chunk) override, as B12X_DUEL4_R1")
+    e.add_argument("--target", type=int, default=120, choices=(120, 121))
+    e.add_argument("--families", nargs="+", default=list(FAMILIES))
+    e.add_argument("--policy", help="JSON per-family (max_splits, split_chunk) override")
+    sub.add_parser("sanitize")
     args = parser.parse_args()
-    if args.role == "export":
+    if args.role == "sanitize":
+        sanitize()
+    elif args.role == "export":
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
         if args.policy:
+            os.environ["B12X_DUEL4_R3"] = args.policy
+            os.environ["B12X_DUEL4_R2"] = args.policy
             os.environ["B12X_DUEL4_R1"] = args.policy
         sys.path[:0] = args.path
-        export(args.arm, args.output)
+        export(args.arm, args.output, families=tuple(args.families), target=args.target)
     elif args.role == "worker":
         sys.path[:0] = args.path
         worker(args.arm, args.expect_root)

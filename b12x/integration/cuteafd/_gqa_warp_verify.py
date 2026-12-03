@@ -8,21 +8,17 @@ from __future__ import annotations
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import BFloat16, Float32, Int32, Int64, Uint32, const_expr
+from cutlass import Float32, Int32, Int64, Uint32, const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import (
     fmax_f32,
-    ld_global_nc_f32,
     ld_global_nc_u32,
-    ld_global_nc_v4_u32,
     ldmatrix_m8n8x4_b16,
     ldmatrix_m8n8x4_trans_b16,
     mma_m16n8k16_f32_bf16,
     pack_f32x2_to_bfloat2,
-    shared_ptr_to_u32,
-    st_global_v4_u32,
     st_shared_f32,
     st_shared_u32,
 )
@@ -177,6 +173,75 @@ def load_q_regs_slice(
         for blk in cutlass.range_constexpr(blks):
             r_q1[blk] = ld_global_nc_u32(q_addr1 + Int64(blk * 32))
             r_q3[blk] = ld_global_nc_u32(q_addr1 + Int64(blk * 32 + 16))
+
+
+@cute.jit
+def load_q_regs_m0_slice(
+    q_ptr: Int64,
+    row0: Int64,
+    t_local0: Int32,
+    head0: Int32,
+    valid0: Int32,
+    tid: Int32,
+    r_q0: cute.Tensor,
+    r_q2: cute.Tensor,
+    heads: cutlass.Constexpr,
+    head_stride_elems: cutlass.Constexpr,
+    slice_elems: cutlass.Constexpr,
+    col_offset_elems: cutlass.Constexpr = 0,
+):
+    """Load an ``8 x slice_elems`` (``m0`` only) BF16 slice of Q directly into MMA A-fragment registers."""
+    blks: cutlass.Constexpr = slice_elems // 16
+    row_bytes: cutlass.Constexpr = head_stride_elems * 2
+    base_off = Int64(col_offset_elems * 2) + Int64(tid * Int32(4))
+    q_addr0 = q_ptr + ((row0 + Int64(t_local0)) * Int64(heads) + Int64(head0)) * Int64(row_bytes) + base_off
+    if valid0 != Int32(0):
+        for blk in cutlass.range_constexpr(blks):
+            r_q0[blk] = ld_global_nc_u32(q_addr0 + Int64(blk * 32))
+            r_q2[blk] = ld_global_nc_u32(q_addr0 + Int64(blk * 32 + 16))
+    else:
+        r_q0.fill(Uint32(0))
+        r_q2.fill(Uint32(0))
+
+
+@cute.jit
+def qk_bf16_swiz_warp_m0(
+    r_q0: cute.Tensor,
+    r_q2: cute.Tensor,
+    acc_s16: cute.Tensor,
+    sk_stage_addr: Int32,
+    b_row: Int32,
+    b_chunk: Int32,
+    d_elems: cutlass.Constexpr,
+):
+    """Compute ``8 x 64`` (``m0`` only) FP32 ``Q @ K^T`` into compact ``16``-elem ``acc_s16``."""
+    slabs: cutlass.Constexpr = d_elems // 32
+    row_bytes: cutlass.Constexpr = d_elems * 2
+    nt_step_bytes: cutlass.Constexpr = 8 * row_bytes
+    s_reg = [Float32(0.0) for _ in range(16)]
+    z = Float32(0.0)
+    u0 = Uint32(0)
+    for slab in cutlass.range_constexpr(slabs):
+        swiz_c = (Int32(slab * 4) + b_chunk) ^ b_row
+        base_addr = sk_stage_addr + b_row * Int32(row_bytes) + swiz_c * Int32(16)
+        k0, k1, k2, k3 = _ldmatrix_m8n8x4_b16_off(base_addr, 0)
+        kb0 = slab * 2
+        kb1 = slab * 2 + 1
+        for nt in cutlass.range_constexpr(8):
+            nk0, nk1, nk2, nk3 = k0, k1, k2, k3
+            if const_expr(nt < 7):
+                nk0, nk1, nk2, nk3 = _ldmatrix_m8n8x4_b16_off(base_addr, (nt + 1) * nt_step_bytes)
+            s_reg[nt * 2], s_reg[nt * 2 + 1], _, _ = mma_m16n8k16_f32_bf16(
+                s_reg[nt * 2], s_reg[nt * 2 + 1], z, z,
+                r_q0[kb0], u0, r_q2[kb0], u0, k0, k1,
+            )
+            s_reg[nt * 2], s_reg[nt * 2 + 1], _, _ = mma_m16n8k16_f32_bf16(
+                s_reg[nt * 2], s_reg[nt * 2 + 1], z, z,
+                r_q0[kb1], u0, r_q2[kb1], u0, k2, k3,
+            )
+            k0, k1, k2, k3 = nk0, nk1, nk2, nk3
+    for i in cutlass.range_constexpr(16):
+        acc_s16[i] = s_reg[i]
 
 
 @dsl_user_op
@@ -584,6 +649,7 @@ def online_softmax_pack_warp_n32_sp(
     scale_log2: Float32,
     o_nt_count: cutlass.Constexpr,
     o_base: cutlass.Constexpr = 0,
+    write_row1=True,
 ):
     """Online softmax over ``16 x 32`` ``acc_s``, store BF16 ``P`` into ``s_p``, return ``(m0, m1, l0, l1, a0, a1)``."""
     group_id = lane >> Int32(2)
@@ -643,9 +709,10 @@ def online_softmax_pack_warp_n32_sp(
         c_even = Int32(ks * 2)
         c_odd = Int32(ks * 2 + 1)
         st_shared_u32(row0_off + (c_even ^ swiz_row0) * Int32(16), pack_f32x2_to_bfloat2(p00, p01))
-        st_shared_u32(row1_off + (c_even ^ swiz_row1) * Int32(16), pack_f32x2_to_bfloat2(p10, p11))
         st_shared_u32(row0_off + (c_odd ^ swiz_row0) * Int32(16), pack_f32x2_to_bfloat2(q00, q01))
-        st_shared_u32(row1_off + (c_odd ^ swiz_row1) * Int32(16), pack_f32x2_to_bfloat2(q10, q11))
+        if write_row1:
+            st_shared_u32(row1_off + (c_even ^ swiz_row1) * Int32(16), pack_f32x2_to_bfloat2(p10, p11))
+            st_shared_u32(row1_off + (c_odd ^ swiz_row1) * Int32(16), pack_f32x2_to_bfloat2(q10, q11))
     l0_sum = l0_sum + s0_add
     l1_sum = l1_sum + s1_add
     return m0_max, m1_max, l0_sum, l1_sum, alpha0, alpha1
@@ -916,7 +983,7 @@ def pv_bf16_sp_swiz_warp_n64_slice(
 
 
 @cute.jit
-def online_softmax_pack_m0_n64_sp(
+def _online_softmax_pack_m0_n64_sp_impl(
     acc_s: cute.Tensor,
     sp_base: Int32,
     s_scale_base: Int32,
@@ -924,13 +991,14 @@ def online_softmax_pack_m0_n64_sp(
     m0_max: Float32,
     l0_sum: Float32,
     scale_log2: Float32,
+    stride: cutlass.Constexpr,
 ):
-    """Single-row (``m0`` only, ``8 x 64``) online softmax storing BF16 ``P`` to Swizzle<3,3,3> ``s_p``."""
+    """Shared implementation of single-row (``m0`` only, ``8 x 64``) online softmax into ``s_p``."""
     group_id = lane >> Int32(2)
     tid = lane & Int32(3)
     rm0 = fmax_f32(acc_s[0], acc_s[1])
     for nt in cutlass.range_constexpr(1, 8):
-        rm0 = fmax_f32(rm0, fmax_f32(acc_s[nt * 4], acc_s[nt * 4 + 1]))
+        rm0 = fmax_f32(rm0, fmax_f32(acc_s[nt * stride], acc_s[nt * stride + 1]))
     for off in (1, 2):
         rm0 = fmax_f32(rm0, cute.arch.shuffle_sync_bfly(rm0, offset=off))
 
@@ -951,10 +1019,10 @@ def online_softmax_pack_m0_n64_sp(
     for ks in cutlass.range_constexpr(4):
         nt0 = ks * 2
         nt1 = ks * 2 + 1
-        p00 = exp2_approx(acc_s[nt0 * 4] * scale_log2 - safe_m0)
-        p01 = exp2_approx(acc_s[nt0 * 4 + 1] * scale_log2 - safe_m0)
-        q00 = exp2_approx(acc_s[nt1 * 4] * scale_log2 - safe_m0)
-        q01 = exp2_approx(acc_s[nt1 * 4 + 1] * scale_log2 - safe_m0)
+        p00 = exp2_approx(acc_s[nt0 * stride] * scale_log2 - safe_m0)
+        p01 = exp2_approx(acc_s[nt0 * stride + 1] * scale_log2 - safe_m0)
+        q00 = exp2_approx(acc_s[nt1 * stride] * scale_log2 - safe_m0)
+        q01 = exp2_approx(acc_s[nt1 * stride + 1] * scale_log2 - safe_m0)
         s0_add = s0_add + (p00 + p01) + (q00 + q01)
         c_even = Int32(ks * 2)
         c_odd = Int32(ks * 2 + 1)
@@ -962,6 +1030,38 @@ def online_softmax_pack_m0_n64_sp(
         st_shared_u32(row0_off + (c_odd ^ swiz_row) * Int32(16), pack_f32x2_to_bfloat2(q00, q01))
     l0_sum = l0_sum + s0_add
     return m0_max, l0_sum
+
+
+@cute.jit
+def online_softmax_pack_m0_n64_sp(
+    acc_s: cute.Tensor,
+    sp_base: Int32,
+    s_scale_base: Int32,
+    lane: Int32,
+    m0_max: Float32,
+    l0_sum: Float32,
+    scale_log2: Float32,
+):
+    """Single-row (``m0`` only, ``8 x 64``) online softmax storing BF16 ``P`` to Swizzle<3,3,3> ``s_p``."""
+    return _online_softmax_pack_m0_n64_sp_impl(
+        acc_s, sp_base, s_scale_base, lane, m0_max, l0_sum, scale_log2, 4
+    )
+
+
+@cute.jit
+def online_softmax_pack_m0_n64_sp_16(
+    acc_s16: cute.Tensor,
+    sp_base: Int32,
+    s_scale_base: Int32,
+    lane: Int32,
+    m0_max: Float32,
+    l0_sum: Float32,
+    scale_log2: Float32,
+):
+    """Compact 16-elem ``acc_s`` single-row (``m0`` only, ``8 x 64``) online softmax into ``s_p``."""
+    return _online_softmax_pack_m0_n64_sp_impl(
+        acc_s16, sp_base, s_scale_base, lane, m0_max, l0_sum, scale_log2, 2
+    )
 
 
 @cute.jit
@@ -976,22 +1076,26 @@ def pv_bf16_sp_m0_swiz_warp_slice(
     blk_base: Int32,
     d_elems: cutlass.Constexpr,
     slice_blks: cutlass.Constexpr,
+    p_bottom_zeroed: cutlass.Constexpr = False,
 ):
     """Single-row (``m0`` only) shared-P BF16 ``P @ V`` over a ``slice_blks * 16`` slice of ``V``."""
     row_bytes: cutlass.Constexpr = d_elems * 2
     o_elems: cutlass.Constexpr = slice_blks * 4
     o_reg = [acc_o[i] for i in range(o_elems)]
-    sp_row = lane & Int32(7)
+    sp_row = lane & Int32(15 if p_bottom_zeroed else 7)
     sp_col_half = lane >> Int32(4)
+    sp_swiz_row = sp_row & Int32(7)
     z = Float32(0.0)
     u0 = Uint32(0)
     v_row_base = sv_base + v_row * Int32(row_bytes)
     v_addrs = [v_row_base + ((blk_base * Int32(2) + Int32(b * 2) + v_chunk) ^ v_row_lo) * Int32(16) for b in range(slice_blks)]
     for ks in cutlass.range_constexpr(4):
         p_col_chunk = Int32(ks * 2) + sp_col_half
-        a0, _, a2, _ = _ldmatrix_m8n8x4_b16_off(
-            sp_base + sp_row * Int32(128) + (p_col_chunk ^ sp_row) * Int32(16), 0
+        a0, a1, a2, a3 = _ldmatrix_m8n8x4_b16_off(
+            sp_base + sp_row * Int32(128) + (p_col_chunk ^ sp_swiz_row) * Int32(16), 0
         )
+        pa1 = a1 if const_expr(p_bottom_zeroed) else u0
+        pa3 = a3 if const_expr(p_bottom_zeroed) else u0
         ks_byte_off = ks * 16 * row_bytes
         v0, v1, v2, v3 = _ldmatrix_m8n8x4_trans_b16_off(v_addrs[0], ks_byte_off)
         for blk in cutlass.range_constexpr(slice_blks):
@@ -1000,11 +1104,11 @@ def pv_bf16_sp_m0_swiz_warp_slice(
                 nv0, nv1, nv2, nv3 = _ldmatrix_m8n8x4_trans_b16_off(v_addrs[blk + 1], ks_byte_off)
             n0 = blk * 2
             o_reg[n0 * 2], o_reg[n0 * 2 + 1], _, _ = mma_m16n8k16_f32_bf16(
-                o_reg[n0 * 2], o_reg[n0 * 2 + 1], z, z, a0, u0, a2, u0, v0, v1,
+                o_reg[n0 * 2], o_reg[n0 * 2 + 1], z, z, a0, pa1, a2, pa3, v0, v1,
             )
             n1 = blk * 2 + 1
             o_reg[n1 * 2], o_reg[n1 * 2 + 1], _, _ = mma_m16n8k16_f32_bf16(
-                o_reg[n1 * 2], o_reg[n1 * 2 + 1], z, z, a0, u0, a2, u0, v2, v3,
+                o_reg[n1 * 2], o_reg[n1 * 2 + 1], z, z, a0, pa1, a2, pa3, v2, v3,
             )
             v0, v1, v2, v3 = nv0, nv1, nv2, nv3
     for i in cutlass.range_constexpr(o_elems):
