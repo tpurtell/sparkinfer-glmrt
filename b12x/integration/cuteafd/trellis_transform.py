@@ -28,7 +28,7 @@ from __future__ import annotations
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import Float16, Float32, Int32, Int64
+from cutlass import BFloat16, Float16, Float32, Int32, Int64
 from cuda.bindings import driver as cuda
 
 from ._common import Operand, Scalar, compile_program
@@ -37,8 +37,9 @@ from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 
 
 class _Transform:
-    def __init__(self, features, max_rows, ingress):
+    def __init__(self, features, max_rows, ingress, relu2=False):
         self.features, self.max_rows, self.ingress = features, max_rows, ingress
+        self.relu2 = relu2
         self.blocks = features // 128
 
     @cute.jit
@@ -75,6 +76,14 @@ class _Transform:
             h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
             if cutlass.const_expr(not self.ingress):
                 h0, h1, h2, h3 = h0*s0, h1*s1, h2*s2, h3*s3
+            if cutlass.const_expr(self.relu2):
+                # The upstream linear first returns BF16; activation is squared
+                # in F32 from that BF16 value, then stored as BF16.
+                h0 = cutlass.max(BFloat16(h0).to(Float32), Float32(0.0))
+                h1 = cutlass.max(BFloat16(h1).to(Float32), Float32(0.0))
+                h2 = cutlass.max(BFloat16(h2).to(Float32), Float32(0.0))
+                h3 = cutlass.max(BFloat16(h3).to(Float32), Float32(0.0))
+                h0, h1, h2, h3 = _mul(h0,h0), _mul(h1,h1), _mul(h2,h2), _mul(h3,h3)
             y[offset], y[offset + Int64(1)] = h0.to(y.element_type), h1.to(y.element_type)
             y[offset + Int64(2)], y[offset + Int64(3)] = h2.to(y.element_type), h3.to(y.element_type)
             if cutlass.const_expr(self.ingress):
