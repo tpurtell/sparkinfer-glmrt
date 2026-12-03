@@ -12,9 +12,11 @@
     (`multiply_prefill_x64` maps remaining full tiles to four quarters in its
     half-M form). `multiply_prefill_128x96` computes its piece origin
     arithmetically where it is used and exports with STACK 0.
-  - RTX PRO 6000, interleaved against the previous routes: 1.06-1.26x at
-    2048-4096 rows for the newly routed projections, 1.2-1.8x at 256 rows for
-    projections already on the body, decode rows unchanged (identical SASS).
+  - RTX PRO 6000, interleaved against the previous routes over 52 shapes:
+    rows 128-4096 are 1.07x (ERNIE) and 1.08x (GLM Flash, GLM 5.3, Kimi, Muse,
+    K6) by geomean, 1.07-1.24x at 2752-4096 rows for most newly routed
+    projections and up to 1.65x at 256 rows for projections already on the
+    body; decode rows are unchanged (identical SASS, 1.000x geomean).
 
 - MUL1 dense-core trellis parity with MCG across K6/K8 prefill and decode
   (tracking tpurtell/cuteafd#2937):
