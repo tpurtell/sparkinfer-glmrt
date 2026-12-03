@@ -1461,6 +1461,20 @@ def test_ernie55_router_fp64_multiscale_ties_invariance_graph() -> None:
             assert torch.equal(rids[:r], ms_ids)
             torch.testing.assert_close(rwts[:r], ms_wts, atol=1e-6, rtol=1e-6)
 
+        # Around 2**25 the final FP32 addition collapses two distinct bias
+        # values for any shared raw score in (1, 2). The higher bias must win.
+        rraw = (rx[:1].double() @ rw0.double().T).sigmoid() + (rx[:1].double() @ rw1.double().T).sigmoid()
+        source = int(rraw.argmax())
+        assert 1 < rraw[0, source] < 2
+        cloned0 = rw0[source].expand_as(rw0).contiguous()
+        cloned1 = rw1[source].expand_as(rw1).contiguous()
+        near_bias = torch.full_like(rbias, float(2**25 - 2))
+        near_bias[1::2] = float(2**25)
+        p_rtr.launch(rx[:1], cloned0, cloned1, near_bias, rscale, rids, rwts, rscr, scalars=(1,))
+        ref_ids, ref_wts = _oracle_fp64(rx[:1], cloned0, cloned1, near_bias, rscale)
+        assert torch.equal(rids[:1], ref_ids)
+        torch.testing.assert_close(rwts[:1], ref_wts, atol=1e-6, rtol=1e-6)
+
         x_can = torch.randn(64, 4096, dtype=torch.bfloat16, device=dev)
         x_can[:, :2048] = 40.0
         x_can[:, 2048:] = -40.0
