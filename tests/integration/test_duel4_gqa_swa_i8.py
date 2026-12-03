@@ -256,7 +256,13 @@ def test_grid_depth_never_changes_bits(family):
     case = _case(family, "full", 0)
     lay = case.rows_layout(CONC, Q, ENDS)
     need = [case.row_splits(p + 1) for p in lay["position_list"]]
+    # Run the supported too-shallow launch before any full launch has
+    # initialized absent split records. Intended for initcheck as well.
+    shallow = _run(case, depth=1)
+    deep = torch.tensor([n > 1 for n in need], device="cuda")
+    assert bool(deep.any()) and torch.isnan(shallow[deep]).all()
     tight = _run(case)
+    assert torch.equal(shallow[~deep], tight[~deep])
     table = case.lse_table(CONC * Q)
     lse_tight = None if table is None else [table[r, :case.lse_splits(p)].clone()
                                             for r, p in enumerate(lay["position_list"])]
@@ -267,10 +273,6 @@ def test_grid_depth_never_changes_bits(family):
             table = case.lse_table(CONC * Q)
             for r, p in enumerate(lay["position_list"]):
                 assert torch.equal(table[r, :case.lse_splits(p)], lse_tight[r]), (family, depth, r)
-    shallow = _run(case, depth=1)
-    deep = torch.tensor([n > 1 for n in need], device="cuda")
-    assert bool(deep.any()) and torch.isnan(shallow[deep]).all()
-    assert torch.equal(shallow[~deep], tight[~deep])
 
 
 @pytest.mark.parametrize("family", ["muse", "inkling2_small", "inkling2_mini", "qwen38_dense"])
@@ -365,6 +367,45 @@ def test_big_pool_offsets(family, kind, window):
                                           first_unit=bias, byte_offset=bias * unit * high.width)))
     del high
     torch.cuda.empty_cache()
+
+
+@pytest.mark.parametrize("family", ["muse", "qwen38_dense"])
+def test_multiple_page_mismatches_preserve_rows(family):
+    """Warm verify and serial rows agree even when adjacent page tables diverge."""
+    require_b12x()
+
+    def run(case):
+        lay = case.rows_layout(CONC, Q, ENDS)
+        row0, row1 = lay["row_table"][:2]
+        assert torch.equal(row0, row1)
+        # Preserve first and last page; use two different live interior
+        # pages from the real benchmark fixture. Two threads detect a
+        # mismatch, including in the previous-row leader test.
+        row1[1:3] = row1[1:3].flip(0)
+        assert int((row0 != row1).sum()) == 2
+        burst = _run(case)
+        serial = torch.empty_like(burst)
+        for r in range(CONC * Q):
+            case.launch(CONC, Q, ENDS, start=r, stop=r + 1, out=serial)
+        torch.cuda.synchronize()
+        assert torch.isfinite(burst).all()
+        assert torch.equal(burst, serial)
+        return burst
+
+    low = _case(family, "full", 0)
+    assert low.pages >= 4
+    want = run(low)
+    page_bytes = 64 * low.width
+    # Same canonical fixture over a relocated physical pool, past 2^32
+    # bytes; independent of the actual page order or GPU architecture.
+    bias = ((1 << 32) + (256 << 20) + page_bytes - 1) // page_bytes
+    del low
+    torch.cuda.empty_cache()
+    high = _case(family, "full", 0, page_bias=bias)
+    assert bias * 64 * high.width >= (1 << 32) + (256 << 20)
+    sentinel = high.cache[0].clone()
+    assert torch.equal(run(high), want)
+    assert torch.equal(high.cache[0], sentinel)
 
 
 def test_dense_qwen_inactive_row_is_zero():
