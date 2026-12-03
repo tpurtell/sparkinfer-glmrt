@@ -4982,6 +4982,31 @@ class NativeTrellisLinear:
                             r1_addr, n * 32, grand[m_local, n, 2], grand[m_local, n, 3],
                         )
 
+    @cute.jit
+    def _prefill_128x96_origin(self, k: Int32, m_split: Int32, part_96_groups: Int32,
+                               n96_full: Int32, m_main: Int32):
+        """First row and column of 128x96 piece ``k``: the partial 96 row, the full 96 rows, then the tail.
+
+        Selected arithmetically and computed where it is used (producers before the K loop,
+        consumers after it): a branch-assigned value held across the consumer loop is kept in
+        a stack slot.
+        """
+        n128 = self.n // 128
+        g_per_row = n128 // 3
+        n_rem = n128 - 3 * g_per_row
+        row_96_tiles = max(4 * g_per_row, 1)
+        part_96_tiles = part_96_groups * Int32(4)
+        in_part = (k < part_96_tiles).to(Int32)
+        in_full = (k < n96_full).to(Int32) - in_part
+        in_tail = Int32(1) - in_part - in_full
+        j = k - part_96_tiles
+        m0 = (in_part * m_split + in_full * (m_split + Int32(1) + j // Int32(row_96_tiles))
+              + in_tail * m_main) * Int32(128)
+        col0 = (in_part * ((Int32(n128) - part_96_groups * Int32(3)) * Int32(128) + k * Int32(96))
+                + in_full * (Int32(n_rem * 128) + (j % Int32(row_96_tiles)) * Int32(96))
+                + in_tail * ((k - n96_full) * Int32(96)))
+        return m0, col0
+
     @cute.kernel
     def multiply_prefill_128x96(
         self,
@@ -5010,22 +5035,9 @@ class NativeTrellisLinear:
                 _mbar_init(bar_empty + Int32(8 * s), Int32(_WS_CONSUMER_THREADS))
             _fence_mbar_init()
         cute.arch.sync_threads()
-        n128 = self.n // 128
-        g_per_row = n128 // 3
-        n_rem = n128 - 3 * g_per_row
-        row_96_tiles = 4 * g_per_row
-        part_96_tiles = part_96_groups * Int32(4)
-        m0 = m_main * Int32(128)
-        col0 = (k - n96_full) * Int32(96)
-        if k < part_96_tiles:
-            m0 = m_split * Int32(128)
-            col0 = (Int32(n128) - part_96_groups * Int32(3)) * Int32(128) + k * Int32(96)
-        elif k < n96_full:
-            j = k - part_96_tiles
-            m0 = (m_split + Int32(1) + j // Int32(row_96_tiles)) * Int32(128)
-            col0 = Int32(n_rem * 128) + (j % Int32(row_96_tiles)) * Int32(96)
         if tid >= Int32(_WS_CONSUMER_THREADS):
             cute.arch.warpgroup_reg_dealloc(_WS_PRODUCER_REGS)
+            m0, col0 = self._prefill_128x96_origin(k, m_split, part_96_groups, n96_full, m_main)
             ptid = tid - Int32(_WS_CONSUMER_THREADS)
             pw = ptid >> Int32(5)
             lane = ptid & Int32(31)
@@ -5247,6 +5259,7 @@ class NativeTrellisLinear:
                                 total[m_local, n, 3] = add_rn_f32(s3, total[m_local, n, 3])
             lane_out = tid & Int32(31)
             cw_out = tid >> Int32(5)
+            m0, col0 = self._prefill_128x96_origin(k, m_split, part_96_groups, n96_full, m_main)
             row_base = m0 + (cw_out >> Int32(2)) * Int32(64) + (lane_out >> Int32(2))
             col_base = col0 + (cw_out & Int32(3)) * Int32(24) + (lane_out & Int32(3)) * Int32(2)
             out_col_base = output_ptr + col_base.to(Int64) * Int64(4)
