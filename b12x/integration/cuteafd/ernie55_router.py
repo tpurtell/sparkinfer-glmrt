@@ -19,8 +19,7 @@ is strictly bitwise identical across all batch widths ``M = 1..4096``:
 * ``rows <= 16``:   ``_DualRouterProjSmall(tile_m=16, tile_n_exp=4, stages=3)`` (4 parallel K-warps)
 * ``rows <= 32``:   ``_DualRouterProjSmall(tile_m=16, tile_n_exp=8, stages=3)``
 * ``rows <= 80``:   ``_DualRouterProjSmall(tile_m=16, tile_n_exp=16, stages=2)``
-* ``rows <= 1024``: ``_DualRouterProjMid(tile_m=64, tile_n_exp=16, warp=(2,4), stages=3)`` (2 CTAs/SM)
-* ``rows > 1024``:  ``_DualRouterProjLarge(tile_m=64, tile_n_exp=32, warp=(4,4), stages=3)`` (collaborative SMEM split + ``ldmatrix.x4``)
+* ``rows > 80``: ``_DualRouterProjMid(tile_m=64, tile_n_exp=16, warp=(2,4), stages=3)`` (2 CTAs/SM)
 * Epilogue:         ``_DualRouterSelect`` (128-thread PDL-overlapped top-10 selector)
 
 No live request quantity enters any compile or cache key.
@@ -43,14 +42,12 @@ from b12x._lib.intrinsics import (
     div_rn_f32,
     fmax_f32,
     ld_shared_v2_u32,
-    ld_shared_v4_u32,
     ldmatrix_m8n8x4_b16,
     pack_f32x2_to_bfloat2,
     shared_ptr_to_u32,
     st_global_f32,
     st_global_v2_f32,
     st_shared_u32,
-    st_shared_v4_u32,
     u32_as_f32,
 )
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
@@ -158,20 +155,37 @@ def _split_f32x2_to_3x_bf16x2(wa: Float32, wb: Float32):
     return p0, p1, p2
 
 
-@cute.jit
-def _split_f32x4_to_3x_bf16x4(u0: Uint32, u1: Uint32, u2: Uint32, u3: Uint32):
-    p0a, p1a, p2a = _split_f32x2_to_3x_bf16x2(u32_as_f32(u0), u32_as_f32(u1))
-    p0b, p1b, p2b = _split_f32x2_to_3x_bf16x2(u32_as_f32(u2), u32_as_f32(u3))
-    return (p0a, p0b), (p1a, p1b), (p2a, p2b)
+@dsl_user_op
+def _kahan_pair(a, b, ca, cb, sa, sb, *, loc=None, ip=None):
+    """Update two independent FP32 sums together on SM120/121."""
+    out = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * 4),
+        [Float32(v).ir_value(loc=loc, ip=ip) for v in (a, b, ca, cb, sa, sb)],
+        """{
+            .reg .b64 acc, compensation, segment, y, total, delta;
+            mov.b64 acc, {$4, $5};
+            mov.b64 compensation, {$6, $7};
+            mov.b64 segment, {$8, $9};
+            sub.rn.f32x2 y, segment, compensation;
+            add.rn.f32x2 total, acc, y;
+            sub.rn.f32x2 delta, total, acc;
+            sub.rn.f32x2 compensation, delta, y;
+            mov.b64 {$0, $1}, total;
+            mov.b64 {$2, $3}, compensation;
+        }""",
+        "=f,=f,=f,=f,f,f,f,f,f,f", has_side_effects=False, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), out, [i], loc=loc, ip=ip)) for i in range(4))
 
 
 @cute.jit
 def _fold_kahan_k64(seg0: cute.Tensor, a0: cute.Tensor, c0: cute.Tensor, frags: cutlass.Constexpr):
-    for i in cutlass.range_constexpr(frags):
-        y = seg0[i] - c0[i]
-        t = a0[i] + y
-        c0[i] = (t - a0[i]) - y
-        a0[i] = t
+    for pair in cutlass.range_constexpr(frags // 2):
+        i = 2 * pair
+        a0[i], a0[i + 1], c0[i], c0[i + 1] = _kahan_pair(
+            a0[i], a0[i + 1], c0[i], c0[i + 1], seg0[i], seg0[i + 1]
+        )
 
 
 @cute.jit
@@ -654,260 +668,23 @@ class _DualRouterProjMid:
                     st_global_v2_f32(scratch_addr + Int64(r1) * Int64(4096) + off_c, v2, v3)
 
 
-class _DualRouterProjLarge:
-    """Large-M fused projection (64x32 experts, 4x4 warps, collaborative SMEM split + ldmatrix.x4)."""
-
-    def __init__(self, *, tile_m: int = 64, tile_n_exp: int = 32, warp_m: int = 4, warp_n: int = 4,
-                 stages: int = 3, use_pdl: bool = True):
-        self.tile_m = int(tile_m)
-        self.tile_n_exp = int(tile_n_exp)
-        self.bn = 2 * self.tile_n_exp
-        self.warp_m = int(warp_m)
-        self.warp_n = int(warp_n)
-        self.warps = self.warp_m * self.warp_n
-        self.threads = self.warps * 32
-        self.stages = int(stages)
-        self.use_pdl = bool(use_pdl)
-        self.warp_rows = self.tile_m // self.warp_m
-        self.warp_cols = self.bn // self.warp_n
-        self.m_tiles = self.warp_rows // 16
-        self.n_tiles = self.warp_cols // 8
-        self.n_pairs = self.n_tiles // 2
-        self.frags = self.m_tiles * self.n_tiles * 4
-        self.sa_stage_bytes = self.tile_m * 128
-        self.sw_stage_bytes = self.bn * 256
-        self.b_pass_bytes = self.bn * 128
-        self.sa_total_bytes = self.stages * self.sa_stage_bytes
-        self.sw_total_bytes = self.stages * self.sw_stage_bytes
-        self.sb_total_bytes = 3 * self.b_pass_bytes
-
-    def _storage(self):
-        class Storage:
-            pass
-
-        Storage.__annotations__ = {
-            "sA": cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, self.sa_total_bytes], 128],
-            "sW": cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, self.sw_total_bytes], 128],
-            "sB": cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, self.sb_total_bytes], 128],
-        }
-        return cute.struct(Storage)
-
-    @cute.jit
-    def __call__(self, x: cute.Pointer, w0: cute.Pointer, w1: cute.Pointer,
-                 scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        grid_m = (rows + Int32(self.tile_m - 1)) // Int32(self.tile_m)
-        grid_n = _EXPERTS // self.tile_n_exp
-        self.kernel(
-            Int64(x.toint()), Int64(w0.toint()), Int64(w1.toint()), Int64(scratch.toint()), rows,
-        ).launch(grid=(grid_n, grid_m, 1), block=(self.threads, 1, 1), use_pdl=self.use_pdl, stream=stream)
-
-    @cute.jit
-    def _load_stage(self, sa_addr: Int32, sw_addr: Int32, x_tile: Int64, w0_tile: Int64,
-                    w1_tile: Int64, k_block: Int32, live_rows: Int32, tidx: Int32):
-        k_elem = Int64(k_block) * Int64(64)
-        a_chunks = self.tile_m * 8
-        for q in cutlass.range_constexpr(_ceil_div(a_chunks, self.threads)):
-            idx = tidx + Int32(q * self.threads)
-            if idx < Int32(a_chunks):
-                row = idx >> Int32(3)
-                chunk = idx & Int32(7)
-                swz_chunk = chunk ^ (row & Int32(7))
-                dst = sa_addr + row * Int32(128) + swz_chunk * Int32(16)
-                if row < live_rows:
-                    src = x_tile + Int64(row) * Int64(_HIDDEN * 2) + (k_elem + Int64(chunk * 8)) * Int64(2)
-                    cp_async4_shared_global(dst, src)
-                else:
-                    for z in cutlass.range_constexpr(4):
-                        st_shared_u32(dst + Int32(4 * z), Uint32(0))
-        w_chunks = self.bn * 16
-        for q in cutlass.range_constexpr(_ceil_div(w_chunks, self.threads)):
-            idx = tidx + Int32(q * self.threads)
-            if idx < Int32(w_chunks):
-                row = idx >> Int32(4)
-                chunk = idx & Int32(15)
-                dst = sw_addr + row * Int32(256) + chunk * Int32(16)
-                if row < Int32(self.tile_n_exp):
-                    src = w0_tile + Int64(row) * Int64(_HIDDEN * 4) + (k_elem + Int64(chunk * 4)) * Int64(4)
-                    cp_async4_shared_global(dst, src)
-                else:
-                    src = w1_tile + Int64(row - Int32(self.tile_n_exp)) * Int64(_HIDDEN * 4) + (k_elem + Int64(chunk * 4)) * Int64(4)
-                    cp_async4_shared_global(dst, src)
-        cute.arch.cp_async_commit_group()
-
-    @cute.kernel
-    def kernel(self, x_addr: Int64, w0_addr: Int64, w1_addr: Int64, scratch_addr: Int64, rows: Int32):
-        n_tile = Int32(cute.arch.block_idx()[0])
-        m_tile = Int32(cute.arch.block_idx()[1])
-        tidx = Int32(cute.arch.thread_idx()[0])
-        warp_id = tidx >> Int32(5)
-        lane = tidx & Int32(31)
-        wm = warp_id // Int32(self.warp_n)
-        wn = warp_id % Int32(self.warp_n)
-        mat = lane >> Int32(3)
-        mrow = lane & Int32(7)
-        g = lane >> Int32(2)
-        j = lane & Int32(3)
-
-        smem = cutlass_utils.SmemAllocator()
-        storage = smem.allocate(self._storage())
-        sa_base = shared_ptr_to_u32(storage.sA.data_ptr())
-        sw_base = shared_ptr_to_u32(storage.sW.data_ptr())
-        sb_base = shared_ptr_to_u32(storage.sB.data_ptr())
-
-        row0 = m_tile * Int32(self.tile_m)
-        live_rows = rows - row0
-        if live_rows > Int32(self.tile_m):
-            live_rows = Int32(self.tile_m)
-        exp0 = n_tile * Int32(self.tile_n_exp)
-        x_tile = x_addr + Int64(row0) * Int64(_HIDDEN * 2)
-        w0_tile = w0_addr + Int64(exp0) * Int64(_HIDDEN * 4)
-        w1_tile = w1_addr + Int64(exp0) * Int64(_HIDDEN * 4)
-
-        tot_hi = cute.make_rmem_tensor((self.frags,), Float32)
-        tot_lo = cute.make_rmem_tensor((self.frags,), Float32)
-        tot1 = cute.make_rmem_tensor((self.frags,), Float32)
-        tot2 = cute.make_rmem_tensor((self.frags,), Float32)
-        a0 = cute.make_rmem_tensor((self.frags,), Float32)
-        c0 = cute.make_rmem_tensor((self.frags,), Float32)
-        a1 = cute.make_rmem_tensor((self.frags,), Float32)
-        a2 = cute.make_rmem_tensor((self.frags,), Float32)
-        seg0 = cute.make_rmem_tensor((self.frags,), Float32)
-        for i in cutlass.range_constexpr(self.frags):
-            tot_hi[i] = Float32(0.0); tot_lo[i] = Float32(0.0); tot1[i] = Float32(0.0); tot2[i] = Float32(0.0)
-
-        for pre in cutlass.range_constexpr(self.stages - 1):
-            self._load_stage(
-                sa_base + Int32(pre * self.sa_stage_bytes),
-                sw_base + Int32(pre * self.sw_stage_bytes),
-                x_tile, w0_tile, w1_tile, Int32(pre), live_rows, tidx,
-            )
-
-        swz_m = mrow & Int32(7)
-        xa = cute.make_rmem_tensor((4 * self.m_tiles,), Uint32)
-        xb0 = cute.make_rmem_tensor((4 * self.n_pairs,), Uint32)
-        xb1 = cute.make_rmem_tensor((4 * self.n_pairs,), Uint32)
-
-        for chunk_s in cutlass.range_constexpr(_K_CHUNKS):
-            for i in cutlass.range_constexpr(self.frags):
-                a0[i] = Float32(0.0); c0[i] = Float32(0.0); a1[i] = Float32(0.0); a2[i] = Float32(0.0)
-            for local_k in cutlass.range(_BLOCKS_PER_CHUNK, unroll=1):
-                blk = Int32(chunk_s * _BLOCKS_PER_CHUNK) + local_k
-                next_blk = blk + Int32(self.stages - 1)
-                if next_blk < Int32(64):
-                    nxt_stage = next_blk % Int32(self.stages)
-                    self._load_stage(
-                        sa_base + nxt_stage * Int32(self.sa_stage_bytes),
-                        sw_base + nxt_stage * Int32(self.sw_stage_bytes),
-                        x_tile, w0_tile, w1_tile, next_blk, live_rows, tidx,
-                    )
-                    cute.arch.cp_async_wait_group(self.stages - 1)
-                else:
-                    cute.arch.cp_async_wait_group(0)
-                cute.arch.sync_threads()
-
-                cur_stage = blk % Int32(self.stages)
-                sa_cur = sa_base + cur_stage * Int32(self.sa_stage_bytes)
-                sw_cur = sw_base + cur_stage * Int32(self.sw_stage_bytes)
-                # All warps split FP32 weights into 3 swizzled BF16 passes once per stage.
-                chunks_8 = self.bn * 8
-                for i in cutlass.range_constexpr(_ceil_div(chunks_8, self.threads)):
-                    ch = Int32(i * self.threads) + Int32(tidx)
-                    if ch < Int32(chunks_8):
-                        n = ch >> Int32(3)
-                        c = ch & Int32(7)
-                        swz_c = (c ^ (n & Int32(7))) * Int32(16)
-                        r_off = sw_cur + n * Int32(256) + c * Int32(32)
-                        u0, u1, u2, u3 = ld_shared_v4_u32(r_off)
-                        u4, u5, u6, u7 = ld_shared_v4_u32(r_off + Int32(16))
-                        (p0a, p0b), (p1a, p1b), (p2a, p2b) = _split_f32x4_to_3x_bf16x4(u0, u1, u2, u3)
-                        (p0c, p0d), (p1c, p1d), (p2c, p2d) = _split_f32x4_to_3x_bf16x4(u4, u5, u6, u7)
-                        b_row = n * Int32(128) + swz_c
-                        st_shared_v4_u32(sb_base + b_row, p0a, p0b, p0c, p0d)
-                        st_shared_v4_u32(sb_base + Int32(self.b_pass_bytes) + b_row, p1a, p1b, p1c, p1d)
-                        st_shared_v4_u32(sb_base + Int32(2 * self.b_pass_bytes) + b_row, p2a, p2b, p2c, p2d)
-                cute.arch.sync_threads()
-
-                for i in cutlass.range_constexpr(self.frags):
-                    seg0[i] = Float32(0.0)
-
-                for step in cutlass.range_constexpr(4):
-                    piece = ((Int32(2 * step) + (mat >> Int32(1))) ^ swz_m) * Int32(16)
-                    for mt in cutlass.range_constexpr(self.m_tiles):
-                        arow = wm * Int32(self.warp_rows) + Int32(mt * 16) + Int32(8) * (mat & Int32(1)) + mrow
-                        u0, u1, u2, u3 = ldmatrix_m8n8x4_b16(sa_cur + arow * Int32(128) + piece)
-                        xa[4 * mt + 0], xa[4 * mt + 1], xa[4 * mt + 2], xa[4 * mt + 3] = u0, u1, u2, u3
-                    for np in cutlass.range_constexpr(self.n_pairs):
-                        brow = wn * Int32(self.warp_cols) + Int32(np * 16) + Int32(8) * (mat & Int32(1)) + mrow
-                        off_b = brow * Int32(128) + piece
-                        u0, u1, u2, u3 = ldmatrix_m8n8x4_b16(sb_base + off_b)
-                        xb0[4 * np + 0], xb0[4 * np + 1], xb0[4 * np + 2], xb0[4 * np + 3] = u0, u1, u2, u3
-                        v0, v1, v2, v3 = ldmatrix_m8n8x4_b16(sb_base + Int32(self.b_pass_bytes) + off_b)
-                        xb1[4 * np + 0], xb1[4 * np + 1], xb1[4 * np + 2], xb1[4 * np + 3] = v0, v1, v2, v3
-                    for np in cutlass.range_constexpr(self.n_pairs):
-                        for mt in cutlass.range_constexpr(self.m_tiles):
-                            x0, x1, x2, x3 = xa[4 * mt + 0], xa[4 * mt + 1], xa[4 * mt + 2], xa[4 * mt + 3]
-                            f0 = 4 * (mt * self.n_tiles + 2 * np)
-                            f1 = f0 + 4
-                            seg0[f0], seg0[f0 + 1], seg0[f0 + 2], seg0[f0 + 3] = bf16_mma_m16n8k16_f32(
-                                seg0[f0], seg0[f0 + 1], seg0[f0 + 2], seg0[f0 + 3], x0, x1, x2, x3, xb0[4 * np + 0], xb0[4 * np + 2]
-                            )
-                            seg0[f1], seg0[f1 + 1], seg0[f1 + 2], seg0[f1 + 3] = bf16_mma_m16n8k16_f32(
-                                seg0[f1], seg0[f1 + 1], seg0[f1 + 2], seg0[f1 + 3], x0, x1, x2, x3, xb0[4 * np + 1], xb0[4 * np + 3]
-                            )
-                            a1[f0], a1[f0 + 1], a1[f0 + 2], a1[f0 + 3] = bf16_mma_m16n8k16_f32(
-                                a1[f0], a1[f0 + 1], a1[f0 + 2], a1[f0 + 3], x0, x1, x2, x3, xb1[4 * np + 0], xb1[4 * np + 2]
-                            )
-                            a1[f1], a1[f1 + 1], a1[f1 + 2], a1[f1 + 3] = bf16_mma_m16n8k16_f32(
-                                a1[f1], a1[f1 + 1], a1[f1 + 2], a1[f1 + 3], x0, x1, x2, x3, xb1[4 * np + 1], xb1[4 * np + 3]
-                            )
-                    for np in cutlass.range_constexpr(self.n_pairs):
-                        brow = wn * Int32(self.warp_cols) + Int32(np * 16) + Int32(8) * (mat & Int32(1)) + mrow
-                        w0, w1, w2, w3 = ldmatrix_m8n8x4_b16(sb_base + Int32(2 * self.b_pass_bytes) + brow * Int32(128) + piece)
-                        for mt in cutlass.range_constexpr(self.m_tiles):
-                            x0, x1, x2, x3 = xa[4 * mt + 0], xa[4 * mt + 1], xa[4 * mt + 2], xa[4 * mt + 3]
-                            f0 = 4 * (mt * self.n_tiles + 2 * np)
-                            f1 = f0 + 4
-                            a2[f0], a2[f0 + 1], a2[f0 + 2], a2[f0 + 3] = bf16_mma_m16n8k16_f32(
-                                a2[f0], a2[f0 + 1], a2[f0 + 2], a2[f0 + 3], x0, x1, x2, x3, w0, w2
-                            )
-                            a2[f1], a2[f1 + 1], a2[f1 + 2], a2[f1 + 3] = bf16_mma_m16n8k16_f32(
-                                a2[f1], a2[f1 + 1], a2[f1 + 2], a2[f1 + 3], x0, x1, x2, x3, w1, w3
-                            )
-
-                _fold_kahan_k64(seg0, a0, c0, self.frags)
-                cute.arch.sync_threads()
-
-            if const_expr(chunk_s == 0):
-                for i in cutlass.range_constexpr(self.frags):
-                    tot_hi[i] = a0[i]; tot_lo[i] = -c0[i]; tot1[i] = a1[i]; tot2[i] = a2[i]
-            else:
-                for i in cutlass.range_constexpr(self.frags):
-                    hi_new, err = _two_sum_f32(tot_hi[i], a0[i])
-                    tot_hi[i] = hi_new
-                    tot_lo[i] = _sub_rn_f32(_add_rn_f32(tot_lo[i], err), c0[i])
-                    tot1[i] = tot1[i] + a1[i]
-                    tot2[i] = tot2[i] + a2[i]
-
-        if const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_launch_dependents()
-
-        for mt in cutlass.range_constexpr(self.m_tiles):
-            r0 = row0 + wm * Int32(self.warp_rows) + Int32(mt * 16) + g
-            r1 = r0 + Int32(8)
-            for nt in cutlass.range_constexpr(self.n_tiles):
-                f = 4 * (mt * self.n_tiles + nt)
-                v0 = _combine_passes_f32(tot_hi[f + 0], tot_lo[f + 0], tot1[f + 0], tot2[f + 0])
-                v1 = _combine_passes_f32(tot_hi[f + 1], tot_lo[f + 1], tot1[f + 1], tot2[f + 1])
-                v2 = _combine_passes_f32(tot_hi[f + 2], tot_lo[f + 2], tot1[f + 2], tot2[f + 2])
-                v3 = _combine_passes_f32(tot_hi[f + 3], tot_lo[f + 3], tot1[f + 3], tot2[f + 3])
-                col_local = wn * Int32(self.warp_cols) + Int32(nt * 8) + j * Int32(2)
-                is_w1 = col_local // Int32(self.tile_n_exp)
-                exp_idx = exp0 + (col_local % Int32(self.tile_n_exp))
-                off_c = (Int64(is_w1) * Int64(_EXPERTS) + Int64(exp_idx)) * Int64(4)
-                if r0 < rows:
-                    st_global_v2_f32(scratch_addr + Int64(r0) * Int64(4096) + off_c, v0, v1)
-                if r1 < rows:
-                    st_global_v2_f32(scratch_addr + Int64(r1) * Int64(4096) + off_c, v2, v3)
+@dsl_user_op
+def _ordered_score(value: Float32, *, loc=None, ip=None):
+    """Monotone signed integer key for a finite corrected score, with equal signed zeros."""
+    return Int32(llvm.inline_asm(
+        T.i32(), [Float32(value).ir_value(loc=loc, ip=ip)],
+        """{
+            .reg .f32 canonical;
+            .reg .b32 bits, sign;
+            add.rn.f32 canonical, $1, 0f00000000;
+            mov.b32 bits, canonical;
+            shr.s32 sign, bits, 31;
+            shr.u32 sign, sign, 1;
+            xor.b32 $0, sign, bits;
+        }""",
+        "=r,f", has_side_effects=False, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+    ))
 
 
 class _DualRouterSelect:
@@ -921,7 +698,8 @@ class _DualRouterSelect:
             pass
 
         Storage.__annotations__ = {
-            "c_score": cute.struct.Align[cute.struct.MemRange[Float32, 40], 16],
+            "c_score": cute.struct.Align[cute.struct.MemRange[Int32, 40], 16],
+            "c_low": cute.struct.Align[cute.struct.MemRange[Int32, 40], 16],
             "c_id": cute.struct.Align[cute.struct.MemRange[Int32, 40], 16],
             "c_raw": cute.struct.Align[cute.struct.MemRange[Float32, 40], 16],
             "c_scale": cute.struct.Align[cute.struct.MemRange[Float32, 40], 16],
@@ -947,6 +725,7 @@ class _DualRouterSelect:
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(self._storage())
         c_score = storage.c_score.get_tensor(cute.make_layout((40,)))
+        c_low = storage.c_low.get_tensor(cute.make_layout((40,)))
         c_id = storage.c_id.get_tensor(cute.make_layout((40,)))
         c_raw = storage.c_raw.get_tensor(cute.make_layout((40,)))
         c_scale = storage.c_scale.get_tensor(cute.make_layout((40,)))
@@ -964,61 +743,68 @@ class _DualRouterSelect:
         l1_0, l1_1, l1_2, l1_3 = _ld_global_v4_f32_ordered(row_base + Int64(2048) + off16)
 
         raw = cute.make_rmem_tensor((4,), Float32)
-        sc = cute.make_rmem_tensor((4,), Float32)
+        sc = cute.make_rmem_tensor((4,), Int32)
+        low = cute.make_rmem_tensor((4,), Int32)
         scl = cute.make_rmem_tensor((4,), Float32)
 
         raw[0] = _sigmoid(l0_0) + _sigmoid(l1_0)
         raw[1] = _sigmoid(l0_1) + _sigmoid(l1_1)
         raw[2] = _sigmoid(l0_2) + _sigmoid(l1_2)
         raw[3] = _sigmoid(l0_3) + _sigmoid(l1_3)
-        sc[0], sc[1], sc[2], sc[3] = raw[0] + b0, raw[1] + b1, raw[2] + b2, raw[3] + b3
+        # The high FP32 sum alone may erase an adjacent learned correction bias.
+        # TwoSum preserves its residual for the comparisons while raw stays FP32.
+        corrections = (b0, b1, b2, b3)
+        for i in cutlass.range_constexpr(4):
+            high, error = _two_sum_f32(raw[i], corrections[i])
+            sc[i], low[i] = _ordered_score(high), _ordered_score(error)
         scl[0], scl[1], scl[2], scl[3] = s0, s1, s2, s3
 
         e_base = tidx * Int32(4)
         for k in cutlass.range_constexpr(_TOPK):
-            best = sc[0]
+            best, best_low = sc[0], low[0]
             idx = e_base
             for i in cutlass.range_constexpr(1, 4):
                 cand = e_base + Int32(i)
-                if (sc[i] > best) | ((sc[i] == best) & (cand < idx)):
-                    best, idx = sc[i], cand
-            for shift in cutlass.range_constexpr(5):
-                other = Float32(cute.arch.shuffle_sync_bfly(best, offset=1 << shift))
-                other_id = Int32(cute.arch.shuffle_sync_bfly(idx, offset=1 << shift))
-                if (other > best) | ((other == best) & (other_id < idx)):
-                    best, idx = other, other_id
+                if (sc[i] > best) | ((sc[i] == best) & (low[i] > best_low)):
+                    best, best_low, idx = sc[i], low[i], cand
+            top = cute.arch.warp_redux_sync(best, "max")
+            if best != top:
+                best_low = Int32(-2147483648)
+            top_low = cute.arch.warp_redux_sync(best_low, "max")
+            if (best != top) | (best_low != top_low):
+                idx = Int32(_EXPERTS)
+            idx = cute.arch.warp_redux_sync(idx, "min")
             for i in cutlass.range_constexpr(4):
                 if e_base + Int32(i) == idx:
-                    sc[i] = Float32(-float("inf"))
+                    sc[i] = Int32(-2147483648)
                     slot = warp * Int32(_TOPK) + Int32(k)
+                    c_low[slot] = best_low
                     c_score[slot], c_id[slot], c_raw[slot], c_scale[slot] = best, idx, raw[i], scl[i]
 
         cute.arch.sync_threads()
 
         if warp == Int32(0):
-            v0, id0, pos0 = c_score[lane], c_id[lane], lane
-            v1, id1, pos1 = Float32(-float("inf")), Int32(_EXPERTS), Int32(40)
-            if lane < Int32(8):
-                p = lane + Int32(32)
-                v1, id1, pos1 = c_score[p], c_id[p], p
+            # Each of the four sorted warp lists contributes only its current head.
+            pos = lane * Int32(_TOPK)
             denom = Float32(0.0)
             my_id = Int32(0)
             my_raw = Float32(0.0)
             my_scale = Float32(0.0)
             for k in cutlass.range_constexpr(_TOPK):
-                best, idx, win_pos = v0, id0, pos0
-                if (v1 > best) | ((v1 == best) & (id1 < idx)):
-                    best, idx, win_pos = v1, id1, pos1
-                for shift in cutlass.range_constexpr(5):
-                    other = Float32(cute.arch.shuffle_sync_bfly(best, offset=1 << shift))
-                    other_id = Int32(cute.arch.shuffle_sync_bfly(idx, offset=1 << shift))
-                    other_pos = Int32(cute.arch.shuffle_sync_bfly(win_pos, offset=1 << shift))
-                    if (other > best) | ((other == best) & (other_id < idx)):
-                        best, idx, win_pos = other, other_id, other_pos
-                if pos0 == win_pos:
-                    v0 = Float32(-float("inf"))
-                if pos1 == win_pos:
-                    v1 = Float32(-float("inf"))
+                head, tail, idx = Int32(-2147483648), Int32(-2147483648), Int32(_EXPERTS)
+                if lane < Int32(4):
+                    head, tail, idx = c_score[pos], c_low[pos], c_id[pos]
+                best = cute.arch.warp_redux_sync(head, "max")
+                if head != best:
+                    tail = Int32(-2147483648)
+                best_tail = cute.arch.warp_redux_sync(tail, "max")
+                if (head != best) | (tail != best_tail):
+                    idx = Int32(_EXPERTS)
+                idx = cute.arch.warp_redux_sync(idx, "min")
+                owner = idx >> Int32(7)
+                win_pos = Int32(cute.arch.shuffle_sync(pos, offset=owner))
+                if lane == owner:
+                    pos = pos + Int32(1)
                 w_raw = c_raw[win_pos]
                 denom = denom + w_raw
                 if lane == Int32(k):
@@ -1036,7 +822,6 @@ class _DualRouter:
         self.small_32 = _DualRouterProjSmall(tile_m=16, tile_n_exp=8, stages=3, use_pdl=True)
         self.small_80 = _DualRouterProjSmall(tile_m=16, tile_n_exp=16, stages=2, use_pdl=True)
         self.mid = _DualRouterProjMid(tile_m=64, tile_n_exp=16, warp_m=2, warp_n=4, stages=3, use_pdl=True)
-        self.large = _DualRouterProjLarge(tile_m=64, tile_n_exp=32, warp_m=4, warp_n=4, stages=3, use_pdl=True)
         self.select = _DualRouterSelect(use_pdl=True)
 
     @cute.jit
@@ -1060,10 +845,8 @@ class _DualRouter:
                 self.small_32(x, w0, w1, scratch, rows, stream)
             elif rows <= Int32(80):
                 self.small_80(x, w0, w1, scratch, rows, stream)
-            elif rows <= Int32(1024):
-                self.mid(x, w0, w1, scratch, rows, stream)
             else:
-                self.large(x, w0, w1, scratch, rows, stream)
+                self.mid(x, w0, w1, scratch, rows, stream)
             self.select(scratch, bias, scale, ids, weights, rows, stream)
 
 
