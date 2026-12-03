@@ -326,10 +326,9 @@ class _IndexPost:
 class _Select:
     def __init__(self):
         from b12x.attention.dsa_indexer.tiled_topk import (
-            DSATiledTopkKernel, _build_row_topk_kernel, _resolve_smem_candidate_capacity,
+            DSATiledTopkKernel, _resolve_smem_candidate_capacity,
         )
         self.candidates = _resolve_smem_candidate_capacity(topk=TOPK)
-        self.first = _build_row_topk_kernel(TOPK, False, self.candidates, deterministic=True)
         self.fold = DSATiledTopkKernel(
             topk=TOPK, zero_row_start=True, is_first=False,
             smem_candidate_capacity=self.candidates, deterministic=True,
@@ -349,11 +348,12 @@ class _Select:
         va = cute.make_tensor(values_alt, cute.make_layout((Int64(rows)*TOPK,)))
         ia = cute.make_tensor(indices_alt, cute.make_layout((Int64(rows)*TOPK,)))
         extent = cutlass.min(width, Int32(SELECT_CHUNK))
-        self.score(query, weights, cache, positions, sequence_ids, pages, logits, prefix,
-                   Int32(0), table_stride).launch(grid=(extent, rows, 1), block=(256,1,1), stream=stream)
-        self.first(l, p, p, v, i, va, ia, p, Int32(0), rows, Int32(SELECT_CHUNK),
-                   Int32(0), Int32(0), Int32(1), Int32(1), Int32(TOPK),
-                   Int32(0), extent, Int32(0), Int32(1), Int32(1), Int32(0), stream)
+        # The first chunk contains at most TOPK tokens. Every sparse row
+        # retains that entire chunk in logical order, so seed the carry bank
+        # alongside its scores without launching the general selector.
+        self.score(query, weights, cache, positions, sequence_ids, pages, values, indices, prefix,
+                   Int32(0), extent, table_stride, True).launch(
+                       grid=((extent + 15) // 16, rows, 1), block=(256,1,1), stream=stream)
         # Fold consecutive logical chunks. Input/output carry banks must not alias.
         # The shared selector clips each row against its full prefix length, and
         # emits carried winners before local winners, both in logical-ID order.
@@ -361,8 +361,9 @@ class _Select:
         for chunk in range(1, chunks):
             offset = chunk * SELECT_CHUNK
             extent = cutlass.min(width-offset, Int32(SELECT_CHUNK))
-            self.score(query, weights, cache, positions, sequence_ids, pages, logits, prefix,
-                       offset, table_stride).launch(grid=(extent, rows, 1), block=(256,1,1), stream=stream)
+            self.score(query, weights, cache, positions, sequence_ids, pages, logits, indices, prefix,
+                       offset, extent, table_stride, False).launch(
+                           grid=((extent + 15) // 16, rows, 1), block=(256,1,1), stream=stream)
             if chunk % 2 == 1:
                 self.fold(l, p, p, va, ia, v, i, p, Int32(0), rows, Int32(SELECT_CHUNK),
                           Int32(0), Int32(0), Int32(1), Int32(1), Int32(TOPK),
@@ -378,46 +379,83 @@ class _Select:
             self.union(positions, sequence_ids, pages, indices, selected, lengths, table_stride).launch(
                 grid=(rows,1,1), block=(256,1,1), stream=stream)
 
+    @cute.jit
+    def key_pair(self, key: cute.Pointer, dim: Int32):
+        # E4M3 values are exactly representable as BF16. Apply the per-record
+        # F32 scale after the dot, preserving the precision of the index bank.
+        return pack_f32x2_to_bfloat2(Float32(key[dim]), Float32(key[dim + 1]))
+
     @cute.kernel
     def score(self, query: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer,
               positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
-              logits: cute.Pointer, prefix: cute.Pointer, offset: Int32, table_stride: Int32):
-        local, r, _ = cute.arch.block_idx()
-        token = offset + local
+              scores: cute.Pointer, indices: cute.Pointer, prefix: cute.Pointer, offset: Int32, extent: Int32,
+              table_stride: Int32, seed: cutlass.Constexpr[bool]):
+        tile, r, _ = cute.arch.block_idx()
         row = Int64(r)
         tid = Int32(cute.arch.thread_idx()[0])
-        lane, warp = tid % 32, tid // 32
-        n = cutlass.max(Int32(0), positions[row]+1-WINDOW)
-        # For dense rows selection is unnecessary; union emits all causal rows.
+        warp, lane = tid // 32, tid % 32
+        group, pair = lane // 4, lane % 4
+        n = cutlass.max(Int32(0), positions[row] + 1 - WINDOW)
         live = Int32(0)
         if n > TOPK:
             live = n
-        if local == 0 and tid == 0:
+        if tile == 0 and tid == 0:
             prefix[row] = live
-        if token < live:
-            slot = _physical(pages, sequence_ids[row], table_stride, token)
-            addr = Int64(cache.toint()) + slot * 132
-            key = cute.make_ptr(Float8E4M3FN, addr, cute.AddressSpace.gmem, assumed_align=4)
-            sc = cute.make_ptr(Float32, addr+128, cute.AddressSpace.gmem, assumed_align=4)
-            kval = cute.make_rmem_tensor((4,), Float32)
-            for j in cutlass.range_constexpr(4):
-                kval[j] = Float32(key[lane+32*j]) * sc[0]
-            agg = Float32(0)
-            for h in cutlass.range_constexpr(8):
-                head = warp + 8*h
-                dot = Float32(0)
-                for j in cutlass.range_constexpr(4):
-                    dot += Float32(query[(row*64+head)*128+lane+32*j])*kval[j]
-                agg += fmax_f32(_warp_sum(dot), Float32(0))*weights[row*64+head]
-            sums = utils.SmemAllocator().allocate_tensor(Float32, cute.make_layout((8,)), 16)
-            if lane == 0:
-                sums[warp] = agg
+
+        # Each warp computes 16 records x 8 index heads. The whole CTA
+        # evaluates the same 16 records across all 64 replicated index heads.
+        first = tile * 16
+        count = cutlass.min(extent, live - offset) - first
+        if count > 0:
+            token = offset + first
+            # A fragment may touch both halves of a partial tile. Replicate
+            # its last valid key for inactive rows, and mask their final stores.
+            page = _physical(pages, sequence_ids[row], table_stride, token)
+            base = Int64(cache.toint()) + page * 132
+            rec0 = base + Int64(cutlass.min(group, count - 1)) * 132
+            rec1 = base + Int64(cutlass.min(group + 8, count - 1)) * 132
+            k0 = cute.make_ptr(Float8E4M3FN, rec0, cute.AddressSpace.gmem, assumed_align=4)
+            k1 = cute.make_ptr(Float8E4M3FN, rec1, cute.AddressSpace.gmem, assumed_align=4)
+            q = Int64(query.toint()) + ((row * 64 + warp * 8 + group) * 128 + pair * 2) * 2
+            d0, d1, d2, d3 = Float32(0), Float32(0), Float32(0), Float32(0)
+            for step in cutlass.range_constexpr(8):
+                dim = Int32(step * 16) + pair * 2
+                a0 = self.key_pair(k0, dim)
+                a1 = self.key_pair(k1, dim)
+                a2 = self.key_pair(k0, dim + 8)
+                a3 = self.key_pair(k1, dim + 8)
+                b0 = ld_global_nc_u32(q + Int64(step * 32))
+                b1 = ld_global_nc_u32(q + Int64(step * 32 + 16))
+                d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1)
+
+            w = row * 64 + warp * 8 + pair * 2
+            s0 = fmax_f32(d0, Float32(0)) * weights[w] + fmax_f32(d1, Float32(0)) * weights[w + 1]
+            s1 = fmax_f32(d2, Float32(0)) * weights[w] + fmax_f32(d3, Float32(0)) * weights[w + 1]
+            for shift in cutlass.range_constexpr(2):
+                s0 += cute.arch.shuffle_sync_bfly(s0, offset=1 << shift)
+                s1 += cute.arch.shuffle_sync_bfly(s1, offset=1 << shift)
+            sums = utils.SmemAllocator().allocate_tensor(Float32, cute.make_layout((128,)), 16)
+            if pair == 0:
+                sums[warp * 16 + group] = s0
+                sums[warp * 16 + group + 8] = s1
             cute.arch.sync_threads()
-            if tid == 0:
+            if tid < 16 and tid < count:
                 total = Float32(0)
                 for j in cutlass.range_constexpr(8):
-                    total += sums[j]
-                logits[row*SELECT_CHUNK+Int64(local)] = total
+                    total += sums[j * 16 + tid]
+                scale = cute.make_ptr(Float32, base + Int64(tid) * 132 + 128,
+                                      cute.AddressSpace.gmem, assumed_align=4)
+                at = row * SELECT_CHUNK + Int64(first + tid)
+                scores[at] = total * scale[0]
+                if cutlass.const_expr(seed):
+                    indices[at] = first + tid
+        elif cutlass.const_expr(seed):
+            # Dense rows need no winners. A later fold in a mixed batch
+            # may still read their carry lanes, which must be valid padding.
+            if tid < 16 and first + tid < extent:
+                at = row * SELECT_CHUNK + Int64(first + tid)
+                scores[at] = Float32(float("-inf"))
+                indices[at] = Int32(-1)
 
     @cute.kernel
     def union(self, positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
@@ -1608,7 +1646,7 @@ def compile_ernie55_index_select_aot(*, max_rows, max_context):
         geometry={"heads":64,"page_rows":PAGE,"topk":TOPK,"window":WINDOW,"union":UNION,
                   "max_rows":max_rows,"max_context":max_context,"smem_candidates":launch.candidates,
                   "score_chunk":SELECT_CHUNK,"deterministic":True,"carry_banks":2},
-        key=("chunk_fold_v1",max_rows,max_context,SELECT_CHUNK,launch.candidates),
+        key=("chunk_fold_mma16_v1",max_rows,max_context,SELECT_CHUNK,launch.candidates),
         scalars=("rows","width","table_stride"),
         scratch={"logits":lambda rows:max_rows*SELECT_CHUNK*4,"prefix":lambda rows:max_rows*4,
                  "values":lambda rows:max_rows*TOPK*4,"indices":lambda rows:max_rows*TOPK*4,
