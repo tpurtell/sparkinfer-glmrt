@@ -4704,7 +4704,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
     SM120 GPUs.
     """
 
-    SM120_K4_DECODE_VERSION = 5
+    SM120_K4_DECODE_VERSION = 6
 
     def __init__(
         self,
@@ -4921,6 +4921,15 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
 
         if can_persistent != Int32(0):
             persistent_ctas = runtime_sms * Int32(self.persistent_ctas_per_sm)
+            if cutlass.const_expr(
+                self.is_m1_bucket and self.hidden_size == 2048
+                and self.intermediate_size in (1024, 2048) and self.top_k == 10
+                and self.tier0.trellis_codebook == MUL1
+            ):
+                # One route can supply at most one CTA per 64-wide FC1 tile.
+                # Extra resident CTAs only contend for the queues and exit count.
+                fc1_tiles = self.top_k * (2 * self.intermediate_size // 64)
+                persistent_ctas = min(persistent_ctas, Int32(fc1_tiles))
             self.persistent_smallm_kernel(
                 rotation_input,
                 rotation_gate,

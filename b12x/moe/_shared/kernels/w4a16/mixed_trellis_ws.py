@@ -425,7 +425,7 @@ def _is_ernie55f_sm120_ws_target(
 class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
     """Warp-specialized two-tier mixed Trellis for packed-route prefill."""
 
-    WS_ABI_VERSION = 14
+    WS_ABI_VERSION = 15
     WS_ROT_CTAS_PER_SM = 12
     WS_ACT_CTAS_PER_SM = 8
 
@@ -578,6 +578,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 f"block={block} tiles={self.ws_tiles} bits={self.ws_bits}"
             )
         self.ws_a_stages = a_stages
+        self.ws_grouped_a = is_ernie55f_sm120 and self.ws_prerotate and a_stages == 2
         self.ws_bc_stages = bc_stages
         self.ws_a_off = 0
         self.ws_bc_off = self.ws_a_off + a_stages * self.ws_a_slot
@@ -613,6 +614,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             self.WS_ABI_VERSION,
             super().__cache_key__,
             self.ws_a_stages,
+            self.ws_grouped_a,
             self.ws_bc_stages,
             tuple(sorted(self.ws_exp)),
 
@@ -1724,7 +1726,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                     dst,
                     src_addr,
                 )
-        _cp_async_mbar_arrive_noinc(bar)
+        if cutlass.const_expr(self.ws_grouped_a):
+            cute.arch.cp_async_commit_group()
+        else:
+            _cp_async_mbar_arrive_noinc(bar)
 
     @cute.jit
     def _ws_rotate_block(self, base: Int32, slot: Int32, valid: Int32, suh_w, ptid: Int32):
@@ -2007,6 +2012,11 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                     base + a_bar_base + Int32(i * _BARRIER_BYTES),
                     up_suh, _ant, n_tiles,
                 )
+                if cutlass.const_expr(self.ws_grouped_a and i == 1):
+                    # Publish slot 0 while slot 1 continues to fill. Target K
+                    # has at least eight K128 blocks in every nonempty tile.
+                    cute.arch.cp_async_wait_group(1)
+                    _mbar_arrive(base + a_bar_base)
                 a_issued += Int32(1)
                 ab += Int32(1)
                 if ab == a_blocks:
@@ -2098,6 +2108,12 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                             base + a_bar_base + fill * Int32(_BARRIER_BYTES),
                             up_suh, _ant, n_tiles,
                         )
+                        if cutlass.const_expr(self.ws_grouped_a):
+                            # Each producer has committed this slot's group.
+                            # All its older groups are complete at wait_group(1).
+                            previous = fill ^ Int32(1)
+                            cute.arch.cp_async_wait_group(1)
+                            _mbar_arrive(base + a_bar_base + previous * Int32(_BARRIER_BYTES))
                         a_issued += Int32(1)
                         ab += Int32(1)
                         if ab == a_blocks:
@@ -2112,6 +2128,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                         is_fc1, k_size, rows, packed_route_indices, arb, ptid, live, a_src
                                     )
                                     prev_arb = arb
+                            elif cutlass.const_expr(self.ws_grouped_a):
+                                # Drain and publish the final group without a successor.
+                                cute.arch.cp_async_wait_group(0)
+                                _mbar_arrive(base + a_bar_base + fill * Int32(_BARRIER_BYTES))
                     for _u in cutlass.range_constexpr(2):
                         if ct < total_tiles:
                             fill = bc_issued % Int32(nc)

@@ -9784,6 +9784,7 @@ class W4A16TopKSumKernel:
         row_addresses: bool = False,
         sm120_pdl: bool = False,
         sm120_pdl_shfl: bool = False,
+        fixed_shfl_grid: bool = False,
         sm121_pdl_full_rot: bool = False,
     ):
         if element_dtype not in {"bf16", "fp16"}:
@@ -9872,6 +9873,7 @@ class W4A16TopKSumKernel:
         self.warps_per_cta = (
             4 if (self.reply_format != 0 or self.sm120_pdl_shfl) else 8
         )
+        self.fixed_shfl_grid = fixed_shfl_grid
         self.pdl_1warp_max_units = 256 if self.sm120_pdl_shfl else 0
         self.sm121_pdl_full_rot = bool(
             sm121_pdl_full_rot
@@ -9962,7 +9964,10 @@ class W4A16TopKSumKernel:
             total = active_m * Int32(self.hidden_size)
             grid = (_covering_count(total, self.cta_threads), 1, 1)
         if cutlass.const_expr(self.sm120_pdl_shfl):
-            if total <= Int32(self.pdl_1warp_max_units):
+            one_warp = False
+            if cutlass.const_expr(not self.fixed_shfl_grid):
+                one_warp = total <= Int32(self.pdl_1warp_max_units)
+            if one_warp:
                 self.kernel_1warp(
                     fc2_flat,
                     output_flat,
@@ -12779,6 +12784,7 @@ def compile_w4a16_topk_sum(
         row_addresses=row_addresses,
         sm120_pdl=sm120_pdl,
         sm120_pdl_shfl=sm120_pdl_shfl,
+        fixed_shfl_grid=(hidden_size == 2048 and topk == 10),
         sm121_pdl_full_rot=sm121_pdl_full_rot,
     )
     base_cache_key = (
@@ -12804,7 +12810,7 @@ def compile_w4a16_topk_sum(
     if row_addresses:
         cache_key += (("row_addresses",),)
     if kernel.sm120_pdl_shfl:
-        cache_key += (("sm120_pdl_v3", kernel.pdl_1warp_max_units),)
+        cache_key += (("sm120_pdl_v3", kernel.pdl_1warp_max_units, kernel.fixed_shfl_grid),)
     elif kernel.sm120_pdl:
         cache_key += (("sm120_pdl_legacy",),)
     if kernel.sm121_pdl_full_rot:
