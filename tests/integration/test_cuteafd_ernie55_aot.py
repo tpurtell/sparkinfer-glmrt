@@ -1908,7 +1908,7 @@ def test_ernie55_mhc_pre_post_head_oracle_bitwise_invariance_and_graph_replay() 
         ref_carry1 = carry_out[:1].clone()
         ref_coll1, ref_hd1 = coll_out[:1].clone(), hd_out[:1].clone()
 
-        for r in (2, 16, 64, 80, 128, 1024, 2047, 2048, 2049, 2752, 4096):
+        for r in (2, 16, 64, 80, 128, 1024, 2047, 2048, 2049, 2752, 2753, 4096):
             post_out.fill_(float("nan"))
             comb_out.fill_(float("nan"))
             y_out.fill_(float("nan"))
@@ -2064,7 +2064,7 @@ def test_ernie55_mhc_post_pre_bitwise_oracle_invariance_and_pdl_no_sync(tmp_path
             prev_post[2].zero_()
 
         check_rows = (
-            (1, 2, 15, 16, 17, 64, 80, 128, 1024, 1535, 1536, 1537, 1792, 1793, 2047, 2048, 2049, 2751, 2752, 4095, 4096)
+            (1, 2, 15, 16, 17, 31, 32, 33, 64, 80, 128, 1024, 1535, 1536, 1537, 1792, 1793, 2047, 2048, 2049, 2751, 2752, 4095, 4096)
             if scale == 0.35
             else (1, 17, 2049, 4096)
         )

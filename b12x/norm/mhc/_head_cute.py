@@ -8,11 +8,13 @@ global residual read).
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
-from cutlass import Float32, Int32, Int64, Uint32, const_expr
+from cutlass import Float32, Int32, Int64, Uint32, Uint64, const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
@@ -22,14 +24,23 @@ from b12x._lib.intrinsics import (
     ld_global_nc_u32,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
+    ld_global_u32_l2hint,
     ld_global_v2_u32,
+    ld_global_v2_u32_l2hint,
     ld_global_v4_u32,
+    ld_global_v4_u32_l2hint,
     pack_f32x2_to_bfloat2,
+    st_global_f32,
     st_global_u32,
+    st_global_u32_l2hint,
     st_global_v2_u32,
+    st_global_v2_u32_l2hint,
     st_global_v4_u32,
+    st_global_v4_u32_l2hint,
+    weight_stream_policy,
 )
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
+from b12x.norm.mhc._post_cute import _ld_global_f32_ordered
 
 _HEAD_THREADS = 256
 _HEAD_REDUCTIONS = 5  # sum r^2 and four mixes
@@ -655,4 +666,615 @@ class MhcHeadKernel:
             cute.arch.griddepcontrol_launch_dependents()
 
 
-__all__ = ["MhcHeadKernel", "_HEAD_THREADS"]
+@cute.jit
+def _load_vec_u32(
+    base_ptr: Int64,
+    vec_elems: cutlass.Constexpr[int],
+    ordered: cutlass.Constexpr[bool],
+    use_l2hint: cutlass.Constexpr[bool],
+    policy: Uint64,
+):
+    if const_expr(vec_elems == 8):
+        if const_expr(use_l2hint):
+            return ld_global_v4_u32_l2hint(base_ptr, policy)
+        if const_expr(ordered):
+            return ld_global_v4_u32(base_ptr)
+        return _ld_global_v4_u32_fast(base_ptr)
+    if const_expr(vec_elems == 4):
+        if const_expr(use_l2hint):
+            a, b = ld_global_v2_u32_l2hint(base_ptr, policy)
+        elif const_expr(ordered):
+            a, b = ld_global_v2_u32(base_ptr)
+        else:
+            a, b = _ld_global_v2_u32_fast(base_ptr)
+        return a, b, Uint32(0), Uint32(0)
+    if const_expr(use_l2hint):
+        a = ld_global_u32_l2hint(base_ptr, policy)
+    elif const_expr(ordered):
+        a = _ld_global_u32_ordered(base_ptr)
+    else:
+        a = _ld_global_u32_fast(base_ptr)
+    return a, Uint32(0), Uint32(0), Uint32(0)
+
+
+@cute.jit
+def _store_vec_u32(
+    base_ptr: Int64,
+    vec_elems: cutlass.Constexpr[int],
+    u0: Uint32,
+    u1: Uint32,
+    u2: Uint32,
+    u3: Uint32,
+    use_l2hint: cutlass.Constexpr[bool],
+    policy: Uint64,
+) -> None:
+    if const_expr(vec_elems == 8):
+        if const_expr(use_l2hint):
+            st_global_v4_u32_l2hint(base_ptr, u0, u1, u2, u3, policy)
+        else:
+            st_global_v4_u32(base_ptr, u0, u1, u2, u3)
+    elif const_expr(vec_elems == 4):
+        if const_expr(use_l2hint):
+            st_global_v2_u32_l2hint(base_ptr, u0, u1, policy)
+        else:
+            st_global_v2_u32(base_ptr, u0, u1)
+    else:
+        if const_expr(use_l2hint):
+            st_global_u32_l2hint(base_ptr, u0, policy)
+        else:
+            st_global_u32(base_ptr, u0)
+
+
+@lru_cache(maxsize=8)
+def _split_partial_storage_cls():
+    class HeadSplitPartialStorage:
+        pass
+
+    HeadSplitPartialStorage.__annotations__ = {
+        "s_fn": cute.struct.Align[cute.struct.MemRange[Float32, 8 * 4 * 33], 16],
+    }
+    return cute.struct(HeadSplitPartialStorage)
+
+
+@lru_cache(maxsize=16)
+def _split_finalize_storage_cls(splits: int, warps: int):
+    class HeadSplitFinalizeStorage:
+        pass
+
+    HeadSplitFinalizeStorage.__annotations__ = {
+        "s_raw": cute.struct.Align[cute.struct.MemRange[Float32, int(splits) * 5], 16],
+        "s_part": cute.struct.Align[cute.struct.MemRange[Float32, 5], 16],
+        "norm_sums": cute.struct.Align[cute.struct.MemRange[Float32, int(warps)], 16],
+    }
+    return cute.struct(HeadSplitFinalizeStorage)
+
+
+class MhcHeadSplitPartialKernel:
+    """Split-H persistent 128-bit partial projection for mHC head (writes [rows, S, 5] into out)."""
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        fn_col_major: bool = False,
+        max_m_tiles: int = 8,
+        split_first: bool = False,
+        use_pdl: bool = True,
+        wait_pdl: bool = False,
+        double_buf: bool = True,
+    ):
+        self.hidden = int(hidden_size)
+        if self.hidden <= 0 or self.hidden % 64 != 0:
+            raise ValueError(f"MhcHeadSplitPartialKernel hidden {self.hidden} must divide by 64")
+        self.splits = self.hidden // 64
+        self.fn_col_major = bool(fn_col_major)
+        self.max_m_tiles = int(max_m_tiles)
+        self.split_first = bool(split_first)
+        self.use_pdl = bool(use_pdl)
+        self.wait_pdl = bool(wait_pdl)
+        self.double_buf = bool(double_buf)
+
+    @cute.jit
+    def __call__(
+        self,
+        residual: cute.Pointer,
+        fn: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        if rows > Int32(0):
+            m_tiles_total = (rows + Int32(7)) // Int32(8)
+            grid_m = m_tiles_total
+            if const_expr(self.max_m_tiles > 0):
+                if grid_m > Int32(self.max_m_tiles):
+                    grid_m = Int32(self.max_m_tiles)
+            grid = (
+                (Int32(self.splits), grid_m, Int32(1))
+                if const_expr(self.split_first)
+                else (grid_m, Int32(self.splits), Int32(1))
+            )
+            self.kernel(
+                Int64(residual.toint()),
+                Int64(fn.toint()),
+                Int64(out.toint()),
+                rows,
+                m_tiles_total,
+                grid_m,
+            ).launch(
+                grid=grid,
+                block=(256, 1, 1),
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        r_addr: Int64,
+        fn_addr: Int64,
+        out_addr: Int64,
+        rows: Int32,
+        m_tiles_total: Int32,
+        grid_m: Int32,
+    ):
+        bx, by, _ = cute.arch.block_idx()
+        split = Int32(bx if const_expr(self.split_first) else by)
+        m_tile0 = Int32(by if const_expr(self.split_first) else bx)
+        tidx = Int32(cute.arch.thread_idx()[0])
+        warp = tidx >> Int32(5)
+        lane = tidx & Int32(31)
+        stream_id = lane >> Int32(3)
+        sub = lane & Int32(7)
+
+        smem = cutlass_utils.SmemAllocator()
+        storage = smem.allocate(_split_partial_storage_cls())
+        s_fn = storage.s_fn.get_tensor(
+            cute.make_layout((8, 4, 33), stride=(4 * 33, 33, 1))
+        )
+
+        h_base = Int64(split) * Int64(64)
+        if const_expr(self.fn_col_major):
+            ls_id = tidx >> Int32(6)
+            lh = tidx & Int32(63)
+            fn_off = (
+                (Int64(ls_id) * Int64(self.hidden) + h_base + Int64(lh)) * Int64(4)
+            ) * Int64(4)
+            f0, f1, f2, f3 = _ld_global_nc_v4_f32(fn_addr + fn_off)
+        else:
+            mix_ld = tidx >> Int32(6)
+            k0 = (tidx & Int32(63)) * Int32(4)
+            ls_id = k0 >> Int32(6)
+            lh0 = k0 & Int32(63)
+            fn_off = (
+                Int64(mix_ld) * Int64(4 * self.hidden)
+                + Int64(ls_id) * Int64(self.hidden)
+                + h_base
+                + Int64(lh0)
+            ) * Int64(4)
+            f0, f1, f2, f3 = _ld_global_nc_v4_f32(fn_addr + fn_off)
+
+        if const_expr(self.wait_pdl and self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        if const_expr(self.fn_col_major):
+            dst_lane = tidx >> Int32(3)
+            j_st = tidx & Int32(7)
+            s_fn[j_st, 0, dst_lane] = f0
+            s_fn[j_st, 1, dst_lane] = f1
+            s_fn[j_st, 2, dst_lane] = f2
+            s_fn[j_st, 3, dst_lane] = f3
+        else:
+            k0 = (tidx & Int32(63)) * Int32(4)
+            mix_ld = tidx >> Int32(6)
+            dst_lane = k0 >> Int32(3)
+            j0 = (k0 & Int32(63)) & Int32(7)
+            s_fn[j0, mix_ld, dst_lane] = f0
+            s_fn[j0 + Int32(1), mix_ld, dst_lane] = f1
+            s_fn[j0 + Int32(2), mix_ld, dst_lane] = f2
+            s_fn[j0 + Int32(3), mix_ld, dst_lane] = f3
+
+        cute.arch.sync_threads()
+
+        w = cute.make_rmem_tensor(cute.make_layout((8, 4), stride=(4, 1)), Float32)
+        for j in cutlass.range_constexpr(8):
+            for m in cutlass.range_constexpr(4):
+                w[j, m] = Float32(s_fn[j, m, lane])
+
+        col_off = Int64(stream_id) * Int64(self.hidden) + h_base + Int64(sub * 8)
+        out_row_bytes = Int64(self.hidden * 2)
+        split_out_off = Int64(split) * Int64(20)
+
+        u0 = Uint32(0)
+        u1 = Uint32(0)
+        u2 = Uint32(0)
+        u3 = Uint32(0)
+        if const_expr(self.double_buf):
+            tok0 = m_tile0 * Int32(8) + warp
+            if tok0 < rows:
+                r_ptr0 = r_addr + (Int64(tok0) * Int64(4 * self.hidden) + col_off) * Int64(2)
+                if const_expr(self.wait_pdl and self.use_pdl):
+                    u0, u1, u2, u3 = ld_global_v4_u32(r_ptr0)
+                else:
+                    u0, u1, u2, u3 = _ld_global_v4_u32_fast(r_ptr0)
+
+        m_tile = m_tile0
+        while m_tile < m_tiles_total:
+            tok = m_tile * Int32(8) + warp
+            nu0 = Uint32(0)
+            nu1 = Uint32(0)
+            nu2 = Uint32(0)
+            nu3 = Uint32(0)
+            if const_expr(self.double_buf):
+                next_m = m_tile + grid_m
+                next_tok = next_m * Int32(8) + warp
+                if next_m < m_tiles_total and next_tok < rows:
+                    r_ptr_n = r_addr + (Int64(next_tok) * Int64(4 * self.hidden) + col_off) * Int64(2)
+                    if const_expr(self.wait_pdl and self.use_pdl):
+                        nu0, nu1, nu2, nu3 = ld_global_v4_u32(r_ptr_n)
+                    else:
+                        nu0, nu1, nu2, nu3 = _ld_global_v4_u32_fast(r_ptr_n)
+            else:
+                if tok < rows:
+                    r_ptr = r_addr + (Int64(tok) * Int64(4 * self.hidden) + col_off) * Int64(2)
+                    if const_expr(self.wait_pdl and self.use_pdl):
+                        u0, u1, u2, u3 = ld_global_v4_u32(r_ptr)
+                    else:
+                        u0, u1, u2, u3 = _ld_global_v4_u32_fast(r_ptr)
+
+            if tok < rows:
+                r0, r1 = _bf16_lo(u0), _bf16_hi(u0)
+                r2, r3 = _bf16_lo(u1), _bf16_hi(u1)
+                r4, r5 = _bf16_lo(u2), _bf16_hi(u2)
+                r6, r7 = _bf16_lo(u3), _bf16_hi(u3)
+                sq = ((r0 * r0 + r1 * r1) + (r2 * r2 + r3 * r3)) + (
+                    (r4 * r4 + r5 * r5) + (r6 * r6 + r7 * r7)
+                )
+                d0 = ((w[0, 0] * r0 + w[1, 0] * r1) + (w[2, 0] * r2 + w[3, 0] * r3)) + (
+                    (w[4, 0] * r4 + w[5, 0] * r5) + (w[6, 0] * r6 + w[7, 0] * r7)
+                )
+                d1 = ((w[0, 1] * r0 + w[1, 1] * r1) + (w[2, 1] * r2 + w[3, 1] * r3)) + (
+                    (w[4, 1] * r4 + w[5, 1] * r5) + (w[6, 1] * r6 + w[7, 1] * r7)
+                )
+                d2 = ((w[0, 2] * r0 + w[1, 2] * r1) + (w[2, 2] * r2 + w[3, 2] * r3)) + (
+                    (w[4, 2] * r4 + w[5, 2] * r5) + (w[6, 2] * r6 + w[7, 2] * r7)
+                )
+                d3 = ((w[0, 3] * r0 + w[1, 3] * r1) + (w[2, 3] * r2 + w[3, 3] * r3)) + (
+                    (w[4, 3] * r4 + w[5, 3] * r5) + (w[6, 3] * r6 + w[7, 3] * r7)
+                )
+                sq = _warp_sum(sq)
+                d0 = _warp_sum(d0)
+                d1 = _warp_sum(d1)
+                d2 = _warp_sum(d2)
+                d3 = _warp_sum(d3)
+                if lane < Int32(5):
+                    val = sq
+                    if lane == Int32(1):
+                        val = d0
+                    elif lane == Int32(2):
+                        val = d1
+                    elif lane == Int32(3):
+                        val = d2
+                    elif lane == Int32(4):
+                        val = d3
+                    st_global_f32(
+                        out_addr + Int64(tok) * out_row_bytes + split_out_off + Int64(lane) * Int64(4),
+                        val,
+                    )
+
+            if const_expr(self.double_buf):
+                u0, u1, u2, u3 = nu0, nu1, nu2, nu3
+            m_tile = m_tile + grid_m
+
+        if const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
+
+
+class MhcHeadSplitFinalizeKernel:
+    """Split-H finalize for mHC head: reduces [S, 5] partials from out, collapses residual, RMSNorm."""
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        rms_eps: float,
+        hc_eps: float,
+        norm_eps: float,
+        store_collapsed: bool = False,
+        threads: int = 512,
+        vec_elems: int = 8,
+        use_pdl: bool = True,
+        preload_r: bool = True,
+        evict_out_min_rows: int = -1,
+        evict_r_min_rows: int = -1,
+    ):
+        self.hidden = int(hidden_size)
+        if self.hidden <= 0 or self.hidden % 64 != 0:
+            raise ValueError(f"MhcHeadSplitFinalizeKernel hidden {self.hidden} must divide by 64")
+        self.splits = self.hidden // 64
+        self.threads = int(threads)
+        self.vec_elems = int(vec_elems)
+        if self.vec_elems not in (2, 4, 8):
+            raise ValueError(f"vec_elems must be 2, 4, or 8, got {self.vec_elems}")
+        if self.threads <= 0 or self.threads % 32 != 0 or self.threads > 1024:
+            raise ValueError(f"threads must be a multiple of 32 in 32..1024, got {self.threads}")
+        if self.threads < 160:
+            raise ValueError(f"MhcHeadSplitFinalizeKernel requires threads >= 160 (5 warps), got {self.threads}")
+        if self.hidden % self.vec_elems != 0:
+            raise ValueError(f"hidden {self.hidden} must divide by {self.vec_elems}")
+        self.total_vecs = self.hidden // self.vec_elems
+        self.vec_iters = (self.total_vecs + self.threads - 1) // self.threads
+        self.exact_vecs = (self.total_vecs % self.threads) == 0
+        self.u_count = self.vec_elems // 2
+        self.warps = self.threads // 32
+        self.rms_eps = float(rms_eps)
+        self.hc_eps = float(hc_eps)
+        self.norm_eps = float(norm_eps)
+        self.store_collapsed = bool(store_collapsed)
+        self.use_pdl = bool(use_pdl)
+        self.preload_r = bool(preload_r)
+        self.evict_out_min_rows = int(evict_out_min_rows)
+        self.evict_r_min_rows = int(evict_r_min_rows)
+
+    @cute.jit
+    def __call__(
+        self,
+        residual: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        collapsed: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        total_rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        if rows > Int32(0):
+            evict_out_flag = Int32(0)
+            if const_expr(self.evict_out_min_rows >= 0):
+                if total_rows >= Int32(self.evict_out_min_rows):
+                    evict_out_flag = Int32(1)
+            evict_r_flag = Int32(0)
+            if const_expr(self.evict_r_min_rows >= 0):
+                if total_rows >= Int32(self.evict_r_min_rows):
+                    evict_r_flag = Int32(1)
+            self.kernel(
+                Int64(residual.toint()),
+                Int64(scale.toint()),
+                Int64(base.toint()),
+                Int64(norm.toint()),
+                Int64(collapsed.toint()),
+                Int64(out.toint()),
+                evict_out_flag,
+                evict_r_flag,
+            ).launch(
+                grid=(rows, 1, 1),
+                block=(self.threads, 1, 1),
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        r_addr: Int64,
+        scale_addr: Int64,
+        base_addr: Int64,
+        norm_addr: Int64,
+        collapsed_addr: Int64,
+        out_addr: Int64,
+        evict_out_flag: Int32,
+        evict_r_flag: Int32,
+    ):
+        tok = Int64(cute.arch.block_idx()[0])
+        tidx = Int32(cute.arch.thread_idx()[0])
+        lane = tidx & Int32(31)
+        warp = tidx >> Int32(5)
+
+        smem = cutlass_utils.SmemAllocator()
+        storage = smem.allocate(_split_finalize_storage_cls(self.splits, self.warps))
+        s_raw = storage.s_raw.get_tensor(cute.make_layout((self.splits * 5,), stride=(1,)))
+        s_part = storage.s_part.get_tensor(cute.make_layout((5,), stride=(1,)))
+        norm_sums = storage.norm_sums.get_tensor(cute.make_layout((self.warps,), stride=(1,)))
+
+        hc_scale = ld_global_nc_f32(scale_addr)
+        b_lane = Float32(0.0)
+        if lane < Int32(4):
+            b_lane = ld_global_nc_f32(base_addr + Int64(lane) * Int64(4))
+
+        nw_vecs = cute.make_rmem_tensor(
+            cute.make_layout((self.vec_iters, self.u_count), stride=(self.u_count, 1)),
+            Uint32,
+        )
+        for it in cutlass.range_constexpr(self.vec_iters):
+            v_idx = it * self.threads + tidx
+            if const_expr(self.exact_vecs) or v_idx < Int32(self.total_vecs):
+                h_off = Int64(v_idx) * Int64(self.vec_elems)
+                if const_expr(self.vec_elems == 8):
+                    a, b, c, d = ld_global_nc_v4_u32(norm_addr + h_off * Int64(2))
+                    nw_vecs[it, 0], nw_vecs[it, 1], nw_vecs[it, 2], nw_vecs[it, 3] = a, b, c, d
+                elif const_expr(self.vec_elems == 4):
+                    a, b = ld_global_nc_v2_u32(norm_addr + h_off * Int64(2))
+                    nw_vecs[it, 0], nw_vecs[it, 1] = a, b
+                else:
+                    nw_vecs[it, 0] = ld_global_nc_u32(norm_addr + h_off * Int64(2))
+
+        r_policy = Uint64(0)
+        if const_expr(self.evict_r_min_rows >= 0):
+            r_policy = weight_stream_policy(evict_r_flag)
+        out_policy = Uint64(0)
+        if const_expr(self.evict_out_min_rows >= 0):
+            out_policy = weight_stream_policy(evict_out_flag)
+
+        if const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        p_tok = out_addr + tok * Int64(self.hidden * 2)
+        raw_elems = self.splits * 5
+        raw_iters = (raw_elems + self.threads - 1) // self.threads
+        for k in cutlass.range_constexpr(raw_iters):
+            idx = k * self.threads + tidx
+            if idx < Int32(raw_elems):
+                s_raw[idx] = _ld_global_f32_ordered(p_tok + Int64(idx) * Int64(4))
+
+        r_vecs = cute.make_rmem_tensor(
+            cute.make_layout(
+                (self.vec_iters if self.preload_r else 1, 4, self.u_count),
+                stride=(4 * self.u_count, self.u_count, 1),
+            ),
+            Uint32,
+        )
+        h_bytes = Int64(self.hidden * 2)
+        if const_expr(self.preload_r):
+            for it in cutlass.range_constexpr(self.vec_iters):
+                v_idx = it * self.threads + tidx
+                if const_expr(self.exact_vecs) or v_idx < Int32(self.total_vecs):
+                    h_off = Int64(v_idx) * Int64(self.vec_elems)
+                    r_base = r_addr + (tok * Int64(4 * self.hidden) + h_off) * Int64(2)
+                    for s_id in cutlass.range_constexpr(4):
+                        u0, u1, u2, u3 = _load_vec_u32(
+                            r_base + Int64(s_id) * h_bytes,
+                            self.vec_elems,
+                            True,
+                            self.evict_r_min_rows >= 0,
+                            r_policy,
+                        )
+                        us = (u0, u1, u2, u3)
+                        for u_idx in cutlass.range_constexpr(self.u_count):
+                            r_vecs[it, s_id, u_idx] = us[u_idx]
+
+        cute.arch.sync_threads()
+
+        if warp < Int32(5):
+            v = Float32(0.0)
+            split_iters = (self.splits + 31) // 32
+            for c in cutlass.range_constexpr(split_iters):
+                s_idx = c * 32 + lane
+                if const_expr(self.splits % 32 == 0) or s_idx < Int32(self.splits):
+                    v = v + Float32(s_raw[s_idx * Int32(5) + warp])
+            v = _warp_sum(v)
+            if lane == Int32(0):
+                s_part[warp] = v
+
+        cute.arch.sync_threads()
+
+        tot0 = Float32(s_part[0])
+        input_rms = cute.math.rsqrt(
+            tot0 / Float32(4 * self.hidden) + Float32(self.rms_eps), fastmath=False
+        )
+        my_pre = Float32(0.0)
+        if lane < Int32(4):
+            my_mix = Float32(s_part[Int32(1) + lane])
+            logit = my_mix * input_rms * hc_scale + b_lane
+            my_pre = Float32(1.0) / (
+                Float32(1.0) + cute.math.exp(-logit, fastmath=False)
+            ) + Float32(self.hc_eps)
+        p0 = Float32(cute.arch.shuffle_sync(my_pre, Int32(0)))
+        p1 = Float32(cute.arch.shuffle_sync(my_pre, Int32(1)))
+        p2 = Float32(cute.arch.shuffle_sync(my_pre, Int32(2)))
+        p3 = Float32(cute.arch.shuffle_sync(my_pre, Int32(3)))
+
+        yc_vecs = cute.make_rmem_tensor(
+            cute.make_layout((self.vec_iters, self.u_count), stride=(self.u_count, 1)),
+            Uint32,
+        )
+        sq_c = Float32(0.0)
+        c_tok = collapsed_addr + tok * Int64(self.hidden * 2)
+        for it in cutlass.range_constexpr(self.vec_iters):
+            v_idx = it * self.threads + tidx
+            if const_expr(self.exact_vecs) or v_idx < Int32(self.total_vecs):
+                h_off = Int64(v_idx) * Int64(self.vec_elems)
+                if const_expr(self.preload_r):
+                    for u_idx in cutlass.range_constexpr(self.u_count):
+                        r0a, r0b = bfloat2_to_float2_scaled(r_vecs[it, 0, u_idx], Float32(1.0))
+                        r1a, r1b = bfloat2_to_float2_scaled(r_vecs[it, 1, u_idx], Float32(1.0))
+                        r2a, r2b = bfloat2_to_float2_scaled(r_vecs[it, 2, u_idx], Float32(1.0))
+                        r3a, r3b = bfloat2_to_float2_scaled(r_vecs[it, 3, u_idx], Float32(1.0))
+                        yp = pack_f32x2_to_bfloat2(
+                            p0 * r0a + p1 * r1a + p2 * r2a + p3 * r3a,
+                            p0 * r0b + p1 * r1b + p2 * r2b + p3 * r3b,
+                        )
+                        yc_vecs[it, u_idx] = yp
+                        ya, yb = _bf16_lo(yp), _bf16_hi(yp)
+                        sq_c = sq_c + ya * ya + yb * yb
+                else:
+                    r_base = r_addr + (tok * Int64(4 * self.hidden) + h_off) * Int64(2)
+                    r0s = _load_vec_u32(r_base, self.vec_elems, True, self.evict_r_min_rows >= 0, r_policy)
+                    r1s = _load_vec_u32(r_base + h_bytes, self.vec_elems, True, self.evict_r_min_rows >= 0, r_policy)
+                    r2s = _load_vec_u32(r_base + Int64(2) * h_bytes, self.vec_elems, True, self.evict_r_min_rows >= 0, r_policy)
+                    r3s = _load_vec_u32(r_base + Int64(3) * h_bytes, self.vec_elems, True, self.evict_r_min_rows >= 0, r_policy)
+                    for u_idx in cutlass.range_constexpr(self.u_count):
+                        r0a, r0b = bfloat2_to_float2_scaled(r0s[u_idx], Float32(1.0))
+                        r1a, r1b = bfloat2_to_float2_scaled(r1s[u_idx], Float32(1.0))
+                        r2a, r2b = bfloat2_to_float2_scaled(r2s[u_idx], Float32(1.0))
+                        r3a, r3b = bfloat2_to_float2_scaled(r3s[u_idx], Float32(1.0))
+                        yp = pack_f32x2_to_bfloat2(
+                            p0 * r0a + p1 * r1a + p2 * r2a + p3 * r3a,
+                            p0 * r0b + p1 * r1b + p2 * r2b + p3 * r3b,
+                        )
+                        yc_vecs[it, u_idx] = yp
+                        ya, yb = _bf16_lo(yp), _bf16_hi(yp)
+                        sq_c = sq_c + ya * ya + yb * yb
+
+                if const_expr(self.store_collapsed):
+                    c0 = yc_vecs[it, 0]
+                    c1 = yc_vecs[it, 1] if const_expr(self.u_count > 1) else Uint32(0)
+                    c2 = yc_vecs[it, 2] if const_expr(self.u_count > 2) else Uint32(0)
+                    c3 = yc_vecs[it, 3] if const_expr(self.u_count > 3) else Uint32(0)
+                    _store_vec_u32(
+                        c_tok + h_off * Int64(2),
+                        self.vec_elems,
+                        c0, c1, c2, c3,
+                        self.evict_out_min_rows >= 0,
+                        out_policy,
+                    )
+
+        sq_c = _warp_sum(sq_c)
+        if lane == Int32(0):
+            norm_sums[warp] = sq_c
+        cute.arch.sync_threads()
+
+        w_val = Float32(0.0)
+        if lane < Int32(self.warps):
+            w_val = Float32(norm_sums[lane])
+        total_sq = _warp_sum(w_val)
+        output_rms = cute.math.rsqrt(
+            total_sq / Float32(self.hidden) + Float32(self.norm_eps), fastmath=False
+        )
+
+        y_tok = out_addr + tok * Int64(self.hidden * 2)
+        for it in cutlass.range_constexpr(self.vec_iters):
+            v_idx = it * self.threads + tidx
+            if const_expr(self.exact_vecs) or v_idx < Int32(self.total_vecs):
+                h_off = Int64(v_idx) * Int64(self.vec_elems)
+                o_arr = cute.make_rmem_tensor(
+                    cute.make_layout((self.u_count,), stride=(1,)), Uint32
+                )
+                for u_idx in cutlass.range_constexpr(self.u_count):
+                    ya, yb = bfloat2_to_float2_scaled(yc_vecs[it, u_idx], output_rms)
+                    nwa, nwb = bfloat2_to_float2_scaled(nw_vecs[it, u_idx], Float32(1.0))
+                    o_arr[u_idx] = pack_f32x2_to_bfloat2(ya * nwa, yb * nwb)
+                o0 = o_arr[0]
+                o1 = o_arr[1] if const_expr(self.u_count > 1) else Uint32(0)
+                o2 = o_arr[2] if const_expr(self.u_count > 2) else Uint32(0)
+                o3 = o_arr[3] if const_expr(self.u_count > 3) else Uint32(0)
+                _store_vec_u32(
+                    y_tok + h_off * Int64(2),
+                    self.vec_elems,
+                    o0, o1, o2, o3,
+                    self.evict_out_min_rows >= 0,
+                    out_policy,
+                )
+
+        if const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
+
+
+__all__ = [
+    "MhcHeadKernel",
+    "MhcHeadSplitPartialKernel",
+    "MhcHeadSplitFinalizeKernel",
+    "_HEAD_THREADS",
+]
