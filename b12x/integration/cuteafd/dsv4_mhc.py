@@ -55,6 +55,7 @@ import torch
 from cutlass import Int32, Int64, const_expr
 
 from b12x.norm.mhc._head_cute import MhcHeadKernel
+from b12x.norm.mhc._post_cute import MHCPostVectorKernel
 from b12x.norm.mhc._kernels import (
     MHCFinalizeGramKernel,
     MHCPostPrePartialKernel,
@@ -248,23 +249,19 @@ class _MhcPostPre:
 
 class _MhcPost:
     def __init__(self, geometry: DSV4Geometry):
-        self.h, self.s = geometry.hidden, geometry.mhc_split_k
-        self.post = MHCPostPrePartialKernel(hidden_size=self.h, split_k=self.s, post_only=True)
+        self.h = geometry.hidden
+        self.post = MHCPostVectorKernel(
+            hidden_size=self.h,
+            threads=64,
+            vec_elems=8,
+            use_pdl=True,
+        )
 
     @cute.jit
     def __call__(self, x: cute.Pointer, residual: cute.Pointer, prev_post: cute.Pointer,
                  prev_comb: cute.Pointer, out: cute.Pointer, rows: Int32,
                  stream: cuda.CUstream):
-        h = self.h
-        m = Int64(rows)
-        xt = cute.make_tensor(x, cute.make_layout((m, h), stride=(h, 1)))
-        r = cute.make_tensor(residual, cute.make_layout((m, 4, h), stride=(4 * h, h, 1)))
-        pp = cute.make_tensor(prev_post, cute.make_layout((m, 4), stride=(4, 1)))
-        pc = cute.make_tensor(prev_comb, cute.make_layout((m, 4, 4), stride=(16, 4, 1)))
-        o = cute.make_tensor(out, cute.make_layout((m, 4, h), stride=(4 * h, h, 1)))
-        # Post-only ignores fn/partials; pass typed placeholders as the
-        # prepared launcher does.
-        self.post(xt, r, pp, pc, pc, pp, o, pp, o, rows, stream)
+        self.post(x, residual, prev_post, prev_comb, out, rows, stream)
 
 
 def _stream_ops(geometry: DSV4Geometry):
@@ -356,8 +353,13 @@ def compile_dsv4_mhc_post_aot(geometry: DSV4Geometry = FLASH):
         Operand("out", torch.bfloat16, f"[rows,4,{h}]", "out"),
     )
     return compile_program(
-        _MhcPost(geometry), name="dsv4_mhc_post", operands=operands,
-        scalars=(Scalar("rows"),), key=(h,), geometry={"hidden": h}, doc=__doc__,
+        _MhcPost(geometry),
+        name="dsv4_mhc_post",
+        operands=operands,
+        scalars=(Scalar("rows"),),
+        key=(h, "vec64_pdl"),
+        geometry={"hidden": h},
+        doc=__doc__,
     )
 
 
@@ -378,7 +380,7 @@ def compile_dsv4_mhc_head_aot(geometry: DSV4Geometry = FLASH, *, store_collapsed
                            norm_eps=geometry.norm_eps, store_collapsed=store_collapsed)
     return compile_program(
         kernel, name="dsv4_mhc_head", operands=operands, scalars=(Scalar("rows"),),
-        key=(h, geometry.norm_eps, geometry.hc_eps, store_collapsed),
+        key=(h, geometry.norm_eps, geometry.hc_eps, store_collapsed, "v2"),
         geometry={"hidden": h, "eps": geometry.norm_eps, "store_collapsed": store_collapsed},
         doc=__doc__,
     )

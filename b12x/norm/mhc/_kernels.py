@@ -45,6 +45,7 @@ from b12x._lib.intrinsics import (
     tf32_mma_m16n8k8_f32,
 )
 from b12x._lib.utils import current_cuda_stream
+from b12x.norm.mhc._post_cute import MHCPostVectorKernel
 
 
 def _compile_mhc_entry(*args, **kwargs):
@@ -5285,28 +5286,54 @@ def _run_mhc_prefill_tf32_project_launch(
     )
 
 
+class _MhcPostFromTensorKernel:
+    """Thin tensor-arg adapter over ``MHCPostVectorKernel`` for prepared launches."""
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        threads: int = 64,
+        vec_elems: int = 8,
+        use_pdl: bool = True,
+    ) -> None:
+        self.impl = MHCPostVectorKernel(
+            hidden_size=hidden_size,
+            threads=threads,
+            vec_elems=vec_elems,
+            use_pdl=use_pdl,
+            rows_first=False,
+        )
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Tensor,
+        residual: cute.Tensor,
+        prev_post: cute.Tensor,
+        prev_comb: cute.Tensor,
+        out: cute.Tensor,
+        tokens: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.impl(
+            x.iterator,
+            residual.iterator,
+            prev_post.iterator,
+            prev_comb.iterator,
+            out.iterator,
+            tokens,
+            stream,
+        )
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+@lru_cache(maxsize=16)
+def _post_vector_tensor_kernel(
+    hidden_size: int, threads: int = 64, vec_elems: int = 8, use_pdl: bool = True,
+) -> _MhcPostFromTensorKernel:
+    return _MhcPostFromTensorKernel(
+        hidden_size=hidden_size, threads=threads, vec_elems=vec_elems, use_pdl=use_pdl,
+    )
 
 
 def _run_mhc_post_launch(
@@ -5320,7 +5347,6 @@ def _run_mhc_post_launch(
 ) -> None:
     tokens = int(x.shape[0])
     hidden_size = int(residual.shape[2])
-    split_k = _split_k_for_hidden(hidden_size)
     _validate_tensor_shape("x", x, (tokens, hidden_size))
     _validate_tensor_shape("residual", residual, (tokens, _MHC_MULT, hidden_size))
     _validate_tensor_shape("prev_post", prev_post, (tokens, _MHC_MULT))
@@ -5337,25 +5363,6 @@ def _run_mhc_post_launch(
         ),
         _to_kernel_tensor(
             prev_comb,
-            cutlass.Float32,
-            assumed_align=4,
-            dynamic_layout=True,
-        ),
-        _to_kernel_tensor(
-            prev_comb,
-            cutlass.Float32,
-            assumed_align=4,
-            dynamic_layout=True,
-        ),
-        _to_kernel_tensor(
-            prev_post,
-            cutlass.Float32,
-            assumed_align=4,
-            dynamic_layout=True,
-        ),
-        _to_kernel_tensor(out, cutlass.BFloat16, dynamic_layout=True),
-        _to_kernel_tensor(
-            prev_post,
             cutlass.Float32,
             assumed_align=4,
             dynamic_layout=True,
@@ -5407,41 +5414,32 @@ def _run_mhc_post_launch(
     )
     hidden_specialization = _hidden_specialization_name(hidden_size)
     if hidden_size == _HIDDEN:
-        compile_name = "integration.residual.mhc_post_hidden4096_hctile128_all4"
+        compile_name = "integration.residual.mhc_post_hidden4096_vec"
         compile_key = (
-            ("threads", _THREADS),
+            ("threads", 64),
+            ("vec_elems", 8),
+            ("use_pdl", True),
             ("post_only", True),
             cache_key,
         )
     else:
         compile_name = (
-            f"integration.residual.mhc_post_{hidden_specialization}_hctile128_all4"
+            f"integration.residual.mhc_post_{hidden_specialization}_vec"
         )
         compile_key = (
             ("hidden_size", hidden_size),
-            ("threads", _THREADS),
+            ("threads", 64),
+            ("vec_elems", 8),
+            ("use_pdl", True),
             ("post_only", True),
             cache_key,
         )
     return _compile_mhc_entry(
-        _post_pre_partial_kernel(
-            hidden_size=hidden_size,
-            split_k=split_k,
-            post_only=True,
-        ),
-        compile_spec=KernelCompileSpec.from_key(compile_name, 3, compile_key),
+        _post_vector_tensor_kernel(hidden_size, 64, 8, True),
+        compile_spec=KernelCompileSpec.from_key(compile_name, 4, compile_key),
         compile_args=args,
         runtime_args=args,
     )
-
-
-
-
-
-
-
-
-
 
 
 def _run_mhc_pre_partial_launch(

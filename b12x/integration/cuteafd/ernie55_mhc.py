@@ -13,27 +13,29 @@ import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64
 
-from b12x.norm.mhc._head_cute import MhcHeadKernel, _HEAD_THREADS
-from b12x.norm.mhc._kernels import MHCFinalizeGramKernel, MHCPostPrePartialKernel
+from b12x.norm.mhc._ernie_kernels import (
+    ErnieMhcPreFinalizeKernel,
+    ErnieMhcPrePartialKernel,
+)
+from b12x.norm.mhc._head_cute import MhcHeadKernel
 
 from ._common import Operand, Scalar, compile_program
 
 _H = 4096
-_K = 4 * _H
 _SPLITS = 64
-_MIXES = 24
 _EPS = 1.0e-6
+_CHUNK_ROWS = 2752  # keeps residual + scratch within L2 across prefill widths
 
 
 class _Pre:
     def __init__(self):
-        self.project = MHCPostPrePartialKernel(
-            hidden_size=_H, split_k=_SPLITS, compute_gram=True,
-            pre_only=True, materialize_pre=False, partials_per_cta=4,
+        self.project = ErnieMhcPrePartialKernel(
+            block_m=32, split_first=False, use_pdl=True, fn_stages=2,
         )
-        self.finish = MHCFinalizeGramKernel(
-            hidden_size=_H, split_k=_SPLITS, rms_eps=_EPS, hc_eps=_EPS,
-            sinkhorn_iters=20, norm_eps=_EPS, fuse_norm=True, eps_outside_sqrt=True,
+        self.finish = ErnieMhcPreFinalizeKernel(
+            threads=256, rms_eps=_EPS, hc_eps=_EPS, sinkhorn_iters=20,
+            norm_eps=_EPS, eps_outside_sqrt=True, use_pdl=True,
+            preload_r=False, sinkhorn_at_end=True,
         )
 
     @cute.jit
@@ -41,46 +43,27 @@ class _Pre:
                  base: cute.Pointer, norm: cute.Pointer, post: cute.Pointer,
                  comb: cute.Pointer, y: cute.Pointer, scratch: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        m = Int64(rows)
-        r = cute.make_tensor(residual, cute.make_layout((m, 4, _H), stride=(_K, _H, 1)))
-        w = cute.make_tensor(fn, cute.make_layout((_MIXES, _K), stride=(1, _MIXES)))
-        p = cute.make_tensor(scratch, cute.make_layout((m, _SPLITS, 25), stride=(_SPLITS * 25, 25, 1)))
-        out = cute.make_tensor(y, cute.make_layout((m, _H), stride=(_H, 1)))
-        sc = cute.make_tensor(scale, cute.make_layout((3,)))
-        bias = cute.make_tensor(base, cute.make_layout((_MIXES,)))
-        # Pre-only projection reads r, w and writes p. No residual copy.
-        self.project(r, r, p, p, w, p, r, p, out, rows, stream)
-        self.finish(
-            r, p, sc, bias, out,
-            cute.make_tensor(post, cute.make_layout((m, 4), stride=(4, 1))),
-            cute.make_tensor(comb, cute.make_layout((m, 4, 4), stride=(16, 4, 1))),
-            cute.make_tensor(norm, cute.make_layout((_H,))),
-            sc, bias, rows, stream,
-        )
-
-
-class _Head(MhcHeadKernel):
-    @cute.jit
-    def __call__(self, residual: cute.Pointer, fn: cute.Pointer, scale: cute.Pointer,
-                 base: cute.Pointer, norm: cute.Pointer, collapsed: cute.Pointer,
-                 out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        m = Int64(rows)
-        output_layout = cute.make_layout((m, _H), stride=(_H, 1))
-        self.kernel(
-            cute.make_tensor(residual, cute.make_layout((m, 4, _H), stride=(_K, _H, 1))),
-            cute.make_tensor(fn, cute.make_layout((4, _K), stride=(1, 4))),
-            cute.make_tensor(scale, cute.make_layout((1,))),
-            cute.make_tensor(base, cute.make_layout((4,))),
-            cute.make_tensor(norm, cute.make_layout((_H,))),
-            cute.make_tensor(collapsed, output_layout),
-            cute.make_tensor(out, output_layout),
-        ).launch(grid=(rows, 1, 1), block=(_HEAD_THREADS, 1, 1), stream=stream)
+        chunk_cap = Int32(_CHUNK_ROWS)
+        offset = Int32(0)
+        while offset < rows:
+            rem = rows - offset
+            c_rows = chunk_cap if rem > chunk_cap else rem
+            off64 = Int64(offset)
+            r_ptr = residual + off64 * Int64(4 * _H)
+            p_ptr = scratch + off64 * Int64(_SPLITS * 25)
+            po_ptr = post + off64 * Int64(4)
+            co_ptr = comb + off64 * Int64(16)
+            y_ptr = y + off64 * Int64(_H)
+            self.project(r_ptr, fn, p_ptr, c_rows, stream)
+            self.finish(r_ptr, p_ptr, scale, base, norm, po_ptr, co_ptr, y_ptr, c_rows, stream)
+            offset = offset + c_rows
 
 
 def compile_ernie55_mhc_pre_aot():
     """Fuse mapping, pre/post gates, Sinkhorn, contraction, and layer input RMSNorm."""
     return compile_program(
-        _Pre(), name="ernie55_mhc_pre",
+        _Pre(),
+        name="ernie55_mhc_pre",
         operands=(
             Operand("residual", torch.bfloat16, "[rows,4,4096]"),
             Operand("fn", torch.float32, "[16384,24]"),
@@ -92,7 +75,8 @@ def compile_ernie55_mhc_pre_aot():
             Operand("y", torch.bfloat16, "[rows,4096]", "out"),
             Operand("scratch", torch.float32, "[rows,64,25]", "scratch"),
         ),
-        scalars=(Scalar("rows"),), key=(_H, _SPLITS, _EPS, 20),
+        scalars=(Scalar("rows"),),
+        key=(_H, _SPLITS, _EPS, 20, "ernie_v3_final", _CHUNK_ROWS),
         geometry={"hidden": _H, "eps_outside_sqrt": True, "eps": _EPS, "sinkhorn_iters": 20},
         scratch={"scratch": lambda rows: rows * _SPLITS * 25 * 4},
         doc=__doc__,
@@ -101,7 +85,18 @@ def compile_ernie55_mhc_pre_aot():
 
 def compile_ernie55_mhc_head_aot():
     """Collapse with eps inside the projection RMS and apply the terminal RMSNorm."""
-    kernel = _Head(hidden_size=_H, rms_eps=_EPS, hc_eps=_EPS, norm_eps=_EPS, store_collapsed=True)
+    kernel = MhcHeadKernel(
+        hidden_size=_H,
+        rms_eps=_EPS,
+        hc_eps=_EPS,
+        norm_eps=_EPS,
+        store_collapsed=True,
+        fn_col_major=True,
+        threads=256,
+        vec_elems=2,
+        use_pdl=False,
+        cache_r=True,
+    )
     return compile_program(
         kernel, name="ernie55_mhc_head",
         operands=(
@@ -113,7 +108,7 @@ def compile_ernie55_mhc_head_aot():
             Operand("collapsed", torch.bfloat16, "[rows,4096]", "out"),
             Operand("out", torch.bfloat16, "[rows,4096]", "out"),
         ),
-        scalars=(Scalar("rows"),), key=(_H, _EPS),
+        scalars=(Scalar("rows"),), key=(_H, _EPS, "ernie_head_v2"),
         geometry={"hidden": _H, "eps_outside_sqrt": False, "eps": _EPS},
         doc=__doc__,
     )

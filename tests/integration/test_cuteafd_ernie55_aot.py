@@ -35,6 +35,8 @@ from b12x.integration.cuteafd.ernie55_compressor import (
     compile_ernie55_swa_write_aot,
 )
 from b12x.integration.cuteafd.ernie55_hca import compile_ernie55_hca_aot
+from b12x.integration.cuteafd._common import FLASH
+from b12x.integration.cuteafd.dsv4_mhc import compile_dsv4_mhc_post_aot
 from b12x.integration.cuteafd.ernie55_mhc import (
     compile_ernie55_mhc_head_aot,
     compile_ernie55_mhc_pre_aot,
@@ -1862,3 +1864,147 @@ def test_ernie55_split_policy_and_zero_scratch_single_split_fallback() -> None:
     torch.testing.assert_close(hl1, hl4, atol=1e-4, rtol=1e-4)
     assert _cosine(ho32_1, ho32_4) > 0.99999
     torch.testing.assert_close(hl32_1, hl32_4, atol=1e-4, rtol=1e-4)
+
+
+@torch.inference_mode()
+def test_ernie55_mhc_pre_post_head_oracle_bitwise_invariance_and_graph_replay() -> None:
+    """Verify FP64 oracle parity, M=1..4096 per-row bitwise invariance, poison, and CUDA graph replay."""
+    dev = torch.device("cuda")
+    torch.manual_seed(20261203)
+    h = 4096
+    max_rows = 4096
+    eps = 1.0e-6
+
+    p_pre = compile_ernie55_mhc_pre_aot()
+    p_post = compile_dsv4_mhc_post_aot(FLASH)
+    p_head = compile_ernie55_mhc_head_aot()
+
+    resid = torch.randn((max_rows, 4, h), dtype=torch.bfloat16, device=dev) * 0.35
+    x_in = torch.randn((max_rows, h), dtype=torch.bfloat16, device=dev) * 0.35
+    fn_pre = torch.randn((4 * h, 24), dtype=torch.float32, device=dev) * 0.03
+    sc_pre = torch.tensor([0.08, 0.05, 0.3], dtype=torch.float32, device=dev)
+    bs_pre = torch.randn((24,), dtype=torch.float32, device=dev) * 0.3
+    norm_w = torch.randn((h,), dtype=torch.bfloat16, device=dev) * 0.1 + 1.0
+    fn_hd = torch.randn((4 * h, 4), dtype=torch.float32, device=dev) * 0.03
+    sc_hd = torch.tensor([0.1], dtype=torch.float32, device=dev)
+    bs_hd = torch.randn((4,), dtype=torch.float32, device=dev) * 0.3
+
+    post_out = torch.full((max_rows, 4), float("nan"), dtype=torch.float32, device=dev)
+    comb_out = torch.full((max_rows, 4, 4), float("nan"), dtype=torch.float32, device=dev)
+    y_out = torch.full((max_rows, h), float("nan"), dtype=torch.bfloat16, device=dev)
+    scratch = torch.full((p_pre.scratch_bytes(max_rows)["scratch"] // 4,), float("nan"), dtype=torch.float32, device=dev)
+    carry_out = torch.full((max_rows, 4, h), float("nan"), dtype=torch.bfloat16, device=dev)
+    coll_out = torch.full((max_rows, h), float("nan"), dtype=torch.bfloat16, device=dev)
+    hd_out = torch.full((max_rows, h), float("nan"), dtype=torch.bfloat16, device=dev)
+
+    with _frozen("ernie55 mhc pre/post/head"):
+        p_pre.launch(resid[:1], fn_pre, sc_pre, bs_pre, norm_w, post_out, comb_out, y_out, scratch, scalars=(1,))
+        p_post.launch(x_in[:1], resid[:1], post_out[:1], comb_out[:1], carry_out, scalars=(1,))
+        p_head.launch(resid[:1], fn_hd, sc_hd, bs_hd, norm_w, coll_out, hd_out, scalars=(1,))
+        torch.cuda.synchronize(dev)
+
+        ref_post1, ref_comb1, ref_y1 = post_out[:1].clone(), comb_out[:1].clone(), y_out[:1].clone()
+        ref_carry1 = carry_out[:1].clone()
+        ref_coll1, ref_hd1 = coll_out[:1].clone(), hd_out[:1].clone()
+
+        for r in (2, 16, 64, 80, 128, 1024, 2752, 4096):
+            post_out.fill_(float("nan"))
+            comb_out.fill_(float("nan"))
+            y_out.fill_(float("nan"))
+            scratch.fill_(float("nan"))
+            carry_out.fill_(float("nan"))
+            coll_out.fill_(float("nan"))
+            hd_out.fill_(float("nan"))
+
+            p_pre.launch(resid[:r], fn_pre, sc_pre, bs_pre, norm_w, post_out, comb_out, y_out, scratch, scalars=(r,))
+            p_post.launch(x_in[:r], resid[:r], post_out[:r], comb_out[:r], carry_out, scalars=(r,))
+            p_head.launch(resid[:r], fn_hd, sc_hd, bs_hd, norm_w, coll_out, hd_out, scalars=(r,))
+            torch.cuda.synchronize(dev)
+
+            if r < max_rows:
+                assert torch.isnan(post_out[r:]).all()
+                assert torch.isnan(comb_out[r:]).all()
+                assert torch.isnan(y_out[r:]).all()
+                assert torch.isnan(carry_out[r:]).all()
+                assert torch.isnan(coll_out[r:]).all()
+                assert torch.isnan(hd_out[r:]).all()
+
+            assert torch.equal(post_out[:1], ref_post1), f"pre post M=1 != M={r}[0]"
+            assert torch.equal(comb_out[:1], ref_comb1), f"pre comb M=1 != M={r}[0]"
+            assert torch.equal(y_out[:1], ref_y1), f"pre y M=1 != M={r}[0]"
+            assert torch.equal(carry_out[:1], ref_carry1), f"post M=1 != M={r}[0]"
+            assert torch.equal(coll_out[:1], ref_coll1), f"head coll M=1 != M={r}[0]"
+            assert torch.equal(hd_out[:1], ref_hd1), f"head out M=1 != M={r}[0]"
+
+    # FP64 oracle check at M=4096 (crosses _CHUNK_ROWS=2752 boundary cleanly)
+    flat = resid.flatten(1).double()
+    inv_rms = 1.0 / (torch.sqrt(flat.square().mean(dim=-1, keepdim=True)) + eps)
+    mixes = (flat @ fn_pre.double()) * inv_rms
+    pre_ref = torch.sigmoid(mixes[:, :4] * sc_pre.double()[0] + bs_pre.double()[:4]) + eps
+    post_ref = 2.0 * torch.sigmoid(mixes[:, 4:8] * sc_pre.double()[1] + bs_pre.double()[4:8])
+    comb_ref = torch.softmax(mixes[:, 8:].view(-1, 4, 4) * sc_pre.double()[2] + bs_pre.double()[8:].view(4, 4), dim=-1) + eps
+    comb_ref = comb_ref / (comb_ref.sum(dim=-2, keepdim=True) + eps)
+    for _ in range(19):
+        comb_ref = comb_ref / (comb_ref.sum(dim=-1, keepdim=True) + eps)
+        comb_ref = comb_ref / (comb_ref.sum(dim=-2, keepdim=True) + eps)
+    y_pre_ref = (pre_ref.unsqueeze(-1) * resid.double()).sum(dim=1).bfloat16().double()
+    y_ref = (y_pre_ref * torch.rsqrt(y_pre_ref.square().mean(dim=-1, keepdim=True) + eps) * norm_w.double()).bfloat16()
+    torch.testing.assert_close(post_out, post_ref.float(), rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(comb_out, comb_ref.float(), rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(y_out, y_ref, rtol=2.0**-6, atol=1.6e-2)
+    assert float((y_out != y_ref).float().mean()) < 0.01
+    assert _cosine(y_out, y_ref) > 0.99999
+
+    carry_ref = (
+        post_out.double().unsqueeze(-1) * x_in.double().unsqueeze(1)
+        + (comb_out.double().unsqueeze(-1) * resid.double().unsqueeze(2)).sum(dim=1)
+    ).bfloat16()
+    torch.testing.assert_close(carry_out, carry_ref, rtol=2.0**-6, atol=1.6e-2)
+    assert _cosine(carry_out, carry_ref) > 0.99999
+
+    hmixes = (flat @ fn_hd.double()) * torch.rsqrt(flat.square().mean(dim=-1, keepdim=True) + eps)
+    hpre = torch.sigmoid(hmixes * sc_hd.double() + bs_hd.double()) + eps
+    hcoll_ref = (hpre.unsqueeze(-1) * resid.double()).sum(dim=1).bfloat16()
+    hcf = hcoll_ref.double()
+    hout_ref = (hcf * torch.rsqrt(hcf.square().mean(dim=-1, keepdim=True) + eps) * norm_w.double()).bfloat16()
+    torch.testing.assert_close(coll_out, hcoll_ref, rtol=2.0**-6, atol=1.6e-2)
+    torch.testing.assert_close(hd_out, hout_ref, rtol=2.0**-6, atol=1.6e-2)
+    assert float((hd_out != hout_ref).float().mean()) < 0.01
+    assert _cosine(hd_out, hout_ref) > 0.99999
+
+    # CUDA graph capture + in-place mutation replay on a non-blocking stream
+    for r in (16, 2752, 4096):
+        g = torch.cuda.CUDAGraph()
+        s = torch.cuda.Stream()
+        torch.cuda.synchronize(dev)
+        with _frozen(f"ernie55 mhc graph capture r={r}"), torch.cuda.stream(s):
+            with torch.cuda.graph(g, stream=s):
+                p_pre.launch(resid[:r], fn_pre, sc_pre, bs_pre, norm_w, post_out, comb_out, y_out, scratch, scalars=(r,))
+                p_post.launch(x_in[:r], resid[:r], post_out[:r], comb_out[:r], carry_out, scalars=(r,))
+                p_head.launch(resid[:r], fn_hd, sc_hd, bs_hd, norm_w, coll_out, hd_out, scalars=(r,))
+            resid[:r].mul_(0.75).add_(0.05)
+            post_out.fill_(float("nan"))
+            comb_out.fill_(float("nan"))
+            y_out.fill_(float("nan"))
+            scratch.fill_(float("nan"))
+            carry_out.fill_(float("nan"))
+            coll_out.fill_(float("nan"))
+            hd_out.fill_(float("nan"))
+            g.replay()
+        s.synchronize()
+        assert torch.isfinite(post_out[:r]).all() and torch.isfinite(y_out[:r]).all()
+        assert torch.isfinite(carry_out[:r]).all() and torch.isfinite(hd_out[:r]).all()
+        post_e = torch.empty_like(post_out)
+        comb_e = torch.empty_like(comb_out)
+        y_e = torch.empty_like(y_out)
+        carry_e = torch.empty_like(carry_out)
+        coll_e = torch.empty_like(coll_out)
+        hd_e = torch.empty_like(hd_out)
+        p_pre.launch(resid[:r], fn_pre, sc_pre, bs_pre, norm_w, post_e, comb_e, y_e, scratch, scalars=(r,))
+        p_post.launch(x_in[:r], resid[:r], post_e[:r], comb_e[:r], carry_e, scalars=(r,))
+        p_head.launch(resid[:r], fn_hd, sc_hd, bs_hd, norm_w, coll_e, hd_e, scalars=(r,))
+        torch.cuda.synchronize(dev)
+        assert torch.equal(post_out[:r], post_e[:r]) and torch.equal(comb_out[:r], comb_e[:r])
+        assert torch.equal(y_out[:r], y_e[:r]) and torch.equal(carry_out[:r], carry_e[:r])
+        assert torch.equal(coll_out[:r], coll_e[:r]) and torch.equal(hd_out[:r], hd_e[:r])
+        g.reset()
