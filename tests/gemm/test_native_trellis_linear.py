@@ -682,6 +682,10 @@ def test_inkling_head_output_shards_byte_exact(bits):
     (6144, 4096, 2),
     (3072, 6912, 1),
     (4096, 3072, 2),
+    # One-wave 128x64, 64x64 last-wave and N640 (five N128 units) dispatch.
+    (4096, 640, 1),
+    (7168, 4096, 2),
+    (2048, 8192, 2),
 ])
 def test_prefill_128_body_mul1_bitwise_equality(bits, k, n, side, monkeypatch):
     from b12x.gemm.trellis_linear import _native
@@ -703,7 +707,7 @@ def test_prefill_128_body_mul1_bitwise_equality(bits, k, n, side, monkeypatch):
     base.launch(cap)
     ref_full = base.output.clone()
     with kernel_resolution_guard("prefill_128_body mul1 uses precompiled kernels"):
-        for rows in (1, 16, 64, 129, 130, 256, 2048, 2088, 2752, 4056, 4096):
+        for rows in (1, 16, 64, 129, 130, 200, 256, 384, 512, 1024, 1408, 2048, 2088, 2752, 4056, 4096):
             cand.partial.fill_(float("nan"))
             cand.output.fill_(float("nan"))
             cand.launch(rows)
