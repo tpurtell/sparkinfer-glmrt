@@ -14,12 +14,15 @@ from __future__ import annotations
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64, Uint32
+from cutlass import Float32, Int32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import (
     atomic_max_shared_f32,
+    bfloat2_habs2,
+    bfloat2_hmax2,
+    bfloat2_hmax_to_f32,
     byte_perm,
     cp_async4_shared_global,
     cvt_f32_to_e4m3,
@@ -30,10 +33,12 @@ from b12x._lib.intrinsics import (
     get_ptr_as_int64,
     ld_shared_f32,
     ld_shared_u32,
+    ld_shared_v4_u32,
     ldmatrix_m8n8x2_b16,
     ldmatrix_m8n8x4_b16,
     mma_m16n8k16_f32_bf16,
     mma_m16n8k32_f32_e4m3,
+    st_global_v4_u32,
     st_shared_bf16_from_f32,
     st_shared_f32,
     st_shared_u8,
@@ -1330,13 +1335,613 @@ def pv_bf16_pipelined(
     return acc
 
 
+@dsl_user_op
+def cp_async4_cg_shared_global_sz(
+    smem_addr: Int32,
+    gmem_addr: Int64,
+    src_size: Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """16-byte L1-bypassing `cp.async.cg.shared.global` with hardware zero-fill on `src_size=0`."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+            Int32(src_size).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.cg.shared.global [$0], [$1], 16, $2;",
+        "r,l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def pack_two_f16_scaled_to_half2(
+    pab_h2: Uint32,
+    w0: Uint32,
+    w1: Uint32,
+    is_hi: int,
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Multiply packed FP16 pair ``pab_h2`` by lane-matched FP16 scales from ``w0, w1``."""
+    sel = "0x7632" if int(is_hi) else "0x5410"
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(pab_h2).ir_value(loc=loc, ip=ip),
+                Uint32(w0).ir_value(loc=loc, ip=ip),
+                Uint32(w1).ir_value(loc=loc, ip=ip),
+            ],
+            f"""
+            {{
+                .reg .b32 gs;
+                prmt.b32 gs, $2, $3, {sel};
+                mul.rn.f16x2 $0, $1, gs;
+            }}
+            """,
+            "=r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def u8_zp_word_to_neg_half2(
+    zp_word: Uint32,
+    grp_idx: cutlass.Constexpr,
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Broadcast one byte from ``zp_word`` into ``half2(-(1024 + zp), -(1024 + zp))``."""
+    sel = 0x5050 + int(grp_idx) * 0x0101
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(zp_word).ir_value(loc=loc, ip=ip)],
+            f"{{ .reg .b32 m; mov.b32 m, 0x0000E400; prmt.b32 $0, $1, m, {sel:#x}; }}",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def u8_zps_to_neg_half2x2(
+    z0: Uint32,
+    z1: Uint32,
+    z2: Uint32,
+    z3: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32]:
+    """Pack 4 scalar ``u8`` zero points into two ``half2(-(1024 + zp))`` registers."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(z0).ir_value(loc=loc, ip=ip),
+            Uint32(z1).ir_value(loc=loc, ip=ip),
+            Uint32(z2).ir_value(loc=loc, ip=ip),
+            Uint32(z3).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 m, p01, p23;
+            mov.b32 m, 0x0000E400;
+            prmt.b32 p01, $2, $3, 0x0040;
+            prmt.b32 $0, p01, m, 0x5150;
+            prmt.b32 p23, $4, $5, 0x0040;
+            prmt.b32 $1, p23, m, 0x5150;
+        }
+        """,
+        "=&r,=r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def u8x4_zps_word_to_neg_half2x2(
+    zp_word: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32]:
+    """Pack 4 byte zero points from ``zp_word`` into ``half2(-(1024 + zp))`` pairs."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(zp_word).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b32 m;
+            mov.b32 m, 0x0000E400;
+            prmt.b32 $0, $2, m, 0x5150;
+            prmt.b32 $1, $2, m, 0x5352;
+        }
+        """,
+        "=&r,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def u8x4_to_half2x2(
+    word: Uint32,
+    neg01: Uint32,
+    neg23: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32]:
+    """Exact ``(u8 - zp) * B_scale`` to ``half2x2`` using per-key exponent embedded in ``neg01/neg23``.
+
+    Normal keys carry ``neg = 0xE400 | zp`` (``B_scale = 1``); tiny-scale keys carry
+    ``neg = 0xAC00 | zp`` (``B_scale = 2^-14``). Clearing bit 15 and the low byte of ``neg``
+    yields the matching positive bias (``0x6400`` or ``0x2C00``) with zero extra arguments.
+    """
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Uint32(neg01).ir_value(loc=loc, ip=ip),
+            Uint32(neg23).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 m, h01, h23;
+            mov.b32 m, 0x7F007F00;
+            prmt.b32 h01, $2, m, 0x4140;
+            prmt.b32 h23, $2, m, 0x4342;
+            lop3.b32 h01, h01, $3, m, 0xF8;
+            lop3.b32 h23, h23, $4, m, 0xF8;
+            add.f16x2 $0, h01, $3;
+            add.f16x2 $1, h23, $4;
+        }
+        """,
+        "=&r,=r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def prescale_f16_pair_and_neg(
+    sc_h2: Uint32,
+    neg_h2: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32]:
+    """Per-key exact power-of-two balance for small FP16 KV scales (``0 < s < 1.0``).
+
+    For each half of ``sc_h2`` with ``1 <= bits < 0x3C00`` (covering every subnormal down to
+    ``2^-24``), multiplies the scale by ``2^14`` (into ``[2^-10, 16376]``) and shifts the
+    matching half of ``neg_h2`` from ``0xE400|zp`` to ``0xAC00|zp`` (scaling ``code - zp`` by
+    ``2^-14`` in ``u8x4_to_half2x2``). Prevents ``prob * scale`` underflow to zero with exact
+    cancellation ``2^14 * 2^-14 == 1`` in the MMA product.
+    """
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(sc_h2).ir_value(loc=loc, ip=ip),
+            Uint32(neg_h2).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 slo, shi, mlo, mhi, mul_h2, nlo, nhi, nsub;
+            .reg .pred plo, phi;
+            and.b32 slo, $2, 0xFFFF;
+            shr.b32 shi, $2, 16;
+            sub.u32 slo, slo, 1;
+            sub.u32 shi, shi, 1;
+            setp.lt.u32 plo, slo, 0x3BFF;
+            setp.lt.u32 phi, shi, 0x3BFF;
+            selp.b32 mlo, 0x7400, 0x3C00, plo;
+            selp.b32 mhi, 0x74000000, 0x3C000000, phi;
+            or.b32 mul_h2, mlo, mhi;
+            selp.b32 nlo, 0x3800, 0, plo;
+            selp.b32 nhi, 0x38000000, 0, phi;
+            or.b32 nsub, nlo, nhi;
+            mul.rn.f16x2 $0, $2, mul_h2;
+            sub.u32 $1, $3, nsub;
+        }
+        """,
+        "=&r,=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@cute.jit
+def bf16x16_reduce_amax(
+    u0: Uint32,
+    u1: Uint32,
+    u2: Uint32,
+    u3: Uint32,
+    u4: Uint32,
+    u5: Uint32,
+    u6: Uint32,
+    u7: Uint32,
+    *,
+    width: cutlass.Constexpr = 16,
+) -> Float32:
+    """Tree-reduce absolute maximum of 8 packed ``bf16x2`` registers across ``width`` lanes."""
+    m0 = bfloat2_hmax2(bfloat2_habs2(u0), bfloat2_habs2(u1))
+    m1 = bfloat2_hmax2(bfloat2_habs2(u2), bfloat2_habs2(u3))
+    m2 = bfloat2_hmax2(bfloat2_habs2(u4), bfloat2_habs2(u5))
+    m3 = bfloat2_hmax2(bfloat2_habs2(u6), bfloat2_habs2(u7))
+    m_pair = bfloat2_hmax2(bfloat2_hmax2(m0, m1), bfloat2_hmax2(m2, m3))
+    if cutlass.const_expr(width >= 32):
+        m_pair = bfloat2_hmax2(m_pair, Uint32(cute.arch.shuffle_sync_bfly(m_pair, offset=16)))
+    if cutlass.const_expr(width >= 16):
+        m_pair = bfloat2_hmax2(m_pair, Uint32(cute.arch.shuffle_sync_bfly(m_pair, offset=8)))
+    for off in cutlass.range_constexpr(3):
+        m_pair = bfloat2_hmax2(m_pair, Uint32(cute.arch.shuffle_sync_bfly(m_pair, offset=(1 << off))))
+    return bfloat2_hmax_to_f32(m_pair)
+
+
+@dsl_user_op
+def imma_m16n8k32_u8(
+    c0: Int32,
+    c1: Int32,
+    c2: Int32,
+    c3: Int32,
+    a0: Uint32,
+    a1: Uint32,
+    a2: Uint32,
+    a3: Uint32,
+    b0: Uint32,
+    b1: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Int32, Int32, Int32, Int32]:
+    """Warp IMMA ``mma.sync.aligned.m16n8k32.row.col.s32.u8.u8.s32``."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(a0).ir_value(loc=loc, ip=ip),
+            Uint32(a1).ir_value(loc=loc, ip=ip),
+            Uint32(a2).ir_value(loc=loc, ip=ip),
+            Uint32(a3).ir_value(loc=loc, ip=ip),
+            Uint32(b0).ir_value(loc=loc, ip=ip),
+            Uint32(b1).ir_value(loc=loc, ip=ip),
+            Int32(c0).ir_value(loc=loc, ip=ip),
+            Int32(c1).ir_value(loc=loc, ip=ip),
+            Int32(c2).ir_value(loc=loc, ip=ip),
+            Int32(c3).ir_value(loc=loc, ip=ip),
+        ],
+        "mma.sync.aligned.m16n8k32.row.col.s32.u8.u8.s32 "
+        "{$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",
+        "=r,=r,=r,=r,r,r,r,r,r,r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Int32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Int32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+        Int32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
+        Int32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def imma_m16n8k32_s8_u8(
+    c0: Int32,
+    c1: Int32,
+    c2: Int32,
+    c3: Int32,
+    a0: Uint32,
+    a1: Uint32,
+    a2: Uint32,
+    a3: Uint32,
+    b0: Uint32,
+    b1: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Int32, Int32, Int32, Int32]:
+    """Warp IMMA ``mma.sync.aligned.m16n8k32.row.col.s32.s8.u8.s32``."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(a0).ir_value(loc=loc, ip=ip),
+            Uint32(a1).ir_value(loc=loc, ip=ip),
+            Uint32(a2).ir_value(loc=loc, ip=ip),
+            Uint32(a3).ir_value(loc=loc, ip=ip),
+            Uint32(b0).ir_value(loc=loc, ip=ip),
+            Uint32(b1).ir_value(loc=loc, ip=ip),
+            Int32(c0).ir_value(loc=loc, ip=ip),
+            Int32(c1).ir_value(loc=loc, ip=ip),
+            Int32(c2).ir_value(loc=loc, ip=ip),
+            Int32(c3).ir_value(loc=loc, ip=ip),
+        ],
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.u8.s32 "
+        "{$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",
+        "=r,=r,=r,=r,r,r,r,r,r,r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Int32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Int32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+        Int32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
+        Int32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def dp4a_u32(a: Uint32, b: Uint32, c: Int32, *, loc=None, ip=None) -> Int32:
+    """Unsigned 4-way byte dot-product accumulate ``dp4a.u32.u32``."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(a).ir_value(loc=loc, ip=ip),
+                Uint32(b).ir_value(loc=loc, ip=ip),
+                Int32(c).ir_value(loc=loc, ip=ip),
+            ],
+            "dp4a.u32.u32 $0, $1, $2, $3;",
+            "=r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def dp4a_s32(a: Uint32, b: Uint32, c: Int32, *, loc=None, ip=None) -> Int32:
+    """Signed 4-way byte dot-product accumulate ``dp4a.s32.s32``."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(a).ir_value(loc=loc, ip=ip),
+                Uint32(b).ir_value(loc=loc, ip=ip),
+                Int32(c).ir_value(loc=loc, ip=ip),
+            ],
+            "dp4a.s32.s32 $0, $1, $2, $3;",
+            "=r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def f32x4_to_u8x4(
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+    inv_scale: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Pack 4 non-negative floats scaled by ``inv_scale`` (<= 255) into ``u8x4``."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Float32(v0).ir_value(loc=loc, ip=ip),
+                Float32(v1).ir_value(loc=loc, ip=ip),
+                Float32(v2).ir_value(loc=loc, ip=ip),
+                Float32(v3).ir_value(loc=loc, ip=ip),
+                Float32(inv_scale).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .f32 f0, f1, f2, f3;
+                .reg .b32 m, p, q;
+                mov.b32 m, 0x4B000000;
+                fma.rn.f32 f0, $1, $5, m;
+                fma.rn.f32 f1, $2, $5, m;
+                fma.rn.f32 f2, $3, $5, m;
+                fma.rn.f32 f3, $4, $5, m;
+                prmt.b32 p, f0, f1, 0x0040;
+                prmt.b32 q, f2, f3, 0x0040;
+                prmt.b32 $0, p, q, 0x5410;
+            }
+            """,
+            "=r,f,f,f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def bf16x2_pair_to_2i8_s8x4(
+    w0: Uint32,
+    w1: Uint32,
+    inv_scale: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32]:
+    """Quantize 4 BF16 values into residual-split ``(hi_s8x4, lo_s8x4)`` where ``128*hi + lo = round(x*inv_scale)``."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(w0).ir_value(loc=loc, ip=ip),
+            Uint32(w1).ir_value(loc=loc, ip=ip),
+            Float32(inv_scale).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 m, b0, b1, b2, b3, ph01, ph23, pl01, pl23;
+            .reg .f32 f0, f1, f2, f3;
+            .reg .s32 q0, q1, q2, q3, h0, h1, h2, h3, l0, l1, l2, l3;
+            mov.b32 m, 0x00000000;
+            prmt.b32 b0, $2, m, 0x1044;
+            prmt.b32 b1, $2, m, 0x3244;
+            prmt.b32 b2, $3, m, 0x1044;
+            prmt.b32 b3, $3, m, 0x3244;
+            mov.b32 f0, b0;
+            mov.b32 f1, b1;
+            mov.b32 f2, b2;
+            mov.b32 f3, b3;
+            fma.rn.f32 f0, f0, $4, 0f4B400000;
+            fma.rn.f32 f1, f1, $4, 0f4B400000;
+            fma.rn.f32 f2, f2, $4, 0f4B400000;
+            fma.rn.f32 f3, f3, $4, 0f4B400000;
+            mov.b32 q0, f0; sub.s32 q0, q0, 0x4B400000;
+            mov.b32 q1, f1; sub.s32 q1, q1, 0x4B400000;
+            mov.b32 q2, f2; sub.s32 q2, q2, 0x4B400000;
+            mov.b32 q3, f3; sub.s32 q3, q3, 0x4B400000;
+            add.s32 h0, q0, 64; shr.s32 h0, h0, 7;
+            add.s32 h1, q1, 64; shr.s32 h1, h1, 7;
+            add.s32 h2, q2, 64; shr.s32 h2, h2, 7;
+            add.s32 h3, q3, 64; shr.s32 h3, h3, 7;
+            shl.b32 l0, h0, 7; sub.s32 l0, q0, l0;
+            shl.b32 l1, h1, 7; sub.s32 l1, q1, l1;
+            shl.b32 l2, h2, 7; sub.s32 l2, q2, l2;
+            shl.b32 l3, h3, 7; sub.s32 l3, q3, l3;
+            prmt.b32 ph01, h0, h1, 0x0040;
+            prmt.b32 ph23, h2, h3, 0x0040;
+            prmt.b32 $0, ph01, ph23, 0x5410;
+            prmt.b32 pl01, l0, l1, 0x0040;
+            prmt.b32 pl23, l2, l3, 0x0040;
+            prmt.b32 $1, pl01, pl23, 0x5410;
+        }
+        """,
+        "=r,=r,r,r,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@cute.jit
+def coalesced_emit_16x512_u16_from_smem(
+    kv_base_addr: Int32,
+    dst_head0_ptr: Int64,
+    dst_head_stride: Int64,
+    w_in_wg: Int32,
+    lane: Int32,
+    *,
+    barrier_id: cutlass.Constexpr = 3,
+):
+    """Barrier on staged 16x512 XOR-swizzled u16 SMEM and emit coalesced 128-bit stores."""
+    cute.arch.barrier(barrier_id=barrier_id, number_of_threads=256)
+    h_idx0 = w_in_wg * Int32(2)
+    for h_delta in cutlass.range_constexpr(2):
+        h_loc = h_idx0 + Int32(h_delta)
+        h_xor = h_loc & Int32(7)
+        sm_h = kv_base_addr + h_loc * Int32(1024)
+        dst_h = dst_head0_ptr + Int64(h_loc) * dst_head_stride
+        for half_i in cutlass.range_constexpr(2):
+            swiz_c = (Int32(half_i * 32) + lane) ^ h_xor
+            v0, v1, v2, v3 = ld_shared_v4_u32(sm_h + swiz_c * Int32(16))
+            st_global_v4_u32(dst_h + Int64(half_i * 512 + lane * 16), v0, v1, v2, v3)
+
+
+@dsl_user_op
+def ld_shared_u64(smem_addr: Int32, *, loc=None, ip=None) -> Uint64:
+    """Load 64 bits (uint64) from shared memory. smem_addr is a u32 shared-memory address."""
+    res = llvm.inline_asm(
+        T.i64(),
+        [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.shared.u64 $0, [$1];",
+        "=l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Uint64(res)
+
+
 __all__ = [
+    "bf16x16_reduce_amax",
+    "bf16x2_pair_to_2i8_s8x4",
+    "coalesced_emit_16x512_u16_from_smem",
+    "cp_async4_cg_shared_global_sz",
+    "dp4a_s32",
+    "dp4a_u32",
     "exp2_approx",
+    "f32x4_to_u8x4",
+    "imma_m16n8k32_s8_u8",
+    "imma_m16n8k32_u8",
+    "ld_shared_u64",
     "log2_approx",
     "mask_and_scale",
     "mask_and_scale_pipelined",
     "online_softmax",
     "online_softmax_pipelined",
+    "pack_two_f16_scaled_to_half2",
+    "prescale_f16_pair_and_neg",
     "pv_bf16",
     "pv_bf16_pipelined",
     "pv_fp8",
@@ -1344,5 +1949,9 @@ __all__ = [
     "qk_bf16_pipelined",
     "qk_fp8",
     "stage_absorbed_query",
+    "u8_zp_word_to_neg_half2",
+    "u8_zps_to_neg_half2x2",
+    "u8x4_zps_word_to_neg_half2x2",
+    "u8x4_to_half2x2",
     "write_partial_or_final",
 ]

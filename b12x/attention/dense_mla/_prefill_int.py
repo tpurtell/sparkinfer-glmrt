@@ -26,7 +26,18 @@ overlaps the second half's value product.  A half chunk that reaches past ``cach
 gathered per record with the request's token zero substituted for the invalid
 tail (masked by the consumer, never poisoning PV).
 
-Serves the single-split, non-windowed causal extend route.
+Serves single-split causal extend routes (both full and windowed SWA-512).
+
+Numeric range limits (``use_f16_i8=True`` FP16-operand MMA path):
+- Per-head query scaling uses exact IEEE-754 power-of-2 scaling into ``[16, 32)`` so
+  BF16-to-FP16 staging preserves every mantissa bit across extreme query magnitudes
+  (including ``|Q| > 65504``); within a single head, channels smaller than
+  ``~2^-26 * amax`` underflow the shared FP16 exponent.
+- Softmax probabilities staged in FP16 flush ``p < 2^-25`` to zero before PV MMA
+  (standard FP16 MMA attention bound; negligible unless a flushed key carries extreme
+  adversarial value magnitude). Valid subnormal FP16 KV scales down to ``2^-24`` are
+  preserved without ``prob * scale`` underflow via per-key exact ``2^14 / 2^-14``
+  split-exponent balancing (``prescale_f16_pair_and_neg`` + ``u8x4_to_half2x2``).
 """
 
 from __future__ import annotations
@@ -41,22 +52,30 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import (
     cp_async_bulk_g2s_mbar,
+    f16_mma_m16n8k16_f32,
+    f32_to_raw_bits,
     fmax_f32,
     byte_perm,
     get_ptr_as_int64,
+    half2_mul,
     ld_global_nc_v4_u32,
     ld_shared_f32,
+    ld_shared_u32,
+    ld_shared_v2_u32,
     ld_shared_v4_f32,
     ld_shared_v4_u32,
     ldmatrix_m16n16x1_trans_b8,
     ldmatrix_m8n8x4_b16,
     mma_m16n8k16_f32_bf16,
     pack_f32x2_to_bfloat2,
+    pack_f32x2_to_half2,
     shared_ptr_to_u32,
     st_global_u32,
+    st_shared_f32,
     st_shared_u32,
     st_shared_v4_f32,
     st_shared_v4_u32,
+    u32_as_f32,
 )
 from b12x.attention._shared.kv_int_quant import (
     MlaRecordLayout,
@@ -65,8 +84,17 @@ from b12x.attention._shared.kv_int_quant import (
     ld_shared_u16_zext,
     u8x4_rope_to_bf16x2x2,
 )
+from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
-from ._math import exp2_approx, log2_approx
+from ._math import (
+    bf16x16_reduce_amax,
+    coalesced_emit_16x512_u16_from_smem,
+    exp2_approx,
+    log2_approx,
+    prescale_f16_pair_and_neg,
+    u8x4_zps_word_to_neg_half2x2,
+    u8x4_to_half2x2,
+)
 
 LATENT_DIM = 512
 ROPE_DIM = 64
@@ -372,6 +400,9 @@ class DenseMlaIntPrefillKernel:
         num_heads: int,
         kv_layout: MlaRecordLayout,
         page_size: int = 64,
+        window_size: int | None = None,
+        use_f16_i8: bool = False,
+        coalesced_epilogue: bool = False,
         min_blocks: int = 1,
     ):
         if num_heads % HEADS_PER_TILE:
@@ -393,9 +424,15 @@ class DenseMlaIntPrefillKernel:
             or (lay.rope_fmt == "i8" and lay.rope_meta_offset % 4)
         ):
             raise ValueError("unsupported int MLA record alignment")
+        if use_f16_i8 and lay.content_fmt != "i8":
+            raise ValueError("use_f16_i8 requires i8 latent records")
         self.kv_layout = lay
         self.num_heads = int(num_heads)
         self.page_size = int(page_size)
+        self.window_size = None if window_size is None else int(window_size)
+        if self.window_size is not None and self.window_size <= 0:
+            raise ValueError("window_size must be positive")
+        self.use_f16_i8 = bool(use_f16_i8)
         self.min_blocks = int(min_blocks)
         self.head_tiles = self.num_heads // HEADS_PER_TILE
         self.record_bytes = int(lay.record_bytes)
@@ -407,6 +444,11 @@ class DenseMlaIntPrefillKernel:
         self.scales_offset = int(lay.latent_scales_offset)
         self.zps_offset = int(lay.latent_zps_offset)
         self.kv_bytes = max(HALF_CHUNK * self.record_bytes, STAGING_BYTES)
+        self.coalesced_epilogue = (
+            (bool(coalesced_epilogue) or self.use_f16_i8)
+            and (not self.i4)
+            and (self.kv_bytes >= 16384)
+        )
         total = smem_bytes(self.record_bytes)
         if total + _STATIC_SMEM >= 101376:
             raise ValueError(f"int MLA prefill tile needs {total} bytes of SMEM")
@@ -455,11 +497,22 @@ class DenseMlaIntPrefillKernel:
 
     # ------------------------------------------------------------------ stage
     @cute.jit
+    def _q_scale_addr(self, q_addr: Int32, q_row_slot: Int32, head_idx: Int32) -> Int32:
+        """Pad slot of query rows 1..16 (16B each) holding all 64 Float32 Q scales."""
+        pad_row = Int32(1) + q_row_slot * Int32(4) + (head_idx >> Int32(2))
+        return (
+            q_addr
+            + pad_row * Int32(Q_ROW_BYTES)
+            + Int32(MBAR_OFFSET)
+            + (head_idx & Int32(3)) * Int32(4)
+        )
+
+    @cute.jit
     def _stage_query(
         self, q_bytes: cute.Tensor, q_addr: Int32, query_row: Int32, head_base: Int32,
         total_q: Int32, tid: Int32, q_stride_row_bytes: Int64,
     ):
-        """Stage sixteen BF16 heads of four query rows, 64 threads per row.
+        """Stage sixteen BF16 (or dynamic FP16-scaled) heads of four query rows.
 
         Each 32-dim unit is permuted so the score MMA's k-slots
         (2t, 2t+1, 2t+8, 2t+9) address the dimensions a non-transposed
@@ -467,56 +520,136 @@ class DenseMlaIntPrefillKernel:
         consecutive bytes (i8, u8 tail) or eight consecutive nibbles (i4).
         A BF16 tail stays in natural order.
         """
-        group = tid >> Int32(6)
-        t = tid & Int32(63)
-        row = query_row + group
-        if row >= total_q:
-            row = Int32(0)
-        units_per_head = QK_DIM // 32
-        latent_units = LATENT_DIM // 32
-        unit = t
-        while unit < Int32(HEADS_PER_TILE * units_per_head):
-            head = unit // Int32(units_per_head)
-            ub = unit - head * Int32(units_per_head)
-            src = get_ptr_as_int64(
-                q_bytes,
-                row.to(Int64) * q_stride_row_bytes
-                + (head_base + head).to(Int64) * Int64(QK_DIM * 2)
-                + (ub * Int32(64)).to(Int64),
-            )
-            w0, w1, w2, w3 = ld_global_nc_v4_u32(src)
-            w4, w5, w6, w7 = ld_global_nc_v4_u32(src + Int64(16))
-            w8, w9, w10, w11 = ld_global_nc_v4_u32(src + Int64(32))
-            w12, w13, w14, w15 = ld_global_nc_v4_u32(src + Int64(48))
-            dst = (
-                q_addr
-                + group * Int32(HEADS_PER_TILE * Q_ROW_BYTES)
-                + head * Int32(Q_ROW_BYTES)
-                + ub * Int32(64)
-            )
-            if ub < Int32(latent_units):
-                if cutlass.const_expr(self.i4):
-                    st_shared_v4_u32(dst, w0, w4, w8, w12)
-                    st_shared_v4_u32(dst + Int32(16), w1, w5, w9, w13)
-                    st_shared_v4_u32(dst + Int32(32), w2, w6, w10, w14)
-                    st_shared_v4_u32(dst + Int32(48), w3, w7, w11, w15)
-                else:
-                    st_shared_v4_u32(dst, w0, w2, w4, w6)
-                    st_shared_v4_u32(dst + Int32(16), w1, w3, w5, w7)
-                    st_shared_v4_u32(dst + Int32(32), w8, w10, w12, w14)
-                    st_shared_v4_u32(dst + Int32(48), w9, w11, w13, w15)
-            else:
+        if cutlass.const_expr(self.use_f16_i8):
+            warp_id = tid >> Int32(5)
+            lane = tid & Int32(31)
+            for h_iter in cutlass.range(8, unroll=1):
+                qh = warp_id * Int32(8) + Int32(h_iter)
+                group = qh >> Int32(4)
+                head = qh & Int32(15)
+                row = query_row + group
+                if row >= total_q:
+                    row = Int32(0)
+                src_head = get_ptr_as_int64(
+                    q_bytes,
+                    row.to(Int64) * q_stride_row_bytes
+                    + (head_base + head).to(Int64) * Int64(QK_DIM * 2),
+                )
+                u0_0, u0_1, u0_2, u0_3 = ld_global_nc_v4_u32(src_head + Int64(lane * 16))
+                u1_0, u1_1, u1_2, u1_3 = ld_global_nc_v4_u32(src_head + Int64((lane + Int32(32)) * 16))
+                amax = bf16x16_reduce_amax(
+                    u0_0, u0_1, u0_2, u0_3, u1_0, u1_1, u1_2, u1_3, width=32
+                )
+                has_nz = amax > Float32(1.0e-35)
+                # Exact power-of-2 scaling puts |Q_nope| in [16, 32) so BF16->FP16 loses 0 mantissa bits.
+                q_exp_bits = (f32_to_raw_bits(amax) & Uint32(0x7F800000)) - Uint32(4 << 23)
+                inv_s = u32_as_f32(Uint32(254 << 23) - q_exp_bits) if has_nz else Float32(0.0)
+                q_s = u32_as_f32(q_exp_bits) if has_nz else Float32(0.0)
+                if lane == Int32(0):
+                    st_shared_f32(self._q_scale_addr(q_addr, group, head), q_s)
+                q_row_smem = (
+                    q_addr
+                    + group * Int32(HEADS_PER_TILE * Q_ROW_BYTES)
+                    + head * Int32(Q_ROW_BYTES)
+                )
+                u_tup = ((u0_0, u0_1, u0_2, u0_3), (u1_0, u1_1, u1_2, u1_3))
+                for seg_i in cutlass.range_constexpr(2):
+                    v_loc = lane + Int32(seg_i * 32)
+                    ub = v_loc >> Int32(2)
+                    half_seg = (v_loc >> Int32(1)) & Int32(1)
+                    in_half = v_loc & Int32(1)
+                    dst_u = q_row_smem + ub * Int32(64) + half_seg * Int32(32) + in_half * Int32(8)
+                    w_0, w_1, w_2, w_3 = u_tup[seg_i]
+                    st_shared_u32(dst_u, pack_f32x2_to_half2(_bf16_lo(w_0) * inv_s, _bf16_hi(w_0) * inv_s))
+                    st_shared_u32(dst_u + Int32(16), pack_f32x2_to_half2(_bf16_lo(w_1) * inv_s, _bf16_hi(w_1) * inv_s))
+                    st_shared_u32(dst_u + Int32(4), pack_f32x2_to_half2(_bf16_lo(w_2) * inv_s, _bf16_hi(w_2) * inv_s))
+                    st_shared_u32(dst_u + Int32(20), pack_f32x2_to_half2(_bf16_lo(w_3) * inv_s, _bf16_hi(w_3) * inv_s))
+
+            idx_r = tid
+            while idx_r < Int32(QUERY_TILE * HEADS_PER_TILE * 8):
+                qh = idx_r >> Int32(3)
+                rc = idx_r & Int32(7)
+                group = qh >> Int32(4)
+                head = qh & Int32(15)
+                row = query_row + group
+                if row >= total_q:
+                    row = Int32(0)
+                src_r = get_ptr_as_int64(
+                    q_bytes,
+                    row.to(Int64) * q_stride_row_bytes
+                    + (head_base + head).to(Int64) * Int64(QK_DIM * 2)
+                    + Int64(LATENT_DIM * 2 + rc * 16),
+                )
+                r0, r1, r2, r3 = ld_global_nc_v4_u32(src_r)
+                dst_rope = (
+                    q_addr
+                    + group * Int32(HEADS_PER_TILE * Q_ROW_BYTES)
+                    + head * Int32(Q_ROW_BYTES)
+                    + Int32(LATENT_DIM * 2)
+                )
                 if cutlass.const_expr(self.i8_rope):
-                    st_shared_v4_u32(dst, w0, w2, w4, w6)
-                    st_shared_v4_u32(dst + Int32(16), w1, w3, w5, w7)
-                    st_shared_v4_u32(dst + Int32(32), w8, w10, w12, w14)
-                    st_shared_v4_u32(dst + Int32(48), w9, w11, w13, w15)
+                    ub_loc = rc >> Int32(2)
+                    half_seg = (rc >> Int32(1)) & Int32(1)
+                    in_half = rc & Int32(1)
+                    dst_u = dst_rope + ub_loc * Int32(64) + half_seg * Int32(32) + in_half * Int32(8)
+                    st_shared_u32(dst_u, r0)
+                    st_shared_u32(dst_u + Int32(16), r1)
+                    st_shared_u32(dst_u + Int32(4), r2)
+                    st_shared_u32(dst_u + Int32(20), r3)
                 else:
-                    st_shared_v4_u32(dst, w0, w1, w2, w3)
-                    st_shared_v4_u32(dst + Int32(16), w4, w5, w6, w7)
-                    st_shared_v4_u32(dst + Int32(32), w8, w9, w10, w11)
-                    st_shared_v4_u32(dst + Int32(48), w12, w13, w14, w15)
-            unit += Int32(64)
+                    st_shared_v4_u32(dst_rope + rc * Int32(16), r0, r1, r2, r3)
+                idx_r += Int32(256)
+        else:
+            group = tid >> Int32(6)
+            t = tid & Int32(63)
+            row = query_row + group
+            if row >= total_q:
+                row = Int32(0)
+            units_per_head = QK_DIM // 32
+            latent_units = LATENT_DIM // 32
+            unit = t
+            while unit < Int32(HEADS_PER_TILE * units_per_head):
+                head = unit // Int32(units_per_head)
+                ub = unit - head * Int32(units_per_head)
+                src = get_ptr_as_int64(
+                    q_bytes,
+                    row.to(Int64) * q_stride_row_bytes
+                    + (head_base + head).to(Int64) * Int64(QK_DIM * 2)
+                    + (ub * Int32(64)).to(Int64),
+                )
+                w0, w1, w2, w3 = ld_global_nc_v4_u32(src)
+                w4, w5, w6, w7 = ld_global_nc_v4_u32(src + Int64(16))
+                w8, w9, w10, w11 = ld_global_nc_v4_u32(src + Int64(32))
+                w12, w13, w14, w15 = ld_global_nc_v4_u32(src + Int64(48))
+                dst = (
+                    q_addr
+                    + group * Int32(HEADS_PER_TILE * Q_ROW_BYTES)
+                    + head * Int32(Q_ROW_BYTES)
+                    + ub * Int32(64)
+                )
+                if ub < Int32(latent_units):
+                    if cutlass.const_expr(self.i4):
+                        st_shared_v4_u32(dst, w0, w4, w8, w12)
+                        st_shared_v4_u32(dst + Int32(16), w1, w5, w9, w13)
+                        st_shared_v4_u32(dst + Int32(32), w2, w6, w10, w14)
+                        st_shared_v4_u32(dst + Int32(48), w3, w7, w11, w15)
+                    else:
+                        st_shared_v4_u32(dst, w0, w2, w4, w6)
+                        st_shared_v4_u32(dst + Int32(16), w1, w3, w5, w7)
+                        st_shared_v4_u32(dst + Int32(32), w8, w10, w12, w14)
+                        st_shared_v4_u32(dst + Int32(48), w9, w11, w13, w15)
+                else:
+                    if cutlass.const_expr(self.i8_rope):
+                        st_shared_v4_u32(dst, w0, w2, w4, w6)
+                        st_shared_v4_u32(dst + Int32(16), w1, w3, w5, w7)
+                        st_shared_v4_u32(dst + Int32(32), w8, w10, w12, w14)
+                        st_shared_v4_u32(dst + Int32(48), w9, w11, w13, w15)
+                    else:
+                        st_shared_v4_u32(dst, w0, w1, w2, w3)
+                        st_shared_v4_u32(dst + Int32(16), w4, w5, w6, w7)
+                        st_shared_v4_u32(dst + Int32(32), w8, w9, w10, w11)
+                        st_shared_v4_u32(dst + Int32(48), w12, w13, w14, w15)
+                unit += Int32(64)
 
     # ------------------------------------------------------------------ gather
     @cute.jit
@@ -550,7 +683,7 @@ class DenseMlaIntPrefillKernel:
         else:
             token = token_begin + lane
             if token >= cache_length:
-                token = Int32(0)
+                token = cache_length - Int32(1) if cache_length > Int32(0) else Int32(0)
             page = token // Int32(self.page_size)
             physical = Int32(page_table[table_base + page.to(Int64)])
             src = get_ptr_as_int64(
@@ -564,13 +697,14 @@ class DenseMlaIntPrefillKernel:
 
     # ------------------------------------------------------------------ math
     @cute.jit
-    def _scores(self, q_addr: Int32, s_kv: Int32, first_in_half: Int32, lane: Int32):
-        """Sixteen heads x 8 candidates for the two queries staged at ``q_addr``."""
+    def _scores(self, q_base_addr: Int32, q_pair: Int32, s_kv: Int32, first_in_half: Int32, lane: Int32):
+        """Sixteen heads x 8 candidates for the two queries staged at ``q_base_addr + q_pair``."""
         rec = self.record_bytes
         gid = lane >> Int32(2)
         tid = lane & Int32(3)
         a_row = (lane & Int32(7)) + ((lane >> Int32(3)) & Int32(1)) * Int32(8)
         a_col_bytes = (lane >> Int32(4)) * Int32(16)
+        q_addr = q_base_addr + q_pair * Int32(2 * HEADS_PER_TILE * Q_ROW_BYTES)
         q0_lane = q_addr + a_row * Int32(Q_ROW_BYTES) + a_col_bytes
         q1_lane = q0_lane + Int32(HEADS_PER_TILE * Q_ROW_BYTES)
         b_row = lane & Int32(7)
@@ -582,48 +716,31 @@ class DenseMlaIntPrefillKernel:
         rec_c = s_kv + (first_in_half + tid * Int32(2)) * Int32(rec)
         qk0 = [Float32(0.0) for _ in range(4)]
         qk1 = [Float32(0.0) for _ in range(4)]
-        for slab in cutlass.range_constexpr(self.kv_layout.latent_payload_bytes // 64):
-            k0, k1, k2, k3 = ldmatrix_m8n8x4_b16(k_lane + Int32(slab * 64))
-            k_slab = (k0, k1, k2, k3)
-            for sub in cutlass.range_constexpr(2 if self.i4 else 1):
-                g = slab
-                if cutlass.const_expr(self.i4):
-                    g = slab * 2 + sub
+        if cutlass.const_expr(self.use_f16_i8):
+            for slab in cutlass.range_constexpr(8):
+                k0, k1, k2, k3 = ldmatrix_m8n8x4_b16(k_lane + Int32(slab * 64))
+                k_slab = (k0, k1, k2, k3)
+                neg_g = Uint32(0xE400E400) | (
+                    ld_shared_u8_zext(rec_b + Int32(self.zps_offset + slab)) * Uint32(0x00010001)
+                )
                 part0 = [Float32(0.0) for _ in range(4)]
                 part1 = [Float32(0.0) for _ in range(4)]
-                if cutlass.const_expr(self.i4):
-                    zp = Uint32(0x43004300) | ((
-                        ld_shared_u8_zext(rec_b + Int32(self.zps_offset + g // 2))
-                        >> Uint32(4 * (g % 2))
-                    ) & Uint32(0xF)) * Uint32(0x00010001)
-                else:
-                    zp = _zp_bias(ld_shared_u8_zext(rec_b + Int32(self.zps_offset + g)))
-                for step in cutlass.range_constexpr(2 if self.i4 else 4):
-                    operands = []
-                    if cutlass.const_expr(self.i4):
-                        j = sub * 2 + step
-                        o0, o1, o2, o3 = _u4x8_sub_zp128_to_bf16x2x4(k_slab[j], zp)
-                        dims = (slab * 4 + j) * 32
-                        operands.append((dims, o0, o1))
-                        operands.append((dims + 16, o2, o3))
-                    else:
-                        b0, b1 = _u8x4_sub_bias_to_bf16x2x2(k_slab[step], zp)
-                        operands.append((g * 64 + step * 16, b0, b1))
-                    for i in cutlass.range_constexpr(len(operands)):
-                        dims, b0, b1 = operands[i]
-                        a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q0_lane + Int32(dims * 2))
-                        part0[0], part0[1], part0[2], part0[3] = mma_m16n8k16_f32_bf16(
-                            part0[0], part0[1], part0[2], part0[3], a0, a1, a2, a3, b0, b1,
-                        )
-                        c0, c1, c2, c3 = ldmatrix_m8n8x4_b16(q1_lane + Int32(dims * 2))
-                        part1[0], part1[1], part1[2], part1[3] = mma_m16n8k16_f32_bf16(
-                            part1[0], part1[1], part1[2], part1[3], c0, c1, c2, c3, b0, b1,
-                        )
+                for step in cutlass.range_constexpr(4):
+                    b0, b1 = u8x4_to_half2x2(k_slab[step], neg_g, neg_g)
+                    dims = slab * 64 + step * 16
+                    a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q0_lane + Int32(dims * 2))
+                    part0[0], part0[1], part0[2], part0[3] = f16_mma_m16n8k16_f32(
+                        part0[0], part0[1], part0[2], part0[3], a0, a1, a2, a3, b0, b1,
+                    )
+                    c0, c1, c2, c3 = ldmatrix_m8n8x4_b16(q1_lane + Int32(dims * 2))
+                    part1[0], part1[1], part1[2], part1[3] = f16_mma_m16n8k16_f32(
+                        part1[0], part1[1], part1[2], part1[3], c0, c1, c2, c3, b0, b1,
+                    )
                 s0 = cvt_f16_bits_to_f32(
-                    ld_shared_u16_zext(rec_c + Int32(self.scales_offset + 2 * g))
+                    ld_shared_u16_zext(rec_c + Int32(self.scales_offset + 2 * slab))
                 )
                 s1 = cvt_f16_bits_to_f32(
-                    ld_shared_u16_zext(rec_c + Int32(rec + self.scales_offset + 2 * g))
+                    ld_shared_u16_zext(rec_c + Int32(rec + self.scales_offset + 2 * slab))
                 )
                 qk0[0] = qk0[0] + part0[0] * s0
                 qk0[1] = qk0[1] + part0[1] * s1
@@ -633,6 +750,72 @@ class DenseMlaIntPrefillKernel:
                 qk1[1] = qk1[1] + part1[1] * s1
                 qk1[2] = qk1[2] + part1[2] * s0
                 qk1[3] = qk1[3] + part1[3] * s1
+            q_row_a = q_pair * Int32(2)
+            qs0 = ld_shared_f32(self._q_scale_addr(q_base_addr, q_row_a, gid))
+            qs1 = ld_shared_f32(self._q_scale_addr(q_base_addr, q_row_a, gid + Int32(8)))
+            qk0[0] = qk0[0] * qs0
+            qk0[1] = qk0[1] * qs0
+            qk0[2] = qk0[2] * qs1
+            qk0[3] = qk0[3] * qs1
+            q_row_b = q_row_a + Int32(1)
+            qs0 = ld_shared_f32(self._q_scale_addr(q_base_addr, q_row_b, gid))
+            qs1 = ld_shared_f32(self._q_scale_addr(q_base_addr, q_row_b, gid + Int32(8)))
+            qk1[0] = qk1[0] * qs0
+            qk1[1] = qk1[1] * qs0
+            qk1[2] = qk1[2] * qs1
+            qk1[3] = qk1[3] * qs1
+        else:
+            for slab in cutlass.range_constexpr(self.kv_layout.latent_payload_bytes // 64):
+                k0, k1, k2, k3 = ldmatrix_m8n8x4_b16(k_lane + Int32(slab * 64))
+                k_slab = (k0, k1, k2, k3)
+                for sub in cutlass.range_constexpr(2 if self.i4 else 1):
+                    g = slab
+                    if cutlass.const_expr(self.i4):
+                        g = slab * 2 + sub
+                    part0 = [Float32(0.0) for _ in range(4)]
+                    part1 = [Float32(0.0) for _ in range(4)]
+                    if cutlass.const_expr(self.i4):
+                        zp = Uint32(0x43004300) | ((
+                            ld_shared_u8_zext(rec_b + Int32(self.zps_offset + g // 2))
+                            >> Uint32(4 * (g % 2))
+                        ) & Uint32(0xF)) * Uint32(0x00010001)
+                    else:
+                        zp = _zp_bias(ld_shared_u8_zext(rec_b + Int32(self.zps_offset + g)))
+                    for step in cutlass.range_constexpr(2 if self.i4 else 4):
+                        operands = []
+                        if cutlass.const_expr(self.i4):
+                            j = sub * 2 + step
+                            o0, o1, o2, o3 = _u4x8_sub_zp128_to_bf16x2x4(k_slab[j], zp)
+                            dims = (slab * 4 + j) * 32
+                            operands.append((dims, o0, o1))
+                            operands.append((dims + 16, o2, o3))
+                        else:
+                            b0, b1 = _u8x4_sub_bias_to_bf16x2x2(k_slab[step], zp)
+                            operands.append((g * 64 + step * 16, b0, b1))
+                        for i in cutlass.range_constexpr(len(operands)):
+                            dims, b0, b1 = operands[i]
+                            a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q0_lane + Int32(dims * 2))
+                            part0[0], part0[1], part0[2], part0[3] = mma_m16n8k16_f32_bf16(
+                                part0[0], part0[1], part0[2], part0[3], a0, a1, a2, a3, b0, b1,
+                            )
+                            c0, c1, c2, c3 = ldmatrix_m8n8x4_b16(q1_lane + Int32(dims * 2))
+                            part1[0], part1[1], part1[2], part1[3] = mma_m16n8k16_f32_bf16(
+                                part1[0], part1[1], part1[2], part1[3], c0, c1, c2, c3, b0, b1,
+                            )
+                    s0 = cvt_f16_bits_to_f32(
+                        ld_shared_u16_zext(rec_c + Int32(self.scales_offset + 2 * g))
+                    )
+                    s1 = cvt_f16_bits_to_f32(
+                        ld_shared_u16_zext(rec_c + Int32(rec + self.scales_offset + 2 * g))
+                    )
+                    qk0[0] = qk0[0] + part0[0] * s0
+                    qk0[1] = qk0[1] + part0[1] * s1
+                    qk0[2] = qk0[2] + part0[2] * s0
+                    qk0[3] = qk0[3] + part0[3] * s1
+                    qk1[0] = qk1[0] + part1[0] * s0
+                    qk1[1] = qk1[1] + part1[1] * s1
+                    qk1[2] = qk1[2] + part1[2] * s0
+                    qk1[3] = qk1[3] + part1[3] * s1
         if cutlass.const_expr(self.i8_rope):
             r_scale = ld_shared_f32(rec_b + Int32(self.rope_meta_offset))
             r_offset = ld_shared_f32(rec_b + Int32(self.rope_meta_offset + 4))
@@ -712,6 +895,9 @@ class DenseMlaIntPrefillKernel:
             zb89 = Uint32(0xC180C180) | ((zps & Uint32(0xF0000)) >> Uint32(13)) | (
                 (zps & Uint32(0xF000000)) >> Uint32(5))
             return (zb01, zb89, sh01, sh89, sl01, sl89)
+        if cutlass.const_expr(self.use_f16_i8):
+            neg01, neg23 = u8x4_zps_word_to_neg_half2x2(zps)
+            return (sc01, sc89, neg01, neg23)
         return (
             cvt_f16_bits_to_f32(sc01),
             cvt_f16_bits_to_f32(sc01 >> Uint32(16)),
@@ -746,6 +932,7 @@ class DenseMlaIntPrefillKernel:
         table_base: Int64,
         page_stride_bytes: Int64,
         cache_length: Int32,
+        first_chunk: Int32,
         active_chunks: Int32,
         visible_end_0: Int32,
         visible_end_1: Int32,
@@ -772,7 +959,6 @@ class DenseMlaIntPrefillKernel:
         first_in_half_h0 = w_sub * Int32(8)
         first_in_half_h1 = (w_sub ^ Int32(1)) * Int32(8)
         s_my = w_sub >> Int32(1)
-        q_pair_addr = q_addr + q_pair * Int32(2 * HEADS_PER_TILE * Q_ROW_BYTES)
         visible = (visible_end_0, visible_end_1, visible_end_2, visible_end_3)
 
         vis_a = visible_end_0
@@ -795,11 +981,15 @@ class DenseMlaIntPrefillKernel:
         red_slot = (q_pair * Int32(32) + gid) * Int32(16)
         phase = Int32(0)
         for local in cutlass.range(active_chunks, unroll=1):
-            chunk_begin = Int32(local) * Int32(CHUNK)
+            chunk_begin = (
+                (first_chunk + Int32(local)) * Int32(CHUNK)
+                if cutlass.const_expr(self.window_size is not None)
+                else Int32(local) * Int32(CHUNK)
+            )
 
             # --- Half chunk 0 (records 0..31) ---
             cute.arch.mbarrier_wait(mbar_base + Int32(0), phase=phase)
-            qk_h0_a, qk_h0_b = self._scores(q_pair_addr, kv_base, first_in_half_h0, lane)
+            qk_h0_a, qk_h0_b = self._scores(q_addr, q_pair, kv_base, first_in_half_h0, lane)
             codes0, sc01_0, sc89_0, zps0 = self._snapshot_values(kv_base, warp_id, lane)
             codes1, sc01_1, sc89_1, zps1 = self._snapshot_values(slab1, warp_id, lane)
 
@@ -812,45 +1002,55 @@ class DenseMlaIntPrefillKernel:
                 )
 
             c0 = chunk_begin + first_in_half_h0 + tid * Int32(2)
-            if c0 >= vis_a:
-                qk_h0_a[0] = Float32(_MASK)
-                qk_h0_a[2] = Float32(_MASK)
-            if c0 + Int32(1) >= vis_a:
-                qk_h0_a[1] = Float32(_MASK)
-                qk_h0_a[3] = Float32(_MASK)
-            if c0 >= vis_b:
-                qk_h0_b[0] = Float32(_MASK)
-                qk_h0_b[2] = Float32(_MASK)
-            if c0 + Int32(1) >= vis_b:
-                qk_h0_b[1] = Float32(_MASK)
-                qk_h0_b[3] = Float32(_MASK)
-            for r in cutlass.range_constexpr(4):
-                qk_h0_a[r] = qk_h0_a[r] * scale_log2
-                qk_h0_b[r] = qk_h0_b[r] * scale_log2
+            if cutlass.const_expr(self.window_size is None):
+                v0_a = c0 < vis_a
+                v1_a = (c0 + Int32(1)) < vis_a
+                v0_b = c0 < vis_b
+                v1_b = (c0 + Int32(1)) < vis_b
+            else:
+                beg_a = vis_a - Int32(self.window_size)
+                beg_b = vis_b - Int32(self.window_size)
+                v0_a = c0 >= beg_a and c0 < vis_a
+                v1_a = (c0 + Int32(1)) >= beg_a and (c0 + Int32(1)) < vis_a
+                v0_b = c0 >= beg_b and c0 < vis_b
+                v1_b = (c0 + Int32(1)) >= beg_b and (c0 + Int32(1)) < vis_b
+            qk_h0_a[0] = qk_h0_a[0] * scale_log2 if v0_a else Float32(_MASK)
+            qk_h0_a[2] = qk_h0_a[2] * scale_log2 if v0_a else Float32(_MASK)
+            qk_h0_a[1] = qk_h0_a[1] * scale_log2 if v1_a else Float32(_MASK)
+            qk_h0_a[3] = qk_h0_a[3] * scale_log2 if v1_a else Float32(_MASK)
+            qk_h0_b[0] = qk_h0_b[0] * scale_log2 if v0_b else Float32(_MASK)
+            qk_h0_b[2] = qk_h0_b[2] * scale_log2 if v0_b else Float32(_MASK)
+            qk_h0_b[1] = qk_h0_b[1] * scale_log2 if v1_b else Float32(_MASK)
+            qk_h0_b[3] = qk_h0_b[3] * scale_log2 if v1_b else Float32(_MASK)
 
             # --- Half chunk 1 (records 32..63) ---
             cute.arch.mbarrier_wait(mbar_base + Int32(1), phase=phase)
             phase ^= Int32(1)
-            qk_h1_a, qk_h1_b = self._scores(q_pair_addr, kv_base, first_in_half_h1, lane)
+            qk_h1_a, qk_h1_b = self._scores(q_addr, q_pair, kv_base, first_in_half_h1, lane)
             codes2, sc01_2, sc89_2, zps2 = self._snapshot_values(kv_base, warp_id, lane)
             codes3, sc01_3, sc89_3, zps3 = self._snapshot_values(slab1, warp_id, lane)
 
             c1 = chunk_begin + Int32(HALF_CHUNK) + first_in_half_h1 + tid * Int32(2)
-            if c1 >= vis_a:
-                qk_h1_a[0] = Float32(_MASK)
-                qk_h1_a[2] = Float32(_MASK)
-            if c1 + Int32(1) >= vis_a:
-                qk_h1_a[1] = Float32(_MASK)
-                qk_h1_a[3] = Float32(_MASK)
-            if c1 >= vis_b:
-                qk_h1_b[0] = Float32(_MASK)
-                qk_h1_b[2] = Float32(_MASK)
-            if c1 + Int32(1) >= vis_b:
-                qk_h1_b[1] = Float32(_MASK)
-                qk_h1_b[3] = Float32(_MASK)
-            for r in cutlass.range_constexpr(4):
-                qk_h1_a[r] = qk_h1_a[r] * scale_log2
-                qk_h1_b[r] = qk_h1_b[r] * scale_log2
+            if cutlass.const_expr(self.window_size is None):
+                v0_a = c1 < vis_a
+                v1_a = (c1 + Int32(1)) < vis_a
+                v0_b = c1 < vis_b
+                v1_b = (c1 + Int32(1)) < vis_b
+            else:
+                beg_a = vis_a - Int32(self.window_size)
+                beg_b = vis_b - Int32(self.window_size)
+                v0_a = c1 >= beg_a and c1 < vis_a
+                v1_a = (c1 + Int32(1)) >= beg_a and (c1 + Int32(1)) < vis_a
+                v0_b = c1 >= beg_b and c1 < vis_b
+                v1_b = (c1 + Int32(1)) >= beg_b and (c1 + Int32(1)) < vis_b
+            qk_h1_a[0] = qk_h1_a[0] * scale_log2 if v0_a else Float32(_MASK)
+            qk_h1_a[2] = qk_h1_a[2] * scale_log2 if v0_a else Float32(_MASK)
+            qk_h1_a[1] = qk_h1_a[1] * scale_log2 if v1_a else Float32(_MASK)
+            qk_h1_a[3] = qk_h1_a[3] * scale_log2 if v1_a else Float32(_MASK)
+            qk_h1_b[0] = qk_h1_b[0] * scale_log2 if v0_b else Float32(_MASK)
+            qk_h1_b[2] = qk_h1_b[2] * scale_log2 if v0_b else Float32(_MASK)
+            qk_h1_b[1] = qk_h1_b[1] * scale_log2 if v1_b else Float32(_MASK)
+            qk_h1_b[3] = qk_h1_b[3] * scale_log2 if v1_b else Float32(_MASK)
             mx0_a = fmax_f32(fmax_f32(qk_h0_a[0], qk_h0_a[1]), fmax_f32(qk_h1_a[0], qk_h1_a[1]))
             mx1_a = fmax_f32(fmax_f32(qk_h0_a[2], qk_h0_a[3]), fmax_f32(qk_h1_a[2], qk_h1_a[3]))
             mx0_b = fmax_f32(fmax_f32(qk_h0_b[0], qk_h0_b[1]), fmax_f32(qk_h1_b[0], qk_h1_b[1]))
@@ -886,8 +1086,14 @@ class DenseMlaIntPrefillKernel:
                 if chunk_begin >= visible[q]:
                     bm[2 * q] = stat[2 * q]
                     bm[2 * q + 1] = stat[2 * q + 1]
-                alpha[2 * q] = exp2_approx(stat[2 * q] - bm[2 * q])
-                alpha[2 * q + 1] = exp2_approx(stat[2 * q + 1] - bm[2 * q + 1])
+                if cutlass.const_expr(self.window_size is not None):
+                    bm_e0 = bm[2 * q] if bm[2 * q] > Float32(-1.0e25) else Float32(0.0)
+                    bm_e1 = bm[2 * q + 1] if bm[2 * q + 1] > Float32(-1.0e25) else Float32(0.0)
+                    alpha[2 * q] = exp2_approx(stat[2 * q] - bm_e0)
+                    alpha[2 * q + 1] = exp2_approx(stat[2 * q + 1] - bm_e1)
+                else:
+                    alpha[2 * q] = exp2_approx(stat[2 * q] - bm[2 * q])
+                    alpha[2 * q + 1] = exp2_approx(stat[2 * q + 1] - bm[2 * q + 1])
                 stat[2 * q] = bm[2 * q]
                 stat[2 * q + 1] = bm[2 * q + 1]
 
@@ -909,38 +1115,68 @@ class DenseMlaIntPrefillKernel:
                 alpha0_b = alpha[6]
                 alpha1_b = alpha[7]
 
-            prob_h0_a = [
-                exp2_approx(qk_h0_a[0] - bm0_a),
-                exp2_approx(qk_h0_a[1] - bm0_a),
-                exp2_approx(qk_h0_a[2] - bm1_a),
-                exp2_approx(qk_h0_a[3] - bm1_a),
-            ]
-            prob_h1_a = [
-                exp2_approx(qk_h1_a[0] - bm0_a),
-                exp2_approx(qk_h1_a[1] - bm0_a),
-                exp2_approx(qk_h1_a[2] - bm1_a),
-                exp2_approx(qk_h1_a[3] - bm1_a),
-            ]
-            if chunk_begin >= vis_a:
-                for r in cutlass.range_constexpr(4):
-                    prob_h0_a[r] = Float32(0.0)
-                    prob_h1_a[r] = Float32(0.0)
-            prob_h0_b = [
-                exp2_approx(qk_h0_b[0] - bm0_b),
-                exp2_approx(qk_h0_b[1] - bm0_b),
-                exp2_approx(qk_h0_b[2] - bm1_b),
-                exp2_approx(qk_h0_b[3] - bm1_b),
-            ]
-            prob_h1_b = [
-                exp2_approx(qk_h1_b[0] - bm0_b),
-                exp2_approx(qk_h1_b[1] - bm0_b),
-                exp2_approx(qk_h1_b[2] - bm1_b),
-                exp2_approx(qk_h1_b[3] - bm1_b),
-            ]
-            if chunk_begin >= vis_b:
-                for r in cutlass.range_constexpr(4):
-                    prob_h0_b[r] = Float32(0.0)
-                    prob_h1_b[r] = Float32(0.0)
+            if cutlass.const_expr(self.window_size is not None):
+                bm0_a_eff = bm0_a if bm0_a > Float32(-1.0e25) else Float32(0.0)
+                bm1_a_eff = bm1_a if bm1_a > Float32(-1.0e25) else Float32(0.0)
+                bm0_b_eff = bm0_b if bm0_b > Float32(-1.0e25) else Float32(0.0)
+                bm1_b_eff = bm1_b if bm1_b > Float32(-1.0e25) else Float32(0.0)
+                prob_h0_a = [
+                    exp2_approx(qk_h0_a[0] - bm0_a_eff),
+                    exp2_approx(qk_h0_a[1] - bm0_a_eff),
+                    exp2_approx(qk_h0_a[2] - bm1_a_eff),
+                    exp2_approx(qk_h0_a[3] - bm1_a_eff),
+                ]
+                prob_h1_a = [
+                    exp2_approx(qk_h1_a[0] - bm0_a_eff),
+                    exp2_approx(qk_h1_a[1] - bm0_a_eff),
+                    exp2_approx(qk_h1_a[2] - bm1_a_eff),
+                    exp2_approx(qk_h1_a[3] - bm1_a_eff),
+                ]
+                prob_h0_b = [
+                    exp2_approx(qk_h0_b[0] - bm0_b_eff),
+                    exp2_approx(qk_h0_b[1] - bm0_b_eff),
+                    exp2_approx(qk_h0_b[2] - bm1_b_eff),
+                    exp2_approx(qk_h0_b[3] - bm1_b_eff),
+                ]
+                prob_h1_b = [
+                    exp2_approx(qk_h1_b[0] - bm0_b_eff),
+                    exp2_approx(qk_h1_b[1] - bm0_b_eff),
+                    exp2_approx(qk_h1_b[2] - bm1_b_eff),
+                    exp2_approx(qk_h1_b[3] - bm1_b_eff),
+                ]
+            else:
+                prob_h0_a = [
+                    exp2_approx(qk_h0_a[0] - bm0_a),
+                    exp2_approx(qk_h0_a[1] - bm0_a),
+                    exp2_approx(qk_h0_a[2] - bm1_a),
+                    exp2_approx(qk_h0_a[3] - bm1_a),
+                ]
+                prob_h1_a = [
+                    exp2_approx(qk_h1_a[0] - bm0_a),
+                    exp2_approx(qk_h1_a[1] - bm0_a),
+                    exp2_approx(qk_h1_a[2] - bm1_a),
+                    exp2_approx(qk_h1_a[3] - bm1_a),
+                ]
+                if chunk_begin >= vis_a:
+                    for r in cutlass.range_constexpr(4):
+                        prob_h0_a[r] = Float32(0.0)
+                        prob_h1_a[r] = Float32(0.0)
+                prob_h0_b = [
+                    exp2_approx(qk_h0_b[0] - bm0_b),
+                    exp2_approx(qk_h0_b[1] - bm0_b),
+                    exp2_approx(qk_h0_b[2] - bm1_b),
+                    exp2_approx(qk_h0_b[3] - bm1_b),
+                ]
+                prob_h1_b = [
+                    exp2_approx(qk_h1_b[0] - bm0_b),
+                    exp2_approx(qk_h1_b[1] - bm0_b),
+                    exp2_approx(qk_h1_b[2] - bm1_b),
+                    exp2_approx(qk_h1_b[3] - bm1_b),
+                ]
+                if chunk_begin >= vis_b:
+                    for r in cutlass.range_constexpr(4):
+                        prob_h0_b[r] = Float32(0.0)
+                        prob_h1_b[r] = Float32(0.0)
 
             acc = [[acc_frag[q * 32 + i] for i in range(32)] for q in range(QUERY_TILE)]
             for q in cutlass.range_constexpr(QUERY_TILE):
@@ -956,16 +1192,16 @@ class DenseMlaIntPrefillKernel:
             p_lane = q_pair * Int32(1024) + lane * Int32(16) + s_my * Int32(P_SLAB_BYTES)
             dst_p_h0 = kv_base + p_lane + sub * Int32(8)
             dst_p_h1 = p_base + p_lane + (sub ^ Int32(1)) * Int32(8)
-            st_shared_u32(dst_p_h0, pack_f32x2_to_bfloat2(prob_h0_a[0], prob_h0_a[1]))
-            st_shared_u32(
-                dst_p_h0 + Int32(4), pack_f32x2_to_bfloat2(prob_h0_a[2], prob_h0_a[3])
-            )
-            st_shared_u32(
-                dst_p_h0 + Int32(512), pack_f32x2_to_bfloat2(prob_h0_b[0], prob_h0_b[1])
-            )
-            st_shared_u32(
-                dst_p_h0 + Int32(516), pack_f32x2_to_bfloat2(prob_h0_b[2], prob_h0_b[3])
-            )
+            if cutlass.const_expr(self.use_f16_i8):
+                st_shared_u32(dst_p_h0, pack_f32x2_to_half2(prob_h0_a[0], prob_h0_a[1]))
+                st_shared_u32(dst_p_h0 + Int32(4), pack_f32x2_to_half2(prob_h0_a[2], prob_h0_a[3]))
+                st_shared_u32(dst_p_h0 + Int32(512), pack_f32x2_to_half2(prob_h0_b[0], prob_h0_b[1]))
+                st_shared_u32(dst_p_h0 + Int32(516), pack_f32x2_to_half2(prob_h0_b[2], prob_h0_b[3]))
+            else:
+                st_shared_u32(dst_p_h0, pack_f32x2_to_bfloat2(prob_h0_a[0], prob_h0_a[1]))
+                st_shared_u32(dst_p_h0 + Int32(4), pack_f32x2_to_bfloat2(prob_h0_a[2], prob_h0_a[3]))
+                st_shared_u32(dst_p_h0 + Int32(512), pack_f32x2_to_bfloat2(prob_h0_b[0], prob_h0_b[1]))
+                st_shared_u32(dst_p_h0 + Int32(516), pack_f32x2_to_bfloat2(prob_h0_b[2], prob_h0_b[3]))
 
             dst_sum = (
                 kv_base
@@ -1015,16 +1251,16 @@ class DenseMlaIntPrefillKernel:
                 stat[11] = stat[11] * alpha1_b + ((s1_b + prob_h1_b[2]) + prob_h1_b[3])
 
             # P of the second half's slabs, read after barrier C.
-            st_shared_u32(dst_p_h1, pack_f32x2_to_bfloat2(prob_h1_a[0], prob_h1_a[1]))
-            st_shared_u32(
-                dst_p_h1 + Int32(4), pack_f32x2_to_bfloat2(prob_h1_a[2], prob_h1_a[3])
-            )
-            st_shared_u32(
-                dst_p_h1 + Int32(512), pack_f32x2_to_bfloat2(prob_h1_b[0], prob_h1_b[1])
-            )
-            st_shared_u32(
-                dst_p_h1 + Int32(516), pack_f32x2_to_bfloat2(prob_h1_b[2], prob_h1_b[3])
-            )
+            if cutlass.const_expr(self.use_f16_i8):
+                st_shared_u32(dst_p_h1, pack_f32x2_to_half2(prob_h1_a[0], prob_h1_a[1]))
+                st_shared_u32(dst_p_h1 + Int32(4), pack_f32x2_to_half2(prob_h1_a[2], prob_h1_a[3]))
+                st_shared_u32(dst_p_h1 + Int32(512), pack_f32x2_to_half2(prob_h1_b[0], prob_h1_b[1]))
+                st_shared_u32(dst_p_h1 + Int32(516), pack_f32x2_to_half2(prob_h1_b[2], prob_h1_b[3]))
+            else:
+                st_shared_u32(dst_p_h1, pack_f32x2_to_bfloat2(prob_h1_a[0], prob_h1_a[1]))
+                st_shared_u32(dst_p_h1 + Int32(4), pack_f32x2_to_bfloat2(prob_h1_a[2], prob_h1_a[3]))
+                st_shared_u32(dst_p_h1 + Int32(512), pack_f32x2_to_bfloat2(prob_h1_b[0], prob_h1_b[1]))
+                st_shared_u32(dst_p_h1 + Int32(516), pack_f32x2_to_bfloat2(prob_h1_b[2], prob_h1_b[3]))
 
             for half in cutlass.range_constexpr(2):
                 if cutlass.const_expr(half == 1):
@@ -1041,11 +1277,6 @@ class DenseMlaIntPrefillKernel:
                 if cutlass.const_expr(half == 1):
                     src_p = p_base + lane * Int32(16)
                 for slab in cutlass.range_constexpr(2):
-                    p_regs = []
-                    for q in cutlass.range_constexpr(QUERY_TILE):
-                        p_regs.append(
-                            ld_shared_v4_u32(src_p + Int32(slab * P_SLAB_BYTES + q * 512))
-                        )
                     if cutlass.const_expr(half == 0 and slab == 0):
                         codes = codes0
                         sz = self._value_scales(sc01_0, sc89_0, zps0)
@@ -1058,18 +1289,53 @@ class DenseMlaIntPrefillKernel:
                     else:
                         codes = codes3
                         sz = self._value_scales(sc01_3, sc89_3, zps3)
-                    for n in cutlass.range_constexpr(8):
-                        b0, b1 = self._value_operand(codes, n, sz)
+                    if cutlass.const_expr(self.use_f16_i8):
+                        sc01, sc89, neg01, neg23 = sz
+                        sc01, neg01 = prescale_f16_pair_and_neg(sc01, neg01)
+                        sc89, neg23 = prescale_f16_pair_and_neg(sc89, neg23)
+                        p_regs = []
                         for q in cutlass.range_constexpr(QUERY_TILE):
-                            a0, a1, a2, a3 = p_regs[q]
-                            (
-                                acc[q][n * 4], acc[q][n * 4 + 1],
-                                acc[q][n * 4 + 2], acc[q][n * 4 + 3],
-                            ) = mma_m16n8k16_f32_bf16(
-                                acc[q][n * 4], acc[q][n * 4 + 1],
-                                acc[q][n * 4 + 2], acc[q][n * 4 + 3],
-                                a0, a1, a2, a3, b0, b1,
+                            a0, a1, a2, a3 = ld_shared_v4_u32(
+                                src_p + Int32(slab * P_SLAB_BYTES + q * 512)
                             )
+                            p_regs.append(
+                                (
+                                    half2_mul(a0, sc01),
+                                    half2_mul(a1, sc01),
+                                    half2_mul(a2, sc89),
+                                    half2_mul(a3, sc89),
+                                )
+                            )
+                        for n in cutlass.range_constexpr(8):
+                            b0, b1 = u8x4_to_half2x2(codes[n], neg01, neg23)
+                            for q in cutlass.range_constexpr(QUERY_TILE):
+                                a0, a1, a2, a3 = p_regs[q]
+                                (
+                                    acc[q][n * 4], acc[q][n * 4 + 1],
+                                    acc[q][n * 4 + 2], acc[q][n * 4 + 3],
+                                ) = f16_mma_m16n8k16_f32(
+                                    acc[q][n * 4], acc[q][n * 4 + 1],
+                                    acc[q][n * 4 + 2], acc[q][n * 4 + 3],
+                                    a0, a1, a2, a3, b0, b1,
+                                )
+                    else:
+                        p_regs = []
+                        for q in cutlass.range_constexpr(QUERY_TILE):
+                            p_regs.append(
+                                ld_shared_v4_u32(src_p + Int32(slab * P_SLAB_BYTES + q * 512))
+                            )
+                        for n in cutlass.range_constexpr(8):
+                            b0, b1 = self._value_operand(codes, n, sz)
+                            for q in cutlass.range_constexpr(QUERY_TILE):
+                                a0, a1, a2, a3 = p_regs[q]
+                                (
+                                    acc[q][n * 4], acc[q][n * 4 + 1],
+                                    acc[q][n * 4 + 2], acc[q][n * 4 + 3],
+                                ) = mma_m16n8k16_f32_bf16(
+                                    acc[q][n * 4], acc[q][n * 4 + 1],
+                                    acc[q][n * 4 + 2], acc[q][n * 4 + 3],
+                                    a0, a1, a2, a3, b0, b1,
+                                )
 
             for q in cutlass.range_constexpr(QUERY_TILE):
                 for i in cutlass.range_constexpr(32):
@@ -1109,6 +1375,9 @@ class DenseMlaIntPrefillKernel:
             totals[6] = totals[6] + l0_3
             totals[7] = totals[7] + l1_3
 
+        if cutlass.const_expr(self.coalesced_epilogue):
+            cute.arch.barrier(barrier_id=2, number_of_threads=256)
+
         h0 = head_base + gid
         h1 = h0 + Int32(8)
         valid = (query_valid_0, query_valid_1, query_valid_2, query_valid_3)
@@ -1123,53 +1392,83 @@ class DenseMlaIntPrefillKernel:
                     inv0 = Float32(1.0) / t0
                 if t1 > Float32(0.0):
                     inv1 = Float32(1.0) / t1
-                out0 = get_ptr_as_int64(
-                    output,
-                    (query_row.to(Int64) * Int64(self.num_heads) + h0.to(Int64))
-                    * Int64(VALUE_DIM)
-                    + (warp_id * Int32(GROUP)).to(Int64),
-                )
-                out1 = out0 + Int64(8 * VALUE_DIM * 2)
-                if cutlass.const_expr(self.i4):
-                    # Tiles pair up as the even and odd dimensions of 16 dims:
-                    # a code byte column is two adjacent nibbles.
-                    for pair in cutlass.range_constexpr(4):
-                        e = q * 32 + pair * 8
-                        o = e + 4
-                        at = Int64(pair * 32) + (tid * Int32(8)).to(Int64)
-                        st_global_u32(
-                            out0 + at,
-                            pack_f32x2_to_bfloat2(acc_frag[e] * inv0, acc_frag[o] * inv0),
-                        )
-                        st_global_u32(
-                            out0 + at + Int64(4),
-                            pack_f32x2_to_bfloat2(acc_frag[e + 1] * inv0, acc_frag[o + 1] * inv0),
-                        )
-                        st_global_u32(
-                            out1 + at,
-                            pack_f32x2_to_bfloat2(acc_frag[e + 2] * inv1, acc_frag[o + 2] * inv1),
-                        )
-                        st_global_u32(
-                            out1 + at + Int64(4),
-                            pack_f32x2_to_bfloat2(acc_frag[e + 3] * inv1, acc_frag[o + 3] * inv1),
-                        )
-                else:
-                    at = (tid * Int32(4)).to(Int64)
+                if cutlass.const_expr(self.coalesced_epilogue):
+                    h_xor0 = gid & Int32(7)
+                    sm_h0 = kv_base + gid * Int32(1024)
+                    sm_h1 = kv_base + (gid + Int32(8)) * Int32(1024)
                     for j in cutlass.range_constexpr(8):
-                        st_global_u32(
-                            out0 + at + Int64(j * 16),
+                        swiz_c = (warp_id * Int32(8) + Int32(j)) ^ h_xor0
+                        c_off = swiz_c * Int32(16) + tid * Int32(4)
+                        st_shared_u32(
+                            sm_h0 + c_off,
                             pack_f32x2_to_bfloat2(
                                 acc_frag[q * 32 + j * 4] * inv0,
                                 acc_frag[q * 32 + j * 4 + 1] * inv0,
                             ),
                         )
-                        st_global_u32(
-                            out1 + at + Int64(j * 16),
+                        st_shared_u32(
+                            sm_h1 + c_off,
                             pack_f32x2_to_bfloat2(
                                 acc_frag[q * 32 + j * 4 + 2] * inv1,
                                 acc_frag[q * 32 + j * 4 + 3] * inv1,
                             ),
                         )
+                    out_row_base = get_ptr_as_int64(
+                        output,
+                        (query_row.to(Int64) * Int64(self.num_heads) + head_base.to(Int64))
+                        * Int64(VALUE_DIM),
+                    )
+                    coalesced_emit_16x512_u16_from_smem(
+                        kv_base, out_row_base, Int64(VALUE_DIM * 2), warp_id, lane, barrier_id=2
+                    )
+                else:
+                    out0 = get_ptr_as_int64(
+                        output,
+                        (query_row.to(Int64) * Int64(self.num_heads) + h0.to(Int64))
+                        * Int64(VALUE_DIM)
+                        + (warp_id * Int32(GROUP)).to(Int64),
+                    )
+                    out1 = out0 + Int64(8 * VALUE_DIM * 2)
+                    if cutlass.const_expr(self.i4):
+                        # Tiles pair up as the even and odd dimensions of 16 dims:
+                        # a code byte column is two adjacent nibbles.
+                        for pair in cutlass.range_constexpr(4):
+                            e = q * 32 + pair * 8
+                            o = e + 4
+                            at = Int64(pair * 32) + (tid * Int32(8)).to(Int64)
+                            st_global_u32(
+                                out0 + at,
+                                pack_f32x2_to_bfloat2(acc_frag[e] * inv0, acc_frag[o] * inv0),
+                            )
+                            st_global_u32(
+                                out0 + at + Int64(4),
+                                pack_f32x2_to_bfloat2(acc_frag[e + 1] * inv0, acc_frag[o + 1] * inv0),
+                            )
+                            st_global_u32(
+                                out1 + at,
+                                pack_f32x2_to_bfloat2(acc_frag[e + 2] * inv1, acc_frag[o + 2] * inv1),
+                            )
+                            st_global_u32(
+                                out1 + at + Int64(4),
+                                pack_f32x2_to_bfloat2(acc_frag[e + 3] * inv1, acc_frag[o + 3] * inv1),
+                            )
+                    else:
+                        at = (tid * Int32(4)).to(Int64)
+                        for j in cutlass.range_constexpr(8):
+                            st_global_u32(
+                                out0 + at + Int64(j * 16),
+                                pack_f32x2_to_bfloat2(
+                                    acc_frag[q * 32 + j * 4] * inv0,
+                                    acc_frag[q * 32 + j * 4 + 1] * inv0,
+                                ),
+                            )
+                            st_global_u32(
+                                out1 + at + Int64(j * 16),
+                                pack_f32x2_to_bfloat2(
+                                    acc_frag[q * 32 + j * 4 + 2] * inv1,
+                                    acc_frag[q * 32 + j * 4 + 3] * inv1,
+                                ),
+                            )
                 if warp_id == Int32(q) and tid == Int32(0):
                     lse0 = Float32(-Float32.inf)
                     lse1 = Float32(-Float32.inf)
@@ -1179,6 +1478,8 @@ class DenseMlaIntPrefillKernel:
                         lse1 = (log2_approx(t1) + stat[2 * q + 1]) * Float32(0.6931471805599453)
                     final_lse[query_row, h0] = lse0
                     final_lse[query_row, h1] = lse1
+                if cutlass.const_expr(self.coalesced_epilogue and q + 1 < QUERY_TILE):
+                    cute.arch.barrier(barrier_id=2, number_of_threads=256)
 
     # ------------------------------------------------------------------ kernel
     @cute.kernel
@@ -1234,13 +1535,27 @@ class DenseMlaIntPrefillKernel:
         query_end = Int32(cu_seqlens_q[request + Int32(1)])
         query_length = query_end - query_begin
         cache_length = Int32(cache_seqlens[request])
+
+        first_chunk = Int32(0)
+        if cutlass.const_expr(self.window_size is not None):
+            visible_end_init = cache_length - query_length + (query_start - query_begin) + Int32(1)
+            if visible_end_init > cache_length:
+                visible_end_init = cache_length
+            if visible_end_init < Int32(0):
+                visible_end_init = Int32(0)
+            visible_begin_0 = visible_end_init - Int32(self.window_size)
+            if visible_begin_0 < Int32(0):
+                visible_begin_0 = Int32(0)
+            first_chunk = visible_begin_0 // Int32(CHUNK)
+
         causal_end = cache_length - query_length + (query_start - query_begin) + Int32(QUERY_TILE)
         if causal_end < Int32(0):
             causal_end = Int32(0)
         if causal_end > cache_length:
             causal_end = cache_length
-        active_chunks = (causal_end + Int32(CHUNK - 1)) // Int32(CHUNK)
-        if tile_valid == Int32(0):
+        end_chunk = (causal_end + Int32(CHUNK - 1)) // Int32(CHUNK)
+        active_chunks = end_chunk - first_chunk
+        if tile_valid == Int32(0) or active_chunks < Int32(0):
             active_chunks = Int32(0)
 
         smem = cutlass_utils.SmemAllocator()
@@ -1279,7 +1594,7 @@ class DenseMlaIntPrefillKernel:
             if warp_id == Int32(0):
                 self._issue_kv_half_chunk(
                     cache_bytes, page_table, table_base, page_stride_bytes,
-                    cache_length, Int32(0), kv_addr, mbar_base + Int32(0), lane,
+                    cache_length, first_chunk * Int32(CHUNK), kv_addr, mbar_base + Int32(0), lane,
                 )
         self._stage_query(
             q_bytes, q_addr, query_start, head_base, total_q, tid, q_stride_row_bytes,
@@ -1306,10 +1621,11 @@ class DenseMlaIntPrefillKernel:
             visible_end_3 = cache_length
         if visible_end_3 < Int32(0):
             visible_end_3 = Int32(0)
+
         self._run_quad(
             q_addr, kv_addr, p_addr, mbar_base,
             cache_bytes, page_table, table_base, page_stride_bytes, cache_length,
-            active_chunks,
+            first_chunk, active_chunks,
             visible_end_0, visible_end_1, visible_end_2, visible_end_3,
             query_row_0, query_valid_0, query_valid_1, query_valid_2, query_valid_3,
             head_base, warp_id, lane, sm_scale_log2,

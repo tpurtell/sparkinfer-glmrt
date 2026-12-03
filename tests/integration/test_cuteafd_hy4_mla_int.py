@@ -540,10 +540,10 @@ def test_hy4_spec_equals_decode_bitwise_invariance(
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("kv_cache", ("i8:bf16", "i4:i8"))
+@pytest.mark.parametrize("kv_cache", ("i8:bf16", "i8:i8", "i4:i8"))
 def test_hy4_int64_big_pid_and_cuda_graph_replay(kv_cache: str) -> None:
-    """Verify Int64 big-PID addressing past the 2^31 byte boundary on both DSA and SWA-512 2-WG,
-    plus CUDA graph capture/replay stability."""
+    """Verify Int64 big-PID addressing past the 2^31 byte boundary on DSA decode, DSA partial,
+    SWA-512 decode, and SWA-512 extend, plus multi-row-count CUDA graph capture/replay invariance."""
     dev = require_b12x()
     torch.manual_seed(999)
     lay = parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=64)
@@ -622,6 +622,119 @@ def test_hy4_int64_big_pid_and_cuda_graph_replay(kv_cache: str) -> None:
             q_swa[1], k_lat_exact, k_rope_exact, softmax_scale=g_swa.softmax_scale, visible_begin=0, visible_end=seq_len
         )
         assert (out_swa[1].float() - ref_swa).abs().max().item() < 0.02
+
+        # 3. SWA-512 decode + DSA context partial with high physical IDs past 2^31 bytes.
+        prog_swa_dec = compile_hy4_mla_attention_aot(g_swa, max_rows=8, max_context=512, mode="decode", page_size=64)
+        sc_swa_dec = torch.empty(
+            max(1024, hy4_attention_layout(g_swa, 8, max_context=512, mode="decode")["scratch_bytes"]),
+            dtype=torch.uint8,
+            device=dev,
+        )
+        out_sd = torch.empty(1, 64, 512, dtype=torch.bfloat16, device=dev)
+        lse_sd = torch.empty(1, 64, dtype=torch.float32, device=dev)
+        prog_swa_dec.launch(
+            q_swa[:1], pool, pt_swa, seqlens, cu1, out_sd, lse_sd, sc_swa_dec, scalars=(1, 1, 2, 4)
+        )
+        torch.cuda.synchronize(dev)
+        ref_sd, _ = _exact_fp32_attention_from_unpacked(
+            q_swa[0], k_lat_exact, k_rope_exact, softmax_scale=g_swa.softmax_scale, visible_begin=0, visible_end=seq_len
+        )
+        assert (out_sd[0].float() - ref_sd).abs().max().item() < 0.02
+
+        g_dsa32 = Hy4MlaGeometry(heads=32, window_size=None, kv_cache=kv_cache)
+        prog_part = compile_hy4_mla_dsa_partial_aot(
+            g_dsa32, max_rows=16, head_begin=0, head_count=16, num_splits=16, row_chunk_size=16
+        )
+        sc_part = torch.empty(
+            prog_part.scratch_bytes(4)["scratch"], dtype=torch.uint8, device=dev
+        )
+        out_p = torch.empty(1, 16, 512, dtype=torch.bfloat16, device=dev)
+        lse_p = torch.empty(1, 16, dtype=torch.float32, device=dev)
+        prog_part.launch(q_dsa, pool, pt_dsa, seqlens, cu1, out_p, lse_p, sc_part, scalars=(1, seq_len, 4))
+        torch.cuda.synchronize(dev)
+        ref_p, _ = _exact_fp32_attention_from_unpacked(
+            q_dsa[0, :16], k_lat_exact, k_rope_exact, softmax_scale=g_dsa32.softmax_scale, visible_begin=0, visible_end=seq_len
+        )
+        assert (out_p[0].float() - ref_p).abs().max().item() < 0.02
     finally:
         del pool
         torch.cuda.empty_cache()
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("kv_cache", ("i8:bf16", "i8:i8"))
+def test_hy4_i8_multi_row_cuda_graph_frozen_kernel(kv_cache: str) -> None:
+    """Verify multiple live row counts reuse one compiled AOT program cleanly under CUDA graph replay."""
+    dev = require_b12x()
+    torch.manual_seed(777)
+    lay = parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=64)
+    seq_len = 192
+    pages = 3
+    lat = torch.randn(pages * 64, 512, dtype=torch.bfloat16, device=dev) * 0.35
+    rope = torch.randn(pages * 64, 64, dtype=torch.bfloat16, device=dev) * 0.35
+    cache = pack_mla_record_torch(lat, rope, lay).view(pages, 64, lay.record_bytes).contiguous()
+
+    g_dsa = Hy4MlaGeometry(heads=32, window_size=None, kv_cache=kv_cache)
+    prog_dsa = compile_hy4_mla_attention_aot(g_dsa, max_rows=64, max_context=2048, mode="decode", page_size=1)
+    sc_dsa = torch.empty(
+        max(1024, hy4_attention_layout(g_dsa, 64, max_context=2048, mode="decode")["scratch_bytes"]),
+        dtype=torch.uint8,
+        device=dev,
+    )
+    q_d = torch.randn(16, 32, 576, dtype=torch.bfloat16, device=dev) * 0.3
+    pt_d = torch.arange(seq_len, dtype=torch.int32, device=dev).unsqueeze(0).expand(16, seq_len).contiguous()
+    seqlens_d = torch.full((16,), seq_len, dtype=torch.int32, device=dev)
+    cu_d = torch.arange(17, dtype=torch.int32, device=dev)
+    out_d = torch.empty(16, 32, 512, dtype=torch.bfloat16, device=dev)
+    lse_d = torch.empty(16, 32, dtype=torch.float32, device=dev)
+
+    g_swa = Hy4MlaGeometry(heads=64, window_size=512, kv_cache=kv_cache)
+    prog_ext = compile_hy4_mla_attention_aot(g_swa, max_rows=256, max_context=2048, mode="extend", page_size=64)
+    sc_ext = torch.empty(1024, dtype=torch.uint8, device=dev)
+    q_e = torch.randn(17, 64, 576, dtype=torch.bfloat16, device=dev) * 0.3
+    pt_e = torch.arange(pages, dtype=torch.int32, device=dev).unsqueeze(0).contiguous()
+    seqlens_e = torch.tensor([seq_len], dtype=torch.int32, device=dev)
+    cu_e = torch.tensor([0, 17], dtype=torch.int32, device=dev)
+    out_e = torch.empty(17, 64, 512, dtype=torch.bfloat16, device=dev)
+    lse_e = torch.empty(17, 64, dtype=torch.float32, device=dev)
+
+    # Warm up and capture multiple live row counts across both regimes in CUDA graphs.
+    for live_rows in (1, 5, 16):
+        prog_dsa.launch(
+            q_d[:live_rows], cache, pt_d[:live_rows], seqlens_d[:live_rows], cu_d[: live_rows + 1],
+            out_d[:live_rows], lse_d[:live_rows], sc_dsa, scalars=(live_rows, live_rows, seq_len, 16),
+        )
+        torch.cuda.synchronize(dev)
+        gr = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(gr):
+            prog_dsa.launch(
+                q_d[:live_rows], cache, pt_d[:live_rows], seqlens_d[:live_rows], cu_d[: live_rows + 1],
+                out_d[:live_rows], lse_d[:live_rows], sc_dsa, scalars=(live_rows, live_rows, seq_len, 16),
+            )
+        out_d[:live_rows].fill_(float("nan"))
+        lse_d[:live_rows].fill_(float("nan"))
+        gr.replay()
+        torch.cuda.synchronize(dev)
+        del gr
+        assert torch.isfinite(out_d[:live_rows]).all() and torch.isfinite(lse_d[:live_rows]).all()
+
+    for ext_rows in (3, 17):
+        seqlens_v = torch.tensor([seq_len - (17 - ext_rows)], dtype=torch.int32, device=dev)
+        cu_v = torch.tensor([0, ext_rows], dtype=torch.int32, device=dev)
+        prog_ext.launch(
+            q_e[:ext_rows], cache, pt_e, seqlens_v, cu_v, out_e[:ext_rows], lse_e[:ext_rows], sc_ext,
+            scalars=(ext_rows, 1, pages, 1),
+        )
+        torch.cuda.synchronize(dev)
+        gr = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(gr):
+            prog_ext.launch(
+                q_e[:ext_rows], cache, pt_e, seqlens_v, cu_v, out_e[:ext_rows], lse_e[:ext_rows], sc_ext,
+                scalars=(ext_rows, 1, pages, 1),
+            )
+        out_e[:ext_rows].fill_(float("nan"))
+        lse_e[:ext_rows].fill_(float("nan"))
+        gr.replay()
+        torch.cuda.synchronize(dev)
+        del gr
+        assert torch.isfinite(out_e[:ext_rows]).all() and torch.isfinite(lse_e[:ext_rows]).all()
