@@ -267,6 +267,52 @@ def _cp_async_mbar_arrive_noinc(addr: Int32, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _cp_async_commit(*, loc=None, ip=None):
+    llvm.inline_asm(
+        None, [], "cp.async.commit_group;", "",
+        has_side_effects=True, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+    )
+
+
+@dsl_user_op
+def _cp_async_wait_n(n: cutlass.Constexpr, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None, [], f"cp.async.wait_group {int(n)};", "",
+        has_side_effects=True, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_global_v4_u32_zfill(
+    gmem_base: Int64, gmem_off: int, pred: Int32, *, loc=None, ip=None
+):
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(i32, i32, i32, i32)>"),
+        [Int64(gmem_base).ir_value(loc=loc, ip=ip), Int32(pred).ir_value(loc=loc, ip=ip)],
+        "{\n"
+        "  .reg .pred p;\n"
+        "  setp.ne.b32 p, $5, 0;\n"
+        "  mov.v4.u32 {$0, $1, $2, $3}, {0, 0, 0, 0};\n"
+        f"  @p ld.global.v4.u32 {{$0, $1, $2, $3}}, [$4 + {int(gmem_off)}];\n"
+        "}",
+        "=r,=r,=r,=r,l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def _mbar_wait(addr: Int32, parity: Int32, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
@@ -1008,30 +1054,18 @@ class NativeTrellisLinear:
         self.rotations, self.max_rows = g["rotation_count"], g["max_rows"]
         self.splits = g["splits"]
         self.decode_cta_warps = 2
-        self.prefill_stages = _K8_PREFILL_STAGES if self.bits == 8 else _PREFILL_STAGES
-        # Keep the first body route confined to measured, wide projections.
-        self.prefill_128_body = (self.bits in (6, 8) and self.input_bf16
-                                 and g["codebook"] in ("mcg", "mul1")
-                                 and (self.k, self.n, g["sharded_side"]) in {
-                                     # GLM Flash / GLM 5.3 / Hy4 / Kimi measured wide projections
-                                     (16384, 4096, 1), (8192, 4096, 2),
-                                     (4096, 12288, 1), (4096, 6144, 1),
-                                     (12288, 4096, 1), (6144, 4096, 2),
-                                     (16384, 6144, 1), (8192, 6144, 2),
-                                     (12288, 7168, 1),
-                                     # GLM Flash KDA & MLA q_b (TP1/TP2)
-                                     (4096, 4096, 1), (4096, 4096, 2),
-                                     (4096, 8192, 1), (8192, 4096, 1),
-                                     (1536, 8192, 1), (1536, 16384, 1),
-                                     # Hy4-flash wide attention & dense FFN (TP1/TP2)
-                                     (3072, 4096, 1), (3072, 8192, 1), (3072, 16384, 1),
-                                     (3072, 6912, 1), (3072, 13824, 1),
-                                     (1024, 4096, 1), (1024, 8192, 1), (1024, 16384, 1),
-                                     (4096, 3072, 2), (8192, 3072, 2), (8192, 3072, 1),
-                                     (6912, 3072, 2), (16384, 3072, 1), (13824, 3072, 1),
-                                     # Hy4 wide attention & dense FFN (TP2)
-                                     (6144, 8192, 1), (6144, 9216, 1), (9216, 6144, 2),
-                                 })
+        self.prefill_stages = _K8_PREFILL_STAGES if self.bits in (6, 8) else _PREFILL_STAGES
+        # Cover all standalone K8/K6 BF16 MCG/MUL1 projections (except compact heads).
+        self.prefill_128_body = (
+            self.bits in (6, 8) and self.input_bf16
+            and g["codebook"] in ("mcg", "mul1")
+            and g.get("groups", 1) == 1
+            and not self.compact_head
+        )
+        self.wide_prefill = None
+        if self.prefill_128_body and self.max_rows > 64:
+            from ._prefill_wide import WidePrefillK8K6
+            self.wide_prefill = WidePrefillK8K6(self)
         self.ws_b_stage_bytes = 4096 if self.e4m3 else 8192
         self.ws_stage_bytes = _WS_A_STAGE_BYTES + self.ws_b_stage_bytes
         self.ws_bar_off = _WS_STAGES * self.ws_stage_bytes
@@ -1137,6 +1171,18 @@ class NativeTrellisLinear:
                 self._generic_call(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
 
     @cute.jit
+    def _launch_multiply_prefill(
+        self, inputs: cute.Tensor, payload: cute.Tensor,
+        scales: cute.Tensor, output: cute.Tensor,
+        rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
+    ):
+        prefill_tiles = ((rows + Int32(_PREFILL_BM - 1)) // Int32(_PREFILL_BM)) * Int32(self.n // _PREFILL_BN)
+        self.multiply_prefill(inputs, payload, scales, output, rows, rotation_id).launch(
+            grid=(min(prefill_tiles, max(Int32(1), cta_limit // Int32(4))), 1, 1),
+            block=(_PREFILL_CONSUMER_THREADS + _PREFILL_PRODUCER_THREADS, 1, 1),
+            min_blocks_per_mp=1, stream=stream)
+
+    @cute.jit
     def _generic_call(self, inputs: cute.Tensor, payload: cute.Tensor,
                  scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
                  rows: Int32, rotation_id: Int32, cta_limit: Int32,
@@ -1144,164 +1190,47 @@ class NativeTrellisLinear:
         if rows > Int32(0) and rows <= Int32(self.max_rows) and rotation_id >= Int32(0) and rotation_id < Int32(self.rotations) and cta_limit > Int32(0):
             if cutlass.const_expr(self.max_rows >= _PREFILL_MIN_ROWS):
                 if rows >= Int32(_PREFILL_MIN_ROWS):
-                    if cutlass.const_expr(self.prefill_128_body):
-                        n128 = self.n // 128
-                        g_per_row = n128 // 3
-                        n64 = self.n // 64
-                        n96_tail = (self.n + 95) // 96
+                    if cutlass.const_expr(self.prefill_128_body and self.wide_prefill is not None):
                         sms = max(Int32(1), cta_limit // Int32(4))
-                        m_tiles = (rows + Int32(127)) // Int32(128)
-                        total_128 = m_tiles * Int32(n128)
-                        m_full = rows // Int32(128)
-                        rem_rows = rows - m_full * Int32(128)
-                        has_tail = Int32(0)
-                        m_main = m_tiles
-                        tail_64 = Int32(0)
-                        tail_96 = Int32(0)
-                        if rem_rows > Int32(0) and rem_rows <= Int32(64):
-                            has_tail = Int32(1)
-                            m_main = m_full
-                            tail_64 = Int32(n64)
-                            tail_96 = Int32(n96_tail)
-                        full_tiles = m_main * Int32(n128)
-                        fw = full_tiles // sms
-                        prefix_128 = fw * sms
-                        rem_full = full_tiles - prefix_128
-                        base_waves = (total_128 + sms - Int32(1)) // sms
-                        fow = (full_tiles + sms - Int32(1)) // sms
-                        need_64 = rem_full * Int32(2) + tail_64
-                        max_groups = m_main * Int32(g_per_row)
-                        need_groups = (rem_full + Int32(2)) // Int32(3)
-                        t128_96 = full_tiles - need_groups * Int32(3)
-                        n96_full = need_groups * Int32(4)
-                        need_96 = n96_full + tail_96
-                        full_96_rows = need_groups // Int32(g_per_row)
-                        part_96_groups = need_groups - full_96_rows * Int32(g_per_row)
-                        m_split = m_main - Int32(1) - full_96_rows
-                        cut_row_tiles = m_split * Int32(n128) + Int32(n128) - part_96_groups * Int32(3)
-                        if (rem_full > Int32(0) or has_tail > Int32(0)) and need_64 <= sms and (has_tail > Int32(0) or rows == Int32(self.max_rows)):
-                            if prefix_128 > Int32(0):
-                                self.multiply_prefill_128_prefix(
-                                    inputs, payload, scales, output, rows, rotation_id,
-                                    prefix_128, prefix_128, Int32(0),
+                        m128 = (rows + Int32(127)) // Int32(128)
+                        n128 = Int32(self.n // 128)
+                        tiles128 = m128 * n128
+                        w_bits = self.k * self.n * self.bits
+                        if cutlass.const_expr(self.n > 2048 and w_bits >= 4 * 1024 * 1024 * 8):
+                            use_128 = Int32(0)
+                            if sms > Int32(64):
+                                use_128 = Int32(1)
+                                if tiles128 * Int32(2) <= sms:
+                                    use_128 = Int32(0)
+                                elif tiles128 > sms and tiles128 * Int32(5) <= sms * Int32(7):
+                                    use_128 = Int32(0)
+                                else:
+                                    rem128 = tiles128 % sms
+                                    if rem128 != Int32(0) and tiles128 < Int32(3) * sms and rem128 * Int32(10) < sms:
+                                        use_128 = Int32(0)
+                                    if cutlass.const_expr(self.k == 2048 and self.n < 16384):
+                                        if rows > Int32(512):
+                                            use_128 = Int32(0)
+                            elif cutlass.const_expr(w_bits > 10 * 1024 * 1024 * 8):
+                                if tiles128 >= sms:
+                                    use_128 = Int32(1)
+                                    if cutlass.const_expr(w_bits <= 16 * 1024 * 1024 * 8 and self.k <= 2048 and self.n < 16384):
+                                        if rows > Int32(512):
+                                            use_128 = Int32(0)
+                            if use_128 > Int32(0):
+                                gm128 = min(m128, Int32(8))
+                                self.wide_prefill.prefill_128_swizzled(
+                                    inputs, payload, scales, output, rows, rotation_id, gm128,
                                 ).launch(
-                                    grid=(sms, 1, 1),
-                                    block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
-                                    min_blocks_per_mp=1, stream=stream)
-                            if rem_full == Int32(0) and has_tail > Int32(0):
-                                self.multiply_prefill_x64(
-                                    inputs, payload, scales, output, rows, rotation_id,
-                                    prefix_128, Int32(0), m_main, True,
-                                ).launch(
-                                    grid=(tail_64, 1, 1),
+                                    grid=(min(tiles128, min(sms, cta_limit)), 1, 1),
                                     block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
                                     min_blocks_per_mp=1, stream=stream)
                             else:
-                                self.multiply_prefill_x64(
-                                    inputs, payload, scales, output, rows, rotation_id,
-                                    prefix_128, rem_full, m_main, False,
-                                ).launch(
-                                    grid=(need_64, 1, 1),
-                                    block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
-                                    min_blocks_per_mp=1, stream=stream)
-                        elif (rem_full > Int32(0) or has_tail > Int32(0)) and need_groups <= max_groups and need_96 <= sms and t128_96 <= prefix_128:
-                            if t128_96 > Int32(0):
-                                self.multiply_prefill_128_prefix(
-                                    inputs, payload, scales, output, rows, rotation_id,
-                                    t128_96, cut_row_tiles, m_split,
-                                ).launch(
-                                    grid=(min(t128_96, sms), 1, 1),
-                                    block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
-                                    min_blocks_per_mp=1, stream=stream)
-                            self.multiply_prefill_128x96(
-                                inputs, payload, scales, output, rows, rotation_id,
-                                m_split, part_96_groups, n96_full, m_main,
-                            ).launch(
-                                grid=(need_96, 1, 1),
-                                block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
-                                min_blocks_per_mp=1, stream=stream)
-                        elif has_tail > Int32(0) and fow < base_waves:
-                            if cutlass.const_expr(not self.input_units):
-                                if tail_64 <= sms:
-                                    if full_tiles > Int32(0):
-                                        self.multiply_prefill_128_prefix(
-                                            inputs, payload, scales, output, rows, rotation_id,
-                                            full_tiles, full_tiles, Int32(0),
-                                        ).launch(
-                                            grid=(min(full_tiles, sms), 1, 1),
-                                            block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
-                                            min_blocks_per_mp=1, stream=stream)
-                                    self.multiply_prefill_x64(
-                                        inputs, payload, scales, output, rows, rotation_id,
-                                        full_tiles, Int32(0), m_main, True,
-                                    ).launch(
-                                        grid=(tail_64, 1, 1),
-                                        block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
-                                        min_blocks_per_mp=1, stream=stream)
-                                elif tail_96 <= sms:
-                                    if rem_full > Int32(0) and need_groups <= max_groups and n96_full <= sms and t128_96 <= prefix_128:
-                                        if t128_96 > Int32(0):
-                                            self.multiply_prefill_128_prefix(
-                                                inputs, payload, scales, output, rows, rotation_id,
-                                                t128_96, cut_row_tiles, m_split,
-                                            ).launch(
-                                                grid=(min(t128_96, sms), 1, 1),
-                                                block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
-                                                min_blocks_per_mp=1, stream=stream)
-                                        self.multiply_prefill_128x96(
-                                            inputs, payload, scales, output, rows, rotation_id,
-                                            m_split, part_96_groups, n96_full, m_main,
-                                        ).launch(
-                                            grid=(n96_full, 1, 1),
-                                            block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
-                                            min_blocks_per_mp=1, stream=stream)
-                                    elif full_tiles > Int32(0):
-                                        self.multiply_prefill_128_prefix(
-                                            inputs, payload, scales, output, rows, rotation_id,
-                                            full_tiles, full_tiles, Int32(0),
-                                        ).launch(
-                                            grid=(min(full_tiles, sms), 1, 1),
-                                            block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
-                                            min_blocks_per_mp=1, stream=stream)
-                                    self.multiply_prefill_128x96(
-                                        inputs, payload, scales, output, rows, rotation_id,
-                                        m_main, Int32(0), Int32(0), m_main,
-                                    ).launch(
-                                        grid=(tail_96, 1, 1),
-                                        block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
-                                        min_blocks_per_mp=1, stream=stream)
-                                else:
-                                    self.multiply_prefill_128(inputs, payload, scales, output, rows, rotation_id).launch(
-                                        grid=(min(total_128, sms), 1, 1),
-                                        block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
-                                        min_blocks_per_mp=1, stream=stream)
-                            else:
-                                if tail_96 <= sms:
-                                    if full_tiles > Int32(0):
-                                        self.multiply_prefill_128_prefix(
-                                            inputs, payload, scales, output, rows, rotation_id,
-                                            full_tiles, full_tiles, Int32(0),
-                                        ).launch(
-                                            grid=(min(full_tiles, sms), 1, 1),
-                                            block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
-                                            min_blocks_per_mp=1, stream=stream)
-                                    self.multiply_prefill_128x96(
-                                        inputs, payload, scales, output, rows, rotation_id,
-                                        m_main, Int32(0), Int32(0), m_main,
-                                    ).launch(
-                                        grid=(tail_96, 1, 1),
-                                        block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
-                                        min_blocks_per_mp=1, stream=stream)
-                                else:
-                                    self.multiply_prefill_128(inputs, payload, scales, output, rows, rotation_id).launch(
-                                        grid=(min(total_128, sms), 1, 1),
-                                        block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
-                                        min_blocks_per_mp=1, stream=stream)
+                                self._launch_multiply_prefill(
+                                    inputs, payload, scales, output, rows, rotation_id, cta_limit, stream)
                         else:
-                            self.multiply_prefill_128(inputs, payload, scales, output, rows, rotation_id).launch(
-                                grid=(min(total_128, sms), 1, 1),
-                                block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
-                                min_blocks_per_mp=1, stream=stream)
+                            self._launch_multiply_prefill(
+                                inputs, payload, scales, output, rows, rotation_id, cta_limit, stream)
                     elif cutlass.const_expr(
                         self.bits == 8 and not self.e4m3
                         and (self.compact_head_shard or self.k * self.n * self.bits > 256 * 1024 * 1024 * 8)
@@ -1313,11 +1242,8 @@ class NativeTrellisLinear:
                             block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
                             min_blocks_per_mp=1, stream=stream)
                     else:
-                        prefill_tiles = ((rows + Int32(_PREFILL_BM - 1)) // Int32(_PREFILL_BM)) * Int32(self.n // _PREFILL_BN)
-                        self.multiply_prefill(inputs, payload, scales, output, rows, rotation_id).launch(
-                            grid=(min(prefill_tiles, max(Int32(1), cta_limit // Int32(4))), 1, 1),
-                            block=(_PREFILL_CONSUMER_THREADS + _PREFILL_PRODUCER_THREADS, 1, 1),
-                            min_blocks_per_mp=1, stream=stream)
+                        self._launch_multiply_prefill(
+                            inputs, payload, scales, output, rows, rotation_id, cta_limit, stream)
                 else:
                     self._decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
             else:
@@ -2287,7 +2213,7 @@ class NativeTrellisLinear:
                 _cp_async4_zfill_offset(
                     sa_base0, i * 2048,
                     x_cur, i * 32 * self.k, rem_rows, i * 16)
-            _cp_async_mbar_arrive_noinc(bar_full)
+            _cp_async_commit()
             for k16_in_64 in cutlass.range_constexpr(4):
                 if cutlass.const_expr(self.bits == 4):
                     b = w_s0[k16_in_64, 0]
@@ -2316,7 +2242,6 @@ class NativeTrellisLinear:
                     _st_shared_v2_u32_offset(sw_base0, k16_in_64 * 4 * w_tile_bytes, e01, e23)
                 else:
                     _st_shared_v4_u32_offset(sw_base0, k16_in_64 * 4 * w_tile_bytes, b0, b1, b2, b3)
-            _mbar_arrive(bar_full)
             if kb + Int32(1) < num_kb:
                 p0_cur = p0_cur + kb_w_stride
                 p1_cur = p1_cur + kb_w_stride
@@ -2327,6 +2252,8 @@ class NativeTrellisLinear:
                 if cutlass.const_expr(self.bits != 4):
                     w_s0[k16_in_64, 1] = _ld_global_nc_u32_offset(p1_cur, off0)
                     w_s0[k16_in_64, 2] = _ld_global_nc_u32_offset(p2_cur, off0)
+            _cp_async_wait_n(0)
+            _mbar_arrive(bar_full)
 
             # Stage s = 1 (slot = 1)
             _mbar_wait(bar_empty + Int32(8), phase)
@@ -2334,7 +2261,7 @@ class NativeTrellisLinear:
                 _cp_async4_zfill_offset(
                     sa_base0, stage_bytes + i * 2048,
                     x_cur, 128 + i * 32 * self.k, rem_rows, i * 16)
-            _cp_async_mbar_arrive_noinc(bar_full + Int32(8))
+            _cp_async_commit()
             x_cur = x_cur + Int64(256)
             for k16_in_64 in cutlass.range_constexpr(4):
                 if cutlass.const_expr(self.bits == 4):
@@ -2364,13 +2291,14 @@ class NativeTrellisLinear:
                     _st_shared_v2_u32_offset(sw_base0, stage_bytes + k16_in_64 * 4 * w_tile_bytes, e01, e23)
                 else:
                     _st_shared_v4_u32_offset(sw_base0, stage_bytes + k16_in_64 * 4 * w_tile_bytes, b0, b1, b2, b3)
-            _mbar_arrive(bar_full + Int32(8))
             for k16_in_64 in cutlass.range_constexpr(4):
                 off1 = (4 + k16_in_64) * 256 * self.bits
                 w_s1[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off1)
                 if cutlass.const_expr(self.bits != 4):
                     w_s1[k16_in_64, 1] = _ld_global_nc_u32_offset(p1_cur, off1)
                     w_s1[k16_in_64, 2] = _ld_global_nc_u32_offset(p2_cur, off1)
+            _cp_async_wait_n(0)
+            _mbar_arrive(bar_full + Int32(8))
             stage_cnt = stage_cnt + Int32(1)
         return stage_cnt
 
@@ -2488,7 +2416,7 @@ class NativeTrellisLinear:
         bar_empty = bar_full + Int32(8 * self.prefill_stages)
         if tid == Int32(0):
             for s in cutlass.range_constexpr(self.prefill_stages):
-                _mbar_init(bar_full + Int32(8 * s), Int32(2 * _PREFILL_PRODUCER_THREADS))
+                _mbar_init(bar_full + Int32(8 * s), Int32(_PREFILL_PRODUCER_THREADS))
                 _mbar_init(bar_empty + Int32(8 * s), Int32(_PREFILL_CONSUMER_THREADS))
             _fence_mbar_init()
         cute.arch.sync_threads()
@@ -2514,6 +2442,11 @@ class NativeTrellisLinear:
                     nb64 = task % n_tiles
                 stage_cnt = self._prefill_produce_tile(p_tid, base, x_ptr, payload_ptr, rows, m0, nb64, stage_cnt)
                 task += step
+            if cutlass.const_expr(self.bits in (6, 8)):
+                if stage_cnt > Int32(0):
+                    _cp_async_wait_n(0)
+                    last_pair = (stage_cnt - Int32(1)) & Int32(1)
+                    _mbar_arrive(bar_full + last_pair * Int32(16) + Int32(8))
         else:
             if cutlass.const_expr(self.bits == 8):
                 cute.arch.warpgroup_reg_alloc(_PREFILL_CONSUMER_REGS)
@@ -2548,7 +2481,7 @@ class NativeTrellisLinear:
         bar_empty = bar_full + Int32(8 * self.prefill_stages)
         if tid == Int32(0):
             for s in cutlass.range_constexpr(self.prefill_stages):
-                _mbar_init(bar_full + Int32(8 * s), Int32(2 * _PREFILL_PRODUCER_THREADS))
+                _mbar_init(bar_full + Int32(8 * s), Int32(_PREFILL_PRODUCER_THREADS))
                 _mbar_init(bar_empty + Int32(8 * s), Int32(_PREFILL_CONSUMER_THREADS))
             _fence_mbar_init()
         cute.arch.sync_threads()
@@ -2571,6 +2504,11 @@ class NativeTrellisLinear:
                     payloads[2].iterator.toint(), payloads[3].iterator.toint())
                 stage_cnt = self._prefill_produce_tile(p_tid, base, x_ptr, payload_ptr, rows, m0, nb64, stage_cnt)
                 task += step
+            if cutlass.const_expr(self.bits in (6, 8)):
+                if stage_cnt > Int32(0):
+                    _cp_async_wait_n(0)
+                    last_pair = (stage_cnt - Int32(1)) & Int32(1)
+                    _mbar_arrive(bar_full + last_pair * Int32(16) + Int32(8))
         else:
             if cutlass.const_expr(self.bits == 8):
                 cute.arch.warpgroup_reg_alloc(_PREFILL_CONSUMER_REGS)
@@ -3936,8 +3874,8 @@ class NativeTrellisLinear:
         w_tile_bytes = 256 if self.e4m3 else 512
         a_stage_bytes = _PREFILL_BM * 64 * 2
         stage_bytes = a_stage_bytes + 16 * w_tile_bytes
-        bar_full = base + Int32(_PREFILL_STAGES * stage_bytes)
-        bar_empty = bar_full + Int32(8 * _PREFILL_STAGES)
+        bar_full = base + Int32(_K8_PREFILL_STAGES * stage_bytes)
+        bar_empty = bar_full + Int32(8 * _K8_PREFILL_STAGES)
         lane, pw = p_tid & Int32(31), p_tid >> Int32(5)
         r0, c = p_tid >> Int32(3), p_tid & Int32(7)
         sa_lane_off = r0 * Int32(128) + ((c ^ (r0 & Int32(7))) << Int32(4))
@@ -3966,13 +3904,21 @@ class NativeTrellisLinear:
         sw_base0 = base + sw_pw_off
         num_kb = Int32(self.k // 128)
         for kb in cutlass.range(self.k // 128, unroll=1):
-            phase = (stage_cnt & Int32(1)) ^ Int32(1)
-            _mbar_wait(bar_empty, phase)
+            pair_idx = stage_cnt & Int32(1)
+            phase = ((stage_cnt >> Int32(1)) & Int32(1)) ^ Int32(1)
+            pair_bytes = pair_idx * Int32(2 * stage_bytes)
+            pair_bar = pair_idx * Int32(16)
+            sa_pair = sa_base0 + pair_bytes
+            sw_pair = sw_base0 + pair_bytes
+            bf_pair = bar_full + pair_bar
+            be_pair = bar_empty + pair_bar
+            prev_pair_bf = bar_full + (pair_idx ^ Int32(1)) * Int32(16) + Int32(8)
+            _mbar_wait(be_pair, phase)
             for i in cutlass.range_constexpr(8):
                 _cp_async4_zfill_offset(
-                    sa_base0, i * 2048,
+                    sa_pair, i * 2048,
                     x_cur, i * 32 * self.k, rem_rows, i * 16)
-            _cp_async_mbar_arrive_noinc(bar_full)
+            _cp_async_commit()
             for k16_in_64 in cutlass.range_constexpr(4):
                 wa, wb = _k6_align_shfl(w_s0[k16_in_64, 0], w_s0[k16_in_64, 1], prev_lane, shift)
                 if cutlass.const_expr(self.mul1):
@@ -3982,13 +3928,15 @@ class NativeTrellisLinear:
                 if cutlass.const_expr(self.e4m3):
                     e01 = _f16x2x2_to_e4m3x4(b0, b1)
                     e23 = _f16x2x2_to_e4m3x4(b2, b3)
-                    _st_shared_v2_u32_offset(sw_base0, k16_in_64 * 4 * w_tile_bytes, e01, e23)
+                    _st_shared_v2_u32_offset(sw_pair, k16_in_64 * 4 * w_tile_bytes, e01, e23)
                 else:
                     if cutlass.const_expr(self.input_bf16):
                         b0, b1 = _f16x2_to_bf16x2(b0), _f16x2_to_bf16x2(b1)
                         b2, b3 = _f16x2_to_bf16x2(b2), _f16x2_to_bf16x2(b3)
-                    _st_shared_v4_u32_offset(sw_base0, k16_in_64 * 4 * w_tile_bytes, b0, b1, b2, b3)
-            _mbar_arrive(bar_full)
+                    _st_shared_v4_u32_offset(sw_pair, k16_in_64 * 4 * w_tile_bytes, b0, b1, b2, b3)
+            if stage_cnt > Int32(0):
+                _cp_async_wait_n(1)
+                _mbar_arrive(prev_pair_bf)
             if kb + Int32(1) < num_kb:
                 p0_cur = p0_cur + kb_w_stride
             for k16_in_64 in cutlass.range_constexpr(4):
@@ -3996,12 +3944,12 @@ class NativeTrellisLinear:
                 w_s0[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off0)
                 w_s0[k16_in_64, 1] = _ld_global_nc_u32_offset(p0_cur, off0 + 4)
 
-            _mbar_wait(bar_empty + Int32(8), phase)
+            _mbar_wait(be_pair + Int32(8), phase)
             for i in cutlass.range_constexpr(8):
                 _cp_async4_zfill_offset(
-                    sa_base0, stage_bytes + i * 2048,
+                    sa_pair, stage_bytes + i * 2048,
                     x_cur, 128 + i * 32 * self.k, rem_rows, i * 16)
-            _cp_async_mbar_arrive_noinc(bar_full + Int32(8))
+            _cp_async_commit()
             x_cur = x_cur + Int64(256)
             for k16_in_64 in cutlass.range_constexpr(4):
                 wa, wb = _k6_align_shfl(w_s1[k16_in_64, 0], w_s1[k16_in_64, 1], prev_lane, shift)
@@ -4012,13 +3960,14 @@ class NativeTrellisLinear:
                 if cutlass.const_expr(self.e4m3):
                     e01 = _f16x2x2_to_e4m3x4(b0, b1)
                     e23 = _f16x2x2_to_e4m3x4(b2, b3)
-                    _st_shared_v2_u32_offset(sw_base0, stage_bytes + k16_in_64 * 4 * w_tile_bytes, e01, e23)
+                    _st_shared_v2_u32_offset(sw_pair, stage_bytes + k16_in_64 * 4 * w_tile_bytes, e01, e23)
                 else:
                     if cutlass.const_expr(self.input_bf16):
                         b0, b1 = _f16x2_to_bf16x2(b0), _f16x2_to_bf16x2(b1)
                         b2, b3 = _f16x2_to_bf16x2(b2), _f16x2_to_bf16x2(b3)
-                    _st_shared_v4_u32_offset(sw_base0, stage_bytes + k16_in_64 * 4 * w_tile_bytes, b0, b1, b2, b3)
-            _mbar_arrive(bar_full + Int32(8))
+                    _st_shared_v4_u32_offset(sw_pair, stage_bytes + k16_in_64 * 4 * w_tile_bytes, b0, b1, b2, b3)
+            _cp_async_wait_n(1)
+            _mbar_arrive(bf_pair)
             for k16_in_64 in cutlass.range_constexpr(4):
                 off1 = (4 + k16_in_64) * 1536
                 w_s1[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off1)
@@ -4034,8 +3983,8 @@ class NativeTrellisLinear:
         w_tile_bytes = 256 if self.e4m3 else 512
         a_stage_bytes = _PREFILL_BM * 64 * 2
         stage_bytes = a_stage_bytes + 16 * w_tile_bytes
-        bar_full = base + Int32(_PREFILL_STAGES * stage_bytes)
-        bar_empty = bar_full + Int32(8 * _PREFILL_STAGES)
+        bar_full = base + Int32(_K8_PREFILL_STAGES * stage_bytes)
+        bar_empty = bar_full + Int32(8 * _K8_PREFILL_STAGES)
         lane, cw = tid & Int32(31), tid >> Int32(5)
         cw_m, cw_n = cw >> Int32(1), cw & Int32(1)
         l7, l15, l_sh4 = lane & Int32(7), lane & Int32(15), lane >> Int32(4)
@@ -4052,25 +4001,32 @@ class NativeTrellisLinear:
                     scale = _side_value(scales_ptr, kb)
                     acc = cute.make_rmem_tensor((8, 4), Float32)
                     acc.fill(Float32(0.0))
-                    phase = stage_cnt & Int32(1)
+                    pair_idx = stage_cnt & Int32(1)
+                    phase = (stage_cnt >> Int32(1)) & Int32(1)
+                    pair_bytes = pair_idx * Int32(2 * stage_bytes)
+                    pair_bar = pair_idx * Int32(16)
+                    pair_base = base + pair_bytes
+                    sw_pair = sw0 + pair_bytes
+                    bf_pair = bar_full + pair_bar
+                    be_pair = bar_empty + pair_bar
                     for s in cutlass.range_constexpr(2):
                         s_off = s * stage_bytes
-                        _mbar_wait(bar_full + Int32(8 * s), phase)
+                        _mbar_wait(bf_pair + Int32(8 * s), phase)
                         for k16_in_64 in cutlass.range_constexpr(4):
-                            a_addr = base + (a_lane_off ^ Int32(k16_in_64 * 32))
+                            a_addr = pair_base + (a_lane_off ^ Int32(k16_in_64 * 32))
                             a0_0, a1_0, a2_0, a3_0 = _ldmatrix_m8n8x4_b16_offset(a_addr, s_off)
                             a0_1, a1_1, a2_1, a3_1 = _ldmatrix_m8n8x4_b16_offset(a_addr, s_off + 2048)
                             for n_local in cutlass.range_constexpr(2):
                                 w_off = s_off + (k16_in_64 * 4 + n_local) * w_tile_bytes
                                 if cutlass.const_expr(self.e4m3):
-                                    e01, e23 = _ld_ring_v2_u32_offset(sw0, w_off)
+                                    e01, e23 = _ld_ring_v2_u32_offset(sw_pair, w_off)
                                     b0, b1 = _e4m3x4_to_f16x2x2(e01)
                                     b2, b3 = _e4m3x4_to_f16x2x2(e23)
                                     if cutlass.const_expr(self.input_bf16):
                                         b0, b1 = _f16x2_to_bf16x2(b0), _f16x2_to_bf16x2(b1)
                                         b2, b3 = _f16x2_to_bf16x2(b2), _f16x2_to_bf16x2(b3)
                                 else:
-                                    b0, b1, b2, b3 = _ld_ring_v4_u32_offset(sw0, w_off)
+                                    b0, b1, b2, b3 = _ld_ring_v4_u32_offset(sw_pair, w_off)
                                 i0 = 2 * n_local
                                 i1 = 2 * n_local + 1
                                 d0, d1, d2, d3 = self.mma_ready(
@@ -4091,7 +4047,7 @@ class NativeTrellisLinear:
                                     acc[j1, 0], acc[j1, 1], acc[j1, 2], acc[j1, 3],
                                     a0_1, a1_1, a2_1, a3_1, b2, b3)
                                 acc[j1, 0], acc[j1, 1], acc[j1, 2], acc[j1, 3] = d0, d1, d2, d3
-                        _mbar_arrive(bar_empty + Int32(8 * s))
+                        _mbar_arrive(be_pair + Int32(8 * s))
                     for n8 in cutlass.range_constexpr(8):
                         for v in cutlass.range_constexpr(4):
                             split_total[n8, v] = split_total[n8, v] + acc[n8, v] * scale
@@ -4156,12 +4112,13 @@ class NativeTrellisLinear:
             sw_pair = sw_base0 + pair_bytes
             bf_pair = bar_full + pair_bar
             be_pair = bar_empty + pair_bar
+            prev_pair_bf = bar_full + (pair_idx ^ Int32(1)) * Int32(16) + Int32(8)
             _mbar_wait(be_pair, phase)
             for i in cutlass.range_constexpr(8):
                 _cp_async4_zfill_offset(
                     sa_pair, i * 2048,
                     x_cur, i * 32 * self.k, rem_rows, i * 16)
-            _cp_async_mbar_arrive_noinc(bf_pair)
+            _cp_async_commit()
             for k16_in_64 in cutlass.range_constexpr(4):
                 z0 = _k8_shfl_prev(w_s0[k16_in_64, 1], prev_lane)
                 b0, b1, b2, b3 = _dequant_k8_words_to_half2x4(
@@ -4175,7 +4132,9 @@ class NativeTrellisLinear:
                         b0, b1 = _f16x2_to_bf16x2(b0), _f16x2_to_bf16x2(b1)
                         b2, b3 = _f16x2_to_bf16x2(b2), _f16x2_to_bf16x2(b3)
                     _st_shared_v4_u32_offset(sw_pair, k16_in_64 * 4 * w_tile_bytes, b0, b1, b2, b3)
-            _mbar_arrive(bf_pair)
+            if stage_cnt > Int32(0):
+                _cp_async_wait_n(1)
+                _mbar_arrive(prev_pair_bf)
             if kb + Int32(1) < num_kb:
                 p0_cur = p0_cur + kb_w_stride
             for k16_in_64 in cutlass.range_constexpr(4):
@@ -4187,7 +4146,7 @@ class NativeTrellisLinear:
                 _cp_async4_zfill_offset(
                     sa_pair, stage_bytes + i * 2048,
                     x_cur, 128 + i * 32 * self.k, rem_rows, i * 16)
-            _cp_async_mbar_arrive_noinc(bf_pair + Int32(8))
+            _cp_async_commit()
             x_cur = x_cur + Int64(256)
             for k16_in_64 in cutlass.range_constexpr(4):
                 z0 = _k8_shfl_prev(w_s1[k16_in_64, 1], prev_lane)
@@ -4202,7 +4161,8 @@ class NativeTrellisLinear:
                         b0, b1 = _f16x2_to_bf16x2(b0), _f16x2_to_bf16x2(b1)
                         b2, b3 = _f16x2_to_bf16x2(b2), _f16x2_to_bf16x2(b3)
                     _st_shared_v4_u32_offset(sw_pair, stage_bytes + k16_in_64 * 4 * w_tile_bytes, b0, b1, b2, b3)
-            _mbar_arrive(bf_pair + Int32(8))
+            _cp_async_wait_n(1)
+            _mbar_arrive(bf_pair)
             for k16_in_64 in cutlass.range_constexpr(4):
                 v0, v1 = _ld_global_nc_v2_u32_offset(p0_cur, (4 + k16_in_64) * 2048)
                 w_s1[k16_in_64, 0], w_s1[k16_in_64, 1] = v0, v1
@@ -5908,12 +5868,44 @@ class NativeTrellisLinear:
             self.reduce_gemini(partial, output, rows).launch(
                 grid=(min(rows * r_blocks, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
         else:
-            tiles = Int32(self.n // 128 * self.splits)
-            self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 4, 4).launch(
-                grid=(min(((rows + Int32(63)) // Int32(64)) * tiles, cta_limit), 1, 1),
-                block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
-            self.reduce_gemini(partial, output, rows).launch(
-                grid=(min(rows * r_blocks, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
+            use_wide4 = Int32(1)
+            if cutlass.const_expr(self.prefill_128_body and self.wide_prefill is not None):
+                if rows > Int32(64):
+                    sms = max(Int32(1), cta_limit // Int32(4))
+                    m64 = (rows + Int32(63)) // Int32(64)
+                    n64 = Int32(self.n // 64)
+                    tiles64 = m64 * n64
+                    gm64 = min(m64, Int32(8))
+                    if cutlass.const_expr(self.splits > 1 and self.splits * self.n <= 16384) and tiles64 < sms:
+                        use_wide4 = Int32(0)
+                        self.wide_prefill.prefill_64_splitk(
+                            inputs, payload, scales, partial, rows, rotation_id, gm64,
+                        ).launch(
+                            grid=(min(tiles64 * Int32(self.splits), min(sms * Int32(2), cta_limit)), 1, 1),
+                            block=(256, 1, 1), min_blocks_per_mp=2, stream=stream)
+                        self.reduce_gemini(partial, output, rows).launch(
+                            grid=(min(rows * r_blocks, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
+                    else:
+                        use_splitk_wide4 = Int32(0)
+                        if cutlass.const_expr(self.splits > 1 and self.splits * self.n > 16384):
+                            if tiles64 < sms and m64 * Int32(self.n // 128 * self.splits) <= sms * Int32(2):
+                                use_splitk_wide4 = Int32(1)
+                            elif tiles64 > sms and (tiles64 - sms) * Int32(16) < sms and Int32(self.splits) >= Int32(7):
+                                use_splitk_wide4 = Int32(1)
+                        if use_splitk_wide4 == Int32(0):
+                            use_wide4 = Int32(0)
+                            self.wide_prefill.prefill_64_swizzled(
+                                inputs, payload, scales, output, rows, rotation_id, gm64,
+                            ).launch(
+                                grid=(min(tiles64, min(sms * Int32(2), cta_limit)), 1, 1),
+                                block=(256, 1, 1), min_blocks_per_mp=2, stream=stream)
+            if use_wide4 > Int32(0):
+                tiles = Int32(self.n // 128 * self.splits)
+                self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 4, 4).launch(
+                    grid=(min(((rows + Int32(63)) // Int32(64)) * tiles, cta_limit), 1, 1),
+                    block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
+                self.reduce_gemini(partial, output, rows).launch(
+                    grid=(min(rows * r_blocks, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
 
 
     @cute.jit
