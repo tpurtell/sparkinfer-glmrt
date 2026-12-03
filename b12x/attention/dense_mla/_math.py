@@ -20,6 +20,9 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import (
     atomic_max_shared_f32,
+    bfloat2_habs2,
+    bfloat2_hmax2,
+    bfloat2_hmax_to_f32,
     byte_perm,
     cp_async4_shared_global,
     cvt_f32_to_e4m3,
@@ -1509,6 +1512,34 @@ def u8x4_to_half2x2(
 
 
 @cute.jit
+def bf16x16_reduce_amax(
+    u0: Uint32,
+    u1: Uint32,
+    u2: Uint32,
+    u3: Uint32,
+    u4: Uint32,
+    u5: Uint32,
+    u6: Uint32,
+    u7: Uint32,
+    *,
+    width: cutlass.Constexpr = 16,
+) -> Float32:
+    """Tree-reduce absolute maximum of 8 packed ``bf16x2`` registers across ``width`` lanes."""
+    m0 = bfloat2_hmax2(bfloat2_habs2(u0), bfloat2_habs2(u1))
+    m1 = bfloat2_hmax2(bfloat2_habs2(u2), bfloat2_habs2(u3))
+    m2 = bfloat2_hmax2(bfloat2_habs2(u4), bfloat2_habs2(u5))
+    m3 = bfloat2_hmax2(bfloat2_habs2(u6), bfloat2_habs2(u7))
+    m_pair = bfloat2_hmax2(bfloat2_hmax2(m0, m1), bfloat2_hmax2(m2, m3))
+    if cutlass.const_expr(width >= 32):
+        m_pair = bfloat2_hmax2(m_pair, Uint32(cute.arch.shuffle_sync_bfly(m_pair, offset=16)))
+    if cutlass.const_expr(width >= 16):
+        m_pair = bfloat2_hmax2(m_pair, Uint32(cute.arch.shuffle_sync_bfly(m_pair, offset=8)))
+    for off in cutlass.range_constexpr(3):
+        m_pair = bfloat2_hmax2(m_pair, Uint32(cute.arch.shuffle_sync_bfly(m_pair, offset=(1 << off))))
+    return bfloat2_hmax_to_f32(m_pair)
+
+
+@cute.jit
 def coalesced_emit_16x512_u16_from_smem(
     kv_base_addr: Int32,
     dst_head0_ptr: Int64,
@@ -1533,6 +1564,7 @@ def coalesced_emit_16x512_u16_from_smem(
 
 
 __all__ = [
+    "bf16x16_reduce_amax",
     "coalesced_emit_16x512_u16_from_smem",
     "exp2_approx",
     "log2_approx",
