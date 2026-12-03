@@ -37,6 +37,99 @@ def _ld_global_f32_ordered(base_ptr: Int64, *, loc=None, ip=None) -> Float32:
     )
 
 
+@dsl_user_op
+def _mul_rn_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    """IEEE round-to-nearest-even mul.rn.f32 (never fused/reassociated)."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
+            "mul.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _fma_rn_f32(a: Float32, b: Float32, c: Float32, *, loc=None, ip=None) -> Float32:
+    """IEEE round-to-nearest-even fma.rn.f32 (pinned left-to-right order)."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Float32(a).ir_value(loc=loc, ip=ip),
+                Float32(b).ir_value(loc=loc, ip=ip),
+                Float32(c).ir_value(loc=loc, ip=ip),
+            ],
+            "fma.rn.f32 $0, $1, $2, $3;",
+            "=f,f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def mix_post_pair_u32(
+    xu: Uint32,
+    r0u: Uint32,
+    r1u: Uint32,
+    r2u: Uint32,
+    r3u: Uint32,
+    pp0: Float32,
+    pp1: Float32,
+    pp2: Float32,
+    pp3: Float32,
+    pc00: Float32,
+    pc01: Float32,
+    pc02: Float32,
+    pc03: Float32,
+    pc10: Float32,
+    pc11: Float32,
+    pc12: Float32,
+    pc13: Float32,
+    pc20: Float32,
+    pc21: Float32,
+    pc22: Float32,
+    pc23: Float32,
+    pc30: Float32,
+    pc31: Float32,
+    pc32: Float32,
+    pc33: Float32,
+):
+    """Exact left-to-right FP32 FMA order + IEEE BF16 RN packing shared across post & post_pre."""
+    xa, xb = _bf16_lo(xu), _bf16_hi(xu)
+    r0a, r0b = _bf16_lo(r0u), _bf16_hi(r0u)
+    r1a, r1b = _bf16_lo(r1u), _bf16_hi(r1u)
+    r2a, r2b = _bf16_lo(r2u), _bf16_hi(r2u)
+    r3a, r3b = _bf16_lo(r3u), _bf16_hi(r3u)
+    o0 = pack_f32x2_to_bfloat2(
+        _fma_rn_f32(pc30, r3a, _fma_rn_f32(pc20, r2a, _fma_rn_f32(pc10, r1a, _fma_rn_f32(pc00, r0a, _mul_rn_f32(pp0, xa))))),
+        _fma_rn_f32(pc30, r3b, _fma_rn_f32(pc20, r2b, _fma_rn_f32(pc10, r1b, _fma_rn_f32(pc00, r0b, _mul_rn_f32(pp0, xb))))),
+    )
+    o1 = pack_f32x2_to_bfloat2(
+        _fma_rn_f32(pc31, r3a, _fma_rn_f32(pc21, r2a, _fma_rn_f32(pc11, r1a, _fma_rn_f32(pc01, r0a, _mul_rn_f32(pp1, xa))))),
+        _fma_rn_f32(pc31, r3b, _fma_rn_f32(pc21, r2b, _fma_rn_f32(pc11, r1b, _fma_rn_f32(pc01, r0b, _mul_rn_f32(pp1, xb))))),
+    )
+    o2 = pack_f32x2_to_bfloat2(
+        _fma_rn_f32(pc32, r3a, _fma_rn_f32(pc22, r2a, _fma_rn_f32(pc12, r1a, _fma_rn_f32(pc02, r0a, _mul_rn_f32(pp2, xa))))),
+        _fma_rn_f32(pc32, r3b, _fma_rn_f32(pc22, r2b, _fma_rn_f32(pc12, r1b, _fma_rn_f32(pc02, r0b, _mul_rn_f32(pp2, xb))))),
+    )
+    o3 = pack_f32x2_to_bfloat2(
+        _fma_rn_f32(pc33, r3a, _fma_rn_f32(pc23, r2a, _fma_rn_f32(pc13, r1a, _fma_rn_f32(pc03, r0a, _mul_rn_f32(pp3, xa))))),
+        _fma_rn_f32(pc33, r3b, _fma_rn_f32(pc23, r2b, _fma_rn_f32(pc13, r1b, _fma_rn_f32(pc03, r0b, _mul_rn_f32(pp3, xb))))),
+    )
+    return o0, o1, o2, o3
+
+
 class MHCPostVectorKernel:
     """Vectorized standalone mHC post: ``out = bf16(prev_post * x + prev_comb^T residual)``.
 
@@ -118,7 +211,6 @@ class MHCPostVectorKernel:
 
         if const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
-            cute.arch.griddepcontrol_launch_dependents()
 
         # Load 4 prev_post + 16 prev_comb scalars via 1 coalesced instruction per warp
         coeff = Float32(0.0)
@@ -230,6 +322,10 @@ class MHCPostVectorKernel:
             st_global_v2_u32(o_base + Int64(2) * h_bytes, o2u0, o2u1)
             st_global_v2_u32(o_base + Int64(3) * h_bytes, o3u0, o3u1)
 
+        if const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
+
     @cute.jit
     def _mix_pair_u32(
         self,
@@ -259,28 +355,14 @@ class MHCPostVectorKernel:
         pc32: Float32,
         pc33: Float32,
     ):
-        xa, xb = _bf16_lo(xu), _bf16_hi(xu)
-        r0a, r0b = _bf16_lo(r0u), _bf16_hi(r0u)
-        r1a, r1b = _bf16_lo(r1u), _bf16_hi(r1u)
-        r2a, r2b = _bf16_lo(r2u), _bf16_hi(r2u)
-        r3a, r3b = _bf16_lo(r3u), _bf16_hi(r3u)
-        o0 = pack_f32x2_to_bfloat2(
-            pp0 * xa + pc00 * r0a + pc10 * r1a + pc20 * r2a + pc30 * r3a,
-            pp0 * xb + pc00 * r0b + pc10 * r1b + pc20 * r2b + pc30 * r3b,
+        return mix_post_pair_u32(
+            xu, r0u, r1u, r2u, r3u,
+            pp0, pp1, pp2, pp3,
+            pc00, pc01, pc02, pc03,
+            pc10, pc11, pc12, pc13,
+            pc20, pc21, pc22, pc23,
+            pc30, pc31, pc32, pc33,
         )
-        o1 = pack_f32x2_to_bfloat2(
-            pp1 * xa + pc01 * r0a + pc11 * r1a + pc21 * r2a + pc31 * r3a,
-            pp1 * xb + pc01 * r0b + pc11 * r1b + pc21 * r2b + pc31 * r3b,
-        )
-        o2 = pack_f32x2_to_bfloat2(
-            pp2 * xa + pc02 * r0a + pc12 * r1a + pc22 * r2a + pc32 * r3a,
-            pp2 * xb + pc02 * r0b + pc12 * r1b + pc22 * r2b + pc32 * r3b,
-        )
-        o3 = pack_f32x2_to_bfloat2(
-            pp3 * xa + pc03 * r0a + pc13 * r1a + pc23 * r2a + pc33 * r3a,
-            pp3 * xb + pc03 * r0b + pc13 * r1b + pc23 * r2b + pc33 * r3b,
-        )
-        return o0, o1, o2, o3
 
 
-__all__ = ["MHCPostVectorKernel"]
+__all__ = ["MHCPostVectorKernel", "_ld_global_f32_ordered", "mix_post_pair_u32"]

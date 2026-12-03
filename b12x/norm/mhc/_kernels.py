@@ -5436,7 +5436,7 @@ def _run_mhc_post_launch(
         )
     return _compile_mhc_entry(
         _post_vector_tensor_kernel(hidden_size, 64, 8, True),
-        compile_spec=KernelCompileSpec.from_key(compile_name, 4, compile_key),
+        compile_spec=KernelCompileSpec.from_key(compile_name, 5, compile_key),
         compile_args=args,
         runtime_args=args,
     )

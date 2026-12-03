@@ -54,6 +54,84 @@ def _ld_global_u32_ordered(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
+def _ld_global_u32_fast(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
+    """Pipelined coherent 4-byte global load (use only when not following PDL wait)."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+            "ld.global.u32 $0, [$1];",
+            "=r,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_v2_u32_fast(base_ptr: Int64, *, loc=None, ip=None):
+    """Pipelined coherent 8-byte global load (use only when not following PDL wait)."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ld_global_v4_u32_fast(base_ptr: Int64, *, loc=None, ip=None):
+    """Pipelined coherent 16-byte global load (use only when not following PDL wait)."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _prmt_bf16_pick(word: Uint32, selector: Int32, *, loc=None, ip=None) -> Float32:
+    """Unpack either low or high BF16 lane from ``word`` into FP32 in 1 ``prmt.b32``."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Uint32(word).ir_value(loc=loc, ip=ip), Int32(selector).ir_value(loc=loc, ip=ip)],
+            "prmt.b32 $0, $1, 0, $2;",
+            "=f,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _ld_global_nc_v4_f32(base_ptr: Int64, *, loc=None, ip=None):
     """Load 128 bits (4 x f32) from global memory via non-coherent cache."""
     result = llvm.inline_asm(
@@ -113,6 +191,7 @@ class MhcHeadKernel:
         vec_elems: int | None = None,
         use_pdl: bool = False,
         cache_r: bool | None = None,
+        coalesced_fn: bool = False,
     ):
         self.hidden = int(hidden_size)
         def_threads, def_vec, def_cache_r = _default_head_params(self.hidden)
@@ -136,6 +215,9 @@ class MhcHeadKernel:
         self.fn_col_major = bool(fn_col_major)
         self.use_pdl = bool(use_pdl)
         self.cache_r = bool(def_cache_r if cache_r is None else cache_r)
+        self.coalesced_fn = bool(coalesced_fn)
+        if self.coalesced_fn and (not self.fn_col_major or not self.exact_vecs):
+            raise ValueError("coalesced_fn requires fn_col_major=True and hidden divisible by threads*vec_elems")
 
     def _storage(self):
         warps = self.warps
@@ -209,7 +291,6 @@ class MhcHeadKernel:
 
         if const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
-            cute.arch.griddepcontrol_launch_dependents()
 
         r_vecs = cute.make_rmem_tensor(
             cute.make_layout(
@@ -225,14 +306,20 @@ class MhcHeadKernel:
         acc4 = Float32(0.0)
 
         h_bytes = Int64(self.hidden * 2)
+        prmt_sel = Int32(0x3244) if ((lane & Int32(1)) != Int32(0)) else Int32(0x1044)
         for it in cutlass.range_constexpr(self.vec_iters):
             v_idx = it * self.threads + tidx
             if const_expr(self.exact_vecs) or v_idx < Int32(self.total_vecs):
                 h_off = Int64(v_idx) * Int64(self.vec_elems)
                 r_base = r_addr + (token * Int64(4 * self.hidden) + h_off) * Int64(2)
+                warp_h = Int64((it * self.threads + warp * 32) * self.vec_elems)
                 for s_id in cutlass.range_constexpr(4):
                     if const_expr(self.vec_elems == 8):
-                        u0, u1, u2, u3 = ld_global_v4_u32(r_base + Int64(s_id) * h_bytes)
+                        u0, u1, u2, u3 = (
+                            ld_global_v4_u32(r_base + Int64(s_id) * h_bytes)
+                            if const_expr(self.use_pdl)
+                            else _ld_global_v4_u32_fast(r_base + Int64(s_id) * h_bytes)
+                        )
                         if const_expr(self.cache_r):
                             r_vecs[it, s_id, 0] = u0
                             r_vecs[it, s_id, 1] = u1
@@ -246,7 +333,26 @@ class MhcHeadKernel:
                             r0a * r0a + r0b * r0b + r1a * r1a + r1b * r1b
                             + r2a * r2a + r2b * r2b + r3a * r3a + r3b * r3b
                         )
-                        if const_expr(self.fn_col_major):
+                        if const_expr(self.fn_col_major and self.coalesced_fn):
+                            fn_w = fn_addr + (Int64(s_id * self.hidden) + warp_h) * Int64(16)
+                            for c_blk in cutlass.range_constexpr(8):
+                                f0, f1, f2, f3 = _ld_global_nc_v4_f32(
+                                    fn_w + Int64(c_blk * 32 + lane) * Int64(16)
+                                )
+                                src_lane = Int32(c_blk * 4) + (lane >> Int32(3))
+                                su0 = Uint32(cute.arch.shuffle_sync(u0, src_lane))
+                                su1 = Uint32(cute.arch.shuffle_sync(u1, src_lane))
+                                su2 = Uint32(cute.arch.shuffle_sync(u2, src_lane))
+                                su3 = Uint32(cute.arch.shuffle_sync(u3, src_lane))
+                                lo_u = su1 if ((lane & Int32(2)) != Int32(0)) else su0
+                                hi_u = su3 if ((lane & Int32(2)) != Int32(0)) else su2
+                                u_pick = hi_u if ((lane & Int32(4)) != Int32(0)) else lo_u
+                                rv = _prmt_bf16_pick(u_pick, prmt_sel)
+                                acc1 = acc1 + f0 * rv
+                                acc2 = acc2 + f1 * rv
+                                acc3 = acc3 + f2 * rv
+                                acc4 = acc4 + f3 * rv
+                        elif const_expr(self.fn_col_major):
                             fn_s = fn_addr + (Int64(s_id * self.hidden) + h_off) * Int64(16)
                             for u_idx, (ra, rb) in ((0, (r0a, r0b)), (1, (r1a, r1b)), (2, (r2a, r2b)), (3, (r3a, r3b))):
                                 f0a, f1a, f2a, f3a = _ld_global_nc_v4_f32(fn_s + Int64(u_idx * 32))
@@ -272,14 +378,33 @@ class MhcHeadKernel:
                             w34, w35, w36, w37 = _ld_global_nc_v4_f32(row0 + Int64(3) * stride_w + Int64(16))
                             acc4 = acc4 + (w30 * r0a + w31 * r0b + w32 * r1a + w33 * r1b + w34 * r2a + w35 * r2b + w36 * r3a + w37 * r3b)
                     elif const_expr(self.vec_elems == 4):
-                        u0, u1 = ld_global_v2_u32(r_base + Int64(s_id) * h_bytes)
+                        u0, u1 = (
+                            ld_global_v2_u32(r_base + Int64(s_id) * h_bytes)
+                            if const_expr(self.use_pdl)
+                            else _ld_global_v2_u32_fast(r_base + Int64(s_id) * h_bytes)
+                        )
                         if const_expr(self.cache_r):
                             r_vecs[it, s_id, 0] = u0
                             r_vecs[it, s_id, 1] = u1
                         r0a, r0b = _bf16_lo(u0), _bf16_hi(u0)
                         r1a, r1b = _bf16_lo(u1), _bf16_hi(u1)
                         acc0 = acc0 + (r0a * r0a + r0b * r0b + r1a * r1a + r1b * r1b)
-                        if const_expr(self.fn_col_major):
+                        if const_expr(self.fn_col_major and self.coalesced_fn):
+                            fn_w = fn_addr + (Int64(s_id * self.hidden) + warp_h) * Int64(16)
+                            for c_blk in cutlass.range_constexpr(4):
+                                f0, f1, f2, f3 = _ld_global_nc_v4_f32(
+                                    fn_w + Int64(c_blk * 32 + lane) * Int64(16)
+                                )
+                                src_lane = Int32(c_blk * 8) + (lane >> Int32(2))
+                                su0 = Uint32(cute.arch.shuffle_sync(u0, src_lane))
+                                su1 = Uint32(cute.arch.shuffle_sync(u1, src_lane))
+                                u_pick = su1 if ((lane & Int32(2)) != Int32(0)) else su0
+                                rv = _prmt_bf16_pick(u_pick, prmt_sel)
+                                acc1 = acc1 + f0 * rv
+                                acc2 = acc2 + f1 * rv
+                                acc3 = acc3 + f2 * rv
+                                acc4 = acc4 + f3 * rv
+                        elif const_expr(self.fn_col_major):
                             fn_s = fn_addr + (Int64(s_id * self.hidden) + h_off) * Int64(16)
                             for u_idx, (ra, rb) in ((0, (r0a, r0b)), (1, (r1a, r1b))):
                                 f0a, f1a, f2a, f3a = _ld_global_nc_v4_f32(fn_s + Int64(u_idx * 32))
@@ -301,12 +426,29 @@ class MhcHeadKernel:
                             w30, w31, w32, w33 = _ld_global_nc_v4_f32(row0 + Int64(3) * stride_w)
                             acc4 = acc4 + (w30 * r0a + w31 * r0b + w32 * r1a + w33 * r1b)
                     else:
-                        u0 = _ld_global_u32_ordered(r_base + Int64(s_id) * h_bytes)
+                        u0 = (
+                            _ld_global_u32_ordered(r_base + Int64(s_id) * h_bytes)
+                            if const_expr(self.use_pdl)
+                            else _ld_global_u32_fast(r_base + Int64(s_id) * h_bytes)
+                        )
                         if const_expr(self.cache_r):
                             r_vecs[it, s_id, 0] = u0
                         r0a, r0b = _bf16_lo(u0), _bf16_hi(u0)
                         acc0 = acc0 + (r0a * r0a + r0b * r0b)
-                        if const_expr(self.fn_col_major):
+                        if const_expr(self.fn_col_major and self.coalesced_fn):
+                            fn_w = fn_addr + (Int64(s_id * self.hidden) + warp_h) * Int64(16)
+                            for c_blk in cutlass.range_constexpr(2):
+                                f0, f1, f2, f3 = _ld_global_nc_v4_f32(
+                                    fn_w + Int64(c_blk * 32 + lane) * Int64(16)
+                                )
+                                src_lane = Int32(c_blk * 16) + (lane >> Int32(1))
+                                u_pick = Uint32(cute.arch.shuffle_sync(u0, src_lane))
+                                rv = _prmt_bf16_pick(u_pick, prmt_sel)
+                                acc1 = acc1 + f0 * rv
+                                acc2 = acc2 + f1 * rv
+                                acc3 = acc3 + f2 * rv
+                                acc4 = acc4 + f3 * rv
+                        elif const_expr(self.fn_col_major):
                             fn_s = fn_addr + (Int64(s_id * self.hidden) + h_off) * Int64(16)
                             f0a, f1a, f2a, f3a = _ld_global_nc_v4_f32(fn_s)
                             f0b, f1b, f2b, f3b = _ld_global_nc_v4_f32(fn_s + Int64(16))
@@ -456,11 +598,6 @@ class MhcHeadKernel:
                     else:
                         st_global_u32(c_tok + h_off * Int64(2), yc_vecs[it, 0])
 
-        sq_c = _warp_sum(sq_c)
-        if lane == Int32(0):
-            norm_sums[warp] = sq_c
-        cute.arch.sync_threads()
-
         nw_vecs = cute.make_rmem_tensor(
             cute.make_layout((self.vec_iters, self.u_count), stride=(self.u_count, 1)),
             Uint32,
@@ -477,6 +614,11 @@ class MhcHeadKernel:
                     nw_vecs[it, 0], nw_vecs[it, 1] = a, b
                 else:
                     nw_vecs[it, 0] = ld_global_nc_u32(norm_addr + h_off * Int64(2))
+
+        sq_c = _warp_sum(sq_c)
+        if lane == Int32(0):
+            norm_sums[warp] = sq_c
+        cute.arch.sync_threads()
 
         w_val = Float32(0.0)
         if lane < Int32(self.warps):
@@ -507,6 +649,10 @@ class MhcHeadKernel:
                     st_global_v2_u32(y_tok + h_off * Int64(2), o_arr[0], o_arr[1])
                 else:
                     st_global_u32(y_tok + h_off * Int64(2), o_arr[0])
+
+        if const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 __all__ = ["MhcHeadKernel", "_HEAD_THREADS"]

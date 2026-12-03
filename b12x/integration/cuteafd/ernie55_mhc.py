@@ -1,9 +1,14 @@
-"""ERNIE 5.5 Flash pre and terminal mHC AOTs.
+"""ERNIE 5.5 Flash pre, fused post + pre, and terminal mHC AOTs.
 
-The checkpoint stores the F32 projection matrices as [4H, mixes]. Both
-programs read that storage directly. For pre, place the three one-element
-alphas consecutively (pre, post, res) in the weight arena. Scratch is shared
-across layer calls on a stream. Post uses compile_dsv4_mhc_post_aot(FLASH).
+The checkpoint stores the F32 projection matrices as [4H, mixes]. The
+programs read that storage directly. For pre and post_pre, place the three
+one-element alphas consecutively (pre, post, res) in the weight arena. Scratch
+is shared across layer calls on a stream. Post uses
+compile_dsv4_mhc_post_aot(FLASH).
+
+``compile_ernie55_mhc_post_pre_aot`` fuses ``mhc_post`` and ``mhc_pre`` in one
+launch pair while preserving exact FP32 FMA order and BF16 rounding boundaries,
+matching ``mhc_post`` followed by ``mhc_pre`` bit-for-bit across all row counts.
 """
 
 from __future__ import annotations
@@ -11,9 +16,10 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
 import torch
-from cutlass import Int32, Int64
+from cutlass import Int32, Int64, const_expr
 
 from b12x.norm.mhc._ernie_kernels import (
+    ErnieMhcPostPreV2PartialKernel,
     ErnieMhcPreFinalizeKernel,
     ErnieMhcPrePartialKernel,
 )
@@ -21,69 +27,242 @@ from b12x.norm.mhc._head_cute import MhcHeadKernel
 
 from ._common import Operand, Scalar, compile_program
 
+__all__ = [
+    "compile_ernie55_mhc_head_aot",
+    "compile_ernie55_mhc_post_pre_aot",
+    "compile_ernie55_mhc_pre_aot",
+]
+
 _H = 4096
 _SPLITS = 64
 _EPS = 1.0e-6
-_CHUNK_ROWS = 2752  # keeps residual + scratch within L2 across prefill widths
+_PRE_CHUNK_ROWS = 2048
+_POST_PRE_CHUNK_ROWS = 2048
+
+
+def _make_finalize(
+    *,
+    threads: int = 288,
+    overlap_sinkhorn: bool = True,
+    prefetch_nw: bool = True,
+    use_pdl: bool = True,
+) -> ErnieMhcPreFinalizeKernel:
+    return ErnieMhcPreFinalizeKernel(
+        threads=threads,
+        rms_eps=_EPS,
+        hc_eps=_EPS,
+        sinkhorn_iters=20,
+        norm_eps=_EPS,
+        eps_outside_sqrt=True,
+        use_pdl=use_pdl,
+        preload_r=False,
+        sinkhorn_at_end=True,
+        overlap_sinkhorn=overlap_sinkhorn,
+        prefetch_nw=prefetch_nw,
+    )
 
 
 class _Pre:
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        max_m_tiles: int = 11,
+        fn_stages: int = 2,
+        double_buf: bool = True,
+        finalize_threads: int = 288,
+        overlap_sinkhorn: bool = True,
+        prefetch_nw: bool = True,
+        use_pdl: bool = True,
+        chunk_rows: int = _PRE_CHUNK_ROWS,
+    ):
         self.project = ErnieMhcPrePartialKernel(
-            block_m=32, split_first=False, use_pdl=True, fn_stages=2,
+            max_m_tiles=max_m_tiles,
+            block_m=8,
+            split_first=False,
+            use_pdl=use_pdl,
+            fn_stages=fn_stages,
+            double_buf=double_buf,
         )
-        self.finish = ErnieMhcPreFinalizeKernel(
-            threads=256, rms_eps=_EPS, hc_eps=_EPS, sinkhorn_iters=20,
-            norm_eps=_EPS, eps_outside_sqrt=True, use_pdl=True,
-            preload_r=False, sinkhorn_at_end=True,
+        self.finish = _make_finalize(
+            threads=finalize_threads,
+            overlap_sinkhorn=overlap_sinkhorn,
+            prefetch_nw=prefetch_nw,
+            use_pdl=use_pdl,
         )
+        self.chunk_rows = int(chunk_rows)
 
     @cute.jit
-    def __call__(self, residual: cute.Pointer, fn: cute.Pointer, scale: cute.Pointer,
-                 base: cute.Pointer, norm: cute.Pointer, post: cute.Pointer,
-                 comb: cute.Pointer, y: cute.Pointer, scratch: cute.Pointer,
-                 rows: Int32, stream: cuda.CUstream):
-        chunk_cap = Int32(_CHUNK_ROWS)
-        offset = Int32(0)
-        while offset < rows:
-            rem = rows - offset
-            c_rows = chunk_cap if rem > chunk_cap else rem
-            off64 = Int64(offset)
-            r_ptr = residual + off64 * Int64(4 * _H)
-            p_ptr = scratch + off64 * Int64(_SPLITS * 25)
-            po_ptr = post + off64 * Int64(4)
-            co_ptr = comb + off64 * Int64(16)
-            y_ptr = y + off64 * Int64(_H)
-            self.project(r_ptr, fn, p_ptr, c_rows, stream)
-            self.finish(r_ptr, p_ptr, scale, base, norm, po_ptr, co_ptr, y_ptr, c_rows, stream)
-            offset = offset + c_rows
+    def __call__(
+        self,
+        residual: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        post: cute.Pointer,
+        comb: cute.Pointer,
+        y: cute.Pointer,
+        scratch: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        if const_expr(self.chunk_rows <= 0):
+            self.project(residual, fn, scratch, rows, stream)
+            self.finish(residual, scratch, scale, base, norm, post, comb, y, rows, stream)
+        else:
+            chunk_cap = Int32(self.chunk_rows)
+            offset = Int32(0)
+            while offset < rows:
+                rem = rows - offset
+                c_rows = chunk_cap if rem > chunk_cap else rem
+                off64 = Int64(offset)
+                r_ptr = residual + off64 * Int64(4 * _H)
+                p_ptr = scratch + off64 * Int64(_SPLITS * 25)
+                po_ptr = post + off64 * Int64(4)
+                co_ptr = comb + off64 * Int64(16)
+                y_ptr = y + off64 * Int64(_H)
+                self.project(r_ptr, fn, p_ptr, c_rows, stream)
+                self.finish(r_ptr, p_ptr, scale, base, norm, po_ptr, co_ptr, y_ptr, c_rows, stream)
+                offset = offset + c_rows
 
 
-def compile_ernie55_mhc_pre_aot():
+class _PostPre:
+    def __init__(
+        self,
+        *,
+        max_m_tiles: int = 8,
+        fn_stages: int = 2,
+        finalize_threads: int = 288,
+        overlap_sinkhorn: bool = True,
+        prefetch_nw: bool = True,
+        use_pdl: bool = True,
+        chunk_rows: int = _POST_PRE_CHUNK_ROWS,
+    ):
+        self.project = ErnieMhcPostPreV2PartialKernel(
+            max_m_tiles=max_m_tiles,
+            split_first=False,
+            use_pdl=use_pdl,
+            fn_stages=fn_stages,
+        )
+        self.finish = _make_finalize(
+            threads=finalize_threads,
+            overlap_sinkhorn=overlap_sinkhorn,
+            prefetch_nw=prefetch_nw,
+            use_pdl=use_pdl,
+        )
+        self.chunk_rows = int(chunk_rows)
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        prev_comb: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        residual_out: cute.Pointer,
+        post: cute.Pointer,
+        comb: cute.Pointer,
+        y: cute.Pointer,
+        scratch: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        if const_expr(self.chunk_rows <= 0):
+            self.project(
+                x, residual, prev_post, prev_comb, fn, scratch, residual_out, rows, stream
+            )
+            self.finish(residual_out, scratch, scale, base, norm, post, comb, y, rows, stream)
+        else:
+            chunk_cap = Int32(self.chunk_rows)
+            offset = Int32(0)
+            while offset < rows:
+                rem = rows - offset
+                c_rows = chunk_cap if rem > chunk_cap else rem
+                off64 = Int64(offset)
+                x_ptr = x + off64 * Int64(_H)
+                r_ptr = residual + off64 * Int64(4 * _H)
+                pp_ptr = prev_post + off64 * Int64(4)
+                pc_ptr = prev_comb + off64 * Int64(16)
+                ro_ptr = residual_out + off64 * Int64(4 * _H)
+                p_ptr = scratch + off64 * Int64(_SPLITS * 25)
+                po_ptr = post + off64 * Int64(4)
+                co_ptr = comb + off64 * Int64(16)
+                y_ptr = y + off64 * Int64(_H)
+                self.project(
+                    x_ptr, r_ptr, pp_ptr, pc_ptr, fn, p_ptr, ro_ptr, c_rows, stream
+                )
+                self.finish(ro_ptr, p_ptr, scale, base, norm, po_ptr, co_ptr, y_ptr, c_rows, stream)
+                offset = offset + c_rows
+
+
+_STREAM_OPERANDS = (
+    Operand("fn", torch.float32, "[16384,24]"),
+    Operand("scale", torch.float32, "[3]", align=4),
+    Operand("base", torch.float32, "[24]", align=4),
+    Operand("norm", torch.bfloat16, "[4096]"),
+)
+_RESULT_OPERANDS = (
+    Operand("post", torch.float32, "[rows,4]", "out"),
+    Operand("comb", torch.float32, "[rows,4,4]", "out"),
+    Operand("y", torch.bfloat16, "[rows,4096]", "out"),
+    Operand("scratch", torch.float32, "[rows,64,25]", "scratch"),
+)
+
+
+def compile_ernie55_mhc_pre_aot(**opts):
     """Fuse mapping, pre/post gates, Sinkhorn, contraction, and layer input RMSNorm."""
+    key_opts = tuple(sorted(opts.items()))
     return compile_program(
-        _Pre(),
+        _Pre(**opts),
         name="ernie55_mhc_pre",
         operands=(
             Operand("residual", torch.bfloat16, "[rows,4,4096]"),
-            Operand("fn", torch.float32, "[16384,24]"),
-            Operand("scale", torch.float32, "[3]", align=4),
-            Operand("base", torch.float32, "[24]", align=4),
-            Operand("norm", torch.bfloat16, "[4096]"),
-            Operand("post", torch.float32, "[rows,4]", "out"),
-            Operand("comb", torch.float32, "[rows,4,4]", "out"),
-            Operand("y", torch.bfloat16, "[rows,4096]", "out"),
-            Operand("scratch", torch.float32, "[rows,64,25]", "scratch"),
+            *_STREAM_OPERANDS,
+            *_RESULT_OPERANDS,
         ),
         scalars=(Scalar("rows"),),
-        key=(_H, _SPLITS, _EPS, 20, "ernie_v3_final", _CHUNK_ROWS),
+        key=(_H, _SPLITS, _EPS, 20, "ernie_r2_pre", _PRE_CHUNK_ROWS, key_opts),
         geometry={"hidden": _H, "eps_outside_sqrt": True, "eps": _EPS, "sinkhorn_iters": 20},
         scratch={"scratch": lambda rows: rows * _SPLITS * 25 * 4},
         doc=__doc__,
     )
 
 
-def compile_ernie55_mhc_head_aot():
+def compile_ernie55_mhc_post_pre_aot(**opts):
+    """Stream update (post * x + comb^T residual) fused with the next site's pre."""
+    key_opts = tuple(sorted(opts.items()))
+    return compile_program(
+        _PostPre(**opts),
+        name="ernie55_mhc_post_pre",
+        operands=(
+            Operand("x", torch.bfloat16, "[rows,4096]"),
+            Operand("residual", torch.bfloat16, "[rows,4,4096]"),
+            Operand("prev_post", torch.float32, "[rows,4]", align=4),
+            Operand("prev_comb", torch.float32, "[rows,4,4]", align=4),
+            *_STREAM_OPERANDS,
+            Operand("residual_out", torch.bfloat16, "[rows,4,4096]", "out"),
+            *_RESULT_OPERANDS,
+        ),
+        scalars=(Scalar("rows"),),
+        key=(_H, _SPLITS, _EPS, 20, "ernie_r2_post_pre", _POST_PRE_CHUNK_ROWS, key_opts),
+        geometry={"hidden": _H, "eps_outside_sqrt": True, "eps": _EPS, "sinkhorn_iters": 20},
+        scratch={"scratch": lambda rows: rows * _SPLITS * 25 * 4},
+        doc=__doc__,
+    )
+
+
+def compile_ernie55_mhc_head_aot(
+    *,
+    threads: int = 256,
+    vec_elems: int = 2,
+    use_pdl: bool = False,
+    cache_r: bool = True,
+    coalesced_fn: bool = True,
+):
     """Collapse with eps inside the projection RMS and apply the terminal RMSNorm."""
     kernel = MhcHeadKernel(
         hidden_size=_H,
@@ -92,13 +271,15 @@ def compile_ernie55_mhc_head_aot():
         norm_eps=_EPS,
         store_collapsed=True,
         fn_col_major=True,
-        threads=256,
-        vec_elems=2,
-        use_pdl=False,
-        cache_r=True,
+        threads=threads,
+        vec_elems=vec_elems,
+        use_pdl=use_pdl,
+        cache_r=cache_r,
+        coalesced_fn=coalesced_fn,
     )
     return compile_program(
-        kernel, name="ernie55_mhc_head",
+        kernel,
+        name="ernie55_mhc_head",
         operands=(
             Operand("residual", torch.bfloat16, "[rows,4,4096]"),
             Operand("fn", torch.float32, "[16384,4]"),
@@ -108,7 +289,8 @@ def compile_ernie55_mhc_head_aot():
             Operand("collapsed", torch.bfloat16, "[rows,4096]", "out"),
             Operand("out", torch.bfloat16, "[rows,4096]", "out"),
         ),
-        scalars=(Scalar("rows"),), key=(_H, _EPS, "ernie_head_v2"),
+        scalars=(Scalar("rows"),),
+        key=(_H, _EPS, "ernie_head_r2_v2", threads, vec_elems, use_pdl, cache_r, coalesced_fn),
         geometry={"hidden": _H, "eps_outside_sqrt": False, "eps": _EPS},
         doc=__doc__,
     )

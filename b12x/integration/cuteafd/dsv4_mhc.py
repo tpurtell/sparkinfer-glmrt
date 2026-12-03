@@ -357,7 +357,7 @@ def compile_dsv4_mhc_post_aot(geometry: DSV4Geometry = FLASH):
         name="dsv4_mhc_post",
         operands=operands,
         scalars=(Scalar("rows"),),
-        key=(h, "vec64_pdl"),
+        key=(h, "vec64_pdl_v2"),
         geometry={"hidden": h},
         doc=__doc__,
     )
@@ -380,7 +380,7 @@ def compile_dsv4_mhc_head_aot(geometry: DSV4Geometry = FLASH, *, store_collapsed
                            norm_eps=geometry.norm_eps, store_collapsed=store_collapsed)
     return compile_program(
         kernel, name="dsv4_mhc_head", operands=operands, scalars=(Scalar("rows"),),
-        key=(h, geometry.norm_eps, geometry.hc_eps, store_collapsed, "v2"),
+        key=(h, geometry.norm_eps, geometry.hc_eps, store_collapsed, "v3"),
         geometry={"hidden": h, "eps": geometry.norm_eps, "store_collapsed": store_collapsed},
         doc=__doc__,
     )

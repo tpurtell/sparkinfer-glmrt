@@ -1,4 +1,4 @@
-"""Vectorized CuTe DSL kernels for ERNIE 5.5 Flash mHC-pre (H=4096, fn=[4H, 24])."""
+"""Vectorized CuTe DSL kernels for ERNIE 5.5 Flash mHC-pre and fused post+pre (H=4096, fn=[4H, 24])."""
 
 from __future__ import annotations
 
@@ -16,9 +16,11 @@ from b12x._lib.intrinsics import (
     bfloat2_to_float2_scaled,
     ld_global_nc_f32,
     ld_global_nc_v4_u32,
+    ld_global_v2_u32,
     ld_global_v4_u32,
     pack_f32x2_to_bfloat2,
     st_global_f32,
+    st_global_v2_u32,
     st_global_v4_u32,
 )
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
@@ -32,6 +34,7 @@ from ._kernels import (
     _warp_quad_allreduce_max,
     _warp_quad_allreduce_sum,
 )
+from ._post_cute import _ld_global_f32_ordered, mix_post_pair_u32
 
 _ERNIE_HIDDEN = 4096
 _ERNIE_SPLITS = 64
@@ -62,24 +65,6 @@ def _ld_global_nc_v4_f32(base_ptr: Int64, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _ld_global_f32_ordered(base_ptr: Int64, *, loc=None, ip=None) -> Float32:
-    """Ordered coherent f32 load (never hoisted across barriers or griddepcontrol.wait)."""
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
-            "ld.global.f32 $0, [$1];",
-            "=f,l",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
 def _sqrt_rn_f32(value: Float32, *, loc=None, ip=None) -> Float32:
     """IEEE round-to-nearest-even sqrt.rn.f32."""
     return Float32(
@@ -97,8 +82,24 @@ def _sqrt_rn_f32(value: Float32, *, loc=None, ip=None) -> Float32:
     )
 
 
-@lru_cache(maxsize=4)
-def _ernie_partial_storage_cls(fn_streams: int):
+@dsl_user_op
+def _bar_sync_named(bar_id: int, num_threads: int, *, loc=None, ip=None) -> None:
+    """Synchronize an aligned subset of threads within the CTA."""
+    llvm.inline_asm(
+        None,
+        [],
+        f"bar.sync {int(bar_id)}, {int(num_threads)};",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@lru_cache(maxsize=16)
+def _ernie_partial_storage_cls(fn_streams: int, r_stages: int, include_sq: bool = False):
     fn_stride = 65  # 2*32 + 1: spreads STS banks across mix blocks
     r_u32_stride = 33
     out_stride = 29
@@ -106,24 +107,131 @@ def _ernie_partial_storage_cls(fn_streams: int):
     class ErniePrePartialStorage:
         pass
 
-    ErniePrePartialStorage.__annotations__ = {
+    ann = {
         "s_fn": cute.struct.Align[
             cute.struct.MemRange[Float32, int(fn_streams) * _MIXES * fn_stride],
             16,
         ],
         "s_r": cute.struct.Align[
-            cute.struct.MemRange[Uint32, 8 * _MHC_MULT * r_u32_stride],
+            cute.struct.MemRange[Uint32, int(r_stages) * 8 * _MHC_MULT * r_u32_stride],
             16,
         ],
         "s_out": cute.struct.Align[
-            cute.struct.MemRange[Float32, 8 * out_stride],
+            cute.struct.MemRange[Float32, int(r_stages) * 8 * out_stride],
             16,
         ],
     }
+    if include_sq:
+        ann["s_sq"] = cute.struct.Align[
+            cute.struct.MemRange[Float32, int(r_stages) * 8],
+            16,
+        ]
+    ErniePrePartialStorage.__annotations__ = ann
     return cute.struct(ErniePrePartialStorage)
 
 
-@lru_cache(maxsize=2)
+@cute.jit
+def _sq_quad_u32(u0: Uint32, u1: Uint32, u2: Uint32, u3: Uint32) -> Float32:
+    """Sum of squares of four packed BF16x2 words in fixed order."""
+    r0a, r0b = _bf16_lo(u0), _bf16_hi(u0)
+    r1a, r1b = _bf16_lo(u1), _bf16_hi(u1)
+    r2a, r2b = _bf16_lo(u2), _bf16_hi(u2)
+    r3a, r3b = _bf16_lo(u3), _bf16_hi(u3)
+    return (
+        r0a * r0a + r0b * r0b + r1a * r1a + r1b * r1b
+        + r2a * r2a + r2b * r2b + r3a * r3a + r3b * r3b
+    )
+
+
+@cute.jit
+def _load_fn_stage(
+    s_fn: cute.Tensor,
+    fn_addr: Int64,
+    h_base: Int64,
+    tidx: Int32,
+    fn_streams: cutlass.Constexpr[int],
+    stream_base: cutlass.Constexpr[int],
+) -> None:
+    vecs_per_row = _MIXES // 4  # 6
+    p_per_stage = (fn_streams * 64 * vecs_per_row) // _ERNIE_PARTIAL_THREADS
+    for p in cutlass.range_constexpr(p_per_stage):
+        vidx = tidx + Int32(p * _ERNIE_PARTIAL_THREADS)
+        k_row = vidx // Int32(vecs_per_row)
+        m_blk = vidx - k_row * Int32(vecs_per_row)
+        mix0 = m_blk * Int32(4)
+        ls_id = k_row >> Int32(6)
+        col = k_row & Int32(63)
+        fn_off = (
+            (Int64(Int32(stream_base) + ls_id) * Int64(_ERNIE_HIDDEN) + h_base + Int64(col))
+            * Int64(_MIXES)
+            + Int64(mix0)
+        ) * Int64(4)
+        f0, f1, f2, f3 = _ld_global_nc_v4_f32(fn_addr + fn_off)
+        s_fn[ls_id, mix0, col] = f0
+        s_fn[ls_id, mix0 + Int32(1), col] = f1
+        s_fn[ls_id, mix0 + Int32(2), col] = f2
+        s_fn[ls_id, mix0 + Int32(3), col] = f3
+
+
+@cute.jit
+def _copy_fn_stage_to_regs(
+    s_fn: cute.Tensor,
+    fn_reg: cute.Tensor,
+    m0: Int32,
+    m1: Int32,
+    m2: Int32,
+    c_even: Int32,
+    c_odd: Int32,
+    dst_base: cutlass.Constexpr[int],
+    count: cutlass.Constexpr[int],
+) -> None:
+    """Copy a staged SMEM ``fn`` slice into warp-private registers."""
+    for ls_id in cutlass.range_constexpr(count):
+        fn_reg[dst_base + ls_id, 0] = Float32(s_fn[ls_id, m0, c_even])
+        fn_reg[dst_base + ls_id, 1] = Float32(s_fn[ls_id, m0, c_odd])
+        fn_reg[dst_base + ls_id, 2] = Float32(s_fn[ls_id, m1, c_even])
+        fn_reg[dst_base + ls_id, 3] = Float32(s_fn[ls_id, m1, c_odd])
+        fn_reg[dst_base + ls_id, 4] = Float32(s_fn[ls_id, m2, c_even])
+        fn_reg[dst_base + ls_id, 5] = Float32(s_fn[ls_id, m2, c_odd])
+
+
+@cute.jit
+def _reduce_microbatch_partials(
+    s_r: cute.Tensor,
+    fn_reg: cute.Tensor,
+    acc: cute.Tensor,
+    s_out: cute.Tensor,
+    buf_idx: Int32,
+    live_mb: Int32,
+    warp: Int32,
+    lane: Int32,
+) -> None:
+    """Accumulate 8 tokens x 24 mixes from SMEM residuals and scatter into ``s_out``."""
+    for mi in cutlass.range_constexpr(8):
+        for j in cutlass.range_constexpr(3):
+            acc[mi, j] = Float32(0.0)
+    for s_id in cutlass.range_constexpr(_MHC_MULT):
+        f0a = fn_reg[s_id, 0]
+        f0b = fn_reg[s_id, 1]
+        f1a = fn_reg[s_id, 2]
+        f1b = fn_reg[s_id, 3]
+        f2a = fn_reg[s_id, 4]
+        f2b = fn_reg[s_id, 5]
+        for mi in cutlass.range_constexpr(8):
+            if mi < live_mb:
+                u = s_r[buf_idx, mi, s_id, lane]
+                ra, rb = _bf16_lo(u), _bf16_hi(u)
+                acc[mi, 0] = acc[mi, 0] + f0a * ra + f0b * rb
+                acc[mi, 1] = acc[mi, 1] + f1a * ra + f1b * rb
+                acc[mi, 2] = acc[mi, 2] + f2a * ra + f2b * rb
+    reduced_val = _warp_reduce_scatter_24(acc, lane)
+    j_out = lane & Int32(3)
+    mi_out = lane >> Int32(2)
+    if j_out < Int32(3) and mi_out < live_mb:
+        s_out[buf_idx, mi_out, Int32(1) + j_out * Int32(8) + warp] = reduced_val
+
+
+@lru_cache(maxsize=4)
 def _ernie_finalize_storage_cls(threads: int):
     nwarps = int(threads) // 32
 
@@ -186,36 +294,37 @@ def _warp_reduce_scatter_24(acc: cute.Tensor, lane: Int32) -> Float32:
 
 
 class ErnieMhcPrePartialKernel:
-    """Coalesced 128-bit S=64 partial projection + sum(r^2) kernel for ERNIE mHC-pre.
+    """Coalesced 128-bit persistent S=64 partial projection for standalone mHC-pre.
 
-    Each CTA owns `(m_tile, split)` covering `block_m` tokens and 64 hidden elements
-    across all 4 streams (`K_split = 256`), caching each warp's 24 `fn` weights in
-    registers once at prologue, processing 8-token micro-batches via compact runtime
-    iteration, reducing all 24 mixes in 24 SHFL.BFLY ops via reduce-scatter, and
-    coalescing all 25 partial stores through `s_out`.
-
-    Every `(token, split)` executes an identical reduction tree independent of live
-    `num_tokens`, guaranteeing exact per-row bitwise invariance across `M = 1..4096`.
+    Uses the 8-warp x 3-mix warp-scatter tree (24 ``SHFL.BFLY`` ops across 8
+    tokens) while persisting across ``grid_m = min(ceil(rows / 8), max_m_tiles)``
+    tiles to keep ``fn_reg`` resident in warp registers across prefill rows.
     """
 
     def __init__(
         self,
         *,
-        block_m: int = 32,
+        max_m_tiles: int = 11,
+        block_m: int = 8,
         split_first: bool = False,
         use_pdl: bool = True,
         fn_stages: int = 2,
+        double_buf: bool = True,
     ):
+        self.max_m_tiles = int(max_m_tiles)
+        if self.max_m_tiles < 0:
+            raise ValueError(f"max_m_tiles must be non-negative, got {self.max_m_tiles}")
         self.block_m = int(block_m)
-        if self.block_m < 8 or self.block_m % 8 != 0:
-            raise ValueError(f"block_m must be a positive multiple of 8, got {self.block_m}")
-        self.micro_batches = self.block_m // 8
+        if self.block_m != 8:
+            raise ValueError(f"block_m must be 8, got {self.block_m}")
         self.split_first = bool(split_first)
         self.use_pdl = bool(use_pdl)
         self.fn_stages = int(fn_stages)
         if self.fn_stages not in (1, 2):
             raise ValueError(f"fn_stages must be 1 or 2, got {self.fn_stages}")
         self.fn_streams = _MHC_MULT // self.fn_stages
+        self.double_buf = bool(double_buf)
+        self.r_stages = 2 if self.double_buf else 1
 
     @cute.jit
     def __call__(
@@ -227,17 +336,23 @@ class ErnieMhcPrePartialKernel:
         stream: cuda.CUstream,
     ):
         if num_tokens > Int32(0):
-            m_tiles = (num_tokens + Int32(self.block_m - 1)) // Int32(self.block_m)
+            m_tiles_total = (num_tokens + Int32(7)) // Int32(8)
+            grid_m = m_tiles_total
+            if const_expr(self.max_m_tiles > 0):
+                if grid_m > Int32(self.max_m_tiles):
+                    grid_m = Int32(self.max_m_tiles)
             grid = (
-                (Int32(_ERNIE_SPLITS), m_tiles, Int32(1))
+                (Int32(_ERNIE_SPLITS), grid_m, Int32(1))
                 if const_expr(self.split_first)
-                else (m_tiles, Int32(_ERNIE_SPLITS), Int32(1))
+                else (grid_m, Int32(_ERNIE_SPLITS), Int32(1))
             )
             self.kernel(
                 Int64(residual.toint()),
                 Int64(fn.toint()),
                 Int64(partials.toint()),
                 num_tokens,
+                m_tiles_total,
+                grid_m,
             ).launch(
                 grid=grid,
                 block=(_ERNIE_PARTIAL_THREADS, 1, 1),
@@ -252,22 +367,23 @@ class ErnieMhcPrePartialKernel:
         fn_addr: Int64,
         partials_addr: Int64,
         num_tokens: Int32,
+        m_tiles_total: Int32,
+        grid_m: Int32,
     ):
         bx, by, _ = cute.arch.block_idx()
         split = Int32(bx if const_expr(self.split_first) else by)
-        m_tile = Int32(by if const_expr(self.split_first) else bx)
+        m_tile0 = Int32(by if const_expr(self.split_first) else bx)
         tidx = Int32(cute.arch.thread_idx()[0])
         warp = tidx >> Int32(5)
         lane = tidx & Int32(31)
 
-        m_start = m_tile * Int32(self.block_m)
         h_base = Int64(split * 64)
         fn_stride = 65
         r_u32_stride = 33
         out_stride = 29
 
         smem = cutlass_utils.SmemAllocator()
-        storage = smem.allocate(_ernie_partial_storage_cls(self.fn_streams))
+        storage = smem.allocate(_ernie_partial_storage_cls(self.fn_streams, self.r_stages))
         s_fn = storage.s_fn.get_tensor(
             cute.make_layout(
                 (self.fn_streams, _MIXES, fn_stride),
@@ -276,15 +392,22 @@ class ErnieMhcPrePartialKernel:
         )
         s_r = storage.s_r.get_tensor(
             cute.make_layout(
-                (8, _MHC_MULT, r_u32_stride),
-                stride=(_MHC_MULT * r_u32_stride, r_u32_stride, 1),
+                (self.r_stages, 8, _MHC_MULT, r_u32_stride),
+                stride=(
+                    8 * _MHC_MULT * r_u32_stride,
+                    _MHC_MULT * r_u32_stride,
+                    r_u32_stride,
+                    1,
+                ),
             )
         )
         s_out = storage.s_out.get_tensor(
-            cute.make_layout((8, out_stride), stride=(out_stride, 1))
+            cute.make_layout(
+                (self.r_stages, 8, out_stride),
+                stride=(8 * out_stride, out_stride, 1),
+            )
         )
 
-        # Cache this warp's 3 mixes x 4 streams x 2 cols = 24 weights in registers.
         fn_reg = cute.make_rmem_tensor(
             cute.make_layout((_MHC_MULT, 6), stride=(6, 1)), Float32
         )
@@ -293,162 +416,421 @@ class ErnieMhcPrePartialKernel:
         m2 = warp + Int32(16)
         c_even = lane * Int32(2)
         c_odd = c_even + Int32(1)
-        vecs_per_row = _MIXES // 4  # 6
-        p_per_stage = (self.fn_streams * 64 * vecs_per_row) // _ERNIE_PARTIAL_THREADS
 
-        for p in cutlass.range_constexpr(p_per_stage):
-            vidx = tidx + Int32(p * _ERNIE_PARTIAL_THREADS)
-            k_row = vidx // Int32(vecs_per_row)
-            m_blk = vidx - k_row * Int32(vecs_per_row)
-            mix0 = m_blk * Int32(4)
-            ls_id = k_row >> Int32(6)
-            col = k_row & Int32(63)
-            fn_off = (
-                (Int64(ls_id) * Int64(_ERNIE_HIDDEN) + h_base + Int64(col)) * Int64(_MIXES)
-                + Int64(mix0)
-            ) * Int64(4)
-            f0, f1, f2, f3 = _ld_global_nc_v4_f32(fn_addr + fn_off)
-            s_fn[ls_id, mix0, col] = f0
-            s_fn[ls_id, mix0 + Int32(1), col] = f1
-            s_fn[ls_id, mix0 + Int32(2), col] = f2
-            s_fn[ls_id, mix0 + Int32(3), col] = f3
-
-        # Overlap mb=0 residual preload behind first prologue barrier.
-        q0 = tidx & Int32(7)
-        row_s0 = tidx >> Int32(3)
-        s_id0 = row_s0 & Int32(3)
-        mi0 = row_s0 >> Int32(2)
-        if m_start + mi0 < num_tokens:
-            tok0 = Int64(m_start + mi0)
-            r_off0 = (
-                tok0 * Int64(_MHC_MULT * _ERNIE_HIDDEN)
-                + Int64(s_id0) * Int64(_ERNIE_HIDDEN)
-                + h_base
-                + Int64(q0 * 8)
-            ) * Int64(2)
-            u0, u1, u2, u3 = ld_global_v4_u32(r_addr + r_off0)
-            u_base = q0 * Int32(4)
-            s_r[mi0, s_id0, u_base] = u0
-            s_r[mi0, s_id0, u_base + Int32(1)] = u1
-            s_r[mi0, s_id0, u_base + Int32(2)] = u2
-            s_r[mi0, s_id0, u_base + Int32(3)] = u3
-
-        cute.arch.sync_threads()
-
-        for ls_id in cutlass.range_constexpr(self.fn_streams):
-            fn_reg[ls_id, 0] = Float32(s_fn[ls_id, m0, c_even])
-            fn_reg[ls_id, 1] = Float32(s_fn[ls_id, m0, c_odd])
-            fn_reg[ls_id, 2] = Float32(s_fn[ls_id, m1, c_even])
-            fn_reg[ls_id, 3] = Float32(s_fn[ls_id, m1, c_odd])
-            fn_reg[ls_id, 4] = Float32(s_fn[ls_id, m2, c_even])
-            fn_reg[ls_id, 5] = Float32(s_fn[ls_id, m2, c_odd])
+        _load_fn_stage(s_fn, fn_addr, h_base, tidx, self.fn_streams, 0)
 
         if const_expr(self.fn_stages == 2):
             cute.arch.sync_threads()
-            for p in cutlass.range_constexpr(3):
-                vidx = tidx + Int32(p * _ERNIE_PARTIAL_THREADS)
-                k_row = vidx // Int32(vecs_per_row)
-                m_blk = vidx - k_row * Int32(vecs_per_row)
-                mix0 = m_blk * Int32(4)
-                ls_id = k_row >> Int32(6)
-                col = k_row & Int32(63)
-                fn_off = (
-                    (Int64(2 + ls_id) * Int64(_ERNIE_HIDDEN) + h_base + Int64(col)) * Int64(_MIXES)
-                    + Int64(mix0)
-                ) * Int64(4)
-                f0, f1, f2, f3 = _ld_global_nc_v4_f32(fn_addr + fn_off)
-                s_fn[ls_id, mix0, col] = f0
-                s_fn[ls_id, mix0 + Int32(1), col] = f1
-                s_fn[ls_id, mix0 + Int32(2), col] = f2
-                s_fn[ls_id, mix0 + Int32(3), col] = f3
+            _copy_fn_stage_to_regs(s_fn, fn_reg, m0, m1, m2, c_even, c_odd, 0, 2)
             cute.arch.sync_threads()
-            for ls_id in cutlass.range_constexpr(2):
-                fn_reg[2 + ls_id, 0] = Float32(s_fn[ls_id, m0, c_even])
-                fn_reg[2 + ls_id, 1] = Float32(s_fn[ls_id, m0, c_odd])
-                fn_reg[2 + ls_id, 2] = Float32(s_fn[ls_id, m1, c_even])
-                fn_reg[2 + ls_id, 3] = Float32(s_fn[ls_id, m1, c_odd])
-                fn_reg[2 + ls_id, 4] = Float32(s_fn[ls_id, m2, c_even])
-                fn_reg[2 + ls_id, 5] = Float32(s_fn[ls_id, m2, c_odd])
+            _load_fn_stage(s_fn, fn_addr, h_base, tidx, 2, 2)
+
+        if const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+        q0_p = tidx & Int32(7)
+        row_p = tidx >> Int32(3)
+        s_id0_p = row_p & Int32(3)
+        mi0_p = row_p >> Int32(2)
+        m_start0 = m_tile0 * Int32(8)
+        if m_start0 + mi0_p < num_tokens:
+            tok0 = Int64(m_start0 + mi0_p)
+            r_off0 = (
+                tok0 * Int64(_MHC_MULT * _ERNIE_HIDDEN)
+                + Int64(s_id0_p) * Int64(_ERNIE_HIDDEN)
+                + h_base
+                + Int64(q0_p * 8)
+            ) * Int64(2)
+            u0, u1, u2, u3 = ld_global_v4_u32(r_addr + r_off0)
+            ub0 = q0_p * Int32(4)
+            s_r[0, mi0_p, s_id0_p, ub0] = u0
+            s_r[0, mi0_p, s_id0_p, ub0 + Int32(1)] = u1
+            s_r[0, mi0_p, s_id0_p, ub0 + Int32(2)] = u2
+            s_r[0, mi0_p, s_id0_p, ub0 + Int32(3)] = u3
+
+        cute.arch.sync_threads()
+
+        fn_dst_base = 2 if self.fn_stages == 2 else 0
+        _copy_fn_stage_to_regs(
+            s_fn, fn_reg, m0, m1, m2, c_even, c_odd, fn_dst_base, self.fn_streams
+        )
 
         acc = cute.make_rmem_tensor(cute.make_layout((8, 3), stride=(3, 1)), Float32)
         split_off = Int64(split) * Int64(_PARTIALS)
 
-        mb = Int32(0)
-        while mb < Int32(self.micro_batches):
-            mb_start = m_start + mb * Int32(8)
-            if mb_start < num_tokens:
-                live_mb = num_tokens - mb_start
-                if live_mb > Int32(8):
-                    live_mb = Int32(8)
-                if mb > Int32(0):
-                    if mi0 < live_mb:
-                        tok_m = Int64(mb_start + mi0)
+        buf = Int32(0)
+        m_tile = m_tile0
+        while m_tile < m_tiles_total:
+            mb_start = m_tile * Int32(8)
+            live_mb = num_tokens - mb_start
+            if live_mb > Int32(8):
+                live_mb = Int32(8)
+
+            nu0 = Uint32(0)
+            nu1 = Uint32(0)
+            nu2 = Uint32(0)
+            nu3 = Uint32(0)
+            has_next = Int32(0)
+            if const_expr(self.double_buf):
+                next_m = m_tile + grid_m
+                next_start = next_m * Int32(8)
+                mi_n = tidx >> Int32(5)
+                if next_m < m_tiles_total and next_start + mi_n < num_tokens:
+                    has_next = Int32(1)
+                    q_n = tidx & Int32(7)
+                    s_id_n = (tidx >> Int32(3)) & Int32(3)
+                    tok_n = Int64(next_start + mi_n)
+                    r_off_n = (
+                        tok_n * Int64(_MHC_MULT * _ERNIE_HIDDEN)
+                        + Int64(s_id_n) * Int64(_ERNIE_HIDDEN)
+                        + h_base
+                        + Int64(q_n * 8)
+                    ) * Int64(2)
+                    nu0, nu1, nu2, nu3 = ld_global_v4_u32(r_addr + r_off_n)
+            else:
+                if m_tile != m_tile0:
+                    mi_c = tidx >> Int32(5)
+                    if mi_c < live_mb:
+                        q_c = tidx & Int32(7)
+                        s_id_c = (tidx >> Int32(3)) & Int32(3)
+                        tok_m = Int64(mb_start + mi_c)
                         r_off_m = (
                             tok_m * Int64(_MHC_MULT * _ERNIE_HIDDEN)
-                            + Int64(s_id0) * Int64(_ERNIE_HIDDEN)
+                            + Int64(s_id_c) * Int64(_ERNIE_HIDDEN)
                             + h_base
-                            + Int64(q0 * 8)
+                            + Int64(q_c * 8)
                         ) * Int64(2)
                         u0, u1, u2, u3 = ld_global_v4_u32(r_addr + r_off_m)
-                        u_base = q0 * Int32(4)
-                        s_r[mi0, s_id0, u_base] = u0
-                        s_r[mi0, s_id0, u_base + Int32(1)] = u1
-                        s_r[mi0, s_id0, u_base + Int32(2)] = u2
-                        s_r[mi0, s_id0, u_base + Int32(3)] = u3
+                        ub_c = q_c * Int32(4)
+                        s_r[0, mi_c, s_id_c, ub_c] = u0
+                        s_r[0, mi_c, s_id_c, ub_c + Int32(1)] = u1
+                        s_r[0, mi_c, s_id_c, ub_c + Int32(2)] = u2
+                        s_r[0, mi_c, s_id_c, ub_c + Int32(3)] = u3
                     cute.arch.sync_threads()
 
-                for mi in cutlass.range_constexpr(8):
-                    for j in cutlass.range_constexpr(3):
-                        acc[mi, j] = Float32(0.0)
+            _reduce_microbatch_partials(s_r, fn_reg, acc, s_out, buf, live_mb, warp, lane)
 
-                for s_id in cutlass.range_constexpr(_MHC_MULT):
-                    f0a = fn_reg[s_id, 0]
-                    f0b = fn_reg[s_id, 1]
-                    f1a = fn_reg[s_id, 2]
-                    f1b = fn_reg[s_id, 3]
-                    f2a = fn_reg[s_id, 4]
-                    f2b = fn_reg[s_id, 5]
-                    for mi in cutlass.range_constexpr(8):
-                        if mi < live_mb:
-                            u = s_r[mi, s_id, lane]
-                            ra, rb = _bf16_lo(u), _bf16_hi(u)
-                            acc[mi, 0] = acc[mi, 0] + f0a * ra + f0b * rb
-                            acc[mi, 1] = acc[mi, 1] + f1a * ra + f1b * rb
-                            acc[mi, 2] = acc[mi, 2] + f2a * ra + f2b * rb
+            if warp < live_mb:
+                u0 = s_r[buf, warp, 0, lane]
+                u1 = s_r[buf, warp, 1, lane]
+                u2 = s_r[buf, warp, 2, lane]
+                u3 = s_r[buf, warp, 3, lane]
+                sq_val = _warp_allreduce_sum(_sq_quad_u32(u0, u1, u2, u3))
+                if lane == Int32(0):
+                    s_out[buf, warp, Int32(0)] = sq_val
+            if const_expr(self.double_buf):
+                if has_next != Int32(0):
+                    nbuf = Int32(1) - buf
+                    mi_s = tidx >> Int32(5)
+                    s_id_s = (tidx >> Int32(3)) & Int32(3)
+                    ub_s = (tidx & Int32(7)) * Int32(4)
+                    s_r[nbuf, mi_s, s_id_s, ub_s] = nu0
+                    s_r[nbuf, mi_s, s_id_s, ub_s + Int32(1)] = nu1
+                    s_r[nbuf, mi_s, s_id_s, ub_s + Int32(2)] = nu2
+                    s_r[nbuf, mi_s, s_id_s, ub_s + Int32(3)] = nu3
 
-                reduced_val = _warp_reduce_scatter_24(acc, lane)
-                j_out = lane & Int32(3)
-                mi_out = lane >> Int32(2)
-                if j_out < Int32(3) and mi_out < live_mb:
-                    s_out[mi_out, Int32(1) + j_out * Int32(8) + warp] = reduced_val
+            cute.arch.sync_threads()
 
-                if warp < live_mb:
-                    u0 = s_r[warp, 0, lane]
-                    u1 = s_r[warp, 1, lane]
-                    u2 = s_r[warp, 2, lane]
-                    u3 = s_r[warp, 3, lane]
-                    r0a, r0b = _bf16_lo(u0), _bf16_hi(u0)
-                    r1a, r1b = _bf16_lo(u1), _bf16_hi(u1)
-                    r2a, r2b = _bf16_lo(u2), _bf16_hi(u2)
-                    r3a, r3b = _bf16_lo(u3), _bf16_hi(u3)
-                    sq_val = (
-                        r0a * r0a + r0b * r0b + r1a * r1a + r1b * r1b
-                        + r2a * r2a + r2b * r2b + r3a * r3a + r3b * r3b
+            if warp < live_mb:
+                if lane < Int32(_PARTIALS):
+                    p_tok = partials_addr + Int64(mb_start + warp) * Int64(64 * _PARTIALS * 4)
+                    st_global_f32(
+                        p_tok + (split_off + Int64(lane)) * Int64(4),
+                        s_out[buf, warp, lane],
                     )
-                    sq_val = _warp_allreduce_sum(sq_val)
-                    if lane == Int32(0):
-                        s_out[warp, Int32(0)] = sq_val
 
-                cute.arch.sync_threads()
+            m_tile = m_tile + grid_m
+            if const_expr(self.double_buf):
+                buf = Int32(1) - buf
 
-                if warp < live_mb:
-                    if lane < Int32(_PARTIALS):
+        if const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
+
+
+class ErnieMhcPostPreV2PartialKernel:
+    """64-bit vectorized persistent S=64 partial kernel for fused ERNIE mHC post+pre.
+
+    Processes 16 tokens per CTA step: Stage A uses 64-bit ``ld_global_v2_u32`` /
+    ``st_global_v2_u32`` across all 256 threads (16 tokens x 16 chunks), stores
+    ``residual_out``, populates ``s_r[2, 8, 4, 33]``, and computes ``sq_val`` in
+    registers. Stage B runs both 8-token ``_warp_reduce_scatter_24`` passes out
+    of SMEM with zero extra global reads and only 2 barriers per 16 tokens.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_m_tiles: int = 8,
+        split_first: bool = False,
+        use_pdl: bool = True,
+        fn_stages: int = 2,
+    ):
+        self.max_m_tiles = int(max_m_tiles)
+        if self.max_m_tiles < 0:
+            raise ValueError(f"max_m_tiles must be non-negative, got {self.max_m_tiles}")
+        self.split_first = bool(split_first)
+        self.use_pdl = bool(use_pdl)
+        self.fn_stages = int(fn_stages)
+        if self.fn_stages not in (1, 2):
+            raise ValueError(f"fn_stages must be 1 or 2, got {self.fn_stages}")
+        self.fn_streams = _MHC_MULT // self.fn_stages
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        prev_comb: cute.Pointer,
+        fn: cute.Pointer,
+        partials: cute.Pointer,
+        residual_out: cute.Pointer,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        if num_tokens > Int32(0):
+            m_tiles_total = (num_tokens + Int32(15)) // Int32(16)
+            grid_m = m_tiles_total
+            if const_expr(self.max_m_tiles > 0):
+                if grid_m > Int32(self.max_m_tiles):
+                    grid_m = Int32(self.max_m_tiles)
+            grid = (
+                (Int32(_ERNIE_SPLITS), grid_m, Int32(1))
+                if const_expr(self.split_first)
+                else (grid_m, Int32(_ERNIE_SPLITS), Int32(1))
+            )
+            self.kernel(
+                Int64(x.toint()),
+                Int64(residual.toint()),
+                Int64(prev_post.toint()),
+                Int64(prev_comb.toint()),
+                Int64(fn.toint()),
+                Int64(partials.toint()),
+                Int64(residual_out.toint()),
+                num_tokens,
+                m_tiles_total,
+                grid_m,
+            ).launch(
+                grid=grid,
+                block=(_ERNIE_PARTIAL_THREADS, 1, 1),
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        x_addr: Int64,
+        r_addr: Int64,
+        pp_addr: Int64,
+        pc_addr: Int64,
+        fn_addr: Int64,
+        partials_addr: Int64,
+        r_out_addr: Int64,
+        num_tokens: Int32,
+        m_tiles_total: Int32,
+        grid_m: Int32,
+    ):
+        bx, by, _ = cute.arch.block_idx()
+        split = Int32(bx if const_expr(self.split_first) else by)
+        m_tile0 = Int32(by if const_expr(self.split_first) else bx)
+        tidx = Int32(cute.arch.thread_idx()[0])
+        warp = tidx >> Int32(5)
+        lane = tidx & Int32(31)
+
+        h_base = Int64(split * 64)
+        fn_stride = 65
+        r_u32_stride = 33
+        out_stride = 29
+
+        smem = cutlass_utils.SmemAllocator()
+        storage = smem.allocate(
+            _ernie_partial_storage_cls(self.fn_streams, 2, include_sq=True)
+        )
+        s_fn = storage.s_fn.get_tensor(
+            cute.make_layout(
+                (self.fn_streams, _MIXES, fn_stride),
+                stride=(_MIXES * fn_stride, fn_stride, 1),
+            )
+        )
+        s_r = storage.s_r.get_tensor(
+            cute.make_layout(
+                (2, 8, _MHC_MULT, r_u32_stride),
+                stride=(
+                    8 * _MHC_MULT * r_u32_stride,
+                    _MHC_MULT * r_u32_stride,
+                    r_u32_stride,
+                    1,
+                ),
+            )
+        )
+        s_out = storage.s_out.get_tensor(
+            cute.make_layout(
+                (2, 8, out_stride),
+                stride=(8 * out_stride, out_stride, 1),
+            )
+        )
+        s_sq = storage.s_sq.get_tensor(
+            cute.make_layout((2, 8), stride=(8, 1))
+        )
+
+        fn_reg = cute.make_rmem_tensor(
+            cute.make_layout((_MHC_MULT, 6), stride=(6, 1)), Float32
+        )
+        m0 = warp
+        m1 = warp + Int32(8)
+        m2 = warp + Int32(16)
+        c_even = lane * Int32(2)
+        c_odd = c_even + Int32(1)
+
+        _load_fn_stage(s_fn, fn_addr, h_base, tidx, self.fn_streams, 0)
+        cute.arch.sync_threads()
+        _copy_fn_stage_to_regs(s_fn, fn_reg, m0, m1, m2, c_even, c_odd, 0, self.fn_streams)
+
+        if const_expr(self.fn_stages == 2):
+            cute.arch.sync_threads()
+            _load_fn_stage(s_fn, fn_addr, h_base, tidx, 2, 2)
+            cute.arch.sync_threads()
+            _copy_fn_stage_to_regs(s_fn, fn_reg, m0, m1, m2, c_even, c_odd, 2, 2)
+
+        if const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        acc = cute.make_rmem_tensor(cute.make_layout((8, 3), stride=(3, 1)), Float32)
+        split_off = Int64(split) * Int64(_PARTIALS)
+        h_bytes = Int64(_ERNIE_HIDDEN * 2)
+        tok_loc = tidx >> Int32(4)
+        mb_post = tok_loc >> Int32(3)
+        tok_in_mb = tok_loc & Int32(7)
+        half_warp = lane >> Int32(4)
+        q2 = lane & Int32(15)
+        u0_off = q2 * Int32(2)
+        u1_off = u0_off + Int32(1)
+        shfl_base = half_warp * Int32(16)
+
+        m_tile = m_tile0
+        while m_tile < m_tiles_total:
+            tile_start = m_tile * Int32(16)
+            live_tile = num_tokens - tile_start
+            if live_tile > Int32(16):
+                live_tile = Int32(16)
+
+            in_bounds_w = tok_loc < live_tile
+            c_pc = Float32(0.0)
+            c_pp = Float32(0.0)
+            if in_bounds_w:
+                src_tok = Int64(tile_start + tok_loc)
+                c_pc = _ld_global_f32_ordered(
+                    pc_addr + (src_tok * Int64(16) + Int64(q2)) * Int64(4)
+                )
+                if q2 < Int32(4):
+                    c_pp = _ld_global_f32_ordered(
+                        pp_addr + (src_tok * Int64(4) + Int64(q2)) * Int64(4)
+                    )
+            pp0 = Float32(cute.arch.shuffle_sync(c_pp, shfl_base))
+            pp1 = Float32(cute.arch.shuffle_sync(c_pp, shfl_base + Int32(1)))
+            pp2 = Float32(cute.arch.shuffle_sync(c_pp, shfl_base + Int32(2)))
+            pp3 = Float32(cute.arch.shuffle_sync(c_pp, shfl_base + Int32(3)))
+            pc00 = Float32(cute.arch.shuffle_sync(c_pc, shfl_base))
+            pc01 = Float32(cute.arch.shuffle_sync(c_pc, shfl_base + Int32(1)))
+            pc02 = Float32(cute.arch.shuffle_sync(c_pc, shfl_base + Int32(2)))
+            pc03 = Float32(cute.arch.shuffle_sync(c_pc, shfl_base + Int32(3)))
+            pc10 = Float32(cute.arch.shuffle_sync(c_pc, shfl_base + Int32(4)))
+            pc11 = Float32(cute.arch.shuffle_sync(c_pc, shfl_base + Int32(5)))
+            pc12 = Float32(cute.arch.shuffle_sync(c_pc, shfl_base + Int32(6)))
+            pc13 = Float32(cute.arch.shuffle_sync(c_pc, shfl_base + Int32(7)))
+            pc20 = Float32(cute.arch.shuffle_sync(c_pc, shfl_base + Int32(8)))
+            pc21 = Float32(cute.arch.shuffle_sync(c_pc, shfl_base + Int32(9)))
+            pc22 = Float32(cute.arch.shuffle_sync(c_pc, shfl_base + Int32(10)))
+            pc23 = Float32(cute.arch.shuffle_sync(c_pc, shfl_base + Int32(11)))
+            pc30 = Float32(cute.arch.shuffle_sync(c_pc, shfl_base + Int32(12)))
+            pc31 = Float32(cute.arch.shuffle_sync(c_pc, shfl_base + Int32(13)))
+            pc32 = Float32(cute.arch.shuffle_sync(c_pc, shfl_base + Int32(14)))
+            pc33 = Float32(cute.arch.shuffle_sync(c_pc, shfl_base + Int32(15)))
+
+            sq_val = Float32(0.0)
+            if in_bounds_w:
+                tok = Int64(tile_start + tok_loc)
+                x_off = (tok * Int64(_ERNIE_HIDDEN) + h_base + Int64(q2 * 4)) * Int64(2)
+                r_base = r_addr + (tok * Int64(_MHC_MULT * _ERNIE_HIDDEN) + h_base + Int64(q2 * 4)) * Int64(2)
+                ro_base = r_out_addr + (tok * Int64(_MHC_MULT * _ERNIE_HIDDEN) + h_base + Int64(q2 * 4)) * Int64(2)
+                xu0, xu1 = ld_global_v2_u32(x_addr + x_off)
+                r0u0, r0u1 = ld_global_v2_u32(r_base)
+                r1u0, r1u1 = ld_global_v2_u32(r_base + h_bytes)
+                r2u0, r2u1 = ld_global_v2_u32(r_base + Int64(2) * h_bytes)
+                r3u0, r3u1 = ld_global_v2_u32(r_base + Int64(3) * h_bytes)
+
+                o0a, o1a, o2a, o3a = mix_post_pair_u32(
+                    xu0, r0u0, r1u0, r2u0, r3u0,
+                    pp0, pp1, pp2, pp3,
+                    pc00, pc01, pc02, pc03,
+                    pc10, pc11, pc12, pc13,
+                    pc20, pc21, pc22, pc23,
+                    pc30, pc31, pc32, pc33,
+                )
+                o0b, o1b, o2b, o3b = mix_post_pair_u32(
+                    xu1, r0u1, r1u1, r2u1, r3u1,
+                    pp0, pp1, pp2, pp3,
+                    pc00, pc01, pc02, pc03,
+                    pc10, pc11, pc12, pc13,
+                    pc20, pc21, pc22, pc23,
+                    pc30, pc31, pc32, pc33,
+                )
+                st_global_v2_u32(ro_base, o0a, o0b)
+                st_global_v2_u32(ro_base + h_bytes, o1a, o1b)
+                st_global_v2_u32(ro_base + Int64(2) * h_bytes, o2a, o2b)
+                st_global_v2_u32(ro_base + Int64(3) * h_bytes, o3a, o3b)
+
+                s_r[mb_post, tok_in_mb, 0, u0_off] = o0a
+                s_r[mb_post, tok_in_mb, 0, u1_off] = o0b
+                s_r[mb_post, tok_in_mb, 1, u0_off] = o1a
+                s_r[mb_post, tok_in_mb, 1, u1_off] = o1b
+                s_r[mb_post, tok_in_mb, 2, u0_off] = o2a
+                s_r[mb_post, tok_in_mb, 2, u1_off] = o2b
+                s_r[mb_post, tok_in_mb, 3, u0_off] = o3a
+                s_r[mb_post, tok_in_mb, 3, u1_off] = o3b
+
+                sq_val = _sq_quad_u32(o0a, o1a, o2a, o3a) + _sq_quad_u32(o0b, o1b, o2b, o3b)
+
+            for shift in cutlass.range_constexpr(4):
+                sq_val = sq_val + Float32(cute.arch.shuffle_sync_bfly(sq_val, offset=1 << shift))
+            if in_bounds_w and q2 == Int32(0):
+                s_sq[mb_post, tok_in_mb] = sq_val
+
+            cute.arch.sync_threads()
+
+            mb_i = Int32(0)
+            while mb_i < Int32(2):
+                mb_start = tile_start + mb_i * Int32(8)
+                if mb_start < num_tokens:
+                    live_mb = num_tokens - mb_start
+                    if live_mb > Int32(8):
+                        live_mb = Int32(8)
+                    _reduce_microbatch_partials(
+                        s_r, fn_reg, acc, s_out, mb_i, live_mb, warp, lane
+                    )
+                    if warp < live_mb and lane == Int32(0):
+                        s_out[mb_i, warp, Int32(0)] = s_sq[mb_i, warp]
+                mb_i = mb_i + Int32(1)
+
+            cute.arch.sync_threads()
+
+            mb_w = Int32(0)
+            while mb_w < Int32(2):
+                mb_start = tile_start + mb_w * Int32(8)
+                if mb_start < num_tokens:
+                    live_mb = num_tokens - mb_start
+                    if live_mb > Int32(8):
+                        live_mb = Int32(8)
+                    if warp < live_mb and lane < Int32(_PARTIALS):
                         p_tok = partials_addr + Int64(mb_start + warp) * Int64(64 * _PARTIALS * 4)
                         st_global_f32(
                             p_tok + (split_off + Int64(lane)) * Int64(4),
-                            s_out[warp, lane],
+                            s_out[mb_w, warp, lane],
                         )
-            mb = mb + Int32(1)
+                mb_w = mb_w + Int32(1)
+
+            m_tile = m_tile + grid_m
 
         if const_expr(self.use_pdl):
             cute.arch.sync_threads()
@@ -456,17 +838,17 @@ class ErnieMhcPrePartialKernel:
 
 
 class ErnieMhcPreFinalizeKernel:
-    """Two-barrier vectorized finalize for S=64 ERNIE mHC-pre.
+    """Two-barrier vectorized finalize for S=64 ERNIE mHC-pre and post+pre.
 
-    Every warp computes `pre[0..3]` locally, collapses `residual`, computes
-    exact-BF16-boundary RMSNorm, and stores `y` via 128-bit `v4.u32` before Warp 0
-    runs the 20-iter Sinkhorn `comb` and `post` writes (zero barrier wait behind Sinkhorn).
+    Supports ``overlap_sinkhorn=True`` (``threads=288`` or ``544``: ``y_warps`` reduce ``y``
+    across named barrier ``bar.sync 1, y_threads`` while the extra warp runs the 20-step
+    Sinkhorn loop in parallel) as well as ``threads=256/512`` legacy modes.
     """
 
     def __init__(
         self,
         *,
-        threads: int = _ERNIE_FINALIZE_THREADS,
+        threads: int = 288,
         rms_eps: float = 1.0e-6,
         hc_eps: float = 1.0e-6,
         sinkhorn_iters: int = 20,
@@ -475,12 +857,22 @@ class ErnieMhcPreFinalizeKernel:
         use_pdl: bool = True,
         preload_r: bool = False,
         sinkhorn_at_end: bool = True,
+        overlap_sinkhorn: bool = True,
+        prefetch_nw: bool = True,
     ):
         self.threads = int(threads)
-        if self.threads not in (256, 512):
-            raise ValueError(f"threads must be 256 or 512, got {self.threads}")
+        self.overlap_sinkhorn = bool(overlap_sinkhorn)
+        if self.overlap_sinkhorn:
+            if self.threads not in (288, 544):
+                raise ValueError(f"overlap_sinkhorn requires threads=288 or 544, got {self.threads}")
+            self.y_warps = (self.threads // 32) - 1
+        else:
+            if self.threads not in (256, 512):
+                raise ValueError(f"threads must be 256 or 512, got {self.threads}")
+            self.y_warps = self.threads // 32
+        self.y_threads = self.y_warps * 32
         self.nwarps = self.threads // 32
-        self.v4_iters = (_ERNIE_HIDDEN // 8) // self.threads
+        self.v4_iters = (_ERNIE_HIDDEN // 8) // self.y_threads
         self.rms_eps = float(rms_eps)
         self.hc_eps = float(hc_eps)
         self.sinkhorn_iters = int(sinkhorn_iters)
@@ -489,6 +881,7 @@ class ErnieMhcPreFinalizeKernel:
         self.use_pdl = bool(use_pdl)
         self.preload_r = bool(preload_r)
         self.sinkhorn_at_end = bool(sinkhorn_at_end)
+        self.prefetch_nw = bool(prefetch_nw)
 
     @cute.jit
     def __call__(
@@ -543,34 +936,12 @@ class ErnieMhcPreFinalizeKernel:
         s_part = storage.partials.get_tensor(cute.make_layout((_PARTIALS,), stride=(1,)))
         s_norm = storage.norm_sums.get_tensor(cute.make_layout((self.nwarps,), stride=(1,)))
 
-        nw0 = cute.make_rmem_tensor(cute.make_layout((self.v4_iters, 4), stride=(4, 1)), Uint32)
-        for it in cutlass.range_constexpr(self.v4_iters):
-            h_off = Int64(it * self.threads + tidx) * Int64(8)
-            a, b, c, d = ld_global_nc_v4_u32(norm_addr + h_off * Int64(2))
-            nw0[it, 0], nw0[it, 1], nw0[it, 2], nw0[it, 3] = a, b, c, d
-
         sc0 = ld_global_nc_f32(scale_addr)
         sc1 = ld_global_nc_f32(scale_addr + Int64(4))
         sc2 = ld_global_nc_f32(scale_addr + Int64(8))
         b_lane = Float32(0.0)
         if lane < Int32(_MIXES):
             b_lane = ld_global_nc_f32(base_addr + Int64(lane) * Int64(4))
-
-        r_vecs = cute.make_rmem_tensor(
-            cute.make_layout((self.v4_iters, _MHC_MULT, 4), stride=(_MHC_MULT * 4, 4, 1)),
-            Uint32,
-        )
-        str_b = Int64(_ERNIE_HIDDEN * 2)
-        if const_expr(self.preload_r):
-            for it in cutlass.range_constexpr(self.v4_iters):
-                h_off = Int64(it * self.threads + tidx) * Int64(8)
-                r_base = r_addr + (tok * Int64(4 * _ERNIE_HIDDEN) + h_off) * Int64(2)
-                for s_id in cutlass.range_constexpr(_MHC_MULT):
-                    a, b, c, d = ld_global_v4_u32(r_base + Int64(s_id) * str_b)
-                    r_vecs[it, s_id, 0] = a
-                    r_vecs[it, s_id, 1] = b
-                    r_vecs[it, s_id, 2] = c
-                    r_vecs[it, s_id, 3] = d
 
         if const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
@@ -590,16 +961,22 @@ class ErnieMhcPreFinalizeKernel:
                 if lane == Int32(0):
                     s_part[col] = v
 
-        if const_expr(not self.preload_r):
+        r_vecs = cute.make_rmem_tensor(
+            cute.make_layout((self.v4_iters, _MHC_MULT, 4), stride=(_MHC_MULT * 4, 4, 1)),
+            Uint32,
+        )
+        str_b = Int64(_ERNIE_HIDDEN * 2)
+        load_r = (warp < Int32(self.y_warps)) if const_expr(self.overlap_sinkhorn) else True
+        if load_r:
             for it in cutlass.range_constexpr(self.v4_iters):
-                h_off = Int64(it * self.threads + tidx) * Int64(8)
-                r_base = r_addr + (tok * Int64(4 * _ERNIE_HIDDEN) + h_off) * Int64(2)
+                h_r = Int64(it * self.y_threads + tidx) * Int64(8)
+                r_b = r_addr + (tok * Int64(4 * _ERNIE_HIDDEN) + h_r) * Int64(2)
                 for s_id in cutlass.range_constexpr(_MHC_MULT):
-                    a, b, c, d = ld_global_v4_u32(r_base + Int64(s_id) * str_b)
-                    r_vecs[it, s_id, 0] = a
-                    r_vecs[it, s_id, 1] = b
-                    r_vecs[it, s_id, 2] = c
-                    r_vecs[it, s_id, 3] = d
+                    ra, rb, rc, rd = ld_global_v4_u32(r_b + Int64(s_id) * str_b)
+                    r_vecs[it, s_id, 0] = ra
+                    r_vecs[it, s_id, 1] = rb
+                    r_vecs[it, s_id, 2] = rc
+                    r_vecs[it, s_id, 3] = rd
 
         cute.arch.sync_threads()
 
@@ -610,6 +987,49 @@ class ErnieMhcPreFinalizeKernel:
         else:
             inv_rms = cute.math.rsqrt(mean_sq + Float32(self.rms_eps), fastmath=True)
 
+        if const_expr(self.overlap_sinkhorn):
+            if warp == Int32(self.y_warps):
+                self._run_post_sinkhorn(
+                    tok, lane, inv_rms, sc1, sc2, b_lane, s_part, post_addr, comb_addr
+                )
+            else:
+                self._run_y_norm(
+                    tok, tidx, warp, lane, inv_rms, sc0, b_lane,
+                    s_part, s_norm, r_vecs, norm_addr, y_addr, True,
+                )
+        else:
+            if const_expr(not self.sinkhorn_at_end):
+                if warp == Int32(0):
+                    self._run_post_sinkhorn(
+                        tok, lane, inv_rms, sc1, sc2, b_lane, s_part, post_addr, comb_addr
+                    )
+            self._run_y_norm(
+                tok, tidx, warp, lane, inv_rms, sc0, b_lane,
+                s_part, s_norm, r_vecs, norm_addr, y_addr, False,
+            )
+            if const_expr(self.sinkhorn_at_end):
+                if warp == Int32(0):
+                    self._run_post_sinkhorn(
+                        tok, lane, inv_rms, sc1, sc2, b_lane, s_part, post_addr, comb_addr
+                    )
+
+    @cute.jit
+    def _run_y_norm(
+        self,
+        tok: Int64,
+        tidx: Int32,
+        warp: Int32,
+        lane: Int32,
+        inv_rms: Float32,
+        sc0: Float32,
+        b_lane: Float32,
+        s_part: cute.Tensor,
+        s_norm: cute.Tensor,
+        r_vecs: cute.Tensor,
+        norm_addr: Int64,
+        y_addr: Int64,
+        named_bar: cutlass.Constexpr[bool],
+    ):
         my_pre = Float32(0.0)
         if lane < Int32(4):
             mx = Float32(s_part[Int32(1) + lane]) * inv_rms
@@ -622,12 +1042,6 @@ class ErnieMhcPreFinalizeKernel:
         p1 = Float32(cute.arch.shuffle_sync(my_pre, Int32(1)))
         p2 = Float32(cute.arch.shuffle_sync(my_pre, Int32(2)))
         p3 = Float32(cute.arch.shuffle_sync(my_pre, Int32(3)))
-
-        if const_expr(not self.sinkhorn_at_end):
-            if warp == Int32(0):
-                self._run_post_sinkhorn(
-                    tok, lane, inv_rms, sc1, sc2, b_lane, s_part, post_addr, comb_addr
-                )
 
         y_pre_u32 = cute.make_rmem_tensor(
             cute.make_layout((self.v4_iters, 4), stride=(4, 1)), Uint32
@@ -647,13 +1061,29 @@ class ErnieMhcPreFinalizeKernel:
                 ya, yb = _bf16_lo(yp), _bf16_hi(yp)
                 sq_y = sq_y + ya * ya + yb * yb
 
+        nw0 = cute.make_rmem_tensor(cute.make_layout((self.v4_iters, 4), stride=(4, 1)), Uint32)
+        if const_expr(self.prefetch_nw):
+            for it in cutlass.range_constexpr(self.v4_iters):
+                h_off = Int64(it * self.y_threads + tidx) * Int64(8)
+                a, b, c, d = ld_global_nc_v4_u32(norm_addr + h_off * Int64(2))
+                nw0[it, 0], nw0[it, 1], nw0[it, 2], nw0[it, 3] = a, b, c, d
+
         sq_y = _warp_allreduce_sum(sq_y)
         if lane == Int32(0):
             s_norm[warp] = sq_y
-        cute.arch.sync_threads()
+        if const_expr(named_bar):
+            _bar_sync_named(1, self.y_threads)
+        else:
+            cute.arch.sync_threads()
+
+        if const_expr(not self.prefetch_nw):
+            for it in cutlass.range_constexpr(self.v4_iters):
+                h_off = Int64(it * self.y_threads + tidx) * Int64(8)
+                a, b, c, d = ld_global_nc_v4_u32(norm_addr + h_off * Int64(2))
+                nw0[it, 0], nw0[it, 1], nw0[it, 2], nw0[it, 3] = a, b, c, d
 
         w_val = Float32(0.0)
-        if lane < Int32(self.nwarps):
+        if lane < Int32(self.y_warps):
             w_val = Float32(s_norm[lane])
         total_sq = _warp_allreduce_sum(w_val)
         y_rms = cute.math.rsqrt(
@@ -663,7 +1093,7 @@ class ErnieMhcPreFinalizeKernel:
 
         y_tok = y_addr + tok * Int64(_ERNIE_HIDDEN * 2)
         for it in cutlass.range_constexpr(self.v4_iters):
-            h_off = Int64(it * self.threads + tidx) * Int64(8)
+            h_off = Int64(it * self.y_threads + tidx) * Int64(8)
             o_arr = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), Uint32)
             for u_idx in cutlass.range_constexpr(4):
                 ya, yb = bfloat2_to_float2_scaled(y_pre_u32[it, u_idx], y_rms)
@@ -672,12 +1102,6 @@ class ErnieMhcPreFinalizeKernel:
             st_global_v4_u32(
                 y_tok + h_off * Int64(2), o_arr[0], o_arr[1], o_arr[2], o_arr[3]
             )
-
-        if const_expr(self.sinkhorn_at_end):
-            if warp == Int32(0):
-                self._run_post_sinkhorn(
-                    tok, lane, inv_rms, sc1, sc2, b_lane, s_part, post_addr, comb_addr
-                )
 
     @cute.jit
     def _run_post_sinkhorn(
@@ -726,5 +1150,6 @@ class ErnieMhcPreFinalizeKernel:
 
 __all__ = [
     "ErnieMhcPrePartialKernel",
+    "ErnieMhcPostPreV2PartialKernel",
     "ErnieMhcPreFinalizeKernel",
 ]

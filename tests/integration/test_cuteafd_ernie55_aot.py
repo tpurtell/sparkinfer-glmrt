@@ -35,10 +35,11 @@ from b12x.integration.cuteafd.ernie55_compressor import (
     compile_ernie55_swa_write_aot,
 )
 from b12x.integration.cuteafd.ernie55_hca import compile_ernie55_hca_aot
-from b12x.integration.cuteafd._common import FLASH
-from b12x.integration.cuteafd.dsv4_mhc import compile_dsv4_mhc_post_aot
+from b12x.integration.cuteafd._common import FLASH, PRO, exportable_compilation, validate_exported_header
+from b12x.integration.cuteafd.dsv4_mhc import compile_dsv4_mhc_post_aot, compile_dsv4_mhc_pre_aot
 from b12x.integration.cuteafd.ernie55_mhc import (
     compile_ernie55_mhc_head_aot,
+    compile_ernie55_mhc_post_pre_aot,
     compile_ernie55_mhc_pre_aot,
 )
 from b12x.integration.cuteafd.ernie55_mla_dsa import (
@@ -1907,7 +1908,7 @@ def test_ernie55_mhc_pre_post_head_oracle_bitwise_invariance_and_graph_replay() 
         ref_carry1 = carry_out[:1].clone()
         ref_coll1, ref_hd1 = coll_out[:1].clone(), hd_out[:1].clone()
 
-        for r in (2, 16, 64, 80, 128, 1024, 2752, 4096):
+        for r in (2, 16, 64, 80, 128, 1024, 2047, 2048, 2049, 2752, 4096):
             post_out.fill_(float("nan"))
             comb_out.fill_(float("nan"))
             y_out.fill_(float("nan"))
@@ -2008,3 +2009,251 @@ def test_ernie55_mhc_pre_post_head_oracle_bitwise_invariance_and_graph_replay() 
         assert torch.equal(y_out[:r], y_e[:r]) and torch.equal(carry_out[:r], carry_e[:r])
         assert torch.equal(coll_out[:r], coll_e[:r]) and torch.equal(hd_out[:r], hd_e[:r])
         g.reset()
+
+
+@torch.inference_mode()
+def test_ernie55_mhc_post_pre_bitwise_oracle_invariance_and_pdl_no_sync(tmp_path: Path) -> None:
+    """Verify ernie55_mhc_post_pre bitwise parity, FP64 oracle, M=1 invariance, C ABI export, and zero-sync PDL race freedom."""
+    dev = torch.device("cuda")
+    torch.manual_seed(20261204)
+    h = 4096
+    max_rows = 4096
+    eps = 1.0e-6
+
+    with exportable_compilation():
+        p_post = compile_dsv4_mhc_post_aot(FLASH)
+        p_pre = compile_ernie55_mhc_pre_aot()
+        p_post_pre = compile_ernie55_mhc_post_pre_aot()
+        p_post_pre.export_to_c(str(tmp_path), "ernie55f_mhc_post_pre", "cuteafd_ernie55f_mhc_post_pre")
+        header = tmp_path / "ernie55f_mhc_post_pre.h"
+        assert header.is_file() and (tmp_path / "ernie55f_mhc_post_pre.o").is_file()
+        info = validate_exported_header(p_post_pre, header, "cuteafd_ernie55f_mhc_post_pre")
+        assert info["argument_count"] == len(p_post_pre.operands) + 2
+
+    # 1. Bitwise identity vs (mhc_post; sync; mhc_pre) across M=1..4096, odd/chunk tails, and input scales
+    fn_pre = torch.randn((4 * h, 24), dtype=torch.float32, device=dev) * 0.03
+    sc_pre = torch.tensor([0.08, 0.05, 0.3], dtype=torch.float32, device=dev)
+    bs_pre = torch.randn((24,), dtype=torch.float32, device=dev) * 0.3
+    norm_w = torch.randn((h,), dtype=torch.bfloat16, device=dev) * 0.1 + 1.0
+
+    scratch = torch.full((p_post_pre.scratch_bytes(max_rows)["scratch"] // 4,), float("nan"), dtype=torch.float32, device=dev)
+    r_upd = torch.full((max_rows, 4, h), float("nan"), dtype=torch.bfloat16, device=dev)
+    post_u = torch.full((max_rows, 4), float("nan"), dtype=torch.float32, device=dev)
+    comb_u = torch.full((max_rows, 4, 4), float("nan"), dtype=torch.float32, device=dev)
+    y_u = torch.full((max_rows, h), float("nan"), dtype=torch.bfloat16, device=dev)
+
+    r_f = torch.full((max_rows, 4, h), float("nan"), dtype=torch.bfloat16, device=dev)
+    post_f = torch.full((max_rows, 4), float("nan"), dtype=torch.float32, device=dev)
+    comb_f = torch.full((max_rows, 4, 4), float("nan"), dtype=torch.float32, device=dev)
+    y_f = torch.full((max_rows, h), float("nan"), dtype=torch.bfloat16, device=dev)
+
+    for scale in (1.0e-3, 0.35, 40.0):
+        resid = torch.randn((max_rows, 4, h), dtype=torch.bfloat16, device=dev) * scale
+        x_in = torch.randn((max_rows, h), dtype=torch.bfloat16, device=dev) * scale
+        prev_post = torch.rand((max_rows, 4), dtype=torch.float32, device=dev) * 2.0
+        prev_comb = torch.softmax(torch.randn((max_rows, 4, 4), dtype=torch.float32, device=dev), dim=-1)
+        if scale == 0.35:
+            # Zero, negative zero, and exact cancellation rows
+            resid[0].zero_()
+            x_in[0].zero_()
+            resid[1].fill_(-0.0)
+            x_in[1].fill_(-0.0)
+            resid[2, 1].copy_(-resid[2, 0])
+            resid[2, 3].copy_(-resid[2, 2])
+            prev_comb[2].fill_(1.0)
+            prev_post[2].zero_()
+
+        check_rows = (
+            (1, 2, 15, 16, 17, 64, 80, 128, 1024, 1535, 1536, 1537, 1792, 1793, 2047, 2048, 2049, 2751, 2752, 4095, 4096)
+            if scale == 0.35
+            else (1, 17, 2049, 4096)
+        )
+        with _frozen(f"ernie55 post_pre scale={scale}"):
+            if scale == 0.35:
+                p_post_pre.launch(
+                    x_in[:1], resid[:1], prev_post[:1], prev_comb[:1],
+                    fn_pre, sc_pre, bs_pre, norm_w,
+                    r_f, post_f, comb_f, y_f, scratch, scalars=(1,),
+                )
+                torch.cuda.synchronize(dev)
+                ref1_r, ref1_p, ref1_c, ref1_y = r_f[:1].clone(), post_f[:1].clone(), comb_f[:1].clone(), y_f[:1].clone()
+
+            for r in check_rows:
+                for buf in (r_upd, post_u, comb_u, y_upd := y_u, r_f, post_f, comb_f, y_f, scratch):
+                    buf.fill_(float("nan"))
+                p_post.launch(x_in[:r], resid[:r], prev_post[:r], prev_comb[:r], r_upd, scalars=(r,))
+                torch.cuda.synchronize(dev)
+                p_pre.launch(r_upd[:r], fn_pre, sc_pre, bs_pre, norm_w, post_u, comb_u, y_upd, scratch, scalars=(r,))
+                torch.cuda.synchronize(dev)
+
+                scratch.fill_(float("nan"))
+                p_post_pre.launch(
+                    x_in[:r], resid[:r], prev_post[:r], prev_comb[:r],
+                    fn_pre, sc_pre, bs_pre, norm_w,
+                    r_f, post_f, comb_f, y_f, scratch, scalars=(r,),
+                )
+                torch.cuda.synchronize(dev)
+
+                if r < max_rows:
+                    assert torch.isnan(r_f[r:]).all()
+                    assert torch.isnan(post_f[r:]).all()
+                    assert torch.isnan(comb_f[r:]).all()
+                    assert torch.isnan(y_f[r:]).all()
+
+                assert torch.equal(r_f[:r].view(torch.uint16), r_upd[:r].view(torch.uint16)), f"r_out mismatch scale={scale} M={r}"
+                assert torch.equal(post_f[:r], post_u[:r]), f"post mismatch scale={scale} M={r}"
+                assert torch.equal(comb_f[:r], comb_u[:r]), f"comb mismatch scale={scale} M={r}"
+                assert torch.equal(y_f[:r].view(torch.uint16), y_upd[:r].view(torch.uint16)), f"y mismatch scale={scale} M={r}"
+                if scale == 0.35:
+                    assert torch.equal(r_f[:1].view(torch.uint16), ref1_r.view(torch.uint16)), f"post_pre r M=1 != M={r}[0]"
+                    assert torch.equal(post_f[:1], ref1_p), f"post_pre post M=1 != M={r}[0]"
+                    assert torch.equal(comb_f[:1], ref1_c), f"post_pre comb M=1 != M={r}[0]"
+                    assert torch.equal(y_f[:1].view(torch.uint16), ref1_y.view(torch.uint16)), f"post_pre y M=1 != M={r}[0]"
+
+        # FP64 oracle check at M=4096 for scale=0.35
+        if scale == 0.35:
+            r_ref64 = (
+                prev_post.double().unsqueeze(-1) * x_in.double().unsqueeze(1)
+                + (prev_comb.double().unsqueeze(-1) * resid.double().unsqueeze(2)).sum(dim=1)
+            ).bfloat16()
+            flat = r_ref64.flatten(1).double()
+            inv_rms = 1.0 / (torch.sqrt(flat.square().mean(dim=-1, keepdim=True)) + eps)
+            mixes = (flat @ fn_pre.double()) * inv_rms
+            pre_ref = torch.sigmoid(mixes[:, :4] * sc_pre.double()[0] + bs_pre.double()[:4]) + eps
+            post_ref = 2.0 * torch.sigmoid(mixes[:, 4:8] * sc_pre.double()[1] + bs_pre.double()[4:8])
+            comb_ref = torch.softmax(mixes[:, 8:].view(-1, 4, 4) * sc_pre.double()[2] + bs_pre.double()[8:].view(4, 4), dim=-1) + eps
+            comb_ref = comb_ref / (comb_ref.sum(dim=-2, keepdim=True) + eps)
+            for _ in range(19):
+                comb_ref = comb_ref / (comb_ref.sum(dim=-1, keepdim=True) + eps)
+                comb_ref = comb_ref / (comb_ref.sum(dim=-2, keepdim=True) + eps)
+            y_pre_ref = (pre_ref.unsqueeze(-1) * r_ref64.double()).sum(dim=1).bfloat16().double()
+            y_ref = (y_pre_ref * torch.rsqrt(y_pre_ref.square().mean(dim=-1, keepdim=True) + eps) * norm_w.double()).bfloat16()
+            torch.testing.assert_close(r_f, r_ref64, rtol=2.0**-6, atol=1.6e-2)
+            torch.testing.assert_close(post_f, post_ref.float(), rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(comb_f, comb_ref.float(), rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(y_f, y_ref, rtol=2.0**-6, atol=1.6e-2)
+            assert _cosine(y_f, y_ref) > 0.99999
+
+    # 2. CUDA graph capture + in-place mutation replay on post_pre
+    for r in (16, 1537, 4096):
+        g = torch.cuda.CUDAGraph()
+        s = torch.cuda.Stream()
+        torch.cuda.synchronize(dev)
+        with _frozen(f"ernie55 post_pre graph r={r}"), torch.cuda.stream(s):
+            with torch.cuda.graph(g, stream=s):
+                p_post_pre.launch(
+                    x_in[:r], resid[:r], prev_post[:r], prev_comb[:r],
+                    fn_pre, sc_pre, bs_pre, norm_w,
+                    r_f, post_f, comb_f, y_f, scratch, scalars=(r,),
+                )
+            resid[:r].mul_(0.8).add_(0.03)
+            r_f.fill_(float("nan"))
+            post_f.fill_(float("nan"))
+            comb_f.fill_(float("nan"))
+            y_f.fill_(float("nan"))
+            scratch.fill_(float("nan"))
+            g.replay()
+        s.synchronize()
+        re, pe, ce, ye = torch.empty_like(r_f), torch.empty_like(post_f), torch.empty_like(comb_f), torch.empty_like(y_f)
+        p_post_pre.launch(
+            x_in[:r], resid[:r], prev_post[:r], prev_comb[:r],
+            fn_pre, sc_pre, bs_pre, norm_w,
+            re, pe, ce, ye, scratch, scalars=(r,),
+        )
+        torch.cuda.synchronize(dev)
+        assert torch.equal(r_f[:r].view(torch.uint16), re[:r].view(torch.uint16))
+        assert torch.equal(post_f[:r], pe[:r]) and torch.equal(comb_f[:r], ce[:r])
+        assert torch.equal(y_f[:r].view(torch.uint16), ye[:r].view(torch.uint16))
+        g.reset()
+
+    # 3. Mandatory PDL race gate: back-to-back mhc_post -> mhc_pre on ONE stream with NO host sync
+    stream = torch.cuda.Stream()
+    for r in (1, 8, 32, 64, 128, 512, 1024, 2752, 4096):
+        # Host-synchronized reference
+        r_ref_out = torch.empty((r, 4, h), dtype=torch.bfloat16, device=dev)
+        p_ref_out = torch.empty((r, 4), dtype=torch.float32, device=dev)
+        c_ref_out = torch.empty((r, 4, 4), dtype=torch.float32, device=dev)
+        y_ref_out = torch.empty((r, h), dtype=torch.bfloat16, device=dev)
+        p_post.launch(x_in[:r], resid[:r], prev_post[:r], prev_comb[:r], r_ref_out, scalars=(r,))
+        torch.cuda.synchronize(dev)
+        p_pre.launch(r_ref_out, fn_pre, sc_pre, bs_pre, norm_w, p_ref_out, c_ref_out, y_ref_out, scratch, scalars=(r,))
+        torch.cuda.synchronize(dev)
+
+        # Fused post_pre must match synchronized post->pre bit-for-bit
+        p_post_pre.launch(
+            x_in[:r], resid[:r], prev_post[:r], prev_comb[:r],
+            fn_pre, sc_pre, bs_pre, norm_w,
+            r_f, post_f, comb_f, y_f, scratch, scalars=(r,),
+        )
+        torch.cuda.synchronize(dev)
+        assert torch.equal(r_f[:r].view(torch.uint16), r_ref_out.view(torch.uint16))
+        assert torch.equal(post_f[:r], p_ref_out) and torch.equal(comb_f[:r], c_ref_out)
+        assert torch.equal(y_f[:r].view(torch.uint16), y_ref_out.view(torch.uint16))
+
+        # 10 direct same-stream launches with NO host sync between post and pre
+        with torch.cuda.stream(stream):
+            for t in range(10):
+                r_upd[:r].fill_(float("nan"))
+                post_u[:r].fill_(float("nan"))
+                comb_u[:r].fill_(float("nan"))
+                y_u[:r].fill_(float("nan"))
+                p_post.launch(x_in[:r], resid[:r], prev_post[:r], prev_comb[:r], r_upd, scalars=(r,))
+                p_pre.launch(r_upd[:r], fn_pre, sc_pre, bs_pre, norm_w, post_u, comb_u, y_u, scratch, scalars=(r,))
+                stream.synchronize()
+                assert torch.equal(r_upd[:r].view(torch.uint16), r_ref_out.view(torch.uint16)), f"no-sync direct r mismatch M={r} trial={t}"
+                assert torch.equal(post_u[:r], p_ref_out), f"no-sync direct post mismatch M={r} trial={t}"
+                assert torch.equal(comb_u[:r], c_ref_out), f"no-sync direct comb mismatch M={r} trial={t}"
+                assert torch.equal(y_u[:r].view(torch.uint16), y_ref_out.view(torch.uint16)), f"no-sync direct y mismatch M={r} trial={t}"
+
+            # 10 CUDA graph replays with post -> pre back-to-back in one graph
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=stream):
+                p_post.launch(x_in[:r], resid[:r], prev_post[:r], prev_comb[:r], r_upd, scalars=(r,))
+                p_pre.launch(r_upd[:r], fn_pre, sc_pre, bs_pre, norm_w, post_u, comb_u, y_u, scratch, scalars=(r,))
+            for t in range(10):
+                r_upd[:r].fill_(float("nan"))
+                post_u[:r].fill_(float("nan"))
+                comb_u[:r].fill_(float("nan"))
+                y_u[:r].fill_(float("nan"))
+                g.replay()
+                stream.synchronize()
+                assert torch.equal(r_upd[:r].view(torch.uint16), r_ref_out.view(torch.uint16)), f"no-sync graph r mismatch M={r} trial={t}"
+                assert torch.equal(post_u[:r], p_ref_out), f"no-sync graph post mismatch M={r} trial={t}"
+                assert torch.equal(comb_u[:r], c_ref_out), f"no-sync graph comb mismatch M={r} trial={t}"
+                assert torch.equal(y_u[:r].view(torch.uint16), y_ref_out.view(torch.uint16)), f"no-sync graph y mismatch M={r} trial={t}"
+            g.reset()
+
+    # 4. Shared DSV4 (FLASH H=4096 & PRO H=7168) dsv4_mhc_post -> dsv4_mhc_pre zero-sync verification
+    for geom in (FLASH, PRO):
+        hg = geom.hidden
+        p_dpost = compile_dsv4_mhc_post_aot(geom)
+        p_dpre = compile_dsv4_mhc_pre_aot(geom)
+        rg = torch.randn((64, 4, hg), dtype=torch.bfloat16, device=dev) * 0.3
+        xg = torch.randn((64, hg), dtype=torch.bfloat16, device=dev) * 0.3
+        ppg = torch.rand((64, 4), dtype=torch.float32, device=dev)
+        pcg = torch.softmax(torch.randn((64, 4, 4), dtype=torch.float32, device=dev), dim=-1)
+        fng = torch.randn((24, 4 * hg), dtype=torch.float32, device=dev) * 0.02
+        scg = torch.tensor([0.08, 0.05, 0.3], dtype=torch.float32, device=dev)
+        bsg = torch.randn((24,), dtype=torch.float32, device=dev) * 0.3
+        nwg = torch.ones((hg,), dtype=torch.bfloat16, device=dev)
+        scrg = torch.empty((p_dpre.scratch_bytes(64)["scratch"] // 4,), dtype=torch.float32, device=dev)
+        r_ref_d = torch.empty_like(rg)
+        p_ref_d = torch.empty((64, 4), dtype=torch.float32, device=dev)
+        c_ref_d = torch.empty((64, 4, 4), dtype=torch.float32, device=dev)
+        y_ref_d = torch.empty_like(xg)
+        p_dpost.launch(xg, rg, ppg, pcg, r_ref_d, scalars=(64,))
+        torch.cuda.synchronize(dev)
+        p_dpre.launch(r_ref_d, fng, scg, bsg, nwg, p_ref_d, c_ref_d, y_ref_d, scrg, scalars=(64,))
+        torch.cuda.synchronize(dev)
+        r_got_d = torch.empty_like(rg)
+        p_got_d = torch.empty_like(p_ref_d)
+        c_got_d = torch.empty_like(c_ref_d)
+        y_got_d = torch.empty_like(y_ref_d)
+        with torch.cuda.stream(stream):
+            for _ in range(5):
+                r_got_d.fill_(float("nan"))
+                y_got_d.fill_(float("nan"))
+                p_dpost.launch(xg, rg, ppg, pcg, r_got_d, scalars=(64,))
+                p_dpre.launch(r_got_d, fng, scg, bsg, nwg, p_got_d, c_got_d, y_got_d, scrg, scalars=(64,))
+                stream.synchronize()
+                assert torch.equal(y_got_d.view(torch.uint16), y_ref_d.view(torch.uint16))

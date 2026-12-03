@@ -1796,7 +1796,7 @@ def compile_hy4_hc_head_aot(g: Hy4IhcGeometry = HY4_FLASH_IHC, *, store_collapse
         name="hy4_hc_head",
         operands=operands,
         scalars=(Scalar("rows"),),
-        key=(h, g.rms_eps, g.hc_eps, store_collapsed),
+        key=(h, g.rms_eps, g.hc_eps, store_collapsed, "v2"),
         geometry={"hidden": h, "rms_eps": g.rms_eps, "hc_eps": g.hc_eps, "store_collapsed": store_collapsed},
         doc=__doc__,
     )
