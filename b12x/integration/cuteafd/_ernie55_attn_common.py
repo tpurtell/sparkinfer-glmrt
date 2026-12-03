@@ -12,6 +12,9 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import (
+    bfloat2_habs2,
+    bfloat2_hmax2,
+    bfloat2_hmax_to_f32,
     div_full_f32,
     fmax_f32,
     half2_to_float2_scaled,
@@ -226,6 +229,28 @@ def qk_mask_and_local_softmax_1row(
 
 
 @cute.jit
+def _emit_16x512_u16_body(
+    smem_base: Int32,
+    dst_head0_ptr: Int64,
+    dst_head_stride: Int64,
+    w_in_wg: Int32,
+    lane: Int32,
+    *,
+    heads_per_warp: cutlass.Constexpr,
+):
+    h_idx0 = w_in_wg * Int32(heads_per_warp)
+    for h_delta in cutlass.range_constexpr(heads_per_warp):
+        h_loc = h_idx0 + Int32(h_delta)
+        h_xor = h_loc & Int32(7)
+        sm_h = smem_base + h_loc * Int32(1024)
+        dst_h = dst_head0_ptr + Int64(h_loc) * dst_head_stride
+        for half_i in cutlass.range_constexpr(2):
+            swiz_c = (Int32(half_i * 32) + lane) ^ h_xor
+            v0, v1, v2, v3 = ld_shared_v4_u32(sm_h + swiz_c * Int32(16))
+            st_global_v4_u32(dst_h + Int64(half_i * 512 + lane * 16), v0, v1, v2, v3)
+
+
+@cute.jit
 def coalesced_emit_16x512_u16_from_smem(
     kv_base_addr: Int32,
     dst_head0_ptr: Int64,
@@ -235,16 +260,48 @@ def coalesced_emit_16x512_u16_from_smem(
 ):
     """Barrier on staged 16x512 XOR-swizzled u16 SMEM and emit coalesced 128-bit stores."""
     cute.arch.barrier(barrier_id=3, number_of_threads=256)
-    h_idx0 = w_in_wg * Int32(2)
-    for h_delta in cutlass.range_constexpr(2):
-        h_loc = h_idx0 + Int32(h_delta)
-        h_xor = h_loc & Int32(7)
-        sm_h = kv_base_addr + h_loc * Int32(1024)
-        dst_h = dst_head0_ptr + Int64(h_loc) * dst_head_stride
-        for half_i in cutlass.range_constexpr(2):
-            swiz_c = (Int32(half_i * 32) + lane) ^ h_xor
-            v0, v1, v2, v3 = ld_shared_v4_u32(sm_h + swiz_c * Int32(16))
-            st_global_v4_u32(dst_h + Int64(half_i * 512 + lane * 16), v0, v1, v2, v3)
+    _emit_16x512_u16_body(kv_base_addr, dst_head0_ptr, dst_head_stride, w_in_wg, lane, heads_per_warp=2)
+
+
+@cute.jit
+def wg_barrier_128(wg: Int32):
+    """Warpgroup-local 128-thread barrier (`barrier_id=3..6` for up to 4 warpgroups)."""
+    if wg == Int32(0):
+        cute.arch.barrier(barrier_id=3, number_of_threads=128)
+    elif wg == Int32(1):
+        cute.arch.barrier(barrier_id=4, number_of_threads=128)
+    elif wg == Int32(2):
+        cute.arch.barrier(barrier_id=5, number_of_threads=128)
+    else:
+        cute.arch.barrier(barrier_id=6, number_of_threads=128)
+
+
+@cute.jit
+def coalesced_emit_16x512_u16_from_smem_4warp(
+    smem_base: Int32,
+    dst_head0_ptr: Int64,
+    dst_head_stride: Int64,
+    wg: Int32,
+    w_in_wg: Int32,
+    lane: Int32,
+):
+    """Warpgroup-barrier on staged 16x512 XOR-swizzled u16 SMEM and emit 128-bit stores (4 warps)."""
+    wg_barrier_128(wg)
+    _emit_16x512_u16_body(smem_base, dst_head0_ptr, dst_head_stride, w_in_wg, lane, heads_per_warp=4)
+
+
+@cute.jit
+def coalesced_emit_8x512_u16_from_smem_4warp(
+    smem_base: Int32,
+    dst_head0_ptr: Int64,
+    dst_head_stride: Int64,
+    wg: Int32,
+    w_in_wg: Int32,
+    lane: Int32,
+):
+    """Warpgroup-barrier on staged 8x512 XOR-swizzled u16 SMEM and emit 128-bit stores (4 warps)."""
+    wg_barrier_128(wg)
+    _emit_16x512_u16_body(smem_base, dst_head0_ptr, dst_head_stride, w_in_wg, lane, heads_per_warp=2)
 
 
 @cute.jit
@@ -444,6 +501,46 @@ def pack_two_f16_scaled_to_half2(
 
 
 @dsl_user_op
+def u8x4_to_half2x2_fast(
+    word: Uint32,
+    neg01: Uint32,
+    neg23: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32]:
+    """4-op exact ``(u8 - zp)`` to ``half2x2`` for normal-scale keys (``neg = 0xE400 | zp``)."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Uint32(neg01).ir_value(loc=loc, ip=ip),
+            Uint32(neg23).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 c, h01, h23;
+            mov.b32 c, 0x00006400;
+            prmt.b32 h01, $2, c, 0x5150;
+            prmt.b32 h23, $2, c, 0x5352;
+            add.f16x2 $0, h01, $3;
+            add.f16x2 $1, h23, $4;
+        }
+        """,
+        "=&r,=r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def u8_zp_word_to_neg_half2(
     zp_word: Uint32,
     grp_idx: cutlass.Constexpr,
@@ -497,7 +594,7 @@ def u8_zps_to_neg_half2x2(
             prmt.b32 $1, p23, m, 0x5150;
         }
         """,
-        "=r,=r,r,r,r,r",
+        "=&r,=r,r,r,r,r",
         has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -519,7 +616,12 @@ def u8x4_to_half2x2(
     loc=None,
     ip=None,
 ) -> tuple[Uint32, Uint32]:
-    """4-op exact integer ``u8 - zp`` to ``half2x2`` via ``0x6400 + u8`` + ``add.f16x2``."""
+    """Exact ``(u8 - zp) * B_scale`` to ``half2x2`` using per-key exponent embedded in ``neg01/neg23``.
+
+    Normal keys carry ``neg = 0xE400 | zp`` (``B_scale = 1``); tiny-scale keys carry
+    ``neg = 0xAC00 | zp`` (``B_scale = 2^-14``). Clearing bit 15 and the low byte of ``neg``
+    yields the matching positive bias (``0x6400`` or ``0x2C00``) with zero extra arguments.
+    """
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32()]),
         [
@@ -530,14 +632,16 @@ def u8x4_to_half2x2(
         """
         {
             .reg .b32 m, h01, h23;
-            mov.b32 m, 0x00000064;
+            mov.b32 m, 0x7F007F00;
             prmt.b32 h01, $2, m, 0x4140;
             prmt.b32 h23, $2, m, 0x4342;
+            lop3.b32 h01, h01, $3, m, 0xF8;
+            lop3.b32 h23, h23, $4, m, 0xF8;
             add.f16x2 $0, h01, $3;
             add.f16x2 $1, h23, $4;
         }
         """,
-        "=r,=r,r,r,r",
+        "=&r,=r,r,r,r",
         has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -548,6 +652,265 @@ def u8x4_to_half2x2(
         Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
         Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
     )
+
+
+@dsl_user_op
+def prescale_f16_pair_and_neg(
+    sc_h2: Uint32,
+    neg_h2: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32]:
+    """Branchless ``2^14 / 2^-14`` split-exponent balance for small FP16 KV scales (``0 < s < 1.0``)."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(sc_h2).ir_value(loc=loc, ip=ip),
+            Uint32(neg_h2).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 slo, shi, mlo, mhi, mul_h2, nlo, nhi, nsub;
+            .reg .pred plo, phi;
+            and.b32 slo, $2, 0xFFFF;
+            shr.b32 shi, $2, 16;
+            sub.u32 slo, slo, 1;
+            sub.u32 shi, shi, 1;
+            setp.lt.u32 plo, slo, 0x3BFF;
+            setp.lt.u32 phi, shi, 0x3BFF;
+            selp.b32 mlo, 0x7400, 0x3C00, plo;
+            selp.b32 mhi, 0x74000000, 0x3C000000, phi;
+            or.b32 mul_h2, mlo, mhi;
+            selp.b32 nlo, 0x3800, 0, plo;
+            selp.b32 nhi, 0x38000000, 0, phi;
+            or.b32 nsub, nlo, nhi;
+            mul.rn.f16x2 $0, $2, mul_h2;
+            sub.u32 $1, $3, nsub;
+        }
+        """,
+        "=&r,=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@cute.jit
+def bf16x16_reduce_amax(
+    u0: Uint32,
+    u1: Uint32,
+    u2: Uint32,
+    u3: Uint32,
+    u4: Uint32,
+    u5: Uint32,
+    u6: Uint32,
+    u7: Uint32,
+    *,
+    width: cutlass.Constexpr = 16,
+) -> Float32:
+    """Tree-reduce absolute maximum of 8 packed ``bf16x2`` registers across ``width`` lanes."""
+    m0 = bfloat2_hmax2(bfloat2_habs2(u0), bfloat2_habs2(u1))
+    m1 = bfloat2_hmax2(bfloat2_habs2(u2), bfloat2_habs2(u3))
+    m2 = bfloat2_hmax2(bfloat2_habs2(u4), bfloat2_habs2(u5))
+    m3 = bfloat2_hmax2(bfloat2_habs2(u6), bfloat2_habs2(u7))
+    m_pair = bfloat2_hmax2(bfloat2_hmax2(m0, m1), bfloat2_hmax2(m2, m3))
+    if cutlass.const_expr(width >= 32):
+        m_pair = bfloat2_hmax2(m_pair, Uint32(cute.arch.shuffle_sync_bfly(m_pair, offset=16)))
+    if cutlass.const_expr(width >= 16):
+        m_pair = bfloat2_hmax2(m_pair, Uint32(cute.arch.shuffle_sync_bfly(m_pair, offset=8)))
+    for off in cutlass.range_constexpr(3):
+        m_pair = bfloat2_hmax2(m_pair, Uint32(cute.arch.shuffle_sync_bfly(m_pair, offset=(1 << off))))
+    return bfloat2_hmax_to_f32(m_pair)
+
+
+@dsl_user_op
+def u8x4_zps_word_to_neg_half2x2(
+    zps: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32]:
+    """Unpack 4 ``u8`` zero points in ``zps`` into two ``half2(-(1024 + zp))`` bias words."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(zps).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b32 m;
+            mov.b32 m, 0x0000E400;
+            prmt.b32 $0, $2, m, 0x5150;
+            prmt.b32 $1, $2, m, 0x5352;
+        }
+        """,
+        "=&r,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def u4x8_sub_zp128_to_bf16x2x4(
+    word: Uint32,
+    zp128: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Eight packed ``u4`` codes to four exact ``bf16x2(code - zp)`` words via ``zp128 = bf16x2(128 + zp)``."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Uint32(word).ir_value(loc=loc, ip=ip), Uint32(zp128).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b32 xlo, xhi, t01, t23, m, p0, p1, p2, p3;
+            and.b32 xlo, $4, 0x0F0F0F0F;
+            shr.b32 xhi, $4, 4;
+            and.b32 xhi, xhi, 0x0F0F0F0F;
+            prmt.b32 t01, xlo, xhi, 0x5140;
+            prmt.b32 t23, xlo, xhi, 0x7362;
+            mov.b32 m, 0x43434343;
+            prmt.b32 p0, t01, m, 0x4140;
+            prmt.b32 p1, t01, m, 0x4342;
+            prmt.b32 p2, t23, m, 0x4140;
+            prmt.b32 p3, t23, m, 0x4342;
+            sub.rn.bf16x2 $0, p0, $5;
+            sub.rn.bf16x2 $1, p1, $5;
+            sub.rn.bf16x2 $2, p2, $5;
+            sub.rn.bf16x2 $3, p3, $5;
+        }
+        """,
+        "=&r,=&r,=&r,=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def bf16x2_split_f16_scales(sc: Uint32, *, loc=None, ip=None) -> tuple[Uint32, Uint32]:
+    """Split packed FP16 scale pair into exact ``(bf16x2(s), bf16x2(s - bf16(s)))``."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(sc).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b16 b0, b1;
+            .reg .f16 h0, h1;
+            .reg .b32 t, r0, r1;
+            .reg .f32 s0, s1, f0, f1;
+            cvt.u16.u32 b0, $2;
+            shr.b32 t, $2, 16;
+            cvt.u16.u32 b1, t;
+            mov.b16 h0, b0;
+            mov.b16 h1, b1;
+            cvt.f32.f16 s0, h0;
+            cvt.f32.f16 s1, h1;
+            cvt.rn.bf16x2.f32 $0, s1, s0;
+            shl.b32 r0, $0, 16;
+            and.b32 r1, $0, 0xFFFF0000;
+            mov.b32 f0, r0;
+            mov.b32 f1, r1;
+            sub.f32 s0, s0, f0;
+            sub.f32 s1, s1, f1;
+            cvt.rn.bf16x2.f32 $1, s1, s0;
+        }
+        """,
+        "=&r,=&r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+def _u4x4_cand_to_bf16x2x2_impl(word, zb01, zb89, sh01, sh89, sl01, sl89, *, hi_nibble, loc, ip):
+    shift = "shr.b32 sh, $2, 1;" if hi_nibble else "shl.b32 sh, $2, 3;"
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(v).ir_value(loc=loc, ip=ip) for v in (word, zb01, zb89, sh01, sh89, sl01, sl89)],
+        f"""
+        {{
+            .reg .b32 sh, m, d0, d1, t0, t1;
+            {shift}
+            lop3.b32 sh, sh, 0x78787878, 0x80808080, 0xEA;
+            mov.b32 m, 0x00000041;
+            prmt.b32 d0, sh, m, 0x4140;
+            prmt.b32 d1, sh, m, 0x4342;
+            add.rn.bf16x2 d0, d0, $3;
+            add.rn.bf16x2 d1, d1, $4;
+            mul.rn.bf16x2 t0, d0, $7;
+            mul.rn.bf16x2 t1, d1, $8;
+            fma.rn.bf16x2 $0, d0, $5, t0;
+            fma.rn.bf16x2 $1, d1, $6, t1;
+        }}
+        """,
+        "=&r,=r,r,r,r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def u4x4_cand_lo_to_bf16x2x2(
+    word: Uint32,
+    zb01: Uint32,
+    zb89: Uint32,
+    sh01: Uint32,
+    sh89: Uint32,
+    sl01: Uint32,
+    sl89: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32]:
+    """Low nibbles of four candidate bytes to packed ``bf16x2((code - zp_i) * s_i)``."""
+    return _u4x4_cand_to_bf16x2x2_impl(word, zb01, zb89, sh01, sh89, sl01, sl89, hi_nibble=False, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def u4x4_cand_hi_to_bf16x2x2(
+    word: Uint32,
+    zb01: Uint32,
+    zb89: Uint32,
+    sh01: Uint32,
+    sh89: Uint32,
+    sl01: Uint32,
+    sl89: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32]:
+    """High nibbles of four candidate bytes to packed ``bf16x2((code - zp_i) * s_i)``."""
+    return _u4x4_cand_to_bf16x2x2_impl(word, zb01, zb89, sh01, sh89, sl01, sl89, hi_nibble=True, loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -866,7 +1229,7 @@ def _reduce_head_splits(
 class Ernie55SplitMerge:
     """Zero-SMEM, barrier-free warp-per-head split-K partial merge for ERNIE 5.5 Flash.
 
-    Independent warps per CTA merge `heads_per_cta` heads (`grid=(heads // hpc, rows, 1)`),
+    Independent warps per CTA merge `heads_per_cta` heads (`grid=(rows, heads // hpc, 1)`),
     reading split weights directly via warp shuffles and issuing 128-bit coalesced
     partial loads and BF16 output stores. Single-split rows (`row_splits <= 1`)
     return immediately without reading scratch or rewriting outputs.
@@ -917,7 +1280,7 @@ class Ernie55SplitMerge:
         stream: cuda.CUstream,
     ):
         self.kernel(acc_part, lse_part, meta_len_or_pos, sink, out, lse, device_sm_count).launch(
-            grid=(self.heads // self.heads_per_cta, rows, 1),
+            grid=(rows, self.heads // self.heads_per_cta, 1),
             block=(self.heads_per_cta * 32, 1, 1),
             stream=stream,
         )
@@ -936,8 +1299,8 @@ class Ernie55SplitMerge:
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
         warp_id = tid >> Int32(5)
-        head = Int32(cute.arch.block_idx()[0]) * Int32(self.heads_per_cta) + warp_id
-        row = Int32(cute.arch.block_idx()[1])
+        row = Int32(cute.arch.block_idx()[0])
+        head = Int32(cute.arch.block_idx()[1]) * Int32(self.heads_per_cta) + warp_id
         row64 = Int64(row)
 
         eff_keys = Int32(0)
