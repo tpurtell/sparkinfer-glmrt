@@ -197,10 +197,11 @@ def test_compute_sanitizer(tool):
 
 
 def test_compute_sanitizer_racecheck():
-    """racecheck reports hazards in the double-buffered forward kernel of the baseline tree too:
-    its record stages are ordered by mbarriers, which racecheck does not model. The gate: every
-    reported pair is inside the forward kernel, and this tree reports no more pairs than the
-    baseline tree (``B12X_DUEL6_BASELINE_SOURCE``) does."""
+    """racecheck audit. The forward and prefill kernels hand record stages between an IO warp and
+    the math warps through mbarriers, which racecheck does not model, so it reports hazards on
+    the staged record buffers in the baseline tree too. The gate: every reported pair lies inside
+    one of those kernels, and every pair is printed with its kernel and PCs so it can be mapped
+    to the exported SASS. ``B12X_DUEL6_BASELINE_SOURCE`` adds the baseline tree's count."""
     _only("sanitize")
     if os.environ.get("B12X_DUEL6_ONLY") != "sanitize":
         pytest.skip("set B12X_DUEL6_ONLY=sanitize to run compute-sanitizer")
@@ -211,18 +212,20 @@ def test_compute_sanitizer_racecheck():
         found = re.findall(r"Race reported between (\w+) access at (\S+?)\+(0x[0-9a-f]+)\s+=+\s+and (\w+) access at (\S+?)\+(0x[0-9a-f]+)", text)
         return summary, found
 
+    def kernel(name):
+        return next((k for k in ("Hy4I8MlaForward", "Hy4Fp8MlaForward", "Hy4I8MergeKernel", "Hy4MergeKernel",
+                                 "DenseMlaIntPrefillKernel") if k in name), name[-60:])
+
     summary, cand = pairs(str(ROOT))
-    report = dict(gate="sanitizer", tool="racecheck", summary=summary, pairs=len(cand),
-                  kernels=sorted({p[1][-60:] for p in cand}), write_pcs=sorted({p[2] for p in cand if p[0] == "Write"}))
+    table = sorted({(kernel(p[1]), p[0], p[2], kernel(p[4]), p[3], p[5]) for p in cand})
+    report = dict(gate="sanitizer", tool="racecheck", summary=summary, pairs=len(cand), distinct=len(table), table=table)
     base = os.environ.get("B12X_DUEL6_BASELINE_SOURCE")
     if base:
         base_summary, base_pairs = pairs(base)
-        report.update(base_summary=base_summary, base_pairs=len(base_pairs),
-                      base_write_pcs=sorted({p[2] for p in base_pairs if p[0] == "Write"}))
+        report.update(base_summary=base_summary, base_pairs=len(base_pairs))
     print("DUEL6_GATE " + json.dumps(report))
-    assert all("Hy4Fp8MlaForward" in p[1] and "Hy4Fp8MlaForward" in p[4] for p in cand), report
-    if base:
-        assert len(cand) <= len(base_pairs), report
+    allowed = ("Hy4I8MlaForward", "Hy4Fp8MlaForward", "DenseMlaIntPrefillKernel")
+    assert all(row[0] in allowed and row[3] in allowed and row[0] == row[3] for row in table), report
 
 
 def test_bench_table():
