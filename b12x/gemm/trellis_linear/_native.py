@@ -1031,6 +1031,18 @@ class NativeTrellisLinear:
                                      (6912, 3072, 2), (16384, 3072, 1), (13824, 3072, 1),
                                      # Hy4 wide attention & dense FFN (TP2)
                                      (6144, 8192, 1), (6144, 9216, 1), (9216, 6144, 2),
+                                     # ERNIE 5.5 Flash attention, latent, shared and dense FFN (TP1/TP2)
+                                     (4096, 1024, 1), (4096, 512, 1), (4096, 640, 1),
+                                     (1024, 32768, 1), (4096, 2048, 1), (2048, 4096, 1),
+                                     (1024, 4096, 2), (4096, 14336, 1), (14336, 4096, 1),
+                                     (4096, 7168, 1), (7168, 4096, 2),
+                                     # GLM Flash / GLM 5.3 / Kimi / Muse projections measured with the
+                                     # one-wave and last-wave dispatch below
+                                     (4096, 1536, 1), (6144, 2048, 1), (6144, 6144, 1),
+                                     (6144, 7168, 2), (7168, 3072, 1), (3072, 7168, 2),
+                                     (3584, 7168, 1), (7168, 1536, 1), (7168, 640, 1),
+                                     (1536, 9216, 1), (8192, 512, 1), (4096, 8192, 2),
+                                     (2048, 8192, 2),
                                  })
         self.ws_b_stage_bytes = 4096 if self.e4m3 else 8192
         self.ws_stage_bytes = _WS_A_STAGE_BYTES + self.ws_b_stage_bytes
@@ -1170,6 +1182,7 @@ class NativeTrellisLinear:
                         base_waves = (total_128 + sms - Int32(1)) // sms
                         fow = (full_tiles + sms - Int32(1)) // sms
                         need_64 = rem_full * Int32(2) + tail_64
+                        need_q = rem_full * Int32(4) + tail_64
                         max_groups = m_main * Int32(g_per_row)
                         need_groups = (rem_full + Int32(2)) // Int32(3)
                         t128_96 = full_tiles - need_groups * Int32(3)
@@ -1179,7 +1192,19 @@ class NativeTrellisLinear:
                         part_96_groups = need_groups - full_96_rows * Int32(g_per_row)
                         m_split = m_main - Int32(1) - full_96_rows
                         cut_row_tiles = m_split * Int32(n128) + Int32(n128) - part_96_groups * Int32(3)
-                        if (rem_full > Int32(0) or has_tail > Int32(0)) and need_64 <= sms and (has_tail > Int32(0) or rows == Int32(self.max_rows)):
+                        # A problem that fits one wave of 128x64 tiles runs as exactly that. Otherwise
+                        # full waves run 128x128 tiles and the last partial wave runs as the smallest
+                        # pieces that still fit one CTA per SM: 64x64, then 128x64, then 128x96.
+                        # 64x64 pieces never cover a whole problem (one wave of 128x64 tiles does):
+                        # they stream each payload unit four times and lose when it is not cached.
+                        # The arithmetic of a row never depends on the piece that computes it.
+                        wave_64 = m_tiles * Int32(n64)
+                        if wave_64 <= sms:
+                            self.multiply_prefill(inputs, payload, scales, output, rows, rotation_id).launch(
+                                grid=(wave_64, 1, 1),
+                                block=(_PREFILL_CONSUMER_THREADS + _PREFILL_PRODUCER_THREADS, 1, 1),
+                                min_blocks_per_mp=1, stream=stream)
+                        elif (rem_full > Int32(0) or has_tail > Int32(0)) and need_q <= sms:
                             if prefix_128 > Int32(0):
                                 self.multiply_prefill_128_prefix(
                                     inputs, payload, scales, output, rows, rotation_id,
@@ -1188,22 +1213,29 @@ class NativeTrellisLinear:
                                     grid=(sms, 1, 1),
                                     block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
                                     min_blocks_per_mp=1, stream=stream)
-                            if rem_full == Int32(0) and has_tail > Int32(0):
-                                self.multiply_prefill_x64(
+                            self.multiply_prefill_x64(
+                                inputs, payload, scales, output, rows, rotation_id,
+                                prefix_128, rem_full, m_main, True,
+                            ).launch(
+                                grid=(need_q, 1, 1),
+                                block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
+                                min_blocks_per_mp=1, stream=stream)
+                        elif rem_full > Int32(0) and need_64 <= sms:
+                            if prefix_128 > Int32(0):
+                                self.multiply_prefill_128_prefix(
                                     inputs, payload, scales, output, rows, rotation_id,
-                                    prefix_128, Int32(0), m_main, True,
+                                    prefix_128, prefix_128, Int32(0),
                                 ).launch(
-                                    grid=(tail_64, 1, 1),
+                                    grid=(sms, 1, 1),
                                     block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
                                     min_blocks_per_mp=1, stream=stream)
-                            else:
-                                self.multiply_prefill_x64(
-                                    inputs, payload, scales, output, rows, rotation_id,
-                                    prefix_128, rem_full, m_main, False,
-                                ).launch(
-                                    grid=(need_64, 1, 1),
-                                    block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
-                                    min_blocks_per_mp=1, stream=stream)
+                            self.multiply_prefill_x64(
+                                inputs, payload, scales, output, rows, rotation_id,
+                                prefix_128, rem_full, m_main, False,
+                            ).launch(
+                                grid=(need_64, 1, 1),
+                                block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
+                                min_blocks_per_mp=1, stream=stream)
                         elif (rem_full > Int32(0) or has_tail > Int32(0)) and need_groups <= max_groups and need_96 <= sms and t128_96 <= prefix_128:
                             if t128_96 > Int32(0):
                                 self.multiply_prefill_128_prefix(
@@ -4756,14 +4788,19 @@ class NativeTrellisLinear:
             _fence_mbar_init()
         cute.arch.sync_threads()
         n128 = Int32(self.n // 128)
-        rem_64 = rem_full * Int32(2)
+        # Pieces of the remaining full 128x128 tiles come first (two 128x64 halves, or four
+        # 64x64 quarters when half_m), then the short tail's 64-wide pieces.
+        rem_64 = rem_full * Int32(4 if half_m else 2)
         m0 = m_main * Int32(128)
         nb64 = k - rem_64
-        if cutlass.const_expr(not half_m):
-            if k < rem_64:
+        if k < rem_64:
+            if cutlass.const_expr(half_m):
+                orig_task = prefix_128 + (k >> Int32(2))
+                m0 = (orig_task // n128) * Int32(128) + ((k >> Int32(1)) & Int32(1)) * Int32(64)
+            else:
                 orig_task = prefix_128 + (k >> Int32(1))
                 m0 = (orig_task // n128) * Int32(128)
-                nb64 = (orig_task % n128) * Int32(2) + (k & Int32(1))
+            nb64 = (orig_task % n128) * Int32(2) + (k & Int32(1))
         if tid >= Int32(_WS_CONSUMER_THREADS):
             cute.arch.warpgroup_reg_dealloc(_WS_PRODUCER_REGS)
             ptid = tid - Int32(_WS_CONSUMER_THREADS)
