@@ -89,8 +89,10 @@ def engine_splits(kind: str, program) -> int:
     geo = program.geometry
     if kind == "swa_decode":
         return wave_balanced_splits(WINDOW // 64 + 1, int(geo["heads"]) // 8, SMS, int(geo["num_splits"]))
-    if kind in ("dsa_decode", "draft"):
+    if kind == "dsa_decode":
         return wave_balanced_splits(TOPK // 64, int(geo["heads"]) // 8, SMS, int(geo["num_splits"]))
+    if kind == "draft":
+        return 1    # the engine's draft attention launch passes one split (hy4_flash/draft.rs)
     if kind == "dsa_partial":
         return max(2, wave_balanced_splits(TOPK // 2 // 64, 2, SMS, 16))
     return 1
