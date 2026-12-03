@@ -394,6 +394,18 @@ class ErnieMhcPrePartialKernel:
                 ow[0], ow[1], ow[2], ow[3],
             )
 
+    @cute.jit
+    def _park_fn(self, s_fn: cute.Tensor, fn_ld: cute.Tensor, tidx: Int32, vectors: cutlass.Constexpr):
+        """Store this thread's loaded stage-1 weight vectors to their shared-memory slots."""
+        for p in cutlass.range_constexpr(vectors):
+            vidx = tidx + Int32(p * _ERNIE_PARTIAL_THREADS)
+            k_row = vidx // Int32(_MIXES // 4)
+            mix0 = (vidx - k_row * Int32(_MIXES // 4)) * Int32(4)
+            ls_id = k_row >> Int32(6)
+            col = k_row & Int32(63)
+            for k in cutlass.range_constexpr(4):
+                s_fn[ls_id, mix0 + Int32(k), col] = fn_ld[p, k]
+
     @cute.kernel
     def kernel(
         self,
@@ -451,22 +463,23 @@ class ErnieMhcPrePartialKernel:
         vecs_per_row = _MIXES // 4  # 6
         p_per_stage = (self.fn_streams * 64 * vecs_per_row) // _ERNIE_PARTIAL_THREADS
 
+        # Stage-1 weights: issue the loads, and park them in shared memory only after
+        # the stream loads of micro-batch 0 are out too, so a cold launch waits for
+        # both at once. (The fused stage needs the registers: it parks them first.)
+        fn_ld = cute.make_rmem_tensor(cute.make_layout((p_per_stage, 4), stride=(4, 1)), Float32)
         for p in cutlass.range_constexpr(p_per_stage):
             vidx = tidx + Int32(p * _ERNIE_PARTIAL_THREADS)
             k_row = vidx // Int32(vecs_per_row)
             m_blk = vidx - k_row * Int32(vecs_per_row)
-            mix0 = m_blk * Int32(4)
             ls_id = k_row >> Int32(6)
             col = k_row & Int32(63)
             fn_off = (
                 (Int64(ls_id) * Int64(_ERNIE_HIDDEN) + h_base + Int64(col)) * Int64(_MIXES)
-                + Int64(mix0)
+                + Int64(m_blk * Int32(4))
             ) * Int64(4)
-            f0, f1, f2, f3 = _ld_global_nc_v4_f32(fn_addr + fn_off)
-            s_fn[ls_id, mix0, col] = f0
-            s_fn[ls_id, mix0 + Int32(1), col] = f1
-            s_fn[ls_id, mix0 + Int32(2), col] = f2
-            s_fn[ls_id, mix0 + Int32(3), col] = f3
+            fn_ld[p, 0], fn_ld[p, 1], fn_ld[p, 2], fn_ld[p, 3] = _ld_global_nc_v4_f32(fn_addr + fn_off)
+        if const_expr(self.fused_post):
+            self._park_fn(s_fn, fn_ld, tidx, p_per_stage)
 
         # Dynamic operands may still be in flight in the kernel ahead of this one.
         if const_expr(self.use_pdl):
@@ -479,6 +492,8 @@ class ErnieMhcPrePartialKernel:
                 s_r, tidx, Int64(m_start + mi0), h_base,
                 r_addr, x_addr, pp_addr, pc_addr, out_addr,
             )
+        if const_expr(not self.fused_post):
+            self._park_fn(s_fn, fn_ld, tidx, p_per_stage)
 
         cute.arch.sync_threads()
 
