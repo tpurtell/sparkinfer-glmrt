@@ -226,6 +226,28 @@ def qk_mask_and_local_softmax_1row(
 
 
 @cute.jit
+def _emit_16x512_u16_body(
+    smem_base: Int32,
+    dst_head0_ptr: Int64,
+    dst_head_stride: Int64,
+    w_in_wg: Int32,
+    lane: Int32,
+    *,
+    heads_per_warp: cutlass.Constexpr,
+):
+    h_idx0 = w_in_wg * Int32(heads_per_warp)
+    for h_delta in cutlass.range_constexpr(heads_per_warp):
+        h_loc = h_idx0 + Int32(h_delta)
+        h_xor = h_loc & Int32(7)
+        sm_h = smem_base + h_loc * Int32(1024)
+        dst_h = dst_head0_ptr + Int64(h_loc) * dst_head_stride
+        for half_i in cutlass.range_constexpr(2):
+            swiz_c = (Int32(half_i * 32) + lane) ^ h_xor
+            v0, v1, v2, v3 = ld_shared_v4_u32(sm_h + swiz_c * Int32(16))
+            st_global_v4_u32(dst_h + Int64(half_i * 512 + lane * 16), v0, v1, v2, v3)
+
+
+@cute.jit
 def coalesced_emit_16x512_u16_from_smem(
     kv_base_addr: Int32,
     dst_head0_ptr: Int64,
@@ -235,16 +257,30 @@ def coalesced_emit_16x512_u16_from_smem(
 ):
     """Barrier on staged 16x512 XOR-swizzled u16 SMEM and emit coalesced 128-bit stores."""
     cute.arch.barrier(barrier_id=3, number_of_threads=256)
-    h_idx0 = w_in_wg * Int32(2)
-    for h_delta in cutlass.range_constexpr(2):
-        h_loc = h_idx0 + Int32(h_delta)
-        h_xor = h_loc & Int32(7)
-        sm_h = kv_base_addr + h_loc * Int32(1024)
-        dst_h = dst_head0_ptr + Int64(h_loc) * dst_head_stride
-        for half_i in cutlass.range_constexpr(2):
-            swiz_c = (Int32(half_i * 32) + lane) ^ h_xor
-            v0, v1, v2, v3 = ld_shared_v4_u32(sm_h + swiz_c * Int32(16))
-            st_global_v4_u32(dst_h + Int64(half_i * 512 + lane * 16), v0, v1, v2, v3)
+    _emit_16x512_u16_body(kv_base_addr, dst_head0_ptr, dst_head_stride, w_in_wg, lane, heads_per_warp=2)
+
+
+@cute.jit
+def wg_barrier_128(wg: Int32):
+    """Warpgroup-local 128-thread barrier (`barrier_id=3` for wg=0, `4` for wg=1)."""
+    if wg == Int32(0):
+        cute.arch.barrier(barrier_id=3, number_of_threads=128)
+    else:
+        cute.arch.barrier(barrier_id=4, number_of_threads=128)
+
+
+@cute.jit
+def coalesced_emit_16x512_u16_from_smem_4warp(
+    smem_base: Int32,
+    dst_head0_ptr: Int64,
+    dst_head_stride: Int64,
+    wg: Int32,
+    w_in_wg: Int32,
+    lane: Int32,
+):
+    """Warpgroup-barrier on staged 16x512 XOR-swizzled u16 SMEM and emit 128-bit stores (4 warps)."""
+    wg_barrier_128(wg)
+    _emit_16x512_u16_body(smem_base, dst_head0_ptr, dst_head_stride, w_in_wg, lane, heads_per_warp=4)
 
 
 @cute.jit
