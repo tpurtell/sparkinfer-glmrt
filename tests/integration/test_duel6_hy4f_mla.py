@@ -7,6 +7,7 @@ LSE), bitwise prefix invariance across burst widths and batch compositions, pool
 """
 from __future__ import annotations
 
+import gc
 import json
 import os
 import subprocess
@@ -154,6 +155,7 @@ def test_graph_replay_frozen_no_alloc(case):
     conc_max, q_max = max(c for c, _ in cells), max(q for _, q in cells)
     work = _work(kind, kv, tp, 3000, conc=conc_max, q=q_max, q_std=4.0)
     direct = {cell: work.run(*cell, natural=False) for cell in cells[:1]}
+    gc.collect()    # a pending collection of an earlier case's tensors would move the allocator counters
     with kernel_resolution_guard("duel6: every live row count reuses the compiled program"):
         direct.update({cell: work.run(*cell, natural=False) for cell in cells[1:]})
         graphs = {cell: work.graph(*cell) for cell in cells}

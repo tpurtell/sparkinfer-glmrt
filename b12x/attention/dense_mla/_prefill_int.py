@@ -668,7 +668,13 @@ class DenseMlaIntPrefillKernel:
         else:
             token = token_begin + lane
             if token >= cache_length:
-                token = Int32(0)
+                # Padding lanes are masked, but their bytes still reach the value product (0 * scale).
+                # A windowed request has no live page at token 0 any more: pad from its last token.
+                token = (
+                    cache_length - Int32(1)
+                    if cutlass.const_expr(self.window_size is not None)
+                    else Int32(0)
+                )
             page = token // Int32(self.page_size)
             physical = Int32(page_table[table_base + page.to(Int64)])
             src = get_ptr_as_int64(
