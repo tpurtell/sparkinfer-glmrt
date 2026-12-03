@@ -2,8 +2,8 @@
 
 Only corrected scores compete for IDs. Output weights use the two uncorrected
 sigmoids, normalize over the ten winners, then apply the gathered learned scale.
-Ties within our selection order go to the lower expert ID. Both GEMVs always
-use a single-row tile, independent of verification or prefill width.
+Ties within our selection order go to the lower expert ID. A fixed projection tile shares weight vectors over eight rows, with the
+same per-row accumulation and reduction order at every live width.
 """
 import cuda.bindings.driver as cuda
 import cutlass
@@ -18,9 +18,24 @@ from .minimax_router import RouterF32Gemv
 from .pointwise import _view
 
 
+class _DualProjection(RouterF32Gemv):
+    @cute.kernel
+    def project_pair(self, x: cute.Pointer, w0: cute.Pointer, w1: cute.Pointer,
+                     scratch: cute.Pointer, rows: Int32):
+        # Independent CTAs from both projections can occupy the device together
+        # even for single-token decode. Only the grid and tail masks depend on M.
+        plane = Int32(cute.arch.block_idx()[2])
+        address = Int64(w0.toint())
+        if plane == 1:
+            address = Int64(w1.toint())
+        w = cute.make_ptr(Float32, address, cute.AddressSpace.gmem, assumed_align=16)
+        out = scratch + Int64(plane) * Int64(rows) * 512
+        self._tile(x, w, out, rows)
+
+
 class _DualRouter:
     def __init__(self):
-        self.project = RouterF32Gemv(512, 4096, cols=4, rows_per_tile=1)
+        self.project = _DualProjection(512, 4096, cols=2, rows_per_tile=8)
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w0: cute.Pointer, w1: cute.Pointer, bias: cute.Pointer,
@@ -28,8 +43,9 @@ class _DualRouter:
                  rows: Int32, stream: cuda.CUstream):
         logits0 = cute.make_ptr(Float32, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
         logits1 = logits0 + Int64(rows) * 512
-        self.project(x, w0, logits0, rows, stream)
-        self.project(x, w1, logits1, rows, stream)
+        self.project.project_pair(x, w0, w1, logits0, rows).launch(
+            grid=(512 // self.project.cols, cute.ceil_div(rows, self.project.rows_per_tile), 2),
+            block=(self.project.threads, 1, 1), stream=stream)
         self.select(logits0, logits1, bias, scale, ids, weights).launch(
             grid=(rows, 1, 1), block=(32, 1, 1), stream=stream)
 
@@ -41,19 +57,23 @@ class _DualRouter:
         logits0, logits1, bias = _view(logits0), _view(logits1), _view(bias)
         scale, ids, weights = _view(scale), _view(ids), _view(weights)
         scores = cute.make_rmem_tensor((16,), Float32)
+        raw = cute.make_rmem_tensor((16,), Float32)
         for i in cutlass.range_constexpr(16):
             expert = i * 32 + lane
             at = row * 512 + expert
-            scores[i] = _sigmoid(logits0[at]) + _sigmoid(logits1[at]) + bias[expert]
+            raw[i] = _sigmoid(logits0[at]) + _sigmoid(logits1[at])
+            scores[i] = raw[i] + bias[expert]
         denominator = Float32(0)
         my_score = Float32(0)
         my_expert = Int32(0)
         for k in cutlass.range_constexpr(10):
             best = Float32(-float("inf"))
             index = Int32(512)
+            local_raw = Float32(0)
             for i in cutlass.range_constexpr(16):
                 if scores[i] > best:
                     best, index = scores[i], i * 32 + lane
+                    local_raw = raw[i]
             for shift in cutlass.range_constexpr(5):
                 other = Float32(cute.arch.shuffle_sync_bfly(best, offset=1 << shift))
                 other_id = Int32(cute.arch.shuffle_sync_bfly(index, offset=1 << shift))
@@ -62,8 +82,7 @@ class _DualRouter:
             for i in cutlass.range_constexpr(16):
                 if index == i * 32 + lane:
                     scores[i] = Float32(-float("inf"))
-            at = row * 512 + index
-            score = _sigmoid(logits0[at]) + _sigmoid(logits1[at])
+            score = Float32(cute.arch.shuffle_sync(local_raw, index % Int32(32)))
             denominator = denominator + score
             if lane == k:
                 my_score = score

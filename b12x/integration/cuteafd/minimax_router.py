@@ -144,6 +144,11 @@ class RouterF32Gemv:
     @cute.kernel
     def kernel(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer,
                rows: Int32):
+        self._tile(x, w, out, rows)
+
+    @cute.jit
+    def _tile(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer,
+              rows: Int32):
         tidx = Int32(cute.arch.thread_idx()[0])
         warp = tidx // Int32(32)
         lane = tidx % Int32(32)
