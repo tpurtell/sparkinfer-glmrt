@@ -12,9 +12,10 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
 import torch
-from cutlass import BFloat16, Float8E4M3FN, Float32, Int32, Int64, Uint8, Uint32, Uint64
+from cutlass import BFloat16, Float8E4M3FN, Float32, Float64, Int32, Int64, Uint8, Uint32, Uint64
 
 from b12x._lib.intrinsics import (
+    atomic_add_shared_i32,
     byte_perm,
     cp_async4_shared_global_pred,
     cp_async_bulk_g2s_mbar,
@@ -467,55 +468,237 @@ class _Select:
         row_tiles_pre = (rows + Int32(self.PREFILL_BQ - 1)) // Int32(self.PREFILL_BQ)
         chunks = (width + Int32(SELECT_CHUNK - 1)) // Int32(SELECT_CHUNK)
 
-        extent = cutlass.min(width, Int32(SELECT_CHUNK))
-        if is_decode:
-            dec_k_tiles = (extent + Int32(self.DECODE_BK - 1)) // Int32(self.DECODE_BK)
-            self.score_decode(
-                query, weights, cache, positions, sequence_ids, pages, logits, prefix,
-                Int32(0), extent, table_stride,
-            ).launch(grid=(dec_k_tiles, rows, 1), block=(128, 1, 1), stream=stream)
-        else:
-            pre_k_tiles = (extent + Int32(self.PREFILL_BK - 1)) // Int32(self.PREFILL_BK)
-            self.score_prefill(
-                query, weights, cache, positions, sequence_ids, pages, logits, prefix,
-                rows, Int32(0), extent, table_stride,
-            ).launch(grid=(row_tiles_pre, pre_k_tiles, 1), block=(256, 1, 1), stream=stream)
-
-        self.first(l, p, p, v, i, va, ia, p, Int32(0), rows, Int32(SELECT_CHUNK),
-                   Int32(0), Int32(0), Int32(1), Int32(1), Int32(TOPK),
-                   Int32(0), extent, Int32(0), Int32(1), Int32(1), Int32(0), stream)
-        # Fold consecutive logical chunks. Input/output carry banks must not alias.
-        # The shared selector clips each row against its full prefix length, and
-        # emits carried winners before local winners, both in logical-ID order.
-        for chunk in range(1, chunks):
-            offset = chunk * Int32(SELECT_CHUNK)
-            extent = cutlass.min(width - offset, Int32(SELECT_CHUNK))
+        bounds = cute.recast_ptr(lengths, dtype=Float32)
+        if width > Int32(TOPK):
+            self.error_bounds(query, weights, cache, positions, sequence_ids, pages,
+                              bounds, width, table_stride).launch(
+                grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+            extent = cutlass.min(width, Int32(SELECT_CHUNK))
             if is_decode:
                 dec_k_tiles = (extent + Int32(self.DECODE_BK - 1)) // Int32(self.DECODE_BK)
                 self.score_decode(
                     query, weights, cache, positions, sequence_ids, pages, logits, prefix,
-                    offset, extent, table_stride,
+                    Int32(0), extent, table_stride,
                 ).launch(grid=(dec_k_tiles, rows, 1), block=(128, 1, 1), stream=stream)
             else:
                 pre_k_tiles = (extent + Int32(self.PREFILL_BK - 1)) // Int32(self.PREFILL_BK)
                 self.score_prefill(
                     query, weights, cache, positions, sequence_ids, pages, logits, prefix,
-                    rows, offset, extent, table_stride,
+                    rows, Int32(0), extent, table_stride,
                 ).launch(grid=(row_tiles_pre, pre_k_tiles, 1), block=(256, 1, 1), stream=stream)
-            if chunk % 2 == 1:
-                self.fold(l, p, p, va, ia, v, i, p, Int32(0), rows, Int32(SELECT_CHUNK),
-                          Int32(0), Int32(0), Int32(1), Int32(1), Int32(TOPK),
-                          offset, extent, offset, Int32(1), Int32(1), Int32(0), stream)
-            else:
-                self.fold(l, p, p, v, i, va, ia, p, Int32(0), rows, Int32(SELECT_CHUNK),
-                          Int32(0), Int32(0), Int32(1), Int32(1), Int32(TOPK),
-                          offset, extent, offset, Int32(1), Int32(1), Int32(0), stream)
+
+            self.first(l, p, p, v, i, va, ia, p, Int32(0), rows, Int32(SELECT_CHUNK),
+                       Int32(0), Int32(0), Int32(1), Int32(1), Int32(TOPK),
+                       Int32(0), extent, Int32(0), Int32(1), Int32(1), Int32(0), stream)
+            # Fold consecutive logical chunks. Input/output carry banks must not alias.
+            # The shared selector clips each row against its full prefix length, and
+            # emits carried winners before local winners, both in logical-ID order.
+            for chunk in range(1, chunks):
+                offset = chunk * Int32(SELECT_CHUNK)
+                extent = cutlass.min(width - offset, Int32(SELECT_CHUNK))
+                if is_decode:
+                    dec_k_tiles = (extent + Int32(self.DECODE_BK - 1)) // Int32(self.DECODE_BK)
+                    self.score_decode(
+                        query, weights, cache, positions, sequence_ids, pages, logits, prefix,
+                        offset, extent, table_stride,
+                    ).launch(grid=(dec_k_tiles, rows, 1), block=(128, 1, 1), stream=stream)
+                else:
+                    pre_k_tiles = (extent + Int32(self.PREFILL_BK - 1)) // Int32(self.PREFILL_BK)
+                    self.score_prefill(
+                        query, weights, cache, positions, sequence_ids, pages, logits, prefix,
+                        rows, offset, extent, table_stride,
+                    ).launch(grid=(row_tiles_pre, pre_k_tiles, 1), block=(256, 1, 1), stream=stream)
+                if chunk % 2 == 1:
+                    self.fold(l, p, p, va, ia, v, i, p, Int32(0), rows, Int32(SELECT_CHUNK),
+                              Int32(0), Int32(0), Int32(1), Int32(1), Int32(TOPK),
+                              offset, extent, offset, Int32(1), Int32(1), Int32(0), stream)
+                    self.refine(query, weights, cache, sequence_ids, pages, logits, prefix,
+                                v, i, va, ia, bounds, offset, extent, table_stride).launch(
+                        grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+                else:
+                    self.fold(l, p, p, v, i, va, ia, p, Int32(0), rows, Int32(SELECT_CHUNK),
+                              Int32(0), Int32(0), Int32(1), Int32(1), Int32(TOPK),
+                              offset, extent, offset, Int32(1), Int32(1), Int32(0), stream)
+                    self.refine(query, weights, cache, sequence_ids, pages, logits, prefix,
+                                va, ia, v, i, bounds, offset, extent, table_stride).launch(
+                        grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
         if chunks % 2 == 0:
             self.union(positions, sequence_ids, pages, indices_alt, selected, lengths, table_stride).launch(
                 grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
         else:
             self.union(positions, sequence_ids, pages, indices, selected, lengths, table_stride).launch(
                 grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+
+
+    @cute.kernel
+    def error_bounds(self, query: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer,
+                     positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
+                     bounds: cute.Pointer, width: Int32, table_stride: Int32):
+        row = Int64(cute.arch.block_idx()[0])
+        tid = Int32(cute.arch.thread_idx()[0])
+        lane = tid % 32
+        warp = tid // 32
+        n = cutlass.min(width, Int32(positions[row]) + 1 - WINDOW)
+        if n <= Int32(TOPK):
+            _exit_thread()
+        sums = utils.SmemAllocator().allocate_tensor(Float32, cute.make_layout(16), 16)
+        # E4M3 magnitudes are <=448. Bound signed head-weight cancellation
+        # using absolute products, including both dot and head reductions.
+        norm = Float32(0)
+        for j in cutlass.range_constexpr(32):
+            k = tid + Int32(j * 256)
+            norm += fabs_f32(Float32(query[row * 8192 + Int64(k)])) * fabs_f32(weights[row * 64 + Int64(k // 128)])
+        max_scale = Float32(0)
+        seq = Int32(sequence_ids[row])
+        for tok in range(tid, n, 256):
+            at = _physical(pages, seq, table_stride, tok)
+            scale = ld_global_nc_f32(Int64(cache.toint()) + at * 132 + 128)
+            max_scale = fmax_f32(max_scale, fabs_f32(scale))
+        norm = _warp_sum(norm)
+        max_scale = _warp_max(max_scale)
+        if lane == 0:
+            sums[warp] = norm
+            sums[warp + 8] = max_scale
+        cute.arch.sync_threads()
+        if warp == 0:
+            norm = Float32(sums[lane]) if lane < 8 else Float32(0)
+            max_scale = Float32(sums[lane + 8]) if lane < 8 else Float32(0)
+            norm = _warp_sum(norm)
+            max_scale = _warp_max(max_scale)
+            if lane == 0:
+                # Twice the absolute error radius bounds the displacement of
+                # a challenger relative to the approximate Kth score.
+                bounds[row] = norm * max_scale * Float32(448.0 / 16384.0)
+
+    @cute.jit
+    def _exact_score(self, query: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer,
+                     pages: cute.Pointer, row: Int64, seq: Int32, table_stride: Int32,
+                     token: Int32, lane: Int32):
+        slot = _physical(pages, seq, table_stride, token)
+        addr = Int64(cache.toint()) + slot * 132
+        key = cute.make_ptr(Float8E4M3FN, addr, cute.AddressSpace.gmem, assumed_align=4)
+        scale = Float64(ld_global_nc_f32(addr + 128))
+        kv = cute.make_rmem_tensor(cute.make_layout(4), Float64)
+        for j in cutlass.range_constexpr(4):
+            kv[j] = Float64(Float32(key[lane + Int32(j * 32)])) * scale
+        result = Float64(0)
+        for h in cutlass.range(64, unroll=1):
+            dot = Float64(0)
+            for j in cutlass.range_constexpr(4):
+                q = Float32(query[(row * 64 + Int64(h)) * 128 + Int64(lane + Int32(j * 32))])
+                dot += Float64(q) * kv[j]
+            for j in cutlass.range_constexpr(5):
+                dot += cute.arch.shuffle_sync_bfly(dot, offset=1 << j)
+            if dot > Float64(0):
+                result += dot * Float64(weights[row * 64 + Int64(h)])
+        return result
+
+    @cute.kernel
+    def refine(self, query: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer,
+               sequence_ids: cute.Pointer, pages: cute.Pointer, logits: cute.Pointer, prefix: cute.Pointer,
+               carry_scores, carry_ids, next_scores, next_ids, bounds: cute.Pointer,
+               offset: Int32, extent: Int32, table_stride: Int32):
+        row = Int64(cute.arch.block_idx()[0])
+        local = cutlass.min(Int32(prefix[row]) - offset, extent)
+        if local <= 0:
+            _exit_thread()
+        tid = Int32(cute.arch.thread_idx()[0])
+        lane, warp = tid % 32, tid // 32
+        base = row * TOPK
+        sm = utils.SmemAllocator()
+        counts = sm.allocate_tensor(Int32, cute.make_layout(258), 16)
+        minima = sm.allocate_tensor(Float32, cute.make_layout(8), 16)
+        # Store virtual IDs in logical order (carry, then new chunk).
+        nearby = sm.allocate_tensor(Int32, cute.make_layout(2 * TOPK), 16)
+        scores = sm.allocate_tensor(Float64, cute.make_layout(2 * TOPK), 16)
+        keep = sm.allocate_tensor(Int32, cute.make_layout(2 * TOPK), 16)
+        cutoff = Float32(float("inf"))
+        for j in cutlass.range_constexpr(8):
+            cutoff = cutlass.min(cutoff, Float32(next_scores[base + tid + Int32(j * 256)]))
+        for sh in cutlass.range_constexpr(5):
+            cutoff = cutlass.min(cutoff, cute.arch.shuffle_sync_bfly(cutoff, offset=1 << sh))
+        if lane == 0:
+            minima[warp] = cutoff
+        if tid < 2:
+            counts[256 + tid] = Int32(0)
+        cute.arch.sync_threads()
+        cutoff = Float32(minima[tid % 8])
+        for sh in cutlass.range_constexpr(3):
+            cutoff = cutlass.min(cutoff, cute.arch.shuffle_sync_bfly(cutoff, offset=1 << sh))
+        radius = Float32(bounds[row])
+        lo, hi = cutoff - radius, cutoff + radius
+        certain = Int32(0)
+        for j in cutlass.range_constexpr(16):
+            ix = tid + Int32(j * 256)
+            if ix < TOPK + local:
+                approx = Float32(0)
+                if cutlass.const_expr(j < 8):
+                    approx = Float32(carry_scores[base + ix])
+                else:
+                    approx = Float32(logits[base + ix - TOPK])
+                win = Int32(0)
+                if approx > hi:
+                    win = Int32(1)
+                elif approx >= lo:
+                    dst = atomic_add_shared_i32(shared_ptr_to_u32(counts.iterator) + 256 * 4, Int32(1))
+                    nearby[dst] = ix
+                keep[ix] = win
+                certain += win
+        certain = warp_sum_i32(certain)
+        if lane == 0:
+            atomic_add_shared_i32(shared_ptr_to_u32(counts.iterator) + 257 * 4, certain)
+        cute.arch.sync_threads()
+        n_near = Int32(counts[256])
+        remaining = Int32(TOPK) - Int32(counts[257])
+        if n_near <= remaining:
+            _exit_thread()
+
+        seq = Int32(sequence_ids[row])
+        for p in range(warp, n_near, 8):
+            ix = Int32(nearby[p])
+            token = offset + ix - TOPK
+            if ix < TOPK:
+                token = Int32(carry_ids[base + ix])
+            score = self._exact_score(query, weights, cache, pages, row, seq, table_stride, token, lane)
+            if lane == 0:
+                scores[p] = score
+        cute.arch.sync_threads()
+        for p in range(tid, n_near, 256):
+            ix = Int32(nearby[p])
+            score = Float64(scores[p])
+            rank = Int32(0)
+            for other in range(n_near):
+                s = Float64(scores[other])
+                if s > score or (s == score and Int32(nearby[other]) < ix):
+                    rank += 1
+            keep[ix] = Int32(1) if rank < remaining else Int32(0)
+        cute.arch.sync_threads()
+        # Per-thread contiguous runs preserve ascending logical IDs.
+        start = tid * 16
+        valid = cutlass.min(Int32(16), TOPK + local - start)
+        n_out = Int32(0)
+        for j in range(valid):
+            n_out += Int32(keep[start + j])
+        counts[tid] = n_out
+        cute.arch.sync_threads()
+        if tid == 0:
+            count = Int32(0)
+            for thread in range(256):
+                n = Int32(counts[thread])
+                counts[thread] = count
+                count += n
+        cute.arch.sync_threads()
+        out = Int32(counts[tid])
+        for j in range(valid):
+            ix = start + j
+            if Int32(keep[ix]) != 0:
+                if ix < TOPK:
+                    next_ids[base + out] = carry_ids[base + ix]
+                    next_scores[base + out] = carry_scores[base + ix]
+                else:
+                    next_ids[base + out] = offset + ix - TOPK
+                    next_scores[base + out] = logits[base + ix - TOPK]
+                out += 1
 
     @cute.kernel
     def score_decode(
