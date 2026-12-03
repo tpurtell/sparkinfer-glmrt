@@ -339,9 +339,6 @@ def load_programs(arm: str, root: str, cache_dir: str, keys) -> dict:
     for name in [m for m in sys.modules if m == "b12x" or m.startswith("b12x.")]:
         del sys.modules[name]
     os.environ["B12X_COMPILE_CACHE_DIR"] = cache_dir
-    root, *knobs = root.split("@")          # "root@NAME=value": experiment knobs read at compile time
-    saved = {k.split("=", 1)[0]: os.environ.get(k.split("=", 1)[0]) for k in knobs}
-    os.environ.update(dict(k.split("=", 1) for k in knobs))
     sys.path.insert(0, root)
     try:
         import b12x
@@ -352,11 +349,6 @@ def load_programs(arm: str, root: str, cache_dir: str, keys) -> dict:
         return {key: build_program(*key) for key in keys}
     finally:
         sys.path.remove(root)
-        for name, value in saved.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
 
 
 def nvml_snapshot():

@@ -20,7 +20,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-import os
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -62,7 +61,6 @@ from b12x._lib.intrinsics import (
     mma_m16n8k16_f32_bf16,
     pack_f32x2_to_bfloat2,
     pack_f32x2_to_half2,
-    rcp_approx_ftz,
     shared_ptr_to_u32,
     st_global_f32,
     st_global_u32,
@@ -99,7 +97,6 @@ from b12x.attention._shared.kv_int_quant import (
 from b12x.attention.dense_mla._forward import DenseMlaForwardKernel, _exit_thread
 from b12x.attention.dense_mla._layout import choose_layout, make_smem_layout
 from b12x.attention.dense_mla._math import (
-    bf16x16_reduce_amax,
     coalesced_emit_16x512_u16_from_smem,
     exp2_approx,
     log2_approx,
@@ -4443,10 +4440,13 @@ def _io_gather_i8_swa_chunk_p64(
 class _Hy4I8MlaForward:
     """TMA + FP16-MMA i8/i8:i8 Hy4 MLA decode/verify/draft/partial kernel.
 
-    Supports two compile-time head specializations (`bi=32`, 8 math + 1 IO warp):
-    - ``hpb=16`` (3-stage KV, 2-way K-split QK, for TP2 DSA/draft & context partial)
-    - ``hpb=32`` (2-stage KV, 2 head-groups/CTA reusing V & eliminating QK cross-warp
-      barrier, halving KV HBM reads & CTA count for TP1 DSA/draft and TP1/TP2 SWA)
+    Supports two compile-time head specializations (`bi=32`, 8 math + 1 IO warp), both with a
+    2-way K-split QK:
+    - ``hpb=16`` (3-stage KV; SWA decode, TP2 DSA/draft, context partial, single-split launches)
+    - ``hpb=32`` (2-stage KV, 2 head groups per CTA sharing the widened K and V codes; TP1 DSA)
+
+    Windowed rows chunk from their first visible token, so a full 512-token window is 16 full
+    chunks. The query is staged as exact FP16 (see ``_q_half2``).
     """
 
     def __init__(
@@ -4478,8 +4478,6 @@ class _Hy4I8MlaForward:
         self.num_heads = int(num_heads)
         self.hpb = int(hpb)
         self.n_hg = self.hpb // 16
-        self.qk_share = self.n_hg == 2 and os.environ.get("B12X_X_QK_SHARE", "1") == "1"
-        self.q_norm = os.environ.get("B12X_X_QNORM", "0") == "1"
         self.bi = 32
         self.stages = 3 if self.n_hg == 1 else 2
         self.page_size = int(page_size)
@@ -4517,7 +4515,6 @@ class _Hy4I8MlaForward:
             "sm_p": cute.struct.Align[cute.struct.MemRange[BFloat16, self.sm_p_total_elems], 128],
             "qk_part": cute.struct.Align[cute.struct.MemRange[Float32, self.qk_part_f32_count], 16],
             "reduce": cute.struct.Align[cute.struct.MemRange[Float32, 8 * 8 * 4], 16],
-            "q_scale": cute.struct.Align[cute.struct.MemRange[Float32, self.hpb], 16],
             "tok_mask": cute.struct.Align[cute.struct.MemRange[Uint32, max(4, self.stages)], 16],
             "mbar": cute.struct.Align[cute.struct.MemRange[Uint64, 2 * self.stages], 16],
         }
@@ -4554,12 +4551,10 @@ class _Hy4I8MlaForward:
         )
 
     @cute.jit
-    def _q_half2(self, word: Uint32, inv_s: Float32) -> Uint32:
+    def _q_half2(self, word: Uint32) -> Uint32:
         """One BF16 query pair as FP16. A BF16 value is exact in FP16 between 2^-14 and 65504, so
-        the default path converts without a scale: larger magnitudes saturate at +-65504 and
-        smaller ones round to an FP16 subnormal (absolute error below 3e-8)."""
-        if cutlass.const_expr(self.q_norm):
-            return pack_f32x2_to_half2(_bf16_lo(word) * inv_s, _bf16_hi(word) * inv_s)
+        the query is converted without a scale: larger magnitudes saturate at +-65504 and smaller
+        ones round to an FP16 subnormal (absolute error below 3e-8)."""
         return _half2_clamp_finite(pack_f32x2_to_half2(_bf16_lo(word), _bf16_hi(word)))
 
     @cute.jit
@@ -4568,7 +4563,6 @@ class _Hy4I8MlaForward:
         q_gmem_base: Int64,
         q_nope_addr: Int32,
         q_rope_addr: Int32,
-        q_scale_addr: Int32,
         tid: Int32,
     ):
         # 16 threads per head stage all 16 heads simultaneously in 1 pass (or 2 for hpb=32).
@@ -4582,20 +4576,6 @@ class _Hy4I8MlaForward:
             u1_0, u1_1, u1_2, u1_3 = ld_global_nc_v4_u32(row_q_ptr + Int64((t16 + Int32(16)) * 16))
             u2_0, u2_1, u2_2, u2_3 = ld_global_nc_v4_u32(row_q_ptr + Int64((t16 + Int32(32)) * 16))
             u3_0, u3_1, u3_2, u3_3 = ld_global_nc_v4_u32(row_q_ptr + Int64((t16 + Int32(48)) * 16))
-            inv_s = Float32(1.0)
-            if cutlass.const_expr(self.q_norm):
-                amax_lo = bf16x16_reduce_amax(
-                    u0_0, u0_1, u0_2, u0_3, u1_0, u1_1, u1_2, u1_3, width=16
-                )
-                amax_hi = bf16x16_reduce_amax(
-                    u2_0, u2_1, u2_2, u2_3, u3_0, u3_1, u3_2, u3_3, width=16
-                )
-                amax = fmax_f32(amax_lo, amax_hi)
-                has_nz = amax > Float32(1.0e-35)
-                inv_s = (rcp_approx_ftz(amax) * Float32(16.0)) if has_nz else Float32(0.0)
-                q_s = (amax * Float32(1.0 / 16.0)) if has_nz else Float32(0.0)
-                if t16 == Int32(0):
-                    st_shared_f32(q_scale_addr + h_loc * Int32(4), q_s)
             hg_off: cutlass.Constexpr = hg_i * self.q_nope_hg_bytes
             u_segs = (
                 (u0_0, u0_1, u0_2, u0_3),
@@ -4612,10 +4592,10 @@ class _Hy4I8MlaForward:
                 ch0 = seg * Int32(4)
                 row_base = q_nope_addr + Int32(hg_off) + (grp * Int32(16) + hw) * Int32(128)
                 w0, w1, w2, w3 = u_segs[seg_i]
-                st_shared_u32(row_base + ((ch0 + Int32(0)) ^ h_xor) * Int32(16) + l * Int32(4), self._q_half2(w0, inv_s))
-                st_shared_u32(row_base + ((ch0 + Int32(1)) ^ h_xor) * Int32(16) + l * Int32(4), self._q_half2(w1, inv_s))
-                st_shared_u32(row_base + ((ch0 + Int32(2)) ^ h_xor) * Int32(16) + l * Int32(4), self._q_half2(w2, inv_s))
-                st_shared_u32(row_base + ((ch0 + Int32(3)) ^ h_xor) * Int32(16) + l * Int32(4), self._q_half2(w3, inv_s))
+                st_shared_u32(row_base + ((ch0 + Int32(0)) ^ h_xor) * Int32(16) + l * Int32(4), self._q_half2(w0))
+                st_shared_u32(row_base + ((ch0 + Int32(1)) ^ h_xor) * Int32(16) + l * Int32(4), self._q_half2(w1))
+                st_shared_u32(row_base + ((ch0 + Int32(2)) ^ h_xor) * Int32(16) + l * Int32(4), self._q_half2(w2))
+                st_shared_u32(row_base + ((ch0 + Int32(3)) ^ h_xor) * Int32(16) + l * Int32(4), self._q_half2(w3))
 
         if tid < Int32(self.hpb * 8):
             rh = tid >> Int32(3)
@@ -4639,95 +4619,12 @@ class _Hy4I8MlaForward:
                 st_shared_v4_u32(row_base + (rc ^ h_xor_r) * Int32(16), r0, r1, r2, r3)
 
     @cute.jit
-    def _qk_rope_1hg(
-        self,
-        cand_row_addr: Int32,
-        q_rope_hg: Int32,
-        a_row: Int32,
-        a_half: Int32,
-        h_xor: Int32,
-        ltid: Int32,
-        qk0: Float32,
-        qk1: Float32,
-        qk2: Float32,
-        qk3: Float32,
-    ):
-        rope_row_addr = cand_row_addr + Int32(self.kv_layout.rope_payload_offset)
-        q_rope_row = q_rope_hg + a_row * Int32(128)
-        if cutlass.const_expr(self.rope_fmt == "i8"):
-            r_scale, r_offset = ld_shared_v2_f32(cand_row_addr + Int32(self.kv_layout.rope_meta_offset))
-            for ks in cutlass.range_constexpr(4):
-                rw = ld_shared_u32(rope_row_addr + ltid * Int32(16) + Int32(ks * 4))
-                rb0, rb1 = u8x4_rope_to_bf16x2x2(rw, r_scale, r_offset)
-                swiz_rc = (Int32(ks * 2) + a_half) ^ h_xor
-                a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q_rope_row + swiz_rc * Int32(16))
-                qk0, qk1, qk2, qk3 = mma_m16n8k16_f32_bf16(qk0, qk1, qk2, qk3, a0, a1, a2, a3, rb0, rb1)
-        else:
-            for ks in cutlass.range_constexpr(4):
-                rb0 = ld_shared_u32(rope_row_addr + Int32(ks * 32) + ltid * Int32(4))
-                rb1 = ld_shared_u32(rope_row_addr + Int32(ks * 32 + 16) + ltid * Int32(4))
-                swiz_rc = (Int32(ks * 2) + a_half) ^ h_xor
-                a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q_rope_row + swiz_rc * Int32(16))
-                qk0, qk1, qk2, qk3 = mma_m16n8k16_f32_bf16(qk0, qk1, qk2, qk3, a0, a1, a2, a3, rb0, rb1)
-        return qk0, qk1, qk2, qk3
-
-    @cute.jit
-    def _qk_latent_1hg(
-        self,
-        cand_row_addr: Int32,
-        q_nope_hg: Int32,
-        qs_base: Int32,
-        a_row: Int32,
-        a_half: Int32,
-        h_xor: Int32,
-        ltid: Int32,
-        sc0_all,
-        sc1_all,
-    ):
-        qkl0 = Float32(0.0)
-        qkl1 = Float32(0.0)
-        qkl2 = Float32(0.0)
-        qkl3 = Float32(0.0)
-        for half_g in cutlass.range_constexpr(2):
-            zp_w = ld_shared_u32(cand_row_addr + Int32(self.kv_layout.latent_zps_offset + half_g * 4))
-            for sub_g in cutlass.range_constexpr(4):
-                grp: cutlass.Constexpr = half_g * 4 + sub_g
-                t0 = Float32(0.0)
-                t1 = Float32(0.0)
-                t2 = Float32(0.0)
-                t3 = Float32(0.0)
-                q_row_base = q_nope_hg + (Int32(grp * 16) + a_row) * Int32(128)
-                neg_g = u8_zp_word_to_neg_half2(zp_w, sub_g)
-                kb = cand_row_addr + Int32(grp * 64) + ltid * Int32(16)
-                u0, u1, u2, u3 = ld_shared_v4_u32(kb)
-                ks_words = (u0, u1, u2, u3)
-                for ks in cutlass.range_constexpr(4):
-                    b0, b1 = u8x4_to_half2x2(ks_words[ks], neg_g, neg_g)
-                    swiz_ch = (Int32(ks * 2) + a_half) ^ h_xor
-                    a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q_row_base + swiz_ch * Int32(16))
-                    t0, t1, t2, t3 = f16_mma_m16n8k16_f32(t0, t1, t2, t3, a0, a1, a2, a3, b0, b1)
-                sw_i: cutlass.Constexpr = grp // 2
-                sw_sh: cutlass.Constexpr = (grp % 2) * 16
-                ks0 = cvt_f16_bits_to_f32((sc0_all[sw_i] >> Uint32(sw_sh)) & Uint32(0xFFFF))
-                ks1 = cvt_f16_bits_to_f32((sc1_all[sw_i] >> Uint32(sw_sh)) & Uint32(0xFFFF))
-                qkl0 = qkl0 + t0 * ks0
-                qkl1 = qkl1 + t1 * ks1
-                qkl2 = qkl2 + t2 * ks0
-                qkl3 = qkl3 + t3 * ks1
-        if cutlass.const_expr(not self.q_norm):
-            return qkl0, qkl1, qkl2, qkl3
-        qs0 = ld_shared_f32(qs_base)
-        qs1 = ld_shared_f32(qs_base + Int32(32))
-        return qkl0 * qs0, qkl1 * qs0, qkl2 * qs1, qkl3 * qs1
-
-    @cute.jit
     def _qk_shared_2hg(
         self,
         kv_buf: Int32,
         cand_row_addr: Int32,
         q_nope_addr: Int32,
         q_rope_addr: Int32,
-        q_scale_addr: Int32,
         sm_p_wg_addr: Int32,
         warp_id: Int32,
         lane: Int32,
@@ -4795,20 +4692,6 @@ class _Hy4I8MlaForward:
             qb1 = qb1 + tb1 * ks1
             qb2 = qb2 + tb2 * ks0
             qb3 = qb3 + tb3 * ks1
-        if cutlass.const_expr(self.q_norm):
-            qsa0 = ld_shared_f32(q_scale_addr + gid * Int32(4))
-            qsa1 = ld_shared_f32(q_scale_addr + (gid + Int32(8)) * Int32(4))
-            qsb0 = ld_shared_f32(q_scale_addr + (gid + Int32(16)) * Int32(4))
-            qsb1 = ld_shared_f32(q_scale_addr + (gid + Int32(24)) * Int32(4))
-            qa0 = qa0 * qsa0
-            qa1 = qa1 * qsa0
-            qa2 = qa2 * qsa1
-            qa3 = qa3 * qsa1
-            qb0 = qb0 * qsb0
-            qb1 = qb1 * qsb0
-            qb2 = qb2 * qsb1
-            qb3 = qb3 * qsb1
-
         rope_row_addr = cand_row_addr + Int32(self.kv_layout.rope_payload_offset)
         q_rope_row = q_rope_addr + a_row * Int32(128)
         if cutlass.const_expr(self.rope_fmt == "i8"):
@@ -4853,7 +4736,6 @@ class _Hy4I8MlaForward:
         kv_buf: Int32,
         q_nope_addr: Int32,
         q_rope_addr: Int32,
-        q_scale_addr: Int32,
         sm_p_wg_addr: Int32,
         qk_part_wg_addr: Int32,
         reduce_wg_addr: Int32,
@@ -4917,13 +4799,6 @@ class _Hy4I8MlaForward:
                 qk1 = qk1 + t1 * ks1
                 qk2 = qk2 + t2 * ks0
                 qk3 = qk3 + t3 * ks1
-            if cutlass.const_expr(self.q_norm):
-                qs0 = ld_shared_f32(q_scale_addr + gid * Int32(4))
-                qs1 = ld_shared_f32(q_scale_addr + (gid + Int32(8)) * Int32(4))
-                qk0 = qk0 * qs0
-                qk1 = qk1 * qs0
-                qk2 = qk2 * qs1
-                qk3 = qk3 * qs1
 
             rope_row_addr = cand_row_addr + Int32(self.kv_layout.rope_payload_offset)
             q_rope_row = q_rope_addr + a_row * Int32(128)
@@ -5023,38 +4898,16 @@ class _Hy4I8MlaForward:
         else:
             # hpb=32, bi=32: warps 0..3 own hg=0, warps 4..7 own hg=1 from the softmax on.
             hg = qk_group
-            if cutlass.const_expr(self.qk_share):
-                # K-shared QK: warp >> 2 picks a K half (4 latent groups and half the RoPE dims).
-                # Each warp widens the codes of its 8 candidates once and uses them for both
-                # head groups; the half-sums of the other head group go to the partner warp.
-                qk0, qk1, qk2, qk3 = self._qk_shared_2hg(
-                    kv_buf, cand_row_addr, q_nope_addr, q_rope_addr, q_scale_addr, sm_p_wg_addr,
-                    warp_id, lane, c0,
-                )
+            # K-shared QK: warp >> 2 picks a K half (4 latent groups and half the RoPE dims). Each
+            # warp widens the codes of its 8 candidates once and uses them for both head groups;
+            # the half-sums of the other head group go to the partner warp.
+            qk0, qk1, qk2, qk3 = self._qk_shared_2hg(
+                kv_buf, cand_row_addr, q_nope_addr, q_rope_addr, sm_p_wg_addr, warp_id, lane, c0,
+            )
             sc0_0, sc0_1, sc0_2, sc0_3 = ld_shared_v4_u32(kv_buf + c0 * Int32(self.kv_smem_stride) + sc_base)
             sc1_0, sc1_1, sc1_2, sc1_3 = ld_shared_v4_u32(kv_buf + (c0 + Int32(1)) * Int32(self.kv_smem_stride) + sc_base)
             sc0_all = (sc0_0, sc0_1, sc0_2, sc0_3)
             sc1_all = (sc1_0, sc1_1, sc1_2, sc1_3)
-            if cutlass.const_expr(not self.qk_share):
-                q_rope_hg = q_rope_addr + hg * Int32(self.q_rope_hg_bytes)
-                q_nope_hg = q_nope_addr + hg * Int32(self.q_nope_hg_bytes)
-                qs_base = q_scale_addr + (hg * Int32(16) + gid) * Int32(4)
-                if cutlass.const_expr(self.rope_fmt == "i8"):
-                    qk0, qk1, qk2, qk3 = self._qk_rope_1hg(
-                        cand_row_addr, q_rope_hg, a_row, a_half, h_xor, ltid, qk0, qk1, qk2, qk3
-                    )
-                qkl0, qkl1, qkl2, qkl3 = self._qk_latent_1hg(
-                    cand_row_addr, q_nope_hg, qs_base, a_row, a_half, h_xor, ltid, sc0_all, sc1_all
-                )
-                if cutlass.const_expr(self.rope_fmt == "i8"):
-                    qk0 = qk0 + qkl0
-                    qk1 = qk1 + qkl1
-                    qk2 = qk2 + qkl2
-                    qk3 = qk3 + qkl3
-                else:
-                    qk0, qk1, qk2, qk3 = self._qk_rope_1hg(
-                        cand_row_addr, q_rope_hg, a_row, a_half, h_xor, ltid, qkl0, qkl1, qkl2, qkl3
-                    )
 
             valid_mask = ld_shared_u32(tok_mask_base_addr + slot * Int32(4))
             lmax0, lsum0, p0, p1 = qk_mask_and_local_softmax_1row(
@@ -5179,7 +5032,6 @@ class _Hy4I8MlaForward:
         kv_base_addr: Int32,
         q_nope_addr: Int32,
         q_rope_addr: Int32,
-        q_scale_addr: Int32,
         sm_p_wg_addr: Int32,
         qk_part_wg_addr: Int32,
         reduce_wg_addr: Int32,
@@ -5199,7 +5051,7 @@ class _Hy4I8MlaForward:
             cute.arch.mbarrier_wait(mbar_base + slot, phase=phase)
             kv_buf = kv_base_addr + slot * kv_stage_bytes
             self._compute_chunk_mma(
-                kv_buf, q_nope_addr, q_rope_addr, q_scale_addr,
+                kv_buf, q_nope_addr, q_rope_addr,
                 sm_p_wg_addr, qk_part_wg_addr, reduce_wg_addr, tok_mask_base_addr,
                 sm_scale_log2, warp_id, lane, slot, acc_frag, gmax_frag, gsum_frag,
             )
@@ -5368,7 +5220,6 @@ class _Hy4I8MlaForward:
         kv_base_addr = shared_ptr_to_u32(st.kv.data_ptr())
         q_nope_addr = shared_ptr_to_u32(st.q_nope.data_ptr())
         q_rope_addr = shared_ptr_to_u32(st.q_rope.data_ptr())
-        q_scale_addr = shared_ptr_to_u32(st.q_scale.data_ptr())
         sm_p_addr = shared_ptr_to_u32(st.sm_p.data_ptr())
         qk_part_addr = shared_ptr_to_u32(st.qk_part.data_ptr()) if cutlass.const_expr(self.n_hg == 1) else Int32(0)
         reduce_addr = shared_ptr_to_u32(st.reduce.data_ptr())
@@ -5434,7 +5285,7 @@ class _Hy4I8MlaForward:
         else:
             self._stage_q_smem(
                 Int64(query.toint()) + (row64 * Int64(self.total_q_heads) + Int64(q_head_base)) * Int64(576 * 2),
-                q_nope_addr, q_rope_addr, q_scale_addr, tid,
+                q_nope_addr, q_rope_addr, tid,
             )
             cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
 
@@ -5447,7 +5298,7 @@ class _Hy4I8MlaForward:
                 gmax_frag[i] = Float32(-1.0e30)
                 gsum_frag[i] = Float32(0.0)
             self._run_wg_loop(
-                chunk_count, kv_base_addr, q_nope_addr, q_rope_addr, q_scale_addr,
+                chunk_count, kv_base_addr, q_nope_addr, q_rope_addr,
                 sm_p_addr, qk_part_addr, reduce_addr, tok_mask_base_addr,
                 mbar_base, sm_scale_log2, warp_id, lane,
                 acc_frag, gmax_frag, gsum_frag,
@@ -5624,12 +5475,7 @@ class _Hy4Attention:
             self.fwd_h32 = None
             self.merge = None
         elif self.use_i8_decode_fast:
-            self._x_swa_hpb = int(os.environ.get("B12X_X_SWA_HPB", "16"))
-            self._x_swa_splits = int(os.environ.get("B12X_X_SWA_SPLITS", "4"))
-            self.i8_has_h32 = (
-                (self.page_size == 1 or self._x_swa_hpb == 32)
-                and g.heads >= 32 and g.heads % 32 == 0 and self.splits > 1
-            )
+            self.i8_has_h32 = (self.page_size == 1 and g.heads >= 32 and g.heads % 32 == 0 and self.splits > 1)
             self.i8_has_h16 = (not self.i8_has_h32) or (self.page_size == 1 and self.splits > 1)
             self.i8_fwd_h16 = (
                 _Hy4I8MlaForward(
@@ -5771,19 +5617,14 @@ class _Hy4Attention:
         elif cutlass.const_expr(self.use_i8_decode_fast):
             if rows > Int32(0):
                 max_i8_splits: cutlass.Constexpr = (
-                    min(self._x_swa_splits, self.splits) if (self.page_size == 64 and self.splits >= 4) else self.splits
+                    4 if (self.page_size == 64 and self.splits >= 4) else self.splits
                 )
                 eff = active_splits
                 if eff > Int32(max_i8_splits):
                     eff = Int32(max_i8_splits)
                 if eff < Int32(1):
                     eff = Int32(1)
-                if cutlass.const_expr(self.i8_has_h32 and not self.i8_has_h16):
-                    self.i8_fwd_h32(
-                        query, kv_cache, table, lengths, cu, out, lse_out, po, pl,
-                        scale_log2, page_table_width, rows, batch, eff, stream,
-                    )
-                elif cutlass.const_expr(self.i8_has_h32):
+                if cutlass.const_expr(self.i8_has_h32):
                     if eff <= Int32(1):
                         self.i8_fwd_h16(
                             query, kv_cache, table, lengths, cu, out, lse_out, po, pl,
