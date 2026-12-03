@@ -2362,16 +2362,50 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             a_row_base = a_base + lrow * Int32(256)
             bc0 = base + Int32(self.ws_bc_off) + slot0 * Int32(self.ws_bc_slot)
             bc1 = base + Int32(self.ws_bc_off) + slot1 * Int32(self.ws_bc_slot)
-            for q in cutlass.range_constexpr(8):
-                chain = (q % 4) // 2
-                row_addr = (bc0 if cutlass.const_expr(q < 4) else bc1) + Int32((q % 4) * row_bytes)
-                c = Int32(2 * q) + lchunk
-                pos = (c & Int32(8)) | ((c & Int32(7)) ^ lrow7)
-                a_addr_q = a_row_base + pos * Int32(16)
-                self._ws_kloop_step(
-                    gemm, bits, active, mb_count, chain, acc, a_addr_q, row_addr, lane,
-                    cw, lut_addr,
-                )
+            if cutlass.const_expr(
+                self.ws_grouped_a and bits == 4 and gemm.trellis_codebook == "mul1"
+                and "nomma" not in self.ws_exp and "nodecode" not in self.ws_exp
+            ):
+                # Each lane consumes two adjacent N16 records per K16. Gather
+                # a pair of K16 steps before decoding, keeping four independent
+                # shared loads and their predecessor shuffles in flight.
+                prev = (lane + Int32(31)) & Int32(31)
+                b_offset = (cw * Int32(64) + lane) * Int32(4)
+                for pair in cutlass.range_constexpr(4):
+                    bc = bc0 if cutlass.const_expr(pair < 2) else bc1
+                    row = bc + Int32((pair % 2) * 2 * row_bytes) + b_offset
+                    words = []
+                    neighbors = []
+                    for k in cutlass.range_constexpr(2):
+                        for j in cutlass.range_constexpr(2):
+                            words.append(ld_shared_u32(row + Int32(k * row_bytes + 128 * j)))
+                    for j in cutlass.range_constexpr(4):
+                        neighbors.append(cute.arch.shuffle_sync(words[j], prev))
+                    for k in cutlass.range_constexpr(2):
+                        q = 2 * pair + k
+                        c = Int32(2 * q) + lchunk
+                        pos = (c & Int32(8)) | ((c & Int32(7)) ^ lrow7)
+                        addr = a_row_base + pos * Int32(16)
+                        a_regs = []
+                        for mb in cutlass.range_constexpr(active):
+                            a_regs.append(ldmatrix_m8n8x4_b16(addr + Int32(4096 * mb)))
+                        for j in cutlass.range_constexpr(2):
+                            index = 2 * k + j
+                            frag = packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4(
+                                words[index], neighbors[index]
+                            )
+                            self._ws_mma_step(active, mb_count, pair % 2, j, acc, a_regs, frag)
+            else:
+                for q in cutlass.range_constexpr(8):
+                    chain = (q % 4) // 2
+                    row_addr = (bc0 if cutlass.const_expr(q < 4) else bc1) + Int32((q % 4) * row_bytes)
+                    c = Int32(2 * q) + lchunk
+                    pos = (c & Int32(8)) | ((c & Int32(7)) ^ lrow7)
+                    a_addr_q = a_row_base + pos * Int32(16)
+                    self._ws_kloop_step(
+                        gemm, bits, active, mb_count, chain, acc, a_addr_q, row_addr, lane,
+                        cw, lut_addr,
+                    )
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
             _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
