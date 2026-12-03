@@ -75,35 +75,47 @@ def test_checkpoint_projections(checkpoint, width, begin, input_format):
     encoded = _encode(x, input_format)
     expected = _reference(_decode(encoded, input_format, 8192).bfloat16(), local, planes)
     on_device = tuple(t.to(device) for t in planes)
-    source = encoded.to(device)
-    ids = local.to(device)
-    mapped = torch.tensor([1, 0], dtype=torch.uint32, device=device)
+    # Reuse the two official rows across a full 16-row MMA tile and its tail.
+    # Some experts occur in both tokens, so their groups occupy multiple tiles.
+    repeats = torch.arange(35) % len(x)
+    source = encoded[repeats].to(device)
+    ids = local[repeats].to(device)
+    permutation = torch.arange(len(repeats) - 1, -1, -1)
+    mapped = permutation.to(device=device, dtype=torch.uint32)
     for format in ("bf16", "nvfp4", "fp8"):
         program = compile_ergo_mxfp4_partials_aot(slice_width=width, input_format=input_format, format=format)
-        scratch = torch.empty(program.scratch_bytes(2)["scratch"], dtype=torch.uint8, device=device)
-        wanted = _encode(expected.flip(0), format)
+        scratch = torch.empty(program.scratch_bytes(len(repeats))["scratch"], dtype=torch.uint8, device=device)
+        wanted = _encode(expected[repeats[permutation]], format)
         output = torch.empty_like(wanted, device=device)
+
         def launch(row_map, out, count):
-            program.launch(source, ids, *on_device, row_map, out, scratch, scalars=(count, 2))
-        launch(mapped, output, 2)
+            program.launch(source, ids, *on_device, row_map, out, scratch, scalars=(count, len(repeats)))
+
+        launch(mapped, output, len(repeats))
         # A tensor-core K64 reduction can cross an output-code rounding tie.
         observed = _decode(output.cpu(), format, 8192)
         oracle = _decode(wanted, format, 8192)
         assert torch.isfinite(observed).all() and (observed != 0).any()
         assert torch.nn.functional.cosine_similarity(observed, oracle, dim=-1).amin() > 0.999
         one = torch.empty_like(output[:1])
-        for i in range(2):
+        for i in (0, 1, 15, 16, len(repeats) - 1):
             launch(mapped[i:i+1], one, 1)
             assert torch.equal(one, output[i:i+1])
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            launch(mapped, output, 2)
+            launch(mapped, output, len(repeats))
         before = output.clone()
         output.zero_()
         graph.replay()
         assert torch.equal(output, before)
         launch(mapped[:0], output, 0)
         assert torch.equal(output, before)
+        # Masked slots must overwrite stale wire bytes when a buffer is reused.
+        ids[permutation[0].item(), 0] = -1
+        launch(mapped[:1], one, 1)
+        assert one[0, 0].count_nonzero() == 0
+        assert torch.equal(one[0, 1:], before[0, 1:])
+        ids[permutation[0].item(), 0] = local[repeats[permutation[0]], 0].item()
 
 
 def _routed_reference(parts, scale, ids, gamma):
