@@ -120,7 +120,8 @@ class Case:
         self.g = geo.get("g")
         self.group = self.heads // self.kv_heads
         dev = "cuda"
-        gen = torch.Generator(device=dev).manual_seed(seed)
+        # Use a CPU generator so every GPU architecture (SM120, SM121, ...) tests the exact same fixture.
+        gen = torch.Generator(device="cpu").manual_seed(seed)
         self.layout = integer_record_layout(self.kv_heads, self.dim, self.dim, "i8", swa=kind == "swa")
         width = self.width = self.layout.record_bytes
         h, d = self.kv_heads, self.dim
@@ -130,8 +131,8 @@ class Case:
         packed = torch.empty(tokens, width, dtype=torch.uint8, device=dev)
         for start in range(0, tokens, 16384):
             n = min(16384, tokens - start)
-            k = (torch.randn(n, h, d, device=dev, generator=gen) * amplitude).bfloat16()
-            v = (torch.randn(n, h, d, device=dev, generator=gen) * 0.5).bfloat16()
+            k = (torch.randn(n, h, d, generator=gen).to(dev) * amplitude).bfloat16()
+            v = (torch.randn(n, h, d, generator=gen).to(dev) * 0.5).bfloat16()
             k[::17] *= 4
             v[::13] *= 0.05
             packed[start:start + n] = pack_gqa_record_torch(k, v, self.layout)
@@ -144,7 +145,7 @@ class Case:
             raise ValueError(fmt)
         self.packed = packed
         rows_max = conc * max_q
-        self.q = (torch.randn(rows_max, self.heads, d, device=dev, generator=gen) * amplitude).bfloat16()
+        self.q = (torch.randn(rows_max, self.heads, d, generator=gen).to(dev) * amplitude).bfloat16()
         self.out = torch.empty_like(self.q)
         self.rows_max = rows_max
         self.sms = torch.cuda.get_device_properties(0).multi_processor_count
@@ -152,7 +153,7 @@ class Case:
             pages = (ctx + 63) // 64
             self.pages = pages
             total = conc * pages
-            perm = (torch.randperm(total, device=dev, generator=gen) if shuffle_pages
+            perm = (torch.randperm(total, generator=gen).to(dev) if shuffle_pages
                     else torch.arange(total, device=dev))
             self.table = (perm.reshape(conc, pages) + page_bias).to(torch.int32).contiguous()
             self.cache = torch.empty((page_bias + total) * 64, width, dtype=packed.dtype, device=dev)
@@ -176,8 +177,8 @@ class Case:
                 self.ring[(page_bias + c) * ring_rows + prior % ring_rows] = packed[prior]
         if family.startswith("inkling2"):
             extent = self.extent = window if kind == "swa" else self.g.rel_extent
-            self.rel = (torch.randn(rows_max, self.heads, extent, device=dev, generator=gen) * 0.5).bfloat16()
-            self.sinks = torch.randn(rows_max, self.heads, device=dev, generator=gen)
+            self.rel = (torch.randn(rows_max, self.heads, extent, generator=gen).to(dev) * 0.5).bfloat16()
+            self.sinks = torch.randn(rows_max, self.heads, generator=gen).to(dev)
         self.program = self._compile()
         self.cap = int(self.program.geometry.get("max_splits", 1)) if self.program.geometry.get("per_row_splits") else 1
         self.scratch = torch.empty(self._scratch_bytes(), dtype=torch.uint8, device=dev)

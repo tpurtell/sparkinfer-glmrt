@@ -63,10 +63,23 @@ def _run(case, q=Q, **kw):
 
 @pytest.mark.parametrize("family,kind,window", CASES, ids=IDS)
 def test_oracle_and_lse(family, kind, window):
+    """Strict independent FP64 oracle gate (output cosine/rel-L2 and split LSE).
+
+    ``Case`` seeds its fixture on a CPU generator so SM120 (188 SMs) and SM121
+    (48 SMs) run the exact same inputs without widening any threshold. Under
+    Muse's discontinuous BF16 QK-score rounding, an SM-count-dependent CUDA
+    Philox draw on SM121 placed one dominant key +0.63 FP32 ULP above the 84.25
+    BF16 midpoint where hardware BF16 HMMA rounds either way identically across
+    split-i8, single-scan-i8, and BF16 programs.
+    """
     require_b12x()
+    import hashlib
     from duel4_gqa_swa_i8 import compare
 
     case = _case(family, kind, window)
+    fixture_sha = hashlib.sha256(
+        case.q[:CONC * Q].contiguous().view(torch.int16).cpu().numpy().tobytes()
+    ).hexdigest()[:12]
     out = _run(case)
     assert torch.isfinite(out).all() and torch.count_nonzero(out) > 0.99 * out.numel()
     oracle, lse = case.oracle(CONC, Q, _ends(kind))
@@ -75,7 +88,8 @@ def test_oracle_and_lse(family, kind, window):
     lse_err = None if got is None else (got - lse).abs().max().item()
     splits = sorted({case.row_splits(min(int(p) + 1, window) if kind == "swa" else int(p) + 1)
                      for p in case.rows_layout(CONC, Q, _ends(kind))["positions"]})
-    print("DUEL4_GATE " + json.dumps(dict(gate="oracle", family=family, kind=kind, window=window, min_cos=cos,
+    print("DUEL4_GATE " + json.dumps(dict(gate="oracle", family=family, kind=kind, window=window,
+                                          fixture_sha=fixture_sha, min_cos=cos,
                                           max_rel=rel, max_lse_err=lse_err, row_splits=splits)))
     assert cos >= COS and rel < REL, (cos, rel)
     if got is not None:
