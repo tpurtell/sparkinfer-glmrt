@@ -37,13 +37,51 @@ def _ld_global_f32_ordered(base_ptr: Int64, *, loc=None, ip=None) -> Float32:
     )
 
 
+def _f32_asm(text: str, *operands, loc=None, ip=None) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(value).ir_value(loc=loc, ip=ip) for value in operands],
+            text,
+            "=f" + ",f" * len(operands),
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _mul_rn(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    """Rounded product that is never contracted into a neighbouring add."""
+    return _f32_asm("mul.rn.f32 $0, $1, $2;", a, b, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _fma_rn(a: Float32, b: Float32, c: Float32, *, loc=None, ip=None) -> Float32:
+    return _f32_asm("fma.rn.f32 $0, $1, $2, $3;", a, b, c, loc=loc, ip=ip)
+
+
+def mhc_post_mix(pp, c0, c1, c2, c3, x, r0, r1, r2, r3):
+    """One stream of the post update, ``pp * x + sum_t c_t * r_t``, in FP32.
+
+    The operation order is spelled out (one rounded product, four fused
+    multiply-adds) so that every kernel that forms the update, standalone or
+    fused with the next pre, produces the same bits whatever the compiler
+    would contract on its own.
+    """
+    return _fma_rn(c3, r3, _fma_rn(c2, r2, _fma_rn(c1, r1, _fma_rn(pp, x, _mul_rn(c0, r0)))))
+
+
 class MHCPostVectorKernel:
     """Vectorized standalone mHC post: ``out = bf16(prev_post * x + prev_comb^T residual)``.
 
     Zero shared memory, zero barriers. Uses warp-coalesced ``lane < 20`` load +
     ``shuffle_sync`` for the 20 scalar mixing coefficients (4-byte safe alignment)
     and 128-bit ``v4.u32`` (or 64-bit ``v2.u32``) coalesced global loads/stores.
-    Arithmetic preserves strict left-to-right FP32 FMA order with IEEE BF16 RN rounding.
+    Arithmetic is ``mhc_post_mix`` (pinned FP32 operation order) with IEEE BF16 RN rounding.
     """
 
     def __init__(
@@ -265,22 +303,22 @@ class MHCPostVectorKernel:
         r2a, r2b = _bf16_lo(r2u), _bf16_hi(r2u)
         r3a, r3b = _bf16_lo(r3u), _bf16_hi(r3u)
         o0 = pack_f32x2_to_bfloat2(
-            pp0 * xa + pc00 * r0a + pc10 * r1a + pc20 * r2a + pc30 * r3a,
-            pp0 * xb + pc00 * r0b + pc10 * r1b + pc20 * r2b + pc30 * r3b,
+            mhc_post_mix(pp0, pc00, pc10, pc20, pc30, xa, r0a, r1a, r2a, r3a),
+            mhc_post_mix(pp0, pc00, pc10, pc20, pc30, xb, r0b, r1b, r2b, r3b),
         )
         o1 = pack_f32x2_to_bfloat2(
-            pp1 * xa + pc01 * r0a + pc11 * r1a + pc21 * r2a + pc31 * r3a,
-            pp1 * xb + pc01 * r0b + pc11 * r1b + pc21 * r2b + pc31 * r3b,
+            mhc_post_mix(pp1, pc01, pc11, pc21, pc31, xa, r0a, r1a, r2a, r3a),
+            mhc_post_mix(pp1, pc01, pc11, pc21, pc31, xb, r0b, r1b, r2b, r3b),
         )
         o2 = pack_f32x2_to_bfloat2(
-            pp2 * xa + pc02 * r0a + pc12 * r1a + pc22 * r2a + pc32 * r3a,
-            pp2 * xb + pc02 * r0b + pc12 * r1b + pc22 * r2b + pc32 * r3b,
+            mhc_post_mix(pp2, pc02, pc12, pc22, pc32, xa, r0a, r1a, r2a, r3a),
+            mhc_post_mix(pp2, pc02, pc12, pc22, pc32, xb, r0b, r1b, r2b, r3b),
         )
         o3 = pack_f32x2_to_bfloat2(
-            pp3 * xa + pc03 * r0a + pc13 * r1a + pc23 * r2a + pc33 * r3a,
-            pp3 * xb + pc03 * r0b + pc13 * r1b + pc23 * r2b + pc33 * r3b,
+            mhc_post_mix(pp3, pc03, pc13, pc23, pc33, xa, r0a, r1a, r2a, r3a),
+            mhc_post_mix(pp3, pc03, pc13, pc23, pc33, xb, r0b, r1b, r2b, r3b),
         )
         return o0, o1, o2, o3
 
 
-__all__ = ["MHCPostVectorKernel"]
+__all__ = ["MHCPostVectorKernel", "mhc_post_mix"]

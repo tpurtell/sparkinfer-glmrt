@@ -357,7 +357,7 @@ def compile_dsv4_mhc_post_aot(geometry: DSV4Geometry = FLASH):
         name="dsv4_mhc_post",
         operands=operands,
         scalars=(Scalar("rows"),),
-        key=(h, "vec64_pdl"),
+        key=(h, "vec64_pdl_pinned"),
         geometry={"hidden": h},
         doc=__doc__,
     )
