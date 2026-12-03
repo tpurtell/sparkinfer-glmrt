@@ -4358,37 +4358,50 @@ def _io_gather_i8_swa_chunk_p64(
         zero_smem_bytes(kv_dst_addr + io_lane * Int32(kv_smem_stride), num_bytes=record_bytes)
     cute.arch.sync_warp()
 
+    # The valid tokens are contiguous and lie in one 64-token page or straddle two.
     valid_cnt = popc_u32(valid_mask)
     valid_lo = ctz_u32(valid_mask) if valid_mask != Uint32(0) else Int32(0)
+    first_token = token_begin + valid_lo
+    logical_page = first_token // Int32(64)
+    in_page = first_token - logical_page * Int32(64)
+    head_cnt = Int32(64) - in_page
+    if head_cnt > valid_cnt:
+        head_cnt = valid_cnt
     if (cache_base & Int64(15)) == Int64(0):
         tx_bytes = valid_cnt * Int32(record_bytes)
         if io_lane == Int32(0):
             cute.arch.mbarrier_arrive_and_expect_tx(full_mbar_ptr, tx_bytes)
             if valid_cnt > Int32(0):
-                logical_page = token_begin // Int32(64)
-                in_page = token_begin - logical_page * Int32(64)
                 phys_page = Int64(Int32(page_table[row_table_offset + Int64(logical_page)]))
-                src = (
-                    cache_base
-                    + phys_page * Int64(64 * record_bytes)
-                    + Int64(in_page + valid_lo) * Int64(record_bytes)
-                )
                 cp_async_bulk_g2s_mbar(
                     kv_dst_addr + valid_lo * Int32(kv_smem_stride),
-                    src,
-                    tx_bytes,
+                    cache_base + phys_page * Int64(64 * record_bytes) + Int64(in_page) * Int64(record_bytes),
+                    head_cnt * Int32(record_bytes),
                     full_mbar_addr,
                 )
+                if head_cnt < valid_cnt:
+                    next_page = Int64(Int32(page_table[row_table_offset + Int64(logical_page) + Int64(1)]))
+                    cp_async_bulk_g2s_mbar(
+                        kv_dst_addr + (valid_lo + head_cnt) * Int32(kv_smem_stride),
+                        cache_base + next_page * Int64(64 * record_bytes),
+                        (valid_cnt - head_cnt) * Int32(record_bytes),
+                        full_mbar_addr,
+                    )
     else:
         if valid_cnt > Int32(0):
-            logical_page = token_begin // Int32(64)
-            in_page = token_begin - logical_page * Int32(64)
             phys_page = Int64(Int32(page_table[row_table_offset + Int64(logical_page)]))
-            page_src = cache_base + phys_page * Int64(64 * record_bytes)
+            head_src = cache_base + phys_page * Int64(64 * record_bytes) + Int64(in_page) * Int64(record_bytes)
+            tail_src = head_src
+            if head_cnt < valid_cnt:
+                next_page = Int64(Int32(page_table[row_table_offset + Int64(logical_page) + Int64(1)]))
+                tail_src = cache_base + next_page * Int64(64 * record_bytes)
             e = valid_lo
             end_e = valid_lo + valid_cnt
             while e < end_e:
-                src_e = page_src + Int64(in_page + e) * Int64(record_bytes)
+                rel_e = e - valid_lo
+                src_e = head_src + Int64(rel_e) * Int64(record_bytes)
+                if rel_e >= head_cnt:
+                    src_e = tail_src + Int64(rel_e - head_cnt) * Int64(record_bytes)
                 dst_e = kv_dst_addr + e * Int32(kv_smem_stride)
                 idx_w = io_lane
                 while idx_w < Int32(record_bytes // 4):
@@ -5126,9 +5139,17 @@ class _Hy4I8MlaForward:
         request, visible_begin, visible_end = _resolve_row_bounds(
             query_row, batch, cache_seqlens, cu_seqlens_q,
             singleton_requests=self.singleton_requests, window_size=self.window_size,
+            warp_probe=True,
         )
+        # Chunks of a windowed row start at its first visible token, so a full 512-token window
+        # is always 16 full chunks instead of 17 with two partial ones.
+        chunk_origin = Int32(0)
         first_chunk = visible_begin // Int32(self.bi)
         end_chunk = (visible_end + Int32(self.bi - 1)) // Int32(self.bi)
+        if cutlass.const_expr(self.window_size is not None):
+            chunk_origin = visible_begin
+            first_chunk = Int32(0)
+            end_chunk = (visible_end - visible_begin + Int32(self.bi - 1)) // Int32(self.bi)
         total_chunks = end_chunk - first_chunk
         if total_chunks < Int32(0):
             total_chunks = Int32(0)
@@ -5216,7 +5237,7 @@ class _Hy4I8MlaForward:
                         prod_phase = prod_phase ^ Int32(1)
             else:
                 for local_chunk in cutlass.range(chunk_count, unroll=1):
-                    token_begin = (split_first_chunk + Int32(local_chunk)) * Int32(self.bi)
+                    token_begin = chunk_origin + (split_first_chunk + Int32(local_chunk)) * Int32(self.bi)
                     cute.arch.mbarrier_wait(mbar_base + Int32(self.stages) + prod_slot, phase=prod_phase)
                     _io_gather_i8_swa_chunk_p64(
                         cache_base, page_table, row_table_offset,
@@ -5424,7 +5445,13 @@ class _Hy4Attention:
             self.fwd_h32 = None
             self.merge = None
         elif self.use_i8_decode_fast:
-            self.i8_has_h32 = (self.page_size == 1 and g.heads >= 32 and g.heads % 32 == 0 and self.splits > 1)
+            import os as _os
+            self._x_swa_hpb = int(_os.environ.get("B12X_X_SWA_HPB", "16"))
+            self._x_swa_splits = int(_os.environ.get("B12X_X_SWA_SPLITS", "4"))
+            self.i8_has_h32 = (
+                (self.page_size == 1 or self._x_swa_hpb == 32)
+                and g.heads >= 32 and g.heads % 32 == 0 and self.splits > 1
+            )
             self.i8_has_h16 = (not self.i8_has_h32) or (self.page_size == 1 and self.splits > 1)
             self.i8_fwd_h16 = (
                 _Hy4I8MlaForward(
@@ -5566,14 +5593,19 @@ class _Hy4Attention:
         elif cutlass.const_expr(self.use_i8_decode_fast):
             if rows > Int32(0):
                 max_i8_splits: cutlass.Constexpr = (
-                    4 if (self.page_size == 64 and self.splits >= 4) else self.splits
+                    min(self._x_swa_splits, self.splits) if (self.page_size == 64 and self.splits >= 4) else self.splits
                 )
                 eff = active_splits
                 if eff > Int32(max_i8_splits):
                     eff = Int32(max_i8_splits)
                 if eff < Int32(1):
                     eff = Int32(1)
-                if cutlass.const_expr(self.i8_has_h32):
+                if cutlass.const_expr(self.i8_has_h32 and not self.i8_has_h16):
+                    self.i8_fwd_h32(
+                        query, kv_cache, table, lengths, cu, out, lse_out, po, pl,
+                        scale_log2, page_table_width, rows, batch, eff, stream,
+                    )
+                elif cutlass.const_expr(self.i8_has_h32):
                     if eff <= Int32(1):
                         self.i8_fwd_h16(
                             query, kv_cache, table, lengths, cu, out, lse_out, po, pl,

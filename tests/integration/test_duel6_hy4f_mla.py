@@ -225,7 +225,7 @@ def test_compute_sanitizer_racecheck():
 
 def test_bench_table():
     """Interleaved timing table against ``B12X_DUEL6_BASELINE_SOURCE`` (the reference arm); this
-    tree is the candidate. ``B12X_DUEL6_OTHER_SOURCE`` adds a third arm."""
+    tree is the candidate. ``B12X_DUEL6_NEON_R1_SOURCE`` and ``B12X_DUEL6_FABLE_R1_SOURCE`` add the Round 1 arms."""
     _only("bench")
     base = os.environ.get("B12X_DUEL6_BASELINE_SOURCE")
     if not base:
@@ -233,9 +233,13 @@ def test_bench_table():
     from duel6_hy4f_mla import KINDS, drive
 
     roots = {"base": base}
-    if os.environ.get("B12X_DUEL6_OTHER_SOURCE"):
-        roots["other"] = os.environ["B12X_DUEL6_OTHER_SOURCE"]
+    for arm, variable in (("neon_r1", "B12X_DUEL6_NEON_R1_SOURCE"), ("fable_r1", "B12X_DUEL6_FABLE_R1_SOURCE")):
+        if os.environ.get(variable):
+            roots[arm] = os.environ[variable]
     roots["cand"] = str(ROOT)
+    for spec in filter(None, os.environ.get("B12X_DUEL6_KNOB_ARMS", "").split(";")):
+        arm, knobs = spec.split("=", 1)     # "name=NAME=value@NAME=value": this tree with knobs
+        roots[arm] = f"{ROOT}@{knobs}"
     output = Path(os.environ.get("B12X_DUEL6_OUTPUT", "/out/duel6-table.json"))
     kw = dict(pairs=int(os.environ.get("B12X_DUEL6_PAIRS", "7")))
     if os.environ.get("B12X_DUEL6_KINDS"):
