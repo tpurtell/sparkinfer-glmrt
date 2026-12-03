@@ -1405,7 +1405,7 @@ def test_ernie55_router_fp64_multiscale_ties_invariance_graph() -> None:
 
     # Bitwise invariance + tail NaN/-1 preservation across every dispatch regime boundary
     with _frozen("ernie55 router full invariance"):
-        for r in (2, 4, 8, 16, 17, 32, 33, 64, 80, 81, 128, 512, 1024, 1025, 2048, 2752, 4096):
+        for r in (2, 4, 8, 16, 17, 32, 33, 64, 65, 80, 81, 128, 129, 256, 257, 512, 513, 1024, 2048, 2752, 4096):
             rids.fill_(-1)
             rwts.fill_(float("nan"))
             rscr.fill_(float("nan"))
@@ -1415,8 +1415,8 @@ def test_ernie55_router_fp64_multiscale_ties_invariance_graph() -> None:
                 assert bool((rids[r:] == -1).all()) and bool(torch.isnan(rwts[r:]).all())
             assert torch.equal(rids[:1], ref1_ids) and torch.equal(rwts[:1], ref1_wts)
 
-        # Interior row parity against M=1
-        for check_row in (17, 79, 1024, 2751):
+        # Interior row parity against M=1 across all projection regimes
+        for check_row in (17, 65, 129, 257, 513, 1024, 2751):
             i1 = torch.empty((1, 10), dtype=torch.int32, device=dev)
             w1 = torch.empty((1, 10), dtype=torch.float32, device=dev)
             s1 = torch.empty((p_rtr.scratch_bytes(1)["scratch"] // 4,), dtype=torch.float32, device=dev)
@@ -1424,6 +1424,18 @@ def test_ernie55_router_fp64_multiscale_ties_invariance_graph() -> None:
             torch.cuda.synchronize(dev)
             assert torch.equal(i1, rids[check_row : check_row + 1])
             assert torch.equal(w1, rwts[check_row : check_row + 1])
+
+        # Exact all-equal tie-breaking (including -0.0 vs +0.0) must pick experts 0..9 in order
+        x_tie = torch.zeros((4, 4096), dtype=torch.bfloat16, device=dev)
+        w_tie = torch.zeros((512, 4096), dtype=torch.float32, device=dev)
+        b_tie = torch.full((512,), -1.0, dtype=torch.float32, device=dev)
+        b_tie[1::2] = -1.0  # r + b == 1.0 - 1.0 == +0.0; verify exact tie order across warps
+        s_tie = torch.arange(1, 513, dtype=torch.float32, device=dev)
+        p_rtr.launch(x_tie, w_tie, w_tie, b_tie, s_tie, rids, rwts, rscr, scalars=(4,))
+        torch.cuda.synchronize(dev)
+        expected_tie_ids = torch.arange(10, dtype=torch.int32, device=dev).unsqueeze(0).expand(4, 10)
+        assert torch.equal(rids[:4], expected_tie_ids)
+        torch.testing.assert_close(rwts[:4], s_tie[:10].unsqueeze(0).expand(4, 10) * 0.1, atol=1e-6, rtol=1e-6)
 
         # Multi-scale (40, 0.3, 1e-3) + adversarial exact/near ties + extreme cancellation (+-40 * (1 + 1e-5))
         scales_dim = torch.cat([
@@ -1462,8 +1474,8 @@ def test_ernie55_router_fp64_multiscale_ties_invariance_graph() -> None:
         assert torch.equal(rids[:64], c_ids)
         torch.testing.assert_close(rwts[:64], c_wts, atol=1e-6, rtol=1e-6)
 
-        # CUDA graph capture + mutation replay across small (16) and prefill (2752)
-        for r in (16, 2752):
+        # CUDA graph capture + mutation replay across small (16), mid (256, 512), and prefill (2752)
+        for r in (16, 256, 512, 2752):
             g = torch.cuda.CUDAGraph()
             s = torch.cuda.Stream()
             torch.cuda.synchronize(dev)
