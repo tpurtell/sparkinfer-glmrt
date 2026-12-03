@@ -20,8 +20,10 @@ from b12x._lib.intrinsics import (
     ld_global_v4_u32,
     pack_f32x2_to_bfloat2,
     st_global_f32,
+    shared_ptr_to_u32,
     st_global_v2_u32,
     st_global_v4_u32,
+    st_shared_v4_f32,
 )
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
@@ -40,6 +42,11 @@ _ERNIE_HIDDEN = 4096
 _ERNIE_SPLITS = 64
 _ERNIE_PARTIAL_THREADS = 256
 _ERNIE_FINALIZE_THREADS = 256
+# The projection stages a micro-batch's streams in SMEM as FP32 (the BF16 values, widened once
+# by the thread that loaded them): [buffer, 8 rows, 4 streams] rows of 64 columns, padded to
+# 68 so that each row starts 16-byte aligned on its own bank offset.
+_STAGE_ROW_BYTES = 68 * 4
+_STAGE_BUF_BYTES = 8 * _MHC_MULT * _STAGE_ROW_BYTES
 
 
 @dsl_user_op
@@ -61,6 +68,26 @@ def _ld_global_nc_v4_f32(base_ptr: Int64, *, loc=None, ip=None):
         Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
         Float32(llvm.extractvalue(T.f32(), result, [2], loc=loc, ip=ip)),
         Float32(llvm.extractvalue(T.f32(), result, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ld_shared_v2_f32(addr: Int32, *, loc=None, ip=None):
+    """Load two adjacent FP32 from shared memory (8-byte aligned) with one instruction."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Int32(addr).ir_value(loc=loc, ip=ip)],
+        "ld.shared.v2.f32 {$0, $1}, [$2];",
+        "=f,=f,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
     )
 
 
@@ -101,7 +128,6 @@ def _bar_sync_named(bar_id: int, num_threads: int, *, loc=None, ip=None) -> None
 @lru_cache(maxsize=16)
 def _ernie_partial_storage_cls(fn_streams: int, r_stages: int, include_sq: bool = False):
     fn_stride = 65  # 2*32 + 1: spreads STS banks across mix blocks
-    r_u32_stride = 33
     out_stride = 29
 
     class ErniePrePartialStorage:
@@ -113,7 +139,7 @@ def _ernie_partial_storage_cls(fn_streams: int, r_stages: int, include_sq: bool 
             16,
         ],
         "s_r": cute.struct.Align[
-            cute.struct.MemRange[Uint32, int(r_stages) * 8 * _MHC_MULT * r_u32_stride],
+            cute.struct.MemRange[Float32, int(r_stages) * _STAGE_BUF_BYTES // 4],
             16,
         ],
         "s_out": cute.struct.Align[
@@ -128,6 +154,15 @@ def _ernie_partial_storage_cls(fn_streams: int, r_stages: int, include_sq: bool 
         ]
     ErniePrePartialStorage.__annotations__ = ann
     return cute.struct(ErniePrePartialStorage)
+
+
+@cute.jit
+def _stage_words(row_addr: Int32, u0: Uint32, u1: Uint32, u2: Uint32, u3: Uint32) -> None:
+    """Widen four packed BF16x2 words (8 columns) and stage them at ``row_addr``."""
+    st_shared_v4_f32(row_addr, _bf16_lo(u0), _bf16_hi(u0), _bf16_lo(u1), _bf16_hi(u1))
+    st_shared_v4_f32(
+        row_addr + Int32(16), _bf16_lo(u2), _bf16_hi(u2), _bf16_lo(u3), _bf16_hi(u3)
+    )
 
 
 @cute.jit
@@ -197,7 +232,7 @@ def _copy_fn_stage_to_regs(
 
 @cute.jit
 def _reduce_microbatch_partials(
-    s_r: cute.Tensor,
+    lane_addr: Int32,
     fn_reg: cute.Tensor,
     acc: cute.Tensor,
     s_out: cute.Tensor,
@@ -206,10 +241,21 @@ def _reduce_microbatch_partials(
     warp: Int32,
     lane: Int32,
 ) -> None:
-    """Accumulate 8 tokens x 24 mixes from SMEM residuals and scatter into ``s_out``."""
-    for mi in cutlass.range_constexpr(8):
+    """Accumulate 8 tokens x 24 mixes from the staged streams and scatter into ``s_out``.
+
+    ``lane_addr`` is the SMEM address of this lane's column pair in row 0 of buffer ``buf_idx``.
+    Every row of the buffer is staged (rows past the launch as zeros), so all 8 are
+    accumulated without a per-row test. The lane ends holding row ``lane >> 2``, mix
+    ``lane & 3`` of its warp's three; it accumulates row ``slot ^ (lane >> 2)`` in accumulator
+    ``slot``, which makes the first three butterfly levels of the reduction plain adds of
+    slot ``k`` with the partner lane's slot ``k + half`` (the same row in both lanes).
+    """
+    fold = lane >> Int32(2)
+    row_addr = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), Int32)
+    for slot in cutlass.range_constexpr(8):
+        row_addr[slot] = lane_addr + (Int32(slot) ^ fold) * Int32(_MHC_MULT * _STAGE_ROW_BYTES)
         for j in cutlass.range_constexpr(3):
-            acc[mi, j] = Float32(0.0)
+            acc[slot, j] = Float32(0.0)
     for s_id in cutlass.range_constexpr(_MHC_MULT):
         f0a = fn_reg[s_id, 0]
         f0b = fn_reg[s_id, 1]
@@ -217,13 +263,11 @@ def _reduce_microbatch_partials(
         f1b = fn_reg[s_id, 3]
         f2a = fn_reg[s_id, 4]
         f2b = fn_reg[s_id, 5]
-        for mi in cutlass.range_constexpr(8):
-            if mi < live_mb:
-                u = s_r[buf_idx, mi, s_id, lane]
-                ra, rb = _bf16_lo(u), _bf16_hi(u)
-                acc[mi, 0] = acc[mi, 0] + f0a * ra + f0b * rb
-                acc[mi, 1] = acc[mi, 1] + f1a * ra + f1b * rb
-                acc[mi, 2] = acc[mi, 2] + f2a * ra + f2b * rb
+        for slot in cutlass.range_constexpr(8):
+            ra, rb = _ld_shared_v2_f32(row_addr[slot] + Int32(s_id * _STAGE_ROW_BYTES))
+            acc[slot, 0] = acc[slot, 0] + f0a * ra + f0b * rb
+            acc[slot, 1] = acc[slot, 1] + f1a * ra + f1b * rb
+            acc[slot, 2] = acc[slot, 2] + f2a * ra + f2b * rb
     reduced_val = _warp_reduce_scatter_24(acc, lane)
     j_out = lane & Int32(3)
     mi_out = lane >> Int32(2)
@@ -253,33 +297,25 @@ def _ernie_finalize_storage_cls(threads: int):
 
 @cute.jit
 def _warp_reduce_scatter_24(acc: cute.Tensor, lane: Int32) -> Float32:
-    """Reduce-scatter 24 [8, 3] values into lane = (mi << 2) | j (j < 3) in 24 SHFL.BFLY ops."""
-    b4 = (lane & Int32(16)) != Int32(0)
+    """Reduce-scatter 24 [8 slots, 3] values into lane = (row << 2) | j (j < 3) in 24 SHFL.BFLY ops.
+
+    Slot ``k`` of a lane holds row ``k ^ (lane >> 2)``: at each of the first three levels a
+    lane keeps its low half of the slots and adds the partner lane's high half, which is the
+    same rows there. Each row's sum is the balanced butterfly tree over the 32 lanes.
+    """
     s1 = cute.make_rmem_tensor(cute.make_layout((12,), stride=(1,)), Float32)
     for k in cutlass.range_constexpr(12):
-        lo_val = acc[k // 3, k % 3]
-        hi_val = acc[(12 + k) // 3, (12 + k) % 3]
-        send = lo_val if b4 else hi_val
-        keep = hi_val if b4 else lo_val
-        s1[k] = keep + Float32(cute.arch.shuffle_sync_bfly(send, offset=16))
+        s1[k] = acc[k // 3, k % 3] + Float32(
+            cute.arch.shuffle_sync_bfly(acc[(12 + k) // 3, (12 + k) % 3], offset=16)
+        )
 
-    b3 = (lane & Int32(8)) != Int32(0)
     s2 = cute.make_rmem_tensor(cute.make_layout((6,), stride=(1,)), Float32)
     for k in cutlass.range_constexpr(6):
-        lo_val = s1[k]
-        hi_val = s1[6 + k]
-        send = lo_val if b3 else hi_val
-        keep = hi_val if b3 else lo_val
-        s2[k] = keep + Float32(cute.arch.shuffle_sync_bfly(send, offset=8))
+        s2[k] = s1[k] + Float32(cute.arch.shuffle_sync_bfly(s1[6 + k], offset=8))
 
-    b2 = (lane & Int32(4)) != Int32(0)
     s3 = cute.make_rmem_tensor(cute.make_layout((3,), stride=(1,)), Float32)
     for k in cutlass.range_constexpr(3):
-        lo_val = s2[k]
-        hi_val = s2[3 + k]
-        send = lo_val if b2 else hi_val
-        keep = hi_val if b2 else lo_val
-        s3[k] = keep + Float32(cute.arch.shuffle_sync_bfly(send, offset=4))
+        s3[k] = s2[k] + Float32(cute.arch.shuffle_sync_bfly(s2[3 + k], offset=4))
 
     b1 = (lane & Int32(2)) != Int32(0)
     send0 = s3[0] if b1 else s3[2]
@@ -373,33 +409,45 @@ class ErnieMhcPrePartialKernel:
         bx, by, _ = cute.arch.block_idx()
         split = Int32(bx if const_expr(self.split_first) else by)
         m_tile0 = Int32(by if const_expr(self.split_first) else bx)
+        smem = cutlass_utils.SmemAllocator()
+        storage = smem.allocate(self.storage_cls())
+        self.body(
+            storage, r_addr, fn_addr, partials_addr, num_tokens, m_tiles_total, grid_m, split, m_tile0
+        )
+
+    def storage_cls(self):
+        return _ernie_partial_storage_cls(self.fn_streams, self.r_stages)
+
+    @cute.jit
+    def body(
+        self,
+        storage,
+        r_addr: Int64,
+        fn_addr: Int64,
+        partials_addr: Int64,
+        num_tokens: Int32,
+        m_tiles_total: Int32,
+        grid_m: Int32,
+        split: Int32,
+        m_tile0: Int32,
+    ):
+        """One CTA of the projection: column split ``split``, row tiles ``m_tile0 + k * grid_m``."""
         tidx = Int32(cute.arch.thread_idx()[0])
         warp = tidx >> Int32(5)
         lane = tidx & Int32(31)
 
         h_base = Int64(split * 64)
         fn_stride = 65
-        r_u32_stride = 33
         out_stride = 29
 
-        smem = cutlass_utils.SmemAllocator()
-        storage = smem.allocate(_ernie_partial_storage_cls(self.fn_streams, self.r_stages))
         s_fn = storage.s_fn.get_tensor(
             cute.make_layout(
                 (self.fn_streams, _MIXES, fn_stride),
                 stride=(_MIXES * fn_stride, fn_stride, 1),
             )
         )
-        s_r = storage.s_r.get_tensor(
-            cute.make_layout(
-                (self.r_stages, 8, _MHC_MULT, r_u32_stride),
-                stride=(
-                    8 * _MHC_MULT * r_u32_stride,
-                    _MHC_MULT * r_u32_stride,
-                    r_u32_stride,
-                    1,
-                ),
-            )
+        s_r_addr = shared_ptr_to_u32(
+            storage.s_r.get_tensor(cute.make_layout((1,), stride=(1,))).iterator
         )
         s_out = storage.s_out.get_tensor(
             cute.make_layout(
@@ -432,6 +480,11 @@ class ErnieMhcPrePartialKernel:
         s_id0_p = row_p & Int32(3)
         mi0_p = row_p >> Int32(2)
         m_start0 = m_tile0 * Int32(8)
+        # Rows past the launch are staged as zeros: the reduction accumulates all 8 rows.
+        u0 = Uint32(0)
+        u1 = Uint32(0)
+        u2 = Uint32(0)
+        u3 = Uint32(0)
         if m_start0 + mi0_p < num_tokens:
             tok0 = Int64(m_start0 + mi0_p)
             r_off0 = (
@@ -441,11 +494,8 @@ class ErnieMhcPrePartialKernel:
                 + Int64(q0_p * 8)
             ) * Int64(2)
             u0, u1, u2, u3 = ld_global_v4_u32(r_addr + r_off0)
-            ub0 = q0_p * Int32(4)
-            s_r[0, mi0_p, s_id0_p, ub0] = u0
-            s_r[0, mi0_p, s_id0_p, ub0 + Int32(1)] = u1
-            s_r[0, mi0_p, s_id0_p, ub0 + Int32(2)] = u2
-            s_r[0, mi0_p, s_id0_p, ub0 + Int32(3)] = u3
+        stage_addr = s_r_addr + row_p * Int32(_STAGE_ROW_BYTES) + q0_p * Int32(32)
+        _stage_words(stage_addr, u0, u1, u2, u3)
 
         cute.arch.sync_threads()
 
@@ -474,21 +524,26 @@ class ErnieMhcPrePartialKernel:
                 next_m = m_tile + grid_m
                 next_start = next_m * Int32(8)
                 mi_n = tidx >> Int32(5)
-                if next_m < m_tiles_total and next_start + mi_n < num_tokens:
+                if next_m < m_tiles_total:
                     has_next = Int32(1)
-                    q_n = tidx & Int32(7)
-                    s_id_n = (tidx >> Int32(3)) & Int32(3)
-                    tok_n = Int64(next_start + mi_n)
-                    r_off_n = (
-                        tok_n * Int64(_MHC_MULT * _ERNIE_HIDDEN)
-                        + Int64(s_id_n) * Int64(_ERNIE_HIDDEN)
-                        + h_base
-                        + Int64(q_n * 8)
-                    ) * Int64(2)
-                    nu0, nu1, nu2, nu3 = ld_global_v4_u32(r_addr + r_off_n)
+                    if next_start + mi_n < num_tokens:
+                        q_n = tidx & Int32(7)
+                        s_id_n = (tidx >> Int32(3)) & Int32(3)
+                        tok_n = Int64(next_start + mi_n)
+                        r_off_n = (
+                            tok_n * Int64(_MHC_MULT * _ERNIE_HIDDEN)
+                            + Int64(s_id_n) * Int64(_ERNIE_HIDDEN)
+                            + h_base
+                            + Int64(q_n * 8)
+                        ) * Int64(2)
+                        nu0, nu1, nu2, nu3 = ld_global_v4_u32(r_addr + r_off_n)
             else:
                 if m_tile != m_tile0:
                     mi_c = tidx >> Int32(5)
+                    u0 = Uint32(0)
+                    u1 = Uint32(0)
+                    u2 = Uint32(0)
+                    u3 = Uint32(0)
                     if mi_c < live_mb:
                         q_c = tidx & Int32(7)
                         s_id_c = (tidx >> Int32(3)) & Int32(3)
@@ -500,33 +555,28 @@ class ErnieMhcPrePartialKernel:
                             + Int64(q_c * 8)
                         ) * Int64(2)
                         u0, u1, u2, u3 = ld_global_v4_u32(r_addr + r_off_m)
-                        ub_c = q_c * Int32(4)
-                        s_r[0, mi_c, s_id_c, ub_c] = u0
-                        s_r[0, mi_c, s_id_c, ub_c + Int32(1)] = u1
-                        s_r[0, mi_c, s_id_c, ub_c + Int32(2)] = u2
-                        s_r[0, mi_c, s_id_c, ub_c + Int32(3)] = u3
+                    _stage_words(stage_addr, u0, u1, u2, u3)
                     cute.arch.sync_threads()
 
-            _reduce_microbatch_partials(s_r, fn_reg, acc, s_out, buf, live_mb, warp, lane)
+            lane_addr = s_r_addr + buf * Int32(_STAGE_BUF_BYTES) + lane * Int32(8)
+            _reduce_microbatch_partials(lane_addr, fn_reg, acc, s_out, buf, live_mb, warp, lane)
 
             if warp < live_mb:
-                u0 = s_r[buf, warp, 0, lane]
-                u1 = s_r[buf, warp, 1, lane]
-                u2 = s_r[buf, warp, 2, lane]
-                u3 = s_r[buf, warp, 3, lane]
-                sq_val = _warp_allreduce_sum(_sq_quad_u32(u0, u1, u2, u3))
+                sq_addr = lane_addr + warp * Int32(_MHC_MULT * _STAGE_ROW_BYTES)
+                r0a, r0b = _ld_shared_v2_f32(sq_addr)
+                r1a, r1b = _ld_shared_v2_f32(sq_addr + Int32(_STAGE_ROW_BYTES))
+                r2a, r2b = _ld_shared_v2_f32(sq_addr + Int32(2 * _STAGE_ROW_BYTES))
+                r3a, r3b = _ld_shared_v2_f32(sq_addr + Int32(3 * _STAGE_ROW_BYTES))
+                sq_val = _warp_allreduce_sum(
+                    r0a * r0a + r0b * r0b + r1a * r1a + r1b * r1b
+                    + r2a * r2a + r2b * r2b + r3a * r3a + r3b * r3b
+                )
                 if lane == Int32(0):
                     s_out[buf, warp, Int32(0)] = sq_val
             if const_expr(self.double_buf):
                 if has_next != Int32(0):
                     nbuf = Int32(1) - buf
-                    mi_s = tidx >> Int32(5)
-                    s_id_s = (tidx >> Int32(3)) & Int32(3)
-                    ub_s = (tidx & Int32(7)) * Int32(4)
-                    s_r[nbuf, mi_s, s_id_s, ub_s] = nu0
-                    s_r[nbuf, mi_s, s_id_s, ub_s + Int32(1)] = nu1
-                    s_r[nbuf, mi_s, s_id_s, ub_s + Int32(2)] = nu2
-                    s_r[nbuf, mi_s, s_id_s, ub_s + Int32(3)] = nu3
+                    _stage_words(stage_addr + nbuf * Int32(_STAGE_BUF_BYTES), nu0, nu1, nu2, nu3)
 
             cute.arch.sync_threads()
 
@@ -552,7 +602,7 @@ class ErnieMhcPostPreV2PartialKernel:
 
     Processes 16 tokens per CTA step: Stage A uses 64-bit ``ld_global_v2_u32`` /
     ``st_global_v2_u32`` across all 256 threads (16 tokens x 16 chunks), stores
-    ``residual_out``, populates ``s_r[2, 8, 4, 33]``, and computes ``sq_val`` in
+    ``residual_out``, stages the rounded values widened to FP32, and computes ``sq_val`` in
     registers. Stage B runs both 8-token ``_warp_reduce_scatter_24`` passes out
     of SMEM with zero extra global reads and only 2 barriers per 16 tokens.
     """
@@ -564,10 +614,16 @@ class ErnieMhcPostPreV2PartialKernel:
         split_first: bool = False,
         use_pdl: bool = True,
         fn_stages: int = 2,
+        tile_rows: int = 16,
     ):
         self.max_m_tiles = int(max_m_tiles)
         if self.max_m_tiles < 0:
             raise ValueError(f"max_m_tiles must be non-negative, got {self.max_m_tiles}")
+        # Rows per CTA step: 16 (two micro-batches), or 8 so that a short launch spreads its
+        # micro-batches over more CTAs instead of running them in sequence.
+        self.tile_rows = int(tile_rows)
+        if self.tile_rows not in (8, 16):
+            raise ValueError(f"tile_rows must be 8 or 16, got {self.tile_rows}")
         self.split_first = bool(split_first)
         self.use_pdl = bool(use_pdl)
         self.fn_stages = int(fn_stages)
@@ -589,7 +645,7 @@ class ErnieMhcPostPreV2PartialKernel:
         stream: cuda.CUstream,
     ):
         if num_tokens > Int32(0):
-            m_tiles_total = (num_tokens + Int32(15)) // Int32(16)
+            m_tiles_total = (num_tokens + Int32(self.tile_rows - 1)) // Int32(self.tile_rows)
             grid_m = m_tiles_total
             if const_expr(self.max_m_tiles > 0):
                 if grid_m > Int32(self.max_m_tiles):
@@ -634,35 +690,51 @@ class ErnieMhcPostPreV2PartialKernel:
         bx, by, _ = cute.arch.block_idx()
         split = Int32(bx if const_expr(self.split_first) else by)
         m_tile0 = Int32(by if const_expr(self.split_first) else bx)
+        smem = cutlass_utils.SmemAllocator()
+        storage = smem.allocate(self.storage_cls())
+        self.body(
+            storage, x_addr, r_addr, pp_addr, pc_addr, fn_addr, partials_addr, r_out_addr,
+            num_tokens, m_tiles_total, grid_m, split, m_tile0,
+        )
+
+    def storage_cls(self):
+        return _ernie_partial_storage_cls(self.fn_streams, 2, include_sq=True)
+
+    @cute.jit
+    def body(
+        self,
+        storage,
+        x_addr: Int64,
+        r_addr: Int64,
+        pp_addr: Int64,
+        pc_addr: Int64,
+        fn_addr: Int64,
+        partials_addr: Int64,
+        r_out_addr: Int64,
+        num_tokens: Int32,
+        m_tiles_total: Int32,
+        grid_m: Int32,
+        split: Int32,
+        m_tile0: Int32,
+    ):
+        """One CTA of the fused update + projection: column split ``split``, row tiles
+        ``m_tile0 + k * grid_m`` of ``tile_rows`` rows."""
         tidx = Int32(cute.arch.thread_idx()[0])
         warp = tidx >> Int32(5)
         lane = tidx & Int32(31)
 
         h_base = Int64(split * 64)
         fn_stride = 65
-        r_u32_stride = 33
         out_stride = 29
 
-        smem = cutlass_utils.SmemAllocator()
-        storage = smem.allocate(
-            _ernie_partial_storage_cls(self.fn_streams, 2, include_sq=True)
-        )
         s_fn = storage.s_fn.get_tensor(
             cute.make_layout(
                 (self.fn_streams, _MIXES, fn_stride),
                 stride=(_MIXES * fn_stride, fn_stride, 1),
             )
         )
-        s_r = storage.s_r.get_tensor(
-            cute.make_layout(
-                (2, 8, _MHC_MULT, r_u32_stride),
-                stride=(
-                    8 * _MHC_MULT * r_u32_stride,
-                    _MHC_MULT * r_u32_stride,
-                    r_u32_stride,
-                    1,
-                ),
-            )
+        s_r_addr = shared_ptr_to_u32(
+            storage.s_r.get_tensor(cute.make_layout((1,), stride=(1,))).iterator
         )
         s_out = storage.s_out.get_tensor(
             cute.make_layout(
@@ -704,16 +776,16 @@ class ErnieMhcPostPreV2PartialKernel:
         tok_in_mb = tok_loc & Int32(7)
         half_warp = lane >> Int32(4)
         q2 = lane & Int32(15)
-        u0_off = q2 * Int32(2)
-        u1_off = u0_off + Int32(1)
+        # This thread's four columns of its row: rows are [micro-batch, row in it, stream].
+        stage_addr = s_r_addr + tok_loc * Int32(_MHC_MULT * _STAGE_ROW_BYTES) + q2 * Int32(16)
         shfl_base = half_warp * Int32(16)
 
         m_tile = m_tile0
         while m_tile < m_tiles_total:
-            tile_start = m_tile * Int32(16)
+            tile_start = m_tile * Int32(self.tile_rows)
             live_tile = num_tokens - tile_start
-            if live_tile > Int32(16):
-                live_tile = Int32(16)
+            if live_tile > Int32(self.tile_rows):
+                live_tile = Int32(self.tile_rows)
 
             in_bounds_w = tok_loc < live_tile
             c_pc = Float32(0.0)
@@ -748,6 +820,15 @@ class ErnieMhcPostPreV2PartialKernel:
             pc32 = Float32(cute.arch.shuffle_sync(c_pc, shfl_base + Int32(14)))
             pc33 = Float32(cute.arch.shuffle_sync(c_pc, shfl_base + Int32(15)))
 
+            # Rows past the launch are staged as zeros: the reduction accumulates all 8 rows.
+            o0a = Uint32(0)
+            o1a = Uint32(0)
+            o2a = Uint32(0)
+            o3a = Uint32(0)
+            o0b = Uint32(0)
+            o1b = Uint32(0)
+            o2b = Uint32(0)
+            o3b = Uint32(0)
             sq_val = Float32(0.0)
             if in_bounds_w:
                 tok = Int64(tile_start + tok_loc)
@@ -781,16 +862,23 @@ class ErnieMhcPostPreV2PartialKernel:
                 st_global_v2_u32(ro_base + Int64(2) * h_bytes, o2a, o2b)
                 st_global_v2_u32(ro_base + Int64(3) * h_bytes, o3a, o3b)
 
-                s_r[mb_post, tok_in_mb, 0, u0_off] = o0a
-                s_r[mb_post, tok_in_mb, 0, u1_off] = o0b
-                s_r[mb_post, tok_in_mb, 1, u0_off] = o1a
-                s_r[mb_post, tok_in_mb, 1, u1_off] = o1b
-                s_r[mb_post, tok_in_mb, 2, u0_off] = o2a
-                s_r[mb_post, tok_in_mb, 2, u1_off] = o2b
-                s_r[mb_post, tok_in_mb, 3, u0_off] = o3a
-                s_r[mb_post, tok_in_mb, 3, u1_off] = o3b
-
                 sq_val = _sq_quad_u32(o0a, o1a, o2a, o3a) + _sq_quad_u32(o0b, o1b, o2b, o3b)
+
+            st_shared_v4_f32(
+                stage_addr, _bf16_lo(o0a), _bf16_hi(o0a), _bf16_lo(o0b), _bf16_hi(o0b)
+            )
+            st_shared_v4_f32(
+                stage_addr + Int32(_STAGE_ROW_BYTES),
+                _bf16_lo(o1a), _bf16_hi(o1a), _bf16_lo(o1b), _bf16_hi(o1b),
+            )
+            st_shared_v4_f32(
+                stage_addr + Int32(2 * _STAGE_ROW_BYTES),
+                _bf16_lo(o2a), _bf16_hi(o2a), _bf16_lo(o2b), _bf16_hi(o2b),
+            )
+            st_shared_v4_f32(
+                stage_addr + Int32(3 * _STAGE_ROW_BYTES),
+                _bf16_lo(o3a), _bf16_hi(o3a), _bf16_lo(o3b), _bf16_hi(o3b),
+            )
 
             for shift in cutlass.range_constexpr(4):
                 sq_val = sq_val + Float32(cute.arch.shuffle_sync_bfly(sq_val, offset=1 << shift))
@@ -800,14 +888,15 @@ class ErnieMhcPostPreV2PartialKernel:
             cute.arch.sync_threads()
 
             mb_i = Int32(0)
-            while mb_i < Int32(2):
+            while mb_i < Int32(self.tile_rows // 8):
                 mb_start = tile_start + mb_i * Int32(8)
                 if mb_start < num_tokens:
                     live_mb = num_tokens - mb_start
                     if live_mb > Int32(8):
                         live_mb = Int32(8)
                     _reduce_microbatch_partials(
-                        s_r, fn_reg, acc, s_out, mb_i, live_mb, warp, lane
+                        s_r_addr + mb_i * Int32(_STAGE_BUF_BYTES) + lane * Int32(8),
+                        fn_reg, acc, s_out, mb_i, live_mb, warp, lane,
                     )
                     if warp < live_mb and lane == Int32(0):
                         s_out[mb_i, warp, Int32(0)] = s_sq[mb_i, warp]
@@ -816,7 +905,7 @@ class ErnieMhcPostPreV2PartialKernel:
             cute.arch.sync_threads()
 
             mb_w = Int32(0)
-            while mb_w < Int32(2):
+            while mb_w < Int32(self.tile_rows // 8):
                 mb_start = tile_start + mb_w * Int32(8)
                 if mb_start < num_tokens:
                     live_mb = num_tokens - mb_start
@@ -927,12 +1016,35 @@ class ErnieMhcPreFinalizeKernel:
         y_addr: Int64,
     ):
         tok = Int64(cute.arch.block_idx()[0])
+        smem = cutlass_utils.SmemAllocator()
+        storage = smem.allocate(self.storage_cls())
+        self.body(
+            storage, tok, r_addr, partials_addr, scale_addr, base_addr, norm_addr,
+            post_addr, comb_addr, y_addr,
+        )
+
+    def storage_cls(self):
+        return _ernie_finalize_storage_cls(self.threads)
+
+    @cute.jit
+    def body(
+        self,
+        storage,
+        tok: Int64,
+        r_addr: Int64,
+        partials_addr: Int64,
+        scale_addr: Int64,
+        base_addr: Int64,
+        norm_addr: Int64,
+        post_addr: Int64,
+        comb_addr: Int64,
+        y_addr: Int64,
+    ):
+        """One CTA of the finalizer: row ``tok`` of the launch's row chunk."""
         tidx = Int32(cute.arch.thread_idx()[0])
         warp = tidx >> Int32(5)
         lane = tidx & Int32(31)
 
-        smem = cutlass_utils.SmemAllocator()
-        storage = smem.allocate(_ernie_finalize_storage_cls(self.threads))
         s_part = storage.partials.get_tensor(cute.make_layout((_PARTIALS,), stride=(1,)))
         s_norm = storage.norm_sums.get_tensor(cute.make_layout((self.nwarps,), stride=(1,)))
 
@@ -1148,7 +1260,220 @@ class ErnieMhcPreFinalizeKernel:
             )
 
 
+class ErnieMhcPreStepKernel:
+    """The finalizer of one row chunk and the projection of the next chunk in one launch.
+
+    A row chunk's finalizer reads what the projection of the same chunk wrote; the projection
+    of the next chunk depends on neither. Launched as two kernels they run one after the
+    other. Here both are CTAs of one grid (projection CTAs first, so they stay resident while
+    the short finalizer CTAs pass through the remaining slots), and the grid as a whole keeps
+    the stream's PDL chain: every CTA waits for the launch before, and the launch after starts
+    its reads once the projection CTAs have signalled and the finalizer CTAs have exited.
+    Each role is the standalone kernel's body, so a row has the standalone bits.
+    """
+
+    def __init__(self, project: ErnieMhcPrePartialKernel, finish: ErnieMhcPreFinalizeKernel):
+        if not (project.use_pdl and finish.use_pdl) or project.split_first:
+            raise ValueError("step roles must use PDL with rows-major projection grids")
+        if project.max_m_tiles <= 0:
+            raise ValueError("the step projection needs a tile cap")
+        if finish.threads != _ERNIE_PARTIAL_THREADS:
+            raise ValueError(f"the step finalizer must use {_ERNIE_PARTIAL_THREADS} threads")
+        self.project = project
+        self.finish = finish
+
+    @cute.jit
+    def __call__(
+        self,
+        done_residual: cute.Pointer,
+        done_partials: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        post: cute.Pointer,
+        comb: cute.Pointer,
+        y: cute.Pointer,
+        done_tokens: Int32,
+        residual: cute.Pointer,
+        fn: cute.Pointer,
+        partials: cute.Pointer,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        m_tiles_total = (num_tokens + Int32(7)) // Int32(8)
+        grid_m = m_tiles_total
+        if grid_m > Int32(self.project.max_m_tiles):
+            grid_m = Int32(self.project.max_m_tiles)
+        project_ctas = grid_m * Int32(_ERNIE_SPLITS)
+        self.kernel(
+            Int64(done_residual.toint()),
+            Int64(done_partials.toint()),
+            Int64(scale.toint()),
+            Int64(base.toint()),
+            Int64(norm.toint()),
+            Int64(post.toint()),
+            Int64(comb.toint()),
+            Int64(y.toint()),
+            Int64(residual.toint()),
+            Int64(fn.toint()),
+            Int64(partials.toint()),
+            num_tokens,
+            m_tiles_total,
+            grid_m,
+            project_ctas,
+        ).launch(
+            grid=(project_ctas + done_tokens, 1, 1),
+            block=(_ERNIE_PARTIAL_THREADS, 1, 1),
+            use_pdl=True,
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        done_r_addr: Int64,
+        done_partials_addr: Int64,
+        scale_addr: Int64,
+        base_addr: Int64,
+        norm_addr: Int64,
+        post_addr: Int64,
+        comb_addr: Int64,
+        y_addr: Int64,
+        r_addr: Int64,
+        fn_addr: Int64,
+        partials_addr: Int64,
+        num_tokens: Int32,
+        m_tiles_total: Int32,
+        grid_m: Int32,
+        project_ctas: Int32,
+    ):
+        bx = Int32(cute.arch.block_idx()[0])
+        smem = cutlass_utils.SmemAllocator()
+        project_storage = smem.allocate(self.project.storage_cls())
+        finish_storage = smem.allocate(self.finish.storage_cls())
+        if bx < project_ctas:
+            self.project.body(
+                project_storage, r_addr, fn_addr, partials_addr, num_tokens, m_tiles_total,
+                grid_m, bx & Int32(_ERNIE_SPLITS - 1), bx >> Int32(6),
+            )
+        else:
+            self.finish.body(
+                finish_storage, Int64(bx - project_ctas), done_r_addr, done_partials_addr,
+                scale_addr, base_addr, norm_addr, post_addr, comb_addr, y_addr,
+            )
+
+
+class ErnieMhcPostPreStepKernel:
+    """``ErnieMhcPreStepKernel`` for the fused program: the finalizer of one row chunk with the
+    stream update + projection of the next chunk."""
+
+    def __init__(self, project: ErnieMhcPostPreV2PartialKernel, finish: ErnieMhcPreFinalizeKernel):
+        if not (project.use_pdl and finish.use_pdl) or project.split_first:
+            raise ValueError("step roles must use PDL with rows-major projection grids")
+        if project.max_m_tiles <= 0 or project.tile_rows != 16:
+            raise ValueError("the step projection needs a tile cap and 16-row tiles")
+        if finish.threads != _ERNIE_PARTIAL_THREADS:
+            raise ValueError(f"the step finalizer must use {_ERNIE_PARTIAL_THREADS} threads")
+        self.project = project
+        self.finish = finish
+
+    @cute.jit
+    def __call__(
+        self,
+        done_residual: cute.Pointer,
+        done_partials: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        post: cute.Pointer,
+        comb: cute.Pointer,
+        y: cute.Pointer,
+        done_tokens: Int32,
+        x: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        prev_comb: cute.Pointer,
+        fn: cute.Pointer,
+        partials: cute.Pointer,
+        residual_out: cute.Pointer,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        m_tiles_total = (num_tokens + Int32(15)) // Int32(16)
+        grid_m = m_tiles_total
+        if grid_m > Int32(self.project.max_m_tiles):
+            grid_m = Int32(self.project.max_m_tiles)
+        project_ctas = grid_m * Int32(_ERNIE_SPLITS)
+        self.kernel(
+            Int64(done_residual.toint()),
+            Int64(done_partials.toint()),
+            Int64(scale.toint()),
+            Int64(base.toint()),
+            Int64(norm.toint()),
+            Int64(post.toint()),
+            Int64(comb.toint()),
+            Int64(y.toint()),
+            Int64(x.toint()),
+            Int64(residual.toint()),
+            Int64(prev_post.toint()),
+            Int64(prev_comb.toint()),
+            Int64(fn.toint()),
+            Int64(partials.toint()),
+            Int64(residual_out.toint()),
+            num_tokens,
+            m_tiles_total,
+            grid_m,
+            project_ctas,
+        ).launch(
+            grid=(project_ctas + done_tokens, 1, 1),
+            block=(_ERNIE_PARTIAL_THREADS, 1, 1),
+            use_pdl=True,
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        done_r_addr: Int64,
+        done_partials_addr: Int64,
+        scale_addr: Int64,
+        base_addr: Int64,
+        norm_addr: Int64,
+        post_addr: Int64,
+        comb_addr: Int64,
+        y_addr: Int64,
+        x_addr: Int64,
+        r_addr: Int64,
+        pp_addr: Int64,
+        pc_addr: Int64,
+        fn_addr: Int64,
+        partials_addr: Int64,
+        r_out_addr: Int64,
+        num_tokens: Int32,
+        m_tiles_total: Int32,
+        grid_m: Int32,
+        project_ctas: Int32,
+    ):
+        bx = Int32(cute.arch.block_idx()[0])
+        smem = cutlass_utils.SmemAllocator()
+        project_storage = smem.allocate(self.project.storage_cls())
+        finish_storage = smem.allocate(self.finish.storage_cls())
+        if bx < project_ctas:
+            self.project.body(
+                project_storage, x_addr, r_addr, pp_addr, pc_addr, fn_addr, partials_addr,
+                r_out_addr, num_tokens, m_tiles_total, grid_m,
+                bx & Int32(_ERNIE_SPLITS - 1), bx >> Int32(6),
+            )
+        else:
+            self.finish.body(
+                finish_storage, Int64(bx - project_ctas), done_r_addr, done_partials_addr,
+                scale_addr, base_addr, norm_addr, post_addr, comb_addr, y_addr,
+            )
+
+
 __all__ = [
+    "ErnieMhcPostPreStepKernel",
+    "ErnieMhcPreStepKernel",
     "ErnieMhcPrePartialKernel",
     "ErnieMhcPostPreV2PartialKernel",
     "ErnieMhcPreFinalizeKernel",
