@@ -6654,6 +6654,11 @@ class _Hy4I8MlaMicroForward(_Hy4I8MlaForward):
         self.q_scale_f32_count = self.hpb
         self.kv_smem_stride = self.record_bytes
         self.num_threads = 256
+        # The per-chunk (max, sum) exchange rows. An i8:bf16 record ends in 8 B of alignment padding
+        # and its SMEM budget is spent, so the 16 rows go, as two 8 B halves each, into the padding
+        # of the 32 staged records; a record without padding (i8:i8) leaves room for 256 B of storage.
+        self.reduce_in_pad = int(kv_layout.pad_bytes) >= 8 and int(kv_layout.unaligned_bytes) % 8 == 0
+        self.reduce_pad_offset = int(kv_layout.unaligned_bytes)
 
     def _storage(self):
         class StorageMicro:
@@ -6663,6 +6668,7 @@ class _Hy4I8MlaMicroForward(_Hy4I8MlaForward):
             "kv": cute.struct.Align[cute.struct.MemRange[Uint8, self.stages * self.bi * self.kv_smem_stride], 128],
             "qk_part": cute.struct.Align[cute.struct.MemRange[Float32, self.qk_part_f32_count], 128],
             "q_scale": cute.struct.Align[cute.struct.MemRange[Float32, self.q_scale_f32_count], 16],
+            "reduce": cute.struct.Align[cute.struct.MemRange[Float32, 4 if self.reduce_in_pad else 64], 16],
             "tok_mask": cute.struct.Align[cute.struct.MemRange[Uint32, 4], 16],
             "io_meta": cute.struct.Align[cute.struct.MemRange[Int32, 24], 16],
             "sq": cute.struct.Align[cute.struct.MemRange[Int32, 128], 16],
@@ -7086,11 +7092,25 @@ class _Hy4I8MlaMicroForward(_Hy4I8MlaForward):
                 lsum0 = lsum0 + cute.arch.shuffle_sync_bfly(lsum0, offset=off)
                 lsum1 = lsum1 + cute.arch.shuffle_sync_bfly(lsum1, offset=off)
             if ltid == Int32(0):
-                st_shared_v4_f32(reduce_addr + cand_half * Int32(1024) + gid * Int32(16), lmax0, lsum0, lmax1, lsum1)
+                if cutlass.const_expr(self.reduce_in_pad):
+                    pad_w = kv_buf + (cand_half * Int32(16) + gid * Int32(2)) * Int32(self.kv_smem_stride) + Int32(self.reduce_pad_offset)
+                    st_shared_v2_f32(pad_w, lmax0, lsum0)
+                    st_shared_v2_f32(pad_w + Int32(self.kv_smem_stride), lmax1, lsum1)
+                else:
+                    st_shared_v4_f32(reduce_addr + (cand_half * Int32(8) + gid) * Int32(16), lmax0, lsum0, lmax1, lsum1)
         cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
 
-        m0a, s0a, m1a, s1a = ld_shared_v4_f32(reduce_addr + gid * Int32(16))
-        m0b, s0b, m1b, s1b = ld_shared_v4_f32(reduce_addr + Int32(1024) + gid * Int32(16))
+        m0a, s0a, m1a, s1a = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+        m0b, s0b, m1b, s1b = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+        if cutlass.const_expr(self.reduce_in_pad):
+            pad_r = kv_buf + gid * Int32(2 * self.kv_smem_stride) + Int32(self.reduce_pad_offset)
+            m0a, s0a = ld_shared_v2_f32(pad_r)
+            m1a, s1a = ld_shared_v2_f32(pad_r + Int32(self.kv_smem_stride))
+            m0b, s0b = ld_shared_v2_f32(pad_r + Int32(16 * self.kv_smem_stride))
+            m1b, s1b = ld_shared_v2_f32(pad_r + Int32(17 * self.kv_smem_stride))
+        else:
+            m0a, s0a, m1a, s1a = ld_shared_v4_f32(reduce_addr + gid * Int32(16))
+            m0b, s0b, m1b, s1b = ld_shared_v4_f32(reduce_addr + (Int32(8) + gid) * Int32(16))
         bmax0 = fmax_f32(m0a, m0b)
         bmax1 = fmax_f32(m1a, m1b)
         bsum0 = (
@@ -7315,10 +7335,7 @@ class _Hy4I8MlaMicroForward(_Hy4I8MlaForward):
         st = smem.allocate(self._storage())
         kv_base_addr = shared_ptr_to_u32(st.kv.data_ptr())
         qk_part_addr = shared_ptr_to_u32(st.qk_part.data_ptr())
-        # The per-chunk (max, sum) exchange has no storage of its own: each of the two warps that
-        # sums the partial scores posts its (max, sum) rows in a slot it has itself just consumed
-        # (slots 2 and 3), clear of the probability rows that follow in slots 0 and 1.
-        reduce_addr = qk_part_addr + Int32(2048)
+        reduce_addr = shared_ptr_to_u32(st.reduce.data_ptr())
         q_scale_addr = shared_ptr_to_u32(st.q_scale.data_ptr())
         tok_mask_base_addr = shared_ptr_to_u32(st.tok_mask.data_ptr())
         meta = shared_ptr_to_u32(st.io_meta.data_ptr())
