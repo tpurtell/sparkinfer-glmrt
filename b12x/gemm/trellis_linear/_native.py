@@ -1324,6 +1324,20 @@ class NativeTrellisLinear:
                 self._decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
 
     @cute.jit
+    def call_static_prefill(self, inputs: cute.Tensor, payload: cute.Tensor,
+                            scales: cute.Tensor, output: cute.Tensor,
+                            rows: Int32, rotation_id: Int32, cta_limit: Int32,
+                            stream: cuda.CUstream):
+        # A single 128x64 K128-fold arithmetic path for every admitted row.
+        # Grid size, masks, and tile ownership may vary; the K fold never does.
+        if rows > Int32(0) and rows <= Int32(self.max_rows) and rotation_id == Int32(0) and cta_limit > Int32(0):
+            tiles = ((rows + Int32(_PREFILL_BM - 1)) // Int32(_PREFILL_BM)) * Int32(self.n // _PREFILL_BN)
+            self.multiply_prefill(inputs, payload, scales, output, rows, rotation_id).launch(
+                grid=(min(tiles, max(Int32(1), cta_limit // Int32(4))), 1, 1),
+                block=(_PREFILL_CONSUMER_THREADS + _PREFILL_PRODUCER_THREADS, 1, 1),
+                min_blocks_per_mp=1, stream=stream)
+
+    @cute.jit
     def _decode(self, inputs: cute.Tensor, payload: cute.Tensor,
                 scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
                 rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream):

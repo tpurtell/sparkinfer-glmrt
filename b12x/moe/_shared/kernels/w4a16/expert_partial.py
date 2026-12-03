@@ -86,11 +86,57 @@ def decode_fp4(code: Uint32):
     return value
 
 
-class ExpertPartial:
-    def __init__(self, width, topk, format, rotated=True):
-        self.width, self.topk, self.format = width, topk, format
-        self.rotated = rotated
+class PartialWriter:
+    """Store four consecutive columns per lane. Eight lanes own one K32 group."""
+
+    def __init__(self, width, format):
+        self.width, self.format = width, format
         self.stride = partial_row_bytes(width, format)
+
+    @cute.jit
+    def store(self, values, out, pair, col, lane, mask=0xFFFFFFFF):
+        base = pair * Int64(self.stride)
+        if cutlass.const_expr(self.format == "bf16"):
+            base = pair * Int64(self.width)
+            for j in cutlass.range_constexpr(4):
+                out[base + col + Int64(j)] = BFloat16(values[j])
+        else:
+            amax = Float32(0.0)
+            for j in cutlass.range_constexpr(4):
+                amax = cutlass.max(amax, cute.math.abs(values[j]))
+            for shift in cutlass.range_constexpr(2 if self.format == "nvfp4" else 3):
+                amax = cutlass.max(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << shift, mask=mask))
+            scale, code = Float32(1.0), Uint32(0)
+            if cutlass.const_expr(self.format == "nvfp4"):
+                if amax > Float32(0.0):
+                    code = cvt_f32_to_e4m3(div_rn_f32(amax, Float32(6.0)))
+                    scale = cvt_e4m3_to_f32_via_f16(code)
+                    if scale < Float32(2.0 ** -9):
+                        scale, code = Float32(2.0 ** -9), Uint32(1)
+                for j in cutlass.range_constexpr(2):
+                    packed = _fp4_pair(div_rn_f32(values[j * 2], scale),
+                                       div_rn_f32(values[j * 2 + 1], scale))
+                    if amax == Float32(0.0):
+                        packed = Uint32(0)
+                    out[base + col // Int64(2) + Int64(j)] = Uint8(packed)
+                if lane % Int32(4) == Int32(0):
+                    out[base + Int64(self.width // 2) + col // Int64(16)] = Uint8(code)
+            else:
+                if amax > Float32(0.0):
+                    scale, code = fp8_scale(amax)
+                for j in cutlass.range_constexpr(4):
+                    value = cvt_f32_to_e4m3(div_rn_f32(values[j], scale))
+                    if amax == Float32(0.0):
+                        value = Uint32(0)
+                    out[base + col + Int64(j)] = Uint8(value)
+                if lane % Int32(8) == Int32(0):
+                    out[base + Int64(self.width) + col // Int64(32)] = Uint8(code)
+
+
+class ExpertPartial(PartialWriter):
+    def __init__(self, width, topk, format, rotated=True):
+        super().__init__(width, format)
+        self.topk, self.rotated = topk, rotated
         self.hadamard = W4A16TopKSumKernel(topk=topk, hidden_size=width,
             element_dtype="fp16", full_rotation=True, num_experts=1)
 
@@ -131,42 +177,7 @@ class ExpertPartial:
             else:
                 for j in cutlass.range_constexpr(4):
                     values[j] = Float32(fc2[(row * Int64(self.topk) + Int64(route)) * Int64(self.width) + col + Int64(j)])
-            base = (Int64(region) * Int64(self.topk) + Int64(route)) * Int64(self.stride)
-            if cutlass.const_expr(self.format == "bf16"):
-                base = (Int64(region) * Int64(self.topk) + Int64(route)) * Int64(self.width)
-                for j in cutlass.range_constexpr(4):
-                    out[base + col + Int64(j)] = BFloat16(values[j])
-            else:
-                amax = Float32(0.0)
-                for j in cutlass.range_constexpr(4):
-                    amax = cutlass.max(amax, cute.math.abs(values[j]))
-                for shift in cutlass.range_constexpr(2 if self.format == "nvfp4" else 3):
-                    amax = cutlass.max(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << shift))
-                scale, code = Float32(1.0), Uint32(0)
-                if cutlass.const_expr(self.format == "nvfp4"):
-                    if amax > Float32(0.0):
-                        code = cvt_f32_to_e4m3(div_rn_f32(amax, Float32(6.0)))
-                        scale = cvt_e4m3_to_f32_via_f16(code)
-                        if scale < Float32(2.0 ** -9):
-                            scale, code = Float32(2.0 ** -9), Uint32(1)
-                    for j in cutlass.range_constexpr(2):
-                        packed = _fp4_pair(div_rn_f32(values[j * 2], scale),
-                                           div_rn_f32(values[j * 2 + 1], scale))
-                        if amax == Float32(0.0):
-                            packed = Uint32(0)
-                        out[base + col // Int64(2) + Int64(j)] = Uint8(packed)
-                    if lane % Int32(4) == Int32(0):
-                        out[base + Int64(self.width // 2) + col // Int64(16)] = Uint8(code)
-                else:
-                    if amax > Float32(0.0):
-                        scale, code = fp8_scale(amax)
-                    for j in cutlass.range_constexpr(4):
-                        value = cvt_f32_to_e4m3(div_rn_f32(values[j], scale))
-                        if amax == Float32(0.0):
-                            value = Uint32(0)
-                        out[base + col + Int64(j)] = Uint8(value)
-                    if lane % Int32(8) == Int32(0):
-                        out[base + Int64(self.width) + col // Int64(32)] = Uint8(code)
+            self.store(values, out, Int64(region) * Int64(self.topk) + Int64(route), col, lane)
 
 
 def compile_expert_partial_aot(*, width=4096, topk=8, format, rotated=True):

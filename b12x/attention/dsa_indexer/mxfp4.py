@@ -15,9 +15,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint16, Uint32
-from cutlass.cutlass_dsl import T, dsl_user_op
-from cutlass._mlir.dialects import llvm
+from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
 
 from ..._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from ..._lib.intrinsics import (
@@ -31,6 +29,7 @@ from ..._lib.intrinsics import (
     ld_shared_u32,
     ldmatrix_m8n8x4_b16,
     mma_m16n8k16_f32_bf16,
+    mma_m16n8k64_mxfp4,
     shared_ptr_to_u32,
     pow2_ceil_ue8m0,
     u32_as_f32,
@@ -402,40 +401,6 @@ class _PagedScore:
             tile_start += cutlass.min(grid_stride, end - tile_start)
 
 
-@dsl_user_op
-def _mxfp4_mma(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb, *, loc=None, ip=None):
-    """Packed E2M1 m16n8k64 with two UE8M0 group scales per operand row."""
-    operands = [Uint32(v).ir_value(loc=loc, ip=ip) for v in (a0, a1, a2, a3, b0, b1)]
-    for scale in (sfa, sfb):
-        operands.extend(
-            (
-                Uint32(scale).ir_value(loc=loc, ip=ip),
-                Uint16(0).ir_value(loc=loc, ip=ip),
-                Uint16(0).ir_value(loc=loc, ip=ip),
-            )
-        )
-    operands.extend(Float32(v).ir_value(loc=loc, ip=ip) for v in (d0, d1, d2, d3))
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32()] * 4),
-        operands,
-        """
-        mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0
-        {$0,$1,$2,$3}, {$4,$5,$6,$7}, {$8,$9}, {$0,$1,$2,$3},
-        {$10}, {$11,$12}, {$13}, {$14,$15};
-        """,
-        "=f,=f,=f,=f,r,r,r,r,r,r,r,h,h,r,h,h,0,1,2,3",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return tuple(
-        Float32(llvm.extractvalue(T.f32(), result, [i], loc=loc, ip=ip))
-        for i in range(4)
-    )
-
-
 @cute.jit
 def _packed_word(data: cute.Tensor, offset: Int64):
     return ld_global_nc_u32(get_ptr_as_int64(data, offset))
@@ -629,7 +594,7 @@ class _TensorCorePagedScore(_PagedScore):
                     b0 = _packed_word(q, qb + byte_col)
                     b1 = _packed_word(q, qb + byte_col + Int64(16))
                     sfb = _scale_pair(qs, qsb + Int64(kstep * 2))
-                d0, d1, d2, d3 = _mxfp4_mma(
+                d0, d1, d2, d3 = mma_m16n8k64_mxfp4(
                     d0,
                     d1,
                     d2,
