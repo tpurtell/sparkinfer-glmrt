@@ -46,7 +46,7 @@ class VectorizedRms:
             for element in cutlass.range_constexpr(4):
                 col=tid*4+Int32(block*512+element)
                 if col<Int32(self.width):
-                    out[base+Int64(col)]=_mul(Float32(gamma[col]),_mul(inv,Float32(x[base+Int64(col)]))).to(BFloat16)
+                    out[base+Int64(col)]=_mul(Float32(gamma[col]),_mul(inv,Float32(x[base+Int64(col)]))).to(out.element_type)
 
 
 def compile_vectorized_vision_rms_aot(*,width):
