@@ -4731,8 +4731,7 @@ class _Hy4I8MlaForward:
         sm_p_wg_addr: Int32,
         warp_id: Int32,
         lane: Int32,
-        sc0_all,
-        sc1_all,
+        c0: Int32,
     ):
         """QK of both head groups over this warp's K half; returns the full scores of the warp's
         own head group (heads gid and gid + 8, candidates c0 and c0 + 1).
@@ -4750,10 +4749,9 @@ class _Hy4I8MlaForward:
         nope_b: cutlass.Constexpr = self.q_nope_hg_bytes
         rope_b: cutlass.Constexpr = self.q_rope_hg_bytes
         zp_word = ld_shared_u32(cand_row_addr + Int32(self.kv_layout.latent_zps_offset) + qk_half * Int32(4))
-        s0_lo = sc0_all[0] if qk_half == Int32(0) else sc0_all[2]
-        s0_hi = sc0_all[1] if qk_half == Int32(0) else sc0_all[3]
-        s1_lo = sc1_all[0] if qk_half == Int32(0) else sc1_all[2]
-        s1_hi = sc1_all[1] if qk_half == Int32(0) else sc1_all[3]
+        sc_off = Int32(self.kv_layout.latent_scales_offset) + qk_half * Int32(8)
+        s0_lo, s0_hi = ld_shared_v2_u32(kv_buf + c0 * Int32(self.kv_smem_stride) + sc_off)
+        s1_lo, s1_hi = ld_shared_v2_u32(kv_buf + (c0 + Int32(1)) * Int32(self.kv_smem_stride) + sc_off)
         s0_words = (s0_lo, s0_hi)
         s1_words = (s1_lo, s1_hi)
         qa0 = Float32(0.0)
@@ -5025,19 +5023,19 @@ class _Hy4I8MlaForward:
         else:
             # hpb=32, bi=32: warps 0..3 own hg=0, warps 4..7 own hg=1 from the softmax on.
             hg = qk_group
-            sc0_0, sc0_1, sc0_2, sc0_3 = ld_shared_v4_u32(kv_buf + c0 * Int32(self.kv_smem_stride) + sc_base)
-            sc1_0, sc1_1, sc1_2, sc1_3 = ld_shared_v4_u32(kv_buf + (c0 + Int32(1)) * Int32(self.kv_smem_stride) + sc_base)
-            sc0_all = (sc0_0, sc0_1, sc0_2, sc0_3)
-            sc1_all = (sc1_0, sc1_1, sc1_2, sc1_3)
             if cutlass.const_expr(self.qk_share):
                 # K-shared QK: warp >> 2 picks a K half (4 latent groups and half the RoPE dims).
                 # Each warp widens the codes of its 8 candidates once and uses them for both
                 # head groups; the half-sums of the other head group go to the partner warp.
                 qk0, qk1, qk2, qk3 = self._qk_shared_2hg(
                     kv_buf, cand_row_addr, q_nope_addr, q_rope_addr, q_scale_addr, sm_p_wg_addr,
-                    warp_id, lane, sc0_all, sc1_all,
+                    warp_id, lane, c0,
                 )
-            else:
+            sc0_0, sc0_1, sc0_2, sc0_3 = ld_shared_v4_u32(kv_buf + c0 * Int32(self.kv_smem_stride) + sc_base)
+            sc1_0, sc1_1, sc1_2, sc1_3 = ld_shared_v4_u32(kv_buf + (c0 + Int32(1)) * Int32(self.kv_smem_stride) + sc_base)
+            sc0_all = (sc0_0, sc0_1, sc0_2, sc0_3)
+            sc1_all = (sc1_0, sc1_1, sc1_2, sc1_3)
+            if cutlass.const_expr(not self.qk_share):
                 q_rope_hg = q_rope_addr + hg * Int32(self.q_rope_hg_bytes)
                 q_nope_hg = q_nope_addr + hg * Int32(self.q_nope_hg_bytes)
                 qs_base = q_scale_addr + (hg * Int32(16) + gid) * Int32(4)
