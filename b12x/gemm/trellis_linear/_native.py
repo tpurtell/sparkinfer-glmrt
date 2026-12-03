@@ -1065,6 +1065,7 @@ class NativeTrellisLinear:
             and not self.compact_head
         )
         self.body_waves = os.environ.get("B12X_DUEL10_BODY_WAVES", "") if self.n % 128 == 0 and self.n >= 384 else ""
+        self.prefill_direct_handoff = os.environ.get("B12X_DUEL10_MP_HANDOFF", "") == "direct"
         self.wide_prefill = None
         if self.prefill_128_body and self.max_rows > 64:
             from ._prefill_wide import WidePrefillK8K6
@@ -2642,7 +2643,7 @@ class NativeTrellisLinear:
                     nb64 = task % n_tiles
                 stage_cnt = self._prefill_produce_tile(p_tid, base, x_ptr, payload_ptr, rows, m0, nb64, stage_cnt)
                 task += step
-            if cutlass.const_expr(self.bits in (6, 8)):
+            if cutlass.const_expr(self.bits in (6, 8) and not self.prefill_direct_handoff):
                 if stage_cnt > Int32(0):
                     _cp_async_wait_n(0)
                     last_pair = (stage_cnt - Int32(1)) & Int32(1)
@@ -2704,7 +2705,7 @@ class NativeTrellisLinear:
                     payloads[2].iterator.toint(), payloads[3].iterator.toint())
                 stage_cnt = self._prefill_produce_tile(p_tid, base, x_ptr, payload_ptr, rows, m0, nb64, stage_cnt)
                 task += step
-            if cutlass.const_expr(self.bits in (6, 8)):
+            if cutlass.const_expr(self.bits in (6, 8) and not self.prefill_direct_handoff):
                 if stage_cnt > Int32(0):
                     _cp_async_wait_n(0)
                     last_pair = (stage_cnt - Int32(1)) & Int32(1)
@@ -2877,7 +2878,7 @@ class NativeTrellisLinear:
                     smem_a_base, sub * self.ws_stage_bytes + 3 * 2048,
                     x_kb_base, 3 * 32 * self.k * 2 + sub * 64, sz3,
                 )
-                _cp_async_commit()
+                _cp_async_mbar_arrive_noinc(bar_full + Int32(sub * 8))
                 for t in cutlass.range_constexpr(4):
                     wa = Uint32(0)
                     wb = Uint32(0)
@@ -2931,7 +2932,6 @@ class NativeTrellisLinear:
                                 out_b2[t],
                                 out_b3[t],
                             )
-                _cp_async_wait_n(0)
                 _mbar_arrive(bar_full + Int32(sub * 8))
             step_k128 += Int32(1)
         return step_k128
@@ -3250,7 +3250,7 @@ class NativeTrellisLinear:
         step = Int32(cute.arch.grid_dim()[0])
         if tid == Int32(0):
             for s in cutlass.range_constexpr(_WS_STAGES):
-                _mbar_init(bar_full + Int32(8 * s), Int32(_WS_PRODUCER_THREADS))
+                _mbar_init(bar_full + Int32(8 * s), Int32(2 * _WS_PRODUCER_THREADS))
                 _mbar_init(bar_empty + Int32(8 * s), Int32(_WS_CONSUMER_THREADS))
             _fence_mbar_init()
         cute.arch.sync_threads()
@@ -3372,7 +3372,7 @@ class NativeTrellisLinear:
         step = Int32(cute.arch.grid_dim()[0])
         if tid == Int32(0):
             for s in cutlass.range_constexpr(_WS_STAGES):
-                _mbar_init(bar_full + Int32(8 * s), Int32(_WS_PRODUCER_THREADS))
+                _mbar_init(bar_full + Int32(8 * s), Int32(2 * _WS_PRODUCER_THREADS))
                 _mbar_init(bar_empty + Int32(8 * s), Int32(_WS_CONSUMER_THREADS))
             _fence_mbar_init()
         cute.arch.sync_threads()
@@ -4135,7 +4135,10 @@ class NativeTrellisLinear:
                         b0, b1 = _f16x2_to_bf16x2(b0), _f16x2_to_bf16x2(b1)
                         b2, b3 = _f16x2_to_bf16x2(b2), _f16x2_to_bf16x2(b3)
                     _st_shared_v4_u32_offset(sw_pair, k16_in_64 * 4 * w_tile_bytes, b0, b1, b2, b3)
-            if stage_cnt > Int32(0):
+            if cutlass.const_expr(self.prefill_direct_handoff):
+                _cp_async_wait_n(0)
+                _mbar_arrive(bf_pair)
+            elif stage_cnt > Int32(0):
                 _cp_async_wait_n(1)
                 _mbar_arrive(prev_pair_bf)
             if kb + Int32(1) < num_kb:
@@ -4167,8 +4170,12 @@ class NativeTrellisLinear:
                         b0, b1 = _f16x2_to_bf16x2(b0), _f16x2_to_bf16x2(b1)
                         b2, b3 = _f16x2_to_bf16x2(b2), _f16x2_to_bf16x2(b3)
                     _st_shared_v4_u32_offset(sw_pair, stage_bytes + k16_in_64 * 4 * w_tile_bytes, b0, b1, b2, b3)
-            _cp_async_wait_n(1)
-            _mbar_arrive(bf_pair)
+            if cutlass.const_expr(self.prefill_direct_handoff):
+                _cp_async_wait_n(0)
+                _mbar_arrive(bf_pair + Int32(8))
+            else:
+                _cp_async_wait_n(1)
+                _mbar_arrive(bf_pair)
             for k16_in_64 in cutlass.range_constexpr(4):
                 off1 = (4 + k16_in_64) * 1536
                 w_s1[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off1)
@@ -4333,7 +4340,10 @@ class NativeTrellisLinear:
                         b0, b1 = _f16x2_to_bf16x2(b0), _f16x2_to_bf16x2(b1)
                         b2, b3 = _f16x2_to_bf16x2(b2), _f16x2_to_bf16x2(b3)
                     _st_shared_v4_u32_offset(sw_pair, k16_in_64 * 4 * w_tile_bytes, b0, b1, b2, b3)
-            if stage_cnt > Int32(0):
+            if cutlass.const_expr(self.prefill_direct_handoff):
+                _cp_async_wait_n(0)
+                _mbar_arrive(bf_pair)
+            elif stage_cnt > Int32(0):
                 _cp_async_wait_n(1)
                 _mbar_arrive(prev_pair_bf)
             if kb + Int32(1) < num_kb:
@@ -4362,8 +4372,12 @@ class NativeTrellisLinear:
                         b0, b1 = _f16x2_to_bf16x2(b0), _f16x2_to_bf16x2(b1)
                         b2, b3 = _f16x2_to_bf16x2(b2), _f16x2_to_bf16x2(b3)
                     _st_shared_v4_u32_offset(sw_pair, stage_bytes + k16_in_64 * 4 * w_tile_bytes, b0, b1, b2, b3)
-            _cp_async_wait_n(1)
-            _mbar_arrive(bf_pair)
+            if cutlass.const_expr(self.prefill_direct_handoff):
+                _cp_async_wait_n(0)
+                _mbar_arrive(bf_pair + Int32(8))
+            else:
+                _cp_async_wait_n(1)
+                _mbar_arrive(bf_pair)
             for k16_in_64 in cutlass.range_constexpr(4):
                 v0, v1 = _ld_global_nc_v2_u32_offset(p0_cur, (4 + k16_in_64) * 2048)
                 w_s1[k16_in_64, 0], w_s1[k16_in_64, 1] = v0, v1
