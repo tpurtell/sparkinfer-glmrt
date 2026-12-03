@@ -19,11 +19,9 @@ import torch
 from cutlass import Int32, Int64, const_expr
 
 from b12x.norm.mhc._ernie_kernels import (
-    ErnieMhcPostPreStepKernel,
     ErnieMhcPostPreV2PartialKernel,
     ErnieMhcPreFinalizeKernel,
     ErnieMhcPrePartialKernel,
-    ErnieMhcPreStepKernel,
 )
 from b12x.norm.mhc._head_cute import MhcHeadKernel
 
@@ -68,7 +66,7 @@ class _Pre:
     def __init__(
         self,
         *,
-        max_m_tiles: int = 11,
+        max_m_tiles: int = 8,
         fn_stages: int = 2,
         double_buf: bool = True,
         finalize_threads: int = 288,
@@ -76,10 +74,6 @@ class _Pre:
         prefetch_nw: bool = True,
         use_pdl: bool = True,
         chunk_rows: int = _PRE_CHUNK_ROWS,
-        single_rows: int = 0,
-        pipeline_rows: int = 0,
-        step_rows: int = 1024,
-        step_m_tiles: int = 5,
     ):
         self.project = ErnieMhcPrePartialKernel(
             max_m_tiles=max_m_tiles,
@@ -89,20 +83,6 @@ class _Pre:
             fn_stages=fn_stages,
             double_buf=double_buf,
         )
-        # Launches of more than ``pipeline_rows`` rows run as chunks of ``step_rows`` with each
-        # chunk's finalizer in one launch with the next chunk's projection (0: never).
-        self.pipeline_rows = int(pipeline_rows)
-        self.step_rows = int(step_rows)
-        if self.pipeline_rows:
-            if not use_pdl or self.step_rows <= 0 or self.pipeline_rows < self.step_rows:
-                raise ValueError("pipelined chunks need PDL and 0 < step_rows <= pipeline_rows")
-            self.step = ErnieMhcPreStepKernel(
-                ErnieMhcPrePartialKernel(
-                    max_m_tiles=step_m_tiles, block_m=8, split_first=False, use_pdl=True,
-                    fn_stages=fn_stages, double_buf=double_buf,
-                ),
-                _make_finalize(threads=256, overlap_sinkhorn=False, prefetch_nw=prefetch_nw),
-            )
         self.finish = _make_finalize(
             threads=finalize_threads,
             overlap_sinkhorn=overlap_sinkhorn,
@@ -110,9 +90,6 @@ class _Pre:
             use_pdl=use_pdl,
         )
         self.chunk_rows = int(chunk_rows)
-        # Launches of at most ``single_rows`` rows are one launch pair; longer ones are cut
-        # into chunks of ``chunk_rows``.
-        self.single_rows = int(single_rows)
 
     @cute.jit
     def __call__(
@@ -129,61 +106,11 @@ class _Pre:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        piped = False
-        if const_expr(self.pipeline_rows > 0):
-            piped = rows > Int32(self.pipeline_rows)
-        if piped:
-            if const_expr(self.pipeline_rows > 0):
-                step_cap = Int32(self.step_rows)
-                self.project(residual, fn, scratch, step_cap, stream)
-                done = Int32(0)
-                done_rows = step_cap
-                offset = step_cap
-                while offset < rows:
-                    rem = rows - offset
-                    c_rows = step_cap if rem > step_cap else rem
-                    done64 = Int64(done)
-                    off64 = Int64(offset)
-                    self.step(
-                        residual + done64 * Int64(4 * _H),
-                        scratch + done64 * Int64(_SPLITS * 25),
-                        scale,
-                        base,
-                        norm,
-                        post + done64 * Int64(4),
-                        comb + done64 * Int64(16),
-                        y + done64 * Int64(_H),
-                        done_rows,
-                        residual + off64 * Int64(4 * _H),
-                        fn,
-                        scratch + off64 * Int64(_SPLITS * 25),
-                        c_rows,
-                        stream,
-                    )
-                    done = offset
-                    done_rows = c_rows
-                    offset = offset + c_rows
-                done64 = Int64(done)
-                self.finish(
-                    residual + done64 * Int64(4 * _H),
-                    scratch + done64 * Int64(_SPLITS * 25),
-                    scale,
-                    base,
-                    norm,
-                    post + done64 * Int64(4),
-                    comb + done64 * Int64(16),
-                    y + done64 * Int64(_H),
-                    done_rows,
-                    stream,
-                )
-        elif const_expr(self.chunk_rows <= 0):
+        if const_expr(self.chunk_rows <= 0):
             self.project(residual, fn, scratch, rows, stream)
             self.finish(residual, scratch, scale, base, norm, post, comb, y, rows, stream)
         else:
             chunk_cap = Int32(self.chunk_rows)
-            if const_expr(self.single_rows > self.chunk_rows):
-                if rows <= Int32(self.single_rows):
-                    chunk_cap = rows
             offset = Int32(0)
             while offset < rows:
                 rem = rows - offset
@@ -210,23 +137,8 @@ class _PostPre:
         prefetch_nw: bool = True,
         use_pdl: bool = True,
         chunk_rows: int = _POST_PRE_CHUNK_ROWS,
-        single_rows: int = 0,
-        short_rows: int = 0,
-        pipeline_rows: int = 0,
-        step_rows: int = 1024,
-        step_m_tiles: int = 4,
+        short_rows: int = 16,
     ):
-        self.pipeline_rows = int(pipeline_rows)
-        self.step_rows = int(step_rows)
-        if self.pipeline_rows:
-            if not use_pdl or self.step_rows <= 0 or self.pipeline_rows < self.step_rows:
-                raise ValueError("pipelined chunks need PDL and 0 < step_rows <= pipeline_rows")
-            self.step = ErnieMhcPostPreStepKernel(
-                ErnieMhcPostPreV2PartialKernel(
-                    max_m_tiles=step_m_tiles, split_first=False, use_pdl=True, fn_stages=fn_stages,
-                ),
-                _make_finalize(threads=256, overlap_sinkhorn=False, prefetch_nw=prefetch_nw),
-            )
         self.project = ErnieMhcPostPreV2PartialKernel(
             max_m_tiles=max_m_tiles,
             split_first=False,
@@ -252,9 +164,6 @@ class _PostPre:
             use_pdl=use_pdl,
         )
         self.chunk_rows = int(chunk_rows)
-        # Launches of at most ``single_rows`` rows are one launch pair; longer ones are cut
-        # into chunks of ``chunk_rows``.
-        self.single_rows = int(single_rows)
 
     @cute.jit
     def __call__(
@@ -278,65 +187,12 @@ class _PostPre:
         short = False
         if const_expr(self.short_rows > 0):
             short = rows > Int32(8) and rows <= Int32(self.short_rows)
-        piped = False
-        if const_expr(self.pipeline_rows > 0):
-            piped = rows > Int32(self.pipeline_rows)
         if short:
             if const_expr(self.short_rows > 0):
                 self.project_short(
                     x, residual, prev_post, prev_comb, fn, scratch, residual_out, rows, stream
                 )
                 self.finish(residual_out, scratch, scale, base, norm, post, comb, y, rows, stream)
-        elif piped:
-            if const_expr(self.pipeline_rows > 0):
-                step_cap = Int32(self.step_rows)
-                self.project(
-                    x, residual, prev_post, prev_comb, fn, scratch, residual_out, step_cap, stream
-                )
-                done = Int32(0)
-                done_rows = step_cap
-                offset = step_cap
-                while offset < rows:
-                    rem = rows - offset
-                    c_rows = step_cap if rem > step_cap else rem
-                    done64 = Int64(done)
-                    off64 = Int64(offset)
-                    self.step(
-                        residual_out + done64 * Int64(4 * _H),
-                        scratch + done64 * Int64(_SPLITS * 25),
-                        scale,
-                        base,
-                        norm,
-                        post + done64 * Int64(4),
-                        comb + done64 * Int64(16),
-                        y + done64 * Int64(_H),
-                        done_rows,
-                        x + off64 * Int64(_H),
-                        residual + off64 * Int64(4 * _H),
-                        prev_post + off64 * Int64(4),
-                        prev_comb + off64 * Int64(16),
-                        fn,
-                        scratch + off64 * Int64(_SPLITS * 25),
-                        residual_out + off64 * Int64(4 * _H),
-                        c_rows,
-                        stream,
-                    )
-                    done = offset
-                    done_rows = c_rows
-                    offset = offset + c_rows
-                done64 = Int64(done)
-                self.finish(
-                    residual_out + done64 * Int64(4 * _H),
-                    scratch + done64 * Int64(_SPLITS * 25),
-                    scale,
-                    base,
-                    norm,
-                    post + done64 * Int64(4),
-                    comb + done64 * Int64(16),
-                    y + done64 * Int64(_H),
-                    done_rows,
-                    stream,
-                )
         elif const_expr(self.chunk_rows <= 0):
             self.project(
                 x, residual, prev_post, prev_comb, fn, scratch, residual_out, rows, stream
@@ -344,9 +200,6 @@ class _PostPre:
             self.finish(residual_out, scratch, scale, base, norm, post, comb, y, rows, stream)
         else:
             chunk_cap = Int32(self.chunk_rows)
-            if const_expr(self.single_rows > self.chunk_rows):
-                if rows <= Int32(self.single_rows):
-                    chunk_cap = rows
             offset = Int32(0)
             while offset < rows:
                 rem = rows - offset
@@ -394,7 +247,7 @@ def compile_ernie55_mhc_pre_aot(**opts):
             *_RESULT_OPERANDS,
         ),
         scalars=(Scalar("rows"),),
-        key=(_H, _SPLITS, _EPS, 20, "ernie_r2_pre", _PRE_CHUNK_ROWS, key_opts),
+        key=(_H, _SPLITS, _EPS, 20, "ernie_r3_pre", _PRE_CHUNK_ROWS, key_opts),
         geometry={"hidden": _H, "eps_outside_sqrt": True, "eps": _EPS, "sinkhorn_iters": 20},
         scratch={"scratch": lambda rows: rows * _SPLITS * 25 * 4},
         doc=__doc__,
@@ -417,7 +270,7 @@ def compile_ernie55_mhc_post_pre_aot(**opts):
             *_RESULT_OPERANDS,
         ),
         scalars=(Scalar("rows"),),
-        key=(_H, _SPLITS, _EPS, 20, "ernie_r2_post_pre", _POST_PRE_CHUNK_ROWS, key_opts),
+        key=(_H, _SPLITS, _EPS, 20, "ernie_r3_post_pre", _POST_PRE_CHUNK_ROWS, key_opts),
         geometry={"hidden": _H, "eps_outside_sqrt": True, "eps": _EPS, "sinkhorn_iters": 20},
         scratch={"scratch": lambda rows: rows * _SPLITS * 25 * 4},
         doc=__doc__,

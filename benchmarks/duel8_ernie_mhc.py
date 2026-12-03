@@ -623,19 +623,15 @@ def export(output: Path, *, target: int = 120, label: str = "arm", variant=None,
     (output / f"{label}-sm{target}-programs.json").write_text(json.dumps(report, indent=1) + "\n")
 
 
-SANITIZE_ROWS = (1, 5, 33, 80, 130)
-SANITIZE_VARIANTS = (
-    None,
-    {"pre": {"chunk_rows": 64, "pipeline_rows": 0}, "fused": {"chunk_rows": 32, "pipeline_rows": 0}},
-    {"pre": {"pipeline_rows": 32, "step_rows": 32}, "fused": {"pipeline_rows": 48, "step_rows": 48}},
-)
+SANITIZE_ROWS = (1, 5, 12, 33, 80, 130)
+SANITIZE_VARIANTS = (None, {"pre": {"chunk_rows": 64}, "fused": {"chunk_rows": 32, "short_rows": 64}})
 
 
 def sanitize():
     """Small launches of every op (single rows, partial and several row blocks); outputs must be finite.
 
-    Run as shipped, with small two-launch row chunks, and with small pipelined row chunks, so
-    that 130 rows cross several chunk boundaries."""
+    Run as shipped and with small row chunks (130 rows cross several chunk boundaries) and
+    8-row fused tiles up to 64 rows."""
     for variant in SANITIZE_VARIANTS:
         programs = build_programs(variant=variant)
         data = Data(max(SANITIZE_ROWS))

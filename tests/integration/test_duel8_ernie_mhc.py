@@ -278,17 +278,20 @@ def test_shared_post_then_pre_without_host_sync(family):
 
 @pytest.mark.parametrize("op", ("pre", "post_pre_fused"))
 def test_row_chunking_does_not_change_bits(harness, programs, wide, op):
-    """Outputs and partials do not depend on how a launch is cut into row chunks: one launch
-    pair, two-launch chunks, and pipelined chunks (a chunk's finalizer in one launch with the
-    next chunk's projection), with short last chunks and a one-row last chunk."""
+    """Outputs and partials do not depend on how a launch is cut into row chunks (one launch
+    pair, chunks with short and one-row last chunks), on the projection's CTA count, or on
+    8-row tiles for short fused launches."""
     _only("gates")
-    cells = (41, 81, 130, 1024, 1025, 2049, 2752, 4096)
+    cells = (9, 12, 16, 17, 41, 81, 130, 1024, 1025, 2049, 2752, 4096)
     forced = {
-        "one launch pair": dict(chunk_rows=0, pipeline_rows=0),
-        "two-launch chunks of 1024": dict(chunk_rows=1024, pipeline_rows=0),
-        "pipelined chunks of 512": dict(pipeline_rows=512, step_rows=512),
-        "pipelined chunks of 40": dict(pipeline_rows=40, step_rows=40),
+        "one launch pair": dict(chunk_rows=0),
+        "chunks of 1024": dict(chunk_rows=1024),
+        "chunks of 40": dict(chunk_rows=40),
+        "3 projection tiles": dict(max_m_tiles=3),
     }
+    if op == "post_pre_fused":
+        forced["16-row tiles only"] = dict(short_rows=0)
+        forced["8-row tiles to 64 rows"] = dict(short_rows=64)
     want = {rows: wide.run(op, rows, scratch=True) for rows in cells}
     key = "pre" if op == "pre" else "fused"
     for label, options in forced.items():
@@ -334,7 +337,7 @@ def test_bits_equal_reference_trees(harness, op):
 
 _SANITIZE_TARGETS = {
     # script, marker printed once per covered group, groups expected
-    "ernie": ("duel8_ernie_mhc.py", "DUEL8_SANITIZE ", 15),
+    "ernie": ("duel8_ernie_mhc.py", "DUEL8_SANITIZE ", 10),
     "shared": ("duel8_shared_mhc.py", "DUEL8_SHARED_SANITIZE ", 5),
 }
 
