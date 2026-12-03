@@ -1031,19 +1031,7 @@ class NativeTrellisLinear:
                                      (6912, 3072, 2), (16384, 3072, 1), (13824, 3072, 1),
                                      # Hy4 wide attention & dense FFN (TP2)
                                      (6144, 8192, 1), (6144, 9216, 1), (9216, 6144, 2),
-                                     # ERNIE 5.5 Flash attention, latent, shared and dense FFN (TP1/TP2)
-                                     (4096, 1024, 1), (4096, 512, 1), (4096, 640, 1),
-                                     (1024, 32768, 1), (4096, 2048, 1), (2048, 4096, 1),
-                                     (1024, 4096, 2), (4096, 14336, 1), (14336, 4096, 1),
-                                     (4096, 7168, 1), (7168, 4096, 2),
-                                     # GLM Flash / GLM 5.3 / Kimi / Muse projections measured with the
-                                     # one-wave and last-wave dispatch below
-                                     (4096, 1536, 1), (6144, 2048, 1), (6144, 6144, 1),
-                                     (6144, 7168, 2), (7168, 3072, 1), (3072, 7168, 2),
-                                     (3584, 7168, 1), (7168, 1536, 1), (7168, 640, 1),
-                                     (1536, 9216, 1), (8192, 512, 1), (4096, 8192, 2),
-                                     (2048, 8192, 2),
-                                 })
+                                 } | self._sm120_prefill_128_body_shapes())
         self.ws_b_stage_bytes = 4096 if self.e4m3 else 8192
         self.ws_stage_bytes = _WS_A_STAGE_BYTES + self.ws_b_stage_bytes
         self.ws_bar_off = _WS_STAGES * self.ws_stage_bytes
@@ -1067,6 +1055,33 @@ class NativeTrellisLinear:
             return bf16_mma_m16n8k16_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1)
         else:
             return f16_mma_m16n8k16_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1)
+
+    @staticmethod
+    def _sm120_prefill_128_body_shapes():
+        """Projections that take the 128-wide body on RTX (SM120) only.
+
+        On SM120 the body is 4-25% faster for these at 256+ rows. On the GB10 Spark (SM121) it
+        is 5-33% slower for the wide-N ones (4096x14336 0.83x, 4096x7168 0.69x, 4096x8192 side 2
+        0.77x at 2752 rows), so SM121 keeps the 128x64 route for all of them.
+        """
+        import torch
+
+        if tuple(torch.cuda.get_device_capability()) == (12, 1):
+            return set()
+        return {
+            # ERNIE 5.5 Flash attention, latent, shared and dense FFN (TP1/TP2)
+            (4096, 1024, 1), (4096, 512, 1), (4096, 640, 1),
+            (1024, 32768, 1), (4096, 2048, 1), (2048, 4096, 1),
+            (1024, 4096, 2), (4096, 14336, 1), (14336, 4096, 1),
+            (4096, 7168, 1), (7168, 4096, 2),
+            # GLM Flash / GLM 5.3 / Kimi / Muse projections measured with the one-wave and
+            # last-wave dispatch
+            (4096, 1536, 1), (6144, 2048, 1), (6144, 6144, 1),
+            (6144, 7168, 2), (7168, 3072, 1), (3072, 7168, 2),
+            (3584, 7168, 1), (7168, 1536, 1), (7168, 640, 1),
+            (1536, 9216, 1), (8192, 512, 1), (4096, 8192, 2),
+            (2048, 8192, 2),
+        }
 
     def _storage(self, active: int):
         class Storage:
