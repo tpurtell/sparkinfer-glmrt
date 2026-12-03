@@ -211,10 +211,14 @@ def compile_qwen_dense_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_row
     Int64. A negative position is an inactive query with zero output and no KV
     reads. Caller chooses 1 <= splits <= max_splits before capture.
 
-    With ``split_chunk > 0`` (decode program, ``max_rows <= 64``) ``splits`` is
-    a cap, constant for the device, and each row uses ``clamp(ceil((position +
-    1) / split_chunk), 1, splits)`` splits from its own position alone. A
-    one-split row is the single ordered scan, written directly.
+    With ``split_chunk > 0`` (decode program, ``max_rows <= 64``) each row uses
+    ``clamp(ceil((position + 1) / split_chunk), 1, max_splits)`` splits from
+    its own position alone and the compile-time ``max_splits`` cap; a
+    one-split row is the single ordered scan, written directly. The runtime
+    ``splits`` scalar is the split-CTA grid depth: pass at least the largest
+    per-row split count in the launch (``0`` or any value outside
+    ``1..max_splits`` means ``max_splits``). Grid depth never changes a row's
+    bits, and a launch shallower than a row needs writes ``NaN`` for that row.
     """
     max_rows = _rows(max_rows)
     if not 1 <= int(max_splits) <= MAX_SPLITS:

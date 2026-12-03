@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Duel #4: shared GQA/SWA i8-KV decode and speculative-verify attention.
+"""Shared GQA/SWA i8-KV decode and speculative-verify attention benchmark harness.
 
 Supports both 2-arm (``drive``) and multi-arm interleaved benchmarking
-(``drive_multi``, e.g. ``base,neon_r1,fable_r1,neon_r2``) across Muse Spark,
-Inkling 2 Small, Inkling 2 Mini, and dense Qwen 3.8 with K1 packed records.
+(``drive_multi``) across Muse Spark, Inkling 2 Small, Inkling 2 Mini, and dense
+Qwen 3.8 with K1 packed records.
 """
 from __future__ import annotations
 
@@ -25,32 +25,20 @@ WINDOWS = (512, 4096)
 CONCURRENCY = (1, 4, 8, 16)
 VERIFY_ROWS = (1, 2, 4, 8)
 SWA_HISTORY = 8192
-R1_MAX_SPLITS = 32
-R1_SPLIT_CHUNK = 2048
-R1_POLICY = (R1_MAX_SPLITS, R1_SPLIT_CHUNK)
-R2_POLICY = {"muse": (32, 1024), "qwen38_dense": (32, 512)}
-R3_POLICY = {"muse": (32, 1024), "qwen38_dense": (32, 512)}
+DEFAULT_POLICY = {"muse": (32, 1024), "qwen38_dense": (32, 512)}
+DEFAULT_FALLBACK_POLICY = (32, 1024)
 QWEN_DECODE_ROWS = 64
-SPLIT_ARMS = ("r1", "r2", "r3", "neon_r1", "fable_r1", "neon_r2", "fable_r2", "neon_r3")
-DEPTH_ARMS = ("r2", "r3", "fable_r2", "neon_r3")
-ALL_ARMS = ("base", "r1", "r2", "r3", "neon_r1", "fable_r1", "neon_r2", "fable_r2", "neon_r3")
+SPLIT_ARMS = ("split",)
+DEPTH_ARMS = ("split",)
+ALL_ARMS = ("base", "split")
 
 
-def split_policy(family: str, arm: str) -> tuple[int, int]:
-    """(max_splits, split_chunk) of split arms."""
-    if arm in ("r1", "neon_r1", "fable_r1", "neon_r2"):
-        override = json.loads(os.environ.get("B12X_DUEL4_R1", "{}"))
-        return tuple(override.get(family, R1_POLICY))
-    if arm == "fable_r2":
-        override = json.loads(os.environ.get("B12X_DUEL4_R2", "{}"))
-        return tuple(override.get(family, R2_POLICY.get(family, R1_POLICY)))
-    override = json.loads(os.environ.get("B12X_DUEL4_R3", os.environ.get("B12X_DUEL4_R2", "{}")))
-    return tuple(override.get(family, R3_POLICY.get(family, R1_POLICY)))
-
-
-def r1_policy(family: str) -> tuple[int, int]:
-    """(max_splits, split_chunk) of r1-style split arms."""
-    return split_policy(family, "r1")
+def split_policy(family: str, arm: str = "split") -> tuple[int, int]:
+    """Return ``(max_splits, split_chunk)`` for split arms."""
+    if arm == "base":
+        return (1, 0)
+    override = json.loads(os.environ.get("B12X_GQA_SPLIT_POLICY", "{}"))
+    return tuple(override.get(family, DEFAULT_POLICY.get(family, DEFAULT_FALLBACK_POLICY)))
 
 
 def ring_rows_for(window: int) -> int:
@@ -76,13 +64,13 @@ def geometry(family: str):
     return dict(heads=g.heads, kv_heads=g.kv_heads, head_dim=g.head_dim, scale=g.softmax_scale, g=g)
 
 
-def build_program(family: str, kind: str, window: int, *, arm: str, max_splits: int | None = None,
+def build_program(family: str, kind: str, window: int, *, arm: str = "split", max_splits: int | None = None,
                   split_chunk: int | None = None, fmt: str = "i8"):
     """Build the family's native decode program for ``arm``."""
     policy = split_policy(family, arm)
     max_splits = policy[0] if max_splits is None else max_splits
     split_chunk = policy[1] if split_chunk is None else split_chunk
-    split = (arm in SPLIT_ARMS) and max_splits > 1
+    split = (arm != "base") and max_splits > 1
     geo = geometry(family)
     if family == "muse":
         from b12x.integration.cuteafd._muse_attention import compile_attention_aot
@@ -98,8 +86,8 @@ def build_program(family: str, kind: str, window: int, *, arm: str, max_splits: 
         if kind == "swa":
             g = replace(g, window=window, ring_rows=ring_rows_for(window))
         extra = {}
-        if os.environ.get("B12X_DUEL4_INKLING_CHUNK") and arm in ("r2", "neon_r2"):
-            extra["split_chunk"] = int(os.environ["B12X_DUEL4_INKLING_CHUNK"])
+        if os.environ.get("B12X_INKLING_SPLIT_CHUNK") and arm != "base":
+            extra["split_chunk"] = int(os.environ["B12X_INKLING_SPLIT_CHUNK"])
         return compile_inkling2_attention_aot(g, kind="global" if kind == "full" else "local",
                                               route="decode", max_rows=4096, kv_format="i8", **extra)
     from b12x.integration.cuteafd.qwen_dense import compile_qwen_dense_full_gqa_aot
@@ -113,15 +101,16 @@ def build_program(family: str, kind: str, window: int, *, arm: str, max_splits: 
 class Case:
     """One ``(family, kind, window)`` program with K1 records for ``conc`` sequences."""
 
-    def __init__(self, family: str, kind: str, *, ctx: int, conc: int, window: int = 0, arm: str = "base",
+    def __init__(self, family: str, kind: str, *, ctx: int, conc: int, window: int = 0, arm: str = "split",
                  max_q: int = 8, seed: int = 20261202, page_bias: int = 0, shuffle_pages: bool = True,
                  max_splits: int | None = None, split_chunk: int | None = None, amplitude: float = 1.0,
-                 fmt: str = "i8"):
+                 fmt: str = "i8", history: int = SWA_HISTORY):
         from b12x.attention._shared.gqa_int_cache import integer_record_layout
         from b12x.attention._shared.kv_int_quant import pack_gqa_record_torch, unpack_gqa_record_torch
 
         self.family, self.kind, self.ctx, self.conc, self.window, self.arm = family, kind, ctx, conc, window, arm
         self.fmt = fmt
+        self.history = int(history)
         policy = split_policy(family, arm)
         max_splits = policy[0] if max_splits is None else max_splits
         split_chunk = policy[1] if split_chunk is None else split_chunk
@@ -135,7 +124,7 @@ class Case:
         self.layout = integer_record_layout(self.kv_heads, self.dim, self.dim, "i8", swa=kind == "swa")
         width = self.width = self.layout.record_bytes
         h, d = self.kv_heads, self.dim
-        tokens = ctx if kind == "full" else SWA_HISTORY + max_q
+        tokens = ctx if kind == "full" else self.history + max_q
         if kind == "full" and ctx < max_q:
             raise ValueError("context shorter than the verify burst")
         packed = torch.empty(tokens, width, dtype=torch.uint8, device=dev)
@@ -182,7 +171,7 @@ class Case:
             self.ring = torch.zeros((page_bias + conc) * ring_rows, width, dtype=packed.dtype, device=dev)
             if page_bias:
                 self.ring[0].fill_(3)
-            prior = torch.arange(SWA_HISTORY - window, SWA_HISTORY, device=dev)
+            prior = torch.arange(self.history - window, self.history, device=dev)
             for c in range(conc):
                 self.ring[(page_bias + c) * ring_rows + prior % ring_rows] = packed[prior]
         if family.startswith("inkling2"):
@@ -196,7 +185,7 @@ class Case:
         self._graphs = {}
 
     def _split_arm(self) -> bool:
-        return self.arm in SPLIT_ARMS
+        return self.arm != "base"
 
     def _compile(self):
         return build_program(self.family, self.kind, self.window, arm=self.arm, max_splits=self.max_splits,
@@ -223,11 +212,11 @@ class Case:
                           seq32=seq.to(torch.int32), first=(seq * q).to(torch.int32))
             layout["row_table"] = layout["table"].repeat_interleave(q, dim=0).contiguous()
         else:
-            positions = (SWA_HISTORY + step).to(torch.int64)
+            positions = (self.history + step).to(torch.int64)
             layout = dict(rows=rows, positions=positions,
                           slots=((self.ring_bias + seq) * self.ring_rows + positions % self.ring_rows).to(torch.int64),
                           first=(seq * q).to(torch.int32),
-                          step=self.packed[SWA_HISTORY + step].contiguous())
+                          step=self.packed[self.history + step].contiguous())
         layout["tiles"] = torch.arange(rows, device=dev, dtype=torch.int32)
         layout["position_list"] = positions.tolist()
         self._layouts[key] = layout
@@ -237,7 +226,7 @@ class Case:
         """Split grid depth the host passes for rows ``[start, stop)``."""
         if self.cap <= 1 or self.kind != "full":
             return 1
-        if self.arm not in DEPTH_ARMS:
+        if self.arm == "base":
             return self.max_splits
         return max(self.row_splits(p + 1) for p in lay["position_list"][start:stop])
 
@@ -350,7 +339,8 @@ class Case:
                 keys = kd[a:b].double().repeat_interleave(self.group, 1)
                 s = torch.einsum("hd,khd->hk", self.q[r].double(), keys)
                 if self.family == "muse":
-                    s = (s.float().bfloat16().float() * 0.125).bfloat16().double()
+                    # Single-round the exact FP64 dot product directly to BF16 (avoid FP64->FP32->BF16 double rounding).
+                    s = _fp64_round_bf16(_fp64_round_bf16(s) * 0.125)
                 else:
                     s = s * self.scale
                 if self.family.startswith("inkling2"):
@@ -464,6 +454,19 @@ def inspect(compile_fn, directory: Path, keep_sass: bool = False) -> list[dict]:
     return kernels
 
 
+def _fp64_round_bf16(x: torch.Tensor) -> torch.Tensor:
+    """IEEE-754 single-rounded FP64 -> BF16 (as FP64).
+
+    PyTorch's ``float64.bfloat16()`` double-rounds through ``float32``, which
+    can flip values within half an FP32 ULP of a BF16 midpoint across the tie.
+    """
+    bits = x.view(torch.int64)
+    lsb = (bits >> 45) & 1
+    rounded = ((bits + ((1 << 44) - 1) + lsb) & ~((1 << 45) - 1)).view(torch.float64)
+    normal = torch.isfinite(x) & (x.abs() >= (2.0 ** -126))
+    return torch.where(normal, rounded, x.bfloat16().double())
+
+
 def compare(out: torch.Tensor, oracle: torch.Tensor):
     """Return ``(min cosine over heads, max relative L2 over rows)``."""
     o = out.double()
@@ -497,7 +500,7 @@ def worker(arm: str, expect_root: str | None):
                 reply = dict(ok=True, us=case.time(cmd["conc"], cmd["q"], cmd["iters"]))
             elif op == "digest":
                 reply = dict(ok=True, sha=case.digest(cmd["conc"], cmd["q"]),
-                             splits=case.row_splits(case.ctx if case.kind == "full" else min(case.window, SWA_HISTORY + 1)))
+                             splits=case.row_splits(case.ctx if case.kind == "full" else min(case.window, case.history + 1)))
             elif op == "inspect":
                 reply = dict(ok=True, kernels=inspect(case._compile, Path(cmd["directory"])))
             elif op == "quit":
@@ -587,12 +590,12 @@ def plan(families, contexts, windows):
                 yield dict(family=family, kind="swa", ctx=0, window=window)
 
 
-def drive(base_root: str, r1_root: str, output: Path, *, families=FAMILIES, contexts=CONTEXTS, windows=WINDOWS,
+def drive(base_root: str, cand_root: str, output: Path, *, families=FAMILIES, contexts=CONTEXTS, windows=WINDOWS,
           concurrency=CONCURRENCY, verify_rows=VERIFY_ROWS, pairs: int = 7, target_ms: float = 20.0,
           cache_root: str = "/tmp/duel4-cc", inspect_programs: bool = True):
-    """Interleaved 2-arm table comparing ``base`` against candidate ``r1``."""
+    """Interleaved 2-arm table comparing ``base`` against candidate ``split``."""
     return drive_multi(
-        {"base": base_root, "r1": r1_root},
+        {"base": base_root, "split": cand_root},
         output,
         families=families,
         contexts=contexts,
@@ -617,15 +620,14 @@ def drive_multi(arm_roots: dict[str, str], output: Path, *, families=FAMILIES, c
         arms={name: arm.hello for name, arm in arms.items()},
         pairs=pairs,
         target_ms=target_ms,
-        r1_policy={family: r1_policy(family) for family in ("muse", "qwen38_dense")},
         arm_policy={name: {family: split_policy(family, name) for family in ("muse", "qwen38_dense")}
-                    for name in arm_names if name in SPLIT_ARMS},
+                    for name in arm_names if name != "base"},
         nvml=[],
         inspect={},
     )
-    if "base" in arms and "r1" in arms and len(arms) == 2:
+    if "base" in arms and "split" in arms and len(arms) == 2:
         meta["base"] = arms["base"].hello
-        meta["r1"] = arms["r1"].hello
+        meta["split"] = arms["split"].hello
     results = []
     try:
         for group in plan(families, contexts, windows):
@@ -668,14 +670,14 @@ def drive_multi(arm_roots: dict[str, str], output: Path, *, families=FAMILIES, c
                             if name != "base":
                                 row[f"{name}_us"] = med[name]
                                 row[f"speedup_{name}_vs_base"] = base_med / max(med[name], 1e-6)
-                        if "r1" in med and len(arm_names) == 2:
-                            ratios = [b / r for b, r in zip(samples["base"], samples["r1"])]
+                        if "split" in med and len(arm_names) == 2:
+                            ratios = [b / r for b, r in zip(samples["base"], samples["split"])]
                             row["speedup"] = statistics.median(ratios)
                             row["speedup_min"] = min(ratios)
                             row["speedup_max"] = max(ratios)
-                            row["same_bits"] = sha["base"]["sha"] == sha["r1"]["sha"]
+                            row["same_bits"] = sha["base"]["sha"] == sha["split"]["sha"]
                             row["base_splits"] = sha["base"]["splits"]
-                            row["r1_splits"] = sha["r1"]["splits"]
+                            row["split_splits"] = sha["split"]["splits"]
                     results.append(row)
                     brief = {k: v for k, v in row.items() if k not in ("samples", "shas", "min_us", "max_us")}
                     print("DUEL4 " + json.dumps(brief), flush=True)
@@ -713,10 +715,10 @@ def export(arm: str, output: Path, families=FAMILIES, windows=WINDOWS, target: i
 
 
 def sanitize():
-    """Small launches of every r3 program for compute-sanitizer."""
+    """Small launches of every split program for compute-sanitizer."""
     torch.backends.cuda.matmul.allow_tf32 = False
     for group in plan(FAMILIES, (3000,), WINDOWS):
-        case = Case(group["family"], group["kind"], ctx=group["ctx"], conc=2, window=group["window"], arm="r3")
+        case = Case(group["family"], group["kind"], ctx=group["ctx"], conc=2, window=group["window"], arm="split")
         ends = (3000, 1500) if group["kind"] == "full" else None
         for q in (1, 2, 8):
             case.out.fill_(float("nan"))
@@ -733,12 +735,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="role", required=True)
     w = sub.add_parser("worker")
-    w.add_argument("--arm", choices=ALL_ARMS, required=True)
+    w.add_argument("--arm", required=True)
     w.add_argument("--expect-root")
     w.add_argument("--path", action="append", default=[])
     d = sub.add_parser("drive")
     d.add_argument("--base-root", required=True)
-    d.add_argument("--r1-root", required=True)
+    d.add_argument("--cand-root", required=True)
     d.add_argument("--output", type=Path, required=True)
     d.add_argument("--pairs", type=int, default=7)
     dm = sub.add_parser("drive-multi")
@@ -752,7 +754,7 @@ def main():
     dm.add_argument("--verify-rows", nargs="+", type=int, default=list(VERIFY_ROWS))
     dm.add_argument("--no-inspect", action="store_true")
     e = sub.add_parser("export")
-    e.add_argument("--arm", choices=ALL_ARMS, required=True)
+    e.add_argument("--arm", choices=ALL_ARMS, default="split")
     e.add_argument("--path", action="append", default=[])
     e.add_argument("--output", type=Path, required=True)
     e.add_argument("--target", type=int, default=120, choices=(120, 121))
@@ -765,16 +767,14 @@ def main():
     elif args.role == "export":
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
         if args.policy:
-            os.environ["B12X_DUEL4_R3"] = args.policy
-            os.environ["B12X_DUEL4_R2"] = args.policy
-            os.environ["B12X_DUEL4_R1"] = args.policy
+            os.environ["B12X_GQA_SPLIT_POLICY"] = args.policy
         sys.path[:0] = args.path
         export(args.arm, args.output, families=tuple(args.families), target=args.target)
     elif args.role == "worker":
         sys.path[:0] = args.path
         worker(args.arm, args.expect_root)
     elif args.role == "drive":
-        drive(args.base_root, args.r1_root, args.output, pairs=args.pairs)
+        drive(args.base_root, args.cand_root, args.output, pairs=args.pairs)
     else:
         arm_roots = {}
         for spec in args.arm_spec:

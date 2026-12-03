@@ -249,7 +249,7 @@ class InklingGqaAttention(MimoGqaAttention):
         )
 
     def key(self) -> tuple:
-        return (*super().key(), "inkling2_cache_r3_v11", self.extent, self.kv_format, self.per_row_splits, self.split_chunk)
+        return (*super().key(), "inkling2_cache_v13", self.extent, self.kv_format, self.per_row_splits, self.split_chunk)
 
     def _int_plane_unaliased(self, is_k: cutlass.Constexpr) -> bool:
         if self.pipe_kv or self.int_layout is None:
@@ -1895,119 +1895,51 @@ class InklingGqaAttention(MimoGqaAttention):
                 r_q2 = cute.make_rmem_tensor(cute.make_layout((8,)), Uint32)
                 acc_o = cute.make_rmem_tensor(cute.make_layout((acc_o_cap,)), Float32)
 
+                common_args = (
+                    q, cache, kv_step, pt_t, rel, sinks, out, partial_out, partial_lse,
+                    r_q0, r_q2, acc_o,
+                    row0, p_self, hi_max_p, lo_0_p, lo_tile_p, table_base_p, seq_start_p, step_first_p,
+                    ring_base_p, kmin_base_p, cur_k0_mod, step_mod, kv_head, chunk_tokens, split, splits,
+                    row_splits, my_tiles, is_direct, bias_scale, scale_log2, s_k_base, s_v_base, s_v_raw_base,
+                    s_rel_base, s_k_meta_base, s_v_meta_base,
+                )
+                slice_smem = (s_p_base, s_alpha_base, s_ep_inv)
+                lane_args = (s_key_addr_base, thread, warp_id, lane, group_id, tid_in_group, v_row, v_row_lo, v_chunk)
+
                 if cutlass.const_expr(use_path_a and (not use_path_b) and (not use_path_c)):
                     self._verify_i8_path_slice(
-                        q, cache, kv_step, pt_t, rel, sinks, out, partial_out, partial_lse,
-                        r_q0, r_q2, acc_o,
-                        row0, p_self, hi_max_p, lo_0_p, lo_tile_p, table_base_p, seq_start_p, step_first_p,
-                        ring_base_p, kmin_base_p, cur_k0_mod, step_mod, kv_head, chunk_tokens, split, splits,
-                        row_splits, my_tiles, is_direct, bias_scale, scale_log2, s_k_base, s_v_base, s_v_raw_base,
-                        s_rel_base, s_k_meta_base, s_v_meta_base, s_p_base, s_alpha_base, s_ep_inv, s_key_addr_base,
-                        thread, warp_id, lane, group_id, tid_in_group, v_row, v_row_lo, v_chunk,
+                        *common_args, *slice_smem, *lane_args,
                         True, m0_fast_max * self.group, m0_fast_max > 1, unroll_slice_v,
                     )
-                elif cutlass.const_expr(use_path_a and use_path_b and (not use_path_c)):
+                elif cutlass.const_expr(use_path_a):
                     if chunk_tokens <= Int32(m0_fast_max):
                         self._verify_i8_path_slice(
-                            q, cache, kv_step, pt_t, rel, sinks, out, partial_out, partial_lse,
-                            r_q0, r_q2, acc_o,
-                            row0, p_self, hi_max_p, lo_0_p, lo_tile_p, table_base_p, seq_start_p, step_first_p,
-                            ring_base_p, kmin_base_p, cur_k0_mod, step_mod, kv_head, chunk_tokens, split, splits,
-                            row_splits, my_tiles, is_direct, bias_scale, scale_log2, s_k_base, s_v_base, s_v_raw_base,
-                            s_rel_base, s_k_meta_base, s_v_meta_base, s_p_base, s_alpha_base, s_ep_inv, s_key_addr_base,
-                            thread, warp_id, lane, group_id, tid_in_group, v_row, v_row_lo, v_chunk,
+                            *common_args, *slice_smem, *lane_args,
                             True, m0_fast_max * self.group, m0_fast_max > 1, unroll_slice_v,
                         )
                     else:
-                        self._verify_i8_path_slice(
-                            q, cache, kv_step, pt_t, rel, sinks, out, partial_out, partial_lse,
-                            r_q0, r_q2, acc_o,
-                            row0, p_self, hi_max_p, lo_0_p, lo_tile_p, table_base_p, seq_start_p, step_first_p,
-                            ring_base_p, kmin_base_p, cur_k0_mod, step_mod, kv_head, chunk_tokens, split, splits,
-                            row_splits, my_tiles, is_direct, bias_scale, scale_log2, s_k_base, s_v_base, s_v_raw_base,
-                            s_rel_base, s_k_meta_base, s_v_meta_base, s_p_base, s_alpha_base, s_ep_inv, s_key_addr_base,
-                            thread, warp_id, lane, group_id, tid_in_group, v_row, v_row_lo, v_chunk,
-                            False, one_m_group_limit * self.group, True, unroll_slice_v,
-                        )
-                elif cutlass.const_expr(use_path_a and (not use_path_b) and use_path_c):
-                    if chunk_tokens <= Int32(m0_fast_max):
-                        self._verify_i8_path_slice(
-                            q, cache, kv_step, pt_t, rel, sinks, out, partial_out, partial_lse,
-                            r_q0, r_q2, acc_o,
-                            row0, p_self, hi_max_p, lo_0_p, lo_tile_p, table_base_p, seq_start_p, step_first_p,
-                            ring_base_p, kmin_base_p, cur_k0_mod, step_mod, kv_head, chunk_tokens, split, splits,
-                            row_splits, my_tiles, is_direct, bias_scale, scale_log2, s_k_base, s_v_base, s_v_raw_base,
-                            s_rel_base, s_k_meta_base, s_v_meta_base, s_p_base, s_alpha_base, s_ep_inv, s_key_addr_base,
-                            thread, warp_id, lane, group_id, tid_in_group, v_row, v_row_lo, v_chunk,
-                            True, m0_fast_max * self.group, m0_fast_max > 1, unroll_slice_v,
-                        )
-                    else:
-                        self._verify_i8_path_general(
-                            q, cache, kv_step, pt_t, rel, sinks, out, partial_out, partial_lse,
-                            r_q0, r_q2, acc_o,
-                            row0, p_self, hi_max_p, lo_0_p, lo_tile_p, table_base_p, seq_start_p, step_first_p,
-                            ring_base_p, kmin_base_p, cur_k0_mod, step_mod, kv_head, chunk_tokens, split, splits,
-                            row_splits, my_tiles, is_direct, bias_scale, scale_log2, s_k_base, s_v_base, s_v_raw_base,
-                            s_rel_base, s_k_meta_base, s_v_meta_base, s_key_addr_base,
-                            thread, warp_id, lane, group_id, tid_in_group, v_row, v_row_lo, v_chunk,
-                            rel_m_cap,
-                        )
-                elif cutlass.const_expr(use_path_a and use_path_b and use_path_c):
-                    if chunk_tokens <= Int32(m0_fast_max):
-                        self._verify_i8_path_slice(
-                            q, cache, kv_step, pt_t, rel, sinks, out, partial_out, partial_lse,
-                            r_q0, r_q2, acc_o,
-                            row0, p_self, hi_max_p, lo_0_p, lo_tile_p, table_base_p, seq_start_p, step_first_p,
-                            ring_base_p, kmin_base_p, cur_k0_mod, step_mod, kv_head, chunk_tokens, split, splits,
-                            row_splits, my_tiles, is_direct, bias_scale, scale_log2, s_k_base, s_v_base, s_v_raw_base,
-                            s_rel_base, s_k_meta_base, s_v_meta_base, s_p_base, s_alpha_base, s_ep_inv, s_key_addr_base,
-                            thread, warp_id, lane, group_id, tid_in_group, v_row, v_row_lo, v_chunk,
-                            True, m0_fast_max * self.group, m0_fast_max > 1, unroll_slice_v,
-                        )
-                    elif chunk_tokens <= Int32(one_m_group_limit):
-                        self._verify_i8_path_slice(
-                            q, cache, kv_step, pt_t, rel, sinks, out, partial_out, partial_lse,
-                            r_q0, r_q2, acc_o,
-                            row0, p_self, hi_max_p, lo_0_p, lo_tile_p, table_base_p, seq_start_p, step_first_p,
-                            ring_base_p, kmin_base_p, cur_k0_mod, step_mod, kv_head, chunk_tokens, split, splits,
-                            row_splits, my_tiles, is_direct, bias_scale, scale_log2, s_k_base, s_v_base, s_v_raw_base,
-                            s_rel_base, s_k_meta_base, s_v_meta_base, s_p_base, s_alpha_base, s_ep_inv, s_key_addr_base,
-                            thread, warp_id, lane, group_id, tid_in_group, v_row, v_row_lo, v_chunk,
-                            False, one_m_group_limit * self.group, True, unroll_slice_v,
-                        )
-                    else:
-                        self._verify_i8_path_general(
-                            q, cache, kv_step, pt_t, rel, sinks, out, partial_out, partial_lse,
-                            r_q0, r_q2, acc_o,
-                            row0, p_self, hi_max_p, lo_0_p, lo_tile_p, table_base_p, seq_start_p, step_first_p,
-                            ring_base_p, kmin_base_p, cur_k0_mod, step_mod, kv_head, chunk_tokens, split, splits,
-                            row_splits, my_tiles, is_direct, bias_scale, scale_log2, s_k_base, s_v_base, s_v_raw_base,
-                            s_rel_base, s_k_meta_base, s_v_meta_base, s_key_addr_base,
-                            thread, warp_id, lane, group_id, tid_in_group, v_row, v_row_lo, v_chunk,
-                            rel_m_cap,
-                        )
+                        if cutlass.const_expr(use_path_b and (not use_path_c)):
+                            self._verify_i8_path_slice(
+                                *common_args, *slice_smem, *lane_args,
+                                False, one_m_group_limit * self.group, True, unroll_slice_v,
+                            )
+                        elif cutlass.const_expr(use_path_b and use_path_c):
+                            if chunk_tokens <= Int32(one_m_group_limit):
+                                self._verify_i8_path_slice(
+                                    *common_args, *slice_smem, *lane_args,
+                                    False, one_m_group_limit * self.group, True, unroll_slice_v,
+                                )
+                            else:
+                                self._verify_i8_path_general(*common_args, *lane_args, rel_m_cap)
+                        else:
+                            self._verify_i8_path_general(*common_args, *lane_args, rel_m_cap)
                 elif cutlass.const_expr(use_path_b and (not use_path_c)):
                     self._verify_i8_path_slice(
-                        q, cache, kv_step, pt_t, rel, sinks, out, partial_out, partial_lse,
-                        r_q0, r_q2, acc_o,
-                        row0, p_self, hi_max_p, lo_0_p, lo_tile_p, table_base_p, seq_start_p, step_first_p,
-                        ring_base_p, kmin_base_p, cur_k0_mod, step_mod, kv_head, chunk_tokens, split, splits,
-                        row_splits, my_tiles, is_direct, bias_scale, scale_log2, s_k_base, s_v_base, s_v_raw_base,
-                        s_rel_base, s_k_meta_base, s_v_meta_base, s_p_base, s_alpha_base, s_ep_inv, s_key_addr_base,
-                        thread, warp_id, lane, group_id, tid_in_group, v_row, v_row_lo, v_chunk,
+                        *common_args, *slice_smem, *lane_args,
                         False, one_m_group_limit * self.group, True, unroll_slice_v,
                     )
                 else:
-                    self._verify_i8_path_general(
-                        q, cache, kv_step, pt_t, rel, sinks, out, partial_out, partial_lse,
-                        r_q0, r_q2, acc_o,
-                        row0, p_self, hi_max_p, lo_0_p, lo_tile_p, table_base_p, seq_start_p, step_first_p,
-                        ring_base_p, kmin_base_p, cur_k0_mod, step_mod, kv_head, chunk_tokens, split, splits,
-                        row_splits, my_tiles, is_direct, bias_scale, scale_log2, s_k_base, s_v_base, s_v_raw_base,
-                        s_rel_base, s_k_meta_base, s_v_meta_base, s_key_addr_base,
-                        thread, warp_id, lane, group_id, tid_in_group, v_row, v_row_lo, v_chunk,
-                        rel_m_cap,
-                    )
+                    self._verify_i8_path_general(*common_args, *lane_args, rel_m_cap)
 
     @cute.jit
     def _stage_k_rel(self, tile: Int32, buf: Int32, lo: Int64, p_min: Int64, row0: Int64, kv_head: Int32,
@@ -2937,7 +2869,7 @@ class InklingSplitMerge(MimoSplitMerge):
             raise ValueError("split_chunk must be positive")
 
     def key(self) -> tuple:
-        return ("inkling2_split_merge_r3_v3", self.heads, self.v_head, self.per_row_splits, self.split_chunk)
+        return ("inkling2_split_merge_v3", self.heads, self.v_head, self.per_row_splits, self.split_chunk)
 
     @cute.jit
     def _merge_row(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, sinks: cute.Pointer,

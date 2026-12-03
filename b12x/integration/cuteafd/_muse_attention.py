@@ -52,7 +52,7 @@ class MuseGqaAttention(MimoGqaAttention):
 
     def key(self) -> tuple:
         """Cache key identifying the Muse warp-verify program."""
-        return super().key() + (self.scaled_records, "muse_warp_verify_r3_v3")
+        return super().key() + (self.scaled_records, "muse_warp_verify_v1")
 
     @cute.jit
     def __call__(self, q: cute.Pointer, cache: cute.Pointer, kv_step: cute.Pointer, positions: cute.Pointer,

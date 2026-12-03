@@ -46,24 +46,6 @@ def rcp_approx_ftz_f32(val: Float32, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
-def bf16_round_f32(val: Float32, *, loc=None, ip=None) -> Float32:
-    """Round FP32 scalar to BF16 precision and widen back via ``cvt.rn.bf16``/``cvt.f32.bf16``."""
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Float32(val).ir_value(loc=loc, ip=ip)],
-            "{ .reg .b16 tmp; cvt.rn.bf16.f32 tmp, $1; cvt.f32.bf16 $0, tmp; }",
-            "=f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
 def st_shared_i64_off(smem_addr: Int32, byte_off: int, val: Int64, *, loc=None, ip=None):
     """Store signed 64-bit integer to shared memory at constant ``byte_off``."""
     off = int(byte_off)

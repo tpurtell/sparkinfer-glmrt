@@ -594,7 +594,7 @@ class MimoGqaAttention:
         return (self.heads, self.kv_heads, self.tokens, self.window, self.paged, self.sink, self.direct,
                 self.softmax_scale, self.page_rows, self.ring_rows, self.head, self.v_head, self.tile_n,
                 self.kv8, self.kv_group, self.contiguous) + (
-                    (self.int_layout, self.pipe_v_in_qk_warps, "mimo_int_r3_v1") if self.int_layout is not None else ()) + (
+                    (self.int_layout, self.pipe_v_in_qk_warps, "mimo_int_v9") if self.int_layout is not None else ()) + (
                     ("row_splits_v4", self.split_chunk, self.split_cap) if self.per_row_splits else ())
 
     def _tiled_mma_qk(self):

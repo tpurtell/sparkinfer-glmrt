@@ -66,4 +66,5 @@ ignore = [
 markers = [
   "step5_perf: opt-in bounded Step-5 kernel bandwidth census (STEP5_RUN_PERF=1)",
   "requires_sm120: coordinator program or SM120-sized launch grid; skipped on SM121",
+  "slow: opt-in slow hardware verification such as compute-sanitizer (B12X_RUN_SANITIZER=1)",
 ]

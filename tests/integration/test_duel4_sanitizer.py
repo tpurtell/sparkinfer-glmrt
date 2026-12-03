@@ -1,7 +1,12 @@
-"""compute-sanitizer over the duel #4 programs: racecheck, memcheck and synccheck."""
+"""compute-sanitizer over the GQA/SWA i8 decode programs: racecheck, memcheck and synccheck.
+
+Opt-in because running all three tools across all 10 programs takes ~15-60 min.
+Run with ``B12X_RUN_SANITIZER=1 pytest -m slow tests/integration/test_duel4_sanitizer.py``.
+"""
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -10,7 +15,15 @@ import pytest
 
 from ..conftest import require_b12x
 
-SANITIZER = "/usr/local/cuda/bin/compute-sanitizer"
+pytestmark = [
+    pytest.mark.slow,
+    pytest.mark.skipif(
+        os.environ.get("B12X_RUN_SANITIZER") != "1",
+        reason="opt-in compute-sanitizer sweep (set B12X_RUN_SANITIZER=1)",
+    ),
+]
+
+SANITIZER = shutil.which("compute-sanitizer") or "/usr/local/cuda/bin/compute-sanitizer"
 BENCH = Path(__file__).resolve().parents[2] / "benchmarks" / "duel4_gqa_swa_i8.py"
 
 

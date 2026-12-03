@@ -1,14 +1,16 @@
-"""Duel #4 gates for shared GQA/SWA i8-KV decode and speculative-verify attention.
+"""Verification gates for shared GQA/SWA i8-KV decode and speculative-verify attention.
 
 Covers Muse Spark, Inkling 2 Small/Mini, and dense Qwen 3.8 on native K1
 packed records across full/paged and SWA/ring layouts:
-  - Independent FP64 oracle (output & LSE) across short, boundary, and 128K contexts
+  - Strict independent FP64 oracle (output & LSE) across short, tile-crossing SWA
+    (``history=8252``), production windows (Muse SWA 2048, Inkling 2 local 1024),
+    and 128K contexts
   - K1 dequantization parity vs native BF16 program on Muse
   - One-split rows bitwise equal single-scan program
   - Strict bitwise ``spec == decode`` across Q=1,2,4,8 and boundary transitions
     (``lo_tile`` SWA transition at ``4158->4159``, split-chunk transitions)
   - Multi-live-count CUDA graph capture/replay under ``kernel_resolution_guard``
-  - 64-bit addressing for pool-scaled offsets past ``2^31`` bytes
+  - 64-bit addressing for pool-scaled offsets past ``2^32`` bytes
 """
 from __future__ import annotations
 
@@ -25,20 +27,27 @@ from ..conftest import require_b12x
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks"))
 
 CASES = [
-    ("muse", "full", 0), ("muse", "swa", 512), ("muse", "swa", 4096),
-    ("inkling2_small", "full", 0), ("inkling2_small", "swa", 512), ("inkling2_small", "swa", 4096),
-    ("inkling2_mini", "full", 0), ("inkling2_mini", "swa", 512), ("inkling2_mini", "swa", 4096),
+    ("muse", "full", 0), ("muse", "swa", 512), ("muse", "swa", 2048), ("muse", "swa", 4096),
+    ("inkling2_small", "full", 0), ("inkling2_small", "swa", 512),
+    ("inkling2_small", "swa", 1024), ("inkling2_small", "swa", 4096),
+    ("inkling2_mini", "full", 0), ("inkling2_mini", "swa", 512),
+    ("inkling2_mini", "swa", 1024), ("inkling2_mini", "swa", 4096),
     ("qwen38_dense", "full", 0),
 ]
 IDS = [f"{f}-{k}{w or ''}" for f, k, w in CASES]
 CTX, ENDS, CONC, Q = 6200, (6200, 2052, 400), 3, 8
 COS, REL, LSE = 0.9999, 0.015, 0.02
+# history - window + 1 == 61 (mod 64) for all power-of-two windows (512, 1024, 2048, 4096):
+# rows 0..2 stay in one 64-key lo_tile while rows 3..7 cross into the next 64-key tile.
+SWA_EDGE = 8192 + 60
 
 
 def _case(family, kind, window, **kw):
     from duel4_gqa_swa_i8 import Case
 
-    return Case(family, kind, ctx=CTX if kind == "full" else 0, conc=CONC, window=window, arm="r3", **kw)
+    history = kw.pop("history", SWA_EDGE)
+    return Case(family, kind, ctx=CTX if kind == "full" else 0, conc=CONC, window=window,
+                arm="split", history=history, **kw)
 
 
 def _ends(kind):
@@ -79,7 +88,7 @@ def test_long_context_oracle(family):
     require_b12x()
     from duel4_gqa_swa_i8 import Case, compare
 
-    case = Case(family, "full", ctx=131072, conc=1, arm="r3")
+    case = Case(family, "full", ctx=131072, conc=1, arm="split")
     case.out.fill_(float("nan"))
     case.launch(1, 2)
     torch.cuda.synchronize()
@@ -96,7 +105,36 @@ def test_long_context_oracle(family):
         assert lse_err < LSE, lse_err
 
 
-@pytest.mark.parametrize("kind,window", [("full", 0), ("swa", 512), ("swa", 4096)])
+def test_production_window_contracts():
+    """Verify CuteAFD production SWA windows select the exact documented paths.
+
+    - Muse SWA ``window=2048`` (ring 2112): compiles to the 2-split path
+      (``max_splits=2, split_chunk=1024``).
+    - Inkling 2 local ``window=1024``: intentionally stays on the base tiled
+      single-row kernel (``use_verify_i8=False`` because ``window <= 1024``).
+    """
+    require_b12x()
+    from b12x.integration.cuteafd._inkling2_kernels import InklingGqaAttention
+
+    muse_swa = _case("muse", "swa", 2048)
+    assert muse_swa.ring_rows == 2112
+    assert muse_swa.program.geometry["max_splits"] == 2
+    assert muse_swa.program.geometry["split_chunk"] == 1024
+    assert muse_swa.program.geometry["per_row_splits"] is True
+
+    for family in ("inkling2_small", "inkling2_mini"):
+        ink_local = _case(family, "swa", 1024)
+        g = ink_local.g
+        attn = InklingGqaAttention(
+            heads=g.heads, kv_heads=g.kv_heads, tokens=1, window=1024, paged=False,
+            extent=1024, softmax_scale=g.softmax_scale, direct=True,
+            page_rows=g.page_rows, ring_rows=ink_local.ring_rows, kv_format="i8",
+        )
+        assert attn.use_verify_i8 is False, f"{family} local window=1024 should stay on base kernel"
+        assert ink_local.program.geometry.get("max_splits", 1) == 1
+
+
+@pytest.mark.parametrize("kind,window", [("full", 0), ("swa", 512), ("swa", 2048), ("swa", 4096)])
 def test_muse_k1_bytes_equal_bf16_program(kind, window):
     """Exact K1 read semantics: i8 program vs BF16 program on K1-dequantized records."""
     require_b12x()
@@ -227,10 +265,10 @@ def test_split_boundary_coalescing_spec_decode(family):
     require_b12x()
     from duel4_gqa_swa_i8 import Case, split_policy
 
-    chunk = 512 if family.startswith("inkling2") else split_policy(family, "r3")[1]
+    chunk = 512 if family.startswith("inkling2") else split_policy(family, "split")[1]
     # [chunk-4 .. chunk+3] has 4 tokens at splits=1 (positions chunk-4..chunk-1)
     # and 4 tokens at splits=2 (positions chunk..chunk+3) in one aligned burst!
-    case = Case(family, "full", ctx=chunk * 2 + 4, conc=2, arm="r3")
+    case = Case(family, "full", ctx=chunk * 2 + 4, conc=2, arm="split")
     ends = (chunk + 4, chunk * 2 + 4)
     burst = case.out[:2 * 8]
     burst.fill_(float("nan"))
@@ -252,26 +290,21 @@ def test_swa_lo_tile_boundary_invariance(family):
     import duel4_gqa_swa_i8 as d4
 
     # Window=4096: pos=4152..4158 have lo=57..63 (lo_tile=0), pos=4159 has lo=64 (lo_tile=64).
-    old_hist = d4.SWA_HISTORY
-    d4.SWA_HISTORY = 4152
-    try:
-        case = d4.Case(family, "swa", ctx=0, conc=2, window=4096, arm="r3")
-        case.out.fill_(float("nan"))
-        case.launch(2, 8)
-        torch.cuda.synchronize()
-        burst = case.out[:2 * 8].clone()
-        oracle, _ = case.oracle(2, 8)
-        cos, rel = d4.compare(burst, oracle)
-        assert cos >= COS and rel < REL, (family, cos, rel)
+    case = d4.Case(family, "swa", ctx=0, conc=2, window=4096, arm="split", history=4152)
+    case.out.fill_(float("nan"))
+    case.launch(2, 8)
+    torch.cuda.synchronize()
+    burst = case.out[:2 * 8].clone()
+    oracle, _ = case.oracle(2, 8)
+    cos, rel = d4.compare(burst, oracle)
+    assert cos >= COS and rel < REL, (family, cos, rel)
 
-        case.commit_ring(2, 8)
-        decoded = torch.full_like(burst, float("nan"))
-        for r in range(2 * 8):
-            case.launch(2, 8, start=r, stop=r + 1, out=decoded, alone=True)
-        torch.cuda.synchronize()
-        assert torch.equal(burst, decoded), f"{family} SWA lo_tile boundary mismatch"
-    finally:
-        d4.SWA_HISTORY = old_hist
+    case.commit_ring(2, 8)
+    decoded = torch.full_like(burst, float("nan"))
+    for r in range(2 * 8):
+        case.launch(2, 8, start=r, stop=r + 1, out=decoded, alone=True)
+    torch.cuda.synchronize()
+    assert torch.equal(burst, decoded), f"{family} SWA lo_tile boundary mismatch"
 
 
 def test_same_position_same_bits_across_bursts():
@@ -297,16 +330,18 @@ def test_same_position_same_bits_across_bursts():
 
 @pytest.mark.parametrize("family,kind,window", CASES, ids=IDS)
 def test_big_pool_offsets(family, kind, window):
-    """Records parked past 2^31 bytes: page- and ring-scaled offsets are 64-bit."""
+    """Records parked past 2^32 bytes (+256 MiB margin): catches both Int32 and Uint32 wraps."""
     require_b12x()
     low = _case(family, kind, window)
     want = _run(low)
     unit = 64 if kind == "full" else low.ring_rows
-    bias = (1 << 31) // (unit * low.width) + 13
+    unit_bytes = unit * low.width
+    target_bytes = (1 << 32) + (256 << 20)
+    bias = (target_bytes + unit_bytes - 1) // unit_bytes
     del low
     torch.cuda.empty_cache()
     high = _case(family, kind, window, page_bias=bias)
-    assert bias * unit * high.width > (1 << 31)
+    assert bias * unit * high.width >= target_bytes
     pool = high.cache if kind == "full" else high.ring
     sentinel = pool[0].clone()
     got = _run(high)
@@ -314,6 +349,8 @@ def test_big_pool_offsets(family, kind, window):
     assert torch.equal(pool[0], sentinel)
     print("DUEL4_GATE " + json.dumps(dict(gate="big-pid", family=family, kind=kind, window=window,
                                           first_unit=bias, byte_offset=bias * unit * high.width)))
+    del high
+    torch.cuda.empty_cache()
 
 
 def test_dense_qwen_inactive_row_is_zero():
