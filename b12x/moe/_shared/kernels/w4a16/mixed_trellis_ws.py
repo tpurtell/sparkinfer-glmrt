@@ -578,7 +578,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 f"block={block} tiles={self.ws_tiles} bits={self.ws_bits}"
             )
         self.ws_a_stages = a_stages
-        self.ws_grouped_a = is_ernie55f_sm120 and self.ws_prerotate and a_stages == 2
+        self.ws_grouped_a = (
+            is_ernie55f_sm120 and self.intermediate_size in (1024, 2048)
+            and self.ws_prerotate and a_stages == 2
+        )
         self.ws_bc_stages = bc_stages
         self.ws_a_off = 0
         self.ws_bc_off = self.ws_a_off + a_stages * self.ws_a_slot
