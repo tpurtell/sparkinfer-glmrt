@@ -21,6 +21,7 @@ from b12x._lib.intrinsics import (
     pack_f32x2_to_bfloat2,
     st_global_v2_u32,
     st_global_v4_u32,
+    st_shared_v2_u32,
     st_shared_v4_u32,
     u32_as_f32,
 )
@@ -92,28 +93,6 @@ def ue8m0_zext_byte_to_fp32(byte: Uint32, *, loc=None, ip=None) -> Float32:
             loc=loc,
             ip=ip,
         )
-    )
-
-
-@dsl_user_op
-def st_shared_v2_u32(
-    smem_addr: Int32, v0: Uint32, v1: Uint32, *, loc=None, ip=None
-):
-    """Store 64 bits (2 x uint32) to shared memory."""
-    llvm.inline_asm(
-        None,
-        [
-            Int32(smem_addr).ir_value(loc=loc, ip=ip),
-            Uint32(v0).ir_value(loc=loc, ip=ip),
-            Uint32(v1).ir_value(loc=loc, ip=ip),
-        ],
-        "st.shared.v2.u32 [$0], {$1, $2};",
-        "r,r,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
     )
 
 
