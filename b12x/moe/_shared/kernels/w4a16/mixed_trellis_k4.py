@@ -4704,7 +4704,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
     SM120 GPUs.
     """
 
-    SM120_K4_DECODE_VERSION = 5
+    SM120_K4_DECODE_VERSION = 6
 
     def __init__(
         self,
@@ -4746,6 +4746,15 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             )
         self.max_bits = max(int(self.tier0.trellis_bits), int(self.tier1.trellis_bits))
         self.is_m1_bucket = int(self.size_m) == 1
+        self.ernie_sm120 = bool(
+            int(self.hidden_size) == 2048
+            and int(self.intermediate_size) % 256 == 0
+            and int(self.top_k) == 10
+            and bool(getattr(self.driver, "activation_is_situ", False))
+            and self.tier0.trellis_codebook == MUL1
+            and int(self.tier0.trellis_bits) == 4
+            and int(self.tier1.trellis_bits) in (4, 5)
+        )
         # K4/K5 fits 4 stages at 3 CTAs/SM on both m1 (23.6 KB) and m2..m16
         # (30.8 KB; 3 * (30.8 + 1) KB <= 101.4 KB). Keep 3 stages for K6 m2+.
         self.persistent_stages = (
@@ -4762,7 +4771,10 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         self.rot_splits = max(1, min((rot_nblk + 3) // 4, 16))
         self.smallm_fc1_tile_n = 64
         self.medm_fc1_tile_n = 128
+        self.medm_fc1_stages = _FC1_SLAB_STAGES
         self.fc2_tile_n = 128
+        self.rot_nanosleep = 64
+        self.fc2_wait_nanosleep = 256
         self.has_medm_arm = int(self.size_m) > _K4_SMALLM_MAX_ROWS
         # TP1 m1 spawns 10 * 64 = 640 FC1 tiles, exceeding 3 CTAs/SM (564 CTAs) on 188 SMs;
         # 4 CTAs/SM fits m1 SMEM (24.6 KB * 4 <= 101.4 KB) and finishes FC1 in 1 wave without
@@ -4776,11 +4788,32 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             )
             else _PERSISTENT_CTAS_PER_SM
         )
+        if self.ernie_sm120:
+            is_tp1 = int(self.intermediate_size) >= 2048
+            self.persistent_stages = _PERSISTENT_SMALLM_STAGES
+            self.rot_splits = 8 if (self.is_m1_bucket and is_tp1) else 4
+            self.persistent_ctas_per_sm = 4 if is_tp1 else _PERSISTENT_CTAS_PER_SM
+            self.rot_nanosleep = 16
+            self.fc2_wait_nanosleep = 32
+            self.medm_fc1_stages = _FC2_SLAB_STAGES
         # Deliberately keep self.shared_words and self.blocks_per_sm unchanged
         # from super().__init__ so AOT manifest discriminators match stock.
 
     @property
     def __cache_key__(self) -> tuple[object, ...]:
+        extra_opts = (
+            (
+                self.medm_fc1_stages,
+                self.rot_nanosleep,
+                self.fc2_wait_nanosleep,
+            )
+            if (
+                self.medm_fc1_stages != _FC1_SLAB_STAGES
+                or self.rot_nanosleep != 64
+                or self.fc2_wait_nanosleep != 256
+            )
+            else ()
+        )
         return super().__cache_key__ + (
             (
                 "sm120_k4_decode_persistent_smallm",
@@ -4794,6 +4827,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                 self.fc2_tile_n,
                 self.has_medm_arm,
                 self.persistent_ctas_per_sm,
+                *extra_opts,
             ),
         )
 
@@ -5802,7 +5836,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                 if tid == Int32(0):
                     st_v = _ld_global_acquire_gpu_i32(ws_state_addr)
                     while (st_v & Int32(_SM120_ROT_MASK)) != rot_ready_val:
-                        _nanosleep(Int32(64))
+                        _nanosleep(Int32(self.rot_nanosleep))
                         st_v = _ld_global_acquire_gpu_i32(ws_state_addr)
                 cute.arch.sync_threads()
 
@@ -6120,7 +6154,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
 
                 stage = (stage + Int32(1)) & Int32(3)
                 s += Int32(1)
-        else:
+        elif cutlass.const_expr(stages == 3):
             stage = Int32(0)
             s = Int32(0)
             while s < k_slabs:
@@ -6204,6 +6238,84 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                 stage += Int32(1)
                 if stage == Int32(3):
                     stage = Int32(0)
+                s += Int32(1)
+        else:
+            stage = Int32(0)
+            s = Int32(0)
+            while s < k_slabs:
+                a_stage_off = stage * a_stage_stride
+                self._consume_slab(
+                    bits,
+                    tile_n,
+                    n_frags,
+                    smem_base + stage * Int32(b_stage_bytes),
+                    a_rd_base0 + a_stage_off,
+                    a_rd_base1 + a_stage_off,
+                    a_sub_stride,
+                    warp_row,
+                    w_n,
+                    lane,
+                    prev_lane,
+                    g0_off,
+                    g1_off,
+                    g2_off,
+                    g3_off,
+                    g_s0,
+                    g_s1,
+                    acc,
+                )
+                next2 = s + Int32(2)
+                if next2 < k_slabs:
+                    cute.arch.sync_threads()
+                    self._fetch_b_slab(
+                        bits,
+                        tile_n,
+                        cta_threads,
+                        b_tensor_base,
+                        smem_base + stage * Int32(b_stage_bytes),
+                        b_tile_base_u32,
+                        b_k16_stride_u32,
+                        b_base_addr,
+                        b_iter_step_bytes,
+                        b_slab_step_bytes,
+                        next2,
+                        tid,
+                        lane,
+                        use_evict_first,
+                        b_l2_policy,
+                    )
+                    if cutlass.const_expr(not fused_rot):
+                        self._fetch_a_prerot_slab(
+                            cta_threads,
+                            a_base + stage * Int32(a_slab_bytes),
+                            a_row_base0,
+                            a_swz_off0,
+                            a_valid0,
+                            a_row_base1,
+                            a_swz_off1,
+                            a_valid1,
+                            next2,
+                        )
+                    cute.arch.cp_async_commit_group()
+                    if cutlass.const_expr(fused_rot):
+                        self._rotate_a_fused_slab(
+                            cta_threads,
+                            x_input,
+                            suh_ptr_base,
+                            a_base + stage * Int32(a_slab_bytes),
+                            tok_lane,
+                            valid_rows,
+                            next2,
+                            warp_id,
+                            lane,
+                        )
+                    cute.arch.cp_async_wait_group(1)
+                    cute.arch.sync_threads()
+                elif s + Int32(1) < k_slabs:
+                    cute.arch.cp_async_wait_group(0)
+                    cute.arch.sync_threads()
+
+                stage = stage ^ Int32(1)
                 s += Int32(1)
 
     @cute.jit
@@ -6734,7 +6846,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                     )
                                     rval = _ld_global_acquire_gpu_i32(ready_addr)
                                     while rval == Int32(0):
-                                        _nanosleep(Int32(256))
+                                        _nanosleep(Int32(self.fc2_wait_nanosleep))
                                         rval = _ld_global_acquire_gpu_i32(ready_addr)
                                     rb_c = rval - Int32(1)
                                     ce_c = block_expert_ids[rb_c].to(Int32)
@@ -7834,7 +7946,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         self._gemm_tile_body(
             True,
             self.medm_fc1_tile_n,
-            _FC1_SLAB_STAGES,
+            self.medm_fc1_stages,
             False,
             True,
             False,

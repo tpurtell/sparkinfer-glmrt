@@ -425,7 +425,7 @@ def _is_ernie55f_sm120_ws_target(
 class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
     """Warp-specialized two-tier mixed Trellis for packed-route prefill."""
 
-    WS_ABI_VERSION = 14
+    WS_ABI_VERSION = 15
     WS_ROT_CTAS_PER_SM = 12
     WS_ACT_CTAS_PER_SM = 8
 
@@ -469,12 +469,28 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                              if prerotate is None else bool(prerotate))
         if self.row_addresses:
             self.ws_prerotate = False
+        if ws_tile_n is None:
+            ws_tile_n = (int(d.fc1.tile_n), int(d.fc1.tile_n))
+        tile_fc1, tile_fc2 = (int(v) for v in ws_tile_n)
+        is_ernie55f_sm120 = _is_ernie55f_sm120_ws_target(
+            d,
+            tier0,
+            tier1,
+            compact_weights=compact_weights,
+            row_addresses=self.row_addresses,
+            ws_wire=self.ws_wire,
+            activations=activations,
+        )
         # Dynamic tile claims (a global counter in the zero-initialized
         # workspace, reset by the last CTA): the route blocks of one expert
         # start together, so the follower's weight reads hit L2 instead of
         # streaming the expert's slice from DRAM again. Bit-identical (every
         # tile still runs its whole K in one CTA).
-        self.ws_dynamic = bool(dynamic_tiles) or "dyn" in os.environ.get("B12X_WS_EXP", "").split(",")
+        self.ws_dynamic = (
+            bool(dynamic_tiles)
+            or is_ernie55f_sm120
+            or "dyn" in os.environ.get("B12X_WS_EXP", "").split(",")
+        )
         self.ws_wire_row = int(self.hidden_size) + int(self.hidden_size) // 32
         if d.direct_topk_routes:
             raise ValueError("warp-specialized mixed Trellis requires packed routes")
@@ -497,18 +513,6 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         # separate launches, so their N tiles may differ: widths that are odd
         # multiples of 128 (GLM TP6 width 384) take 192-wide FC1 tiles (six
         # consumer warps instead of 128-wide tiles' four) and 256-wide FC2.
-        if ws_tile_n is None:
-            ws_tile_n = (int(d.fc1.tile_n), int(d.fc1.tile_n))
-        tile_fc1, tile_fc2 = (int(v) for v in ws_tile_n)
-        is_ernie55f_sm120 = _is_ernie55f_sm120_ws_target(
-            d,
-            tier0,
-            tier1,
-            compact_weights=compact_weights,
-            row_addresses=self.row_addresses,
-            ws_wire=self.ws_wire,
-            activations=activations,
-        )
         if is_ernie55f_sm120 and (tile_fc1, tile_fc2) == (128, 256):
             tile_fc1 = 256
         if compact_weights and (tile_fc1 not in (128, 192) or activations != "a16"):
@@ -532,6 +536,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             raise ValueError("gate/up halves and FC2 must hold whole N tiles")
         self.ws_m = block
         self.ws_mb = block // 16
+        self.ernie_sm120 = is_ernie55f_sm120
         self.ws_tiles = (tile_fc1, tile_fc2)
         self._ws_set_phase(True)
         self.ws_bits = (int(tier0.trellis_bits), int(tier1.trellis_bits))
@@ -553,17 +558,11 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         # GB10 gathers input rows from LPDDR at high latency: four stages cut
         # GLM 5.3 TP4 width-512 FC1 at 2752 rows 7.75 -> 6.93 ms (bit-identical).
         # B12X_WS_A_STAGES overrides it for probes.
-        default_stages = 2 if (is_ernie55f_sm120 and input_stages is None) else 0
-        forced_a = (
-            int(os.environ.get("B12X_WS_A_STAGES", "0"))
-            or int(input_stages or 0)
-            or default_stages
-        )
+        forced_a = int(os.environ.get("B12X_WS_A_STAGES", "0")) or int(input_stages or 0)
         if forced_a not in (0, 2, 3, 4, 5, 6):
             raise ValueError(f"warp-specialized input stages must be 2..6, got {forced_a}")
         for candidate_a in ((forced_a,) if forced_a else (3, 2)):
             rest = budget - candidate_a * (self.ws_a_slot + self.ws_s_slot + 3 * _BARRIER_BYTES)
-
             candidate_bc = (
                 min(_MAX_BC_STAGES, rest // (self.ws_bc_slot + 2 * _BARRIER_BYTES))
                 if rest > 0
@@ -615,7 +614,6 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             self.ws_a_stages,
             self.ws_bc_stages,
             tuple(sorted(self.ws_exp)),
-
             self.ws_wire,
             self.ws_tiles,
             self.ws_dynamic,
@@ -623,8 +621,9 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             self.ws_prerotate,
             self.ws_rot_ctas_per_sm,
             self.ws_act_ctas_per_sm,
-
         )
+        if self.ernie_sm120:
+            key += (("ernie_sm120",),)
         return key + (("row_addresses",),) if self.row_addresses else key
 
     def _ws_set_phase(self, is_fc1: bool):
@@ -1552,7 +1551,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                     get_ptr_as_int64(a_src, src),
                     (row_id >= Int32(0)).to(Int32),
                 )
-        _cp_async_mbar_arrive_noinc(bar)
+        if cutlass.const_expr(self.ernie_sm120):
+            cute.arch.cp_async_commit_group()
+        else:
+            _cp_async_mbar_arrive_noinc(bar)
 
     @cute.jit
     def _ws_rotate_block_wire(self, base: Int32, slot: Int32, valid: Int32, suh_w, ptid: Int32):
@@ -1687,7 +1689,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             if row_id < Int32(0):
                 src = Int64(0)
             _cp_async_u32_pred(s_slot + ptid * Int32(4), src_base + src, (row_id >= Int32(0)).to(Int32))
-        _cp_async_mbar_arrive_noinc(bar)
+        if cutlass.const_expr(self.ernie_sm120):
+            cute.arch.cp_async_commit_group()
+        else:
+            _cp_async_mbar_arrive_noinc(bar)
 
     @cute.jit
     def _ws_issue_a(
@@ -1724,7 +1729,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                     dst,
                     src_addr,
                 )
-        _cp_async_mbar_arrive_noinc(bar)
+        if cutlass.const_expr(self.ernie_sm120):
+            cute.arch.cp_async_commit_group()
+        else:
+            _cp_async_mbar_arrive_noinc(bar)
 
     @cute.jit
     def _ws_rotate_block(self, base: Int32, slot: Int32, valid: Int32, suh_w, ptid: Int32):
@@ -1873,8 +1881,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             st_shared_f32(hdr + Int32(16), scale)
             if cutlass.const_expr(self.compact_weights):
                 st_shared_i32(hdr + Int32(20), live_k)
-            if cutlass.const_expr(self.compact_weights and self.ws_n == 192):
-                st_shared_i32(hdr + Int32(24), live_n)
+                if cutlass.const_expr(self.ws_n == 192):
+                    st_shared_i32(hdr + Int32(24), live_n)
         if cutlass.const_expr(not is_end):
             if ptid < Int32(self.ws_m):
                 idx = packed_route_indices[rb * Int32(self.ws_m) + ptid].to(Int32)
@@ -2002,8 +2010,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         a_issued = Int32(0)
         for i in cutlass.range_constexpr(na):
             if at < total_tiles:
-                self._ws_issue_a_any(is_fc1, 
-                    k_size, a_src, rows, base, Int32(i), ab, ptid,
+                self._ws_issue_a_any(
+                    is_fc1, k_size, a_src, rows, base, Int32(i), ab, ptid,
                     base + a_bar_base + Int32(i * _BARRIER_BYTES),
                     up_suh, _ant, n_tiles,
                 )
@@ -2019,6 +2027,18 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                         if arb != prev_arb:
                             self._ws_load_rows(is_fc1, k_size, rows, packed_route_indices, arb, ptid, live, a_src)
                             prev_arb = arb
+        a_arrived = Int32(0)
+        if cutlass.const_expr(self.ernie_sm120):
+            if a_issued >= Int32(na):
+                cute.arch.cp_async_wait_group(na - 1)
+                _mbar_arrive(base + a_bar_base)
+                a_arrived = Int32(1)
+            elif a_issued > Int32(0):
+                cute.arch.cp_async_wait_group(0)
+                for k in cutlass.range_constexpr(na):
+                    if Int32(k) < a_issued:
+                        _mbar_arrive(base + a_bar_base + Int32(k * _BARRIER_BYTES))
+                a_arrived = a_issued
 
         # Block cursor.
         jd, nclaimed, dt, drb, dnt, dcomb, dtier, dlocal = self._ws_next_claim(
@@ -2037,16 +2057,14 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 dvalid = self._ws_valid_rows(packed_route_indices, drb, live, lane)
             scale = cutlass.Float32(0.0)
             if ptid == Int32(0):
-                if dtier == Int32(1):
-                    scale = t1_global[dlocal].to(cutlass.Float32)
-                else:
-                    scale = t0_global[dlocal].to(cutlass.Float32)
+                scale = (t1_global[dlocal] if dtier == Int32(1) else t0_global[dlocal]).to(cutlass.Float32)
             live_n = Int32(n_total)
             if cutlass.const_expr(self.compact_weights and is_fc1 and self.ws_n == 192):
                 if ptid == Int32(0) and dcomb >= Int32(0) and dcomb < total_experts:
                     live_n = descriptor_map[Int64(3) * Int64(total_experts) + Int64(dcomb)].to(Int32)
             self._ws_publish_tile(
-                base, ti, dvalid, drb, dnt, dtier, scale, packed_route_indices, live, ptid, live_k, live_n, False
+                base, ti, dvalid, drb, dnt, dtier, scale,
+                packed_route_indices, live, ptid, live_k, live_n, False,
             )
             ti += Int32(1)
             suh_addr = Int64(0)
@@ -2056,10 +2074,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 if dnt >= n_tiles // Int32(2):
                     suh_addr = get_ptr_as_int64(up_suh, suh_off)
                 w0, w1, w2, w3 = ld_global_nc_v4_u32(suh_addr)
-                suh_next[0] = w0
-                suh_next[1] = w1
-                suh_next[2] = w2
-                suh_next[3] = w3
+                suh_next[0], suh_next[1], suh_next[2], suh_next[3] = w0, w1, w2, w3
             b = Int32(0)
             while b < blocks_per_tile:
                 if cutlass.const_expr(is_fc1 and not self.ws_prerotate):
@@ -2070,10 +2085,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                         w0, w1, w2, w3 = ld_global_nc_v4_u32(
                             suh_addr + Int64(b + Int32(1)) * Int64(256)
                         )
-                        suh_next[0] = w0
-                        suh_next[1] = w1
-                        suh_next[2] = w2
-                        suh_next[3] = w3
+                        suh_next[0], suh_next[1], suh_next[2], suh_next[3] = w0, w1, w2, w3
                     a_slot = blk % Int32(na)
                     _mbar_wait(
                         base + Int32(self.ws_bar_a_raw) + a_slot * Int32(_BARRIER_BYTES),
@@ -2085,16 +2097,44 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                         self._ws_rotate_block(base, a_slot, dvalid, suh_w, ptid)
                     _mbar_arrive(base + Int32(self.ws_bar_a_full) + a_slot * Int32(_BARRIER_BYTES))
                 if blk >= Int32(1):
-                    # Consumers finished block blk - 1: its A slot and two
-                    # weight units are free.
+                    # On ernie_sm120 with pipelined K4, consumers release bc[slot0] at q==3
+                    # before a_slot and bc[slot1] at block end, so issue _u=0 first.
+                    bc_iters_before_a = 1 if self.ernie_sm120 else 0
+                    for _u in cutlass.range_constexpr(bc_iters_before_a):
+                        if ct < total_tiles:
+                            fill = bc_issued % Int32(nc)
+                            if ptid == Int32(0):
+                                _mbar_wait(
+                                    base + Int32(self.ws_bar_bc_empty) + fill * Int32(_BARRIER_BYTES),
+                                    ((bc_issued // Int32(nc)) & Int32(1)) ^ Int32(1),
+                                )
+                                self._ws_issue_bc(base, fill, cu, crow0, cstride, crow_bytes, clast, ctier)
+                            bc_issued += Int32(1)
+                            cu += Int32(1)
+                            if cu == c_units:
+                                cu = Int32(0)
+                                jc, nclaimed, ct, _crb, cnt, _ccomb, ctier, clocal = (
+                                    self._ws_next_claim(is_fc1, jc, nclaimed, *claim, *meta)
+                                )
+                                if ct < total_tiles:
+                                    c_units = self._ws_live_k(is_fc1, _ccomb, descriptor_map, total_experts) // Int32(64)
+                                    if ptid == Int32(0):
+                                        crow0, cstride, crow_bytes = self._ws_weight_row(
+                                            is_fc1, n_total, k_size, cnt, n_tiles, clocal, ctier,
+                                            t0_w, t1_w, tier0_lo_experts, tier1_lo_experts,
+                                            _ccomb, descriptor_map, total_experts,
+                                        )
+                                        clast = self._ws_last_block(
+                                            block_expert_ids, _crb, route_blocks
+                                        )
                     if at < total_tiles:
                         fill = a_issued % Int32(na)
                         _mbar_wait(
                             base + Int32(self.ws_bar_a_empty) + fill * Int32(_BARRIER_BYTES),
                             ((a_issued // Int32(na)) & Int32(1)) ^ Int32(1),
                         )
-                        self._ws_issue_a_any(is_fc1,
-                            k_size, a_src, rows, base, fill, ab, ptid,
+                        self._ws_issue_a_any(
+                            is_fc1, k_size, a_src, rows, base, fill, ab, ptid,
                             base + a_bar_base + fill * Int32(_BARRIER_BYTES),
                             up_suh, _ant, n_tiles,
                         )
@@ -2112,7 +2152,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                         is_fc1, k_size, rows, packed_route_indices, arb, ptid, live, a_src
                                     )
                                     prev_arb = arb
-                    for _u in cutlass.range_constexpr(2):
+                    for _u in cutlass.range_constexpr(2 - bc_iters_before_a):
                         if ct < total_tiles:
                             fill = bc_issued % Int32(nc)
                             if ptid == Int32(0):
@@ -2141,13 +2181,26 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                         )
                 blk += Int32(1)
                 b += Int32(1)
+                if cutlass.const_expr(self.ernie_sm120):
+                    if a_arrived < a_issued:
+                        if at < total_tiles:
+                            cute.arch.cp_async_wait_group(max(0, na - 2))
+                            arr_slot = a_arrived % Int32(na)
+                            _mbar_arrive(base + a_bar_base + arr_slot * Int32(_BARRIER_BYTES))
+                            a_arrived += Int32(1)
+                        else:
+                            cute.arch.cp_async_wait_group(0)
+                            while a_arrived < a_issued:
+                                arr_slot = a_arrived % Int32(na)
+                                _mbar_arrive(base + a_bar_base + arr_slot * Int32(_BARRIER_BYTES))
+                                a_arrived += Int32(1)
             jd, nclaimed, dt, drb, dnt, dcomb, dtier, dlocal = self._ws_next_claim(
                 is_fc1, jd, nclaimed, *claim, *meta
             )
         # End of the CTA's tiles.
         self._ws_publish_tile(
             base, ti, Int32(-1), Int32(0), Int32(0), Int32(0), cutlass.Float32(0.0),
-            packed_route_indices, live, ptid, Int32(0), Int32(0), True
+            packed_route_indices, live, ptid, Int32(0), Int32(0), True,
         )
         if cutlass.const_expr(self.ws_dynamic):
             # Every CTA's claims precede its arrival (acq_rel); the last CTA
@@ -2487,6 +2540,120 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         return step, blk
 
     @cute.jit
+    def _ws_kloop_ernie_k4_pipe(
+        self,
+        is_fc1: cutlass.Constexpr,
+        tier_idx: cutlass.Constexpr,
+        active: cutlass.Constexpr,
+        k_size: Int32,
+        acc,
+        base: Int32,
+        lut_addr: Int64,
+        tid: Int32,
+        step: Int32,
+        blk: Int32,
+    ):
+        """Pipelined SM120 ERNIE K4/K5 consumer K-loop with early slot0 release at q==3."""
+        bits = self.ws_bits[tier_idx]
+        lane = tid & Int32(31)
+        cw = tid >> Int32(5)
+        na = self.ws_a_stages
+        nc = self.ws_bc_stages
+        mb_count = self.ws_mb
+        blocks = Int32(k_size // 128)
+        row_bytes = self.ws_n16 * 32 * bits
+        lrow = lane & Int32(15)
+        lrow7 = lane & Int32(7)
+        lchunk = lane >> Int32(4)
+        prev_lane = (lane + Int32(31)) & Int32(31)
+        gemm = (self.tier0, self.tier1)[tier_idx].fc2
+        if cutlass.const_expr(is_fc1):
+            gemm = (self.tier0, self.tier1)[tier_idx].fc1
+        is_k4_mul1 = (
+            bits == 4
+            and gemm.trellis_codebook == "mul1"
+            and gemm.is_fp16
+            and "nodecode" not in self.ws_exp
+            and "nomma" not in self.ws_exp
+        )
+        b_col_off = (cw * Int32(2) * Int32(32) + lane) * Int32(4)
+
+        b = Int32(0)
+        while b < blocks:
+            a_slot = blk % Int32(na)
+            unit0 = step >> Int32(2)
+            slot0 = unit0 % Int32(nc)
+            slot1 = (unit0 + Int32(1)) % Int32(nc)
+            _mbar_wait(
+                base + Int32(self.ws_bar_bc_full) + slot0 * Int32(_BARRIER_BYTES),
+                (unit0 // Int32(nc)) & Int32(1),
+            )
+            _mbar_wait(
+                base + Int32(self.ws_bar_a_full) + a_slot * Int32(_BARRIER_BYTES),
+                (blk // Int32(na)) & Int32(1),
+            )
+            a_base = base + Int32(self.ws_a_off) + a_slot * Int32(self.ws_a_slot)
+            a_row_base = a_base + lrow * Int32(256)
+            bc0 = base + Int32(self.ws_bc_off) + slot0 * Int32(self.ws_bc_slot)
+            bc1 = base + Int32(self.ws_bc_off) + slot1 * Int32(self.ws_bc_slot)
+            if cutlass.const_expr(is_k4_mul1):
+                bw0 = ld_shared_u32(bc0 + b_col_off)
+                bw1 = ld_shared_u32(bc0 + b_col_off + Int32(128))
+                for q in cutlass.range_constexpr(8):
+                    chain = (q % 4) // 2
+                    c = Int32(2 * q) + lchunk
+                    pos = (c & Int32(8)) | ((c & Int32(7)) ^ lrow7)
+                    a_addr_q = a_row_base + pos * Int32(16)
+                    a_regs = []
+                    for mb in cutlass.range_constexpr(active):
+                        a_regs.append(ldmatrix_m8n8x4_b16(a_addr_q + Int32(4096 * mb)))
+                    aw0 = cute.arch.shuffle_sync(bw0, prev_lane)
+                    b_frag0 = packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4(bw0, aw0)
+                    aw1 = cute.arch.shuffle_sync(bw1, prev_lane)
+                    if cutlass.const_expr(q == 3):
+                        _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
+                        _mbar_wait(
+                            base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
+                            ((unit0 + Int32(1)) // Int32(nc)) & Int32(1),
+                        )
+                    if cutlass.const_expr(q < 7):
+                        row_addr_nxt = (
+                            (bc0 if cutlass.const_expr(q + 1 < 4) else bc1)
+                            + Int32(((q + 1) % 4) * row_bytes)
+                        )
+                        bw0_nxt = ld_shared_u32(row_addr_nxt + b_col_off)
+                        bw1_nxt = ld_shared_u32(row_addr_nxt + b_col_off + Int32(128))
+                    self._ws_mma_step(active, mb_count, chain, 0, acc, a_regs, b_frag0)
+                    b_frag1 = packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4(bw1, aw1)
+                    self._ws_mma_step(active, mb_count, chain, 1, acc, a_regs, b_frag1)
+                    if cutlass.const_expr(q < 7):
+                        bw0 = bw0_nxt
+                        bw1 = bw1_nxt
+            else:
+                for q in cutlass.range_constexpr(8):
+                    if cutlass.const_expr(q == 4):
+                        _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
+                        _mbar_wait(
+                            base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
+                            ((unit0 + Int32(1)) // Int32(nc)) & Int32(1),
+                        )
+                    chain = (q % 4) // 2
+                    row_addr = (bc0 if cutlass.const_expr(q < 4) else bc1) + Int32((q % 4) * row_bytes)
+                    c = Int32(2 * q) + lchunk
+                    pos = (c & Int32(8)) | ((c & Int32(7)) ^ lrow7)
+                    a_addr_q = a_row_base + pos * Int32(16)
+                    self._ws_kloop_step(
+                        gemm, bits, active, mb_count, chain, acc, a_addr_q, row_addr, lane,
+                        cw, lut_addr,
+                    )
+            _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
+            _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
+            step += Int32(8)
+            blk += Int32(1)
+            b += Int32(1)
+        return step, blk
+
+    @cute.jit
     def _ws_store(
         self,
         active: cutlass.Constexpr,
@@ -2573,6 +2740,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         tid: Int32,
         c_out: cute.Tensor,
     ):
+        use_pipe_k4 = self.ernie_sm120 and not self.ws_a8 and not self.compact_weights
         n_acc = 2 * self.ws_mb * 2 * 2 * 4
         iacc = []
         if cutlass.const_expr(self.ws_a8):
@@ -2620,24 +2788,34 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                     is_fc1, 1, active, k_size, acc, iacc, base, lut_addr, tid,
                                     step, blk,
                                 )
-                            # The A16 store folds two chains. Supply a zero second
-                            # chain to retain its coalesced 16-byte stores.
                             zero = [cute.make_rmem_tensor((1,), cutlass.Float32) for _ in range(n_acc)]
                             for i in cutlass.range_constexpr(n_acc):
                                 zero[i][0] = cutlass.Float32(0.0)
+                            # The A16 store folds two chains. Supply a zero second
+                            # chain to retain its coalesced 16-byte stores.
                             self._ws_store(
                                 active, n_total, acc + zero, tid, hdr, nt, valid,
                                 scale * cutlass.Float32(1.0 / A8_W_SCALE), c_out,
                             )
                         else:
-                            if tier == Int32(0):
-                                step, blk = self._ws_kloop(
-                                    is_fc1, 0, active, live_k, acc, base, lut_addr, tid, step, blk
-                                )
+                            if cutlass.const_expr(use_pipe_k4):
+                                if tier == Int32(0):
+                                    step, blk = self._ws_kloop_ernie_k4_pipe(
+                                        is_fc1, 0, active, live_k, acc, base, lut_addr, tid, step, blk
+                                    )
+                                else:
+                                    step, blk = self._ws_kloop_ernie_k4_pipe(
+                                        is_fc1, 1, active, live_k, acc, base, lut_addr, tid, step, blk
+                                    )
                             else:
-                                step, blk = self._ws_kloop(
-                                    is_fc1, 1, active, live_k, acc, base, lut_addr, tid, step, blk
-                                )
+                                if tier == Int32(0):
+                                    step, blk = self._ws_kloop(
+                                        is_fc1, 0, active, live_k, acc, base, lut_addr, tid, step, blk
+                                    )
+                                else:
+                                    step, blk = self._ws_kloop(
+                                        is_fc1, 1, active, live_k, acc, base, lut_addr, tid, step, blk
+                                    )
                             self._ws_store(
                                 active, n_total, acc, tid, hdr, nt, valid, scale, c_out
                             )

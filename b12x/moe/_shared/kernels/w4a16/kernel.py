@@ -9785,6 +9785,8 @@ class W4A16TopKSumKernel:
         sm120_pdl: bool = False,
         sm120_pdl_shfl: bool = False,
         sm121_pdl_full_rot: bool = False,
+        pdl_legacy_prefetch: bool = False,
+        pdl_10w: bool = False,
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
@@ -9866,11 +9868,22 @@ class W4A16TopKSumKernel:
             self.reply_row_bytes = 0
 
         self.route_warps = 8
+        self.pdl_10w = bool(
+            self.sm120_pdl and not self.sm120_pdl_shfl and self.topk == 10 and pdl_10w
+        )
+        self.pdl_legacy_prefetch = bool(
+            self.sm120_pdl and not self.sm120_pdl_shfl and pdl_legacy_prefetch
+        )
+        self.pdl_route_stride = 10 if self.pdl_10w else 8
         self.cta_threads = (
-            128 if (self.reply_format != 0 or self.sm120_pdl_shfl) else 256
+            128
+            if (self.reply_format != 0 or self.sm120_pdl_shfl)
+            else (320 if self.pdl_10w else 256)
         )
         self.warps_per_cta = (
-            4 if (self.reply_format != 0 or self.sm120_pdl_shfl) else 8
+            4
+            if (self.reply_format != 0 or self.sm120_pdl_shfl)
+            else (10 if self.pdl_10w else 8)
         )
         self.pdl_1warp_max_units = 256 if self.sm120_pdl_shfl else 0
         self.sm121_pdl_full_rot = bool(
@@ -10822,14 +10835,15 @@ class W4A16TopKSumKernel:
             blk = unit - token * nblk
             col0 = blk * Int32(128) + lane * Int32(4)
 
-            n_groups = 2 if self.topk > 8 else 1
+            route_stride = self.pdl_route_stride
+            n_groups = (self.topk + route_stride - 1) // route_stride
             routes = []
             rows = []
             valids = []
             sp01s = []
             sp23s = []
             for rg in cutlass.range_constexpr(n_groups):
-                route = warp + Int32(rg * 8)
+                route = warp + Int32(rg * route_stride)
                 row = token * Int32(self.topk) + route
                 valid = Int32(0)
                 expert = Int32(-1)
@@ -10869,6 +10883,24 @@ class W4A16TopKSumKernel:
 
             cute.arch.griddepcontrol_wait()
 
+            if cutlass.const_expr(self.pdl_legacy_prefetch and n_groups > 1):
+                p01s = []
+                p23s = []
+                for rg in cutlass.range_constexpr(n_groups):
+                    route = routes[rg]
+                    row = rows[rg]
+                    valid = valids[rg]
+                    p01 = Uint32(0)
+                    p23 = Uint32(0)
+                    if route < Int32(self.topk) and valid != Int32(0):
+                        base = Int64(row) * Int64(self.hidden_size) + Int64(col0)
+                        p01, p23 = _ld_global_nc_v2_u32_evict_first(
+                            get_ptr_as_int64(fc2_flat, base), fc2_policy
+                        )
+                    p01s.append(p01)
+                    p23s.append(p23)
+            p01 = Uint32(0)
+            p23 = Uint32(0)
             for rg in cutlass.range_constexpr(n_groups):
                 route = routes[rg]
                 row = rows[rg]
@@ -10881,10 +10913,14 @@ class W4A16TopKSumKernel:
                     hs2 = cutlass.Float32(0.0)
                     hs3 = cutlass.Float32(0.0)
                     if valid != Int32(0):
-                        base = Int64(row) * Int64(self.hidden_size) + Int64(col0)
-                        p01, p23 = _ld_global_nc_v2_u32_evict_first(
-                            get_ptr_as_int64(fc2_flat, base), fc2_policy
-                        )
+                        if cutlass.const_expr(self.pdl_legacy_prefetch and n_groups > 1):
+                            p01 = p01s[rg]
+                            p23 = p23s[rg]
+                        else:
+                            base = Int64(row) * Int64(self.hidden_size) + Int64(col0)
+                            p01, p23 = _ld_global_nc_v2_u32_evict_first(
+                                get_ptr_as_int64(fc2_flat, base), fc2_policy
+                            )
                         v0, v1 = f16x2_to_f32x2(p01)
                         v2, v3 = f16x2_to_f32x2(p23)
                         h0, h1, h2, h3 = self._had128_quad(v0, v1, v2, v3, lane)
@@ -12755,6 +12791,13 @@ def compile_w4a16_topk_sum(
     )
     sm120_pdl = bool(sm120_cap and int(topk) <= 16)
     sm120_pdl_shfl = bool(sm120_cap and int(topk) <= 12 and int(m) > 80)
+    is_ernie_sm120 = bool(
+        sm120_cap
+        and not sm120_pdl_shfl
+        and int(topk) == 10
+        and int(hidden_size) == 2048
+        and str(full_rotation_output_dtype) == "fp32"
+    )
     sm121_pdl_full_rot = bool(
         full_rotation
         and not coupled_hadamard
@@ -12780,6 +12823,8 @@ def compile_w4a16_topk_sum(
         sm120_pdl=sm120_pdl,
         sm120_pdl_shfl=sm120_pdl_shfl,
         sm121_pdl_full_rot=sm121_pdl_full_rot,
+        pdl_legacy_prefetch=bool(is_ernie_sm120 and int(m) > 16),
+        pdl_10w=bool(is_ernie_sm120 and int(m) <= 16),
     )
     base_cache_key = (
         "w4a16_topk_sum",
@@ -12806,7 +12851,16 @@ def compile_w4a16_topk_sum(
     if kernel.sm120_pdl_shfl:
         cache_key += (("sm120_pdl_v3", kernel.pdl_1warp_max_units),)
     elif kernel.sm120_pdl:
-        cache_key += (("sm120_pdl_legacy",),)
+        if kernel.pdl_10w or kernel.pdl_legacy_prefetch:
+            cache_key += (
+                (
+                    "sm120_pdl_legacy",
+                    bool(kernel.pdl_10w),
+                    bool(kernel.pdl_legacy_prefetch),
+                ),
+            )
+        else:
+            cache_key += (("sm120_pdl_legacy",),)
     if kernel.sm121_pdl_full_rot:
         cache_key += (("sm121_pdl_full_rot",),)
     cached = _SUM_CACHE.get(cache_key)
@@ -12872,7 +12926,7 @@ def compile_w4a16_topk_sum(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.topk_sum",
-            6,
+            7,
             cache_key,
         ),
     )
