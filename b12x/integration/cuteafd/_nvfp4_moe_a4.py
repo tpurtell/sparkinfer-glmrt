@@ -46,7 +46,11 @@ from b12x._lib.intrinsics import (
     cp_async4_shared_global,
     cp_async_u32_shared_global,
     cp_async_u64_shared_global,
-    div_rn_f32,
+    cvt_f32_to_e4m3,
+    cvt_fp32x2_to_e2m1x2,
+    fp8_e4m3_to_f32,
+    fmin_f32,
+    fmax_f32,
     ld_shared_u32,
     ld_shared_v4_u32,
     ldmatrix_m8n8x4_b16,
@@ -79,15 +83,37 @@ def nvfp4_input_scale_offset(experts: int, rows: int, k: int) -> int:
 
 
 @cute.jit
-def _quantize_row16(values: cute.Tensor, gs: Float32, packed_at: Int64, scale_at: Int64):
-    packed, scale = quantize_block_fp4(values, max_abs_16(values), gs)
-    st_global_u64(packed_at, packed)
-    st_global_u8(scale_at, scale)
+def _quantize_row16(values: cute.Tensor, gs: Float32, packed_at: Int64, scale_at: Int64,
+                    modelopt: cutlass.Constexpr = False):
+    if const_expr(modelopt):
+        # NVFP4QTensor: round the decoder to E4M3 before dividing by its
+        # product with the checkpoint input scale. Threshold products and
+        # reciprocal multiplication differ at real E2M1 ties.
+        amax = max_abs_16(values)
+        scale = div_rn_f32(amax, Float32(6) * gs)
+        scale = cutlass.select_(scale == Float32(0), Float32(1), scale)
+        scale = fmin_f32(fmax_f32(scale, Float32(2**-9)), Float32(448))
+        bits = cvt_f32_to_e4m3(scale)
+        decoder = fp8_e4m3_to_f32(bits) * gs
+        packed = Uint64(0)
+        for pair in cutlass.range_constexpr(8):
+            lo = div_rn_f32(values[2 * pair], decoder)
+            hi = div_rn_f32(values[2 * pair + 1], decoder)
+            # ModelOpt uses (x < 0) for the sign. Native E2M1 preserves -0.
+            lo = cutlass.select_(lo == Float32(0), Float32(0), lo)
+            hi = cutlass.select_(hi == Float32(0), Float32(0), hi)
+            packed = packed | (Uint64(cvt_fp32x2_to_e2m1x2(lo, hi)) << Uint64(8 * pair))
+        st_global_u64(packed_at, packed)
+        st_global_u8(scale_at, cutlass.Uint8(bits))
+    else:
+        packed, scale = quantize_block_fp4(values, max_abs_16(values), gs)
+        st_global_u64(packed_at, packed)
+        st_global_u8(scale_at, scale)
 
 
 @cute.jit
-def _input_global_scale(raw: Float32, divisor: cutlass.Constexpr):
-    if const_expr(divisor):
+def _input_global_scale(raw: Float32, divisor: cutlass.Constexpr, modelopt: cutlass.Constexpr):
+    if const_expr(divisor or modelopt):
         gs = raw
     else:
         gs = Float32(1.0) / raw
@@ -110,6 +136,8 @@ class ChunkRowsA4:
     def __init__(self, *, k: int, wire: bool, experts: int, scale_rows: int, scale_convention: str = "multiplier",
                  input_kind: str | None = None, row_addresses: bool = False):
         self.divisor = scale_convention == "divisor"
+        self.modelopt = scale_convention == "modelopt"
+        self.scale_key = () if scale_convention == "multiplier" else (scale_convention,)
         self.row_addresses = bool(row_addresses)
         self.input_kind = input_kind or ("fp8" if wire else "bf16")
         if self.input_kind not in ("bf16", "fp8", "nvfp4"):
@@ -124,7 +152,7 @@ class ChunkRowsA4:
 
     def key(self) -> tuple:
         return (("chunk_rows_a4", 2, self.k, self.wire, self.experts, self.in_offset)
-                + (("divisor",) if self.divisor else ())
+                + self.scale_key
                 + (("row_addresses",) if self.row_addresses else ())
                 + (("nvfp4_input",) if self.input_kind == "nvfp4" else ()))
 
@@ -167,7 +195,7 @@ class ChunkRowsA4:
                 row = self.row_base(src, source)
                 if const_expr(self.input_kind != "nvfp4"):
                     gs = _input_global_scale(
-                        _ld_f32(Int64(scales.toint()) + Int64(self.in_offset) + Int64(e) * Int64(4)), self.divisor)
+                        _ld_f32(Int64(scales.toint()) + Int64(self.in_offset) + Int64(e) * Int64(4)), self.divisor, self.modelopt)
                 groups = self.k // 16
                 for it in cutlass.range_constexpr(_ceil(groups, self.threads)):
                     grp = Int32(it * self.threads) + tidx
@@ -192,7 +220,7 @@ class ChunkRowsA4:
                                 for q in cutlass.range_constexpr(4):
                                     values[8 * half + 2 * q] = _bf16_lo(w[q])
                                     values[8 * half + 2 * q + 1] = _bf16_hi(w[q])
-                            _quantize_row16(values, gs, packed_at, scale_at)
+                            _quantize_row16(values, gs, packed_at, scale_at, self.modelopt)
 
 
 class ChunkSwiGLUA4:
@@ -206,6 +234,8 @@ class ChunkSwiGLUA4:
                  activation: str = "silu_bf16_product", alpha: float | None = None, beta: float | None = None,
                  scale_convention: str = "multiplier"):
         self.divisor = scale_convention == "divisor"
+        self.modelopt = scale_convention == "modelopt"
+        self.scale_key = () if scale_convention == "multiplier" else (scale_convention,)
         self.inter, self.experts, self.limit = int(inter), int(experts), float(limit)
         self.post_silu = activation == "silu_post_clamp_fp32_product"
         self.oai = activation == "swigluoai"
@@ -215,7 +245,7 @@ class ChunkSwiGLUA4:
     def key(self) -> tuple:
         return ("chunk_swiglu_a4", self.inter, self.experts, self.limit, self.in_offset) + (
             ("silu_post_clamp_fp32_product",) if self.post_silu else ()) + (
-                ("swigluoai", self.alpha, self.beta) if self.oai else ()) + (("divisor",) if self.divisor else ())
+                ("swigluoai", self.alpha, self.beta) if self.oai else ()) + self.scale_key
 
     @cute.jit
     def __call__(self, g: cute.Pointer, u: cute.Pointer, meta: cute.Pointer, scales: cute.Pointer,
@@ -235,10 +265,8 @@ class ChunkSwiGLUA4:
         if (tile < _i32_at(Int64(meta.toint()), 1)) & (grp < Int32(groups)):
             e, first, live = _chunk(meta, self.experts, tile)
             if r < live:
-                if const_expr(self.divisor):
-                    gs = _ld_f32(Int64(scales.toint()) + Int64(self.in_offset) + Int64(e) * Int64(4))
-                else:
-                    gs = Float32(1.0) / _ld_f32(Int64(scales.toint()) + Int64(self.in_offset) + Int64(e) * Int64(4))
+                gs = _input_global_scale(_ld_f32(Int64(scales.toint()) + Int64(self.in_offset) + Int64(e) * Int64(4)),
+                                         self.divisor, self.modelopt)
                 at = (Int64(first + r) * Int64(self.inter) + Int64(grp) * Int64(16)) * Int64(2)
                 values = cute.make_rmem_tensor(cute.make_layout((16,), stride=(1,)), Float32)
                 for half in cutlass.range_constexpr(2):
@@ -266,7 +294,7 @@ class ChunkSwiGLUA4:
                                 silu = _round_bf16(div_rn_f32(gate, Float32(1.0) + cute.math.exp(-gate, fastmath=False)))
                                 values[8 * half + 2 * q + side] = _round_bf16(silu * up)
                 _quantize_row16(values, gs, Int64(aq.toint()) + Int64(i) * Int64(self.inter // 2) + Int64(grp) * Int64(8),
-                                Int64(a_s.toint()) + Int64(i) * Int64(groups) + Int64(grp))
+                                Int64(a_s.toint()) + Int64(i) * Int64(groups) + Int64(grp), self.modelopt)
 
 
 class StreamNvfp4LinearA4:
@@ -284,6 +312,8 @@ class StreamNvfp4LinearA4:
                  live_min: int = 1, live_max: int = 128, scale_convention: str = "multiplier",
                  k_block: int | None = None):
         self.divisor = scale_convention == "divisor"
+        self.modelopt = scale_convention == "modelopt"
+        self.scale_key = () if scale_convention == "multiplier" else (scale_convention,)
         self.n, self.k, self.experts = int(n), int(k), int(experts)
         self.tile_m, self.tile_n = int(tile_m), int(tile_n)
         self.live_min, self.live_max = int(live_min), int(live_max)
@@ -320,7 +350,7 @@ class StreamNvfp4LinearA4:
 
     def key(self) -> tuple:
         return ("stream_linear_nvfp4_a4", 6, self.n, self.k, self.experts, self.k_block,
-                self.tile_m, self.tile_n, self.live_min, self.live_max) + (("divisor",) if self.divisor else ())
+                self.tile_m, self.tile_n, self.live_min, self.live_max) + self.scale_key
 
     def _storage(self):
         class Storage:
@@ -599,7 +629,7 @@ class StreamNvfp4GateUpA4(StreamNvfp4LinearA4):
         return ("stream_gate_up_nvfp4_a4", 6, self.inter, self.k, self.experts, self.k_block, self.stages,
                 self.limit, self.down_in_offset, self.tile_m, self.tile_n, self.live_min, self.live_max) + (
                     ("silu_post_clamp_fp32_product",) if self.post_silu else ()) + (
-                ("swigluoai", self.alpha, self.beta) if self.oai else ()) + (("divisor",) if self.divisor else ())
+                ("swigluoai", self.alpha, self.beta) if self.oai else ()) + self.scale_key
 
     def _storage(self):
         class Storage:
@@ -713,10 +743,8 @@ class StreamNvfp4GateUpA4(StreamNvfp4LinearA4):
                                 st_shared_u32(ring + row * Int32(self.x_stride) + col * Int32(2),
                                               pack_f32x2_to_bfloat2(acc[f] * factor, acc[f + 1] * factor))
                 cute.arch.sync_threads()
-                if const_expr(self.divisor):
-                    gs = _ld_f32(Int64(s2.toint()) + Int64(self.down_in_offset) + Int64(e) * Int64(4))
-                else:
-                    gs = Float32(1.0) / _ld_f32(Int64(s2.toint()) + Int64(self.down_in_offset) + Int64(e) * Int64(4))
+                gs = _input_global_scale(_ld_f32(Int64(s2.toint()) + Int64(self.down_in_offset) + Int64(e) * Int64(4)),
+                                         self.divisor, self.modelopt)
                 groups = self.half_n // 16
                 for it in cutlass.range_constexpr(_ceil(self.tile_m * groups, self.threads)):
                     gi = tidx + Int32(it * self.threads)
@@ -733,4 +761,4 @@ class StreamNvfp4GateUpA4(StreamNvfp4LinearA4):
                         i = Int64(tile) * Int64(STREAM_TILE_M) + Int64(row)
                         col16 = Int64(n0 // Int32(16) + grp)
                         _quantize_row16(values, gs, Int64(act.toint()) + i * Int64(self.inter // 2) + col16 * Int64(8),
-                                        Int64(act_s.toint()) + i * Int64(self.inter // 16) + col16)
+                                        Int64(act_s.toint()) + i * Int64(self.inter // 16) + col16, self.modelopt)
