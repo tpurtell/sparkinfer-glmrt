@@ -5476,7 +5476,10 @@ class _Hy4Attention:
             self.merge = None
         elif self.use_i8_decode_fast:
             self.i8_has_h32 = (self.page_size == 1 and g.heads >= 32 and g.heads % 32 == 0 and self.splits > 1)
-            self.i8_has_h16 = (not self.i8_has_h32) or (self.page_size == 1 and self.splits > 1)
+            # A 32-head program runs every launch on the 32-head kernel, single-split ones too: its
+            # CTAs read each selected record once for both head groups, and a saturated
+            # single-split launch (draft bursts) is bound by those reads.
+            self.i8_has_h16 = not self.i8_has_h32
             self.i8_fwd_h16 = (
                 _Hy4I8MlaForward(
                     total_q_heads=g.heads,
@@ -5625,16 +5628,10 @@ class _Hy4Attention:
                 if eff < Int32(1):
                     eff = Int32(1)
                 if cutlass.const_expr(self.i8_has_h32):
-                    if eff <= Int32(1):
-                        self.i8_fwd_h16(
-                            query, kv_cache, table, lengths, cu, out, lse_out, po, pl,
-                            scale_log2, page_table_width, rows, batch, eff, stream,
-                        )
-                    else:
-                        self.i8_fwd_h32(
-                            query, kv_cache, table, lengths, cu, out, lse_out, po, pl,
-                            scale_log2, page_table_width, rows, batch, eff, stream,
-                        )
+                    self.i8_fwd_h32(
+                        query, kv_cache, table, lengths, cu, out, lse_out, po, pl,
+                        scale_log2, page_table_width, rows, batch, eff, stream,
+                    )
                 else:
                     self.i8_fwd_h16(
                         query, kv_cache, table, lengths, cu, out, lse_out, po, pl,
