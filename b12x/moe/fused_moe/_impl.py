@@ -8349,6 +8349,7 @@ def _projection_mixed_tile_config(
     intermediate_size: int,
     token_count: int,
     direct_topk_routes: bool,
+    activation: str | None = None,
 ) -> tuple[int, int, int, int]:
     """Resolve a mixed-Trellis tile geometry for the whole-tile scheduler."""
 
@@ -8356,7 +8357,21 @@ def _projection_mixed_tile_config(
         # SM120 CUDA-graph sweeps on GLM H4096/I2048 show that the wider K128
         # tile removes one packed-route wave at M10..M32.  Tiny speculative
         # batches and the block-64 prefill plan remain faster with K64/N256.
-        if not direct_topk_routes and 10 <= int(token_count) <= 32:
+        if (
+            not direct_topk_routes
+            and 10 <= int(token_count) <= 32
+        ):
+            # ERNIE SM120 TP1/TP2 m16 (SiTU, H=2048, I=1024/2048) keeps K64/N256
+            # so literal cap=16 matches cap=1/80 bitwise without altering SM121
+            # ERNIE controls or non-SiTU models (which retain K128). Callers that
+            # do not forward activation yet pass None.
+            if (
+                int(hidden_size) == 2048
+                and int(intermediate_size) in (1024, 2048)
+                and (activation is None or normalize_moe_activation(activation) == "situ")
+                and _current_compute_capability() == (12, 0)
+            ):
+                return (64, 256, 64, 256)
             return (128, 128, 128, 128)
         # Each gate/up projection must contain whole CTA N tiles. Qwen
         # has I=640, so GLM's N256 default is not legal for FC1.
@@ -8686,6 +8701,7 @@ def _plan_projection_mixed_trellis_launches(
                     intermediate_size=core_plan.n,
                     token_count=token_count,
                     direct_topk_routes=direct_topk_routes,
+                    activation=core_plan.activation,
                 ),
                 trellis_codebook=core_plan.trellis_codebook or MCG,
                 swiglu_limit=core_plan.swiglu_limit,

@@ -440,3 +440,43 @@ def test_projection_mixed_qwen_geometry_has_whole_projection_tiles():
             )
             assert 640 % tiles[1] == 0
             assert 2560 % tiles[3] == 0
+
+
+def test_projection_mixed_tile_config_ernie_sm120_activation_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fused_moe_impl, "_current_compute_capability", lambda: (12, 0))
+    for intermediate in (1024, 2048):
+        assert fused_moe_impl._projection_mixed_tile_config(
+            None,
+            hidden_size=2048,
+            intermediate_size=intermediate,
+            token_count=16,
+            direct_topk_routes=False,
+            activation="situ",
+        ) == (64, 256, 64, 256)
+        assert fused_moe_impl._projection_mixed_tile_config(
+            None,
+            hidden_size=2048,
+            intermediate_size=intermediate,
+            token_count=16,
+            direct_topk_routes=False,
+        ) == (64, 256, 64, 256)
+        assert fused_moe_impl._projection_mixed_tile_config(
+            None,
+            hidden_size=2048,
+            intermediate_size=intermediate,
+            token_count=16,
+            direct_topk_routes=False,
+            activation="silu",
+        ) == (128, 128, 128, 128)
+
+    monkeypatch.setattr(fused_moe_impl, "_current_compute_capability", lambda: (12, 1))
+    assert fused_moe_impl._projection_mixed_tile_config(
+        None,
+        hidden_size=2048,
+        intermediate_size=2048,
+        token_count=16,
+        direct_topk_routes=False,
+        activation="situ",
+    ) == (128, 128, 128, 128)

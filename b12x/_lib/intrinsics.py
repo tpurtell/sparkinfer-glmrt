@@ -6732,27 +6732,44 @@ def packed_dequant_trellis_mul1_to_half2x4(
     bits = int(bits)
     if bits not in (1, 2, 3, 4, 5, 6):
         raise ValueError("MUL1 supports only K1--K6")
-    lines = []
-    for index in range(8):
-        if bits == 6:
-            shift = (7 - index) * bits
-            if shift < 32:
-                extract = f"shf.r.wrap.b32 w{index}, $4, $5, {shift};"
+    if bits == 4:
+        lines = [
+            "shr.u32 s4a, $4, 4;",
+            "shr.u32 s4b, $5, 4;",
+            "and.b32 w7, $4, 0xffff;",
+            "and.b32 w6, s4a, 0xffff;",
+            "prmt.b32 w5, $4, 0, 0x4421;",
+            "prmt.b32 w4, s4a, 0, 0x4421;",
+            "and.b32 w3, $5, 0xffff;",
+            "and.b32 w2, s4b, 0xffff;",
+            "prmt.b32 w1, $5, 0, 0x4421;",
+            "prmt.b32 w0, s4b, 0, 0x4421;",
+        ]
+    else:
+        lines = []
+        for index in range(8):
+            if bits == 6:
+                shift = (7 - index) * bits
+                if shift < 32:
+                    extract = f"shf.r.wrap.b32 w{index}, $4, $5, {shift};"
+                else:
+                    extract = f"shr.u32 w{index}, $5, {shift - 32};"
+                extract += f" and.b32 w{index}, w{index}, 0xffff;"
             else:
-                extract = f"shr.u32 w{index}, $5, {shift - 32};"
-            extract += f" and.b32 w{index}, w{index}, 0xffff;"
-        else:
-            source = "$5" if index < 4 else "$4"
-            shift = (3 - (index & 3)) * bits
-            extract = f"bfe.u32 w{index}, {source}, {shift}, 16;"
-        lines.extend((extract,
-                      f"mul.lo.u32 w{index}, w{index}, {_TRELLIS_MUL1:#x};",
-                      f"dp4a.u32.u32 w{index}, w{index}, ones, acc;"))
+                source = "$5" if index < 4 else "$4"
+                shift = (3 - (index & 3)) * bits
+                extract = f"bfe.u32 w{index}, {source}, {shift}, 16;"
+            lines.append(extract)
+    for index in range(8):
+        lines.extend((
+            f"mul.lo.u32 w{index}, w{index}, {_TRELLIS_MUL1:#x};",
+            f"dp4a.u32.u32 w{index}, w{index}, ones, acc;",
+        ))
     for pair in range(4):
         lines.extend((f"prmt.b32 h, w{2*pair}, w{2*pair+1}, 0x5410;",
                       f"fma.rn.f16x2 ${pair}, h, kinv, kbias;"))
     asm = """{
-        .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7,h,ones,acc,kinv,kbias;
+        .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7,s4a,s4b,h,ones,acc,kinv,kbias;
         mov.b32 ones, 0x01010101;
         mov.b32 acc, 0x00006400;
         mov.b32 kinv, 0x1eee1eee;
@@ -6762,6 +6779,63 @@ def packed_dequant_trellis_mul1_to_half2x4(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
         [Uint32(win_a).ir_value(loc=loc, ip=ip),
          Uint32(win_b).ir_value(loc=loc, ip=ip)],
+        asm, "=r,=r,=r,=r,r,r", has_side_effects=False,
+        is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip))
+                 for i in range(4))
+
+
+@dsl_user_op
+def packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4(
+    bw, aw, *, loc=None, ip=None
+):
+    """Bit-exact K4 MUL1 decode directly from lane ring word ``bw`` and shuffled ``aw``.
+
+    Avoids ``SGXT.U32`` sign/extract pairs and avoids ``_prmt_b32_5432`` before
+    decode, allowing weights w3..w7 to compute without waiting on ``SHFL(aw)``.
+    """
+    lines = [
+        "shr.u32 s4, $4, 4;",
+        "and.b32 w7, $4, 0xffff;",
+        "and.b32 w6, s4, 0xffff;",
+        "prmt.b32 w5, $4, 0, 0x4421;",
+        "prmt.b32 w4, s4, 0, 0x4421;",
+        "prmt.b32 w3, $4, 0, 0x4432;",
+    ]
+    for index in (7, 6, 5, 4, 3):
+        lines.extend((
+            f"mul.lo.u32 w{index}, w{index}, {_TRELLIS_MUL1:#x};",
+            f"dp4a.u32.u32 w{index}, w{index}, ones, acc;",
+        ))
+    lines.extend((
+        "shf.r.wrap.b32 t4, $4, $5, 20;",
+        "shf.r.wrap.b32 t8, $4, $5, 24;",
+        "and.b32 w2, t4, 0xffff;",
+        "and.b32 w1, t8, 0xffff;",
+        "prmt.b32 w0, t4, 0, 0x4421;",
+    ))
+    for index in (2, 1, 0):
+        lines.extend((
+            f"mul.lo.u32 w{index}, w{index}, {_TRELLIS_MUL1:#x};",
+            f"dp4a.u32.u32 w{index}, w{index}, ones, acc;",
+        ))
+    for pair in (3, 2, 1, 0):
+        lines.extend((
+            f"prmt.b32 h, w{2*pair}, w{2*pair+1}, 0x5410;",
+            f"fma.rn.f16x2 ${pair}, h, kinv, kbias;",
+        ))
+    asm = """{
+        .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7,s4,t4,t8,h,ones,acc,kinv,kbias;
+        mov.b32 ones, 0x01010101;
+        mov.b32 acc, 0x00006400;
+        mov.b32 kinv, 0x1eee1eee;
+        mov.b32 kbias, 0xc931c931;
+    """ + "\n".join(lines) + "\n}"
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Uint32(bw).ir_value(loc=loc, ip=ip),
+         Uint32(aw).ir_value(loc=loc, ip=ip)],
         asm, "=r,=r,=r,=r,r,r", has_side_effects=False,
         is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
     )

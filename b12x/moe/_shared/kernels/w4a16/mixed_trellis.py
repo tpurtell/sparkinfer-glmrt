@@ -22,12 +22,15 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass.base_dsl.compiler import OptLevel
-from cutlass.cutlass_dsl import Int32, Int64
+from cutlass.cutlass_dsl import Int32, Int64, Uint32
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.intrinsics import (
     bfloat2_to_float2_scaled,
+    cvt_bf16x2_to_f16x2_via_f32,
+    f16x2_to_f32x2,
     get_ptr_as_int64,
+    half2_mul,
     half2_to_float2_scaled,
     ld_global_nc_v2_u32,
     pack_f32x2_to_f16x2,
@@ -54,6 +57,8 @@ from .kernel import (
     W4A16FusedMoeKernel,
     _cutlass_element_dtype,
     _fake_m_for_specialization,
+    _lane_bit_sign_f32,
+    _ld_global_nc_v2_u32_pred,
     _trellis256_execution_lut,
     _w4a16_small_m_splitk_enabled,
     compile_w4a16_topk_sum,
@@ -1151,11 +1156,28 @@ class W4A16MixedTrellisKernel:
         lane = tid & Int32(31)
         warps_per_cta = Int32(self.cta_threads // 32)
         hidden = Int32(self.hidden_size)
+        hidden_i64 = Int64(self.hidden_size)
         nblk = Int32(self.hidden_size // 128)
-        blocks_per_unit = 2 if (self.hidden_size // 128) % 2 == 0 else _ROTATION_BLOCKS_PER_UNIT
+        blocks_per_unit = (
+            1
+            if self.top_k <= 32
+            else (2 if (self.hidden_size // 128) % 2 == 0 else _ROTATION_BLOCKS_PER_UNIT)
+        )
         groups = (nblk + Int32(blocks_per_unit - 1)) // Int32(blocks_per_unit)
         unit = cta * warps_per_cta + (tid >> Int32(5))
         unit_stride = grid_x * warps_per_cta
+        sg0 = _lane_bit_sign_f32(lane, Int32(1))
+        sg1 = _lane_bit_sign_f32(lane, Int32(2))
+        sg2 = _lane_bit_sign_f32(lane, Int32(4))
+        sg3 = _lane_bit_sign_f32(lane, Int32(8))
+        sg4 = _lane_bit_sign_f32(lane, Int32(16))
+        x_base = get_ptr_as_int64(x_input, Int64(0))
+        gsuh_base = get_ptr_as_int64(gate_suh, Int64(0))
+        usuh_base = get_ptr_as_int64(up_suh, Int64(0))
+        ag_base = get_ptr_as_int64(a_gate, Int64(0))
+        au_base = get_ptr_as_int64(a_up, Int64(0))
+        topk_i32 = Int32(self.top_k)
+        topk_i64 = Int64(self.top_k)
         while unit < active_m * groups:
             token = unit // groups
             first_blk = (unit - token * groups) * Int32(blocks_per_unit)
@@ -1164,57 +1186,89 @@ class W4A16MixedTrellisKernel:
                 last_blk = nblk
             if cutlass.const_expr(self.top_k <= 32):
                 my_expert = Int32(-1)
-                if lane < Int32(self.top_k):
-                    global_expert = raw_topk_ids[token * Int32(self.top_k) + lane].to(Int32)
+                if lane < topk_i32:
+                    global_expert = raw_topk_ids[token * topk_i32 + lane].to(Int32)
                     if global_expert >= Int32(0) and global_expert < route_num_experts:
                         route_expert = global_to_combined[global_expert].to(Int32)
-                        if route_expert < total_experts:
+                        if route_expert >= Int32(0) and route_expert < total_experts:
                             my_expert = route_expert
                 blk = first_blk
+                tok_base_i64 = Int64(token) * topk_i64
+                tok_x_base_i64 = Int64(token) * hidden_i64
+                ex0 = cute.arch.shuffle_sync(my_expert, Int32(0))
                 while blk < last_blk:
                     col = blk * Int32(128) + lane * Int32(4)
-                    xw0, xw1 = ld_global_nc_v2_u32(get_ptr_as_int64(x_input, token * hidden + col))
-                    x0, x1 = bfloat2_to_float2_scaled(xw0, cutlass.Float32(1.0))
-                    x2, x3 = bfloat2_to_float2_scaled(xw1, cutlass.Float32(1.0))
-                    x0, x1 = half2_to_float2_scaled(pack_f32x2_to_f16x2(x0, x1), cutlass.Float32(1.0))
-                    x2, x3 = half2_to_float2_scaled(pack_f32x2_to_f16x2(x2, x3), cutlass.Float32(1.0))
+                    col_i64 = Int64(col)
+                    xw0, xw1 = ld_global_nc_v2_u32(
+                        x_base + (tok_x_base_i64 + col_i64) * Int64(2)
+                    )
+                    ok_cur = (ex0 >= Int32(0)).to(Int32)
+                    safe_ex0 = cutlass.select_(ok_cur != Int32(0), ex0, Int32(0))
+                    s0_off = (Int64(safe_ex0) * hidden_i64 + col_i64) * Int64(2)
+                    cur_gw0, cur_gw1 = _ld_global_nc_v2_u32_pred(gsuh_base + s0_off, ok_cur)
+                    cur_uw0, cur_uw1 = _ld_global_nc_v2_u32_pred(usuh_base + s0_off, ok_cur)
+                    xh0 = cvt_bf16x2_to_f16x2_via_f32(xw0)
+                    xh1 = cvt_bf16x2_to_f16x2_via_f32(xw1)
                     j = Int32(0)
-                    while j < Int32(self.top_k):
-                        expert_j = cute.arch.shuffle_sync(my_expert, j)
-                        if expert_j >= Int32(0):
-                            s_off = expert_j * hidden + col
-                            out_off = (token * Int32(self.top_k) + j) * hidden + col
-                            gw0, gw1 = ld_global_nc_v2_u32(get_ptr_as_int64(gate_suh, s_off))
-                            uw0, uw1 = ld_global_nc_v2_u32(get_ptr_as_int64(up_suh, s_off))
-                            gs0, gs1 = half2_to_float2_scaled(gw0, cutlass.Float32(1.0))
-                            gs2, gs3 = half2_to_float2_scaled(gw1, cutlass.Float32(1.0))
-                            gv0, gv1 = half2_to_float2_scaled(
-                                pack_f32x2_to_f16x2(x0 * gs0, x1 * gs1), cutlass.Float32(1.0)
+                    while j < topk_i32:
+                        next_j = j + Int32(1)
+                        ok_nxt = Int32(0)
+                        nxt_gw0 = Uint32(0)
+                        nxt_gw1 = Uint32(0)
+                        nxt_uw0 = Uint32(0)
+                        nxt_uw1 = Uint32(0)
+                        if next_j < topk_i32:
+                            ex_nxt = cute.arch.shuffle_sync(my_expert, next_j)
+                            ok_nxt = (ex_nxt >= Int32(0)).to(Int32)
+                            safe_nxt = cutlass.select_(ok_nxt != Int32(0), ex_nxt, Int32(0))
+                            sn_off = (Int64(safe_nxt) * hidden_i64 + col_i64) * Int64(2)
+                            nxt_gw0, nxt_gw1 = _ld_global_nc_v2_u32_pred(
+                                gsuh_base + sn_off, ok_nxt
                             )
-                            gv2, gv3 = half2_to_float2_scaled(
-                                pack_f32x2_to_f16x2(x2 * gs2, x3 * gs3), cutlass.Float32(1.0)
+                            nxt_uw0, nxt_uw1 = _ld_global_nc_v2_u32_pred(
+                                usuh_base + sn_off, ok_nxt
                             )
-                            gh0, gh1, gh2, gh3 = self.driver._had128_quad(gv0, gv1, gv2, gv3, lane)
+                        if ok_cur != Int32(0):
+                            gv0, gv1 = f16x2_to_f32x2(half2_mul(xh0, cur_gw0))
+                            gv2, gv3 = f16x2_to_f32x2(half2_mul(xh1, cur_gw1))
+                            uv0, uv1 = f16x2_to_f32x2(half2_mul(xh0, cur_uw0))
+                            uv2, uv3 = f16x2_to_f32x2(half2_mul(xh1, cur_uw1))
+                            gh0, gh1, gh2, gh3, uh0, uh1, uh2, uh3 = (
+                                self.driver._had128_quad_pair_branchless(
+                                    gv0,
+                                    gv1,
+                                    gv2,
+                                    gv3,
+                                    uv0,
+                                    uv1,
+                                    uv2,
+                                    uv3,
+                                    sg0,
+                                    sg1,
+                                    sg2,
+                                    sg3,
+                                    sg4,
+                                )
+                            )
+                            out_byte_off = (
+                                (tok_base_i64 + Int64(j)) * hidden_i64 + col_i64
+                            ) * Int64(2)
                             st_global_v2_u32(
-                                get_ptr_as_int64(a_gate, out_off),
+                                ag_base + out_byte_off,
                                 pack_f32x2_to_f16x2(gh0, gh1),
                                 pack_f32x2_to_f16x2(gh2, gh3),
                             )
-                            us0, us1 = half2_to_float2_scaled(uw0, cutlass.Float32(1.0))
-                            us2, us3 = half2_to_float2_scaled(uw1, cutlass.Float32(1.0))
-                            uv0, uv1 = half2_to_float2_scaled(
-                                pack_f32x2_to_f16x2(x0 * us0, x1 * us1), cutlass.Float32(1.0)
-                            )
-                            uv2, uv3 = half2_to_float2_scaled(
-                                pack_f32x2_to_f16x2(x2 * us2, x3 * us3), cutlass.Float32(1.0)
-                            )
-                            uh0, uh1, uh2, uh3 = self.driver._had128_quad(uv0, uv1, uv2, uv3, lane)
                             st_global_v2_u32(
-                                get_ptr_as_int64(a_up, out_off),
+                                au_base + out_byte_off,
                                 pack_f32x2_to_f16x2(uh0, uh1),
                                 pack_f32x2_to_f16x2(uh2, uh3),
                             )
-                        j += Int32(1)
+                        ok_cur = ok_nxt
+                        cur_gw0 = nxt_gw0
+                        cur_gw1 = nxt_gw1
+                        cur_uw0 = nxt_uw0
+                        cur_uw1 = nxt_uw1
+                        j = next_j
                     blk += Int32(1)
             else:
                 experts = []
@@ -3015,9 +3069,9 @@ def compile_mixed_trellis(
         tier1_bits=int(tier1_bits),
         trellis_codebook=trellis_codebook,
         fc1_tile_k=fc1_tile_k,
-        fc1_tile_n=ws_tile_n[0] if ws_tile_n else fc1_tile_n,
+        fc1_tile_n=kernel.ws_tiles[0] if warp_specialized else fc1_tile_n,
         fc2_tile_k=fc2_tile_k,
-        fc2_tile_n=ws_tile_n[1] if ws_tile_n else fc2_tile_n,
+        fc2_tile_n=kernel.ws_tiles[1] if warp_specialized else fc2_tile_n,
         moe_block_size=int(moe_block_size),
         fc2_moe_block_size=int(kernel.driver.fc2.moe_block_size),
         fc2_schedule_route_block_factor=int(
