@@ -4283,6 +4283,32 @@ class _Hy4MergeKernel:
         )
 
 
+@dsl_user_op
+def _half2_clamp_finite(x: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Clamp both FP16 lanes to the finite range (+-65504)."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(x).ir_value(loc=loc, ip=ip)],
+            """
+            {
+                .reg .b32 hi, lo, t;
+                mov.b32 hi, 0x7BFF7BFF;
+                mov.b32 lo, 0xFBFFFBFF;
+                min.f16x2 t, $1, hi;
+                max.f16x2 $0, t, lo;
+            }
+            """,
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 @cute.jit
 def _io_gather_i8_mla_chunk_p1(
     cache_base: Int64,
@@ -4453,6 +4479,7 @@ class _Hy4I8MlaForward:
         self.hpb = int(hpb)
         self.n_hg = self.hpb // 16
         self.qk_share = self.n_hg == 2 and os.environ.get("B12X_X_QK_SHARE", "1") == "1"
+        self.q_norm = os.environ.get("B12X_X_QNORM", "0") == "1"
         self.bi = 32
         self.stages = 3 if self.n_hg == 1 else 2
         self.page_size = int(page_size)
@@ -4527,6 +4554,15 @@ class _Hy4I8MlaForward:
         )
 
     @cute.jit
+    def _q_half2(self, word: Uint32, inv_s: Float32) -> Uint32:
+        """One BF16 query pair as FP16. A BF16 value is exact in FP16 between 2^-14 and 65504, so
+        the default path converts without a scale: larger magnitudes saturate at +-65504 and
+        smaller ones round to an FP16 subnormal (absolute error below 3e-8)."""
+        if cutlass.const_expr(self.q_norm):
+            return pack_f32x2_to_half2(_bf16_lo(word) * inv_s, _bf16_hi(word) * inv_s)
+        return _half2_clamp_finite(pack_f32x2_to_half2(_bf16_lo(word), _bf16_hi(word)))
+
+    @cute.jit
     def _stage_q_smem(
         self,
         q_gmem_base: Int64,
@@ -4546,18 +4582,20 @@ class _Hy4I8MlaForward:
             u1_0, u1_1, u1_2, u1_3 = ld_global_nc_v4_u32(row_q_ptr + Int64((t16 + Int32(16)) * 16))
             u2_0, u2_1, u2_2, u2_3 = ld_global_nc_v4_u32(row_q_ptr + Int64((t16 + Int32(32)) * 16))
             u3_0, u3_1, u3_2, u3_3 = ld_global_nc_v4_u32(row_q_ptr + Int64((t16 + Int32(48)) * 16))
-            amax_lo = bf16x16_reduce_amax(
-                u0_0, u0_1, u0_2, u0_3, u1_0, u1_1, u1_2, u1_3, width=16
-            )
-            amax_hi = bf16x16_reduce_amax(
-                u2_0, u2_1, u2_2, u2_3, u3_0, u3_1, u3_2, u3_3, width=16
-            )
-            amax = fmax_f32(amax_lo, amax_hi)
-            has_nz = amax > Float32(1.0e-35)
-            inv_s = (rcp_approx_ftz(amax) * Float32(16.0)) if has_nz else Float32(0.0)
-            q_s = (amax * Float32(1.0 / 16.0)) if has_nz else Float32(0.0)
-            if t16 == Int32(0):
-                st_shared_f32(q_scale_addr + h_loc * Int32(4), q_s)
+            inv_s = Float32(1.0)
+            if cutlass.const_expr(self.q_norm):
+                amax_lo = bf16x16_reduce_amax(
+                    u0_0, u0_1, u0_2, u0_3, u1_0, u1_1, u1_2, u1_3, width=16
+                )
+                amax_hi = bf16x16_reduce_amax(
+                    u2_0, u2_1, u2_2, u2_3, u3_0, u3_1, u3_2, u3_3, width=16
+                )
+                amax = fmax_f32(amax_lo, amax_hi)
+                has_nz = amax > Float32(1.0e-35)
+                inv_s = (rcp_approx_ftz(amax) * Float32(16.0)) if has_nz else Float32(0.0)
+                q_s = (amax * Float32(1.0 / 16.0)) if has_nz else Float32(0.0)
+                if t16 == Int32(0):
+                    st_shared_f32(q_scale_addr + h_loc * Int32(4), q_s)
             hg_off: cutlass.Constexpr = hg_i * self.q_nope_hg_bytes
             u_segs = (
                 (u0_0, u0_1, u0_2, u0_3),
@@ -4574,10 +4612,10 @@ class _Hy4I8MlaForward:
                 ch0 = seg * Int32(4)
                 row_base = q_nope_addr + Int32(hg_off) + (grp * Int32(16) + hw) * Int32(128)
                 w0, w1, w2, w3 = u_segs[seg_i]
-                st_shared_u32(row_base + ((ch0 + Int32(0)) ^ h_xor) * Int32(16) + l * Int32(4), pack_f32x2_to_half2(_bf16_lo(w0) * inv_s, _bf16_hi(w0) * inv_s))
-                st_shared_u32(row_base + ((ch0 + Int32(1)) ^ h_xor) * Int32(16) + l * Int32(4), pack_f32x2_to_half2(_bf16_lo(w1) * inv_s, _bf16_hi(w1) * inv_s))
-                st_shared_u32(row_base + ((ch0 + Int32(2)) ^ h_xor) * Int32(16) + l * Int32(4), pack_f32x2_to_half2(_bf16_lo(w2) * inv_s, _bf16_hi(w2) * inv_s))
-                st_shared_u32(row_base + ((ch0 + Int32(3)) ^ h_xor) * Int32(16) + l * Int32(4), pack_f32x2_to_half2(_bf16_lo(w3) * inv_s, _bf16_hi(w3) * inv_s))
+                st_shared_u32(row_base + ((ch0 + Int32(0)) ^ h_xor) * Int32(16) + l * Int32(4), self._q_half2(w0, inv_s))
+                st_shared_u32(row_base + ((ch0 + Int32(1)) ^ h_xor) * Int32(16) + l * Int32(4), self._q_half2(w1, inv_s))
+                st_shared_u32(row_base + ((ch0 + Int32(2)) ^ h_xor) * Int32(16) + l * Int32(4), self._q_half2(w2, inv_s))
+                st_shared_u32(row_base + ((ch0 + Int32(3)) ^ h_xor) * Int32(16) + l * Int32(4), self._q_half2(w3, inv_s))
 
         if tid < Int32(self.hpb * 8):
             rh = tid >> Int32(3)
@@ -4676,6 +4714,8 @@ class _Hy4I8MlaForward:
                 qkl1 = qkl1 + t1 * ks1
                 qkl2 = qkl2 + t2 * ks0
                 qkl3 = qkl3 + t3 * ks1
+        if cutlass.const_expr(not self.q_norm):
+            return qkl0, qkl1, qkl2, qkl3
         qs0 = ld_shared_f32(qs_base)
         qs1 = ld_shared_f32(qs_base + Int32(32))
         return qkl0 * qs0, qkl1 * qs0, qkl2 * qs1, qkl3 * qs1
@@ -4757,18 +4797,19 @@ class _Hy4I8MlaForward:
             qb1 = qb1 + tb1 * ks1
             qb2 = qb2 + tb2 * ks0
             qb3 = qb3 + tb3 * ks1
-        qsa0 = ld_shared_f32(q_scale_addr + gid * Int32(4))
-        qsa1 = ld_shared_f32(q_scale_addr + (gid + Int32(8)) * Int32(4))
-        qsb0 = ld_shared_f32(q_scale_addr + (gid + Int32(16)) * Int32(4))
-        qsb1 = ld_shared_f32(q_scale_addr + (gid + Int32(24)) * Int32(4))
-        qa0 = qa0 * qsa0
-        qa1 = qa1 * qsa0
-        qa2 = qa2 * qsa1
-        qa3 = qa3 * qsa1
-        qb0 = qb0 * qsb0
-        qb1 = qb1 * qsb0
-        qb2 = qb2 * qsb1
-        qb3 = qb3 * qsb1
+        if cutlass.const_expr(self.q_norm):
+            qsa0 = ld_shared_f32(q_scale_addr + gid * Int32(4))
+            qsa1 = ld_shared_f32(q_scale_addr + (gid + Int32(8)) * Int32(4))
+            qsb0 = ld_shared_f32(q_scale_addr + (gid + Int32(16)) * Int32(4))
+            qsb1 = ld_shared_f32(q_scale_addr + (gid + Int32(24)) * Int32(4))
+            qa0 = qa0 * qsa0
+            qa1 = qa1 * qsa0
+            qa2 = qa2 * qsa1
+            qa3 = qa3 * qsa1
+            qb0 = qb0 * qsb0
+            qb1 = qb1 * qsb0
+            qb2 = qb2 * qsb1
+            qb3 = qb3 * qsb1
 
         rope_row_addr = cand_row_addr + Int32(self.kv_layout.rope_payload_offset)
         q_rope_row = q_rope_addr + a_row * Int32(128)
@@ -4878,12 +4919,13 @@ class _Hy4I8MlaForward:
                 qk1 = qk1 + t1 * ks1
                 qk2 = qk2 + t2 * ks0
                 qk3 = qk3 + t3 * ks1
-            qs0 = ld_shared_f32(q_scale_addr + gid * Int32(4))
-            qs1 = ld_shared_f32(q_scale_addr + (gid + Int32(8)) * Int32(4))
-            qk0 = qk0 * qs0
-            qk1 = qk1 * qs0
-            qk2 = qk2 * qs1
-            qk3 = qk3 * qs1
+            if cutlass.const_expr(self.q_norm):
+                qs0 = ld_shared_f32(q_scale_addr + gid * Int32(4))
+                qs1 = ld_shared_f32(q_scale_addr + (gid + Int32(8)) * Int32(4))
+                qk0 = qk0 * qs0
+                qk1 = qk1 * qs0
+                qk2 = qk2 * qs1
+                qk3 = qk3 * qs1
 
             rope_row_addr = cand_row_addr + Int32(self.kv_layout.rope_payload_offset)
             q_rope_row = q_rope_addr + a_row * Int32(128)
