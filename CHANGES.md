@@ -1,5 +1,21 @@
 # Changes
 
+- Dense trellis wide prefill (rows 130+), bit-identical outputs:
+  - **`b12x/gemm/trellis_linear/_native.py`:** on SM120 the ERNIE 5.5 Flash
+    attention, latent, shared and dense FFN projections and 13 measured
+    GLM Flash, GLM 5.3, Kimi and Muse projections take the 128-wide prefill
+    body (`_sm120_prefill_128_body_shapes`); SM121 keeps the 128x64 route for
+    them, where the body measured 0.67-0.98x. The body dispatch is fitted to
+    the SM count at every row count: a problem that fits one wave of 128x64
+    tiles runs as that wave, and the last partial wave behind full waves runs
+    as 64x64 or 128x64 pieces whenever they fit one CTA per SM
+    (`multiply_prefill_x64` maps remaining full tiles to four quarters in its
+    half-M form). `multiply_prefill_128x96` computes its piece origin
+    arithmetically where it is used and exports with STACK 0.
+  - RTX PRO 6000, interleaved against the previous routes: 1.06-1.26x at
+    2048-4096 rows for the newly routed projections, 1.2-1.8x at 256 rows for
+    projections already on the body, decode rows unchanged (identical SASS).
+
 - MUL1 dense-core trellis parity with MCG across K6/K8 prefill and decode
   (tracking tpurtell/cuteafd#2937):
   - **`b12x/gemm/trellis_linear/_native.py`:** extend `prefill_128_body`,
