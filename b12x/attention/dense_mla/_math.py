@@ -20,6 +20,9 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import (
     atomic_max_shared_f32,
+    bfloat2_habs2,
+    bfloat2_hmax2,
+    bfloat2_hmax_to_f32,
     byte_perm,
     cp_async4_shared_global,
     cvt_f32_to_e4m3,
@@ -30,10 +33,12 @@ from b12x._lib.intrinsics import (
     get_ptr_as_int64,
     ld_shared_f32,
     ld_shared_u32,
+    ld_shared_v4_u32,
     ldmatrix_m8n8x2_b16,
     ldmatrix_m8n8x4_b16,
     mma_m16n8k16_f32_bf16,
     mma_m16n8k32_f32_e4m3,
+    st_global_v4_u32,
     st_shared_bf16_from_f32,
     st_shared_f32,
     st_shared_u8,
@@ -1330,13 +1335,244 @@ def pv_bf16_pipelined(
     return acc
 
 
+@dsl_user_op
+def pack_two_f16_scaled_to_half2(
+    pab_h2: Uint32,
+    w0: Uint32,
+    w1: Uint32,
+    is_hi: int,
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Multiply packed FP16 pair ``pab_h2`` by lane-matched FP16 scales from ``w0, w1``."""
+    sel = "0x7632" if int(is_hi) else "0x5410"
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(pab_h2).ir_value(loc=loc, ip=ip),
+                Uint32(w0).ir_value(loc=loc, ip=ip),
+                Uint32(w1).ir_value(loc=loc, ip=ip),
+            ],
+            f"""
+            {{
+                .reg .b32 gs;
+                prmt.b32 gs, $2, $3, {sel};
+                mul.rn.f16x2 $0, $1, gs;
+            }}
+            """,
+            "=r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def u8_zp_word_to_neg_half2(
+    zp_word: Uint32,
+    grp_idx: cutlass.Constexpr,
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Broadcast one byte from ``zp_word`` into ``half2(-(1024 + zp), -(1024 + zp))``."""
+    sel = 0x5050 + int(grp_idx) * 0x0101
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(zp_word).ir_value(loc=loc, ip=ip)],
+            f"{{ .reg .b32 m; mov.b32 m, 0x0000E400; prmt.b32 $0, $1, m, {sel:#x}; }}",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def u8_zps_to_neg_half2x2(
+    z0: Uint32,
+    z1: Uint32,
+    z2: Uint32,
+    z3: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32]:
+    """Pack 4 scalar ``u8`` zero points into two ``half2(-(1024 + zp))`` registers."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(z0).ir_value(loc=loc, ip=ip),
+            Uint32(z1).ir_value(loc=loc, ip=ip),
+            Uint32(z2).ir_value(loc=loc, ip=ip),
+            Uint32(z3).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 m, p01, p23;
+            mov.b32 m, 0x0000E400;
+            prmt.b32 p01, $2, $3, 0x0040;
+            prmt.b32 $0, p01, m, 0x5150;
+            prmt.b32 p23, $4, $5, 0x0040;
+            prmt.b32 $1, p23, m, 0x5150;
+        }
+        """,
+        "=r,=r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def u8x4_zps_word_to_neg_half2x2(
+    zp_word: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32]:
+    """Pack 4 byte zero points from ``zp_word`` into ``half2(-(1024 + zp))`` pairs."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(zp_word).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b32 m;
+            mov.b32 m, 0x0000E400;
+            prmt.b32 $0, $2, m, 0x5150;
+            prmt.b32 $1, $2, m, 0x5352;
+        }
+        """,
+        "=r,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def u8x4_to_half2x2(
+    word: Uint32,
+    neg01: Uint32,
+    neg23: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32]:
+    """4-op exact integer ``u8 - zp`` to ``half2x2`` via ``0x6400 + u8`` + ``add.f16x2``."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Uint32(neg01).ir_value(loc=loc, ip=ip),
+            Uint32(neg23).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 m, h01, h23;
+            mov.b32 m, 0x00000064;
+            prmt.b32 h01, $2, m, 0x4140;
+            prmt.b32 h23, $2, m, 0x4342;
+            add.f16x2 $0, h01, $3;
+            add.f16x2 $1, h23, $4;
+        }
+        """,
+        "=r,=r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@cute.jit
+def bf16x16_reduce_amax(
+    u0: Uint32,
+    u1: Uint32,
+    u2: Uint32,
+    u3: Uint32,
+    u4: Uint32,
+    u5: Uint32,
+    u6: Uint32,
+    u7: Uint32,
+    *,
+    width: cutlass.Constexpr = 16,
+) -> Float32:
+    """Tree-reduce absolute maximum of 8 packed ``bf16x2`` registers across ``width`` lanes."""
+    m0 = bfloat2_hmax2(bfloat2_habs2(u0), bfloat2_habs2(u1))
+    m1 = bfloat2_hmax2(bfloat2_habs2(u2), bfloat2_habs2(u3))
+    m2 = bfloat2_hmax2(bfloat2_habs2(u4), bfloat2_habs2(u5))
+    m3 = bfloat2_hmax2(bfloat2_habs2(u6), bfloat2_habs2(u7))
+    m_pair = bfloat2_hmax2(bfloat2_hmax2(m0, m1), bfloat2_hmax2(m2, m3))
+    if cutlass.const_expr(width >= 32):
+        m_pair = bfloat2_hmax2(m_pair, Uint32(cute.arch.shuffle_sync_bfly(m_pair, offset=16)))
+    if cutlass.const_expr(width >= 16):
+        m_pair = bfloat2_hmax2(m_pair, Uint32(cute.arch.shuffle_sync_bfly(m_pair, offset=8)))
+    for off in cutlass.range_constexpr(3):
+        m_pair = bfloat2_hmax2(m_pair, Uint32(cute.arch.shuffle_sync_bfly(m_pair, offset=(1 << off))))
+    return bfloat2_hmax_to_f32(m_pair)
+
+
+@cute.jit
+def coalesced_emit_16x512_u16_from_smem(
+    kv_base_addr: Int32,
+    dst_head0_ptr: Int64,
+    dst_head_stride: Int64,
+    w_in_wg: Int32,
+    lane: Int32,
+    *,
+    barrier_id: cutlass.Constexpr = 3,
+):
+    """Barrier on staged 16x512 XOR-swizzled u16 SMEM and emit coalesced 128-bit stores."""
+    cute.arch.barrier(barrier_id=barrier_id, number_of_threads=256)
+    h_idx0 = w_in_wg * Int32(2)
+    for h_delta in cutlass.range_constexpr(2):
+        h_loc = h_idx0 + Int32(h_delta)
+        h_xor = h_loc & Int32(7)
+        sm_h = kv_base_addr + h_loc * Int32(1024)
+        dst_h = dst_head0_ptr + Int64(h_loc) * dst_head_stride
+        for half_i in cutlass.range_constexpr(2):
+            swiz_c = (Int32(half_i * 32) + lane) ^ h_xor
+            v0, v1, v2, v3 = ld_shared_v4_u32(sm_h + swiz_c * Int32(16))
+            st_global_v4_u32(dst_h + Int64(half_i * 512 + lane * 16), v0, v1, v2, v3)
+
+
 __all__ = [
+    "bf16x16_reduce_amax",
+    "coalesced_emit_16x512_u16_from_smem",
     "exp2_approx",
     "log2_approx",
     "mask_and_scale",
     "mask_and_scale_pipelined",
     "online_softmax",
     "online_softmax_pipelined",
+    "pack_two_f16_scaled_to_half2",
     "pv_bf16",
     "pv_bf16_pipelined",
     "pv_fp8",
@@ -1344,5 +1580,9 @@ __all__ = [
     "qk_bf16_pipelined",
     "qk_fp8",
     "stage_absorbed_query",
+    "u8_zp_word_to_neg_half2",
+    "u8_zps_to_neg_half2x2",
+    "u8x4_zps_word_to_neg_half2x2",
+    "u8x4_to_half2x2",
     "write_partial_or_final",
 ]
