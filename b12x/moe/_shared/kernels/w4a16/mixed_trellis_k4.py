@@ -74,6 +74,7 @@ from b12x._lib.intrinsics import (
     ld_shared_v4_u32,
     ldmatrix_m8n8x2_b16,
     pack_f32x2_to_f16x2,
+    packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4,
     packed_dequant_trellis_mul1_to_half2x4,
     packed_dequant_trellis_stream_to_half2x4,
     packed_dequant_trellis_to_half2x4,
@@ -4703,7 +4704,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
     SM120 GPUs.
     """
 
-    SM120_K4_DECODE_VERSION = 1
+    SM120_K4_DECODE_VERSION = 4
 
     def __init__(
         self,
@@ -4899,8 +4900,9 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
 
         can_persistent = Int32(0)
         if (
-            active_m <= Int32(_K4_SMALLM_MAX_ROWS)
-            and Int32(_SM120_WS_HEADER) + Int32(2) * max_live_blocks <= ws_cap
+            cutlass.const_expr(not self.has_medm_arm)
+            and Int32(_SM120_WS_HEADER) + Int32(2) * Int32(self.driver.max_m_blocks)
+            <= ws_cap
         ):
             can_persistent = Int32(1)
 
@@ -4948,7 +4950,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             )
         else:
             do_fused_act = Int32(0)
-            if max_live_blocks <= ws_cap:
+            if Int32(self.driver.max_m_blocks) <= ws_cap:
                 do_fused_act = Int32(1)
 
             act_units = live_routes * Int32(self.intermediate_size // 128)
@@ -4992,91 +4994,60 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                     stream=stream,
                 )
             else:
-                if active_m <= Int32(_K4_SMALLM_MAX_ROWS):
-                    self.fc1_fused_smallm_kernel(
-                        rotation_input,
-                        gate_suh,
-                        up_suh,
-                        t0_w13,
-                        t0_w13_global,
-                        t1_w13,
-                        t1_w13_global,
-                        fc1,
-                        activated,
-                        intermediate_rotations,
-                        workspace,
-                        packed_route_indices,
-                        block_expert_ids,
-                        packed_route_count,
-                        descriptor_map,
-                        tier0_num_experts,
-                        tier1_num_experts,
-                        tier0_gate_experts,
-                        tier1_gate_experts,
-                        tier0_up_experts,
-                        tier1_up_experts,
-                        active_m,
-                        do_fused_act,
-                    ).launch(
-                        grid=(smallm_fc1_n_tiles, max_live_blocks, 1),
-                        block=[smallm_fc1_threads, 1, 1],
-                        stream=stream,
-                    )
-                else:
-                    rot_units = live_routes * Int32(self.hidden_size // 128)
-                    rot_ctas = (rot_units + Int32(7)) // Int32(8)
-                    if rot_ctas < Int32(1):
-                        rot_ctas = Int32(1)
-                    medm_fc1_n_tiles = (
-                        2 * self.intermediate_size
-                    ) // self.medm_fc1_tile_n
-                    medm_fc1_threads = 128 if self.medm_fc1_tile_n == 128 else 64
+                rot_units = live_routes * Int32(self.hidden_size // 128)
+                rot_ctas = (rot_units + Int32(7)) // Int32(8)
+                if rot_ctas < Int32(1):
+                    rot_ctas = Int32(1)
+                medm_fc1_n_tiles = (
+                    2 * self.intermediate_size
+                ) // self.medm_fc1_tile_n
+                medm_fc1_threads = 128 if self.medm_fc1_tile_n == 128 else 64
 
-                    self.rot_kernel(
-                        rotation_input,
-                        rotation_gate,
-                        rotation_up,
-                        gate_suh,
-                        up_suh,
-                        raw_topk_ids,
-                        global_to_combined,
-                        route_num_experts,
-                        tier0_num_experts + tier1_num_experts,
-                        active_m,
-                    ).launch(
-                        grid=(rot_ctas, 1, 1),
-                        block=[256, 1, 1],
-                        stream=stream,
-                    )
-                    self.fc1_prerot_medm_kernel(
-                        rotation_gate,
-                        rotation_up,
-                        t0_w13,
-                        t0_w13_global,
-                        t1_w13,
-                        t1_w13_global,
-                        fc1,
-                        activated,
-                        intermediate_rotations,
-                        workspace,
-                        packed_route_indices,
-                        block_expert_ids,
-                        packed_route_count,
-                        descriptor_map,
-                        tier0_num_experts,
-                        tier1_num_experts,
-                        tier0_gate_experts,
-                        tier1_gate_experts,
-                        tier0_up_experts,
-                        tier1_up_experts,
-                        active_m,
-                        do_fused_act,
-                    ).launch(
-                        grid=(medm_fc1_n_tiles, max_live_blocks, 1),
-                        block=[medm_fc1_threads, 1, 1],
-                        use_pdl=True,
-                        stream=stream,
-                    )
+                self.rot_kernel(
+                    rotation_input,
+                    rotation_gate,
+                    rotation_up,
+                    gate_suh,
+                    up_suh,
+                    raw_topk_ids,
+                    global_to_combined,
+                    route_num_experts,
+                    tier0_num_experts + tier1_num_experts,
+                    active_m,
+                ).launch(
+                    grid=(rot_ctas, 1, 1),
+                    block=[256, 1, 1],
+                    stream=stream,
+                )
+                self.fc1_prerot_medm_kernel(
+                    rotation_gate,
+                    rotation_up,
+                    t0_w13,
+                    t0_w13_global,
+                    t1_w13,
+                    t1_w13_global,
+                    fc1,
+                    activated,
+                    intermediate_rotations,
+                    workspace,
+                    packed_route_indices,
+                    block_expert_ids,
+                    packed_route_count,
+                    descriptor_map,
+                    tier0_num_experts,
+                    tier1_num_experts,
+                    tier0_gate_experts,
+                    tier1_gate_experts,
+                    tier0_up_experts,
+                    tier1_up_experts,
+                    active_m,
+                    do_fused_act,
+                ).launch(
+                    grid=(medm_fc1_n_tiles, max_live_blocks, 1),
+                    block=[medm_fc1_threads, 1, 1],
+                    use_pdl=True,
+                    stream=stream,
+                )
 
             if do_fused_act == Int32(0):
                 self.act_kernel(
@@ -5386,13 +5357,13 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                         elif cutlass.const_expr(jj == 3):
                             bw = bw3
                         aw = cute.arch.shuffle_sync(bw, prev_lane)
-                        win_a = bw
-                        win_b = _prmt_b32_5432(bw, aw)
                         if cutlass.const_expr(self.tier0.trellis_codebook == MUL1):
-                            o0, o1, o2, o3 = packed_dequant_trellis_mul1_to_half2x4(
-                                win_a, win_b, 4
+                            o0, o1, o2, o3 = packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4(
+                                bw, aw
                             )
                         else:
+                            win_a = bw
+                            win_b = _prmt_b32_5432(bw, aw)
                             o0, o1, o2, o3 = _packed_dequant_trellis_mcg_fast(
                                 win_a, win_b, 4
                             )
@@ -6171,10 +6142,16 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         warp_row: Int32,
         w_n: Int32,
         lane: Int32,
+        sync_before_fold: cutlass.Constexpr[bool] = True,
     ):
         fold_base = smem_base + Int32(fold_off)
         out_base = smem_base
         out_stride_elem = tile_n + 8
+
+        if cutlass.const_expr(sync_before_fold):
+            # In non-persistent tiles, zero16 aliases fold_off; wait until all
+            # warps finish their last K-slab LDSM before warp_row==1 writes fold.
+            cute.arch.sync_threads()
 
         if warp_row == Int32(1):
             for jj in cutlass.range_constexpr(n_frags):
@@ -6290,10 +6267,11 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
 
         if cutlass.const_expr(self.driver.activation_is_situ):
             beta = cutlass.Float32(SITU_DEFAULT_BETA)
+            inv_beta = cutlass.Float32(1.0 / SITU_DEFAULT_BETA)
             linear_beta = cutlass.Float32(SITU_DEFAULT_LINEAR_BETA)
             a0 = (
                 beta
-                * cute.math.tanh(ig0 / beta, fastmath=self.driver.fast_math)
+                * cute.math.tanh(ig0 * inv_beta, fastmath=self.driver.fast_math)
                 * self.driver._sigmoid_f32(ig0)
                 * linear_beta
                 * cute.math.tanh(iu0 / linear_beta, fastmath=self.driver.fast_math)
@@ -6301,7 +6279,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             )
             a1 = (
                 beta
-                * cute.math.tanh(ig1 / beta, fastmath=self.driver.fast_math)
+                * cute.math.tanh(ig1 * inv_beta, fastmath=self.driver.fast_math)
                 * self.driver._sigmoid_f32(ig1)
                 * linear_beta
                 * cute.math.tanh(iu1 / linear_beta, fastmath=self.driver.fast_math)
@@ -6309,7 +6287,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             )
             a2 = (
                 beta
-                * cute.math.tanh(ig2 / beta, fastmath=self.driver.fast_math)
+                * cute.math.tanh(ig2 * inv_beta, fastmath=self.driver.fast_math)
                 * self.driver._sigmoid_f32(ig2)
                 * linear_beta
                 * cute.math.tanh(iu2 / linear_beta, fastmath=self.driver.fast_math)
@@ -6317,7 +6295,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             )
             a3 = (
                 beta
-                * cute.math.tanh(ig3 / beta, fastmath=self.driver.fast_math)
+                * cute.math.tanh(ig3 * inv_beta, fastmath=self.driver.fast_math)
                 * self.driver._sigmoid_f32(ig3)
                 * linear_beta
                 * cute.math.tanh(iu3 / linear_beta, fastmath=self.driver.fast_math)
@@ -7140,6 +7118,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                 warp_row,
                                 w_n,
                                 lane,
+                                False,
                             )
 
                     cute.arch.sync_threads()
@@ -7621,6 +7600,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                     warp_row,
                                     w_n,
                                     lane,
+                                    True,
                                 )
 
                         if cutlass.const_expr(is_fc1):

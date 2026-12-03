@@ -8682,9 +8682,10 @@ class W4A16FusedMoeKernel:
                             if cutlass.const_expr(self.activation_is_situ):
                                 beta = cutlass.Float32(SITU_DEFAULT_BETA)
                                 linear_beta = cutlass.Float32(SITU_DEFAULT_LINEAR_BETA)
+                                inv_beta = cutlass.Float32(1.0 / SITU_DEFAULT_BETA)
                                 a0 = (
                                     beta
-                                    * cute.math.tanh(ig0 / beta, fastmath=self.fast_math)
+                                    * cute.math.tanh(ig0 * inv_beta, fastmath=self.fast_math)
                                     * self._sigmoid_f32(ig0)
                                     * linear_beta
                                     * cute.math.tanh(iu0 / linear_beta, fastmath=self.fast_math)
@@ -8692,7 +8693,7 @@ class W4A16FusedMoeKernel:
                                 )
                                 a1 = (
                                     beta
-                                    * cute.math.tanh(ig1 / beta, fastmath=self.fast_math)
+                                    * cute.math.tanh(ig1 * inv_beta, fastmath=self.fast_math)
                                     * self._sigmoid_f32(ig1)
                                     * linear_beta
                                     * cute.math.tanh(iu1 / linear_beta, fastmath=self.fast_math)
@@ -8700,7 +8701,7 @@ class W4A16FusedMoeKernel:
                                 )
                                 a2 = (
                                     beta
-                                    * cute.math.tanh(ig2 / beta, fastmath=self.fast_math)
+                                    * cute.math.tanh(ig2 * inv_beta, fastmath=self.fast_math)
                                     * self._sigmoid_f32(ig2)
                                     * linear_beta
                                     * cute.math.tanh(iu2 / linear_beta, fastmath=self.fast_math)
@@ -8708,7 +8709,7 @@ class W4A16FusedMoeKernel:
                                 )
                                 a3 = (
                                     beta
-                                    * cute.math.tanh(ig3 / beta, fastmath=self.fast_math)
+                                    * cute.math.tanh(ig3 * inv_beta, fastmath=self.fast_math)
                                     * self._sigmoid_f32(ig3)
                                     * linear_beta
                                     * cute.math.tanh(iu3 / linear_beta, fastmath=self.fast_math)
@@ -8884,16 +8885,10 @@ class W4A16FusedMoeKernel:
             p1 = cute.arch.shuffle_sync_bfly(h1, offset=st)
             p2 = cute.arch.shuffle_sync_bfly(h2, offset=st)
             p3 = cute.arch.shuffle_sync_bfly(h3, offset=st)
-            if (lane & Int32(st)) != Int32(0):
-                h0 = p0 - h0
-                h1 = p1 - h1
-                h2 = p2 - h2
-                h3 = p3 - h3
-            else:
-                h0 = p0 + h0
-                h1 = p1 + h1
-                h2 = p2 + h2
-                h3 = p3 + h3
+            sg = _lane_bit_sign_f32(lane, Int32(st))
+            h0, h1, h2, h3 = _had_bfly_quad_fma(
+                h0, h1, h2, h3, p0, p1, p2, p3, sg
+            )
         rs = cutlass.Float32(0.088388347648)  # scale / sqrt(128), scale = 1
         return h0 * rs, h1 * rs, h2 * rs, h3 * rs
 
@@ -9729,8 +9724,12 @@ class W4A16TopKSumKernel:
             self.reply_row_bytes = 0
 
         self.route_warps = 8
-        self.cta_threads = 128 if self.reply_format != 0 else 256
-        self.warps_per_cta = 4 if self.reply_format != 0 else 8
+        self.cta_threads = (
+            128 if (self.reply_format != 0 or self.sm120_pdl) else 256
+        )
+        self.warps_per_cta = (
+            4 if (self.reply_format != 0 or self.sm120_pdl) else 8
+        )
         self.sm121_pdl_full_rot = bool(
             sm121_pdl_full_rot
             and self.full_rotation
@@ -9810,7 +9809,7 @@ class W4A16TopKSumKernel:
             if cutlass.const_expr(self.coupled_hadamard):
                 total = active_m * Int32(self.hidden_size // 512)
                 grid = (total, 1, 1)
-            elif cutlass.const_expr(self.reply_format != 0):
+            elif cutlass.const_expr(self.reply_format != 0 or self.sm120_pdl):
                 total = active_m * Int32(self.hidden_size // 128)
                 grid = (_covering_count(total, self.warps_per_cta), 1, 1)
             else:
@@ -10573,193 +10572,120 @@ class W4A16TopKSumKernel:
         route_num_experts: Int32,
         active_m: Int32,
         tid: Int32,
-        unit: Int32,
+        cta: Int32,
     ):
         lane = tid & Int32(31)
         warp = tid >> Int32(5)
+        unit = cta * Int32(self.warps_per_cta) + warp
         nblk = Int32(self.hidden_size // 128)
         total_units = active_m * nblk
         fc2_policy = create_l2_evict_first_policy()
-        smem_words = ((self.topk * 512 + self.topk * 4 + 15) // 16) * 4
-        smem = cutlass.utils.SmemAllocator()
 
-        @cute.struct
-        class SumStorage:
-            words: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Uint32, smem_words], 16
-            ]
+        sg0 = _lane_bit_sign_f32(lane, Int32(1))
+        sg1 = _lane_bit_sign_f32(lane, Int32(2))
+        sg2 = _lane_bit_sign_f32(lane, Int32(4))
+        sg3 = _lane_bit_sign_f32(lane, Int32(8))
+        sg4 = _lane_bit_sign_f32(lane, Int32(16))
 
-        storage = smem.allocate(SumStorage)
-        smem_base = shared_ptr_to_u32(storage.words.data_ptr())
-
-        if unit < total_units:
+        in_bounds = (unit < total_units).to(Int32)
+        token = Int32(0)
+        col0 = Int32(0)
+        my_valid = Int32(0)
+        my_sbase_row = Int32(0)
+        my_weight = cutlass.Float32(0.0)
+        if in_bounds != Int32(0):
             token = unit // nblk
             blk = unit - token * nblk
             col0 = blk * Int32(128) + lane * Int32(4)
+            my_valid, my_sbase_row, my_weight = self._resolve_route_lane(
+                token,
+                lane,
+                route_expert_ids_flat,
+                expert_map_flat,
+                topk_weights_flat,
+                weight_num_experts,
+                route_num_experts,
+            )
 
-            # Pre-resolve expert ids/weights and preload cold svh before
-            # waiting on the preceding FC2 grid via PDL.
-            route0 = warp
-            row0 = token * Int32(self.topk) + route0
-            valid0 = Int32(0)
-            expert0 = Int32(-1)
-            if route0 < Int32(self.topk):
-                if lane == Int32(0):
-                    raw_e0 = route_expert_ids_flat[row0].to(Int32)
-                    e0 = raw_e0
-                    if cutlass.const_expr(self.use_expert_map):
-                        e0 = Int32(-1)
-                        if raw_e0 >= Int32(0) and raw_e0 < route_num_experts:
-                            e0 = expert_map_flat[raw_e0].to(Int32)
-                    w0 = cutlass.Float32(0.0)
-                    if e0 >= Int32(0) and e0 < weight_num_experts:
-                        valid0 = Int32(1)
-                        expert0 = e0
-                        w0 = topk_weights_flat[row0].to(cutlass.Float32)
-                    st_shared_f32(
-                        smem_base + Int32(self.topk * 512) + route0 * Int32(4), w0
+        preload_n = min(self.topk, 12)
+        sp01_pre = []
+        sp23_pre = []
+        for r in cutlass.range_constexpr(preload_n):
+            v_r = cute.arch.shuffle_sync(my_valid, Int32(r))
+            s_r = cute.arch.shuffle_sync(my_sbase_row, Int32(r)) + col0
+            sp01_r, sp23_r = _ld_global_nc_v2_u32_pred(
+                get_ptr_as_int64(svh_flat, Int64(s_r)), v_r
+            )
+            sp01_pre.append(sp01_r)
+            sp23_pre.append(sp23_r)
+
+        cute.arch.griddepcontrol_wait()
+
+        if in_bounds != Int32(0):
+            acc0 = cutlass.Float32(0.0)
+            acc1 = cutlass.Float32(0.0)
+            acc2 = cutlass.Float32(0.0)
+            acc3 = cutlass.Float32(0.0)
+            base_row0 = Int64(token) * Int64(self.topk * self.hidden_size) + Int64(col0)
+            for start in cutlass.range_constexpr(0, self.topk, 4):
+                stop = min(start + 4, self.topk)
+                p01_q = []
+                p23_q = []
+                sp01_q = []
+                sp23_q = []
+                w_q = []
+                for r in cutlass.range_constexpr(start, stop):
+                    v_r = cute.arch.shuffle_sync(my_valid, Int32(r))
+                    w_r = cute.arch.shuffle_sync(my_weight, Int32(r))
+                    row_r = base_row0 + Int64(r * self.hidden_size)
+                    p01_r, p23_r = _ld_global_nc_v2_u32_evict_first_pred(
+                        get_ptr_as_int64(fc2_flat, row_r), v_r, fc2_policy
                     )
-                valid0 = cute.arch.shuffle_sync(valid0, Int32(0))
-                expert0 = cute.arch.shuffle_sync(expert0, Int32(0))
-            sp01_0 = Uint32(0)
-            sp23_0 = Uint32(0)
-            if valid0 != Int32(0):
-                if cutlass.const_expr(self.broadcast_svh):
-                    sbase0 = Int64(col0)
-                else:
-                    sbase0 = Int64(expert0) * Int64(self.hidden_size) + Int64(col0)
-                sp01_0, sp23_0 = ld_global_nc_v2_u32(
-                    get_ptr_as_int64(svh_flat, sbase0)
-                )
-
-            route1 = warp + Int32(8)
-            row1 = token * Int32(self.topk) + route1
-            valid1 = Int32(0)
-            sp01_1 = Uint32(0)
-            sp23_1 = Uint32(0)
-            if cutlass.const_expr(self.topk > 8):
-                expert1 = Int32(-1)
-                if route1 < Int32(self.topk):
-                    if lane == Int32(0):
-                        raw_e1 = route_expert_ids_flat[row1].to(Int32)
-                        e1 = raw_e1
-                        if cutlass.const_expr(self.use_expert_map):
-                            e1 = Int32(-1)
-                            if raw_e1 >= Int32(0) and raw_e1 < route_num_experts:
-                                e1 = expert_map_flat[raw_e1].to(Int32)
-                        w1 = cutlass.Float32(0.0)
-                        if e1 >= Int32(0) and e1 < weight_num_experts:
-                            valid1 = Int32(1)
-                            expert1 = e1
-                            w1 = topk_weights_flat[row1].to(cutlass.Float32)
-                        st_shared_f32(
-                            smem_base + Int32(self.topk * 512) + route1 * Int32(4),
-                            w1,
-                        )
-                    valid1 = cute.arch.shuffle_sync(valid1, Int32(0))
-                    expert1 = cute.arch.shuffle_sync(expert1, Int32(0))
-                if valid1 != Int32(0):
-                    if cutlass.const_expr(self.broadcast_svh):
-                        sbase1 = Int64(col0)
+                    if cutlass.const_expr(r < preload_n):
+                        sp01_r = sp01_pre[r]
+                        sp23_r = sp23_pre[r]
                     else:
-                        sbase1 = Int64(expert1) * Int64(self.hidden_size) + Int64(col0)
-                    sp01_1, sp23_1 = ld_global_nc_v2_u32(
-                        get_ptr_as_int64(svh_flat, sbase1)
-                    )
-
-            cute.arch.griddepcontrol_wait()
-
-            if route0 < Int32(self.topk):
-                hs0_0 = cutlass.Float32(0.0)
-                hs1_0 = cutlass.Float32(0.0)
-                hs2_0 = cutlass.Float32(0.0)
-                hs3_0 = cutlass.Float32(0.0)
-                if valid0 != Int32(0):
-                    base0 = Int64(row0) * Int64(self.hidden_size) + Int64(col0)
-                    p01_0, p23_0 = _ld_global_nc_v2_u32_evict_first(
-                        get_ptr_as_int64(fc2_flat, base0), fc2_policy
-                    )
-                    v0_0, v1_0 = f16x2_to_f32x2(p01_0)
-                    v2_0, v3_0 = f16x2_to_f32x2(p23_0)
-                    h0_0, h1_0, h2_0, h3_0 = self._had128_quad(
-                        v0_0, v1_0, v2_0, v3_0, lane
-                    )
-                    s0_0, s1_0 = f16x2_to_f32x2(sp01_0)
-                    s2_0, s3_0 = f16x2_to_f32x2(sp23_0)
-                    hs0_0 = h0_0 * s0_0
-                    hs1_0 = h1_0 * s1_0
-                    hs2_0 = h2_0 * s2_0
-                    hs3_0 = h3_0 * s3_0
-                st_shared_v4_f32(
-                    smem_base + route0 * Int32(512) + lane * Int32(16),
-                    hs0_0,
-                    hs1_0,
-                    hs2_0,
-                    hs3_0,
-                )
-
-            if cutlass.const_expr(self.topk > 8):
-                if route1 < Int32(self.topk):
-                    hs0_1 = cutlass.Float32(0.0)
-                    hs1_1 = cutlass.Float32(0.0)
-                    hs2_1 = cutlass.Float32(0.0)
-                    hs3_1 = cutlass.Float32(0.0)
-                    if valid1 != Int32(0):
-                        base1 = Int64(row1) * Int64(self.hidden_size) + Int64(col0)
-                        p01_1, p23_1 = _ld_global_nc_v2_u32_evict_first(
-                            get_ptr_as_int64(fc2_flat, base1), fc2_policy
+                        s_r = cute.arch.shuffle_sync(my_sbase_row, Int32(r)) + col0
+                        sp01_r, sp23_r = _ld_global_nc_v2_u32_pred(
+                            get_ptr_as_int64(svh_flat, Int64(s_r)), v_r
                         )
-                        v0_1, v1_1 = f16x2_to_f32x2(p01_1)
-                        v2_1, v3_1 = f16x2_to_f32x2(p23_1)
-                        h0_1, h1_1, h2_1, h3_1 = self._had128_quad(
-                            v0_1, v1_1, v2_1, v3_1, lane
-                        )
-                        s0_1, s1_1 = f16x2_to_f32x2(sp01_1)
-                        s2_1, s3_1 = f16x2_to_f32x2(sp23_1)
-                        hs0_1 = h0_1 * s0_1
-                        hs1_1 = h1_1 * s1_1
-                        hs2_1 = h2_1 * s2_1
-                        hs3_1 = h3_1 * s3_1
-                    st_shared_v4_f32(
-                        smem_base + route1 * Int32(512) + lane * Int32(16),
-                        hs0_1,
-                        hs1_1,
-                        hs2_1,
-                        hs3_1,
-                    )
-            cute.arch.sync_threads()
-
-            if warp == Int32(0):
-                acc0 = cutlass.Float32(0.0)
-                acc1 = cutlass.Float32(0.0)
-                acc2 = cutlass.Float32(0.0)
-                acc3 = cutlass.Float32(0.0)
-                for route in cutlass.range_constexpr(self.topk):
-                    r0, r1, r2, r3 = ld_shared_v4_f32(
-                        smem_base + Int32(route * 512) + lane * Int32(16)
-                    )
-                    weight = ld_shared_f32(
-                        smem_base + Int32(self.topk * 512 + route * 4)
-                    )
-                    acc0 += r0 * weight
-                    acc1 += r1 * weight
-                    acc2 += r2 * weight
-                    acc3 += r3 * weight
-                if cutlass.const_expr(self.full_rotation_output_bf16):
-                    out_base_i32 = token * Int32(self.hidden_size) + col0
-                    output_flat[out_base_i32 + Int32(0)] = cutlass.BFloat16(acc0)
-                    output_flat[out_base_i32 + Int32(1)] = cutlass.BFloat16(acc1)
-                    output_flat[out_base_i32 + Int32(2)] = cutlass.BFloat16(acc2)
-                    output_flat[out_base_i32 + Int32(3)] = cutlass.BFloat16(acc3)
-                else:
-                    out_base = Int64(token) * Int64(self.hidden_size) + Int64(col0)
-                    st_global_v4_f32(
-                        get_ptr_as_int64(output_flat, out_base),
+                    p01_q.append(p01_r)
+                    p23_q.append(p23_r)
+                    sp01_q.append(sp01_r)
+                    sp23_q.append(sp23_r)
+                    w_q.append(w_r)
+                for k in cutlass.range_constexpr(stop - start):
+                    acc0, acc1, acc2, acc3 = self._accum_route_quad(
                         acc0,
                         acc1,
                         acc2,
                         acc3,
+                        p01_q[k],
+                        p23_q[k],
+                        sp01_q[k],
+                        sp23_q[k],
+                        w_q[k],
+                        sg0,
+                        sg1,
+                        sg2,
+                        sg3,
+                        sg4,
                     )
+            if cutlass.const_expr(self.full_rotation_output_bf16):
+                out_base_i32 = token * Int32(self.hidden_size) + col0
+                output_flat[out_base_i32 + Int32(0)] = cutlass.BFloat16(acc0)
+                output_flat[out_base_i32 + Int32(1)] = cutlass.BFloat16(acc1)
+                output_flat[out_base_i32 + Int32(2)] = cutlass.BFloat16(acc2)
+                output_flat[out_base_i32 + Int32(3)] = cutlass.BFloat16(acc3)
+            else:
+                out_base = Int64(token) * Int64(self.hidden_size) + Int64(col0)
+                st_global_v4_f32(
+                    get_ptr_as_int64(output_flat, out_base),
+                    acc0,
+                    acc1,
+                    acc2,
+                    acc3,
+                )
 
     @cute.jit
     def _resolve_route_lane(
@@ -10992,32 +10918,14 @@ class W4A16TopKSumKernel:
         v3: cutlass.Float32,
         lane: Int32,
     ):
-        s0 = v0 + v1
-        d0 = v0 - v1
-        s1 = v2 + v3
-        d1 = v2 - v3
-        h0 = s0 + s1
-        h1 = d0 + d1
-        h2 = s0 - s1
-        h3 = d0 - d1
-        for i in cutlass.range_constexpr(5):
-            st = 1 << i
-            p0 = cute.arch.shuffle_sync_bfly(h0, offset=st)
-            p1 = cute.arch.shuffle_sync_bfly(h1, offset=st)
-            p2 = cute.arch.shuffle_sync_bfly(h2, offset=st)
-            p3 = cute.arch.shuffle_sync_bfly(h3, offset=st)
-            if (lane & Int32(st)) != Int32(0):
-                h0 = p0 - h0
-                h1 = p1 - h1
-                h2 = p2 - h2
-                h3 = p3 - h3
-            else:
-                h0 = p0 + h0
-                h1 = p1 + h1
-                h2 = p2 + h2
-                h3 = p3 + h3
-        rs = cutlass.Float32(0.088388347648)
-        return h0 * rs, h1 * rs, h2 * rs, h3 * rs
+        sg0 = _lane_bit_sign_f32(lane, Int32(1))
+        sg1 = _lane_bit_sign_f32(lane, Int32(2))
+        sg2 = _lane_bit_sign_f32(lane, Int32(4))
+        sg3 = _lane_bit_sign_f32(lane, Int32(8))
+        sg4 = _lane_bit_sign_f32(lane, Int32(16))
+        return self._had128_quad_branchless(
+            v0, v1, v2, v3, sg0, sg1, sg2, sg3, sg4
+        )
 
     @cute.jit
     def _had4_normalized(
@@ -12503,7 +12411,7 @@ def compile_w4a16_topk_sum(
     if row_addresses:
         cache_key += (("row_addresses",),)
     if sm120_pdl:
-        cache_key += (("sm120_pdl_v1",),)
+        cache_key += (("sm120_pdl_v2",),)
     if kernel.sm121_pdl_full_rot:
         cache_key += (("sm121_pdl_full_rot",),)
     cached = _SUM_CACHE.get(cache_key)
@@ -12569,7 +12477,7 @@ def compile_w4a16_topk_sum(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.topk_sum",
-            4,
+            6,
             cache_key,
         ),
     )

@@ -3015,9 +3015,9 @@ def compile_mixed_trellis(
         tier1_bits=int(tier1_bits),
         trellis_codebook=trellis_codebook,
         fc1_tile_k=fc1_tile_k,
-        fc1_tile_n=ws_tile_n[0] if ws_tile_n else fc1_tile_n,
+        fc1_tile_n=kernel.ws_tiles[0] if warp_specialized else fc1_tile_n,
         fc2_tile_k=fc2_tile_k,
-        fc2_tile_n=ws_tile_n[1] if ws_tile_n else fc2_tile_n,
+        fc2_tile_n=kernel.ws_tiles[1] if warp_specialized else fc2_tile_n,
         moe_block_size=int(moe_block_size),
         fc2_moe_block_size=int(kernel.driver.fc2.moe_block_size),
         fc2_schedule_route_block_factor=int(

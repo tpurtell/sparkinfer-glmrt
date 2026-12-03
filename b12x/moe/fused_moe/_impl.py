@@ -8356,7 +8356,11 @@ def _projection_mixed_tile_config(
         # SM120 CUDA-graph sweeps on GLM H4096/I2048 show that the wider K128
         # tile removes one packed-route wave at M10..M32.  Tiny speculative
         # batches and the block-64 prefill plan remain faster with K64/N256.
-        if not direct_topk_routes and 10 <= int(token_count) <= 32:
+        if (
+            not direct_topk_routes
+            and 10 <= int(token_count) <= 32
+            and int(hidden_size) != 2048
+        ):
             return (128, 128, 128, 128)
         # Each gate/up projection must contain whole CTA N tiles. Qwen
         # has I=640, so GLM's N256 default is not legal for FC1.

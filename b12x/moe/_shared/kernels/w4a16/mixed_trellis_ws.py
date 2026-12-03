@@ -90,6 +90,7 @@ from b12x._lib.intrinsics import (
     ld_shared_v4_u32,
     ldmatrix_m8n8x4_b16,
     pack_f32x2_to_f16x2,
+    packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4,
     shared_ptr_to_u32,
     st_global_u32,
     st_global_v4_u32,
@@ -100,7 +101,7 @@ from b12x._lib.intrinsics import (
 )
 from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
 
-from .kernel import _SQG_XOR_CHEB_T12_LUT_ENTRIES
+from .kernel import _SQG_XOR_CHEB_T12_LUT_ENTRIES, _lane_bit_sign_f32
 from .ws_a8 import (
     A8_MAGIC_BITS,
     A8_W_SCALE,
@@ -388,10 +389,43 @@ def ws_prerotate_default(wire: bool, activations: str, capability=None) -> bool:
     return tuple(capability) != (12, 1)
 
 
+def _is_ernie55f_sm120_ws_target(
+    driver,
+    tier0,
+    tier1,
+    *,
+    compact_weights: bool,
+    row_addresses: bool,
+    ws_wire: bool,
+    activations: str,
+    capability=None,
+) -> bool:
+    """Return whether WS geometry targets SM120 ERNIE 5.5 Flash K4 MUL1 SiTU."""
+    if compact_weights or row_addresses or ws_wire or activations != "a16":
+        return False
+    if (
+        int(driver.hidden_size) != 2048
+        or int(driver.intermediate_size) % 256 != 0
+        or int(driver.top_k) != 10
+        or not bool(getattr(driver, "activation_is_situ", False))
+        or driver.trellis_codebook != "mul1"
+        or int(tier0.trellis_bits) != 4
+        or int(tier1.trellis_bits) not in (4, 5)
+    ):
+        return False
+    if capability is None:
+        import torch
+
+        if not torch.cuda.is_available():
+            return False
+        capability = tuple(torch.cuda.get_device_capability())
+    return tuple(capability) == (12, 0)
+
+
 class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
     """Warp-specialized two-tier mixed Trellis for packed-route prefill."""
 
-    WS_ABI_VERSION = 9
+    WS_ABI_VERSION = 12
 
     def __init__(
         self,
@@ -464,6 +498,17 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         if ws_tile_n is None:
             ws_tile_n = (int(d.fc1.tile_n), int(d.fc1.tile_n))
         tile_fc1, tile_fc2 = (int(v) for v in ws_tile_n)
+        is_ernie55f_sm120 = _is_ernie55f_sm120_ws_target(
+            d,
+            tier0,
+            tier1,
+            compact_weights=compact_weights,
+            row_addresses=self.row_addresses,
+            ws_wire=self.ws_wire,
+            activations=activations,
+        )
+        if is_ernie55f_sm120 and (tile_fc1, tile_fc2) == (128, 256):
+            tile_fc1 = 256
         if compact_weights and (tile_fc1 not in (128, 192) or activations != "a16"):
             raise ValueError("compact WS requires 128/192-wide FC1 N tiles and A16 activations")
         if tile_fc1 not in (128, 192, 256) or tile_fc2 not in (128, 192, 256):
@@ -506,7 +551,12 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         # GB10 gathers input rows from LPDDR at high latency: four stages cut
         # GLM 5.3 TP4 width-512 FC1 at 2752 rows 7.75 -> 6.93 ms (bit-identical).
         # B12X_WS_A_STAGES overrides it for probes.
-        forced_a = int(os.environ.get("B12X_WS_A_STAGES", "0")) or int(input_stages or 0)
+        default_stages = 2 if (is_ernie55f_sm120 and input_stages is None) else 0
+        forced_a = (
+            int(os.environ.get("B12X_WS_A_STAGES", "0"))
+            or int(input_stages or 0)
+            or default_stages
+        )
         if forced_a not in (0, 2, 3, 4, 5, 6):
             raise ValueError(f"warp-specialized input stages must be 2..6, got {forced_a}")
         for candidate_a in ((forced_a,) if forced_a else (3, 2)):
@@ -1686,6 +1736,11 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         pos_lo = l16 & Int32(7)
         a_slot = base + Int32(self.ws_a_off) + slot * Int32(self.ws_a_slot)
         addr_base = a_slot + r0 * Int32(256) + (pos_hi | (pos_lo ^ r0)) * Int32(16)
+        sg0 = _lane_bit_sign_f32(l16, Int32(1))
+        sg1 = _lane_bit_sign_f32(l16, Int32(2))
+        sg2 = _lane_bit_sign_f32(l16, Int32(4))
+        sg3 = _lane_bit_sign_f32(l16, Int32(8))
+        sgs = (sg0, sg1, sg2, sg3)
         iters = self.ws_m // (2 * _PRODUCER_WARPS)
         group = min(iters, 2)
         for g in cutlass.range_constexpr(iters // group):
@@ -1714,9 +1769,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 v[e | b] = lo - hi
                     for si in cutlass.range_constexpr(4):
                         st = 1 << si
-                        sign = cutlass.Float32(1.0) - cutlass.Float32(2.0) * (
-                            (l16 >> Int32(si)) & Int32(1)
-                        ).to(cutlass.Float32)
+                        sign = sgs[si]
                         for e in cutlass.range_constexpr(8):
                             p = cute.arch.shuffle_sync_bfly(v[e], offset=st)
                             v[e] = p + sign * v[e]
@@ -2144,6 +2197,92 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         return wa, wb
 
     @cute.jit
+    def _ws_mma_step(
+        self,
+        active: cutlass.Constexpr,
+        mb_count: cutlass.Constexpr,
+        chain: cutlass.Constexpr,
+        jj: cutlass.Constexpr,
+        acc,
+        a_regs,
+        b_frag,
+    ):
+        for mb in cutlass.range_constexpr(active):
+            for h in cutlass.range_constexpr(2):
+                o = (((chain * mb_count + mb) * 2 + jj) * 2 + h) * 4
+                d0, d1, d2, d3 = f16_mma_m16n8k16_f32(
+                    acc[o][0],
+                    acc[o + 1][0],
+                    acc[o + 2][0],
+                    acc[o + 3][0],
+                    a_regs[mb][0],
+                    a_regs[mb][1],
+                    a_regs[mb][2],
+                    a_regs[mb][3],
+                    b_frag[2 * h],
+                    b_frag[2 * h + 1],
+                )
+                acc[o][0] = d0
+                acc[o + 1][0] = d1
+                acc[o + 2][0] = d2
+                acc[o + 3][0] = d3
+
+    @cute.jit
+    def _ws_kloop_step(
+        self,
+        gemm,
+        bits: cutlass.Constexpr,
+        active: cutlass.Constexpr,
+        mb_count: cutlass.Constexpr,
+        chain: cutlass.Constexpr,
+        acc,
+        a_addr_q: Int32,
+        row_addr: Int32,
+        lane: Int32,
+        cw: Int32,
+        lut_addr: Int64,
+    ):
+        a_regs = []
+        for mb in cutlass.range_constexpr(active):
+            a_regs.append(ldmatrix_m8n8x4_b16(a_addr_q + Int32(4096 * mb)))
+        if cutlass.const_expr(
+            bits == 4
+            and gemm.trellis_codebook == "mul1"
+            and gemm.is_fp16
+            and "nodecode" not in self.ws_exp
+            and "nomma" not in self.ws_exp
+        ):
+            tile_u32_k4 = 32
+            prev_lane = (lane + Int32(31)) & Int32(31)
+            b_off0 = (cw * Int32(2) * Int32(tile_u32_k4) + lane) * Int32(4)
+            bw0 = ld_shared_u32(row_addr + b_off0)
+            bw1 = ld_shared_u32(row_addr + b_off0 + Int32(tile_u32_k4 * 4))
+            for jj in cutlass.range_constexpr(2):
+                bw = bw0 if cutlass.const_expr(jj == 0) else bw1
+                aw = cute.arch.shuffle_sync(bw, prev_lane)
+                b_frag = packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4(bw, aw)
+                self._ws_mma_step(active, mb_count, chain, jj, acc, a_regs, b_frag)
+        else:
+            b_regs = []
+            for jj in cutlass.range_constexpr(2):
+                wa, wb = self._ws_windows(
+                    gemm, row_addr, cw * Int32(2) + Int32(jj), lane, bits
+                )
+                frag = cute.make_rmem_tensor((2, 2), Uint32)
+                if cutlass.const_expr("nodecode" in self.ws_exp):
+                    frag[0, 0] = wa
+                    frag[0, 1] = wb
+                    frag[1, 0] = wa
+                    frag[1, 1] = wb
+                else:
+                    gemm._scaled_dequant_b_fragment_trellis256_bits(
+                        frag, wa, wb, lut_addr, bits
+                    )
+                b_regs.append((frag[0, 0], frag[0, 1], frag[1, 0], frag[1, 1]))
+            for jj in cutlass.range_constexpr(0 if "nomma" in self.ws_exp else 2):
+                self._ws_mma_step(active, mb_count, chain, jj, acc, a_regs, b_regs[jj])
+
+    @cute.jit
     def _ws_kloop(
         self,
         is_fc1: cutlass.Constexpr,
@@ -2158,7 +2297,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         blk: Int32,
     ):
         """One tile's K loop. Each 128-wide block waits once for its A slot
-        and both compressed units, then runs eight straight-line K16 steps
+        and both compressed units, then runs eight K16 steps
         (window loads, t256 decode of this warp's two N16 records, ldmatrix of
         the ``active`` occupied M16 fragments, MMAs into the step's chain) and
         releases the slots."""
@@ -2173,6 +2312,9 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         lrow = lane & Int32(15)
         lrow7 = lane & Int32(7)
         lchunk = lane >> Int32(4)
+        gemm = (self.tier0, self.tier1)[tier_idx].fc2
+        if cutlass.const_expr(is_fc1):
+            gemm = (self.tier0, self.tier1)[tier_idx].fc1
         b = Int32(0)
         while b < blocks:
             a_slot = blk % Int32(na)
@@ -2192,6 +2334,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 (blk // Int32(na)) & Int32(1),
             )
             a_base = base + Int32(self.ws_a_off) + a_slot * Int32(self.ws_a_slot)
+            a_row_base = a_base + lrow * Int32(256)
             bc0 = base + Int32(self.ws_bc_off) + slot0 * Int32(self.ws_bc_slot)
             bc1 = base + Int32(self.ws_bc_off) + slot1 * Int32(self.ws_bc_slot)
             for q in cutlass.range_constexpr(8):
@@ -2199,51 +2342,12 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 row_addr = bc0 + Int32((q % 4) * row_bytes)
                 if cutlass.const_expr(q >= 4):
                     row_addr = bc1 + Int32((q % 4) * row_bytes)
-                gemm = (self.tier0, self.tier1)[tier_idx].fc2
-                if cutlass.const_expr(is_fc1):
-                    gemm = (self.tier0, self.tier1)[tier_idx].fc1
-                b_regs = []
-                for jj in cutlass.range_constexpr(2):
-                    wa, wb = self._ws_windows(
-                        gemm, row_addr, cw * Int32(2) + Int32(jj), lane, bits
-                    )
-                    frag = cute.make_rmem_tensor((2, 2), Uint32)
-                    if cutlass.const_expr("nodecode" in self.ws_exp):
-                        frag[0, 0] = wa
-                        frag[0, 1] = wb
-                        frag[1, 0] = wa
-                        frag[1, 1] = wb
-                    else:
-                        gemm._scaled_dequant_b_fragment_trellis256_bits(
-                            frag, wa, wb, lut_addr, bits
-                        )
-                    b_regs.append((frag[0, 0], frag[0, 1], frag[1, 0], frag[1, 1]))
                 c = Int32(2 * q) + lchunk
                 pos = (c & Int32(8)) | ((c & Int32(7)) ^ lrow7)
-                a_addr_q = a_base + lrow * Int32(256) + pos * Int32(16)
-                a_regs = []
-                for mb in cutlass.range_constexpr(active):
-                    a_regs.append(ldmatrix_m8n8x4_b16(a_addr_q + Int32(4096 * mb)))
-                for jj in cutlass.range_constexpr(0 if "nomma" in self.ws_exp else 2):
-                    for mb in cutlass.range_constexpr(active):
-                        for h in cutlass.range_constexpr(2):
-                            o = (((chain * mb_count + mb) * 2 + jj) * 2 + h) * 4
-                            d0, d1, d2, d3 = f16_mma_m16n8k16_f32(
-                                acc[o][0],
-                                acc[o + 1][0],
-                                acc[o + 2][0],
-                                acc[o + 3][0],
-                                a_regs[mb][0],
-                                a_regs[mb][1],
-                                a_regs[mb][2],
-                                a_regs[mb][3],
-                                b_regs[jj][2 * h],
-                                b_regs[jj][2 * h + 1],
-                            )
-                            acc[o][0] = d0
-                            acc[o + 1][0] = d1
-                            acc[o + 2][0] = d2
-                            acc[o + 3][0] = d3
+                a_addr_q = a_row_base + pos * Int32(16)
+                self._ws_kloop_step(
+                    gemm, bits, active, mb_count, chain, acc, a_addr_q, row_addr, lane, cw, lut_addr
+                )
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
             _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
