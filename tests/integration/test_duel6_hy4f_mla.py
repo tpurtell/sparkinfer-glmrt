@@ -195,10 +195,10 @@ def test_compute_sanitizer(tool):
 
 
 def test_compute_sanitizer_racecheck():
-    """racecheck does not model mbarrier ordering, so it reports the IO warp's stage writes (masked
-    record zeroing, token-valid flags, bulk copies) against the math warps' reads of the same
-    double-buffered stage. The gate: every reported write is in the IO warp's part of the forward
-    kernel, and the candidate reports no more hazard pairs than the baseline tree does."""
+    """racecheck reports hazards in the double-buffered forward kernel of the baseline tree too:
+    its record stages are ordered by mbarriers, which racecheck does not model. The gate: every
+    reported pair is inside the forward kernel, and this tree reports no more pairs than the
+    baseline tree (``B12X_DUEL6_BASELINE_SOURCE``) does."""
     _only("sanitize")
     if os.environ.get("B12X_DUEL6_ONLY") != "sanitize":
         pytest.skip("set B12X_DUEL6_ONLY=sanitize to run compute-sanitizer")
