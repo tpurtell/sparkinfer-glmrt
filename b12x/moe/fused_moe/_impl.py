@@ -8359,8 +8359,16 @@ def _projection_mixed_tile_config(
         if (
             not direct_topk_routes
             and 10 <= int(token_count) <= 32
-            and int(hidden_size) != 2048
         ):
+            # ERNIE SM120 TP1/TP2 m16 keeps K64/N256 so literal cap=16 matches
+            # cap=1/80 bitwise without altering SM121 ERNIE control cubins.
+            if (
+                int(hidden_size) == 2048
+                and int(intermediate_size) in (1024, 2048)
+                and torch.cuda.is_available()
+                and torch.cuda.get_device_capability() == (12, 0)
+            ):
+                return (64, 256, 64, 256)
             return (128, 128, 128, 128)
         # Each gate/up projection must contain whole CTA N tiles. Qwen
         # has I=640, so GLM's N256 default is not legal for FC1.

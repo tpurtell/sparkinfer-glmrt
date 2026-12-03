@@ -425,7 +425,9 @@ def _is_ernie55f_sm120_ws_target(
 class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
     """Warp-specialized two-tier mixed Trellis for packed-route prefill."""
 
-    WS_ABI_VERSION = 12
+    WS_ABI_VERSION = 14
+    WS_ROT_CTAS_PER_SM = 12
+    WS_ACT_CTAS_PER_SM = 8
 
     def __init__(
         self,
@@ -595,7 +597,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             raise ValueError("warp-specialized mixed Trellis shared layout exceeds the device limit")
         self.blocks_per_sm = 1
         self.shared_words = (self.ws_smem_bytes + 3) // 4
-        self.ws_act_ctas_per_sm = 8
+        self.ws_rot_ctas_per_sm = int(self.WS_ROT_CTAS_PER_SM)
+        self.ws_act_ctas_per_sm = 10 if (is_ernie55f_sm120 and block <= 32) else int(self.WS_ACT_CTAS_PER_SM)
 
         # Timing probes only (wrong numerics): nodecode, nomma, norot; a_l2
         # (every input row is row 0), w_l2 (every tile streams the first
@@ -618,6 +621,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             self.ws_dynamic,
             self.ws_a8,
             self.ws_prerotate,
+            self.ws_rot_ctas_per_sm,
+            self.ws_act_ctas_per_sm,
 
         )
         return key + (("row_addresses",),) if self.row_addresses else key
@@ -747,7 +752,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 raw_topk_ids, global_to_combined, route_num_experts,
                 tier0_num_experts + tier1_num_experts, active_m,
             ).launch(
-                grid=(grid_x * Int32(self.ws_act_ctas_per_sm), 1, 1),
+                grid=(grid_x * Int32(self.ws_rot_ctas_per_sm), 1, 1),
                 block=[self.cta_threads, 1, 1],
                 stream=stream,
             )
@@ -2088,7 +2093,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                             base + Int32(self.ws_bar_a_empty) + fill * Int32(_BARRIER_BYTES),
                             ((a_issued // Int32(na)) & Int32(1)) ^ Int32(1),
                         )
-                        self._ws_issue_a_any(is_fc1, 
+                        self._ws_issue_a_any(is_fc1,
                             k_size, a_src, rows, base, fill, ab, ptid,
                             base + a_bar_base + fill * Int32(_BARRIER_BYTES),
                             up_suh, _ant, n_tiles,
@@ -2339,14 +2344,13 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             bc1 = base + Int32(self.ws_bc_off) + slot1 * Int32(self.ws_bc_slot)
             for q in cutlass.range_constexpr(8):
                 chain = (q % 4) // 2
-                row_addr = bc0 + Int32((q % 4) * row_bytes)
-                if cutlass.const_expr(q >= 4):
-                    row_addr = bc1 + Int32((q % 4) * row_bytes)
+                row_addr = (bc0 if cutlass.const_expr(q < 4) else bc1) + Int32((q % 4) * row_bytes)
                 c = Int32(2 * q) + lchunk
                 pos = (c & Int32(8)) | ((c & Int32(7)) ^ lrow7)
                 a_addr_q = a_row_base + pos * Int32(16)
                 self._ws_kloop_step(
-                    gemm, bits, active, mb_count, chain, acc, a_addr_q, row_addr, lane, cw, lut_addr
+                    gemm, bits, active, mb_count, chain, acc, a_addr_q, row_addr, lane,
+                    cw, lut_addr,
                 )
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
