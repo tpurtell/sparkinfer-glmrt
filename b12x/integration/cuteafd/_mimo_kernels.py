@@ -1467,6 +1467,15 @@ class MimoGqaAttention:
                                     )
 
     @cute.jit
+    def _ring_offset(self, position: Int64, extent: Int64):
+        # A zero construction-time ring extent selects the launch's stride.
+        # Existing fixed-ring exports retain constant-divisor addressing.
+        if const_expr(self.ring_rows == 0):
+            return position % extent
+        else:
+            return position % Int64(self.ring_rows)
+
+    @cute.jit
     def _resolve(self, tile: Int32, buf: Int32, lo: Int64, hi: Int64, cache: cute.Pointer, kv_step: cute.Pointer,
                  page_table: cute.Pointer, table_base: Int64, seq_start: Int64, step_first: Int64, ring_base: Int64,
                  key_addr: cute.Tensor, key_pos: cute.Tensor, thread: Int32):
@@ -1505,7 +1514,7 @@ class MimoGqaAttention:
                     if k >= seq_start:
                         address = Int64(kv_step.toint()) + (step_first + k - seq_start) * record_bytes
                     else:
-                        address = Int64(cache.toint()) + (ring_base + k % Int64(self.ring_rows)) * record_bytes
+                        address = Int64(cache.toint()) + (ring_base + self._ring_offset(k, table_base)) * record_bytes
             key_addr[buf, thread] = address
             if const_expr(not self.scalar_key_bounds):
                 key_pos[buf, thread] = cutlass.select_(address >= Int64(0), k, Int64(-1))
@@ -2423,7 +2432,7 @@ class MimoGqaAttention:
             ring_t_pre = cute.make_tensor(ring_slots, cute.make_layout((Int64(rows),)))
             step_first_pre = Int64(first_t_pre[row0])
             seq_start_pre = Int64(pos_t[step_first_pre])
-            ring_base_pre = Int64(ring_t_pre[row0]) - p_first_pre % Int64(self.ring_rows)
+            ring_base_pre = Int64(ring_t_pre[row0]) - self._ring_offset(p_first_pre, Int64(table_stride))
         # Query tile: M row m = (token m / group, head kv_head * group + m % group).
         q_t = cute.make_tensor(q, cute.make_layout((Int64(rows) * Int64(self.heads * self.head),)))
         for it in cutlass.range_constexpr(_ceil(self.tile_m * self.head // 8, self.threads)):
@@ -2458,7 +2467,7 @@ class MimoGqaAttention:
             hi = p_first
             lo = cutlass.select_(p_first - Int64(self.window - 1) >= Int64(0),
                                  p_first - Int64(self.window - 1), Int64(0))
-            table_base = Int64(0)
+            table_base = Int64(table_stride) if const_expr(self.ring_rows == 0) else Int64(0)
             seq_start, step_first, ring_base = seq_start_pre, step_first_pre, ring_base_pre
             # Unconditional branchless parallel CTA-half resolve in the entry basic block:
             # Warps 0-1 (r_buf=0) and Warps 2-3 (r_buf=1) resolve Tile 0 and Tile 1 without
@@ -2469,7 +2478,7 @@ class MimoGqaAttention:
             r_k = lo + Int64(r_buf * Int32(self.tile_n) + r_lane)
             r_rec = Int64(self.record_bytes)
             r_step = Int64(kv_step.toint()) + (step_first + r_k - seq_start) * r_rec
-            r_ring = Int64(cache.toint()) + (ring_base + r_k % Int64(self.ring_rows)) * r_rec
+            r_ring = Int64(cache.toint()) + (ring_base + self._ring_offset(r_k, Int64(table_stride))) * r_rec
             r_addr = cutlass.select_(r_k <= hi, cutlass.select_(r_k >= seq_start, r_step, r_ring), Int64(-1))
             if thread < Int32(2 * self.tile_n):
                 key_addr[r_buf, r_lane] = r_addr
@@ -2486,7 +2495,7 @@ class MimoGqaAttention:
                 lo = p_first - Int64(self.window - 1)
                 if lo < Int64(0):
                     lo = Int64(0)
-            table_base = Int64(0)
+            table_base = Int64(table_stride) if const_expr(self.ring_rows == 0) else Int64(0)
             seq_start = Int64(0)
             step_first = Int64(0)
             ring_base = Int64(0)
@@ -2497,7 +2506,7 @@ class MimoGqaAttention:
                 ring_t = cute.make_tensor(ring_slots, cute.make_layout((Int64(rows),)))
                 step_first = Int64(first_t[row0])
                 seq_start = Int64(pos_t[step_first])
-                ring_base = Int64(ring_t[row0]) - p_first % Int64(self.ring_rows)
+                ring_base = Int64(ring_t[row0]) - self._ring_offset(p_first, Int64(table_stride))
 
         qk_thread = thread % Int32(self.qk_warps * 32)
         thr_qk = tiled_mma_qk.get_slice(qk_thread)
