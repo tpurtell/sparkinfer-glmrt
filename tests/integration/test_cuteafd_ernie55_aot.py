@@ -120,6 +120,16 @@ def _decode_hca_record_584(record_u8: torch.Tensor) -> torch.Tensor:
     return torch.cat([(fp * scales).view(n, MAIN_NOPE), rope], dim=-1)
 
 
+def _decode_hca_record_584_f64(record_u8: torch.Tensor) -> torch.Tensor:
+    """Decode [N, 584] ERNIE SWA/HCA main record -> [N, 512] float64."""
+    n = record_u8.shape[0]
+    fp = record_u8[:, :MAIN_NOPE].contiguous().view(torch.float8_e4m3fn).double().view(n, 7, 64)
+    rope = record_u8[:, MAIN_NOPE:PAYLOAD_BYTES].contiguous().view(torch.bfloat16).double().view(n, 64)
+    scale_bytes = record_u8[:, PAYLOAD_BYTES : PAYLOAD_BYTES + 7].double()
+    scales = torch.exp2(scale_bytes - 127.0).view(n, 7, 1)
+    return torch.cat([(fp * scales).view(n, MAIN_NOPE), rope], dim=-1)
+
+
 def _decode_hca_compressed_page(page_u8: torch.Tensor) -> torch.Tensor:
     """Decode [P, 1728] ERNIE 2-record compressed pages -> [P, 2, 512] float32."""
     p = page_u8.shape[0]
@@ -128,6 +138,16 @@ def _decode_hca_compressed_page(page_u8: torch.Tensor) -> torch.Tensor:
         data = page_u8[:, slot * PAYLOAD_BYTES : (slot + 1) * PAYLOAD_BYTES]
         sc = page_u8[:, 2 * PAYLOAD_BYTES + slot * SCALE_BYTES : 2 * PAYLOAD_BYTES + (slot + 1) * SCALE_BYTES]
         out.append(_decode_hca_record_584(torch.cat([data, sc], dim=-1)))
+    return torch.stack(out, dim=1)
+
+
+def _decode_hca_compressed_page_f64(page_u8: torch.Tensor) -> torch.Tensor:
+    """Decode [P, 1728] ERNIE 2-record compressed pages -> [P, 2, 512] float64."""
+    out = []
+    for slot in range(2):
+        data = page_u8[:, slot * PAYLOAD_BYTES : (slot + 1) * PAYLOAD_BYTES]
+        sc = page_u8[:, 2 * PAYLOAD_BYTES + slot * SCALE_BYTES : 2 * PAYLOAD_BYTES + (slot + 1) * SCALE_BYTES]
+        out.append(_decode_hca_record_584_f64(torch.cat([data, sc], dim=-1)))
     return torch.stack(out, dim=1)
 
 
@@ -2577,3 +2597,515 @@ def test_ernie55_mhc_post_and_post_pre_overflow_preserves_inf() -> None:
         assert torch.isinf(c_tensor[:, :2]).all()
         assert (c_tensor[:, 0] > 0).all() and (c_tensor[:, 1] < 0).all()
         assert (c_tensor[:, 2:] == 0).all()
+
+
+@torch.inference_mode()
+def test_ernie55_mla_i8_pv_scale_subnormal_and_large() -> None:
+    """Verify FP16 PV scale balancing handles both subnormals (+/-2^-24) and large scales (4..4096) without overflow."""
+    dev = torch.device("cuda")
+    torch.manual_seed(20261204)
+    n_tok = 256
+    sink = torch.full((HEADS,), -10.0, dtype=torch.bfloat16, device=dev)
+
+    for kind in ("i8", "i8:i8"):
+        lay = parse_mla_kv_cache(kind)
+        prog = compile_ernie55_mla_attention_aot(kind=kind)
+        sc_off = lay.latent_scales_offset
+        sc_end = sc_off + lay.latent_scales_bytes
+        lat_base = torch.randn((n_tok, 512), dtype=torch.float32, device=dev) * 0.5
+        rope_base = torch.randn((n_tok, 64), dtype=torch.bfloat16, device=dev) * 0.2
+        base_cache = pack_mla_record_torch(lat_base.bfloat16(), rope_base, lay).contiguous()
+
+        def _with_scales(scale_vals_f16: torch.Tensor) -> torch.Tensor:
+            c = base_cache.clone()
+            sv = c[:, sc_off:sc_end].contiguous().view(torch.float16)
+            sv.copy_(scale_vals_f16)
+            c[:, sc_off:sc_end] = sv.view(torch.uint8)
+            return c.contiguous()
+
+        cases = {
+            "subnormal_pos": _with_scales(torch.full((n_tok, 8), 0x0001, dtype=torch.uint16, device=dev).view(torch.float16)),
+            "subnormal_neg": _with_scales(torch.full((n_tok, 8), 0x8001, dtype=torch.uint16, device=dev).view(torch.float16)),
+            "near_sub_2m13": _with_scales(torch.full((n_tok, 8), 0x0800, dtype=torch.uint16, device=dev).view(torch.float16)),
+            "normal_2m11": _with_scales(torch.full((n_tok, 8), 0x1000, dtype=torch.uint16, device=dev).view(torch.float16)),
+        }
+        for sv in (4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0):
+            cases[f"large_{sv:g}"] = _with_scales(torch.full((n_tok, 8), sv, dtype=torch.float16, device=dev))
+        mix_vals = torch.tensor(
+            [0x0001, 0x8001, 0x0000, 0x3400, 0x3C00, 0x4400, 0x5400, 0x6400],
+            dtype=torch.uint16,
+            device=dev,
+        ).view(torch.float16)
+        mix_mat = mix_vals[(torch.arange(n_tok, device=dev)[:, None] + torch.arange(8, device=dev)[None, :]) % 8]
+        cases["mixed_sub_and_large"] = _with_scales(mix_mat)
+
+        for cname, cache in cases.items():
+            k_lat, k_rope = unpack_mla_record_torch(cache, lay)
+            keys_f64 = torch.cat([k_lat.double(), k_rope.double()], dim=-1)
+            for rows in (4, 68):
+                q_scale = 0.25 if ("large" not in cname and "mixed" not in cname) else 1e-4
+                q = torch.randn((rows, HEADS, 576), dtype=torch.bfloat16, device=dev) * q_scale
+                sel = torch.full((rows, UNION), -1, dtype=torch.int32, device=dev)
+                sel[:, :n_tok] = torch.arange(n_tok, dtype=torch.int32, device=dev)
+                lens = torch.full((rows,), n_tok, dtype=torch.int32, device=dev)
+                out = torch.empty((rows, HEADS, 512), dtype=torch.bfloat16, device=dev)
+                lse = torch.empty((rows, HEADS), dtype=torch.float32, device=dev)
+                sc = _alloc_prog_scratch(prog, rows, dev)
+                _launch_mla(prog, q, cache, sel, lens, sink, out, lse, rows, sc)
+                torch.cuda.synchronize(dev)
+                assert torch.isfinite(out).all() and torch.isfinite(lse).all(), f"Non-finite on {kind} {cname} M={rows}"
+                assert float(out[0].abs().max().item()) > 0.0, f"Zero output on {kind} {cname} M={rows}"
+                ws = torch.cat([(q[0].double() @ keys_f64.T) * (256.0 ** -0.5), sink.double()[:, None]], dim=-1)
+                ref = ws.softmax(-1)[:, :-1] @ keys_f64[:, :512]
+                assert _cosine(out[0], ref) > 0.999, f"Low cosine on {kind} {cname} M={rows}"
+
+
+@torch.inference_mode()
+def test_ernie55_index_select_adversarial_near_ties_and_spec_decode() -> None:
+    """Verify exact FP64 tie-break on adversarial near-ties, consecutive-scale wide clusters, big-PID, and spec==decode."""
+    dev = torch.device("cuda")
+    limit = 16384
+    n_pg = limit // PAGE
+    max_rows = 1028
+    prog = compile_ernie55_index_select_aot(max_rows=max_rows, max_context=limit)
+    g = torch.Generator(device=dev).manual_seed(20261204)
+
+    raw_k = torch.randn((limit, 128), generator=g, dtype=torch.bfloat16, device=dev).float() * 0.4
+    base_k = raw_k[500].clone()
+    for i in range(16):
+        raw_k[3000 + i] = base_k * (1.0 + (i - 8) * 3.0e-6)
+        raw_k[11000 + i] = base_k * (1.0 + (i - 8) * 3.0e-6 + 1.5e-6)
+    recs, _ = _make_index_records_gpu(raw_k)
+    pids = torch.randperm(n_pg, generator=g, dtype=torch.int32, device=dev)
+    ordinal = torch.arange(limit, device=dev)
+    slots = pids[ordinal // PAGE].long() * PAGE + (ordinal % PAGE)
+    cache = torch.empty((limit, 132), dtype=torch.uint8, device=dev)
+    cache[slots] = recs
+    exact_keys = (
+        recs[:, :128].contiguous().view(torch.float8_e4m3fn).double()
+        * recs[:, 128:].contiguous().view(torch.float32).double()
+    )
+
+    q = torch.randn((max_rows, 64, 128), generator=g, dtype=torch.bfloat16, device=dev) * 0.25
+    w = torch.randn((max_rows, 64), generator=g, dtype=torch.float32, device=dev) * 0.02
+    q[8].zero_()
+    w[9].zero_()
+    pos = torch.full((max_rows,), limit - 1, dtype=torch.int32, device=dev)
+    for idx_s, pv in enumerate([0, 127, 2175, 2176, 2177, 4095, 8191, 8192, 8319, 8320, 12287, 16383]):
+        pos[10 + idx_s] = pv
+    seq = torch.zeros((max_rows,), dtype=torch.int32, device=dev)
+
+    lg = torch.empty((max_rows, SELECT_CHUNK), dtype=torch.float32, device=dev)
+    pf = torch.empty((max_rows,), dtype=torch.int32, device=dev)
+    v0 = torch.empty((max_rows, TOPK), dtype=torch.float32, device=dev)
+    i0 = torch.empty((max_rows, TOPK), dtype=torch.int32, device=dev)
+    v1 = torch.empty((max_rows, TOPK), dtype=torch.float32, device=dev)
+    i1 = torch.empty((max_rows, TOPK), dtype=torch.int32, device=dev)
+    sel = torch.empty((max_rows, UNION), dtype=torch.int32, device=dev)
+    lens = torch.empty((max_rows,), dtype=torch.int32, device=dev)
+
+    sel_m1 = None
+    for r_run in (1, 4, 16, 64, 72, 520, 1028):
+        prog.launch(
+            q[:r_run], w[:r_run], cache, pos[:r_run], seq[:r_run], pids.unsqueeze(0),
+            lg, pf, v0, i0, v1, i1, sel, lens, scalars=(r_run, limit - WINDOW, n_pg),
+        )
+        torch.cuda.synchronize(dev)
+        if r_run == 1:
+            sel_m1 = sel[0].clone()
+        elif r_run <= 64:
+            assert torch.equal(sel[0], sel_m1), f"spec==decode bitwise mismatch at M={r_run}"
+        if r_run in (64, 72, 520, 1028):
+            check_rows = range(24) if r_run > 72 else range(r_run)
+            for row in check_rows:
+                n = int(pos[row].item()) + 1
+                if n <= UNION:
+                    exp = torch.full((UNION,), -1, device=dev, dtype=torch.int32)
+                    exp[:n] = slots[:n].int()
+                else:
+                    pref = n - WINDOW
+                    dots = exact_keys[:pref] @ q[row].double().T
+                    sc64 = (dots.relu() * w[row].double()).sum(dim=-1)
+                    win = torch.argsort(sc64, descending=True, stable=True)[:TOPK].sort().values
+                    exp = torch.cat((slots[win], slots[pref:n])).int()
+                assert torch.equal(exp, sel[row]), f"Near-tie mismatch r_run={r_run} row={row} pos={n - 1}"
+            assert torch.equal(sel[8], torch.cat((slots[:TOPK], slots[limit - WINDOW : limit])).int())
+            assert torch.equal(sel[9], torch.cat((slots[:TOPK], slots[limit - WINDOW : limit])).int())
+
+    # Signed-weight cancellation adversarial test: weights = [2^24, 1, -2^24, 0...] causes exact
+    # score 1.0 candidates to accumulate to 0.0 in FP32 and compete against 2048 keys scoring 0.5.
+    raw_cancel = torch.zeros((limit, 128), dtype=torch.float32, device=dev)
+    raw_cancel[:3000, 1] = 1.0
+    raw_cancel[3900:3972, 0] = 1.0
+    raw_cancel[4096:8800, 1] = 1.0
+    raw_cancel[8800:8872, 0] = 1.0
+    recs_c, _ = _make_index_records_gpu(raw_cancel)
+    cache[slots] = recs_c
+    exact_c = (
+        recs_c[:, :128].contiguous().view(torch.float8_e4m3fn).double()
+        * recs_c[:, 128:].contiguous().view(torch.float32).double()
+    )
+    q_c = torch.zeros((520, 64, 128), dtype=torch.bfloat16, device=dev)
+    q_c[:, 0, 0] = 1.0
+    q_c[:, 1, 0] = 1.0
+    q_c[:, 2, 0] = 1.0
+    q_c[:, 1, 1] = 0.5
+    w_c = torch.zeros((520, 64), dtype=torch.float32, device=dev)
+    w_c[:, 0] = float(2**24)
+    w_c[:, 1] = 1.0
+    w_c[:, 2] = -float(2**24)
+    # Row 1: narrow-band cancellation (only 12 winners above distractors); Row 0: wide-band (>64 winners).
+    for ctx_c in (4224, 9088):
+        pos_c = torch.full((520,), ctx_c - 1, dtype=torch.int32, device=dev)
+        for r_c in (4, 68, 520):
+            prog.launch(
+                q_c[:r_c], w_c[:r_c], cache, pos_c[:r_c], seq[:r_c], pids.unsqueeze(0),
+                lg, pf, v0, i0, v1, i1, sel, lens, scalars=(r_c, ctx_c - WINDOW, n_pg),
+            )
+            torch.cuda.synchronize(dev)
+            pref_c = ctx_c - WINDOW
+            dots_c = exact_c[:pref_c] @ q_c[0].double().T
+            sc64_c = (dots_c.relu() * w_c[0].double()).sum(dim=-1)
+            win_c = torch.argsort(sc64_c, descending=True, stable=True)[:TOPK].sort().values
+            exp_c = torch.cat((slots[win_c], slots[pref_c:ctx_c])).int()
+            assert torch.equal(exp_c, sel[0]), f"Signed-weight cancellation mismatch ctx={ctx_c} M={r_c}"
+            assert torch.equal(exp_c, sel[r_c - 1]), f"Signed-weight cancellation tail row mismatch ctx={ctx_c} M={r_c}"
+
+    # Multi-chunk zero-query and zero-weight O(k) fast path at 131072 context (16x 8K / 64x 2K chunks).
+    long_limit = 131072
+    long_pages = long_limit // PAGE
+    long_pids = torch.arange(long_pages, dtype=torch.int32, device=dev) % n_pg
+    prog_128k = compile_ernie55_index_select_aot(max_rows=520, max_context=long_limit)
+    q_z = torch.randn((520, 64, 128), generator=g, dtype=torch.bfloat16, device=dev)
+    w_z = torch.randn((520, 64), generator=g, dtype=torch.float32, device=dev)
+    q_z[0].zero_()
+    q_z[71].zero_()
+    q_z[519].zero_()
+    w_z[1].zero_()
+    w_z[70].zero_()
+    w_z[518].zero_()
+    pos_z = torch.full((520,), long_limit - 1, dtype=torch.int32, device=dev)
+    for r_z in (4, 72, 520):
+        prog_128k.launch(
+            q_z[:r_z], w_z[:r_z], cache[:limit], pos_z[:r_z], seq[:r_z],
+            long_pids.unsqueeze(0).int(),
+            lg, pf, v0, i0, v1, i1, sel, lens, scalars=(r_z, long_limit - WINDOW, long_pages),
+        )
+        torch.cuda.synchronize(dev)
+        zero_exp_win = (long_pids[torch.arange(TOPK, device=dev) // PAGE].long() * PAGE + (torch.arange(TOPK, device=dev) % PAGE))
+        zero_exp_swa = (long_pids[torch.arange(long_limit - WINDOW, long_limit, device=dev) // PAGE].long() * PAGE + (torch.arange(long_limit - WINDOW, long_limit, device=dev) % PAGE))
+        zero_exp = torch.cat((zero_exp_win, zero_exp_swa)).int()
+        assert torch.equal(sel[0], zero_exp), f"128K zero-query fast-path mismatch at M={r_z}"
+        assert torch.equal(sel[1], zero_exp), f"128K zero-weight fast-path mismatch at M={r_z}"
+        if r_z > 64:
+            assert torch.equal(sel[r_z - 2], zero_exp), f"128K zero-weight tail mismatch at M={r_z}"
+            assert torch.equal(sel[r_z - 1], zero_exp), f"128K zero-query tail mismatch at M={r_z}"
+    del prog_128k
+
+    # Wide 176-key consecutive-scale near-tie cluster (> _SELECT_BAND_CAP=64) with reversed Big-PID pages > 2 GiB
+    # across all selector dispatch tiers (8K seed_select_8k, multi-8K fold_chunk_8k, and 2K fold_chunk) + graph replay.
+    del cache
+    adv_limit = 9216
+    adv_pages = adv_limit // PAGE
+    adv_pids_local = torch.arange(adv_pages, dtype=torch.int32, device=dev).flip((0,))
+    big_offset = 2**31 // (PAGE * 132) + 1
+    adv_ord = torch.arange(adv_limit, device=dev)
+    adv_slots = (adv_pids_local[adv_ord // PAGE].long() + big_offset) * PAGE + (adv_ord % PAGE)
+    adv_pids = adv_pids_local + big_offset
+    adv_cache = torch.empty(((adv_pages + big_offset) * PAGE, 132), dtype=torch.uint8, device=dev)
+    adv_recs = recs[:1].expand(adv_limit, 132).clone()
+    adv_scale = adv_recs[:, 128:].contiguous().view(torch.float32)[:, 0].clone()
+    step_bits = adv_scale[:1].view(torch.int32)[0]
+    sc_bits = adv_scale.view(torch.int32)
+    sc_bits[:1960] = step_bits - (1 << 17)
+    sc_bits[1960:2136] = step_bits + ((torch.arange(176, device=dev, dtype=torch.int32) * 55 + 13) % 8)
+    sc_bits[2136:4096] = step_bits + (1 << 17)
+    sc_bits[4096:8784] = step_bits - (1 << 17)
+    sc_bits[8784:8960] = step_bits + ((torch.arange(176, device=dev, dtype=torch.int32) * 55 + 13) % 8)
+    sc_bits[8960:] = step_bits - (1 << 17)
+    adv_recs[:, 128:] = adv_scale[:, None].view(torch.uint8)
+    adv_cache[adv_slots] = adv_recs
+    adv_exact = (
+        adv_recs[:, :128].contiguous().view(torch.float8_e4m3fn).double()
+        * adv_recs[:, 128:].contiguous().view(torch.float32).double()
+    )
+
+    # Also test a second 176-key cluster spanning 8K chunk boundary at pos=9087 (pref=8960)
+    adv_ctx_list = (4224, 9088)
+    adv_w = w[:520].clone()
+    adv_q = q[:520].clone()
+    adv_pos = torch.empty((520,), dtype=torch.int32, device=dev)
+    adv_seq = torch.zeros((520,), dtype=torch.int32, device=dev)
+    for ctx_adv in adv_ctx_list:
+        adv_pos.fill_(ctx_adv - 1)
+        for r_adv in (4, 68, 520):
+            # Build graph on r_adv and replay before & after negating weights[0]
+            def _run_adv():
+                prog.launch(
+                    adv_q[:r_adv], adv_w[:r_adv], adv_cache, adv_pos[:r_adv], adv_seq[:r_adv], adv_pids.unsqueeze(0),
+                    lg, pf, v0, i0, v1, i1, sel, lens, scalars=(r_adv, ctx_adv - WINDOW, adv_pages),
+                )
+            _run_adv()
+            torch.cuda.synchronize(dev)
+            g_adv = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_adv):
+                _run_adv()
+
+            prev_row0 = None
+            for mut in range(2):
+                before_mem = torch.cuda.memory_allocated(dev)
+                g_adv.replay()
+                torch.cuda.synchronize(dev)
+                assert torch.cuda.memory_allocated(dev) == before_mem
+                pref_adv = ctx_adv - WINDOW
+                for row in range(min(r_adv, 16)):
+                    dots = adv_exact[:pref_adv] @ adv_q[row].double().T
+                    sc64 = (dots.relu() * adv_w[row].double()).sum(dim=-1)
+                    win = torch.argsort(sc64, descending=True, stable=True)[:TOPK].sort().values
+                    exp = torch.cat((adv_slots[win], adv_slots[pref_adv:ctx_adv])).int()
+                    assert torch.equal(exp, sel[row]), f"Wide 176-key cluster mismatch ctx={ctx_adv} M={r_adv} mut={mut} row={row}"
+                if prev_row0 is not None:
+                    assert not torch.equal(sel[0], prev_row0)
+                prev_row0 = sel[0].clone()
+                adv_w[0].neg_()
+            adv_w[0].copy_(w[0])
+    del adv_cache
+    torch.cuda.empty_cache()
+
+
+@torch.inference_mode()
+def test_ernie55_index_select_unaligned_4b_slices() -> None:
+    """Verify index_select handles 4-byte and 8-byte unaligned F32/I32 operand slices cleanly."""
+    dev = torch.device("cuda")
+    torch.manual_seed(20261205)
+    limit = 12288
+    n_pg = limit // PAGE
+    max_rows = 1032
+    prog = compile_ernie55_index_select_aot(max_rows=max_rows, max_context=limit)
+
+    raw_k = torch.randn((limit, 128), dtype=torch.bfloat16, device=dev).float() * 0.4
+    recs, _ = _make_index_records_gpu(raw_k)
+    pids_store = torch.empty((n_pg + 2,), dtype=torch.int32, device=dev)
+    pids_store[0] = -777
+    pids = pids_store[1 : 1 + n_pg]
+    pids.copy_(torch.randperm(n_pg, dtype=torch.int32, device=dev))
+    ordinal = torch.arange(limit, device=dev)
+    slots = pids[ordinal // PAGE].long() * PAGE + (ordinal % PAGE)
+    cache = torch.empty((limit, 132), dtype=torch.uint8, device=dev)
+    cache[slots] = recs
+    exact_keys = (
+        recs[:, :128].contiguous().view(torch.float8_e4m3fn).double()
+        * recs[:, 128:].contiguous().view(torch.float32).double()
+    )
+
+    q = torch.randn((max_rows, 64, 128), dtype=torch.bfloat16, device=dev) * 0.25
+
+    def _slice_1d_or_2d(rows: int, cols: int | None, dtype: torch.dtype, align_shift: int, canary: float | int):
+        total = rows * (cols or 1) + align_shift + 4
+        backing = torch.full((total,), canary, dtype=dtype, device=dev)
+        assert (backing.data_ptr() & 15) == 0
+        view = backing[align_shift : align_shift + rows * (cols or 1)]
+        assert (view.data_ptr() & 3) == 0 and (view.data_ptr() & 15) == (align_shift * 4) % 16
+        return backing, (view.view(rows, cols) if cols is not None else view)
+
+    for align_shift in (1, 2):
+        w_bak, w = _slice_1d_or_2d(max_rows, 64, torch.float32, align_shift, float("nan"))
+        w.copy_(torch.randn((max_rows, 64), dtype=torch.float32, device=dev) * 0.2)
+        pos_bak, pos = _slice_1d_or_2d(max_rows, None, torch.int32, align_shift, -999)
+        pos.fill_(limit - 1)
+        pos[0] = 2176   # hits valid_new==2048 fast path at width=2048 and multi-chunk at full width
+        pos[1] = 4223   # <= 8192 path
+        pos[2] = 0      # dense trivial path
+        seq_bak, seq = _slice_1d_or_2d(max_rows, None, torch.int32, align_shift, -999)
+        seq.zero_()
+
+        lg_bak, lg = _slice_1d_or_2d(max_rows, SELECT_CHUNK, torch.float32, align_shift, float("nan"))
+        pf_bak, pf = _slice_1d_or_2d(max_rows, None, torch.int32, align_shift, -999)
+        v0_bak, v0 = _slice_1d_or_2d(max_rows, TOPK, torch.float32, align_shift, float("nan"))
+        i0_bak, i0 = _slice_1d_or_2d(max_rows, TOPK, torch.int32, align_shift, -999)
+        v1_bak, v1 = _slice_1d_or_2d(max_rows, TOPK, torch.float32, align_shift, float("nan"))
+        i1_bak, i1 = _slice_1d_or_2d(max_rows, TOPK, torch.int32, align_shift, -999)
+        sel_bak, sel = _slice_1d_or_2d(max_rows, UNION, torch.int32, align_shift, -999)
+        lens_bak, lens = _slice_1d_or_2d(max_rows, None, torch.int32, align_shift, -999)
+
+        for r_run, width in ((4, 2048), (4, 4224), (4, limit - WINDOW), (68, limit - WINDOW), (520, limit - WINDOW), (1032, limit - WINDOW)):
+            prog.launch(
+                q[:r_run], w[:r_run], cache, pos[:r_run], seq[:r_run], pids.unsqueeze(0),
+                lg, pf, v0, i0, v1, i1, sel, lens, scalars=(r_run, width, n_pg),
+            )
+            torch.cuda.synchronize(dev)
+            assert int(pids_store[0].item()) == -777
+            assert int(sel_bak[0].item()) == -999
+            assert int(lens_bak[0].item()) == -999
+            for check_r in (0, 1, 2, 3, r_run - 1):
+                n = int(pos[check_r].item()) + 1
+                exp_len = min(n, UNION)
+                assert int(lens[check_r].item()) == exp_len
+                if n <= UNION:
+                    exp = torch.full((UNION,), -1, device=dev, dtype=torch.int32)
+                    exp[:n] = slots[:n].int()
+                else:
+                    eff_pref = min(n - WINDOW, width)
+                    dots = exact_keys[:eff_pref] @ q[check_r].double().T
+                    sc64 = (dots.relu() * w[check_r].double()).sum(dim=-1)
+                    win = torch.argsort(sc64, descending=True, stable=True)[:TOPK].sort().values
+                    exp = torch.cat((slots[win], slots[n - WINDOW : n])).int()
+                assert torch.equal(exp, sel[check_r]), f"Unaligned slice shift={align_shift} mismatch r_run={r_run} width={width} row={check_r}"
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("heads", [32, 64])
+def test_ernie55_hca_prefill_wide_m_oracle_and_graph(heads: int) -> None:
+    """Exercise _PrefillHCA (rows > 64) for both head counts against FP64 and BF16 oracles plus CUDA graph replay."""
+    dev = torch.device("cuda")
+    torch.manual_seed(20261206 + heads)
+    p_hca = compile_ernie55_hca_aot(heads=heads)
+
+    num_comp_pages = 80
+    num_swa_slots = 4096
+    comp_cache, swa_cache = _make_valid_hca_caches(num_comp_pages, num_swa_slots, dev)
+    comp_dec64 = _decode_hca_compressed_page_f64(comp_cache)
+    swa_dec64 = _decode_hca_record_584_f64(swa_cache)
+
+    max_r = 132
+    table_stride = 96
+    n_seqs = 3
+    q_hca = torch.randn((max_r, heads, 512), dtype=torch.bfloat16, device=dev) * 0.25
+    sink = torch.randn((heads,), dtype=torch.float32, device=dev) * 0.4
+
+    # Mix negative-position row, partial chunk (pos=0, 18), odd compressed boundary (pos=127, 383),
+    # multi-fold long contexts (pos=4096, 17151 -> 134 comp + 128 swa), and varied sequence IDs.
+    base_pos = [-1, 0, 18, 127, 255, 383, 511, 4096, 17151]
+    pos_list = [base_pos[i % len(base_pos)] for i in range(max_r)]
+    pos_hca = torch.tensor(pos_list, dtype=torch.int32, device=dev)
+    seq_hca = torch.tensor([(i * 2) % n_seqs for i in range(max_r)], dtype=torch.int32, device=dev)
+
+    comp_pages = torch.stack(
+        [
+            torch.randint(0, num_comp_pages, (table_stride,), dtype=torch.int32, device=dev)
+            for _ in range(n_seqs)
+        ],
+        dim=0,
+    )
+    # Mix aligned (even) and unaligned (odd) SWA slot indices across rows to test both TMA and SWA paths.
+    swa_slots = torch.full((max_r, 128), -1, dtype=torch.int32, device=dev)
+    for r in range(max_r):
+        if pos_list[r] >= 0:
+            nwin = min(pos_list[r] + 1, 128)
+            base_slot = (r * 31 + 1) % (num_swa_slots - 128)
+            swa_slots[r, :nwin] = torch.arange(base_slot, base_slot + nwin, dtype=torch.int32, device=dev)
+
+    # Scratch must remain untouched on rows > 64 (_PrefillHCA uses zero scratch).
+    scratch_hca = torch.full((max_r * 4096,), 0xA5, dtype=torch.uint8, device=dev)
+    out = torch.full((max_r, heads, 512), float("nan"), dtype=torch.bfloat16, device=dev)
+    lse = torch.full((max_r, heads), float("nan"), dtype=torch.float32, device=dev)
+
+    def _oracle_hca_row(r_idx: int, comp_tbl: torch.Tensor, c_dec64: torch.Tensor, swa_idx_tbl: torch.Tensor, s_dec64: torch.Tensor, pid_offset: int = 0) -> tuple[torch.Tensor, torch.Tensor, float]:
+        pos_val = int(pos_hca[r_idx].item())
+        length = pos_val + 1
+        ncomp = length // 128
+        nwin = min(length, 128)
+        seq_id = int(seq_hca[r_idx].item())
+        parts = []
+        for ci in range(ncomp):
+            pg = int(comp_tbl[seq_id, ci // 2].item()) - pid_offset
+            parts.append(c_dec64[pg, ci % 2])
+        if nwin > 0:
+            parts.append(s_dec64[swa_idx_tbl[r_idx, :nwin].long()])
+        keys64 = torch.cat([p.unsqueeze(0) if p.ndim == 1 else p for p in parts], dim=0)
+        q64 = q_hca[r_idx].double()
+        with_sink64 = torch.cat([(q64 @ keys64.T) * (512.0 ** -0.5), sink.double()[:, None]], dim=-1)
+        probs64 = torch.softmax(with_sink64, dim=-1)[:, :-1]
+        ref64 = probs64 @ keys64
+        lse64 = torch.logsumexp(with_sink64, dim=-1).float()
+        keys16 = keys64.bfloat16().double()
+        q16 = q_hca[r_idx].bfloat16().double()
+        ws16 = torch.cat([(q16 @ keys16.T) * (512.0 ** -0.5), sink.double()[:, None]], dim=-1)
+        ref_bf = (torch.softmax(ws16, dim=-1)[:, :-1].bfloat16().double() @ keys16).bfloat16()
+        bf_rmse = _rel_rmse(ref_bf, ref64)
+        return ref64, lse64, bf_rmse
+
+    with _frozen(f"ernie55 hca_prefill_wide_h{heads}"):
+        for live_r in (65, 68, 130):
+            out.fill_(float("nan"))
+            lse.fill_(float("nan"))
+            scratch_hca.fill_(0xA5)
+            _launch_hca(p_hca, q_hca, pos_hca, seq_hca, comp_pages, comp_cache, swa_slots, swa_cache, sink, out, lse, live_r, table_stride, scratch_hca)
+            torch.cuda.synchronize(dev)
+            assert bool((scratch_hca == 0xA5).all().item())
+            assert torch.isnan(out[live_r:]).all() and torch.isnan(lse[live_r:]).all()
+            check_rows = sorted(set(list(range(min(live_r, 12))) + [63, 64, live_r - 1]))
+            for r in check_rows:
+                if pos_list[r] < 0:
+                    assert bool((out[r] == 0).all().item())
+                    torch.testing.assert_close(lse[r], sink, atol=1e-5, rtol=1e-5)
+                else:
+                    ref64, lse_ref, bf_rmse = _oracle_hca_row(r, comp_pages, comp_dec64, swa_slots, swa_dec64)
+                    assert torch.isfinite(out[r]).all() and torch.isfinite(lse[r]).all()
+                    assert _cosine(out[r], ref64) > 0.999
+                    assert _rel_rmse(out[r], ref64) <= max(bf_rmse * 1.5, 0.008)
+                    torch.testing.assert_close(lse[r], lse_ref, atol=2e-3, rtol=1e-3)
+
+    if heads == 64:
+        # CUDA graph capture + replay + zero-alloc + input mutation at M=130.
+        live_r = 130
+        g_hca = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_hca):
+            _launch_hca(p_hca, q_hca, pos_hca, seq_hca, comp_pages, comp_cache, swa_slots, swa_cache, sink, out, lse, live_r, table_stride, scratch_hca)
+        q_hca[:live_r].copy_(torch.randn((live_r, heads, 512), dtype=torch.bfloat16, device=dev) * 0.25)
+        out.fill_(float("nan"))
+        lse.fill_(float("nan"))
+        scratch_hca.fill_(0xA5)
+        before_mem = torch.cuda.memory_allocated(dev)
+        g_hca.replay()
+        torch.cuda.synchronize(dev)
+        assert torch.cuda.memory_allocated(dev) == before_mem
+        assert bool((scratch_hca == 0xA5).all().item())
+        del g_hca
+        for r in (1, 2, 7, 8, 64, 129):
+            ref64, lse_ref, bf_rmse = _oracle_hca_row(r, comp_pages, comp_dec64, swa_slots, swa_dec64)
+            assert _cosine(out[r], ref64) > 0.999
+            assert _rel_rmse(out[r], ref64) <= max(bf_rmse * 1.5, 0.008)
+            torch.testing.assert_close(lse[r], lse_ref, atol=2e-3, rtol=1e-3)
+
+        # Big-PID (> 2^31 byte pool offsets) check at M=68 on _PrefillHCA.
+        comp_page_bytes = main_page_bytes(128)
+        high_swa_slot = torch.iinfo(torch.int32).max // 584 + 16
+        high_comp_page = torch.iinfo(torch.int32).max // comp_page_bytes + 8
+        n_hi_comp = 16
+        n_hi_swa = 260
+        big_swa = torch.empty((high_swa_slot + n_hi_swa, 584), dtype=torch.uint8, device=dev)
+        big_comp = torch.empty((high_comp_page + n_hi_comp, comp_page_bytes), dtype=torch.uint8, device=dev)
+        try:
+            big_swa[:4].fill_(0xFF)
+            big_comp[:4].fill_(0xFF)
+            big_swa[high_swa_slot:].copy_(swa_cache[:n_hi_swa])
+            big_comp[high_comp_page:].copy_(comp_cache[:n_hi_comp])
+            hi_comp_pages = (comp_pages[:n_seqs] % n_hi_comp) + high_comp_page
+            hi_swa_slots = swa_slots[:68].clone()
+            valid_hi = hi_swa_slots >= 0
+            hi_swa_slots[valid_hi] = (hi_swa_slots[valid_hi] % n_hi_swa) + high_swa_slot
+            pos_hi = pos_hca[:68].clamp(max=4096)
+            out_hi = torch.full((68, heads, 512), float("nan"), dtype=torch.bfloat16, device=dev)
+            lse_hi = torch.full((68, heads), float("nan"), dtype=torch.float32, device=dev)
+            _launch_hca(p_hca, q_hca[:68], pos_hi, seq_hca[:68], hi_comp_pages, big_comp, hi_swa_slots, big_swa, sink, out_hi, lse_hi, 68, table_stride, scratch_hca)
+            torch.cuda.synchronize(dev)
+            assert bool((big_swa[:4] == 0xFF).all().item())
+            assert bool((big_comp[:4] == 0xFF).all().item())
+            for r in (1, 3, 5, 7, 65, 67):
+                length = int(pos_hi[r].item()) + 1
+                ncomp = length // 128
+                nwin = min(length, 128)
+                seq_id = int(seq_hca[r].item())
+                parts = [comp_dec64[int(hi_comp_pages[seq_id, ci // 2].item()) - high_comp_page, ci % 2] for ci in range(ncomp)]
+                if nwin > 0:
+                    parts.append(swa_dec64[(hi_swa_slots[r, :nwin] - high_swa_slot).long()])
+                keys64 = torch.cat([p.unsqueeze(0) if p.ndim == 1 else p for p in parts], dim=0)
+                ws = torch.cat([(q_hca[r].double() @ keys64.T) * (512.0 ** -0.5), sink.double()[:, None]], dim=-1)
+                ref64 = ws.softmax(-1)[:, :-1] @ keys64
+                lse64 = torch.logsumexp(ws, dim=-1).float()
+                assert _cosine(out_hi[r], ref64) > 0.999
+                torch.testing.assert_close(lse_hi[r], lse64, atol=2e-3, rtol=1e-3)
+        finally:
+            del big_swa, big_comp
+            torch.cuda.empty_cache()
