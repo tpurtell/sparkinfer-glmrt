@@ -276,39 +276,77 @@ def _cp_async_commit(*, loc=None, ip=None):
 
 
 @dsl_user_op
-def _cp_async_wait_n(n: cutlass.Constexpr, *, loc=None, ip=None):
-    llvm.inline_asm(
-        None, [], f"cp.async.wait_group {int(n)};", "",
-        has_side_effects=True, is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
-    )
-
-
-@dsl_user_op
-def _ld_global_v4_u32_zfill(
-    gmem_base: Int64, gmem_off: int, pred: Int32, *, loc=None, ip=None
+def _cp_async4_x2_commit(
+    smem_base: Int32, smem_off: cutlass.Constexpr,
+    x0: Int64, x1: Int64, gmem_off: cutlass.Constexpr,
+    sz0: Int32, sz1: Int32, *, loc=None, ip=None,
 ):
-    res = llvm.inline_asm(
-        cutlass._mlir.ir.Type.parse("!llvm.struct<(i32, i32, i32, i32)>"),
-        [Int64(gmem_base).ir_value(loc=loc, ip=ip), Int32(pred).ir_value(loc=loc, ip=ip)],
-        "{\n"
-        "  .reg .pred p;\n"
-        "  setp.ne.b32 p, $5, 0;\n"
-        "  mov.v4.u32 {$0, $1, $2, $3}, {0, 0, 0, 0};\n"
-        f"  @p ld.global.v4.u32 {{$0, $1, $2, $3}}, [$4 + {int(gmem_off)}];\n"
-        "}",
-        "=r,=r,=r,=r,l,r",
+    s0 = int(smem_off)
+    s1 = s0 + 2048
+    go = int(gmem_off)
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_base).ir_value(loc=loc, ip=ip),
+            Int64(x0).ir_value(loc=loc, ip=ip),
+            Int64(x1).ir_value(loc=loc, ip=ip),
+            Int32(sz0).ir_value(loc=loc, ip=ip),
+            Int32(sz1).ir_value(loc=loc, ip=ip),
+        ],
+        f"cp.async.cg.shared.global [$0 + {s0}], [$1 + {go}], 16, $3;\n"
+        f"cp.async.cg.shared.global [$0 + {s1}], [$2 + {go}], 16, $4;\n"
+        "cp.async.commit_group;",
+        "r,l,l,r,r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
     )
-    return (
-        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+
+
+@dsl_user_op
+def _cp_async4_x4_commit(
+    smem_base: Int32, smem_off: cutlass.Constexpr,
+    x0: Int64, x1: Int64, x2: Int64, x3: Int64,
+    gmem_off: cutlass.Constexpr,
+    sz0: Int32, sz1: Int32, sz2: Int32, sz3: Int32, *, loc=None, ip=None,
+):
+    s0 = int(smem_off)
+    go = int(gmem_off)
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_base).ir_value(loc=loc, ip=ip),
+            Int64(x0).ir_value(loc=loc, ip=ip),
+            Int64(x1).ir_value(loc=loc, ip=ip),
+            Int64(x2).ir_value(loc=loc, ip=ip),
+            Int64(x3).ir_value(loc=loc, ip=ip),
+            Int32(sz0).ir_value(loc=loc, ip=ip),
+            Int32(sz1).ir_value(loc=loc, ip=ip),
+            Int32(sz2).ir_value(loc=loc, ip=ip),
+            Int32(sz3).ir_value(loc=loc, ip=ip),
+        ],
+        f"cp.async.cg.shared.global.L2::128B [$0 + {s0}], [$1 + {go}], 16, $5;\n"
+        f"cp.async.cg.shared.global.L2::128B [$0 + {s0 + 2048}], [$2 + {go}], 16, $6;\n"
+        f"cp.async.cg.shared.global.L2::128B [$0 + {s0 + 4096}], [$3 + {go}], 16, $7;\n"
+        f"cp.async.cg.shared.global.L2::128B [$0 + {s0 + 6144}], [$4 + {go}], 16, $8;\n"
+        "cp.async.commit_group;",
+        "r,l,l,l,l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _cp_async_wait_n(n: cutlass.Constexpr, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None, [], f"cp.async.wait_group {int(n)};", "",
+        has_side_effects=True, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
     )
 
 
@@ -582,6 +620,19 @@ def _st_global_cs_v2_f32_offset(base_ptr: Int64, offset: int, v0: Float32, v1: F
          Float32(v0).ir_value(loc=loc, ip=ip),
          Float32(v1).ir_value(loc=loc, ip=ip)],
         f"st.global.cs.v2.f32 [$0 + {int(offset)}], {{$1, $2}};",
+        "l,f,f", has_side_effects=True, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _st_global_v2_f32_offset(base_ptr: Int64, offset: int, v0: Float32, v1: Float32,
+                             *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip),
+         Float32(v0).ir_value(loc=loc, ip=ip),
+         Float32(v1).ir_value(loc=loc, ip=ip)],
+        f"st.global.v2.f32 [$0 + {int(offset)}], {{$1, $2}};",
         "l,f,f", has_side_effects=True, is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
 
@@ -1183,55 +1234,184 @@ class NativeTrellisLinear:
             min_blocks_per_mp=1, stream=stream)
 
     @cute.jit
+    def _swizzle_128_cfg(self, m_tiles: Int32, sms: Int32) -> Int32:
+        """Select L2-aware signed swizzle factor (>0: M-grouped, <0: N-grouped)."""
+        cfg = min(m_tiles, Int32(8))
+        if sms <= Int32(64):
+            if cutlass.const_expr(self.k <= 2048 and self.n >= 8192):
+                # Small-K wide-N: N-grouped coprime stripe keeps B L2-hot and avoids 48-SM/bank harmonics.
+                cfg = Int32(0) - min(Int32(self.n // 128), Int32(5))
+            elif cutlass.const_expr(self.k >= 8192 and self.n <= 4096):
+                # Large-K narrow-N: 4-row M-stripe at small M, 8-col N-stripe at wide M (<=16 MiB on 24 MiB L2).
+                if m_tiles > Int32(8):
+                    cfg = Int32(0) - min(Int32(self.n // 128), Int32(8))
+                else:
+                    cfg = min(m_tiles, Int32(4))
+            else:
+                # Mid-K: 5-row M-stripe stays within L2 budget and coprime to 48 SMs.
+                cfg = min(m_tiles, Int32(5))
+        return cfg
+
+    @cute.jit
+    def _launch_p128_swizzled(
+        self, inputs: cute.Tensor, payload: cute.Tensor,
+        scales: cute.Tensor, output: cute.Tensor,
+        rows: Int32, rotation_id: Int32,
+        swizzle_cfg: Int32, m_tiles_lim: Int32, task_limit: Int32,
+        sms: Int32, cta_limit: Int32, stream: cuda.CUstream,
+    ):
+        self.wide_prefill.prefill_128_swizzled(
+            inputs, payload, scales, output, rows, rotation_id,
+            swizzle_cfg, m_tiles_lim, task_limit,
+        ).launch(
+            grid=(min(task_limit, min(sms, cta_limit)), 1, 1),
+            block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
+            min_blocks_per_mp=1, stream=stream)
+
+    @cute.jit
+    def _launch_p64_swizzled(
+        self, inputs: cute.Tensor, payload: cute.Tensor,
+        scales: cute.Tensor, output: cute.Tensor,
+        rows: Int32, rotation_id: Int32,
+        group_m: Int32, prefix_128: Int32, m_main: Int32, swizzle_128: Int32,
+        grid_tasks: Int32, sms: Int32, cta_limit: Int32, stream: cuda.CUstream,
+    ):
+        self.wide_prefill.prefill_64_swizzled(
+            inputs, payload, scales, output, rows, rotation_id,
+            group_m, prefix_128, m_main, swizzle_128,
+        ).launch(
+            grid=(min(grid_tasks, min(sms * Int32(2), cta_limit)), 1, 1),
+            block=(256, 1, 1), min_blocks_per_mp=2, stream=stream)
+
+    @cute.jit
     def _generic_call(self, inputs: cute.Tensor, payload: cute.Tensor,
                  scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
                  rows: Int32, rotation_id: Int32, cta_limit: Int32,
                  stream: cuda.CUstream):
         if rows > Int32(0) and rows <= Int32(self.max_rows) and rotation_id >= Int32(0) and rotation_id < Int32(self.rotations) and cta_limit > Int32(0):
-            if cutlass.const_expr(self.max_rows >= _PREFILL_MIN_ROWS):
-                if rows >= Int32(_PREFILL_MIN_ROWS):
-                    if cutlass.const_expr(self.prefill_128_body and self.wide_prefill is not None):
-                        sms = max(Int32(1), cta_limit // Int32(4))
-                        m128 = (rows + Int32(127)) // Int32(128)
-                        n128 = Int32(self.n // 128)
-                        tiles128 = m128 * n128
-                        w_bits = self.k * self.n * self.bits
-                        if cutlass.const_expr(self.n > 2048 and w_bits >= 4 * 1024 * 1024 * 8):
-                            use_128 = Int32(0)
+            if cutlass.const_expr(self.prefill_128_body and self.wide_prefill is not None):
+                if rows > Int32(64):
+                    sms = max(Int32(1), cta_limit // Int32(4))
+                    m128 = (rows + Int32(127)) // Int32(128)
+                    m_main = rows // Int32(128)
+                    m64 = (rows + Int32(63)) // Int32(64)
+                    n128 = Int32(self.n // 128)
+                    n64 = Int32(self.n // 64)
+                    tiles128 = m128 * n128
+                    tiles64 = m64 * n64
+                    wave_64 = m128 * n64
+                    w_bits = self.k * self.n * self.bits
+                    # mode: 0=p128 (+optional p64 tail), 1=multiply_prefill, 2=p64_only, 3=p128x96, 4=p64_splitk
+                    mode = Int32(0)
+                    do_split = Int32(0)
+                    p128_mlim = m128
+                    p128_tasks = tiles128
+                    p128_sw = Int32(0)
+                    p64_prefix = Int32(0)
+                    p64_tasks = tiles64
+                    if rows < Int32(_PREFILL_MIN_ROWS):
+                        if cutlass.const_expr(self.splits > 1) and tiles64 < sms:
+                            mode = Int32(4)
+                        elif rows <= Int32(128):
                             if sms > Int32(64):
-                                use_128 = Int32(1)
-                                if tiles128 * Int32(2) <= sms:
-                                    use_128 = Int32(0)
-                                elif tiles128 > sms and tiles128 * Int32(5) <= sms * Int32(7):
-                                    use_128 = Int32(0)
+                                if tiles64 > sms * Int32(2):
+                                    if cutlass.const_expr(self.n % 384 == 0) and Int32(self.n // 96) <= sms:
+                                        mode = Int32(3)
+                                    else:
+                                        mode = Int32(0)
                                 else:
-                                    rem128 = tiles128 % sms
-                                    if rem128 != Int32(0) and tiles128 < Int32(3) * sms and rem128 * Int32(10) < sms:
-                                        use_128 = Int32(0)
-                                    if cutlass.const_expr(self.k == 2048 and self.n < 16384):
-                                        if rows > Int32(512):
-                                            use_128 = Int32(0)
-                            elif cutlass.const_expr(w_bits > 10 * 1024 * 1024 * 8):
-                                if tiles128 >= sms:
-                                    use_128 = Int32(1)
-                                    if cutlass.const_expr(w_bits <= 16 * 1024 * 1024 * 8 and self.k <= 2048 and self.n < 16384):
-                                        if rows > Int32(512):
-                                            use_128 = Int32(0)
-                            if use_128 > Int32(0):
-                                gm128 = min(m128, Int32(8))
-                                self.wide_prefill.prefill_128_swizzled(
-                                    inputs, payload, scales, output, rows, rotation_id, gm128,
-                                ).launch(
-                                    grid=(min(tiles128, min(sms, cta_limit)), 1, 1),
-                                    block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
-                                    min_blocks_per_mp=1, stream=stream)
+                                    mode = Int32(2)
                             else:
-                                self._launch_multiply_prefill(
-                                    inputs, payload, scales, output, rows, rotation_id, cta_limit, stream)
+                                if cutlass.const_expr(w_bits >= 12 * 1024 * 1024 * 8 and self.n >= 4096):
+                                    mode = Int32(0)
+                                elif cutlass.const_expr(w_bits >= 12 * 1024 * 1024 * 8) and n64 <= sms:
+                                    mode = Int32(1)
+                                else:
+                                    mode = Int32(2)
                         else:
-                            self._launch_multiply_prefill(
-                                inputs, payload, scales, output, rows, rotation_id, cta_limit, stream)
-                    elif cutlass.const_expr(
+                            mode = Int32(2)
+                    else:
+                        if wave_64 <= sms:
+                            # One-wave rule: a problem fitting one wave of 128x64 tiles runs directly.
+                            mode = Int32(1)
+                        elif tiles128 < sms and tiles128 * Int32(10) <= sms * Int32(6) and tiles64 <= sms * Int32(2):
+                            # Strongly underfilled 128x128 wave that fits in one 2-CTA/SM 64x64 wave.
+                            mode = Int32(2)
+                        elif cutlass.const_expr(self.n % 384 == 0) and tiles128 < sms and m128 * Int32(self.n // 96) <= sms:
+                            # Underfilled 128x128 wave fitting cleanly in one 128x96 wave.
+                            mode = Int32(3)
+                        elif sms <= Int32(64) and cutlass.const_expr(w_bits <= 10 * 1024 * 1024 * 8):
+                            # L2-resident small projections (<=10 MiB weights) on compact-SM parts run best on 128x64.
+                            mode = Int32(1)
+                        else:
+                            mode = Int32(0)
+                    if mode == Int32(0):
+                        full_tiles = m_main * n128
+                        prefix_128 = (full_tiles // sms) * sms
+                        rem_full = full_tiles - prefix_128
+                        m_tail64 = m64 - m_main * Int32(2)
+                        need_q = rem_full * Int32(4) + m_tail64 * n64
+                        w128 = (tiles128 + sms - Int32(1)) // sms
+                        q_two = sms * Int32(2)
+                        q_full = need_q // q_two
+                        q_rem = need_q - q_full * q_two
+                        if prefix_128 > Int32(0) and need_q > Int32(0):
+                            if sms <= Int32(64):
+                                q_rem_c = Int32(54) if q_rem > sms else (Int32(28) if q_rem > Int32(0) else Int32(0))
+                                cost_sp = (prefix_128 // sms) * Int32(100) + q_full * Int32(54) + q_rem_c + Int32(5)
+                                if need_q <= q_two and rem_full * Int32(2) <= sms and cost_sp + Int32(10) < w128 * Int32(100):
+                                    do_split = Int32(1)
+                            else:
+                                q_rem_c = Int32(72) if q_rem > sms else (Int32(42) if q_rem > Int32(0) else Int32(0))
+                                cost_sp = (prefix_128 // sms) * Int32(100) + q_full * Int32(72) + q_rem_c + Int32(6)
+                                if cost_sp + Int32(8) < w128 * Int32(100):
+                                    do_split = Int32(1)
+                        p128_mlim = m_main if do_split > Int32(0) else m128
+                        p128_tasks = prefix_128 if do_split > Int32(0) else tiles128
+                        p128_sw = self._swizzle_128_cfg(p128_mlim, sms)
+                        self._launch_p128_swizzled(
+                            inputs, payload, scales, output, rows, rotation_id,
+                            p128_sw, p128_mlim, p128_tasks, sms, cta_limit, stream,
+                        )
+                        if do_split > Int32(0):
+                            p64_prefix = prefix_128
+                            p64_tasks = need_q
+                    elif mode == Int32(1):
+                        self._launch_multiply_prefill(
+                            inputs, payload, scales, output, rows, rotation_id, cta_limit, stream)
+                    elif mode == Int32(3):
+                        if cutlass.const_expr(self.n % 384 == 0):
+                            n96_full = m128 * Int32(self.n // 96)
+                            self.multiply_prefill_128x96(
+                                inputs, payload, scales, output, rows, rotation_id,
+                                Int32(-1), Int32(0), n96_full, m128,
+                            ).launch(
+                                grid=(n96_full, 1, 1),
+                                block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
+                                min_blocks_per_mp=1, stream=stream)
+                    elif mode == Int32(4):
+                        if cutlass.const_expr(self.splits > 1):
+                            gm64 = min(m64, Int32(8))
+                            self.wide_prefill.prefill_64_splitk(
+                                inputs, payload, scales, partial, rows, rotation_id, gm64,
+                            ).launch(
+                                grid=(min(tiles64 * Int32(self.splits), min(sms * Int32(2), cta_limit)), 1, 1),
+                                block=(256, 1, 1), min_blocks_per_mp=2, stream=stream)
+                            r_blocks = Int32(self.n // 512) if cutlass.const_expr(self.n % 512 == 0) else Int32(self.n // 128)
+                            self.reduce_gemini(partial, output, rows).launch(
+                                grid=(min(rows * r_blocks, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
+                    if mode == Int32(2) or do_split > Int32(0):
+                        gm64 = min(m64, Int32(8))
+                        self._launch_p64_swizzled(
+                            inputs, payload, scales, output, rows, rotation_id,
+                            gm64, p64_prefix, m_main, p128_sw,
+                            p64_tasks, sms, cta_limit, stream,
+                        )
+                else:
+                    self._decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+            elif cutlass.const_expr(self.max_rows >= _PREFILL_MIN_ROWS):
+                if rows >= Int32(_PREFILL_MIN_ROWS):
+                    if cutlass.const_expr(
                         self.bits == 8 and not self.e4m3
                         and (self.compact_head_shard or self.k * self.n * self.bits > 256 * 1024 * 1024 * 8)
                         and self.n % 128 == 0
@@ -2429,7 +2609,7 @@ class NativeTrellisLinear:
         scales_ptr = scales.iterator.toint()
         output_ptr = output.iterator.toint()
         if tid >= Int32(_PREFILL_CONSUMER_THREADS):
-            if cutlass.const_expr(self.bits == 8):
+            if cutlass.const_expr(self.bits in (6, 8)):
                 cute.arch.warpgroup_reg_dealloc(_PREFILL_PRODUCER_REGS)
             p_tid = tid - Int32(_PREFILL_CONSUMER_THREADS)
             stage_cnt = Int32(0)
@@ -2448,7 +2628,7 @@ class NativeTrellisLinear:
                     last_pair = (stage_cnt - Int32(1)) & Int32(1)
                     _mbar_arrive(bar_full + last_pair * Int32(16) + Int32(8))
         else:
-            if cutlass.const_expr(self.bits == 8):
+            if cutlass.const_expr(self.bits in (6, 8)):
                 cute.arch.warpgroup_reg_alloc(_PREFILL_CONSUMER_REGS)
             stage_cnt = Int32(0)
             while task < total_tiles:
@@ -2489,7 +2669,7 @@ class NativeTrellisLinear:
         proj_tiles = ((rows + Int32(_PREFILL_BM - 1)) // Int32(_PREFILL_BM)) * n_tiles
         total_tiles = Int32(4) * proj_tiles
         if tid >= Int32(_PREFILL_CONSUMER_THREADS):
-            if cutlass.const_expr(self.bits == 8):
+            if cutlass.const_expr(self.bits in (6, 8)):
                 cute.arch.warpgroup_reg_dealloc(_PREFILL_PRODUCER_REGS)
             p_tid = tid - Int32(_PREFILL_CONSUMER_THREADS)
             stage_cnt = Int32(0)
@@ -2510,7 +2690,7 @@ class NativeTrellisLinear:
                     last_pair = (stage_cnt - Int32(1)) & Int32(1)
                     _mbar_arrive(bar_full + last_pair * Int32(16) + Int32(8))
         else:
-            if cutlass.const_expr(self.bits == 8):
+            if cutlass.const_expr(self.bits in (6, 8)):
                 cute.arch.warpgroup_reg_alloc(_PREFILL_CONSUMER_REGS)
             stage_cnt = Int32(0)
             while task < total_tiles:
@@ -4905,6 +5085,33 @@ class NativeTrellisLinear:
                             r1_addr, n * 32, grand[m_local, n, 2], grand[m_local, n, 3],
                         )
 
+    @cute.jit
+    def _prefill_128x96_origin(
+        self, k: Int32, m_split: Int32, part_96_groups: Int32,
+        n96_full: Int32, m_main: Int32,
+    ):
+        """Compute (m0, col0) arithmetically where used so consumers need no stack slot."""
+        n128 = self.n // 128
+        g_per_row = n128 // 3
+        n_rem = n128 - 3 * g_per_row
+        row_96_tiles = max(4 * g_per_row, 1)
+        part_96_tiles = part_96_groups * Int32(4)
+        in_part = (k < part_96_tiles).to(Int32)
+        in_full = (k < n96_full).to(Int32) - in_part
+        in_tail = Int32(1) - in_part - in_full
+        j = k - part_96_tiles
+        m0 = (
+            in_part * m_split
+            + in_full * (m_split + Int32(1) + j // Int32(row_96_tiles))
+            + in_tail * m_main
+        ) * Int32(128)
+        col0 = (
+            in_part * ((Int32(n128) - part_96_groups * Int32(3)) * Int32(128) + k * Int32(96))
+            + in_full * (Int32(n_rem * 128) + (j % Int32(row_96_tiles)) * Int32(96))
+            + in_tail * ((k - n96_full) * Int32(96))
+        )
+        return m0, col0
+
     @cute.kernel
     def multiply_prefill_128x96(
         self,
@@ -4929,26 +5136,13 @@ class NativeTrellisLinear:
         k = Int32(cute.arch.block_idx()[0])
         if tid == Int32(0):
             for s in cutlass.range_constexpr(2):
-                _mbar_init(bar_full + Int32(8 * s), Int32(2 * _WS_PRODUCER_THREADS))
+                _mbar_init(bar_full + Int32(8 * s), Int32(_WS_PRODUCER_THREADS))
                 _mbar_init(bar_empty + Int32(8 * s), Int32(_WS_CONSUMER_THREADS))
             _fence_mbar_init()
         cute.arch.sync_threads()
-        n128 = self.n // 128
-        g_per_row = n128 // 3
-        n_rem = n128 - 3 * g_per_row
-        row_96_tiles = 4 * g_per_row
-        part_96_tiles = part_96_groups * Int32(4)
-        m0 = m_main * Int32(128)
-        col0 = (k - n96_full) * Int32(96)
-        if k < part_96_tiles:
-            m0 = m_split * Int32(128)
-            col0 = (Int32(n128) - part_96_groups * Int32(3)) * Int32(128) + k * Int32(96)
-        elif k < n96_full:
-            j = k - part_96_tiles
-            m0 = (m_split + Int32(1) + j // Int32(row_96_tiles)) * Int32(128)
-            col0 = Int32(n_rem * 128) + (j % Int32(row_96_tiles)) * Int32(96)
         if tid >= Int32(_WS_CONSUMER_THREADS):
             cute.arch.warpgroup_reg_dealloc(_WS_PRODUCER_REGS)
+            m0, col0 = self._prefill_128x96_origin(k, m_split, part_96_groups, n96_full, m_main)
             ptid = tid - Int32(_WS_CONSUMER_THREADS)
             pw = ptid >> Int32(5)
             lane = ptid & Int32(31)
@@ -5032,7 +5226,7 @@ class NativeTrellisLinear:
                         smem_a_base, s_off + 3 * 2048,
                         x_kb_base, 3 * 32 * self.k * 2 + sub * 64, sz3,
                     )
-                    _cp_async_mbar_arrive_noinc(bar_full + Int32(s * 8))
+                    _cp_async_commit()
                     for t in cutlass.range_constexpr(3):
                         if cutlass.const_expr(self.bits == 6):
                             lo, hi = _k6_align_shfl(cur_u0[t], cur_u1[t], prev_lane, shift)
@@ -5053,6 +5247,7 @@ class NativeTrellisLinear:
                             s_off + t * 512,
                             b0, b1, b2, b3,
                         )
+                    _cp_async_wait_n(0)
                     _mbar_arrive(bar_full + Int32(s * 8))
         else:
             cute.arch.warpgroup_reg_alloc(_WS_CONSUMER_REGS)
@@ -5170,6 +5365,7 @@ class NativeTrellisLinear:
                                 total[m_local, n, 3] = add_rn_f32(s3, total[m_local, n, 3])
             lane_out = tid & Int32(31)
             cw_out = tid >> Int32(5)
+            m0, col0 = self._prefill_128x96_origin(k, m_split, part_96_groups, n96_full, m_main)
             row_base = m0 + (cw_out >> Int32(2)) * Int32(64) + (lane_out >> Int32(2))
             col_base = col0 + (cw_out & Int32(3)) * Int32(24) + (lane_out & Int32(3)) * Int32(2)
             out_col_base = output_ptr + col_base.to(Int64) * Int64(4)
@@ -5868,44 +6064,12 @@ class NativeTrellisLinear:
             self.reduce_gemini(partial, output, rows).launch(
                 grid=(min(rows * r_blocks, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
         else:
-            use_wide4 = Int32(1)
-            if cutlass.const_expr(self.prefill_128_body and self.wide_prefill is not None):
-                if rows > Int32(64):
-                    sms = max(Int32(1), cta_limit // Int32(4))
-                    m64 = (rows + Int32(63)) // Int32(64)
-                    n64 = Int32(self.n // 64)
-                    tiles64 = m64 * n64
-                    gm64 = min(m64, Int32(8))
-                    if cutlass.const_expr(self.splits > 1 and self.splits * self.n <= 16384) and tiles64 < sms:
-                        use_wide4 = Int32(0)
-                        self.wide_prefill.prefill_64_splitk(
-                            inputs, payload, scales, partial, rows, rotation_id, gm64,
-                        ).launch(
-                            grid=(min(tiles64 * Int32(self.splits), min(sms * Int32(2), cta_limit)), 1, 1),
-                            block=(256, 1, 1), min_blocks_per_mp=2, stream=stream)
-                        self.reduce_gemini(partial, output, rows).launch(
-                            grid=(min(rows * r_blocks, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
-                    else:
-                        use_splitk_wide4 = Int32(0)
-                        if cutlass.const_expr(self.splits > 1 and self.splits * self.n > 16384):
-                            if tiles64 < sms and m64 * Int32(self.n // 128 * self.splits) <= sms * Int32(2):
-                                use_splitk_wide4 = Int32(1)
-                            elif tiles64 > sms and (tiles64 - sms) * Int32(16) < sms and Int32(self.splits) >= Int32(7):
-                                use_splitk_wide4 = Int32(1)
-                        if use_splitk_wide4 == Int32(0):
-                            use_wide4 = Int32(0)
-                            self.wide_prefill.prefill_64_swizzled(
-                                inputs, payload, scales, output, rows, rotation_id, gm64,
-                            ).launch(
-                                grid=(min(tiles64, min(sms * Int32(2), cta_limit)), 1, 1),
-                                block=(256, 1, 1), min_blocks_per_mp=2, stream=stream)
-            if use_wide4 > Int32(0):
-                tiles = Int32(self.n // 128 * self.splits)
-                self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 4, 4).launch(
-                    grid=(min(((rows + Int32(63)) // Int32(64)) * tiles, cta_limit), 1, 1),
-                    block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
-                self.reduce_gemini(partial, output, rows).launch(
-                    grid=(min(rows * r_blocks, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
+            tiles = Int32(self.n // 128 * self.splits)
+            self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 4, 4).launch(
+                grid=(min(((rows + Int32(63)) // Int32(64)) * tiles, cta_limit), 1, 1),
+                block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
+            self.reduce_gemini(partial, output, rows).launch(
+                grid=(min(rows * r_blocks, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
 
 
     @cute.jit

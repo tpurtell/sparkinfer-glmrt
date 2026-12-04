@@ -47,14 +47,14 @@ class _Transform:
                  rows: Int32, cta_limit: Int32, stream: cuda.CUstream):
         if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
             total_tasks = rows * Int32(self.blocks)
-            if cutlass.const_expr(self.blocks >= 4 and self.blocks % 4 == 0):
+            if cutlass.const_expr(self.blocks >= 4 and self.blocks % 4 == 0 and (self.ingress or self.blocks >= 16)):
                 use_wide = Int32(0)
                 if rows > Int32(64):
                     if cta_limit > Int32(256):
-                        if (Int32(self.blocks) > Int32(64) or rows <= Int32(2800)) and total_tasks > cta_limit * Int32(24):
+                        if total_tasks > cta_limit * Int32(16):
                             use_wide = Int32(1)
                     elif cutlass.const_expr(self.ingress):
-                        if (rows <= Int32(192) or rows >= Int32(1024)) and total_tasks > cta_limit * Int32(16):
+                        if total_tasks > cta_limit * Int32(12):
                             use_wide = Int32(1)
                 if use_wide > Int32(0):
                     wpc = 8 if self.blocks % 8 == 0 else 4
@@ -135,6 +135,9 @@ class _Transform:
             s0, s1 = s[col].to(Float32), s[col + Int32(1)].to(Float32)
             s2, s3 = s[col + Int32(2)].to(Float32), s[col + Int32(3)].to(Float32)
             row = r_worker * per + min(r_worker, rem)
+            if cutlass.const_expr(self.ingress):
+                if row == Int32(0) and lane == Int32(0):
+                    b[block] = Float16(1.)
             row_stride = Int64(self.features)
             offset = row.to(Int64) * row_stride + col.to(Int64)
             done = Int32(0)
@@ -157,14 +160,18 @@ class _Transform:
                     nh0, nh1, nh2, nh3 = nh0 * s0, nh1 * s1, nh2 * s2, nh3 * s3
                 y[offset1], y[offset1 + Int64(1)] = nh0.to(y.element_type), nh1.to(y.element_type)
                 y[offset1 + Int64(2)], y[offset1 + Int64(3)] = nh2.to(y.element_type), nh3.to(y.element_type)
-                if cutlass.const_expr(self.ingress):
-                    if row == Int32(0) and lane == Int32(0):
-                        b[block] = Float16(1.)
                 done += Int32(2)
-                row += Int32(2)
                 offset = offset1 + row_stride
             if done < count:
-                self._transform_at(x, y, b, offset, row, block, lane, s0, s1, s2, s3)
+                v0, v1 = x[offset].to(Float32), x[offset + Int64(1)].to(Float32)
+                v2, v3 = x[offset + Int64(2)].to(Float32), x[offset + Int64(3)].to(Float32)
+                if cutlass.const_expr(self.ingress):
+                    v0, v1, v2, v3 = _mul(v0, s0), _mul(v1, s1), _mul(v2, s2), _mul(v3, s3)
+                h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
+                if cutlass.const_expr(not self.ingress):
+                    h0, h1, h2, h3 = h0 * s0, h1 * s1, h2 * s2, h3 * s3
+                y[offset], y[offset + Int64(1)] = h0.to(y.element_type), h1.to(y.element_type)
+                y[offset + Int64(2)], y[offset + Int64(3)] = h2.to(y.element_type), h3.to(y.element_type)
 
 
 GROUP_NAMES = ("q", "k", "v", "g")
