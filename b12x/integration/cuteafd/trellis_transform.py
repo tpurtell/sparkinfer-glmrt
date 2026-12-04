@@ -46,9 +46,49 @@ class _Transform:
                  rotated: cute.Pointer, input_block_scales: cute.Pointer,
                  rows: Int32, cta_limit: Int32, stream: cuda.CUstream):
         if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
-            self.kernel(input, suh, rotated, input_block_scales, rows).launch(
-                grid=(min((rows * Int32(self.blocks) + Int32(3)) // Int32(4), cta_limit), 1, 1),
-                block=(128, 1, 1), stream=stream)
+            total_tasks = rows * Int32(self.blocks)
+            if cutlass.const_expr(self.blocks >= 4 and self.blocks % 4 == 0 and (self.ingress or self.blocks >= 16)):
+                wpc = 8 if self.blocks % 8 == 0 else 4
+                n_ct = self.blocks // wpc
+                use_wide = Int32(0)
+                if rows > Int32(64) and cta_limit >= Int32(n_ct):
+                    if cta_limit > Int32(256):
+                        if total_tasks > cta_limit * Int32(16):
+                            use_wide = Int32(1)
+                    elif cutlass.const_expr(self.ingress):
+                        if total_tasks > cta_limit * Int32(12):
+                            use_wide = Int32(1)
+                if use_wide > Int32(0):
+                    n_rw = max(Int32(1), min(rows, cta_limit // Int32(n_ct)))
+                    self.kernel_wide(input, suh, rotated, input_block_scales, rows, wpc).launch(
+                        grid=(n_rw * Int32(n_ct), 1, 1),
+                        block=(32 * wpc, 1, 1), stream=stream)
+                else:
+                    self.kernel(input, suh, rotated, input_block_scales, rows).launch(
+                        grid=(min((total_tasks + Int32(3)) // Int32(4), cta_limit), 1, 1),
+                        block=(128, 1, 1), stream=stream)
+            else:
+                self.kernel(input, suh, rotated, input_block_scales, rows).launch(
+                    grid=(min((total_tasks + Int32(3)) // Int32(4), cta_limit), 1, 1),
+                    block=(128, 1, 1), stream=stream)
+
+    @cute.jit
+    def _transform_at(self, x: cute.Tensor, y: cute.Tensor, b: cute.Tensor,
+                      offset: Int64, row: Int32, block: Int32, lane: Int32,
+                      s0: Float32, s1: Float32, s2: Float32, s3: Float32):
+        v0, v1 = x[offset].to(Float32), x[offset + Int64(1)].to(Float32)
+        v2, v3 = x[offset + Int64(2)].to(Float32), x[offset + Int64(3)].to(Float32)
+        if cutlass.const_expr(self.ingress):
+            # Preserve the F32 scale boundary before the first H4 additions.
+            v0, v1, v2, v3 = _mul(v0, s0), _mul(v1, s1), _mul(v2, s2), _mul(v3, s3)
+        h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
+        if cutlass.const_expr(not self.ingress):
+            h0, h1, h2, h3 = h0 * s0, h1 * s1, h2 * s2, h3 * s3
+        y[offset], y[offset + Int64(1)] = h0.to(y.element_type), h1.to(y.element_type)
+        y[offset + Int64(2)], y[offset + Int64(3)] = h2.to(y.element_type), h3.to(y.element_type)
+        if cutlass.const_expr(self.ingress):
+            if row == Int32(0) and lane == Int32(0):
+                b[block] = Float16(1.)
 
     @cute.kernel
     def kernel(self, source: cute.Pointer, scales: cute.Pointer,
@@ -65,22 +105,73 @@ class _Transform:
             row, block = task // Int32(self.blocks), task % Int32(self.blocks)
             col = block * Int32(128) + lane * Int32(4)
             offset = row.to(Int64) * Int64(self.features) + col.to(Int64)
-            v0, v1 = x[offset].to(Float32), x[offset + Int64(1)].to(Float32)
-            v2, v3 = x[offset + Int64(2)].to(Float32), x[offset + Int64(3)].to(Float32)
             s0, s1 = s[col].to(Float32), s[col + Int32(1)].to(Float32)
             s2, s3 = s[col + Int32(2)].to(Float32), s[col + Int32(3)].to(Float32)
-            if cutlass.const_expr(self.ingress):
-                # Preserve the F32 scale boundary before the first H4 additions.
-                v0, v1, v2, v3 = _mul(v0,s0), _mul(v1,s1), _mul(v2,s2), _mul(v3,s3)
-            h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
-            if cutlass.const_expr(not self.ingress):
-                h0, h1, h2, h3 = h0*s0, h1*s1, h2*s2, h3*s3
-            y[offset], y[offset + Int64(1)] = h0.to(y.element_type), h1.to(y.element_type)
-            y[offset + Int64(2)], y[offset + Int64(3)] = h2.to(y.element_type), h3.to(y.element_type)
+            self._transform_at(x, y, b, offset, row, block, lane, s0, s1, s2, s3)
+            task += step
+
+    @cute.kernel
+    def kernel_wide(self, source: cute.Pointer, scales: cute.Pointer,
+                    output: cute.Pointer, block_scales: cute.Pointer, rows: Int32,
+                    wpc: cutlass.Constexpr):
+        tid = Int32(cute.arch.thread_idx()[0])
+        lane, warp = tid & Int32(31), tid >> Int32(5)
+        bid = Int32(cute.arch.block_idx()[0])
+        gdim = Int32(cute.arch.grid_dim()[0])
+        n_ct = self.blocks // wpc
+        ct = bid % Int32(n_ct)
+        r_worker = bid // Int32(n_ct)
+        n_rworkers = gdim // Int32(n_ct)
+        block = ct * Int32(wpc) + warp
+        per = rows // n_rworkers
+        rem = rows - per * n_rworkers
+        count = per + (r_worker < rem).to(Int32)
+        if count > Int32(0):
+            x = cute.make_tensor(source, cute.make_layout(self.max_rows * self.features))
+            s = cute.make_tensor(scales, cute.make_layout(self.features))
+            y = cute.make_tensor(output, cute.make_layout(self.max_rows * self.features))
+            b = cute.make_tensor(block_scales, cute.make_layout(self.blocks))
+            col = block * Int32(128) + lane * Int32(4)
+            s0, s1 = s[col].to(Float32), s[col + Int32(1)].to(Float32)
+            s2, s3 = s[col + Int32(2)].to(Float32), s[col + Int32(3)].to(Float32)
+            row = r_worker * per + min(r_worker, rem)
             if cutlass.const_expr(self.ingress):
                 if row == Int32(0) and lane == Int32(0):
                     b[block] = Float16(1.)
-            task += step
+            row_stride = Int64(self.features)
+            offset = row.to(Int64) * row_stride + col.to(Int64)
+            done = Int32(0)
+            while done + Int32(1) < count:
+                offset1 = offset + row_stride
+                v0, v1 = x[offset].to(Float32), x[offset + Int64(1)].to(Float32)
+                v2, v3 = x[offset + Int64(2)].to(Float32), x[offset + Int64(3)].to(Float32)
+                nv0, nv1 = x[offset1].to(Float32), x[offset1 + Int64(1)].to(Float32)
+                nv2, nv3 = x[offset1 + Int64(2)].to(Float32), x[offset1 + Int64(3)].to(Float32)
+                if cutlass.const_expr(self.ingress):
+                    v0, v1, v2, v3 = _mul(v0, s0), _mul(v1, s1), _mul(v2, s2), _mul(v3, s3)
+                    nv0, nv1, nv2, nv3 = _mul(nv0, s0), _mul(nv1, s1), _mul(nv2, s2), _mul(nv3, s3)
+                h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
+                if cutlass.const_expr(not self.ingress):
+                    h0, h1, h2, h3 = h0 * s0, h1 * s1, h2 * s2, h3 * s3
+                y[offset], y[offset + Int64(1)] = h0.to(y.element_type), h1.to(y.element_type)
+                y[offset + Int64(2)], y[offset + Int64(3)] = h2.to(y.element_type), h3.to(y.element_type)
+                nh0, nh1, nh2, nh3 = _w4a8_had128_quad(nv0, nv1, nv2, nv3, lane)
+                if cutlass.const_expr(not self.ingress):
+                    nh0, nh1, nh2, nh3 = nh0 * s0, nh1 * s1, nh2 * s2, nh3 * s3
+                y[offset1], y[offset1 + Int64(1)] = nh0.to(y.element_type), nh1.to(y.element_type)
+                y[offset1 + Int64(2)], y[offset1 + Int64(3)] = nh2.to(y.element_type), nh3.to(y.element_type)
+                done += Int32(2)
+                offset = offset1 + row_stride
+            if done < count:
+                v0, v1 = x[offset].to(Float32), x[offset + Int64(1)].to(Float32)
+                v2, v3 = x[offset + Int64(2)].to(Float32), x[offset + Int64(3)].to(Float32)
+                if cutlass.const_expr(self.ingress):
+                    v0, v1, v2, v3 = _mul(v0, s0), _mul(v1, s1), _mul(v2, s2), _mul(v3, s3)
+                h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
+                if cutlass.const_expr(not self.ingress):
+                    h0, h1, h2, h3 = h0 * s0, h1 * s1, h2 * s2, h3 * s3
+                y[offset], y[offset + Int64(1)] = h0.to(y.element_type), h1.to(y.element_type)
+                y[offset + Int64(2)], y[offset + Int64(3)] = h2.to(y.element_type), h3.to(y.element_type)
 
 
 GROUP_NAMES = ("q", "k", "v", "g")
