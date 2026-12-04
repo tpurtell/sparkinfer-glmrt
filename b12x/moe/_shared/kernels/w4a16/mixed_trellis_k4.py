@@ -594,6 +594,16 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             )
         self.max_bits = max(int(self.tier0.trellis_bits), int(self.tier1.trellis_bits))
         self.is_m1_bucket = int(self.size_m) == 1
+        self.ernie_sm121 = bool(
+            int(self.hidden_size) == 2048
+            and int(self.intermediate_size) % 256 == 0
+            and int(self.top_k) == 10
+            and bool(getattr(self.driver, "activation_is_situ", False))
+            and self.tier0.trellis_codebook == MUL1
+            and int(self.tier0.trellis_bits) == 4
+            and int(self.tier1.trellis_bits) in (4, 5)
+            and not self.compact_weights
+        )
         self.persistent_stages = (
             _PERSISTENT_M1_STAGES if self.is_m1_bucket else _PERSISTENT_SMALLM_STAGES
         )
@@ -604,8 +614,11 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         self.medm_fc1_tile_n = 128
         self.fc2_tile_n = 128
         self.has_medm_arm = int(self.size_m) > _K4_SMALLM_MAX_ROWS
+        self.wait_nanosleep = 16 if self.ernie_sm121 else 64
         rot_nblk = self.hidden_size // 128
-        if self.is_m1_bucket:
+        if self.ernie_sm121:
+            self.rot_splits = 4 if self.is_m1_bucket else 2
+        elif self.is_m1_bucket:
             if rot_nblk == 12:
                 self.rot_splits = 3
             elif rot_nblk == 20:
@@ -617,7 +630,9 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         else:
             self.rot_splits = 1 if rot_nblk <= 24 else 4
         self.preserve_parent_shared_words = bool(preserve_parent_shared_words)
-        self.medm_fc1_stages = _FC1_SLAB_STAGES
+        self.medm_fc1_stages = (
+            _FC2_SLAB_STAGES if self.ernie_sm121 else _FC1_SLAB_STAGES
+        )
         if self.preserve_parent_shared_words and self.has_medm_arm:
             _, _, _, medm3_words = _k4_smem_layout(
                 self.medm_fc1_tile_n, self.max_bits, _FC1_SLAB_STAGES
@@ -658,6 +673,11 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
 
     @property
     def __cache_key__(self) -> tuple[object, ...]:
+        extra = (
+            ("ernie_sm121", self.wait_nanosleep)
+            if self.ernie_sm121
+            else ()
+        )
         return super().__cache_key__ + (
             (
                 "sm121_k4_decode_persistent_smallm",
@@ -673,6 +693,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                 self.medm_fc1_stages,
                 self.preserve_parent_shared_words,
                 self.persistent_ctas_per_sm,
+                *extra,
             ),
         )
 
@@ -800,11 +821,18 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         ws_cap = runtime_sms * Int32(4)
 
         can_persistent = Int32(0)
-        if (
-            active_m <= Int32(_K4_SMALLM_MAX_ROWS)
-            and Int32(_WS_HEADER) + max_live_blocks <= ws_cap
-        ):
-            can_persistent = Int32(1)
+        if cutlass.const_expr(self.ernie_sm121):
+            if (
+                cutlass.const_expr(not self.has_medm_arm)
+                and Int32(_WS_HEADER) + Int32(self.driver.max_m_blocks) <= ws_cap
+            ):
+                can_persistent = Int32(1)
+        else:
+            if (
+                active_m <= Int32(_K4_SMALLM_MAX_ROWS)
+                and Int32(_WS_HEADER) + max_live_blocks <= ws_cap
+            ):
+                can_persistent = Int32(1)
 
         if can_persistent != Int32(0):
             persistent_ctas = runtime_sms * Int32(self.persistent_ctas_per_sm)
@@ -850,8 +878,15 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             )
         else:
             do_fused_act = Int32(0)
-            if max_live_blocks <= ws_cap:
-                do_fused_act = Int32(1)
+            if cutlass.const_expr(self.ernie_sm121):
+                if (
+                    cutlass.const_expr(not self.has_medm_arm)
+                    and Int32(self.driver.max_m_blocks) <= ws_cap
+                ):
+                    do_fused_act = Int32(1)
+            else:
+                if max_live_blocks <= ws_cap:
+                    do_fused_act = Int32(1)
 
             act_units = live_routes * Int32(self.intermediate_size // 128)
             act_ctas = (act_units + Int32(3)) // Int32(4)
@@ -1328,16 +1363,23 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                         elif cutlass.const_expr(jj == 3):
                             bw = bw3
                         aw = cute.arch.shuffle_sync(bw, prev_lane)
-                        win_a = bw
-                        win_b = _prmt_b32_5432(bw, aw)
-                        if cutlass.const_expr(self.tier0.trellis_codebook == MUL1):
-                            o0, o1, o2, o3 = packed_dequant_trellis_mul1_to_half2x4(
-                                win_a, win_b, 4
+                        if cutlass.const_expr(
+                            self.ernie_sm121 and self.tier0.trellis_codebook == MUL1
+                        ):
+                            o0, o1, o2, o3 = packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4(
+                                bw, aw
                             )
                         else:
-                            o0, o1, o2, o3 = packed_dequant_trellis_to_half2x4(
-                                win_a, win_b, 4
-                            )
+                            win_a = bw
+                            win_b = _prmt_b32_5432(bw, aw)
+                            if cutlass.const_expr(self.tier0.trellis_codebook == MUL1):
+                                o0, o1, o2, o3 = packed_dequant_trellis_mul1_to_half2x4(
+                                    win_a, win_b, 4
+                                )
+                            else:
+                                o0, o1, o2, o3 = packed_dequant_trellis_to_half2x4(
+                                    win_a, win_b, 4
+                                )
                         d0, d1, d2, d3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
                             acc[jj * 4 + 0][0],
                             acc[jj * 4 + 1][0],
@@ -2545,7 +2587,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             if tid == Int32(0):
                 st_v = _ld_global_acquire_gpu_i32(ws_state_addr)
                 while (st_v & dep_mask) != dep_val:
-                    _nanosleep(Int32(64))
+                    _nanosleep(Int32(self.wait_nanosleep))
                     st_v = _ld_global_acquire_gpu_i32(ws_state_addr)
             cute.arch.sync_threads()
 
@@ -3097,6 +3139,8 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             phase = Int32(0)
             running = Int32(1)
             while running != Int32(0):
+                if cutlass.const_expr(self.ernie_sm121):
+                    cute.arch.sync_threads()
                 if tid == Int32(0):
                     action_d = Int32(_ACT_EXIT)
                     arg0_d = Int32(0)
@@ -3376,25 +3420,51 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
 
                             gv0, gv1 = f16x2_to_f32x2(half2_mul(xh0, gw0))
                             gv2, gv3 = f16x2_to_f32x2(half2_mul(xh1, gw1))
-                            gh0, gh1, gh2, gh3 = self.driver._had128_quad(
-                                gv0, gv1, gv2, gv3, lane
-                            )
-                            st_global_v2_u32(
-                                rot_gate_base + out_off * Int64(2),
-                                pack_f32x2_to_f16x2(gh0, gh1),
-                                pack_f32x2_to_f16x2(gh2, gh3),
-                            )
+                            if cutlass.const_expr(self.ernie_sm121):
+                                uv0, uv1 = f16x2_to_f32x2(half2_mul(xh0, uw0))
+                                uv2, uv3 = f16x2_to_f32x2(half2_mul(xh1, uw1))
+                                sg0 = _lane_bit_sign_f32(lane, Int32(1))
+                                sg1 = _lane_bit_sign_f32(lane, Int32(2))
+                                sg2 = _lane_bit_sign_f32(lane, Int32(4))
+                                sg3 = _lane_bit_sign_f32(lane, Int32(8))
+                                sg4 = _lane_bit_sign_f32(lane, Int32(16))
+                                gh0, gh1, gh2, gh3, uh0, uh1, uh2, uh3 = (
+                                    self.driver._had128_quad_pair_branchless(
+                                        gv0, gv1, gv2, gv3,
+                                        uv0, uv1, uv2, uv3,
+                                        sg0, sg1, sg2, sg3, sg4,
+                                    )
+                                )
+                                st_global_v2_u32(
+                                    rot_gate_base + out_off * Int64(2),
+                                    pack_f32x2_to_f16x2(gh0, gh1),
+                                    pack_f32x2_to_f16x2(gh2, gh3),
+                                )
+                                st_global_v2_u32(
+                                    rot_up_base + out_off * Int64(2),
+                                    pack_f32x2_to_f16x2(uh0, uh1),
+                                    pack_f32x2_to_f16x2(uh2, uh3),
+                                )
+                            else:
+                                gh0, gh1, gh2, gh3 = self.driver._had128_quad(
+                                    gv0, gv1, gv2, gv3, lane
+                                )
+                                st_global_v2_u32(
+                                    rot_gate_base + out_off * Int64(2),
+                                    pack_f32x2_to_f16x2(gh0, gh1),
+                                    pack_f32x2_to_f16x2(gh2, gh3),
+                                )
 
-                            uv0, uv1 = f16x2_to_f32x2(half2_mul(xh0, uw0))
-                            uv2, uv3 = f16x2_to_f32x2(half2_mul(xh1, uw1))
-                            uh0, uh1, uh2, uh3 = self.driver._had128_quad(
-                                uv0, uv1, uv2, uv3, lane
-                            )
-                            st_global_v2_u32(
-                                rot_up_base + out_off * Int64(2),
-                                pack_f32x2_to_f16x2(uh0, uh1),
-                                pack_f32x2_to_f16x2(uh2, uh3),
-                            )
+                                uv0, uv1 = f16x2_to_f32x2(half2_mul(xh0, uw0))
+                                uv2, uv3 = f16x2_to_f32x2(half2_mul(xh1, uw1))
+                                uh0, uh1, uh2, uh3 = self.driver._had128_quad(
+                                    uv0, uv1, uv2, uv3, lane
+                                )
+                                st_global_v2_u32(
+                                    rot_up_base + out_off * Int64(2),
+                                    pack_f32x2_to_f16x2(uh0, uh1),
+                                    pack_f32x2_to_f16x2(uh2, uh3),
+                                )
                             r_idx += Int32(1)
                         blk += Int32(4)
 
@@ -3512,7 +3582,15 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                         is_t1 = tier == Int32(1) and local_expert < t1_lim
 
                         if is_t0 or is_t1:
-                            use_evict_first = Int32(1)
+                            use_evict_first = (
+                                Int32(0)
+                                if cutlass.const_expr(
+                                    self.ernie_sm121
+                                    and self.size_m == 1
+                                    and self.intermediate_size <= 512
+                                )
+                                else Int32(1)
+                            )
                             if rb + Int32(1) < actual_blocks:
                                 if (
                                     block_expert_ids[rb + Int32(1)].to(Int32)
@@ -3961,7 +4039,15 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                                 if cutlass.const_expr(fused_rot):
                                     tok_lane = route_lane // Int32(self.top_k)
 
-                                use_evict_first = Int32(1)
+                                use_evict_first = (
+                                    Int32(0)
+                                    if cutlass.const_expr(
+                                        self.ernie_sm121
+                                        and self.size_m == 1
+                                        and self.intermediate_size <= 512
+                                    )
+                                    else Int32(1)
+                                )
                                 if rb + Int32(1) < actual_blocks:
                                     if (
                                         block_expert_ids[rb + Int32(1)].to(Int32)
@@ -4200,6 +4286,9 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                                         acc,
                                     )
 
+                                if cutlass.const_expr(self.ernie_sm121):
+                                    # Ensure all warps finish reading zero16 at fold_off before _epilogue_store writes fold_off.
+                                    cute.arch.sync_threads()
                                 self._epilogue_store(
                                     tile_n,
                                     n_frags,
@@ -4485,21 +4574,46 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
 
                 gv0, gv1 = f16x2_to_f32x2(half2_mul(xh0, gw0))
                 gv2, gv3 = f16x2_to_f32x2(half2_mul(xh1, gw1))
-                gh0, gh1, gh2, gh3 = self.driver._had128_quad(gv0, gv1, gv2, gv3, lane)
-                st_global_v2_u32(
-                    get_ptr_as_int64(a_gate, out_off),
-                    pack_f32x2_to_f16x2(gh0, gh1),
-                    pack_f32x2_to_f16x2(gh2, gh3),
-                )
+                if cutlass.const_expr(self.ernie_sm121):
+                    uv0, uv1 = f16x2_to_f32x2(half2_mul(xh0, uw0))
+                    uv2, uv3 = f16x2_to_f32x2(half2_mul(xh1, uw1))
+                    sg0 = _lane_bit_sign_f32(lane, Int32(1))
+                    sg1 = _lane_bit_sign_f32(lane, Int32(2))
+                    sg2 = _lane_bit_sign_f32(lane, Int32(4))
+                    sg3 = _lane_bit_sign_f32(lane, Int32(8))
+                    sg4 = _lane_bit_sign_f32(lane, Int32(16))
+                    gh0, gh1, gh2, gh3, uh0, uh1, uh2, uh3 = (
+                        self.driver._had128_quad_pair_branchless(
+                            gv0, gv1, gv2, gv3, uv0, uv1, uv2, uv3,
+                            sg0, sg1, sg2, sg3, sg4,
+                        )
+                    )
+                    st_global_v2_u32(
+                        get_ptr_as_int64(a_gate, out_off),
+                        pack_f32x2_to_f16x2(gh0, gh1),
+                        pack_f32x2_to_f16x2(gh2, gh3),
+                    )
+                    st_global_v2_u32(
+                        get_ptr_as_int64(a_up, out_off),
+                        pack_f32x2_to_f16x2(uh0, uh1),
+                        pack_f32x2_to_f16x2(uh2, uh3),
+                    )
+                else:
+                    gh0, gh1, gh2, gh3 = self.driver._had128_quad(gv0, gv1, gv2, gv3, lane)
+                    st_global_v2_u32(
+                        get_ptr_as_int64(a_gate, out_off),
+                        pack_f32x2_to_f16x2(gh0, gh1),
+                        pack_f32x2_to_f16x2(gh2, gh3),
+                    )
 
-                uv0, uv1 = f16x2_to_f32x2(half2_mul(xh0, uw0))
-                uv2, uv3 = f16x2_to_f32x2(half2_mul(xh1, uw1))
-                uh0, uh1, uh2, uh3 = self.driver._had128_quad(uv0, uv1, uv2, uv3, lane)
-                st_global_v2_u32(
-                    get_ptr_as_int64(a_up, out_off),
-                    pack_f32x2_to_f16x2(uh0, uh1),
-                    pack_f32x2_to_f16x2(uh2, uh3),
-                )
+                    uv0, uv1 = f16x2_to_f32x2(half2_mul(xh0, uw0))
+                    uv2, uv3 = f16x2_to_f32x2(half2_mul(xh1, uw1))
+                    uh0, uh1, uh2, uh3 = self.driver._had128_quad(uv0, uv1, uv2, uv3, lane)
+                    st_global_v2_u32(
+                        get_ptr_as_int64(a_up, out_off),
+                        pack_f32x2_to_f16x2(uh0, uh1),
+                        pack_f32x2_to_f16x2(uh2, uh3),
+                    )
 
     @cute.kernel
     def act_kernel(
@@ -4563,8 +4677,17 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
 
                 g_off = Int64(route) * Int64(2 * self.intermediate_size) + Int64(col0)
                 u_off = g_off + isz
-                gp01, gp23 = _ld_global_cg_v2_u32(get_ptr_as_int64(fc1, g_off))
-                up01, up23 = _ld_global_cg_v2_u32(get_ptr_as_int64(fc1, u_off))
+                if cutlass.const_expr(self.ernie_sm121):
+                    fc1_policy = create_l2_evict_first_policy()
+                    gp01, gp23 = _ld_global_nc_v2_u32_l2hint(
+                        get_ptr_as_int64(fc1, g_off), fc1_policy
+                    )
+                    up01, up23 = _ld_global_nc_v2_u32_l2hint(
+                        get_ptr_as_int64(fc1, u_off), fc1_policy
+                    )
+                else:
+                    gp01, gp23 = _ld_global_cg_v2_u32(get_ptr_as_int64(fc1, g_off))
+                    up01, up23 = _ld_global_cg_v2_u32(get_ptr_as_int64(fc1, u_off))
 
                 p01, p23 = self._activate_h128_quad(
                     gp01,
