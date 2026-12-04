@@ -939,36 +939,67 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             gate_suh = rotation_gate
             up_suh = rotation_up
         self._ws_set_phase(True)
-        fc1_out = activated if self.ws_fused_fc1_act else fc1
-        self.ws_fc1_kernel(
-            rotation_input,
-            t0_w13,
-            t1_w13,
-            t0_w13_global,
-            t1_w13_global,
-            fc1_out,
-            intermediate_rotations,
-            packed_route_indices,
-            block_expert_ids,
-            packed_route_count,
-            descriptor_map,
-            gate_suh,
-            up_suh,
-            trellis_lut,
-            tier0_num_experts,
-            tier1_num_experts,
-            tier0_gate_experts,
-            tier1_gate_experts,
-            tier0_up_experts,
-            tier1_up_experts,
-            active_m,
-            workspace,
-        ).launch(
-            grid=(grid_x, 1, 1),
-            block=[self.ws_threads, 1, 1],
-            min_blocks_per_mp=1,
-            stream=stream,
-        )
+        # The fused FC1+activation kernel is its own entry point, so the plain FC1 kernel keeps
+        # the parameter list every other target and family compiles.
+        if cutlass.const_expr(self.ws_fused_fc1_act):
+            self.ws_fc1_act_kernel(
+                rotation_input,
+                t0_w13,
+                t1_w13,
+                t0_w13_global,
+                t1_w13_global,
+                activated,
+                intermediate_rotations,
+                packed_route_indices,
+                block_expert_ids,
+                packed_route_count,
+                descriptor_map,
+                gate_suh,
+                up_suh,
+                trellis_lut,
+                tier0_num_experts,
+                tier1_num_experts,
+                tier0_gate_experts,
+                tier1_gate_experts,
+                tier0_up_experts,
+                tier1_up_experts,
+                active_m,
+                workspace,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self.ws_threads, 1, 1],
+                min_blocks_per_mp=1,
+                stream=stream,
+            )
+        else:
+            self.ws_fc1_kernel(
+                rotation_input,
+                t0_w13,
+                t1_w13,
+                t0_w13_global,
+                t1_w13_global,
+                fc1,
+                packed_route_indices,
+                block_expert_ids,
+                packed_route_count,
+                descriptor_map,
+                gate_suh,
+                up_suh,
+                trellis_lut,
+                tier0_num_experts,
+                tier1_num_experts,
+                tier0_gate_experts,
+                tier1_gate_experts,
+                tier0_up_experts,
+                tier1_up_experts,
+                active_m,
+                workspace,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self.ws_threads, 1, 1],
+                min_blocks_per_mp=1,
+                stream=stream,
+            )
         if cutlass.const_expr(not self.ws_fused_fc1_act):
             self.ws_act_kernel(
                 fc1,
@@ -1072,6 +1103,57 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
 
     @cute.kernel
     def ws_fc1_kernel(
+        self,
+        a_src: cute.Tensor,
+        t0_w: cute.Tensor,
+        t1_w: cute.Tensor,
+        t0_global: cute.Tensor,
+        t1_global: cute.Tensor,
+        c_out: cute.Tensor,
+        packed_route_indices: cute.Tensor,
+        block_expert_ids: cute.Tensor,
+        packed_route_count: cute.Tensor,
+        descriptor_map: cute.Tensor,
+        gate_suh: cute.Tensor,
+        up_suh: cute.Tensor,
+        trellis_lut: cute.Tensor,
+        tier0_num_experts: Int32,
+        tier1_num_experts: Int32,
+        tier0_gate_experts: Int32,
+        tier1_gate_experts: Int32,
+        tier0_up_experts: Int32,
+        tier1_up_experts: Int32,
+        active_m: Int32,
+        workspace: cute.Tensor,
+    ):
+        self._ws_gemm(
+            True,
+            a_src,
+            t0_w,
+            t1_w,
+            t0_global,
+            t1_global,
+            c_out,
+            a_src,
+            packed_route_indices,
+            block_expert_ids,
+            packed_route_count,
+            descriptor_map,
+            gate_suh,
+            up_suh,
+            trellis_lut,
+            tier0_num_experts,
+            tier1_num_experts,
+            tier0_gate_experts,
+            tier1_gate_experts,
+            tier0_up_experts,
+            tier1_up_experts,
+            active_m,
+            workspace,
+        )
+
+    @cute.kernel
+    def ws_fc1_act_kernel(
         self,
         a_src: cute.Tensor,
         t0_w: cute.Tensor,
@@ -1408,60 +1490,73 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             slot = claim_base + (j % Int32(_CLAIM_SLOTS)) * Int32(4)
             if j >= nclaimed:
                 if ptid == Int32(0):
-                    c = total_tiles
-                    fused_fc1 = is_fc1 and self.ws_fused_fc1_act
-                    half_tiles = n_tiles // Int32(2)
-                    if cutlass.const_expr(fused_fc1):
-                        pending_up = ld_shared_i32_relaxed(
-                            claim_base + Int32(4 * _CLAIM_SLOTS)
-                        )
-                        if pending_up >= Int32(0):
-                            c = pending_up
-                            st_shared_i32(
-                                claim_base + Int32(4 * _CLAIM_SLOTS), Int32(-1)
-                            )
-                            found = Int32(1)
-                    if found == Int32(0):
-                        route_blocks_lim = total_tiles // n_tiles
-                        pairs_per_rb = half_tiles if cutlass.const_expr(fused_fc1) else n_tiles
-                        total_pairs = route_blocks_lim * pairs_per_rb
-                        raw_k = _atom_add_relaxed_gpu(counter_addr, Int32(1))
+                    if cutlass.const_expr(not self.ws_bidir_claim):
+                        c = _atom_add_relaxed_gpu(counter_addr, Int32(1))
                         while found == Int32(0):
-                            if raw_k >= total_pairs:
+                            if c >= total_tiles:
                                 c = total_tiles
                                 found = Int32(1)
                             else:
-                                c_tile = raw_k
-                                if cutlass.const_expr(self.ws_bidir_claim):
-                                    raw_rb = raw_k // pairs_per_rb
-                                    c_nt_base = raw_k - raw_rb * pairs_per_rb
-                                    half_rb = raw_rb >> Int32(1)
-                                    c_rb_map = cutlass.select_(
-                                        (raw_rb & Int32(1)) == Int32(0),
-                                        half_rb,
-                                        route_blocks_lim - Int32(1) - half_rb,
-                                    )
-                                    c_tile = c_rb_map * n_tiles + c_nt_base
-                                _crb, _cnt, _ccomb, c_tier, _local = self._ws_tile_meta(
-                                    is_fc1, c_tile, *meta
-                                )
-                                tile_ok = (c_tier >= Int32(0)).to(Int32)
-                                if cutlass.const_expr(fused_fc1):
-                                    if tile_ok != Int32(0):
-                                        _urb, _unt, _ucomb, u_tier, _ulocal = self._ws_tile_meta(
-                                            is_fc1, c_tile + half_tiles, *meta
-                                        )
-                                        tile_ok = (u_tier >= Int32(0)).to(Int32)
-                                if tile_ok != Int32(0):
-                                    if cutlass.const_expr(fused_fc1):
-                                        st_shared_i32(
-                                            claim_base + Int32(4 * _CLAIM_SLOTS),
-                                            c_tile + half_tiles,
-                                        )
-                                    c = c_tile
+                                _rb, _nt, _comb, c_tier, _local = self._ws_tile_meta(is_fc1, c, *meta)
+                                if c_tier >= Int32(0):
                                     found = Int32(1)
                                 else:
-                                    raw_k = _atom_add_relaxed_gpu(counter_addr, Int32(1))
+                                    c = _atom_add_relaxed_gpu(counter_addr, Int32(1))
+                    else:
+                        c = total_tiles
+                        fused_fc1 = is_fc1 and self.ws_fused_fc1_act
+                        half_tiles = n_tiles // Int32(2)
+                        if cutlass.const_expr(fused_fc1):
+                            pending_up = ld_shared_i32_relaxed(
+                                claim_base + Int32(4 * _CLAIM_SLOTS)
+                            )
+                            if pending_up >= Int32(0):
+                                c = pending_up
+                                st_shared_i32(
+                                    claim_base + Int32(4 * _CLAIM_SLOTS), Int32(-1)
+                                )
+                                found = Int32(1)
+                        if found == Int32(0):
+                            route_blocks_lim = total_tiles // n_tiles
+                            pairs_per_rb = half_tiles if cutlass.const_expr(fused_fc1) else n_tiles
+                            total_pairs = route_blocks_lim * pairs_per_rb
+                            raw_k = _atom_add_relaxed_gpu(counter_addr, Int32(1))
+                            while found == Int32(0):
+                                if raw_k >= total_pairs:
+                                    c = total_tiles
+                                    found = Int32(1)
+                                else:
+                                    c_tile = raw_k
+                                    if cutlass.const_expr(self.ws_bidir_claim):
+                                        raw_rb = raw_k // pairs_per_rb
+                                        c_nt_base = raw_k - raw_rb * pairs_per_rb
+                                        half_rb = raw_rb >> Int32(1)
+                                        c_rb_map = cutlass.select_(
+                                            (raw_rb & Int32(1)) == Int32(0),
+                                            half_rb,
+                                            route_blocks_lim - Int32(1) - half_rb,
+                                        )
+                                        c_tile = c_rb_map * n_tiles + c_nt_base
+                                    _crb, _cnt, _ccomb, c_tier, _local = self._ws_tile_meta(
+                                        is_fc1, c_tile, *meta
+                                    )
+                                    tile_ok = (c_tier >= Int32(0)).to(Int32)
+                                    if cutlass.const_expr(fused_fc1):
+                                        if tile_ok != Int32(0):
+                                            _urb, _unt, _ucomb, u_tier, _ulocal = self._ws_tile_meta(
+                                                is_fc1, c_tile + half_tiles, *meta
+                                            )
+                                            tile_ok = (u_tier >= Int32(0)).to(Int32)
+                                    if tile_ok != Int32(0):
+                                        if cutlass.const_expr(fused_fc1):
+                                            st_shared_i32(
+                                                claim_base + Int32(4 * _CLAIM_SLOTS),
+                                                c_tile + half_tiles,
+                                            )
+                                        c = c_tile
+                                        found = Int32(1)
+                                    else:
+                                        raw_k = _atom_add_relaxed_gpu(counter_addr, Int32(1))
                     st_shared_i32(slot, c)
                 _producer_bar_sync()
                 nclaimed = j + Int32(1)
@@ -1622,16 +1717,15 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         """1 when route block rb is its expert's last (no later block rereads
         the expert's weights)."""
         last = Int32(1)
-        cur_e = block_expert_ids[rb].to(Int32)
         if rb + Int32(1) < route_blocks:
-            if block_expert_ids[rb + Int32(1)].to(Int32) == cur_e:
+            if block_expert_ids[rb + Int32(1)].to(Int32) == block_expert_ids[rb].to(Int32):
                 last = Int32(0)
         if cutlass.const_expr(self.ws_bidir_claim):
             # Under bidirectional concurrent claiming, sibling CTAs process
             # adjacent route blocks of a multi-block expert simultaneously;
             # keep weights cacheable whenever the expert spans >1 route block.
             if last != Int32(0) and rb > Int32(0):
-                if block_expert_ids[rb - Int32(1)].to(Int32) == cur_e:
+                if block_expert_ids[rb - Int32(1)].to(Int32) == block_expert_ids[rb].to(Int32):
                     last = Int32(0)
         return last
 
