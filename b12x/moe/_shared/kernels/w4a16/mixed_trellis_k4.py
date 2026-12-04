@@ -634,9 +634,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         else:
             self.rot_splits = 1 if rot_nblk <= 24 else 4
         self.preserve_parent_shared_words = bool(preserve_parent_shared_words)
-        self.medm_fc1_stages = (
-            _FC2_SLAB_STAGES if self.ernie_sm121 else _FC1_SLAB_STAGES
-        )
+        self.medm_fc1_stages = _FC1_SLAB_STAGES
         if self.preserve_parent_shared_words and self.has_medm_arm:
             _, _, _, medm3_words = _k4_smem_layout(
                 self.medm_fc1_tile_n, self.max_bits, _FC1_SLAB_STAGES
