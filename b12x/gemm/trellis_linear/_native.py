@@ -1572,10 +1572,11 @@ class NativeTrellisLinear:
         # Grid size, masks, and tile ownership may vary; the K fold never does.
         if rows > Int32(0) and rows <= Int32(self.max_rows) and rotation_id == Int32(0) and cta_limit > Int32(0):
             tiles = ((rows + Int32(_PREFILL_BM - 1)) // Int32(_PREFILL_BM)) * Int32(self.n // _PREFILL_BN)
-            self.multiply_prefill(inputs, payload, scales, output, rows, rotation_id).launch(
-                grid=(min(tiles, max(Int32(1), cta_limit // Int32(4))), 1, 1),
-                block=(_PREFILL_CONSUMER_THREADS + _PREFILL_PRODUCER_THREADS, 1, 1),
-                min_blocks_per_mp=1, stream=stream)
+            # Zero prefix selects the complete unsplit 128x64 grid at every row count.
+            self._launch_multiply_prefill(
+                inputs, payload, scales, output, rows, rotation_id,
+                Int32(0), Int32(0), Int32(0), tiles, cta_limit, stream,
+            )
 
     @cute.jit
     def _decode(self, inputs: cute.Tensor, payload: cute.Tensor,
