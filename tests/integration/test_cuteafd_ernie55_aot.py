@@ -1405,7 +1405,7 @@ def test_ernie55_router_fp64_multiscale_ties_invariance_graph() -> None:
 
     # Bitwise invariance + tail NaN/-1 preservation across every dispatch regime boundary
     with _frozen("ernie55 router full invariance"):
-        for r in (2, 4, 8, 16, 17, 32, 33, 64, 65, 80, 81, 128, 129, 256, 257, 512, 513, 1024, 2048, 2752, 4096):
+        for r in (2, 4, 8, 9, 16, 17, 32, 33, 64, 65, 80, 81, 128, 129, 256, 257, 512, 768, 769, 1024, 2048, 2049, 2752, 4096):
             rids.fill_(-1)
             rwts.fill_(float("nan"))
             rscr.fill_(float("nan"))
@@ -1461,6 +1461,22 @@ def test_ernie55_router_fp64_multiscale_ties_invariance_graph() -> None:
             assert torch.equal(rids[:r], ms_ids)
             torch.testing.assert_close(rwts[:r], ms_wts, atol=1e-6, rtol=1e-6)
 
+        # Around 2**25 the final FP32 addition collapses two distinct bias
+        # values for any shared raw score in (1, 2). The higher bias must win.
+        rraw = (rx[:1].double() @ rw0.double().T).sigmoid() + (rx[:1].double() @ rw1.double().T).sigmoid()
+        source = int(rraw.argmax())
+        assert 1 < rraw[0, source] < 2
+        cloned0 = rw0[source].expand_as(rw0).contiguous()
+        cloned1 = rw1[source].expand_as(rw1).contiguous()
+        near_bias = torch.full_like(rbias, float(2**25 - 2))
+        near_bias[1::2] = float(2**25)
+        for r in (1, 17, 2049):
+            p_rtr.launch(rx[:r], cloned0, cloned1, near_bias, rscale, rids, rwts, rscr, scalars=(r,))
+            torch.cuda.synchronize(dev)
+            ref_ids, ref_wts = _oracle_fp64(rx[:r], cloned0, cloned1, near_bias, rscale)
+            assert torch.equal(rids[:r], ref_ids)
+            torch.testing.assert_close(rwts[:r], ref_wts, atol=1e-6, rtol=1e-6)
+
         x_can = torch.randn(64, 4096, dtype=torch.bfloat16, device=dev)
         x_can[:, :2048] = 40.0
         x_can[:, 2048:] = -40.0
@@ -1474,8 +1490,8 @@ def test_ernie55_router_fp64_multiscale_ties_invariance_graph() -> None:
         assert torch.equal(rids[:64], c_ids)
         torch.testing.assert_close(rwts[:64], c_wts, atol=1e-6, rtol=1e-6)
 
-        # CUDA graph capture + mutation replay across small (16), mid (256, 512), and prefill (2752)
-        for r in (16, 256, 512, 2752):
+        # CUDA graph capture + mutation replay across small (8, 16), mid (256, 512), and prefill (2752)
+        for r in (8, 16, 256, 512, 2752):
             g = torch.cuda.CUDAGraph()
             s = torch.cuda.Stream()
             torch.cuda.synchronize(dev)
