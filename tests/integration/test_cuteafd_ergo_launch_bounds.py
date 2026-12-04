@@ -48,3 +48,13 @@ def test_mxfp4_launch_is_bounded_by_region_capacity(monkeypatch, region_rows):
     expected = int(0 < region_rows <= 32)
     assert scratch.toint.call_count == expected
     assert [stage.call_count for stage in stages] == [expected] * len(stages)
+
+
+def test_shared_reply_imports_canonical_tp_scale_helper():
+    # The additive Ergo role exports generic reply codecs as well as Ergo's
+    # partials. They must share the same decoder without GPU initialization.
+    from b12x.integration.cuteafd import _tp_partials
+    from b12x.moe._shared.kernels.w4a16 import expert_reply
+
+    assert expert_reply._ue8m0_scale is _tp_partials._ue8m0_scale
+    assert ergo_mxfp4._ue8m0_scale is _tp_partials._ue8m0_scale
