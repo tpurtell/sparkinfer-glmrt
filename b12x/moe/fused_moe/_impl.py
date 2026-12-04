@@ -11351,6 +11351,22 @@ def _get_dynamic_kernel(
         or (nvfp4_output_shards != 0 and 40 % nvfp4_output_shards != 0)
     ):
         raise ValueError("nvfp4_output_shards must be 0 (adaptive) or a positive integer divisor of 40")
+    # A capacity-one V4.1 export exposes just six route tasks to GB10's
+    # 48 SMs. Partition their 40 FC2 column tiles into eight independent
+    # groups. Each group retains all FC1/FC2 reduction slices in order.
+    if (
+        nvfp4_output_shards == 1
+        and direct_routing
+        and quant_mode == "nvfp4"
+        and activation == "silu"
+        and swiglu_limit == 10
+        and (E, k, num_topk) == (384, 5120, 6)
+        and n in (384, 576)
+        and deterministic_output
+        and not (nvfp4_materialize_intermediate or external_route_plan or share_input_across_experts)
+        and _current_compute_capability() == (12, 1)
+    ):
+        nvfp4_output_shards = 8
     if nvfp4_output_shards != 1 and not (
         quant_mode == "nvfp4"
         and deterministic_output
