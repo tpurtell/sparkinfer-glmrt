@@ -613,7 +613,15 @@ def test_prefill_ws_bitwise_and_row_invariance(side, bits, codebook, input_dtype
 
 
 @pytest.mark.parametrize("side", [1, 2])
-@pytest.mark.parametrize("codebook,bits", [("e4m3", 4), ("mcg", 6), ("mul1", 6)])
+@pytest.mark.parametrize("codebook,bits", [
+    ("e4m3", 4),
+    ("mcg", 4),
+    ("mul1", 4),
+    ("mcg", 5),
+    ("mul1", 5),
+    ("mcg", 6),
+    ("mul1", 6),
+])
 def test_bf16_input_fp64_oracle_and_range(side, codebook, bits):
     c = Case(k=1152, n=128, side=side, bits=bits, rows=256,
              codebook=codebook, input_dtype="bf16")
@@ -676,14 +684,15 @@ def test_inkling_head_output_shards_byte_exact(bits):
             assert torch.equal(expected.view(torch.int32), actual.view(torch.int32)), (bits, cut, rows)
 
 
-@pytest.mark.parametrize("bits", [6, 8])
+@pytest.mark.parametrize("codebook", ["mcg", "mul1"])
+@pytest.mark.parametrize("bits", [4, 5, 6, 8])
 @pytest.mark.parametrize("k,n,side", [
     (4096, 4096, 1),
     (6144, 4096, 2),
     (3072, 6912, 1),
     (4096, 3072, 2),
 ])
-def test_prefill_128_body_mul1_bitwise_equality(bits, k, n, side, monkeypatch):
+def test_prefill_128_body_bitwise_equality(codebook, bits, k, n, side, monkeypatch):
     from b12x.gemm.trellis_linear import _native
     from b12x.integration.cuteafd import exportable_compilation
     from b12x._lib.runtime_control import kernel_resolution_guard
@@ -697,17 +706,17 @@ def test_prefill_128_body_mul1_bitwise_equality(bits, k, n, side, monkeypatch):
     cap = 4096
     with exportable_compilation(), monkeypatch.context() as patch:
         patch.setattr(_native.NativeTrellisLinear, "__init__", no_128_init)
-        base = Case(k=k, n=n, side=side, bits=bits, rows=cap, codebook="mul1", input_dtype="bf16")
+        base = Case(k=k, n=n, side=side, bits=bits, rows=cap, codebook=codebook, input_dtype="bf16")
     with exportable_compilation():
-        cand = Case(k=k, n=n, side=side, bits=bits, rows=cap, codebook="mul1", input_dtype="bf16")
+        cand = Case(k=k, n=n, side=side, bits=bits, rows=cap, codebook=codebook, input_dtype="bf16")
     base.launch(cap)
     ref_full = base.output.clone()
-    with kernel_resolution_guard("prefill_128_body mul1 uses precompiled kernels"):
+    with kernel_resolution_guard("prefill_128_body uses precompiled kernels"):
         for rows in (1, 16, 64, 129, 130, 256, 2048, 2088, 2752, 4056, 4096):
             cand.partial.fill_(float("nan"))
             cand.output.fill_(float("nan"))
             cand.launch(rows)
-            assert torch.equal(cand.output[:rows].view(torch.int32), ref_full[:rows].view(torch.int32)), (bits, k, n, side, rows)
+            assert torch.equal(cand.output[:rows].view(torch.int32), ref_full[:rows].view(torch.int32)), (codebook, bits, k, n, side, rows)
             assert torch.isnan(cand.output[rows:]).all()
 
 

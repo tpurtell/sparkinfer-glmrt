@@ -12,7 +12,7 @@ import torch
 from cutlass import Float32, Int32, Int64, Uint32
 
 from b12x._lib.intrinsics import (
-    ld_shared_f32, ld_shared_i32, ld_shared_v2_u32, ld_shared_v4_u32, pack_f32x2_to_bfloat2,
+    atomic_add_shared_i32, ld_shared_f32, ld_shared_i32, ld_shared_v2_u32, ld_shared_v4_u32, pack_f32x2_to_bfloat2,
     shared_ptr_to_u32, st_global_u32, st_global_v2_f32, st_shared_f32, st_shared_i32, st_shared_v4_u32,
 )
 from b12x.attention._shared.gqa_int_cache import (
@@ -52,7 +52,7 @@ class MuseGqaAttention(MimoGqaAttention):
 
     def key(self) -> tuple:
         """Cache key identifying the Muse warp-verify program."""
-        return super().key() + (self.scaled_records, "muse_warp_verify_v1")
+        return super().key() + (self.scaled_records, "muse_warp_verify_v2")
 
     @cute.jit
     def __call__(self, q: cute.Pointer, cache: cute.Pointer, kv_step: cute.Pointer, positions: cute.Pointer,
@@ -1097,15 +1097,22 @@ class MuseGqaAttention(MimoGqaAttention):
                                 non_leader = Int32(0)
                             else:
                                 if thread == Int32(0):
-                                    st_shared_i32(smem_base + Int32(OFF_FLAG), Int32(1))
+                                    st_shared_i32(smem_base + Int32(OFF_FLAG), Int32(0))
                                 cute.arch.sync_threads()
+                                mismatch = Int32(0)
                                 for it in cutlass.range((num_pages + Int32(127)) // Int32(128), unroll=1):
                                     p_idx = Int32(it * 128) + thread
                                     if p_idx < num_pages:
                                         if pt_t[base_prev + Int64(p_idx)] != pt_t[base_cur + Int64(p_idx)]:
-                                            st_shared_i32(smem_base + Int32(OFF_FLAG), Int32(0))
+                                            mismatch = Int32(1)
+                                if mismatch != Int32(0):
+                                    atomic_add_shared_i32(smem_base + Int32(OFF_FLAG), Int32(1))
                                 cute.arch.sync_threads()
-                                non_leader = ld_shared_i32(smem_base + Int32(OFF_FLAG))
+                                non_leader = cutlass.select_(
+                                    ld_shared_i32(smem_base + Int32(OFF_FLAG)) == Int32(0), Int32(1), Int32(0))
+                                # The leader-candidate phase may reuse this
+                                # flag; wait for every warp's read.
+                                cute.arch.sync_threads()
 
             if non_leader == Int32(0):
                 if cutlass.const_expr((not self.paged) and ((max_chunk_tokens <= 1) or ring_fast_mod)):
@@ -1151,10 +1158,11 @@ class MuseGqaAttention(MimoGqaAttention):
                     if cutlass.const_expr(self.paged):
                         if (scalar_cand > Int32(1)) & (table_stride != Int32(0)):
                             if thread < Int32(8):
-                                st_shared_i32(smem_base + Int32(OFF_FLAG) + thread * Int32(4), Int32(1))
+                                st_shared_i32(smem_base + Int32(OFF_FLAG) + thread * Int32(4), Int32(0))
                             cute.arch.sync_threads()
                             max_p = Int32(pos_t[row0 + Int64(scalar_cand - Int32(1))] // Int64(self.page_rows)) + Int32(1)
                             base0 = row0 * Int64(table_stride)
+                            mismatches = Int32(0)
                             for it in cutlass.range((max_p + Int32(127)) // Int32(128), unroll=1):
                                 p_idx = Int32(it * 128) + thread
                                 if p_idx < max_p:
@@ -1162,13 +1170,19 @@ class MuseGqaAttention(MimoGqaAttention):
                                     for off in cutlass.range(Int32(1), scalar_cand, unroll=1):
                                         if p_idx <= Int32(pos_t[row0 + Int64(off)] // Int64(self.page_rows)):
                                             if pt_t[(row0 + Int64(off)) * Int64(table_stride) + Int64(p_idx)] != p_ref:
-                                                st_shared_i32(smem_base + Int32(OFF_FLAG) + off * Int32(4), Int32(0))
+                                                mismatches = mismatches | (Int32(1) << off)
+                            # Reduce locally before atomic publication; fully
+                            # matching tables perform no atomic updates.
+                            if mismatches != Int32(0):
+                                for off in cutlass.range(Int32(1), scalar_cand, unroll=1):
+                                    if (mismatches & (Int32(1) << off)) != Int32(0):
+                                        atomic_add_shared_i32(smem_base + Int32(OFF_FLAG) + off * Int32(4), Int32(1))
                             cute.arch.sync_threads()
                             chunk_tokens = Int32(1)
                             pt_keep = Int32(1)
                             for off in cutlass.range(Int32(1), scalar_cand, unroll=1):
                                 if pt_keep != Int32(0):
-                                    if ld_shared_i32(smem_base + Int32(OFF_FLAG) + off * Int32(4)) != Int32(0):
+                                    if ld_shared_i32(smem_base + Int32(OFF_FLAG) + off * Int32(4)) == Int32(0):
                                         chunk_tokens = off + Int32(1)
                                     else:
                                         pt_keep = Int32(0)

@@ -1,9 +1,14 @@
-"""ERNIE 5.5 Flash pre and terminal mHC AOTs.
+"""ERNIE 5.5 Flash pre, fused post + pre, and terminal mHC AOTs.
 
-The checkpoint stores the F32 projection matrices as [4H, mixes]. Both
-programs read that storage directly. For pre, place the three one-element
-alphas consecutively (pre, post, res) in the weight arena. Scratch is shared
-across layer calls on a stream. Post uses compile_dsv4_mhc_post_aot(FLASH).
+The checkpoint stores the F32 projection matrices as [4H, mixes]. The
+programs read that storage directly. For pre and post_pre, place the three
+one-element alphas consecutively (pre, post, res) in the weight arena. Scratch
+is shared across layer calls on a stream. Post uses
+compile_dsv4_mhc_post_aot(FLASH).
+
+``compile_ernie55_mhc_post_pre_aot`` fuses ``mhc_post`` and ``mhc_pre`` in one
+launch pair while preserving exact FP32 FMA order and BF16 rounding boundaries,
+matching ``mhc_post`` followed by ``mhc_pre`` bit-for-bit across all row counts.
 """
 
 from __future__ import annotations
@@ -11,99 +16,488 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
 import torch
-from cutlass import Int32, Int64
+from cutlass import Int32, Int64, const_expr
 
-from b12x.norm.mhc._head_cute import MhcHeadKernel, _HEAD_THREADS
-from b12x.norm.mhc._kernels import MHCFinalizeGramKernel, MHCPostPrePartialKernel
+from b12x.norm.mhc._ernie_kernels import (
+    ErnieMhcPostPreU32PartialKernel,
+    ErnieMhcPostPreV2PartialKernel,
+    ErnieMhcPreFinalizeKernel,
+    ErnieMhcPrePartialKernel,
+)
+from b12x.norm.mhc._head_cute import (
+    MhcHeadKernel,
+    MhcHeadSplitFinalizeKernel,
+    MhcHeadSplitPartialKernel,
+)
 
 from ._common import Operand, Scalar, compile_program
 
+__all__ = [
+    "compile_ernie55_mhc_head_aot",
+    "compile_ernie55_mhc_post_pre_aot",
+    "compile_ernie55_mhc_pre_aot",
+]
+
 _H = 4096
-_K = 4 * _H
 _SPLITS = 64
-_MIXES = 24
 _EPS = 1.0e-6
+_PRE_CHUNK_ROWS = 2048
+_POST_PRE_CHUNK_ROWS = 2048
+_HEAD_SINGLE_MAX_ROWS = 2752
+_HEAD_LARGE_CHUNK_ROWS = 1376
+
+
+def _make_finalize(
+    *,
+    threads: int = 288,
+    overlap_sinkhorn: bool = True,
+    prefetch_nw: bool = True,
+    use_pdl: bool = True,
+    early_part_sync: bool = True,
+    drop_r_vecs: bool = False,
+    early_nw: bool = False,
+    evict_r_min_rows: int = -1,
+    evict_y_min_rows: int = -1,
+) -> ErnieMhcPreFinalizeKernel:
+    return ErnieMhcPreFinalizeKernel(
+        threads=threads,
+        rms_eps=_EPS,
+        hc_eps=_EPS,
+        sinkhorn_iters=20,
+        norm_eps=_EPS,
+        eps_outside_sqrt=True,
+        use_pdl=use_pdl,
+        preload_r=False,
+        sinkhorn_at_end=True,
+        overlap_sinkhorn=overlap_sinkhorn,
+        prefetch_nw=prefetch_nw,
+        early_part_sync=early_part_sync,
+        drop_r_vecs=drop_r_vecs,
+        early_nw=early_nw,
+        evict_r_min_rows=evict_r_min_rows,
+        evict_y_min_rows=evict_y_min_rows,
+    )
 
 
 class _Pre:
-    def __init__(self):
-        self.project = MHCPostPrePartialKernel(
-            hidden_size=_H, split_k=_SPLITS, compute_gram=True,
-            pre_only=True, materialize_pre=False, partials_per_cta=4,
+    def __init__(
+        self,
+        *,
+        max_m_tiles: int = 11,
+        fn_stages: int = 2,
+        double_buf: bool = True,
+        pre_pdl_fn: bool = True,
+        finalize_threads: int = 288,
+        overlap_sinkhorn: bool = True,
+        prefetch_nw: bool = True,
+        use_pdl: bool = True,
+        chunk_rows: int = _PRE_CHUNK_ROWS,
+        early_part_sync: bool = True,
+        drop_r_vecs: bool = False,
+        early_nw: bool = False,
+        evict_r_min_rows: int = -1,
+        evict_y_min_rows: int = -1,
+    ):
+        self.project = ErnieMhcPrePartialKernel(
+            max_m_tiles=max_m_tiles,
+            block_m=8,
+            split_first=False,
+            use_pdl=use_pdl,
+            fn_stages=fn_stages,
+            double_buf=double_buf,
+            pre_pdl_fn=pre_pdl_fn,
         )
-        self.finish = MHCFinalizeGramKernel(
-            hidden_size=_H, split_k=_SPLITS, rms_eps=_EPS, hc_eps=_EPS,
-            sinkhorn_iters=20, norm_eps=_EPS, fuse_norm=True, eps_outside_sqrt=True,
+        self.finish = _make_finalize(
+            threads=finalize_threads,
+            overlap_sinkhorn=overlap_sinkhorn,
+            prefetch_nw=prefetch_nw,
+            use_pdl=use_pdl,
+            early_part_sync=early_part_sync,
+            drop_r_vecs=drop_r_vecs,
+            early_nw=early_nw,
+            evict_r_min_rows=evict_r_min_rows,
+            evict_y_min_rows=evict_y_min_rows,
         )
+        self.chunk_rows = int(chunk_rows)
 
     @cute.jit
-    def __call__(self, residual: cute.Pointer, fn: cute.Pointer, scale: cute.Pointer,
-                 base: cute.Pointer, norm: cute.Pointer, post: cute.Pointer,
-                 comb: cute.Pointer, y: cute.Pointer, scratch: cute.Pointer,
-                 rows: Int32, stream: cuda.CUstream):
-        m = Int64(rows)
-        r = cute.make_tensor(residual, cute.make_layout((m, 4, _H), stride=(_K, _H, 1)))
-        w = cute.make_tensor(fn, cute.make_layout((_MIXES, _K), stride=(1, _MIXES)))
-        p = cute.make_tensor(scratch, cute.make_layout((m, _SPLITS, 25), stride=(_SPLITS * 25, 25, 1)))
-        out = cute.make_tensor(y, cute.make_layout((m, _H), stride=(_H, 1)))
-        sc = cute.make_tensor(scale, cute.make_layout((3,)))
-        bias = cute.make_tensor(base, cute.make_layout((_MIXES,)))
-        # Pre-only projection reads r, w and writes p. No residual copy.
-        self.project(r, r, p, p, w, p, r, p, out, rows, stream)
-        self.finish(
-            r, p, sc, bias, out,
-            cute.make_tensor(post, cute.make_layout((m, 4), stride=(4, 1))),
-            cute.make_tensor(comb, cute.make_layout((m, 4, 4), stride=(16, 4, 1))),
-            cute.make_tensor(norm, cute.make_layout((_H,))),
-            sc, bias, rows, stream,
+    def __call__(
+        self,
+        residual: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        post: cute.Pointer,
+        comb: cute.Pointer,
+        y: cute.Pointer,
+        scratch: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        if const_expr(self.chunk_rows <= 0):
+            self.project(residual, fn, scratch, rows, stream)
+            self.finish(residual, scratch, scale, base, norm, post, comb, y, rows, stream)
+        else:
+            chunk_cap = Int32(self.chunk_rows)
+            offset = Int32(0)
+            while offset < rows:
+                rem = rows - offset
+                c_rows = chunk_cap if rem > chunk_cap else rem
+                off64 = Int64(offset)
+                r_ptr = residual + off64 * Int64(4 * _H)
+                p_ptr = scratch + off64 * Int64(_SPLITS * 25)
+                po_ptr = post + off64 * Int64(4)
+                co_ptr = comb + off64 * Int64(16)
+                y_ptr = y + off64 * Int64(_H)
+                self.project(r_ptr, fn, p_ptr, c_rows, stream)
+                self.finish(r_ptr, p_ptr, scale, base, norm, po_ptr, co_ptr, y_ptr, c_rows, stream)
+                offset = offset + c_rows
+
+
+class _PostPre:
+    def __init__(
+        self,
+        *,
+        max_m_tiles: int = 8,
+        fn_stages: int = 2,
+        pre_pdl_fn: bool = True,
+        evict_src_min_rows: int = 1535,
+        prefetch_next: bool = False,
+        u32_max_rows: int = 16,
+        u32_max_m_tiles: int = 11,
+        u32_fn_stages: int = 2,
+        u32_pre_pdl_fn: bool = True,
+        finalize_threads: int = 288,
+        overlap_sinkhorn: bool = True,
+        prefetch_nw: bool = True,
+        use_pdl: bool = True,
+        chunk_rows: int = _POST_PRE_CHUNK_ROWS,
+        early_part_sync: bool = True,
+        drop_r_vecs: bool = False,
+        early_nw: bool = False,
+        evict_r_min_rows: int = 1535,
+        evict_y_min_rows: int = 1535,
+    ):
+        self.project = ErnieMhcPostPreV2PartialKernel(
+            max_m_tiles=max_m_tiles,
+            split_first=False,
+            use_pdl=use_pdl,
+            fn_stages=fn_stages,
+            pre_pdl_fn=pre_pdl_fn,
+            evict_src_min_rows=evict_src_min_rows,
+            prefetch_next=prefetch_next,
         )
+        self.u32_max_rows = int(u32_max_rows)
+        self.project_u32 = (
+            ErnieMhcPostPreU32PartialKernel(
+                max_m_tiles=u32_max_m_tiles,
+                split_first=False,
+                use_pdl=use_pdl,
+                fn_stages=u32_fn_stages,
+                pre_pdl_fn=u32_pre_pdl_fn,
+            )
+            if self.u32_max_rows >= 0
+            else None
+        )
+        self.finish = _make_finalize(
+            threads=finalize_threads,
+            overlap_sinkhorn=overlap_sinkhorn,
+            prefetch_nw=prefetch_nw,
+            use_pdl=use_pdl,
+            early_part_sync=early_part_sync,
+            drop_r_vecs=drop_r_vecs,
+            early_nw=early_nw,
+            evict_r_min_rows=evict_r_min_rows,
+            evict_y_min_rows=evict_y_min_rows,
+        )
+        self.chunk_rows = int(chunk_rows)
 
-
-class _Head(MhcHeadKernel):
     @cute.jit
-    def __call__(self, residual: cute.Pointer, fn: cute.Pointer, scale: cute.Pointer,
-                 base: cute.Pointer, norm: cute.Pointer, collapsed: cute.Pointer,
-                 out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        m = Int64(rows)
-        output_layout = cute.make_layout((m, _H), stride=(_H, 1))
-        self.kernel(
-            cute.make_tensor(residual, cute.make_layout((m, 4, _H), stride=(_K, _H, 1))),
-            cute.make_tensor(fn, cute.make_layout((4, _K), stride=(1, 4))),
-            cute.make_tensor(scale, cute.make_layout((1,))),
-            cute.make_tensor(base, cute.make_layout((4,))),
-            cute.make_tensor(norm, cute.make_layout((_H,))),
-            cute.make_tensor(collapsed, output_layout),
-            cute.make_tensor(out, output_layout),
-        ).launch(grid=(rows, 1, 1), block=(_HEAD_THREADS, 1, 1), stream=stream)
+    def __call__(
+        self,
+        x: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        prev_comb: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        residual_out: cute.Pointer,
+        post: cute.Pointer,
+        comb: cute.Pointer,
+        y: cute.Pointer,
+        scratch: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        if const_expr(self.chunk_rows <= 0):
+            if const_expr(self.u32_max_rows >= 0):
+                if rows <= Int32(self.u32_max_rows):
+                    self.project_u32(
+                        x, residual, prev_post, prev_comb, fn, scratch, residual_out, rows, stream
+                    )
+                else:
+                    self.project(
+                        x, residual, prev_post, prev_comb, fn, scratch, residual_out, rows, stream
+                    )
+            else:
+                self.project(
+                    x, residual, prev_post, prev_comb, fn, scratch, residual_out, rows, stream
+                )
+            self.finish(residual_out, scratch, scale, base, norm, post, comb, y, rows, stream)
+        else:
+            chunk_cap = Int32(self.chunk_rows)
+            offset = Int32(0)
+            while offset < rows:
+                rem = rows - offset
+                c_rows = chunk_cap if rem > chunk_cap else rem
+                off64 = Int64(offset)
+                x_ptr = x + off64 * Int64(_H)
+                r_ptr = residual + off64 * Int64(4 * _H)
+                pp_ptr = prev_post + off64 * Int64(4)
+                pc_ptr = prev_comb + off64 * Int64(16)
+                ro_ptr = residual_out + off64 * Int64(4 * _H)
+                p_ptr = scratch + off64 * Int64(_SPLITS * 25)
+                po_ptr = post + off64 * Int64(4)
+                co_ptr = comb + off64 * Int64(16)
+                y_ptr = y + off64 * Int64(_H)
+                if const_expr(self.u32_max_rows >= 0):
+                    if c_rows <= Int32(self.u32_max_rows):
+                        self.project_u32(
+                            x_ptr, r_ptr, pp_ptr, pc_ptr, fn, p_ptr, ro_ptr, c_rows, stream
+                        )
+                    else:
+                        self.project(
+                            x_ptr, r_ptr, pp_ptr, pc_ptr, fn, p_ptr, ro_ptr, c_rows, stream
+                        )
+                else:
+                    self.project(
+                        x_ptr, r_ptr, pp_ptr, pc_ptr, fn, p_ptr, ro_ptr, c_rows, stream
+                    )
+                self.finish(ro_ptr, p_ptr, scale, base, norm, po_ptr, co_ptr, y_ptr, c_rows, stream)
+                offset = offset + c_rows
 
 
-def compile_ernie55_mhc_pre_aot():
-    """Fuse mapping, pre/post gates, Sinkhorn, contraction, and layer input RMSNorm."""
+class _HeadSplit:
+    def __init__(
+        self,
+        *,
+        max_m_tiles: int = 8,
+        split_first: bool = False,
+        use_pdl: bool = True,
+        wait_pdl: bool = True,
+        double_buf: bool = True,
+        finalize_threads: int = 512,
+        finalize_vec_elems: int = 8,
+        preload_r: bool = True,
+        evict_out_min_rows: int = 1535,
+        evict_r_min_rows: int = 1535,
+        chunk_rows: int = _HEAD_SINGLE_MAX_ROWS,
+        large_chunk_rows: int = _HEAD_LARGE_CHUNK_ROWS,
+    ):
+        if use_pdl and not wait_pdl:
+            raise ValueError("use_pdl=True requires wait_pdl=True in _HeadSplit")
+        self.partial = MhcHeadSplitPartialKernel(
+            hidden_size=_H,
+            fn_col_major=True,
+            max_m_tiles=max_m_tiles,
+            split_first=split_first,
+            use_pdl=use_pdl,
+            wait_pdl=wait_pdl,
+            double_buf=double_buf,
+        )
+        self.finish = MhcHeadSplitFinalizeKernel(
+            hidden_size=_H,
+            rms_eps=_EPS,
+            hc_eps=_EPS,
+            norm_eps=_EPS,
+            store_collapsed=True,
+            threads=finalize_threads,
+            vec_elems=finalize_vec_elems,
+            use_pdl=use_pdl,
+            preload_r=preload_r,
+            evict_out_min_rows=evict_out_min_rows,
+            evict_r_min_rows=evict_r_min_rows,
+        )
+        self.chunk_rows = int(chunk_rows)
+        self.large_chunk_rows = int(large_chunk_rows)
+
+    @cute.jit
+    def __call__(
+        self,
+        residual: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        collapsed: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        if const_expr(self.chunk_rows <= 0):
+            self.partial(residual, fn, out, rows, stream)
+            self.finish(residual, scale, base, norm, collapsed, out, rows, rows, stream)
+        elif rows <= Int32(self.chunk_rows):
+            self.partial(residual, fn, out, rows, stream)
+            self.finish(residual, scale, base, norm, collapsed, out, rows, rows, stream)
+        else:
+            chunk_cap = Int32(
+                self.large_chunk_rows if self.large_chunk_rows > 0 else self.chunk_rows
+            )
+            offset = Int32(0)
+            while offset < rows:
+                rem = rows - offset
+                c_rows = chunk_cap if rem > chunk_cap else rem
+                off64 = Int64(offset)
+                r_ptr = residual + off64 * Int64(4 * _H)
+                c_ptr = collapsed + off64 * Int64(_H)
+                o_ptr = out + off64 * Int64(_H)
+                self.partial(r_ptr, fn, o_ptr, c_rows, stream)
+                self.finish(r_ptr, scale, base, norm, c_ptr, o_ptr, c_rows, rows, stream)
+                offset = offset + c_rows
+
+
+_STREAM_OPERANDS = (
+    Operand("fn", torch.float32, "[16384,24]"),
+    Operand("scale", torch.float32, "[3]", align=4),
+    Operand("base", torch.float32, "[24]", align=4),
+    Operand("norm", torch.bfloat16, "[4096]"),
+)
+_RESULT_OPERANDS = (
+    Operand("post", torch.float32, "[rows,4]", "out"),
+    Operand("comb", torch.float32, "[rows,4,4]", "out"),
+    Operand("y", torch.bfloat16, "[rows,4096]", "out"),
+    Operand("scratch", torch.float32, "[rows,64,25]", "scratch"),
+)
+
+
+def compile_ernie55_mhc_pre_aot(**opts):
+    """Fuse mapping, pre/post gates, Sinkhorn, contraction, and layer input RMSNorm.
+
+    PDL contract (``use_pdl=True`` default): static weight matrix ``fn`` may be
+    prefetched ahead of ``griddepcontrol_wait()`` and must be static/ready before
+    the preceding PDL-enabled launch; dynamic activation operands (``residual``)
+    are accessed strictly after ``griddepcontrol_wait()``.
+    """
+    key_opts = tuple(sorted(opts.items()))
     return compile_program(
-        _Pre(), name="ernie55_mhc_pre",
+        _Pre(**opts),
+        name="ernie55_mhc_pre",
         operands=(
             Operand("residual", torch.bfloat16, "[rows,4,4096]"),
-            Operand("fn", torch.float32, "[16384,24]"),
-            Operand("scale", torch.float32, "[3]", align=4),
-            Operand("base", torch.float32, "[24]", align=4),
-            Operand("norm", torch.bfloat16, "[4096]"),
-            Operand("post", torch.float32, "[rows,4]", "out"),
-            Operand("comb", torch.float32, "[rows,4,4]", "out"),
-            Operand("y", torch.bfloat16, "[rows,4096]", "out"),
-            Operand("scratch", torch.float32, "[rows,64,25]", "scratch"),
+            *_STREAM_OPERANDS,
+            *_RESULT_OPERANDS,
         ),
-        scalars=(Scalar("rows"),), key=(_H, _SPLITS, _EPS, 20),
+        scalars=(Scalar("rows"),),
+        key=(_H, _SPLITS, _EPS, 20, "ernie_pre_final_v3", _PRE_CHUNK_ROWS, key_opts),
         geometry={"hidden": _H, "eps_outside_sqrt": True, "eps": _EPS, "sinkhorn_iters": 20},
         scratch={"scratch": lambda rows: rows * _SPLITS * 25 * 4},
         doc=__doc__,
     )
 
 
-def compile_ernie55_mhc_head_aot():
-    """Collapse with eps inside the projection RMS and apply the terminal RMSNorm."""
-    kernel = _Head(hidden_size=_H, rms_eps=_EPS, hc_eps=_EPS, norm_eps=_EPS, store_collapsed=True)
+def compile_ernie55_mhc_post_pre_aot(**opts):
+    """Stream update (post * x + comb^T residual) fused with the next site's pre.
+
+    PDL contract (``use_pdl=True`` default): static weight matrix ``fn`` may be
+    prefetched ahead of ``griddepcontrol_wait()`` and must be static/ready before
+    the preceding PDL-enabled launch; dynamic operands (``x``, ``residual``,
+    ``prev_post``, ``prev_comb``) are read strictly after ``griddepcontrol_wait()``.
+    """
+    key_opts = tuple(sorted(opts.items()))
     return compile_program(
-        kernel, name="ernie55_mhc_head",
+        _PostPre(**opts),
+        name="ernie55_mhc_post_pre",
+        operands=(
+            Operand("x", torch.bfloat16, "[rows,4096]"),
+            Operand("residual", torch.bfloat16, "[rows,4,4096]"),
+            Operand("prev_post", torch.float32, "[rows,4]", align=4),
+            Operand("prev_comb", torch.float32, "[rows,4,4]", align=4),
+            *_STREAM_OPERANDS,
+            Operand("residual_out", torch.bfloat16, "[rows,4,4096]", "out"),
+            *_RESULT_OPERANDS,
+        ),
+        scalars=(Scalar("rows"),),
+        key=(_H, _SPLITS, _EPS, 20, "ernie_post_pre_final_v3", _POST_PRE_CHUNK_ROWS, key_opts),
+        geometry={"hidden": _H, "eps_outside_sqrt": True, "eps": _EPS, "sinkhorn_iters": 20},
+        scratch={"scratch": lambda rows: rows * _SPLITS * 25 * 4},
+        doc=__doc__,
+    )
+
+
+_HEAD_SPLIT_OPTS = frozenset(
+    {
+        "max_m_tiles",
+        "split_first",
+        "wait_pdl",
+        "double_buf",
+        "finalize_threads",
+        "finalize_vec_elems",
+        "preload_r",
+        "evict_out_min_rows",
+        "evict_r_min_rows",
+        "chunk_rows",
+        "large_chunk_rows",
+    }
+)
+_HEAD_SINGLE_OPTS = frozenset({"threads", "vec_elems", "cache_r", "coalesced_fn"})
+
+
+def compile_ernie55_mhc_head_aot(
+    *,
+    mode: str = "split",
+    use_pdl: bool | None = None,
+    **opts,
+):
+    """Collapse with eps inside the projection RMS and apply the terminal RMSNorm.
+
+    PDL contract (``use_pdl=True`` default for ``mode='split'``): static weight
+    matrix ``fn`` is prefetched ahead of ``griddepcontrol_wait()`` and must be
+    static/ready before the preceding PDL-enabled launch; dynamic activation
+    ``residual`` is loaded strictly after ``griddepcontrol_wait()``.
+    """
+    resolved_pdl = (mode == "split") if use_pdl is None else bool(use_pdl)
+    if mode == "split":
+        unsupported = set(opts) - _HEAD_SPLIT_OPTS
+        if unsupported:
+            raise ValueError(
+                f"Unsupported options for mode='split': {sorted(unsupported)}"
+            )
+        kernel = _HeadSplit(use_pdl=resolved_pdl, **opts)
+        threads, vec_elems, cache_r, coalesced_fn = 256, 2, True, True
+        key_opts = tuple(sorted(opts.items()))
+    elif mode == "single":
+        unsupported = set(opts) - _HEAD_SINGLE_OPTS
+        if unsupported:
+            raise ValueError(
+                f"Unsupported options for mode='single': {sorted(unsupported)}"
+            )
+        threads = int(opts.get("threads", 256))
+        vec_elems = int(opts.get("vec_elems", 2))
+        cache_r = bool(opts.get("cache_r", True))
+        coalesced_fn = bool(opts.get("coalesced_fn", True))
+        kernel = MhcHeadKernel(
+            hidden_size=_H,
+            rms_eps=_EPS,
+            hc_eps=_EPS,
+            norm_eps=_EPS,
+            store_collapsed=True,
+            fn_col_major=True,
+            threads=threads,
+            vec_elems=vec_elems,
+            use_pdl=resolved_pdl,
+            cache_r=cache_r,
+            coalesced_fn=coalesced_fn,
+        )
+        key_opts = ()
+    else:
+        raise ValueError(f"Unknown head mode: {mode!r}")
+    return compile_program(
+        kernel,
+        name="ernie55_mhc_head",
         operands=(
             Operand("residual", torch.bfloat16, "[rows,4,4096]"),
             Operand("fn", torch.float32, "[16384,4]"),
@@ -113,7 +507,8 @@ def compile_ernie55_mhc_head_aot():
             Operand("collapsed", torch.bfloat16, "[rows,4096]", "out"),
             Operand("out", torch.bfloat16, "[rows,4096]", "out"),
         ),
-        scalars=(Scalar("rows"),), key=(_H, _EPS),
+        scalars=(Scalar("rows"),),
+        key=(_H, _EPS, "ernie_head_final_v3", mode, threads, vec_elems, resolved_pdl, cache_r, coalesced_fn, key_opts),
         geometry={"hidden": _H, "eps_outside_sqrt": False, "eps": _EPS},
         doc=__doc__,
     )

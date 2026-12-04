@@ -26,7 +26,9 @@ def main():
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--rows", type=int, default=64)
     p.add_argument("--context", type=int, default=4096)
-    p.add_argument("--selector-only", action="store_true", help="export only the ERNIE selector")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--context-only", action="store_true", help="export only TP2 Context programs")
+    group.add_argument("--selector-only", action="store_true", help="export only the ERNIE selector")
     a = p.parse_args()
     if os.environ.get("CUDA_VISIBLE_DEVICES"):
         p.error("CUDA_VISIBLE_DEVICES must be empty")
@@ -53,10 +55,23 @@ def main():
     ]
     if a.selector_only:
         factories = [(m.compile_ernie55_index_select_aot, {"max_rows": a.rows, "max_context": a.context})]
+    if a.context_only:
+        from b12x.integration.cuteafd import ernie55_context as ctx
+        factories = [(factory, {}) for factory in (
+            ctx.compile_ernie55_context_score_aot, ctx.compile_ernie55_context_fold_aot,
+            ctx.compile_ernie55_context_partition_aot, ctx.compile_ernie55_context_scatter_aot,
+            ctx.compile_ernie55_context_gather_aot, ctx.compile_ernie55_context_combine_aot,
+        )] + [(ctx.compile_ernie55_context_partial_aot, {"kind": k}) for k in m.MLA_KV_CACHES]
     receipt = {"arch":a.arch,"rows":a.rows,"context":a.context,
         "source_sha256":hashlib.sha256(Path(m.__file__).read_bytes()).hexdigest(),
         "cutlass_version":importlib.metadata.version("nvidia-cutlass-dsl"),
         "torch_version":torch.__version__,"programs":[]}
+    if a.context_only:
+        from b12x.integration.cuteafd import _ernie55_attn_common, context_split
+        receipt["source_hashes"] = {
+            mod.__name__: hashlib.sha256(Path(mod.__file__).read_bytes()).hexdigest()
+            for mod in (ctx, m, _ernie55_attn_common, context_split)
+        }
     for factory, kw in factories:
         print(factory.__name__, kw, flush=True)
         with exportable_compilation():

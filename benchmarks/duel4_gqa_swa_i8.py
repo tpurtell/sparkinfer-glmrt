@@ -67,6 +67,8 @@ def geometry(family: str):
 def build_program(family: str, kind: str, window: int, *, arm: str = "split", max_splits: int | None = None,
                   split_chunk: int | None = None, fmt: str = "i8"):
     """Build the family's native decode program for ``arm``."""
+    if fmt not in ("bf16", "i8"):
+        raise ValueError(f"unsupported benchmark KV format {fmt!r}")
     policy = split_policy(family, arm)
     max_splits = policy[0] if max_splits is None else max_splits
     split_chunk = policy[1] if split_chunk is None else split_chunk
@@ -89,13 +91,13 @@ def build_program(family: str, kind: str, window: int, *, arm: str = "split", ma
         if os.environ.get("B12X_INKLING_SPLIT_CHUNK") and arm != "base":
             extra["split_chunk"] = int(os.environ["B12X_INKLING_SPLIT_CHUNK"])
         return compile_inkling2_attention_aot(g, kind="global" if kind == "full" else "local",
-                                              route="decode", max_rows=4096, kv_format="i8", **extra)
+                                              route="decode", max_rows=4096, kv_format=fmt, **extra)
     from b12x.integration.cuteafd.qwen_dense import compile_qwen_dense_full_gqa_aot
 
     if split:
         return compile_qwen_dense_full_gqa_aot(geo["g"], max_rows=QWEN_DECODE_ROWS, max_splits=max_splits,
-                                               kv_format="i8", split_chunk=split_chunk)
-    return compile_qwen_dense_full_gqa_aot(geo["g"], max_rows=QWEN_DECODE_ROWS, max_splits=1, kv_format="i8")
+                                               kv_format=fmt, split_chunk=split_chunk)
+    return compile_qwen_dense_full_gqa_aot(geo["g"], max_rows=QWEN_DECODE_ROWS, max_splits=1, kv_format=fmt)
 
 
 class Case:

@@ -88,10 +88,10 @@ class _Rank:
     def __init__(self, g):
         self.g = g
         w, cap = g.width, g.max_rows
-        self.up_in = _Transform(HIDDEN, cap, True)
+        self.up_in = _Transform(HIDDEN, cap, True, fixed_schedule=True)
         self.up_out = _Transform(w, cap, False, relu2=True)
-        self.down_in = _Transform(w, cap, True)
-        self.down_out = _Output(HIDDEN, cap)
+        self.down_in = _Transform(w, cap, True, fixed_schedule=True)
+        self.down_out = _Output(HIDDEN, cap, fixed_schedule=True)
         self.up = NativeTrellisLinear(geometry(HIDDEN, w, bits=BITS,
             codebook="mul1", max_rows=cap, sharded_side=1, rotation_count=1))
         self.down = NativeTrellisLinear(geometry(w, HIDDEN, bits=BITS,

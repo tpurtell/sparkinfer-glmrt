@@ -45,6 +45,11 @@ SM120_SMEM_LIMIT = 101_376
 HBM_PEAK_GBS_PRO6000 = 1792.0
 
 
+def _covering_pages(context: int, page_tokens: int) -> int:
+    """Include the final partially occupied logical page."""
+    return (context + page_tokens - 1) // page_tokens
+
+
 def _gpu_telemetry(commit_override: str | None = None) -> dict[str, str]:
     props = torch.cuda.get_device_properties(0)
     commit = commit_override or "unknown"
@@ -261,7 +266,7 @@ def bench_mla_attention(
     max_ctx = max(contexts)
 
     # Scatter physical pages across max_c sequences * max_ctx tokens (permuted pages).
-    pages_per_seq = max_ctx // PAGE
+    pages_per_seq = _covering_pages(max_ctx, PAGE)
     total_pages = max_c * pages_per_seq
     pool_tokens = total_pages * PAGE
 
@@ -398,7 +403,7 @@ def bench_hca(
     max_ctx = max(contexts)
 
     comp_page_bytes = main_page_bytes(128)  # 1728 B (2 records/page)
-    table_stride = max_ctx // 256           # 512 pages at 128K
+    table_stride = _covering_pages(max_ctx, 256)   # 2 compressed records per page
     total_comp_pages = max_c * table_stride
     total_swa_slots = max_c * (WINDOW + max_q)
 
