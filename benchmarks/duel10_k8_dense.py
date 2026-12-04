@@ -296,6 +296,7 @@ def nvml_state():
         return dict(
             sm_mhz=pynvml.nvmlDeviceGetClockInfo(h, pynvml.NVML_CLOCK_SM),
             power_w=pynvml.nvmlDeviceGetPowerUsage(h) / 1000.0,
+            cap_w=pynvml.nvmlDeviceGetPowerManagementLimit(h) / 1000.0,
             temp_c=pynvml.nvmlDeviceGetTemperature(h, pynvml.NVML_TEMPERATURE_GPU),
             throttle=int(pynvml.nvmlDeviceGetCurrentClocksThrottleReasons(h)))
     except Exception as error:  # pragma: no cover - telemetry only
