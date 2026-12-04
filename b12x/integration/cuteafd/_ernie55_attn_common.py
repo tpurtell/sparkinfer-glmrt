@@ -464,6 +464,155 @@ def ld_shared_u64(smem_addr: Int32, *, loc=None, ip=None) -> Int64:
 
 
 @dsl_user_op
+def red_or_shared_u32(
+    smem_addr: Int32,
+    val: Uint32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Atomic bitwise-OR reduction into shared memory ``u32``."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Uint32(val).ir_value(loc=loc, ip=ip),
+        ],
+        "red.shared.or.b32 [$0], $1;",
+        "r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def f16x2_has_tiny_oct(
+    w0: Uint32,
+    w1: Uint32,
+    w2: Uint32,
+    w3: Uint32,
+    w4: Uint32,
+    w5: Uint32,
+    w6: Uint32,
+    w7: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> Int32:
+    """Return 1 iff any of the 16 FP16 lanes in ``(w0..w7)`` has ``|s| < 2^-12`` (subnormal/near-subnormal)."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(w0).ir_value(loc=loc, ip=ip),
+                Uint32(w1).ir_value(loc=loc, ip=ip),
+                Uint32(w2).ir_value(loc=loc, ip=ip),
+                Uint32(w3).ir_value(loc=loc, ip=ip),
+                Uint32(w4).ir_value(loc=loc, ip=ip),
+                Uint32(w5).ir_value(loc=loc, ip=ip),
+                Uint32(w6).ir_value(loc=loc, ip=ip),
+                Uint32(w7).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .b32 a, b, m0, m1, lo, hi, r;
+                .reg .pred p0, p1;
+                and.b32 a, $1, 0x7FFF7FFF;
+                and.b32 b, $2, 0x7FFF7FFF;
+                min.f16x2 m0, a, b;
+                and.b32 a, $3, 0x7FFF7FFF;
+                and.b32 b, $4, 0x7FFF7FFF;
+                min.f16x2 m1, a, b;
+                min.f16x2 m0, m0, m1;
+                and.b32 a, $5, 0x7FFF7FFF;
+                and.b32 b, $6, 0x7FFF7FFF;
+                min.f16x2 m1, a, b;
+                min.f16x2 m0, m0, m1;
+                and.b32 a, $7, 0x7FFF7FFF;
+                and.b32 b, $8, 0x7FFF7FFF;
+                min.f16x2 m1, a, b;
+                min.f16x2 m0, m0, m1;
+                and.b32 lo, m0, 0xFFFF;
+                shr.b32 hi, m0, 16;
+                setp.lt.u32 p0, lo, 0x0C00;
+                setp.lt.u32 p1, hi, 0x0C00;
+                mov.b32 r, 0;
+                @p0 mov.b32 r, 1;
+                @p1 mov.b32 r, 1;
+                mov.b32 $0, r;
+            }
+            """,
+            "=r,r,r,r,r,r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def pack_two_f16_prescaled_to_half2(
+    pab_h2: Uint32,
+    w0: Uint32,
+    w1: Uint32,
+    is_hi: int,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32]:
+    """Scale ``pab_h2`` by lane-matched FP16 scales with branchless ``2^14`` boost for ``0 < |s| < 1.0``.
+
+    Returns ``(scaled_half2, flags_2bit)`` where bit 0/1 indicates whether lane 0/1 was boosted by ``2^14``.
+    """
+    sel = "0x7632" if int(is_hi) else "0x5410"
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(pab_h2).ir_value(loc=loc, ip=ip),
+            Uint32(w0).ir_value(loc=loc, ip=ip),
+            Uint32(w1).ir_value(loc=loc, ip=ip),
+        ],
+        f"""
+        {{
+            .reg .b32 gs, slo, shi, mlo, mhi, mul_h2, gs_s, fl, fh;
+            .reg .pred plo, phi;
+            prmt.b32 gs, $3, $4, {sel};
+            and.b32 slo, gs, 0x7FFF;
+            shr.b32 shi, gs, 16;
+            and.b32 shi, shi, 0x7FFF;
+            sub.u32 slo, slo, 1;
+            sub.u32 shi, shi, 1;
+            setp.lt.u32 plo, slo, 0x3BFF;
+            setp.lt.u32 phi, shi, 0x3BFF;
+            selp.b32 mlo, 0x7400, 0x3C00, plo;
+            selp.b32 mhi, 0x74000000, 0x3C000000, phi;
+            or.b32 mul_h2, mlo, mhi;
+            mul.rn.f16x2 gs_s, gs, mul_h2;
+            mul.rn.f16x2 $0, $2, gs_s;
+            selp.b32 fl, 1, 0, plo;
+            selp.b32 fh, 2, 0, phi;
+            or.b32 $1, fl, fh;
+        }}
+        """,
+        "=&r,=r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def pack_two_f16_scaled_to_half2(
     pab_h2: Uint32,
     w0: Uint32,
@@ -528,6 +677,49 @@ def u8x4_to_half2x2_fast(
         }
         """,
         "=&r,=r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def u8x4_to_half2x2_pos(
+    word: Uint32,
+    pos01: Uint32,
+    pos23: Uint32,
+    neg01: Uint32,
+    neg23: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32]:
+    """Exact 4-op ``(u8 - zp) * B_scale`` to ``half2x2`` using pre-masked ``pos = neg & 0x7F007F00``."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Uint32(pos01).ir_value(loc=loc, ip=ip),
+            Uint32(pos23).ir_value(loc=loc, ip=ip),
+            Uint32(neg01).ir_value(loc=loc, ip=ip),
+            Uint32(neg23).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 h01, h23;
+            prmt.b32 h01, $2, $3, 0x7150;
+            prmt.b32 h23, $2, $4, 0x7352;
+            add.f16x2 $0, h01, $5;
+            add.f16x2 $1, h23, $6;
+        }
+        """,
+        "=&r,=r,r,r,r,r,r",
         has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -662,7 +854,10 @@ def prescale_f16_pair_and_neg(
     loc=None,
     ip=None,
 ) -> tuple[Uint32, Uint32]:
-    """Branchless ``2^14 / 2^-14`` split-exponent balance for small FP16 KV scales (``0 < s < 1.0``)."""
+    """Branchless ``2^14 / 2^-14`` split-exponent balance for small FP16 KV scales (``0 < |s| < 1.0``).
+
+    Leaves ``|s| == 0`` and ``|s| >= 1.0`` (including ``4.0..65504.0``) unscaled so large scales never overflow.
+    """
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32()]),
         [
@@ -673,8 +868,9 @@ def prescale_f16_pair_and_neg(
         {
             .reg .b32 slo, shi, mlo, mhi, mul_h2, nlo, nhi, nsub;
             .reg .pred plo, phi;
-            and.b32 slo, $2, 0xFFFF;
+            and.b32 slo, $2, 0x7FFF;
             shr.b32 shi, $2, 16;
+            and.b32 shi, shi, 0x7FFF;
             sub.u32 slo, slo, 1;
             sub.u32 shi, shi, 1;
             setp.lt.u32 plo, slo, 0x3BFF;

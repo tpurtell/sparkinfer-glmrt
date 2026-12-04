@@ -1862,3 +1862,134 @@ def test_ernie55_split_policy_and_zero_scratch_single_split_fallback() -> None:
     torch.testing.assert_close(hl1, hl4, atol=1e-4, rtol=1e-4)
     assert _cosine(ho32_1, ho32_4) > 0.99999
     torch.testing.assert_close(hl32_1, hl32_4, atol=1e-4, rtol=1e-4)
+
+
+@torch.inference_mode()
+def test_ernie55_mla_i8_pv_scale_subnormal_and_large() -> None:
+    """Verify FP16 PV scale balancing handles both subnormals (+/-2^-24) and large scales (4..4096) without overflow."""
+    dev = torch.device("cuda")
+    torch.manual_seed(20261204)
+    n_tok = 256
+    sink = torch.full((HEADS,), -10.0, dtype=torch.bfloat16, device=dev)
+
+    for kind in ("i8", "i8:i8"):
+        lay = parse_mla_kv_cache(kind)
+        prog = compile_ernie55_mla_attention_aot(kind=kind)
+        sc_off = lay.latent_scales_offset
+        sc_end = sc_off + lay.latent_scales_bytes
+        lat_base = torch.randn((n_tok, 512), dtype=torch.float32, device=dev) * 0.5
+        rope_base = torch.randn((n_tok, 64), dtype=torch.bfloat16, device=dev) * 0.2
+        base_cache = pack_mla_record_torch(lat_base.bfloat16(), rope_base, lay).contiguous()
+
+        def _with_scales(scale_vals_f16: torch.Tensor) -> torch.Tensor:
+            c = base_cache.clone()
+            sv = c[:, sc_off:sc_end].contiguous().view(torch.float16)
+            sv.copy_(scale_vals_f16)
+            c[:, sc_off:sc_end] = sv.view(torch.uint8)
+            return c.contiguous()
+
+        cases = {
+            "subnormal_pos": _with_scales(torch.full((n_tok, 8), 0x0001, dtype=torch.uint16, device=dev).view(torch.float16)),
+            "subnormal_neg": _with_scales(torch.full((n_tok, 8), 0x8001, dtype=torch.uint16, device=dev).view(torch.float16)),
+            "near_sub_2m13": _with_scales(torch.full((n_tok, 8), 0x0800, dtype=torch.uint16, device=dev).view(torch.float16)),
+            "normal_2m11": _with_scales(torch.full((n_tok, 8), 0x1000, dtype=torch.uint16, device=dev).view(torch.float16)),
+        }
+        for sv in (4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0):
+            cases[f"large_{sv:g}"] = _with_scales(torch.full((n_tok, 8), sv, dtype=torch.float16, device=dev))
+        mix_vals = torch.tensor(
+            [0x0001, 0x8001, 0x0000, 0x3400, 0x3C00, 0x4400, 0x5400, 0x6400],
+            dtype=torch.uint16,
+            device=dev,
+        ).view(torch.float16)
+        mix_mat = mix_vals[(torch.arange(n_tok, device=dev)[:, None] + torch.arange(8, device=dev)[None, :]) % 8]
+        cases["mixed_sub_and_large"] = _with_scales(mix_mat)
+
+        for cname, cache in cases.items():
+            k_lat, k_rope = unpack_mla_record_torch(cache, lay)
+            keys_f64 = torch.cat([k_lat.double(), k_rope.double()], dim=-1)
+            for rows in (4, 68):
+                q_scale = 0.25 if ("large" not in cname and "mixed" not in cname) else 1e-4
+                q = torch.randn((rows, HEADS, 576), dtype=torch.bfloat16, device=dev) * q_scale
+                sel = torch.full((rows, UNION), -1, dtype=torch.int32, device=dev)
+                sel[:, :n_tok] = torch.arange(n_tok, dtype=torch.int32, device=dev)
+                lens = torch.full((rows,), n_tok, dtype=torch.int32, device=dev)
+                out = torch.empty((rows, HEADS, 512), dtype=torch.bfloat16, device=dev)
+                lse = torch.empty((rows, HEADS), dtype=torch.float32, device=dev)
+                sc = _alloc_prog_scratch(prog, rows, dev)
+                _launch_mla(prog, q, cache, sel, lens, sink, out, lse, rows, sc)
+                torch.cuda.synchronize(dev)
+                assert torch.isfinite(out).all() and torch.isfinite(lse).all(), f"Non-finite on {kind} {cname} M={rows}"
+                assert float(out[0].abs().max().item()) > 0.0, f"Zero output on {kind} {cname} M={rows}"
+                ws = torch.cat([(q[0].double() @ keys_f64.T) * (256.0 ** -0.5), sink.double()[:, None]], dim=-1)
+                ref = ws.softmax(-1)[:, :-1] @ keys_f64[:, :512]
+                assert _cosine(out[0], ref) > 0.999, f"Low cosine on {kind} {cname} M={rows}"
+
+
+@torch.inference_mode()
+def test_ernie55_index_select_adversarial_near_ties_and_spec_decode() -> None:
+    """Verify exact FP64 tie-break on adversarial near-ties, mixed-sign cancellation, and bitwise spec==decode."""
+    dev = torch.device("cuda")
+    limit = 16384
+    n_pg = limit // PAGE
+    max_rows = 1028
+    prog = compile_ernie55_index_select_aot(max_rows=max_rows, max_context=limit)
+    g = torch.Generator(device=dev).manual_seed(20261204)
+
+    raw_k = torch.randn((limit, 128), generator=g, dtype=torch.bfloat16, device=dev).float() * 0.4
+    base_k = raw_k[500].clone()
+    for i in range(16):
+        raw_k[3000 + i] = base_k * (1.0 + (i - 8) * 3.0e-6)
+        raw_k[11000 + i] = base_k * (1.0 + (i - 8) * 3.0e-6 + 1.5e-6)
+    recs, _ = _make_index_records_gpu(raw_k)
+    pids = torch.randperm(n_pg, generator=g, dtype=torch.int32, device=dev)
+    ordinal = torch.arange(limit, device=dev)
+    slots = pids[ordinal // PAGE].long() * PAGE + (ordinal % PAGE)
+    cache = torch.empty((limit, 132), dtype=torch.uint8, device=dev)
+    cache[slots] = recs
+    exact_keys = (
+        recs[:, :128].contiguous().view(torch.float8_e4m3fn).double()
+        * recs[:, 128:].contiguous().view(torch.float32).double()
+    )
+
+    q = torch.randn((max_rows, 64, 128), generator=g, dtype=torch.bfloat16, device=dev) * 0.25
+    w = torch.randn((max_rows, 64), generator=g, dtype=torch.float32, device=dev) * 0.02
+    q[8].zero_()
+    pos = torch.full((max_rows,), limit - 1, dtype=torch.int32, device=dev)
+    for idx_s, pv in enumerate([0, 127, 2175, 2176, 2177, 4095, 8191, 8192, 8319, 8320, 12287, 16383]):
+        pos[10 + idx_s] = pv
+    seq = torch.zeros((max_rows,), dtype=torch.int32, device=dev)
+
+    lg = torch.empty((max_rows, SELECT_CHUNK), dtype=torch.float32, device=dev)
+    pf = torch.empty((max_rows,), dtype=torch.int32, device=dev)
+    v0 = torch.empty((max_rows, TOPK), dtype=torch.float32, device=dev)
+    i0 = torch.empty((max_rows, TOPK), dtype=torch.int32, device=dev)
+    v1 = torch.empty((max_rows, TOPK), dtype=torch.float32, device=dev)
+    i1 = torch.empty((max_rows, TOPK), dtype=torch.int32, device=dev)
+    sel = torch.empty((max_rows, UNION), dtype=torch.int32, device=dev)
+    lens = torch.empty((max_rows,), dtype=torch.int32, device=dev)
+
+    sel_m1 = None
+    for r_run in (1, 4, 16, 64, 72, 520, 1028):
+        prog.launch(
+            q[:r_run], w[:r_run], cache, pos[:r_run], seq[:r_run], pids.unsqueeze(0),
+            lg, pf, v0, i0, v1, i1, sel, lens, scalars=(r_run, limit - WINDOW, n_pg),
+        )
+        torch.cuda.synchronize(dev)
+        if r_run == 1:
+            sel_m1 = sel[0].clone()
+        elif r_run <= 64:
+            assert torch.equal(sel[0], sel_m1), f"spec==decode bitwise mismatch at M={r_run}"
+        if r_run in (64, 72, 520, 1028):
+            check_rows = range(24) if r_run > 72 else range(r_run)
+            for row in check_rows:
+                n = int(pos[row].item()) + 1
+                if n <= UNION:
+                    exp = torch.full((UNION,), -1, device=dev, dtype=torch.int32)
+                    exp[:n] = slots[:n].int()
+                else:
+                    pref = n - WINDOW
+                    dots = exact_keys[:pref] @ q[row].double().T
+                    sc64 = (dots.relu() * w[row].double()).sum(dim=-1)
+                    win = torch.argsort(sc64, descending=True, stable=True)[:TOPK].sort().values
+                    exp = torch.cat((slots[win], slots[pref:n])).int()
+                assert torch.equal(exp, sel[row]), f"Near-tie mismatch r_run={r_run} row={row} pos={n - 1}"
