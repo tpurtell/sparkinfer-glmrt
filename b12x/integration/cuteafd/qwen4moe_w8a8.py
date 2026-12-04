@@ -1,0 +1,379 @@
+"""Qwen4-MoE routed experts with native E4M3 operands and F32 K128 scales."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import cuda.bindings.driver as cuda
+import cutlass
+import cutlass.cute as cute
+import torch
+from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
+
+from b12x._lib.intrinsics import (
+    cvt_f32x4_to_e4m3x4,
+    div_rn_f32,
+    fabs_f32,
+    fmax_f32,
+    ld_global_nc_u32,
+    mma_m16n8k32_f32_e4m3,
+)
+from b12x.attention.dense_mla._forward import _exit_thread
+from ._common import Operand, Scalar, compile_program
+from ._fp8_moe_kernels import META_HEAD, MoePrep, _round_bf16, meta_words
+
+HIDDEN = 2048
+GROUP = 128
+EXPERTS = 256
+TOP_K = 8
+TILE_M = 16
+
+
+def _max_tiles(rows: int) -> int:
+    pairs = rows * TOP_K
+    # At most one partial last tile per nonempty expert.
+    return (pairs + (TILE_M - 1) * min(pairs, EXPERTS)) // TILE_M
+
+
+@dataclass(frozen=True)
+class ExpertPlan:
+    max_rows: int
+    units_per_expert: int
+    owned_units: int
+
+    def __post_init__(self):
+        if not 1 <= self.max_rows <= 8192:
+            raise ValueError("row capacity must be in 1..8192")
+        if self.units_per_expert not in (1, 2, 4):
+            raise ValueError("each present expert needs 1, 2 or 4 consecutive I128 units")
+        if not (
+            self.units_per_expert <= self.owned_units <= EXPERTS * self.units_per_expert
+            and self.owned_units % self.units_per_expert == 0
+        ):
+            raise ValueError("physical unit count must comprise whole local expert slices")
+
+    @property
+    def width(self) -> int:
+        return self.units_per_expert * GROUP
+
+    def regions(self) -> dict[str, tuple[int, int]]:
+        """Byte offsets and sizes of the single graph-stable workspace allocation."""
+        pairs = self.max_rows * TOP_K
+        sizes = {
+            "local_ids": pairs * 4,
+            "sorted_slots": pairs,
+            "meta": meta_words(EXPERTS, _max_tiles(self.max_rows)) * 4,
+            "pair_row": pairs * 4,
+            "pair_pos": pairs * 4,
+            "x8": self.max_rows * HIDDEN,
+            "x_scales": self.max_rows * (HIDDEN // GROUP) * 4,
+            "gate_up": pairs * 2 * self.width * 2,
+            "act8": pairs * self.width,
+            "act_scales": pairs * self.units_per_expert * 4,
+            "down_out": pairs * HIDDEN * 2,
+        }
+        offset = 0
+        result = {}
+        for name, size in sizes.items():
+            offset = (offset + 15) & ~15
+            result[name] = offset, size
+            offset += size
+        return result
+
+    @property
+    def scratch_bytes(self) -> int:
+        offset, size = self.regions()["down_out"]
+        return offset + size
+
+
+class _Experts:
+    def __init__(self, plan: ExpertPlan):
+        self.width = plan.width
+        self.units = plan.units_per_expert
+        self.capacity = plan.max_rows
+        self.owned_units = plan.owned_units
+        self.offsets = {k: v[0] for k, v in plan.regions().items()}
+        self.prep = MoePrep(
+            experts=EXPERTS,
+            top_k=TOP_K,
+            pad=1,
+            max_tiles=_max_tiles(self.capacity),
+            tile_rows=TILE_M,
+            chunked=True,
+        )
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Pointer,
+        ids: cute.Pointer,
+        weights: cute.Pointer,
+        first_unit: cute.Pointer,
+        gate: cute.Pointer,
+        gate_scale: cute.Pointer,
+        up: cute.Pointer,
+        up_scale: cute.Pointer,
+        down: cute.Pointer,
+        down_scale: cute.Pointer,
+        out: cute.Pointer,
+        scratch: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        base = Int64(scratch.toint())
+
+        def ptr(t, name):
+            return cute.make_ptr(
+                t, base + Int64(self.offsets[name]), cute.AddressSpace.gmem, assumed_align=16
+            )
+
+        local_ids = ptr(Int32, "local_ids")
+        slots = ptr(Uint8, "sorted_slots")
+        meta = ptr(Int32, "meta")
+        pair_row, pair_pos = ptr(Int32, "pair_row"), ptr(Int32, "pair_pos")
+        x8, xs = ptr(Uint32, "x8"), ptr(Float32, "x_scales")
+        gu = ptr(BFloat16, "gate_up")
+        act8, act_s = ptr(Uint32, "act8"), ptr(Float32, "act_scales")
+        y = ptr(BFloat16, "down_out")
+        if rows > Int32(0) and rows <= Int32(self.capacity):
+            pairs = rows * Int32(TOP_K)
+            tiles = (pairs + Int32(TILE_M - 1) * cutlass.min(pairs, Int32(EXPERTS))) // Int32(TILE_M)
+            self.routes(ids, first_unit, local_ids, slots).launch(
+                grid=(rows, 1, 1), block=(32, 1, 1), stream=stream
+            )
+            self.prep(local_ids, meta, pair_row, pair_pos, rows, pairs, stream)
+            self.quantize(x, x8, xs, meta, False).launch(
+                grid=(rows, HIDDEN // GROUP, 1), block=(32, 1, 1), stream=stream
+            )
+            self.project(
+                x8, xs, gate, gate_scale, up, up_scale, first_unit, meta, pair_row, gu, False
+            ).launch(grid=(tiles, 2 * self.width // 32, 1), block=(128, 1, 1), stream=stream)
+            self.quantize(gu, act8, act_s, meta, True).launch(
+                grid=(pairs, self.units, 1), block=(32, 1, 1), stream=stream
+            )
+            self.project(
+                act8, act_s, down, down_scale, down, down_scale, first_unit, meta, pair_row, y, True
+            ).launch(grid=(tiles, HIDDEN // 32, 1), block=(128, 1, 1), stream=stream)
+            self.combine(y, weights, slots, pair_pos, out).launch(
+                grid=(rows, HIDDEN // 128, 1), block=(128, 1, 1), stream=stream
+            )
+
+    @cute.kernel
+    def routes(
+        self, ids: cute.Pointer, first_unit: cute.Pointer, local_ids: cute.Pointer, slots: cute.Pointer
+    ):
+        row = Int32(cute.arch.block_idx()[0])
+        k = Int32(cute.arch.thread_idx()[0])
+        if k < Int32(TOP_K):
+            start = row * Int32(TOP_K)
+            expert = Int32(ids[start + k])
+            local = Int32(-1)
+            if expert >= Int32(0) and expert < Int32(EXPERTS):
+                first = Int32(first_unit[expert])
+                if first >= Int32(0) and first + Int32(self.units) <= Int32(self.owned_units):
+                    local = expert
+            local_ids[start + k] = local
+            # Torch visits expert_hit in increasing global expert ID.
+            rank = Int32(0)
+            for j in cutlass.range_constexpr(TOP_K):
+                other = Int32(ids[start + Int32(j)])
+                rank += Int32(other < expert or (other == expert and Int32(j) < k))
+            slots[start + rank] = Uint8(k)
+
+    @cute.kernel
+    def quantize(
+        self,
+        src: cute.Pointer,
+        q: cute.Pointer,
+        scales: cute.Pointer,
+        meta: cute.Pointer,
+        swiglu: cutlass.Constexpr,
+    ):
+        row, group, _ = cute.arch.block_idx()
+        lane = Int32(cute.arch.thread_idx()[0])
+        width: cutlass.Constexpr = self.width if swiglu else HIDDEN
+        if cutlass.const_expr(swiglu):
+            if Int32(row) >= Int32(meta[2]):
+                _exit_thread()
+        column = Int32(group) * Int32(GROUP) + lane * Int32(4)
+        stride: cutlass.Constexpr = 2 * width if swiglu else width
+        start = Int64(row) * Int64(stride) + Int64(column)
+        v = cute.make_rmem_tensor(cute.make_layout(4), Float32)
+        amax = Float32(0)
+        for i in cutlass.range_constexpr(4):
+            x = Float32(src[start + Int64(i)])
+            if cutlass.const_expr(swiglu):
+                up = Float32(src[start + Int64(width + i)])
+                silu = _round_bf16(div_rn_f32(x, Float32(1) + cute.math.exp(-x, fastmath=False)))
+                x = _round_bf16(silu * up)
+            v[i] = x
+            amax = fmax_f32(amax, fabs_f32(x))
+        for i in cutlass.range_constexpr(5):
+            amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << i))
+        s = div_rn_f32(amax, Float32(448))
+        denominator = fmax_f32(s, Float32(1e-12))
+        for i in cutlass.range_constexpr(4):
+            v[i] = div_rn_f32(v[i], denominator)
+        word = cvt_f32x4_to_e4m3x4(v[0], v[1], v[2], v[3])
+        q[Int64(row) * Int64(width // 4) + Int64(column // 4)] = word
+        if lane == Int32(0):
+            scales[Int64(row) * Int64(width // GROUP) + Int64(group)] = s
+
+    @cute.kernel
+    def project(
+        self,
+        a: cute.Pointer,
+        scales_a: cute.Pointer,
+        weight: cute.Pointer,
+        scales_w: cute.Pointer,
+        up: cute.Pointer,
+        scales_up: cute.Pointer,
+        first_unit: cute.Pointer,
+        meta: cute.Pointer,
+        pair_row: cute.Pointer,
+        out: cute.Pointer,
+        fc2: cutlass.Constexpr,
+    ):
+        """A warp computes one m16n8 tile, zeroing inactive A lanes before each MMA."""
+        tile, block_n, _ = cute.arch.block_idx()
+        if Int32(tile) >= Int32(meta[1]):
+            _exit_thread()
+        code = Int32(meta[META_HEAD + 3 * EXPERTS + Int32(tile)])
+        expert = code & Int32(65535)
+        group_offset = Int32(meta[META_HEAD + EXPERTS + expert])
+        begin = (code >> Int32(16)) * Int32(TILE_M)
+        live = Int32(meta[META_HEAD + expert]) - begin
+        group_start = group_offset + begin
+        first = Int64(first_unit[expert])
+        tid = Int32(cute.arch.thread_idx()[0])
+        lane = tid % Int32(32)
+        g = lane // Int32(4)
+        k4 = (lane % Int32(4)) * Int32(4)
+        n0 = Int32(block_n) * Int32(32) + (tid // Int32(32)) * Int32(8)
+        weight_base = Int64(weight.toint())
+        scale_base = scales_w
+        out_n = n0
+        if cutlass.const_expr(not fc2):
+            if n0 >= Int32(self.width):
+                weight_base = Int64(up.toint())
+                scale_base = scales_up
+                n0 -= Int32(self.width)
+        arow0 = group_start + g
+        arow1 = arow0 + Int32(8)
+        if cutlass.const_expr(not fc2):
+            if g < live:
+                arow0 = Int32(pair_row[arow0])
+            if g + Int32(8) < live:
+                arow1 = Int32(pair_row[arow1])
+        kdim: cutlass.Constexpr = self.width if fc2 else HIDDEN
+        outdim: cutlass.Constexpr = HIDDEN if fc2 else 2 * self.width
+        accum = cute.make_rmem_tensor(cute.make_layout(4), Float32)
+        accum.fill(Float32(0))
+        for block_k in cutlass.range(kdim // GROUP, unroll=1):
+            as0, as1 = Float32(0), Float32(0)
+            if g < live:
+                as0 = Float32(scales_a[Int64(arow0) * Int64(kdim // GROUP) + Int64(block_k)])
+            if g + Int32(8) < live:
+                as1 = Float32(scales_a[Int64(arow1) * Int64(kdim // GROUP) + Int64(block_k)])
+            if cutlass.const_expr(fc2):
+                unit = first + Int64(block_k)
+                wrow = (unit * Int64(HIDDEN) + Int64(n0 + g)) * Int64(GROUP)
+                ws = Float32(scale_base[unit * Int64(HIDDEN // GROUP) + Int64(n0 // GROUP)])
+            else:
+                wrow = (first * Int64(GROUP) + Int64(n0 + g)) * Int64(HIDDEN) + Int64(block_k * GROUP)
+                ws = Float32(
+                    scale_base[(first + Int64(n0 // GROUP)) * Int64(HIDDEN // GROUP) + Int64(block_k)]
+                )
+            part = cute.make_rmem_tensor(cute.make_layout(4), Float32)
+            part.fill(Float32(0))
+            for step in cutlass.range_constexpr(GROUP // 32):
+                kk = Int32(step * 32) + k4
+                ai = (Int32(block_k) * Int32(GROUP) + kk) // Int32(4)
+                a0, a1, a2, a3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                if g < live:
+                    ap = Int64(arow0) * Int64(kdim // 4) + Int64(ai)
+                    a0, a2 = Uint32(a[ap]), Uint32(a[ap + Int64(4)])
+                if g + Int32(8) < live:
+                    ap = Int64(arow1) * Int64(kdim // 4) + Int64(ai)
+                    a1, a3 = Uint32(a[ap]), Uint32(a[ap + Int64(4)])
+                bp = weight_base + wrow + Int64(kk)
+                b0 = ld_global_nc_u32(bp)
+                b1 = ld_global_nc_u32(bp + Int64(16))
+                part[0], part[1], part[2], part[3] = mma_m16n8k32_f32_e4m3(
+                    part[0], part[1], part[2], part[3], a0, a1, a2, a3, b0, b1
+                )
+            for i in cutlass.range_constexpr(4):
+                ascale = as0 if cutlass.const_expr(i < 2) else as1
+                accum[i] = accum[i] + (part[i] * ascale) * ws
+        col = out_n + (lane % Int32(4)) * Int32(2)
+        for hi in cutlass.range_constexpr(2):
+            if g + Int32(8 * hi) < live:
+                dst = Int64(group_start + g + Int32(8 * hi)) * Int64(outdim) + Int64(col)
+                out[dst] = accum[2 * hi].to(BFloat16)
+                out[dst + Int64(1)] = accum[2 * hi + 1].to(BFloat16)
+
+    @cute.kernel
+    def combine(
+        self,
+        y: cute.Pointer,
+        weights: cute.Pointer,
+        slots: cute.Pointer,
+        pair_pos: cute.Pointer,
+        out: cute.Pointer,
+    ):
+        row, tile, _ = cute.arch.block_idx()
+        col = Int32(tile) * Int32(128) + Int32(cute.arch.thread_idx()[0])
+        value = Float32(0)
+        for rank in cutlass.range_constexpr(TOP_K):
+            slot = Int32(slots[Int32(row) * Int32(TOP_K) + Int32(rank)])
+            p = Int32(row) * Int32(TOP_K) + slot
+            grouped = Int32(pair_pos[p])
+            if grouped >= Int32(0):
+                down = Float32(y[Int64(grouped) * Int64(HIDDEN) + Int64(col)])
+                value += _round_bf16(down * Float32(weights[p]))
+        out[Int64(row) * Int64(HIDDEN) + Int64(col)] = value.to(BFloat16)
+
+
+def compile_qwen4moe_w8a8_aot(*, max_rows: int, units_per_expert: int, owned_units: int):
+    """Compile one attested local slice; both target and MTP use the same ABI."""
+    plan = ExpertPlan(max_rows, units_per_expert, owned_units)
+    program = _Experts(plan)
+    fp8, f32, bf = torch.float8_e4m3fn, torch.float32, torch.bfloat16
+    operands = (
+        Operand("x", bf, "[rows,2048]"),
+        Operand("ids", torch.int32, "[rows,8]", align=4),
+        Operand("weights", bf, "[rows,8]", align=2),
+        Operand("first_unit", torch.int16, "[256]", align=2),
+        Operand("gate", fp8, f"[{owned_units},128,2048]"),
+        Operand("gate_scale", f32, f"[{owned_units},1,16]", align=4),
+        Operand("up", fp8, f"[{owned_units},128,2048]"),
+        Operand("up_scale", f32, f"[{owned_units},1,16]", align=4),
+        Operand("down", fp8, f"[{owned_units},2048,128]"),
+        Operand("down_scale", f32, f"[{owned_units},16,1]", align=4),
+        Operand("out", bf, "[rows,2048]", "out"),
+        Operand("scratch", torch.uint8, "[scratch_bytes]", "scratch"),
+    )
+    return compile_program(
+        program,
+        name=f"qwen4moe_w8a8_h2048_i512_u{units_per_expert}",
+        operands=operands,
+        scalars=(Scalar("rows"),),
+        key=(max_rows, units_per_expert, owned_units),
+        geometry={
+            "recipe": "qwen4moe:fp8",
+            "hidden": HIDDEN,
+            "intermediate": 512,
+            "experts": EXPERTS,
+            "top_k": TOP_K,
+            "units_per_expert": units_per_expert,
+            "owned_units": owned_units,
+            "max_rows": max_rows,
+            "unit_order": "ascending_expert_then_logical_unit",
+            "activation": "dynamic_e4m3_f32_k128",
+            "weight_scale": "f32_128x128",
+            "wire": "bf16",
+            "tile_m": TILE_M,
+            "scratch_regions": plan.regions(),
+        },
+        scratch={"scratch": lambda rows: plan.scratch_bytes},
+    )
