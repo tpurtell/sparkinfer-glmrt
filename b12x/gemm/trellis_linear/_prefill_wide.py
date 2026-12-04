@@ -1,7 +1,8 @@
-"""Wide-prefill K8/K6 BF16 kernels with 4-stage L1-bypass WS pipeline and 2D L2 swizzle.
+"""Wide-prefill BF16 kernels with 4-stage L1-bypass WS pipeline and 2D L2 swizzle.
 
 Covers three deduplicated 4-stage warp-specialized tile shapes (paired with
-tail-capable BK=64 ``multiply_prefill`` for 128x64 waves):
+tail-capable BK=64 ``multiply_prefill`` for 128x64 waves) across K4/K5/K6/K8
+MCG/MUL1 dense projections:
 - ``BM=128, BN=128`` (1 CTA/SM, L1-bypass ``cp.async.cg.L2::128B``, partial reg carry
   ``_P128_SC_M_START=2`` when ``splits > 1``, optional ``128x96`` prefix cut)
 - ``BM=128, BN=96`` (1 CTA/SM, L1-bypass ``cp.async.cg.L2::128B``, zero stack spills)
@@ -20,11 +21,15 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
 from cutlass import Float32, Int32, Int64, Uint32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import (
     _f16x2_to_bf16x2,
+    packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4,
     packed_dequant_trellis_mul1_to_half2x4,
     packed_dequant_trellis_stream_to_half2x4,
+    packed_dequant_trellis_to_half2x4,
     shared_ptr_to_u32,
 )
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
@@ -88,19 +93,110 @@ _P64_PRODUCER_REGS = 96
 _P64_CONSUMER_REGS = 160
 
 
+@dsl_user_op
+def _k4_shfl_wb(bw: Uint32, prev_lane: Int32, *, loc=None, ip=None) -> Uint32:
+    """Shift-combine previous lane's low halfword with this lane's high halfword."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(bw).ir_value(loc=loc, ip=ip), Int32(prev_lane).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b32 aw; "
+            "shfl.sync.idx.b32 aw, $1, $2, 0x1f, 0xffffffff; "
+            "shf.r.wrap.b32 $0, $1, aw, 16; }",
+            "=&r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _k5_align_shfl(
+    u0: Uint32, u1: Uint32, prev_lane: Int32, shift: Int32, lane_r: Int32,
+    *, loc=None, ip=None,
+):
+    """Align a K5 8-weight bit stream across two ring words and 1 warp shuffle."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Uint32(u0).ir_value(loc=loc, ip=ip),
+            Uint32(u1).ir_value(loc=loc, ip=ip),
+            Int32(prev_lane).ir_value(loc=loc, ip=ip),
+            Int32(shift).ir_value(loc=loc, ip=ip),
+            Int32(lane_r).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .pred is_r0, has_prev; .reg .b32 src, wp, upper; "
+        "setp.eq.u32 is_r0, $6, 0; "
+        "selp.b32 src, $2, $3, is_r0; "
+        "shfl.sync.idx.b32 wp, src, $4, 0x1f, 0xffffffff; "
+        "setp.lt.u32 has_prev, $6, 2; "
+        "selp.b32 upper, wp, 0, has_prev; "
+        "shf.r.wrap.b32 $0, $3, $2, $5; "
+        "shf.r.wrap.b32 $1, $2, upper, $5; }",
+        "=&r,=r,r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@cute.jit
+def _trellis_lane_params(lane: Int32, bits: cutlass.Constexpr):
+    """Return hoisted per-lane (prev_lane, lane_byte, shift, lane_r) constants."""
+    prev_lane = (lane + Int32(31)) & Int32(31)
+    lane_byte = lane * Int32(8)
+    shift = Int32(0)
+    lane_r = Int32(0)
+    if cutlass.const_expr(bits == 4):
+        lane_byte = lane * Int32(4)
+    elif cutlass.const_expr(bits == 5):
+        lane_byte = (lane + (lane >> Int32(2))) * Int32(4)
+        lane_r = lane & Int32(3)
+        shift = (Int32(3) - lane_r) << Int32(3)
+    elif cutlass.const_expr(bits == 6):
+        lane_byte = ((lane >> Int32(1)) * Int32(3) + (lane & Int32(1))) * Int32(4)
+        shift = ((lane & Int32(1)) ^ Int32(1)) << Int32(4)
+    return prev_lane, lane_byte, shift, lane_r
+
+
 @cute.jit
 def _load_trellis_words(ptr: Int64, offset: cutlass.Constexpr, bits: cutlass.Constexpr):
-    if cutlass.const_expr(bits == 6):
+    if cutlass.const_expr(bits == 4):
+        return _ld_global_nc_u32_offset(ptr, offset), Uint32(0)
+    if cutlass.const_expr(bits in (5, 6)):
         return _ld_global_nc_u32_offset(ptr, offset), _ld_global_nc_u32_offset(ptr, offset + 4)
     return _ld_global_nc_v2_u32_offset(ptr, offset)
 
 
 @cute.jit
 def _dequant_bf16_tile(
-    u0: Uint32, u1: Uint32, prev_lane: Int32, shift: Int32,
+    u0: Uint32, u1: Uint32, prev_lane: Int32, shift: Int32, lane_r: Int32,
     bits: cutlass.Constexpr, mul1: cutlass.Constexpr,
 ):
-    if cutlass.const_expr(bits == 6):
+    if cutlass.const_expr(bits == 4):
+        if cutlass.const_expr(mul1):
+            aw = _k8_shfl_prev_pure(u0, prev_lane)
+            b0, b1, b2, b3 = packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4(u0, aw)
+        else:
+            wb = _k4_shfl_wb(u0, prev_lane)
+            b0, b1, b2, b3 = packed_dequant_trellis_to_half2x4(u0, wb, 4)
+    elif cutlass.const_expr(bits == 5):
+        lo, hi = _k5_align_shfl(u0, u1, prev_lane, shift, lane_r)
+        if cutlass.const_expr(mul1):
+            hi = (lo >> Uint32(20)) | (hi << Uint32(12))
+            b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(lo, hi, 5)
+        else:
+            b0, b1, b2, b3 = packed_dequant_trellis_stream_to_half2x4(lo, hi, 5)
+    elif cutlass.const_expr(bits == 6):
         lo, hi = _k6_align_shfl(u0, u1, prev_lane, shift)
         if cutlass.const_expr(mul1):
             b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(lo, hi, 6)
@@ -196,7 +292,7 @@ def _p64_task_tile(
 
 
 class WidePrefillK8K6:
-    """Warp-specialized K8/K6 BF16 prefill kernels (128x128, 128x96, 64x64)."""
+    """Warp-specialized K4/K5/K6/K8 BF16 prefill kernels (128x128, 128x96, 64x64)."""
 
     def __init__(self, native):
         self.k = native.k
@@ -269,12 +365,8 @@ class WidePrefillK8K6:
             if cutlass.const_expr(self.input_units)
             else nb * Int32(self.k // 16 * 8)
         )
-        lane_byte = lane * Int32(8)
-        if cutlass.const_expr(self.bits == 6):
-            lane_byte = ((lane >> Int32(1)) * Int32(3) + (lane & Int32(1))) * Int32(4)
-        shift = ((lane & Int32(1)) ^ Int32(1)) << Int32(4)
+        prev_lane, lane_byte, shift, lane_r = _trellis_lane_params(lane, self.bits)
         p0 = payload_ptr + (base_unit_tile + pw * Int32(2)).to(Int64) * Int64(tile_bytes) + lane_byte.to(Int64)
-        prev_lane = (lane + Int32(31)) & Int32(31)
         raw_u0 = cute.make_rmem_tensor(4, Uint32)
         raw_u1 = cute.make_rmem_tensor(4, Uint32)
         cur_u0 = cute.make_rmem_tensor(4, Uint32)
@@ -307,7 +399,7 @@ class WidePrefillK8K6:
                 for dk in cutlass.range_constexpr(2):
                     for j in cutlass.range_constexpr(2):
                         t = 2 * dk + j
-                        b0, b1, b2, b3 = _dequant_bf16_tile(cur_u0[t], cur_u1[t], prev_lane, shift, self.bits, self.mul1)
+                        b0, b1, b2, b3 = _dequant_bf16_tile(cur_u0[t], cur_u1[t], prev_lane, shift, lane_r, self.bits, self.mul1)
                         _st_shared_v4_u32_offset(prod_b_base, s_off + dk * 4096 + j * 512, b0, b1, b2, b3)
                 prev_bar = Int32(((sub - 1) & 3) * 8)
                 if cutlass.const_expr(sub == 0):
@@ -619,10 +711,7 @@ class WidePrefillK8K6:
         tile_bytes = 32 * self.bits
         kb_byte_stride = Int64((self.n // 2 if self.input_units else 64) * tile_bytes)
         unit_stride = 64 if self.input_units else (self.k // 16 * 8)
-        lane_byte = lane * Int32(8)
-        if cutlass.const_expr(self.bits == 6):
-            lane_byte = ((lane >> Int32(1)) * Int32(3) + (lane & Int32(1))) * Int32(4)
-        shift = ((lane & Int32(1)) ^ Int32(1)) << Int32(4)
+        prev_lane, lane_byte, shift, lane_r = _trellis_lane_params(lane, self.bits)
         max_col16 = Int32(self.n // 16 - 1)
         col16_0 = min((col0 >> Int32(4)) + c_base, max_col16)
         col16_1 = min((col0 >> Int32(4)) + c_base + Int32(1), max_col16)
@@ -631,7 +720,6 @@ class WidePrefillK8K6:
         p0 = payload_ptr + ((col16_0 >> Int32(3)).to(Int64) * Int64(unit_stride) + ((col16_0 & Int32(7)) + dk_off).to(Int64)) * Int64(tile_bytes) + lane_byte.to(Int64)
         p1 = payload_ptr + ((col16_1 >> Int32(3)).to(Int64) * Int64(unit_stride) + ((col16_1 & Int32(7)) + dk_off).to(Int64)) * Int64(tile_bytes) + lane_byte.to(Int64)
         p2 = payload_ptr + ((col16_2 >> Int32(3)).to(Int64) * Int64(unit_stride) + ((col16_2 & Int32(7)) + dk_off).to(Int64)) * Int64(tile_bytes) + lane_byte.to(Int64)
-        prev_lane = (lane + Int32(31)) & Int32(31)
         raw_u0 = cute.make_rmem_tensor(3, Uint32)
         raw_u1 = cute.make_rmem_tensor(3, Uint32)
         cur_u0 = cute.make_rmem_tensor(3, Uint32)
@@ -662,7 +750,7 @@ class WidePrefillK8K6:
                 _mbar_wait_ticks(bar_empty + Int32(sub * 8), prod_parity)
                 _cp_async4_x4_commit(smem_a_base, s_off, x0, x1, x2, x3, sub * 64, sz0, sz1, sz2, sz3)
                 for t in cutlass.range_constexpr(3):
-                    b0, b1, b2, b3 = _dequant_bf16_tile(cur_u0[t], cur_u1[t], prev_lane, shift, self.bits, self.mul1)
+                    b0, b1, b2, b3 = _dequant_bf16_tile(cur_u0[t], cur_u1[t], prev_lane, shift, lane_r, self.bits, self.mul1)
                     _st_shared_v4_u32_offset(prod_b_base, s_off + t * 512, b0, b1, b2, b3)
                 prev_bar = Int32(((sub - 1) & 3) * 8)
                 if cutlass.const_expr(sub == 0):
@@ -1030,17 +1118,13 @@ class WidePrefillK8K6:
         nb128 = nb64 >> Int32(1)
         half_n = nb64 & Int32(1)
         unit_stride = 64 if self.input_units else (self.k // 16 * 8)
-        lane_byte = lane * Int32(8)
-        if cutlass.const_expr(self.bits == 6):
-            lane_byte = ((lane >> Int32(1)) * Int32(3) + (lane & Int32(1))) * Int32(4)
-        shift = ((lane & Int32(1)) ^ Int32(1)) << Int32(4)
+        prev_lane, lane_byte, shift, lane_r = _trellis_lane_params(lane, self.bits)
         p0 = (
             payload_ptr
             + (nb128.to(Int64) * Int64(unit_stride) + (half_n * Int32(4) + pw).to(Int64)) * Int64(tile_bytes)
             + kb_start.to(Int64) * kb_byte_stride
             + lane_byte.to(Int64)
         )
-        prev_lane = (lane + Int32(31)) & Int32(31)
         w_u0 = cute.make_rmem_tensor((4, 2), Uint32)
         w_u1 = cute.make_rmem_tensor((4, 2), Uint32)
         cur_u0 = cute.make_rmem_tensor(2, Uint32)
@@ -1066,7 +1150,7 @@ class WidePrefillK8K6:
                 _mbar_wait_ticks(bar_empty + Int32(sub * 8), prod_parity)
                 _cp_async4_x2_commit(smem_a_base, s_off, x0, x1, sub * 64, sz0, sz1)
                 for dk in cutlass.range_constexpr(2):
-                    b0, b1, b2, b3 = _dequant_bf16_tile(cur_u0[dk], cur_u1[dk], prev_lane, shift, self.bits, self.mul1)
+                    b0, b1, b2, b3 = _dequant_bf16_tile(cur_u0[dk], cur_u1[dk], prev_lane, shift, lane_r, self.bits, self.mul1)
                     _st_shared_v4_u32_offset(prod_b_base, s_off + dk * 2048, b0, b1, b2, b3)
                 prev_bar = Int32(((sub - 1) & 3) * 8)
                 if cutlass.const_expr(sub == 0):
