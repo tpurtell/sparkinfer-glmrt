@@ -150,7 +150,9 @@ def make_layer(tree: Tree, width: int, seed: int, device):
 
 def make_routes(kind: str, rows: int, seed: int) -> torch.Tensor:
     """Top-10 expert ids per row. uniform: every expert equally likely. skew: Zipf(1) popularity
-    over a fixed expert order. hot: expert 7 in every row. Sampling is without replacement."""
+    over a fixed expert order. hot: expert 7 in every row. ten: every row routes to the same ten
+    experts (weights stay cache resident, so kernel time is compute only). Sampling is without
+    replacement."""
     g = torch.Generator().manual_seed(seed)
     if kind == "uniform":
         return torch.rand((rows, EXPERTS), generator=g).topk(TOPK, dim=1).indices.int()
@@ -161,6 +163,9 @@ def make_routes(kind: str, rows: int, seed: int) -> torch.Tensor:
     if kind == "hot":
         logp = torch.zeros(EXPERTS)
         logp[7] = 1e6
+    if kind == "ten":
+        logp = torch.full((EXPERTS,), -1e6)
+        logp[order[:TOPK]] = 0.0
     return (logp + gumbel).topk(TOPK, dim=1).indices.int()
 
 
