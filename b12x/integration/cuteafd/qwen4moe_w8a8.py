@@ -21,10 +21,23 @@ from b12x._lib.intrinsics import (
 from b12x.attention.dense_mla._forward import _exit_thread
 from ._common import Operand, Scalar, compile_program
 from ._fp8_moe_kernels import META_HEAD, MoePrep, _round_bf16, meta_words
+from ._qwen4moe_topology import (
+    ALL_WORLDS,
+    CAPACITIES,
+    EXPERTS,
+    GROUP,
+    HIDDEN,
+    LAYERS,
+    REPRESENTATIVE_SHAPES,
+    WIDE_SPARK_WORLDS,
+    first_unit_digest,
+    program_inventory,
+    rank_binding,
+    rank_layer_layout,
+    rank_unit_fingerprint,
+    topology_bindings,
+)
 
-HIDDEN = 2048
-GROUP = 128
-EXPERTS = 256
 TOP_K = 8
 TILE_M = 16
 
