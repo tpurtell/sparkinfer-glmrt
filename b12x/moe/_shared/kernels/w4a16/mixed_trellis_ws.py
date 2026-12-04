@@ -301,12 +301,12 @@ def _producer_bar_sync(*, loc=None, ip=None):
 
 
 @dsl_user_op
-def _consumer_bar_sync(*, loc=None, ip=None):
+def _consumer_half_bar_sync(tid: Int32, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
-        [],
-        "bar.sync 2, 256;",
-        "",
+        [Int32(tid).ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .u32 %h, %b;\n\tshr.u32 %h, $0, 7;\n\tadd.u32 %b, %h, 2;\n\tbar.sync %b, 128;\n\t}",
+        "r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -3072,8 +3072,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         local_col = cw * Int32(32) + Int32(8) * q
         row_in_8 = lane >> Int32(2)
 
-        half_id = cw & Int32(1)
-        warp_row = cw >> Int32(1)
+        half_id = cw >> Int32(2)
+        warp_row = cw & Int32(3)
         col_in_tile = half_id * Int32(128) + lane * Int32(4)
         act_col0 = nt_half * Int32(self.ws_n) + col_in_tile
         isz = Int32(self.intermediate_size)
@@ -3143,7 +3143,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                     Uint32(w[2]),
                                     Uint32(w[3]),
                                 )
-                            _consumer_bar_sync()
+                            _consumer_half_bar_sync(tid)
                             r_full = slab_base + warp_row
                             if r_full < valid:
                                 route = ld_shared_i32_relaxed(
@@ -3229,7 +3229,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                                 pack_f32x2_to_f16x2(ho0, ho1),
                                                 pack_f32x2_to_f16x2(ho2, ho3),
                                             )
-                            _consumer_bar_sync()
+                            _consumer_half_bar_sync(tid)
                         sub += Int32(1)
 
     @cute.jit

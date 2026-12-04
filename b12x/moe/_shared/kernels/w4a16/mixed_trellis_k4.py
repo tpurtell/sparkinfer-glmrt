@@ -614,7 +614,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         self.medm_fc1_tile_n = 128
         self.fc2_tile_n = 128
         self.has_medm_arm = int(self.size_m) > _K4_SMALLM_MAX_ROWS
-        self.wait_nanosleep = 16 if self.ernie_sm121 else 64
+        self.wait_nanosleep = 8 if self.ernie_sm121 else 64
         rot_nblk = self.hidden_size // 128
         if self.ernie_sm121:
             self.rot_splits = 4 if self.is_m1_bucket else 2
@@ -2086,8 +2086,20 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         u0, u1 = f16x2_to_f32x2(up01)
         u2, u3 = f16x2_to_f32x2(up23)
 
-        gh0, gh1, gh2, gh3 = self.driver._had128_quad(g0, g1, g2, g3, lane)
-        uh0, uh1, uh2, uh3 = self.driver._had128_quad(u0, u1, u2, u3, lane)
+        if cutlass.const_expr(self.ernie_sm121):
+            sg0 = _lane_bit_sign_f32(lane, Int32(1))
+            sg1 = _lane_bit_sign_f32(lane, Int32(2))
+            sg2 = _lane_bit_sign_f32(lane, Int32(4))
+            sg3 = _lane_bit_sign_f32(lane, Int32(8))
+            sg4 = _lane_bit_sign_f32(lane, Int32(16))
+            gh0, gh1, gh2, gh3, uh0, uh1, uh2, uh3 = (
+                self.driver._had128_quad_pair_branchless(
+                    g0, g1, g2, g3, u0, u1, u2, u3, sg0, sg1, sg2, sg3, sg4
+                )
+            )
+        else:
+            gh0, gh1, gh2, gh3 = self.driver._had128_quad(g0, g1, g2, g3, lane)
+            uh0, uh1, uh2, uh3 = self.driver._had128_quad(u0, u1, u2, u3, lane)
 
         svg0, svg1 = f16x2_to_f32x2(svg01)
         svg2, svg3 = f16x2_to_f32x2(svg23)
@@ -2113,9 +2125,13 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         if cutlass.const_expr(self.driver.activation_is_situ):
             beta = cutlass.Float32(SITU_DEFAULT_BETA)
             linear_beta = cutlass.Float32(SITU_DEFAULT_LINEAR_BETA)
+            inv_beta = cutlass.Float32(1.0 / SITU_DEFAULT_BETA)
             a0 = (
                 beta
-                * cute.math.tanh(ig0 / beta, fastmath=self.driver.fast_math)
+                * cute.math.tanh(
+                    ig0 * inv_beta if cutlass.const_expr(self.ernie_sm121) else ig0 / beta,
+                    fastmath=self.driver.fast_math,
+                )
                 * self.driver._sigmoid_f32(ig0)
                 * linear_beta
                 * cute.math.tanh(iu0 / linear_beta, fastmath=self.driver.fast_math)
@@ -2123,7 +2139,10 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             )
             a1 = (
                 beta
-                * cute.math.tanh(ig1 / beta, fastmath=self.driver.fast_math)
+                * cute.math.tanh(
+                    ig1 * inv_beta if cutlass.const_expr(self.ernie_sm121) else ig1 / beta,
+                    fastmath=self.driver.fast_math,
+                )
                 * self.driver._sigmoid_f32(ig1)
                 * linear_beta
                 * cute.math.tanh(iu1 / linear_beta, fastmath=self.driver.fast_math)
@@ -2131,7 +2150,10 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             )
             a2 = (
                 beta
-                * cute.math.tanh(ig2 / beta, fastmath=self.driver.fast_math)
+                * cute.math.tanh(
+                    ig2 * inv_beta if cutlass.const_expr(self.ernie_sm121) else ig2 / beta,
+                    fastmath=self.driver.fast_math,
+                )
                 * self.driver._sigmoid_f32(ig2)
                 * linear_beta
                 * cute.math.tanh(iu2 / linear_beta, fastmath=self.driver.fast_math)
@@ -2139,7 +2161,10 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             )
             a3 = (
                 beta
-                * cute.math.tanh(ig3 / beta, fastmath=self.driver.fast_math)
+                * cute.math.tanh(
+                    ig3 * inv_beta if cutlass.const_expr(self.ernie_sm121) else ig3 / beta,
+                    fastmath=self.driver.fast_math,
+                )
                 * self.driver._sigmoid_f32(ig3)
                 * linear_beta
                 * cute.math.tanh(iu3 / linear_beta, fastmath=self.driver.fast_math)
@@ -2151,7 +2176,12 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             a2 = self.driver._gated_silu(ig2) * iu2 * sd2
             a3 = self.driver._gated_silu(ig3) * iu3 * sd3
 
-        o0, o1, o2, o3 = self.driver._had128_quad(a0, a1, a2, a3, lane)
+        if cutlass.const_expr(self.ernie_sm121):
+            o0, o1, o2, o3 = self.driver._had128_quad_branchless(
+                a0, a1, a2, a3, sg0, sg1, sg2, sg3, sg4
+            )
+        else:
+            o0, o1, o2, o3 = self.driver._had128_quad(a0, a1, a2, a3, lane)
         return pack_f32x2_to_f16x2(o0, o1), pack_f32x2_to_f16x2(o2, o3)
 
     @cute.jit

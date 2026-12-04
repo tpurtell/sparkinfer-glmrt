@@ -10184,6 +10184,12 @@ class W4A16TopKSumKernel:
             pre_sp01.append(sp01)
             pre_sp23.append(sp23)
 
+        sg0 = _lane_bit_sign_f32(lane, Int32(1))
+        sg1 = _lane_bit_sign_f32(lane, Int32(2))
+        sg2 = _lane_bit_sign_f32(lane, Int32(4))
+        sg3 = _lane_bit_sign_f32(lane, Int32(8))
+        sg4 = _lane_bit_sign_f32(lane, Int32(16))
+
         cute.arch.griddepcontrol_wait()
 
         if in_bounds != Int32(0):
@@ -10208,7 +10214,9 @@ class W4A16TopKSumKernel:
                 if post_valid != Int32(0):
                     v0, v1 = f16x2_to_f32x2(p01)
                     v2, v3 = f16x2_to_f32x2(p23)
-                    h0, h1, h2, h3 = self._had128_quad(v0, v1, v2, v3, lane)
+                    h0, h1, h2, h3 = self._had128_quad_branchless(
+                        v0, v1, v2, v3, sg0, sg1, sg2, sg3, sg4
+                    )
                     s0, s1 = f16x2_to_f32x2(post_sp01)
                     s2, s3 = f16x2_to_f32x2(post_sp23)
                     hs0 = h0 * s0
