@@ -399,8 +399,9 @@ def _is_ernie55f_sm120_ws_target(
     ws_wire: bool,
     activations: str,
     capability=None,
+    target=(12, 0),
 ) -> bool:
-    """Return whether WS geometry targets SM120 ERNIE 5.5 Flash K4 MUL1 SiTU."""
+    """Return whether WS geometry targets ERNIE 5.5 Flash K4 MUL1 SiTU on ``target``."""
     if compact_weights or row_addresses or ws_wire or activations != "a16":
         return False
     if (
@@ -419,7 +420,7 @@ def _is_ernie55f_sm120_ws_target(
         if not torch.cuda.is_available():
             return False
         capability = tuple(torch.cuda.get_device_capability())
-    return tuple(capability) == (12, 0)
+    return tuple(capability) == tuple(target)
 
 
 class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
@@ -481,6 +482,17 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             ws_wire=self.ws_wire,
             activations=activations,
         )
+        is_ernie55f_sm121 = _is_ernie55f_sm120_ws_target(
+            d,
+            tier0,
+            tier1,
+            compact_weights=compact_weights,
+            row_addresses=self.row_addresses,
+            ws_wire=self.ws_wire,
+            activations=activations,
+            target=(12, 1),
+        )
+        self.ernie_sm121 = is_ernie55f_sm121
         # Dynamic tile claims (a global counter in the zero-initialized
         # workspace, reset by the last CTA): the route blocks of one expert
         # start together, so the follower's weight reads hit L2 instead of
@@ -489,6 +501,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self.ws_dynamic = (
             bool(dynamic_tiles)
             or is_ernie55f_sm120
+            or is_ernie55f_sm121
             or "dyn" in os.environ.get("B12X_WS_EXP", "").split(",")
         )
         self.ws_wire_row = int(self.hidden_size) + int(self.hidden_size) // 32
@@ -537,6 +550,12 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self.ws_m = block
         self.ws_mb = block // 16
         self.ernie_sm120 = is_ernie55f_sm120
+        # A-ring cp.async group hand-off (no LDGSTS -> LDSM racecheck hazard)
+        # and the pipelined K4 MUL1 consumer with its early weight-slot
+        # release (the producer then refills one weight unit ahead of the
+        # input rows). SM121 ERNIE takes both as SM120 ERNIE does; its N tiles
+        # and activation CTA count stay as they were.
+        self.ernie_pipe = is_ernie55f_sm120 or is_ernie55f_sm121
         self.ws_tiles = (tile_fc1, tile_fc2)
         self._ws_set_phase(True)
         self.ws_bits = (int(tier0.trellis_bits), int(tier1.trellis_bits))
@@ -624,6 +643,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         )
         if self.ernie_sm120:
             key += (("ernie_sm120",),)
+        if self.ernie_sm121:
+            key += (("ernie_sm121",),)
         return key + (("row_addresses",),) if self.row_addresses else key
 
     def _ws_set_phase(self, is_fc1: bool):
@@ -1551,7 +1572,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                     get_ptr_as_int64(a_src, src),
                     (row_id >= Int32(0)).to(Int32),
                 )
-        if cutlass.const_expr(self.ernie_sm120):
+        if cutlass.const_expr(self.ernie_pipe):
             cute.arch.cp_async_commit_group()
         else:
             _cp_async_mbar_arrive_noinc(bar)
@@ -1689,7 +1710,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             if row_id < Int32(0):
                 src = Int64(0)
             _cp_async_u32_pred(s_slot + ptid * Int32(4), src_base + src, (row_id >= Int32(0)).to(Int32))
-        if cutlass.const_expr(self.ernie_sm120):
+        if cutlass.const_expr(self.ernie_pipe):
             cute.arch.cp_async_commit_group()
         else:
             _cp_async_mbar_arrive_noinc(bar)
@@ -1729,7 +1750,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                     dst,
                     src_addr,
                 )
-        if cutlass.const_expr(self.ernie_sm120):
+        if cutlass.const_expr(self.ernie_pipe):
             cute.arch.cp_async_commit_group()
         else:
             _cp_async_mbar_arrive_noinc(bar)
@@ -2028,7 +2049,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                             self._ws_load_rows(is_fc1, k_size, rows, packed_route_indices, arb, ptid, live, a_src)
                             prev_arb = arb
         a_arrived = Int32(0)
-        if cutlass.const_expr(self.ernie_sm120):
+        if cutlass.const_expr(self.ernie_pipe):
             if a_issued >= Int32(na):
                 cute.arch.cp_async_wait_group(na - 1)
                 _mbar_arrive(base + a_bar_base)
@@ -2099,7 +2120,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 if blk >= Int32(1):
                     # On ernie_sm120 with pipelined K4, consumers release bc[slot0] at q==3
                     # before a_slot and bc[slot1] at block end, so issue _u=0 first.
-                    bc_iters_before_a = 1 if self.ernie_sm120 else 0
+                    bc_iters_before_a = 1 if self.ernie_pipe else 0
                     for _u in cutlass.range_constexpr(bc_iters_before_a):
                         if ct < total_tiles:
                             fill = bc_issued % Int32(nc)
@@ -2181,7 +2202,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                         )
                 blk += Int32(1)
                 b += Int32(1)
-                if cutlass.const_expr(self.ernie_sm120):
+                if cutlass.const_expr(self.ernie_pipe):
                     if a_arrived < a_issued:
                         if at < total_tiles:
                             cute.arch.cp_async_wait_group(max(0, na - 2))
@@ -2740,7 +2761,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         tid: Int32,
         c_out: cute.Tensor,
     ):
-        use_pipe_k4 = self.ernie_sm120 and not self.ws_a8 and not self.compact_weights
+        use_pipe_k4 = self.ernie_pipe and not self.ws_a8 and not self.compact_weights
         n_acc = 2 * self.ws_mb * 2 * 2 * 4
         iacc = []
         if cutlass.const_expr(self.ws_a8):

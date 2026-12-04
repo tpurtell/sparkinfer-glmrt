@@ -8362,14 +8362,24 @@ def _projection_mixed_tile_config(
             and 10 <= int(token_count) <= 32
         ):
             # ERNIE SM120 TP1/TP2 m16 (SiTU, H=2048, I=1024/2048) keeps K64/N256
-            # so literal cap=16 matches cap=1/80 bitwise without altering SM121
-            # ERNIE controls or non-SiTU models (which retain K128). Callers that
-            # do not forward activation yet pass None.
+            # so literal cap=16 matches cap=1/80 bitwise without altering
+            # non-SiTU models (which retain K128). Callers that do not forward
+            # activation yet pass None.
             if (
                 int(hidden_size) == 2048
                 and int(intermediate_size) in (1024, 2048)
                 and (activation is None or normalize_moe_activation(activation) == "situ")
                 and _current_compute_capability() == (12, 0)
+            ):
+                return (64, 256, 64, 256)
+            # ERNIE SM121 Spark shards (I=512/1024/2048): the same K64/N256
+            # tile, so cap=16 accumulates in the K order of cap=1/80 and takes
+            # the SM121 K4 decode kernel like they do.
+            if (
+                int(hidden_size) == 2048
+                and int(intermediate_size) in (512, 1024, 2048)
+                and (activation is None or normalize_moe_activation(activation) == "situ")
+                and _current_compute_capability() == (12, 1)
             ):
                 return (64, 256, 64, 256)
             return (128, 128, 128, 128)

@@ -2786,7 +2786,19 @@ def compile_mixed_trellis(
             hidden_size, intermediate_size, route_num_experts,
             top_k, compact_weights, tier1_bits,
         )
-        _is_extended_sm121_k4 = _geom_key in _extended_sm121_k4_geoms
+        # ERNIE 5.5 Flash K4 MUL1 SiTU Spark shards (1, 2 and 4 Sparks). The
+        # kernel fixes its launch plan per capacity for this family (see
+        # W4A16MixedTrellisK4Decode.ernie_sm121).
+        _ernie_sm121_k4_geoms = (
+            (2048, 2048, 512, 10, False, 5),
+            (2048, 1024, 512, 10, False, 5),
+            (2048, 512, 512, 10, False, 5),
+        )
+        _is_extended_sm121_k4 = _geom_key in _extended_sm121_k4_geoms or (
+            _geom_key in _ernie_sm121_k4_geoms
+            and str(activation).strip().lower() == "situ"
+            and trellis_codebook == MUL1
+        )
         use_sm121_k4_decode = (
             _k4_decode_override
             if _k4_decode_override is not None

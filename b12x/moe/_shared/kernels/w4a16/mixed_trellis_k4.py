@@ -594,6 +594,18 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             )
         self.max_bits = max(int(self.tier0.trellis_bits), int(self.tier1.trellis_bits))
         self.is_m1_bucket = int(self.size_m) == 1
+        # ERNIE 5.5 Flash K4 MUL1 SiTU Spark shards: every capacity runs the
+        # rot -> FC1 -> act -> FC2 chain at every live row count, so the launch
+        # plan never depends on the live rows.
+        self.ernie_sm121 = bool(
+            int(self.hidden_size) == 2048
+            and int(self.intermediate_size) % 256 == 0
+            and int(self.top_k) == 10
+            and bool(getattr(self.driver, "activation_is_situ", False))
+            and self.tier0.trellis_codebook == MUL1
+            and int(self.tier0.trellis_bits) == 4
+            and int(self.tier1.trellis_bits) in (4, 5)
+        )
         self.persistent_stages = (
             _PERSISTENT_M1_STAGES if self.is_m1_bucket else _PERSISTENT_SMALLM_STAGES
         )
@@ -603,7 +615,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         self.smallm_fc1_tile_n = 64
         self.medm_fc1_tile_n = 128
         self.fc2_tile_n = 128
-        self.has_medm_arm = int(self.size_m) > _K4_SMALLM_MAX_ROWS
+        self.has_medm_arm = self.ernie_sm121 or int(self.size_m) > _K4_SMALLM_MAX_ROWS
         rot_nblk = self.hidden_size // 128
         if self.is_m1_bucket:
             if rot_nblk == 12:
@@ -674,7 +686,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                 self.preserve_parent_shared_words,
                 self.persistent_ctas_per_sm,
             ),
-        )
+        ) + ((("ernie_sm121", 1),) if self.ernie_sm121 else ())
 
     # ------------------------------------------------------------------
     # Host launch entry point (identical ABI to W4A16MixedTrellisKernel)
@@ -800,11 +812,12 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         ws_cap = runtime_sms * Int32(4)
 
         can_persistent = Int32(0)
-        if (
-            active_m <= Int32(_K4_SMALLM_MAX_ROWS)
-            and Int32(_WS_HEADER) + max_live_blocks <= ws_cap
-        ):
-            can_persistent = Int32(1)
+        if cutlass.const_expr(not self.ernie_sm121):
+            if (
+                active_m <= Int32(_K4_SMALLM_MAX_ROWS)
+                and Int32(_WS_HEADER) + max_live_blocks <= ws_cap
+            ):
+                can_persistent = Int32(1)
 
         if can_persistent != Int32(0):
             persistent_ctas = runtime_sms * Int32(self.persistent_ctas_per_sm)
@@ -850,8 +863,9 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             )
         else:
             do_fused_act = Int32(0)
-            if max_live_blocks <= ws_cap:
-                do_fused_act = Int32(1)
+            if cutlass.const_expr(not self.ernie_sm121):
+                if max_live_blocks <= ws_cap:
+                    do_fused_act = Int32(1)
 
             act_units = live_routes * Int32(self.intermediate_size // 128)
             act_ctas = (act_units + Int32(3)) // Int32(4)
@@ -1954,6 +1968,12 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         fold_base = smem_base + Int32(fold_off)
         out_base = smem_base
         out_stride_elem = tile_n + 8
+
+        if cutlass.const_expr(self.ernie_sm121):
+            # The zero line of padded rows aliases fold_off in these tiles:
+            # every warp finishes its last K-slab LDSM before warp_row == 1
+            # writes the fold.
+            cute.arch.sync_threads()
 
         if warp_row == Int32(1):
             for jj in cutlass.range_constexpr(n_frags):

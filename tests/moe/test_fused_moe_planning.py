@@ -471,11 +471,40 @@ def test_projection_mixed_tile_config_ernie_sm120_activation_gate(
             activation="silu",
         ) == (128, 128, 128, 128)
 
+    # SM121 ERNIE Spark shards take the same K64/N256 tile at m16; other
+    # activations and other hidden sizes keep K128.
     monkeypatch.setattr(fused_moe_impl, "_current_compute_capability", lambda: (12, 1))
+    for intermediate in (512, 1024, 2048):
+        for activation in ("situ", None):
+            assert fused_moe_impl._projection_mixed_tile_config(
+                None,
+                hidden_size=2048,
+                intermediate_size=intermediate,
+                token_count=16,
+                direct_topk_routes=False,
+                activation=activation,
+            ) == (64, 256, 64, 256)
+        assert fused_moe_impl._projection_mixed_tile_config(
+            None,
+            hidden_size=2048,
+            intermediate_size=intermediate,
+            token_count=16,
+            direct_topk_routes=False,
+            activation="silu",
+        ) == (128, 128, 128, 128)
+    assert fused_moe_impl._projection_mixed_tile_config(
+        None,
+        hidden_size=1536,
+        intermediate_size=768,
+        token_count=16,
+        direct_topk_routes=False,
+        activation="situ",
+    ) == (128, 128, 128, 128)
+    monkeypatch.setattr(fused_moe_impl, "_current_compute_capability", lambda: (12, 0))
     assert fused_moe_impl._projection_mixed_tile_config(
         None,
         hidden_size=2048,
-        intermediate_size=2048,
+        intermediate_size=512,
         token_count=16,
         direct_topk_routes=False,
         activation="situ",
