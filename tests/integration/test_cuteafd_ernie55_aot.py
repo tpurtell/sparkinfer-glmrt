@@ -1367,6 +1367,198 @@ def test_ernie55_mhc_output_and_router_parity_poison_graph_frozen() -> None:
     assert torch.equal(rwts[:live_rows], wts_e[:live_rows])
 
 
+@torch.inference_mode()
+def test_ernie55_router_fp64_multiscale_ties_invariance_graph() -> None:
+    """Verify FP64 oracle, multi-scale/near-tie/cancellation accuracy, strict bitwise per-row invariance, and CUDA graph replay."""
+    dev = torch.device("cuda")
+    torch.manual_seed(2026)
+    max_rows = 4096
+    p_rtr = compile_ernie55_router_aot()
+
+    def _oracle_fp64(xx, ww0, ww1, bb, ss):
+        l0 = xx.double() @ ww0.double().T
+        l1 = xx.double() @ ww1.double().T
+        raw = torch.sigmoid(l0) + torch.sigmoid(l1)
+        corr = raw + bb.double()[None, :]
+        idx_sorted = torch.argsort(-corr, dim=-1, stable=True)[:, :10]
+        picked = raw.gather(1, idx_sorted)
+        denom = picked.sum(dim=-1, keepdim=True).clamp_min(1e-20)
+        wts = ((picked / denom) * ss.double()[idx_sorted]).float()
+        return idx_sorted.to(torch.int32), wts
+
+    rx = torch.randn((max_rows, 4096), dtype=torch.bfloat16, device=dev) * 0.3
+    rw0 = torch.randn((512, 4096), dtype=torch.float32, device=dev) * 0.05
+    rw1 = torch.randn((512, 4096), dtype=torch.float32, device=dev) * 0.05
+    rbias = torch.randn((512,), dtype=torch.float32, device=dev) * 0.1
+    rscale = torch.randn((512,), dtype=torch.float32, device=dev) * 0.2 + 1.0
+    rids = torch.full((max_rows, 10), -1, dtype=torch.int32, device=dev)
+    rwts = torch.full((max_rows, 10), float("nan"), dtype=torch.float32, device=dev)
+    rscr = torch.empty((p_rtr.scratch_bytes(max_rows)["scratch"] // 4,), dtype=torch.float32, device=dev)
+
+    # Zero-row guard + M=1 bitwise reference + M=4096 FP64 oracle
+    p_rtr.launch(rx, rw0, rw1, rbias, rscale, rids, rwts, rscr, scalars=(0,))
+    torch.cuda.synchronize(dev)
+    assert bool((rids == -1).all()) and bool(torch.isnan(rwts).all())
+
+    p_rtr.launch(rx, rw0, rw1, rbias, rscale, rids, rwts, rscr, scalars=(1,))
+    torch.cuda.synchronize(dev)
+    ref1_ids, ref1_wts = rids[:1].clone(), rwts[:1].clone()
+
+    p_rtr.launch(rx, rw0, rw1, rbias, rscale, rids, rwts, rscr, scalars=(max_rows,))
+    torch.cuda.synchronize(dev)
+    o_ids, o_wts = _oracle_fp64(rx, rw0, rw1, rbias, rscale)
+    assert torch.equal(rids, o_ids)
+    torch.testing.assert_close(rwts, o_wts, atol=1e-6, rtol=1e-6)
+
+    # Bitwise invariance + tail NaN/-1 preservation across every dispatch regime boundary
+    with _frozen("ernie55 router full invariance"):
+        for r in (2, 4, 8, 9, 16, 17, 32, 33, 64, 65, 80, 81, 128, 129, 256, 257, 512, 768, 769, 1024, 2048, 2049, 2752, 4096):
+            rids.fill_(-1)
+            rwts.fill_(float("nan"))
+            rscr.fill_(float("nan"))
+            p_rtr.launch(rx[:r], rw0, rw1, rbias, rscale, rids, rwts, rscr, scalars=(r,))
+            torch.cuda.synchronize(dev)
+            if r < max_rows:
+                assert bool((rids[r:] == -1).all()) and bool(torch.isnan(rwts[r:]).all())
+            assert torch.equal(rids[:1], ref1_ids) and torch.equal(rwts[:1], ref1_wts)
+
+        # Interior row parity against M=1 across all projection regimes
+        for check_row in (17, 65, 129, 257, 513, 1024, 2751):
+            i1 = torch.empty((1, 10), dtype=torch.int32, device=dev)
+            w1 = torch.empty((1, 10), dtype=torch.float32, device=dev)
+            s1 = torch.empty((p_rtr.scratch_bytes(1)["scratch"] // 4,), dtype=torch.float32, device=dev)
+            p_rtr.launch(rx[check_row : check_row + 1].contiguous(), rw0, rw1, rbias, rscale, i1, w1, s1, scalars=(1,))
+            torch.cuda.synchronize(dev)
+            assert torch.equal(i1, rids[check_row : check_row + 1])
+            assert torch.equal(w1, rwts[check_row : check_row + 1])
+
+        # Exact all-equal tie-breaking (including -0.0 vs +0.0) must pick experts 0..9 in order
+        x_tie = torch.zeros((4, 4096), dtype=torch.bfloat16, device=dev)
+        w_tie = torch.zeros((512, 4096), dtype=torch.float32, device=dev)
+        b_tie = torch.full((512,), -1.0, dtype=torch.float32, device=dev)
+        b_tie[1::2] = -1.0  # r + b == 1.0 - 1.0 == +0.0; verify exact tie order across warps
+        s_tie = torch.arange(1, 513, dtype=torch.float32, device=dev)
+        p_rtr.launch(x_tie, w_tie, w_tie, b_tie, s_tie, rids, rwts, rscr, scalars=(4,))
+        torch.cuda.synchronize(dev)
+        expected_tie_ids = torch.arange(10, dtype=torch.int32, device=dev).unsqueeze(0).expand(4, 10)
+        assert torch.equal(rids[:4], expected_tie_ids)
+        torch.testing.assert_close(rwts[:4], s_tie[:10].unsqueeze(0).expand(4, 10) * 0.1, atol=1e-6, rtol=1e-6)
+
+        # Multi-scale (40, 0.3, 1e-3) + adversarial exact/near ties + extreme cancellation (+-40 * (1 + 1e-5))
+        scales_dim = torch.cat([
+            torch.full((1024,), 40.0, device=dev),
+            torch.full((2048,), 0.3, device=dev),
+            torch.full((1024,), 1e-3, device=dev),
+        ])
+        x_ms = (torch.randn(128, 4096, dtype=torch.float32, device=dev) * scales_dim[None, :]).bfloat16()
+        w0_ms = torch.randn(512, 4096, dtype=torch.float32, device=dev) * 0.0015
+        w1_ms = torch.randn(512, 4096, dtype=torch.float32, device=dev) * 0.0015
+        for a, b, eps in [(0, 1, 0.0), (2, 3, 1e-6), (4, 5, 1e-5), (10, 11, 1e-4)]:
+            w0_ms[b] = w0_ms[a] + eps
+            w1_ms[b] = w1_ms[a]
+        bias_ms = torch.randn(512, dtype=torch.float32, device=dev) * 0.1
+        for a, b in [(0, 1), (2, 3), (4, 5), (10, 11)]:
+            bias_ms[b] = bias_ms[a]
+        bias_ms[:16] += 2.0
+        scale_ms = torch.ones(512, dtype=torch.float32, device=dev)
+        for r in (16, 128):
+            p_rtr.launch(x_ms[:r], w0_ms, w1_ms, bias_ms, scale_ms, rids, rwts, rscr, scalars=(r,))
+            torch.cuda.synchronize(dev)
+            ms_ids, ms_wts = _oracle_fp64(x_ms[:r], w0_ms, w1_ms, bias_ms, scale_ms)
+            assert torch.equal(rids[:r], ms_ids)
+            torch.testing.assert_close(rwts[:r], ms_wts, atol=1e-6, rtol=1e-6)
+
+        # Around 2**25 the final FP32 addition collapses two distinct bias
+        # values for any shared raw score in (1, 2). The higher bias must win.
+        rraw = (rx[:1].double() @ rw0.double().T).sigmoid() + (rx[:1].double() @ rw1.double().T).sigmoid()
+        source = int(rraw.argmax())
+        assert 1 < rraw[0, source] < 2
+        cloned0 = rw0[source].expand_as(rw0).contiguous()
+        cloned1 = rw1[source].expand_as(rw1).contiguous()
+        near_bias = torch.full_like(rbias, float(2**25 - 2))
+        near_bias[1::2] = float(2**25)
+        for r in (1, 17, 2049):
+            p_rtr.launch(rx[:r], cloned0, cloned1, near_bias, rscale, rids, rwts, rscr, scalars=(r,))
+            torch.cuda.synchronize(dev)
+            ref_ids, ref_wts = _oracle_fp64(rx[:r], cloned0, cloned1, near_bias, rscale)
+            assert torch.equal(rids[:r], ref_ids)
+            torch.testing.assert_close(rwts[:r], ref_wts, atol=1e-6, rtol=1e-6)
+
+        x_can = torch.randn(64, 4096, dtype=torch.bfloat16, device=dev)
+        x_can[:, :2048] = 40.0
+        x_can[:, 2048:] = -40.0
+        w0_can = torch.ones(512, 4096, dtype=torch.float32, device=dev) + torch.randn(512, 4096, dtype=torch.float32, device=dev) * 1e-5
+        w1_can = torch.ones(512, 4096, dtype=torch.float32, device=dev) + torch.randn(512, 4096, dtype=torch.float32, device=dev) * 1e-5
+        z_bias = torch.zeros(512, dtype=torch.float32, device=dev)
+        o_scale = torch.ones(512, dtype=torch.float32, device=dev)
+        p_rtr.launch(x_can, w0_can, w1_can, z_bias, o_scale, rids, rwts, rscr, scalars=(64,))
+        torch.cuda.synchronize(dev)
+        c_ids, c_wts = _oracle_fp64(x_can, w0_can, w1_can, z_bias, o_scale)
+        assert torch.equal(rids[:64], c_ids)
+        torch.testing.assert_close(rwts[:64], c_wts, atol=1e-6, rtol=1e-6)
+
+        # CUDA graph capture + mutation replay across small (8, 16), mid (256, 512), and prefill (2752)
+        for r in (8, 16, 256, 512, 2752):
+            g = torch.cuda.CUDAGraph()
+            s = torch.cuda.Stream()
+            torch.cuda.synchronize(dev)
+            with torch.cuda.stream(s):
+                with torch.cuda.graph(g, stream=s):
+                    p_rtr.launch(rx[:r], rw0, rw1, rbias, rscale, rids, rwts, rscr, scalars=(r,))
+            rx[:r].copy_(torch.randn((r, 4096), dtype=torch.bfloat16, device=dev) * 0.3)
+            rids.fill_(-1); rwts.fill_(float("nan")); rscr.fill_(float("nan"))
+            g.replay(); torch.cuda.synchronize(dev); g.reset()
+            ie = torch.full_like(rids, -1); we = torch.full_like(rwts, float("nan")); se = torch.empty_like(rscr)
+            p_rtr.launch(rx[:r], rw0, rw1, rbias, rscale, ie, we, se, scalars=(r,))
+            torch.cuda.synchronize(dev)
+            assert torch.equal(rids[:r], ie[:r]) and torch.equal(rwts[:r], we[:r])
+
+    # Back-to-back zero-sync PDL chain: ernie55_mhc_pre (producer) -> ernie55_router (secondary)
+    p_pre = compile_ernie55_mhc_pre_aot()
+    resid_pdl = torch.randn((2752, 4, 4096), dtype=torch.bfloat16, device=dev) * 0.4
+    fn_pdl = torch.randn((4 * 4096, 24), dtype=torch.float32, device=dev) * 0.03
+    sc_pdl = torch.tensor([0.08, 0.05, 0.3], dtype=torch.float32, device=dev)
+    bs_pdl = torch.randn((24,), dtype=torch.float32, device=dev) * 0.3
+    nw_pdl = torch.randn((4096,), dtype=torch.bfloat16, device=dev) * 0.1 + 1.0
+    mhc_post = torch.empty((2752, 4), dtype=torch.float32, device=dev)
+    mhc_comb = torch.empty((2752, 4, 4), dtype=torch.float32, device=dev)
+    mhc_y = torch.empty((2752, 4096), dtype=torch.bfloat16, device=dev)
+    mhc_scr = torch.empty((p_pre.scratch_bytes(2752)["scratch"] // 4,), dtype=torch.float32, device=dev)
+    pdl_stream = torch.cuda.Stream()
+    for r in (1, 16, 80, 128, 512, 2752):
+        # Host-synchronized reference
+        mhc_y.fill_(float("nan")); rids.fill_(-1); rwts.fill_(float("nan"))
+        p_pre.launch(resid_pdl[:r], fn_pdl, sc_pdl, bs_pdl, nw_pdl, mhc_post, mhc_comb, mhc_y, mhc_scr, scalars=(r,))
+        torch.cuda.synchronize(dev)
+        p_rtr.launch(mhc_y[:r], rw0, rw1, rbias, rscale, rids, rwts, rscr, scalars=(r,))
+        torch.cuda.synchronize(dev)
+        ref_pdl_i, ref_pdl_w = rids[:r].clone(), rwts[:r].clone()
+
+        # Zero-sync same-stream PDL chain (3 repeats)
+        with torch.cuda.stream(pdl_stream):
+            for _ in range(3):
+                mhc_y[:r].fill_(float("nan")); rids[:r].fill_(-1); rwts[:r].fill_(float("nan"))
+                p_pre.launch(resid_pdl[:r], fn_pdl, sc_pdl, bs_pdl, nw_pdl, mhc_post, mhc_comb, mhc_y, mhc_scr, scalars=(r,))
+                p_rtr.launch(mhc_y[:r], rw0, rw1, rbias, rscale, rids, rwts, rscr, scalars=(r,))
+        pdl_stream.synchronize()
+        assert torch.equal(rids[:r], ref_pdl_i) and torch.equal(rwts[:r], ref_pdl_w), f"PDL chain mismatch at M={r}"
+
+    # Subnormal sigmoid reciprocal range (logits -88.0 vs -87.875 must stay distinct, not flush to 0)
+    x_sub = torch.zeros((4, 4096), dtype=torch.bfloat16, device=dev)
+    x_sub[:, 0] = 1.0
+    w0_sub = torch.full((512, 4096), -100.0, dtype=torch.float32, device=dev)
+    w0_sub[0, 0] = -88.0
+    w0_sub[1, 0] = -87.875
+    w0_sub[:, 1:] = 0.0
+    w1_sub = torch.zeros((512, 4096), dtype=torch.float32, device=dev)
+    w1_sub[:, 0] = -100.0
+    b_sub = torch.zeros((512,), dtype=torch.float32, device=dev)
+    s_sub = torch.ones((512,), dtype=torch.float32, device=dev)
+    p_rtr.launch(x_sub, w0_sub, w1_sub, b_sub, s_sub, rids, rwts, rscr, scalars=(4,))
+    torch.cuda.synchronize(dev)
+    assert int(rids[0, 0]) == 1 and int(rids[0, 1]) == 0, f"Subnormal sigmoid order mismatch: {rids[0, :4]}"
+
+
 # =============================================================================
 # 9. Layer-7 Unsigned K1 Byte Fixture on GPU & Spec == Decode Bitwise Parity
 # =============================================================================
