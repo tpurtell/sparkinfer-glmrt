@@ -11481,6 +11481,7 @@ def _get_dynamic_kernel(
         and _swap_env is None
         and int(n) % 128 == 64
         and mma_tiler_mn[0] <= 32
+        and mma_tiler_mn[1] == 128
         and not materialize_intermediate
         and not external_route_plan
     )

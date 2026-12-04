@@ -63,6 +63,51 @@ def test_sm121_scatter_and_claim_options_are_forwarded():
     assert not kernel.vector_output_update and not kernel.ordered_work_claims
 
 
+@pytest.mark.parametrize("tile_m", (16, 32))
+def test_tile_n_64_override_falls_back_to_swapped_fc1(monkeypatch, tile_m):
+    from b12x.moe.fused_moe import _impl as moe
+
+    spec = _ACTIVATION_KERNEL_SPECS["silu"]
+    orig_make = type(spec).make_dynamic_kernel
+    captured = {}
+
+    class _StopAfterMakeKernel(RuntimeError):
+        pass
+
+    def record_make_dynamic_kernel(self, **kwargs):
+        kernel = orig_make(self, **kwargs)
+        captured["kwargs"] = kwargs
+        captured["kernel"] = kernel
+        raise _StopAfterMakeKernel()
+
+    monkeypatch.setenv("B12X_DYNAMIC_TILE_MN", f"{tile_m}x64")
+    monkeypatch.setattr(moe, "_DYNAMIC_SWAP_AB_OVERRIDE", None)
+    monkeypatch.setattr(moe, "_current_compute_capability", lambda: (12, 1))
+    monkeypatch.setattr(moe, "_DYNAMIC_KERNEL_CACHE", {})
+    monkeypatch.setattr(type(spec), "make_dynamic_kernel", record_make_dynamic_kernel)
+
+    with pytest.raises(_StopAfterMakeKernel):
+        moe._get_dynamic_kernel(
+            384,
+            16,
+            5120,
+            576,
+            6,
+            96,
+            topk_ids_dtype=torch.int32,
+            fast_math=True,
+            activation="silu",
+            quant_mode="nvfp4",
+            deterministic_output=True,
+            mac_override=48,
+        )
+
+    assert not captured["kwargs"].get("fc1_gate_half_atom", False)
+    assert captured["kwargs"]["swap_ab"] is True
+    assert not captured["kernel"].fc1_gate_half_atom
+    assert captured["kernel"].swap_ab is True
+
+
 @pytest.mark.parametrize(
     "override",
     ({"deterministic_output": False}, {"quant_recipe": "w4a8_mx", "w4a8_repacked": True}),
