@@ -66,7 +66,7 @@ from cutlass import Float32, Int32, Int64
 
 from ._fp8_weights import FP8_DECODE_ROWS, Fp8Projection, check_w8_mode, fp8_only_operands, fp8_operands, projection, \
     w8_scalars
-from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, QwenHybridGeometry, Scalar, compile_program
+from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, Qwen4MoeGeometry, QwenHybridGeometry, Scalar, compile_program, qwen_core_name
 from ._glm_kernels import glm_projection
 from ._glmf_kernels import GlmfKdaConvState
 from ._qwen4_gdn_kernels import (
@@ -217,15 +217,16 @@ class _Gdn:
             if decode is None else bool(decode)
         self.replay_rows = max(int(max_rows), REPLAY_ROWS) if is_decode else REPLAY_ROWS
         self.replay_key = () if self.replay_rows == REPLAY_ROWS else (("replay_rows", self.replay_rows),)
-        self.chunked = None if is_decode or int(max_rows) <= CHUNKED_MIN_ROWS else _GdnChunked(g, max_rows)
+        fixed = isinstance(g, Qwen4MoeGeometry)
+        self.chunked = None if fixed or is_decode or int(max_rows) <= CHUNKED_MIN_ROWS else _GdnChunked(g, max_rows)
         c, v, p = g.gdn_conv_width, g.gdn_value_width, g.gdn_in_width
         self.c, self.v, self.p = c, v, p
         self.fp8 = bool(fp8)
         # w8 ("decode" / "prefill"): FP8-only projections (no BF16 weight operands).
         self.w8 = w8
         if w8 is None:
-            self.in_proj = projection(p, g.hidden, self.fp8)
-            self.o_proj = projection(g.hidden, v, self.fp8)
+            self.in_proj = projection(p, g.hidden, self.fp8, fixed_bf16=fixed)
+            self.o_proj = projection(g.hidden, v, self.fp8, fixed_bf16=fixed)
         else:
             rows = int(max_rows) if prefill else None
             # The block-FP8 (W8A8) GEMM wants whole 128-row blocks; P = 16480 is not.
@@ -428,7 +429,7 @@ def _compile_gdn_w8(g: QwenHybridGeometry, max_rows: int, mode: str,
     )
     scalars = (Scalar("rows"), Scalar("spec")) if spec else w8_scalars(True)
     return compile_program(
-        launch, name="qwen4_gdn", operands=operands, scalars=scalars, key=(max_rows, mode, launch.key()) + (() if norm_dtype == torch.bfloat16 else (str(norm_dtype),)),
+        launch, name=qwen_core_name(g, "gdn"), operands=operands, scalars=scalars, key=(max_rows, mode, launch.key()) + (() if norm_dtype == torch.bfloat16 else (str(norm_dtype),)),
         geometry={"hidden": h, "key_heads": g.gdn_key_heads, "value_heads": heads, "head_dim": g.gdn_head_dim,
                   "max_rows": max_rows, "in_width": p, "eps": g.norm_eps, "fp8_weights": "only", "mode": mode,
                   "fp8_gemv_rows": FP8_DECODE_ROWS if not prefill else 0,
@@ -450,6 +451,8 @@ def compile_qwen4_gdn_aot(g: QwenHybridGeometry = QWEN38_FLASH_NEXT, *, max_rows
     capacities > 64) takes those E4M3 weights and scales in place of the BF16 ones
     (no BF16 weight operand). ``decode=True`` keeps the decode structures (token-sequential
     recurrence and ``max_rows``-row replay record) for wide verify capacities > 64."""
+    if isinstance(g, Qwen4MoeGeometry) and (fp8 or fp8_only is not None or activation != "sigmoid"):
+        raise ValueError("Qwen4 MoE GDN requires checkpoint BF16 projections and sigmoid gating")
     if activation not in ("sigmoid", "silu"):
         raise ValueError("GDN output activation must be sigmoid or silu")
     if norm_dtype not in (torch.bfloat16, torch.float32):
@@ -489,7 +492,7 @@ def compile_qwen4_gdn_aot(g: QwenHybridGeometry = QWEN38_FLASH_NEXT, *, max_rows
         Operand("scratch", torch.uint8, "[qwen4_gdn_scratch_bytes]", "scratch"),
     )
     return compile_program(
-        launch, name="qwen4_gdn", operands=operands,
+        launch, name=qwen_core_name(g, "gdn"), operands=operands,
         scalars=(Scalar("rows"), Scalar("spec")) if spec else (Scalar("rows"),),
         key=(max_rows, launch.key()) + (() if norm_dtype == torch.bfloat16 else (str(norm_dtype),)),
         geometry={"hidden": h, "key_heads": g.gdn_key_heads, "value_heads": heads, "head_dim": g.gdn_head_dim,
@@ -538,7 +541,7 @@ def compile_qwen4_gdn_commit_aot(g: QwenHybridGeometry = QWEN38_FLASH_NEXT, *,
     heads, c = g.gdn_value_heads, g.gdn_conv_width
     record = gdn_replay_layout(g.gdn_key_heads, heads, c, r)["bytes"]
     return compile_program(
-        launch, name="qwen4_gdn_commit",
+        launch, name=qwen_core_name(g, "gdn_commit"),
         operands=(Operand("state", torch.float32, f"[layers,slots,{heads},128,128]", "inout"),
                   Operand("conv_state", torch.bfloat16, f"[layers,slots,3,{c}]", "inout", align=2),
                   Operand("replay", torch.float32, f"[layers,{record // 4}]"),
