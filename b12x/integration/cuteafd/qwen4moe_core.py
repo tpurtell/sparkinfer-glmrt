@@ -1,0 +1,88 @@
+"""Native BF16 nonexpert program inventory for Qwen4-35B-A3B-FP8."""
+
+from dataclasses import replace
+from functools import partial
+
+import cuda.bindings.driver as cuda
+import cutlass
+import cutlass.cute as cute
+from cutlass import Float32, Int32, Int64
+import torch
+
+from . import qwen4, qwen4_attention as attention, qwen4_gdn as gdn
+from ._common import QWEN4_MOE, Operand, Scalar, compile_program
+
+CAPACITIES = (64, 128, 4096)
+KV_SUFFIXES = {"bf16": "", "fp8": "_kv_fp8", "i8": "_kv_i8", "i8:i4": "_kv_i8_i4", "i4": "_kv_i4"}
+MAX_CONTEXT = 1_048_576
+
+
+class _RouterScores:
+    """Vendor BF16 linear result, then promotion to the FP32 softmax input ABI."""
+
+    def __init__(self, g):
+        from b12x.moe._shared.v41_router import _V41RouterScores
+
+        self.projection = _V41RouterScores(g.routed_experts, hidden=g.hidden)
+        self.experts = g.routed_experts
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w: cute.Pointer, logits: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.projection(x, w, logits, rows, stream)
+        self.round_logits(logits).launch(grid=(rows, 1, 1), block=(self.experts, 1, 1), stream=stream)
+
+    @cute.kernel
+    def round_logits(self, logits: cute.Pointer):
+        idx = Int64(cute.arch.block_idx()[0]) * Int64(self.experts) + Int64(cute.arch.thread_idx()[0])
+        values = cute.make_tensor(logits, cute.make_layout(Int64(1 << 40)))
+        values[idx] = Float32(cutlass.BFloat16(values[idx]))
+
+
+def compile_router_scores(g):
+    return compile_program(_RouterScores(g), name="qwen4moe_router_scores",
+        operands=(Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
+                  Operand("w", torch.bfloat16, f"[{g.routed_experts},{g.hidden}]"),
+                  Operand("logits", torch.float32, f"[rows,{g.routed_experts}]", "out")),
+        scalars=(Scalar("rows"),), key=(g,),
+        geometry={"hidden": g.hidden, "experts": g.routed_experts, "top_k": g.top_k,
+                  "logits_rounding": "bf16_before_fp32_softmax"})
+
+
+def program_inventory():
+    """Map the public link names to (capacity, compiler). All inputs here are static."""
+    g = QWEN4_MOE
+    items = {}
+    def add(stem, rows, compiler, **options):
+        items[f"qwen4moe_{stem}"] = (rows, partial(compiler, g, **options))
+
+    for stem in ("hc_pre", "hc_post_pre", "hc_post", "head", "mtp_feedback", "shared", "add"):
+        add(stem, 4096, getattr(qwen4, f"compile_qwen4_{stem}_aot"))
+    add("router_scores", 4096, compile_router_scores)
+    add("ple_fp8", 4096, qwen4.compile_qwen4_ple_aot, fp8=True)
+    add("index_expand", 4096, attention.compile_qwen4_index_expand_aot)
+    for cap in CAPACITIES:
+        decode = cap <= 128
+        if decode:
+            tag = "" if cap == 64 else f"_m{cap}"
+            add(f"ple_commit{tag}", cap, qwen4.compile_qwen4_ple_commit_aot, replay_rows=cap)
+            add(f"gdn_commit{tag}", cap, gdn.compile_qwen4_gdn_commit_aot, replay_rows=cap)
+        add(f"gdn_m{cap}", cap, gdn.compile_qwen4_gdn_aot, max_rows=cap, decode=decode)
+        add(f"attn_projection_m{cap}", cap, attention.compile_qwen4_attn_projection_aot, max_rows=cap)
+        add(f"attn_o_m{cap}", cap, attention.compile_qwen4_attn_o_aot, max_rows=cap)
+        add(f"index_topk_m{cap}", cap, attention.compile_qwen4_index_topk_aot, max_rows=cap, max_context=MAX_CONTEXT)
+        for fmt, tag in KV_SUFFIXES.items():
+            if not decode:
+                add(f"attn_post{tag}", cap, attention.compile_qwen4_attn_post_aot, max_rows=cap, kv_format=fmt)
+            add(f"sparse_gqa{tag}_m{cap}", cap, attention.compile_qwen4_sparse_gqa_aot,
+                max_rows=cap, kv_format=fmt, route="decode" if decode else "prefill")
+    return items
+
+
+def compile_qwen4moe_core(name):
+    """Compile one exact checkpoint operand layout and expose its distinct link name."""
+    try:
+        _, build = program_inventory()[name]
+    except KeyError:
+        raise ValueError(f"no Qwen4 MoE nonexpert export for {name!r}") from None
+    return replace(build(), name=name)

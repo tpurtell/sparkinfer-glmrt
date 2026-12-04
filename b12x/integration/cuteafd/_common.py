@@ -605,6 +605,27 @@ class Qwen4Geometry(QwenHybridGeometry):
 
 
 @dataclass(frozen=True)
+class Qwen4MoeGeometry(Qwen4Geometry):
+    """Official Qwen4-35B-A3B geometry. All nonexpert projections consume BF16 weights."""
+
+    name: str = "qwen4_moe"
+    hidden: int = 2048
+    hc_lowrank: int = 256
+    heads: int = 16
+    gdn_value_heads: int = 32
+    moe_inter: int = 512
+    shared_inter: int = 512
+    routed_experts: int = 256
+    top_k: int = 8
+    ple_dim: int = 2048
+    ple_row_dim: int = 128
+
+
+def qwen_core_name(geometry: QwenHybridGeometry, op: str) -> str:
+    return ("qwen4moe_" if isinstance(geometry, Qwen4MoeGeometry) else "qwen4_") + op
+
+
+@dataclass(frozen=True)
 class QwenDenseGeometry(QwenHybridGeometry):
     """Dense Qwen3.5/3.8 operators with unrestricted full GQA and no indexer."""
 
@@ -645,6 +666,7 @@ QWEN38_27B = QwenDenseGeometry(name="qwen38_27b", hidden=5120, intermediate=1740
 
 
 QWEN38_FLASH_NEXT = Qwen4Geometry()
+QWEN4_MOE = Qwen4MoeGeometry()
 
 
 _TORCH_TO_CUTE = {
@@ -730,8 +752,8 @@ class AotProgram:
         """Byte size of every scratch pointer for ``rows`` (capacity) rows."""
         return {name: int(fn(int(rows))) for name, fn in self.scratch.items()}
 
-    def export_to_c(self, file_path: str, file_name: str, function_prefix: str):
-        pin_aot_host_target()
+    def export_to_c(self, file_path: str, file_name: str, function_prefix: str, *, host_machine: str | None = None):
+        pin_aot_host_target(host_machine)
         return self.compiled.export_to_c(str(file_path), file_name, function_prefix)
 
     def launch(self, *tensors: torch.Tensor, scalars: Sequence[object], stream=None):
