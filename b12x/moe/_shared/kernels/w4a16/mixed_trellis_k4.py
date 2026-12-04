@@ -613,11 +613,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         self.smallm_fc1_tile_n = 64
         self.medm_fc1_tile_n = 128
         self.fc2_tile_n = 128
-        # SM121 ERNIE keeps the persistent kernel for the one-row bucket only. Its cap-16 bucket
-        # runs the rot -> FC1 -> act -> FC2 chain, which is faster from two rows up on cold routes.
-        self.has_medm_arm = int(self.size_m) > _K4_SMALLM_MAX_ROWS or (
-            self.ernie_sm121 and not self.is_m1_bucket
-        )
+        self.has_medm_arm = int(self.size_m) > _K4_SMALLM_MAX_ROWS
         self.wait_nanosleep = 16 if self.ernie_sm121 else 64
         rot_nblk = self.hidden_size // 128
         if self.ernie_sm121:
