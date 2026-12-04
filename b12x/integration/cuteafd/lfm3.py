@@ -7,14 +7,39 @@ The first row of a new request starts with a zeroed state.
 """
 from __future__ import annotations
 
+import math
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+import cutlass.utils as cutlass_utils
 import torch
-from cutlass import BFloat16, Float32, Int32, Int64
+from cutlass import BFloat16, Float32, Int32, Int64, Uint32
+
+from b12x._lib.intrinsics import (
+    cvt_f32x4_to_e4m3x4,
+    div_rn_f32,
+    fabs_f32,
+    fmax_f32,
+    ld_global_nc_v4_u32,
+    ld_global_v4_u32,
+    pack_f32x2_to_bfloat2,
+    rsqrt_approx_ftz_f32,
+    st_global_v4_u32,
+)
+from b12x.attention._shared.gqa_int_cache import (
+    GQA_INT_FORMATS,
+    integer_record_layout,
+    store_int_head_strided32,
+    zero_record_pad,
+)
+from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
 from ._common import Operand, Scalar, compile_program
-from .pointwise import _add, _mul, _sub
+from ._glm_kernels import _bf16, _fp8_scale, _reduction_storage, _warp_max, _warp_sum
+from ._mimo_kernels import LOG2_E
+from ._qwen4_kernels import _sigmoid
+from .pointwise import _add, _mul, _sqrt_rn, _sub, _view
 
 
 class ShortConv:
@@ -295,3 +320,812 @@ def compile_gqa(*, kv_heads: int, fmt: str, max_rows: int, sliding=False, max_sp
         geometry["split_row_capacity"] = max(max_rows, max_splits)
     return compile_program(kernel, name="lfm3_swa" if local else "lfm3_gqa", operands=operands, scalars=scalars,
         key=(kv_heads, fmt, max_rows, sliding, max_splits), geometry=geometry, scratch=scratch)
+
+
+def _validate_norm_params(width: int, eps: float) -> tuple[int, float]:
+    if type(width) is not int or width <= 0 or width % 2048:
+        raise ValueError("LFM3 fused norm width must be a positive multiple of 2048")
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError("LFM3 norm epsilon must be finite and positive")
+    return width, float(eps)
+
+
+@cute.jit
+def _load_bf16x8(address: Int64):
+    u0, u1, u2, u3 = ld_global_v4_u32(address)
+    return (
+        _bf16_lo(u0), _bf16_hi(u0), _bf16_lo(u1), _bf16_hi(u1),
+        _bf16_lo(u2), _bf16_hi(u2), _bf16_lo(u3), _bf16_hi(u3),
+    )
+
+
+@cute.jit
+def _load_nc_bf16x8(address: Int64):
+    u0, u1, u2, u3 = ld_global_nc_v4_u32(address)
+    return (
+        _bf16_lo(u0), _bf16_hi(u0), _bf16_lo(u1), _bf16_hi(u1),
+        _bf16_lo(u2), _bf16_hi(u2), _bf16_lo(u3), _bf16_hi(u3),
+    )
+
+
+@cute.jit
+def _store_bf16x8(address: Int64, v0: Float32, v1: Float32, v2: Float32, v3: Float32,
+                  v4: Float32, v5: Float32, v6: Float32, v7: Float32):
+    st_global_v4_u32(
+        address,
+        pack_f32x2_to_bfloat2(v0, v1),
+        pack_f32x2_to_bfloat2(v2, v3),
+        pack_f32x2_to_bfloat2(v4, v5),
+        pack_f32x2_to_bfloat2(v6, v7),
+    )
+
+
+@cute.jit
+def _sum_sq8(v0: Float32, v1: Float32, v2: Float32, v3: Float32,
+             v4: Float32, v5: Float32, v6: Float32, v7: Float32) -> Float32:
+    s01 = _add(_mul(v0, v0), _mul(v1, v1))
+    s23 = _add(_mul(v2, v2), _mul(v3, v3))
+    s45 = _add(_mul(v4, v4), _mul(v5, v5))
+    s67 = _add(_mul(v6, v6), _mul(v7, v7))
+    return _add(_add(s01, s23), _add(s45, s67))
+
+
+@cute.jit
+def _block_sum_8warps(value: Float32, sums: cute.Tensor, slot: Int32) -> Float32:
+    tidx = Int32(cute.arch.thread_idx()[0])
+    warp = tidx >> Int32(5)
+    lane = tidx & Int32(31)
+    ws = _warp_sum(value)
+    if lane == Int32(0):
+        sums[slot, warp] = ws
+    cute.arch.sync_threads()
+    total = Float32(0.0)
+    for src in cutlass.range_constexpr(8):
+        total = _add(total, sums[slot, src])
+    return total
+
+
+@cute.jit
+def _inv_rms_exact(total: Float32, width: Float32, eps: Float32) -> Float32:
+    variance = div_rn_f32(total, width)
+    return div_rn_f32(Float32(1.0), _sqrt_rn(_add(variance, eps)))
+
+
+class _Lfm3RmsNorm:
+    """Clean 3-pointer vectorized BF16 RMSNorm (round normalized value to BF16 before gamma).
+
+    One 256-thread CTA per row (8 warps, 8 contiguous BF16 values per thread per
+    2048-wide vector). Row-independent reduction guarantees bitwise decode/verify
+    invariance across live batch sizes; ``out`` may alias ``x``.
+    """
+
+    threads = 256
+    warps = 8
+
+    def __init__(self, width: int, eps: float):
+        self.width = int(width)
+        self.eps = float(eps)
+        self.vectors = self.width // (8 * self.threads)
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        if rows > Int32(0):
+            self.kernel(Int64(x.toint()), Int64(weight.toint()), Int64(out.toint())).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(self, x_addr: Int64, w_addr: Int64, out_addr: Int64):
+        row = Int64(cute.arch.block_idx()[0])
+        tidx = Int64(cute.arch.thread_idx()[0])
+        smem = cutlass_utils.SmemAllocator()
+        storage = smem.allocate(_reduction_storage(1, self.warps))
+        sums = storage.sums.get_tensor(cute.make_layout((1, self.warps), stride=(self.warps, 1)))
+
+        row_base = row * Int64(self.width * 2)
+        vals = cute.make_rmem_tensor(cute.make_layout((8 * self.vectors,), stride=(1,)), Float32)
+        sq = Float32(0.0)
+        for v in cutlass.range_constexpr(self.vectors):
+            off = (Int64(v * self.threads) + tidx) * Int64(16)
+            x0, x1, x2, x3, x4, x5, x6, x7 = _load_bf16x8(x_addr + row_base + off)
+            vals[8 * v + 0] = x0
+            vals[8 * v + 1] = x1
+            vals[8 * v + 2] = x2
+            vals[8 * v + 3] = x3
+            vals[8 * v + 4] = x4
+            vals[8 * v + 5] = x5
+            vals[8 * v + 6] = x6
+            vals[8 * v + 7] = x7
+            sq = _add(sq, _sum_sq8(x0, x1, x2, x3, x4, x5, x6, x7))
+
+        total = _block_sum_8warps(sq, sums, Int32(0))
+        inv = _inv_rms_exact(total, Float32(float(self.width)), Float32(self.eps))
+
+        for v in cutlass.range_constexpr(self.vectors):
+            off = (Int64(v * self.threads) + tidx) * Int64(16)
+            w0, w1, w2, w3, w4, w5, w6, w7 = _load_nc_bf16x8(w_addr + off)
+            _store_bf16x8(
+                out_addr + row_base + off,
+                _mul(_bf16(_mul(vals[8 * v + 0], inv)), w0),
+                _mul(_bf16(_mul(vals[8 * v + 1], inv)), w1),
+                _mul(_bf16(_mul(vals[8 * v + 2], inv)), w2),
+                _mul(_bf16(_mul(vals[8 * v + 3], inv)), w3),
+                _mul(_bf16(_mul(vals[8 * v + 4], inv)), w4),
+                _mul(_bf16(_mul(vals[8 * v + 5], inv)), w5),
+                _mul(_bf16(_mul(vals[8 * v + 6], inv)), w6),
+                _mul(_bf16(_mul(vals[8 * v + 7], inv)), w7),
+            )
+
+
+def compile_rms_norm(*, width: int = 2048, eps: float = 1e-5):
+    """Standalone BF16 RMSNorm with a clean 3-pointer ABI (no unused norm slots).
+
+    Rounds ``x * rsqrt(mean(x^2) + eps)`` to BF16 before multiplying by BF16 ``weight``.
+    ``out`` may alias ``x``.
+    """
+    width, eps = _validate_norm_params(width, eps)
+    return compile_program(
+        _Lfm3RmsNorm(width, eps), name="lfm3_rms_norm", operands=(
+            Operand("x", torch.bfloat16, f"[rows,{width}]"),
+            Operand("weight", torch.bfloat16, f"[{width}]"),
+            Operand("out", torch.bfloat16, f"[rows,{width}]", "out"),
+        ), scalars=(Scalar("rows"),), key=(width, eps),
+        geometry={"width": width, "eps": eps, "round_normalized_before_weight": True},
+        doc=_Lfm3RmsNorm.__doc__ or "",
+    )
+
+
+class _Lfm3PostNormResidual:
+    """Fused post-operator/post-FFN RMSNorm + BF16 residual add in one CTA pass.
+
+    Computes ``normed = bf16(bf16(branch * rsqrt(mean(branch^2) + eps)) * post_weight)``
+    and ``hidden_out = bf16(hidden + normed)``. ``hidden_out`` may alias ``hidden``.
+    """
+
+    threads = 256
+    warps = 8
+
+    def __init__(self, width: int, eps: float):
+        self.width = int(width)
+        self.eps = float(eps)
+        self.vectors = self.width // (8 * self.threads)
+
+    @cute.jit
+    def __call__(self, hidden: cute.Pointer, branch: cute.Pointer, post_weight: cute.Pointer,
+                 hidden_out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        if rows > Int32(0):
+            self.kernel(
+                Int64(hidden.toint()), Int64(branch.toint()),
+                Int64(post_weight.toint()), Int64(hidden_out.toint()),
+            ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(self, hidden_addr: Int64, branch_addr: Int64, pw_addr: Int64, out_addr: Int64):
+        row = Int64(cute.arch.block_idx()[0])
+        tidx = Int64(cute.arch.thread_idx()[0])
+        smem = cutlass_utils.SmemAllocator()
+        storage = smem.allocate(_reduction_storage(1, self.warps))
+        sums = storage.sums.get_tensor(cute.make_layout((1, self.warps), stride=(self.warps, 1)))
+
+        row_base = row * Int64(self.width * 2)
+        bvals = cute.make_rmem_tensor(cute.make_layout((8 * self.vectors,), stride=(1,)), Float32)
+        sq = Float32(0.0)
+        for v in cutlass.range_constexpr(self.vectors):
+            off = (Int64(v * self.threads) + tidx) * Int64(16)
+            b0, b1, b2, b3, b4, b5, b6, b7 = _load_bf16x8(branch_addr + row_base + off)
+            bvals[8 * v + 0] = b0
+            bvals[8 * v + 1] = b1
+            bvals[8 * v + 2] = b2
+            bvals[8 * v + 3] = b3
+            bvals[8 * v + 4] = b4
+            bvals[8 * v + 5] = b5
+            bvals[8 * v + 6] = b6
+            bvals[8 * v + 7] = b7
+            sq = _add(sq, _sum_sq8(b0, b1, b2, b3, b4, b5, b6, b7))
+
+        total = _block_sum_8warps(sq, sums, Int32(0))
+        inv = _inv_rms_exact(total, Float32(float(self.width)), Float32(self.eps))
+
+        for v in cutlass.range_constexpr(self.vectors):
+            off = (Int64(v * self.threads) + tidx) * Int64(16)
+            w0, w1, w2, w3, w4, w5, w6, w7 = _load_nc_bf16x8(pw_addr + off)
+            h0, h1, h2, h3, h4, h5, h6, h7 = _load_bf16x8(hidden_addr + row_base + off)
+            _store_bf16x8(
+                out_addr + row_base + off,
+                _add(h0, _bf16(_mul(_bf16(_mul(bvals[8 * v + 0], inv)), w0))),
+                _add(h1, _bf16(_mul(_bf16(_mul(bvals[8 * v + 1], inv)), w1))),
+                _add(h2, _bf16(_mul(_bf16(_mul(bvals[8 * v + 2], inv)), w2))),
+                _add(h3, _bf16(_mul(_bf16(_mul(bvals[8 * v + 3], inv)), w3))),
+                _add(h4, _bf16(_mul(_bf16(_mul(bvals[8 * v + 4], inv)), w4))),
+                _add(h5, _bf16(_mul(_bf16(_mul(bvals[8 * v + 5], inv)), w5))),
+                _add(h6, _bf16(_mul(_bf16(_mul(bvals[8 * v + 6], inv)), w6))),
+                _add(h7, _bf16(_mul(_bf16(_mul(bvals[8 * v + 7], inv)), w7))),
+            )
+
+
+def compile_post_norm_residual(*, width: int = 2048, eps: float = 1e-5):
+    """Fused post-norm + BF16 residual add (``hidden_out = bf16(hidden + rms(branch, post_weight))``).
+
+    Preserves the BF16 materialization boundary between ``post_norm`` and the residual add.
+    ``hidden_out`` may alias ``hidden``.
+    """
+    width, eps = _validate_norm_params(width, eps)
+    return compile_program(
+        _Lfm3PostNormResidual(width, eps), name="lfm3_post_norm_residual", operands=(
+            Operand("hidden", torch.bfloat16, f"[rows,{width}]"),
+            Operand("branch", torch.bfloat16, f"[rows,{width}]"),
+            Operand("post_weight", torch.bfloat16, f"[{width}]"),
+            Operand("hidden_out", torch.bfloat16, f"[rows,{width}]", "out"),
+        ), scalars=(Scalar("rows"),), key=(width, eps),
+        geometry={"width": width, "eps": eps, "round_normalized_before_weight": True},
+        doc=_Lfm3PostNormResidual.__doc__ or "",
+    )
+
+
+class _Lfm3PostNormResidualPreNorm:
+    """Fused post-norm + BF16 residual add + next pre-norm in a single CTA pass.
+
+    Computes ``hidden_out = bf16(hidden + rms(branch, post_weight))`` and
+    ``norm_out = rms(hidden_out, pre_weight)`` while keeping ``hidden_out`` in
+    registers across both reductions. Preserves every intermediate BF16 rounding
+    boundary; ``hidden_out`` may alias ``hidden``.
+    """
+
+    threads = 256
+    warps = 8
+
+    def __init__(self, width: int, eps: float):
+        self.width = int(width)
+        self.eps = float(eps)
+        self.vectors = self.width // (8 * self.threads)
+
+    @cute.jit
+    def __call__(self, hidden: cute.Pointer, branch: cute.Pointer, post_weight: cute.Pointer,
+                 pre_weight: cute.Pointer, hidden_out: cute.Pointer, norm_out: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        if rows > Int32(0):
+            self.kernel(
+                Int64(hidden.toint()), Int64(branch.toint()),
+                Int64(post_weight.toint()), Int64(pre_weight.toint()),
+                Int64(hidden_out.toint()), Int64(norm_out.toint()),
+            ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(self, hidden_addr: Int64, branch_addr: Int64, pw_addr: Int64,
+               pre_w_addr: Int64, hidden_out_addr: Int64, norm_out_addr: Int64):
+        row = Int64(cute.arch.block_idx()[0])
+        tidx = Int64(cute.arch.thread_idx()[0])
+        smem = cutlass_utils.SmemAllocator()
+        storage = smem.allocate(_reduction_storage(2, self.warps))
+        sums = storage.sums.get_tensor(cute.make_layout((2, self.warps), stride=(self.warps, 1)))
+
+        row_base = row * Int64(self.width * 2)
+        vals = cute.make_rmem_tensor(cute.make_layout((8 * self.vectors,), stride=(1,)), Float32)
+        sq_post = Float32(0.0)
+        for v in cutlass.range_constexpr(self.vectors):
+            off = (Int64(v * self.threads) + tidx) * Int64(16)
+            b0, b1, b2, b3, b4, b5, b6, b7 = _load_bf16x8(branch_addr + row_base + off)
+            vals[8 * v + 0] = b0
+            vals[8 * v + 1] = b1
+            vals[8 * v + 2] = b2
+            vals[8 * v + 3] = b3
+            vals[8 * v + 4] = b4
+            vals[8 * v + 5] = b5
+            vals[8 * v + 6] = b6
+            vals[8 * v + 7] = b7
+            sq_post = _add(sq_post, _sum_sq8(b0, b1, b2, b3, b4, b5, b6, b7))
+
+        total_post = _block_sum_8warps(sq_post, sums, Int32(0))
+        inv_post = _inv_rms_exact(total_post, Float32(float(self.width)), Float32(self.eps))
+
+        sq_pre = Float32(0.0)
+        for v in cutlass.range_constexpr(self.vectors):
+            off = (Int64(v * self.threads) + tidx) * Int64(16)
+            w0, w1, w2, w3, w4, w5, w6, w7 = _load_nc_bf16x8(pw_addr + off)
+            h0, h1, h2, h3, h4, h5, h6, h7 = _load_bf16x8(hidden_addr + row_base + off)
+            u0 = _bf16(_add(h0, _bf16(_mul(_bf16(_mul(vals[8 * v + 0], inv_post)), w0))))
+            u1 = _bf16(_add(h1, _bf16(_mul(_bf16(_mul(vals[8 * v + 1], inv_post)), w1))))
+            u2 = _bf16(_add(h2, _bf16(_mul(_bf16(_mul(vals[8 * v + 2], inv_post)), w2))))
+            u3 = _bf16(_add(h3, _bf16(_mul(_bf16(_mul(vals[8 * v + 3], inv_post)), w3))))
+            u4 = _bf16(_add(h4, _bf16(_mul(_bf16(_mul(vals[8 * v + 4], inv_post)), w4))))
+            u5 = _bf16(_add(h5, _bf16(_mul(_bf16(_mul(vals[8 * v + 5], inv_post)), w5))))
+            u6 = _bf16(_add(h6, _bf16(_mul(_bf16(_mul(vals[8 * v + 6], inv_post)), w6))))
+            u7 = _bf16(_add(h7, _bf16(_mul(_bf16(_mul(vals[8 * v + 7], inv_post)), w7))))
+            _store_bf16x8(hidden_out_addr + row_base + off, u0, u1, u2, u3, u4, u5, u6, u7)
+            vals[8 * v + 0] = u0
+            vals[8 * v + 1] = u1
+            vals[8 * v + 2] = u2
+            vals[8 * v + 3] = u3
+            vals[8 * v + 4] = u4
+            vals[8 * v + 5] = u5
+            vals[8 * v + 6] = u6
+            vals[8 * v + 7] = u7
+            sq_pre = _add(sq_pre, _sum_sq8(u0, u1, u2, u3, u4, u5, u6, u7))
+
+        total_pre = _block_sum_8warps(sq_pre, sums, Int32(1))
+        inv_pre = _inv_rms_exact(total_pre, Float32(float(self.width)), Float32(self.eps))
+
+        for v in cutlass.range_constexpr(self.vectors):
+            off = (Int64(v * self.threads) + tidx) * Int64(16)
+            w0, w1, w2, w3, w4, w5, w6, w7 = _load_nc_bf16x8(pre_w_addr + off)
+            _store_bf16x8(
+                norm_out_addr + row_base + off,
+                _mul(_bf16(_mul(vals[8 * v + 0], inv_pre)), w0),
+                _mul(_bf16(_mul(vals[8 * v + 1], inv_pre)), w1),
+                _mul(_bf16(_mul(vals[8 * v + 2], inv_pre)), w2),
+                _mul(_bf16(_mul(vals[8 * v + 3], inv_pre)), w3),
+                _mul(_bf16(_mul(vals[8 * v + 4], inv_pre)), w4),
+                _mul(_bf16(_mul(vals[8 * v + 5], inv_pre)), w5),
+                _mul(_bf16(_mul(vals[8 * v + 6], inv_pre)), w6),
+                _mul(_bf16(_mul(vals[8 * v + 7], inv_pre)), w7),
+            )
+
+
+def compile_post_norm_residual_pre_norm(*, width: int = 2048, eps: float = 1e-5):
+    """Fused sandwich-norm transition: post-norm + BF16 residual add + next pre-norm.
+
+    Replaces three consecutive pointwise launches at both the operator->FFN and
+    FFN->next-operator boundaries while preserving every BF16 rounding step.
+    ``hidden_out`` may alias ``hidden``.
+    """
+    width, eps = _validate_norm_params(width, eps)
+    return compile_program(
+        _Lfm3PostNormResidualPreNorm(width, eps), name="lfm3_post_norm_residual_pre_norm", operands=(
+            Operand("hidden", torch.bfloat16, f"[rows,{width}]"),
+            Operand("branch", torch.bfloat16, f"[rows,{width}]"),
+            Operand("post_weight", torch.bfloat16, f"[{width}]"),
+            Operand("pre_weight", torch.bfloat16, f"[{width}]"),
+            Operand("hidden_out", torch.bfloat16, f"[rows,{width}]", "out"),
+            Operand("norm_out", torch.bfloat16, f"[rows,{width}]", "out"),
+        ), scalars=(Scalar("rows"),), key=(width, eps),
+        geometry={"width": width, "eps": eps, "round_normalized_before_weight": True},
+        doc=_Lfm3PostNormResidualPreNorm.__doc__ or "",
+    )
+
+
+class _QkvPostCore:
+    """Fused GQA Q/K per-head RMSNorm + split-half partial/full RoPE + KV cache store.
+
+    One warp per ``(row, head_item)`` where items ``0..heads-1`` own query heads
+    (and optional gate-logit extraction on lane 0) and items ``heads..heads+kv_heads-1``
+    own KV heads. Each lane ``l`` holds strided-32 dims ``l, l+32, l+64, l+96``,
+    so split-half RoPE pairs ``(l, l+64)`` and ``(l+32, l+96)`` live in the same
+    lane (zero shuffles, zero shared memory) and match the strided-32 K1 integer
+    packer layout directly. All row, position, and pool slot offsets are Int64.
+    """
+
+    def __init__(self, kv_heads: int, fmt: str, active_pairs: int, with_gate: bool, eps: float):
+        self.kv_heads = int(kv_heads)
+        self.heads = 4 * self.kv_heads
+        self.fmt = fmt
+        self.active_pairs = int(active_pairs)
+        self.with_gate = bool(with_gate)
+        self.eps = float(eps)
+        self.record_bytes = _gqa_record(self.kv_heads, fmt)
+        self.int_layout = (
+            integer_record_layout(self.kv_heads, 128, 128, fmt)
+            if fmt in GQA_INT_FORMATS else None
+        )
+        self.k_offset = self.heads * 128
+        self.v_offset = (self.heads + self.kv_heads) * 128
+        self.gate_offset = (self.heads + 2 * self.kv_heads) * 128
+        self.in_width = self.gate_offset + (self.heads if self.with_gate else 0)
+
+    @cute.jit
+    def _norm_rope_head128(self, src_t: cute.Tensor, src_base: Int64, weight_t: cute.Tensor,
+                           cos_t: cute.Tensor, sin_t: cute.Tensor, pos: Int64,
+                           lane: Int32, vals: cute.Tensor):
+        squares = Float32(0.0)
+        for j in cutlass.range_constexpr(4):
+            dim = Int64(j * 32) + Int64(lane)
+            v = Float32(src_t[src_base + dim])
+            vals[j] = v
+            squares = _add(squares, _mul(v, v))
+        squares = _warp_sum(squares)
+        inv = rsqrt_approx_ftz_f32(_add(div_rn_f32(squares, Float32(128.0)), Float32(self.eps)))
+        for j in cutlass.range_constexpr(4):
+            dim = Int64(j * 32) + Int64(lane)
+            normed = _bf16(_mul(vals[j], inv))
+            vals[j] = _bf16(_mul(normed, Float32(weight_t[dim])))
+        if pos >= Int64(0):
+            c0 = Float32(cos_t[pos * Int64(64) + Int64(lane)])
+            s0 = Float32(sin_t[pos * Int64(64) + Int64(lane)])
+            re0, im0 = vals[0], vals[2]
+            vals[0] = _bf16(_sub(_mul(re0, c0), _mul(im0, s0)))
+            vals[2] = _bf16(_add(_mul(re0, s0), _mul(im0, c0)))
+            if cutlass.const_expr(self.active_pairs == 64):
+                c1 = Float32(cos_t[pos * Int64(64) + Int64(32) + Int64(lane)])
+                s1 = Float32(sin_t[pos * Int64(64) + Int64(32) + Int64(lane)])
+                re1, im1 = vals[1], vals[3]
+                vals[1] = _bf16(_sub(_mul(re1, c1), _mul(im1, s1)))
+                vals[3] = _bf16(_add(_mul(re1, s1), _mul(im1, c1)))
+
+    @cute.jit
+    def _store_fp8_strided32(self, vals: cute.Tensor, payload_addr: Int64,
+                             scale_addr: Int64, lane: Int32):
+        amax = Float32(0.0)
+        for j in cutlass.range_constexpr(4):
+            amax = fmax_f32(amax, fabs_f32(vals[j]))
+        scale = _fp8_scale(_warp_max(amax))
+        inverse = div_rn_f32(Float32(1.0), scale)
+        if lane == Int32(0):
+            scales = cute.make_ptr(Float32, scale_addr, cute.AddressSpace.gmem, assumed_align=4)
+            scales[0] = scale
+        words = cute.make_tensor(
+            cute.make_ptr(Uint32, payload_addr, cute.AddressSpace.gmem, assumed_align=4),
+            cute.make_layout((32,)),
+        )
+        for j in cutlass.range_constexpr(4):
+            v0 = _mul(vals[j], inverse)
+            v1 = cute.arch.shuffle_sync_bfly(v0, offset=1)
+            v2 = cute.arch.shuffle_sync_bfly(v0, offset=2)
+            v3 = cute.arch.shuffle_sync_bfly(v1, offset=2)
+            if (lane & Int32(3)) == Int32(0):
+                words[(lane + Int32(j * 32)) >> Int32(2)] = cvt_f32x4_to_e4m3x4(v0, v1, v2, v3)
+
+    @cute.kernel
+    def kernel(self, src: cute.Pointer, q_weight: cute.Pointer, k_weight: cute.Pointer,
+               cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer,
+               slots: cute.Pointer, query: cute.Pointer, cache: cute.Pointer,
+               gate: cute.Pointer):
+        row = Int64(cute.arch.block_idx()[0])
+        item = Int32(cute.arch.block_idx()[1])
+        lane = Int32(cute.arch.thread_idx()[0])
+
+        src_t = _view(src)
+        cos_t, sin_t = _view(cos), _view(sin)
+        pos = Int64(_view(positions)[row])
+        row_base = row * Int64(self.in_width)
+
+        if item < Int32(self.heads):
+            h = Int64(item)
+            vals = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
+            self._norm_rope_head128(
+                src_t, row_base + h * Int64(128), _view(q_weight),
+                cos_t, sin_t, pos, lane, vals,
+            )
+            query_t = _view(query)
+            dst_base = (row * Int64(self.heads) + h) * Int64(128)
+            for j in cutlass.range_constexpr(4):
+                query_t[dst_base + Int64(j * 32) + Int64(lane)] = BFloat16(vals[j])
+            if cutlass.const_expr(self.with_gate):
+                if lane == Int32(0):
+                    _view(gate)[row * Int64(self.heads) + h] = src_t[row_base + Int64(self.gate_offset) + h]
+        else:
+            slot = Int64(_view(slots)[row])
+            if slot >= Int64(0):
+                kh = item - Int32(self.heads)
+                kh64 = Int64(kh)
+                k_vals = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
+                self._norm_rope_head128(
+                    src_t, row_base + Int64(self.k_offset) + kh64 * Int64(128), _view(k_weight),
+                    cos_t, sin_t, pos, lane, k_vals,
+                )
+                v_vals = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
+                v_base = row_base + Int64(self.v_offset) + kh64 * Int64(128)
+                for j in cutlass.range_constexpr(4):
+                    v_vals[j] = Float32(src_t[v_base + Int64(j * 32) + Int64(lane)])
+                record = Int64(cache.toint()) + slot * Int64(self.record_bytes)
+                if cutlass.const_expr(self.int_layout is not None):
+                    store_int_head_strided32(k_vals, record, kh, lane, self.int_layout, True)
+                    store_int_head_strided32(v_vals, record, kh, lane, self.int_layout, False)
+                    if kh == Int32(0):
+                        zero_record_pad(record, lane, self.int_layout)
+                elif cutlass.const_expr(self.fmt == "fp8"):
+                    scale_base = record + Int64(2 * self.kv_heads * 128)
+                    self._store_fp8_strided32(
+                        k_vals, record + kh64 * Int64(128), scale_base + kh64 * Int64(4), lane,
+                    )
+                    self._store_fp8_strided32(
+                        v_vals,
+                        record + Int64(self.kv_heads * 128) + kh64 * Int64(128),
+                        scale_base + Int64(self.kv_heads * 4) + kh64 * Int64(4),
+                        lane,
+                    )
+                else:
+                    cache_t = _view(cache)
+                    dst = slot * Int64(2 * self.kv_heads * 128) + kh64 * Int64(128)
+                    v_stride = Int64(self.kv_heads * 128)
+                    for j in cutlass.range_constexpr(4):
+                        at = dst + Int64(j * 32) + Int64(lane)
+                        cache_t[at] = BFloat16(k_vals[j])
+                        cache_t[at + v_stride] = BFloat16(v_vals[j])
+
+
+class _QkvgPost:
+    def __init__(self, kv_heads: int, fmt: str, active_pairs: int, eps: float):
+        self.core = _QkvPostCore(kv_heads, fmt, active_pairs, True, eps)
+
+    @cute.jit
+    def __call__(self, qkvg: cute.Pointer, q_weight: cute.Pointer, k_weight: cute.Pointer,
+                 cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer,
+                 slots: cute.Pointer, query: cute.Pointer, cache: cute.Pointer,
+                 gate: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        if rows > Int32(0):
+            self.core.kernel(
+                qkvg, q_weight, k_weight, cos, sin, positions, slots, query, cache, gate,
+            ).launch(grid=(rows, self.core.heads + self.core.kv_heads, 1), block=(32, 1, 1), stream=stream)
+
+
+class _QkvPost:
+    def __init__(self, kv_heads: int, fmt: str, active_pairs: int, eps: float):
+        self.core = _QkvPostCore(kv_heads, fmt, active_pairs, False, eps)
+
+    @cute.jit
+    def __call__(self, qkv: cute.Pointer, q_weight: cute.Pointer, k_weight: cute.Pointer,
+                 cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer,
+                 slots: cute.Pointer, query: cute.Pointer, cache: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        if rows > Int32(0):
+            # Gate branch is eliminated at compile time (with_gate=False); query is never used as gate.
+            self.core.kernel(
+                qkv, q_weight, k_weight, cos, sin, positions, slots, query, cache, query,
+            ).launch(grid=(rows, self.core.heads + self.core.kv_heads, 1), block=(32, 1, 1), stream=stream)
+
+
+def compile_qkv_post(*, kv_heads: int, fmt: str, active_pairs: int,
+                     with_gate: bool = True, eps: float = 1e-5):
+    """Fused GQA Q/K RMSNorm + split-half partial/full RoPE + KV cache store (+ gate extract).
+
+    Replaces ``q_norm``, ``k_norm``, ``q_rotary``, ``k_rotary``, and ``kv_pack`` in one
+    warp-per-head launch. ``qkv``/``qkvg`` and ``query`` must be disjoint. Negative
+    ``positions`` bypass RoPE; negative ``slots`` skip KV cache writes.
+    """
+    size = _gqa_record(kv_heads, fmt)
+    if active_pairs not in (32, 64):
+        raise ValueError("LFM3 active_pairs must be 32 (full) or 64 (sliding)")
+    if not isinstance(with_gate, bool):
+        raise ValueError("with_gate must be boolean")
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError("LFM3 norm epsilon must be finite and positive")
+    heads = 4 * kv_heads
+    in_width = (heads + 2 * kv_heads) * 128 + (heads if with_gate else 0)
+    cache_dtype = torch.bfloat16 if fmt == "bf16" else torch.uint8
+    cache_shape = f"[slots,{2 * kv_heads * 128}]" if fmt == "bf16" else f"[slots,{size}]"
+    launch = _QkvgPost(kv_heads, fmt, active_pairs, eps) if with_gate else _QkvPost(kv_heads, fmt, active_pairs, eps)
+    operands = (
+        Operand("qkvg" if with_gate else "qkv", torch.bfloat16, f"[rows,{in_width}]"),
+        Operand("q_weight", torch.bfloat16, "[128]"),
+        Operand("k_weight", torch.bfloat16, "[128]"),
+        Operand("cos", torch.bfloat16, "[positions,64]"),
+        Operand("sin", torch.bfloat16, "[positions,64]"),
+        Operand("positions", torch.int64, "[rows]", align=8),
+        Operand("slots", torch.int64, "[rows]", align=8),
+        Operand("query", torch.bfloat16, f"[rows,{heads},128]", "out"),
+        Operand("cache", cache_dtype, cache_shape, "inout"),
+    )
+    if with_gate:
+        operands += (Operand("gate", torch.bfloat16, f"[rows,{heads}]", "out"),)
+    geometry = {
+        "heads": heads, "kv_heads": kv_heads, "head_dim": 128, "in_width": in_width,
+        "active_pairs": active_pairs, "pair_stride": 64, "eps": float(eps),
+        "round_normalized_before_weight": True, "kv_format": fmt,
+        "record_bytes": size, "with_gate": with_gate,
+    }
+    return compile_program(
+        launch, name="lfm3_qkvg_post" if with_gate else "lfm3_qkv_post",
+        operands=operands, scalars=(Scalar("rows"),),
+        key=(kv_heads, fmt, active_pairs, with_gate, float(eps)),
+        geometry=geometry, doc=_QkvPostCore.__doc__ or "",
+    )
+
+
+class _GatedSplitMerge:
+    """Split-KV merge fused with headwise BF16 sigmoid output gating."""
+
+    def __init__(self, *, heads: int, v_head: int = 128):
+        self.heads = int(heads)
+        self.v_head = int(v_head)
+
+    @cute.jit
+    def __call__(self, partial_out: cute.Pointer, partial_lse: cute.Pointer,
+                 gate: cute.Pointer, out: cute.Pointer, rows: Int32,
+                 splits: Int32, stream: cuda.CUstream):
+        self.kernel(partial_out, partial_lse, gate, out, splits).launch(
+            grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(self, partial_out: cute.Pointer, partial_lse: cute.Pointer,
+               gate: cute.Pointer, out: cute.Pointer, splits: Int32):
+        head_i, row_i, _ = cute.arch.block_idx()
+        dim = Int64(cute.arch.thread_idx()[0])
+        head, row = Int64(head_i), Int64(row_i)
+        lse = _view(partial_lse)
+        po = _view(partial_out)
+        g = _view(gate)
+        o = _view(out)
+
+        top = Float32(-Float32.inf)
+        for s in cutlass.range(splits, unroll=1):
+            value = Float32(lse[(row * Int64(splits) + Int64(s)) * Int64(self.heads) + head])
+            if value > top:
+                top = value
+        total = Float32(0.0)
+        acc = Float32(0.0)
+        for s in cutlass.range(splits, unroll=1):
+            value = Float32(lse[(row * Int64(splits) + Int64(s)) * Int64(self.heads) + head])
+            if value > -Float32.inf:
+                w = cute.math.exp2((value - top) * Float32(LOG2_E), fastmath=False)
+                total = total + w
+                acc = acc + w * Float32(po[((row * Int64(splits) + Int64(s)) * Int64(self.heads) + head)
+                                           * Int64(self.v_head) + dim])
+        result = Float32(0.0)
+        if total > Float32(0.0):
+            result = acc / total
+        attn_bf16 = _bf16(result)
+        gate_bf16 = _bf16(_sigmoid(Float32(g[row * Int64(self.heads) + head])))
+        o[(row * Int64(self.heads) + head) * Int64(self.v_head) + dim] = _mul(attn_bf16, gate_bf16).to(BFloat16)
+
+
+class _SlidingCommitAndGate:
+    """Fused SWA ring commit (with runtime ring stride) and vectorized headwise sigmoid gating."""
+
+    threads = 128
+
+    def __init__(self, *, heads: int, record_bytes: int):
+        self.heads = int(heads)
+        self.record_bytes = int(record_bytes)
+        if self.record_bytes % 16:
+            raise ValueError("records must be whole 16-byte vectors")
+        self.record_vectors = self.record_bytes // 16
+        # Each 128-dim BF16 head is 16 128-bit vectors (8 BF16 elements per vector).
+        self.gate_vectors = self.heads * 16
+
+    @cute.jit
+    def __call__(self, kv_step: cute.Pointer, ring: cute.Pointer, ring_slots: cute.Pointer,
+                 seq_first: cute.Pointer, gate: cute.Pointer, out: cute.Pointer,
+                 rows: Int32, ring_rows: Int32, stream: cuda.CUstream):
+        self.kernel(kv_step, ring, ring_slots, seq_first, gate, out, rows, ring_rows).launch(
+            grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(self, kv_step: cute.Pointer, ring: cute.Pointer, ring_slots: cute.Pointer,
+               seq_first: cute.Pointer, gate: cute.Pointer, out: cute.Pointer,
+               rows: Int32, ring_rows: Int32):
+        row = Int64(cute.arch.block_idx()[0])
+        tidx = Int64(cute.arch.thread_idx()[0])
+
+        first = _view(seq_first)
+        slots = _view(ring_slots)
+        later = row + Int64(ring_rows)
+        later_first = Int64(-1)
+        if later < Int64(rows):
+            later_first = Int64(first[later])
+        slot = Int64(slots[row])
+        if (later_first != Int64(first[row])) & (slot >= Int64(0)):
+            src = Int64(kv_step.toint()) + row * Int64(self.record_bytes)
+            dst = Int64(ring.toint()) + slot * Int64(self.record_bytes)
+            for it in cutlass.range_constexpr((self.record_vectors + self.threads - 1) // self.threads):
+                v = Int64(it * self.threads) + tidx
+                if v < Int64(self.record_vectors):
+                    w0, w1, w2, w3 = ld_global_v4_u32(src + v * Int64(16))
+                    st_global_v4_u32(dst + v * Int64(16), w0, w1, w2, w3)
+
+        gate_t = _view(gate)
+        out_row = Int64(out.toint()) + row * Int64(self.heads * 128 * 2)
+        for it in cutlass.range_constexpr((self.gate_vectors + self.threads - 1) // self.threads):
+            vec = Int64(it * self.threads) + tidx
+            if vec < Int64(self.gate_vectors):
+                head_idx = vec >> Int64(4)
+                g_val = _bf16(_sigmoid(Float32(gate_t[row * Int64(self.heads) + head_idx])))
+                at = out_row + vec * Int64(16)
+                x0, x1, x2, x3, x4, x5, x6, x7 = _load_bf16x8(at)
+                _store_bf16x8(
+                    at,
+                    _mul(x0, g_val), _mul(x1, g_val), _mul(x2, g_val), _mul(x3, g_val),
+                    _mul(x4, g_val), _mul(x5, g_val), _mul(x6, g_val), _mul(x7, g_val),
+                )
+
+
+class _FullGqaGated:
+    def __init__(self, attention, heads: int):
+        self.attention = attention
+        self.merge = _GatedSplitMerge(heads=heads, v_head=128)
+        self.heads = int(heads)
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, cache: cute.Pointer, positions: cute.Pointer,
+                 pages: cute.Pointer, gate: cute.Pointer, out: cute.Pointer,
+                 scratch: cute.Pointer, rows: Int32, table_stride: Int32,
+                 splits: Int32, stream: cuda.CUstream):
+        if rows > Int32(0):
+            addr = Int64(scratch.toint())
+            uv_bytes = Int64(rows) * Int64(splits) * Int64(self.heads * 128 * 4)
+            uv = cute.make_ptr(Float32, addr, cute.AddressSpace.gmem, assumed_align=16)
+            lse = cute.make_ptr(
+                Float32, addr + ((uv_bytes + Int64(1023)) // Int64(1024)) * Int64(1024),
+                cute.AddressSpace.gmem, assumed_align=16,
+            )
+            self.attention(q, cache, cache, positions, pages, pages, pages, q, out, uv, lse,
+                           rows, table_stride, splits, stream)
+            self.merge(uv, lse, gate, out, rows, splits, stream)
+
+
+class _SlidingGqaGated:
+    def __init__(self, attention, record_bytes: int, heads: int):
+        self.attention = attention
+        self.commit_and_gate = _SlidingCommitAndGate(heads=heads, record_bytes=record_bytes)
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, step: cute.Pointer, ring: cute.Pointer,
+                 positions: cute.Pointer, ring_slots: cute.Pointer, first: cute.Pointer,
+                 gate: cute.Pointer, out: cute.Pointer, rows: Int32,
+                 ring_rows: Int32, stream: cuda.CUstream):
+        if rows > Int32(0):
+            dummy = cute.make_ptr(Float32, Int64(out.toint()), cute.AddressSpace.gmem, assumed_align=16)
+            self.attention(q, ring, step, positions, first, ring_slots, first, q, out, dummy, dummy,
+                           rows, ring_rows, Int32(1), stream)
+            self.commit_and_gate(step, ring, ring_slots, first, gate, out, rows, ring_rows, stream)
+
+
+def compile_gqa_gated(*, kv_heads: int, fmt: str, max_rows: int, sliding: bool = False,
+                      max_splits: int = 32):
+    """Paged GQA or window-256 SWA attention with fused headwise BF16 sigmoid output gating.
+
+    Full attention folds ``bf16(out * bf16(sigmoid(gate)))`` directly into split-KV merge
+    (eliminating the separate gate launch and extra global output round-trip). Sliding
+    attention folds headwise gating into the ring-commit launch with runtime ``ring_rows``.
+    """
+    from ._mimo_kernels import MAX_SPLITS, MimoGqaAttention
+    size = _gqa_record(kv_heads, fmt)
+    local = bool(sliding)
+    if not 1 <= max_rows <= 2**31 - 1 or not 1 <= max_splits <= MAX_SPLITS:
+        raise ValueError("invalid LFM3 attention capacity")
+    if local and fmt not in ("bf16", "fp8", "i8"):
+        raise ValueError("unsupported LFM3 ring extent or format")
+    heads = 4 * kv_heads
+    fp8 = fmt == "fp8"
+    integer = fmt not in ("fp8", "bf16")
+    attention = MimoGqaAttention(
+        heads=heads, kv_heads=kv_heads, tokens=1, window=256 if local else 0,
+        paged=not local, sink=False, direct=local, softmax_scale=128**-0.5,
+        page_rows=64, ring_rows=0 if local else 256,
+        head=128, v_head=128, kv8="e4m3" if fp8 else None,
+        kv_group=64 if integer else 0, kv_int=fmt if integer else None,
+    )
+    dtype = torch.bfloat16 if fmt == "bf16" else torch.uint8
+    width = 256 * kv_heads if fmt == "bf16" else size
+    q = Operand("q", torch.bfloat16, f"[rows,{heads},128]")
+    gate = Operand("gate", torch.bfloat16, f"[rows,{heads}]")
+    out = Operand("out", torch.bfloat16, f"[rows,{heads},128]", "out")
+    pos = Operand("positions", torch.int64, "[rows]", align=8)
+    scalars = (Scalar("rows"),)
+    geometry = {
+        "heads": heads, "kv_heads": kv_heads, "head_dim": 128, "kv_format": fmt,
+        "record_bytes": size, "max_rows": max_rows, "page_rows": 64,
+        "window": 256 if local else 0, "gated": True,
+    }
+    if local:
+        kernel = _SlidingGqaGated(attention, size, heads)
+        operands = (
+            q, Operand("step", dtype, f"[rows,{width}]"),
+            Operand("ring", dtype, f"[slots*ring_rows,{width}]", "inout"),
+            pos, Operand("ring_slots", torch.int64, "[rows]", align=8),
+            Operand("first", torch.int32, "[rows]", align=4), gate, out,
+        )
+        scratch = {}
+        geometry["runtime_ring_stride"] = True
+        scalars += (Scalar("ring_rows"),)
+    else:
+        kernel = _FullGqaGated(attention, heads)
+        operands = (
+            q, Operand("cache", dtype, f"[page_slots,{width}]"), pos,
+            Operand("pages", torch.int32, "[rows|1,table_stride]", align=4),
+            gate, out, Operand("scratch", torch.uint8, "[attention_scratch_bytes]", "scratch"),
+        )
+        scalars += (Scalar("table_stride"), Scalar("splits"))
+
+        def scratch_bytes(rows):
+            align = lambda n: (n + 1023) // 1024 * 1024
+            records = min(max(1, rows) * max_splits, max(max_rows, max_splits)) * heads
+            return align(records * 128 * 4) + align(records * 4)
+
+        scratch = {"scratch": scratch_bytes}
+        geometry["max_splits"] = max_splits
+        geometry["split_row_capacity"] = max(max_rows, max_splits)
+    return compile_program(
+        kernel, name="lfm3_swa_gated" if local else "lfm3_gqa_gated",
+        operands=operands, scalars=scalars,
+        key=(kv_heads, fmt, max_rows, local, max_splits, "gated"),
+        geometry=geometry, scratch=scratch,
+    )
