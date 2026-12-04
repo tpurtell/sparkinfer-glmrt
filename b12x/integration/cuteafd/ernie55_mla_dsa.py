@@ -60,6 +60,7 @@ from b12x._lib.intrinsics import (
     st_shared_v4_u32,
     u32_as_f32,
 )
+from b12x.attention.dsa_indexer.tiled_topk import _convert_to_coarse_bin
 from b12x.attention.dense_mla._forward import _exit_thread
 from b12x.attention._shared.kv_int_quant import (
     canonical_mla_kv_cache,
@@ -410,7 +411,6 @@ def _perm_pack_e4m3x16_to_ldmatrix(
     return p0, p1, p2, p3
 
 
-_SELECT_BAND_CAP = 64
 
 
 @cute.jit
@@ -467,9 +467,8 @@ class _Select:
     - ``rows > 64`` (wide prefill): ``score_prefill`` runs ``BQ=64 x BK=256``
       across 16 warps with one-shot E4M3-to-BF16 key conversion, double-buffered
       full-head ``cp.async`` Q staging, and ``grid=(k_tiles, row_tiles, 1)`` L2 Q sharing.
-    - Carry folding: in-place SMEM radix selection with ``min_carry`` early-exit,
-      zero-FP64 unambiguous fast path, exact Float64 tie-breaking on near-tie boundaries,
-      and deterministic logical-ID fallback on all-tied rows.
+    - Merge sorted carry banks using a coarse score histogram and exact FP64
+      comparisons for candidates straddling the boundary.
     """
 
     DECODE_BK = 16
@@ -526,34 +525,6 @@ class _Select:
         }
         return cute.struct(Storage)
 
-    def _fold_storage(self):
-        class Storage:
-            pass
-
-        Storage.__annotations__ = {
-            "sKey": cute.struct.Align[cute.struct.MemRange[Uint32, 4096], 128],
-            "sNewId": cute.struct.Align[cute.struct.MemRange[Int32, 2048], 16],
-            "sEvict": cute.struct.Align[cute.struct.MemRange[Int32, 2048], 16],
-            "sHist": cute.struct.Align[cute.struct.MemRange[Int32, 8 * 256], 16],
-            "sWsum": cute.struct.Align[cute.struct.MemRange[Int32, 16], 16],
-            "sBandPos": cute.struct.Align[cute.struct.MemRange[Int32, _SELECT_BAND_CAP], 16],
-            "sBandId": cute.struct.Align[cute.struct.MemRange[Int32, _SELECT_BAND_CAP], 16],
-            "sBandF64": cute.struct.Align[cute.struct.MemRange[Float64, _SELECT_BAND_CAP], 16],
-            "sRedF64": cute.struct.Align[cute.struct.MemRange[Float64, 256], 16],
-            "sK64": cute.struct.Align[cute.struct.MemRange[Float64, 128], 16],
-            "sMeta": cute.struct.Align[cute.struct.MemRange[Int32, 16], 16],
-        }
-        return cute.struct(Storage)
-
-    def _union_storage(self):
-        class Storage:
-            pass
-
-        Storage.__annotations__ = {
-            "buf": cute.struct.Align[cute.struct.MemRange[Int32, TOPK], 128],
-        }
-        return cute.struct(Storage)
-
     @cute.jit
     def __call__(self, query: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer,
                  positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
@@ -590,17 +561,26 @@ class _Select:
                 ).launch(grid=(pre_k_tiles, row_tiles_pre, 1), block=(512, 1, 1), stream=stream)
             if chunk == 0:
                 self.seed_chunk0(
-                    logits, prefix, values, indices, values_alt, extent,
+                    logits, prefix, values, indices,
                 ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
             else:
-                self.fold_chunk(
-                    query, weights, cache, sequence_ids, pages, logits, prefix,
-                    values, indices, values_alt, offset, extent, table_stride,
-                ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+                if chunk % Int32(2) == Int32(1):
+                    self.fold_chunk(
+                        query, weights, cache, sequence_ids, pages, logits, prefix,
+                        values, indices, values_alt, indices_alt, offset, extent, table_stride,
+                    ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+                else:
+                    self.fold_chunk(
+                        query, weights, cache, sequence_ids, pages, logits, prefix,
+                        values_alt, indices_alt, values, indices, offset, extent, table_stride,
+                    ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
 
-        self.union_sorted(
-            positions, sequence_ids, pages, indices, selected, lengths, table_stride,
-        ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        if chunks % Int32(2) == Int32(1):
+            self.union_sorted(positions, sequence_ids, pages, indices, selected, lengths, table_stride).launch(
+                grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        else:
+            self.union_sorted(positions, sequence_ids, pages, indices_alt, selected, lengths, table_stride).launch(
+                grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
 
     @cute.kernel
     def score_decode(
@@ -1272,512 +1252,250 @@ class _Select:
     @cute.kernel
     def seed_chunk0(
         self, logits: cute.Pointer, prefix: cute.Pointer,
-        values: cute.Pointer, indices: cute.Pointer, values_alt: cute.Pointer, extent: Int32,
+        values: cute.Pointer, indices: cute.Pointer,
     ):
-        """Chunk 0 seed: vectorized copy logits -> values, 0..2047 -> indices, min -> values_alt[row, 0]."""
+        """Seed the logically sorted carry with the first full chunk."""
         row = Int64(cute.arch.block_idx()[0])
         tid = Int32(cute.arch.thread_idx()[0])
         live = Int32(prefix[row])
         if live <= Int32(0):
             _exit_thread()
 
-        warp = tid >> Int32(5)
-        lane = tid & Int32(31)
-        smem = utils.SmemAllocator()
-        st = smem.allocate(self._fold_storage())
-        wsum_addr = shared_ptr_to_u32(st.sWsum.data_ptr())
-
         l_base = Int64(logits.toint()) + row * Int64(SELECT_CHUNK * 4)
         v_base = Int64(values.toint()) + row * Int64(TOPK * 4)
         i_base = Int64(indices.toint()) + row * Int64(TOPK * 4)
-        mn = Float32(3.4028235e38)
         for j in cutlass.range_constexpr(2):
             v_idx = tid + Int32(j * 256)
             u0, u1, u2, u3 = ld_global_nc_v4_u32(l_base + Int64(v_idx * 16))
             st_global_v4_u32(v_base + Int64(v_idx * 16), u0, u1, u2, u3)
             k0 = v_idx * Int32(4)
             st_global_v4_u32(i_base + Int64(v_idx * 16), Uint32(k0), Uint32(k0 + Int32(1)), Uint32(k0 + Int32(2)), Uint32(k0 + Int32(3)))
-            mn = fmin_f32(mn, fmin_f32(fmin_f32(u32_as_f32(u0), u32_as_f32(u1)), fmin_f32(u32_as_f32(u2), u32_as_f32(u3))))
-        for sh in cutlass.range_constexpr(5):
-            mn = fmin_f32(mn, Float32(cute.arch.shuffle_sync_bfly(mn, offset=1 << sh)))
-        if lane == Int32(0):
-            st_shared_f32(wsum_addr + warp * Int32(4), mn)
-        cute.arch.sync_threads()
-        if tid == Int32(0):
-            g_mn = ld_shared_f32(wsum_addr)
-            for w in cutlass.range_constexpr(7):
-                g_mn = fmin_f32(g_mn, ld_shared_f32(wsum_addr + Int32((w + 1) * 4)))
-            st_global_f32(Int64(values_alt.toint()) + row * Int64(TOPK * 4), g_mn)
 
     @cute.jit
-    def _exact_f64_score(
-        self, query_row_ptr: Int64, weights_row_ptr: Int64, cache_base: Int64,
-        pages: cute.Pointer, seq: Int32, table_stride: Int32, logical_id: Int32,
-        k64_ptr, red_ptr, tid: Int32,
-    ) -> Float64:
-        """Exact FP64 ``(relu(q @ k) * w).sum()`` across 256 threads for one near-tie boundary candidate."""
-        slot = _physical(pages, seq, table_stride, logical_id)
-        rec_addr = cache_base + slot * Int64(132)
-        if tid < Int32(32):
-            k_sc = Float64(ld_global_nc_f32(rec_addr + Int64(128)))
-            w4 = ld_global_nc_u32(rec_addr + Int64(tid * 4))
-            b0, b1 = fp8x4_e4m3_to_bfloat2x2_native_sm120(w4)
-            k64_ptr[tid * Int32(4) + Int32(0)] = Float64(_bf16_lo(b0)) * k_sc
-            k64_ptr[tid * Int32(4) + Int32(1)] = Float64(_bf16_hi(b0)) * k_sc
-            k64_ptr[tid * Int32(4) + Int32(2)] = Float64(_bf16_lo(b1)) * k_sc
-            k64_ptr[tid * Int32(4) + Int32(3)] = Float64(_bf16_hi(b1)) * k_sc
-        cute.arch.sync_threads()
-
-        h = tid >> Int32(2)
-        sub4 = tid & Int32(3)
-        q_h_ptr = query_row_ptr + Int64(h) * Int64(256) + Int64(sub4 * 64)
-        acc = Float64(0.0)
-        for v_i in cutlass.range_constexpr(4):
-            q0, q1, q2, q3 = ld_global_nc_v4_u32(q_h_ptr + Int64(v_i * 16))
-            d_base = sub4 * Int32(32) + Int32(v_i * 8)
-            acc = acc + Float64(_bf16_lo(q0)) * k64_ptr[d_base + Int32(0)] + Float64(_bf16_hi(q0)) * k64_ptr[d_base + Int32(1)]
-            acc = acc + Float64(_bf16_lo(q1)) * k64_ptr[d_base + Int32(2)] + Float64(_bf16_hi(q1)) * k64_ptr[d_base + Int32(3)]
-            acc = acc + Float64(_bf16_lo(q2)) * k64_ptr[d_base + Int32(4)] + Float64(_bf16_hi(q2)) * k64_ptr[d_base + Int32(5)]
-            acc = acc + Float64(_bf16_lo(q3)) * k64_ptr[d_base + Int32(6)] + Float64(_bf16_hi(q3)) * k64_ptr[d_base + Int32(7)]
-        red_ptr[tid] = acc
-        cute.arch.sync_threads()
-
-        val_h = Float64(0.0)
-        if tid < Int32(64):
-            b4 = tid * Int32(4)
-            dot_h = (red_ptr[b4] + red_ptr[b4 + Int32(1)]) + (red_ptr[b4 + Int32(2)] + red_ptr[b4 + Int32(3)])
-            rel = dot_h if dot_h > Float64(0.0) else Float64(0.0)
-            w_h = Float64(ld_global_nc_f32(weights_row_ptr + Int64(tid * 4)))
-            val_h = rel * w_h
-        cute.arch.sync_threads()
-        if tid < Int32(64):
-            red_ptr[tid] = val_h
-        cute.arch.sync_threads()
-
-        if tid < Int32(32):
-            red_ptr[tid] = red_ptr[tid] + red_ptr[tid + Int32(32)]
-        cute.arch.sync_threads()
-        if tid < Int32(16):
-            red_ptr[tid] = red_ptr[tid] + red_ptr[tid + Int32(16)]
-        cute.arch.sync_threads()
-        if tid < Int32(8):
-            red_ptr[tid] = red_ptr[tid] + red_ptr[tid + Int32(8)]
-        cute.arch.sync_threads()
-        if tid < Int32(4):
-            red_ptr[tid] = red_ptr[tid] + red_ptr[tid + Int32(4)]
-        cute.arch.sync_threads()
-        if tid < Int32(2):
-            red_ptr[tid] = red_ptr[tid] + red_ptr[tid + Int32(2)]
-        cute.arch.sync_threads()
-        if tid == Int32(0):
-            red_ptr[Int32(0)] = red_ptr[Int32(0)] + red_ptr[Int32(1)]
-        cute.arch.sync_threads()
-        res64 = red_ptr[Int32(0)]
-        return res64 if res64 == res64 else Float64(-1.0e300)
+    def _warp_exact_score(self, query: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer,
+                     pages: cute.Pointer, row: Int64, seq: Int32, table_stride: Int32,
+                     token: Int32, lane: Int32):
+        slot = _physical(pages, seq, table_stride, token)
+        addr = Int64(cache.toint()) + slot * 132
+        key = cute.make_ptr(Float8E4M3FN, addr, cute.AddressSpace.gmem, assumed_align=4)
+        scale = Float64(ld_global_nc_f32(addr + 128))
+        kv = cute.make_rmem_tensor(cute.make_layout(4), Float64)
+        for j in cutlass.range_constexpr(4):
+            kv[j] = Float64(Float32(key[lane + Int32(j * 32)])) * scale
+        result = Float64(0)
+        for h in cutlass.range(64, unroll=1):
+            dot = Float64(0)
+            for j in cutlass.range_constexpr(4):
+                q = Float32(query[(row * 64 + Int64(h)) * 128 + Int64(lane + Int32(j * 32))])
+                dot += Float64(q) * kv[j]
+            for j in cutlass.range_constexpr(5):
+                dot += cute.arch.shuffle_sync_bfly(dot, offset=1 << j)
+            if dot > Float64(0):
+                result += dot * Float64(weights[row * 64 + Int64(h)])
+        return result
 
     @cute.kernel
     def fold_chunk(
         self, query: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer,
         sequence_ids: cute.Pointer, pages: cute.Pointer, logits: cute.Pointer, prefix: cute.Pointer,
-        values: cute.Pointer, indices: cute.Pointer, values_alt: cute.Pointer,
+        values: cute.Pointer, indices: cute.Pointer, next_values: cute.Pointer, next_indices: cute.Pointer,
         offset: Int32, extent: Int32, table_stride: Int32,
     ):
-        """256-thread in-place SMEM fold (2048 carry + <=2048 new -> 2048) with exact FP64 tie-break."""
         row = Int64(cute.arch.block_idx()[0])
         tid = Int32(cute.arch.thread_idx()[0])
-        warp = tid >> Int32(5)
-        lane = tid & Int32(31)
-
+        lane = tid % Int32(32)
+        warp = tid // Int32(32)
+        base = row * Int64(TOPK)
         live = Int32(prefix[row])
-        if live <= Int32(0) or offset >= live:
+        if live == Int32(0):
             _exit_thread()
-        valid_new = cutlass.min(live - offset, extent)
-        if valid_new <= Int32(0):
+        n = cutlass.max(Int32(0), cutlass.min(live - offset, extent))
+        if n == Int32(0):
+            for j in cutlass.range_constexpr(8):
+                ix = base + Int64(tid + Int32(j * 256))
+                next_values[ix] = values[ix]
+                next_indices[ix] = indices[ix]
             _exit_thread()
-
-        min_c = ld_global_nc_f32(Int64(values_alt.toint()) + row * Int64(TOPK * 4))
-        eps_filter = fmax_f32(fabs_f32(min_c) * Float32(2.0e-6), Float32(1.0e-7))
-        thresh_in = min_c - eps_filter
-
-        smem = utils.SmemAllocator()
-        st = smem.allocate(self._fold_storage())
-        sKey_addr = shared_ptr_to_u32(st.sKey.data_ptr())
-        sNewId_addr = shared_ptr_to_u32(st.sNewId.data_ptr())
-        sEvict_addr = shared_ptr_to_u32(st.sEvict.data_ptr())
-        sHist_addr = shared_ptr_to_u32(st.sHist.data_ptr())
-        sWsum_addr = shared_ptr_to_u32(st.sWsum.data_ptr())
-        sBandPos_addr = shared_ptr_to_u32(st.sBandPos.data_ptr())
-        sBandId_addr = shared_ptr_to_u32(st.sBandId.data_ptr())
-        band_f64_ptr = st.sBandF64.data_ptr()
-        red_f64_ptr = st.sRedF64.data_ptr()
-        k64_ptr = st.sK64.data_ptr()
-        sRedF64_addr = shared_ptr_to_u32(red_f64_ptr)
-        sMeta_addr = shared_ptr_to_u32(st.sMeta.data_ptr())
-
-        if tid < Int32(16):
-            st_shared_i32(sMeta_addr + tid * Int32(4), Int32(0))
+        total = Int32(TOPK) + n
+        sm = utils.SmemAllocator()
+        # The coarse bucket and exact boundary reuse the same virtual-position list.
+        items = sm.allocate_tensor(Int32, cute.make_layout(2 * TOPK), 16)
+        scores = sm.allocate_tensor(Float64, cute.make_layout(2 * TOPK), 16)
+        counts = sm.allocate_tensor(Int32, cute.make_layout(1024), 16)
+        sums = sm.allocate_tensor(Int32, cute.make_layout(256), 16)
+        warp_sums = sm.allocate_tensor(Int32, cute.make_layout(8), 16)
+        meta = sm.allocate_tensor(Int32, cute.make_layout(8), 16)
+        hist = shared_ptr_to_u32(counts.iterator)
+        meta_addr = shared_ptr_to_u32(meta.iterator)
+        sum_addr = shared_ptr_to_u32(sums.iterator)
+        warp_addr = shared_ptr_to_u32(warp_sums.iterator)
+        for j in cutlass.range_constexpr(4):
+            counts[tid + Int32(j * 256)] = Int32(0)
+        if tid < Int32(8):
+            meta[tid] = Int32(0)
         cute.arch.sync_threads()
 
-        l_base = Int64(logits.toint()) + row * Int64(SELECT_CHUNK * 4)
-        for j in cutlass.range_constexpr(2):
-            v_idx = tid + Int32(j * 256)
-            k0 = v_idx * Int32(4)
-            f0 = Float32(-3.4028235e38)
-            f1 = Float32(-3.4028235e38)
-            f2 = Float32(-3.4028235e38)
-            f3 = Float32(-3.4028235e38)
-            if k0 + Int32(4) <= valid_new:
-                u0, u1, u2, u3 = ld_global_nc_v4_u32(l_base + Int64(v_idx * 16))
-                f0, f1, f2, f3 = u32_as_f32(u0), u32_as_f32(u1), u32_as_f32(u2), u32_as_f32(u3)
-            else:
-                if k0 + Int32(0) < valid_new:
-                    f0 = ld_global_nc_f32(l_base + Int64((k0 + Int32(0)) * 4))
-                if k0 + Int32(1) < valid_new:
-                    f1 = ld_global_nc_f32(l_base + Int64((k0 + Int32(1)) * 4))
-                if k0 + Int32(2) < valid_new:
-                    f2 = ld_global_nc_f32(l_base + Int64((k0 + Int32(2)) * 4))
-                if k0 + Int32(3) < valid_new:
-                    f3 = ld_global_nc_f32(l_base + Int64((k0 + Int32(3)) * 4))
-            fs = (f0, f1, f2, f3)
-            for s_i in cutlass.range_constexpr(4):
-                ki = k0 + Int32(s_i)
-                fv = fs[s_i]
-                keep = Int32(1) if (ki < valid_new and fv >= thresh_in) else Int32(0)
-                bm = ballot_sync(keep)
-                cnt = popc_u32(bm)
-                if cnt != Int32(0):
-                    base_off = Int32(0)
-                    if lane == Int32(0):
-                        base_off = atomic_add_shared_i32(sMeta_addr, cnt)
-                    base_off = Int32(cute.arch.shuffle_sync(base_off, Int32(0)))
-                    if keep != Int32(0):
-                        dst_i = base_off + popc_u32(bm & lanemask_lt())
-                        st_shared_u32(sKey_addr + (Int32(TOPK) + dst_i) * Int32(4), _f32_to_desc_sortable_u32(fv))
-                        st_shared_i32(sNewId_addr + dst_i * Int32(4), offset + ki)
+        vals = cute.make_rmem_tensor(cute.make_layout(16), Float32)
+        bins = cute.make_rmem_tensor(cute.make_layout(16), Int32)
+        for j in cutlass.range_constexpr(16):
+            ix = tid + Int32(j * 256)
+            v = Float32(0)
+            if cutlass.const_expr(j < 8):
+                v = Float32(values[base + Int64(ix)])
+            elif ix < total:
+                v = Float32(logits[base + Int64(ix - Int32(TOPK))])
+            vals[j] = v
+            b = Int32(1023) - Int32(_convert_to_coarse_bin(v))
+            bins[j] = b
+            if ix < total:
+                red_add_shared_i32(hist + b * Int32(4), Int32(1))
         cute.arch.sync_threads()
-
-        n_new = ld_shared_i32(sMeta_addr)
-        if n_new == Int32(0):
-            _exit_thread()
-
-        v_base = Int64(values.toint()) + row * Int64(TOPK * 4)
-        for j in cutlass.range_constexpr(2):
-            v_idx = tid + Int32(j * 256)
-            u0, u1, u2, u3 = ld_global_nc_v4_u32(v_base + Int64(v_idx * 16))
-            st_shared_v4_u32(
-                sKey_addr + v_idx * Int32(16),
-                _f32_to_desc_sortable_u32(u32_as_f32(u0)),
-                _f32_to_desc_sortable_u32(u32_as_f32(u1)),
-                _f32_to_desc_sortable_u32(u32_as_f32(u2)),
-                _f32_to_desc_sortable_u32(u32_as_f32(u3)),
-            )
+        group = tid * Int32(4)
+        count = Int32(0)
+        for j in cutlass.range_constexpr(4):
+            count += Int32(counts[group + Int32(j)])
+        sums[tid] = count
         cute.arch.sync_threads()
-
-        total_n = Int32(TOPK) + n_new
-
-        pref = Uint32(0)
-        rem_k = Int32(TOPK)
-        cur_cnt = total_n
-        pivot_found = Int32(0)
-        pivot_key = Uint32(0)
-        for rd in cutlass.range_constexpr(4):
-            if pivot_found == Int32(0):
-                shift: cutlass.Constexpr = 24 - rd * 8
-                mask_val: cutlass.Constexpr = (0xFFFFFFFF << (32 - rd * 8)) & 0xFFFFFFFF
-                if cutlass.const_expr(rd == 0):
-                    for z_i in cutlass.range_constexpr(8):
-                        st_shared_i32(sHist_addr + (Int32(z_i * 256) + tid) * Int32(4), Int32(0))
-                else:
-                    st_shared_i32(sHist_addr + tid * Int32(4), Int32(0))
-                cute.arch.sync_threads()
-                idx_c = tid
-                while idx_c < total_n:
-                    kv = ld_shared_u32(sKey_addr + idx_c * Int32(4))
-                    if cutlass.const_expr(rd == 0):
-                        b = Int32((kv >> Uint32(shift)) & Uint32(0xFF))
-                        red_add_shared_i32(sHist_addr + (warp * Int32(256) + b) * Int32(4), Int32(1))
-                    elif (kv & Uint32(mask_val)) == pref:
-                        b = Int32((kv >> Uint32(shift)) & Uint32(0xFF))
-                        red_add_shared_i32(sHist_addr + b * Int32(4), Int32(1))
-                    idx_c = idx_c + Int32(256)
-                cute.arch.sync_threads()
-                if cutlass.const_expr(rd == 0):
-                    sum_b = Int32(0)
-                    for w_i in cutlass.range_constexpr(8):
-                        sum_b = sum_b + ld_shared_i32(sHist_addr + (Int32(w_i * 256) + tid) * Int32(4))
-                    st_shared_i32(sHist_addr + tid * Int32(4), sum_b)
-                    cute.arch.sync_threads()
-                _block_prefix_sum_256(sHist_addr, tid, warp, lane, sWsum_addr)
-                c_lo = ld_shared_i32(sHist_addr + tid * Int32(4))
-                c_hi = ld_shared_i32(sHist_addr + (tid + Int32(1)) * Int32(4)) if tid < Int32(255) else cur_cnt
-                if c_lo < rem_k and c_hi >= rem_k:
-                    st_shared_i32(sMeta_addr + Int32(4), tid)
-                    st_shared_i32(sMeta_addr + Int32(8), rem_k - c_lo)
-                    st_shared_i32(sMeta_addr + Int32(12), c_hi - c_lo)
-                cute.arch.sync_threads()
-                win_b = ld_shared_i32(sMeta_addr + Int32(4))
-                rem_k = ld_shared_i32(sMeta_addr + Int32(8))
-                cur_cnt = ld_shared_i32(sMeta_addr + Int32(12))
-                pref = pref | (Uint32(win_b) << Uint32(shift))
-                if cutlass.const_expr(rd < 3) and cur_cnt == Int32(1):
-                    full_mask: cutlass.Constexpr = (0xFFFFFFFF << shift) & 0xFFFFFFFF
-                    idx_c = tid
-                    while idx_c < total_n:
-                        kv = ld_shared_u32(sKey_addr + idx_c * Int32(4))
-                        if (kv & Uint32(full_mask)) == pref:
-                            st_shared_u32(sMeta_addr + Int32(40), kv)
-                        idx_c = idx_c + Int32(256)
-                    cute.arch.sync_threads()
-                    pivot_key = ld_shared_u32(sMeta_addr + Int32(40))
-                    pivot_found = Int32(1)
-        if pivot_found == Int32(0):
-            pivot_key = pref
-        pivot_f32 = _desc_u32_to_f32(pivot_key)
-        band_eps = fmax_f32(fabs_f32(pivot_f32) * Float32(2.0e-6), Float32(1.0e-7))
-        hi_key = _f32_to_desc_sortable_u32(pivot_f32 + band_eps)
-        lo_key = _f32_to_desc_sortable_u32(pivot_f32 - band_eps)
-
-        if tid < Int32(4):
-            st_shared_i32(sMeta_addr + (Int32(4) + tid) * Int32(4), Int32(0))
+        _block_prefix_sum_256(sum_addr, tid, warp, lane, warp_addr)
+        below = Int32(sums[tid])
+        if below < Int32(TOPK) and below + count >= Int32(TOPK):
+            for j in cutlass.range_constexpr(4):
+                b = group + Int32(j)
+                cnt = Int32(counts[b])
+                if below < Int32(TOPK) and below + cnt >= Int32(TOPK):
+                    meta[0] = b
+                    meta[1] = Int32(TOPK) - below
+                below += cnt
         cute.arch.sync_threads()
-        loc_hi = Int32(0)
-        n_iters_b = (total_n + Int32(255)) >> Int32(8)
-        for it_b in range(n_iters_b):
-            idx_c = it_b * Int32(256) + tid
-            in_band = Int32(0)
-            if idx_c < total_n:
-                kv = ld_shared_u32(sKey_addr + idx_c * Int32(4))
-                if kv < hi_key:
-                    loc_hi = loc_hi + Int32(1)
-                elif kv <= lo_key:
-                    in_band = Int32(1)
-            bm_b = ballot_sync(in_band)
-            cnt_b = popc_u32(bm_b)
-            if cnt_b != Int32(0):
-                b_base = Int32(0)
-                if lane == Int32(0):
-                    b_base = atomic_add_shared_i32(sMeta_addr + Int32(20), cnt_b)
-                b_base = Int32(cute.arch.shuffle_sync(b_base, Int32(0)))
-                if in_band != Int32(0):
-                    b_slot = b_base + popc_u32(bm_b & lanemask_lt())
-                    if b_slot < Int32(_SELECT_BAND_CAP):
-                        st_shared_i32(sBandPos_addr + b_slot * Int32(4), idx_c)
-        loc_hi = warp_sum_i32(loc_hi)
-        if lane == Int32(0) and loc_hi != Int32(0):
-            red_add_shared_i32(sMeta_addr + Int32(16), loc_hi)
+        bucket = Int32(meta[0])
+        need = Int32(meta[1])
+        # Compact only the coarse pivot bucket. Its order is irrelevant until
+        # the exact boundary pass, which uses logical input order for ties.
+        for j in cutlass.range_constexpr(16):
+            ix = tid + Int32(j * 256)
+            if ix < total and bins[j] == bucket:
+                dst = atomic_add_shared_i32(meta_addr + Int32(8), Int32(1))
+                items[dst] = Int32(_f32_to_desc_sortable_u32(vals[j]))
         cute.arch.sync_threads()
-
-        n_hi = ld_shared_i32(sMeta_addr + Int32(16))
-        n_band = ld_shared_i32(sMeta_addr + Int32(20))
-
-        if (n_hi + n_band) == Int32(TOPK):
-            if tid < Int32(128):
-                st_shared_u32(sRedF64_addr + tid * Int32(4), Uint32(0))
-            cute.arch.sync_threads()
-            n_iters_wf = (total_n + Int32(255)) >> Int32(8)
-            for it_wf in range(n_iters_wf):
-                idx_w = it_wf * Int32(256) + tid
-                is_win = Int32(0)
-                if idx_w < total_n:
-                    kv = ld_shared_u32(sKey_addr + idx_w * Int32(4))
-                    if kv <= lo_key:
-                        is_win = Int32(1)
-                bm = ballot_sync(is_win)
-                if lane == Int32(0) and idx_w < total_n:
-                    st_shared_u32(sRedF64_addr + (idx_w >> Int32(5)) * Int32(4), bm)
-            cute.arch.sync_threads()
-        elif n_band <= Int32(_SELECT_BAND_CAP) and n_hi < Int32(TOPK):
-            need = Int32(TOPK) - n_hi
-            seq = Int32(sequence_ids[row])
-            q_row_ptr = Int64(query.toint()) + row * Int64(64 * 128 * 2)
-            w_row_ptr = Int64(weights.toint()) + row * Int64(64 * 4)
-            cache_base = Int64(cache.toint())
-
-            if tid < n_band:
-                pos_b = ld_shared_i32(sBandPos_addr + tid * Int32(4))
-                lid_b = Int32(indices[row * Int64(TOPK) + Int64(pos_b)]) if pos_b < Int32(TOPK) else ld_shared_i32(sNewId_addr + (pos_b - Int32(TOPK)) * Int32(4))
-                st_shared_i32(sBandId_addr + tid * Int32(4), lid_b)
-            cute.arch.sync_threads()
-
-            for b_i in cutlass.range(n_band, unroll=1):
-                lid_b = ld_shared_i32(sBandId_addr + b_i * Int32(4))
-                sc64 = self._exact_f64_score(
-                    q_row_ptr, w_row_ptr, cache_base, pages, seq, table_stride, lid_b,
-                    k64_ptr, red_f64_ptr, tid,
-                )
-                if tid == Int32(0):
-                    band_f64_ptr[b_i] = sc64
-            cute.arch.sync_threads()
-
-            if tid < n_band:
-                my_sc = band_f64_ptr[tid]
-                my_id = ld_shared_i32(sBandId_addr + tid * Int32(4))
-                rk = Int32(0)
-                for j_b in cutlass.range(n_band, unroll=1):
-                    o_sc = band_f64_ptr[j_b]
-                    o_id = ld_shared_i32(sBandId_addr + j_b * Int32(4))
-                    if (o_sc > my_sc) or ((o_sc == my_sc) and (o_id < my_id)):
-                        rk = rk + Int32(1)
-                pos_b = ld_shared_i32(sBandPos_addr + tid * Int32(4))
-                st_shared_u32(sHist_addr + tid * Int32(4), ld_shared_u32(sKey_addr + pos_b * Int32(4)))
-                st_shared_i32(sHist_addr + (Int32(64) + tid) * Int32(4), Int32(1) if rk < need else Int32(0))
-            cute.arch.sync_threads()
-
-            if tid < Int32(128):
-                st_shared_u32(sRedF64_addr + tid * Int32(4), Uint32(0))
-            cute.arch.sync_threads()
-            n_iters_w = (total_n + Int32(255)) >> Int32(8)
-            for it_w in range(n_iters_w):
-                idx_w = it_w * Int32(256) + tid
-                is_win = Int32(0)
-                if idx_w < total_n:
-                    kv = ld_shared_u32(sKey_addr + idx_w * Int32(4))
-                    if kv < hi_key:
-                        is_win = Int32(1)
-                bm = ballot_sync(is_win)
-                if lane == Int32(0) and idx_w < total_n:
-                    st_shared_u32(sRedF64_addr + (idx_w >> Int32(5)) * Int32(4), bm)
-            cute.arch.sync_threads()
-            if tid == Int32(0):
-                for b_i in cutlass.range(n_band, unroll=1):
-                    if ld_shared_i32(sHist_addr + (Int32(64) + b_i) * Int32(4)) != Int32(0):
-                        pos_b = ld_shared_i32(sBandPos_addr + b_i * Int32(4))
-                        word_a = sRedF64_addr + (pos_b >> Int32(5)) * Int32(4)
-                        st_shared_u32(word_a, ld_shared_u32(word_a) | (Uint32(1) << Uint32(pos_b & Int32(31))))
+        bucket_size = Int32(meta[2])
+        if bucket_size <= Int32(256):
+            if tid < bucket_size:
+                key = Uint32(items[tid])
+                greater = Int32(0)
+                equal = Int32(0)
+                for i in range(bucket_size):
+                    other = Uint32(items[i])
+                    greater += Int32(other < key)
+                    equal += Int32(other == key and i <= tid)
+                if greater + equal == need:
+                    meta[3] = Int32(key)
             cute.arch.sync_threads()
         else:
-            cute.arch.sync_threads()
-            if tid < Int32(4):
-                st_shared_i32(sMeta_addr + (Int32(4) + tid) * Int32(4), Int32(0))
-            cute.arch.sync_threads()
-            loc_gt = Int32(0)
-            idx_c = tid
-            while idx_c < total_n:
-                kv = ld_shared_u32(sKey_addr + idx_c * Int32(4))
-                if kv < pivot_key:
-                    loc_gt = loc_gt + Int32(1)
-                idx_c = idx_c + Int32(256)
-            loc_gt = warp_sum_i32(loc_gt)
-            if lane == Int32(0) and loc_gt != Int32(0):
-                red_add_shared_i32(sMeta_addr + Int32(16), loc_gt)
-            cute.arch.sync_threads()
-            n_gt = ld_shared_i32(sMeta_addr + Int32(16))
-            need_eq = Int32(TOPK) - n_gt
-            id_pref = Uint32(0)
-            id_rem = need_eq
-            for rd in cutlass.range_constexpr(3):
-                shift: cutlass.Constexpr = 16 - rd * 8
-                mask_val: cutlass.Constexpr = (0xFFFFFFFF << (24 - rd * 8)) & 0xFFFFFFFF
-                st_shared_i32(sHist_addr + tid * Int32(4), Int32(0))
+            prefix_key = Uint32(0)
+            remaining = need
+            for rd in cutlass.range_constexpr(4):
+                shift: cutlass.Constexpr = 24 - 8 * rd
+                mask: cutlass.Constexpr = (0xFFFFFFFF << (32 - 8 * rd)) & 0xFFFFFFFF
+                counts[tid] = Int32(0)
                 cute.arch.sync_threads()
-                idx_c = tid
-                while idx_c < total_n:
-                    kv = ld_shared_u32(sKey_addr + idx_c * Int32(4))
-                    if kv == pivot_key:
-                        lid = Uint32(Int32(indices[row * Int64(TOPK) + Int64(idx_c)])) if idx_c < Int32(TOPK) else Uint32(ld_shared_i32(sNewId_addr + (idx_c - Int32(TOPK)) * Int32(4)))
-                        if cutlass.const_expr(rd == 0) or ((lid & Uint32(mask_val)) == id_pref):
-                            b = Int32((lid >> Uint32(shift)) & Uint32(0xFF))
-                            red_add_shared_i32(sHist_addr + b * Int32(4), Int32(1))
-                    idx_c = idx_c + Int32(256)
+                for i in range(tid, bucket_size, 256):
+                    key = Uint32(items[i])
+                    if (key & Uint32(mask)) == prefix_key:
+                        b = Int32((key >> Uint32(shift)) & Uint32(255))
+                        red_add_shared_i32(hist + b * Int32(4), Int32(1))
                 cute.arch.sync_threads()
-                _block_prefix_sum_256(sHist_addr, tid, warp, lane, sWsum_addr)
-                c_lo = ld_shared_i32(sHist_addr + tid * Int32(4))
-                c_hi = ld_shared_i32(sHist_addr + (tid + Int32(1)) * Int32(4)) if tid < Int32(255) else Int32(1000000)
-                if c_lo < id_rem and c_hi >= id_rem:
-                    st_shared_i32(sMeta_addr + Int32(4), tid)
-                    st_shared_i32(sMeta_addr + Int32(8), id_rem - c_lo)
+                cnt = Int32(counts[tid])
                 cute.arch.sync_threads()
-                win_b = ld_shared_i32(sMeta_addr + Int32(4))
-                id_rem = ld_shared_i32(sMeta_addr + Int32(8))
-                id_pref = id_pref | (Uint32(win_b) << Uint32(shift))
-            cutoff_id = id_pref
-
-            if tid < Int32(128):
-                st_shared_u32(sRedF64_addr + tid * Int32(4), Uint32(0))
-            cute.arch.sync_threads()
-            n_iters_w2 = (total_n + Int32(255)) >> Int32(8)
-            for it_w2 in range(n_iters_w2):
-                idx_w = it_w2 * Int32(256) + tid
-                is_win = Int32(0)
-                if idx_w < total_n:
-                    kv = ld_shared_u32(sKey_addr + idx_w * Int32(4))
-                    if kv < pivot_key:
-                        is_win = Int32(1)
-                    elif kv == pivot_key:
-                        lid = Uint32(Int32(indices[row * Int64(TOPK) + Int64(idx_w)])) if idx_w < Int32(TOPK) else Uint32(ld_shared_i32(sNewId_addr + (idx_w - Int32(TOPK)) * Int32(4)))
-                        if lid <= cutoff_id:
-                            is_win = Int32(1)
-                bm = ballot_sync(is_win)
-                if lane == Int32(0) and idx_w < total_n:
-                    st_shared_u32(sRedF64_addr + (idx_w >> Int32(5)) * Int32(4), bm)
-            cute.arch.sync_threads()
-
+                _block_prefix_sum_256(hist, tid, warp, lane, warp_addr)
+                lo = Int32(counts[tid])
+                if lo < remaining and lo + cnt >= remaining:
+                    meta[3] = Int32(prefix_key | (Uint32(tid) << Uint32(shift)))
+                    meta[4] = remaining - lo
+                cute.arch.sync_threads()
+                prefix_key = Uint32(meta[3])
+                remaining = Int32(meta[4])
+        pivot = _desc_u32_to_f32(Uint32(meta[3]))
+        eps = fmax_f32(fabs_f32(pivot) * Float32(2.0e-6), Float32(1.0e-7))
+        lo, hi = pivot - eps, pivot + eps
+        cute.arch.sync_threads()
         if tid < Int32(2):
-            st_shared_i32(sMeta_addr + (Int32(8) + tid) * Int32(4), Int32(0))
+            meta[tid] = Int32(0)
         cute.arch.sync_threads()
-
-        mn = Float32(3.4028235e38)
-        for j in cutlass.range_constexpr(8):
-            pos = tid + Int32(j * 256)
-            w_bit = (ld_shared_u32(sRedF64_addr + (pos >> Int32(5)) * Int32(4)) >> Uint32(pos & Int32(31))) & Uint32(1)
-            if w_bit != Uint32(0):
-                mn = fmin_f32(mn, _desc_u32_to_f32(ld_shared_u32(sKey_addr + pos * Int32(4))))
-            ev = Int32(1) if w_bit == Uint32(0) else Int32(0)
-            bm = ballot_sync(ev)
-            cnt = popc_u32(bm)
-            if cnt != Int32(0):
-                bo = Int32(0)
-                if lane == Int32(0):
-                    bo = atomic_add_shared_i32(sMeta_addr + Int32(32), cnt)
-                bo = Int32(cute.arch.shuffle_sync(bo, Int32(0)))
-                if ev != Int32(0):
-                    st_shared_i32(sEvict_addr + (bo + popc_u32(bm & lanemask_lt())) * Int32(4), pos)
-
-        cute.arch.sync_threads()
-        n_evict = ld_shared_i32(sMeta_addr + Int32(32))
-        n_iters_n = (n_new + Int32(255)) >> Int32(8)
-        for it_n in range(n_iters_n):
-            idx_n = it_n * Int32(256) + tid
-            ad = Int32(0)
-            pos = Int32(TOPK) + idx_n
-            if idx_n < n_new:
-                w_bit = (ld_shared_u32(sRedF64_addr + (pos >> Int32(5)) * Int32(4)) >> Uint32(pos & Int32(31))) & Uint32(1)
-                if w_bit != Uint32(0):
-                    ad = Int32(1)
-            bm = ballot_sync(ad)
-            cnt = popc_u32(bm)
-            if cnt != Int32(0):
-                bo = Int32(0)
-                if lane == Int32(0):
-                    bo = atomic_add_shared_i32(sMeta_addr + Int32(36), cnt)
-                bo = Int32(cute.arch.shuffle_sync(bo, Int32(0)))
-                if ad != Int32(0):
-                    ev_i = bo + popc_u32(bm & lanemask_lt())
-                    if ev_i < n_evict:
-                        dst_slot = ld_shared_i32(sEvict_addr + ev_i * Int32(4))
-                        fv = _desc_u32_to_f32(ld_shared_u32(sKey_addr + pos * Int32(4)))
-                        lid = ld_shared_i32(sNewId_addr + idx_n * Int32(4))
-                        st_global_f32(v_base + Int64(dst_slot * 4), fv)
-                        indices[row * Int64(TOPK) + Int64(dst_slot)] = lid
-                        mn = fmin_f32(mn, fv)
-
-        for sh in cutlass.range_constexpr(5):
-            mn = fmin_f32(mn, Float32(cute.arch.shuffle_sync_bfly(mn, offset=1 << sh)))
+        above = Int32(0)
+        wins = cute.make_rmem_tensor(cute.make_layout(16), Int32)
+        for j in cutlass.range_constexpr(16):
+            ix = tid + Int32(j * 256)
+            v = vals[j]
+            wins[j] = Int32(ix < total and v >= lo)
+            above += Int32(ix < total and v > hi)
+            if ix < total and v >= lo and v <= hi:
+                dst = atomic_add_shared_i32(meta_addr, Int32(1))
+                items[dst] = ix
+        above = warp_sum_i32(above)
         if lane == Int32(0):
-            st_shared_f32(sWsum_addr + warp * Int32(4), mn)
+            red_add_shared_i32(meta_addr + Int32(4), above)
         cute.arch.sync_threads()
-        if tid == Int32(0):
-            g_mn = ld_shared_f32(sWsum_addr)
-            for w in cutlass.range_constexpr(7):
-                g_mn = fmin_f32(g_mn, ld_shared_f32(sWsum_addr + Int32((w + 1) * 4)))
-            st_global_f32(Int64(values_alt.toint()) + row * Int64(TOPK * 4), g_mn)
+        band = Int32(meta[0])
+        seats = Int32(TOPK) - Int32(meta[1])
+        if band > seats:
+            seq = Int32(sequence_ids[row])
+            for i in range(warp, band, 8):
+                ix = Int32(items[i])
+                token = offset + ix - Int32(TOPK)
+                if ix < Int32(TOPK):
+                    token = Int32(indices[base + Int64(ix)])
+                score = self._warp_exact_score(query, weights, cache, pages, row, seq, table_stride, token, lane)
+                if lane == Int32(0):
+                    scores[i] = score
+            cute.arch.sync_threads()
+            if tid < Int32(128):
+                counts[tid] = Int32(0)
+            cute.arch.sync_threads()
+            for i in range(tid, band, 256):
+                my_score = Float64(scores[i])
+                ix = Int32(items[i])
+                rank = Int32(0)
+                for k in range(band):
+                    other = Float64(scores[k])
+                    rank += Int32(other > my_score or (other == my_score and Int32(items[k]) < ix))
+                if rank >= seats:
+                    red_add_shared_i32(hist + (ix >> Int32(5)) * Int32(4), Int32(Uint32(1) << Uint32(ix % Int32(32))))
+            cute.arch.sync_threads()
+            for j in cutlass.range_constexpr(16):
+                word = Int32(j * 8) + warp
+                if (Uint32(counts[word]) & (Uint32(1) << Uint32(lane))) != Uint32(0):
+                    wins[j] = Int32(0)
+            cute.arch.sync_threads()
+        # Every 32 adjacent logical positions contribute one ballot and count.
+        # The two input runs are in logical order, so prefix compaction leaves
+        # the next carry sorted without an additional sort or launch.
+        for j in cutlass.range_constexpr(16):
+            ballot = ballot_sync(wins[j])
+            if lane == Int32(0):
+                word = Int32(j * 8) + warp
+                counts[word] = Int32(ballot)
+                sums[word] = popc_u32(ballot)
+        if tid >= Int32(128):
+            sums[tid] = Int32(0)
+        cute.arch.sync_threads()
+        _block_prefix_sum_256(sum_addr, tid, warp, lane, warp_addr)
+        for j in cutlass.range_constexpr(16):
+            if wins[j] != Int32(0):
+                ix = tid + Int32(j * 256)
+                word = Int32(j * 8) + warp
+                dst = Int32(sums[word]) + popc_u32(Uint32(counts[word]) & lanemask_lt())
+                logical = offset + ix - Int32(TOPK)
+                if cutlass.const_expr(j < 8):
+                    logical = Int32(indices[base + Int64(ix)])
+                next_indices[base + Int64(dst)] = logical
+                next_values[base + Int64(dst)] = vals[j]
 
     @cute.kernel
     def union_sorted(
         self, positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
         indices: cute.Pointer, selected: cute.Pointer, lengths: cute.Pointer, table_stride: Int32,
     ):
-        """In-SMEM 2048-element bitonic sort + Int64 physical page lookup."""
+        """Translate a logically sorted carry to physical slots and append the window."""
         row = Int64(cute.arch.block_idx()[0])
         tid = Int32(cute.arch.thread_idx()[0])
         length = Int32(positions[row]) + Int32(1)
@@ -1794,39 +1512,9 @@ class _Select:
                     selected[row * Int64(UNION) + Int64(d)] = slot
             _exit_thread()
 
-        smem = utils.SmemAllocator()
-        st = smem.allocate(self._union_storage())
-        b_addr = shared_ptr_to_u32(st.buf.data_ptr())
-
-        i_base = Int64(indices.toint()) + row * Int64(TOPK * 4)
-        for j in cutlass.range_constexpr(2):
-            v_idx = tid + Int32(j * 256)
-            u0, u1, u2, u3 = ld_global_nc_v4_u32(i_base + Int64(v_idx * 16))
-            st_shared_v4_u32(b_addr + v_idx * Int32(16), u0, u1, u2, u3)
-        cute.arch.sync_threads()
-
-        k = Int32(2)
-        while k <= Int32(TOPK):
-            j_step = k >> Int32(1)
-            while j_step > Int32(0):
-                j_mask = j_step - Int32(1)
-                for q_i in cutlass.range_constexpr(4):
-                    p_idx = tid + Int32(q_i * 256)
-                    lo = ((p_idx & ~j_mask) << Int32(1)) | (p_idx & j_mask)
-                    hi = lo | j_step
-                    va = ld_shared_i32(b_addr + lo * Int32(4))
-                    vb = ld_shared_i32(b_addr + hi * Int32(4))
-                    asc = (lo & k) == Int32(0)
-                    if (asc and (va > vb)) or ((not asc) and (va < vb)):
-                        st_shared_i32(b_addr + lo * Int32(4), vb)
-                        st_shared_i32(b_addr + hi * Int32(4), va)
-                cute.arch.sync_threads()
-                j_step = j_step >> Int32(1)
-            k = k << Int32(1)
-
         for j in cutlass.range_constexpr(8):
             d = tid + Int32(256 * j)
-            tok = ld_shared_i32(b_addr + d * Int32(4))
+            tok = Int32(indices[row * Int64(TOPK) + Int64(d)])
             selected[row * Int64(UNION) + Int64(d)] = Int32(_physical(pages, seq, table_stride, tok))
         if tid < Int32(WINDOW):
             tok = length - Int32(WINDOW) + tid
