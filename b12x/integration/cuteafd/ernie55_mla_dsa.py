@@ -564,23 +564,18 @@ class _Select:
                     logits, prefix, values, indices,
                 ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
             else:
-                if chunk % Int32(2) == Int32(1):
-                    self.fold_chunk(
-                        query, weights, cache, sequence_ids, pages, logits, prefix,
-                        values, indices, values_alt, indices_alt, offset, extent, table_stride,
-                    ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
-                else:
-                    self.fold_chunk(
-                        query, weights, cache, sequence_ids, pages, logits, prefix,
-                        values_alt, indices_alt, values, indices, offset, extent, table_stride,
-                    ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
-
-        if chunks % Int32(2) == Int32(1):
-            self.union_sorted(positions, sequence_ids, pages, indices, selected, lengths, table_stride).launch(
-                grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
-        else:
-            self.union_sorted(positions, sequence_ids, pages, indices_alt, selected, lengths, table_stride).launch(
-                grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+                first_bank = chunk % Int32(2) == Int32(1)
+                in_values = values if first_bank else values_alt
+                in_indices = indices if first_bank else indices_alt
+                out_values = values_alt if first_bank else values
+                out_indices = indices_alt if first_bank else indices
+                self.fold_chunk(
+                    query, weights, cache, sequence_ids, pages, logits, prefix,
+                    in_values, in_indices, out_values, out_indices, offset, extent, table_stride,
+                ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        result = indices if chunks % Int32(2) == Int32(1) else indices_alt
+        self.union_sorted(positions, sequence_ids, pages, result, selected, lengths, table_stride).launch(
+            grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
 
     @cute.kernel
     def score_decode(
@@ -1294,6 +1289,72 @@ class _Select:
                 result += dot * Float64(weights[row * 64 + Int64(h)])
         return result
 
+    @cute.jit
+    def _exact_f64_score(
+        self, query_row_ptr: Int64, weights_row_ptr: Int64, cache_base: Int64,
+        pages: cute.Pointer, seq: Int32, table_stride: Int32, logical_id: Int32,
+        k64_ptr, red_ptr, tid: Int32,
+    ) -> Float64:
+        """Exact FP64 ``(relu(q @ k) * w).sum()`` across 256 threads for one near-tie boundary candidate."""
+        slot = _physical(pages, seq, table_stride, logical_id)
+        rec_addr = cache_base + slot * Int64(132)
+        if tid < Int32(32):
+            k_sc = Float64(ld_global_nc_f32(rec_addr + Int64(128)))
+            w4 = ld_global_nc_u32(rec_addr + Int64(tid * 4))
+            b0, b1 = fp8x4_e4m3_to_bfloat2x2_native_sm120(w4)
+            k64_ptr[tid * Int32(4) + Int32(0)] = Float64(_bf16_lo(b0)) * k_sc
+            k64_ptr[tid * Int32(4) + Int32(1)] = Float64(_bf16_hi(b0)) * k_sc
+            k64_ptr[tid * Int32(4) + Int32(2)] = Float64(_bf16_lo(b1)) * k_sc
+            k64_ptr[tid * Int32(4) + Int32(3)] = Float64(_bf16_hi(b1)) * k_sc
+        cute.arch.sync_threads()
+
+        h = tid >> Int32(2)
+        sub4 = tid & Int32(3)
+        q_h_ptr = query_row_ptr + Int64(h) * Int64(256) + Int64(sub4 * 64)
+        acc = Float64(0.0)
+        for v_i in cutlass.range_constexpr(4):
+            q0, q1, q2, q3 = ld_global_nc_v4_u32(q_h_ptr + Int64(v_i * 16))
+            d_base = sub4 * Int32(32) + Int32(v_i * 8)
+            acc = acc + Float64(_bf16_lo(q0)) * k64_ptr[d_base + Int32(0)] + Float64(_bf16_hi(q0)) * k64_ptr[d_base + Int32(1)]
+            acc = acc + Float64(_bf16_lo(q1)) * k64_ptr[d_base + Int32(2)] + Float64(_bf16_hi(q1)) * k64_ptr[d_base + Int32(3)]
+            acc = acc + Float64(_bf16_lo(q2)) * k64_ptr[d_base + Int32(4)] + Float64(_bf16_hi(q2)) * k64_ptr[d_base + Int32(5)]
+            acc = acc + Float64(_bf16_lo(q3)) * k64_ptr[d_base + Int32(6)] + Float64(_bf16_hi(q3)) * k64_ptr[d_base + Int32(7)]
+        red_ptr[tid] = acc
+        cute.arch.sync_threads()
+
+        val_h = Float64(0.0)
+        if tid < Int32(64):
+            b4 = tid * Int32(4)
+            dot_h = (red_ptr[b4] + red_ptr[b4 + Int32(1)]) + (red_ptr[b4 + Int32(2)] + red_ptr[b4 + Int32(3)])
+            rel = dot_h if dot_h > Float64(0.0) else Float64(0.0)
+            w_h = Float64(ld_global_nc_f32(weights_row_ptr + Int64(tid * 4)))
+            val_h = rel * w_h
+        cute.arch.sync_threads()
+        if tid < Int32(64):
+            red_ptr[tid] = val_h
+        cute.arch.sync_threads()
+
+        if tid < Int32(32):
+            red_ptr[tid] = red_ptr[tid] + red_ptr[tid + Int32(32)]
+        cute.arch.sync_threads()
+        if tid < Int32(16):
+            red_ptr[tid] = red_ptr[tid] + red_ptr[tid + Int32(16)]
+        cute.arch.sync_threads()
+        if tid < Int32(8):
+            red_ptr[tid] = red_ptr[tid] + red_ptr[tid + Int32(8)]
+        cute.arch.sync_threads()
+        if tid < Int32(4):
+            red_ptr[tid] = red_ptr[tid] + red_ptr[tid + Int32(4)]
+        cute.arch.sync_threads()
+        if tid < Int32(2):
+            red_ptr[tid] = red_ptr[tid] + red_ptr[tid + Int32(2)]
+        cute.arch.sync_threads()
+        if tid == Int32(0):
+            red_ptr[Int32(0)] = red_ptr[Int32(0)] + red_ptr[Int32(1)]
+        cute.arch.sync_threads()
+        res64 = red_ptr[Int32(0)]
+        return res64 if res64 == res64 else Float64(-1.0e300)
+
     @cute.kernel
     def fold_chunk(
         self, query: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer,
@@ -1378,42 +1439,57 @@ class _Select:
                 items[dst] = Int32(_f32_to_desc_sortable_u32(vals[j]))
         cute.arch.sync_threads()
         bucket_size = Int32(meta[2])
-        if bucket_size <= Int32(256):
-            if tid < bucket_size:
-                key = Uint32(items[tid])
-                greater = Int32(0)
-                equal = Int32(0)
-                for i in range(bucket_size):
-                    other = Uint32(items[i])
-                    greater += Int32(other < key)
-                    equal += Int32(other == key and i <= tid)
-                if greater + equal == need:
+        first = Uint32(items[0])
+        different = Uint32(0)
+        for i in range(tid, bucket_size, 256):
+            different = different | (Uint32(items[i]) ^ first)
+        for sh in cutlass.range_constexpr(5):
+            different = different | Uint32(cute.arch.shuffle_sync_bfly(different, offset=1 << sh))
+        if lane == Int32(0):
+            sums[warp] = Int32(different)
+        cute.arch.sync_threads()
+        different = Uint32(sums[lane % Int32(8)])
+        for sh in cutlass.range_constexpr(3):
+            different = different | Uint32(cute.arch.shuffle_sync_bfly(different, offset=1 << sh))
+        shift = Int32(0)
+        for j in cutlass.range_constexpr(6):
+            if (different >> Uint32(8 + 4 * j)) != Uint32(0):
+                shift = Int32(4 + 4 * j)
+        mask = ~(Uint32(0xFF) << Uint32(shift) | ((Uint32(1) << Uint32(shift)) - Uint32(1)))
+        prefix_key = first & mask
+        remaining = need
+        winners = bucket_size
+        while winners > Int32(1):
+            counts[tid] = Int32(0)
+            cute.arch.sync_threads()
+            for i in range(tid, bucket_size, 256):
+                key = Uint32(items[i])
+                if (key & mask) == prefix_key:
+                    b = Int32((key >> Uint32(shift)) & Uint32(255))
+                    red_add_shared_i32(hist + b * Int32(4), Int32(1))
+            cute.arch.sync_threads()
+            cnt = Int32(counts[tid])
+            cute.arch.sync_threads()
+            _block_prefix_sum_256(hist, tid, warp, lane, warp_addr)
+            lo = Int32(counts[tid])
+            if lo < remaining and lo + cnt >= remaining:
+                meta[3] = Int32(prefix_key | (Uint32(tid) << Uint32(shift)))
+                meta[4] = remaining - lo
+                meta[5] = cnt
+            cute.arch.sync_threads()
+            prefix_key = Uint32(meta[3])
+            remaining = Int32(meta[4])
+            winners = Int32(meta[5])
+            mask = mask | (Uint32(255) << Uint32(shift))
+            if shift == Int32(0):
+                winners = Int32(0)
+            shift = cutlass.max(Int32(0), shift - Int32(8))
+        if winners == Int32(1):
+            for i in range(tid, bucket_size, 256):
+                key = Uint32(items[i])
+                if (key & mask) == prefix_key:
                     meta[3] = Int32(key)
             cute.arch.sync_threads()
-        else:
-            prefix_key = Uint32(0)
-            remaining = need
-            for rd in cutlass.range_constexpr(4):
-                shift: cutlass.Constexpr = 24 - 8 * rd
-                mask: cutlass.Constexpr = (0xFFFFFFFF << (32 - 8 * rd)) & 0xFFFFFFFF
-                counts[tid] = Int32(0)
-                cute.arch.sync_threads()
-                for i in range(tid, bucket_size, 256):
-                    key = Uint32(items[i])
-                    if (key & Uint32(mask)) == prefix_key:
-                        b = Int32((key >> Uint32(shift)) & Uint32(255))
-                        red_add_shared_i32(hist + b * Int32(4), Int32(1))
-                cute.arch.sync_threads()
-                cnt = Int32(counts[tid])
-                cute.arch.sync_threads()
-                _block_prefix_sum_256(hist, tid, warp, lane, warp_addr)
-                lo = Int32(counts[tid])
-                if lo < remaining and lo + cnt >= remaining:
-                    meta[3] = Int32(prefix_key | (Uint32(tid) << Uint32(shift)))
-                    meta[4] = remaining - lo
-                cute.arch.sync_threads()
-                prefix_key = Uint32(meta[3])
-                remaining = Int32(meta[4])
         pivot = _desc_u32_to_f32(Uint32(meta[3]))
         eps = fmax_f32(fabs_f32(pivot) * Float32(2.0e-6), Float32(1.0e-7))
         lo, hi = pivot - eps, pivot + eps
@@ -1439,14 +1515,31 @@ class _Select:
         seats = Int32(TOPK) - Int32(meta[1])
         if band > seats:
             seq = Int32(sequence_ids[row])
-            for i in range(warp, band, 8):
-                ix = Int32(items[i])
-                token = offset + ix - Int32(TOPK)
-                if ix < Int32(TOPK):
-                    token = Int32(indices[base + Int64(ix)])
-                score = self._warp_exact_score(query, weights, cache, pages, row, seq, table_stride, token, lane)
-                if lane == Int32(0):
-                    scores[i] = score
+            if band <= Int32(64):
+                # One CTA per boundary candidate; 64 heads run concurrently.
+                # The unused tail of the exact-score array holds both reductions.
+                q_row = Int64(query.toint()) + row * Int64(64 * 128 * 2)
+                w_row = Int64(weights.toint()) + row * Int64(64 * 4)
+                for i in range(band):
+                    ix = Int32(items[i])
+                    token = offset + ix - Int32(TOPK)
+                    if ix < Int32(TOPK):
+                        token = Int32(indices[base + Int64(ix)])
+                    score = self._exact_f64_score(
+                        q_row, w_row, Int64(cache.toint()), pages, seq, table_stride,
+                        token, scores.iterator + 256, scores.iterator + 512, tid,
+                    )
+                    if tid == Int32(0):
+                        scores[i] = score
+            else:
+                for i in range(warp, band, 8):
+                    ix = Int32(items[i])
+                    token = offset + ix - Int32(TOPK)
+                    if ix < Int32(TOPK):
+                        token = Int32(indices[base + Int64(ix)])
+                    score = self._warp_exact_score(query, weights, cache, pages, row, seq, table_stride, token, lane)
+                    if lane == Int32(0):
+                        scores[i] = score
             cute.arch.sync_threads()
             if tid < Int32(128):
                 counts[tid] = Int32(0)
