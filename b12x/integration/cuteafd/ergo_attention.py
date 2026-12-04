@@ -157,9 +157,10 @@ class _Paged:
     @cute.jit
     def __call__(self, q: cute.Pointer, kv: cute.Pointer, positions: cute.Pointer, page_table: cute.Pointer,
                  out: cute.Pointer, rows: Int32, table_stride: Int32, stream: cuda.CUstream):
-        unused = cute.recast_ptr(out, dtype=Float32)
-        self.attn(q, kv, kv, positions, page_table, positions, page_table, q, out, unused, unused,
-                  rows, table_stride, Int32(1), stream)
+        if rows > Int32(0):
+            unused = cute.recast_ptr(out, dtype=Float32)
+            self.attn(q, kv, kv, positions, page_table, positions, page_table, q, out, unused, unused,
+                      rows, table_stride, Int32(1), stream)
 
 
 class _Sliding:
@@ -170,9 +171,10 @@ class _Sliding:
     def __call__(self, q: cute.Pointer, kv_step: cute.Pointer, ring: cute.Pointer, positions: cute.Pointer,
                  ring_slots: cute.Pointer, seq_first: cute.Pointer, out: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        unused = cute.recast_ptr(out, dtype=Float32)
-        self.attn(q, ring, kv_step, positions, seq_first, ring_slots, seq_first, q, out, unused, unused,
-                  rows, Int32(0), Int32(1), stream)
+        if rows > Int32(0):
+            unused = cute.recast_ptr(out, dtype=Float32)
+            self.attn(q, ring, kv_step, positions, seq_first, ring_slots, seq_first, q, out, unused, unused,
+                      rows, Int32(0), Int32(1), stream)
 
 
 def compile_ergo_attention_aot(*, heads=64, kind, kv_cache="bf16"):

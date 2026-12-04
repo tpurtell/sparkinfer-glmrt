@@ -49,12 +49,12 @@ class ErgoResidualGate:
                  out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
         if rows > Int32(0):
             self.kernel(branch, residual, b, r, out).launch(
-                grid=(32, rows, 1), block=(256, 1, 1), stream=stream)
+                grid=(rows, 32, 1), block=(256, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, branch: cute.Pointer, residual: cute.Pointer, b: cute.Pointer, r: cute.Pointer,
                out: cute.Pointer):
-        tile, row, _ = cute.arch.block_idx()
+        row, tile, _ = cute.arch.block_idx()
         col = Int32(tile) * Int32(256) + Int32(cute.arch.thread_idx()[0])
         at = Int64(row) * Int64(8192) + Int64(col)
         _view(out)[at] = _add(_mul(_view(b)[col], _view(branch)[at]),

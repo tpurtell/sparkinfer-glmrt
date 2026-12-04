@@ -143,7 +143,7 @@ class ExpertProjection:
                     values[j] = v
                 grouped = first + Int64(r)
                 # A partial final tile may contain fewer than four rows per warp.
-                mask = Int32(255) << (lane // Int32(8) * Int32(8))
+                mask = Uint32(255) << Uint32((lane // Int32(8)) * Int32(8))
                 if const_expr(self.up):
                     _pack_quad(values, out, out_sf, grouped, col, self.n, mask)
                 else:
@@ -153,6 +153,7 @@ class ExpertProjection:
 class ErgoMxfp4Partials:
     def __init__(self, width, input_format, format, max_rows):
         self.width, self.input_format = width, input_format
+        self.max_rows = max_rows
         self.writer = PartialWriter(HIDDEN, format)
         self.prep = MoePrep(experts=EXPERTS, top_k=TOPK, pad=1, max_tiles=_tiles(max_rows * TOPK),
                             tile_rows=TILE_ROWS, chunked=True, pair_indices=True)
@@ -199,7 +200,7 @@ class ErgoMxfp4Partials:
     def __call__(self, x: cute.Pointer, ids: cute.Pointer, up: cute.Pointer, up_scale: cute.Pointer,
                  down: cute.Pointer, down_scale: cute.Pointer, row_map: cute.Pointer, out: cute.Pointer,
                  scratch: cute.Pointer, region_rows: Int32, rows: Int32, stream: cuda.CUstream):
-        if region_rows > Int32(0):
+        if region_rows > Int32(0) and region_rows <= Int32(self.max_rows):
             pairs = region_rows * Int32(TOPK)
             groups = cutlass.min(pairs, Int32(EXPERTS))
             tiles = groups + (pairs - groups) // Int32(TILE_ROWS)
