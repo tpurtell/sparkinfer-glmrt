@@ -170,6 +170,7 @@ def write_empty_row_and_exit(
     hpb: cutlass.Constexpr,
     dim: cutlass.Constexpr,
     num_threads: cutlass.Constexpr,
+    sinkless: cutlass.Constexpr = False,
 ):
     """Zero BF16 output row-head slice and emit exact Float32 sink LSE when length == 0."""
     # Total BF16 elements = hpb * dim; 16-byte stores cover 8 BF16 elements each.
@@ -183,7 +184,10 @@ def write_empty_row_and_exit(
     if tid < Int32(hpb):
         h = head_base + tid
         lse_addr = Int64(query_row) * Int64(num_heads) + Int64(h)
-        lse_ptr[lse_addr] = Float32(sink_ptr[h])
+        if cutlass.const_expr(sinkless):
+            lse_ptr[lse_addr] = Float32(float("-inf"))
+        else:
+            lse_ptr[lse_addr] = Float32(sink_ptr[h])
     _exit_thread()
 
 
@@ -1130,6 +1134,7 @@ def _reduce_head_splits(
     max_splits: cutlass.Constexpr,
     dim: cutlass.Constexpr,
     partial_fmt: cutlass.Constexpr,
+    sinkless: cutlass.Constexpr,
 ):
     """Merge ``row_splits`` deterministic partials for one `(row, head)` in warp `lane`."""
     gmax_s = Float32(-1.0e30)
@@ -1148,9 +1153,13 @@ def _reduce_head_splits(
     for shift in cutlass.range_constexpr(5):
         m_splits = fmax_f32(m_splits, Float32(cute.arch.shuffle_sync_bfly(m_splits, offset=1 << shift)))
 
-    sink_val = Float32(sink[head])
-    sink_log2 = sink_val * Float32(_LOG2E)
-    m_fin = fmax_f32(m_splits, sink_log2)
+    sink_val = Float32(float("-inf"))
+    sink_log2 = sink_val
+    m_fin = m_splits
+    if cutlass.const_expr(not sinkless):
+        sink_val = Float32(sink[head])
+        sink_log2 = sink_val * Float32(_LOG2E)
+        m_fin = fmax_f32(m_splits, sink_log2)
     rel_w = exp2_approx(m_lane - m_fin) if active != Int32(0) else Float32(0.0)
     term = gsum_s * rel_w if active != Int32(0) else Float32(0.0)
     split_w = rel_w if cutlass.const_expr(partial_fmt == "fp32") else term
@@ -1161,12 +1170,16 @@ def _reduce_head_splits(
 
     inv_d = Float32(0.0)
     if m_splits > Float32(-1.0e29):
-        sink_w = exp2_approx(sink_log2 - m_fin)
-        denom = denom_splits + sink_w
+        denom = denom_splits
+        if cutlass.const_expr(not sinkless):
+            denom = denom_splits + exp2_approx(sink_log2 - m_fin)
         if denom > Float32(0.0):
             inv_d = div_full_f32(Float32(1.0), denom)
         if lane == Int32(0):
-            lse[row64 * Int64(heads) + Int64(head)] = (m_fin + log2_approx(denom)) * Float32(_LN2)
+            result_lse = m_fin + log2_approx(denom)
+            if cutlass.const_expr(not sinkless):
+                result_lse *= Float32(_LN2)
+            lse[row64 * Int64(heads) + Int64(head)] = result_lse
     elif lane == Int32(0):
         lse[row64 * Int64(heads) + Int64(head)] = sink_val
 
@@ -1280,7 +1293,9 @@ class Ernie55SplitMerge:
         chunk_tokens: int = 128,
         window_tokens: int = 128,
         heads_per_cta: int = 2,
+        sinkless: bool = False,
     ):
+        self.sinkless = sinkless
         self.heads = int(heads)
         self.max_splits = int(max_splits)
         self.split_chunk = int(split_chunk)
@@ -1370,4 +1385,5 @@ class Ernie55SplitMerge:
             max_splits=self.max_splits,
             dim=self.dim,
             partial_fmt=self.partial_fmt,
+            sinkless=self.sinkless,
         )

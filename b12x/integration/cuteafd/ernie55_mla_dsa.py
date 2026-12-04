@@ -92,6 +92,7 @@ from ._ernie55_attn_common import (
     ctz_u32,
     clz_u64,
     exp2_approx,
+    log2_approx,
     f16x2_has_tiny_oct,
     f64_to_raw_bits,
     fence_mbarrier_init_release_cluster,
@@ -713,7 +714,8 @@ class _Select:
     PREFILL_BQ = 64
     PREFILL_BK = 256
 
-    def __init__(self):
+    def __init__(self, *, parity=False):
+        self.parity = parity
         self.candidates = 8192
 
     def _decode_storage(self):
@@ -854,7 +856,7 @@ class _Select:
                 self.score_decode(
                     query, weights, cache, positions, sequence_ids, pages,
                     logits, values, values_alt, indices_alt, selected, prefix,
-                    offset, extent, table_stride,
+                    offset, extent, table_stride, Int32(0),
                 ).launch(grid=(dec_k_tiles, rows, 1), block=(128, 1, 1), stream=stream)
             elif is_med:
                 med_k_tiles = (extent + Int32(self.MED_BK - 1)) // Int32(self.MED_BK)
@@ -875,13 +877,13 @@ class _Select:
                     self.seed_select_8k(
                         query, weights, cache, sequence_ids, pages,
                         logits, values_alt, indices_alt, selected, prefix,
-                        values, indices, extent, width, table_stride, scorer_bk,
+                        values, indices, extent, width, table_stride, scorer_bk, cache, values,
                     ).launch(grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)
                 else:
                     self.fold_chunk_8k(
                         query, weights, cache, sequence_ids, pages,
                         logits, values_alt, indices_alt, selected, prefix,
-                        values, indices, offset, extent, width, table_stride,
+                        values, indices, offset, extent, width, table_stride, cache,
                     ).launch(grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)
             else:
                 if chunk == 0:
@@ -904,7 +906,7 @@ class _Select:
         positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
         logits: cute.Pointer, values: cute.Pointer, values_alt: cute.Pointer, indices_alt: cute.Pointer,
         selected: cute.Pointer, prefix: cute.Pointer,
-        offset: Int32, extent: Int32, table_stride: Int32,
+        offset: Int32, extent: Int32, table_stride: Int32, rank: Int32,
     ):
         k_tile, r, _ = cute.arch.block_idx()
         tid = Int32(cute.arch.thread_idx()[0])
@@ -915,9 +917,17 @@ class _Select:
         n = cutlass.max(Int32(0), Int32(positions[row]) + Int32(1) - Int32(WINDOW))
         live = n if n > Int32(TOPK) else Int32(0)
         if offset == Int32(0) and Int32(k_tile) == Int32(0) and tid == Int32(0):
-            prefix[row] = live
+            if not cutlass.const_expr(self.parity) or rank == Int32(0):
+                prefix[row] = live
         if token_k0 >= live or local_k0 >= extent:
             _exit_thread()
+
+        pg = Int64(0)
+        if cutlass.const_expr(self.parity):
+            pg = Int64(pages[Int64(sequence_ids[row]) * Int64(table_stride) + Int64(token_k0 // Int32(PAGE))])
+            if (pg & Int64(1)) != Int64(rank):
+                _exit_thread()
+            pg = pg >> Int64(1)
 
         tok_rem = cutlass.min(live - token_k0, extent - local_k0)
         n_valid = cutlass.min(Int32(self.DECODE_BK), tok_rem)
@@ -952,7 +962,8 @@ class _Select:
         if tid < Int32(64):
             st_shared_f32(sW_addr + tid * Int32(4), Float32(weights[row * Int64(64) + Int64(tid)]))
 
-        pg = Int64(pages[Int64(sequence_ids[row]) * Int64(table_stride) + Int64(token_k0 // Int32(PAGE))])
+        if cutlass.const_expr(not self.parity):
+            pg = Int64(pages[Int64(sequence_ids[row]) * Int64(table_stride) + Int64(token_k0 // Int32(PAGE))])
         slot0 = pg * Int64(PAGE) + Int64(token_k0 & Int32(PAGE - 1))
         k_gmem_base = Int64(cache.toint()) + slot0 * Int64(132)
         use_tma = ((k_gmem_base & Int64(15)) == Int64(0)) and ((n_valid & Int32(3)) == Int32(0))
@@ -1101,7 +1112,12 @@ class _Select:
         if tid == Int32(0):
             tile_mx = fmax_f32(ld_shared_f32(sKraw_addr + Int32(1024)), ld_shared_f32(sKraw_addr + Int32(1028)))
             tile_mx = fmax_f32(tile_mx if tile_mx == tile_mx else Float32(0.0), Float32(0.0))
-            if offset == Int32(0):
+            if cutlass.const_expr(self.parity):
+                # The two CUDA devices write disjoint entries. Later chunks
+                # combine on the projection owner without PCIe peer atomics.
+                tile_stride = Int64(_SELECT_SUPER_CHUNK // self.DECODE_BK)
+                st_global_f32(Int64(values.toint()) + (row * tile_stride + Int64(k_tile)) * Int64(4), tile_mx)
+            elif offset == Int32(0):
                 st_global_f32(Int64(values.toint()) + (row * Int64(TOPK) + Int64(k_tile)) * Int64(4), tile_mx)
             else:
                 red_max_global_u32(
@@ -1769,12 +1785,15 @@ class _Select:
 
     @cute.jit
     def _exact_f64_score_512t(
-        self, query_row_ptr: Int64, weights_row_ptr: Int64, cache_base: Int64,
+        self, query_row_ptr: Int64, weights_row_ptr: Int64, cache_base: Int64, cache1_base: Int64,
         pages: cute.Pointer, seq: Int32, table_stride: Int32, logical_id: Int32,
         k64_ptr, red_ptr, tid: Int32,
     ) -> Float64:
         """Exact FP64 ``(relu(q @ k) * w).sum()`` across 512 threads (2 barriers/candidate)."""
         slot = _physical(pages, seq, table_stride, logical_id)
+        if cutlass.const_expr(self.parity):
+            cache_base = cache1_base if (slot & Int64(PAGE)) != Int64(0) else cache_base
+            slot = (slot // Int64(2 * PAGE)) * Int64(PAGE) + slot % Int64(PAGE)
         rec_addr = cache_base + slot * Int64(132)
         if tid < Int32(32):
             k_sc = Float64(ld_global_nc_f32(rec_addr + Int64(128)))
@@ -1819,7 +1838,7 @@ class _Select:
     @cute.jit
     def _resolve_wide_band(
         self,
-        query: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer,
+        query: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer, cache1: cute.Pointer,
         sequence_ids: cute.Pointer, pages: cute.Pointer, indices: cute.Pointer,
         row: Int64, total_n: Int32, n_hi: Int32, hi_key: Uint32, lo_key: Uint32,
         table_stride: Int32, sKey_addr: Int32, sNewId_addr: Int32,
@@ -1909,7 +1928,7 @@ class _Select:
                                 )
                                 if cutlass.const_expr(block_threads == 512):
                                     sc64 = self._exact_f64_score_512t(
-                                        q_row_ptr, w_row_ptr, cache_base, pages, seq, table_stride, lid_b,
+                                        q_row_ptr, w_row_ptr, cache_base, Int64(cache1.toint()), pages, seq, table_stride, lid_b,
                                         k64_ptr, red64_ptr, tid,
                                     )
                                 else:
@@ -2064,6 +2083,7 @@ class _Select:
         selected: cute.Pointer, prefix: cute.Pointer,
         values: cute.Pointer, indices: cute.Pointer,
         extent: Int32, width: Int32, table_stride: Int32, scorer_bk: Int32,
+        cache1: cute.Pointer, tile_bounds: cute.Pointer,
     ):
         """Chunk 0 selector over ``<= 8192`` scores across 512 threads with exact FP64 tie-breaking."""
         row = Int64(cute.arch.block_idx()[0])
@@ -2126,8 +2146,10 @@ class _Select:
             _exit_thread()
 
         # Reduce chunk 0 per-tile contribution bounds before overwriting values[row].
+        bound_stride: cutlass.Constexpr = _SELECT_SUPER_CHUNK // self.DECODE_BK if self.parity else TOPK
         active_tiles = (valid_new + scorer_bk - Int32(1)) // scorer_bk
-        c_loc = ld_global_nc_f32(Int64(values.toint()) + (row * Int64(TOPK) + Int64(tid)) * Int64(4)) if tid < active_tiles else Float32(0.0)
+        bounds_base = Int64(tile_bounds.toint()) if cutlass.const_expr(self.parity) else Int64(values.toint())
+        c_loc = ld_global_nc_f32(bounds_base + (row * Int64(bound_stride) + Int64(tid)) * Int64(4)) if tid < active_tiles else Float32(0.0)
         c_loc = fmax_f32(c_loc if c_loc == c_loc else Float32(0.0), Float32(0.0))
         max_c_init = _block_max_f32_512t(c_loc, warp, lane, sWsum_addr)
         has_mixed_w_init = _row_weight_has_mixed_signs(weights, row, tid, lane, sWsum_addr)
@@ -2245,7 +2267,7 @@ class _Select:
             for b_i in cutlass.range(n_band, unroll=1):
                 lid_b = ld_shared_i32(sBandPos_addr + b_i * Int32(4))
                 sc64 = self._exact_f64_score_512t(
-                    q_row_ptr, w_row_ptr, cache_base, pages, seq, table_stride, lid_b,
+                    q_row_ptr, w_row_ptr, cache_base, Int64(cache1.toint()), pages, seq, table_stride, lid_b,
                     k64_ptr, red_f64_ptr, tid,
                 )
                 if tid == Int32(0):
@@ -2280,7 +2302,7 @@ class _Select:
             cute.arch.sync_threads()
         else:
             self._resolve_wide_band(
-                query, weights, cache, sequence_ids, pages, indices,
+                query, weights, cache, cache1, sequence_ids, pages, indices,
                 row, valid_new, n_hi, hi_key, lo_key, table_stride,
                 sKey_addr, Int32(0), st.sHist.data_ptr(), sHist_addr,
                 sWinBits_addr, sBandBits_addr, sWsum_addr, sMeta_addr,
@@ -2339,7 +2361,7 @@ class _Select:
     @cute.jit
     def _compact_carry_512t(
         self,
-        query: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer,
+        query: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer, cache1: cute.Pointer,
         sequence_ids: cute.Pointer, pages: cute.Pointer,
         values: cute.Pointer, indices: cute.Pointer, selected: cute.Pointer,
         row: Int64,
@@ -2450,7 +2472,7 @@ class _Select:
             for b_i in cutlass.range(n_band, unroll=1):
                 lid_b = ld_shared_i32(sBandId_addr + b_i * Int32(4))
                 sc64 = self._exact_f64_score_512t(
-                    q_row_ptr, w_row_ptr, cache_base, pages, seq, table_stride, lid_b,
+                    q_row_ptr, w_row_ptr, cache_base, Int64(cache1.toint()), pages, seq, table_stride, lid_b,
                     k64_ptr, red_f64_ptr, tid,
                 )
                 if tid == Int32(0):
@@ -2486,7 +2508,7 @@ class _Select:
             cute.arch.sync_threads()
         else:
             self._resolve_wide_band(
-                query, weights, cache, sequence_ids, pages, indices,
+                query, weights, cache, cache1, sequence_ids, pages, indices,
                 row, total_n, n_hi, hi_key, lo_key, table_stride,
                 sKey_addr, sNewId_addr, sHist_ptr, sHist_addr,
                 sWinBits_addr, sBandBits_addr, sWsum_addr, sMeta_addr,
@@ -2610,6 +2632,7 @@ class _Select:
         selected: cute.Pointer, prefix: cute.Pointer,
         values: cute.Pointer, indices: cute.Pointer,
         offset: Int32, extent: Int32, width: Int32, table_stride: Int32,
+        cache1: cute.Pointer,
     ):
         """512-thread in-place SMEM fold over 8192-key super-chunk with deferred intermediate FP64."""
         row = Int64(cute.arch.block_idx()[0])
@@ -2692,7 +2715,7 @@ class _Select:
                 max_abs = _block_max_f32_512t(mx_loc, warp, lane, sWsum_addr)
                 mx_loc = max_abs
                 min_c, n_extra = self._compact_carry_512t(
-                    query, weights, cache, sequence_ids, pages, values, indices, selected,
+                    query, weights, cache, cache1, sequence_ids, pages, values, indices, selected,
                     row, n_extra, n_buf, max_abs, (is_final_step and is_row_final), table_stride,
                     sKey_addr, sNewId_addr, sEvict_addr,
                     st.sHist.data_ptr(), sHist_addr, sWinBits_addr, sBandBits_addr, sWsum_addr,
@@ -3172,7 +3195,7 @@ class _Select:
             cute.arch.sync_threads()
         else:
             self._resolve_wide_band(
-                query, weights, cache, sequence_ids, pages, indices,
+                query, weights, cache, cache, sequence_ids, pages, indices,
                 row, total_n, n_hi, hi_key, lo_key, table_stride,
                 sKey_addr, sNewId_addr, st.sHist.data_ptr(), sHist_addr,
                 sWinBits_addr, sBandBits_addr, sWsum_addr, sMeta_addr,
@@ -3374,7 +3397,9 @@ class _Attention:
         max_splits: int = DEFAULT_MLA_MAX_SPLITS,
         split_chunk: int = DEFAULT_MLA_SPLIT_CHUNK,
         partial_fmt: str = DEFAULT_MLA_PARTIAL_FMT,
+        sinkless: bool = False,
     ):
+        self.sinkless = sinkless
         self.layout = layout
         self.content_fmt = layout.content_fmt
         self.rope_fmt = layout.rope_fmt
@@ -4082,7 +4107,7 @@ class _Attention:
             if split_idx == Int32(0):
                 write_empty_row_and_exit(
                     latent, lse, sink, query_row, head_base, Int32(HEADS), tid,
-                    hpb=self.hpb, dim=512, num_threads=self.num_threads,
+                    hpb=self.hpb, dim=512, num_threads=self.num_threads, sinkless=self.sinkless,
                 )
             _exit_thread()
 
@@ -4207,10 +4232,16 @@ class _Attention:
         sm_h1 = kv_base_addr + (gid + Int32(8)) * Int32(1024)
         if cutlass.const_expr(self.max_splits == 1) or row_splits <= Int32(1):
             out_row_base = Int64(latent.toint()) + (row64 * Int64(HEADS) + Int64(head_base)) * Int64(512 * 2)
-            alpha_s0, inv0, lse0 = finalize_with_sink_log2(gmax0, gsum0, Float32(sink[head_base + gid]))
-            alpha_s1, inv1, lse1 = finalize_with_sink_log2(gmax1, gsum1, Float32(sink[head_base + gid + Int32(8)]))
-            scale0 = alpha_s0 * inv0
-            scale1 = alpha_s1 * inv1
+            if cutlass.const_expr(self.sinkless):
+                scale0 = div_full_f32(Float32(1.0), gsum0) if gsum0 > Float32(0.0) else Float32(0.0)
+                scale1 = div_full_f32(Float32(1.0), gsum1) if gsum1 > Float32(0.0) else Float32(0.0)
+                lse0 = gmax0 + log2_approx(gsum0) if gsum0 > Float32(0.0) else Float32(float("-inf"))
+                lse1 = gmax1 + log2_approx(gsum1) if gsum1 > Float32(0.0) else Float32(float("-inf"))
+            else:
+                alpha_s0, inv0, lse0 = finalize_with_sink_log2(gmax0, gsum0, Float32(sink[head_base + gid]))
+                alpha_s1, inv1, lse1 = finalize_with_sink_log2(gmax1, gsum1, Float32(sink[head_base + gid + Int32(8)]))
+                scale0 = alpha_s0 * inv0
+                scale1 = alpha_s1 * inv1
 
             if cutlass.const_expr(self.content_fmt == "i4"):
                 for p_idx in cutlass.range_constexpr(4):

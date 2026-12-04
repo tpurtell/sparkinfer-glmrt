@@ -3153,3 +3153,172 @@ def test_ernie55_hca_prefill_wide_m_oracle_and_graph(heads: int) -> None:
         finally:
             del big_swa, big_comp
             torch.cuda.empty_cache()
+
+
+@torch.inference_mode()
+def test_ernie55_context_exact_selector_and_parity_partition():
+    """Cross-parity near ties at the 8192 fold boundary, high pool offsets and padded rows."""
+    from b12x.integration.cuteafd import ernie55_context as ctx
+
+    device = torch.device("cuda")
+    width = 8192 + 256
+    length = width + WINDOW
+    page_count = (length + PAGE - 1) // PAGE
+    # Both compact bank offsets exceed 2 GiB for live rows. Unmapped prefixes
+    # contain no initialized records and must never be gathered or selected.
+    first_page = 2 * (2**31 // (PAGE * 132) + 1)
+    pages = torch.arange(page_count, dtype=torch.int32, device=device).flip((0,)) + first_page
+    physical = pages.long().repeat_interleave(PAGE) * PAGE + torch.arange(PAGE, device=device).repeat(page_count)
+    slots = physical[:length]
+
+    # Use the checked-in ERNIE checkpoint witness and native index record generator.
+    path = Path(__file__).with_name("fixtures") / "ernie55_layer7_r0.bf16"
+    witness = torch.frombuffer(bytearray(path.read_bytes()), dtype=torch.bfloat16).to(device)
+    key = witness[:128].float().reshape(1, 128)
+    record, _ = _make_index_records_gpu(key)
+    records = record.expand(length, -1).clone()
+    scale = records[:, 128:].contiguous().view(torch.int32).reshape(-1)
+    nominal = scale[0].clone()
+    scale.fill_(int(nominal) - (1 << 17))
+    scale[:TOPK-1] = nominal + (1 << 17)
+    # Exactly one remaining prefix winner: two adjacent representable scales,
+    # on opposite GPUs, separated by the 8192-key seed/fold boundary.
+    scale[8191], scale[8192] = nominal, nominal + 1
+    records[:, 128:] = scale.reshape(-1, 1).view(torch.uint8)
+    cache = torch.empty(((first_page + page_count) * PAGE, 132), dtype=torch.uint8, device=device)
+    cache[slots] = records
+    bank_tokens = ((first_page + page_count + 1) // 2) * PAGE
+    banks = [torch.empty((bank_tokens, 132), dtype=torch.uint8, device=device) for _ in range(2)]
+    local = (slots // (2 * PAGE)) * PAGE + slots % PAGE
+    for rank, bank in enumerate(banks):
+        live = (slots // PAGE) % 2 == rank
+        bank[local[live]] = records[live]
+    positions = torch.tensor([length - 1, 2175, 0, -1], dtype=torch.int32, device=device)
+    rows = len(positions)
+    seq = torch.full_like(positions, 0)
+    query = key.to(torch.bfloat16).expand(rows, HEADS, 128).contiguous()
+    weights = witness[:HEADS].abs().float().expand(rows, -1).contiguous()
+    weights[:, 1::2] *= -0.01
+    sizes = [SELECT_CHUNK, None, TOPK, TOPK, TOPK, TOPK, UNION, None]
+    dtypes = [torch.float32, torch.int32, torch.float32, torch.int32, torch.float32, torch.int32, torch.int32, torch.int32]
+
+    def scratch():
+        return [torch.full((rows, size) if size else (rows,), -123, dtype=dtype, device=device)
+                for size, dtype in zip(sizes, dtypes)]
+
+    layers = compile_ernie55_index_select_aot(max_rows=rows, max_context=length)
+    score = ctx.compile_ernie55_context_score_aot()
+    fold = ctx.compile_ernie55_context_fold_aot()
+    partition = ctx.compile_ernie55_context_partition_aot()
+    reference, actual = scratch(), scratch()
+    tile_bounds = torch.empty((rows, 128), device=device)
+    logits, prefix, values, indices, values_alt, indices_alt, selected, lengths = actual
+    outputs = [(torch.empty_like(selected), torch.empty_like(lengths)) for _ in range(2)]
+    layers.launch(query, weights, cache, positions, seq, pages, *reference, scalars=(rows, width, page_count))
+    def launch_context(live_rows):
+        for offset in range(0, width, 8192):
+            for rank in (1, 0):
+                score.launch(query, weights, banks[rank], positions, seq, pages, logits, tile_bounds,
+                             values_alt, indices_alt, selected, prefix, scalars=(live_rows, width, page_count, offset, rank))
+            fold.launch(query, weights, *banks, positions, seq, pages, logits, tile_bounds, prefix,
+                        values, indices, values_alt, indices_alt, selected, lengths, scalars=(live_rows, width, page_count, offset))
+        partition.launch(selected, lengths, *outputs[0], *outputs[1], scalars=(live_rows,))
+
+    launch_context(1)
+    single = selected[0].clone()
+    with _frozen("ERNIE Context mixed-row selector replay"):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            launch_context(rows)
+        graph.replay()
+    assert torch.equal(selected[0], single)
+    assert torch.equal(selected, reference[-2])
+    assert torch.equal(lengths, reference[-1])
+    assert slots[8192] in selected[0, :TOPK]
+    assert slots[8191] not in selected[0, :TOPK]
+    for rank, (shard_slots, shard_lengths) in enumerate(outputs):
+        for row in range(rows):
+            original = reference[-2][row, :int(lengths[row])].long()
+            shard = original[(original // PAGE) % 2 == rank]
+            assert int(shard_lengths[row]) == len(shard)
+            assert torch.equal(shard_slots[row, :len(shard)], shard // (2 * PAGE) * PAGE + shard % PAGE)
+            assert torch.all(shard_slots[row, len(shard):] == -1)
+
+
+@pytest.mark.parametrize("kind", MLA_KV_CACHES)
+@torch.inference_mode()
+def test_ernie55_context_partial_sink_and_stage(kind):
+    from b12x.integration.cuteafd import ernie55_context as ctx
+
+    device = torch.device("cuda")
+    path = Path(__file__).with_name("fixtures") / "ernie55_layer7_r0.bf16"
+    key = torch.frombuffer(bytearray(path.read_bytes()), dtype=torch.bfloat16).to(device).reshape(1, 576)
+    # Opposite values put both partials and the single trained sink into the final denominator.
+    keys = torch.cat((key, -key))
+    layout = parse_mla_kv_cache(kind)
+    if kind == "bf16":
+        data = keys.view(torch.uint8)
+        decoded = keys.float()
+    elif kind == "fp8":
+        latent = keys[:, :512].float().reshape(2, 4, 128)
+        scales = _fp8_scale_torch(latent.abs().amax(dim=-1, keepdim=True))
+        data = torch.cat(((latent / scales).to(torch.float8_e4m3fn).view(torch.uint8).reshape(2, 512),
+                          scales.view(torch.uint8).reshape(2, 16), keys[:, 512:].contiguous().view(torch.uint8)), dim=1)
+        decoded = _decode_mla_fp8_records(data)
+    else:
+        data = pack_mla_record_torch(keys[:, :512], keys[:, 512:], layout)
+        decoded = torch.cat(unpack_mla_record_torch(data, layout), dim=1).float()
+
+    # Scatter each native row once using shuffled physical pages, then gather
+    # into densely numbered staging pages. Both negative sentinels preserve canaries.
+    physical_pages = torch.tensor([1, 0, 3, 2, -1], dtype=torch.int32, device=device)
+    n = 4 * PAGE
+    i = torch.arange(n, device=device)
+    slots = physical_pages[i // PAGE] * PAGE + (i % PAGE).int()
+    rank = slots // PAGE % 2
+    index, _ = _make_index_records_gpu(keys[:, :128].float())
+    packed = data[rank.long()].contiguous()
+    packed_index = index[rank.long()].contiguous()
+    mla = [torch.full((n // 2, layout.record_bytes), 0xCD, dtype=torch.uint8, device=device) for _ in range(2)]
+    idx = [torch.full((n // 2, 132), 0xCD, dtype=torch.uint8, device=device) for _ in range(2)]
+    slots[0] = -1
+    ctx.compile_ernie55_context_scatter_aot().launch(packed, packed_index, slots, *mla, *idx,
+                                                     scalars=(n, layout.record_bytes))
+    stage_mla = torch.full((len(physical_pages) * PAGE, layout.record_bytes), 0x51, dtype=torch.uint8, device=device)
+    stage_idx = torch.full((len(stage_mla), 132), 0x51, dtype=torch.uint8, device=device)
+    ctx.compile_ernie55_context_gather_aot().launch(*mla, *idx, physical_pages, stage_mla, stage_idx,
+                                                    scalars=(len(physical_pages), layout.record_bytes))
+    for result, source in ((stage_mla, packed), (stage_idx, packed_index)):
+        assert torch.all(result[0] == 0xCD)
+        assert torch.equal(result[1:n], source[1:])
+        assert torch.all(result[n:] == 0x51)
+
+    rows = 3
+    query = (key.float() * (16.0 / key.float().square().sum())).to(torch.bfloat16).expand(rows, HEADS, 576).contiguous()
+    sink = key[0, :HEADS].contiguous().float()
+    lens = torch.tensor([[0, 1, 451], [0, 450, 1]], dtype=torch.int32, device=device)
+    program = ctx.compile_ernie55_context_partial_aot(kind=kind)
+    scratch = _alloc_prog_scratch(program, rows, device)
+    partials = []
+    for rank in range(2):
+        selected = torch.full((rows, UNION), -1, dtype=torch.int32, device=device)
+        for row in range(rows):
+            size = int(lens[rank, row])
+            selected[row, :size] = torch.arange(1, size + 1, device=device, dtype=torch.int32)
+        out = torch.full((rows, HEADS, 512), float("nan"), dtype=torch.bfloat16, device=device)
+        lse = torch.full((rows, HEADS), float("nan"), device=device)
+        cache = mla[rank].view(torch.bfloat16) if kind == "bf16" else mla[rank]
+        program.launch(query, cache, selected, lens[rank], out, lse, scratch, scalars=(rows,))
+        assert torch.all(lse[0].isneginf())
+        assert torch.all(out[0].view(torch.int16) == 0)
+        scores = query[1:, 0].float() @ decoded[rank] / 16
+        expected_lse = (scores + lens[rank, 1:].float().log()) / math.log(2)
+        torch.testing.assert_close(lse[1:], expected_lse[:, None].expand(-1, HEADS), rtol=0.005, atol=0.005)
+        partials.extend((out, lse))
+    result = torch.empty_like(partials[0])
+    ctx.compile_ernie55_context_combine_aot().launch(*partials, sink, result, scalars=(rows,))
+    scores = query.float() @ decoded.T / 16 + lens.T.float().log()[:, None, :]
+    logits = torch.cat((scores, sink.expand(rows, -1)[..., None]), dim=-1)
+    expected = logits.softmax(-1)[..., :2] @ decoded[:, :512]
+    assert torch.all(result[0].view(torch.int16) == 0)
+    assert _rel_rmse(result[1:], expected[1:]) < 0.015
