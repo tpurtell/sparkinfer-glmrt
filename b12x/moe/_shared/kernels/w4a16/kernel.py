@@ -9787,6 +9787,7 @@ class W4A16TopKSumKernel:
         sm121_pdl_full_rot: bool = False,
         pdl_legacy_prefetch: bool = False,
         pdl_10w: bool = False,
+        pdl_disable_1warp: bool = False,
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
@@ -9885,7 +9886,9 @@ class W4A16TopKSumKernel:
             if (self.reply_format != 0 or self.sm120_pdl_shfl)
             else (10 if self.pdl_10w else 8)
         )
-        self.pdl_1warp_max_units = 256 if self.sm120_pdl_shfl else 0
+        self.pdl_1warp_max_units = (
+            0 if pdl_disable_1warp else (256 if self.sm120_pdl_shfl else 0)
+        )
         self.sm121_pdl_full_rot = bool(
             sm121_pdl_full_rot
             and self.full_rotation
@@ -9975,23 +9978,41 @@ class W4A16TopKSumKernel:
             total = active_m * Int32(self.hidden_size)
             grid = (_covering_count(total, self.cta_threads), 1, 1)
         if cutlass.const_expr(self.sm120_pdl_shfl):
-            if total <= Int32(self.pdl_1warp_max_units):
-                self.kernel_1warp(
-                    fc2_flat,
-                    output_flat,
-                    topk_weights_flat,
-                    route_expert_ids_flat,
-                    expert_map_flat,
-                    svh_flat,
-                    weight_num_experts,
-                    route_num_experts,
-                    active_m,
-                ).launch(
-                    grid=(total, 1, 1),
-                    block=[32, 1, 1],
-                    use_pdl=True,
-                    stream=stream,
-                )
+            if cutlass.const_expr(self.pdl_1warp_max_units > 0):
+                if total <= Int32(self.pdl_1warp_max_units):
+                    self.kernel_1warp(
+                        fc2_flat,
+                        output_flat,
+                        topk_weights_flat,
+                        route_expert_ids_flat,
+                        expert_map_flat,
+                        svh_flat,
+                        weight_num_experts,
+                        route_num_experts,
+                        active_m,
+                    ).launch(
+                        grid=(total, 1, 1),
+                        block=[32, 1, 1],
+                        use_pdl=True,
+                        stream=stream,
+                    )
+                else:
+                    self.kernel(
+                        fc2_flat,
+                        output_flat,
+                        topk_weights_flat,
+                        route_expert_ids_flat,
+                        expert_map_flat,
+                        svh_flat,
+                        weight_num_experts,
+                        route_num_experts,
+                        active_m,
+                    ).launch(
+                        grid=grid,
+                        block=[self.cta_threads, 1, 1],
+                        use_pdl=True,
+                        stream=stream,
+                    )
             else:
                 self.kernel(
                     fc2_flat,
@@ -12789,8 +12810,25 @@ def compile_w4a16_topk_sum(
         and torch.cuda.is_available()
         and torch.cuda.get_device_capability(torch.cuda.current_device()) == (12, 0)
     )
-    sm120_pdl = bool(sm120_cap and int(topk) <= 16)
-    sm120_pdl_shfl = bool(sm120_cap and int(topk) <= 12 and int(m) > 80)
+    sm121_cap = (
+        full_rotation
+        and not coupled_hadamard
+        and int(reply_format) == 0
+        and not row_addresses
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability(torch.cuda.current_device()) == (12, 1)
+    )
+    is_ernie_sm121 = bool(
+        sm121_cap
+        and int(topk) == 10
+        and int(hidden_size) == 2048
+        and str(full_rotation_output_dtype) == "fp32"
+    )
+    sm120_pdl = bool((sm120_cap and int(topk) <= 16) or is_ernie_sm121)
+    sm120_pdl_shfl = bool(
+        (sm120_cap and int(topk) <= 12 and int(m) > 80)
+        or (is_ernie_sm121 and int(m) > 80)
+    )
     is_ernie_sm120 = bool(
         sm120_cap
         and not sm120_pdl_shfl
@@ -12803,6 +12841,7 @@ def compile_w4a16_topk_sum(
         and not coupled_hadamard
         and reply_format == 0
         and ((int(topk) + 7) // 8) <= 4
+        and not is_ernie_sm121
         and torch.cuda.is_available()
         and torch.cuda.get_device_capability(torch.cuda.current_device()) == (12, 1)
     )
@@ -12823,8 +12862,9 @@ def compile_w4a16_topk_sum(
         sm120_pdl=sm120_pdl,
         sm120_pdl_shfl=sm120_pdl_shfl,
         sm121_pdl_full_rot=sm121_pdl_full_rot,
-        pdl_legacy_prefetch=bool(is_ernie_sm120 and int(m) > 16),
-        pdl_10w=bool(is_ernie_sm120 and int(m) <= 16),
+        pdl_legacy_prefetch=bool((is_ernie_sm120 or is_ernie_sm121) and int(m) > 16 and not sm120_pdl_shfl),
+        pdl_10w=bool((is_ernie_sm120 or is_ernie_sm121) and int(m) <= 16),
+        pdl_disable_1warp=bool(is_ernie_sm121),
     )
     base_cache_key = (
         "w4a16_topk_sum",

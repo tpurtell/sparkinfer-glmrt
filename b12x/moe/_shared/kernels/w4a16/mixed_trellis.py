@@ -2787,15 +2787,31 @@ def compile_mixed_trellis(
             top_k, compact_weights, tier1_bits,
         )
         _is_extended_sm121_k4 = _geom_key in _extended_sm121_k4_geoms
+        _is_ernie_sm121_k4 = (
+            int(hidden_size) == 2048
+            and int(intermediate_size) % 256 == 0
+            and int(top_k) == 10
+            and not compact_weights
+            and str(activation).strip().lower() == "situ"
+            and trellis_codebook == MUL1
+            and int(tier0_bits) == 4
+            and int(tier1_bits) in (4, 5)
+            and full_rotation_output_dtype in ("fp32", "bf16")
+        )
         use_sm121_k4_decode = (
             _k4_decode_override
             if _k4_decode_override is not None
             else (
                 int(tier0_bits) == 4
-                and (_geom_key in _stock_sm121_k4_geoms or _is_extended_sm121_k4)
+                and (
+                    (
+                        (_geom_key in _stock_sm121_k4_geoms or _is_extended_sm121_k4)
+                        and full_rotation_output_dtype == "bf16"
+                    )
+                    or _is_ernie_sm121_k4
+                )
                 and trellis_codebook in (MCG, MUL1)
                 and rotation_input_dtype == "bf16"
-                and full_rotation_output_dtype == "bf16"
                 and int(size_m) <= 80
                 and int(moe_block_size) == 8
                 and not grouped_m8_fc2
@@ -2837,7 +2853,8 @@ def compile_mixed_trellis(
                 descriptor_bits=descriptor_bits,
                 compact_weights=compact_weights,
                 preserve_parent_shared_words=(
-                    _is_extended_sm121_k4 and _k4_decode_override is None
+                    (_is_extended_sm121_k4 or _is_ernie_sm121_k4)
+                    and _k4_decode_override is None
                 ),
             )
         use_sm120_k4_decode = (
