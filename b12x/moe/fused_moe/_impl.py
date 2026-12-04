@@ -10892,6 +10892,25 @@ class _DynamicMoELaunch:
                 gate_iterator,
                 half_layout,
             )
+        elif cutlass.const_expr(self._kernel.fc1_gate_half_atom):
+            # Zero-copy gate view at weight row n.  Its row extent is the
+            # shard width, so the half-live last tile reads zeros past row n.
+            b_w13_up = b_w13
+            b_w13_bytes = cute.recast_ptr(
+                b_w13.iterator.align(16),
+                dtype=cutlass.Uint8,
+            )
+            gate_iterator = cute.recast_ptr(
+                (b_w13_bytes + self._n * self._k // 2).align(16),
+                dtype=b_w13.element_type,
+            )
+            b_w13_gate = cute.make_tensor(
+                gate_iterator,
+                cute.make_layout(
+                    (self._n, self._k, row_counts.shape[0]),
+                    stride=(self._k, 1, self._w1_n * self._k),
+                ),
+            )
         else:
             b_w13_up = b_w13
             b_w13_gate = b_w13
@@ -11444,6 +11463,29 @@ def _get_dynamic_kernel(
         swap_ab = False
     if separate_w13_halves:
         swap_ab = False
+    # The three GB10 forms below are measured on SM121 only, so they are scoped
+    # to that capability; every other device compiles the same kernels as before.
+    gb10_nvfp4_silu = bool(
+        quant_mode == "nvfp4"
+        and activation_spec.activation == "silu"
+        and _current_compute_capability() == (12, 1)
+    )
+    # A 64-mod-128 shard (V4.1 TP4, 576) keeps the fused unswapped FC1.  Its
+    # gate half starts half way into a 128-row scale atom; the kernel reads the
+    # two checkpoint atoms a gate tile spans directly, so the transposed FC1
+    # (padded token tile, two passes over 32-wide intermediate tiles) is not
+    # needed.
+    fc1_gate_half_atom = bool(
+        gb10_nvfp4_silu
+        and swap_ab
+        and _swap_env is None
+        and int(n) % 128 == 64
+        and mma_tiler_mn[0] <= 32
+        and not materialize_intermediate
+        and not external_route_plan
+    )
+    if fc1_gate_half_atom:
+        swap_ab = False
     dynamic_down_n = align_up(n, 32) if quant_mode == "nvfp4" and n % 32 == 16 else n
 
     # The key is also the program's compile spec, so every element is spelled
@@ -11480,6 +11522,20 @@ def _get_dynamic_kernel(
     )
     if nvfp4_output_shards != 1:
         cache_key += ("nvfp4_output_shards", nvfp4_output_shards)
+    if fc1_gate_half_atom:
+        cache_key += ("fc1_gate_half_atom",)
+    # The deterministic scatter updates eight outputs per 16-byte
+    # read-modify-write; the arithmetic is unchanged.
+    vector_output_update = bool(
+        gb10_nvfp4_silu and deterministic_output and not materialize_intermediate
+    )
+    if vector_output_update:
+        cache_key += ("vector_output_update",)
+    # Every leader work publication waits for the CTA's reads of the previous
+    # one, which makes the claim loops racecheck-clean.
+    ordered_work_claims = gb10_nvfp4_silu
+    if ordered_work_claims:
+        cache_key += ("ordered_work_claims",)
     reuse_compiled = _first_env(
         "B12X_DYNAMIC_REUSE_COMPILED",
         "B12X_LEVEL10_REUSE_COMPILED",
@@ -11527,6 +11583,12 @@ def _get_dynamic_kernel(
     kernel_kwargs["direct_routing"] = bool(direct_routing)
     if nvfp4_output_shards != 1:
         kernel_kwargs["nvfp4_output_shards"] = nvfp4_output_shards
+    if fc1_gate_half_atom:
+        kernel_kwargs["fc1_gate_half_atom"] = True
+    if vector_output_update:
+        kernel_kwargs["vector_output_update"] = True
+    if ordered_work_claims:
+        kernel_kwargs["ordered_work_claims"] = True
     kernel_kwargs["prequantized_input"] = bool(prequantized_input)
     if external_route_plan:
         kernel_kwargs["external_route_plan"] = True
