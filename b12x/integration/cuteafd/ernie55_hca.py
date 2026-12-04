@@ -16,7 +16,7 @@ SM120/SM121 Tensor Core HCA architecture:
   depends ONLY on that row's key count and static ``device_sm_count`` (never live
   batch ``rows``), keeping ``spec == decode`` 100% bitwise identical across all
   decode/verify batch sizes ``rows in 1..64``. Single-split rows bypass scratch and
-  merge completely; multi-split rows emit normalized FP16 partials coalesced
+  merge completely; multi-split rows emit normalized BF16 partials coalesced
   into a zero-SMEM, barrier-free 2-way pipelined warp merge (``Ernie55SplitMerge``).
 - Wide prefill (``rows > 64``, strictly outside the decode/verify ``DECODE_ROWS``
   invariance contract): dispatches to the 8-warp (``hpb=32, n_wg=2, bi=32,
@@ -101,7 +101,7 @@ _HCA_PAIR_STRIDE = 1200  # 1168 B + 32 B pad -> conflict-free for transposed ldm
 
 DEFAULT_HCA_MAX_SPLITS = 4
 DEFAULT_HCA_SPLIT_CHUNK = 64
-DEFAULT_HCA_PARTIAL_FMT = "fp16"
+DEFAULT_HCA_PARTIAL_FMT = "bf16"
 
 
 @cute.jit
@@ -1482,9 +1482,6 @@ def compile_ernie55_hca_aot(
     split_chunk = DEFAULT_HCA_SPLIT_CHUNK if _split_chunk is None else int(_split_chunk)
     partial_fmt = DEFAULT_HCA_PARTIAL_FMT if _partial_fmt is None else str(_partial_fmt)
 
-    is_default = (_max_splits is None and _split_chunk is None and _partial_fmt is None)
-    extra_key = () if is_default else (max_splits, split_chunk, partial_fmt)
-
     base_operands = (
         Operand("q", torch.bfloat16, f"[rows,{heads},512]"),
         Operand("positions", torch.int32, "[rows]"),
@@ -1530,7 +1527,7 @@ def compile_ernie55_hca_aot(
         operands=operands,
         scalars=scalars,
         geometry=geometry,
-        key=(heads, *extra_key),
+        key=(heads, max_splits, split_chunk, partial_fmt),
         scratch=scratch,
         doc=__doc__,
     )

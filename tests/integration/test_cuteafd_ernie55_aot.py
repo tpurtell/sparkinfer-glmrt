@@ -1752,6 +1752,50 @@ def test_ernie55_spec_decode_bitwise_invariance() -> None:
 
 
 @torch.inference_mode()
+def test_ernie55_hca_split_partial_range() -> None:
+    """Preserve a large scaled FP8 channel and a negative BF16 rotary channel across splits."""
+    dev = torch.device("cuda")
+    torch.manual_seed(256)
+    comp, swa = _make_valid_hca_caches(2, 128, dev)
+    # Modify the existing record generator's first latent and rotary channels.
+    # Use the same values across all records so averaging cannot hide overflow.
+    for payload, scales in [
+        (swa[:, :PAYLOAD_BYTES], swa[:, PAYLOAD_BYTES:]),
+        *[(comp[:, slot * PAYLOAD_BYTES:(slot + 1) * PAYLOAD_BYTES],
+           comp[:, 2 * PAYLOAD_BYTES + slot * SCALE_BYTES:]) for slot in range(2)],
+    ]:
+        payload[:, :1] = torch.tensor([2.0], dtype=torch.float8_e4m3fn, device=dev).view(torch.uint8)
+        scales[:, 0] = 143
+        payload[:, MAIN_NOPE:MAIN_NOPE + 2] = torch.tensor(
+            [-131072.0], dtype=torch.bfloat16, device=dev
+        ).view(torch.uint8)
+
+    q = torch.randn(1, 32, 512, device=dev, dtype=torch.bfloat16) * 0.25
+    q[:, :, :64] = 0  # Omit the amplified scale block and rotary channel from scores.
+    q[:, :, MAIN_NOPE] = 0
+    pos = torch.tensor([511], device=dev, dtype=torch.int32)
+    seq = torch.zeros_like(pos)
+    pages = torch.arange(2, device=dev, dtype=torch.int32).unsqueeze(0)
+    slots = torch.arange(128, device=dev, dtype=torch.int32).unsqueeze(0)
+    sink = torch.randn(32, device=dev) * 0.3
+    out = torch.empty_like(q)
+    lse = torch.empty(1, 32, device=dev)
+    program = compile_ernie55_hca_aot(heads=32)
+    scratch = _alloc_prog_scratch(program, 1, dev)
+    _launch_hca(program, q, pos, seq, pages, comp, slots, swa, sink, out, lse, 1, 2, scratch)
+
+    keys = torch.cat([_decode_hca_compressed_page_f64(comp).flatten(0, 1),
+                      _decode_hca_record_584_f64(swa)])
+    logits = torch.cat([(q[0].double() @ keys.T) * (512 ** -0.5), sink[:, None]], dim=1)
+    ref = logits.softmax(1)[:, :-1] @ keys
+    assert torch.isfinite(out).all()
+    channels = [0, MAIN_NOPE]
+    assert (ref[:, channels].abs() > 65504).all()
+    torch.testing.assert_close(out[0, :, channels].double(), ref[:, channels], rtol=0.006, atol=0)
+    torch.testing.assert_close(lse[0].double(), logits.logsumexp(1), rtol=2e-6, atol=2e-5)
+
+
+@torch.inference_mode()
 def test_ernie55_long_context_splitk_strict_oracle_and_compressor_accuracy() -> None:
     """Verify multi-split 128K HCA/MLA strict oracle bounds and 8-group compressor pool accuracy."""
     dev = torch.device("cuda")
