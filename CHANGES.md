@@ -1,5 +1,15 @@
 # Changes
 
+- Dense trellis wide prefill above 64 SMs, bit-identical outputs:
+  - **`b12x/gemm/trellis_linear/_native.py`:** when the last partial wave of a
+    standalone K8/K6 BF16 projection would need more than one 64x64 CTA per SM,
+    it runs as 128x64 pieces (`multiply_prefill_x64`) if they fit one CTA per
+    SM, else as 128x96 column groups (`multiply_prefill_128x96`), behind full
+    raster waves of `multiply_prefill_128_prefix`. The prefix and x64 kernels
+    hand stages over with a `cp.async` group and one arrival per producer
+    thread; `multiply_prefill_128` keeps its hand-off. Each kernel has one
+    launch site. Devices with 64 SMs or fewer are unchanged.
+
 - MUL1 dense-core trellis parity with MCG across K6/K8 prefill and decode
   (tracking tpurtell/cuteafd#2937):
   - **`b12x/gemm/trellis_linear/_native.py`:** extend `prefill_128_body`,
