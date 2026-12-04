@@ -10,7 +10,7 @@ from .ernie55_mla_dsa import (
     _SELECT_SUPER_CHUNK, _SELECT_BAND_CAP, _SELECT_EXTRA_CAP, _Attention, _Select,
     _cache_kind, _compile, _op, canonical_mla_kv_cache, mla_kv_cache_tag,
     ld_global_nc_f32, st_global_f32, ld_global_nc_u32, st_global_u32, ld_global_nc_v4_u32, st_global_v4_u32,
-    fmax_f32, ballot_sync, popc_u32, lanemask_lt, Ernie55SplitMerge, scratch_per_row_bytes,
+    fmax_f32, ballot_sync, popc_u32, lanemask_lt, Ernie55SplitMerge, scratch_per_row_bytes, _exit_thread,
 )
 from ._common import Operand
 from .context_split import _Combine
@@ -145,18 +145,56 @@ class _Fold(_Select):
                 st_global_f32(address, fmax_f32(ld_global_nc_f32(address), bound))
 
 
+class _DensePartition:
+    @cute.jit
+    def __call__(self, positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
+                 selected: cute.Pointer, lengths: cute.Pointer, rows: Int32, table_stride: Int32,
+                 rank: Int32, stream: cuda.CUstream):
+        self.kernel(positions, sequence_ids, pages, selected, lengths, table_stride, rank).launch(
+            grid=(rows, 1, 1), block=(PAGE, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(self, positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
+               selected: cute.Pointer, lengths: cute.Pointer, table_stride: Int32, rank: Int32):
+        row = Int64(cute.arch.block_idx()[0])
+        lane = Int32(cute.arch.thread_idx()[0])
+        length = Int32(positions[row]) + Int32(1)
+        if length > Int32(UNION):
+            _exit_thread()
+        table = Int64(sequence_ids[row]) * Int64(table_stride)
+        base = row * Int64(UNION)
+        count = Int32(0)
+        # Dense union_sorted enumerates logical tokens in order. A whole
+        # physical page belongs to one rank, including its final partial page.
+        for p in cutlass.range((length + Int32(PAGE - 1)) // Int32(PAGE), unroll=1):
+            page = Int32(pages[table + Int64(p)])
+            if page >= Int32(0) and (page & Int32(1)) == rank:
+                live = cutlass.min(Int32(PAGE), length - Int32(p * PAGE))
+                if lane < live:
+                    selected[base + Int64(count + lane)] = (page >> Int32(1)) * Int32(PAGE) + lane
+                count += live
+        if lane == Int32(0):
+            lengths[row] = count
+        col = count + lane
+        while col < Int32(UNION):
+            selected[base + Int64(col)] = Int32(-1)
+            col += Int32(PAGE)
+
+
 class _Partition:
     @cute.jit
-    def __call__(self, selected: cute.Pointer, lengths: cute.Pointer,
+    def __call__(self, positions: cute.Pointer, selected: cute.Pointer, lengths: cute.Pointer,
                  selected0: cute.Pointer, lengths0: cute.Pointer, selected1: cute.Pointer,
                  lengths1: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(selected, lengths, selected0, lengths0, selected1, lengths1).launch(
+        self.kernel(positions, selected, lengths, selected0, lengths0, selected1, lengths1).launch(
             grid=(rows, 2, 1), block=(32, 1, 1), stream=stream)
 
     @cute.kernel
-    def kernel(self, selected: cute.Pointer, lengths: cute.Pointer,
+    def kernel(self, positions: cute.Pointer, selected: cute.Pointer, lengths: cute.Pointer,
                selected0: cute.Pointer, lengths0: cute.Pointer, selected1: cute.Pointer, lengths1: cute.Pointer):
         r, rank, _ = cute.arch.block_idx()
+        if Int32(positions[Int64(r)]) < Int32(UNION):
+            _exit_thread()
         base = Int64(r) * Int64(UNION)
         length = Int32(lengths[Int64(r)])
         lane = Int32(cute.arch.thread_idx()[0])
@@ -254,11 +292,18 @@ def compile_ernie55_context_fold_aot():
         scalars=("rows", "width", "table_stride", "offset"), geometry=_selector_geometry())
 
 
+def compile_ernie55_context_dense_partition_aot():
+    return _compile(_DensePartition(), "context_dense_partition", (
+        _op("positions", I, "[rows]"), _op("sequence_ids", I, "[rows]"), _op("pages", I, "[sequences,stride]"),
+        _op("selected", I, "[rows,2176]", "inout"), _op("lengths", I, "[rows]", "inout")),
+        scalars=("rows", "table_stride", "rank"), geometry={"page_rows": PAGE, "union": UNION})
+
+
 def compile_ernie55_context_partition_aot():
     return _compile(_Partition(), "context_partition", (
-        _op("selected", I, "[rows,2176]"), _op("lengths", I, "[rows]"),
-        _op("selected0", I, "[rows,2176]", "out"), _op("lengths0", I, "[rows]", "out"),
-        _op("selected1", I, "[rows,2176]", "out"), _op("lengths1", I, "[rows]", "out")),
+        _op("positions", I, "[rows]"), _op("selected", I, "[rows,2176]"), _op("lengths", I, "[rows]"),
+        _op("selected0", I, "[rows,2176]", "inout"), _op("lengths0", I, "[rows]", "inout"),
+        _op("selected1", I, "[rows,2176]", "inout"), _op("lengths1", I, "[rows]", "inout")),
         geometry={"page_rows": PAGE, "union": UNION})
 
 
