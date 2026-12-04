@@ -7,8 +7,6 @@ the E4M3/F16 decoded fragments. Live rows never select a different arithmetic.
 """
 from __future__ import annotations
 
-import os
-
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -1064,8 +1062,8 @@ class NativeTrellisLinear:
             and g.get("groups", 1) == 1
             and not self.compact_head
         )
-        self.body_waves = os.environ.get("B12X_DUEL10_BODY_WAVES", "") if self.n % 128 == 0 and self.n >= 384 else ""
-        self.prefill_split_handoff = os.environ.get("B12X_DUEL10_MP_HANDOFF", "") == "split"
+        # Wave-fitted 128x128 body launch: needs whole 128-column tiles and a 96-column group.
+        self.body_waves = self.n % 128 == 0 and self.n >= 384
         self.wide_prefill = None
         if self.prefill_128_body and self.max_rows > 64:
             from ._prefill_wide import WidePrefillK8K6
@@ -1386,7 +1384,7 @@ class NativeTrellisLinear:
                     if cutlass.const_expr(self.prefill_128_body and self.wide_prefill is not None):
                         sms = max(Int32(1), cta_limit // Int32(4))
                         use_waves = Int32(0)
-                        if cutlass.const_expr(self.body_waves == "all"):
+                        if cutlass.const_expr(self.body_waves):
                             if sms > Int32(64):
                                 use_waves = Int32(1)
                         if use_waves > Int32(0):
@@ -2618,8 +2616,6 @@ class NativeTrellisLinear:
         if tid == Int32(0):
             for s in cutlass.range_constexpr(self.prefill_stages):
                 _mbar_init(bar_full + Int32(8 * s), Int32(_PREFILL_PRODUCER_THREADS))
-                if cutlass.const_expr(self.prefill_split_handoff):
-                    _mbar_init(bar_full + Int32(64 + 8 * s), Int32(_PREFILL_PRODUCER_THREADS))
                 _mbar_init(bar_empty + Int32(8 * s), Int32(_PREFILL_CONSUMER_THREADS))
             _fence_mbar_init()
         cute.arch.sync_threads()
@@ -2645,7 +2641,7 @@ class NativeTrellisLinear:
                     nb64 = task % n_tiles
                 stage_cnt = self._prefill_produce_tile(p_tid, base, x_ptr, payload_ptr, rows, m0, nb64, stage_cnt)
                 task += step
-            if cutlass.const_expr(self.bits in (6, 8) and not self.prefill_split_handoff):
+            if cutlass.const_expr(self.bits in (6, 8)):
                 if stage_cnt > Int32(0):
                     _cp_async_wait_n(0)
                     last_pair = (stage_cnt - Int32(1)) & Int32(1)
@@ -2685,8 +2681,6 @@ class NativeTrellisLinear:
         if tid == Int32(0):
             for s in cutlass.range_constexpr(self.prefill_stages):
                 _mbar_init(bar_full + Int32(8 * s), Int32(_PREFILL_PRODUCER_THREADS))
-                if cutlass.const_expr(self.prefill_split_handoff):
-                    _mbar_init(bar_full + Int32(64 + 8 * s), Int32(_PREFILL_PRODUCER_THREADS))
                 _mbar_init(bar_empty + Int32(8 * s), Int32(_PREFILL_CONSUMER_THREADS))
             _fence_mbar_init()
         cute.arch.sync_threads()
@@ -2709,7 +2703,7 @@ class NativeTrellisLinear:
                     payloads[2].iterator.toint(), payloads[3].iterator.toint())
                 stage_cnt = self._prefill_produce_tile(p_tid, base, x_ptr, payload_ptr, rows, m0, nb64, stage_cnt)
                 task += step
-            if cutlass.const_expr(self.bits in (6, 8) and not self.prefill_split_handoff):
+            if cutlass.const_expr(self.bits in (6, 8)):
                 if stage_cnt > Int32(0):
                     _cp_async_wait_n(0)
                     last_pair = (stage_cnt - Int32(1)) & Int32(1)
@@ -4123,10 +4117,7 @@ class NativeTrellisLinear:
                 _cp_async4_zfill_offset(
                     sa_pair, i * 2048,
                     x_cur, i * 32 * self.k, rem_rows, i * 16)
-            if cutlass.const_expr(self.prefill_split_handoff):
-                _cp_async_mbar_arrive_noinc(bf_pair + Int32(64))
-            else:
-                _cp_async_commit()
+            _cp_async_commit()
             for k16_in_64 in cutlass.range_constexpr(4):
                 wa, wb = _k6_align_shfl(w_s0[k16_in_64, 0], w_s0[k16_in_64, 1], prev_lane, shift)
                 if cutlass.const_expr(self.mul1):
@@ -4142,9 +4133,7 @@ class NativeTrellisLinear:
                         b0, b1 = _f16x2_to_bf16x2(b0), _f16x2_to_bf16x2(b1)
                         b2, b3 = _f16x2_to_bf16x2(b2), _f16x2_to_bf16x2(b3)
                     _st_shared_v4_u32_offset(sw_pair, k16_in_64 * 4 * w_tile_bytes, b0, b1, b2, b3)
-            if cutlass.const_expr(self.prefill_split_handoff):
-                _mbar_arrive(bf_pair)
-            elif stage_cnt > Int32(0):
+            if stage_cnt > Int32(0):
                 _cp_async_wait_n(1)
                 _mbar_arrive(prev_pair_bf)
             if kb + Int32(1) < num_kb:
@@ -4159,10 +4148,7 @@ class NativeTrellisLinear:
                 _cp_async4_zfill_offset(
                     sa_pair, stage_bytes + i * 2048,
                     x_cur, 128 + i * 32 * self.k, rem_rows, i * 16)
-            if cutlass.const_expr(self.prefill_split_handoff):
-                _cp_async_mbar_arrive_noinc(bf_pair + Int32(64) + Int32(8))
-            else:
-                _cp_async_commit()
+            _cp_async_commit()
             x_cur = x_cur + Int64(256)
             for k16_in_64 in cutlass.range_constexpr(4):
                 wa, wb = _k6_align_shfl(w_s1[k16_in_64, 0], w_s1[k16_in_64, 1], prev_lane, shift)
@@ -4179,11 +4165,8 @@ class NativeTrellisLinear:
                         b0, b1 = _f16x2_to_bf16x2(b0), _f16x2_to_bf16x2(b1)
                         b2, b3 = _f16x2_to_bf16x2(b2), _f16x2_to_bf16x2(b3)
                     _st_shared_v4_u32_offset(sw_pair, stage_bytes + k16_in_64 * 4 * w_tile_bytes, b0, b1, b2, b3)
-            if cutlass.const_expr(self.prefill_split_handoff):
-                _mbar_arrive(bf_pair + Int32(8))
-            else:
-                _cp_async_wait_n(1)
-                _mbar_arrive(bf_pair)
+            _cp_async_wait_n(1)
+            _mbar_arrive(bf_pair)
             for k16_in_64 in cutlass.range_constexpr(4):
                 off1 = (4 + k16_in_64) * 1536
                 w_s1[k16_in_64, 0] = _ld_global_nc_u32_offset(p0_cur, off1)
@@ -4228,8 +4211,6 @@ class NativeTrellisLinear:
                     for s in cutlass.range_constexpr(2):
                         s_off = s * stage_bytes
                         _mbar_wait(bf_pair + Int32(8 * s), phase)
-                        if cutlass.const_expr(self.prefill_split_handoff):
-                            _mbar_wait(bf_pair + Int32(64 + 8 * s), phase)
                         for k16_in_64 in cutlass.range_constexpr(4):
                             a_addr = pair_base + (a_lane_off ^ Int32(k16_in_64 * 32))
                             a0_0, a1_0, a2_0, a3_0 = _ldmatrix_m8n8x4_b16_offset(a_addr, s_off)
@@ -4336,10 +4317,7 @@ class NativeTrellisLinear:
                 _cp_async4_zfill_offset(
                     sa_pair, i * 2048,
                     x_cur, i * 32 * self.k, rem_rows, i * 16)
-            if cutlass.const_expr(self.prefill_split_handoff):
-                _cp_async_mbar_arrive_noinc(bf_pair + Int32(64))
-            else:
-                _cp_async_commit()
+            _cp_async_commit()
             for k16_in_64 in cutlass.range_constexpr(4):
                 z0 = _k8_shfl_prev(w_s0[k16_in_64, 1], prev_lane)
                 b0, b1, b2, b3 = _dequant_k8_words_to_half2x4(
@@ -4353,9 +4331,7 @@ class NativeTrellisLinear:
                         b0, b1 = _f16x2_to_bf16x2(b0), _f16x2_to_bf16x2(b1)
                         b2, b3 = _f16x2_to_bf16x2(b2), _f16x2_to_bf16x2(b3)
                     _st_shared_v4_u32_offset(sw_pair, k16_in_64 * 4 * w_tile_bytes, b0, b1, b2, b3)
-            if cutlass.const_expr(self.prefill_split_handoff):
-                _mbar_arrive(bf_pair)
-            elif stage_cnt > Int32(0):
+            if stage_cnt > Int32(0):
                 _cp_async_wait_n(1)
                 _mbar_arrive(prev_pair_bf)
             if kb + Int32(1) < num_kb:
@@ -4369,10 +4345,7 @@ class NativeTrellisLinear:
                 _cp_async4_zfill_offset(
                     sa_pair, stage_bytes + i * 2048,
                     x_cur, 128 + i * 32 * self.k, rem_rows, i * 16)
-            if cutlass.const_expr(self.prefill_split_handoff):
-                _cp_async_mbar_arrive_noinc(bf_pair + Int32(64) + Int32(8))
-            else:
-                _cp_async_commit()
+            _cp_async_commit()
             x_cur = x_cur + Int64(256)
             for k16_in_64 in cutlass.range_constexpr(4):
                 z0 = _k8_shfl_prev(w_s1[k16_in_64, 1], prev_lane)
@@ -4387,11 +4360,8 @@ class NativeTrellisLinear:
                         b0, b1 = _f16x2_to_bf16x2(b0), _f16x2_to_bf16x2(b1)
                         b2, b3 = _f16x2_to_bf16x2(b2), _f16x2_to_bf16x2(b3)
                     _st_shared_v4_u32_offset(sw_pair, stage_bytes + k16_in_64 * 4 * w_tile_bytes, b0, b1, b2, b3)
-            if cutlass.const_expr(self.prefill_split_handoff):
-                _mbar_arrive(bf_pair + Int32(8))
-            else:
-                _cp_async_wait_n(1)
-                _mbar_arrive(bf_pair)
+            _cp_async_wait_n(1)
+            _mbar_arrive(bf_pair)
             for k16_in_64 in cutlass.range_constexpr(4):
                 v0, v1 = _ld_global_nc_v2_u32_offset(p0_cur, (4 + k16_in_64) * 2048)
                 w_s1[k16_in_64, 0], w_s1[k16_in_64, 1] = v0, v1
@@ -4435,8 +4405,6 @@ class NativeTrellisLinear:
                     for s in cutlass.range_constexpr(2):
                         s_off = s * stage_bytes
                         _mbar_wait(bf_pair + Int32(8 * s), phase)
-                        if cutlass.const_expr(self.prefill_split_handoff):
-                            _mbar_wait(bf_pair + Int32(64 + 8 * s), phase)
                         for k16_in_64 in cutlass.range_constexpr(4):
                             a_addr = pair_base + (a_lane_off ^ Int32(k16_in_64 * 32))
                             a0_0, a1_0, a2_0, a3_0 = _ldmatrix_m8n8x4_b16_offset(a_addr, s_off)

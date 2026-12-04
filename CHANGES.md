@@ -1,5 +1,25 @@
 # Changes
 
+- Dense trellis wide prefill (rows 65+) for standalone K8/K6 BF16 MCG/MUL1
+  projections, bit-identical outputs:
+  - **`b12x/gemm/trellis_linear/_prefill_wide.py`, `_native.py`:** Neon's
+    warp-specialized `prefill_128_swizzled`, `prefill_64_swizzled` and
+    `prefill_64_splitk` kernels and the structural capability check that
+    replaces the measured shape list; rows 65-129 leave the split-K decode
+    route. The 64-wide prefill hands stages over with `cp.async` groups and one
+    thread arrival per producer, which clears the `compute-sanitizer` racecheck
+    hazards of the mixed `cp.async`/thread mbarrier arrivals.
+  - **`_native.py`:** the 128x128 body kernels (`multiply_prefill_128`,
+    `_128_prefix`, `_x64`, `_128x96`) use the same group hand-off. With more
+    than 64 SMs, rows 130+ launch through `_launch_prefill_body_waves`: a
+    problem that fits one wave of 128x64 tiles runs as that wave, otherwise
+    full waves of 128x128 tiles run one CTA per SM and the last partial wave
+    runs as 64x64, 128x64 or 128x96 pieces. `multiply_prefill_128x96` computes
+    its piece origin arithmetically and exports with STACK 0. With 64 SMs or
+    fewer the swizzled route is kept.
+  - **`b12x/integration/cuteafd/trellis_transform.py`:** Neon's `kernel_wide`
+    row-worker transform for rows above 64.
+
 - MUL1 dense-core trellis parity with MCG across K6/K8 prefill and decode
   (tracking tpurtell/cuteafd#2937):
   - **`b12x/gemm/trellis_linear/_native.py`:** extend `prefill_128_body`,
