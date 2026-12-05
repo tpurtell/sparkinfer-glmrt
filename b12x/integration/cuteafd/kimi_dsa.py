@@ -14,30 +14,13 @@ import math
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64, Uint32
+from cutlass import Int32, Int64
 import torch
 
-from b12x._lib.intrinsics import (
-    cvt_f32x4_to_e4m3x4,
-    div_rn_f32,
-    fabs_f32,
-    fmax_f32,
-    pow2_ceil_ue8m0,
-)
 from ._common import Operand, Scalar, compile_program
 from ._fp8_weights import projection
-from ._glm_kernels import (
-    FP8_MAX,
-    GlmIndexPost,
-    _bf16,
-    _fp8_scale,
-    _rsqrt,
-    _source_index,
-    _warp_max,
-    _warp_sum,
-    glm_projection,
-)
-from ._live_rows import exit_thread, load_live_rows, with_live_rows
+from ._glm_kernels import GlmIndexPost, glm_projection
+from ._live_rows import with_live_rows
 from .glm_indexer import compile_glm_index_topk_aot
 from .glm_attention import _IndexProducer, _align_i64, index_producer_scratch_bytes
 
@@ -76,39 +59,11 @@ def _post(g):
         query_amax_floor=1e-10, key_amax_floor=1e-4)
 
 
-class _KimiIndexPostLive(GlmIndexPost):
-    """Live-row-bounded specialization of ``GlmIndexPost`` for Kimi K3.1."""
+class _KimiIndexPostLive:
+    """AOT argument-order adapter forwarding ``live_rows_ptr`` to ``GlmIndexPost._launch``."""
 
-    def __init__(self, g: KimiDsaGeometry):
-        super().__init__(
-            heads=g.index_heads, eps=g.index_norm_eps,
-            weight_scale=g.index_heads ** -0.5 * g.index_head_dim ** -0.5,
-            page_rows=g.page_rows, rope=False, scale_format="ue8m0",
-            query_amax_floor=1e-10, key_amax_floor=1e-4,
-        )
-
-    @cute.jit
-    def _launch(self, iq: cute.Pointer, kw: cute.Pointer, positions: cute.Pointer,
-                slots: cute.Pointer, cos_sin: cute.Pointer, k_weight: cute.Pointer,
-                k_bias: cute.Pointer, q_fp8: cute.Pointer, head_weights: cute.Pointer,
-                cache: cute.Pointer, rows: Int32, stream: cuda.CUstream,
-                live_rows_ptr: cute.Pointer):
-        m = Int64(rows)
-        h = self.heads
-        self.live_kernel(
-            cute.make_tensor(iq, cute.make_layout((m, h, 128), stride=(h * 128, 128, 1))),
-            cute.make_tensor(kw, cute.make_layout((m, 128 + h), stride=(128 + h, 1))),
-            cute.make_tensor(positions, cute.make_layout((m,))),
-            cute.make_tensor(slots, cute.make_layout((m,))),
-            cos_sin,
-            cute.make_tensor(k_weight, cute.make_layout((128,))),
-            cute.make_tensor(k_bias, cute.make_layout((128,))),
-            q_fp8,
-            cute.make_tensor(head_weights, cute.make_layout((m, h), stride=(h, 1))),
-            cache,
-            rows,
-            live_rows_ptr,
-        ).launch(grid=(rows, h + 1, 1), block=(32, 1, 1), stream=stream)
+    def __init__(self, post: GlmIndexPost):
+        self.post = post
 
     @cute.jit
     def __call__(self, iq: cute.Pointer, kw: cute.Pointer, positions: cute.Pointer,
@@ -116,86 +71,8 @@ class _KimiIndexPostLive(GlmIndexPost):
                  k_bias: cute.Pointer, q_fp8: cute.Pointer, head_weights: cute.Pointer,
                  cache: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
                  stream: cuda.CUstream):
-        self._launch(iq, kw, positions, slots, cos_sin, k_weight, k_bias, q_fp8,
-                     head_weights, cache, rows, stream, live_rows_ptr)
-
-    @cute.kernel
-    def live_kernel(self, iq: cute.Tensor, kw: cute.Tensor, positions: cute.Tensor,
-                    slots: cute.Tensor, cos_sin: cute.Pointer, k_weight: cute.Tensor,
-                    k_bias: cute.Tensor, q_fp8: cute.Pointer, head_weights: cute.Tensor,
-                    cache: cute.Pointer, rows: Int32, live_rows_ptr: cute.Pointer):
-        token_i32 = Int32(cute.arch.block_idx()[0])
-        if token_i32 >= load_live_rows(rows, live_rows_ptr):
-            exit_thread()
-        token = Int64(token_i32)
-        head = Int32(cute.arch.block_idx()[1])
-        lane = Int32(cute.arch.thread_idx()[0])
-        position = Int64(positions[token])
-        cs = cute.make_ptr(Float32, Int64(cos_sin.toint()) + position * Int64(64 * 4),
-                           cute.AddressSpace.gmem, assumed_align=4)
-        out = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), Float32)
-        if head < Int32(self.heads):
-            h64 = Int64(head)
-            src = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), Float32)
-            for e in cutlass.range_constexpr(8):
-                src[e] = Float32(iq[token, h64, Int64(_source_index(lane, e, self.rope))])
-            self._rotate(lane, src, cs, out)
-            local = fmax_f32(fmax_f32(fabs_f32(out[0]), fabs_f32(out[1])),
-                             fmax_f32(fabs_f32(out[2]), fabs_f32(out[3])))
-            if cutlass.const_expr(self.scale_format == "ue8m0"):
-                amax = fmax_f32(_warp_max(local), Float32(self.query_amax_floor))
-                scale, _ = pow2_ceil_ue8m0(div_rn_f32(amax, Float32(FP8_MAX)))
-            else:
-                scale = _fp8_scale(_warp_max(local))
-            packed = cvt_f32x4_to_e4m3x4(div_rn_f32(out[0], scale), div_rn_f32(out[1], scale),
-                                         div_rn_f32(out[2], scale), div_rn_f32(out[3], scale))
-            words = cute.make_ptr(
-                Uint32, Int64(q_fp8.toint()) + (token * Int64(self.heads) + h64) * Int64(128)
-                + Int64(4) * Int64(lane), cute.AddressSpace.gmem, assumed_align=4)
-            words[0] = packed
-            if lane == Int32(0):
-                raw = Float32(kw[token, Int64(128) + h64])
-                head_weights[token, h64] = raw * Float32(self.weight_scale) * scale
-        else:
-            raw = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), Float32)
-            total = Float32(0.0)
-            for e in cutlass.range_constexpr(4):
-                raw[e] = Float32(kw[token, Int64(4) * Int64(lane) + Int64(e)])
-                total = total + raw[e]
-            mean = _warp_sum(total) / Float32(128.0)
-            var = Float32(0.0)
-            for e in cutlass.range_constexpr(4):
-                diff = raw[e] - mean
-                var = var + diff * diff
-            rstd = _rsqrt(_warp_sum(var) / Float32(128.0) + Float32(self.eps))
-
-            src = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), Float32)
-            for e in cutlass.range_constexpr(8):
-                dk = _source_index(lane, e, self.rope)
-                xk = Float32(kw[token, Int64(dk)])
-                src[e] = _bf16((xk - mean) * rstd * Float32(k_weight[dk]) + Float32(k_bias[dk]))
-            self._rotate(lane, src, cs, out)
-            local = fmax_f32(fmax_f32(fabs_f32(out[0]), fabs_f32(out[1])),
-                             fmax_f32(fabs_f32(out[2]), fabs_f32(out[3])))
-            if cutlass.const_expr(self.scale_format == "ue8m0"):
-                amax = fmax_f32(_warp_max(local), Float32(self.key_amax_floor))
-                scale, _ = pow2_ceil_ue8m0(div_rn_f32(amax, Float32(FP8_MAX)))
-            else:
-                scale = _fp8_scale(_warp_max(local))
-            slot = Int64(slots[token])
-            if slot >= Int64(0):
-                page = slot // Int64(self.page_rows)
-                row = slot - page * Int64(self.page_rows)
-                page_base = Int64(cache.toint()) + page * Int64(self.page_bytes)
-                packed = cvt_f32x4_to_e4m3x4(div_rn_f32(out[0], scale), div_rn_f32(out[1], scale),
-                                             div_rn_f32(out[2], scale), div_rn_f32(out[3], scale))
-                words = cute.make_ptr(Uint32, page_base + row * Int64(128) + Int64(4) * Int64(lane),
-                                      cute.AddressSpace.gmem, assumed_align=4)
-                words[0] = packed
-                if lane == Int32(0):
-                    scale_ptr = cute.make_ptr(Float32, page_base + Int64(self.page_rows * 128) + row * Int64(4),
-                                              cute.AddressSpace.gmem, assumed_align=4)
-                    scale_ptr[0] = scale
+        self.post._launch(iq, kw, positions, slots, cos_sin, k_weight, k_bias, q_fp8,
+                          head_weights, cache, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 def compile_kimi_index_post_aot(g=KimiDsaGeometry(), *, max_rows=64, live_rows: bool = False):
@@ -206,7 +83,7 @@ def compile_kimi_index_post_aot(g=KimiDsaGeometry(), *, max_rows=64, live_rows: 
     """
     if not 1 <= int(max_rows) <= 4096:
         raise ValueError("indexer row capacity must be in 1..4096")
-    launch = _KimiIndexPostLive(g) if live_rows else _post(g)
+    launch = _KimiIndexPostLive(_post(g)) if live_rows else _post(g)
     operands = with_live_rows((
         Operand("iq", torch.bfloat16, "[rows,32,128]"),
         Operand("kw", torch.bfloat16, "[rows,160]"),
@@ -241,7 +118,7 @@ class _KimiIndexProducerLive:
         i = g.index_heads
         self.wq = projection(i * 128, g.q_lora_rank, False)
         self.wk = glm_projection(128 + i, g.hidden)
-        self.post = _KimiIndexPostLive(g)
+        self.post = _post(g)
 
     def key(self) -> tuple:
         return (self.wq.key(), self.wk.key(), self.g)
@@ -261,7 +138,7 @@ class _KimiIndexProducerLive:
         self.wq(q_resid, w_iq, w_iq, w_iq, iq, rows, stream, live_rows_ptr=live_rows_ptr)
         self.wk(x, w_ik, kw, rows, stream, live_rows_ptr=live_rows_ptr)
         self.post._launch(iq, kw, positions, index_slots, cos_sin, k_norm_w, k_norm_b, q_fp8,
-                          head_weights, index_cache, rows, stream, live_rows_ptr)
+                          head_weights, index_cache, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 def compile_kimi_index_producer_aot(g=KimiDsaGeometry(), *, max_rows=64, live_rows: bool = False):
