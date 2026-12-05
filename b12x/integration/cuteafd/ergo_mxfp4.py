@@ -98,6 +98,8 @@ class ExpertProjection:
                     if const_expr(self.up):
                         at = Int64(pair_indices[at]) // Int64(TOPK)
                     source[part] = at
+            # Keep the two row indices scalar so ptxas never allocates a local stack frame.
+            scale_row = cutlass.select_(lane % Int32(2) == Int32(0), source[0], source[1])
             d0, d1, d2, d3 = Float32(0), Float32(0), Float32(0), Float32(0)
             for step in cutlass.range((self.k + 63) // 64, unroll=1):
                 byte_col = Int64(step) * Int64(32) + Int64(lane % Int32(4)) * Int64(4)
@@ -111,7 +113,6 @@ class ExpertProjection:
                         a[part] = _word(act, base)
                         if high:
                             a[2 + part] = _word(act, base + Int64(16))
-                scale_row = source[lane % Int32(2)]
                 sfa = Uint32(0x7F7F)
                 if scale_row >= Int64(0):
                     at = scale_row * Int64(self.k // 32) + scale_col
@@ -167,7 +168,7 @@ class ErgoMxfp4Partials:
         pair = Int64(region) * Int64(TOPK) + Int64(route)
         thread = Int32(cute.arch.thread_idx()[0])
         expert = Int32(-1)
-        if row < Int64(rows):
+        if row >= Int64(0) and row < Int64(rows):
             expert = ids[row * Int64(TOPK) + Int64(route)]
         if thread == Int32(0):
             local_ids[pair] = expert
@@ -184,7 +185,7 @@ class ErgoMxfp4Partials:
         row = Int64(row_map[region])
         values = cute.make_rmem_tensor((4,), Float32)
         values.fill(0)
-        if row < Int64(rows):
+        if row >= Int64(0) and row < Int64(rows):
             if const_expr(self.input_format == "fp8"):
                 at = row * Int64(HIDDEN + HIDDEN // 32)
                 scale = _ue8m0_scale(x[at + Int64(HIDDEN) + col // Int64(32)])

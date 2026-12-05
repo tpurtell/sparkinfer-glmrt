@@ -31,12 +31,13 @@ class ErgoTpCombine(PartialReader):
         accumulator = cute.make_rmem_tensor((self.width // 256,), Float32)
         accumulator.fill(0.0)
         totals = cutlass.utils.SmemAllocator().allocate_tensor(Float32, cute.make_layout((8,)))
-        if row < Int64(rows):
+        if row >= Int64(0) and row < Int64(rows):
             for route in cutlass.range(self.topk, unroll=1):
                 slot = row * Int64(self.topk) + Int64(route)
                 expert = Int64(ids[slot])
-                # Masked slots carry an out-of-range ID. They have no scale row.
-                if expert < Int64(256):
+                # Masked slots carry an out-of-range ID (including 0xFFFFFFFF / -1,
+                # which sign-extends when widened to Int64). They have no scale row.
+                if expert >= Int64(0) and expert < Int64(256):
                     squares = Float32(0.0)
                     for i in cutlass.range_constexpr(self.width // 256):
                         col = Int64(thread) + Int64(256 * i)

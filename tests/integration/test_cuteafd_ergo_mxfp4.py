@@ -164,6 +164,21 @@ def test_checkpoint_combine(checkpoint):
         out.zero_()
         program.launch(table, mapped, *operands, scalars=(2, 0, 2))
         assert out.count_nonzero() == 0
+        # Masked expert slots (-1 / 0xFFFFFFFF and >= 256) must be skipped cleanly
+        # without sign-extended out-of-bounds reads into scale.
+        masked_ids = ids.clone()
+        masked_ids[0, 0] = -1
+        masked_ids[1, 7] = 256
+        masked_expected = _routed_reference(
+            [_decode(p, format, 8192) for p in encoded], scale, masked_ids.clamp(0, 255),
+            torch.where((masked_ids >= 0) & (masked_ids < 256), gamma, 0.0),
+        )
+        out.zero_()
+        program.launch(
+            table, mapped, masked_ids.to(device=device, dtype=torch.int32).view(torch.uint32),
+            gamma.to(device), scale.to(device), out, scalars=(2, 2, 2),
+        )
+        assert torch.equal(out.cpu(), masked_expected)
 
 
 def test_checkpoint_rms_oracle(checkpoint):
