@@ -56,11 +56,11 @@ def test_half_atom_gate_rejects_other_fc1_forms(override):
         _make(**override)
 
 
-def test_sm121_scatter_and_claim_options_are_forwarded():
-    kernel = _make(vector_output_update=True, ordered_work_claims=True)
-    assert kernel.vector_output_update and kernel.ordered_work_claims
+def test_sm121_scatter_option_is_forwarded():
+    kernel = _make(vector_output_update=True)
+    assert kernel.vector_output_update
     kernel = _make()
-    assert not kernel.vector_output_update and not kernel.ordered_work_claims
+    assert not kernel.vector_output_update
 
 
 @pytest.mark.parametrize("tile_m", (16, 32))

@@ -61,6 +61,7 @@ from cutlass.cutlass_dsl import (
 )
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync
+from b12x._lib.named_barrier import sync_named_barrier
 from b12x._lib.intrinsics import (
     atomic_add_global_i32,
     bfloat2_to_float2_scaled,
@@ -850,7 +851,6 @@ class MoEDynamicKernelBackend:
         materialize_intermediate: bool = False,
         fc1_gate_half_atom: bool = False,
         vector_output_update: bool = False,
-        ordered_work_claims: bool = False,
         work_source: str = _WORK_SOURCE_MATERIALIZED_QUEUE,
         swiglu_limit: float | None = None,
         swiglu_alpha: float | None = None,
@@ -1309,13 +1309,6 @@ class MoEDynamicKernelBackend:
         # fragments read them through one strided shared-memory view, so the
         # checkpoint scale plane is consumed as stored (no repack, no padding).
         self.fc1_gate_half_atom = bool(fc1_gate_half_atom)
-        # The CTA leader publishes each claimed batch or task through a control
-        # word that every warp reads after one rendezvous.  Nothing made the
-        # leader's next publication wait for those reads, so a warp that fell a
-        # whole iteration behind took the newer claim and its share of the
-        # older one was never computed.  A second rendezvous before each
-        # publication closes that window.
-        self.ordered_work_claims = bool(ordered_work_claims)
         # Deterministic NVFP4 scatter as one 16-byte read-modify-write per eight
         # outputs instead of eight scalar ones; identical arithmetic.
         self.vector_output_update = bool(vector_output_update)
@@ -1936,9 +1929,15 @@ class MoEDynamicKernelBackend:
     @cute.jit
     def _sync_w4a8_stage_ready(self, stage: Int32):
         if stage == Int32(0):
-            self.w4a8_ready_barrier_0.arrive_and_wait()
+            sync_named_barrier(
+                barrier_id=self.w4a8_ready_barrier_0.barrier_id,
+                number_of_threads=self.w4a8_ready_barrier_0.num_threads,
+            )
         else:
-            self.w4a8_ready_barrier_1.arrive_and_wait()
+            sync_named_barrier(
+                barrier_id=self.w4a8_ready_barrier_1.barrier_id,
+                number_of_threads=self.w4a8_ready_barrier_1.num_threads,
+            )
 
     @cute.jit
     def _arrive_w4a8_stage_ready(self, stage: Int32):
@@ -1950,9 +1949,15 @@ class MoEDynamicKernelBackend:
     @cute.jit
     def _sync_w4a8_stage_done(self, stage: Int32):
         if stage == Int32(0):
-            self.w4a8_done_barrier_0.arrive_and_wait()
+            sync_named_barrier(
+                barrier_id=self.w4a8_done_barrier_0.barrier_id,
+                number_of_threads=self.w4a8_done_barrier_0.num_threads,
+            )
         else:
-            self.w4a8_done_barrier_1.arrive_and_wait()
+            sync_named_barrier(
+                barrier_id=self.w4a8_done_barrier_1.barrier_id,
+                number_of_threads=self.w4a8_done_barrier_1.num_threads,
+            )
 
     @cute.jit
     def _arrive_w4a8_stage_done(self, stage: Int32):
@@ -2228,7 +2233,15 @@ class MoEDynamicKernelBackend:
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(1)
                 cute.arch.fence_proxy("async.shared", space="cta")
-                cute.arch.sync_threads()
+                # MMA and DMA warps rendezvous across distinct static PCs, so
+                # this must emit unaligned `barrier.sync 0, threads_per_cta`
+                # rather than aligned `bar.sync 0`. Reusing barrier 0 keeps
+                # EIATTR_NUM_BARRIERS unchanged (allocating barrier 13 breaks
+                # cooperative launch occupancy with cudaErrorCooperativeLaunchTooLarge).
+                sync_named_barrier(
+                    barrier_id=0,
+                    number_of_threads=self.threads_per_cta,
+                )
 
                 asc = cute.make_rmem_tensor((m_blocks,), Uint32)
                 for blk in cutlass.range_constexpr(m_blocks):
@@ -2309,7 +2322,10 @@ class MoEDynamicKernelBackend:
                                 facc[blk, nt, 2] = d2
                                 facc[blk, nt, 3] = d3
 
-                cute.arch.sync_threads()
+                sync_named_barrier(
+                    barrier_id=0,
+                    number_of_threads=self.threads_per_cta,
+                )
                 intermediate_slice += Int32(1)
 
             scatter_n = Int32(scatter_output.shape[1])
@@ -2381,8 +2397,14 @@ class MoEDynamicKernelBackend:
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(1)
                 cute.arch.fence_proxy("async.shared", space="cta")
-                cute.arch.sync_threads()
-                cute.arch.sync_threads()
+                sync_named_barrier(
+                    barrier_id=0,
+                    number_of_threads=self.threads_per_cta,
+                )
+                sync_named_barrier(
+                    barrier_id=0,
+                    number_of_threads=self.threads_per_cta,
+                )
                 intermediate_slice += Int32(1)
 
     def _publish_ready_tasks(
@@ -3709,9 +3731,11 @@ class MoEDynamicKernelBackend:
         )
         while produce_active > Int32(0):
             batch_base = Int32(0)
-            if cutlass.const_expr(self.ordered_work_claims):
-                # Every warp holds the previous claim before the next is published.
-                cute.arch.sync_threads()
+            # Every warp must finish reading the previous control word before
+            # the CTA leader publishes the next batch_base; otherwise a slow
+            # warp can observe the newer claim (or exit sentinel) and drop work
+            # or desynchronize bar.sync 0 across warps.
+            cute.arch.sync_threads()
             if is_cta_leader > Int32(0):
                 claim_count = producer_batch_pairs
                 if cutlass.const_expr(self.share_input_across_experts):
@@ -5293,9 +5317,11 @@ class MoEDynamicKernelBackend:
                     is_done = Int32(1)
                 materialized_slot += Int32(gdim_z)
             else:
-                if cutlass.const_expr(self.ordered_work_claims):
-                    # Every warp holds the previous task before the next is published.
-                    cute.arch.sync_threads()
+                # Every warp must finish reading the previous task control words
+                # before the CTA leader overwrites ctrl[0..7] for the next claim
+                # (including inactive-route / streaming-poll iterations that
+                # skip the scatter-cache barrier below).
+                cute.arch.sync_threads()
                 if is_cta_leader > Int32(0):
                     _st_shared_i32(ctrl_base_addr + Int32(_CTRL_HAS_WORK * 4), Int32(0))
                     _st_shared_i32(ctrl_base_addr + Int32(_CTRL_DONE * 4), Int32(0))
@@ -9499,7 +9525,10 @@ class MoEDynamicKernelBackend:
                                         w4a8_pend_epoch,
                                     )
                             w4a8_pend_epoch = Int32(0)
-                            self.pass_gate_barrier.wait_unaligned()
+                            sync_named_barrier(
+                                barrier_id=self.pass_gate_barrier.barrier_id,
+                                number_of_threads=self.pass_gate_barrier.num_threads,
+                            )
                         # ---- FC2 B_down staging (per output tile) ----
                         dn_row_u32p = b_down_u32.shape[1]
                         dn_base_p = Int64(task_expert_idx) * Int64(
@@ -10012,7 +10041,10 @@ class MoEDynamicKernelBackend:
                         ):
                             self.pass_gate_barrier.arrive_unaligned()
                     else:
-                        self.pass_gate_barrier.wait_unaligned()
+                        sync_named_barrier(
+                            barrier_id=self.pass_gate_barrier.barrier_id,
+                            number_of_threads=self.pass_gate_barrier.num_threads,
+                        )
 
                     if self.is_gated and not self.w4a4_fc1_fused:
                         # ---- FC1 up pass ----
@@ -10106,7 +10138,10 @@ class MoEDynamicKernelBackend:
 
                     # Ensure MMA warps finish FC2/scatter before DMA starts the
                     # next slice/task's FC1 loads into shared A buffers.
-                    self.pass_final_barrier.wait_unaligned()
+                    sync_named_barrier(
+                        barrier_id=self.pass_final_barrier.barrier_id,
+                        number_of_threads=self.pass_final_barrier.num_threads,
+                    )
                     slice_idx += Int32(1)
 
         # When the split-materialized path skips the consumer steady state

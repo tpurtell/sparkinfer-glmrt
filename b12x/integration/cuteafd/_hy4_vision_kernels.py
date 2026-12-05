@@ -40,7 +40,10 @@ from b12x._lib.intrinsics import (
 )
 from b12x.attention._shared.contiguous import layout_utils
 from b12x.attention._shared.contiguous.cute_dsl_utils import assume_tensor_aligned
-from b12x.attention._shared.contiguous.named_barrier import NamedBarrierFwd
+from b12x.attention._shared.contiguous.named_barrier import (
+    NamedBarrierFwd,
+    sync_named_barrier,
+)
 from b12x.attention._shared.contiguous.softmax import Softmax
 from b12x.attention._shared.cute import copy as cute_copy
 from b12x.attention._shared.cute import ops as cute_ops
@@ -694,20 +697,28 @@ def _warp_mma_gemm_pv(
 @cute.jit
 def _pp_wait(wg: Int32, num_compute_threads: cutlass.Constexpr):
     if wg == Int32(0):
-        cute.arch.barrier(barrier_id=_BAR_WG0, number_of_threads=num_compute_threads)
+        sync_named_barrier(
+            barrier_id=_BAR_WG0, number_of_threads=num_compute_threads
+        )
     else:
-        cute.arch.barrier(barrier_id=_BAR_WG1, number_of_threads=num_compute_threads)
+        sync_named_barrier(
+            barrier_id=_BAR_WG1, number_of_threads=num_compute_threads
+        )
 
 
 @cute.jit
 def _pp_arrive_other(wg: Int32, num_compute_threads: cutlass.Constexpr):
     if wg == Int32(0):
         cute.arch.barrier_arrive(
-            barrier_id=_BAR_WG1, number_of_threads=num_compute_threads
+            barrier_id=_BAR_WG1,
+            number_of_threads=num_compute_threads,
+            aligned=False,
         )
     else:
         cute.arch.barrier_arrive(
-            barrier_id=_BAR_WG0, number_of_threads=num_compute_threads
+            barrier_id=_BAR_WG0,
+            number_of_threads=num_compute_threads,
+            aligned=False,
         )
 
 
@@ -971,7 +982,7 @@ class Hy4DynamicVisionAttention:
         rO = cute.make_fragment_like(acc_O, BFloat16)
         rO.store(acc_O.load().to(BFloat16))
         # Ensure all 8 compute warps finished reading sK/sV before aliasing sO onto sK[0].
-        cute.arch.barrier(
+        sync_named_barrier(
             barrier_id=int(NamedBarrierFwd.Epilogue),
             number_of_threads=self.num_epilogue_threads,
         )
@@ -1006,7 +1017,7 @@ class Hy4DynamicVisionAttention:
                     taccOgLSE[m, 0] = lse[m]
 
         mO_cur = cute.domain_offset((offset_q, 0), mO[None, None, head_idx])
-        cute.arch.barrier(
+        sync_named_barrier(
             barrier_id=int(NamedBarrierFwd.Epilogue),
             number_of_threads=self.num_epilogue_threads,
         )
@@ -1123,7 +1134,7 @@ class Hy4DynamicVisionAttention:
 
                 # Wait until all 8 compute warps finish loading Q -> tSrQ
                 # before overwriting sK[0] with K tiles.
-                cute.arch.barrier(
+                sync_named_barrier(
                     barrier_id=int(NamedBarrierFwd.PFull),
                     number_of_threads=self.num_threads,
                 )
@@ -1210,7 +1221,7 @@ class Hy4DynamicVisionAttention:
                         tSsQ[None, None, k_step],
                         tSrQ_copy_view[None, None, k_step],
                     )
-                cute.arch.barrier(
+                sync_named_barrier(
                     barrier_id=int(NamedBarrierFwd.PFull),
                     number_of_threads=self.num_threads,
                 )
@@ -1232,7 +1243,9 @@ class Hy4DynamicVisionAttention:
                     # Seed ping-pong: WG1 grants WG0 initial HMMA turn.
                     if wg == Int32(1):
                         cute.arch.barrier_arrive(
-                            barrier_id=_BAR_WG0, number_of_threads=self.num_mma_threads
+                            barrier_id=_BAR_WG0,
+                            number_of_threads=self.num_mma_threads,
+                            aligned=False,
                         )
 
                     # --- Tile 0: QK[0] (HMMA) -> release other WG -> Mask + Softmax[0] (SFU) ---
@@ -1284,6 +1297,7 @@ class Hy4DynamicVisionAttention:
                             cute.arch.barrier_arrive(
                                 barrier_id=_BAR_WG1,
                                 number_of_threads=self.num_mma_threads,
+                                aligned=False,
                             )
                     else:
                         # --- Peeled step 0: PV[0] (with V-tail zeroing) + QK[1] -> Softmax[1] ---
@@ -1391,6 +1405,7 @@ class Hy4DynamicVisionAttention:
                             cute.arch.barrier_arrive(
                                 barrier_id=_BAR_WG1,
                                 number_of_threads=self.num_mma_threads,
+                                aligned=False,
                             )
 
                 row_scale = softmax.finalize(sink_val=None)

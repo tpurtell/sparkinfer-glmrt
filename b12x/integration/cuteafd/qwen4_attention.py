@@ -120,7 +120,7 @@ from cutlass import Float32, Int32, Int64
 
 from ._fp8_weights import FP8_DECODE_ROWS, Fp8Projection, check_w8_mode, fp8_only_operands, fp8_operands, projection, \
     w8_scalars
-from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, Qwen4Geometry, Scalar, compile_program
+from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, Qwen4Geometry, Qwen4MoeGeometry, Scalar, compile_program, qwen_core_name
 from ._glm_kernels import glm_projection
 from ._qwen4_attention_kernels import (
     Qwen4AttnPost,
@@ -187,7 +187,7 @@ def attn_producer_scratch_bytes(g: Qwen4Geometry, rows: int) -> int:
 
 class _AttentionProjection:
     def __init__(self, g: Qwen4Geometry, fp8: bool = False):
-        self.proj = projection(g.attn_in_width, g.hidden, fp8)
+        self.proj = projection(g.attn_in_width, g.hidden, fp8, fixed_bf16=isinstance(g, Qwen4MoeGeometry))
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w_in: cute.Pointer, scratch: cute.Pointer,
@@ -237,6 +237,8 @@ class _AttentionProjectionW8Prefill(_AttentionProjectionW8):
 def compile_qwen4_attn_projection_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: int,
                                      fp8: bool = False, fp8_only: str | None = None) -> AotProgram:
     """Only the native in-projection; output is the BF16 prefix of producer scratch."""
+    if isinstance(g, Qwen4MoeGeometry) and (fp8 or fp8_only is not None):
+        raise ValueError("Qwen4 MoE attention requires checkpoint BF16 projections")
     max_rows = _check_rows(max_rows)
     if fp8_only is not None and fp8:
         raise ValueError("fp8 and fp8_only are exclusive")
@@ -253,7 +255,7 @@ def compile_qwen4_attn_projection_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, m
     if fp8_only is not None:
         geometry["mode"] = fp8_only
     return compile_program(
-        launch, name="qwen4_attn_projection", operands=(
+        launch, name=qwen_core_name(g, "attn_projection"), operands=(
             Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"), *weights,
             Operand("scratch", torch.uint8, "[attn_producer_scratch_bytes]", "scratch"),
         ),
@@ -286,7 +288,7 @@ def compile_qwen4_attn_post_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_row
     max_rows = _check_rows(max_rows)
     launch = _AttentionPost(g, kv_format)
     return compile_program(
-        launch, name="qwen4_attn_post", operands=(
+        launch, name=qwen_core_name(g, "attn_post"), operands=(
             Operand("proj", torch.bfloat16, f"[rows,{g.attn_in_width}]"),
             Operand("q_norm", torch.bfloat16, f"[{g.head_dim}]"),
             Operand("k_norm", torch.bfloat16, f"[{g.head_dim}]"),
@@ -428,6 +430,8 @@ def compile_qwen4_attn_producer_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max
     ``fp8`` adds ``w_in_fp8``/``w_in_scale`` (E4M3, FP32 128x128 block scales) for rows up to
     the program's decode capacity (``FP8_DECODE_ROWS``); ``fp8_only`` (``"decode"`` /
     ``"prefill"``) takes them in place of ``w_in``."""
+    if isinstance(g, Qwen4MoeGeometry):
+        raise ValueError("Qwen4 MoE uses the separate attention projection and record writer")
     max_rows = _check_rows(max_rows)
     if fp8_only is not None and fp8:
         raise ValueError("fp8 and fp8_only are exclusive")
@@ -462,7 +466,7 @@ def compile_qwen4_attn_producer_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max
     )
     if fp8_only is not None:
         return compile_program(
-            launch, name="qwen4_attn_producer", operands=operands, scalars=w8_scalars(prefill),
+            launch, name=qwen_core_name(g, "attn_producer"), operands=operands, scalars=w8_scalars(prefill),
             key=("mrope-v1", max_rows, fp8_only, launch.key()),
             geometry={"hidden": h, "heads": n, "kv_heads": g.kv_heads, "head_dim": d, "index_heads": ih,
                       "rope_dim": g.rope_dim, "rope_theta": g.rope_theta, "mrope_section": [11, 11, 10], "record_bytes": g.kv_record_bytes(kv_format), "kv_format": kv_format,
@@ -472,7 +476,7 @@ def compile_qwen4_attn_producer_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max
             doc=__doc__,
         )
     return compile_program(
-        launch, name="qwen4_attn_producer", operands=operands, scalars=(Scalar("rows"),),
+        launch, name=qwen_core_name(g, "attn_producer"), operands=operands, scalars=(Scalar("rows"),),
         key=("mrope-v1", max_rows, launch.key()),
         geometry={"hidden": h, "heads": n, "kv_heads": g.kv_heads, "head_dim": d, "index_heads": ih,
                   "rope_dim": g.rope_dim, "rope_theta": g.rope_theta, "mrope_section": [11, 11, 10], "record_bytes": g.kv_record_bytes(kv_format), "kv_format": kv_format,
@@ -570,7 +574,7 @@ def compile_qwen4_index_topk_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_ro
         Operand("scratch", torch.uint8, "[index_topk_scratch_bytes]", "scratch"),
     )
     return compile_program(
-        launch, name="qwen4_index_topk", operands=operands,
+        launch, name=qwen_core_name(g, "index_topk"), operands=operands,
         scalars=(Scalar("rows"), Scalar("table_stride")), key=(max_rows, launch.key()),
         geometry={"index_heads": ih, "index_head_dim": dd, "blocks": g.index_blocks, "block": g.index_block,
                   "max_rows": max_rows, "max_context": int(max_context), "chunk_rows": launch.layout["chunk"]},
@@ -584,7 +588,7 @@ def compile_qwen4_index_expand_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT) -> AotP
     launch = Qwen4IndexExpand(pools=g.index_blocks, width=g.sparse_topk, dense_limit=g.dense_limit,
                               kpool=g.index_block)
     return compile_program(
-        launch, name="qwen4_index_expand",
+        launch, name=qwen_core_name(g, "index_expand"),
         operands=(Operand("positions", torch.int64, "[rows]", align=8),
                   Operand("blocks", torch.int32, f"[rows,{g.index_blocks}]", align=4),
                   Operand("indices", torch.int32, f"[rows,{g.sparse_topk}]", "out", align=4),
@@ -718,7 +722,9 @@ def compile_qwen4_sparse_gqa_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_ro
         raise ValueError("route must be decode or prefill")
     if type(plan_capacity_rows) is not int or not 1 <= plan_capacity_rows <= SPLIT_MAX_ROWS:
         raise ValueError("plan_capacity_rows outside sparse GQA numerical domain")
-    launch = _SparseGqa(g, max_rows, direct_kv_warps, split_kv_warps, kv_format, route, plan_capacity_rows)
+    # The MoE target, prefill and verify use the same direct per-query reduction.
+    physical_route = "prefill" if isinstance(g, Qwen4MoeGeometry) else route
+    launch = _SparseGqa(g, max_rows, direct_kv_warps, split_kv_warps, kv_format, physical_route, plan_capacity_rows)
     n, d = g.heads, g.head_dim
     operands = (
         Operand("query", torch.bfloat16, f"[rows,{n},{d}]"),
@@ -730,19 +736,20 @@ def compile_qwen4_sparse_gqa_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_ro
         Operand("scratch", torch.uint8, "[sparse_gqa_scratch_bytes]", "scratch"),
     )
     return compile_program(
-        launch, name="qwen4_sparse_gqa", operands=operands,
+        launch, name=qwen_core_name(g, "sparse_gqa"), operands=operands,
         scalars=(Scalar("rows"), Scalar("table_width"), Scalar("table_stride"), Scalar("plan_rows")),
         key=(max_rows, launch.key()),
         geometry={"heads": n, "kv_heads": g.kv_heads, "head_dim": d, "width": g.sparse_topk,
                   "softmax_scale": g.softmax_scale, "max_rows": max_rows, "split_max_rows": SPLIT_MAX_ROWS,
                   "kv_warps": list(launch.kv_warps), "kv_format": kv_format,
                   "record_bytes": g.kv_record_bytes(kv_format), "route": route,
+                  **({"reduction": "direct"} if isinstance(g, Qwen4MoeGeometry) else {}),
                   **({"attention_plan_capacity_rows": plan_capacity_rows,
                       "attention_plan_scratch": [{"rows_cap": cap, "scratch": sparse_gqa_scratch_bytes(
-                          g, max_rows, route=route, plan_rows=cap)}
+                          g, max_rows, route=physical_route, plan_rows=cap)}
                           for cap in sorted({min(c, plan_capacity_rows) for c in (1, 4, plan_capacity_rows)})]}
                      if route == "decode" else {})},
-        scratch={"scratch": lambda rows: sparse_gqa_scratch_bytes(g, max_rows, route=route)},
+        scratch={"scratch": lambda rows: sparse_gqa_scratch_bytes(g, max_rows, route=physical_route)},
         doc=__doc__,
     )
 
@@ -760,7 +767,7 @@ class _AttnO:
     def __init__(self, g: Qwen4Geometry, fp8: bool = False):
         self.g, self.fp8 = g, bool(fp8)
         self.gate = Qwen4GateMul(g.heads * g.head_dim)
-        self.o_proj = projection(g.hidden, g.heads * g.head_dim, self.fp8)
+        self.o_proj = projection(g.hidden, g.heads * g.head_dim, self.fp8, fixed_bf16=isinstance(g, Qwen4MoeGeometry))
 
     def key(self) -> tuple:
         return (self.o_proj.key(), self.g, self.fp8)
@@ -833,6 +840,8 @@ def compile_qwen4_attn_o_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: 
     ``w_o_fp8``/``w_o_scale`` for rows up to the program's decode capacity;
     ``fp8_only`` (``"decode"`` /
     ``"prefill"``) takes them in place of ``w_o``."""
+    if isinstance(g, Qwen4MoeGeometry) and (fp8 or fp8_only is not None):
+        raise ValueError("Qwen4 MoE attention requires checkpoint BF16 projections")
     max_rows = _check_rows(max_rows)
     if fp8_only is not None:
         if fp8:
@@ -841,7 +850,7 @@ def compile_qwen4_attn_o_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: 
         launch = (_AttnOW8Prefill if prefill else _AttnOW8Decode)(g, max_rows, prefill)
         h, w = g.hidden, g.heads * g.head_dim
         return compile_program(
-            launch, name="qwen4_attn_o",
+            launch, name=qwen_core_name(g, "attn_o"),
             operands=(Operand("attn", torch.bfloat16, f"[rows,{w}]"),
                       Operand("gate", torch.bfloat16, f"[rows,{w}]"),
                       *fp8_only_operands("w_o", h, w, prefill=prefill),
@@ -863,7 +872,7 @@ def compile_qwen4_attn_o_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: 
         Operand("scratch", torch.uint8, "[attn_o_scratch_bytes]", "scratch"),
     )
     return compile_program(
-        launch, name="qwen4_attn_o", operands=operands, scalars=(Scalar("rows"),), key=(max_rows, launch.key()),
+        launch, name=qwen_core_name(g, "attn_o"), operands=operands, scalars=(Scalar("rows"),), key=(max_rows, launch.key()),
         geometry={"hidden": h, "width": w, "max_rows": max_rows, "fp8_weights": fp8},
         scratch={"scratch": lambda rows: attn_o_scratch_bytes(g, rows)},
         doc=__doc__,
