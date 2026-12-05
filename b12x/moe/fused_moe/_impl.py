@@ -11466,7 +11466,7 @@ def _get_dynamic_kernel(
         swap_ab = False
     if separate_w13_halves:
         swap_ab = False
-    # The three GB10 forms below are measured on SM121 only, so they are scoped
+    # The two GB10 forms below are measured on SM121 only, so they are scoped
     # to that capability; every other device compiles the same kernels as before.
     gb10_nvfp4_silu = bool(
         quant_mode == "nvfp4"
@@ -11535,11 +11535,6 @@ def _get_dynamic_kernel(
     )
     if vector_output_update:
         cache_key += ("vector_output_update",)
-    # Every leader work publication waits for the CTA's reads of the previous
-    # one, which makes the claim loops racecheck-clean.
-    ordered_work_claims = gb10_nvfp4_silu
-    if ordered_work_claims:
-        cache_key += ("ordered_work_claims",)
     reuse_compiled = _first_env(
         "B12X_DYNAMIC_REUSE_COMPILED",
         "B12X_LEVEL10_REUSE_COMPILED",
@@ -11591,8 +11586,6 @@ def _get_dynamic_kernel(
         kernel_kwargs["fc1_gate_half_atom"] = True
     if vector_output_update:
         kernel_kwargs["vector_output_update"] = True
-    if ordered_work_claims:
-        kernel_kwargs["ordered_work_claims"] = True
     kernel_kwargs["prequantized_input"] = bool(prequantized_input)
     if external_route_plan:
         kernel_kwargs["external_route_plan"] = True

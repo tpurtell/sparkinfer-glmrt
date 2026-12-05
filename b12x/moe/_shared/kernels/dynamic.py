@@ -851,7 +851,6 @@ class MoEDynamicKernelBackend:
         materialize_intermediate: bool = False,
         fc1_gate_half_atom: bool = False,
         vector_output_update: bool = False,
-        ordered_work_claims: bool = False,
         work_source: str = _WORK_SOURCE_MATERIALIZED_QUEUE,
         swiglu_limit: float | None = None,
         swiglu_alpha: float | None = None,
@@ -1310,13 +1309,6 @@ class MoEDynamicKernelBackend:
         # fragments read them through one strided shared-memory view, so the
         # checkpoint scale plane is consumed as stored (no repack, no padding).
         self.fc1_gate_half_atom = bool(fc1_gate_half_atom)
-        # The CTA leader publishes each claimed batch or task through a control
-        # word that every warp reads after one rendezvous.  Nothing made the
-        # leader's next publication wait for those reads, so a warp that fell a
-        # whole iteration behind took the newer claim and its share of the
-        # older one was never computed.  A second rendezvous before each
-        # publication closes that window.
-        self.ordered_work_claims = bool(ordered_work_claims)
         # Deterministic NVFP4 scatter as one 16-byte read-modify-write per eight
         # outputs instead of eight scalar ones; identical arithmetic.
         self.vector_output_update = bool(vector_output_update)
@@ -3722,9 +3714,11 @@ class MoEDynamicKernelBackend:
         )
         while produce_active > Int32(0):
             batch_base = Int32(0)
-            if cutlass.const_expr(self.ordered_work_claims):
-                # Every warp holds the previous claim before the next is published.
-                cute.arch.sync_threads()
+            # Every warp must finish reading the previous control word before
+            # the CTA leader publishes the next batch_base; otherwise a slow
+            # warp can observe the newer claim (or exit sentinel) and drop work
+            # or desynchronize bar.sync 0 across warps.
+            cute.arch.sync_threads()
             if is_cta_leader > Int32(0):
                 claim_count = producer_batch_pairs
                 if cutlass.const_expr(self.share_input_across_experts):
@@ -5306,9 +5300,11 @@ class MoEDynamicKernelBackend:
                     is_done = Int32(1)
                 materialized_slot += Int32(gdim_z)
             else:
-                if cutlass.const_expr(self.ordered_work_claims):
-                    # Every warp holds the previous task before the next is published.
-                    cute.arch.sync_threads()
+                # Every warp must finish reading the previous task control words
+                # before the CTA leader overwrites ctrl[0..7] for the next claim
+                # (including inactive-route / streaming-poll iterations that
+                # skip the scatter-cache barrier below).
+                cute.arch.sync_threads()
                 if is_cta_leader > Int32(0):
                     _st_shared_i32(ctrl_base_addr + Int32(_CTRL_HAS_WORK * 4), Int32(0))
                     _st_shared_i32(ctrl_base_addr + Int32(_CTRL_DONE * 4), Int32(0))
