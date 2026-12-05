@@ -94,6 +94,7 @@ from b12x.moe._shared.kernels.activations import (
 from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
 from b12x.moe._shared.trellis_codebooks import MCG, MUL1
 
+from .k4_mul1_policy import resolve_k4_mul1_decode_policy
 from .kernel import W4A16FusedMoeKernel, _lane_bit_sign_f32
 from .mixed_trellis import W4A16MixedTrellisKernel
 
@@ -574,7 +575,8 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             token_major_rotation=False,
         )
         if (
-            self.tier0.trellis_bits != 4
+            (self.tier0.trellis_bits, self.tier1.trellis_bits)
+            not in ((3, 4), (4, 2), (4, 3), (4, 4), (4, 5), (4, 6))
             or self.tier0.trellis_codebook not in (MCG, MUL1)
             or self.driver.moe_block_size != 8
             or self.driver.fc2.moe_block_size != 8
@@ -594,16 +596,26 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             )
         self.max_bits = max(int(self.tier0.trellis_bits), int(self.tier1.trellis_bits))
         self.is_m1_bucket = int(self.size_m) == 1
-        self.ernie_sm121 = bool(
-            int(self.hidden_size) == 2048
-            and int(self.intermediate_size) % 256 == 0
-            and int(self.top_k) == 10
-            and bool(getattr(self.driver, "activation_is_situ", False))
-            and self.tier0.trellis_codebook == MUL1
-            and int(self.tier0.trellis_bits) == 4
-            and int(self.tier1.trellis_bits) in (4, 5)
-            and not self.compact_weights
+        decode_policy = resolve_k4_mul1_decode_policy(
+            hidden_size=int(self.hidden_size),
+            intermediate_size=int(self.intermediate_size),
+            top_k=int(self.top_k),
+            tier0_bits=int(self.tier0.trellis_bits),
+            tier1_bits=int(self.tier1.trellis_bits),
+            codebook=str(self.tier0.trellis_codebook),
+            activation=str(self.driver.activation),
+            has_swiglu_limit=bool(getattr(self.driver, "has_swiglu_limit", False)),
+            compact_weights=bool(self.compact_weights),
+            capability=(12, 1),
         )
+        self.decode_policy_profile = decode_policy.profile_id
+        self.ernie_sm121 = decode_policy.is_ernie_sm121
+        self.use_bw_aw_decode = decode_policy.use_bw_aw_decode
+        self.use_branchless_rot = decode_policy.use_branchless_rot
+        self.use_act_l2_evict = decode_policy.use_act_l2_evict
+        self.sync_before_poll_and_epilogue = decode_policy.sync_before_poll_and_epilogue
+        self.static_persistent_dispatch = decode_policy.static_persistent_dispatch
+        self.keep_l2_small_m1 = decode_policy.keep_l2_small_m1
         self.persistent_stages = (
             _PERSISTENT_M1_STAGES if self.is_m1_bucket else _PERSISTENT_SMALLM_STAGES
         )
@@ -614,10 +626,12 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         self.medm_fc1_tile_n = 128
         self.fc2_tile_n = 128
         self.has_medm_arm = int(self.size_m) > _K4_SMALLM_MAX_ROWS
-        self.wait_nanosleep = 16 if self.ernie_sm121 else 64
+        self.wait_nanosleep = int(decode_policy.wait_nanosleep)
         rot_nblk = self.hidden_size // 128
-        if self.ernie_sm121:
-            self.rot_splits = 4 if self.is_m1_bucket else 2
+        if self.is_m1_bucket and decode_policy.rot_splits_m1 is not None:
+            self.rot_splits = int(decode_policy.rot_splits_m1)
+        elif (not self.is_m1_bucket) and decode_policy.rot_splits_other is not None:
+            self.rot_splits = int(decode_policy.rot_splits_other)
         elif self.is_m1_bucket:
             if rot_nblk == 12:
                 self.rot_splits = 3
@@ -629,6 +643,10 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                 self.rot_splits = 1 if rot_nblk <= 24 else 4
         else:
             self.rot_splits = 1 if rot_nblk <= 24 else 4
+        if not 1 <= self.rot_splits <= 7:
+            raise ValueError(
+                f"W4A16MixedTrellisK4Decode rot_splits must be in 1..7 to fit _ROT_MASK, got {self.rot_splits}"
+            )
         self.preserve_parent_shared_words = bool(preserve_parent_shared_words)
         self.medm_fc1_stages = _FC1_SLAB_STAGES
         if self.preserve_parent_shared_words and self.has_medm_arm:
@@ -671,11 +689,22 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
 
     @property
     def __cache_key__(self) -> tuple[object, ...]:
-        extra = (
-            ("ernie_sm121", self.wait_nanosleep)
-            if self.ernie_sm121
-            else ()
-        )
+        if self.ernie_sm121:
+            extra = ("ernie_sm121", self.wait_nanosleep)
+        elif self.decode_policy_profile != "default":
+            extra = (
+                "k4_mul1_sm121",
+                self.decode_policy_profile,
+                self.wait_nanosleep,
+                self.use_bw_aw_decode,
+                self.use_branchless_rot,
+                self.use_act_l2_evict,
+                self.sync_before_poll_and_epilogue,
+                self.static_persistent_dispatch,
+                self.keep_l2_small_m1,
+            )
+        else:
+            extra = ()
         return super().__cache_key__ + (
             (
                 "sm121_k4_decode_persistent_smallm",
@@ -819,7 +848,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         ws_cap = runtime_sms * Int32(4)
 
         can_persistent = Int32(0)
-        if cutlass.const_expr(self.ernie_sm121):
+        if cutlass.const_expr(self.static_persistent_dispatch):
             if (
                 cutlass.const_expr(not self.has_medm_arm)
                 and Int32(_WS_HEADER) + Int32(self.driver.max_m_blocks) <= ws_cap
@@ -876,7 +905,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             )
         else:
             do_fused_act = Int32(0)
-            if cutlass.const_expr(self.ernie_sm121):
+            if cutlass.const_expr(self.static_persistent_dispatch):
                 if (
                     cutlass.const_expr(not self.has_medm_arm)
                     and Int32(self.driver.max_m_blocks) <= ws_cap
@@ -1362,7 +1391,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                             bw = bw3
                         aw = cute.arch.shuffle_sync(bw, prev_lane)
                         if cutlass.const_expr(
-                            self.ernie_sm121 and self.tier0.trellis_codebook == MUL1
+                            self.use_bw_aw_decode and self.tier0.trellis_codebook == MUL1
                         ):
                             o0, o1, o2, o3 = packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4(
                                 bw, aw
@@ -3137,7 +3166,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             phase = Int32(0)
             running = Int32(1)
             while running != Int32(0):
-                if cutlass.const_expr(self.ernie_sm121):
+                if cutlass.const_expr(self.sync_before_poll_and_epilogue):
                     cute.arch.sync_threads()
                 if tid == Int32(0):
                     action_d = Int32(_ACT_EXIT)
@@ -3418,7 +3447,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
 
                             gv0, gv1 = f16x2_to_f32x2(half2_mul(xh0, gw0))
                             gv2, gv3 = f16x2_to_f32x2(half2_mul(xh1, gw1))
-                            if cutlass.const_expr(self.ernie_sm121):
+                            if cutlass.const_expr(self.use_branchless_rot):
                                 uv0, uv1 = f16x2_to_f32x2(half2_mul(xh0, uw0))
                                 uv2, uv3 = f16x2_to_f32x2(half2_mul(xh1, uw1))
                                 sg0 = _lane_bit_sign_f32(lane, Int32(1))
@@ -3583,7 +3612,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                             use_evict_first = (
                                 Int32(0)
                                 if cutlass.const_expr(
-                                    self.ernie_sm121
+                                    self.keep_l2_small_m1
                                     and self.size_m == 1
                                     and self.intermediate_size <= 512
                                 )
@@ -4040,7 +4069,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                                 use_evict_first = (
                                     Int32(0)
                                     if cutlass.const_expr(
-                                        self.ernie_sm121
+                                        self.keep_l2_small_m1
                                         and self.size_m == 1
                                         and self.intermediate_size <= 512
                                     )
@@ -4284,7 +4313,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                                         acc,
                                     )
 
-                                if cutlass.const_expr(self.ernie_sm121):
+                                if cutlass.const_expr(self.sync_before_poll_and_epilogue):
                                     # Ensure all warps finish reading zero16 at fold_off before _epilogue_store writes fold_off.
                                     cute.arch.sync_threads()
                                 self._epilogue_store(
@@ -4572,7 +4601,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
 
                 gv0, gv1 = f16x2_to_f32x2(half2_mul(xh0, gw0))
                 gv2, gv3 = f16x2_to_f32x2(half2_mul(xh1, gw1))
-                if cutlass.const_expr(self.ernie_sm121):
+                if cutlass.const_expr(self.use_branchless_rot):
                     uv0, uv1 = f16x2_to_f32x2(half2_mul(xh0, uw0))
                     uv2, uv3 = f16x2_to_f32x2(half2_mul(xh1, uw1))
                     sg0 = _lane_bit_sign_f32(lane, Int32(1))
@@ -4675,7 +4704,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
 
                 g_off = Int64(route) * Int64(2 * self.intermediate_size) + Int64(col0)
                 u_off = g_off + isz
-                if cutlass.const_expr(self.ernie_sm121):
+                if cutlass.const_expr(self.use_act_l2_evict):
                     fc1_policy = create_l2_evict_first_policy()
                     gp01, gp23 = _ld_global_nc_v2_u32_l2hint(
                         get_ptr_as_int64(fc1, g_off), fc1_policy
@@ -4846,8 +4875,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             token_major_rotation=False,
         )
         if (
-            self.tier0.trellis_bits != 4
-            or self.tier1.trellis_bits not in (5, 6)
+            (self.tier0.trellis_bits, self.tier1.trellis_bits) not in ((4, 5), (4, 6), (3, 4))
             or self.tier0.trellis_codebook not in (MCG, MUL1)
             or self.driver.moe_block_size != 8
             or self.driver.fc2.moe_block_size != 8
@@ -4863,25 +4891,38 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             or self.intermediate_size % 128 != 0
         ):
             raise ValueError(
-                "W4A16MixedTrellisSM120K4Decode requires SM120 MCG or MUL1 K4/K5-K6 m8 geometry"
+                "W4A16MixedTrellisSM120K4Decode requires SM120 MCG or MUL1 K3/K4/K5-K6 m8 geometry"
             )
         self.max_bits = max(int(self.tier0.trellis_bits), int(self.tier1.trellis_bits))
         self.is_m1_bucket = int(self.size_m) == 1
-        self.ernie_sm120 = bool(
-            int(self.hidden_size) == 2048
-            and int(self.intermediate_size) % 256 == 0
-            and int(self.top_k) == 10
-            and bool(getattr(self.driver, "activation_is_situ", False))
-            and self.tier0.trellis_codebook == MUL1
-            and int(self.tier0.trellis_bits) == 4
-            and int(self.tier1.trellis_bits) in (4, 5)
+        decode_policy = resolve_k4_mul1_decode_policy(
+            hidden_size=int(self.hidden_size),
+            intermediate_size=int(self.intermediate_size),
+            top_k=int(self.top_k),
+            tier0_bits=int(self.tier0.trellis_bits),
+            tier1_bits=int(self.tier1.trellis_bits),
+            codebook=str(self.tier0.trellis_codebook),
+            activation=str(self.driver.activation),
+            has_swiglu_limit=bool(getattr(self.driver, "has_swiglu_limit", False)),
+            compact_weights=bool(self.compact_weights),
+            capability=(12, 0),
         )
+        self.decode_policy_profile = decode_policy.profile_id
+        self.ernie_sm120 = decode_policy.is_ernie_sm120
+        self.use_branchless_rot = decode_policy.use_branchless_rot
+        self.static_persistent_dispatch = decode_policy.static_persistent_dispatch
+        self.sm120_min_blocks_per_mp = decode_policy.sm120_min_blocks_per_mp
+        self.sm120_medm_direct_prerot = decode_policy.sm120_medm_direct_prerot
         # K4/K5 fits 4 stages at 3 CTAs/SM on both m1 (23.6 KB) and m2..m16
         # (30.8 KB; 3 * (30.8 + 1) KB <= 101.4 KB). Keep 3 stages for K6 m2+.
         self.persistent_stages = (
-            _PERSISTENT_M1_STAGES
-            if (self.is_m1_bucket or self.max_bits <= 5)
-            else _PERSISTENT_SMALLM_STAGES
+            int(decode_policy.sm120_persistent_stages)
+            if decode_policy.sm120_persistent_stages is not None
+            else (
+                _PERSISTENT_M1_STAGES
+                if (self.is_m1_bucket or self.max_bits <= 5)
+                else _PERSISTENT_SMALLM_STAGES
+            )
         )
         self.persistent_a_slab_bytes = (
             _A_SLAB_BYTES_M1 if self.is_m1_bucket else _A_SLAB_BYTES_FULL
@@ -4889,46 +4930,65 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         # 4 H128 blocks per rot chunk -> all 4 warps in a 128-thread CTA run
         # 1 H128 block each with zero idle warps and high SM parallelism.
         rot_nblk = self.hidden_size // 128
-        self.rot_splits = max(1, min((rot_nblk + 3) // 4, 16))
+        if self.is_m1_bucket and decode_policy.sm120_rot_splits_m1 is not None:
+            self.rot_splits = int(decode_policy.sm120_rot_splits_m1)
+        elif (not self.is_m1_bucket) and decode_policy.sm120_rot_splits_other is not None:
+            self.rot_splits = int(decode_policy.sm120_rot_splits_other)
+        else:
+            self.rot_splits = max(1, min((rot_nblk + 3) // 4, 16))
         self.smallm_fc1_tile_n = 64
         self.medm_fc1_tile_n = 128
-        self.medm_fc1_stages = _FC1_SLAB_STAGES
+        self.medm_fc1_stages = (
+            int(decode_policy.sm120_medm_fc1_stages)
+            if decode_policy.sm120_medm_fc1_stages is not None
+            else _FC1_SLAB_STAGES
+        )
         self.fc2_tile_n = 128
-        self.rot_nanosleep = 64
-        self.fc2_wait_nanosleep = 256
+        self.rot_nanosleep = int(decode_policy.sm120_rot_nanosleep)
+        self.fc2_wait_nanosleep = int(decode_policy.sm120_fc2_wait_nanosleep)
         self.has_medm_arm = int(self.size_m) > _K4_SMALLM_MAX_ROWS
-        self.persistent_ctas_per_sm = _PERSISTENT_CTAS_PER_SM
-        if self.ernie_sm120:
-            is_tp1 = int(self.intermediate_size) >= 2048
-            self.persistent_stages = _PERSISTENT_SMALLM_STAGES
-            self.rot_splits = 8 if (self.is_m1_bucket and is_tp1) else 4
-            # ERNIE TP1 spawns 10 * 64 = 640 FC1 tiles, exceeding 3 CTAs/SM
-            # (564 CTAs) on 188 SMs; 4 CTAs/SM fits SMEM and finishes in 1 wave
-            # without altering occupancy caps on non-ERNIE K4 decode models.
-            self.persistent_ctas_per_sm = 4 if is_tp1 else _PERSISTENT_CTAS_PER_SM
-            self.rot_nanosleep = 16
-            self.fc2_wait_nanosleep = 32
-            self.medm_fc1_stages = _FC2_SLAB_STAGES
+        self.persistent_ctas_per_sm = (
+            int(decode_policy.sm120_persistent_ctas_per_sm)
+            if decode_policy.sm120_persistent_ctas_per_sm is not None
+            else _PERSISTENT_CTAS_PER_SM
+        )
         # Deliberately keep self.shared_words and self.blocks_per_sm unchanged
         # from super().__init__ so AOT manifest discriminators match stock.
 
     @property
     def __cache_key__(self) -> tuple[object, ...]:
-        extra_opts = (
-            (
+        if self.ernie_sm120:
+            extra_opts = (
                 "ernie_sm120",
                 self.medm_fc1_stages,
                 self.rot_nanosleep,
                 self.fc2_wait_nanosleep,
             )
-            if (
-                self.ernie_sm120
-                or self.medm_fc1_stages != _FC1_SLAB_STAGES
-                or self.rot_nanosleep != 64
-                or self.fc2_wait_nanosleep != 256
+        elif self.decode_policy_profile != "default":
+            extra_opts = (
+                "k4_mul1_sm120",
+                self.decode_policy_profile,
+                self.medm_fc1_stages,
+                self.rot_nanosleep,
+                self.fc2_wait_nanosleep,
+                self.use_branchless_rot,
+                self.sm120_min_blocks_per_mp,
+                self.static_persistent_dispatch,
+                self.sm120_medm_direct_prerot,
             )
-            else ()
-        )
+        elif (
+            self.medm_fc1_stages != _FC1_SLAB_STAGES
+            or self.rot_nanosleep != 64
+            or self.fc2_wait_nanosleep != 256
+        ):
+            extra_opts = (
+                "ernie_sm120",
+                self.medm_fc1_stages,
+                self.rot_nanosleep,
+                self.fc2_wait_nanosleep,
+            )
+        else:
+            extra_opts = ()
         return super().__cache_key__ + (
             (
                 "sm120_k4_decode_persistent_smallm",
@@ -5061,7 +5121,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         ws_cap = runtime_sms * Int32(4)
 
         can_persistent = Int32(0)
-        if cutlass.const_expr(self.ernie_sm120):
+        if cutlass.const_expr(self.static_persistent_dispatch):
             if (
                 cutlass.const_expr(not self.has_medm_arm)
                 and Int32(_SM120_WS_HEADER) + Int32(2) * Int32(self.driver.max_m_blocks)
@@ -5113,7 +5173,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                 runtime_sms,
                 persistent_ctas,
             )
-            if cutlass.const_expr(self.ernie_sm120):
+            if cutlass.const_expr(self.sm120_min_blocks_per_mp):
                 persistent_launch.launch(
                     grid=(persistent_ctas, 1, 1),
                     block=[128, 1, 1],
@@ -5128,7 +5188,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                 )
         else:
             do_fused_act = Int32(0)
-            if cutlass.const_expr(self.ernie_sm120):
+            if cutlass.const_expr(self.static_persistent_dispatch):
                 if Int32(self.driver.max_m_blocks) <= ws_cap:
                     do_fused_act = Int32(1)
             else:
@@ -5175,7 +5235,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                     block=[smallm_fc1_threads, 1, 1],
                     stream=stream,
                 )
-            elif cutlass.const_expr(self.ernie_sm120):
+            elif cutlass.const_expr(self.sm120_medm_direct_prerot):
                 rot_units = live_routes * Int32(self.hidden_size // 128)
                 rot_ctas = (rot_units + Int32(7)) // Int32(8)
                 if rot_ctas < Int32(1):
@@ -5458,6 +5518,11 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                     )
 
     @cute.jit
+    def _trellis_funnel256(self, a: Uint32, b: Uint32, s2: Int32) -> Uint32:
+        merged = (Int64(a) << Int64(32)) | Int64(b)
+        return Uint32(merged >> Int64(s2))
+
+    @cute.jit
     def _fetch_b_slab(
         self,
         bits: cutlass.Constexpr[int],
@@ -5737,7 +5802,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                     o0, o1, o2, o3 = _packed_dequant_trellis_mcg_fast(
                                         win_a, win_b, 5
                                     )
-                            else:
+                            elif cutlass.const_expr(bits == 6):
                                 z0 = ld_shared_u32(tbase + g0_off)
                                 z1 = ld_shared_u32(tbase + g1_off)
                                 z2 = ld_shared_u32(tbase + g2_off)
@@ -5751,6 +5816,21 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                                 else:
                                     o0, o1, o2, o3 = packed_dequant_trellis_stream_to_half2x4(
                                         win_a, win_b, 6
+                                    )
+                            else:
+                                aw = ld_shared_u32(tbase + g0_off)
+                                bw = ld_shared_u32(tbase + g1_off)
+                                win_a = self._trellis_funnel256(aw, bw, g_s0)
+                                win_b = self._trellis_funnel256(
+                                    aw, bw, g_s0 + Int32(4 * bits)
+                                )
+                                if cutlass.const_expr(self.tier0.trellis_codebook == MUL1):
+                                    o0, o1, o2, o3 = packed_dequant_trellis_mul1_to_half2x4(
+                                        win_a, win_b, bits
+                                    )
+                                else:
+                                    o0, o1, o2, o3 = packed_dequant_trellis_to_half2x4(
+                                        win_a, win_b, bits
                                     )
                             d0, d1, d2, d3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
                                 acc[jj * 4 + 0][0],
@@ -5843,6 +5923,11 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
             g2_off = i2 * Int32(4)
             g_s0 = s2_6
             g_s1 = delta_6
+        elif cutlass.const_expr(bits != 4):
+            ia_g, ib_g, s2_g, _ = trellis256_lane_geom_bits(lane, 0, 8, bits)
+            g0_off = ia_g * Int32(4)
+            g1_off = ib_g * Int32(4)
+            g_s0 = s2_g
 
         a_rd_base0 = zero16_addr
         a_rd_base1 = zero16_addr
@@ -7135,7 +7220,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
                     if blk_end > Int32(rot_nblk):
                         blk_end = Int32(rot_nblk)
 
-                    if cutlass.const_expr(self.ernie_sm120):
+                    if cutlass.const_expr(self.use_branchless_rot):
                         sg0 = _lane_bit_sign_f32(lane, Int32(1))
                         sg1 = _lane_bit_sign_f32(lane, Int32(2))
                         sg2 = _lane_bit_sign_f32(lane, Int32(4))
@@ -7171,7 +7256,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
 
                             gv0, gv1 = f16x2_to_f32x2(half2_mul(xh0, gw0))
                             gv2, gv3 = f16x2_to_f32x2(half2_mul(xh1, gw1))
-                            if cutlass.const_expr(self.ernie_sm120):
+                            if cutlass.const_expr(self.use_branchless_rot):
                                 uv0, uv1 = f16x2_to_f32x2(half2_mul(xh0, uw0))
                                 uv2, uv3 = f16x2_to_f32x2(half2_mul(xh1, uw1))
                                 gh0, gh1, gh2, gh3, uh0, uh1, uh2, uh3 = (

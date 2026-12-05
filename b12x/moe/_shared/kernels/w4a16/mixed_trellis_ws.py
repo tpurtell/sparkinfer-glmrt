@@ -109,6 +109,7 @@ from b12x.moe._shared.kernels.activations import (
 )
 from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
 
+from .k4_mul1_policy import resolve_k4_mul1_ws_policy
 from .kernel import _SQG_XOR_CHEB_T12_LUT_ENTRIES, _lane_bit_sign_f32
 from .ws_a8 import (
     A8_MAGIC_BITS,
@@ -316,6 +317,21 @@ def _consumer_bar_sync(*, loc=None, ip=None):
 
 
 @dsl_user_op
+def _consumer_bar_sync_128(*, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [],
+        "bar.sync 2, 128;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _cp_async_u32_pred(smem_addr: Int32, gmem_addr: Int64, pred: Int32, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
@@ -412,90 +428,6 @@ def ws_prerotate_default(wire: bool, activations: str, capability=None) -> bool:
     return tuple(capability) != (12, 1)
 
 
-def _is_ernie55f_ws_target(
-    driver,
-    tier0,
-    tier1,
-    *,
-    compact_weights: bool,
-    row_addresses: bool,
-    ws_wire: bool,
-    activations: str,
-    target_capability: tuple[int, int],
-    capability=None,
-) -> bool:
-    """Return whether WS geometry targets ERNIE 5.5 Flash K4 MUL1 SiTU on target_capability."""
-    if compact_weights or row_addresses or ws_wire or activations != "a16":
-        return False
-    if (
-        int(driver.hidden_size) != 2048
-        or int(driver.intermediate_size) % 256 != 0
-        or int(driver.top_k) != 10
-        or not bool(getattr(driver, "activation_is_situ", False))
-        or driver.trellis_codebook != "mul1"
-        or int(tier0.trellis_bits) != 4
-        or int(tier1.trellis_bits) not in (4, 5)
-    ):
-        return False
-    if capability is None:
-        import torch
-
-        if not torch.cuda.is_available():
-            return False
-        capability = tuple(torch.cuda.get_device_capability())
-    return tuple(capability) == tuple(target_capability)
-
-
-def _is_ernie55f_sm120_ws_target(
-    driver,
-    tier0,
-    tier1,
-    *,
-    compact_weights: bool,
-    row_addresses: bool,
-    ws_wire: bool,
-    activations: str,
-    capability=None,
-) -> bool:
-    """Return whether WS geometry targets SM120 ERNIE 5.5 Flash K4 MUL1 SiTU."""
-    return _is_ernie55f_ws_target(
-        driver,
-        tier0,
-        tier1,
-        compact_weights=compact_weights,
-        row_addresses=row_addresses,
-        ws_wire=ws_wire,
-        activations=activations,
-        target_capability=(12, 0),
-        capability=capability,
-    )
-
-
-def _is_ernie55f_sm121_ws_target(
-    driver,
-    tier0,
-    tier1,
-    *,
-    compact_weights: bool,
-    row_addresses: bool,
-    ws_wire: bool,
-    activations: str,
-    capability=None,
-) -> bool:
-    """Return whether WS geometry targets SM121 ERNIE 5.5 Flash K4 MUL1 SiTU."""
-    return _is_ernie55f_ws_target(
-        driver,
-        tier0,
-        tier1,
-        compact_weights=compact_weights,
-        row_addresses=row_addresses,
-        ws_wire=ws_wire,
-        activations=activations,
-        target_capability=(12, 1),
-        capability=capability,
-    )
-
-
 class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
     """Warp-specialized two-tier mixed Trellis for packed-route prefill."""
 
@@ -546,24 +478,28 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         if ws_tile_n is None:
             ws_tile_n = (int(d.fc1.tile_n), int(d.fc1.tile_n))
         tile_fc1, tile_fc2 = (int(v) for v in ws_tile_n)
-        is_ernie55f_sm120 = _is_ernie55f_sm120_ws_target(
-            d,
-            tier0,
-            tier1,
-            compact_weights=compact_weights,
-            row_addresses=self.row_addresses,
-            ws_wire=self.ws_wire,
-            activations=activations,
+        block = int(d.moe_block_size)
+        ws_policy = resolve_k4_mul1_ws_policy(
+            hidden_size=int(self.hidden_size),
+            intermediate_size=int(self.intermediate_size),
+            top_k=int(d.top_k),
+            tier0_bits=int(tier0.trellis_bits),
+            tier1_bits=int(tier1.trellis_bits),
+            codebook=str(d.trellis_codebook),
+            activation=str(d.activation),
+            has_swiglu_limit=bool(getattr(d, "has_swiglu_limit", False)),
+            compact_weights=bool(compact_weights),
+            row_addresses=bool(self.row_addresses),
+            ws_wire=bool(self.ws_wire),
+            activations=str(activations),
+            capacity=int(d.size_m),
+            block=block,
         )
-        is_ernie55f_sm121 = _is_ernie55f_sm121_ws_target(
-            d,
-            tier0,
-            tier1,
-            compact_weights=compact_weights,
-            row_addresses=self.row_addresses,
-            ws_wire=self.ws_wire,
-            activations=activations,
-        )
+        if prerotate is None and not self.row_addresses and ws_policy.override_prerotate is not None:
+            self.ws_prerotate = bool(ws_policy.override_prerotate)
+        is_ernie55f_sm120 = ws_policy.is_ernie_sm120
+        is_ernie55f_sm121 = ws_policy.is_ernie_sm121
+        self.ws_policy_profile = ws_policy.profile_id
         # Dynamic tile claims (a global counter in the zero-initialized
         # workspace, reset by the last CTA): the route blocks of one expert
         # start together, so the follower's weight reads hit L2 instead of
@@ -571,8 +507,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         # tile still runs its whole K in one CTA).
         self.ws_dynamic = (
             bool(dynamic_tiles)
-            or is_ernie55f_sm120
-            or is_ernie55f_sm121
+            or ws_policy.force_dynamic_tiles
             or "dyn" in os.environ.get("B12X_WS_EXP", "").split(",")
         )
         self.ws_wire_row = int(self.hidden_size) + int(self.hidden_size) // 32
@@ -585,7 +520,6 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             )
         if d.sqg_xor_cheb_t12_smem:
             raise ValueError("warp-specialized mixed Trellis reads the T12 table from global memory")
-        block = int(d.moe_block_size)
         if block not in (16, 32, 64):
             raise ValueError("warp-specialized mixed Trellis needs 16, 32 or 64-row route blocks")
         if int(d.fc2.moe_block_size) != block or int(d.fc2.schedule_route_block_factor) != 1:
@@ -597,8 +531,21 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         # separate launches, so their N tiles may differ: widths that are odd
         # multiples of 128 (GLM TP6 width 384) take 192-wide FC1 tiles (six
         # consumer warps instead of 128-wide tiles' four) and 256-wide FC2.
-        if is_ernie55f_sm120 and (tile_fc1, tile_fc2) == (128, 256):
+        if ws_policy.widen_fc1_from_128_to_256 and (tile_fc1, tile_fc2) == (128, 256):
             tile_fc1 = 256
+        if (
+            ws_policy.widen_fc2_from_128_to_256
+            and tile_fc2 == 128
+            and int(self.hidden_size) % 256 == 0
+        ):
+            tile_fc2 = 256
+        if (
+            ws_policy.widen_fc1_from_128_to_192
+            and tile_fc1 == 128
+            and not compact_weights
+            and int(self.intermediate_size) % 192 == 0
+        ):
+            tile_fc1 = 192
         if compact_weights and (tile_fc1 not in (128, 192) or activations != "a16"):
             raise ValueError("compact WS requires 128/192-wide FC1 N tiles and A16 activations")
         if tile_fc1 not in (128, 192, 256) or tile_fc2 not in (128, 192, 256):
@@ -622,11 +569,23 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self.ws_mb = block // 16
         self.ernie_sm120 = is_ernie55f_sm120
         self.ernie_sm121 = is_ernie55f_sm121
-        self.ernie_pipe = is_ernie55f_sm120 or is_ernie55f_sm121
+        self.ernie_pipe = bool(ws_policy.use_k4_pipe)
         self.ws_bidir_claim = bool(
-            is_ernie55f_sm121 and self.ws_dynamic and not compact_weights
+            ws_policy.bidir_claim and self.ws_dynamic and not compact_weights
         )
-        self.ws_stream_store = bool(is_ernie55f_sm121 and int(d.size_m) >= 1024)
+        self.ws_stream_store = bool(ws_policy.stream_store and int(d.size_m) >= 1024)
+        if ws_policy.fused_fc1_act and not self.ws_bidir_claim:
+            raise ValueError("warp-specialized fused_fc1_act requires ws_bidir_claim")
+        want_fused_fc1_act = bool(
+            ws_policy.fused_fc1_act
+            and self.ws_bidir_claim
+            and not compact_weights
+            and activations != "a8"
+            and (tile_fc1 == 256 if is_ernie55f_sm121 else tile_fc1 in (128, 256))
+            and block == 64
+            and int(self.intermediate_size) % tile_fc1 == 0
+            and str(d.activation).strip().lower() in ("situ", "silu", "silu_post_clamp")
+        )
         self.ws_claim_state_words = 2 if self.ws_bidir_claim else 0
         self.ws_tiles = (tile_fc1, tile_fc2)
         self.ws_bits = (int(tier0.trellis_bits), int(tier1.trellis_bits))
@@ -651,7 +610,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         # GB10 gathers input rows from LPDDR at high latency: four stages cut
         # GLM 5.3 TP4 width-512 FC1 at 2752 rows 7.75 -> 6.93 ms (bit-identical).
         # B12X_WS_A_STAGES overrides it for probes.
-        forced_a = int(os.environ.get("B12X_WS_A_STAGES", "0")) or int(input_stages or 0)
+        policy_a = int(ws_policy.input_stages or 0) if input_stages is None else 0
+        forced_a = int(os.environ.get("B12X_WS_A_STAGES", "0")) or int(input_stages or 0) or policy_a
         if forced_a not in (0, 2, 3, 4, 5, 6):
             raise ValueError(f"warp-specialized input stages must be 2..6, got {forced_a}")
         for candidate_a in ((forced_a,) if forced_a else (3, 2)):
@@ -714,28 +674,31 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
 
         self.ws_fused_fc1_act = False
         self._ws_layout_fc1_fused = None
-        if (
-            is_ernie55f_sm121
-            and self.ws_bidir_claim
-            and not compact_weights
-            and not self.ws_a8
-            and tile_fc1 == 256
-            and block == 64
-            and int(self.intermediate_size) % 256 == 0
-            and bool(getattr(d, "activation_is_situ", False))
-            and not bool(getattr(d, "has_swiglu_limit", False))
-        ):
-            # Fuse gate + up + SiTU + H128 into ws_fc1_kernel via a 32 KiB
-            # SMEM gate staging tile and a 2 KiB 4-row up slab buffer, avoiding
-            # the full fc1 global round-trip and separate activation kernel.
+        if want_fused_fc1_act:
+            # Fuse gate + up + activation (SiTU or clamped/unclamped SiLU) + H128
+            # into ws_fc1_act_kernel via an SMEM gate staging tile (64 x tile_fc1 x 2B)
+            # and a 4-row up slab buffer (4 x tile_fc1 x 2B), avoiding the full fc1
+            # global round-trip and separate activation kernel launch.
             fused_gate_bytes = block * tile_fc1 * 2
             fused_up_tmp_bytes = 4 * tile_fc1 * 2
+            fused_a_stages = 2
+            fused_bc_stages = 3
+            if tile_fc1 == 128:
+                cand_layout = _make_smem_layout(
+                    2, 4, gate_bytes=fused_gate_bytes, up_tmp_bytes=fused_up_tmp_bytes
+                )
+                if cand_layout["smem_bytes"] + 1024 <= int(max_shared_mem):
+                    fused_bc_stages = 4
             fused_layout = _make_smem_layout(
-                2, 3, gate_bytes=fused_gate_bytes, up_tmp_bytes=fused_up_tmp_bytes
+                fused_a_stages,
+                fused_bc_stages,
+                gate_bytes=fused_gate_bytes,
+                up_tmp_bytes=fused_up_tmp_bytes,
             )
             if fused_layout["smem_bytes"] + 1024 <= int(max_shared_mem):
                 self.ws_fused_fc1_act = True
                 self._ws_layout_fc1_fused = fused_layout
+        assert not self.ws_fused_fc1_act or self.ws_bidir_claim
 
         self._ws_set_phase(True)
         self.blocks_per_sm = 1
@@ -747,7 +710,11 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self.ws_smem_bytes = self._ws_max_smem_bytes
         self.shared_words = self._ws_max_shared_words
         self.ws_rot_ctas_per_sm = int(self.WS_ROT_CTAS_PER_SM)
-        self.ws_act_ctas_per_sm = 10 if (is_ernie55f_sm120 and block <= 32) else int(self.WS_ACT_CTAS_PER_SM)
+        self.ws_act_ctas_per_sm = (
+            int(ws_policy.act_ctas_per_sm_small_block)
+            if (ws_policy.act_ctas_per_sm_small_block is not None and block <= 32)
+            else int(self.WS_ACT_CTAS_PER_SM)
+        )
 
         # Timing probes only (wrong numerics): nodecode, nomma, norot; a_l2
         # (every input row is row 0), w_l2 (every tile streams the first
@@ -777,6 +744,15 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         if self.ernie_sm121:
             key += ((
                 "ernie_sm121",
+                self.ws_bidir_claim,
+                self.ws_fused_fc1_act,
+                self.ws_stream_store,
+            ),)
+        elif not self.ernie_sm120 and self.ws_policy_profile != "default":
+            key += ((
+                "k4_mul1_ws",
+                self.ws_policy_profile,
+                self.ernie_pipe,
                 self.ws_bidir_claim,
                 self.ws_fused_fc1_act,
                 self.ws_stream_store,
@@ -1526,17 +1502,15 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                     c = total_tiles
                                     found = Int32(1)
                                 else:
-                                    c_tile = raw_k
-                                    if cutlass.const_expr(self.ws_bidir_claim):
-                                        raw_rb = raw_k // pairs_per_rb
-                                        c_nt_base = raw_k - raw_rb * pairs_per_rb
-                                        half_rb = raw_rb >> Int32(1)
-                                        c_rb_map = cutlass.select_(
-                                            (raw_rb & Int32(1)) == Int32(0),
-                                            half_rb,
-                                            route_blocks_lim - Int32(1) - half_rb,
-                                        )
-                                        c_tile = c_rb_map * n_tiles + c_nt_base
+                                    raw_rb = raw_k // pairs_per_rb
+                                    c_nt_base = raw_k - raw_rb * pairs_per_rb
+                                    half_rb = raw_rb >> Int32(1)
+                                    c_rb_map = cutlass.select_(
+                                        (raw_rb & Int32(1)) == Int32(0),
+                                        half_rb,
+                                        route_blocks_lim - Int32(1) - half_rb,
+                                    )
+                                    c_tile = c_rb_map * n_tiles + c_nt_base
                                     _crb, _cnt, _ccomb, c_tier, _local = self._ws_tile_meta(
                                         is_fc1, c_tile, *meta
                                     )
@@ -3105,6 +3079,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         b0 = q & Int32(1)
         b1 = q >> Int32(1)
         mb_count = self.ws_mb
+        row_bytes = self.ws_n * 2
         local_col = cw * Int32(32) + Int32(8) * q
         gate_base = base + Int32(self.ws_gate_off) + local_col * Int32(2)
         for mb in cutlass.range_constexpr(active):
@@ -3133,7 +3108,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                     w[2] = cutlass.select_(b0 != Int32(0), t1, w[2])
                     if row < valid:
                         st_shared_v4_u32(
-                            gate_base + row * Int32(512),
+                            gate_base + row * Int32(row_bytes),
                             Uint32(w[0]),
                             Uint32(w[1]),
                             Uint32(w[2]),
@@ -3154,21 +3129,27 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         c_out: cute.Tensor,
         intermediate_rotations: cute.Tensor,
     ):
-        """Fused up + SiTU(4,25) + H128 epilogue: pairs SMEM gate_buf with 4-row
-        SMEM up slabs across 8 consumer warps (4 rows x 2 H128 halves) and stores
-        activated FP16 directly, bit-identical to _run_activation_ws_chunked."""
+        """Fused up + activation (SiTU or clamped/unclamped SiLU) + H128 epilogue:
+        pairs SMEM gate_buf with 4-row SMEM up slabs across consumer warps
+        (4 rows x (ws_n/128) H128 halves) and stores activated FP16 directly,
+        bit-identical to _run_activation_ws_chunked."""
         lane = tid & Int32(31)
         cw = tid >> Int32(5)
         q = lane & Int32(3)
         b0 = q & Int32(1)
         b1 = q >> Int32(1)
         mb_count = self.ws_mb
+        row_bytes = self.ws_n * 2
         local_col = cw * Int32(32) + Int32(8) * q
         row_in_8 = lane >> Int32(2)
 
-        half_id = cw & Int32(1)
-        warp_row = cw >> Int32(1)
-        col_in_tile = half_id * Int32(128) + lane * Int32(4)
+        if cutlass.const_expr(self.ws_n == 256):
+            half_id = cw & Int32(1)
+            warp_row = cw >> Int32(1)
+            col_in_tile = half_id * Int32(128) + lane * Int32(4)
+        else:
+            warp_row = cw
+            col_in_tile = lane * Int32(4)
         act_col0 = nt_half * Int32(self.ws_n) + col_in_tile
         isz = Int32(self.intermediate_size)
         isz_i64 = Int64(self.intermediate_size)
@@ -3190,14 +3171,15 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         sg2 = _lane_bit_sign_f32(lane, Int32(4))
         sg3 = _lane_bit_sign_f32(lane, Int32(8))
         sg4 = _lane_bit_sign_f32(lane, Int32(16))
-        beta = cutlass.Float32(SITU_DEFAULT_BETA)
-        linear_beta = cutlass.Float32(SITU_DEFAULT_LINEAR_BETA)
-        inv_beta = cutlass.Float32(1.0 / SITU_DEFAULT_BETA)
+        if cutlass.const_expr(self.driver.activation_is_situ):
+            beta = cutlass.Float32(SITU_DEFAULT_BETA)
+            linear_beta = cutlass.Float32(SITU_DEFAULT_LINEAR_BETA)
+            inv_beta = cutlass.Float32(1.0 / SITU_DEFAULT_BETA)
         act_base_ptr = get_ptr_as_int64(c_out, Int64(0))
         act_col0_i64 = Int64(act_col0)
         up_st_base = base + Int32(self.ws_up_tmp_off) + local_col * Int32(2)
         g_ld_base = base + Int32(self.ws_gate_off) + col_in_tile * Int32(2)
-        u_ld_addr = base + Int32(self.ws_up_tmp_off) + warp_row * Int32(512) + col_in_tile * Int32(2)
+        u_ld_addr = base + Int32(self.ws_up_tmp_off) + warp_row * Int32(row_bytes) + col_in_tile * Int32(2)
         store_policy = create_l2_evict_first_policy()
 
         for mb in cutlass.range_constexpr(active):
@@ -3231,20 +3213,23 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                             sub_lo = sub * Int32(4)
                             if row_in_8 >= sub_lo and row_in_8 < sub_lo + Int32(4):
                                 st_shared_v4_u32(
-                                    up_st_base + (row_in_8 - sub_lo) * Int32(512),
+                                    up_st_base + (row_in_8 - sub_lo) * Int32(row_bytes),
                                     Uint32(w[0]),
                                     Uint32(w[1]),
                                     Uint32(w[2]),
                                     Uint32(w[3]),
                                 )
-                            _consumer_bar_sync()
+                            if cutlass.const_expr(self.ws_n == 256):
+                                _consumer_bar_sync()
+                            else:
+                                _consumer_bar_sync_128()
                             r_full = slab_base + warp_row
                             if r_full < valid:
                                 route = ld_shared_i32_relaxed(
                                     hdr + Int32(4 * _TILE_HEADER_WORDS) + r_full * Int32(4)
                                 )
                                 if route >= Int32(0):
-                                    gp01, gp23 = ld_shared_v2_u32(g_ld_base + r_full * Int32(512))
+                                    gp01, gp23 = ld_shared_v2_u32(g_ld_base + r_full * Int32(row_bytes))
                                     up01, up23 = ld_shared_v2_u32(u_ld_addr)
                                     g0, g1 = f16x2_to_f32x2(gp01)
                                     g2, g3 = f16x2_to_f32x2(gp23)
@@ -3270,38 +3255,48 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                     iu1 = uh1 * svu1
                                     iu2 = uh2 * svu2
                                     iu3 = uh3 * svu3
-                                    a0 = (
-                                        beta
-                                        * cute.math.tanh(ig0 * inv_beta, fastmath=self.driver.fast_math)
-                                        * self.driver._sigmoid_f32(ig0)
-                                        * linear_beta
-                                        * cute.math.tanh(iu0 / linear_beta, fastmath=self.driver.fast_math)
-                                        * sd0
-                                    )
-                                    a1 = (
-                                        beta
-                                        * cute.math.tanh(ig1 * inv_beta, fastmath=self.driver.fast_math)
-                                        * self.driver._sigmoid_f32(ig1)
-                                        * linear_beta
-                                        * cute.math.tanh(iu1 / linear_beta, fastmath=self.driver.fast_math)
-                                        * sd1
-                                    )
-                                    a2 = (
-                                        beta
-                                        * cute.math.tanh(ig2 * inv_beta, fastmath=self.driver.fast_math)
-                                        * self.driver._sigmoid_f32(ig2)
-                                        * linear_beta
-                                        * cute.math.tanh(iu2 / linear_beta, fastmath=self.driver.fast_math)
-                                        * sd2
-                                    )
-                                    a3 = (
-                                        beta
-                                        * cute.math.tanh(ig3 * inv_beta, fastmath=self.driver.fast_math)
-                                        * self.driver._sigmoid_f32(ig3)
-                                        * linear_beta
-                                        * cute.math.tanh(iu3 / linear_beta, fastmath=self.driver.fast_math)
-                                        * sd3
-                                    )
+                                    if cutlass.const_expr(self.driver.activation_is_situ):
+                                        a0 = (
+                                            beta
+                                            * cute.math.tanh(ig0 * inv_beta, fastmath=self.driver.fast_math)
+                                            * self.driver._sigmoid_f32(ig0)
+                                            * linear_beta
+                                            * cute.math.tanh(iu0 / linear_beta, fastmath=self.driver.fast_math)
+                                            * sd0
+                                        )
+                                        a1 = (
+                                            beta
+                                            * cute.math.tanh(ig1 * inv_beta, fastmath=self.driver.fast_math)
+                                            * self.driver._sigmoid_f32(ig1)
+                                            * linear_beta
+                                            * cute.math.tanh(iu1 / linear_beta, fastmath=self.driver.fast_math)
+                                            * sd1
+                                        )
+                                        a2 = (
+                                            beta
+                                            * cute.math.tanh(ig2 * inv_beta, fastmath=self.driver.fast_math)
+                                            * self.driver._sigmoid_f32(ig2)
+                                            * linear_beta
+                                            * cute.math.tanh(iu2 / linear_beta, fastmath=self.driver.fast_math)
+                                            * sd2
+                                        )
+                                        a3 = (
+                                            beta
+                                            * cute.math.tanh(ig3 * inv_beta, fastmath=self.driver.fast_math)
+                                            * self.driver._sigmoid_f32(ig3)
+                                            * linear_beta
+                                            * cute.math.tanh(iu3 / linear_beta, fastmath=self.driver.fast_math)
+                                            * sd3
+                                        )
+                                    else:
+                                        ig0, iu0 = self.driver._clamp_swiglu_inputs(ig0, iu0)
+                                        ig1, iu1 = self.driver._clamp_swiglu_inputs(ig1, iu1)
+                                        ig2, iu2 = self.driver._clamp_swiglu_inputs(ig2, iu2)
+                                        ig3, iu3 = self.driver._clamp_swiglu_inputs(ig3, iu3)
+                                        a0 = self.driver._gated_silu(ig0) * iu0 * sd0
+                                        a1 = self.driver._gated_silu(ig1) * iu1 * sd1
+                                        a2 = self.driver._gated_silu(ig2) * iu2 * sd2
+                                        a3 = self.driver._gated_silu(ig3) * iu3 * sd3
                                     ho0, ho1, ho2, ho3 = self.driver._had128_quad_branchless(
                                         a0, a1, a2, a3, sg0, sg1, sg2, sg3, sg4
                                     )
@@ -3323,7 +3318,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                                 pack_f32x2_to_f16x2(ho0, ho1),
                                                 pack_f32x2_to_f16x2(ho2, ho3),
                                             )
-                            _consumer_bar_sync()
+                            if cutlass.const_expr(self.ws_n == 256):
+                                _consumer_bar_sync()
+                            else:
+                                _consumer_bar_sync_128()
                         sub += Int32(1)
 
     @cute.jit
