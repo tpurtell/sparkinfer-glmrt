@@ -33,6 +33,7 @@ import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8
 
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 
 __all__ = [
     "HY4_FLASH_ENGRAM",
@@ -65,6 +66,12 @@ class Hy4EngramGeometry:
 HY4_FLASH_ENGRAM = Hy4EngramGeometry()
 
 
+def _check_live_rows(live_rows: bool) -> bool:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    return live_rows
+
+
 @cute.jit
 def _warp_sum(value: Float32) -> Float32:
     for shift in cutlass.range_constexpr(5):
@@ -81,6 +88,31 @@ class _Hy4EngramHeadNormKernel:
         self.eps = float(g.eps)
 
     @cute.jit
+    def _launch(
+        self,
+        raw: cute.Pointer,
+        weights: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        m = Int64(rows)
+        h, d = self.heads, self.head_dim
+        raw_t = cute.make_tensor(raw, cute.make_layout((m, h, d), stride=(h * d, d, 1)))
+        w_t = cute.make_tensor(weights, cute.make_layout((h, d), stride=(d, 1)))
+        out_t = cute.make_tensor(out, cute.make_layout((m, h, d), stride=(h * d, d, 1)))
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(raw_t, w_t, out_t).launch(
+                grid=(rows, h, 1), block=(32, 1, 1), stream=stream
+            )
+        else:
+            if rows > Int32(0):
+                self.kernel(raw_t, w_t, out_t, rows, live_rows_ptr).launch(
+                    grid=(rows, h, 1), block=(32, 1, 1), stream=stream
+                )
+
+    @cute.jit
     def __call__(
         self,
         raw: cute.Pointer,
@@ -89,16 +121,20 @@ class _Hy4EngramHeadNormKernel:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        m = Int64(rows)
-        h, d = self.heads, self.head_dim
-        self.kernel(
-            cute.make_tensor(raw, cute.make_layout((m, h, d), stride=(h * d, d, 1))),
-            cute.make_tensor(weights, cute.make_layout((h, d), stride=(d, 1))),
-            cute.make_tensor(out, cute.make_layout((m, h, d), stride=(h * d, d, 1))),
-        ).launch(grid=(rows, h, 1), block=(32, 1, 1), stream=stream)
+        self._launch(raw, weights, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, raw: cute.Tensor, weights: cute.Tensor, out: cute.Tensor):
+    def kernel(
+        self,
+        raw: cute.Tensor,
+        weights: cute.Tensor,
+        out: cute.Tensor,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         row = Int64(cute.arch.block_idx()[0])
         head = Int64(cute.arch.block_idx()[1])
         lane = Int64(cute.arch.thread_idx()[0])
@@ -135,6 +171,45 @@ class _Hy4EngramGateAddKernel:
         return cute.struct(Storage)
 
     @cute.jit
+    def _launch(
+        self,
+        residual: cute.Pointer,
+        keys: cute.Pointer,
+        key_bias: cute.Pointer,
+        value: cute.Pointer,
+        value_bias: cute.Pointer,
+        norm_key: cute.Pointer,
+        norm_query: cute.Pointer,
+        pre_gamma: cute.Pointer,
+        hc_scales: cute.Pointer,
+        masked: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        h = self.hidden
+        m = Int64(rows)
+        res_t = cute.make_tensor(residual, cute.make_layout((m, 4, h), stride=(4 * h, h, 1)))
+        keys_t = cute.make_tensor(keys, cute.make_layout((m, 4, h), stride=(4 * h, h, 1)))
+        kb_t = cute.make_tensor(key_bias, cute.make_layout((4, h), stride=(h, 1)))
+        val_t = cute.make_tensor(value, cute.make_layout((m, h), stride=(h, 1)))
+        vb_t = cute.make_tensor(value_bias, cute.make_layout((h,)))
+        nk_t = cute.make_tensor(norm_key, cute.make_layout((4, h), stride=(h, 1)))
+        nq_t = cute.make_tensor(norm_query, cute.make_layout((4, h), stride=(h, 1)))
+        pg_t = cute.make_tensor(pre_gamma, cute.make_layout((h,)))
+        hc_t = cute.make_tensor(hc_scales, cute.make_layout((4, h), stride=(h, 1)))
+        mask_t = cute.make_tensor(masked, cute.make_layout((m,)))
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(res_t, keys_t, kb_t, val_t, vb_t, nk_t, nq_t, pg_t, hc_t, mask_t).launch(
+                grid=(rows, 1, 1), block=(_GATE_THREADS, 1, 1), stream=stream
+            )
+        else:
+            if rows > Int32(0):
+                self.kernel(
+                    res_t, keys_t, kb_t, val_t, vb_t, nk_t, nq_t, pg_t, hc_t, mask_t, rows, live_rows_ptr
+                ).launch(grid=(rows, 1, 1), block=(_GATE_THREADS, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(
         self,
         residual: cute.Pointer,
@@ -150,20 +225,10 @@ class _Hy4EngramGateAddKernel:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        h = self.hidden
-        m = Int64(rows)
-        self.kernel(
-            cute.make_tensor(residual, cute.make_layout((m, 4, h), stride=(4 * h, h, 1))),
-            cute.make_tensor(keys, cute.make_layout((m, 4, h), stride=(4 * h, h, 1))),
-            cute.make_tensor(key_bias, cute.make_layout((4, h), stride=(h, 1))),
-            cute.make_tensor(value, cute.make_layout((m, h), stride=(h, 1))),
-            cute.make_tensor(value_bias, cute.make_layout((h,))),
-            cute.make_tensor(norm_key, cute.make_layout((4, h), stride=(h, 1))),
-            cute.make_tensor(norm_query, cute.make_layout((4, h), stride=(h, 1))),
-            cute.make_tensor(pre_gamma, cute.make_layout((h,))),
-            cute.make_tensor(hc_scales, cute.make_layout((4, h), stride=(h, 1))),
-            cute.make_tensor(masked, cute.make_layout((m,))),
-        ).launch(grid=(rows, 1, 1), block=(_GATE_THREADS, 1, 1), stream=stream)
+        self._launch(
+            residual, keys, key_bias, value, value_bias, norm_key, norm_query, pre_gamma, hc_scales, masked,
+            rows, stream,
+        )
 
     @cute.kernel
     def kernel(
@@ -178,7 +243,12 @@ class _Hy4EngramGateAddKernel:
         pre_gamma: cute.Tensor,
         hc_scales: cute.Tensor,
         masked: cute.Tensor,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         row = Int64(cute.arch.block_idx()[0])
         is_masked = masked[row] != Uint8(0)
         tidx = Int32(cute.arch.thread_idx()[0])
@@ -259,43 +329,99 @@ class _Hy4EngramGateAddKernel:
                     residual[row, s, hh] = (Float32(residual[row, s, hh]) + delta).to(BFloat16)
 
 
-def compile_hy4_engram_head_norm_aot(g: Hy4EngramGeometry = HY4_FLASH_ENGRAM):
-    operands = (
-        Operand("raw", torch.bfloat16, f"[rows,{g.heads},{g.head_dim}]"),
-        Operand("weights", torch.bfloat16, f"[{g.heads},{g.head_dim}]"),
-        Operand("out", torch.bfloat16, f"[rows,{g.heads * g.head_dim}]", "out"),
+class _Hy4EngramHeadNormLive:
+    def __init__(self, inner: _Hy4EngramHeadNormKernel):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        raw: cute.Pointer,
+        weights: cute.Pointer,
+        out: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(raw, weights, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _Hy4EngramGateAddLive:
+    def __init__(self, inner: _Hy4EngramGateAddKernel):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        residual: cute.Pointer,
+        keys: cute.Pointer,
+        key_bias: cute.Pointer,
+        value: cute.Pointer,
+        value_bias: cute.Pointer,
+        norm_key: cute.Pointer,
+        norm_query: cute.Pointer,
+        pre_gamma: cute.Pointer,
+        hc_scales: cute.Pointer,
+        masked: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            residual, keys, key_bias, value, value_bias, norm_key, norm_query, pre_gamma, hc_scales, masked,
+            rows, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
+def compile_hy4_engram_head_norm_aot(g: Hy4EngramGeometry = HY4_FLASH_ENGRAM, *, live_rows: bool = False):
+    _check_live_rows(live_rows)
+    operands = with_live_rows(
+        (
+            Operand("raw", torch.bfloat16, f"[rows,{g.heads},{g.head_dim}]"),
+            Operand("weights", torch.bfloat16, f"[{g.heads},{g.head_dim}]"),
+            Operand("out", torch.bfloat16, f"[rows,{g.heads * g.head_dim}]", "out"),
+        ),
+        live_rows,
     )
+    inner = _Hy4EngramHeadNormKernel(g)
+    launch = _Hy4EngramHeadNormLive(inner) if live_rows else inner
     return compile_program(
-        _Hy4EngramHeadNormKernel(g),
+        launch,
         name="hy4_engram_head_norm",
         operands=operands,
         scalars=(Scalar("rows"),),
-        key=(g, "head_norm"),
-        geometry=vars(g),
+        key=(g, "head_norm") + (("live_rows",) if live_rows else ()),
+        geometry={**vars(g), **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )
 
 
-def compile_hy4_engram_gate_add_aot(g: Hy4EngramGeometry = HY4_FLASH_ENGRAM):
+def compile_hy4_engram_gate_add_aot(g: Hy4EngramGeometry = HY4_FLASH_ENGRAM, *, live_rows: bool = False):
+    _check_live_rows(live_rows)
     h = g.hidden
-    operands = (
-        Operand("residual", torch.bfloat16, f"[rows,4,{h}]", "inout"),
-        Operand("keys", torch.bfloat16, f"[rows,4,{h}]"),
-        Operand("key_bias", torch.bfloat16, f"[4,{h}]"),
-        Operand("value", torch.bfloat16, f"[rows,{h}]"),
-        Operand("value_bias", torch.bfloat16, f"[{h}]"),
-        Operand("norm_key", torch.bfloat16, f"[4,{h}]"),
-        Operand("norm_query", torch.bfloat16, f"[4,{h}]"),
-        Operand("pre_gamma", torch.bfloat16, f"[{h}]"),
-        Operand("hc_scales", torch.bfloat16, f"[4,{h}]"),
-        Operand("masked", torch.uint8, "[rows]", align=1),
+    operands = with_live_rows(
+        (
+            Operand("residual", torch.bfloat16, f"[rows,4,{h}]", "inout"),
+            Operand("keys", torch.bfloat16, f"[rows,4,{h}]"),
+            Operand("key_bias", torch.bfloat16, f"[4,{h}]"),
+            Operand("value", torch.bfloat16, f"[rows,{h}]"),
+            Operand("value_bias", torch.bfloat16, f"[{h}]"),
+            Operand("norm_key", torch.bfloat16, f"[4,{h}]"),
+            Operand("norm_query", torch.bfloat16, f"[4,{h}]"),
+            Operand("pre_gamma", torch.bfloat16, f"[{h}]"),
+            Operand("hc_scales", torch.bfloat16, f"[4,{h}]"),
+            Operand("masked", torch.uint8, "[rows]", align=1),
+        ),
+        live_rows,
     )
+    inner = _Hy4EngramGateAddKernel(g)
+    launch = _Hy4EngramGateAddLive(inner) if live_rows else inner
     return compile_program(
-        _Hy4EngramGateAddKernel(g),
+        launch,
         name="hy4_engram_gate_add",
         operands=operands,
         scalars=(Scalar("rows"),),
-        key=(g, "gate_add_bias"),
-        geometry=vars(g),
+        key=(g, "gate_add_bias") + (("live_rows",) if live_rows else ()),
+        geometry={**vars(g), **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )

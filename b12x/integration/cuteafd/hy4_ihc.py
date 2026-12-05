@@ -49,6 +49,7 @@ from b12x._lib.intrinsics import (
 )
 from b12x.norm.mhc._head_cute import MhcHeadKernel
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from .pointwise import _Hy4Bf16RmsNorm3072
 
 __all__ = [
@@ -228,6 +229,66 @@ def _ld_global_f32_ordered(base_ptr: Int64, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
+def _ld_global_u32_ordered(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
+    """Coherent u32 global load with side effects so it never hoists across griddepcontrol.wait."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+            "ld.global.u32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+def _check_live_rows(live_rows: bool) -> bool:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    return live_rows
+
+
+@cute.jit
+def _load_live_rows_ordered(rows: Int32, live_rows_ptr: cute.Pointer | None) -> Int32:
+    """PDL-ordered ``load_live_rows`` that cannot hoist above ``griddepcontrol_wait()``."""
+    if const_expr(live_rows_ptr is None):
+        return rows
+    addr = Int64(live_rows_ptr.toint())
+    live = rows
+    if addr != Int64(0):
+        v = Int32(_ld_global_u32_ordered(addr))
+        if v < Int32(0):
+            live = Int32(0)
+        elif v < rows:
+            live = v
+    return cute.arch.make_warp_uniform(live)
+
+
+@cute.jit
+def _chunk_live_rows_ordered(
+    rows: Int32,
+    total_rows: Int32 | None,
+    row_offset: Int32 | None,
+    live_rows_ptr: cute.Pointer | None,
+) -> Int32:
+    if const_expr(live_rows_ptr is None):
+        return rows
+    if const_expr(row_offset is None):
+        return _load_live_rows_ordered(rows, live_rows_ptr)
+    live_total = _load_live_rows_ordered(total_rows, live_rows_ptr)
+    eff = live_total - row_offset
+    if eff < Int32(0):
+        eff = Int32(0)
+    if eff > rows:
+        eff = rows
+    return cute.arch.make_warp_uniform(eff)
+
+
+@dsl_user_op
 def _bf16_lo(word: Uint32, *, loc=None, ip=None) -> Float32:
     return Float32(
         llvm.inline_asm(
@@ -293,6 +354,45 @@ class _Hy4IhcPreKernel:
         return cute.struct(Storage)
 
     @cute.jit
+    def _launch(
+        self,
+        delta: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        residual_out: cute.Pointer,
+        post_out: cute.Pointer,
+        y_out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        h = self.hidden
+        m = Int64(rows)
+        dt = cute.make_tensor(delta, cute.make_layout((m, h), stride=(h, 1)))
+        r = cute.make_tensor(residual, cute.make_layout((m, 4, h), stride=(4 * h, h, 1)))
+        pp = cute.make_tensor(prev_post, cute.make_layout((m, 4), stride=(4, 1)))
+        w = cute.make_tensor(fn, cute.make_layout((8, 4 * h), stride=(4 * h, 1)))
+        sc = cute.make_tensor(scale, cute.make_layout((2,)))
+        bs = cute.make_tensor(base, cute.make_layout((8,)))
+        nw = cute.make_tensor(norm, cute.make_layout((h,)))
+        ro = cute.make_tensor(residual_out, cute.make_layout((m, 4, h), stride=(4 * h, h, 1)))
+        po = cute.make_tensor(post_out, cute.make_layout((m, 4), stride=(4, 1)))
+        yo = cute.make_tensor(y_out, cute.make_layout((m, h), stride=(h, 1)))
+        if const_expr(live_rows_ptr is None):
+            self.kernel(dt, r, pp, w, sc, bs, nw, ro, po, yo).launch(
+                grid=(rows, 1, 1), block=(_THREADS, 1, 1), stream=stream
+            )
+        else:
+            if rows > Int32(0):
+                self.kernel(dt, r, pp, w, sc, bs, nw, ro, po, yo, rows, live_rows_ptr).launch(
+                    grid=(rows, 1, 1), block=(_THREADS, 1, 1), stream=stream
+                )
+
+    @cute.jit
     def __call__(
         self,
         delta: cute.Pointer,
@@ -308,21 +408,7 @@ class _Hy4IhcPreKernel:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        h = self.hidden
-        m = Int64(rows)
-        dt = cute.make_tensor(delta, cute.make_layout((m, h), stride=(h, 1)))
-        r = cute.make_tensor(residual, cute.make_layout((m, 4, h), stride=(4 * h, h, 1)))
-        pp = cute.make_tensor(prev_post, cute.make_layout((m, 4), stride=(4, 1)))
-        w = cute.make_tensor(fn, cute.make_layout((8, 4 * h), stride=(4 * h, 1)))
-        sc = cute.make_tensor(scale, cute.make_layout((2,)))
-        bs = cute.make_tensor(base, cute.make_layout((8,)))
-        nw = cute.make_tensor(norm, cute.make_layout((h,)))
-        ro = cute.make_tensor(residual_out, cute.make_layout((m, 4, h), stride=(4 * h, h, 1)))
-        po = cute.make_tensor(post_out, cute.make_layout((m, 4), stride=(4, 1)))
-        yo = cute.make_tensor(y_out, cute.make_layout((m, h), stride=(h, 1)))
-        self.kernel(dt, r, pp, w, sc, bs, nw, ro, po, yo).launch(
-            grid=(rows, 1, 1), block=(_THREADS, 1, 1), stream=stream
-        )
+        self._launch(delta, residual, prev_post, fn, scale, base, norm, residual_out, post_out, y_out, rows, stream)
 
     @cute.kernel
     def kernel(
@@ -337,7 +423,12 @@ class _Hy4IhcPreKernel:
         r_out: cute.Tensor,
         post_out: cute.Tensor,
         y_out: cute.Tensor,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        if const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         token = Int64(cute.arch.block_idx()[0])
         tidx = Int32(cute.arch.thread_idx()[0])
         lane = tidx % Int32(32)
@@ -446,6 +537,25 @@ class _Hy4IhcPreStandalone:
         self.inner = _Hy4IhcPreKernel6144(g, fuse_post=False)
 
     @cute.jit
+    def _launch(
+        self,
+        residual: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        post_out: cute.Pointer,
+        y_out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        self.inner._launch(
+            residual, residual, post_out, fn, scale, base, norm, residual, post_out, y_out, rows, stream,
+            live_rows_ptr=live_rows_ptr,
+        )
+
+    @cute.jit
     def __call__(
         self,
         residual: cute.Pointer,
@@ -458,13 +568,38 @@ class _Hy4IhcPreStandalone:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        self.inner(residual, residual, post_out, fn, scale, base, norm, residual, post_out, y_out, rows, stream)
+        self._launch(residual, fn, scale, base, norm, post_out, y_out, rows, stream)
 
 
 class _Hy4IhcPostKernel:
     def __init__(self, g: Hy4IhcGeometry):
         self.hidden = g.hidden
         self.per_thread = g.hidden // _THREADS
+
+    @cute.jit
+    def _launch(
+        self,
+        delta: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        h = self.hidden
+        m = Int64(rows)
+        dt = cute.make_tensor(delta, cute.make_layout((m, h), stride=(h, 1)))
+        r = cute.make_tensor(residual, cute.make_layout((m, 4, h), stride=(4 * h, h, 1)))
+        pp = cute.make_tensor(prev_post, cute.make_layout((m, 4), stride=(4, 1)))
+        ot = cute.make_tensor(out, cute.make_layout((m, 4, h), stride=(4 * h, h, 1)))
+        if const_expr(live_rows_ptr is None):
+            self.kernel(dt, r, pp, ot).launch(grid=(rows, 1, 1), block=(_THREADS, 1, 1), stream=stream)
+        else:
+            if rows > Int32(0):
+                self.kernel(dt, r, pp, ot, rows, live_rows_ptr).launch(
+                    grid=(rows, 1, 1), block=(_THREADS, 1, 1), stream=stream
+                )
 
     @cute.jit
     def __call__(
@@ -476,17 +611,21 @@ class _Hy4IhcPostKernel:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        h = self.hidden
-        m = Int64(rows)
-        self.kernel(
-            cute.make_tensor(delta, cute.make_layout((m, h), stride=(h, 1))),
-            cute.make_tensor(residual, cute.make_layout((m, 4, h), stride=(4 * h, h, 1))),
-            cute.make_tensor(prev_post, cute.make_layout((m, 4), stride=(4, 1))),
-            cute.make_tensor(out, cute.make_layout((m, 4, h), stride=(4 * h, h, 1))),
-        ).launch(grid=(rows, 1, 1), block=(_THREADS, 1, 1), stream=stream)
+        self._launch(delta, residual, prev_post, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, delta: cute.Tensor, r: cute.Tensor, prev_post: cute.Tensor, out: cute.Tensor):
+    def kernel(
+        self,
+        delta: cute.Tensor,
+        r: cute.Tensor,
+        prev_post: cute.Tensor,
+        out: cute.Tensor,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         token = Int64(cute.arch.block_idx()[0])
         tidx = Int32(cute.arch.thread_idx()[0])
         p0 = Float32(prev_post[token, 0])
@@ -549,6 +688,77 @@ class _Hy4IhcTile64PartialKernel:
         self.threads = self.warps * 32
 
     @cute.jit
+    def _launch(
+        self,
+        delta: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        fn: cute.Pointer,
+        residual_out: cute.Pointer,
+        y_out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if const_expr(self.block_m == 1):
+            grid_z = rows
+        else:
+            grid_z = (rows + Int32(self.block_m - 1)) // Int32(self.block_m)
+        if const_expr(live_rows_ptr is None):
+            self.kernel(
+                Int64(delta.toint()),
+                Int64(residual.toint()),
+                Int64(prev_post.toint()),
+                Int64(fn.toint()),
+                Int64(residual_out.toint()),
+                Int64(y_out.toint()),
+                rows,
+            ).launch(
+                grid=(self.num_tiles, self.mix_groups, grid_z),
+                block=(self.threads, 1, 1),
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+        elif const_expr(row_offset is None):
+            self.kernel(
+                Int64(delta.toint()),
+                Int64(residual.toint()),
+                Int64(prev_post.toint()),
+                Int64(fn.toint()),
+                Int64(residual_out.toint()),
+                Int64(y_out.toint()),
+                rows,
+                None,
+                None,
+                live_rows_ptr,
+            ).launch(
+                grid=(self.num_tiles, self.mix_groups, grid_z),
+                block=(self.threads, 1, 1),
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                Int64(delta.toint()),
+                Int64(residual.toint()),
+                Int64(prev_post.toint()),
+                Int64(fn.toint()),
+                Int64(residual_out.toint()),
+                Int64(y_out.toint()),
+                rows,
+                total_rows,
+                row_offset,
+                live_rows_ptr,
+            ).launch(
+                grid=(self.num_tiles, self.mix_groups, grid_z),
+                block=(self.threads, 1, 1),
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+
+    @cute.jit
     def __call__(
         self,
         delta: cute.Pointer,
@@ -560,24 +770,7 @@ class _Hy4IhcTile64PartialKernel:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        if const_expr(self.block_m == 1):
-            grid_z = rows
-        else:
-            grid_z = (rows + Int32(self.block_m - 1)) // Int32(self.block_m)
-        self.kernel(
-            Int64(delta.toint()),
-            Int64(residual.toint()),
-            Int64(prev_post.toint()),
-            Int64(fn.toint()),
-            Int64(residual_out.toint()),
-            Int64(y_out.toint()),
-            rows,
-        ).launch(
-            grid=(self.num_tiles, self.mix_groups, grid_z),
-            block=(self.threads, 1, 1),
-            use_pdl=self.use_pdl,
-            stream=stream,
-        )
+        self._launch(delta, residual, prev_post, fn, residual_out, y_out, rows, stream)
 
     @cute.jit
     def _reduce_token(
@@ -655,6 +848,9 @@ class _Hy4IhcTile64PartialKernel:
         ro_addr: Int64,
         y_addr: Int64,
         rows: Int32,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tile_h = Int32(cute.arch.block_idx()[0])
         group = Int32(cute.arch.block_idx()[1])
@@ -684,6 +880,15 @@ class _Hy4IhcTile64PartialKernel:
             cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
 
+        eff_rows = _chunk_live_rows_ordered(rows, total_rows, row_offset, live_rows_ptr)
+        if const_expr(live_rows_ptr is not None):
+            if const_expr(self.block_m == 1):
+                if row_block >= eff_rows:
+                    exit_thread()
+            else:
+                if row_block * Int32(self.block_m) >= eff_rows:
+                    exit_thread()
+
         evict_r = Uint64(0)
         if const_expr(self.r_evict_first):
             evict_r = create_l2_evict_first_policy()
@@ -708,8 +913,8 @@ class _Hy4IhcTile64PartialKernel:
         else:
             tok_start = row_block * Int32(self.block_m)
             tok_end = tok_start + Int32(self.block_m)
-            if tok_end > rows:
-                tok_end = rows
+            if tok_end > eff_rows:
+                tok_end = eff_rows
             tok = tok_start
             while tok < tok_end:
                 t0 = Int64(tok)
@@ -990,6 +1195,72 @@ class _Hy4IhcFinalizeKernel:
         return cute.struct(FinalizeStorage)
 
     @cute.jit
+    def _launch(
+        self,
+        src_r: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        post_out: cute.Pointer,
+        y_out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if const_expr(live_rows_ptr is None):
+            self.kernel(
+                Int64(src_r.toint()),
+                Int64(scale.toint()),
+                Int64(base.toint()),
+                Int64(norm.toint()),
+                Int64(post_out.toint()),
+                Int64(y_out.toint()),
+            ).launch(
+                grid=(rows, 1, 1),
+                block=(self.threads, 1, 1),
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+        elif const_expr(row_offset is None):
+            self.kernel(
+                Int64(src_r.toint()),
+                Int64(scale.toint()),
+                Int64(base.toint()),
+                Int64(norm.toint()),
+                Int64(post_out.toint()),
+                Int64(y_out.toint()),
+                rows,
+                None,
+                None,
+                live_rows_ptr,
+            ).launch(
+                grid=(rows, 1, 1),
+                block=(self.threads, 1, 1),
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                Int64(src_r.toint()),
+                Int64(scale.toint()),
+                Int64(base.toint()),
+                Int64(norm.toint()),
+                Int64(post_out.toint()),
+                Int64(y_out.toint()),
+                rows,
+                total_rows,
+                row_offset,
+                live_rows_ptr,
+            ).launch(
+                grid=(rows, 1, 1),
+                block=(self.threads, 1, 1),
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+
+    @cute.jit
     def __call__(
         self,
         src_r: cute.Pointer,
@@ -1001,19 +1272,7 @@ class _Hy4IhcFinalizeKernel:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(
-            Int64(src_r.toint()),
-            Int64(scale.toint()),
-            Int64(base.toint()),
-            Int64(norm.toint()),
-            Int64(post_out.toint()),
-            Int64(y_out.toint()),
-        ).launch(
-            grid=(rows, 1, 1),
-            block=(self.threads, 1, 1),
-            use_pdl=self.use_pdl,
-            stream=stream,
-        )
+        self._launch(src_r, scale, base, norm, post_out, y_out, rows, stream)
 
     @cute.kernel
     def kernel(
@@ -1024,6 +1283,10 @@ class _Hy4IhcFinalizeKernel:
         norm_addr: Int64,
         post_out_addr: Int64,
         y_addr: Int64,
+        rows: Int32 | None = None,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tok = Int64(cute.arch.block_idx()[0])
         tidx = Int32(cute.arch.thread_idx()[0])
@@ -1049,6 +1312,10 @@ class _Hy4IhcFinalizeKernel:
         if const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
+
+        if const_expr(live_rows_ptr is not None):
+            if Int32(tok) >= _chunk_live_rows_ordered(rows, total_rows, row_offset, live_rows_ptr):
+                exit_thread()
 
         y_tok = y_addr + tok * Int64(h * 2)
         if warp < Int32(_REDUCTIONS):
@@ -1204,7 +1471,7 @@ class _Hy4IhcPreKernel:
         )
 
     @cute.jit
-    def __call__(
+    def _launch(
         self,
         delta: cute.Pointer,
         residual: cute.Pointer,
@@ -1218,21 +1485,40 @@ class _Hy4IhcPreKernel:
         y_out: cute.Pointer,
         rows: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         if rows > Int32(0):
             src_r = residual_out if const_expr(self.fuse_post) else residual
             if rows <= Int32(_DECODE_MAX_ROWS):
                 if rows == Int32(1):
-                    self.r1_partial(delta, residual, prev_post, fn, residual_out, y_out, rows, stream)
+                    self.r1_partial._launch(
+                        delta, residual, prev_post, fn, residual_out, y_out, rows, stream,
+                        live_rows_ptr=live_rows_ptr,
+                    )
                 elif rows == Int32(2):
-                    self.r2_partial(delta, residual, prev_post, fn, residual_out, y_out, rows, stream)
+                    self.r2_partial._launch(
+                        delta, residual, prev_post, fn, residual_out, y_out, rows, stream,
+                        live_rows_ptr=live_rows_ptr,
+                    )
                 elif rows <= Int32(_FUSED_1TOK_MAX_ROWS):
-                    self.r36_partial(delta, residual, prev_post, fn, residual_out, y_out, rows, stream)
+                    self.r36_partial._launch(
+                        delta, residual, prev_post, fn, residual_out, y_out, rows, stream,
+                        live_rows_ptr=live_rows_ptr,
+                    )
                 elif rows <= Int32(_BM2_MAX_ROWS):
-                    self.bm2_partial(delta, residual, prev_post, fn, residual_out, y_out, rows, stream)
+                    self.bm2_partial._launch(
+                        delta, residual, prev_post, fn, residual_out, y_out, rows, stream,
+                        live_rows_ptr=live_rows_ptr,
+                    )
                 else:
-                    self.med_partial(delta, residual, prev_post, fn, residual_out, y_out, rows, stream)
-                self.decode_finalize(src_r, scale, base, norm, post_out, y_out, rows, stream)
+                    self.med_partial._launch(
+                        delta, residual, prev_post, fn, residual_out, y_out, rows, stream,
+                        live_rows_ptr=live_rows_ptr,
+                    )
+                self.decode_finalize._launch(
+                    src_r, scale, base, norm, post_out, y_out, rows, stream,
+                    live_rows_ptr=live_rows_ptr,
+                )
             else:
                 if const_expr(self.hidden == 6144):
                     # Chunk wide H=6144 launches at 512 rows (24 MiB/chunk) so residual /
@@ -1254,17 +1540,70 @@ class _Hy4IhcPreKernel:
                         po_ptr = post_out + off64 * Int64(4)
                         y_ptr = y_out + off64 * h
                         src_c = ro_ptr if const_expr(self.fuse_post) else r_ptr
-                        self.prefill_partial(d_ptr, r_ptr, pp_ptr, fn, ro_ptr, y_ptr, c_rows, stream)
-                        self.prefill_finalize(src_c, scale, base, norm, po_ptr, y_ptr, c_rows, stream)
+                        if const_expr(live_rows_ptr is None):
+                            self.prefill_partial._launch(d_ptr, r_ptr, pp_ptr, fn, ro_ptr, y_ptr, c_rows, stream)
+                            self.prefill_finalize._launch(src_c, scale, base, norm, po_ptr, y_ptr, c_rows, stream)
+                        else:
+                            self.prefill_partial._launch(
+                                d_ptr, r_ptr, pp_ptr, fn, ro_ptr, y_ptr, c_rows, stream,
+                                total_rows=rows, row_offset=offset, live_rows_ptr=live_rows_ptr,
+                            )
+                            self.prefill_finalize._launch(
+                                src_c, scale, base, norm, po_ptr, y_ptr, c_rows, stream,
+                                total_rows=rows, row_offset=offset, live_rows_ptr=live_rows_ptr,
+                            )
                         offset = offset + c_rows
                 else:
-                    self.prefill_partial(delta, residual, prev_post, fn, residual_out, y_out, rows, stream)
-                    self.prefill_finalize(src_r, scale, base, norm, post_out, y_out, rows, stream)
+                    self.prefill_partial._launch(
+                        delta, residual, prev_post, fn, residual_out, y_out, rows, stream,
+                        live_rows_ptr=live_rows_ptr,
+                    )
+                    self.prefill_finalize._launch(
+                        src_r, scale, base, norm, post_out, y_out, rows, stream,
+                        live_rows_ptr=live_rows_ptr,
+                    )
+
+    @cute.jit
+    def __call__(
+        self,
+        delta: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        residual_out: cute.Pointer,
+        post_out: cute.Pointer,
+        y_out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self._launch(delta, residual, prev_post, fn, scale, base, norm, residual_out, post_out, y_out, rows, stream)
 
 
 class _Hy4IhcPreStandalone:
     def __init__(self, g: Hy4IhcGeometry):
         self.inner = _Hy4IhcPreKernel(g, fuse_post=False)
+
+    @cute.jit
+    def _launch(
+        self,
+        residual: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        post_out: cute.Pointer,
+        y_out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        self.inner._launch(
+            residual, residual, post_out, fn, scale, base, norm, residual, post_out, y_out, rows, stream,
+            live_rows_ptr=live_rows_ptr,
+        )
 
     @cute.jit
     def __call__(
@@ -1279,7 +1618,146 @@ class _Hy4IhcPreStandalone:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        self.inner(residual, residual, post_out, fn, scale, base, norm, residual, post_out, y_out, rows, stream)
+        self._launch(residual, fn, scale, base, norm, post_out, y_out, rows, stream)
+
+
+class _Hy4IhcDeltaRmsNormLive:
+    """PDL-ordered live-row BF16 RMSNorm (384t, width=3072) matching ``_Hy4Bf16RmsNorm3072`` bitwise."""
+
+    def __init__(self, eps: float, *, use_pdl: bool):
+        self.width = 3072
+        self.eps = float(eps)
+        self.use_pdl = bool(use_pdl)
+        self.threads = 384
+        self.warps = 12
+
+    def _storage(self):
+        warps = self.warps
+
+        class NormStorage:
+            pass
+
+        NormStorage.__annotations__ = {
+            "sums": cute.struct.Align[cute.struct.MemRange[Float32, warps], 16],
+        }
+        return cute.struct(NormStorage)
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Pointer,
+        weight: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        live_rows_ptr: cute.Pointer,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            Int64(x.toint()),
+            Int64(weight.toint()),
+            Int64(out.toint()),
+            rows,
+            live_rows_ptr,
+        ).launch(
+            grid=(rows, 1, 1),
+            block=(self.threads, 1, 1),
+            use_pdl=self.use_pdl,
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        x_addr: Int64,
+        w_addr: Int64,
+        out_addr: Int64,
+        rows: Int32,
+        live_rows_ptr: cute.Pointer,
+    ):
+        row = Int64(cute.arch.block_idx()[0])
+        tidx = Int32(cute.arch.thread_idx()[0])
+        warp = tidx >> Int32(5)
+        lane = tidx & Int32(31)
+
+        smem = cutlass_utils.SmemAllocator()
+        storage = smem.allocate(self._storage())
+        sums = storage.sums.get_tensor(cute.make_layout((self.warps,), stride=(1,)))
+
+        col = Int64(tidx) * Int64(8)
+        w0, w1, w2, w3 = ld_global_nc_v4_u32(w_addr + col * Int64(2))
+
+        if const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
+
+        if Int32(row) >= _load_live_rows_ordered(rows, live_rows_ptr):
+            exit_thread()
+
+        row_off = (row * Int64(self.width) + col) * Int64(2)
+        xu0, xu1, xu2, xu3 = ld_global_v4_u32(x_addr + row_off)
+        x0, x1 = _bf16_lo(xu0), _bf16_hi(xu0)
+        x2, x3 = _bf16_lo(xu1), _bf16_hi(xu1)
+        x4, x5 = _bf16_lo(xu2), _bf16_hi(xu2)
+        x6, x7 = _bf16_lo(xu3), _bf16_hi(xu3)
+
+        sq = ((x0 * x0 + x1 * x1) + (x2 * x2 + x3 * x3)) + (
+            (x4 * x4 + x5 * x5) + (x6 * x6 + x7 * x7)
+        )
+        sq = _warp_sum(sq)
+        if lane == Int32(0):
+            sums[warp] = sq
+        cute.arch.sync_threads()
+
+        total = Float32(0.0)
+        for src in cutlass.range_constexpr(self.warps):
+            total = _add_rn(total, sums[src])
+        inv = rsqrt_approx_ftz_f32(_add_rn(div_rn_f32(total, Float32(float(self.width))), Float32(self.eps)))
+
+        st_global_v4_u32(
+            out_addr + row_off,
+            pack_f32x2_to_bfloat2(_mul_rn(_mul_rn(x0, inv), _bf16_lo(w0)), _mul_rn(_mul_rn(x1, inv), _bf16_hi(w0))),
+            pack_f32x2_to_bfloat2(_mul_rn(_mul_rn(x2, inv), _bf16_lo(w1)), _mul_rn(_mul_rn(x3, inv), _bf16_hi(w1))),
+            pack_f32x2_to_bfloat2(_mul_rn(_mul_rn(x4, inv), _bf16_lo(w2)), _mul_rn(_mul_rn(x5, inv), _bf16_hi(w2))),
+            pack_f32x2_to_bfloat2(_mul_rn(_mul_rn(x6, inv), _bf16_lo(w3)), _mul_rn(_mul_rn(x7, inv), _bf16_hi(w3))),
+        )
+
+
+class _Hy4IhcNormPostPreLive:
+    """Bitwise row-invariant live-row fused RMSNorm(delta) + iHC post_pre (uniform 12-warp RMSNorm)."""
+
+    def __init__(self, g: Hy4IhcGeometry):
+        self.decode_norm = _Hy4IhcDeltaRmsNormLive(g.rms_eps, use_pdl=True)
+        self.prefill_norm = _Hy4IhcDeltaRmsNormLive(g.rms_eps, use_pdl=False)
+        self.post_pre = _Hy4IhcPreKernel(g, fuse_post=True)
+
+    @cute.jit
+    def __call__(
+        self,
+        delta: cute.Pointer,
+        delta_norm_w: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        residual_out: cute.Pointer,
+        post_out: cute.Pointer,
+        y_out: cute.Pointer,
+        scratch: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        if rows > Int32(0):
+            if rows <= Int32(_DECODE_MAX_ROWS):
+                self.decode_norm(delta, delta_norm_w, scratch, rows, live_rows_ptr, stream)
+            else:
+                self.prefill_norm(delta, delta_norm_w, scratch, rows, live_rows_ptr, stream)
+            self.post_pre._launch(
+                scratch, residual, prev_post, fn, scale, base, norm, residual_out, post_out, y_out,
+                rows, stream, live_rows_ptr=live_rows_ptr,
+            )
 
 
 class _Hy4IhcNormPostPreKernel:
@@ -1393,6 +1871,47 @@ class _Hy4IhcNormPostImpl:
         return cute.struct(NormPostStorage)
 
     @cute.jit
+    def _launch(
+        self,
+        delta: cute.Pointer,
+        delta_norm_w: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if const_expr(live_rows_ptr is None):
+            self.kernel(
+                Int64(delta.toint()),
+                Int64(delta_norm_w.toint()),
+                Int64(residual.toint()),
+                Int64(prev_post.toint()),
+                Int64(out.toint()),
+            ).launch(
+                grid=(rows, 1, 1),
+                block=(_FINALIZE_THREADS, 1, 1),
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                Int64(delta.toint()),
+                Int64(delta_norm_w.toint()),
+                Int64(residual.toint()),
+                Int64(prev_post.toint()),
+                Int64(out.toint()),
+                rows,
+                live_rows_ptr,
+            ).launch(
+                grid=(rows, 1, 1),
+                block=(_FINALIZE_THREADS, 1, 1),
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+
+    @cute.jit
     def __call__(
         self,
         delta: cute.Pointer,
@@ -1403,18 +1922,7 @@ class _Hy4IhcNormPostImpl:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(
-            Int64(delta.toint()),
-            Int64(delta_norm_w.toint()),
-            Int64(residual.toint()),
-            Int64(prev_post.toint()),
-            Int64(out.toint()),
-        ).launch(
-            grid=(rows, 1, 1),
-            block=(_FINALIZE_THREADS, 1, 1),
-            use_pdl=self.use_pdl,
-            stream=stream,
-        )
+        self._launch(delta, delta_norm_w, residual, prev_post, out, rows, stream)
 
     @cute.kernel
     def kernel(
@@ -1424,6 +1932,8 @@ class _Hy4IhcNormPostImpl:
         r_addr: Int64,
         prev_post_addr: Int64,
         out_addr: Int64,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tok = Int64(cute.arch.block_idx()[0])
         tidx = Int32(cute.arch.thread_idx()[0])
@@ -1443,6 +1953,10 @@ class _Hy4IhcNormPostImpl:
         if const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
+
+        if const_expr(live_rows_ptr is not None):
+            if Int32(tok) >= _load_live_rows_ordered(rows, live_rows_ptr):
+                exit_thread()
 
         du0, du1, du2, du3 = ld_global_v4_u32(delta_addr + (tok * Int64(h) + h_off) * Int64(2))
         d0, d1 = _bf16_lo(du0), _bf16_hi(du0)
@@ -1542,6 +2056,28 @@ class _Hy4IhcNormPostKernel:
         self.prefill = _Hy4IhcNormPostImpl(g, use_pdl=False, r_evict_first=True)
 
     @cute.jit
+    def _launch(
+        self,
+        delta: cute.Pointer,
+        delta_norm_w: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if rows > Int32(0):
+            if rows <= Int32(_DECODE_MAX_ROWS):
+                self.decode._launch(
+                    delta, delta_norm_w, residual, prev_post, out, rows, stream, live_rows_ptr=live_rows_ptr
+                )
+            else:
+                self.prefill._launch(
+                    delta, delta_norm_w, residual, prev_post, out, rows, stream, live_rows_ptr=live_rows_ptr
+                )
+
+    @cute.jit
     def __call__(
         self,
         delta: cute.Pointer,
@@ -1552,11 +2088,7 @@ class _Hy4IhcNormPostKernel:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        if rows > Int32(0):
-            if rows <= Int32(_DECODE_MAX_ROWS):
-                self.decode(delta, delta_norm_w, residual, prev_post, out, rows, stream)
-            else:
-                self.prefill(delta, delta_norm_w, residual, prev_post, out, rows, stream)
+        self._launch(delta, delta_norm_w, residual, prev_post, out, rows, stream)
 
 
 class _Hy4IhcPostTiledKernel:
@@ -1570,6 +2102,44 @@ class _Hy4IhcPostTiledKernel:
         self.use_pdl = bool(use_pdl)
 
     @cute.jit
+    def _launch(
+        self,
+        delta: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if const_expr(live_rows_ptr is None):
+            self.kernel(
+                Int64(delta.toint()),
+                Int64(residual.toint()),
+                Int64(prev_post.toint()),
+                Int64(out.toint()),
+            ).launch(
+                grid=(self.tiles, rows, 1),
+                block=(self.threads, 1, 1),
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                Int64(delta.toint()),
+                Int64(residual.toint()),
+                Int64(prev_post.toint()),
+                Int64(out.toint()),
+                rows,
+                live_rows_ptr,
+            ).launch(
+                grid=(self.tiles, rows, 1),
+                block=(self.threads, 1, 1),
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+
+    @cute.jit
     def __call__(
         self,
         delta: cute.Pointer,
@@ -1579,20 +2149,18 @@ class _Hy4IhcPostTiledKernel:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(
-            Int64(delta.toint()),
-            Int64(residual.toint()),
-            Int64(prev_post.toint()),
-            Int64(out.toint()),
-        ).launch(
-            grid=(self.tiles, rows, 1),
-            block=(self.threads, 1, 1),
-            use_pdl=self.use_pdl,
-            stream=stream,
-        )
+        self._launch(delta, residual, prev_post, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, delta_addr: Int64, r_addr: Int64, prev_post_addr: Int64, out_addr: Int64):
+    def kernel(
+        self,
+        delta_addr: Int64,
+        r_addr: Int64,
+        prev_post_addr: Int64,
+        out_addr: Int64,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
         tile = Int64(cute.arch.block_idx()[0])
         tok = Int64(cute.arch.block_idx()[1])
         tidx = Int64(cute.arch.thread_idx()[0])
@@ -1600,6 +2168,10 @@ class _Hy4IhcPostTiledKernel:
         if const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
+
+        if const_expr(live_rows_ptr is not None):
+            if Int32(tok) >= _load_live_rows_ordered(rows, live_rows_ptr):
+                exit_thread()
 
         h = self.hidden
         h_off = tile * Int64(self.block_elems) + tidx * Int64(8)
@@ -1638,6 +2210,23 @@ class _Hy4IhcPostKernel:
         self.prefill = _Hy4IhcPostTiledKernel(g, threads=128, use_pdl=False)
 
     @cute.jit
+    def _launch(
+        self,
+        delta: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if rows > Int32(0):
+            if rows <= Int32(_DECODE_MAX_ROWS):
+                self.decode._launch(delta, residual, prev_post, out, rows, stream, live_rows_ptr=live_rows_ptr)
+            else:
+                self.prefill._launch(delta, residual, prev_post, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(
         self,
         delta: cute.Pointer,
@@ -1647,157 +2236,314 @@ class _Hy4IhcPostKernel:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        if rows > Int32(0):
-            if rows <= Int32(_DECODE_MAX_ROWS):
-                self.decode(delta, residual, prev_post, out, rows, stream)
-            else:
-                self.prefill(delta, residual, prev_post, out, rows, stream)
+        self._launch(delta, residual, prev_post, out, rows, stream)
+
+
+class _Hy4IhcPreStandaloneLive:
+    def __init__(self, inner):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        residual: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        post_out: cute.Pointer,
+        y_out: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            residual, fn, scale, base, norm, post_out, y_out, rows, stream, live_rows_ptr=live_rows_ptr
+        )
+
+
+class _Hy4IhcPostPreLive:
+    def __init__(self, inner):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        delta: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        residual_out: cute.Pointer,
+        post_out: cute.Pointer,
+        y_out: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            delta, residual, prev_post, fn, scale, base, norm, residual_out, post_out, y_out,
+            rows, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
+class _Hy4IhcPostLive:
+    def __init__(self, inner):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        delta: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        out: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(delta, residual, prev_post, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _Hy4IhcNormPostLive:
+    def __init__(self, inner: _Hy4IhcNormPostKernel):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        delta: cute.Pointer,
+        delta_norm_w: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        out: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            delta, delta_norm_w, residual, prev_post, out, rows, stream, live_rows_ptr=live_rows_ptr
+        )
+
+
+class _Hy4HcHeadLive:
+    def __init__(self, inner: MhcHeadKernel):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        residual: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        collapsed: cute.Pointer,
+        out: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner(
+            residual, fn, scale, base, norm, collapsed, out, rows, stream, live_rows_ptr=live_rows_ptr
+        )
 
 
 def _supports_tiled_ihc(h: int) -> bool:
     return h in (3072, 6144)
 
 
-def compile_hy4_ihc_pre_aot(g: Hy4IhcGeometry = HY4_FLASH_IHC):
+def compile_hy4_ihc_pre_aot(g: Hy4IhcGeometry = HY4_FLASH_IHC, *, live_rows: bool = False):
+    _check_live_rows(live_rows)
     h = g.hidden
-    operands = (
-        Operand("residual", torch.bfloat16, f"[rows,4,{h}]"),
-        Operand("fn", torch.float32, f"[8,{4 * h}]"),
-        Operand("scale", torch.float32, "[2]", align=4),
-        Operand("base", torch.float32, "[8]", align=4),
-        Operand("norm", torch.bfloat16, f"[{h}]"),
-        Operand("post_out", torch.float32, "[rows,4]", "out"),
-        Operand("y_out", torch.bfloat16, f"[rows,{h}]", "out"),
+    operands = with_live_rows(
+        (
+            Operand("residual", torch.bfloat16, f"[rows,4,{h}]"),
+            Operand("fn", torch.float32, f"[8,{4 * h}]"),
+            Operand("scale", torch.float32, "[2]", align=4),
+            Operand("base", torch.float32, "[8]", align=4),
+            Operand("norm", torch.bfloat16, f"[{h}]"),
+            Operand("post_out", torch.float32, "[rows,4]", "out"),
+            Operand("y_out", torch.bfloat16, f"[rows,{h}]", "out"),
+        ),
+        live_rows,
     )
+    inner = _Hy4IhcPreStandalone(g) if _supports_tiled_ihc(h) else _Hy4IhcPreStandalone6144(g)
+    launch = _Hy4IhcPreStandaloneLive(inner) if live_rows else inner
     return compile_program(
-        (_Hy4IhcPreStandalone(g) if _supports_tiled_ihc(h) else _Hy4IhcPreStandalone6144(g)),
+        launch,
         name="hy4_ihc_pre",
         operands=operands,
         scalars=(Scalar("rows"),),
-        key=(g, "pre"),
-        geometry=vars(g),
+        key=(g, "pre") + (("live_rows",) if live_rows else ()),
+        geometry={**vars(g), **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )
 
 
-def compile_hy4_ihc_post_pre_aot(g: Hy4IhcGeometry = HY4_FLASH_IHC):
+def compile_hy4_ihc_post_pre_aot(g: Hy4IhcGeometry = HY4_FLASH_IHC, *, live_rows: bool = False):
+    _check_live_rows(live_rows)
     h = g.hidden
-    operands = (
-        Operand("delta", torch.bfloat16, f"[rows,{h}]"),
-        Operand("residual", torch.bfloat16, f"[rows,4,{h}]"),
-        Operand("prev_post", torch.float32, "[rows,4]", align=4),
-        Operand("fn", torch.float32, f"[8,{4 * h}]"),
-        Operand("scale", torch.float32, "[2]", align=4),
-        Operand("base", torch.float32, "[8]", align=4),
-        Operand("norm", torch.bfloat16, f"[{h}]"),
-        Operand("residual_out", torch.bfloat16, f"[rows,4,{h}]", "out"),
-        Operand("post_out", torch.float32, "[rows,4]", "out"),
-        Operand("y_out", torch.bfloat16, f"[rows,{h}]", "out"),
+    operands = with_live_rows(
+        (
+            Operand("delta", torch.bfloat16, f"[rows,{h}]"),
+            Operand("residual", torch.bfloat16, f"[rows,4,{h}]"),
+            Operand("prev_post", torch.float32, "[rows,4]", align=4),
+            Operand("fn", torch.float32, f"[8,{4 * h}]"),
+            Operand("scale", torch.float32, "[2]", align=4),
+            Operand("base", torch.float32, "[8]", align=4),
+            Operand("norm", torch.bfloat16, f"[{h}]"),
+            Operand("residual_out", torch.bfloat16, f"[rows,4,{h}]", "out"),
+            Operand("post_out", torch.float32, "[rows,4]", "out"),
+            Operand("y_out", torch.bfloat16, f"[rows,{h}]", "out"),
+        ),
+        live_rows,
     )
+    inner = _Hy4IhcPreKernel(g, fuse_post=True) if _supports_tiled_ihc(h) else _Hy4IhcPreKernel6144(g, fuse_post=True)
+    launch = _Hy4IhcPostPreLive(inner) if live_rows else inner
     return compile_program(
-        (_Hy4IhcPreKernel(g, fuse_post=True) if _supports_tiled_ihc(h) else _Hy4IhcPreKernel6144(g, fuse_post=True)),
+        launch,
         name="hy4_ihc_post_pre",
         operands=operands,
         scalars=(Scalar("rows"),),
-        key=(g, "post_pre"),
-        geometry=vars(g),
+        key=(g, "post_pre") + (("live_rows",) if live_rows else ()),
+        geometry={**vars(g), **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )
 
 
-def compile_hy4_ihc_post_aot(g: Hy4IhcGeometry = HY4_FLASH_IHC):
+def compile_hy4_ihc_post_aot(g: Hy4IhcGeometry = HY4_FLASH_IHC, *, live_rows: bool = False):
+    _check_live_rows(live_rows)
     h = g.hidden
-    operands = (
-        Operand("delta", torch.bfloat16, f"[rows,{h}]"),
-        Operand("residual", torch.bfloat16, f"[rows,4,{h}]"),
-        Operand("prev_post", torch.float32, "[rows,4]", align=4),
-        Operand("out", torch.bfloat16, f"[rows,4,{h}]", "out"),
+    operands = with_live_rows(
+        (
+            Operand("delta", torch.bfloat16, f"[rows,{h}]"),
+            Operand("residual", torch.bfloat16, f"[rows,4,{h}]"),
+            Operand("prev_post", torch.float32, "[rows,4]", align=4),
+            Operand("out", torch.bfloat16, f"[rows,4,{h}]", "out"),
+        ),
+        live_rows,
     )
+    inner = _Hy4IhcPostKernel(g) if _supports_tiled_ihc(h) else _Hy4IhcPostKernel6144(g)
+    launch = _Hy4IhcPostLive(inner) if live_rows else inner
     return compile_program(
-        (_Hy4IhcPostKernel(g) if _supports_tiled_ihc(h) else _Hy4IhcPostKernel6144(g)),
+        launch,
         name="hy4_ihc_post",
         operands=operands,
         scalars=(Scalar("rows"),),
-        key=(g, "post"),
-        geometry=vars(g),
+        key=(g, "post") + (("live_rows",) if live_rows else ()),
+        geometry={**vars(g), **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )
 
 
-def compile_hy4_ihc_norm_post_pre_aot(g: Hy4IhcGeometry = HY4_FLASH_IHC):
+def compile_hy4_ihc_norm_post_pre_aot(g: Hy4IhcGeometry = HY4_FLASH_IHC, *, live_rows: bool = False):
     """Fused post-projection RMSNorm(delta) + iHC post_pre."""
+    _check_live_rows(live_rows)
     h = g.hidden
-    operands = (
-        Operand("delta", torch.bfloat16, f"[rows,{h}]"),
-        Operand("delta_norm_w", torch.bfloat16, f"[{h}]"),
-        Operand("residual", torch.bfloat16, f"[rows,4,{h}]"),
-        Operand("prev_post", torch.float32, "[rows,4]", align=4),
-        Operand("fn", torch.float32, f"[8,{4 * h}]"),
-        Operand("scale", torch.float32, "[2]", align=4),
-        Operand("base", torch.float32, "[8]", align=4),
-        Operand("norm", torch.bfloat16, f"[{h}]"),
-        Operand("residual_out", torch.bfloat16, f"[rows,4,{h}]", "out"),
-        Operand("post_out", torch.float32, "[rows,4]", "out"),
-        Operand("y_out", torch.bfloat16, f"[rows,{h}]", "out"),
-        Operand("scratch", torch.bfloat16, f"[rows,{h}]", "scratch"),
+    if live_rows and h != 3072:
+        raise ValueError(f"live_rows hy4_ihc_norm_post_pre requires hidden=3072, got {h}")
+    operands = with_live_rows(
+        (
+            Operand("delta", torch.bfloat16, f"[rows,{h}]"),
+            Operand("delta_norm_w", torch.bfloat16, f"[{h}]"),
+            Operand("residual", torch.bfloat16, f"[rows,4,{h}]"),
+            Operand("prev_post", torch.float32, "[rows,4]", align=4),
+            Operand("fn", torch.float32, f"[8,{4 * h}]"),
+            Operand("scale", torch.float32, "[2]", align=4),
+            Operand("base", torch.float32, "[8]", align=4),
+            Operand("norm", torch.bfloat16, f"[{h}]"),
+            Operand("residual_out", torch.bfloat16, f"[rows,4,{h}]", "out"),
+            Operand("post_out", torch.float32, "[rows,4]", "out"),
+            Operand("y_out", torch.bfloat16, f"[rows,{h}]", "out"),
+            Operand("scratch", torch.bfloat16, f"[rows,{h}]", "scratch"),
+        ),
+        live_rows,
     )
+    launch = _Hy4IhcNormPostPreLive(g) if live_rows else _Hy4IhcNormPostPreKernel(g)
     return compile_program(
-        _Hy4IhcNormPostPreKernel(g),
+        launch,
         name="hy4_ihc_norm_post_pre",
         operands=operands,
         scalars=(Scalar("rows"),),
-        key=(g, "norm_post_pre"),
-        geometry=vars(g),
+        key=(g, "norm_post_pre") + (("live_rows",) if live_rows else ()),
+        geometry={**vars(g), **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: int(rows) * h * 2},
         doc=__doc__,
     )
 
 
-def compile_hy4_ihc_norm_post_aot(g: Hy4IhcGeometry = HY4_FLASH_IHC):
+def compile_hy4_ihc_norm_post_aot(g: Hy4IhcGeometry = HY4_FLASH_IHC, *, live_rows: bool = False):
     """Fused FFN output RMSNorm(delta) + iHC post residual update."""
+    _check_live_rows(live_rows)
     h = g.hidden
-    operands = (
-        Operand("delta", torch.bfloat16, f"[rows,{h}]"),
-        Operand("delta_norm_w", torch.bfloat16, f"[{h}]"),
-        Operand("residual", torch.bfloat16, f"[rows,4,{h}]"),
-        Operand("prev_post", torch.float32, "[rows,4]", align=4),
-        Operand("out", torch.bfloat16, f"[rows,4,{h}]", "out"),
+    if live_rows and h != 3072:
+        raise ValueError(f"live_rows hy4_ihc_norm_post requires hidden=3072, got {h}")
+    operands = with_live_rows(
+        (
+            Operand("delta", torch.bfloat16, f"[rows,{h}]"),
+            Operand("delta_norm_w", torch.bfloat16, f"[{h}]"),
+            Operand("residual", torch.bfloat16, f"[rows,4,{h}]"),
+            Operand("prev_post", torch.float32, "[rows,4]", align=4),
+            Operand("out", torch.bfloat16, f"[rows,4,{h}]", "out"),
+        ),
+        live_rows,
     )
+    inner = _Hy4IhcNormPostKernel(g)
+    launch = _Hy4IhcNormPostLive(inner) if live_rows else inner
     return compile_program(
-        _Hy4IhcNormPostKernel(g),
+        launch,
         name="hy4_ihc_norm_post",
         operands=operands,
         scalars=(Scalar("rows"),),
-        key=(g, "norm_post"),
-        geometry=vars(g),
+        key=(g, "norm_post") + (("live_rows",) if live_rows else ()),
+        geometry={**vars(g), **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )
 
 
-def compile_hy4_hc_head_aot(g: Hy4IhcGeometry = HY4_FLASH_IHC, *, store_collapsed: bool = False):
+def compile_hy4_hc_head_aot(
+    g: Hy4IhcGeometry = HY4_FLASH_IHC,
+    *,
+    store_collapsed: bool = False,
+    live_rows: bool = False,
+):
     """Terminal hc_head collapse + final RMSNorm (reuses MhcHeadKernel at H=3072)."""
+    _check_live_rows(live_rows)
     h = g.hidden
-    operands = (
-        Operand("residual", torch.bfloat16, f"[rows,4,{h}]"),
-        Operand("fn", torch.float32, f"[4,{4 * h}]"),
-        Operand("scale", torch.float32, "[1]", align=4),
-        Operand("base", torch.float32, "[4]", align=4),
-        Operand("norm", torch.bfloat16, f"[{h}]"),
-        Operand("collapsed", torch.bfloat16, f"[rows,{h}]", "out",
-                note="written only when compiled with store_collapsed=True"),
-        Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
+    operands = with_live_rows(
+        (
+            Operand("residual", torch.bfloat16, f"[rows,4,{h}]"),
+            Operand("fn", torch.float32, f"[4,{4 * h}]"),
+            Operand("scale", torch.float32, "[1]", align=4),
+            Operand("base", torch.float32, "[4]", align=4),
+            Operand("norm", torch.bfloat16, f"[{h}]"),
+            Operand("collapsed", torch.bfloat16, f"[rows,{h}]", "out",
+                    note="written only when compiled with store_collapsed=True"),
+            Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
+        ),
+        live_rows,
     )
     kernel = MhcHeadKernel(
         hidden_size=h, rms_eps=g.rms_eps, hc_eps=g.hc_eps,
         norm_eps=g.rms_eps, store_collapsed=store_collapsed,
     )
+    launch = _Hy4HcHeadLive(kernel) if live_rows else kernel
     return compile_program(
-        kernel,
+        launch,
         name="hy4_hc_head",
         operands=operands,
         scalars=(Scalar("rows"),),
-        key=(h, g.rms_eps, g.hc_eps, store_collapsed, "v2"),
-        geometry={"hidden": h, "rms_eps": g.rms_eps, "hc_eps": g.hc_eps, "store_collapsed": store_collapsed},
+        key=(h, g.rms_eps, g.hc_eps, store_collapsed, "v2") + (("live_rows",) if live_rows else ()),
+        geometry={
+            "hidden": h,
+            "rms_eps": g.rms_eps,
+            "hc_eps": g.hc_eps,
+            "store_collapsed": store_collapsed,
+            **({"live_rows": True} if live_rows else {}),
+        },
         doc=__doc__,
     )
 

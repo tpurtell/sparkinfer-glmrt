@@ -70,6 +70,7 @@ from b12x._lib.utils import runtime_num_sm
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _bf16, _fp8_scale, _rsqrt, _warp_max, _warp_sum
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from .context_split import _pair_before, _sort_pairs
 from .hy4_mla import _mrope_position, _validate_mrope
 
@@ -124,6 +125,12 @@ class Hy4IndexerGeometry:
 HY4_FLASH_INDEXER = Hy4IndexerGeometry()
 
 
+def _check_live_rows(live_rows: bool) -> bool:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    return live_rows
+
+
 @cute.jit
 def _warp_sum(v: Float32) -> Float32:
     for shift in cutlass.range_constexpr(5):
@@ -162,6 +169,29 @@ class _Hy4IndexerQueryRope:
         return cute.struct(Storage)
 
     @cute.jit
+    def _launch(
+        self,
+        q_raw: cute.Pointer,
+        w_raw: cute.Pointer,
+        positions: cute.Pointer,
+        inv_freq: cute.Pointer,
+        q_out: cute.Pointer,
+        w_out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if rows > Int32(0):
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(q_raw, w_raw, positions, inv_freq, q_out, w_out).launch(
+                    grid=(rows, 1, 1), block=(256, 1, 1), stream=stream
+                )
+            else:
+                self.kernel(q_raw, w_raw, positions, inv_freq, q_out, w_out, rows, live_rows_ptr).launch(
+                    grid=(rows, 1, 1), block=(256, 1, 1), stream=stream
+                )
+
+    @cute.jit
     def __call__(
         self,
         q_raw: cute.Pointer,
@@ -173,10 +203,7 @@ class _Hy4IndexerQueryRope:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        if rows > Int32(0):
-            self.kernel(q_raw, w_raw, positions, inv_freq, q_out, w_out).launch(
-                grid=(rows, 1, 1), block=(256, 1, 1), stream=stream
-            )
+        self._launch(q_raw, w_raw, positions, inv_freq, q_out, w_out, rows, stream)
 
     @cute.kernel
     def kernel(
@@ -187,7 +214,12 @@ class _Hy4IndexerQueryRope:
         inv_freq: cute.Pointer,
         q_out: cute.Pointer,
         w_out: cute.Pointer,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         row = Int64(cute.arch.block_idx()[0])
         tid = Int32(cute.arch.thread_idx()[0])
         smem = cutlass_utils.SmemAllocator()
@@ -257,6 +289,39 @@ class _Hy4IndexerPoolGroup:
         return cute.struct(Storage)
 
     @cute.jit
+    def _launch(
+        self,
+        tokens: cute.Pointer,
+        w_kv: cute.Pointer,
+        w_kg: cute.Pointer,
+        ape: cute.Pointer,
+        key_norm: cute.Pointer,
+        group_positions: cute.Pointer,
+        group_slots: cute.Pointer,
+        inv_freq: cute.Pointer,
+        group_cache: cute.Pointer,
+        groups: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        g = Int64(groups)
+        tok_t = cute.make_tensor(tokens, cute.make_layout((g, 4, 128), stride=(512, 128, 1)))
+        wkv_t = cute.make_tensor(w_kv, cute.make_layout((128, 128), stride=(128, 1)))
+        wkg_t = cute.make_tensor(w_kg, cute.make_layout((128, 128), stride=(128, 1)))
+        ape_t = cute.make_tensor(ape, cute.make_layout((4, 128), stride=(128, 1)))
+        kn_t = cute.make_tensor(key_norm, cute.make_layout((128,)))
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(
+                tok_t, wkv_t, wkg_t, ape_t, kn_t, group_positions, group_slots, inv_freq, group_cache,
+            ).launch(grid=(groups, 1, 1), block=(128, 1, 1), stream=stream)
+        else:
+            if groups > Int32(0):
+                self.kernel(
+                    tok_t, wkv_t, wkg_t, ape_t, kn_t, group_positions, group_slots, inv_freq, group_cache,
+                    groups, live_rows_ptr,
+                ).launch(grid=(groups, 1, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(
         self,
         tokens: cute.Pointer,
@@ -271,18 +336,9 @@ class _Hy4IndexerPoolGroup:
         groups: Int32,
         stream: cuda.CUstream,
     ):
-        g = Int64(groups)
-        self.kernel(
-            cute.make_tensor(tokens, cute.make_layout((g, 4, 128), stride=(512, 128, 1))),
-            cute.make_tensor(w_kv, cute.make_layout((128, 128), stride=(128, 1))),
-            cute.make_tensor(w_kg, cute.make_layout((128, 128), stride=(128, 1))),
-            cute.make_tensor(ape, cute.make_layout((4, 128), stride=(128, 1))),
-            cute.make_tensor(key_norm, cute.make_layout((128,))),
-            group_positions,
-            group_slots,
-            inv_freq,
-            group_cache,
-        ).launch(grid=(groups, 1, 1), block=(128, 1, 1), stream=stream)
+        self._launch(
+            tokens, w_kv, w_kg, ape, key_norm, group_positions, group_slots, inv_freq, group_cache, groups, stream
+        )
 
     @cute.kernel
     def kernel(
@@ -296,7 +352,12 @@ class _Hy4IndexerPoolGroup:
         group_slots: cute.Pointer,
         inv_freq: cute.Pointer,
         group_cache: cute.Pointer,
+        groups: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(groups, live_rows_ptr):
+                exit_thread()
         gid = Int64(cute.arch.block_idx()[0])
         slot = Int64(group_slots[gid])
         d = Int32(cute.arch.thread_idx()[0])
@@ -500,6 +561,59 @@ class _Hy4IndexerScoreGroups:
         return cute.struct(Storage)
 
     @cute.jit
+    def _launch(
+        self,
+        q_rot: cute.Pointer,
+        weights: cute.Pointer,
+        group_cache: cute.Pointer,
+        page_table: cute.Pointer,
+        group_limits: cute.Pointer,
+        scores_out: cute.Pointer,
+        rows: Int32,
+        max_groups: Int32,
+        table_stride: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if rows > Int32(0) and max_groups > Int32(0):
+            sm_count = runtime_num_sm()
+            total_pages = (max_groups + Int32(_GROUPS_PER_PAGE - 1)) // Int32(_GROUPS_PER_PAGE)
+            total_pairs = (total_pages + Int32(1)) // Int32(2)
+            if rows == Int32(1):
+                target_ctas = sm_count * Int32(4)
+                grid_y = total_pairs
+                if grid_y > target_ctas:
+                    grid_y = target_ctas
+                if cutlass.const_expr(live_rows_ptr is None):
+                    self.kernel_1row(
+                        q_rot, weights, group_cache, page_table, group_limits, scores_out,
+                        max_groups, table_stride, total_pages, total_pairs,
+                    ).launch(grid=(Int32(1), grid_y, 1), block=(160, 1, 1), stream=stream)
+                else:
+                    self.kernel_1row(
+                        q_rot, weights, group_cache, page_table, group_limits, scores_out,
+                        max_groups, table_stride, total_pages, total_pairs, live_rows_ptr,
+                    ).launch(grid=(Int32(1), grid_y, 1), block=(160, 1, 1), stream=stream)
+            else:
+                row_tiles = (rows + Int32(7)) // Int32(8)
+                target_ctas = sm_count * Int32(2)
+                grid_y = (target_ctas + row_tiles - Int32(1)) // row_tiles
+                if grid_y > total_pairs:
+                    grid_y = total_pairs
+                if grid_y < Int32(1):
+                    grid_y = Int32(1)
+                if cutlass.const_expr(live_rows_ptr is None):
+                    self.kernel_8row(
+                        q_rot, weights, group_cache, page_table, group_limits, scores_out,
+                        rows, max_groups, table_stride, total_pages, total_pairs,
+                    ).launch(grid=(row_tiles, grid_y, 1), block=(160, 1, 1), stream=stream)
+                else:
+                    self.kernel_8row(
+                        q_rot, weights, group_cache, page_table, group_limits, scores_out,
+                        rows, max_groups, table_stride, total_pages, total_pairs, live_rows_ptr,
+                    ).launch(grid=(row_tiles, grid_y, 1), block=(160, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(
         self,
         q_rot: cute.Pointer,
@@ -513,31 +627,7 @@ class _Hy4IndexerScoreGroups:
         table_stride: Int32,
         stream: cuda.CUstream,
     ):
-        if rows > Int32(0) and max_groups > Int32(0):
-            sm_count = runtime_num_sm()
-            total_pages = (max_groups + Int32(_GROUPS_PER_PAGE - 1)) // Int32(_GROUPS_PER_PAGE)
-            total_pairs = (total_pages + Int32(1)) // Int32(2)
-            if rows == Int32(1):
-                target_ctas = sm_count * Int32(4)
-                grid_y = total_pairs
-                if grid_y > target_ctas:
-                    grid_y = target_ctas
-                self.kernel_1row(
-                    q_rot, weights, group_cache, page_table, group_limits, scores_out,
-                    max_groups, table_stride, total_pages, total_pairs,
-                ).launch(grid=(Int32(1), grid_y, 1), block=(160, 1, 1), stream=stream)
-            else:
-                row_tiles = (rows + Int32(7)) // Int32(8)
-                target_ctas = sm_count * Int32(2)
-                grid_y = (target_ctas + row_tiles - Int32(1)) // row_tiles
-                if grid_y > total_pairs:
-                    grid_y = total_pairs
-                if grid_y < Int32(1):
-                    grid_y = Int32(1)
-                self.kernel_8row(
-                    q_rot, weights, group_cache, page_table, group_limits, scores_out,
-                    rows, max_groups, table_stride, total_pages, total_pairs,
-                ).launch(grid=(row_tiles, grid_y, 1), block=(160, 1, 1), stream=stream)
+        self._launch(q_rot, weights, group_cache, page_table, group_limits, scores_out, rows, max_groups, table_stride, stream)
 
     @cute.kernel
     def kernel_1row(
@@ -552,7 +642,11 @@ class _Hy4IndexerScoreGroups:
         table_stride: Int32,
         total_pages: Int32,
         total_pairs: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(0) >= load_live_rows(Int32(1), live_rows_ptr):
+                exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
@@ -687,9 +781,14 @@ class _Hy4IndexerScoreGroups:
         table_stride: Int32,
         total_pages: Int32,
         total_pairs: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         row0 = Int32(cute.arch.block_idx()[0]) * Int32(8)
-        live_rows = rows - row0
+        eff_rows = load_live_rows(rows, live_rows_ptr) if cutlass.const_expr(live_rows_ptr is not None) else rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row0 >= eff_rows:
+                exit_thread()
+        live_rows = eff_rows - row0
         if live_rows > Int32(8):
             live_rows = Int32(8)
         tid = Int32(cute.arch.thread_idx()[0])
@@ -968,6 +1067,31 @@ class _Hy4IndexerExpandSlots:
         self.page_rows = g.page_rows
 
     @cute.jit
+    def _launch(
+        self,
+        recalled_groups: cute.Pointer,
+        positions: cute.Pointer,
+        page_table: cute.Pointer,
+        slots_out: cute.Pointer,
+        lengths_out: cute.Pointer,
+        rows: Int32,
+        num_recalled: Int32,
+        table_stride: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(
+                recalled_groups, positions, page_table, slots_out, lengths_out, num_recalled, table_stride
+            ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        else:
+            if rows > Int32(0):
+                self.kernel(
+                    recalled_groups, positions, page_table, slots_out, lengths_out, num_recalled, table_stride,
+                    rows, live_rows_ptr,
+                ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(
         self,
         recalled_groups: cute.Pointer,
@@ -980,9 +1104,7 @@ class _Hy4IndexerExpandSlots:
         table_stride: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(
-            recalled_groups, positions, page_table, slots_out, lengths_out, num_recalled, table_stride
-        ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        self._launch(recalled_groups, positions, page_table, slots_out, lengths_out, rows, num_recalled, table_stride, stream)
 
     @cute.kernel
     def kernel(
@@ -994,7 +1116,12 @@ class _Hy4IndexerExpandSlots:
         lengths_out: cute.Pointer,
         num_recalled: Int32,
         table_stride: Int32,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         row = Int64(cute.arch.block_idx()[0])
         tid = Int32(cute.arch.thread_idx()[0])
         pos = Int32(positions[row])
@@ -1043,66 +1170,155 @@ class _Hy4IndexerExpandSlots:
                 lengths_out[row] = total_valid
 
 
-def compile_hy4_indexer_query_rope_aot(g: Hy4IndexerGeometry = HY4_FLASH_INDEXER):
-    operands = (
-        Operand("q_raw", torch.bfloat16, "[rows,16,128]"),
-        Operand("w_raw", torch.bfloat16, "[rows,16]"),
-        Operand("positions", torch.int64, "[rows,3]", align=8, note="M-RoPE (T,H,W) rotary positions"),
-        Operand("inv_freq", torch.float32, "[32]", align=4),
-        Operand("q_out", torch.bfloat16, "[rows,16,128]", "out"),
-        Operand("w_out", torch.float32, "[rows,16]", "out", align=4),
+class _Hy4IndexerQueryRopeLive:
+    def __init__(self, inner: _Hy4IndexerQueryRope):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        q_raw: cute.Pointer,
+        w_raw: cute.Pointer,
+        positions: cute.Pointer,
+        inv_freq: cute.Pointer,
+        q_out: cute.Pointer,
+        w_out: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(q_raw, w_raw, positions, inv_freq, q_out, w_out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _Hy4IndexerPoolGroupLive:
+    def __init__(self, inner: _Hy4IndexerPoolGroup):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        tokens: cute.Pointer,
+        w_kv: cute.Pointer,
+        w_kg: cute.Pointer,
+        ape: cute.Pointer,
+        key_norm: cute.Pointer,
+        group_positions: cute.Pointer,
+        group_slots: cute.Pointer,
+        inv_freq: cute.Pointer,
+        group_cache: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        groups: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            tokens, w_kv, w_kg, ape, key_norm, group_positions, group_slots, inv_freq, group_cache,
+            groups, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
+class _Hy4IndexerScoreGroupsLive:
+    def __init__(self, inner: _Hy4IndexerScoreGroups):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        q_rot: cute.Pointer,
+        weights: cute.Pointer,
+        group_cache: cute.Pointer,
+        page_table: cute.Pointer,
+        group_limits: cute.Pointer,
+        scores_out: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        max_groups: Int32,
+        table_stride: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            q_rot, weights, group_cache, page_table, group_limits, scores_out,
+            rows, max_groups, table_stride, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
+def compile_hy4_indexer_query_rope_aot(g: Hy4IndexerGeometry = HY4_FLASH_INDEXER, *, live_rows: bool = False):
+    _check_live_rows(live_rows)
+    operands = with_live_rows(
+        (
+            Operand("q_raw", torch.bfloat16, "[rows,16,128]"),
+            Operand("w_raw", torch.bfloat16, "[rows,16]"),
+            Operand("positions", torch.int64, "[rows,3]", align=8, note="M-RoPE (T,H,W) rotary positions"),
+            Operand("inv_freq", torch.float32, "[32]", align=4),
+            Operand("q_out", torch.bfloat16, "[rows,16,128]", "out"),
+            Operand("w_out", torch.float32, "[rows,16]", "out", align=4),
+        ),
+        live_rows,
     )
+    inner = _Hy4IndexerQueryRope(g)
+    launch = _Hy4IndexerQueryRopeLive(inner) if live_rows else inner
     return compile_program(
-        _Hy4IndexerQueryRope(g),
+        launch,
         name="hy4_indexer_query_rope",
         operands=operands,
         scalars=(Scalar("rows"),),
-        key=(g, "query_rope"),
-        geometry=vars(g),
+        key=(g, "query_rope") + (("live_rows",) if live_rows else ()),
+        geometry={**vars(g), **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )
 
 
-def compile_hy4_indexer_pool_group_aot(g: Hy4IndexerGeometry = HY4_FLASH_INDEXER):
-    operands = (
-        Operand("tokens", torch.bfloat16, "[groups,4,128]"),
-        Operand("w_kv", torch.float32, "[128,128]"),
-        Operand("w_kg", torch.float32, "[128,128]"),
-        Operand("ape", torch.float32, "[4,128]"),
-        Operand("key_norm", torch.float32, "[128]"),
-        Operand("group_positions", torch.int64, "[groups,3]", align=8,
-                note="M-RoPE (T,H,W) of each group's first token"),
-        Operand("group_slots", torch.int64, "[groups]", align=8),
-        Operand("inv_freq", torch.float32, "[32]", align=4),
-        Operand("group_cache", torch.uint8, f"[pages,{_PAGE_BYTES}]", "inout"),
+def compile_hy4_indexer_pool_group_aot(g: Hy4IndexerGeometry = HY4_FLASH_INDEXER, *, live_rows: bool = False):
+    _check_live_rows(live_rows)
+    operands = with_live_rows(
+        (
+            Operand("tokens", torch.bfloat16, "[groups,4,128]"),
+            Operand("w_kv", torch.float32, "[128,128]"),
+            Operand("w_kg", torch.float32, "[128,128]"),
+            Operand("ape", torch.float32, "[4,128]"),
+            Operand("key_norm", torch.float32, "[128]"),
+            Operand("group_positions", torch.int64, "[groups,3]", align=8,
+                    note="M-RoPE (T,H,W) of each group's first token"),
+            Operand("group_slots", torch.int64, "[groups]", align=8),
+            Operand("inv_freq", torch.float32, "[32]", align=4),
+            Operand("group_cache", torch.uint8, f"[pages,{_PAGE_BYTES}]", "inout"),
+        ),
+        live_rows,
     )
+    inner = _Hy4IndexerPoolGroup(g)
+    launch = _Hy4IndexerPoolGroupLive(inner) if live_rows else inner
     return compile_program(
-        _Hy4IndexerPoolGroup(g),
+        launch,
         name="hy4_indexer_pool_group",
         operands=operands,
         scalars=(Scalar("groups"),),
-        key=(g, "pool_group"),
-        geometry=vars(g),
+        key=(g, "pool_group") + (("live_rows",) if live_rows else ()),
+        geometry={**vars(g), **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )
 
 
-def compile_hy4_indexer_score_groups_aot(g: Hy4IndexerGeometry = HY4_FLASH_INDEXER):
-    operands = (
-        Operand("q_rot", torch.bfloat16, "[rows,16,128]"),
-        Operand("weights", torch.float32, "[rows,16]", align=4),
-        Operand("group_cache", torch.uint8, f"[pages,{_PAGE_BYTES}]"),
-        Operand("page_table", torch.int32, "[rows,table_stride]", align=4),
-        Operand("group_limits", torch.int32, "[rows]", align=4),
-        Operand("scores_out", torch.float32, "[rows,max_groups]", "out", align=4),
+def compile_hy4_indexer_score_groups_aot(g: Hy4IndexerGeometry = HY4_FLASH_INDEXER, *, live_rows: bool = False):
+    _check_live_rows(live_rows)
+    operands = with_live_rows(
+        (
+            Operand("q_rot", torch.bfloat16, "[rows,16,128]"),
+            Operand("weights", torch.float32, "[rows,16]", align=4),
+            Operand("group_cache", torch.uint8, f"[pages,{_PAGE_BYTES}]"),
+            Operand("page_table", torch.int32, "[rows,table_stride]", align=4),
+            Operand("group_limits", torch.int32, "[rows]", align=4),
+            Operand("scores_out", torch.float32, "[rows,max_groups]", "out", align=4),
+        ),
+        live_rows,
     )
+    inner = _Hy4IndexerScoreGroups(g)
+    launch = _Hy4IndexerScoreGroupsLive(inner) if live_rows else inner
     return compile_program(
-        _Hy4IndexerScoreGroups(g),
+        launch,
         name="hy4_indexer_score_groups",
         operands=operands,
         scalars=(Scalar("rows"), Scalar("max_groups"), Scalar("table_stride")),
-        key=(g, "score_groups"),
-        geometry=vars(g),
+        key=(g, "score_groups") + (("live_rows",) if live_rows else ()),
+        geometry={**vars(g), **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )
 
@@ -1311,6 +1527,31 @@ class _Hy4IndexerTopkExpand:
         return cute.struct(Storage)
 
     @cute.jit
+    def _launch(
+        self,
+        scores: cute.Pointer,
+        positions: cute.Pointer,
+        page_table: cute.Pointer,
+        slots_out: cute.Pointer,
+        lengths_out: cute.Pointer,
+        rows: Int32,
+        score_stride: Int32,
+        table_stride: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if rows > Int32(0):
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(
+                    scores, positions, page_table, slots_out, lengths_out, score_stride, table_stride
+                ).launch(grid=(rows, 1, 1), block=(_TOPK_THREADS, 1, 1), stream=stream)
+            else:
+                self.kernel(
+                    scores, positions, page_table, slots_out, lengths_out, score_stride, table_stride,
+                    rows, live_rows_ptr,
+                ).launch(grid=(rows, 1, 1), block=(_TOPK_THREADS, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(
         self,
         scores: cute.Pointer,
@@ -1323,10 +1564,7 @@ class _Hy4IndexerTopkExpand:
         table_stride: Int32,
         stream: cuda.CUstream,
     ):
-        if rows > Int32(0):
-            self.kernel(
-                scores, positions, page_table, slots_out, lengths_out, score_stride, table_stride
-            ).launch(grid=(rows, 1, 1), block=(_TOPK_THREADS, 1, 1), stream=stream)
+        self._launch(scores, positions, page_table, slots_out, lengths_out, rows, score_stride, table_stride, stream)
 
     @cute.kernel
     def kernel(
@@ -1338,7 +1576,12 @@ class _Hy4IndexerTopkExpand:
         lengths_out: cute.Pointer,
         score_stride: Int32,
         table_stride: Int32,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         row = Int64(cute.arch.block_idx()[0])
         tid = Int32(cute.arch.thread_idx()[0])
         warp = tid >> Int32(5)
@@ -1580,6 +1823,33 @@ class _Hy4IndexerScoredTopk:
         return cute.struct(Storage)
 
     @cute.jit
+    def _launch(
+        self,
+        scores: cute.Pointer,
+        positions: cute.Pointer,
+        local_limits: cute.Pointer,
+        out_scores: cute.Pointer,
+        out_indices: cute.Pointer,
+        rows: Int32,
+        score_stride: Int32,
+        page_stride: Int32,
+        page_offset: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(
+                scores, positions, local_limits, out_scores, out_indices,
+                score_stride, page_stride, page_offset,
+            ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        else:
+            if rows > Int32(0):
+                self.kernel(
+                    scores, positions, local_limits, out_scores, out_indices,
+                    score_stride, page_stride, page_offset, rows, live_rows_ptr,
+                ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(
         self,
         scores: cute.Pointer,
@@ -1593,10 +1863,10 @@ class _Hy4IndexerScoredTopk:
         page_offset: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(
+        self._launch(
             scores, positions, local_limits, out_scores, out_indices,
-            score_stride, page_stride, page_offset,
-        ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+            rows, score_stride, page_stride, page_offset, stream,
+        )
 
     @cute.kernel
     def kernel(
@@ -1609,7 +1879,12 @@ class _Hy4IndexerScoredTopk:
         score_stride: Int32,
         page_stride: Int32,
         page_offset: Int32,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         row = Int64(cute.arch.block_idx()[0])
         tid = Int32(cute.arch.thread_idx()[0])
         warp = tid // Int32(32)
@@ -1814,6 +2089,35 @@ class _Hy4IndexerMergeExpandOwned:
         return cute.struct(Storage)
 
     @cute.jit
+    def _launch(
+        self,
+        scores: cute.Pointer,
+        indices: cute.Pointer,
+        positions: cute.Pointer,
+        page_table: cute.Pointer,
+        local_slots: cute.Pointer,
+        local_lengths: cute.Pointer,
+        draft_slots: cute.Pointer,
+        rows: Int32,
+        table_stride: Int32,
+        rank: Int32,
+        write_draft: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(
+                scores, indices, positions, page_table, local_slots, local_lengths, draft_slots,
+                table_stride, rank, write_draft,
+            ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        else:
+            if rows > Int32(0):
+                self.kernel(
+                    scores, indices, positions, page_table, local_slots, local_lengths, draft_slots,
+                    table_stride, rank, write_draft, rows, live_rows_ptr,
+                ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(
         self,
         scores: cute.Pointer,
@@ -1829,10 +2133,10 @@ class _Hy4IndexerMergeExpandOwned:
         write_draft: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(
+        self._launch(
             scores, indices, positions, page_table, local_slots, local_lengths, draft_slots,
-            table_stride, rank, write_draft,
-        ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+            rows, table_stride, rank, write_draft, stream,
+        )
 
     @cute.kernel
     def kernel(
@@ -1847,7 +2151,12 @@ class _Hy4IndexerMergeExpandOwned:
         table_stride: Int32,
         rank: Int32,
         write_draft: Int32,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         row = Int64(cute.arch.block_idx()[0])
         tid = Int32(cute.arch.thread_idx()[0])
 
@@ -1989,16 +2298,122 @@ class _Hy4IndexerMergeExpandOwned:
                     idx = idx + Int32(256)
 
 
-def compile_hy4_indexer_scored_topk_aot(g: Hy4IndexerGeometry = HY4_FLASH_INDEXER):
-    operands = (
-        Operand("scores", torch.float32, "[rows,score_stride]", align=4),
-        Operand("positions", torch.int32, "[rows]", align=4),
-        Operand("local_limits", torch.int32, "[rows]", align=4),
-        Operand("out_scores", torch.float32, f"[rows,{g.group_topk}]", "out", align=4),
-        Operand("out_indices", torch.int32, f"[rows,{g.group_topk}]", "out", align=4),
+class _Hy4IndexerScoredTopkLive:
+    def __init__(self, inner: _Hy4IndexerScoredTopk):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        scores: cute.Pointer,
+        positions: cute.Pointer,
+        local_limits: cute.Pointer,
+        out_scores: cute.Pointer,
+        out_indices: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        score_stride: Int32,
+        page_stride: Int32,
+        page_offset: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            scores, positions, local_limits, out_scores, out_indices,
+            rows, score_stride, page_stride, page_offset, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
+class _Hy4IndexerMergeExpandOwnedLive:
+    def __init__(self, inner: _Hy4IndexerMergeExpandOwned):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        scores: cute.Pointer,
+        indices: cute.Pointer,
+        positions: cute.Pointer,
+        page_table: cute.Pointer,
+        local_slots: cute.Pointer,
+        local_lengths: cute.Pointer,
+        draft_slots: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        table_stride: Int32,
+        rank: Int32,
+        write_draft: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            scores, indices, positions, page_table, local_slots, local_lengths, draft_slots,
+            rows, table_stride, rank, write_draft, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
+class _Hy4IndexerTopkExpandLive:
+    def __init__(self, inner: _Hy4IndexerTopkExpand):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        scores: cute.Pointer,
+        positions: cute.Pointer,
+        page_table: cute.Pointer,
+        slots_out: cute.Pointer,
+        lengths_out: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        score_stride: Int32,
+        table_stride: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            scores, positions, page_table, slots_out, lengths_out,
+            rows, score_stride, table_stride, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
+class _Hy4IndexerExpandSlotsLive:
+    def __init__(self, inner: _Hy4IndexerExpandSlots):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        recalled_groups: cute.Pointer,
+        positions: cute.Pointer,
+        page_table: cute.Pointer,
+        slots_out: cute.Pointer,
+        lengths_out: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        num_recalled: Int32,
+        table_stride: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            recalled_groups, positions, page_table, slots_out, lengths_out,
+            rows, num_recalled, table_stride, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
+def compile_hy4_indexer_scored_topk_aot(g: Hy4IndexerGeometry = HY4_FLASH_INDEXER, *, live_rows: bool = False):
+    _check_live_rows(live_rows)
+    operands = with_live_rows(
+        (
+            Operand("scores", torch.float32, "[rows,score_stride]", align=4),
+            Operand("positions", torch.int32, "[rows]", align=4),
+            Operand("local_limits", torch.int32, "[rows]", align=4),
+            Operand("out_scores", torch.float32, f"[rows,{g.group_topk}]", "out", align=4),
+            Operand("out_indices", torch.int32, f"[rows,{g.group_topk}]", "out", align=4),
+        ),
+        live_rows,
     )
+    inner = _Hy4IndexerScoredTopk(g)
+    launch = _Hy4IndexerScoredTopkLive(inner) if live_rows else inner
     return compile_program(
-        _Hy4IndexerScoredTopk(g),
+        launch,
         name="hy4_indexer_scored_topk",
         operands=operands,
         scalars=(
@@ -2007,24 +2422,30 @@ def compile_hy4_indexer_scored_topk_aot(g: Hy4IndexerGeometry = HY4_FLASH_INDEXE
             Scalar("page_stride"),
             Scalar("page_offset"),
         ),
-        key=(g, "scored_topk"),
-        geometry={**vars(g), "prior_k": g.group_topk - 1},
+        key=(g, "scored_topk") + (("live_rows",) if live_rows else ()),
+        geometry={**vars(g), "prior_k": g.group_topk - 1, **({"live_rows": True} if live_rows else {})},
         doc=_Hy4IndexerScoredTopk.__doc__,
     )
 
 
-def compile_hy4_indexer_merge_expand_owned_aot(g: Hy4IndexerGeometry = HY4_FLASH_INDEXER):
-    operands = (
-        Operand("scores", torch.float32, f"[rows,{2 * g.group_topk}]", align=4),
-        Operand("indices", torch.int32, f"[rows,{2 * g.group_topk}]", align=4),
-        Operand("positions", torch.int32, "[rows]", align=4),
-        Operand("page_table", torch.int32, "[rows,table_stride]", align=4),
-        Operand("local_slots", torch.int32, f"[rows,{g.candidate_topk}]", "out", align=4),
-        Operand("local_lengths", torch.int32, "[rows]", "out", align=4),
-        Operand("draft_slots", torch.int32, f"[rows,{g.candidate_topk}]", "out", align=4),
+def compile_hy4_indexer_merge_expand_owned_aot(g: Hy4IndexerGeometry = HY4_FLASH_INDEXER, *, live_rows: bool = False):
+    _check_live_rows(live_rows)
+    operands = with_live_rows(
+        (
+            Operand("scores", torch.float32, f"[rows,{2 * g.group_topk}]", align=4),
+            Operand("indices", torch.int32, f"[rows,{2 * g.group_topk}]", align=4),
+            Operand("positions", torch.int32, "[rows]", align=4),
+            Operand("page_table", torch.int32, "[rows,table_stride]", align=4),
+            Operand("local_slots", torch.int32, f"[rows,{g.candidate_topk}]", "out", align=4),
+            Operand("local_lengths", torch.int32, "[rows]", "out", align=4),
+            Operand("draft_slots", torch.int32, f"[rows,{g.candidate_topk}]", "out", align=4),
+        ),
+        live_rows,
     )
+    inner = _Hy4IndexerMergeExpandOwned(g)
+    launch = _Hy4IndexerMergeExpandOwnedLive(inner) if live_rows else inner
     return compile_program(
-        _Hy4IndexerMergeExpandOwned(g),
+        launch,
         name="hy4_indexer_merge_expand_owned",
         operands=operands,
         scalars=(
@@ -2033,46 +2454,58 @@ def compile_hy4_indexer_merge_expand_owned_aot(g: Hy4IndexerGeometry = HY4_FLASH
             Scalar("rank"),
             Scalar("write_draft"),
         ),
-        key=(g, "merge_expand_owned"),
-        geometry={**vars(g), "prior_k": g.group_topk - 1},
+        key=(g, "merge_expand_owned") + (("live_rows",) if live_rows else ()),
+        geometry={**vars(g), "prior_k": g.group_topk - 1, **({"live_rows": True} if live_rows else {})},
         doc=_Hy4IndexerMergeExpandOwned.__doc__,
     )
 
 
-def compile_hy4_indexer_topk_expand_aot(g: Hy4IndexerGeometry = HY4_FLASH_INDEXER):
-    operands = (
-        Operand("scores", torch.float32, "[rows,score_stride]", align=4),
-        Operand("positions", torch.int32, "[rows]", align=4),
-        Operand("page_table", torch.int32, "[rows,table_stride]", align=4),
-        Operand("slots_out", torch.int32, f"[rows,{g.candidate_topk}]", "out", align=4),
-        Operand("lengths_out", torch.int32, "[rows]", "out", align=4),
+def compile_hy4_indexer_topk_expand_aot(g: Hy4IndexerGeometry = HY4_FLASH_INDEXER, *, live_rows: bool = False):
+    _check_live_rows(live_rows)
+    operands = with_live_rows(
+        (
+            Operand("scores", torch.float32, "[rows,score_stride]", align=4),
+            Operand("positions", torch.int32, "[rows]", align=4),
+            Operand("page_table", torch.int32, "[rows,table_stride]", align=4),
+            Operand("slots_out", torch.int32, f"[rows,{g.candidate_topk}]", "out", align=4),
+            Operand("lengths_out", torch.int32, "[rows]", "out", align=4),
+        ),
+        live_rows,
     )
+    inner = _Hy4IndexerTopkExpand(g)
+    launch = _Hy4IndexerTopkExpandLive(inner) if live_rows else inner
     return compile_program(
-        _Hy4IndexerTopkExpand(g),
+        launch,
         name="hy4_indexer_topk_expand",
         operands=operands,
         scalars=(Scalar("rows"), Scalar("score_stride"), Scalar("table_stride")),
-        key=(g, "topk_expand"),
-        geometry=vars(g),
+        key=(g, "topk_expand") + (("live_rows",) if live_rows else ()),
+        geometry={**vars(g), **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )
 
 
-def compile_hy4_indexer_expand_slots_aot(g: Hy4IndexerGeometry = HY4_FLASH_INDEXER):
-    operands = (
-        Operand("recalled_groups", torch.int32, "[rows,num_recalled]", align=4),
-        Operand("positions", torch.int32, "[rows]", align=4),
-        Operand("page_table", torch.int32, "[rows,table_stride]", align=4),
-        Operand("slots_out", torch.int32, f"[rows,{g.candidate_topk}]", "out", align=4),
-        Operand("lengths_out", torch.int32, "[rows]", "out", align=4),
+def compile_hy4_indexer_expand_slots_aot(g: Hy4IndexerGeometry = HY4_FLASH_INDEXER, *, live_rows: bool = False):
+    _check_live_rows(live_rows)
+    operands = with_live_rows(
+        (
+            Operand("recalled_groups", torch.int32, "[rows,num_recalled]", align=4),
+            Operand("positions", torch.int32, "[rows]", align=4),
+            Operand("page_table", torch.int32, "[rows,table_stride]", align=4),
+            Operand("slots_out", torch.int32, f"[rows,{g.candidate_topk}]", "out", align=4),
+            Operand("lengths_out", torch.int32, "[rows]", "out", align=4),
+        ),
+        live_rows,
     )
+    inner = _Hy4IndexerExpandSlots(g)
+    launch = _Hy4IndexerExpandSlotsLive(inner) if live_rows else inner
     return compile_program(
-        _Hy4IndexerExpandSlots(g),
+        launch,
         name="hy4_indexer_expand_slots",
         operands=operands,
         scalars=(Scalar("rows"), Scalar("num_recalled"), Scalar("table_stride")),
-        key=(g, "expand_slots"),
-        geometry=vars(g),
+        key=(g, "expand_slots") + (("live_rows",) if live_rows else ()),
+        geometry={**vars(g), **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )
 
@@ -2145,6 +2578,44 @@ class Hy4IndexPost:
         self.mrope_section = g.mrope_section
 
     @cute.jit
+    def _launch(
+        self,
+        iq: cute.Pointer,
+        k_raw: cute.Pointer,
+        w_raw: cute.Pointer,
+        positions: cute.Pointer,
+        slots: cute.Pointer,
+        inv_freq: cute.Pointer,
+        k_weight: cute.Pointer,
+        k_bias: cute.Pointer,
+        q_fp8: cute.Pointer,
+        head_weights: cute.Pointer,
+        cache: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if rows > Int32(0):
+            m = Int64(rows)
+            h = self.heads
+            iq_t = cute.make_tensor(iq, cute.make_layout((m, h, 128), stride=(h * 128, 128, 1)))
+            kr_t = cute.make_tensor(k_raw, cute.make_layout((m, 128), stride=(128, 1)))
+            wr_t = cute.make_tensor(w_raw, cute.make_layout((m, h), stride=(h, 1)))
+            sl_t = cute.make_tensor(slots, cute.make_layout((m,)))
+            kw_t = cute.make_tensor(k_weight, cute.make_layout((128,)))
+            kb_t = cute.make_tensor(k_bias, cute.make_layout((128,)))
+            hw_t = cute.make_tensor(head_weights, cute.make_layout((m, h), stride=(h, 1)))
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(
+                    iq_t, kr_t, wr_t, positions, sl_t, inv_freq, kw_t, kb_t, q_fp8, hw_t, cache,
+                ).launch(grid=(rows, h + 1, 1), block=(32, 1, 1), stream=stream)
+            else:
+                self.kernel(
+                    iq_t, kr_t, wr_t, positions, sl_t, inv_freq, kw_t, kb_t, q_fp8, hw_t, cache,
+                    rows, live_rows_ptr,
+                ).launch(grid=(rows, h + 1, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(
         self,
         iq: cute.Pointer,
@@ -2161,22 +2632,9 @@ class Hy4IndexPost:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        if rows > Int32(0):
-            m = Int64(rows)
-            h = self.heads
-            self.kernel(
-                cute.make_tensor(iq, cute.make_layout((m, h, 128), stride=(h * 128, 128, 1))),
-                cute.make_tensor(k_raw, cute.make_layout((m, 128), stride=(128, 1))),
-                cute.make_tensor(w_raw, cute.make_layout((m, h), stride=(h, 1))),
-                positions,
-                cute.make_tensor(slots, cute.make_layout((m,))),
-                inv_freq,
-                cute.make_tensor(k_weight, cute.make_layout((128,))),
-                cute.make_tensor(k_bias, cute.make_layout((128,))),
-                q_fp8,
-                cute.make_tensor(head_weights, cute.make_layout((m, h), stride=(h, 1))),
-                cache,
-            ).launch(grid=(rows, h + 1, 1), block=(32, 1, 1), stream=stream)
+        self._launch(
+            iq, k_raw, w_raw, positions, slots, inv_freq, k_weight, k_bias, q_fp8, head_weights, cache, rows, stream
+        )
 
     @cute.jit
     def _rotate_tail_in_place(
@@ -2224,7 +2682,12 @@ class Hy4IndexPost:
         q_fp8: cute.Pointer,
         head_weights: cute.Tensor,
         cache: cute.Pointer,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         token = Int64(cute.arch.block_idx()[0])
         head = Int32(cute.arch.block_idx()[1])
         lane = Int32(cute.arch.thread_idx()[0])
@@ -2304,28 +2767,62 @@ class Hy4IndexPost:
                     scale_ptr[0] = scale
 
 
-def compile_hy4_index_post_aot(g: Hy4PerTokenIndexerGeometry = HY4_INDEXER):
+class _Hy4IndexPostLive:
+    def __init__(self, inner: Hy4IndexPost):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        iq: cute.Pointer,
+        k_raw: cute.Pointer,
+        w_raw: cute.Pointer,
+        positions: cute.Pointer,
+        slots: cute.Pointer,
+        inv_freq: cute.Pointer,
+        k_weight: cute.Pointer,
+        k_bias: cute.Pointer,
+        q_fp8: cute.Pointer,
+        head_weights: cute.Pointer,
+        cache: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            iq, k_raw, w_raw, positions, slots, inv_freq, k_weight, k_bias, q_fp8, head_weights, cache,
+            rows, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
+def compile_hy4_index_post_aot(g: Hy4PerTokenIndexerGeometry = HY4_INDEXER, *, live_rows: bool = False):
     """Export Hy4 per-token 32-head DSA indexer epilogue (trailing-64 interleaved M-RoPE)."""
+    _check_live_rows(live_rows)
     h, d = g.heads, g.head_dim
-    operands = (
-        Operand("iq", torch.bfloat16, f"[rows,{h},{d}]"),
-        Operand("k_raw", torch.bfloat16, f"[rows,{d}]"),
-        Operand("w_raw", torch.bfloat16, f"[rows,{h}]"),
-        Operand("positions", torch.int64, "[rows,3]", align=8, note="M-RoPE (T,H,W) rotary positions"),
-        Operand("slots", torch.int64, "[rows]", align=8),
-        Operand("inv_freq", torch.float32, "[32]", align=4),
-        Operand("k_weight", torch.bfloat16, f"[{d}]"),
-        Operand("k_bias", torch.bfloat16, f"[{d}]"),
-        Operand("q_fp8", torch.float8_e4m3fn, f"[rows,{h},{d}]", "out"),
-        Operand("head_weights", torch.float32, f"[rows,{h}]", "out", align=4),
-        Operand("cache", torch.uint8, f"[pages,{g.page_bytes}]", "inout"),
+    operands = with_live_rows(
+        (
+            Operand("iq", torch.bfloat16, f"[rows,{h},{d}]"),
+            Operand("k_raw", torch.bfloat16, f"[rows,{d}]"),
+            Operand("w_raw", torch.bfloat16, f"[rows,{h}]"),
+            Operand("positions", torch.int64, "[rows,3]", align=8, note="M-RoPE (T,H,W) rotary positions"),
+            Operand("slots", torch.int64, "[rows]", align=8),
+            Operand("inv_freq", torch.float32, "[32]", align=4),
+            Operand("k_weight", torch.bfloat16, f"[{d}]"),
+            Operand("k_bias", torch.bfloat16, f"[{d}]"),
+            Operand("q_fp8", torch.float8_e4m3fn, f"[rows,{h},{d}]", "out"),
+            Operand("head_weights", torch.float32, f"[rows,{h}]", "out", align=4),
+            Operand("cache", torch.uint8, f"[pages,{g.page_bytes}]", "inout"),
+        ),
+        live_rows,
     )
+    inner = Hy4IndexPost(g)
+    launch = _Hy4IndexPostLive(inner) if live_rows else inner
     return compile_program(
-        Hy4IndexPost(g),
+        launch,
         name="hy4_index_post",
         operands=operands,
         scalars=(Scalar("rows"),),
-        key=(g, "index_post"),
+        key=(g, "index_post") + (("live_rows",) if live_rows else ()),
         geometry={
             "heads": h,
             "head_dim": d,
@@ -2336,6 +2833,7 @@ def compile_hy4_index_post_aot(g: Hy4PerTokenIndexerGeometry = HY4_INDEXER):
             "norm_eps": g.norm_eps,
             "mrope_section": list(g.mrope_section),
             "rope_position": "tail_interleaved",
+            **({"live_rows": True} if live_rows else {}),
         },
         doc=Hy4IndexPost.__doc__,
     )

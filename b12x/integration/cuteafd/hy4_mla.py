@@ -150,7 +150,8 @@ from ._ernie55_attn_common import (
     zero_smem_bytes,
 )
 from ._glm_kernels import BatchedBf16Gemm, _bf16, _block_sum, _fp8_scale, _reduction_storage, _rsqrt, _warp_max, _warp_sum
-from .kimi_mla import _ContextPartialMerge
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
+from .kimi_mla import _ContextPartialMerge, _LiveDenseMlaForwardKernel, _LiveDenseMlaMergeKernel
 
 __all__ = [
     "Hy4MlaGeometry",
@@ -260,6 +261,12 @@ def _fast_cos_sin(angle: Float32):
 def _fast_sigmoid(x: Float32) -> Float32:
     """Hardware-exp2 sigmoid (STACK: 0, ~1e-7 accuracy)."""
     return Float32(1.0) / (Float32(1.0) + exp2_approx(-x * Float32(_LOG2E)))
+
+
+def _check_live_rows(live_rows: bool) -> bool:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    return live_rows
 
 
 @cute.jit
@@ -420,6 +427,32 @@ class _Hy4RankNormPack:
         self.q_iters = self.q_rank // 256
 
     @cute.jit
+    def _launch(
+        self,
+        q_a: cute.Pointer,
+        kv_a: cute.Pointer,
+        q_norm: cute.Pointer,
+        kv_norm: cute.Pointer,
+        slots: cute.Pointer,
+        positions: cute.Pointer,
+        inv_freq: cute.Pointer,
+        q_resid: cute.Pointer,
+        kv_cache: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(q_a, kv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, kv_cache).launch(
+                grid=(rows, 1, 1), block=(256, 1, 1), stream=stream
+            )
+        else:
+            if rows > Int32(0):
+                self.kernel(
+                    q_a, kv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, kv_cache, rows, live_rows_ptr
+                ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(
         self,
         q_a: cute.Pointer,
@@ -434,9 +467,7 @@ class _Hy4RankNormPack:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(q_a, kv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, kv_cache).launch(
-            grid=(rows, 1, 1), block=(256, 1, 1), stream=stream
-        )
+        self._launch(q_a, kv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, kv_cache, rows, stream)
 
     @cute.kernel
     def kernel(
@@ -450,7 +481,12 @@ class _Hy4RankNormPack:
         inv_freq: cute.Pointer,
         q_resid: cute.Pointer,
         cache: cute.Pointer,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         row = Int64(cute.arch.block_idx()[0])
         tid = Int32(cute.arch.thread_idx()[0])
         storage = utils.SmemAllocator().allocate(_reduction_storage(2, 8))
@@ -558,6 +594,27 @@ class _Hy4QueryTailRope:
         self.mrope_section = mrope_section
 
     @cute.jit
+    def _launch(
+        self,
+        q_raw: cute.Pointer,
+        positions: cute.Pointer,
+        inv_freq: cute.Pointer,
+        query: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(q_raw, positions, inv_freq, query).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream
+            )
+        else:
+            if rows > Int32(0):
+                self.kernel(q_raw, positions, inv_freq, query, rows, live_rows_ptr).launch(
+                    grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream
+                )
+
+    @cute.jit
     def __call__(
         self,
         q_raw: cute.Pointer,
@@ -567,13 +624,22 @@ class _Hy4QueryTailRope:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(q_raw, positions, inv_freq, query).launch(
-            grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream
-        )
+        self._launch(q_raw, positions, inv_freq, query, rows, stream)
 
     @cute.kernel
-    def kernel(self, q_raw: cute.Pointer, positions: cute.Pointer, inv_freq: cute.Pointer, query: cute.Pointer):
+    def kernel(
+        self,
+        q_raw: cute.Pointer,
+        positions: cute.Pointer,
+        inv_freq: cute.Pointer,
+        query: cute.Pointer,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
         row, head, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         pair = Int64(cute.arch.thread_idx()[0])
         angle = _mrope_position(positions, Int64(row), pair, self.mrope_section[1], self.mrope_section[2]) * Float32(inv_freq[pair])
         c = cute.math.cos(angle, fastmath=False)
@@ -597,6 +663,26 @@ class _Hy4QAbsorb:
         self.tail = _Hy4QueryTailRope(g.heads, g.mrope_section)
 
     @cute.jit
+    def _launch(
+        self,
+        q_raw: cute.Pointer,
+        w_uk: cute.Pointer,
+        positions: cute.Pointer,
+        inv_freq: cute.Pointer,
+        query: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.uk(q_raw, w_uk, query, rows, stream)
+            self.tail(q_raw, positions, inv_freq, query, rows, stream)
+        else:
+            if rows > Int32(0):
+                self.uk(q_raw, w_uk, query, rows, stream, live_rows_ptr=live_rows_ptr)
+                self.tail._launch(q_raw, positions, inv_freq, query, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(
         self,
         q_raw: cute.Pointer,
@@ -607,8 +693,7 @@ class _Hy4QAbsorb:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        self.uk(q_raw, w_uk, query, rows, stream)
-        self.tail(q_raw, positions, inv_freq, query, rows, stream)
+        self._launch(q_raw, w_uk, positions, inv_freq, query, rows, stream)
 
 
 class _Hy4SinkGateMul:
@@ -617,6 +702,28 @@ class _Hy4SinkGateMul:
     def __init__(self, heads: int, v_dim: int = 256):
         self.heads = heads
         self.v_dim = v_dim
+
+    @cute.jit
+    def _launch(
+        self,
+        uv: cute.Pointer,
+        gate: cute.Pointer,
+        lse: cute.Pointer,
+        sink: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(uv, gate, lse, sink, out).launch(
+                grid=(rows, self.heads, 1), block=(self.v_dim, 1, 1), stream=stream
+            )
+        else:
+            if rows > Int32(0):
+                self.kernel(uv, gate, lse, sink, out, rows, live_rows_ptr).launch(
+                    grid=(rows, self.heads, 1), block=(self.v_dim, 1, 1), stream=stream
+                )
 
     @cute.jit
     def __call__(
@@ -629,12 +736,22 @@ class _Hy4SinkGateMul:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(uv, gate, lse, sink, out).launch(
-            grid=(rows, self.heads, 1), block=(self.v_dim, 1, 1), stream=stream
-        )
+        self._launch(uv, gate, lse, sink, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, uv: cute.Pointer, gate: cute.Pointer, lse: cute.Pointer, sink: cute.Pointer, out: cute.Pointer):
+    def kernel(
+        self,
+        uv: cute.Pointer,
+        gate: cute.Pointer,
+        lse: cute.Pointer,
+        sink: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         row = Int64(cute.arch.block_idx()[0])
         head = Int64(cute.arch.block_idx()[1])
         d = Int64(cute.arch.thread_idx()[0])
@@ -659,6 +776,27 @@ class _Hy4SinkGateUv:
         self.mul = _Hy4SinkGateMul(g.heads, 256)
 
     @cute.jit
+    def _launch(
+        self,
+        attn: cute.Pointer,
+        w_uv: cute.Pointer,
+        gate: cute.Pointer,
+        lse: cute.Pointer,
+        sink: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.uv(attn, w_uv, out, rows, stream)
+            self.mul(out, gate, lse, sink, out, rows, stream)
+        else:
+            if rows > Int32(0):
+                self.uv(attn, w_uv, out, rows, stream, live_rows_ptr=live_rows_ptr)
+                self.mul._launch(out, gate, lse, sink, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(
         self,
         attn: cute.Pointer,
@@ -670,8 +808,7 @@ class _Hy4SinkGateUv:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        self.uv(attn, w_uv, out, rows, stream)
-        self.mul(out, gate, lse, sink, out, rows, stream)
+        self._launch(attn, w_uv, gate, lse, sink, out, rows, stream)
 
 
 # ---------------------------------------------------------------------------
@@ -883,6 +1020,27 @@ class _Hy4QAbsorbCoalescedMma:
         return cute.struct(Storage)
 
     @cute.jit
+    def _launch(
+        self,
+        q_raw: cute.Pointer,
+        w_uk: cute.Pointer,
+        positions: cute.Pointer,
+        inv_freq: cute.Pointer,
+        query: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(q_raw, w_uk, positions, inv_freq, query, rows).launch(
+                grid=(self.n_tiles, self.heads, 1), block=(self.num_threads, 1, 1), stream=stream
+            )
+        else:
+            self.kernel(q_raw, w_uk, positions, inv_freq, query, rows, live_rows_ptr).launch(
+                grid=(self.n_tiles, self.heads, 1), block=(self.num_threads, 1, 1), stream=stream
+            )
+
+    @cute.jit
     def __call__(
         self,
         q_raw: cute.Pointer,
@@ -893,9 +1051,7 @@ class _Hy4QAbsorbCoalescedMma:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(q_raw, w_uk, positions, inv_freq, query, rows).launch(
-            grid=(self.n_tiles, self.heads, 1), block=(self.num_threads, 1, 1), stream=stream
-        )
+        self._launch(q_raw, w_uk, positions, inv_freq, query, rows, stream)
 
     @cute.kernel
     def kernel(
@@ -906,7 +1062,12 @@ class _Hy4QAbsorbCoalescedMma:
         inv_freq: cute.Pointer,
         query: cute.Pointer,
         rows: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        eff_rows = load_live_rows(rows, live_rows_ptr) if cutlass.const_expr(live_rows_ptr is not None) else rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if eff_rows <= Int32(0):
+                exit_thread()
         n_tile = Int32(cute.arch.block_idx()[0])
         head = Int64(cute.arch.block_idx()[1])
         tid = Int32(cute.arch.thread_idx()[0])
@@ -936,8 +1097,8 @@ class _Hy4QAbsorbCoalescedMma:
         b11 = _ld_stream(w_ptr1 + Int64(128))
         b12 = _ld_stream(w_ptr1 + Int64(256))
 
-        # Stage q_raw[0..rows-1, head, 0:192] directly with STS.128 while weights are in flight.
-        total_vecs = rows * Int32(24)
+        # Stage q_raw[0..eff_rows-1, head, 0:192] directly with STS.128 while weights are in flight.
+        total_vecs = eff_rows * Int32(24)
         v_idx = tid
         while v_idx < total_vecs:
             r = v_idx // Int32(24)
@@ -971,35 +1132,36 @@ class _Hy4QAbsorbCoalescedMma:
         for ks in cutlass.range_constexpr(12):
             b0, b1 = ldmatrix_m8n8x2_b16(sB_lane_base + Int32(ks * 32))
             for mt in cutlass.range_constexpr(self.num_m_tiles):
-                bi: cutlass.Constexpr = mt * 4
-                a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
-                    sA_lane_base + Int32(mt * 16 * self.row_stride_bytes + ks * 32)
-                )
-                d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
-                    acc[bi + 0], acc[bi + 1], acc[bi + 2], acc[bi + 3],
-                    a0, a1, a2, a3, b0, b1,
-                )
-                acc[bi + 0] = d0
-                acc[bi + 1] = d1
-                acc[bi + 2] = d2
-                acc[bi + 3] = d3
+                if cutlass.const_expr(live_rows_ptr is None) or Int32(mt * 16) < eff_rows:
+                    bi: cutlass.Constexpr = mt * 4
+                    a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
+                        sA_lane_base + Int32(mt * 16 * self.row_stride_bytes + ks * 32)
+                    )
+                    d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
+                        acc[bi + 0], acc[bi + 1], acc[bi + 2], acc[bi + 3],
+                        a0, a1, a2, a3, b0, b1,
+                    )
+                    acc[bi + 0] = d0
+                    acc[bi + 1] = d1
+                    acc[bi + 2] = d2
+                    acc[bi + 3] = d3
 
         out_col = Int64(n_tile * Int32(32) + warp_idx * Int32(8) + ltid * Int32(2))
         for mt in cutlass.range_constexpr(self.num_m_tiles):
             bi: cutlass.Constexpr = mt * 4
             r0 = Int32(mt * 16) + gid
             r1 = r0 + Int32(8)
-            if r0 < rows:
+            if r0 < eff_rows:
                 dst0 = query_base + ((Int64(r0) * Int64(self.heads) + head) * Int64(576) + out_col) * Int64(2)
                 st_global_u32(dst0, pack_f32x2_to_bfloat2(acc[bi + 0], acc[bi + 1]))
-            if r1 < rows:
+            if r1 < eff_rows:
                 dst1 = query_base + ((Int64(r1) * Int64(self.heads) + head) * Int64(576) + out_col) * Int64(2)
                 st_global_u32(dst1, pack_f32x2_to_bfloat2(acc[bi + 2], acc[bi + 3]))
 
         if n_tile == Int32(0):
             _apply_tail_rope_rows(
                 q_raw_base, query_base, positions, inv_freq, head, self.heads,
-                Int32(0), rows, warp_idx, lane, 4, self.mrope_section,
+                Int32(0), eff_rows, warp_idx, lane, 4, self.mrope_section,
             )
 
 
@@ -1057,7 +1219,7 @@ class _Hy4QAbsorbMmaFused:
         return cute.struct(SharedStorage)
 
     @cute.jit
-    def __call__(
+    def _launch(
         self,
         q_raw: cute.Pointer,
         w_uk: cute.Pointer,
@@ -1066,6 +1228,7 @@ class _Hy4QAbsorbMmaFused:
         query: cute.Pointer,
         rows: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         a_t = cute.make_tensor(q_raw, cute.make_layout((rows, self.k, self.heads), stride=(self.a_row, 1, self.a_batch)))
         w_t = cute.make_tensor(w_uk, cute.make_layout((self.n, self.k, self.heads), stride=(self.k, 1, self.n * self.k)))
@@ -1082,10 +1245,29 @@ class _Hy4QAbsorbMmaFused:
             (self.tile_n, self.tile_k), num_multicast=1,
         )
         grid_m = (rows + Int32(self.tile_m - 1)) // Int32(self.tile_m)
-        self.kernel(
-            tma_tensor_a, tma_tensor_b, q_raw, positions, inv_freq, o_t,
-            tma_a, tma_b, s_a, s_b, tiled_mma, storage, rows,
-        ).launch(grid=(grid_m, self.n_tiles, self.heads), block=[self.num_threads, 1, 1], stream=stream, min_blocks_per_mp=1)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(
+                tma_tensor_a, tma_tensor_b, q_raw, positions, inv_freq, o_t,
+                tma_a, tma_b, s_a, s_b, tiled_mma, storage, rows,
+            ).launch(grid=(grid_m, self.n_tiles, self.heads), block=[self.num_threads, 1, 1], stream=stream, min_blocks_per_mp=1)
+        else:
+            self.kernel(
+                tma_tensor_a, tma_tensor_b, q_raw, positions, inv_freq, o_t,
+                tma_a, tma_b, s_a, s_b, tiled_mma, storage, rows, live_rows_ptr,
+            ).launch(grid=(grid_m, self.n_tiles, self.heads), block=[self.num_threads, 1, 1], stream=stream, min_blocks_per_mp=1)
+
+    @cute.jit
+    def __call__(
+        self,
+        q_raw: cute.Pointer,
+        w_uk: cute.Pointer,
+        positions: cute.Pointer,
+        inv_freq: cute.Pointer,
+        query: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self._launch(q_raw, w_uk, positions, inv_freq, query, rows, stream)
 
     @cute.kernel
     def kernel(
@@ -1103,9 +1285,14 @@ class _Hy4QAbsorbMmaFused:
         tiled_mma: cute.TiledMma,
         SharedStorage: cutlass.Constexpr,
         num_tokens: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         m_tile, n_tile, batch = cute.arch.block_idx()
+        eff_tokens = load_live_rows(num_tokens, live_rows_ptr) if cutlass.const_expr(live_rows_ptr is not None) else num_tokens
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(m_tile) * Int32(self.tile_m) >= eff_tokens:
+                exit_thread()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         lane = cute.arch.lane_idx()
         if warp_idx == 0:
@@ -1171,14 +1358,14 @@ class _Hy4QAbsorbMmaFused:
                 coord = coordinates[2 * pair]
                 token = m_tile * Int32(self.tile_m) + coord[0]
                 column = n_tile * Int32(self.tile_n) + coord[1]
-                if token < num_tokens:
+                if token < eff_tokens:
                     at = (Int64(token) * Int64(self.o_row) + Int64(batch) * Int64(self.o_batch) + Int64(column)) * Int64(2)
                     st_global_u32(base + at, pack_f32x2_to_bfloat2(acc[2 * pair], acc[2 * pair + 1]))
             if Int32(n_tile) == Int32(0):
                 row_start = Int32(m_tile) * Int32(self.tile_m)
                 row_end = row_start + Int32(self.tile_m)
-                if row_end > num_tokens:
-                    row_end = num_tokens
+                if row_end > eff_tokens:
+                    row_end = eff_tokens
                 _apply_tail_rope_rows(
                     Int64(q_raw_ptr.toint()), base, positions, inv_freq, Int64(batch), self.heads,
                     row_start, row_end, Int32(warp_idx), Int32(lane), self.num_compute_warps, self.mrope_section,
@@ -1211,6 +1398,30 @@ class _Hy4Tp1QAbsorb:
         )
 
     @cute.jit
+    def _launch(
+        self,
+        q_raw: cute.Pointer,
+        w_uk: cute.Pointer,
+        positions: cute.Pointer,
+        inv_freq: cute.Pointer,
+        query: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        # Use one uniform m16n8k16 MMA reduction order across all rows 1..4096 so
+        # decode (M=1) and speculative verify (M=2..64) match bitwise.
+        if rows > Int32(0):
+            if rows <= Int32(16):
+                self.mma16._launch(q_raw, w_uk, positions, inv_freq, query, rows, stream, live_rows_ptr=live_rows_ptr)
+            elif rows <= Int32(32):
+                self.mma32._launch(q_raw, w_uk, positions, inv_freq, query, rows, stream, live_rows_ptr=live_rows_ptr)
+            elif rows <= Int32(64):
+                self.mma64._launch(q_raw, w_uk, positions, inv_freq, query, rows, stream, live_rows_ptr=live_rows_ptr)
+            else:
+                self.mma_prefill._launch(q_raw, w_uk, positions, inv_freq, query, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(
         self,
         q_raw: cute.Pointer,
@@ -1221,17 +1432,7 @@ class _Hy4Tp1QAbsorb:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        # Use one uniform m16n8k16 MMA reduction order across all rows 1..4096 so
-        # decode (M=1) and speculative verify (M=2..64) match bitwise.
-        if rows > Int32(0):
-            if rows <= Int32(16):
-                self.mma16(q_raw, w_uk, positions, inv_freq, query, rows, stream)
-            elif rows <= Int32(32):
-                self.mma32(q_raw, w_uk, positions, inv_freq, query, rows, stream)
-            elif rows <= Int32(64):
-                self.mma64(q_raw, w_uk, positions, inv_freq, query, rows, stream)
-            else:
-                self.mma_prefill(q_raw, w_uk, positions, inv_freq, query, rows, stream)
+        self._launch(q_raw, w_uk, positions, inv_freq, query, rows, stream)
 
 
 # ---------------------------------------------------------------------------
@@ -1417,6 +1618,28 @@ class _Hy4SinkGateUvCoalescedMma:
         return cute.struct(Storage)
 
     @cute.jit
+    def _launch(
+        self,
+        attn: cute.Pointer,
+        w_uv: cute.Pointer,
+        gate: cute.Pointer,
+        lse: cute.Pointer,
+        sink: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(attn, w_uv, gate, lse, sink, out, rows).launch(
+                grid=(self.n_tiles, self.heads, 1), block=(self.num_threads, 1, 1), stream=stream
+            )
+        else:
+            self.kernel(attn, w_uv, gate, lse, sink, out, rows, live_rows_ptr).launch(
+                grid=(self.n_tiles, self.heads, 1), block=(self.num_threads, 1, 1), stream=stream
+            )
+
+    @cute.jit
     def __call__(
         self,
         attn: cute.Pointer,
@@ -1428,9 +1651,7 @@ class _Hy4SinkGateUvCoalescedMma:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(attn, w_uv, gate, lse, sink, out, rows).launch(
-            grid=(self.n_tiles, self.heads, 1), block=(self.num_threads, 1, 1), stream=stream
-        )
+        self._launch(attn, w_uv, gate, lse, sink, out, rows, stream)
 
     @cute.kernel
     def kernel(
@@ -1442,7 +1663,12 @@ class _Hy4SinkGateUvCoalescedMma:
         sink: cute.Pointer,
         out: cute.Pointer,
         rows: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        eff_rows = load_live_rows(rows, live_rows_ptr) if cutlass.const_expr(live_rows_ptr is not None) else rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if eff_rows <= Int32(0):
+                exit_thread()
         n_tile = Int32(cute.arch.block_idx()[0])
         head = Int64(cute.arch.block_idx()[1])
         tid = Int32(cute.arch.thread_idx()[0])
@@ -1459,7 +1685,7 @@ class _Hy4SinkGateUvCoalescedMma:
         sB_base = shared_ptr_to_u32(st.sB.data_ptr())
         sink_s = st.sink_s.get_tensor(cute.make_layout((self.tile_m,)))
 
-        if tid < rows:
+        if tid < eff_rows:
             rh = Int64(tid) * Int64(self.heads) + head
             sink_s[tid] = _fast_sigmoid(Float32(lse[rh]) - Float32(sink[head]))
 
@@ -1476,7 +1702,7 @@ class _Hy4SinkGateUvCoalescedMma:
         # Prime kt = 0: issue 256B coalesced weight loads + stage sA(kt=0).
         bw0 = _ld_stream(w_ptr0)
         bw1 = _ld_stream(w_ptr1)
-        total_vecs = rows * Int32(self.k_tile_vecs)
+        total_vecs = eff_rows * Int32(self.k_tile_vecs)
         v_idx = tid
         while v_idx < total_vecs:
             r = v_idx >> Int32(4)
@@ -1512,18 +1738,19 @@ class _Hy4SinkGateUvCoalescedMma:
             for ks in cutlass.range_constexpr(4):
                 b0, b1 = ldmatrix_m8n8x2_b16(cur_sb + sB_lane_off + Int32(ks * 32))
                 for mt in cutlass.range_constexpr(self.num_m_tiles):
-                    bi: cutlass.Constexpr = mt * 4
-                    a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
-                        sA_lane_base + Int32(mt * 16 * self.row_stride_bytes + ks * 32)
-                    )
-                    d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
-                        acc[bi + 0], acc[bi + 1], acc[bi + 2], acc[bi + 3],
-                        a0, a1, a2, a3, b0, b1,
-                    )
-                    acc[bi + 0] = d0
-                    acc[bi + 1] = d1
-                    acc[bi + 2] = d2
-                    acc[bi + 3] = d3
+                    if cutlass.const_expr(live_rows_ptr is None) or Int32(mt * 16) < eff_rows:
+                        bi: cutlass.Constexpr = mt * 4
+                        a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
+                            sA_lane_base + Int32(mt * 16 * self.row_stride_bytes + ks * 32)
+                        )
+                        d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
+                            acc[bi + 0], acc[bi + 1], acc[bi + 2], acc[bi + 3],
+                            a0, a1, a2, a3, b0, b1,
+                        )
+                        acc[bi + 0] = d0
+                        acc[bi + 1] = d1
+                        acc[bi + 2] = d2
+                        acc[bi + 3] = d3
 
             if cutlass.const_expr(kt < 3):
                 nxt_sb = sB_base + Int32(((kt + 1) & 1) * self.sb_stage_bytes)
@@ -1565,7 +1792,7 @@ class _Hy4SinkGateUvCoalescedMma:
                 p0, p1, p2, p3 = ld_shared_v4_f32(sB_base + red_off)
                 r0 = Int32(mt * 16) + gid
                 r1 = r0 + Int32(8)
-                if r0 < rows:
+                if r0 < eff_rows:
                     at0 = ((Int64(r0) * Int64(self.heads) + head) * Int64(256) + out_col) * Int64(2)
                     g_p = ld_global_nc_u32(gate_base + at0)
                     sc = sink_s[r0]
@@ -1575,7 +1802,7 @@ class _Hy4SinkGateUvCoalescedMma:
                         out_base + at0,
                         pack_f32x2_to_bfloat2((acc[bi + 0] + p0) * sc * s0, (acc[bi + 1] + p1) * sc * s1),
                     )
-                if r1 < rows:
+                if r1 < eff_rows:
                     at1 = ((Int64(r1) * Int64(self.heads) + head) * Int64(256) + out_col) * Int64(2)
                     g_p = ld_global_nc_u32(gate_base + at1)
                     sc = sink_s[r1]
@@ -1641,7 +1868,7 @@ class _Hy4SinkGateUvMmaFused:
         return cute.struct(SharedStorage)
 
     @cute.jit
-    def __call__(
+    def _launch(
         self,
         attn: cute.Pointer,
         w_uv: cute.Pointer,
@@ -1651,6 +1878,7 @@ class _Hy4SinkGateUvMmaFused:
         out: cute.Pointer,
         rows: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         a_t = cute.make_tensor(attn, cute.make_layout((rows, self.k, self.heads), stride=(self.a_row, 1, self.a_batch)))
         w_t = cute.make_tensor(w_uv, cute.make_layout((self.n, self.k, self.heads), stride=(self.k, 1, self.n * self.k)))
@@ -1667,10 +1895,30 @@ class _Hy4SinkGateUvMmaFused:
             (self.tile_n, self.tile_k), num_multicast=1,
         )
         grid_m = (rows + Int32(self.tile_m - 1)) // Int32(self.tile_m)
-        self.kernel(
-            tma_tensor_a, tma_tensor_b, gate, lse, sink, o_t,
-            tma_a, tma_b, s_a, s_b, tiled_mma, storage, rows,
-        ).launch(grid=(grid_m, self.n_tiles, self.heads), block=[self.num_threads, 1, 1], stream=stream, min_blocks_per_mp=1)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(
+                tma_tensor_a, tma_tensor_b, gate, lse, sink, o_t,
+                tma_a, tma_b, s_a, s_b, tiled_mma, storage, rows,
+            ).launch(grid=(grid_m, self.n_tiles, self.heads), block=[self.num_threads, 1, 1], stream=stream, min_blocks_per_mp=1)
+        else:
+            self.kernel(
+                tma_tensor_a, tma_tensor_b, gate, lse, sink, o_t,
+                tma_a, tma_b, s_a, s_b, tiled_mma, storage, rows, live_rows_ptr,
+            ).launch(grid=(grid_m, self.n_tiles, self.heads), block=[self.num_threads, 1, 1], stream=stream, min_blocks_per_mp=1)
+
+    @cute.jit
+    def __call__(
+        self,
+        attn: cute.Pointer,
+        w_uv: cute.Pointer,
+        gate: cute.Pointer,
+        lse: cute.Pointer,
+        sink: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self._launch(attn, w_uv, gate, lse, sink, out, rows, stream)
 
     @cute.kernel
     def kernel(
@@ -1688,9 +1936,14 @@ class _Hy4SinkGateUvMmaFused:
         tiled_mma: cute.TiledMma,
         SharedStorage: cutlass.Constexpr,
         num_tokens: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         m_tile, n_tile, batch = cute.arch.block_idx()
+        eff_tokens = load_live_rows(num_tokens, live_rows_ptr) if cutlass.const_expr(live_rows_ptr is not None) else num_tokens
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(m_tile) * Int32(self.tile_m) >= eff_tokens:
+                exit_thread()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         if warp_idx == 0:
             cpasync.prefetch_descriptor(tma_atom_a)
@@ -1754,7 +2007,7 @@ class _Hy4SinkGateUvMmaFused:
             if Int32(tidx) < Int32(self.tile_m):
                 tok_s = Int32(m_tile) * Int32(self.tile_m) + Int32(tidx)
                 sc_val = Float32(0.0)
-                if tok_s < num_tokens:
+                if tok_s < eff_tokens:
                     rh = Int64(tok_s) * Int64(self.heads) + Int64(batch)
                     lse_val = Float32(lse[rh])
                     sink_val = Float32(sink[Int64(batch)])
@@ -1769,7 +2022,7 @@ class _Hy4SinkGateUvMmaFused:
                 coord = coordinates[2 * pair]
                 token = m_tile * Int32(self.tile_m) + coord[0]
                 column = n_tile * Int32(self.tile_n) + coord[1]
-                if token < num_tokens:
+                if token < eff_tokens:
                     at = (Int64(token) * Int64(self.o_row) + Int64(batch) * Int64(self.o_batch) + Int64(column)) * Int64(2)
                     g_packed = ld_global_nc_u32(gate_base + at)
                     g0 = _bf16_lo(g_packed)
@@ -1807,6 +2060,31 @@ class _Hy4Tp1SinkGateUv:
         self.mma_prefill = _Hy4SinkGateUvMmaFused(heads=h, warp_m=4, warp_n=1, tile_n=64)
 
     @cute.jit
+    def _launch(
+        self,
+        attn: cute.Pointer,
+        w_uv: cute.Pointer,
+        gate: cute.Pointer,
+        lse: cute.Pointer,
+        sink: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        # Use one uniform 2-way K-split m16n8k16 MMA reduction order across all
+        # decode/verify widths (rows 1..64) so decode and verify match bitwise.
+        if rows > Int32(0):
+            if rows <= Int32(16):
+                self.mma16._launch(attn, w_uv, gate, lse, sink, out, rows, stream, live_rows_ptr=live_rows_ptr)
+            elif rows <= Int32(32):
+                self.mma32._launch(attn, w_uv, gate, lse, sink, out, rows, stream, live_rows_ptr=live_rows_ptr)
+            elif rows <= Int32(64):
+                self.mma64._launch(attn, w_uv, gate, lse, sink, out, rows, stream, live_rows_ptr=live_rows_ptr)
+            else:
+                self.mma_prefill._launch(attn, w_uv, gate, lse, sink, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(
         self,
         attn: cute.Pointer,
@@ -1818,17 +2096,7 @@ class _Hy4Tp1SinkGateUv:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        # Use one uniform 2-way K-split m16n8k16 MMA reduction order across all
-        # decode/verify widths (rows 1..64) so decode and verify match bitwise.
-        if rows > Int32(0):
-            if rows <= Int32(16):
-                self.mma16(attn, w_uv, gate, lse, sink, out, rows, stream)
-            elif rows <= Int32(32):
-                self.mma32(attn, w_uv, gate, lse, sink, out, rows, stream)
-            elif rows <= Int32(64):
-                self.mma64(attn, w_uv, gate, lse, sink, out, rows, stream)
-            else:
-                self.mma_prefill(attn, w_uv, gate, lse, sink, out, rows, stream)
+        self._launch(attn, w_uv, gate, lse, sink, out, rows, stream)
 
 
 # ---------------------------------------------------------------------------
@@ -1844,6 +2112,26 @@ class _Hy4GateMul:
         self.v_dim = v_dim
 
     @cute.jit
+    def _launch(
+        self,
+        uv: cute.Pointer,
+        gate: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(uv, gate, out).launch(
+                grid=(rows, self.heads, 1), block=(self.v_dim, 1, 1), stream=stream
+            )
+        else:
+            if rows > Int32(0):
+                self.kernel(uv, gate, out, rows, live_rows_ptr).launch(
+                    grid=(rows, self.heads, 1), block=(self.v_dim, 1, 1), stream=stream
+                )
+
+    @cute.jit
     def __call__(
         self,
         uv: cute.Pointer,
@@ -1852,12 +2140,20 @@ class _Hy4GateMul:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(uv, gate, out).launch(
-            grid=(rows, self.heads, 1), block=(self.v_dim, 1, 1), stream=stream
-        )
+        self._launch(uv, gate, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, uv: cute.Pointer, gate: cute.Pointer, out: cute.Pointer):
+    def kernel(
+        self,
+        uv: cute.Pointer,
+        gate: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         row = Int64(cute.arch.block_idx()[0])
         head = Int64(cute.arch.block_idx()[1])
         d = Int64(cute.arch.thread_idx()[0])
@@ -1878,6 +2174,25 @@ class _Hy4GateUv:
         self.mul = _Hy4GateMul(g.heads, 256)
 
     @cute.jit
+    def _launch(
+        self,
+        attn: cute.Pointer,
+        w_uv: cute.Pointer,
+        gate: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.uv(attn, w_uv, out, rows, stream)
+            self.mul(out, gate, out, rows, stream)
+        else:
+            if rows > Int32(0):
+                self.uv(attn, w_uv, out, rows, stream, live_rows_ptr=live_rows_ptr)
+                self.mul._launch(out, gate, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(
         self,
         attn: cute.Pointer,
@@ -1887,8 +2202,7 @@ class _Hy4GateUv:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        self.uv(attn, w_uv, out, rows, stream)
-        self.mul(out, gate, out, rows, stream)
+        self._launch(attn, w_uv, gate, out, rows, stream)
 
 
 @dataclass(frozen=True)
@@ -1921,6 +2235,7 @@ class _Hy4DsaPartial:
         qk_f16: bool | None = None,
         reg_q: bool | None = None,
         stages_override: int | None = None,
+        live_rows: bool = False,
     ):
         self.g = g
         self.begin = int(head_begin)
@@ -1964,7 +2279,8 @@ class _Hy4DsaPartial:
             self.smem = make_smem_layout(query_tile=1, fp8=False, heads_per_tile=heads_per_tile)
             chunks_total = (2048 + self.smem.candidates_per_chunk - 1) // self.smem.candidates_per_chunk
             self.chunks_per_split = (chunks_total + self.splits - 1) // self.splits
-            self.forward = DenseMlaForwardKernel(
+            forward_cls = _LiveDenseMlaForwardKernel if live_rows else DenseMlaForwardKernel
+            self.forward = forward_cls(
                 layout=self.smem,
                 page_size=1,
                 num_heads=self.heads,
@@ -1998,6 +2314,9 @@ class _Hy4DsaPartial:
         page_table_width: Int64,
         active_splits: Int32,
         stream: cuda.CUstream,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         g, h, s = self.g, self.heads, self.splits
         # Partial kernels only write base-2 partial_lse when active_splits > 1;
@@ -2024,31 +2343,58 @@ class _Hy4DsaPartial:
         scale_log2 = Float32(g.softmax_scale * math.log2(math.e))
         if cutlass.const_expr(self.use_fast_i8):
             if rows > Int32(0):
-                self.forward(
+                self.forward._launch(
                     query, kv_cache, table, lengths, cu, out, lo, po, pl,
                     scale_log2, page_table_width, rows, rows, splits, stream,
+                    total_rows=total_rows, row_offset=row_offset, live_rows_ptr=live_rows_ptr,
                 )
-                self.merge(po, pl, out, lo, rows, splits, stream)
+                self.merge._launch(
+                    po, pl, out, lo, rows, splits, stream,
+                    total_rows=total_rows, row_offset=row_offset, live_rows_ptr=live_rows_ptr,
+                )
         else:
             q = cute.make_tensor(
                 cute.recast_ptr(query + Int64(self.begin * 576), dtype=cutlass.Uint8),
                 cute.make_layout((1,)),
             )
             kv = cute.make_tensor(cute.recast_ptr(kv_cache, dtype=cutlass.Uint8), cute.make_layout((1,)))
-            self.forward(
-                q, kv, table, lengths, cu, out, lo, po, pl, lo, lo,
-                scale_log2,
-                Int64(g.heads * 576 * 2),
-                Int64(576 * 2),
-                Int64(g.record_bytes),
-                Int64(g.record_bytes),
-                page_table_width,
-                rows,
-                rows,
-                splits,
-                stream,
-            )
-            self.merge(po, pl, attn, lse, rows, splits, stream)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.forward(
+                    q, kv, table, lengths, cu, out, lo, po, pl, lo, lo,
+                    scale_log2,
+                    Int64(g.heads * 576 * 2),
+                    Int64(576 * 2),
+                    Int64(g.record_bytes),
+                    Int64(g.record_bytes),
+                    page_table_width,
+                    rows,
+                    rows,
+                    splits,
+                    stream,
+                )
+                self.merge(po, pl, attn, lse, rows, splits, stream)
+            else:
+                if rows > Int32(0):
+                    self.forward(
+                        q, kv, table, lengths, cu, out, lo, po, pl, lo, lo,
+                        scale_log2,
+                        Int64(g.heads * 576 * 2),
+                        Int64(576 * 2),
+                        Int64(g.record_bytes),
+                        Int64(g.record_bytes),
+                        page_table_width,
+                        rows,
+                        rows,
+                        splits,
+                        total_rows,
+                        row_offset,
+                        live_rows_ptr,
+                        stream,
+                    )
+                    self.merge._launch(
+                        po, pl, attn, lse, rows, splits, stream,
+                        total_rows=total_rows, row_offset=row_offset, live_rows_ptr=live_rows_ptr,
+                    )
 
 
 class _Hy4DsaPartialChunks(_Hy4DsaPartial):
@@ -2067,6 +2413,7 @@ class _Hy4DsaPartialChunks(_Hy4DsaPartial):
         qk_f16: bool | None = None,
         reg_q: bool | None = None,
         stages_override: int | None = None,
+        live_rows: bool = False,
     ):
         self.row_chunk_size = min(int(max_rows), int(row_chunk_size))
         super().__init__(
@@ -2080,6 +2427,7 @@ class _Hy4DsaPartialChunks(_Hy4DsaPartial):
             qk_f16=qk_f16,
             reg_q=reg_q,
             stages_override=stages_override,
+            live_rows=live_rows,
         )
 
     def scratch_bytes(self, rows: int) -> int:
@@ -2089,6 +2437,60 @@ class _Hy4DsaPartialChunks(_Hy4DsaPartial):
             num_splits=self.splits,
             row_chunk_size=self.row_chunk_size,
         )
+
+    @cute.jit
+    def _launch(
+        self,
+        query: cute.Pointer,
+        kv_cache: cute.Pointer,
+        page_table: cute.Pointer,
+        cache_seqlens: cute.Pointer,
+        cu_seqlens_q: cute.Pointer,
+        attn: cute.Pointer,
+        lse: cute.Pointer,
+        scratch: cute.Pointer,
+        rows: Int32,
+        page_table_width: Int64,
+        active_splits: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        for first in cutlass.range(0, rows, self.row_chunk_size):
+            count = min(Int32(self.row_chunk_size), rows - first)
+            row = Int64(first)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.run_partial(
+                    query + row * Int64(self.g.heads * 576),
+                    kv_cache,
+                    page_table + row * page_table_width,
+                    cache_seqlens + row,
+                    cu_seqlens_q,
+                    attn + row * Int64(self.heads * 512),
+                    lse + row * Int64(self.heads),
+                    scratch,
+                    count,
+                    page_table_width,
+                    active_splits,
+                    stream,
+                )
+            else:
+                self.run_partial(
+                    query + row * Int64(self.g.heads * 576),
+                    kv_cache,
+                    page_table + row * page_table_width,
+                    cache_seqlens + row,
+                    cu_seqlens_q,
+                    attn + row * Int64(self.heads * 512),
+                    lse + row * Int64(self.heads),
+                    scratch,
+                    count,
+                    page_table_width,
+                    active_splits,
+                    stream,
+                    total_rows=rows,
+                    row_offset=Int32(first),
+                    live_rows_ptr=live_rows_ptr,
+                )
 
     @cute.jit
     def __call__(
@@ -2106,23 +2508,10 @@ class _Hy4DsaPartialChunks(_Hy4DsaPartial):
         active_splits: Int32,
         stream: cuda.CUstream,
     ):
-        for first in cutlass.range(0, rows, self.row_chunk_size):
-            count = min(Int32(self.row_chunk_size), rows - first)
-            row = Int64(first)
-            self.run_partial(
-                query + row * Int64(self.g.heads * 576),
-                kv_cache,
-                page_table + row * page_table_width,
-                cache_seqlens + row,
-                cu_seqlens_q,
-                attn + row * Int64(self.heads * 512),
-                lse + row * Int64(self.heads),
-                scratch,
-                count,
-                page_table_width,
-                active_splits,
-                stream,
-            )
+        self._launch(
+            query, kv_cache, page_table, cache_seqlens, cu_seqlens_q, attn, lse, scratch,
+            rows, page_table_width, active_splits, stream,
+        )
 
 
 @cute.jit
@@ -2381,6 +2770,49 @@ class _Hy4Fp8MlaForward:
         return cute.struct(Storage)
 
     @cute.jit
+    def _launch(
+        self,
+        query: cute.Pointer,
+        kv_cache: cute.Pointer,
+        page_table: cute.Tensor,
+        cache_seqlens: cute.Tensor,
+        cu_seqlens_q: cute.Tensor,
+        output: cute.Tensor,
+        final_lse: cute.Tensor,
+        partial_output: cute.Tensor,
+        partial_lse: cute.Tensor,
+        sm_scale_log2: Float32,
+        page_table_width: Int64,
+        rows: Int32,
+        batch: Int32,
+        eff_splits: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(
+                query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
+                output, final_lse, partial_output, partial_lse,
+                sm_scale_log2, page_table_width, batch, eff_splits,
+            ).launch(
+                grid=(rows, self.head_tiles, eff_splits),
+                block=(288, 1, 1),
+                min_blocks_per_mp=1,
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
+                output, final_lse, partial_output, partial_lse,
+                sm_scale_log2, page_table_width, batch, eff_splits, rows, live_rows_ptr,
+            ).launch(
+                grid=(rows, self.head_tiles, eff_splits),
+                block=(288, 1, 1),
+                min_blocks_per_mp=1,
+                stream=stream,
+            )
+
+    @cute.jit
     def __call__(
         self,
         query: cute.Pointer,
@@ -2399,15 +2831,10 @@ class _Hy4Fp8MlaForward:
         eff_splits: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(
+        self._launch(
             query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
             output, final_lse, partial_output, partial_lse,
-            sm_scale_log2, page_table_width, batch, eff_splits,
-        ).launch(
-            grid=(rows, self.head_tiles, eff_splits),
-            block=(288, 1, 1),
-            min_blocks_per_mp=1,
-            stream=stream,
+            sm_scale_log2, page_table_width, rows, batch, eff_splits, stream,
         )
 
     @cute.jit
@@ -2518,7 +2945,12 @@ class _Hy4Fp8MlaForward:
         page_table_width: Int64,
         batch: Int32,
         eff_splits: Int32,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
         warp_id = tid >> Int32(5)
@@ -4003,6 +4435,26 @@ class _Hy4MergeKernel:
         return cute.struct(Storage)
 
     @cute.jit
+    def _launch(
+        self,
+        partial_output: cute.Tensor,
+        partial_lse: cute.Tensor,
+        output: cute.Tensor,
+        final_lse: cute.Tensor,
+        active_splits: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(partial_output, partial_lse, output, final_lse, active_splits).launch(
+                grid=(output.shape[0], output.shape[1], 1), block=(128, 1, 1), stream=stream
+            )
+        else:
+            self.kernel(
+                partial_output, partial_lse, output, final_lse, active_splits, Int32(output.shape[0]), live_rows_ptr
+            ).launch(grid=(output.shape[0], output.shape[1], 1), block=(128, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(
         self,
         partial_output: cute.Tensor,
@@ -4012,9 +4464,7 @@ class _Hy4MergeKernel:
         active_splits: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(partial_output, partial_lse, output, final_lse, active_splits).launch(
-            grid=(output.shape[0], output.shape[1], 1), block=(128, 1, 1), stream=stream
-        )
+        self._launch(partial_output, partial_lse, output, final_lse, active_splits, stream)
 
     @cute.kernel
     def kernel(
@@ -4024,7 +4474,12 @@ class _Hy4MergeKernel:
         output: cute.Tensor,
         final_lse: cute.Tensor,
         active_splits: Int32,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         thread = Int32(cute.arch.thread_idx()[0])
         lane = thread & Int32(31)
         warp_id = thread >> Int32(5)
@@ -4382,6 +4837,66 @@ class _Hy4I8MlaForward:
         return cute.struct(StorageSmemQ)
 
     @cute.jit
+    def _launch(
+        self,
+        query: cute.Pointer,
+        kv_cache: cute.Pointer,
+        page_table: cute.Tensor,
+        cache_seqlens: cute.Tensor,
+        cu_seqlens_q: cute.Tensor,
+        output: cute.Tensor,
+        final_lse: cute.Tensor,
+        partial_output: cute.Tensor,
+        partial_lse: cute.Tensor,
+        sm_scale_log2: Float32,
+        page_table_width: Int64,
+        rows: Int32,
+        batch: Int32,
+        eff_splits: Int32,
+        stream: cuda.CUstream,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(
+                query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
+                output, final_lse, partial_output, partial_lse,
+                sm_scale_log2, page_table_width, batch, eff_splits,
+            ).launch(
+                grid=(rows, self.head_tiles, eff_splits),
+                block=(self.num_threads, 1, 1),
+                min_blocks_per_mp=(2 if (self.reg_q and not self.use_warp8_tma) else 1),
+                stream=stream,
+            )
+        else:
+            if cutlass.const_expr(row_offset is None):
+                self.kernel(
+                    query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
+                    output, final_lse, partial_output, partial_lse,
+                    sm_scale_log2, page_table_width, batch, eff_splits,
+                    None, None, live_rows_ptr,
+                ).launch(
+                    grid=(rows, self.head_tiles, eff_splits),
+                    block=(self.num_threads, 1, 1),
+                    min_blocks_per_mp=(2 if (self.reg_q and not self.use_warp8_tma) else 1),
+                    stream=stream,
+                )
+            else:
+                tot = rows if cutlass.const_expr(total_rows is None) else total_rows
+                self.kernel(
+                    query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
+                    output, final_lse, partial_output, partial_lse,
+                    sm_scale_log2, page_table_width, batch, eff_splits,
+                    tot, row_offset, live_rows_ptr,
+                ).launch(
+                    grid=(rows, self.head_tiles, eff_splits),
+                    block=(self.num_threads, 1, 1),
+                    min_blocks_per_mp=(2 if (self.reg_q and not self.use_warp8_tma) else 1),
+                    stream=stream,
+                )
+
+    @cute.jit
     def __call__(
         self,
         query: cute.Pointer,
@@ -4400,15 +4915,10 @@ class _Hy4I8MlaForward:
         eff_splits: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(
+        self._launch(
             query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
             output, final_lse, partial_output, partial_lse,
-            sm_scale_log2, page_table_width, batch, eff_splits,
-        ).launch(
-            grid=(rows, self.head_tiles, eff_splits),
-            block=(self.num_threads, 1, 1),
-            min_blocks_per_mp=(2 if (self.reg_q and not self.use_warp8_tma) else 1),
-            stream=stream,
+            sm_scale_log2, page_table_width, rows, batch, eff_splits, stream,
         )
 
     @cute.jit
@@ -5936,6 +6446,7 @@ class _Hy4I8MlaForward:
         acc_frag,
         gmax_frag,
         gsum_frag,
+        q_scale_addr: Int32 | None = None,
     ):
         """Decoupled 9-warp FP16-QK chunk with 1-copy scaled `sm_p` + optional 32-head K-sharing."""
         gid = lane >> Int32(2)
@@ -6057,8 +6568,16 @@ class _Hy4I8MlaForward:
                 ks1 = cvt_f16_bits_to_f32((sc1_tup[sw_i] >> Uint32(sw_sh)) & Uint32(0xFFFF))
                 qkl0, qkl1, qkl2, qkl3 = qkl0 + t0 * ks0, qkl1 + t1 * ks1, qkl2 + t2 * ks0, qkl3 + t3 * ks1
                 ekl0, ekl1, ekl2, ekl3 = ekl0 + e0 * ks0, ekl1 + e1 * ks1, ekl2 + e2 * ks0, ekl3 + e3 * ks1
-            qkl0, qkl1, qkl2, qkl3 = qkl0 * qs0, qkl1 * qs0, qkl2 * qs1, qkl3 * qs1
-            ekl0, ekl1, ekl2, ekl3 = ekl0 * qs2, ekl1 * qs2, ekl2 * qs3, ekl3 * qs3
+            if cutlass.const_expr(q_scale_addr is not None):
+                s0 = ld_shared_f32(q_scale_addr + gid * Int32(4))
+                s1 = ld_shared_f32(q_scale_addr + (gid + Int32(8)) * Int32(4))
+                qkl0, qkl1, qkl2, qkl3 = qkl0 * s0, qkl1 * s0, qkl2 * s1, qkl3 * s1
+                s2 = ld_shared_f32(q_scale_addr + (Int32(16) + gid) * Int32(4))
+                s3 = ld_shared_f32(q_scale_addr + (Int32(24) + gid) * Int32(4))
+                ekl0, ekl1, ekl2, ekl3 = ekl0 * s2, ekl1 * s2, ekl2 * s3, ekl3 * s3
+            else:
+                qkl0, qkl1, qkl2, qkl3 = qkl0 * qs0, qkl1 * qs0, qkl2 * qs1, qkl3 * qs1
+                ekl0, ekl1, ekl2, ekl3 = ekl0 * qs2, ekl1 * qs2, ekl2 * qs3, ekl3 * qs3
 
             rope_row_addr = cand_row_addr + Int32(self.kv_layout.rope_payload_offset)
             q_rope_0 = q_rope_addr + a_row * Int32(128)
@@ -6412,7 +6931,20 @@ class _Hy4I8MlaForward:
         page_table_width: Int64,
         batch: Int32,
         eff_splits: Int32,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            eff_cap = Int32(cute.arch.grid_dim()[0]) if cutlass.const_expr(total_rows is None) else total_rows
+            eff_qrow = (
+                Int32(cute.arch.block_idx()[0])
+                if cutlass.const_expr(row_offset is None)
+                else (row_offset + Int32(cute.arch.block_idx()[0]))
+            )
+            eff_live = cute.arch.make_warp_uniform(load_live_rows(eff_cap, live_rows_ptr))
+            if eff_qrow >= eff_live:
+                _exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
         warp_id = tid >> Int32(5)
@@ -6586,10 +7118,11 @@ class _Hy4I8MlaForward:
                 if cutlass.const_expr(self.qk_f16):
                     qk_group_q = warp_id >> Int32(2)
                     if cutlass.const_expr(self.qk_kshare):
-                        qs0 = ld_shared_f32(q_scale_addr + gid * Int32(4))
-                        qs1 = ld_shared_f32(q_scale_addr + (gid + Int32(8)) * Int32(4))
-                        qs2 = ld_shared_f32(q_scale_addr + (Int32(16) + gid) * Int32(4))
-                        qs3 = ld_shared_f32(q_scale_addr + (Int32(24) + gid) * Int32(4))
+                        if cutlass.const_expr(live_rows_ptr is None):
+                            qs0 = ld_shared_f32(q_scale_addr + gid * Int32(4))
+                            qs1 = ld_shared_f32(q_scale_addr + (gid + Int32(8)) * Int32(4))
+                            qs2 = ld_shared_f32(q_scale_addr + (Int32(16) + gid) * Int32(4))
+                            qs3 = ld_shared_f32(q_scale_addr + (Int32(24) + gid) * Int32(4))
                     else:
                         hg_q = qk_group_q if cutlass.const_expr(self.n_hg == 2) else Int32(0)
                         qs0 = ld_shared_f32(q_scale_addr + (hg_q * Int32(16) + gid) * Int32(4))
@@ -6610,11 +7143,24 @@ class _Hy4I8MlaForward:
                     cute.arch.mbarrier_wait(mbar_base + cons_slot, phase=cons_phase)
                     kv_buf = kv_base_addr + cons_slot * kv_stage_bytes
                     if cutlass.const_expr(self.qk_f16):
-                        self._compute_chunk_9w_f16(
-                            kv_buf, q_nope_addr, q_rope_addr, sm_p_addr, qk_part_addr,
-                            reduce_addr, tok_mask_base_addr, sm_scale_log2, warp_id, lane, cons_slot,
-                            qs0, qs1, qs2, qs3, acc_frag, gmax_frag, gsum_frag,
-                        )
+                        if cutlass.const_expr(live_rows_ptr is not None and self.qk_kshare):
+                            self._compute_chunk_9w_f16(
+                                kv_buf, q_nope_addr,
+                                q_nope_addr + Int32(self.qr_off),
+                                q_nope_addr + Int32(self.smp_off),
+                                qk_part_addr,
+                                qk_part_addr + Int32(self.red_off),
+                                qk_part_addr + Int32(self.tm_off),
+                                sm_scale_log2, warp_id, lane, cons_slot,
+                                qs0, qs1, qs2, qs3, acc_frag, gmax_frag, gsum_frag,
+                                qk_part_addr + Int32(self.qs_off),
+                            )
+                        else:
+                            self._compute_chunk_9w_f16(
+                                kv_buf, q_nope_addr, q_rope_addr, sm_p_addr, qk_part_addr,
+                                reduce_addr, tok_mask_base_addr, sm_scale_log2, warp_id, lane, cons_slot,
+                                qs0, qs1, qs2, qs3, acc_frag, gmax_frag, gsum_frag,
+                            )
                     else:
                         self._compute_chunk_9w(
                             kv_buf, q_nope_addr,
@@ -6845,6 +7391,36 @@ class _Hy4I8MergeKernel:
             raise ValueError(f"_Hy4I8MergeKernel expects value_dim=512, got {self.value_dim}")
 
     @cute.jit
+    def _launch(
+        self,
+        partial_output: cute.Tensor,
+        partial_lse: cute.Tensor,
+        output: cute.Tensor,
+        final_lse: cute.Tensor,
+        rows: Int32,
+        active_splits: Int32,
+        stream: cuda.CUstream,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if rows > Int32(0):
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(partial_output, partial_lse, output, final_lse, active_splits).launch(
+                    grid=(rows, self.heads, 1), block=(128, 1, 1), stream=stream
+                )
+            else:
+                tot = rows if cutlass.const_expr(total_rows is None) else total_rows
+                if cutlass.const_expr(row_offset is None):
+                    self.kernel(
+                        partial_output, partial_lse, output, final_lse, active_splits, tot, None, live_rows_ptr
+                    ).launch(grid=(rows, self.heads, 1), block=(128, 1, 1), stream=stream)
+                else:
+                    self.kernel(
+                        partial_output, partial_lse, output, final_lse, active_splits, tot, row_offset, live_rows_ptr
+                    ).launch(grid=(rows, self.heads, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(
         self,
         partial_output: cute.Tensor,
@@ -6855,10 +7431,7 @@ class _Hy4I8MergeKernel:
         active_splits: Int32,
         stream: cuda.CUstream,
     ):
-        if rows > Int32(0):
-            self.kernel(partial_output, partial_lse, output, final_lse, active_splits).launch(
-                grid=(rows, self.heads, 1), block=(128, 1, 1), stream=stream
-            )
+        self._launch(partial_output, partial_lse, output, final_lse, rows, active_splits, stream)
 
     @cute.kernel
     def kernel(
@@ -6868,7 +7441,18 @@ class _Hy4I8MergeKernel:
         output: cute.Tensor,
         final_lse: cute.Tensor,
         active_splits: Int32,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            eff_q = (
+                Int32(cute.arch.block_idx()[0])
+                if cutlass.const_expr(row_offset is None)
+                else (row_offset + Int32(cute.arch.block_idx()[0]))
+            )
+            if eff_q >= load_live_rows(total_rows, live_rows_ptr):
+                exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
         query = Int32(cute.arch.block_idx()[0])
@@ -7006,6 +7590,7 @@ class _Hy4Attention:
         stages_override: int | None = None,
         reg_q: bool | None = None,
         max_swa_splits: int | None = None,
+        live_rows: bool = False,
     ):
         self.g = g
         self.page_size = int(page_size)
@@ -7018,6 +7603,7 @@ class _Hy4Attention:
             and self.page_size == 64
             and self.splits == 1
             and g.kv_layout.content_fmt == "i8"
+            and not live_rows
         )
         self.use_i8_decode_fast = (
             self.use_fast_fp8
@@ -7130,7 +7716,9 @@ class _Hy4Attention:
             self.merge = _Hy4MergeKernel(num_splits=self.splits, value_dim=512) if self.splits > 1 else None
         else:
             self.smem = hy4_dense_mla_layout(g, rows, mode=mode)
-            self.forward = DenseMlaForwardKernel(
+            forward_cls = _LiveDenseMlaForwardKernel if live_rows else DenseMlaForwardKernel
+            merge_cls = _LiveDenseMlaMergeKernel if live_rows else DenseMlaMergeKernel
+            self.forward = forward_cls(
                 layout=self.smem,
                 page_size=self.page_size,
                 num_heads=g.heads,
@@ -7147,10 +7735,10 @@ class _Hy4Attention:
                 dynamic_split_chunks=True,
                 singleton_requests=(self.page_size == 1),
             )
-            self.merge = DenseMlaMergeKernel(num_splits=self.splits, value_dim=512) if self.splits > 1 else None
+            self.merge = merge_cls(num_splits=self.splits, value_dim=512) if self.splits > 1 else None
 
     @cute.jit
-    def __call__(
+    def _launch(
         self,
         query: cute.Pointer,
         kv_cache: cute.Pointer,
@@ -7165,6 +7753,7 @@ class _Hy4Attention:
         page_table_width: Int64,
         active_splits: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         g = self.g
         table = cute.make_tensor(page_table, cute.make_layout((Int64(batch) * page_table_width,)))
@@ -7215,18 +7804,23 @@ class _Hy4Attention:
                 if eff < Int32(1):
                     eff = Int32(1)
                 if cutlass.const_expr(self.i8_has_h32):
-                    self.i8_fwd_h32(
+                    self.i8_fwd_h32._launch(
                         query, kv_cache, table, lengths, cu, out, lse_out, po, pl,
                         scale_log2, page_table_width, rows, batch, eff, stream,
+                        live_rows_ptr=live_rows_ptr,
                     )
                 else:
-                    self.i8_fwd_h16(
+                    self.i8_fwd_h16._launch(
                         query, kv_cache, table, lengths, cu, out, lse_out, po, pl,
                         scale_log2, page_table_width, rows, batch, eff, stream,
+                        live_rows_ptr=live_rows_ptr,
                     )
                 if cutlass.const_expr(self.splits > 1):
                     if eff > Int32(1):
-                        self.i8_merge(po, pl, out, lse_out, rows, eff, stream)
+                        self.i8_merge._launch(
+                            po, pl, out, lse_out, rows, eff, stream,
+                            live_rows_ptr=live_rows_ptr,
+                        )
         elif cutlass.const_expr(self.use_fast_fp8):
             if rows > Int32(0):
                 if cutlass.const_expr(self.page_size == 1):
@@ -7239,18 +7833,20 @@ class _Hy4Attention:
                     if eff < Int32(1):
                         eff = Int32(1)
                     if cutlass.const_expr(self.has_h32):
-                        self.fwd_h32(
+                        self.fwd_h32._launch(
                             query, kv_cache, table, lengths, cu, out, lse_out, po, pl,
                             scale_log2, page_table_width, rows, batch, eff, stream,
+                            live_rows_ptr=live_rows_ptr,
                         )
                     else:
-                        self.fwd_h16(
+                        self.fwd_h16._launch(
                             query, kv_cache, table, lengths, cu, out, lse_out, po, pl,
                             scale_log2, page_table_width, rows, batch, eff, stream,
+                            live_rows_ptr=live_rows_ptr,
                         )
                     if cutlass.const_expr(self.splits > 1):
                         if eff > Int32(1):
-                            self.merge(po, pl, out, lse_out, eff, stream)
+                            self.merge._launch(po, pl, out, lse_out, eff, stream, live_rows_ptr=live_rows_ptr)
                 else:
                     # SWA-512 (page_size=64): decode (splits>1) or extend (splits=1).
                     if cutlass.const_expr(self.splits > 1):
@@ -7262,72 +7858,258 @@ class _Hy4Attention:
                             eff = Int32(max_swa_splits)
                         if eff < Int32(1):
                             eff = Int32(1)
-                        self.fwd_h16(
+                        self.fwd_h16._launch(
                             query, kv_cache, table, lengths, cu, out, lse_out, po, pl,
                             scale_log2, page_table_width, rows, batch, eff, stream,
+                            live_rows_ptr=live_rows_ptr,
                         )
                         if eff > Int32(1):
-                            self.merge(po, pl, out, lse_out, eff, stream)
+                            self.merge._launch(po, pl, out, lse_out, eff, stream, live_rows_ptr=live_rows_ptr)
                     else:
                         # SWA extend uses one static reduction order for every batch
                         # width. Selecting on live rows changes QK accumulation
                         # (h16 split-K versus h32 unsplit) for identical requests.
                         if cutlass.const_expr(self.has_h32):
-                            self.fwd_h32(
+                            self.fwd_h32._launch(
                                 query, kv_cache, table, lengths, cu, out, lse_out, po, pl,
                                 scale_log2, page_table_width, rows, batch, Int32(1), stream,
+                                live_rows_ptr=live_rows_ptr,
                             )
                         else:
-                            self.fwd_h16(
+                            self.fwd_h16._launch(
                                 query, kv_cache, table, lengths, cu, out, lse_out, po, pl,
                                 scale_log2, page_table_width, rows, batch, Int32(1), stream,
+                                live_rows_ptr=live_rows_ptr,
                             )
         else:
             q = cute.make_tensor(cute.recast_ptr(query, dtype=Uint8), cute.make_layout((1,)))
             kv = cute.make_tensor(cute.recast_ptr(kv_cache, dtype=Uint8), cute.make_layout((1,)))
-            self.forward(
-                q, kv, table, lengths, cu, out, lse_out, po, pl, lse_out, lse_out,
-                scale_log2, Int64(g.heads * 576 * 2), Int64(576 * 2),
-                Int64(self.page_size * g.record_bytes), Int64(g.record_bytes),
-                page_table_width, rows, batch, active_splits, stream,
-            )
-            if cutlass.const_expr(self.splits > 1):
-                if active_splits > Int32(1):
-                    self.merge(po, pl, out, lse_out, active_splits, stream)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.forward(
+                    q, kv, table, lengths, cu, out, lse_out, po, pl, lse_out, lse_out,
+                    scale_log2, Int64(g.heads * 576 * 2), Int64(576 * 2),
+                    Int64(self.page_size * g.record_bytes), Int64(g.record_bytes),
+                    page_table_width, rows, batch, active_splits, stream,
+                )
+                if cutlass.const_expr(self.splits > 1):
+                    if active_splits > Int32(1):
+                        self.merge(po, pl, out, lse_out, active_splits, stream)
+            else:
+                if rows > Int32(0):
+                    self.forward(
+                        q, kv, table, lengths, cu, out, lse_out, po, pl, lse_out, lse_out,
+                        scale_log2, Int64(g.heads * 576 * 2), Int64(576 * 2),
+                        Int64(self.page_size * g.record_bytes), Int64(g.record_bytes),
+                        page_table_width, rows, batch, active_splits,
+                        rows, Int32(0), live_rows_ptr, stream,
+                    )
+                    if cutlass.const_expr(self.splits > 1):
+                        if active_splits > Int32(1):
+                            self.merge(
+                                po, pl, out, lse_out, active_splits,
+                                rows, Int32(0), live_rows_ptr, stream,
+                            )
+
+    @cute.jit
+    def __call__(
+        self,
+        query: cute.Pointer,
+        kv_cache: cute.Pointer,
+        page_table: cute.Pointer,
+        cache_seqlens: cute.Pointer,
+        cu_seqlens_q: cute.Pointer,
+        attn: cute.Pointer,
+        lse: cute.Pointer,
+        scratch: cute.Pointer,
+        rows: Int32,
+        batch: Int32,
+        page_table_width: Int64,
+        active_splits: Int32,
+        stream: cuda.CUstream,
+    ):
+        self._launch(
+            query, kv_cache, page_table, cache_seqlens, cu_seqlens_q, attn, lse, scratch,
+            rows, batch, page_table_width, active_splits, stream,
+        )
 
 
-def compile_hy4_mla_rank_norm_pack_aot(g: Hy4MlaGeometry):
+class _Hy4RankNormPackLive:
+    def __init__(self, inner: _Hy4RankNormPack):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        q_a: cute.Pointer,
+        kv_a: cute.Pointer,
+        q_norm: cute.Pointer,
+        kv_norm: cute.Pointer,
+        slots: cute.Pointer,
+        positions: cute.Pointer,
+        inv_freq: cute.Pointer,
+        q_resid: cute.Pointer,
+        kv_cache: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            q_a, kv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, kv_cache,
+            rows, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
+class _Hy4QAbsorbLive:
+    def __init__(self, inner):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        q_raw: cute.Pointer,
+        w_uk: cute.Pointer,
+        positions: cute.Pointer,
+        inv_freq: cute.Pointer,
+        query: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(q_raw, w_uk, positions, inv_freq, query, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _Hy4SinkGateUvLive:
+    def __init__(self, inner):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        attn: cute.Pointer,
+        w_uv: cute.Pointer,
+        gate: cute.Pointer,
+        lse: cute.Pointer,
+        sink: cute.Pointer,
+        out: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(attn, w_uv, gate, lse, sink, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _Hy4GateUvLive:
+    def __init__(self, inner: _Hy4GateUv):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        attn: cute.Pointer,
+        w_uv: cute.Pointer,
+        gate: cute.Pointer,
+        out: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(attn, w_uv, gate, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _Hy4DsaPartialChunksLive:
+    def __init__(self, inner: _Hy4DsaPartialChunks):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        query: cute.Pointer,
+        kv_cache: cute.Pointer,
+        page_table: cute.Pointer,
+        cache_seqlens: cute.Pointer,
+        cu_seqlens_q: cute.Pointer,
+        attn: cute.Pointer,
+        lse: cute.Pointer,
+        scratch: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        page_table_width: Int64,
+        active_splits: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            query, kv_cache, page_table, cache_seqlens, cu_seqlens_q, attn, lse, scratch,
+            rows, page_table_width, active_splits, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
+class _Hy4AttentionLive:
+    def __init__(self, inner: _Hy4Attention):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        query: cute.Pointer,
+        kv_cache: cute.Pointer,
+        page_table: cute.Pointer,
+        cache_seqlens: cute.Pointer,
+        cu_seqlens_q: cute.Pointer,
+        attn: cute.Pointer,
+        lse: cute.Pointer,
+        scratch: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        batch: Int32,
+        page_table_width: Int64,
+        active_splits: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            query, kv_cache, page_table, cache_seqlens, cu_seqlens_q, attn, lse, scratch,
+            rows, batch, page_table_width, active_splits, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
+def compile_hy4_mla_rank_norm_pack_aot(g: Hy4MlaGeometry, *, live_rows: bool = False):
+    _check_live_rows(live_rows)
     is_bf16 = g.kv_cache == "bf16"
-    operands = (
-        Operand("q_a", torch.bfloat16, f"[rows,{g.q_lora_rank}]"),
-        Operand("kv_a", torch.bfloat16, "[rows,576]"),
-        Operand("q_norm", torch.bfloat16, f"[{g.q_lora_rank}]"),
-        Operand("kv_norm", torch.bfloat16, "[512]"),
-        Operand("slots", torch.int64, "[rows]", align=8),
-        Operand("positions", torch.int64, "[rows,3]", align=8, note="M-RoPE (T,H,W) rotary positions"),
-        Operand("inv_freq", torch.float32, "[32]", align=4),
-        Operand("q_resid", torch.bfloat16, f"[rows,{g.q_lora_rank}]", "out"),
-        Operand(
-            "kv_cache",
-            torch.bfloat16 if is_bf16 else torch.uint8,
-            "[pages,64,576]" if is_bf16 else f"[pages,64,{g.record_bytes}]",
-            "inout",
+    operands = with_live_rows(
+        (
+            Operand("q_a", torch.bfloat16, f"[rows,{g.q_lora_rank}]"),
+            Operand("kv_a", torch.bfloat16, "[rows,576]"),
+            Operand("q_norm", torch.bfloat16, f"[{g.q_lora_rank}]"),
+            Operand("kv_norm", torch.bfloat16, "[512]"),
+            Operand("slots", torch.int64, "[rows]", align=8),
+            Operand("positions", torch.int64, "[rows,3]", align=8, note="M-RoPE (T,H,W) rotary positions"),
+            Operand("inv_freq", torch.float32, "[32]", align=4),
+            Operand("q_resid", torch.bfloat16, f"[rows,{g.q_lora_rank}]", "out"),
+            Operand(
+                "kv_cache",
+                torch.bfloat16 if is_bf16 else torch.uint8,
+                "[pages,64,576]" if is_bf16 else f"[pages,64,{g.record_bytes}]",
+                "inout",
+            ),
         ),
+        live_rows,
     )
     key = (
         (g.kv_cache, g.norm_eps, "rank_norm_pack", g.mrope_section)
         if g.q_lora_rank == 1024
         else (g.q_lora_rank, g.kv_cache, g.norm_eps, "rank_norm_pack", g.mrope_section)
-    )
+    ) + (("live_rows",) if live_rows else ())
     geometry = {
         "kv_cache": g.kv_cache,
         "norm_eps": g.norm_eps,
         "record_bytes": g.record_bytes,
         "mrope_section": list(g.mrope_section),
         **({"q_lora_rank": g.q_lora_rank} if g.q_lora_rank != 1024 else {}),
+        **({"live_rows": True} if live_rows else {}),
     }
+    inner = _Hy4RankNormPack(g)
+    launch = _Hy4RankNormPackLive(inner) if live_rows else inner
     return compile_program(
-        _Hy4RankNormPack(g),
+        launch,
         name=f"hy4_mla_rank_norm_pack_{g.kv_cache_tag}",
         operands=operands,
         scalars=(Scalar("rows"),),
@@ -7337,64 +8119,97 @@ def compile_hy4_mla_rank_norm_pack_aot(g: Hy4MlaGeometry):
     )
 
 
-def compile_hy4_mla_q_absorb_aot(g: Hy4MlaGeometry):
-    operands = (
-        Operand("q_raw", torch.bfloat16, f"[rows,{g.heads},256]"),
-        Operand("w_uk", torch.bfloat16, f"[{g.heads},512,192]"),
-        Operand("positions", torch.int64, "[rows,3]", align=8, note="M-RoPE (T,H,W) rotary positions"),
-        Operand("inv_freq", torch.float32, "[32]", align=4),
-        Operand("query", torch.bfloat16, f"[rows,{g.heads},576]", "out"),
+def compile_hy4_mla_q_absorb_aot(g: Hy4MlaGeometry, *, live_rows: bool = False):
+    _check_live_rows(live_rows)
+    operands = with_live_rows(
+        (
+            Operand("q_raw", torch.bfloat16, f"[rows,{g.heads},256]"),
+            Operand("w_uk", torch.bfloat16, f"[{g.heads},512,192]"),
+            Operand("positions", torch.int64, "[rows,3]", align=8, note="M-RoPE (T,H,W) rotary positions"),
+            Operand("inv_freq", torch.float32, "[32]", align=4),
+            Operand("query", torch.bfloat16, f"[rows,{g.heads},576]", "out"),
+        ),
+        live_rows,
     )
     fast = _use_fast_mla(g)
-    key = (g.heads, "q_absorb", g.mrope_section, fast)
+    key = (g.heads, "q_absorb", g.mrope_section, fast) + (("live_rows",) if live_rows else ())
+    inner = _Hy4Tp1QAbsorb(g) if fast else _Hy4QAbsorb(g)
+    launch = _Hy4QAbsorbLive(inner) if live_rows else inner
     return compile_program(
-        _Hy4Tp1QAbsorb(g) if fast else _Hy4QAbsorb(g),
+        launch,
         name=f"hy4_mla_q_absorb_h{g.heads}",
         operands=operands,
         scalars=(Scalar("rows"),),
         key=key,
-        geometry={"heads": g.heads, "qk_nope_dim": 192, "qk_rope_dim": 64,
-                  "mrope_section": list(g.mrope_section)},
+        geometry={
+            "heads": g.heads,
+            "qk_nope_dim": 192,
+            "qk_rope_dim": 64,
+            "mrope_section": list(g.mrope_section),
+            **({"live_rows": True} if live_rows else {}),
+        },
         doc=__doc__,
     )
 
 
-def compile_hy4_mla_sink_gate_uv_aot(g: Hy4MlaGeometry):
-    operands = (
-        Operand("attn", torch.bfloat16, f"[rows,{g.heads},512]"),
-        Operand("w_uv", torch.bfloat16, f"[{g.heads},256,512]"),
-        Operand("gate", torch.bfloat16, f"[rows,{g.heads},256]"),
-        Operand("lse", torch.float32, f"[rows,{g.heads}]", align=4),
-        Operand("sink", torch.float32, f"[{g.heads}]", align=4),
-        Operand("out", torch.bfloat16, f"[rows,{g.heads},256]", "out"),
+def compile_hy4_mla_sink_gate_uv_aot(g: Hy4MlaGeometry, *, live_rows: bool = False):
+    _check_live_rows(live_rows)
+    operands = with_live_rows(
+        (
+            Operand("attn", torch.bfloat16, f"[rows,{g.heads},512]"),
+            Operand("w_uv", torch.bfloat16, f"[{g.heads},256,512]"),
+            Operand("gate", torch.bfloat16, f"[rows,{g.heads},256]"),
+            Operand("lse", torch.float32, f"[rows,{g.heads}]", align=4),
+            Operand("sink", torch.float32, f"[{g.heads}]", align=4),
+            Operand("out", torch.bfloat16, f"[rows,{g.heads},256]", "out"),
+        ),
+        live_rows,
     )
     fast = _use_fast_mla(g)
-    key = (g.heads, "sink_gate_uv", fast)
+    key = (g.heads, "sink_gate_uv", fast) + (("live_rows",) if live_rows else ())
+    inner = _Hy4Tp1SinkGateUv(g) if fast else _Hy4SinkGateUv(g)
+    launch = _Hy4SinkGateUvLive(inner) if live_rows else inner
     return compile_program(
-        _Hy4Tp1SinkGateUv(g) if fast else _Hy4SinkGateUv(g),
+        launch,
         name=f"hy4_mla_sink_gate_uv_h{g.heads}",
         operands=operands,
         scalars=(Scalar("rows"),),
         key=key,
-        geometry={"heads": g.heads, "v_head_dim": 256, "kv_lora_rank": 512},
+        geometry={
+            "heads": g.heads,
+            "v_head_dim": 256,
+            "kv_lora_rank": 512,
+            **({"live_rows": True} if live_rows else {}),
+        },
         doc=__doc__,
     )
 
 
-def compile_hy4_mla_gate_uv_aot(g: Hy4MlaGeometry):
-    operands = (
-        Operand("attn", torch.bfloat16, f"[rows,{g.heads},512]"),
-        Operand("w_uv", torch.bfloat16, f"[{g.heads},256,512]"),
-        Operand("gate", torch.bfloat16, f"[rows,{g.heads},256]"),
-        Operand("out", torch.bfloat16, f"[rows,{g.heads},256]", "out"),
+def compile_hy4_mla_gate_uv_aot(g: Hy4MlaGeometry, *, live_rows: bool = False):
+    _check_live_rows(live_rows)
+    operands = with_live_rows(
+        (
+            Operand("attn", torch.bfloat16, f"[rows,{g.heads},512]"),
+            Operand("w_uv", torch.bfloat16, f"[{g.heads},256,512]"),
+            Operand("gate", torch.bfloat16, f"[rows,{g.heads},256]"),
+            Operand("out", torch.bfloat16, f"[rows,{g.heads},256]", "out"),
+        ),
+        live_rows,
     )
+    inner = _Hy4GateUv(g)
+    launch = _Hy4GateUvLive(inner) if live_rows else inner
     return compile_program(
-        _Hy4GateUv(g),
+        launch,
         name=f"hy4_mla_gate_uv_h{g.heads}",
         operands=operands,
         scalars=(Scalar("rows"),),
-        key=(g.heads, "gate_uv"),
-        geometry={"heads": g.heads, "v_head_dim": 256, "kv_lora_rank": 512},
+        key=(g.heads, "gate_uv") + (("live_rows",) if live_rows else ()),
+        geometry={
+            "heads": g.heads,
+            "v_head_dim": 256,
+            "kv_lora_rank": 512,
+            **({"live_rows": True} if live_rows else {}),
+        },
         doc=__doc__,
     )
 
@@ -7407,6 +8222,7 @@ def compile_hy4_mla_dsa_partial_aot(
     head_count: int = 16,
     num_splits: int = 16,
     row_chunk_size: int = 64,
+    live_rows: bool = False,
 ):
     """Sink-free Hy4 DSA ContextSplit partial + base-2 FP32 LSE over owned page_size=1 slots.
 
@@ -7416,6 +8232,7 @@ def compile_hy4_mla_dsa_partial_aot(
     ``active_splits`` is clamped to ``[2, num_splits]`` at launch so base-2 partial LSE is always
     emitted. Empty rows (``cache_seqlens[r] == 0``) produce zero output and ``-inf`` LSE.
     """
+    _check_live_rows(live_rows)
     if g.heads not in (32, 64) or g.window_size is not None:
         raise ValueError("Hy4 DSA partial requires 32-head or 64-head full-context DSA geometry")
     half = g.heads // 2
@@ -7425,27 +8242,32 @@ def compile_hy4_mla_dsa_partial_aot(
         raise ValueError("Hy4 DSA partial requires num_splits == 16")
     if not 1 <= int(max_rows) <= 4096 or not 1 <= int(row_chunk_size) <= 4096:
         raise ValueError("Hy4 DSA partial requires 1 <= max_rows, row_chunk_size <= 4096")
-    launch = _Hy4DsaPartialChunks(
+    inner = _Hy4DsaPartialChunks(
         g,
         max_rows=int(max_rows),
         head_begin=int(head_begin),
         head_count=int(head_count),
         num_splits=int(num_splits),
         row_chunk_size=int(row_chunk_size),
+        live_rows=live_rows,
     )
-    operands = (
-        Operand("query", torch.bfloat16, f"[rows,{g.heads},576]"),
-        Operand(
-            "kv_cache",
-            torch.bfloat16 if g.kv_cache == "bf16" else torch.uint8,
-            "[pool_tokens,576]" if g.kv_cache == "bf16" else f"[pool_tokens,{g.record_bytes}]",
+    launch = _Hy4DsaPartialChunksLive(inner) if live_rows else inner
+    operands = with_live_rows(
+        (
+            Operand("query", torch.bfloat16, f"[rows,{g.heads},576]"),
+            Operand(
+                "kv_cache",
+                torch.bfloat16 if g.kv_cache == "bf16" else torch.uint8,
+                "[pool_tokens,576]" if g.kv_cache == "bf16" else f"[pool_tokens,{g.record_bytes}]",
+            ),
+            Operand("page_table", torch.int32, "[rows,page_table_width]", align=4),
+            Operand("cache_seqlens", torch.int32, "[rows]", align=4),
+            Operand("cu_seqlens_q", torch.int32, "[rows+1]", align=4),
+            Operand("attn", torch.bfloat16, f"[rows,{head_count},512]", "out"),
+            Operand("lse", torch.float32, f"[rows,{head_count}]", "out", align=4),
+            Operand("scratch", torch.uint8, "[attention_scratch_bytes]", "scratch"),
         ),
-        Operand("page_table", torch.int32, "[rows,page_table_width]", align=4),
-        Operand("cache_seqlens", torch.int32, "[rows]", align=4),
-        Operand("cu_seqlens_q", torch.int32, "[rows+1]", align=4),
-        Operand("attn", torch.bfloat16, f"[rows,{head_count},512]", "out"),
-        Operand("lse", torch.float32, f"[rows,{head_count}]", "out", align=4),
-        Operand("scratch", torch.uint8, "[attention_scratch_bytes]", "scratch"),
+        live_rows,
     )
     return compile_program(
         launch,
@@ -7458,79 +8280,99 @@ def compile_hy4_mla_dsa_partial_aot(
             int(head_begin),
             int(head_count),
             int(num_splits),
-            launch.row_chunk_size,
-            launch.smem.query_tile,
-            launch.smem.kv_stages,
-            launch.smem.heads_per_tile,
-            launch.smem.candidates_per_chunk,
-            launch.smem.math_warps_per_query,
-            (launch.use_warp8_tma, launch.pv_f16, launch.qk_f16, launch.reg_q, launch.stages_override) if launch.use_fast_i8 else (False, False, False, False, None),
+            inner.row_chunk_size,
+            inner.smem.query_tile,
+            inner.smem.kv_stages,
+            inner.smem.heads_per_tile,
+            inner.smem.candidates_per_chunk,
+            inner.smem.math_warps_per_query,
+            (inner.use_warp8_tma, inner.pv_f16, inner.qk_f16, inner.reg_q, inner.stages_override) if inner.use_fast_i8 else (False, False, False, False, None),
             "dsa_partial_base2_bf16_v2",
-        ),
+        ) + (("live_rows",) if live_rows else ()),
         geometry={
             **vars(g),
             "head_begin": int(head_begin),
             "head_count": int(head_count),
-            "heads_per_tile": launch.smem.heads_per_tile,
+            "heads_per_tile": inner.smem.heads_per_tile,
             "num_splits": int(num_splits),
-            "chunks_per_split": launch.chunks_per_split,
+            "chunks_per_split": inner.chunks_per_split,
             "max_rows": int(max_rows),
             "topk": 2048,
             "page_size": 1,
-            "row_chunk_size": launch.row_chunk_size,
+            "row_chunk_size": inner.row_chunk_size,
             "lse_base": 2,
             **({"record_bytes": g.record_bytes} if g.is_int_kv else {}),
+            **({"live_rows": True} if live_rows else {}),
         },
-        scratch={"scratch": launch.scratch_bytes},
+        scratch={"scratch": inner.scratch_bytes},
         doc=compile_hy4_mla_dsa_partial_aot.__doc__,
     )
 
 
 def compile_hy4_mla_attention_aot(g: Hy4MlaGeometry, *, max_rows: int = 64, max_context: int = 2048,
-                                  mode: str = "decode", page_size: int | None = None):
+                                  mode: str = "decode", page_size: int | None = None,
+                                  live_rows: bool = False):
+    _check_live_rows(live_rows)
     ps = (64 if g.window_size is not None else 1) if page_size is None else int(page_size)
     if ps == 1 and mode != "decode":
         raise ValueError("DSA page_size=1 selected-token gather uses mode='decode' (singleton requests)")
-    launch = _Hy4Attention(g, int(max_rows), int(max_context), mode, page_size=ps)
+    if live_rows and mode != "decode":
+        raise ValueError("live_rows is supported only for mode='decode'")
+    inner = _Hy4Attention(g, int(max_rows), int(max_context), mode, page_size=ps, live_rows=live_rows)
+    launch = _Hy4AttentionLive(inner) if live_rows else inner
     tag = f"swa{g.window_size}" if g.window_size is not None else f"dsa_p{ps}"
     is_bf16 = g.kv_cache == "bf16"
-    operands = (
-        Operand("query", torch.bfloat16, f"[rows,{g.heads},576]"),
-        Operand(
-            "kv_cache",
-            torch.bfloat16 if is_bf16 else torch.uint8,
-            "[pool_tokens,576]" if is_bf16 else f"[pool_tokens,{g.record_bytes}]",
+    operands = with_live_rows(
+        (
+            Operand("query", torch.bfloat16, f"[rows,{g.heads},576]"),
+            Operand(
+                "kv_cache",
+                torch.bfloat16 if is_bf16 else torch.uint8,
+                "[pool_tokens,576]" if is_bf16 else f"[pool_tokens,{g.record_bytes}]",
+            ),
+            Operand("page_table", torch.int32, "[batch,page_table_width]", align=4),
+            Operand("cache_seqlens", torch.int32, "[batch]", align=4),
+            Operand("cu_seqlens_q", torch.int32, "[batch+1]", align=4),
+            Operand("attn", torch.bfloat16, f"[rows,{g.heads},512]", "out"),
+            Operand("lse", torch.float32, f"[rows,{g.heads}]", "out", align=4),
+            Operand("scratch", torch.uint8, "[attention_scratch_bytes]", "scratch"),
         ),
-        Operand("page_table", torch.int32, "[batch,page_table_width]", align=4),
-        Operand("cache_seqlens", torch.int32, "[batch]", align=4),
-        Operand("cu_seqlens_q", torch.int32, "[batch+1]", align=4),
-        Operand("attn", torch.bfloat16, f"[rows,{g.heads},512]", "out"),
-        Operand("lse", torch.float32, f"[rows,{g.heads}]", "out", align=4),
-        Operand("scratch", torch.uint8, "[attention_scratch_bytes]", "scratch"),
+        live_rows,
     )
     key_hpb = (
         (
-            launch.i8_has_h16,
-            launch.i8_has_h32,
-            launch.i8_use_warp8,
-            launch.i8_pv_f16,
-            launch.i8_qk_f16,
-            launch.i8_qk_kshare,
-            launch.i8_stages_override,
-            launch.i8_reg_q,
-            launch.max_swa_splits,
+            inner.i8_has_h16,
+            inner.i8_has_h32,
+            inner.i8_use_warp8,
+            inner.i8_pv_f16,
+            inner.i8_qk_f16,
+            inner.i8_qk_kshare,
+            inner.i8_stages_override,
+            inner.i8_reg_q,
+            inner.max_swa_splits,
         )
-        if launch.use_i8_decode_fast
-        else (1 if launch.use_swa_i8_prefill else 0)
+        if inner.use_i8_decode_fast
+        else (1 if inner.use_swa_i8_prefill else 0)
     )
     return compile_program(
         launch,
         name=f"hy4_mla_{tag}_{mode}_h{g.heads}_{g.kv_cache_tag}",
         operands=operands,
         scalars=(Scalar("rows"), Scalar("batch"), Scalar("page_table_width", "int64"), Scalar("active_splits")),
-        key=(g, int(max_rows), int(max_context), mode, ps, launch.use_fast_fp8, launch.use_swa_i8_prefill, launch.use_i8_decode_fast, key_hpb, "i8_bf16_partials_v2"),
-        geometry={**vars(g), **launch.layout, "mode": mode, "page_size": ps, "max_rows": int(max_rows),
-                  "max_context": int(max_context), "lse_base": "e"},
+        key=(
+            g, int(max_rows), int(max_context), mode, ps, inner.use_fast_fp8, inner.use_swa_i8_prefill,
+            inner.use_i8_decode_fast, key_hpb, "i8_bf16_partials_v2",
+        ) + (("live_rows",) if live_rows else ()),
+        geometry={
+            **vars(g),
+            **inner.layout,
+            "mode": mode,
+            "page_size": ps,
+            "max_rows": int(max_rows),
+            "max_context": int(max_context),
+            "lse_base": "e",
+            **({"live_rows": True} if live_rows else {}),
+        },
         scratch={"scratch": lambda rows: hy4_attention_layout(g, rows, max_context=max_context, mode=mode)["scratch_bytes"]},
         doc=__doc__,
     )
