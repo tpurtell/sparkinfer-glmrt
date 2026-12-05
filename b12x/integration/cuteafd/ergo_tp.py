@@ -1,10 +1,17 @@
-"""Ergo routed branch, in reference route order, after rank-local partial replies."""
+"""Ergo routed branch, in reference route order, after rank-local partial replies.
+
+Vectorized 128-bit streaming rank reduction with L2::evict_first on one-pass wire
+payloads and outputs so the 8.4 MiB expert RMSNorm scale table stays pinned in L2.
+Each format matches its per-pass column width to a full 16-byte v4.u32 load
+(bf16: 8 cols/pass, fp8: 16 cols/pass, nvfp4: 32 cols/pass) with 2-rank pairing
+while preserving the exact canonical tid + 256*i RMS reduction tree bit-for-bit.
+"""
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
 import torch
-from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32, const_expr
+from cutlass import Float32, Int32, Int64, Uint8, Uint32, Uint64, const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
@@ -12,18 +19,16 @@ from b12x._lib.intrinsics import (
     cvt_e4m3_to_f32_via_f16,
     cvt_e4m3x4_to_f32x4,
     div_rn_f32,
-    ld_global_nc_u8,
-    ld_global_nc_u32,
-    ld_global_nc_v2_u32,
-    ld_global_nc_v4_u32,
+    ld_global_nc_v4_u32_l2hint,
     ld_global_v4_f32,
     ld_shared_bf16_to_f32,
     ld_shared_v4_u32,
     pack_f32x2_to_bfloat2,
     pack_f32x2_to_bfloat2_rn,
     shared_ptr_to_u32,
-    st_global_v4_u32,
+    st_global_v4_u32_l2hint,
     st_shared_v4_u32,
+    weight_stream_policy,
 )
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from ._common import Operand, Scalar, compile_program
@@ -58,7 +63,45 @@ def _cvt_e2m1x8_to_bf16x2x4(word: Uint32, *, loc=None, ip=None):
     return tuple(Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4))
 
 
+@dsl_user_op
+def _ld_global_nc_u8_l2hint(base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None) -> Uint32:
+    """8-bit non-coherent global load with an L2 cache policy."""
+    return Uint32(llvm.inline_asm(
+        T.i32(),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip), Uint64(cache_policy).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.L2::cache_hint.u8 $0, [$1], $2;",
+        "=r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    ))
+
+
+@dsl_user_op
+def _ld_global_nc_u16_l2hint(base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None) -> Uint32:
+    """16-bit non-coherent global load with an L2 cache policy, zero-extended to u32."""
+    return Uint32(llvm.inline_asm(
+        T.i32(),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip), Uint64(cache_policy).ir_value(loc=loc, ip=ip)],
+        "{ .reg .u16 h; ld.global.nc.L2::cache_hint.u16 h, [$1], $2; cvt.u32.u16 $0, h; }",
+        "=r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    ))
+
+
 class ErgoTpCombine(PartialReader):
+    def __init__(self, width, topk, format):
+        super().__init__(width, topk, format)
+        # Match each format's per-pass width to a single 16-byte (v4.u32) global load.
+        self.elems_per_pass = 8 if self.format == "bf16" else (16 if self.format == "fp8" else 32)
+        self.passes = self.width // (256 * self.elems_per_pass)
+
     def _storage(self):
         class Storage:
             pass
@@ -82,34 +125,73 @@ class ErgoTpCombine(PartialReader):
             ).launch(grid=(region_rows, 1, 1), block=(256, 1, 1), stream=stream)
 
     @cute.jit
-    def _accum_bf16_8(self, summed: cute.Tensor, w0: Uint32, w1: Uint32, w2: Uint32, w3: Uint32):
+    def _rank_base(self, rank: Int32, ptrs, regions) -> Int64:
+        b = Int64(0)
+        if rank < Int32(16):
+            b = ptrs[rank]
+        else:
+            b = Int64(regions[Int64(rank)])
+        return b
+
+    @cute.jit
+    def _accum_bf16_8(self, summed: cute.Tensor, off: cutlass.Constexpr,
+                      w0: Uint32, w1: Uint32, w2: Uint32, w3: Uint32):
         words = (w0, w1, w2, w3)
         for k in cutlass.range_constexpr(4):
-            summed[2 * k] = _add(summed[2 * k], _bf16_lo(words[k]))
-            summed[2 * k + 1] = _add(summed[2 * k + 1], _bf16_hi(words[k]))
+            summed[off + 2 * k] = _add(summed[off + 2 * k], _bf16_lo(words[k]))
+            summed[off + 2 * k + 1] = _add(summed[off + 2 * k + 1], _bf16_hi(words[k]))
 
     @cute.jit
-    def _accum_fp8_8(self, summed: cute.Tensor, w0: Uint32, w1: Uint32, sc_byte: Uint32):
-        sc = _ue8m0_scale(sc_byte)
+    def _accum_fp8_8(self, summed: cute.Tensor, off: cutlass.Constexpr,
+                     w0: Uint32, w1: Uint32, sc: Float32):
         f0, f1, f2, f3 = cvt_e4m3x4_to_f32x4(w0)
         f4, f5, f6, f7 = cvt_e4m3x4_to_f32x4(w1)
-        summed[0] = _add(summed[0], _mul(f0, sc))
-        summed[1] = _add(summed[1], _mul(f1, sc))
-        summed[2] = _add(summed[2], _mul(f2, sc))
-        summed[3] = _add(summed[3], _mul(f3, sc))
-        summed[4] = _add(summed[4], _mul(f4, sc))
-        summed[5] = _add(summed[5], _mul(f5, sc))
-        summed[6] = _add(summed[6], _mul(f6, sc))
-        summed[7] = _add(summed[7], _mul(f7, sc))
+        summed[off + 0] = _add(summed[off + 0], _mul(f0, sc))
+        summed[off + 1] = _add(summed[off + 1], _mul(f1, sc))
+        summed[off + 2] = _add(summed[off + 2], _mul(f2, sc))
+        summed[off + 3] = _add(summed[off + 3], _mul(f3, sc))
+        summed[off + 4] = _add(summed[off + 4], _mul(f4, sc))
+        summed[off + 5] = _add(summed[off + 5], _mul(f5, sc))
+        summed[off + 6] = _add(summed[off + 6], _mul(f6, sc))
+        summed[off + 7] = _add(summed[off + 7], _mul(f7, sc))
 
     @cute.jit
-    def _accum_nvfp4_8(self, summed: cute.Tensor, word: Uint32, sc_byte: Uint32):
-        sc = cvt_e4m3_to_f32_via_f16(sc_byte)
+    def _accum_nvfp4_8(self, summed: cute.Tensor, off: cutlass.Constexpr,
+                       word: Uint32, sc: Float32):
         b0, b1, b2, b3 = _cvt_e2m1x8_to_bf16x2x4(word)
         bwords = (b0, b1, b2, b3)
         for k in cutlass.range_constexpr(4):
-            summed[2 * k] = _add(summed[2 * k], _mul(_bf16_lo(bwords[k]), sc))
-            summed[2 * k + 1] = _add(summed[2 * k + 1], _mul(_bf16_hi(bwords[k]), sc))
+            summed[off + 2 * k] = _add(summed[off + 2 * k], _mul(_bf16_lo(bwords[k]), sc))
+            summed[off + 2 * k + 1] = _add(summed[off + 2 * k + 1], _mul(_bf16_hi(bwords[k]), sc))
+
+    @cute.jit
+    def _load_one_rank(self, at: Int64, col0: Int64, policy: Uint64):
+        if const_expr(self.format == "bf16"):
+            return ld_global_nc_v4_u32_l2hint(at + col0 * Int64(2), policy, no_allocate=True)
+        elif const_expr(self.format == "fp8"):
+            w0, w1, w2, w3 = ld_global_nc_v4_u32_l2hint(at + col0, policy, no_allocate=True)
+            s0 = _ld_global_nc_u8_l2hint(at + Int64(self.width) + col0 // Int64(32), policy)
+            return (w0, w1, w2, w3, s0)
+        else:
+            w0, w1, w2, w3 = ld_global_nc_v4_u32_l2hint(at + col0 // Int64(2), policy, no_allocate=True)
+            s0 = _ld_global_nc_u16_l2hint(at + Int64(self.width // 2) + col0 // Int64(16), policy)
+            return (w0, w1, w2, w3, s0)
+
+    @cute.jit
+    def _accum_one_rank(self, summed: cute.Tensor, pkt):
+        if const_expr(self.format == "bf16"):
+            self._accum_bf16_8(summed, 0, pkt[0], pkt[1], pkt[2], pkt[3])
+        elif const_expr(self.format == "fp8"):
+            sc = _ue8m0_scale(pkt[4])
+            self._accum_fp8_8(summed, 0, pkt[0], pkt[1], sc)
+            self._accum_fp8_8(summed, 8, pkt[2], pkt[3], sc)
+        else:
+            sc0 = cvt_e4m3_to_f32_via_f16(pkt[4] & Uint32(0xFF))
+            sc1 = cvt_e4m3_to_f32_via_f16(pkt[4] >> Uint32(8))
+            self._accum_nvfp4_8(summed, 0, pkt[0], sc0)
+            self._accum_nvfp4_8(summed, 8, pkt[1], sc0)
+            self._accum_nvfp4_8(summed, 16, pkt[2], sc1)
+            self._accum_nvfp4_8(summed, 24, pkt[3], sc1)
 
     @cute.kernel
     def kernel(self, regions, row_map, ids, weights,
@@ -127,11 +209,11 @@ class ErgoTpCombine(PartialReader):
             ptrs[thread] = Int64(regions[Int64(thread)])
         cute.arch.sync_threads()
 
-        # Four contiguous passes of 8 columns/thread cover H=8192 across 256 threads,
-        # pairing consecutive ranks in flight while keeping register count <= 64.
-        passes = self.width // (256 * 8)
-        accumulator = cute.make_rmem_tensor((passes * 8,), Float32)
+        ep = self.elems_per_pass
+        passes = self.passes
+        accumulator = cute.make_rmem_tensor((32,), Float32)
         accumulator.fill(0.0)
+        policy = weight_stream_policy(Int32(Int32(cute.arch.grid_dim()[0]) > Int32(16)))
         if row >= Int64(0) and row < Int64(rows):
             stride_bytes = Int64(self.width * 2 if const_expr(self.format == "bf16") else self.stride)
             scale_base = Int64(scale_ptr.toint())
@@ -143,67 +225,28 @@ class ErgoTpCombine(PartialReader):
                 if expert >= Int64(0) and expert < Int64(256):
                     row_off = (region * Int64(self.topk) + Int64(route)) * stride_bytes
                     for p in cutlass.range_constexpr(passes):
-                        col0 = Int64(p * 2048) + Int64(thread) * Int64(8)
-                        summed = cute.make_rmem_tensor((8,), Float32)
+                        col0 = Int64(p * 256 * ep) + Int64(thread) * Int64(ep)
+                        summed = cute.make_rmem_tensor((ep,), Float32)
                         summed.fill(0.0)
-                        if const_expr(self.format == "nvfp4"):
-                            for rank in cutlass.range(ranks, unroll=1):
-                                rbase = Int64(0)
-                                if rank < Int32(16):
-                                    rbase = ptrs[rank]
-                                else:
-                                    rbase = Int64(regions[Int64(rank)])
-                                at = rbase + row_off
-                                w0 = ld_global_nc_u32(at + col0 // Int64(2))
-                                s0 = ld_global_nc_u8(at + Int64(self.width // 2) + col0 // Int64(16))
-                                self._accum_nvfp4_8(summed, w0, s0)
-                        else:
-                            pairs_r = ranks // Int32(2)
-                            for rp in cutlass.range(pairs_r, unroll=1):
-                                r0 = rp * Int32(2)
-                                r1 = r0 + Int32(1)
-                                b0 = Int64(0)
-                                b1 = Int64(0)
-                                if r1 < Int32(16):
-                                    b0 = ptrs[r0]
-                                    b1 = ptrs[r1]
-                                else:
-                                    b0 = Int64(regions[Int64(r0)])
-                                    b1 = Int64(regions[Int64(r1)])
-                                at0 = b0 + row_off
-                                at1 = b1 + row_off
-                                if const_expr(self.format == "bf16"):
-                                    a0, a1, a2, a3 = ld_global_nc_v4_u32(at0 + col0 * Int64(2))
-                                    c0, c1, c2, c3 = ld_global_nc_v4_u32(at1 + col0 * Int64(2))
-                                    self._accum_bf16_8(summed, a0, a1, a2, a3)
-                                    self._accum_bf16_8(summed, c0, c1, c2, c3)
-                                else:
-                                    a0, a1 = ld_global_nc_v2_u32(at0 + col0)
-                                    s0 = ld_global_nc_u8(at0 + Int64(self.width) + col0 // Int64(32))
-                                    c0, c1 = ld_global_nc_v2_u32(at1 + col0)
-                                    s1 = ld_global_nc_u8(at1 + Int64(self.width) + col0 // Int64(32))
-                                    self._accum_fp8_8(summed, a0, a1, s0)
-                                    self._accum_fp8_8(summed, c0, c1, s1)
-                            if (ranks & Int32(1)) != Int32(0):
-                                rl = ranks - Int32(1)
-                                bl = Int64(0)
-                                if rl < Int32(16):
-                                    bl = ptrs[rl]
-                                else:
-                                    bl = Int64(regions[Int64(rl)])
-                                atl = bl + row_off
-                                if const_expr(self.format == "bf16"):
-                                    a0, a1, a2, a3 = ld_global_nc_v4_u32(atl + col0 * Int64(2))
-                                    self._accum_bf16_8(summed, a0, a1, a2, a3)
-                                else:
-                                    a0, a1 = ld_global_nc_v2_u32(atl + col0)
-                                    s0 = ld_global_nc_u8(atl + Int64(self.width) + col0 // Int64(32))
-                                    self._accum_fp8_8(summed, a0, a1, s0)
-                        p0 = pack_f32x2_to_bfloat2(summed[0], summed[1])
-                        p1 = pack_f32x2_to_bfloat2(summed[2], summed[3])
-                        p2 = pack_f32x2_to_bfloat2(summed[4], summed[5])
-                        p3 = pack_f32x2_to_bfloat2(summed[6], summed[7])
-                        st_shared_v4_u32(vals_smem + Int32(col0) * Int32(2), p0, p1, p2, p3)
+                        pairs_r = ranks // Int32(2)
+                        for rp in cutlass.range(pairs_r, unroll=1):
+                            r0 = rp * Int32(2)
+                            p0 = self._load_one_rank(self._rank_base(r0, ptrs, regions) + row_off, col0, policy)
+                            p1 = self._load_one_rank(
+                                self._rank_base(r0 + Int32(1), ptrs, regions) + row_off, col0, policy)
+                            self._accum_one_rank(summed, p0)
+                            self._accum_one_rank(summed, p1)
+                        if (ranks & Int32(1)) != Int32(0):
+                            pr = self._load_one_rank(
+                                self._rank_base(ranks - Int32(1), ptrs, regions) + row_off, col0, policy)
+                            self._accum_one_rank(summed, pr)
+                        for sub in cutlass.range_constexpr(ep // 8):
+                            o = sub * 8
+                            q0 = pack_f32x2_to_bfloat2(summed[o + 0], summed[o + 1])
+                            q1 = pack_f32x2_to_bfloat2(summed[o + 2], summed[o + 3])
+                            q2 = pack_f32x2_to_bfloat2(summed[o + 4], summed[o + 5])
+                            q3 = pack_f32x2_to_bfloat2(summed[o + 6], summed[o + 7])
+                            st_shared_v4_u32(vals_smem + (Int32(col0) + Int32(o)) * Int32(2), q0, q1, q2, q3)
                     cute.arch.sync_threads()
                     # Canonical RMS reduction tree: cols tid + 256*i, warp bfly, warp 0..7.
                     squares = Float32(0.0)
@@ -222,29 +265,41 @@ class ErgoTpCombine(PartialReader):
                     weight = Float32(weights[slot])
                     exp_sc = scale_base + expert * Int64(self.width * 4)
                     for p in cutlass.range_constexpr(passes):
-                        col0 = Int64(p * 2048) + Int64(thread) * Int64(8)
-                        v0, v1, v2, v3 = ld_shared_v4_u32(vals_smem + Int32(col0) * Int32(2))
-                        b = p * 8
-                        s0, s1, s2, s3 = ld_global_v4_f32(exp_sc + col0 * Int64(4))
-                        accumulator[b] = _add(accumulator[b], _mul(_bf16(_mul(_mul(_bf16_lo(v0), inv), s0)), weight))
-                        accumulator[b + 1] = _add(accumulator[b + 1], _mul(_bf16(_mul(_mul(_bf16_hi(v0), inv), s1)), weight))
-                        accumulator[b + 2] = _add(accumulator[b + 2], _mul(_bf16(_mul(_mul(_bf16_lo(v1), inv), s2)), weight))
-                        accumulator[b + 3] = _add(accumulator[b + 3], _mul(_bf16(_mul(_mul(_bf16_hi(v1), inv), s3)), weight))
-                        s4, s5, s6, s7 = ld_global_v4_f32(exp_sc + (col0 + Int64(4)) * Int64(4))
-                        accumulator[b + 4] = _add(accumulator[b + 4], _mul(_bf16(_mul(_mul(_bf16_lo(v2), inv), s4)), weight))
-                        accumulator[b + 5] = _add(accumulator[b + 5], _mul(_bf16(_mul(_mul(_bf16_hi(v2), inv), s5)), weight))
-                        accumulator[b + 6] = _add(accumulator[b + 6], _mul(_bf16(_mul(_mul(_bf16_lo(v3), inv), s6)), weight))
-                        accumulator[b + 7] = _add(accumulator[b + 7], _mul(_bf16(_mul(_mul(_bf16_hi(v3), inv), s7)), weight))
+                        col0 = Int64(p * 256 * ep) + Int64(thread) * Int64(ep)
+                        for sub in cutlass.range_constexpr(ep // 8):
+                            o = sub * 8
+                            b = p * ep + o
+                            v0, v1, v2, v3 = ld_shared_v4_u32(vals_smem + (Int32(col0) + Int32(o)) * Int32(2))
+                            s0, s1, s2, s3 = ld_global_v4_f32(exp_sc + (col0 + Int64(o)) * Int64(4))
+                            accumulator[b + 0] = _add(
+                                accumulator[b + 0], _mul(_bf16(_mul(_mul(_bf16_lo(v0), inv), s0)), weight))
+                            accumulator[b + 1] = _add(
+                                accumulator[b + 1], _mul(_bf16(_mul(_mul(_bf16_hi(v0), inv), s1)), weight))
+                            accumulator[b + 2] = _add(
+                                accumulator[b + 2], _mul(_bf16(_mul(_mul(_bf16_lo(v1), inv), s2)), weight))
+                            accumulator[b + 3] = _add(
+                                accumulator[b + 3], _mul(_bf16(_mul(_mul(_bf16_hi(v1), inv), s3)), weight))
+                            s4, s5, s6, s7 = ld_global_v4_f32(exp_sc + (col0 + Int64(o + 4)) * Int64(4))
+                            accumulator[b + 4] = _add(
+                                accumulator[b + 4], _mul(_bf16(_mul(_mul(_bf16_lo(v2), inv), s4)), weight))
+                            accumulator[b + 5] = _add(
+                                accumulator[b + 5], _mul(_bf16(_mul(_mul(_bf16_hi(v2), inv), s5)), weight))
+                            accumulator[b + 6] = _add(
+                                accumulator[b + 6], _mul(_bf16(_mul(_mul(_bf16_lo(v3), inv), s6)), weight))
+                            accumulator[b + 7] = _add(
+                                accumulator[b + 7], _mul(_bf16(_mul(_mul(_bf16_hi(v3), inv), s7)), weight))
                     cute.arch.sync_threads()
             out_base = Int64(out_ptr.toint()) + row * Int64(self.width * 2)
             for p in cutlass.range_constexpr(passes):
-                col0 = Int64(p * 2048) + Int64(thread) * Int64(8)
-                b = p * 8
-                o0 = pack_f32x2_to_bfloat2_rn(accumulator[b], accumulator[b + 1])
-                o1 = pack_f32x2_to_bfloat2_rn(accumulator[b + 2], accumulator[b + 3])
-                o2 = pack_f32x2_to_bfloat2_rn(accumulator[b + 4], accumulator[b + 5])
-                o3 = pack_f32x2_to_bfloat2_rn(accumulator[b + 6], accumulator[b + 7])
-                st_global_v4_u32(out_base + col0 * Int64(2), o0, o1, o2, o3)
+                col0 = Int64(p * 256 * ep) + Int64(thread) * Int64(ep)
+                for sub in cutlass.range_constexpr(ep // 8):
+                    o = sub * 8
+                    b = p * ep + o
+                    o0 = pack_f32x2_to_bfloat2_rn(accumulator[b + 0], accumulator[b + 1])
+                    o1 = pack_f32x2_to_bfloat2_rn(accumulator[b + 2], accumulator[b + 3])
+                    o2 = pack_f32x2_to_bfloat2_rn(accumulator[b + 4], accumulator[b + 5])
+                    o3 = pack_f32x2_to_bfloat2_rn(accumulator[b + 6], accumulator[b + 7])
+                    st_global_v4_u32_l2hint(out_base + (col0 + Int64(o)) * Int64(2), o0, o1, o2, o3, policy)
 
 
 def compile_ergo_tp_combine_aot(*, format):
