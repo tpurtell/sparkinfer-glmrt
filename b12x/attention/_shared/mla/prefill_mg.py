@@ -31,6 +31,7 @@ from b12x._lib.compiler import (
 )
 from b12x._lib.compiler import launch as b12x_launch, run_compiled
 from b12x._lib.compile_plan import compile_only_launches_enabled
+from b12x._lib.named_barrier import sync_named_barrier
 from b12x._lib.intrinsics import (
     ld_shared_u32,
     atomic_max_shared_f32_offset,
@@ -2819,7 +2820,7 @@ class UnifiedPrefillMGKernel:
                             )
                     # Single-buffer KV (e.g. raw BF16): wait for Math to finish
                     # consuming tile lc before overwriting buffer 0 with next_lc.
-                    cute.arch.barrier(barrier_id=1, number_of_threads=self.block_threads)
+                    sync_named_barrier(barrier_id=1, number_of_threads=self.block_threads)
                 if next_lc < loop_tiles:
                     buf = Int32(0) if cutlass.const_expr(n_buf == 1) else (next_lc & Int32(1))
                     # Per-tile section dispatch (DSV4 dual-cache). The OUTER guard
@@ -2980,7 +2981,7 @@ class UnifiedPrefillMGKernel:
                                 io_threads=_PREFILL_IO_THREADS,
                             )
                 if cutlass.const_expr(n_buf > 1):
-                    cute.arch.barrier(barrier_id=1, number_of_threads=self.block_threads)
+                    sync_named_barrier(barrier_id=1, number_of_threads=self.block_threads)
 
         else:
             if cutlass.const_expr(self.use_h32_240_24_reg_budget):
@@ -4135,7 +4136,7 @@ class UnifiedPrefillMGKernel:
                     gsum1_frag[0] = gs1[0]
                     gsum1_frag[1] = gs1[1]
 
-                cute.arch.barrier(barrier_id=1, number_of_threads=self.block_threads)
+                sync_named_barrier(barrier_id=1, number_of_threads=self.block_threads)
                 next_lc = ci + Int32(1)
                 if next_lc < loop_tiles:
                     if cutlass.const_expr(n_buf == 1):

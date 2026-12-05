@@ -61,6 +61,7 @@ from cutlass.cutlass_dsl import (
 )
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync
+from b12x._lib.named_barrier import sync_named_barrier
 from b12x._lib.intrinsics import (
     atomic_add_global_i32,
     bfloat2_to_float2_scaled,
@@ -1936,9 +1937,15 @@ class MoEDynamicKernelBackend:
     @cute.jit
     def _sync_w4a8_stage_ready(self, stage: Int32):
         if stage == Int32(0):
-            self.w4a8_ready_barrier_0.arrive_and_wait()
+            sync_named_barrier(
+                barrier_id=self.w4a8_ready_barrier_0.barrier_id,
+                number_of_threads=self.w4a8_ready_barrier_0.num_threads,
+            )
         else:
-            self.w4a8_ready_barrier_1.arrive_and_wait()
+            sync_named_barrier(
+                barrier_id=self.w4a8_ready_barrier_1.barrier_id,
+                number_of_threads=self.w4a8_ready_barrier_1.num_threads,
+            )
 
     @cute.jit
     def _arrive_w4a8_stage_ready(self, stage: Int32):
@@ -1950,9 +1957,15 @@ class MoEDynamicKernelBackend:
     @cute.jit
     def _sync_w4a8_stage_done(self, stage: Int32):
         if stage == Int32(0):
-            self.w4a8_done_barrier_0.arrive_and_wait()
+            sync_named_barrier(
+                barrier_id=self.w4a8_done_barrier_0.barrier_id,
+                number_of_threads=self.w4a8_done_barrier_0.num_threads,
+            )
         else:
-            self.w4a8_done_barrier_1.arrive_and_wait()
+            sync_named_barrier(
+                barrier_id=self.w4a8_done_barrier_1.barrier_id,
+                number_of_threads=self.w4a8_done_barrier_1.num_threads,
+            )
 
     @cute.jit
     def _arrive_w4a8_stage_done(self, stage: Int32):
@@ -9499,7 +9512,10 @@ class MoEDynamicKernelBackend:
                                         w4a8_pend_epoch,
                                     )
                             w4a8_pend_epoch = Int32(0)
-                            self.pass_gate_barrier.wait_unaligned()
+                            sync_named_barrier(
+                                barrier_id=self.pass_gate_barrier.barrier_id,
+                                number_of_threads=self.pass_gate_barrier.num_threads,
+                            )
                         # ---- FC2 B_down staging (per output tile) ----
                         dn_row_u32p = b_down_u32.shape[1]
                         dn_base_p = Int64(task_expert_idx) * Int64(
@@ -10012,7 +10028,10 @@ class MoEDynamicKernelBackend:
                         ):
                             self.pass_gate_barrier.arrive_unaligned()
                     else:
-                        self.pass_gate_barrier.wait_unaligned()
+                        sync_named_barrier(
+                            barrier_id=self.pass_gate_barrier.barrier_id,
+                            number_of_threads=self.pass_gate_barrier.num_threads,
+                        )
 
                     if self.is_gated and not self.w4a4_fc1_fused:
                         # ---- FC1 up pass ----
@@ -10106,7 +10125,10 @@ class MoEDynamicKernelBackend:
 
                     # Ensure MMA warps finish FC2/scatter before DMA starts the
                     # next slice/task's FC1 loads into shared A buffers.
-                    self.pass_final_barrier.wait_unaligned()
+                    sync_named_barrier(
+                        barrier_id=self.pass_final_barrier.barrier_id,
+                        number_of_threads=self.pass_final_barrier.num_threads,
+                    )
                     slice_idx += Int32(1)
 
         # When the split-materialized path skips the consumer steady state
