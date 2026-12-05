@@ -351,6 +351,12 @@ with exportable_compilation():
             flush=True,
         )
 
+# 1b. Verify _Hy4Bf16RmsNorm wide variants instantiate decode with use_pdl=True.
+for hy4_w in (3072, 6144):
+    hy4_norm = pw._Hy4Bf16RmsNorm(hy4_w, 1e-5)
+    assert isinstance(hy4_norm.decode, pw._Hy4Bf16RmsNormWide) and hy4_norm.decode.use_pdl is True
+    assert isinstance(hy4_norm.prefill, pw._Hy4Bf16RmsNormWide) and hy4_norm.prefill.use_pdl is False
+
 # 2. Prefill-only and non-bool live_rows paths must fail closed with ValueError.
 for desc, fn in (
     ("trellis_fp8_prefill_live", lambda: nd.compile_trellis_fp8_prefill_aot(input_features=2048, output_features=8192, live_rows=True)),
@@ -1528,3 +1534,331 @@ def test_sparse_mla_partial_live_rows_gpu_bitwise_big_pid_and_graph(case_name: s
         if extra_pool is not None:
             del extra_pool
         torch.cuda.empty_cache()
+
+
+import cuda.bindings.driver as cuda
+import cutlass
+import cutlass.cute as cute
+from cutlass import Int32, Int64, Uint32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
+
+from b12x._lib.live_rows import load_live_rows
+from b12x._lib.utils import current_cuda_stream, make_ptr
+
+
+@dsl_user_op
+def _nanosleep_ordered(nanoseconds: Int32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [Int32(nanoseconds).ir_value(loc=loc, ip=ip)],
+        "nanosleep.u32 $0;",
+        "r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_global_u32_ordered(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.u32 $0, [$1];",
+            "=r,l,~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_global_u32_ordered(addr: Int64, val: Uint32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip), Uint32(val).ir_value(loc=loc, ip=ip)],
+        "st.global.u32 [$0], $1;",
+        "l,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _st_global_i32_ordered(addr: Int64, val: Int32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip), Int32(val).ir_value(loc=loc, ip=ip)],
+        "st.global.s32 [$0], $1;",
+        "l,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+class _PdlLiveRowsProducer:
+    @cute.jit
+    def __call__(
+        self,
+        live_rows_ptr: cute.Pointer,
+        next_count_ptr: cute.Pointer,
+        scratch_ptr: cute.Pointer,
+        delay_iters: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            Int64(live_rows_ptr.toint()),
+            Int64(next_count_ptr.toint()),
+            Int64(scratch_ptr.toint()),
+            delay_iters,
+        ).launch(grid=(1, 1, 1), block=(32, 1, 1), use_pdl=True, stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        live_rows_addr: Int64,
+        next_count_addr: Int64,
+        scratch_addr: Int64,
+        delay_iters: Int32,
+    ):
+        tidx = Int32(cute.arch.thread_idx()[0])
+        # Release dependent _Hy4Bf16RmsNormWide grid early BEFORE publishing live_rows_ptr.
+        cute.arch.griddepcontrol_launch_dependents()
+
+        acc = Uint32(0)
+        if tidx == Int32(0):
+            acc = _ld_global_u32_ordered(scratch_addr)
+        for _ in range(delay_iters):
+            _nanosleep_ordered(Int32(2000))
+            if tidx == Int32(0):
+                acc = acc * Uint32(1664525) + Uint32(1013904223)
+                _st_global_u32_ordered(scratch_addr, acc)
+                acc = _ld_global_u32_ordered(scratch_addr)
+        if tidx == Int32(0):
+            target = Int32(_ld_global_u32_ordered(next_count_addr))
+            _st_global_i32_ordered(live_rows_addr, target)
+        cute.arch.sync_threads()
+
+
+class _PdlLiveRowsConsumer:
+    @cute.jit
+    def __call__(
+        self,
+        live_rows_ptr: cute.Pointer,
+        rmsnorm_out_ptr: cute.Pointer,
+        sentinel_ptr: cute.Pointer,
+        bucket_rows: Int32,
+        width: Int32,
+        sentinel_magic: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            live_rows_ptr,
+            Int64(rmsnorm_out_ptr.toint()),
+            Int64(sentinel_ptr.toint()),
+            bucket_rows,
+            width,
+            sentinel_magic,
+        ).launch(grid=(1, 1, 1), block=(32, 1, 1), use_pdl=True, stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        live_rows_ptr: cute.Pointer,
+        rmsnorm_out_addr: Int64,
+        sentinel_addr: Int64,
+        bucket_rows: Int32,
+        width: Int32,
+        sentinel_magic: Int32,
+    ):
+        cute.arch.griddepcontrol_wait()
+        observed = load_live_rows(bucket_rows, live_rows_ptr)
+        tidx = Int32(cute.arch.thread_idx()[0])
+        if tidx == Int32(0):
+            row_bytes = Int64(width) * Int64(2)
+            row0_word = Uint32(0)
+            last_row_word = Uint32(0)
+            if observed > Int32(0):
+                row0_word = _ld_global_u32_ordered(rmsnorm_out_addr)
+                last_row_word = _ld_global_u32_ordered(
+                    rmsnorm_out_addr + Int64(observed - Int32(1)) * row_bytes
+                )
+            _st_global_i32_ordered(sentinel_addr, sentinel_magic)
+            _st_global_i32_ordered(sentinel_addr + Int64(4), observed)
+            _st_global_u32_ordered(sentinel_addr + Int64(8), row0_word)
+            _st_global_u32_ordered(sentinel_addr + Int64(12), last_row_word)
+        cute.arch.griddepcontrol_launch_dependents()
+
+
+def _compile_hy4_pdl_probe_kernels():
+    """Compile minimal CuTe DSL PDL producer and downstream consumer kernels for RMSNorm ordering checks."""
+    p_i32 = make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4)
+    p_u32 = make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
+    p_bf16 = make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
+    stream = current_cuda_stream()
+    producer = cute.compile(_PdlLiveRowsProducer(), p_i32, p_i32, p_u32, Int32(1), stream)
+    consumer = cute.compile(
+        _PdlLiveRowsConsumer(), p_i32, p_bf16, p_i32, Int32(16), Int32(3072), Int32(1), stream
+    )
+    return producer, consumer
+
+
+@pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")
+@pytest.mark.parametrize("width", [3072, 6144])
+def test_hy4_rmsnorm_wide_pdl_producer_ordering_gpu(width: int):
+    """GPU regression: _Hy4Bf16RmsNormWide waits on PDL before reading live_rows_ptr and unblocks downstream on 0."""
+    import cutlass
+    import cutlass.cute as cute
+    import torch
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x._lib.utils import current_cuda_stream, make_ptr
+    from b12x.integration.cuteafd import pointwise as pw
+
+    hy4 = pw._Hy4Bf16RmsNorm(width, 1e-5)
+    assert isinstance(hy4.decode, pw._Hy4Bf16RmsNormWide) and hy4.decode.use_pdl is True
+    assert isinstance(hy4.prefill, pw._Hy4Bf16RmsNormWide) and hy4.prefill.use_pdl is False
+
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(34799 + width)
+    bucket = 16
+    canary_u16 = 0xBEEF
+    sentinel_magic = 0x13572468
+    delay_iters = 64
+
+    p_exact = pw.compile_affine_norm_aot(
+        width=width,
+        heads=1,
+        eps=1e-5,
+        input_dtype=torch.bfloat16,
+        parameter_dtype=torch.bfloat16,
+        live_rows=False,
+    )
+    p_live = pw.compile_affine_norm_aot(
+        width=width,
+        heads=1,
+        eps=1e-5,
+        input_dtype=torch.bfloat16,
+        parameter_dtype=torch.bfloat16,
+        live_rows=True,
+    )
+    producer, consumer = _compile_hy4_pdl_probe_kernels()
+
+    x_clean = torch.randn((bucket, 1, width), dtype=torch.bfloat16, device=dev, generator=gen)
+    w = torch.randn((width,), dtype=torch.bfloat16, device=dev, generator=gen) * 0.5 + 1.0
+    x_in = x_clean.clone()
+    out_live = torch.empty((bucket, 1, width), dtype=torch.bfloat16, device=dev)
+    out_ref = torch.empty_like(out_live)
+    d_live = torch.zeros((1,), dtype=torch.int32, device=dev)
+    d_next = torch.zeros((1,), dtype=torch.int32, device=dev)
+    d_scratch = torch.zeros((1,), dtype=torch.uint32, device=dev)
+    d_sentinel = torch.zeros((4,), dtype=torch.int32, device=dev)
+
+    pdl_stream = torch.cuda.Stream(device=dev)
+    d_live_ptr = make_ptr(cutlass.Int32, int(d_live.data_ptr()), cute.AddressSpace.gmem, assumed_align=4)
+    d_next_ptr = make_ptr(cutlass.Int32, int(d_next.data_ptr()), cute.AddressSpace.gmem, assumed_align=4)
+    d_scratch_ptr = make_ptr(cutlass.Uint32, int(d_scratch.data_ptr()), cute.AddressSpace.gmem, assumed_align=4)
+    out_ptr = make_ptr(cutlass.BFloat16, int(out_live.data_ptr()), cute.AddressSpace.gmem, assumed_align=16)
+    d_sentinel_ptr = make_ptr(cutlass.Int32, int(d_sentinel.data_ptr()), cute.AddressSpace.gmem, assumed_align=16)
+
+    def prep_case(stale: int, new_count: int):
+        expected = min(max(new_count, 0), bucket)
+        x_in.copy_(x_clean)
+        if expected < bucket:
+            x_in[expected:].fill_(float("nan"))
+        out_live.view(torch.uint16).fill_(canary_u16)
+        d_live.fill_(stale)
+        d_next.fill_(new_count)
+        d_scratch.zero_()
+        d_sentinel.zero_()
+
+    def launch_chain():
+        stream = current_cuda_stream()
+        producer(d_live_ptr, d_next_ptr, d_scratch_ptr, cutlass.Int32(delay_iters), stream)
+        p_live.launch(x_in, w, None, None, None, None, out_live, d_live, scalars=(bucket,))
+        consumer(
+            d_live_ptr,
+            out_ptr,
+            d_sentinel_ptr,
+            cutlass.Int32(bucket),
+            cutlass.Int32(width),
+            cutlass.Int32(sentinel_magic),
+            stream,
+        )
+
+    def verify_case(new_count: int):
+        expected = min(max(new_count, 0), bucket)
+        assert int(d_scratch[0].item()) != 0
+        assert int(d_live[0].item()) == new_count
+        if expected > 0:
+            out_ref[:expected].fill_(float("nan"))
+            p_exact.launch(x_clean[:expected], w, None, None, None, None, out_ref[:expected], scalars=(expected,))
+            torch.cuda.synchronize()
+            _assert_bits_equal(out_live[:expected], out_ref[:expected])
+            assert torch.isfinite(out_live[:expected]).all()
+            assert torch.count_nonzero(out_live[:expected]) > 0
+            exp_row0_word = int(out_ref[0, 0, :2].view(torch.int32).item())
+            exp_last_word = int(out_ref[expected - 1, 0, :2].view(torch.int32).item())
+        else:
+            exp_row0_word = 0
+            exp_last_word = 0
+        if expected < bucket:
+            assert (out_live[expected:bucket].view(torch.uint16) == canary_u16).all()
+        assert int(d_sentinel[0].item()) == sentinel_magic
+        assert int(d_sentinel[1].item()) == expected
+        assert int(d_sentinel[2].item()) == exp_row0_word
+        assert int(d_sentinel[3].item()) == exp_last_word
+
+    pdl_cases = [
+        (2, 5),    # stale smaller -> larger count
+        (12, 3),   # stale larger -> smaller count (rows 3..12 must NOT see stale 12)
+        (8, 0),    # stale non-zero -> 0 (all RMSNorm CTAs exit early, chain still completes)
+        (0, 16),   # stale 0 -> full bucket
+        (16, 1),   # full bucket -> single row
+        (3, 21),   # clamp > bucket
+    ]
+
+    # Warm up driver launch paths so producer -> p_live -> consumer submit back-to-back on GPU.
+    with torch.cuda.stream(pdl_stream):
+        prep_case(bucket, bucket)
+        launch_chain()
+    pdl_stream.synchronize()
+
+    # 1. Eager non-default CUDA stream execution.
+    for stale, new_count in pdl_cases:
+        with torch.cuda.stream(pdl_stream):
+            prep_case(stale, new_count)
+            launch_chain()
+        pdl_stream.synchronize()
+        verify_case(new_count)
+
+    # 2. Frozen CUDA graph capture and replay across all (stale, new_count) mutations.
+    with kernel_resolution_guard(f"hy4_rmsnorm_{width}_pdl_graph"):
+        with torch.cuda.stream(pdl_stream):
+            prep_case(bucket, bucket)
+            launch_chain()
+            pdl_stream.synchronize()
+            g_cap = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_cap, stream=pdl_stream):
+                launch_chain()
+            pdl_stream.synchronize()
+            for stale, new_count in pdl_cases:
+                prep_case(stale, new_count)
+                before = _gpu_alloc_count()
+                g_cap.replay()
+                after = _gpu_alloc_count()
+                pdl_stream.synchronize()
+                assert after == before
+                verify_case(new_count)
