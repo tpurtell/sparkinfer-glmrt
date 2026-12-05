@@ -820,11 +820,12 @@ class _Select:
 
     Dispatches on runtime ``rows`` with zero live-request compile keys and 8192-key
     super-chunks across the 4 existing 2048-element per-row banks:
-    - ``rows <= 64`` (decode/verify): ``score_decode`` runs 1 row per CTA
-      (``DECODE_BK=64``, flipped Q/K MMA loop) so every row stays 100% bitwise-identical
-      across all ``rows in 1..64``.
-    - ``64 < rows <= 384``: ``score_prefill_med`` (``MED_BQ=32 x MED_BK=128``, 256 threads).
-    - ``rows > 384``: ``score_prefill`` (``PREFILL_BQ=64 x PREFILL_BK=256``, 512 threads,
+    - ``rows <= 64`` (decode/verify, and unconditionally for ``live_rows``):
+      ``score_decode`` runs 1 row per CTA (``DECODE_BK=64``, flipped Q/K MMA loop)
+      with the 8K super-chunk selector so every row stays 100% bitwise-identical
+      across all ``live <= 64`` regardless of bucket capacity.
+    - ``64 < rows <= 384`` (non-live): ``score_prefill_med`` (``MED_BQ=32 x MED_BK=128``, 256 threads).
+    - ``rows > 384`` (non-live): ``score_prefill`` (``PREFILL_BQ=64 x PREFILL_BK=256``, 512 threads,
       one-shot E4M3-to-BF16 key conversion, 32 k-tiles/chunk L2 Q sharing).
     - Selection/folding: 512-thread 11-11-10 bit register-fused radix select, deferred
       intermediate-chunk boundary slack, exact Float64 scoring across signed cancellation
@@ -964,121 +965,100 @@ class _Select:
                 selected: cute.Pointer, lengths: cute.Pointer,
                 rows: Int32, width: Int32, table_stride: Int32, stream: cuda.CUstream,
                 live_rows_ptr: cute.Pointer | None = None):
-        is_decode = rows <= Int32(64)
-        use_8k = rows <= Int32(512)
-        is_med = (rows <= Int32(384)) if use_8k else (rows <= Int32(1024))
-        scorer_bk = Int32(self.DECODE_BK) if is_decode else (Int32(self.MED_BK) if is_med else Int32(self.PREFILL_BK))
-        chunk_step = Int32(_SELECT_SUPER_CHUNK) if use_8k else Int32(SELECT_CHUNK)
-        row_tiles_med = (rows + Int32(self.MED_BQ - 1)) // Int32(self.MED_BQ)
-        row_tiles_pre = (rows + Int32(self.PREFILL_BQ - 1)) // Int32(self.PREFILL_BQ)
-        chunks = (width + chunk_step - Int32(1)) // chunk_step
-
-        for chunk in range(chunks):
-            offset = chunk * chunk_step
-            extent = cutlass.min(width - offset, chunk_step)
-            if is_decode:
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # Live decode/verify buckets must stay on the deterministic decode scorer +
+            # 8K selector path regardless of bucket capacity so (bucket > 64, live <= 64)
+            # remains bitwise identical to exact-row decode.
+            chunk_step = Int32(_SELECT_SUPER_CHUNK)
+            chunks = (width + chunk_step - Int32(1)) // chunk_step
+            for chunk in range(chunks):
+                offset = chunk * chunk_step
+                extent = cutlass.min(width - offset, chunk_step)
                 dec_k_tiles = (extent + Int32(self.DECODE_BK - 1)) // Int32(self.DECODE_BK)
-                if cutlass.const_expr(live_rows_ptr is None):
+                self.score_decode(
+                    query, weights, cache, positions, sequence_ids, pages,
+                    logits, values, values_alt, indices_alt, selected, prefix,
+                    offset, extent, table_stride, Int32(0), rows, live_rows_ptr,
+                ).launch(grid=(dec_k_tiles, rows, 1), block=(128, 1, 1), stream=stream)
+                if chunk == 0:
+                    self.seed_select_8k(
+                        query, weights, cache, sequence_ids, pages,
+                        logits, values_alt, indices_alt, selected, prefix,
+                        values, indices, extent, width, table_stride, Int32(self.DECODE_BK),
+                        cache, values, rows, live_rows_ptr,
+                    ).launch(grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)
+                else:
+                    self.fold_chunk_8k(
+                        query, weights, cache, sequence_ids, pages,
+                        logits, values_alt, indices_alt, selected, prefix,
+                        values, indices, offset, extent, width, table_stride, cache,
+                        rows, live_rows_ptr,
+                    ).launch(grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)
+
+            self.union_sorted(
+                positions, sequence_ids, pages, indices, selected, lengths, table_stride,
+                rows, live_rows_ptr,
+            ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        else:
+            is_decode = rows <= Int32(64)
+            use_8k = rows <= Int32(512)
+            is_med = (rows <= Int32(384)) if use_8k else (rows <= Int32(1024))
+            scorer_bk = Int32(self.DECODE_BK) if is_decode else (Int32(self.MED_BK) if is_med else Int32(self.PREFILL_BK))
+            chunk_step = Int32(_SELECT_SUPER_CHUNK) if use_8k else Int32(SELECT_CHUNK)
+            row_tiles_med = (rows + Int32(self.MED_BQ - 1)) // Int32(self.MED_BQ)
+            row_tiles_pre = (rows + Int32(self.PREFILL_BQ - 1)) // Int32(self.PREFILL_BQ)
+            chunks = (width + chunk_step - Int32(1)) // chunk_step
+
+            for chunk in range(chunks):
+                offset = chunk * chunk_step
+                extent = cutlass.min(width - offset, chunk_step)
+                if is_decode:
+                    dec_k_tiles = (extent + Int32(self.DECODE_BK - 1)) // Int32(self.DECODE_BK)
                     self.score_decode(
                         query, weights, cache, positions, sequence_ids, pages,
                         logits, values, values_alt, indices_alt, selected, prefix,
                         offset, extent, table_stride, Int32(0),
                     ).launch(grid=(dec_k_tiles, rows, 1), block=(128, 1, 1), stream=stream)
-                else:
-                    self.score_decode(
-                        query, weights, cache, positions, sequence_ids, pages,
-                        logits, values, values_alt, indices_alt, selected, prefix,
-                        offset, extent, table_stride, Int32(0), rows, live_rows_ptr,
-                    ).launch(grid=(dec_k_tiles, rows, 1), block=(128, 1, 1), stream=stream)
-            elif is_med:
-                med_k_tiles = (extent + Int32(self.MED_BK - 1)) // Int32(self.MED_BK)
-                if cutlass.const_expr(live_rows_ptr is None):
+                elif is_med:
+                    med_k_tiles = (extent + Int32(self.MED_BK - 1)) // Int32(self.MED_BK)
                     self.score_prefill_med(
                         query, weights, cache, positions, sequence_ids, pages,
                         logits, values, values_alt, indices_alt, selected, prefix,
                         rows, offset, extent, table_stride,
                     ).launch(grid=(row_tiles_med, med_k_tiles, 1), block=(256, 1, 1), stream=stream)
                 else:
-                    self.score_prefill_med(
-                        query, weights, cache, positions, sequence_ids, pages,
-                        logits, values, values_alt, indices_alt, selected, prefix,
-                        rows, offset, extent, table_stride, live_rows_ptr,
-                    ).launch(grid=(row_tiles_med, med_k_tiles, 1), block=(256, 1, 1), stream=stream)
-            else:
-                pre_k_tiles = (extent + Int32(self.PREFILL_BK - 1)) // Int32(self.PREFILL_BK)
-                if cutlass.const_expr(live_rows_ptr is None):
+                    pre_k_tiles = (extent + Int32(self.PREFILL_BK - 1)) // Int32(self.PREFILL_BK)
                     self.score_prefill(
                         query, weights, cache, positions, sequence_ids, pages,
                         logits, values, values_alt, indices_alt, selected, prefix,
                         rows, offset, extent, table_stride,
                     ).launch(grid=(row_tiles_pre, pre_k_tiles, 1), block=(512, 1, 1), stream=stream)
-                else:
-                    self.score_prefill(
-                        query, weights, cache, positions, sequence_ids, pages,
-                        logits, values, values_alt, indices_alt, selected, prefix,
-                        rows, offset, extent, table_stride, live_rows_ptr,
-                    ).launch(grid=(row_tiles_pre, pre_k_tiles, 1), block=(512, 1, 1), stream=stream)
-            if use_8k:
-                if chunk == 0:
-                    if cutlass.const_expr(live_rows_ptr is None):
+                if use_8k:
+                    if chunk == 0:
                         self.seed_select_8k(
                             query, weights, cache, sequence_ids, pages,
                             logits, values_alt, indices_alt, selected, prefix,
                             values, indices, extent, width, table_stride, scorer_bk, cache, values,
                         ).launch(grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)
                     else:
-                        self.seed_select_8k(
-                            query, weights, cache, sequence_ids, pages,
-                            logits, values_alt, indices_alt, selected, prefix,
-                            values, indices, extent, width, table_stride, scorer_bk, cache, values,
-                            rows, live_rows_ptr,
-                        ).launch(grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)
-                else:
-                    if cutlass.const_expr(live_rows_ptr is None):
                         self.fold_chunk_8k(
                             query, weights, cache, sequence_ids, pages,
                             logits, values_alt, indices_alt, selected, prefix,
                             values, indices, offset, extent, width, table_stride, cache,
                         ).launch(grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)
-                    else:
-                        self.fold_chunk_8k(
-                            query, weights, cache, sequence_ids, pages,
-                            logits, values_alt, indices_alt, selected, prefix,
-                            values, indices, offset, extent, width, table_stride, cache,
-                            rows, live_rows_ptr,
-                        ).launch(grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)
-            else:
-                if chunk == 0:
-                    if cutlass.const_expr(live_rows_ptr is None):
-                        self.seed_chunk0(
-                            weights, logits, prefix, values, indices, values_alt, extent, scorer_bk,
-                        ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
-                    else:
-                        self.seed_chunk0(
-                            weights, logits, prefix, values, indices, values_alt, extent, scorer_bk,
-                            rows, live_rows_ptr,
-                        ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
                 else:
-                    if cutlass.const_expr(live_rows_ptr is None):
-                        self.fold_chunk(
-                            query, weights, cache, sequence_ids, pages, logits, prefix,
-                            values, indices, values_alt, offset, extent, table_stride,
+                    if chunk == 0:
+                        self.seed_chunk0(
+                            weights, logits, prefix, values, indices, values_alt, extent, scorer_bk,
                         ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
                     else:
                         self.fold_chunk(
                             query, weights, cache, sequence_ids, pages, logits, prefix,
                             values, indices, values_alt, offset, extent, table_stride,
-                            rows, live_rows_ptr,
                         ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
 
-        if cutlass.const_expr(live_rows_ptr is None):
             self.union_sorted(
                 positions, sequence_ids, pages, indices, selected, lengths, table_stride,
-            ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
-        else:
-            self.union_sorted(
-                positions, sequence_ids, pages, indices, selected, lengths, table_stride,
-                rows, live_rows_ptr,
             ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
 
     @cute.jit
@@ -1369,7 +1349,6 @@ class _Select:
         logits: cute.Pointer, values: cute.Pointer, values_alt: cute.Pointer, indices_alt: cute.Pointer,
         selected: cute.Pointer, prefix: cute.Pointer,
         rows: Int32, offset: Int32, extent: Int32, table_stride: Int32,
-        live_rows_ptr: cute.Pointer | None = None,
     ):
         row_tile, k_tile, _ = cute.arch.block_idx()
         tid = Int32(cute.arch.thread_idx()[0])
@@ -1381,11 +1360,6 @@ class _Select:
         ltid = lane & Int32(3)
 
         r_base = Int32(row_tile) * Int32(self.MED_BQ)
-        eff_rows = rows
-        if cutlass.const_expr(live_rows_ptr is not None):
-            eff_rows = load_live_rows(rows, live_rows_ptr)
-            if r_base >= eff_rows:
-                _exit_thread()
         local_k0 = Int32(k_tile) * Int32(self.MED_BK)
         token_k0 = offset + local_k0
 
@@ -1407,7 +1381,7 @@ class _Select:
             fence_mbarrier_init_release_cluster()
         if warp_id == Int32(0):
             r_abs = r_base + lane
-            valid_row = r_abs < eff_rows
+            valid_row = r_abs < rows
             r64 = Int64(r_abs)
             pos_r = Int32(positions[r64]) if valid_row else Int32(-1)
             n_r = cutlass.max(Int32(0), pos_r + Int32(1) - Int32(WINDOW))
@@ -1433,7 +1407,7 @@ class _Select:
         row_in_16 = tid >> Int32(4)
         q_half_sub = (tid >> Int32(3)) & Int32(1)
         q_ch = tid & Int32(7)
-        cp_q_rem = eff_rows - (r_base + row_in_16)
+        cp_q_rem = rows - (r_base + row_in_16)
         cp_q_g0 = q_base_ptr + Int64(r_base + row_in_16) * Int64(16384) + Int64((tid & Int32(15)) * 16)
         cp_q_s0 = q_half_sub * Int32(4096) + row_in_16 * Int32(128) + (q_ch ^ (row_in_16 & Int32(7))) * Int32(16)
 
@@ -1672,7 +1646,6 @@ class _Select:
         logits: cute.Pointer, values: cute.Pointer, values_alt: cute.Pointer, indices_alt: cute.Pointer,
         selected: cute.Pointer, prefix: cute.Pointer,
         rows: Int32, offset: Int32, extent: Int32, table_stride: Int32,
-        live_rows_ptr: cute.Pointer | None = None,
     ):
         row_tile, k_tile, _ = cute.arch.block_idx()
         tid = Int32(cute.arch.thread_idx()[0])
@@ -1684,11 +1657,6 @@ class _Select:
         ltid = lane & Int32(3)
 
         r_base = Int32(row_tile) * Int32(self.PREFILL_BQ)
-        eff_rows = rows
-        if cutlass.const_expr(live_rows_ptr is not None):
-            eff_rows = load_live_rows(rows, live_rows_ptr)
-            if r_base >= eff_rows:
-                _exit_thread()
         local_k0 = Int32(k_tile) * Int32(self.PREFILL_BK)
         token_k0 = offset + local_k0
 
@@ -1710,7 +1678,7 @@ class _Select:
         if warp_id < Int32(2):
             r_loc = warp_id * Int32(32) + lane
             r_abs = r_base + r_loc
-            valid_row = r_abs < eff_rows
+            valid_row = r_abs < rows
             r64 = Int64(r_abs)
             pos_r = Int32(positions[r64]) if valid_row else Int32(-1)
             n_r = cutlass.max(Int32(0), pos_r + Int32(1) - Int32(WINDOW))
@@ -1737,8 +1705,8 @@ class _Select:
 
         cp_row0 = tid >> Int32(4)
         cp_ch = tid & Int32(15)
-        cp_pred0 = Int32(1) if (r_base + cp_row0) < eff_rows else Int32(0)
-        cp_pred1 = Int32(1) if (r_base + cp_row0 + Int32(32)) < eff_rows else Int32(0)
+        cp_pred0 = Int32(1) if (r_base + cp_row0) < rows else Int32(0)
+        cp_pred1 = Int32(1) if (r_base + cp_row0 + Int32(32)) < rows else Int32(0)
         cp_q_g0 = q_base_ptr + Int64(r_base + cp_row0) * Int64(64 * 128 * 2) + Int64(cp_ch * 16)
         cp_q_s0 = cp_row0 * Int32(256) + (cp_ch ^ (cp_row0 & Int32(7))) * Int32(16)
 
@@ -1844,8 +1812,8 @@ class _Select:
                     cp_async4_shared_global_pred(sQ_nxt + cp_q_s0 + Int32(32 * 256), cp_q_g0 + Int64(32 * 64 * 128 * 2) + hn_off, cp_pred1)
                     cute.arch.cp_async_commit_group()
 
-                w0_v = ld_global_nc_f32(w_base_ptr + (Int64(row0_abs) * Int64(64) + Int64(h_cur)) * Int64(4)) if row0_abs < eff_rows else Float32(0.0)
-                w1_v = ld_global_nc_f32(w_base_ptr + (Int64(row1_abs) * Int64(64) + Int64(h_cur)) * Int64(4)) if row1_abs < eff_rows else Float32(0.0)
+                w0_v = ld_global_nc_f32(w_base_ptr + (Int64(row0_abs) * Int64(64) + Int64(h_cur)) * Int64(4)) if row0_abs < rows else Float32(0.0)
+                w1_v = ld_global_nc_f32(w_base_ptr + (Int64(row1_abs) * Int64(64) + Int64(h_cur)) * Int64(4)) if row1_abs < rows else Float32(0.0)
                 self._score_full_head_mma_8nt(sQ_cur, sK_addr, qr_smem, a_half, qr_xor, k_tok_base, k_r, k_m, sc_arr)
                 m0_h = Float32(0.0)
                 m1_h = Float32(0.0)
@@ -2982,13 +2950,9 @@ class _Select:
     def seed_chunk0(
         self, weights: cute.Pointer, logits: cute.Pointer, prefix: cute.Pointer, values: cute.Pointer,
         indices: cute.Pointer, values_alt: cute.Pointer, extent: Int32, scorer_bk: Int32,
-        rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None,
     ):
         """256-thread guarded copy of chunk 0 (<=2048 keys) plus running min, max_abs, and contrib tracking."""
         row = Int64(cute.arch.block_idx()[0])
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
-                _exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
@@ -3121,13 +3085,9 @@ class _Select:
         sequence_ids: cute.Pointer, pages: cute.Pointer, logits: cute.Pointer, prefix: cute.Pointer,
         values: cute.Pointer, indices: cute.Pointer, values_alt: cute.Pointer,
         offset: Int32, extent: Int32, table_stride: Int32,
-        rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None,
     ):
         """256-thread in-place SMEM fold (2048 carry + <=2048 new -> 2048) with scale- and cancellation-aware exact FP64 tie-break."""
         row = Int64(cute.arch.block_idx()[0])
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
-                _exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         warp = tid >> Int32(5)
         lane = tid & Int32(31)

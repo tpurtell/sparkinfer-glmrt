@@ -294,6 +294,11 @@ with exportable_compilation():
             assert len(live_res) == 2 and len(base_res) == 3, (
                 f"{{arch}} {{label}}: expected 3->2 kernels (decode+merge only), got {{len(base_res)}}->{{len(live_res)}}"
             )
+        if label == "ernie55_index_select":
+            # Live index_select stays unconditionally on score_decode + 8K selector + union_sorted (4 kernels, no prefill/2K).
+            assert len(live_res) == 4 and len(base_res) == 8, (
+                f"{{arch}} {{label}}: expected 8->4 kernels (decode+8k only), got {{len(base_res)}}->{{len(live_res)}}"
+            )
         total_live_fns += len(live_res)
         base_max_stack = max(r[2] for r in base_res)
         for tag, res in (("base", base_res), ("live", live_res)):
@@ -1861,7 +1866,9 @@ def test_ernie55_mla_dsa_live_rows_gpu():
             if live < bucket:
                 assert torch.isnan(q_l[live:]).all() and torch.isnan(w_l[live:]).all()
 
-    # 5. ernie55_index_select (multi-chunk > 8192 + decode <=64 + prefill_med bucket=96).
+    # 5. ernie55_index_select (multi-chunk > 8192 + decode <=64 + wide-bucket 96 exact-row & FP64 oracle).
+    from b12x.integration.cuteafd.ernie55_mla_dsa import WINDOW
+
     n_pages_sel = 36  # 36 * 256 = 9216 tokens (> 8192 super-chunk!)
     n_tok_sel = n_pages_sel * PAGE
     idx_cache = _make_index_records(n_tok_sel, dev, gen)
@@ -1872,6 +1879,13 @@ def test_ernie55_mla_dsa_live_rows_gpu():
     seq_sel_c = torch.zeros((96,), dtype=torch.int32, device=dev)
     q_sel_c = (torch.randn((96, 64, 128), device=dev, generator=gen) * 0.25).to(torch.bfloat16)
     w_sel_c = torch.randn((96, 64), dtype=torch.float32, device=dev, generator=gen) * 0.2
+
+    ord_sel = torch.arange(n_tok_sel, device=dev)
+    slots_sel = pages_sel[0, ord_sel // PAGE].long() * PAGE + (ord_sel % PAGE)
+    exact_keys_sel = (
+        idx_cache[slots_sel, :128].contiguous().view(torch.float8_e4m3fn).double()
+        * idx_cache[slots_sel, 128:].contiguous().view(torch.float32).double()
+    )
 
     p_sel_e = compile_ernie55_index_select_aot(max_rows=96, max_context=16384, live_rows=False)
     p_sel_l = compile_ernie55_index_select_aot(max_rows=96, max_context=16384, live_rows=True)
@@ -1893,12 +1907,7 @@ def test_ernie55_mla_dsa_live_rows_gpu():
         w_in = torch.empty((bucket, 64), dtype=torch.float32, device=dev)
         pos_in = torch.empty((bucket,), dtype=torch.int32, device=dev)
         seq_in = torch.empty((bucket,), dtype=torch.int32, device=dev)
-        ref_full = _alloc_sel_scratch(bucket)
-        if bucket > 64:
-            p_sel_e.launch(q_sel_c[:bucket], w_sel_c[:bucket], idx_cache, pos_sel_c[:bucket], seq_sel_c[:bucket],
-                           pages_sel, *ref_full, scalars=(bucket, sel_width, n_pages_sel))
-            torch.cuda.synchronize(dev)
-        sweep = [0, 1, 7, 65, 96] if bucket == 96 else [0, 1, 3, bucket]
+        sweep = [0, 1, 7, 16, 64, 65, 96] if bucket == 96 else [0, 1, 3, bucket]
         for live in sweep:
             q_in.copy_(q_sel_c[:bucket])
             w_in.copy_(w_sel_c[:bucket])
@@ -1915,7 +1924,8 @@ def test_ernie55_mla_dsa_live_rows_gpu():
                            scalars=(bucket, sel_width, n_pages_sel))
             torch.cuda.synchronize(dev)
             if live > 0:
-                if bucket <= 64:
+                if live <= 64:
+                    # Exact-row non-live oracle (rows = live <= 64 -> score_decode + 8K selector).
                     buf_r = _alloc_sel_scratch(live)
                     p_sel_e.launch(q_sel_c[:live].contiguous(), w_sel_c[:live].contiguous(), idx_cache,
                                    pos_sel_c[:live].contiguous(), seq_sel_c[:live].contiguous(), pages_sel,
@@ -1923,48 +1933,99 @@ def test_ernie55_mla_dsa_live_rows_gpu():
                     torch.cuda.synchronize(dev)
                     ref_sel, ref_len = buf_r[-2], buf_r[-1]
                 else:
-                    ref_sel, ref_len = ref_full[-2][:live], ref_full[-1][:live]
+                    # Reference for live > 64 is exact-row decode chunks of <= 64 rows.
+                    ref_sel = torch.empty((live, UNION), dtype=torch.int32, device=dev)
+                    ref_len = torch.empty((live,), dtype=torch.int32, device=dev)
+                    for start in range(0, live, 64):
+                        end = min(live, start + 64)
+                        n_sub = end - start
+                        buf_r = _alloc_sel_scratch(n_sub)
+                        p_sel_e.launch(
+                            q_sel_c[start:end].contiguous(), w_sel_c[start:end].contiguous(), idx_cache,
+                            pos_sel_c[start:end].contiguous(), seq_sel_c[start:end].contiguous(), pages_sel,
+                            *buf_r, scalars=(n_sub, sel_width, n_pages_sel),
+                        )
+                        torch.cuda.synchronize(dev)
+                        ref_sel[start:end].copy_(buf_r[-2])
+                        ref_len[start:end].copy_(buf_r[-1])
                 assert torch.equal(buf_l[-2][:live], ref_sel), f"index_select selected b={bucket} l={live}"
                 assert torch.equal(buf_l[-1][:live], ref_len), f"index_select lengths b={bucket} l={live}"
+                if bucket == 96 and live == 7:
+                    # Independent FP64 oracle on wide-bucket live=7 (covers >8192 top-k, 2175, 0, -1, 8500, 3000).
+                    for r in range(live):
+                        n_tot = int(pos_sel_c[r].item()) + 1
+                        if n_tot <= 0:
+                            exp_len = 0
+                            exp_sel = torch.full((UNION,), -1, dtype=torch.int32, device=dev)
+                        elif n_tot <= UNION:
+                            exp_len = n_tot
+                            exp_sel = torch.full((UNION,), -1, dtype=torch.int32, device=dev)
+                            exp_sel[:n_tot] = slots_sel[:n_tot].int()
+                        else:
+                            exp_len = UNION
+                            eff_pref = min(n_tot - WINDOW, sel_width)
+                            dots = exact_keys_sel[:eff_pref] @ q_sel_c[r].double().T
+                            sc64 = (dots.relu() * w_sel_c[r].double()).sum(dim=-1)
+                            win = torch.argsort(sc64, descending=True, stable=True)[:TOPK].sort().values
+                            exp_sel = torch.cat((slots_sel[win], slots_sel[n_tot - WINDOW : n_tot])).int()
+                        assert int(buf_l[-1][r].item()) == exp_len, f"index_select FP64 len mismatch b={bucket} r={r}"
+                        assert torch.equal(buf_l[-2][r], exp_sel), f"index_select FP64 sel mismatch b={bucket} r={r}"
             if live < bucket:
                 assert torch.all(buf_l[-2][live:] == -123), f"index_select selected tail touched b={bucket} l={live}"
                 assert torch.all(buf_l[-1][live:] == -123), f"index_select lengths tail touched b={bucket} l={live}"
 
-    # Frozen graph replay + NULL/clamp for index_select on bucket=64.
-    bucket = 64
-    q_in, w_in, pos_in, seq_in = q_sel_c[:bucket].clone(), w_sel_c[:bucket].clone(), pos_sel_c[:bucket].clone(), seq_sel_c[:bucket].clone()
-    buf_l = _alloc_sel_scratch(bucket)
-    buf_r = _alloc_sel_scratch(bucket)
-    p_sel_e.launch(q_sel_c[:bucket], w_sel_c[:bucket], idx_cache, pos_sel_c[:bucket], seq_sel_c[:bucket],
-                   pages_sel, *buf_r, scalars=(bucket, sel_width, n_pages_sel))
-    torch.cuda.synchronize(dev)
-    with kernel_resolution_guard("ernie55_index_select"):
-        d_live.fill_(bucket)
-        p_sel_l.launch(q_in, w_in, idx_cache, pos_in, seq_in, pages_sel, *buf_l, d_live,
-                       scalars=(bucket, sel_width, n_pages_sel))
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+    # Frozen graph replay + NULL/clamp for index_select on bucket=64 and bucket=96.
+    for bucket in (64, 96):
+        q_in, w_in, pos_in, seq_in = (
+            q_sel_c[:bucket].clone(),
+            w_sel_c[:bucket].clone(),
+            pos_sel_c[:bucket].clone(),
+            seq_sel_c[:bucket].clone(),
+        )
+        buf_l = _alloc_sel_scratch(bucket)
+        ref_sel = torch.empty((bucket, UNION), dtype=torch.int32, device=dev)
+        ref_len = torch.empty((bucket,), dtype=torch.int32, device=dev)
+        for start in range(0, bucket, 64):
+            end = min(bucket, start + 64)
+            n_sub = end - start
+            buf_r = _alloc_sel_scratch(n_sub)
+            p_sel_e.launch(
+                q_sel_c[start:end].contiguous(), w_sel_c[start:end].contiguous(), idx_cache,
+                pos_sel_c[start:end].contiguous(), seq_sel_c[start:end].contiguous(), pages_sel,
+                *buf_r, scalars=(n_sub, sel_width, n_pages_sel),
+            )
+            torch.cuda.synchronize(dev)
+            ref_sel[start:end].copy_(buf_r[-2])
+            ref_len[start:end].copy_(buf_r[-1])
+        with kernel_resolution_guard(f"ernie55_index_select_b{bucket}"):
+            d_live.fill_(bucket)
             p_sel_l.launch(q_in, w_in, idx_cache, pos_in, seq_in, pages_sel, *buf_l, d_live,
                            scalars=(bucket, sel_width, n_pages_sel))
-        for live in (0, 1, 7, 31, 64):
-            def _setup():
-                q_in.copy_(q_sel_c[:bucket])
-                w_in.copy_(w_sel_c[:bucket])
-                pos_in.copy_(pos_sel_c[:bucket])
-                seq_in.copy_(seq_sel_c[:bucket])
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                p_sel_l.launch(q_in, w_in, idx_cache, pos_in, seq_in, pages_sel, *buf_l, d_live,
+                               scalars=(bucket, sel_width, n_pages_sel))
+            graph_sweep = (0, 1, 7, 16, 64, 65, 96) if bucket == 96 else (0, 1, 7, 31, 64)
+            for live in graph_sweep:
+                def _setup():
+                    q_in.copy_(q_sel_c[:bucket])
+                    w_in.copy_(w_sel_c[:bucket])
+                    pos_in.copy_(pos_sel_c[:bucket])
+                    seq_in.copy_(seq_sel_c[:bucket])
+                    if live < bucket:
+                        q_in[live:].fill_(float("nan"))
+                        w_in[live:].fill_(float("nan"))
+                        pos_in[live:].fill_(999999)
+                        seq_in[live:].fill_(999999)
+                    buf_l[-2].fill_(-123)
+                    buf_l[-1].fill_(-123)
+                    d_live.fill_(live)
+                _assert_captured_replay_no_alloc(graph, _setup)
+                if live > 0:
+                    assert torch.equal(buf_l[-2][:live], ref_sel[:live])
+                    assert torch.equal(buf_l[-1][:live], ref_len[:live])
                 if live < bucket:
-                    q_in[live:].fill_(float("nan"))
-                    pos_in[live:].fill_(999999)
-                    seq_in[live:].fill_(999999)
-                buf_l[-2].fill_(-123)
-                buf_l[-1].fill_(-123)
-                d_live.fill_(live)
-            _assert_captured_replay_no_alloc(graph, _setup)
-            if live > 0:
-                assert torch.equal(buf_l[-2][:live], buf_r[-2][:live])
-                assert torch.equal(buf_l[-1][:live], buf_r[-1][:live])
-            if live < bucket:
-                assert torch.all(buf_l[-2][live:] == -123) and torch.all(buf_l[-1][live:] == -123)
+                    assert torch.all(buf_l[-2][live:] == -123) and torch.all(buf_l[-1][live:] == -123)
 
     # 6. ernie55_mla_attention (all 6 KV formats + fp8 direct _max_splits=1;
     #    including bucket=96 > 64 to prove split-decode invariance vs exact-row decode!).
