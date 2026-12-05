@@ -292,7 +292,7 @@ def resolve_k4_mul1_ws_policy(
         return K4Mul1WSPolicy()
 
     # 2. GLM 5.3 Flash MUL1 (H=4096, I in {256, 384, 512, 640, 768, 1024, 2048},
-    #    k=8, silu clamp=10, (3, 4)) — qualified on SM121 (SM120 deferred).
+    #    k=8, silu clamp=10, (3, 4)) — qualified on SM121 (SM120 handled below).
     #    At cap=2752 (76.4 routes/expert -> 64+12 tail blocks), unfused WS keeps
     #    a=3/bc=5 SMEM staging and beats fused on uniform waves while still
     #    winning +7.2..7.5% on Zipf-skewed waves; cap<=2048 and cap>=4096 win
@@ -328,7 +328,7 @@ def resolve_k4_mul1_ws_policy(
         return replace(pol, **_WS_POLICY_OVERRIDE) if _WS_POLICY_OVERRIDE else pol
 
     # 3. Hy4-flash MUL1 (H=1536, I in {256, 384, 768, 1536}, k=16,
-    #    silu clamp=10, (4, 5)) — qualified on SM121 (SM120 deferred).
+    #    silu clamp=10, (4, 5)) — qualified on SM121 (SM120 handled below).
     #    For I=384 (odd multiple of 128), cap<=1024 uses (128, 256) fused
     #    clamped-SwiGLU (+5.5..10.4%), while cap>=2048 widens FC1 to 192
     #    (6 consumer warps, unfused + K4 pipe + bidir + stream_store),
@@ -359,6 +359,81 @@ def resolve_k4_mul1_ws_policy(
             widen_fc1_from_128_to_256=(int(intermediate_size) % 256 == 0),
             widen_fc1_from_128_to_192=widen_192,
             widen_fc2_from_128_to_256=True,
+        )
+        return replace(pol, **_WS_POLICY_OVERRIDE) if _WS_POLICY_OVERRIDE else pol
+
+    # 4. GLM 5.3 Flash MUL1 on SM120 (RTX PRO 6000 / RTX 5090, cc=(12, 0)).
+    #    - TP1 (I >= 2048): 2*I=4096 FC1->global->act traffic exceeds L2, so
+    #      fused clamped-SwiGLU + K4 pipe + bidir + stream_store(>=1024) wins
+    #      +2.0..6.6% across cap=256..4096.
+    #    - TP2 (I < 2048, e.g. 1024): cap<=2752 keeps a=3/bc=5 unfused + K4 pipe
+    #      + dyn + bidir + stream_store(>=1024) (+1.3..3.3% uniform, +4.5% skew),
+    #      while cap>=4096 enables fused clamped-SwiGLU to keep 4096 positive and
+    #      ensure 0 racecheck hazards across all capacities.
+    if cc == (12, 0) and _is_glmf_mul1_shape(
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        tier0_bits=tier0_bits,
+        tier1_bits=tier1_bits,
+        codebook=codebook,
+        activation=activation,
+        has_swiglu_limit=has_swiglu_limit,
+        compact_weights=compact_weights,
+    ):
+        is_wide = int(intermediate_size) >= 2048
+        widen_192 = int(intermediate_size) == 384 and int(capacity) >= 2048
+        pol = K4Mul1WSPolicy(
+            profile_id="glmf_mul1_sm120",
+            use_k4_pipe=True,
+            force_dynamic_tiles=True,
+            bidir_claim=True,
+            stream_store=(int(capacity) >= 1024),
+            fused_fc1_act=(
+                (is_wide or int(capacity) >= 4096)
+                and int(block) == 64
+                and int(intermediate_size) % 256 == 0
+            ),
+            widen_fc1_from_128_to_256=(int(intermediate_size) % 256 == 0),
+            widen_fc1_from_128_to_192=widen_192,
+            widen_fc2_from_128_to_256=True,
+        )
+        return replace(pol, **_WS_POLICY_OVERRIDE) if _WS_POLICY_OVERRIDE else pol
+
+    # 5. Hy4-flash MUL1 on SM120 (RTX PRO 6000 / RTX 5090, cc=(12, 0)).
+    #    - I == 384 (TP4, odd multiple of 128): widen FC1 128 -> 192 (6 consumer
+    #      warps, unfused + K4 pipe + dyn), beating (128, 256) fused across every
+    #      capacity cap=256..4096 on both uniform and Zipf-skewed routes.
+    #    - I % 256 == 0 (TP2 I=768, TP1 I=1536, TP6 I=256): widen FC1 128 -> 256
+    #      + K4 pipe + dyn + bidir + stream_store(>=1024) + fused clamped-SwiGLU
+    #      (for block=64; block=32 at cap=256 uses act_ctas_per_sm_small_block=10).
+    if cc == (12, 0) and _is_hy4f_mul1_shape(
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        tier0_bits=tier0_bits,
+        tier1_bits=tier1_bits,
+        codebook=codebook,
+        activation=activation,
+        has_swiglu_limit=has_swiglu_limit,
+        compact_weights=compact_weights,
+    ):
+        is_384 = int(intermediate_size) == 384
+        pol = K4Mul1WSPolicy(
+            profile_id="hy4f_mul1_sm120",
+            use_k4_pipe=True,
+            force_dynamic_tiles=True,
+            bidir_claim=(not is_384),
+            stream_store=(not is_384 and int(capacity) >= 1024),
+            fused_fc1_act=(
+                not is_384
+                and int(block) == 64
+                and int(intermediate_size) % 256 == 0
+            ),
+            widen_fc1_from_128_to_256=(int(intermediate_size) % 256 == 0),
+            widen_fc1_from_128_to_192=is_384,
+            widen_fc2_from_128_to_256=True,
+            act_ctas_per_sm_small_block=10,
         )
         return replace(pol, **_WS_POLICY_OVERRIDE) if _WS_POLICY_OVERRIDE else pol
 
@@ -488,6 +563,72 @@ def resolve_k4_mul1_decode_policy(
             wait_nanosleep=64,
             rot_splits_m1=3,
             rot_splits_other=1,
+        )
+        return replace(pol, **_DECODE_POLICY_OVERRIDE) if _DECODE_POLICY_OVERRIDE else pol
+
+    # 4. GLM 5.3 Flash MUL1 on SM120: admit (3, 4) MUL1 into W4A16MixedTrellisSM120K4Decode.
+    #    max_bits=4 fits 4 pipeline stages at 3 CTAs/SM (beating 3 stages by +15..17%
+    #    at M=1 on both TP2 I=1024 and TP1 I=2048). Keep static_persistent_dispatch=False
+    #    so cap=80 serves M=2..16 via persistent decode and M=17..80 via medm prerot
+    #    (preserving CuteAFD Exl3RowPolicy).
+    if cc == (12, 0) and _is_glmf_mul1_shape(
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        tier0_bits=tier0_bits,
+        tier1_bits=tier1_bits,
+        codebook=codebook,
+        activation=activation,
+        has_swiglu_limit=has_swiglu_limit,
+        compact_weights=compact_weights,
+    ):
+        pol = K4Mul1DecodePolicy(
+            profile_id="glmf_mul1_sm120",
+            enable_k4_decode=(full_rotation_output_dtype in ("fp32", "bf16")),
+            use_branchless_rot=True,
+            static_persistent_dispatch=False,
+            sm120_persistent_stages=4,
+            sm120_persistent_ctas_per_sm=3,
+            sm120_min_blocks_per_mp=True,
+            sm120_rot_splits_m1=8,
+            sm120_rot_splits_other=4,
+            sm120_rot_nanosleep=16,
+            sm120_fc2_wait_nanosleep=32,
+            sm120_medm_fc1_stages=3,
+            sm120_medm_direct_prerot=False,
+        )
+        return replace(pol, **_DECODE_POLICY_OVERRIDE) if _DECODE_POLICY_OVERRIDE else pol
+
+    # 5. Hy4-flash MUL1 on SM120: tune W4A16MixedTrellisSM120K4Decode.
+    #    Keep 4 pipeline stages @ 3 CTAs/SM + rot_splits_m1=3 (4 H128 blocks/CTA
+    #    = 100% warp utilization for H=1536) across all shards: preserves HBM
+    #    latency hiding on wide TP1 (I=1536) while winning +4.5..7.4% at M=1
+    #    via branchless rotation, min_blocks_per_mp, and shorter wait sleeps.
+    if cc == (12, 0) and _is_hy4f_mul1_shape(
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        tier0_bits=tier0_bits,
+        tier1_bits=tier1_bits,
+        codebook=codebook,
+        activation=activation,
+        has_swiglu_limit=has_swiglu_limit,
+        compact_weights=compact_weights,
+    ):
+        pol = K4Mul1DecodePolicy(
+            profile_id="hy4f_mul1_sm120",
+            enable_k4_decode=(full_rotation_output_dtype in ("fp32", "bf16")),
+            use_branchless_rot=True,
+            static_persistent_dispatch=False,
+            sm120_persistent_stages=4,
+            sm120_persistent_ctas_per_sm=3,
+            sm120_min_blocks_per_mp=True,
+            sm120_rot_splits_m1=3,
+            sm120_rot_splits_other=3,
+            sm120_rot_nanosleep=16,
+            sm120_fc2_wait_nanosleep=32,
+            sm120_medm_fc1_stages=2,
+            sm120_medm_direct_prerot=False,
         )
         return replace(pol, **_DECODE_POLICY_OVERRIDE) if _DECODE_POLICY_OVERRIDE else pol
 

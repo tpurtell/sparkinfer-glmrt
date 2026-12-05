@@ -242,8 +242,176 @@ def test_hy4f_mul1_sm121_ws_and_decode_policy(inter: int) -> None:
     assert dec.rot_splits_other is not None and 1 <= dec.rot_splits_other <= 7
 
 
-def test_non_target_and_unqualified_sm120_stay_default() -> None:
-    # SM120 GLM Flash MUL1 & Hy4-flash MUL1 stay default (deferred until SM120 GPU qualification).
+@pytest.mark.parametrize("inter", (1024, 2048))
+def test_glmf_mul1_sm120_ws_and_decode_policy(inter: int) -> None:
+    is_wide = inter >= 2048
+    ws_2752 = resolve_k4_mul1_ws_policy(
+        hidden_size=4096,
+        intermediate_size=inter,
+        top_k=8,
+        tier0_bits=3,
+        tier1_bits=4,
+        codebook="mul1",
+        activation="silu",
+        has_swiglu_limit=True,
+        compact_weights=False,
+        row_addresses=False,
+        ws_wire=False,
+        activations="a16",
+        capacity=2752,
+        block=64,
+        capability=(12, 0),
+    )
+    assert ws_2752.profile_id == "glmf_mul1_sm120"
+    assert not ws_2752.is_ernie_sm120 and not ws_2752.is_ernie_sm121
+    assert ws_2752.use_k4_pipe and ws_2752.force_dynamic_tiles
+    assert ws_2752.bidir_claim and ws_2752.stream_store
+    assert ws_2752.fused_fc1_act == is_wide
+    assert ws_2752.widen_fc1_from_128_to_256 and ws_2752.widen_fc2_from_128_to_256
+
+    ws_4096 = resolve_k4_mul1_ws_policy(
+        hidden_size=4096,
+        intermediate_size=inter,
+        top_k=8,
+        tier0_bits=3,
+        tier1_bits=4,
+        codebook="mul1",
+        activation="silu",
+        has_swiglu_limit=True,
+        compact_weights=False,
+        row_addresses=False,
+        ws_wire=False,
+        activations="a16",
+        capacity=4096,
+        block=64,
+        capability=(12, 0),
+    )
+    assert ws_4096.profile_id == "glmf_mul1_sm120"
+    assert ws_4096.use_k4_pipe and ws_4096.bidir_claim and ws_4096.stream_store
+    assert ws_4096.fused_fc1_act
+
+    ws_256 = resolve_k4_mul1_ws_policy(
+        hidden_size=4096,
+        intermediate_size=inter,
+        top_k=8,
+        tier0_bits=3,
+        tier1_bits=4,
+        codebook="mul1",
+        activation="silu",
+        has_swiglu_limit=True,
+        compact_weights=False,
+        row_addresses=False,
+        ws_wire=False,
+        activations="a16",
+        capacity=256,
+        block=64,
+        capability=(12, 0),
+    )
+    assert ws_256.profile_id == "glmf_mul1_sm120"
+    assert not ws_256.stream_store
+    assert ws_256.fused_fc1_act == is_wide
+
+    dec = resolve_k4_mul1_decode_policy(
+        hidden_size=4096,
+        intermediate_size=inter,
+        top_k=8,
+        tier0_bits=3,
+        tier1_bits=4,
+        codebook="mul1",
+        activation="silu",
+        has_swiglu_limit=True,
+        compact_weights=False,
+        full_rotation_output_dtype="fp32",
+        capability=(12, 0),
+    )
+    assert dec.profile_id == "glmf_mul1_sm120"
+    assert dec.enable_k4_decode and dec.use_branchless_rot and dec.sm120_min_blocks_per_mp
+    assert not dec.static_persistent_dispatch
+    assert dec.sm120_persistent_stages == 4 and dec.sm120_persistent_ctas_per_sm == 3
+    assert dec.sm120_rot_splits_m1 == 8 and dec.sm120_rot_splits_other == 4
+    assert dec.sm120_rot_nanosleep == 16 and dec.sm120_fc2_wait_nanosleep == 32
+    assert dec.sm120_medm_fc1_stages == 3 and not dec.sm120_medm_direct_prerot
+
+
+@pytest.mark.parametrize("inter", (256, 384, 768, 1536))
+def test_hy4f_mul1_sm120_ws_and_decode_policy(inter: int) -> None:
+    is_384 = inter == 384
+    ws_256_b32 = resolve_k4_mul1_ws_policy(
+        hidden_size=1536,
+        intermediate_size=inter,
+        top_k=16,
+        tier0_bits=4,
+        tier1_bits=5,
+        codebook="mul1",
+        activation="silu",
+        has_swiglu_limit=True,
+        compact_weights=False,
+        row_addresses=False,
+        ws_wire=False,
+        activations="a16",
+        capacity=256,
+        block=32,
+        capability=(12, 0),
+    )
+    assert ws_256_b32.profile_id == "hy4f_mul1_sm120"
+    assert ws_256_b32.use_k4_pipe and ws_256_b32.force_dynamic_tiles
+    assert not ws_256_b32.fused_fc1_act
+    assert not ws_256_b32.stream_store
+    assert ws_256_b32.act_ctas_per_sm_small_block == 10
+    assert ws_256_b32.widen_fc1_from_128_to_192 == is_384
+    assert ws_256_b32.widen_fc1_from_128_to_256 == (not is_384)
+
+    ws_2752 = resolve_k4_mul1_ws_policy(
+        hidden_size=1536,
+        intermediate_size=inter,
+        top_k=16,
+        tier0_bits=4,
+        tier1_bits=5,
+        codebook="mul1",
+        activation="silu",
+        has_swiglu_limit=True,
+        compact_weights=False,
+        row_addresses=False,
+        ws_wire=False,
+        activations="a16",
+        capacity=2752,
+        block=64,
+        capability=(12, 0),
+    )
+    assert ws_2752.profile_id == "hy4f_mul1_sm120"
+    assert ws_2752.use_k4_pipe and ws_2752.force_dynamic_tiles
+    assert ws_2752.bidir_claim == (not is_384)
+    assert ws_2752.stream_store == (not is_384)
+    assert ws_2752.fused_fc1_act == (not is_384)
+    assert ws_2752.widen_fc1_from_128_to_192 == is_384
+    assert ws_2752.widen_fc1_from_128_to_256 == (not is_384)
+    assert ws_2752.widen_fc2_from_128_to_256
+
+    dec = resolve_k4_mul1_decode_policy(
+        hidden_size=1536,
+        intermediate_size=inter,
+        top_k=16,
+        tier0_bits=4,
+        tier1_bits=5,
+        codebook="mul1",
+        activation="silu",
+        has_swiglu_limit=True,
+        compact_weights=False,
+        full_rotation_output_dtype="fp32",
+        capability=(12, 0),
+    )
+    assert dec.profile_id == "hy4f_mul1_sm120"
+    assert dec.enable_k4_decode and dec.use_branchless_rot and dec.sm120_min_blocks_per_mp
+    assert not dec.static_persistent_dispatch
+    assert dec.sm120_persistent_stages == 4
+    assert dec.sm120_persistent_ctas_per_sm == 3
+    assert dec.sm120_rot_splits_m1 == 3
+    assert dec.sm120_rot_splits_other == 3
+    assert dec.sm120_medm_fc1_stages == 2
+
+
+def test_non_target_and_legacy_sm120_stay_default() -> None:
+    # Unsupported compute capability (e.g. SM90) stays default for glmf/hy4f.
     for h, i, k, b0, b1 in (
         (4096, 1024, 8, 3, 4),
         (4096, 2048, 8, 3, 4),
@@ -254,32 +422,46 @@ def test_non_target_and_unqualified_sm120_stay_default() -> None:
             hidden_size=h, intermediate_size=i, top_k=k, tier0_bits=b0, tier1_bits=b1,
             codebook="mul1", activation="silu", has_swiglu_limit=True,
             compact_weights=False, row_addresses=False, ws_wire=False, activations="a16",
-            capacity=2752, block=64, capability=(12, 0),
+            capacity=2752, block=64, capability=(9, 0),
         ) == K4Mul1WSPolicy()
         assert resolve_k4_mul1_decode_policy(
             hidden_size=h, intermediate_size=i, top_k=k, tier0_bits=b0, tier1_bits=b1,
             codebook="mul1", activation="silu", has_swiglu_limit=True,
-            compact_weights=False, full_rotation_output_dtype="fp32", capability=(12, 0),
+            compact_weights=False, full_rotation_output_dtype="fp32", capability=(9, 0),
         ) == K4Mul1DecodePolicy()
+        with k4_mul1_policy_mode("legacy"):
+            assert resolve_k4_mul1_ws_policy(
+                hidden_size=h, intermediate_size=i, top_k=k, tier0_bits=b0, tier1_bits=b1,
+                codebook="mul1", activation="silu", has_swiglu_limit=True,
+                compact_weights=False, row_addresses=False, ws_wire=False, activations="a16",
+                capacity=2752, block=64, capability=(12, 0),
+            ) == K4Mul1WSPolicy()
+            assert resolve_k4_mul1_decode_policy(
+                hidden_size=h, intermediate_size=i, top_k=k, tier0_bits=b0, tier1_bits=b1,
+                codebook="mul1", activation="silu", has_swiglu_limit=True,
+                compact_weights=False, full_rotation_output_dtype="fp32", capability=(12, 0),
+            ) == K4Mul1DecodePolicy()
 
-    # MCG codebook, unclamped silu, compact weights, wire, a8, or full GLM (H=6144) stay default.
-    for kw in (
-        dict(codebook="mcg"),
-        dict(has_swiglu_limit=False),
-        dict(compact_weights=True),
-        dict(ws_wire=True),
-        dict(row_addresses=True),
-        dict(activations="a8"),
-        dict(hidden_size=6144, tier0_bits=4, tier1_bits=5),
-    ):
-        base = dict(
-            hidden_size=4096, intermediate_size=1024, top_k=8, tier0_bits=3, tier1_bits=4,
-            codebook="mul1", activation="silu", has_swiglu_limit=True,
-            compact_weights=False, row_addresses=False, ws_wire=False, activations="a16",
-            capacity=2752, block=64, capability=(12, 1),
-        )
-        base.update(kw)
-        assert resolve_k4_mul1_ws_policy(**base) == K4Mul1WSPolicy()
+    # MCG codebook, unclamped silu, compact weights, wire, a8, or full GLM (H=6144) stay default
+    # on both SM120 and SM121.
+    for cap_cc in ((12, 0), (12, 1)):
+        for kw in (
+            dict(codebook="mcg"),
+            dict(has_swiglu_limit=False),
+            dict(compact_weights=True),
+            dict(ws_wire=True),
+            dict(row_addresses=True),
+            dict(activations="a8"),
+            dict(hidden_size=6144, tier0_bits=4, tier1_bits=5),
+        ):
+            base = dict(
+                hidden_size=4096, intermediate_size=1024, top_k=8, tier0_bits=3, tier1_bits=4,
+                codebook="mul1", activation="silu", has_swiglu_limit=True,
+                compact_weights=False, row_addresses=False, ws_wire=False, activations="a16",
+                capacity=2752, block=64, capability=cap_cc,
+            )
+            base.update(kw)
+            assert resolve_k4_mul1_ws_policy(**base) == K4Mul1WSPolicy()
 
 
 def test_legacy_mode_context_manager_and_no_live_request_args() -> None:

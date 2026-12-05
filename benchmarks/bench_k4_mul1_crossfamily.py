@@ -569,6 +569,7 @@ def pytorch_clamped_swiglu_oracle(
     *,
     spec: FamilySpec,
     output_dtype: str,
+    decoded_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
 ) -> torch.Tensor:
     """Kernel-independent PyTorch FP32 clamped-SwiGLU (clamp=10) oracle using
     CPU MSB-first Reference('mul1') trellis decoding."""
@@ -604,14 +605,17 @@ def pytorch_clamped_swiglu_oracle(
         )
         return torch.from_numpy(dense).to(device=device, dtype=torch.float32)
 
-    # Decode only the experts touched by active routes
-    decoded: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    # Decode only the experts touched by active routes (reusing per-shard cache)
+    decoded: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = (
+        decoded_cache if decoded_cache is not None else {}
+    )
     for e in active_experts:
-        decoded[e] = (
-            decode_trellis(raw["w13"][0, e]),
-            decode_trellis(raw["w13"][1, e]),
-            decode_trellis(raw["w2"][e]),
-        )
+        if e not in decoded:
+            decoded[e] = (
+                decode_trellis(raw["w13"][0, e]),
+                decode_trellis(raw["w13"][1, e]),
+                decode_trellis(raw["w2"][e]),
+            )
 
     x_f32 = x_bf16.to(torch.float16).to(torch.float32)
     out_f32 = torch.zeros((m, h), dtype=torch.float32, device=device)
@@ -754,6 +758,28 @@ def default_cells(family: str) -> list[tuple[int, int, bool]]:
     ]
 
 
+def default_caller_ws_options(
+    spec: FamilySpec,
+    inter: int,
+    cap: int,
+    cc: tuple[int, int],
+) -> tuple[bool, tuple[int, int, int, int] | None, int]:
+    """Return CuteAFD package_exl3_aot.py caller WS options: (dynamic, tile, route_block)."""
+    if cc == (12, 0):
+        if spec.name == "glmf":
+            dyn = (cap in (256, 1024, 2752, 4096)) and (inter == 1024)
+            return dyn, None, 64
+        # hy4f on SM120 coordinator uses _WS_S14_M256 (block=32) / _WS_S14 (block=64),
+        # dynamic=True, tile=TILE_RTX_MIXED=(64, 128, 64, 256).
+        return True, (64, 128, 64, 256), (32 if cap == 256 else 64)
+    # SM121 Spark defaults (preserve exact Item #278 SM121 harness behavior).
+    if spec.name == "glmf":
+        return (cap in (2048, 2752)), None, 64
+    dyn = (cap == 4096 and inter == 384)
+    tile = (64, 192, 64, 256) if (inter == 384 and cap == 4096) else None
+    return dyn, tile, 64
+
+
 def run_oracle(args, spec: FamilySpec, device: torch.device) -> dict[str, Any]:
     inter = args.intermediate or spec.full_intermediate_size
     results: dict[str, Any] = {"family": spec.name, "intermediate": inter, "checks": []}
@@ -784,6 +810,7 @@ def run_oracle(args, spec: FamilySpec, device: torch.device) -> dict[str, Any]:
         # Only decode a bounded set of real experts on CPU for fast FP32 oracle checks,
         # while STILL running full E=288/512 routes against the cooperative control!
         oracle_expert_cap = max(16, spec.top_k + 4)
+        decoded_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         decode_ref_row0 = None
 
         compiled_cache: dict[tuple[int, bool, bool], Any] = {}
@@ -791,7 +818,16 @@ def run_oracle(args, spec: FamilySpec, device: torch.device) -> dict[str, Any]:
         def get_compiled(cap: int, ws: bool, force_coop: bool = False):
             key = (cap, ws, force_coop)
             if key not in compiled_cache:
-                dyn = (cap in (2048, 2752)) if (ws and not force_coop) else False
+                props = torch.cuda.get_device_properties(0)
+                cc = (props.major, props.minor)
+                if ws and not force_coop:
+                    dyn, tile_def, blk_def = default_caller_ws_options(spec, inter, cap, cc)
+                    tile_arg = tuple(args.tile) if args.tile else tile_def
+                    blk_arg = args.route_block if args.route_block is not None else blk_def
+                else:
+                    dyn = False
+                    tile_arg = None
+                    blk_arg = None
                 compiled_cache[key] = compile_cell(
                     spec,
                     bundle,
@@ -799,7 +835,8 @@ def run_oracle(args, spec: FamilySpec, device: torch.device) -> dict[str, Any]:
                     output_dtype=args.output_dtype,
                     warp_specialized=ws and not force_coop,
                     ws_dynamic_tiles=dyn,
-                    tile_config=tuple(args.tile) if (args.tile and ws and not force_coop) else None,
+                    tile_config=tile_arg,
+                    route_block=blk_arg,
                     ws_prerotate=args.ws_prerotate if (ws and not force_coop) else None,
                     _k4_decode_override=(False if force_coop else None),
                 )
@@ -817,7 +854,8 @@ def run_oracle(args, spec: FamilySpec, device: torch.device) -> dict[str, Any]:
                 )
                 out_cand = run_bound_mixed_trellis(x, w, ids, binding, buffers).clone()
                 out_fp32 = pytorch_clamped_swiglu_oracle(
-                    x, ids, w, raw, spec=spec, output_dtype=args.output_dtype
+                    x, ids, w, raw, spec=spec, output_dtype=args.output_dtype,
+                    decoded_cache=decoded_cache,
                 )
                 # Compare against cooperative control (k4_decode_override=False, ws=False)
                 ctrl_l, ctrl_b, ctrl_buf = get_compiled(cap, False, force_coop=True)
@@ -896,7 +934,8 @@ def run_oracle(args, spec: FamilySpec, device: torch.device) -> dict[str, Any]:
             out_cand = run_bound_mixed_trellis(x_ext, w_ext, ids_ext, binding, buffers).clone()
             out_ctrl = run_bound_mixed_trellis(x_ext, w_ext, ids_ext, ctrl_b, ctrl_buf).clone()
             out_fp32 = pytorch_clamped_swiglu_oracle(
-                x_ext, ids_ext, w_ext, raw, spec=spec, output_dtype=args.output_dtype
+                x_ext, ids_ext, w_ext, raw, spec=spec, output_dtype=args.output_dtype,
+                decoded_cache=decoded_cache,
             )
             vs_ctrl = compare_tensors(out_cand, out_ctrl)
             vs_fp32 = compare_tensors(out_cand, out_fp32)
@@ -1085,6 +1124,11 @@ def run_bench(args, spec: FamilySpec, device: torch.device) -> dict[str, Any]:
         )
 
     tele_after = query_gpu_telemetry()
+    print(
+        f"[TELEMETRY] before: {tele_before.get('nvidia_smi', tele_before)}\n"
+        f"[TELEMETRY] after:  {tele_after.get('nvidia_smi', tele_after)}",
+        flush=True,
+    )
     return {
         "family": spec.name,
         "intermediate": inter,
@@ -1112,7 +1156,6 @@ def run_ab(args, spec: FamilySpec, device: torch.device) -> dict[str, Any]:
     # Precompile both Arm A (control) and Arm B (candidate) per unique (cap, ws)
     arm_a_compiled: dict[tuple[int, bool], Any] = {}
     arm_b_compiled: dict[tuple[int, bool], Any] = {}
-    tele_before = query_gpu_telemetry()
 
     def build_arm(arm_mode: str, cap: int, ws: bool):
         from b12x.moe._shared.kernels.w4a16.k4_mul1_policy import (
@@ -1126,20 +1169,24 @@ def run_ab(args, spec: FamilySpec, device: torch.device) -> dict[str, Any]:
             props = torch.cuda.get_device_properties(0)
             cc = (props.major, props.minor)
             if ws:
+                dyn_def, tile_def, blk_def = default_caller_ws_options(spec, inter, cap, cc)
                 if arm_mode == "legacy":
-                    if spec.name == "glmf":
-                        dyn = (cap in (2048, 2752)) if cc == (12, 1) else (cap in (256, 1024, 2752, 4096) and inter == 1024)
-                    else:
-                        dyn = (cap == 4096 and inter == 384 and cc == (12, 1))
-                    tile_arg = (64, 192, 64, 256) if (spec.name == "hy4f" and inter == 384 and cap == 4096 and cc == (12, 1)) else None
-                    if spec.name == "hy4f" and inter == 384 and cc == (12, 0):
-                        tile_arg = (64, 128, 64, 256)
+                    dyn = dyn_def
+                    tile_arg = tile_def
+                    blk_arg = args.route_block if args.route_block is not None else blk_def
                 else:
-                    dyn = args.ws_dynamic if args.ws_dynamic is not None else False
-                    tile_arg = tuple(args.tile) if args.tile else None
+                    if cc == (12, 0):
+                        dyn = args.ws_dynamic if args.ws_dynamic is not None else dyn_def
+                        tile_arg = tuple(args.tile) if args.tile else tile_def
+                        blk_arg = args.route_block if args.route_block is not None else blk_def
+                    else:
+                        dyn = args.ws_dynamic if args.ws_dynamic is not None else False
+                        tile_arg = tuple(args.tile) if args.tile else None
+                        blk_arg = args.route_block if args.route_block is not None else 64
             else:
                 dyn = False
                 tile_arg = None
+                blk_arg = None
             return compile_cell(
                 spec,
                 bundle,
@@ -1148,16 +1195,43 @@ def run_ab(args, spec: FamilySpec, device: torch.device) -> dict[str, Any]:
                 warp_specialized=ws,
                 ws_dynamic_tiles=dyn,
                 tile_config=tile_arg,
+                route_block=blk_arg,
                 ws_prerotate=(args.ws_prerotate if arm_mode != "legacy" else None) if ws else None,
             )
 
-    rows_out = []
-    for cap, m, ws in cells:
+    # Precompile ALL unique (cap, ws) arms BEFORE timing so CPU compilation pauses
+    # never let the GPU drop into P8 idle clocks mid-sweep.
+    for cap, _m, ws in cells:
         key = (cap, ws)
         if key not in arm_a_compiled:
             arm_a_compiled[key] = build_arm("legacy", cap, ws)
             arm_b_compiled[key] = build_arm(args.cand_mode, cap, ws)
 
+    # Brief GPU clock wakeup after CPU compilation so cell 0 exits P8 idle clocks
+    # without tripping board power cap; optional --soak-sec > 0 for steady-power soak.
+    _soak_s = float(args.soak_sec)
+    if _soak_s > 0.0:
+        _wake_a = torch.randn((4096, 4096), device=device, dtype=torch.bfloat16)
+        _wake_b = torch.randn((4096, 4096), device=device, dtype=torch.bfloat16)
+        _t_soak = time.perf_counter()
+        while time.perf_counter() - _t_soak < _soak_s:
+            _wake_c = _wake_a @ _wake_b
+            torch.cuda.synchronize()
+        del _wake_a, _wake_b, _wake_c
+    else:
+        _wake_a = torch.randn((2048, 2048), device=device, dtype=torch.bfloat16)
+        _wake_b = torch.randn((2048, 2048), device=device, dtype=torch.bfloat16)
+        for _ in range(16):
+            _wake_c = _wake_a @ _wake_b
+        del _wake_a, _wake_b, _wake_c
+    torch.cuda.synchronize()
+    if float(args.soak_cool_sec) > 0.0:
+        time.sleep(float(args.soak_cool_sec))
+    tele_before = query_gpu_telemetry()
+
+    rows_out = []
+    for cap, m, ws in cells:
+        key = (cap, ws)
         la, ba, bufa = arm_a_compiled[key]
         lb, bb, bufb = arm_b_compiled[key]
 
@@ -1174,11 +1248,16 @@ def run_ab(args, spec: FamilySpec, device: torch.device) -> dict[str, Any]:
         if args.require_bitwise:
             assert cmp["diff_bytes"] == 0, f"Arm B NOT bitwise equal to Arm A at cap={cap} M={m}: {cmp}"
 
+        if args.cool_sec > 0.0:
+            time.sleep(float(args.cool_sec))
         # Interleaved alternating pairs: A, B, B, A, A, B (balanced ordering!)
         pair_a: list[float] = []
         pair_b: list[float] = []
+        _arm_cool = float(args.arm_cool_sec) if ws else 0.0
         for p_idx in range(args.pairs):
             if p_idx % 2 == 0:
+                if _arm_cool > 0.0:
+                    time.sleep(_arm_cool)
                 ta = statistics.median(
                     capture_and_time(
                         lambda: run_bound_mixed_trellis(x, w, ids, ba, bufa),
@@ -1186,6 +1265,8 @@ def run_ab(args, spec: FamilySpec, device: torch.device) -> dict[str, Any]:
                         replays=args.replays,
                     )
                 )
+                if _arm_cool > 0.0:
+                    time.sleep(_arm_cool)
                 tb = statistics.median(
                     capture_and_time(
                         lambda: run_bound_mixed_trellis(x, w, ids, bb, bufb),
@@ -1194,6 +1275,8 @@ def run_ab(args, spec: FamilySpec, device: torch.device) -> dict[str, Any]:
                     )
                 )
             else:
+                if _arm_cool > 0.0:
+                    time.sleep(_arm_cool)
                 tb = statistics.median(
                     capture_and_time(
                         lambda: run_bound_mixed_trellis(x, w, ids, bb, bufb),
@@ -1201,6 +1284,8 @@ def run_ab(args, spec: FamilySpec, device: torch.device) -> dict[str, Any]:
                         replays=args.replays,
                     )
                 )
+                if _arm_cool > 0.0:
+                    time.sleep(_arm_cool)
                 ta = statistics.median(
                     capture_and_time(
                         lambda: run_bound_mixed_trellis(x, w, ids, ba, bufa),
@@ -1244,6 +1329,11 @@ def run_ab(args, spec: FamilySpec, device: torch.device) -> dict[str, Any]:
         )
 
     tele_after = query_gpu_telemetry()
+    print(
+        f"[TELEMETRY] before: {tele_before.get('nvidia_smi', tele_before)}\n"
+        f"[TELEMETRY] after:  {tele_after.get('nvidia_smi', tele_after)}",
+        flush=True,
+    )
     return {
         "family": spec.name,
         "intermediate": inter,
@@ -1273,10 +1363,19 @@ def run_graph_test(args, spec: FamilySpec, device: torch.device) -> dict[str, An
         (4096, True, [2688, 4096]),
     ]
     precompiled = {}
+    props = torch.cuda.get_device_properties(0)
+    cc = (props.major, props.minor)
     for cap, ws, _ in cap_specs:
+        if ws:
+            dyn_def, tile_def, blk_def = default_caller_ws_options(spec, inter, cap, cc)
+            dyn = args.ws_dynamic if args.ws_dynamic is not None else dyn_def
+            tile_arg = tuple(args.tile) if args.tile else tile_def
+            blk_arg = args.route_block if args.route_block is not None else blk_def
+        else:
+            dyn, tile_arg, blk_arg = False, None, None
         precompiled[(cap, ws)] = compile_cell(
             spec, bundle, capacity=cap, output_dtype=args.output_dtype,
-            warp_specialized=ws, ws_dynamic_tiles=(ws and cap in (2048, 2752)),
+            warp_specialized=ws, ws_dynamic_tiles=dyn, tile_config=tile_arg, route_block=blk_arg,
         )
 
     checks = []
@@ -1335,12 +1434,21 @@ def run_sanitizer(args, spec: FamilySpec, device: torch.device) -> dict[str, Any
     ]
     compiled: dict[tuple[int, bool], Any] = {}
     ran = []
+    props = torch.cuda.get_device_properties(0)
+    cc = (props.major, props.minor)
     for cap, m, ws in cells:
         key = (cap, ws)
         if key not in compiled:
+            if ws:
+                dyn_def, tile_def, blk_def = default_caller_ws_options(spec, inter, cap, cc)
+                dyn = args.ws_dynamic if args.ws_dynamic is not None else dyn_def
+                tile_arg = tuple(args.tile) if args.tile else tile_def
+                blk_arg = args.route_block if args.route_block is not None else blk_def
+            else:
+                dyn, tile_arg, blk_arg = False, None, None
             compiled[key] = compile_cell(
                 spec, bundle, capacity=cap, output_dtype=args.output_dtype,
-                warp_specialized=ws, ws_dynamic_tiles=(ws and cap in (2048, 2752)),
+                warp_specialized=ws, ws_dynamic_tiles=dyn, tile_config=tile_arg, route_block=blk_arg,
             )
         launch, binding, buffers = compiled[key]
         x = make_inputs(m, spec.hidden_size, device=device, seed=7000 + m)
@@ -1452,12 +1560,12 @@ def run_cubin_audit(args, spec: FamilySpec, device: torch.device) -> dict[str, A
     out_dtype = "bf16" if cc == (12, 1) else "fp32"
     audits = []
 
-    def mk_opts(h, i, e, k, b0, b1, cb, act, lim, cap, ws, dyn, out_dt):
-        bm = 64 if ws else 8
+    def mk_opts(h, i, e, k, b0, b1, cb, act, lim, cap, ws, dyn, out_dt, *, tile_override=None, route_block_override=None):
+        bm = route_block_override if route_block_override is not None else (64 if ws else 8)
         rs = route_pack_capacity(cap * k, bm, e, topk=k)[1]
         rb = (rs + bm - 1) // bm
         tile = _projection_mixed_tile_config(
-            None, hidden_size=h, intermediate_size=i, token_count=cap,
+            tile_override, hidden_size=h, intermediate_size=i, token_count=cap,
             direct_topk_routes=False, activation=act,
         )
         return dict(
@@ -1474,13 +1582,19 @@ def run_cubin_audit(args, spec: FamilySpec, device: torch.device) -> dict[str, A
 
     # Target cells
     for cap, ws in [(1, False), (80, False), (256, True), (2752, True), (4096, True)]:
+        if ws:
+            dyn_t, tile_t, blk_t = default_caller_ws_options(spec, inter, cap, cc)
+        else:
+            dyn_t, tile_t, blk_t = False, None, 8
         audits.append(
             audit_one(
                 f"{spec.name}_I{inter}_cap{cap}",
                 mk_opts(
                     spec.hidden_size, inter, spec.num_experts, spec.top_k,
                     spec.bits[0], spec.bits[1], MUL1, spec.activation, spec.swiglu_limit,
-                    cap, ws, ws and cap >= 2048, out_dtype,
+                    cap, ws, dyn_t, out_dtype,
+                    tile_override=tile_t,
+                    route_block_override=blk_t,
                 ),
             )
         )
@@ -1520,6 +1634,7 @@ def main():
     parser.add_argument("--synthetic", action="store_true")
     parser.add_argument("--cells", default=None, help="Comma list of cap:M:ws (e.g. 1:1:0,2752:2752:1)")
     parser.add_argument("--tile", type=int, nargs=4, default=None)
+    parser.add_argument("--route-block", type=int, default=None)
     parser.add_argument("--ws-dynamic", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     parser.add_argument("--ws-prerotate", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     parser.add_argument("--k4-decode-override", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
@@ -1531,6 +1646,10 @@ def main():
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--replays", type=int, default=20)
     parser.add_argument("--pairs", type=int, default=3)
+    parser.add_argument("--soak-sec", type=float, default=0.0, help="Optional pre-timing GPU soak seconds")
+    parser.add_argument("--soak-cool-sec", type=float, default=0.0, help="Optional post-soak settle seconds before telemetry_before")
+    parser.add_argument("--cool-sec", type=float, default=0.0, help="Optional inter-cell pause seconds")
+    parser.add_argument("--arm-cool-sec", type=float, default=0.0, help="Optional inter-arm pause seconds on WS cells to avoid cumulative power droop")
     parser.add_argument("--json-out", default=None)
     args = parser.parse_args()
 
