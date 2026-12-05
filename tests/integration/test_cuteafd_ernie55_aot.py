@@ -3209,6 +3209,7 @@ def test_ernie55_context_exact_selector_and_parity_partition():
     layers = compile_ernie55_index_select_aot(max_rows=rows, max_context=length)
     score = ctx.compile_ernie55_context_score_aot()
     fold = ctx.compile_ernie55_context_fold_aot()
+    dense_partition = ctx.compile_ernie55_context_dense_partition_aot()
     partition = ctx.compile_ernie55_context_partition_aot()
     reference, actual = scratch(), scratch()
     tile_bounds = torch.empty((rows, 128), device=device)
@@ -3222,7 +3223,30 @@ def test_ernie55_context_exact_selector_and_parity_partition():
                              values_alt, indices_alt, selected, prefix, scalars=(live_rows, width, page_count, offset, rank))
             fold.launch(query, weights, *banks, positions, seq, pages, logits, tile_bounds, prefix,
                         values, indices, values_alt, indices_alt, selected, lengths, scalars=(live_rows, width, page_count, offset))
-        partition.launch(selected, lengths, *outputs[0], *outputs[1], scalars=(live_rows,))
+        for rank in (0, 1):
+            dense_partition.launch(positions, seq, pages, *outputs[rank], scalars=(live_rows, page_count, rank))
+        partition.launch(positions, selected, lengths, *outputs[0], *outputs[1], scalars=(live_rows,))
+
+    # The dense route must work without any score/fold/partition producer.
+    # Reuse the recycled page table above, with a negative entry also inside
+    # the visible prefix. Leave the first sparse row untouched on both ranks.
+    dense_pages = pages.clone()
+    dense_pages[1] = -1
+    boundary = torch.tensor([UNION, UNION - 1, PAGE, -1], dtype=torch.int32, device=device)
+    for rank, (local_ids, local_lengths) in enumerate(outputs):
+        local_ids.fill_(-99)
+        local_lengths.fill_(-99)
+        dense_partition.launch(boundary, seq, dense_pages, local_ids, local_lengths,
+                               scalars=(rows, page_count, rank))
+        assert torch.all(local_ids[0] == -99) and int(local_lengths[0]) == -99
+        for r in range(1, rows):
+            logical = torch.arange(int(boundary[r]) + 1, device=device)
+            mapped = dense_pages[logical // PAGE].long() * PAGE + logical % PAGE
+            live = mapped[(mapped >= 0) & (mapped // PAGE % 2 == rank)]
+            expected = live // (2 * PAGE) * PAGE + live % PAGE
+            assert int(local_lengths[r]) == len(expected)
+            assert torch.equal(local_ids[r, :len(expected)], expected)
+            assert torch.all(local_ids[r, len(expected):] == -1)
 
     launch_context(1)
     single = selected[0].clone()

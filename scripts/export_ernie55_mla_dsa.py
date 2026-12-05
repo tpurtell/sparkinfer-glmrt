@@ -59,7 +59,8 @@ def main():
         from b12x.integration.cuteafd import ernie55_context as ctx
         factories = [(factory, {}) for factory in (
             ctx.compile_ernie55_context_score_aot, ctx.compile_ernie55_context_fold_aot,
-            ctx.compile_ernie55_context_partition_aot, ctx.compile_ernie55_context_scatter_aot,
+            ctx.compile_ernie55_context_dense_partition_aot, ctx.compile_ernie55_context_partition_aot,
+            ctx.compile_ernie55_context_scatter_aot,
             ctx.compile_ernie55_context_gather_aot, ctx.compile_ernie55_context_combine_aot,
         )] + [(ctx.compile_ernie55_context_partial_aot, {"kind": k}) for k in m.MLA_KV_CACHES]
     receipt = {"arch":a.arch,"rows":a.rows,"context":a.context,
