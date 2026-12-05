@@ -316,13 +316,20 @@ class ErgoRealWeights:
         self.cache_dir = Path(cache_dir) if cache_dir else None
         cfg_path = (self.cache_dir / "config.json") if (self.cache_dir and (self.cache_dir / "config.json").is_file()) else (self.snap_dir / "config.json")
         self.config = json.loads(cfg_path.read_text())
-        assert self.config["quantization_config"]["quant_method"] == "mxfp4"
-        assert self.config["hidden_size"] == HIDDEN
-        assert self.config["moe_intermediate_size"] == INTERMEDIATE
-        assert self.config["num_experts"] == EXPERTS
-        assert self.config["num_experts_per_tok"] == TOPK
-        assert self.config["moe_expert_output_rms_norm"] is True
-        assert abs(self.config["rms_norm_eps"] - EPS) < 1e-18
+        if not (self.config["quantization_config"]["quant_method"] == "mxfp4"):
+            raise RuntimeError('qualification check failed: self.config["quantization_config"]["quant_method"] == "mxfp4"')
+        if not (self.config["hidden_size"] == HIDDEN):
+            raise RuntimeError('qualification check failed: self.config["hidden_size"] == HIDDEN')
+        if not (self.config["moe_intermediate_size"] == INTERMEDIATE):
+            raise RuntimeError('qualification check failed: self.config["moe_intermediate_size"] == INTERMEDIATE')
+        if not (self.config["num_experts"] == EXPERTS):
+            raise RuntimeError('qualification check failed: self.config["num_experts"] == EXPERTS')
+        if not (self.config["num_experts_per_tok"] == TOPK):
+            raise RuntimeError('qualification check failed: self.config["num_experts_per_tok"] == TOPK')
+        if not (self.config["moe_expert_output_rms_norm"] is True):
+            raise RuntimeError('qualification check failed: self.config["moe_expert_output_rms_norm"] is True')
+        if not (abs(self.config["rms_norm_eps"] - EPS) < 1e-18):
+            raise RuntimeError('qualification check failed: abs(self.config["rms_norm_eps"] - EPS) < 1e-18')
 
         self.shard3 = (self.cache_dir / "model-00003-of-00065.safetensors") if (self.cache_dir and (self.cache_dir / "model-00003-of-00065.safetensors").is_file()) else (self.snap_dir / "model-00003-of-00065.safetensors")
         self.shard2 = (self.cache_dir / "model-00002-of-00065.safetensors") if (self.cache_dir and (self.cache_dir / "model-00002-of-00065.safetensors").is_file()) else (self.snap_dir / "model-00002-of-00065.safetensors")
@@ -344,11 +351,16 @@ class ErgoRealWeights:
             self.router_bias = f.get_tensor(prefix + "router_bias")       # [256] f32
             self.ffn_norm = f.get_tensor("layers.1.ffn_norm.weight")      # [8192] f32
 
-        assert tuple(self.up_proj.shape) == (EXPERTS, INTERMEDIATE, HIDDEN // 2)
-        assert tuple(self.up_proj_scale.shape) == (EXPERTS, INTERMEDIATE, HIDDEN // 32)
-        assert tuple(self.down_proj.shape) == (EXPERTS, HIDDEN, INTERMEDIATE // 2)
-        assert tuple(self.down_proj_scale.shape) == (EXPERTS, HIDDEN, INTERMEDIATE // 32)
-        assert tuple(self.expert_output_norm_scale.shape) == (EXPERTS, HIDDEN)
+        if not (tuple(self.up_proj.shape) == (EXPERTS, INTERMEDIATE, HIDDEN // 2)):
+            raise RuntimeError('qualification check failed: tuple(self.up_proj.shape) == (EXPERTS, INTERMEDIATE, HIDDEN // 2)')
+        if not (tuple(self.up_proj_scale.shape) == (EXPERTS, INTERMEDIATE, HIDDEN // 32)):
+            raise RuntimeError('qualification check failed: tuple(self.up_proj_scale.shape) == (EXPERTS, INTERMEDIATE, HIDDEN // 32)')
+        if not (tuple(self.down_proj.shape) == (EXPERTS, HIDDEN, INTERMEDIATE // 2)):
+            raise RuntimeError('qualification check failed: tuple(self.down_proj.shape) == (EXPERTS, HIDDEN, INTERMEDIATE // 2)')
+        if not (tuple(self.down_proj_scale.shape) == (EXPERTS, HIDDEN, INTERMEDIATE // 32)):
+            raise RuntimeError('qualification check failed: tuple(self.down_proj_scale.shape) == (EXPERTS, HIDDEN, INTERMEDIATE // 32)')
+        if not (tuple(self.expert_output_norm_scale.shape) == (EXPERTS, HIDDEN)):
+            raise RuntimeError('qualification check failed: tuple(self.expert_output_norm_scale.shape) == (EXPERTS, HIDDEN)')
 
         # Real Layer-1 BF16 FFN activations & real sigmoid+bias routing for 4096 tokens
         normed = F.rms_norm(self.tok_emb_f32.float(), (HIDDEN,), weight=self.ffn_norm.float(), eps=EPS).bfloat16()
@@ -503,7 +515,8 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
                     rm0 = torch.empty((0,), dtype=torch.uint32, device=device)
                     prog.launch(src_full, real_ids_gpu, *planes, rm0, poison, scratch, scalars=(0, 4096))
                     torch.cuda.synchronize()
-                    assert torch.equal(poison, snap), f"M=0 modified output for w={w}, fmt={fmt}"
+                    if not (torch.equal(poison, snap)):
+                        raise RuntimeError(str(f"M=0 modified output for w={w}, fmt={fmt}"))
                     row_summaries["0"] = {"noop_exact": True}
                     continue
 
@@ -516,11 +529,14 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
                 want_wire = encode_wire_torch(ref_a4_4096[:m], fmt)
                 want_f32 = decode_wire_torch(want_wire, fmt, HIDDEN)
                 m_a4 = error_metrics(obs_f32, want_f32)
-                assert m_a4["finite"], f"Non-finite output w={w} fmt={fmt} M={m}"
-                assert m_a4["nonzero"] > 0, f"All-zero output w={w} fmt={fmt} M={m}"
+                if not (m_a4["finite"]):
+                    raise RuntimeError(str(f"Non-finite output w={w} fmt={fmt} M={m}"))
+                if not (m_a4["nonzero"] > 0):
+                    raise RuntimeError(str(f"All-zero output w={w} fmt={fmt} M={m}"))
                 # Strict numerical gate against exact A4 oracle
                 cos_bar = 0.999 if fmt != "nvfp4" else 0.995
-                assert m_a4["cos_min"] > cos_bar, f"Low cos_min w={w} fmt={fmt} M={m}: {m_a4}"
+                if not (m_a4["cos_min"] > cos_bar):
+                    raise RuntimeError(str(f"Low cos_min w={w} fmt={fmt} M={m}: {m_a4}"))
                 worst_cos = min(worst_cos, m_a4["cos_min"])
                 worst_rel_l2 = max(worst_rel_l2, m_a4["rel_l2"])
 
@@ -544,7 +560,8 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
             for bad_region in (-1, 4097):
                 prog.launch(src_full, real_ids_gpu, *planes, rm2, poison, scratch, scalars=(bad_region, 4096))
                 torch.cuda.synchronize()
-                assert torch.equal(poison, snap), f"region_rows={bad_region} touched output for w={w} fmt={fmt}"
+                if not (torch.equal(poison, snap)):
+                    raise RuntimeError(str(f"region_rows={bad_region} touched output for w={w} fmt={fmt}"))
 
             rec = {
                 "width": w,
@@ -622,7 +639,8 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
                     table = torch.tensor([b.data_ptr() for b in rank_bufs], dtype=torch.int64, device=device)
                     comb.launch(table, rm4096[:0], real_ids_gpu.view(torch.uint32), real_gamma_gpu, scale_gpu, out0, scalars=(len(slices), 0, 4096))
                     torch.cuda.synchronize()
-                    assert torch.equal(out0, snap)
+                    if not (torch.equal(out0, snap)):
+                        raise RuntimeError('qualification check failed: torch.equal(out0, snap)')
                     tp_row_ok["0"] = {"noop_exact": True}
                     continue
 
@@ -639,22 +657,26 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
                 if m <= 256:
                     dec_parts = [decode_wire_torch(b, fmt, HIDDEN) for b in m_bufs]
                     tree_ref, torch_ref = oracle_ergo_tp_combine_canonical(dec_parts, scale_gpu, real_ids_gpu[:m], real_gamma_gpu[:m])
-                    assert torch.equal(out, tree_ref), f"ergo_tp_combine bitwise mismatch {tp_name} {fmt} M={m}"
+                    if not (torch.equal(out, tree_ref)):
+                        raise RuntimeError(str(f"ergo_tp_combine bitwise mismatch {tp_name} {fmt} M={m}"))
                     comb_metrics = error_metrics(out, torch_ref)
                     comb_metrics["bf16_diff_elems"] = int((out != torch_ref).sum().item())
                     comb_metrics["total_elems"] = int(out.numel())
-                    assert comb_metrics["cos_min"] > 0.99999 and comb_metrics["rel_l2"] < 1e-3, comb_metrics
+                    if not (comb_metrics["cos_min"] > 0.99999 and comb_metrics["rel_l2"] < 1e-3):
+                        raise RuntimeError(str(comb_metrics))
                 else:
                     # Check first 32 + middle 16 + last 16 rows exactly
                     idxs = list(range(32)) + list(range(m // 2, m // 2 + 16)) + list(range(m - 16, m))
                     idx_t = torch.tensor(idxs, dtype=torch.long, device=device)
                     dec_parts = [decode_wire_torch(b[idx_t], fmt, HIDDEN) for b in m_bufs]
                     tree_ref, torch_ref = oracle_ergo_tp_combine_canonical(dec_parts, scale_gpu, real_ids_gpu[idx_t], real_gamma_gpu[idx_t])
-                    assert torch.equal(out[idx_t], tree_ref), f"ergo_tp_combine bitwise mismatch {tp_name} {fmt} M={m}"
+                    if not (torch.equal(out[idx_t], tree_ref)):
+                        raise RuntimeError(str(f"ergo_tp_combine bitwise mismatch {tp_name} {fmt} M={m}"))
                     comb_metrics = error_metrics(out[idx_t], torch_ref)
                     comb_metrics["bf16_diff_elems"] = int((out[idx_t] != torch_ref).sum().item())
                     comb_metrics["total_elems"] = int(out[idx_t].numel())
-                    assert comb_metrics["cos_min"] > 0.99999 and comb_metrics["rel_l2"] < 1e-3, comb_metrics
+                    if not (comb_metrics["cos_min"] > 0.99999 and comb_metrics["rel_l2"] < 1e-3):
+                        raise RuntimeError(str(comb_metrics))
 
                 # Verify single-row spec == decode bitwise invariance of FULL TP pipeline
                 for r in (0, m - 1):
@@ -668,13 +690,15 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
                         comb.launch(s_table, rm1, real_ids_gpu.view(torch.uint32), real_gamma_gpu, scale_gpu, s_out, scalars=(len(slices), 1, 4096))
                         torch.cuda.synchronize()
                         single_combined[r] = s_out[r].clone()
-                    assert torch.equal(out[r], single_combined[r]), f"TP E2E spec!=decode {tp_name} {fmt} M={m} r={r}"
+                    if not (torch.equal(out[r], single_combined[r])):
+                        raise RuntimeError(str(f"TP E2E spec!=decode {tp_name} {fmt} M={m} r={r}"))
 
                 entry = {"combine_bitwise_exact_vs_tree": True, "combine_vs_torch_rms": comb_metrics}
                 if m == 64:
                     entry["e2e_vs_a4_oracle"] = error_metrics(out, e2e_torch_64)
                     entry["e2e_vs_bf16act_oracle"] = error_metrics(out, e2e_bf16act_64)
-                    assert entry["e2e_vs_a4_oracle"]["cos_min"] > (0.998 if fmt != "nvfp4" else 0.993), entry
+                    if not (entry["e2e_vs_a4_oracle"]["cos_min"] > (0.998 if fmt != "nvfp4" else 0.993)):
+                        raise RuntimeError(str(entry))
                 tp_row_ok[str(m)] = entry
 
             rec = {
@@ -717,22 +741,26 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
         out_z = torch.full((16, TOPK, record_cols), 0x77 if out_dtype == torch.uint8 else 3.5, dtype=out_dtype, device=device)
         prog.launch(x_fp8_gpu[:16], real_ids_gpu[:16], zero_up, planes672[1], planes672[2], planes672[3], rm16, out_z, scratch, scalars=(16, 16))
         torch.cuda.synchronize()
-        assert decode_wire_torch(out_z, fmt, HIDDEN).abs().max().item() == 0.0
+        if not (decode_wire_torch(out_z, fmt, HIDDEN).abs().max().item() == 0.0):
+            raise RuntimeError('qualification check failed: decode_wire_torch(out_z, fmt, HIDDEN).abs().max().item() == 0.0')
         out_z.fill_(0x77 if out_dtype == torch.uint8 else 3.5)
         prog.launch(x_fp8_gpu[:16], real_ids_gpu[:16], planes672[0], planes672[1], zero_down, planes672[3], rm16, out_z, scratch, scalars=(16, 16))
         torch.cuda.synchronize()
-        assert decode_wire_torch(out_z, fmt, HIDDEN).abs().max().item() == 0.0
+        if not (decode_wire_torch(out_z, fmt, HIDDEN).abs().max().item() == 0.0):
+            raise RuntimeError('qualification check failed: decode_wire_torch(out_z, fmt, HIDDEN).abs().max().item() == 0.0')
         zero_x_fp8 = encode_wire_torch(torch.zeros((16, HIDDEN), dtype=torch.bfloat16, device=device), "fp8")
         out_z.fill_(0x77 if out_dtype == torch.uint8 else 3.5)
         prog.launch(zero_x_fp8, real_ids_gpu[:16], *planes672, rm16, out_z, scratch, scalars=(16, 16))
         torch.cuda.synchronize()
-        assert decode_wire_torch(out_z, fmt, HIDDEN).abs().max().item() == 0.0
+        if not (decode_wire_torch(out_z, fmt, HIDDEN).abs().max().item() == 0.0):
+            raise RuntimeError('qualification check failed: decode_wire_torch(out_z, fmt, HIDDEN).abs().max().item() == 0.0')
 
         # (b) rows=0 with region_rows=8 -> all slots become masked -> exact zero bytes
         out_r0 = torch.full((8, TOPK, record_cols), 0xA5 if out_dtype == torch.uint8 else 4.0, dtype=out_dtype, device=device)
         prog.launch(x_fp8_gpu[:8], real_ids_gpu[:8], *planes672, rm16[:8], out_r0, scratch, scalars=(8, 0))
         torch.cuda.synchronize()
-        assert out_r0.count_nonzero().item() == 0
+        if not (out_r0.count_nonzero().item() == 0):
+            raise RuntimeError('qualification check failed: out_r0.count_nonzero().item() == 0')
 
         # (c) Masked (-1, 256, 999) slots overwrite stale poisoned bytes, valid slots unchanged
         ids_m = real_ids_gpu[:16].clone()
@@ -745,32 +773,38 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
         prog.launch(x_fp8_gpu[:16], ids_m, *planes672, rm16, out_masked, scratch, scalars=(16, 16))
         torch.cuda.synchronize()
         for r, s in ((0, 0), (3, 4), (15, 7)):
-            assert out_masked[r, s].count_nonzero().item() == 0
+            if not (out_masked[r, s].count_nonzero().item() == 0):
+                raise RuntimeError('qualification check failed: out_masked[r, s].count_nonzero().item() == 0')
         # Valid slots must match unmasked run bit-for-bit!
         for r in range(16):
             for s in range(TOPK):
                 if (r, s) not in ((0, 0), (3, 4), (15, 7)):
-                    assert torch.equal(out_masked[r, s], out_clean[r, s])
+                    if not (torch.equal(out_masked[r, s], out_clean[r, s])):
+                        raise RuntimeError('qualification check failed: torch.equal(out_masked[r, s], out_clean[r, s])')
         # Also verify ergo_tp_combine handles masked slots cleanly
         comb_out = torch.empty((16, HIDDEN), dtype=torch.bfloat16, device=device)
         table = torch.tensor([out_masked.data_ptr()], dtype=torch.int64, device=device)
         comb.launch(table, rm16, ids_m.view(torch.uint32), real_gamma_gpu[:16], scale_gpu, comb_out, scalars=(1, 16, 16))
         torch.cuda.synchronize()
         tree_m, _ = oracle_ergo_tp_combine_canonical([decode_wire_torch(out_masked, fmt, HIDDEN)], scale_gpu, ids_m, real_gamma_gpu[:16])
-        assert torch.equal(comb_out, tree_m)
+        if not (torch.equal(comb_out, tree_m)):
+            raise RuntimeError('qualification check failed: torch.equal(comb_out, tree_m)')
 
         # Also verify row_map = -1 (0xFFFFFFFF) sentinel is cleanly rejected as masked in both partials and combine!
         rm_bad = torch.tensor([-1, 0], dtype=torch.int32, device=device).view(torch.uint32)
         out_rmbad = torch.full((2, TOPK, record_cols), 0xA5 if out_dtype == torch.uint8 else 9.0, dtype=out_dtype, device=device)
         prog.launch(x_fp8_gpu[:16], real_ids_gpu[:16], *planes672, rm_bad, out_rmbad, scratch, scalars=(2, 16))
         torch.cuda.synchronize()
-        assert out_rmbad[0].count_nonzero().item() == 0
-        assert torch.equal(out_rmbad[1], out_clean[0])
+        if not (out_rmbad[0].count_nonzero().item() == 0):
+            raise RuntimeError('qualification check failed: out_rmbad[0].count_nonzero().item() == 0')
+        if not (torch.equal(out_rmbad[1], out_clean[0])):
+            raise RuntimeError('qualification check failed: torch.equal(out_rmbad[1], out_clean[0])')
         comb_rmbad = torch.full((16, HIDDEN), 7.0, dtype=torch.bfloat16, device=device)
         t_rmbad = torch.tensor([out_rmbad.data_ptr()], dtype=torch.int64, device=device)
         comb.launch(t_rmbad, rm_bad, real_ids_gpu[:16].view(torch.uint32), real_gamma_gpu[:16], scale_gpu, comb_rmbad, scalars=(1, 2, 16))
         torch.cuda.synchronize()
-        assert (comb_rmbad[1:] == 7.0).all()
+        if not ((comb_rmbad[1:] == 7.0).all()):
+            raise RuntimeError('qualification check failed: (comb_rmbad[1:] == 7.0).all()')
 
         # (d) Routing regimes: uniform, zipf0.6, hot single expert (256 rows = 16 tiles on expert 0!), all256 experts active
         regime_metrics = {}
@@ -784,7 +818,8 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
             want_r = decode_wire_torch(encode_wire_torch(ref_r, fmt), fmt, HIDDEN)
             obs_r = decode_wire_torch(out_r, fmt, HIDDEN)
             met = error_metrics(obs_r, want_r)
-            assert met["cos_min"] > (0.999 if fmt != "nvfp4" else 0.995), (fmt, rkind, met)
+            if not (met["cos_min"] > (0.999 if fmt != "nvfp4" else 0.995)):
+                raise RuntimeError(str((fmt, rkind, met)))
             regime_metrics[rkind] = met
 
         # (e) Discontiguous & reversed row_map + split wave (region_rows < rows)
@@ -798,7 +833,8 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
             out_sub = torch.empty((len(idx), TOPK, record_cols), dtype=out_dtype, device=device)
             prog.launch(x_fp8_gpu[:64], real_ids_gpu[:64], *planes672, rm_sub, out_sub, scratch, scalars=(len(idx), 64))
             torch.cuda.synchronize()
-            assert torch.equal(out_sub, out_full64[idx.to(device)])
+            if not (torch.equal(out_sub, out_full64[idx.to(device)])):
+                raise RuntimeError('qualification check failed: torch.equal(out_sub, out_full64[idx.to(device)])')
 
         edge_results[fmt] = {
             "zero_up_down_input_exact_zero": True,
@@ -826,7 +862,8 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
             rp_d.launch(dummy.view(torch.uint8), dummy, mode, scalars=(0, HIDDEN, -1))
             rp_r.launch(dummy.view(torch.uint8), None, None, None, None, None, None, None, None, dummy, mode, scalars=(0, HIDDEN, 1, 0, -1))
             torch.cuda.synchronize()
-            assert torch.equal(dummy, snap)
+            if not (torch.equal(dummy, snap)):
+                raise RuntimeError('qualification check failed: torch.equal(dummy, snap)')
             results["expert_reply_8192"].append({"rows": 0, "noop_exact": True})
             continue
         x_r = x_bf16_gpu[:rows_r]
@@ -841,9 +878,12 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
             rp_s.launch(wire, stg, mode, scalars=(rows_r, HIDDEN, -1))
             rp_d.launch(stg, dec, mode, scalars=(rows_r, HIDDEN, -1))
             torch.cuda.synchronize()
-            assert torch.equal(wire, exp_wire), f"expert_reply_quantize mismatch rows={rows_r} fmt={fmt_name}"
-            assert torch.equal(stg, exp_wire), f"expert_reply_stage mismatch rows={rows_r} fmt={fmt_name}"
-            assert torch.equal(dec.view(torch.int16), exp_dec.view(torch.int16)), f"expert_reply_dequantize mismatch rows={rows_r} fmt={fmt_name}"
+            if not (torch.equal(wire, exp_wire)):
+                raise RuntimeError(str(f"expert_reply_quantize mismatch rows={rows_r} fmt={fmt_name}"))
+            if not (torch.equal(stg, exp_wire)):
+                raise RuntimeError(str(f"expert_reply_stage mismatch rows={rows_r} fmt={fmt_name}"))
+            if not (torch.equal(dec.view(torch.int16), exp_dec.view(torch.int16))):
+                raise RuntimeError(str(f"expert_reply_dequantize mismatch rows={rows_r} fmt={fmt_name}"))
         # Test 6-rank reduce + shared at Ergo width 8192 on M <= 64 and M = 2752
         if rows_r in (1, 64, 2752):
             ranks_n = 6
@@ -865,7 +905,8 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
                 ptrs = planes_r + [None] * (8 - ranks_n)
                 rp_r.launch(*ptrs, shared, out_red, mode, scalars=(rows_r, HIDDEN, ranks_n, 1, -1))
                 torch.cuda.synchronize()
-                assert torch.equal(out_red.view(torch.int16), exp_sum.view(torch.int16))
+                if not (torch.equal(out_red.view(torch.int16), exp_sum.view(torch.int16))):
+                    raise RuntimeError('qualification check failed: torch.equal(out_red.view(torch.int16), exp_sum.view(torch.int16))')
         results["expert_reply_8192"].append({"rows": rows_r, "fp8_nvfp4_byte_exact": True, "reduce_6rank_exact": rows_r in (1, 64, 2752)})
     print("  PASS shared expert_reply_{quantize,stage,dequantize,reduce} byte-exact at H=8192 up to M=4096!")
 
@@ -885,7 +926,8 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
         pre_norm.launch(rows_l0, w0["attention_norm.weight"], out_pre, scalars=[580])
         ref_pre = F.rms_norm(rows_l0, (HIDDEN,), weight=w0["attention_norm.weight"], eps=EPS).bfloat16()
         torch.cuda.synchronize()
-        assert torch.equal(out_pre, ref_pre), f"ergo_norm_pre max_abs={(out_pre.float()-ref_pre.float()).abs().max()}"
+        if not (torch.equal(out_pre, ref_pre)):
+            raise RuntimeError(str(f"ergo_norm_pre max_abs={(out_pre.float()-ref_pre.float()).abs().max()}"))
 
         fused = F.linear(ref_pre, w0["attention.wqkv.weight"])
         branch = fused[:, :HIDDEN].contiguous()
@@ -893,21 +935,24 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
         post_norm.launch(branch, w0["post_attention_norm.weight"], out_post, scalars=[580])
         ref_post = F.rms_norm(branch.float(), (HIDDEN,), weight=w0["post_attention_norm.weight"], eps=EPS)
         torch.cuda.synchronize()
-        assert torch.equal(out_post, ref_post), f"ergo_norm_post max_abs={(out_post-ref_post).abs().max()}"
+        if not (torch.equal(out_post, ref_post)):
+            raise RuntimeError(str(f"ergo_norm_post max_abs={(out_post-ref_post).abs().max()}"))
 
         b_coef, r_coef = er.residual_gate_coefficients(w0["post_attention_residual.scale"])
         out_gate = torch.empty_like(rows_l0)
         res_gate.launch(out_post, rows_l0, b_coef, r_coef, out_gate, scalars=[580])
         ref_gate = b_coef * ref_post + r_coef * rows_l0
         torch.cuda.synchronize()
-        assert torch.equal(out_gate, ref_gate)
+        if not (torch.equal(out_gate, ref_gate)):
+            raise RuntimeError('qualification check failed: torch.equal(out_gate, ref_gate)')
         # Zero-row no-op check
         snap_g = out_gate[:2].clone()
         res_gate.launch(out_post, rows_l0, b_coef, r_coef, out_gate, scalars=[0])
         pre_norm.launch(rows_l0, w0["attention_norm.weight"], out_pre, scalars=[0])
         post_norm.launch(branch, w0["post_attention_norm.weight"], out_post, scalars=[0])
         torch.cuda.synchronize()
-        assert torch.equal(out_gate[:2], snap_g)
+        if not (torch.equal(out_gate[:2], snap_g)):
+            raise RuntimeError('qualification check failed: torch.equal(out_gate[:2], snap_g)')
         results["attention_norm_residual"]["norm_and_residual_bitwise_exact"] = True
 
         # Attention across heads (32, 64), kind (full, swa), kv_cache (bf16, fp8, i8)
@@ -961,8 +1006,10 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
                     recs = torch.empty_like(rec_ref)
                     p_post.launch(qkv_in, w0["attention.q_norm.weight"], w0["attention.k_norm.weight"], pos, cos_t, sin_t, pos, q_out, recs, scalars=[n_tok])
                     torch.cuda.synchronize()
-                    assert torch.equal(q_out, q_e), f"qkv_post q mismatch h={heads} {kind} {fmt}"
-                    assert torch.equal(recs, rec_ref), f"qkv_post kv mismatch h={heads} {kind} {fmt}"
+                    if not (torch.equal(q_out, q_e)):
+                        raise RuntimeError(str(f"qkv_post q mismatch h={heads} {kind} {fmt}"))
+                    if not (torch.equal(recs, rec_ref)):
+                        raise RuntimeError(str(f"qkv_post kv mismatch h={heads} {kind} {fmt}"))
 
                     a_out = torch.empty_like(q_out)
                     if kind == "full":
@@ -975,7 +1022,8 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
                             one = torch.empty_like(a_out[t : t + 1])
                             p_attn.launch(q_out[t:], pool, pos[t:], table, one, scalars=[1, 0])
                             torch.cuda.synchronize()
-                            assert torch.equal(one[0], a_out[t])
+                            if not (torch.equal(one[0], a_out[t])):
+                                raise RuntimeError('qualification check failed: torch.equal(one[0], a_out[t])')
                     else:
                         p_commit = ea.compile_ergo_swa_commit_aot(heads=heads, kv_cache=fmt)
                         slots = pos % 576
@@ -986,13 +1034,16 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
                             chunk = torch.empty_like(a_out[lo:hi])
                             p_attn.launch(q_out[lo:], recs[lo:], ring, pos[lo:], slots[lo:], first, chunk, scalars=[hi - lo])
                             torch.cuda.synchronize()
-                            assert torch.equal(chunk, a_out[lo:hi])
+                            if not (torch.equal(chunk, a_out[lo:hi])):
+                                raise RuntimeError('qualification check failed: torch.equal(chunk, a_out[lo:hi])')
                             p_commit.launch(recs[lo:], ring, slots[lo:], first, scalars=[hi - lo])
                         torch.cuda.synchronize()
-                        assert torch.equal(ring[slots[-576:]], recs[-576:])
+                        if not (torch.equal(ring[slots[-576:]], recs[-576:])):
+                            raise RuntimeError('qualification check failed: torch.equal(ring[slots[-576:]], recs[-576:])')
 
                     # Independent F32 softmax / BF16-PV oracle on last query + exact 1-key gate
-                    assert torch.equal(a_out[0], v_dec[0].repeat_interleave(8, dim=0))
+                    if not (torch.equal(a_out[0], v_dec[0].repeat_interleave(8, dim=0))):
+                        raise RuntimeError('qualification check failed: torch.equal(a_out[0], v_dec[0].repeat_interleave(8, dim=0))')
                     lo = max(0, n_tok - 512) if kind == "swa" else 0
                     keys = k_dec[lo:].repeat_interleave(8, 1).transpose(0, 1).float()
                     vals = v_dec[lo:].repeat_interleave(8, 1).transpose(0, 1).float()
@@ -1000,7 +1051,8 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
                     prob = sc.softmax(-1).bfloat16().float()
                     direct = (prob @ vals).squeeze(1).bfloat16()
                     rel_l2 = float((direct.float() - a_out[-1].float()).norm() / direct.float().norm())
-                    assert rel_l2 < 1.0 / 128.0, (heads, kind, fmt, rel_l2)
+                    if not (rel_l2 < 1.0 / 128.0):
+                        raise RuntimeError(str((heads, kind, fmt, rel_l2)))
                     attn_cases.append({"heads": heads, "kind": kind, "kv_cache": fmt, "rel_l2": round(rel_l2, 7), "qkv_post_exact": True, "decode_invariance_exact": True})
         results["attention_norm_residual"]["attention_cases"] = attn_cases
         print(f"  PASS all {len(attn_cases)}/12 Ergo attention (heads 32/64 x full/swa x bf16/fp8/i8) + norm + residual gate!")
@@ -1037,7 +1089,8 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
 
             # High-pid pool parked past 2^31 bytes (both qkv_post slot writes AND paged attention reads!)
             high_pages = torch.tensor([pages_past_2gb + i * 3 for i in range(num_live_pages)], dtype=torch.int32, device=device)
-            assert int(high_pages[0].item()) * page_bytes > 2**31, "Must exceed 2^31 bytes!"
+            if not (int(high_pages[0].item()) * page_bytes > 2**31):
+                raise RuntimeError(str("Must exceed 2^31 bytes!"))
             high_slots = high_pages[pos // 64].to(torch.int64) * 64 + (pos % 64)
             big_pool = torch.empty((total_pages * 64, row_cols), dtype=pool_dtype, device=device)
             q_high = torch.empty_like(q_low)
@@ -1046,13 +1099,16 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
             p_attn_full.launch(q_high, big_pool, pos, high_pages, out_high, scalars=[n_tok, 0])
             torch.cuda.synchronize()
 
-            assert torch.equal(q_high, q_low), f"big-pid qkv_post query mismatch {fmt}"
-            assert torch.equal(out_high, out_low), f"big-pid full attention mismatch {fmt}"
+            if not (torch.equal(q_high, q_low)):
+                raise RuntimeError(str(f"big-pid qkv_post query mismatch {fmt}"))
+            if not (torch.equal(out_high, out_low)):
+                raise RuntimeError(str(f"big-pid full attention mismatch {fmt}"))
             # Also single-row decode at tail past 2^31
             one_high = torch.empty_like(out_high[-1:])
             p_attn_full.launch(q_high[-1:], big_pool, pos[-1:], high_pages, one_high, scalars=[1, 0])
             torch.cuda.synchronize()
-            assert torch.equal(one_high[0], out_low[-1]), f"big-pid decode mismatch {fmt}"
+            if not (torch.equal(one_high[0], out_low[-1])):
+                raise RuntimeError(str(f"big-pid decode mismatch {fmt}"))
 
             byte_off = int(high_pages[0].item()) * page_bytes
             big_pid_results[f"full_{fmt}"] = {
@@ -1088,12 +1144,14 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
 
             big_rings = torch.empty((total_rings * 576, row_cols), dtype=pool_dtype, device=device)
             high_rslots = torch.tensor(ring_id_past_2gb * 576, dtype=torch.int64, device=device) + (pos % 576)
-            assert int(high_rslots[0].item()) * rec_bytes > 2**31
+            if not (int(high_rslots[0].item()) * rec_bytes > 2**31):
+                raise RuntimeError('qualification check failed: int(high_rslots[0].item()) * rec_bytes > 2**31')
             out_swa_high = torch.empty_like(q_swa)
             p_commit_swa.launch(step_recs[:512], big_rings, high_rslots[:512], first[:512], scalars=[512])
             p_attn_swa.launch(q_swa[512:], step_recs[512:], big_rings, pos[512:], high_rslots[512:], first[512:], out_swa_high[512:], scalars=[n_tok - 512])
             torch.cuda.synchronize()
-            assert torch.equal(out_swa_high[512:], out_swa_low[512:]), f"big-pid SWA mismatch {fmt}"
+            if not (torch.equal(out_swa_high[512:], out_swa_low[512:])):
+                raise RuntimeError(str(f"big-pid SWA mismatch {fmt}"))
             big_pid_results[f"swa_{fmt}"] = {
                 "record_bytes": rec_bytes,
                 "ring_bytes": ring_bytes,
@@ -1171,15 +1229,21 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
                         g.replay()
                     stream.synchronize()
                     st1 = torch.cuda.memory_stats(device)
-                    assert st1["allocation.all.allocated"] == alloc0, f"Replay allocated tensors! w={w} fmt={fmt} M={m}"
-                    assert st1["allocated_bytes.all.current"] == bytes0, f"Replay changed allocated bytes!"
+                    if not (st1["allocation.all.allocated"] == alloc0):
+                        raise RuntimeError(str(f"Replay allocated tensors! w={w} fmt={fmt} M={m}"))
+                    if not (st1["allocated_bytes.all.current"] == bytes0):
+                        raise RuntimeError(str(f"Replay changed allocated bytes!"))
 
                     if m == 0:
-                        assert torch.equal(out_buf[:1], eager_part[:1])
-                        assert torch.equal(comb_out[:1], eager_comb[:1])
+                        if not (torch.equal(out_buf[:1], eager_part[:1])):
+                            raise RuntimeError('qualification check failed: torch.equal(out_buf[:1], eager_part[:1])')
+                        if not (torch.equal(comb_out[:1], eager_comb[:1])):
+                            raise RuntimeError('qualification check failed: torch.equal(comb_out[:1], eager_comb[:1])')
                     else:
-                        assert torch.equal(out_buf[:m], eager_part[:m]), f"graph!=eager partial w={w} fmt={fmt} M={m}"
-                        assert torch.equal(comb_out[:m], eager_comb[:m]), f"graph!=eager combine w={w} fmt={fmt} M={m}"
+                        if not (torch.equal(out_buf[:m], eager_part[:m])):
+                            raise RuntimeError(str(f"graph!=eager partial w={w} fmt={fmt} M={m}"))
+                        if not (torch.equal(comb_out[:m], eager_comb[:m])):
+                            raise RuntimeError(str(f"graph!=eager combine w={w} fmt={fmt} M={m}"))
 
                     # On M=64, mutate runtime row_map & src in place and verify graph reflects mutated data!
                     if m == 64:
@@ -1190,8 +1254,10 @@ def run_oracle_and_graphs(weights: ErgoRealWeights, out_json: Path) -> dict:
                             g.replay()
                         stream.synchronize()
                         # Reversed row_map puts eager row (63-i) into partial[i], while combine scatters to comb_out[row_map[i]]!
-                        assert torch.equal(out_buf[:64], eager_part[:64].flip(0))
-                        assert torch.equal(comb_out[:64], eager_comb[:64])
+                        if not (torch.equal(out_buf[:64], eager_part[:64].flip(0))):
+                            raise RuntimeError('qualification check failed: torch.equal(out_buf[:64], eager_part[:64].flip(0))')
+                        if not (torch.equal(comb_out[:64], eager_comb[:64])):
+                            raise RuntimeError('qualification check failed: torch.equal(comb_out[:64], eager_comb[:64])')
                         # Restore row_map
                         rm_buf[:64].copy_(torch.arange(64, dtype=torch.int32, device=device).view(torch.uint32))
                     tested_ms.append(m)
@@ -1504,7 +1570,8 @@ def run_cubin_audit(out_dir: Path, linked_dso: str | None) -> dict:
         obj_path = obj_dir / f"{name}.o"
         sha = hashlib.sha256(obj_path.read_bytes()).hexdigest()
         funcs = cuobjdump_blob_resources(obj_path)
-        assert len(funcs) > 0, f"No EM_CUDA cubins extracted from {obj_path}"
+        if not (len(funcs) > 0):
+            raise RuntimeError(str(f"No EM_CUDA cubins extracted from {obj_path}"))
         max_reg = max((f["reg"] for f in funcs), default=0)
         max_stack = max((f["stack"] for f in funcs), default=0)
         max_local = max((f["local"] for f in funcs), default=0)
@@ -1533,7 +1600,8 @@ def run_cubin_audit(out_dir: Path, linked_dso: str | None) -> dict:
     if linked_dso and Path(linked_dso).is_file():
         print(f"[cubin] Auditing sealed SM121 expert DSO: {linked_dso}...")
         funcs_dso = cuobjdump_blob_resources(Path(linked_dso))
-        assert len(funcs_dso) > 0, f"No EM_CUDA cubins extracted from {linked_dso}"
+        if not (len(funcs_dso) > 0):
+            raise RuntimeError(str(f"No EM_CUDA cubins extracted from {linked_dso}"))
         dso_spills = [f for f in funcs_dso if f["stack"] > 0 or f["local"] > 0]
         report["linked_dso_audit"] = {
             "path": linked_dso,
