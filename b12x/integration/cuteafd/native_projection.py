@@ -2,7 +2,7 @@
 
 ``compile_native_fp8_projection_aot`` is the ``native_attention_projection``
 ABI: BF16 ``x [rows,K]``, row-major E4M3 ``weight [N,K]``, F32 block-128
-``scales [N/128,K/128]``, ``out [rows,N]`` BF16 or F32 and a ``scratch``
+``scales [ceil(N/128),K/128]``, ``out [rows,N]`` BF16 or F32 and a ``scratch``
 operand. ``Fp8Projection`` with 64 decode rows: the canonical GEMV through 64
 rows and the W8A16 TMA GEMM above, never W8A8.
 
@@ -63,6 +63,24 @@ class _Fp8LaunchLive(_Fp8Launch):
                         Int64(scratch.toint()), stream, live_rows_ptr=live_rows_ptr)
 
 
+def native_fp8_projection_operands(n: int, k: int, dtype, live_rows: bool = False) -> tuple:
+    """Pointer ABI of ``native_attention_projection``.
+
+    The GEMV and W8A16 kernels accept N in multiples of their column tile and
+    read ``ceil(N/128)`` scale rows (``fp8_scale_shape``), so the scale extent
+    is never truncated to ``N // 128``.
+    """
+    from ._fp8_weights import fp8_scale_shape
+
+    scale_rows, scale_cols = fp8_scale_shape(n, k)
+    return with_live_rows((
+        Operand("x", torch.bfloat16, f"[rows,{k}]"),
+        Operand("weight", torch.uint8, f"[{n},{k}]"),
+        Operand("scales", torch.float32, f"[{scale_rows},{scale_cols}]"),
+        Operand("out", dtype, f"[rows,{n}]", "out"),
+        Operand("scratch", torch.uint8, "[projection_scratch]", "scratch")), live_rows)
+
+
 def compile_native_fp8_projection_aot(*, input_features: int, output_features: int, max_rows: int,
                                       output: str = "bf16", live_rows: bool = False):
     """``native_attention_n{N}_k{K}_m{max_rows}{_f32}`` (``_live``: trailing ``live_rows_ptr``)."""
@@ -71,12 +89,8 @@ def compile_native_fp8_projection_aot(*, input_features: int, output_features: i
         raise ValueError("native FP8 projection capacity is 64 or 4096 rows")
     dtype, cute_dtype = _output_types(output)
     launch = _Fp8LaunchLive(n, k, cute_dtype) if live_rows else _Fp8Launch(n, k, cute_dtype)
-    return compile_program(launch, name="native_attention_projection", operands=with_live_rows((
-        Operand("x", torch.bfloat16, f"[rows,{k}]"),
-        Operand("weight", torch.uint8, f"[{n},{k}]"),
-        Operand("scales", torch.float32, f"[{n // 128},{k // 128}]"),
-        Operand("out", dtype, f"[rows,{n}]", "out"),
-        Operand("scratch", torch.uint8, "[projection_scratch]", "scratch")), live_rows),
+    return compile_program(launch, name="native_attention_projection",
+        operands=native_fp8_projection_operands(n, k, dtype, live_rows),
         scalars=(Scalar("rows"),),
         key=(n, k, max_rows, output, launch.projection.key()) + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: max(256, launch.projection.prefill_scratch_bytes(rows))},

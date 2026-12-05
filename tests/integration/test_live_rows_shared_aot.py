@@ -164,6 +164,22 @@ def test_trellis_linear_live_rows_rejects_unsupported_geometry():
         compile_native_fp8_projection_aot(input_features=4096, output_features=4096, max_rows=128, live_rows=True)
 
 
+@pytest.mark.parametrize("live", [False, True])
+def test_native_fp8_projection_scale_extent_rounds_up(live):
+    """N off a 128 multiple (2112) still declares every scale row the kernels read."""
+    import torch
+
+    from b12x.integration.cuteafd._fp8_weights import fp8_scale_shape
+    from b12x.integration.cuteafd.native_projection import native_fp8_projection_operands
+
+    for n, k, rows in ((2112, 2048, 17), (4096, 16384, 32)):
+        ops = {o.name: o for o in native_fp8_projection_operands(n, k, torch.bfloat16, live)}
+        assert ops["scales"].shape == f"[{rows},{k // 128}]"
+        assert fp8_scale_shape(n, k) == (rows, k // 128)
+        assert ops["weight"].shape == f"[{n},{k}]"
+        assert ("live_rows_ptr" in ops) is live
+
+
 def test_live_rows_ptr_threaded_through_trellis_decode():
     """Every decode dispatcher and kernel accepts ``live_rows_ptr`` defaulting to ``None``."""
     import inspect
@@ -291,13 +307,17 @@ def _launch_null_live(prog, *tensors, scalars):
     prog.compiled(*ptrs, *[s.value(v) for s, v in zip(prog.scalars, scalars)], current_cuda_stream())
 
 
-def _replay_oracle(label, launch_live, launch_exact, d_live, outputs, buckets, bands, cap):
+def _replay_oracle(label, launch_live, launch_exact, d_live, outputs, buckets, bands, cap,
+                   bucket_route_min=1):
     """Capture ``launch_live`` per bucket; check every live count against exact launches.
 
     ``outputs`` are the tensors whose rows ``>= live`` must stay untouched (NaN).
-    ``bands[bucket]`` is the lowest live count that shares the bucket's route;
-    every live count must equal the exact launch at the bucket's rows, and live
-    counts inside the band must also equal the exact launch at their own rows.
+    ``bands[bucket]`` is the lowest live count that shares the bucket's route:
+    live counts inside the band must equal the exact launch at their own rows.
+    Live counts from ``bucket_route_min`` up run the bucket's own route and must
+    also equal the exact launch at the bucket's rows. A program that switches
+    routes on the live count inside a bucket (the FP8 GEMV/W8A16 edge) passes a
+    ``bucket_route_min`` above that edge.
     """
     import torch
 
@@ -326,8 +346,9 @@ def _replay_oracle(label, launch_live, launch_exact, d_live, outputs, buckets, b
             if live == 0:
                 continue
             got = out[:live].view(view[out.dtype])
-            assert torch.equal(got, at_bucket[:live].view(view[out.dtype])), \
-                f"{label}: live != exact(bucket) bucket={bucket} live={live}"
+            if live >= bucket_route_min:
+                assert torch.equal(got, at_bucket[:live].view(view[out.dtype])), \
+                    f"{label}: live != exact(bucket) bucket={bucket} live={live}"
             assert torch.isfinite(out[:live]).all() and torch.count_nonzero(out[:live]) > 0
             if live >= bands[bucket]:
                 ref.fill_(float("nan"))
@@ -412,10 +433,12 @@ def test_native_fp8_projection_live_rows_bitwise_graph(case):
     scales = torch.rand((n // 128, k // 128), dtype=torch.float32, device=dev, generator=gen) + 0.25
     d_live = torch.zeros((1,), dtype=torch.uint32, device=dev)
 
-    for capacity, buckets, bands in (
+    # Buckets above 64 rows launch the GEMV for live counts up to 64 and W8A16 above,
+    # behind device-side live bounds: every live count keeps its own exact-row route.
+    for capacity, buckets, bands, bucket_route_min in (
         (64, ((16, (0, 1, 8, 15, 16)), (32, (0, 1, 15, 16, 17, 32)), (64, (0, 1, 16, 17, 33, 63, 64))),
-         {16: 1, 32: 1, 64: 1}),
-        (4096, ((96, (0, 1, 64, 65, 96)), (128, (0, 1, 17, 64, 65, 97, 128))), {96: 1, 128: 1}),
+         {16: 1, 32: 1, 64: 1}, 1),
+        (4096, ((96, (0, 1, 64, 65, 96)), (128, (0, 1, 17, 64, 65, 97, 128))), {96: 1, 128: 1}, 65),
     ):
         exact = compile_native_fp8_projection_aot(input_features=k, output_features=n, max_rows=capacity,
                                                   output=output, live_rows=False)
@@ -432,7 +455,7 @@ def test_native_fp8_projection_live_rows_bitwise_graph(case):
             exact.launch(x, w, scales, dst, scratch, scalars=(r,))
 
         _replay_oracle(f"fp8 n{n} k{k} m{capacity}", launch_live, launch_exact, d_live, (out,),
-                       buckets, bands, rows)
+                       buckets, bands, rows, bucket_route_min)
 
 
 @pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")
