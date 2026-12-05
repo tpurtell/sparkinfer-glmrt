@@ -15,6 +15,7 @@ from cutlass import Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from b12x._lib.live_rows import exit_thread, load_live_rows
 from b12x._lib.intrinsics import (
     bf16_mma_m16n8k16_f32, _f16x2_to_bf16x2,
     f16_mma_m16n8k16_f32, ld_global_nc_u32, ld_global_nc_u32_l2hint, ld_global_nc_v4_u32,
@@ -55,6 +56,89 @@ _K6_WIDE2_ROWS = 32
 _K6_WIDE3_ROWS = 48
 _GROUPED_DECODE_ROWS = 16
 _GROUPED_WIDE2_ROWS = 32
+
+
+# Zero-waste ``*live_rows_ptr`` decode capacity: every decode route through 64
+# rows. Wider buckets enter the K6/K8 wide-prefill planner, whose schedule is
+# picked from the bucket rows, so live programs stop at this capacity.
+LIVE_DECODE_MAX_ROWS = 64
+
+
+def live_rows_unsupported(g):
+    """Why a geometry has no ``*_live`` decode program, or ``None`` when it has one."""
+    from ._glmf_k8 import is_glmf_k8_mcg
+    if g.get("groups", 1) != 1:
+        return "grouped trellis projections have no live-rows route"
+    if g["codebook"] not in ("mcg", "mul1"):
+        return "live trellis decode requires the mcg or mul1 codebook"
+    if g["max_rows"] > LIVE_DECODE_MAX_ROWS:
+        return f"live trellis decode supports max_rows <= {LIVE_DECODE_MAX_ROWS}"
+    if g.get("compact_head_shard") or (
+            (g["input_features"], g["output_features"], g["sharded_side"]) == (4608, 201088, 1)
+            and g["bits"] in (6, 8) and g.get("input_dtype") == "bf16" and g["codebook"] == "mcg"):
+        return "compact vocabulary heads have no live-rows route"
+    if is_glmf_k8_mcg(g):
+        return "GLM Flash K8 shapes use the fused K8 live program"
+    return None
+
+
+def _kernel_rows(rows, live_rows_ptr):
+    """Row bound inside a decode kernel.
+
+    Exact-row programs (``live_rows_ptr`` None) keep ``rows`` unchanged at
+    compile time. Live programs bound every loop trip count, row clamp and
+    masked store by ``*live_rows_ptr`` (clamped to the bucket ``rows``) and
+    exit an empty step before touching memory. The host route, grid, split-K
+    and K fold stay those of the bucket ``rows``: rows are independent MMA
+    rows, so live rows get the bucket route's bits and padded rows are never
+    stored. The leading 16-row blocks that the 2/3-block wide kernels store
+    unconditionally in exact programs are bounded by the live rows as well.
+    """
+    if live_rows_ptr is None:
+        return rows
+    return _live_rows_or_exit(rows, live_rows_ptr)
+
+
+@cute.jit
+def _live_rows_or_exit(rows: Int32, live_rows_ptr: cute.Pointer) -> Int32:
+    live = load_live_rows(rows, live_rows_ptr)
+    if live <= Int32(0):
+        exit_thread()
+    return live
+
+
+def _store_rows(rows, live_rows_ptr):
+    """Live row bound re-read just before a register-capped kernel's stores.
+
+    Exact rows stay a launch parameter (constant bank). A live bound read once
+    at entry would occupy a register across the K loop; a fresh read at the
+    store phase keeps the K loop at the exact program's register count.
+    """
+    if live_rows_ptr is None:
+        return rows
+    return _reload_live_rows(rows, live_rows_ptr)
+
+
+@dsl_user_op
+def _ld_live_rows_again(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    # Side effects keep LLVM from merging this with the entry load or hoisting it.
+    return Uint32(llvm.inline_asm(
+        T.i32(), [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.u32 $0, [$1];", "=r,l", has_side_effects=True, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+
+
+@cute.jit
+def _reload_live_rows(rows: Int32, live_rows_ptr: cute.Pointer) -> Int32:
+    addr = Int64(live_rows_ptr.toint())
+    live = rows
+    if addr != Int64(0):
+        v = Int32(_ld_live_rows_again(addr))
+        if v < Int32(0):
+            live = Int32(0)
+        elif v < rows:
+            live = v
+    return cute.arch.make_warp_uniform(live)
 
 
 def validate_grouped_route_thresholds(decode_rows, wide2_rows):
@@ -1129,6 +1213,7 @@ class NativeTrellisLinear:
         self.min_blocks_per_mp = 2 if self.bits >= 5 else self.CTAS_PER_SM
         self.input_units = g["sharded_side"] == 2
         self.rotations, self.max_rows = g["rotation_count"], g["max_rows"]
+        self.live_unsupported = live_rows_unsupported(g)
         self.splits = g["splits"]
         self.decode_cta_warps = 2
         self.prefill_stages = _K8_PREFILL_STAGES if self.bits in (6, 8) else _PREFILL_STAGES
@@ -1233,7 +1318,9 @@ class NativeTrellisLinear:
     def __call__(self, inputs: cute.Tensor, payload: cute.Tensor,
                  scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
                  rows: Int32, rotation_id: Int32, cta_limit: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is not None and self.live_unsupported is not None):
+            raise ValueError(f"NativeTrellisLinear live_rows_ptr: {self.live_unsupported}")
         if rows > Int32(0) and rows <= Int32(self.max_rows) and rotation_id >= Int32(0) and rotation_id < Int32(self.rotations) and cta_limit > Int32(0):
             if cutlass.const_expr(self.e4m3 and self.max_rows > _E4M3_DECODE_ROWS):
                 if rows > Int32(_E4M3_DECODE_ROWS):
@@ -1243,9 +1330,9 @@ class NativeTrellisLinear:
                         block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
                         min_blocks_per_mp=1, stream=stream)
                 else:
-                    self._generic_call(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                    self._generic_call(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
             else:
-                self._generic_call(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                self._generic_call(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def _launch_multiply_prefill(
@@ -1334,7 +1421,7 @@ class NativeTrellisLinear:
     def _generic_call(self, inputs: cute.Tensor, payload: cute.Tensor,
                  scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
                  rows: Int32, rotation_id: Int32, cta_limit: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if rows > Int32(0) and rows <= Int32(self.max_rows) and rotation_id >= Int32(0) and rotation_id < Int32(self.rotations) and cta_limit > Int32(0):
             if cutlass.const_expr(self.prefill_128_body and self.wide_prefill is not None):
                 if rows > Int32(64):
@@ -1540,7 +1627,7 @@ class NativeTrellisLinear:
                             p64_tasks, sms, cta_limit, stream,
                         )
                 else:
-                    self._decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                    self._decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
             elif cutlass.const_expr(self.max_rows >= _PREFILL_MIN_ROWS):
                 if rows >= Int32(_PREFILL_MIN_ROWS):
                     if cutlass.const_expr(
@@ -1559,9 +1646,9 @@ class NativeTrellisLinear:
                             inputs, payload, scales, output, rows, rotation_id,
                             Int32(0), Int32(0), Int32(0), prefill_tiles, cta_limit, stream)
                 else:
-                    self._decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                    self._decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
             else:
-                self._decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                self._decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def call_static_prefill(self, inputs: cute.Tensor, payload: cute.Tensor,
@@ -1581,18 +1668,18 @@ class NativeTrellisLinear:
     @cute.jit
     def _decode(self, inputs: cute.Tensor, payload: cute.Tensor,
                 scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
-                rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream):
+                rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if cutlass.const_expr(self.compact_head):
             if rows <= Int32(16):
                 # Shard width affects grid and addressing, not the K fold.
                 if cutlass.const_expr(self.compact_head_shard and self.bits == 6):
-                    self._legacy(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                    self._legacy(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
                 elif cutlass.const_expr(self.compact_head_shard and self.bits == 8):
-                    self._launch_k8_mult(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                    self._launch_k8_mult(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
                 elif cutlass.const_expr(self.bits == 8):
-                    self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                    self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
                 else:
-                    self._decode_k6(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                    self._decode_k6(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
             elif rows <= Int32(32):
                 self._launch_head_tile(inputs, payload, scales, output, rows, rotation_id, cta_limit, stream, 2)
             elif rows <= Int32(48):
@@ -1619,62 +1706,63 @@ class NativeTrellisLinear:
             if rows <= Int32(64):
                 if cutlass.const_expr(self.glmf_k8.stock_narrow):
                     if rows <= Int32(8):
-                        self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                        self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
                     else:
                         self.glmf_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
                 else:
                     self.glmf_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
             else:
-                self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
         elif cutlass.const_expr(self.bits == 8 and not self.e4m3):
-            self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+            self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
         elif cutlass.const_expr(self.bits == 6):
-            self._decode_k6(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+            self._decode_k6(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
         elif cutlass.const_expr(self.bits == 4 and self.e4m3 and not self.input_bf16):
             # Same-session overlap: folded short-K wins <=16; Gemini wins the rest.
             if cutlass.const_expr(self.splits <= 2):
                 if rows <= Int32(_FOLDED_DECODE_ROWS):
-                    self.multiply_folded(inputs, payload, scales, output, rows, rotation_id).launch(
+                    self.multiply_folded(inputs, payload, scales, output, rows, rotation_id, live_rows_ptr).launch(
                         grid=(min(Int32(self.n // 32), cta_limit), 1, 1),
                         block=(32 * self.splits, 1, 1), min_blocks_per_mp=1, stream=stream)
                 else:
-                    self._gemini_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                    self._gemini_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
             else:
-                self._gemini_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                self._gemini_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
         else:
-            self._decode_existing(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+            self._decode_existing(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def _gemini_decode(self, inputs: cute.Tensor, payload: cute.Tensor,
                        scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
-                       rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream):
+                       rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         tiles = Int32(self.n // 128 * self.splits)
         if rows <= Int32(_GEMINI_NARROW_ROWS):
-            self.multiply_narrow(inputs, payload, scales, partial, rows, rotation_id).launch(
+            self.multiply_narrow(inputs, payload, scales, partial, rows, rotation_id, live_rows_ptr).launch(
                 grid=(min(tiles, cta_limit), 1, 1), block=(128, 1, 1),
                 min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
         elif rows <= Int32(16):
-            self.multiply_gemini(inputs, payload, scales, partial, rows, rotation_id).launch(
+            self.multiply_gemini(inputs, payload, scales, partial, rows, rotation_id, live_rows_ptr).launch(
                 grid=(min(tiles, cta_limit), 1, 1), block=(128, 1, 1),
                 min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
         elif rows <= Int32(32):
-            self.multiply_wide_gemini(inputs, payload, scales, partial, rows, rotation_id, 2, 8).launch(
+            self.multiply_wide_gemini(inputs, payload, scales, partial, rows, rotation_id, 2, 8, live_rows_ptr).launch(
                 grid=(min(tiles, cta_limit), 1, 1), block=(128, 1, 1),
                 min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
         elif rows <= Int32(48):
-            self.multiply_wide_gemini(inputs, payload, scales, partial, rows, rotation_id, 3, 4).launch(
+            self.multiply_wide_gemini(inputs, payload, scales, partial, rows, rotation_id, 3, 4, live_rows_ptr).launch(
                 grid=(min(tiles, cta_limit), 1, 1), block=(128, 1, 1),
                 min_blocks_per_mp=2, stream=stream)
         else:
-            self.multiply_wide_gemini(inputs, payload, scales, partial, rows, rotation_id, 4, 4).launch(
+            self.multiply_wide_gemini(inputs, payload, scales, partial, rows, rotation_id, 4, 4, live_rows_ptr).launch(
                 grid=(min(((rows + Int32(63)) // Int32(64)) * tiles, cta_limit), 1, 1),
                 block=(128, 1, 1), min_blocks_per_mp=2, stream=stream)
         r_blocks = Int32(self.n // 512) if cutlass.const_expr(self.n % 512 == 0) else Int32(self.n // 128)
-        self.reduce_gemini(partial, output, rows).launch(
+        self.reduce_gemini(partial, output, rows, live_rows_ptr).launch(
             grid=(min(rows * r_blocks, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
 
     @cute.kernel
-    def reduce_gemini(self, partial: cute.Tensor, output: cute.Tensor, rows: Int32):
+    def reduce_gemini(self, partial: cute.Tensor, output: cute.Tensor, rows: Int32, live_rows_ptr: cute.Pointer | None = None):
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -1717,7 +1805,8 @@ class NativeTrellisLinear:
                 task += step
 
     @cute.kernel
-    def reduce_nc_128(self, partial: cute.Tensor, output: cute.Tensor, rows: Int32):
+    def reduce_nc_128(self, partial: cute.Tensor, output: cute.Tensor, rows: Int32, live_rows_ptr: cute.Pointer | None = None):
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -1737,60 +1826,61 @@ class NativeTrellisLinear:
     @cute.jit
     def _decode_existing(self, inputs: cute.Tensor, payload: cute.Tensor,
                          scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
-                         rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream):
+                         rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if cutlass.const_expr(self.bits == 4 and self.e4m3 and self.splits <= 16):
             if rows <= Int32(_FOLDED_DECODE_ROWS):
                 if cutlass.const_expr(self.splits <= 2):
-                    self.multiply_folded(inputs, payload, scales, output, rows, rotation_id).launch(
+                    self.multiply_folded(inputs, payload, scales, output, rows, rotation_id, live_rows_ptr).launch(
                         grid=(min(Int32(self.n // 32), cta_limit), 1, 1),
                         block=(32 * self.splits, 1, 1), min_blocks_per_mp=1, stream=stream)
                 else:
-                    self._legacy(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                    self._legacy(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
             elif rows > Int32(48) and rows <= Int32(64):
-                self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 4, 4).launch(
+                self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 4, 4, live_rows_ptr).launch(
                     grid=(min(Int32(self.n // 128 * self.splits), cta_limit), 1, 1),
                     block=(128, 1, 1), min_blocks_per_mp=1, stream=stream)
-                self.reduce(partial, output, rows).launch(
+                self.reduce(partial, output, rows, live_rows_ptr).launch(
                     grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
                     block=(128, 1, 1), stream=stream)
             else:
-                self._legacy(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                self._legacy(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
         else:
-            self._legacy(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+            self._legacy(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def _legacy(self, inputs: cute.Tensor, payload: cute.Tensor,
                 scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
-                rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream):
+                rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         tiles = Int32(self.n // 128 * self.splits)
         if cutlass.const_expr(self.bits < 5):
-            self.multiply(inputs, payload, scales, partial, rows, rotation_id, False).launch(
+            self.multiply(inputs, payload, scales, partial, rows, rotation_id, False, live_rows_ptr).launch(
                 grid=(min(((rows + Int32(15)) // Int32(16)) * tiles, cta_limit), 1, 1),
                 block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
         elif rows <= Int32(16 if self.compact_head_shard else self.decode_rows):
-            self.multiply(inputs, payload, scales, partial, rows, rotation_id, False).launch(
+            self.multiply(inputs, payload, scales, partial, rows, rotation_id, False, live_rows_ptr).launch(
                 grid=(min(tiles, cta_limit), 1, 1),
                 block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
         elif rows <= Int32(32):
-            self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 2, 8).launch(
+            self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 2, 8, live_rows_ptr).launch(
                 grid=(min(tiles, cta_limit), 1, 1),
                 block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
         elif rows <= Int32(48):
-            self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 3, 8).launch(
+            self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 3, 8, live_rows_ptr).launch(
                 grid=(min(tiles, cta_limit), 1, 1),
                 block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
         else:
-            self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 4, 4).launch(
+            self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 4, 4, live_rows_ptr).launch(
                 grid=(min(((rows + Int32(63)) // Int32(64)) * tiles, cta_limit), 1, 1),
                 block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
-        self.reduce(partial, output, rows).launch(
+        self.reduce(partial, output, rows, live_rows_ptr).launch(
             grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
             block=(128, 1, 1), stream=stream)
 
     @cute.kernel
     def multiply_narrow(self, inputs: cute.Tensor, payload: cute.Tensor,
                         scales: cute.Tensor, partial: cute.Tensor,
-                        rows: Int32, rotation_id: Int32):
+                        rows: Int32, rotation_id: Int32, live_rows_ptr: cute.Pointer | None = None):
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -1846,7 +1936,8 @@ class NativeTrellisLinear:
     @cute.kernel
     def multiply_gemini(self, inputs: cute.Tensor, payload: cute.Tensor,
                  scales: cute.Tensor, partial: cute.Tensor,
-                 rows: Int32, rotation_id: Int32):
+                 rows: Int32, rotation_id: Int32, live_rows_ptr: cute.Pointer | None = None):
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -1915,7 +2006,8 @@ class NativeTrellisLinear:
     def multiply_wide_gemini(self, inputs: cute.Tensor, payload: cute.Tensor,
                       scales: cute.Tensor, partial: cute.Tensor,
                       rows: Int32, rotation_id: Int32,
-                      active: cutlass.Constexpr, unroll_k16: cutlass.Constexpr):
+                      active: cutlass.Constexpr, unroll_k16: cutlass.Constexpr, live_rows_ptr: cute.Pointer | None = None):
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -2044,7 +2136,7 @@ class NativeTrellisLinear:
                     col = nb * Int32(128) + warp * Int32(32) + Int32(n*8) + (lane & Int32(3)) * Int32(2)
                     base = partial.iterator.toint() + ((row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col.to(Int64)) * Int64(4)
                     t0, t1, t2, t3 = total[mb, n, 0], total[mb, n, 1], total[mb, n, 2], total[mb, n, 3]
-                    if cutlass.const_expr(active < 4 and mb < active - 1):
+                    if cutlass.const_expr(active < 4 and mb < active - 1 and live_rows_ptr is None):
                         st_global_v2_f32(base, t0, t1)
                         st_global_v2_f32(base + Int64(8 * self.splits * self.n * 4), t2, t3)
                     else:
@@ -2065,8 +2157,9 @@ class NativeTrellisLinear:
     @cute.kernel
     def multiply_folded(self, inputs: cute.Tensor, payload: cute.Tensor,
                         scales: cute.Tensor, output: cute.Tensor,
-                        rows: Int32, rotation_id: Int32):
+                        rows: Int32, rotation_id: Int32, live_rows_ptr: cute.Pointer | None = None):
         """Warp per original K split; preserve its fold order inside one CTA."""
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -2137,7 +2230,7 @@ class NativeTrellisLinear:
     @cute.kernel
     def multiply_k6_folded(self, inputs: cute.Tensor, payload: cute.Tensor,
                         scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
-                        rows: Int32, rotation_id: Int32):
+                        rows: Int32, rotation_id: Int32, live_rows_ptr: cute.Pointer | None = None):
         """Keep original split partials, then fold them in-CTA in split order.
 
         Each warp owns one K split. One K128 block's payload and activation
@@ -2145,6 +2238,7 @@ class NativeTrellisLinear:
         K16 decodes overlap a single payload latency instead of serializing
         eight dependent loads.
         """
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -2253,7 +2347,8 @@ class NativeTrellisLinear:
     @cute.kernel
     def multiply(self, inputs: cute.Tensor, payload: cute.Tensor,
                  scales: cute.Tensor, partial: cute.Tensor,
-                 rows: Int32, rotation_id: Int32, use_k8_shfl: cutlass.Constexpr):
+                 rows: Int32, rotation_id: Int32, use_k8_shfl: cutlass.Constexpr, live_rows_ptr: cute.Pointer | None = None):
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -2317,7 +2412,11 @@ class NativeTrellisLinear:
     def multiply_wide(self, inputs: cute.Tensor, payload: cute.Tensor,
                       scales: cute.Tensor, partial: cute.Tensor,
                       rows: Int32, rotation_id: Int32,
-                      active: cutlass.Constexpr, unroll_k16: cutlass.Constexpr):
+                      active: cutlass.Constexpr, unroll_k16: cutlass.Constexpr, live_rows_ptr: cute.Pointer | None = None):
+        # Stage padded rows of the bucket (in bounds, discarded) so the K loop
+        # holds no live bound; stores re-read it.
+        bucket_rows = rows
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -2357,7 +2456,7 @@ class NativeTrellisLinear:
                             v0, v1, v2, v3 = ld_global_nc_v4_u32(
                                 x + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2))
                         else:
-                            if row < rows:
+                            if row < bucket_rows:
                                 v0, v1, v2, v3 = ld_global_nc_v4_u32(
                                     x + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2))
                         st_shared_v4_u32(sx_store + Int32(s * 8 * 16), v0, v1, v2, v3)
@@ -2449,6 +2548,7 @@ class NativeTrellisLinear:
                                     total[mb, 2 * n16, v] = total[mb, 2 * n16, v] + acc[mb, 0, v] * scale
                                     total[mb, 2 * n16 + 1, v] = total[mb, 2 * n16 + 1, v] + acc[mb, 1, v] * scale
                     cute.arch.sync_threads()
+            store_rows = _store_rows(bucket_rows, live_rows_ptr)
             for mb in cutlass.range_constexpr(active):
                 row0 = row_base + Int32(mb * 16)
                 row1 = row0 + Int32(8)
@@ -2456,20 +2556,21 @@ class NativeTrellisLinear:
                     col = nb * Int32(128) + warp * Int32(32) + Int32(n*8) + (lane & Int32(3)) * Int32(2)
                     base = (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col.to(Int64)
                     t0, t1, t2, t3 = total[mb, n, 0], total[mb, n, 1], total[mb, n, 2], total[mb, n, 3]
-                    if cutlass.const_expr(active < 4 and mb < active - 1):
+                    if cutlass.const_expr(active < 4 and mb < active - 1 and live_rows_ptr is None):
                         partial[base], partial[base + Int64(1)] = t0, t1
                         base += Int64(8 * self.splits * self.n)
                         partial[base], partial[base + Int64(1)] = t2, t3
                     else:
-                        if row0 < rows:
+                        if row0 < store_rows:
                             partial[base], partial[base + Int64(1)] = t0, t1
-                        if row1 < rows:
+                        if row1 < store_rows:
                             base += Int64(8 * self.splits * self.n)
                             partial[base], partial[base + Int64(1)] = t2, t3
             task += step
 
     @cute.kernel
-    def reduce(self, partial: cute.Tensor, output: cute.Tensor, rows: Int32):
+    def reduce(self, partial: cute.Tensor, output: cute.Tensor, rows: Int32, live_rows_ptr: cute.Pointer | None = None):
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -3985,7 +4086,8 @@ class NativeTrellisLinear:
     @cute.kernel
     def multiply_k6_pair(self, inputs: cute.Tensor, payload: cute.Tensor,
                             scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
-                            rows: Int32, rotation_id: Int32):
+                            rows: Int32, rotation_id: Int32, live_rows_ptr: cute.Pointer | None = None):
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -4051,7 +4153,8 @@ class NativeTrellisLinear:
     def multiply_k6_wide(self, inputs: cute.Tensor, payload: cute.Tensor,
                           scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
                           rows: Int32, rotation_id: Int32,
-                          active: cutlass.Constexpr, unroll_k16: cutlass.Constexpr):
+                          active: cutlass.Constexpr, unroll_k16: cutlass.Constexpr, live_rows_ptr: cute.Pointer | None = None):
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -4212,7 +4315,7 @@ class NativeTrellisLinear:
                     col = nb * Int32(128) + warp * Int32(32) + Int32(n*8) + (lane & Int32(3)) * Int32(2)
                     base = (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col.to(Int64)
                     t0, t1, t2, t3 = total[mb, n, 0], total[mb, n, 1], total[mb, n, 2], total[mb, n, 3]
-                    if cutlass.const_expr(active < 4 and mb < active - 1):
+                    if cutlass.const_expr(active < 4 and mb < active - 1 and live_rows_ptr is None):
                         partial[base], partial[base + Int64(1)] = t0, t1
                         if cutlass.const_expr(self.splits == 1 and active != 2):
                             output[base], output[base + Int64(1)] = Float32(0.0) + t0, Float32(0.0) + t1
@@ -5496,7 +5599,8 @@ class NativeTrellisLinear:
     def multiply_k8_wide(self, inputs: cute.Tensor, payload: cute.Tensor,
                          scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
                          rows: Int32, rotation_id: Int32,
-                         active: cutlass.Constexpr, unroll_k16: cutlass.Constexpr):
+                         active: cutlass.Constexpr, unroll_k16: cutlass.Constexpr, live_rows_ptr: cute.Pointer | None = None):
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -5622,7 +5726,7 @@ class NativeTrellisLinear:
                     col = nb * Int32(128) + warp * Int32(32) + Int32(n * 8) + (lane & Int32(3)) * Int32(2)
                     base = (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col.to(Int64)
                     t0, t1, t2, t3 = total[mb, n, 0], total[mb, n, 1], total[mb, n, 2], total[mb, n, 3]
-                    if cutlass.const_expr(active < 4 and mb < active - 1):
+                    if cutlass.const_expr(active < 4 and mb < active - 1 and live_rows_ptr is None):
                         partial[base], partial[base + Int64(1)] = t0, t1
                         if cutlass.const_expr(self.splits == 1):
                             output[base], output[base + Int64(1)] = Float32(0.0) + t0, Float32(0.0) + t1
@@ -5647,8 +5751,9 @@ class NativeTrellisLinear:
         self, inputs: cute.Tensor, payload: cute.Tensor,
         scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
         rows: Int32, rotation_id: Int32,
-        n16_cta: cutlass.Constexpr, fuse_splits: cutlass.Constexpr, b_sub: cutlass.Constexpr,
+        n16_cta: cutlass.Constexpr, fuse_splits: cutlass.Constexpr, b_sub: cutlass.Constexpr, live_rows_ptr: cute.Pointer | None = None,
     ):
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -5811,8 +5916,9 @@ class NativeTrellisLinear:
         self, inputs: cute.Tensor, payload: cute.Tensor,
         scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
         rows: Int32, rotation_id: Int32,
-        n16_cta: cutlass.Constexpr, fuse_splits: cutlass.Constexpr, b_sub: cutlass.Constexpr,
+        n16_cta: cutlass.Constexpr, fuse_splits: cutlass.Constexpr, b_sub: cutlass.Constexpr, live_rows_ptr: cute.Pointer | None = None,
     ):
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -6010,7 +6116,7 @@ class NativeTrellisLinear:
                        scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
                        rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
                        n16_narrow: cutlass.Constexpr, fuse_narrow: cutlass.Constexpr, b_sub_narrow: cutlass.Constexpr,
-                       n16_16: cutlass.Constexpr, fuse_16: cutlass.Constexpr, b_sub_16: cutlass.Constexpr):
+                       n16_16: cutlass.Constexpr, fuse_16: cutlass.Constexpr, b_sub_16: cutlass.Constexpr, live_rows_ptr: cute.Pointer | None = None):
         if rows <= Int32(_K6_NARROW_ROWS):
             n_tiles = self.n // (16 * n16_narrow)
             tiles = Int32(n_tiles) if cutlass.const_expr(fuse_narrow) else Int32(n_tiles * self.splits)
@@ -6018,14 +6124,14 @@ class NativeTrellisLinear:
             min_bmp = 2 if warps <= 4 else 1
             self.multiply_k8_opt_narrow(
                 inputs, payload, scales, partial, output, rows, rotation_id,
-                n16_narrow, fuse_narrow, b_sub_narrow
+                n16_narrow, fuse_narrow, b_sub_narrow, live_rows_ptr
             ).launch(
                 grid=(min(tiles, cta_limit), 1, 1),
                 block=(32 * warps, 1, 1),
                 min_blocks_per_mp=min_bmp, stream=stream)
             if cutlass.const_expr((not fuse_narrow) and self.splits > 1):
                 r_blocks = Int32(self.n // 512) if cutlass.const_expr(self.n % 512 == 0) else Int32(self.n // 128)
-                self.reduce_gemini(partial, output, rows).launch(
+                self.reduce_gemini(partial, output, rows, live_rows_ptr).launch(
                     grid=(min(rows * r_blocks, cta_limit), 1, 1),
                     block=(128, 1, 1), stream=stream)
         else:
@@ -6035,54 +6141,54 @@ class NativeTrellisLinear:
             min_bmp = 2 if warps <= 4 else 1
             self.multiply_k8_opt_16(
                 inputs, payload, scales, partial, output, rows, rotation_id,
-                n16_16, fuse_16, b_sub_16
+                n16_16, fuse_16, b_sub_16, live_rows_ptr
             ).launch(
                 grid=(min(tiles, cta_limit), 1, 1),
                 block=(32 * warps, 1, 1),
                 min_blocks_per_mp=min_bmp, stream=stream)
             if cutlass.const_expr((not fuse_16) and self.splits > 1):
                 r_blocks = Int32(self.n // 512) if cutlass.const_expr(self.n % 512 == 0) else Int32(self.n // 128)
-                self.reduce_gemini(partial, output, rows).launch(
+                self.reduce_gemini(partial, output, rows, live_rows_ptr).launch(
                     grid=(min(rows * r_blocks, cta_limit), 1, 1),
                     block=(128, 1, 1), stream=stream)
 
     @cute.jit
     def _launch_k8_mult(self, inputs: cute.Tensor, payload: cute.Tensor,
                         scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
-                        rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream):
+                        rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         tiles = Int32(self.n // 128 * self.splits)
         # 481-672 tiles keep the shuffle-free 2-CTA/SM wave (576 and 672 tiles
         # measured); K1536 x N>=16384 (12 K blocks, wide N) loses 4-7% to shuffles.
         if cutlass.const_expr(self.compact_head_shard or self.n > 65536 or (480 < (self.n // 128) * self.splits <= 672)
                               or (self.k == 1536 and self.n >= 16384)):
-            self.multiply(inputs, payload, scales, partial, rows, rotation_id, False).launch(
+            self.multiply(inputs, payload, scales, partial, rows, rotation_id, False, live_rows_ptr).launch(
                 grid=(min(((rows + Int32(15)) // Int32(16)) * tiles, cta_limit), 1, 1),
                 block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
         elif cutlass.const_expr(self.splits >= 16):
             if rows <= Int32(2):
-                self.multiply(inputs, payload, scales, partial, rows, rotation_id, False).launch(
+                self.multiply(inputs, payload, scales, partial, rows, rotation_id, False, live_rows_ptr).launch(
                     grid=(min(((rows + Int32(15)) // Int32(16)) * tiles, cta_limit), 1, 1),
                     block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
             else:
-                self.multiply(inputs, payload, scales, partial, rows, rotation_id, True).launch(
+                self.multiply(inputs, payload, scales, partial, rows, rotation_id, True, live_rows_ptr).launch(
                     grid=(min(((rows + Int32(15)) // Int32(16)) * tiles, cta_limit), 1, 1),
                     block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
         else:
-            self.multiply(inputs, payload, scales, partial, rows, rotation_id, True).launch(
+            self.multiply(inputs, payload, scales, partial, rows, rotation_id, True, live_rows_ptr).launch(
                 grid=(min(((rows + Int32(15)) // Int32(16)) * tiles, cta_limit), 1, 1),
                 block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
         if cutlass.const_expr(not self.compact_head_shard and 480 < (self.n // 128) * self.splits <= 672):
             if rows <= Int32(2):
-                self.reduce_nc_128(partial, output, rows).launch(
+                self.reduce_nc_128(partial, output, rows, live_rows_ptr).launch(
                     grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
                     block=(128, 1, 1), stream=stream)
             else:
-                self.reduce(partial, output, rows).launch(
+                self.reduce(partial, output, rows, live_rows_ptr).launch(
                     grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
                     block=(128, 1, 1), stream=stream)
         else:
             r_blocks = Int32(self.n // 512) if cutlass.const_expr(self.n % 512 == 0) else Int32(self.n // 128)
-            self.reduce_gemini(partial, output, rows).launch(
+            self.reduce_gemini(partial, output, rows, live_rows_ptr).launch(
                 grid=(min(rows * r_blocks, cta_limit), 1, 1),
                 block=(128, 1, 1), stream=stream)
 
@@ -6098,76 +6204,76 @@ class NativeTrellisLinear:
     @cute.jit
     def _decode_k8(self, inputs: cute.Tensor, payload: cute.Tensor,
                    scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
-                   rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream):
+                   rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         r_blocks = Int32(self.n // 512) if cutlass.const_expr(self.n % 512 == 0) else Int32(self.n // 128)
         if rows <= Int32(self.decode_rows):
             if cutlass.const_expr(self.parallel_k128):
-                self._launch_parallel_k128(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                self._launch_parallel_k128(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
             elif cutlass.const_expr(self.splits == 1):
-                self._launch_k8_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 4, 1, True, 2)
+                self._launch_k8_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 4, 1, True, 2, live_rows_ptr=live_rows_ptr)
             elif cutlass.const_expr(self.n <= 2048 and self.splits <= 8):
-                self._launch_k8_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 2)
+                self._launch_k8_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 2, live_rows_ptr=live_rows_ptr)
             elif cutlass.const_expr(self.splits == 2 and self.n <= 8192):
-                self._launch_k8_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 2)
+                self._launch_k8_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 2, live_rows_ptr=live_rows_ptr)
             elif cutlass.const_expr(self.splits == 4 and self.n <= 8192):
                 if rows <= Int32(_K6_NARROW_ROWS):
-                    self._launch_k8_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 1)
+                    self._launch_k8_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 1, live_rows_ptr=live_rows_ptr)
                 else:
-                    self._launch_k8_mult(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                    self._launch_k8_mult(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
             else:
-                self._launch_k8_mult(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                self._launch_k8_mult(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
         elif rows <= Int32(_K6_WIDE2_ROWS):
             if cutlass.const_expr(self.splits == 1):
                 if rows <= Int32(16):
                     self.multiply_k8_opt_16(
                         inputs, payload, scales, partial, output, rows, rotation_id,
-                        1, True, 2
+                        1, True, 2, live_rows_ptr
                     ).launch(
                         grid=(min(Int32(self.n // 16), cta_limit), 1, 1),
                         block=(64, 1, 1), min_blocks_per_mp=2, stream=stream)
                 else:
                     tiles = Int32(self.n // 128 * self.splits)
-                    self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 2, 4).launch(
+                    self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 2, 4, live_rows_ptr).launch(
                         grid=(min(tiles, cta_limit), 1, 1),
                         block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
-                    self.reduce_gemini(partial, output, rows).launch(
+                    self.reduce_gemini(partial, output, rows, live_rows_ptr).launch(
                         grid=(min(rows * r_blocks, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
             elif cutlass.const_expr(480 < (self.n // 128) * self.splits <= 640
                                     or (self.splits >= 8 and self.n <= 65536
                                         and not self._k8_wide_wins())):
                 tiles = Int32(self.n // 128 * self.splits)
-                self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 2, 8).launch(
+                self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 2, 8, live_rows_ptr).launch(
                     grid=(min(tiles, cta_limit), 1, 1),
                     block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
-                self.reduce(partial, output, rows).launch(
+                self.reduce(partial, output, rows, live_rows_ptr).launch(
                     grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
             elif cutlass.const_expr(self.splits >= 8 and self.n <= 65536):
                 tiles = Int32(self.n // 128 * self.splits)
-                self.multiply_k8_wide(inputs, payload, scales, partial, output, rows, rotation_id, 2, 8).launch(
+                self.multiply_k8_wide(inputs, payload, scales, partial, output, rows, rotation_id, 2, 8, live_rows_ptr).launch(
                     grid=(min(tiles, cta_limit), 1, 1),
                     block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
-                self.reduce_gemini(partial, output, rows).launch(
+                self.reduce_gemini(partial, output, rows, live_rows_ptr).launch(
                     grid=(min(rows * r_blocks, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
             else:
                 tiles = Int32(self.n // 128 * self.splits)
-                self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 2, 4).launch(
+                self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 2, 4, live_rows_ptr).launch(
                     grid=(min(tiles, cta_limit), 1, 1),
                     block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
-                self.reduce_gemini(partial, output, rows).launch(
+                self.reduce_gemini(partial, output, rows, live_rows_ptr).launch(
                     grid=(min(rows * r_blocks, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
         elif rows <= Int32(_K6_WIDE3_ROWS):
             tiles = Int32(self.n // 128 * self.splits)
-            self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 3, 4).launch(
+            self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 3, 4, live_rows_ptr).launch(
                 grid=(min(tiles, cta_limit), 1, 1),
                 block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
-            self.reduce_gemini(partial, output, rows).launch(
+            self.reduce_gemini(partial, output, rows, live_rows_ptr).launch(
                 grid=(min(rows * r_blocks, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
         else:
             tiles = Int32(self.n // 128 * self.splits)
-            self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 4, 4).launch(
+            self.multiply_wide(inputs, payload, scales, partial, rows, rotation_id, 4, 4, live_rows_ptr).launch(
                 grid=(min(((rows + Int32(63)) // Int32(64)) * tiles, cta_limit), 1, 1),
                 block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
-            self.reduce_gemini(partial, output, rows).launch(
+            self.reduce_gemini(partial, output, rows, live_rows_ptr).launch(
                 grid=(min(rows * r_blocks, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
 
 
@@ -6304,7 +6410,7 @@ class NativeTrellisLinear:
     @cute.jit
     def _launch_parallel_k128(self, inputs: cute.Tensor, payload: cute.Tensor,
                               scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
-                              rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream):
+                              rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         # One N16 tile owns its complete reduction. Four warps per split expose
         # independent K128 accumulators, rather than issuing 8 K128s in series.
         # Use the complete MMA fragment even at M1: this is one existing row
@@ -6313,12 +6419,12 @@ class NativeTrellisLinear:
         warps = self.splits * 4
         if cutlass.const_expr(self.bits == 6):
             self.multiply_k6_opt_16(inputs, payload, scales, partial, output, rows, rotation_id,
-                                    1, True, 4).launch(grid=(min(tiles, cta_limit), 1, 1),
+                                    1, True, 4, live_rows_ptr).launch(grid=(min(tiles, cta_limit), 1, 1),
                                                        block=(32 * warps, 1, 1),
                                                        min_blocks_per_mp=1, stream=stream)
         else:
             self.multiply_k8_opt_16(inputs, payload, scales, partial, output, rows, rotation_id,
-                                    1, True, 4).launch(grid=(min(tiles, cta_limit), 1, 1),
+                                    1, True, 4, live_rows_ptr).launch(grid=(min(tiles, cta_limit), 1, 1),
                                                        block=(32 * warps, 1, 1),
                                                        min_blocks_per_mp=1, stream=stream)
 
@@ -6335,8 +6441,9 @@ class NativeTrellisLinear:
         self, inputs: cute.Tensor, payload: cute.Tensor,
         scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
         rows: Int32, rotation_id: Int32,
-        n16_cta: cutlass.Constexpr, fuse_splits: cutlass.Constexpr, b_sub: cutlass.Constexpr,
+        n16_cta: cutlass.Constexpr, fuse_splits: cutlass.Constexpr, b_sub: cutlass.Constexpr, live_rows_ptr: cute.Pointer | None = None,
     ):
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -6517,8 +6624,10 @@ class NativeTrellisLinear:
         self, inputs: cute.Tensor, payload: cute.Tensor,
         scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
         rows: Int32, rotation_id: Int32,
-        n16_cta: cutlass.Constexpr, fuse_splits: cutlass.Constexpr, b_sub: cutlass.Constexpr,
+        n16_cta: cutlass.Constexpr, fuse_splits: cutlass.Constexpr, b_sub: cutlass.Constexpr, live_rows_ptr: cute.Pointer | None = None,
     ):
+        bucket_rows = rows
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -6675,18 +6784,19 @@ class NativeTrellisLinear:
                                     total[n, 1] = fma_rn_f32(t1, scale_rem, total[n, 1])
                                     total[n, 2] = fma_rn_f32(t2, scale_rem, total[n, 2])
                                     total[n, 3] = fma_rn_f32(t3, scale_rem, total[n, 3])
+            store_rows = _store_rows(bucket_rows, live_rows_ptr)
             col_base = n16_global * Int32(16) + (lane & Int32(3)) * Int32(2)
             if sub == Int32(0):
                 p_off = ((row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col_base.to(Int64)) * Int64(4)
                 p_addr = partial.iterator.toint() + p_off
-                if row0 < rows:
+                if row0 < store_rows:
                     for n in cutlass.range_constexpr(2):
                         st_global_v2_f32(p_addr + Int64(n * 32), total[n, 0], total[n, 1])
                     if cutlass.const_expr(self.splits == 1):
                         o_addr = output.iterator.toint() + p_off
                         for n in cutlass.range_constexpr(2):
                             st_global_v2_f32(o_addr + Int64(n * 32), Float32(0.0) + total[n, 0], Float32(0.0) + total[n, 1])
-                if row1 < rows:
+                if row1 < store_rows:
                     p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
                     for n in cutlass.range_constexpr(2):
                         st_global_v2_f32(p_addr1 + Int64(n * 32), total[n, 2], total[n, 3])
@@ -6707,7 +6817,7 @@ class NativeTrellisLinear:
                     pb_base = smem_lane + Int32(phase_a_slots * 1024) + n16_local * Int32((self.splits - 1) * 1024)
                     o_off = (row0.to(Int64) * Int64(self.n) + col_base.to(Int64)) * Int64(4)
                     o_addr = output.iterator.toint() + o_off
-                    if row0 < rows:
+                    if row0 < store_rows:
                         for n in cutlass.range_constexpr(2):
                             s0 = Float32(0.0) + total[n, 0]
                             s1 = Float32(0.0) + total[n, 1]
@@ -6716,7 +6826,7 @@ class NativeTrellisLinear:
                                 s0 = s0 + p0
                                 s1 = s1 + p1
                             st_global_v2_f32(o_addr + Int64(n * 32), s0, s1)
-                    if row1 < rows:
+                    if row1 < store_rows:
                         o_addr1 = o_addr + Int64(8 * self.n * 4)
                         for n in cutlass.range_constexpr(2):
                             s2 = Float32(0.0) + total[n, 2]
@@ -6736,7 +6846,7 @@ class NativeTrellisLinear:
                        scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
                        rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
                        n16_narrow: cutlass.Constexpr, fuse_narrow: cutlass.Constexpr, b_sub_narrow: cutlass.Constexpr,
-                       n16_16: cutlass.Constexpr, fuse_16: cutlass.Constexpr, b_sub_16: cutlass.Constexpr,
+                       n16_16: cutlass.Constexpr, fuse_16: cutlass.Constexpr, b_sub_16: cutlass.Constexpr, live_rows_ptr: cute.Pointer | None = None,
                        ):
         if rows <= Int32(_K6_NARROW_ROWS):
             n_tiles = self.n // (16 * n16_narrow)
@@ -6745,14 +6855,14 @@ class NativeTrellisLinear:
             min_bmp = 2 if warps <= 4 else 1
             self.multiply_k6_opt_narrow(
                 inputs, payload, scales, partial, output, rows, rotation_id,
-                n16_narrow, fuse_narrow, b_sub_narrow
+                n16_narrow, fuse_narrow, b_sub_narrow, live_rows_ptr
             ).launch(
                 grid=(min(tiles, cta_limit), 1, 1),
                 block=(32 * warps, 1, 1),
                 min_blocks_per_mp=min_bmp, stream=stream)
             if cutlass.const_expr((not fuse_narrow) and self.splits > 1):
                 r_blocks = Int32(self.n // 512) if cutlass.const_expr(self.n % 512 == 0) else Int32(self.n // 128)
-                self.reduce_gemini(partial, output, rows).launch(
+                self.reduce_gemini(partial, output, rows, live_rows_ptr).launch(
                     grid=(min(rows * r_blocks, cta_limit), 1, 1),
                     block=(128, 1, 1), stream=stream)
         else:
@@ -6762,113 +6872,113 @@ class NativeTrellisLinear:
             min_bmp = 2 if warps <= 4 else 1
             self.multiply_k6_opt_16(
                 inputs, payload, scales, partial, output, rows, rotation_id,
-                n16_16, fuse_16, b_sub_16
+                n16_16, fuse_16, b_sub_16, live_rows_ptr
             ).launch(
                 grid=(min(tiles, cta_limit), 1, 1),
                 block=(32 * warps, 1, 1),
                 min_blocks_per_mp=min_bmp, stream=stream)
             if cutlass.const_expr((not fuse_16) and self.splits > 1):
                 r_blocks = Int32(self.n // 512) if cutlass.const_expr(self.n % 512 == 0) else Int32(self.n // 128)
-                self.reduce_gemini(partial, output, rows).launch(
+                self.reduce_gemini(partial, output, rows, live_rows_ptr).launch(
                     grid=(min(rows * r_blocks, cta_limit), 1, 1),
                     block=(128, 1, 1), stream=stream)
 
     @cute.jit
     def _launch_k6_pair(self, inputs: cute.Tensor, payload: cute.Tensor,
                        scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
-                       rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream):
+                       rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         tiles = Int32(self.n // (32 * self.decode_cta_warps) * self.splits)
-        self.multiply_k6_pair(inputs, payload, scales, partial, output, rows, rotation_id).launch(
+        self.multiply_k6_pair(inputs, payload, scales, partial, output, rows, rotation_id, live_rows_ptr).launch(
             grid=(min(tiles, cta_limit), 1, 1), block=(32 * self.decode_cta_warps, 1, 1),
             min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
         if cutlass.const_expr(self.splits > 1):
-            self.reduce(partial, output, rows).launch(
+            self.reduce(partial, output, rows, live_rows_ptr).launch(
                 grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
                 block=(128, 1, 1), stream=stream)
 
     @cute.jit
     def _launch_k6_wide_one(self, inputs: cute.Tensor, payload: cute.Tensor,
                             scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
-                            rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream):
+                            rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         tiles = Int32(self.n // 128 * self.splits)
-        self.multiply_k6_wide(inputs, payload, scales, partial, output, rows, rotation_id, 1, 8).launch(
+        self.multiply_k6_wide(inputs, payload, scales, partial, output, rows, rotation_id, 1, 8, live_rows_ptr).launch(
             grid=(min(tiles, cta_limit), 1, 1), block=(128, 1, 1),
             min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
-        self.reduce(partial, output, rows).launch(
+        self.reduce(partial, output, rows, live_rows_ptr).launch(
             grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
             block=(128, 1, 1), stream=stream)
 
     @cute.jit
     def _decode_k6(self, inputs: cute.Tensor, payload: cute.Tensor,
                 scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
-                rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream):
+                rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if cutlass.const_expr(bool(self.k6_low_route) or self.k6_wide_verify):
             if rows <= Int32(_K6_NARROW_ROWS):
                 if cutlass.const_expr(self.k6_low_route == "fused_narrow"):
                     self.multiply_k6_opt_narrow(
-                        inputs, payload, scales, partial, output, rows, rotation_id, 1, True, 2
+                        inputs, payload, scales, partial, output, rows, rotation_id, 1, True, 2, live_rows_ptr
                     ).launch(grid=(min(Int32(self.n // 16), cta_limit), 1, 1),
                              block=(64 * self.splits, 1, 1),
                              min_blocks_per_mp=1 if self.n <= 2560 else 2, stream=stream)
                 elif cutlass.const_expr(self.k6_low_route == "folded_three"):
                     self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id,
-                                        cta_limit, stream, 1, True, 2, 1, True, 2)
+                                        cta_limit, stream, 1, True, 2, 1, True, 2, live_rows_ptr=live_rows_ptr)
                 elif cutlass.const_expr(self.k6_low_route == "wide_one"):
                     self._launch_k6_wide_one(inputs, payload, scales, partial, output, rows, rotation_id,
-                                             cta_limit, stream)
+                                             cta_limit, stream, live_rows_ptr=live_rows_ptr)
                 else:
                     self._decode_k6_astra(inputs, payload, scales, partial, output, rows, rotation_id,
-                                          cta_limit, stream)
+                                          cta_limit, stream, live_rows_ptr=live_rows_ptr)
             elif cutlass.const_expr(self.k6_wide_verify):
                 if rows <= Int32(16):
                     self._launch_k6_wide_one(inputs, payload, scales, partial, output, rows, rotation_id,
-                                             cta_limit, stream)
+                                             cta_limit, stream, live_rows_ptr=live_rows_ptr)
                 else:
                     self._decode_k6_astra(inputs, payload, scales, partial, output, rows, rotation_id,
-                                          cta_limit, stream)
+                                          cta_limit, stream, live_rows_ptr=live_rows_ptr)
             else:
                 self._decode_k6_astra(inputs, payload, scales, partial, output, rows, rotation_id,
-                                      cta_limit, stream)
+                                      cta_limit, stream, live_rows_ptr=live_rows_ptr)
         else:
             self._decode_k6_astra(inputs, payload, scales, partial, output, rows, rotation_id,
-                                  cta_limit, stream)
+                                  cta_limit, stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def _decode_k6_astra(self, inputs: cute.Tensor, payload: cute.Tensor,
                          scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
-                         rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream):
+                         rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if rows <= Int32(self.decode_rows):
             if cutlass.const_expr(self.parallel_k128):
-                self._launch_parallel_k128(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                self._launch_parallel_k128(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
             elif cutlass.const_expr(self.verify_wide1):
                 if rows > Int32(_K6_NARROW_ROWS):
                     # The 2-fragment kernel presumes at least 16 live rows.
                     # One fragment gives M9-16 the wide N tile with safe tails.
                     tiles = Int32(self.n // 128 * self.splits)
-                    self.multiply_k6_wide(inputs, payload, scales, partial, output, rows, rotation_id, 1, 8).launch(
+                    self.multiply_k6_wide(inputs, payload, scales, partial, output, rows, rotation_id, 1, 8, live_rows_ptr).launch(
                         grid=(min(tiles, cta_limit), 1, 1), block=(128, 1, 1),
                         min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
-                    self.reduce(partial, output, rows).launch(
+                    self.reduce(partial, output, rows, live_rows_ptr).launch(
                         grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
                         block=(128, 1, 1), stream=stream)
                 elif cutlass.const_expr(self.n == 1536):
-                    self.multiply_k6_folded(inputs, payload, scales, partial, output, rows, rotation_id).launch(
+                    self.multiply_k6_folded(inputs, payload, scales, partial, output, rows, rotation_id, live_rows_ptr).launch(
                         grid=(min(Int32(self.n // 16), cta_limit), 1, 1),
                         block=(32 * self.splits, 1, 1), min_blocks_per_mp=1, stream=stream)
                 else:
-                    self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 1)
+                    self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 1, live_rows_ptr=live_rows_ptr)
             elif cutlass.const_expr((self.k & (self.k - 1)) != 0 and
                                   ((2 < self.splits <= 6 and self.n <= 4096) or
                                    (2 < self.splits <= 8 and self.n <= 1536))):
-                self.multiply_k6_folded(inputs, payload, scales, partial, output, rows, rotation_id).launch(
+                self.multiply_k6_folded(inputs, payload, scales, partial, output, rows, rotation_id, live_rows_ptr).launch(
                     grid=(min(Int32(self.n // 16), cta_limit), 1, 1),
                     block=(32 * self.splits, 1, 1), min_blocks_per_mp=1, stream=stream)
             elif cutlass.const_expr(self.splits == 1):
-                self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 4, 1, True, 2)
+                self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 4, 1, True, 2, live_rows_ptr=live_rows_ptr)
             elif cutlass.const_expr(self.n <= 1536):
-                self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 2)
+                self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 2, live_rows_ptr=live_rows_ptr)
             elif cutlass.const_expr(self.n > 65536):
-                self._decode_existing(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                self._decode_existing(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
             # Ragged K keeps the existing route outside measured winning classes.
             elif cutlass.const_expr((self.k & (self.k - 1)) != 0):
                 if cutlass.const_expr(self.splits == 2 and self.n <= 9216):
@@ -6876,69 +6986,69 @@ class NativeTrellisLinear:
                         # The two-row MMA tile hoists side-scale loads before the barrier.
                         self.multiply_k6_opt_16(
                             inputs, payload, scales, partial, output, rows, rotation_id,
-                            1, True, 2
+                            1, True, 2, live_rows_ptr
                         ).launch(
                             grid=(min(Int32(self.n // 16), cta_limit), 1, 1),
                             block=(128, 1, 1), min_blocks_per_mp=2, stream=stream)
                     else:
-                        self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 2)
+                        self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 2, live_rows_ptr=live_rows_ptr)
                 elif cutlass.const_expr((self.splits == 4 and self.n <= 8192) or (8 < self.splits <= 12 and self.n <= 4096)):
                     if rows <= Int32(_K6_NARROW_ROWS):
-                        self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2 if self.splits == 4 else 1, 1, True, 1)
+                        self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2 if self.splits == 4 else 1, 1, True, 1, live_rows_ptr=live_rows_ptr)
                     else:
-                        self._decode_existing(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                        self._decode_existing(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
                 else:
-                    self._decode_existing(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                    self._decode_existing(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
             elif cutlass.const_expr(self.splits == 2):
                 if cutlass.const_expr(self.n > 8192):
                     if rows <= Int32(_K6_NARROW_ROWS):
-                        self._launch_k6_pair(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                        self._launch_k6_pair(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
                     else:
-                        self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 2)
+                        self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 2, live_rows_ptr=live_rows_ptr)
                 else:
-                    self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 2)
+                    self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 2, live_rows_ptr=live_rows_ptr)
             elif cutlass.const_expr(self.splits == 4 and self.n > 1536):
                 if rows <= Int32(_K6_NARROW_ROWS):
-                    self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 1)
+                    self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 1, live_rows_ptr=live_rows_ptr)
                 else:
-                    self._launch_k6_pair(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                    self._launch_k6_pair(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
             elif cutlass.const_expr(self.splits == 4):
-                self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 1)
+                self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 2, 1, True, 1, live_rows_ptr=live_rows_ptr)
             elif cutlass.const_expr(self.splits == 8):
                 if rows <= Int32(_K6_NARROW_ROWS):
-                    self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 1, 1, True, 1)
+                    self._launch_k6_opt(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, 1, True, 1, 1, True, 1, live_rows_ptr=live_rows_ptr)
                 else:
-                    self._launch_k6_pair(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                    self._launch_k6_pair(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
             else:
-                self._launch_k6_pair(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                self._launch_k6_pair(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
         elif rows <= Int32(_K6_WIDE2_ROWS):
             if cutlass.const_expr(self.n > 65536 or self.splits == 1):
                 self._decode_existing(inputs, payload, scales, partial, output,
-                                      rows, rotation_id, cta_limit, stream)
+                                      rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
             else:
                 tiles = Int32(self.n // 128 * self.splits)
-                self.multiply_k6_wide(inputs, payload, scales, partial, output, rows, rotation_id, 2, 8).launch(
+                self.multiply_k6_wide(inputs, payload, scales, partial, output, rows, rotation_id, 2, 8, live_rows_ptr).launch(
                     grid=(min(tiles, cta_limit), 1, 1),
                     block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
-                self.reduce(partial, output, rows).launch(
+                self.reduce(partial, output, rows, live_rows_ptr).launch(
                     grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
                     block=(128, 1, 1), stream=stream)
         elif rows <= Int32(_K6_WIDE3_ROWS):
             tiles = Int32(self.n // 128 * self.splits)
-            self.multiply_k6_wide(inputs, payload, scales, partial, output, rows, rotation_id, 3, 8).launch(
+            self.multiply_k6_wide(inputs, payload, scales, partial, output, rows, rotation_id, 3, 8, live_rows_ptr).launch(
                 grid=(min(tiles, cta_limit), 1, 1),
                 block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
             if cutlass.const_expr(self.splits > 1):
-                self.reduce(partial, output, rows).launch(
+                self.reduce(partial, output, rows, live_rows_ptr).launch(
                     grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
                     block=(128, 1, 1), stream=stream)
         else:
             tiles = Int32(self.n // 128 * self.splits)
-            self.multiply_k6_wide(inputs, payload, scales, partial, output, rows, rotation_id, 4, 4).launch(
+            self.multiply_k6_wide(inputs, payload, scales, partial, output, rows, rotation_id, 4, 4, live_rows_ptr).launch(
                 grid=(min(((rows + Int32(63)) // Int32(64)) * tiles, cta_limit), 1, 1),
                 block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
             if cutlass.const_expr(self.splits > 1):
-                self.reduce(partial, output, rows).launch(
+                self.reduce(partial, output, rows, live_rows_ptr).launch(
                     grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
                     block=(128, 1, 1), stream=stream)
 

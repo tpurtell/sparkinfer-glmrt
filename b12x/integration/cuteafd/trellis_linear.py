@@ -6,6 +6,9 @@ static ``input_dtype``, with K-element row stride.
 The caller owns H128/sign rotations, including private id 0, and output H128
 and channel scales. ``input_block_scales`` multiplies each K128 FP32 accumulator.
 Output and partials stay F32. No allocation, atomics or live-row specialization.
+``live_rows=True`` decode programs (max_rows <= 64) append ``live_rows_ptr``:
+the bucket ``rows`` picks the route, ``*live_rows_ptr`` bounds the rows computed
+and stored, and padded rows write neither partials nor output.
 """
 from __future__ import annotations
 
@@ -72,6 +75,25 @@ class _Pointers:
                   rows, rotation_id, cta_limit, stream)
 
 
+class _PointersLive:
+    def __init__(self, g):
+        from b12x.gemm.trellis_linear._native import NativeTrellisLinear
+        self.core = NativeTrellisLinear(g)
+
+    @cute.jit
+    def __call__(self, rotated_inputs: cute.Pointer, payload: cute.Pointer,
+                 input_block_scales: cute.Pointer, partial: cute.Pointer,
+                 output: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: cutlass.Int32, rotation_id: cutlass.Int32,
+                 cta_limit: cutlass.Int32, stream: cuda.CUstream):
+        self.core(cute.make_tensor(rotated_inputs, cute.make_layout(1, stride=1)),
+                  cute.make_tensor(payload, cute.make_layout(1, stride=1)),
+                  cute.make_tensor(input_block_scales, cute.make_layout(1, stride=1)),
+                  cute.make_tensor(partial, cute.make_layout(1, stride=1)),
+                  cute.make_tensor(output, cute.make_layout(1, stride=1)),
+                  rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+
+
 GROUP_NAMES = ("q", "k", "v", "g")
 
 
@@ -107,21 +129,26 @@ class _GroupedPointers:
 def compile_trellis_linear_aot(*, input_features, output_features, bits=4,
                                codebook="e4m3", sharded_side=1,
                                rotation_count=4, max_rows=4096, groups=1, input_dtype="f16",
-                               compact_head_shard=False):
+                               compact_head_shard=False, live_rows: bool = False):
     g = geometry(input_features, output_features, bits=bits, codebook=codebook,
                  sharded_side=sharded_side, rotation_count=rotation_count,
                  max_rows=max_rows, groups=groups, input_dtype=input_dtype,
                  compact_head_shard=compact_head_shard)
+    if live_rows:
+        from b12x.gemm.trellis_linear._native import live_rows_unsupported
+        reason = live_rows_unsupported(g)
+        if reason is not None:
+            raise ValueError(f"trellis_linear live_rows: {reason}")
     k, n, s = g["input_features"], g["output_features"], g["splits"]
     if groups == 1:
-        operands = (
+        operands = with_live_rows((
             Operand("rotated_inputs", torch.int64, f"[{rotation_count}]"),
             Operand("payload", torch.uint8, f"[{k*n*bits//8}]"),
             Operand("input_block_scales", torch.float16, f"[{k//128}]"),
             Operand("partial", torch.float32, f"[rows,{s},{n}]", "scratch"),
             Operand("output", torch.float32, f"[rows,{n}]", "out"),
-        )
-        pointers = _Pointers(g)
+        ), live_rows)
+        pointers = _PointersLive(g) if live_rows else _Pointers(g)
     else:
         operands = (
             Operand("rotated_inputs", torch.int64, f"[{rotation_count}]"),
@@ -135,9 +162,10 @@ def compile_trellis_linear_aot(*, input_features, output_features, bits=4,
     routes = list(decode_route_thresholds(g))
     return compile_program(pointers, name="trellis_linear", operands=operands,
                            scalars=tuple(Scalar(name) for name in SCALARS),
-                           key=tuple(g.values()), version=4,
+                           key=tuple(g.values()) + (("live_rows",) if live_rows else ()), version=4,
                            geometry={**g, "exact_row_cap": pointers.core.exact_row_cap,
-                                     "decode_route_thresholds": routes},
+                                     "decode_route_thresholds": routes,
+                                     **({"live_rows": True} if live_rows else {})},
                            scratch={"partial": lambda rows: groups*rows*s*n*4}, doc=__doc__)
 
 
