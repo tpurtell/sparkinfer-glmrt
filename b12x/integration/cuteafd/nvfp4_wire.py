@@ -52,7 +52,7 @@ class _WireRows:
             row_amax = _bf16_row_amax(source, self.hidden, self.threads, tidx, red)
             encoder, decoder, outer = _row_factors(row_amax)
         else:
-            gs = _input_global_scale(input_scale, self.divisor)
+            gs = _input_global_scale(input_scale, self.divisor, False)
         if tidx == Int32(0):
             st_global_f32(tail, row_amax)
         if tidx < Int32(3):

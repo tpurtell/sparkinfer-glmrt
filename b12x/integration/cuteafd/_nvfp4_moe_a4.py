@@ -112,7 +112,7 @@ def _quantize_row16(values: cute.Tensor, gs: Float32, packed_at: Int64, scale_at
 
 
 @cute.jit
-def _input_global_scale(raw: Float32, divisor: cutlass.Constexpr, modelopt: cutlass.Constexpr):
+def _input_global_scale(raw: Float32, divisor: cutlass.Constexpr, modelopt: cutlass.Constexpr = False):
     if const_expr(divisor or modelopt):
         gs = raw
     else:
