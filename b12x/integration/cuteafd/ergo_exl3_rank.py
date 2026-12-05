@@ -130,7 +130,14 @@ class _Rank:
         a[0], a[1] = Int64(up.toint()), Int64(down.toint())
 
 
-def compile_ergo_exl3_rank_aot(*, width, max_rows=2048):
+def compile_ergo_exl3_rank_aot(*, width, max_rows=2048, live_rows: bool = False):
+    if not isinstance(live_rows, bool):
+        raise ValueError("live_rows must be a bool")
+    if live_rows:
+        raise ValueError(
+            "live_rows is not supported for host-grouped Spark worker ergo_exl3_rank programs "
+            "(use ergo_exl3_grouped for decode-graph execution)"
+        )
     g = RankGeometry(width, max_rows)
     w, h = width, HIDDEN
     # K-split scratch may be reused after the preceding projection reduction.
@@ -204,13 +211,20 @@ class _RouteRows:
             task += step
 
 
-def compile_ergo_exl3_route_rows_aot(*, ingress, max_rows=2048):
+def compile_ergo_exl3_route_rows_aot(*, ingress, max_rows=2048, live_rows: bool = False):
     """Gather BF16 route inputs or scatter restored F32 unweighted partials.
 
     Slot IDs are flattened [region_row, topk] positions grouped by one expert
     (thus at most one route per original row). Caller owns the grouping and
     guarantees unique slots/complete coverage. Invalid slots never write.
     """
+    if not isinstance(live_rows, bool):
+        raise ValueError("live_rows must be a bool")
+    if live_rows:
+        raise ValueError(
+            "live_rows is not supported for host-grouped Spark worker ergo_exl3 route programs "
+            "(use ergo_exl3_grouped for decode-graph execution)"
+        )
     RankGeometry(INTERMEDIATE, max_rows)
     if type(ingress) is not bool:
         raise ValueError("ingress must be a static bool")

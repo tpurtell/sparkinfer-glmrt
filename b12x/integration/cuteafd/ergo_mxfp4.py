@@ -71,6 +71,7 @@ from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from b12x.moe._shared.kernels.w4a16.expert_partial import PartialWriter, _fp4_pair, fp8_scale
 from ._common import Operand, Scalar, compile_program
 from ._fp8_moe_kernels import META_HEAD, _atomic_add_shared_i32, _i32_at, _set_i32, meta_words
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from ._tp_partials import _ue8m0_scale
 from .pointwise import _view
 
@@ -1659,21 +1660,262 @@ class ErgoMxfp4Partials:
             self.down(act, act_sf, down, down_scale, meta, indices, out, act_sf, chunk_tiles, pairs, stream)
 
 
+class _ErgoPrepLive(_ErgoPrep):
+    @cute.jit
+    def __call__(self, ids: cute.Pointer, row_map: cute.Pointer, meta: cute.Pointer,
+                 pair_indices: cute.Pointer, compact: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 region_rows: Int32, rows: Int32, stream: cuda.CUstream):
+        self.kernel_live(
+            _view(ids), _view(row_map), meta, pair_indices, compact, live_rows_ptr,
+            region_rows, rows, self._storage(),
+        ).launch(grid=(1, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel_live(self, ids, row_map, meta: cute.Pointer, pair_indices: cute.Pointer,
+                    compact: cute.Pointer, live_rows_ptr: cute.Pointer,
+                    region_rows: Int32, rows: Int32, Storage: cutlass.Constexpr):
+        tidx = Int32(cute.arch.thread_idx()[0])
+        storage = cutlass_utils.SmemAllocator().allocate(Storage)
+        counts = storage.counts.get_tensor(cute.make_layout((EXPERTS,)))
+        cursor = storage.cursor.get_tensor(cute.make_layout((EXPERTS,)))
+        s0 = storage.s0.get_tensor(cute.make_layout((EXPERTS,)))
+        s1 = storage.s1.get_tensor(cute.make_layout((EXPERTS,)))
+        s2 = storage.s2.get_tensor(cute.make_layout((EXPERTS,)))
+        s3 = storage.s3.get_tensor(cute.make_layout((EXPERTS,)))
+        masked = storage.masked.get_tensor(cute.make_layout((4,)))
+        counts_smem = shared_ptr_to_u32(storage.counts.data_ptr())
+        cursor_smem = shared_ptr_to_u32(storage.cursor.data_ptr())
+        masked_smem = shared_ptr_to_u32(storage.masked.data_ptr())
+
+        e_count = Int32(EXPERTS)
+        m = Int64(meta.toint())
+        counts_at = m + Int64(4 * META_HEAD)
+        offsets_at = counts_at + Int64(4 * EXPERTS)
+        tiles_at = m + Int64(4 * (META_HEAD + 3 * EXPERTS))
+        compact_at = Int64(compact.toint())
+        indices_at = Int64(pair_indices.toint())
+        eff_region = load_live_rows(region_rows, live_rows_ptr)
+        eff_rows = load_live_rows(rows, live_rows_ptr)
+        pairs = eff_region * Int32(TOPK)
+
+        if tidx < e_count:
+            counts[tidx] = Int32(0)
+        if tidx == Int32(0):
+            masked[0] = Int32(0)
+        cute.arch.sync_threads()
+
+        p = tidx
+        while p < pairs:
+            region = p // Int32(TOPK)
+            route = p % Int32(TOPK)
+            row = Int64(row_map[region])
+            e = Int32(-1)
+            if row >= Int64(0) and row < Int64(eff_rows):
+                e = ids[row * Int64(TOPK) + Int64(route)]
+            _set_i32(compact_at, p, e)
+            if (e >= Int32(0)) & (e < e_count):
+                _atomic_add_shared_i32(counts_smem + e * Int32(4), Int32(1))
+            else:
+                _atomic_add_shared_i32(masked_smem, Int32(1))
+            p = p + Int32(self.threads)
+        cute.arch.sync_threads()
+
+        n = Int32(0)
+        full_c = Int32(0)
+        b0_e = Int32(0)
+        b1_e = Int32(0)
+        b2_e = Int32(0)
+        b3_e = Int32(0)
+        if tidx < e_count:
+            n = Int32(counts[tidx])
+            full_c = n // Int32(CHUNK_ROWS)
+            tail = n - full_c * Int32(CHUNK_ROWS)
+            b0_e = cutlass.select_((tail >= Int32(1)) & (tail <= Int32(16)), Int32(1), Int32(0))
+            b1_e = cutlass.select_((tail >= Int32(17)) & (tail <= Int32(96)), Int32(1), Int32(0))
+            b2_e = cutlass.select_((tail >= Int32(97)) & (tail <= Int32(128)), Int32(1), Int32(0))
+            b3_e = full_c + cutlass.select_(tail >= Int32(129), Int32(1), Int32(0))
+            cursor[tidx] = n
+            s0[tidx] = b0_e
+            s1[tidx] = b1_e
+            s2[tidx] = b2_e
+            s3[tidx] = b3_e
+        cute.arch.sync_threads()
+
+        step = 1
+        while step < EXPERTS:
+            ac = Int32(0)
+            a0 = Int32(0)
+            a1 = Int32(0)
+            a2 = Int32(0)
+            a3 = Int32(0)
+            if (tidx < e_count) & (tidx >= Int32(step)):
+                prev = tidx - Int32(step)
+                ac = Int32(cursor[prev])
+                a0 = Int32(s0[prev])
+                a1 = Int32(s1[prev])
+                a2 = Int32(s2[prev])
+                a3 = Int32(s3[prev])
+            cute.arch.sync_threads()
+            if (tidx < e_count) & (tidx >= Int32(step)):
+                cursor[tidx] = Int32(cursor[tidx]) + ac
+                s0[tidx] = Int32(s0[tidx]) + a0
+                s1[tidx] = Int32(s1[tidx]) + a1
+                s2[tidx] = Int32(s2[tidx]) + a2
+                s3[tidx] = Int32(s3[tidx]) + a3
+            cute.arch.sync_threads()
+            step = step * 2
+
+        if tidx < e_count:
+            tot0 = Int32(s0[EXPERTS - 1])
+            tot1 = tot0 + Int32(s1[EXPERTS - 1])
+            tot2 = tot1 + Int32(s2[EXPERTS - 1])
+            tot3 = tot2 + Int32(s3[EXPERTS - 1])
+            offset = Int32(cursor[tidx]) - n
+            _set_i32(counts_at, tidx, n)
+            _set_i32(offsets_at, tidx, offset)
+            if b0_e > Int32(0):
+                idx0 = Int32(s0[tidx]) - Int32(1)
+                if idx0 < Int32(self.max_tiles):
+                    _set_i32(tiles_at, idx0, tidx | (full_c << Int32(16)))
+            if b1_e > Int32(0):
+                idx1 = tot0 + Int32(s1[tidx]) - Int32(1)
+                if idx1 < Int32(self.max_tiles):
+                    _set_i32(tiles_at, idx1, tidx | (full_c << Int32(16)))
+            if b2_e > Int32(0):
+                idx2 = tot1 + Int32(s2[tidx]) - Int32(1)
+                if idx2 < Int32(self.max_tiles):
+                    _set_i32(tiles_at, idx2, tidx | (full_c << Int32(16)))
+            base3 = tot2 + Int32(s3[tidx]) - b3_e
+            for t in cutlass.range(b3_e, unroll=1):
+                if base3 + Int32(t) < Int32(self.max_tiles):
+                    _set_i32(tiles_at, base3 + Int32(t), tidx | (Int32(t) << Int32(16)))
+            if tidx == e_count - Int32(1):
+                _set_i32(m, 0, tot0)
+                _set_i32(m, 1, tot1)
+                _set_i32(m, 2, tot2)
+                _set_i32(m, 3, tot3)
+                _set_i32(m, MASKED_CNT_WORD, Int32(masked[0]))
+        cute.arch.sync_threads()
+
+        if tidx < e_count:
+            cursor[tidx] = Int32(cursor[tidx]) - n
+        cute.arch.sync_threads()
+
+        p = tidx
+        while p < pairs:
+            e = _i32_at(compact_at, p)
+            if (e >= Int32(0)) & (e < e_count):
+                position = _atomic_add_shared_i32(cursor_smem + e * Int32(4), Int32(1))
+                _set_i32(indices_at, position, p)
+            p = p + Int32(self.threads)
+
+
+class _ErgoMxfp4PartialsLive(ErgoMxfp4Partials):
+    def __init__(self, width, input_format, format, max_rows):
+        super().__init__(width, input_format, format, max_rows)
+        self.prep_live = _ErgoPrepLive(max_tiles=_tiles(max_rows * TOPK))
+
+    @cute.kernel
+    def compact_ids_live(self, compact, meta, out: cute.Pointer, region_rows: Int32, live_rows_ptr: cute.Pointer):
+        if meta[MASKED_CNT_WORD] != Int32(0):
+            eff_pairs = load_live_rows(region_rows, live_rows_ptr) * Int32(TOPK)
+            tidx = Int32(cute.arch.thread_idx()[0])
+            grid_x = Int32(cute.arch.grid_dim()[0])
+            row_bytes = HIDDEN * 2 if const_expr(self.writer.format == "bf16") else self.writer.stride
+            chunks16 = row_bytes // 16
+            out_base = Int64(out.toint())
+            p = Int32(cute.arch.block_idx()[0])
+            while p < eff_pairs:
+                e = compact[p]
+                if e < Int32(0) or e >= Int32(EXPERTS):
+                    row_ptr = out_base + Int64(p) * Int64(row_bytes)
+                    for off in cutlass.range(tidx, chunks16, 128, unroll=1):
+                        st_global_v4_u32(row_ptr + Int64(off) * Int64(16),
+                                         Uint32(0), Uint32(0), Uint32(0), Uint32(0))
+                p = p + grid_x
+
+    @cute.kernel
+    def quantize_input_live(self, x: cute.Pointer, row_map, packed: cute.Pointer, scales: cute.Pointer,
+                            region_rows: Int32, rows: Int32, live_rows_ptr: cute.Pointer):
+        group_tile, region, _ = cute.arch.block_idx()
+        eff_region = load_live_rows(region_rows, live_rows_ptr)
+        if Int32(region) >= eff_region:
+            exit_thread()
+        eff_rows = load_live_rows(rows, live_rows_ptr)
+        thread = Int32(cute.arch.thread_idx()[0])
+        col = Int64(group_tile) * Int64(512) + Int64(thread) * Int64(4)
+        row = Int64(row_map[region])
+        values = cute.make_rmem_tensor((4,), Float32)
+        values.fill(0)
+        if row >= Int64(0) and row < Int64(eff_rows):
+            x_base = Int64(x.toint())
+            if const_expr(self.input_format == "fp8"):
+                at = x_base + row * Int64(HIDDEN + HIDDEN // 32)
+                scale = _ue8m0_scale(ld_global_nc_u8(at + Int64(HIDDEN) + col // Int64(32)))
+                word = ld_global_nc_u32(at + col)
+                f0, f1, f2, f3 = cvt_e4m3x4_to_f32x4(word)
+                values[0] = Float32(BFloat16(f0 * scale))
+                values[1] = Float32(BFloat16(f1 * scale))
+                values[2] = Float32(BFloat16(f2 * scale))
+                values[3] = Float32(BFloat16(f3 * scale))
+            else:
+                w0, w1 = ld_global_nc_v2_u32(x_base + (row * Int64(HIDDEN) + col) * Int64(2))
+                values[0] = _bf16_lo(w0)
+                values[1] = _bf16_hi(w0)
+                values[2] = _bf16_lo(w1)
+                values[3] = _bf16_hi(w1)
+        _pack_quad(values, packed, scales, Int64(region), col, HIDDEN)
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, ids: cute.Pointer, up: cute.Pointer, up_scale: cute.Pointer,
+                 down: cute.Pointer, down_scale: cute.Pointer, row_map: cute.Pointer, out: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 region_rows: Int32, rows: Int32, stream: cuda.CUstream):
+        if region_rows > Int32(0) and region_rows <= Int32(self.max_rows):
+            pairs = region_rows * Int32(TOPK)
+            groups = cutlass.min(pairs, Int32(EXPERTS))
+            meta_tiles = groups + (pairs - groups) // Int32(TILE_ROWS)
+            chunk_tiles = groups + (pairs - groups) // Int32(CHUNK_ROWS)
+            at = Int64(scratch.toint())
+            meta = cute.make_ptr(Int32, at, cute.AddressSpace.gmem, assumed_align=16)
+            at += _aligned(Int64(META_HEAD + 3 * EXPERTS) * Int64(4) + Int64(meta_tiles) * Int64(4))
+            compact = cute.make_ptr(Int32, at, cute.AddressSpace.gmem, assumed_align=16)
+            at += _aligned(Int64(pairs) * Int64(4))
+            indices = cute.make_ptr(Int32, at, cute.AddressSpace.gmem, assumed_align=16)
+            at += _aligned(Int64(pairs) * Int64(4))
+            packed = cute.make_ptr(Uint8, at, cute.AddressSpace.gmem, assumed_align=16)
+            at += _aligned(Int64(region_rows) * Int64(HIDDEN // 2))
+            scales = cute.make_ptr(Uint8, at, cute.AddressSpace.gmem, assumed_align=16)
+            at += _aligned(Int64(region_rows) * Int64(HIDDEN // 32))
+            act = cute.make_ptr(Uint8, at, cute.AddressSpace.gmem, assumed_align=16)
+            at += _aligned(Int64(pairs) * Int64(self.width // 2))
+            act_sf = cute.make_ptr(Uint8, at, cute.AddressSpace.gmem, assumed_align=16)
+            self.prep_live(ids, row_map, meta, indices, compact, live_rows_ptr, region_rows, rows, stream)
+            self.compact_ids_live(_view(compact), _view(meta), out, region_rows, live_rows_ptr).launch(
+                grid=(cutlass.min(pairs, Int32(192)), 1, 1), block=(128, 1, 1), stream=stream)
+            self.quantize_input_live(x, _view(row_map), packed, scales, region_rows, rows, live_rows_ptr).launch(
+                grid=(HIDDEN // 512, region_rows, 1), block=(128, 1, 1), stream=stream)
+            self.up(packed, scales, up, up_scale, meta, indices, act, act_sf, chunk_tiles, pairs, stream)
+            self.down(act, act_sf, down, down_scale, meta, indices, out, act_sf, chunk_tiles, pairs, stream)
+
+
 @cute.jit
 def _aligned(n):
     return (n + Int64(15)) // Int64(16) * Int64(16)
 
 
-def compile_ergo_mxfp4_partials_aot(*, slice_width, input_format, format, max_rows=4096):
+def compile_ergo_mxfp4_partials_aot(*, slice_width, input_format, format, max_rows=4096, live_rows: bool = False):
+    if not isinstance(live_rows, bool):
+        raise ValueError("live_rows must be a bool")
     if not 32 <= slice_width <= 4096 or slice_width % 32:
         raise ValueError("Ergo intermediate slice must contain whole K32 blocks within 4096")
     if not 1 <= max_rows <= 4096 or input_format not in ("bf16", "fp8"):
         raise ValueError("Ergo partials require capacity 1..4096 and BF16 or FP8 K32 input")
     width = slice_width
-    launch = ErgoMxfp4Partials(width, input_format, format, max_rows)
+    launch = (_ErgoMxfp4PartialsLive if live_rows else ErgoMxfp4Partials)(width, input_format, format, max_rows)
     record = HIDDEN if format == "bf16" else launch.writer.stride
     return compile_program(launch, name=f"ergo_mxfp4_{input_format}_w{width}_partials_{format}",
-        operands=(Operand("x", torch.bfloat16 if input_format == "bf16" else torch.uint8,
+        operands=with_live_rows((Operand("x", torch.bfloat16 if input_format == "bf16" else torch.uint8,
                           "[rows,8192]" if input_format == "bf16" else "[rows,8448]"),
                   Operand("ids", torch.int32, "[rows,8]", align=4),
                   Operand("up", torch.uint8, f"[256,{width},4096]"),
@@ -1683,10 +1925,11 @@ def compile_ergo_mxfp4_partials_aot(*, slice_width, input_format, format, max_ro
                   Operand("row_map", torch.uint32, "[region_rows]", align=4),
                   Operand("out", torch.bfloat16 if format == "bf16" else torch.uint8,
                           f"[region_rows,8,{record}]", "out"),
-                  Operand("scratch", torch.uint8, "[scratch_bytes]", "scratch")),
+                  Operand("scratch", torch.uint8, "[scratch_bytes]", "scratch")), live_rows),
         scalars=(Scalar("region_rows"), Scalar("rows")),
-        key=(width, input_format, format, max_rows),
+        key=(width, input_format, format, max_rows) + (("live_rows",) if live_rows else ()),
         geometry=dict(hidden=HIDDEN, intermediate=4096, slice=width, experts=EXPERTS, top_k=TOPK,
                       max_rows=max_rows, weights="mxfp4", activations="a4", activation="relu2",
-                      input_format=input_format, partial_format=format, row_bytes=launch.writer.stride),
+                      input_format=input_format, partial_format=format, row_bytes=launch.writer.stride,
+                      **({"live_rows": True} if live_rows else {})),
         scratch={"scratch": lambda rows: sum(_size(n) for n in _regions(rows, width))})

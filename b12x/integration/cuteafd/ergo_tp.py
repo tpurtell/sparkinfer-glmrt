@@ -33,6 +33,7 @@ from b12x._lib.intrinsics import (
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _bf16, _warp_sum
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from ._tp_partials import PartialReader, _ue8m0_scale
 from .pointwise import _add, _mul, _sqrt_rn, _view
 
@@ -304,14 +305,142 @@ class ErgoTpCombine(PartialReader):
                     st_global_v4_u32_l2hint(out_base + (col0 + Int64(o)) * Int64(2), o0, o1, o2, o3, policy)
 
 
-def compile_ergo_tp_combine_aot(*, format):
+class _ErgoTpCombineLive(ErgoTpCombine):
+    @cute.jit
+    def __call__(self, rank_regions: cute.Pointer, row_map: cute.Pointer, ids: cute.Pointer,
+                 weights: cute.Pointer, scale: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, ranks: Int32, region_rows: Int32, rows: Int32,
+                 stream: cuda.CUstream):
+        if region_rows > Int32(0):
+            self.kernel_live(
+                *(_view(p) for p in (rank_regions, row_map, ids, weights)),
+                scale, out, live_rows_ptr, ranks, region_rows, rows, self._storage(),
+            ).launch(grid=(region_rows, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel_live(self, regions, row_map, ids, weights,
+                    scale_ptr: cute.Pointer, out_ptr: cute.Pointer,
+                    live_rows_ptr: cute.Pointer, ranks: Int32, region_rows: Int32,
+                    rows: Int32, Storage: cutlass.Constexpr):
+        region = Int64(cute.arch.block_idx()[0])
+        eff_region_rows = load_live_rows(region_rows, live_rows_ptr)
+        if Int32(region) >= eff_region_rows:
+            exit_thread()
+        eff_rows = load_live_rows(rows, live_rows_ptr)
+        row = Int64(row_map[region])
+        thread = Int32(cute.arch.thread_idx()[0])
+        warp, lane = thread // Int32(32), thread % Int32(32)
+        storage = cutlass_utils.SmemAllocator().allocate(Storage)
+        vals_smem = shared_ptr_to_u32(storage.vals.data_ptr())
+        totals = storage.totals.get_tensor(cute.make_layout((8,)))
+        ptrs = storage.ptrs.get_tensor(cute.make_layout((16,)))
+        if thread < ranks and thread < Int32(16):
+            ptrs[thread] = Int64(regions[Int64(thread)])
+        cute.arch.sync_threads()
+
+        ep = self.elems_per_pass
+        passes = self.passes
+        accumulator = cute.make_rmem_tensor((32,), Float32)
+        accumulator.fill(0.0)
+        policy = weight_stream_policy(Int32(eff_region_rows > Int32(16)))
+        if row >= Int64(0) and row < Int64(eff_rows):
+            stride_bytes = Int64(self.width * 2 if const_expr(self.format == "bf16") else self.stride)
+            scale_base = Int64(scale_ptr.toint())
+            for route in cutlass.range(self.topk, unroll=1):
+                slot = row * Int64(self.topk) + Int64(route)
+                expert = Int64(ids[slot])
+                if expert >= Int64(0) and expert < Int64(256):
+                    row_off = (region * Int64(self.topk) + Int64(route)) * stride_bytes
+                    for p in cutlass.range_constexpr(passes):
+                        col0 = Int64(p * 256 * ep) + Int64(thread) * Int64(ep)
+                        summed = cute.make_rmem_tensor((ep,), Float32)
+                        summed.fill(0.0)
+                        pairs_r = ranks // Int32(2)
+                        for rp in cutlass.range(pairs_r, unroll=1):
+                            r0 = rp * Int32(2)
+                            p0 = self._load_one_rank(self._rank_base(r0, ptrs, regions) + row_off, col0, policy)
+                            p1 = self._load_one_rank(
+                                self._rank_base(r0 + Int32(1), ptrs, regions) + row_off, col0, policy)
+                            self._accum_one_rank(summed, p0)
+                            self._accum_one_rank(summed, p1)
+                        if (ranks & Int32(1)) != Int32(0):
+                            pr = self._load_one_rank(
+                                self._rank_base(ranks - Int32(1), ptrs, regions) + row_off, col0, policy)
+                            self._accum_one_rank(summed, pr)
+                        for sub in cutlass.range_constexpr(ep // 8):
+                            o = sub * 8
+                            q0 = pack_f32x2_to_bfloat2(summed[o + 0], summed[o + 1])
+                            q1 = pack_f32x2_to_bfloat2(summed[o + 2], summed[o + 3])
+                            q2 = pack_f32x2_to_bfloat2(summed[o + 4], summed[o + 5])
+                            q3 = pack_f32x2_to_bfloat2(summed[o + 6], summed[o + 7])
+                            st_shared_v4_u32(vals_smem + (Int32(col0) + Int32(o)) * Int32(2), q0, q1, q2, q3)
+                    cute.arch.sync_threads()
+                    squares = Float32(0.0)
+                    for i in cutlass.range_constexpr(self.width // 256):
+                        v = ld_shared_bf16_to_f32(vals_smem + (thread + Int32(256 * i)) * Int32(2))
+                        squares = _add(squares, _mul(v, v))
+                    squares = _warp_sum(squares)
+                    if lane == Int32(0):
+                        totals[warp] = squares
+                    cute.arch.sync_threads()
+                    total = Float32(0.0)
+                    for w in cutlass.range_constexpr(8):
+                        total = _add(total, totals[w])
+                    inv = div_rn_f32(Float32(1.0), _sqrt_rn(_add(
+                        div_rn_f32(total, Float32(self.width)), Float32(1e-12))))
+                    weight = Float32(weights[slot])
+                    exp_sc = scale_base + expert * Int64(self.width * 4)
+                    for p in cutlass.range_constexpr(passes):
+                        col0 = Int64(p * 256 * ep) + Int64(thread) * Int64(ep)
+                        for sub in cutlass.range_constexpr(ep // 8):
+                            o = sub * 8
+                            b = p * ep + o
+                            v0, v1, v2, v3 = ld_shared_v4_u32(vals_smem + (Int32(col0) + Int32(o)) * Int32(2))
+                            s0, s1, s2, s3 = ld_global_v4_f32(exp_sc + (col0 + Int64(o)) * Int64(4))
+                            accumulator[b + 0] = _add(
+                                accumulator[b + 0], _mul(_bf16(_mul(_mul(_bf16_lo(v0), inv), s0)), weight))
+                            accumulator[b + 1] = _add(
+                                accumulator[b + 1], _mul(_bf16(_mul(_mul(_bf16_hi(v0), inv), s1)), weight))
+                            accumulator[b + 2] = _add(
+                                accumulator[b + 2], _mul(_bf16(_mul(_mul(_bf16_lo(v1), inv), s2)), weight))
+                            accumulator[b + 3] = _add(
+                                accumulator[b + 3], _mul(_bf16(_mul(_mul(_bf16_hi(v1), inv), s3)), weight))
+                            s4, s5, s6, s7 = ld_global_v4_f32(exp_sc + (col0 + Int64(o + 4)) * Int64(4))
+                            accumulator[b + 4] = _add(
+                                accumulator[b + 4], _mul(_bf16(_mul(_mul(_bf16_lo(v2), inv), s4)), weight))
+                            accumulator[b + 5] = _add(
+                                accumulator[b + 5], _mul(_bf16(_mul(_mul(_bf16_hi(v2), inv), s5)), weight))
+                            accumulator[b + 6] = _add(
+                                accumulator[b + 6], _mul(_bf16(_mul(_mul(_bf16_lo(v3), inv), s6)), weight))
+                            accumulator[b + 7] = _add(
+                                accumulator[b + 7], _mul(_bf16(_mul(_mul(_bf16_hi(v3), inv), s7)), weight))
+                    cute.arch.sync_threads()
+            out_base = Int64(out_ptr.toint()) + row * Int64(self.width * 2)
+            for p in cutlass.range_constexpr(passes):
+                col0 = Int64(p * 256 * ep) + Int64(thread) * Int64(ep)
+                for sub in cutlass.range_constexpr(ep // 8):
+                    o = sub * 8
+                    b = p * ep + o
+                    o0 = pack_f32x2_to_bfloat2_rn(accumulator[b + 0], accumulator[b + 1])
+                    o1 = pack_f32x2_to_bfloat2_rn(accumulator[b + 2], accumulator[b + 3])
+                    o2 = pack_f32x2_to_bfloat2_rn(accumulator[b + 4], accumulator[b + 5])
+                    o3 = pack_f32x2_to_bfloat2_rn(accumulator[b + 6], accumulator[b + 7])
+                    st_global_v4_u32_l2hint(out_base + (col0 + Int64(o)) * Int64(2), o0, o1, o2, o3, policy)
+
+
+def compile_ergo_tp_combine_aot(*, format, live_rows: bool = False):
+    if not isinstance(live_rows, bool):
+        raise ValueError("live_rows must be a bool")
     width, topk = 8192, 8
-    return compile_program(ErgoTpCombine(width, topk, format), name=f"ergo_tp_combine_{format}",
-        operands=(Operand("rank_regions", torch.int64, "[ranks]", align=8),
+    launch = (_ErgoTpCombineLive if live_rows else ErgoTpCombine)(width, topk, format)
+    return compile_program(launch, name=f"ergo_tp_combine_{format}",
+        operands=with_live_rows((Operand("rank_regions", torch.int64, "[ranks]", align=8),
                   Operand("row_map", torch.uint32, "[region_rows]", align=4),
                   Operand("ids", torch.uint32, "[rows,8]", align=4),
                   Operand("weights", torch.float32, "[rows,8]", align=4),
                   Operand("scale", torch.float32, "[256,8192]"),
-                  Operand("out", torch.bfloat16, "[rows,8192]", "out")),
+                  Operand("out", torch.bfloat16, "[rows,8192]", "out")), live_rows),
         scalars=tuple(Scalar(n) for n in ("ranks", "region_rows", "rows")),
-        key=(width, topk, format), geometry=dict(width=width, topk=topk, format=format, eps=1e-12))
+        key=(width, topk, format) + (("live_rows",) if live_rows else ()),
+        geometry=dict(width=width, topk=topk, format=format, eps=1e-12,
+                      **({"live_rows": True} if live_rows else {})))

@@ -19,6 +19,7 @@ from b12x.gemm.trellis_linear._native import NativeTrellisLinear, decode_tile
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 from ._common import Operand, Scalar, compile_program
 from ._fp8_moe_kernels import META_HEAD, MoePrep, meta_words
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from .ergo_exl3_rank import HIDDEN, INTERMEDIATE, EXPERTS, TOPK, MUL1
 from .pointwise import _mul, _view
 from .trellis_linear import geometry
@@ -247,11 +248,54 @@ class _Rank:
             task += step
 
 
-def compile_ergo_exl3_grouped_aot(*, width, max_rows=4096):
+class _RankLive:
+    def __init__(self, inner: _Rank):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, ids: cute.Pointer, addresses: cute.Pointer,
+                 meta: cute.Pointer, pair_indices: cute.Pointer, pair_pos: cute.Pointer,
+                 rotated: cute.Pointer, partial: cute.Pointer, accum: cute.Pointer,
+                 activation: cute.Pointer, out: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, cta_limit: Int32, stream: cuda.CUstream):
+        if rows > Int32(0) and rows <= Int32(self.inner.max_rows) and cta_limit > Int32(0):
+            pairs = rows * Int32(TOPK)
+            groups = min(pairs, Int32(EXPERTS))
+            tiles = groups + (pairs - groups) // Int32(TILE_ROWS)
+            self.inner.prep._launch(ids, meta, pair_indices, pair_pos, rows, pairs, stream,
+                                    live_rows_ptr=live_rows_ptr)
+            self.clear_masked(_view(ids), _view(out), rows, live_rows_ptr).launch(
+                grid=(min(pairs, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
+            self.inner.up_in(x, ids, addresses, meta, pair_indices, rotated, pairs, cta_limit, stream)
+            self.inner.up.grouped(rotated, addresses, meta, partial, accum, tiles, pairs, cta_limit, stream)
+            self.inner.up_out(accum, ids, addresses, meta, pair_indices, activation, pairs, cta_limit, stream)
+            self.inner.down_in(activation, ids, addresses, meta, pair_indices, rotated, pairs, cta_limit, stream)
+            self.inner.down.grouped(rotated, addresses, meta, partial, accum, tiles, pairs, cta_limit, stream)
+            self.inner.down_out(accum, ids, addresses, meta, pair_indices, out, pairs, cta_limit, stream)
+
+    @cute.kernel
+    def clear_masked(self, ids, out, rows: Int32, live_rows_ptr: cute.Pointer):
+        live_pairs = load_live_rows(rows, live_rows_ptr) * Int32(TOPK)
+        if live_pairs <= Int32(0):
+            exit_thread()
+        task = Int32(cute.arch.block_idx()[0])
+        step = Int32(cute.arch.grid_dim()[0])
+        tid = Int32(cute.arch.thread_idx()[0])
+        while task < live_pairs:
+            if ids[task] < Int32(0) or ids[task] >= Int32(EXPERTS):
+                for col in cutlass.range(tid, HIDDEN, 128, unroll=1):
+                    out[task.to(Int64) * Int64(HIDDEN) + col.to(Int64)] = BFloat16(0.0)
+            task += step
+
+
+def compile_ergo_exl3_grouped_aot(*, width, max_rows=4096, live_rows: bool = False):
+    if not isinstance(live_rows, bool):
+        raise ValueError("live_rows must be a bool")
     scratch_extents(width, max_rows)
     rank = _Rank(width, max_rows)
-    return compile_program(rank, name=f"ergo_exl3_grouped_{width}",
-        operands=(
+    program_launch = _RankLive(rank) if live_rows else rank
+    return compile_program(program_launch, name=f"ergo_exl3_grouped_{width}",
+        operands=with_live_rows((
             Operand("x", torch.bfloat16, "[rows,8192]"),
             Operand("ids", torch.int32, "[rows,8]", align=4),
             Operand("addresses", torch.int64, "[256,6]"),
@@ -263,12 +307,14 @@ def compile_ergo_exl3_grouped_aot(*, width, max_rows=4096):
             Operand("accum", torch.float32, "[rows,8,8192]", "scratch"),
             Operand("activation", torch.bfloat16, f"[rows,8,{width}]", "scratch"),
             Operand("out", torch.bfloat16, "[rows,8,8192]", "out"),
-        ),
-        scalars=(Scalar("rows"), Scalar("cta_limit")), key=(width, max_rows),
+        ), live_rows),
+        scalars=(Scalar("rows"), Scalar("cta_limit")),
+        key=(width, max_rows) + (("live_rows",) if live_rows else ()),
         geometry=dict(hidden=HIDDEN, intermediate=INTERMEDIATE, width=width, experts=EXPERTS,
                       topk=TOPK, bits=4, codebook="mul1", multiplier=MUL1, unit=128,
                       activation="relu2", projections=["up", "down"], max_rows=max_rows,
                       arithmetic_route="native_legacy_m16_device_grouped", output_dtype="bf16",
-                      address_table_order=["up_trellis","up_suh","up_svh","down_trellis","down_suh","down_svh"]),
+                      address_table_order=["up_trellis","up_suh","up_svh","down_trellis","down_suh","down_svh"],
+                      **({"live_rows": True} if live_rows else {})),
         scratch={key: (lambda rows, key=key: scratch_extents(width, rows)[key])
                  for key in scratch_extents(width, max_rows)}, doc=__doc__)
