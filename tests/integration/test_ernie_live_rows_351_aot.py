@@ -23,7 +23,7 @@ pytest.importorskip("torch")
 pytest.importorskip("cutlass")
 
 ROOT = Path(__file__).resolve().parents[2]
-BASELINE_COMMIT = "9bd444322b76e24f3728914e7fbdccc7d8451228"
+BASELINE_COMMIT = "1795c8eead0e090b71ecfa6f3c523df1da0e8a99"
 
 
 def _run_cpu_py(code: str, tmp_path: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -288,6 +288,12 @@ with exportable_compilation():
         base_res, _ = audit_object_res_usage(out_dir / f"{{sym_base}}.o", cubin_dir)
         live_res, _ = audit_object_res_usage(out_dir / f"{{sym_live}}.o", cubin_dir)
         assert len(live_res) <= len(base_res), f"{{label}}: duplicate kernels ({{len(live_res)}} vs {{len(base_res)}})"
+        if (label in ("ernie55_hca_h32", "ernie55_hca_h64")
+                or (label.startswith("ernie55_mla_attention_") and label != "ernie55_mla_attention_fp8_direct")):
+            # Live decode/verify MLA & HCA stay unconditionally on split-K decode + merge (2 kernels, no prefill).
+            assert len(live_res) == 2 and len(base_res) == 3, (
+                f"{{arch}} {{label}}: expected 3->2 kernels (decode+merge only), got {{len(base_res)}}->{{len(live_res)}}"
+            )
         total_live_fns += len(live_res)
         base_max_stack = max(r[2] for r in base_res)
         for tag, res in (("base", base_res), ("live", live_res)):
@@ -392,7 +398,7 @@ print("OK")
 
 @pytest.mark.parametrize("arch", ["sm120", "sm121"])
 def test_non_live_aot_byte_exact_vs_baseline(tmp_path: Path, arch: str):
-    """Verify live_rows=False produces byte-identical .h and embedded .cubin vs baseline 9bd444322b76."""
+    """Verify live_rows=False produces byte-identical .h and embedded .cubin vs baseline 1795c8eead0e."""
     check_commit = subprocess.run(
         ["git", "-c", "safe.directory=*", "cat-file", "-e", f"{BASELINE_COMMIT}^{{commit}}"],
         cwd=ROOT,
@@ -836,39 +842,50 @@ def test_ernie55_mhc_live_rows_gpu():
                     assert torch.isnan(comb_l[live:]).all()
                     assert torch.isnan(y_l[live:]).all()
         if not opts:
-            bucket = 64
-            x_in, res_in, pp_in, pc_in = x_clean.clone(), res_clean.clone(), pp_clean.clone(), pc_clean.clone()
-            ro_l, post_l, comb_l, y_l = (torch.empty_like(t) for t in (res_in, pp_in, pc_in, x_in))
-            scr_l = torch.empty((bucket, 64, 25), dtype=torch.float32, device=dev)
-            ro_r, post_r, comb_r, y_r, scr_r = (torch.empty_like(t) for t in (ro_l, post_l, comb_l, y_l, scr_l))
-            p_exact.launch(x_clean, res_clean, pp_clean, pc_clean, fn24, scale3, base24, norm,
-                           ro_r, post_r, comb_r, y_r, scr_r, scalars=(bucket,))
-            with kernel_resolution_guard("ernie55_mhc_post_pre"):
-                d_live.fill_(bucket)
-                p_live.launch(x_in, res_in, pp_in, pc_in, fn24, scale3, base24, norm,
-                              ro_l, post_l, comb_l, y_l, scr_l, d_live, scalars=(bucket,))
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
+            # Verify frozen graph replay for BOTH U32 (bucket=16, pre_pdl_fn=True, sparse tile early-exit)
+            # and V2 (bucket=64, pre_pdl_fn=True, sparse tile early-exit) regimes.
+            for bucket, graph_seq in (
+                (16, [0, 1, 4, 7, 8, 9, 16, 0, 3]),
+                (64, [0, 1, 7, 15, 16, 17, 31, 64, 0, 1]),
+            ):
+                x_in = x_clean[:bucket].clone()
+                res_in = res_clean[:bucket].clone()
+                pp_in = pp_clean[:bucket].clone()
+                pc_in = pc_clean[:bucket].clone()
+                ro_l, post_l, comb_l, y_l = (torch.empty_like(t) for t in (res_in, pp_in, pc_in, x_in))
+                scr_l = torch.empty((bucket, 64, 25), dtype=torch.float32, device=dev)
+                ro_r, post_r, comb_r, y_r, scr_r = (torch.empty_like(t) for t in (ro_l, post_l, comb_l, y_l, scr_l))
+                p_exact.launch(x_clean[:bucket], res_clean[:bucket], pp_clean[:bucket], pc_clean[:bucket],
+                               fn24, scale3, base24, norm, ro_r, post_r, comb_r, y_r, scr_r, scalars=(bucket,))
+                with kernel_resolution_guard(f"ernie55_mhc_post_pre_b{bucket}"):
+                    d_live.fill_(bucket)
                     p_live.launch(x_in, res_in, pp_in, pc_in, fn24, scale3, base24, norm,
                                   ro_l, post_l, comb_l, y_l, scr_l, d_live, scalars=(bucket,))
-                for live in _graph_seq_for(bucket):
-                    def _setup():
-                        x_in.copy_(x_clean)
-                        res_in.copy_(res_clean)
-                        pp_in.copy_(pp_clean)
-                        pc_in.copy_(pc_clean)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        p_live.launch(x_in, res_in, pp_in, pc_in, fn24, scale3, base24, norm,
+                                      ro_l, post_l, comb_l, y_l, scr_l, d_live, scalars=(bucket,))
+                    for live in graph_seq:
+                        def _setup():
+                            x_in.copy_(x_clean[:bucket])
+                            res_in.copy_(res_clean[:bucket])
+                            pp_in.copy_(pp_clean[:bucket])
+                            pc_in.copy_(pc_clean[:bucket])
+                            if live < bucket:
+                                for t in (x_in, res_in, pp_in, pc_in):
+                                    t[live:].fill_(float("nan"))
+                            for t in (ro_l, post_l, comb_l, y_l, scr_l):
+                                t.fill_(float("nan"))
+                            d_live.fill_(live)
+                        _assert_captured_replay_no_alloc(graph, _setup)
+                        if live > 0:
+                            _assert_bf16_bitwise_eq(ro_l[:live], ro_r[:live])
+                            _assert_f32_bitwise_eq(post_l[:live], post_r[:live])
+                            _assert_f32_bitwise_eq(comb_l[:live], comb_r[:live])
+                            _assert_bf16_bitwise_eq(y_l[:live], y_r[:live])
                         if live < bucket:
-                            for t in (x_in, res_in, pp_in, pc_in):
-                                t[live:].fill_(float("nan"))
-                        for t in (ro_l, post_l, comb_l, y_l):
-                            t.fill_(float("nan"))
-                        d_live.fill_(live)
-                    _assert_captured_replay_no_alloc(graph, _setup)
-                    if live > 0:
-                        _assert_bf16_bitwise_eq(ro_l[:live], ro_r[:live])
-                        _assert_bf16_bitwise_eq(y_l[:live], y_r[:live])
-                    if live < bucket:
-                        assert torch.isnan(ro_l[live:]).all() and torch.isnan(y_l[live:]).all()
+                            assert torch.isnan(ro_l[live:]).all() and torch.isnan(y_l[live:]).all()
+                            assert torch.isnan(post_l[live:]).all() and torch.isnan(comb_l[live:]).all()
 
     # 3. ernie55_mhc_head (mode="split", mode="split"+chunk_rows=16, mode="single").
     for mode, opts, buckets_test in (
@@ -1446,16 +1463,17 @@ def test_ernie55_compressor_and_hca_live_rows_gpu():
             _assert_f32_bitwise_eq(ks_l, ks_r)
             _assert_f32_bitwise_eq(ss_l, ss_r)
 
-    # 3. ernie55_hca (heads=32 split-K, heads=64 split-K, heads=64 direct _max_splits=1).
+    # 3. ernie55_hca (heads=32 split-K, heads=64 split-K, heads=64 direct _max_splits=1;
+    #    including bucket=96 > 64 to prove split-decode invariance vs exact-row decode!).
     comp_cache, swa_cache = _make_hca_caches(1024, 160, dev, gen)
     comp_pages_n = comp_cache.shape[0]
     page_table = torch.randperm(comp_pages_n, dtype=torch.int32, device=dev).unsqueeze(0).contiguous()
     # Mix of multi-split long context, short context, pos=0, and live pos=-1 empty row!
     pos_pattern = [131071, 2047, -1, 127, 0, 511, 8191, 255]
-    pos_hca_c = torch.tensor([pos_pattern[i % len(pos_pattern)] for i in range(64)], dtype=torch.int32, device=dev)
-    seq_hca_c = torch.zeros((64,), dtype=torch.int32, device=dev)
-    swa_slots_c = torch.full((64, 128), -1, dtype=torch.int32, device=dev)
-    for r in range(64):
+    pos_hca_c = torch.tensor([pos_pattern[i % len(pos_pattern)] for i in range(96)], dtype=torch.int32, device=dev)
+    seq_hca_c = torch.zeros((96,), dtype=torch.int32, device=dev)
+    swa_slots_c = torch.full((96, 128), -1, dtype=torch.int32, device=dev)
+    for r in range(96):
         p_val = int(pos_hca_c[r].item())
         if p_val >= 0:
             n_w = min(128, p_val + 1)
@@ -1464,9 +1482,9 @@ def test_ernie55_compressor_and_hca_live_rows_gpu():
     for heads, max_splits_opt in ((32, None), (64, None), (64, 1)):
         p_e = compile_ernie55_hca_aot(heads=heads, _max_splits=max_splits_opt, live_rows=False)
         p_l = compile_ernie55_hca_aot(heads=heads, _max_splits=max_splits_opt, live_rows=True)
-        q_c = (torch.randn((64, heads, 512), device=dev, generator=gen) * 0.25).to(torch.bfloat16)
+        q_c = (torch.randn((96, heads, 512), device=dev, generator=gen) * 0.25).to(torch.bfloat16)
         sink = torch.randn((heads,), dtype=torch.float32, device=dev, generator=gen) * 0.3
-        buckets_hca = (4, 16, 64) if max_splits_opt == 1 else BUCKETS
+        buckets_hca = (4, 16, 64) if max_splits_opt == 1 else (*BUCKETS, 96)
         for bucket in buckets_hca:
             q_in = torch.empty((bucket, heads, 512), dtype=torch.bfloat16, device=dev)
             pos_in = torch.empty((bucket,), dtype=torch.int32, device=dev)
@@ -1476,8 +1494,9 @@ def test_ernie55_compressor_and_hca_live_rows_gpu():
             lse_l = torch.empty((bucket, heads), dtype=torch.float32, device=dev)
             out_r, lse_r = torch.empty_like(out_l), torch.empty_like(lse_l)
             scr_l = _alloc_prog_scratch(p_l, bucket, dev)
-            scr_r = _alloc_prog_scratch(p_e, bucket, dev)
-            for live in _live_sweep_for(bucket):
+            scr_r = _alloc_prog_scratch(p_e, min(bucket, 64), dev)
+            sweep = [0, 1, 7, 16, 64, 65, 96] if bucket == 96 else _live_sweep_for(bucket)
+            for live in sweep:
                 q_in.copy_(q_c[:bucket])
                 pos_in.copy_(pos_hca_c[:bucket])
                 seq_in.copy_(seq_hca_c[:bucket])
@@ -1504,9 +1523,21 @@ def test_ernie55_compressor_and_hca_live_rows_gpu():
                                    page_table, comp_cache, swa_slots_c[:live].contiguous(), swa_cache, sink,
                                    out_r[:live], lse_r[:live], scalars=(live, comp_pages_n))
                     else:
-                        p_e.launch(q_c[:live].contiguous(), pos_hca_c[:live].contiguous(), seq_hca_c[:live].contiguous(),
-                                   page_table, comp_cache, swa_slots_c[:live].contiguous(), swa_cache, sink,
-                                   out_r[:live], lse_r[:live], scr_r, scalars=(live, comp_pages_n, sm))
+                        # Reference is ALWAYS exact-row split-K decode (chunks of <=64 rows),
+                        # proving bucket=96 with live=1/7/16/64/65/96 matches exact decode bitwise!
+                        for start in range(0, live, 64):
+                            end = min(live, start + 64)
+                            n_sub = end - start
+                            p_e.launch(
+                                q_c[start:end].contiguous(),
+                                pos_hca_c[start:end].contiguous(),
+                                seq_hca_c[start:end].contiguous(),
+                                page_table, comp_cache,
+                                swa_slots_c[start:end].contiguous(),
+                                swa_cache, sink,
+                                out_r[start:end], lse_r[start:end], scr_r,
+                                scalars=(n_sub, comp_pages_n, sm),
+                            )
                     torch.cuda.synchronize(dev)
                     _assert_bf16_bitwise_eq(out_l[:live], out_r[:live], f"hca h{heads} ms={max_splits_opt} out b={bucket} l={live}")
                     _assert_f32_bitwise_eq(lse_l[:live], lse_r[:live], f"hca h{heads} ms={max_splits_opt} lse b={bucket} l={live}")
@@ -1518,12 +1549,12 @@ def test_ernie55_compressor_and_hca_live_rows_gpu():
         # Clamping, NULL, frozen graph replay on bucket=64 for split-K HCA.
         if max_splits_opt is None:
             bucket = 64
-            q_in, pos_in, seq_in, sw_in = q_c.clone(), pos_hca_c.clone(), seq_hca_c.clone(), swa_slots_c.clone()
+            q_in, pos_in, seq_in, sw_in = q_c[:bucket].clone(), pos_hca_c[:bucket].clone(), seq_hca_c[:bucket].clone(), swa_slots_c[:bucket].clone()
             out_l, lse_l = torch.empty_like(q_in), torch.empty((bucket, heads), dtype=torch.float32, device=dev)
             out_r, lse_r = torch.empty_like(out_l), torch.empty_like(lse_l)
             scr_l = _alloc_prog_scratch(p_l, bucket, dev)
             scr_r = _alloc_prog_scratch(p_e, bucket, dev)
-            p_e.launch(q_c, pos_hca_c, seq_hca_c, page_table, comp_cache, swa_slots_c, swa_cache, sink,
+            p_e.launch(q_c[:bucket], pos_hca_c[:bucket], seq_hca_c[:bucket], page_table, comp_cache, swa_slots_c[:bucket], swa_cache, sink,
                        out_r, lse_r, scr_r, scalars=(bucket, comp_pages_n, sm))
             for bad_val, expect_full in ((bucket + 5, True), (0xFFFFFFFF, False)):
                 d_live.fill_(bad_val)
@@ -1553,10 +1584,10 @@ def test_ernie55_compressor_and_hca_live_rows_gpu():
                                out_l, lse_l, scr_l, d_live, scalars=(bucket, comp_pages_n, sm))
                 for live in _graph_seq_for(bucket):
                     def _setup():
-                        q_in.copy_(q_c)
-                        pos_in.copy_(pos_hca_c)
-                        seq_in.copy_(seq_hca_c)
-                        sw_in.copy_(swa_slots_c)
+                        q_in.copy_(q_c[:bucket])
+                        pos_in.copy_(pos_hca_c[:bucket])
+                        seq_in.copy_(seq_hca_c[:bucket])
+                        sw_in.copy_(swa_slots_c[:bucket])
                         if live < bucket:
                             q_in[live:].fill_(float("nan"))
                             pos_in[live:].fill_(-1)
@@ -1935,7 +1966,8 @@ def test_ernie55_mla_dsa_live_rows_gpu():
             if live < bucket:
                 assert torch.all(buf_l[-2][live:] == -123) and torch.all(buf_l[-1][live:] == -123)
 
-    # 6. ernie55_mla_attention (all 6 KV formats + fp8 direct _max_splits=1, decode <=64 + prefill 96).
+    # 6. ernie55_mla_attention (all 6 KV formats + fp8 direct _max_splits=1;
+    #    including bucket=96 > 64 to prove split-decode invariance vs exact-row decode!).
     n_kv_pool = 2560
     q_mla_c = (torch.randn((96, 64, 576), device=dev, generator=gen) * 0.2).to(torch.bfloat16)
     sink_mla = (torch.randn((64,), device=dev, generator=gen) * 0.2).to(torch.bfloat16)
@@ -1952,7 +1984,7 @@ def test_ernie55_mla_dsa_live_rows_gpu():
         cache = _make_mla_cache_records(kind, n_kv_pool, dev, gen)
         p_e = compile_ernie55_mla_attention_aot(kind=kind, _max_splits=ms_opt, live_rows=False)
         p_l = compile_ernie55_mla_attention_aot(kind=kind, _max_splits=ms_opt, live_rows=True)
-        buckets_a = (4, 16, 64) if ms_opt == 1 else ((4, 16, 64, 96) if kind in ("fp8", "bf16", "i8:bf16", "i4:bf16") else (4, 16, 64))
+        buckets_a = (4, 16, 64) if ms_opt == 1 else (4, 16, 64, 96)
         for bucket in buckets_a:
             q_in = torch.empty((bucket, 64, 576), dtype=torch.bfloat16, device=dev)
             sel_in = torch.empty((bucket, UNION), dtype=torch.int32, device=dev)
@@ -1961,12 +1993,8 @@ def test_ernie55_mla_dsa_live_rows_gpu():
             lse_l = torch.empty((bucket, 64), dtype=torch.float32, device=dev)
             lat_r, lse_r = torch.empty_like(lat_l), torch.empty_like(lse_l)
             scr_l = _alloc_prog_scratch(p_l, bucket, dev)
-            scr_r = _alloc_prog_scratch(p_e, bucket, dev)
-            if bucket > 64:
-                p_e.launch(q_mla_c[:bucket], cache, sel_mla_c[:bucket], lens_mla_c[:bucket], sink_mla,
-                           lat_r, lse_r, scr_r, scalars=(bucket, sm))
-                torch.cuda.synchronize(dev)
-            sweep = [0, 1, 7, 65, 96] if bucket == 96 else ([0, 1, 3, bucket] if kind != "fp8" else _live_sweep_for(bucket))
+            scr_r = _alloc_prog_scratch(p_e, min(bucket, 64), dev)
+            sweep = [0, 1, 7, 16, 64, 65, 96] if bucket == 96 else ([0, 1, 3, bucket] if kind != "fp8" else _live_sweep_for(bucket))
             for live in sweep:
                 q_in.copy_(q_mla_c[:bucket])
                 sel_in.copy_(sel_mla_c[:bucket])
@@ -1985,14 +2013,25 @@ def test_ernie55_mla_dsa_live_rows_gpu():
                     p_l.launch(q_in, cache, sel_in, len_in, sink_mla, lat_l, lse_l, scr_l, d_live, scalars=(bucket, sm))
                 torch.cuda.synchronize(dev)
                 if live > 0:
-                    if bucket <= 64:
-                        if ms_opt == 1:
-                            p_e.launch(q_mla_c[:live].contiguous(), cache, sel_mla_c[:live].contiguous(),
-                                       lens_mla_c[:live].contiguous(), sink_mla, lat_r[:live], lse_r[:live], scalars=(live,))
-                        else:
-                            p_e.launch(q_mla_c[:live].contiguous(), cache, sel_mla_c[:live].contiguous(),
-                                       lens_mla_c[:live].contiguous(), sink_mla, lat_r[:live], lse_r[:live], scr_r, scalars=(live, sm))
-                        torch.cuda.synchronize(dev)
+                    if ms_opt == 1:
+                        p_e.launch(q_mla_c[:live].contiguous(), cache, sel_mla_c[:live].contiguous(),
+                                   lens_mla_c[:live].contiguous(), sink_mla, lat_r[:live], lse_r[:live], scalars=(live,))
+                    else:
+                        # Reference is ALWAYS exact-row split-K decode (chunks of <=64 rows),
+                        # proving bucket=96 with live=1/7/16/64/65/96 matches exact decode bitwise!
+                        for start in range(0, live, 64):
+                            end = min(live, start + 64)
+                            n_sub = end - start
+                            p_e.launch(
+                                q_mla_c[start:end].contiguous(),
+                                cache,
+                                sel_mla_c[start:end].contiguous(),
+                                lens_mla_c[start:end].contiguous(),
+                                sink_mla,
+                                lat_r[start:end], lse_r[start:end], scr_r,
+                                scalars=(n_sub, sm),
+                            )
+                    torch.cuda.synchronize(dev)
                     _assert_bf16_bitwise_eq(lat_l[:live], lat_r[:live], f"mla_attn {kind} ms={ms_opt} lat b={bucket} l={live}")
                     _assert_f32_bitwise_eq(lse_l[:live], lse_r[:live], f"mla_attn {kind} ms={ms_opt} lse b={bucket} l={live}")
                     assert torch.isfinite(lat_l[:live]).all()

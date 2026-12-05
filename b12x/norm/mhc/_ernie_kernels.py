@@ -1001,6 +1001,10 @@ class ErnieMhcPostPreU32PartialKernel:
                 cute.arch.griddepcontrol_wait()
             if const_expr(live_rows_ptr is not None):
                 num_tokens = _chunk_live_rows(num_tokens, total_rows, row_offset, live_rows_ptr)
+                if m_tile0 * Int32(8) >= num_tokens:
+                    if const_expr(self.use_pdl):
+                        cute.arch.griddepcontrol_launch_dependents()
+                    exit_thread()
                 m_tiles_total = (num_tokens + Int32(7)) // Int32(8)
             _park_fn_stage_regs(s_fn, fn_ld, tidx, self.fn_streams)
             cute.arch.sync_threads()
@@ -1332,6 +1336,10 @@ class ErnieMhcPostPreV2PartialKernel:
                 cute.arch.griddepcontrol_wait()
             if const_expr(live_rows_ptr is not None):
                 num_tokens = _chunk_live_rows(num_tokens, total_rows, row_offset, live_rows_ptr)
+                if m_tile0 * Int32(16) >= num_tokens:
+                    if const_expr(self.use_pdl):
+                        cute.arch.griddepcontrol_launch_dependents()
+                    exit_thread()
                 m_tiles_total = (num_tokens + Int32(15)) // Int32(16)
 
             t0_start = m_tile0 * Int32(16)

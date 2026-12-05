@@ -4677,33 +4677,6 @@ class _AttentionPrefill:
         return cute.struct(Storage)
 
     @cute.jit
-    def _launch(
-        self,
-        query: cute.Pointer,
-        cache: cute.Pointer,
-        selected: cute.Pointer,
-        lengths: cute.Pointer,
-        sink: cute.Pointer,
-        latent: cute.Pointer,
-        lse: cute.Pointer,
-        rows: Int32,
-        stream: cuda.CUstream,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        if cutlass.const_expr(live_rows_ptr is None):
-            self.kernel(query, cache, selected, lengths, sink, latent, lse).launch(
-                grid=(rows, self.head_tiles, 1),
-                block=(self.num_threads, 1, 1),
-                stream=stream,
-            )
-        else:
-            self.kernel(query, cache, selected, lengths, sink, latent, lse, rows, live_rows_ptr).launch(
-                grid=(rows, self.head_tiles, 1),
-                block=(self.num_threads, 1, 1),
-                stream=stream,
-            )
-
-    @cute.jit
     def __call__(
         self,
         query: cute.Pointer,
@@ -5566,16 +5539,11 @@ class _AttentionPrefill:
         sink: cute.Pointer,
         latent: cute.Pointer,
         lse: cute.Pointer,
-        rows: Int32 | None = None,
-        live_rows_ptr: cute.Pointer | None = None,
     ):
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
         warp_id = tid >> Int32(5)
         query_row = Int32(cute.arch.block_idx()[0])
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if query_row >= load_live_rows(rows, live_rows_ptr):
-                _exit_thread()
         head_tile = Int32(cute.arch.block_idx()[1])
         head_base = head_tile * Int32(self.hpb)
         row64 = Int64(query_row)
@@ -5821,33 +5789,6 @@ class _PrefillQuadHG:
             "p": cute.struct.Align[cute.struct.MemRange[Uint8, self.p_half_bytes], 16],
         }
         return cute.struct(Storage)
-
-    @cute.jit
-    def _launch(
-        self,
-        query: cute.Pointer,
-        cache: cute.Pointer,
-        selected: cute.Pointer,
-        lengths: cute.Pointer,
-        sink: cute.Pointer,
-        latent: cute.Pointer,
-        lse: cute.Pointer,
-        rows: Int32,
-        stream: cuda.CUstream,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        if cutlass.const_expr(live_rows_ptr is None):
-            self.kernel(query, cache, selected, lengths, sink, latent, lse).launch(
-                grid=(rows, 1, 1),
-                block=(self.num_threads, 1, 1),
-                stream=stream,
-            )
-        else:
-            self.kernel(query, cache, selected, lengths, sink, latent, lse, rows, live_rows_ptr).launch(
-                grid=(rows, 1, 1),
-                block=(self.num_threads, 1, 1),
-                stream=stream,
-            )
 
     @cute.jit
     def __call__(
@@ -6137,16 +6078,11 @@ class _PrefillQuadHG:
         sink: cute.Pointer,
         latent: cute.Pointer,
         lse: cute.Pointer,
-        rows: Int32 | None = None,
-        live_rows_ptr: cute.Pointer | None = None,
     ):
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
         warp_id = tid >> Int32(5)
         query_row = Int32(cute.arch.block_idx()[0])
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if query_row >= load_live_rows(rows, live_rows_ptr):
-                _exit_thread()
         row64 = Int64(query_row)
 
         length = Int32(lengths[row64])
@@ -6460,33 +6396,6 @@ class _PrefillQuadHGBf16:
         return cute.struct(Storage)
 
     @cute.jit
-    def _launch(
-        self,
-        query: cute.Pointer,
-        cache: cute.Pointer,
-        selected: cute.Pointer,
-        lengths: cute.Pointer,
-        sink: cute.Pointer,
-        latent: cute.Pointer,
-        lse: cute.Pointer,
-        rows: Int32,
-        stream: cuda.CUstream,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        if cutlass.const_expr(live_rows_ptr is None):
-            self.kernel(query, cache, selected, lengths, sink, latent, lse).launch(
-                grid=(rows, 1, 1),
-                block=(self.num_threads, 1, 1),
-                stream=stream,
-            )
-        else:
-            self.kernel(query, cache, selected, lengths, sink, latent, lse, rows, live_rows_ptr).launch(
-                grid=(rows, 1, 1),
-                block=(self.num_threads, 1, 1),
-                stream=stream,
-            )
-
-    @cute.jit
     def __call__(
         self,
         query: cute.Pointer,
@@ -6547,16 +6456,11 @@ class _PrefillQuadHGBf16:
         sink: cute.Pointer,
         latent: cute.Pointer,
         lse: cute.Pointer,
-        rows: Int32 | None = None,
-        live_rows_ptr: cute.Pointer | None = None,
     ):
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
         warp_id = tid >> Int32(5)
         query_row = Int32(cute.arch.block_idx()[0])
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if query_row >= load_live_rows(rows, live_rows_ptr):
-                _exit_thread()
         row64 = Int64(query_row)
 
         length = Int32(lengths[row64])
@@ -6848,7 +6752,10 @@ class _AttentionLaunch:
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
     ):
-        if rows <= Int32(64):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # Live decode/verify buckets must stay on the deterministic split-K
+            # decode + merge reduction path regardless of bucket capacity so
+            # (bucket > 64, live <= 64) remains bitwise identical to exact-row decode.
             scratch_base = Int64(scratch.toint())
             acc_part = cute.make_ptr(Float32, scratch_base, cute.AddressSpace.gmem, assumed_align=16)
             lse_part = cute.make_ptr(
@@ -6867,11 +6774,25 @@ class _AttentionLaunch:
                     acc_part, lse_part, lengths, sink, latent, lse, rows, device_sm_count, stream,
                     live_rows_ptr=live_rows_ptr,
                 )
+        elif rows <= Int32(64):
+            scratch_base = Int64(scratch.toint())
+            acc_part = cute.make_ptr(Float32, scratch_base, cute.AddressSpace.gmem, assumed_align=16)
+            lse_part = cute.make_ptr(
+                Float32,
+                scratch_base + Int64(rows) * Int64(self.acc_bytes_per_row),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            )
+            self.attn(
+                query, cache, selected, lengths, sink, latent, lse, acc_part, lse_part,
+                rows, device_sm_count, stream,
+            )
+            if cutlass.const_expr(self.merge is not None):
+                self.merge(acc_part, lse_part, lengths, sink, latent, lse, rows, device_sm_count, stream)
         else:
-            self.prefill._launch(
+            self.prefill(
                 query, cache, selected, lengths, sink, latent, lse,
                 rows, stream,
-                live_rows_ptr=live_rows_ptr,
             )
 
     @cute.jit

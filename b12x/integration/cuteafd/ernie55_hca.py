@@ -938,43 +938,6 @@ class _PrefillHCA:
         return cute.struct(Storage)
 
     @cute.jit
-    def _launch(
-        self,
-        q: cute.Pointer,
-        positions: cute.Pointer,
-        sequence_ids: cute.Pointer,
-        compressed_pages: cute.Pointer,
-        compressed_cache: cute.Pointer,
-        swa_slots: cute.Pointer,
-        swa_cache: cute.Pointer,
-        sink: cute.Pointer,
-        out: cute.Pointer,
-        lse: cute.Pointer,
-        rows: Int32,
-        table_stride: Int32,
-        stream: cuda.CUstream,
-        live_rows_ptr: cute.Pointer | None = None,
-    ):
-        if cutlass.const_expr(live_rows_ptr is None):
-            self.kernel(
-                q, positions, sequence_ids, compressed_pages, compressed_cache,
-                swa_slots, swa_cache, sink, out, lse, table_stride,
-            ).launch(
-                grid=(rows * Int32(self.head_tiles), 1, 1),
-                block=(self.num_threads, 1, 1),
-                stream=stream,
-            )
-        else:
-            self.kernel(
-                q, positions, sequence_ids, compressed_pages, compressed_cache,
-                swa_slots, swa_cache, sink, out, lse, table_stride, rows, live_rows_ptr,
-            ).launch(
-                grid=(rows * Int32(self.head_tiles), 1, 1),
-                block=(self.num_threads, 1, 1),
-                stream=stream,
-            )
-
-    @cute.jit
     def __call__(
         self,
         q: cute.Pointer,
@@ -1264,8 +1227,6 @@ class _PrefillHCA:
         out: cute.Pointer,
         lse: cute.Pointer,
         table_stride: Int32,
-        rows: Int32 | None = None,
-        live_rows_ptr: cute.Pointer | None = None,
     ):
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
@@ -1273,9 +1234,6 @@ class _PrefillHCA:
         cta = Int32(cute.arch.block_idx()[0])
         head_tile = cta % Int32(self.head_tiles) if cutlass.const_expr(self.head_tiles > 1) else Int32(0)
         query_row = cta // Int32(self.head_tiles) if cutlass.const_expr(self.head_tiles > 1) else cta
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if query_row >= load_live_rows(rows, live_rows_ptr):
-                _exit_thread()
         row64 = Int64(query_row)
         head_base = head_tile * Int32(self.hpb)
 
@@ -1516,8 +1474,13 @@ class _HCALaunch:
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
     ):
-        """Dispatch ``rows <= 64`` (decode/verify) to ``_DenseHCA`` and ``rows > 64`` (prefill) to ``_PrefillHCA``."""
-        if rows <= Int32(64):
+        """Dispatch non-live ``rows <= 64`` to ``_DenseHCA`` and ``rows > 64`` to ``_PrefillHCA``.
+
+        Live decode/verify launches unconditionally stay on ``_DenseHCA`` + ``Ernie55SplitMerge``
+        regardless of bucket capacity so decode-sized work in wider buckets remains bitwise
+        identical to exact-row decode.
+        """
+        if cutlass.const_expr(live_rows_ptr is not None):
             scratch_base = Int64(scratch.toint())
             acc_part = cute.make_ptr(Float32, scratch_base, cute.AddressSpace.gmem, assumed_align=16)
             lse_part = cute.make_ptr(
@@ -1537,12 +1500,27 @@ class _HCALaunch:
                     acc_part, lse_part, positions, sink, out, lse, rows, device_sm_count, stream,
                     live_rows_ptr=live_rows_ptr,
                 )
+        elif rows <= Int32(64):
+            scratch_base = Int64(scratch.toint())
+            acc_part = cute.make_ptr(Float32, scratch_base, cute.AddressSpace.gmem, assumed_align=16)
+            lse_part = cute.make_ptr(
+                Float32,
+                scratch_base + Int64(rows) * Int64(self.acc_bytes_per_row),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            )
+            self.hca(
+                q, positions, sequence_ids, compressed_pages, compressed_cache,
+                swa_slots, swa_cache, sink, out, lse, acc_part, lse_part,
+                rows, table_stride, device_sm_count, stream,
+            )
+            if cutlass.const_expr(self.merge is not None):
+                self.merge(acc_part, lse_part, positions, sink, out, lse, rows, device_sm_count, stream)
         else:
-            self.prefill._launch(
+            self.prefill(
                 q, positions, sequence_ids, compressed_pages, compressed_cache,
                 swa_slots, swa_cache, sink, out, lse,
                 rows, table_stride, stream,
-                live_rows_ptr=live_rows_ptr,
             )
 
     @cute.jit
