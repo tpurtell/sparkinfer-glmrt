@@ -10,11 +10,11 @@ _HOST_TARGETS = {
 }
 
 
-def pin_aot_host_target() -> None:
+def pin_aot_host_target(machine: str | None = None) -> None:
     """Give unset CuTe AOT HostTargets a portable process-wide default."""
     from cutlass.base_dsl.compiler import HostTarget
 
-    machine = platform.machine()
+    machine = platform.machine() if machine is None else machine
     if machine not in _HOST_TARGETS:
         raise RuntimeError(f"no CuTe AOT host target for {machine}")
     target = _HOST_TARGETS[machine]

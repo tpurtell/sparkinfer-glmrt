@@ -138,14 +138,15 @@ class RoutedFp8Projection:
 class _Bf16Projection:
     """The BF16 projection behind the FP8 call signature (FP8 operands unused)."""
 
-    def __init__(self, n: int, k: int):
+    def __init__(self, n: int, k: int, *, fixed_tma: bool = False):
         from ._glm_kernels import glm_projection
 
-        self.inner = glm_projection(n, k)
+        self.inner = TmaBf16Projection(n, k, tiles_by_rows=()) if fixed_tma else glm_projection(n, k)
+        self.fixed_tma = fixed_tma
 
     @property
     def exact_row_cap(self) -> int:
-        return self.inner.exact_row_cap
+        return 2**31 - 1 if self.fixed_tma else self.inner.exact_row_cap
 
     def key(self) -> tuple:
         return self.inner.key()
@@ -156,7 +157,7 @@ class _Bf16Projection:
         self.inner(x, w_bf16, out, rows, stream)
 
 
-def projection(n: int, k: int, fp8: bool, *, decode_rows: int | None = None):
+def projection(n: int, k: int, fp8: bool, *, decode_rows: int | None = None, fixed_bf16: bool = False):
     """A GLM projection with the ``(x, w, w_fp8, scale, out, rows, stream)`` call.
 
     ``decode_rows`` (FP8 only): the GEMV's row capacity, defaulting to
@@ -164,7 +165,9 @@ def projection(n: int, k: int, fp8: bool, *, decode_rows: int | None = None):
     rows are the decode stream, canonical to its capacity) and a prefill program
     (whose narrow steps are prefill tails, not the decode stream), so a caller
     that wants a narrower capacity passes it explicitly."""
-    return RoutedFp8Projection(n, k, decode_rows=decode_rows) if fp8 else _Bf16Projection(n, k)
+    if fixed_bf16 and fp8:
+        raise ValueError("fixed BF16 projection requires native BF16 weights")
+    return RoutedFp8Projection(n, k, decode_rows=decode_rows) if fp8 else _Bf16Projection(n, k, fixed_tma=fixed_bf16)
 
 
 class Fp8Projection:

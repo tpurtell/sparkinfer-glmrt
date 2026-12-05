@@ -51,7 +51,7 @@ import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64
 
-from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, Qwen4Geometry, Scalar, compile_program
+from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, Qwen4Geometry, Qwen4MoeGeometry, Scalar, compile_program, qwen_core_name
 from ._qwen4_kernels import (
     Qwen4Add,
     Qwen4HcGate,
@@ -105,9 +105,12 @@ def _ptr(dtype, address: Int64, align: int = 16):
     return cute.make_ptr(dtype, address, cute.AddressSpace.gmem, assumed_align=align)
 
 
-def _projection(n: int, k: int, out_dtype=cutlass.BFloat16):
+def _projection(n: int, k: int, out_dtype=cutlass.BFloat16, *, geometry=None):
     from b12x.gemm.bf16_gemv._skinny import RoutedBf16Projection, TmaBf16Projection
 
+    if isinstance(geometry, Qwen4MoeGeometry):
+        # One accumulation order from a single token through prefill and verify.
+        return TmaBf16Projection(n, k, out_dtype=out_dtype, tiles_by_rows=())
     # K = R (320) has no skinny GEMV split (K/8 = 40 threads); the TMA route serves every row count.
     if (k // 8) % 32:
         return TmaBf16Projection(n, k, out_dtype=out_dtype)
@@ -140,9 +143,9 @@ class _Hc:
         c, r = g.hc_width, g.hc_lowrank
         self.d_width = r + (g.hc_count if inject else 0)
         self.norm = Qwen4HcNorm(g.hidden, g.hc_count, g.norm_eps, post)
-        self.di = _projection(self.d_width, c)
+        self.di = _projection(self.d_width, c, geometry=g)
         self.gate = Qwen4HcGate(r, g.hc_count, inject)
-        self.up = _projection(c, r)
+        self.up = _projection(c, r, geometry=g)
         self.mix = Qwen4HcMix(g.hidden, g.hc_count)
 
     def key(self) -> tuple:
@@ -223,7 +226,7 @@ def compile_qwen4_hc_pre_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT) -> AotProgram
     operands = (o["streams"], o["norm"], Operand("w_di", torch.bfloat16, o["w_di"].shape, note=o["w_di"].note),
                 o["w_up"], o["y"], Operand("inject", torch.bfloat16, f"[rows,{g.hc_count}]", "out", align=2),
                 o["scratch"])
-    return compile_program(launch, name="qwen4_hc_pre", operands=operands, scalars=(Scalar("rows"),),
+    return compile_program(launch, name=qwen_core_name(g, "hc_pre"), operands=operands, scalars=(Scalar("rows"),),
                            key=launch.key(), geometry=_hc_geometry(g),
                            scratch={"scratch": lambda rows: hc_scratch_bytes(g, rows)}, doc=__doc__)
 
@@ -237,7 +240,7 @@ def compile_qwen4_hc_post_pre_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT) -> AotPr
                 Operand("inject", torch.bfloat16, f"[rows,{g.hc_count}]", "inout", align=2),
                 o["norm"], o["w_di"], o["w_up"],
                 Operand("residual_out", torch.bfloat16, f"[rows,{g.hc_count},{h}]", "out"), o["y"], o["scratch"])
-    return compile_program(launch, name="qwen4_hc_post_pre", operands=operands, scalars=(Scalar("rows"),),
+    return compile_program(launch, name=qwen_core_name(g, "hc_post_pre"), operands=operands, scalars=(Scalar("rows"),),
                            key=launch.key(), geometry=_hc_geometry(g),
                            scratch={"scratch": lambda rows: hc_scratch_bytes(g, rows)}, doc=__doc__)
 
@@ -250,7 +253,7 @@ def compile_qwen4_hc_post_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT) -> AotProgra
                 Operand("residual", torch.bfloat16, f"[rows,{g.hc_count},{h}]"),
                 Operand("inject", torch.bfloat16, f"[rows,{g.hc_count}]", align=2),
                 Operand("out", torch.bfloat16, f"[rows,{g.hc_count},{h}]", "out"))
-    return compile_program(launch, name="qwen4_hc_post", operands=operands, scalars=(Scalar("rows"),),
+    return compile_program(launch, name=qwen_core_name(g, "hc_post"), operands=operands, scalars=(Scalar("rows"),),
                            key=(h, g.hc_count), geometry=_hc_geometry(g), doc=__doc__)
 
 
@@ -261,7 +264,7 @@ def compile_qwen4_head_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT) -> AotProgram:
     operands = (Operand("streams", torch.bfloat16, f"[rows,{g.hc_count},{g.hidden}]"), o["norm"],
                 Operand("w_down", torch.bfloat16, o["w_di"].shape, note="input_mix_weight_down"), o["w_up"],
                 Operand("out", torch.bfloat16, f"[rows,{g.hidden}]", "out"), o["scratch"])
-    return compile_program(launch, name="qwen4_head", operands=operands, scalars=(Scalar("rows"),),
+    return compile_program(launch, name=qwen_core_name(g, "head"), operands=operands, scalars=(Scalar("rows"),),
                            key=launch.key(), geometry=_hc_geometry(g),
                            scratch={"scratch": lambda rows: hc_scratch_bytes(g, rows, inject=False)}, doc=__doc__)
 
@@ -270,6 +273,8 @@ def compile_qwen4_head_fp8_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows
     """FP32 logits of up to ``max_rows`` rows (default 64) over an E4M3 copy of ``lm_head``
     with per-row x 128-K scales (the MTP drafts' head; the target keeps the BF16 head):
     x bf16 [rows,H], w_fp8 [V,H], scale f32 [V,H/128], logits f32 [rows,V]."""
+    if isinstance(g, Qwen4MoeGeometry):
+        raise ValueError("this optional Flash Next representation has no Qwen4 MoE export")
     from ._fp8_weights import FP8_DECODE_ROWS
     from .glmf import _HeadFp8
 
@@ -279,7 +284,7 @@ def compile_qwen4_head_fp8_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows
     h, vocab = g.hidden, g.vocab
     launch = _HeadFp8(vocab, h, max_rows=cap)
     return compile_program(
-        launch, name="qwen4_head_fp8",
+        launch, name=qwen_core_name(g, "head_fp8"),
         operands=(Operand("x", torch.bfloat16, f"[rows,{h}]"),
                   Operand("w_fp8", torch.float8_e4m3fn, f"[{vocab},{h}]"),
                   Operand("scale", torch.float32, f"[{vocab},{h // 128}]", align=4),
@@ -305,7 +310,7 @@ class _MtpFeedback:
     def __init__(self, g: Qwen4Geometry):
         self.g = g
         self.norm = Qwen4MtpNorm(g.hidden, g.hc_count, g.norm_eps)
-        self.fc = _projection(g.hidden, g.hidden)
+        self.fc = _projection(g.hidden, g.hidden, geometry=g)
 
     def key(self) -> tuple:
         return (self.g, _key(self.fc))
@@ -351,7 +356,7 @@ def compile_qwen4_mtp_feedback_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT) -> AotP
         Operand("inject", torch.bfloat16, f"[rows,{n}]", "out", align=2),
         Operand("scratch", torch.uint8, "[mtp_feedback_scratch_bytes]", "scratch"),
     )
-    return compile_program(launch, name="qwen4_mtp_feedback", operands=operands, scalars=(Scalar("rows"),),
+    return compile_program(launch, name=qwen_core_name(g, "mtp_feedback"), operands=operands, scalars=(Scalar("rows"),),
                            key=launch.key(), geometry={"hidden": h, "streams": n, "eps": g.norm_eps},
                            scratch={"scratch": lambda rows: mtp_feedback_scratch_bytes(g, rows)},
                            doc=compile_qwen4_mtp_feedback_aot.__doc__)
@@ -364,11 +369,13 @@ def compile_qwen4_mtp_feedback_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT) -> AotP
 
 def compile_qwen4_prefill_router_scores_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT) -> AotProgram:
     """One BF16-input/F32-output MMA reduction at every prefill row count."""
+    if isinstance(g, Qwen4MoeGeometry):
+        raise ValueError("Qwen4 MoE router_scores uses the same reduction for prefill and decode")
     from b12x.moe._shared.v41_router import _V41RouterScores
 
     e, h = g.routed_experts, g.hidden
     return compile_program(
-        _V41RouterScores(e, hidden=h), name="qwen4_prefill_router_scores",
+        _V41RouterScores(e, hidden=h), name=qwen_core_name(g, "prefill_router_scores"),
         operands=(Operand("x", torch.bfloat16, f"[rows,{h}]"),
                   Operand("w", torch.bfloat16, f"[{e},{h}]", note="mlp.gate.weight"),
                   Operand("logits", torch.float32, f"[rows,{e}]", "out")),
@@ -380,12 +387,15 @@ def compile_qwen4_prefill_router_scores_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT
 
 def compile_qwen4_router_scores_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT) -> AotProgram:
     """FP32 router logits ``x @ gate^T`` (BF16 operands, FP32 accumulation)."""
+    if isinstance(g, Qwen4MoeGeometry):
+        from .qwen4moe_core import compile_router_scores
+        return compile_router_scores(g)
     from .glmf import _RouterScores
 
     e, h = g.routed_experts, g.hidden
     launch = _RouterScores(e, h)
     return compile_program(
-        launch, name="qwen4_router_scores",
+        launch, name=qwen_core_name(g, "router_scores"),
         operands=(Operand("x", torch.bfloat16, f"[rows,{h}]"),
                   Operand("w", torch.bfloat16, f"[{e},{h}]", note="mlp.gate.weight"),
                   Operand("logits", torch.float32, f"[rows,{e}]", "out")),
@@ -394,22 +404,27 @@ def compile_qwen4_router_scores_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT) -> Aot
     )
 
 
+def _shared_rows(g: Qwen4Geometry) -> int:
+    return 2 * g.shared_inter + 1 if isinstance(g, Qwen4MoeGeometry) else SHARED_ROWS
+
+
 def shared_scratch_bytes(g: Qwen4Geometry, rows: int) -> int:
     """gate|up|gate-logit [rows,1296], hidden [rows,I], down [rows,H] (BF16)."""
     rows = max(int(rows), 1)
-    return _align(rows * SHARED_ROWS * 2) + _align(rows * g.shared_inter * 2) + _align(rows * g.hidden * 2)
+    return _align(rows * _shared_rows(g) * 2) + _align(rows * g.shared_inter * 2) + _align(rows * g.hidden * 2)
 
 
 class _Shared:
     def __init__(self, g: Qwen4Geometry):
         self.g = g
         i = g.shared_inter
-        if SHARED_ROWS < 2 * i + 1:
+        self.rows = _shared_rows(g)
+        if self.rows < 2 * i + 1:
             raise ValueError("shared expert rows do not fit the gate/up/gate block")
-        self.gate_up = _projection(SHARED_ROWS, g.hidden)
-        self.swiglu = Qwen4SwiGLU(i, SHARED_ROWS)
-        self.down = _projection(g.hidden, i)
-        self.scale = Qwen4SharedGate(g.hidden, SHARED_ROWS, 2 * i)
+        self.gate_up = _projection(self.rows, g.hidden, geometry=g)
+        self.swiglu = Qwen4SwiGLU(i, self.rows)
+        self.down = _projection(g.hidden, i, geometry=g)
+        self.scale = Qwen4SharedGate(g.hidden, self.rows, 2 * i)
 
     def key(self) -> tuple:
         return (self.g, _key(self.gate_up), _key(self.down))
@@ -420,7 +435,7 @@ class _Shared:
         g = self.g
         m = Int64(rows)
         base = Int64(scratch.toint())
-        hid = base + _align_i64(m * Int64(SHARED_ROWS * 2))
+        hid = base + _align_i64(m * Int64(self.rows * 2))
         down = hid + _align_i64(m * Int64(g.shared_inter * 2))
         bf16 = cutlass.BFloat16
         self.gate_up(x, w_gate_up, _ptr(bf16, base), rows, stream)
@@ -435,25 +450,29 @@ def compile_qwen4_shared_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT) -> AotProgram
     h, i = g.hidden, g.shared_inter
     operands = (
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
-        Operand("w_gate_up", torch.bfloat16, f"[{SHARED_ROWS},{h}]",
-                note="cat(shared_expert.gate_proj, shared_expert.up_proj, shared_expert_gate, zeros)"),
+        Operand("w_gate_up", torch.bfloat16, f"[{launch.rows},{h}]",
+                note=("cat(shared_expert.gate_proj, shared_expert.up_proj, shared_expert_gate)"
+                      if isinstance(g, Qwen4MoeGeometry) else
+                      "cat(shared_expert.gate_proj, shared_expert.up_proj, shared_expert_gate, zeros)")),
         Operand("w_down", torch.bfloat16, f"[{h},{i}]"),
         Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
         Operand("scratch", torch.uint8, "[shared_scratch_bytes]", "scratch"),
     )
-    return compile_program(launch, name="qwen4_shared", operands=operands, scalars=(Scalar("rows"),),
-                           key=launch.key(), geometry={"hidden": h, "inter": i, "rows": SHARED_ROWS},
+    return compile_program(launch, name=qwen_core_name(g, "shared"), operands=operands, scalars=(Scalar("rows"),),
+                           key=launch.key(), geometry={"hidden": h, "inter": i, "rows": launch.rows},
                            scratch={"scratch": lambda rows: shared_scratch_bytes(g, rows)}, doc=__doc__)
 
 
 def compile_qwen4_expert_input_quant_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT) -> AotProgram:
     """Routed-expert BF16 rows -> FP8 K32 wire rows (H E4M3 bytes then H/32 UE8M0)."""
+    if isinstance(g, Qwen4MoeGeometry):
+        raise ValueError("this optional Flash Next representation has no Qwen4 MoE export")
     from b12x._lib.quant.mxfp8_rows import compile_mxfp8_rows_quant_aot
 
     h = g.hidden
     compiled = compile_mxfp8_rows_quant_aot(size_k=h, expected_m=80, amax_floor=1e-4, wire_rows=True)
     return AotProgram(
-        name="qwen4_expert_input_quant", compiled=compiled,
+        name=qwen_core_name(g, "expert_input_quant"), compiled=compiled,
         operands=(Operand("source_ptr", torch.bfloat16, f"[rows,{h}]"),
                   Operand("values_ptr", torch.uint32, f"[rows,{(h + h // 32) // 4}] (u8 [rows,{h + h // 32}])", "out"),
                   Operand("scale_rows_ptr", torch.uint8, "values_ptr + H", "out"),
@@ -468,7 +487,7 @@ def compile_qwen4_add_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT) -> AotProgram:
     """``out = bf16(a + b)`` over ``[rows, H]`` (routed + shared expert outputs)."""
     h = g.hidden
     return compile_program(
-        Qwen4Add(h), name="qwen4_add",
+        Qwen4Add(h), name=qwen_core_name(g, "add"),
         operands=(Operand("a", torch.bfloat16, f"[rows,{h}]"), Operand("b", torch.bfloat16, f"[rows,{h}]"),
                   Operand("out", torch.bfloat16, f"[rows,{h}]", "out")),
         scalars=(Scalar("rows"),), key=(h,), geometry={"hidden": h}, doc=__doc__,
@@ -494,7 +513,7 @@ class _Ple:
         if g.ple_dim != g.ple_rows * g.ple_row_dim:
             raise ValueError("PLE rows do not tile the PLE width")
         self.gather = Qwen4PleGather(g.ple_rows, g.ple_row_dim, fp8)
-        self.kv = _projection(c + h, g.ple_dim)
+        self.kv = _projection(c + h, g.ple_dim, geometry=g)
         self.gate = Qwen4PleGate(h, g.hc_count, g.norm_eps)
         self.conv = Qwen4PleConv(c, g.ple_conv, g.ngram_size)
         self.state = Qwen4PleConvState(c, g.ple_state_rows)
@@ -526,6 +545,8 @@ class _Ple:
 
 def compile_qwen4_ple_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, fp8: bool) -> AotProgram:
     """The PLE layer (see the module docstring); ``fp8`` selects an E4M3 table."""
+    if isinstance(g, Qwen4MoeGeometry) and not fp8:
+        raise ValueError("the official Qwen4 MoE table uses checkpoint E4M3 rows")
     launch = _Ple(g, fp8)
     c, h = g.hc_width, g.hidden
     table = torch.float8_e4m3fn if fp8 else torch.bfloat16
@@ -542,12 +563,13 @@ def compile_qwen4_ple_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, fp8: bool) ->
         Operand("conv_state", torch.bfloat16, f"[slots,{g.ple_state_rows},{c}]", "inout", align=2),
         Operand("slots", torch.int32, "[rows]", align=4),
         Operand("seq_first", torch.int32, "[rows]", align=4),
-        Operand("replay", torch.bfloat16, f"[64,{c}]", "out",
-                note="speculative steps (spec != 0, rows <= 64): every row's norm_conv(gv)"),
+        Operand("replay", torch.bfloat16, f"[decode_capacity,{c}]" if isinstance(g, Qwen4MoeGeometry)
+                else f"[64,{c}]", "out", note=("one row per speculative token" if isinstance(g, Qwen4MoeGeometry)
+                else "speculative steps (spec != 0, rows <= 64): every row's norm_conv(gv)")),
         Operand("scratch", torch.uint8, "[ple_scratch_bytes]", "scratch"),
     )
     return compile_program(
-        launch, name=f"qwen4_ple_{'fp8' if fp8 else 'bf16'}", operands=operands,
+        launch, name=qwen_core_name(g, "ple_fp8" if fp8 else "ple_bf16"), operands=operands,
         scalars=(Scalar("rows"), Scalar("spec")),
         key=launch.key(),
         geometry={"hidden": h, "streams": g.hc_count, "rows_per_token": g.ple_rows, "row_dim": g.ple_row_dim,
@@ -567,7 +589,7 @@ def compile_qwen4_ple_commit_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, replay
     c = g.hc_width
     launch = Qwen4PleCommit(c, g.ple_state_rows, replay_rows=r)
     return compile_program(
-        launch, name="qwen4_ple_commit",
+        launch, name=qwen_core_name(g, "ple_commit"),
         operands=(Operand("conv_state", torch.bfloat16, f"[slots,{g.ple_state_rows},{c}]", "inout", align=2),
                   Operand("replay", torch.bfloat16, f"[{r},{c}]"),
                   Operand("tables", torch.int32, "[3,sequences]", align=4)),
