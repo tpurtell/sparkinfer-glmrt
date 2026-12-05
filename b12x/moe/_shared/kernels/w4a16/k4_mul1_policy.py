@@ -15,6 +15,7 @@ checks participate in policy lookup or compile cache keys.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, Iterator
 
@@ -22,27 +23,29 @@ from b12x.moe._shared.trellis_codebooks import MUL1
 
 # Context-local policy mode for matched A/B qualification ("auto" = production
 # per-shape policy table; "legacy" = fc7e7a80 ERNIE-only behavior).
-_POLICY_MODE: str = "auto"
-_WS_POLICY_OVERRIDE: dict[str, Any] | None = None
-_DECODE_POLICY_OVERRIDE: dict[str, Any] | None = None
+_POLICY_MODE: ContextVar[str] = ContextVar("b12x_k4_mul1_policy_mode", default="auto")
+_WS_POLICY_OVERRIDE: ContextVar[dict[str, Any] | None] = ContextVar(
+    "b12x_k4_mul1_ws_policy_override", default=None
+)
+_DECODE_POLICY_OVERRIDE: ContextVar[dict[str, Any] | None] = ContextVar(
+    "b12x_k4_mul1_decode_policy_override", default=None
+)
 
 
 def get_k4_mul1_policy_mode() -> str:
-    return _POLICY_MODE
+    return _POLICY_MODE.get()
 
 
 @contextmanager
 def k4_mul1_policy_mode(mode: str) -> Iterator[None]:
     """Temporarily override K4 MUL1 cross-family policy mode for matched A/B."""
-    global _POLICY_MODE
     if mode not in ("auto", "legacy"):
         raise ValueError(f"unsupported k4_mul1 policy mode: {mode!r}")
-    prev = _POLICY_MODE
-    _POLICY_MODE = mode
+    token = _POLICY_MODE.set(mode)
     try:
         yield
     finally:
-        _POLICY_MODE = prev
+        _POLICY_MODE.reset(token)
 
 
 @contextmanager
@@ -52,16 +55,13 @@ def k4_mul1_policy_override(
     decode: dict[str, Any] | None = None,
 ) -> Iterator[None]:
     """Temporarily override non-ERNIE K4 MUL1 policy fields for ablation probes."""
-    global _WS_POLICY_OVERRIDE, _DECODE_POLICY_OVERRIDE
-    prev_ws = _WS_POLICY_OVERRIDE
-    prev_dec = _DECODE_POLICY_OVERRIDE
-    _WS_POLICY_OVERRIDE = dict(ws) if ws is not None else None
-    _DECODE_POLICY_OVERRIDE = dict(decode) if decode is not None else None
+    tok_ws = _WS_POLICY_OVERRIDE.set(dict(ws) if ws is not None else None)
+    tok_dec = _DECODE_POLICY_OVERRIDE.set(dict(decode) if decode is not None else None)
     try:
         yield
     finally:
-        _WS_POLICY_OVERRIDE = prev_ws
-        _DECODE_POLICY_OVERRIDE = prev_dec
+        _WS_POLICY_OVERRIDE.reset(tok_ws)
+        _DECODE_POLICY_OVERRIDE.reset(tok_dec)
 
 
 @dataclass(frozen=True)
@@ -95,6 +95,10 @@ class K4Mul1WSPolicy:
     override_prerotate: bool | None = None
     # Optional activation CTA/SM override for block <= 32.
     act_ctas_per_sm_small_block: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.fused_fc1_act and not self.bidir_claim:
+            raise ValueError("K4Mul1WSPolicy: fused_fc1_act requires bidir_claim")
 
 
 @dataclass(frozen=True)
@@ -162,12 +166,13 @@ def _is_ernie55f_shape(
     codebook: str,
     activation: str,
     compact_weights: bool,
+    allow_compact: bool = False,
 ) -> bool:
     return (
         int(hidden_size) == 2048
         and int(intermediate_size) % 256 == 0
         and int(top_k) == 10
-        and not compact_weights
+        and (allow_compact or not compact_weights)
         and str(activation).strip().lower() == "situ"
         and str(codebook).strip().lower() == MUL1
         and int(tier0_bits) == 4
@@ -288,8 +293,10 @@ def resolve_k4_mul1_ws_policy(
             ),
         )
 
-    if _POLICY_MODE == "legacy":
+    if _POLICY_MODE.get() == "legacy":
         return K4Mul1WSPolicy()
+
+    ws_override = _WS_POLICY_OVERRIDE.get()
 
     # 2. GLM 5.3 Flash MUL1 (H=4096, I in {256, 384, 512, 640, 768, 1024, 2048},
     #    k=8, silu clamp=10, (3, 4)) — qualified on SM121 (SM120 handled below).
@@ -325,7 +332,7 @@ def resolve_k4_mul1_ws_policy(
             widen_fc1_from_128_to_192=widen_192,
             widen_fc2_from_128_to_256=True,
         )
-        return replace(pol, **_WS_POLICY_OVERRIDE) if _WS_POLICY_OVERRIDE else pol
+        return replace(pol, **ws_override) if ws_override else pol
 
     # 3. Hy4-flash MUL1 (H=1536, I in {256, 384, 768, 1536}, k=16,
     #    silu clamp=10, (4, 5)) — qualified on SM121 (SM120 handled below).
@@ -360,7 +367,7 @@ def resolve_k4_mul1_ws_policy(
             widen_fc1_from_128_to_192=widen_192,
             widen_fc2_from_128_to_256=True,
         )
-        return replace(pol, **_WS_POLICY_OVERRIDE) if _WS_POLICY_OVERRIDE else pol
+        return replace(pol, **ws_override) if ws_override else pol
 
     # 4. GLM 5.3 Flash MUL1 on SM120 (RTX PRO 6000 / RTX 5090, cc=(12, 0)).
     #    - TP1 (I >= 2048): 2*I=4096 FC1->global->act traffic exceeds L2, so
@@ -398,7 +405,7 @@ def resolve_k4_mul1_ws_policy(
             widen_fc1_from_128_to_192=widen_192,
             widen_fc2_from_128_to_256=True,
         )
-        return replace(pol, **_WS_POLICY_OVERRIDE) if _WS_POLICY_OVERRIDE else pol
+        return replace(pol, **ws_override) if ws_override else pol
 
     # 5. Hy4-flash MUL1 on SM120 (RTX PRO 6000 / RTX 5090, cc=(12, 0)).
     #    - I == 384 (TP4, odd multiple of 128): widen FC1 128 -> 192 (6 consumer
@@ -435,7 +442,7 @@ def resolve_k4_mul1_ws_policy(
             widen_fc2_from_128_to_256=True,
             act_ctas_per_sm_small_block=10,
         )
-        return replace(pol, **_WS_POLICY_OVERRIDE) if _WS_POLICY_OVERRIDE else pol
+        return replace(pol, **ws_override) if ws_override else pol
 
     return K4Mul1WSPolicy()
 
@@ -460,6 +467,9 @@ def resolve_k4_mul1_decode_policy(
         return K4Mul1DecodePolicy()
 
     # 1. ERNIE 5.5 Flash (preserve exact fc7e7a80 SASS on both SM120 & SM121).
+    #    Original W4A16MixedTrellisSM120K4Decode did not gate ernie_sm120 on
+    #    `not compact_weights` (unlike SM121 decode and WS), so compact ERNIE
+    #    shards on SM120 retain ernie55f_sm120 tuning.
     if _is_ernie55f_shape(
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
@@ -469,6 +479,7 @@ def resolve_k4_mul1_decode_policy(
         codebook=codebook,
         activation=activation,
         compact_weights=compact_weights,
+        allow_compact=(cc == (12, 0)),
     ):
         if cc == (12, 1):
             return K4Mul1DecodePolicy(
@@ -504,8 +515,10 @@ def resolve_k4_mul1_decode_policy(
             sm120_medm_direct_prerot=True,
         )
 
-    if _POLICY_MODE == "legacy":
+    if _POLICY_MODE.get() == "legacy":
         return K4Mul1DecodePolicy()
+
+    decode_override = _DECODE_POLICY_OVERRIDE.get()
 
     # 2. GLM 5.3 Flash MUL1: bits=(3, 4), H=4096, I in {256..2048}, k=8, silu clamp=10.
     #    Qualified on SM121 (SM120 deferred). static_persistent_dispatch=False so
@@ -535,7 +548,7 @@ def resolve_k4_mul1_decode_policy(
             rot_splits_m1=4,
             rot_splits_other=4,
         )
-        return replace(pol, **_DECODE_POLICY_OVERRIDE) if _DECODE_POLICY_OVERRIDE else pol
+        return replace(pol, **decode_override) if decode_override else pol
 
     # 3. Hy4-flash MUL1: bits=(4, 5), H=1536, I in {256, 384, 768, 1536}, k=16,
     #    silu clamp=10. Qualified on SM121 (SM120 deferred).
@@ -564,7 +577,7 @@ def resolve_k4_mul1_decode_policy(
             rot_splits_m1=3,
             rot_splits_other=1,
         )
-        return replace(pol, **_DECODE_POLICY_OVERRIDE) if _DECODE_POLICY_OVERRIDE else pol
+        return replace(pol, **decode_override) if decode_override else pol
 
     # 4. GLM 5.3 Flash MUL1 on SM120: admit (3, 4) MUL1 into W4A16MixedTrellisSM120K4Decode.
     #    max_bits=4 fits 4 pipeline stages at 3 CTAs/SM (beating 3 stages by +15..17%
@@ -597,7 +610,7 @@ def resolve_k4_mul1_decode_policy(
             sm120_medm_fc1_stages=3,
             sm120_medm_direct_prerot=False,
         )
-        return replace(pol, **_DECODE_POLICY_OVERRIDE) if _DECODE_POLICY_OVERRIDE else pol
+        return replace(pol, **decode_override) if decode_override else pol
 
     # 5. Hy4-flash MUL1 on SM120: tune W4A16MixedTrellisSM120K4Decode.
     #    Keep 4 pipeline stages @ 3 CTAs/SM + rot_splits_m1=3 (4 H128 blocks/CTA
@@ -630,7 +643,7 @@ def resolve_k4_mul1_decode_policy(
             sm120_medm_fc1_stages=2,
             sm120_medm_direct_prerot=False,
         )
-        return replace(pol, **_DECODE_POLICY_OVERRIDE) if _DECODE_POLICY_OVERRIDE else pol
+        return replace(pol, **decode_override) if decode_override else pol
 
     return K4Mul1DecodePolicy()
 
@@ -675,7 +688,7 @@ def resolve_k4_mul1_topk_sum_policy(
             pdl_disable_1warp=False,
         )
 
-    if _POLICY_MODE == "legacy":
+    if _POLICY_MODE.get() == "legacy":
         return K4Mul1TopKSumPolicy()
 
     return K4Mul1TopKSumPolicy()

@@ -574,17 +574,19 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             ws_policy.bidir_claim and self.ws_dynamic and not compact_weights
         )
         self.ws_stream_store = bool(ws_policy.stream_store and int(d.size_m) >= 1024)
+        if ws_policy.fused_fc1_act and not self.ws_bidir_claim:
+            raise ValueError("warp-specialized fused_fc1_act requires ws_bidir_claim")
         want_fused_fc1_act = bool(
             ws_policy.fused_fc1_act
-            and self.ws_dynamic
+            and self.ws_bidir_claim
             and not compact_weights
             and activations != "a8"
-            and tile_fc1 in (128, 256)
+            and (tile_fc1 == 256 if is_ernie55f_sm121 else tile_fc1 in (128, 256))
             and block == 64
             and int(self.intermediate_size) % tile_fc1 == 0
             and str(d.activation).strip().lower() in ("situ", "silu", "silu_post_clamp")
         )
-        self.ws_claim_state_words = 2 if (self.ws_bidir_claim or want_fused_fc1_act) else 0
+        self.ws_claim_state_words = 2 if self.ws_bidir_claim else 0
         self.ws_tiles = (tile_fc1, tile_fc2)
         self.ws_bits = (int(tier0.trellis_bits), int(tier1.trellis_bits))
         self.ws_max_bits = max(self.ws_bits)
@@ -696,6 +698,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             if fused_layout["smem_bytes"] + 1024 <= int(max_shared_mem):
                 self.ws_fused_fc1_act = True
                 self._ws_layout_fc1_fused = fused_layout
+        assert not self.ws_fused_fc1_act or self.ws_bidir_claim
 
         self._ws_set_phase(True)
         self.blocks_per_sm = 1
@@ -1463,8 +1466,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             slot = claim_base + (j % Int32(_CLAIM_SLOTS)) * Int32(4)
             if j >= nclaimed:
                 if ptid == Int32(0):
-                    fused_fc1 = is_fc1 and self.ws_fused_fc1_act
-                    if cutlass.const_expr(not self.ws_bidir_claim and not fused_fc1):
+                    if cutlass.const_expr(not self.ws_bidir_claim):
                         c = _atom_add_relaxed_gpu(counter_addr, Int32(1))
                         while found == Int32(0):
                             if c >= total_tiles:
@@ -1478,6 +1480,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                     c = _atom_add_relaxed_gpu(counter_addr, Int32(1))
                     else:
                         c = total_tiles
+                        fused_fc1 = is_fc1 and self.ws_fused_fc1_act
                         half_tiles = n_tiles // Int32(2)
                         if cutlass.const_expr(fused_fc1):
                             pending_up = ld_shared_i32_relaxed(
@@ -1499,21 +1502,15 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                     c = total_tiles
                                     found = Int32(1)
                                 else:
-                                    c_tile = raw_k
-                                    if cutlass.const_expr(self.ws_bidir_claim):
-                                        raw_rb = raw_k // pairs_per_rb
-                                        c_nt_base = raw_k - raw_rb * pairs_per_rb
-                                        half_rb = raw_rb >> Int32(1)
-                                        c_rb_map = cutlass.select_(
-                                            (raw_rb & Int32(1)) == Int32(0),
-                                            half_rb,
-                                            route_blocks_lim - Int32(1) - half_rb,
-                                        )
-                                        c_tile = c_rb_map * n_tiles + c_nt_base
-                                    elif cutlass.const_expr(fused_fc1):
-                                        raw_rb = raw_k // pairs_per_rb
-                                        c_nt_base = raw_k - raw_rb * pairs_per_rb
-                                        c_tile = raw_rb * n_tiles + c_nt_base
+                                    raw_rb = raw_k // pairs_per_rb
+                                    c_nt_base = raw_k - raw_rb * pairs_per_rb
+                                    half_rb = raw_rb >> Int32(1)
+                                    c_rb_map = cutlass.select_(
+                                        (raw_rb & Int32(1)) == Int32(0),
+                                        half_rb,
+                                        route_blocks_lim - Int32(1) - half_rb,
+                                    )
+                                    c_tile = c_rb_map * n_tiles + c_nt_base
                                     _crb, _cnt, _ccomb, c_tier, _local = self._ws_tile_meta(
                                         is_fc1, c_tile, *meta
                                     )

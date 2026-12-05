@@ -575,7 +575,8 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             token_major_rotation=False,
         )
         if (
-            (self.tier0.trellis_bits != 4 and self.tier1.trellis_bits != 4)
+            (self.tier0.trellis_bits, self.tier1.trellis_bits)
+            not in ((3, 4), (4, 2), (4, 3), (4, 4), (4, 5), (4, 6))
             or self.tier0.trellis_codebook not in (MCG, MUL1)
             or self.driver.moe_block_size != 8
             or self.driver.fc2.moe_block_size != 8

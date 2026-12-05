@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import contextvars
 import inspect
+import threading
+from types import SimpleNamespace
+
 import pytest
 
 from b12x.moe._shared.kernels.w4a16.k4_mul1_policy import (
@@ -11,6 +15,7 @@ from b12x.moe._shared.kernels.w4a16.k4_mul1_policy import (
     K4Mul1WSPolicy,
     get_k4_mul1_policy_mode,
     k4_mul1_policy_mode,
+    k4_mul1_policy_override,
     resolve_k4_mul1_decode_policy,
     resolve_k4_mul1_topk_sum_policy,
     resolve_k4_mul1_ws_policy,
@@ -503,3 +508,364 @@ def test_topk_sum_policy_preserves_ernie_and_leaves_others_default() -> None:
         full_rotation_output_dtype="bf16", coupled_hadamard=False,
         reply_format=0, row_addresses=False, capability=(12, 1),
     ) == K4Mul1TopKSumPolicy()
+
+
+@pytest.mark.parametrize("inter", (512, 768, 1024, 2048))
+def test_ernie55f_compact_sm120_decode_preserves_ernie_tuning(inter: int) -> None:
+    # Compact ERNIE 5.5 Flash MUL1 (4, 5) on SM120 decode retains ernie55f_sm120
+    # (matching pre-#278 fc7e7a80 W4A16MixedTrellisSM120K4Decode behavior).
+    p120 = resolve_k4_mul1_decode_policy(
+        hidden_size=2048,
+        intermediate_size=inter,
+        top_k=10,
+        tier0_bits=4,
+        tier1_bits=5,
+        codebook="mul1",
+        activation="situ",
+        has_swiglu_limit=False,
+        compact_weights=True,
+        full_rotation_output_dtype="fp32",
+        capability=(12, 0),
+    )
+    assert p120.profile_id == "ernie55f_sm120"
+    assert p120.is_ernie_sm120 and not p120.is_ernie_sm121
+    assert p120.enable_k4_decode
+    assert p120.sm120_persistent_stages == 3
+    assert p120.sm120_persistent_ctas_per_sm == (4 if inter >= 2048 else 3)
+    assert p120.sm120_rot_splits_m1 == (8 if inter >= 2048 else 4)
+    assert p120.sm120_rot_nanosleep == 16
+    assert p120.sm120_fc2_wait_nanosleep == 32
+    assert p120.sm120_medm_fc1_stages == 2
+    assert p120.sm120_medm_direct_prerot
+
+    # SM121 decode and WS prefill both gated ERNIE on `not compact_weights` in fc7e7a80.
+    assert resolve_k4_mul1_decode_policy(
+        hidden_size=2048,
+        intermediate_size=inter,
+        top_k=10,
+        tier0_bits=4,
+        tier1_bits=5,
+        codebook="mul1",
+        activation="situ",
+        has_swiglu_limit=False,
+        compact_weights=True,
+        full_rotation_output_dtype="bf16",
+        capability=(12, 1),
+    ) == K4Mul1DecodePolicy()
+    assert resolve_k4_mul1_ws_policy(
+        hidden_size=2048,
+        intermediate_size=inter,
+        top_k=10,
+        tier0_bits=4,
+        tier1_bits=5,
+        codebook="mul1",
+        activation="situ",
+        has_swiglu_limit=False,
+        compact_weights=True,
+        row_addresses=False,
+        ws_wire=False,
+        activations="a16",
+        capacity=2752,
+        block=64,
+        capability=(12, 0),
+    ) == K4Mul1WSPolicy()
+
+
+def test_ernie55f_compact_sm120_non_256_multiple_stays_default() -> None:
+    # I=384 is not a multiple of 256, matching fc7e7a80's `intermediate_size % 256 == 0`.
+    assert resolve_k4_mul1_decode_policy(
+        hidden_size=2048,
+        intermediate_size=384,
+        top_k=10,
+        tier0_bits=4,
+        tier1_bits=5,
+        codebook="mul1",
+        activation="situ",
+        has_swiglu_limit=False,
+        compact_weights=True,
+        full_rotation_output_dtype="fp32",
+        capability=(12, 0),
+    ) == K4Mul1DecodePolicy()
+
+
+def test_policy_mode_and_overrides_are_context_and_thread_local() -> None:
+    barrier = threading.Barrier(2)
+    results: dict[str, object] = {}
+    errors: list[BaseException] = []
+
+    def glmf_ws() -> K4Mul1WSPolicy:
+        return resolve_k4_mul1_ws_policy(
+            hidden_size=4096,
+            intermediate_size=1024,
+            top_k=8,
+            tier0_bits=3,
+            tier1_bits=4,
+            codebook="mul1",
+            activation="silu",
+            has_swiglu_limit=True,
+            compact_weights=False,
+            row_addresses=False,
+            ws_wire=False,
+            activations="a16",
+            capacity=2048,
+            block=64,
+            capability=(12, 1),
+        )
+
+    def glmf_dec() -> K4Mul1DecodePolicy:
+        return resolve_k4_mul1_decode_policy(
+            hidden_size=4096,
+            intermediate_size=1024,
+            top_k=8,
+            tier0_bits=3,
+            tier1_bits=4,
+            codebook="mul1",
+            activation="silu",
+            has_swiglu_limit=True,
+            compact_weights=False,
+            full_rotation_output_dtype="bf16",
+            capability=(12, 1),
+        )
+
+    def worker_legacy() -> None:
+        try:
+            with k4_mul1_policy_mode("legacy"):
+                barrier.wait(timeout=5.0)
+                results["legacy_mode"] = get_k4_mul1_policy_mode()
+                results["legacy_ws"] = glmf_ws()
+                barrier.wait(timeout=5.0)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def worker_override() -> None:
+        try:
+            with k4_mul1_policy_override(
+                ws={"fused_fc1_act": False},
+                decode={"wait_nanosleep": 32},
+            ):
+                barrier.wait(timeout=5.0)
+                results["override_mode"] = get_k4_mul1_policy_mode()
+                results["override_ws"] = glmf_ws()
+                results["override_dec"] = glmf_dec()
+                barrier.wait(timeout=5.0)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t1 = threading.Thread(target=worker_legacy)
+    t2 = threading.Thread(target=worker_override)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+    assert not errors, errors
+    assert results["legacy_mode"] == "legacy"
+    assert results["legacy_ws"] == K4Mul1WSPolicy()
+    assert results["override_mode"] == "auto"
+    assert results["override_ws"].profile_id == "glmf_mul1_sm121"
+    assert not results["override_ws"].fused_fc1_act
+    assert results["override_dec"].wait_nanosleep == 32
+
+    # Main thread remains completely unaffected.
+    assert get_k4_mul1_policy_mode() == "auto"
+    assert glmf_ws().fused_fc1_act
+    assert glmf_dec().wait_nanosleep == 64
+
+    # ContextVar isolation across separate contextvars.Context objects.
+    ctx_a = contextvars.Context()
+    ctx_b = contextvars.Context()
+    with k4_mul1_policy_mode("legacy"), k4_mul1_policy_override(ws={"stream_store": False}):
+        assert get_k4_mul1_policy_mode() == "legacy"
+        assert ctx_a.run(get_k4_mul1_policy_mode) == "auto"
+        assert ctx_a.run(glmf_ws).fused_fc1_act
+        assert ctx_b.run(glmf_dec).wait_nanosleep == 64
+
+
+def test_fused_fc1_act_requires_bidir_claim_in_policy_and_ws_kernel(monkeypatch) -> None:
+    with pytest.raises(ValueError, match="fused_fc1_act requires bidir_claim"):
+        K4Mul1WSPolicy(fused_fc1_act=True, bidir_claim=False)
+
+    with k4_mul1_policy_override(ws={"fused_fc1_act": True, "bidir_claim": False}):
+        with pytest.raises(ValueError, match="fused_fc1_act requires bidir_claim"):
+            resolve_k4_mul1_ws_policy(
+                hidden_size=4096,
+                intermediate_size=1024,
+                top_k=8,
+                tier0_bits=3,
+                tier1_bits=4,
+                codebook="mul1",
+                activation="silu",
+                has_swiglu_limit=True,
+                compact_weights=False,
+                row_addresses=False,
+                ws_wire=False,
+                activations="a16",
+                capacity=2048,
+                block=64,
+                capability=(12, 1),
+            )
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("cutlass")
+    from b12x.moe._shared.kernels.w4a16.kernel import W4A16FusedMoeKernel
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis_ws import W4A16MixedTrellisWSKernel
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_k: (12, 1))
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda *_a, **_k: SimpleNamespace(
+            multi_processor_count=48, shared_memory_per_block_optin=101376
+        ),
+    )
+
+    def make_ws_moe(
+        *,
+        num_experts: int,
+        hidden: int,
+        inter: int,
+        top_k: int,
+        bits: int,
+        activation: str,
+        swiglu_limit: float | None,
+    ) -> W4A16FusedMoeKernel:
+        return W4A16FusedMoeKernel(
+            size_m=2048,
+            hidden_size=hidden,
+            intermediate_size=inter,
+            num_experts=num_experts,
+            top_k=top_k,
+            activation=activation,
+            swiglu_limit=swiglu_limit,
+            apply_router_weight_on_input=False,
+            zero_fc2_output=False,
+            fc1_tile_n=128,
+            fc1_tile_k=64,
+            fc2_tile_n=128,
+            fc2_tile_k=64,
+            moe_block_size=64,
+            max_m_blocks=256,
+            element_dtype="fp16",
+            weight_layout="trellis_t256",
+            scale_format="e4m3_k32",
+            w13_layout="trellis_t256_proj",
+            trellis_bits=bits,
+            trellis_codebook="mul1",
+            intermediate_rotation=True,
+            full_rotation=True,
+            rotation_input_dtype="bf16",
+            workspace_sms=48,
+            schedule_whole_tiles=True,
+        )
+
+    # Even if policy has bidir_claim=True + fused_fc1_act=True, forcing ws_dynamic=False
+    # clears ws_bidir_claim and must be rejected rather than running an untested non-bidir path.
+    with k4_mul1_policy_override(ws={"force_dynamic_tiles": False, "bidir_claim": True, "fused_fc1_act": True}):
+        with pytest.raises(ValueError, match="fused_fc1_act requires ws_bidir_claim"):
+            W4A16MixedTrellisWSKernel(
+                driver=make_ws_moe(num_experts=4, hidden=4096, inter=1024, top_k=8, bits=3, activation="silu", swiglu_limit=10.0),
+                tier0=make_ws_moe(num_experts=2, hidden=4096, inter=1024, top_k=8, bits=3, activation="silu", swiglu_limit=10.0),
+                tier1=make_ws_moe(num_experts=2, hidden=4096, inter=1024, top_k=8, bits=4, activation="silu", swiglu_limit=10.0),
+                max_shared_mem=101376,
+                ws_tile_n=(256, 256),
+                dynamic_tiles=False,
+            )
+
+    # ERNIE SM121 keeps the tile_n == 256 requirement for fusion (never fuses at tile_fc1=128).
+    ernie_128 = W4A16MixedTrellisWSKernel(
+        driver=make_ws_moe(num_experts=4, hidden=2048, inter=1024, top_k=10, bits=4, activation="situ", swiglu_limit=None),
+        tier0=make_ws_moe(num_experts=2, hidden=2048, inter=1024, top_k=10, bits=4, activation="situ", swiglu_limit=None),
+        tier1=make_ws_moe(num_experts=2, hidden=2048, inter=1024, top_k=10, bits=5, activation="situ", swiglu_limit=None),
+        max_shared_mem=101376,
+        ws_tile_n=(128, 256),
+    )
+    assert ernie_128.ernie_sm121
+    assert not ernie_128.ws_fused_fc1_act
+
+    ernie_256 = W4A16MixedTrellisWSKernel(
+        driver=make_ws_moe(num_experts=4, hidden=2048, inter=1024, top_k=10, bits=4, activation="situ", swiglu_limit=None),
+        tier0=make_ws_moe(num_experts=2, hidden=2048, inter=1024, top_k=10, bits=4, activation="situ", swiglu_limit=None),
+        tier1=make_ws_moe(num_experts=2, hidden=2048, inter=1024, top_k=10, bits=5, activation="situ", swiglu_limit=None),
+        max_shared_mem=101376,
+        ws_tile_n=(256, 256),
+    )
+    assert ernie_256.ernie_sm121
+    assert ernie_256.ws_fused_fc1_act and ernie_256.ws_bidir_claim
+
+
+def test_k4_decode_explicit_tier_pair_guard_and_compact_ernie_sm120() -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("cutlass")
+    from b12x.moe._shared.kernels.w4a16.kernel import W4A16FusedMoeKernel
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis_k4 import (
+        W4A16MixedTrellisK4Decode,
+        W4A16MixedTrellisSM120K4Decode,
+    )
+
+    def make_dec_moe(
+        *,
+        num_experts: int,
+        hidden: int,
+        inter: int,
+        top_k: int,
+        bits: int,
+        activation: str,
+        sms: int,
+    ) -> W4A16FusedMoeKernel:
+        return W4A16FusedMoeKernel(
+            size_m=1,
+            hidden_size=hidden,
+            intermediate_size=inter,
+            num_experts=num_experts,
+            top_k=top_k,
+            activation=activation,
+            apply_router_weight_on_input=False,
+            zero_fc2_output=False,
+            fc1_tile_n=128,
+            fc1_tile_k=64,
+            fc2_tile_n=128,
+            fc2_tile_k=64,
+            moe_block_size=8,
+            max_m_blocks=32,
+            element_dtype="fp16",
+            weight_layout="trellis_t256",
+            scale_format="e4m3_k32",
+            w13_layout="trellis_t256_proj",
+            trellis_bits=bits,
+            trellis_codebook="mul1",
+            intermediate_rotation=True,
+            full_rotation=True,
+            rotation_input_dtype="bf16",
+            workspace_sms=sms,
+            schedule_whole_tiles=True,
+        )
+
+    # SM121 K4 decode rejects unsupported pairs even under direct construction / override.
+    for bad_b0, bad_b1 in ((6, 4), (2, 4), (5, 4), (3, 5), (3, 6), (2, 3), (5, 6)):
+        with pytest.raises(ValueError, match="W4A16MixedTrellisK4Decode"):
+            W4A16MixedTrellisK4Decode(
+                driver=make_dec_moe(num_experts=4, hidden=512, inter=256, top_k=2, bits=bad_b0, activation="silu", sms=48),
+                tier0=make_dec_moe(num_experts=2, hidden=512, inter=256, top_k=2, bits=bad_b0, activation="silu", sms=48),
+                tier1=make_dec_moe(num_experts=2, hidden=512, inter=256, top_k=2, bits=bad_b1, activation="silu", sms=48),
+            )
+
+    # SM121 K4 decode accepts the exact supported pair set.
+    for ok_b0, ok_b1 in ((3, 4), (4, 2), (4, 3), (4, 4), (4, 5), (4, 6)):
+        k4 = W4A16MixedTrellisK4Decode(
+            driver=make_dec_moe(num_experts=4, hidden=512, inter=256, top_k=2, bits=ok_b0, activation="silu", sms=48),
+            tier0=make_dec_moe(num_experts=2, hidden=512, inter=256, top_k=2, bits=ok_b0, activation="silu", sms=48),
+            tier1=make_dec_moe(num_experts=2, hidden=512, inter=256, top_k=2, bits=ok_b1, activation="silu", sms=48),
+        )
+        assert (k4.tier0.trellis_bits, k4.tier1.trellis_bits) == (ok_b0, ok_b1)
+
+    # Compact ERNIE SM120 decode resolves ernie_sm120=True for I=512/768 and False for I=384.
+    for inter, expect_ernie in ((384, False), (512, True), (768, True)):
+        k120 = W4A16MixedTrellisSM120K4Decode(
+            driver=make_dec_moe(num_experts=4, hidden=2048, inter=inter, top_k=10, bits=4, activation="situ", sms=188),
+            tier0=make_dec_moe(num_experts=2, hidden=2048, inter=inter, top_k=10, bits=4, activation="situ", sms=188),
+            tier1=make_dec_moe(num_experts=2, hidden=2048, inter=inter, top_k=10, bits=5, activation="situ", sms=188),
+            compact_weights=True,
+        )
+        assert k120.ernie_sm120 is expect_ernie
+        assert k120.decode_policy_profile == ("ernie55f_sm120" if expect_ernie else "default")

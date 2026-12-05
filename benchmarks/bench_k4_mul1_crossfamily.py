@@ -1141,9 +1141,11 @@ def run_bench(args, spec: FamilySpec, device: torch.device) -> dict[str, Any]:
 
 
 def run_ab(args, spec: FamilySpec, device: torch.device) -> dict[str, Any]:
-    """Matched interleaved A/B in a single session:
-    Arm A = fc7e7a80 control behavior (policy disabled via B12X_K4_MUL1_POLICY=legacy)
-    Arm B = candidate policy (B12X_K4_MUL1_POLICY=auto, or custom override).
+    """Matched interleaved A/B in a single session on candidate code:
+    Arm A = legacy policy mode (k4_mul1_policy_mode("legacy") on candidate code;
+            the separate cubin/SASS audit proves ERNIE/non-target invariance vs fc7e7a80)
+    Arm B = candidate policy mode (k4_mul1_policy_mode(args.cand_mode), default "auto",
+            optionally with k4_mul1_policy_override).
     """
     inter = args.intermediate or spec.full_intermediate_size
     if args.synthetic:
@@ -1638,7 +1640,7 @@ def main():
     parser.add_argument("--ws-dynamic", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     parser.add_argument("--ws-prerotate", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     parser.add_argument("--k4-decode-override", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
-    parser.add_argument("--cand-mode", default="auto", help="B12X_K4_MUL1_POLICY value for Arm B in ab mode")
+    parser.add_argument("--cand-mode", default="auto", help='k4_mul1_policy_mode value ("auto" or "legacy") for Arm B in ab mode')
     parser.add_argument("--ws-override-json", default=None, help="JSON dict overriding K4Mul1WSPolicy fields for Arm B")
     parser.add_argument("--decode-override-json", default=None, help="JSON dict overriding K4Mul1DecodePolicy fields for Arm B")
     parser.add_argument("--require-bitwise", action="store_true")
