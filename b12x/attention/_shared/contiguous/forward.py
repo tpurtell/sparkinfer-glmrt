@@ -49,6 +49,7 @@ from b12x.attention._shared.contiguous.pack_gqa import (
 )
 from b12x.attention._shared.contiguous.named_barrier import (
     NamedBarrierFwd,
+    sync_named_barrier,
 )
 from b12x.attention._shared.contiguous.tile_scheduler import (
     SingleTileScheduler,
@@ -456,7 +457,7 @@ class ContiguousAttentionForwardKernel:
         del tma_atom_O
         rO = cute.make_fragment_like(acc_O, self.dtype)
         rO.store(acc_O.load().to(self.dtype))
-        cute.arch.barrier(
+        sync_named_barrier(
             barrier_id=int(NamedBarrierFwd.Epilogue),
             number_of_threads=self.num_epilogue_threads,
         )
@@ -521,7 +522,7 @@ class ContiguousAttentionForwardKernel:
                 else (0, seqlen.offset_q)
             )
             mO_cur = cute.domain_offset((offset, 0), mO[None, None, head_idx])
-        cute.arch.barrier(
+        sync_named_barrier(
             barrier_id=int(NamedBarrierFwd.Epilogue),
             number_of_threads=self.num_epilogue_threads,
         )
@@ -1037,7 +1038,7 @@ class ContiguousAttentionForwardKernel:
                 load_V(src_idx=n_block, producer_state=kv_producer_state)
                 kv_producer_state.advance()
 
-            cute.arch.barrier(
+            sync_named_barrier(
                 barrier_id=int(NamedBarrierFwd.PFull),
                 number_of_threads=self.num_threads,
             )
@@ -1404,7 +1405,7 @@ class ContiguousAttentionForwardKernel:
                 batch_idx,
             )
 
-            cute.arch.barrier(
+            sync_named_barrier(
                 barrier_id=int(NamedBarrierFwd.PFull),
                 number_of_threads=self.num_threads,
             )
