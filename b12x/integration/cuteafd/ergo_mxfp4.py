@@ -380,21 +380,26 @@ class _EpilogueMixin:
                 r = Int32(it * rows_per_pass) + tidx // Int32(8)
                 if r < live and r < Int32(self.tile_m):
                     j0 = (tidx % Int32(8)) * Int32(4)
-                    col = Int64(n0) + Int64(j0)
-                    values = cute.make_rmem_tensor((4,), Float32)
-                    for j in cutlass.range_constexpr(4):
-                        v = ld_shared_f32(epi_smem + (r * Int32(self.tile_n) + j0 + Int32(j)) * Int32(4))
-                        if const_expr(self.up):
-                            v = cutlass.max(Float32(BFloat16(v)), Float32(0))
-                            v = Float32(BFloat16(v * v))
-                        values[j] = v
                     grouped = first + Int64(r)
                     mask = Uint32(255) << Uint32((lane // Int32(8)) * Int32(8))
-                    if const_expr(self.up):
-                        _pack_quad(values, out, out_sf, grouped, col, self.n, mask)
-                    else:
-                        pair = Int64(ld_shared_i32(pair_smem + r * Int32(4)))
-                        self.writer.store(values, _view(out), pair, col, lane, mask)
+                    for g32 in cutlass.range_constexpr(self.tile_n // 32):
+                        col_local = Int32(32 * g32) + j0
+                        col = Int64(n0) + Int64(col_local)
+                        # Uniform across each 8-lane (32-column) shuffle group since n, n0, and 32*g32 are multiples of 32.
+                        if const_expr(self.n % self.tile_n == 0) or col < Int64(self.n):
+                            values = cute.make_rmem_tensor((4,), Float32)
+                            for j in cutlass.range_constexpr(4):
+                                v = ld_shared_f32(
+                                    epi_smem + (r * Int32(self.tile_n) + col_local + Int32(j)) * Int32(4))
+                                if const_expr(self.up):
+                                    v = cutlass.max(Float32(BFloat16(v)), Float32(0))
+                                    v = Float32(BFloat16(v * v))
+                                values[j] = v
+                            if const_expr(self.up):
+                                _pack_quad(values, out, out_sf, grouped, col, self.n, mask)
+                            else:
+                                pair = Int64(ld_shared_i32(pair_smem + r * Int32(4)))
+                                self.writer.store(values, _view(out), pair, col, lane, mask)
         elif const_expr(self.up):
             ring_sf = epi_smem + Int32(self.tile_m * (self.tile_n // 2))
             if warp_active:

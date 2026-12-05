@@ -97,6 +97,8 @@ def _ld_global_nc_u16_l2hint(base_ptr: Int64, cache_policy: Uint64, *, loc=None,
 
 class ErgoTpCombine(PartialReader):
     def __init__(self, width, topk, format):
+        if width != 8192:
+            raise ValueError(f"ErgoTpCombine is specialized for hidden width 8192, got {width}")
         super().__init__(width, topk, format)
         # Match each format's per-pass width to a single 16-byte (v4.u32) global load.
         self.elems_per_pass = 8 if self.format == "bf16" else (16 if self.format == "fp8" else 32)

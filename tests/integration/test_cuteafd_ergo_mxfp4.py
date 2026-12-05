@@ -118,6 +118,183 @@ def test_checkpoint_projections(checkpoint, width, begin, input_format):
         ids[permutation[0].item(), 0] = local[repeats[permutation[0]], 0].item()
 
 
+def _concentrated_route_ids(expert0_routes: int, total_rows: int) -> torch.Tensor:
+    flat = torch.ones(total_rows * 8, dtype=torch.int32)
+    flat[:expert0_routes] = 0
+    return flat.view(total_rows, 8)
+
+
+@pytest.mark.parametrize("width,begin", [(96, 3424), (32, 3424)])
+def test_checkpoint_concentrated_narrow_widths(checkpoint, width, begin):
+    """Exercise partial half-tile widths (w=96, w=32) across sparse, mid (>=17), and wide (>=129) buckets."""
+    device = require_b12x()
+    from b12x.integration.cuteafd.ergo_mxfp4 import compile_ergo_mxfp4_partials_aot
+
+    read, prefix, x, experts, _, _, _ = checkpoint
+    assert len(experts) >= 2
+    planes = _weights(read, prefix, experts, begin, width)
+    encoded = _encode(x, "fp8")
+    x_dec = _decode(encoded, "fp8", 8192).bfloat16()
+    on_device = tuple(t.to(device) for t in planes)
+
+    # Cover bucket 1 (mid: 17..96) with a trailing expert, bucket 2 (97..128),
+    # bucket 3 (wide: 129..192) with a trailing expert, and wide ending at the final scratch row.
+    cases = [
+        _concentrated_route_ids(24, 4),    # 24 routes to e0 (mid) + 8 routes to e1 (next grouped rows)
+        _concentrated_route_ids(100, 14),  # 100 routes to e0 (bucket 2) + 12 routes to e1
+        _concentrated_route_ids(136, 19),  # 136 routes to e0 (wide) + 16 routes to e1
+        _concentrated_route_ids(136, 17),  # 136 routes to e0 ending at the exact scratch boundary
+    ]
+
+    for format in ("bf16", "fp8", "nvfp4"):
+        program = compile_ergo_mxfp4_partials_aot(slice_width=width, input_format="fp8", format=format)
+        for route_ids in cases:
+            m = route_ids.shape[0]
+            repeats = torch.arange(m) % len(x)
+            source = encoded[repeats].to(device)
+            ids_dev = route_ids.to(device=device, dtype=torch.int32)
+            mapped = torch.arange(m, dtype=torch.int32, device=device).view(torch.uint32)
+            scratch = torch.full((program.scratch_bytes(m)["scratch"],), 0xA5, dtype=torch.uint8, device=device)
+            expected = _reference(x_dec[repeats], route_ids, planes)
+            wanted = _encode(expected, format)
+            output = torch.empty_like(wanted, device=device)
+
+            program.launch(source, ids_dev, *on_device, mapped, output, scratch, scalars=(m, m))
+            observed = _decode(output.cpu(), format, 8192)
+            oracle = _decode(wanted, format, 8192)
+            assert torch.isfinite(observed).all() and (observed != 0).any()
+            live_rows = oracle.abs().amax(dim=-1) > 0
+            assert live_rows.any()
+            if (~live_rows).any():
+                assert (observed[~live_rows] == 0).all()
+            min_cos = 0.999 if format != "nvfp4" else 0.995
+            assert torch.nn.functional.cosine_similarity(
+                observed[live_rows], oracle[live_rows], dim=-1).amin() > min_cos
+
+            # Verify bitwise spec == decode invariance on representative rows (including trailing expert rows).
+            one = torch.empty_like(output[:1])
+            for r in sorted({0, m // 2, m - 1}):
+                program.launch(source, ids_dev, *on_device, mapped[r:r + 1], one, scratch, scalars=(1, m))
+                assert torch.equal(one, output[r:r + 1])
+
+
+def test_smem_fp32_up_epilogue_partial_64_col_tile(checkpoint):
+    """Directly verify _EpilogueMixin's FP32 SMEM up epilogue guards col < n on a 64-col tile with w=96."""
+    import cuda.bindings.driver as cuda
+    import cutlass.cute as cute
+    from cutlass import Int32, Int64, Uint8
+
+    device = require_b12x()
+    from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
+    from b12x.integration.cuteafd.ergo_mxfp4 import (
+        EXPERTS,
+        HIDDEN,
+        TOPK,
+        ErgoMxfp4Partials,
+        _TiledMxfp4Projection,
+        _aligned,
+        _tiles,
+        _view,
+    )
+    from b12x.integration.cuteafd._fp8_moe_kernels import META_HEAD
+    from b12x.moe._shared.kernels.w4a16.expert_partial import PartialWriter
+
+    width, begin = 96, 3424
+    read, prefix, x, experts, _, _, _ = checkpoint
+    up, us, _, _ = _weights(read, prefix, experts, begin, width)
+    encoded = _encode(x, "fp8")
+    x_dec = _decode(encoded, "fp8", 8192).bfloat16()
+
+    class _SmemFp32UpProbe:
+        def __init__(self):
+            self.partials = ErgoMxfp4Partials(width, "fp8", "bf16", max_rows=32)
+            # warp_cols = 64 // 4 = 16 < 32 forces smem_fp32_epi=True on a 64-col tile where 96 % 64 == 32.
+            self.proj = _TiledMxfp4Projection(
+                k=HIDDEN, n=width, up=True, writer=PartialWriter(HIDDEN, "bf16"),
+                tile_m=32, tile_n=64, k_block=256, stages=2,
+                bucket_lo=1, bucket_hi=2, warp_m_cnt=1, warp_n_cnt=4,
+                use_l2_evict=True, evict_out=True, preload_up_sfb=True,
+            )
+            assert self.proj.smem_fp32_epi is True
+
+        @cute.jit
+        def __call__(self, x_ptr: cute.Pointer, ids_ptr: cute.Pointer, up_ptr: cute.Pointer,
+                     us_ptr: cute.Pointer, row_map: cute.Pointer, act_out: cute.Pointer,
+                     act_sf_out: cute.Pointer, indices_out: cute.Pointer, scratch: cute.Pointer,
+                     region_rows: Int32, rows: Int32, stream: cuda.CUstream):
+            pairs = region_rows * Int32(TOPK)
+            at = Int64(scratch.toint())
+            meta = cute.make_ptr(Int32, at, cute.AddressSpace.gmem, assumed_align=16)
+            at += _aligned(Int64(META_HEAD + 3 * EXPERTS + _tiles(32 * TOPK)) * Int64(4))
+            compact = cute.make_ptr(Int32, at, cute.AddressSpace.gmem, assumed_align=16)
+            at += _aligned(Int64(pairs) * Int64(4))
+            packed = cute.make_ptr(Uint8, at, cute.AddressSpace.gmem, assumed_align=16)
+            at += _aligned(Int64(region_rows) * Int64(HIDDEN // 2))
+            scales = cute.make_ptr(Uint8, at, cute.AddressSpace.gmem, assumed_align=16)
+            self.partials.prep(ids_ptr, row_map, meta, indices_out, compact, region_rows, rows, stream)
+            self.partials.quantize_input(x_ptr, _view(row_map), packed, scales, rows).launch(
+                grid=(HIDDEN // 512, region_rows, 1), block=(128, 1, 1), stream=stream)
+            self.proj(packed, scales, up_ptr, us_ptr, meta, indices_out, act_out, act_sf_out, Int32(4), stream)
+
+    probe = _SmemFp32UpProbe()
+    program = compile_program(
+        probe,
+        name="ergo_mxfp4_smem_fp32_up_w96_probe",
+        operands=(
+            Operand("x", torch.uint8, "[rows,8448]"),
+            Operand("ids", torch.int32, "[rows,8]", align=4),
+            Operand("up", torch.uint8, f"[256,{width},4096]"),
+            Operand("up_scale", torch.uint8, f"[256,{width},256]"),
+            Operand("row_map", torch.uint32, "[region_rows]", align=4),
+            Operand("act_out", torch.uint8, f"[pairs,{width // 2}]", "out"),
+            Operand("act_sf_out", torch.uint8, f"[pairs,{width // 32}]", "out", align=1),
+            Operand("indices_out", torch.int32, "[pairs]", "out", align=16),
+            Operand("scratch", torch.uint8, "[scratch_bytes]", "scratch"),
+        ),
+        scalars=(Scalar("region_rows"), Scalar("rows")),
+        key=("smem_fp32_up_probe", width),
+        geometry=dict(width=width),
+    )
+
+    m = 3  # 24 routes all to expert 0 (>= 17 -> bucket 1)
+    pairs = m * 8
+    repeats = torch.arange(m) % len(x)
+    source = encoded[repeats].to(device)
+    route_ids = torch.zeros((m, 8), dtype=torch.int32, device=device)
+    mapped = torch.arange(m, dtype=torch.int32, device=device).view(torch.uint32)
+    scratch = torch.zeros(1 << 20, dtype=torch.uint8, device=device)
+    indices_out = torch.empty((pairs,), dtype=torch.int32, device=device)
+
+    # 1. Sentinel tail rows prove columns 96..127 do not overwrite subsequent rows.
+    act_padded = torch.full((pairs + 4, width // 2), 0xA5, dtype=torch.uint8, device=device)
+    act_sf_padded = torch.full((pairs + 4, width // 32), 0xA5, dtype=torch.uint8, device=device)
+    program.launch(source, route_ids, up.to(device), us.to(device), mapped,
+                   act_padded, act_sf_padded, indices_out, scratch, scalars=(m, m))
+    torch.cuda.synchronize()
+    assert (act_padded[pairs:] == 0xA5).all()
+    assert (act_sf_padded[pairs:] == 0xA5).all()
+
+    x_q = _oracle_quant(x_dec[repeats])[2].float()
+    u_ref = (x_q @ dequant(up[0], us[0]).float().T).bfloat16()
+    act_ref_by_row = _oracle_quant(u_ref.relu().square())[2].float()
+    row_src = indices_out.cpu().long() // 8
+    act_ref = act_ref_by_row[row_src]
+    act_obs = dequant(act_padded[:pairs].cpu(), act_sf_padded[:pairs].cpu()).float()
+    assert torch.isfinite(act_obs).all() and (act_obs != 0).any()
+    assert torch.nn.functional.cosine_similarity(act_obs, act_ref, dim=-1).amin() > 0.999
+
+    # 2. Exact-sized buffers catch any OOB write past row pairs-1 under compute-sanitizer.
+    act_exact = torch.empty((pairs, width // 2), dtype=torch.uint8, device=device)
+    act_sf_exact = torch.empty((pairs, width // 32), dtype=torch.uint8, device=device)
+    indices_exact = torch.empty((pairs,), dtype=torch.int32, device=device)
+    program.launch(source, route_ids, up.to(device), us.to(device), mapped,
+                   act_exact, act_sf_exact, indices_exact, scratch, scalars=(m, m))
+    torch.cuda.synchronize()
+    act_exact_obs = dequant(act_exact.cpu(), act_sf_exact.cpu()).float()
+    act_exact_ref = act_ref_by_row[indices_exact.cpu().long() // 8]
+    assert torch.nn.functional.cosine_similarity(act_exact_obs, act_exact_ref, dim=-1).amin() > 0.999
+
+
 def _routed_reference(parts, scale, ids, gamma):
     value = parts[0]
     for rank in parts[1:]:

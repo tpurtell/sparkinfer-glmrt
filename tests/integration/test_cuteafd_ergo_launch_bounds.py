@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from b12x.integration.cuteafd import ergo_attention, ergo_mxfp4, ergo_residual
+from b12x.integration.cuteafd import ergo_attention, ergo_mxfp4, ergo_residual, ergo_tp
 
 
 @pytest.mark.parametrize("wrapper,pointers,extra", [
@@ -58,3 +58,17 @@ def test_shared_reply_imports_canonical_tp_scale_helper():
 
     assert expert_reply._ue8m0_scale is _tp_partials._ue8m0_scale
     assert ergo_mxfp4._ue8m0_scale is _tp_partials._ue8m0_scale
+
+
+@pytest.mark.parametrize("fmt,expected_passes", [("bf16", 4), ("fp8", 2), ("nvfp4", 1)])
+def test_ergo_tp_combine_accepts_hidden_8192(fmt, expected_passes):
+    op = ergo_tp.ErgoTpCombine(8192, 8, fmt)
+    assert op.width == 8192
+    assert op.passes == expected_passes
+
+
+@pytest.mark.parametrize("bad_width", [128, 4096, 16384])
+@pytest.mark.parametrize("fmt", ["bf16", "fp8", "nvfp4"])
+def test_ergo_tp_combine_rejects_unsupported_hidden_width(bad_width, fmt):
+    with pytest.raises(ValueError, match="8192"):
+        ergo_tp.ErgoTpCombine(bad_width, 8, fmt)
