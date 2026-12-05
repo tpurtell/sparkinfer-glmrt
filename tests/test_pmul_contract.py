@@ -248,3 +248,72 @@ def test_manifest_validation_positive_and_negative():
     tuple_entry["pointers"] = [(p["name"], p["dtype"], p["shape"], p["role"]) for p in base["pointers"]]
     tuple_entry["scalars"] = [(s["name"], s["type"]) for s in base["scalars"]]
     assert pc.validate_manifest_entry(tuple_entry) == (pc.Role.RTX, pc.Schedule.DECODE, pc.Stage.A16)
+
+
+def test_manifest_validation_rejects_json_type_confusion():
+    decode_base = _manifest_entry(pc.Role.RTX, pc.Schedule.DECODE, pc.Stage.A16)
+    segments_base = _manifest_entry(pc.Role.RTX, pc.Schedule.SEGMENTS, pc.Stage.A16)
+
+    # bool/int/float confusion in geometry must fail closed despite Python == equality.
+    geom_mutations = [
+        (decode_base, "abi_version", True),
+        (decode_base, "abi_version", 1.0),
+        (decode_base, "fc1_passes", True),
+        (decode_base, "row_addresses", 0),
+        (decode_base, "row_addresses", 0.0),
+        (segments_base, "row_addresses", 1),
+        (segments_base, "row_addresses", 1.0),
+        (decode_base, "max_rows", 64.0),
+        (decode_base, "max_groups", 1024.0),
+        (decode_base, "group_rows", 16.0),
+        (decode_base, "sm", 120.0),
+        (decode_base, "role", pc.Role.RTX),
+    ]
+    for template, key, bad_val in geom_mutations:
+        bad = copy.deepcopy(template)
+        bad["geometry"][key] = bad_val
+        with pytest.raises(ValueError, match="geometry mismatch"):
+            pc.validate_manifest_entry(bad)
+
+    # capacity_rows float / bool confusion rejected.
+    for bad_cap in (64.0, True):
+        bad = copy.deepcopy(decode_base)
+        bad["capacity_rows"] = bad_cap
+        with pytest.raises(ValueError, match="capacity_rows"):
+            pc.validate_manifest_entry(bad)
+
+    # scratch_bytes_at_capacity float / bool confusion rejected.
+    for bad_scratch_val in (float(decode_base["scratch_bytes_at_capacity"]["intermediate"]), True, False):
+        bad = copy.deepcopy(decode_base)
+        bad["scratch_bytes_at_capacity"]["intermediate"] = bad_scratch_val
+        with pytest.raises(ValueError, match="scratch_bytes_at_capacity"):
+            pc.validate_manifest_entry(bad)
+    for bad_scratch_val in (float(decode_base["scratch_bytes_at_capacity"]["fc2"]), True):
+        bad = copy.deepcopy(decode_base)
+        bad["scratch_bytes_at_capacity"]["fc2"] = bad_scratch_val
+        with pytest.raises(ValueError, match="scratch_bytes_at_capacity"):
+            pc.validate_manifest_entry(bad)
+
+    # String-subclass or conflicting scalar type/ctype rejected.
+    class _StrSub(str):
+        pass
+
+    bad = copy.deepcopy(decode_base)
+    bad["name"] = _StrSub(bad["name"])
+    with pytest.raises(ValueError):
+        pc.validate_manifest_entry(bad)
+
+    bad = copy.deepcopy(decode_base)
+    bad["pointers"][0]["dtype"] = _StrSub(bad["pointers"][0]["dtype"])
+    with pytest.raises(ValueError, match="pointer"):
+        pc.validate_manifest_entry(bad)
+
+    bad = copy.deepcopy(decode_base)
+    bad["scalars"][0]["type"] = _StrSub(bad["scalars"][0]["type"])
+    with pytest.raises(ValueError, match="scalar"):
+        pc.validate_manifest_entry(bad)
+
+    bad = copy.deepcopy(decode_base)
+    bad["scalars"][0]["ctype"] = "int64"
+    with pytest.raises(ValueError, match="scalar"):
+        pc.validate_manifest_entry(bad)

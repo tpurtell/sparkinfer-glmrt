@@ -17,12 +17,6 @@ import struct
 import subprocess
 import tempfile
 
-import torch
-from b12x._lib.aot_target import describe_target
-from b12x.integration.cuteafd._common import exportable_compilation, validate_exported_header
-from b12x.integration.cuteafd.pmul import pmul_export_programs
-from b12x.integration.cuteafd.pmul_contract import Role, validate_manifest_entry
-
 
 def _cuda_images(data: bytes) -> list[tuple[int, int, bytes]]:
     """Extract embedded little-endian ELF64 CUDA cubins ``(offset, flags, cubin)``."""
@@ -86,12 +80,13 @@ def audit_object_resources(
                 text=True,
                 stderr=subprocess.STDOUT,
             )
+            image_records: list[dict[str, object]] = []
             current: dict[str, object] | None = None
             for line in out.splitlines():
                 m_fn = re.search(r"Function\s+([^:]+):", line)
                 if m_fn:
                     if current is not None:
-                        records.append(current)
+                        image_records.append(current)
                     current = {
                         "function": m_fn.group(1).strip(),
                         "image_index": idx,
@@ -107,9 +102,18 @@ def audit_object_resources(
                     if cm:
                         current["const0"] = int(cm.group(1))
             if current is not None:
-                records.append(current)
-    if not records:
-        raise RuntimeError(f"{obj_path}: cuobjdump returned no kernel resource records")
+                image_records.append(current)
+            if not image_records:
+                raise RuntimeError(
+                    f"{obj_path}: cuobjdump returned no kernel resource records for cubin image {idx}"
+                )
+            for rec in image_records:
+                missing = [f for f in ("reg", "stack", "shared", "local") if f not in rec]
+                if missing:
+                    raise RuntimeError(
+                        f"{obj_path}: cubin image {idx} function {rec['function']!r} missing resource fields {missing}"
+                    )
+            records.extend(image_records)
     return records, total_cubin_bytes, cubin_sha256s
 
 
@@ -132,6 +136,11 @@ def main() -> None:
     args = parser.parse_args()
 
     import cutlass
+    import torch
+    from b12x._lib.aot_target import describe_target
+    from b12x.integration.cuteafd._common import exportable_compilation, validate_exported_header
+    from b12x.integration.cuteafd.pmul import pmul_export_programs
+    from b12x.integration.cuteafd.pmul_contract import Role, validate_manifest_entry
 
     role = Role.RTX if args.arch == "120" else Role.SPARK
     describe_target(int(args.arch))
@@ -185,7 +194,8 @@ def main() -> None:
         programs_list.append(entry)
         total_cubin += cubin_bytes
         total_obj += len(obj_bytes)
-        assert not torch.cuda.is_initialized(), "unexpected live CUDA initialization"
+        if torch.cuda.is_initialized():
+            raise RuntimeError(f"{name}: unexpected live CUDA initialization")
         print(
             f"  OK {name}: cubin={cubin_bytes}B obj={len(obj_bytes)}B "
             + ", ".join(

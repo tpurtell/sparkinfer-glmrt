@@ -53,6 +53,49 @@ DEFAULT_SNAPSHOT = (
 )
 
 
+def _require(cond: object, msg: str) -> None:
+    """Fail-closed qualification check immune to ``python -O`` / ``PYTHONOPTIMIZE``."""
+    if not cond:
+        raise RuntimeError(msg)
+
+
+def _require_non_optimized() -> None:
+    """Fail closed when invoked under ``python -O`` or ``PYTHONOPTIMIZE``."""
+    _require(
+        __debug__,
+        "qualify_kimi_pmul_k1p5_sm121.py refuses to run under python -O / PYTHONOPTIMIZE",
+    )
+
+
+def _measure_pytorch_cuda_allocator(fn) -> dict[str, int]:
+    """Measure PyTorch CUDA caching-allocator activity across ``fn()`` (PyTorch-only)."""
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_stats()
+    fn()
+    torch.cuda.synchronize()
+    after = torch.cuda.memory_stats()
+    return {
+        "alloc_count_delta": (
+            int(after["allocation.all.allocated"])
+            - int(before["allocation.all.allocated"])
+        ),
+        "alloc_bytes_delta": (
+            int(after["allocated_bytes.all.allocated"])
+            - int(before["allocated_bytes.all.allocated"])
+        ),
+        "net_live_bytes_delta": (
+            int(after["allocated_bytes.all.current"])
+            - int(before["allocated_bytes.all.current"])
+        ),
+        "active_bytes_peak": int(after["active_bytes.all.peak"]),
+        "active_bytes_peak_delta": (
+            int(after["active_bytes.all.peak"])
+            - int(before["active_bytes.all.current"])
+        ),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Independent Pure-FP32 Oracle (FORMAT.md 94f7b9e; zero shared kernel math)
 # ---------------------------------------------------------------------------
@@ -127,13 +170,13 @@ def verify_pmul1x_table() -> tuple[np.ndarray, np.ndarray]:
         + ((a >> 24) & 0xFF).astype(np.int32)
         - 510
     )
-    assert (int(even.min()), int(even.max())) == (-510, 502)
-    assert (int(odd.min()), int(odd.max())) == (-510, 492)
+    _require((int(even.min()), int(even.max())) == (-510, 502), "unexpected PMUL1x even table range")
+    _require((int(odd.min()), int(odd.max())) == (-510, 492), "unexpected PMUL1x odd table range")
     packed = np.stack([even, odd], axis=1).astype("<i2")
     digest = hashlib.sha256(packed.tobytes()).hexdigest()
-    assert digest == PMUL_TABLE_SHA256, f"table digest mismatch: {digest}"
+    _require(digest == PMUL_TABLE_SHA256, f"table digest mismatch: {digest}")
     c_val = struct.unpack("<e", struct.pack("<H", PMUL_SCALE_F16_BITS))[0]
-    assert c_val == PMUL_SCALE
+    _require(c_val == PMUL_SCALE, f"PMUL scale mismatch: {c_val} != {PMUL_SCALE}")
     return even, odd
 
 
@@ -149,7 +192,7 @@ def _get_table() -> tuple[np.ndarray, np.ndarray]:
 
 def oracle_decode_k1p5_tiles(data: bytes) -> np.ndarray:
     """Bit-by-bit independent K1.5 tile decoder per FORMAT.md 94f7b9e -> FP32 [T, 16, 16]."""
-    assert len(data) % TILE_BYTES == 0
+    _require(len(data) % TILE_BYTES == 0, f"tile data length {len(data)} not divisible by {TILE_BYTES}")
     even_tbl, odd_tbl = _get_table()
     u32 = np.frombuffer(data, dtype="<u4").reshape(-1, 12)
     bits = ((u32[:, :, None] >> np.arange(31, -1, -1, dtype=np.uint32)) & 1).reshape(-1, 384)
@@ -170,7 +213,7 @@ def oracle_decode_k1p5_tiles(data: bytes) -> np.ndarray:
 
 def hadamard128_np(values: np.ndarray, axis: int = -1) -> np.ndarray:
     x = np.moveaxis(np.asarray(values, dtype=np.float32), axis, -1)
-    assert x.shape[-1] % 128 == 0
+    _require(x.shape[-1] % 128 == 0, f"hadamard128 last dim {x.shape[-1]} not divisible by 128")
     shape = x.shape
     x = x.copy().reshape(-1, 128)
     w = 1
@@ -204,7 +247,7 @@ def oracle_reconstruct_unit(
 
 def fp8_k32_encode(values_f32: np.ndarray) -> np.ndarray:
     x = np.asarray(values_f32, dtype=np.float32)
-    assert x.ndim == 2 and x.shape[1] % 32 == 0
+    _require(x.ndim == 2 and x.shape[1] % 32 == 0, f"fp8_k32_encode invalid shape {x.shape}")
     blocks = x.reshape(x.shape[0], -1, 32)
     maximum = np.maximum(np.max(np.abs(blocks), axis=-1), np.float32(1e-4))
     scale_bits = (maximum * np.float32(1.0 / 448.0)).view(np.uint32)
@@ -284,21 +327,21 @@ def authenticate_layer001(snapshot: Path) -> dict[str, object]:
         "experts/exlr8-layer-001.k1p5.safetensors",
     ):
         p = snapshot / rel
-        assert p.exists(), f"missing {p}"
+        _require(p.exists(), f"missing {p}")
         expected = sums[rel]
         # Verify blob symlink name AND sidecar hash file agree, plus compute SHA256 of index.
         sidecar_parts = (snapshot / "hashes" / (Path(rel).name + ".sha256")).read_text().strip().split()
         sidecar = sidecar_parts[0]
-        assert sidecar == expected, f"hash file disagrees with SHA256SUMS for {rel}"
+        _require(sidecar == expected, f"hash file disagrees with SHA256SUMS for {rel}")
         if len(sidecar_parts) >= 2:
-            assert p.stat().st_size == int(sidecar_parts[1]), f"size mismatch for {rel}"
+            _require(p.stat().st_size == int(sidecar_parts[1]), f"size mismatch for {rel}")
         if rel.endswith(".index.safetensors"):
             actual = hashlib.sha256(p.read_bytes()).hexdigest()
-            assert actual == expected, f"index SHA256 mismatch: {actual} != {expected}"
+            _require(actual == expected, f"index SHA256 mismatch: {actual} != {expected}")
         else:
-            assert p.stat().st_size == 65536 + 3 * 1849688064, f"unexpected k1p5 size: {p.stat().st_size}"
+            _require(p.stat().st_size == 65536 + 3 * 1849688064, f"unexpected k1p5 size: {p.stat().st_size}")
             if p.is_symlink():
-                assert p.readlink().name == expected, f"HF blob OID mismatch: {p.readlink().name} != {expected}"
+                _require(p.readlink().name == expected, f"HF blob OID mismatch: {p.readlink().name} != {expected}")
         info[rel] = {"sha256": expected, "bytes": p.stat().st_size}
     return info
 
@@ -336,7 +379,7 @@ class RealLayerSubset:
             2: idx.array("k1p5.down.sv_block"),
         }
         self.neg_su_block_count = int((blk_arrays[0] < 0).sum() + (blk_arrays[1] < 0).sum())
-        assert self.neg_su_block_count > 0, "expected real negative su_block scales"
+        _require(self.neg_su_block_count > 0, "expected real negative su_block scales")
 
         # Compute exact quantized arena size (all payloads + channel + block scales).
         # Optional >4 GiB base padding for 64-bit addressing qualification.
@@ -361,7 +404,7 @@ class RealLayerSubset:
                 for u in units:
                     for p, pname in enumerate(("gate", "up", "down")):
                         off, length = map(int, index_arr[e, p, u])
-                        assert length == UNIT_BYTES
+                        _require(length == UNIT_BYTES, f"unexpected unit length {length} != {UNIT_BYTES}")
                         self.max_file_offset = max(self.max_file_offset, off + length)
                         f.seek(off)
                         payload = f.read(length)
@@ -369,7 +412,7 @@ class RealLayerSubset:
                         blk = blk_arrays[p][e]
                         got_ck = xxhash64_py(payload + ch.tobytes() + blk.tobytes())
                         want_ck = int(ck_arr[e, p, u])
-                        assert got_ck == want_ck, f"XXH64 mismatch e={e} p={pname} u={u}"
+                        _require(got_ck == want_ck, f"XXH64 mismatch e={e} p={pname} u={u}")
                         self.verified_units += 1
 
                         p_off = cursor
@@ -505,12 +548,12 @@ class LaneWorkspace:
             (self.max_rows * TOP_K, unit_limit, 128), dtype=torch.float16, device=device
         )
         self.fc2 = torch.empty((self.max_rows * TOP_K, HIDDEN), dtype=torch.float32, device=device)
-        assert self.group_expert.nbytes == sb["group_expert"]
-        assert self.route_slots.nbytes == sb["route_slots"]
-        assert self.group_count.nbytes == sb["group_count"]
-        assert self.activation.nbytes == sb["activation"]
-        assert self.intermediate.nbytes == sb["intermediate"]
-        assert self.fc2.nbytes == sb["fc2"]
+        _require(self.group_expert.nbytes == sb["group_expert"], "group_expert buffer size mismatch")
+        _require(self.route_slots.nbytes == sb["route_slots"], "route_slots buffer size mismatch")
+        _require(self.group_count.nbytes == sb["group_count"], "group_count buffer size mismatch")
+        _require(self.activation.nbytes == sb["activation"], "activation buffer size mismatch")
+        _require(self.intermediate.nbytes == sb["intermediate"], "intermediate buffer size mismatch")
+        _require(self.fc2.nbytes == sb["fc2"], "fc2 buffer size mismatch")
         out_dt = torch.float32 if role is Role.RTX else torch.bfloat16
         self.output = torch.empty((self.max_rows, HIDDEN), dtype=out_dt, device=device)
 
@@ -585,6 +628,7 @@ def cosine_sim(got: np.ndarray, ref: np.ndarray) -> float:
 
 def run_sanitizer_suite(snapshot: Path, sm_count: int, l2_bytes: int) -> dict:
     """Bounded high-coverage suite designed for compute-sanitizer memcheck/synccheck/racecheck."""
+    _require_non_optimized()
     print("[SAN] Compiling decode, prefill, segments programs for RTX + Spark ...", flush=True)
     progs = {
         (r, s): (compile_pmul_group_aot(r, s), compile_pmul_a16_aot(r, s))
@@ -613,7 +657,7 @@ def run_sanitizer_suite(snapshot: Path, sm_count: int, l2_bytes: int) -> dict:
             w = torch.from_numpy(rng.uniform(0.01, 0.2, size=(rows, TOP_K)).astype(np.float32)).cuda()
             out = launch_pair(g_prog, a_prog, ws, wire, ids, w, subset, rows, cta_limit, l2_bytes)
             torch.cuda.synchronize()
-            assert torch.isfinite(out[:rows]).all()
+            _require(torch.isfinite(out[:rows]).all(), f"non-finite decode output for {role} rows={rows}")
 
         # Max skew on e=895 (all 1024 routes -> e=895)
         ids_skew = torch.full((64, TOP_K), 895, dtype=torch.int32, device="cuda")
@@ -621,22 +665,22 @@ def run_sanitizer_suite(snapshot: Path, sm_count: int, l2_bytes: int) -> dict:
         w64 = torch.full((64, TOP_K), 1.0 / TOP_K, dtype=torch.float32, device="cuda")
         launch_pair(g_prog, a_prog, ws, wire64, ids_skew, w64, subset, 64, cta_limit, l2_bytes)
         torch.cuda.synchronize()
-        assert int(ws.group_count.item()) == 64
+        _require(int(ws.group_count.item()) == 64, f"skew group_count={int(ws.group_count.item())} != 64")
 
         # Full 896-expert spread (every e in 0..895 active simultaneously!)
         ids_spread = torch.arange(64 * TOP_K, dtype=torch.int32, device="cuda").remainder(EXPERTS).view(64, TOP_K)
         launch_pair(g_prog, a_prog, ws, wire64, ids_spread, w64, subset, 64, cta_limit, l2_bytes)
         torch.cuda.synchronize()
-        assert int(ws.group_count.item()) == 896
-        assert torch.isfinite(ws.output[:64]).all()
+        _require(int(ws.group_count.item()) == 896, f"spread group_count={int(ws.group_count.item())} != 896")
+        _require(torch.isfinite(ws.output[:64]).all(), f"non-finite spread output for {role}")
 
         # Invalid expert ID sentinel (eid=896) -> group_count == -1, output == 0
         ids_bad = ids_skew.clone()
         ids_bad[3, 7] = 896
         launch_pair(g_prog, a_prog, ws, wire64, ids_bad, w64, subset, 64, cta_limit, l2_bytes)
         torch.cuda.synchronize()
-        assert int(ws.group_count.item()) == -1
-        assert (ws.output[:64] == 0).all()
+        _require(int(ws.group_count.item()) == -1, f"invalid sentinel group_count={int(ws.group_count.item())} != -1")
+        _require((ws.output[:64] == 0).all(), f"invalid sentinel did not zero output for {role}")
 
         # 2. Prefill rows = 73 (crosses M64 tile boundary!)
         ws_pre = LaneWorkspace(role, Schedule.PREFILL, subset.unit_limit)
@@ -647,7 +691,7 @@ def run_sanitizer_suite(snapshot: Path, sm_count: int, l2_bytes: int) -> dict:
         w73 = torch.from_numpy(rng.uniform(0.01, 0.2, size=(rows, TOP_K)).astype(np.float32)).cuda()
         launch_pair(g_pre, a_pre, ws_pre, wire73, ids73, w73, subset, rows, cta_limit, l2_bytes)
         torch.cuda.synchronize()
-        assert torch.isfinite(ws_pre.output[:rows]).all()
+        _require(torch.isfinite(ws_pre.output[:rows]).all(), f"non-finite prefill output for {role}")
 
         # 3. Segments rows = 73 with scattered non-contiguous row pointers
         ws_seg = LaneWorkspace(role, Schedule.SEGMENTS, subset.unit_limit)
@@ -671,13 +715,17 @@ def run_sanitizer_suite(snapshot: Path, sm_count: int, l2_bytes: int) -> dict:
         torch.cuda.synchronize()
         seg_out = torch.stack([out_pool[2 * i + 1] for i in range(rows)], dim=0)
         view_dt = torch.int32 if role is Role.RTX else torch.int16
-        assert torch.equal(seg_out.view(view_dt), ws_pre.output[:rows].view(view_dt))
+        _require(
+            torch.equal(seg_out.view(view_dt), ws_pre.output[:rows].view(view_dt)),
+            f"segments vs prefill bitwise mismatch for {role}",
+        )
 
     print("[SAN] ALL sanitizer test cases PASSED cleanly!", flush=True)
     return {"status": "PASS", "verified_units": subset.verified_units, "arena_bytes": subset.arena_bytes}
 
 
 def run_full_qualification(snapshot: Path, sm_count: int, l2_bytes: int, report_json: Path | None) -> dict:
+    _require_non_optimized()
     t0 = time.time()
     print("=== 1. Verifying exhaustive 2^20 PMUL1x-F16 table & Layer-001 hashes ===", flush=True)
     verify_pmul1x_table()
@@ -737,7 +785,7 @@ def run_full_qualification(snapshot: Path, sm_count: int, l2_bytes: int, report_
 
     print("=== 4. Independent FP32 Oracle (whole U=24, TP2 U=12, TP6 U=4, RTX F32 + Spark BF16) ===", flush=True)
     oracle_16 = subset.oracle_forward_f32(wire128_np[:16], ids128_np[:16], w128_np[:16])
-    assert np.isfinite(oracle_16).all() and np.linalg.norm(oracle_16) > 0
+    _require(np.isfinite(oracle_16).all() and np.linalg.norm(oracle_16) > 0, "oracle_16 non-finite or zero")
 
     oracle_report = {}
     for role in (Role.RTX, Role.SPARK):
@@ -754,8 +802,8 @@ def run_full_qualification(snapshot: Path, sm_count: int, l2_bytes: int, report_
             f"  Whole U=24 ({role.value}, {ws.output.dtype}): rel_l2={rl2:.6e} cos={cos:.8f} max_abs={max_abs:.6e}",
             flush=True,
         )
-        assert np.isfinite(got).all() and np.linalg.norm(got) > 0
-        assert rl2 < tol and cos > 0.9999, f"oracle failed for {role}: rel_l2={rl2} cos={cos}"
+        _require(np.isfinite(got).all() and np.linalg.norm(got) > 0, f"whole output non-finite or zero for {role}")
+        _require(rl2 < tol and cos > 0.9999, f"oracle failed for {role}: rel_l2={rl2} cos={cos}")
         oracle_report[f"whole_{role.value}"] = {"rel_l2": rl2, "cosine": cos, "max_abs": max_abs}
 
     # TP2 split on RTX F32 (sum of 2 ranks == whole) + TP6 split on Spark BF16 (sum of 6 ranks vs oracle)
@@ -779,7 +827,10 @@ def run_full_qualification(snapshot: Path, sm_count: int, l2_bytes: int, report_
                 )
                 rl2_r0 = rel_l2(got_r, ref_r0)
                 cos_r0 = cosine_sim(got_r, ref_r0)
-                assert rl2_r0 < (5e-3 if role is Role.RTX else 1.2e-2) and cos_r0 > 0.9998
+                _require(
+                    rl2_r0 < (5e-3 if role is Role.RTX else 1.2e-2) and cos_r0 > 0.9998,
+                    f"tp{world} rank0 oracle failed for {role}: rel_l2={rl2_r0} cos={cos_r0}",
+                )
                 oracle_report[f"tp{world}_rank0_{role.value}"] = {"rel_l2": rl2_r0, "cosine": cos_r0}
             rank_sum += got_r
         rl2_sum = rel_l2(rank_sum, oracle_16)
@@ -788,7 +839,10 @@ def run_full_qualification(snapshot: Path, sm_count: int, l2_bytes: int, report_
             f"  TP{world} sum ({role.value}): rel_l2={rl2_sum:.6e} cos={cos_sum:.8f}",
             flush=True,
         )
-        assert rl2_sum < (5e-3 if role is Role.RTX else 1.2e-2) and cos_sum > 0.9999
+        _require(
+            rl2_sum < (5e-3 if role is Role.RTX else 1.2e-2) and cos_sum > 0.9999,
+            f"tp{world} sum oracle failed for {role}: rel_l2={rl2_sum} cos={cos_sum}",
+        )
         oracle_report[f"tp{world}_sum_{role.value}"] = {"rel_l2": rl2_sum, "cosine": cos_sum}
 
     # Synthetic stress: mixed positive & negative su_block / sv_block / svh / suh + random 48B tiles
@@ -854,14 +908,14 @@ def run_full_qualification(snapshot: Path, sm_count: int, l2_bytes: int, report_
     syn_rl2 = rel_l2(syn_got, syn_ref)
     syn_cos = cosine_sim(syn_got, syn_ref)
     print(f"  Synthetic mixed +/- scales stress (e=895, u=23): rel_l2={syn_rl2:.6e} cos={syn_cos:.8f}", flush=True)
-    assert syn_rl2 < 5e-3 and syn_cos > 0.9999
+    _require(syn_rl2 < 5e-3 and syn_cos > 0.9999, f"synthetic signed stress failed: rel_l2={syn_rl2} cos={syn_cos}")
     oracle_report["synthetic_signed_stress"] = {"rel_l2": syn_rl2, "cosine": syn_cos}
 
     results["oracle"] = oracle_report
 
     print("=== 5. >4 GiB (64-bit byte offset) Real-Tile Qualification ===", flush=True)
     subset_hi = RealLayerSubset(snapshot, {0: [0, 1, 2, 3], 895: [20, 21, 22, 23]}, high_offset_arena=True)
-    assert subset_hi.base_offset > (1 << 32)
+    _require(subset_hi.base_offset > (1 << 32), f"high_offset_arena base_offset={subset_hi.base_offset} <= 4 GiB")
     ids_hi_np = rng.choice([0, 895], size=(8, TOP_K)).astype(np.int32)
     ids_hi = torch.from_numpy(ids_hi_np).cuda()
     ref_hi = subset_hi.oracle_forward_f32(wire128_np[:8], ids_hi_np, w128_np[:8])
@@ -878,7 +932,7 @@ def run_full_qualification(snapshot: Path, sm_count: int, l2_bytes: int, report_
         f"rel_l2={rl2_hi:.6e} cos={cos_hi:.8f}",
         flush=True,
     )
-    assert rl2_hi < 5e-3 and cos_hi > 0.9999
+    _require(rl2_hi < 5e-3 and cos_hi > 0.9999, f">4 GiB offset oracle failed: rel_l2={rl2_hi} cos={cos_hi}")
     results["over_4gib_offset"] = {
         "arena_bytes": subset_hi.arena_bytes,
         "base_offset": subset_hi.base_offset,
@@ -911,7 +965,7 @@ def run_full_qualification(snapshot: Path, sm_count: int, l2_bytes: int, report_
         ws_dec.output.fill_(float("inf"))
         launch_pair(g_dec, a_dec, ws_dec, wire128[:1], ids128[:1], w128[:1], subset, 0, cta_limit, l2_bytes)
         torch.cuda.synchronize()
-        assert torch.isposinf(ws_dec.output).all(), "M=0 modified output!"
+        _require(torch.isposinf(ws_dec.output).all(), "M=0 modified output!")
 
         # Exact bitwise equality for M in {1, 7, 8, 15, 16, 63, 64}
         for m in (1, 7, 8, 15, 16, 63, 64):
@@ -920,15 +974,15 @@ def run_full_qualification(snapshot: Path, sm_count: int, l2_bytes: int, report_
                 g_dec, a_dec, ws_dec, wire128[:m], ids128[:m], w128[:m], subset, m, cta_limit, l2_bytes
             )
             torch.cuda.synchronize()
-            assert torch.equal(out_m[:m].view(view_dt), ref_m1[:m].view(view_dt)), f"bitwise mismatch {role} M={m}"
+            _require(torch.equal(out_m[:m].view(view_dt), ref_m1[:m].view(view_dt)), f"bitwise mismatch {role} M={m}")
             if m < 64:
-                assert torch.isposinf(out_m[m:]).all(), f"wrote past live rows at M={m}"
+                _require(torch.isposinf(out_m[m:]).all(), f"wrote past live rows at M={m}")
 
         # CTA-limit invariance (48, 96, 192, 752)
         for test_cta in (48, 96, 192, 752):
             out_c = launch_pair(g_dec, a_dec, ws_dec, wire128[:16], ids128[:16], w128[:16], subset, 16, test_cta, l2_bytes)
             torch.cuda.synchronize()
-            assert torch.equal(out_c[:16].view(view_dt), ref_m1[:16].view(view_dt)), f"cta_limit={test_cta} broke bitwise invariance"
+            _require(torch.equal(out_c[:16].view(view_dt), ref_m1[:16].view(view_dt)), f"cta_limit={test_cta} broke bitwise invariance")
 
         # Poison row 0 with NaN (UE8M0=255) on reversed batch M=17 -> rows 1..16 MUST stay bitwise identical!
         wire_rev = wire128[:17].flip(0).clone()
@@ -937,8 +991,8 @@ def run_full_qualification(snapshot: Path, sm_count: int, l2_bytes: int, report_
         w_rev = w128[:17].flip(0).contiguous()
         out_rev = launch_pair(g_dec, a_dec, ws_dec, wire_rev, ids_rev, w_rev, subset, 17, cta_limit, l2_bytes)
         torch.cuda.synchronize()
-        assert torch.isnan(out_rev[0]).all(), "NaN poison did not propagate on row 0!"
-        assert torch.equal(out_rev[1:17].view(view_dt), ref_m1[:17].flip(0)[1:17].view(view_dt)), "cross-row NaN bleed!"
+        _require(torch.isnan(out_rev[0]).all(), "NaN poison did not propagate on row 0!")
+        _require(torch.equal(out_rev[1:17].view(view_dt), ref_m1[:17].flip(0)[1:17].view(view_dt)), "cross-row NaN bleed!")
 
         # Chunked 65, 127, 128 on the SAME retained decode workspace via pmul_contract.decode_chunks
         for m in (65, 127, 128):
@@ -953,14 +1007,14 @@ def run_full_qualification(snapshot: Path, sm_count: int, l2_bytes: int, report_
                 )
                 chunk_dest[start : start + length].copy_(out_ch[:length])
             torch.cuda.synchronize()
-            assert torch.equal(chunk_dest.view(view_dt), ref_m1[:m].view(view_dt)), f"chunked M={m} mismatch!"
+            _require(torch.equal(chunk_dest.view(view_dt), ref_m1[:m].view(view_dt)), f"chunked M={m} mismatch!")
 
         # Prefill schedule (group_rows=64) bitwise identical to M=1 decode!
         ws_pre = LaneWorkspace(role, Schedule.PREFILL, UNITS)
         g_pre, a_pre = progs[(role, Schedule.PREFILL)]
         out_pre = launch_pair(g_pre, a_pre, ws_pre, wire128, ids128, w128, subset, 128, cta_limit, l2_bytes)
         torch.cuda.synchronize()
-        assert torch.equal(out_pre[:128].view(view_dt), ref_m1[:128].view(view_dt)), f"prefill vs decode mismatch {role}"
+        _require(torch.equal(out_pre[:128].view(view_dt), ref_m1[:128].view(view_dt)), f"prefill vs decode mismatch {role}")
 
         # Segments schedule (row-addressed input_rows/output_rows) bitwise identical to M=1 decode!
         ws_seg = LaneWorkspace(role, Schedule.SEGMENTS, UNITS)
@@ -981,24 +1035,27 @@ def run_full_qualification(snapshot: Path, sm_count: int, l2_bytes: int, report_
         )
         torch.cuda.synchronize()
         seg_got = torch.stack([out_pool[2 * i + (i % 2)] for i in range(128)], dim=0)
-        assert torch.equal(seg_got.view(view_dt), ref_m1[:128].view(view_dt)), f"segments vs decode mismatch {role}"
+        _require(torch.equal(seg_got.view(view_dt), ref_m1[:128].view(view_dt)), f"segments vs decode mismatch {role}")
 
         # E=896 extreme spread & invalid sentinel checks
         ids_spread = torch.arange(64 * TOP_K, dtype=torch.int32, device="cuda").remainder(EXPERTS).view(64, TOP_K)
         launch_pair(g_dec, a_dec, ws_dec, wire128[:64], ids_spread, w128[:64], subset, 64, cta_limit, l2_bytes)
         torch.cuda.synchronize()
-        assert int(ws_dec.group_count.item()) == 896
+        _require(int(ws_dec.group_count.item()) == 896, f"spread group_count={int(ws_dec.group_count.item())} != 896")
         ids_bad = ids128[:16].clone()
         ids_bad[5, 11] = -1
         launch_pair(g_dec, a_dec, ws_dec, wire128[:16], ids_bad, w128[:16], subset, 16, cta_limit, l2_bytes)
         torch.cuda.synchronize()
-        assert int(ws_dec.group_count.item()) == -1 and (ws_dec.output[:16] == 0).all()
+        _require(
+            int(ws_dec.group_count.item()) == -1 and (ws_dec.output[:16] == 0).all(),
+            f"negative expert sentinel failed for {role}",
+        )
 
         bitwise_report[role.value] = "BITWISE_EXACT (M=0,1,7,8,15,16,63,64,chunked 65/127/128,prefill,segments,cta_inv,nan_iso)"
         print(f"  {role.value}: {bitwise_report[role.value]}", flush=True)
     results["bitwise_invariance"] = bitwise_report
 
-    print("=== 7. Frozen CUDA Graph Capture & Replay (0 recompiles, 0 allocs, graph == eager) ===", flush=True)
+    print("=== 7. Frozen CUDA Graph Capture & Replay (0 recompiles, 0 replay PyTorch CUDA allocs, graph == eager) ===", flush=True)
     graph_report = {}
     with kernel_resolution_guard("pmul323_graph_qualification"):
         # Prove compiling a new program while frozen fails closed:
@@ -1007,7 +1064,7 @@ def run_full_qualification(snapshot: Path, sm_count: int, l2_bytes: int, report_
         except KernelResolutionFrozenError:
             pass
         else:
-            raise AssertionError("expected KernelResolutionFrozenError inside frozen guard")
+            raise RuntimeError("expected KernelResolutionFrozenError inside frozen guard")
         for role in (Role.RTX, Role.SPARK):
             view_dt = torch.int32 if role is Role.RTX else torch.int16
             ws_g = LaneWorkspace(role, Schedule.DECODE, UNITS)
@@ -1027,18 +1084,54 @@ def run_full_qualification(snapshot: Path, sm_count: int, l2_bytes: int, report_
 
                 graph = torch.cuda.CUDAGraph()
                 ws_g.output.zero_()
-                with torch.cuda.graph(graph, stream=cap_stream):
-                    launch_pair(g_dec, a_dec, ws_g, w_in, i_in, rw_in, subset, m, cta_limit, l2_bytes)
-                torch.cuda.synchronize()
 
-                alloc_before = torch.cuda.memory_allocated()
-                for _ in range(3):
-                    graph.replay()
-                torch.cuda.synchronize()
-                alloc_after = torch.cuda.memory_allocated()
-                assert alloc_after == alloc_before, f"CUDA graph replay allocated {alloc_after - alloc_before} bytes!"
-                assert torch.equal(ws_g.output[:m].view(view_dt), eager_out.view(view_dt)), f"graph != eager {role} M={m}"
-                graph_report[f"{role.value}_m{m}"] = {"alloc_delta_bytes": alloc_after - alloc_before, "bitwise_match": True}
+                def _capture() -> None:
+                    with torch.cuda.graph(graph, stream=cap_stream):
+                        launch_pair(g_dec, a_dec, ws_g, w_in, i_in, rw_in, subset, m, cta_limit, l2_bytes)
+
+                cap_alloc = _measure_pytorch_cuda_allocator(_capture)
+
+                def _replay() -> None:
+                    for _ in range(3):
+                        graph.replay()
+
+                rep_alloc = _measure_pytorch_cuda_allocator(_replay)
+
+                _require(
+                    rep_alloc["alloc_count_delta"] == 0
+                    and rep_alloc["alloc_bytes_delta"] == 0
+                    and rep_alloc["net_live_bytes_delta"] == 0
+                    and rep_alloc["active_bytes_peak_delta"] == 0,
+                    (
+                        f"PyTorch CUDA allocator activity during graph replay ({role.value} M={m}): "
+                        f"alloc_count_delta={rep_alloc['alloc_count_delta']}, "
+                        f"alloc_bytes_delta={rep_alloc['alloc_bytes_delta']}, "
+                        f"net_live_bytes_delta={rep_alloc['net_live_bytes_delta']}, "
+                        f"active_bytes_peak_delta={rep_alloc['active_bytes_peak_delta']}"
+                    ),
+                )
+                _require(
+                    torch.equal(ws_g.output[:m].view(view_dt), eager_out.view(view_dt)),
+                    f"graph != eager {role} M={m}",
+                )
+                graph_report[f"{role.value}_m{m}"] = {
+                    "allocator_scope": "pytorch_cuda_allocator_only",
+                    "allocator_note": (
+                        "PyTorch CUDA caching allocator counters only; "
+                        "allocations outside torch.cuda are not traced."
+                    ),
+                    "pytorch_cuda_allocator_capture_alloc_count_delta": cap_alloc["alloc_count_delta"],
+                    "pytorch_cuda_allocator_capture_alloc_bytes_delta": cap_alloc["alloc_bytes_delta"],
+                    "pytorch_cuda_allocator_capture_net_live_bytes_delta": cap_alloc["net_live_bytes_delta"],
+                    "pytorch_cuda_allocator_capture_active_bytes_peak": cap_alloc["active_bytes_peak"],
+                    "pytorch_cuda_allocator_capture_active_bytes_peak_delta": cap_alloc["active_bytes_peak_delta"],
+                    "pytorch_cuda_allocator_replay_alloc_count_delta": rep_alloc["alloc_count_delta"],
+                    "pytorch_cuda_allocator_replay_alloc_bytes_delta": rep_alloc["alloc_bytes_delta"],
+                    "pytorch_cuda_allocator_replay_net_live_bytes_delta": rep_alloc["net_live_bytes_delta"],
+                    "pytorch_cuda_allocator_replay_active_bytes_peak": rep_alloc["active_bytes_peak"],
+                    "pytorch_cuda_allocator_replay_active_bytes_peak_delta": rep_alloc["active_bytes_peak_delta"],
+                    "bitwise_match": True,
+                }
     print(f"  Frozen graph capture/replay PASS: {graph_report}", flush=True)
     results["cuda_graph"] = graph_report
 
@@ -1079,7 +1172,7 @@ def run_full_qualification(snapshot: Path, sm_count: int, l2_bytes: int, report_
         with k1p5_path.open("rb") as f:
             for e in range(sample_e):
                 owned = [u for u in range(UNITS) if (24 * e + u + 1) % world == 0]
-                assert len(owned) == ul_target
+                _require(len(owned) == ul_target, f"expected {ul_target} owned units for e={e}, got {len(owned)}")
                 for ui, u in enumerate(owned):
                     for p in range(3):
                         off, length = map(int, index_arr[e, p, u])
@@ -1211,13 +1304,14 @@ def run_full_qualification(snapshot: Path, sm_count: int, l2_bytes: int, report_
 
 
 def main() -> None:
+    _require_non_optimized()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", type=Path, default=Path(DEFAULT_SNAPSHOT))
     parser.add_argument("--sanitizer", action="store_true")
     parser.add_argument("--report-json", type=Path, default=None)
     args = parser.parse_args()
 
-    assert torch.cuda.is_available(), "CUDA GPU required"
+    _require(torch.cuda.is_available(), "CUDA GPU required")
     props = torch.cuda.get_device_properties(0)
     sm_count = int(props.multi_processor_count)
     l2_bytes = int(getattr(props, "L2_cache_size", 24 << 20))

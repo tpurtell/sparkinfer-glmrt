@@ -342,7 +342,7 @@ def parse_program_name(name: str) -> tuple[Role, Schedule, Stage]:
 
     Rejects legacy GLM ``exlr8_*`` names and any unknown role, schedule, or stage.
     """
-    if not isinstance(name, str) or not name.startswith(PROGRAM_PREFIX):
+    if type(name) is not str or not name.startswith(PROGRAM_PREFIX):
         raise ValueError(f"not a Kimi PMUL1x K1.5 program name: {name!r}")
     rest = name.removeprefix(PROGRAM_PREFIX)
     parts = rest.split("_")
@@ -366,14 +366,34 @@ _FORBIDDEN_GEOMETRY_KEYS = frozenset(
 )
 
 
+def _same_typed_scalar(actual: object, expected: object) -> bool:
+    """Compare ``actual`` and ``expected`` requiring exact Python runtime type equality."""
+    return type(actual) is type(expected) and actual == expected
+
+
+def _exact_mapping_match(actual: object, expected: Mapping[str, object]) -> bool:
+    """Verify ``actual`` is a mapping with identical string keys, exact value types, and values."""
+    if not isinstance(actual, Mapping):
+        return False
+    keys = list(actual.keys())
+    if len(keys) != len(expected) or any(type(k) is not str for k in keys):
+        return False
+    if set(keys) != set(expected.keys()):
+        return False
+    return all(_same_typed_scalar(actual[k], v) for k, v in expected.items())
+
+
 def validate_manifest_entry(entry: Mapping[str, object]) -> tuple[Role, Schedule, Stage]:
     """Fail-closed validator for one exported Kimi PMUL1x K1.5 program entry.
 
     Expected keys: ``name``, ``capacity_rows``, ``geometry``, ``pointers``,
     ``scalars``, ``scratch_bytes_at_capacity``. Rejects ``card_plans``,
     device-specific SM/L2 keys in geometry, legacy GLM fields, role/dtype
-    mismatches, and any pointer/scalar/scratch drift.
+    mismatches, JSON type drift (e.g. ``bool``/``float``/``int`` confusion),
+    and any pointer/scalar/scratch drift.
     """
+    if not isinstance(entry, Mapping):
+        raise ValueError(f"manifest entry must be a mapping, got {type(entry).__name__}")
     name = entry.get("name")
     role, schedule, stage = parse_program_name(name)  # type: ignore[arg-type]
     if "card_plans" in entry and entry["card_plans"] is not None:
@@ -382,48 +402,60 @@ def validate_manifest_entry(entry: Mapping[str, object]) -> tuple[Role, Schedule
     actual_geom = entry.get("geometry")
     if not isinstance(actual_geom, Mapping):
         raise ValueError(f"{name}: missing geometry mapping")
+    if any(type(k) is not str for k in actual_geom.keys()):
+        raise ValueError(f"{name}: geometry keys must be strings")
     forbidden = _FORBIDDEN_GEOMETRY_KEYS & set(actual_geom.keys())
     if forbidden:
         raise ValueError(f"{name}: forbidden geometry keys {sorted(forbidden)}")
-    if dict(actual_geom) != expected_geom:
+    if not _exact_mapping_match(actual_geom, expected_geom):
         raise ValueError(f"{name}: geometry mismatch: got {dict(actual_geom)!r}, expected {expected_geom!r}")
-    if entry.get("capacity_rows") != expected_geom["max_rows"]:
-        raise ValueError(f"{name}: capacity_rows {entry.get('capacity_rows')!r} != {expected_geom['max_rows']!r}")
+    cap_rows = entry.get("capacity_rows")
+    if not _same_typed_scalar(cap_rows, expected_geom["max_rows"]):
+        raise ValueError(f"{name}: capacity_rows {cap_rows!r} != {expected_geom['max_rows']!r}")
 
     group_ops, a16_ops = operand_specs(role, schedule)
     expected_ops = group_ops if stage is Stage.GROUP else a16_ops
     actual_ptrs = entry.get("pointers")
-    if not isinstance(actual_ptrs, (list, tuple)) or len(actual_ptrs) != len(expected_ops):
+    if type(actual_ptrs) not in (list, tuple) or len(actual_ptrs) != len(expected_ops):
         raise ValueError(f"{name}: expected {len(expected_ops)} pointer descriptors")
     for idx, (actual, expected) in enumerate(zip(actual_ptrs, expected_ops)):
         if isinstance(actual, Mapping):
+            if any(type(k) is not str for k in actual.keys()):
+                raise ValueError(f"{name}: malformed pointer descriptor at index {idx}")
             got = (actual.get("name"), actual.get("dtype"), actual.get("shape"), actual.get("role"))
-        elif isinstance(actual, (list, tuple)) and len(actual) == 4:
+        elif type(actual) in (list, tuple) and len(actual) == 4:
             got = tuple(actual)
         else:
             raise ValueError(f"{name}: malformed pointer descriptor at index {idx}")
         want = (expected.name, expected.dtype, expected.shape, expected.role)
-        if got != want:
+        if any(type(v) is not str for v in got) or got != want:
             raise ValueError(f"{name}: pointer[{idx}] mismatch: got {got!r}, expected {want!r}")
 
     group_scalars, a16_scalars = scalars(schedule)
     expected_scalars = group_scalars if stage is Stage.GROUP else a16_scalars
     actual_scalars = entry.get("scalars")
-    if not isinstance(actual_scalars, (list, tuple)) or len(actual_scalars) != len(expected_scalars):
+    if type(actual_scalars) not in (list, tuple) or len(actual_scalars) != len(expected_scalars):
         raise ValueError(f"{name}: expected {len(expected_scalars)} scalar descriptors")
     for idx, (actual, expected) in enumerate(zip(actual_scalars, expected_scalars)):
         if isinstance(actual, Mapping):
-            got = (actual.get("name"), actual.get("type", actual.get("ctype")))
-        elif isinstance(actual, (list, tuple)) and len(actual) == 2:
+            if any(type(k) is not str for k in actual.keys()):
+                raise ValueError(f"{name}: malformed scalar descriptor at index {idx}")
+            if "type" in actual and "ctype" in actual and (
+                not _same_typed_scalar(actual["type"], actual["ctype"])
+            ):
+                raise ValueError(f"{name}: scalar[{idx}] conflicting type/ctype fields")
+            scalar_type = actual["type"] if "type" in actual else actual.get("ctype")
+            got = (actual.get("name"), scalar_type)
+        elif type(actual) in (list, tuple) and len(actual) == 2:
             got = tuple(actual)
         else:
             raise ValueError(f"{name}: malformed scalar descriptor at index {idx}")
         want = (expected.name, expected.ctype)
-        if got != want:
+        if any(type(v) is not str for v in got) or got != want:
             raise ValueError(f"{name}: scalar[{idx}] mismatch: got {got!r}, expected {want!r}")
 
     expected_scratch = {} if stage is Stage.GROUP else a16_scratch_bytes(schedule, UNITS)
     actual_scratch = entry.get("scratch_bytes_at_capacity")
-    if not isinstance(actual_scratch, Mapping) or dict(actual_scratch) != expected_scratch:
+    if not _exact_mapping_match(actual_scratch, expected_scratch):
         raise ValueError(f"{name}: scratch_bytes_at_capacity {actual_scratch!r} != {expected_scratch!r}")
     return role, schedule, stage
