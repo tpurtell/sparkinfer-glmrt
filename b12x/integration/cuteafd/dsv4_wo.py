@@ -72,6 +72,7 @@ from b12x.gemm.wo_projection._quant_cute import _GRID_CTAS_PER_SM, _THREADS, _WO
 
 from ._common import FLASH, DSV4Geometry, Operand, Scalar, compile_program
 from ._linear import StoreOne
+from ._live_rows import with_live_rows
 
 __all__ = ["compile_dsv4_wo_projection_aot", "wo_lowerings", "wo_scratch_bytes"]
 
@@ -176,6 +177,14 @@ class _WoProjection:
                  wo_a: cute.Pointer, wo_a_scale: cute.Pointer, wo_b: cute.Pointer,
                  wo_b_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
+        self._launch(o, positions, cos_sin, wo_a, wo_a_scale, wo_b, wo_b_scale, out, scratch,
+                     rows, stream)
+
+    @cute.jit
+    def _launch(self, o: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
+                wo_a: cute.Pointer, wo_a_scale: cute.Pointer, wo_b: cute.Pointer,
+                wo_b_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         g, w, r, d = self.g, self.w, self.r, self.d
         m = Int64(rows)
         m_tiles = (m + Int64(127)) // Int64(128)
@@ -195,12 +204,13 @@ class _WoProjection:
         if const_expr(self.slices_a > 1 or self.slices_b > 1):
             self.store_one(alpha, stream)
         # 1. inverse RoPE + grouped quantization of o -> [G, rows, W] MXFP8.
-        self.quant_a(
+        self.quant_a._launch(
             o, positions, cos_sin,
             cute.make_ptr(cutlass.Uint32, a_values, gmem, assumed_align=16),
             cute.make_ptr(cutlass.Uint8, a_scale_rows, gmem, assumed_align=16),
             cute.make_ptr(cutlass.Uint8, a_scale_mma, gmem, assumed_align=16),
             rows, Int32(0x7FFFFFFF), self._grid(rows, g * w), stream,
+            live_rows_ptr=live_rows_ptr,
         )
         # 2. grouped wo_a -> tmp BF16 [G, rows, R].
         a_fp8 = cute.make_ptr(cutlass.Float8E4M3FN, a_values, gmem, assumed_align=16)
@@ -211,17 +221,26 @@ class _WoProjection:
         tmp_ptr = cute.make_ptr(cutlass.BFloat16, tmp, gmem, assumed_align=16)
         if const_expr(self.slices_a > 1):
             partials = cute.make_ptr(cutlass.Float32, a_split, gmem, assumed_align=16)
-            self.gemm_a(a_fp8, wa, a_sf, wa_sf, partials, a_fp8, a_rows_sf, a_sf, alpha, rows, stream)
-            self.reduce_a(partials, tmp_ptr, rows, stream)
+            if const_expr(live_rows_ptr is None):
+                self.gemm_a(a_fp8, wa, a_sf, wa_sf, partials, a_fp8, a_rows_sf, a_sf, alpha, rows, stream)
+            else:
+                self.gemm_a._launch(a_fp8, wa, a_sf, wa_sf, partials, a_fp8, a_rows_sf, a_sf, alpha,
+                                    rows, stream, live_rows_ptr=live_rows_ptr)
+            self.reduce_a(partials, tmp_ptr, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
-            self.gemm_a(a_fp8, wa, a_sf, wa_sf, tmp_ptr, a_fp8, a_rows_sf, a_sf, alpha, rows, stream)
+            if const_expr(live_rows_ptr is None):
+                self.gemm_a(a_fp8, wa, a_sf, wa_sf, tmp_ptr, a_fp8, a_rows_sf, a_sf, alpha, rows, stream)
+            else:
+                self.gemm_a._launch(a_fp8, wa, a_sf, wa_sf, tmp_ptr, a_fp8, a_rows_sf, a_sf, alpha,
+                                    rows, stream, live_rows_ptr=live_rows_ptr)
         # 3. group-major quantization of tmp -> [rows, G*R] MXFP8.
-        self.quant_b(
+        self.quant_b._launch(
             tmp_ptr, positions, tmp_ptr,
             cute.make_ptr(cutlass.Uint32, b_values, gmem, assumed_align=16),
             cute.make_ptr(cutlass.Uint8, b_scale_rows, gmem, assumed_align=16),
             cute.make_ptr(cutlass.Uint8, b_scale_mma, gmem, assumed_align=16),
             rows, Int32(1), self._grid(rows, g * r), stream,
+            live_rows_ptr=live_rows_ptr,
         )
         # 4. wo_b -> out BF16 [rows, D].
         b_fp8 = cute.make_ptr(cutlass.Float8E4M3FN, b_values, gmem, assumed_align=16)
@@ -231,20 +250,45 @@ class _WoProjection:
         wb_sf = cute.make_ptr(cutlass.Float8E8M0FNU, Int64(wo_b_scale.toint()), gmem, assumed_align=16)
         if const_expr(self.slices_b > 1):
             partials = cute.make_ptr(cutlass.Float32, b_split, gmem, assumed_align=16)
-            self.gemm_b(b_fp8, wb, b_sf, wb_sf, partials, b_fp8, b_rows_sf, b_sf, alpha, rows, stream)
-            self.reduce_b(partials, out, rows, stream)
+            if const_expr(live_rows_ptr is None):
+                self.gemm_b(b_fp8, wb, b_sf, wb_sf, partials, b_fp8, b_rows_sf, b_sf, alpha, rows, stream)
+            else:
+                self.gemm_b._launch(b_fp8, wb, b_sf, wb_sf, partials, b_fp8, b_rows_sf, b_sf, alpha,
+                                    rows, stream, live_rows_ptr=live_rows_ptr)
+            self.reduce_b(partials, out, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
-            self.gemm_b(b_fp8, wb, b_sf, wb_sf, out, b_fp8, b_rows_sf, b_sf, alpha, rows, stream)
+            if const_expr(live_rows_ptr is None):
+                self.gemm_b(b_fp8, wb, b_sf, wb_sf, out, b_fp8, b_rows_sf, b_sf, alpha, rows, stream)
+            else:
+                self.gemm_b._launch(b_fp8, wb, b_sf, wb_sf, out, b_fp8, b_rows_sf, b_sf, alpha,
+                                    rows, stream, live_rows_ptr=live_rows_ptr)
 
 
-def compile_dsv4_wo_projection_aot(geometry: DSV4Geometry = FLASH, *, max_rows: int):
+class _WoProjectionLive:
+    def __init__(self, inner: _WoProjection):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, o: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
+                 wo_a: cute.Pointer, wo_a_scale: cute.Pointer, wo_b: cute.Pointer,
+                 wo_b_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(o, positions, cos_sin, wo_a, wo_a_scale, wo_b, wo_b_scale, out,
+                           scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_dsv4_wo_projection_aot(geometry: DSV4Geometry = FLASH, *, max_rows: int,
+                                   live_rows: bool = False):
     """Inverse-RoPE grouped WO projection for ``rows <= max_rows`` (see module docstring)."""
+    if type(live_rows) is not bool:
+        raise ValueError("live_rows must be a bool")
     max_rows = int(max_rows)
     if max_rows <= 0:
         raise ValueError("max_rows must be positive")
-    launch = _WoProjection(geometry, max_rows)
+    inner = _WoProjection(geometry, max_rows)
+    launch = _WoProjectionLive(inner) if live_rows else inner
     g, w, r, d, h = geometry.o_groups, geometry.o_group_width, geometry.o_lora_rank, geometry.hidden, geometry.heads
-    operands = (
+    operands = with_live_rows((
         Operand("o", torch.bfloat16, f"[rows,{h},512]"),
         Operand("positions", torch.int64, "[rows]", align=8),
         Operand("cos_sin", torch.float32, "[P,64]", align=4),
@@ -254,13 +298,14 @@ def compile_dsv4_wo_projection_aot(geometry: DSV4Geometry = FLASH, *, max_rows: 
         Operand("wo_b_scale", torch.uint8, f"[{((d + 127) // 128) * (g * r // 128) * 512}]"),
         Operand("out", torch.bfloat16, f"[rows,{d}]", "out"),
         Operand("scratch", torch.uint8, "[wo_scratch_bytes]", "scratch"),
-    )
-    slices = (launch.slices_a, launch.slices_b)
+    ), live_rows)
+    slices = (inner.slices_a, inner.slices_b)
     return compile_program(
         launch, name="dsv4_wo_projection", operands=operands, scalars=(Scalar("rows"),),
-        key=(g, w, r, d, launch.key()),
+        key=(g, w, r, d, inner.key()) + (("live_rows",) if live_rows else ()),
         geometry={"groups": g, "group_width": w, "rank": r, "hidden": d, "heads": h,
-                  "max_rows": max_rows, "split_k_slices": slices},
+                  "max_rows": max_rows, "split_k_slices": slices,
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: _layout(geometry, max(int(rows), 1), *slices)["total"]},
         doc=__doc__,
     )

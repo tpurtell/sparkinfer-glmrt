@@ -32,6 +32,7 @@ from b12x._lib.intrinsics import (
     pow2_ceil_ue8m0,
     rsqrt_approx_ftz_f32,
 )
+from b12x._lib.live_rows import exit_thread, load_live_rows
 
 DSV4_PAGE_SIZE = 256
 DSV4_PAYLOAD_BYTES = 576
@@ -127,23 +128,38 @@ class DSV4RankNormPackKV:
                  positions: cute.Pointer, slots: cute.Pointer, cos_sin: cute.Pointer,
                  q_rank_out: cute.Pointer, cache: cute.Pointer, rows: Int32,
                  stream: cuda.CUstream):
+        self._launch(qkv, q_norm, kv_norm, positions, slots, cos_sin, q_rank_out, cache, rows, stream)
+
+    @cute.jit
+    def _launch(self, qkv: cute.Pointer, q_norm: cute.Pointer, kv_norm: cute.Pointer,
+                positions: cute.Pointer, slots: cute.Pointer, cos_sin: cute.Pointer,
+                q_rank_out: cute.Pointer, cache: cute.Pointer, rows: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         width = self.q_rank + DSV4_HEAD
         m = Int64(rows)
-        self.kernel(
-            cute.make_tensor(qkv, cute.make_layout((m, width), stride=(width, 1))),
-            cute.make_tensor(q_norm, cute.make_layout((self.q_rank,))),
-            cute.make_tensor(kv_norm, cute.make_layout((DSV4_HEAD,))),
-            cute.make_tensor(positions, cute.make_layout((m,))),
-            cute.make_tensor(slots, cute.make_layout((m,))),
-            cos_sin,
-            cute.make_tensor(q_rank_out, cute.make_layout((m, self.q_rank), stride=(self.q_rank, 1))),
-            cache,
-        ).launch(grid=(rows, 1, 1), block=(_THREADS, 1, 1), stream=stream)
+        qkv_t = cute.make_tensor(qkv, cute.make_layout((m, width), stride=(width, 1)))
+        qn_t = cute.make_tensor(q_norm, cute.make_layout((self.q_rank,)))
+        kn_t = cute.make_tensor(kv_norm, cute.make_layout((DSV4_HEAD,)))
+        pos_t = cute.make_tensor(positions, cute.make_layout((m,)))
+        slot_t = cute.make_tensor(slots, cute.make_layout((m,)))
+        qr_t = cute.make_tensor(q_rank_out, cute.make_layout((m, self.q_rank), stride=(self.q_rank, 1)))
+        if const_expr(live_rows_ptr is None):
+            self.kernel(
+                qkv_t, qn_t, kn_t, pos_t, slot_t, cos_sin, qr_t, cache,
+            ).launch(grid=(rows, 1, 1), block=(_THREADS, 1, 1), stream=stream)
+        else:
+            self.kernel(
+                qkv_t, qn_t, kn_t, pos_t, slot_t, cos_sin, qr_t, cache, rows, live_rows_ptr,
+            ).launch(grid=(rows, 1, 1), block=(_THREADS, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, qkv: cute.Tensor, q_norm: cute.Tensor, kv_norm: cute.Tensor,
                positions: cute.Tensor, slots: cute.Tensor, cos_sin: cute.Pointer,
-               q_rank_out: cute.Tensor, cache: cute.Pointer):
+               q_rank_out: cute.Tensor, cache: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+        if const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         token = Int64(cute.arch.block_idx()[0])
         tidx = Int32(cute.arch.thread_idx()[0])
         smem = cutlass_utils.SmemAllocator()
@@ -236,16 +252,28 @@ class DSV4QueryNormRope:
     @cute.jit
     def __call__(self, query: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
+        self._launch(query, positions, cos_sin, rows, stream)
+
+    @cute.jit
+    def _launch(self, query: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
-        self.kernel(
-            cute.make_tensor(query, cute.make_layout(
-                (m, self.heads, DSV4_HEAD), stride=(self.heads * DSV4_HEAD, DSV4_HEAD, 1))),
-            cute.make_tensor(positions, cute.make_layout((m,))),
-            cos_sin,
-        ).launch(grid=(rows, self.heads, 1), block=(_THREADS, 1, 1), stream=stream)
+        q_t = cute.make_tensor(query, cute.make_layout(
+            (m, self.heads, DSV4_HEAD), stride=(self.heads * DSV4_HEAD, DSV4_HEAD, 1)))
+        pos_t = cute.make_tensor(positions, cute.make_layout((m,)))
+        if const_expr(live_rows_ptr is None):
+            self.kernel(q_t, pos_t, cos_sin).launch(
+                grid=(rows, self.heads, 1), block=(_THREADS, 1, 1), stream=stream)
+        else:
+            self.kernel(q_t, pos_t, cos_sin, rows, live_rows_ptr).launch(
+                grid=(rows, self.heads, 1), block=(_THREADS, 1, 1), stream=stream)
 
     @cute.kernel
-    def kernel(self, query: cute.Tensor, positions: cute.Tensor, cos_sin: cute.Pointer):
+    def kernel(self, query: cute.Tensor, positions: cute.Tensor, cos_sin: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+        if const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         token = Int64(cute.arch.block_idx()[0])
         head = Int64(cute.arch.block_idx()[1])
         tidx = Int32(cute.arch.thread_idx()[0])
@@ -322,20 +350,33 @@ class DSV4IndexerQueryPost:
     def __call__(self, raw_query: cute.Pointer, raw_weights: cute.Pointer,
                  positions: cute.Pointer, cos_sin: cute.Pointer, query: cute.Pointer,
                  head_weights: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self._launch(raw_query, raw_weights, positions, cos_sin, query, head_weights, rows, stream)
+
+    @cute.jit
+    def _launch(self, raw_query: cute.Pointer, raw_weights: cute.Pointer,
+                positions: cute.Pointer, cos_sin: cute.Pointer, query: cute.Pointer,
+                head_weights: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         h, d = self.heads, _INDEX_HEAD_DIM
-        self.kernel(
-            cute.make_tensor(raw_query, cute.make_layout((m, h, d), stride=(h * d, d, 1))),
-            cute.make_tensor(raw_weights, cute.make_layout((m, h), stride=(h, 1))),
-            cute.make_tensor(positions, cute.make_layout((m,))),
-            cos_sin,
-            query,
-            cute.make_tensor(head_weights, cute.make_layout((m, h), stride=(h, 1))),
-        ).launch(grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+        rq_t = cute.make_tensor(raw_query, cute.make_layout((m, h, d), stride=(h * d, d, 1)))
+        rw_t = cute.make_tensor(raw_weights, cute.make_layout((m, h), stride=(h, 1)))
+        pos_t = cute.make_tensor(positions, cute.make_layout((m,)))
+        hw_t = cute.make_tensor(head_weights, cute.make_layout((m, h), stride=(h, 1)))
+        if const_expr(live_rows_ptr is None):
+            self.kernel(rq_t, rw_t, pos_t, cos_sin, query, hw_t).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+        else:
+            self.kernel(rq_t, rw_t, pos_t, cos_sin, query, hw_t, rows, live_rows_ptr).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, raw_query: cute.Tensor, raw_weights: cute.Tensor, positions: cute.Tensor,
-               cos_sin: cute.Pointer, query: cute.Pointer, head_weights: cute.Tensor):
+               cos_sin: cute.Pointer, query: cute.Pointer, head_weights: cute.Tensor,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+        if const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         token = Int64(cute.arch.block_idx()[0])
         head = Int64(cute.arch.block_idx()[1])
         lane = Int32(cute.arch.thread_idx()[0])

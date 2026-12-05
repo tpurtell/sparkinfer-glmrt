@@ -3542,6 +3542,8 @@ class MHCFinalizeGramKernel:
     ):
         tile_group, token, _ = cute.arch.block_idx()
         if const_expr(live_rows_ptr is not None):
+            if const_expr(_MHC_PDL):
+                cute.arch.griddepcontrol_wait()
             live = load_live_rows(num_tokens, live_rows_ptr)
             if Int32(token) >= live:
                 exit_thread()
@@ -3549,7 +3551,7 @@ class MHCFinalizeGramKernel:
         tile_group = Int32(tile_group)
         tidx = Int32(cute.arch.thread_idx()[0])
 
-        if const_expr(_MHC_PDL):
+        if const_expr(_MHC_PDL and live_rows_ptr is None):
             cute.arch.griddepcontrol_wait()
 
         smem = cutlass_utils.SmemAllocator()

@@ -597,18 +597,33 @@ class SparseMLASplitDecodeSinkMergeKernel:
         attn_sink: cute.Tensor,
         output: cute.Tensor,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
-        self.kernel(
-            tmp_output,
-            tmp_lse,
-            num_chunks_ptr,
-            attn_sink,
-            output,
-        ).launch(
-            grid=(output.shape[0], output.shape[1], _MLA_SCALE_GROUPS),
-            block=[_MERGE_THREADS, 1, 1],
-            stream=stream,
-        )
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(
+                tmp_output,
+                tmp_lse,
+                num_chunks_ptr,
+                attn_sink,
+                output,
+            ).launch(
+                grid=(output.shape[0], output.shape[1], _MLA_SCALE_GROUPS),
+                block=[_MERGE_THREADS, 1, 1],
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                tmp_output,
+                tmp_lse,
+                num_chunks_ptr,
+                attn_sink,
+                output,
+                live_rows_ptr,
+            ).launch(
+                grid=(output.shape[0], output.shape[1], _MLA_SCALE_GROUPS),
+                block=[_MERGE_THREADS, 1, 1],
+                stream=stream,
+            )
 
     @cute.kernel
     def kernel(
@@ -618,7 +633,12 @@ class SparseMLASplitDecodeSinkMergeKernel:
         num_chunks_ptr: cute.Tensor,
         attn_sink: cute.Tensor,
         output: cute.Tensor,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            q_idx = Int32(cute.arch.block_idx()[0])
+            if q_idx >= load_live_rows(Int32(output.shape[0]), live_rows_ptr):
+                exit_thread()
         smem = cutlass_utils.SmemAllocator()
         scratch = smem.allocate_tensor(Float32, cute.make_layout(_MERGE_SMEM_FLOATS), 16)
         if cutlass.const_expr(self.static_num_chunks is None):

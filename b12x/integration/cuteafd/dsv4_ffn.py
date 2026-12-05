@@ -64,6 +64,7 @@ from b12x._lib.intrinsics import div_rn_f32, fmax_f32, fmin_f32
 
 from ._common import FLASH, AotProgram, DSV4Geometry, Operand, Scalar, compile_program
 from ._linear import Fp8LinearStage, block_fp8_lowering, stage_scratch_bytes
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 
 __all__ = [
     "compile_dsv4_expert_input_quant_aot",
@@ -109,15 +110,28 @@ class ClampedSwiGLU:
     @cute.jit
     def __call__(self, gate_up: cute.Pointer, hidden: cute.Pointer, rows: Int32,
                  stream: cuda.CUstream):
+        self._launch(gate_up, hidden, rows, stream)
+
+    @cute.jit
+    def _launch(self, gate_up: cute.Pointer, hidden: cute.Pointer, rows: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         i = self.inter
-        self.kernel(cute.make_tensor(gate_up, cute.make_layout((m, 2 * i), stride=(2 * i, 1))),
-                    cute.make_tensor(hidden, cute.make_layout((m, i), stride=(i, 1)))).launch(
-            grid=(rows, (i + _SWIGLU_THREADS - 1) // _SWIGLU_THREADS, 1),
-            block=(_SWIGLU_THREADS, 1, 1), stream=stream)
+        gu_t = cute.make_tensor(gate_up, cute.make_layout((m, 2 * i), stride=(2 * i, 1)))
+        h_t = cute.make_tensor(hidden, cute.make_layout((m, i), stride=(i, 1)))
+        grid = (rows, (i + _SWIGLU_THREADS - 1) // _SWIGLU_THREADS, 1)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(gu_t, h_t).launch(grid=grid, block=(_SWIGLU_THREADS, 1, 1), stream=stream)
+        else:
+            self.kernel(gu_t, h_t, rows, live_rows_ptr).launch(
+                grid=grid, block=(_SWIGLU_THREADS, 1, 1), stream=stream)
 
     @cute.kernel
-    def kernel(self, gate_up: cute.Tensor, hidden: cute.Tensor):
+    def kernel(self, gate_up: cute.Tensor, hidden: cute.Tensor,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         row = Int64(cute.arch.block_idx()[0])
         col = Int64(cute.arch.block_idx()[1]) * Int64(_SWIGLU_THREADS) + Int64(cute.arch.thread_idx()[0])
         if col < Int64(self.inter):
@@ -139,25 +153,49 @@ class _SharedFFN:
     def __call__(self, x: cute.Pointer, w13: cute.Pointer, w13_scale: cute.Pointer,
                  w2: cute.Pointer, w2_scale: cute.Pointer, out: cute.Pointer,
                  scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self._launch(x, w13, w13_scale, w2, w2_scale, out, scratch, rows, stream)
+
+    @cute.jit
+    def _launch(self, x: cute.Pointer, w13: cute.Pointer, w13_scale: cute.Pointer,
+                w2: cute.Pointer, w2_scale: cute.Pointer, out: cute.Pointer,
+                scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         base = Int64(scratch.toint())
         gate_up = cute.make_ptr(BFloat16, base, cute.AddressSpace.gmem, assumed_align=16)
         hidden_off = base + _align_i64(m * Int64(4 * self.i))
         hidden = cute.make_ptr(BFloat16, hidden_off, cute.AddressSpace.gmem, assumed_align=16)
         stage = hidden_off + _align_i64(m * Int64(2 * self.i))
-        self.w13(x, w13, w13_scale, gate_up, stage, rows, stream)
-        self.swiglu(gate_up, hidden, rows, stream)
-        self.w2(hidden, w2, w2_scale, out, stage, rows, stream)
+        self.w13(x, w13, w13_scale, gate_up, stage, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.swiglu._launch(gate_up, hidden, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.w2(hidden, w2, w2_scale, out, stage, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
-def compile_dsv4_shared_ffn_aot(geometry: DSV4Geometry = FLASH, *, max_rows: int) -> AotProgram:
+class _SharedFFNLive:
+    def __init__(self, inner: _SharedFFN):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w13: cute.Pointer, w13_scale: cute.Pointer,
+                 w2: cute.Pointer, w2_scale: cute.Pointer, out: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner._launch(x, w13, w13_scale, w2, w2_scale, out, scratch, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
+def compile_dsv4_shared_ffn_aot(geometry: DSV4Geometry = FLASH, *, max_rows: int,
+                                live_rows: bool = False) -> AotProgram:
     """V4 shared expert for ``rows <= max_rows``; see module docstring."""
+    if type(live_rows) is not bool:
+        raise ValueError("live_rows must be a bool")
     max_rows = int(max_rows)
     if max_rows <= 0:
         raise ValueError("max_rows must be positive")
-    launch = _SharedFFN(geometry, max_rows)
+    inner = _SharedFFN(geometry, max_rows)
+    launch = _SharedFFNLive(inner) if live_rows else inner
     h, i = geometry.hidden, geometry.moe_inter
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
         Operand("w13", torch.float8_e4m3fn, f"[{2 * i},{h}]"),
         Operand("w13_scale", torch.uint8, f"[{(2 * i + 127) // 128 * ((h + 127) // 128) * 512}]"),
@@ -165,12 +203,14 @@ def compile_dsv4_shared_ffn_aot(geometry: DSV4Geometry = FLASH, *, max_rows: int
         Operand("w2_scale", torch.uint8, f"[{(h + 127) // 128 * ((i + 127) // 128) * 512}]"),
         Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
         Operand("scratch", torch.uint8, "[shared_ffn_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     return compile_program(
         launch, name="dsv4_shared_ffn", operands=operands, scalars=(Scalar("rows"),),
-        key=(h, i, geometry.swiglu_limit, launch.w13.key(), launch.w2.key()),
+        key=(h, i, geometry.swiglu_limit, inner.w13.key(), inner.w2.key())
+        + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "moe_inter": i, "max_rows": max_rows,
-                  "swiglu_limit": geometry.swiglu_limit, "exact_row_cap": 2**31 - 1},
+                  "swiglu_limit": geometry.swiglu_limit, "exact_row_cap": 2**31 - 1,
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: shared_ffn_scratch_bytes(geometry, rows, max_rows)},
         doc=__doc__,
     )
@@ -204,26 +244,46 @@ class _RouterScores:
             self.mma(x, w, logits, live_rows, stream)
 
 
-def compile_dsv4_router_scores_aot(geometry: DSV4Geometry = FLASH, experts: int | None = None) -> AotProgram:
+class _RouterScoresLive:
+    """Decode-bucket router scores over the canonical row-invariant skinny GEMV."""
+
+    def __init__(self, skinny):
+        self.skinny = skinny
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w: cute.Pointer, logits: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, live_rows: Int32, stream: cuda.CUstream):
+        self.skinny(x, w, logits, live_rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_dsv4_router_scores_aot(geometry: DSV4Geometry = FLASH, experts: int | None = None, *,
+                                   live_rows: bool = False) -> AotProgram:
     """Raw FP32 router scores ``x @ gate^T``; see module docstring."""
+    if type(live_rows) is not bool:
+        raise ValueError("live_rows must be a bool")
     e = geometry.routed_experts if experts is None else int(experts)
     h = geometry.hidden
     if e not in (256, 384) or h not in (4096, 7168):
         raise ValueError("DSV4 router scores support 256/384 experts over hidden 4096/7168")
     launch = _RouterScores(e, h)
     s = launch.skinny
+    program_launch = _RouterScoresLive(s) if live_rows else launch
     return compile_program(
-        launch, name="dsv4_router_scores",
-        operands=(Operand("x", torch.bfloat16, f"[rows,{h}]"),
+        program_launch, name="dsv4_router_scores",
+        operands=with_live_rows((Operand("x", torch.bfloat16, f"[rows,{h}]"),
                   Operand("w", torch.bfloat16, f"[{e},{h}]", note="ffn.gate.weight"),
-                  Operand("logits", torch.float32, f"[rows,{e}]", "out")),
+                  Operand("logits", torch.float32, f"[rows,{e}]", "out")), live_rows),
         scalars=(Scalar("live_rows"),),
-        key=(e, h, ROUTER_SKINNY_MAX_ROWS, s.tiles_by_rows),
-        geometry={"hidden": h, "experts": e, "skinny_max_rows": ROUTER_SKINNY_MAX_ROWS, "exact_row_cap": ROUTER_SKINNY_MAX_ROWS}, doc=__doc__,
+        key=(e, h, ROUTER_SKINNY_MAX_ROWS, s.tiles_by_rows) + (("live_rows",) if live_rows else ()),
+        geometry={"hidden": h, "experts": e, "skinny_max_rows": ROUTER_SKINNY_MAX_ROWS,
+                  "exact_row_cap": ROUTER_SKINNY_MAX_ROWS,
+                  **({"live_rows": True} if live_rows else {})},
+        doc=__doc__,
     )
 
 
-def compile_dsv4_prefill_router_scores_aot(geometry: DSV4Geometry = FLASH) -> AotProgram:
+def compile_dsv4_prefill_router_scores_aot(geometry: DSV4Geometry = FLASH, *,
+                                           live_rows: bool = False) -> AotProgram:
     """One BF16-input, FP32-accumulated/output MMA route at every prefill width.
 
     Decode/verify retains its separate skinny route. Keeping the prefill K
@@ -231,6 +291,10 @@ def compile_dsv4_prefill_router_scores_aot(geometry: DSV4Geometry = FLASH) -> Ao
     """
     from b12x.moe._shared.v41_router import _V41RouterScores
 
+    if type(live_rows) is not bool:
+        raise ValueError("live_rows must be a bool")
+    if live_rows:
+        raise ValueError("live_rows is not supported for prefill dsv4_prefill_router_scores programs")
     e, h = geometry.routed_experts, geometry.hidden
     if e not in (256, 384) or h not in (4096, 7168):
         raise ValueError("DSV4 router scores support 256/384 experts over hidden 4096/7168")
@@ -252,19 +316,24 @@ def expert_input_quant_grid(hidden: int, rows: int, sm_count: int) -> int:
     return mxfp8_rows_quant_aot_grid(size_k=hidden, rows=rows, expected_m=80, sm_count=sm_count)
 
 
-def compile_dsv4_expert_input_quant_aot(geometry: DSV4Geometry = FLASH) -> AotProgram:
+def compile_dsv4_expert_input_quant_aot(geometry: DSV4Geometry = FLASH, *,
+                                        live_rows: bool = False) -> AotProgram:
     """Routed-expert BF16 -> FP8 K32 wire-row quantizer; see module docstring."""
     from b12x._lib.quant.mxfp8_rows import compile_mxfp8_rows_quant_aot
 
+    if type(live_rows) is not bool:
+        raise ValueError("live_rows must be a bool")
     h = geometry.hidden
-    compiled = compile_mxfp8_rows_quant_aot(size_k=h, expected_m=80, amax_floor=1e-4, wire_rows=True)
+    compiled = compile_mxfp8_rows_quant_aot(
+        size_k=h, expected_m=80, amax_floor=1e-4, wire_rows=True, live_rows=live_rows)
     return AotProgram(
         name="dsv4_expert_input_quant", compiled=compiled,
-        operands=(Operand("source_ptr", torch.bfloat16, f"[rows,{h}]"),
+        operands=with_live_rows((Operand("source_ptr", torch.bfloat16, f"[rows,{h}]"),
                   Operand("values_ptr", torch.uint32, f"[rows,{(h + h // 32) // 4}] (u8 [rows,{h + h // 32}])", "out"),
                   Operand("scale_rows_ptr", torch.uint8, "values_ptr + H", "out"),
-                  Operand("scale_mma_ptr", torch.uint8, "unused", "in")),
+                  Operand("scale_mma_ptr", torch.uint8, "unused", "in")), live_rows),
         scalars=(Scalar("m"), Scalar("grid_x")),
-        geometry={"hidden": h, "row_bytes": h + h // 32, "expected_m": 80, "amax_floor": 1e-4, "exact_row_cap": 2**31 - 1},
+        geometry={"hidden": h, "row_bytes": h + h // 32, "expected_m": 80, "amax_floor": 1e-4,
+                  "exact_row_cap": 2**31 - 1, **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )

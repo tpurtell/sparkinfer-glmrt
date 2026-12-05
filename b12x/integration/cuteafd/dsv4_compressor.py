@@ -77,6 +77,7 @@ from b12x.attention.dsv4_compressor._cute import (
 from b12x.gemm.bf16_gemv._skinny import RoutedBf16Projection
 
 from ._common import FLASH, DSV4Geometry, Operand, Scalar, compile_program
+from ._live_rows import with_live_rows
 
 __all__ = [
     "compile_dsv4_compressor_continuation_aot",
@@ -116,8 +117,8 @@ class _Base:
 
     @cute.jit
     def _project(self, hidden: cute.Pointer, joint: cute.Pointer, projection: cute.Pointer,
-                 rows: Int32, stream: cuda.CUstream):
-        self.gemm(hidden, joint, projection, rows, stream)
+                 rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        self.gemm(hidden, joint, projection, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 def _bf16(pointer: cute.Pointer):
@@ -137,15 +138,51 @@ class _DecodeC4(_Base):
                  index_norm: cute.Pointer, index_cache: cute.Pointer,
                  index_kv_state: cute.Pointer, index_score_state: cute.Pointer,
                  scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self._launch(hidden, positions, sequence_ids, compressed_slots, cos_sin, joint_projection,
+                     main_ape, main_norm, compressed_cache, main_kv_state, main_score_state,
+                     index_ape, index_norm, index_cache, index_kv_state, index_score_state,
+                     scratch, rows, stream)
+
+    @cute.jit
+    def _launch(self, hidden: cute.Pointer, positions: cute.Pointer, sequence_ids: cute.Pointer,
+                compressed_slots: cute.Pointer, cos_sin: cute.Pointer,
+                joint_projection: cute.Pointer, main_ape: cute.Pointer, main_norm: cute.Pointer,
+                compressed_cache: cute.Pointer, main_kv_state: cute.Pointer,
+                main_score_state: cute.Pointer, index_ape: cute.Pointer,
+                index_norm: cute.Pointer, index_cache: cute.Pointer,
+                index_kv_state: cute.Pointer, index_score_state: cute.Pointer,
+                scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         projection = _bf16(scratch)
-        self._project(hidden, joint_projection, projection, rows, stream)
+        self._project(hidden, joint_projection, projection, rows, stream,
+                      live_rows_ptr=live_rows_ptr)
         m = positions
-        self.main(projection, cos_sin, main_ape, main_norm, compressed_cache, main_kv_state,
-                  main_score_state, positions, sequence_ids, compressed_slots, m, m, m, m, m,
-                  rows, stream)
-        self.index(projection, cos_sin, index_ape, index_norm, index_cache, index_kv_state,
-                   index_score_state, positions, sequence_ids, compressed_slots, m, m, m, m, m,
-                   rows, stream)
+        self.main._launch(projection, cos_sin, main_ape, main_norm, compressed_cache, main_kv_state,
+                          main_score_state, positions, sequence_ids, compressed_slots, m, m, m, m, m,
+                          rows, stream, live_rows_ptr=live_rows_ptr)
+        self.index._launch(projection, cos_sin, index_ape, index_norm, index_cache, index_kv_state,
+                           index_score_state, positions, sequence_ids, compressed_slots, m, m, m, m, m,
+                           rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _DecodeC4Live:
+    def __init__(self, inner: _DecodeC4):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, hidden: cute.Pointer, positions: cute.Pointer, sequence_ids: cute.Pointer,
+                 compressed_slots: cute.Pointer, cos_sin: cute.Pointer,
+                 joint_projection: cute.Pointer, main_ape: cute.Pointer, main_norm: cute.Pointer,
+                 compressed_cache: cute.Pointer, main_kv_state: cute.Pointer,
+                 main_score_state: cute.Pointer, index_ape: cute.Pointer,
+                 index_norm: cute.Pointer, index_cache: cute.Pointer,
+                 index_kv_state: cute.Pointer, index_score_state: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner._launch(hidden, positions, sequence_ids, compressed_slots, cos_sin,
+                           joint_projection, main_ape, main_norm, compressed_cache, main_kv_state,
+                           main_score_state, index_ape, index_norm, index_cache, index_kv_state,
+                           index_score_state, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _DecodeC128(_Base):
@@ -156,12 +193,40 @@ class _DecodeC128(_Base):
                  compressed_cache: cute.Pointer, main_kv_state: cute.Pointer,
                  main_score_state: cute.Pointer, scratch: cute.Pointer, rows: Int32,
                  stream: cuda.CUstream):
+        self._launch(hidden, positions, sequence_ids, compressed_slots, cos_sin, joint_projection,
+                     main_ape, main_norm, compressed_cache, main_kv_state, main_score_state,
+                     scratch, rows, stream)
+
+    @cute.jit
+    def _launch(self, hidden: cute.Pointer, positions: cute.Pointer, sequence_ids: cute.Pointer,
+                compressed_slots: cute.Pointer, cos_sin: cute.Pointer,
+                joint_projection: cute.Pointer, main_ape: cute.Pointer, main_norm: cute.Pointer,
+                compressed_cache: cute.Pointer, main_kv_state: cute.Pointer,
+                main_score_state: cute.Pointer, scratch: cute.Pointer, rows: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         projection = _bf16(scratch)
-        self._project(hidden, joint_projection, projection, rows, stream)
+        self._project(hidden, joint_projection, projection, rows, stream,
+                      live_rows_ptr=live_rows_ptr)
         m = positions
-        self.main(projection, cos_sin, main_ape, main_norm, compressed_cache, main_kv_state,
-                  main_score_state, positions, sequence_ids, compressed_slots, m, m, m, m, m,
-                  rows, stream)
+        self.main._launch(projection, cos_sin, main_ape, main_norm, compressed_cache, main_kv_state,
+                          main_score_state, positions, sequence_ids, compressed_slots, m, m, m, m, m,
+                          rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _DecodeC128Live:
+    def __init__(self, inner: _DecodeC128):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, hidden: cute.Pointer, positions: cute.Pointer, sequence_ids: cute.Pointer,
+                 compressed_slots: cute.Pointer, cos_sin: cute.Pointer,
+                 joint_projection: cute.Pointer, main_ape: cute.Pointer, main_norm: cute.Pointer,
+                 compressed_cache: cute.Pointer, main_kv_state: cute.Pointer,
+                 main_score_state: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(hidden, positions, sequence_ids, compressed_slots, cos_sin,
+                           joint_projection, main_ape, main_norm, compressed_cache, main_kv_state,
+                           main_score_state, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _PrefillC4(_Base):
@@ -228,21 +293,72 @@ class _ContinuationC4(_Base):
                  index_kv_state: cute.Pointer, index_score_state: cute.Pointer,
                  scratch: cute.Pointer, rows: Int32, groups: Int32, sequences: Int32,
                  stream: cuda.CUstream):
+        self._launch(hidden, active_groups, group_sequence_slots, group_source_positions,
+                     group_rope_positions, compressed_slots, active_sequences, sequence_offsets,
+                     sequence_start_positions, state_sequence_ids, cos_sin, joint_projection,
+                     main_ape, main_norm, compressed_cache, main_kv_state, main_score_state,
+                     index_ape, index_norm, index_cache, index_kv_state, index_score_state,
+                     scratch, rows, groups, sequences, stream)
+
+    @cute.jit
+    def _launch(self, hidden: cute.Pointer, active_groups: cute.Pointer,
+                group_sequence_slots: cute.Pointer, group_source_positions: cute.Pointer,
+                group_rope_positions: cute.Pointer, compressed_slots: cute.Pointer,
+                active_sequences: cute.Pointer, sequence_offsets: cute.Pointer,
+                sequence_start_positions: cute.Pointer, state_sequence_ids: cute.Pointer,
+                cos_sin: cute.Pointer, joint_projection: cute.Pointer, main_ape: cute.Pointer,
+                main_norm: cute.Pointer, compressed_cache: cute.Pointer,
+                main_kv_state: cute.Pointer, main_score_state: cute.Pointer,
+                index_ape: cute.Pointer, index_norm: cute.Pointer, index_cache: cute.Pointer,
+                index_kv_state: cute.Pointer, index_score_state: cute.Pointer,
+                scratch: cute.Pointer, rows: Int32, groups: Int32, sequences: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         projection = _bf16(scratch)
-        self._project(hidden, joint_projection, projection, rows, stream)
+        self._project(hidden, joint_projection, projection, rows, stream,
+                      live_rows_ptr=live_rows_ptr)
         meta = (active_groups, group_sequence_slots, group_source_positions,
                 group_rope_positions, compressed_slots, sequence_offsets,
                 sequence_start_positions, state_sequence_ids)
-        self.main(projection, cos_sin, main_ape, main_norm, compressed_cache, main_kv_state,
-                  main_score_state, *meta, groups, stream)
-        self.index(projection, cos_sin, index_ape, index_norm, index_cache, index_kv_state,
-                   index_score_state, *meta, groups, stream)
-        self.main_final(projection, main_ape, main_kv_state, main_score_state, active_sequences,
-                        sequence_offsets, state_sequence_ids, sequence_start_positions,
-                        sequences, stream)
-        self.index_final(projection, index_ape, index_kv_state, index_score_state,
-                         active_sequences, sequence_offsets, state_sequence_ids,
-                         sequence_start_positions, sequences, stream)
+        self.main._launch(projection, cos_sin, main_ape, main_norm, compressed_cache, main_kv_state,
+                          main_score_state, *meta, groups, stream, rows_cap=rows,
+                          live_rows_ptr=live_rows_ptr)
+        self.index._launch(projection, cos_sin, index_ape, index_norm, index_cache, index_kv_state,
+                           index_score_state, *meta, groups, stream, rows_cap=rows,
+                           live_rows_ptr=live_rows_ptr)
+        self.main_final._launch(projection, main_ape, main_kv_state, main_score_state,
+                                active_sequences, sequence_offsets, state_sequence_ids,
+                                sequence_start_positions, sequences, stream, rows_cap=rows,
+                                live_rows_ptr=live_rows_ptr)
+        self.index_final._launch(projection, index_ape, index_kv_state, index_score_state,
+                                 active_sequences, sequence_offsets, state_sequence_ids,
+                                 sequence_start_positions, sequences, stream, rows_cap=rows,
+                                 live_rows_ptr=live_rows_ptr)
+
+
+class _ContinuationC4Live:
+    def __init__(self, inner: _ContinuationC4):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, hidden: cute.Pointer, active_groups: cute.Pointer,
+                 group_sequence_slots: cute.Pointer, group_source_positions: cute.Pointer,
+                 group_rope_positions: cute.Pointer, compressed_slots: cute.Pointer,
+                 active_sequences: cute.Pointer, sequence_offsets: cute.Pointer,
+                 sequence_start_positions: cute.Pointer, state_sequence_ids: cute.Pointer,
+                 cos_sin: cute.Pointer, joint_projection: cute.Pointer, main_ape: cute.Pointer,
+                 main_norm: cute.Pointer, compressed_cache: cute.Pointer,
+                 main_kv_state: cute.Pointer, main_score_state: cute.Pointer,
+                 index_ape: cute.Pointer, index_norm: cute.Pointer, index_cache: cute.Pointer,
+                 index_kv_state: cute.Pointer, index_score_state: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, groups: Int32,
+                 sequences: Int32, stream: cuda.CUstream):
+        self.inner._launch(hidden, active_groups, group_sequence_slots, group_source_positions,
+                           group_rope_positions, compressed_slots, active_sequences,
+                           sequence_offsets, sequence_start_positions, state_sequence_ids, cos_sin,
+                           joint_projection, main_ape, main_norm, compressed_cache, main_kv_state,
+                           main_score_state, index_ape, index_norm, index_cache, index_kv_state,
+                           index_score_state, scratch, rows, groups, sequences, stream,
+                           live_rows_ptr=live_rows_ptr)
 
 
 class _ContinuationC128(_Base):
@@ -257,16 +373,59 @@ class _ContinuationC128(_Base):
                  main_kv_state: cute.Pointer, main_score_state: cute.Pointer,
                  scratch: cute.Pointer, rows: Int32, groups: Int32, sequences: Int32,
                  stream: cuda.CUstream):
+        self._launch(hidden, active_groups, group_sequence_slots, group_source_positions,
+                     group_rope_positions, compressed_slots, active_sequences, sequence_offsets,
+                     sequence_start_positions, state_sequence_ids, cos_sin, joint_projection,
+                     main_ape, main_norm, compressed_cache, main_kv_state, main_score_state,
+                     scratch, rows, groups, sequences, stream)
+
+    @cute.jit
+    def _launch(self, hidden: cute.Pointer, active_groups: cute.Pointer,
+                group_sequence_slots: cute.Pointer, group_source_positions: cute.Pointer,
+                group_rope_positions: cute.Pointer, compressed_slots: cute.Pointer,
+                active_sequences: cute.Pointer, sequence_offsets: cute.Pointer,
+                sequence_start_positions: cute.Pointer, state_sequence_ids: cute.Pointer,
+                cos_sin: cute.Pointer, joint_projection: cute.Pointer, main_ape: cute.Pointer,
+                main_norm: cute.Pointer, compressed_cache: cute.Pointer,
+                main_kv_state: cute.Pointer, main_score_state: cute.Pointer,
+                scratch: cute.Pointer, rows: Int32, groups: Int32, sequences: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         projection = _bf16(scratch)
-        self._project(hidden, joint_projection, projection, rows, stream)
+        self._project(hidden, joint_projection, projection, rows, stream,
+                      live_rows_ptr=live_rows_ptr)
         meta = (active_groups, group_sequence_slots, group_source_positions,
                 group_rope_positions, compressed_slots, sequence_offsets,
                 sequence_start_positions, state_sequence_ids)
-        self.main(projection, cos_sin, main_ape, main_norm, compressed_cache, main_kv_state,
-                  main_score_state, *meta, groups, stream)
-        self.main_final(projection, main_ape, main_kv_state, main_score_state, active_sequences,
-                        sequence_offsets, state_sequence_ids, sequence_start_positions,
-                        sequences, stream)
+        self.main._launch(projection, cos_sin, main_ape, main_norm, compressed_cache, main_kv_state,
+                          main_score_state, *meta, groups, stream, rows_cap=rows,
+                          live_rows_ptr=live_rows_ptr)
+        self.main_final._launch(projection, main_ape, main_kv_state, main_score_state,
+                                active_sequences, sequence_offsets, state_sequence_ids,
+                                sequence_start_positions, sequences, stream, rows_cap=rows,
+                                live_rows_ptr=live_rows_ptr)
+
+
+class _ContinuationC128Live:
+    def __init__(self, inner: _ContinuationC128):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, hidden: cute.Pointer, active_groups: cute.Pointer,
+                 group_sequence_slots: cute.Pointer, group_source_positions: cute.Pointer,
+                 group_rope_positions: cute.Pointer, compressed_slots: cute.Pointer,
+                 active_sequences: cute.Pointer, sequence_offsets: cute.Pointer,
+                 sequence_start_positions: cute.Pointer, state_sequence_ids: cute.Pointer,
+                 cos_sin: cute.Pointer, joint_projection: cute.Pointer, main_ape: cute.Pointer,
+                 main_norm: cute.Pointer, compressed_cache: cute.Pointer,
+                 main_kv_state: cute.Pointer, main_score_state: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, groups: Int32,
+                 sequences: Int32, stream: cuda.CUstream):
+        self.inner._launch(hidden, active_groups, group_sequence_slots, group_source_positions,
+                           group_rope_positions, compressed_slots, active_sequences,
+                           sequence_offsets, sequence_start_positions, state_sequence_ids, cos_sin,
+                           joint_projection, main_ape, main_norm, compressed_cache, main_kv_state,
+                           main_score_state, scratch, rows, groups, sequences, stream,
+                           live_rows_ptr=live_rows_ptr)
 
 
 def _i32(name: str, shape: str) -> Operand:
@@ -298,46 +457,71 @@ def _weights_and_state(geometry: DSV4Geometry, ratio: int) -> tuple[Operand, ...
     return tuple(ops)
 
 
-def _compile(launch, *, geometry, ratio, mode, metadata, scalars):
+def _compile(launch, *, geometry, ratio, mode, metadata, scalars, gemm_key,
+             live_rows: bool = False):
+    operands = with_live_rows(
+        (Operand("hidden", torch.bfloat16, f"[rows,{geometry.hidden}]"),) + metadata
+        + _weights_and_state(geometry, ratio),
+        live_rows,
+    )
     return compile_program(
         launch, name=f"dsv4_compressor_{mode}_c{ratio}",
-        operands=(Operand("hidden", torch.bfloat16, f"[rows,{geometry.hidden}]"),) + metadata
-        + _weights_and_state(geometry, ratio),
-        scalars=scalars, key=(geometry.hidden, ratio, mode, geometry.norm_eps, launch.gemm.key()),
+        operands=operands,
+        scalars=scalars,
+        key=(geometry.hidden, ratio, mode, geometry.norm_eps, gemm_key)
+        + (("live_rows",) if live_rows else ()),
         geometry={"hidden": geometry.hidden, "ratio": ratio, "mode": mode,
-                  "joint_width": joint_width(ratio), "cache_format": "fp8"},
+                  "joint_width": joint_width(ratio), "cache_format": "fp8",
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: compressor_scratch_bytes(ratio, rows)},
         doc=__doc__,
     )
 
 
-def compile_dsv4_compressor_decode_aot(geometry: DSV4Geometry = FLASH, *, ratio: int):
+def compile_dsv4_compressor_decode_aot(geometry: DSV4Geometry = FLASH, *, ratio: int,
+                                       live_rows: bool = False):
     """One sequence-unique row per launch row; see module docstring."""
-    launch = (_DecodeC4 if ratio == 4 else _DecodeC128)(geometry, ratio, "decode")
+    if type(live_rows) is not bool:
+        raise ValueError("live_rows must be a bool")
+    inner = (_DecodeC4 if ratio == 4 else _DecodeC128)(geometry, ratio, "decode")
+    launch = (_DecodeC4Live if ratio == 4 else _DecodeC128Live)(inner) if live_rows else inner
     metadata = (_i32("positions", "[rows]"), _i32("sequence_ids", "[rows]"),
                 _i32("compressed_slots", "[rows]"))
     return _compile(launch, geometry=geometry, ratio=ratio, mode="decode", metadata=metadata,
-                    scalars=(Scalar("rows"),))
+                    scalars=(Scalar("rows"),), gemm_key=inner.gemm.key(), live_rows=live_rows)
 
 
-def compile_dsv4_compressor_prefill_aot(geometry: DSV4Geometry = FLASH, *, ratio: int):
+def compile_dsv4_compressor_prefill_aot(geometry: DSV4Geometry = FLASH, *, ratio: int,
+                                        live_rows: bool = False):
     """Initial prefill (every sequence from position 0); see module docstring."""
+    if type(live_rows) is not bool:
+        raise ValueError("live_rows must be a bool")
+    if live_rows:
+        raise ValueError("live_rows is not supported for prefill dsv4_compressor programs")
     launch = (_PrefillC4 if ratio == 4 else _PrefillC128)(geometry, ratio, "prefill")
     metadata = (_i32("active_groups", "[1]"), _i32("group_source_starts", "[G]"),
                 _i32("group_rope_positions", "[G]"), _i32("compressed_slots", "[G]"),
                 _i32("active_sequences", "[1]"), _i32("sequence_offsets", "[C+1]"),
                 _i32("state_sequence_ids", "[C]"))
     return _compile(launch, geometry=geometry, ratio=ratio, mode="prefill", metadata=metadata,
-                    scalars=(Scalar("rows"), Scalar("groups"), Scalar("sequences")))
+                    scalars=(Scalar("rows"), Scalar("groups"), Scalar("sequences")),
+                    gemm_key=launch.gemm.key())
 
 
-def compile_dsv4_compressor_continuation_aot(geometry: DSV4Geometry = FLASH, *, ratio: int):
+def compile_dsv4_compressor_continuation_aot(geometry: DSV4Geometry = FLASH, *, ratio: int,
+                                             live_rows: bool = False):
     """Ordered continuation chunk per sequence; see module docstring."""
-    launch = (_ContinuationC4 if ratio == 4 else _ContinuationC128)(geometry, ratio, "continuation")
+    if type(live_rows) is not bool:
+        raise ValueError("live_rows must be a bool")
+    inner = (_ContinuationC4 if ratio == 4 else _ContinuationC128)(geometry, ratio, "continuation")
+    launch = ((_ContinuationC4Live if ratio == 4 else _ContinuationC128Live)(inner)
+              if live_rows else inner)
     metadata = (_i32("active_groups", "[1]"), _i32("group_sequence_slots", "[G]"),
                 _i32("group_source_positions", "[G]"), _i32("group_rope_positions", "[G]"),
                 _i32("compressed_slots", "[G]"), _i32("active_sequences", "[1]"),
                 _i32("sequence_offsets", "[C+1]"), _i32("sequence_start_positions", "[C]"),
                 _i32("state_sequence_ids", "[C]"))
     return _compile(launch, geometry=geometry, ratio=ratio, mode="continuation",
-                    metadata=metadata, scalars=(Scalar("rows"), Scalar("groups"), Scalar("sequences")))
+                    metadata=metadata,
+                    scalars=(Scalar("rows"), Scalar("groups"), Scalar("sequences")),
+                    gemm_key=inner.gemm.key(), live_rows=live_rows)

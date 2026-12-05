@@ -44,6 +44,7 @@ from b12x._lib.intrinsics import (
     pow2_ceil_ue8m0,
     rsqrt_approx_ftz_f32,
 )
+from b12x._lib.live_rows import exit_thread, load_live_rows
 from b12x.attention.dsv4_producer._cute import _fma_rn, rope_pair
 
 MAIN_HEAD = 512
@@ -173,9 +174,25 @@ class DSV4CompressorPool(_Head):
 
         ``units`` is rows (decode) or the group capacity (prefill/continuation).
         """
-        self.kernel(projection, cos_sin, ape, norm, cache, kv_state, score_state,
-                    a0, a1, a2, a3, a4, a5, a6, a7).launch(
-            grid=(units, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(projection, cos_sin, ape, norm, cache, kv_state, score_state,
+                     a0, a1, a2, a3, a4, a5, a6, a7, units, stream)
+
+    @cute.jit
+    def _launch(self, projection: cute.Pointer, cos_sin: cute.Pointer, ape: cute.Pointer,
+                norm: cute.Pointer, cache: cute.Pointer, kv_state: cute.Pointer,
+                score_state: cute.Pointer, a0: cute.Pointer, a1: cute.Pointer,
+                a2: cute.Pointer, a3: cute.Pointer, a4: cute.Pointer, a5: cute.Pointer,
+                a6: cute.Pointer, a7: cute.Pointer, units: Int32, stream: cuda.CUstream,
+                rows_cap: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+        if const_expr(live_rows_ptr is None):
+            self.kernel(projection, cos_sin, ape, norm, cache, kv_state, score_state,
+                        a0, a1, a2, a3, a4, a5, a6, a7).launch(
+                grid=(units, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            cap = units if const_expr(rows_cap is None) else rows_cap
+            self.kernel(projection, cos_sin, ape, norm, cache, kv_state, score_state,
+                        a0, a1, a2, a3, a4, a5, a6, a7, cap, live_rows_ptr).launch(
+                grid=(units, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     # ------------------------------------------------------------------ loads
     @cute.jit
@@ -239,8 +256,17 @@ class DSV4CompressorPool(_Head):
                norm: cute.Pointer, cache: cute.Pointer, kv_state: cute.Pointer,
                score_state: cute.Pointer, a0: cute.Pointer, a1: cute.Pointer,
                a2: cute.Pointer, a3: cute.Pointer, a4: cute.Pointer, a5: cute.Pointer,
-               a6: cute.Pointer, a7: cute.Pointer):
+               a6: cute.Pointer, a7: cute.Pointer, rows_cap: Int32 | None = None,
+               live_rows_ptr: cute.Pointer | None = None):
         unit = Int32(cute.arch.block_idx()[0])
+        if const_expr(live_rows_ptr is not None):
+            live = load_live_rows(rows_cap, live_rows_ptr)
+            if const_expr(self.mode == "decode"):
+                if unit >= live:
+                    exit_thread()
+            else:
+                if (live == Int32(0)) | (unit >= live):
+                    exit_thread()
         tidx = Int32(cute.arch.thread_idx()[0])
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(_storage(self.warps))
@@ -510,16 +536,37 @@ class DSV4CompressorFinalize(_Head):
                  sequence_start_positions: cute.Pointer, sequences: Int32,
                  stream: cuda.CUstream):
         """``sequence_start_positions`` is ignored for prefill (chunks start at 0)."""
-        self.kernel(projection, ape, kv_state, score_state, active_sequences, sequence_offsets,
-                    state_sequence_ids, sequence_start_positions).launch(
-            grid=(sequences, self.state_rows, 1), block=(self.finalize_threads, 1, 1), stream=stream)
+        self._launch(projection, ape, kv_state, score_state, active_sequences, sequence_offsets,
+                     state_sequence_ids, sequence_start_positions, sequences, stream)
+
+    @cute.jit
+    def _launch(self, projection: cute.Pointer, ape: cute.Pointer, kv_state: cute.Pointer,
+                score_state: cute.Pointer, active_sequences: cute.Pointer,
+                sequence_offsets: cute.Pointer, state_sequence_ids: cute.Pointer,
+                sequence_start_positions: cute.Pointer, sequences: Int32,
+                stream: cuda.CUstream, rows_cap: Int32 | None = None,
+                live_rows_ptr: cute.Pointer | None = None):
+        if const_expr(live_rows_ptr is None):
+            self.kernel(projection, ape, kv_state, score_state, active_sequences, sequence_offsets,
+                        state_sequence_ids, sequence_start_positions).launch(
+                grid=(sequences, self.state_rows, 1), block=(self.finalize_threads, 1, 1), stream=stream)
+        else:
+            cap = sequences if const_expr(rows_cap is None) else rows_cap
+            self.kernel(projection, ape, kv_state, score_state, active_sequences, sequence_offsets,
+                        state_sequence_ids, sequence_start_positions, cap, live_rows_ptr).launch(
+                grid=(sequences, self.state_rows, 1), block=(self.finalize_threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, projection: cute.Pointer, ape: cute.Pointer, kv_state: cute.Pointer,
                score_state: cute.Pointer, active_sequences: cute.Pointer,
                sequence_offsets: cute.Pointer, state_sequence_ids: cute.Pointer,
-               sequence_start_positions: cute.Pointer):
+               sequence_start_positions: cute.Pointer, rows_cap: Int32 | None = None,
+               live_rows_ptr: cute.Pointer | None = None):
         seq_slot = Int32(cute.arch.block_idx()[0])
+        if const_expr(live_rows_ptr is not None):
+            live = load_live_rows(rows_cap, live_rows_ptr)
+            if (live == Int32(0)) | (seq_slot >= live):
+                exit_thread()
         state_row = Int32(cute.arch.block_idx()[1])
         tidx = Int32(cute.arch.thread_idx()[0])
         if seq_slot < _ld(active_sequences, Int32(0)):

@@ -70,6 +70,7 @@ from b12x.gemm.bf16_gemv._skinny import RoutedBf16Projection
 
 from ._common import FLASH, DSV4Geometry, Operand, Scalar, compile_program
 from ._linear import Fp8LinearStage, block_fp8_lowering, stage_scratch_bytes
+from ._live_rows import with_live_rows
 
 __all__ = [
     "compile_dsv4_index_producer_aot",
@@ -128,14 +129,40 @@ class _Producer:
                  kv_norm: cute.Pointer, main_kv_cache: cute.Pointer, query: cute.Pointer,
                  q_rank: cute.Pointer, scratch: cute.Pointer, rows: Int32,
                  stream: cuda.CUstream):
+        self._launch(hidden, positions, main_slots, cos_sin, w_qkv, w_qkv_scale, w_q, w_q_scale,
+                     q_norm, kv_norm, main_kv_cache, query, q_rank, scratch, rows, stream)
+
+    @cute.jit
+    def _launch(self, hidden: cute.Pointer, positions: cute.Pointer, main_slots: cute.Pointer,
+                cos_sin: cute.Pointer, w_qkv: cute.Pointer, w_qkv_scale: cute.Pointer,
+                w_q: cute.Pointer, w_q_scale: cute.Pointer, q_norm: cute.Pointer,
+                kv_norm: cute.Pointer, main_kv_cache: cute.Pointer, query: cute.Pointer,
+                q_rank: cute.Pointer, scratch: cute.Pointer, rows: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         base = Int64(scratch.toint())
         qkv = cute.make_ptr(cutlass.BFloat16, base, cute.AddressSpace.gmem, assumed_align=16)
         stage = base + _align_i64(Int64(rows) * Int64((self.q + 512) * 2))
-        self.qkv(hidden, w_qkv, w_qkv_scale, qkv, stage, rows, stream)
-        self.pack(qkv, q_norm, kv_norm, positions, main_slots, cos_sin, q_rank, main_kv_cache,
-                  rows, stream)
-        self.wq_b(q_rank, w_q, w_q_scale, query, stage, rows, stream)
-        self.query_post(query, positions, cos_sin, rows, stream)
+        self.qkv(hidden, w_qkv, w_qkv_scale, qkv, stage, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.pack._launch(qkv, q_norm, kv_norm, positions, main_slots, cos_sin, q_rank,
+                          main_kv_cache, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.wq_b(q_rank, w_q, w_q_scale, query, stage, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.query_post._launch(query, positions, cos_sin, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _ProducerLive:
+    def __init__(self, inner: _Producer):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, hidden: cute.Pointer, positions: cute.Pointer, main_slots: cute.Pointer,
+                 cos_sin: cute.Pointer, w_qkv: cute.Pointer, w_qkv_scale: cute.Pointer,
+                 w_q: cute.Pointer, w_q_scale: cute.Pointer, q_norm: cute.Pointer,
+                 kv_norm: cute.Pointer, main_kv_cache: cute.Pointer, query: cute.Pointer,
+                 q_rank: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(hidden, positions, main_slots, cos_sin, w_qkv, w_qkv_scale, w_q,
+                           w_q_scale, q_norm, kv_norm, main_kv_cache, query, q_rank, scratch,
+                           rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _IndexProducer:
@@ -150,15 +177,40 @@ class _IndexProducer:
                  cos_sin: cute.Pointer, w_q: cute.Pointer, w_q_scale: cute.Pointer,
                  w_proj: cute.Pointer, query: cute.Pointer, head_weights: cute.Pointer,
                  scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self._launch(q_rank, hidden, positions, cos_sin, w_q, w_q_scale, w_proj, query,
+                     head_weights, scratch, rows, stream)
+
+    @cute.jit
+    def _launch(self, q_rank: cute.Pointer, hidden: cute.Pointer, positions: cute.Pointer,
+                cos_sin: cute.Pointer, w_q: cute.Pointer, w_q_scale: cute.Pointer,
+                w_proj: cute.Pointer, query: cute.Pointer, head_weights: cute.Pointer,
+                scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         base = Int64(scratch.toint())
         m = Int64(rows)
         raw_query = cute.make_ptr(cutlass.BFloat16, base, cute.AddressSpace.gmem, assumed_align=16)
         weights_off = base + _align_i64(m * Int64(_INDEX_WIDTH * 2))
         raw_weights = cute.make_ptr(cutlass.BFloat16, weights_off, cute.AddressSpace.gmem, assumed_align=16)
         stage = weights_off + _align_i64(m * Int64(64 * 2))
-        self.wq_b(q_rank, w_q, w_q_scale, raw_query, stage, rows, stream)
-        self.proj(hidden, w_proj, raw_weights, rows, stream)
-        self.post(raw_query, raw_weights, positions, cos_sin, query, head_weights, rows, stream)
+        self.wq_b(q_rank, w_q, w_q_scale, raw_query, stage, rows, stream,
+                  live_rows_ptr=live_rows_ptr)
+        self.proj(hidden, w_proj, raw_weights, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.post._launch(raw_query, raw_weights, positions, cos_sin, query, head_weights, rows,
+                          stream, live_rows_ptr=live_rows_ptr)
+
+
+class _IndexProducerLive:
+    def __init__(self, inner: _IndexProducer):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q_rank: cute.Pointer, hidden: cute.Pointer, positions: cute.Pointer,
+                 cos_sin: cute.Pointer, w_q: cute.Pointer, w_q_scale: cute.Pointer,
+                 w_proj: cute.Pointer, query: cute.Pointer, head_weights: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner._launch(q_rank, hidden, positions, cos_sin, w_q, w_q_scale, w_proj, query,
+                           head_weights, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 def _check_capacity(max_rows: int) -> int:
@@ -168,12 +220,16 @@ def _check_capacity(max_rows: int) -> int:
     return max_rows
 
 
-def compile_dsv4_producer_aot(geometry: DSV4Geometry = FLASH, *, max_rows: int):
+def compile_dsv4_producer_aot(geometry: DSV4Geometry = FLASH, *, max_rows: int,
+                              live_rows: bool = False):
     """Fused Q/KV producer for ``rows <= max_rows``; see module docstring."""
+    if type(live_rows) is not bool:
+        raise ValueError("live_rows must be a bool")
     max_rows = _check_capacity(max_rows)
-    launch = _Producer(geometry, max_rows)
+    inner = _Producer(geometry, max_rows)
+    launch = _ProducerLive(inner) if live_rows else inner
     h, q, n = geometry.hidden, geometry.q_lora_rank, geometry.heads
-    operands = (
+    operands = with_live_rows((
         Operand("hidden", torch.bfloat16, f"[rows,{h}]"),
         Operand("positions", torch.int64, "[rows]", align=8),
         Operand("main_slots", torch.int64, "[rows]", align=8),
@@ -188,23 +244,29 @@ def compile_dsv4_producer_aot(geometry: DSV4Geometry = FLASH, *, max_rows: int):
         Operand("query", torch.bfloat16, f"[rows,{n},512]", "out"),
         Operand("q_rank", torch.bfloat16, f"[rows,{q}]", "out"),
         Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     return compile_program(
         launch, name="dsv4_producer", operands=operands, scalars=(Scalar("rows"),),
-        key=(h, q, n, geometry.norm_eps, max_rows <= 8, launch.qkv.key(), launch.wq_b.key()),
+        key=(h, q, n, geometry.norm_eps, max_rows <= 8, inner.qkv.key(), inner.wq_b.key())
+        + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "q_lora_rank": q, "heads": n, "max_rows": max_rows,
-                  "cache_format": "fp8", "eps": geometry.norm_eps},
+                  "cache_format": "fp8", "eps": geometry.norm_eps,
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: producer_scratch_bytes(geometry, rows, max_rows)},
         doc=__doc__,
     )
 
 
-def compile_dsv4_index_producer_aot(geometry: DSV4Geometry = FLASH, *, max_rows: int):
+def compile_dsv4_index_producer_aot(geometry: DSV4Geometry = FLASH, *, max_rows: int,
+                                    live_rows: bool = False):
     """C4 index-query producer for ``rows <= max_rows``; see module docstring."""
+    if type(live_rows) is not bool:
+        raise ValueError("live_rows must be a bool")
     max_rows = _check_capacity(max_rows)
-    launch = _IndexProducer(geometry, max_rows)
+    inner = _IndexProducer(geometry, max_rows)
+    launch = _IndexProducerLive(inner) if live_rows else inner
     h, q = geometry.hidden, geometry.q_lora_rank
-    operands = (
+    operands = with_live_rows((
         Operand("q_rank", torch.bfloat16, f"[rows,{q}]"),
         Operand("hidden", torch.bfloat16, f"[rows,{h}]"),
         Operand("positions", torch.int64, "[rows]", align=8),
@@ -215,11 +277,12 @@ def compile_dsv4_index_producer_aot(geometry: DSV4Geometry = FLASH, *, max_rows:
         Operand("query", torch.float8_e4m3fn, "[rows,64,128]", "out"),
         Operand("head_weights", torch.float32, "[rows,64]", "out"),
         Operand("scratch", torch.uint8, "[index_producer_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     return compile_program(
         launch, name="dsv4_index_producer", operands=operands, scalars=(Scalar("rows"),),
-        key=(h, q, launch.wq_b.key(), launch.proj.key()),
-        geometry={"hidden": h, "q_lora_rank": q, "max_rows": max_rows},
+        key=(h, q, inner.wq_b.key(), inner.proj.key()) + (("live_rows",) if live_rows else ()),
+        geometry={"hidden": h, "q_lora_rank": q, "max_rows": max_rows,
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: index_producer_scratch_bytes(geometry, rows, max_rows)},
         doc=__doc__,
     )

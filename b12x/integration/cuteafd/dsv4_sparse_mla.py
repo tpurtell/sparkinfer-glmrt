@@ -59,6 +59,7 @@ from cutlass import Float32, Int32, Int64
 from b12x.attention._shared.cute.ops import LOG2_E
 
 from ._common import FLASH, DSV4Geometry, Operand, Scalar, compile_program
+from ._live_rows import with_live_rows
 
 __all__ = ["compile_dsv4_sparse_mla_aot", "sparse_mla_scratch_bytes"]
 
@@ -300,6 +301,15 @@ class _Decode:
                  indexed_indices: cute.Pointer, indexed_lengths: cute.Pointer,
                  attn_sink: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
+        self._launch(q, swa_cache, swa_indices, swa_lengths, indexed_cache, indexed_indices,
+                     indexed_lengths, attn_sink, out, scratch, rows, stream)
+
+    @cute.jit
+    def _launch(self, q: cute.Pointer, swa_cache: cute.Pointer, swa_indices: cute.Pointer,
+                swa_lengths: cute.Pointer, indexed_cache: cute.Pointer,
+                indexed_indices: cute.Pointer, indexed_lengths: cute.Pointer,
+                attn_sink: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         n, s = self.heads, self.splits
         base = Int64(scratch.toint())
@@ -325,23 +335,39 @@ class _Decode:
                     cute.make_tensor(indexed_indices, cute.make_layout((m, width), stride=(width, 1))),
                     cute.make_tensor(indexed_lengths, cute.make_layout((m,))),
                     Int32(self.num_main_chunks), Int64(self.extra_stride), rows, stream,
+                    live_rows_ptr=live_rows_ptr,
                 )
             else:
                 self.kernels[kernel].call_pertok(
                     qt, kv, idx, partials, partial_lse, scale, Float32(1.0), lens,
-                    Int64(_SWA_PAGE_BYTES), rows, stream,
+                    Int64(_SWA_PAGE_BYTES), rows, stream, live_rows_ptr=live_rows_ptr,
                 )
         self.merge(
             partials, partial_lse, lens, cute.make_tensor(attn_sink, cute.make_layout((n,))),
             cute.make_tensor(out, cute.make_layout((m, n, _HEAD), stride=(n * _HEAD, _HEAD, 1))),
-            stream,
+            stream, live_rows_ptr=live_rows_ptr,
         )
+
+
+class _DecodeLive:
+    def __init__(self, inner: _Decode):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, swa_cache: cute.Pointer, swa_indices: cute.Pointer,
+                 swa_lengths: cute.Pointer, indexed_cache: cute.Pointer,
+                 indexed_indices: cute.Pointer, indexed_lengths: cute.Pointer,
+                 attn_sink: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(q, swa_cache, swa_indices, swa_lengths, indexed_cache, indexed_indices,
+                           indexed_lengths, attn_sink, out, scratch, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
 
 
 def compile_dsv4_sparse_mla_aot(geometry: DSV4Geometry = FLASH, *, route: str = "prefill",
                                 max_rows: int = 1, indexed_width: int = 0,
                                 indexed_page_rows: int = 64, sm_count: int | None = None,
-                                precision: str = "fp8"):
+                                precision: str = "fp8", live_rows: bool = False):
     """Compressed sparse MLA with sink; see the module docstring for the ABI.
 
     ``indexed_width`` 0 compiles the window-only program (compress ratio 0
@@ -349,6 +375,8 @@ def compile_dsv4_sparse_mla_aot(geometry: DSV4Geometry = FLASH, *, route: str = 
     ``indexed_page_rows=64``; C128 layers ``indexed_page_rows=2`` and a width
     that is a multiple of 64 covering the longest compressed prefix.
     """
+    if type(live_rows) is not bool:
+        raise ValueError("live_rows must be a bool")
     if precision not in ("bf16", "fp8"):
         raise ValueError("precision must be 'bf16' or 'fp8'")
     if sm_count is not None and (type(sm_count) is not int or sm_count <= 0):
@@ -358,18 +386,23 @@ def compile_dsv4_sparse_mla_aot(geometry: DSV4Geometry = FLASH, *, route: str = 
         raise ValueError("indexed_width must be zero or a positive multiple of 64")
     if width and indexed_page_rows not in (2, 64):
         raise ValueError("indexed_page_rows must be 64 (C4) or 2 (C128)")
+    if live_rows and route != "decode":
+        raise ValueError("live_rows is supported only for route='decode'")
     precision_args = {"precision": "bf16"} if precision == "bf16" else {}
     if route == "prefill":
         launch = _Prefill(geometry, width, indexed_page_rows, **precision_args)
         splits = 0
+        key = launch.key
     elif route == "decode":
-        launch = _Decode(geometry, int(max_rows), width, indexed_page_rows, sm_count, **precision_args)
-        splits = launch.splits
+        inner = _Decode(geometry, int(max_rows), width, indexed_page_rows, sm_count, **precision_args)
+        launch = _DecodeLive(inner) if live_rows else inner
+        splits = inner.splits
+        key = inner.key
     else:
         raise ValueError("route must be 'prefill' or 'decode'")
     n = geometry.heads
     pb = _indexed_page_bytes(indexed_page_rows) if width else 0
-    operands = (
+    operands = with_live_rows((
         Operand("q", torch.bfloat16, f"[rows,{n},512]"),
         Operand("swa_cache", torch.uint8, "[pages,149760]"),
         Operand("swa_indices", torch.int32, "[rows,128]", align=4),
@@ -380,14 +413,16 @@ def compile_dsv4_sparse_mla_aot(geometry: DSV4Geometry = FLASH, *, route: str = 
         Operand("attn_sink", torch.float32, f"[{n}]", align=4),
         Operand("out", torch.bfloat16, f"[rows,{n},512]", "out"),
         Operand("scratch", torch.uint8, "[sparse_mla_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     return compile_program(
         launch, name=f"dsv4_sparse_mla_{route}", operands=operands, scalars=(Scalar("rows"),),
-        key=(n, width, int(indexed_page_rows) if width else 0, launch.key),
+        key=(n, width, int(indexed_page_rows) if width else 0, key)
+        + (("live_rows",) if live_rows else ()),
         geometry={"heads": n, "route": route, "max_rows": int(max_rows), "indexed_width": width,
                   "indexed_page_rows": int(indexed_page_rows) if width else 0,
                   "indexed_page_bytes": pb, "num_splits": splits,
-                  **({"attention_precision": "bf16"} if precision == "bf16" else {})},
+                  **({"attention_precision": "bf16"} if precision == "bf16" else {}),
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: sparse_mla_scratch_bytes(
             route=route, heads=n, rows=rows, num_splits=splits)},
         doc=__doc__,

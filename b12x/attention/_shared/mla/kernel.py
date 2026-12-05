@@ -798,32 +798,58 @@ class UnifiedDecodeKernel:
         stride_extra_kv_block: Int64,
         num_tokens: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         # DUAL-CACHE PER-TOKEN entry (P10b): both the MAIN and EXTRA section lengths
         # are read per-token (topk_length / extra_topk_length at t=blockIdx.x). The
         # main/extra chunk split (num_main_chunks) stays UNIFORM (workspace geometry
         # over the MAX topk); per-token clamping zeroes the over-allocated chunks.
-        self.kernel_extra_pertok(
-            q_all,
-            kv_cache_u8,
-            swa_indices,
-            mid_out,
-            mid_lse,
-            sm_scale_log2,
-            latent_scale,
-            topk_length,
-            stride_kv_block,
-            extra_kv_cache_u8,
-            extra_indices,
-            extra_topk_length,
-            num_main_chunks,
-            stride_extra_kv_block,
-        ).launch(
-            grid=(num_tokens, self.h_blocks, self.num_splits),
-            block=[self.block_threads, 1, 1],
-            min_blocks_per_mp=1,
-            stream=stream,
-        )
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel_extra_pertok(
+                q_all,
+                kv_cache_u8,
+                swa_indices,
+                mid_out,
+                mid_lse,
+                sm_scale_log2,
+                latent_scale,
+                topk_length,
+                stride_kv_block,
+                extra_kv_cache_u8,
+                extra_indices,
+                extra_topk_length,
+                num_main_chunks,
+                stride_extra_kv_block,
+            ).launch(
+                grid=(num_tokens, self.h_blocks, self.num_splits),
+                block=[self.block_threads, 1, 1],
+                min_blocks_per_mp=1,
+                stream=stream,
+            )
+        else:
+            self.kernel_extra_pertok(
+                q_all,
+                kv_cache_u8,
+                swa_indices,
+                mid_out,
+                mid_lse,
+                sm_scale_log2,
+                latent_scale,
+                topk_length,
+                stride_kv_block,
+                extra_kv_cache_u8,
+                extra_indices,
+                extra_topk_length,
+                num_main_chunks,
+                stride_extra_kv_block,
+                num_tokens,
+                live_rows_ptr,
+            ).launch(
+                grid=(num_tokens, self.h_blocks, self.num_splits),
+                block=[self.block_threads, 1, 1],
+                min_blocks_per_mp=1,
+                stream=stream,
+            )
 
     @cute.kernel
     def kernel(
@@ -1248,6 +1274,8 @@ class UnifiedDecodeKernel:
         extra_topk_length: cute.Tensor,
         num_main_chunks: Int32,
         stride_extra_kv_block: Int64,
+        num_tokens: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         # DUAL-CACHE PER-TOKEN @cute.kernel (P10b): both MAIN and EXTRA section
         # lengths are read per-token (topk_length / extra_topk_length at
@@ -1272,6 +1300,8 @@ class UnifiedDecodeKernel:
             extra_topk_length,
             has_extra=True,
             per_token_len=True,
+            live_rows_cap=num_tokens,
+            live_rows_ptr=live_rows_ptr,
         )
 
     @cute.jit

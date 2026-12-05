@@ -227,6 +227,8 @@ class MHCPostVectorKernel:
         bx, by, _ = cute.arch.block_idx()
         tok_i32 = Int32(bx if const_expr(self.rows_first) else by)
         if const_expr(live_rows_ptr is not None):
+            if const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
             live = load_live_rows(rows, live_rows_ptr)
             if tok_i32 >= live:
                 exit_thread()
@@ -235,7 +237,7 @@ class MHCPostVectorKernel:
         tidx = Int64(cute.arch.thread_idx()[0])
         lane = Int32(tidx) & Int32(31)
 
-        if const_expr(self.use_pdl):
+        if const_expr(self.use_pdl and live_rows_ptr is None):
             cute.arch.griddepcontrol_wait()
 
         # Load 4 prev_post + 16 prev_comb scalars via 1 coalesced instruction per warp

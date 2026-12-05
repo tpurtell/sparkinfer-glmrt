@@ -345,6 +345,8 @@ def _geometry_key(geometry: DSV4Geometry) -> tuple:
 def compile_dsv4_mhc_pre_aot(geometry: DSV4Geometry = FLASH, *, partials_per_cta: int = 4,
                              live_rows: bool = False):
     """mHC pre with fused RMSNorm; see module docstring for the ABI."""
+    if type(live_rows) is not bool:
+        raise ValueError("live_rows must be a bool")
     ops = _stream_ops(geometry)
     h = geometry.hidden
     operands = with_live_rows((
@@ -376,6 +378,8 @@ def compile_dsv4_mhc_post_pre_aot(geometry: DSV4Geometry = FLASH, *, max_rows: i
     token block then launch adjacently) without changing its arithmetic.
     ``wide_partials_per_cta`` optionally fuses decode partial groups at
     ``wide_min_rows`` while retaining each output's reduction tree and scratch ABI."""
+    if type(live_rows) is not bool:
+        raise ValueError("live_rows must be a bool")
     route = mhc_post_pre_route(max_rows) if route is None else route
     if live_rows and route != "decode":
         raise ValueError("live_rows is supported only for mHC post_pre route='decode'")
@@ -414,6 +418,8 @@ def compile_dsv4_mhc_post_pre_aot(geometry: DSV4Geometry = FLASH, *, max_rows: i
 
 def compile_dsv4_mhc_post_aot(geometry: DSV4Geometry = FLASH, *, live_rows: bool = False):
     """mHC post (mix back): out = post * x + comb^T residual."""
+    if type(live_rows) is not bool:
+        raise ValueError("live_rows must be a bool")
     h = geometry.hidden
     operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
@@ -438,6 +444,8 @@ def compile_dsv4_mhc_post_aot(geometry: DSV4Geometry = FLASH, *, live_rows: bool
 def compile_dsv4_mhc_head_aot(geometry: DSV4Geometry = FLASH, *, store_collapsed: bool = False,
                               live_rows: bool = False):
     """Terminal hc_head collapse + final RMSNorm (CuTe port of run_head)."""
+    if type(live_rows) is not bool:
+        raise ValueError("live_rows must be a bool")
     h = geometry.hidden
     operands = with_live_rows((
         Operand("residual", torch.bfloat16, f"[rows,4,{h}]"),

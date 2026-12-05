@@ -137,7 +137,8 @@ class Fp8LinearStage:
 
     @cute.jit
     def __call__(self, source: cute.Pointer, w_values: cute.Pointer, w_scales: cute.Pointer,
-                 out: cute.Pointer, scratch: Int64, rows: Int32, stream: cuda.CUstream):
+                 out: cute.Pointer, scratch: Int64, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         values_off = Int64(0)
         scale_rows_off = values_off + _align_i64(m * Int64(self.k))
@@ -155,7 +156,7 @@ class Fp8LinearStage:
             cute.make_ptr(cutlass.Uint32, scratch + values_off, cute.AddressSpace.gmem, assumed_align=16),
             cute.make_ptr(cutlass.Uint8, scratch + scale_rows_off, cute.AddressSpace.gmem, assumed_align=16),
             cute.make_ptr(cutlass.Uint8, scratch + scale_mma_off, cute.AddressSpace.gmem, assumed_align=16),
-            rows, Int32(self.k), grid, stream,
+            rows, Int32(self.k), grid, stream, live_rows_ptr=live_rows_ptr,
         )
         a = cute.make_ptr(cutlass.Float8E4M3FN, scratch + values_off, cute.AddressSpace.gmem, assumed_align=16)
         sfa = cute.make_ptr(cutlass.Float8E8M0FNU, scratch + scale_mma_off, cute.AddressSpace.gmem, assumed_align=16)
@@ -167,7 +168,15 @@ class Fp8LinearStage:
         if const_expr(self.slices > 1):
             self.store_one(alpha, stream)
             partials = cute.make_ptr(cutlass.Float32, scratch + split_off, cute.AddressSpace.gmem, assumed_align=16)
-            self.gemm(a, b, sfa, sfb, partials, qc_values, qc_rows, sfa, alpha, rows, stream)
-            self.reduce(partials, out, rows, stream)
+            if const_expr(live_rows_ptr is None):
+                self.gemm(a, b, sfa, sfb, partials, qc_values, qc_rows, sfa, alpha, rows, stream)
+            else:
+                self.gemm._launch(a, b, sfa, sfb, partials, qc_values, qc_rows, sfa, alpha, rows, stream,
+                                  live_rows_ptr=live_rows_ptr)
+            self.reduce(partials, out, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
-            self.gemm(a, b, sfa, sfb, out, qc_values, qc_rows, sfa, alpha, rows, stream)
+            if const_expr(live_rows_ptr is None):
+                self.gemm(a, b, sfa, sfb, out, qc_values, qc_rows, sfa, alpha, rows, stream)
+            else:
+                self.gemm._launch(a, b, sfa, sfb, out, qc_values, qc_rows, sfa, alpha, rows, stream,
+                                  live_rows_ptr=live_rows_ptr)

@@ -25,6 +25,7 @@ from b12x._lib.intrinsics import (
     pow2_ceil_ue8m0,
     ue8m0_to_output_scale,
 )
+from b12x._lib.live_rows import load_live_rows
 from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
 )
@@ -142,6 +143,34 @@ class _WOQuantCuTeLaunch:
         grid_x: Int32,
         stream: cuda.CUstream,
     ) -> None:
+        self._launch(
+            source_ptr,
+            positions_ptr,
+            cos_sin_ptr,
+            values_ptr,
+            scale_rows_ptr,
+            scale_mma_ptr,
+            m,
+            cos_sin_len,
+            grid_x,
+            stream,
+        )
+
+    @cute.jit
+    def _launch(
+        self,
+        source_ptr: cute.Pointer,
+        positions_ptr: cute.Pointer,
+        cos_sin_ptr: cute.Pointer,
+        values_ptr: cute.Pointer,
+        scale_rows_ptr: cute.Pointer,
+        scale_mma_ptr: cute.Pointer,
+        m: Int32,
+        cos_sin_len: Int32,
+        grid_x: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ) -> None:
         source = cute.make_tensor(
             source_ptr,
             cute.make_layout((m * self._total_k,)),
@@ -160,14 +189,31 @@ class _WOQuantCuTeLaunch:
             scale_mma_ptr,
             cute.make_layout((max(512, ((self._groups_k + 3) // 4) * 512),)),
         )
-        self.kernel(
-            source, positions, cos_sin, values_u32, scale_rows, scale_mma, m
-        ).launch(
-            grid=(grid_x, 1, 1),
-            block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
-            stream=stream,
-        )
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(
+                source, positions, cos_sin, values_u32, scale_rows, scale_mma, m
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self._threads, 1, 1],
+                cluster=(1, 1, 1),
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                source,
+                positions,
+                cos_sin,
+                values_u32,
+                scale_rows,
+                scale_mma,
+                m,
+                live_rows_ptr,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self._threads, 1, 1],
+                cluster=(1, 1, 1),
+                stream=stream,
+            )
 
     @cute.kernel
     def kernel(
@@ -179,6 +225,7 @@ class _WOQuantCuTeLaunch:
         scale_rows: cute.Tensor,
         scale_mma: cute.Tensor,
         m: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -193,7 +240,8 @@ class _WOQuantCuTeLaunch:
         lane8 = lane % Int32(8)
         group_tiles = Int32(self._groups_k // 4)
         task = Int32(bidx) * Int32(self._warps_per_cta) + warp
-        total_tasks = m * group_tiles
+        live_m = load_live_rows(m, live_rows_ptr)
+        total_tasks = live_m * group_tiles
         while task < total_tasks:
             row = task // group_tiles
             block = (task % group_tiles) * Int32(4) + subgroup

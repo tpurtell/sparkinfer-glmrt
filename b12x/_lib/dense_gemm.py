@@ -61,6 +61,7 @@ from b12x._lib.compiler import (
     compile as b12x_compile,
 )
 from b12x._lib.compile_plan import attach_programs
+from b12x._lib.live_rows import exit_thread, load_live_rows
 from b12x._lib.utils import (
     cuda_stream_from_int_or_current,
     cuda_stream_to_int,
@@ -1255,6 +1256,7 @@ class DenseGemmKernel:
         epilogue_op: cutlass.Constexpr = lambda x: x,
         x_bf16: cute.Tensor = None,
         w_gscale: cute.Tensor = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         """Execute the GEMM operation.
 
@@ -1456,48 +1458,93 @@ class DenseGemmKernel:
         else:
             b_packed_smem_layout_arg = self.b_smem_layout_staged
 
-        self.kernel(
-            tma_atom_a,
-            tma_tensor_a,
-            a,
-            quant_a_source,
-            quant_a_positions,
-            quant_a_cos_sin,
-            tma_atom_b,
-            tma_tensor_b,
-            b,
-            tma_atom_sfa,
-            tma_tensor_sfa,
-            sfa if self.manual_bk64_sf else sfa_tensor,
-            tma_atom_sfb,
-            tma_tensor_sfb,
-            sfb if self.manual_bk64_sf else sfb_tensor,
-            tma_atom_c,
-            tma_tensor_c,
-            c,
-            quant_c_values,
-            quant_c_scale_rows,
-            quant_c_scale_mma,
-            self.tiled_mma,
-            self.mma_atom,
-            self.cta_layout_mnk,
-            self.a_smem_layout_staged,
-            self.b_smem_layout_staged,
-            b_packed_smem_layout_arg,
-            self.sfa_smem_layout_staged,
-            self.sfb_smem_layout_staged,
-            self.epi_smem_layout_staged,
-            tile_sched_params,
-            epilogue_op,
-            alpha,
-            x_bf16,
-            w_gscale,
-        ).launch(
-            grid=grid,
-            block=[self.threads_per_cta, 1, 1],
-            cluster=[1, 1, 1],
-            stream=stream,
-        )
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(
+                tma_atom_a,
+                tma_tensor_a,
+                a,
+                quant_a_source,
+                quant_a_positions,
+                quant_a_cos_sin,
+                tma_atom_b,
+                tma_tensor_b,
+                b,
+                tma_atom_sfa,
+                tma_tensor_sfa,
+                sfa if self.manual_bk64_sf else sfa_tensor,
+                tma_atom_sfb,
+                tma_tensor_sfb,
+                sfb if self.manual_bk64_sf else sfb_tensor,
+                tma_atom_c,
+                tma_tensor_c,
+                c,
+                quant_c_values,
+                quant_c_scale_rows,
+                quant_c_scale_mma,
+                self.tiled_mma,
+                self.mma_atom,
+                self.cta_layout_mnk,
+                self.a_smem_layout_staged,
+                self.b_smem_layout_staged,
+                b_packed_smem_layout_arg,
+                self.sfa_smem_layout_staged,
+                self.sfb_smem_layout_staged,
+                self.epi_smem_layout_staged,
+                tile_sched_params,
+                epilogue_op,
+                alpha,
+                x_bf16,
+                w_gscale,
+            ).launch(
+                grid=grid,
+                block=[self.threads_per_cta, 1, 1],
+                cluster=[1, 1, 1],
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                tma_atom_a,
+                tma_tensor_a,
+                a,
+                quant_a_source,
+                quant_a_positions,
+                quant_a_cos_sin,
+                tma_atom_b,
+                tma_tensor_b,
+                b,
+                tma_atom_sfa,
+                tma_tensor_sfa,
+                sfa if self.manual_bk64_sf else sfa_tensor,
+                tma_atom_sfb,
+                tma_tensor_sfb,
+                sfb if self.manual_bk64_sf else sfb_tensor,
+                tma_atom_c,
+                tma_tensor_c,
+                c,
+                quant_c_values,
+                quant_c_scale_rows,
+                quant_c_scale_mma,
+                self.tiled_mma,
+                self.mma_atom,
+                self.cta_layout_mnk,
+                self.a_smem_layout_staged,
+                self.b_smem_layout_staged,
+                b_packed_smem_layout_arg,
+                self.sfa_smem_layout_staged,
+                self.sfb_smem_layout_staged,
+                self.epi_smem_layout_staged,
+                tile_sched_params,
+                epilogue_op,
+                alpha,
+                x_bf16,
+                w_gscale,
+                live_rows_ptr,
+            ).launch(
+                grid=grid,
+                block=[self.threads_per_cta, 1, 1],
+                cluster=[1, 1, 1],
+                stream=stream,
+            )
         return
 
     def _partition_fragment_SFA(
@@ -1772,7 +1819,13 @@ class DenseGemmKernel:
         alpha: cute.Tensor,
         directX_bf16: cute.Tensor,
         w_gscale: cute.Tensor,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            live_m = load_live_rows(Int32(directC_mnl.shape[0]), live_rows_ptr)
+            if live_m <= Int32(0):
+                exit_thread()
+
         # Keep alpha in FP32 for precision
         alpha_value = alpha[0].to(cutlass.Float32)
         if cutlass.const_expr(self.alpha_reciprocal):
@@ -2253,6 +2306,20 @@ class DenseGemmKernel:
                 tile_sched_params, block_idx, cute.arch.grid_dim()
             )
             work_tile = tile_sched.initial_work_tile_info()
+
+        if cutlass.const_expr(live_rows_ptr is not None):
+            while work_tile.is_valid_tile and (
+                work_tile.tile_idx[0] * Int32(self.tile_shape_mnk[0]) >= live_m
+            ):
+                if cutlass.const_expr(
+                    self.single_work_tile_per_cta or self.direct_one_m_tile_scheduler
+                ):
+                    work_tile = WorkTileInfo(
+                        work_tile.tile_idx, cutlass.Boolean(0)
+                    )
+                else:
+                    tile_sched.advance_to_next_work()
+                    work_tile = tile_sched.get_current_work()
 
         # Pipeline states
         mainloop_producer_state = pipeline.make_pipeline_state(
@@ -2883,8 +2950,10 @@ class DenseGemmKernel:
                                 tile_coord_mnl[1] * Int32(self.tile_shape_mnk[1])
                                 + coord[0]
                             )
-                            if m_coord < Int32(
-                                directC_mnl.shape[0]
+                            if m_coord < (
+                                live_m
+                                if cutlass.const_expr(live_rows_ptr is not None)
+                                else Int32(directC_mnl.shape[0])
                             ) and n_coord < Int32(directC_mnl.shape[1]):
                                 directC_mnl[
                                     (
@@ -2905,6 +2974,13 @@ class DenseGemmKernel:
                     else:
                         tile_sched.advance_to_next_work()
                         work_tile = tile_sched.get_current_work()
+                        if cutlass.const_expr(live_rows_ptr is not None):
+                            while work_tile.is_valid_tile and (
+                                work_tile.tile_idx[0] * Int32(self.tile_shape_mnk[0])
+                                >= live_m
+                            ):
+                                tile_sched.advance_to_next_work()
+                                work_tile = tile_sched.get_current_work()
 
                 if cutlass.const_expr(self.block_fp8 and self.c_dtype == cutlass.Float32
                         and self.split_k_slices == 1 and not self.quantize_c and not self.row_scale):
@@ -2916,7 +2992,11 @@ class DenseGemmKernel:
                             coord = block_fp8_coord_mn[acc_m, acc_n]
                             m_coord = tile_coord_mnl[0] * Int32(self.tile_shape_mnk[0]) + coord[0]
                             n_coord = tile_coord_mnl[1] * Int32(self.tile_shape_mnk[1]) + coord[1]
-                            if m_coord < Int32(directC_mnl.shape[0]) and n_coord < Int32(directC_mnl.shape[1]):
+                            if m_coord < (
+                                live_m
+                                if cutlass.const_expr(live_rows_ptr is not None)
+                                else Int32(directC_mnl.shape[0])
+                            ) and n_coord < Int32(directC_mnl.shape[1]):
                                 value = result_mn[acc_m, acc_n]
                                 if cutlass.const_expr(not self.alpha_is_one):
                                     value = alpha_value * value
@@ -2926,6 +3006,13 @@ class DenseGemmKernel:
                     else:
                         tile_sched.advance_to_next_work()
                         work_tile = tile_sched.get_current_work()
+                        if cutlass.const_expr(live_rows_ptr is not None):
+                            while work_tile.is_valid_tile and (
+                                work_tile.tile_idx[0] * Int32(self.tile_shape_mnk[0])
+                                >= live_m
+                            ):
+                                tile_sched.advance_to_next_work()
+                                work_tile = tile_sched.get_current_work()
 
                 elif cutlass.const_expr(not self.swap_ab):
                     # EPILOGUE
@@ -3126,9 +3213,22 @@ class DenseGemmKernel:
                                                 + coord1[1]
                                             )
                                             if (
-                                                m_coord0 < Int32(directC_mnl.shape[0])
+                                                m_coord0
+                                                < (
+                                                    live_m
+                                                    if cutlass.const_expr(
+                                                        live_rows_ptr is not None
+                                                    )
+                                                    else Int32(directC_mnl.shape[0])
+                                                )
                                                 and m_coord1
-                                                < Int32(directC_mnl.shape[0])
+                                                < (
+                                                    live_m
+                                                    if cutlass.const_expr(
+                                                        live_rows_ptr is not None
+                                                    )
+                                                    else Int32(directC_mnl.shape[0])
+                                                )
                                                 and n_coord0
                                                 < Int32(directC_mnl.shape[1])
                                                 and n_coord1
@@ -3169,8 +3269,12 @@ class DenseGemmKernel:
                                                 * Int32(self.tile_shape_mnk[1])
                                                 + coord[1]
                                             )
-                                            if m_coord < Int32(
-                                                directC_mnl.shape[0]
+                                            if m_coord < (
+                                                live_m
+                                                if cutlass.const_expr(
+                                                    live_rows_ptr is not None
+                                                )
+                                                else Int32(directC_mnl.shape[0])
                                             ) and n_coord < Int32(directC_mnl.shape[1]):
                                                 c_offset = cute.crd2idx(
                                                     (
@@ -3207,8 +3311,12 @@ class DenseGemmKernel:
                                                 * Int32(self.tile_shape_mnk[1])
                                                 + coord[1]
                                             )
-                                            if m_coord < Int32(
-                                                directC_mnl.shape[0]
+                                            if m_coord < (
+                                                live_m
+                                                if cutlass.const_expr(
+                                                    live_rows_ptr is not None
+                                                )
+                                                else Int32(directC_mnl.shape[0])
                                             ) and n_coord < Int32(directC_mnl.shape[1]):
                                                 directC_mnl[
                                                     (m_coord, n_coord, split_idx)
@@ -3500,6 +3608,18 @@ class DenseGemmKernel:
                                     else:
                                         tile_sched.advance_to_next_work()
                                         work_tile = tile_sched.get_current_work()
+                                        if cutlass.const_expr(
+                                            live_rows_ptr is not None
+                                        ):
+                                            while work_tile.is_valid_tile and (
+                                                work_tile.tile_idx[0]
+                                                * Int32(self.tile_shape_mnk[0])
+                                                >= live_m
+                                            ):
+                                                tile_sched.advance_to_next_work()
+                                                work_tile = (
+                                                    tile_sched.get_current_work()
+                                                )
                                     if work_tile.is_valid_tile:
                                         self.epilog_sync_barrier.arrive_and_wait()
 
@@ -3533,7 +3653,13 @@ class DenseGemmKernel:
                                                     + n_local
                                                 )
                                                 m_coord = tile_coord_mnl[0] * Int32(self.tile_shape_mnk[0]) + Int32(epi_m * self.epi_tile[0] + m_iter)
-                                                if m_coord < Int32(directC_mnl.shape[0]) and n_local < Int32(
+                                                if m_coord < (
+                                                    live_m
+                                                    if cutlass.const_expr(
+                                                        live_rows_ptr is not None
+                                                    )
+                                                    else Int32(directC_mnl.shape[0])
+                                                ) and n_local < Int32(
                                                     self.epi_tile[1]
                                                 ) and n_coord < Int32(directC_mnl.shape[1]):
                                                     directC_mnl[
@@ -3578,15 +3704,84 @@ class DenseGemmKernel:
                                                     )
                                                 ] = sC[(Int32(0), n_local, epi_buffer)]
                                 elif cutlass.const_expr(not self.quantize_c):
-                                    if warp_idx == 0:
-                                        cute.copy(
-                                            tma_atom_c,
-                                            bSG_sD[(None, epi_buffer)],
-                                            bSG_gD[(None, gmem_coord)],
-                                        )
-                                        if has_multi_epi_store:
-                                            tma_store_pipeline.producer_commit()
-                                            tma_store_pipeline.producer_acquire()
+                                    if cutlass.const_expr(live_rows_ptr is None):
+                                        if warp_idx == 0:
+                                            cute.copy(
+                                                tma_atom_c,
+                                                bSG_sD[(None, epi_buffer)],
+                                                bSG_gD[(None, gmem_coord)],
+                                            )
+                                            if has_multi_epi_store:
+                                                tma_store_pipeline.producer_commit()
+                                                tma_store_pipeline.producer_acquire()
+                                    else:
+                                        epi_m_base = tile_coord_mnl[0] * Int32(
+                                            self.tile_shape_mnk[0]
+                                        ) + Int32(epi_m * self.epi_tile[0])
+                                        if epi_m_base < live_m:
+                                            if (
+                                                epi_m_base + Int32(self.epi_tile[0])
+                                                <= live_m
+                                            ):
+                                                if warp_idx == 0:
+                                                    cute.copy(
+                                                        tma_atom_c,
+                                                        bSG_sD[(None, epi_buffer)],
+                                                        bSG_gD[(None, gmem_coord)],
+                                                    )
+                                                    if has_multi_epi_store:
+                                                        tma_store_pipeline.producer_commit()
+                                                        tma_store_pipeline.producer_acquire()
+                                            else:
+                                                m_limit = live_m - epi_m_base
+                                                for m_iter in cutlass.range(
+                                                    m_limit, unroll=1
+                                                ):
+                                                    for n_iter in cutlass.range_constexpr(
+                                                        (
+                                                            self.epi_tile[1]
+                                                            + self.num_mma_warps
+                                                            * self.num_threads_per_warp
+                                                            - 1
+                                                        )
+                                                        // (
+                                                            self.num_mma_warps
+                                                            * self.num_threads_per_warp
+                                                        )
+                                                    ):
+                                                        _nl = Int32(tidx) + Int32(
+                                                            n_iter
+                                                            * self.num_mma_warps
+                                                            * self.num_threads_per_warp
+                                                        )
+                                                        _nc = (
+                                                            tile_coord_mnl[1]
+                                                            * Int32(
+                                                                self.tile_shape_mnk[1]
+                                                            )
+                                                            + Int32(
+                                                                epi_n * self.epi_tile[1]
+                                                            )
+                                                            + _nl
+                                                        )
+                                                        if _nl < Int32(
+                                                            self.epi_tile[1]
+                                                        ) and _nc < Int32(
+                                                            directC_mnl.shape[1]
+                                                        ):
+                                                            directC_mnl[
+                                                                (
+                                                                    epi_m_base + m_iter,
+                                                                    _nc,
+                                                                    tile_coord_mnl[2],
+                                                                )
+                                                            ] = sC[
+                                                                (
+                                                                    m_iter,
+                                                                    _nl,
+                                                                    epi_buffer,
+                                                                )
+                                                            ]
 
                     # Advance to the next work tile
                     if cutlass.const_expr(not self.quantize_c):
@@ -3598,6 +3793,14 @@ class DenseGemmKernel:
                         else:
                             tile_sched.advance_to_next_work()
                             work_tile = tile_sched.get_current_work()
+                            if cutlass.const_expr(live_rows_ptr is not None):
+                                while work_tile.is_valid_tile and (
+                                    work_tile.tile_idx[0]
+                                    * Int32(self.tile_shape_mnk[0])
+                                    >= live_m
+                                ):
+                                    tile_sched.advance_to_next_work()
+                                    work_tile = tile_sched.get_current_work()
                     if has_multi_epi_store and cutlass.const_expr(
                         self.split_k_slices == 1
                     ):
@@ -4634,6 +4837,13 @@ class DenseGemmKernel:
                 else:
                     tile_sched.advance_to_next_work()
                     work_tile = tile_sched.get_current_work()
+                    if cutlass.const_expr(live_rows_ptr is not None):
+                        while work_tile.is_valid_tile and (
+                            work_tile.tile_idx[0] * Int32(self.tile_shape_mnk[0])
+                            >= live_m
+                        ):
+                            tile_sched.advance_to_next_work()
+                            work_tile = tile_sched.get_current_work()
 
             mainloop_pipeline.producer_tail(mainloop_producer_state)
         return
@@ -5214,6 +5424,36 @@ class _DenseGemmLaunch:
         m: cutlass.Int32,
         current_stream: cuda.CUstream,
     ):
+        self._launch(
+            a_ptr,
+            b_ptr,
+            sfa_ptr,
+            sfb_ptr,
+            c_ptr,
+            quant_c_values_ptr,
+            quant_c_scale_rows_ptr,
+            quant_c_scale_mma_ptr,
+            alpha_ptr,
+            m,
+            current_stream,
+        )
+
+    @cute.jit
+    def _launch(
+        self,
+        a_ptr: cute.Pointer,
+        b_ptr: cute.Pointer,
+        sfa_ptr: cute.Pointer,
+        sfb_ptr: cute.Pointer,
+        c_ptr: cute.Pointer,
+        quant_c_values_ptr: cute.Pointer,
+        quant_c_scale_rows_ptr: cute.Pointer,
+        quant_c_scale_mma_ptr: cute.Pointer,
+        alpha_ptr: cute.Pointer,
+        m: cutlass.Int32,
+        current_stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
         a_tensor = cute.make_tensor(
             a_ptr,
             layout=cute.make_ordered_layout(
@@ -5353,6 +5593,7 @@ class _DenseGemmLaunch:
             alpha_tensor,
             max_active_clusters,
             current_stream,
+            live_rows_ptr=live_rows_ptr,
         )
 
 
@@ -7099,17 +7340,30 @@ class _DenseSplitKReduce:
 
     @cute.jit
     def __call__(self, partials: cute.Pointer, output: cute.Pointer,
-                 m: Int32, stream: cuda.CUstream):
-        self.kernel(partials, output, m).launch(
-            grid=((Int64(m) * self.n + 255) // 256, 1, 1),
-            block=(256, 1, 1), stream=stream,
-        )
+                 m: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(partials, output, m).launch(
+                grid=((Int64(m) * self.n + 255) // 256, 1, 1),
+                block=(256, 1, 1), stream=stream,
+            )
+        else:
+            self.kernel(partials, output, m, live_rows_ptr).launch(
+                grid=((Int64(m) * self.n + 255) // 256, 1, 1),
+                block=(256, 1, 1), stream=stream,
+            )
 
     @cute.kernel
-    def kernel(self, partials: cute.Pointer, output: cute.Pointer, m: Int32):
+    def kernel(self, partials: cute.Pointer, output: cute.Pointer, m: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         offset = Int64(cute.arch.block_idx()[0]) * 256 + cute.arch.thread_idx()[0]
         size = Int64(m) * self.n
-        if offset < size:
+        live_size = (
+            Int64(load_live_rows(m, live_rows_ptr)) * self.n
+            if cutlass.const_expr(live_rows_ptr is not None)
+            else size
+        )
+        if offset < live_size:
             value = cutlass.Float32(0)
             for part in cutlass.range_constexpr(self.slices):
                 value += partials[Int64(part) * size + offset]

@@ -551,6 +551,8 @@ def _topk_program_launch(launch, *, live_rows: bool = False):
 def compile_dsv4_index_topk_aot(geometry: DSV4Geometry = FLASH, *, max_rows: int, max_pages: int,
                                 mode: str = "prefill", live_rows: bool = False):
     """C4 index top-k for ``rows <= max_rows`` and ``table_width <= max_pages``."""
+    if type(live_rows) is not bool:
+        raise ValueError("live_rows must be a bool")
     if mode not in ("prefill", "decode"):
         raise ValueError("mode must be prefill or decode")
     if live_rows and mode != "decode":
