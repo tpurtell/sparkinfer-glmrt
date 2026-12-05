@@ -37,9 +37,15 @@ from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _bf16, _fp8_scale, _reduction_storage, _warp_max, _warp_sum
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from ._mimo_kernels import LOG2_E
 from ._qwen4_kernels import _sigmoid
 from .pointwise import _add, _mul, _sqrt_rn, _sub, _view
+
+
+def _check_live_rows(live_rows: bool) -> None:
+    if not isinstance(live_rows, bool):
+        raise ValueError("live_rows must be boolean")
 
 
 class ShortConv:
@@ -55,19 +61,37 @@ class ShortConv:
         return BFloat16(Float32(proj[address]) * Float32(proj[address + 2 * self.channels]))
 
     @cute.jit
+    def _launch(self, proj: cute.Pointer, weight: cute.Pointer, history: cute.Pointer,
+                first: cute.Pointer, slots: cute.Pointer, out: cute.Pointer,
+                rows: Int32, history_stride: Int64, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        grid = (rows, self.channels // self.threads, 1)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.convolve(proj, weight, history, first, slots, out, history_stride).launch(
+                grid=grid, block=(self.threads, 1, 1), stream=stream)
+            self.commit(proj, history, first, slots, rows, history_stride).launch(
+                grid=grid, block=(self.threads, 1, 1), stream=stream)
+        else:
+            if rows > Int32(0):
+                self.convolve(proj, weight, history, first, slots, out, history_stride, rows, live_rows_ptr).launch(
+                    grid=grid, block=(self.threads, 1, 1), stream=stream)
+                self.commit(proj, history, first, slots, rows, history_stride, live_rows_ptr).launch(
+                    grid=grid, block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, proj: cute.Pointer, weight: cute.Pointer, history: cute.Pointer,
                  first: cute.Pointer, slots: cute.Pointer, out: cute.Pointer,
                  rows: Int32, history_stride: Int64, stream: cuda.CUstream):
-        grid = (rows, self.channels // self.threads, 1)
-        self.convolve(proj, weight, history, first, slots, out, history_stride).launch(
-            grid=grid, block=(self.threads, 1, 1), stream=stream)
-        self.commit(proj, history, first, slots, rows, history_stride).launch(
-            grid=grid, block=(self.threads, 1, 1), stream=stream)
+        self._launch(proj, weight, history, first, slots, out, rows, history_stride, stream)
 
     @cute.kernel
     def convolve(self, proj: cute.Pointer, weight: cute.Pointer, history: cute.Pointer,
-                 first: cute.Pointer, slots: cute.Pointer, out: cute.Pointer, history_stride: Int64):
+                 first: cute.Pointer, slots: cute.Pointer, out: cute.Pointer, history_stride: Int64,
+                 rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         col = Int64(cute.arch.block_idx()[1]) * self.threads + Int64(cute.arch.thread_idx()[0])
         begin = Int64(first[row])
         slot = Int64(slots[row])
@@ -88,12 +112,18 @@ class ShortConv:
 
     @cute.kernel
     def commit(self, proj: cute.Pointer, history: cute.Pointer, first: cute.Pointer,
-               slots: cute.Pointer, rows: Int32, history_stride: Int64):
+               slots: cute.Pointer, rows: Int32, history_stride: Int64,
+               live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        effective_rows = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            effective_rows = load_live_rows(rows, live_rows_ptr)
+            if row >= Int64(effective_rows):
+                exit_thread()
         col = Int64(cute.arch.block_idx()[1]) * self.threads + Int64(cute.arch.thread_idx()[0])
         slot = Int64(slots[row])
-        last = row + 1 == Int64(rows)
-        if row + 1 < Int64(rows):
+        last = row + 1 == Int64(effective_rows)
+        if row + 1 < Int64(effective_rows):
             last = Int64(first[row + 1]) != Int64(first[row]) or Int64(slots[row + 1]) != slot
         if slot >= 0 and last:
             begin = Int64(first[row])
@@ -109,19 +139,37 @@ class ShortConv:
                 history[slot * history_stride + tap * self.channels + col] = x
 
 
-def compile_short_conv(*, channels: int, max_rows: int):
+class _ShortConvLive:
+    def __init__(self, inner: ShortConv):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, proj: cute.Pointer, weight: cute.Pointer, history: cute.Pointer,
+                 first: cute.Pointer, slots: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, history_stride: Int64,
+                 stream: cuda.CUstream):
+        self.inner._launch(proj, weight, history, first, slots, out, rows, history_stride, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
+def compile_short_conv(*, channels: int, max_rows: int, live_rows: bool = False):
+    _check_live_rows(live_rows)
     if channels not in (1024, 2048) or not 1 <= max_rows <= 2**31 - 1:
         raise ValueError("invalid LFM3 short-convolution channels or row capacity")
+    inner = ShortConv(channels)
+    launch = _ShortConvLive(inner) if live_rows else inner
     return compile_program(
-        ShortConv(channels), name="lfm3_short_conv", operands=(
+        launch, name="lfm3_short_conv", operands=with_live_rows((
             Operand("proj", torch.bfloat16, f"[rows,3,{channels}]"),
             Operand("weight", torch.bfloat16, f"[{channels},7]"),
             Operand("history", torch.bfloat16, f"[slots,7,{channels}]", "inout"),
             Operand("first", torch.int32, "[rows]"), Operand("slots", torch.int32, "[rows]"),
             Operand("out", torch.bfloat16, f"[rows,{channels}]", "out"),
-        ), scalars=(Scalar("rows"), Scalar("history_stride", "int64")),
-        key=(channels, max_rows), geometry={"channels": channels, "taps": 7, "max_rows": max_rows,
-            "history": "oldest_first", "cache_abi": 1}, doc=__doc__)
+        ), live_rows), scalars=(Scalar("rows"), Scalar("history_stride", "int64")),
+        key=(channels, max_rows) + (("live_rows",) if live_rows else ()),
+        geometry={"channels": channels, "taps": 7, "max_rows": max_rows,
+                  "history": "oldest_first", "cache_abi": 1,
+                  **({"live_rows": True} if live_rows else {})}, doc=__doc__)
 
 
 class _Rotary:
@@ -130,14 +178,29 @@ class _Rotary:
         self.active_pairs = active_pairs
 
     @cute.jit
+    def _launch(self, src: cute.Pointer, cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer,
+                out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(src, cos, sin, positions, out).launch(grid=(rows, self.heads, 1), block=(64, 1, 1), stream=stream)
+        else:
+            if rows > Int32(0):
+                self.kernel(src, cos, sin, positions, out, rows, live_rows_ptr).launch(
+                    grid=(rows, self.heads, 1), block=(64, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, src: cute.Pointer, cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer,
                  out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(src, cos, sin, positions, out).launch(grid=(rows, self.heads, 1), block=(64, 1, 1), stream=stream)
+        self._launch(src, cos, sin, positions, out, rows, stream)
 
     @cute.kernel
     def kernel(self, src: cute.Pointer, cos: cute.Pointer, sin: cute.Pointer,
-               positions: cute.Pointer, out: cute.Pointer):
+               positions: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int64(row) >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         pair = Int64(cute.arch.thread_idx()[0])
         index = (Int64(row) * self.heads + Int64(head)) * 128 + pair
         re = Float32(src[index])
@@ -153,22 +216,37 @@ class _Rotary:
             out[index + 64] = BFloat16(im)
 
 
-def compile_rotary(*, heads: int, active_pairs: int):
+class _RotaryLive:
+    def __init__(self, inner: _Rotary):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, src: cute.Pointer, cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer,
+                 out: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(src, cos, sin, positions, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_rotary(*, heads: int, active_pairs: int, live_rows: bool = False):
     """Apply the vendor's half-head-stride rotary to normalized BF16 Q or K.
 
     Use compile_rope_tables_aot(rotary_span=128) with this layer kind's theta.
     The inactive frequency pairs are identities independent of their table rows.
     """
+    _check_live_rows(live_rows)
     if heads not in (2, 4, 8, 16) or active_pairs not in (32, 64):
         raise ValueError("invalid LFM3 rotary head or active-pair count")
+    inner = _Rotary(heads, active_pairs)
+    launch = _RotaryLive(inner) if live_rows else inner
     return compile_program(
-        _Rotary(heads, active_pairs), name="lfm3_rotary", operands=(
+        launch, name="lfm3_rotary", operands=with_live_rows((
             Operand("src", torch.bfloat16, f"[rows,{heads},128]"),
             Operand("cos", torch.bfloat16, "[positions,64]"), Operand("sin", torch.bfloat16, "[positions,64]"),
             Operand("positions", torch.int64, "[rows]", align=8),
             Operand("out", torch.bfloat16, f"[rows,{heads},128]", "out"),
-        ), scalars=(Scalar("rows"),), key=(heads, active_pairs),
-        geometry={"heads": heads, "head_dim": 128, "active_pairs": active_pairs, "pair_stride": 64}, doc=__doc__)
+        ), live_rows), scalars=(Scalar("rows"),),
+        key=(heads, active_pairs) + (("live_rows",) if live_rows else ()),
+        geometry={"heads": heads, "head_dim": 128, "active_pairs": active_pairs, "pair_stride": 64,
+                  **({"live_rows": True} if live_rows else {})}, doc=__doc__)
 
 
 def _gqa_record(kv_heads, fmt):
@@ -184,19 +262,32 @@ def _gqa_record(kv_heads, fmt):
     raise ValueError(f"unsupported LFM3 KV record {fmt!r}")
 
 
-def compile_kv_pack(*, kv_heads, fmt):
+class _KvPackLive:
+    def __init__(self, inner):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer, cache: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(k, v, slots, cache, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_kv_pack(*, kv_heads, fmt, live_rows: bool = False):
     from .inkling2_glue import _Pack, _PackFp8, _PackInt
+    _check_live_rows(live_rows)
     size = _gqa_record(kv_heads, fmt)
     width = kv_heads * 128
     dtype = torch.bfloat16 if fmt == "bf16" else torch.uint8
     shape = f"[slots,{2*width}]" if fmt == "bf16" else f"[slots,{size}]"
     kernel = _Pack(width) if fmt == "bf16" else _PackFp8(kv_heads) if fmt == "fp8" else _PackInt(kv_heads, 128, fmt)
-    return compile_program(kernel, name="lfm3_kv_pack", operands=(
+    launch = _KvPackLive(kernel) if live_rows else kernel
+    return compile_program(launch, name="lfm3_kv_pack", operands=with_live_rows((
         Operand("k", torch.bfloat16, f"[rows,{kv_heads},128]"),
         Operand("v", torch.bfloat16, f"[rows,{kv_heads},128]"),
-        Operand("slots", torch.int64, "[rows]", align=8), Operand("cache", dtype, shape, "inout")),
-        scalars=(Scalar("rows"),), key=(kv_heads, fmt),
-        geometry={"kv_heads": kv_heads, "head_dim": 128, "kv_format": fmt, "record_bytes": size})
+        Operand("slots", torch.int64, "[rows]", align=8), Operand("cache", dtype, shape, "inout")), live_rows),
+        scalars=(Scalar("rows"),), key=(kv_heads, fmt) + (("live_rows",) if live_rows else ()),
+        geometry={"kv_heads": kv_heads, "head_dim": 128, "kv_format": fmt, "record_bytes": size,
+                  **({"live_rows": True} if live_rows else {})})
 
 
 class _Embedding:
@@ -204,13 +295,28 @@ class _Embedding:
         self.vocab = vocab
 
     @cute.jit
+    def _launch(self, table: cute.Pointer, tokens: cute.Pointer, out: cute.Pointer,
+                rows: Int32, vocab_start: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(table, tokens, out, vocab_start).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        else:
+            if rows > Int32(0):
+                self.kernel(table, tokens, out, vocab_start, rows, live_rows_ptr).launch(
+                    grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, table: cute.Pointer, tokens: cute.Pointer, out: cute.Pointer,
                  rows: Int32, vocab_start: Int32, stream: cuda.CUstream):
-        self.kernel(table, tokens, out, vocab_start).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        self._launch(table, tokens, out, rows, vocab_start, stream)
 
     @cute.kernel
-    def kernel(self, table: cute.Pointer, tokens: cute.Pointer, out: cute.Pointer, vocab_start: Int32):
+    def kernel(self, table: cute.Pointer, tokens: cute.Pointer, out: cute.Pointer, vocab_start: Int32,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         token = Int64(tokens[row]) - Int64(vocab_start)
         for tile in cutlass.range_constexpr(8):
             col = Int64(tile * 256) + Int64(cute.arch.thread_idx()[0])
@@ -220,14 +326,30 @@ class _Embedding:
             out[row * 2048 + col] = value
 
 
-def compile_embedding(*, vocab):
+class _EmbeddingLive:
+    def __init__(self, inner: _Embedding):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, table: cute.Pointer, tokens: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, vocab_start: Int32,
+                 stream: cuda.CUstream):
+        self.inner._launch(table, tokens, out, rows, vocab_start, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_embedding(*, vocab, live_rows: bool = False):
     """Gather local tied-vocabulary rows before the shared TP all-reduce."""
+    _check_live_rows(live_rows)
     if vocab not in (64000, 128000):
         raise ValueError("invalid LFM3 local vocabulary")
-    return compile_program(_Embedding(vocab), name="lfm3_embedding", operands=(
+    inner = _Embedding(vocab)
+    launch = _EmbeddingLive(inner) if live_rows else inner
+    return compile_program(launch, name="lfm3_embedding", operands=with_live_rows((
         Operand("table", torch.bfloat16, f"[{vocab},2048]"), Operand("tokens", torch.int32, "[rows]", align=4),
-        Operand("out", torch.bfloat16, "[rows,2048]", "out")),
-        scalars=(Scalar("rows"), Scalar("vocab_start")), key=(vocab,), geometry={"vocab": vocab, "width": 2048})
+        Operand("out", torch.bfloat16, "[rows,2048]", "out")), live_rows),
+        scalars=(Scalar("rows"), Scalar("vocab_start")),
+        key=(vocab,) + (("live_rows",) if live_rows else ()),
+        geometry={"vocab": vocab, "width": 2048, **({"live_rows": True} if live_rows else {})})
 
 
 class _FullGqa:
@@ -238,15 +360,45 @@ class _FullGqa:
         self.heads = heads
 
     @cute.jit
+    def _launch(self, q: cute.Pointer, cache: cute.Pointer, positions: cute.Pointer,
+                pages: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            addr = Int64(scratch.toint())
+            uv_bytes = Int64(rows) * Int64(splits) * self.heads * 128 * 4
+            uv = cute.make_ptr(Float32, addr, cute.AddressSpace.gmem, assumed_align=16)
+            lse = cute.make_ptr(Float32, addr + ((uv_bytes + 1023) // 1024) * 1024, cute.AddressSpace.gmem, assumed_align=16)
+            self.attention(q, cache, cache, positions, pages, pages, pages, q, out, uv, lse, rows, table_stride, splits, stream)
+            self.merge(uv, lse, q, out, rows, splits, stream)
+        else:
+            if rows > Int32(0):
+                addr = Int64(scratch.toint())
+                uv_bytes = Int64(rows) * Int64(splits) * self.heads * 128 * 4
+                uv = cute.make_ptr(Float32, addr, cute.AddressSpace.gmem, assumed_align=16)
+                lse = cute.make_ptr(Float32, addr + ((uv_bytes + 1023) // 1024) * 1024, cute.AddressSpace.gmem, assumed_align=16)
+                self.attention._launch(q, cache, cache, positions, pages, pages, pages, q, out, uv, lse,
+                                       rows, table_stride, splits, stream, live_rows_ptr=live_rows_ptr)
+                self.merge._launch(uv, lse, q, out, rows, splits, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, q: cute.Pointer, cache: cute.Pointer, positions: cute.Pointer,
                  pages: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
                  rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream):
-        addr = Int64(scratch.toint())
-        uv_bytes = Int64(rows) * Int64(splits) * self.heads * 128 * 4
-        uv = cute.make_ptr(Float32, addr, cute.AddressSpace.gmem, assumed_align=16)
-        lse = cute.make_ptr(Float32, addr + ((uv_bytes + 1023) // 1024) * 1024, cute.AddressSpace.gmem, assumed_align=16)
-        self.attention(q, cache, cache, positions, pages, pages, pages, q, out, uv, lse, rows, table_stride, splits, stream)
-        self.merge(uv, lse, q, out, rows, splits, stream)
+        self._launch(q, cache, positions, pages, out, scratch, rows, table_stride, splits, stream)
+
+
+class _FullGqaLive:
+    def __init__(self, inner: _FullGqa):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, cache: cute.Pointer, positions: cute.Pointer,
+                 pages: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, table_stride: Int32, splits: Int32,
+                 stream: cuda.CUstream):
+        self.inner._launch(q, cache, positions, pages, out, scratch, rows, table_stride, splits, stream,
+                           live_rows_ptr=live_rows_ptr)
 
 
 class _SlidingGqa:
@@ -258,17 +410,43 @@ class _SlidingGqa:
         self.commit = MimoRingCommit(record=2*kv_heads*128, record_bytes=record_bytes, ring_rows=max_rows)
 
     @cute.jit
+    def _launch(self, q: cute.Pointer, step: cute.Pointer, ring: cute.Pointer, positions: cute.Pointer,
+                ring_slots: cute.Pointer, first: cute.Pointer, out: cute.Pointer,
+                rows: Int32, ring_rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            # The direct epilogue ignores its FP32 partial and LSE pointers.
+            dummy = cute.make_ptr(Float32, Int64(out.toint()), cute.AddressSpace.gmem, assumed_align=16)
+            self.attention(q, ring, step, positions, first, ring_slots, first, q, out, dummy, dummy,
+                           rows, ring_rows, Int32(1), stream)
+            self.commit(step, ring, ring_slots, first, rows, stream)
+        else:
+            if rows > Int32(0):
+                dummy = cute.make_ptr(Float32, Int64(out.toint()), cute.AddressSpace.gmem, assumed_align=16)
+                self.attention._launch(q, ring, step, positions, first, ring_slots, first, q, out, dummy, dummy,
+                                       rows, ring_rows, Int32(1), stream, live_rows_ptr=live_rows_ptr)
+                self.commit._launch(step, ring, ring_slots, first, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, q: cute.Pointer, step: cute.Pointer, ring: cute.Pointer, positions: cute.Pointer,
                  ring_slots: cute.Pointer, first: cute.Pointer, out: cute.Pointer,
                  rows: Int32, ring_rows: Int32, stream: cuda.CUstream):
-        # The direct epilogue ignores its FP32 partial and LSE pointers.
-        dummy = cute.make_ptr(Float32, Int64(out.toint()), cute.AddressSpace.gmem, assumed_align=16)
-        self.attention(q, ring, step, positions, first, ring_slots, first, q, out, dummy, dummy,
-                       rows, ring_rows, Int32(1), stream)
-        self.commit(step, ring, ring_slots, first, rows, stream)
+        self._launch(q, step, ring, positions, ring_slots, first, out, rows, ring_rows, stream)
 
 
-def compile_gqa(*, kv_heads: int, fmt: str, max_rows: int, sliding=False, max_splits=32):
+class _SlidingGqaLive:
+    def __init__(self, inner: _SlidingGqa):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, step: cute.Pointer, ring: cute.Pointer, positions: cute.Pointer,
+                 ring_slots: cute.Pointer, first: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, ring_rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(q, step, ring, positions, ring_slots, first, out, rows, ring_rows, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
+def compile_gqa(*, kv_heads: int, fmt: str, max_rows: int, sliding=False, max_splits=32, live_rows: bool = False):
     """Paged GQA or window-256 attention over native BF16/FP8/K1 records.
 
     Each physical query independently selects its page table. Set splits by
@@ -277,6 +455,7 @@ def compile_gqa(*, kv_heads: int, fmt: str, max_rows: int, sliding=False, max_sp
     from the packed records, then commits the step on the same stream.
     """
     from ._mimo_kernels import MAX_SPLITS, MimoGqaAttention
+    _check_live_rows(live_rows)
     size = _gqa_record(kv_heads, fmt)
     local = sliding
     if not 1 <= max_rows <= 2**31 - 1 or not 1 <= max_splits <= MAX_SPLITS:
@@ -299,14 +478,16 @@ def compile_gqa(*, kv_heads: int, fmt: str, max_rows: int, sliding=False, max_sp
     geometry = {"heads": heads, "kv_heads": kv_heads, "head_dim": 128, "kv_format": fmt,
                 "record_bytes": size, "max_rows": max_rows, "page_rows": 64, "window": 256 if local else 0}
     if local:
-        kernel = _SlidingGqa(attention, size, kv_heads, max_rows)
+        inner = _SlidingGqa(attention, size, kv_heads, max_rows)
+        kernel = _SlidingGqaLive(inner) if live_rows else inner
         operands = (q, Operand("step", dtype, f"[rows,{width}]"), Operand("ring", dtype, f"[slots*ring_rows,{width}]", "inout"),
                     pos, Operand("ring_slots", torch.int64, "[rows]", align=8), Operand("first", torch.int32, "[rows]", align=4), out)
         scratch = {}
         geometry["runtime_ring_stride"] = True
         scalars += (Scalar("ring_rows"),)
     else:
-        kernel = _FullGqa(attention, heads)
+        inner = _FullGqa(attention, heads)
+        kernel = _FullGqaLive(inner) if live_rows else inner
         operands = (q, Operand("cache", dtype, f"[page_slots,{width}]"), pos, Operand("pages", torch.int32, "[rows|1,table_stride]", align=4),
                     out, Operand("scratch", torch.uint8, "[attention_scratch_bytes]", "scratch"))
         scalars += (Scalar("table_stride"), Scalar("splits"))
@@ -318,8 +499,12 @@ def compile_gqa(*, kv_heads: int, fmt: str, max_rows: int, sliding=False, max_sp
         geometry["max_splits"] = max_splits
         # A launch subdivides rows before rows*splits exceeds this scratch extent.
         geometry["split_row_capacity"] = max(max_rows, max_splits)
-    return compile_program(kernel, name="lfm3_swa" if local else "lfm3_gqa", operands=operands, scalars=scalars,
-        key=(kv_heads, fmt, max_rows, sliding, max_splits), geometry=geometry, scratch=scratch)
+    if live_rows:
+        geometry["live_rows"] = True
+    return compile_program(kernel, name="lfm3_swa" if local else "lfm3_gqa",
+        operands=with_live_rows(operands, live_rows), scalars=scalars,
+        key=(kv_heads, fmt, max_rows, sliding, max_splits) + (("live_rows",) if live_rows else ()),
+        geometry=geometry, scratch=scratch)
 
 
 def _validate_norm_params(width: int, eps: float) -> tuple[int, float]:
@@ -408,15 +593,29 @@ class _Lfm3RmsNorm:
         self.vectors = self.width // (8 * self.threads)
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if rows > Int32(0):
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(Int64(x.toint()), Int64(weight.toint()), Int64(out.toint())).launch(
+                    grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+            else:
+                self.kernel(Int64(x.toint()), Int64(weight.toint()), Int64(out.toint()),
+                            rows, live_rows_ptr).launch(
+                    grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        if rows > Int32(0):
-            self.kernel(Int64(x.toint()), Int64(weight.toint()), Int64(out.toint())).launch(
-                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(x, weight, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, x_addr: Int64, w_addr: Int64, out_addr: Int64):
+    def kernel(self, x_addr: Int64, w_addr: Int64, out_addr: Int64,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tidx = Int64(cute.arch.thread_idx()[0])
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(_reduction_storage(1, self.warps))
@@ -457,20 +656,35 @@ class _Lfm3RmsNorm:
             )
 
 
-def compile_rms_norm(*, width: int = 2048, eps: float = 1e-5):
+class _Lfm3RmsNormLive:
+    def __init__(self, inner: _Lfm3RmsNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(x, weight, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_rms_norm(*, width: int = 2048, eps: float = 1e-5, live_rows: bool = False):
     """Standalone BF16 RMSNorm with a clean 3-pointer ABI (no unused norm slots).
 
     Rounds ``x * rsqrt(mean(x^2) + eps)`` to BF16 before multiplying by BF16 ``weight``.
     ``out`` may alias ``x``.
     """
+    _check_live_rows(live_rows)
     width, eps = _validate_norm_params(width, eps)
+    inner = _Lfm3RmsNorm(width, eps)
+    launch = _Lfm3RmsNormLive(inner) if live_rows else inner
     return compile_program(
-        _Lfm3RmsNorm(width, eps), name="lfm3_rms_norm", operands=(
+        launch, name="lfm3_rms_norm", operands=with_live_rows((
             Operand("x", torch.bfloat16, f"[rows,{width}]"),
             Operand("weight", torch.bfloat16, f"[{width}]"),
             Operand("out", torch.bfloat16, f"[rows,{width}]", "out"),
-        ), scalars=(Scalar("rows"),), key=(width, eps),
-        geometry={"width": width, "eps": eps, "round_normalized_before_weight": True},
+        ), live_rows), scalars=(Scalar("rows"),),
+        key=(width, eps) + (("live_rows",) if live_rows else ()),
+        geometry={"width": width, "eps": eps, "round_normalized_before_weight": True,
+                  **({"live_rows": True} if live_rows else {})},
         doc=_Lfm3RmsNorm.__doc__ or "",
     )
 
@@ -491,17 +705,34 @@ class _Lfm3PostNormResidual:
         self.vectors = self.width // (8 * self.threads)
 
     @cute.jit
+    def _launch(self, hidden: cute.Pointer, branch: cute.Pointer, post_weight: cute.Pointer,
+                hidden_out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if rows > Int32(0):
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(
+                    Int64(hidden.toint()), Int64(branch.toint()),
+                    Int64(post_weight.toint()), Int64(hidden_out.toint()),
+                ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+            else:
+                self.kernel(
+                    Int64(hidden.toint()), Int64(branch.toint()),
+                    Int64(post_weight.toint()), Int64(hidden_out.toint()),
+                    rows, live_rows_ptr,
+                ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, hidden: cute.Pointer, branch: cute.Pointer, post_weight: cute.Pointer,
                  hidden_out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        if rows > Int32(0):
-            self.kernel(
-                Int64(hidden.toint()), Int64(branch.toint()),
-                Int64(post_weight.toint()), Int64(hidden_out.toint()),
-            ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(hidden, branch, post_weight, hidden_out, rows, stream)
 
     @cute.kernel
-    def kernel(self, hidden_addr: Int64, branch_addr: Int64, pw_addr: Int64, out_addr: Int64):
+    def kernel(self, hidden_addr: Int64, branch_addr: Int64, pw_addr: Int64, out_addr: Int64,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tidx = Int64(cute.arch.thread_idx()[0])
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(_reduction_storage(1, self.warps))
@@ -543,21 +774,37 @@ class _Lfm3PostNormResidual:
             )
 
 
-def compile_post_norm_residual(*, width: int = 2048, eps: float = 1e-5):
+class _Lfm3PostNormResidualLive:
+    def __init__(self, inner: _Lfm3PostNormResidual):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, hidden: cute.Pointer, branch: cute.Pointer, post_weight: cute.Pointer,
+                 hidden_out: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(hidden, branch, post_weight, hidden_out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_post_norm_residual(*, width: int = 2048, eps: float = 1e-5, live_rows: bool = False):
     """Fused post-norm + BF16 residual add (``hidden_out = bf16(hidden + rms(branch, post_weight))``).
 
     Preserves the BF16 materialization boundary between ``post_norm`` and the residual add.
     ``hidden_out`` may alias ``hidden``.
     """
+    _check_live_rows(live_rows)
     width, eps = _validate_norm_params(width, eps)
+    inner = _Lfm3PostNormResidual(width, eps)
+    launch = _Lfm3PostNormResidualLive(inner) if live_rows else inner
     return compile_program(
-        _Lfm3PostNormResidual(width, eps), name="lfm3_post_norm_residual", operands=(
+        launch, name="lfm3_post_norm_residual", operands=with_live_rows((
             Operand("hidden", torch.bfloat16, f"[rows,{width}]"),
             Operand("branch", torch.bfloat16, f"[rows,{width}]"),
             Operand("post_weight", torch.bfloat16, f"[{width}]"),
             Operand("hidden_out", torch.bfloat16, f"[rows,{width}]", "out"),
-        ), scalars=(Scalar("rows"),), key=(width, eps),
-        geometry={"width": width, "eps": eps, "round_normalized_before_weight": True},
+        ), live_rows), scalars=(Scalar("rows"),),
+        key=(width, eps) + (("live_rows",) if live_rows else ()),
+        geometry={"width": width, "eps": eps, "round_normalized_before_weight": True,
+                  **({"live_rows": True} if live_rows else {})},
         doc=_Lfm3PostNormResidual.__doc__ or "",
     )
 
@@ -580,20 +827,38 @@ class _Lfm3PostNormResidualPreNorm:
         self.vectors = self.width // (8 * self.threads)
 
     @cute.jit
+    def _launch(self, hidden: cute.Pointer, branch: cute.Pointer, post_weight: cute.Pointer,
+                pre_weight: cute.Pointer, hidden_out: cute.Pointer, norm_out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if rows > Int32(0):
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(
+                    Int64(hidden.toint()), Int64(branch.toint()),
+                    Int64(post_weight.toint()), Int64(pre_weight.toint()),
+                    Int64(hidden_out.toint()), Int64(norm_out.toint()),
+                ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+            else:
+                self.kernel(
+                    Int64(hidden.toint()), Int64(branch.toint()),
+                    Int64(post_weight.toint()), Int64(pre_weight.toint()),
+                    Int64(hidden_out.toint()), Int64(norm_out.toint()),
+                    rows, live_rows_ptr,
+                ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, hidden: cute.Pointer, branch: cute.Pointer, post_weight: cute.Pointer,
                  pre_weight: cute.Pointer, hidden_out: cute.Pointer, norm_out: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        if rows > Int32(0):
-            self.kernel(
-                Int64(hidden.toint()), Int64(branch.toint()),
-                Int64(post_weight.toint()), Int64(pre_weight.toint()),
-                Int64(hidden_out.toint()), Int64(norm_out.toint()),
-            ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(hidden, branch, post_weight, pre_weight, hidden_out, norm_out, rows, stream)
 
     @cute.kernel
     def kernel(self, hidden_addr: Int64, branch_addr: Int64, pw_addr: Int64,
-               pre_w_addr: Int64, hidden_out_addr: Int64, norm_out_addr: Int64):
+               pre_w_addr: Int64, hidden_out_addr: Int64, norm_out_addr: Int64,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tidx = Int64(cute.arch.thread_idx()[0])
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(_reduction_storage(2, self.warps))
@@ -661,24 +926,41 @@ class _Lfm3PostNormResidualPreNorm:
             )
 
 
-def compile_post_norm_residual_pre_norm(*, width: int = 2048, eps: float = 1e-5):
+class _Lfm3PostNormResidualPreNormLive:
+    def __init__(self, inner: _Lfm3PostNormResidualPreNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, hidden: cute.Pointer, branch: cute.Pointer, post_weight: cute.Pointer,
+                 pre_weight: cute.Pointer, hidden_out: cute.Pointer, norm_out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(hidden, branch, post_weight, pre_weight, hidden_out, norm_out,
+                           rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_post_norm_residual_pre_norm(*, width: int = 2048, eps: float = 1e-5, live_rows: bool = False):
     """Fused sandwich-norm transition: post-norm + BF16 residual add + next pre-norm.
 
     Replaces three consecutive pointwise launches at both the operator->FFN and
     FFN->next-operator boundaries while preserving every BF16 rounding step.
     ``hidden_out`` may alias ``hidden``.
     """
+    _check_live_rows(live_rows)
     width, eps = _validate_norm_params(width, eps)
+    inner = _Lfm3PostNormResidualPreNorm(width, eps)
+    launch = _Lfm3PostNormResidualPreNormLive(inner) if live_rows else inner
     return compile_program(
-        _Lfm3PostNormResidualPreNorm(width, eps), name="lfm3_post_norm_residual_pre_norm", operands=(
+        launch, name="lfm3_post_norm_residual_pre_norm", operands=with_live_rows((
             Operand("hidden", torch.bfloat16, f"[rows,{width}]"),
             Operand("branch", torch.bfloat16, f"[rows,{width}]"),
             Operand("post_weight", torch.bfloat16, f"[{width}]"),
             Operand("pre_weight", torch.bfloat16, f"[{width}]"),
             Operand("hidden_out", torch.bfloat16, f"[rows,{width}]", "out"),
             Operand("norm_out", torch.bfloat16, f"[rows,{width}]", "out"),
-        ), scalars=(Scalar("rows"),), key=(width, eps),
-        geometry={"width": width, "eps": eps, "round_normalized_before_weight": True},
+        ), live_rows), scalars=(Scalar("rows"),),
+        key=(width, eps) + (("live_rows",) if live_rows else ()),
+        geometry={"width": width, "eps": eps, "round_normalized_before_weight": True,
+                  **({"live_rows": True} if live_rows else {})},
         doc=_Lfm3PostNormResidualPreNorm.__doc__ or "",
     )
 
@@ -767,8 +1049,12 @@ class _QkvPostCore:
     def kernel(self, src: cute.Pointer, q_weight: cute.Pointer, k_weight: cute.Pointer,
                cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer,
                slots: cute.Pointer, query: cute.Pointer, cache: cute.Pointer,
-               gate: cute.Pointer):
+               gate: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         item = Int32(cute.arch.block_idx()[1])
         lane = Int32(cute.arch.thread_idx()[0])
 
@@ -837,14 +1123,42 @@ class _QkvgPost:
         self.core = _QkvPostCore(kv_heads, fmt, active_pairs, True, eps)
 
     @cute.jit
+    def _launch(self, qkvg: cute.Pointer, q_weight: cute.Pointer, k_weight: cute.Pointer,
+                cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer,
+                slots: cute.Pointer, query: cute.Pointer, cache: cute.Pointer,
+                gate: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if rows > Int32(0):
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.core.kernel(
+                    qkvg, q_weight, k_weight, cos, sin, positions, slots, query, cache, gate,
+                ).launch(grid=(rows, self.core.heads + self.core.kv_heads, 1), block=(32, 1, 1), stream=stream)
+            else:
+                self.core.kernel(
+                    qkvg, q_weight, k_weight, cos, sin, positions, slots, query, cache, gate,
+                    rows, live_rows_ptr,
+                ).launch(grid=(rows, self.core.heads + self.core.kv_heads, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, qkvg: cute.Pointer, q_weight: cute.Pointer, k_weight: cute.Pointer,
                  cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer,
                  slots: cute.Pointer, query: cute.Pointer, cache: cute.Pointer,
                  gate: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        if rows > Int32(0):
-            self.core.kernel(
-                qkvg, q_weight, k_weight, cos, sin, positions, slots, query, cache, gate,
-            ).launch(grid=(rows, self.core.heads + self.core.kv_heads, 1), block=(32, 1, 1), stream=stream)
+        self._launch(qkvg, q_weight, k_weight, cos, sin, positions, slots, query, cache, gate, rows, stream)
+
+
+class _QkvgPostLive:
+    def __init__(self, inner: _QkvgPost):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, qkvg: cute.Pointer, q_weight: cute.Pointer, k_weight: cute.Pointer,
+                 cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer,
+                 slots: cute.Pointer, query: cute.Pointer, cache: cute.Pointer,
+                 gate: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(qkvg, q_weight, k_weight, cos, sin, positions, slots, query, cache, gate,
+                           rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _QkvPost:
@@ -852,25 +1166,52 @@ class _QkvPost:
         self.core = _QkvPostCore(kv_heads, fmt, active_pairs, False, eps)
 
     @cute.jit
+    def _launch(self, qkv: cute.Pointer, q_weight: cute.Pointer, k_weight: cute.Pointer,
+                cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer,
+                slots: cute.Pointer, query: cute.Pointer, cache: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if rows > Int32(0):
+            # Gate branch is eliminated at compile time (with_gate=False); query is never used as gate.
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.core.kernel(
+                    qkv, q_weight, k_weight, cos, sin, positions, slots, query, cache, query,
+                ).launch(grid=(rows, self.core.heads + self.core.kv_heads, 1), block=(32, 1, 1), stream=stream)
+            else:
+                self.core.kernel(
+                    qkv, q_weight, k_weight, cos, sin, positions, slots, query, cache, query,
+                    rows, live_rows_ptr,
+                ).launch(grid=(rows, self.core.heads + self.core.kv_heads, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, qkv: cute.Pointer, q_weight: cute.Pointer, k_weight: cute.Pointer,
                  cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer,
                  slots: cute.Pointer, query: cute.Pointer, cache: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        if rows > Int32(0):
-            # Gate branch is eliminated at compile time (with_gate=False); query is never used as gate.
-            self.core.kernel(
-                qkv, q_weight, k_weight, cos, sin, positions, slots, query, cache, query,
-            ).launch(grid=(rows, self.core.heads + self.core.kv_heads, 1), block=(32, 1, 1), stream=stream)
+        self._launch(qkv, q_weight, k_weight, cos, sin, positions, slots, query, cache, rows, stream)
+
+
+class _QkvPostLive:
+    def __init__(self, inner: _QkvPost):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, qkv: cute.Pointer, q_weight: cute.Pointer, k_weight: cute.Pointer,
+                 cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer,
+                 slots: cute.Pointer, query: cute.Pointer, cache: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(qkv, q_weight, k_weight, cos, sin, positions, slots, query, cache,
+                           rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 def compile_qkv_post(*, kv_heads: int, fmt: str, active_pairs: int,
-                     with_gate: bool = True, eps: float = 1e-5):
+                     with_gate: bool = True, eps: float = 1e-5, live_rows: bool = False):
     """Fused GQA Q/K RMSNorm + split-half partial/full RoPE + KV cache store (+ gate extract).
 
     Replaces ``q_norm``, ``k_norm``, ``q_rotary``, ``k_rotary``, and ``kv_pack`` in one
     warp-per-head launch. ``qkv``/``qkvg`` and ``query`` must be disjoint. Negative
     ``positions`` bypass RoPE; negative ``slots`` skip KV cache writes.
     """
+    _check_live_rows(live_rows)
     size = _gqa_record(kv_heads, fmt)
     if active_pairs not in (32, 64):
         raise ValueError("LFM3 active_pairs must be 32 (full) or 64 (sliding)")
@@ -882,7 +1223,8 @@ def compile_qkv_post(*, kv_heads: int, fmt: str, active_pairs: int,
     in_width = (heads + 2 * kv_heads) * 128 + (heads if with_gate else 0)
     cache_dtype = torch.bfloat16 if fmt == "bf16" else torch.uint8
     cache_shape = f"[slots,{2 * kv_heads * 128}]" if fmt == "bf16" else f"[slots,{size}]"
-    launch = _QkvgPost(kv_heads, fmt, active_pairs, eps) if with_gate else _QkvPost(kv_heads, fmt, active_pairs, eps)
+    inner = _QkvgPost(kv_heads, fmt, active_pairs, eps) if with_gate else _QkvPost(kv_heads, fmt, active_pairs, eps)
+    launch = (_QkvgPostLive(inner) if with_gate else _QkvPostLive(inner)) if live_rows else inner
     operands = (
         Operand("qkvg" if with_gate else "qkv", torch.bfloat16, f"[rows,{in_width}]"),
         Operand("q_weight", torch.bfloat16, "[128]"),
@@ -901,11 +1243,12 @@ def compile_qkv_post(*, kv_heads: int, fmt: str, active_pairs: int,
         "active_pairs": active_pairs, "pair_stride": 64, "eps": float(eps),
         "round_normalized_before_weight": True, "kv_format": fmt,
         "record_bytes": size, "with_gate": with_gate,
+        **({"live_rows": True} if live_rows else {}),
     }
     return compile_program(
         launch, name="lfm3_qkvg_post" if with_gate else "lfm3_qkv_post",
-        operands=operands, scalars=(Scalar("rows"),),
-        key=(kv_heads, fmt, active_pairs, with_gate, float(eps)),
+        operands=with_live_rows(operands, live_rows), scalars=(Scalar("rows"),),
+        key=(kv_heads, fmt, active_pairs, with_gate, float(eps)) + (("live_rows",) if live_rows else ()),
         geometry=geometry, doc=_QkvPostCore.__doc__ or "",
     )
 
@@ -918,16 +1261,30 @@ class _GatedSplitMerge:
         self.v_head = int(v_head)
 
     @cute.jit
+    def _launch(self, partial_out: cute.Pointer, partial_lse: cute.Pointer,
+                gate: cute.Pointer, out: cute.Pointer, rows: Int32,
+                splits: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(partial_out, partial_lse, gate, out, splits).launch(
+                grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
+        else:
+            self.kernel(partial_out, partial_lse, gate, out, splits, rows, live_rows_ptr).launch(
+                grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, partial_out: cute.Pointer, partial_lse: cute.Pointer,
                  gate: cute.Pointer, out: cute.Pointer, rows: Int32,
                  splits: Int32, stream: cuda.CUstream):
-        self.kernel(partial_out, partial_lse, gate, out, splits).launch(
-            grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
+        self._launch(partial_out, partial_lse, gate, out, rows, splits, stream)
 
     @cute.kernel
     def kernel(self, partial_out: cute.Pointer, partial_lse: cute.Pointer,
-               gate: cute.Pointer, out: cute.Pointer, splits: Int32):
+               gate: cute.Pointer, out: cute.Pointer, splits: Int32,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         head_i, row_i, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int64(row_i) >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         dim = Int64(cute.arch.thread_idx()[0])
         head, row = Int64(head_i), Int64(row_i)
         lse = _view(partial_lse)
@@ -972,24 +1329,40 @@ class _SlidingCommitAndGate:
         self.gate_vectors = self.heads * 16
 
     @cute.jit
+    def _launch(self, kv_step: cute.Pointer, ring: cute.Pointer, ring_slots: cute.Pointer,
+                seq_first: cute.Pointer, gate: cute.Pointer, out: cute.Pointer,
+                rows: Int32, ring_rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(kv_step, ring, ring_slots, seq_first, gate, out, rows, ring_rows).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(kv_step, ring, ring_slots, seq_first, gate, out, rows, ring_rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, kv_step: cute.Pointer, ring: cute.Pointer, ring_slots: cute.Pointer,
                  seq_first: cute.Pointer, gate: cute.Pointer, out: cute.Pointer,
                  rows: Int32, ring_rows: Int32, stream: cuda.CUstream):
-        self.kernel(kv_step, ring, ring_slots, seq_first, gate, out, rows, ring_rows).launch(
-            grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(kv_step, ring, ring_slots, seq_first, gate, out, rows, ring_rows, stream)
 
     @cute.kernel
     def kernel(self, kv_step: cute.Pointer, ring: cute.Pointer, ring_slots: cute.Pointer,
                seq_first: cute.Pointer, gate: cute.Pointer, out: cute.Pointer,
-               rows: Int32, ring_rows: Int32):
+               rows: Int32, ring_rows: Int32, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        effective_rows = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            effective_rows = load_live_rows(rows, live_rows_ptr)
+            if row >= Int64(effective_rows):
+                exit_thread()
         tidx = Int64(cute.arch.thread_idx()[0])
 
         first = _view(seq_first)
         slots = _view(ring_slots)
         later = row + Int64(ring_rows)
         later_first = Int64(-1)
-        if later < Int64(rows):
+        if later < Int64(effective_rows):
             later_first = Int64(first[later])
         slot = Int64(slots[row])
         if (later_first != Int64(first[row])) & (slot >= Int64(0)):
@@ -1024,10 +1397,10 @@ class _FullGqaGated:
         self.heads = int(heads)
 
     @cute.jit
-    def __call__(self, q: cute.Pointer, cache: cute.Pointer, positions: cute.Pointer,
-                 pages: cute.Pointer, gate: cute.Pointer, out: cute.Pointer,
-                 scratch: cute.Pointer, rows: Int32, table_stride: Int32,
-                 splits: Int32, stream: cuda.CUstream):
+    def _launch(self, q: cute.Pointer, cache: cute.Pointer, positions: cute.Pointer,
+                pages: cute.Pointer, gate: cute.Pointer, out: cute.Pointer,
+                scratch: cute.Pointer, rows: Int32, table_stride: Int32,
+                splits: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if rows > Int32(0):
             addr = Int64(scratch.toint())
             uv_bytes = Int64(rows) * Int64(splits) * Int64(self.heads * 128 * 4)
@@ -1036,9 +1409,34 @@ class _FullGqaGated:
                 Float32, addr + ((uv_bytes + Int64(1023)) // Int64(1024)) * Int64(1024),
                 cute.AddressSpace.gmem, assumed_align=16,
             )
-            self.attention(q, cache, cache, positions, pages, pages, pages, q, out, uv, lse,
-                           rows, table_stride, splits, stream)
-            self.merge(uv, lse, gate, out, rows, splits, stream)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.attention(q, cache, cache, positions, pages, pages, pages, q, out, uv, lse,
+                               rows, table_stride, splits, stream)
+                self.merge(uv, lse, gate, out, rows, splits, stream)
+            else:
+                self.attention._launch(q, cache, cache, positions, pages, pages, pages, q, out, uv, lse,
+                                       rows, table_stride, splits, stream, live_rows_ptr=live_rows_ptr)
+                self.merge._launch(uv, lse, gate, out, rows, splits, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, cache: cute.Pointer, positions: cute.Pointer,
+                 pages: cute.Pointer, gate: cute.Pointer, out: cute.Pointer,
+                 scratch: cute.Pointer, rows: Int32, table_stride: Int32,
+                 splits: Int32, stream: cuda.CUstream):
+        self._launch(q, cache, positions, pages, gate, out, scratch, rows, table_stride, splits, stream)
+
+
+class _FullGqaGatedLive:
+    def __init__(self, inner: _FullGqaGated):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, cache: cute.Pointer, positions: cute.Pointer,
+                 pages: cute.Pointer, gate: cute.Pointer, out: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream):
+        self.inner._launch(q, cache, positions, pages, gate, out, scratch, rows, table_stride, splits, stream,
+                           live_rows_ptr=live_rows_ptr)
 
 
 class _SlidingGqaGated:
@@ -1047,19 +1445,45 @@ class _SlidingGqaGated:
         self.commit_and_gate = _SlidingCommitAndGate(heads=heads, record_bytes=record_bytes)
 
     @cute.jit
+    def _launch(self, q: cute.Pointer, step: cute.Pointer, ring: cute.Pointer,
+                positions: cute.Pointer, ring_slots: cute.Pointer, first: cute.Pointer,
+                gate: cute.Pointer, out: cute.Pointer, rows: Int32,
+                ring_rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if rows > Int32(0):
+            dummy = cute.make_ptr(Float32, Int64(out.toint()), cute.AddressSpace.gmem, assumed_align=16)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.attention(q, ring, step, positions, first, ring_slots, first, q, out, dummy, dummy,
+                               rows, ring_rows, Int32(1), stream)
+                self.commit_and_gate(step, ring, ring_slots, first, gate, out, rows, ring_rows, stream)
+            else:
+                self.attention._launch(q, ring, step, positions, first, ring_slots, first, q, out, dummy, dummy,
+                                       rows, ring_rows, Int32(1), stream, live_rows_ptr=live_rows_ptr)
+                self.commit_and_gate._launch(step, ring, ring_slots, first, gate, out, rows, ring_rows, stream,
+                                             live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, q: cute.Pointer, step: cute.Pointer, ring: cute.Pointer,
                  positions: cute.Pointer, ring_slots: cute.Pointer, first: cute.Pointer,
                  gate: cute.Pointer, out: cute.Pointer, rows: Int32,
                  ring_rows: Int32, stream: cuda.CUstream):
-        if rows > Int32(0):
-            dummy = cute.make_ptr(Float32, Int64(out.toint()), cute.AddressSpace.gmem, assumed_align=16)
-            self.attention(q, ring, step, positions, first, ring_slots, first, q, out, dummy, dummy,
-                           rows, ring_rows, Int32(1), stream)
-            self.commit_and_gate(step, ring, ring_slots, first, gate, out, rows, ring_rows, stream)
+        self._launch(q, step, ring, positions, ring_slots, first, gate, out, rows, ring_rows, stream)
+
+
+class _SlidingGqaGatedLive:
+    def __init__(self, inner: _SlidingGqaGated):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, step: cute.Pointer, ring: cute.Pointer,
+                 positions: cute.Pointer, ring_slots: cute.Pointer, first: cute.Pointer,
+                 gate: cute.Pointer, out: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, ring_rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(q, step, ring, positions, ring_slots, first, gate, out, rows, ring_rows, stream,
+                           live_rows_ptr=live_rows_ptr)
 
 
 def compile_gqa_gated(*, kv_heads: int, fmt: str, max_rows: int, sliding: bool = False,
-                      max_splits: int = 32):
+                      max_splits: int = 32, live_rows: bool = False):
     """Paged GQA or window-256 SWA attention with fused headwise BF16 sigmoid output gating.
 
     Full attention folds ``bf16(out * bf16(sigmoid(gate)))`` directly into split-KV merge
@@ -1067,6 +1491,7 @@ def compile_gqa_gated(*, kv_heads: int, fmt: str, max_rows: int, sliding: bool =
     attention folds headwise gating into the ring-commit launch with runtime ``ring_rows``.
     """
     from ._mimo_kernels import MAX_SPLITS, MimoGqaAttention
+    _check_live_rows(live_rows)
     size = _gqa_record(kv_heads, fmt)
     local = bool(sliding)
     if not 1 <= max_rows <= 2**31 - 1 or not 1 <= max_splits <= MAX_SPLITS:
@@ -1096,7 +1521,8 @@ def compile_gqa_gated(*, kv_heads: int, fmt: str, max_rows: int, sliding: bool =
         "window": 256 if local else 0, "gated": True,
     }
     if local:
-        kernel = _SlidingGqaGated(attention, size, heads)
+        inner = _SlidingGqaGated(attention, size, heads)
+        kernel = _SlidingGqaGatedLive(inner) if live_rows else inner
         operands = (
             q, Operand("step", dtype, f"[rows,{width}]"),
             Operand("ring", dtype, f"[slots*ring_rows,{width}]", "inout"),
@@ -1107,7 +1533,8 @@ def compile_gqa_gated(*, kv_heads: int, fmt: str, max_rows: int, sliding: bool =
         geometry["runtime_ring_stride"] = True
         scalars += (Scalar("ring_rows"),)
     else:
-        kernel = _FullGqaGated(attention, heads)
+        inner = _FullGqaGated(attention, heads)
+        kernel = _FullGqaGatedLive(inner) if live_rows else inner
         operands = (
             q, Operand("cache", dtype, f"[page_slots,{width}]"), pos,
             Operand("pages", torch.int32, "[rows|1,table_stride]", align=4),
@@ -1123,9 +1550,11 @@ def compile_gqa_gated(*, kv_heads: int, fmt: str, max_rows: int, sliding: bool =
         scratch = {"scratch": scratch_bytes}
         geometry["max_splits"] = max_splits
         geometry["split_row_capacity"] = max(max_rows, max_splits)
+    if live_rows:
+        geometry["live_rows"] = True
     return compile_program(
         kernel, name="lfm3_swa_gated" if local else "lfm3_gqa_gated",
-        operands=operands, scalars=scalars,
-        key=(kv_heads, fmt, max_rows, local, max_splits, "gated"),
+        operands=with_live_rows(operands, live_rows), scalars=scalars,
+        key=(kv_heads, fmt, max_rows, local, max_splits, "gated") + (("live_rows",) if live_rows else ()),
         geometry=geometry, scratch=scratch,
     )

@@ -81,6 +81,7 @@ from b12x._lib.quant.mxfp8_rows import _WARP_SUBGROUP_WIDTH, _MXFP8RowsQuantLaun
 from b12x._lib.utils import runtime_num_sm
 
 from ._common import AotProgram, Operand, Scalar, compile_program
+from ._live_rows import with_live_rows
 from ._fp8_moe_kernels import (
     GatherRows, GroupedFp8Gemm, GroupedFp8Gemv, MoeCombine, MoePrep, MoeSwiGLU, meta_words,
 )
@@ -896,9 +897,22 @@ class _StreamNvfp4A4Route:
                 tuple(p.key() for p in self.small_gate), tuple(p.key() for p in self.small_down))
 
     @cute.jit
-    def __call__(self, x: cute.Pointer, ids: cute.Pointer, weights: cute.Pointer, w1: cute.Pointer,
-                 s1: cute.Pointer, w3: cute.Pointer, s3: cute.Pointer, w2: cute.Pointer, s2: cute.Pointer,
-                 out: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+    def _launch(self, x: cute.Pointer, ids: cute.Pointer, weights: cute.Pointer, w1: cute.Pointer,
+                s1: cute.Pointer, w3: cute.Pointer, s3: cute.Pointer, w2: cute.Pointer, s2: cute.Pointer,
+                out: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if rows > Int32(0):
+                self._launch_body(x, ids, weights, w1, s1, w3, s3, w2, s2, out, scratch, rows, stream,
+                                  live_rows_ptr=live_rows_ptr)
+        else:
+            self._launch_body(x, ids, weights, w1, s1, w3, s3, w2, s2, out, scratch, rows, stream)
+
+    @cute.jit
+    def _launch_body(self, x: cute.Pointer, ids: cute.Pointer, weights: cute.Pointer, w1: cute.Pointer,
+                     s1: cute.Pointer, w3: cute.Pointer, s3: cute.Pointer, w2: cute.Pointer, s2: cute.Pointer,
+                     out: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                     live_rows_ptr: cute.Pointer | None = None):
         g = self.g
         pairs = rows * Int32(g.top_k)
         groups = pairs
@@ -926,7 +940,7 @@ class _StreamNvfp4A4Route:
         aq, a_s = ptr(cutlass.Uint8, aq_at), ptr(cutlass.Uint8, as_at)
         y = ptr(cutlass.BFloat16, y_at)
         ids_i = cute.make_ptr(cutlass.Int32, Int64(ids.toint()), cute.AddressSpace.gmem, assumed_align=4)
-        self.prep(ids_i, meta, pair_row, pair_pos, rows, pairs, stream)
+        self.prep._launch(ids_i, meta, pair_row, pair_pos, rows, pairs, stream, live_rows_ptr=live_rows_ptr)
         self.rows_in(x, pair_row, meta, s1, xq, xs, pairs, stream)
         if cutlass.const_expr(self.fused):
             sms = runtime_num_sm()
@@ -961,7 +975,13 @@ class _StreamNvfp4A4Route:
         else:
             self.down(aq, a_s, meta, w2, s2, y, max_tiles, stream)
         if cutlass.const_expr(not self.core_only):
-            self.combine(y, pair_pos, weights, out, rows, stream)
+            self.combine._launch(y, pair_pos, weights, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, ids: cute.Pointer, weights: cute.Pointer, w1: cute.Pointer,
+                 s1: cute.Pointer, w3: cute.Pointer, s3: cute.Pointer, w2: cute.Pointer, s2: cute.Pointer,
+                 out: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self._launch(x, ids, weights, w1, s1, w3, s3, w2, s2, out, scratch, rows, stream)
 
 
 class _StreamNvfp4DynRoute:
@@ -1240,12 +1260,27 @@ class _Fp8Moe:
                 self.prefill(x, ids, weights, w1, s1, w3, s3, w2, s2, out, scratch, rows, stream)
 
 
+class _Fp8MoeLive:
+    def __init__(self, inner: _StreamNvfp4A4Route):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, ids: cute.Pointer, weights: cute.Pointer, w1: cute.Pointer,
+                 s1: cute.Pointer, w3: cute.Pointer, s3: cute.Pointer, w2: cute.Pointer, s2: cute.Pointer,
+                 out: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(x, ids, weights, w1, s1, w3, s3, w2, s2, out, scratch, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
 def compile_fp8_moe_aot(g: Fp8MoeGeometry, *, route: str, max_rows: int, wire: bool = True,
                         prefill: str = "auto", mxfp4_down_a8: "bool | None" = None,
                         row_addresses: bool = False, core_only: bool = False,
-                        input_kind: str | None = None) -> AotProgram:
+                        input_kind: str | None = None, live_rows: bool = False) -> AotProgram:
     """Routed FP8 experts of ``g`` for ``rows <= max_rows``; see the module docstring
     (``prefill``: the large-row form of FP8 programs, "auto", "w8a8" or "w8a16")."""
+    if not isinstance(live_rows, bool):
+        raise ValueError("live_rows must be boolean")
     if route not in ("decode", "prefill", "stream", "auto"):
         raise ValueError("route is 'decode', 'prefill', 'stream' or 'auto'")
     if int(max_rows) <= 0:
@@ -1254,10 +1289,19 @@ def compile_fp8_moe_aot(g: Fp8MoeGeometry, *, route: str, max_rows: int, wire: b
     wire = kind == "fp8"
     mxfp4_down_a8 = _mxfp4_down_a8(wire, g.kind, prefill, mxfp4_down_a8)
     requested, route = route, _resolve(route, max_rows, wire, g.kind, prefill, geometry=g, input_kind=kind)
+    if live_rows:
+        if requested == "prefill":
+            raise ValueError("live_rows is not supported for prefill route")
+        if row_addresses:
+            raise ValueError("live_rows is not supported with row_addresses")
+        if core_only:
+            raise ValueError("live_rows is not supported with core_only")
     if row_addresses:
         launch = _segmented_route(g, route, max_rows, wire, prefill, mxfp4_down_a8, kind)
     else:
         launch = _Fp8Moe(g, route, max_rows, wire, prefill, mxfp4_down_a8, kind)
+    if live_rows and (launch.route != "stream" or not isinstance(launch.prefill, _StreamNvfp4A4Route)):
+        raise ValueError("live_rows is supported only for calibrated NVFP4 W4A4 stream programs")
     if core_only:
         parts = (launch,) if row_addresses else (launch.decode, launch.prefill)
         for part in parts:
@@ -1334,7 +1378,7 @@ def compile_fp8_moe_aot(g: Fp8MoeGeometry, *, route: str, max_rows: int, wire: b
         )
     if row_addresses:
         x = Operand("x", torch.int64, "[rows]", align=8, note="retained mapped input row addresses")
-    operands = (
+    operands = with_live_rows((
         x,
         Operand("ids", torch.int32, f"[rows,{k}]", align=4),
         Operand("weights", torch.float32, f"[rows,{k}]", align=4),
@@ -1342,10 +1386,11 @@ def compile_fp8_moe_aot(g: Fp8MoeGeometry, *, route: str, max_rows: int, wire: b
         (Operand("out", torch.int64, "[rows]", align=8, note="retained mapped output row addresses")
          if row_addresses else Operand("out", torch.bfloat16, f"[rows,{h}]", "out")),
         Operand("scratch", torch.uint8, "[fp8_moe_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
+    program_launch = _Fp8MoeLive(launch.prefill) if live_rows else launch
     return compile_program(
-        launch, name=f"fp8_moe_{g.name}_tp{g.tp}_{route}" + ("_core" if core_only else ""), operands=operands, scalars=(Scalar("rows"),),
-        key=launch.key() + (("core_only",) if core_only else ()),
+        program_launch, name=f"fp8_moe_{g.name}_tp{g.tp}_{route}" + ("_core" if core_only else ""), operands=operands, scalars=(Scalar("rows"),),
+        key=launch.key() + (("core_only",) if core_only else ()) + (("live_rows",) if live_rows else ()),
         geometry={"requested_route": requested, "hidden": h, "experts": e, "top_k": k, "intermediate": g.intermediate, "tp": g.tp,
                   "slice": i, "swiglu_limit": g.swiglu_limit, "route": route, "max_rows": int(max_rows),
                   "wire": bool(wire), **({"input_kind": "nvfp4"} if kind == "nvfp4" else {}), "weights": g.weights, "activations": g.activations,
@@ -1364,7 +1409,8 @@ def compile_fp8_moe_aot(g: Fp8MoeGeometry, *, route: str, max_rows: int, wire: b
                   "arithmetic_routes": ([{"end_rows": int(max_rows), "route_id": 0 if g.weights == "nvfp4" else 3}]
                                         if row_addresses else launch.arithmetic_routes(g.weights, max_rows)),
                   "row_addresses": bool(row_addresses),
-                  **({"core_only": True, "reply_layout_version": 1} if core_only else {})},
+                  **({"core_only": True, "reply_layout_version": 1} if core_only else {}),
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: (fp8_moe_segment_scratch_bytes(g, rows, max_rows, prefill, mxfp4_down_a8,
                                                                     wire=wire, input_kind=kind)
                                          if row_addresses else fp8_moe_scratch_bytes(g, route, rows, wire, prefill, mxfp4_down_a8, input_kind=kind))},

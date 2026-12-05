@@ -65,7 +65,7 @@ from b12x._lib.intrinsics import (
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo, _ld_cached, _ld_stream
 
 from ._fp8_weights import _e4m3x4_bf16x2x2, _e4m3x8_scaled_bf16, _ld_f32
-from ._live_rows import load_live_rows
+from ._live_rows import exit_thread, load_live_rows
 
 META_HEAD = 4
 
@@ -417,13 +417,26 @@ class MoeCombine:
             + (("unit_weights",) if self.unit_weights else ())
 
     @cute.jit
+    def _launch(self, y: cute.Pointer, pair_pos: cute.Pointer, weights: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if const_expr(live_rows_ptr is None):
+            self.kernel(y, pair_pos, weights, out).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(y, pair_pos, weights, out, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, y: cute.Pointer, pair_pos: cute.Pointer, weights: cute.Pointer, out: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        self.kernel(y, pair_pos, weights, out).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(y, pair_pos, weights, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, y: cute.Pointer, pair_pos: cute.Pointer, weights: cute.Pointer, out: cute.Pointer):
+    def kernel(self, y: cute.Pointer, pair_pos: cute.Pointer, weights: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int32(cute.arch.block_idx()[0])
+        if const_expr(live_rows_ptr is not None):
+            if row >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         tidx = Int32(cute.arch.thread_idx()[0])
         destination = Int64(out.toint()) + Int64(row) * Int64(self.hidden * 2)
         if const_expr(self.row_addresses):

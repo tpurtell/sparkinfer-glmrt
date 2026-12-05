@@ -24,6 +24,7 @@ from b12x.attention._shared.gqa_int_cache import (
 )
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _block_sum, _reduction_storage, _rsqrt, _fp8_scale, _warp_max
+from ._live_rows import exit_thread, load_live_rows
 
 
 class _Norm:
@@ -68,14 +69,30 @@ class _Pack:
         self.width = width
 
     @cute.jit
+    def _launch(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer,
+                cache: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(k, v, slots, cache).launch(grid=(rows, (self.width+self.threads-1)//self.threads, 1),
+                block=(self.threads, 1, 1), stream=stream)
+        else:
+            if rows > Int32(0):
+                self.kernel(k, v, slots, cache, rows, live_rows_ptr).launch(
+                    grid=(rows, (self.width+self.threads-1)//self.threads, 1),
+                    block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer,
                  cache: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(k, v, slots, cache).launch(grid=(rows, (self.width+self.threads-1)//self.threads, 1),
-            block=(self.threads, 1, 1), stream=stream)
+        self._launch(k, v, slots, cache, rows, stream)
 
     @cute.kernel
-    def kernel(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer, cache: cute.Pointer):
+    def kernel(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer, cache: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         col = Int64(cute.arch.block_idx()[1])*Int64(self.threads)+Int64(cute.arch.thread_idx()[0])
         slot = Int64(slots[row])
         if slot >= Int64(0) and col < Int64(self.width):
@@ -92,14 +109,29 @@ class _PackInt:
         self.record_bytes = self.layout.record_bytes
 
     @cute.jit
+    def _launch(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer,
+                cache: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(k, v, slots, cache).launch(grid=(rows, self.heads, 1),
+                                                  block=(32, 1, 1), stream=stream)
+        else:
+            if rows > Int32(0):
+                self.kernel(k, v, slots, cache, rows, live_rows_ptr).launch(
+                    grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer,
                  cache: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(k, v, slots, cache).launch(grid=(rows, self.heads, 1),
-                                              block=(32, 1, 1), stream=stream)
+        self._launch(k, v, slots, cache, rows, stream)
 
     @cute.kernel
-    def kernel(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer, cache: cute.Pointer):
+    def kernel(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer, cache: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int64(row) >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         lane = Int32(cute.arch.thread_idx()[0])
         slot = Int64(slots[Int64(row)])
         if slot >= Int64(0):
@@ -123,13 +155,28 @@ class _PackFp8:
         self.record_bytes = self.scale_offset + 2 * heads * 4
 
     @cute.jit
+    def _launch(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer,
+                cache: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(k, v, slots, cache).launch(grid=(rows, self.heads, 2), block=(32, 1, 1), stream=stream)
+        else:
+            if rows > Int32(0):
+                self.kernel(k, v, slots, cache, rows, live_rows_ptr).launch(
+                    grid=(rows, self.heads, 2), block=(32, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer,
                  cache: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(k, v, slots, cache).launch(grid=(rows, self.heads, 2), block=(32, 1, 1), stream=stream)
+        self._launch(k, v, slots, cache, rows, stream)
 
     @cute.kernel
-    def kernel(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer, cache: cute.Pointer):
+    def kernel(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer, cache: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head, plane = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int64(row) >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         lane = Int64(cute.arch.thread_idx()[0])
         source = k
         if plane == Int32(1):
