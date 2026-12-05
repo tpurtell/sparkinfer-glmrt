@@ -464,7 +464,8 @@ class _TopK:
     def _decode_scored(self, q: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer,
                        table: cute.Pointer, lengths: cute.Pointer, indices: cute.Pointer,
                        scratch: cute.Pointer, rows: Int32, table_width: Int32,
-                       table_stride: Int32, admitted_pages: Int32, stream: cuda.CUstream):
+                       table_stride: Int32, admitted_pages: Int32, stream: cuda.CUstream,
+                       live_rows_ptr: cute.Pointer | None = None):
         L = self.layout
         base = Int64(scratch.toint())
         # admitted_pages is immutable deployment capacity, never a live frontier.
@@ -478,16 +479,19 @@ class _TopK:
             cute.make_ptr(cutlass.Uint8, Int64(q.toint()), cute.AddressSpace.gmem, assumed_align=16),
             cute.make_layout((rows, self.heads, _HEAD_DIM), stride=(self.heads * _HEAD_DIM, _HEAD_DIM, 1)))
         self.active_width(self._ptr(cutlass.Int32, base, L.active_width_offset_bytes, 4),
-                          lengths, rows, cute.min(table_width, admitted_pages), stream)
+                          lengths, rows, cute.min(table_width, admitted_pages), stream,
+                          live_rows_ptr=live_rows_ptr)
         dummy = cute.make_tensor(self._ptr(cutlass.Int64, base, L.active_width_offset_bytes, 8),
                                  cute.make_layout((1,)))
         self._score(q, weights_tensor, Int64(cache.toint()), q_bytes, table, lengths_tensor, lengths,
-                    base, rows, table_width, table_stride, Int32(0), logits, dummy, tokens, stream, Int32(0))
+                    base, rows, table_width, table_stride, Int32(0), logits, dummy, tokens, stream, Int32(0),
+                    live_rows_ptr=live_rows_ptr)
         values = self._flat(cutlass.Float32, base, L.topk_values_offset_bytes, rows * Int32(self.topk))
         output = cute.make_tensor(indices, cute.make_layout((rows * Int32(self.topk),)))
         table_flat = cute.make_tensor(table, cute.make_layout((rows * table_stride,)))
         self._fold(True, True, logits, lengths_tensor, values, output, values, output, table_flat,
-                   table_stride, rows, Int32(0), admitted_pages * Int32(_PAGE), tiles, stream)
+                   table_stride, rows, Int32(0), admitted_pages * Int32(_PAGE), tiles, stream,
+                   live_rows_ptr=live_rows_ptr)
 
 
 

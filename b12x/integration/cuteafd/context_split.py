@@ -23,6 +23,7 @@ from cutlass import Float32, Int32, Int64
 
 from b12x.attention._shared.cute.ops import LOG2_E
 from ._common import GLM53, GLM53_FLASH, FLASH, Operand, Scalar, compile_program
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 
 __all__ = ["compile_scored_index_topk_aot", "compile_dsa_candidate_merge_aot",
            "compile_sparse_mla_partial_aot", "compile_lse_combine2_aot",
@@ -111,16 +112,25 @@ class _ScoreOrder:
     def __call__(self, scores: cute.Pointer, indices: cute.Pointer,
                  out_scores: cute.Pointer, out_indices: cute.Pointer,
                  rows: Int32, page_stride: Int32, page_offset: Int32,
-                 stream: cuda.CUstream):
-        self.kernel(scores, indices, out_scores, out_indices, page_stride,
-                    page_offset).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(scores, indices, out_scores, out_indices, page_stride,
+                        page_offset).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(scores, indices, out_scores, out_indices, page_stride,
+                        page_offset, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, scores: cute.Pointer, indices: cute.Pointer,
                out_scores: cute.Pointer, out_indices: cute.Pointer,
-               page_stride: Int32, page_offset: Int32):
-        tid = Int32(cute.arch.thread_idx()[0])
+               page_stride: Int32, page_offset: Int32,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
+        tid = Int32(cute.arch.thread_idx()[0])
         smem = utils.SmemAllocator()
         sv = smem.allocate_tensor(Float32, cute.make_layout((self.k,)), 16)
         si = smem.allocate_tensor(Int32, cute.make_layout((self.k,)), 16)
@@ -167,13 +177,34 @@ class _ScoredDecodeIndex(_ScoredIndex):
                  table_width: Int32, table_stride: Int32, page_stride: Int32,
                  page_offset: Int32, admitted_pages: Int32, stream: cuda.CUstream):
         self.topk._decode_scored(q, weights, cache, table, lengths, indices, scratch,
-                                rows, table_width, table_stride, admitted_pages, stream)
+                                 rows, table_width, table_stride, admitted_pages, stream)
         values = cute.make_ptr(Float32, Int64(scratch.toint()) + Int64(self.topk.layout.topk_values_offset_bytes),
                                cute.AddressSpace.gmem, assumed_align=16)
         self.order(values, indices, scores, indices, rows, page_stride, page_offset, stream)
 
 
-def compile_scored_index_topk_aot(g=GLM53, *, max_rows: int, max_pages: int, mode="decode"):
+class _ScoredDecodeIndexLive:
+    def __init__(self, launch: _ScoredDecodeIndex):
+        self.launch = launch
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer,
+                 table: cute.Pointer, lengths: cute.Pointer, indices: cute.Pointer,
+                 scores: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32,
+                 table_width: Int32, table_stride: Int32, page_stride: Int32,
+                 page_offset: Int32, admitted_pages: Int32, stream: cuda.CUstream):
+        self.launch.topk._decode_scored(q, weights, cache, table, lengths, indices, scratch,
+                                        rows, table_width, table_stride, admitted_pages, stream,
+                                        live_rows_ptr=live_rows_ptr)
+        values = cute.make_ptr(Float32, Int64(scratch.toint()) + Int64(self.launch.topk.layout.topk_values_offset_bytes),
+                               cute.AddressSpace.gmem, assumed_align=16)
+        self.launch.order(values, indices, scores, indices, rows, page_stride, page_offset, stream,
+                          live_rows_ptr=live_rows_ptr)
+
+
+def compile_scored_index_topk_aot(g=GLM53, *, max_rows: int, max_pages: int, mode="decode",
+                                  live_rows: bool = False):
     """ABI: q FP8 [R,I,128], weights f32 [R,I], cache u8 [P,8448],
     table i32 [R,stride] (prefill: shared [width]), lengths i32 [R] in compact
     shard coordinates, indices i32 [R,K] out, scores f32 [R,K] out, scratch u8.
@@ -191,25 +222,29 @@ def compile_scored_index_topk_aot(g=GLM53, *, max_rows: int, max_pages: int, mod
         g = _PoolTopK(g.index_topk, 64)
     if mode not in ("decode", "prefill") or min(max_rows, max_pages) <= 0:
         raise ValueError("positive capacities and mode=decode|prefill required")
+    if live_rows and mode != "decode":
+        raise ValueError("live_rows is supported only for mode='decode'")
     launch = (_ScoredDecodeIndex if mode == "decode" else _ScoredIndex)(g, int(max_rows), int(max_pages), mode)
     k, h = g.index_topk, g.index_heads
-    operands = (Operand("q", torch.float8_e4m3fn, f"[rows,{h},128]"),
-                Operand("weights", torch.float32, f"[rows,{h}]"),
-                Operand("cache", torch.uint8, "[pages,8448]"),
-                Operand("table", torch.int32, "[rows,table_stride]", align=4),
-                Operand("lengths", torch.int32, "[rows]", align=4),
-                Operand("indices", torch.int32, f"[rows,{k}]", "out", align=4),
-                Operand("scores", torch.float32, f"[rows,{k}]", "out", align=4),
-                Operand("scratch", torch.uint8, "[scratch_bytes]", "scratch"))
-    return compile_program(launch, name="scored_index_topk", operands=operands,
+    operands = with_live_rows((Operand("q", torch.float8_e4m3fn, f"[rows,{h},128]"),
+                               Operand("weights", torch.float32, f"[rows,{h}]"),
+                               Operand("cache", torch.uint8, "[pages,8448]"),
+                               Operand("table", torch.int32, "[rows,table_stride]", align=4),
+                               Operand("lengths", torch.int32, "[rows]", align=4),
+                               Operand("indices", torch.int32, f"[rows,{k}]", "out", align=4),
+                               Operand("scores", torch.float32, f"[rows,{k}]", "out", align=4),
+                               Operand("scratch", torch.uint8, "[scratch_bytes]", "scratch")), live_rows)
+    callable_ = _ScoredDecodeIndexLive(launch) if live_rows else launch
+    return compile_program(callable_, name="scored_index_topk", operands=operands,
                            scalars=tuple(Scalar(x) for x in ("rows", "table_width", "table_stride", "page_stride", "page_offset"))
                                + ((Scalar("admitted_pages"),) if mode == "decode" else ()),
-                           key=(launch.topk.key(), "scored-logical", mode),
+                           key=(launch.topk.key(), "scored-logical", mode) + (("live_rows",) if live_rows else ()),
                            geometry={"topk": k, "heads": h, "route": launch.topk.route,
                                      "stream_scorer_ctas": int(launch.topk.layout.stream_scorer_ctas),
                                      "supertile_tokens": int(launch.topk.layout.supertile_tokens),
                                      "tile_logits_bytes": int(launch.topk.layout.tile_logits_elements) * 4,
                                      "device_live_width": launch.topk.route == "paged_tiled",
+                                     **({"live_rows": True} if live_rows else {}),
                                      **({"admitted_tile": {"prefix_bytes": launch.topk.layout.tile_logits_offset_bytes,
                                          "page_rows": 64, "tile_rows": 32, "tile_columns": 512,
                                          "element_bytes": 4, "capacity_rows": int(max_rows),

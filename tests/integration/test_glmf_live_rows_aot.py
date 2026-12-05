@@ -42,6 +42,7 @@ from pathlib import Path
 import torch
 from b12x._lib.aot_target import describe_target
 from b12x.integration.cuteafd._common import GLM53_FLASH, validate_exported_header
+from b12x.integration.cuteafd.context_split import compile_scored_index_topk_aot
 from b12x.integration.cuteafd.dsv4_mhc import compile_dsv4_mhc_post_aot, compile_dsv4_mhc_pre_aot
 from b12x.integration.cuteafd.glmf import (
     compile_glmf_add_aot,
@@ -82,6 +83,7 @@ cases = [
     ("fp8_linear", lambda live: compile_glmf_fp8_linear_aot(input_features=4096, output_features=4096, max_rows=64, decode=True, live_rows=live)),
     ("trellis_k8_fused", lambda live: compile_trellis_linear_fused_aot(input_features=4096, output_features=4096, bits=8, codebook="mul1", sharded_side=1, max_rows=64, live_rows=live)),
     ("trellis_input", lambda live: compile_trellis_input_aot(features=4096, max_rows=64, live_rows=live)),
+    ("scored_index_topk", lambda live: compile_scored_index_topk_aot(g, max_rows=64, max_pages=512, mode="decode", live_rows=live)),
 ]
 
 out_dir = Path({str(tmp_path)!r}) / {arch!r}
@@ -108,6 +110,7 @@ for label, build in cases:
 for bad in (
     lambda: compile_glm_sparse_mla_aot(g, route="prefill", max_rows=4096, live_rows=True),
     lambda: compile_glmf_fp8_linear_aot(input_features=4096, output_features=4096, max_rows=4096, decode=False, live_rows=True),
+    lambda: compile_scored_index_topk_aot(g, max_rows=64, max_pages=512, mode="prefill", live_rows=True),
 ):
     try:
         bad()
