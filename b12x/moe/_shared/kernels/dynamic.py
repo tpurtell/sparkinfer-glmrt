@@ -2233,7 +2233,15 @@ class MoEDynamicKernelBackend:
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(1)
                 cute.arch.fence_proxy("async.shared", space="cta")
-                cute.arch.sync_threads()
+                # MMA and DMA warps rendezvous across distinct static PCs, so
+                # this must emit unaligned `barrier.sync 0, threads_per_cta`
+                # rather than aligned `bar.sync 0`. Reusing barrier 0 keeps
+                # EIATTR_NUM_BARRIERS unchanged (allocating barrier 13 breaks
+                # cooperative launch occupancy with cudaErrorCooperativeLaunchTooLarge).
+                sync_named_barrier(
+                    barrier_id=0,
+                    number_of_threads=self.threads_per_cta,
+                )
 
                 asc = cute.make_rmem_tensor((m_blocks,), Uint32)
                 for blk in cutlass.range_constexpr(m_blocks):
@@ -2314,7 +2322,10 @@ class MoEDynamicKernelBackend:
                                 facc[blk, nt, 2] = d2
                                 facc[blk, nt, 3] = d3
 
-                cute.arch.sync_threads()
+                sync_named_barrier(
+                    barrier_id=0,
+                    number_of_threads=self.threads_per_cta,
+                )
                 intermediate_slice += Int32(1)
 
             scatter_n = Int32(scatter_output.shape[1])
@@ -2386,8 +2397,14 @@ class MoEDynamicKernelBackend:
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(1)
                 cute.arch.fence_proxy("async.shared", space="cta")
-                cute.arch.sync_threads()
-                cute.arch.sync_threads()
+                sync_named_barrier(
+                    barrier_id=0,
+                    number_of_threads=self.threads_per_cta,
+                )
+                sync_named_barrier(
+                    barrier_id=0,
+                    number_of_threads=self.threads_per_cta,
+                )
                 intermediate_slice += Int32(1)
 
     def _publish_ready_tasks(

@@ -320,7 +320,7 @@ def test_dynamic_moe_ptx_ordered_claims_and_unaligned_barriers(
     split_ids = [2, 3] + ([7, 8, 9, 10] if kernel.w4a8_named_pipeline else [])
     for bar_id in split_ids:
         assert not re.search(rf"\bbar\.(?:sync|arrive)\s+{bar_id}\b", ptx)
-        assert not re.search(rf"\bbarrier\.(?:sync|arrive)\.aligned\s+{bar_id}\b", ptx)
+        assert not re.search(rf"\.aligned\s+{bar_id}\b", ptx)
 
 
 def test_dynamic_moe_work_claim_order_gpu_oracle_and_determinism():

@@ -90,10 +90,9 @@ def test_hy4_dynamic_vision_attention_ptx_uses_unaligned_named_barriers(
     assert len(re.findall(r"\bbarrier\.arrive\s+5,\s*256;", ptx)) >= 3
     assert len(re.findall(r"\bbarrier\.arrive\s+6,\s*256;", ptx)) >= 4
 
-    assert not re.search(r"\bbar\.sync\s+[1256],\s*(?:256|288);", ptx)
-    assert not re.search(r"\bbar\.arrive\s+[1256],\s*(?:256|288);", ptx)
-    assert not re.search(r"\bbarrier\.sync\.aligned\s+[1256],\s*(?:256|288);", ptx)
-    assert not re.search(r"\bbarrier\.arrive\.aligned\s+[1256],\s*(?:256|288);", ptx)
+    for bar_id in (1, 2, 5, 6):
+        assert not re.search(rf"\bbar\.(?:sync|arrive)\s+{bar_id}\b", ptx)
+        assert not re.search(rf"\.aligned\s+{bar_id}\b", ptx)
 
 
 def test_hy4_dynamic_vision_attention_gpu_oracle():

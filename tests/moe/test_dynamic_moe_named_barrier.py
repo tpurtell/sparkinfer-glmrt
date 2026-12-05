@@ -9,7 +9,10 @@ another warp role at a distinct PC violates the PTX ISA ``.aligned`` contract.
 ``MoEDynamicKernelBackend`` uses split-PC producer/consumer handoffs on:
 - ``pass_gate_barrier`` (id=2) and ``pass_final_barrier`` (id=3)
 - ``w4a8_ready_barrier_{0,1}`` (ids=7, 8) and ``w4a8_done_barrier_{0,1}``
-  (ids=9, 10) when ``w4a8_named_pipeline=True``.
+  (ids=9, 10) when ``w4a8_named_pipeline=True``
+- barrier ``id=0`` (unaligned ``barrier.sync 0, threads_per_cta``) in
+  ``_run_w4a8_materialized_fc2`` when ``materialize_intermediate=True`` and
+  ``not external_materialized_fc2``.
 
 All waits on those barriers must use ``sync_named_barrier``
 (``nvvm.barrier_cta_sync(..., aligned=False)`` -> PTX ``barrier.sync``).
@@ -17,6 +20,7 @@ All waits on those barriers must use ``sync_named_barrier``
 
 from __future__ import annotations
 
+import ast
 import pathlib
 import re
 
@@ -49,21 +53,48 @@ def test_dynamic_moe_uses_unaligned_named_barriers():
         assert f"{attr}.arrive_and_wait(" not in src, (
             f"{attr} pairs with arrive_unaligned across warp roles and must use sync_named_barrier"
         )
-    assert src.count("sync_named_barrier(") >= 7
+    assert src.count("sync_named_barrier(") >= 11
+
+    tree = ast.parse(src, str(dynamic_mod.__file__))
+    fc2_fn = next(
+        (
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "_run_w4a8_materialized_fc2"
+        ),
+        None,
+    )
+    assert fc2_fn is not None, "could not locate _run_w4a8_materialized_fc2"
+    fc2_calls = [ast.unparse(node.func) for node in ast.walk(fc2_fn) if isinstance(node, ast.Call)]
+    assert not any("sync_threads" in fn for fn in fc2_calls), (
+        "_run_w4a8_materialized_fc2 must not call aligned cute.arch.sync_threads() "
+        "across split MMA/DMA warp branches; use sync_named_barrier instead"
+    )
+    assert sum(1 for fn in fc2_calls if fn == "sync_named_barrier") == 4
 
 
 @pytest.mark.parametrize("arch", (120, 121))
 @pytest.mark.parametrize(
-    ("case_id", "recipe", "tile_m", "w4a8_repacked"),
+    ("case_id", "recipe", "tile_m", "w4a8_repacked", "materialize_intermediate", "direct_routing"),
     [
-        ("nvfp4_m128", "nvfp4", 128, False),
-        ("w4a8_mx_m128", "w4a8_mx", 128, False),
-        ("w4a8_nvfp4_m32", "w4a8_nvfp4", 32, False),
-        ("w4a8_mx_rep_m32", "w4a8_mx", 32, True),
+        ("nvfp4_m128", "nvfp4", 128, False, False, False),
+        ("w4a8_mx_m128", "w4a8_mx", 128, False, False, False),
+        ("w4a8_nvfp4_m32", "w4a8_nvfp4", 32, False, False, False),
+        ("w4a8_mx_rep_m32", "w4a8_mx", 32, True, False, False),
+        ("w4a8_mx_rep_m32_mat", "w4a8_mx", 32, True, True, False),
+        ("w4a8_mx_rep_m16_dmat", "w4a8_mx", 16, True, True, True),
     ],
 )
 def test_dynamic_moe_ptx_uses_unaligned_split_pc_barriers(
-    tmp_path, monkeypatch, arch, case_id, recipe, tile_m, w4a8_repacked
+    tmp_path,
+    monkeypatch,
+    arch,
+    case_id,
+    recipe,
+    tile_m,
+    w4a8_repacked,
+    materialize_intermediate,
+    direct_routing,
 ):
     del case_id
     monkeypatch.chdir(tmp_path)
@@ -77,6 +108,9 @@ def test_dynamic_moe_ptx_uses_unaligned_split_pc_barriers(
         activation="silu",
         quant_recipe=recipe,
         w4a8_repacked=w4a8_repacked,
+        materialize_intermediate=materialize_intermediate,
+        direct_routing=direct_routing,
+        share_input_across_experts=materialize_intermediate,
     )
     threads = kernel.threads_per_cta
     stage_threads = (kernel.num_mma_warps + 1) * 32
@@ -214,8 +248,9 @@ def test_dynamic_moe_ptx_uses_unaligned_split_pc_barriers(
     # pass_final_barrier (id=3) is always paired with arrive_unaligned -> must be unaligned barrier.sync.
     assert len(re.findall(rf"\bbarrier\.sync\s+3,\s*{threads};", ptx)) >= 1
     assert len(re.findall(rf"\bbarrier\.arrive\s+3,\s*{threads};", ptx)) >= 1
-    assert not re.search(rf"\bbar\.(?:sync|arrive)\s+[23],\s*{threads};", ptx)
-    assert not re.search(rf"\bbarrier\.(?:sync|arrive)\.aligned\s+[23],\s*{threads};", ptx)
+    for bar_id in (2, 3):
+        assert not re.search(rf"\bbar\.(?:sync|arrive)\s+{bar_id}\b", ptx)
+        assert not re.search(rf"\.aligned\s+{bar_id}\b", ptx)
 
     # pass_gate_barrier (id=2) waits in non-w4a8 and in w4a8_nvfp4 small-M.
     if (not is_w4a8) or (recipe == "w4a8_nvfp4" and tile_m <= 32):
@@ -227,14 +262,21 @@ def test_dynamic_moe_ptx_uses_unaligned_split_pc_barriers(
         for bar_id in (7, 8, 9, 10):
             assert len(re.findall(rf"\bbarrier\.sync\s+{bar_id},\s*{stage_threads};", ptx)) >= 1
             assert len(re.findall(rf"\bbarrier\.arrive\s+{bar_id},\s*{stage_threads};", ptx)) >= 1
-            assert not re.search(rf"\bbar\.(?:sync|arrive)\s+{bar_id},\s*{stage_threads};", ptx)
-            assert not re.search(
-                rf"\bbarrier\.(?:sync|arrive)\.aligned\s+{bar_id},\s*{stage_threads};", ptx
-            )
+            assert not re.search(rf"\bbar\.(?:sync|arrive)\s+{bar_id}\b", ptx)
+            assert not re.search(rf"\.aligned\s+{bar_id}\b", ptx)
+
+    # _run_w4a8_materialized_fc2 synchronizes MMA and DMA branches across distinct PCs on id=0.
+    if kernel.materialize_intermediate and not kernel.external_materialized_fc2:
+        assert len(re.findall(rf"\bbarrier\.sync\s+0,\s*{threads};", ptx)) >= 4
+        assert not re.search(r"\bbar\.(?:sync|arrive)\s+0,", ptx)
+        assert not re.search(r"\.aligned\s+0\b", ptx)
 
 
 def test_dynamic_moe_named_barrier_gpu_oracle():
     require_b12x()
+    from b12x.moe._shared.kernels.reference import moe_reference_w4a8_mx
+    from b12x.moe.fused_moe import _impl as moe_impl
+    from b12x.moe.fused_moe._tuning import MoeDecodeConfig
     from tests.moe.test_dynamic_w4a8_trellis import _run_trellis_dynamic
     from tests.moe.test_nvfp4_phase_kernels import _build_domain
     from tests.moe.test_nvfp4_split_backend import (
@@ -270,3 +312,93 @@ def test_dynamic_moe_named_barrier_gpu_oracle():
     torch.cuda.synchronize()
     assert torch.isfinite(out_tr).all() and int(torch.count_nonzero(out_tr).item()) > 0
     assert compare_to_reference(out_tr.float(), ref_tr).cos > 0.995
+
+    # 4. W4A8 MX M=32 repacked with materialize_intermediate=True (_run_w4a8_materialized_fc2 id=0)
+    device = torch.device("cuda", torch.cuda.current_device())
+    E, K, n, topk, m = 8, 512, 256, 3, 64
+    gen = torch.Generator(device=device).manual_seed(29801)
+    integers = lambda lo, hi, shape: torch.randint(lo, hi, shape, dtype=torch.uint8, device=device, generator=gen)
+    weight_plan = moe_impl.plan_b12x_fp4_moe_weights(
+        quant_modes="w4a8_mx",
+        source_format="fp4_e8m0_k32",
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        num_experts=E,
+        hidden_size=K,
+        intermediate_size=n,
+        w13_layout="w13",
+    )
+    ones = torch.ones(E, dtype=torch.float32, device=device)
+    w1_fp4 = integers(0, 256, (E, 2 * n, K // 2))
+    w1_bs = integers(120, 130, (E, 2 * n, K // 32))
+    w2_fp4 = integers(0, 256, (E, K, n // 2))
+    w2_bs = integers(120, 130, (E, K, n // 32))
+    # prepare_b12x_fp4_moe_weights repacks fp4_e8m0_k32 tensors in place; pass clones so the
+    # Torch oracle receives the original logical layout.
+    prepared = moe_impl.prepare_b12x_fp4_moe_weights(
+        plan=weight_plan,
+        w1_fp4=w1_fp4.clone(),
+        w1_blockscale=w1_bs.clone(),
+        w1_global_scale=ones,
+        a1_gscale=ones[:1],
+        w2_fp4=w2_fp4.clone(),
+        w2_blockscale=w2_bs.clone(),
+        w2_global_scale=ones,
+        a2_gscale=ones[:1],
+        params_dtype=torch.bfloat16,
+    )
+    plan = moe_impl.plan_tp_moe_scratch(
+        moe_impl.TPMoEScratchCaps(
+            max_tokens=m,
+            num_topk=topk,
+            device=device,
+            weight_plan=weight_plan,
+            quant_mode="w4a8_mx",
+            decode_config=MoeDecodeConfig(
+                backend="dynamic",
+                route_planner="internal",
+                max_active_clusters=4,
+                dynamic_tile_m=32,
+                dynamic_route_mode="grouped",
+                w4a16_route_mode=None,
+                nvfp4_share_input=True,
+            ),
+            deterministic_output=False,
+        )
+    )
+    scratch = {s.name: torch.zeros(s.shape, dtype=s.dtype, device=s.device) for s in plan.scratch_specs()}
+    x = torch.randn(m, K, device=device, generator=gen).bfloat16()
+    ids = torch.rand(m, E, device=device, generator=gen).topk(topk, -1).indices.int()
+    weights = torch.rand(m, topk, device=device, generator=gen)
+    out_mat = torch.zeros(m, K, dtype=torch.bfloat16, device=device)
+    binding = plan.bind(
+        scratch=scratch,
+        a=x,
+        experts=prepared,
+        topk_weights=weights,
+        topk_ids=ids,
+        output=out_mat,
+        input_scales_static=True,
+    )
+    moe_impl.b12x_moe_fp4(binding=binding)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_mat).all() and int(torch.count_nonzero(out_mat).item()) > 0
+    ref_mat = moe_reference_w4a8_mx(
+        x.float(),
+        w1_fp4,
+        w1_bs,
+        None,
+        ones,
+        w2_fp4,
+        w2_bs,
+        None,
+        ones,
+        ids,
+        weights,
+        E,
+        K,
+        n,
+        activation="silu",
+        w13_layout="w13",
+    )
+    assert compare_to_reference(out_mat.float(), ref_mat).cos > 0.999

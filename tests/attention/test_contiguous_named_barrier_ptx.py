@@ -19,7 +19,6 @@ import pytest
 import torch
 from cutlass.cute.runtime import make_ptr
 
-from b12x._lib.aot_target import describe_target
 from b12x.attention._shared.contiguous import forward as contiguous_forward
 from b12x.attention._shared.contiguous.api import _VarlenAttentionForwardLaunch
 from b12x.attention._shared.contiguous.named_barrier import (
@@ -39,7 +38,8 @@ def test_contiguous_forward_uses_unaligned_named_barriers():
     assert "NamedBarrierFwd.PFull" in src
 
 
-def test_sync_named_barrier_emits_unaligned_ptx(tmp_path, monkeypatch):
+@pytest.mark.parametrize("arch", (120, 121))
+def test_sync_named_barrier_emits_unaligned_ptx(tmp_path, monkeypatch, arch):
     monkeypatch.chdir(tmp_path)
 
     @cute.kernel
@@ -60,20 +60,20 @@ def test_sync_named_barrier_emits_unaligned_ptx(tmp_path, monkeypatch):
     def launch():
         split_pc_named_barrier_kernel().launch(grid=(1, 1, 1), block=(160, 1, 1))
 
-    cute.compile(launch, options=f"--keep-ptx --dump-dir={tmp_path} --gpu-arch=sm_121a")
+    cute.compile(launch, options=f"--keep-ptx --dump-dir={tmp_path} --gpu-arch=sm_{arch}a")
     ptx_files = sorted(tmp_path.glob("*.ptx"))
     assert ptx_files, "expected --keep-ptx to write PTX"
     ptx = "\n".join(p.read_text() for p in ptx_files)
 
     unaligned = re.findall(r"\bbarrier\.sync\s+2,\s*160;", ptx)
     assert len(unaligned) == 2, f"expected 2 unaligned barrier.sync 2, 160 ops, got {unaligned}"
-    assert not re.search(r"\bbar\.sync\s+2,\s*160;", ptx)
-    assert not re.search(r"\bbarrier\.sync\.aligned\s+2,\s*160;", ptx)
+    assert not re.search(r"\bbar\.(?:sync|arrive)\s+2\b", ptx)
+    assert not re.search(r"\.aligned\s+2\b", ptx)
 
 
-def test_vision_d72_contiguous_forward_ptx_uses_unaligned_named_barriers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("arch", (120, 121))
+def test_vision_d72_contiguous_forward_ptx_uses_unaligned_named_barriers(tmp_path, monkeypatch, arch):
     monkeypatch.chdir(tmp_path)
-    describe_target(121)
 
     capacity = 16384
     shape = (capacity, 16, 72)
@@ -137,7 +137,7 @@ def test_vision_d72_contiguous_forward_ptx_uses_unaligned_named_barriers(tmp_pat
         cutlass.Float32(1.0),
         cutlass.Int32(0),
         cuda.CUstream(0),
-        options=f"--keep-ptx --dump-dir={tmp_path} --gpu-arch=sm_121a",
+        options=f"--keep-ptx --dump-dir={tmp_path} --gpu-arch=sm_{arch}a",
     )
     ptx_files = sorted(tmp_path.glob("*.ptx"))
     assert ptx_files, "expected --keep-ptx to write PTX"
@@ -146,5 +146,6 @@ def test_vision_d72_contiguous_forward_ptx_uses_unaligned_named_barriers(tmp_pat
     # Epilogue (id=1, count=128) and PFull (id=2, count=160) must be unaligned barrier.sync.
     assert len(re.findall(r"\bbarrier\.sync\s+1,\s*128;", ptx)) >= 2
     assert len(re.findall(r"\bbarrier\.sync\s+2,\s*160;", ptx)) >= 2
-    assert not re.search(r"\bbar\.sync\s+[12],\s*(?:128|160);", ptx)
-    assert not re.search(r"\bbarrier\.sync\.aligned\s+[12],\s*(?:128|160);", ptx)
+    for bar_id in (1, 2):
+        assert not re.search(rf"\bbar\.(?:sync|arrive)\s+{bar_id}\b", ptx)
+        assert not re.search(rf"\.aligned\s+{bar_id}\b", ptx)

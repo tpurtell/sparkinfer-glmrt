@@ -126,8 +126,8 @@ def test_prefill_mg_ptx_uses_unaligned_barrier_1(
     assert len(unaligned) == 2, (
         f"expected 2 unaligned barrier.sync 1, {block_threads} ops (IO + math), got {unaligned}"
     )
-    assert not re.search(rf"\bbar\.sync\s+1,\s*{block_threads};", ptx)
-    assert not re.search(rf"\bbarrier\.sync\.aligned\s+1,\s*{block_threads};", ptx)
+    assert not re.search(r"\bbar\.(?:sync|arrive)\s+1\b", ptx)
+    assert not re.search(r"\.aligned\s+1\b", ptx)
 
 
 @pytest.mark.parametrize("kv_cache", ("fp8", "i8:bf16"))
