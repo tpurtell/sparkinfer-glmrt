@@ -56,9 +56,10 @@ from cutlass import Int32, Int64
 
 from ._common import MIMO_V2_FLASH, AotProgram, MiMoGeometry, Operand, Scalar, compile_program
 from ._glm_kernels import GlmAddRmsNorm
+from ._live_rows import with_live_rows
 from ._mimo_kernels import RouterHiLoAdd
-from .glm_ffn import _Ffn, _align_i64, ffn_scratch_bytes
-from .glmf import _GlmfFfnFp8, _Fp8Switch, fp8_ops
+from .glm_ffn import _Ffn, _FfnLive, _align_i64, ffn_scratch_bytes
+from .glmf import _GlmfFfnFp8, _GlmfFfnFp8Live, _Fp8Switch, fp8_ops
 
 __all__ = [
     "compile_mimo_expert_input_quant_aot",
@@ -72,19 +73,36 @@ __all__ = [
 ]
 
 
-def compile_mimo_norm_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, head_split: bool = False) -> AotProgram:
+class _MimoNormLive:
+    def __init__(self, inner: GlmAddRmsNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, residual: cute.Pointer, delta0: cute.Pointer, delta1: cute.Pointer,
+                 weight: cute.Pointer, out: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, deltas: Int32, stream: cuda.CUstream):
+        self.inner._launch(residual, delta0, delta1, weight, out, rows, deltas, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
+def compile_mimo_norm_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, head_split: bool = False,
+                          live_rows: bool = False) -> AotProgram:
     launch = GlmAddRmsNorm(g.hidden, g.norm_eps, head_split=head_split)
+    program_launch = _MimoNormLive(launch) if live_rows else launch
     h = g.hidden
-    operands = (
+    operands = with_live_rows((
         Operand("residual", torch.bfloat16, f"[rows,{h}]", "inout"),
         Operand("delta0", torch.bfloat16, f"[rows,{h}]"),
         Operand("delta1", torch.bfloat16, f"[rows,{h}]"),
         Operand("weight", torch.bfloat16, f"[{h}]"),
         Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
-    )
+    ), live_rows)
     return compile_program(
-        launch, name="mimo_norm_head_split" if head_split else "mimo_norm", operands=operands, scalars=(Scalar("rows"), Scalar("deltas")),
-        key=(h, g.norm_eps) + (("head_split",) if head_split else ()), geometry={"hidden": h, "eps": g.norm_eps, "exact_row_cap": 2**31 - 1}, doc=__doc__,
+        program_launch, name="mimo_norm_head_split" if head_split else "mimo_norm", operands=operands,
+        scalars=(Scalar("rows"), Scalar("deltas")),
+        key=(h, g.norm_eps) + (("head_split",) if head_split else ()) + (("live_rows",) if live_rows else ()),
+        geometry={"hidden": h, "eps": g.norm_eps, "exact_row_cap": 2**31 - 1,
+                  **({"live_rows": True} if live_rows else {})}, doc=__doc__,
     )
 
 
@@ -119,15 +137,18 @@ class _FfnW8:
     @cute.jit
     def body(self, x: cute.Pointer, w_gate_up_fp8: cute.Pointer, w_gate_up_scale: cute.Pointer,
              w_down_fp8: cute.Pointer, w_down_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
-             rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+             rows: Int32, fp8_rows: Int32, stream: cuda.CUstream,
+             live_rows_ptr: cute.Pointer | None = None):
         base = Int64(scratch.toint())
         gate_up = cute.make_ptr(cutlass.BFloat16, base, cute.AddressSpace.gmem, assumed_align=16)
         hidden_at = base + _align_i64(Int64(rows) * Int64(4 * self.i))
         hidden = cute.make_ptr(cutlass.BFloat16, hidden_at, cute.AddressSpace.gmem, assumed_align=16)
         qscratch = hidden_at + _align_i64(Int64(rows) * Int64(2 * self.i))
-        self.gate_up(x, w_gate_up_fp8, w_gate_up_scale, gate_up, rows, fp8_rows, qscratch, stream)
-        self.swiglu(gate_up, hidden, rows, stream)
-        self.down(hidden, w_down_fp8, w_down_scale, out, rows, fp8_rows, qscratch, stream)
+        self.gate_up(x, w_gate_up_fp8, w_gate_up_scale, gate_up, rows, fp8_rows, qscratch, stream,
+                     live_rows_ptr=live_rows_ptr)
+        self.swiglu(gate_up, hidden, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.down(hidden, w_down_fp8, w_down_scale, out, rows, fp8_rows, qscratch, stream,
+                  live_rows_ptr=live_rows_ptr)
 
 
 class _FfnW8Decode(_FfnW8):
@@ -136,6 +157,18 @@ class _FfnW8Decode(_FfnW8):
                  w_down_fp8: cute.Pointer, w_down_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
                  rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
         self.body(x, w_gate_up_fp8, w_gate_up_scale, w_down_fp8, w_down_scale, out, scratch, rows, fp8_rows, stream)
+
+
+class _FfnW8DecodeLive:
+    def __init__(self, inner: _FfnW8Decode):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_gate_up_fp8: cute.Pointer, w_gate_up_scale: cute.Pointer,
+                 w_down_fp8: cute.Pointer, w_down_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+        self.inner.body(x, w_gate_up_fp8, w_gate_up_scale, w_down_fp8, w_down_scale, out, scratch, rows, fp8_rows,
+                        stream, live_rows_ptr=live_rows_ptr)
 
 
 class _FfnW8Prefill(_FfnW8):
@@ -148,7 +181,8 @@ class _FfnW8Prefill(_FfnW8):
 
 
 def compile_mimo_ffn_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, max_rows: int, inter: int | None = None,
-                         fp8: bool = False, fp8_only: str | None = None) -> AotProgram:
+                         fp8: bool = False, fp8_only: str | None = None,
+                         live_rows: bool = False) -> AotProgram:
     """Dense SwiGLU MLP; ``fp8``: E4M3 per-row-scaled copies for decode rows; ``fp8_only``
     (``"decode"`` / ``"prefill"``): the weights as E4M3 + per-row scales only (``mimo_w8``)."""
     if int(max_rows) <= 0:
@@ -159,27 +193,32 @@ def compile_mimo_ffn_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, max_rows: int, inte
         from .mimo_attention import mimo_w8_scratch_bytes
 
         prefill = check_w8_mode(fp8_only) == "prefill"
+        if live_rows and prefill:
+            raise ValueError("live_rows is supported only for decode mimo_ffn programs")
         launch = (_FfnW8Prefill if prefill else _FfnW8Decode)(g, i, int(max_rows), prefill)
+        program_launch = _FfnW8DecodeLive(launch) if live_rows else launch
         h = g.hidden
-        operands = (
+        operands = with_live_rows((
             Operand("x", torch.bfloat16, f"[rows,{h}]"),
             *fp8_only_operands("w_gate_up", 2 * i, h, row_scales=True, prefill=prefill),
             *fp8_only_operands("w_down", h, i, row_scales=True, prefill=prefill),
             Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
             Operand("scratch", torch.uint8, "[ffn_scratch_bytes]", "scratch"),
-        )
+        ), live_rows)
         return compile_program(
-            launch, name="mimo_ffn", operands=operands, scalars=(Scalar("rows"), Scalar("fp8_rows")),
-            key=(int(max_rows), fp8_only, launch.key()),
+            program_launch, name="mimo_ffn", operands=operands, scalars=(Scalar("rows"), Scalar("fp8_rows")),
+            key=(int(max_rows), fp8_only, launch.key()) + (("live_rows",) if live_rows else ()),
             geometry={"hidden": h, "inter": i, "max_rows": int(max_rows), "fp8_weights": "only", "mode": fp8_only,
-                      "exact_row_cap": min(launch.gate_up.exact_row_cap, launch.down.exact_row_cap)},
+                      "exact_row_cap": min(launch.gate_up.exact_row_cap, launch.down.exact_row_cap),
+                      **({"live_rows": True} if live_rows else {})},
             scratch={"scratch": lambda rows: ffn_scratch_bytes(i, rows) + mimo_w8_scratch_bytes(max(h, i), rows,
                                                                                                 prefill)},
             doc=__doc__,
         )
     launch = _FfnFp8(g, i) if fp8 else _Ffn(g, i)
+    program_launch = (_GlmfFfnFp8Live(launch) if fp8 else _FfnLive(launch)) if live_rows else launch
     h = g.hidden
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
         Operand("w_gate_up", torch.bfloat16, f"[{2 * i},{h}]"),
         *(fp8_ops("w_gate_up", 2 * i, h, True) if fp8 else ()),
@@ -187,13 +226,14 @@ def compile_mimo_ffn_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, max_rows: int, inte
         *(fp8_ops("w_down", h, i, True) if fp8 else ()),
         Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
         Operand("scratch", torch.uint8, "[ffn_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     return compile_program(
-        launch, name="mimo_ffn", operands=operands,
+        program_launch, name="mimo_ffn", operands=operands,
         scalars=(Scalar("rows"), Scalar("fp8_rows")) if fp8 else (Scalar("rows"),),
-        key=(int(max_rows), fp8, launch.key()),
+        key=(int(max_rows), fp8, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "inter": i, "max_rows": int(max_rows), "fp8_weights": fp8,
-                  "exact_row_cap": min(launch.gate_up.exact_row_cap, launch.down.exact_row_cap)},
+                  "exact_row_cap": min(launch.gate_up.exact_row_cap, launch.down.exact_row_cap),
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: ffn_scratch_bytes(i, rows)},
         doc=__doc__,
     )
@@ -229,6 +269,18 @@ class _RouterHiLo:
         self.add(hilo, logits, rows, stream)
 
 
+class _RouterHiLoLive:
+    def __init__(self, inner: _RouterHiLo):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_hilo: cute.Pointer, logits: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        hilo = cute.make_ptr(cutlass.Float32, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
+        self.inner.proj(x, w_hilo, hilo, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.inner.add._launch(hilo, logits, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
 class _RouterBf16:
     """BF16 router weight (V2.6 Pro): one BF16 product, FP32 accumulation."""
 
@@ -244,6 +296,16 @@ class _RouterBf16:
     def __call__(self, x: cute.Pointer, w_router: cute.Pointer, logits: cute.Pointer, scratch: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
         self.proj(x, w_router, logits, rows, stream)
+
+
+class _RouterBf16Live:
+    def __init__(self, inner: _RouterBf16):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_router: cute.Pointer, logits: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner.proj(x, w_router, logits, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _PrefillRouterHiLo:
@@ -274,8 +336,11 @@ class _PrefillRouterBf16:
         self.proj(x, w_router, logits, rows, stream)
 
 
-def compile_mimo_prefill_router_scores_aot(g: MiMoGeometry = MIMO_V2_FLASH) -> AotProgram:
+def compile_mimo_prefill_router_scores_aot(g: MiMoGeometry = MIMO_V2_FLASH, *,
+                                           live_rows: bool = False) -> AotProgram:
     """Fixed MMA prefill route, preserving the checkpoint's BF16 hi/lo split."""
+    if live_rows:
+        raise ValueError("live_rows is not supported for prefill mimo_prefill_router_scores programs")
     e, h = g.routed_experts, g.hidden
     if g.router_fp32:
         launch = _PrefillRouterHiLo(g)
@@ -295,40 +360,45 @@ def compile_mimo_prefill_router_scores_aot(g: MiMoGeometry = MIMO_V2_FLASH) -> A
     )
 
 
-def compile_mimo_router_scores_aot(g: MiMoGeometry = MIMO_V2_FLASH) -> AotProgram:
+def compile_mimo_router_scores_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, live_rows: bool = False) -> AotProgram:
     """FP32 router weight: ``w_hilo`` (BF16 hi + lo); BF16 router weight
     (``g.router_fp32`` False): ``w_router`` BF16 ``[E, H]`` as stored."""
     e, h = g.routed_experts, g.hidden
     if g.router_fp32:
         launch = _RouterHiLo(g)
+        program_launch = _RouterHiLoLive(launch) if live_rows else launch
         weight = Operand("w_hilo", torch.bfloat16, f"[{2 * e},{h}]", note="split mlp.gate.weight (FP32)")
     else:
         launch = _RouterBf16(g)
+        program_launch = _RouterBf16Live(launch) if live_rows else launch
         weight = Operand("w_router", torch.bfloat16, f"[{e},{h}]", note="mlp.gate.weight (BF16)")
     return compile_program(
-        launch, name="mimo_router_scores",
-        operands=(Operand("x", torch.bfloat16, f"[rows,{h}]"), weight,
+        program_launch, name="mimo_router_scores",
+        operands=with_live_rows((Operand("x", torch.bfloat16, f"[rows,{h}]"), weight,
                   Operand("logits", torch.float32, f"[rows,{e}]", "out"),
-                  Operand("scratch", torch.uint8, "[router_scratch_bytes]", "scratch")),
-        scalars=(Scalar("rows"),), key=(launch.key(),),
+                  Operand("scratch", torch.uint8, "[router_scratch_bytes]", "scratch")), live_rows),
+        scalars=(Scalar("rows"),), key=(launch.key(),) + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "experts": e, "top_k": g.top_k, "router_fp32": g.router_fp32,
-                  "exact_row_cap": launch.proj.exact_row_cap},
+                  "exact_row_cap": launch.proj.exact_row_cap,
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: router_scratch_bytes(g, rows)}, doc=__doc__,
     )
 
 
-def compile_mimo_expert_input_quant_aot(g: MiMoGeometry = MIMO_V2_FLASH) -> AotProgram:
+def compile_mimo_expert_input_quant_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, live_rows: bool = False) -> AotProgram:
     from b12x._lib.quant.mxfp8_rows import compile_mxfp8_rows_quant_aot
 
     h = g.hidden
-    compiled = compile_mxfp8_rows_quant_aot(size_k=h, expected_m=80, amax_floor=1e-4, wire_rows=True)
+    compiled = compile_mxfp8_rows_quant_aot(
+        size_k=h, expected_m=80, amax_floor=1e-4, wire_rows=True, live_rows=live_rows)
     return AotProgram(
         name="mimo_expert_input_quant", compiled=compiled,
-        operands=(Operand("source_ptr", torch.bfloat16, f"[rows,{h}]"),
+        operands=with_live_rows((Operand("source_ptr", torch.bfloat16, f"[rows,{h}]"),
                   Operand("values_ptr", torch.uint32, f"[rows,{(h + h // 32) // 4}] (u8 [rows,{h + h // 32}])", "out"),
                   Operand("scale_rows_ptr", torch.uint8, "values_ptr + H", "out"),
-                  Operand("scale_mma_ptr", torch.uint8, "unused", "in")),
+                  Operand("scale_mma_ptr", torch.uint8, "unused", "in")), live_rows),
         scalars=(Scalar("m"), Scalar("grid_x")),
-        geometry={"hidden": h, "row_bytes": h + h // 32, "expected_m": 80, "amax_floor": 1e-4, "exact_row_cap": 2**31 - 1},
+        geometry={"hidden": h, "row_bytes": h + h // 32, "expected_m": 80, "amax_floor": 1e-4,
+                  "exact_row_cap": 2**31 - 1, **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )

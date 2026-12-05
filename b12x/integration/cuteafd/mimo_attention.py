@@ -132,7 +132,8 @@ from b12x.attention._shared.kv_int_quant import KV_INT_LAYOUT_VERSION
 
 from ._common import MIMO_V2_FLASH, MiMoGeometry, Operand, Scalar, compile_program
 from ._glm_kernels import glm_projection
-from .glmf import FP8_ROWS, _Fp8Switch, _HeadFp8, fp8_ops
+from ._live_rows import with_live_rows
+from .glmf import FP8_ROWS, _Fp8Switch, _HeadFp8, _HeadFp8Live, fp8_ops
 from ._mimo_kernels import (
     MAX_SPLITS, MimoGqaAttention, MimoKvWiden, MimoQkvRope, MimoRingCommit, MimoSplitMerge, fp8_record_bytes, fp8_scale_counts,
 )
@@ -261,6 +262,20 @@ class _Producer:
         self.post(qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream)
 
 
+class _ProducerLive:
+    def __init__(self, inner: _Producer):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, positions: cute.Pointer, kv_slots: cute.Pointer, cos_sin: cute.Pointer,
+                 w_qkv: cute.Pointer, kv_cache: cute.Pointer, query: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        qkv = cute.make_ptr(cutlass.BFloat16, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
+        self.inner.qkv(x, w_qkv, qkv, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.inner.post._launch(qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream,
+                                live_rows_ptr=live_rows_ptr)
+
+
 class _ProducerFp8(_Producer):
     def __init__(self, g: MiMoGeometry, kind: str, kv: str = "bf16", kv_group: int | None = None):
         super().__init__(g, kind, fp8=True, kv=kv, kv_group=kv_group)
@@ -272,6 +287,21 @@ class _ProducerFp8(_Producer):
         qkv = cute.make_ptr(cutlass.BFloat16, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
         self.qkv(x, w_qkv, w_qkv_fp8, w_qkv_scale, qkv, rows, fp8_rows, stream)
         self.post(qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream)
+
+
+class _ProducerFp8Live:
+    def __init__(self, inner: _ProducerFp8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, positions: cute.Pointer, kv_slots: cute.Pointer, cos_sin: cute.Pointer,
+                 w_qkv: cute.Pointer, w_qkv_fp8: cute.Pointer, w_qkv_scale: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 fp8_rows: Int32, stream: cuda.CUstream):
+        qkv = cute.make_ptr(cutlass.BFloat16, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
+        self.inner.qkv(x, w_qkv, w_qkv_fp8, w_qkv_scale, qkv, rows, fp8_rows, stream, live_rows_ptr=live_rows_ptr)
+        self.inner.post._launch(qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream,
+                                live_rows_ptr=live_rows_ptr)
 
 
 def mimo_w8(n: int, k: int, prefill_rows: int | None):
@@ -308,11 +338,12 @@ class _QkvProjectionW8:
 
     @cute.jit
     def body(self, x: cute.Pointer, w_qkv_fp8: cute.Pointer, w_qkv_scale: cute.Pointer,
-             scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+             scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream,
+             live_rows_ptr: cute.Pointer | None = None):
         qkv = cute.make_ptr(cutlass.BFloat16, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
         qkv_bytes = Int64(rows) * Int64(self.width * 2)
         qscratch = Int64(scratch.toint()) + (qkv_bytes + Int64(_ALIGN - 1)) // Int64(_ALIGN) * Int64(_ALIGN)
-        self.qkv(x, w_qkv_fp8, w_qkv_scale, qkv, rows, fp8_rows, qscratch, stream)
+        self.qkv(x, w_qkv_fp8, w_qkv_scale, qkv, rows, fp8_rows, qscratch, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _QkvProjectionW8Decode(_QkvProjectionW8):
@@ -320,6 +351,17 @@ class _QkvProjectionW8Decode(_QkvProjectionW8):
     def __call__(self, x: cute.Pointer, w_qkv_fp8: cute.Pointer, w_qkv_scale: cute.Pointer,
                  scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
         self.body(x, w_qkv_fp8, w_qkv_scale, scratch, rows, fp8_rows, stream)
+
+
+class _QkvProjectionW8DecodeLive:
+    def __init__(self, inner: _QkvProjectionW8Decode):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_qkv_fp8: cute.Pointer, w_qkv_scale: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, fp8_rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner.body(x, w_qkv_fp8, w_qkv_scale, scratch, rows, fp8_rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _QkvProjectionW8Prefill(_QkvProjectionW8):
@@ -330,23 +372,27 @@ class _QkvProjectionW8Prefill(_QkvProjectionW8):
 
 
 def compile_mimo_qkv_projection_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, max_rows: int,
-                                    fp8_only: str):
+                                    fp8_only: str, live_rows: bool = False):
     """Publish the projected BF16 rows at the start of the shared producer scratch."""
     from ._fp8_weights import check_w8_mode, fp8_only_operands
 
     max_rows = _check(kind, max_rows)
     prefill = check_w8_mode(fp8_only) == "prefill"
+    if live_rows and prefill:
+        raise ValueError("live_rows is supported only for decode mimo_qkv_projection programs")
     launch = (_QkvProjectionW8Prefill if prefill else _QkvProjectionW8Decode)(g, kind, max_rows, prefill)
+    program_launch = _QkvProjectionW8DecodeLive(launch) if live_rows else launch
     return compile_program(
-        launch, name=f"mimo_{kind}_qkv_projection", operands=(
+        program_launch, name=f"mimo_{kind}_qkv_projection", operands=with_live_rows((
             Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
             *fp8_only_operands("w_qkv", g.qkv_width(kind), g.hidden, row_scales=True, prefill=prefill),
             Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"),
-        ),
+        ), live_rows),
         scalars=(Scalar("rows"), Scalar("fp8_rows")),
-        key=(max_rows, fp8_only, launch.key()),
+        key=(max_rows, fp8_only, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry={"kind": kind, "hidden": g.hidden, "qkv_width": g.qkv_width(kind),
-                  "max_rows": max_rows, "fp8_weights": "only", "mode": fp8_only},
+                  "max_rows": max_rows, "fp8_weights": "only", "mode": fp8_only,
+                  **({"live_rows": True} if live_rows else {})},
         # Both projected rows and quantization workspace are live during the projection.
         scratch={"scratch": lambda rows: producer_scratch_bytes(g, kind, rows)
                  + mimo_w8_scratch_bytes(g.hidden, rows, prefill)},
@@ -367,28 +413,42 @@ class _QkvPost:
         self.post(qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream)
 
 
+class _QkvPostLive:
+    def __init__(self, inner: _QkvPost):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, qkv: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
+                 kv_slots: cute.Pointer, query: cute.Pointer, kv_cache: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner.post._launch(qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream,
+                                live_rows_ptr=live_rows_ptr)
+
+
 def compile_mimo_qkv_post_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, max_rows: int,
-                              kv: str = "bf16", kv_group: int | None = None):
+                              kv: str = "bf16", kv_group: int | None = None, live_rows: bool = False):
     """Apply the same RoPE and KV writer to the projection's BF16 scratch prefix."""
     max_rows = _check(kind, max_rows)
     kv = _check_kv(kv, kind)
     kv_group = _group(kv, kv_group)
     launch = _QkvPost(g, kind, kv, kv_group)
+    program_launch = _QkvPostLive(launch) if live_rows else launch
     return compile_program(
-        launch, name=f"mimo_{kind}_qkv_post", operands=(
+        program_launch, name=f"mimo_{kind}_qkv_post", operands=with_live_rows((
             Operand("qkv", torch.bfloat16, f"[rows,{g.qkv_width(kind)}]"),
             Operand("positions", torch.int64, "[rows]", align=8),
             Operand("cos_sin", torch.float32, "[P,64]", align=4),
             Operand("kv_slots", torch.int64, "[rows]", align=8),
             Operand("query", torch.bfloat16, f"[rows,{g.heads},{g.qk_head_dim}]", "out"),
             _kv_operand("kv_cache", g, kind, kv, "slots", "inout", kv_group),
-        ),
-        scalars=(Scalar("rows"),), key=(max_rows, g, kind, kv, kv_group),
+        ), live_rows),
+        scalars=(Scalar("rows"),), key=(max_rows, g, kind, kv, kv_group) + (("live_rows",) if live_rows else ()),
         geometry={"kind": kind, "hidden": g.hidden, "heads": g.heads, "kv_heads": g.kv_heads(kind),
                   "record_elems": g.record_elems(kind), "max_rows": max_rows,
                   "qkv_width": g.qkv_width(kind), "k_stride": g.qkv_k_stride,
                   "v_scale": g.v_scale, "rope_theta": g.rope_theta(kind),
-                  **_kv_geometry(g, kind, kv, kv_group)},
+                  **_kv_geometry(g, kind, kv, kv_group),
+                  **({"live_rows": True} if live_rows else {})},
     )
 
 
@@ -405,10 +465,12 @@ class _ProducerW8(_Producer):
     @cute.jit
     def body(self, x: cute.Pointer, positions: cute.Pointer, kv_slots: cute.Pointer, cos_sin: cute.Pointer,
              w_qkv_fp8: cute.Pointer, w_qkv_scale: cute.Pointer, kv_cache: cute.Pointer, query: cute.Pointer,
-             scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+             scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream,
+             live_rows_ptr: cute.Pointer | None = None):
         qkv = cute.make_ptr(cutlass.BFloat16, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
-        self.project.body(x, w_qkv_fp8, w_qkv_scale, scratch, rows, fp8_rows, stream)
-        self.post(qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream)
+        self.project.body(x, w_qkv_fp8, w_qkv_scale, scratch, rows, fp8_rows, stream, live_rows_ptr=live_rows_ptr)
+        self.post._launch(qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream,
+                          live_rows_ptr=live_rows_ptr)
 
 
 class _ProducerW8Decode(_ProducerW8):
@@ -420,6 +482,19 @@ class _ProducerW8Decode(_ProducerW8):
                   stream)
 
 
+class _ProducerW8DecodeLive:
+    def __init__(self, inner: _ProducerW8Decode):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, positions: cute.Pointer, kv_slots: cute.Pointer, cos_sin: cute.Pointer,
+                 w_qkv_fp8: cute.Pointer, w_qkv_scale: cute.Pointer, kv_cache: cute.Pointer, query: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, fp8_rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner.body(x, positions, kv_slots, cos_sin, w_qkv_fp8, w_qkv_scale, kv_cache, query, scratch, rows,
+                        fp8_rows, stream, live_rows_ptr=live_rows_ptr)
+
+
 class _ProducerW8Prefill(_ProducerW8):
     @cute.jit
     def __call__(self, x: cute.Pointer, positions: cute.Pointer, kv_slots: cute.Pointer, cos_sin: cute.Pointer,
@@ -429,13 +504,17 @@ class _ProducerW8Prefill(_ProducerW8):
                   stream)
 
 
-def _compile_mimo_producer_w8(g: MiMoGeometry, kind: str, max_rows: int, mode: str, kv: str, kv_group: int):
+def _compile_mimo_producer_w8(g: MiMoGeometry, kind: str, max_rows: int, mode: str, kv: str, kv_group: int,
+                              live_rows: bool = False):
     from ._fp8_weights import check_w8_mode, fp8_only_operands
 
     prefill = check_w8_mode(mode) == "prefill"
+    if live_rows and prefill:
+        raise ValueError("live_rows is supported only for decode mimo_producer programs")
     launch = (_ProducerW8Prefill if prefill else _ProducerW8Decode)(g, kind, max_rows, prefill, kv, kv_group)
+    program_launch = _ProducerW8DecodeLive(launch) if live_rows else launch
     h, n, r, w = g.hidden, g.heads, g.record_elems(kind), g.qkv_width(kind)
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
         Operand("positions", torch.int64, "[rows]", align=8),
         Operand("kv_slots", torch.int64, "[rows]", align=8),
@@ -444,22 +523,24 @@ def _compile_mimo_producer_w8(g: MiMoGeometry, kind: str, max_rows: int, mode: s
         _kv_operand("kv_cache", g, kind, kv, "slots", "inout", kv_group),
         Operand("query", torch.bfloat16, f"[rows,{n},{g.qk_head_dim}]", "out"),
         Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     return compile_program(
-        launch, name=f"mimo_{kind}_producer", operands=operands,
+        program_launch, name=f"mimo_{kind}_producer", operands=operands,
         scalars=(Scalar("rows"), Scalar("fp8_rows", note="decode: most rows on the FP8 GEMV; prefill: nonzero "
                                                          "runs W8A8, 0 W8A16")),
-        key=(max_rows, mode, launch.key()),
+        key=(max_rows, mode, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry={"kind": kind, "hidden": h, "heads": n, "kv_heads": g.kv_heads(kind), "record_elems": r,
                   "max_rows": max_rows, "v_scale": g.v_scale, "rope_theta": g.rope_theta(kind), "fp8_weights": "only",
-                  "mode": mode, "qkv_width": w, "k_stride": g.qkv_k_stride, **_kv_geometry(g, kind, kv, kv_group)},
+                  "mode": mode, "qkv_width": w, "k_stride": g.qkv_k_stride, **_kv_geometry(g, kind, kv, kv_group),
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: producer_scratch_bytes(g, kind, rows) + mimo_w8_scratch_bytes(h, rows, prefill)},
         doc=__doc__,
     )
 
 
 def compile_mimo_producer_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, max_rows: int, fp8: bool = False,
-                              fp8_only: str | None = None, kv: str = "bf16", kv_group: int | None = None):
+                              fp8_only: str | None = None, kv: str = "bf16", kv_group: int | None = None,
+                              live_rows: bool = False):
     """QKV projection, partial RoPE and the KV record write; see the module docstring
     (``fp8``: the E4M3 ``w_qkv`` copy for decode rows; ``fp8_only`` ``"decode"`` /
     ``"prefill"``: ``w_qkv`` as E4M3 + per-row scales only, see ``mimo_w8``; ``kv``:
@@ -467,10 +548,11 @@ def compile_mimo_producer_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, max
     max_rows = _check(kind, max_rows)
     _check_kv(kv, kind)
     if fp8_only is not None:
-        return _compile_mimo_producer_w8(g, kind, max_rows, fp8_only, kv, kv_group)
+        return _compile_mimo_producer_w8(g, kind, max_rows, fp8_only, kv, kv_group, live_rows=live_rows)
     launch = (_ProducerFp8(g, kind, kv, kv_group) if fp8 else _Producer(g, kind, kv=kv, kv_group=kv_group))
+    program_launch = (_ProducerFp8Live(launch) if fp8 else _ProducerLive(launch)) if live_rows else launch
     h, n, r = g.hidden, g.heads, g.record_elems(kind)
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
         Operand("positions", torch.int64, "[rows]", align=8),
         Operand("kv_slots", torch.int64, "[rows]", align=8),
@@ -480,14 +562,15 @@ def compile_mimo_producer_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, max
         _kv_operand("kv_cache", g, kind, kv, "slots", "inout", kv_group),
         Operand("query", torch.bfloat16, f"[rows,{n},{g.qk_head_dim}]", "out"),
         Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     return compile_program(
-        launch, name=f"mimo_{kind}_producer", operands=operands,
+        program_launch, name=f"mimo_{kind}_producer", operands=operands,
         scalars=(Scalar("rows"), Scalar("fp8_rows")) if fp8 else (Scalar("rows"),),
-        key=(max_rows, launch.key()),
+        key=(max_rows, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry={"kind": kind, "hidden": h, "heads": n, "kv_heads": g.kv_heads(kind), "record_elems": r,
                   "max_rows": max_rows, "v_scale": g.v_scale, "rope_theta": g.rope_theta(kind), "fp8_weights": fp8,
-                  "qkv_width": g.qkv_width(kind), "k_stride": g.qkv_k_stride, **_kv_geometry(g, kind, kv, kv_group)},
+                  "qkv_width": g.qkv_width(kind), "k_stride": g.qkv_k_stride, **_kv_geometry(g, kind, kv, kv_group),
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: producer_scratch_bytes(g, kind, rows)},
         doc=__doc__,
     )
@@ -512,17 +595,17 @@ class _FullAttention:
     @cute.jit
     def run(self, q: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer, page_table: cute.Pointer,
             out: cute.Pointer, scratch: cute.Pointer, rows: Int32, table_stride: Int32, splits: Int32,
-            stream: cuda.CUstream):
+            stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         base = Int64(scratch.toint())
         partials = cute.make_ptr(cutlass.Float32, base, cute.AddressSpace.gmem, assumed_align=16)
         lse_off = base + (Int64(rows) * Int64(self.max_splits * self.g.heads * self.g.v_head_dim * 4)
                           + Int64(_ALIGN - 1)) // Int64(_ALIGN) * Int64(_ALIGN)
         lse = cute.make_ptr(cutlass.Float32, lse_off, cute.AddressSpace.gmem, assumed_align=16)
         # Unused SWA operands take any valid address.
-        self.attn(q, kv_cache, kv_cache, positions, page_table, page_table, page_table, q, out, partials, lse,
-                  rows, table_stride, splits, stream)
+        self.attn._launch(q, kv_cache, kv_cache, positions, page_table, page_table, page_table, q, out, partials, lse,
+                          rows, table_stride, splits, stream, live_rows_ptr=live_rows_ptr)
         if cutlass.const_expr(self.merge is not None):
-            self.merge(partials, lse, q, out, rows, splits, stream)
+            self.merge._launch(partials, lse, q, out, rows, splits, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _FullAttentionDecode(_FullAttention):
@@ -536,6 +619,23 @@ class _FullAttentionDecode(_FullAttention):
         if clamped < Int32(1):
             clamped = Int32(1)
         self.run(q, kv_cache, positions, page_table, out, scratch, rows, table_stride, clamped, stream)
+
+
+class _FullAttentionDecodeLive:
+    def __init__(self, inner: _FullAttentionDecode):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer, page_table: cute.Pointer,
+                 out: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 table_stride: Int32, splits: Int32, stream: cuda.CUstream):
+        clamped = splits
+        if clamped > Int32(self.inner.max_splits):
+            clamped = Int32(self.inner.max_splits)
+        if clamped < Int32(1):
+            clamped = Int32(1)
+        self.inner.run(q, kv_cache, positions, page_table, out, scratch, rows, table_stride, clamped, stream,
+                       live_rows_ptr=live_rows_ptr)
 
 
 class _FullAttentionPrefill(_FullAttention):
@@ -562,14 +662,33 @@ class _SwaAttention:
         return (self.attn.key(), self.route)
 
     @cute.jit
+    def _run(self, q: cute.Pointer, kv_step: cute.Pointer, ring: cute.Pointer, positions: cute.Pointer,
+             ring_slots: cute.Pointer, seq_first: cute.Pointer, sinks: cute.Pointer, out: cute.Pointer,
+             scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+             live_rows_ptr: cute.Pointer | None = None):
+        f32 = cute.make_ptr(cutlass.Float32, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
+        i32 = cute.make_ptr(cutlass.Int32, Int64(seq_first.toint()), cute.AddressSpace.gmem, assumed_align=4)
+        self.attn._launch(q, ring, kv_step, positions, i32, ring_slots, seq_first, sinks, out, f32, f32, rows,
+                          Int32(0), Int32(1), stream, live_rows_ptr=live_rows_ptr)
+        self.commit._launch(kv_step, ring, ring_slots, seq_first, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, q: cute.Pointer, kv_step: cute.Pointer, ring: cute.Pointer, positions: cute.Pointer,
                  ring_slots: cute.Pointer, seq_first: cute.Pointer, sinks: cute.Pointer, out: cute.Pointer,
                  scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        f32 = cute.make_ptr(cutlass.Float32, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
-        i32 = cute.make_ptr(cutlass.Int32, Int64(seq_first.toint()), cute.AddressSpace.gmem, assumed_align=4)
-        self.attn(q, ring, kv_step, positions, i32, ring_slots, seq_first, sinks, out, f32, f32, rows, Int32(0),
-                  Int32(1), stream)
-        self.commit(kv_step, ring, ring_slots, seq_first, rows, stream)
+        self._run(q, kv_step, ring, positions, ring_slots, seq_first, sinks, out, scratch, rows, stream)
+
+
+class _SwaAttentionLive:
+    def __init__(self, inner: _SwaAttention):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, kv_step: cute.Pointer, ring: cute.Pointer, positions: cute.Pointer,
+                 ring_slots: cute.Pointer, seq_first: cute.Pointer, sinks: cute.Pointer, out: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._run(q, kv_step, ring, positions, ring_slots, seq_first, sinks, out, scratch, rows, stream,
+                        live_rows_ptr=live_rows_ptr)
 
 
 class _FullAttentionPrefillWide(_FullAttention):
@@ -598,13 +717,16 @@ class _FullAttentionPrefillWide(_FullAttention):
 
 
 def compile_mimo_attention_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, route: str, max_rows: int,
-                               max_splits: int = DEFAULT_MAX_SPLITS, kv: str = "bf16", kv_group: int | None = None):
+                               max_splits: int = DEFAULT_MAX_SPLITS, kv: str = "bf16", kv_group: int | None = None,
+                               live_rows: bool = False):
     """GQA attention of ``kind`` for ``rows <= max_rows``; see the module docstring (``kv``
     ``"int8"`` / ``"fp8"``: 8-bit records, see ``_mimo_kernels``)."""
     max_rows = _check(kind, max_rows)
     _check_kv(kv, kind)
     if route not in ("decode", "prefill"):
         raise ValueError("route is 'decode' or 'prefill'")
+    if live_rows and route != "decode":
+        raise ValueError("live_rows is supported only for decode mimo_attention programs")
     if not 1 <= int(max_splits) <= MAX_SPLITS:
         raise ValueError(f"max_splits must be in 1..{MAX_SPLITS}")
     n, r = g.heads, g.record_elems(kind)
@@ -615,6 +737,7 @@ def compile_mimo_attention_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, ro
         wide = route == "prefill" and kv in ("fp8", "int8")
         cls = _FullAttentionDecode if route == "decode" else _FullAttentionPrefillWide if wide else _FullAttentionPrefill
         launch = cls(g, route, max_splits, kv, kv_group)
+        program_launch = _FullAttentionDecodeLive(launch) if live_rows else launch
         operands = (q, _kv_operand("kv_cache", g, kind, kv, f"pages*{g.page_rows}", "in", kv_group),
                     Operand("positions", torch.int64, "[rows]", align=8),
                     Operand("page_table", torch.int32, "[rows|1,table_stride]", align=4))
@@ -628,6 +751,7 @@ def compile_mimo_attention_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, ro
             scalars += (Scalar("keys", note="the sequence's last row position + 1 (keys widened into kv_wide)"),)
     else:
         launch = _SwaAttention(g, route, kv, kv_group)
+        program_launch = _SwaAttentionLive(launch) if live_rows else launch
         operands = (q, _kv_operand("kv_step", g, kind, kv, "rows", "in", kv_group),
                     _kv_operand("ring", g, kind, kv, f"rings*{g.ring_rows}", "inout", kv_group),
                     Operand("positions", torch.int64, "[rows]", align=8),
@@ -635,13 +759,15 @@ def compile_mimo_attention_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, ro
                     Operand("seq_first", torch.int32, "[rows]", align=4),
                     Operand("sinks", torch.bfloat16, f"[{n}]", align=2), out, scratch)
         scalars = (Scalar("rows"),)
+    operands = with_live_rows(operands, live_rows)
     return compile_program(
-        launch, name=f"mimo_{kind}_attention", operands=operands, scalars=scalars,
-        key=(max_rows, kind, route, launch.key()),
+        program_launch, name=f"mimo_{kind}_attention", operands=operands, scalars=scalars,
+        key=(max_rows, kind, route, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry={"kind": kind, "route": route, "heads": n, "kv_heads": g.kv_heads(kind), "record_elems": r,
                   "max_rows": max_rows, "window": g.window if kind == "swa" else 0, "ring_rows": g.ring_rows,
                   "page_rows": g.page_rows, "max_splits": int(max_splits) if kind == "full" and route == "decode"
-                  else 1, "rows_per_cta": launch.attn.tokens, **_kv_geometry(g, kind, kv, kv_group)},
+                  else 1, "rows_per_cta": launch.attn.tokens, **_kv_geometry(g, kind, kv, kv_group),
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: attention_scratch_bytes(g, kind, route, rows, max_splits)},
         doc=__doc__,
     )
@@ -662,6 +788,16 @@ class _Output:
         self.o(attn, w_o, out, rows, stream)
 
 
+class _OutputLive:
+    def __init__(self, inner: _Output):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, attn: cute.Pointer, w_o: cute.Pointer, out: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner.o(attn, w_o, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
 class _OutputFp8(_Output):
     def __init__(self, g: MiMoGeometry):
         super().__init__(g, fp8=True)
@@ -670,6 +806,17 @@ class _OutputFp8(_Output):
     def __call__(self, attn: cute.Pointer, w_o: cute.Pointer, w_o_fp8: cute.Pointer, w_o_scale: cute.Pointer,
                  out: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
         self.o(attn, w_o, w_o_fp8, w_o_scale, out, rows, fp8_rows, stream)
+
+
+class _OutputFp8Live:
+    def __init__(self, inner: _OutputFp8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, attn: cute.Pointer, w_o: cute.Pointer, w_o_fp8: cute.Pointer, w_o_scale: cute.Pointer,
+                 out: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, fp8_rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner.o(attn, w_o, w_o_fp8, w_o_scale, out, rows, fp8_rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _OutputW8:
@@ -681,8 +828,10 @@ class _OutputW8:
 
     @cute.jit
     def body(self, attn: cute.Pointer, w_o_fp8: cute.Pointer, scale: cute.Pointer, out: cute.Pointer,
-             scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
-        self.o(attn, w_o_fp8, scale, out, rows, fp8_rows, Int64(scratch.toint()), stream)
+             scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream,
+             live_rows_ptr: cute.Pointer | None = None):
+        self.o(attn, w_o_fp8, scale, out, rows, fp8_rows, Int64(scratch.toint()), stream,
+               live_rows_ptr=live_rows_ptr)
 
 
 class _OutputW8Decode(_OutputW8):
@@ -690,6 +839,17 @@ class _OutputW8Decode(_OutputW8):
     def __call__(self, attn: cute.Pointer, w_o_fp8: cute.Pointer, w_o_scale: cute.Pointer, out: cute.Pointer,
                  scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
         self.body(attn, w_o_fp8, w_o_scale, out, scratch, rows, fp8_rows, stream)
+
+
+class _OutputW8DecodeLive:
+    def __init__(self, inner: _OutputW8Decode):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, attn: cute.Pointer, w_o_fp8: cute.Pointer, w_o_scale: cute.Pointer, out: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, fp8_rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner.body(attn, w_o_fp8, w_o_scale, out, scratch, rows, fp8_rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _OutputW8Prefill(_OutputW8):
@@ -700,7 +860,7 @@ class _OutputW8Prefill(_OutputW8):
 
 
 def compile_mimo_o_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, max_rows: int, fp8: bool = False,
-                       fp8_only: str | None = None):
+                       fp8_only: str | None = None, live_rows: bool = False):
     """o_proj for ``rows <= max_rows``; see the module docstring (``fp8``: the
     E4M3 per-row-scaled copy for decode rows; ``fp8_only``: ``"decode"`` or
     ``"prefill"`` over one E4M3 weight, with no BF16 weight operand).
@@ -713,40 +873,51 @@ def compile_mimo_o_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, max_rows: int, fp8: b
         from ._fp8_weights import check_w8_mode, fp8_only_operands
 
         prefill = check_w8_mode(fp8_only) == "prefill"
+        if live_rows and prefill:
+            raise ValueError("live_rows is supported only for decode mimo_o programs")
         launch = (_OutputW8Prefill if prefill else _OutputW8Decode)(g, max_rows, prefill)
+        program_launch = _OutputW8DecodeLive(launch) if live_rows else launch
         h, w = g.hidden, g.heads * g.v_head_dim
         return compile_program(
-            launch, name="mimo_o",
-            operands=(Operand("attn", torch.bfloat16, f"[rows,{w}]"),
+            program_launch, name="mimo_o",
+            operands=with_live_rows((Operand("attn", torch.bfloat16, f"[rows,{w}]"),
                       *fp8_only_operands("w_o", h, w, row_scales=True, prefill=prefill),
                       Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
-                      Operand("scratch", torch.uint8, "[o_scratch_bytes]", "scratch")),
-            scalars=(Scalar("rows"), Scalar("fp8_rows")), key=(max_rows, fp8_only, launch.key()),
-            geometry={"hidden": h, "width": w, "max_rows": max_rows, "fp8_weights": "only", "mode": fp8_only},
+                      Operand("scratch", torch.uint8, "[o_scratch_bytes]", "scratch")), live_rows),
+            scalars=(Scalar("rows"), Scalar("fp8_rows")),
+            key=(max_rows, fp8_only, launch.key()) + (("live_rows",) if live_rows else ()),
+            geometry={"hidden": h, "width": w, "max_rows": max_rows, "fp8_weights": "only", "mode": fp8_only,
+                      **({"live_rows": True} if live_rows else {})},
             scratch={"scratch": lambda rows: mimo_w8_scratch_bytes(w, rows, prefill)}, doc=__doc__,
         )
     launch = _OutputFp8(g) if fp8 else _Output(g)
+    program_launch = (_OutputFp8Live(launch) if fp8 else _OutputLive(launch)) if live_rows else launch
     h, w = g.hidden, g.heads * g.v_head_dim
     return compile_program(
-        launch, name="mimo_o",
-        operands=(Operand("attn", torch.bfloat16, f"[rows,{w}]"), Operand("w_o", torch.bfloat16, f"[{h},{w}]"),
+        program_launch, name="mimo_o",
+        operands=with_live_rows((Operand("attn", torch.bfloat16, f"[rows,{w}]"),
+                  Operand("w_o", torch.bfloat16, f"[{h},{w}]"),
                   *(fp8_ops("w_o", h, w, True) if fp8 else ()),
-                  Operand("out", torch.bfloat16, f"[rows,{h}]", "out")),
-        scalars=(Scalar("rows"), Scalar("fp8_rows")) if fp8 else (Scalar("rows"),), key=(max_rows, launch.key()),
-        geometry={"hidden": h, "width": w, "max_rows": max_rows, "fp8_weights": fp8}, doc=__doc__,
+                  Operand("out", torch.bfloat16, f"[rows,{h}]", "out")), live_rows),
+        scalars=(Scalar("rows"), Scalar("fp8_rows")) if fp8 else (Scalar("rows"),),
+        key=(max_rows, launch.key()) + (("live_rows",) if live_rows else ()),
+        geometry={"hidden": h, "width": w, "max_rows": max_rows, "fp8_weights": fp8,
+                  **({"live_rows": True} if live_rows else {})}, doc=__doc__,
     )
 
 
-def compile_mimo_head_fp8_aot(g: MiMoGeometry = MIMO_V2_FLASH):
+def compile_mimo_head_fp8_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, live_rows: bool = False):
     """FP32 logits of up to 16 decode rows over the E4M3 LM head; see the module docstring."""
     h, v = g.hidden, g.vocab_size
     launch = _HeadFp8(v, h)
+    program_launch = _HeadFp8Live(launch) if live_rows else launch
     return compile_program(
-        launch, name="mimo_head_fp8",
-        operands=(Operand("x", torch.bfloat16, f"[rows,{h}]"),
+        program_launch, name="mimo_head_fp8",
+        operands=with_live_rows((Operand("x", torch.bfloat16, f"[rows,{h}]"),
                   Operand("w_fp8", torch.float8_e4m3fn, f"[{v},{h}]"),
                   Operand("scale", torch.float32, f"[{v},{h // 128}]", align=4),
-                  Operand("logits", torch.float32, f"[rows,{v}]", "out")),
-        scalars=(Scalar("rows"),), key=(v, launch.key()),
-        geometry={"hidden": h, "vocab": v, "max_rows": FP8_ROWS}, doc=__doc__,
+                  Operand("logits", torch.float32, f"[rows,{v}]", "out")), live_rows),
+        scalars=(Scalar("rows"),), key=(v, launch.key()) + (("live_rows",) if live_rows else ()),
+        geometry={"hidden": h, "vocab": v, "max_rows": FP8_ROWS,
+                  **({"live_rows": True} if live_rows else {})}, doc=__doc__,
     )

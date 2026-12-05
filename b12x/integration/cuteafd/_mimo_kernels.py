@@ -62,6 +62,7 @@ from b12x.attention.paged._selected_forward import _cp_async_load_128b_zfill
 
 from ._fp8_weights import _e4m3x8_scaled_bf16, _ld_f32
 from ._glm_kernels import _bf16, _warp_max
+from ._live_rows import exit_thread, load_live_rows
 from ._gqa_warp_verify import (
     finalize_scale_m0_warp, finalize_scale_warp, load_q_regs_slice,
     online_softmax_pack_m0_n32_sp,
@@ -235,18 +236,26 @@ class MimoQkvRope:
         self.width = self.q_width + self.kv_heads * (self.k_stride + self.v_head)
 
     @cute.jit
+    def _launch(self, qkv: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
+                slots: cute.Pointer, query: cute.Pointer, cache: cute.Pointer, rows: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        m = Int64(rows)
+        qkv_t = cute.make_tensor(qkv, cute.make_layout((m, self.width), stride=(self.width, 1)))
+        pos_t = cute.make_tensor(positions, cute.make_layout((m,)))
+        slots_t = cute.make_tensor(slots, cute.make_layout((m,)))
+        query_t = cute.make_tensor(query, cute.make_layout((m, self.q_width), stride=(self.q_width, 1)))
+        if const_expr(live_rows_ptr is None):
+            self.kernel(qkv_t, pos_t, cos_sin, slots_t, query_t, cache).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(qkv_t, pos_t, cos_sin, slots_t, query_t, cache, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, qkv: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
                  slots: cute.Pointer, query: cute.Pointer, cache: cute.Pointer, rows: Int32,
                  stream: cuda.CUstream):
-        m = Int64(rows)
-        self.kernel(
-            cute.make_tensor(qkv, cute.make_layout((m, self.width), stride=(self.width, 1))),
-            cute.make_tensor(positions, cute.make_layout((m,))),
-            cos_sin,
-            cute.make_tensor(slots, cute.make_layout((m,))),
-            cute.make_tensor(query, cute.make_layout((m, self.q_width), stride=(self.q_width, 1))),
-            cache,
-        ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(qkv, positions, cos_sin, slots, query, cache, rows, stream)
 
     @cute.jit
     def _rope(self, src: cute.Tensor, token: Int64, src_base: Int64, dst: cute.Tensor, dst_row: Int64,
@@ -258,8 +267,12 @@ class MimoQkvRope:
 
     @cute.kernel
     def kernel(self, qkv: cute.Tensor, positions: cute.Tensor, cos_sin: cute.Pointer, slots: cute.Tensor,
-               query: cute.Tensor, cache: cute.Pointer):
+               query: cute.Tensor, cache: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         token = Int64(cute.arch.block_idx()[0])
+        if const_expr(live_rows_ptr is not None):
+            if token >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tidx = Int32(cute.arch.thread_idx()[0])
         position = Int64(positions[token])
         cs = cute.make_ptr(Float32, Int64(cos_sin.toint()) + position * Int64(64 * 4),
@@ -617,10 +630,13 @@ class MimoGqaAttention:
                 cute.tile_to_shape(atom(self.tile_n), (self.tile_m, self.tile_n), order=(0, 1)))
 
     @cute.jit
-    def __call__(self, q: cute.Pointer, cache: cute.Pointer, kv_step: cute.Pointer, positions: cute.Pointer,
-                 page_table: cute.Pointer, ring_slots: cute.Pointer, seq_first: cute.Pointer,
-                 sinks: cute.Pointer, out: cute.Pointer, partial_out: cute.Pointer, partial_lse: cute.Pointer,
-                 rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream):
+    def _launch(self, q: cute.Pointer, cache: cute.Pointer, kv_step: cute.Pointer, positions: cute.Pointer,
+                page_table: cute.Pointer, ring_slots: cute.Pointer, seq_first: cute.Pointer,
+                sinks: cute.Pointer, out: cute.Pointer, partial_out: cute.Pointer, partial_lse: cute.Pointer,
+                rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if const_expr(live_rows_ptr is not None and self.tokens != 1):
+            raise ValueError("MimoGqaAttention live_rows is supported only for decode (tokens == 1)")
         grid_splits = splits
         if const_expr(self.per_row_splits and self.paged and not self.contiguous):
             if table_stride > Int32(0):
@@ -629,14 +645,25 @@ class MimoGqaAttention:
                 grid_splits = cutlass.select_(splits < cap_s, splits, cap_s)
         if const_expr(self.use_d256_verify_i8):
             if (rows > Int32(0)) & (splits > Int32(0)):
-                self.verify_i8_d256_kernel(
-                    q, cache, positions, page_table, out, partial_out, partial_lse, rows, table_stride, splits,
-                ).launch(grid=(rows, self.kv_heads, grid_splits), block=(128, 1, 1), stream=stream)
+                if const_expr(live_rows_ptr is None):
+                    self.verify_i8_d256_kernel(
+                        q, cache, positions, page_table, out, partial_out, partial_lse, rows, table_stride, splits,
+                    ).launch(grid=(rows, self.kv_heads, grid_splits), block=(128, 1, 1), stream=stream)
+                else:
+                    self.verify_i8_d256_kernel(
+                        q, cache, positions, page_table, out, partial_out, partial_lse, rows, table_stride, splits,
+                        live_rows_ptr,
+                    ).launch(grid=(rows, self.kv_heads, grid_splits), block=(128, 1, 1), stream=stream)
         else:
             q_layout, k_layout, v_layout, p_layout = self._layouts()
-            k = self.kernel(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
-                            partial_lse, rows, table_stride, splits, q_layout, k_layout, v_layout, p_layout,
-                            self._tiled_mma_qk(), self._tiled_mma_pv())
+            if const_expr(live_rows_ptr is None):
+                k = self.kernel(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
+                                partial_lse, rows, table_stride, splits, q_layout, k_layout, v_layout, p_layout,
+                                self._tiled_mma_qk(), self._tiled_mma_pv())
+            else:
+                k = self.kernel(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
+                                partial_lse, rows, table_stride, splits, q_layout, k_layout, v_layout, p_layout,
+                                self._tiled_mma_qk(), self._tiled_mma_pv(), live_rows_ptr)
             if const_expr(self.min_blocks_per_mp_hint > 0):
                 k.launch(
                     grid=((rows + Int32(self.tokens - 1)) // Int32(self.tokens), self.kv_heads, grid_splits),
@@ -645,6 +672,14 @@ class MimoGqaAttention:
                 k.launch(
                     grid=((rows + Int32(self.tokens - 1)) // Int32(self.tokens), self.kv_heads, grid_splits),
                     block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, cache: cute.Pointer, kv_step: cute.Pointer, positions: cute.Pointer,
+                 page_table: cute.Pointer, ring_slots: cute.Pointer, seq_first: cute.Pointer,
+                 sinks: cute.Pointer, out: cute.Pointer, partial_out: cute.Pointer, partial_lse: cute.Pointer,
+                 rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream):
+        self._launch(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
+                     partial_lse, rows, table_stride, splits, stream)
 
     @cute.jit
     def _d256_pair_scalar_ok(
@@ -863,12 +898,18 @@ class MimoGqaAttention:
         rows: Int32,
         table_stride: Int32,
         depth: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         """Fused D=256 i8 paged decode/verify kernel with per-row splits and M-burst coalescing."""
         splits = depth
         if const_expr(self.per_row_splits):
             splits = Int32(self.split_cap)
         row_i, kv_head_idx, split_idx = cute.arch.block_idx()
+        live_rows = rows
+        if const_expr(live_rows_ptr is not None):
+            live_rows = load_live_rows(rows, live_rows_ptr)
+            if Int64(row_i) >= Int64(live_rows):
+                exit_thread()
         thread = Int32(cute.arch.thread_idx()[0])
         row0 = Int64(row_i)
         kv_head = Int32(kv_head_idx)
@@ -964,7 +1005,7 @@ class MimoGqaAttention:
                     if const_expr(max_chunk_tokens == 8)
                     else (Int64(4) - (p_self & Int64(3)))
                 )
-                rem_rows = Int64(rows) - row0
+                rem_rows = Int64(live_rows) - row0
                 max_cand = Int32(cutlass.select_(rem_chunk < rem_rows, rem_chunk, rem_rows))
                 if p_self < Int64(0):
                     max_cand = Int32(1)
@@ -2301,7 +2342,10 @@ class MimoGqaAttention:
                out: cute.Pointer, partial_out: cute.Pointer, partial_lse: cute.Pointer, rows: Int32,
                table_stride: Int32, depth: Int32, q_layout: cute.ComposedLayout, k_layout: cute.ComposedLayout,
                v_layout: cute.ComposedLayout, p_layout: cute.ComposedLayout, tiled_mma_qk: cute.TiledMma,
-               tiled_mma_pv: cute.TiledMma):
+               tiled_mma_pv: cute.TiledMma, live_rows_ptr: cute.Pointer | None = None):
+        if const_expr(live_rows_ptr is not None):
+            if Int64(cute.arch.block_idx()[0]) >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         if const_expr(self.per_row_splits):
             # One row per CTA: CTAs past the row's own split count leave before touching
             # shared memory.
@@ -2849,22 +2893,41 @@ class MimoSplitMerge:
         self.empty_rows_zero = bool(empty_rows_zero)
 
     @cute.jit
-    def __call__(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, sinks: cute.Pointer,
-                 out: cute.Pointer, rows: Int32, splits: Int32, stream: cuda.CUstream):
+    def _launch(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, sinks: cute.Pointer,
+                out: cute.Pointer, rows: Int32, splits: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         if const_expr(self.v_head == 256):
             if (rows > Int32(0)) & (splits > Int32(0)):
-                self.warp_kernel_d256(partial_out, partial_lse, sinks, out, splits).launch(
-                    grid=(self.heads, rows, 1), block=(32, 1, 1), stream=stream
-                )
+                if const_expr(live_rows_ptr is None):
+                    self.warp_kernel_d256(partial_out, partial_lse, sinks, out, splits).launch(
+                        grid=(self.heads, rows, 1), block=(32, 1, 1), stream=stream
+                    )
+                else:
+                    self.warp_kernel_d256(partial_out, partial_lse, sinks, out, splits, rows, live_rows_ptr).launch(
+                        grid=(self.heads, rows, 1), block=(32, 1, 1), stream=stream
+                    )
         else:
-            self.kernel(partial_out, partial_lse, sinks, out, splits).launch(
-                grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
+            if const_expr(live_rows_ptr is None):
+                self.kernel(partial_out, partial_lse, sinks, out, splits).launch(
+                    grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
+            else:
+                self.kernel(partial_out, partial_lse, sinks, out, splits, rows, live_rows_ptr).launch(
+                    grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
+
+    @cute.jit
+    def __call__(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, sinks: cute.Pointer,
+                 out: cute.Pointer, rows: Int32, splits: Int32, stream: cuda.CUstream):
+        self._launch(partial_out, partial_lse, sinks, out, rows, splits, stream)
 
     @cute.kernel
     def warp_kernel_d256(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, sinks: cute.Pointer,
-                         out: cute.Pointer, splits: Int32):
+                         out: cute.Pointer, splits: Int32,
+                         rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         """One-warp-per-(head, row) split-K merge for ``v_head == 256``."""
         head_i, row_i, _ = cute.arch.block_idx()
+        if const_expr(live_rows_ptr is not None):
+            if Int64(row_i) >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         lane = Int32(cute.arch.thread_idx()[0])
         head, row = Int64(head_i), Int64(row_i)
         lse_ptr = Int64(partial_lse.toint())
@@ -2940,8 +3003,12 @@ class MimoSplitMerge:
 
     @cute.kernel
     def kernel(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, sinks: cute.Pointer,
-               out: cute.Pointer, splits: Int32):
+               out: cute.Pointer, splits: Int32,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         head_i, row_i, _ = cute.arch.block_idx()
+        if const_expr(live_rows_ptr is not None):
+            if Int64(row_i) >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         dim = Int64(cute.arch.thread_idx()[0])
         head, row = Int64(head_i), Int64(row_i)
         lse = cute.make_tensor(partial_lse, cute.make_layout((Int64(1) << Int64(40),)))
@@ -2999,22 +3066,40 @@ class MimoRowSplitMerge:
         return ("mimo_row_split_merge_v4", self.heads, self.v_head, self.split_chunk, self.split_cap, self.window)
 
     @cute.jit
-    def __call__(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
-                 out: cute.Pointer, rows: Int32, depth: Int32, stream: cuda.CUstream):
+    def _launch(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
+                out: cute.Pointer, rows: Int32, depth: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         if (rows > Int32(0)) & (depth > Int32(0)):
             if const_expr(self.v_head in (64, 128, 256)):
-                self.warp_kernel(partial_out, partial_lse, positions, out, rows, depth).launch(
-                    grid=(self.heads, rows, 1), block=(32, 1, 1), stream=stream)
+                if const_expr(live_rows_ptr is None):
+                    self.warp_kernel(partial_out, partial_lse, positions, out, rows, depth).launch(
+                        grid=(self.heads, rows, 1), block=(32, 1, 1), stream=stream)
+                else:
+                    self.warp_kernel(partial_out, partial_lse, positions, out, rows, depth, live_rows_ptr).launch(
+                        grid=(self.heads, rows, 1), block=(32, 1, 1), stream=stream)
             else:
-                self.kernel(partial_out, partial_lse, positions, out, rows, depth).launch(
-                    grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
+                if const_expr(live_rows_ptr is None):
+                    self.kernel(partial_out, partial_lse, positions, out, rows, depth).launch(
+                        grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
+                else:
+                    self.kernel(partial_out, partial_lse, positions, out, rows, depth, live_rows_ptr).launch(
+                        grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
+
+    @cute.jit
+    def __call__(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
+                 out: cute.Pointer, rows: Int32, depth: Int32, stream: cuda.CUstream):
+        self._launch(partial_out, partial_lse, positions, out, rows, depth, stream)
 
     @cute.kernel
     def warp_kernel(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
-                    out: cute.Pointer, rows: Int32, depth: Int32):
+                    out: cute.Pointer, rows: Int32, depth: Int32,
+                    live_rows_ptr: cute.Pointer | None = None):
         """One-warp-per-(head, row) per-row split-K merge kernel."""
         splits = Int32(self.split_cap)
         head_i, row_i, _ = cute.arch.block_idx()
+        if const_expr(live_rows_ptr is not None):
+            if Int64(row_i) >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         lane = Int32(cute.arch.thread_idx()[0])
         head, row = Int64(head_i), Int64(row_i)
         pos_t = cute.make_tensor(positions, cute.make_layout((Int64(rows),)))
@@ -3125,9 +3210,13 @@ class MimoRowSplitMerge:
 
     @cute.kernel
     def kernel(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
-               out: cute.Pointer, rows: Int32, depth: Int32):
+               out: cute.Pointer, rows: Int32, depth: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         splits = Int32(self.split_cap)
         head_i, row_i, _ = cute.arch.block_idx()
+        if const_expr(live_rows_ptr is not None):
+            if Int64(row_i) >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         dim = Int64(cute.arch.thread_idx()[0])
         head, row = Int64(head_i), Int64(row_i)
         pos_t = cute.make_tensor(positions, cute.make_layout((Int64(rows),)))
@@ -3173,21 +3262,36 @@ class MimoRingCommit:
         self.vectors = self.record_bytes // 16
 
     @cute.jit
+    def _launch(self, kv_step: cute.Pointer, ring: cute.Pointer, ring_slots: cute.Pointer,
+                seq_first: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if const_expr(live_rows_ptr is None):
+            self.kernel(kv_step, ring, ring_slots, seq_first, rows).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(kv_step, ring, ring_slots, seq_first, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, kv_step: cute.Pointer, ring: cute.Pointer, ring_slots: cute.Pointer,
                  seq_first: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(kv_step, ring, ring_slots, seq_first, rows).launch(
-            grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(kv_step, ring, ring_slots, seq_first, rows, stream)
 
     @cute.kernel
     def kernel(self, kv_step: cute.Pointer, ring: cute.Pointer, ring_slots: cute.Pointer,
-               seq_first: cute.Pointer, rows: Int32):
+               seq_first: cute.Pointer, rows: Int32, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        effective_rows = rows
+        if const_expr(live_rows_ptr is not None):
+            effective_rows = load_live_rows(rows, live_rows_ptr)
+            if row >= Int64(effective_rows):
+                exit_thread()
         tidx = Int64(cute.arch.thread_idx()[0])
         first = cute.make_tensor(seq_first, cute.make_layout((Int64(rows),)))
         slots = cute.make_tensor(ring_slots, cute.make_layout((Int64(rows),)))
         later = row + Int64(self.ring_rows)
         later_first = Int64(-1)
-        if later < Int64(rows):
+        if later < Int64(effective_rows):
             later_first = Int64(first[later])
         slot = Int64(slots[row])
         if (later_first != Int64(first[row])) & (slot >= Int64(0)):
@@ -3211,16 +3315,30 @@ class RouterHiLoAdd:
         self.experts = int(experts)
 
     @cute.jit
-    def __call__(self, hilo: cute.Pointer, logits: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+    def _launch(self, hilo: cute.Pointer, logits: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         e = self.experts
-        self.kernel(cute.make_tensor(hilo, cute.make_layout((m, 2 * e), stride=(2 * e, 1))),
-                    cute.make_tensor(logits, cute.make_layout((m, e), stride=(e, 1)))).launch(
-            grid=(rows, _ceil(e, self.threads), 1), block=(self.threads, 1, 1), stream=stream)
+        hilo_t = cute.make_tensor(hilo, cute.make_layout((m, 2 * e), stride=(2 * e, 1)))
+        logits_t = cute.make_tensor(logits, cute.make_layout((m, e), stride=(e, 1)))
+        if const_expr(live_rows_ptr is None):
+            self.kernel(hilo_t, logits_t).launch(
+                grid=(rows, _ceil(e, self.threads), 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(hilo_t, logits_t, rows, live_rows_ptr).launch(
+                grid=(rows, _ceil(e, self.threads), 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
+    def __call__(self, hilo: cute.Pointer, logits: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self._launch(hilo, logits, rows, stream)
 
     @cute.kernel
-    def kernel(self, hilo: cute.Tensor, logits: cute.Tensor):
+    def kernel(self, hilo: cute.Tensor, logits: cute.Tensor,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         col = Int64(cute.arch.block_idx()[1]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
         if col < Int64(self.experts):
             logits[row, col] = Float32(hilo[row, col]) + Float32(hilo[row, Int64(self.experts) + col])
