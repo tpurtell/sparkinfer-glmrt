@@ -92,6 +92,13 @@ from b12x._lib.intrinsics import (
     st_shared_v4_u32,
 )
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
+
+
+def _validate_live_rows(live_rows: object) -> bool:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    return live_rows
 
 _HIDDEN = 4096
 _EXPERTS = 512
@@ -776,6 +783,49 @@ class _DualRouterProjSmall:
         return cute.struct(Storage)
 
     @cute.jit
+    def _launch(
+        self,
+        x: cute.Pointer,
+        w0: cute.Pointer,
+        w1: cute.Pointer,
+        scratch: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        grid_m = (rows + Int32(self.tile_m - 1)) // Int32(self.tile_m)
+        grid_n = _EXPERTS // self.tile_n_exp
+        if const_expr(live_rows_ptr is None):
+            self.kernel(
+                Int64(x.toint()),
+                Int64(w0.toint()),
+                Int64(w1.toint()),
+                Int64(scratch.toint()),
+                rows,
+            ).launch(
+                grid=(grid_n, grid_m, 1),
+                block=(self.threads, 1, 1),
+                min_blocks_per_mp=self.min_blocks_per_mp,
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                Int64(x.toint()),
+                Int64(w0.toint()),
+                Int64(w1.toint()),
+                Int64(scratch.toint()),
+                rows,
+                live_rows_ptr,
+            ).launch(
+                grid=(grid_n, grid_m, 1),
+                block=(self.threads, 1, 1),
+                min_blocks_per_mp=self.min_blocks_per_mp,
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+
+    @cute.jit
     def __call__(
         self,
         x: cute.Pointer,
@@ -785,21 +835,7 @@ class _DualRouterProjSmall:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        grid_m = (rows + Int32(self.tile_m - 1)) // Int32(self.tile_m)
-        grid_n = _EXPERTS // self.tile_n_exp
-        self.kernel(
-            Int64(x.toint()),
-            Int64(w0.toint()),
-            Int64(w1.toint()),
-            Int64(scratch.toint()),
-            rows,
-        ).launch(
-            grid=(grid_n, grid_m, 1),
-            block=(self.threads, 1, 1),
-            min_blocks_per_mp=self.min_blocks_per_mp,
-            use_pdl=self.use_pdl,
-            stream=stream,
-        )
+        self._launch(x, w0, w1, scratch, rows, stream)
 
     @cute.jit
     def _load_warp_stage_x(
@@ -947,7 +983,15 @@ class _DualRouterProjSmall:
                     wu0, wu1, wu2, wu3 = nw0, nw1, nw2, nw3
 
     @cute.kernel
-    def kernel(self, x_addr: Int64, w0_addr: Int64, w1_addr: Int64, scratch_addr: Int64, rows: Int32):
+    def kernel(
+        self,
+        x_addr: Int64,
+        w0_addr: Int64,
+        w1_addr: Int64,
+        scratch_addr: Int64,
+        rows: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
         n_tile = Int32(cute.arch.block_idx()[0])
         m_tile = Int32(cute.arch.block_idx()[1])
         tidx = Int32(cute.arch.thread_idx()[0])
@@ -957,6 +1001,17 @@ class _DualRouterProjSmall:
         mrow = lane & Int32(7)
         g = lane >> Int32(2)
         j = lane & Int32(3)
+
+        row0 = m_tile * Int32(self.tile_m)
+        eff_rows = rows
+        if const_expr(live_rows_ptr is not None):
+            if const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
+            eff_rows = load_live_rows(rows, live_rows_ptr)
+            if row0 >= eff_rows:
+                if const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_launch_dependents()
+                exit_thread()
 
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(self._storage())
@@ -970,8 +1025,7 @@ class _DualRouterProjSmall:
             ),
         )
 
-        row0 = m_tile * Int32(self.tile_m)
-        live_rows = rows - row0
+        live_rows = eff_rows - row0
         if live_rows > Int32(self.tile_m):
             live_rows = Int32(self.tile_m)
 
@@ -995,21 +1049,28 @@ class _DualRouterProjSmall:
         w1_tile = w1_addr + Int64(exp0) * Int64(_HIDDEN * 4)
 
         k_start = warp_k * Int32(self.blks_per_warp)
-        if const_expr(self.use_pdl and self.stages > 1):
-            # Prefetch static prologue weights ahead of griddepcontrol_wait();
-            # read dynamic activation x strictly after griddepcontrol_wait().
-            self._load_warp_stage_w(ring_base, w0_tile, w1_tile, k_start, lane)
-            cute.arch.griddepcontrol_wait()
-            self._load_warp_stage_x(ring_base, x_tile, k_start, live_rows, lane)
-            cute.arch.cp_async_commit_group()
-            for pre in cutlass.range_constexpr(1, self.stages - 1):
-                self._load_warp_stage(
-                    ring_base + Int32(pre * self.stage_bytes),
-                    x_tile, w0_tile, w1_tile, k_start + Int32(pre), live_rows, lane,
-                )
-        else:
-            if const_expr(self.use_pdl):
+        if const_expr(live_rows_ptr is None):
+            if const_expr(self.use_pdl and self.stages > 1):
+                # Prefetch static prologue weights ahead of griddepcontrol_wait();
+                # read dynamic activation x strictly after griddepcontrol_wait().
+                self._load_warp_stage_w(ring_base, w0_tile, w1_tile, k_start, lane)
                 cute.arch.griddepcontrol_wait()
+                self._load_warp_stage_x(ring_base, x_tile, k_start, live_rows, lane)
+                cute.arch.cp_async_commit_group()
+                for pre in cutlass.range_constexpr(1, self.stages - 1):
+                    self._load_warp_stage(
+                        ring_base + Int32(pre * self.stage_bytes),
+                        x_tile, w0_tile, w1_tile, k_start + Int32(pre), live_rows, lane,
+                    )
+            else:
+                if const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_wait()
+                for pre in cutlass.range_constexpr(self.stages - 1):
+                    self._load_warp_stage(
+                        ring_base + Int32(pre * self.stage_bytes),
+                        x_tile, w0_tile, w1_tile, k_start + Int32(pre), live_rows, lane,
+                    )
+        else:
             for pre in cutlass.range_constexpr(self.stages - 1):
                 self._load_warp_stage(
                     ring_base + Int32(pre * self.stage_bytes),
@@ -1127,7 +1188,7 @@ class _DualRouterProjSmall:
                 mr = idx // Int32(self.bn_live)
                 mc = idx % Int32(self.bn_live)
                 row = row0 + mr
-                if row < rows:
+                if row < eff_rows:
                     hi = s_red[0, 0, mr, mc]
                     lo = s_red[0, 1, mr, mc]
                     for c in cutlass.range_constexpr(1, _K_CHUNKS):
@@ -1216,6 +1277,49 @@ class _DualRouterProjWarpSpec:
         return cute.struct(Storage)
 
     @cute.jit
+    def _launch(
+        self,
+        x: cute.Pointer,
+        w0: cute.Pointer,
+        w1: cute.Pointer,
+        scratch: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        grid_m = (rows + Int32(self.tile_m - 1)) // Int32(self.tile_m)
+        grid_n = _EXPERTS // self.tile_n_exp
+        if const_expr(live_rows_ptr is None):
+            self.kernel(
+                Int64(x.toint()),
+                Int64(w0.toint()),
+                Int64(w1.toint()),
+                Int64(scratch.toint()),
+                rows,
+            ).launch(
+                grid=(grid_n, grid_m, 1),
+                block=(self.threads, 1, 1),
+                min_blocks_per_mp=self.min_blocks_per_mp,
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                Int64(x.toint()),
+                Int64(w0.toint()),
+                Int64(w1.toint()),
+                Int64(scratch.toint()),
+                rows,
+                live_rows_ptr,
+            ).launch(
+                grid=(grid_n, grid_m, 1),
+                block=(self.threads, 1, 1),
+                min_blocks_per_mp=self.min_blocks_per_mp,
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+
+    @cute.jit
     def __call__(
         self,
         x: cute.Pointer,
@@ -1225,21 +1329,7 @@ class _DualRouterProjWarpSpec:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        grid_m = (rows + Int32(self.tile_m - 1)) // Int32(self.tile_m)
-        grid_n = _EXPERTS // self.tile_n_exp
-        self.kernel(
-            Int64(x.toint()),
-            Int64(w0.toint()),
-            Int64(w1.toint()),
-            Int64(scratch.toint()),
-            rows,
-        ).launch(
-            grid=(grid_n, grid_m, 1),
-            block=(self.threads, 1, 1),
-            min_blocks_per_mp=self.min_blocks_per_mp,
-            use_pdl=self.use_pdl,
-            stream=stream,
-        )
+        self._launch(x, w0, w1, scratch, rows, stream)
 
     @cute.jit
     def _prod_load_w(self, w0_tile: Int64, w1_tile: Int64, k_elem: Int64, q: int, ptid: Int32):
@@ -1352,7 +1442,23 @@ class _DualRouterProjWarpSpec:
             self._cvt_a_all(xa)
 
     @cute.kernel
-    def kernel(self, x_addr: Int64, w0_addr: Int64, w1_addr: Int64, scratch_addr: Int64, rows: Int32):
+    def kernel(
+        self,
+        x_addr: Int64,
+        w0_addr: Int64,
+        w1_addr: Int64,
+        scratch_addr: Int64,
+        rows: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if const_expr(live_rows_ptr is not None):
+            if const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
+            if Int32(cute.arch.block_idx()[1]) * Int32(self.tile_m) >= load_live_rows(rows, live_rows_ptr):
+                if const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_launch_dependents()
+                exit_thread()
+
         tidx = Int32(cute.arch.thread_idx()[0])
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(self._storage())
@@ -1367,7 +1473,8 @@ class _DualRouterProjWarpSpec:
             cute.arch.mbarrier_init_fence()
 
         m_tile_init = Int32(cute.arch.block_idx()[1])
-        live_rows_init = rows - m_tile_init * Int32(self.tile_m)
+        eff_rows_init = load_live_rows(rows, live_rows_ptr) if const_expr(live_rows_ptr is not None) else rows
+        live_rows_init = eff_rows_init - m_tile_init * Int32(self.tile_m)
         if live_rows_init < Int32(self.tile_m):
             for q in cutlass.range_constexpr(_ceil_div(self.a_chunks, self.threads)):
                 idx = tidx + Int32(q * self.threads)
@@ -1385,7 +1492,7 @@ class _DualRouterProjWarpSpec:
 
         cute.arch.sync_threads()
 
-        if const_expr(self.use_pdl):
+        if const_expr(self.use_pdl and live_rows_ptr is None):
             # Order dynamic activation x loads strictly after any preceding PDL kernel.
             cute.arch.griddepcontrol_wait()
 
@@ -1395,7 +1502,8 @@ class _DualRouterProjWarpSpec:
             n_tile = Int32(cute.arch.block_idx()[0])
             m_tile = Int32(cute.arch.block_idx()[1])
             row0 = m_tile * Int32(self.tile_m)
-            live_rows = rows - row0
+            eff_rows_prod = load_live_rows(rows, live_rows_ptr) if const_expr(live_rows_ptr is not None) else rows
+            live_rows = eff_rows_prod - row0
             if live_rows > Int32(self.tile_m):
                 live_rows = Int32(self.tile_m)
             exp0 = n_tile * Int32(self.tile_n_exp)
@@ -1580,6 +1688,7 @@ class _DualRouterProjWarpSpec:
 
             n_tile_ep = Int32(cute.arch.block_idx()[0])
             m_tile_ep = Int32(cute.arch.block_idx()[1])
+            eff_rows_ep = load_live_rows(rows, live_rows_ptr) if const_expr(live_rows_ptr is not None) else rows
             row0_ep = m_tile_ep * Int32(self.tile_m)
             exp0_ep = n_tile_ep * Int32(self.tile_n_exp)
             tidx_ep = Int32(cute.arch.thread_idx()[0])
@@ -1600,9 +1709,9 @@ class _DualRouterProjWarpSpec:
                     is_w1 = col_local // Int32(self.tile_n_exp)
                     exp_idx = exp0_ep + (col_local % Int32(self.tile_n_exp))
                     off_c = (Int64(is_w1) * Int64(_EXPERTS) + Int64(exp_idx)) * Int64(4)
-                    if r0 < rows:
+                    if r0 < eff_rows_ep:
                         st_global_v2_f32(scratch_addr + Int64(r0) * Int64(4096) + off_c, v0, v1)
-                    if r1 < rows:
+                    if r1 < eff_rows_ep:
                         st_global_v2_f32(scratch_addr + Int64(r1) * Int64(4096) + off_c, v2, v3)
 
         if const_expr(self.use_pdl):
@@ -1634,6 +1743,37 @@ class _DualRouterSelect:
         return cute.struct(Storage)
 
     @cute.jit
+    def _launch(
+        self,
+        scratch: cute.Pointer,
+        bias: cute.Pointer,
+        scale: cute.Pointer,
+        ids: cute.Pointer,
+        weights: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if const_expr(live_rows_ptr is None):
+            self.kernel(
+                Int64(scratch.toint()),
+                Int64(bias.toint()),
+                Int64(scale.toint()),
+                Int64(ids.toint()),
+                Int64(weights.toint()),
+            ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), use_pdl=self.use_pdl, stream=stream)
+        else:
+            self.kernel(
+                Int64(scratch.toint()),
+                Int64(bias.toint()),
+                Int64(scale.toint()),
+                Int64(ids.toint()),
+                Int64(weights.toint()),
+                rows,
+                live_rows_ptr,
+            ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), use_pdl=self.use_pdl, stream=stream)
+
+    @cute.jit
     def __call__(
         self,
         scratch: cute.Pointer,
@@ -1644,17 +1784,25 @@ class _DualRouterSelect:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(
-            Int64(scratch.toint()),
-            Int64(bias.toint()),
-            Int64(scale.toint()),
-            Int64(ids.toint()),
-            Int64(weights.toint()),
-        ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), use_pdl=self.use_pdl, stream=stream)
+        self._launch(scratch, bias, scale, ids, weights, rows, stream)
 
     @cute.kernel
-    def kernel(self, scratch_addr: Int64, bias_addr: Int64, scale_addr: Int64, ids_addr: Int64, weights_addr: Int64):
+    def kernel(
+        self,
+        scratch_addr: Int64,
+        bias_addr: Int64,
+        scale_addr: Int64,
+        ids_addr: Int64,
+        weights_addr: Int64,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
         row = Int64(cute.arch.block_idx()[0])
+        if const_expr(live_rows_ptr is not None):
+            if const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         tidx = Int32(cute.arch.thread_idx()[0])
         warp = tidx >> Int32(5)
         lane = tidx & Int32(31)
@@ -1673,7 +1821,7 @@ class _DualRouterSelect:
             if tidx < Int32(16):
                 _prefetch_global_l1(scale_addr + Int64(tidx) * Int64(128))
             b0 = _ld_global_nc_f32(bias_addr + off4)
-            if const_expr(self.use_pdl):
+            if const_expr(self.use_pdl and live_rows_ptr is None):
                 cute.arch.griddepcontrol_wait()
             l0_0 = _ld_global_f32(row_base + off4)
             l1_0 = _ld_global_f32(row_base + Int64(2048) + off4)
@@ -1702,7 +1850,7 @@ class _DualRouterSelect:
             if tidx < Int32(16):
                 _prefetch_global_l1(scale_addr + Int64(tidx) * Int64(128))
             b0, b1 = _ld_global_nc_v2_f32(bias_addr + off8)
-            if const_expr(self.use_pdl):
+            if const_expr(self.use_pdl and live_rows_ptr is None):
                 cute.arch.griddepcontrol_wait()
             l0_0, l0_1 = _ld_global_v2_f32(row_base + off8)
             l1_0, l1_1 = _ld_global_v2_f32(row_base + Int64(2048) + off8)
@@ -1747,7 +1895,7 @@ class _DualRouterSelect:
             if tidx < Int32(16):
                 _prefetch_global_l1(scale_addr + Int64(tidx) * Int64(128))
             b0, b1, b2, b3 = _ld_global_nc_v4_f32(bias_addr + off16)
-            if const_expr(self.use_pdl):
+            if const_expr(self.use_pdl and live_rows_ptr is None):
                 cute.arch.griddepcontrol_wait()
             l0_0, l0_1, l0_2, l0_3 = _ld_global_v4_f32(row_base + off16)
             l1_0, l1_1, l1_2, l1_3 = _ld_global_v4_f32(row_base + Int64(2048) + off16)
@@ -1929,6 +2077,48 @@ class _DualRouter:
         self.select_4w = _DualRouterSelect(warps=4, use_pdl=True)
 
     @cute.jit
+    def _launch(
+        self,
+        x: cute.Pointer,
+        w0: cute.Pointer,
+        w1: cute.Pointer,
+        bias: cute.Pointer,
+        scale: cute.Pointer,
+        ids: cute.Pointer,
+        weights: cute.Pointer,
+        scratch: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if rows > Int32(0):
+            if rows <= Int32(8):
+                self.small_8._launch(x, w0, w1, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+            elif rows <= Int32(16):
+                self.small_16._launch(x, w0, w1, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+            elif rows <= Int32(32):
+                self.small_32._launch(x, w0, w1, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+            elif rows <= Int32(64):
+                self.small_64._launch(x, w0, w1, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+            elif rows <= Int32(80):
+                self.small_80._launch(x, w0, w1, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+            elif rows <= Int32(128):
+                self.ws_128._launch(x, w0, w1, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+            elif rows <= Int32(256):
+                self.ws_256._launch(x, w0, w1, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+            elif rows <= Int32(768):
+                self.ws_512._launch(x, w0, w1, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+            else:
+                self.ws_large._launch(x, w0, w1, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+
+            if rows <= Int32(16):
+                self.select_16w._launch(scratch, bias, scale, ids, weights, rows, stream, live_rows_ptr=live_rows_ptr)
+            elif rows <= Int32(2048):
+                self.select_8w._launch(scratch, bias, scale, ids, weights, rows, stream, live_rows_ptr=live_rows_ptr)
+            else:
+                self.select_4w._launch(scratch, bias, scale, ids, weights, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(
         self,
         x: cute.Pointer,
@@ -1942,51 +2132,55 @@ class _DualRouter:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        if rows > Int32(0):
-            if rows <= Int32(8):
-                self.small_8(x, w0, w1, scratch, rows, stream)
-            elif rows <= Int32(16):
-                self.small_16(x, w0, w1, scratch, rows, stream)
-            elif rows <= Int32(32):
-                self.small_32(x, w0, w1, scratch, rows, stream)
-            elif rows <= Int32(64):
-                self.small_64(x, w0, w1, scratch, rows, stream)
-            elif rows <= Int32(80):
-                self.small_80(x, w0, w1, scratch, rows, stream)
-            elif rows <= Int32(128):
-                self.ws_128(x, w0, w1, scratch, rows, stream)
-            elif rows <= Int32(256):
-                self.ws_256(x, w0, w1, scratch, rows, stream)
-            elif rows <= Int32(768):
-                self.ws_512(x, w0, w1, scratch, rows, stream)
-            else:
-                self.ws_large(x, w0, w1, scratch, rows, stream)
-
-            if rows <= Int32(16):
-                self.select_16w(scratch, bias, scale, ids, weights, rows, stream)
-            elif rows <= Int32(2048):
-                self.select_8w(scratch, bias, scale, ids, weights, rows, stream)
-            else:
-                self.select_4w(scratch, bias, scale, ids, weights, rows, stream)
+        self._launch(x, w0, w1, bias, scale, ids, weights, scratch, rows, stream)
 
 
-def compile_ernie55_router_aot():
+class _DualRouterLive:
+    def __init__(self, inner: _DualRouter):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Pointer,
+        w0: cute.Pointer,
+        w1: cute.Pointer,
+        bias: cute.Pointer,
+        scale: cute.Pointer,
+        ids: cute.Pointer,
+        weights: cute.Pointer,
+        scratch: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            x, w0, w1, bias, scale, ids, weights, scratch, rows, stream,
+            live_rows_ptr=live_rows_ptr,
+        )
+
+
+def compile_ernie55_router_aot(*, live_rows: bool = False):
+    _validate_live_rows(live_rows)
+    inner = _DualRouter()
+    launch = _DualRouterLive(inner) if live_rows else inner
+    operands = with_live_rows((
+        Operand("x", torch.bfloat16, "[rows,4096]"),
+        Operand("w0", torch.float32, "[512,4096]"),
+        Operand("w1", torch.float32, "[512,4096]"),
+        Operand("bias", torch.float32, "[512]"),
+        Operand("scale", torch.float32, "[512]"),
+        Operand("ids", torch.int32, "[rows,10]", "out", align=4),
+        Operand("weights", torch.float32, "[rows,10]", "out", align=4),
+        Operand("scratch", torch.float32, "[2,rows,512]", "scratch"),
+    ), live_rows)
     return compile_program(
-        _DualRouter(),
+        launch,
         name="ernie55_router",
-        operands=(
-            Operand("x", torch.bfloat16, "[rows,4096]"),
-            Operand("w0", torch.float32, "[512,4096]"),
-            Operand("w1", torch.float32, "[512,4096]"),
-            Operand("bias", torch.float32, "[512]"),
-            Operand("scale", torch.float32, "[512]"),
-            Operand("ids", torch.int32, "[rows,10]", "out", align=4),
-            Operand("weights", torch.float32, "[rows,10]", "out", align=4),
-            Operand("scratch", torch.float32, "[2,rows,512]", "scratch"),
-        ),
+        operands=operands,
         scalars=(Scalar("rows"),),
-        key=(),
-        geometry=dict(experts=_EXPERTS, topk=_TOPK),
+        key=() + (("live_rows",) if live_rows else ()),
+        geometry=dict(experts=_EXPERTS, topk=_TOPK, **({"live_rows": True} if live_rows else {})),
         scratch={"scratch": lambda rows: 4096 * rows},
         doc=__doc__,
     )

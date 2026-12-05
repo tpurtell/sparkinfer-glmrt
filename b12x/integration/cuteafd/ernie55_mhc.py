@@ -31,6 +31,13 @@ from b12x.norm.mhc._head_cute import (
 )
 
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import with_live_rows
+
+
+def _validate_live_rows(live_rows: object) -> bool:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    return live_rows
 
 __all__ = [
     "compile_ernie55_mhc_head_aot",
@@ -121,6 +128,61 @@ class _Pre:
         self.chunk_rows = int(chunk_rows)
 
     @cute.jit
+    def _launch(
+        self,
+        residual: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        post: cute.Pointer,
+        comb: cute.Pointer,
+        y: cute.Pointer,
+        scratch: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if const_expr(self.chunk_rows <= 0):
+            if const_expr(live_rows_ptr is None):
+                self.project(residual, fn, scratch, rows, stream)
+                self.finish(residual, scratch, scale, base, norm, post, comb, y, rows, stream)
+            else:
+                self.project._launch(
+                    residual, fn, scratch, rows, stream,
+                    live_rows_ptr=live_rows_ptr, total_rows=rows, row_offset=Int32(0),
+                )
+                self.finish._launch(
+                    residual, scratch, scale, base, norm, post, comb, y, rows, stream,
+                    live_rows_ptr=live_rows_ptr, total_rows=rows, row_offset=Int32(0),
+                )
+        else:
+            chunk_cap = Int32(self.chunk_rows)
+            offset = Int32(0)
+            while offset < rows:
+                rem = rows - offset
+                c_rows = chunk_cap if rem > chunk_cap else rem
+                off64 = Int64(offset)
+                r_ptr = residual + off64 * Int64(4 * _H)
+                p_ptr = scratch + off64 * Int64(_SPLITS * 25)
+                po_ptr = post + off64 * Int64(4)
+                co_ptr = comb + off64 * Int64(16)
+                y_ptr = y + off64 * Int64(_H)
+                if const_expr(live_rows_ptr is None):
+                    self.project(r_ptr, fn, p_ptr, c_rows, stream)
+                    self.finish(r_ptr, p_ptr, scale, base, norm, po_ptr, co_ptr, y_ptr, c_rows, stream)
+                else:
+                    self.project._launch(
+                        r_ptr, fn, p_ptr, c_rows, stream,
+                        live_rows_ptr=live_rows_ptr, total_rows=rows, row_offset=offset,
+                    )
+                    self.finish._launch(
+                        r_ptr, p_ptr, scale, base, norm, po_ptr, co_ptr, y_ptr, c_rows, stream,
+                        live_rows_ptr=live_rows_ptr, total_rows=rows, row_offset=offset,
+                    )
+                offset = offset + c_rows
+
+    @cute.jit
     def __call__(
         self,
         residual: cute.Pointer,
@@ -135,24 +197,33 @@ class _Pre:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        if const_expr(self.chunk_rows <= 0):
-            self.project(residual, fn, scratch, rows, stream)
-            self.finish(residual, scratch, scale, base, norm, post, comb, y, rows, stream)
-        else:
-            chunk_cap = Int32(self.chunk_rows)
-            offset = Int32(0)
-            while offset < rows:
-                rem = rows - offset
-                c_rows = chunk_cap if rem > chunk_cap else rem
-                off64 = Int64(offset)
-                r_ptr = residual + off64 * Int64(4 * _H)
-                p_ptr = scratch + off64 * Int64(_SPLITS * 25)
-                po_ptr = post + off64 * Int64(4)
-                co_ptr = comb + off64 * Int64(16)
-                y_ptr = y + off64 * Int64(_H)
-                self.project(r_ptr, fn, p_ptr, c_rows, stream)
-                self.finish(r_ptr, p_ptr, scale, base, norm, po_ptr, co_ptr, y_ptr, c_rows, stream)
-                offset = offset + c_rows
+        self._launch(residual, fn, scale, base, norm, post, comb, y, scratch, rows, stream)
+
+
+class _PreLive:
+    def __init__(self, inner: _Pre):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        residual: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        post: cute.Pointer,
+        comb: cute.Pointer,
+        y: cute.Pointer,
+        scratch: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            residual, fn, scale, base, norm, post, comb, y, scratch, rows, stream,
+            live_rows_ptr=live_rows_ptr,
+        )
 
 
 class _PostPre:
@@ -214,7 +285,7 @@ class _PostPre:
         self.chunk_rows = int(chunk_rows)
 
     @cute.jit
-    def __call__(
+    def _launch(
         self,
         x: cute.Pointer,
         residual: cute.Pointer,
@@ -231,22 +302,47 @@ class _PostPre:
         scratch: cute.Pointer,
         rows: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         if const_expr(self.chunk_rows <= 0):
             if const_expr(self.u32_max_rows >= 0):
                 if rows <= Int32(self.u32_max_rows):
-                    self.project_u32(
-                        x, residual, prev_post, prev_comb, fn, scratch, residual_out, rows, stream
-                    )
+                    if const_expr(live_rows_ptr is None):
+                        self.project_u32(
+                            x, residual, prev_post, prev_comb, fn, scratch, residual_out, rows, stream
+                        )
+                    else:
+                        self.project_u32._launch(
+                            x, residual, prev_post, prev_comb, fn, scratch, residual_out, rows, stream,
+                            live_rows_ptr=live_rows_ptr, total_rows=rows, row_offset=Int32(0),
+                        )
                 else:
+                    if const_expr(live_rows_ptr is None):
+                        self.project(
+                            x, residual, prev_post, prev_comb, fn, scratch, residual_out, rows, stream
+                        )
+                    else:
+                        self.project._launch(
+                            x, residual, prev_post, prev_comb, fn, scratch, residual_out, rows, stream,
+                            live_rows_ptr=live_rows_ptr, total_rows=rows, row_offset=Int32(0),
+                        )
+            else:
+                if const_expr(live_rows_ptr is None):
                     self.project(
                         x, residual, prev_post, prev_comb, fn, scratch, residual_out, rows, stream
                     )
+                else:
+                    self.project._launch(
+                        x, residual, prev_post, prev_comb, fn, scratch, residual_out, rows, stream,
+                        live_rows_ptr=live_rows_ptr, total_rows=rows, row_offset=Int32(0),
+                    )
+            if const_expr(live_rows_ptr is None):
+                self.finish(residual_out, scratch, scale, base, norm, post, comb, y, rows, stream)
             else:
-                self.project(
-                    x, residual, prev_post, prev_comb, fn, scratch, residual_out, rows, stream
+                self.finish._launch(
+                    residual_out, scratch, scale, base, norm, post, comb, y, rows, stream,
+                    live_rows_ptr=live_rows_ptr, total_rows=rows, row_offset=Int32(0),
                 )
-            self.finish(residual_out, scratch, scale, base, norm, post, comb, y, rows, stream)
         else:
             chunk_cap = Int32(self.chunk_rows)
             offset = Int32(0)
@@ -265,19 +361,98 @@ class _PostPre:
                 y_ptr = y + off64 * Int64(_H)
                 if const_expr(self.u32_max_rows >= 0):
                     if c_rows <= Int32(self.u32_max_rows):
-                        self.project_u32(
-                            x_ptr, r_ptr, pp_ptr, pc_ptr, fn, p_ptr, ro_ptr, c_rows, stream
-                        )
+                        if const_expr(live_rows_ptr is None):
+                            self.project_u32(
+                                x_ptr, r_ptr, pp_ptr, pc_ptr, fn, p_ptr, ro_ptr, c_rows, stream
+                            )
+                        else:
+                            self.project_u32._launch(
+                                x_ptr, r_ptr, pp_ptr, pc_ptr, fn, p_ptr, ro_ptr, c_rows, stream,
+                                live_rows_ptr=live_rows_ptr, total_rows=rows, row_offset=offset,
+                            )
                     else:
+                        if const_expr(live_rows_ptr is None):
+                            self.project(
+                                x_ptr, r_ptr, pp_ptr, pc_ptr, fn, p_ptr, ro_ptr, c_rows, stream
+                            )
+                        else:
+                            self.project._launch(
+                                x_ptr, r_ptr, pp_ptr, pc_ptr, fn, p_ptr, ro_ptr, c_rows, stream,
+                                live_rows_ptr=live_rows_ptr, total_rows=rows, row_offset=offset,
+                            )
+                else:
+                    if const_expr(live_rows_ptr is None):
                         self.project(
                             x_ptr, r_ptr, pp_ptr, pc_ptr, fn, p_ptr, ro_ptr, c_rows, stream
                         )
+                    else:
+                        self.project._launch(
+                            x_ptr, r_ptr, pp_ptr, pc_ptr, fn, p_ptr, ro_ptr, c_rows, stream,
+                            live_rows_ptr=live_rows_ptr, total_rows=rows, row_offset=offset,
+                        )
+                if const_expr(live_rows_ptr is None):
+                    self.finish(ro_ptr, p_ptr, scale, base, norm, po_ptr, co_ptr, y_ptr, c_rows, stream)
                 else:
-                    self.project(
-                        x_ptr, r_ptr, pp_ptr, pc_ptr, fn, p_ptr, ro_ptr, c_rows, stream
+                    self.finish._launch(
+                        ro_ptr, p_ptr, scale, base, norm, po_ptr, co_ptr, y_ptr, c_rows, stream,
+                        live_rows_ptr=live_rows_ptr, total_rows=rows, row_offset=offset,
                     )
-                self.finish(ro_ptr, p_ptr, scale, base, norm, po_ptr, co_ptr, y_ptr, c_rows, stream)
                 offset = offset + c_rows
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        prev_comb: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        residual_out: cute.Pointer,
+        post: cute.Pointer,
+        comb: cute.Pointer,
+        y: cute.Pointer,
+        scratch: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self._launch(
+            x, residual, prev_post, prev_comb, fn, scale, base, norm,
+            residual_out, post, comb, y, scratch, rows, stream,
+        )
+
+
+class _PostPreLive:
+    def __init__(self, inner: _PostPre):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        prev_comb: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        residual_out: cute.Pointer,
+        post: cute.Pointer,
+        comb: cute.Pointer,
+        y: cute.Pointer,
+        scratch: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            x, residual, prev_post, prev_comb, fn, scale, base, norm,
+            residual_out, post, comb, y, scratch, rows, stream,
+            live_rows_ptr=live_rows_ptr,
+        )
 
 
 class _HeadSplit:
@@ -325,7 +500,7 @@ class _HeadSplit:
         self.large_chunk_rows = int(large_chunk_rows)
 
     @cute.jit
-    def __call__(
+    def _launch(
         self,
         residual: cute.Pointer,
         fn: cute.Pointer,
@@ -336,13 +511,34 @@ class _HeadSplit:
         out: cute.Pointer,
         rows: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         if const_expr(self.chunk_rows <= 0):
-            self.partial(residual, fn, out, rows, stream)
-            self.finish(residual, scale, base, norm, collapsed, out, rows, rows, stream)
+            if const_expr(live_rows_ptr is None):
+                self.partial(residual, fn, out, rows, stream)
+                self.finish(residual, scale, base, norm, collapsed, out, rows, rows, stream)
+            else:
+                self.partial._launch(
+                    residual, fn, out, rows, stream,
+                    live_rows_ptr=live_rows_ptr, total_rows=rows, row_offset=Int32(0),
+                )
+                self.finish._launch(
+                    residual, scale, base, norm, collapsed, out, rows, rows, stream,
+                    live_rows_ptr=live_rows_ptr, row_offset=Int32(0),
+                )
         elif rows <= Int32(self.chunk_rows):
-            self.partial(residual, fn, out, rows, stream)
-            self.finish(residual, scale, base, norm, collapsed, out, rows, rows, stream)
+            if const_expr(live_rows_ptr is None):
+                self.partial(residual, fn, out, rows, stream)
+                self.finish(residual, scale, base, norm, collapsed, out, rows, rows, stream)
+            else:
+                self.partial._launch(
+                    residual, fn, out, rows, stream,
+                    live_rows_ptr=live_rows_ptr, total_rows=rows, row_offset=Int32(0),
+                )
+                self.finish._launch(
+                    residual, scale, base, norm, collapsed, out, rows, rows, stream,
+                    live_rows_ptr=live_rows_ptr, row_offset=Int32(0),
+                )
         else:
             chunk_cap = Int32(
                 self.large_chunk_rows if self.large_chunk_rows > 0 else self.chunk_rows
@@ -355,9 +551,82 @@ class _HeadSplit:
                 r_ptr = residual + off64 * Int64(4 * _H)
                 c_ptr = collapsed + off64 * Int64(_H)
                 o_ptr = out + off64 * Int64(_H)
-                self.partial(r_ptr, fn, o_ptr, c_rows, stream)
-                self.finish(r_ptr, scale, base, norm, c_ptr, o_ptr, c_rows, rows, stream)
+                if const_expr(live_rows_ptr is None):
+                    self.partial(r_ptr, fn, o_ptr, c_rows, stream)
+                    self.finish(r_ptr, scale, base, norm, c_ptr, o_ptr, c_rows, rows, stream)
+                else:
+                    self.partial._launch(
+                        r_ptr, fn, o_ptr, c_rows, stream,
+                        live_rows_ptr=live_rows_ptr, total_rows=rows, row_offset=offset,
+                    )
+                    self.finish._launch(
+                        r_ptr, scale, base, norm, c_ptr, o_ptr, c_rows, rows, stream,
+                        live_rows_ptr=live_rows_ptr, row_offset=offset,
+                    )
                 offset = offset + c_rows
+
+    @cute.jit
+    def __call__(
+        self,
+        residual: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        collapsed: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self._launch(residual, fn, scale, base, norm, collapsed, out, rows, stream)
+
+
+class _HeadSplitLive:
+    def __init__(self, inner: _HeadSplit):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        residual: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        collapsed: cute.Pointer,
+        out: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            residual, fn, scale, base, norm, collapsed, out, rows, stream,
+            live_rows_ptr=live_rows_ptr,
+        )
+
+
+class _HeadSingleLive:
+    def __init__(self, inner: MhcHeadKernel):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        residual: cute.Pointer,
+        fn: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        collapsed: cute.Pointer,
+        out: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner(
+            residual, fn, scale, base, norm, collapsed, out, rows, stream,
+            live_rows_ptr=live_rows_ptr,
+        )
 
 
 _STREAM_OPERANDS = (
@@ -374,7 +643,7 @@ _RESULT_OPERANDS = (
 )
 
 
-def compile_ernie55_mhc_pre_aot(**opts):
+def compile_ernie55_mhc_pre_aot(*, live_rows: bool = False, **opts):
     """Fuse mapping, pre/post gates, Sinkhorn, contraction, and layer input RMSNorm.
 
     PDL contract (``use_pdl=True`` default): static weight matrix ``fn`` may be
@@ -382,24 +651,32 @@ def compile_ernie55_mhc_pre_aot(**opts):
     the preceding PDL-enabled launch; dynamic activation operands (``residual``)
     are accessed strictly after ``griddepcontrol_wait()``.
     """
+    _validate_live_rows(live_rows)
     key_opts = tuple(sorted(opts.items()))
+    inner = _Pre(**opts)
+    launch = _PreLive(inner) if live_rows else inner
+    operands = with_live_rows((
+        Operand("residual", torch.bfloat16, "[rows,4,4096]"),
+        *_STREAM_OPERANDS,
+        *_RESULT_OPERANDS,
+    ), live_rows)
     return compile_program(
-        _Pre(**opts),
+        launch,
         name="ernie55_mhc_pre",
-        operands=(
-            Operand("residual", torch.bfloat16, "[rows,4,4096]"),
-            *_STREAM_OPERANDS,
-            *_RESULT_OPERANDS,
-        ),
+        operands=operands,
         scalars=(Scalar("rows"),),
-        key=(_H, _SPLITS, _EPS, 20, "ernie_pre_final_v3", _PRE_CHUNK_ROWS, key_opts),
-        geometry={"hidden": _H, "eps_outside_sqrt": True, "eps": _EPS, "sinkhorn_iters": 20},
+        key=(_H, _SPLITS, _EPS, 20, "ernie_pre_final_v3", _PRE_CHUNK_ROWS, key_opts)
+        + (("live_rows",) if live_rows else ()),
+        geometry={
+            "hidden": _H, "eps_outside_sqrt": True, "eps": _EPS, "sinkhorn_iters": 20,
+            **({"live_rows": True} if live_rows else {}),
+        },
         scratch={"scratch": lambda rows: rows * _SPLITS * 25 * 4},
         doc=__doc__,
     )
 
 
-def compile_ernie55_mhc_post_pre_aot(**opts):
+def compile_ernie55_mhc_post_pre_aot(*, live_rows: bool = False, **opts):
     """Stream update (post * x + comb^T residual) fused with the next site's pre.
 
     PDL contract (``use_pdl=True`` default): static weight matrix ``fn`` may be
@@ -407,22 +684,30 @@ def compile_ernie55_mhc_post_pre_aot(**opts):
     the preceding PDL-enabled launch; dynamic operands (``x``, ``residual``,
     ``prev_post``, ``prev_comb``) are read strictly after ``griddepcontrol_wait()``.
     """
+    _validate_live_rows(live_rows)
     key_opts = tuple(sorted(opts.items()))
+    inner = _PostPre(**opts)
+    launch = _PostPreLive(inner) if live_rows else inner
+    operands = with_live_rows((
+        Operand("x", torch.bfloat16, "[rows,4096]"),
+        Operand("residual", torch.bfloat16, "[rows,4,4096]"),
+        Operand("prev_post", torch.float32, "[rows,4]", align=4),
+        Operand("prev_comb", torch.float32, "[rows,4,4]", align=4),
+        *_STREAM_OPERANDS,
+        Operand("residual_out", torch.bfloat16, "[rows,4,4096]", "out"),
+        *_RESULT_OPERANDS,
+    ), live_rows)
     return compile_program(
-        _PostPre(**opts),
+        launch,
         name="ernie55_mhc_post_pre",
-        operands=(
-            Operand("x", torch.bfloat16, "[rows,4096]"),
-            Operand("residual", torch.bfloat16, "[rows,4,4096]"),
-            Operand("prev_post", torch.float32, "[rows,4]", align=4),
-            Operand("prev_comb", torch.float32, "[rows,4,4]", align=4),
-            *_STREAM_OPERANDS,
-            Operand("residual_out", torch.bfloat16, "[rows,4,4096]", "out"),
-            *_RESULT_OPERANDS,
-        ),
+        operands=operands,
         scalars=(Scalar("rows"),),
-        key=(_H, _SPLITS, _EPS, 20, "ernie_post_pre_final_v3", _POST_PRE_CHUNK_ROWS, key_opts),
-        geometry={"hidden": _H, "eps_outside_sqrt": True, "eps": _EPS, "sinkhorn_iters": 20},
+        key=(_H, _SPLITS, _EPS, 20, "ernie_post_pre_final_v3", _POST_PRE_CHUNK_ROWS, key_opts)
+        + (("live_rows",) if live_rows else ()),
+        geometry={
+            "hidden": _H, "eps_outside_sqrt": True, "eps": _EPS, "sinkhorn_iters": 20,
+            **({"live_rows": True} if live_rows else {}),
+        },
         scratch={"scratch": lambda rows: rows * _SPLITS * 25 * 4},
         doc=__doc__,
     )
@@ -450,6 +735,7 @@ def compile_ernie55_mhc_head_aot(
     *,
     mode: str = "split",
     use_pdl: bool | None = None,
+    live_rows: bool = False,
     **opts,
 ):
     """Collapse with eps inside the projection RMS and apply the terminal RMSNorm.
@@ -459,6 +745,7 @@ def compile_ernie55_mhc_head_aot(
     static/ready before the preceding PDL-enabled launch; dynamic activation
     ``residual`` is loaded strictly after ``griddepcontrol_wait()``.
     """
+    _validate_live_rows(live_rows)
     resolved_pdl = (mode == "split") if use_pdl is None else bool(use_pdl)
     if mode == "split":
         unsupported = set(opts) - _HEAD_SPLIT_OPTS
@@ -466,7 +753,8 @@ def compile_ernie55_mhc_head_aot(
             raise ValueError(
                 f"Unsupported options for mode='split': {sorted(unsupported)}"
             )
-        kernel = _HeadSplit(use_pdl=resolved_pdl, **opts)
+        inner = _HeadSplit(use_pdl=resolved_pdl, **opts)
+        kernel = _HeadSplitLive(inner) if live_rows else inner
         threads, vec_elems, cache_r, coalesced_fn = 256, 2, True, True
         key_opts = tuple(sorted(opts.items()))
     elif mode == "single":
@@ -479,7 +767,7 @@ def compile_ernie55_mhc_head_aot(
         vec_elems = int(opts.get("vec_elems", 2))
         cache_r = bool(opts.get("cache_r", True))
         coalesced_fn = bool(opts.get("coalesced_fn", True))
-        kernel = MhcHeadKernel(
+        inner = MhcHeadKernel(
             hidden_size=_H,
             rms_eps=_EPS,
             hc_eps=_EPS,
@@ -492,23 +780,29 @@ def compile_ernie55_mhc_head_aot(
             cache_r=cache_r,
             coalesced_fn=coalesced_fn,
         )
+        kernel = _HeadSingleLive(inner) if live_rows else inner
         key_opts = ()
     else:
         raise ValueError(f"Unknown head mode: {mode!r}")
+    operands = with_live_rows((
+        Operand("residual", torch.bfloat16, "[rows,4,4096]"),
+        Operand("fn", torch.float32, "[16384,4]"),
+        Operand("scale", torch.float32, "[1]", align=4),
+        Operand("base", torch.float32, "[4]", align=4),
+        Operand("norm", torch.bfloat16, "[4096]"),
+        Operand("collapsed", torch.bfloat16, "[rows,4096]", "out"),
+        Operand("out", torch.bfloat16, "[rows,4096]", "out"),
+    ), live_rows)
     return compile_program(
         kernel,
         name="ernie55_mhc_head",
-        operands=(
-            Operand("residual", torch.bfloat16, "[rows,4,4096]"),
-            Operand("fn", torch.float32, "[16384,4]"),
-            Operand("scale", torch.float32, "[1]", align=4),
-            Operand("base", torch.float32, "[4]", align=4),
-            Operand("norm", torch.bfloat16, "[4096]"),
-            Operand("collapsed", torch.bfloat16, "[rows,4096]", "out"),
-            Operand("out", torch.bfloat16, "[rows,4096]", "out"),
-        ),
+        operands=operands,
         scalars=(Scalar("rows"),),
-        key=(_H, _EPS, "ernie_head_final_v3", mode, threads, vec_elems, resolved_pdl, cache_r, coalesced_fn, key_opts),
-        geometry={"hidden": _H, "eps_outside_sqrt": False, "eps": _EPS},
+        key=(_H, _EPS, "ernie_head_final_v3", mode, threads, vec_elems, resolved_pdl, cache_r, coalesced_fn, key_opts)
+        + (("live_rows",) if live_rows else ()),
+        geometry={
+            "hidden": _H, "eps_outside_sqrt": False, "eps": _EPS,
+            **({"live_rows": True} if live_rows else {}),
+        },
         doc=__doc__,
     )

@@ -14,8 +14,15 @@ from cutlass import BFloat16, Float32, Int32, Int64
 
 from b12x._lib.intrinsics import fmax_f32
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from ._qwen4_kernels import _sigmoid
 from .pointwise import _add, _fma, _mul, _sub, _view
+
+
+def _validate_live_rows(live_rows: object) -> bool:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    return live_rows
 
 BF = torch.bfloat16
 FP = torch.float32
@@ -70,14 +77,29 @@ class _Partial:
         self.heads, self.dim = heads, dim
 
     @cute.jit
+    def _launch(self, o: cute.Pointer, u: cute.Pointer, z: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(o, u, z).launch(grid=(rows, 16, self.dim // 128),
+                                        block=(128, 1, 1), stream=stream)
+        else:
+            self.kernel(o, u, z, rows, live_rows_ptr).launch(
+                grid=(rows, 16, self.dim // 128), block=(128, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, o: cute.Pointer, u: cute.Pointer, z: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
         self.kernel(o, u, z).launch(grid=(rows, 16, self.dim // 128),
                                     block=(128, 1, 1), stream=stream)
 
     @cute.kernel
-    def kernel(self, o: cute.Pointer, u: cute.Pointer, z: cute.Pointer):
+    def kernel(self, o: cute.Pointer, u: cute.Pointer, z: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, rank, tile = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         dim = Int64(tile * 128 + cute.arch.thread_idx()[0])
         o, u, z = _view(o), _view(u), _view(z)
         acc = Float32(0)
@@ -87,9 +109,29 @@ class _Partial:
         z[(Int64(row) * 16 + rank) * self.dim + dim] = acc
 
 
+class _PartialLive:
+    def __init__(self, inner: _Partial):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, o: cute.Pointer, u: cute.Pointer, z: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(o, u, z, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
 class _Apply:
     def __init__(self, heads, dim):
         self.heads, self.dim = heads, dim
+
+    @cute.jit
+    def _launch(self, o, v, z, positions, phase, out, rows, stream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(o, v, z, positions, phase, out).launch(
+                grid=(rows, self.heads, self.dim // 128), block=(128, 1, 1), stream=stream)
+        else:
+            self.kernel(o, v, z, positions, phase, out, rows, live_rows_ptr).launch(
+                grid=(rows, self.heads, self.dim // 128), block=(128, 1, 1), stream=stream)
 
     @cute.jit
     def kernel_launch(self, o, v, z, positions, phase, out, rows, stream):
@@ -98,8 +140,12 @@ class _Apply:
 
     @cute.kernel
     def kernel(self, o: cute.Pointer, v: cute.Pointer, z: cute.Pointer,
-               positions: cute.Pointer, phase: cute.Pointer, out: cute.Pointer):
+               positions: cute.Pointer, phase: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head, tile = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         dim = Int32(tile * 128 + cute.arch.thread_idx()[0])
         o, v, z, out = _view(o), _view(v), _view(z), _view(out)
         dst = (Int64(row) * self.heads + head) * self.dim + dim
@@ -128,6 +174,18 @@ class _ApplyHCA(_Apply):
         self.kernel_launch(o, v, z, positions, phase, out, rows, stream)
 
 
+class _ApplyHCALive:
+    def __init__(self, inner: _ApplyHCA):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, o: cute.Pointer, v: cute.Pointer, z: cute.Pointer,
+                 positions: cute.Pointer, phase: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(o, v, z, positions, phase, out, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
 class _ApplyMLA(_Apply):
     @cute.jit
     def __call__(self, o: cute.Pointer, v: cute.Pointer, z: cute.Pointer,
@@ -135,9 +193,32 @@ class _ApplyMLA(_Apply):
         self.kernel_launch(o, v, z, o, o, out, rows, stream)
 
 
+class _ApplyMLALive:
+    def __init__(self, inner: _ApplyMLA):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, o: cute.Pointer, v: cute.Pointer, z: cute.Pointer,
+                 out: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner._launch(o, v, z, o, o, out, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
 class _Gate:
     def __init__(self, width):
         self.width = width
+
+    @cute.jit
+    def _launch(self, z: cute.Pointer, logits: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(z, logits, out).launch(grid=(rows, self.width // 256, 1),
+                                               block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(z, logits, out, rows, live_rows_ptr).launch(
+                grid=(rows, self.width // 256, 1), block=(256, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, z: cute.Pointer, logits: cute.Pointer, out: cute.Pointer,
@@ -146,21 +227,49 @@ class _Gate:
                                            block=(256, 1, 1), stream=stream)
 
     @cute.kernel
-    def kernel(self, z: cute.Pointer, logits: cute.Pointer, out: cute.Pointer):
+    def kernel(self, z: cute.Pointer, logits: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, tile, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         at = Int64(row) * self.width + tile * 256 + cute.arch.thread_idx()[0]
         _view(out)[at] = _mul(Float32(_view(z)[at]), _sigmoid(Float32(_view(logits)[at]))).to(BFloat16)
 
 
+class _GateLive:
+    def __init__(self, inner: _Gate):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, z: cute.Pointer, logits: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(z, logits, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
 class _Multimax:
+    @cute.jit
+    def _launch(self, logits: cute.Pointer, ranges: cute.Pointer, ts: cute.Pointer,
+                out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(logits, ranges, ts, out).launch(grid=(rows, 786, 1), block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(logits, ranges, ts, out, rows, live_rows_ptr).launch(
+                grid=(rows, 786, 1), block=(256, 1, 1), stream=stream)
+
     @cute.jit
     def __call__(self, logits: cute.Pointer, ranges: cute.Pointer, ts: cute.Pointer,
                  out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
         self.kernel(logits, ranges, ts, out).launch(grid=(rows, 786, 1), block=(256, 1, 1), stream=stream)
 
     @cute.kernel
-    def kernel(self, logits: cute.Pointer, ranges: cute.Pointer, ts: cute.Pointer, out: cute.Pointer):
+    def kernel(self, logits: cute.Pointer, ranges: cute.Pointer, ts: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, tile, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         at = Int64(row) * 201216 + tile * 256 + cute.arch.thread_idx()[0]
         logits, ranges, ts, out = _view(logits), _view(ranges), _view(ts), _view(out)
         x = Float32(logits[at])
@@ -176,7 +285,21 @@ class _Multimax:
         out[at] = result
 
 
-def compile_ernie55_phase_aot(*, mode):
+class _MultimaxLive:
+    def __init__(self, inner: _Multimax):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, logits: cute.Pointer, ranges: cute.Pointer, ts: cute.Pointer,
+                 out: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner._launch(logits, ranges, ts, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_ernie55_phase_aot(*, mode, live_rows: bool = False):
+    _validate_live_rows(live_rows)
+    if live_rows:
+        raise ValueError("ernie55_phase is load-time only and does not support live_rows")
     if mode not in ('target', 'draft'):
         raise ValueError('phase mode must be target or draft')
     return compile_program(_Phase(mode == 'draft'), name='ernie55_phase_' + mode,
@@ -189,15 +312,23 @@ def _vha_geometry(heads, dim):
         raise ValueError('unsupported ERNIE VHA local head count or value dimension')
 
 
-def compile_ernie55_vha_partial_aot(*, heads, dim):
+def compile_ernie55_vha_partial_aot(*, heads, dim, live_rows: bool = False):
+    _validate_live_rows(live_rows)
     _vha_geometry(heads, dim)
-    return compile_program(_Partial(heads, dim), name='ernie55_vha_partial',
-        operands=(Operand('o', BF, f'[rows,{heads},{dim}]'), Operand('u', BF, f'[{heads},16]'),
-                  Operand('z', FP, f'[rows,16,{dim}]', 'out')), scalars=(Scalar('rows'),),
-        key=(heads, dim), geometry=dict(heads=heads, dim=dim))
+    inner = _Partial(heads, dim)
+    launch = _PartialLive(inner) if live_rows else inner
+    operands = with_live_rows((
+        Operand('o', BF, f'[rows,{heads},{dim}]'), Operand('u', BF, f'[{heads},16]'),
+        Operand('z', FP, f'[rows,16,{dim}]', 'out'),
+    ), live_rows)
+    return compile_program(launch, name='ernie55_vha_partial',
+        operands=operands, scalars=(Scalar('rows'),),
+        key=(heads, dim) + (('live_rows',) if live_rows else ()),
+        geometry=dict(heads=heads, dim=dim, **({'live_rows': True} if live_rows else {})))
 
 
-def compile_ernie55_vha_apply_aot(*, heads, dim):
+def compile_ernie55_vha_apply_aot(*, heads, dim, live_rows: bool = False):
+    _validate_live_rows(live_rows)
     _vha_geometry(heads, dim)
     hca = dim == 512
     operands = [Operand('o', BF, f'[rows,{heads},{dim}]'), Operand('v', BF, f'[{heads},16]'),
@@ -205,21 +336,41 @@ def compile_ernie55_vha_apply_aot(*, heads, dim):
     if hca:
         operands.extend([Operand('positions', torch.int32, '[rows]'), Operand('phase', FP, '[max_pos,64]')])
     operands.append(Operand('out', BF, f'[rows,{heads},{dim}]', 'out'))
-    return compile_program((_ApplyHCA if hca else _ApplyMLA)(heads, dim), name='ernie55_vha_apply',
-        operands=operands, scalars=(Scalar('rows'),), key=(heads, dim), geometry=dict(heads=heads, dim=dim))
+    inner = (_ApplyHCA if hca else _ApplyMLA)(heads, dim)
+    launch = (_ApplyHCALive(inner) if hca else _ApplyMLALive(inner)) if live_rows else inner
+    return compile_program(launch, name='ernie55_vha_apply',
+        operands=with_live_rows(operands, live_rows) if live_rows else operands,
+        scalars=(Scalar('rows'),),
+        key=(heads, dim) + (('live_rows',) if live_rows else ()),
+        geometry=dict(heads=heads, dim=dim, **({'live_rows': True} if live_rows else {})))
 
 
-def compile_ernie55_gate_aot(*, width):
+def compile_ernie55_gate_aot(*, width, live_rows: bool = False):
+    _validate_live_rows(live_rows)
     if width not in (4096, 8192, 16384):
         raise ValueError('unsupported ERNIE attention gate width')
-    return compile_program(_Gate(width), name='ernie55_gate',
-        operands=(Operand('z', BF, f'[rows,{width}]'), Operand('logits', BF, f'[rows,{width}]'),
-                  Operand('out', BF, f'[rows,{width}]', 'out')), scalars=(Scalar('rows'),),
-        key=(width,), geometry=dict(width=width))
+    inner = _Gate(width)
+    launch = _GateLive(inner) if live_rows else inner
+    operands = with_live_rows((
+        Operand('z', BF, f'[rows,{width}]'), Operand('logits', BF, f'[rows,{width}]'),
+        Operand('out', BF, f'[rows,{width}]', 'out'),
+    ), live_rows)
+    return compile_program(launch, name='ernie55_gate',
+        operands=operands, scalars=(Scalar('rows'),),
+        key=(width,) + (('live_rows',) if live_rows else ()),
+        geometry=dict(width=width, **({'live_rows': True} if live_rows else {})))
 
 
-def compile_ernie55_multimax_aot():
-    return compile_program(_Multimax(), name='ernie55_multimax',
-        operands=(Operand('logits', FP, '[rows,201216]'), Operand('ranges', BF, '[4]'),
-                  Operand('ts', BF, '[4]'), Operand('out', FP, '[rows,201216]', 'out')),
-        scalars=(Scalar('rows'),), key=(), geometry=dict(vocab_size=201216))
+def compile_ernie55_multimax_aot(*, live_rows: bool = False):
+    _validate_live_rows(live_rows)
+    inner = _Multimax()
+    launch = _MultimaxLive(inner) if live_rows else inner
+    operands = with_live_rows((
+        Operand('logits', FP, '[rows,201216]'), Operand('ranges', BF, '[4]'),
+        Operand('ts', BF, '[4]'), Operand('out', FP, '[rows,201216]', 'out'),
+    ), live_rows)
+    return compile_program(launch, name='ernie55_multimax',
+        operands=operands,
+        scalars=(Scalar('rows'),),
+        key=() + (('live_rows',) if live_rows else ()),
+        geometry=dict(vocab_size=201216, **({'live_rows': True} if live_rows else {})))

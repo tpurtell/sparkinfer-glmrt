@@ -64,6 +64,13 @@ from b12x.attention.dsv4_compressor._cute import (
     main_page_bytes,
 )
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import load_live_rows, with_live_rows
+
+
+def _validate_live_rows(live_rows: object) -> bool:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    return live_rows
 from ._ernie55_attn_common import (
     _LOG2E,
     Ernie55SplitMerge,
@@ -284,6 +291,54 @@ class _DenseHCA:
             "mbar": cute.struct.Align[cute.struct.MemRange[Uint64, 2 * self.stages], 16],
         }
         return cute.struct(Storage)
+
+    @cute.jit
+    def _launch(
+        self,
+        q: cute.Pointer,
+        positions: cute.Pointer,
+        sequence_ids: cute.Pointer,
+        compressed_pages: cute.Pointer,
+        compressed_cache: cute.Pointer,
+        swa_slots: cute.Pointer,
+        swa_cache: cute.Pointer,
+        sink: cute.Pointer,
+        out: cute.Pointer,
+        lse: cute.Pointer,
+        acc_part: cute.Pointer,
+        lse_part: cute.Pointer,
+        rows: Int32,
+        table_stride: Int32,
+        device_sm_count: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        grid_splits = (
+            compute_device_max_splits(device_sm_count, max_splits=self.max_splits)
+            if cutlass.const_expr(self.max_splits > 1)
+            else Int32(1)
+        )
+        grid_dims = (rows * Int32(self.head_tiles), grid_splits, 1)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(
+                q, positions, sequence_ids, compressed_pages, compressed_cache,
+                swa_slots, swa_cache, sink, out, lse, acc_part, lse_part,
+                table_stride, device_sm_count,
+            ).launch(
+                grid=grid_dims,
+                block=(self.num_threads, 1, 1),
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                q, positions, sequence_ids, compressed_pages, compressed_cache,
+                swa_slots, swa_cache, sink, out, lse, acc_part, lse_part,
+                table_stride, device_sm_count, rows, live_rows_ptr,
+            ).launch(
+                grid=grid_dims,
+                block=(self.num_threads, 1, 1),
+                stream=stream,
+            )
 
     @cute.jit
     def __call__(
@@ -723,6 +778,8 @@ class _DenseHCA:
         lse_part: cute.Pointer,
         table_stride: Int32,
         device_sm_count: Int32,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
@@ -730,6 +787,9 @@ class _DenseHCA:
         cta = Int32(cute.arch.block_idx()[0])
         head_tile = cta % Int32(self.head_tiles)
         query_row = cta // Int32(self.head_tiles)
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if query_row >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         split_idx = Int32(cute.arch.block_idx()[1])
         row64 = Int64(query_row)
         head_base = head_tile * Int32(self.hpb)
@@ -876,6 +936,43 @@ class _PrefillHCA:
             "mbar": cute.struct.Align[cute.struct.MemRange[Uint64, self.stages], 16],
         }
         return cute.struct(Storage)
+
+    @cute.jit
+    def _launch(
+        self,
+        q: cute.Pointer,
+        positions: cute.Pointer,
+        sequence_ids: cute.Pointer,
+        compressed_pages: cute.Pointer,
+        compressed_cache: cute.Pointer,
+        swa_slots: cute.Pointer,
+        swa_cache: cute.Pointer,
+        sink: cute.Pointer,
+        out: cute.Pointer,
+        lse: cute.Pointer,
+        rows: Int32,
+        table_stride: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(
+                q, positions, sequence_ids, compressed_pages, compressed_cache,
+                swa_slots, swa_cache, sink, out, lse, table_stride,
+            ).launch(
+                grid=(rows * Int32(self.head_tiles), 1, 1),
+                block=(self.num_threads, 1, 1),
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                q, positions, sequence_ids, compressed_pages, compressed_cache,
+                swa_slots, swa_cache, sink, out, lse, table_stride, rows, live_rows_ptr,
+            ).launch(
+                grid=(rows * Int32(self.head_tiles), 1, 1),
+                block=(self.num_threads, 1, 1),
+                stream=stream,
+            )
 
     @cute.jit
     def __call__(
@@ -1167,6 +1264,8 @@ class _PrefillHCA:
         out: cute.Pointer,
         lse: cute.Pointer,
         table_stride: Int32,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
@@ -1174,6 +1273,9 @@ class _PrefillHCA:
         cta = Int32(cute.arch.block_idx()[0])
         head_tile = cta % Int32(self.head_tiles) if cutlass.const_expr(self.head_tiles > 1) else Int32(0)
         query_row = cta // Int32(self.head_tiles) if cutlass.const_expr(self.head_tiles > 1) else cta
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if query_row >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         row64 = Int64(query_row)
         head_base = head_tile * Int32(self.hpb)
 
@@ -1395,6 +1497,55 @@ class _HCALaunch:
         )
 
     @cute.jit
+    def _launch(
+        self,
+        q: cute.Pointer,
+        positions: cute.Pointer,
+        sequence_ids: cute.Pointer,
+        compressed_pages: cute.Pointer,
+        compressed_cache: cute.Pointer,
+        swa_slots: cute.Pointer,
+        swa_cache: cute.Pointer,
+        sink: cute.Pointer,
+        out: cute.Pointer,
+        lse: cute.Pointer,
+        scratch: cute.Pointer,
+        rows: Int32,
+        table_stride: Int32,
+        device_sm_count: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        """Dispatch ``rows <= 64`` (decode/verify) to ``_DenseHCA`` and ``rows > 64`` (prefill) to ``_PrefillHCA``."""
+        if rows <= Int32(64):
+            scratch_base = Int64(scratch.toint())
+            acc_part = cute.make_ptr(Float32, scratch_base, cute.AddressSpace.gmem, assumed_align=16)
+            lse_part = cute.make_ptr(
+                Float32,
+                scratch_base + Int64(rows) * Int64(self.acc_bytes_per_row),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            )
+            self.hca._launch(
+                q, positions, sequence_ids, compressed_pages, compressed_cache,
+                swa_slots, swa_cache, sink, out, lse, acc_part, lse_part,
+                rows, table_stride, device_sm_count, stream,
+                live_rows_ptr=live_rows_ptr,
+            )
+            if cutlass.const_expr(self.merge is not None):
+                self.merge._launch(
+                    acc_part, lse_part, positions, sink, out, lse, rows, device_sm_count, stream,
+                    live_rows_ptr=live_rows_ptr,
+                )
+        else:
+            self.prefill._launch(
+                q, positions, sequence_ids, compressed_pages, compressed_cache,
+                swa_slots, swa_cache, sink, out, lse,
+                rows, table_stride, stream,
+                live_rows_ptr=live_rows_ptr,
+            )
+
+    @cute.jit
     def __call__(
         self,
         q: cute.Pointer,
@@ -1438,11 +1589,68 @@ class _HCALaunch:
             )
 
 
+class _HCALaunchLive:
+    def __init__(self, inner: _HCALaunch):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        q: cute.Pointer,
+        positions: cute.Pointer,
+        sequence_ids: cute.Pointer,
+        compressed_pages: cute.Pointer,
+        compressed_cache: cute.Pointer,
+        swa_slots: cute.Pointer,
+        swa_cache: cute.Pointer,
+        sink: cute.Pointer,
+        out: cute.Pointer,
+        lse: cute.Pointer,
+        scratch: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        table_stride: Int32,
+        device_sm_count: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            q, positions, sequence_ids, compressed_pages, compressed_cache,
+            swa_slots, swa_cache, sink, out, lse, scratch,
+            rows, table_stride, device_sm_count, stream,
+            live_rows_ptr=live_rows_ptr,
+        )
+
+
 class _HCADirectLaunch:
     """Single-split zero-scratch HCA launcher (``max_splits == 1``)."""
 
     def __init__(self, heads: int):
         self.hca = _DenseHCA(heads, max_splits=1, split_chunk=_CHUNK + _WINDOW, partial_fmt="fp32")
+
+    @cute.jit
+    def _launch(
+        self,
+        q: cute.Pointer,
+        positions: cute.Pointer,
+        sequence_ids: cute.Pointer,
+        compressed_pages: cute.Pointer,
+        compressed_cache: cute.Pointer,
+        swa_slots: cute.Pointer,
+        swa_cache: cute.Pointer,
+        sink: cute.Pointer,
+        out: cute.Pointer,
+        lse: cute.Pointer,
+        rows: Int32,
+        table_stride: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        self.hca._launch(
+            q, positions, sequence_ids, compressed_pages, compressed_cache,
+            swa_slots, swa_cache, sink, out, lse, lse, lse,
+            rows, table_stride, Int32(0), stream,
+            live_rows_ptr=live_rows_ptr,
+        )
 
     @cute.jit
     def __call__(
@@ -1468,14 +1676,46 @@ class _HCADirectLaunch:
         )
 
 
+class _HCADirectLaunchLive:
+    def __init__(self, inner: _HCADirectLaunch):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        q: cute.Pointer,
+        positions: cute.Pointer,
+        sequence_ids: cute.Pointer,
+        compressed_pages: cute.Pointer,
+        compressed_cache: cute.Pointer,
+        swa_slots: cute.Pointer,
+        swa_cache: cute.Pointer,
+        sink: cute.Pointer,
+        out: cute.Pointer,
+        lse: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        table_stride: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            q, positions, sequence_ids, compressed_pages, compressed_cache,
+            swa_slots, swa_cache, sink, out, lse,
+            rows, table_stride, stream,
+            live_rows_ptr=live_rows_ptr,
+        )
+
+
 def compile_ernie55_hca_aot(
     *,
     heads: int = 64,
     _max_splits: int | None = None,
     _split_chunk: int | None = None,
     _partial_fmt: str | None = None,
+    live_rows: bool = False,
 ):
     """Compile target HCA for TP1 (64 local heads) or TP2 (32 local heads)."""
+    _validate_live_rows(live_rows)
     if heads not in (32, 64):
         raise ValueError("ERNIE target HCA requires 32 or 64 local heads")
     max_splits = DEFAULT_HCA_MAX_SPLITS if _max_splits is None else int(_max_splits)
@@ -1500,23 +1740,29 @@ def compile_ernie55_hca_aot(
         "window": _WINDOW,
         "max_splits": max_splits,
         "split_chunk": split_chunk,
+        **({"live_rows": True} if live_rows else {}),
     }
     if max_splits > 1:
         per_row, _, _ = scratch_per_row_bytes(heads, MAIN_HEAD, max_splits, partial_fmt)
-        launcher = _HCALaunch(
+        inner = _HCALaunch(
             heads,
             max_splits=max_splits,
             split_chunk=split_chunk,
             partial_fmt=partial_fmt,
         )
-        operands = base_operands + (Operand("scratch", torch.uint8, "[scratch_bytes]", "scratch"),)
+        launcher = _HCALaunchLive(inner) if live_rows else inner
+        operands = with_live_rows(
+            base_operands + (Operand("scratch", torch.uint8, "[scratch_bytes]", "scratch"),),
+            live_rows,
+        )
         scalars = (Scalar("rows"), Scalar("table_stride"), Scalar("device_sm_count"))
         geometry["partial_fmt"] = partial_fmt
         geometry["runtime_sm_count"] = True
         scratch = {"scratch": lambda rows, pr=per_row: int(rows) * pr}
     else:
-        launcher = _HCADirectLaunch(heads)
-        operands = base_operands
+        inner = _HCADirectLaunch(heads)
+        launcher = _HCADirectLaunchLive(inner) if live_rows else inner
+        operands = with_live_rows(base_operands, live_rows)
         scalars = (Scalar("rows"), Scalar("table_stride"))
         geometry["runtime_sm_count"] = False
         scratch = None
@@ -1527,7 +1773,7 @@ def compile_ernie55_hca_aot(
         operands=operands,
         scalars=scalars,
         geometry=geometry,
-        key=(heads, max_splits, split_chunk, partial_fmt),
+        key=(heads, max_splits, split_chunk, partial_fmt) + (("live_rows",) if live_rows else ()),
         scratch=scratch,
         doc=__doc__,
     )

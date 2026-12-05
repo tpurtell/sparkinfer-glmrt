@@ -39,6 +39,13 @@ from b12x.attention.dsv4_producer._cute import _fma_rn, rope_pair
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
+
+
+def _validate_live_rows(live_rows: object) -> bool:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    return live_rows
 
 
 _WIDTH = 512
@@ -110,6 +117,18 @@ class _RecordWriter(DSV4CompressorPool):
 
 class _SwaWriter(_RecordWriter):
     @cute.jit
+    def _launch(self, kv: cute.Pointer, norm: cute.Pointer, phase: cute.Pointer,
+                positions: cute.Pointer, slots: cute.Pointer, records: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.write(kv, norm, phase, positions, slots, records).launch(
+                grid=(rows, 1, 1), block=(128, 1, 1), stream=stream)
+        else:
+            self.write(kv, norm, phase, positions, slots, records, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, kv: cute.Pointer, norm: cute.Pointer, phase: cute.Pointer,
                  positions: cute.Pointer, slots: cute.Pointer, records: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
@@ -118,8 +137,12 @@ class _SwaWriter(_RecordWriter):
 
     @cute.kernel
     def write(self, kv: cute.Pointer, norm: cute.Pointer, phase: cute.Pointer,
-              positions: cute.Pointer, slots: cute.Pointer, records: cute.Pointer):
+              positions: cute.Pointer, slots: cute.Pointer, records: cute.Pointer,
+              rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         slot = Int64(slots[row])
         if slot >= Int64(0):
@@ -132,6 +155,18 @@ class _SwaWriter(_RecordWriter):
             self._write(values, norm, phase, records, slot, Int32(positions[row]), tid)
 
 
+class _SwaWriterLive:
+    def __init__(self, inner: _SwaWriter):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, kv: cute.Pointer, norm: cute.Pointer, phase: cute.Pointer,
+                 positions: cute.Pointer, slots: cute.Pointer, records: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(kv, norm, phase, positions, slots, records, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
 class _CompressorPool(_RecordWriter):
     def __init__(self, *, compressed, groups: int = 8):
         super().__init__(compressed=compressed)
@@ -140,6 +175,20 @@ class _CompressorPool(_RecordWriter):
             raise ValueError(f"unsupported pool groups={groups}")
         self.lanes_per_group = _RATIO // self.groups
         self.threads = self.groups * 128
+
+    @cute.jit
+    def _launch(self, kv: cute.Pointer, gate: cute.Pointer, ape: cute.Pointer,
+                norm: cute.Pointer, phase: cute.Pointer, meta: cute.Pointer,
+                kv_state: cute.Pointer, score_state: cute.Pointer, records: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.pool(kv, gate, ape, norm, phase, meta, kv_state, score_state, records).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.pool(kv, gate, ape, norm, phase, meta, kv_state, score_state, records,
+                      rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, kv: cute.Pointer, gate: cute.Pointer, ape: cute.Pointer,
@@ -152,8 +201,12 @@ class _CompressorPool(_RecordWriter):
     @cute.kernel
     def pool(self, kv: cute.Pointer, gate: cute.Pointer, ape: cute.Pointer,
              norm: cute.Pointer, phase: cute.Pointer, meta: cute.Pointer,
-             kv_state: cute.Pointer, score_state: cute.Pointer, records: cute.Pointer):
+             kv_state: cute.Pointer, score_state: cute.Pointer, records: cute.Pointer,
+             rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         smem = utils.SmemAllocator()
         st = smem.allocate(_pool_storage(self.groups))
@@ -264,7 +317,32 @@ class _CompressorPool(_RecordWriter):
                 self._write_with_sums(values, norm, phase, records, slot, start, ltid, sums)
 
 
+class _CompressorPoolLive:
+    def __init__(self, inner: _CompressorPool):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, kv: cute.Pointer, gate: cute.Pointer, ape: cute.Pointer,
+                 norm: cute.Pointer, phase: cute.Pointer, meta: cute.Pointer,
+                 kv_state: cute.Pointer, score_state: cute.Pointer, records: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(kv, gate, ape, norm, phase, meta, kv_state, score_state, records,
+                           rows, stream, live_rows_ptr=live_rows_ptr)
+
+
 class _CompressorCommit:
+    @cute.jit
+    def _launch(self, kv: cute.Pointer, gate: cute.Pointer, ape: cute.Pointer,
+                meta: cute.Pointer, kv_state: cute.Pointer, score_state: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.commit(kv, gate, ape, meta, kv_state, score_state).launch(
+                grid=(rows, 1, 1), block=(128, 1, 1), stream=stream)
+        else:
+            self.commit(kv, gate, ape, meta, kv_state, score_state, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(128, 1, 1), stream=stream)
+
     @cute.jit
     def __call__(self, kv: cute.Pointer, gate: cute.Pointer, ape: cute.Pointer,
                  meta: cute.Pointer, kv_state: cute.Pointer, score_state: cute.Pointer,
@@ -274,8 +352,12 @@ class _CompressorCommit:
 
     @cute.kernel
     def commit(self, kv: cute.Pointer, gate: cute.Pointer, ape: cute.Pointer,
-               meta: cute.Pointer, kv_state: cute.Pointer, score_state: cute.Pointer):
+               meta: cute.Pointer, kv_state: cute.Pointer, score_state: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         state = Int64(meta[5 * row + 1])
         end = Int64(meta[5 * row + 3])
@@ -299,6 +381,18 @@ class _CompressorCommit:
             st_global_v4_f32(Int64(score_state.toint()) + dst_off, s0, s1, s2, s3)
 
 
+class _CompressorCommitLive:
+    def __init__(self, inner: _CompressorCommit):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, kv: cute.Pointer, gate: cute.Pointer, ape: cute.Pointer,
+                 meta: cute.Pointer, kv_state: cute.Pointer, score_state: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(kv, gate, ape, meta, kv_state, score_state, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
 def _projection(name):
     return Operand(name, torch.bfloat16, "[rows,512]")
 
@@ -313,30 +407,45 @@ _PHASE = Operand("phase", torch.float32, "[P,64]")
 _META = Operand("meta", torch.int32, "[rows,5]", align=4)
 
 
-def _compile(launch, name, operands, *, key_extra=()):
-    return compile_program(launch, name="ernie55_" + name, operands=operands,
-                           scalars=(Scalar("rows"),), key=(_WIDTH, _RATIO, *key_extra),
-                           geometry={"width": _WIDTH, "ratio": _RATIO}, doc=__doc__)
+def _compile(launch, name, operands, *, key_extra=(), live_rows: bool = False):
+    return compile_program(
+        launch, name="ernie55_" + name, operands=with_live_rows(operands, live_rows),
+        scalars=(Scalar("rows"),),
+        key=(_WIDTH, _RATIO, *key_extra) + (("live_rows",) if live_rows else ()),
+        geometry={"width": _WIDTH, "ratio": _RATIO, **({"live_rows": True} if live_rows else {})},
+        doc=__doc__,
+    )
 
 
-def compile_ernie55_swa_write_aot():
-    return _compile(_SwaWriter(compressed=False), "swa_write", (
+def compile_ernie55_swa_write_aot(*, live_rows: bool = False):
+    _validate_live_rows(live_rows)
+    inner = _SwaWriter(compressed=False)
+    launch = _SwaWriterLive(inner) if live_rows else inner
+    return _compile(launch, "swa_write", (
         _projection("kv"), _NORM, _PHASE, Operand("positions", torch.int32, "[rows]", align=4),
         Operand("slots", torch.int32, "[rows]", align=4),
-        Operand("records", torch.uint8, "[slots,584]", "inout", align=4)))
+        Operand("records", torch.uint8, "[slots,584]", "inout", align=4)),
+        live_rows=live_rows)
 
 
-def compile_ernie55_compressor_pool_aot(*, _groups: int | None = None):
+def compile_ernie55_compressor_pool_aot(*, _groups: int | None = None, live_rows: bool = False):
+    _validate_live_rows(live_rows)
     groups = 8 if _groups is None else int(_groups)
     extra = () if _groups is None else (groups,)
-    return _compile(_CompressorPool(compressed=True, groups=groups), "compressor_pool", (
+    inner = _CompressorPool(compressed=True, groups=groups)
+    launch = _CompressorPoolLive(inner) if live_rows else inner
+    return _compile(launch, "compressor_pool", (
         _projection("kv"), _projection("gate"), _APE, _NORM, _PHASE, _META,
         _state("kv_state", "in"), _state("score_state", "in"),
         Operand("records", torch.uint8, f"[pages,{_COMPRESSED_PAGE_BYTES}]", "inout", align=4)),
-        key_extra=extra)
+        key_extra=extra, live_rows=live_rows)
 
 
-def compile_ernie55_compressor_commit_aot():
-    return _compile(_CompressorCommit(), "compressor_commit", (
+def compile_ernie55_compressor_commit_aot(*, live_rows: bool = False):
+    _validate_live_rows(live_rows)
+    inner = _CompressorCommit()
+    launch = _CompressorCommitLive(inner) if live_rows else inner
+    return _compile(launch, "compressor_commit", (
         _projection("kv"), _projection("gate"), _APE, _META,
-        _state("kv_state", "inout"), _state("score_state", "inout")))
+        _state("kv_state", "inout"), _state("score_state", "inout")),
+        live_rows=live_rows)

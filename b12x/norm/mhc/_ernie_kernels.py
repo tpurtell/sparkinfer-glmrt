@@ -28,6 +28,7 @@ from b12x._lib.intrinsics import (
     st_global_v4_u32_l2hint,
     weight_stream_policy,
 )
+from b12x._lib.live_rows import exit_thread, load_live_rows
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
 from ._head_cute import _ld_global_u32_ordered
@@ -134,6 +135,21 @@ def _ernie_partial_storage_cls(fn_streams: int, r_stages: int, include_sq: bool 
         ]
     ErniePrePartialStorage.__annotations__ = ann
     return cute.struct(ErniePrePartialStorage)
+
+
+@cute.jit
+def _chunk_live_rows(
+    num_tokens: Int32,
+    total_rows: Int32,
+    row_offset: Int32,
+    live_rows_ptr: cute.Pointer,
+) -> Int32:
+    eff = load_live_rows(total_rows, live_rows_ptr) - row_offset
+    if eff < Int32(0):
+        eff = Int32(0)
+    elif eff > num_tokens:
+        eff = num_tokens
+    return cute.arch.make_warp_uniform(eff)
 
 
 @cute.jit
@@ -392,13 +408,16 @@ class ErnieMhcPrePartialKernel:
         self.pre_pdl_fn = bool(pre_pdl_fn)
 
     @cute.jit
-    def __call__(
+    def _launch(
         self,
         residual: cute.Pointer,
         fn: cute.Pointer,
         partials: cute.Pointer,
         num_tokens: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
     ):
         if num_tokens > Int32(0):
             m_tiles_total = (num_tokens + Int32(7)) // Int32(8)
@@ -411,19 +430,48 @@ class ErnieMhcPrePartialKernel:
                 if const_expr(self.split_first)
                 else (grid_m, Int32(_ERNIE_SPLITS), Int32(1))
             )
-            self.kernel(
-                Int64(residual.toint()),
-                Int64(fn.toint()),
-                Int64(partials.toint()),
-                num_tokens,
-                m_tiles_total,
-                grid_m,
-            ).launch(
-                grid=grid,
-                block=(_ERNIE_PARTIAL_THREADS, 1, 1),
-                use_pdl=self.use_pdl,
-                stream=stream,
-            )
+            if const_expr(live_rows_ptr is None):
+                self.kernel(
+                    Int64(residual.toint()),
+                    Int64(fn.toint()),
+                    Int64(partials.toint()),
+                    num_tokens,
+                    m_tiles_total,
+                    grid_m,
+                ).launch(
+                    grid=grid,
+                    block=(_ERNIE_PARTIAL_THREADS, 1, 1),
+                    use_pdl=self.use_pdl,
+                    stream=stream,
+                )
+            else:
+                self.kernel(
+                    Int64(residual.toint()),
+                    Int64(fn.toint()),
+                    Int64(partials.toint()),
+                    num_tokens,
+                    m_tiles_total,
+                    grid_m,
+                    live_rows_ptr,
+                    num_tokens if const_expr(total_rows is None) else total_rows,
+                    Int32(0) if const_expr(row_offset is None) else row_offset,
+                ).launch(
+                    grid=grid,
+                    block=(_ERNIE_PARTIAL_THREADS, 1, 1),
+                    use_pdl=self.use_pdl,
+                    stream=stream,
+                )
+
+    @cute.jit
+    def __call__(
+        self,
+        residual: cute.Pointer,
+        fn: cute.Pointer,
+        partials: cute.Pointer,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        self._launch(residual, fn, partials, num_tokens, stream)
 
     @cute.kernel
     def kernel(
@@ -434,6 +482,9 @@ class ErnieMhcPrePartialKernel:
         num_tokens: Int32,
         m_tiles_total: Int32,
         grid_m: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
     ):
         bx, by, _ = cute.arch.block_idx()
         split = Int32(bx if const_expr(self.split_first) else by)
@@ -498,6 +549,13 @@ class ErnieMhcPrePartialKernel:
 
             if const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
+            if const_expr(live_rows_ptr is not None):
+                num_tokens = _chunk_live_rows(num_tokens, total_rows, row_offset, live_rows_ptr)
+                if m_tile0 * Int32(8) >= num_tokens:
+                    if const_expr(self.use_pdl):
+                        cute.arch.griddepcontrol_launch_dependents()
+                    exit_thread()
+                m_tiles_total = (num_tokens + Int32(7)) // Int32(8)
             q0_p = tidx & Int32(7)
             row_p = tidx >> Int32(3)
             s_id0_p = row_p & Int32(3)
@@ -536,6 +594,13 @@ class ErnieMhcPrePartialKernel:
 
             if const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
+            if const_expr(live_rows_ptr is not None):
+                num_tokens = _chunk_live_rows(num_tokens, total_rows, row_offset, live_rows_ptr)
+                if m_tile0 * Int32(8) >= num_tokens:
+                    if const_expr(self.use_pdl):
+                        cute.arch.griddepcontrol_launch_dependents()
+                    exit_thread()
+                m_tiles_total = (num_tokens + Int32(7)) // Int32(8)
             q0_p = tidx & Int32(7)
             row_p = tidx >> Int32(3)
             s_id0_p = row_p & Int32(3)
@@ -771,7 +836,7 @@ class ErnieMhcPostPreU32PartialKernel:
         self.pre_pdl_fn = bool(pre_pdl_fn)
 
     @cute.jit
-    def __call__(
+    def _launch(
         self,
         x: cute.Pointer,
         residual: cute.Pointer,
@@ -782,6 +847,9 @@ class ErnieMhcPostPreU32PartialKernel:
         residual_out: cute.Pointer,
         num_tokens: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
     ):
         if num_tokens > Int32(0):
             m_tiles_total = (num_tokens + Int32(7)) // Int32(8)
@@ -794,23 +862,60 @@ class ErnieMhcPostPreU32PartialKernel:
                 if const_expr(self.split_first)
                 else (grid_m, Int32(_ERNIE_SPLITS), Int32(1))
             )
-            self.kernel(
-                Int64(x.toint()),
-                Int64(residual.toint()),
-                Int64(prev_post.toint()),
-                Int64(prev_comb.toint()),
-                Int64(fn.toint()),
-                Int64(partials.toint()),
-                Int64(residual_out.toint()),
-                num_tokens,
-                m_tiles_total,
-                grid_m,
-            ).launch(
-                grid=grid,
-                block=(_ERNIE_PARTIAL_THREADS, 1, 1),
-                use_pdl=self.use_pdl,
-                stream=stream,
-            )
+            if const_expr(live_rows_ptr is None):
+                self.kernel(
+                    Int64(x.toint()),
+                    Int64(residual.toint()),
+                    Int64(prev_post.toint()),
+                    Int64(prev_comb.toint()),
+                    Int64(fn.toint()),
+                    Int64(partials.toint()),
+                    Int64(residual_out.toint()),
+                    num_tokens,
+                    m_tiles_total,
+                    grid_m,
+                ).launch(
+                    grid=grid,
+                    block=(_ERNIE_PARTIAL_THREADS, 1, 1),
+                    use_pdl=self.use_pdl,
+                    stream=stream,
+                )
+            else:
+                self.kernel(
+                    Int64(x.toint()),
+                    Int64(residual.toint()),
+                    Int64(prev_post.toint()),
+                    Int64(prev_comb.toint()),
+                    Int64(fn.toint()),
+                    Int64(partials.toint()),
+                    Int64(residual_out.toint()),
+                    num_tokens,
+                    m_tiles_total,
+                    grid_m,
+                    live_rows_ptr,
+                    num_tokens if const_expr(total_rows is None) else total_rows,
+                    Int32(0) if const_expr(row_offset is None) else row_offset,
+                ).launch(
+                    grid=grid,
+                    block=(_ERNIE_PARTIAL_THREADS, 1, 1),
+                    use_pdl=self.use_pdl,
+                    stream=stream,
+                )
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        prev_comb: cute.Pointer,
+        fn: cute.Pointer,
+        partials: cute.Pointer,
+        residual_out: cute.Pointer,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        self._launch(x, residual, prev_post, prev_comb, fn, partials, residual_out, num_tokens, stream)
 
     @cute.kernel
     def kernel(
@@ -825,6 +930,9 @@ class ErnieMhcPostPreU32PartialKernel:
         num_tokens: Int32,
         m_tiles_total: Int32,
         grid_m: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
     ):
         bx, by, _ = cute.arch.block_idx()
         split = Int32(bx if const_expr(self.split_first) else by)
@@ -891,6 +999,9 @@ class ErnieMhcPostPreU32PartialKernel:
 
             if const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
+            if const_expr(live_rows_ptr is not None):
+                num_tokens = _chunk_live_rows(num_tokens, total_rows, row_offset, live_rows_ptr)
+                m_tiles_total = (num_tokens + Int32(7)) // Int32(8)
             _park_fn_stage_regs(s_fn, fn_ld, tidx, self.fn_streams)
             cute.arch.sync_threads()
             fn_dst_base = 2 if self.fn_stages == 2 else 0
@@ -908,6 +1019,13 @@ class ErnieMhcPostPreU32PartialKernel:
                 _copy_fn_stage_to_regs(s_fn, fn_reg, m0, m1, m2, c_even, c_odd, 2, 2)
             if const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
+            if const_expr(live_rows_ptr is not None):
+                num_tokens = _chunk_live_rows(num_tokens, total_rows, row_offset, live_rows_ptr)
+                if m_tile0 * Int32(8) >= num_tokens:
+                    if const_expr(self.use_pdl):
+                        cute.arch.griddepcontrol_launch_dependents()
+                    exit_thread()
+                m_tiles_total = (num_tokens + Int32(7)) // Int32(8)
 
         acc = cute.make_rmem_tensor(cute.make_layout((8, 3), stride=(3, 1)), Float32)
         split_off = Int64(split) * Int64(_PARTIALS)
@@ -1017,7 +1135,7 @@ class ErnieMhcPostPreV2PartialKernel:
         self.prefetch_next = bool(prefetch_next)
 
     @cute.jit
-    def __call__(
+    def _launch(
         self,
         x: cute.Pointer,
         residual: cute.Pointer,
@@ -1028,6 +1146,9 @@ class ErnieMhcPostPreV2PartialKernel:
         residual_out: cute.Pointer,
         num_tokens: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
     ):
         if num_tokens > Int32(0):
             m_tiles_total = (num_tokens + Int32(15)) // Int32(16)
@@ -1044,24 +1165,62 @@ class ErnieMhcPostPreV2PartialKernel:
             if const_expr(self.evict_src_min_rows >= 0):
                 if num_tokens > Int32(self.evict_src_min_rows):
                     evict_flag = Int32(1)
-            self.kernel(
-                Int64(x.toint()),
-                Int64(residual.toint()),
-                Int64(prev_post.toint()),
-                Int64(prev_comb.toint()),
-                Int64(fn.toint()),
-                Int64(partials.toint()),
-                Int64(residual_out.toint()),
-                num_tokens,
-                m_tiles_total,
-                grid_m,
-                evict_flag,
-            ).launch(
-                grid=grid,
-                block=(_ERNIE_PARTIAL_THREADS, 1, 1),
-                use_pdl=self.use_pdl,
-                stream=stream,
-            )
+            if const_expr(live_rows_ptr is None):
+                self.kernel(
+                    Int64(x.toint()),
+                    Int64(residual.toint()),
+                    Int64(prev_post.toint()),
+                    Int64(prev_comb.toint()),
+                    Int64(fn.toint()),
+                    Int64(partials.toint()),
+                    Int64(residual_out.toint()),
+                    num_tokens,
+                    m_tiles_total,
+                    grid_m,
+                    evict_flag,
+                ).launch(
+                    grid=grid,
+                    block=(_ERNIE_PARTIAL_THREADS, 1, 1),
+                    use_pdl=self.use_pdl,
+                    stream=stream,
+                )
+            else:
+                self.kernel(
+                    Int64(x.toint()),
+                    Int64(residual.toint()),
+                    Int64(prev_post.toint()),
+                    Int64(prev_comb.toint()),
+                    Int64(fn.toint()),
+                    Int64(partials.toint()),
+                    Int64(residual_out.toint()),
+                    num_tokens,
+                    m_tiles_total,
+                    grid_m,
+                    evict_flag,
+                    live_rows_ptr,
+                    num_tokens if const_expr(total_rows is None) else total_rows,
+                    Int32(0) if const_expr(row_offset is None) else row_offset,
+                ).launch(
+                    grid=grid,
+                    block=(_ERNIE_PARTIAL_THREADS, 1, 1),
+                    use_pdl=self.use_pdl,
+                    stream=stream,
+                )
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Pointer,
+        residual: cute.Pointer,
+        prev_post: cute.Pointer,
+        prev_comb: cute.Pointer,
+        fn: cute.Pointer,
+        partials: cute.Pointer,
+        residual_out: cute.Pointer,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        self._launch(x, residual, prev_post, prev_comb, fn, partials, residual_out, num_tokens, stream)
 
     @cute.kernel
     def kernel(
@@ -1077,6 +1236,9 @@ class ErnieMhcPostPreV2PartialKernel:
         m_tiles_total: Int32,
         grid_m: Int32,
         evict_flag: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
     ):
         bx, by, _ = cute.arch.block_idx()
         split = Int32(bx if const_expr(self.split_first) else by)
@@ -1168,6 +1330,9 @@ class ErnieMhcPostPreV2PartialKernel:
 
             if const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
+            if const_expr(live_rows_ptr is not None):
+                num_tokens = _chunk_live_rows(num_tokens, total_rows, row_offset, live_rows_ptr)
+                m_tiles_total = (num_tokens + Int32(15)) // Int32(16)
 
             t0_start = m_tile0 * Int32(16)
             if t0_start + tok_loc < num_tokens:
@@ -1198,6 +1363,13 @@ class ErnieMhcPostPreV2PartialKernel:
 
             if const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
+            if const_expr(live_rows_ptr is not None):
+                num_tokens = _chunk_live_rows(num_tokens, total_rows, row_offset, live_rows_ptr)
+                if m_tile0 * Int32(16) >= num_tokens:
+                    if const_expr(self.use_pdl):
+                        cute.arch.griddepcontrol_launch_dependents()
+                    exit_thread()
+                m_tiles_total = (num_tokens + Int32(15)) // Int32(16)
 
         acc = cute.make_rmem_tensor(cute.make_layout((8, 3), stride=(3, 1)), Float32)
         split_off = Int64(split) * Int64(_PARTIALS)
@@ -1436,6 +1608,73 @@ class ErnieMhcPreFinalizeKernel:
         self.evict_y_min_rows = int(evict_y_min_rows)
 
     @cute.jit
+    def _launch(
+        self,
+        residual: cute.Pointer,
+        partials: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        post: cute.Pointer,
+        comb: cute.Pointer,
+        y: cute.Pointer,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
+    ):
+        if num_tokens > Int32(0):
+            evict_r_flag = Int32(0)
+            if const_expr(self.evict_r_min_rows >= 0):
+                if num_tokens > Int32(self.evict_r_min_rows):
+                    evict_r_flag = Int32(1)
+            evict_y_flag = Int32(0)
+            if const_expr(self.evict_y_min_rows >= 0):
+                if num_tokens > Int32(self.evict_y_min_rows):
+                    evict_y_flag = Int32(1)
+            if const_expr(live_rows_ptr is None):
+                self.kernel(
+                    Int64(residual.toint()),
+                    Int64(partials.toint()),
+                    Int64(scale.toint()),
+                    Int64(base.toint()),
+                    Int64(norm.toint()),
+                    Int64(post.toint()),
+                    Int64(comb.toint()),
+                    Int64(y.toint()),
+                    evict_r_flag,
+                    evict_y_flag,
+                ).launch(
+                    grid=(num_tokens, 1, 1),
+                    block=(self.threads, 1, 1),
+                    use_pdl=self.use_pdl,
+                    stream=stream,
+                )
+            else:
+                self.kernel(
+                    Int64(residual.toint()),
+                    Int64(partials.toint()),
+                    Int64(scale.toint()),
+                    Int64(base.toint()),
+                    Int64(norm.toint()),
+                    Int64(post.toint()),
+                    Int64(comb.toint()),
+                    Int64(y.toint()),
+                    evict_r_flag,
+                    evict_y_flag,
+                    num_tokens,
+                    live_rows_ptr,
+                    num_tokens if const_expr(total_rows is None) else total_rows,
+                    Int32(0) if const_expr(row_offset is None) else row_offset,
+                ).launch(
+                    grid=(num_tokens, 1, 1),
+                    block=(self.threads, 1, 1),
+                    use_pdl=self.use_pdl,
+                    stream=stream,
+                )
+
+    @cute.jit
     def __call__(
         self,
         residual: cute.Pointer,
@@ -1449,32 +1688,7 @@ class ErnieMhcPreFinalizeKernel:
         num_tokens: Int32,
         stream: cuda.CUstream,
     ):
-        if num_tokens > Int32(0):
-            evict_r_flag = Int32(0)
-            if const_expr(self.evict_r_min_rows >= 0):
-                if num_tokens > Int32(self.evict_r_min_rows):
-                    evict_r_flag = Int32(1)
-            evict_y_flag = Int32(0)
-            if const_expr(self.evict_y_min_rows >= 0):
-                if num_tokens > Int32(self.evict_y_min_rows):
-                    evict_y_flag = Int32(1)
-            self.kernel(
-                Int64(residual.toint()),
-                Int64(partials.toint()),
-                Int64(scale.toint()),
-                Int64(base.toint()),
-                Int64(norm.toint()),
-                Int64(post.toint()),
-                Int64(comb.toint()),
-                Int64(y.toint()),
-                evict_r_flag,
-                evict_y_flag,
-            ).launch(
-                grid=(num_tokens, 1, 1),
-                block=(self.threads, 1, 1),
-                use_pdl=self.use_pdl,
-                stream=stream,
-            )
+        self._launch(residual, partials, scale, base, norm, post, comb, y, num_tokens, stream)
 
     @cute.kernel
     def kernel(
@@ -1489,6 +1703,10 @@ class ErnieMhcPreFinalizeKernel:
         y_addr: Int64,
         evict_r_flag: Int32,
         evict_y_flag: Int32,
+        num_tokens: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
     ):
         tok = Int64(cute.arch.block_idx()[0])
         tidx = Int32(cute.arch.thread_idx()[0])
@@ -1522,6 +1740,10 @@ class ErnieMhcPreFinalizeKernel:
 
         if const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
+        if const_expr(live_rows_ptr is not None):
+            eff_tokens = _chunk_live_rows(num_tokens, total_rows, row_offset, live_rows_ptr)
+            if Int32(tok) >= eff_tokens:
+                exit_thread()
 
         p_tok = partials_addr + tok * Int64(_ERNIE_SPLITS * _PARTIALS * 4)
         col_iters = (_PARTIALS + self.nwarps - 1) // self.nwarps

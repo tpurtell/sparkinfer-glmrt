@@ -310,8 +310,12 @@ class MhcHeadKernel:
     ):
         tok_i32 = Int32(cute.arch.block_idx()[0])
         if const_expr(live_rows_ptr is not None):
+            if const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
             live = load_live_rows(rows, live_rows_ptr)
             if tok_i32 >= live:
+                if const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_launch_dependents()
                 exit_thread()
         token = Int64(tok_i32)
         tidx = Int32(cute.arch.thread_idx()[0])
@@ -327,7 +331,7 @@ class MhcHeadKernel:
             cute.make_layout((self.warps,), stride=(1,))
         )
 
-        if const_expr(self.use_pdl):
+        if const_expr(self.use_pdl and live_rows_ptr is None):
             cute.arch.griddepcontrol_wait()
 
         r_vecs = cute.make_rmem_tensor(
@@ -776,6 +780,21 @@ def _split_finalize_storage_cls(splits: int, warps: int):
     return cute.struct(HeadSplitFinalizeStorage)
 
 
+@cute.jit
+def _head_chunk_live_rows(
+    rows: Int32,
+    total_rows: Int32,
+    row_offset: Int32,
+    live_rows_ptr: cute.Pointer,
+) -> Int32:
+    eff = load_live_rows(total_rows, live_rows_ptr) - row_offset
+    if eff < Int32(0):
+        eff = Int32(0)
+    elif eff > rows:
+        eff = rows
+    return cute.arch.make_warp_uniform(eff)
+
+
 class MhcHeadSplitPartialKernel:
     """Split-H persistent 128-bit partial projection for mHC head (writes [rows, S, 5] into out).
 
@@ -808,13 +827,16 @@ class MhcHeadSplitPartialKernel:
         self.double_buf = bool(double_buf)
 
     @cute.jit
-    def __call__(
+    def _launch(
         self,
         residual: cute.Pointer,
         fn: cute.Pointer,
         out: cute.Pointer,
         rows: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
     ):
         if rows > Int32(0):
             m_tiles_total = (rows + Int32(7)) // Int32(8)
@@ -827,19 +849,48 @@ class MhcHeadSplitPartialKernel:
                 if const_expr(self.split_first)
                 else (grid_m, Int32(self.splits), Int32(1))
             )
-            self.kernel(
-                Int64(residual.toint()),
-                Int64(fn.toint()),
-                Int64(out.toint()),
-                rows,
-                m_tiles_total,
-                grid_m,
-            ).launch(
-                grid=grid,
-                block=(256, 1, 1),
-                use_pdl=self.use_pdl,
-                stream=stream,
-            )
+            if const_expr(live_rows_ptr is None):
+                self.kernel(
+                    Int64(residual.toint()),
+                    Int64(fn.toint()),
+                    Int64(out.toint()),
+                    rows,
+                    m_tiles_total,
+                    grid_m,
+                ).launch(
+                    grid=grid,
+                    block=(256, 1, 1),
+                    use_pdl=self.use_pdl,
+                    stream=stream,
+                )
+            else:
+                self.kernel(
+                    Int64(residual.toint()),
+                    Int64(fn.toint()),
+                    Int64(out.toint()),
+                    rows,
+                    m_tiles_total,
+                    grid_m,
+                    live_rows_ptr,
+                    rows if const_expr(total_rows is None) else total_rows,
+                    Int32(0) if const_expr(row_offset is None) else row_offset,
+                ).launch(
+                    grid=grid,
+                    block=(256, 1, 1),
+                    use_pdl=self.use_pdl,
+                    stream=stream,
+                )
+
+    @cute.jit
+    def __call__(
+        self,
+        residual: cute.Pointer,
+        fn: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self._launch(residual, fn, out, rows, stream)
 
     @cute.kernel
     def kernel(
@@ -850,6 +901,9 @@ class MhcHeadSplitPartialKernel:
         rows: Int32,
         m_tiles_total: Int32,
         grid_m: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
     ):
         bx, by, _ = cute.arch.block_idx()
         split = Int32(bx if const_expr(self.split_first) else by)
@@ -889,6 +943,13 @@ class MhcHeadSplitPartialKernel:
 
         if const_expr(self.wait_pdl and self.use_pdl):
             cute.arch.griddepcontrol_wait()
+        if const_expr(live_rows_ptr is not None):
+            rows = _head_chunk_live_rows(rows, total_rows, row_offset, live_rows_ptr)
+            if m_tile0 * Int32(8) >= rows:
+                if const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_launch_dependents()
+                exit_thread()
+            m_tiles_total = (rows + Int32(7)) // Int32(8)
 
         if const_expr(self.fn_col_major):
             dst_lane = tidx >> Int32(3)
@@ -1051,6 +1112,67 @@ class MhcHeadSplitFinalizeKernel:
         self.evict_r_min_rows = int(evict_r_min_rows)
 
     @cute.jit
+    def _launch(
+        self,
+        residual: cute.Pointer,
+        scale: cute.Pointer,
+        base: cute.Pointer,
+        norm: cute.Pointer,
+        collapsed: cute.Pointer,
+        out: cute.Pointer,
+        rows: Int32,
+        total_rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+        row_offset: Int32 | None = None,
+    ):
+        if rows > Int32(0):
+            evict_out_flag = Int32(0)
+            if const_expr(self.evict_out_min_rows >= 0):
+                if total_rows >= Int32(self.evict_out_min_rows):
+                    evict_out_flag = Int32(1)
+            evict_r_flag = Int32(0)
+            if const_expr(self.evict_r_min_rows >= 0):
+                if total_rows >= Int32(self.evict_r_min_rows):
+                    evict_r_flag = Int32(1)
+            if const_expr(live_rows_ptr is None):
+                self.kernel(
+                    Int64(residual.toint()),
+                    Int64(scale.toint()),
+                    Int64(base.toint()),
+                    Int64(norm.toint()),
+                    Int64(collapsed.toint()),
+                    Int64(out.toint()),
+                    evict_out_flag,
+                    evict_r_flag,
+                ).launch(
+                    grid=(rows, 1, 1),
+                    block=(self.threads, 1, 1),
+                    use_pdl=self.use_pdl,
+                    stream=stream,
+                )
+            else:
+                self.kernel(
+                    Int64(residual.toint()),
+                    Int64(scale.toint()),
+                    Int64(base.toint()),
+                    Int64(norm.toint()),
+                    Int64(collapsed.toint()),
+                    Int64(out.toint()),
+                    evict_out_flag,
+                    evict_r_flag,
+                    rows,
+                    total_rows,
+                    Int32(0) if const_expr(row_offset is None) else row_offset,
+                    live_rows_ptr,
+                ).launch(
+                    grid=(rows, 1, 1),
+                    block=(self.threads, 1, 1),
+                    use_pdl=self.use_pdl,
+                    stream=stream,
+                )
+
+    @cute.jit
     def __call__(
         self,
         residual: cute.Pointer,
@@ -1063,30 +1185,7 @@ class MhcHeadSplitFinalizeKernel:
         total_rows: Int32,
         stream: cuda.CUstream,
     ):
-        if rows > Int32(0):
-            evict_out_flag = Int32(0)
-            if const_expr(self.evict_out_min_rows >= 0):
-                if total_rows >= Int32(self.evict_out_min_rows):
-                    evict_out_flag = Int32(1)
-            evict_r_flag = Int32(0)
-            if const_expr(self.evict_r_min_rows >= 0):
-                if total_rows >= Int32(self.evict_r_min_rows):
-                    evict_r_flag = Int32(1)
-            self.kernel(
-                Int64(residual.toint()),
-                Int64(scale.toint()),
-                Int64(base.toint()),
-                Int64(norm.toint()),
-                Int64(collapsed.toint()),
-                Int64(out.toint()),
-                evict_out_flag,
-                evict_r_flag,
-            ).launch(
-                grid=(rows, 1, 1),
-                block=(self.threads, 1, 1),
-                use_pdl=self.use_pdl,
-                stream=stream,
-            )
+        self._launch(residual, scale, base, norm, collapsed, out, rows, total_rows, stream)
 
     @cute.kernel
     def kernel(
@@ -1099,6 +1198,10 @@ class MhcHeadSplitFinalizeKernel:
         out_addr: Int64,
         evict_out_flag: Int32,
         evict_r_flag: Int32,
+        rows: Int32 | None = None,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tok = Int64(cute.arch.block_idx()[0])
         tidx = Int32(cute.arch.thread_idx()[0])
@@ -1142,6 +1245,12 @@ class MhcHeadSplitFinalizeKernel:
 
         if const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
+        if const_expr(live_rows_ptr is not None):
+            eff_tokens = _head_chunk_live_rows(rows, total_rows, row_offset, live_rows_ptr)
+            if Int32(tok) >= eff_tokens:
+                if const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_launch_dependents()
+                exit_thread()
 
         p_tok = out_addr + tok * Int64(self.hidden * 2)
         raw_elems = self.splits * 5

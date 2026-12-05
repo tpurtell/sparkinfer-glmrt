@@ -79,6 +79,13 @@ from b12x.attention._shared.kv_int_quant import (
 )
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import load_live_rows, with_live_rows
+
+
+def _validate_live_rows(live_rows: object) -> bool:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    return live_rows
 from ._ernie55_attn_common import (
     _LOG2E,
     Ernie55SplitMerge,
@@ -163,6 +170,20 @@ class _RankPack:
         self.kv_a_stride = kv_a_stride
 
     @cute.jit
+    def _launch(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_weight: cute.Pointer,
+                kv_weight: cute.Pointer, positions: cute.Pointer, slots: cute.Pointer,
+                phase: cute.Pointer, q_c: cute.Pointer, cache: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(q_a, kv_a, q_weight, kv_weight, positions, slots, phase,
+                        q_c, cache).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(q_a, kv_a, q_weight, kv_weight, positions, slots, phase,
+                        q_c, cache, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_weight: cute.Pointer,
                  kv_weight: cute.Pointer, positions: cute.Pointer, slots: cute.Pointer,
                  phase: cute.Pointer, q_c: cute.Pointer, cache: cute.Pointer,
@@ -173,8 +194,12 @@ class _RankPack:
     @cute.kernel
     def kernel(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_weight: cute.Pointer,
                kv_weight: cute.Pointer, positions: cute.Pointer, slots: cute.Pointer,
-               phase: cute.Pointer, q_c: cute.Pointer, cache: cute.Pointer):
+               phase: cute.Pointer, q_c: cute.Pointer, cache: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
@@ -274,6 +299,19 @@ class _RankPack:
                     st_global_u32(record + Int64(1024) + Int64(tid) * Int64(4), pack_f32x2_to_bfloat2(r0, r1))
 
 
+class _RankPackLive:
+    def __init__(self, inner: _RankPack):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_weight: cute.Pointer,
+                 kv_weight: cute.Pointer, positions: cute.Pointer, slots: cute.Pointer,
+                 phase: cute.Pointer, q_c: cute.Pointer, cache: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(q_a, kv_a, q_weight, kv_weight, positions, slots, phase,
+                           q_c, cache, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
 class _QAbsorb:
     def __init__(self):
         self.gemm = BatchedBf16Gemm(n=512, k=192, batch=64, a_row=64*256,
@@ -281,6 +319,27 @@ class _QAbsorb:
         self.gemm_wide = BatchedBf16Gemm(n=512, k=192, batch=64, a_row=64*256,
                                          a_batch=256, o_row=64*576, o_batch=576,
                                          compute_warps=8, num_stages=3)
+
+    @cute.jit
+    def _launch(self, q: cute.Pointer, w_uk: cute.Pointer, positions: cute.Pointer,
+                phase: cute.Pointer, query: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if rows <= Int32(1024):
+            self.gemm(q, w_uk, query, rows, stream, live_rows_ptr=live_rows_ptr)
+        else:
+            self.gemm_wide(q, w_uk, query, rows, stream, live_rows_ptr=live_rows_ptr)
+        if cutlass.const_expr(live_rows_ptr is None):
+            if rows <= Int32(16):
+                self.tail_1h(q, positions, phase, query).launch(grid=(rows, 64, 1), block=(32, 1, 1), stream=stream)
+            else:
+                self.tail_8h(q, positions, phase, query).launch(grid=(rows, 8, 1), block=(256, 1, 1), stream=stream)
+        else:
+            if rows <= Int32(16):
+                self.tail_1h(q, positions, phase, query, rows, live_rows_ptr).launch(
+                    grid=(rows, 64, 1), block=(32, 1, 1), stream=stream)
+            else:
+                self.tail_8h(q, positions, phase, query, rows, live_rows_ptr).launch(
+                    grid=(rows, 8, 1), block=(256, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, q: cute.Pointer, w_uk: cute.Pointer, positions: cute.Pointer,
@@ -309,16 +368,24 @@ class _QAbsorb:
         )
 
     @cute.kernel
-    def tail_1h(self, q: cute.Pointer, positions: cute.Pointer, phase: cute.Pointer, query: cute.Pointer):
+    def tail_1h(self, q: cute.Pointer, positions: cute.Pointer, phase: cute.Pointer, query: cute.Pointer,
+                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         head = Int32(cute.arch.block_idx()[1])
         pair = Int32(cute.arch.thread_idx()[0])
         phase_ptr = Int64(phase.toint()) + Int64(positions[row]) * Int64(256)
         self._rope_warp(Int64(q.toint()), phase_ptr, Int64(query.toint()), row, head, pair)
 
     @cute.kernel
-    def tail_8h(self, q: cute.Pointer, positions: cute.Pointer, phase: cute.Pointer, query: cute.Pointer):
+    def tail_8h(self, q: cute.Pointer, positions: cute.Pointer, phase: cute.Pointer, query: cute.Pointer,
+                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         head_tile = Int32(cute.arch.block_idx()[1])
         tid = Int32(cute.arch.thread_idx()[0])
         warp = tid >> Int32(5)
@@ -328,7 +395,42 @@ class _QAbsorb:
         self._rope_warp(Int64(q.toint()), phase_ptr, Int64(query.toint()), row, head, pair)
 
 
+class _QAbsorbLive:
+    def __init__(self, inner: _QAbsorb):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, w_uk: cute.Pointer, positions: cute.Pointer,
+                 phase: cute.Pointer, query: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(q, w_uk, positions, phase, query, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
 class _IndexPost:
+    @cute.jit
+    def _launch(self, iq: cute.Pointer, ik: cute.Pointer, iw: cute.Pointer,
+                k_weight: cute.Pointer, k_bias: cute.Pointer, positions: cute.Pointer,
+                slots: cute.Pointer, phase: cute.Pointer, query: cute.Pointer,
+                weights: cute.Pointer, cache: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            if rows <= Int32(64):
+                self.kernel_1h(iq, ik, iw, k_weight, k_bias, positions, slots, phase,
+                               query, weights, cache).launch(grid=(rows, 65, 1), block=(32, 1, 1), stream=stream)
+            else:
+                self.kernel_8h(iq, ik, iw, k_weight, k_bias, positions, slots, phase,
+                               query, weights, cache).launch(grid=(rows, 9, 1), block=(256, 1, 1), stream=stream)
+        else:
+            if rows <= Int32(64):
+                self.kernel_1h(iq, ik, iw, k_weight, k_bias, positions, slots, phase,
+                               query, weights, cache, rows, live_rows_ptr).launch(
+                    grid=(rows, 65, 1), block=(32, 1, 1), stream=stream)
+            else:
+                self.kernel_8h(iq, ik, iw, k_weight, k_bias, positions, slots, phase,
+                               query, weights, cache, rows, live_rows_ptr).launch(
+                    grid=(rows, 9, 1), block=(256, 1, 1), stream=stream)
+
     @cute.jit
     def __call__(self, iq: cute.Pointer, ik: cute.Pointer, iw: cute.Pointer,
                  k_weight: cute.Pointer, k_bias: cute.Pointer, positions: cute.Pointer,
@@ -394,8 +496,12 @@ class _IndexPost:
     def kernel_1h(self, iq: cute.Pointer, ik: cute.Pointer, iw: cute.Pointer,
                   k_weight: cute.Pointer, k_bias: cute.Pointer, positions: cute.Pointer,
                   slots: cute.Pointer, phase: cute.Pointer, query: cute.Pointer,
-                  weights: cute.Pointer, cache: cute.Pointer):
+                  weights: cute.Pointer, cache: cute.Pointer,
+                  rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         r, head, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(r) >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         lane = Int32(cute.arch.thread_idx()[0])
         self._body(iq, ik, iw, k_weight, k_bias, positions, slots, phase, query, weights, cache,
                    Int64(r), Int32(head), lane)
@@ -404,13 +510,31 @@ class _IndexPost:
     def kernel_8h(self, iq: cute.Pointer, ik: cute.Pointer, iw: cute.Pointer,
                   k_weight: cute.Pointer, k_bias: cute.Pointer, positions: cute.Pointer,
                   slots: cute.Pointer, phase: cute.Pointer, query: cute.Pointer,
-                  weights: cute.Pointer, cache: cute.Pointer):
+                  weights: cute.Pointer, cache: cute.Pointer,
+                  rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         r, h_tile, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(r) >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         head = Int32(h_tile) * Int32(8) + (tid >> Int32(5))
         if head < Int32(65):
             self._body(iq, ik, iw, k_weight, k_bias, positions, slots, phase, query, weights, cache,
                        Int64(r), head, tid & Int32(31))
+
+
+class _IndexPostLive:
+    def __init__(self, inner: _IndexPost):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, iq: cute.Pointer, ik: cute.Pointer, iw: cute.Pointer,
+                 k_weight: cute.Pointer, k_bias: cute.Pointer, positions: cute.Pointer,
+                 slots: cute.Pointer, phase: cute.Pointer, query: cute.Pointer,
+                 weights: cute.Pointer, cache: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(iq, ik, iw, k_weight, k_bias, positions, slots, phase,
+                           query, weights, cache, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 @cute.jit
@@ -833,12 +957,13 @@ class _Select:
         return cute.struct(Storage)
 
     @cute.jit
-    def __call__(self, query: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer,
-                 positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
-                 logits: cute.Pointer, prefix: cute.Pointer, values: cute.Pointer,
-                 indices: cute.Pointer, values_alt: cute.Pointer, indices_alt: cute.Pointer,
-                 selected: cute.Pointer, lengths: cute.Pointer,
-                 rows: Int32, width: Int32, table_stride: Int32, stream: cuda.CUstream):
+    def _launch(self, query: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer,
+                positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
+                logits: cute.Pointer, prefix: cute.Pointer, values: cute.Pointer,
+                indices: cute.Pointer, values_alt: cute.Pointer, indices_alt: cute.Pointer,
+                selected: cute.Pointer, lengths: cute.Pointer,
+                rows: Int32, width: Int32, table_stride: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         is_decode = rows <= Int32(64)
         use_8k = rows <= Int32(512)
         is_med = (rows <= Int32(384)) if use_8k else (rows <= Int32(1024))
@@ -853,52 +978,119 @@ class _Select:
             extent = cutlass.min(width - offset, chunk_step)
             if is_decode:
                 dec_k_tiles = (extent + Int32(self.DECODE_BK - 1)) // Int32(self.DECODE_BK)
-                self.score_decode(
-                    query, weights, cache, positions, sequence_ids, pages,
-                    logits, values, values_alt, indices_alt, selected, prefix,
-                    offset, extent, table_stride, Int32(0),
-                ).launch(grid=(dec_k_tiles, rows, 1), block=(128, 1, 1), stream=stream)
+                if cutlass.const_expr(live_rows_ptr is None):
+                    self.score_decode(
+                        query, weights, cache, positions, sequence_ids, pages,
+                        logits, values, values_alt, indices_alt, selected, prefix,
+                        offset, extent, table_stride, Int32(0),
+                    ).launch(grid=(dec_k_tiles, rows, 1), block=(128, 1, 1), stream=stream)
+                else:
+                    self.score_decode(
+                        query, weights, cache, positions, sequence_ids, pages,
+                        logits, values, values_alt, indices_alt, selected, prefix,
+                        offset, extent, table_stride, Int32(0), rows, live_rows_ptr,
+                    ).launch(grid=(dec_k_tiles, rows, 1), block=(128, 1, 1), stream=stream)
             elif is_med:
                 med_k_tiles = (extent + Int32(self.MED_BK - 1)) // Int32(self.MED_BK)
-                self.score_prefill_med(
-                    query, weights, cache, positions, sequence_ids, pages,
-                    logits, values, values_alt, indices_alt, selected, prefix,
-                    rows, offset, extent, table_stride,
-                ).launch(grid=(row_tiles_med, med_k_tiles, 1), block=(256, 1, 1), stream=stream)
+                if cutlass.const_expr(live_rows_ptr is None):
+                    self.score_prefill_med(
+                        query, weights, cache, positions, sequence_ids, pages,
+                        logits, values, values_alt, indices_alt, selected, prefix,
+                        rows, offset, extent, table_stride,
+                    ).launch(grid=(row_tiles_med, med_k_tiles, 1), block=(256, 1, 1), stream=stream)
+                else:
+                    self.score_prefill_med(
+                        query, weights, cache, positions, sequence_ids, pages,
+                        logits, values, values_alt, indices_alt, selected, prefix,
+                        rows, offset, extent, table_stride, live_rows_ptr,
+                    ).launch(grid=(row_tiles_med, med_k_tiles, 1), block=(256, 1, 1), stream=stream)
             else:
                 pre_k_tiles = (extent + Int32(self.PREFILL_BK - 1)) // Int32(self.PREFILL_BK)
-                self.score_prefill(
-                    query, weights, cache, positions, sequence_ids, pages,
-                    logits, values, values_alt, indices_alt, selected, prefix,
-                    rows, offset, extent, table_stride,
-                ).launch(grid=(row_tiles_pre, pre_k_tiles, 1), block=(512, 1, 1), stream=stream)
+                if cutlass.const_expr(live_rows_ptr is None):
+                    self.score_prefill(
+                        query, weights, cache, positions, sequence_ids, pages,
+                        logits, values, values_alt, indices_alt, selected, prefix,
+                        rows, offset, extent, table_stride,
+                    ).launch(grid=(row_tiles_pre, pre_k_tiles, 1), block=(512, 1, 1), stream=stream)
+                else:
+                    self.score_prefill(
+                        query, weights, cache, positions, sequence_ids, pages,
+                        logits, values, values_alt, indices_alt, selected, prefix,
+                        rows, offset, extent, table_stride, live_rows_ptr,
+                    ).launch(grid=(row_tiles_pre, pre_k_tiles, 1), block=(512, 1, 1), stream=stream)
             if use_8k:
                 if chunk == 0:
-                    self.seed_select_8k(
-                        query, weights, cache, sequence_ids, pages,
-                        logits, values_alt, indices_alt, selected, prefix,
-                        values, indices, extent, width, table_stride, scorer_bk, cache, values,
-                    ).launch(grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)
+                    if cutlass.const_expr(live_rows_ptr is None):
+                        self.seed_select_8k(
+                            query, weights, cache, sequence_ids, pages,
+                            logits, values_alt, indices_alt, selected, prefix,
+                            values, indices, extent, width, table_stride, scorer_bk, cache, values,
+                        ).launch(grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)
+                    else:
+                        self.seed_select_8k(
+                            query, weights, cache, sequence_ids, pages,
+                            logits, values_alt, indices_alt, selected, prefix,
+                            values, indices, extent, width, table_stride, scorer_bk, cache, values,
+                            rows, live_rows_ptr,
+                        ).launch(grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)
                 else:
-                    self.fold_chunk_8k(
-                        query, weights, cache, sequence_ids, pages,
-                        logits, values_alt, indices_alt, selected, prefix,
-                        values, indices, offset, extent, width, table_stride, cache,
-                    ).launch(grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)
+                    if cutlass.const_expr(live_rows_ptr is None):
+                        self.fold_chunk_8k(
+                            query, weights, cache, sequence_ids, pages,
+                            logits, values_alt, indices_alt, selected, prefix,
+                            values, indices, offset, extent, width, table_stride, cache,
+                        ).launch(grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)
+                    else:
+                        self.fold_chunk_8k(
+                            query, weights, cache, sequence_ids, pages,
+                            logits, values_alt, indices_alt, selected, prefix,
+                            values, indices, offset, extent, width, table_stride, cache,
+                            rows, live_rows_ptr,
+                        ).launch(grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)
             else:
                 if chunk == 0:
-                    self.seed_chunk0(
-                        weights, logits, prefix, values, indices, values_alt, extent, scorer_bk,
-                    ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+                    if cutlass.const_expr(live_rows_ptr is None):
+                        self.seed_chunk0(
+                            weights, logits, prefix, values, indices, values_alt, extent, scorer_bk,
+                        ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+                    else:
+                        self.seed_chunk0(
+                            weights, logits, prefix, values, indices, values_alt, extent, scorer_bk,
+                            rows, live_rows_ptr,
+                        ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
                 else:
-                    self.fold_chunk(
-                        query, weights, cache, sequence_ids, pages, logits, prefix,
-                        values, indices, values_alt, offset, extent, table_stride,
-                    ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+                    if cutlass.const_expr(live_rows_ptr is None):
+                        self.fold_chunk(
+                            query, weights, cache, sequence_ids, pages, logits, prefix,
+                            values, indices, values_alt, offset, extent, table_stride,
+                        ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+                    else:
+                        self.fold_chunk(
+                            query, weights, cache, sequence_ids, pages, logits, prefix,
+                            values, indices, values_alt, offset, extent, table_stride,
+                            rows, live_rows_ptr,
+                        ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
 
-        self.union_sorted(
-            positions, sequence_ids, pages, indices, selected, lengths, table_stride,
-        ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.union_sorted(
+                positions, sequence_ids, pages, indices, selected, lengths, table_stride,
+            ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        else:
+            self.union_sorted(
+                positions, sequence_ids, pages, indices, selected, lengths, table_stride,
+                rows, live_rows_ptr,
+            ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer,
+                 positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
+                 logits: cute.Pointer, prefix: cute.Pointer, values: cute.Pointer,
+                 indices: cute.Pointer, values_alt: cute.Pointer, indices_alt: cute.Pointer,
+                 selected: cute.Pointer, lengths: cute.Pointer,
+                 rows: Int32, width: Int32, table_stride: Int32, stream: cuda.CUstream):
+        self._launch(query, weights, cache, positions, sequence_ids, pages,
+                     logits, prefix, values, indices, values_alt, indices_alt,
+                     selected, lengths, rows, width, table_stride, stream)
 
     @cute.kernel
     def score_decode(
@@ -907,8 +1099,12 @@ class _Select:
         logits: cute.Pointer, values: cute.Pointer, values_alt: cute.Pointer, indices_alt: cute.Pointer,
         selected: cute.Pointer, prefix: cute.Pointer,
         offset: Int32, extent: Int32, table_stride: Int32, rank: Int32,
+        rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None,
     ):
         k_tile, r, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(r) >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         row = Int64(r)
         local_k0 = Int32(k_tile) * Int32(self.DECODE_BK)
@@ -1173,6 +1369,7 @@ class _Select:
         logits: cute.Pointer, values: cute.Pointer, values_alt: cute.Pointer, indices_alt: cute.Pointer,
         selected: cute.Pointer, prefix: cute.Pointer,
         rows: Int32, offset: Int32, extent: Int32, table_stride: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         row_tile, k_tile, _ = cute.arch.block_idx()
         tid = Int32(cute.arch.thread_idx()[0])
@@ -1184,6 +1381,11 @@ class _Select:
         ltid = lane & Int32(3)
 
         r_base = Int32(row_tile) * Int32(self.MED_BQ)
+        eff_rows = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            eff_rows = load_live_rows(rows, live_rows_ptr)
+            if r_base >= eff_rows:
+                _exit_thread()
         local_k0 = Int32(k_tile) * Int32(self.MED_BK)
         token_k0 = offset + local_k0
 
@@ -1205,7 +1407,7 @@ class _Select:
             fence_mbarrier_init_release_cluster()
         if warp_id == Int32(0):
             r_abs = r_base + lane
-            valid_row = r_abs < rows
+            valid_row = r_abs < eff_rows
             r64 = Int64(r_abs)
             pos_r = Int32(positions[r64]) if valid_row else Int32(-1)
             n_r = cutlass.max(Int32(0), pos_r + Int32(1) - Int32(WINDOW))
@@ -1231,7 +1433,7 @@ class _Select:
         row_in_16 = tid >> Int32(4)
         q_half_sub = (tid >> Int32(3)) & Int32(1)
         q_ch = tid & Int32(7)
-        cp_q_rem = rows - (r_base + row_in_16)
+        cp_q_rem = eff_rows - (r_base + row_in_16)
         cp_q_g0 = q_base_ptr + Int64(r_base + row_in_16) * Int64(16384) + Int64((tid & Int32(15)) * 16)
         cp_q_s0 = q_half_sub * Int32(4096) + row_in_16 * Int32(128) + (q_ch ^ (row_in_16 & Int32(7))) * Int32(16)
 
@@ -1470,6 +1672,7 @@ class _Select:
         logits: cute.Pointer, values: cute.Pointer, values_alt: cute.Pointer, indices_alt: cute.Pointer,
         selected: cute.Pointer, prefix: cute.Pointer,
         rows: Int32, offset: Int32, extent: Int32, table_stride: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         row_tile, k_tile, _ = cute.arch.block_idx()
         tid = Int32(cute.arch.thread_idx()[0])
@@ -1481,6 +1684,11 @@ class _Select:
         ltid = lane & Int32(3)
 
         r_base = Int32(row_tile) * Int32(self.PREFILL_BQ)
+        eff_rows = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            eff_rows = load_live_rows(rows, live_rows_ptr)
+            if r_base >= eff_rows:
+                _exit_thread()
         local_k0 = Int32(k_tile) * Int32(self.PREFILL_BK)
         token_k0 = offset + local_k0
 
@@ -1502,7 +1710,7 @@ class _Select:
         if warp_id < Int32(2):
             r_loc = warp_id * Int32(32) + lane
             r_abs = r_base + r_loc
-            valid_row = r_abs < rows
+            valid_row = r_abs < eff_rows
             r64 = Int64(r_abs)
             pos_r = Int32(positions[r64]) if valid_row else Int32(-1)
             n_r = cutlass.max(Int32(0), pos_r + Int32(1) - Int32(WINDOW))
@@ -1529,8 +1737,8 @@ class _Select:
 
         cp_row0 = tid >> Int32(4)
         cp_ch = tid & Int32(15)
-        cp_pred0 = Int32(1) if (r_base + cp_row0) < rows else Int32(0)
-        cp_pred1 = Int32(1) if (r_base + cp_row0 + Int32(32)) < rows else Int32(0)
+        cp_pred0 = Int32(1) if (r_base + cp_row0) < eff_rows else Int32(0)
+        cp_pred1 = Int32(1) if (r_base + cp_row0 + Int32(32)) < eff_rows else Int32(0)
         cp_q_g0 = q_base_ptr + Int64(r_base + cp_row0) * Int64(64 * 128 * 2) + Int64(cp_ch * 16)
         cp_q_s0 = cp_row0 * Int32(256) + (cp_ch ^ (cp_row0 & Int32(7))) * Int32(16)
 
@@ -1636,8 +1844,8 @@ class _Select:
                     cp_async4_shared_global_pred(sQ_nxt + cp_q_s0 + Int32(32 * 256), cp_q_g0 + Int64(32 * 64 * 128 * 2) + hn_off, cp_pred1)
                     cute.arch.cp_async_commit_group()
 
-                w0_v = ld_global_nc_f32(w_base_ptr + (Int64(row0_abs) * Int64(64) + Int64(h_cur)) * Int64(4)) if row0_abs < rows else Float32(0.0)
-                w1_v = ld_global_nc_f32(w_base_ptr + (Int64(row1_abs) * Int64(64) + Int64(h_cur)) * Int64(4)) if row1_abs < rows else Float32(0.0)
+                w0_v = ld_global_nc_f32(w_base_ptr + (Int64(row0_abs) * Int64(64) + Int64(h_cur)) * Int64(4)) if row0_abs < eff_rows else Float32(0.0)
+                w1_v = ld_global_nc_f32(w_base_ptr + (Int64(row1_abs) * Int64(64) + Int64(h_cur)) * Int64(4)) if row1_abs < eff_rows else Float32(0.0)
                 self._score_full_head_mma_8nt(sQ_cur, sK_addr, qr_smem, a_half, qr_xor, k_tok_base, k_r, k_m, sc_arr)
                 m0_h = Float32(0.0)
                 m1_h = Float32(0.0)
@@ -2084,9 +2292,13 @@ class _Select:
         values: cute.Pointer, indices: cute.Pointer,
         extent: Int32, width: Int32, table_stride: Int32, scorer_bk: Int32,
         cache1: cute.Pointer, tile_bounds: cute.Pointer,
+        rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None,
     ):
         """Chunk 0 selector over ``<= 8192`` scores across 512 threads with exact FP64 tie-breaking."""
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
@@ -2633,9 +2845,13 @@ class _Select:
         values: cute.Pointer, indices: cute.Pointer,
         offset: Int32, extent: Int32, width: Int32, table_stride: Int32,
         cache1: cute.Pointer,
+        rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None,
     ):
         """512-thread in-place SMEM fold over 8192-key super-chunk with deferred intermediate FP64."""
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
@@ -2766,9 +2982,13 @@ class _Select:
     def seed_chunk0(
         self, weights: cute.Pointer, logits: cute.Pointer, prefix: cute.Pointer, values: cute.Pointer,
         indices: cute.Pointer, values_alt: cute.Pointer, extent: Int32, scorer_bk: Int32,
+        rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None,
     ):
         """256-thread guarded copy of chunk 0 (<=2048 keys) plus running min, max_abs, and contrib tracking."""
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
@@ -2901,9 +3121,13 @@ class _Select:
         sequence_ids: cute.Pointer, pages: cute.Pointer, logits: cute.Pointer, prefix: cute.Pointer,
         values: cute.Pointer, indices: cute.Pointer, values_alt: cute.Pointer,
         offset: Int32, extent: Int32, table_stride: Int32,
+        rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None,
     ):
         """256-thread in-place SMEM fold (2048 carry + <=2048 new -> 2048) with scale- and cancellation-aware exact FP64 tie-break."""
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
@@ -3268,9 +3492,13 @@ class _Select:
     def union_sorted(
         self, positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
         indices: cute.Pointer, selected: cute.Pointer, lengths: cute.Pointer, table_stride: Int32,
+        rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None,
     ):
         """In-SMEM 2048-element bitonic sort + Int64 physical page lookup."""
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         length = Int32(positions[row]) + Int32(1)
         count = cutlass.min(length, Int32(UNION))
@@ -3328,6 +3556,23 @@ class _Select:
         if tid < Int32(WINDOW):
             tok = length - Int32(WINDOW) + tid
             selected[row * Int64(UNION) + Int64(TOPK + tid)] = Int32(_physical(pages, seq, table_stride, tok))
+
+
+class _SelectLive:
+    def __init__(self, inner: _Select):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, weights: cute.Pointer, cache: cute.Pointer,
+                 positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
+                 logits: cute.Pointer, prefix: cute.Pointer, values: cute.Pointer,
+                 indices: cute.Pointer, values_alt: cute.Pointer, indices_alt: cute.Pointer,
+                 selected: cute.Pointer, lengths: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, width: Int32, table_stride: Int32, stream: cuda.CUstream):
+        self.inner._launch(query, weights, cache, positions, sequence_ids, pages,
+                           logits, prefix, values, indices, values_alt, indices_alt,
+                           selected, lengths, rows, width, table_stride, stream,
+                           live_rows_ptr=live_rows_ptr)
 
 
 @cute.jit
@@ -3453,6 +3698,47 @@ class _Attention:
             "mbar": cute.struct.Align[cute.struct.MemRange[Uint64, 2 * self.stages], 16],
         }
         return cute.struct(Storage)
+
+    @cute.jit
+    def _launch(
+        self,
+        query: cute.Pointer,
+        cache: cute.Pointer,
+        selected: cute.Pointer,
+        lengths: cute.Pointer,
+        sink: cute.Pointer,
+        latent: cute.Pointer,
+        lse: cute.Pointer,
+        acc_part: cute.Pointer,
+        lse_part: cute.Pointer,
+        rows: Int32,
+        device_sm_count: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        grid_splits = (
+            compute_device_max_splits(device_sm_count, max_splits=self.max_splits)
+            if cutlass.const_expr(self.max_splits > 1)
+            else Int32(1)
+        )
+        grid_dims = (rows * Int32(self.head_tiles), grid_splits, 1)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(
+                query, cache, selected, lengths, sink, latent, lse, acc_part, lse_part, device_sm_count
+            ).launch(
+                grid=grid_dims,
+                block=(self.num_threads, 1, 1),
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                query, cache, selected, lengths, sink, latent, lse, acc_part, lse_part,
+                device_sm_count, rows, live_rows_ptr,
+            ).launch(
+                grid=grid_dims,
+                block=(self.num_threads, 1, 1),
+                stream=stream,
+            )
 
     @cute.jit
     def __call__(
@@ -4088,6 +4374,8 @@ class _Attention:
         acc_part: cute.Pointer,
         lse_part: cute.Pointer,
         device_sm_count: Int32,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
@@ -4095,6 +4383,9 @@ class _Attention:
         cta = Int32(cute.arch.block_idx()[0])
         head_tile = cta % Int32(self.head_tiles)
         query_row = cta // Int32(self.head_tiles)
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if query_row >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         split_idx = Int32(cute.arch.block_idx()[1])
         head_base = head_tile * Int32(self.hpb)
         row64 = Int64(query_row)
@@ -4384,6 +4675,33 @@ class _AttentionPrefill:
             "mbar": cute.struct.Align[cute.struct.MemRange[Uint64, 2 * self.stages], 16],
         }
         return cute.struct(Storage)
+
+    @cute.jit
+    def _launch(
+        self,
+        query: cute.Pointer,
+        cache: cute.Pointer,
+        selected: cute.Pointer,
+        lengths: cute.Pointer,
+        sink: cute.Pointer,
+        latent: cute.Pointer,
+        lse: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(query, cache, selected, lengths, sink, latent, lse).launch(
+                grid=(rows, self.head_tiles, 1),
+                block=(self.num_threads, 1, 1),
+                stream=stream,
+            )
+        else:
+            self.kernel(query, cache, selected, lengths, sink, latent, lse, rows, live_rows_ptr).launch(
+                grid=(rows, self.head_tiles, 1),
+                block=(self.num_threads, 1, 1),
+                stream=stream,
+            )
 
     @cute.jit
     def __call__(
@@ -5248,11 +5566,16 @@ class _AttentionPrefill:
         sink: cute.Pointer,
         latent: cute.Pointer,
         lse: cute.Pointer,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
         warp_id = tid >> Int32(5)
         query_row = Int32(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if query_row >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         head_tile = Int32(cute.arch.block_idx()[1])
         head_base = head_tile * Int32(self.hpb)
         row64 = Int64(query_row)
@@ -5498,6 +5821,33 @@ class _PrefillQuadHG:
             "p": cute.struct.Align[cute.struct.MemRange[Uint8, self.p_half_bytes], 16],
         }
         return cute.struct(Storage)
+
+    @cute.jit
+    def _launch(
+        self,
+        query: cute.Pointer,
+        cache: cute.Pointer,
+        selected: cute.Pointer,
+        lengths: cute.Pointer,
+        sink: cute.Pointer,
+        latent: cute.Pointer,
+        lse: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(query, cache, selected, lengths, sink, latent, lse).launch(
+                grid=(rows, 1, 1),
+                block=(self.num_threads, 1, 1),
+                stream=stream,
+            )
+        else:
+            self.kernel(query, cache, selected, lengths, sink, latent, lse, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1),
+                block=(self.num_threads, 1, 1),
+                stream=stream,
+            )
 
     @cute.jit
     def __call__(
@@ -5787,11 +6137,16 @@ class _PrefillQuadHG:
         sink: cute.Pointer,
         latent: cute.Pointer,
         lse: cute.Pointer,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
         warp_id = tid >> Int32(5)
         query_row = Int32(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if query_row >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         row64 = Int64(query_row)
 
         length = Int32(lengths[row64])
@@ -6105,6 +6460,33 @@ class _PrefillQuadHGBf16:
         return cute.struct(Storage)
 
     @cute.jit
+    def _launch(
+        self,
+        query: cute.Pointer,
+        cache: cute.Pointer,
+        selected: cute.Pointer,
+        lengths: cute.Pointer,
+        sink: cute.Pointer,
+        latent: cute.Pointer,
+        lse: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(query, cache, selected, lengths, sink, latent, lse).launch(
+                grid=(rows, 1, 1),
+                block=(self.num_threads, 1, 1),
+                stream=stream,
+            )
+        else:
+            self.kernel(query, cache, selected, lengths, sink, latent, lse, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1),
+                block=(self.num_threads, 1, 1),
+                stream=stream,
+            )
+
+    @cute.jit
     def __call__(
         self,
         query: cute.Pointer,
@@ -6165,11 +6547,16 @@ class _PrefillQuadHGBf16:
         sink: cute.Pointer,
         latent: cute.Pointer,
         lse: cute.Pointer,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
         warp_id = tid >> Int32(5)
         query_row = Int32(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if query_row >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         row64 = Int64(query_row)
 
         length = Int32(lengths[row64])
@@ -6446,6 +6833,48 @@ class _AttentionLaunch:
         )
 
     @cute.jit
+    def _launch(
+        self,
+        query: cute.Pointer,
+        cache: cute.Pointer,
+        selected: cute.Pointer,
+        lengths: cute.Pointer,
+        sink: cute.Pointer,
+        latent: cute.Pointer,
+        lse: cute.Pointer,
+        scratch: cute.Pointer,
+        rows: Int32,
+        device_sm_count: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if rows <= Int32(64):
+            scratch_base = Int64(scratch.toint())
+            acc_part = cute.make_ptr(Float32, scratch_base, cute.AddressSpace.gmem, assumed_align=16)
+            lse_part = cute.make_ptr(
+                Float32,
+                scratch_base + Int64(rows) * Int64(self.acc_bytes_per_row),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            )
+            self.attn._launch(
+                query, cache, selected, lengths, sink, latent, lse, acc_part, lse_part,
+                rows, device_sm_count, stream,
+                live_rows_ptr=live_rows_ptr,
+            )
+            if cutlass.const_expr(self.merge is not None):
+                self.merge._launch(
+                    acc_part, lse_part, lengths, sink, latent, lse, rows, device_sm_count, stream,
+                    live_rows_ptr=live_rows_ptr,
+                )
+        else:
+            self.prefill._launch(
+                query, cache, selected, lengths, sink, latent, lse,
+                rows, stream,
+                live_rows_ptr=live_rows_ptr,
+            )
+
+    @cute.jit
     def __call__(
         self,
         query: cute.Pointer,
@@ -6482,11 +6911,56 @@ class _AttentionLaunch:
             )
 
 
+class _AttentionLaunchLive:
+    def __init__(self, inner: _AttentionLaunch):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        query: cute.Pointer,
+        cache: cute.Pointer,
+        selected: cute.Pointer,
+        lengths: cute.Pointer,
+        sink: cute.Pointer,
+        latent: cute.Pointer,
+        lse: cute.Pointer,
+        scratch: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        device_sm_count: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            query, cache, selected, lengths, sink, latent, lse, scratch,
+            rows, device_sm_count, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
 class _AttentionDirectLaunch:
     """Single-split zero-scratch MLA launcher (``max_splits == 1``)."""
 
     def __init__(self, layout):
         self.attn = _Attention(layout, max_splits=1, split_chunk=UNION, partial_fmt="fp32")
+
+    @cute.jit
+    def _launch(
+        self,
+        query: cute.Pointer,
+        cache: cute.Pointer,
+        selected: cute.Pointer,
+        lengths: cute.Pointer,
+        sink: cute.Pointer,
+        latent: cute.Pointer,
+        lse: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        self.attn._launch(
+            query, cache, selected, lengths, sink, latent, lse,
+            lse, lse, rows, Int32(0), stream, live_rows_ptr=live_rows_ptr,
+        )
 
     @cute.jit
     def __call__(
@@ -6507,6 +6981,30 @@ class _AttentionDirectLaunch:
         )
 
 
+class _AttentionDirectLaunchLive:
+    def __init__(self, inner: _AttentionDirectLaunch):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        query: cute.Pointer,
+        cache: cute.Pointer,
+        selected: cute.Pointer,
+        lengths: cute.Pointer,
+        sink: cute.Pointer,
+        latent: cute.Pointer,
+        lse: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            query, cache, selected, lengths, sink, latent, lse,
+            rows, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
 class _UV:
     def __init__(self):
         self.gemm_decode = BatchedBf16Gemm(n=256, k=512, batch=64, a_row=64*512, a_batch=512,
@@ -6515,6 +7013,17 @@ class _UV:
                                             o_row=64*256, o_batch=256, compute_warps=8, num_stages=2)
         self.gemm_wide = BatchedBf16Gemm(n=256, k=512, batch=64, a_row=64*512, a_batch=512,
                                          o_row=64*256, o_batch=256, num_stages=2)
+
+    @cute.jit
+    def _launch(self, latent: cute.Pointer, w_uv: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if rows <= Int32(64):
+            self.gemm_decode(latent, w_uv, out, rows, stream, live_rows_ptr=live_rows_ptr)
+        elif rows <= Int32(3072):
+            self.gemm_prefill(latent, w_uv, out, rows, stream, live_rows_ptr=live_rows_ptr)
+        else:
+            self.gemm_wide(latent, w_uv, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def __call__(self, latent: cute.Pointer, w_uv: cute.Pointer, out: cute.Pointer,
@@ -6527,9 +7036,36 @@ class _UV:
             self.gemm_wide(latent, w_uv, out, rows, stream)
 
 
+class _UVLive:
+    def __init__(self, inner: _UV):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, latent: cute.Pointer, w_uv: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(latent, w_uv, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
 class _HcaQuery:
     def __init__(self, heads):
         self.heads = heads
+
+    @cute.jit
+    def _launch(self, raw: cute.Pointer, positions: cute.Pointer, phase: cute.Pointer,
+                query: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            if rows <= Int32(64):
+                self.kernel_1h(raw, positions, phase, query).launch(grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+            else:
+                self.kernel_8h(raw, positions, phase, query).launch(grid=(rows, self.heads // 8, 1), block=(256, 1, 1), stream=stream)
+        else:
+            if rows <= Int32(64):
+                self.kernel_1h(raw, positions, phase, query, rows, live_rows_ptr).launch(
+                    grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+            else:
+                self.kernel_8h(raw, positions, phase, query, rows, live_rows_ptr).launch(
+                    grid=(rows, self.heads // 8, 1), block=(256, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, raw: cute.Pointer, positions: cute.Pointer, phase: cute.Pointer,
@@ -6600,16 +7136,24 @@ class _HcaQuery:
             )
 
     @cute.kernel
-    def kernel_1h(self, raw: cute.Pointer, positions: cute.Pointer, phase: cute.Pointer, query: cute.Pointer):
+    def kernel_1h(self, raw: cute.Pointer, positions: cute.Pointer, phase: cute.Pointer, query: cute.Pointer,
+                  rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         head = Int32(cute.arch.block_idx()[1])
         lane = Int32(cute.arch.thread_idx()[0])
         phase_ptr = Int64(phase.toint()) + Int64(positions[row]) * Int64(256)
         self._warp_body(Int64(raw.toint()), phase_ptr, Int64(query.toint()), row, head, lane)
 
     @cute.kernel
-    def kernel_8h(self, raw: cute.Pointer, positions: cute.Pointer, phase: cute.Pointer, query: cute.Pointer):
+    def kernel_8h(self, raw: cute.Pointer, positions: cute.Pointer, phase: cute.Pointer, query: cute.Pointer,
+                  rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         h_tile = Int32(cute.arch.block_idx()[1])
         tid = Int32(cute.arch.thread_idx()[0])
         head = h_tile * Int32(8) + (tid >> Int32(5))
@@ -6617,13 +7161,31 @@ class _HcaQuery:
         self._warp_body(Int64(raw.toint()), phase_ptr, Int64(query.toint()), row, head, tid & Int32(31))
 
 
+class _HcaQueryLive:
+    def __init__(self, inner: _HcaQuery):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, raw: cute.Pointer, positions: cute.Pointer, phase: cute.Pointer,
+                 query: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(raw, positions, phase, query, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
 def _op(name, dtype, shape, role="in"):
     return Operand(name,dtype,shape,role,align=4 if dtype in (FP,I,U) else 16)
 
 
-def _compile(launch, name, operands, *, geometry=None, key=(), scalars=("rows",), scratch=None):
-    return compile_program(launch,name="ernie55_"+name,operands=operands,
-        scalars=tuple(Scalar(s) for s in scalars),geometry=geometry or {},key=key,scratch=scratch)
+def _compile(launch, name, operands, *, geometry=None, key=(), scalars=("rows",), scratch=None,
+             live_rows: bool = False):
+    _validate_live_rows(live_rows)
+    geom = dict(geometry or {})
+    if live_rows:
+        geom["live_rows"] = True
+    return compile_program(
+        launch, name="ernie55_"+name, operands=with_live_rows(operands, live_rows),
+        scalars=tuple(Scalar(s) for s in scalars), geometry=geom,
+        key=tuple(key) + (("live_rows",) if live_rows else ()), scratch=scratch,
+    )
 
 
 def _cache_kind(kind):
@@ -6634,42 +7196,56 @@ def _cache_kind(kind):
 
 
 
-def compile_ernie55_mla_rank_pack_aot(*, kind, kv_a_stride=576):
+def compile_ernie55_mla_rank_pack_aot(*, kind, kv_a_stride=576, live_rows: bool = False):
+    _validate_live_rows(live_rows)
     if kv_a_stride not in (576, 640):
         raise ValueError("KV-A projection stride must be logical 576 or checkpoint-native 640")
     kind = canonical_mla_kv_cache(kind)
     layout, dtype, shape = _cache_kind(kind)
     suffix = "_s640" if kv_a_stride == 640 else ""
-    return _compile(_RankPack(layout,kv_a_stride),"mla_rank_pack_"+mla_kv_cache_tag(layout)+suffix,(
+    inner = _RankPack(layout, kv_a_stride)
+    launch = _RankPackLive(inner) if live_rows else inner
+    return _compile(launch, "mla_rank_pack_"+mla_kv_cache_tag(layout)+suffix, (
         _op("q_a",BF,"[rows,1024]"),_op("kv_a",BF,f"[rows,{kv_a_stride}]"),
         _op("q_weight",BF,"[1024]"),_op("kv_weight",BF,"[512]"),
         _op("positions",I,"[rows]"),_op("slots",I,"[rows]"),_op("phase",FP,"[positions,64]"),
         _op("q_c",BF,"[rows,1024]","out"),_op("cache",dtype,shape,"inout")),
-        geometry={"q_rank":1024,"kv_rank":512,"eps":EPS,"record_bytes":layout.record_bytes,"kv_cache":kind,"kv_a_stride":kv_a_stride},key=(kind,kv_a_stride))
+        geometry={"q_rank":1024,"kv_rank":512,"eps":EPS,"record_bytes":layout.record_bytes,"kv_cache":kind,"kv_a_stride":kv_a_stride},
+        key=(kind,kv_a_stride), live_rows=live_rows)
 
 
-def compile_ernie55_mla_q_absorb_aot():
-    return _compile(_QAbsorb(),"mla_q_absorb",(
+def compile_ernie55_mla_q_absorb_aot(*, live_rows: bool = False):
+    _validate_live_rows(live_rows)
+    inner = _QAbsorb()
+    launch = _QAbsorbLive(inner) if live_rows else inner
+    return _compile(launch, "mla_q_absorb", (
         _op("q",BF,"[rows,64,256]"),_op("w_uk",BF,"[64,512,192]"),
         _op("positions",I,"[rows]"),_op("phase",FP,"[positions,64]"),
-        _op("query",BF,"[rows,64,576]","out")),geometry={"heads":64,"nope":192,"rope":64,"latent":512})
+        _op("query",BF,"[rows,64,576]","out")),
+        geometry={"heads":64,"nope":192,"rope":64,"latent":512}, live_rows=live_rows)
 
 
-def compile_ernie55_index_post_aot():
-    return _compile(_IndexPost(),"index_post",(
+def compile_ernie55_index_post_aot(*, live_rows: bool = False):
+    _validate_live_rows(live_rows)
+    inner = _IndexPost()
+    launch = _IndexPostLive(inner) if live_rows else inner
+    return _compile(launch, "index_post", (
         _op("iq",BF,"[rows,64,128]"),_op("ik",BF,"[rows,128]"),_op("iw",BF,"[rows,64]"),
         _op("k_weight",BF,"[128]"),_op("k_bias",BF,"[128]"),_op("positions",I,"[rows]"),
         _op("slots",I,"[rows]"),_op("phase",FP,"[positions,64]"),_op("query",BF,"[rows,64,128]","out"),
         _op("weights",FP,"[rows,64]","out"),_op("cache",U,"[pool_tokens,132]","inout")),
-        geometry={"heads":64,"head_dim":128,"rope":64,"eps":EPS,"record_bytes":132,"page_rows":PAGE})
+        geometry={"heads":64,"head_dim":128,"rope":64,"eps":EPS,"record_bytes":132,"page_rows":PAGE},
+        live_rows=live_rows)
 
 
-def compile_ernie55_index_select_aot(*, max_rows, max_context):
+def compile_ernie55_index_select_aot(*, max_rows, max_context, live_rows: bool = False):
     """Compile ERNIE-5.5 bounded top-k index selector ordered by exact FP64 score desc, then logical ID asc."""
+    _validate_live_rows(live_rows)
     if not 1 <= max_rows <= 4096 or not 1 <= max_context <= 1048576:
         raise ValueError("unsupported selector capacity")
-    launch = _Select()
-    return _compile(launch,"index_select",(
+    inner = _Select()
+    launch = _SelectLive(inner) if live_rows else inner
+    return _compile(launch, "index_select", (
         _op("query",BF,"[rows,64,128]"),_op("weights",FP,"[rows,64]"),_op("cache",U,"[pool_tokens,132]"),
         _op("positions",I,"[rows]"),_op("sequence_ids",I,"[rows]"),_op("pages",I,"[sequences,table_stride]"),
         _op("logits",FP,f"[rows,{SELECT_CHUNK}]","scratch"),_op("prefix",I,"[rows]","scratch"),
@@ -6677,13 +7253,14 @@ def compile_ernie55_index_select_aot(*, max_rows, max_context):
         _op("values_alt",FP,"[rows,2048]","scratch"),_op("indices_alt",I,"[rows,2048]","scratch"),
         _op("selected",I,"[rows,2176]","out"),_op("lengths",I,"[rows]","out")),
         geometry={"heads":64,"page_rows":PAGE,"topk":TOPK,"window":WINDOW,"union":UNION,
-                  "max_rows":max_rows,"max_context":max_context,"smem_candidates":launch.candidates,
+                  "max_rows":max_rows,"max_context":max_context,"smem_candidates":inner.candidates,
                   "score_chunk":SELECT_CHUNK,"deterministic":True,"carry_banks":2},
-        key=("chunk_fold_v2",max_rows,max_context,SELECT_CHUNK,launch.candidates),
+        key=("chunk_fold_v2",max_rows,max_context,SELECT_CHUNK,inner.candidates),
         scalars=("rows","width","table_stride"),
         scratch={"logits":lambda rows:max_rows*SELECT_CHUNK*4,"prefix":lambda rows:max_rows*4,
                  "values":lambda rows:max_rows*TOPK*4,"indices":lambda rows:max_rows*TOPK*4,
-                 "values_alt":lambda rows:max_rows*TOPK*4,"indices_alt":lambda rows:max_rows*TOPK*4})
+                 "values_alt":lambda rows:max_rows*TOPK*4,"indices_alt":lambda rows:max_rows*TOPK*4},
+        live_rows=live_rows)
 
 
 def compile_ernie55_mla_attention_aot(
@@ -6692,7 +7269,9 @@ def compile_ernie55_mla_attention_aot(
     _max_splits: int | None = None,
     _split_chunk: int | None = None,
     _partial_fmt: str | None = None,
+    live_rows: bool = False,
 ):
+    _validate_live_rows(live_rows)
     kind = canonical_mla_kv_cache(kind)
     layout, dtype, shape = _cache_kind(kind)
     max_splits = DEFAULT_MLA_MAX_SPLITS if _max_splits is None else int(_max_splits)
@@ -6717,19 +7296,21 @@ def compile_ernie55_mla_attention_aot(
     }
     if max_splits > 1:
         per_row, _, _ = scratch_per_row_bytes(HEADS, 512, max_splits, partial_fmt)
-        launcher = _AttentionLaunch(
+        inner = _AttentionLaunch(
             layout,
             max_splits=max_splits,
             split_chunk=split_chunk,
             partial_fmt=partial_fmt,
         )
+        launcher = _AttentionLaunchLive(inner) if live_rows else inner
         operands = base_operands + (Operand("scratch", U, "[scratch_bytes]", "scratch"),)
         scalars = ("rows", "device_sm_count")
         geometry["partial_fmt"] = partial_fmt
         geometry["runtime_sm_count"] = True
         scratch = {"scratch": lambda rows, pr=per_row: int(rows) * pr}
     else:
-        launcher = _AttentionDirectLaunch(layout)
+        inner = _AttentionDirectLaunch(layout)
+        launcher = _AttentionDirectLaunchLive(inner) if live_rows else inner
         operands = base_operands
         scalars = ("rows",)
         geometry["runtime_sm_count"] = False
@@ -6743,21 +7324,29 @@ def compile_ernie55_mla_attention_aot(
         key=(kind, *extra_key),
         scalars=scalars,
         scratch=scratch,
+        live_rows=live_rows,
     )
 
 
-def compile_ernie55_mla_uv_aot():
-    return _compile(_UV(),"mla_uv",(_op("latent",BF,"[rows,64,512]"),_op("w_uv",BF,"[64,256,512]"),
-        _op("out",BF,"[rows,64,256]","out")),geometry={"heads":64,"latent":512,"value":256})
+def compile_ernie55_mla_uv_aot(*, live_rows: bool = False):
+    _validate_live_rows(live_rows)
+    inner = _UV()
+    launch = _UVLive(inner) if live_rows else inner
+    return _compile(launch, "mla_uv", (_op("latent",BF,"[rows,64,512]"),_op("w_uv",BF,"[64,256,512]"),
+        _op("out",BF,"[rows,64,256]","out")),geometry={"heads":64,"latent":512,"value":256},
+        live_rows=live_rows)
 
 
-def compile_ernie55_hca_query_aot(*, heads):
+def compile_ernie55_hca_query_aot(*, heads, live_rows: bool = False):
+    _validate_live_rows(live_rows)
     if heads not in (32,64):
         raise ValueError("HCA heads must be 32 or 64")
-    return _compile(_HcaQuery(heads),f"hca_query_h{heads}",(
+    inner = _HcaQuery(heads)
+    launch = _HcaQueryLive(inner) if live_rows else inner
+    return _compile(launch, f"hca_query_h{heads}", (
         _op("raw",BF,f"[rows,{heads},512]"),_op("positions",I,"[rows]"),
         _op("phase",FP,"[positions,64]"),_op("query",BF,f"[rows,{heads},512]","out")),
-        geometry={"heads":heads,"dim":512,"eps":EPS,"rope":64},key=(heads,))
+        geometry={"heads":heads,"dim":512,"eps":EPS,"rope":64},key=(heads,), live_rows=live_rows)
 
 
 class _IndexProject:
@@ -6777,6 +7366,20 @@ class _IndexProject:
                                       o_row=64, o_batch=64, compute_warps=4, tile_n=64, num_stages=4)
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, q_c: cute.Pointer, w_iq: cute.Pointer,
+                w_ik: cute.Pointer, w_iw: cute.Pointer, iq: cute.Pointer,
+                ik: cute.Pointer, iw: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if rows <= Int32(64):
+            self.iq_dec(q_c, w_iq, iq, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.ik_dec(x, w_ik, ik, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.iw_dec(x, w_iw, iw, rows, stream, live_rows_ptr=live_rows_ptr)
+        else:
+            self.iq_pre(q_c, w_iq, iq, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.ik_pre(x, w_ik, ik, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.iw_pre(x, w_iw, iw, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, q_c: cute.Pointer, w_iq: cute.Pointer,
                  w_ik: cute.Pointer, w_iw: cute.Pointer, iq: cute.Pointer,
                  ik: cute.Pointer, iw: cute.Pointer, rows: Int32, stream: cuda.CUstream):
@@ -6790,16 +7393,36 @@ class _IndexProject:
             self.iw_pre(x, w_iw, iw, rows, stream)
 
 
-def compile_ernie55_index_project_aot():
-    return _compile(_IndexProject(),"index_project",(
+class _IndexProjectLive:
+    def __init__(self, inner: _IndexProject):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, q_c: cute.Pointer, w_iq: cute.Pointer,
+                 w_ik: cute.Pointer, w_iw: cute.Pointer, iq: cute.Pointer,
+                 ik: cute.Pointer, iw: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(x, q_c, w_iq, w_ik, w_iw, iq, ik, iw, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
+def compile_ernie55_index_project_aot(*, live_rows: bool = False):
+    _validate_live_rows(live_rows)
+    inner = _IndexProject()
+    launch = _IndexProjectLive(inner) if live_rows else inner
+    return _compile(launch, "index_project", (
         _op("x",BF,"[rows,4096]"),_op("q_c",BF,"[rows,1024]"),
         _op("w_iq",BF,"[8192,1024]"),_op("w_ik",BF,"[128,4096]"),_op("w_iw",BF,"[64,4096]"),
         _op("iq",BF,"[rows,64,128]","out"),_op("ik",BF,"[rows,128]","out"),
-        _op("iw",BF,"[rows,64]","out")),geometry={"heads":64,"head_dim":128,"hidden":4096,"q_rank":1024})
+        _op("iw",BF,"[rows,64]","out")),geometry={"heads":64,"head_dim":128,"hidden":4096,"q_rank":1024},
+        live_rows=live_rows)
 
 
-def compile_ernie55_mla_phase_aot():
+def compile_ernie55_mla_phase_aot(*, live_rows: bool = False):
     """Plain target MLA/DSA 8e6 table (same frequencies, different pair layouts)."""
+    _validate_live_rows(live_rows)
+    if live_rows:
+        raise ValueError("ernie55_mla_phase is load-time only and does not support live_rows")
     from .ernie55_output import _Phase
     return _compile(_Phase(True),"mla_phase",(_op("phase",FP,"[positions,64]","out"),),
         scalars=("positions",),geometry={"theta":8000000,"rope":64,"mode":"plain"})

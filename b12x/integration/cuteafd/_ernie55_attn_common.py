@@ -38,6 +38,7 @@ from b12x.attention.dense_mla._math import (
     u8x4_zps_word_to_neg_half2x2,
 )
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
+from ._live_rows import load_live_rows
 
 _LN2 = math.log(2.0)
 _LOG2E = math.log2(math.e)
@@ -1315,6 +1316,35 @@ class Ernie55SplitMerge:
             raise ValueError(f"Ernie55SplitMerge expects heads % {self.heads_per_cta} == 0, got {self.heads}")
 
     @cute.jit
+    def _launch(
+        self,
+        acc_part: cute.Pointer,
+        lse_part: cute.Pointer,
+        meta_len_or_pos: cute.Pointer,
+        sink: cute.Pointer,
+        out: cute.Pointer,
+        lse: cute.Pointer,
+        rows: Int32,
+        device_sm_count: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(acc_part, lse_part, meta_len_or_pos, sink, out, lse, device_sm_count).launch(
+                grid=(rows, self.heads // self.heads_per_cta, 1),
+                block=(self.heads_per_cta * 32, 1, 1),
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                acc_part, lse_part, meta_len_or_pos, sink, out, lse, device_sm_count, rows, live_rows_ptr
+            ).launch(
+                grid=(rows, self.heads // self.heads_per_cta, 1),
+                block=(self.heads_per_cta * 32, 1, 1),
+                stream=stream,
+            )
+
+    @cute.jit
     def __call__(
         self,
         acc_part: cute.Pointer,
@@ -1343,11 +1373,16 @@ class Ernie55SplitMerge:
         out: cute.Pointer,
         lse: cute.Pointer,
         device_sm_count: Int32,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
         warp_id = tid >> Int32(5)
         row = Int32(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         head = Int32(cute.arch.block_idx()[1]) * Int32(self.heads_per_cta) + warp_id
         row64 = Int64(row)
 

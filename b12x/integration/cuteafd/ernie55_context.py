@@ -4,16 +4,18 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64
 
+from b12x.attention.dense_mla._forward import _exit_thread
 from .ernie55_mla_dsa import (
     BF, FP, I, U, HEADS, PAGE, TOPK, UNION, WINDOW, SELECT_CHUNK,
     DEFAULT_MLA_MAX_SPLITS, DEFAULT_MLA_SPLIT_CHUNK, DEFAULT_MLA_PARTIAL_FMT,
     _SELECT_SUPER_CHUNK, _SELECT_BAND_CAP, _SELECT_EXTRA_CAP, _Attention, _Select,
-    _cache_kind, _compile, _op, canonical_mla_kv_cache, mla_kv_cache_tag,
+    _cache_kind, _compile, _op, _validate_live_rows, canonical_mla_kv_cache, mla_kv_cache_tag,
     ld_global_nc_f32, st_global_f32, ld_global_nc_u32, st_global_u32, ld_global_nc_v4_u32, st_global_v4_u32,
     fmax_f32, ballot_sync, popc_u32, lanemask_lt, Ernie55SplitMerge, scratch_per_row_bytes,
 )
 from ._common import Operand
-from .context_split import _Combine
+from ._live_rows import load_live_rows
+from .context_split import _Combine, _CombineLive
 
 
 @cute.jit
@@ -26,6 +28,19 @@ def _copy_words(src: Int64, dst: Int64, size: Int32, tid: Int32, threads: Int32)
 
 class _Scatter:
     @cute.jit
+    def _launch(self, packed_mla: cute.Pointer, packed_index: cute.Pointer, slots: cute.Pointer,
+                mla0: cute.Pointer, mla1: cute.Pointer, idx0: cute.Pointer, idx1: cute.Pointer,
+                rows: Int32, mla_record_bytes: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(packed_mla, packed_index, slots, mla0, mla1, idx0, idx1,
+                        mla_record_bytes).launch(grid=(rows, 1, 1), block=(128, 1, 1), stream=stream)
+        else:
+            self.kernel(packed_mla, packed_index, slots, mla0, mla1, idx0, idx1,
+                        mla_record_bytes, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, packed_mla: cute.Pointer, packed_index: cute.Pointer, slots: cute.Pointer,
                  mla0: cute.Pointer, mla1: cute.Pointer, idx0: cute.Pointer, idx1: cute.Pointer,
                  rows: Int32, mla_record_bytes: Int32, stream: cuda.CUstream):
@@ -35,8 +50,12 @@ class _Scatter:
     @cute.kernel
     def kernel(self, packed_mla: cute.Pointer, packed_index: cute.Pointer, slots: cute.Pointer,
                mla0: cute.Pointer, mla1: cute.Pointer, idx0: cute.Pointer, idx1: cute.Pointer,
-               record_bytes: Int32):
+               record_bytes: Int32,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         slot = Int64(slots[row])
         if slot >= Int64(0):
@@ -48,6 +67,18 @@ class _Scatter:
                         mla + local * Int64(record_bytes), record_bytes, tid, Int32(128))
             _copy_words(Int64(packed_index.toint()) + row * Int64(132),
                         idx + local * Int64(132), Int32(132), tid, Int32(128))
+
+
+class _ScatterLive:
+    def __init__(self, inner: _Scatter):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, packed_mla: cute.Pointer, packed_index: cute.Pointer, slots: cute.Pointer,
+                 mla0: cute.Pointer, mla1: cute.Pointer, idx0: cute.Pointer, idx1: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, mla_record_bytes: Int32, stream: cuda.CUstream):
+        self.inner._launch(packed_mla, packed_index, slots, mla0, mla1, idx0, idx1,
+                           rows, mla_record_bytes, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _Gather:
@@ -85,6 +116,26 @@ class _Gather:
 
 class _Score(_Select):
     @cute.jit
+    def _launch(self, query: cute.Pointer, weights: cute.Pointer, local_cache: cute.Pointer,
+                positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
+                logits: cute.Pointer, tile_bounds: cute.Pointer, values_alt: cute.Pointer, indices_alt: cute.Pointer,
+                selected: cute.Pointer, prefix: cute.Pointer, rows: Int32, width: Int32,
+                table_stride: Int32, offset: Int32, rank: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        extent = cutlass.min(width - offset, Int32(_SELECT_SUPER_CHUNK))
+        tiles = (extent + Int32(self.DECODE_BK - 1)) // Int32(self.DECODE_BK)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.score_decode(query, weights, local_cache, positions, sequence_ids, pages,
+                              logits, tile_bounds, values_alt, indices_alt, selected, prefix,
+                              offset, extent, table_stride, rank).launch(
+                                  grid=(tiles, rows, 1), block=(128, 1, 1), stream=stream)
+        else:
+            self.score_decode(query, weights, local_cache, positions, sequence_ids, pages,
+                              logits, tile_bounds, values_alt, indices_alt, selected, prefix,
+                              offset, extent, table_stride, rank, rows, live_rows_ptr).launch(
+                                  grid=(tiles, rows, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, query: cute.Pointer, weights: cute.Pointer, local_cache: cute.Pointer,
                  positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
                  logits: cute.Pointer, tile_bounds: cute.Pointer, values_alt: cute.Pointer, indices_alt: cute.Pointer,
@@ -98,7 +149,67 @@ class _Score(_Select):
                               grid=(tiles, rows, 1), block=(128, 1, 1), stream=stream)
 
 
+class _ScoreLive:
+    def __init__(self, inner: _Score):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, weights: cute.Pointer, local_cache: cute.Pointer,
+                 positions: cute.Pointer, sequence_ids: cute.Pointer, pages: cute.Pointer,
+                 logits: cute.Pointer, tile_bounds: cute.Pointer, values_alt: cute.Pointer, indices_alt: cute.Pointer,
+                 selected: cute.Pointer, prefix: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, width: Int32, table_stride: Int32, offset: Int32, rank: Int32,
+                 stream: cuda.CUstream):
+        self.inner._launch(query, weights, local_cache, positions, sequence_ids, pages,
+                           logits, tile_bounds, values_alt, indices_alt, selected, prefix,
+                           rows, width, table_stride, offset, rank, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
 class _Fold(_Select):
+    @cute.jit
+    def _launch(self, query: cute.Pointer, weights: cute.Pointer, cache0: cute.Pointer,
+                cache1: cute.Pointer, positions: cute.Pointer, sequence_ids: cute.Pointer,
+                pages: cute.Pointer, logits: cute.Pointer, tile_bounds: cute.Pointer, prefix: cute.Pointer,
+                values: cute.Pointer, indices: cute.Pointer, values_alt: cute.Pointer,
+                indices_alt: cute.Pointer, selected: cute.Pointer, lengths: cute.Pointer,
+                rows: Int32, width: Int32, table_stride: Int32, offset: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        extent = cutlass.min(width - offset, Int32(_SELECT_SUPER_CHUNK))
+        if cutlass.const_expr(live_rows_ptr is None):
+            if offset == Int32(0):
+                self.seed_select_8k(query, weights, cache0, sequence_ids, pages, logits,
+                                    values_alt, indices_alt, selected, prefix, values, indices,
+                                    extent, width, table_stride, Int32(self.DECODE_BK), cache1, tile_bounds).launch(
+                                        grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)
+            else:
+                self.update_bound(tile_bounds, prefix, selected, offset, extent).launch(
+                    grid=(rows, 1, 1), block=(32, 1, 1), stream=stream)
+                self.fold_chunk_8k(query, weights, cache0, sequence_ids, pages, logits,
+                                   values_alt, indices_alt, selected, prefix, values, indices, offset,
+                                   extent, width, table_stride, cache1).launch(grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)
+            if offset + extent == width:
+                self.union_sorted(positions, sequence_ids, pages, indices, selected, lengths,
+                                  table_stride).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        else:
+            if offset == Int32(0):
+                self.seed_select_8k(query, weights, cache0, sequence_ids, pages, logits,
+                                    values_alt, indices_alt, selected, prefix, values, indices,
+                                    extent, width, table_stride, Int32(self.DECODE_BK), cache1, tile_bounds,
+                                    rows, live_rows_ptr).launch(
+                                        grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)
+            else:
+                self.update_bound(tile_bounds, prefix, selected, offset, extent, rows, live_rows_ptr).launch(
+                    grid=(rows, 1, 1), block=(32, 1, 1), stream=stream)
+                self.fold_chunk_8k(query, weights, cache0, sequence_ids, pages, logits,
+                                   values_alt, indices_alt, selected, prefix, values, indices, offset,
+                                   extent, width, table_stride, cache1, rows, live_rows_ptr).launch(
+                                       grid=(rows, 1, 1), block=(512, 1, 1), stream=stream)
+            if offset + extent == width:
+                self.union_sorted(positions, sequence_ids, pages, indices, selected, lengths,
+                                  table_stride, rows, live_rows_ptr).launch(
+                                      grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+
     @cute.jit
     def __call__(self, query: cute.Pointer, weights: cute.Pointer, cache0: cute.Pointer,
                  cache1: cute.Pointer, positions: cute.Pointer, sequence_ids: cute.Pointer,
@@ -124,8 +235,12 @@ class _Fold(_Select):
 
     @cute.kernel
     def update_bound(self, tile_bounds: cute.Pointer, prefix: cute.Pointer, selected: cute.Pointer,
-                     offset: Int32, extent: Int32):
+                     offset: Int32, extent: Int32,
+                     rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         lane = Int32(cute.arch.thread_idx()[0])
         live = cutlass.min(Int32(prefix[row]) - offset, extent)
         if live > Int32(0):
@@ -145,7 +260,38 @@ class _Fold(_Select):
                 st_global_f32(address, fmax_f32(ld_global_nc_f32(address), bound))
 
 
+class _FoldLive:
+    def __init__(self, inner: _Fold):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, weights: cute.Pointer, cache0: cute.Pointer,
+                 cache1: cute.Pointer, positions: cute.Pointer, sequence_ids: cute.Pointer,
+                 pages: cute.Pointer, logits: cute.Pointer, tile_bounds: cute.Pointer, prefix: cute.Pointer,
+                 values: cute.Pointer, indices: cute.Pointer, values_alt: cute.Pointer,
+                 indices_alt: cute.Pointer, selected: cute.Pointer, lengths: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, width: Int32, table_stride: Int32,
+                 offset: Int32, stream: cuda.CUstream):
+        self.inner._launch(query, weights, cache0, cache1, positions, sequence_ids, pages,
+                           logits, tile_bounds, prefix, values, indices, values_alt, indices_alt,
+                           selected, lengths, rows, width, table_stride, offset, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
 class _Partition:
+    @cute.jit
+    def _launch(self, selected: cute.Pointer, lengths: cute.Pointer,
+                selected0: cute.Pointer, lengths0: cute.Pointer, selected1: cute.Pointer,
+                lengths1: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(selected, lengths, selected0, lengths0, selected1, lengths1).launch(
+                grid=(rows, 2, 1), block=(32, 1, 1), stream=stream)
+        else:
+            self.kernel(selected, lengths, selected0, lengths0, selected1, lengths1,
+                        rows, live_rows_ptr).launch(
+                grid=(rows, 2, 1), block=(32, 1, 1), stream=stream)
+
     @cute.jit
     def __call__(self, selected: cute.Pointer, lengths: cute.Pointer,
                  selected0: cute.Pointer, lengths0: cute.Pointer, selected1: cute.Pointer,
@@ -155,8 +301,12 @@ class _Partition:
 
     @cute.kernel
     def kernel(self, selected: cute.Pointer, lengths: cute.Pointer,
-               selected0: cute.Pointer, lengths0: cute.Pointer, selected1: cute.Pointer, lengths1: cute.Pointer):
+               selected0: cute.Pointer, lengths0: cute.Pointer, selected1: cute.Pointer, lengths1: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         r, rank, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(r) >= load_live_rows(rows, live_rows_ptr):
+                _exit_thread()
         base = Int64(r) * Int64(UNION)
         length = Int32(lengths[Int64(r)])
         lane = Int32(cute.arch.thread_idx()[0])
@@ -184,6 +334,18 @@ class _Partition:
             col += Int32(32)
 
 
+class _PartitionLive:
+    def __init__(self, inner: _Partition):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, selected: cute.Pointer, lengths: cute.Pointer,
+                 selected0: cute.Pointer, lengths0: cute.Pointer, selected1: cute.Pointer,
+                 lengths1: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(selected, lengths, selected0, lengths0, selected1, lengths1,
+                           rows, stream, live_rows_ptr=live_rows_ptr)
+
+
 class _Partial:
     def __init__(self, layout):
         self.attn = _Attention(layout, sinkless=True)
@@ -191,6 +353,20 @@ class _Partial:
                                        split_chunk=DEFAULT_MLA_SPLIT_CHUNK, is_hca=False,
                                        partial_fmt=DEFAULT_MLA_PARTIAL_FMT, sinkless=True)
         _, self.acc_bytes, _ = scratch_per_row_bytes(HEADS, 512, DEFAULT_MLA_MAX_SPLITS, DEFAULT_MLA_PARTIAL_FMT)
+
+    @cute.jit
+    def _launch(self, query: cute.Pointer, cache: cute.Pointer, selected: cute.Pointer,
+                lengths: cute.Pointer, latent: cute.Pointer, lse: cute.Pointer, scratch: cute.Pointer,
+                rows: Int32, device_sm_count: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        base = Int64(scratch.toint())
+        acc = cute.make_ptr(Float32, base, cute.AddressSpace.gmem, assumed_align=16)
+        stats = cute.make_ptr(Float32, base + Int64(rows) * Int64(self.acc_bytes), cute.AddressSpace.gmem, assumed_align=16)
+        # The sink argument is eliminated statically from both kernels.
+        self.attn._launch(query, cache, selected, lengths, lse, latent, lse, acc, stats,
+                          rows, device_sm_count, stream, live_rows_ptr=live_rows_ptr)
+        self.merge._launch(acc, stats, lengths, lse, latent, lse, rows, device_sm_count, stream,
+                           live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def __call__(self, query: cute.Pointer, cache: cute.Pointer, selected: cute.Pointer,
@@ -204,16 +380,35 @@ class _Partial:
         self.merge(acc, stats, lengths, lse, latent, lse, rows, device_sm_count, stream)
 
 
-def compile_ernie55_context_scatter_aot():
-    return _compile(_Scatter(), "context_scatter", (
+class _PartialLive:
+    def __init__(self, inner: _Partial):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, cache: cute.Pointer, selected: cute.Pointer,
+                 lengths: cute.Pointer, latent: cute.Pointer, lse: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, device_sm_count: Int32, stream: cuda.CUstream):
+        self.inner._launch(query, cache, selected, lengths, latent, lse, scratch,
+                           rows, device_sm_count, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_ernie55_context_scatter_aot(*, live_rows: bool = False):
+    _validate_live_rows(live_rows)
+    inner = _Scatter()
+    launch = _ScatterLive(inner) if live_rows else inner
+    return _compile(launch, "context_scatter", (
         _op("packed_mla", U, "[rows,mla_record_bytes]"), _op("packed_index", U, "[rows,132]"),
         _op("slots", I, "[rows]"), _op("mla0", U, "[local_tokens,mla_record_bytes]", "inout"),
         _op("mla1", U, "[local_tokens,mla_record_bytes]", "inout"),
         _op("idx0", U, "[local_tokens,132]", "inout"), _op("idx1", U, "[local_tokens,132]", "inout")),
-        scalars=("rows", "mla_record_bytes"), geometry={"page_rows": PAGE, "index_record_bytes": 132})
+        scalars=("rows", "mla_record_bytes"), geometry={"page_rows": PAGE, "index_record_bytes": 132},
+        live_rows=live_rows)
 
 
-def compile_ernie55_context_gather_aot():
+def compile_ernie55_context_gather_aot(*, live_rows: bool = False):
+    _validate_live_rows(live_rows)
+    if live_rows:
+        raise ValueError("ernie55_context_gather is page-staged prefill only and does not support live_rows")
     return _compile(_Gather(), "context_gather", (
         Operand("mla0", U, "[local_tokens,record_bytes]"), Operand("mla1", U, "[local_tokens,record_bytes]"),
         Operand("idx0", U, "[local_tokens,132]"), Operand("idx1", U, "[local_tokens,132]"),
@@ -228,8 +423,11 @@ def _selector_geometry():
             "max_rows": 64, "index_record_bytes": 132, "band_cap": _SELECT_BAND_CAP, "extra_cap": _SELECT_EXTRA_CAP}
 
 
-def compile_ernie55_context_score_aot():
-    return _compile(_Score(parity=True), "context_score", (
+def compile_ernie55_context_score_aot(*, live_rows: bool = False):
+    _validate_live_rows(live_rows)
+    inner = _Score(parity=True)
+    launch = _ScoreLive(inner) if live_rows else inner
+    return _compile(launch, "context_score", (
         _op("query", BF, "[rows,64,128]"), _op("weights", FP, "[rows,64]"),
         _op("local_cache", U, "[local_tokens,132]"), _op("positions", I, "[rows]"),
         _op("sequence_ids", I, "[rows]"), _op("pages", I, "[sequences,table_stride]"),
@@ -237,11 +435,15 @@ def compile_ernie55_context_score_aot():
         _op("values_alt", FP, "[rows,2048]", "inout"),
         _op("indices_alt", I, "[rows,2048]", "inout"), _op("selected", I, "[rows,2176]", "inout"),
         _op("prefix", I, "[rows]", "inout")),
-        scalars=("rows", "width", "table_stride", "offset", "rank"), geometry=_selector_geometry())
+        scalars=("rows", "width", "table_stride", "offset", "rank"), geometry=_selector_geometry(),
+        live_rows=live_rows)
 
 
-def compile_ernie55_context_fold_aot():
-    return _compile(_Fold(parity=True), "context_fold", (
+def compile_ernie55_context_fold_aot(*, live_rows: bool = False):
+    _validate_live_rows(live_rows)
+    inner = _Fold(parity=True)
+    launch = _FoldLive(inner) if live_rows else inner
+    return _compile(launch, "context_fold", (
         _op("query", BF, "[rows,64,128]"), _op("weights", FP, "[rows,64]"),
         _op("cache0", U, "[local_tokens,132]"), _op("cache1", U, "[local_tokens,132]"),
         _op("positions", I, "[rows]"), _op("sequence_ids", I, "[rows]"),
@@ -251,34 +453,44 @@ def compile_ernie55_context_fold_aot():
         _op("indices", I, "[rows,2048]", "inout"), _op("values_alt", FP, "[rows,2048]", "inout"),
         _op("indices_alt", I, "[rows,2048]", "inout"), _op("selected", I, "[rows,2176]", "inout"),
         _op("lengths", I, "[rows]", "out")),
-        scalars=("rows", "width", "table_stride", "offset"), geometry=_selector_geometry())
+        scalars=("rows", "width", "table_stride", "offset"), geometry=_selector_geometry(),
+        live_rows=live_rows)
 
 
-def compile_ernie55_context_partition_aot():
-    return _compile(_Partition(), "context_partition", (
+def compile_ernie55_context_partition_aot(*, live_rows: bool = False):
+    _validate_live_rows(live_rows)
+    inner = _Partition()
+    launch = _PartitionLive(inner) if live_rows else inner
+    return _compile(launch, "context_partition", (
         _op("selected", I, "[rows,2176]"), _op("lengths", I, "[rows]"),
         _op("selected0", I, "[rows,2176]", "out"), _op("lengths0", I, "[rows]", "out"),
         _op("selected1", I, "[rows,2176]", "out"), _op("lengths1", I, "[rows]", "out")),
-        geometry={"page_rows": PAGE, "union": UNION})
+        geometry={"page_rows": PAGE, "union": UNION}, live_rows=live_rows)
 
 
-def compile_ernie55_context_partial_aot(*, kind):
+def compile_ernie55_context_partial_aot(*, kind, live_rows: bool = False):
+    _validate_live_rows(live_rows)
     kind = canonical_mla_kv_cache(kind)
     layout, dtype, shape = _cache_kind(kind)
     per_row, _, _ = scratch_per_row_bytes(HEADS, 512, DEFAULT_MLA_MAX_SPLITS, DEFAULT_MLA_PARTIAL_FMT)
-    return _compile(_Partial(layout), "context_partial_" + mla_kv_cache_tag(layout), (
+    inner = _Partial(layout)
+    launch = _PartialLive(inner) if live_rows else inner
+    return _compile(launch, "context_partial_" + mla_kv_cache_tag(layout), (
         _op("query", BF, "[rows,64,576]"), _op("cache", dtype, shape), _op("selected", I, "[rows,2176]"),
         _op("lengths", I, "[rows]"), _op("latent", BF, "[rows,64,512]", "out"), _op("lse", FP, "[rows,64]", "out"),
         Operand("scratch", U, "[scratch_bytes]", "scratch")), scalars=("rows", "device_sm_count"),
         geometry={"heads": HEADS, "max_rows": 64, "kv_cache": kind, "record_bytes": layout.record_bytes,
                   "max_splits": DEFAULT_MLA_MAX_SPLITS, "split_chunk": DEFAULT_MLA_SPLIT_CHUNK,
                   "runtime_sm_count": True, "partial_fmt": DEFAULT_MLA_PARTIAL_FMT, "lse_base": 2, "has_sink": False},
-        key=(kind,), scratch={"scratch": lambda rows: int(rows) * per_row})
+        key=(kind,), scratch={"scratch": lambda rows: int(rows) * per_row}, live_rows=live_rows)
 
 
-def compile_ernie55_context_combine_aot():
-    return _compile(_Combine(HEADS, True), "context_combine", (
+def compile_ernie55_context_combine_aot(*, live_rows: bool = False):
+    _validate_live_rows(live_rows)
+    inner = _Combine(HEADS, True)
+    launch = _CombineLive(inner) if live_rows else inner
+    return _compile(launch, "context_combine", (
         _op("o0", BF, "[rows,64,512]"), _op("l0", FP, "[rows,64]"),
         _op("o1", BF, "[rows,64,512]"), _op("l1", FP, "[rows,64]"),
         _op("sink", FP, "[64]"), _op("out", BF, "[rows,64,512]", "out")),
-        geometry={"heads": HEADS, "has_sink": True})
+        geometry={"heads": HEADS, "has_sink": True}, live_rows=live_rows)
