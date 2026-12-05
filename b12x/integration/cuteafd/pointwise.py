@@ -390,10 +390,9 @@ class _Hy4Bf16RmsNormWide:
                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
         if cutlass.const_expr(live_rows_ptr is not None):
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
             if row >= Int64(load_live_rows(rows, live_rows_ptr)):
-                if cutlass.const_expr(self.use_pdl):
-                    if row == Int64(0):
-                        cute.arch.griddepcontrol_wait()
                 exit_thread()
         tidx = Int32(cute.arch.thread_idx()[0])
         warp = tidx >> Int32(5)
@@ -408,7 +407,8 @@ class _Hy4Bf16RmsNormWide:
         w0, w1, w2, w3 = ld_global_nc_v4_u32(w_addr + col * Int64(2))
 
         if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(live_rows_ptr is None):
+                cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
 
         row_off = (row * Int64(self.width) + col) * Int64(2)
