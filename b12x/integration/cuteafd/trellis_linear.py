@@ -140,6 +140,52 @@ def compile_trellis_linear_aot(*, input_features, output_features, bits=4,
                            scratch={"partial": lambda rows: groups*rows*s*n*4}, doc=__doc__)
 
 
+class _StaticPrefillPointers:
+    def __init__(self, g):
+        from b12x.gemm.trellis_linear._native import NativeTrellisLinear
+        self.core = NativeTrellisLinear(g)
+
+    @cute.jit
+    def __call__(self, rotated_inputs: cute.Pointer, payload: cute.Pointer,
+                 input_block_scales: cute.Pointer, output: cute.Pointer,
+                 rows: cutlass.Int32, rotation_id: cutlass.Int32,
+                 cta_limit: cutlass.Int32, stream: cuda.CUstream):
+        layout = cute.make_layout(1, stride=1)
+        self.core.call_static_prefill(
+            cute.make_tensor(rotated_inputs, layout),
+            cute.make_tensor(payload, layout),
+            cute.make_tensor(input_block_scales, layout),
+            cute.make_tensor(output, layout),
+            rows, rotation_id, cta_limit, stream)
+
+
+def compile_trellis_linear_static_aot(*, input_features, output_features, bits,
+                                      sharded_side=1, max_rows=4096):
+    """Single native MUL1 K6/K8 BF16 -> F32 schedule without split scratch.
+
+    The distinct ABI does not change the existing trellis linear programs.
+    """
+    if bits not in (6, 8):
+        raise ValueError("static native prefill requires K6 or K8")
+    g = geometry(input_features, output_features, bits=bits, codebook="mul1",
+                 sharded_side=sharded_side, rotation_count=1, max_rows=max_rows,
+                 groups=1, input_dtype="bf16")
+    k, n = input_features, output_features
+    operands = (
+        Operand("rotated_inputs", torch.int64, "[1]"),
+        Operand("payload", torch.uint8, f"[{k*n*bits//8}]"),
+        Operand("input_block_scales", torch.float16, f"[{k//128}]"),
+        Operand("output", torch.float32, f"[rows,{n}]", "out"),
+    )
+    return compile_program(
+        _StaticPrefillPointers(g), name="trellis_linear_static",
+        operands=operands, scalars=tuple(Scalar(name) for name in SCALARS),
+        key=tuple(g.values()), version=1,
+        geometry={**g, "schedule": "static_prefill_128x64",
+                  "exact_row_cap": max_rows, "decode_route_thresholds": []},
+        scratch={}, doc=__doc__)
+
+
 FUSED_SCALARS = ("rows", "cta_limit")
 
 

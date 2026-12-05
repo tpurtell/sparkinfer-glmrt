@@ -148,15 +148,17 @@ class MoePrep:
     one is reset to padding first). Tiles cover ``tile_rows`` grouped rows of
     one expert (default ``pad``); with ``chunked`` the tile table holds
     ``expert | chunk << 16`` (chunk = the tile's index inside its expert's
-    group, for compact groups cut into ``tile_rows`` chunks)."""
+    group, for compact groups cut into ``tile_rows`` chunks). With ``pair_indices``
+    the grouped map retains the full row-slot index for per-route replies."""
 
     threads = 1024
 
     def __init__(self, *, experts: int, top_k: int, pad: int, max_tiles: int, tile_rows: int | None = None,
-                 chunked: bool = False):
+                 chunked: bool = False, pair_indices: bool = False):
         self.experts, self.top_k, self.pad, self.max_tiles = int(experts), int(top_k), int(pad), int(max_tiles)
         self.tile_rows = self.pad if tile_rows is None else int(tile_rows)
         self.chunked = bool(chunked)
+        self.pair_indices = bool(pair_indices)
         if self.experts > self.threads:
             raise ValueError("MoePrep handles at most 1024 experts")
         if self.tile_rows % self.pad:
@@ -275,7 +277,7 @@ class MoePrep:
             position = Int32(-1)
             if (e >= Int32(0)) & (e < e_count):
                 position = _atomic_add_shared_i32(cursor_smem + e * Int32(4), Int32(1))
-                _set_i32(rows_at, position, p // Int32(self.top_k))
+                _set_i32(rows_at, position, p if const_expr(self.pair_indices) else p // Int32(self.top_k))
             _set_i32(pos_at, p, position)
             p = p + Int32(self.threads)
 
