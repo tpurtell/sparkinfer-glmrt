@@ -252,27 +252,33 @@ def compile_scored_index_topk_aot(g=GLM53, *, max_rows: int, max_pages: int, mod
                            scratch={"scratch": lambda rows: launch.topk.layout.nbytes}, doc=compile_scored_index_topk_aot.__doc__)
 
 
-def compile_dsa_candidate_merge_aot(*, topk: int, unit_rows: int = 64):
+def compile_dsa_candidate_merge_aot(*, topk: int, unit_rows: int = 64, live_rows: bool = False):
     """Merge disjoint shards' candidates: scores f32 and indices i32 [R,2K]
     (GPU0 first, GPU1 second), each K run already in total score order;
     out_scores/out_indices [R,K] in total score
     order; compact table [R,stride], local_slots [R,K] in ascending logical
     order (-1 padded), local_lengths [R]. Scalars: rows, table_stride, rank.
     unit_rows is 64 index records (including GLM Flash pools and V4 C4).
+    With ``live_rows=True``, appends ``live_rows_ptr`` so padded CTAs
+    ``row >= *live_rows_ptr`` exit early without reading inputs or writing
+    outputs.
     """
     if topk not in (512, 1024, 2048) or unit_rows != 64:
         raise ValueError("topk=512|1024|2048 and unit_rows=64 required")
     launch = _CandidateMerge(topk, unit_rows)
-    operands = (Operand("scores", torch.float32, f"[rows,{2*topk}]", align=4),
-                Operand("indices", torch.int32, f"[rows,{2*topk}]", align=4),
-                Operand("out_scores", torch.float32, f"[rows,{topk}]", "out", align=4),
-                Operand("out_indices", torch.int32, f"[rows,{topk}]", "out", align=4),
-                Operand("table", torch.int32, "[rows,table_stride]", align=4),
-                Operand("local_slots", torch.int32, f"[rows,{topk}]", "out", align=4),
-                Operand("local_lengths", torch.int32, "[rows]", "out", align=4))
-    return compile_program(launch, name="dsa_candidate_merge", operands=operands,
+    operands = with_live_rows((Operand("scores", torch.float32, f"[rows,{2*topk}]", align=4),
+                               Operand("indices", torch.int32, f"[rows,{2*topk}]", align=4),
+                               Operand("out_scores", torch.float32, f"[rows,{topk}]", "out", align=4),
+                               Operand("out_indices", torch.int32, f"[rows,{topk}]", "out", align=4),
+                               Operand("table", torch.int32, "[rows,table_stride]", align=4),
+                               Operand("local_slots", torch.int32, f"[rows,{topk}]", "out", align=4),
+                               Operand("local_lengths", torch.int32, "[rows]", "out", align=4)), live_rows)
+    callable_ = _CandidateMergeLive(launch) if live_rows else launch
+    return compile_program(callable_, name="dsa_candidate_merge", operands=operands,
                            scalars=(Scalar("rows"), Scalar("table_stride"), Scalar("rank")),
-                           key=(topk, unit_rows), geometry={"topk": topk, "unit_rows": unit_rows},
+                           key=(topk, unit_rows) + (("live_rows",) if live_rows else ()),
+                           geometry={"topk": topk, "unit_rows": unit_rows,
+                                     **({"live_rows": True} if live_rows else {})},
                            doc=compile_dsa_candidate_merge_aot.__doc__)
 
 
@@ -281,20 +287,39 @@ class _CandidateMerge:
         self.k, self.unit_rows = int(k), int(unit_rows)
 
     @cute.jit
+    def _launch(self, scores: cute.Pointer, indices: cute.Pointer,
+                out_scores: cute.Pointer, out_indices: cute.Pointer,
+                table: cute.Pointer, local_slots: cute.Pointer, local_lengths: cute.Pointer,
+                rows: Int32, table_stride: Int32, rank: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(scores, indices, out_scores, out_indices, table, local_slots,
+                        local_lengths, table_stride, rank).launch(
+                grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(scores, indices, out_scores, out_indices, table, local_slots,
+                        local_lengths, table_stride, rank, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, scores: cute.Pointer, indices: cute.Pointer,
                  out_scores: cute.Pointer, out_indices: cute.Pointer,
                  table: cute.Pointer, local_slots: cute.Pointer, local_lengths: cute.Pointer,
                  rows: Int32, table_stride: Int32, rank: Int32, stream: cuda.CUstream):
-        self.kernel(scores, indices, out_scores, out_indices, table, local_slots,
-                    local_lengths, table_stride, rank).launch(
-            grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        self._launch(scores, indices, out_scores, out_indices, table, local_slots,
+                     local_lengths, rows, table_stride, rank, stream)
 
     @cute.kernel
     def kernel(self, scores: cute.Pointer, indices: cute.Pointer,
                out_scores: cute.Pointer, out_indices: cute.Pointer,
                table: cute.Pointer, local_slots: cute.Pointer, local_lengths: cute.Pointer,
-               table_stride: Int32, rank: Int32):
-        tid, row = Int32(cute.arch.thread_idx()[0]), Int64(cute.arch.block_idx()[0])
+               table_stride: Int32, rank: Int32,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+        row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
+        tid = Int32(cute.arch.thread_idx()[0])
         smem = utils.SmemAllocator()
         sv = smem.allocate_tensor(Float32, cute.make_layout((self.k,)), 16)
         si = smem.allocate_tensor(Int32, cute.make_layout((self.k,)), 16)
@@ -342,21 +367,50 @@ class _CandidateMerge:
                     local_lengths[row] = i+Int32(1)
 
 
+class _CandidateMergeLive:
+    def __init__(self, launch: _CandidateMerge):
+        self.launch = launch
+
+    @cute.jit
+    def __call__(self, scores: cute.Pointer, indices: cute.Pointer,
+                 out_scores: cute.Pointer, out_indices: cute.Pointer,
+                 table: cute.Pointer, local_slots: cute.Pointer, local_lengths: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, table_stride: Int32, rank: Int32,
+                 stream: cuda.CUstream):
+        self.launch._launch(scores, indices, out_scores, out_indices, table, local_slots,
+                            local_lengths, rows, table_stride, rank, stream,
+                            live_rows_ptr=live_rows_ptr)
+
+
 class _Combine:
     def __init__(self, heads: int, sink: bool):
         self.heads, self.sink = int(heads), bool(sink)
 
     @cute.jit
+    def _launch(self, o0: cute.Pointer, l0: cute.Pointer, o1: cute.Pointer,
+                l1: cute.Pointer, sink: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(o0, l0, o1, l1, sink, out).launch(
+                grid=(rows, self.heads, 1), block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(o0, l0, o1, l1, sink, out, rows, live_rows_ptr).launch(
+                grid=(rows, self.heads, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, o0: cute.Pointer, l0: cute.Pointer, o1: cute.Pointer,
                  l1: cute.Pointer, sink: cute.Pointer, out: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        self.kernel(o0, l0, o1, l1, sink, out).launch(
-            grid=(rows, self.heads, 1), block=(256, 1, 1), stream=stream)
+        self._launch(o0, l0, o1, l1, sink, out, rows, stream)
 
     @cute.kernel
     def kernel(self, o0: cute.Pointer, l0: cute.Pointer, o1: cute.Pointer,
-               l1: cute.Pointer, sink: cute.Pointer, out: cute.Pointer):
+               l1: cute.Pointer, sink: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         lh = Int64(row) * Int64(self.heads) + Int64(head)
         a, b = Float32(l0[lh]), Float32(l1[lh])
@@ -386,23 +440,43 @@ class _Combine:
             out[off] = v.to(cutlass.BFloat16)
 
 
-def compile_lse_combine2_aot(*, heads: int, has_sink: bool = False):
+class _CombineLive:
+    def __init__(self, launch: _Combine):
+        self.launch = launch
+
+    @cute.jit
+    def __call__(self, o0: cute.Pointer, l0: cute.Pointer, o1: cute.Pointer,
+                 l1: cute.Pointer, sink: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.launch._launch(o0, l0, o1, l1, sink, out, rows, stream,
+                            live_rows_ptr=live_rows_ptr)
+
+
+def compile_lse_combine2_aot(*, heads: int, has_sink: bool = False, live_rows: bool = False):
     """o0 BF16 [R,H,512], l0 f32 [R,H], o1/l1 same, sink f32 [H]
     (ignored without has_sink), out BF16 [R,H,512]; scalar rows. LSE base2,
     sink natural-log units. Fixed GPU0 then GPU1 order; both empty -> zero.
+    With ``live_rows=True``, appends ``live_rows_ptr`` so padded CTAs
+    ``row >= *live_rows_ptr`` exit early without reading inputs or writing
+    outputs.
     """
     if heads <= 0:
         raise ValueError("heads must be positive")
-    operands = tuple(Operand(name, dtype, shape, role, align=align) for name, dtype, shape, role, align in (
+    operands = with_live_rows(tuple(Operand(name, dtype, shape, role, align=align) for name, dtype, shape, role, align in (
         ("o0", torch.bfloat16, f"[rows,{heads},512]", "in", 16),
         ("l0", torch.float32, f"[rows,{heads}]", "in", 4),
         ("o1", torch.bfloat16, f"[rows,{heads},512]", "in", 16),
         ("l1", torch.float32, f"[rows,{heads}]", "in", 4),
         ("sink", torch.float32, f"[{heads}]", "in", 4),
-        ("out", torch.bfloat16, f"[rows,{heads},512]", "out", 16)))
-    return compile_program(_Combine(heads, has_sink), name="lse_combine2", operands=operands,
-                           scalars=(Scalar("rows"),), key=(heads, has_sink),
-                           geometry={"heads": heads, "has_sink": has_sink}, doc=compile_lse_combine2_aot.__doc__)
+        ("out", torch.bfloat16, f"[rows,{heads},512]", "out", 16))), live_rows)
+    launch = _Combine(heads, has_sink)
+    callable_ = _CombineLive(launch) if live_rows else launch
+    return compile_program(callable_, name="lse_combine2", operands=operands,
+                           scalars=(Scalar("rows"),),
+                           key=(heads, has_sink) + (("live_rows",) if live_rows else ()),
+                           geometry={"heads": heads, "has_sink": has_sink,
+                                     **({"live_rows": True} if live_rows else {})},
+                           doc=compile_lse_combine2_aot.__doc__)
 
 
 class _Gather:

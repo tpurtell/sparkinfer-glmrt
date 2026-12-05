@@ -149,18 +149,23 @@ class _KdaCoreLive:
 
 def compile_kimi_kda_core_aot(g=KDAGeometry(hidden=7168, kda_heads=48), *,
                                max_rows=64, decode=True, state_dtype="float32",
-                               state_rounding="window"):
+                               state_rounding="window", live_rows: bool = False):
     """q/k/v/g are independent [rows,D] BF16 projections; f_a and b stay native.
 
     w_fab is cat(f_a,b) [128+heads,H], w_f is f_b [1,D,128]. Other operands
     are the fused norm-output KDA ABI. The replay pointer is always present;
     prefill uses spec=0 and decode supports the unchanged speculative replay.
+    With ``live_rows=True`` (decode only), appends ``live_rows_ptr`` so padded
+    rows ``>= *live_rows_ptr`` exit early without touching outputs, state, or
+    replay records; live rows with ``slot < 0`` use zero state and skip state
+    writes.
     """
     max_rows = _check_rows(max_rows)
     if not isinstance(g, KDAGeometry) or g.output_gate != "full_rank":
         raise ValueError("Kimi split KDA requires full-rank KDAGeometry")
     return compile_kda_core_aot(g, max_rows=max_rows, decode=decode,
-        state_dtype=state_dtype, state_rounding=state_rounding)
+        state_dtype=state_dtype, state_rounding=state_rounding,
+        live_rows=live_rows)
 
 
 def compile_kda_core_aot(g, *, max_rows=64, decode=True, state_dtype="float32",
