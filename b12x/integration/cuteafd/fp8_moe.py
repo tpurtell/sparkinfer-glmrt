@@ -322,10 +322,10 @@ class Fp8MoeGeometry:
             raise ValueError("unknown expert activation contract")
         # SiTU (route weight before FC2) is the Inkling contract: MXFP8 W8A8 experts always carry it,
         # and NVFP4 carries it only as the dynamic-amax W4A4 route.
-        if self.scale_convention not in ("multiplier", "divisor"):
-            raise ValueError("NVFP4 scale convention must be multiplier or divisor")
-        if self.scale_convention == "divisor" and (self.weights != "nvfp4" or self.activation == "situ"):
-            raise ValueError("divisor globals require static NVFP4 W4A4 experts")
+        if self.scale_convention not in ("multiplier", "divisor", "modelopt"):
+            raise ValueError("NVFP4 scale convention must be multiplier, divisor or modelopt")
+        if self.scale_convention != "multiplier" and (self.weights != "nvfp4" or self.activation == "situ"):
+            raise ValueError("nondefault scale conventions require static NVFP4 W4A4 experts")
         situ = self.activation == "situ"
         if self.weights == "mxfp8" and not situ:
             raise ValueError("MXFP8 experts carry the SiTU contract (route weight before FC2)")
@@ -444,6 +444,9 @@ GEOMETRIES = {
                                  swiglu_limit=10.0, weights="nvfp4", activations="a4"),
     "qwen4_nvfp4": Fp8MoeGeometry("qwen4_nvfp4", hidden=2560, experts=512, top_k=10, intermediate=640,
                                   weights="nvfp4", activations="a4"),
+    # LiquidAI's dense SwiGLU uses the fused single-expert SM120 W4A4 path.
+    "lfm3_dense_nvfp4": Fp8MoeGeometry("lfm3_dense_nvfp4", hidden=2048, experts=1, top_k=1,
+                                         intermediate=7680, weights="nvfp4", activations="a4", scale_convention="modelopt"),
     # GLM 5.3 Flash's NVFP4 dense MLPs (layers 0-2 of nvidia/GLM-5.3-Flash-NVFP4)
     # as one always-selected expert: the coordinator runs them with ids 0, weight 1.
     "glmfdense_nvfp4": Fp8MoeGeometry("glmfdense_nvfp4", hidden=4096, experts=1, top_k=1, intermediate=12288,
