@@ -249,6 +249,7 @@ class Bf16PrefillKernel:
         stream: cuda.CUstream,
         channel_scales: cute.Pointer | None = None,
         live_rows_ptr: cute.Pointer | None = None,
+        live_rows_min: Int32 | None = None,
     ):
         if const_expr(source.element_type != cutlass.BFloat16):
             raise TypeError("source must be BFloat16")
@@ -281,25 +282,48 @@ class Bf16PrefillKernel:
             num_multicast=1,
         )
         grid_m = (num_tokens + Int32(self.tile_m - 1)) // Int32(self.tile_m)
-        self.kernel(
-            tma_tensor_A,
-            tma_tensor_B,
-            output,
-            tma_atom_A,
-            tma_atom_B,
-            sA_layout,
-            sB_layout,
-            tiled_mma,
-            SharedStorage,
-            num_tokens,
-            channel_scales,
-            live_rows_ptr,
-        ).launch(
-            grid=(grid_m, self.n_tiles, self.split_k),
-            block=[self.num_threads, 1, 1],
-            stream=stream,
-            min_blocks_per_mp=1,
-        )
+        if const_expr(live_rows_ptr is None):
+            self.kernel(
+                tma_tensor_A,
+                tma_tensor_B,
+                output,
+                tma_atom_A,
+                tma_atom_B,
+                sA_layout,
+                sB_layout,
+                tiled_mma,
+                SharedStorage,
+                num_tokens,
+                channel_scales,
+                None,
+            ).launch(
+                grid=(grid_m, self.n_tiles, self.split_k),
+                block=[self.num_threads, 1, 1],
+                stream=stream,
+                min_blocks_per_mp=1,
+            )
+        else:
+            min_live = Int32(0) if const_expr(live_rows_min is None) else live_rows_min
+            self.kernel(
+                tma_tensor_A,
+                tma_tensor_B,
+                output,
+                tma_atom_A,
+                tma_atom_B,
+                sA_layout,
+                sB_layout,
+                tiled_mma,
+                SharedStorage,
+                num_tokens,
+                channel_scales,
+                live_rows_ptr,
+                min_live,
+            ).launch(
+                grid=(grid_m, self.n_tiles, self.split_k),
+                block=[self.num_threads, 1, 1],
+                stream=stream,
+                min_blocks_per_mp=1,
+            )
 
     @cute.kernel
     def kernel(
@@ -316,11 +340,15 @@ class Bf16PrefillKernel:
         num_tokens: Int32,
         channel_scales: cute.Pointer | None = None,
         live_rows_ptr: cute.Pointer | None = None,
+        live_rows_min: Int32 | None = None,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         m_tile, n_tile, block_z = cute.arch.block_idx()
         live_tokens = load_live_rows(num_tokens, live_rows_ptr)
         if const_expr(live_rows_ptr is not None):
+            if const_expr(live_rows_min is not None):
+                if live_tokens < live_rows_min:
+                    exit_thread()
             if m_tile * Int32(self.tile_m) >= live_tokens:
                 exit_thread()
         k_part = block_z if const_expr(self.split_k > 1) else Int32(0)

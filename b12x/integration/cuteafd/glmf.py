@@ -244,6 +244,21 @@ class _Fp8Switch:
             self(x, w, w_fp8, scale, out, rows, fp8_rows, stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
+    def _launch_fp8(self, x: cute.Pointer, w_fp8: cute.Pointer, scale: cute.Pointer, out: cute.Pointer,
+                    rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None,
+                    live_rows_cap: Int32 | None = None, live_rows_max: Int32 | None = None):
+        if cutlass.const_expr(self.fp8_wide is None):
+            self.fp8(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr,
+                     live_rows_cap=live_rows_cap, live_rows_max=live_rows_max)
+        else:
+            if rows <= Int32(FP8_ROWS):
+                self.fp8(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr,
+                         live_rows_cap=live_rows_cap, live_rows_max=live_rows_max)
+            else:
+                self.fp8_wide(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr,
+                              live_rows_cap=live_rows_cap, live_rows_max=live_rows_max)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, w_fp8: cute.Pointer, scale: cute.Pointer, out: cute.Pointer,
                  rows: Int32, fp8_rows: Int32, stream: cuda.CUstream,
                  live_rows_ptr: cute.Pointer | None = None):
@@ -253,16 +268,37 @@ class _Fp8Switch:
             limit = fp8_rows
             if limit > Int32(self.max_fp8_rows):
                 limit = Int32(self.max_fp8_rows)
-            if rows <= limit:
-                if cutlass.const_expr(self.fp8_wide is None):
-                    self.fp8(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
+            if cutlass.const_expr(live_rows_ptr is None):
+                if rows <= limit:
+                    self._launch_fp8(x, w_fp8, scale, out, rows, stream)
                 else:
-                    if rows <= Int32(FP8_ROWS):
-                        self.fp8(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
-                    else:
-                        self.fp8_wide(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
+                    self.bf16(x, w, out, rows, stream)
             else:
-                self.bf16(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
+                # Single call site per branch so CuTe DSL emits each GPU kernel once.
+                # When 0 < limit < rows, both routes launch with disjoint device-side
+                # live_rows guards to preserve exact-row precision under CUDA graph capture.
+                run_fp8 = Int32(0)
+                fp8_launch_rows = rows
+                fp8_max_live = rows
+                run_bf16 = Int32(0)
+                bf16_min_live = Int32(0)
+                if rows <= limit:
+                    run_fp8 = Int32(1)
+                elif limit <= Int32(0):
+                    run_bf16 = Int32(1)
+                else:
+                    run_fp8 = Int32(1)
+                    fp8_launch_rows = limit
+                    fp8_max_live = limit
+                    run_bf16 = Int32(1)
+                    bf16_min_live = limit + Int32(1)
+                if run_fp8 != Int32(0):
+                    self._launch_fp8(x, w_fp8, scale, out, fp8_launch_rows, stream,
+                                     live_rows_ptr=live_rows_ptr, live_rows_cap=rows,
+                                     live_rows_max=fp8_max_live)
+                if run_bf16 != Int32(0):
+                    self.bf16(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr,
+                              live_rows_min=bf16_min_live)
 
 
 # Most rows a decode program runs through the thin FP8 GEMV tile. One definition in
@@ -693,6 +729,8 @@ class _Kda:
             self.recurrent(_ptr(bf16, qkv_off), _ptr(bf16, fg_off), b_raw, a_log, dt_bias, state, slots,
                            _ptr(bf16, o_off), replay, spec, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
+            if cutlass.const_expr(live_rows_ptr is not None):
+                raise ValueError("_Kda chunked prefill route does not support live_rows_ptr")
             if rows > Int32(CHUNKED_MIN_ROWS):
                 self.chunked(_ptr(bf16, qkv_off), _ptr(bf16, fg_off), b_raw, a_log, dt_bias, state, slots,
                              _ptr(bf16, o_off), y_off + _align_i64(m * Int64(2 * d)), 3 * d,

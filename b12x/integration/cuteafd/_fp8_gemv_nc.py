@@ -317,15 +317,28 @@ class NcMmaFp8Gemv(MmaFp8Gemv):
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, scale: cute.Pointer, out: cute.Pointer,
-                 rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
-        if const_expr(self.multi_m_grid):
-            cta_rows = 16 * self.m_tiles
-            grid_m = (rows + Int32(cta_rows - 1)) // Int32(cta_rows)
-            self.kernel(x, w, scale, out, rows, live_rows_ptr).launch(
-                grid=(grid_m, self.n // self.cols, 1), block=(32 * self.warps, 1, 1), stream=stream)
+                 rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None,
+                 live_rows_cap: Int32 | None = None, live_rows_max: Int32 | None = None):
+        if const_expr(live_rows_ptr is None):
+            if const_expr(self.multi_m_grid):
+                cta_rows = 16 * self.m_tiles
+                grid_m = (rows + Int32(cta_rows - 1)) // Int32(cta_rows)
+                self.kernel(x, w, scale, out, rows).launch(
+                    grid=(grid_m, self.n // self.cols, 1), block=(32 * self.warps, 1, 1), stream=stream)
+            else:
+                self.kernel(x, w, scale, out, rows).launch(
+                    grid=(self.n // self.cols, 1, 1), block=(32 * self.warps, 1, 1), stream=stream)
         else:
-            self.kernel(x, w, scale, out, rows, live_rows_ptr).launch(
-                grid=(self.n // self.cols, 1, 1), block=(32 * self.warps, 1, 1), stream=stream)
+            cap = rows if const_expr(live_rows_cap is None) else live_rows_cap
+            max_live = cap if const_expr(live_rows_max is None) else live_rows_max
+            if const_expr(self.multi_m_grid):
+                cta_rows = 16 * self.m_tiles
+                grid_m = (rows + Int32(cta_rows - 1)) // Int32(cta_rows)
+                self.kernel(x, w, scale, out, rows, live_rows_ptr, cap, max_live).launch(
+                    grid=(grid_m, self.n // self.cols, 1), block=(32 * self.warps, 1, 1), stream=stream)
+            else:
+                self.kernel(x, w, scale, out, rows, live_rows_ptr, cap, max_live).launch(
+                    grid=(self.n // self.cols, 1, 1), block=(32 * self.warps, 1, 1), stream=stream)
 
     @cute.jit
     def _load_chunk_v4(self, dest: cute.Tensor, w_row: Int64, k_off: Int64):
@@ -344,11 +357,64 @@ class NcMmaFp8Gemv(MmaFp8Gemv):
             s_dest[si] = _ld_f32_se(base + Int64(si) * s_gi)
 
     @cute.jit
+    def _consume_m_tile(self, acc: cute.Tensor, xa_a: cute.Tensor, xa_b: cute.Tensor,
+                        bw: cute.Tensor, x_k_ptr: Int64, d_lo: cute.Tensor, d_hi: cute.Tensor,
+                        mt: cutlass.Constexpr, live_tiles: Int32, gate_tiles: cutlass.Constexpr):
+        for t in cutlass.range_constexpr(2):
+            for gi in cutlass.range_constexpr(self.groups):
+                f = 4 * (mt * self.groups + gi)
+                d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                    acc[f], acc[f + 1], acc[f + 2], acc[f + 3],
+                    xa_a[2 * t], xa_a[4 + 2 * t], xa_a[2 * t + 1], xa_a[4 + 2 * t + 1],
+                    bw[8 * gi + 2 * t], bw[8 * gi + 2 * t + 1])
+                acc[f] = d0
+                acc[f + 1] = d1
+                acc[f + 2] = d2
+                acc[f + 3] = d3
+        if const_expr(mt + 1 < self.m_tiles):
+            if const_expr(not gate_tiles):
+                nlo0, nlo1, nlo2, nlo3 = _ld_cached_v4_u32off0(x_k_ptr, d_lo[mt + 1])
+                nhi0, nhi1, nhi2, nhi3 = _ld_cached_v4_u32off0(x_k_ptr, d_hi[mt + 1])
+                xa_a[0], xa_a[1], xa_a[2], xa_a[3] = nlo0, nlo1, nlo2, nlo3
+                xa_a[4], xa_a[5], xa_a[6], xa_a[7] = nhi0, nhi1, nhi2, nhi3
+            else:
+                if Int32(mt + 1) < live_tiles:
+                    nlo0, nlo1, nlo2, nlo3 = _ld_cached_v4_u32off0(x_k_ptr, d_lo[mt + 1])
+                    nhi0, nhi1, nhi2, nhi3 = _ld_cached_v4_u32off0(x_k_ptr, d_hi[mt + 1])
+                    xa_a[0], xa_a[1], xa_a[2], xa_a[3] = nlo0, nlo1, nlo2, nlo3
+                    xa_a[4], xa_a[5], xa_a[6], xa_a[7] = nhi0, nhi1, nhi2, nhi3
+        for t in cutlass.range_constexpr(2):
+            t_idx = t + 2
+            for gi in cutlass.range_constexpr(self.groups):
+                f = 4 * (mt * self.groups + gi)
+                d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                    acc[f], acc[f + 1], acc[f + 2], acc[f + 3],
+                    xa_b[2 * t], xa_b[4 + 2 * t], xa_b[2 * t + 1], xa_b[4 + 2 * t + 1],
+                    bw[8 * gi + 2 * t_idx], bw[8 * gi + 2 * t_idx + 1])
+                acc[f] = d0
+                acc[f + 1] = d1
+                acc[f + 2] = d2
+                acc[f + 3] = d3
+        if const_expr(mt + 1 < self.m_tiles):
+            if const_expr(not gate_tiles):
+                nlo4, nlo5, nlo6, nlo7 = _ld_cached_v4_u32off16(x_k_ptr, d_lo[mt + 1])
+                nhi4, nhi5, nhi6, nhi7 = _ld_cached_v4_u32off16(x_k_ptr, d_hi[mt + 1])
+                xa_b[0], xa_b[1], xa_b[2], xa_b[3] = nlo4, nlo5, nlo6, nlo7
+                xa_b[4], xa_b[5], xa_b[6], xa_b[7] = nhi4, nhi5, nhi6, nhi7
+            else:
+                if Int32(mt + 1) < live_tiles:
+                    nlo4, nlo5, nlo6, nlo7 = _ld_cached_v4_u32off16(x_k_ptr, d_lo[mt + 1])
+                    nhi4, nhi5, nhi6, nhi7 = _ld_cached_v4_u32off16(x_k_ptr, d_hi[mt + 1])
+                    xa_b[0], xa_b[1], xa_b[2], xa_b[3] = nlo4, nlo5, nlo6, nlo7
+                    xa_b[4], xa_b[5], xa_b[6], xa_b[7] = nhi4, nhi5, nhi6, nhi7
+
+    @cute.jit
     def _consume_chunk(self, acc: cute.Tensor, c_buf: cute.Tensor, s_buf: cute.Tensor,
                        x_row0: Int64, d_lo: cute.Tensor, d_hi: cute.Tensor,
                        w_row: Int64, s_row: Int64, s_gi: Int64, s_kb: Int64,
                        k_off: Int64, next_k_off: Int64, next_block_idx: Int64,
-                       reload_w: cutlass.Constexpr, reload_s: cutlass.Constexpr):
+                       reload_w: cutlass.Constexpr, reload_s: cutlass.Constexpr,
+                       live_tiles: Int32, gate_tiles: cutlass.Constexpr):
         x_k_ptr = x_row0 + k_off * Int64(2)
         xa_a = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), Uint32)
         xa_b = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), Uint32)
@@ -376,43 +442,16 @@ class NcMmaFp8Gemv(MmaFp8Gemv):
         if const_expr(reload_s):
             self._load_scale_se(s_buf, s_row, next_block_idx, s_gi, s_kb)
         for mt in cutlass.range_constexpr(self.m_tiles):
-            for t in cutlass.range_constexpr(2):
-                for gi in cutlass.range_constexpr(self.groups):
-                    f = 4 * (mt * self.groups + gi)
-                    d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
-                        acc[f], acc[f + 1], acc[f + 2], acc[f + 3],
-                        xa_a[2 * t], xa_a[4 + 2 * t], xa_a[2 * t + 1], xa_a[4 + 2 * t + 1],
-                        bw[8 * gi + 2 * t], bw[8 * gi + 2 * t + 1])
-                    acc[f] = d0
-                    acc[f + 1] = d1
-                    acc[f + 2] = d2
-                    acc[f + 3] = d3
-            if const_expr(mt + 1 < self.m_tiles):
-                nlo0, nlo1, nlo2, nlo3 = _ld_cached_v4_u32off0(x_k_ptr, d_lo[mt + 1])
-                nhi0, nhi1, nhi2, nhi3 = _ld_cached_v4_u32off0(x_k_ptr, d_hi[mt + 1])
-                xa_a[0], xa_a[1], xa_a[2], xa_a[3] = nlo0, nlo1, nlo2, nlo3
-                xa_a[4], xa_a[5], xa_a[6], xa_a[7] = nhi0, nhi1, nhi2, nhi3
-            for t in cutlass.range_constexpr(2):
-                t_idx = t + 2
-                for gi in cutlass.range_constexpr(self.groups):
-                    f = 4 * (mt * self.groups + gi)
-                    d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
-                        acc[f], acc[f + 1], acc[f + 2], acc[f + 3],
-                        xa_b[2 * t], xa_b[4 + 2 * t], xa_b[2 * t + 1], xa_b[4 + 2 * t + 1],
-                        bw[8 * gi + 2 * t_idx], bw[8 * gi + 2 * t_idx + 1])
-                    acc[f] = d0
-                    acc[f + 1] = d1
-                    acc[f + 2] = d2
-                    acc[f + 3] = d3
-            if const_expr(mt + 1 < self.m_tiles):
-                nlo4, nlo5, nlo6, nlo7 = _ld_cached_v4_u32off16(x_k_ptr, d_lo[mt + 1])
-                nhi4, nhi5, nhi6, nhi7 = _ld_cached_v4_u32off16(x_k_ptr, d_hi[mt + 1])
-                xa_b[0], xa_b[1], xa_b[2], xa_b[3] = nlo4, nlo5, nlo6, nlo7
-                xa_b[4], xa_b[5], xa_b[6], xa_b[7] = nhi4, nhi5, nhi6, nhi7
+            if const_expr(mt == 0 or not gate_tiles):
+                self._consume_m_tile(acc, xa_a, xa_b, bw, x_k_ptr, d_lo, d_hi, mt, live_tiles, gate_tiles)
+            else:
+                if Int32(mt) < live_tiles:
+                    self._consume_m_tile(acc, xa_a, xa_b, bw, x_k_ptr, d_lo, d_hi, mt, live_tiles, gate_tiles)
 
     @cute.kernel
     def kernel(self, x: cute.Pointer, w: cute.Pointer, scale: cute.Pointer, out: cute.Pointer, rows: Int32,
-               live_rows_ptr: cute.Pointer | None = None):
+               live_rows_ptr: cute.Pointer | None = None,
+               live_rows_cap: Int32 | None = None, live_rows_max: Int32 | None = None):
         tidx = Int32(cute.arch.thread_idx()[0])
         warp_id = tidx // Int32(32)
         lane = tidx % Int32(32)
@@ -423,8 +462,12 @@ class NcMmaFp8Gemv(MmaFp8Gemv):
               else Int64(cute.arch.block_idx()[0]) * Int64(self.cols))
         m0 = (Int32(cute.arch.block_idx()[0]) * Int32(16 * self.m_tiles)
               if const_expr(self.multi_m_grid) else Int32(0))
-        live_rows = load_live_rows(rows, live_rows_ptr)
+        cap = rows if const_expr(live_rows_cap is None) else live_rows_cap
+        live_rows = load_live_rows(cap, live_rows_ptr)
         if const_expr(live_rows_ptr is not None):
+            if const_expr(live_rows_max is not None):
+                if live_rows > live_rows_max:
+                    exit_thread()
             if m0 >= live_rows:
                 exit_thread()
         smem = cutlass_utils.SmemAllocator()
@@ -442,8 +485,11 @@ class NcMmaFp8Gemv(MmaFp8Gemv):
         s_gi = Int64(8 * 4) if self.kmajor else Int64(8 * self.k_blocks * 4)
         s_row = Int64(scale.toint()) + s_first * (Int64(4) if self.kmajor else Int64(self.k_blocks * 4)) \
             + (k_begin // Int64(128)) * s_kb
+        gate_tiles = live_rows_ptr is not None
         live_tiles = ((live_rows - m0 + Int32(15)) // Int32(16)
                       if const_expr(self.multi_m_grid) else (live_rows + Int32(15)) // Int32(16))
+        if const_expr(gate_tiles):
+            live_tiles = cute.arch.make_warp_uniform(live_tiles)
         max_row = live_rows - Int32(1)
         if max_row < Int32(0):
             max_row = Int32(0)
@@ -476,20 +522,23 @@ class NcMmaFp8Gemv(MmaFp8Gemv):
                 b = Int64(blk)
                 self._consume_chunk(acc, c0, s0, x_row0, d_lo, d_hi, w_row, s_row, s_gi, s_kb,
                                     b * Int64(128), (b + Int64(1)) * Int64(128),
-                                    b + Int64(1), True, False)
+                                    b + Int64(1), True, False, live_tiles, gate_tiles)
                 self._consume_chunk(acc, c1, s0, x_row0, d_lo, d_hi, w_row, s_row, s_gi, s_kb,
                                     b * Int64(128) + Int64(64),
-                                    (b + Int64(1)) * Int64(128) + Int64(64), b + Int64(1), True, True)
+                                    (b + Int64(1)) * Int64(128) + Int64(64), b + Int64(1), True, True,
+                                    live_tiles, gate_tiles)
             b_last = Int64(self.blocks - 1)
             self._consume_chunk(acc, c0, s0, x_row0, d_lo, d_hi, w_row, s_row, s_gi, s_kb,
-                                b_last * Int64(128), Int64(0), Int64(0), False, False)
+                                b_last * Int64(128), Int64(0), Int64(0), False, False,
+                                live_tiles, gate_tiles)
             self._consume_chunk(acc, c1, s0, x_row0, d_lo, d_hi, w_row, s_row, s_gi, s_kb,
-                                b_last * Int64(128) + Int64(64), Int64(0), Int64(0), False, False)
+                                b_last * Int64(128) + Int64(64), Int64(0), Int64(0), False, False,
+                                live_tiles, gate_tiles)
         else:
             self._consume_chunk(acc, c0, s0, x_row0, d_lo, d_hi, w_row, s_row, s_gi, s_kb,
-                                Int64(0), Int64(0), Int64(0), False, False)
+                                Int64(0), Int64(0), Int64(0), False, False, live_tiles, gate_tiles)
             self._consume_chunk(acc, c1, s0, x_row0, d_lo, d_hi, w_row, s_row, s_gi, s_kb,
-                                Int64(64), Int64(0), Int64(0), False, False)
+                                Int64(64), Int64(0), Int64(0), False, False, live_tiles, gate_tiles)
 
         if const_expr(self.smem_frags == self.frags):
             pairs = self.frags // 2

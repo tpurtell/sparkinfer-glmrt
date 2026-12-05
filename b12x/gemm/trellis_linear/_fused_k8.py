@@ -354,6 +354,44 @@ class FusedK8TrellisDecode:
                 cute.arch.sync_threads()
             task += step
 
+    @cute.jit
+    def _stage_smem_a(
+        self,
+        rot_ptr: Int64,
+        sx_store: Int32,
+        row_group_base: Int32,
+        r_grp: Int32,
+        k_col: Int32,
+        live_rows: Int32,
+        live_mb: Int32,
+        load_iters: cutlass.Constexpr,
+        guarantee_iters: cutlass.Constexpr,
+        gate_mb: cutlass.Constexpr,
+    ):
+        for s in cutlass.range_constexpr(load_iters):
+            if cutlass.const_expr(s < 2 or not gate_mb):
+                row = row_group_base + r_grp + Int32(s * 8)
+                v0, v1, v2, v3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                if cutlass.const_expr(s < guarantee_iters):
+                    v0, v1, v2, v3 = ld_global_nc_v4_u32(
+                        rot_ptr + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2)
+                    )
+                else:
+                    if row < live_rows:
+                        v0, v1, v2, v3 = ld_global_nc_v4_u32(
+                            rot_ptr + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2)
+                        )
+                st_shared_v4_u32(sx_store + Int32(s * 8 * 16), v0, v1, v2, v3)
+            else:
+                if Int32(s // 2) < live_mb:
+                    row = row_group_base + r_grp + Int32(s * 8)
+                    v0, v1, v2, v3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                    if row < live_rows:
+                        v0, v1, v2, v3 = ld_global_nc_v4_u32(
+                            rot_ptr + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2)
+                        )
+                    st_shared_v4_u32(sx_store + Int32(s * 8 * 16), v0, v1, v2, v3)
+
     @cute.kernel
     def multiply_rot_smem(
         self,
@@ -380,6 +418,7 @@ class FusedK8TrellisDecode:
         c, r_grp = tid & Int32(15), tid >> Int32(4)
 
         live_rows = load_live_rows(rows, live_rows_ptr)
+        gate_mb = live_rows_ptr is not None
         M = 16 * active
         M_PAD = M + 1
         load_iters = 2 * active
@@ -427,6 +466,11 @@ class FusedK8TrellisDecode:
             nb = n16_base >> Int32(3)
             n16_sub = n16_base & Int32(7)
             row_group_base = Int32(0) if cutlass.const_expr(active < 4) else group * Int32(M)
+            live_mb = (
+                cute.arch.make_warp_uniform((live_rows - row_group_base + Int32(15)) // Int32(16))
+                if cutlass.const_expr(gate_mb)
+                else Int32(active)
+            )
 
             total = cute.make_rmem_tensor((active, 2 * n16_per_warp, 4), Float32)
             total.fill(Float32(0.0))
@@ -446,19 +490,10 @@ class FusedK8TrellisDecode:
                         for ki in cutlass.range_constexpr(prefetch_k16):
                             u0, u1 = _ld_l2_v2_off_pf(w_kb, ki * 2048, policy)
                             u0_buf[ki], u1_buf[ki] = u0, u1
-                        for s in cutlass.range_constexpr(load_iters):
-                            row = row_group_base + r_grp + Int32(s * 8)
-                            v0, v1, v2, v3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                            if cutlass.const_expr(s < guarantee_iters):
-                                v0, v1, v2, v3 = ld_global_nc_v4_u32(
-                                    rot_ptr + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2)
-                                )
-                            else:
-                                if row < live_rows:
-                                    v0, v1, v2, v3 = ld_global_nc_v4_u32(
-                                        rot_ptr + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2)
-                                    )
-                            st_shared_v4_u32(sx_store + Int32(s * 8 * 16), v0, v1, v2, v3)
+                        self._stage_smem_a(
+                            rot_ptr, sx_store, row_group_base, r_grp, k_col,
+                            live_rows, live_mb, load_iters, guarantee_iters, gate_mb,
+                        )
                         cute.arch.sync_threads()
 
                         acc = cute.make_rmem_tensor((active, 2, 4), Float32)
@@ -475,79 +510,171 @@ class FusedK8TrellisDecode:
                                     u0_buf[ki], u1_buf[ki], prev_lane, False, self.mul1, True
                                 )
                                 for mb in cutlass.range_constexpr(active):
-                                    a0 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16) * 16))
-                                    a1 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16 + 8) * 16))
-                                    a2 = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16) * 16))
-                                    a3 = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16 + 8) * 16))
-                                    d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
-                                        acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3],
-                                        a0, a1, a2, a3, b0, b1,
-                                    )
-                                    acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3] = d0, d1, d2, d3
-                                    d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
-                                        acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3],
-                                        a0, a1, a2, a3, b2, b3,
-                                    )
-                                    acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3] = d0, d1, d2, d3
+                                    if cutlass.const_expr(mb == 0 or not gate_mb):
+                                        a0 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16) * 16))
+                                        a1 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16 + 8) * 16))
+                                        a2 = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16) * 16))
+                                        a3 = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16 + 8) * 16))
+                                        d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                            acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3],
+                                            a0, a1, a2, a3, b0, b1,
+                                        )
+                                        acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3] = d0, d1, d2, d3
+                                        d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                            acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3],
+                                            a0, a1, a2, a3, b2, b3,
+                                        )
+                                        acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3] = d0, d1, d2, d3
+                                    else:
+                                        if Int32(mb) < live_mb:
+                                            a0 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16) * 16))
+                                            a1 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16 + 8) * 16))
+                                            a2 = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16) * 16))
+                                            a3 = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16 + 8) * 16))
+                                            d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                                acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3],
+                                                a0, a1, a2, a3, b0, b1,
+                                            )
+                                            acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3] = d0, d1, d2, d3
+                                            d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                                acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3],
+                                                a0, a1, a2, a3, b2, b3,
+                                            )
+                                            acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3] = d0, d1, d2, d3
                         for mb in cutlass.range_constexpr(active):
-                            for n in cutlass.range_constexpr(2):
-                                for v in cutlass.range_constexpr(4):
-                                    total[mb, n, v] = fma_rn_f32(acc[mb, n, v], Float32(1.0), total[mb, n, v])
-                    else:
-                        for s in cutlass.range_constexpr(load_iters):
-                            row = row_group_base + r_grp + Int32(s * 8)
-                            v0, v1, v2, v3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                            if cutlass.const_expr(s < guarantee_iters):
-                                v0, v1, v2, v3 = ld_global_nc_v4_u32(
-                                    rot_ptr + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2)
-                                )
+                            if cutlass.const_expr(mb == 0 or not gate_mb):
+                                for n in cutlass.range_constexpr(2):
+                                    for v in cutlass.range_constexpr(4):
+                                        total[mb, n, v] = fma_rn_f32(acc[mb, n, v], Float32(1.0), total[mb, n, v])
                             else:
-                                if row < live_rows:
-                                    v0, v1, v2, v3 = ld_global_nc_v4_u32(
-                                        rot_ptr + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2)
-                                    )
-                            st_shared_v4_u32(sx_store + Int32(s * 8 * 16), v0, v1, v2, v3)
+                                if Int32(mb) < live_mb:
+                                    for n in cutlass.range_constexpr(2):
+                                        for v in cutlass.range_constexpr(4):
+                                            total[mb, n, v] = fma_rn_f32(acc[mb, n, v], Float32(1.0), total[mb, n, v])
+                    else:
+                        self._stage_smem_a(
+                            rot_ptr, sx_store, row_group_base, r_grp, k_col,
+                            live_rows, live_mb, load_iters, guarantee_iters, gate_mb,
+                        )
                         cute.arch.sync_threads()
 
                         if cutlass.const_expr(active <= 2):
-                            acc = cute.make_rmem_tensor((active, 4, 4), Float32)
-                            acc.fill(Float32(0.0))
-                            u0_buf = cute.make_rmem_tensor((8, 2), Uint32)
-                            u1_buf = cute.make_rmem_tensor((8, 2), Uint32)
-                            for k16 in cutlass.range_constexpr(8):
-                                for ni in cutlass.range_constexpr(2):
-                                    u0, u1 = _ld_l2_v2_off_pf(w_kb, (k16 * 8 + ni) * 256, policy)
-                                    u0_buf[k16, ni], u1_buf[k16, ni] = u0, u1
-                            for k16 in cutlass.range_constexpr(8):
-                                a = cute.make_rmem_tensor((active, 4), Uint32)
-                                for mb in cutlass.range_constexpr(active):
-                                    a[mb, 0] = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16) * 16))
-                                    a[mb, 1] = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16 + 8) * 16))
-                                    a[mb, 2] = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16) * 16))
-                                    a[mb, 3] = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16 + 8) * 16))
-                                for ni in cutlass.range_constexpr(2):
-                                    b0, b1, b2, b3 = _decode_k8_words_shfl(
-                                        u0_buf[k16, ni], u1_buf[k16, ni], prev_lane, False, self.mul1, True
-                                    )
+                            if cutlass.const_expr(active == 2 and gate_mb):
+                                # Hoist u0/u1 prefetch and acc inside each branch so nothing
+                                # except total/w_kb/sx_read crosses the branch, keeping REG<=128.
+                                if live_mb > Int32(1):
+                                    acc = cute.make_rmem_tensor((2, 4, 4), Float32)
+                                    acc.fill(Float32(0.0))
+                                    u0_buf = cute.make_rmem_tensor((8, 2), Uint32)
+                                    u1_buf = cute.make_rmem_tensor((8, 2), Uint32)
+                                    for k16 in cutlass.range_constexpr(8):
+                                        for ni in cutlass.range_constexpr(2):
+                                            u0, u1 = _ld_l2_v2_off_pf(w_kb, (k16 * 8 + ni) * 256, policy)
+                                            u0_buf[k16, ni], u1_buf[k16, ni] = u0, u1
+                                    for k16 in cutlass.range_constexpr(8):
+                                        a = cute.make_rmem_tensor((2, 4), Uint32)
+                                        for mb in cutlass.range_constexpr(2):
+                                            a[mb, 0] = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16) * 16))
+                                            a[mb, 1] = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16 + 8) * 16))
+                                            a[mb, 2] = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16) * 16))
+                                            a[mb, 3] = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16 + 8) * 16))
+                                        for ni in cutlass.range_constexpr(2):
+                                            b0, b1, b2, b3 = _decode_k8_words_shfl(
+                                                u0_buf[k16, ni], u1_buf[k16, ni], prev_lane, False, self.mul1, True
+                                            )
+                                            for mb in cutlass.range_constexpr(2):
+                                                d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                                    acc[mb, 2 * ni, 0], acc[mb, 2 * ni, 1],
+                                                    acc[mb, 2 * ni, 2], acc[mb, 2 * ni, 3],
+                                                    a[mb, 0], a[mb, 1], a[mb, 2], a[mb, 3], b0, b1,
+                                                )
+                                                acc[mb, 2 * ni, 0], acc[mb, 2 * ni, 1] = d0, d1
+                                                acc[mb, 2 * ni, 2], acc[mb, 2 * ni, 3] = d2, d3
+                                                d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                                    acc[mb, 2 * ni + 1, 0], acc[mb, 2 * ni + 1, 1],
+                                                    acc[mb, 2 * ni + 1, 2], acc[mb, 2 * ni + 1, 3],
+                                                    a[mb, 0], a[mb, 1], a[mb, 2], a[mb, 3], b2, b3,
+                                                )
+                                                acc[mb, 2 * ni + 1, 0], acc[mb, 2 * ni + 1, 1] = d0, d1
+                                                acc[mb, 2 * ni + 1, 2], acc[mb, 2 * ni + 1, 3] = d2, d3
+                                    for mb in cutlass.range_constexpr(2):
+                                        for n in cutlass.range_constexpr(4):
+                                            for v in cutlass.range_constexpr(4):
+                                                total[mb, n, v] = fma_rn_f32(acc[mb, n, v], Float32(1.0), total[mb, n, v])
+                                else:
+                                    acc1 = cute.make_rmem_tensor((4, 4), Float32)
+                                    acc1.fill(Float32(0.0))
+                                    u0_buf1 = cute.make_rmem_tensor((8, 2), Uint32)
+                                    u1_buf1 = cute.make_rmem_tensor((8, 2), Uint32)
+                                    for k16 in cutlass.range_constexpr(8):
+                                        for ni in cutlass.range_constexpr(2):
+                                            u0, u1 = _ld_l2_v2_off_pf(w_kb, (k16 * 8 + ni) * 256, policy)
+                                            u0_buf1[k16, ni], u1_buf1[k16, ni] = u0, u1
+                                    for k16 in cutlass.range_constexpr(8):
+                                        a0 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD) * 16))
+                                        a1 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + 8) * 16))
+                                        a2 = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD) * 16))
+                                        a3 = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + 8) * 16))
+                                        for ni in cutlass.range_constexpr(2):
+                                            b0, b1, b2, b3 = _decode_k8_words_shfl(
+                                                u0_buf1[k16, ni], u1_buf1[k16, ni], prev_lane, False, self.mul1, True
+                                            )
+                                            d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                                acc1[2 * ni, 0], acc1[2 * ni, 1],
+                                                acc1[2 * ni, 2], acc1[2 * ni, 3],
+                                                a0, a1, a2, a3, b0, b1,
+                                            )
+                                            acc1[2 * ni, 0], acc1[2 * ni, 1] = d0, d1
+                                            acc1[2 * ni, 2], acc1[2 * ni, 3] = d2, d3
+                                            d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                                acc1[2 * ni + 1, 0], acc1[2 * ni + 1, 1],
+                                                acc1[2 * ni + 1, 2], acc1[2 * ni + 1, 3],
+                                                a0, a1, a2, a3, b2, b3,
+                                            )
+                                            acc1[2 * ni + 1, 0], acc1[2 * ni + 1, 1] = d0, d1
+                                            acc1[2 * ni + 1, 2], acc1[2 * ni + 1, 3] = d2, d3
+                                    for n in cutlass.range_constexpr(4):
+                                        for v in cutlass.range_constexpr(4):
+                                            total[0, n, v] = fma_rn_f32(acc1[n, v], Float32(1.0), total[0, n, v])
+                            else:
+                                acc = cute.make_rmem_tensor((active, 4, 4), Float32)
+                                acc.fill(Float32(0.0))
+                                u0_buf = cute.make_rmem_tensor((8, 2), Uint32)
+                                u1_buf = cute.make_rmem_tensor((8, 2), Uint32)
+                                for k16 in cutlass.range_constexpr(8):
+                                    for ni in cutlass.range_constexpr(2):
+                                        u0, u1 = _ld_l2_v2_off_pf(w_kb, (k16 * 8 + ni) * 256, policy)
+                                        u0_buf[k16, ni], u1_buf[k16, ni] = u0, u1
+                                for k16 in cutlass.range_constexpr(8):
+                                    a = cute.make_rmem_tensor((active, 4), Uint32)
                                     for mb in cutlass.range_constexpr(active):
-                                        d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
-                                            acc[mb, 2 * ni, 0], acc[mb, 2 * ni, 1],
-                                            acc[mb, 2 * ni, 2], acc[mb, 2 * ni, 3],
-                                            a[mb, 0], a[mb, 1], a[mb, 2], a[mb, 3], b0, b1,
+                                        a[mb, 0] = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16) * 16))
+                                        a[mb, 1] = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16 + 8) * 16))
+                                        a[mb, 2] = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16) * 16))
+                                        a[mb, 3] = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16 + 8) * 16))
+                                    for ni in cutlass.range_constexpr(2):
+                                        b0, b1, b2, b3 = _decode_k8_words_shfl(
+                                            u0_buf[k16, ni], u1_buf[k16, ni], prev_lane, False, self.mul1, True
                                         )
-                                        acc[mb, 2 * ni, 0], acc[mb, 2 * ni, 1] = d0, d1
-                                        acc[mb, 2 * ni, 2], acc[mb, 2 * ni, 3] = d2, d3
-                                        d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
-                                            acc[mb, 2 * ni + 1, 0], acc[mb, 2 * ni + 1, 1],
-                                            acc[mb, 2 * ni + 1, 2], acc[mb, 2 * ni + 1, 3],
-                                            a[mb, 0], a[mb, 1], a[mb, 2], a[mb, 3], b2, b3,
-                                        )
-                                        acc[mb, 2 * ni + 1, 0], acc[mb, 2 * ni + 1, 1] = d0, d1
-                                        acc[mb, 2 * ni + 1, 2], acc[mb, 2 * ni + 1, 3] = d2, d3
-                            for mb in cutlass.range_constexpr(active):
-                                for n in cutlass.range_constexpr(4):
-                                    for v in cutlass.range_constexpr(4):
-                                        total[mb, n, v] = fma_rn_f32(acc[mb, n, v], Float32(1.0), total[mb, n, v])
+                                        for mb in cutlass.range_constexpr(active):
+                                            d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                                acc[mb, 2 * ni, 0], acc[mb, 2 * ni, 1],
+                                                acc[mb, 2 * ni, 2], acc[mb, 2 * ni, 3],
+                                                a[mb, 0], a[mb, 1], a[mb, 2], a[mb, 3], b0, b1,
+                                            )
+                                            acc[mb, 2 * ni, 0], acc[mb, 2 * ni, 1] = d0, d1
+                                            acc[mb, 2 * ni, 2], acc[mb, 2 * ni, 3] = d2, d3
+                                            d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                                acc[mb, 2 * ni + 1, 0], acc[mb, 2 * ni + 1, 1],
+                                                acc[mb, 2 * ni + 1, 2], acc[mb, 2 * ni + 1, 3],
+                                                a[mb, 0], a[mb, 1], a[mb, 2], a[mb, 3], b2, b3,
+                                            )
+                                            acc[mb, 2 * ni + 1, 0], acc[mb, 2 * ni + 1, 1] = d0, d1
+                                            acc[mb, 2 * ni + 1, 2], acc[mb, 2 * ni + 1, 3] = d2, d3
+                                for mb in cutlass.range_constexpr(active):
+                                    for n in cutlass.range_constexpr(4):
+                                        for v in cutlass.range_constexpr(4):
+                                            total[mb, n, v] = fma_rn_f32(acc[mb, n, v], Float32(1.0), total[mb, n, v])
                         else:
                             for ni in cutlass.range_constexpr(2):
                                 acc = cute.make_rmem_tensor((active, 2, 4), Float32)
@@ -565,43 +692,83 @@ class FusedK8TrellisDecode:
                                             u0_buf[ki], u1_buf[ki], prev_lane, False, self.mul1, True
                                         )
                                         for mb in cutlass.range_constexpr(active):
-                                            a0 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16) * 16))
-                                            a1 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16 + 8) * 16))
-                                            a2 = ld_shared_u32(sx_k + Int32(((2 * ki + 1) * M_PAD + mb * 16) * 16))
-                                            a3 = ld_shared_u32(sx_k + Int32(((2 * ki + 1) * M_PAD + mb * 16 + 8) * 16))
-                                            d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
-                                                acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3],
-                                                a0, a1, a2, a3, b0, b1,
-                                            )
-                                            acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3] = d0, d1, d2, d3
-                                            d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
-                                                acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3],
-                                                a0, a1, a2, a3, b2, b3,
-                                            )
-                                            acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3] = d0, d1, d2, d3
+                                            if cutlass.const_expr(mb == 0 or not gate_mb):
+                                                a0 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16) * 16))
+                                                a1 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16 + 8) * 16))
+                                                a2 = ld_shared_u32(sx_k + Int32(((2 * ki + 1) * M_PAD + mb * 16) * 16))
+                                                a3 = ld_shared_u32(sx_k + Int32(((2 * ki + 1) * M_PAD + mb * 16 + 8) * 16))
+                                                d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                                    acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3],
+                                                    a0, a1, a2, a3, b0, b1,
+                                                )
+                                                acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3] = d0, d1, d2, d3
+                                                d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                                    acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3],
+                                                    a0, a1, a2, a3, b2, b3,
+                                                )
+                                                acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3] = d0, d1, d2, d3
+                                            else:
+                                                if Int32(mb) < live_mb:
+                                                    a0 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16) * 16))
+                                                    a1 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16 + 8) * 16))
+                                                    a2 = ld_shared_u32(sx_k + Int32(((2 * ki + 1) * M_PAD + mb * 16) * 16))
+                                                    a3 = ld_shared_u32(sx_k + Int32(((2 * ki + 1) * M_PAD + mb * 16 + 8) * 16))
+                                                    d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                                        acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3],
+                                                        a0, a1, a2, a3, b0, b1,
+                                                    )
+                                                    acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3] = d0, d1, d2, d3
+                                                    d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
+                                                        acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3],
+                                                        a0, a1, a2, a3, b2, b3,
+                                                    )
+                                                    acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3] = d0, d1, d2, d3
                                 for mb in cutlass.range_constexpr(active):
-                                    for v in cutlass.range_constexpr(4):
-                                        total[mb, 2 * ni, v] = fma_rn_f32(acc[mb, 0, v], Float32(1.0), total[mb, 2 * ni, v])
-                                        total[mb, 2 * ni + 1, v] = fma_rn_f32(acc[mb, 1, v], Float32(1.0), total[mb, 2 * ni + 1, v])
+                                    if cutlass.const_expr(mb == 0 or not gate_mb):
+                                        for v in cutlass.range_constexpr(4):
+                                            total[mb, 2 * ni, v] = fma_rn_f32(acc[mb, 0, v], Float32(1.0), total[mb, 2 * ni, v])
+                                            total[mb, 2 * ni + 1, v] = fma_rn_f32(acc[mb, 1, v], Float32(1.0), total[mb, 2 * ni + 1, v])
+                                    else:
+                                        if Int32(mb) < live_mb:
+                                            for v in cutlass.range_constexpr(4):
+                                                total[mb, 2 * ni, v] = fma_rn_f32(acc[mb, 0, v], Float32(1.0), total[mb, 2 * ni, v])
+                                                total[mb, 2 * ni + 1, v] = fma_rn_f32(acc[mb, 1, v], Float32(1.0), total[mb, 2 * ni + 1, v])
                     cute.arch.sync_threads()
 
             col_base = n16_base * Int32(16) + (lane & Int32(3)) * Int32(2)
             p_base = dst.iterator.toint()
             for mb in cutlass.range_constexpr(active):
-                row0 = row_group_base + lane_r + Int32(mb * 16)
-                row1 = row0 + Int32(8)
-                p_off = (
-                    (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n)
-                    + col_base.to(Int64)
-                ) * Int64(4)
-                p_addr = p_base + p_off
-                if row0 < live_rows:
-                    for n in cutlass.range_constexpr(2 * n16_per_warp):
-                        st_global_v2_f32(p_addr + Int64(n * 32), total[mb, n, 0], total[mb, n, 1])
-                if row1 < live_rows:
-                    p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
-                    for n in cutlass.range_constexpr(2 * n16_per_warp):
-                        st_global_v2_f32(p_addr1 + Int64(n * 32), total[mb, n, 2], total[mb, n, 3])
+                if cutlass.const_expr(mb == 0 or not gate_mb):
+                    row0 = row_group_base + lane_r + Int32(mb * 16)
+                    row1 = row0 + Int32(8)
+                    p_off = (
+                        (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n)
+                        + col_base.to(Int64)
+                    ) * Int64(4)
+                    p_addr = p_base + p_off
+                    if row0 < live_rows:
+                        for n in cutlass.range_constexpr(2 * n16_per_warp):
+                            st_global_v2_f32(p_addr + Int64(n * 32), total[mb, n, 0], total[mb, n, 1])
+                    if row1 < live_rows:
+                        p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
+                        for n in cutlass.range_constexpr(2 * n16_per_warp):
+                            st_global_v2_f32(p_addr1 + Int64(n * 32), total[mb, n, 2], total[mb, n, 3])
+                else:
+                    if Int32(mb) < live_mb:
+                        row0 = row_group_base + lane_r + Int32(mb * 16)
+                        row1 = row0 + Int32(8)
+                        p_off = (
+                            (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n)
+                            + col_base.to(Int64)
+                        ) * Int64(4)
+                        p_addr = p_base + p_off
+                        if row0 < live_rows:
+                            for n in cutlass.range_constexpr(2 * n16_per_warp):
+                                st_global_v2_f32(p_addr + Int64(n * 32), total[mb, n, 0], total[mb, n, 1])
+                        if row1 < live_rows:
+                            p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
+                            for n in cutlass.range_constexpr(2 * n16_per_warp):
+                                st_global_v2_f32(p_addr1 + Int64(n * 32), total[mb, n, 2], total[mb, n, 3])
             task += step
 
     @cute.kernel

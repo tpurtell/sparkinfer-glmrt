@@ -102,21 +102,39 @@ class SkinnyBf16Gemv:
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32,
-                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None,
+                 live_rows_cap: Int32 | None = None, live_rows_min: Int32 | None = None,
+                 live_rows_max: Int32 | None = None):
         tiles = (rows + Int32(self.rows_per_tile - 1)) // Int32(self.rows_per_tile)
-        self.kernel(x, w, out, rows, live_rows_ptr).launch(
-            grid=(self.n // self.cols, tiles, 1), block=(self.threads, 1, 1), stream=stream)
+        if const_expr(live_rows_ptr is None):
+            self.kernel(x, w, out, rows).launch(
+                grid=(self.n // self.cols, tiles, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            cap = rows if const_expr(live_rows_cap is None) else live_rows_cap
+            min_live = Int32(0) if const_expr(live_rows_min is None) else live_rows_min
+            max_live = cap if const_expr(live_rows_max is None) else live_rows_max
+            self.kernel(x, w, out, rows, live_rows_ptr, cap, min_live, max_live).launch(
+                grid=(self.n // self.cols, tiles, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32,
-               live_rows_ptr: cute.Pointer | None = None):
+               live_rows_ptr: cute.Pointer | None = None,
+               live_rows_cap: Int32 | None = None, live_rows_min: Int32 | None = None,
+               live_rows_max: Int32 | None = None):
         tidx = Int32(cute.arch.thread_idx()[0])
         warp = tidx // Int32(32)
         lane = tidx % Int32(32)
         col0 = Int64(cute.arch.block_idx()[0]) * Int64(self.cols)
         row0 = Int32(cute.arch.block_idx()[1]) * Int32(self.rows_per_tile)
-        live_total = load_live_rows(rows, live_rows_ptr)
+        cap = rows if const_expr(live_rows_cap is None) else live_rows_cap
+        live_total = load_live_rows(cap, live_rows_ptr)
         if const_expr(live_rows_ptr is not None):
+            if const_expr(live_rows_min is not None):
+                if live_total < live_rows_min:
+                    exit_thread()
+            if const_expr(live_rows_max is not None):
+                if live_total > live_rows_max:
+                    exit_thread()
             if row0 >= live_total:
                 exit_thread()
         live = live_total - row0
@@ -302,13 +320,19 @@ class RowTiledSkinnyBf16Gemv:
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32,
-                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None,
+                 live_rows_cap: Int32 | None = None, live_rows_min: Int32 | None = None,
+                 live_rows_max: Int32 | None = None):
         for i in cutlass.range_constexpr(len(self.tiled)):
             if rows > Int32(self.floors[i]):
                 if rows <= Int32(self.limits[i]):
-                    self.tiled[i](x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
+                    self.tiled[i](x, w, out, rows, stream, live_rows_ptr=live_rows_ptr,
+                                  live_rows_cap=live_rows_cap, live_rows_min=live_rows_min,
+                                  live_rows_max=live_rows_max)
         if rows > Int32(self.limits[-1]):
-            self.default(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.default(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr,
+                         live_rows_cap=live_rows_cap, live_rows_min=live_rows_min,
+                         live_rows_max=live_rows_max)
 
 
 # 2 x 2 MMA warps on 128 x 128 tiles, two stages: the same per-element K
@@ -559,14 +583,17 @@ class TmaBf16Projection:
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32,
-                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None,
+                 live_rows_min: Int32 | None = None):
         if cutlass.const_expr(self.row_tiled is not None):
-            self.row_tiled(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.row_tiled(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr,
+                           live_rows_min=live_rows_min)
         else:
             xt = cute.make_tensor(x, cute.make_layout((rows, self.k), stride=(self.k, 1)))
             wt = cute.make_tensor(w, cute.make_layout((self.n, self.k), stride=(self.k, 1)))
             ot = cute.make_tensor(out, cute.make_layout((rows, self.n), stride=(self.n, 1)))
-            self.kernel(xt, wt, ot, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.kernel(xt, wt, ot, rows, stream, live_rows_ptr=live_rows_ptr,
+                        live_rows_min=live_rows_min)
 
 
 class RowTiledBf16Projection:
@@ -642,13 +669,16 @@ class RowTiledBf16Projection:
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32,
-                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None,
+                 live_rows_min: Int32 | None = None):
         for i in cutlass.range_constexpr(len(self.tiled)):
             if rows > Int32(self.floors[i]):
                 if rows <= Int32(self.limits[i]):
-                    self.tiled[i](x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
+                    self.tiled[i](x, w, out, rows, stream, live_rows_ptr=live_rows_ptr,
+                                  live_rows_min=live_rows_min)
         if rows > Int32(self.limits[-1]):
-            self.default(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.default(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr,
+                         live_rows_min=live_rows_min)
 
 
 class RoutedBf16Projection:
@@ -716,15 +746,54 @@ class RoutedBf16Projection:
                and (self.n, self.k) in WIDE_PREFILL_CONFIG_BY_SHAPE else ())
 
     @cute.jit
-    def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32,
-                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
-        if rows <= Int32(self.max_skinny_rows):
-            self.skinny(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
-        else:
-            if cutlass.const_expr(self.wide is not None):
-                if rows >= Int32(self.wide_min_rows):
-                    self.wide(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
-                else:
-                    self.large(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
+    def _launch_tma(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32,
+                    stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None,
+                    live_rows_min: Int32 | None = None):
+        if cutlass.const_expr(self.wide is not None):
+            if rows >= Int32(self.wide_min_rows):
+                self.wide(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr,
+                          live_rows_min=live_rows_min)
             else:
-                self.large(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
+                self.large(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr,
+                           live_rows_min=live_rows_min)
+        else:
+            self.large(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr,
+                       live_rows_min=live_rows_min)
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None,
+                 live_rows_min: Int32 | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            if rows <= Int32(self.max_skinny_rows):
+                self.skinny(x, w, out, rows, stream)
+            else:
+                self._launch_tma(x, w, out, rows, stream)
+        elif cutlass.const_expr(self.max_skinny_rows <= 0):
+            self._launch_tma(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr,
+                             live_rows_min=live_rows_min)
+        else:
+            # Single call site per branch so CuTe DSL emits each GPU kernel once.
+            # When rows > max_skinny_rows, both routes launch with disjoint device guards.
+            skinny_launch_rows = rows
+            skinny_max_live = rows
+            run_skinny = Int32(1)
+            run_tma = Int32(0)
+            if rows > Int32(self.max_skinny_rows):
+                skinny_launch_rows = Int32(self.max_skinny_rows)
+                skinny_max_live = Int32(self.max_skinny_rows)
+                run_tma = Int32(1)
+            if cutlass.const_expr(live_rows_min is not None):
+                if live_rows_min > skinny_max_live:
+                    run_skinny = Int32(0)
+            if run_skinny != Int32(0):
+                self.skinny(x, w, out, skinny_launch_rows, stream,
+                            live_rows_ptr=live_rows_ptr, live_rows_cap=rows,
+                            live_rows_min=live_rows_min, live_rows_max=skinny_max_live)
+            if run_tma != Int32(0):
+                tma_min = Int32(self.max_skinny_rows + 1)
+                if cutlass.const_expr(live_rows_min is not None):
+                    if live_rows_min > tma_min:
+                        tma_min = live_rows_min
+                self._launch_tma(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr,
+                                 live_rows_min=tma_min)
