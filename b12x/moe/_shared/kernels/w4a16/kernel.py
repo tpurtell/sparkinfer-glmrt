@@ -12802,6 +12802,8 @@ def compile_w4a16_topk_sum(
     route_cutlass_dtype = (
         cutlass.Int32 if route_ids_dtype == torch.int32 else cutlass.Int64
     )
+    from .k4_mul1_policy import resolve_k4_mul1_topk_sum_policy
+
     sm120_cap = (
         full_rotation
         and not coupled_hadamard
@@ -12810,31 +12812,21 @@ def compile_w4a16_topk_sum(
         and torch.cuda.is_available()
         and torch.cuda.get_device_capability(torch.cuda.current_device()) == (12, 0)
     )
-    sm121_cap = (
-        full_rotation
-        and not coupled_hadamard
-        and int(reply_format) == 0
-        and not row_addresses
-        and torch.cuda.is_available()
-        and torch.cuda.get_device_capability(torch.cuda.current_device()) == (12, 1)
+    topk_policy = resolve_k4_mul1_topk_sum_policy(
+        m=int(m),
+        topk=int(topk),
+        hidden_size=int(hidden_size),
+        full_rotation=bool(full_rotation),
+        full_rotation_output_dtype=str(full_rotation_output_dtype),
+        coupled_hadamard=bool(coupled_hadamard),
+        reply_format=int(reply_format),
+        row_addresses=bool(row_addresses),
     )
-    is_ernie_sm121 = bool(
-        sm121_cap
-        and int(topk) == 10
-        and int(hidden_size) == 2048
-        and str(full_rotation_output_dtype) == "fp32"
-    )
+    is_ernie_sm121 = topk_policy.is_ernie_sm121
     sm120_pdl = bool((sm120_cap and int(topk) <= 16) or is_ernie_sm121)
     sm120_pdl_shfl = bool(
         (sm120_cap and int(topk) <= 12 and int(m) > 80)
         or (is_ernie_sm121 and int(m) > 80)
-    )
-    is_ernie_sm120 = bool(
-        sm120_cap
-        and not sm120_pdl_shfl
-        and int(topk) == 10
-        and int(hidden_size) == 2048
-        and str(full_rotation_output_dtype) == "fp32"
     )
     sm121_pdl_full_rot = bool(
         full_rotation
@@ -12862,9 +12854,9 @@ def compile_w4a16_topk_sum(
         sm120_pdl=sm120_pdl,
         sm120_pdl_shfl=sm120_pdl_shfl,
         sm121_pdl_full_rot=sm121_pdl_full_rot,
-        pdl_legacy_prefetch=bool((is_ernie_sm120 or is_ernie_sm121) and int(m) > 16 and not sm120_pdl_shfl),
-        pdl_10w=bool((is_ernie_sm120 or is_ernie_sm121) and int(m) <= 16),
-        pdl_disable_1warp=bool(is_ernie_sm121),
+        pdl_legacy_prefetch=bool(topk_policy.pdl_legacy_prefetch and not sm120_pdl_shfl),
+        pdl_10w=bool(topk_policy.pdl_10w and not sm120_pdl_shfl),
+        pdl_disable_1warp=bool(topk_policy.pdl_disable_1warp),
     )
     base_cache_key = (
         "w4a16_topk_sum",

@@ -51,6 +51,7 @@ from .host import (
     packed_gemm_scratch_elements,
     route_pack_warmup_token_counts,
 )
+from .k4_mul1_policy import resolve_k4_mul1_decode_policy
 from .kernel import (
     _SQG_XOR_CHEB_T12_LUT_ENTRIES,
     _SQG_XOR_CHEB_T12_SMEM_REGION_BYTES,
@@ -2787,28 +2788,29 @@ def compile_mixed_trellis(
             top_k, compact_weights, tier1_bits,
         )
         _is_extended_sm121_k4 = _geom_key in _extended_sm121_k4_geoms
-        _is_ernie_sm121_k4 = (
-            int(hidden_size) == 2048
-            and int(intermediate_size) % 256 == 0
-            and int(top_k) == 10
-            and not compact_weights
-            and str(activation).strip().lower() == "situ"
-            and trellis_codebook == MUL1
-            and int(tier0_bits) == 4
-            and int(tier1_bits) in (4, 5)
-            and full_rotation_output_dtype in ("fp32", "bf16")
+        _decode_policy = resolve_k4_mul1_decode_policy(
+            hidden_size=int(hidden_size),
+            intermediate_size=int(intermediate_size),
+            top_k=int(top_k),
+            tier0_bits=int(tier0_bits),
+            tier1_bits=int(tier1_bits),
+            codebook=str(trellis_codebook),
+            activation=str(activation),
+            has_swiglu_limit=(swiglu_limit is not None),
+            compact_weights=bool(compact_weights),
+            full_rotation_output_dtype=str(full_rotation_output_dtype),
         )
         use_sm121_k4_decode = (
             _k4_decode_override
             if _k4_decode_override is not None
             else (
-                int(tier0_bits) == 4
-                and (
+                (
                     (
-                        (_geom_key in _stock_sm121_k4_geoms or _is_extended_sm121_k4)
+                        int(tier0_bits) == 4
+                        and (_geom_key in _stock_sm121_k4_geoms or _is_extended_sm121_k4)
                         and full_rotation_output_dtype == "bf16"
                     )
-                    or _is_ernie_sm121_k4
+                    or _decode_policy.enable_k4_decode
                 )
                 and trellis_codebook in (MCG, MUL1)
                 and rotation_input_dtype == "bf16"
@@ -2853,14 +2855,16 @@ def compile_mixed_trellis(
                 descriptor_bits=descriptor_bits,
                 compact_weights=compact_weights,
                 preserve_parent_shared_words=(
-                    (_is_extended_sm121_k4 or _is_ernie_sm121_k4)
+                    (_is_extended_sm121_k4 or _decode_policy.preserve_parent_shared_words)
                     and _k4_decode_override is None
                 ),
             )
         use_sm120_k4_decode = (
             _k4_decode_override is not False
-            and int(tier0_bits) == 4
-            and int(tier1_bits) in (5, 6)
+            and (
+                (int(tier0_bits) == 4 and int(tier1_bits) in (5, 6))
+                or _decode_policy.enable_k4_decode
+            )
             and trellis_codebook in (MCG, MUL1)
             and rotation_input_dtype == "bf16"
             and full_rotation_output_dtype in ("fp32", "bf16")
