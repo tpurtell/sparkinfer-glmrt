@@ -162,11 +162,21 @@ class GlmAddRmsNorm:
         self.warps = self.threads // 32
 
     @cute.jit
+    def _launch(self, residual: cute.Pointer, delta0: cute.Pointer, delta1: cute.Pointer,
+                weight: cute.Pointer, out: cute.Pointer, rows: Int32, deltas: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(residual, delta0, delta1, weight, out, deltas).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(residual, delta0, delta1, weight, out, deltas, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, residual: cute.Pointer, delta0: cute.Pointer, delta1: cute.Pointer,
                  weight: cute.Pointer, out: cute.Pointer, rows: Int32, deltas: Int32,
                  stream: cuda.CUstream):
-        self.kernel(residual, delta0, delta1, weight, out, deltas).launch(
-            grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(residual, delta0, delta1, weight, out, rows, deltas, stream)
 
     @cute.jit
     def _load(self, address: Int64, values: cute.Tensor, cached: cutlass.Constexpr):
@@ -193,7 +203,11 @@ class GlmAddRmsNorm:
 
     @cute.kernel
     def kernel(self, residual: cute.Pointer, delta0: cute.Pointer, delta1: cute.Pointer,
-               weight: cute.Pointer, out: cute.Pointer, deltas: Int32):
+               weight: cute.Pointer, out: cute.Pointer, deltas: Int32,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int64(cute.arch.block_idx()[0]) >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         row = Int64(cute.arch.block_idx()[0]) * Int64(self.width * 2)
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(_reduction_storage(1, self.warps))
@@ -429,20 +443,33 @@ class GlmQueryRope:
         self.query_row = int(query_row) if query_row is not None else self.heads * self.latent
 
     @cute.jit
-    def __call__(self, q: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
-                 query: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+    def _launch(self, q: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
+                query: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         h = self.heads
-        self.kernel(
-            cute.make_tensor(q, cute.make_layout((m, h, self.head), stride=(h * self.head, self.head, 1))),
-            cute.make_tensor(positions, cute.make_layout((m,))),
-            cos_sin,
-            cute.make_tensor(query, cute.make_layout((m, h, self.latent), stride=(self.query_row, self.latent, 1))),
-        ).launch(grid=(rows, 1, 1), block=(ROPE_PAIRS * 8, 1, 1), stream=stream)
+        q_t = cute.make_tensor(q, cute.make_layout((m, h, self.head), stride=(h * self.head, self.head, 1)))
+        pos_t = cute.make_tensor(positions, cute.make_layout((m,)))
+        query_t = cute.make_tensor(query, cute.make_layout((m, h, self.latent), stride=(self.query_row, self.latent, 1)))
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(q_t, pos_t, cos_sin, query_t).launch(
+                grid=(rows, 1, 1), block=(ROPE_PAIRS * 8, 1, 1), stream=stream)
+        else:
+            self.kernel(q_t, pos_t, cos_sin, query_t, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(ROPE_PAIRS * 8, 1, 1), stream=stream)
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
+                 query: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self._launch(q, positions, cos_sin, query, rows, stream)
 
     @cute.kernel
-    def kernel(self, q: cute.Tensor, positions: cute.Tensor, cos_sin: cute.Pointer, query: cute.Tensor):
+    def kernel(self, q: cute.Tensor, positions: cute.Tensor, cos_sin: cute.Pointer, query: cute.Tensor,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         token = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if token >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tidx = Int32(cute.arch.thread_idx()[0])
         pair = tidx % Int32(ROPE_PAIRS)
         position = Int64(positions[token])
@@ -520,24 +547,35 @@ class GlmIndexPost:
         self.rope = bool(rope)
 
     @cute.jit
+    def _launch(self, iq: cute.Pointer, kw: cute.Pointer, positions: cute.Pointer,
+                slots: cute.Pointer, cos_sin: cute.Pointer, k_weight: cute.Pointer,
+                k_bias: cute.Pointer, q_fp8: cute.Pointer, head_weights: cute.Pointer,
+                cache: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        m = Int64(rows)
+        h = self.heads
+        iq_t = cute.make_tensor(iq, cute.make_layout((m, h, 128), stride=(h * 128, 128, 1)))
+        kw_t = cute.make_tensor(kw, cute.make_layout((m, 128 + h), stride=(128 + h, 1)))
+        pos_t = cute.make_tensor(positions, cute.make_layout((m,)))
+        slots_t = cute.make_tensor(slots, cute.make_layout((m,)))
+        kw_w_t = cute.make_tensor(k_weight, cute.make_layout((128,)))
+        kw_b_t = cute.make_tensor(k_bias, cute.make_layout((128,)))
+        hw_t = cute.make_tensor(head_weights, cute.make_layout((m, h), stride=(h, 1)))
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(iq_t, kw_t, pos_t, slots_t, cos_sin, kw_w_t, kw_b_t, q_fp8, hw_t, cache).launch(
+                grid=(rows, h + 1, 1), block=(32, 1, 1), stream=stream)
+        else:
+            self.kernel(iq_t, kw_t, pos_t, slots_t, cos_sin, kw_w_t, kw_b_t, q_fp8, hw_t, cache,
+                        rows, live_rows_ptr).launch(
+                grid=(rows, h + 1, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, iq: cute.Pointer, kw: cute.Pointer, positions: cute.Pointer,
                  slots: cute.Pointer, cos_sin: cute.Pointer, k_weight: cute.Pointer,
                  k_bias: cute.Pointer, q_fp8: cute.Pointer, head_weights: cute.Pointer,
                  cache: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        m = Int64(rows)
-        h = self.heads
-        self.kernel(
-            cute.make_tensor(iq, cute.make_layout((m, h, 128), stride=(h * 128, 128, 1))),
-            cute.make_tensor(kw, cute.make_layout((m, 128 + h), stride=(128 + h, 1))),
-            cute.make_tensor(positions, cute.make_layout((m,))),
-            cute.make_tensor(slots, cute.make_layout((m,))),
-            cos_sin,
-            cute.make_tensor(k_weight, cute.make_layout((128,))),
-            cute.make_tensor(k_bias, cute.make_layout((128,))),
-            q_fp8,
-            cute.make_tensor(head_weights, cute.make_layout((m, h), stride=(h, 1))),
-            cache,
-        ).launch(grid=(rows, h + 1, 1), block=(32, 1, 1), stream=stream)
+        self._launch(iq, kw, positions, slots, cos_sin, k_weight, k_bias, q_fp8, head_weights, cache,
+                     rows, stream)
 
     @cute.jit
     def _rotate(self, lane: Int32, src: cute.Tensor, cs: cute.Pointer, out: cute.Tensor):
@@ -560,8 +598,12 @@ class GlmIndexPost:
     @cute.kernel
     def kernel(self, iq: cute.Tensor, kw: cute.Tensor, positions: cute.Tensor, slots: cute.Tensor,
                cos_sin: cute.Pointer, k_weight: cute.Tensor, k_bias: cute.Tensor,
-               q_fp8: cute.Pointer, head_weights: cute.Tensor, cache: cute.Pointer):
+               q_fp8: cute.Pointer, head_weights: cute.Tensor, cache: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         token = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if token >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         head = Int32(cute.arch.block_idx()[1])
         lane = Int32(cute.arch.thread_idx()[0])
         position = Int64(positions[token])

@@ -70,6 +70,7 @@ from ._common import GLM53, AotProgram, GLMGeometry, Operand, Scalar, compile_pr
 from ._fp8_weights import FP8_DECODE_ROWS, Fp8Projection, check_w8_mode, fp8_only_operands, fp8_operands, projection, \
     w8_scalars
 from ._glm_kernels import GlmAddRmsNorm, GlmSwiGLU
+from ._live_rows import with_live_rows
 from ._tensor_fp8 import ALPHA0, ALPHA1
 
 __all__ = [
@@ -93,20 +94,37 @@ def _align_i64(value: Int64) -> Int64:
     return (value + Int64(_ALIGN - 1)) // Int64(_ALIGN) * Int64(_ALIGN)
 
 
-def compile_glm_norm_aot(g: GLMGeometry = GLM53, *, head_split: bool = False) -> AotProgram:
+class _GlmNormLive:
+    def __init__(self, inner: GlmAddRmsNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, residual: cute.Pointer, delta0: cute.Pointer, delta1: cute.Pointer,
+                 weight: cute.Pointer, out: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, deltas: Int32, stream: cuda.CUstream):
+        self.inner._launch(residual, delta0, delta1, weight, out, rows, deltas, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
+def compile_glm_norm_aot(g: GLMGeometry = GLM53, *, head_split: bool = False,
+                         live_rows: bool = False) -> AotProgram:
     """Residual add + RMSNorm at the model width; see the module docstring."""
     launch = GlmAddRmsNorm(g.hidden, g.norm_eps, head_split=head_split)
+    program_launch = _GlmNormLive(launch) if live_rows else launch
     h = g.hidden
-    operands = (
+    operands = with_live_rows((
         Operand("residual", torch.bfloat16, f"[rows,{h}]", "inout"),
         Operand("delta0", torch.bfloat16, f"[rows,{h}]"),
         Operand("delta1", torch.bfloat16, f"[rows,{h}]"),
         Operand("weight", torch.bfloat16, f"[{h}]"),
         Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
-    )
+    ), live_rows)
     return compile_program(
-        launch, name="glm_norm_head_split" if head_split else "glm_norm", operands=operands, scalars=(Scalar("rows"), Scalar("deltas")),
-        key=(h, g.norm_eps) + (("head_split",) if head_split else ()), geometry={"hidden": h, "eps": g.norm_eps, "exact_row_cap": 2**31 - 1}, doc=__doc__,
+        program_launch, name="glm_norm_head_split" if head_split else "glm_norm", operands=operands,
+        scalars=(Scalar("rows"), Scalar("deltas")),
+        key=(h, g.norm_eps) + (("head_split",) if head_split else ()) + (("live_rows",) if live_rows else ()),
+        geometry={"hidden": h, "eps": g.norm_eps, "exact_row_cap": 2**31 - 1,
+                  **({"live_rows": True} if live_rows else {})}, doc=__doc__,
     )
 
 
@@ -134,14 +152,28 @@ class _Ffn:
     def body(self, x: cute.Pointer, w_gate_up: cute.Pointer, w_gate_up_fp8: cute.Pointer,
              w_gate_up_scale: cute.Pointer, w_down: cute.Pointer, w_down_fp8: cute.Pointer,
              w_down_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer, rows: Int32,
-             stream: cuda.CUstream):
+             stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         base = Int64(scratch.toint())
         gate_up = cute.make_ptr(cutlass.BFloat16, base, cute.AddressSpace.gmem, assumed_align=16)
         hidden = cute.make_ptr(cutlass.BFloat16, base + _align_i64(Int64(rows) * Int64(4 * self.i)),
                                cute.AddressSpace.gmem, assumed_align=16)
-        self.gate_up(x, w_gate_up, w_gate_up_fp8, w_gate_up_scale, gate_up, rows, stream)
-        self.swiglu(gate_up, hidden, rows, stream)
-        self.down(hidden, w_down, w_down_fp8, w_down_scale, out, rows, stream)
+        self.gate_up(x, w_gate_up, w_gate_up_fp8, w_gate_up_scale, gate_up, rows, stream,
+                     live_rows_ptr=live_rows_ptr)
+        self.swiglu(gate_up, hidden, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.down(hidden, w_down, w_down_fp8, w_down_scale, out, rows, stream,
+                  live_rows_ptr=live_rows_ptr)
+
+
+class _FfnLive:
+    def __init__(self, inner: _Ffn):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_gate_up: cute.Pointer, w_down: cute.Pointer,
+                 out: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner.body(x, w_gate_up, w_gate_up, w_gate_up, w_down, w_down, w_down, out, scratch, rows,
+                        stream, live_rows_ptr=live_rows_ptr)
 
 
 class _FfnFp8(_Ffn):
@@ -152,6 +184,19 @@ class _FfnFp8(_Ffn):
                  stream: cuda.CUstream):
         self.body(x, w_gate_up, w_gate_up_fp8, w_gate_up_scale, w_down, w_down_fp8, w_down_scale, out,
                   scratch, rows, stream)
+
+
+class _FfnFp8Live:
+    def __init__(self, inner: _FfnFp8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_gate_up: cute.Pointer, w_gate_up_fp8: cute.Pointer,
+                 w_gate_up_scale: cute.Pointer, w_down: cute.Pointer, w_down_fp8: cute.Pointer,
+                 w_down_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner.body(x, w_gate_up, w_gate_up_fp8, w_gate_up_scale, w_down, w_down_fp8, w_down_scale,
+                        out, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _FfnW8:
@@ -175,15 +220,18 @@ class _FfnW8:
     @cute.jit
     def body(self, x: cute.Pointer, w_gate_up_fp8: cute.Pointer, w_gate_up_scale: cute.Pointer,
              w_down_fp8: cute.Pointer, w_down_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
-             rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+             rows: Int32, fp8_rows: Int32, stream: cuda.CUstream,
+             live_rows_ptr: cute.Pointer | None = None):
         base = Int64(scratch.toint())
         gate_up = cute.make_ptr(cutlass.BFloat16, base, cute.AddressSpace.gmem, assumed_align=16)
         hidden_at = base + _align_i64(Int64(rows) * Int64(4 * self.i))
         hidden = cute.make_ptr(cutlass.BFloat16, hidden_at, cute.AddressSpace.gmem, assumed_align=16)
         qscratch = hidden_at + _align_i64(Int64(rows) * Int64(2 * self.i))
-        self.gate_up(x, w_gate_up_fp8, w_gate_up_scale, gate_up, rows, fp8_rows, qscratch, stream)
-        self.swiglu(gate_up, hidden, rows, stream)
-        self.down(hidden, w_down_fp8, w_down_scale, out, rows, fp8_rows, qscratch, stream)
+        self.gate_up(x, w_gate_up_fp8, w_gate_up_scale, gate_up, rows, fp8_rows, qscratch, stream,
+                     live_rows_ptr=live_rows_ptr)
+        self.swiglu(gate_up, hidden, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.down(hidden, w_down_fp8, w_down_scale, out, rows, fp8_rows, qscratch, stream,
+                  live_rows_ptr=live_rows_ptr)
 
 
 class _FfnW8Decode(_FfnW8):
@@ -193,6 +241,18 @@ class _FfnW8Decode(_FfnW8):
                  rows: Int32, stream: cuda.CUstream):
         self.body(x, w_gate_up_fp8, w_gate_up_scale, w_down_fp8, w_down_scale, out, scratch, rows,
                   Int32(FP8_DECODE_ROWS), stream)
+
+
+class _FfnW8DecodeLive:
+    def __init__(self, inner: _FfnW8Decode):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_gate_up_fp8: cute.Pointer, w_gate_up_scale: cute.Pointer,
+                 w_down_fp8: cute.Pointer, w_down_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner.body(x, w_gate_up_fp8, w_gate_up_scale, w_down_fp8, w_down_scale, out, scratch, rows,
+                        Int32(FP8_DECODE_ROWS), stream, live_rows_ptr=live_rows_ptr)
 
 
 class _FfnW8Prefill(_FfnW8):
@@ -272,29 +332,35 @@ def _compile_glm_ffn_tensor_w8(g: GLMGeometry, inter: int, max_rows: int) -> Aot
     )
 
 
-def _compile_glm_ffn_w8(g: GLMGeometry, inter: int, max_rows: int, mode: str) -> AotProgram:
+def _compile_glm_ffn_w8(g: GLMGeometry, inter: int, max_rows: int, mode: str,
+                        live_rows: bool = False) -> AotProgram:
     prefill = mode == "prefill"
+    if live_rows and prefill:
+        raise ValueError("live_rows is supported only for decode glm_ffn programs")
     launch = (_FfnW8Prefill if prefill else _FfnW8Decode)(g, inter, int(max_rows) if prefill else None)
+    program_launch = _FfnW8DecodeLive(launch) if live_rows else launch
     h, i = g.hidden, int(inter)
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
         *fp8_only_operands("w_gate_up", 2 * i, h, prefill=prefill),
         *fp8_only_operands("w_down", h, i, prefill=prefill),
         Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
         Operand("scratch", torch.uint8, "[ffn_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     return compile_program(
-        launch, name="glm_ffn", operands=operands, scalars=w8_scalars(prefill),
-        key=(int(max_rows), mode, launch.key()),
+        program_launch, name="glm_ffn", operands=operands, scalars=w8_scalars(prefill),
+        key=(int(max_rows), mode, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "inter": i, "max_rows": int(max_rows), "fp8_weights": "only", "mode": mode,
-                  "exact_row_cap": min(launch.gate_up.exact_row_cap, launch.down.exact_row_cap)},
+                  "exact_row_cap": min(launch.gate_up.exact_row_cap, launch.down.exact_row_cap),
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": launch.scratch_bytes},
         doc=__doc__,
     )
 
 
 def compile_glm_ffn_aot(g: GLMGeometry = GLM53, *, inter: int, max_rows: int, fp8: bool = False,
-                        fp8_only: str | None = None, tensor_scales: bool = False) -> AotProgram:
+                        fp8_only: str | None = None, tensor_scales: bool = False,
+                        live_rows: bool = False) -> AotProgram:
     """SwiGLU MLP of intermediate ``inter`` for ``rows <= max_rows``; ``fp8``
     adds the decode FP8 weight operands. ``fp8_only`` (``"decode"`` or ``"prefill"``)
     takes the weights as E4M3 + FP32 128x128 scales only, no BF16 copies (see
@@ -305,12 +371,15 @@ def compile_glm_ffn_aot(g: GLMGeometry = GLM53, *, inter: int, max_rows: int, fp
     if tensor_scales:
         if fp8_only != "prefill":
             raise ValueError("tensor_scales programs are prefill programs (fp8_only='prefill')")
+        if live_rows:
+            raise ValueError("live_rows is not supported for tensor_scales prefill FFN programs")
         return _compile_glm_ffn_tensor_w8(g, inter, max_rows)
     if fp8_only is not None:
-        return _compile_glm_ffn_w8(g, inter, max_rows, check_w8_mode(fp8_only))
+        return _compile_glm_ffn_w8(g, inter, max_rows, check_w8_mode(fp8_only), live_rows=live_rows)
     launch = (_FfnFp8 if fp8 else _Ffn)(g, inter, fp8)
+    program_launch = (_FfnFp8Live(launch) if fp8 else _FfnLive(launch)) if live_rows else launch
     h, i = g.hidden, int(inter)
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
         Operand("w_gate_up", torch.bfloat16, f"[{2 * i},{h}]"),
         *(fp8_operands("w_gate_up", 2 * i, h) if fp8 else ()),
@@ -318,12 +387,13 @@ def compile_glm_ffn_aot(g: GLMGeometry = GLM53, *, inter: int, max_rows: int, fp
         *(fp8_operands("w_down", h, i) if fp8 else ()),
         Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
         Operand("scratch", torch.uint8, "[ffn_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     return compile_program(
-        launch, name="glm_ffn", operands=operands, scalars=(Scalar("rows"),),
-        key=(int(max_rows), fp8, launch.key()),
+        program_launch, name="glm_ffn", operands=operands, scalars=(Scalar("rows"),),
+        key=(int(max_rows), fp8, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "inter": i, "max_rows": int(max_rows), "fp8_weights": fp8,
-                  "exact_row_cap": min(launch.gate_up.exact_row_cap, launch.down.exact_row_cap)},
+                  "exact_row_cap": min(launch.gate_up.exact_row_cap, launch.down.exact_row_cap),
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: ffn_scratch_bytes(i, rows)},
         doc=__doc__,
     )
@@ -345,37 +415,54 @@ def compile_glm_prefill_router_scores_aot(g: GLMGeometry = GLM53) -> AotProgram:
     )
 
 
-def compile_glm_router_scores_aot(g: GLMGeometry = GLM53) -> AotProgram:
+class _GlmRouterScoresLive:
+    """Decode-bucket router scores over the canonical row-invariant skinny GEMV."""
+
+    def __init__(self, skinny):
+        self.skinny = skinny
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w: cute.Pointer, logits: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, live_rows: Int32, stream: cuda.CUstream):
+        self.skinny(x, w, logits, live_rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_glm_router_scores_aot(g: GLMGeometry = GLM53, *, live_rows: bool = False) -> AotProgram:
     """FP32 router logits (skinny GEMV <= 64 rows, row-invariant; TMA warp-MMA above)."""
     from .dsv4_ffn import ROUTER_SKINNY_MAX_ROWS, _RouterScores
 
     e, h = g.routed_experts, g.hidden
     launch = _RouterScores(e, h)
     s = launch.skinny
+    program_launch = _GlmRouterScoresLive(s) if live_rows else launch
     return compile_program(
-        launch, name="glm_router_scores",
-        operands=(Operand("x", torch.bfloat16, f"[rows,{h}]"),
+        program_launch, name="glm_router_scores",
+        operands=with_live_rows((Operand("x", torch.bfloat16, f"[rows,{h}]"),
                   Operand("w", torch.bfloat16, f"[{e},{h}]", note="mlp.gate.weight"),
-                  Operand("logits", torch.float32, f"[rows,{e}]", "out")),
+                  Operand("logits", torch.float32, f"[rows,{e}]", "out")), live_rows),
         scalars=(Scalar("live_rows"),),
-        key=(e, h, ROUTER_SKINNY_MAX_ROWS, s.tiles_by_rows),
-        geometry={"hidden": h, "experts": e, "skinny_max_rows": ROUTER_SKINNY_MAX_ROWS, "exact_row_cap": ROUTER_SKINNY_MAX_ROWS}, doc=__doc__,
+        key=(e, h, ROUTER_SKINNY_MAX_ROWS, s.tiles_by_rows) + (("live_rows",) if live_rows else ()),
+        geometry={"hidden": h, "experts": e, "skinny_max_rows": ROUTER_SKINNY_MAX_ROWS,
+                  "exact_row_cap": ROUTER_SKINNY_MAX_ROWS, **({"live_rows": True} if live_rows else {})},
+        doc=__doc__,
     )
 
 
-def compile_glm_expert_input_quant_aot(g: GLMGeometry = GLM53) -> AotProgram:
+def compile_glm_expert_input_quant_aot(g: GLMGeometry = GLM53, *, live_rows: bool = False) -> AotProgram:
     """Routed-expert BF16 -> FP8 K32 wire rows at the GLM width."""
     from b12x._lib.quant.mxfp8_rows import compile_mxfp8_rows_quant_aot
 
     h = g.hidden
-    compiled = compile_mxfp8_rows_quant_aot(size_k=h, expected_m=80, amax_floor=1e-4, wire_rows=True)
+    compiled = compile_mxfp8_rows_quant_aot(
+        size_k=h, expected_m=80, amax_floor=1e-4, wire_rows=True, live_rows=live_rows)
     return AotProgram(
         name="glm_expert_input_quant", compiled=compiled,
-        operands=(Operand("source_ptr", torch.bfloat16, f"[rows,{h}]"),
+        operands=with_live_rows((Operand("source_ptr", torch.bfloat16, f"[rows,{h}]"),
                   Operand("values_ptr", torch.uint32, f"[rows,{(h + h // 32) // 4}] (u8 [rows,{h + h // 32}])", "out"),
                   Operand("scale_rows_ptr", torch.uint8, "values_ptr + H", "out"),
-                  Operand("scale_mma_ptr", torch.uint8, "unused", "in")),
+                  Operand("scale_mma_ptr", torch.uint8, "unused", "in")), live_rows),
         scalars=(Scalar("m"), Scalar("grid_x")),
-        geometry={"hidden": h, "row_bytes": h + h // 32, "expected_m": 80, "amax_floor": 1e-4, "exact_row_cap": 2**31 - 1},
+        geometry={"hidden": h, "row_bytes": h + h // 32, "expected_m": 80, "amax_floor": 1e-4,
+                  "exact_row_cap": 2**31 - 1, **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )
