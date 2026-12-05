@@ -29,6 +29,7 @@ from b12x.attention._shared.gqa_int_cache import store_int_head_strided32, zero_
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _bf16, _fp8_scale, _warp_max, _warp_sum
 from ._fp8_moe_kernels import _post_silu_product
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from ._qwen4_kernels import _sigmoid
 
 
@@ -105,11 +106,21 @@ class AffineNorm:
         self.round_normalized_before_weight = bool(round_normalized_before_weight)
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, weight: cute.Pointer, bias: cute.Pointer,
+                cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(x, weight, bias, cos, sin, positions, out).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+        else:
+            self.kernel(x, weight, bias, cos, sin, positions, out, rows, live_rows_ptr).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, bias: cute.Pointer,
                  cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer, out: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        self.kernel(x, weight, bias, cos, sin, positions, out).launch(
-            grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+        self._launch(x, weight, bias, cos, sin, positions, out, rows, stream)
 
     @cute.jit
     def _normalized(self, x: cute.Tensor, weight: cute.Tensor, bias: cute.Tensor,
@@ -128,10 +139,14 @@ class AffineNorm:
 
     @cute.kernel
     def kernel(self, x: cute.Pointer, weight: cute.Pointer, bias: cute.Pointer,
-               cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer, out: cute.Pointer):
+               cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         x, weight, bias = _view(x), _view(weight), _view(bias)
         cos, sin, positions, out = _view(cos), _view(sin), _view(positions), _view(out)
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         head = Int64(cute.arch.block_idx()[1])
         lane = Int32(cute.arch.thread_idx()[0])
         base = (row * Int64(self.heads) + head) * Int64(self.width)
@@ -193,11 +208,22 @@ class RuntimeAffineNorm(AffineNorm):
         self.vector_io = bool(vector_io)
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, weight: cute.Pointer, bias: cute.Pointer,
+                cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer, out: cute.Pointer,
+                rows: Int32, epsilon: Float32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(x, weight, bias, cos, sin, positions, out, epsilon).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+        else:
+            self.kernel(x, weight, bias, cos, sin, positions, out, epsilon, rows, live_rows_ptr).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, bias: cute.Pointer,
                  cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer, out: cute.Pointer,
                  rows: Int32, epsilon: Float32, stream: cuda.CUstream):
-        self.kernel(x, weight, bias, cos, sin, positions, out, epsilon).launch(
-            grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+        self._launch(x, weight, bias, cos, sin, positions, out, rows, epsilon, stream)
 
     @cute.jit
     def _wide(self, x_addr: Int64, w_addr: Int64, out_addr: Int64, x: cute.Tensor,
@@ -252,12 +278,17 @@ class RuntimeAffineNorm(AffineNorm):
 
     @cute.kernel
     def kernel(self, x: cute.Pointer, weight: cute.Pointer, bias: cute.Pointer,
-               cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer, out: cute.Pointer, epsilon: Float32):
+               cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer, out: cute.Pointer,
+               epsilon: Float32, rows: Int32 | None = None,
+               live_rows_ptr: cute.Pointer | None = None):
         x_addr, w_addr, out_addr = (Int64(x.toint()), Int64(weight.toint()),
                                     Int64(out.toint()))
         x, weight, bias = _view(x), _view(weight), _view(bias)
         cos, sin, positions, out = _view(cos), _view(sin), _view(positions), _view(out)
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         head = Int64(cute.arch.block_idx()[1])
         lane = Int32(cute.arch.thread_idx()[0])
         base = (row * Int64(self.heads) + head) * Int64(self.width)
@@ -339,14 +370,31 @@ class _Hy4Bf16RmsNormWide:
         return cute.struct(NormStorage)
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(Int64(x.toint()), Int64(weight.toint()), Int64(out.toint())).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), use_pdl=self.use_pdl, stream=stream)
+        else:
+            self.kernel(Int64(x.toint()), Int64(weight.toint()), Int64(out.toint()),
+                        rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), use_pdl=self.use_pdl, stream=stream)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        self.kernel(Int64(x.toint()), Int64(weight.toint()), Int64(out.toint())).launch(
-            grid=(rows, 1, 1), block=(self.threads, 1, 1), use_pdl=self.use_pdl, stream=stream)
+        self._launch(x, weight, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, x_addr: Int64, w_addr: Int64, out_addr: Int64):
+    def kernel(self, x_addr: Int64, w_addr: Int64, out_addr: Int64,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                if cutlass.const_expr(self.use_pdl):
+                    if row == Int64(0):
+                        cute.arch.griddepcontrol_wait()
+                exit_thread()
         tidx = Int32(cute.arch.thread_idx()[0])
         warp = tidx >> Int32(5)
         lane = tidx & Int32(31)
@@ -408,19 +456,35 @@ class _Hy4Bf16RmsNorm128:
         self.threads = self.warps_per_cta * 32
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        blocks = (rows + Int32(self.warps_per_cta - 1)) // Int32(self.warps_per_cta)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(Int64(x.toint()), Int64(weight.toint()), Int64(out.toint()), rows).launch(
+                grid=(blocks, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(Int64(x.toint()), Int64(weight.toint()), Int64(out.toint()), rows,
+                        live_rows_ptr).launch(
+                grid=(blocks, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        blocks = (rows + Int32(self.warps_per_cta - 1)) // Int32(self.warps_per_cta)
-        self.kernel(Int64(x.toint()), Int64(weight.toint()), Int64(out.toint()), rows).launch(
-            grid=(blocks, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(x, weight, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, x_addr: Int64, w_addr: Int64, out_addr: Int64, rows: Int32):
+    def kernel(self, x_addr: Int64, w_addr: Int64, out_addr: Int64, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         tidx = Int32(cute.arch.thread_idx()[0])
         warp = tidx >> Int32(5)
         lane = tidx & Int32(31)
+        limit = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            limit = load_live_rows(rows, live_rows_ptr)
+            if Int32(cute.arch.block_idx()[0]) * Int32(self.warps_per_cta) >= limit:
+                exit_thread()
         row = Int32(cute.arch.block_idx()[0]) * Int32(self.warps_per_cta) + warp
-        if row < rows:
+        if row < limit:
             col = Int64(lane) * Int64(4)
             row_off = (Int64(row) * Int64(128) + col) * Int64(2)
             wu0, wu1 = ld_global_nc_v2_u32(w_addr + col * Int64(2))
@@ -450,14 +514,44 @@ class _Hy4Bf16RmsNorm:
             self.prefill = _Hy4Bf16RmsNorm128(eps, warps_per_cta=4)
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, weight: cute.Pointer, bias: cute.Pointer,
+                cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if rows > Int32(0):
+            if rows <= Int32(64):
+                self.decode._launch(x, weight, out, rows, stream, live_rows_ptr=live_rows_ptr)
+            else:
+                self.prefill._launch(x, weight, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, bias: cute.Pointer,
                  cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer, out: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        if rows > Int32(0):
-            if rows <= Int32(64):
-                self.decode(x, weight, out, rows, stream)
-            else:
-                self.prefill(x, weight, out, rows, stream)
+        self._launch(x, weight, bias, cos, sin, positions, out, rows, stream)
+
+
+class _AffineNormLive:
+    def __init__(self, launch):
+        self.launch = launch
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, weight: cute.Pointer, bias: cute.Pointer,
+                 cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.launch._launch(x, weight, bias, cos, sin, positions, out, rows, stream,
+                            live_rows_ptr=live_rows_ptr)
+
+
+class _RuntimeAffineNormLive:
+    def __init__(self, launch: RuntimeAffineNorm):
+        self.launch = launch
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, weight: cute.Pointer, bias: cute.Pointer,
+                 cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, epsilon: Float32, stream: cuda.CUstream):
+        self.launch._launch(x, weight, bias, cos, sin, positions, out, rows, epsilon, stream,
+                            live_rows_ptr=live_rows_ptr)
 
 
 class ResidualAdd:
@@ -465,18 +559,45 @@ class ResidualAdd:
         self.width = int(width)
 
     @cute.jit
+    def _launch(self, residual: cute.Pointer, delta: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(residual, delta, out, Int64(rows) * Int64(self.width)).launch(
+                grid=((Int64(rows) * Int64(self.width) + Int64(255)) // Int64(256), 1, 1),
+                block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(residual, delta, out, Int64(rows) * Int64(self.width),
+                        rows, live_rows_ptr).launch(
+                grid=((Int64(rows) * Int64(self.width) + Int64(255)) // Int64(256), 1, 1),
+                block=(256, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, residual: cute.Pointer, delta: cute.Pointer, out: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        self.kernel(residual, delta, out, Int64(rows) * Int64(self.width)).launch(
-            grid=((Int64(rows) * Int64(self.width) + Int64(255)) // Int64(256), 1, 1),
-            block=(256, 1, 1), stream=stream)
+        self._launch(residual, delta, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, residual: cute.Pointer, delta: cute.Pointer, out: cute.Pointer, count: Int64):
+    def kernel(self, residual: cute.Pointer, delta: cute.Pointer, out: cute.Pointer, count: Int64,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         residual, delta, out = _view(residual), _view(delta), _view(out)
+        limit = count
+        if cutlass.const_expr(live_rows_ptr is not None):
+            limit = Int64(load_live_rows(rows, live_rows_ptr)) * Int64(self.width)
+            if Int64(cute.arch.block_idx()[0]) * Int64(256) >= limit:
+                exit_thread()
         i = Int64(cute.arch.block_idx()[0]) * Int64(256) + Int64(cute.arch.thread_idx()[0])
-        if i < count:
+        if i < limit:
             out[i] = _add(Float32(residual[i]), Float32(delta[i]))
+
+
+class _ResidualAddLive:
+    def __init__(self, launch: ResidualAdd):
+        self.launch = launch
+
+    @cute.jit
+    def __call__(self, residual: cute.Pointer, delta: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.launch._launch(residual, delta, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class GatedResidualBf16:
@@ -484,20 +605,47 @@ class GatedResidualBf16:
         self.width = int(width)
 
     @cute.jit
+    def _launch(self, residual: cute.Pointer, delta: cute.Pointer, gate: cute.Pointer,
+                out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        count = Int64(rows) * Int64(self.width)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(residual, delta, gate, out, count).launch(
+                grid=((count + Int64(255)) // Int64(256), 1, 1), block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(residual, delta, gate, out, count, rows, live_rows_ptr).launch(
+                grid=((count + Int64(255)) // Int64(256), 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, residual: cute.Pointer, delta: cute.Pointer, gate: cute.Pointer,
                  out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        count = Int64(rows) * Int64(self.width)
-        self.kernel(residual, delta, gate, out, count).launch(
-            grid=((count + Int64(255)) // Int64(256), 1, 1), block=(256, 1, 1), stream=stream)
+        self._launch(residual, delta, gate, out, rows, stream)
 
     @cute.kernel
     def kernel(self, residual: cute.Pointer, delta: cute.Pointer, gate: cute.Pointer,
-               out: cute.Pointer, count: Int64):
+               out: cute.Pointer, count: Int64,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         residual, delta, gate, out = _view(residual), _view(delta), _view(gate), _view(out)
+        limit = count
+        if cutlass.const_expr(live_rows_ptr is not None):
+            limit = Int64(load_live_rows(rows, live_rows_ptr)) * Int64(self.width)
+            if Int64(cute.arch.block_idx()[0]) * Int64(256) >= limit:
+                exit_thread()
         i = Int64(cute.arch.block_idx()[0]) * Int64(256) + Int64(cute.arch.thread_idx()[0])
-        if i < count:
+        if i < limit:
             col = i % Int64(self.width)
             out[i] = _add(Float32(residual[i]), _mul(Float32(delta[i]), Float32(gate[col]))).to(BFloat16)
+
+
+class _GatedResidualBf16Live:
+    def __init__(self, launch: GatedResidualBf16):
+        self.launch = launch
+
+    @cute.jit
+    def __call__(self, residual: cute.Pointer, delta: cute.Pointer, gate: cute.Pointer,
+                 out: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.launch._launch(residual, delta, gate, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class HeadGate:
@@ -505,19 +653,42 @@ class HeadGate:
         self.heads, self.dim = int(heads), int(dim)
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, logits: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(x, logits, out).launch(grid=(rows, self.heads, 1), block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(x, logits, out, rows, live_rows_ptr).launch(
+                grid=(rows, self.heads, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, logits: cute.Pointer, out: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        self.kernel(x, logits, out).launch(grid=(rows, self.heads, 1), block=(256, 1, 1), stream=stream)
+        self._launch(x, logits, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, x: cute.Pointer, logits: cute.Pointer, out: cute.Pointer):
+    def kernel(self, x: cute.Pointer, logits: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         x, logits, out = _view(x), _view(logits), _view(out)
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int64(cute.arch.block_idx()[0]) >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         head = Int64(cute.arch.block_idx()[0]) * Int64(self.heads) + Int64(cute.arch.block_idx()[1])
         gate = _bf16(_sigmoid(Float32(logits[head])))
         for chunk in cutlass.range_constexpr((self.dim + 255) // 256):
             dim = Int64(chunk * 256) + Int64(cute.arch.thread_idx()[0])
             if dim < Int64(self.dim):
                 out[head * Int64(self.dim) + dim] = _mul(Float32(x[head * Int64(self.dim) + dim]), gate).to(BFloat16)
+
+
+class _HeadGateLive:
+    def __init__(self, launch: HeadGate):
+        self.launch = launch
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, logits: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.launch._launch(x, logits, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class RouteWeights:
@@ -527,14 +698,28 @@ class RouteWeights:
         self.epsilon, self.factor = float(epsilon), float(factor)
 
     @cute.jit
+    def _launch(self, logits: cute.Pointer, bias: cute.Pointer, ids: cute.Pointer,
+                out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(logits, bias, ids, out).launch(grid=(rows, 1, 1), block=(32, 1, 1), stream=stream)
+        else:
+            self.kernel(logits, bias, ids, out, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, logits: cute.Pointer, bias: cute.Pointer, ids: cute.Pointer,
                  out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(logits, bias, ids, out).launch(grid=(rows, 1, 1), block=(32, 1, 1), stream=stream)
+        self._launch(logits, bias, ids, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, logits: cute.Pointer, bias: cute.Pointer, ids: cute.Pointer, out: cute.Pointer):
+    def kernel(self, logits: cute.Pointer, bias: cute.Pointer, ids: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         logits, bias, ids, out = _view(logits), _view(bias), _view(ids), _view(out)
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         if Int32(cute.arch.thread_idx()[0]) == Int32(0):
             values = cute.make_rmem_tensor(cute.make_layout((self.topk,), stride=(1,)), Float32)
             denominator = Float32(0.0)
@@ -549,25 +734,62 @@ class RouteWeights:
                 out[row * Int64(self.topk) + Int64(slot)] = _mul(div_rn_f32(values[slot], denominator), Float32(self.factor))
 
 
+class _RouteWeightsLive:
+    def __init__(self, launch: RouteWeights):
+        self.launch = launch
+
+    @cute.jit
+    def __call__(self, logits: cute.Pointer, bias: cute.Pointer, ids: cute.Pointer,
+                 out: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.launch._launch(logits, bias, ids, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
 class PostSilu:
     def __init__(self, width, limit):
         self.width, self.limit = int(width), float(limit)
 
     @cute.jit
+    def _launch(self, gate_up: cute.Pointer, out: cute.Pointer, rows: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(gate_up, out, Int64(rows) * Int64(self.width)).launch(
+                grid=((Int64(rows) * Int64(self.width) + Int64(255)) // Int64(256), 1, 1),
+                block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(gate_up, out, Int64(rows) * Int64(self.width), rows, live_rows_ptr).launch(
+                grid=((Int64(rows) * Int64(self.width) + Int64(255)) // Int64(256), 1, 1),
+                block=(256, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, gate_up: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(gate_up, out, Int64(rows) * Int64(self.width)).launch(
-            grid=((Int64(rows) * Int64(self.width) + Int64(255)) // Int64(256), 1, 1),
-            block=(256, 1, 1), stream=stream)
+        self._launch(gate_up, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, gate_up: cute.Pointer, out: cute.Pointer, count: Int64):
+    def kernel(self, gate_up: cute.Pointer, out: cute.Pointer, count: Int64,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         gate_up, out = _view(gate_up), _view(out)
+        limit = count
+        if cutlass.const_expr(live_rows_ptr is not None):
+            limit = Int64(load_live_rows(rows, live_rows_ptr)) * Int64(self.width)
+            if Int64(cute.arch.block_idx()[0]) * Int64(256) >= limit:
+                exit_thread()
         i = Int64(cute.arch.block_idx()[0]) * Int64(256) + Int64(cute.arch.thread_idx()[0])
-        if i < count:
+        if i < limit:
             row, col = i // Int64(self.width), i % Int64(self.width)
             base = row * Int64(2 * self.width) + col
             out[i] = Float32(_post_silu_product(Float32(gate_up[base]),
                 Float32(gate_up[base + Int64(self.width)]), self.limit)).to(BFloat16)
+
+
+class _PostSiluLive:
+    def __init__(self, launch: PostSilu):
+        self.launch = launch
+
+    @cute.jit
+    def __call__(self, gate_up: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.launch._launch(gate_up, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class PostSiluSplit:
@@ -577,18 +799,45 @@ class PostSiluSplit:
         self.width, self.limit = int(width), float(limit)
 
     @cute.jit
+    def _launch(self, gate: cute.Pointer, up: cute.Pointer, out: cute.Pointer, rows: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(gate, up, out, Int64(rows) * Int64(self.width)).launch(
+                grid=((Int64(rows) * Int64(self.width) + Int64(255)) // Int64(256), 1, 1),
+                block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(gate, up, out, Int64(rows) * Int64(self.width),
+                        rows, live_rows_ptr).launch(
+                grid=((Int64(rows) * Int64(self.width) + Int64(255)) // Int64(256), 1, 1),
+                block=(256, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, gate: cute.Pointer, up: cute.Pointer, out: cute.Pointer, rows: Int32,
                  stream: cuda.CUstream):
-        self.kernel(gate, up, out, Int64(rows) * Int64(self.width)).launch(
-            grid=((Int64(rows) * Int64(self.width) + Int64(255)) // Int64(256), 1, 1),
-            block=(256, 1, 1), stream=stream)
+        self._launch(gate, up, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, gate: cute.Pointer, up: cute.Pointer, out: cute.Pointer, count: Int64):
+    def kernel(self, gate: cute.Pointer, up: cute.Pointer, out: cute.Pointer, count: Int64,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         gate, up, out = _view(gate), _view(up), _view(out)
+        limit = count
+        if cutlass.const_expr(live_rows_ptr is not None):
+            limit = Int64(load_live_rows(rows, live_rows_ptr)) * Int64(self.width)
+            if Int64(cute.arch.block_idx()[0]) * Int64(256) >= limit:
+                exit_thread()
         i = Int64(cute.arch.block_idx()[0]) * Int64(256) + Int64(cute.arch.thread_idx()[0])
-        if i < count:
+        if i < limit:
             out[i] = Float32(_post_silu_product(Float32(gate[i]), Float32(up[i]), self.limit)).to(BFloat16)
+
+
+class _PostSiluSplitLive:
+    def __init__(self, launch: PostSiluSplit):
+        self.launch = launch
+
+    @cute.jit
+    def __call__(self, gate: cute.Pointer, up: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.launch._launch(gate, up, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class ScaleProjection:
@@ -599,19 +848,49 @@ class ScaleProjection:
         self.projection = glm_projection(outputs, width)
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+                scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.projection(x, weight, scratch, rows, stream)
+            self.scale(scratch, out, Int64(rows) * Int64(self.outputs)).launch(
+                grid=((Int64(rows) * Int64(self.outputs) + Int64(255)) // Int64(256), 1, 1),
+                block=(256, 1, 1), stream=stream)
+        else:
+            self.projection(x, weight, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.scale(scratch, out, Int64(rows) * Int64(self.outputs),
+                       rows, live_rows_ptr).launch(
+                grid=((Int64(rows) * Int64(self.outputs) + Int64(255)) // Int64(256), 1, 1),
+                block=(256, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
                  scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.projection(x, weight, scratch, rows, stream)
-        self.scale(scratch, out, Int64(rows) * Int64(self.outputs)).launch(
-            grid=((Int64(rows) * Int64(self.outputs) + Int64(255)) // Int64(256), 1, 1),
-            block=(256, 1, 1), stream=stream)
+        self._launch(x, weight, out, scratch, rows, stream)
 
     @cute.kernel
-    def scale(self, projected: cute.Pointer, out: cute.Pointer, count: Int64):
+    def scale(self, projected: cute.Pointer, out: cute.Pointer, count: Int64,
+              rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         projected, out = _view(projected), _view(out)
+        limit = count
+        if cutlass.const_expr(live_rows_ptr is not None):
+            limit = Int64(load_live_rows(rows, live_rows_ptr)) * Int64(self.outputs)
+            if Int64(cute.arch.block_idx()[0]) * Int64(256) >= limit:
+                exit_thread()
         i = Int64(cute.arch.block_idx()[0]) * Int64(256) + Int64(cute.arch.thread_idx()[0])
-        if i < count:
+        if i < limit:
             out[i] = _mul(Float32(projected[i]), Float32(self.prescale))
+
+
+class _ScaleProjectionLive:
+    def __init__(self, launch: ScaleProjection):
+        self.launch = launch
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.launch._launch(x, weight, out, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 def fp8_kv_plane_bytes(kv_heads, head_dim):
@@ -633,12 +912,25 @@ class PackBf16KvPlane:
         self.vectors = self.head_bytes // 16
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(x, out).launch(grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+        else:
+            self.kernel(x, out, rows, live_rows_ptr).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(x, out).launch(grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+        self._launch(x, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, x: cute.Pointer, out: cute.Pointer):
+    def kernel(self, x: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         lane, _, _ = cute.arch.thread_idx()
         self.pack_row(x, out, row, head, lane, Int64(row))
 
@@ -665,12 +957,25 @@ class PackFp8KvPlane:
         self.values_per_lane = self.dim // 32
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(x, out).launch(grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+        else:
+            self.kernel(x, out, rows, live_rows_ptr).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(x, out).launch(grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+        self._launch(x, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, x: cute.Pointer, out: cute.Pointer):
+    def kernel(self, x: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         lane, _, _ = cute.arch.thread_idx()
         self.pack_row(x, out, row, head, lane, Int64(row))
 
@@ -731,12 +1036,25 @@ class PackIntKvPlane:
         self.row_bytes = self.layout.record_bytes
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(x, out).launch(grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+        else:
+            self.kernel(x, out, rows, live_rows_ptr).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(x, out).launch(grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+        self._launch(x, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, x: cute.Pointer, out: cute.Pointer):
+    def kernel(self, x: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         lane, _, _ = cute.arch.thread_idx()
         self.pack_row(x, out, row, head, lane, Int64(row))
 
@@ -753,51 +1071,95 @@ class PackIntKvPlane:
             zero_record_pad(record, Int32(lane), self.layout)
 
 
-def compile_pack_int_kv_plane_aot(*, kv_heads, head_dim=192, kv_format="i8"):
+class _PackKvPlaneLive:
+    def __init__(self, launch):
+        self.launch = launch
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.launch._launch(x, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _Bf16ProjectionLive:
+    def __init__(self, projection):
+        self.projection = projection
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.projection(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def _check_live_rows(live_rows):
+    if not isinstance(live_rows, bool):
+        raise ValueError("live_rows must be boolean")
+
+
+def compile_pack_int_kv_plane_aot(*, kv_heads, head_dim=192, kv_format="i8",
+                                  live_rows: bool = False):
     """Native contiguous staging writer used by separate K/V cache owners."""
+    _check_live_rows(live_rows)
     launch = PackIntKvPlane(kv_heads, head_dim, kv_format)
-    return compile_program(launch, name="pack_int_kv_plane", operands=(
+    callable_ = _PackKvPlaneLive(launch) if live_rows else launch
+    return compile_program(callable_, name="pack_int_kv_plane", operands=with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{kv_heads},{head_dim}]"),
-        Operand("out", torch.uint8, f"[rows,{launch.row_bytes}]", "out")),
-        scalars=(Scalar("rows"),), key=(int(kv_heads), int(head_dim), kv_format),
+        Operand("out", torch.uint8, f"[rows,{launch.row_bytes}]", "out")), live_rows),
+        scalars=(Scalar("rows"),),
+        key=(int(kv_heads), int(head_dim), kv_format) + (("live_rows",) if live_rows else ()),
         geometry=dict(kv_heads=int(kv_heads), head_dim=int(head_dim), kv_format=kv_format,
                       record_bytes=launch.row_bytes, scale_offset=launch.layout.k_scales_offset,
-                      zp_offset=launch.layout.k_zps_offset))
+                      zp_offset=launch.layout.k_zps_offset,
+                      **({"live_rows": True} if live_rows else {})))
 
 
-def compile_pack_fp8_kv_plane_aot(*, kv_heads, head_dim=192):
+def compile_pack_fp8_kv_plane_aot(*, kv_heads, head_dim=192, live_rows: bool = False):
+    _check_live_rows(live_rows)
     launch = PackFp8KvPlane(kv_heads, head_dim)
-    return compile_program(launch, name="pack_fp8_kv_plane", operands=(
+    callable_ = _PackKvPlaneLive(launch) if live_rows else launch
+    return compile_program(callable_, name="pack_fp8_kv_plane", operands=with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{kv_heads},{head_dim}]"),
-        Operand("out", torch.uint8, f"[rows,{launch.row_bytes}]", "out")),
-        scalars=(Scalar("rows"),), key=(int(kv_heads), int(head_dim)),
+        Operand("out", torch.uint8, f"[rows,{launch.row_bytes}]", "out")), live_rows),
+        scalars=(Scalar("rows"),),
+        key=(int(kv_heads), int(head_dim)) + (("live_rows",) if live_rows else ()),
         geometry=dict(kv_heads=int(kv_heads), head_dim=int(head_dim), kv_format="fp8",
-                      record_bytes=launch.row_bytes, scale_offset=launch.payload_bytes))
+                      record_bytes=launch.row_bytes, scale_offset=launch.payload_bytes,
+                      **({"live_rows": True} if live_rows else {})))
 
 
-def compile_post_silu_aot(*, width, limit):
+def compile_post_silu_aot(*, width, limit, live_rows: bool = False):
     if width <= 0:
         raise ValueError("width must be positive")
     _positive("limit", limit)
-    return compile_program(PostSilu(width, limit), name="post_silu_product", operands=(
+    _check_live_rows(live_rows)
+    launch = PostSilu(width, limit)
+    callable_ = _PostSiluLive(launch) if live_rows else launch
+    return compile_program(callable_, name="post_silu_product", operands=with_live_rows((
         Operand("gate_up", torch.bfloat16, f"[rows,{2 * width}] (gate first)"),
-        Operand("out", torch.bfloat16, f"[rows,{width}]", "out")),
-        scalars=(Scalar("rows"),), key=(width, limit), geometry=dict(width=width, limit=limit))
+        Operand("out", torch.bfloat16, f"[rows,{width}]", "out")), live_rows),
+        scalars=(Scalar("rows"),),
+        key=(width, limit) + (("live_rows",) if live_rows else ()),
+        geometry=dict(width=width, limit=limit, **({"live_rows": True} if live_rows else {})))
 
 
-def compile_post_silu_split_aot(*, width, limit):
+def compile_post_silu_split_aot(*, width, limit, live_rows: bool = False):
     if width <= 0:
         raise ValueError("width must be positive")
     _positive("limit", limit)
-    return compile_program(PostSiluSplit(width, limit), name="post_silu_split", operands=(
+    _check_live_rows(live_rows)
+    launch = PostSiluSplit(width, limit)
+    callable_ = _PostSiluSplitLive(launch) if live_rows else launch
+    return compile_program(callable_, name="post_silu_split", operands=with_live_rows((
         Operand("gate", torch.bfloat16, f"[rows,{width}]"),
         Operand("up", torch.bfloat16, f"[rows,{width}]"),
-        Operand("out", torch.bfloat16, f"[rows,{width}]", "out")),
-        scalars=(Scalar("rows"),), key=(width, limit), geometry=dict(width=width, limit=limit))
+        Operand("out", torch.bfloat16, f"[rows,{width}]", "out")), live_rows),
+        scalars=(Scalar("rows"),),
+        key=(width, limit) + (("live_rows",) if live_rows else ()),
+        geometry=dict(width=width, limit=limit, **({"live_rows": True} if live_rows else {})))
 
 
 def compile_bf16_projection_aot(*, width, outputs, output_dtype=torch.bfloat16, compensated=False,
-                                wide=False):
+                                wide=False, live_rows=False):
     """Canonical BF16 MMA projection, with one explicit output boundary.
 
     FP32 output preserves the accumulator (router/partial sums); BF16 output
@@ -822,8 +1184,8 @@ def compile_bf16_projection_aot(*, width, outputs, output_dtype=torch.bfloat16, 
         raise ValueError("projection dimensions must be positive multiples of eight")
     if output_dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("projection output is BF16 or FP32")
-    if not isinstance(compensated, bool) or not isinstance(wide, bool):
-        raise ValueError("projection compensated and wide must be boolean")
+    if not isinstance(compensated, bool) or not isinstance(wide, bool) or not isinstance(live_rows, bool):
+        raise ValueError("projection compensated, wide and live_rows must be boolean")
     if compensated and wide:
         raise ValueError("the wide prefill route is uncompensated")
     dtype = BFloat16 if output_dtype == torch.bfloat16 else Float32
@@ -835,6 +1197,8 @@ def compile_bf16_projection_aot(*, width, outputs, output_dtype=torch.bfloat16, 
                                compensated=True) \
         if compensated else RoutedBf16Projection(outputs, width, out_dtype=dtype, max_skinny_rows=0,
                                                  wide=wide, wide_min_rows=wide_min_rows)
+    launch_key = launch.key()
+    exact_row_cap = 2**31 - 1 if compensated else launch.exact_row_cap
     geometry = dict(width=width, outputs=outputs, output_dtype=str(output_dtype), skinny_rows=0)
     if compensated:
         geometry["compensated"] = True
@@ -843,50 +1207,78 @@ def compile_bf16_projection_aot(*, width, outputs, output_dtype=torch.bfloat16, 
     if wide:
         geometry["wide"] = True
         geometry["wide_min_rows"] = wide_min_rows
-    return compile_program(launch, name="bf16_projection", operands=(
+    operands = (
         Operand("x", torch.bfloat16, f"[rows,{width}]"),
         Operand("w", torch.bfloat16, f"[{outputs},{width}]"),
-        Operand("out", output_dtype, f"[rows,{outputs}]", "out")),
-        scalars=(Scalar("rows"),), key=(width, outputs, str(output_dtype), launch.key()),
-        geometry={**geometry, "exact_row_cap": 2**31 - 1 if compensated else launch.exact_row_cap})
+        Operand("out", output_dtype, f"[rows,{outputs}]", "out"),
+    )
+    if live_rows:
+        from ._live_rows import with_live_rows
+        if compensated:
+            # The 4-warp 64x128 compensated fallback tile already exceeds 255
+            # registers (STACK>0) for large K; use the spill-free 4-warp 64x64
+            # compensated tile (same ordered-K16 Kahan fold, bitwise identical).
+            spill_free = TmaBf16Projection(outputs, width, out_dtype=dtype, tiles_by_rows=(),
+                                           compute_warps=4, tile_n=64, num_stages=4,
+                                           compensated=True)
+            if launch.row_tiled is not None:
+                launch.row_tiled.default = spill_free
+                launch.kernel = spill_free.kernel
+            else:
+                launch = spill_free
+        operands = with_live_rows(operands, True)
+        launch = _Bf16ProjectionLive(launch)
+        geometry["live_rows"] = True
+    return compile_program(launch, name="bf16_projection", operands=operands,
+        scalars=(Scalar("rows"),),
+        key=(width, outputs, str(output_dtype), launch_key) + (("live_rows",) if live_rows else ()),
+        geometry={**geometry, "exact_row_cap": exact_row_cap})
 
 
-def compile_bf16_scaled_projection_aot(*, width, outputs, prescale):
+def compile_bf16_scaled_projection_aot(*, width, outputs, prescale, live_rows: bool = False):
     if width <= 0 or outputs <= 0:
         raise ValueError("projection dimensions must be positive")
     _positive("prescale", prescale)
+    _check_live_rows(live_rows)
     launch = ScaleProjection(width, outputs, prescale)
-    return compile_program(launch, name="bf16_scaled_projection", operands=(
+    callable_ = _ScaleProjectionLive(launch) if live_rows else launch
+    return compile_program(callable_, name="bf16_scaled_projection", operands=with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{width}]"),
         Operand("weight", torch.bfloat16, f"[{outputs},{width}] (rounded checkpoint weight)"),
         Operand("out", torch.float32, f"[rows,{outputs}]", "out"),
-        Operand("scratch", torch.bfloat16, f"[rows,{outputs}]", "scratch")),
-        scalars=(Scalar("rows"),), key=(width, outputs, prescale),
+        Operand("scratch", torch.bfloat16, f"[rows,{outputs}]", "scratch")), live_rows),
+        scalars=(Scalar("rows"),),
+        key=(width, outputs, prescale) + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: int(rows) * int(outputs) * 2},
-        geometry=dict(width=width, outputs=outputs, prescale=prescale))
+        geometry=dict(width=width, outputs=outputs, prescale=prescale,
+                      **({"live_rows": True} if live_rows else {})))
 
 
 def compile_affine_norm_aot(*, width, heads=1, eps=1e-5, zero_centered=False,
                             subtract_mean=False, bias=False, rotary=0,
                             input_dtype=torch.float32, parameter_dtype=torch.float32,
-                            round_normalized_before_weight=False):
+                            round_normalized_before_weight=False, live_rows: bool = False):
+    _check_live_rows(live_rows)
     if round_normalized_before_weight:
         if (eps is None or zero_centered or subtract_mean or bias or rotary
                 or input_dtype is not torch.bfloat16 or parameter_dtype is not torch.bfloat16):
             raise ValueError("BF16-before-gamma requires constant-epsilon plain BF16 RMSNorm")
         launch = AffineNorm(width, heads, eps, False, False, False, 0,
                             round_normalized_before_weight=True)
-        return compile_program(launch, name="affine_norm_bf16_before_gamma", operands=(
+        callable_ = _AffineNormLive(launch) if live_rows else launch
+        return compile_program(callable_, name="affine_norm_bf16_before_gamma", operands=with_live_rows((
             Operand("x", torch.bfloat16, f"[rows,{heads},{width}]"),
             Operand("weight", torch.bfloat16, f"[{width}]"),
             Operand("bias", torch.bfloat16, "ignored"),
             Operand("cos", torch.bfloat16, "ignored"),
             Operand("sin", torch.bfloat16, "ignored"),
             Operand("positions", torch.int64, "ignored"),
-            Operand("out", torch.bfloat16, f"[rows,{heads},{width}]", "out")),
-            scalars=(Scalar("rows"),), key=(width, heads, eps),
+            Operand("out", torch.bfloat16, f"[rows,{heads},{width}]", "out")), live_rows),
+            scalars=(Scalar("rows"),),
+            key=(width, heads, eps) + (("live_rows",) if live_rows else ()),
             geometry=dict(width=width, heads=heads, eps=eps,
-                          round_normalized_before_weight=True))
+                          round_normalized_before_weight=True,
+                          **({"live_rows": True} if live_rows else {})))
     # None explicitly selects the scalar ABI; the historical default stays constant.
     hy4_bf16_rms = (
         eps == 1e-5
@@ -907,67 +1299,93 @@ def compile_affine_norm_aot(*, width, heads=1, eps=1e-5, zero_centered=False,
               AffineNorm(width, heads, eps, zero_centered, subtract_mean, bias, rotary))
     if width == 192 and rotary and (subtract_mean or bias):
         raise ValueError("fixed D192 Q/K reduction requires RMSNorm without bias")
-    operands = (Operand("x", _dtype(input_dtype), f"[rows,{heads},{width}]"),
+    operands = with_live_rows((Operand("x", _dtype(input_dtype), f"[rows,{heads},{width}]"),
         Operand("weight", _dtype(parameter_dtype), f"[{width}]"),
         Operand("bias", parameter_dtype, f"[{width}] (ignored unless bias)"),
         Operand("cos", torch.bfloat16, f"[positions,{rotary // 2}] (ignored unless rotary)"),
         Operand("sin", torch.bfloat16, f"[positions,{rotary // 2}] (ignored unless rotary)"),
         Operand("positions", torch.int64, "[rows] (ignored unless rotary)"),
-        Operand("out", torch.bfloat16, f"[rows,{heads},{width}]", "out"))
+        Operand("out", torch.bfloat16, f"[rows,{heads},{width}]", "out")), live_rows)
     if eps is None:
-        return compile_program(launch, name="affine_norm_runtime_eps", operands=operands,
+        callable_ = _RuntimeAffineNormLive(launch) if live_rows else launch
+        return compile_program(callable_, name="affine_norm_runtime_eps", operands=operands,
             scalars=(Scalar("rows"), Scalar("epsilon", "float32")),
-            key=(width, heads, zero_centered, subtract_mean, bias, rotary, input_dtype, parameter_dtype),
+            key=(width, heads, zero_centered, subtract_mean, bias, rotary, input_dtype, parameter_dtype)
+                + (("live_rows",) if live_rows else ()),
             version=2,
             geometry=dict(width=width, heads=heads, epsilon="runtime_float32", zero_centered=zero_centered,
-                subtract_mean=subtract_mean, bias=bias, rotary=rotary))
-    return compile_program(launch, name="affine_norm", operands=operands, scalars=(Scalar("rows"),),
-        key=(width, heads, eps, zero_centered, subtract_mean, bias, rotary, input_dtype, parameter_dtype),
+                subtract_mean=subtract_mean, bias=bias, rotary=rotary,
+                **({"live_rows": True} if live_rows else {})))
+    callable_ = _AffineNormLive(launch) if live_rows else launch
+    return compile_program(callable_, name="affine_norm", operands=operands, scalars=(Scalar("rows"),),
+        key=(width, heads, eps, zero_centered, subtract_mean, bias, rotary, input_dtype, parameter_dtype)
+            + (("live_rows",) if live_rows else ()),
         geometry=dict(width=width, heads=heads, eps=eps, zero_centered=zero_centered,
-            subtract_mean=subtract_mean, bias=bias, rotary=rotary))
+            subtract_mean=subtract_mean, bias=bias, rotary=rotary,
+            **({"live_rows": True} if live_rows else {})))
 
 
-def compile_residual_add_aot(*, width, delta_dtype=torch.bfloat16):
+def compile_residual_add_aot(*, width, delta_dtype=torch.bfloat16, live_rows: bool = False):
     if width <= 0:
         raise ValueError("width must be positive")
-    return compile_program(ResidualAdd(width), name="residual_add_f32", operands=(
+    _check_live_rows(live_rows)
+    launch = ResidualAdd(width)
+    callable_ = _ResidualAddLive(launch) if live_rows else launch
+    return compile_program(callable_, name="residual_add_f32", operands=with_live_rows((
         Operand("residual", torch.float32, f"[rows,{width}]"),
         Operand("delta", _dtype(delta_dtype), f"[rows,{width}]"),
-        Operand("out", torch.float32, f"[rows,{width}]", "out")), scalars=(Scalar("rows"),),
-        key=(width, delta_dtype), geometry=dict(width=width))
+        Operand("out", torch.float32, f"[rows,{width}]", "out")), live_rows),
+        scalars=(Scalar("rows"),),
+        key=(width, delta_dtype) + (("live_rows",) if live_rows else ()),
+        geometry=dict(width=width, **({"live_rows": True} if live_rows else {})))
 
 
-def compile_gated_residual_bf16_aot(*, width):
+def compile_gated_residual_bf16_aot(*, width, live_rows: bool = False):
     """BF16 residual plus a per-channel BF16 gate times a BF16 update, in F32."""
     if width <= 0:
         raise ValueError("width must be positive")
-    return compile_program(GatedResidualBf16(width), name="gated_residual_bf16", operands=(
+    _check_live_rows(live_rows)
+    launch = GatedResidualBf16(width)
+    callable_ = _GatedResidualBf16Live(launch) if live_rows else launch
+    return compile_program(callable_, name="gated_residual_bf16", operands=with_live_rows((
         Operand("residual", torch.bfloat16, f"[rows,{width}]"),
         Operand("delta", torch.bfloat16, f"[rows,{width}]"),
         Operand("gate", torch.bfloat16, f"[{width}]"),
-        Operand("out", torch.bfloat16, f"[rows,{width}]", "out")), scalars=(Scalar("rows"),),
-        key=(width,), geometry=dict(width=width))
+        Operand("out", torch.bfloat16, f"[rows,{width}]", "out")), live_rows),
+        scalars=(Scalar("rows"),),
+        key=(width,) + (("live_rows",) if live_rows else ()),
+        geometry=dict(width=width, **({"live_rows": True} if live_rows else {})))
 
 
-def compile_head_gate_aot(*, heads, dim, logits_dtype=torch.bfloat16):
+def compile_head_gate_aot(*, heads, dim, logits_dtype=torch.bfloat16, live_rows: bool = False):
     if heads <= 0 or dim <= 0:
         raise ValueError("head gate dimensions must be positive")
-    return compile_program(HeadGate(heads, dim), name="head_sigmoid_gate", operands=(
+    _check_live_rows(live_rows)
+    launch = HeadGate(heads, dim)
+    callable_ = _HeadGateLive(launch) if live_rows else launch
+    return compile_program(callable_, name="head_sigmoid_gate", operands=with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{heads},{dim}]"),
         Operand("logits", _dtype(logits_dtype), f"[rows,{heads}]"),
-        Operand("out", torch.bfloat16, f"[rows,{heads},{dim}]", "out")),
-        scalars=(Scalar("rows"),), key=(heads, dim, logits_dtype), geometry=dict(heads=heads, dim=dim))
+        Operand("out", torch.bfloat16, f"[rows,{heads},{dim}]", "out")), live_rows),
+        scalars=(Scalar("rows"),),
+        key=(heads, dim, logits_dtype) + (("live_rows",) if live_rows else ()),
+        geometry=dict(heads=heads, dim=dim, **({"live_rows": True} if live_rows else {})))
 
 
-def compile_route_weights_aot(*, experts, topk, epsilon=1e-20, factor=3.0):
+def compile_route_weights_aot(*, experts, topk, epsilon=1e-20, factor=3.0, live_rows: bool = False):
     if topk <= 0 or experts < topk:
         raise ValueError("invalid router dimensions")
     _positive("epsilon", epsilon)
     _positive("factor", factor)
-    return compile_program(RouteWeights(experts, topk, epsilon, factor), name="sigmoid_route_weights",
-        operands=(Operand("logits", torch.float32, f"[rows,{experts}]"),
+    _check_live_rows(live_rows)
+    launch = RouteWeights(experts, topk, epsilon, factor)
+    callable_ = _RouteWeightsLive(launch) if live_rows else launch
+    return compile_program(callable_, name="sigmoid_route_weights",
+        operands=with_live_rows((Operand("logits", torch.float32, f"[rows,{experts}]"),
             Operand("bias", torch.float32, f"[{experts}]"),
             Operand("ids", torch.int32, f"[rows,{topk}] (valid ids from shared selector)"),
-            Operand("out", torch.float32, f"[rows,{topk}]", "out")),
-        scalars=(Scalar("rows"),), key=(experts, topk, epsilon, factor),
-        geometry=dict(experts=experts, topk=topk, epsilon=epsilon, factor=factor))
+            Operand("out", torch.float32, f"[rows,{topk}]", "out")), live_rows),
+        scalars=(Scalar("rows"),),
+        key=(experts, topk, epsilon, factor) + (("live_rows",) if live_rows else ()),
+        geometry=dict(experts=experts, topk=topk, epsilon=epsilon, factor=factor,
+                      **({"live_rows": True} if live_rows else {})))

@@ -505,20 +505,136 @@ class _Gather:
                 i += Int32(256)
 
 
+_UNIFIED_DECODE_EXTRA_LIVE_CLS = None
+
+
+def _unified_decode_extra_live_cls():
+    """Cached ``UnifiedDecodeKernel`` subclass adding ``live_rows_ptr`` to dual-cache pertok."""
+    global _UNIFIED_DECODE_EXTRA_LIVE_CLS
+    if _UNIFIED_DECODE_EXTRA_LIVE_CLS is None:
+        from b12x.attention._shared.mla.kernel import UnifiedDecodeKernel
+
+        class _UnifiedDecodeExtraLive(UnifiedDecodeKernel):
+            @cute.jit
+            def call_extra_pertok_live(
+                self,
+                q_all: cute.Tensor,
+                kv_cache_u8: cute.Tensor,
+                swa_indices: cute.Tensor,
+                mid_out: cute.Tensor,
+                mid_lse: cute.Tensor,
+                sm_scale_log2: Float32,
+                latent_scale: Float32,
+                topk_length: cute.Tensor,
+                stride_kv_block: Int64,
+                extra_kv_cache_u8: cute.Tensor,
+                extra_indices: cute.Tensor,
+                extra_topk_length: cute.Tensor,
+                num_main_chunks: Int32,
+                stride_extra_kv_block: Int64,
+                num_tokens: Int32,
+                stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer,
+            ):
+                self.kernel_extra_pertok_live(
+                    q_all,
+                    kv_cache_u8,
+                    swa_indices,
+                    mid_out,
+                    mid_lse,
+                    sm_scale_log2,
+                    latent_scale,
+                    topk_length,
+                    stride_kv_block,
+                    extra_kv_cache_u8,
+                    extra_indices,
+                    extra_topk_length,
+                    num_main_chunks,
+                    stride_extra_kv_block,
+                    num_tokens,
+                    live_rows_ptr,
+                ).launch(
+                    grid=(num_tokens, self.h_blocks, self.num_splits),
+                    block=[self.block_threads, 1, 1],
+                    min_blocks_per_mp=1,
+                    stream=stream,
+                )
+
+            @cute.kernel
+            def kernel_extra_pertok_live(
+                self,
+                q_all: cute.Tensor,
+                kv_cache_u8: cute.Tensor,
+                swa_indices: cute.Tensor,
+                mid_out: cute.Tensor,
+                mid_lse: cute.Tensor,
+                sm_scale_log2: Float32,
+                latent_scale: Float32,
+                topk_length: cute.Tensor,
+                stride_kv_block: Int64,
+                extra_kv_cache_u8: cute.Tensor,
+                extra_indices: cute.Tensor,
+                extra_topk_length: cute.Tensor,
+                num_main_chunks: Int32,
+                stride_extra_kv_block: Int64,
+                num_tokens: Int32,
+                live_rows_ptr: cute.Pointer,
+            ):
+                self._kernel_body(
+                    q_all,
+                    kv_cache_u8,
+                    swa_indices,
+                    mid_out,
+                    mid_lse,
+                    sm_scale_log2,
+                    latent_scale,
+                    Int32(0),
+                    stride_kv_block,
+                    extra_kv_cache_u8,
+                    extra_indices,
+                    Int32(0),
+                    num_main_chunks,
+                    stride_extra_kv_block,
+                    topk_length,
+                    extra_topk_length,
+                    has_extra=True,
+                    per_token_len=True,
+                    live_rows_cap=num_tokens,
+                    live_rows_ptr=live_rows_ptr,
+                )
+
+        _UNIFIED_DECODE_EXTRA_LIVE_CLS = _UnifiedDecodeExtraLive
+    return _UNIFIED_DECODE_EXTRA_LIVE_CLS
+
+
 class _PartialMerge:
     def __init__(self, heads: int, splits: int):
         self.heads, self.splits = heads, splits
 
     @cute.jit
+    def _launch(self, partial: cute.Tensor, partial_lse: cute.Tensor,
+                out: cute.Pointer, lse: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(partial, partial_lse, out, lse).launch(
+                grid=(rows, self.heads, 1), block=(128, 1, 1), stream=stream)
+        else:
+            self.kernel(partial, partial_lse, out, lse, rows, live_rows_ptr).launch(
+                grid=(rows, self.heads, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, partial: cute.Tensor, partial_lse: cute.Tensor,
                  out: cute.Pointer, lse: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(partial, partial_lse, out, lse).launch(
-            grid=(rows, self.heads, 1), block=(128, 1, 1), stream=stream)
+        self._launch(partial, partial_lse, out, lse, rows, stream)
 
     @cute.kernel
     def kernel(self, partial: cute.Tensor, partial_lse: cute.Tensor,
-               out: cute.Pointer, lse: cute.Pointer):
+               out: cute.Pointer, lse: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         weights = cute.make_rmem_tensor((self.splits,), Float32)
         m = Float32(float("-inf"))
@@ -562,7 +678,8 @@ def sparse_mla_partial_split_plan(g=GLM53, *, max_rows: int, head_count: int, sm
 
 
 class _Partial:
-    def __init__(self, g, max_rows: int, begin: int, heads: int, num_splits: int | None, precision: str, kv_cache: str = "fp8"):
+    def __init__(self, g, max_rows: int, begin: int, heads: int, num_splits: int | None, precision: str,
+                 kv_cache: str = "fp8", live_rows: bool = False):
         from b12x.attention._shared.mla.kernel import UnifiedDecodeKernel, plan_unified_decode_splits
         from b12x.attention._shared.mla.smem import make_smem_layout
         from ._common import DSV4Geometry
@@ -614,7 +731,8 @@ class _Partial:
             traits = replace(with_bf16_attention(traits), q_nope_stride=q_stride,
                              packed_bf16_decode=self.v4, glm_record_ring=ring)
         n, s = heads, self.splits
-        self.decode = UnifiedDecodeKernel(
+        decode_cls = _unified_decode_extra_live_cls() if (self.v4 and live_rows) else UnifiedDecodeKernel
+        self.decode = decode_cls(
             traits, make_smem_layout(traits), self.page_rows, chunks,
             h_blocks=n // hpb, num_splits=s, num_heads=n, q_head_dim=self.qk,
             topk=self.topk, extra_topk=self.extra_topk,
@@ -634,10 +752,11 @@ class _Partial:
         return (size * 512 * 2 + 1023) // 1024 * 1024 + size * 4
 
     @cute.jit
-    def __call__(self, q: cute.Pointer, cache: cute.Pointer, indices: cute.Pointer,
-                 lengths: cute.Pointer, extra_cache: cute.Pointer, extra_indices: cute.Pointer,
-                 extra_lengths: cute.Pointer, out: cute.Pointer, lse: cute.Pointer,
-                 scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+    def _launch(self, q: cute.Pointer, cache: cute.Pointer, indices: cute.Pointer,
+                lengths: cute.Pointer, extra_cache: cute.Pointer, extra_indices: cute.Pointer,
+                extra_lengths: cute.Pointer, out: cute.Pointer, lse: cute.Pointer,
+                scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         m, n, s = Int64(rows), self.heads, self.splits
         base = Int64(scratch.toint())
         po = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, base, cute.AddressSpace.gmem, assumed_align=16),
@@ -652,21 +771,58 @@ class _Partial:
         ln = cute.make_tensor(lengths, cute.make_layout((m,)))
         scale = Float32(self.scale * LOG2_E)
         if cutlass.const_expr(self.v4):
-            self.decode.call_extra_pertok(qt, kv, ix, po, pl, scale, Float32(1), ln,
-                Int64(self.page_bytes),
-                cute.make_tensor(extra_cache, cute.make_layout((1,))),
-                cute.make_tensor(extra_indices, cute.make_layout((m,self.extra_topk), stride=(self.extra_topk,1))),
-                cute.make_tensor(extra_lengths, cute.make_layout((m,))),
-                Int32(2), Int64(self.extra_page_bytes), rows, stream)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.decode.call_extra_pertok(qt, kv, ix, po, pl, scale, Float32(1), ln,
+                    Int64(self.page_bytes),
+                    cute.make_tensor(extra_cache, cute.make_layout((1,))),
+                    cute.make_tensor(extra_indices, cute.make_layout((m,self.extra_topk), stride=(self.extra_topk,1))),
+                    cute.make_tensor(extra_lengths, cute.make_layout((m,))),
+                    Int32(2), Int64(self.extra_page_bytes), rows, stream)
+            else:
+                self.decode.call_extra_pertok_live(qt, kv, ix, po, pl, scale, Float32(1), ln,
+                    Int64(self.page_bytes),
+                    cute.make_tensor(extra_cache, cute.make_layout((1,))),
+                    cute.make_tensor(extra_indices, cute.make_layout((m,self.extra_topk), stride=(self.extra_topk,1))),
+                    cute.make_tensor(extra_lengths, cute.make_layout((m,))),
+                    Int32(2), Int64(self.extra_page_bytes), rows, stream, live_rows_ptr)
         else:
-            self.decode.call_pertok(qt, kv, ix, po, pl, scale, Float32(1), ln,
-                                   Int64(self.page_bytes), rows, stream)
-        self.merge(po, pl, out, lse, rows, stream)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.decode.call_pertok(qt, kv, ix, po, pl, scale, Float32(1), ln,
+                                       Int64(self.page_bytes), rows, stream)
+            else:
+                self.decode.call_pertok(qt, kv, ix, po, pl, scale, Float32(1), ln,
+                                       Int64(self.page_bytes), rows, stream,
+                                       live_rows_ptr=live_rows_ptr)
+        self.merge._launch(po, pl, out, lse, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, cache: cute.Pointer, indices: cute.Pointer,
+                 lengths: cute.Pointer, extra_cache: cute.Pointer, extra_indices: cute.Pointer,
+                 extra_lengths: cute.Pointer, out: cute.Pointer, lse: cute.Pointer,
+                 scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self._launch(q, cache, indices, lengths, extra_cache, extra_indices,
+                     extra_lengths, out, lse, scratch, rows, stream)
+
+
+class _PartialLive:
+    def __init__(self, launch: _Partial):
+        self.launch = launch
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, cache: cute.Pointer, indices: cute.Pointer,
+                 lengths: cute.Pointer, extra_cache: cute.Pointer, extra_indices: cute.Pointer,
+                 extra_lengths: cute.Pointer, out: cute.Pointer, lse: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.launch._launch(q, cache, indices, lengths, extra_cache, extra_indices,
+                            extra_lengths, out, lse, scratch, rows, stream,
+                            live_rows_ptr=live_rows_ptr)
 
 
 def compile_sparse_mla_partial_aot(g=GLM53, *, max_rows: int, head_begin: int = 0,
                                    head_count: int | None = None, num_splits: int | None = None,
-                                   precision: str = "fp8", kv_cache: str = "fp8"):
+                                   precision: str = "fp8", kv_cache: str = "fp8",
+                                   live_rows: bool = False):
     """Normalized partial + base2 LSE, no sink. ABI: q BF16 [R,H,D],
     cache u8 [P,page_bytes], indices i32 [R,K], lengths i32 [R], extra_cache,
     extra_indices, extra_lengths (ignored for GLM), out BF16 [R,N,512],
@@ -679,6 +835,9 @@ def compile_sparse_mla_partial_aot(g=GLM53, *, max_rows: int, head_begin: int = 
     kv_cache selects the K1 physical record for GLM-family targets. precision
     selects the native FP8 record's compute mode; BF16/int records always
     use their K2 BF16 reader. V4 retains its fixed native cache.
+    With ``live_rows=True``, appends ``live_rows_ptr`` so padded CTAs
+    ``row >= *live_rows_ptr`` exit early without reading inputs or writing
+    outputs.
     """
     head_count = g.heads - head_begin if head_count is None else int(head_count)
     if max_rows <= 0 or head_begin < 0 or head_count <= 0 or head_begin + head_count > g.heads:
@@ -687,8 +846,11 @@ def compile_sparse_mla_partial_aot(g=GLM53, *, max_rows: int, head_begin: int = 
         raise ValueError("num_splits must be positive")
     if precision not in ("fp8", "bf16"):
         raise ValueError("precision must be 'fp8' or 'bf16'")
-    launch = _Partial(g, int(max_rows), int(head_begin), head_count, num_splits, precision, kv_cache)
-    operands = (Operand("q", torch.bfloat16, f"[rows,{g.heads},{launch.qk}]"),
+    if not isinstance(live_rows, bool):
+        raise ValueError("live_rows must be boolean")
+    launch = _Partial(g, int(max_rows), int(head_begin), head_count, num_splits, precision, kv_cache,
+                      live_rows=live_rows)
+    operands = with_live_rows((Operand("q", torch.bfloat16, f"[rows,{g.heads},{launch.qk}]"),
                 Operand("cache", torch.uint8, f"[pages,{launch.page_bytes}]"),
                 Operand("indices", torch.int32, f"[rows,{launch.topk}]", align=4),
                 Operand("lengths", torch.int32, "[rows]", align=4),
@@ -697,24 +859,28 @@ def compile_sparse_mla_partial_aot(g=GLM53, *, max_rows: int, head_begin: int = 
                 Operand("extra_lengths", torch.int32, "[rows]", align=4),
                 Operand("out", torch.bfloat16, f"[rows,{head_count},512]", "out"),
                 Operand("lse", torch.float32, f"[rows,{head_count}]", "out", align=4),
-                Operand("scratch", torch.uint8, "[scratch_bytes]", "scratch"))
-    return compile_program(launch, name="sparse_mla_partial", operands=operands,
+                Operand("scratch", torch.uint8, "[scratch_bytes]", "scratch")), live_rows)
+    callable_ = _PartialLive(launch) if live_rows else launch
+    return compile_program(callable_, name="sparse_mla_partial", operands=operands,
                            scalars=(Scalar("rows"),),
                            key=(g.heads, launch.qk, launch.topk, launch.extra_topk,
                                 head_begin, head_count, max_rows, launch.splits, launch.record_bytes,
                                 # The softmax scale is a geometry fact (GLM's 256^-0.5, Mistral Large 4's
                                 # 128^-0.5 at the same record): two scales are two programs.
                                 float(launch.scale)) + (("bf16",) if precision == "bf16" and launch.kv_tag == "fp8" else ())
-                               + (("kv_cache", launch.kv_tag) if launch.kv_tag != "fp8" else ()),
+                               + (("kv_cache", launch.kv_tag) if launch.kv_tag != "fp8" else ())
+                               + (("live_rows",) if live_rows else ()),
                            geometry={"heads": g.heads, "head_begin": head_begin, "head_count": head_count,
                                      "record_bytes": launch.record_bytes, "num_splits": launch.splits,
                                      **({"attention_precision": "bf16"} if precision == "bf16" or launch.kv_tag != "fp8" else {}),
                                      **({"kv_cache": launch.kv_tag, "page_bytes": launch.page_bytes}
-                                        if launch.kv_tag != "fp8" else {})},
+                                        if launch.kv_tag != "fp8" else {}),
+                                     **({"live_rows": True} if live_rows else {})},
                            scratch={"scratch": launch.scratch_bytes}, doc=compile_sparse_mla_partial_aot.__doc__)
 
 
-def compile_paged_staging_gather_aot(*, row_bytes: int, page_rows: int, page_bytes: int | None = None):
+def compile_paged_staging_gather_aot(*, row_bytes: int, page_rows: int, page_bytes: int | None = None,
+                                     live_rows: bool = False):
     """Byte copy: pool u8 [P,page_bytes], compact table i32 [ceil(rows/page_rows)],
     staging u8 [logical_pages,page_bytes]. Scalars rows (local live rows),
     page_stride, page_offset: (2,rank) interleaves shards, (1,0) full gather.
@@ -722,6 +888,10 @@ def compile_paged_staging_gather_aot(*, row_bytes: int, page_rows: int, page_byt
     page: V4 and indexer use planar page payload + scales, GLM uses records.
     No conversion; 64-bit pool/staging offsets; caller allocates full pages.
     """
+    if not isinstance(live_rows, bool):
+        raise ValueError("live_rows must be boolean")
+    if live_rows:
+        raise ValueError("live_rows is not supported for prefill/history paged_staging_gather")
     page_bytes = page_rows * row_bytes if page_bytes is None else int(page_bytes)
     if min(row_bytes, page_rows) <= 0 or page_bytes < page_rows * row_bytes or page_bytes % 16:
         raise ValueError("positive geometry and a sufficient 16-byte-aligned page stride required")
@@ -736,7 +906,7 @@ def compile_paged_staging_gather_aot(*, row_bytes: int, page_rows: int, page_byt
 
 
 def compile_mla_paged_staging_gather_aot(*, kv_cache: str, rope_dim: int = 64,
-                                         page_rows: int = 64):
+                                         page_rows: int = 64, live_rows: bool = False):
     """Gather complete K1 MLA records without conversion or metadata loss.
 
     Use the same raw page-copy program and ABI as the native gather. All
@@ -747,4 +917,4 @@ def compile_mla_paged_staging_gather_aot(*, kv_cache: str, rope_dim: int = 64,
 
     layout = parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=rope_dim)
     return compile_paged_staging_gather_aot(row_bytes=layout.record_bytes,
-                                           page_rows=page_rows)
+                                           page_rows=page_rows, live_rows=live_rows)
