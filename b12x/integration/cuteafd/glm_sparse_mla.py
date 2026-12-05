@@ -62,6 +62,7 @@ from cutlass import Float32, Int32, Int64
 from b12x.attention._shared.cute.ops import LOG2_E
 
 from ._common import GLM53, GLMFGeometry, GLMGeometry, Operand, Scalar, compile_program
+from ._live_rows import with_live_rows
 
 __all__ = ["compile_glm_sparse_mla_aot", "decode_buckets"]
 
@@ -327,7 +328,7 @@ class _Decode:
     @cute.jit
     def _run(self, b: cutlass.Constexpr, q: cute.Pointer, kv_cache: cute.Pointer,
              indices: cute.Pointer, lengths: cute.Pointer, out: cute.Pointer, base: Int64,
-             rows: Int32, stream: cuda.CUstream):
+             rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         n = self.heads
         s = self.buckets[b][1]
@@ -348,34 +349,50 @@ class _Decode:
             # destination and rounding-preserving epilogue change.
             direct = cute.make_tensor(out, cute.make_layout((m, n, 1, _DV), stride=(n * _DV, _DV, _DV, 1)))
             self.kernels[b].call_pertok(qt, kv, idx, direct, partial_lse, scale, Float32(1.0), lens,
-                                      Int64(self.kv_page_bytes), rows, stream)
+                                      Int64(self.kv_page_bytes), rows, stream,
+                                      live_rows_ptr=live_rows_ptr)
             return
         self.kernels[b].call_pertok(qt, kv, idx, partials, partial_lse, scale, Float32(1.0), lens,
-                                    Int64(self.kv_page_bytes), rows, stream)
+                                    Int64(self.kv_page_bytes), rows, stream,
+                                    live_rows_ptr=live_rows_ptr)
         # Static split count: the merge never reads its count operand.
         self.merges[b](partials, partial_lse, lens,
                        cute.make_tensor(out, cute.make_layout((m, n, _DV), stride=(n * _DV, _DV, 1))),
-                       stream)
+                       stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def __call__(self, q: cute.Pointer, kv_cache: cute.Pointer, indices: cute.Pointer,
                  lengths: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer, rows: Int32,
-                 plan_rows: Int32, stream: cuda.CUstream):
+                 plan_rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         base = Int64(scratch.toint())
         if cutlass.const_expr(len(self.buckets) == 1):
-            self._run(0, q, kv_cache, indices, lengths, out, base, rows, stream)
+            self._run(0, q, kv_cache, indices, lengths, out, base, rows, stream, live_rows_ptr)
         elif cutlass.const_expr(len(self.buckets) == 2):
             if plan_rows <= Int32(self.buckets[0][0]):
-                self._run(0, q, kv_cache, indices, lengths, out, base, rows, stream)
+                self._run(0, q, kv_cache, indices, lengths, out, base, rows, stream, live_rows_ptr)
             else:
-                self._run(1, q, kv_cache, indices, lengths, out, base, rows, stream)
+                self._run(1, q, kv_cache, indices, lengths, out, base, rows, stream, live_rows_ptr)
         else:
             if plan_rows <= Int32(self.buckets[0][0]):
-                self._run(0, q, kv_cache, indices, lengths, out, base, rows, stream)
+                self._run(0, q, kv_cache, indices, lengths, out, base, rows, stream, live_rows_ptr)
             elif plan_rows <= Int32(self.buckets[1][0]):
-                self._run(1, q, kv_cache, indices, lengths, out, base, rows, stream)
+                self._run(1, q, kv_cache, indices, lengths, out, base, rows, stream, live_rows_ptr)
             else:
-                self._run(2, q, kv_cache, indices, lengths, out, base, rows, stream)
+                self._run(2, q, kv_cache, indices, lengths, out, base, rows, stream, live_rows_ptr)
+
+
+class _DecodeLive:
+    def __init__(self, inner: _Decode):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, kv_cache: cute.Pointer, indices: cute.Pointer,
+                 lengths: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, plan_rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner(q, kv_cache, indices, lengths, out, scratch, rows, plan_rows, stream,
+                   live_rows_ptr=live_rows_ptr)
 
 
 def compile_glm_sparse_mla_aot(g: GLMGeometry = GLM53, *, route: str = "prefill", max_rows: int = 1,
@@ -383,7 +400,7 @@ def compile_glm_sparse_mla_aot(g: GLMGeometry = GLM53, *, route: str = "prefill"
                                full_launch_splits: int | None = None, sm_count: int | None = None,
                                plan_capacity_rows: int | None = None, zero_masked_v: bool = True,
                                elide_single_split: bool = True, precision: str = "fp8",
-                               kv_cache: str = "fp8"):
+                               kv_cache: str = "fp8", live_rows: bool = False):
     """GLM latent sparse MLA; see the module docstring for the ABI. A GLM 5.3
     Flash geometry (``GLMFGeometry``) selects the 512-wide query, 528-byte
     records (``ModelType.GLM_NEXT``) and its 2112-slot index rows. The opt-in
@@ -408,6 +425,8 @@ def compile_glm_sparse_mla_aot(g: GLMGeometry = GLM53, *, route: str = "prefill"
         raise ValueError("full_launch_splits plans decode buckets: a split count of at least 1")
     if precision not in ("fp8", "bf16"):
         raise ValueError("precision is 'fp8' or 'bf16'")
+    if live_rows and route != "decode":
+        raise ValueError("live_rows is supported only for route='decode'")
     if route == "prefill":
         launch = _Prefill(g, zero_masked_v, precision, kv_cache=kv_cache)
         zero_masked_v = launch.zero_masked_v
@@ -421,18 +440,19 @@ def compile_glm_sparse_mla_aot(g: GLMGeometry = GLM53, *, route: str = "prefill"
         raise ValueError("route must be 'prefill' or 'decode'")
     n, k = g.heads, _topk(g)
     kv_page_bytes = getattr(launch, "kv_page_bytes", g.kv_page_bytes)
-    operands = (
+    operands = with_live_rows((
         Operand("q", torch.bfloat16, f"[rows,{n},{_qk(g)}]"),
         Operand("kv_cache", torch.uint8, f"[pages,{kv_page_bytes}]"),
         Operand("indices", torch.int32, f"[rows,{k}]", align=4),
         Operand("lengths", torch.int32, "[rows]", align=4),
         Operand("out", torch.bfloat16, f"[rows,{n},{_DV}]", "out"),
         Operand("scratch", torch.uint8, "[sparse_mla_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
+    program_launch = _DecodeLive(launch) if live_rows else launch
     return compile_program(
-        launch, name=f"{name}_{route}", operands=operands,
+        program_launch, name=f"{name}_{route}", operands=operands,
         scalars=(Scalar("rows"), Scalar("plan_rows")) if route == "decode" else (Scalar("rows"),),
-        key=(n, k, int(max_rows), launch.key),
+        key=(n, k, int(max_rows), launch.key) + (("live_rows",) if live_rows else ()),
         geometry={"heads": n, "route": route, "max_rows": int(max_rows), "topk": k,
                   "softmax_scale": g.softmax_scale, "decode_buckets": [list(b) for b in buckets],
                   **({"attention_plan_capacity_rows": buckets[-1][0],
@@ -445,7 +465,8 @@ def compile_glm_sparse_mla_aot(g: GLMGeometry = GLM53, *, route: str = "prefill"
                   **({"zero_masked_v": True} if zero_masked_v else {}),
                   **({"attention_precision": "bf16"} if precision == "bf16" else {}),
                   **({"kv_cache": launch.kv_tag, "record_bytes": launch.kv_layout.record_bytes}
-                     if kv_cache != "fp8" else {})},
+                     if kv_cache != "fp8" else {}),
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: sparse_mla_scratch_bytes(g, route=route, rows=rows, buckets=buckets,
                                                                fp32_partials=fp32_partials)},
         doc=__doc__,

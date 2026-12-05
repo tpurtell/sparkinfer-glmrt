@@ -44,6 +44,7 @@ from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
 from ._common import GLMFGeometry
 from ._glm_kernels import BatchedBf16Gemm, _bf16, _rsqrt, _warp_sum, glm_projection
+from ._live_rows import exit_thread, load_live_rows
 from ._glmf_kernels import (
     CONV_TAPS,
     KDA_HEAD,
@@ -117,6 +118,7 @@ class GlmfKdaConvPrep:
         spec: Int32,
         rows: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         m = Int64(rows)
         d = self.width
@@ -140,6 +142,8 @@ class GlmfKdaConvPrep:
             cute.make_tensor(beta_prep, cute.make_layout((m, self.heads), stride=(self.heads, 1))),
             replay,
             spec,
+            rows,
+            live_rows_ptr,
         ).launch(grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
 
     @cute.jit
@@ -211,8 +215,13 @@ class GlmfKdaConvPrep:
         beta_prep: cute.Tensor,
         replay_ptr: cute.Pointer,
         spec: Int32,
+        rows: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         head = Int64(cute.arch.block_idx()[1])
         lane = Int32(cute.arch.thread_idx()[0])
         k0 = Int64(lane) * Int64(4)
@@ -331,6 +340,7 @@ class GlmfKdaConvStatePlain:
         seq_first: cute.Pointer,
         rows: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         m = Int64(rows)
         d = self.width
@@ -342,6 +352,7 @@ class GlmfKdaConvStatePlain:
             cute.make_tensor(slots, cute.make_layout((m,))),
             cute.make_tensor(seq_first, cute.make_layout((m,))),
             rows,
+            live_rows_ptr,
         ).launch(grid=(rows, self.channels // self.threads, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
@@ -354,11 +365,17 @@ class GlmfKdaConvStatePlain:
         slots: cute.Tensor,
         seq_first: cute.Tensor,
         rows: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         row = Int64(cute.arch.block_idx()[0])
+        live = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            live = load_live_rows(rows, live_rows_ptr)
+            if row >= Int64(live):
+                exit_thread()
         ch = Int64(cute.arch.block_idx()[1]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
         first = Int64(seq_first[row])
-        last = row + Int64(1) == Int64(rows)
+        last = row + Int64(1) == Int64(live)
         if not last:
             last = Int64(seq_first[row + Int64(1)]) != first
         slot = Int64(slots[row])
@@ -432,6 +449,7 @@ class GlmfKdaRecurrentFast:
         spec: Int32,
         rows: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         m = Int64(rows)
         d = self.width
@@ -447,6 +465,7 @@ class GlmfKdaRecurrentFast:
             replay,
             spec,
             rows,
+            live_rows_ptr,
         ).launch(
             grid=(self.heads, KDA_HEAD // self.v_block, 1),
             block=(self.threads, 1, 1),
@@ -472,7 +491,11 @@ class GlmfKdaRecurrentFast:
         replay_ptr: cute.Pointer,
         spec: Int32,
         rows: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
+        live = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            live = load_live_rows(rows, live_rows_ptr)
         head = Int64(cute.arch.block_idx()[0])
         tidx = Int32(cute.arch.thread_idx()[0])
         warp_id = tidx >> Int32(5)
@@ -497,7 +520,7 @@ class GlmfKdaRecurrentFast:
             r_beta_stride = Int64(self.heads * 4)
 
             current = Int64(-1)
-            if rows > Int32(0):
+            if live > Int32(0):
                 slot0 = Int64(slots[Int64(0)])
                 if slot0 >= Int64(0):
                     s0, s1, s2, s3 = ld_global_v4_f32(self._state_row_addr(state, slot0, head, v_row, k0))
@@ -509,7 +532,7 @@ class GlmfKdaRecurrentFast:
                 v_cur = ld_global_nc_f32(r_head_v)
                 b_cur = ld_global_nc_f32(r_beta_base)
 
-                for t in cutlass.range(rows, unroll=1):
+                for t in cutlass.range(live, unroll=1):
                     row = Int64(t)
                     if t > Int32(0):
                         slot = Int64(slots[row])
@@ -527,7 +550,7 @@ class GlmfKdaRecurrentFast:
                     nk0, nk1, nk2, nk3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
                     nd0, nd1, nd2, nd3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
                     nv, nb = Float32(0.0), Float32(0.0)
-                    if t + Int32(1) < rows:
+                    if t + Int32(1) < live:
                         nr = row + Int64(1)
                         nq0, nq1, nq2, nq3 = ld_global_v4_f32(q_base + nr * q_row_stride)
                         nk0, nk1, nk2, nk3 = ld_global_v4_f32(r_head_k + nr * r_row_stride)
@@ -559,7 +582,7 @@ class GlmfKdaRecurrentFast:
                     if lane == Int32(0):
                         out[row, col + v_row] = o.to(BFloat16)
 
-                    if t + Int32(1) < rows:
+                    if t + Int32(1) < live:
                         q0, q1, q2, q3 = nq0, nq1, nq2, nq3
                         k0v, k1v, k2v, k3v = nk0, nk1, nk2, nk3
                         d0, d1, d2, d3 = nd0, nd1, nd2, nd3
@@ -569,7 +592,7 @@ class GlmfKdaRecurrentFast:
             k_base = Int64(k_prep.toint()) + col_k0 * Int64(4)
             d_base = Int64(decay_prep.toint()) + col_k0 * Int64(4)
             current = Int64(-1)
-            for t in cutlass.range(rows, unroll=1):
+            for t in cutlass.range(live, unroll=1):
                 row = Int64(t)
                 slot = Int64(slots[row])
                 if slot != current:
@@ -633,14 +656,26 @@ class GlmfKdaGatedNormFast:
         y: cute.Pointer,
         rows: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
-        self.kernel(o, gate, weight, y).launch(
+        self.kernel(o, gate, weight, y, rows, live_rows_ptr).launch(
             grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream
         )
 
     @cute.kernel
-    def kernel(self, o: cute.Pointer, gate: cute.Pointer, weight: cute.Pointer, y: cute.Pointer):
+    def kernel(
+        self,
+        o: cute.Pointer,
+        gate: cute.Pointer,
+        weight: cute.Pointer,
+        y: cute.Pointer,
+        rows: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         head = Int64(cute.arch.block_idx()[1])
         lane = Int64(cute.arch.thread_idx()[0])
         d_off = lane * Int64(4)
@@ -769,6 +804,7 @@ class _GlmfKdaCoreFast:
         rows: Int32,
         spec: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         base = Int64(scratch.toint())
         fab = _ptr(BFloat16, base + Int64(self.fab_offset))
@@ -780,23 +816,28 @@ class _GlmfKdaCoreFast:
         o_buf = _ptr(BFloat16, base + Int64(self.o_off))
         beta_prep = _ptr(Float32, base + Int64(self.beta_prep_off))
 
-        self.fab(x, w_fab, fab, rows, stream)
+        self.fab(x, w_fab, fab, rows, stream, live_rows_ptr=live_rows_ptr)
         if rows <= Int32(16):
-            self.fg_16(fab, w_f, fg, rows, stream)
+            self.fg_16(fab, w_f, fg, rows, stream, live_rows_ptr=live_rows_ptr)
         elif rows <= Int32(32):
-            self.fg_32(fab, w_f, fg, rows, stream)
+            self.fg_32(fab, w_f, fg, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
-            self.fg_64(fab, w_f, fg, rows, stream)
+            self.fg_64(fab, w_f, fg, rows, stream, live_rows_ptr=live_rows_ptr)
 
         self.conv_prep(
             q, k, v, fab, fg, conv_w, a_log, dt_bias, conv_state, slots, seq_first,
             q_prep, k_prep, decay_prep, v_prep, beta_prep, replay, spec, rows, stream,
+            live_rows_ptr=live_rows_ptr,
         )
         if spec == Int32(0):
-            self.conv_state_plain(q, k, v, conv_state, slots, seq_first, rows, stream)
+            self.conv_state_plain(
+                q, k, v, conv_state, slots, seq_first, rows, stream,
+                live_rows_ptr=live_rows_ptr,
+            )
 
         self.recurrent(
-            q_prep, k_prep, decay_prep, v_prep, beta_prep, state, slots, o_buf, replay, spec, rows, stream
+            q_prep, k_prep, decay_prep, v_prep, beta_prep, state, slots, o_buf, replay, spec, rows, stream,
+            live_rows_ptr=live_rows_ptr,
         )
         gate_out = _ptr(BFloat16, base + Int64(self.fg_off) + Int64(self.d * 2))
-        self.norm(o_buf, gate_out, o_norm, out, rows, stream)
+        self.norm(o_buf, gate_out, o_norm, out, rows, stream, live_rows_ptr=live_rows_ptr)

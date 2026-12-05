@@ -7,7 +7,9 @@ import torch
 from cutlass import Int32, Int64
 
 from b12x._lib.intrinsics import ld_global_v4_u32, st_global_v4_u32
+from b12x._lib.live_rows import load_live_rows
 from ._common import GLM53_FLASH, GLMFGeometry, Operand, Scalar, compile_program
+from ._live_rows import with_live_rows
 from ._fp8_weights import FP8_DECODE_ROWS, Fp8Projection
 from .glmf import _check_rows, _ptr
 
@@ -24,21 +26,34 @@ class GlmfJoin:
 
     @cute.jit
     def __call__(self, a: cute.Pointer, b: cute.Pointer, out: cute.Pointer,
-                 rows: Int32, stream: cuda.CUstream):
+                 rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         groups = Int64(rows) * Int64(self.width // 8)
-        self.kernel(a, b, out, groups).launch(
+        self.kernel(a, b, out, rows, live_rows_ptr).launch(
             grid=((groups + Int64(self.threads - 1)) // Int64(self.threads), 1, 1),
             block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
-    def kernel(self, a: cute.Pointer, b: cute.Pointer, out: cute.Pointer, groups: Int64):
+    def kernel(self, a: cute.Pointer, b: cute.Pointer, out: cute.Pointer, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         at = Int64(cute.arch.block_idx()[0]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
+        live_rows = load_live_rows(rows, live_rows_ptr)
+        groups = Int64(live_rows) * Int64(self.width // 8)
         if at < groups:
             row, col = at // Int64(self.width // 8), at % Int64(self.width // 8)
             address = Int64(out.toint()) + (row * Int64(2 * self.width) + col * Int64(8)) * Int64(2)
             st_global_v4_u32(address, *ld_global_v4_u32(Int64(a.toint()) + at * Int64(16)))
             st_global_v4_u32(address + Int64(self.width * 2),
                              *ld_global_v4_u32(Int64(b.toint()) + at * Int64(16)))
+
+
+class _GlmfJoinLive:
+    def __init__(self, inner: GlmfJoin):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, a: cute.Pointer, b: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner(a, b, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class GlmfOutputShard:
@@ -65,15 +80,17 @@ class GlmfOutputShard:
             self.proj(x, w_fp8, w_kscale, out, rows, Int32(FP8_DECODE_ROWS), Int64(scratch.toint()), stream)
 
 
-def compile_glmf_join_aot(half_width: int):
+def compile_glmf_join_aot(half_width: int, *, live_rows: bool = False):
     """Bit-exact row concat ``out[rows,2W] = [a[rows,W], b[rows,W]]``."""
     fn = GlmfJoin(half_width)
     w = fn.width
-    return compile_program(fn, name="glmf_join",
-        operands=(Operand("a", torch.bfloat16, f"[rows,{w}]"),
+    launch = _GlmfJoinLive(fn) if live_rows else fn
+    return compile_program(launch, name="glmf_join",
+        operands=with_live_rows((Operand("a", torch.bfloat16, f"[rows,{w}]"),
                   Operand("b", torch.bfloat16, f"[rows,{w}]"),
-                  Operand("out", torch.bfloat16, f"[rows,{2 * w}]", "out")),
-        scalars=(Scalar("rows"),), key=(w,), geometry={"half_width": w},
+                  Operand("out", torch.bfloat16, f"[rows,{2 * w}]", "out")), live_rows),
+        scalars=(Scalar("rows"),), key=(w,) + (("live_rows",) if live_rows else ()),
+        geometry={"half_width": w, **({"live_rows": True} if live_rows else {})},
         doc=compile_glmf_join_aot.__doc__)
 
 

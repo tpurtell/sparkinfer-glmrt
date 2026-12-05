@@ -37,6 +37,7 @@ from b12x._lib.compiler import (
     tensor_compile_fact,
 )
 from b12x._lib.intrinsics import shared_ptr_to_u32
+from b12x._lib.live_rows import exit_thread, load_live_rows
 from b12x._lib.scratch import (
     ScratchBufferSpec,
     scratch_buffer_spec,
@@ -1667,32 +1668,57 @@ class DSAFusedIndexerKernel:
         merge_state: cute.Tensor,
         stream: cuda.CUstream,
         runtime_ctas: Int32 = 1,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         ctas_pg = runtime_ctas if cutlass.const_expr(self.runtime_ctas) else Int32(self.ctas_per_group)
-        self.kernel(
-            q_bytes,
-            weights,
-            k_quant_bytes,
-            k_scales,
-            real_page_table,
-            seqlens_per_query,
-            k_start,
-            k_end,
-            out_indices,
-            out_values,
-            pack_values,
-            pack_indices,
-            merge_state,
-            ctas_pg,
-        ).launch(
-            grid=(q_bytes.shape[0] * ctas_pg, 1, 1),
-            block=[_RADIX_THREADS, 1, 1],
-            # The 1024-thread radix CTA is architecturally limited to one
-            # resident block on SM120 (1536 threads/SM).  The cooperative
-            # planner also caps the default launch to one machine-wide wave.
-            min_blocks_per_mp=1,
-            stream=stream,
-        )
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(
+                q_bytes,
+                weights,
+                k_quant_bytes,
+                k_scales,
+                real_page_table,
+                seqlens_per_query,
+                k_start,
+                k_end,
+                out_indices,
+                out_values,
+                pack_values,
+                pack_indices,
+                merge_state,
+                ctas_pg,
+            ).launch(
+                grid=(q_bytes.shape[0] * ctas_pg, 1, 1),
+                block=[_RADIX_THREADS, 1, 1],
+                # The 1024-thread radix CTA is architecturally limited to one
+                # resident block on SM120 (1536 threads/SM).  The cooperative
+                # planner also caps the default launch to one machine-wide wave.
+                min_blocks_per_mp=1,
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                q_bytes,
+                weights,
+                k_quant_bytes,
+                k_scales,
+                real_page_table,
+                seqlens_per_query,
+                k_start,
+                k_end,
+                out_indices,
+                out_values,
+                pack_values,
+                pack_indices,
+                merge_state,
+                ctas_pg,
+                live_rows_ptr,
+            ).launch(
+                grid=(q_bytes.shape[0] * ctas_pg, 1, 1),
+                block=[_RADIX_THREADS, 1, 1],
+                min_blocks_per_mp=1,
+                stream=stream,
+            )
 
     @cute.kernel
     def kernel(
@@ -1711,6 +1737,7 @@ class DSAFusedIndexerKernel:
         pack_indices: cute.Tensor,
         merge_state: cute.Tensor,
         ctas_pg: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tx, _, _ = cute.arch.thread_idx()
         bid, _, _ = cute.arch.block_idx()
@@ -1721,6 +1748,9 @@ class DSAFusedIndexerKernel:
         group_id = bid // ctas_pg
         cta_in_group = bid - group_id * ctas_pg
         q_idx = group_id
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if q_idx >= load_live_rows(Int32(q_bytes.shape[0]), live_rows_ptr):
+                exit_thread()
         lane = tx % Int32(_WARP_THREADS)
         warp_idx = tx // Int32(_WARP_THREADS)
         topk_static = Int32(self.topk)

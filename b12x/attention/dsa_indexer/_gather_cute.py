@@ -19,6 +19,8 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Int64, Uint32
 
+from b12x._lib.live_rows import load_live_rows
+
 _PAGE = 64
 _HEAD_DIM = 128
 _PAGE_BYTES = _PAGE * (_HEAD_DIM + 4)
@@ -184,16 +186,23 @@ class WriteLiveActiveWidth:
 
     @cute.jit
     def __call__(self, active_width: cute.Pointer, lengths: cute.Pointer,
-                 rows: Int32, table_width: Int32, stream: cuda.CUstream):
-        self.kernel(active_width, lengths, rows, table_width).launch(
-            grid=(1, 1, 1), block=(32, 1, 1), stream=stream)
+                 rows: Int32, table_width: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(active_width, lengths, rows, table_width).launch(
+                grid=(1, 1, 1), block=(32, 1, 1), stream=stream)
+        else:
+            self.kernel(active_width, lengths, rows, table_width, live_rows_ptr).launch(
+                grid=(1, 1, 1), block=(32, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, active_width: cute.Pointer, lengths: cute.Pointer,
-               rows: Int32, table_width: Int32):
+               rows: Int32, table_width: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
+        live_rows = load_live_rows(rows, live_rows_ptr)
         if Int32(cute.arch.thread_idx()[0]) == Int32(0):
             live = Int32(0)
-            for row in cutlass.range(rows, unroll=1):
+            for row in cutlass.range(live_rows, unroll=1):
                 live = cute.max(live, Int32(lengths[row]))
             pages = cute.max(Int32(1), (live + Int32(_PAGE - 1)) // Int32(_PAGE))
             active_width[0] = cute.min(pages, table_width) * Int32(_PAGE)

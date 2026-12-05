@@ -15,6 +15,7 @@ import torch
 from cuda.bindings import driver as cuda
 
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import with_live_rows
 
 ABI_VERSION = 1
 CTAS_PER_SM = 4
@@ -248,6 +249,30 @@ class _FusedPointers:
         )
 
 
+class _FusedPointersLive:
+    def __init__(self, g):
+        from b12x.gemm.trellis_linear._fused_k8 import FusedK8TrellisDecode
+        self.core = FusedK8TrellisDecode(g)
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, payload: cute.Pointer,
+                 suh: cute.Pointer, svh: cute.Pointer,
+                 scratch: cute.Pointer, output: cute.Pointer,
+                 live_rows_ptr: cute.Pointer,
+                 rows: cutlass.Int32, cta_limit: cutlass.Int32,
+                 stream: cuda.CUstream):
+        layout = cute.make_layout(1, stride=1)
+        self.core(
+            cute.make_tensor(x, layout),
+            cute.make_tensor(payload, layout),
+            cute.make_tensor(suh, layout),
+            cute.make_tensor(svh, layout),
+            cute.make_tensor(scratch, layout),
+            cute.make_tensor(output, layout),
+            rows, cta_limit, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
 class _FusedRawPointers:
     def __init__(self, g):
         from b12x.gemm.trellis_linear._fused_k8 import FusedK8TrellisDecode
@@ -270,9 +295,33 @@ class _FusedRawPointers:
         )
 
 
+class _FusedRawPointersLive:
+    def __init__(self, g):
+        from b12x.gemm.trellis_linear._fused_k8 import FusedK8TrellisDecode
+        self.core = FusedK8TrellisDecode(g)
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, payload: cute.Pointer,
+                 suh: cute.Pointer, scratch: cute.Pointer, output: cute.Pointer,
+                 live_rows_ptr: cute.Pointer,
+                 rows: cutlass.Int32, cta_limit: cutlass.Int32,
+                 stream: cuda.CUstream):
+        layout = cute.make_layout(1, stride=1)
+        self.core(
+            cute.make_tensor(x, layout),
+            cute.make_tensor(payload, layout),
+            cute.make_tensor(suh, layout),
+            cute.make_tensor(suh, layout),  # constexpr-unused when output_dtype == "raw_f32"
+            cute.make_tensor(scratch, layout),
+            cute.make_tensor(output, layout),
+            rows, cta_limit, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
 def compile_trellis_linear_fused_aot(*, input_features, output_features, bits=8,
                                      codebook="mul1", sharded_side=1, max_rows=64,
-                                     input_dtype="bf16", output_dtype="bf16"):
+                                     input_dtype="bf16", output_dtype="bf16",
+                                     live_rows: bool = False):
     """Compile fused H128-ingress + K8 decode + fused split-K/H128-egress program."""
     from b12x.gemm.trellis_linear._fused_k8 import fused_scratch_bytes
 
@@ -284,30 +333,31 @@ def compile_trellis_linear_fused_aot(*, input_features, output_features, bits=8,
     k, n = g["input_features"], g["output_features"]
     scratch_bytes_cap = fused_scratch_bytes(max_rows, k, n)
     if output_dtype == "raw_f32":
-        operands = (
+        operands = with_live_rows((
             Operand("x", torch.bfloat16, f"[rows,{k}]"),
             Operand("payload", torch.uint8, f"[{k*n*bits//8}]"),
             Operand("suh", torch.float16, f"[{k}]"),
             Operand("scratch", torch.uint8, f"[{scratch_bytes_cap}]", "scratch"),
             Operand("output", torch.float32, f"[rows,{n}]", "out"),
-        )
-        pointers = _FusedRawPointers(g)
+        ), live_rows)
+        pointers = _FusedRawPointersLive(g) if live_rows else _FusedRawPointers(g)
     else:
         out_dt = torch.bfloat16 if output_dtype == "bf16" else torch.float32
-        operands = (
+        operands = with_live_rows((
             Operand("x", torch.bfloat16, f"[rows,{k}]"),
             Operand("payload", torch.uint8, f"[{k*n*bits//8}]"),
             Operand("suh", torch.float16, f"[{k}]"),
             Operand("svh", torch.float16, f"[{n}]"),
             Operand("scratch", torch.uint8, f"[{scratch_bytes_cap}]", "scratch"),
             Operand("output", out_dt, f"[rows,{n}]", "out"),
-        )
-        pointers = _FusedPointers(g)
+        ), live_rows)
+        pointers = _FusedPointersLive(g) if live_rows else _FusedPointers(g)
     return compile_program(
         pointers, name="trellis_linear_fused", operands=operands,
         scalars=tuple(Scalar(name) for name in FUSED_SCALARS),
-        key=tuple(g.values()), version=1,
+        key=tuple(g.values()) + (("live_rows",) if live_rows else ()), version=1,
         geometry={**g, "exact_row_cap": pointers.core.exact_row_cap,
-                  "decode_route_thresholds": []},
+                  "decode_route_thresholds": [],
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: fused_scratch_bytes(rows, k, n)}, doc=__doc__,
     )

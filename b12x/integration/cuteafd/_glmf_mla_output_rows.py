@@ -7,6 +7,7 @@ import torch
 from cutlass import Int32, Int64
 
 from ._common import GLMFGeometry, Operand, Scalar, compile_program
+from ._live_rows import with_live_rows
 from ._glm_kernels import BatchedBf16Gemm
 from ._glmf_fp8 import quant_scratch_bytes
 from ._fp8_weights import FP8_DECODE_ROWS
@@ -18,7 +19,17 @@ def _check_geometry(g: GLMFGeometry):
         raise ValueError("MLA output rows requires GLM53 Flash half-head geometry")
 
 
-def compile_glmf_mla_values_aot(g_half: GLMFGeometry, *, max_rows: int):
+class _MlaValuesLive:
+    def __init__(self, uv: BatchedBf16Gemm):
+        self.uv = uv
+
+    @cute.jit
+    def __call__(self, a: cute.Pointer, w: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.uv(a, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_glmf_mla_values_aot(g_half: GLMFGeometry, *, max_rows: int, live_rows: bool = False):
     """The original per-head BF16 W_UV expansion, without the o_proj.
 
     Output is BF16 ``[rows,32*256]``; input is BF16 ``[rows,32,512]``.
@@ -30,12 +41,14 @@ def compile_glmf_mla_values_aot(g_half: GLMFGeometry, *, max_rows: int):
     heads, v, latent = g_half.heads, g_half.v_head_dim, g_half.kv_lora_rank
     uv = BatchedBf16Gemm(n=v, k=latent, batch=heads, a_row=heads * latent,
         a_batch=latent, o_row=heads * v, o_batch=v, compute_warps=_batched_warps(max_rows))
-    return compile_program(uv, name="glmf_mla_values",
-        operands=(Operand("a", torch.bfloat16, f"[rows,{heads},{latent}]"),
+    launch = _MlaValuesLive(uv) if live_rows else uv
+    return compile_program(launch, name="glmf_mla_values",
+        operands=with_live_rows((Operand("a", torch.bfloat16, f"[rows,{heads},{latent}]"),
                   Operand("w", torch.bfloat16, f"[{heads},{v},{latent}]"),
-                  Operand("out", torch.bfloat16, f"[rows,{heads * v}]", "out")),
-        scalars=(Scalar("rows"),), key=(max_rows, uv.key()),
-        geometry={"heads": heads, "v_head_dim": v, "kv_lora_rank": latent, "max_rows": max_rows},
+                  Operand("out", torch.bfloat16, f"[rows,{heads * v}]", "out")), live_rows),
+        scalars=(Scalar("rows"),), key=(max_rows, uv.key()) + (("live_rows",) if live_rows else ()),
+        geometry={"heads": heads, "v_head_dim": v, "kv_lora_rank": latent, "max_rows": max_rows,
+                  **({"live_rows": True} if live_rows else {})},
         doc=compile_glmf_mla_values_aot.__doc__)
 
 
@@ -92,8 +105,8 @@ def compile_glmf_mla_output_rows_aot(g_half: GLMFGeometry, *, max_rows: int,
                  if prefill else 0}, doc=compile_glmf_mla_output_rows_aot.__doc__)
 
 
-def compile_glmf_join_mla_heads_aot(g_half: GLMFGeometry):
+def compile_glmf_join_mla_heads_aot(g_half: GLMFGeometry, *, live_rows: bool = False):
     """Bit-exact concatenation of rank 0 and rank 1's BF16 MLA value heads."""
     from ._glmf_output_shard import compile_glmf_join_aot
     _check_geometry(g_half)
-    return compile_glmf_join_aot(g_half.heads * g_half.v_head_dim)
+    return compile_glmf_join_aot(g_half.heads * g_half.v_head_dim, live_rows=live_rows)

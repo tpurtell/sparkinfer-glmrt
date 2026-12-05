@@ -67,6 +67,7 @@ from b12x.norm.mhc._kernels import (
 )
 
 from ._common import FLASH, DSV4Geometry, Operand, Scalar, compile_program
+from ._live_rows import with_live_rows
 
 __all__ = [
     "compile_dsv4_mhc_head_aot",
@@ -124,7 +125,8 @@ class _MhcPre:
     def __call__(self, residual: cute.Pointer, fn: cute.Pointer, scale: cute.Pointer,
                  base: cute.Pointer, norm: cute.Pointer, post: cute.Pointer,
                  comb: cute.Pointer, y: cute.Pointer, scratch: cute.Pointer,
-                 rows: Int32, stream: cuda.CUstream):
+                 rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         h, s = self.h, self.s
         m = Int64(rows)
         r = cute.make_tensor(residual, cute.make_layout((m, 4, h), stride=(4 * h, h, 1)))
@@ -135,14 +137,27 @@ class _MhcPre:
         bs = cute.make_tensor(base, cute.make_layout((_MIXES,)))
         # materialize_pre=False: the partial kernel never writes ``out``; the
         # finalizer collapses the unmodified residual directly.
-        self.partial(r, r, p, p, w, p, r, p, out_y, rows, stream)
+        self.partial(r, r, p, p, w, p, r, p, out_y, rows, stream, live_rows_ptr=live_rows_ptr)
         self.finalize(
             r, p, sc, bs, out_y,
             cute.make_tensor(post, cute.make_layout((m, 4), stride=(4, 1))),
             cute.make_tensor(comb, cute.make_layout((m, 4, 4), stride=(16, 4, 1))),
             cute.make_tensor(norm, cute.make_layout((h,))),
-            sc, bs, rows, stream,
+            sc, bs, rows, stream, live_rows_ptr=live_rows_ptr,
         )
+
+
+class _MhcPreLive:
+    def __init__(self, inner: _MhcPre):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, residual: cute.Pointer, fn: cute.Pointer, scale: cute.Pointer,
+                 base: cute.Pointer, norm: cute.Pointer, post: cute.Pointer,
+                 comb: cute.Pointer, y: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner(residual, fn, scale, base, norm, post, comb, y, scratch, rows, stream,
+                   live_rows_ptr=live_rows_ptr)
 
 
 class _MhcPostPre:
@@ -190,7 +205,8 @@ class _MhcPostPre:
                  prev_comb: cute.Pointer, fn: cute.Pointer, scale: cute.Pointer,
                  base: cute.Pointer, norm: cute.Pointer, residual_out: cute.Pointer,
                  post: cute.Pointer, comb: cute.Pointer, y: cute.Pointer,
-                 scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+                 scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         h, s = self.h, self.s
         m = Int64(rows)
         xt = cute.make_tensor(x, cute.make_layout((m, h), stride=(h, 1)))
@@ -207,11 +223,14 @@ class _MhcPostPre:
             if const_expr(self.wide_partial is not None):
                 # Only CTA grouping changes; each partial keeps its reduction order.
                 if rows >= Int32(self.wide_min_rows):
-                    self.wide_partial(xt, r, pp, pc, w, p, out, pp, out, rows, stream)
+                    self.wide_partial(xt, r, pp, pc, w, p, out, pp, out, rows, stream,
+                                      live_rows_ptr=live_rows_ptr)
                 else:
-                    self.partial(xt, r, pp, pc, w, p, out, pp, out, rows, stream)
+                    self.partial(xt, r, pp, pc, w, p, out, pp, out, rows, stream,
+                                 live_rows_ptr=live_rows_ptr)
             else:
-                self.partial(xt, r, pp, pc, w, p, out, pp, out, rows, stream)
+                self.partial(xt, r, pp, pc, w, p, out, pp, out, rows, stream,
+                             live_rows_ptr=live_rows_ptr)
         elif const_expr(self.route == "tf32"):
             if rows >= Int32(_TF32_MIN_ROWS):
                 self.gram(xt, r, pp, pc, p, out, rows, stream)
@@ -243,8 +262,24 @@ class _MhcPostPre:
             cute.make_tensor(post, cute.make_layout((m, 4), stride=(4, 1))),
             cute.make_tensor(comb, cute.make_layout((m, 4, 4), stride=(16, 4, 1))),
             cute.make_tensor(norm, cute.make_layout((h,))),
-            sc, bs, rows, stream,
+            sc, bs, rows, stream, live_rows_ptr=live_rows_ptr,
         )
+
+
+class _MhcPostPreLive:
+    def __init__(self, inner: _MhcPostPre):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, residual: cute.Pointer, prev_post: cute.Pointer,
+                 prev_comb: cute.Pointer, fn: cute.Pointer, scale: cute.Pointer,
+                 base: cute.Pointer, norm: cute.Pointer, residual_out: cute.Pointer,
+                 post: cute.Pointer, comb: cute.Pointer, y: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner(x, residual, prev_post, prev_comb, fn, scale, base, norm,
+                   residual_out, post, comb, y, scratch, rows, stream,
+                   live_rows_ptr=live_rows_ptr)
 
 
 class _MhcPost:
@@ -260,8 +295,32 @@ class _MhcPost:
     @cute.jit
     def __call__(self, x: cute.Pointer, residual: cute.Pointer, prev_post: cute.Pointer,
                  prev_comb: cute.Pointer, out: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        self.post(x, residual, prev_post, prev_comb, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _MhcPostLive:
+    def __init__(self, inner: _MhcPost):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, residual: cute.Pointer, prev_post: cute.Pointer,
+                 prev_comb: cute.Pointer, out: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner(x, residual, prev_post, prev_comb, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _MhcHeadLive:
+    def __init__(self, inner: MhcHeadKernel):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, residual: cute.Pointer, fn: cute.Pointer, scale: cute.Pointer,
+                 base: cute.Pointer, norm: cute.Pointer, collapsed: cute.Pointer,
+                 out: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
                  stream: cuda.CUstream):
-        self.post(x, residual, prev_post, prev_comb, out, rows, stream)
+        self.inner(residual, fn, scale, base, norm, collapsed, out, rows, stream,
+                   live_rows_ptr=live_rows_ptr)
 
 
 def _stream_ops(geometry: DSV4Geometry):
@@ -283,20 +342,24 @@ def _geometry_key(geometry: DSV4Geometry) -> tuple:
             geometry.hc_sinkhorn_iters)
 
 
-def compile_dsv4_mhc_pre_aot(geometry: DSV4Geometry = FLASH, *, partials_per_cta: int = 4):
+def compile_dsv4_mhc_pre_aot(geometry: DSV4Geometry = FLASH, *, partials_per_cta: int = 4,
+                             live_rows: bool = False):
     """mHC pre with fused RMSNorm; see module docstring for the ABI."""
     ops = _stream_ops(geometry)
     h = geometry.hidden
-    operands = (
+    operands = with_live_rows((
         Operand("residual", torch.bfloat16, f"[rows,4,{h}]"),
         ops["fn"], ops["scale"], ops["base"], ops["norm"],
         ops["post"], ops["comb"], ops["y"], ops["scratch"],
-    )
+    ), live_rows)
+    inner = _MhcPre(geometry, partials_per_cta)
+    launch = _MhcPreLive(inner) if live_rows else inner
     return compile_program(
-        _MhcPre(geometry, partials_per_cta), name="dsv4_mhc_pre", operands=operands,
-        scalars=(Scalar("rows"),), key=_geometry_key(geometry) + (partials_per_cta,),
+        launch, name="dsv4_mhc_pre", operands=operands,
+        scalars=(Scalar("rows"),),
+        key=_geometry_key(geometry) + (partials_per_cta,) + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "split_k": geometry.mhc_split_k, "partials_per_cta": partials_per_cta,
-                  "eps": geometry.norm_eps},
+                  "eps": geometry.norm_eps, **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: mhc_scratch_bytes(geometry, rows)},
         doc=__doc__,
     )
@@ -305,7 +368,8 @@ def compile_dsv4_mhc_pre_aot(geometry: DSV4Geometry = FLASH, *, partials_per_cta
 def compile_dsv4_mhc_post_pre_aot(geometry: DSV4Geometry = FLASH, *, max_rows: int = 1,
                                   route: str | None = None, partials_per_cta: int = 4,
                                   block_m: int | None = None, tile_n: int | None = None,
-                                  wide_partials_per_cta: int | None = None, wide_min_rows: int = 64):
+                                  wide_partials_per_cta: int | None = None, wide_min_rows: int = 64,
+                                  live_rows: bool = False):
     """Fused mHC post + next pre; ``max_rows`` selects the prepared route (``route="tf32"``:
     TF32 tensor-core mixes with split FP32 fn from 384 live rows, the block_m route below). ``block_m`` /
     ``tile_n`` retile the block_m route (tokens and mixes per CTA; the mix tiles of a
@@ -313,9 +377,11 @@ def compile_dsv4_mhc_post_pre_aot(geometry: DSV4Geometry = FLASH, *, max_rows: i
     ``wide_partials_per_cta`` optionally fuses decode partial groups at
     ``wide_min_rows`` while retaining each output's reduction tree and scratch ABI."""
     route = mhc_post_pre_route(max_rows) if route is None else route
+    if live_rows and route != "decode":
+        raise ValueError("live_rows is supported only for mHC post_pre route='decode'")
     ops = _stream_ops(geometry)
     h = geometry.hidden
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
         Operand("residual", torch.bfloat16, f"[rows,4,{h}]"),
         Operand("prev_post", torch.float32, "[rows,4]", align=4),
@@ -323,50 +389,57 @@ def compile_dsv4_mhc_post_pre_aot(geometry: DSV4Geometry = FLASH, *, max_rows: i
         ops["fn"], ops["scale"], ops["base"], ops["norm"],
         Operand("residual_out", torch.bfloat16, f"[rows,4,{h}]", "out"),
         ops["post"], ops["comb"], ops["y"], ops["scratch"],
-    )
+    ), live_rows)
+    inner = _MhcPostPre(geometry, route, partials_per_cta, block_m, tile_n,
+                        wide_partials_per_cta, wide_min_rows)
+    launch = _MhcPostPreLive(inner) if live_rows else inner
     return compile_program(
-        _MhcPostPre(geometry, route, partials_per_cta, block_m, tile_n,
-                    wide_partials_per_cta, wide_min_rows), name=f"dsv4_mhc_post_pre_{route}",
+        launch, name=f"dsv4_mhc_post_pre_{route}",
         operands=operands, scalars=(Scalar("rows"),),
         key=_geometry_key(geometry) + (route, partials_per_cta)
         + (() if block_m is None and tile_n is None else (block_m, tile_n))
-        + (() if wide_partials_per_cta is None else ("wide_partials", wide_partials_per_cta, wide_min_rows)),
+        + (() if wide_partials_per_cta is None else ("wide_partials", wide_partials_per_cta, wide_min_rows))
+        + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "split_k": geometry.mhc_split_k, "route": route,
                   "eps": geometry.norm_eps,
                   **({} if wide_partials_per_cta is None else {
                       "partials_per_cta": partials_per_cta, "wide_partials_per_cta": wide_partials_per_cta,
                       "wide_min_rows": wide_min_rows,
-                  })},
+                  }),
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: mhc_scratch_bytes(geometry, rows)},
         doc=__doc__,
     )
 
 
-def compile_dsv4_mhc_post_aot(geometry: DSV4Geometry = FLASH):
+def compile_dsv4_mhc_post_aot(geometry: DSV4Geometry = FLASH, *, live_rows: bool = False):
     """mHC post (mix back): out = post * x + comb^T residual."""
     h = geometry.hidden
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
         Operand("residual", torch.bfloat16, f"[rows,4,{h}]"),
         Operand("prev_post", torch.float32, "[rows,4]", align=4),
         Operand("prev_comb", torch.float32, "[rows,4,4]", align=4),
         Operand("out", torch.bfloat16, f"[rows,4,{h}]", "out"),
-    )
+    ), live_rows)
+    inner = _MhcPost(geometry)
+    launch = _MhcPostLive(inner) if live_rows else inner
     return compile_program(
-        _MhcPost(geometry),
+        launch,
         name="dsv4_mhc_post",
         operands=operands,
         scalars=(Scalar("rows"),),
-        key=(h, "vec64_pdl_v2"),
-        geometry={"hidden": h},
+        key=(h, "vec64_pdl_v2") + (("live_rows",) if live_rows else ()),
+        geometry={"hidden": h, **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )
 
 
-def compile_dsv4_mhc_head_aot(geometry: DSV4Geometry = FLASH, *, store_collapsed: bool = False):
+def compile_dsv4_mhc_head_aot(geometry: DSV4Geometry = FLASH, *, store_collapsed: bool = False,
+                              live_rows: bool = False):
     """Terminal hc_head collapse + final RMSNorm (CuTe port of run_head)."""
     h = geometry.hidden
-    operands = (
+    operands = with_live_rows((
         Operand("residual", torch.bfloat16, f"[rows,4,{h}]"),
         Operand("fn", torch.float32, f"[4,{4 * h}]"),
         Operand("scale", torch.float32, "[1]", align=4),
@@ -375,12 +448,15 @@ def compile_dsv4_mhc_head_aot(geometry: DSV4Geometry = FLASH, *, store_collapsed
         Operand("collapsed", torch.bfloat16, f"[rows,{h}]", "out",
                 note="written only when compiled with store_collapsed=True"),
         Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
-    )
+    ), live_rows)
     kernel = MhcHeadKernel(hidden_size=h, rms_eps=geometry.norm_eps, hc_eps=geometry.hc_eps,
                            norm_eps=geometry.norm_eps, store_collapsed=store_collapsed)
+    launch = _MhcHeadLive(kernel) if live_rows else kernel
     return compile_program(
-        kernel, name="dsv4_mhc_head", operands=operands, scalars=(Scalar("rows"),),
-        key=(h, geometry.norm_eps, geometry.hc_eps, store_collapsed, "v3"),
-        geometry={"hidden": h, "eps": geometry.norm_eps, "store_collapsed": store_collapsed},
+        launch, name="dsv4_mhc_head", operands=operands, scalars=(Scalar("rows"),),
+        key=(h, geometry.norm_eps, geometry.hc_eps, store_collapsed, "v3")
+        + (("live_rows",) if live_rows else ()),
+        geometry={"hidden": h, "eps": geometry.norm_eps, "store_collapsed": store_collapsed,
+                  **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )

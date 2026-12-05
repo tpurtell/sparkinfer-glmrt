@@ -33,6 +33,7 @@ from __future__ import annotations
 import torch
 
 from ._common import GLM53, GLMGeometry, Operand, Scalar, compile_program
+from ._live_rows import with_live_rows
 
 __all__ = ["compile_glm_index_topk_aot", "glm_index_topk_scratch_bytes"]
 
@@ -47,18 +48,20 @@ def glm_index_topk_scratch_bytes(g: GLMGeometry = GLM53, *, max_rows: int, max_p
 
 
 def compile_glm_index_topk_aot(g: GLMGeometry = GLM53, *, max_rows: int, max_pages: int,
-                               mode: str = "prefill"):
+                               mode: str = "prefill", live_rows: bool = False):
     """GLM index top-k for ``rows <= max_rows`` and ``table_width <= max_pages``."""
     from .dsv4_indexer import _TopK, _topk_program_launch
 
     if mode not in ("prefill", "decode"):
         raise ValueError("mode must be prefill or decode")
+    if live_rows and mode != "decode":
+        raise ValueError("live_rows is supported only for mode='decode'")
     if int(max_rows) <= 0 or int(max_pages) <= 0:
         raise ValueError("max_rows and max_pages must be positive")
     launch = _TopK(g, int(max_rows), int(max_pages), mode, heads=g.index_heads)
     k, i = launch.topk, g.index_heads
     table_shape = "[table_width]" if mode == "prefill" else "[rows,table_stride]"
-    operands = (
+    operands = with_live_rows((
         Operand("q_fp8", torch.float8_e4m3fn, f"[rows,{i},128]"),
         Operand("weights", torch.float32, f"[rows,{i}]"),
         Operand("index_k_cache", torch.uint8, f"[pool_pages,{g.index_page_bytes}]"),
@@ -66,16 +69,17 @@ def compile_glm_index_topk_aot(g: GLMGeometry = GLM53, *, max_rows: int, max_pag
         Operand("cache_lengths", torch.int32, "[rows]", align=4),
         Operand("output_indices", torch.int32, f"[rows,{k}]", "out", align=4),
         Operand("scratch", torch.uint8, "[index_topk_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     nbytes = int(launch.layout.nbytes)
-    callable_, scalars = _topk_program_launch(launch)
+    callable_, scalars = _topk_program_launch(launch, live_rows=live_rows)
     return compile_program(
         callable_, name=f"glm_index_topk_{mode}", operands=operands,
         scalars=scalars,
-        key=launch.key(),
+        key=launch.key() + (("live_rows",) if live_rows else ()),
         geometry={"topk": k, "heads": i, "max_rows": int(max_rows), "max_pages": int(max_pages),
                   "mode": mode, "route": launch.route, "supertile_tokens": launch.supertile,
-                  "minimum_sms": 0, "runtime_sm_count": launch.runtime_sm_count},
+                  "minimum_sms": 0, "runtime_sm_count": launch.runtime_sm_count,
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: nbytes},
         doc=__doc__,
     )

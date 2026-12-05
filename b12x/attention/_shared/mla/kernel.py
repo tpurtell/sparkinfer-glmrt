@@ -22,6 +22,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.cute.runtime import from_dlpack
 
+from b12x._lib.live_rows import load_live_rows
 from b12x.attention._shared.cute.ops import LOG2_E
 from b12x._lib.compiler import (
     DimKey,
@@ -732,6 +733,7 @@ class UnifiedDecodeKernel:
         stride_kv_block: Int64,  # MAIN per-block byte stride
         num_tokens: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         # SINGLE-CACHE PER-TOKEN entry (P10b multi-token mixed-length): a DISTINCT
         # mangled name (the topk_length tensor replaces the section_len scalar) so
@@ -740,22 +742,42 @@ class UnifiedDecodeKernel:
         # per-token section bound; over-allocated chunks for short tokens are fully
         # masked (idx<0 + section bound) so their partials are -inf and the merge
         # ignores them.
-        self.kernel_pertok(
-            q_all,
-            kv_cache_u8,
-            swa_indices,
-            mid_out,
-            mid_lse,
-            sm_scale_log2,
-            latent_scale,
-            topk_length,
-            stride_kv_block,
-        ).launch(
-            grid=(num_tokens, self.h_blocks, self.num_splits),
-            block=[self.block_threads, 1, 1],
-            min_blocks_per_mp=1,
-            stream=stream,
-        )
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel_pertok(
+                q_all,
+                kv_cache_u8,
+                swa_indices,
+                mid_out,
+                mid_lse,
+                sm_scale_log2,
+                latent_scale,
+                topk_length,
+                stride_kv_block,
+            ).launch(
+                grid=(num_tokens, self.h_blocks, self.num_splits),
+                block=[self.block_threads, 1, 1],
+                min_blocks_per_mp=1,
+                stream=stream,
+            )
+        else:
+            self.kernel_pertok(
+                q_all,
+                kv_cache_u8,
+                swa_indices,
+                mid_out,
+                mid_lse,
+                sm_scale_log2,
+                latent_scale,
+                topk_length,
+                stride_kv_block,
+                num_tokens,
+                live_rows_ptr,
+            ).launch(
+                grid=(num_tokens, self.h_blocks, self.num_splits),
+                block=[self.block_threads, 1, 1],
+                min_blocks_per_mp=1,
+                stream=stream,
+            )
 
     @cute.jit
     def call_extra_pertok(
@@ -1177,6 +1199,8 @@ class UnifiedDecodeKernel:
         latent_scale: Float32,
         topk_length: cute.Tensor,
         stride_kv_block: Int64,
+        num_tokens: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         # SINGLE-CACHE PER-TOKEN @cute.kernel (P10b): the per-token MAIN length
         # tensor replaces the scalar section_len; the body reads
@@ -1203,6 +1227,8 @@ class UnifiedDecodeKernel:
             swa_indices,
             has_extra=False,
             per_token_len=True,
+            live_rows_cap=num_tokens,
+            live_rows_ptr=live_rows_ptr,
         )
 
     @cute.kernel
@@ -1273,6 +1299,8 @@ class UnifiedDecodeKernel:
         native_descriptors=None,
         native_metadata=None,
         native_bounds=None,
+        live_rows_cap=None,
+        live_rows_ptr=None,
     ):
         t = self.traits
         L = self.layout
@@ -1282,6 +1310,9 @@ class UnifiedDecodeKernel:
 
         token_idx, head_block, split_idx = cute.arch.block_idx()
         token_idx = Int32(token_idx)
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if token_idx >= load_live_rows(live_rows_cap, live_rows_ptr):
+                _exit_thread()
         head_block = Int32(head_block)
         split_idx = Int32(split_idx)
         # REMAINDER-block grids shift head_base to the tail head range; the offset

@@ -26,6 +26,7 @@ from b12x._lib.intrinsics import (
     quantize_block_fp8_mx,
     ue8m0_to_output_scale,
 )
+from b12x._lib.live_rows import load_live_rows
 from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
 )
@@ -90,6 +91,7 @@ class _MXFP8RowsQuantLaunch:
         source_k: Int32,
         grid_x: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ) -> None:
         source = cute.make_tensor(
             source_ptr,
@@ -107,7 +109,7 @@ class _MXFP8RowsQuantLaunch:
             scale_mma_ptr,
             cute.make_layout((max(512, ((self._groups_k + 3) // 4) * 512),)),
         )
-        self.kernel(source, values_u32, scale_rows, scale_mma, m, source_k).launch(
+        self.kernel(source, values_u32, scale_rows, scale_mma, m, source_k, live_rows_ptr).launch(
             grid=(grid_x, 1, 1),
             block=[self._threads, 1, 1],
             cluster=(1, 1, 1),
@@ -123,10 +125,12 @@ class _MXFP8RowsQuantLaunch:
         scale_mma: cute.Tensor,
         m: Int32,
         source_k: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         gdim, _, _ = cute.arch.grid_dim()
+        live_m = load_live_rows(m, live_rows_ptr)
         if cutlass.const_expr(self._scale_block_size == 128):
             # DeepSeek-V4-Flash quantizes one 128-value activation block with a
             # single UE8M0 scale.  SM12x MMA still consumes a scale per 32
@@ -136,7 +140,7 @@ class _MXFP8RowsQuantLaunch:
             lane = Int32(tidx) % Int32(32)
             blocks_k = Int32(self._k // 128)
             task = Int32(bidx) * Int32(self._warps_per_cta) + warp
-            total_tasks = m * blocks_k
+            total_tasks = live_m * blocks_k
             while task < total_tasks:
                 row = task // blocks_k
                 block_k = task % blocks_k
@@ -186,7 +190,7 @@ class _MXFP8RowsQuantLaunch:
             lane8 = lane % Int32(4)
             group_tiles = Int32((self._groups_k + 7) // 8)
             task = Int32(bidx) * Int32(self._warps_per_cta) + warp
-            total_tasks = m * group_tiles
+            total_tasks = live_m * group_tiles
             while task < total_tasks:
                 row = task // group_tiles
                 group = (task % group_tiles) * Int32(8) + subgroup
@@ -245,7 +249,7 @@ class _MXFP8RowsQuantLaunch:
             lane4 = lane % Int32(8)
             group_tiles = Int32((self._groups_k + 3) // 4)
             task = Int32(bidx) * Int32(self._warps_per_cta) + warp
-            total_tasks = m * group_tiles
+            total_tasks = live_m * group_tiles
             while task < total_tasks:
                 row = task // group_tiles
                 group = (task % group_tiles) * Int32(4) + subgroup
@@ -322,7 +326,7 @@ class _MXFP8RowsQuantLaunch:
                 task += Int32(gdim) * Int32(self._warps_per_cta)
         else:
             block = Int32(bidx) * Int32(self._threads) + Int32(tidx)
-            total_blocks = m * Int32(self._groups_k)
+            total_blocks = live_m * Int32(self._groups_k)
             while block < total_blocks:
                 row = block // Int32(self._groups_k)
                 group = block % Int32(self._groups_k)
@@ -389,9 +393,32 @@ class _MXFP8RowsQuantFixedWidthLaunch:
         m: Int32,
         grid_x: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ) -> None:
         self.rows(source_ptr, values_ptr, scale_rows_ptr, scale_mma_ptr,
-                  m, Int32(self.rows._k), grid_x, stream)
+                  m, Int32(self.rows._k), grid_x, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _MXFP8RowsQuantFixedWidthLiveLaunch:
+    """Fixed-width native ABI with trailing ``live_rows_ptr`` operand."""
+
+    def __init__(self, rows: _MXFP8RowsQuantLaunch) -> None:
+        self.rows = rows
+
+    @cute.jit
+    def __call__(
+        self,
+        source_ptr: cute.Pointer,
+        values_ptr: cute.Pointer,
+        scale_rows_ptr: cute.Pointer,
+        scale_mma_ptr: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        m: Int32,
+        grid_x: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.rows(source_ptr, values_ptr, scale_rows_ptr, scale_mma_ptr,
+                  m, Int32(self.rows._k), grid_x, stream, live_rows_ptr=live_rows_ptr)
 
 
 @program_cache
@@ -408,6 +435,7 @@ def _get_compiled_mxfp8_rows_quant(
     device_ordinal: int | None = None,
     sm_count: int | None = None,
     fixed_source_width: bool = False,
+    live_rows: bool = False,
 ) -> Callable:
     amax_floor = float(amax_floor)
     if not math.isfinite(amax_floor) or not 0.0 <= amax_floor <= 1.0:
@@ -470,8 +498,11 @@ def _get_compiled_mxfp8_rows_quant(
         amax_floor,
         wire_rows,
     )
+    if live_rows and not fixed_source_width:
+        raise ValueError("live_rows requires fixed_source_width=True")
     if fixed_source_width:
-        launch = _MXFP8RowsQuantFixedWidthLaunch(launch)
+        launch = (_MXFP8RowsQuantFixedWidthLiveLaunch(launch)
+                  if live_rows else _MXFP8RowsQuantFixedWidthLaunch(launch))
     cache_key = (
         k,
         source_dtype_name,
@@ -482,7 +513,7 @@ def _get_compiled_mxfp8_rows_quant(
         amax_floor,
         bool(wire_rows),
         bool(fixed_source_width),
-    )
+    ) + (("live_rows",) if live_rows else ())
     raise_if_kernel_resolution_frozen(
         "cute.compile",
         target=launch,
@@ -496,6 +527,7 @@ def _get_compiled_mxfp8_rows_quant(
             make_ptr(cutlass.Uint32, val_align, cute.AddressSpace.gmem, assumed_align=val_align),
             make_ptr(cutlass.Uint8, val_align, cute.AddressSpace.gmem, assumed_align=val_align),
             make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+            *((make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),) if live_rows else ()),
             1,
             *(() if fixed_source_width else (1,)),
             1,
@@ -578,6 +610,7 @@ def compile_mxfp8_rows_quant_aot(
     expected_m: int = 2048,
     amax_floor: float = 0.0,
     wire_rows: bool = False,
+    live_rows: bool = False,
 ) -> object:
     """Compile a runtime-M row quantizer for native AOT export.
 
@@ -605,6 +638,7 @@ def compile_mxfp8_rows_quant_aot(
         amax_floor,
         wire_rows,
         fixed_source_width=True,
+        live_rows=live_rows,
     )
     return tensor_api.compiled  # type: ignore[attr-defined]
 

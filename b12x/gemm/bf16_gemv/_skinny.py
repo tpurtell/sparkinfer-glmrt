@@ -21,6 +21,8 @@ from cutlass import Float32, Int32, Int64, Uint32, const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from b12x._lib.live_rows import exit_thread, load_live_rows
+
 __all__ = [
     "COMPENSATED_TILES_BY_ROWS",
     "DECODE_TMA_TILES",
@@ -100,19 +102,24 @@ class SkinnyBf16Gemv:
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         tiles = (rows + Int32(self.rows_per_tile - 1)) // Int32(self.rows_per_tile)
-        self.kernel(x, w, out, rows).launch(
+        self.kernel(x, w, out, rows, live_rows_ptr).launch(
             grid=(self.n // self.cols, tiles, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
-    def kernel(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32):
+    def kernel(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         tidx = Int32(cute.arch.thread_idx()[0])
         warp = tidx // Int32(32)
         lane = tidx % Int32(32)
         col0 = Int64(cute.arch.block_idx()[0]) * Int64(self.cols)
         row0 = Int32(cute.arch.block_idx()[1]) * Int32(self.rows_per_tile)
-        live = rows - row0
+        live_total = load_live_rows(rows, live_rows_ptr)
+        if const_expr(live_rows_ptr is not None):
+            if row0 >= live_total:
+                exit_thread()
+        live = live_total - row0
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(self._storage())
         partial = storage.partial.get_tensor(
@@ -295,13 +302,13 @@ class RowTiledSkinnyBf16Gemv:
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         for i in cutlass.range_constexpr(len(self.tiled)):
             if rows > Int32(self.floors[i]):
                 if rows <= Int32(self.limits[i]):
-                    self.tiled[i](x, w, out, rows, stream)
+                    self.tiled[i](x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
         if rows > Int32(self.limits[-1]):
-            self.default(x, w, out, rows, stream)
+            self.default(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 # 2 x 2 MMA warps on 128 x 128 tiles, two stages: the same per-element K
@@ -552,14 +559,14 @@ class TmaBf16Projection:
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if cutlass.const_expr(self.row_tiled is not None):
-            self.row_tiled(x, w, out, rows, stream)
+            self.row_tiled(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
             xt = cute.make_tensor(x, cute.make_layout((rows, self.k), stride=(self.k, 1)))
             wt = cute.make_tensor(w, cute.make_layout((self.n, self.k), stride=(self.k, 1)))
             ot = cute.make_tensor(out, cute.make_layout((rows, self.n), stride=(self.n, 1)))
-            self.kernel(xt, wt, ot, rows, stream)
+            self.kernel(xt, wt, ot, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class RowTiledBf16Projection:
@@ -635,13 +642,13 @@ class RowTiledBf16Projection:
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         for i in cutlass.range_constexpr(len(self.tiled)):
             if rows > Int32(self.floors[i]):
                 if rows <= Int32(self.limits[i]):
-                    self.tiled[i](x, w, out, rows, stream)
+                    self.tiled[i](x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
         if rows > Int32(self.limits[-1]):
-            self.default(x, w, out, rows, stream)
+            self.default(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class RoutedBf16Projection:
@@ -710,14 +717,14 @@ class RoutedBf16Projection:
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if rows <= Int32(self.max_skinny_rows):
-            self.skinny(x, w, out, rows, stream)
+            self.skinny(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
             if cutlass.const_expr(self.wide is not None):
                 if rows >= Int32(self.wide_min_rows):
-                    self.wide(x, w, out, rows, stream)
+                    self.wide(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
                 else:
-                    self.large(x, w, out, rows, stream)
+                    self.large(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
             else:
-                self.large(x, w, out, rows, stream)
+                self.large(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)

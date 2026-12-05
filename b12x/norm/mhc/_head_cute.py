@@ -39,6 +39,7 @@ from b12x._lib.intrinsics import (
     st_global_v4_u32_l2hint,
     weight_stream_policy,
 )
+from b12x._lib.live_rows import exit_thread, load_live_rows
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from b12x.norm.mhc._post_cute import _ld_global_f32_ordered
 
@@ -258,22 +259,41 @@ class MhcHeadKernel:
         out: cute.Pointer,
         rows: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         if rows > Int32(0):
-            self.kernel(
-                Int64(residual.toint()),
-                Int64(fn.toint()),
-                Int64(scale.toint()),
-                Int64(base.toint()),
-                Int64(norm.toint()),
-                Int64(collapsed.toint()),
-                Int64(out.toint()),
-            ).launch(
-                grid=(rows, 1, 1),
-                block=(self.threads, 1, 1),
-                use_pdl=self.use_pdl,
-                stream=stream,
-            )
+            if const_expr(live_rows_ptr is None):
+                self.kernel(
+                    Int64(residual.toint()),
+                    Int64(fn.toint()),
+                    Int64(scale.toint()),
+                    Int64(base.toint()),
+                    Int64(norm.toint()),
+                    Int64(collapsed.toint()),
+                    Int64(out.toint()),
+                ).launch(
+                    grid=(rows, 1, 1),
+                    block=(self.threads, 1, 1),
+                    use_pdl=self.use_pdl,
+                    stream=stream,
+                )
+            else:
+                self.kernel(
+                    Int64(residual.toint()),
+                    Int64(fn.toint()),
+                    Int64(scale.toint()),
+                    Int64(base.toint()),
+                    Int64(norm.toint()),
+                    Int64(collapsed.toint()),
+                    Int64(out.toint()),
+                    rows,
+                    live_rows_ptr,
+                ).launch(
+                    grid=(rows, 1, 1),
+                    block=(self.threads, 1, 1),
+                    use_pdl=self.use_pdl,
+                    stream=stream,
+                )
 
     @cute.kernel
     def kernel(
@@ -285,8 +305,15 @@ class MhcHeadKernel:
         norm_addr: Int64,
         collapsed_addr: Int64,
         out_addr: Int64,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
-        token = Int64(cute.arch.block_idx()[0])
+        tok_i32 = Int32(cute.arch.block_idx()[0])
+        if const_expr(live_rows_ptr is not None):
+            live = load_live_rows(rows, live_rows_ptr)
+            if tok_i32 >= live:
+                exit_thread()
+        token = Int64(tok_i32)
         tidx = Int32(cute.arch.thread_idx()[0])
         lane = tidx & Int32(31)
         warp = tidx >> Int32(5)

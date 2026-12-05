@@ -52,6 +52,7 @@ from b12x._lib.intrinsics import (
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
 from ._glm_kernels import _bf16, _block_sum, _fp8_scale, _reduction_storage, _rsqrt, _warp_max, _warp_sum
+from ._live_rows import exit_thread, load_live_rows
 
 KDA_HEAD = 128
 CONV_TAPS = 4
@@ -152,12 +153,17 @@ class GlmfMeanNorm:
 
     @cute.jit
     def __call__(self, streams: cute.Pointer, weight: cute.Pointer, out: cute.Pointer, rows: Int32,
-                 stream: cuda.CUstream):
-        self.kernel(streams, weight, out).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        self.kernel(streams, weight, out, rows, live_rows_ptr).launch(
+            grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
-    def kernel(self, streams: cute.Pointer, weight: cute.Pointer, out: cute.Pointer):
+    def kernel(self, streams: cute.Pointer, weight: cute.Pointer, out: cute.Pointer, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         token = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if token >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(_reduction_storage(1, self.warps))
         sums = storage.sums.get_tensor(cute.make_layout((1, self.warps), stride=(self.warps, 1)))
@@ -191,11 +197,17 @@ class GlmfAdd:
         self.width = int(width)
 
     @cute.jit
-    def __call__(self, a: cute.Pointer, b: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(a, b, out).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+    def __call__(self, a: cute.Pointer, b: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
+        self.kernel(a, b, out, rows, live_rows_ptr).launch(
+            grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
-    def kernel(self, a: cute.Pointer, b: cute.Pointer, out: cute.Pointer):
+    def kernel(self, a: cute.Pointer, b: cute.Pointer, out: cute.Pointer, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         offset = Int64(cute.arch.block_idx()[0]) * Int64(self.width * 2)
         count = self.row.count
         x = cute.make_rmem_tensor(cute.make_layout((count,), stride=(1,)), Float32)
@@ -216,11 +228,17 @@ class GlmfAddPartial:
         self.width = int(width)
 
     @cute.jit
-    def __call__(self, a: cute.Pointer, b: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(a, b, out, rows).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+    def __call__(self, a: cute.Pointer, b: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
+        self.kernel(a, b, out, rows, live_rows_ptr).launch(
+            grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
-    def kernel(self, a: cute.Pointer, b: cute.Pointer, out: cute.Pointer, rows: Int32):
+    def kernel(self, a: cute.Pointer, b: cute.Pointer, out: cute.Pointer, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         layout = cute.make_layout((Int64(rows) * Int64(self.width),))
         av, bv, ov = cute.make_tensor(a, layout), cute.make_tensor(b, layout), cute.make_tensor(out, layout)
         base = Int64(cute.arch.block_idx()[0]) * Int64(self.width) + Int64(cute.arch.thread_idx()[0])
@@ -247,7 +265,8 @@ class GlmfKdaConv:
 
     @cute.jit
     def __call__(self, proj: cute.Pointer, weight: cute.Pointer, conv_state: cute.Pointer, slots: cute.Pointer,
-                 seq_first: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+                 seq_first: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         c = self.channels
         self.kernel(
@@ -257,12 +276,18 @@ class GlmfKdaConv:
             cute.make_tensor(slots, cute.make_layout((m,))),
             cute.make_tensor(seq_first, cute.make_layout((m,))),
             cute.make_tensor(out, cute.make_layout((m, c), stride=(c, 1))),
+            rows,
+            live_rows_ptr,
         ).launch(grid=(rows, c // self.threads, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, proj: cute.Tensor, weight: cute.Tensor, conv_state: cute.Pointer, slots: cute.Tensor,
-               seq_first: cute.Tensor, out: cute.Tensor):
+               seq_first: cute.Tensor, out: cute.Tensor, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         ch = Int64(cute.arch.block_idx()[1]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
         first = Int64(seq_first[row])
         slot = Int64(slots[row])
@@ -366,7 +391,8 @@ class GlmfKdaConvState:
 
     @cute.jit
     def __call__(self, proj: cute.Pointer, conv_state: cute.Pointer, slots: cute.Pointer, seq_first: cute.Pointer,
-                 replay: cute.Pointer, spec: Int32, rows: Int32, stream: cuda.CUstream):
+                 replay: cute.Pointer, spec: Int32, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         """With ``spec`` != 0 every row's q/k/v in-projection goes to ``replay``
         (``[record rows, channels]`` BF16) and the state stays as it was."""
         m = Int64(rows)
@@ -380,19 +406,22 @@ class GlmfKdaConvState:
             cute.make_tensor(slots, cute.make_layout((m,))),
             cute.make_tensor(seq_first, cute.make_layout((m,))),
             cute.make_tensor(replay, cute.make_layout((m, self.channels), stride=(self.channels, 1))),
-            spec, rows,
+            spec, rows, live_rows_ptr,
         ).launch(grid=(grid_rows, self.channels // self.threads, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, proj: cute.Tensor, conv_state: cute.Pointer, slots: cute.Tensor, seq_first: cute.Tensor,
-               replay: cute.Tensor, spec: Int32, rows: Int32):
+               replay: cute.Tensor, spec: Int32, rows: Int32, live_rows_ptr: cute.Pointer | None = None):
+        live = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            live = load_live_rows(rows, live_rows_ptr)
         if cutlass.const_expr(self.row_block > 0):
             if spec == Int32(0):
-                self.scan(proj, conv_state, slots, seq_first, rows)
+                self.scan(proj, conv_state, slots, seq_first, live)
             else:
-                self.one_row(proj, conv_state, slots, seq_first, replay, spec, rows)
+                self.one_row(proj, conv_state, slots, seq_first, replay, spec, live)
         else:
-            self.one_row(proj, conv_state, slots, seq_first, replay, spec, rows)
+            self.one_row(proj, conv_state, slots, seq_first, replay, spec, live)
 
     @cute.jit
     def scan(self, proj: cute.Tensor, conv_state: cute.Pointer, slots: cute.Tensor, seq_first: cute.Tensor,
@@ -414,6 +443,8 @@ class GlmfKdaConvState:
     def one_row(self, proj: cute.Tensor, conv_state: cute.Pointer, slots: cute.Tensor, seq_first: cute.Tensor,
                 replay: cute.Tensor, spec: Int32, rows: Int32):
         row = Int64(cute.arch.block_idx()[0])
+        if row >= Int64(rows):
+            exit_thread()
         ch = Int64(cute.arch.block_idx()[1]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
         first = Int64(seq_first[row])
         last = row + Int64(1) == Int64(rows)
@@ -461,7 +492,7 @@ class GlmfKdaGatedNorm:
 
     @cute.jit
     def __call__(self, o: cute.Pointer, gate: cute.Pointer, weight: cute.Pointer, y: cute.Pointer, rows: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         d = self.width
         self.kernel(
@@ -469,11 +500,17 @@ class GlmfKdaGatedNorm:
             cute.make_tensor(gate, cute.make_layout((m, d), stride=(self.gate_stride, 1))),
             cute.make_tensor(weight, cute.make_layout((KDA_HEAD,))),
             cute.make_tensor(y, cute.make_layout((m, d), stride=(d, 1))),
+            rows,
+            live_rows_ptr,
         ).launch(grid=(rows, self.heads // 8, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
-    def kernel(self, o: cute.Tensor, gate: cute.Tensor, weight: cute.Tensor, y: cute.Tensor):
+    def kernel(self, o: cute.Tensor, gate: cute.Tensor, weight: cute.Tensor, y: cute.Tensor, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tidx = Int32(cute.arch.thread_idx()[0])
         head = Int64(cute.arch.block_idx()[1]) * Int64(8) + Int64(tidx // Int32(32))
         lane = Int64(tidx % Int32(32))
@@ -540,7 +577,8 @@ class GlmfKdaRecurrent:
     @cute.jit
     def __call__(self, qkv: cute.Pointer, g_raw: cute.Pointer, b_raw: cute.Pointer, a_log: cute.Pointer,
                  dt_bias: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, out: cute.Pointer,
-                 replay: cute.Pointer, spec: Int32, rows: Int32, stream: cuda.CUstream):
+                 replay: cute.Pointer, spec: Int32, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         """With ``spec`` != 0 the state is read but not stored; each row's
         normalized key, decay, value and beta go to ``replay`` (see
         ``kda_replay_layout``) for ``GlmfKdaCommit``."""
@@ -555,7 +593,7 @@ class GlmfKdaRecurrent:
             state,
             cute.make_tensor(slots, cute.make_layout((m,))),
             cute.make_tensor(out, cute.make_layout((m, d), stride=(d, 1))),
-            replay, spec, rows,
+            replay, spec, rows, live_rows_ptr,
         ).launch(grid=(self.heads, KDA_HEAD // self.v_block, self.seq_ctas), block=(self.threads, 1, 1),
                  stream=stream)
 
@@ -569,16 +607,20 @@ class GlmfKdaRecurrent:
     @cute.kernel
     def kernel(self, qkv: cute.Tensor, g_raw: cute.Tensor, b_raw: cute.Tensor, a_log: cute.Tensor,
                dt_bias: cute.Tensor, state: cute.Pointer, slots: cute.Tensor, out: cute.Tensor,
-               replay_ptr: cute.Pointer, spec: Int32, rows: Int32):
+               replay_ptr: cute.Pointer, spec: Int32, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
+        live = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            live = load_live_rows(rows, live_rows_ptr)
         if cutlass.const_expr(self.seq_ctas == 1):
-            self.span(qkv, g_raw, b_raw, a_log, dt_bias, state, slots, out, replay_ptr, spec, Int64(0), rows)
+            self.span(qkv, g_raw, b_raw, a_log, dt_bias, state, slots, out, replay_ptr, spec, Int64(0), live)
         else:
             # CTA z runs every seq_ctas-th run from run z. It reads slots for each run's last row
             # and, before a run of its own, nothing else.
             first = Int32(0)
             ahead = Int32(cute.arch.block_idx()[2])
-            for t in cutlass.range(rows, unroll=1):
-                last = t + Int32(1) == rows
+            for t in cutlass.range(live, unroll=1):
+                last = t + Int32(1) == live
                 if not last:
                     last = slots[Int64(t) + Int64(1)] != slots[Int64(t)]
                 if last:
@@ -864,7 +906,7 @@ class GlmfIndexPost:
     @cute.jit
     def __call__(self, iq: cute.Pointer, kw: cute.Pointer, slots: cute.Pointer, k_weight: cute.Pointer,
                  k_bias: cute.Pointer, q_fp8: cute.Pointer, head_weights: cute.Pointer, token_keys: cute.Pointer,
-                 rows: Int32, stream: cuda.CUstream):
+                 rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         h = self.heads
         self.kernel(
@@ -876,12 +918,18 @@ class GlmfIndexPost:
             q_fp8,
             cute.make_tensor(head_weights, cute.make_layout((m, h), stride=(h, 1))),
             token_keys,
+            rows,
+            live_rows_ptr,
         ).launch(grid=(rows, h + 1, 1), block=(32, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, iq: cute.Tensor, kw: cute.Tensor, slots: cute.Tensor, k_weight: cute.Tensor,
-               k_bias: cute.Tensor, q_fp8: cute.Pointer, head_weights: cute.Tensor, token_keys: cute.Pointer):
+               k_bias: cute.Tensor, q_fp8: cute.Pointer, head_weights: cute.Tensor, token_keys: cute.Pointer,
+               rows: Int32, live_rows_ptr: cute.Pointer | None = None):
         token = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if token >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         head = Int32(cute.arch.block_idx()[1])
         lane = Int32(cute.arch.thread_idx()[0])
         out = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), Float32)
@@ -946,19 +994,23 @@ class GlmfPoolKeys:
 
     @cute.jit
     def __call__(self, slots: cute.Pointer, pool_slots: cute.Pointer, ape: cute.Pointer, token_keys: cute.Pointer,
-                 cache: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+                 cache: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         self.kernel(
             cute.make_tensor(slots, cute.make_layout((m,))),
             cute.make_tensor(pool_slots, cute.make_layout((m,))),
             cute.make_tensor(ape, cute.make_layout((self.kpool, 128), stride=(128, 1))),
-            token_keys, cache,
+            token_keys, cache, rows, live_rows_ptr,
         ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, slots: cute.Tensor, pool_slots: cute.Tensor, ape: cute.Tensor, token_keys: cute.Pointer,
-               cache: cute.Pointer):
+               cache: cute.Pointer, rows: Int32, live_rows_ptr: cute.Pointer | None = None):
         token = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if token >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         c = Int32(cute.arch.thread_idx()[0])
         lane = c % Int32(32)
         warp_id = c // Int32(32)
@@ -1023,7 +1075,7 @@ class GlmfIndexExpand:
     @cute.jit
     def __call__(self, positions: cute.Pointer, pools: cute.Pointer, pool_logical: cute.Pointer,
                  page_table: cute.Pointer, indices: cute.Pointer, lengths: cute.Pointer, rows: Int32, stride: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         self.kernel(
             cute.make_tensor(positions, cute.make_layout((m,))),
@@ -1031,7 +1083,7 @@ class GlmfIndexExpand:
             pool_logical, page_table,
             cute.make_tensor(indices, cute.make_layout((m, self.width), stride=(self.width, 1))),
             cute.make_tensor(lengths, cute.make_layout((m,))),
-            stride,
+            stride, rows, live_rows_ptr,
         ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.jit
@@ -1042,8 +1094,12 @@ class GlmfIndexExpand:
 
     @cute.kernel
     def kernel(self, positions: cute.Tensor, pools: cute.Tensor, pool_logical: cute.Pointer,
-               page_table: cute.Pointer, indices: cute.Tensor, lengths: cute.Tensor, stride: Int32):
+               page_table: cute.Pointer, indices: cute.Tensor, lengths: cute.Tensor, stride: Int32,
+               rows: Int32, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tidx = Int64(cute.arch.thread_idx()[0])
         p = Int64(positions[row])
         base = row * Int64(stride)
@@ -1110,7 +1166,7 @@ class GlmfIndexExpandOwned:
     @cute.jit
     def __call__(self, positions: cute.Pointer, local_pools: cute.Pointer, local_lengths: cute.Pointer,
                  units: cute.Pointer, indices: cute.Pointer, lengths: cute.Pointer, rows: Int32, stride: Int32,
-                 rank: Int32, stream: cuda.CUstream):
+                 rank: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         self.kernel(
             cute.make_tensor(positions, cute.make_layout((m,))),
@@ -1119,7 +1175,7 @@ class GlmfIndexExpandOwned:
             units,
             cute.make_tensor(indices, cute.make_layout((m, self.width), stride=(self.width, 1))),
             cute.make_tensor(lengths, cute.make_layout((m,))),
-            stride, rank,
+            stride, rank, rows, live_rows_ptr,
         ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.jit
@@ -1130,8 +1186,12 @@ class GlmfIndexExpandOwned:
 
     @cute.kernel
     def kernel(self, positions: cute.Tensor, local_pools: cute.Tensor, local_lengths: cute.Tensor,
-               units: cute.Pointer, indices: cute.Tensor, lengths: cute.Tensor, stride: Int32, rank: Int32):
+               units: cute.Pointer, indices: cute.Tensor, lengths: cute.Tensor, stride: Int32, rank: Int32,
+               rows: Int32, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tidx = Int64(cute.arch.thread_idx()[0])
         span = Int64(self.unit_rows)
         owner = Int64(rank)
@@ -1234,7 +1294,7 @@ class GlmfIndexPostRows:
     @cute.jit
     def __call__(self, iq: cute.Pointer, kw: cute.Pointer, k_weight: cute.Pointer, k_bias: cute.Pointer,
                  q_fp8: cute.Pointer, head_weights: cute.Pointer, keys: cute.Pointer, replay: cute.Pointer,
-                 spec: Int32, rows: Int32, stream: cuda.CUstream):
+                 spec: Int32, rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         h = self.heads
         self.kernel(
@@ -1244,14 +1304,17 @@ class GlmfIndexPostRows:
             cute.make_tensor(k_bias, cute.make_layout((128,))),
             q_fp8,
             cute.make_tensor(head_weights, cute.make_layout((m, h), stride=(h, 1))),
-            keys, replay, spec,
+            keys, replay, spec, rows, live_rows_ptr,
         ).launch(grid=(rows, h + 1, 1), block=(32, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, iq: cute.Tensor, kw: cute.Tensor, k_weight: cute.Tensor, k_bias: cute.Tensor,
                q_fp8: cute.Pointer, head_weights: cute.Tensor, keys: cute.Pointer, replay: cute.Pointer,
-               spec: Int32):
+               spec: Int32, rows: Int32, live_rows_ptr: cute.Pointer | None = None):
         token = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if token >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         head = Int32(cute.arch.block_idx()[1])
         lane = Int32(cute.arch.thread_idx()[0])
         out = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), Float32)
@@ -1327,7 +1390,8 @@ class GlmfPoolKeysTail:
     @cute.jit
     def __call__(self, pool_slots: cute.Pointer, positions: cute.Pointer, kda_slots: cute.Pointer,
                  seq_first: cute.Pointer, ape: cute.Pointer, keys: cute.Pointer, replay: cute.Pointer,
-                 tails: cute.Pointer, cache: cute.Pointer, spec: Int32, rows: Int32, stream: cuda.CUstream):
+                 tails: cute.Pointer, cache: cute.Pointer, spec: Int32, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         self.kernel(
             cute.make_tensor(pool_slots, cute.make_layout((m,))),
@@ -1335,7 +1399,7 @@ class GlmfPoolKeysTail:
             cute.make_tensor(kda_slots, cute.make_layout((m,))),
             cute.make_tensor(seq_first, cute.make_layout((m,))),
             cute.make_tensor(ape, cute.make_layout((self.kpool, 128), stride=(128, 1))),
-            keys, replay, tails, cache, spec, rows,
+            keys, replay, tails, cache, spec, rows, live_rows_ptr,
         ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.jit
@@ -1362,8 +1426,14 @@ class GlmfPoolKeysTail:
     @cute.kernel
     def kernel(self, pool_slots: cute.Tensor, positions: cute.Tensor, kda_slots: cute.Tensor,
                seq_first: cute.Tensor, ape: cute.Tensor, keys: cute.Pointer, replay: cute.Pointer,
-               tails: cute.Pointer, cache: cute.Pointer, spec: Int32, rows: Int32):
+               tails: cute.Pointer, cache: cute.Pointer, spec: Int32, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         token = Int64(cute.arch.block_idx()[0])
+        live = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            live = load_live_rows(rows, live_rows_ptr)
+            if token >= Int64(live):
+                exit_thread()
         c = Int32(cute.arch.thread_idx()[0])
         lane = c % Int32(32)
         warp_id = c // Int32(32)
@@ -1433,7 +1503,7 @@ class GlmfPoolKeysTail:
                 scale_ptr[0] = scale
         if spec == Int32(0):
             if slot >= Int64(0):
-                last = token + Int64(1) == Int64(rows)
+                last = token + Int64(1) == Int64(live)
                 if not last:
                     last = Int64(seq_first[token + Int64(1)]) != first
                 # The row completing the pool open before the step (it reads the old tail).
@@ -1452,7 +1522,7 @@ class GlmfPoolKeysTail:
                 if writes != Int32(0):
                     end = token
                     if not last:
-                        end = self._last_row(seq_first, first, token, rows)
+                        end = self._last_row(seq_first, first, token, live)
                     stop = Int64(positions[end]) + Int64(1)
                     count = stop % Int64(self.kpool)
                     opened = stop - count

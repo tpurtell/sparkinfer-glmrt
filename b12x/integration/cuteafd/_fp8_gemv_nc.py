@@ -32,6 +32,7 @@ from b12x._lib.intrinsics import (
     st_shared_v4_u32,
 )
 
+from b12x._lib.live_rows import exit_thread, load_live_rows
 from ._fp8_weights import MmaFp8Gemv, gemv_warps
 
 __all__ = ["NcMmaFp8Gemv", "nc_gemv_cta_tiles", "nc_gemv_groups"]
@@ -316,14 +317,14 @@ class NcMmaFp8Gemv(MmaFp8Gemv):
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, scale: cute.Pointer, out: cute.Pointer,
-                 rows: Int32, stream: cuda.CUstream):
+                 rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if const_expr(self.multi_m_grid):
             cta_rows = 16 * self.m_tiles
             grid_m = (rows + Int32(cta_rows - 1)) // Int32(cta_rows)
-            self.kernel(x, w, scale, out, rows).launch(
+            self.kernel(x, w, scale, out, rows, live_rows_ptr).launch(
                 grid=(grid_m, self.n // self.cols, 1), block=(32 * self.warps, 1, 1), stream=stream)
         else:
-            self.kernel(x, w, scale, out, rows).launch(
+            self.kernel(x, w, scale, out, rows, live_rows_ptr).launch(
                 grid=(self.n // self.cols, 1, 1), block=(32 * self.warps, 1, 1), stream=stream)
 
     @cute.jit
@@ -410,7 +411,8 @@ class NcMmaFp8Gemv(MmaFp8Gemv):
                 xa_b[4], xa_b[5], xa_b[6], xa_b[7] = nhi4, nhi5, nhi6, nhi7
 
     @cute.kernel
-    def kernel(self, x: cute.Pointer, w: cute.Pointer, scale: cute.Pointer, out: cute.Pointer, rows: Int32):
+    def kernel(self, x: cute.Pointer, w: cute.Pointer, scale: cute.Pointer, out: cute.Pointer, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         tidx = Int32(cute.arch.thread_idx()[0])
         warp_id = tidx // Int32(32)
         lane = tidx % Int32(32)
@@ -421,6 +423,10 @@ class NcMmaFp8Gemv(MmaFp8Gemv):
               else Int64(cute.arch.block_idx()[0]) * Int64(self.cols))
         m0 = (Int32(cute.arch.block_idx()[0]) * Int32(16 * self.m_tiles)
               if const_expr(self.multi_m_grid) else Int32(0))
+        live_rows = load_live_rows(rows, live_rows_ptr)
+        if const_expr(live_rows_ptr is not None):
+            if m0 >= live_rows:
+                exit_thread()
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(self._storage())
         smem_base = shared_ptr_to_u32(storage.partial.data_ptr())
@@ -436,9 +442,9 @@ class NcMmaFp8Gemv(MmaFp8Gemv):
         s_gi = Int64(8 * 4) if self.kmajor else Int64(8 * self.k_blocks * 4)
         s_row = Int64(scale.toint()) + s_first * (Int64(4) if self.kmajor else Int64(self.k_blocks * 4)) \
             + (k_begin // Int64(128)) * s_kb
-        live_tiles = ((rows - m0 + Int32(15)) // Int32(16)
-                      if const_expr(self.multi_m_grid) else (rows + Int32(15)) // Int32(16))
-        max_row = rows - Int32(1)
+        live_tiles = ((live_rows - m0 + Int32(15)) // Int32(16)
+                      if const_expr(self.multi_m_grid) else (live_rows + Int32(15)) // Int32(16))
+        max_row = live_rows - Int32(1)
         if max_row < Int32(0):
             max_row = Int32(0)
         r0 = m0 + g
@@ -506,7 +512,7 @@ class NcMmaFp8Gemv(MmaFp8Gemv):
                     gi = (p // Int32(2)) % Int32(self.groups)
                     row = m0 + mt * Int32(16) + g + (p % Int32(2)) * Int32(8)
                     col = n0 + Int64(gi) * Int64(8) + Int64(2) * Int64(j)
-                    if row < rows:
+                    if row < live_rows:
                         if const_expr(self.out_dtype == cutlass.BFloat16):
                             address = Int64(out.toint()) + (Int64(row) * Int64(self.n) + col) * Int64(2)
                             st_global_u32(address, _pack_bf16x2_rn(total0, total1))
@@ -544,7 +550,7 @@ class NcMmaFp8Gemv(MmaFp8Gemv):
                             gi = p // 2
                             row = m0 + Int32(16 * mt) + g + Int32(8 * (p % 2))
                             col = n0 + Int64(8 * gi) + Int64(2) * Int64(j)
-                            if row < rows:
+                            if row < live_rows:
                                 if const_expr(self.out_dtype == cutlass.BFloat16):
                                     address = Int64(out.toint()) + (Int64(row) * Int64(self.n) + col) * Int64(2)
                                     st_global_u32(address, _pack_bf16x2_rn(total0, total1))

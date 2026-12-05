@@ -12,6 +12,7 @@ import torch
 from cutlass import BFloat16, Float32, Int32, Int64
 
 from ._common import GLM53_FLASH, GLMFGeometry, Operand, Scalar, compile_program
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from .glmf import (_MlaProducer, _GlmfOutput, _GlmfFfn, _check_rows, _align, _ptr,
                    TAIL_BYTES, REPLAY_ROWS, GlmfIndexPostRows, GlmfPoolKeysTail,
                    GlmfIndexPost, GlmfPoolKeys)
@@ -25,15 +26,25 @@ class _Join:
 
     @cute.jit
     def __call__(self, left: cute.Pointer, right: cute.Pointer, output: cute.Pointer,
-                 rows: Int32, stream: cuda.CUstream):
-        self.kernel(left, right, output).launch(
-            grid=((self.left + self.right + 255) // 256, rows, 1),
-            block=(256, 1, 1), stream=stream)
+                 rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(left, right, output).launch(
+                grid=((self.left + self.right + 255) // 256, rows, 1),
+                block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(left, right, output, rows, live_rows_ptr).launch(
+                grid=((self.left + self.right + 255) // 256, rows, 1),
+                block=(256, 1, 1), stream=stream)
 
     @cute.kernel
-    def kernel(self, left: cute.Pointer, right: cute.Pointer, output: cute.Pointer):
+    def kernel(self, left: cute.Pointer, right: cute.Pointer, output: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         col = Int64(cute.arch.block_idx()[0]) * Int64(256) + Int64(cute.arch.thread_idx()[0])
-        row = Int64(cute.arch.block_idx()[1])
+        row_i32 = Int32(cute.arch.block_idx()[1])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row_i32 >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
+        row = Int64(row_i32)
         if col < Int64(self.left + self.right):
             value = BFloat16(0)
             if col < Int64(self.left):
@@ -51,11 +62,36 @@ class _RankNorm:
     @cute.jit
     def __call__(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_a_norm: cute.Pointer,
                  kv_a_norm: cute.Pointer, kv_slots: cute.Pointer, q_resid: cute.Pointer,
-                 kv_cache: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+                 kv_cache: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         packed = cute.recast_ptr(scratch, dtype=BFloat16)
-        self.pack(q_a, kv_a, packed, rows, stream)
+        self.pack(q_a, kv_a, packed, rows, stream, live_rows_ptr=live_rows_ptr)
         self.norm(packed, q_a_norm, kv_a_norm, kv_slots, kv_slots,
-                  _ptr(Float32, Int64(kv_slots.toint()), 4), q_resid, kv_cache, rows, stream)
+                  _ptr(Float32, Int64(kv_slots.toint()), 4), q_resid, kv_cache, rows, stream,
+                  live_rows_ptr=live_rows_ptr)
+
+
+class _RankNormLive:
+    def __init__(self, inner: _RankNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_a_norm: cute.Pointer,
+                 kv_a_norm: cute.Pointer, kv_slots: cute.Pointer, q_resid: cute.Pointer,
+                 kv_cache: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner(q_a, kv_a, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache, scratch,
+                   rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _StageBatchedLive:
+    def __init__(self, inner):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, a: cute.Pointer, w: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner(a, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _SwiGLU:
@@ -65,13 +101,26 @@ class _SwiGLU:
 
     @cute.jit
     def __call__(self, gate: cute.Pointer, up: cute.Pointer, hidden: cute.Pointer,
-                 scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+                 scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         packed = cute.recast_ptr(scratch, dtype=BFloat16)
-        self.join(gate, up, packed, rows, stream)
-        self.activation(packed, hidden, rows, stream)
+        self.join(gate, up, packed, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.activation(packed, hidden, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
-def compile_glmf_stage_aot(g=GLM53_FLASH, *, stage, max_rows=64, inter=2048, kv_cache: str = "fp8"):
+class _SwiGLULive:
+    def __init__(self, inner: _SwiGLU):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, gate: cute.Pointer, up: cute.Pointer, hidden: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner(gate, up, hidden, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_glmf_stage_aot(g=GLM53_FLASH, *, stage, max_rows=64, inter=2048, kv_cache: str = "fp8",
+                           live_rows: bool = False):
     """Projection-free stages, keeping the fused Flash geometry and numerics."""
     if not isinstance(g, GLMFGeometry):
         raise ValueError("GLM Flash stages require GLMFGeometry")
@@ -100,6 +149,9 @@ def compile_glmf_stage_aot(g=GLM53_FLASH, *, stage, max_rows=64, inter=2048, kv_
             Operand("q_resid", torch.bfloat16, f"[rows,{g.q_lora_rank}]", "out"),
             Operand("kv_cache", torch.uint8, f"[pages,{kv_page_bytes}]", "inout"),
             Operand("scratch", torch.uint8, "[rank_norm_scratch]", "scratch"))
+        if live_rows:
+            operands = with_live_rows(operands, True)
+            launch = _RankNormLive(launch)
         scratch = {"scratch": lambda rows: _align(rows * g.qkv_a_width * 2)}
     elif stage in ("absorb", "values"):
         absorb = stage == "absorb"
@@ -110,6 +162,9 @@ def compile_glmf_stage_aot(g=GLM53_FLASH, *, stage, max_rows=64, inter=2048, kv_
             Operand("w", torch.bfloat16, f"[{g.heads},{g.kv_lora_rank},{g.qk_nope_dim}]" if absorb
                     else f"[{g.heads},{g.v_head_dim},{g.kv_lora_rank}]"),
             Operand("out", torch.bfloat16, f"[rows,{g.heads},{g.latent_dim if absorb else g.v_head_dim}]", "out"))
+        if live_rows:
+            operands = with_live_rows(operands, True)
+            launch = _StageBatchedLive(launch)
     elif stage == "swiglu":
         if type(inter) is not int or inter <= 0:
             raise ValueError("positive intermediate width required")
@@ -119,12 +174,18 @@ def compile_glmf_stage_aot(g=GLM53_FLASH, *, stage, max_rows=64, inter=2048, kv_
             Operand("up", torch.bfloat16, f"[rows,{inter}]"),
             Operand("hidden", torch.bfloat16, f"[rows,{inter}]", "out"),
             Operand("scratch", torch.uint8, "[swiglu_scratch]", "scratch"))
+        if live_rows:
+            operands = with_live_rows(operands, True)
+            launch = _SwiGLULive(launch)
         scratch = {"scratch": lambda rows: _align(rows * inter * 4)}
     else:
         raise ValueError("unknown GLM Flash stage")
+    if live_rows:
+        key = key + (("live_rows",),)
     return compile_program(launch, name="glmf_stage_" + stage, operands=operands,
         scalars=(Scalar("rows"),), key=key, scratch=scratch,
-        geometry={**vars(g), "stage": stage, "max_rows": max_rows, "inter": inter, **kv_extra})
+        geometry={**vars(g), "stage": stage, "max_rows": max_rows, "inter": inter, **kv_extra,
+                  **({"live_rows": True} if live_rows else {})})
 
 
 class _ProjectedIndexKeys:
@@ -143,7 +204,23 @@ class _ProjectedIndexKeys:
         self.pool(slots, pool_slots, ape, token_keys, index_cache, rows, stream)
 
 
-def compile_glmf_projected_index_keys_aot(g=GLM53_FLASH, *, max_rows=64):
+class _ProjectedIndexKeysLive:
+    def __init__(self, inner: _ProjectedIndexKeys):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, iq: cute.Pointer, kw: cute.Pointer, slots: cute.Pointer,
+                 pool_slots: cute.Pointer, k_norm_w: cute.Pointer, k_norm_b: cute.Pointer,
+                 ape: cute.Pointer, token_keys: cute.Pointer, index_cache: cute.Pointer,
+                 q_fp8: cute.Pointer, head_weights: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner.post(iq, kw, slots, k_norm_w, k_norm_b, q_fp8, head_weights, token_keys,
+                        rows, stream, live_rows_ptr=live_rows_ptr)
+        self.inner.pool(slots, pool_slots, ape, token_keys, index_cache,
+                        rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_glmf_projected_index_keys_aot(g=GLM53_FLASH, *, max_rows=64, live_rows: bool = False):
     """Original token-key scatter and pooling over native-projected BF16 rows.
 
     Slots address token-key rows; nonnegative pool slots complete four contiguous
@@ -165,10 +242,15 @@ def compile_glmf_projected_index_keys_aot(g=GLM53_FLASH, *, max_rows=64):
         Operand("index_cache", torch.uint8, "[pool_pages,8448]", "inout"),
         Operand("q_fp8", torch.float8_e4m3fn, f"[rows,{g.index_heads},128]", "out"),
         Operand("head_weights", torch.float32, f"[rows,{g.index_heads}]", "out"))
-    return compile_program(_ProjectedIndexKeys(g), name="glmf_projected_index_keys",
-        operands=operands, scalars=(Scalar("rows"),), key=(g, max_rows),
+    inner = _ProjectedIndexKeys(g)
+    if live_rows:
+        operands = with_live_rows(operands, True)
+    launch = _ProjectedIndexKeysLive(inner) if live_rows else inner
+    return compile_program(launch, name="glmf_projected_index_keys",
+        operands=operands, scalars=(Scalar("rows"),),
+        key=(g, max_rows) + (("live_rows",) if live_rows else ()),
         geometry={**vars(g), "max_rows": max_rows, "projected_inputs": True,
-                  "token_key_row_bytes": 512})
+                  "token_key_row_bytes": 512, **({"live_rows": True} if live_rows else {})})
 
 
 class _ProjectedIndexCompact:
@@ -183,14 +265,33 @@ class _ProjectedIndexCompact:
                  k_norm_w: cute.Pointer, k_norm_b: cute.Pointer, ape: cute.Pointer,
                  tails: cute.Pointer, replay: cute.Pointer, index_cache: cute.Pointer,
                  q_fp8: cute.Pointer, head_weights: cute.Pointer, scratch: cute.Pointer,
-                 rows: Int32, spec: Int32, stream: cuda.CUstream):
+                 rows: Int32, spec: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         keys = cute.recast_ptr(scratch, dtype=BFloat16)
-        self.post(iq, kw, k_norm_w, k_norm_b, q_fp8, head_weights, keys, replay, spec, rows, stream)
+        self.post(iq, kw, k_norm_w, k_norm_b, q_fp8, head_weights, keys, replay, spec, rows, stream,
+                  live_rows_ptr=live_rows_ptr)
         self.pool(pool_slots, positions, kda_slots, seq_first, ape, keys, replay, tails,
-                  index_cache, spec, rows, stream)
+                  index_cache, spec, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
-def compile_glmf_projected_index_c_aot(g=GLM53_FLASH, *, max_rows=64, verify_rows=None):
+class _ProjectedIndexCompactLive:
+    def __init__(self, inner: _ProjectedIndexCompact):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, iq: cute.Pointer, kw: cute.Pointer, pool_slots: cute.Pointer,
+                 positions: cute.Pointer, kda_slots: cute.Pointer, seq_first: cute.Pointer,
+                 k_norm_w: cute.Pointer, k_norm_b: cute.Pointer, ape: cute.Pointer,
+                 tails: cute.Pointer, replay: cute.Pointer, index_cache: cute.Pointer,
+                 q_fp8: cute.Pointer, head_weights: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, spec: Int32, stream: cuda.CUstream):
+        self.inner(iq, kw, pool_slots, positions, kda_slots, seq_first, k_norm_w, k_norm_b, ape,
+                   tails, replay, index_cache, q_fp8, head_weights, scratch, rows, spec, stream,
+                   live_rows_ptr=live_rows_ptr)
+
+
+def compile_glmf_projected_index_c_aot(g=GLM53_FLASH, *, max_rows=64, verify_rows=None,
+                                       live_rows: bool = False):
     """Compact index post-stage over projected BF16 iq and key | head-weight | gate rows.
 
     Native projections and their final BF16 narrowing precede this stage. Query quantization,
@@ -218,15 +319,22 @@ def compile_glmf_projected_index_c_aot(g=GLM53_FLASH, *, max_rows=64, verify_row
         Operand("q_fp8", torch.float8_e4m3fn, f"[rows,{g.index_heads},128]", "out"),
         Operand("head_weights", torch.float32, f"[rows,{g.index_heads}]", "out"),
         Operand("scratch", torch.uint8, "[index_keys_scratch]", "scratch"))
-    return compile_program(_ProjectedIndexCompact(g, max_rows), name="glmf_projected_index_c",
+    inner = _ProjectedIndexCompact(g, max_rows)
+    if live_rows:
+        operands = with_live_rows(operands, True)
+    launch = _ProjectedIndexCompactLive(inner) if live_rows else inner
+    return compile_program(launch, name="glmf_projected_index_c",
         operands=operands, scalars=(Scalar("rows"), Scalar("spec")),
-        key=(g, max_rows, replay_rows), scratch={"scratch": lambda rows: _align(max(int(rows), 1) * 512)},
+        key=(g, max_rows, replay_rows) + (("live_rows",) if live_rows else ()),
+        scratch={"scratch": lambda rows: _align(max(int(rows), 1) * 512)},
         geometry={**vars(g), "max_rows": max_rows, "replay_rows": replay_rows,
-                  "tail_bytes": TAIL_BYTES, "projected_inputs": True})
+                  "tail_bytes": TAIL_BYTES, "projected_inputs": True,
+                  **({"live_rows": True} if live_rows else {})})
 
 
 def compile_glmf_kda_core_aot(g=GLM53_FLASH, *, max_rows=64, decode=True,
-                               state_dtype="float32", state_rounding="window"):
+                               state_dtype="float32", state_rounding="window",
+                               live_rows: bool = False):
     """q/k/v are projected; f_a/g_a/b and f_b/g_b remain the original low-rank gates.
 
     The shared core's gate input is unused for this low-rank geometry; callers
@@ -236,31 +344,36 @@ def compile_glmf_kda_core_aot(g=GLM53_FLASH, *, max_rows=64, decode=True,
     if not isinstance(g, GLMFGeometry):
         raise ValueError("GLM Flash KDA requires its low-rank GLMFGeometry")
     return compile_kda_core_aot(g, max_rows=max_rows, decode=decode,
-        state_dtype=state_dtype, state_rounding=state_rounding)
+        state_dtype=state_dtype, state_rounding=state_rounding,
+        **({"live_rows": True} if live_rows else {}))
 
 
 def compile_glmf_kda_core_projected_aot(g=GLM53_FLASH, *, max_rows=64, decode=True,
-                                        state_dtype="float32", state_rounding="window"):
+                                        state_dtype="float32", state_rounding="window",
+                                        live_rows: bool = False):
     """``compile_glmf_kda_core_aot`` over in-projection rows the caller writes into ``scratch``
     (``[rows, kda_in_width]`` at its base: q, k, v and the original f_a/g_a/b rows), so an engine
     whose projections are not BF16 GEMMs (KX7 exact packs) runs only the KDA body."""
     if not isinstance(g, GLMFGeometry):
         raise ValueError("GLM Flash KDA requires its low-rank GLMFGeometry")
     return compile_kda_core_aot(g, max_rows=max_rows, decode=decode,
-        state_dtype=state_dtype, state_rounding=state_rounding, projected=True)
+        state_dtype=state_dtype, state_rounding=state_rounding, projected=True,
+        **({"live_rows": True} if live_rows else {}))
 
 
 def compile_glmf_projected_kda_aot(g=GLM53_FLASH, *, max_rows=64, decode=True,
-                                   state_dtype="float32", state_rounding="window"):
+                                   state_dtype="float32", state_rounding="window",
+                                   live_rows: bool = False):
     """Native-weight caller supplies q/k/v, f_b, g_b and raw beta BF16 rows."""
     if not isinstance(g, GLMFGeometry):
         raise ValueError("GLM Flash KDA requires its low-rank GLMFGeometry")
     return compile_projected_kda_core_aot(g, max_rows=max_rows, decode=decode,
-        state_dtype=state_dtype, state_rounding=state_rounding)
+        state_dtype=state_dtype, state_rounding=state_rounding,
+        **({"live_rows": True} if live_rows else {}))
 
 
 def compile_glmf_fp8_stage_aot(g=GLM53_FLASH, *, stage, max_rows=64, mode="decode",
-                               query_row=None):
+                               query_row=None, live_rows: bool = False):
     """Reuse GLM's native FP8 UK/UV primitive with Flash's own NoPE geometry."""
     if not isinstance(g, GLMFGeometry):
         raise ValueError("GLM Flash FP8 stages require GLMFGeometry")
@@ -268,8 +381,11 @@ def compile_glmf_fp8_stage_aot(g=GLM53_FLASH, *, stage, max_rows=64, mode="decod
         raise ValueError("GLM Flash FP8 stage must be absorb or values")
     if mode not in ("decode", "prefill"):
         raise ValueError("GLM Flash FP8 mode must be decode or prefill")
+    if live_rows and mode != "decode":
+        raise ValueError("live_rows is supported only for decode FP8 stages")
     return compile_glm_attention_stage_aot(g, stage=stage, max_rows=max_rows,
-        fp8_only=mode, query_row=query_row)
+        fp8_only=mode, query_row=query_row,
+        **({"live_rows": True} if live_rows else {}))
 
 
 class _Fp8Linear:
@@ -281,17 +397,33 @@ class _Fp8Linear:
     @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, scales: cute.Pointer,
                  out: cute.Pointer, scratch: cute.Pointer, rows: Int32,
-                 fp8_rows: Int32, stream: cuda.CUstream):
+                 fp8_rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         self.projection(x, weight, scales, out, rows, fp8_rows,
-                        Int64(scratch.toint()), stream)
+                        Int64(scratch.toint()), stream, live_rows_ptr=live_rows_ptr)
 
 
-def compile_glmf_fp8_linear_aot(*, input_features, output_features, max_rows=64, decode=True):
+class _Fp8LinearLive:
+    def __init__(self, inner: _Fp8Linear):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, weight: cute.Pointer, scales: cute.Pointer,
+                 out: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+        self.inner(x, weight, scales, out, scratch, rows, fp8_rows, stream,
+                   live_rows_ptr=live_rows_ptr)
+
+
+def compile_glmf_fp8_linear_aot(*, input_features, output_features, max_rows=64, decode=True,
+                                live_rows: bool = False):
     """Existing Fp8Projection over native row-major E4M3 and F32 128x128 scales.
 
     fp8_rows has the fused operator's exact semantics: decode GEMV crossover,
     or the prefill W8A8 flag. No new arithmetic or weight transformation.
     """
+    if live_rows and not decode:
+        raise ValueError("live_rows is supported only for decode glmf_fp8_linear programs")
     max_rows = _check_rows(max_rows)
     k, n = input_features, output_features
     if any(type(v) is not int or v <= 0 or v % 128 for v in (k, n)):
@@ -303,9 +435,13 @@ def compile_glmf_fp8_linear_aot(*, input_features, output_features, max_rows=64,
         Operand("scales", torch.float32, f"[{n//128},{k//128}]"),
         Operand("out", torch.bfloat16, f"[rows,{n}]", "out"),
         Operand("scratch", torch.uint8, "[projection_scratch]", "scratch"))
-    return compile_program(launch, name="glmf_fp8_linear", operands=operands,
+    if live_rows:
+        operands = with_live_rows(operands, True)
+    program_launch = _Fp8LinearLive(launch) if live_rows else launch
+    return compile_program(program_launch, name="glmf_fp8_linear", operands=operands,
         scalars=(Scalar("rows"), Scalar("fp8_rows")),
-        key=(k, n, max_rows, decode, launch.projection.key()),
+        key=(k, n, max_rows, decode, launch.projection.key()) + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: max(256, launch.projection.prefill_scratch_bytes(rows))},
         geometry=dict(input_features=k, output_features=n, max_rows=max_rows, decode=decode,
-                      scale_block=128, storage="row_major_e4m3"))
+                      scale_block=128, storage="row_major_e4m3",
+                      **({"live_rows": True} if live_rows else {})))

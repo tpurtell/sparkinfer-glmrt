@@ -14,6 +14,7 @@ import torch
 from cutlass import BFloat16, Int32, Int64
 
 from ._common import GLMFGeometry, Operand, Scalar, compile_program
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from ._glm_kernels import BatchedBf16Gemm, glm_projection
 from ._glmf_kernels import kda_replay_layout
 from ._kda_contract import KDAGeometry, kda_layout
@@ -27,7 +28,8 @@ class _NoProjection:
     @cute.jit
     def run(self, x: cute.Pointer, w: cute.Pointer, w_fp8: cute.Pointer,
             scale: cute.Pointer, out: cute.Pointer, rows: Int32,
-            fp8_rows: Int32, qscratch: Int64, stream: cuda.CUstream):
+            fp8_rows: Int32, qscratch: Int64, stream: cuda.CUstream,
+            live_rows_ptr: cute.Pointer | None = None):
         pass
 
 
@@ -39,14 +41,22 @@ class _KdaPack:
     @cute.jit
     def __call__(self, q: cute.Pointer, k: cute.Pointer, v: cute.Pointer,
                  gate: cute.Pointer, fab: cute.Pointer, proj: cute.Pointer,
-                 rows: Int32, stream: cuda.CUstream):
-        self.kernel(q, k, v, gate, fab, proj).launch(
-            grid=((self.p + 255) // 256, rows, 1), block=(256, 1, 1), stream=stream)
+                 rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(q, k, v, gate, fab, proj).launch(
+                grid=((self.p + 255) // 256, rows, 1), block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(q, k, v, gate, fab, proj, rows, live_rows_ptr).launch(
+                grid=((self.p + 255) // 256, rows, 1), block=(256, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, q: cute.Pointer, k: cute.Pointer, v: cute.Pointer,
-               gate: cute.Pointer, fab: cute.Pointer, proj: cute.Pointer):
+               gate: cute.Pointer, fab: cute.Pointer, proj: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         tile, row, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         col = Int64(tile) * Int64(256) + Int64(cute.arch.thread_idx()[0])
         r, d, hd = Int64(row), Int64(self.d), Int64(self.hd)
         if col < Int64(self.p):
@@ -89,13 +99,14 @@ class _KdaCore:
                  o_norm: cute.Pointer, conv_state: cute.Pointer, state: cute.Pointer,
                  slots: cute.Pointer, seq_first: cute.Pointer, out: cute.Pointer,
                  replay: cute.Pointer, scratch: cute.Pointer, rows: Int32, spec: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         fab = _ptr(BFloat16, Int64(scratch.toint()) + Int64(self.fab_offset))
-        self.fab(x, w_fab, fab, rows, stream)
-        self.pack(q, k, v, gate, fab, cute.recast_ptr(scratch, dtype=BFloat16), rows, stream)
+        self.fab(x, w_fab, fab, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.pack(q, k, v, gate, fab, cute.recast_ptr(scratch, dtype=BFloat16), rows, stream,
+                  live_rows_ptr=live_rows_ptr)
         self.core.body(x, w_fab, w_fab, w_fab, w_f, conv_w, a_log, dt_bias,
             o_norm, w_fab, w_fab, w_fab, conv_state, state, slots, seq_first,
-            out, replay, scratch, rows, Int32(0), spec, stream)
+            out, replay, scratch, rows, Int32(0), spec, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _KdaCoreProjected(_KdaCore):
@@ -113,10 +124,27 @@ class _KdaCoreProjected(_KdaCore):
                  o_norm: cute.Pointer, conv_state: cute.Pointer, state: cute.Pointer,
                  slots: cute.Pointer, seq_first: cute.Pointer, out: cute.Pointer,
                  replay: cute.Pointer, scratch: cute.Pointer, rows: Int32, spec: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         self.core.body(x, w_fab, w_fab, w_fab, w_f, conv_w, a_log, dt_bias,
             o_norm, w_fab, w_fab, w_fab, conv_state, state, slots, seq_first,
-            out, replay, scratch, rows, Int32(0), spec, stream)
+            out, replay, scratch, rows, Int32(0), spec, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _KdaCoreLive:
+    def __init__(self, inner):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, q: cute.Pointer, k: cute.Pointer, v: cute.Pointer,
+                 gate: cute.Pointer, w_fab: cute.Pointer, w_f: cute.Pointer,
+                 conv_w: cute.Pointer, a_log: cute.Pointer, dt_bias: cute.Pointer,
+                 o_norm: cute.Pointer, conv_state: cute.Pointer, state: cute.Pointer,
+                 slots: cute.Pointer, seq_first: cute.Pointer, out: cute.Pointer,
+                 replay: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, spec: Int32, stream: cuda.CUstream):
+        self.inner(x, q, k, v, gate, w_fab, w_f, conv_w, a_log, dt_bias, o_norm,
+                   conv_state, state, slots, seq_first, out, replay, scratch, rows, spec, stream,
+                   live_rows_ptr=live_rows_ptr)
 
 
 def compile_kimi_kda_core_aot(g=KDAGeometry(hidden=7168, kda_heads=48), *,
@@ -136,11 +164,13 @@ def compile_kimi_kda_core_aot(g=KDAGeometry(hidden=7168, kda_heads=48), *,
 
 
 def compile_kda_core_aot(g, *, max_rows=64, decode=True, state_dtype="float32",
-                         state_rounding="window", projected=False):
+                         state_rounding="window", projected=False, live_rows: bool = False):
     """Shared projection-free KDA; retain the geometry's original gate/beta arithmetic.
 
     ``projected``: the caller writes the in-projection rows into ``scratch`` itself
     (``_KdaCoreProjected``); the operands, scalars and scratch are unchanged."""
+    if live_rows and not decode:
+        raise ValueError("live_rows is supported only for decode KDA core programs")
     max_rows = _check_rows(max_rows)
     state_torch = _kda_state(state_dtype, state_rounding)[1]
     from ._glmf_kda_fast import _GlmfKdaCoreFast, is_glmf_kda_decode
@@ -167,19 +197,23 @@ def compile_kda_core_aot(g, *, max_rows=64, decode=True, state_dtype="float32",
         Operand("replay", torch.float32,
                 f"[{kda_replay_layout(heads, 3 * d, launch.core.replay_rows)[2] // 4}]", "inout"),
         Operand("scratch", torch.uint8, "[split_kda_scratch_bytes]", "scratch"))
-    return compile_program(launch, name="kimi_kda_core_projected" if projected else "kimi_kda_core",
+    if live_rows:
+        operands = with_live_rows(operands, True)
+    program_launch = _KdaCoreLive(launch) if live_rows else launch
+    return compile_program(program_launch, name="kimi_kda_core_projected" if projected else "kimi_kda_core",
         operands=operands, scalars=(Scalar("rows"), Scalar("spec")),
-        key=(g, max_rows, decode, state_dtype, state_rounding, launch.fab.key()) + (("projected",) if projected else ()),
+        key=(g, max_rows, decode, state_dtype, state_rounding, launch.fab.key())
+        + (("projected",) if projected else ()) + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: launch.fab_offset + _align(rows * launch.aux_width * 2)},
         geometry={**vars(g), "max_rows": max_rows, "decode": decode, "output_kind": "norm",
                   "fab_offset": launch.fab_offset, **_state_geometry(state_dtype, state_rounding),
-                  **_replay_geometry(launch.core)})
+                  **_replay_geometry(launch.core), **({"live_rows": True} if live_rows else {})})
 
 
 class _NoAuxProjection:
     @cute.jit
     def __call__(self, a: cute.Pointer, w: cute.Pointer, out: cute.Pointer,
-                 rows: Int32, stream: cuda.CUstream):
+                 rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         pass
 
 
@@ -193,16 +227,26 @@ class _ProjectedKdaPack:
     @cute.jit
     def __call__(self, q: cute.Pointer, k: cute.Pointer, v: cute.Pointer,
                  decay: cute.Pointer, gate: cute.Pointer, beta: cute.Pointer,
-                 proj: cute.Pointer, fg: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(q, k, v, decay, gate, beta, proj, fg).launch(
-            grid=((self.p + 255) // 256, rows, 1), block=(256, 1, 1), stream=stream)
+                 proj: cute.Pointer, fg: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(q, k, v, decay, gate, beta, proj, fg).launch(
+                grid=((self.p + 255) // 256, rows, 1), block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(q, k, v, decay, gate, beta, proj, fg, rows, live_rows_ptr).launch(
+                grid=((self.p + 255) // 256, rows, 1), block=(256, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, q: cute.Pointer, k: cute.Pointer, v: cute.Pointer,
                decay: cute.Pointer, gate: cute.Pointer, beta: cute.Pointer,
-               proj: cute.Pointer, fg: cute.Pointer):
+               proj: cute.Pointer, fg: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         col = Int64(cute.arch.block_idx()[0]) * Int64(256) + Int64(cute.arch.thread_idx()[0])
-        row, d = Int64(cute.arch.block_idx()[1]), Int64(self.d)
+        row_i32 = Int32(cute.arch.block_idx()[1])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row_i32 >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
+        row, d = Int64(row_i32), Int64(self.d)
         if col < Int64(self.p):
             value = BFloat16(0)
             if col < d:
@@ -244,24 +288,44 @@ class _ProjectedKdaCore:
                  o_norm: cute.Pointer, conv_state: cute.Pointer, state: cute.Pointer,
                  slots: cute.Pointer, seq_first: cute.Pointer, out: cute.Pointer,
                  replay: cute.Pointer, scratch: cute.Pointer, rows: Int32, spec: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         base = Int64(scratch.toint())
         fg = _ptr(BFloat16, base + _align_i64(Int64(rows) * Int64(self.p * 2)))
-        self.pack(q, k, v, decay, gate, beta, cute.recast_ptr(scratch, dtype=BFloat16), fg, rows, stream)
+        self.pack(q, k, v, decay, gate, beta, cute.recast_ptr(scratch, dtype=BFloat16), fg, rows, stream,
+                  live_rows_ptr=live_rows_ptr)
         # Projection pointers are unused: only the original state/norm body runs.
         self.core.body(q, q, q, q, q, conv_w, a_log, dt_bias, o_norm,
             q, q, q, conv_state, state, slots, seq_first, out, replay, scratch,
-            rows, Int32(0), spec, stream)
+            rows, Int32(0), spec, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _ProjectedKdaCoreLive:
+    def __init__(self, inner: _ProjectedKdaCore):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, k: cute.Pointer, v: cute.Pointer,
+                 decay: cute.Pointer, gate: cute.Pointer, beta: cute.Pointer,
+                 conv_w: cute.Pointer, a_log: cute.Pointer, dt_bias: cute.Pointer,
+                 o_norm: cute.Pointer, conv_state: cute.Pointer, state: cute.Pointer,
+                 slots: cute.Pointer, seq_first: cute.Pointer, out: cute.Pointer,
+                 replay: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, spec: Int32, stream: cuda.CUstream):
+        self.inner(q, k, v, decay, gate, beta, conv_w, a_log, dt_bias, o_norm, conv_state, state,
+                   slots, seq_first, out, replay, scratch, rows, spec, stream, live_rows_ptr=live_rows_ptr)
 
 
 def compile_projected_kda_core_aot(g, *, max_rows=64, decode=True,
-                                  state_dtype="float32", state_rounding="window"):
+                                  state_dtype="float32", state_rounding="window",
+                                  live_rows: bool = False):
     """All six inputs are projected BF16 rows; no resident projection weights.
 
     decay=f_b(f_a(x)), gate=g_b(g_a(x)) (or the full-rank gate), beta=b(x).
     The caller owns their native GEMMs and rounding; this stage preserves the
     geometry's conv, recurrent/chunked, beta rounding, norm and replay rules.
     """
+    if live_rows and not decode:
+        raise ValueError("live_rows is supported only for decode projected KDA core programs")
     if not isinstance(g, (KDAGeometry, GLMFGeometry)):
         raise ValueError("projected KDA requires KDAGeometry or GLMFGeometry")
     max_rows = _check_rows(max_rows)
@@ -283,13 +347,16 @@ def compile_projected_kda_core_aot(g, *, max_rows=64, decode=True,
         Operand("replay", torch.float32,
                 f"[{kda_replay_layout(heads, 3 * d, launch.core.replay_rows)[2] // 4}]", "inout"),
         Operand("scratch", torch.uint8, "[projected_kda_scratch_bytes]", "scratch"))
-    return compile_program(launch, name="projected_kda_core", operands=operands,
+    if live_rows:
+        operands = with_live_rows(operands, True)
+    program_launch = _ProjectedKdaCoreLive(launch) if live_rows else launch
+    return compile_program(program_launch, name="projected_kda_core", operands=operands,
         scalars=(Scalar("rows"), Scalar("spec")),
-        key=(g, max_rows, decode, state_dtype, state_rounding),
+        key=(g, max_rows, decode, state_dtype, state_rounding) + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: kda_scratch_bytes(g, rows, launch.core.chunked_bytes)},
         geometry={**vars(g), "max_rows": max_rows, "decode": decode, "output_kind": "norm",
                   "projected_inputs": True, **_state_geometry(state_dtype, state_rounding),
-                  **_replay_geometry(launch.core)})
+                  **_replay_geometry(launch.core), **({"live_rows": True} if live_rows else {})})
 
 
 class _RankPack:

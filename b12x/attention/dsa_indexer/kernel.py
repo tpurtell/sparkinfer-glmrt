@@ -25,6 +25,7 @@ from b12x._lib.compiler import (
     tensor_compile_fact,
 )
 from b12x._lib.compile_plan import compile_only_launches_enabled
+from b12x._lib.live_rows import exit_thread, load_live_rows
 from b12x._lib.intrinsics import get_sm_version
 from b12x._lib.intrinsics import (
     cp_async4_shared_global,
@@ -3381,24 +3382,44 @@ class DSAPagedStreamLogitsKernel:
         logits_out: cute.Tensor,
         stream: cuda.CUstream,
         runtime_ctas: Int32 = 1,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         ctas = runtime_ctas if cutlass.const_expr(self.runtime_ctas) else self.persistent_ctas
-        self.kernel(
-            q_bytes,
-            weights,
-            k_quant_bytes,
-            k_scales,
-            real_page_table,
-            seqlens_per_query,
-            active_width,
-            source_page_offset,
-            output_width_tokens,
-            logits_out,
-        ).launch(
-            grid=(q_bytes.shape[0], ctas, 1),
-            block=[_STREAM_THREADS_PER_CTA, 1, 1],
-            stream=stream,
-        )
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(
+                q_bytes,
+                weights,
+                k_quant_bytes,
+                k_scales,
+                real_page_table,
+                seqlens_per_query,
+                active_width,
+                source_page_offset,
+                output_width_tokens,
+                logits_out,
+            ).launch(
+                grid=(q_bytes.shape[0], ctas, 1),
+                block=[_STREAM_THREADS_PER_CTA, 1, 1],
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                q_bytes,
+                weights,
+                k_quant_bytes,
+                k_scales,
+                real_page_table,
+                seqlens_per_query,
+                active_width,
+                source_page_offset,
+                output_width_tokens,
+                logits_out,
+                live_rows_ptr,
+            ).launch(
+                grid=(q_bytes.shape[0], ctas, 1),
+                block=[_STREAM_THREADS_PER_CTA, 1, 1],
+                stream=stream,
+            )
 
     @cute.kernel
     def kernel(
@@ -3413,9 +3434,13 @@ class DSAPagedStreamLogitsKernel:
         source_page_offset: Int32,
         output_width_tokens: Int32,
         logits_out: cute.Tensor,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tx, _, _ = cute.arch.thread_idx()
         q_idx, cta_idx, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(q_idx) >= load_live_rows(Int32(q_bytes.shape[0]), live_rows_ptr):
+                exit_thread()
         lane = tx % Int32(_WARP_THREADS)
         warp_idx = tx // Int32(_WARP_THREADS)
 

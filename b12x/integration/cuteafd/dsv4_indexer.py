@@ -50,6 +50,7 @@ from cutlass import Int32, Int64, const_expr
 from b12x.attention.dsa_indexer._gather_cute import SharedSupertileGather, WriteLiveActiveWidth
 
 from ._common import FLASH, DSV4Geometry, Operand, Scalar, compile_program
+from ._live_rows import with_live_rows
 
 __all__ = ["compile_dsv4_index_topk_aot", "index_topk_route", "index_topk_scratch_bytes"]
 
@@ -251,16 +252,18 @@ class _TopK:
     def __call__(self, q_fp8: cute.Pointer, weights: cute.Pointer, index_k_cache: cute.Pointer,
                  page_table: cute.Pointer, cache_lengths: cute.Pointer,
                  output_indices: cute.Pointer, scratch: cute.Pointer, rows: Int32,
-                 table_width: Int32, table_stride: Int32, stream: cuda.CUstream):
+                 table_width: Int32, table_stride: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         self._launch(q_fp8, weights, index_k_cache, page_table, cache_lengths,
-                     output_indices, scratch, rows, table_width, table_stride, stream, Int32(0))
+                     output_indices, scratch, rows, table_width, table_stride, stream, Int32(0),
+                     live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def _launch(self, q_fp8: cute.Pointer, weights: cute.Pointer, index_k_cache: cute.Pointer,
                 page_table: cute.Pointer, cache_lengths: cute.Pointer,
                 output_indices: cute.Pointer, scratch: cute.Pointer, rows: Int32,
                 table_width: Int32, table_stride: Int32, stream: cuda.CUstream,
-                device_sm_count: Int32):
+                device_sm_count: Int32, live_rows_ptr: cute.Pointer | None = None):
         L = self.layout
         base = Int64(scratch.toint())
         cache = Int64(index_k_cache.toint())
@@ -288,16 +291,19 @@ class _TopK:
             self.fused(q_bytes, w, k_quant, k_scales, table, lengths, lengths, lengths, out, values,
                        pack_values, pack_indices, state, stream,
                        cute.max(Int32(1), cute.min(Int32(self.max_pages),
-                           cute.min(device_sm_count, Int32(256)) // Int32(self.max_rows))))
+                           cute.min(device_sm_count, Int32(256)) // Int32(self.max_rows))),
+                       live_rows_ptr=live_rows_ptr)
         else:
             self._chunked(q_fp8, w, cache, q_bytes, page_table, lengths, cache_lengths,
-                          output_indices, base, rows, table_width, table_stride, stream, device_sm_count)
+                          output_indices, base, rows, table_width, table_stride, stream, device_sm_count,
+                          live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def _chunked(self, q_fp8: cute.Pointer, w: cute.Tensor, cache: Int64, q_bytes: cute.Tensor,
                  page_table: cute.Pointer, lengths: cute.Tensor, cache_lengths: cute.Pointer,
                  output_indices: cute.Pointer, base: Int64, rows: Int32, table_width: Int32,
-                 table_stride: Int32, stream: cuda.CUstream, device_sm_count: Int32):
+                 table_stride: Int32, stream: cuda.CUstream, device_sm_count: Int32,
+                 live_rows_ptr: cute.Pointer | None = None):
         L = self.layout
         topk = self.topk
         m = rows
@@ -319,7 +325,7 @@ class _TopK:
             table_flat = cute.make_tensor(page_table, cute.make_layout((m * table_stride,)))
             table_row_stride = table_stride
             self.active_width(self._ptr(cutlass.Int32, base, L.active_width_offset_bytes, 4),
-                              cache_lengths, rows, table_width, stream)
+                              cache_lengths, rows, table_width, stream, live_rows_ptr=live_rows_ptr)
         dummy_desc = cute.make_tensor(self._ptr(cutlass.Int64, base, L.active_width_offset_bytes, 8), cute.make_layout((1,)))
         chunks = (table_width + Int32(self.supertile_pages - 1)) // Int32(self.supertile_pages)
         chunk = Int32(0)
@@ -332,7 +338,7 @@ class _TopK:
             tokens_here = pages_here * Int32(_PAGE)
             self._score(q_fp8, w, cache, q_bytes, page_table, lengths, cache_lengths, base,
                         rows, table_width, table_stride, page_begin, tile_logits, dummy_desc,
-                        Int32(self.supertile), stream, device_sm_count)
+                        Int32(self.supertile), stream, device_sm_count, live_rows_ptr=live_rows_ptr)
             is_first = chunk == Int32(0)
             is_last = chunk == chunks - Int32(1)
             odd = (chunk % Int32(2)) == Int32(1)
@@ -340,30 +346,36 @@ class _TopK:
                 if is_last:
                     self._fold(True, True, tile_logits, lengths, final_values, final_indices,
                                final_values, final_indices, table_flat, table_row_stride, rows,
-                               token_begin, tokens_here, Int32(self.k_tiles), stream)
+                               token_begin, tokens_here, Int32(self.k_tiles), stream,
+                               live_rows_ptr=live_rows_ptr)
                 else:
                     self._fold(True, False, tile_logits, lengths, carry_v0, carry_i0,
                                carry_v0, carry_i0, table_flat, table_row_stride, rows,
-                               token_begin, tokens_here, Int32(self.k_tiles), stream)
+                               token_begin, tokens_here, Int32(self.k_tiles), stream,
+                               live_rows_ptr=live_rows_ptr)
             else:
                 if is_last:
                     if odd:
                         self._fold(False, True, tile_logits, lengths, final_values, final_indices,
                                    carry_v0, carry_i0, table_flat, table_row_stride, rows,
-                                   token_begin, tokens_here, Int32(self.k_tiles), stream)
+                                   token_begin, tokens_here, Int32(self.k_tiles), stream,
+                                   live_rows_ptr=live_rows_ptr)
                     else:
                         self._fold(False, True, tile_logits, lengths, final_values, final_indices,
                                    carry_v1, carry_i1, table_flat, table_row_stride, rows,
-                                   token_begin, tokens_here, Int32(self.k_tiles), stream)
+                                   token_begin, tokens_here, Int32(self.k_tiles), stream,
+                                   live_rows_ptr=live_rows_ptr)
                 else:
                     if odd:
                         self._fold(False, False, tile_logits, lengths, carry_v1, carry_i1,
                                    carry_v0, carry_i0, table_flat, table_row_stride, rows,
-                                   token_begin, tokens_here, Int32(self.k_tiles), stream)
+                                   token_begin, tokens_here, Int32(self.k_tiles), stream,
+                                   live_rows_ptr=live_rows_ptr)
                     else:
                         self._fold(False, False, tile_logits, lengths, carry_v0, carry_i0,
                                    carry_v1, carry_i1, table_flat, table_row_stride, rows,
-                                   token_begin, tokens_here, Int32(self.k_tiles), stream)
+                                   token_begin, tokens_here, Int32(self.k_tiles), stream,
+                                   live_rows_ptr=live_rows_ptr)
             chunk = chunk + Int32(1)
 
     @cute.jit
@@ -371,7 +383,8 @@ class _TopK:
                page_table: cute.Pointer, lengths: cute.Tensor, cache_lengths: cute.Pointer,
                base: Int64, rows: Int32, table_width: Int32, table_stride: Int32,
                page_begin: Int32, tile_logits: cute.Tensor, dummy_desc: cute.Tensor,
-               width_tokens: Int32, stream: cuda.CUstream, device_sm_count: Int32):
+               width_tokens: Int32, stream: cuda.CUstream, device_sm_count: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         L = self.layout
         m = rows
         if const_expr(self.route == "packed_contiguous"):
@@ -419,28 +432,32 @@ class _TopK:
             if const_expr(self.runtime_tiled):
                 self.scorer(q_bytes, w, k_quant, dummy_desc, scalar_flag, k_scales, table, lengths,
                             active, page_begin, width_tokens, tile_logits, stream,
-                            cute.max(Int32(1), (device_sm_count + Int32(self.max_rows - 1)) // Int32(self.max_rows)))
+                            cute.max(Int32(1), (device_sm_count + Int32(self.max_rows - 1)) // Int32(self.max_rows)),
+                            live_rows_ptr=live_rows_ptr)
             else:
                 self.scorer(q_bytes, w, k_quant, dummy_desc, scalar_flag, k_scales, table, lengths,
-                            active, page_begin, width_tokens, tile_logits, stream)
+                            active, page_begin, width_tokens, tile_logits, stream,
+                            live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def _fold(self, first: cutlass.Constexpr, phys: cutlass.Constexpr, tile_logits: cute.Tensor,
               lengths: cute.Tensor, values: cute.Tensor, indices: cute.Tensor,
               carry_values: cute.Tensor, carry_indices: cute.Tensor, table_flat: cute.Tensor,
               table_row_stride: Int32, rows: Int32, token_begin: Int32, tokens_here: Int32,
-              tiles: Int32, stream: cuda.CUstream):
+              tiles: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         kernel = self.topk_kernels[(first, phys)]
         if const_expr(phys):
             kernel(tile_logits, lengths, lengths, values, indices, carry_values, carry_indices,
                    table_flat, table_row_stride, rows, Int32(0), tiles, Int32(0),
                    Int32(_TILE_BLOCK_Q), Int32(self.block_k), Int32(self.topk), token_begin,
-                   tokens_here, token_begin, Int32(_PAGE), Int32(1), Int32(0), stream)
+                   tokens_here, token_begin, Int32(_PAGE), Int32(1), Int32(0), stream,
+                   live_rows_ptr=live_rows_ptr)
         else:
             kernel(tile_logits, lengths, lengths, values, indices, carry_values, carry_indices,
                    lengths, Int32(0), rows, Int32(0), tiles, Int32(0),
                    Int32(_TILE_BLOCK_Q), Int32(self.block_k), Int32(self.topk), token_begin,
-                   tokens_here, token_begin, Int32(1), Int32(1), Int32(0), stream)
+                   tokens_here, token_begin, Int32(1), Int32(1), Int32(0), stream,
+                   live_rows_ptr=live_rows_ptr)
 
 
     @cute.jit
@@ -474,6 +491,21 @@ class _TopK:
 
 
 
+class _TopKLive:
+    def __init__(self, launch):
+        self.launch = launch
+
+    @cute.jit
+    def __call__(self, q_fp8: cute.Pointer, weights: cute.Pointer, index_k_cache: cute.Pointer,
+                 page_table: cute.Pointer, cache_lengths: cute.Pointer,
+                 output_indices: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32,
+                 table_width: Int32, table_stride: Int32, stream: cuda.CUstream):
+        self.launch._launch(q_fp8, weights, index_k_cache, page_table, cache_lengths,
+                            output_indices, scratch, rows, table_width, table_stride, stream, Int32(0),
+                            live_rows_ptr=live_rows_ptr)
+
+
 class _RuntimeTopK:
     def __init__(self, launch):
         self.launch = launch
@@ -488,24 +520,43 @@ class _RuntimeTopK:
                             output_indices, scratch, rows, table_width, table_stride, stream, device_sm_count)
 
 
-def _topk_program_launch(launch):
+class _RuntimeTopKLive:
+    def __init__(self, launch):
+        self.launch = launch
+
+    @cute.jit
+    def __call__(self, q_fp8: cute.Pointer, weights: cute.Pointer, index_k_cache: cute.Pointer,
+                 page_table: cute.Pointer, cache_lengths: cute.Pointer,
+                 output_indices: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32,
+                 table_width: Int32, table_stride: Int32, device_sm_count: Int32,
+                 stream: cuda.CUstream):
+        self.launch._launch(q_fp8, weights, index_k_cache, page_table, cache_lengths,
+                            output_indices, scratch, rows, table_width, table_stride, stream, device_sm_count,
+                            live_rows_ptr=live_rows_ptr)
+
+
+def _topk_program_launch(launch, *, live_rows: bool = False):
     scalars = (Scalar("rows"), Scalar("table_width"), Scalar("table_stride"))
     if launch.runtime_sm_count:
-        return _RuntimeTopK(launch), scalars + (Scalar("device_sm_count"),)
-    return launch, scalars
+        wrapper = _RuntimeTopKLive(launch) if live_rows else _RuntimeTopK(launch)
+        return wrapper, scalars + (Scalar("device_sm_count"),)
+    return (_TopKLive(launch) if live_rows else launch), scalars
 
 
 def compile_dsv4_index_topk_aot(geometry: DSV4Geometry = FLASH, *, max_rows: int, max_pages: int,
-                                mode: str = "prefill"):
+                                mode: str = "prefill", live_rows: bool = False):
     """C4 index top-k for ``rows <= max_rows`` and ``table_width <= max_pages``."""
     if mode not in ("prefill", "decode"):
         raise ValueError("mode must be prefill or decode")
+    if live_rows and mode != "decode":
+        raise ValueError("live_rows is supported only for mode='decode'")
     if int(max_rows) <= 0 or int(max_pages) <= 0:
         raise ValueError("max_rows and max_pages must be positive")
     launch = _TopK(geometry, int(max_rows), int(max_pages), mode)
     k = launch.topk
     table_shape = "[table_width]" if mode == "prefill" else "[rows,table_stride]"
-    operands = (
+    operands = with_live_rows((
         Operand("q_fp8", torch.float8_e4m3fn, "[rows,64,128]"),
         Operand("weights", torch.float32, "[rows,64]"),
         Operand("index_k_cache", torch.uint8, "[pool_pages,8448]"),
@@ -513,16 +564,17 @@ def compile_dsv4_index_topk_aot(geometry: DSV4Geometry = FLASH, *, max_rows: int
         Operand("cache_lengths", torch.int32, "[rows]", align=4),
         Operand("output_indices", torch.int32, f"[rows,{k}]", "out", align=4),
         Operand("scratch", torch.uint8, "[index_topk_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     nbytes = int(launch.layout.nbytes)
-    callable_, scalars = _topk_program_launch(launch)
+    callable_, scalars = _topk_program_launch(launch, live_rows=live_rows)
     return compile_program(
         callable_, name=f"dsv4_index_topk_{mode}", operands=operands,
         scalars=scalars,
-        key=launch.key(),
+        key=launch.key() + (("live_rows",) if live_rows else ()),
         geometry={"topk": k, "max_rows": int(max_rows), "max_pages": int(max_pages), "mode": mode,
                   "route": launch.route, "supertile_tokens": launch.supertile,
-                  "minimum_sms": 0, "runtime_sm_count": launch.runtime_sm_count},
+                  "minimum_sms": 0, "runtime_sm_count": launch.runtime_sm_count,
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: nbytes},
         doc=__doc__,
     )

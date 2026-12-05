@@ -23,6 +23,7 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.compiler import DimKey, KernelCompileSpec, compile as b12x_compile, launch, run_compiled, tensor_key
 from b12x._lib.utils import current_cuda_stream
 from b12x._lib.intrinsics import pack_f32x2_to_bfloat2, st_global_u32
+from b12x._lib.live_rows import exit_thread, load_live_rows
 
 def _to_kernel_tensor(tensor, dtype, *, dynamic_layout=False):
     if hasattr(tensor, "fake_mode"):
@@ -247,6 +248,7 @@ class Bf16PrefillKernel:
         num_tokens: Int32,
         stream: cuda.CUstream,
         channel_scales: cute.Pointer | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         if const_expr(source.element_type != cutlass.BFloat16):
             raise TypeError("source must be BFloat16")
@@ -291,6 +293,7 @@ class Bf16PrefillKernel:
             SharedStorage,
             num_tokens,
             channel_scales,
+            live_rows_ptr,
         ).launch(
             grid=(grid_m, self.n_tiles, self.split_k),
             block=[self.num_threads, 1, 1],
@@ -312,9 +315,14 @@ class Bf16PrefillKernel:
         SharedStorage: cutlass.Constexpr,
         num_tokens: Int32,
         channel_scales: cute.Pointer | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         m_tile, n_tile, block_z = cute.arch.block_idx()
+        live_tokens = load_live_rows(num_tokens, live_rows_ptr)
+        if const_expr(live_rows_ptr is not None):
+            if m_tile * Int32(self.tile_m) >= live_tokens:
+                exit_thread()
         k_part = block_z if const_expr(self.split_k > 1) else Int32(0)
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
@@ -524,7 +532,7 @@ class Bf16PrefillKernel:
                     coord = coordinates[2 * pair]
                     token = m_tile * Int32(self.tile_m) + coord[0]
                     column = n_tile * Int32(self.tile_n) + coord[1]
-                    if token < num_tokens and column < Int32(self.n):
+                    if token < live_tokens and column < Int32(self.n):
                         at = Int64(cute.crd2idx((Int64(token), Int64(column)), output.layout)) * Int64(2)
                         a, b = acc[2 * pair], acc[2 * pair + 1]
                         if const_expr(channel_scales is not None):
@@ -536,7 +544,7 @@ class Bf16PrefillKernel:
                     coord = coordinates[index]
                     token = m_tile * Int32(self.tile_m) + coord[0]
                     column = n_tile * Int32(self.tile_n) + coord[1]
-                    if token < num_tokens and column < Int32(self.n):
+                    if token < live_tokens and column < Int32(self.n):
                         value = acc[index]
                         if const_expr(channel_scales is not None):
                             value = value * s_scales[coord[1]]

@@ -81,6 +81,7 @@ import torch
 from cutlass import Int32, Int64
 
 from ._common import GLM53, GLMGeometry, Operand, Scalar, compile_program
+from ._live_rows import with_live_rows
 from ._fp8_weights import FP8_DECODE_ROWS, Fp8Projection, check_w8_mode, fp8_only_operands, fp8_operands, projection, \
     w8_scalars
 from ._glm_kernels import (BatchedBf16Gemm, BatchedFp8Gemm, GlmIndexPost, GlmQueryRope, GlmRankNormPackKV,
@@ -567,9 +568,30 @@ def _compile_w8(kind: str, g: GLMGeometry, max_rows: int, mode: str, query_row: 
     )
 
 
+class _StageBf16Live:
+    def __init__(self, inner):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, a: cute.Pointer, w: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner(a, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _StageFp8Live:
+    def __init__(self, inner):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, a: cute.Pointer, w: cute.Pointer, scale: cute.Pointer,
+                 out: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner(a, w, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
 def compile_glm_attention_stage_aot(g: GLMGeometry = GLM53, *, stage: str, max_rows: int,
                                     fp8_only: str | None = None, query_row: int | None = None,
-                                    kv_cache: str = "fp8"):
+                                    kv_cache: str = "fp8", live_rows: bool = False):
     """Expose existing primitive boundaries without splitting official fused launches.
 
     Projection callers supply BF16 intermediates. No stage owns storage, changes
@@ -647,14 +669,22 @@ def compile_glm_attention_stage_aot(g: GLMGeometry = GLM53, *, stage: str, max_r
     from dataclasses import replace
 
     operands = tuple(replace(operand, name=name) for operand, name in zip(operands, names))
+    if live_rows:
+        if stage not in ("absorb", "values"):
+            raise ValueError("live_rows is supported only for absorb/values attention stages")
+        operands = with_live_rows(operands, True)
+        launch = _StageFp8Live(launch) if fp8_only is not None else _StageBf16Live(launch)
     geometry = dict(stage=stage, max_rows=max_rows, heads=n, index_heads=i,
                     q_lora_rank=q, record_bytes=record_bytes, page_rows=g.page_rows,
                     norm_eps=g.norm_eps, index_norm_eps=g.index_norm_eps,
-                    fp8_weights=fp8_only is not None, mode=fp8_only, query_row=pitch)
+                    fp8_weights=fp8_only is not None, mode=fp8_only, query_row=pitch,
+                    **({"live_rows": True} if live_rows else {}))
     key = (g, stage, max_rows, fp8_only, pitch)
     if kv_tag is not None:
         geometry["kv_cache"] = kv_tag
         key = key + (("kv_cache", kv_tag),)
+    if live_rows:
+        key = key + (("live_rows",),)
     return compile_program(launch, name="glm_stage_" + stage, operands=operands,
                            scalars=(Scalar("rows"),), key=key,
                            geometry=geometry, doc=compile_glm_attention_stage_aot.__doc__)

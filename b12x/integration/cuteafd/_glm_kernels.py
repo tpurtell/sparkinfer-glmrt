@@ -24,7 +24,7 @@ import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 import cutlass.utils as cutlass_utils
 import cutlass.utils.hopper_helpers as sm90_utils_basic
-from cutlass import BFloat16, Float32, Int32, Int64, Uint32
+from cutlass import BFloat16, Float32, Int32, Int64, Uint32, const_expr
 from cutlass.cute.nvgpu import cpasync, warp, warpgroup
 from cutlass.utils import LayoutEnum
 
@@ -53,6 +53,7 @@ from b12x.attention._shared.kv_int_quant import (
 )
 
 from ._fp8_weights import _e4m3x8_scaled_bf16, _ld_f32
+from ._live_rows import exit_thread, load_live_rows
 
 FP8_MAX = 448.0
 ROPE_PAIRS = 32
@@ -268,7 +269,8 @@ class GlmRankNormPackKV:
     @cute.jit
     def __call__(self, qkv: cute.Pointer, q_norm: cute.Pointer, kv_norm: cute.Pointer,
                  positions: cute.Pointer, slots: cute.Pointer, cos_sin: cute.Pointer,
-                 q_resid: cute.Pointer, cache: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+                 q_resid: cute.Pointer, cache: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         width = self.q_rank + 512 + self.rope
         m = Int64(rows)
         self.kernel(
@@ -280,13 +282,19 @@ class GlmRankNormPackKV:
             cos_sin,
             cute.make_tensor(q_resid, cute.make_layout((m, max(self.q_rank, 1)), stride=(max(self.q_rank, 1), 1))),
             cache,
+            rows,
+            live_rows_ptr,
         ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, qkv: cute.Tensor, q_norm: cute.Tensor, kv_norm: cute.Tensor,
                positions: cute.Tensor, slots: cute.Tensor, cos_sin: cute.Pointer,
-               q_resid: cute.Tensor, cache: cute.Pointer):
+               q_resid: cute.Tensor, cache: cute.Pointer, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         token = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if token >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tidx = Int32(cute.arch.thread_idx()[0])
         lane = tidx % Int32(32)
         smem = cutlass_utils.SmemAllocator()
@@ -644,16 +652,22 @@ class GlmSwiGLU:
         self.limit = None if limit is None else float(limit)
 
     @cute.jit
-    def __call__(self, gate_up: cute.Pointer, hidden: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+    def __call__(self, gate_up: cute.Pointer, hidden: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         i = self.inter
         self.kernel(cute.make_tensor(gate_up, cute.make_layout((m, 2 * i), stride=(2 * i, 1))),
-                    cute.make_tensor(hidden, cute.make_layout((m, i), stride=(i, 1)))).launch(
+                    cute.make_tensor(hidden, cute.make_layout((m, i), stride=(i, 1))),
+                    rows, live_rows_ptr).launch(
             grid=(rows, (i + self.threads - 1) // self.threads, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
-    def kernel(self, gate_up: cute.Tensor, hidden: cute.Tensor):
+    def kernel(self, gate_up: cute.Tensor, hidden: cute.Tensor, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         col = Int64(cute.arch.block_idx()[1]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
         if col < Int64(self.inter):
             gate = Float32(gate_up[row, col])
@@ -739,7 +753,7 @@ class BatchedBf16Gemm:
 
     @cute.jit
     def __call__(self, a: cute.Pointer, w: cute.Pointer, out: cute.Pointer, rows: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         a_t = cute.make_tensor(a, cute.make_layout((rows, self.k, self.batch),
                                                     stride=(self.a_row, 1, self.a_batch)))
         w_t = cute.make_tensor(w, cute.make_layout((self.n, self.k, self.batch),
@@ -757,16 +771,22 @@ class BatchedBf16Gemm:
             (self.tile_n, self.tile_k), num_multicast=1)
         grid_m = (rows + Int32(self.tile_m - 1)) // Int32(self.tile_m)
         self.kernel(tma_tensor_a, tma_tensor_b, o_t, tma_a, tma_b, s_a, s_b, tiled_mma, storage,
-                    rows).launch(grid=(grid_m, self.n_tiles, self.batch),
-                                 block=[self.num_threads, 1, 1], stream=stream, min_blocks_per_mp=1)
+                    rows, live_rows_ptr).launch(grid=(grid_m, self.n_tiles, self.batch),
+                                                block=[self.num_threads, 1, 1], stream=stream, min_blocks_per_mp=1)
 
     @cute.kernel
     def kernel(self, source: cute.Tensor, weight: cute.Tensor, output: cute.Tensor,
                tma_atom_a: cute.CopyAtom, tma_atom_b: cute.CopyAtom, s_a_layout: cute.ComposedLayout,
                s_b_layout: cute.ComposedLayout, tiled_mma: cute.TiledMma,
-               SharedStorage: cutlass.Constexpr, num_tokens: Int32):
+               SharedStorage: cutlass.Constexpr, num_tokens: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         tidx, _, _ = cute.arch.thread_idx()
         m_tile, n_tile, batch = cute.arch.block_idx()
+        live_tokens = num_tokens
+        if cutlass.const_expr(live_rows_ptr is not None):
+            live_tokens = load_live_rows(num_tokens, live_rows_ptr)
+            if Int32(m_tile) * Int32(self.tile_m) >= live_tokens:
+                exit_thread()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         if warp_idx == 0:
             cpasync.prefetch_descriptor(tma_atom_a)
@@ -833,7 +853,7 @@ class BatchedBf16Gemm:
                 coord = coordinates[2 * pair]
                 token = m_tile * Int32(self.tile_m) + coord[0]
                 column = n_tile * Int32(self.tile_n) + coord[1]
-                if token < num_tokens:
+                if token < live_tokens:
                     at = (Int64(token) * Int64(self.o_row) + Int64(batch) * Int64(self.o_batch) + Int64(column)) * Int64(2)
                     st_global_u32(base + at, pack_f32x2_to_bfloat2(acc[2 * pair], acc[2 * pair + 1]))
         elif warp_idx == Int32(self.producer_warp):
@@ -843,7 +863,7 @@ class BatchedBf16Gemm:
                 cute.copy(tma_atom_a, t_ag[(None, m_tile, k_tile, batch)], t_as[(None, producer_state.index)],
                           tma_bar_ptr=load_pipeline.producer_get_barrier(producer_state))
                 if cutlass.const_expr(self.weight_evict_first):
-                    if m_tile == (num_tokens - Int32(1)) // Int32(self.tile_m):
+                    if m_tile == (live_tokens - Int32(1)) // Int32(self.tile_m):
                         cute.copy(tma_atom_b, t_bg[(None, n_tile, k_tile, batch)], t_bs[(None, producer_state.index)],
                                   tma_bar_ptr=load_pipeline.producer_get_barrier(producer_state),
                                   cache_policy=Int64(0x12F0000000000000))
@@ -893,7 +913,7 @@ class BatchedFp8Gemm(BatchedBf16Gemm):
 
     @cute.jit
     def __call__(self, a: cute.Pointer, w: cute.Pointer, scale: cute.Pointer, out: cute.Pointer, rows: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         a_t = cute.make_tensor(a, cute.make_layout((rows, self.k, self.batch),
                                                     stride=(self.a_row, 1, self.a_batch)))
         w8 = cute.make_ptr(cutlass.Uint8, Int64(w.toint()), cute.AddressSpace.gmem, assumed_align=16)
@@ -911,16 +931,22 @@ class BatchedFp8Gemm(BatchedBf16Gemm):
             (self.tile_n, self.tile_k), num_multicast=1)
         grid_m = (rows + Int32(self.tile_m - 1)) // Int32(self.tile_m)
         self.fp8_kernel(tma_tensor_a, tma_tensor_w, o_t, scale, tma_a, tma_w, s_a, s_b, s_w, self._tiled_mma(),
-                        storage, rows).launch(grid=(grid_m, self.n_tiles, self.batch),
-                                              block=[self.num_threads, 1, 1], stream=stream, min_blocks_per_mp=1)
+                        storage, rows, live_rows_ptr).launch(grid=(grid_m, self.n_tiles, self.batch),
+                                                             block=[self.num_threads, 1, 1], stream=stream, min_blocks_per_mp=1)
 
     @cute.kernel
     def fp8_kernel(self, source: cute.Tensor, weight: cute.Tensor, output: cute.Tensor, scale: cute.Pointer,
                    tma_atom_a: cute.CopyAtom, tma_atom_w: cute.CopyAtom, s_a_layout: cute.ComposedLayout,
                    s_b_layout: cute.ComposedLayout, s_w_layout: cute.Layout, tiled_mma: cute.TiledMma,
-                   SharedStorage: cutlass.Constexpr, num_tokens: Int32):
+                   SharedStorage: cutlass.Constexpr, num_tokens: Int32,
+                   live_rows_ptr: cute.Pointer | None = None):
         tidx, _, _ = cute.arch.thread_idx()
         m_tile, n_tile, batch = cute.arch.block_idx()
+        live_tokens = num_tokens
+        if cutlass.const_expr(live_rows_ptr is not None):
+            live_tokens = load_live_rows(num_tokens, live_rows_ptr)
+            if Int32(m_tile) * Int32(self.tile_m) >= live_tokens:
+                exit_thread()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         if warp_idx == 0:
             cpasync.prefetch_descriptor(tma_atom_a)
@@ -1004,7 +1030,7 @@ class BatchedFp8Gemm(BatchedBf16Gemm):
                 coord = coordinates[2 * pair]
                 token = m_tile * Int32(self.tile_m) + coord[0]
                 column = n_tile * Int32(self.tile_n) + coord[1]
-                if token < num_tokens:
+                if token < live_tokens:
                     at = (Int64(token) * Int64(self.o_row) + Int64(batch) * Int64(self.o_batch) + Int64(column)) * Int64(2)
                     st_global_u32(base + at, pack_f32x2_to_bfloat2(acc[2 * pair], acc[2 * pair + 1]))
         elif warp_idx == Int32(self.producer_warp):

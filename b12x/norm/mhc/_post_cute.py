@@ -16,6 +16,7 @@ from b12x._lib.intrinsics import (
     st_global_v2_u32,
     st_global_v4_u32,
 )
+from b12x._lib.live_rows import exit_thread, load_live_rows
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
 
@@ -175,6 +176,7 @@ class MHCPostVectorKernel:
         out: cute.Pointer,
         rows: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ) -> None:
         if rows > Int32(0):
             grid = (
@@ -182,18 +184,34 @@ class MHCPostVectorKernel:
                 if const_expr(self.rows_first)
                 else (Int32(self.tiles), rows, Int32(1))
             )
-            self.kernel(
-                Int64(x.toint()),
-                Int64(residual.toint()),
-                Int64(prev_post.toint()),
-                Int64(prev_comb.toint()),
-                Int64(out.toint()),
-            ).launch(
-                grid=grid,
-                block=(self.threads, 1, 1),
-                use_pdl=self.use_pdl,
-                stream=stream,
-            )
+            if const_expr(live_rows_ptr is None):
+                self.kernel(
+                    Int64(x.toint()),
+                    Int64(residual.toint()),
+                    Int64(prev_post.toint()),
+                    Int64(prev_comb.toint()),
+                    Int64(out.toint()),
+                ).launch(
+                    grid=grid,
+                    block=(self.threads, 1, 1),
+                    use_pdl=self.use_pdl,
+                    stream=stream,
+                )
+            else:
+                self.kernel(
+                    Int64(x.toint()),
+                    Int64(residual.toint()),
+                    Int64(prev_post.toint()),
+                    Int64(prev_comb.toint()),
+                    Int64(out.toint()),
+                    rows,
+                    live_rows_ptr,
+                ).launch(
+                    grid=grid,
+                    block=(self.threads, 1, 1),
+                    use_pdl=self.use_pdl,
+                    stream=stream,
+                )
 
     @cute.kernel
     def kernel(
@@ -203,9 +221,16 @@ class MHCPostVectorKernel:
         pp_addr: Int64,
         pc_addr: Int64,
         out_addr: Int64,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ) -> None:
         bx, by, _ = cute.arch.block_idx()
-        tok = Int64(bx if const_expr(self.rows_first) else by)
+        tok_i32 = Int32(bx if const_expr(self.rows_first) else by)
+        if const_expr(live_rows_ptr is not None):
+            live = load_live_rows(rows, live_rows_ptr)
+            if tok_i32 >= live:
+                exit_thread()
+        tok = Int64(tok_i32)
         tile = Int64(by if const_expr(self.rows_first) else bx)
         tidx = Int64(cute.arch.thread_idx()[0])
         lane = Int32(tidx) & Int32(31)

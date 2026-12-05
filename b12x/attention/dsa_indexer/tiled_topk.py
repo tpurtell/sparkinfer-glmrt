@@ -37,6 +37,7 @@ from b12x._lib.intrinsics import (
     shared_ptr_to_u32,
     st_shared_i32,
 )
+from b12x._lib.live_rows import exit_thread, load_live_rows
 from b12x._lib.utils import current_cuda_stream
 
 _THREADS_PER_CTA = 1024
@@ -756,35 +757,67 @@ class DSATiledTopkKernel:
         out_row_stride,
         out_row_base,
         stream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
-        self.kernel(
-            input_tensor,
-            row_starts,
-            lengths,
-            values,
-            indices,
-            carry_values,
-            carry_indices,
-            output_page_table,
-            output_page_table_row_stride,
-            batch_size,
-            input_stride,
-            num_k_tiles,
-            tile_k_offset,
-            block_q,
-            block_k,
-            topk_val,
-            input_index_offset,
-            input_extent,
-            output_index_offset,
-            output_page_size,
-            out_row_stride,
-            out_row_base,
-        ).launch(
-            grid=(batch_size, 1, 1),
-            block=[_THREADS_PER_CTA, 1, 1],
-            stream=stream,
-        )
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(
+                input_tensor,
+                row_starts,
+                lengths,
+                values,
+                indices,
+                carry_values,
+                carry_indices,
+                output_page_table,
+                output_page_table_row_stride,
+                batch_size,
+                input_stride,
+                num_k_tiles,
+                tile_k_offset,
+                block_q,
+                block_k,
+                topk_val,
+                input_index_offset,
+                input_extent,
+                output_index_offset,
+                output_page_size,
+                out_row_stride,
+                out_row_base,
+            ).launch(
+                grid=(batch_size, 1, 1),
+                block=[_THREADS_PER_CTA, 1, 1],
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                input_tensor,
+                row_starts,
+                lengths,
+                values,
+                indices,
+                carry_values,
+                carry_indices,
+                output_page_table,
+                output_page_table_row_stride,
+                batch_size,
+                input_stride,
+                num_k_tiles,
+                tile_k_offset,
+                block_q,
+                block_k,
+                topk_val,
+                input_index_offset,
+                input_extent,
+                output_index_offset,
+                output_page_size,
+                out_row_stride,
+                out_row_base,
+                live_rows_ptr,
+            ).launch(
+                grid=(batch_size, 1, 1),
+                block=[_THREADS_PER_CTA, 1, 1],
+                stream=stream,
+            )
 
     @cute.kernel
     def kernel(
@@ -811,6 +844,7 @@ class DSATiledTopkKernel:
         output_page_size: Int32,
         out_row_stride: Int32,
         out_row_base: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tx, _, _ = cute.arch.thread_idx()
         bid, _, _ = cute.arch.block_idx()
@@ -831,6 +865,9 @@ class DSATiledTopkKernel:
             tile_k_offset = tile_k_offset + split_id * (
                 input_extent // Int32(self.block_k)
             )
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if data_bid >= load_live_rows(batch_size, live_rows_ptr):
+                exit_thread()
 
         row_start = Int32(0)
         if not cutlass.const_expr(self.zero_row_start):

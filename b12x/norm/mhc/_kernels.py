@@ -44,6 +44,7 @@ from b12x._lib.intrinsics import (
     st_shared_u32,
     tf32_mma_m16n8k8_f32,
 )
+from b12x._lib.live_rows import exit_thread, load_live_rows
 from b12x._lib.utils import current_cuda_stream
 from b12x.norm.mhc._post_cute import MHCPostVectorKernel
 
@@ -903,6 +904,7 @@ class MHCPostPrePartialKernel:
         y: cute.Tensor,
         num_tokens: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         if const_expr((not self.pre_only) and x.element_type != cutlass.BFloat16):
             raise TypeError("x must be BFloat16")
@@ -933,17 +935,31 @@ class MHCPostPrePartialKernel:
             if self.post_only
             else (self.partials + self.partials_per_cta - 1) // self.partials_per_cta
         )
-        self.kernel(
-            x, residual, prev_post, prev_comb, fn, partials, out, pre_mix, y
-        ).launch(
-            grid=(
-                self.source_tiles,
-                partial_groups,
-                num_tokens,
-            ),
-            block=[self.num_threads, 1, 1],
-            stream=stream,
-        )
+        if const_expr(live_rows_ptr is None):
+            self.kernel(
+                x, residual, prev_post, prev_comb, fn, partials, out, pre_mix, y
+            ).launch(
+                grid=(
+                    self.source_tiles,
+                    partial_groups,
+                    num_tokens,
+                ),
+                block=[self.num_threads, 1, 1],
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                x, residual, prev_post, prev_comb, fn, partials, out, pre_mix, y,
+                num_tokens, live_rows_ptr,
+            ).launch(
+                grid=(
+                    self.source_tiles,
+                    partial_groups,
+                    num_tokens,
+                ),
+                block=[self.num_threads, 1, 1],
+                stream=stream,
+            )
 
     @cute.kernel
     def kernel(
@@ -957,8 +973,14 @@ class MHCPostPrePartialKernel:
         out: cute.Tensor,
         pre_mix: cute.Tensor,
         y: cute.Tensor,
+        num_tokens: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         hidden_tile, partial_group, token = cute.arch.block_idx()
+        if const_expr(live_rows_ptr is not None):
+            live = load_live_rows(num_tokens, live_rows_ptr)
+            if Int32(token) >= live:
+                exit_thread()
         token = Int64(token)
         tidx = cute.arch.thread_idx()[0]
         lane = tidx % Int32(32)
@@ -3470,6 +3492,7 @@ class MHCFinalizeGramKernel:
         pre_out: cute.Tensor,
         num_tokens: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         if const_expr(residual.element_type != cutlass.BFloat16):
             raise TypeError("residual must be BFloat16")
@@ -3483,12 +3506,23 @@ class MHCFinalizeGramKernel:
             and norm_weight.element_type != cutlass.Float32
         ):
             raise TypeError("norm_weight must be BFloat16 or Float32")
-        self.kernel(residual, partials, scale, bias, y, post, comb, norm_weight, pre_mix, pre_out).launch(
-            grid=(self.hidden_tiles // self.tiles_per_cta, num_tokens, 1),
-            block=[self.num_threads, 1, 1],
-            stream=stream,
-            use_pdl=_MHC_PDL,
-        )
+        if const_expr(live_rows_ptr is None):
+            self.kernel(residual, partials, scale, bias, y, post, comb, norm_weight, pre_mix, pre_out).launch(
+                grid=(self.hidden_tiles // self.tiles_per_cta, num_tokens, 1),
+                block=[self.num_threads, 1, 1],
+                stream=stream,
+                use_pdl=_MHC_PDL,
+            )
+        else:
+            self.kernel(
+                residual, partials, scale, bias, y, post, comb, norm_weight, pre_mix, pre_out,
+                num_tokens, live_rows_ptr,
+            ).launch(
+                grid=(self.hidden_tiles // self.tiles_per_cta, num_tokens, 1),
+                block=[self.num_threads, 1, 1],
+                stream=stream,
+                use_pdl=_MHC_PDL,
+            )
 
     @cute.kernel
     def kernel(
@@ -3503,8 +3537,14 @@ class MHCFinalizeGramKernel:
         norm_weight: cute.Tensor,
         pre_mix: cute.Tensor,
         pre_out: cute.Tensor,
+        num_tokens: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tile_group, token, _ = cute.arch.block_idx()
+        if const_expr(live_rows_ptr is not None):
+            live = load_live_rows(num_tokens, live_rows_ptr)
+            if Int32(token) >= live:
+                exit_thread()
         token = Int64(token)
         tile_group = Int32(tile_group)
         tidx = Int32(cute.arch.thread_idx()[0])

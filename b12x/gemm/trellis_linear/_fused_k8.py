@@ -38,6 +38,8 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
+
+from b12x._lib.live_rows import load_live_rows
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -153,6 +155,7 @@ class FusedK8TrellisDecode:
         suh: cute.Tensor,
         scratch: cute.Tensor,
         rows: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         """Vectorized H128(F32(x) * F32(suh)) -> BF16 into scratch tail (no block_scales)."""
         tid, _, _ = cute.arch.thread_idx()
@@ -164,7 +167,8 @@ class FusedK8TrellisDecode:
         step = Int32(grid_dim) * Int32(4)
 
         k_blocks = Int32(self.k // 128)
-        total_tasks = rows * k_blocks
+        live_rows = load_live_rows(rows, live_rows_ptr)
+        total_tasks = live_rows * k_blocks
         x_ptr = x.iterator.toint()
         suh_ptr = suh.iterator.toint()
         rot_ptr = scratch.iterator.toint() + rows.to(Int64) * Int64(self.splits * self.n * 4)
@@ -198,6 +202,7 @@ class FusedK8TrellisDecode:
         dst: cute.Tensor,
         rows: Int32,
         b_sub: cutlass.Constexpr,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         """Tiled N16-per-CTA K8 decode (16-row groups) reading L2-hot rotated BF16 from scratch tail."""
         from ._native import (
@@ -226,9 +231,10 @@ class FusedK8TrellisDecode:
         w_base = payload.iterator.toint() + lane.to(Int64) * Int64(8)
         prev_lane = (lane + Int32(31)) & Int32(31)
 
+        live_rows = load_live_rows(rows, live_rows_ptr)
         n_tiles = self.n // 16
         base_tiles = Int32(n_tiles * self.splits)
-        m_groups = (rows + Int32(15)) // Int32(16)
+        m_groups = (live_rows + Int32(15)) // Int32(16)
         total_tiles = m_groups * base_tiles
         lane_r = lane >> Int32(2)
         k_lane_off = ((lane & Int32(3)) * Int32(2)).to(Int64)
@@ -240,8 +246,8 @@ class FusedK8TrellisDecode:
 
             row0 = group * Int32(16) + lane_r
             row1 = row0 + Int32(8)
-            r0c = min(row0, rows - Int32(1))
-            r1c = min(row1, rows - Int32(1))
+            r0c = min(row0, live_rows - Int32(1))
+            r1c = min(row1, live_rows - Int32(1))
             x0_row = rot_ptr + (r0c.to(Int64) * Int64(self.k) + k_lane_off) * Int64(2)
             x1_row = rot_ptr + (r1c.to(Int64) * Int64(self.k) + k_lane_off) * Int64(2)
 
@@ -337,10 +343,10 @@ class FusedK8TrellisDecode:
                     + col_base.to(Int64)
                 ) * Int64(4)
                 p_addr = dst.iterator.toint() + p_off
-                if row0 < rows:
+                if row0 < live_rows:
                     for n in cutlass.range_constexpr(2):
                         st_global_v2_f32(p_addr + Int64(n * 32), total[n, 0], total[n, 1])
-                if row1 < rows:
+                if row1 < live_rows:
                     p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
                     for n in cutlass.range_constexpr(2):
                         st_global_v2_f32(p_addr1 + Int64(n * 32), total[n, 2], total[n, 3])
@@ -357,6 +363,7 @@ class FusedK8TrellisDecode:
         rows: Int32,
         active: cutlass.Constexpr,
         n16_per_warp: cutlass.Constexpr,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         """High-occupancy SMEM-staged K8 decode reading L2-hot rotated BF16 from scratch tail."""
         from ._native import (
@@ -372,14 +379,21 @@ class FusedK8TrellisDecode:
         lane, warp = tid & Int32(31), tid >> Int32(5)
         c, r_grp = tid & Int32(15), tid >> Int32(4)
 
+        live_rows = load_live_rows(rows, live_rows_ptr)
         M = 16 * active
         M_PAD = M + 1
         load_iters = 2 * active
-        guarantee_iters = 2 * (active - 1) if active < 4 else 0
+        guarantee_iters = 2 * (active - 1) if (active < 4 and live_rows_ptr is None) else 0
         n_cta = 64 * n16_per_warp
         n_tiles = self.n // n_cta
         base_tiles = Int32(n_tiles * self.splits)
-        total_tiles = base_tiles if cutlass.const_expr(active < 4) else ((rows + Int32(M - 1)) // Int32(M)) * base_tiles
+        if cutlass.const_expr(active < 4):
+            total_tiles = base_tiles
+            if cutlass.const_expr(live_rows_ptr is not None):
+                if live_rows <= Int32(0):
+                    total_tiles = Int32(0)
+        else:
+            total_tiles = ((live_rows + Int32(M - 1)) // Int32(M)) * base_tiles
 
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(self._a_storage(M))
@@ -399,7 +413,7 @@ class FusedK8TrellisDecode:
             tile = task if cutlass.const_expr(active < 4) else task % base_tiles
             last_reader = Int32(1)
             if cutlass.const_expr(active == 4):
-                last_reader = (group + Int32(1) == (rows + Int32(M - 1)) // Int32(M)).to(Int32)
+                last_reader = (group + Int32(1) == (live_rows + Int32(M - 1)) // Int32(M)).to(Int32)
             policy = weight_stream_policy(last_reader)
 
             if cutlass.const_expr(self.input_units):
@@ -440,7 +454,7 @@ class FusedK8TrellisDecode:
                                     rot_ptr + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2)
                                 )
                             else:
-                                if row < rows:
+                                if row < live_rows:
                                     v0, v1, v2, v3 = ld_global_nc_v4_u32(
                                         rot_ptr + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2)
                                     )
@@ -488,7 +502,7 @@ class FusedK8TrellisDecode:
                                     rot_ptr + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2)
                                 )
                             else:
-                                if row < rows:
+                                if row < live_rows:
                                     v0, v1, v2, v3 = ld_global_nc_v4_u32(
                                         rot_ptr + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2)
                                     )
@@ -581,10 +595,10 @@ class FusedK8TrellisDecode:
                     + col_base.to(Int64)
                 ) * Int64(4)
                 p_addr = p_base + p_off
-                if row0 < rows:
+                if row0 < live_rows:
                     for n in cutlass.range_constexpr(2 * n16_per_warp):
                         st_global_v2_f32(p_addr + Int64(n * 32), total[mb, n, 0], total[mb, n, 1])
-                if row1 < rows:
+                if row1 < live_rows:
                     p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
                     for n in cutlass.range_constexpr(2 * n16_per_warp):
                         st_global_v2_f32(p_addr1 + Int64(n * 32), total[mb, n, 2], total[mb, n, 3])
@@ -597,6 +611,7 @@ class FusedK8TrellisDecode:
         svh: cute.Tensor,
         output: cute.Tensor,
         rows: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         """Ascending split-K F32 sum fused with output H128 * svh -> BF16/F32 (or raw F32)."""
         tid, _, _ = cute.arch.thread_idx()
@@ -608,7 +623,8 @@ class FusedK8TrellisDecode:
         step = Int32(grid_dim) * Int32(4)
 
         n_blocks = Int32(self.n // 128)
-        total_tasks = rows * n_blocks
+        live_rows = load_live_rows(rows, live_rows_ptr)
+        total_tasks = live_rows * n_blocks
         p_ptr = scratch.iterator.toint()
         svh_ptr = svh.iterator.toint()
         o_ptr = output.iterator.toint()
@@ -655,9 +671,10 @@ class FusedK8TrellisDecode:
         rows: Int32,
         cta_limit: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         total_tasks = rows * Int32(self.k // 128)
-        self.ingress_bf16(x, suh, scratch, rows).launch(
+        self.ingress_bf16(x, suh, scratch, rows, live_rows_ptr).launch(
             grid=(min((total_tasks + Int32(3)) // Int32(4), cta_limit), 1, 1),
             block=(128, 1, 1),
             stream=stream,
@@ -674,13 +691,14 @@ class FusedK8TrellisDecode:
         stream: cuda.CUstream,
         active: cutlass.Constexpr,
         n16_per_warp: cutlass.Constexpr,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         n_tiles = self.n // (64 * n16_per_warp)
         base_tiles = Int32(n_tiles * self.splits)
         M = 16 * active
         tiles = base_tiles if cutlass.const_expr(active < 4) else ((rows + Int32(M - 1)) // Int32(M)) * base_tiles
         self.multiply_rot_smem(
-            payload, scratch, dst, rows, active, n16_per_warp
+            payload, scratch, dst, rows, active, n16_per_warp, live_rows_ptr
         ).launch(
             grid=(min(tiles, cta_limit), 1, 1),
             block=(128, 1, 1),
@@ -697,9 +715,10 @@ class FusedK8TrellisDecode:
         rows: Int32,
         cta_limit: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         total_tasks = rows * Int32(self.n // 128)
-        self.reduce_fused_egress(scratch, svh, output, rows).launch(
+        self.reduce_fused_egress(scratch, svh, output, rows, live_rows_ptr).launch(
             grid=(min((total_tasks + Int32(3)) // Int32(4), cta_limit), 1, 1),
             block=(128, 1, 1),
             stream=stream,
@@ -717,14 +736,15 @@ class FusedK8TrellisDecode:
         rows: Int32,
         cta_limit: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
-            self._launch_ingress(x, suh, scratch, rows, cta_limit, stream)
+            self._launch_ingress(x, suh, scratch, rows, cta_limit, stream, live_rows_ptr)
             dst = output if cutlass.const_expr(self.direct_raw_f32) else scratch
             n16_mid = 2 if self.use_smem128_mid else 1
             if cutlass.const_expr(self.use_n16_all):
                 tiles = ((rows + Int32(15)) // Int32(16)) * Int32((self.n // 16) * self.splits)
-                self.multiply_rot_n16_m16(payload, scratch, dst, rows, self.n16_b_sub).launch(
+                self.multiply_rot_n16_m16(payload, scratch, dst, rows, self.n16_b_sub, live_rows_ptr).launch(
                     grid=(min(tiles, cta_limit), 1, 1),
                     block=(32 * self.n16_b_sub, 1, 1),
                     min_blocks_per_mp=2,
@@ -733,24 +753,24 @@ class FusedK8TrellisDecode:
             elif rows <= Int32(16):
                 if cutlass.const_expr(self.use_n16_low):
                     tiles = Int32((self.n // 16) * self.splits)
-                    self.multiply_rot_n16_m16(payload, scratch, dst, rows, self.n16_b_sub).launch(
+                    self.multiply_rot_n16_m16(payload, scratch, dst, rows, self.n16_b_sub, live_rows_ptr).launch(
                         grid=(min(tiles, cta_limit), 1, 1),
                         block=(32 * self.n16_b_sub, 1, 1),
                         min_blocks_per_mp=2,
                         stream=stream,
                     )
                 else:
-                    self._launch_rot_smem(payload, scratch, dst, rows, cta_limit, stream, 1, n16_mid)
+                    self._launch_rot_smem(payload, scratch, dst, rows, cta_limit, stream, 1, n16_mid, live_rows_ptr)
             elif rows <= Int32(32):
-                self._launch_rot_smem(payload, scratch, dst, rows, cta_limit, stream, 2, n16_mid)
+                self._launch_rot_smem(payload, scratch, dst, rows, cta_limit, stream, 2, n16_mid, live_rows_ptr)
             elif rows <= Int32(48):
                 n16_hi = 2 if self.is_vocab_head else 1
                 if cutlass.const_expr(self.use_m48):
-                    self._launch_rot_smem(payload, scratch, dst, rows, cta_limit, stream, 3, n16_hi)
+                    self._launch_rot_smem(payload, scratch, dst, rows, cta_limit, stream, 3, n16_hi, live_rows_ptr)
                 else:
-                    self._launch_rot_smem(payload, scratch, dst, rows, cta_limit, stream, 4, 1)
+                    self._launch_rot_smem(payload, scratch, dst, rows, cta_limit, stream, 4, 1, live_rows_ptr)
             else:
                 n16_hi = 2 if self.is_vocab_head else 1
-                self._launch_rot_smem(payload, scratch, dst, rows, cta_limit, stream, 4, n16_hi)
+                self._launch_rot_smem(payload, scratch, dst, rows, cta_limit, stream, 4, n16_hi, live_rows_ptr)
             if cutlass.const_expr(not self.direct_raw_f32):
-                self._launch_reduce(scratch, svh, output, rows, cta_limit, stream)
+                self._launch_reduce(scratch, svh, output, rows, cta_limit, stream, live_rows_ptr)

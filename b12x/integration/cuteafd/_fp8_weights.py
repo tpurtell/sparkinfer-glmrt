@@ -49,6 +49,7 @@ from cutlass.utils import LayoutEnum
 
 from b12x._lib.intrinsics import (bf16_mma_m16n8k16_f32, ld_shared_v2_u32, prefetch_bulk_global_l2,
                                   shared_ptr_to_u32, st_shared_v4_u32)
+from b12x._lib.live_rows import exit_thread, load_live_rows
 
 from b12x.gemm.bf16_gemv._skinny import TmaBf16Projection, _ld_cached, _ld_stream
 from ._fp8_native_consumer import native_k64
@@ -122,17 +123,18 @@ class RoutedFp8Projection:
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w_bf16: cute.Pointer, w_fp8: cute.Pointer, scale: cute.Pointer,
-                 out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+                 out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         if rows <= Int32(self.max_fp8_rows):
             if cutlass.const_expr(self.fp8_wide is None):
-                self.fp8(x, w_fp8, scale, out, rows, stream)
+                self.fp8(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
             else:
                 if rows <= Int32(FP8_GEMV_ROWS):
-                    self.fp8(x, w_fp8, scale, out, rows, stream)
+                    self.fp8(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
                 else:
-                    self.fp8_wide(x, w_fp8, scale, out, rows, stream)
+                    self.fp8_wide(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
-            self.large(x, w_bf16, out, rows, stream)
+            self.large(x, w_bf16, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _Bf16Projection:
@@ -153,8 +155,9 @@ class _Bf16Projection:
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w_bf16: cute.Pointer, w_fp8: cute.Pointer, scale: cute.Pointer,
-                 out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.inner(x, w_bf16, out, rows, stream)
+                 out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
+        self.inner(x, w_bf16, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 def projection(n: int, k: int, fp8: bool, *, decode_rows: int | None = None, fixed_bf16: bool = False):
@@ -276,15 +279,16 @@ class Fp8Projection:
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w_fp8: cute.Pointer, scale: cute.Pointer, out: cute.Pointer,
-                 rows: Int32, fp8_rows: Int32, qscratch: Int64, stream: cuda.CUstream):
+                 rows: Int32, fp8_rows: Int32, qscratch: Int64, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         if cutlass.const_expr(self.prefill):
             if cutlass.const_expr(self.w8a8 is None):
-                self.w8a16(x, w_fp8, scale, out, rows, stream)
+                self.w8a16(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
             else:
                 if (fp8_rows & Int32(self.prefill_mask)) != Int32(0):
                     self.w8a8(x, w_fp8, scale, out, qscratch, rows, stream)
                 else:
-                    self.w8a16(x, w_fp8, scale, out, rows, stream)
+                    self.w8a16(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
             limit = fp8_rows
             if limit > Int32(self.max_gemv_rows):
@@ -292,27 +296,27 @@ class Fp8Projection:
             if rows <= limit:
                 if cutlass.const_expr(self.gemv_m16 is not None):
                     if rows == Int32(16):
-                        self.gemv_m16(x, w_fp8, scale, out, rows, stream)
+                        self.gemv_m16(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
                     elif rows <= Int32(self.gemv_rows):
-                        self.gemv(x, w_fp8, scale, out, rows, stream)
+                        self.gemv(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
                     else:
-                        self.gemv_wide(x, w_fp8, scale, out, rows, stream)
+                        self.gemv_wide(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
                 elif cutlass.const_expr(self.gemv_m64 is not None):
                     if rows == Int32(64):
-                        self.gemv_m64(x, w_fp8, scale, out, rows, stream)
+                        self.gemv_m64(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
                     elif rows <= Int32(self.gemv_rows):
-                        self.gemv(x, w_fp8, scale, out, rows, stream)
+                        self.gemv(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
                     else:
-                        self.gemv_wide(x, w_fp8, scale, out, rows, stream)
+                        self.gemv_wide(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
                 elif cutlass.const_expr(self.gemv_wide is None):
-                    self.gemv(x, w_fp8, scale, out, rows, stream)
+                    self.gemv(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
                 else:
                     if rows <= Int32(self.gemv_rows):
-                        self.gemv(x, w_fp8, scale, out, rows, stream)
+                        self.gemv(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
                     else:
-                        self.gemv_wide(x, w_fp8, scale, out, rows, stream)
+                        self.gemv_wide(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
             else:
-                self.w8a16(x, w_fp8, scale, out, rows, stream)
+                self.w8a16(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 def decode_tile_n(n: int) -> int:
@@ -766,7 +770,7 @@ class TmaFp8Gemm:
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, scale: cute.Pointer, out: cute.Pointer,
-                 rows: Int32, stream: cuda.CUstream):
+                 rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         a_t = cute.make_tensor(x, cute.make_layout((rows, self.k), stride=(self.k, 1)))
         w8 = cute.make_ptr(cutlass.Uint8, Int64(w.toint()), cute.AddressSpace.gmem, assumed_align=16)
         w_t = cute.make_tensor(w8, cute.make_layout((self.n, self.k), stride=(self.k, 1)))
@@ -781,7 +785,7 @@ class TmaFp8Gemm:
             (self.tile_n, self.tile_k), num_multicast=1)
         grid_m = (rows + Int32(self.tile_m - 1)) // Int32(self.tile_m)
         self.kernel(tma_tensor_a, tma_tensor_w, o_t, scale, tma_a, tma_w, s_a, s_b, s_w,
-                    self._tiled_mma(), storage, rows).launch(
+                    self._tiled_mma(), storage, rows, live_rows_ptr).launch(
             grid=(grid_m, self.n_tiles, 1), block=[self.num_threads, 1, 1], stream=stream,
             min_blocks_per_mp=1)
 
@@ -789,9 +793,14 @@ class TmaFp8Gemm:
     def kernel(self, source: cute.Tensor, weight: cute.Tensor, output: cute.Tensor, scale: cute.Pointer,
                tma_atom_a: cute.CopyAtom, tma_atom_w: cute.CopyAtom, s_a_layout: cute.ComposedLayout,
                s_b_layout: cute.ComposedLayout, s_w_layout: cute.Layout, tiled_mma: cute.TiledMma,
-               SharedStorage: cutlass.Constexpr, num_tokens: Int32):
+               SharedStorage: cutlass.Constexpr, num_tokens: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         tidx, _, _ = cute.arch.thread_idx()
         m_tile, n_tile, _ = cute.arch.block_idx()
+        live_tokens = load_live_rows(num_tokens, live_rows_ptr)
+        if const_expr(live_rows_ptr is not None):
+            if m_tile * Int32(self.tile_m) >= live_tokens:
+                exit_thread()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         if warp_idx == 0:
             cpasync.prefetch_descriptor(tma_atom_a)
@@ -871,7 +880,7 @@ class TmaFp8Gemm:
                 coord = coordinates[index]
                 token = m_tile * Int32(self.tile_m) + coord[0]
                 column = n_tile * Int32(self.tile_n) + coord[1]
-                if token < num_tokens and column < Int32(self.n):
+                if token < live_tokens and column < Int32(self.n):
                     output[Int64(token), Int64(column)] = acc[index].to(output.element_type)
         elif warp_idx == Int32(self.producer_warp):
             producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.num_stages)
@@ -1091,14 +1100,14 @@ class MmaFp8Gemv:
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, scale: cute.Pointer, out: cute.Pointer,
-                 rows: Int32, stream: cuda.CUstream):
+                 rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if const_expr(self.multi_m_grid):
             cta_rows = 16 * self.m_tiles
             grid_m = (rows + Int32(cta_rows - 1)) // Int32(cta_rows)
-            self.kernel(x, w, scale, out, rows).launch(
+            self.kernel(x, w, scale, out, rows, live_rows_ptr).launch(
                 grid=(self.n // self.cols, grid_m, 1), block=(32 * self.warps, 1, 1), stream=stream)
         else:
-            self.kernel(x, w, scale, out, rows).launch(
+            self.kernel(x, w, scale, out, rows, live_rows_ptr).launch(
                 grid=(self.n // self.cols, 1, 1), block=(32 * self.warps, 1, 1), stream=stream)
 
     @cute.jit
@@ -1165,7 +1174,8 @@ class MmaFp8Gemv:
                             w_row + Int64(gi * 8 * self.k) + Int64(first * 128), Int32(size))
 
     @cute.kernel
-    def kernel(self, x: cute.Pointer, w: cute.Pointer, scale: cute.Pointer, out: cute.Pointer, rows: Int32):
+    def kernel(self, x: cute.Pointer, w: cute.Pointer, scale: cute.Pointer, out: cute.Pointer, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         tidx = Int32(cute.arch.thread_idx()[0])
         warp_id = tidx // Int32(32)
         lane = tidx % Int32(32)
@@ -1174,6 +1184,10 @@ class MmaFp8Gemv:
         n0 = Int64(cute.arch.block_idx()[0]) * Int64(self.cols)
         m0 = (Int32(cute.arch.block_idx()[1]) * Int32(16 * self.m_tiles)
               if const_expr(self.multi_m_grid) else Int32(0))
+        live_rows = load_live_rows(rows, live_rows_ptr)
+        if const_expr(live_rows_ptr is not None):
+            if m0 >= live_rows:
+                exit_thread()
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(self._storage())
         partial = storage.partial.get_tensor(cute.make_layout((self.warps * self.smem_frags * 32,)))
@@ -1191,8 +1205,8 @@ class MmaFp8Gemv:
         s_gi = Int64(8 * 4) if self.kmajor else Int64(8 * self.k_blocks * 4)
         s_row = Int64(scale.toint()) + s_first * (Int64(4) if self.kmajor else Int64(self.k_blocks * 4)) \
             + (k_begin // Int64(128)) * s_kb
-        live_tiles = ((rows - m0 + Int32(15)) // Int32(16)
-                      if const_expr(self.multi_m_grid) else (rows + Int32(15)) // Int32(16))
+        live_tiles = ((live_rows - m0 + Int32(15)) // Int32(16)
+                      if const_expr(self.multi_m_grid) else (live_rows + Int32(15)) // Int32(16))
         per_block = 2 * self.groups * 4
         # Register double buffer: block b+1's weights and scales load while b computes.
         cur = cute.make_rmem_tensor(cute.make_layout((per_block,), stride=(1,)), Uint32)
@@ -1233,14 +1247,14 @@ class MmaFp8Gemv:
                         xa = cute.make_rmem_tensor(cute.make_layout((16,), stride=(1,)), Uint32)
                         for i in cutlass.range_constexpr(16):
                             xa[i] = Uint32(0)
-                        if r_lo < rows:
+                        if r_lo < live_rows:
                             at = x_base + (Int64(r_lo) * Int64(self.k) + k_off) * Int64(2)
                             lo = _ld_cached(at)
                             hi = _ld_cached(at + Int64(16))
                             for i in cutlass.range_constexpr(4):
                                 xa[i] = lo[i]
                                 xa[4 + i] = hi[i]
-                        if r_hi < rows:
+                        if r_hi < live_rows:
                             at = x_base + (Int64(r_hi) * Int64(self.k) + k_off) * Int64(2)
                             lo = _ld_cached(at)
                             hi = _ld_cached(at + Int64(16))
@@ -1308,7 +1322,7 @@ class MmaFp8Gemv:
                     gi = (i // 4) % self.groups
                     row = m0 + Int32(16 * mt) + g + Int32(8 * ((i % 4) // 2))
                     col = n0 + Int64(8 * gi) + Int64(2) * Int64(j) + Int64(i % 2)
-                    if row < rows:
+                    if row < live_rows:
                         address = Int64(out.toint()) + (Int64(row) * Int64(self.n) + col) * Int64(out_bytes)
                         target = cute.make_ptr(self.out_dtype, address, cute.AddressSpace.gmem,
                                                assumed_align=out_bytes)
@@ -1331,7 +1345,7 @@ class MmaFp8Gemv:
                             gi = i // 4
                             row = m0 + Int32(16 * mt) + g + Int32(8 * ((i % 4) // 2))
                             col = n0 + Int64(8 * gi) + Int64(2) * Int64(j) + Int64(i % 2)
-                            if row < rows:
+                            if row < live_rows:
                                 address = Int64(out.toint()) + (Int64(row) * Int64(self.n) + col) * Int64(out_bytes)
                                 target = cute.make_ptr(self.out_dtype, address, cute.AddressSpace.gmem,
                                                        assumed_align=out_bytes)

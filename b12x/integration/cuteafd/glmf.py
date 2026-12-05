@@ -77,6 +77,7 @@ import torch
 from cutlass import Float32, Int32, Int64
 
 from ._common import FLASH, GLM53_FLASH, AotProgram, GLMFGeometry, Operand, Scalar, compile_program
+from ._live_rows import with_live_rows
 from ._kda_contract import KDAGeometry, kda_layout
 from ._glm_kernels import BatchedBf16Gemm, GlmRankNormPackKV, GlmSwiGLU, glm_projection
 from ._glmf_kernels import (
@@ -229,35 +230,37 @@ class _Fp8Switch:
 
     @cute.jit
     def run(self, x: cute.Pointer, w: cute.Pointer, w_fp8: cute.Pointer, scale: cute.Pointer, out: cute.Pointer,
-            rows: Int32, fp8_rows: Int32, qscratch: Int64, stream: cuda.CUstream):
+            rows: Int32, fp8_rows: Int32, qscratch: Int64, stream: cuda.CUstream,
+            live_rows_ptr: cute.Pointer | None = None):
         """``__call__`` with the prefill route's quantization scratch."""
         if cutlass.const_expr(self.prefill is not None):
             if (fp8_rows & Int32(self.prefill_mask)) != Int32(0) and rows > Int32(self.activation_quant_row_threshold):
                 self.prefill(x, w_fp8, scale, out, qscratch, rows, stream)
             else:
-                self.bf16(x, w, out, rows, stream)
+                self.bf16(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
-            self(x, w, w_fp8, scale, out, rows, fp8_rows, stream)
+            self(x, w, w_fp8, scale, out, rows, fp8_rows, stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, w_fp8: cute.Pointer, scale: cute.Pointer, out: cute.Pointer,
-                 rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+                 rows: Int32, fp8_rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         if cutlass.const_expr(self.fp8 is None):
-            self.bf16(x, w, out, rows, stream)
+            self.bf16(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
             limit = fp8_rows
             if limit > Int32(self.max_fp8_rows):
                 limit = Int32(self.max_fp8_rows)
             if rows <= limit:
                 if cutlass.const_expr(self.fp8_wide is None):
-                    self.fp8(x, w_fp8, scale, out, rows, stream)
+                    self.fp8(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
                 else:
                     if rows <= Int32(FP8_ROWS):
-                        self.fp8(x, w_fp8, scale, out, rows, stream)
+                        self.fp8(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
                     else:
-                        self.fp8_wide(x, w_fp8, scale, out, rows, stream)
+                        self.fp8_wide(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
             else:
-                self.bf16(x, w, out, rows, stream)
+                self.bf16(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 # Most rows a decode program runs through the thin FP8 GEMV tile. One definition in
@@ -341,8 +344,9 @@ class _W8Run:
 
     @cute.jit
     def run(self, x: cute.Pointer, w: cute.Pointer, w_fp8: cute.Pointer, scale: cute.Pointer, out: cute.Pointer,
-            rows: Int32, fp8_rows: Int32, qscratch: Int64, stream: cuda.CUstream):
-        self.proj(x, w_fp8, scale, out, rows, fp8_rows, qscratch, stream)
+            rows: Int32, fp8_rows: Int32, qscratch: Int64, stream: cuda.CUstream,
+            live_rows_ptr: cute.Pointer | None = None):
+        self.proj(x, w_fp8, scale, out, rows, fp8_rows, qscratch, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _ExpandedW8Run(_W8Run):
@@ -647,9 +651,10 @@ class _Kda:
     def __call__(self, x: cute.Pointer, w_in: cute.Pointer, w_fg: cute.Pointer, conv_w: cute.Pointer,
                  a_log: cute.Pointer, dt_bias: cute.Pointer, o_norm: cute.Pointer, w_o: cute.Pointer,
                  conv_state: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, seq_first: cute.Pointer,
-                 out: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+                 out: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         self.body(x, w_in, w_in, w_in, w_fg, conv_w, a_log, dt_bias, o_norm, w_o, w_o, w_o, conv_state, state, slots,
-                  seq_first, out, state, scratch, rows, Int32(0), Int32(0), stream)
+                  seq_first, out, state, scratch, rows, Int32(0), Int32(0), stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def body(self, x: cute.Pointer, w_in: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer,
@@ -657,7 +662,7 @@ class _Kda:
              o_norm: cute.Pointer, w_o: cute.Pointer, w_o_fp8: cute.Pointer, w_o_scale: cute.Pointer,
              conv_state: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, seq_first: cute.Pointer,
              out: cute.Pointer, replay: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32,
-             spec: Int32, stream: cuda.CUstream):
+             spec: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         d, p = self.d, self.p
         m = Int64(rows)
         base = Int64(scratch.toint())
@@ -669,16 +674,19 @@ class _Kda:
         qscratch = y_off + _align_i64(m * Int64(2 * d)) + Int64(_align(self.chunked_bytes))
         bf16 = cutlass.BFloat16
         proj = _ptr(bf16, base)
-        self.in_proj.run(x, w_in, w_in_fp8, w_in_scale, proj, rows, fp8_rows, qscratch, stream)
-        self.fg(_ptr(bf16, base + Int64(3 * d * 2)), w_fg, _ptr(bf16, fg_off), rows, stream)
-        self.conv(proj, conv_w, conv_state, slots, seq_first, _ptr(bf16, qkv_off), rows, stream)
+        self.in_proj.run(x, w_in, w_in_fp8, w_in_scale, proj, rows, fp8_rows, qscratch, stream,
+                         live_rows_ptr=live_rows_ptr)
+        self.fg(_ptr(bf16, base + Int64(3 * d * 2)), w_fg, _ptr(bf16, fg_off), rows, stream,
+                live_rows_ptr=live_rows_ptr)
+        self.conv(proj, conv_w, conv_state, slots, seq_first, _ptr(bf16, qkv_off), rows, stream,
+                  live_rows_ptr=live_rows_ptr)
         _, proj_off, _ = kda_replay_layout(self.g.kda_heads, 3 * d, self.replay_rows)
         self.conv_state(proj, conv_state, slots, seq_first, _ptr(bf16, Int64(replay.toint()) + Int64(proj_off)), spec,
-                        rows, stream)
+                        rows, stream, live_rows_ptr=live_rows_ptr)
         b_raw = _ptr(bf16, base + Int64(self.beta_offset * 2), 2)
         if cutlass.const_expr(self.chunked is None):
             self.recurrent(_ptr(bf16, qkv_off), _ptr(bf16, fg_off), b_raw, a_log, dt_bias, state, slots,
-                           _ptr(bf16, o_off), replay, spec, rows, stream)
+                           _ptr(bf16, o_off), replay, spec, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
             if rows > Int32(CHUNKED_MIN_ROWS):
                 self.chunked(_ptr(bf16, qkv_off), _ptr(bf16, fg_off), b_raw, a_log, dt_bias, state, slots,
@@ -686,7 +694,7 @@ class _Kda:
                              self.fg_stride, p, rows, stream)
             else:
                 self.recurrent(_ptr(bf16, qkv_off), _ptr(bf16, fg_off), b_raw, a_log, dt_bias, state, slots,
-                               _ptr(bf16, o_off), replay, spec, rows, stream)
+                               _ptr(bf16, o_off), replay, spec, rows, stream, live_rows_ptr=live_rows_ptr)
         gate = _ptr(bf16, fg_off + Int64(self.gate_offset * 2))
         if cutlass.const_expr(self.full_rank_gate):
             gate = _ptr(bf16, base + Int64(self.gate_offset * 2))
@@ -694,10 +702,12 @@ class _Kda:
         if cutlass.const_expr(self.f32_norm):
             norm_weight = _ptr(Float32, Int64(o_norm.toint()), 4)
         if cutlass.const_expr(self.output_norm):
-            self.norm(_ptr(bf16, o_off), gate, norm_weight, out, rows, stream)
+            self.norm(_ptr(bf16, o_off), gate, norm_weight, out, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
-            self.norm(_ptr(bf16, o_off), gate, norm_weight, _ptr(bf16, y_off), rows, stream)
-            self.o_proj.run(_ptr(bf16, y_off), w_o, w_o_fp8, w_o_scale, out, rows, fp8_rows, qscratch, stream)
+            self.norm(_ptr(bf16, o_off), gate, norm_weight, _ptr(bf16, y_off), rows, stream,
+                      live_rows_ptr=live_rows_ptr)
+            self.o_proj.run(_ptr(bf16, y_off), w_o, w_o_fp8, w_o_scale, out, rows, fp8_rows, qscratch, stream,
+                            live_rows_ptr=live_rows_ptr)
 
 
 class _KdaBf16Decode(_Kda):
@@ -706,9 +716,24 @@ class _KdaBf16Decode(_Kda):
                  a_log: cute.Pointer, dt_bias: cute.Pointer, o_norm: cute.Pointer, w_o: cute.Pointer,
                  conv_state: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, seq_first: cute.Pointer,
                  out: cute.Pointer, replay: cute.Pointer, scratch: cute.Pointer, rows: Int32, spec: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         self.body(x, w_in, w_in, w_in, w_fg, conv_w, a_log, dt_bias, o_norm, w_o, w_o, w_o, conv_state, state,
-                  slots, seq_first, out, replay, scratch, rows, Int32(0), spec, stream)
+                  slots, seq_first, out, replay, scratch, rows, Int32(0), spec, stream,
+                  live_rows_ptr=live_rows_ptr)
+
+
+class _KdaBf16DecodeLive:
+    def __init__(self, inner: _KdaBf16Decode):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in: cute.Pointer, w_fg: cute.Pointer, conv_w: cute.Pointer,
+                 a_log: cute.Pointer, dt_bias: cute.Pointer, o_norm: cute.Pointer, w_o: cute.Pointer,
+                 conv_state: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, seq_first: cute.Pointer,
+                 out: cute.Pointer, replay: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, spec: Int32, stream: cuda.CUstream):
+        self.inner(x, w_in, w_fg, conv_w, a_log, dt_bias, o_norm, w_o, conv_state, state, slots, seq_first,
+                   out, replay, scratch, rows, spec, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _KdaFp8(_Kda):
@@ -718,9 +743,26 @@ class _KdaFp8(_Kda):
                  o_norm: cute.Pointer, w_o: cute.Pointer, w_o_fp8: cute.Pointer, w_o_scale: cute.Pointer,
                  conv_state: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, seq_first: cute.Pointer,
                  out: cute.Pointer, replay: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32,
-                 spec: Int32, stream: cuda.CUstream):
+                 spec: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         self.body(x, w_in, w_in_fp8, w_in_scale, w_fg, conv_w, a_log, dt_bias, o_norm, w_o, w_o_fp8, w_o_scale,
-                  conv_state, state, slots, seq_first, out, replay, scratch, rows, fp8_rows, spec, stream)
+                  conv_state, state, slots, seq_first, out, replay, scratch, rows, fp8_rows, spec, stream,
+                  live_rows_ptr=live_rows_ptr)
+
+
+class _KdaFp8Live:
+    def __init__(self, inner: _KdaFp8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer,
+                 w_fg: cute.Pointer, conv_w: cute.Pointer, a_log: cute.Pointer, dt_bias: cute.Pointer,
+                 o_norm: cute.Pointer, w_o: cute.Pointer, w_o_fp8: cute.Pointer, w_o_scale: cute.Pointer,
+                 conv_state: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, seq_first: cute.Pointer,
+                 out: cute.Pointer, replay: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, fp8_rows: Int32, spec: Int32, stream: cuda.CUstream):
+        self.inner(x, w_in, w_in_fp8, w_in_scale, w_fg, conv_w, a_log, dt_bias, o_norm, w_o, w_o_fp8, w_o_scale,
+                   conv_state, state, slots, seq_first, out, replay, scratch, rows, fp8_rows, spec, stream,
+                   live_rows_ptr=live_rows_ptr)
 
 
 class _KdaFp8Prefill(_Kda):
@@ -772,9 +814,27 @@ class _KdaW8(_Kda):
                  conv_w: cute.Pointer, a_log: cute.Pointer, dt_bias: cute.Pointer, o_norm: cute.Pointer,
                  w_o_fp8: cute.Pointer, w_o_kscale: cute.Pointer, conv_state: cute.Pointer, state: cute.Pointer,
                  slots: cute.Pointer, seq_first: cute.Pointer, out: cute.Pointer, replay: cute.Pointer,
-                 scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, spec: Int32, stream: cuda.CUstream):
+                 scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, spec: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         self.body(x, w_in_fp8, w_in_fp8, w_in_kscale, w_fg, conv_w, a_log, dt_bias, o_norm, w_o_fp8, w_o_fp8,
-                  w_o_kscale, conv_state, state, slots, seq_first, out, replay, scratch, rows, fp8_rows, spec, stream)
+                  w_o_kscale, conv_state, state, slots, seq_first, out, replay, scratch, rows, fp8_rows, spec, stream,
+                  live_rows_ptr=live_rows_ptr)
+
+
+class _KdaW8Live:
+    def __init__(self, inner: _KdaW8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_kscale: cute.Pointer, w_fg: cute.Pointer,
+                 conv_w: cute.Pointer, a_log: cute.Pointer, dt_bias: cute.Pointer, o_norm: cute.Pointer,
+                 w_o_fp8: cute.Pointer, w_o_kscale: cute.Pointer, conv_state: cute.Pointer, state: cute.Pointer,
+                 slots: cute.Pointer, seq_first: cute.Pointer, out: cute.Pointer, replay: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, fp8_rows: Int32, spec: Int32,
+                 stream: cuda.CUstream):
+        self.inner(x, w_in_fp8, w_in_kscale, w_fg, conv_w, a_log, dt_bias, o_norm, w_o_fp8, w_o_kscale,
+                   conv_state, state, slots, seq_first, out, replay, scratch, rows, fp8_rows, spec, stream,
+                   live_rows_ptr=live_rows_ptr)
 
 
 class _KdaW8Prefill(_KdaW8):
@@ -793,10 +853,12 @@ def _compile_glmf_kda_w8(g: GLMFGeometry, max_rows: int, fp8_only: str,
                        output_dtype: str = "bfloat16", prefill_expanded: bool = False,
                        output_kind: str = "projection", state_dtype: str = "float32",
                        state_rounding: str = "window", seq_ctas: int = 1,
-                       scale_granularity: str = "row128") -> AotProgram:
+                       scale_granularity: str = "row128", live_rows: bool = False) -> AotProgram:
     from ._fp8_weights import FP8_DECODE_ROWS
 
     prefill = _w8_mode(fp8_only)
+    if live_rows and prefill:
+        raise ValueError("live_rows is supported only for decode KDA programs")
     state_torch = _kda_state(state_dtype, state_rounding)[1]
     types = {"bfloat16": (cutlass.BFloat16, torch.bfloat16),
              "float32": (cutlass.Float32, torch.float32)}
@@ -816,7 +878,7 @@ def _compile_glmf_kda_w8(g: GLMFGeometry, max_rows: int, fp8_only: str,
     h, d, p, heads = g.hidden, g.kda_width, g.kda_in_width, g.kda_heads
     from ._fp8_weights import fp8_only_operands
 
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
         *fp8_only_operands("w_in", p, h, row_scales=True, prefill=prefill, kmajor=True),
         Operand("w_fg", torch.bfloat16, f"[{kda_layout(g)['fg_batch']},{d},{g.kda_head_dim}]"),
@@ -834,16 +896,17 @@ def _compile_glmf_kda_w8(g: GLMFGeometry, max_rows: int, fp8_only: str,
           (Operand("replay", torch.float32, f"[{kda_replay_layout(heads, 3 * d, launch.replay_rows)[2] // 4}]",
                    "inout"),)),
         Operand("scratch", torch.uint8, "[kda_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     scalars = ((Scalar("rows"), Scalar("fp8_rows", note="prefill: bit 0 runs the in-projection W8A8, bit 1 "
                                                        "o_proj; clear bits run W8A16"))
                if prefill else (Scalar("rows"), Scalar("fp8_rows", note="rows up to this (<= the decode capacity, "
                                                                         "64) run the FP8 GEMV tiles, "
                                                                         "the rest the W8A16 GEMM"),
                                 Scalar("spec")))
+    program_launch = _KdaW8Live(launch) if live_rows else launch
     return compile_program(
-        launch, name="glmf_kda", operands=operands, scalars=scalars,
-        key=(max_rows, "w8", fp8_only, launch.key()),
+        program_launch, name="glmf_kda", operands=operands, scalars=scalars,
+        key=(max_rows, "w8", fp8_only, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "heads": heads, "head_dim": g.kda_head_dim, "max_rows": max_rows,
                   "in_width": p, "lower_bound": g.gate_lower_bound, "eps": g.norm_eps, "fp8_weights": "only",
                   "output_dtype": output_dtype, "output_kind": output_kind, "prefill_expanded": prefill_expanded,
@@ -851,7 +914,8 @@ def _compile_glmf_kda_w8(g: GLMFGeometry, max_rows: int, fp8_only: str,
                   "decode_gemv_rows": FP8_DECODE_ROWS,
                   "chunked_min_rows": CHUNKED_MIN_ROWS if chunked else None,
                   **_state_geometry(state_dtype, state_rounding), **_replay_geometry(launch),
-                  **_seq_geometry(launch), **_kda_geometry(g)},
+                  **_seq_geometry(launch), **_kda_geometry(g),
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: kda_scratch_bytes(g, rows, chunked, prefill, prefill_expanded)},
         doc=__doc__,
     )
@@ -862,7 +926,8 @@ def compile_glmf_kda_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: int, fp8=Fa
                          prefill_expanded: bool = False, output_kind: str = "projection",
                          state_dtype: str = "float32", state_rounding: str = "window",
                          seq_ctas: int = 1, decode_tiles: bool = False, decode: bool = False,
-                         bf16_wide: bool = False, scale_granularity: str = "row128") -> AotProgram:
+                         bf16_wide: bool = False, scale_granularity: str = "row128",
+                         live_rows: bool = False) -> AotProgram:
     """One shared KDA layer for GLMFGeometry or KDAGeometry.
 
     ``decode=True`` exposes BF16-only replay and the ``rows, spec`` scalars.
@@ -925,17 +990,19 @@ def compile_glmf_kda_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: int, fp8=Fa
         if decode_tiles:
             raise ValueError("decode_tiles takes a decode KDA program over BF16 projections (fp8=True)")
         return _compile_glmf_kda_w8(g, max_rows, fp8_only, output_dtype, prefill_expanded, output_kind,
-                                    state_dtype, state_rounding, seq_ctas, scale_granularity)
+                                    state_dtype, state_rounding, seq_ctas, scale_granularity, live_rows=live_rows)
     if output_dtype != "bfloat16" or prefill_expanded or output_kind not in ("projection", "norm"):
         raise ValueError("BF16 KDA supports projection or norm output, without prefill_expanded")
     fp8_on, prefill = _fp8_mode(fp8)
+    if live_rows and (prefill or (not fp8_on and not decode)):
+        raise ValueError("live_rows is supported only for decode KDA programs (fp8=True, fp8_only='decode', or decode=True)")
     launch = (_KdaBf16Decode if decode else _KdaFp8Prefill if prefill else _KdaFp8 if fp8_on else _Kda)(
         g, max_rows, fp8, state_dtype, state_rounding, seq_ctas=seq_ctas,
         decode_tiles=decode_tiles, bf16_wide=bf16_wide, **({"decode": True} if decode else {}))
     launch.output_norm = output_kind == "norm"
     chunked = 0 if launch.chunked is None else launch.chunked.nbytes
     h, d, p, heads = g.hidden, g.kda_width, g.kda_in_width, g.kda_heads
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
         Operand("w_in", torch.bfloat16, f"[{p},{h}]"),
         *(fp8_ops("w_in", p, h, True, prefill) if fp8_on else ()),
@@ -955,19 +1022,21 @@ def compile_glmf_kda_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: int, fp8=Fa
                    "inout"),)
           if (fp8_on and not prefill) or decode else ()),
         Operand("scratch", torch.uint8, "[kda_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     scalars = ((Scalar("rows"), Scalar("spec")) if decode else _fp8_scalars(fp8, True) if prefill else
                (Scalar("rows"), Scalar("fp8_rows"), Scalar("spec")) if fp8_on else (Scalar("rows"),))
+    program_launch = (_KdaBf16DecodeLive(launch) if decode else _KdaFp8Live(launch)) if live_rows else launch
     return compile_program(
-        launch, name="glmf_kda", operands=operands, scalars=scalars,
-        key=(max_rows, fp8, launch.key()) + (("bf16_decode",) if decode else ()),
+        program_launch, name="glmf_kda", operands=operands, scalars=scalars,
+        key=(max_rows, fp8, launch.key()) + (("bf16_decode",) if decode else ()) + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "heads": heads, "head_dim": g.kda_head_dim, "max_rows": max_rows,
                   "in_width": p, "lower_bound": g.gate_lower_bound, "eps": g.norm_eps,
                   "chunked_min_rows": CHUNKED_MIN_ROWS if chunked else None,
                   **_state_geometry(state_dtype, state_rounding), **_replay_geometry(launch),
                   **_seq_geometry(launch), **_tile_geometry(launch), **_kda_geometry(g),
                   **({"output_kind": output_kind} if output_kind != "projection" else {}),
-                  **({"bf16_decode": True} if decode else {})},
+                  **({"bf16_decode": True} if decode else {}),
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: kda_scratch_bytes(g, rows, chunked, prefill)},
         doc=__doc__,
     )
@@ -1070,28 +1139,43 @@ class _MlaProducer:
     def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a: cute.Pointer, q_a_norm: cute.Pointer,
                  kv_a_norm: cute.Pointer, w_q_b: cute.Pointer, w_uk: cute.Pointer, kv_cache: cute.Pointer,
                  query: cute.Pointer, q_resid: cute.Pointer, scratch: cute.Pointer, rows: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         self.body(x, kv_slots, w_qkv_a, w_qkv_a, w_qkv_a, q_a_norm, kv_a_norm, w_q_b, w_q_b, w_q_b, w_uk, kv_cache,
-                  query, q_resid, scratch, rows, Int32(0), stream)
+                  query, q_resid, scratch, rows, Int32(0), stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def body(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a: cute.Pointer, w_qkv_a_fp8: cute.Pointer,
              w_qkv_a_scale: cute.Pointer, q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer, w_q_b: cute.Pointer,
              w_q_b_fp8: cute.Pointer, w_q_b_scale: cute.Pointer, w_uk: cute.Pointer, kv_cache: cute.Pointer,
              query: cute.Pointer, q_resid: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32,
-             stream: cuda.CUstream):
+             stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         g = self.g
         base = Int64(scratch.toint())
         qkv = _ptr(cutlass.BFloat16, base)
         q_at = base + _align_i64(Int64(rows) * Int64(g.qkv_a_width * 2))
         q = _ptr(cutlass.BFloat16, q_at)
         qscratch = q_at + _align_i64(Int64(rows) * Int64(g.heads * g.qk_head_dim * 2))
-        self.qkv_a.run(x, w_qkv_a, w_qkv_a_fp8, w_qkv_a_scale, qkv, rows, fp8_rows, qscratch, stream)
+        self.qkv_a.run(x, w_qkv_a, w_qkv_a_fp8, w_qkv_a_scale, qkv, rows, fp8_rows, qscratch, stream,
+                       live_rows_ptr=live_rows_ptr)
         # No RoPE: the pack kernel never reads positions or cos_sin.
         self.pack(qkv, q_a_norm, kv_a_norm, kv_slots, kv_slots, _ptr(cutlass.Float32, Int64(kv_slots.toint()), 4),
-                  q_resid, kv_cache, rows, stream)
-        self.q_b.run(q_resid, w_q_b, w_q_b_fp8, w_q_b_scale, q, rows, fp8_rows, qscratch, stream)
-        self.absorb(q, w_uk, query, rows, stream)
+                  q_resid, kv_cache, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.q_b.run(q_resid, w_q_b, w_q_b_fp8, w_q_b_scale, q, rows, fp8_rows, qscratch, stream,
+                     live_rows_ptr=live_rows_ptr)
+        self.absorb(q, w_uk, query, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _MlaProducerLive:
+    def __init__(self, inner: _MlaProducer):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a: cute.Pointer, q_a_norm: cute.Pointer,
+                 kv_a_norm: cute.Pointer, w_q_b: cute.Pointer, w_uk: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, q_resid: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner(x, kv_slots, w_qkv_a, q_a_norm, kv_a_norm, w_q_b, w_uk, kv_cache, query, q_resid,
+                   scratch, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _MlaProducerFp8(_MlaProducer):
@@ -1100,9 +1184,25 @@ class _MlaProducerFp8(_MlaProducer):
                  w_qkv_a_scale: cute.Pointer, q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer, w_q_b: cute.Pointer,
                  w_q_b_fp8: cute.Pointer, w_q_b_scale: cute.Pointer, w_uk: cute.Pointer, kv_cache: cute.Pointer,
                  query: cute.Pointer, q_resid: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         self.body(x, kv_slots, w_qkv_a, w_qkv_a_fp8, w_qkv_a_scale, q_a_norm, kv_a_norm, w_q_b, w_q_b_fp8,
-                  w_q_b_scale, w_uk, kv_cache, query, q_resid, scratch, rows, fp8_rows, stream)
+                  w_q_b_scale, w_uk, kv_cache, query, q_resid, scratch, rows, fp8_rows, stream,
+                  live_rows_ptr=live_rows_ptr)
+
+
+class _MlaProducerFp8Live:
+    def __init__(self, inner: _MlaProducerFp8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a: cute.Pointer, w_qkv_a_fp8: cute.Pointer,
+                 w_qkv_a_scale: cute.Pointer, q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer, w_q_b: cute.Pointer,
+                 w_q_b_fp8: cute.Pointer, w_q_b_scale: cute.Pointer, w_uk: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, q_resid: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+        self.inner(x, kv_slots, w_qkv_a, w_qkv_a_fp8, w_qkv_a_scale, q_a_norm, kv_a_norm, w_q_b, w_q_b_fp8,
+                   w_q_b_scale, w_uk, kv_cache, query, q_resid, scratch, rows, fp8_rows, stream,
+                   live_rows_ptr=live_rows_ptr)
 
 
 class _MlaProducerW8(_MlaProducer):
@@ -1123,22 +1223,39 @@ class _MlaProducerW8(_MlaProducer):
                  w_qkv_a_scale: cute.Pointer, q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer,
                  w_q_b_fp8: cute.Pointer, w_q_b_scale: cute.Pointer, w_uk: cute.Pointer, kv_cache: cute.Pointer,
                  query: cute.Pointer, q_resid: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         g = self.g
         base = Int64(scratch.toint())
         qkv = _ptr(cutlass.BFloat16, base)
         q_at = base + _align_i64(Int64(rows) * Int64(g.qkv_a_width * 2))
         q = _ptr(cutlass.BFloat16, q_at)
         qscratch = q_at + _align_i64(Int64(rows) * Int64(g.heads * g.qk_head_dim * 2))
-        self.qkv_a(x, w_qkv_a_fp8, w_qkv_a_scale, qkv, rows, fp8_rows, qscratch, stream)
+        self.qkv_a(x, w_qkv_a_fp8, w_qkv_a_scale, qkv, rows, fp8_rows, qscratch, stream,
+                   live_rows_ptr=live_rows_ptr)
         self.pack(qkv, q_a_norm, kv_a_norm, kv_slots, kv_slots, _ptr(cutlass.Float32, Int64(kv_slots.toint()), 4),
-                  q_resid, kv_cache, rows, stream)
-        self.q_b(q_resid, w_q_b_fp8, w_q_b_scale, q, rows, fp8_rows, qscratch, stream)
-        self.absorb(q, w_uk, query, rows, stream)
+                  q_resid, kv_cache, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.q_b(q_resid, w_q_b_fp8, w_q_b_scale, q, rows, fp8_rows, qscratch, stream,
+                 live_rows_ptr=live_rows_ptr)
+        self.absorb(q, w_uk, query, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _MlaProducerW8Live:
+    def __init__(self, inner: _MlaProducerW8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a_fp8: cute.Pointer,
+                 w_qkv_a_scale: cute.Pointer, q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer,
+                 w_q_b_fp8: cute.Pointer, w_q_b_scale: cute.Pointer, w_uk: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, q_resid: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+        self.inner(x, kv_slots, w_qkv_a_fp8, w_qkv_a_scale, q_a_norm, kv_a_norm, w_q_b_fp8, w_q_b_scale,
+                   w_uk, kv_cache, query, q_resid, scratch, rows, fp8_rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 def compile_glmf_mla_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: int, fp8=False,
-                                  fp8_only: str | None = None, kv_cache: str = "fp8") -> AotProgram:
+                                  fp8_only: str | None = None, kv_cache: str = "fp8",
+                                  live_rows: bool = False) -> AotProgram:
     """MLA producer for ``rows <= max_rows``; see the module docstring. ``fp8``
     adds the checkpoint's E4M3 ``w_qkv_a``/``w_q_b`` with 128x128 scales and ``fp8_rows``
     (``fp8="prefill"``: ``fp8_rows`` switches block-FP8 GEMMs). ``fp8_only`` (``"decode"`` /
@@ -1148,10 +1265,12 @@ def compile_glmf_mla_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: in
     max_rows = _check_rows(max_rows)
     w8_prefill = _w8_mode(fp8_only)
     if w8_prefill is not None:
+        if live_rows and w8_prefill:
+            raise ValueError("live_rows is supported only for decode MLA producer programs")
         launch = _MlaProducerW8(g, max_rows, w8_prefill, kv_cache=kv_cache)
         h, q, n = g.hidden, g.q_lora_rank, g.heads
         kv_page_bytes = g.page_rows * launch.pack.record_bytes
-        operands = (
+        operands = with_live_rows((
             Operand("x", torch.bfloat16, f"[rows,{h}]"),
             Operand("kv_slots", torch.int64, "[rows]", align=8),
             *_w8_operands("w_qkv_a", g.qkv_a_width, h, w8_prefill),
@@ -1163,24 +1282,28 @@ def compile_glmf_mla_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: in
             Operand("query", torch.bfloat16, f"[rows,{n},{g.latent_dim}]", "out"),
             Operand("q_resid", torch.bfloat16, f"[rows,{q}]", "out"),
             Operand("scratch", torch.uint8, "[mla_producer_scratch_bytes]", "scratch"),
-        )
+        ), live_rows)
         geometry = {"exact_row_cap": min(launch.qkv_a.exact_row_cap, launch.q_b.exact_row_cap),
                     "hidden": h, "q_lora_rank": q, "heads": n, "max_rows": max_rows, "fp8_weights": "only",
-                    "record_bytes": launch.pack.record_bytes, "page_rows": g.page_rows, "eps": g.norm_eps}
+                    "record_bytes": launch.pack.record_bytes, "page_rows": g.page_rows, "eps": g.norm_eps,
+                    **({"live_rows": True} if live_rows else {})}
         if launch.pack.kv_layout.content_fmt != "fp8":
             geometry["kv_cache"] = launch.pack.kv_cache
+        program_launch = _MlaProducerW8Live(launch) if live_rows else launch
         return compile_program(
-            launch, name="glmf_mla_producer", operands=operands, scalars=_fp8_scalars(True, w8_prefill),
-            key=(max_rows, "w8", fp8_only, launch.key()),
+            program_launch, name="glmf_mla_producer", operands=operands, scalars=_fp8_scalars(True, w8_prefill),
+            key=(max_rows, "w8", fp8_only, launch.key()) + (("live_rows",) if live_rows else ()),
             geometry=geometry,
             scratch={"scratch": lambda rows: mla_producer_scratch_bytes(g, rows, w8_prefill)},
             doc=__doc__,
         )
     fp8_on, prefill = _fp8_mode(fp8)
+    if live_rows and prefill:
+        raise ValueError("live_rows is supported only for decode MLA producer programs")
     launch = (_MlaProducerFp8 if fp8_on else _MlaProducer)(g, fp8, max_rows, kv_cache=kv_cache)
     h, q, n = g.hidden, g.q_lora_rank, g.heads
     kv_page_bytes = g.page_rows * launch.pack.record_bytes
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
         Operand("kv_slots", torch.int64, "[rows]", align=8),
         Operand("w_qkv_a", torch.bfloat16, f"[{g.qkv_a_width},{h}]"),
@@ -1194,15 +1317,17 @@ def compile_glmf_mla_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: in
         Operand("query", torch.bfloat16, f"[rows,{n},{g.latent_dim}]", "out"),
         Operand("q_resid", torch.bfloat16, f"[rows,{q}]", "out"),
         Operand("scratch", torch.uint8, "[mla_producer_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     geometry = {"exact_row_cap": min(launch.qkv_a.exact_row_cap, launch.q_b.exact_row_cap),
                 "hidden": h, "q_lora_rank": q, "heads": n, "max_rows": max_rows,
-                "record_bytes": launch.pack.record_bytes, "page_rows": g.page_rows, "eps": g.norm_eps}
+                "record_bytes": launch.pack.record_bytes, "page_rows": g.page_rows, "eps": g.norm_eps,
+                **({"live_rows": True} if live_rows else {})}
     if launch.pack.kv_layout.content_fmt != "fp8":
         geometry["kv_cache"] = launch.pack.kv_cache
+    program_launch = (_MlaProducerFp8Live(launch) if fp8_on else _MlaProducerLive(launch)) if live_rows else launch
     return compile_program(
-        launch, name="glmf_mla_producer", operands=operands, scalars=_fp8_scalars(fp8_on, prefill),
-        key=(max_rows, fp8, launch.key()),
+        program_launch, name="glmf_mla_producer", operands=operands, scalars=_fp8_scalars(fp8_on, prefill),
+        key=(max_rows, fp8, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry=geometry,
         scratch={"scratch": lambda rows: mla_producer_scratch_bytes(g, rows, prefill)},
         doc=__doc__,
@@ -1228,22 +1353,36 @@ class _GlmfFfn:
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w_gate_up: cute.Pointer, w_down: cute.Pointer, out: cute.Pointer,
-                 scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.body(x, w_gate_up, w_gate_up, w_gate_up, w_down, w_down, w_down, out, scratch, rows, Int32(0), stream)
+                 scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
+        self.body(x, w_gate_up, w_gate_up, w_gate_up, w_down, w_down, w_down, out, scratch, rows, Int32(0), stream,
+                  live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def body(self, x: cute.Pointer, w_gate_up: cute.Pointer, w_gate_up_fp8: cute.Pointer,
              w_gate_up_scale: cute.Pointer, w_down: cute.Pointer, w_down_fp8: cute.Pointer,
              w_down_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32,
-             stream: cuda.CUstream):
+             stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         base = Int64(scratch.toint())
         gate_up = _ptr(cutlass.BFloat16, base)
         hidden_at = base + _align_i64(Int64(rows) * Int64(4 * self.i))
         hidden = _ptr(cutlass.BFloat16, hidden_at)
         qscratch = hidden_at + _align_i64(Int64(rows) * Int64(2 * self.i))
-        self.gate_up.run(x, w_gate_up, w_gate_up_fp8, w_gate_up_scale, gate_up, rows, fp8_rows, qscratch, stream)
-        self.swiglu(gate_up, hidden, rows, stream)
-        self.down.run(hidden, w_down, w_down_fp8, w_down_scale, out, rows, fp8_rows, qscratch, stream)
+        self.gate_up.run(x, w_gate_up, w_gate_up_fp8, w_gate_up_scale, gate_up, rows, fp8_rows, qscratch, stream,
+                         live_rows_ptr=live_rows_ptr)
+        self.swiglu(gate_up, hidden, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.down.run(hidden, w_down, w_down_fp8, w_down_scale, out, rows, fp8_rows, qscratch, stream,
+                      live_rows_ptr=live_rows_ptr)
+
+
+class _GlmfFfnLive:
+    def __init__(self, inner: _GlmfFfn):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_gate_up: cute.Pointer, w_down: cute.Pointer, out: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner(x, w_gate_up, w_down, out, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _GlmfFfnFp8(_GlmfFfn):
@@ -1251,9 +1390,22 @@ class _GlmfFfnFp8(_GlmfFfn):
     def __call__(self, x: cute.Pointer, w_gate_up: cute.Pointer, w_gate_up_fp8: cute.Pointer,
                  w_gate_up_scale: cute.Pointer, w_down: cute.Pointer, w_down_fp8: cute.Pointer,
                  w_down_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         self.body(x, w_gate_up, w_gate_up_fp8, w_gate_up_scale, w_down, w_down_fp8, w_down_scale, out, scratch,
-                  rows, fp8_rows, stream)
+                  rows, fp8_rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _GlmfFfnFp8Live:
+    def __init__(self, inner: _GlmfFfnFp8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_gate_up: cute.Pointer, w_gate_up_fp8: cute.Pointer,
+                 w_gate_up_scale: cute.Pointer, w_down: cute.Pointer, w_down_fp8: cute.Pointer,
+                 w_down_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+        self.inner(x, w_gate_up, w_gate_up_fp8, w_gate_up_scale, w_down, w_down_fp8, w_down_scale, out, scratch,
+                   rows, fp8_rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _GlmfFfnW8(_GlmfFfn):
@@ -1269,19 +1421,34 @@ class _GlmfFfnW8(_GlmfFfn):
     @cute.jit
     def __call__(self, x: cute.Pointer, w_gate_up_fp8: cute.Pointer, w_gate_up_scale: cute.Pointer,
                  w_down_fp8: cute.Pointer, w_down_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
-                 rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+                 rows: Int32, fp8_rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         base = Int64(scratch.toint())
         gate_up = _ptr(cutlass.BFloat16, base)
         hidden_at = base + _align_i64(Int64(rows) * Int64(4 * self.i))
         hidden = _ptr(cutlass.BFloat16, hidden_at)
         qscratch = hidden_at + _align_i64(Int64(rows) * Int64(2 * self.i))
-        self.gate_up(x, w_gate_up_fp8, w_gate_up_scale, gate_up, rows, fp8_rows, qscratch, stream)
-        self.swiglu(gate_up, hidden, rows, stream)
-        self.down(hidden, w_down_fp8, w_down_scale, out, rows, fp8_rows, qscratch, stream)
+        self.gate_up(x, w_gate_up_fp8, w_gate_up_scale, gate_up, rows, fp8_rows, qscratch, stream,
+                     live_rows_ptr=live_rows_ptr)
+        self.swiglu(gate_up, hidden, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.down(hidden, w_down_fp8, w_down_scale, out, rows, fp8_rows, qscratch, stream,
+                  live_rows_ptr=live_rows_ptr)
+
+
+class _GlmfFfnW8Live:
+    def __init__(self, inner: _GlmfFfnW8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_gate_up_fp8: cute.Pointer, w_gate_up_scale: cute.Pointer,
+                 w_down_fp8: cute.Pointer, w_down_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+        self.inner(x, w_gate_up_fp8, w_gate_up_scale, w_down_fp8, w_down_scale, out, scratch, rows, fp8_rows,
+                   stream, live_rows_ptr=live_rows_ptr)
 
 
 def compile_glmf_ffn_aot(g: GLMFGeometry = GLM53_FLASH, *, inter: int, max_rows: int, fp8=False,
-                         fp8_only: str | None = None) -> AotProgram:
+                         fp8_only: str | None = None, live_rows: bool = False) -> AotProgram:
     """Clamped SwiGLU MLP: the ``glm_ffn`` ABI (x, w_gate_up, w_down, out, scratch; rows); ``fp8`` adds
     the checkpoint's E4M3 weights with 128x128 scales and ``fp8_rows`` (``fp8="prefill"``:
     ``fp8_rows`` switches block-FP8 GEMMs). ``fp8_only`` takes the weights as E4M3 + scales only
@@ -1293,28 +1460,33 @@ def compile_glmf_ffn_aot(g: GLMFGeometry = GLM53_FLASH, *, inter: int, max_rows:
     i = int(inter)
     w8_prefill = _w8_mode(fp8_only)
     if w8_prefill is not None:
+        if live_rows and w8_prefill:
+            raise ValueError("live_rows is supported only for decode FFN programs")
         launch = _GlmfFfnW8(g, i, max_rows, w8_prefill)
         h = g.hidden
-        operands = (
+        operands = with_live_rows((
             Operand("x", torch.bfloat16, f"[rows,{h}]"),
             *_w8_operands("w_gate_up", 2 * i, h, w8_prefill),
             *_w8_operands("w_down", h, i, w8_prefill),
             Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
             Operand("scratch", torch.uint8, "[ffn_scratch_bytes]", "scratch"),
-        )
+        ), live_rows)
+        program_launch = _GlmfFfnW8Live(launch) if live_rows else launch
         return compile_program(
-            launch, name="glmf_ffn", operands=operands, scalars=_fp8_scalars(True, w8_prefill),
-            key=(max_rows, "w8", fp8_only, launch.key()),
+            program_launch, name="glmf_ffn", operands=operands, scalars=_fp8_scalars(True, w8_prefill),
+            key=(max_rows, "w8", fp8_only, launch.key()) + (("live_rows",) if live_rows else ()),
             geometry={"exact_row_cap": min(launch.gate_up.exact_row_cap, launch.down.exact_row_cap), "hidden": h, "inter": i, "max_rows": max_rows, "swiglu_limit": g.swiglu_limit,
-                      "fp8_weights": "only"},
+                      "fp8_weights": "only", **({"live_rows": True} if live_rows else {})},
             scratch={"scratch": lambda rows: ffn_scratch_bytes(i, rows)
                      + (quant_scratch_bytes(max(h, i), rows) if w8_prefill else 0)},
             doc=__doc__,
         )
     fp8_on, prefill = _fp8_mode(fp8)
+    if live_rows and prefill:
+        raise ValueError("live_rows is supported only for decode FFN programs")
     launch = (_GlmfFfnFp8 if fp8_on else _GlmfFfn)(g, i, fp8, max_rows)
     h = g.hidden
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
         Operand("w_gate_up", torch.bfloat16, f"[{2 * i},{h}]"),
         *(fp8_ops("w_gate_up", 2 * i, h, False, prefill) if fp8_on else ()),
@@ -1322,11 +1494,13 @@ def compile_glmf_ffn_aot(g: GLMFGeometry = GLM53_FLASH, *, inter: int, max_rows:
         *(fp8_ops("w_down", h, i, False, prefill) if fp8_on else ()),
         Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
         Operand("scratch", torch.uint8, "[ffn_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
+    program_launch = (_GlmfFfnFp8Live(launch) if fp8_on else _GlmfFfnLive(launch)) if live_rows else launch
     return compile_program(
-        launch, name="glmf_ffn", operands=operands, scalars=_fp8_scalars(fp8_on, prefill),
-        key=(max_rows, fp8, launch.key()),
-        geometry={"exact_row_cap": min(launch.gate_up.exact_row_cap, launch.down.exact_row_cap), "hidden": h, "inter": i, "max_rows": max_rows, "swiglu_limit": g.swiglu_limit},
+        program_launch, name="glmf_ffn", operands=operands, scalars=_fp8_scalars(fp8_on, prefill),
+        key=(max_rows, fp8, launch.key()) + (("live_rows",) if live_rows else ()),
+        geometry={"exact_row_cap": min(launch.gate_up.exact_row_cap, launch.down.exact_row_cap), "hidden": h, "inter": i, "max_rows": max_rows, "swiglu_limit": g.swiglu_limit,
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: ffn_scratch_bytes(i, rows)
                  + (quant_scratch_bytes(max(h, i), rows) if prefill else 0)},
         doc=__doc__,
@@ -1343,8 +1517,19 @@ class _RouterScores:
         return self.proj.key()
 
     @cute.jit
-    def __call__(self, x: cute.Pointer, w: cute.Pointer, logits: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.proj(x, w, logits, rows, stream)
+    def __call__(self, x: cute.Pointer, w: cute.Pointer, logits: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        self.proj(x, w, logits, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _RouterScoresLive:
+    def __init__(self, inner: _RouterScores):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w: cute.Pointer, logits: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner(x, w, logits, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 def compile_glmf_prefill_router_scores_aot(g: GLMFGeometry = GLM53_FLASH) -> AotProgram:
@@ -1363,71 +1548,109 @@ def compile_glmf_prefill_router_scores_aot(g: GLMFGeometry = GLM53_FLASH) -> Aot
     )
 
 
-def compile_glmf_router_scores_aot(g: GLMFGeometry = GLM53_FLASH) -> AotProgram:
+def compile_glmf_router_scores_aot(g: GLMFGeometry = GLM53_FLASH, *, live_rows: bool = False) -> AotProgram:
     """FP32 router logits ``x @ gate^T`` (BF16 operands, FP32 accumulation)."""
     e, h = g.routed_experts, g.hidden
     launch = _RouterScores(e, h)
+    program_launch = _RouterScoresLive(launch) if live_rows else launch
     return compile_program(
-        launch, name="glmf_router_scores",
-        operands=(Operand("x", torch.bfloat16, f"[rows,{h}]"),
+        program_launch, name="glmf_router_scores",
+        operands=with_live_rows((Operand("x", torch.bfloat16, f"[rows,{h}]"),
                   Operand("w", torch.bfloat16, f"[{e},{h}]", note="mlp.gate.weight"),
-                  Operand("logits", torch.float32, f"[rows,{e}]", "out")),
-        scalars=(Scalar("rows"),), key=(launch.key(),),
-        geometry={"hidden": h, "experts": e, "top_k": g.top_k, "exact_row_cap": launch.proj.exact_row_cap}, doc=__doc__,
+                  Operand("logits", torch.float32, f"[rows,{e}]", "out")), live_rows),
+        scalars=(Scalar("rows"),), key=(launch.key(),) + (("live_rows",) if live_rows else ()),
+        geometry={"hidden": h, "experts": e, "top_k": g.top_k, "exact_row_cap": launch.proj.exact_row_cap,
+                  **({"live_rows": True} if live_rows else {})}, doc=__doc__,
     )
 
 
-def compile_glmf_expert_input_quant_aot(g: GLMFGeometry = GLM53_FLASH) -> AotProgram:
+def compile_glmf_expert_input_quant_aot(g: GLMFGeometry = GLM53_FLASH, *, live_rows: bool = False) -> AotProgram:
     """Routed-expert BF16 rows -> FP8 K32 wire rows (H E4M3 bytes then H/32 UE8M0)."""
     from b12x._lib.quant.mxfp8_rows import compile_mxfp8_rows_quant_aot
 
     h = g.hidden
-    compiled = compile_mxfp8_rows_quant_aot(size_k=h, expected_m=80, amax_floor=1e-4, wire_rows=True)
+    compiled = compile_mxfp8_rows_quant_aot(
+        size_k=h, expected_m=80, amax_floor=1e-4, wire_rows=True, live_rows=live_rows)
     return AotProgram(
         name="glmf_expert_input_quant", compiled=compiled,
-        operands=(Operand("source_ptr", torch.bfloat16, f"[rows,{h}]"),
+        operands=with_live_rows((Operand("source_ptr", torch.bfloat16, f"[rows,{h}]"),
                   Operand("values_ptr", torch.uint32, f"[rows,{(h + h // 32) // 4}] (u8 [rows,{h + h // 32}])", "out"),
                   Operand("scale_rows_ptr", torch.uint8, "values_ptr + H", "out"),
-                  Operand("scale_mma_ptr", torch.uint8, "unused", "in")),
+                  Operand("scale_mma_ptr", torch.uint8, "unused", "in")), live_rows),
         scalars=(Scalar("m"), Scalar("grid_x")),
-        geometry={"hidden": h, "row_bytes": h + h // 32, "expected_m": 80, "amax_floor": 1e-4, "exact_row_cap": 2**31 - 1},
+        geometry={"hidden": h, "row_bytes": h + h // 32, "expected_m": 80, "amax_floor": 1e-4,
+                  "exact_row_cap": 2**31 - 1, **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )
 
 
-def compile_glmf_add_aot(g: GLMFGeometry = GLM53_FLASH) -> AotProgram:
+class _GlmfAddLive:
+    def __init__(self, inner):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, a: cute.Pointer, b: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner(a, b, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_glmf_add_aot(g: GLMFGeometry = GLM53_FLASH, *, live_rows: bool = False) -> AotProgram:
     """``out = bf16(a + b)`` over ``[rows, H]`` (routed + shared expert outputs)."""
     h = g.hidden
+    inner = GlmfAdd(h)
+    launch = _GlmfAddLive(inner) if live_rows else inner
     return compile_program(
-        GlmfAdd(h), name="glmf_add",
-        operands=(Operand("a", torch.bfloat16, f"[rows,{h}]"), Operand("b", torch.bfloat16, f"[rows,{h}]"),
-                  Operand("out", torch.bfloat16, f"[rows,{h}]", "out")),
-        scalars=(Scalar("rows"),), key=(h,), geometry={"hidden": h, "exact_row_cap": 2**31 - 1}, doc=__doc__,
+        launch, name="glmf_add",
+        operands=with_live_rows((Operand("a", torch.bfloat16, f"[rows,{h}]"),
+                  Operand("b", torch.bfloat16, f"[rows,{h}]"),
+                  Operand("out", torch.bfloat16, f"[rows,{h}]", "out")), live_rows),
+        scalars=(Scalar("rows"),), key=(h,) + (("live_rows",) if live_rows else ()),
+        geometry={"hidden": h, "exact_row_cap": 2**31 - 1, **({"live_rows": True} if live_rows else {})},
+        doc=__doc__,
     )
 
 
-def compile_glmf_add_fp32_aot(g: GLMFGeometry = GLM53_FLASH) -> AotProgram:
+def compile_glmf_add_fp32_aot(g: GLMFGeometry = GLM53_FLASH, *, live_rows: bool = False) -> AotProgram:
     """``out = bf16(a + b)`` for FP32 KDA output partials from the two GPUs."""
     from ._glmf_kernels import GlmfAddPartial
 
     h = g.hidden
+    inner = GlmfAddPartial(h)
+    launch = _GlmfAddLive(inner) if live_rows else inner
     return compile_program(
-        GlmfAddPartial(h), name="glmf_add_fp32",
-        operands=(Operand("a", torch.float32, f"[rows,{h}]"), Operand("b", torch.float32, f"[rows,{h}]"),
-                  Operand("out", torch.bfloat16, f"[rows,{h}]", "out")),
-        scalars=(Scalar("rows"),), key=(h,), geometry={"hidden": h}, doc=compile_glmf_add_fp32_aot.__doc__,
+        launch, name="glmf_add_fp32",
+        operands=with_live_rows((Operand("a", torch.float32, f"[rows,{h}]"),
+                  Operand("b", torch.float32, f"[rows,{h}]"),
+                  Operand("out", torch.bfloat16, f"[rows,{h}]", "out")), live_rows),
+        scalars=(Scalar("rows"),), key=(h,) + (("live_rows",) if live_rows else ()),
+        geometry={"hidden": h, **({"live_rows": True} if live_rows else {})},
+        doc=compile_glmf_add_fp32_aot.__doc__,
     )
 
 
-def compile_glmf_head_aot(g: GLMFGeometry = GLM53_FLASH) -> AotProgram:
+class _GlmfMeanNormLive:
+    def __init__(self, inner: GlmfMeanNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, streams: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner(streams, weight, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_glmf_head_aot(g: GLMFGeometry = GLM53_FLASH, *, live_rows: bool = False) -> AotProgram:
     """Unweighted mean of the four streams, then ``model.norm``: ``out = w * rmsnorm(mean)``."""
     h = g.hidden
+    inner = GlmfMeanNorm(h, g.norm_eps, g.hc_mult)
+    launch = _GlmfMeanNormLive(inner) if live_rows else inner
     return compile_program(
-        GlmfMeanNorm(h, g.norm_eps, g.hc_mult), name="glmf_head",
-        operands=(Operand("streams", torch.bfloat16, f"[rows,{g.hc_mult},{h}]"),
+        launch, name="glmf_head",
+        operands=with_live_rows((Operand("streams", torch.bfloat16, f"[rows,{g.hc_mult},{h}]"),
                   Operand("weight", torch.bfloat16, f"[{h}]"),
-                  Operand("out", torch.bfloat16, f"[rows,{h}]", "out")),
-        scalars=(Scalar("rows"),), key=(h, g.norm_eps, g.hc_mult), geometry={"hidden": h, "eps": g.norm_eps, "exact_row_cap": 2**31 - 1},
+                  Operand("out", torch.bfloat16, f"[rows,{h}]", "out")), live_rows),
+        scalars=(Scalar("rows"),), key=(h, g.norm_eps, g.hc_mult) + (("live_rows",) if live_rows else ()),
+        geometry={"hidden": h, "eps": g.norm_eps, "exact_row_cap": 2**31 - 1,
+                  **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )
 
@@ -1459,18 +1682,35 @@ class _IndexProducer:
     def __call__(self, x: cute.Pointer, q_resid: cute.Pointer, slots: cute.Pointer, pool_slots: cute.Pointer,
                  w_iq: cute.Pointer, w_ik: cute.Pointer, k_norm_w: cute.Pointer, k_norm_b: cute.Pointer,
                  ape: cute.Pointer, token_keys: cute.Pointer, index_cache: cute.Pointer, q_fp8: cute.Pointer,
-                 head_weights: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+                 head_weights: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         g = self.g
         base = Int64(scratch.toint())
         iq = _ptr(cutlass.BFloat16, base)
         kw = _ptr(cutlass.BFloat16, base + _align_i64(Int64(rows) * Int64(g.index_heads * 128 * 2)))
-        self.wq(q_resid, w_iq, iq, rows, stream)
-        self.wk(x, w_ik, kw, rows, stream)
-        self.post(iq, kw, slots, k_norm_w, k_norm_b, q_fp8, head_weights, token_keys, rows, stream)
-        self.pool(slots, pool_slots, ape, token_keys, index_cache, rows, stream)
+        self.wq(q_resid, w_iq, iq, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.wk(x, w_ik, kw, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.post(iq, kw, slots, k_norm_w, k_norm_b, q_fp8, head_weights, token_keys, rows, stream,
+                  live_rows_ptr=live_rows_ptr)
+        self.pool(slots, pool_slots, ape, token_keys, index_cache, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
-def compile_glmf_index_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: int) -> AotProgram:
+class _IndexProducerLive:
+    def __init__(self, inner: _IndexProducer):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, q_resid: cute.Pointer, slots: cute.Pointer, pool_slots: cute.Pointer,
+                 w_iq: cute.Pointer, w_ik: cute.Pointer, k_norm_w: cute.Pointer, k_norm_b: cute.Pointer,
+                 ape: cute.Pointer, token_keys: cute.Pointer, index_cache: cute.Pointer, q_fp8: cute.Pointer,
+                 head_weights: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner(x, q_resid, slots, pool_slots, w_iq, w_ik, k_norm_w, k_norm_b, ape, token_keys,
+                   index_cache, q_fp8, head_weights, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_glmf_index_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: int,
+                                    live_rows: bool = False) -> AotProgram:
     """DSA index query, per-token keys and completed pool keys.
 
     ``x`` bf16 [rows,H], ``q_resid`` bf16 [rows,Q] (mla producer), ``slots``
@@ -1486,7 +1726,7 @@ def compile_glmf_index_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: 
     max_rows = _check_rows(max_rows)
     launch = _IndexProducer(g, max_rows)
     h, q, i = g.hidden, g.q_lora_rank, g.index_heads
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
         Operand("q_resid", torch.bfloat16, f"[rows,{q}]"),
         Operand("slots", torch.int64, "[rows]", align=8),
@@ -1501,12 +1741,13 @@ def compile_glmf_index_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: 
         Operand("q_fp8", torch.float8_e4m3fn, f"[rows,{i},128]", "out"),
         Operand("head_weights", torch.float32, f"[rows,{i}]", "out"),
         Operand("scratch", torch.uint8, "[index_producer_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
+    program_launch = _IndexProducerLive(launch) if live_rows else launch
     return compile_program(
-        launch, name="glmf_index_producer", operands=operands, scalars=(Scalar("rows"),),
-        key=(max_rows, launch.key()),
+        program_launch, name="glmf_index_producer", operands=operands, scalars=(Scalar("rows"),),
+        key=(max_rows, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "index_heads": i, "max_rows": max_rows, "kpool": g.index_kpool,
-                  "eps": g.index_norm_eps},
+                  "eps": g.index_norm_eps, **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: index_producer_scratch_bytes(g, rows)},
         doc=compile_glmf_index_producer_aot.__doc__,
     )
@@ -1522,17 +1763,29 @@ class _PoolTopK:
 
 
 def compile_glmf_index_topk_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: int, max_pages: int,
-                                mode: str = "prefill") -> AotProgram:
+                                mode: str = "prefill", live_rows: bool = False) -> AotProgram:
     """Top ``index_topk / kpool`` (512) pools per row: the GLM index top-k
     (``glm_index_topk``) over the pool index cache; ``cache_lengths`` are the
     complete pools each row sees (``(position + 1) // 4``)."""
     from .glm_indexer import compile_glm_index_topk_aot as topk
 
     pools = _PoolTopK(index_topk=g.index_topk // g.index_kpool, index_heads=g.index_heads)
-    return topk(pools, max_rows=max_rows, max_pages=max_pages, mode=mode)
+    return topk(pools, max_rows=max_rows, max_pages=max_pages, mode=mode, live_rows=live_rows)
 
 
-def compile_glmf_index_expand_aot(g: GLMFGeometry = GLM53_FLASH) -> AotProgram:
+class _IndexExpandLive:
+    def __init__(self, inner: GlmfIndexExpand):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, positions: cute.Pointer, pools: cute.Pointer, pool_logical: cute.Pointer,
+                 page_table: cute.Pointer, indices: cute.Pointer, lengths: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stride: Int32, stream: cuda.CUstream):
+        self.inner(positions, pools, pool_logical, page_table, indices, lengths, rows, stride, stream,
+                   live_rows_ptr=live_rows_ptr)
+
+
+def compile_glmf_index_expand_aot(g: GLMFGeometry = GLM53_FLASH, *, live_rows: bool = False) -> AotProgram:
     """Top-k pools (or every earlier token up to ``index_topk + kpool - 1``)
     to MLA record slots plus the open tail pool.
 
@@ -1544,23 +1797,39 @@ def compile_glmf_index_expand_aot(g: GLMFGeometry = GLM53_FLASH) -> AotProgram:
     scalars ``rows``, ``stride``.
     """
     pools = g.index_topk // g.index_kpool
-    launch = GlmfIndexExpand(pools=pools, width=g.sparse_topk, dense_limit=g.index_topk + g.index_kpool - 1,
+    inner = GlmfIndexExpand(pools=pools, width=g.sparse_topk, dense_limit=g.index_topk + g.index_kpool - 1,
                              kpool=g.index_kpool)
+    launch = _IndexExpandLive(inner) if live_rows else inner
     return compile_program(
         launch, name="glmf_index_expand",
-        operands=(Operand("positions", torch.int64, "[rows]", align=8),
+        operands=with_live_rows((Operand("positions", torch.int64, "[rows]", align=8),
                   Operand("pools", torch.int32, f"[rows,{pools}]", align=4),
                   Operand("pool_logical", torch.int32, "[pool_pages]", align=4),
                   Operand("page_table", torch.int32, "[rows,stride]", align=4),
                   Operand("indices", torch.int32, f"[rows,{g.sparse_topk}]", "out", align=4),
-                  Operand("lengths", torch.int32, "[rows]", "out", align=4)),
-        scalars=(Scalar("rows"), Scalar("stride")), key=(pools, g.sparse_topk, g.index_kpool),
-        geometry={"pools": pools, "width": g.sparse_topk, "dense_limit": g.index_topk + g.index_kpool - 1},
+                  Operand("lengths", torch.int32, "[rows]", "out", align=4)), live_rows),
+        scalars=(Scalar("rows"), Scalar("stride")),
+        key=(pools, g.sparse_topk, g.index_kpool) + (("live_rows",) if live_rows else ()),
+        geometry={"pools": pools, "width": g.sparse_topk, "dense_limit": g.index_topk + g.index_kpool - 1,
+                  **({"live_rows": True} if live_rows else {})},
         doc=compile_glmf_index_expand_aot.__doc__,
     )
 
 
-def compile_glmf_index_expand_owned_aot(g: GLMFGeometry = GLM53_FLASH) -> AotProgram:
+class _IndexExpandOwnedLive:
+    def __init__(self, inner: GlmfIndexExpandOwned):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, positions: cute.Pointer, local_pools: cute.Pointer, local_lengths: cute.Pointer,
+                 units: cute.Pointer, indices: cute.Pointer, lengths: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stride: Int32, rank: Int32,
+                 stream: cuda.CUstream):
+        self.inner(positions, local_pools, local_lengths, units, indices, lengths, rows, stride, rank, stream,
+                   live_rows_ptr=live_rows_ptr)
+
+
+def compile_glmf_index_expand_owned_aot(g: GLMFGeometry = GLM53_FLASH, *, live_rows: bool = False) -> AotProgram:
     """One GPU's selection under token-split attention (``GlmfIndexExpandOwned``): its own
     tokens below the dense limit, else its picks of the merged top-k pools expanded to
     tokens plus the open tail pool when its unit is this GPU's.
@@ -1574,20 +1843,21 @@ def compile_glmf_index_expand_owned_aot(g: GLMFGeometry = GLM53_FLASH) -> AotPro
     """
     pools = g.index_topk // g.index_kpool
     unit_rows = g.index_kpool * g.page_rows
-    launch = GlmfIndexExpandOwned(pools=pools, width=g.sparse_topk, dense_limit=g.index_topk + g.index_kpool - 1,
+    inner = GlmfIndexExpandOwned(pools=pools, width=g.sparse_topk, dense_limit=g.index_topk + g.index_kpool - 1,
                                   kpool=g.index_kpool, unit_rows=unit_rows)
+    launch = _IndexExpandOwnedLive(inner) if live_rows else inner
     return compile_program(
         launch, name="glmf_index_expand_owned",
-        operands=(Operand("positions", torch.int64, "[rows]", align=8),
+        operands=with_live_rows((Operand("positions", torch.int64, "[rows]", align=8),
                   Operand("local_pools", torch.int32, f"[rows,{pools}]", align=4),
                   Operand("local_lengths", torch.int32, "[rows]", align=4),
                   Operand("units", torch.int32, "[rows,stride]", align=4),
                   Operand("indices", torch.int32, f"[rows,{g.sparse_topk}]", "out", align=4),
-                  Operand("lengths", torch.int32, "[rows]", "out", align=4)),
+                  Operand("lengths", torch.int32, "[rows]", "out", align=4)), live_rows),
         scalars=(Scalar("rows"), Scalar("stride"), Scalar("rank")),
-        key=(pools, g.sparse_topk, g.index_kpool, unit_rows),
+        key=(pools, g.sparse_topk, g.index_kpool, unit_rows) + (("live_rows",) if live_rows else ()),
         geometry={"pools": pools, "width": g.sparse_topk, "dense_limit": g.index_topk + g.index_kpool - 1,
-                  "unit_rows": unit_rows},
+                  "unit_rows": unit_rows, **({"live_rows": True} if live_rows else {})},
         doc=compile_glmf_index_expand_owned_aot.__doc__,
     )
 
@@ -1613,25 +1883,50 @@ class _GlmfOutput:
 
     @cute.jit
     def __call__(self, attn: cute.Pointer, w_uv: cute.Pointer, w_o: cute.Pointer, out: cute.Pointer,
-                 scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.body(attn, w_uv, w_o, w_o, w_o, out, scratch, rows, Int32(0), stream)
+                 scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
+        self.body(attn, w_uv, w_o, w_o, w_o, out, scratch, rows, Int32(0), stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def body(self, attn: cute.Pointer, w_uv: cute.Pointer, w_o: cute.Pointer, w_o_fp8: cute.Pointer,
              w_o_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32,
-             stream: cuda.CUstream):
+             stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         values = _ptr(cutlass.BFloat16, Int64(scratch.toint()))
         qscratch = Int64(scratch.toint()) + _align_i64(Int64(rows) * Int64(self.width * 2))
-        self.uv(attn, w_uv, values, rows, stream)
-        self.o.run(values, w_o, w_o_fp8, w_o_scale, out, rows, fp8_rows, qscratch, stream)
+        self.uv(attn, w_uv, values, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.o.run(values, w_o, w_o_fp8, w_o_scale, out, rows, fp8_rows, qscratch, stream,
+                   live_rows_ptr=live_rows_ptr)
+
+
+class _GlmfOutputLive:
+    def __init__(self, inner: _GlmfOutput):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, attn: cute.Pointer, w_uv: cute.Pointer, w_o: cute.Pointer, out: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner(attn, w_uv, w_o, out, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _GlmfOutputFp8(_GlmfOutput):
     @cute.jit
     def __call__(self, attn: cute.Pointer, w_uv: cute.Pointer, w_o: cute.Pointer, w_o_fp8: cute.Pointer,
                  w_o_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32,
-                 stream: cuda.CUstream):
-        self.body(attn, w_uv, w_o, w_o_fp8, w_o_scale, out, scratch, rows, fp8_rows, stream)
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        self.body(attn, w_uv, w_o, w_o_fp8, w_o_scale, out, scratch, rows, fp8_rows, stream,
+                  live_rows_ptr=live_rows_ptr)
+
+
+class _GlmfOutputFp8Live:
+    def __init__(self, inner: _GlmfOutputFp8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, attn: cute.Pointer, w_uv: cute.Pointer, w_o: cute.Pointer, w_o_fp8: cute.Pointer,
+                 w_o_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+        self.inner(attn, w_uv, w_o, w_o_fp8, w_o_scale, out, scratch, rows, fp8_rows, stream,
+                   live_rows_ptr=live_rows_ptr)
 
 
 class _GlmfOutputW8(_GlmfOutput):
@@ -1644,15 +1939,28 @@ class _GlmfOutputW8(_GlmfOutput):
 
     @cute.jit
     def __call__(self, attn: cute.Pointer, w_uv: cute.Pointer, w_o_fp8: cute.Pointer, w_o_scale: cute.Pointer,
-                 out: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+                 out: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         values = _ptr(cutlass.BFloat16, Int64(scratch.toint()))
         qscratch = Int64(scratch.toint()) + _align_i64(Int64(rows) * Int64(self.width * 2))
-        self.uv(attn, w_uv, values, rows, stream)
-        self.o(values, w_o_fp8, w_o_scale, out, rows, fp8_rows, qscratch, stream)
+        self.uv(attn, w_uv, values, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.o(values, w_o_fp8, w_o_scale, out, rows, fp8_rows, qscratch, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _GlmfOutputW8Live:
+    def __init__(self, inner: _GlmfOutputW8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, attn: cute.Pointer, w_uv: cute.Pointer, w_o_fp8: cute.Pointer, w_o_scale: cute.Pointer,
+                 out: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+        self.inner(attn, w_uv, w_o_fp8, w_o_scale, out, scratch, rows, fp8_rows, stream,
+                   live_rows_ptr=live_rows_ptr)
 
 
 def compile_glmf_o_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: int, fp8=False,
-                       fp8_only: str | None = None) -> AotProgram:
+                       fp8_only: str | None = None, live_rows: bool = False) -> AotProgram:
     """``glm_o`` (attn, w_uv, w_o, out, scratch; rows) with the FP8 o_proj switch when ``fp8``
     (``fp8="prefill"``: ``fp8_rows`` switches the block-FP8 GEMM). ``fp8_only`` takes o_proj
     as E4M3 + scales only (see ``compile_glmf_mla_producer_aot``)."""
@@ -1662,38 +1970,46 @@ def compile_glmf_o_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: int, fp8=Fals
     max_rows = _check_rows(max_rows)
     w8_prefill = _w8_mode(fp8_only)
     if w8_prefill is not None:
+        if live_rows and w8_prefill:
+            raise ValueError("live_rows is supported only for decode glmf_o programs")
         launch = _GlmfOutputW8(g, max_rows, w8_prefill)
         h, n, v = g.hidden, g.heads, g.v_head_dim
-        operands = (
+        operands = with_live_rows((
             Operand("attn", torch.bfloat16, f"[rows,{n},{g.kv_lora_rank}]"),
             Operand("w_uv", torch.bfloat16, f"[{n},{v},{g.kv_lora_rank}]"),
             *_w8_operands("w_o", h, n * v, w8_prefill),
             Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
             Operand("scratch", torch.uint8, "[o_scratch_bytes]", "scratch"),
-        )
+        ), live_rows)
+        program_launch = _GlmfOutputW8Live(launch) if live_rows else launch
         return compile_program(
-            launch, name="glmf_o", operands=operands, scalars=_fp8_scalars(True, w8_prefill),
-            key=(max_rows, "w8", fp8_only, launch.key()),
-            geometry={"exact_row_cap": launch.o.exact_row_cap, "hidden": h, "heads": n, "v_head_dim": v, "max_rows": max_rows, "fp8_weights": "only"},
+            program_launch, name="glmf_o", operands=operands, scalars=_fp8_scalars(True, w8_prefill),
+            key=(max_rows, "w8", fp8_only, launch.key()) + (("live_rows",) if live_rows else ()),
+            geometry={"exact_row_cap": launch.o.exact_row_cap, "hidden": h, "heads": n, "v_head_dim": v, "max_rows": max_rows, "fp8_weights": "only",
+                      **({"live_rows": True} if live_rows else {})},
             scratch={"scratch": lambda rows: o_scratch_bytes(g, rows)
                      + (quant_scratch_bytes(n * v, rows) if w8_prefill else 0)},
             doc=compile_glmf_o_aot.__doc__,
         )
     fp8_on, prefill = _fp8_mode(fp8)
+    if live_rows and prefill:
+        raise ValueError("live_rows is supported only for decode glmf_o programs")
     launch = (_GlmfOutputFp8 if fp8_on else _GlmfOutput)(g, fp8, max_rows)
     h, n, v = g.hidden, g.heads, g.v_head_dim
-    operands = (
+    operands = with_live_rows((
         Operand("attn", torch.bfloat16, f"[rows,{n},{g.kv_lora_rank}]"),
         Operand("w_uv", torch.bfloat16, f"[{n},{v},{g.kv_lora_rank}]"),
         Operand("w_o", torch.bfloat16, f"[{h},{n * v}]"),
         *(fp8_ops("w_o", h, n * v, False, prefill) if fp8_on else ()),
         Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
         Operand("scratch", torch.uint8, "[o_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
+    program_launch = (_GlmfOutputFp8Live(launch) if fp8_on else _GlmfOutputLive(launch)) if live_rows else launch
     return compile_program(
-        launch, name="glmf_o", operands=operands, scalars=_fp8_scalars(fp8_on, prefill),
-        key=(max_rows, fp8, launch.key()),
-        geometry={"exact_row_cap": launch.o.exact_row_cap, "hidden": h, "heads": n, "v_head_dim": v, "max_rows": max_rows, "fp8_weights": fp8},
+        program_launch, name="glmf_o", operands=operands, scalars=_fp8_scalars(fp8_on, prefill),
+        key=(max_rows, fp8, launch.key()) + (("live_rows",) if live_rows else ()),
+        geometry={"exact_row_cap": launch.o.exact_row_cap, "hidden": h, "heads": n, "v_head_dim": v, "max_rows": max_rows, "fp8_weights": fp8,
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: o_scratch_bytes(g, rows)
                  + (quant_scratch_bytes(n * v, rows) if prefill else 0)},
         doc=compile_glmf_o_aot.__doc__,
@@ -1727,38 +2043,51 @@ class _HeadFp8:
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w_fp8: cute.Pointer, scale: cute.Pointer, logits: cute.Pointer, rows: Int32,
-                 stream: cuda.CUstream):
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if cutlass.const_expr(self.gemv_wide is None):
-            self.gemv(x, w_fp8, scale, logits, rows, stream)
+            self.gemv(x, w_fp8, scale, logits, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
             if rows <= Int32(FP8_ROWS):
-                self.gemv(x, w_fp8, scale, logits, rows, stream)
+                self.gemv(x, w_fp8, scale, logits, rows, stream, live_rows_ptr=live_rows_ptr)
             else:
-                self.gemv_wide(x, w_fp8, scale, logits, rows, stream)
+                self.gemv_wide(x, w_fp8, scale, logits, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
-def compile_glmf_head_fp8_aot(g: GLMFGeometry = GLM53_FLASH, *, vocab: int = 154880) -> AotProgram:
+class _HeadFp8Live:
+    def __init__(self, inner: _HeadFp8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_fp8: cute.Pointer, scale: cute.Pointer, logits: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner(x, w_fp8, scale, logits, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_glmf_head_fp8_aot(g: GLMFGeometry = GLM53_FLASH, *, vocab: int = 154880,
+                              live_rows: bool = False) -> AotProgram:
     """FP32 logits of up to 16 decode rows over an E4M3 LM head with per-row
     x 128-K scales: x bf16 [rows,H] (the head norm's output), w_fp8 [V,H],
     scale f32 [V,H/128], logits f32 [rows,V]."""
     h = g.hidden
     launch = _HeadFp8(int(vocab), h)
+    program_launch = _HeadFp8Live(launch) if live_rows else launch
     return compile_program(
-        launch, name="glmf_head_fp8",
-        operands=(Operand("x", torch.bfloat16, f"[rows,{h}]"),
+        program_launch, name="glmf_head_fp8",
+        operands=with_live_rows((Operand("x", torch.bfloat16, f"[rows,{h}]"),
                   Operand("w_fp8", torch.float8_e4m3fn, f"[{vocab},{h}]"),
                   Operand("scale", torch.float32, f"[{vocab},{h // 128}]", align=4),
-                  Operand("logits", torch.float32, f"[rows,{vocab}]", "out")),
-        scalars=(Scalar("rows"),), key=(int(vocab), launch.key()),
-        geometry={"hidden": h, "vocab": int(vocab), "max_rows": FP8_ROWS},
+                  Operand("logits", torch.float32, f"[rows,{vocab}]", "out")), live_rows),
+        scalars=(Scalar("rows"),), key=(int(vocab), launch.key()) + (("live_rows",) if live_rows else ()),
+        geometry={"hidden": h, "vocab": int(vocab), "max_rows": FP8_ROWS,
+                  **({"live_rows": True} if live_rows else {})},
         doc=compile_glmf_head_fp8_aot.__doc__,
     )
 
 
-def compile_glmf_join_aot(half_width: int) -> AotProgram:
+def compile_glmf_join_aot(half_width: int, *, live_rows: bool = False) -> AotProgram:
     """Bit-exact row concat of two BF16 rank halves."""
     from ._glmf_output_shard import compile_glmf_join_aot as compile_join
-    return compile_join(half_width)
+    return compile_join(half_width, live_rows=live_rows)
 
 
 def compile_glmf_kda_output_shard_aot(g_half: GLMFGeometry, *, max_rows: int,
@@ -1785,10 +2114,11 @@ def compile_glmf_kda_output_rows_aot(g_half: GLMFGeometry, *, max_rows: int,
                          scale_granularity=scale_granularity)
 
 
-def compile_glmf_mla_values_aot(g_half: GLMFGeometry, *, max_rows: int) -> AotProgram:
+def compile_glmf_mla_values_aot(g_half: GLMFGeometry, *, max_rows: int,
+                                live_rows: bool = False) -> AotProgram:
     """The original per-head BF16 W_UV expansion without o_proj or scratch."""
     from ._glmf_mla_output_rows import compile_glmf_mla_values_aot as compile_values
-    return compile_values(g_half, max_rows=max_rows)
+    return compile_values(g_half, max_rows=max_rows, live_rows=live_rows)
 
 
 def compile_glmf_mla_output_rows_aot(g_half: GLMFGeometry, *, max_rows: int,
@@ -1798,10 +2128,10 @@ def compile_glmf_mla_output_rows_aot(g_half: GLMFGeometry, *, max_rows: int,
     return compile_rows(g_half, max_rows=max_rows, fp8_only=fp8_only)
 
 
-def compile_glmf_join_mla_heads_aot(g_half: GLMFGeometry) -> AotProgram:
+def compile_glmf_join_mla_heads_aot(g_half: GLMFGeometry, *, live_rows: bool = False) -> AotProgram:
     """Bit-exact concatenation of the two BF16 MLA value-head halves."""
     from ._glmf_mla_output_rows import compile_glmf_join_mla_heads_aot as compile_join
-    return compile_join(g_half)
+    return compile_join(g_half, live_rows=live_rows)
 
 
 # ---------------------------------------------------------------------------
@@ -1842,22 +2172,41 @@ class _IndexProducerCompact:
                  kda_slots: cute.Pointer, seq_first: cute.Pointer, w_iq: cute.Pointer, w_ik: cute.Pointer,
                  k_norm_w: cute.Pointer, k_norm_b: cute.Pointer, ape: cute.Pointer, tails: cute.Pointer,
                  replay: cute.Pointer, index_cache: cute.Pointer, q_fp8: cute.Pointer, head_weights: cute.Pointer,
-                 scratch: cute.Pointer, rows: Int32, spec: Int32, stream: cuda.CUstream):
+                 scratch: cute.Pointer, rows: Int32, spec: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         g = self.g
         base = Int64(scratch.toint())
         iq = _ptr(cutlass.BFloat16, base)
         kw_at = base + _align_i64(Int64(rows) * Int64(g.index_heads * 128 * 2))
         kw = _ptr(cutlass.BFloat16, kw_at)
         keys = _ptr(cutlass.BFloat16, kw_at + _align_i64(Int64(rows) * Int64((256 + g.index_heads) * 2)))
-        self.wq(q_resid, w_iq, iq, rows, stream)
-        self.wk(x, w_ik, kw, rows, stream)
-        self.post(iq, kw, k_norm_w, k_norm_b, q_fp8, head_weights, keys, replay, spec, rows, stream)
+        self.wq(q_resid, w_iq, iq, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.wk(x, w_ik, kw, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.post(iq, kw, k_norm_w, k_norm_b, q_fp8, head_weights, keys, replay, spec, rows, stream,
+                  live_rows_ptr=live_rows_ptr)
         self.pool(pool_slots, positions, kda_slots, seq_first, ape, keys, replay, tails, index_cache, spec, rows,
-                  stream)
+                  stream, live_rows_ptr=live_rows_ptr)
+
+
+class _IndexProducerCompactLive:
+    def __init__(self, inner: _IndexProducerCompact):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, q_resid: cute.Pointer, pool_slots: cute.Pointer, positions: cute.Pointer,
+                 kda_slots: cute.Pointer, seq_first: cute.Pointer, w_iq: cute.Pointer, w_ik: cute.Pointer,
+                 k_norm_w: cute.Pointer, k_norm_b: cute.Pointer, ape: cute.Pointer, tails: cute.Pointer,
+                 replay: cute.Pointer, index_cache: cute.Pointer, q_fp8: cute.Pointer, head_weights: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, spec: Int32,
+                 stream: cuda.CUstream):
+        self.inner(x, q_resid, pool_slots, positions, kda_slots, seq_first, w_iq, w_ik, k_norm_w, k_norm_b,
+                   ape, tails, replay, index_cache, q_fp8, head_weights, scratch, rows, spec, stream,
+                   live_rows_ptr=live_rows_ptr)
 
 
 def compile_glmf_index_producer_c_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: int,
-                                      verify_rows: int | None = None) -> AotProgram:
+                                      verify_rows: int | None = None,
+                                      live_rows: bool = False) -> AotProgram:
     """DSA index query and completed pool keys over the compact index cache.
 
     ``glmf_index_producer`` (the same query, head weights and pooled keys, bit for bit) without
@@ -1883,7 +2232,7 @@ def compile_glmf_index_producer_c_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows
     replay_rows = REPLAY_ROWS if verify_rows is None else int(verify_rows)
     launch = _IndexProducerCompact(g, max_rows)
     h, q, i = g.hidden, g.q_lora_rank, g.index_heads
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
         Operand("q_resid", torch.bfloat16, f"[rows,{q}]"),
         Operand("pool_slots", torch.int64, "[rows]", align=8),
@@ -1901,12 +2250,15 @@ def compile_glmf_index_producer_c_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows
         Operand("q_fp8", torch.float8_e4m3fn, f"[rows,{i},128]", "out"),
         Operand("head_weights", torch.float32, f"[rows,{i}]", "out"),
         Operand("scratch", torch.uint8, "[index_producer_c_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
+    program_launch = _IndexProducerCompactLive(launch) if live_rows else launch
     return compile_program(
-        launch, name="glmf_index_producer_c", operands=operands, scalars=(Scalar("rows"), Scalar("spec")),
-        key=(max_rows, launch.key()) + (() if replay_rows == REPLAY_ROWS else (("replay_rows", replay_rows),)),
+        program_launch, name="glmf_index_producer_c", operands=operands, scalars=(Scalar("rows"), Scalar("spec")),
+        key=(max_rows, launch.key()) + (() if replay_rows == REPLAY_ROWS else (("replay_rows", replay_rows),))
+        + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "index_heads": i, "max_rows": max_rows, "kpool": g.index_kpool,
-                  "eps": g.index_norm_eps, "tail_bytes": TAIL_BYTES, "replay_rows": replay_rows},
+                  "eps": g.index_norm_eps, "tail_bytes": TAIL_BYTES, "replay_rows": replay_rows,
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: index_producer_c_scratch_bytes(g, rows)},
         doc=compile_glmf_index_producer_c_aot.__doc__,
     )
