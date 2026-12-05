@@ -21,7 +21,7 @@ from ._kda_contract import KDAGeometry, kda_layout
 from ._qwen4_attention_kernels import Qwen4GateMul
 from .glmf import (_Kda, _check_rows, _kda_state, _ptr, _state_geometry,
                    _replay_geometry, _align_i64, kda_scratch_bytes)
-from .kimi_mla import KimiMlaGeometry, _RankNormPack, _QueryTail, _align
+from .kimi_mla import KimiMlaGeometry, _KimiGateMulLive, _RankNormPack, _QueryTail, _align
 
 
 class _NoProjection:
@@ -369,13 +369,26 @@ class _RankPack:
         self.kv_stride = kv_stride
 
     @cute.jit
+    def _launch(self, q_a: cute.Pointer, kv_a: cute.Pointer, packed: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(q_a, kv_a, packed).launch(grid=(9, rows, 1), block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(q_a, kv_a, packed, rows, live_rows_ptr).launch(
+                grid=(9, rows, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, q_a: cute.Pointer, kv_a: cute.Pointer, packed: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        self.kernel(q_a, kv_a, packed).launch(grid=(9, rows, 1), block=(256, 1, 1), stream=stream)
+        self._launch(q_a, kv_a, packed, rows, stream)
 
     @cute.kernel
-    def kernel(self, q_a: cute.Pointer, kv_a: cute.Pointer, packed: cute.Pointer):
+    def kernel(self, q_a: cute.Pointer, kv_a: cute.Pointer, packed: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         tile, row, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         col = Int64(tile) * Int64(256) + Int64(cute.arch.thread_idx()[0])
         r = Int64(row)
         if col < Int64(2112):
@@ -392,12 +405,33 @@ class _MlaRankNorm:
         self.pack, self.norm = _RankPack(kv_stride), _RankNormPack(g)
 
     @cute.jit
+    def _launch(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_a_norm: cute.Pointer,
+                kv_a_norm: cute.Pointer, kv_slots: cute.Pointer, q_resid: cute.Pointer,
+                kv_cache: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        packed = cute.recast_ptr(scratch, dtype=BFloat16)
+        self.pack._launch(q_a, kv_a, packed, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.norm._launch(packed, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache, rows, stream,
+                          live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_a_norm: cute.Pointer,
                  kv_a_norm: cute.Pointer, kv_slots: cute.Pointer, q_resid: cute.Pointer,
                  kv_cache: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        packed = cute.recast_ptr(scratch, dtype=BFloat16)
-        self.pack(q_a, kv_a, packed, rows, stream)
-        self.norm(packed, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache, rows, stream)
+        self._launch(q_a, kv_a, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache, scratch, rows, stream)
+
+
+class _MlaRankNormLive:
+    def __init__(self, inner: _MlaRankNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_a_norm: cute.Pointer,
+                 kv_a_norm: cute.Pointer, kv_slots: cute.Pointer, q_resid: cute.Pointer,
+                 kv_cache: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(q_a, kv_a, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache,
+                           scratch, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _MlaQuery:
@@ -407,23 +441,58 @@ class _MlaQuery:
         self.tail = _QueryTail(g.heads)
 
     @cute.jit
+    def _launch(self, q: cute.Pointer, w_uk: cute.Pointer, query: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        self.uk(q, w_uk, query, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.tail._launch(q, query, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, q: cute.Pointer, w_uk: cute.Pointer, query: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        self.uk(q, w_uk, query, rows, stream)
-        self.tail(q, query, rows, stream)
+        self._launch(q, w_uk, query, rows, stream)
+
+
+class _MlaQueryLive:
+    def __init__(self, inner: _MlaQuery):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, w_uk: cute.Pointer, query: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(q, w_uk, query, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _MlaOutput:
-    def __init__(self, g):
+    def __init__(self, g, *, live_rows: bool = False):
         self.uv = BatchedBf16Gemm(n=128, k=512, batch=g.heads, a_row=g.heads * 512,
                                  a_batch=512, o_row=g.heads * 128, o_batch=128)
-        self.gate_mul = Qwen4GateMul(g.heads * 128)
+        self.gate_mul = _KimiGateMulLive(g.heads * 128) if live_rows else Qwen4GateMul(g.heads * 128)
+
+    @cute.jit
+    def _launch(self, attn: cute.Pointer, w_uv: cute.Pointer, gates: cute.Pointer,
+                out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        self.uv(attn, w_uv, out, rows, stream, live_rows_ptr=live_rows_ptr)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.gate_mul(out, gates, out, rows, stream)
+        else:
+            self.gate_mul(out, gates, out, rows, stream, live_rows_ptr)
 
     @cute.jit
     def __call__(self, attn: cute.Pointer, w_uv: cute.Pointer, gates: cute.Pointer,
                  out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.uv(attn, w_uv, out, rows, stream)
-        self.gate_mul(out, gates, out, rows, stream)
+        self._launch(attn, w_uv, gates, out, rows, stream)
+
+
+class _MlaOutputLive:
+    def __init__(self, inner: _MlaOutput):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, attn: cute.Pointer, w_uv: cute.Pointer, gates: cute.Pointer,
+                 out: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner._launch(attn, w_uv, gates, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 def _mla_geometry(g, max_rows):
@@ -432,7 +501,8 @@ def _mla_geometry(g, max_rows):
     return {**vars(g), "max_rows": _check_rows(max_rows)}
 
 
-def compile_kimi_mla_rank_norm_aot(g=KimiMlaGeometry(), *, max_rows=64, kv_stride=576):
+def compile_kimi_mla_rank_norm_aot(g=KimiMlaGeometry(), *, max_rows=64, kv_stride=576,
+                                   live_rows: bool = False):
     """Separate q_a [rows,1536], kv_a [rows,576|640]; padded kv tail is ignored."""
     # Rank norm consumes replicated q/kv-LoRA rows, not query heads. Its
     # two launches and scratch use the live row count, so one exported
@@ -443,7 +513,7 @@ def compile_kimi_mla_rank_norm_aot(g=KimiMlaGeometry(), *, max_rows=64, kv_strid
     del geometry["heads"]
     if kv_stride not in (576, 640):
         raise ValueError("kv_stride must be logical 576 or padded 640")
-    operands = (
+    operands = with_live_rows((
         Operand("q_a", torch.bfloat16, "[rows,1536]"),
         Operand("kv_a", torch.bfloat16, f"[rows,{kv_stride}]"),
         Operand("q_a_norm", torch.bfloat16, "[1536]"),
@@ -452,27 +522,36 @@ def compile_kimi_mla_rank_norm_aot(g=KimiMlaGeometry(), *, max_rows=64, kv_strid
         Operand("q_resid", torch.bfloat16, "[rows,1536]", "out"),
         Operand("kv_cache", torch.bfloat16 if g.kv_cache == "bf16" else torch.uint8,
                 "[pages,64,576]" if g.kv_cache == "bf16" else f"[pages,64,{g.record_bytes}]", "inout"),
-        Operand("scratch", torch.uint8, "[align(rows*2112*2)]", "scratch"))
-    return compile_program(_MlaRankNorm(g, kv_stride), name="kimi_mla_rank_norm",
-        operands=operands, scalars=(Scalar("rows"),), key=(g, max_rows, kv_stride),
+        Operand("scratch", torch.uint8, "[align(rows*2112*2)]", "scratch")), live_rows)
+    inner = _MlaRankNorm(g, kv_stride)
+    launch = _MlaRankNormLive(inner) if live_rows else inner
+    return compile_program(launch, name="kimi_mla_rank_norm",
+        operands=operands, scalars=(Scalar("rows"),),
+        key=(g, max_rows, kv_stride) + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: _align(rows * 2112 * 2)},
-        geometry={**geometry, "kv_stride": kv_stride})
+        geometry={**geometry, "kv_stride": kv_stride, **({"live_rows": True} if live_rows else {})})
 
 
-def compile_kimi_mla_query_aot(g=KimiMlaGeometry(), *, max_rows=64):
-    operands = (
+def compile_kimi_mla_query_aot(g=KimiMlaGeometry(), *, max_rows=64, live_rows: bool = False):
+    operands = with_live_rows((
         Operand("q", torch.bfloat16, f"[rows,{g.heads},192]"),
         Operand("w_uk", torch.bfloat16, f"[{g.heads},512,128]"),
-        Operand("query", torch.bfloat16, f"[rows,{g.heads},576]", "out"))
-    return compile_program(_MlaQuery(g), name="kimi_mla_query", operands=operands,
-        scalars=(Scalar("rows"),), key=(g, max_rows), geometry=_mla_geometry(g, max_rows))
+        Operand("query", torch.bfloat16, f"[rows,{g.heads},576]", "out")), live_rows)
+    inner = _MlaQuery(g)
+    launch = _MlaQueryLive(inner) if live_rows else inner
+    return compile_program(launch, name="kimi_mla_query", operands=operands,
+        scalars=(Scalar("rows"),), key=(g, max_rows) + (("live_rows",) if live_rows else ()),
+        geometry={**_mla_geometry(g, max_rows), **({"live_rows": True} if live_rows else {})})
 
 
-def compile_kimi_mla_gate_output_aot(g=KimiMlaGeometry(), *, max_rows=64):
-    operands = (
+def compile_kimi_mla_gate_output_aot(g=KimiMlaGeometry(), *, max_rows=64, live_rows: bool = False):
+    operands = with_live_rows((
         Operand("attn", torch.bfloat16, f"[rows,{g.heads},512]"),
         Operand("w_uv", torch.bfloat16, f"[{g.heads},128,512]"),
         Operand("gates", torch.bfloat16, f"[rows,{g.heads},128]"),
-        Operand("out", torch.bfloat16, f"[rows,{g.heads},128]", "out"))
-    return compile_program(_MlaOutput(g), name="kimi_mla_gate_output", operands=operands,
-        scalars=(Scalar("rows"),), key=(g, max_rows), geometry=_mla_geometry(g, max_rows))
+        Operand("out", torch.bfloat16, f"[rows,{g.heads},128]", "out")), live_rows)
+    inner = _MlaOutput(g, live_rows=live_rows)
+    launch = _MlaOutputLive(inner) if live_rows else inner
+    return compile_program(launch, name="kimi_mla_gate_output", operands=operands,
+        scalars=(Scalar("rows"),), key=(g, max_rows) + (("live_rows",) if live_rows else ()),
+        geometry={**_mla_geometry(g, max_rows), **({"live_rows": True} if live_rows else {})})

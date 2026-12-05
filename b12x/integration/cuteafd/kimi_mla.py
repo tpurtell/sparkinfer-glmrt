@@ -16,7 +16,20 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32
-from b12x._lib.intrinsics import cvt_f32x4_to_e4m3x4, div_rn_f32, fabs_f32, fmax_f32, shared_ptr_to_u32
+from b12x._lib.intrinsics import (
+    bfloat2_to_float2_scaled,
+    cvt_f32x4_to_e4m3x4,
+    div_rn_f32,
+    fabs_f32,
+    fmax_f32,
+    get_ptr_as_int64,
+    ld_global_v2_u32,
+    ld_global_v4_u32,
+    pack_f32x2_to_bfloat2,
+    shared_ptr_to_u32,
+    st_global_v2_u32,
+    st_global_v4_u32,
+)
 import torch
 
 from b12x.attention._shared.kv_int_quant import (
@@ -27,11 +40,19 @@ from b12x.attention._shared.kv_int_quant import (
     store_mla_rope_and_pad,
 )
 from b12x.attention.dense_mla._forward import DenseMlaForwardKernel
-from b12x.attention.dense_mla._layout import choose_layout, make_smem_layout
+from b12x.attention.dense_mla._io import (
+    issue_dense_page_gather,
+    issue_ds_mla_page_gather_pipelined,
+    issue_int_mla_page_gather_pipelined,
+)
+from b12x.attention.dense_mla._layout import choose_layout, get_shared_storage_cls, make_smem_layout
+from b12x.attention.dense_mla._math import exp2_approx, log2_approx, stage_absorbed_query
 from b12x.attention.dense_mla._merge import DenseMlaMergeKernel
+from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import (BatchedBf16Gemm, _bf16, _block_sum, _fp8_scale, _reduction_storage,
                            _rsqrt, _warp_max, glm_projection)
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from ._qwen4_attention_kernels import Qwen4GateMul
 
 
@@ -217,15 +238,30 @@ class _RankNormPack:
         self.kv_layout = _kv_cache_layout(g.kv_cache)
 
     @cute.jit
+    def _launch(self, qkv: cute.Pointer, q_norm: cute.Pointer, kv_norm: cute.Pointer,
+                slots: cute.Pointer, q_resid: cute.Pointer, cache: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(qkv, q_norm, kv_norm, slots, q_resid, cache).launch(
+                grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(qkv, q_norm, kv_norm, slots, q_resid, cache, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, qkv: cute.Pointer, q_norm: cute.Pointer, kv_norm: cute.Pointer,
                  slots: cute.Pointer, q_resid: cute.Pointer, cache: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        self.kernel(qkv, q_norm, kv_norm, slots, q_resid, cache).launch(
-            grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        self._launch(qkv, q_norm, kv_norm, slots, q_resid, cache, rows, stream)
 
     @cute.kernel
     def kernel(self, qkv: cute.Pointer, q_norm: cute.Pointer, kv_norm: cute.Pointer,
-               slots: cute.Pointer, q_resid: cute.Pointer, cache: cute.Pointer):
+               slots: cute.Pointer, q_resid: cute.Pointer, cache: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         row = Int64(cute.arch.block_idx()[0])
         tid = Int32(cute.arch.thread_idx()[0])
         storage = utils.SmemAllocator().allocate(_reduction_storage(2, 8))
@@ -302,17 +338,86 @@ class _RankNormPack:
                     )
 
 
+class _RankNormPackLive:
+    def __init__(self, inner: _RankNormPack):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, qkv: cute.Pointer, q_norm: cute.Pointer, kv_norm: cute.Pointer,
+                 slots: cute.Pointer, q_resid: cute.Pointer, cache: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(qkv, q_norm, kv_norm, slots, q_resid, cache, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
+class _KimiGateMulLive:
+    """Live-row-bounded copy of ``Qwen4GateMul``: ``out = bf16(attn * bf16(sigmoid(gate)))``."""
+
+    threads = 256
+
+    def __init__(self, width: int):
+        self.width = int(width)
+        if self.width % (8 * self.threads):
+            raise ValueError("width must be a multiple of 2048")
+        self.vectors = self.width // (8 * self.threads)
+
+    @cute.jit
+    def __call__(self, attn: cute.Pointer, gate: cute.Pointer, out: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer):
+        self.kernel(attn, gate, out, rows, live_rows_ptr).launch(
+            grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(self, attn: cute.Pointer, gate: cute.Pointer, out: cute.Pointer,
+               rows: Int32, live_rows_ptr: cute.Pointer):
+        row_i32 = Int32(cute.arch.block_idx()[0])
+        if row_i32 >= load_live_rows(rows, live_rows_ptr):
+            exit_thread()
+        row = Int64(row_i32)
+        tidx = Int64(cute.arch.thread_idx()[0])
+        a = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), Float32)
+        g = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), Float32)
+        for v in cutlass.range_constexpr(self.vectors):
+            offset = row * Int64(self.width * 2) + (Int64(v * self.threads) + tidx) * Int64(16)
+            wa = ld_global_v4_u32(Int64(attn.toint()) + offset)
+            wg = ld_global_v4_u32(Int64(gate.toint()) + offset)
+            for i in cutlass.range_constexpr(4):
+                a[2 * i] = _bf16_lo(wa[i])
+                a[2 * i + 1] = _bf16_hi(wa[i])
+                g[2 * i] = _bf16_lo(wg[i])
+                g[2 * i + 1] = _bf16_hi(wg[i])
+            for i in cutlass.range_constexpr(8):
+                sig = div_rn_f32(Float32(1.0), Float32(1.0) + cute.math.exp(-g[i], fastmath=False))
+                a[i] = _bf16(a[i] * _bf16(sig))
+            st_global_v4_u32(Int64(out.toint()) + offset, pack_f32x2_to_bfloat2(a[0], a[1]),
+                             pack_f32x2_to_bfloat2(a[2], a[3]), pack_f32x2_to_bfloat2(a[4], a[5]),
+                             pack_f32x2_to_bfloat2(a[6], a[7]))
+
+
 class _QueryTail:
     def __init__(self, heads):
         self.heads = heads
 
     @cute.jit
+    def _launch(self, q: cute.Pointer, query: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(q, query).launch(grid=(rows, self.heads, 1), block=(64, 1, 1), stream=stream)
+        else:
+            self.kernel(q, query, rows, live_rows_ptr).launch(
+                grid=(rows, self.heads, 1), block=(64, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, q: cute.Pointer, query: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(q, query).launch(grid=(rows, self.heads, 1), block=(64, 1, 1), stream=stream)
+        self._launch(q, query, rows, stream)
 
     @cute.kernel
-    def kernel(self, q: cute.Pointer, query: cute.Pointer):
+    def kernel(self, q: cute.Pointer, query: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         d = Int64(cute.arch.thread_idx()[0])
         h = Int64(row) * Int64(self.heads) + Int64(head)
         query[h * Int64(576) + Int64(512) + d] = q[h * Int64(192) + Int64(128) + d]
@@ -324,9 +429,24 @@ class _ProducerQkv:
                                   **_wide(g.qkv_a_width, g.hidden, wide_capacity))
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, w_qkv_a: cute.Pointer, qkv: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        self.qkv(x, w_qkv_a, qkv, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, w_qkv_a: cute.Pointer, qkv: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        self.qkv(x, w_qkv_a, qkv, rows, stream)
+        self._launch(x, w_qkv_a, qkv, rows, stream)
+
+
+class _ProducerQkvLive:
+    def __init__(self, inner: _ProducerQkv):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_qkv_a: cute.Pointer, qkv: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(x, w_qkv_a, qkv, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _ProducerQuery:
@@ -339,13 +459,31 @@ class _ProducerQuery:
         self.tail = _QueryTail(g.heads)
 
     @cute.jit
-    def __call__(self, q_resid: cute.Pointer, w_q_b: cute.Pointer, w_uk: cute.Pointer,
-                 query: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+    def _launch(self, q_resid: cute.Pointer, w_q_b: cute.Pointer, w_uk: cute.Pointer,
+                query: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         q = cute.make_ptr(BFloat16, Int64(scratch.toint()) + _offset(Int64(rows) * Int64(self.g.qkv_a_width * 2)),
                           cute.AddressSpace.gmem, assumed_align=16)
-        self.q_b(q_resid, w_q_b, q, rows, stream)
-        self.uk(q, w_uk, query, rows, stream)
-        self.tail(q, query, rows, stream)
+        self.q_b(q_resid, w_q_b, q, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.uk(q, w_uk, query, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.tail._launch(q, query, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
+    def __call__(self, q_resid: cute.Pointer, w_q_b: cute.Pointer, w_uk: cute.Pointer,
+                 query: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self._launch(q_resid, w_q_b, w_uk, query, scratch, rows, stream)
+
+
+class _ProducerQueryLive:
+    def __init__(self, inner: _ProducerQuery):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q_resid: cute.Pointer, w_q_b: cute.Pointer, w_uk: cute.Pointer,
+                 query: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(q_resid, w_q_b, w_uk, query, scratch, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
 
 
 class _Producer:
@@ -360,18 +498,43 @@ class _Producer:
         self.tail = _QueryTail(g.heads)
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a: cute.Pointer,
+                q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer, w_q_b: cute.Pointer,
+                w_uk: cute.Pointer, kv_cache: cute.Pointer, query: cute.Pointer,
+                q_resid: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        qkv = cute.recast_ptr(scratch, dtype=BFloat16)
+        q = cute.make_ptr(BFloat16, Int64(scratch.toint()) + _offset(Int64(rows) * Int64(self.g.qkv_a_width * 2)),
+                          cute.AddressSpace.gmem, assumed_align=16)
+        self.qkv(x, w_qkv_a, qkv, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.norm._launch(qkv, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache, rows, stream,
+                          live_rows_ptr=live_rows_ptr)
+        self.q_b(q_resid, w_q_b, q, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.uk(q, w_uk, query, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.tail._launch(q, query, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a: cute.Pointer,
                  q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer, w_q_b: cute.Pointer,
                  w_uk: cute.Pointer, kv_cache: cute.Pointer, query: cute.Pointer,
                  q_resid: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        qkv = cute.recast_ptr(scratch, dtype=BFloat16)
-        q = cute.make_ptr(BFloat16, Int64(scratch.toint()) + _offset(Int64(rows) * Int64(self.g.qkv_a_width * 2)),
-                          cute.AddressSpace.gmem, assumed_align=16)
-        self.qkv(x, w_qkv_a, qkv, rows, stream)
-        self.norm(qkv, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache, rows, stream)
-        self.q_b(q_resid, w_q_b, q, rows, stream)
-        self.uk(q, w_uk, query, rows, stream)
-        self.tail(q, query, rows, stream)
+        self._launch(x, kv_slots, w_qkv_a, q_a_norm, kv_a_norm, w_q_b, w_uk,
+                     kv_cache, query, q_resid, scratch, rows, stream)
+
+
+class _ProducerLive:
+    def __init__(self, inner: _Producer):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a: cute.Pointer,
+                 q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer, w_q_b: cute.Pointer,
+                 w_uk: cute.Pointer, kv_cache: cute.Pointer, query: cute.Pointer,
+                 q_resid: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(x, kv_slots, w_qkv_a, q_a_norm, kv_a_norm, w_q_b, w_uk,
+                           kv_cache, query, q_resid, scratch, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
 
 
 class _DraftRotary:
@@ -384,20 +547,41 @@ class _DraftRotary:
         self.tail_offset = self.kv_layout.rope_payload_offset
 
     @cute.jit
+    def _launch(self, query: cute.Pointer, cache: cute.Pointer, slots: cute.Pointer,
+                positions: cute.Pointer, inv_freq: cute.Pointer, factor: Float32,
+                rows: Int32, stream: cuda.CUstream, qkv: cute.Pointer = None,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(self.kv_layout.rope_fmt == "i8"):
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel_i8(query, cache, slots, positions, inv_freq, factor, qkv).launch(
+                    grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+            else:
+                self.kernel_i8(query, cache, slots, positions, inv_freq, factor, qkv,
+                               rows, live_rows_ptr).launch(
+                    grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+        else:
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(query, cache, slots, positions, inv_freq, factor).launch(
+                    grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+            else:
+                self.kernel(query, cache, slots, positions, inv_freq, factor,
+                            rows, live_rows_ptr).launch(
+                    grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, query: cute.Pointer, cache: cute.Pointer, slots: cute.Pointer,
                  positions: cute.Pointer, inv_freq: cute.Pointer, factor: Float32,
                  rows: Int32, stream: cuda.CUstream, qkv: cute.Pointer = None):
-        if cutlass.const_expr(self.kv_layout.rope_fmt == "i8"):
-            self.kernel_i8(query, cache, slots, positions, inv_freq, factor, qkv).launch(
-                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
-        else:
-            self.kernel(query, cache, slots, positions, inv_freq, factor).launch(
-                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+        self._launch(query, cache, slots, positions, inv_freq, factor, rows, stream, qkv=qkv)
 
     @cute.kernel
     def kernel(self, query: cute.Pointer, cache: cute.Pointer, slots: cute.Pointer,
-               positions: cute.Pointer, inv_freq: cute.Pointer, factor: Float32):
+               positions: cute.Pointer, inv_freq: cute.Pointer, factor: Float32,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         pair = Int64(cute.arch.thread_idx()[0])
         angle = Float32(positions[Int64(row)]) * Float32(inv_freq[pair])
         c = _bf16(cute.math.cos(angle, fastmath=False) * factor)
@@ -417,8 +601,12 @@ class _DraftRotary:
 
     @cute.kernel
     def kernel_i8(self, query: cute.Pointer, cache: cute.Pointer, slots: cute.Pointer,
-                  positions: cute.Pointer, inv_freq: cute.Pointer, factor: Float32, qkv: cute.Pointer):
+                  positions: cute.Pointer, inv_freq: cute.Pointer, factor: Float32, qkv: cute.Pointer,
+                  rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         lane = Int32(cute.arch.thread_idx()[0])
         pair = Int64(lane)
         angle = Float32(positions[Int64(row)]) * Float32(inv_freq[pair])
@@ -444,15 +632,43 @@ class _DraftProducer:
         self.rotary = _DraftRotary(g)
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, kv_slots: cute.Pointer, positions: cute.Pointer,
+                inv_freq: cute.Pointer, w_qkv_a: cute.Pointer, q_a_norm: cute.Pointer,
+                kv_a_norm: cute.Pointer, w_q_b: cute.Pointer, w_uk: cute.Pointer,
+                kv_cache: cute.Pointer, query: cute.Pointer, q_resid: cute.Pointer,
+                scratch: cute.Pointer, rotary_factor: Float32, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        self.producer._launch(x, kv_slots, w_qkv_a, q_a_norm, kv_a_norm, w_q_b, w_uk,
+                              kv_cache, query, q_resid, scratch, rows, stream,
+                              live_rows_ptr=live_rows_ptr)
+        qkv = cute.recast_ptr(scratch, dtype=BFloat16)
+        self.rotary._launch(query, kv_cache, kv_slots, positions, inv_freq, rotary_factor,
+                            rows, stream, qkv=qkv, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, positions: cute.Pointer,
                  inv_freq: cute.Pointer, w_qkv_a: cute.Pointer, q_a_norm: cute.Pointer,
                  kv_a_norm: cute.Pointer, w_q_b: cute.Pointer, w_uk: cute.Pointer,
                  kv_cache: cute.Pointer, query: cute.Pointer, q_resid: cute.Pointer,
                  scratch: cute.Pointer, rotary_factor: Float32, rows: Int32, stream: cuda.CUstream):
-        self.producer(x, kv_slots, w_qkv_a, q_a_norm, kv_a_norm, w_q_b, w_uk,
-                      kv_cache, query, q_resid, scratch, rows, stream)
-        qkv = cute.recast_ptr(scratch, dtype=BFloat16)
-        self.rotary(query, kv_cache, kv_slots, positions, inv_freq, rotary_factor, rows, stream, qkv=qkv)
+        self._launch(x, kv_slots, positions, inv_freq, w_qkv_a, q_a_norm, kv_a_norm,
+                     w_q_b, w_uk, kv_cache, query, q_resid, scratch, rotary_factor, rows, stream)
+
+
+class _DraftProducerLive:
+    def __init__(self, inner: _DraftProducer):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, positions: cute.Pointer,
+                 inv_freq: cute.Pointer, w_qkv_a: cute.Pointer, q_a_norm: cute.Pointer,
+                 kv_a_norm: cute.Pointer, w_q_b: cute.Pointer, w_uk: cute.Pointer,
+                 kv_cache: cute.Pointer, query: cute.Pointer, q_resid: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rotary_factor: Float32,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(x, kv_slots, positions, inv_freq, w_qkv_a, q_a_norm, kv_a_norm,
+                           w_q_b, w_uk, kv_cache, query, q_resid, scratch, rotary_factor,
+                           rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _DraftOutput:
@@ -462,11 +678,28 @@ class _DraftOutput:
         self.o = glm_projection(g.hidden, g.heads * 128)
 
     @cute.jit
+    def _launch(self, attn: cute.Pointer, w_uv: cute.Pointer, w_o: cute.Pointer,
+                out: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        values = cute.recast_ptr(scratch, dtype=BFloat16)
+        self.uv(attn, w_uv, values, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.o(values, w_o, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, attn: cute.Pointer, w_uv: cute.Pointer, w_o: cute.Pointer,
                  out: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        values = cute.recast_ptr(scratch, dtype=BFloat16)
-        self.uv(attn, w_uv, values, rows, stream)
-        self.o(values, w_o, out, rows, stream)
+        self._launch(attn, w_uv, w_o, out, scratch, rows, stream)
+
+
+class _DraftOutputLive:
+    def __init__(self, inner: _DraftOutput):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, attn: cute.Pointer, w_uv: cute.Pointer, w_o: cute.Pointer,
+                 out: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(attn, w_uv, w_o, out, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _DraftProducerFp8:
@@ -486,21 +719,52 @@ class _DraftProducerFp8:
         self.rotary = _DraftRotary(g)
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, kv_slots: cute.Pointer, positions: cute.Pointer,
+                inv_freq: cute.Pointer, w_qkv_a: cute.Pointer, s_qkv_a: cute.Pointer,
+                q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer, w_q_b: cute.Pointer,
+                s_q_b: cute.Pointer, w_uk: cute.Pointer, s_uk: cute.Pointer,
+                kv_cache: cute.Pointer, query: cute.Pointer, q_resid: cute.Pointer,
+                scratch: cute.Pointer, rotary_factor: Float32, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        qkv = cute.recast_ptr(scratch, dtype=BFloat16)
+        q = cute.make_ptr(BFloat16, Int64(scratch.toint()) + _offset(Int64(rows) * Int64(self.g.qkv_a_width * 2)),
+                          cute.AddressSpace.gmem, assumed_align=16)
+        self.qkv(x, w_qkv_a, s_qkv_a, qkv, rows, Int32(64), Int64(0), stream, live_rows_ptr=live_rows_ptr)
+        self.norm._launch(qkv, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache, rows, stream,
+                          live_rows_ptr=live_rows_ptr)
+        self.q_b(q_resid, w_q_b, s_q_b, q, rows, Int32(64), Int64(0), stream, live_rows_ptr=live_rows_ptr)
+        self.uk(q, w_uk, s_uk, query, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.tail._launch(q, query, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.rotary._launch(query, kv_cache, kv_slots, positions, inv_freq, rotary_factor,
+                            rows, stream, qkv=qkv, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, positions: cute.Pointer,
                  inv_freq: cute.Pointer, w_qkv_a: cute.Pointer, s_qkv_a: cute.Pointer,
                  q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer, w_q_b: cute.Pointer,
                  s_q_b: cute.Pointer, w_uk: cute.Pointer, s_uk: cute.Pointer,
                  kv_cache: cute.Pointer, query: cute.Pointer, q_resid: cute.Pointer,
                  scratch: cute.Pointer, rotary_factor: Float32, rows: Int32, stream: cuda.CUstream):
-        qkv = cute.recast_ptr(scratch, dtype=BFloat16)
-        q = cute.make_ptr(BFloat16, Int64(scratch.toint()) + _offset(Int64(rows) * Int64(self.g.qkv_a_width * 2)),
-                          cute.AddressSpace.gmem, assumed_align=16)
-        self.qkv(x, w_qkv_a, s_qkv_a, qkv, rows, Int32(64), Int64(0), stream)
-        self.norm(qkv, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache, rows, stream)
-        self.q_b(q_resid, w_q_b, s_q_b, q, rows, Int32(64), Int64(0), stream)
-        self.uk(q, w_uk, s_uk, query, rows, stream)
-        self.tail(q, query, rows, stream)
-        self.rotary(query, kv_cache, kv_slots, positions, inv_freq, rotary_factor, rows, stream, qkv=qkv)
+        self._launch(x, kv_slots, positions, inv_freq, w_qkv_a, s_qkv_a, q_a_norm, kv_a_norm,
+                     w_q_b, s_q_b, w_uk, s_uk, kv_cache, query, q_resid, scratch, rotary_factor,
+                     rows, stream)
+
+
+class _DraftProducerFp8Live:
+    def __init__(self, inner: _DraftProducerFp8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, positions: cute.Pointer,
+                 inv_freq: cute.Pointer, w_qkv_a: cute.Pointer, s_qkv_a: cute.Pointer,
+                 q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer, w_q_b: cute.Pointer,
+                 s_q_b: cute.Pointer, w_uk: cute.Pointer, s_uk: cute.Pointer,
+                 kv_cache: cute.Pointer, query: cute.Pointer, q_resid: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rotary_factor: Float32,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(x, kv_slots, positions, inv_freq, w_qkv_a, s_qkv_a, q_a_norm, kv_a_norm,
+                           w_q_b, s_q_b, w_uk, s_uk, kv_cache, query, q_resid, scratch, rotary_factor,
+                           rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _DraftOutputFp8:
@@ -514,39 +778,596 @@ class _DraftOutputFp8:
         self.o = Fp8Projection(g.hidden, g.heads * 128, row_scales=True)
 
     @cute.jit
+    def _launch(self, attn: cute.Pointer, w_uv: cute.Pointer, s_uv: cute.Pointer,
+                w_o: cute.Pointer, s_o: cute.Pointer, out: cute.Pointer,
+                scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        values = cute.recast_ptr(scratch, dtype=BFloat16)
+        self.uv(attn, w_uv, s_uv, values, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.o(values, w_o, s_o, out, rows, Int32(64), Int64(0), stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, attn: cute.Pointer, w_uv: cute.Pointer, s_uv: cute.Pointer,
                  w_o: cute.Pointer, s_o: cute.Pointer, out: cute.Pointer,
                  scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        values = cute.recast_ptr(scratch, dtype=BFloat16)
-        self.uv(attn, w_uv, s_uv, values, rows, stream)
-        self.o(values, w_o, s_o, out, rows, Int32(64), Int64(0), stream)
+        self._launch(attn, w_uv, s_uv, w_o, s_o, out, scratch, rows, stream)
+
+
+class _DraftOutputFp8Live:
+    def __init__(self, inner: _DraftOutputFp8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, attn: cute.Pointer, w_uv: cute.Pointer, s_uv: cute.Pointer,
+                 w_o: cute.Pointer, s_o: cute.Pointer, out: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner._launch(attn, w_uv, s_uv, w_o, s_o, out, scratch, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
 
 
 class _Output:
-    def __init__(self, g, wide_capacity: int = 0):
+    def __init__(self, g, wide_capacity: int = 0, *, live_rows: bool = False):
         self.g = g
         self.uv = BatchedBf16Gemm(n=128, k=512, batch=g.heads, a_row=g.heads * 512,
                                    a_batch=512, o_row=g.heads * 128, o_batch=128)
         self.gate_proj = glm_projection(g.heads * 128, g.hidden,
                                         **_wide(g.heads * 128, g.hidden, wide_capacity))
-        self.gate_mul = Qwen4GateMul(g.heads * 128)
+        self.gate_mul = _KimiGateMulLive(g.heads * 128) if live_rows else Qwen4GateMul(g.heads * 128)
         self.o = glm_projection(g.hidden, g.heads * 128, **_wide(g.hidden, g.heads * 128, wide_capacity))
+
+    @cute.jit
+    def _launch(self, attn: cute.Pointer, x: cute.Pointer, w_uv: cute.Pointer,
+                w_g: cute.Pointer, w_o: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        values = cute.recast_ptr(scratch, dtype=BFloat16)
+        gates = cute.make_ptr(BFloat16, Int64(scratch.toint()) + _offset(Int64(rows) * Int64(self.g.heads * 128 * 2)),
+                              cute.AddressSpace.gmem, assumed_align=16)
+        self.uv(attn, w_uv, values, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.gate_proj(x, w_g, gates, rows, stream, live_rows_ptr=live_rows_ptr)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.gate_mul(values, gates, values, rows, stream)
+        else:
+            self.gate_mul(values, gates, values, rows, stream, live_rows_ptr)
+        self.o(values, w_o, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def __call__(self, attn: cute.Pointer, x: cute.Pointer, w_uv: cute.Pointer,
                  w_g: cute.Pointer, w_o: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        values = cute.recast_ptr(scratch, dtype=BFloat16)
-        gates = cute.make_ptr(BFloat16, Int64(scratch.toint()) + _offset(Int64(rows) * Int64(self.g.heads * 128 * 2)),
-                              cute.AddressSpace.gmem, assumed_align=16)
-        self.uv(attn, w_uv, values, rows, stream)
-        self.gate_proj(x, w_g, gates, rows, stream)
-        self.gate_mul(values, gates, values, rows, stream)
-        self.o(values, w_o, out, rows, stream)
+        self._launch(attn, x, w_uv, w_g, w_o, out, scratch, rows, stream)
+
+
+class _OutputLive:
+    def __init__(self, inner: _Output):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, attn: cute.Pointer, x: cute.Pointer, w_uv: cute.Pointer,
+                 w_g: cute.Pointer, w_o: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(attn, x, w_uv, w_g, w_o, out, scratch, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
+class _LiveDenseMlaForwardKernel(DenseMlaForwardKernel):
+    """Query-tile-1 live-row-bounded specialization of ``DenseMlaForwardKernel``."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        if self.query_tile != 1:
+            raise ValueError("live_rows dense MLA forward requires query_tile == 1")
+
+    @cute.jit
+    def __call__(
+        self,
+        q_bytes: cute.Tensor,
+        cache_bytes: cute.Tensor,
+        page_table: cute.Tensor,
+        cache_seqlens: cute.Tensor,
+        cu_seqlens_q: cute.Tensor,
+        output: cute.Tensor,
+        final_lse: cute.Tensor,
+        partial_output: cute.Tensor,
+        partial_lse: cute.Tensor,
+        kv_scale: cute.Tensor,
+        q_scale: cute.Tensor,
+        sm_scale_log2: Float32,
+        q_stride_row_bytes: Int64,
+        q_stride_head_bytes: Int64,
+        page_stride_bytes: Int64,
+        cache_record_stride_bytes: Int64,
+        page_table_stride: Int64,
+        total_q: Int32,
+        batch: Int32,
+        active_splits,
+        total_rows: Int32,
+        row_offset: Int32,
+        live_rows_ptr: cute.Pointer,
+        stream: cuda.CUstream,
+    ):
+        self.live_kernel(
+            q_bytes,
+            cache_bytes,
+            page_table,
+            cache_seqlens,
+            cu_seqlens_q,
+            output,
+            final_lse,
+            partial_output,
+            partial_lse,
+            kv_scale,
+            q_scale,
+            sm_scale_log2,
+            q_stride_row_bytes,
+            q_stride_head_bytes,
+            page_stride_bytes,
+            cache_record_stride_bytes,
+            page_table_stride,
+            total_q,
+            batch,
+            active_splits,
+            total_rows,
+            row_offset,
+            live_rows_ptr,
+        ).launch(
+            grid=(total_q, self.head_tiles, self.num_splits if self.device_splits else active_splits),
+            block=[self.block_threads, 1, 1],
+            min_blocks_per_mp=1,
+            stream=stream,
+        )
+
+    @cute.kernel
+    def live_kernel(
+        self,
+        q_bytes: cute.Tensor,
+        cache_bytes: cute.Tensor,
+        page_table: cute.Tensor,
+        cache_seqlens: cute.Tensor,
+        cu_seqlens_q: cute.Tensor,
+        output: cute.Tensor,
+        final_lse: cute.Tensor,
+        partial_output: cute.Tensor,
+        partial_lse: cute.Tensor,
+        kv_scale: cute.Tensor,
+        q_scale: cute.Tensor,
+        sm_scale_log2: Float32,
+        q_stride_row_bytes: Int64,
+        q_stride_head_bytes: Int64,
+        page_stride_bytes: Int64,
+        cache_record_stride_bytes: Int64,
+        page_table_stride: Int64,
+        total_q: Int32,
+        batch: Int32,
+        active_splits,
+        total_rows: Int32,
+        row_offset: Int32,
+        live_rows_ptr: cute.Pointer,
+    ):
+        query_tile_index, head_tile, split = cute.arch.block_idx()
+        query_tile_index = Int32(query_tile_index)
+        head_tile = Int32(head_tile)
+        split = Int32(split)
+        if row_offset + query_tile_index >= load_live_rows(total_rows, live_rows_ptr):
+            exit_thread()
+        if cutlass.const_expr(self.device_splits):
+            active_splits = Int32(active_splits[0])
+            if active_splits < Int32(2) or active_splits > Int32(self.num_splits) or split >= active_splits:
+                exit_thread()
+        tid = Int32(cute.arch.thread_idx()[0])
+        lane = cute.arch.lane_idx()
+        warp = tid >> Int32(5)
+        head_base = head_tile * Int32(self.heads_per_tile)
+
+        request = Int32(0)
+        query_start = query_tile_index
+        if cutlass.const_expr(self.singleton_requests):
+            request = query_tile_index
+        else:
+            lower = Int32(0)
+            upper = batch
+            while lower + Int32(1) < upper:
+                middle = (lower + upper) // Int32(2)
+                if query_start >= Int32(cu_seqlens_q[middle]):
+                    lower = middle
+                else:
+                    upper = middle
+            request = lower
+        if cutlass.const_expr(self.singleton_requests):
+            query_begin = request
+            query_end = request + Int32(1)
+        else:
+            query_begin = Int32(cu_seqlens_q[request])
+            query_end = Int32(cu_seqlens_q[request + Int32(1)])
+        query_length = query_end - query_begin
+        if cutlass.const_expr(self.explicit_intervals):
+            cache_length = Int32(cache_seqlens[request * Int32(2) + Int32(1)])
+        else:
+            cache_length = Int32(cache_seqlens[request])
+
+        tile_local_query = query_start - query_begin
+        causal_end = cache_length - query_length + tile_local_query + Int32(1)
+        if causal_end < Int32(0):
+            causal_end = Int32(0)
+        if causal_end > cache_length:
+            causal_end = cache_length
+
+        first_valid_chunk = Int32(0)
+        visible_chunks_end = causal_end
+        if cutlass.const_expr(self.window_size is not None):
+            visible_chunks_begin = causal_end - Int32(self.window_size)
+            if cutlass.const_expr(self.block_window):
+                visible_chunks_begin = cache_length - query_length - Int32(self.window_size)
+            if visible_chunks_begin < Int32(0):
+                visible_chunks_begin = Int32(0)
+            first_valid_chunk = visible_chunks_begin // Int32(self.candidates_per_chunk)
+        if cutlass.const_expr(self.noncausal_block):
+            visible_chunks_end = cache_length
+        if cutlass.const_expr(self.explicit_intervals):
+            first_valid_chunk = Int32(cache_seqlens[request * Int32(2)]) // Int32(self.candidates_per_chunk)
+            visible_chunks_end = cache_length
+        valid_chunks = (visible_chunks_end + Int32(self.candidates_per_chunk - 1)) // Int32(self.candidates_per_chunk)
+        if cutlass.const_expr(self.dynamic_split_chunks):
+            chunks_per_split = (valid_chunks - first_valid_chunk + active_splits - Int32(1)) // active_splits
+            split_first_chunk = first_valid_chunk + split * chunks_per_split
+            split_last_chunk = split_first_chunk + chunks_per_split
+        else:
+            split_first_chunk = first_valid_chunk + split * Int32(self.chunks_per_split)
+            split_last_chunk = split_first_chunk + Int32(self.chunks_per_split)
+        if split_last_chunk > valid_chunks:
+            split_last_chunk = valid_chunks
+        active_chunks = split_last_chunk - split_first_chunk
+        if active_chunks < Int32(0):
+            active_chunks = Int32(0)
+
+        if active_chunks == Int32(0):
+            entry = tid
+            while entry < Int32(self.heads_per_tile):
+                if query_start < total_q and head_base + entry < Int32(self.num_heads):
+                    if cutlass.const_expr(self.num_splits > 1):
+                        if active_splits > Int32(1):
+                            partial_lse[query_start, head_base + entry, split] = Float32(-Float32.inf)
+                        else:
+                            final_lse[query_start, head_base + entry] = Float32(-Float32.inf)
+                    else:
+                        final_lse[query_start, head_base + entry] = Float32(-Float32.inf)
+                entry += Int32(self.block_threads)
+            exit_thread()
+
+        smem = utils.SmemAllocator()
+        storage = smem.allocate(get_shared_storage_cls(self.layout))
+        q_smem_addr = shared_ptr_to_u32(storage.q.data_ptr())
+        kv_smem_addr = shared_ptr_to_u32(storage.kv.data_ptr())
+        reduce_smem_addr = shared_ptr_to_u32(storage.reduce.data_ptr())
+        weight_scale_smem_addr = shared_ptr_to_u32(storage.weight_scale.data_ptr())
+        weight_smem_addr = shared_ptr_to_u32(storage.weight.data_ptr())
+        mbar_base = storage.mbar.data_ptr()
+
+        if tid == Int32(0):
+            for stage in cutlass.range_constexpr(self.kv_stages):
+                cute.arch.mbarrier_init(
+                    mbar_base + stage,
+                    Int32(self.io_threads if self.compact_mla_record else 1),
+                )
+                cute.arch.mbarrier_init(
+                    mbar_base + Int32(self.kv_stages + stage),
+                    Int32(1),
+                )
+        cute.arch.barrier()
+
+        if warp >= Int32(self.math_warps):
+            io_warp = warp - Int32(self.math_warps)
+            io_lane = lane
+            producer_phase = Int32(1)
+            producer_index = Int32(0)
+            kv_buffer_bytes = Int32(self.candidates_per_chunk * self.layout.record_stride_bytes)
+            row_table_offset = Int64(0)
+            zero_source = Int64(0)
+            if cutlass.const_expr(self.compact_mla_record):
+                row_table_offset = request.to(Int64) * page_table_stride
+                zero_physical = Int32(page_table[row_table_offset])
+                zero_source = get_ptr_as_int64(
+                    cache_bytes, zero_physical.to(Int64) * page_stride_bytes
+                )
+            for local_chunk in cutlass.range(active_chunks, unroll=1):
+                chunk = split_first_chunk + Int32(local_chunk)
+                token_begin = chunk * Int32(self.candidates_per_chunk)
+                buffer = Int32(0)
+                if cutlass.const_expr(self.kv_stages > 1):
+                    buffer = Int32(local_chunk) % Int32(self.kv_stages)
+                if cutlass.const_expr(self.ds_mla_record):
+                    issue_ds_mla_page_gather_pipelined(
+                        cache_bytes,
+                        page_table,
+                        kv_smem_addr + buffer * kv_buffer_bytes,
+                        mbar_base + Int32(self.kv_stages) + producer_index,
+                        producer_phase,
+                        mbar_base + buffer,
+                        row_table_offset,
+                        zero_source,
+                        token_begin,
+                        cache_length,
+                        io_warp,
+                        io_lane,
+                        page_stride_bytes,
+                        cache_record_stride_bytes,
+                        page_size=self.page_size,
+                        record_stride_bytes=self.layout.record_stride_bytes,
+                        candidates_per_chunk=self.candidates_per_chunk,
+                        io_warps=self.io_warps,
+                    )
+                elif cutlass.const_expr(self.int_mla_record):
+                    issue_int_mla_page_gather_pipelined(
+                        cache_bytes,
+                        page_table,
+                        kv_smem_addr + buffer * kv_buffer_bytes,
+                        mbar_base + Int32(self.kv_stages) + producer_index,
+                        producer_phase,
+                        mbar_base + buffer,
+                        row_table_offset,
+                        zero_source,
+                        token_begin,
+                        cache_length,
+                        io_warp,
+                        io_lane,
+                        page_stride_bytes,
+                        cache_record_stride_bytes,
+                        page_size=self.page_size,
+                        record_stride_bytes=self.layout.record_stride_bytes,
+                        candidates_per_chunk=self.candidates_per_chunk,
+                        io_warps=self.io_warps,
+                        kv_layout=self.kv_record_layout,
+                    )
+                else:
+                    cute.arch.mbarrier_wait(
+                        mbar_base + Int32(self.kv_stages) + producer_index,
+                        phase=producer_phase,
+                    )
+                    issue_dense_page_gather(
+                        cache_bytes,
+                        page_table,
+                        kv_smem_addr + buffer * kv_buffer_bytes,
+                        mbar_base + buffer,
+                        request,
+                        token_begin,
+                        cache_length,
+                        io_lane,
+                        page_stride_bytes,
+                        cache_record_stride_bytes,
+                        page_table_stride,
+                        page_size=self.page_size,
+                        record_bytes=self.layout.record_bytes,
+                        record_stride_bytes=self.layout.record_stride_bytes,
+                        candidates_per_chunk=self.candidates_per_chunk,
+                        io_threads=32,
+                    )
+                producer_index += Int32(1)
+                if producer_index == Int32(self.kv_stages):
+                    producer_index = Int32(0)
+                    producer_phase ^= Int32(1)
+        else:
+            stage_absorbed_query(
+                q_bytes,
+                q_smem_addr,
+                query_start,
+                head_base,
+                total_q,
+                tid,
+                q_stride_row_bytes,
+                q_stride_head_bytes,
+                num_heads=self.num_heads,
+                query_tile=1,
+                heads_per_tile=self.heads_per_tile,
+                record_bytes=self.layout.record_bytes,
+                record_stride_bytes=self.layout.record_stride_bytes,
+                math_threads=self.math_threads,
+            )
+            local_warp = warp
+            local_tid = local_warp * Int32(32) + lane
+            query_row = query_start
+            query_valid = Int32(1)
+            if query_row >= total_q or query_row < query_begin or query_row >= query_end:
+                query_valid = Int32(0)
+            local_query = query_row - query_begin
+            visible_end = cache_length - query_length + local_query + Int32(1)
+            if visible_end < Int32(0):
+                visible_end = Int32(0)
+            if visible_end > cache_length:
+                visible_end = cache_length
+            visible_begin = Int32(0)
+            if cutlass.const_expr(self.window_size is not None):
+                visible_begin = visible_end - Int32(self.window_size)
+                if cutlass.const_expr(self.block_window):
+                    visible_begin = cache_length - query_length - Int32(self.window_size)
+                if visible_begin < Int32(0):
+                    visible_begin = Int32(0)
+            if cutlass.const_expr(self.noncausal_block):
+                block_begin = cache_length - query_length
+                if visible_begin > block_begin:
+                    visible_begin = block_begin
+                visible_end = cache_length
+            if cutlass.const_expr(self.explicit_intervals):
+                visible_begin = Int32(cache_seqlens[request * Int32(2)])
+                visible_end = cache_length
+
+            score_scale = sm_scale_log2
+            value_scale = Float32(1.0)
+            if cutlass.const_expr(self.fp8):
+                value_scale = Float32(kv_scale[Int32(0)])
+                score_scale = score_scale * value_scale * Float32(q_scale[Int32(0)])
+
+            reduce_max_addr = reduce_smem_addr
+            reduce_sum_addr = reduce_smem_addr + Int32(self.math_warps_per_query * self.heads_per_tile * 4)
+            self._run_math_group(
+                q_smem_addr,
+                kv_smem_addr,
+                reduce_max_addr,
+                reduce_sum_addr,
+                weight_scale_smem_addr,
+                weight_smem_addr,
+                mbar_base,
+                active_chunks,
+                split_first_chunk,
+                visible_begin,
+                visible_end,
+                query_row,
+                head_base,
+                split,
+                active_splits,
+                local_warp,
+                lane,
+                local_tid,
+                query_valid,
+                score_scale,
+                value_scale,
+                output,
+                final_lse,
+                partial_output,
+                partial_lse,
+                barrier_id=2,
+            )
+
+
+class _LiveDenseMlaMergeKernel(DenseMlaMergeKernel):
+    """Live-row-bounded specialization of ``DenseMlaMergeKernel``."""
+
+    @cute.jit
+    def __call__(
+        self,
+        partial_output: cute.Tensor,
+        partial_lse: cute.Tensor,
+        output: cute.Tensor,
+        final_lse: cute.Tensor,
+        active_splits: Int32,
+        total_rows: Int32,
+        row_offset: Int32,
+        live_rows_ptr: cute.Pointer,
+        stream: cuda.CUstream,
+    ):
+        self.live_kernel(
+            partial_output,
+            partial_lse,
+            output,
+            final_lse,
+            active_splits,
+            total_rows,
+            row_offset,
+            live_rows_ptr,
+        ).launch(
+            grid=(output.shape[0], output.shape[1], 1),
+            block=[128, 1, 1],
+            stream=stream,
+        )
+
+    @cute.kernel
+    def live_kernel(
+        self,
+        partial_output: cute.Tensor,
+        partial_lse: cute.Tensor,
+        output: cute.Tensor,
+        final_lse: cute.Tensor,
+        active_splits: Int32,
+        total_rows: Int32,
+        row_offset: Int32,
+        live_rows_ptr: cute.Pointer,
+    ):
+        query, head, _ = cute.arch.block_idx()
+        query = Int32(query)
+        head = Int32(head)
+        if row_offset + query >= load_live_rows(total_rows, live_rows_ptr):
+            exit_thread()
+        thread, _, _ = cute.arch.thread_idx()
+        lane = cute.arch.lane_idx()
+        thread = Int32(thread)
+        warp = thread >> Int32(5)
+        dimension = thread * Int32(4)
+
+        smem = utils.SmemAllocator()
+        storage = smem.allocate(self._get_shared_storage_cls())
+        split_weight = storage.weight.get_tensor(
+            cute.make_layout((self.num_splits,), stride=(1,))
+        )
+        inverse_storage = storage.inverse.get_tensor(
+            cute.make_layout((1,), stride=(1,))
+        )
+
+        if warp == Int32(0):
+            merged_max = Float32(-Float32.inf)
+            split = lane
+            while split < active_splits:
+                part_lse = Float32(partial_lse[query, head, split])
+                if part_lse > merged_max:
+                    merged_max = part_lse
+                split += Int32(32)
+
+            for offset in (16, 8, 4, 2, 1):
+                other_max = cute.arch.shuffle_sync_bfly(merged_max, offset=offset)
+                if other_max > merged_max:
+                    merged_max = other_max
+
+            merged_sum = Float32(0.0)
+            split = lane
+            while split < active_splits:
+                part_lse = Float32(partial_lse[query, head, split])
+                weight = Float32(0.0)
+                if part_lse != Float32(-Float32.inf):
+                    weight = exp2_approx(part_lse - merged_max)
+                split_weight[split] = weight
+                merged_sum += weight
+                split += Int32(32)
+
+            for offset in (16, 8, 4, 2, 1):
+                merged_sum += cute.arch.shuffle_sync_bfly(merged_sum, offset=offset)
+
+            if lane == Int32(0):
+                inverse = Float32(0.0)
+                lse = Float32(-Float32.inf)
+                if merged_sum > Float32(0.0):
+                    inverse = Float32(1.0) / merged_sum
+                    lse = (merged_max + log2_approx(merged_sum)) * Float32(0.6931471805599453)
+                inverse_storage[0] = inverse
+                final_lse[query, head] = lse
+
+        cute.arch.barrier()
+
+        while dimension < Int32(self.value_dim):
+            accumulator = cute.make_rmem_tensor(4, Float32)
+            for idx in cutlass.range_constexpr(4):
+                accumulator[idx] = Float32(0.0)
+
+            split = Int32(0)
+            while split < active_splits:
+                weight = Float32(split_weight[split])
+                if weight > Float32(0.0):
+                    partial_offset = (
+                        (Int64(query) * Int64(partial_output.shape[1]) + Int64(head))
+                        * Int64(self.num_splits)
+                        + Int64(split)
+                    ) * Int64(self.value_dim) + Int64(dimension)
+                    packed0, packed1 = ld_global_v2_u32(
+                        get_ptr_as_int64(partial_output, partial_offset)
+                    )
+                    value0, value1 = bfloat2_to_float2_scaled(packed0, weight)
+                    value2, value3 = bfloat2_to_float2_scaled(packed1, weight)
+                    accumulator[0] += value0
+                    accumulator[1] += value1
+                    accumulator[2] += value2
+                    accumulator[3] += value3
+                split += Int32(1)
+
+            inverse = Float32(inverse_storage[0])
+            output_offset = cute.crd2idx((query, head, dimension), output.layout)
+            st_global_v2_u32(
+                get_ptr_as_int64(output, output_offset),
+                pack_f32x2_to_bfloat2(accumulator[0] * inverse, accumulator[1] * inverse),
+                pack_f32x2_to_bfloat2(accumulator[2] * inverse, accumulator[3] * inverse),
+            )
+            dimension += Int32(128 * 4)
 
 
 class _Attention:
-    def __init__(self, g, rows, max_context, mode, *, page_size=64, singleton_requests=False):
+    def __init__(self, g, rows, max_context, mode, *, page_size=64, singleton_requests=False,
+                 live_rows: bool = False):
         self.g = g
         self.page_size = int(page_size)
         self.layout = attention_layout(g, rows, max_context=max_context, mode=mode)
@@ -555,7 +1376,9 @@ class _Attention:
         # one gathered KV window across all of its query rows.
         self.smem = dense_mla_layout(g, rows, mode=mode)
         kv_lay = _kv_cache_layout(g.kv_cache)
-        self.forward = DenseMlaForwardKernel(layout=self.smem,
+        forward_cls = _LiveDenseMlaForwardKernel if live_rows else DenseMlaForwardKernel
+        merge_cls = _LiveDenseMlaMergeKernel if live_rows else DenseMlaMergeKernel
+        self.forward = forward_cls(layout=self.smem,
             page_size=self.page_size, num_heads=g.heads, num_splits=self.splits,
             chunks_per_split=self.layout["chunks_per_split"],
             query_tile=self.smem.query_tile, fp8=False,
@@ -565,7 +1388,18 @@ class _Attention:
             ds_mla_record=(kv_lay.content_fmt == "fp8"),
             kv_record_layout=(kv_lay if kv_lay.content_fmt in ("i8", "i4") else None),
             singleton_requests=singleton_requests)
-        self.merge = DenseMlaMergeKernel(num_splits=self.splits, value_dim=512) if self.splits > 1 else None
+        self.merge = merge_cls(num_splits=self.splits, value_dim=512) if self.splits > 1 else None
+
+    @cute.jit
+    def _launch(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
+                cache_seqlens: cute.Pointer, cu_seqlens_q: cute.Pointer, attn: cute.Pointer,
+                lse: cute.Pointer, scratch: cute.Pointer, rows: Int32, batch: Int32,
+                page_table_width: Int64, active_splits: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        self.run_attention(query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
+            attn, lse, scratch, rows, batch, page_table_width, active_splits,
+            Float32(self.g.softmax_scale * math.log2(math.e)), stream,
+            total_rows=rows, row_offset=Int32(0), live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
@@ -581,7 +1415,9 @@ class _Attention:
                       cache_seqlens: cute.Pointer, cu_seqlens_q: cute.Pointer, attn: cute.Pointer,
                       lse: cute.Pointer, scratch: cute.Pointer, rows: Int32, batch: Int32,
                       page_table_width: Int64, active_splits: Int32, score_scale_log2: Float32,
-                      stream: cuda.CUstream):
+                      stream: cuda.CUstream, total_rows: Int32 | None = None,
+                      row_offset: Int32 | None = None,
+                      live_rows_ptr: cute.Pointer | None = None):
         g = self.g
         q = cute.make_tensor(cute.recast_ptr(query, dtype=cutlass.Uint8), cute.make_layout((1,)))
         kv = cute.make_tensor(cute.recast_ptr(kv_cache, dtype=cutlass.Uint8), cute.make_layout((1,)))
@@ -598,15 +1434,51 @@ class _Attention:
             pl = cute.make_tensor(pl_ptr, cute.make_layout((rows, g.heads, self.splits), stride=(g.heads * self.splits, self.splits, 1)))
         else:
             po, pl = out, lse_out
-        self.forward(q, kv, table, lengths, cu, out, lse_out, po, pl, lse_out, lse_out,
-            score_scale_log2, Int64(g.heads * 576 * 2), Int64(576 * 2),
-            Int64(self.page_size * g.record_bytes), Int64(g.record_bytes), page_table_width, rows, batch, active_splits, stream)
-        if cutlass.const_expr(self.splits > 1):
-            if active_splits > Int32(1):
-                self.merge(po, pl, out, lse_out, active_splits, stream)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.forward(q, kv, table, lengths, cu, out, lse_out, po, pl, lse_out, lse_out,
+                score_scale_log2, Int64(g.heads * 576 * 2), Int64(576 * 2),
+                Int64(self.page_size * g.record_bytes), Int64(g.record_bytes), page_table_width, rows, batch, active_splits, stream)
+            if cutlass.const_expr(self.splits > 1):
+                if active_splits > Int32(1):
+                    self.merge(po, pl, out, lse_out, active_splits, stream)
+        else:
+            self.forward(q, kv, table, lengths, cu, out, lse_out, po, pl, lse_out, lse_out,
+                score_scale_log2, Int64(g.heads * 576 * 2), Int64(576 * 2),
+                Int64(self.page_size * g.record_bytes), Int64(g.record_bytes), page_table_width,
+                rows, batch, active_splits, total_rows, row_offset, live_rows_ptr, stream)
+            if cutlass.const_expr(self.splits > 1):
+                if active_splits > Int32(1):
+                    self.merge(po, pl, out, lse_out, active_splits, total_rows, row_offset,
+                               live_rows_ptr, stream)
+
+
+class _AttentionLive:
+    def __init__(self, inner: _Attention):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
+                 cache_seqlens: cute.Pointer, cu_seqlens_q: cute.Pointer, attn: cute.Pointer,
+                 lse: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, batch: Int32, page_table_width: Int64, active_splits: Int32,
+                 stream: cuda.CUstream):
+        self.inner._launch(query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
+                           attn, lse, scratch, rows, batch, page_table_width, active_splits,
+                           stream, live_rows_ptr=live_rows_ptr)
 
 
 class _DraftAttention(_Attention):
+    @cute.jit
+    def _launch(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
+                cache_seqlens: cute.Pointer, cu_seqlens_q: cute.Pointer, attn: cute.Pointer,
+                lse: cute.Pointer, scratch: cute.Pointer, rows: Int32, batch: Int32,
+                page_table_width: Int64, active_splits: Int32, attention_scale: Float32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        self.run_attention(query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
+            attn, lse, scratch, rows, batch, page_table_width, active_splits,
+            attention_scale * Float32(math.log2(math.e)), stream,
+            total_rows=rows, row_offset=Int32(0), live_rows_ptr=live_rows_ptr)
+
     @cute.jit
     def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
                  cache_seqlens: cute.Pointer, cu_seqlens_q: cute.Pointer, attn: cute.Pointer,
@@ -618,10 +1490,25 @@ class _DraftAttention(_Attention):
             attention_scale * Float32(math.log2(math.e)), stream)
 
 
-def compile_mla_draft_producer_aot(g: MlaDraftGeometry, *, max_rows=64):
+class _DraftAttentionLive:
+    def __init__(self, inner: _DraftAttention):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
+                 cache_seqlens: cute.Pointer, cu_seqlens_q: cute.Pointer, attn: cute.Pointer,
+                 lse: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, batch: Int32, page_table_width: Int64, active_splits: Int32,
+                 attention_scale: Float32, stream: cuda.CUstream):
+        self.inner._launch(query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
+                           attn, lse, scratch, rows, batch, page_table_width, active_splits,
+                           attention_scale, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_mla_draft_producer_aot(g: MlaDraftGeometry, *, max_rows=64, live_rows: bool = False):
     if not isinstance(g, MlaDraftGeometry):
         raise TypeError("MLA draft requires MlaDraftGeometry")
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
         Operand("kv_slots", torch.int64, "[rows]", align=8),
         Operand("positions", torch.int64, "[rows]", align=8),
@@ -634,33 +1521,40 @@ def compile_mla_draft_producer_aot(g: MlaDraftGeometry, *, max_rows=64):
         _kv_cache_operand(g, "inout"),
         Operand("query", torch.bfloat16, f"[rows,{g.heads},576]", "out"),
         Operand("q_resid", torch.bfloat16, "[rows,1536]", "out"),
-        Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"))
-    return compile_program(_DraftProducer(g), name="mla_draft_producer", operands=operands,
-        scalars=(Scalar("rotary_factor", "float32"), Scalar("rows")), key=(g, max_rows),
+        Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch")), live_rows)
+    inner = _DraftProducer(g)
+    launch = _DraftProducerLive(inner) if live_rows else inner
+    return compile_program(launch, name="mla_draft_producer", operands=operands,
+        scalars=(Scalar("rotary_factor", "float32"), Scalar("rows")),
+        key=(g, max_rows) + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: producer_scratch_bytes(g, rows)},
-        geometry={**vars(g), "rotary_style": "interleaved", "rotary_dim": 64})
+        geometry={**vars(g), "rotary_style": "interleaved", "rotary_dim": 64,
+                  **({"live_rows": True} if live_rows else {})})
 
 
-def compile_mla_draft_output_aot(g: MlaDraftGeometry, *, max_rows=64):
+def compile_mla_draft_output_aot(g: MlaDraftGeometry, *, max_rows=64, live_rows: bool = False):
     if not isinstance(g, MlaDraftGeometry):
         raise TypeError("MLA draft requires MlaDraftGeometry")
-    operands = (
+    operands = with_live_rows((
         Operand("attn", torch.bfloat16, f"[rows,{g.heads},512]"),
         Operand("w_uv", torch.bfloat16, f"[{g.heads},128,512]"),
         Operand("w_o", torch.bfloat16, f"[{g.hidden},{g.heads * 128}]"),
         Operand("out", torch.bfloat16, f"[rows,{g.hidden}]", "out"),
-        Operand("scratch", torch.uint8, "[output_scratch_bytes]", "scratch"))
-    return compile_program(_DraftOutput(g), name="mla_draft_output", operands=operands,
-        scalars=(Scalar("rows"),), key=(g, max_rows),
+        Operand("scratch", torch.uint8, "[output_scratch_bytes]", "scratch")), live_rows)
+    inner = _DraftOutput(g)
+    launch = _DraftOutputLive(inner) if live_rows else inner
+    return compile_program(launch, name="mla_draft_output", operands=operands,
+        scalars=(Scalar("rows"),), key=(g, max_rows) + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: _align(rows * g.heads * 128 * 2)},
-        geometry={**vars(g), "output_gate": False})
+        geometry={**vars(g), "output_gate": False, **({"live_rows": True} if live_rows else {})})
 
 
-def compile_mla_draft_producer_fp8_weights_aot(g: MlaDraftGeometry, *, max_rows=64):
+def compile_mla_draft_producer_fp8_weights_aot(g: MlaDraftGeometry, *, max_rows=64,
+                                               live_rows: bool = False):
     """FP8 projection weights with row/K128 scales, batched UK row/K64 scales."""
     if not isinstance(g, MlaDraftGeometry):
         raise TypeError("MLA draft requires MlaDraftGeometry")
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
         Operand("kv_slots", torch.int64, "[rows]", align=8),
         Operand("positions", torch.int64, "[rows]", align=8),
@@ -676,38 +1570,48 @@ def compile_mla_draft_producer_fp8_weights_aot(g: MlaDraftGeometry, *, max_rows=
         _kv_cache_operand(g, "inout"),
         Operand("query", torch.bfloat16, f"[rows,{g.heads},576]", "out"),
         Operand("q_resid", torch.bfloat16, "[rows,1536]", "out"),
-        Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"))
-    return compile_program(_DraftProducerFp8(g), name="mla_draft_producer_fp8_weights", operands=operands,
-        scalars=(Scalar("rotary_factor", "float32"), Scalar("rows")), key=(g, max_rows, "fp8_weights"),
+        Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch")), live_rows)
+    inner = _DraftProducerFp8(g)
+    launch = _DraftProducerFp8Live(inner) if live_rows else inner
+    return compile_program(launch, name="mla_draft_producer_fp8_weights", operands=operands,
+        scalars=(Scalar("rotary_factor", "float32"), Scalar("rows")),
+        key=(g, max_rows, "fp8_weights") + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: producer_scratch_bytes(g, rows)},
         geometry={**vars(g), "rotary_style": "interleaved", "rotary_dim": 64,
-                  "weight_dtype": "fp8", "projection_scale_k": 128, "batched_scale_k": 64})
+                  "weight_dtype": "fp8", "projection_scale_k": 128, "batched_scale_k": 64,
+                  **({"live_rows": True} if live_rows else {})})
 
 
-def compile_mla_draft_output_fp8_weights_aot(g: MlaDraftGeometry, *, max_rows=64):
+def compile_mla_draft_output_fp8_weights_aot(g: MlaDraftGeometry, *, max_rows=64,
+                                             live_rows: bool = False):
     """FP8 UV/o projections; caller owns all values, scales and BF16 scratch."""
     if not isinstance(g, MlaDraftGeometry):
         raise TypeError("MLA draft requires MlaDraftGeometry")
-    operands = (
+    operands = with_live_rows((
         Operand("attn", torch.bfloat16, f"[rows,{g.heads},512]"),
         Operand("w_uv", torch.uint8, f"[{g.heads},128,512]"),
         Operand("s_uv", torch.float32, f"[{g.heads},128,8]"),
         Operand("w_o", torch.uint8, f"[{g.hidden},{g.heads * 128}]"),
         Operand("s_o", torch.float32, f"[{g.hidden},{g.heads}]"),
         Operand("out", torch.bfloat16, f"[rows,{g.hidden}]", "out"),
-        Operand("scratch", torch.uint8, "[output_scratch_bytes]", "scratch"))
-    return compile_program(_DraftOutputFp8(g), name="mla_draft_output_fp8_weights", operands=operands,
-        scalars=(Scalar("rows"),), key=(g, max_rows, "fp8_weights"),
+        Operand("scratch", torch.uint8, "[output_scratch_bytes]", "scratch")), live_rows)
+    inner = _DraftOutputFp8(g)
+    launch = _DraftOutputFp8Live(inner) if live_rows else inner
+    return compile_program(launch, name="mla_draft_output_fp8_weights", operands=operands,
+        scalars=(Scalar("rows"),),
+        key=(g, max_rows, "fp8_weights") + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: _align(rows * g.heads * 128 * 2)},
         geometry={**vars(g), "output_gate": False, "weight_dtype": "fp8",
-                  "projection_scale_k": 128, "batched_scale_k": 64})
+                  "projection_scale_k": 128, "batched_scale_k": 64,
+                  **({"live_rows": True} if live_rows else {})})
 
 
-def compile_mla_draft_attention_aot(g: MlaDraftGeometry, *, max_rows=64, max_context=1048576):
+def compile_mla_draft_attention_aot(g: MlaDraftGeometry, *, max_rows=64, max_context=1048576,
+                                    live_rows: bool = False):
     if not isinstance(g, MlaDraftGeometry):
         raise TypeError("MLA draft requires MlaDraftGeometry")
     layout = attention_layout(g, max_rows, max_context=max_context, mode="verify")
-    operands = (
+    operands = with_live_rows((
         Operand("query", torch.bfloat16, f"[rows,{g.heads},576]"),
         _kv_cache_operand(g),
         Operand("page_table", torch.int32, "[batch,page_table_width]", align=4),
@@ -715,27 +1619,32 @@ def compile_mla_draft_attention_aot(g: MlaDraftGeometry, *, max_rows=64, max_con
         Operand("cu_seqlens_q", torch.int32, "[batch+1]", align=4),
         Operand("attn", torch.bfloat16, f"[rows,{g.heads},512]", "out"),
         Operand("lse", torch.float32, f"[rows,{g.heads}]", "out"),
-        Operand("scratch", torch.uint8, "[attention_scratch_bytes]", "scratch"))
-    return compile_program(_DraftAttention(g, max_rows, max_context, "verify"), name="mla_draft_attention",
+        Operand("scratch", torch.uint8, "[attention_scratch_bytes]", "scratch")), live_rows)
+    inner = _DraftAttention(g, max_rows, max_context, "verify", live_rows=live_rows)
+    launch = _DraftAttentionLive(inner) if live_rows else inner
+    return compile_program(launch, name="mla_draft_attention",
         operands=operands,
         scalars=(Scalar("rows"), Scalar("batch"), Scalar("page_table_width", "int64"), Scalar("active_splits"),
                  Scalar("attention_scale", "float32")),
-        key=(g, max_rows, max_context),
+        key=(g, max_rows, max_context) + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: attention_layout(g, rows, max_context=max_context, mode="verify")["scratch_bytes"]},
         geometry={**vars(g), **layout, "noncausal_block": not isinstance(g, CausalMlaDraftGeometry),
-                  "max_context": max_context})
+                  "max_context": max_context, **({"live_rows": True} if live_rows else {})})
 
 
-def compile_kimi_mla_stock_qkv_aot(*, max_rows):
+def compile_kimi_mla_stock_qkv_aot(*, max_rows, live_rows: bool = False):
     """Joint BF16 Q/KV projection, independent of heads and KV record format."""
     g = KimiMlaGeometry()
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, "[rows,7168]"),
         Operand("w_qkv_a", torch.bfloat16, "[2112,7168]"),
-        Operand("qkv", torch.bfloat16, "[rows,2112]", "out"))
-    return compile_program(_ProducerQkv(g, max_rows), name="kimi_mla_stock_qkv", operands=operands,
-        scalars=(Scalar("rows"),), key=(max_rows,),
-        geometry={"hidden": 7168, "qkv_width": 2112, "max_rows": max_rows})
+        Operand("qkv", torch.bfloat16, "[rows,2112]", "out")), live_rows)
+    inner = _ProducerQkv(g, max_rows)
+    launch = _ProducerQkvLive(inner) if live_rows else inner
+    return compile_program(launch, name="kimi_mla_stock_qkv", operands=operands,
+        scalars=(Scalar("rows"),), key=(max_rows,) + (("live_rows",) if live_rows else ()),
+        geometry={"hidden": 7168, "qkv_width": 2112, "max_rows": max_rows,
+                  **({"live_rows": True} if live_rows else {})})
 
 
 def kimi_mla_packed_rank_norm_cache_operand(g: KimiMlaGeometry) -> Operand:
@@ -746,7 +1655,8 @@ def kimi_mla_packed_rank_norm_cache_operand(g: KimiMlaGeometry) -> Operand:
     return replace(_kv_cache_operand(g, "inout"), name="cache")
 
 
-def compile_kimi_mla_packed_rank_norm_aot(g=KimiMlaGeometry(), *, max_rows=4096):
+def compile_kimi_mla_packed_rank_norm_aot(g=KimiMlaGeometry(), *, max_rows=4096,
+                                          live_rows: bool = False):
     """Replicated rank writer over contiguous [q_a|kv_a] BF16 projection rows.
 
     The packed input is independent of the cache record format. Keep the F4
@@ -756,37 +1666,43 @@ def compile_kimi_mla_packed_rank_norm_aot(g=KimiMlaGeometry(), *, max_rows=4096)
     g = replace(g, heads=96)
     if type(g) is not KimiMlaGeometry:
         raise ValueError("packed target rank norm requires KimiMlaGeometry (NoPE)")
-    operands = (
+    operands = with_live_rows((
         Operand("qkv", torch.bfloat16, "[rows,2112]"),
         Operand("q_norm", torch.bfloat16, "[1536]"),
         Operand("kv_norm", torch.bfloat16, "[512]"),
         Operand("slots", torch.int64, "[rows]", align=8),
         Operand("q_resid", torch.bfloat16, "[rows,1536]", "out"),
-        kimi_mla_packed_rank_norm_cache_operand(g))
-    return compile_program(_RankNormPack(g), name="kimi_mla_packed_rank_norm", operands=operands,
-        scalars=(Scalar("rows"),), key=(g.norm_eps, g.kv_cache, max_rows),
+        kimi_mla_packed_rank_norm_cache_operand(g)), live_rows)
+    inner = _RankNormPack(g)
+    launch = _RankNormPackLive(inner) if live_rows else inner
+    return compile_program(launch, name="kimi_mla_packed_rank_norm", operands=operands,
+        scalars=(Scalar("rows"),),
+        key=(g.norm_eps, g.kv_cache, max_rows) + (("live_rows",) if live_rows else ()),
         geometry={"q_lora_rank": 1536, "kv_lora_rank": 512, "page_rows": 64, "qkv_width": 2112,
-                  "norm_eps": g.norm_eps, "kv_cache": g.kv_cache, "max_rows": max_rows})
+                  "norm_eps": g.norm_eps, "kv_cache": g.kv_cache, "max_rows": max_rows,
+                  **({"live_rows": True} if live_rows else {})})
 
 
-def compile_kimi_mla_stock_query_aot(*, heads, max_rows):
+def compile_kimi_mla_stock_query_aot(*, heads, max_rows, live_rows: bool = False):
     """Query projection/absorb/tail with the original live-row scratch offsets."""
     g = KimiMlaGeometry(heads=heads)
-    operands = (
+    operands = with_live_rows((
         Operand("q_resid", torch.bfloat16, "[rows,1536]"),
         Operand("w_q_b", torch.bfloat16, f"[{heads * 192},1536]"),
         Operand("w_uk", torch.bfloat16, f"[{heads},512,128]"),
         Operand("query", torch.bfloat16, f"[rows,{heads},576]", "out"),
-        Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"))
-    return compile_program(_ProducerQuery(g, max_rows), name="kimi_mla_stock_query", operands=operands,
-        scalars=(Scalar("rows"),), key=(heads, max_rows),
+        Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch")), live_rows)
+    inner = _ProducerQuery(g, max_rows)
+    launch = _ProducerQueryLive(inner) if live_rows else inner
+    return compile_program(launch, name="kimi_mla_stock_query", operands=operands,
+        scalars=(Scalar("rows"),), key=(heads, max_rows) + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: producer_scratch_bytes(g, rows)},
         geometry={"heads": heads, "q_lora_rank": 1536, "qkv_width": 2112, "query_dim": 576,
-                  "max_rows": max_rows})
+                  "max_rows": max_rows, **({"live_rows": True} if live_rows else {})})
 
 
-def compile_kimi_mla_producer_aot(g=KimiMlaGeometry(), *, max_rows=64):
-    operands = (
+def compile_kimi_mla_producer_aot(g=KimiMlaGeometry(), *, max_rows=64, live_rows: bool = False):
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
         Operand("kv_slots", torch.int64, "[rows]", align=8),
         Operand("w_qkv_a", torch.bfloat16, f"[{g.qkv_a_width},{g.hidden}]"),
@@ -797,32 +1713,39 @@ def compile_kimi_mla_producer_aot(g=KimiMlaGeometry(), *, max_rows=64):
         _kv_cache_operand(g, "inout"),
         Operand("query", torch.bfloat16, f"[rows,{g.heads},576]", "out"),
         Operand("q_resid", torch.bfloat16, "[rows,1536]", "out"),
-        Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"))
-    return compile_program(_Producer(g, wide_capacity=max_rows), name="kimi_mla_producer", operands=operands,
-        scalars=(Scalar("rows"),), key=(g, max_rows),
+        Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch")), live_rows)
+    inner = _Producer(g, wide_capacity=max_rows)
+    launch = _ProducerLive(inner) if live_rows else inner
+    return compile_program(launch, name="kimi_mla_producer", operands=operands,
+        scalars=(Scalar("rows"),), key=(g, max_rows) + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: producer_scratch_bytes(g, rows)},
-        geometry=vars(g))
+        geometry={**vars(g), **({"live_rows": True} if live_rows else {})})
 
 
-def compile_kimi_mla_output_aot(g=KimiMlaGeometry(), *, max_rows=64):
-    operands = (
+def compile_kimi_mla_output_aot(g=KimiMlaGeometry(), *, max_rows=64, live_rows: bool = False):
+    operands = with_live_rows((
         Operand("attn", torch.bfloat16, f"[rows,{g.heads},512]"),
         Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
         Operand("w_uv", torch.bfloat16, f"[{g.heads},128,512]"),
         Operand("w_g", torch.bfloat16, f"[{g.heads * 128},{g.hidden}]"),
         Operand("w_o", torch.bfloat16, f"[{g.hidden},{g.heads * 128}]"),
         Operand("out", torch.bfloat16, f"[rows,{g.hidden}]", "out"),
-        Operand("scratch", torch.uint8, "[output_scratch_bytes]", "scratch"))
-    return compile_program(_Output(g, wide_capacity=max_rows), name="kimi_mla_output", operands=operands,
-        scalars=(Scalar("rows"),), key=(g, max_rows),
+        Operand("scratch", torch.uint8, "[output_scratch_bytes]", "scratch")), live_rows)
+    inner = _Output(g, wide_capacity=max_rows, live_rows=live_rows)
+    launch = _OutputLive(inner) if live_rows else inner
+    return compile_program(launch, name="kimi_mla_output", operands=operands,
+        scalars=(Scalar("rows"),), key=(g, max_rows) + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: output_scratch_bytes(g, rows)},
-        geometry=vars(g))
+        geometry={**vars(g), **({"live_rows": True} if live_rows else {})})
 
 
-def compile_kimi_dense_mla_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=1048576, mode="decode"):
+def compile_kimi_dense_mla_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=1048576,
+                               mode="decode", live_rows: bool = False):
+    if live_rows and mode == "extend":
+        raise ValueError("live_rows is supported only for decode/verify dense MLA")
     layout = attention_layout(g, max_rows, max_context=max_context, mode=mode)
     smem = dense_mla_layout(g, max_rows, mode=mode)
-    operands = (
+    operands = with_live_rows((
         Operand("query", torch.bfloat16, f"[rows,{g.heads},576]"),
         _kv_cache_operand(g),
         Operand("page_table", torch.int32, "[batch,page_table_width]", align=4),
@@ -830,7 +1753,7 @@ def compile_kimi_dense_mla_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=
         Operand("cu_seqlens_q", torch.int32, "[batch+1]", align=4),
         Operand("attn", torch.bfloat16, f"[rows,{g.heads},512]", "out"),
         Operand("lse", torch.float32, f"[rows,{g.heads}]", "out"),
-        Operand("scratch", torch.uint8, "[attention_scratch_bytes]", "scratch"))
+        Operand("scratch", torch.uint8, "[attention_scratch_bytes]", "scratch")), live_rows)
     native_fp8_extend = (g.kv_cache == "fp8" and mode == "extend"
                          and not isinstance(g, MlaDraftGeometry))
     if native_fp8_extend:
@@ -862,7 +1785,9 @@ def compile_kimi_dense_mla_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=
             scratch={"scratch": lambda rows: 0},
             geometry={**vars(g), **layout, "mode": mode, "max_context": max_context,
                       "native_int_prefill": DEFAULT_INT_PREFILL_TILE})
-    return compile_program(_Attention(g, max_rows, max_context, mode), name="kimi_dense_mla",
+    inner = _Attention(g, max_rows, max_context, mode, live_rows=live_rows)
+    launch = _AttentionLive(inner) if live_rows else inner
+    return compile_program(launch, name="kimi_dense_mla",
         operands=operands, scalars=(Scalar("rows"), Scalar("batch"), Scalar("page_table_width", "int64"), Scalar("active_splits")),
         # The tile is part of the compiled kernel, so it has to be part of the
         # program and disk cache key too: mode and context happen to determine
@@ -870,9 +1795,10 @@ def compile_kimi_dense_mla_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=
         # cubin built for a different tile.
         key=(g, max_rows, max_context, mode, smem.query_tile, smem.fp8,
              smem.kv_stages, smem.heads_per_tile, smem.candidates_per_chunk,
-             smem.math_warps_per_query),
+             smem.math_warps_per_query) + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: attention_layout(g, rows, max_context=max_context, mode=mode)["scratch_bytes"]},
-        geometry={**vars(g), **layout, "mode": mode, "max_context": max_context})
+        geometry={**vars(g), **layout, "mode": mode, "max_context": max_context,
+                  **({"live_rows": True} if live_rows else {})})
 
 
 KIMI_CONTEXT_H16_MIN_ROWS = 4
@@ -962,18 +1888,36 @@ class _ContextPartialMerge:
         self.device_splits = device_splits
 
     @cute.jit
+    def _launch(self, partial: cute.Tensor, partial_lse: cute.Tensor,
+                out: cute.Pointer, lse: cute.Pointer, rows: Int32,
+                active_splits, stream: cuda.CUstream,
+                total_rows: Int32 | None = None, row_offset: Int32 | None = None,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(partial, partial_lse, out, lse, active_splits).launch(
+                grid=(rows, self.heads, 1), block=(128, 1, 1), stream=stream)
+        else:
+            self.kernel(partial, partial_lse, out, lse, active_splits,
+                        total_rows, row_offset, live_rows_ptr).launch(
+                grid=(rows, self.heads, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, partial: cute.Tensor, partial_lse: cute.Tensor,
                  out: cute.Pointer, lse: cute.Pointer, rows: Int32,
                  active_splits, stream: cuda.CUstream):
-        self.kernel(partial, partial_lse, out, lse, active_splits).launch(
-            grid=(rows, self.heads, 1), block=(128, 1, 1), stream=stream)
+        self._launch(partial, partial_lse, out, lse, rows, active_splits, stream)
 
     @cute.kernel
     def kernel(self, partial: cute.Tensor, partial_lse: cute.Tensor,
-               out: cute.Pointer, lse: cute.Pointer, active_splits):
+               out: cute.Pointer, lse: cute.Pointer, active_splits,
+               total_rows: Int32 | None = None, row_offset: Int32 | None = None,
+               live_rows_ptr: cute.Pointer | None = None):
+        row, head, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row_offset + Int32(row) >= load_live_rows(total_rows, live_rows_ptr):
+                exit_thread()
         if cutlass.const_expr(self.device_splits):
             active_splits = Int32(active_splits[0])
-        row, head, _ = cute.arch.block_idx()
         tid = Int32(cute.arch.thread_idx()[0])
         weights = cute.make_rmem_tensor((self.splits,), Float32)
         m = Float32(float("-inf"))
@@ -1010,7 +1954,7 @@ class _ContextPartialMerge:
 class _ContextPartial:
     def __init__(self, g, max_rows, max_context, begin, heads, splits,
                  device_splits=False, heads_per_tile=16, explicit_intervals=False, page_size=64,
-                 singleton_requests=False):
+                 singleton_requests=False, live_rows: bool = False):
         self.g, self.begin, self.heads, self.splits = g, begin, heads, splits
         self.page_size = int(page_size)
         self.device_splits = device_splits
@@ -1018,7 +1962,8 @@ class _ContextPartial:
         chunks = (max_context + self.smem.candidates_per_chunk - 1) // self.smem.candidates_per_chunk
         self.chunks_per_split = (chunks + splits - 1) // splits
         kv_lay = _kv_cache_layout(g.kv_cache)
-        self.forward = DenseMlaForwardKernel(
+        forward_cls = _LiveDenseMlaForwardKernel if live_rows else DenseMlaForwardKernel
+        self.forward = forward_cls(
             layout=self.smem, page_size=self.page_size, num_heads=heads,
             num_splits=splits, chunks_per_split=self.chunks_per_split,
             query_tile=1, fp8=False, qk_dim=576, value_dim=512, window_size=None,
@@ -1033,6 +1978,16 @@ class _ContextPartial:
         return _align(n * 512 * 2) + n * 4
 
     @cute.jit
+    def _launch(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
+                cache_seqlens: cute.Pointer, cu_seqlens_q: cute.Pointer, attn: cute.Pointer,
+                lse: cute.Pointer, scratch: cute.Pointer, rows: Int32,
+                page_table_width: Int64, active_splits, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        self.run_partial(query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
+                         attn, lse, scratch, rows, page_table_width, active_splits, stream,
+                         total_rows=rows, row_offset=Int32(0), live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
                  cache_seqlens: cute.Pointer, cu_seqlens_q: cute.Pointer, attn: cute.Pointer,
                  lse: cute.Pointer, scratch: cute.Pointer, rows: Int32,
@@ -1044,7 +1999,9 @@ class _ContextPartial:
     def run_partial(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
                     cache_seqlens: cute.Pointer, cu_seqlens_q: cute.Pointer, attn: cute.Pointer,
                     lse: cute.Pointer, scratch: cute.Pointer, rows: Int32,
-                    page_table_width: Int64, active_splits: Int32, stream: cuda.CUstream):
+                    page_table_width: Int64, active_splits, stream: cuda.CUstream,
+                    total_rows: Int32 | None = None, row_offset: Int32 | None = None,
+                    live_rows_ptr: cute.Pointer | None = None):
         g, h, s = self.g, self.heads, self.splits
         q = cute.make_tensor(cute.recast_ptr(query + Int64(self.begin * 576), dtype=cutlass.Uint8),
                              cute.make_layout((1,)))
@@ -1062,19 +2019,59 @@ class _ContextPartial:
         pl = cute.make_tensor(pl_ptr, cute.make_layout((rows, h, s), stride=(h * s, s, 1)))
         # Always take the split-output branch: its LSE is base2. The ordinary
         # dense final/merge ABI emits natural logs and cannot go on this wire.
-        self.forward(q, kv, table, lengths, cu, out, lo, po, pl, lo, lo,
-            Float32(g.softmax_scale * math.log2(math.e)), Int64(g.heads * 576 * 2), Int64(576 * 2),
-            Int64(self.page_size * g.record_bytes), Int64(g.record_bytes), page_table_width,
-            rows, rows, active_splits, stream)
-        self.merge(po, pl, attn, lse, rows, active_splits, stream)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.forward(q, kv, table, lengths, cu, out, lo, po, pl, lo, lo,
+                Float32(g.softmax_scale * math.log2(math.e)), Int64(g.heads * 576 * 2), Int64(576 * 2),
+                Int64(self.page_size * g.record_bytes), Int64(g.record_bytes), page_table_width,
+                rows, rows, active_splits, stream)
+            self.merge(po, pl, attn, lse, rows, active_splits, stream)
+        else:
+            self.forward(q, kv, table, lengths, cu, out, lo, po, pl, lo, lo,
+                Float32(g.softmax_scale * math.log2(math.e)), Int64(g.heads * 576 * 2), Int64(576 * 2),
+                Int64(self.page_size * g.record_bytes), Int64(g.record_bytes), page_table_width,
+                rows, rows, active_splits, total_rows, row_offset, live_rows_ptr, stream)
+            self.merge._launch(po, pl, attn, lse, rows, active_splits, stream,
+                               total_rows=total_rows, row_offset=row_offset,
+                               live_rows_ptr=live_rows_ptr)
+
+
+class _ContextPartialLive:
+    def __init__(self, inner: _ContextPartial):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
+                 cache_seqlens: cute.Pointer, cu_seqlens_q: cute.Pointer, attn: cute.Pointer,
+                 lse: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, page_table_width: Int64, active_splits: Int32,
+                 stream: cuda.CUstream):
+        self.inner._launch(query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
+                           attn, lse, scratch, rows, page_table_width, active_splits,
+                           stream, live_rows_ptr=live_rows_ptr)
 
 
 class _SparseAttentionChunks(_Attention):
-    def __init__(self, g, max_rows, row_chunk_size):
+    def __init__(self, g, max_rows, row_chunk_size, *, live_rows: bool = False):
         self.row_chunk_size = min(max_rows, row_chunk_size)
         super().__init__(g, self.row_chunk_size, 2048, "decode", page_size=1,
-                         singleton_requests=True)
+                         singleton_requests=True, live_rows=live_rows)
         self.layout = {**self.layout, "row_chunk_size": self.row_chunk_size}
+
+    @cute.jit
+    def _launch(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
+                cache_seqlens: cute.Pointer, cu_seqlens_q: cute.Pointer, attn: cute.Pointer,
+                lse: cute.Pointer, scratch: cute.Pointer, rows: Int32, batch: Int32,
+                page_table_width: Int64, active_splits: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        for first in cutlass.range(0, rows, self.row_chunk_size):
+            count = min(Int32(self.row_chunk_size), rows - first)
+            row = Int64(first)
+            self.run_attention(query + row * Int64(self.g.heads * 576), kv_cache,
+                page_table + row * page_table_width, cache_seqlens + row, cu_seqlens_q,
+                attn + row * Int64(self.g.heads * 512), lse + row * Int64(self.g.heads),
+                scratch, count, count, page_table_width, active_splits,
+                Float32(self.g.softmax_scale * math.log2(math.e)), stream,
+                total_rows=rows, row_offset=Int32(first), live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
@@ -1095,13 +2092,28 @@ class _SparseAttentionChunks(_Attention):
 
 
 class _SparsePartialChunks(_ContextPartial):
-    def __init__(self, g, max_rows, row_chunk_size, head_begin):
+    def __init__(self, g, max_rows, row_chunk_size, head_begin, *, live_rows: bool = False):
         self.row_chunk_size = min(max_rows, row_chunk_size)
         super().__init__(g, self.row_chunk_size, 2048, head_begin, 48, 16,
-                         page_size=1, singleton_requests=True)
+                         page_size=1, singleton_requests=True, live_rows=live_rows)
 
     def scratch_bytes(self, rows):
         return super().scratch_bytes(min(int(rows), self.row_chunk_size))
+
+    @cute.jit
+    def _launch(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
+                cache_seqlens: cute.Pointer, cu_seqlens_q: cute.Pointer, attn: cute.Pointer,
+                lse: cute.Pointer, scratch: cute.Pointer, rows: Int32,
+                page_table_width: Int64, active_splits: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        for first in cutlass.range(0, rows, self.row_chunk_size):
+            count = min(Int32(self.row_chunk_size), rows - first)
+            row = Int64(first)
+            self.run_partial(query + row * Int64(self.g.heads * 576), kv_cache,
+                page_table + row * page_table_width, cache_seqlens + row, cu_seqlens_q,
+                attn + row * Int64(self.heads * 512), lse + row * Int64(self.heads),
+                scratch, count, page_table_width, active_splits, stream,
+                total_rows=rows, row_offset=Int32(first), live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
@@ -1119,7 +2131,8 @@ class _SparsePartialChunks(_ContextPartial):
 
 class _DraftContextPartial(_ContextPartial):
     def __init__(self, g, max_rows, max_context, begin, heads, splits,
-                 device_splits=False, heads_per_tile=16, explicit_intervals=True):
+                 device_splits=False, heads_per_tile=16, explicit_intervals=True,
+                 live_rows: bool = False):
         self.g, self.begin, self.heads, self.splits = g, begin, heads, splits
         self.device_splits = device_splits
         self.smem = make_smem_layout(
@@ -1128,7 +2141,8 @@ class _DraftContextPartial(_ContextPartial):
         chunks = (max_context + self.smem.candidates_per_chunk - 1) // self.smem.candidates_per_chunk
         self.chunks_per_split = (chunks + splits - 1) // splits
         kv_lay = _kv_cache_layout(g.kv_cache)
-        self.forward = DenseMlaForwardKernel(
+        forward_cls = _LiveDenseMlaForwardKernel if live_rows else DenseMlaForwardKernel
+        self.forward = forward_cls(
             layout=self.smem, page_size=g.page_rows, num_heads=heads,
             num_splits=splits, chunks_per_split=self.chunks_per_split,
             query_tile=1, fp8=False, qk_dim=576, value_dim=512, window_size=None,
@@ -1139,11 +2153,11 @@ class _DraftContextPartial(_ContextPartial):
         self.merge = _ContextPartialMerge(heads, splits, device_splits)
 
     @cute.jit
-    def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
-                 visible_intervals: cute.Pointer, cu_seqlens_q: cute.Pointer, attn: cute.Pointer,
-                 lse: cute.Pointer, scratch: cute.Pointer, rows: Int32,
-                 page_table_width: Int64, active_splits: Int32, attention_scale: Float32,
-                 stream: cuda.CUstream):
+    def _launch(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
+                visible_intervals: cute.Pointer, cu_seqlens_q: cute.Pointer, attn: cute.Pointer,
+                lse: cute.Pointer, scratch: cute.Pointer, rows: Int32,
+                page_table_width: Int64, active_splits: Int32, attention_scale: Float32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         g, h, s = self.g, self.heads, self.splits
         q = cute.make_tensor(cute.recast_ptr(query, dtype=cutlass.Uint8), cute.make_layout((1,)))
         kv = cute.make_tensor(cute.recast_ptr(kv_cache, dtype=cutlass.Uint8), cute.make_layout((1,)))
@@ -1158,11 +2172,44 @@ class _DraftContextPartial(_ContextPartial):
             Int64(scratch.toint()) + _offset(Int64(rows) * Int64(h * s * 512 * 2)),
             cute.AddressSpace.gmem, assumed_align=16)
         pl = cute.make_tensor(pl_ptr, cute.make_layout((rows, h, s), stride=(h * s, s, 1)))
-        self.forward(q, kv, table, intervals, cu, out, lo, po, pl, lo, lo,
-            attention_scale * Float32(math.log2(math.e)), Int64(g.heads * 576 * 2), Int64(576 * 2),
-            Int64(g.page_rows * g.record_bytes), Int64(g.record_bytes), page_table_width,
-            rows, rows, active_splits, stream)
-        self.merge(po, pl, attn, lse, rows, active_splits, stream)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.forward(q, kv, table, intervals, cu, out, lo, po, pl, lo, lo,
+                attention_scale * Float32(math.log2(math.e)), Int64(g.heads * 576 * 2), Int64(576 * 2),
+                Int64(g.page_rows * g.record_bytes), Int64(g.record_bytes), page_table_width,
+                rows, rows, active_splits, stream)
+            self.merge(po, pl, attn, lse, rows, active_splits, stream)
+        else:
+            self.forward(q, kv, table, intervals, cu, out, lo, po, pl, lo, lo,
+                attention_scale * Float32(math.log2(math.e)), Int64(g.heads * 576 * 2), Int64(576 * 2),
+                Int64(g.page_rows * g.record_bytes), Int64(g.record_bytes), page_table_width,
+                rows, rows, active_splits, rows, Int32(0), live_rows_ptr, stream)
+            self.merge._launch(po, pl, attn, lse, rows, active_splits, stream,
+                               total_rows=rows, row_offset=Int32(0),
+                               live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
+                 visible_intervals: cute.Pointer, cu_seqlens_q: cute.Pointer, attn: cute.Pointer,
+                 lse: cute.Pointer, scratch: cute.Pointer, rows: Int32,
+                 page_table_width: Int64, active_splits: Int32, attention_scale: Float32,
+                 stream: cuda.CUstream):
+        self._launch(query, kv_cache, page_table, visible_intervals, cu_seqlens_q, attn, lse,
+                     scratch, rows, page_table_width, active_splits, attention_scale, stream)
+
+
+class _DraftContextPartialLive:
+    def __init__(self, inner: _DraftContextPartial):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
+                 visible_intervals: cute.Pointer, cu_seqlens_q: cute.Pointer, attn: cute.Pointer,
+                 lse: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, page_table_width: Int64, active_splits: Int32,
+                 attention_scale: Float32, stream: cuda.CUstream):
+        self.inner._launch(query, kv_cache, page_table, visible_intervals, cu_seqlens_q,
+                           attn, lse, scratch, rows, page_table_width, active_splits,
+                           attention_scale, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _ContextPartialDevice:
@@ -1178,9 +2225,25 @@ class _ContextPartialDevice:
                   scratch, rows, page_table_width, active_splits, stream)
 
 
+class _ContextPartialDeviceLive:
+    def __init__(self, core: _ContextPartial):
+        self.core = core
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, page_table: cute.Pointer,
+                 cache_seqlens: cute.Pointer, cu_seqlens_q: cute.Pointer, attn: cute.Pointer,
+                 lse: cute.Pointer, scratch: cute.Pointer, active_splits: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, page_table_width: Int64,
+                 stream: cuda.CUstream):
+        self.core._launch(query, kv_cache, page_table, cache_seqlens, cu_seqlens_q, attn, lse,
+                          scratch, rows, page_table_width, active_splits, stream,
+                          live_rows_ptr=live_rows_ptr)
+
+
 def compile_kimi_mla_partial_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=1048576,
-                               head_begin=0, head_count=48, num_splits=16,
-                               device_splits=False, heads_per_tile=16):
+                                 head_begin=0, head_count=48, num_splits=16,
+                                 device_splits=False, heads_per_tile=16,
+                                 live_rows: bool = False):
     """Owned-page Kimi decode/verify: normalized BF16 partial and base2 FP32 LSE.
 
     Query rows retain the full h96 stride; output is compact h48. Each row is
@@ -1203,7 +2266,7 @@ def compile_kimi_mla_partial_aot(g=KimiMlaGeometry(), *, max_rows=64, max_contex
     if heads_per_tile not in (8, 16):
         raise ValueError("Kimi context partial requires an 8- or 16-head tile")
     launch = _ContextPartial(g, max_rows, max_context, head_begin, head_count, num_splits,
-                             device_splits, heads_per_tile)
+                             device_splits, heads_per_tile, live_rows=live_rows)
     operands = (
         Operand("query", torch.bfloat16, "[rows,96,576]"),
         _kv_cache_operand(g),
@@ -1215,24 +2278,31 @@ def compile_kimi_mla_partial_aot(g=KimiMlaGeometry(), *, max_rows=64, max_contex
         Operand("scratch", torch.uint8, "[attention_scratch_bytes]", "scratch"))
     if device_splits:
         operands += (Operand("active_splits", torch.int32, "[1]", align=4),)
-    return compile_program(_ContextPartialDevice(launch) if device_splits else launch,
+    operands = with_live_rows(operands, live_rows)
+    if live_rows:
+        program_launch = _ContextPartialDeviceLive(launch) if device_splits else _ContextPartialLive(launch)
+    else:
+        program_launch = _ContextPartialDevice(launch) if device_splits else launch
+    return compile_program(program_launch,
         name="kimi_mla_partial", operands=operands,
         scalars=(Scalar("rows"), Scalar("page_table_width", "int64"))
             + (() if device_splits else (Scalar("active_splits"),)),
         key=(g, max_rows, max_context, head_begin, head_count, num_splits,
              launch.smem.query_tile, launch.smem.kv_stages, launch.smem.heads_per_tile,
              launch.smem.candidates_per_chunk, launch.smem.math_warps_per_query,
-             "base2", device_splits), scratch={"scratch": launch.scratch_bytes},
+             "base2", device_splits) + (("live_rows",) if live_rows else ()),
+        scratch={"scratch": launch.scratch_bytes},
         geometry={**vars(g), "head_begin": head_begin, "head_count": head_count,
                   "heads_per_tile": launch.smem.heads_per_tile,
                   "max_rows": max_rows, "max_context": max_context,
                   "num_splits": num_splits, "runtime_splits": True,
                   "device_splits": device_splits, "fixed_split_grid": num_splits if device_splits else 0,
-                  "lse_base": 2}, doc=compile_kimi_mla_partial_aot.__doc__)
+                  "lse_base": 2, **({"live_rows": True} if live_rows else {})},
+        doc=compile_kimi_mla_partial_aot.__doc__)
 
 
 def compile_mla_draft_partial_aot(g: MlaDraftGeometry, *, max_rows=64, max_context=1048576,
-                                  num_splits=16):
+                                  num_splits=16, live_rows: bool = False):
     """Context-owned draft partial with an explicit compact-owner interval per query.
 
     The caller applies the checkpoint's global full/noncausal/window mask before
@@ -1250,8 +2320,8 @@ def compile_mla_draft_partial_aot(g: MlaDraftGeometry, *, max_rows=64, max_conte
     if num_splits not in (DRAFT_CONTEXT_SPLIT_CAPACITY, DRAFT_CONTEXT_STARVED_SPLIT_CAPACITY):
         raise ValueError("draft Context partial requires capacity for 16 or 32 splits")
     launch = _DraftContextPartial(g, max_rows, max_context, 0, g.heads, num_splits,
-                                  explicit_intervals=True)
-    operands = (
+                                  explicit_intervals=True, live_rows=live_rows)
+    operands = with_live_rows((
         Operand("query", torch.bfloat16, "[rows,64,576]"),
         _kv_cache_operand(g),
         Operand("page_table", torch.int32, "[rows,page_table_width]", align=4),
@@ -1259,14 +2329,17 @@ def compile_mla_draft_partial_aot(g: MlaDraftGeometry, *, max_rows=64, max_conte
         Operand("cu_seqlens_q", torch.int32, "[rows+1]", align=4),
         Operand("attn", torch.bfloat16, "[rows,64,512]", "out"),
         Operand("lse", torch.float32, "[rows,64]", "out", align=4),
-        Operand("scratch", torch.uint8, "[attention_scratch_bytes]", "scratch"))
-    return compile_program(launch, name="mla_draft_partial", operands=operands,
+        Operand("scratch", torch.uint8, "[attention_scratch_bytes]", "scratch")), live_rows)
+    program_launch = _DraftContextPartialLive(launch) if live_rows else launch
+    return compile_program(program_launch, name="mla_draft_partial", operands=operands,
         scalars=(Scalar("rows"), Scalar("page_table_width", "int64"),
                  Scalar("active_splits"), Scalar("attention_scale", "float32")),
         key=(g, max_rows, max_context, num_splits, launch.smem.kv_stages,
-             launch.smem.candidates_per_chunk, "explicit_intervals", "base2"),
+             launch.smem.candidates_per_chunk, "explicit_intervals", "base2")
+            + (("live_rows",) if live_rows else ()),
         scratch={"scratch": launch.scratch_bytes},
         geometry={**vars(g), "max_rows": max_rows, "max_context": max_context,
                   "num_splits": num_splits, "runtime_splits": True,
                   "explicit_intervals": True, "runtime_attention_scale": True,
-                  "lse_base": 2}, doc=compile_mla_draft_partial_aot.__doc__)
+                  "lse_base": 2, **({"live_rows": True} if live_rows else {})},
+        doc=compile_mla_draft_partial_aot.__doc__)

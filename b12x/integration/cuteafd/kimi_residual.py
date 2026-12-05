@@ -17,6 +17,7 @@ from b12x._lib.intrinsics import div_rn_f32, fmax_f32, pack_f32x2_to_bfloat2
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _bf16, _block_sum, _reduction_storage, _rsqrt
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 
 
 def _candidate_storage(words):
@@ -52,13 +53,27 @@ class KimiRmsNorm:
         self.hidden = hidden
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+                rows: Int32, eps: Float32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(x, weight, out, eps).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(x, weight, out, eps, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
                  rows: Int32, eps: Float32, stream: cuda.CUstream):
-        self.kernel(x, weight, out, eps).launch(
-            grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(x, weight, out, rows, eps, stream)
 
     @cute.kernel
-    def kernel(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer, eps: Float32):
+    def kernel(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer, eps: Float32,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         base = Int64(cute.arch.block_idx()[0]) * Int64(self.hidden)
         tid = Int64(cute.arch.thread_idx()[0])
         storage = utils.SmemAllocator().allocate(_reduction_storage(1, self.threads // 32))
@@ -68,6 +83,17 @@ class KimiRmsNorm:
             values[j] = Float32(x[base + tid + Int64(j * self.threads)])
         _normalize_bf16(values, weight, out, base, tid, sums, Int32(0), eps,
                         self.hidden, self.threads)
+
+
+class _KimiRmsNormLive:
+    def __init__(self, inner: KimiRmsNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, eps: Float32,
+                 stream: cuda.CUstream):
+        self.inner._launch(x, weight, out, rows, eps, stream, live_rows_ptr=live_rows_ptr)
 
 
 class KimiAttnResRmsNorm:
@@ -93,17 +119,34 @@ class KimiAttnResRmsNorm:
         self.shared_candidates = max(0, candidates - 3) if candidates >= 5 else 0
 
     @cute.jit
+    def _launch(self, arena: cute.Pointer, delta: cute.Pointer,
+                score_weight: cute.Pointer, norm_weight: cute.Pointer,
+                out: cute.Pointer, rows: Int32, arena_rows: Int32,
+                eps: Float32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(arena, delta, score_weight, norm_weight, out, arena_rows, eps).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(arena, delta, score_weight, norm_weight, out, arena_rows, eps,
+                        rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, arena: cute.Pointer, delta: cute.Pointer,
                  score_weight: cute.Pointer, norm_weight: cute.Pointer,
                  out: cute.Pointer, rows: Int32, arena_rows: Int32,
                  eps: Float32, stream: cuda.CUstream):
-        self.kernel(arena, delta, score_weight, norm_weight, out, arena_rows, eps).launch(
-            grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(arena, delta, score_weight, norm_weight, out, rows, arena_rows, eps, stream)
 
     @cute.kernel
     def kernel(self, arena: cute.Pointer, delta: cute.Pointer,
                score_weight: cute.Pointer, norm_weight: cute.Pointer,
-               out: cute.Pointer, arena_rows: Int32, eps: Float32):
+               out: cute.Pointer, arena_rows: Int32, eps: Float32,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         row = Int64(cute.arch.block_idx()[0])
         tid = Int64(cute.arch.thread_idx()[0])
         stride = Int64(arena_rows) * Int64(self.hidden)
@@ -195,6 +238,19 @@ class KimiAttnResRmsNorm:
                             Int32(2 * self.candidates), eps, self.hidden, self.threads)
 
 
+class _KimiAttnResRmsNormLive:
+    def __init__(self, inner: KimiAttnResRmsNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, arena: cute.Pointer, delta: cute.Pointer,
+                 score_weight: cute.Pointer, norm_weight: cute.Pointer,
+                 out: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 arena_rows: Int32, eps: Float32, stream: cuda.CUstream):
+        self.inner._launch(arena, delta, score_weight, norm_weight, out, rows,
+                           arena_rows, eps, stream, live_rows_ptr=live_rows_ptr)
+
+
 class KimiSitu:
     threads = 256
 
@@ -204,15 +260,29 @@ class KimiSitu:
         self.intermediate = intermediate
 
     @cute.jit
+    def _launch(self, gate_up: cute.Pointer, out: cute.Pointer, rows: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(gate_up, out).launch(
+                grid=((self.intermediate + self.threads - 1) // self.threads, rows, 1),
+                block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(gate_up, out, rows, live_rows_ptr).launch(
+                grid=((self.intermediate + self.threads - 1) // self.threads, rows, 1),
+                block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, gate_up: cute.Pointer, out: cute.Pointer, rows: Int32,
                  stream: cuda.CUstream):
-        self.kernel(gate_up, out).launch(
-            grid=((self.intermediate + self.threads - 1) // self.threads, rows, 1),
-            block=(self.threads, 1, 1), stream=stream)
+        self._launch(gate_up, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, gate_up: cute.Pointer, out: cute.Pointer):
+    def kernel(self, gate_up: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         tile, row, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         d = Int64(tile) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
         if d < Int64(self.intermediate):
             base = Int64(row) * Int64(2 * self.intermediate)
@@ -224,24 +294,36 @@ class KimiSitu:
             out[Int64(row) * Int64(self.intermediate) + d] = (a * b).to(BFloat16)
 
 
+class _KimiSituLive:
+    def __init__(self, inner: KimiSitu):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, gate_up: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(gate_up, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
 def compile_kimi_attn_res_rmsnorm_aot(hidden=7168, candidates=2, prefix_mode="keep",
-                                    append=False, has_mix=True):
+                                      append=False, has_mix=True, *, live_rows: bool = False):
     """Out must not alias arena or delta; 0 <= rows <= arena_rows is required."""
     kernel = KimiAttnResRmsNorm(hidden, candidates, prefix_mode, append, has_mix)
-    return compile_program(kernel, name="kimi_attn_res_rmsnorm", operands=(
+    launch = _KimiAttnResRmsNormLive(kernel) if live_rows else kernel
+    operands = with_live_rows((
         Operand("arena", torch.bfloat16, f"[9,arena_rows,{hidden}]", "inout"),
         Operand("delta", torch.bfloat16, f"[rows,{hidden}]"),
         Operand("score_weight", torch.float32, f"[{hidden}]"),
         Operand("norm_weight", torch.bfloat16, f"[{hidden}]"),
-        Operand("out", torch.bfloat16, f"[rows,{hidden}]", "out")),
+        Operand("out", torch.bfloat16, f"[rows,{hidden}]", "out")), live_rows)
+    return compile_program(launch, name="kimi_attn_res_rmsnorm", operands=operands,
         scalars=(Scalar("rows"), Scalar("arena_rows"), Scalar("eps", "float32")),
-        key=(hidden, candidates, prefix_mode, append, has_mix),
+        key=(hidden, candidates, prefix_mode, append, has_mix) + (("live_rows",) if live_rows else ()),
         geometry=dict(hidden=hidden, candidates=candidates, prefix_mode=prefix_mode,
-                      append=append, has_mix=has_mix),
+                      append=append, has_mix=has_mix, **({"live_rows": True} if live_rows else {})),
         doc="Fixed-stride BF16 prefix update, optional unmixed append, residual mix and RMSNorm.")
 
 
-def compile_kimi_attn_res_stream_aot(hidden=7168, candidates=2):
+def compile_kimi_attn_res_stream_aot(hidden=7168, candidates=2, *, live_rows: bool = False):
     """Read-only post-FFN bank snapshot for DSpark/DFlash, before input norm.
 
     The arena prefix has not yet folded the FFN delta. Match the following
@@ -249,33 +331,45 @@ def compile_kimi_attn_res_stream_aot(hidden=7168, candidates=2):
     norm_weight retains the residual ABI but is not read by this specialization.
     """
     kernel = KimiAttnResRmsNorm(hidden, candidates, "add", False, True, capture_stream=True)
-    return compile_program(kernel, name="kimi_attn_res_stream", operands=(
+    launch = _KimiAttnResRmsNormLive(kernel) if live_rows else kernel
+    operands = with_live_rows((
         Operand("arena", torch.bfloat16, f"[9,arena_rows,{hidden}]"),
         Operand("delta", torch.bfloat16, f"[rows,{hidden}]"),
         Operand("score_weight", torch.float32, f"[{hidden}]"),
         Operand("norm_weight", torch.bfloat16, f"[{hidden}]"),
-        Operand("out", torch.bfloat16, f"[rows,{hidden}]", "out")),
+        Operand("out", torch.bfloat16, f"[rows,{hidden}]", "out")), live_rows)
+    return compile_program(launch, name="kimi_attn_res_stream", operands=operands,
         scalars=(Scalar("rows"), Scalar("arena_rows"), Scalar("eps", "float32")),
-        key=(hidden, candidates), geometry=dict(hidden=hidden, candidates=candidates,
-            prefix_mode="add", append=False, has_mix=True, capture_stream=True),
+        key=(hidden, candidates) + (("live_rows",) if live_rows else ()),
+        geometry=dict(hidden=hidden, candidates=candidates,
+                      prefix_mode="add", append=False, has_mix=True, capture_stream=True,
+                      **({"live_rows": True} if live_rows else {})),
         doc="Read-only BF16 bank aggregate before the next consumer's RMSNorm.")
 
 
-def compile_kimi_rmsnorm_aot(hidden=3584):
+def compile_kimi_rmsnorm_aot(hidden=3584, *, live_rows: bool = False):
     """One-launch latent/input norm with separate normalized and weighted casts."""
-    return compile_program(KimiRmsNorm(hidden), name="kimi_rmsnorm", operands=(
+    kernel = KimiRmsNorm(hidden)
+    launch = _KimiRmsNormLive(kernel) if live_rows else kernel
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{hidden}]"),
         Operand("weight", torch.bfloat16, f"[{hidden}]"),
-        Operand("out", torch.bfloat16, f"[rows,{hidden}]", "out")),
-        scalars=(Scalar("rows"), Scalar("eps", "float32")), key=(hidden,),
-        geometry=dict(hidden=hidden),
+        Operand("out", torch.bfloat16, f"[rows,{hidden}]", "out")), live_rows)
+    return compile_program(launch, name="kimi_rmsnorm", operands=operands,
+        scalars=(Scalar("rows"), Scalar("eps", "float32")),
+        key=(hidden,) + (("live_rows",) if live_rows else ()),
+        geometry=dict(hidden=hidden, **({"live_rows": True} if live_rows else {})),
         doc="Kimi RMSNorm with BF16 normalized intermediate and BF16 weight product.")
 
 
-def compile_kimi_situ_aot(intermediate=3072):
-    return compile_program(KimiSitu(intermediate), name="kimi_situ", operands=(
+def compile_kimi_situ_aot(intermediate=3072, *, live_rows: bool = False):
+    kernel = KimiSitu(intermediate)
+    launch = _KimiSituLive(kernel) if live_rows else kernel
+    operands = with_live_rows((
         Operand("gate_up", torch.bfloat16, f"[rows,{2 * intermediate}]"),
-        Operand("out", torch.bfloat16, f"[rows,{intermediate}]", "out")),
-        scalars=(Scalar("rows"),), key=(intermediate,),
-        geometry=dict(intermediate=intermediate),
+        Operand("out", torch.bfloat16, f"[rows,{intermediate}]", "out")), live_rows)
+    return compile_program(launch, name="kimi_situ", operands=operands,
+        scalars=(Scalar("rows"),),
+        key=(intermediate,) + (("live_rows",) if live_rows else ()),
+        geometry=dict(intermediate=intermediate, **({"live_rows": True} if live_rows else {})),
         doc="Gate-first Situ in FP32 with one final BF16 rounding.")
