@@ -63,6 +63,7 @@ from b12x._lib.intrinsics import (
     st_shared_v4_u32,
     warp_reduce,
 )
+from b12x._lib.live_rows import exit_thread, load_live_rows
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils import current_cuda_stream, make_ptr
 
@@ -448,6 +449,107 @@ class _SelectedPositionPagedForwardKernel:
         return query_layout, key_layout, value_layout, probability_layout
 
     @cute.jit
+    def _launch(
+        self,
+        query: cute.Pointer,
+        key_cache: cute.Pointer,
+        value_cache: cute.Pointer,
+        k_descale: cute.Pointer,
+        v_descale: cute.Pointer,
+        block_table: cute.Pointer,
+        request_ids: cute.Pointer,
+        selected_positions: cute.Pointer,
+        query_positions: cute.Pointer,
+        partial_output: cute.Pointer,
+        partial_lse: cute.Pointer,
+        output: cute.Pointer,
+        num_cache_pages: Int64,
+        table_batch: Int64,
+        table_width: Int64,
+        softmax_scale: Float32,
+        rows: Int32,
+        splits: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ) -> None:
+        query_layout, key_layout, value_layout, probability_layout = (
+            self._shared_layouts()
+        )
+        tiled_mma_qk = self._tiled_mma_qk()
+        tiled_mma_pv = self._tiled_mma_pv()
+        row_groups = (
+            rows
+            if const_expr(self.rows_per_cta == 1)
+            else (rows + Int32(self.rows_per_cta - 1))
+            // Int32(self.rows_per_cta)
+        )
+        if const_expr(live_rows_ptr is None):
+            self.kernel(
+                query,
+                key_cache,
+                value_cache,
+                k_descale,
+                v_descale,
+                block_table,
+                request_ids,
+                selected_positions,
+                query_positions,
+                partial_output,
+                partial_lse,
+                output,
+                num_cache_pages,
+                table_batch,
+                table_width,
+                softmax_scale,
+                rows,
+                splits,
+                query_layout,
+                key_layout,
+                value_layout,
+                probability_layout,
+                tiled_mma_qk,
+                tiled_mma_pv,
+            ).launch(
+                grid=(row_groups, self.kv_heads, splits),
+                block=(self.threads, 1, 1),
+                cluster=(1, 1, 1),
+                stream=stream,
+            )
+        else:
+            self.kernel(
+                query,
+                key_cache,
+                value_cache,
+                k_descale,
+                v_descale,
+                block_table,
+                request_ids,
+                selected_positions,
+                query_positions,
+                partial_output,
+                partial_lse,
+                output,
+                num_cache_pages,
+                table_batch,
+                table_width,
+                softmax_scale,
+                rows,
+                splits,
+                query_layout,
+                key_layout,
+                value_layout,
+                probability_layout,
+                tiled_mma_qk,
+                tiled_mma_pv,
+                live_rows_ptr,
+            ).launch(
+                grid=(row_groups, self.kv_heads, splits),
+                block=(self.threads, 1, 1),
+                cluster=(1, 1, 1),
+                stream=stream,
+            )
+
+    @cute.jit
     def __call__(
         self,
         query: cute.Pointer,
@@ -470,18 +572,7 @@ class _SelectedPositionPagedForwardKernel:
         splits: Int32,
         stream: cuda.CUstream,
     ) -> None:
-        query_layout, key_layout, value_layout, probability_layout = (
-            self._shared_layouts()
-        )
-        tiled_mma_qk = self._tiled_mma_qk()
-        tiled_mma_pv = self._tiled_mma_pv()
-        row_groups = (
-            rows
-            if const_expr(self.rows_per_cta == 1)
-            else (rows + Int32(self.rows_per_cta - 1))
-            // Int32(self.rows_per_cta)
-        )
-        self.kernel(
+        self._launch(
             query,
             key_cache,
             value_cache,
@@ -500,17 +591,7 @@ class _SelectedPositionPagedForwardKernel:
             softmax_scale,
             rows,
             splits,
-            query_layout,
-            key_layout,
-            value_layout,
-            probability_layout,
-            tiled_mma_qk,
-            tiled_mma_pv,
-        ).launch(
-            grid=(row_groups, self.kv_heads, splits),
-            block=(self.threads, 1, 1),
-            cluster=(1, 1, 1),
-            stream=stream,
+            stream,
         )
 
     @cute.jit
@@ -1632,8 +1713,18 @@ class _SelectedPositionPagedForwardKernel:
         probability_layout: cute.ComposedLayout,
         tiled_mma_qk: cute.TiledMma,
         tiled_mma_pv: cute.TiledMma,
+        live_rows_ptr: cute.Pointer | None = None,
     ) -> None:
         row_group_idx, kv_head_idx, split_idx = cute.arch.block_idx()
+        live = rows
+        if const_expr(live_rows_ptr is not None):
+            live = load_live_rows(rows, live_rows_ptr)
+            if const_expr(self.rows_per_cta == 1):
+                if Int32(row_group_idx) >= live:
+                    exit_thread()
+            else:
+                if Int32(row_group_idx) * Int32(self.rows_per_cta) >= live:
+                    exit_thread()
         thread_idx, _, _ = cute.arch.thread_idx()
         thread = Int32(thread_idx)
         split = Int32(split_idx)
@@ -1861,7 +1952,7 @@ class _SelectedPositionPagedForwardKernel:
                 byte_alignment=16,
             )
             row_base = Int32(row_group_idx) * Int32(self.rows_per_cta)
-            remaining_rows = rows - row_base
+            remaining_rows = live - row_base
             active_rows = cutlass.select_(
                 remaining_rows < Int32(self.rows_per_cta),
                 remaining_rows,
@@ -2082,8 +2173,13 @@ class _SparseGqaMergeKernel:
         partial_lse: cute.Pointer,
         output: cute.Pointer,
         splits: Int32,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ) -> None:
         query_head, row, _ = cute.arch.block_idx()
+        if const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         thread, _, _ = cute.arch.thread_idx()
         thread_i = Int32(thread)
         row_i = Int64(row)
@@ -2186,8 +2282,13 @@ class _CooperativeSparseGqaMergeKernel(_SparseGqaMergeKernel):
         partial_lse: cute.Pointer,
         output: cute.Pointer,
         splits: Int32,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ) -> None:
         query_head, row, tile = cute.arch.block_idx()
+        if const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         thread, _, _ = cute.arch.thread_idx()
         lane = Int32(thread) % Int32(32)
         warp = Int32(thread) // Int32(32)

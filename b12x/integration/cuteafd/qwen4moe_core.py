@@ -11,6 +11,7 @@ import torch
 
 from . import qwen4, qwen4_attention as attention, qwen4_gdn as gdn
 from ._common import QWEN4_MOE, Operand, Scalar, compile_program
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 
 CAPACITIES = (64, 128, 4096)
 KV_SUFFIXES = {"bf16": "", "fp8": "_kv_fp8", "i8": "_kv_i8", "i8:i4": "_kv_i8_i4", "i4": "_kv_i4"}
@@ -27,26 +28,52 @@ class _RouterScores:
         self.experts = g.routed_experts
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, w: cute.Pointer, logits: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        self.projection._launch(x, w, logits, rows, stream, live_rows_ptr=live_rows_ptr)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.round_logits(logits).launch(grid=(rows, 1, 1), block=(self.experts, 1, 1), stream=stream)
+        else:
+            self.round_logits(logits, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.experts, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, logits: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        self.projection(x, w, logits, rows, stream)
-        self.round_logits(logits).launch(grid=(rows, 1, 1), block=(self.experts, 1, 1), stream=stream)
+        self._launch(x, w, logits, rows, stream)
 
     @cute.kernel
-    def round_logits(self, logits: cute.Pointer):
+    def round_logits(self, logits: cute.Pointer,
+                     rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         idx = Int64(cute.arch.block_idx()[0]) * Int64(self.experts) + Int64(cute.arch.thread_idx()[0])
         values = cute.make_tensor(logits, cute.make_layout(Int64(1 << 40)))
         values[idx] = Float32(cutlass.BFloat16(values[idx]))
 
 
-def compile_router_scores(g):
-    return compile_program(_RouterScores(g), name="qwen4moe_router_scores",
-        operands=(Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
+class _RouterScoresLive:
+    def __init__(self, inner: _RouterScores):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w: cute.Pointer, logits: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(x, w, logits, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_router_scores(g, *, live_rows: bool = False):
+    launch = _RouterScores(g)
+    program_launch = _RouterScoresLive(launch) if live_rows else launch
+    return compile_program(program_launch, name="qwen4moe_router_scores",
+        operands=with_live_rows((Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
                   Operand("w", torch.bfloat16, f"[{g.routed_experts},{g.hidden}]"),
-                  Operand("logits", torch.float32, f"[rows,{g.routed_experts}]", "out")),
-        scalars=(Scalar("rows"),), key=(g,),
+                  Operand("logits", torch.float32, f"[rows,{g.routed_experts}]", "out")), live_rows),
+        scalars=(Scalar("rows"),), key=(g,) + (("live_rows",) if live_rows else ()),
         geometry={"hidden": g.hidden, "experts": g.routed_experts, "top_k": g.top_k,
-                  "logits_rounding": "bf16_before_fp32_softmax"})
+                  "logits_rounding": "bf16_before_fp32_softmax",
+                  **({"live_rows": True} if live_rows else {})})
 
 
 def program_inventory():
@@ -79,10 +106,15 @@ def program_inventory():
     return items
 
 
-def compile_qwen4moe_core(name):
+def compile_qwen4moe_core(name, *, live_rows: bool = False):
     """Compile one exact checkpoint operand layout and expose its distinct link name."""
     try:
         _, build = program_inventory()[name]
     except KeyError:
         raise ValueError(f"no Qwen4 MoE nonexpert export for {name!r}") from None
+    if live_rows:
+        suffix = name.removeprefix("qwen4moe_")
+        if suffix.startswith(("ple_commit", "gdn_commit")):
+            raise ValueError(f"{name!r} is an eager commit program and does not support live_rows")
+        return replace(build(live_rows=True), name=name)
     return replace(build(), name=name)

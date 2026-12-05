@@ -65,6 +65,7 @@ from b12x._lib.intrinsics import (
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo, _ld_cached, _ld_stream
 
 from ._fp8_weights import _e4m3x4_bf16x2x2, _e4m3x8_scaled_bf16, _ld_f32
+from ._live_rows import load_live_rows
 
 META_HEAD = 4
 
@@ -177,14 +178,24 @@ class MoePrep:
         return cute.struct(Storage)
 
     @cute.jit
+    def _launch(self, ids: cute.Pointer, meta: cute.Pointer, pair_row: cute.Pointer, pair_pos: cute.Pointer,
+                rows: Int32, grouped_cap: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if const_expr(live_rows_ptr is None):
+            self.kernel(ids, meta, pair_row, pair_pos, rows, grouped_cap).launch(
+                grid=(1, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(ids, meta, pair_row, pair_pos, rows, grouped_cap, live_rows_ptr).launch(
+                grid=(1, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, ids: cute.Pointer, meta: cute.Pointer, pair_row: cute.Pointer, pair_pos: cute.Pointer,
                  rows: Int32, grouped_cap: Int32, stream: cuda.CUstream):
-        self.kernel(ids, meta, pair_row, pair_pos, rows, grouped_cap).launch(
-            grid=(1, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(ids, meta, pair_row, pair_pos, rows, grouped_cap, stream)
 
     @cute.kernel
     def kernel(self, ids: cute.Pointer, meta: cute.Pointer, pair_row: cute.Pointer, pair_pos: cute.Pointer,
-               rows: Int32, grouped_cap: Int32):
+               rows: Int32, grouped_cap: Int32, live_rows_ptr: cute.Pointer | None = None):
         tidx = Int32(cute.arch.thread_idx()[0])
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(self._storage())
@@ -203,7 +214,10 @@ class MoePrep:
         ids_at = Int64(ids.toint())
         rows_at = Int64(pair_row.toint())
         pos_at = Int64(pair_pos.toint())
-        pairs = rows * Int32(self.top_k)
+        eff_rows = rows
+        if const_expr(live_rows_ptr is not None):
+            eff_rows = load_live_rows(rows, live_rows_ptr)
+        pairs = eff_rows * Int32(self.top_k)
         if tidx < e_count:
             counts[tidx] = Int32(0)
         g = tidx

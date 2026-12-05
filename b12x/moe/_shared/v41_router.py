@@ -18,6 +18,7 @@ from cutlass.utils import LayoutEnum
 
 from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
+from b12x._lib.live_rows import exit_thread, load_live_rows
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils import current_cuda_stream
 
@@ -152,13 +153,14 @@ class _V41RouterScores:
         return cute.struct(SharedStorage)
 
     @cute.jit
-    def __call__(
+    def _launch(
         self,
         x: cute.Pointer,
         w: cute.Pointer,
         logits: cute.Pointer,
         live_rows: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         # The descriptor bounds match the actual allocation, including short tails.
         inputs = cute.make_tensor(x, cute.make_layout(
@@ -186,27 +188,59 @@ class _V41RouterScores:
             (_TILE_N, _TILE_K),
             num_multicast=1,
         )
-        self.kernel(
-            tma_tensor_a,
-            tma_tensor_b,
-            output,
-            live_rows,
-            tma_atom_a,
-            tma_atom_b,
-            layout_a,
-            layout_b,
-            tiled_mma,
-            SharedStorage,
-        ).launch(
-            grid=(
-                (live_rows + Int32(self.tile_m - 1)) // Int32(self.tile_m),
-                self.output_columns // _TILE_N,
-                1,
-            ),
-            block=[self.threads, 1, 1],
-            stream=stream,
-            min_blocks_per_mp=1,
+        grid = (
+            (live_rows + Int32(self.tile_m - 1)) // Int32(self.tile_m),
+            self.output_columns // _TILE_N,
+            1,
         )
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(
+                tma_tensor_a,
+                tma_tensor_b,
+                output,
+                live_rows,
+                tma_atom_a,
+                tma_atom_b,
+                layout_a,
+                layout_b,
+                tiled_mma,
+                SharedStorage,
+            ).launch(
+                grid=grid,
+                block=[self.threads, 1, 1],
+                stream=stream,
+                min_blocks_per_mp=1,
+            )
+        else:
+            self.kernel(
+                tma_tensor_a,
+                tma_tensor_b,
+                output,
+                live_rows,
+                tma_atom_a,
+                tma_atom_b,
+                layout_a,
+                layout_b,
+                tiled_mma,
+                SharedStorage,
+                live_rows_ptr,
+            ).launch(
+                grid=grid,
+                block=[self.threads, 1, 1],
+                stream=stream,
+                min_blocks_per_mp=1,
+            )
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Pointer,
+        w: cute.Pointer,
+        logits: cute.Pointer,
+        live_rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self._launch(x, w, logits, live_rows, stream)
 
     @cute.kernel
     def kernel(
@@ -221,9 +255,15 @@ class _V41RouterScores:
         layout_b: cute.ComposedLayout,
         tiled_mma: cute.TiledMma,
         SharedStorage: cutlass.Constexpr,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         m_tile, n_tile, _ = cute.arch.block_idx()
+        eff_rows = live_rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            eff_rows = load_live_rows(live_rows, live_rows_ptr)
+            if Int32(m_tile) * Int32(self.tile_m) >= eff_rows:
+                exit_thread()
         warp_index = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
         if warp_index == 0:
@@ -343,7 +383,7 @@ class _V41RouterScores:
                     row = m_tile * Int32(self.tile_m) + coordinate[0]
                     column = n_tile * Int32(_TILE_N) + coordinate[1]
                     value = accumulator_mn[accumulator_m, accumulator_n]
-                    if row < live_rows:
+                    if row < eff_rows:
                         output_offset = (
                             row.to(Int64) * Int64(self.output_columns)
                             + column.to(Int64)

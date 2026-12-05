@@ -24,6 +24,7 @@ from b12x._lib.intrinsics import (
     bf16_mma_m16n8k16_f32,
     f32_to_raw_bits,
 )
+from b12x._lib.live_rows import exit_thread, load_live_rows
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils import current_cuda_stream, make_ptr
 
@@ -162,6 +163,37 @@ class _RepresentativeScoreKernel:
                 )
 
     @cute.jit
+    def _launch(
+        self,
+        pointers: tuple,
+        strides: tuple,
+        rows: Int32,
+        group_offset: Int32,
+        group_count: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+        live_rows_cap: Int32 | None = None,
+        row_offset: Int32 | None = None,
+    ):
+        grid = ((group_count + self.groups - 1) // self.groups, rows, 1)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(pointers, strides, group_offset, group_count).launch(
+                grid=grid,
+                block=(_THREADS, 1, 1),
+                stream=stream,
+            )
+        else:
+            cap = rows if cutlass.const_expr(live_rows_cap is None) else live_rows_cap
+            offset = Int32(0) if cutlass.const_expr(row_offset is None) else row_offset
+            self.kernel(
+                pointers, strides, group_offset, group_count, cap, offset, live_rows_ptr
+            ).launch(
+                grid=grid,
+                block=(_THREADS, 1, 1),
+                stream=stream,
+            )
+
+    @cute.jit
     def __call__(
         self,
         pointers: tuple,
@@ -171,11 +203,7 @@ class _RepresentativeScoreKernel:
         group_count: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(pointers, strides, group_offset, group_count).launch(
-            grid=((group_count + self.groups - 1) // self.groups, rows, 1),
-            block=(_THREADS, 1, 1),
-            stream=stream,
-        )
+        self._launch(pointers, strides, rows, group_offset, group_count, stream)
 
     @cute.kernel
     def kernel(
@@ -184,6 +212,9 @@ class _RepresentativeScoreKernel:
         strides: tuple,
         group_offset: Int32,
         group_count: Int32,
+        live_rows_cap: Int32 | None = None,
+        row_offset: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         (
             query,
@@ -198,6 +229,9 @@ class _RepresentativeScoreKernel:
         ) = pointers
         page_stride, token_stride, table_stride, score_stride = strides
         block, row, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row_offset) + Int32(row) >= load_live_rows(live_rows_cap, live_rows_ptr):
+                exit_thread()
         thread, _, _ = cute.arch.thread_idx()
         lane = thread % 32
         warp = thread // 32

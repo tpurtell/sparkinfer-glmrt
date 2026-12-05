@@ -32,6 +32,7 @@ from b12x._lib.intrinsics import div_rn_f32
 
 from ._glm_kernels import _rsqrt, _warp_sum
 from ._glmf_kernels import CONV_TAPS, _conv_state, _shift_conv_state, _sigmoid
+from ._live_rows import exit_thread, load_live_rows
 from ._qwen4_kernels import _bf16
 
 HEAD = 128
@@ -79,23 +80,36 @@ class Qwen4GdnConv:
             raise ValueError("conv channels must divide by the CTA width")
 
     @cute.jit
-    def __call__(self, proj: cute.Pointer, weight: cute.Pointer, conv_state: cute.Pointer, slots: cute.Pointer,
-                 seq_first: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+    def _launch(self, proj: cute.Pointer, weight: cute.Pointer, conv_state: cute.Pointer, slots: cute.Pointer,
+                seq_first: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         c = self.channels
-        self.kernel(
-            cute.make_tensor(proj, cute.make_layout((m, self.proj_width), stride=(self.proj_width, 1))),
-            cute.make_tensor(weight, cute.make_layout((c, CONV_TAPS), stride=(CONV_TAPS, 1))),
-            conv_state,
-            cute.make_tensor(slots, cute.make_layout((m,))),
-            cute.make_tensor(seq_first, cute.make_layout((m,))),
-            cute.make_tensor(out, cute.make_layout((m, c), stride=(c, 1))),
-        ).launch(grid=(rows, c // self.threads, 1), block=(self.threads, 1, 1), stream=stream)
+        proj_t = cute.make_tensor(proj, cute.make_layout((m, self.proj_width), stride=(self.proj_width, 1)))
+        w_t = cute.make_tensor(weight, cute.make_layout((c, CONV_TAPS), stride=(CONV_TAPS, 1)))
+        slots_t = cute.make_tensor(slots, cute.make_layout((m,)))
+        sf_t = cute.make_tensor(seq_first, cute.make_layout((m,)))
+        out_t = cute.make_tensor(out, cute.make_layout((m, c), stride=(c, 1)))
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(proj_t, w_t, conv_state, slots_t, sf_t, out_t).launch(
+                grid=(rows, c // self.threads, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(proj_t, w_t, conv_state, slots_t, sf_t, out_t, rows, live_rows_ptr).launch(
+                grid=(rows, c // self.threads, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
+    def __call__(self, proj: cute.Pointer, weight: cute.Pointer, conv_state: cute.Pointer, slots: cute.Pointer,
+                 seq_first: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self._launch(proj, weight, conv_state, slots, seq_first, out, rows, stream)
 
     @cute.kernel
     def kernel(self, proj: cute.Tensor, weight: cute.Tensor, conv_state: cute.Pointer, slots: cute.Tensor,
-               seq_first: cute.Tensor, out: cute.Tensor):
+               seq_first: cute.Tensor, out: cute.Tensor,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         ch = Int64(cute.arch.block_idx()[1]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
         first = Int64(seq_first[row])
         slot = Int64(slots[row])
@@ -136,20 +150,33 @@ class Qwen4GdnGatedNorm:
             raise ValueError("GDN value heads must divide into 8 warps")
 
     @cute.jit
-    def __call__(self, o: cute.Pointer, gate: cute.Pointer, weight: cute.Pointer, y: cute.Pointer, rows: Int32,
-                 stream: cuda.CUstream):
+    def _launch(self, o: cute.Pointer, gate: cute.Pointer, weight: cute.Pointer, y: cute.Pointer, rows: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         d = self.width
-        self.kernel(
-            cute.make_tensor(o, cute.make_layout((m, d), stride=(d, 1))),
-            cute.make_tensor(gate, cute.make_layout((m, d), stride=(self.gate_stride, 1))),
-            cute.make_tensor(weight, cute.make_layout((HEAD,))),
-            cute.make_tensor(y, cute.make_layout((m, d), stride=(d, 1))),
-        ).launch(grid=(rows, self.heads // 8, 1), block=(self.threads, 1, 1), stream=stream)
+        o_t = cute.make_tensor(o, cute.make_layout((m, d), stride=(d, 1)))
+        gate_t = cute.make_tensor(gate, cute.make_layout((m, d), stride=(self.gate_stride, 1)))
+        w_t = cute.make_tensor(weight, cute.make_layout((HEAD,)))
+        y_t = cute.make_tensor(y, cute.make_layout((m, d), stride=(d, 1)))
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(o_t, gate_t, w_t, y_t).launch(
+                grid=(rows, self.heads // 8, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(o_t, gate_t, w_t, y_t, rows, live_rows_ptr).launch(
+                grid=(rows, self.heads // 8, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
+    def __call__(self, o: cute.Pointer, gate: cute.Pointer, weight: cute.Pointer, y: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self._launch(o, gate, weight, y, rows, stream)
 
     @cute.kernel
-    def kernel(self, o: cute.Tensor, gate: cute.Tensor, weight: cute.Tensor, y: cute.Tensor):
+    def kernel(self, o: cute.Tensor, gate: cute.Tensor, weight: cute.Tensor, y: cute.Tensor,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tidx = Int32(cute.arch.thread_idx()[0])
         head = Int64(cute.arch.block_idx()[1]) * Int64(8) + Int64(tidx // Int32(32))
         lane = Int64(tidx % Int32(32))
@@ -203,24 +230,34 @@ class Qwen4GdnRecurrent:
         self.replay_rows = int(replay_rows)
 
     @cute.jit
-    def __call__(self, qkv: cute.Pointer, a_raw: cute.Pointer, b_raw: cute.Pointer, a_log: cute.Pointer,
-                 dt_bias: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, out: cute.Pointer,
-                 replay: cute.Pointer, spec: Int32, rows: Int32, stream: cuda.CUstream):
+    def _launch(self, qkv: cute.Pointer, a_raw: cute.Pointer, b_raw: cute.Pointer, a_log: cute.Pointer,
+                dt_bias: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, out: cute.Pointer,
+                replay: cute.Pointer, spec: Int32, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         """With ``spec`` != 0 the state is read but not stored; each row's normalized
         key, value, decay and beta go to ``replay`` (``gdn_replay_layout``) for
         ``Qwen4GdnCommit``."""
         m = Int64(rows)
-        self.kernel(
-            cute.make_tensor(qkv, cute.make_layout((m, self.qkv_width), stride=(self.qkv_width, 1))),
-            cute.make_tensor(a_raw, cute.make_layout((m, self.heads), stride=(self.ab_stride, 1))),
-            cute.make_tensor(b_raw, cute.make_layout((m, self.heads), stride=(self.ab_stride, 1))),
-            cute.make_tensor(a_log, cute.make_layout((self.heads,))),
-            cute.make_tensor(dt_bias, cute.make_layout((self.heads,))),
-            state,
-            cute.make_tensor(slots, cute.make_layout((m,))),
-            cute.make_tensor(out, cute.make_layout((m, self.width), stride=(self.width, 1))),
-            replay, spec, rows,
-        ).launch(grid=(self.heads, HEAD // self.v_block, 1), block=(self.threads, 1, 1), stream=stream)
+        qkv_t = cute.make_tensor(qkv, cute.make_layout((m, self.qkv_width), stride=(self.qkv_width, 1)))
+        a_t = cute.make_tensor(a_raw, cute.make_layout((m, self.heads), stride=(self.ab_stride, 1)))
+        b_t = cute.make_tensor(b_raw, cute.make_layout((m, self.heads), stride=(self.ab_stride, 1)))
+        alog_t = cute.make_tensor(a_log, cute.make_layout((self.heads,)))
+        dt_t = cute.make_tensor(dt_bias, cute.make_layout((self.heads,)))
+        slots_t = cute.make_tensor(slots, cute.make_layout((m,)))
+        out_t = cute.make_tensor(out, cute.make_layout((m, self.width), stride=(self.width, 1)))
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(qkv_t, a_t, b_t, alog_t, dt_t, state, slots_t, out_t, replay, spec, rows).launch(
+                grid=(self.heads, HEAD // self.v_block, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(qkv_t, a_t, b_t, alog_t, dt_t, state, slots_t, out_t,
+                        replay, spec, rows, live_rows_ptr).launch(
+                grid=(self.heads, HEAD // self.v_block, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
+    def __call__(self, qkv: cute.Pointer, a_raw: cute.Pointer, b_raw: cute.Pointer, a_log: cute.Pointer,
+                 dt_bias: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, out: cute.Pointer,
+                 replay: cute.Pointer, spec: Int32, rows: Int32, stream: cuda.CUstream):
+        self._launch(qkv, a_raw, b_raw, a_log, dt_bias, state, slots, out, replay, spec, rows, stream)
 
     @cute.jit
     def _state_tensor(self, state: cute.Pointer, slot: Int64, head: Int64) -> cute.Tensor:
@@ -231,9 +268,13 @@ class Qwen4GdnRecurrent:
     @cute.kernel
     def kernel(self, qkv: cute.Tensor, a_raw: cute.Tensor, b_raw: cute.Tensor, a_log: cute.Tensor,
                dt_bias: cute.Tensor, state: cute.Pointer, slots: cute.Tensor, out: cute.Tensor,
-               replay_ptr: cute.Pointer, spec: Int32, rows: Int32):
+               replay_ptr: cute.Pointer, spec: Int32, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         head = Int64(cute.arch.block_idx()[0])
         tidx = Int32(cute.arch.thread_idx()[0])
+        live = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            live = load_live_rows(rows, live_rows_ptr)
         layout = gdn_replay_layout(self.key_heads, self.heads, self.qkv_width, self.replay_rows)
         base = Int64(replay_ptr.toint())
         replay_k = _replay_f32(base + Int64(layout["k"]), self.key_heads, HEAD, self.replay_rows)
@@ -257,7 +298,7 @@ class Qwen4GdnRecurrent:
         rate = cute.math.exp(Float32(a_log[head]), fastmath=False)
         bias = Float32(dt_bias[head])
         current = Int64(-1)
-        for t in cutlass.range(rows, unroll=1):
+        for t in cutlass.range(live, unroll=1):
             row = Int64(t)
             slot = Int64(slots[row])
             if slot != current:

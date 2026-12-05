@@ -122,6 +122,7 @@ from ._fp8_weights import FP8_DECODE_ROWS, Fp8Projection, check_w8_mode, fp8_onl
     w8_scalars
 from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, Qwen4Geometry, Qwen4MoeGeometry, Scalar, compile_program, qwen_core_name
 from ._glm_kernels import glm_projection
+from ._live_rows import with_live_rows
 from ._qwen4_attention_kernels import (
     Qwen4AttnPost,
     Qwen4BlockTopK,
@@ -190,9 +191,26 @@ class _AttentionProjection:
         self.proj = projection(g.attn_in_width, g.hidden, fp8, fixed_bf16=isinstance(g, Qwen4MoeGeometry))
 
     @cute.jit
+    def body(self, x: cute.Pointer, w_in: cute.Pointer, w_in_fp8: cute.Pointer,
+             w_in_scale: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+             live_rows_ptr: cute.Pointer | None = None):
+        self.proj(x, w_in, w_in_fp8, w_in_scale,
+                  _ptr(cutlass.BFloat16, Int64(scratch.toint())), rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, w_in: cute.Pointer, scratch: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        self.proj(x, w_in, w_in, w_in, _ptr(cutlass.BFloat16, Int64(scratch.toint())), rows, stream)
+        self.body(x, w_in, w_in, w_in, scratch, rows, stream)
+
+
+class _AttentionProjectionLive:
+    def __init__(self, inner: _AttentionProjection):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner.body(x, w_in, w_in, w_in, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _AttentionProjectionFp8(_AttentionProjection):
@@ -202,8 +220,18 @@ class _AttentionProjectionFp8(_AttentionProjection):
     @cute.jit
     def __call__(self, x: cute.Pointer, w_in: cute.Pointer, w_in_fp8: cute.Pointer,
                  w_in_scale: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.proj(x, w_in, w_in_fp8, w_in_scale,
-                  _ptr(cutlass.BFloat16, Int64(scratch.toint())), rows, stream)
+        self.body(x, w_in, w_in_fp8, w_in_scale, scratch, rows, stream)
+
+
+class _AttentionProjectionFp8Live:
+    def __init__(self, inner: _AttentionProjectionFp8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in: cute.Pointer, w_in_fp8: cute.Pointer,
+                 w_in_scale: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner.body(x, w_in, w_in_fp8, w_in_scale, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _AttentionProjectionW8:
@@ -213,11 +241,12 @@ class _AttentionProjectionW8:
 
     @cute.jit
     def body(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer,
-             scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+             scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream,
+             live_rows_ptr: cute.Pointer | None = None):
         base = Int64(scratch.toint())
         proj = _ptr(cutlass.BFloat16, base)
         qscratch = base + _align_i64(Int64(rows) * Int64(self.width * 2))
-        self.proj(x, w_in_fp8, w_in_scale, proj, rows, fp8_rows, qscratch, stream)
+        self.proj(x, w_in_fp8, w_in_scale, proj, rows, fp8_rows, qscratch, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _AttentionProjectionW8Decode(_AttentionProjectionW8):
@@ -225,6 +254,17 @@ class _AttentionProjectionW8Decode(_AttentionProjectionW8):
     def __call__(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer,
                  scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
         self.body(x, w_in_fp8, w_in_scale, scratch, rows, Int32(FP8_DECODE_ROWS), stream)
+
+
+class _AttentionProjectionW8DecodeLive:
+    def __init__(self, inner: _AttentionProjectionW8Decode):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner.body(x, w_in_fp8, w_in_scale, scratch, rows, Int32(FP8_DECODE_ROWS), stream,
+                        live_rows_ptr=live_rows_ptr)
 
 
 class _AttentionProjectionW8Prefill(_AttentionProjectionW8):
@@ -235,7 +275,8 @@ class _AttentionProjectionW8Prefill(_AttentionProjectionW8):
 
 
 def compile_qwen4_attn_projection_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: int,
-                                     fp8: bool = False, fp8_only: str | None = None) -> AotProgram:
+                                     fp8: bool = False, fp8_only: str | None = None,
+                                     live_rows: bool = False) -> AotProgram:
     """Only the native in-projection; output is the BF16 prefix of producer scratch."""
     if isinstance(g, Qwen4MoeGeometry) and (fp8 or fp8_only is not None):
         raise ValueError("Qwen4 MoE attention requires checkpoint BF16 projections")
@@ -243,24 +284,33 @@ def compile_qwen4_attn_projection_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, m
     if fp8_only is not None and fp8:
         raise ValueError("fp8 and fp8_only are exclusive")
     prefill = fp8_only is not None and check_w8_mode(fp8_only) == "prefill"
+    if live_rows and prefill:
+        raise ValueError("live_rows is supported only for decode attn_projection programs")
     if fp8_only is not None:
         launch = (_AttentionProjectionW8Prefill if prefill else _AttentionProjectionW8Decode)(g, max_rows, prefill)
+        program_launch = _AttentionProjectionW8DecodeLive(launch) if live_rows else launch
         weights = fp8_only_operands("w_in", g.attn_in_width, g.hidden, prefill=prefill)
     else:
         launch = _AttentionProjectionFp8(g) if fp8 else _AttentionProjection(g)
+        program_launch = (_AttentionProjectionFp8Live(launch) if fp8 else _AttentionProjectionLive(launch)) \
+            if live_rows else launch
         weights = (Operand("w_in", torch.bfloat16, f"[{g.attn_in_width},{g.hidden}]"),
                    *(fp8_operands("w_in", g.attn_in_width, g.hidden) if fp8 else ()))
     geometry = {"hidden": g.hidden, "in_width": g.attn_in_width, "max_rows": max_rows,
                 "fp8_weights": "only" if fp8_only is not None else fp8}
     if fp8_only is not None:
         geometry["mode"] = fp8_only
+    if live_rows:
+        geometry["live_rows"] = True
     return compile_program(
-        launch, name=qwen_core_name(g, "attn_projection"), operands=(
+        program_launch, name=qwen_core_name(g, "attn_projection"), operands=with_live_rows((
             Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"), *weights,
             Operand("scratch", torch.uint8, "[attn_producer_scratch_bytes]", "scratch"),
-        ),
+        ), live_rows),
         scalars=w8_scalars(prefill) if fp8_only is not None else (Scalar("rows"),),
-        key=(g.attn_in_width, g.hidden, max_rows, fp8_only, fp8, launch.proj.key()), geometry=geometry,
+        key=(g.attn_in_width, g.hidden, max_rows, fp8_only, fp8, launch.proj.key())
+        + (("live_rows",) if live_rows else ()),
+        geometry=geometry,
         scratch={"scratch": lambda rows: attn_producer_scratch_bytes(g, rows)
                  + (launch.proj.prefill_scratch_bytes(rows) if fp8_only is not None else 0)},
     )
@@ -272,23 +322,50 @@ class _AttentionPost:
         self.pool = Qwen4PoolKeys(g)
 
     @cute.jit
+    def body(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer, iq_norm: cute.Pointer,
+             ik_norm: cute.Pointer, rope_positions: cute.Pointer, block_rope_positions: cute.Pointer,
+             kv_slots: cute.Pointer, pool_slots: cute.Pointer, kv_cache: cute.Pointer,
+             token_keys: cute.Pointer, index_cache: cute.Pointer, query: cute.Pointer, gate: cute.Pointer,
+             index_q: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+             live_rows_ptr: cute.Pointer | None = None):
+        self.post._launch(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache, token_keys,
+                          query, gate, index_q, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.pool._launch(block_rope_positions, kv_slots, pool_slots, ik_norm, token_keys, index_cache, rows, stream,
+                          live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer, iq_norm: cute.Pointer,
                  ik_norm: cute.Pointer, rope_positions: cute.Pointer, block_rope_positions: cute.Pointer,
                  kv_slots: cute.Pointer, pool_slots: cute.Pointer, kv_cache: cute.Pointer,
                  token_keys: cute.Pointer, index_cache: cute.Pointer, query: cute.Pointer, gate: cute.Pointer,
                  index_q: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.post(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache, token_keys,
-                  query, gate, index_q, rows, stream)
-        self.pool(block_rope_positions, kv_slots, pool_slots, ik_norm, token_keys, index_cache, rows, stream)
+        self.body(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, block_rope_positions,
+                  kv_slots, pool_slots, kv_cache, token_keys, index_cache, query, gate, index_q, rows, stream)
+
+
+class _AttentionPostLive:
+    def __init__(self, inner: _AttentionPost):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer, iq_norm: cute.Pointer,
+                 ik_norm: cute.Pointer, rope_positions: cute.Pointer, block_rope_positions: cute.Pointer,
+                 kv_slots: cute.Pointer, pool_slots: cute.Pointer, kv_cache: cute.Pointer,
+                 token_keys: cute.Pointer, index_cache: cute.Pointer, query: cute.Pointer, gate: cute.Pointer,
+                 index_q: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner.body(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, block_rope_positions,
+                        kv_slots, pool_slots, kv_cache, token_keys, index_cache, query, gate, index_q,
+                        rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 def compile_qwen4_attn_post_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: int,
-                                kv_format: str = "bf16") -> AotProgram:
+                                kv_format: str = "bf16", live_rows: bool = False) -> AotProgram:
     """Format-specific writer and index pool, independent of projection weights or row capacity."""
     max_rows = _check_rows(max_rows)
     launch = _AttentionPost(g, kv_format)
+    program_launch = _AttentionPostLive(launch) if live_rows else launch
     return compile_program(
-        launch, name=qwen_core_name(g, "attn_post"), operands=(
+        program_launch, name=qwen_core_name(g, "attn_post"), operands=with_live_rows((
             Operand("proj", torch.bfloat16, f"[rows,{g.attn_in_width}]"),
             Operand("q_norm", torch.bfloat16, f"[{g.head_dim}]"),
             Operand("k_norm", torch.bfloat16, f"[{g.head_dim}]"),
@@ -304,13 +381,14 @@ def compile_qwen4_attn_post_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_row
             Operand("query", torch.bfloat16, f"[rows,{g.heads},{g.head_dim}]", "out"),
             Operand("gate", torch.bfloat16, f"[rows,{g.heads * g.head_dim}]", "out"),
             Operand("index_q", torch.bfloat16, f"[rows,{g.index_heads},{g.index_head_dim}]", "out"),
-        ),
+        ), live_rows),
         scalars=(Scalar("rows"),),
-        key=("mrope-v1", max_rows, g, kv_format),
+        key=("mrope-v1", max_rows, g, kv_format) + (("live_rows",) if live_rows else ()),
         geometry={"hidden": g.hidden, "heads": g.heads, "kv_heads": g.kv_heads, "head_dim": g.head_dim,
                   "index_heads": g.index_heads, "rope_dim": g.rope_dim, "rope_theta": g.rope_theta,
                   "mrope_section": [11, 11, 10], "record_bytes": g.kv_record_bytes(kv_format),
-                  "kv_format": kv_format, "page_rows": g.page_rows, "eps": g.norm_eps, "max_rows": max_rows},
+                  "kv_format": kv_format, "page_rows": g.page_rows, "eps": g.norm_eps, "max_rows": max_rows,
+                  **({"live_rows": True} if live_rows else {})},
     )
 
 
@@ -341,12 +419,31 @@ class _Producer:
              positions: cute.Pointer, rope_positions: cute.Pointer, block_rope_positions: cute.Pointer,
                  kv_slots: cute.Pointer, pool_slots: cute.Pointer, kv_cache: cute.Pointer,
              token_keys: cute.Pointer, index_cache: cute.Pointer, query: cute.Pointer, gate: cute.Pointer,
-             index_q: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+             index_q: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+             live_rows_ptr: cute.Pointer | None = None):
         proj = _ptr(cutlass.BFloat16, Int64(scratch.toint()))
-        self.proj(x, w_in, w_in_fp8, w_in_scale, proj, rows, stream)
-        self.post(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache, token_keys, query, gate,
-                  index_q, rows, stream)
-        self.pool(block_rope_positions, kv_slots, pool_slots, ik_norm, token_keys, index_cache, rows, stream)
+        self.proj(x, w_in, w_in_fp8, w_in_scale, proj, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.post._launch(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache, token_keys,
+                          query, gate, index_q, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.pool._launch(block_rope_positions, kv_slots, pool_slots, ik_norm, token_keys, index_cache, rows, stream,
+                          live_rows_ptr=live_rows_ptr)
+
+
+class _ProducerLive:
+    def __init__(self, inner: _Producer):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer,
+                 iq_norm: cute.Pointer, ik_norm: cute.Pointer, positions: cute.Pointer,
+                 rope_positions: cute.Pointer, block_rope_positions: cute.Pointer, kv_slots: cute.Pointer,
+                 pool_slots: cute.Pointer, kv_cache: cute.Pointer, token_keys: cute.Pointer,
+                 index_cache: cute.Pointer, query: cute.Pointer, gate: cute.Pointer, index_q: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner.body(x, w_in, w_in, w_in, q_norm, k_norm, iq_norm, ik_norm, positions,
+                        rope_positions, block_rope_positions, kv_slots, pool_slots, kv_cache,
+                        token_keys, index_cache, query, gate, index_q, scratch, rows, stream,
+                        live_rows_ptr=live_rows_ptr)
 
 
 class _ProducerFp8(_Producer):
@@ -363,6 +460,24 @@ class _ProducerFp8(_Producer):
         self.body(x, w_in, w_in_fp8, w_in_scale, q_norm, k_norm, iq_norm, ik_norm, positions,
                   rope_positions, block_rope_positions, kv_slots, pool_slots,
                   kv_cache, token_keys, index_cache, query, gate, index_q, scratch, rows, stream)
+
+
+class _ProducerFp8Live:
+    def __init__(self, inner: _ProducerFp8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer,
+                 q_norm: cute.Pointer, k_norm: cute.Pointer, iq_norm: cute.Pointer, ik_norm: cute.Pointer,
+                 positions: cute.Pointer, rope_positions: cute.Pointer, block_rope_positions: cute.Pointer,
+                 kv_slots: cute.Pointer, pool_slots: cute.Pointer, kv_cache: cute.Pointer,
+                 token_keys: cute.Pointer, index_cache: cute.Pointer, query: cute.Pointer, gate: cute.Pointer,
+                 index_q: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner.body(x, w_in, w_in_fp8, w_in_scale, q_norm, k_norm, iq_norm, ik_norm, positions,
+                        rope_positions, block_rope_positions, kv_slots, pool_slots,
+                        kv_cache, token_keys, index_cache, query, gate, index_q, scratch, rows, stream,
+                        live_rows_ptr=live_rows_ptr)
 
 
 class _ProducerW8:
@@ -386,14 +501,16 @@ class _ProducerW8:
                  rope_positions: cute.Pointer, block_rope_positions: cute.Pointer,
              kv_slots: cute.Pointer, pool_slots: cute.Pointer, kv_cache: cute.Pointer, token_keys: cute.Pointer,
              index_cache: cute.Pointer, query: cute.Pointer, gate: cute.Pointer, index_q: cute.Pointer,
-             scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+             scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream,
+             live_rows_ptr: cute.Pointer | None = None):
         base = Int64(scratch.toint())
         proj = _ptr(cutlass.BFloat16, base)
         qscratch = base + _align_i64(Int64(rows) * Int64(self.g.attn_in_width * 2))
-        self.proj(x, w_in_fp8, w_in_scale, proj, rows, fp8_rows, qscratch, stream)
-        self.post(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache, token_keys, query, gate,
-                  index_q, rows, stream)
-        self.pool(block_rope_positions, kv_slots, pool_slots, ik_norm, token_keys, index_cache, rows, stream)
+        self.proj(x, w_in_fp8, w_in_scale, proj, rows, fp8_rows, qscratch, stream, live_rows_ptr=live_rows_ptr)
+        self.post._launch(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache, token_keys,
+                          query, gate, index_q, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.pool._launch(block_rope_positions, kv_slots, pool_slots, ik_norm, token_keys, index_cache, rows, stream,
+                          live_rows_ptr=live_rows_ptr)
 
 
 class _ProducerW8Decode(_ProducerW8):
@@ -408,6 +525,23 @@ class _ProducerW8Decode(_ProducerW8):
                   rope_positions, block_rope_positions, kv_slots, pool_slots,
                   kv_cache, token_keys, index_cache, query, gate, index_q, scratch, rows, Int32(FP8_DECODE_ROWS),
                   stream)
+
+
+class _ProducerW8DecodeLive:
+    def __init__(self, inner: _ProducerW8Decode):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer, q_norm: cute.Pointer,
+                 k_norm: cute.Pointer, iq_norm: cute.Pointer, ik_norm: cute.Pointer, positions: cute.Pointer,
+                 rope_positions: cute.Pointer, block_rope_positions: cute.Pointer,
+                 kv_slots: cute.Pointer, pool_slots: cute.Pointer, kv_cache: cute.Pointer, token_keys: cute.Pointer,
+                 index_cache: cute.Pointer, query: cute.Pointer, gate: cute.Pointer, index_q: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner.body(x, w_in_fp8, w_in_scale, q_norm, k_norm, iq_norm, ik_norm, positions,
+                        rope_positions, block_rope_positions, kv_slots, pool_slots,
+                        kv_cache, token_keys, index_cache, query, gate, index_q, scratch, rows,
+                        Int32(FP8_DECODE_ROWS), stream, live_rows_ptr=live_rows_ptr)
 
 
 class _ProducerW8Prefill(_ProducerW8):
@@ -425,7 +559,7 @@ class _ProducerW8Prefill(_ProducerW8):
 
 def compile_qwen4_attn_producer_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: int,
                                     fp8: bool = False, fp8_only: str | None = None,
-                                    kv_format: str = "bf16") -> AotProgram:
+                                    kv_format: str = "bf16", live_rows: bool = False) -> AotProgram:
     """Full-attention producer for ``rows <= max_rows``; see the module docstring.
     ``fp8`` adds ``w_in_fp8``/``w_in_scale`` (E4M3, FP32 128x128 block scales) for rows up to
     the program's decode capacity (``FP8_DECODE_ROWS``); ``fp8_only`` (``"decode"`` /
@@ -436,15 +570,19 @@ def compile_qwen4_attn_producer_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max
     if fp8_only is not None and fp8:
         raise ValueError("fp8 and fp8_only are exclusive")
     prefill = fp8_only is not None and check_w8_mode(fp8_only) == "prefill"
+    if live_rows and prefill:
+        raise ValueError("live_rows is supported only for decode attn_producer programs")
     if fp8_only is not None:
         launch = (_ProducerW8Prefill if prefill else _ProducerW8Decode)(g, max_rows, prefill, kv_format)
+        program_launch = _ProducerW8DecodeLive(launch) if live_rows else launch
     else:
         launch = (_ProducerFp8 if fp8 else _Producer)(g, kv_format=kv_format)
+        program_launch = (_ProducerFp8Live(launch) if fp8 else _ProducerLive(launch)) if live_rows else launch
     h, n, d, ih = g.hidden, g.heads, g.head_dim, g.index_heads
     weights = (fp8_only_operands("w_in", g.attn_in_width, h, prefill=prefill) if fp8_only is not None else
                (Operand("w_in", torch.bfloat16, f"[{g.attn_in_width},{h}]"),
                 *(fp8_operands("w_in", g.attn_in_width, h) if fp8 else ())))
-    operands = (
+    operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
         *weights,
         Operand("q_norm", torch.bfloat16, f"[{d}]"),
@@ -463,24 +601,25 @@ def compile_qwen4_attn_producer_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max
         Operand("gate", torch.bfloat16, f"[rows,{n * d}]", "out"),
         Operand("index_q", torch.bfloat16, f"[rows,{ih},{g.index_head_dim}]", "out"),
         Operand("scratch", torch.uint8, "[attn_producer_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     if fp8_only is not None:
         return compile_program(
-            launch, name=qwen_core_name(g, "attn_producer"), operands=operands, scalars=w8_scalars(prefill),
-            key=("mrope-v1", max_rows, fp8_only, launch.key()),
+            program_launch, name=qwen_core_name(g, "attn_producer"), operands=operands, scalars=w8_scalars(prefill),
+            key=("mrope-v1", max_rows, fp8_only, launch.key()) + (("live_rows",) if live_rows else ()),
             geometry={"hidden": h, "heads": n, "kv_heads": g.kv_heads, "head_dim": d, "index_heads": ih,
                       "rope_dim": g.rope_dim, "rope_theta": g.rope_theta, "mrope_section": [11, 11, 10], "record_bytes": g.kv_record_bytes(kv_format), "kv_format": kv_format,
                       "page_rows": g.page_rows, "eps": g.norm_eps, "max_rows": max_rows, "fp8_weights": "only",
-                      "mode": fp8_only},
+                      "mode": fp8_only, **({"live_rows": True} if live_rows else {})},
             scratch={"scratch": launch.scratch_bytes},
             doc=__doc__,
         )
     return compile_program(
-        launch, name=qwen_core_name(g, "attn_producer"), operands=operands, scalars=(Scalar("rows"),),
-        key=("mrope-v1", max_rows, launch.key()),
+        program_launch, name=qwen_core_name(g, "attn_producer"), operands=operands, scalars=(Scalar("rows"),),
+        key=("mrope-v1", max_rows, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "heads": n, "kv_heads": g.kv_heads, "head_dim": d, "index_heads": ih,
                   "rope_dim": g.rope_dim, "rope_theta": g.rope_theta, "mrope_section": [11, 11, 10], "record_bytes": g.kv_record_bytes(kv_format), "kv_format": kv_format,
-                  "page_rows": g.page_rows, "eps": g.norm_eps, "max_rows": max_rows, "fp8_weights": fp8},
+                  "page_rows": g.page_rows, "eps": g.norm_eps, "max_rows": max_rows, "fp8_weights": fp8,
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: attn_producer_scratch_bytes(g, rows)},
         doc=__doc__,
     )
@@ -528,9 +667,9 @@ class _IndexTopK:
         return (tuple(sorted(self.layout.items())), self.g)
 
     @cute.jit
-    def __call__(self, index_q: cute.Pointer, positions: cute.Pointer, index_cache: cute.Pointer,
-                 page_table: cute.Pointer, output_indices: cute.Pointer, scratch: cute.Pointer, rows: Int32,
-                 table_stride: Int32, stream: cuda.CUstream):
+    def body(self, index_q: cute.Pointer, positions: cute.Pointer, index_cache: cute.Pointer,
+             page_table: cute.Pointer, output_indices: cute.Pointer, scratch: cute.Pointer, rows: Int32,
+             table_stride: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         L = self.layout
         g = self.g
         base = Int64(scratch.toint())
@@ -539,7 +678,7 @@ class _IndexTopK:
         counts = _ptr(Int32, base + Int64(L["counts"]), 4)
         merges = _ptr(Int32, base + Int64(L["merges"]), 4)
         scores = _ptr(Float32, base + Int64(L["scores"]), 4)
-        self.tables(positions, requests, lengths, rows, Int32(0), stream)
+        self.tables._launch(positions, requests, lengths, rows, Int32(0), stream, live_rows_ptr=live_rows_ptr)
         q_row = g.index_heads * g.index_head_dim * 2
         start = Int32(0)
         while start < rows:
@@ -549,52 +688,88 @@ class _IndexTopK:
             pos = _ptr(Int64, Int64(positions.toint()) + s64 * Int64(8), 8)
             req = _ptr(Int32, Int64(requests.toint()) + s64 * Int64(4), 4)
             out = _ptr(Int32, Int64(output_indices.toint()) + s64 * Int64(g.index_blocks * 4), 4)
-            self.score((q, pos, req, lengths, index_cache, page_table, scores, counts, merges),
-                       (Int64(g.page_rows * g.index_head_dim), Int64(g.index_head_dim), Int64(table_stride),
-                        Int64(L["groups"])),
-                       n, Int32(0), Int32(L["groups"]), stream)
-            self.topk(pos, scores, out, n, Int64(L["groups"]), stream)
+            self.score._launch((q, pos, req, lengths, index_cache, page_table, scores, counts, merges),
+                               (Int64(g.page_rows * g.index_head_dim), Int64(g.index_head_dim), Int64(table_stride),
+                                Int64(L["groups"])),
+                               n, Int32(0), Int32(L["groups"]), stream,
+                               live_rows_ptr=live_rows_ptr, live_rows_cap=rows, row_offset=start)
+            self.topk._launch(pos, scores, out, n, Int64(L["groups"]), stream,
+                              live_rows_ptr=live_rows_ptr, live_rows_cap=rows, row_offset=start)
             start = start + n
+
+    @cute.jit
+    def __call__(self, index_q: cute.Pointer, positions: cute.Pointer, index_cache: cute.Pointer,
+                 page_table: cute.Pointer, output_indices: cute.Pointer, scratch: cute.Pointer, rows: Int32,
+                 table_stride: Int32, stream: cuda.CUstream):
+        self.body(index_q, positions, index_cache, page_table, output_indices, scratch, rows, table_stride, stream)
+
+
+class _IndexTopKLive:
+    def __init__(self, inner: _IndexTopK):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, index_q: cute.Pointer, positions: cute.Pointer, index_cache: cute.Pointer,
+                 page_table: cute.Pointer, output_indices: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, table_stride: Int32, stream: cuda.CUstream):
+        self.inner.body(index_q, positions, index_cache, page_table, output_indices, scratch, rows, table_stride,
+                        stream, live_rows_ptr=live_rows_ptr)
 
 
 def compile_qwen4_index_topk_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: int,
-                                 max_context: int = 65536) -> AotProgram:
+                                 max_context: int = 65536, live_rows: bool = False) -> AotProgram:
     """QSA top-512 blocks per row; see the module docstring."""
     max_rows = _check_rows(max_rows)
     if int(max_context) % (g.index_block * g.page_rows):
         raise ValueError("max_context must be a multiple of 256")
     launch = _IndexTopK(g, max_rows, int(max_context))
+    program_launch = _IndexTopKLive(launch) if live_rows else launch
     ih, dd = g.index_heads, g.index_head_dim
-    operands = (
+    operands = with_live_rows((
         Operand("index_q", torch.bfloat16, f"[rows,{ih},{dd}]"),
         Operand("positions", torch.int64, "[rows]", align=8),
         Operand("index_cache", torch.bfloat16, f"[pool_slots,{dd}]"),
         Operand("page_table", torch.int32, "[rows|1,table_stride]", align=4),
         Operand("output_indices", torch.int32, f"[rows,{g.index_blocks}]", "out", align=4),
         Operand("scratch", torch.uint8, "[index_topk_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     return compile_program(
-        launch, name=qwen_core_name(g, "index_topk"), operands=operands,
-        scalars=(Scalar("rows"), Scalar("table_stride")), key=(max_rows, launch.key()),
+        program_launch, name=qwen_core_name(g, "index_topk"), operands=operands,
+        scalars=(Scalar("rows"), Scalar("table_stride")),
+        key=(max_rows, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry={"index_heads": ih, "index_head_dim": dd, "blocks": g.index_blocks, "block": g.index_block,
-                  "max_rows": max_rows, "max_context": int(max_context), "chunk_rows": launch.layout["chunk"]},
+                  "max_rows": max_rows, "max_context": int(max_context), "chunk_rows": launch.layout["chunk"],
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: index_topk_scratch_bytes(g, rows, max_context)},
         doc=__doc__,
     )
 
 
-def compile_qwen4_index_expand_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT) -> AotProgram:
+class _IndexExpandLive:
+    def __init__(self, inner: Qwen4IndexExpand):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, positions: cute.Pointer, blocks: cute.Pointer, indices: cute.Pointer, lengths: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(positions, blocks, indices, lengths, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_qwen4_index_expand_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, live_rows: bool = False) -> AotProgram:
     """Selected blocks (or every token up to 2051) to logical positions plus the open tail."""
     launch = Qwen4IndexExpand(pools=g.index_blocks, width=g.sparse_topk, dense_limit=g.dense_limit,
                               kpool=g.index_block)
+    program_launch = _IndexExpandLive(launch) if live_rows else launch
     return compile_program(
-        launch, name=qwen_core_name(g, "index_expand"),
-        operands=(Operand("positions", torch.int64, "[rows]", align=8),
+        program_launch, name=qwen_core_name(g, "index_expand"),
+        operands=with_live_rows((Operand("positions", torch.int64, "[rows]", align=8),
                   Operand("blocks", torch.int32, f"[rows,{g.index_blocks}]", align=4),
                   Operand("indices", torch.int32, f"[rows,{g.sparse_topk}]", "out", align=4),
-                  Operand("lengths", torch.int32, "[rows]", "out", align=4)),
-        scalars=(Scalar("rows"),), key=(g.index_blocks, g.sparse_topk, g.dense_limit),
-        geometry={"blocks": g.index_blocks, "width": g.sparse_topk, "dense_limit": g.dense_limit},
+                  Operand("lengths", torch.int32, "[rows]", "out", align=4)), live_rows),
+        scalars=(Scalar("rows"),),
+        key=(g.index_blocks, g.sparse_topk, g.dense_limit) + (("live_rows",) if live_rows else ()),
+        geometry={"blocks": g.index_blocks, "width": g.sparse_topk, "dense_limit": g.dense_limit,
+                  **({"live_rows": True} if live_rows else {})},
         doc=__doc__,
     )
 
@@ -655,10 +830,10 @@ class _SparseGqa:
                 self.route, self.plan_capacity_rows)
 
     @cute.jit
-    def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer,
-                 page_table: cute.Pointer, indices: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
-                 rows: Int32, table_width: Int32, table_stride: Int32, plan_rows: Int32,
-                 stream: cuda.CUstream):
+    def body(self, query: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer,
+             page_table: cute.Pointer, indices: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+             rows: Int32, table_width: Int32, table_stride: Int32, plan_rows: Int32,
+             stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         g = self.g
         L = self.layout
         base = Int64(scratch.toint())
@@ -676,7 +851,7 @@ class _SparseGqa:
         if table_stride == Int32(0):
             shared = Int32(1)
             width = table_width
-        self.tables(positions, requests, lengths, rows, shared, stream)
+        self.tables._launch(positions, requests, lengths, rows, shared, stream, live_rows_ptr=live_rows_ptr)
         if cutlass.const_expr(self.int_layout is not None):
             keys = _ptr(cutlass.Uint8, Int64(kv_cache.toint()))
             values = keys
@@ -690,17 +865,35 @@ class _SparseGqa:
         scale = Float32(g.softmax_scale)
         pages = Int64(1 << 40)
         if cutlass.const_expr(self.route == "decode"):
-            self.split(query, keys, values, dummy, dummy, page_table, requests, indices, positions, partial, lse,
-                       out, pages, Int64(rows), Int64(width), scale, rows, splits, stream)
-            if plan_rows > splits:
-                self.merge.serial.kernel(partial, lse, out, splits).launch(
-                    grid=(g.heads, rows, 1), block=(128, 1, 1), stream=stream)
+            self.split._launch(query, keys, values, dummy, dummy, page_table, requests, indices, positions, partial,
+                               lse, out, pages, Int64(rows), Int64(width), scale, rows, splits, stream,
+                               live_rows_ptr=live_rows_ptr)
+            if cutlass.const_expr(live_rows_ptr is None):
+                if plan_rows > splits:
+                    self.merge.serial.kernel(partial, lse, out, splits).launch(
+                        grid=(g.heads, rows, 1), block=(128, 1, 1), stream=stream)
+                else:
+                    self.merge.cooperative.kernel(partial, lse, out, splits).launch(
+                        grid=(g.heads, rows, g.head_dim // 32), block=(128, 1, 1), stream=stream)
             else:
-                self.merge.cooperative.kernel(partial, lse, out, splits).launch(
-                    grid=(g.heads, rows, g.head_dim // 32), block=(128, 1, 1), stream=stream)
+                if plan_rows > splits:
+                    self.merge.serial.kernel(partial, lse, out, splits, rows, live_rows_ptr).launch(
+                        grid=(g.heads, rows, 1), block=(128, 1, 1), stream=stream)
+                else:
+                    self.merge.cooperative.kernel(partial, lse, out, splits, rows, live_rows_ptr).launch(
+                        grid=(g.heads, rows, g.head_dim // 32), block=(128, 1, 1), stream=stream)
         else:
-            self.direct(query, keys, values, dummy, dummy, page_table, requests, indices, positions, partial,
-                        lse, out, pages, Int64(rows), Int64(width), scale, rows, Int32(1), stream)
+            self.direct._launch(query, keys, values, dummy, dummy, page_table, requests, indices, positions, partial,
+                                lse, out, pages, Int64(rows), Int64(width), scale, rows, Int32(1), stream,
+                                live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer,
+                 page_table: cute.Pointer, indices: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 rows: Int32, table_width: Int32, table_stride: Int32, plan_rows: Int32,
+                 stream: cuda.CUstream):
+        self.body(query, kv_cache, positions, page_table, indices, out, scratch, rows, table_width, table_stride,
+                  plan_rows, stream)
 
     @cute.jit
     def _splits(self, rows: Int32) -> Int32:
@@ -712,21 +905,38 @@ class _SparseGqa:
         return splits
 
 
+class _SparseGqaLive:
+    def __init__(self, inner: _SparseGqa):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer,
+                 page_table: cute.Pointer, indices: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, table_width: Int32, table_stride: Int32,
+                 plan_rows: Int32, stream: cuda.CUstream):
+        self.inner.body(query, kv_cache, positions, page_table, indices, out, scratch, rows, table_width,
+                        table_stride, plan_rows, stream, live_rows_ptr=live_rows_ptr)
+
+
 def compile_qwen4_sparse_gqa_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: int,
                                  direct_kv_warps: int = 2, split_kv_warps: int = 2,
                                  kv_format: str = "bf16", route: str = "decode",
-                                 plan_capacity_rows: int = SPLIT_MAX_ROWS) -> AotProgram:
+                                 plan_capacity_rows: int = SPLIT_MAX_ROWS,
+                                 live_rows: bool = False) -> AotProgram:
     """Explicit prefill/direct or decode/split GQA; live rows never choose the recipe."""
     max_rows = _check_rows(max_rows)
     if route not in ("decode", "prefill"):
         raise ValueError("route must be decode or prefill")
+    if live_rows and route != "decode":
+        raise ValueError("live_rows is supported only for decode sparse_gqa programs")
     if type(plan_capacity_rows) is not int or not 1 <= plan_capacity_rows <= SPLIT_MAX_ROWS:
         raise ValueError("plan_capacity_rows outside sparse GQA numerical domain")
     # The MoE target, prefill and verify use the same direct per-query reduction.
     physical_route = "prefill" if isinstance(g, Qwen4MoeGeometry) else route
     launch = _SparseGqa(g, max_rows, direct_kv_warps, split_kv_warps, kv_format, physical_route, plan_capacity_rows)
+    program_launch = _SparseGqaLive(launch) if live_rows else launch
     n, d = g.heads, g.head_dim
-    operands = (
+    operands = with_live_rows((
         Operand("query", torch.bfloat16, f"[rows,{n},{d}]"),
         Operand("kv_cache", torch.uint8, f"[pages,{g.page_rows * g.kv_record_bytes(kv_format)}]"),
         Operand("positions", torch.int64, "[rows]", align=8),
@@ -734,11 +944,11 @@ def compile_qwen4_sparse_gqa_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_ro
         Operand("indices", torch.int32, f"[rows,{g.sparse_topk}]", align=4),
         Operand("out", torch.bfloat16, f"[rows,{n * d}]", "out"),
         Operand("scratch", torch.uint8, "[sparse_gqa_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     return compile_program(
-        launch, name=qwen_core_name(g, "sparse_gqa"), operands=operands,
+        program_launch, name=qwen_core_name(g, "sparse_gqa"), operands=operands,
         scalars=(Scalar("rows"), Scalar("table_width"), Scalar("table_stride"), Scalar("plan_rows")),
-        key=(max_rows, launch.key()),
+        key=(max_rows, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry={"heads": n, "kv_heads": g.kv_heads, "head_dim": d, "width": g.sparse_topk,
                   "softmax_scale": g.softmax_scale, "max_rows": max_rows, "split_max_rows": SPLIT_MAX_ROWS,
                   "kv_warps": list(launch.kv_warps), "kv_format": kv_format,
@@ -748,7 +958,8 @@ def compile_qwen4_sparse_gqa_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_ro
                       "attention_plan_scratch": [{"rows_cap": cap, "scratch": sparse_gqa_scratch_bytes(
                           g, max_rows, route=physical_route, plan_rows=cap)}
                           for cap in sorted({min(c, plan_capacity_rows) for c in (1, 4, plan_capacity_rows)})]}
-                     if route == "decode" else {})},
+                     if route == "decode" else {}),
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: sparse_gqa_scratch_bytes(g, max_rows, route=physical_route)},
         doc=__doc__,
     )
@@ -779,10 +990,21 @@ class _AttnO:
 
     @cute.jit
     def body(self, attn: cute.Pointer, gate: cute.Pointer, w_o: cute.Pointer, w_o_fp8: cute.Pointer,
-             w_o_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+             w_o_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+             live_rows_ptr: cute.Pointer | None = None):
         gated = _ptr(cutlass.BFloat16, Int64(scratch.toint()))
-        self.gate(attn, gate, gated, rows, stream)
-        self.o_proj(gated, w_o, w_o_fp8, w_o_scale, out, rows, stream)
+        self.gate._launch(attn, gate, gated, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.o_proj(gated, w_o, w_o_fp8, w_o_scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _AttnOLive:
+    def __init__(self, inner: _AttnO):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, attn: cute.Pointer, gate: cute.Pointer, w_o: cute.Pointer, out: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner.body(attn, gate, w_o, w_o, w_o, out, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _AttnOFp8(_AttnO):
@@ -794,6 +1016,18 @@ class _AttnOFp8(_AttnO):
                  w_o_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer, rows: Int32,
                  stream: cuda.CUstream):
         self.body(attn, gate, w_o, w_o_fp8, w_o_scale, out, scratch, rows, stream)
+
+
+class _AttnOFp8Live:
+    def __init__(self, inner: _AttnOFp8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, attn: cute.Pointer, gate: cute.Pointer, w_o: cute.Pointer, w_o_fp8: cute.Pointer,
+                 w_o_scale: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner.body(attn, gate, w_o, w_o_fp8, w_o_scale, out, scratch, rows, stream,
+                        live_rows_ptr=live_rows_ptr)
 
 
 class _AttnOW8:
@@ -812,12 +1046,13 @@ class _AttnOW8:
 
     @cute.jit
     def body(self, attn: cute.Pointer, gate: cute.Pointer, w_o_fp8: cute.Pointer, w_o_scale: cute.Pointer,
-             out: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+             out: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream,
+             live_rows_ptr: cute.Pointer | None = None):
         base = Int64(scratch.toint())
         gated = _ptr(cutlass.BFloat16, base)
         qscratch = base + _align_i64(Int64(rows) * Int64(self.g.heads * self.g.head_dim * 2))
-        self.gate(attn, gate, gated, rows, stream)
-        self.o_proj(gated, w_o_fp8, w_o_scale, out, rows, fp8_rows, qscratch, stream)
+        self.gate._launch(attn, gate, gated, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.o_proj(gated, w_o_fp8, w_o_scale, out, rows, fp8_rows, qscratch, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _AttnOW8Decode(_AttnOW8):
@@ -825,6 +1060,18 @@ class _AttnOW8Decode(_AttnOW8):
     def __call__(self, attn: cute.Pointer, gate: cute.Pointer, w_o_fp8: cute.Pointer, w_o_scale: cute.Pointer,
                  out: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
         self.body(attn, gate, w_o_fp8, w_o_scale, out, scratch, rows, Int32(FP8_DECODE_ROWS), stream)
+
+
+class _AttnOW8DecodeLive:
+    def __init__(self, inner: _AttnOW8Decode):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, attn: cute.Pointer, gate: cute.Pointer, w_o_fp8: cute.Pointer, w_o_scale: cute.Pointer,
+                 out: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner.body(attn, gate, w_o_fp8, w_o_scale, out, scratch, rows, Int32(FP8_DECODE_ROWS), stream,
+                        live_rows_ptr=live_rows_ptr)
 
 
 class _AttnOW8Prefill(_AttnOW8):
@@ -835,7 +1082,8 @@ class _AttnOW8Prefill(_AttnOW8):
 
 
 def compile_qwen4_attn_o_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: int,
-                             fp8: bool = False, fp8_only: str | None = None) -> AotProgram:
+                             fp8: bool = False, fp8_only: str | None = None,
+                             live_rows: bool = False) -> AotProgram:
     """``o_proj(attn * sigmoid(gate))``; see the module docstring. ``fp8`` adds
     ``w_o_fp8``/``w_o_scale`` for rows up to the program's decode capacity;
     ``fp8_only`` (``"decode"`` /
@@ -847,33 +1095,41 @@ def compile_qwen4_attn_o_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: 
         if fp8:
             raise ValueError("fp8 and fp8_only are exclusive")
         prefill = check_w8_mode(fp8_only) == "prefill"
+        if live_rows and prefill:
+            raise ValueError("live_rows is supported only for decode attn_o programs")
         launch = (_AttnOW8Prefill if prefill else _AttnOW8Decode)(g, max_rows, prefill)
+        program_launch = _AttnOW8DecodeLive(launch) if live_rows else launch
         h, w = g.hidden, g.heads * g.head_dim
         return compile_program(
-            launch, name=qwen_core_name(g, "attn_o"),
-            operands=(Operand("attn", torch.bfloat16, f"[rows,{w}]"),
+            program_launch, name=qwen_core_name(g, "attn_o"),
+            operands=with_live_rows((Operand("attn", torch.bfloat16, f"[rows,{w}]"),
                       Operand("gate", torch.bfloat16, f"[rows,{w}]"),
                       *fp8_only_operands("w_o", h, w, prefill=prefill),
                       Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
-                      Operand("scratch", torch.uint8, "[attn_o_scratch_bytes]", "scratch")),
-            scalars=w8_scalars(prefill), key=(max_rows, fp8_only, launch.key()),
-            geometry={"hidden": h, "width": w, "max_rows": max_rows, "fp8_weights": "only", "mode": fp8_only},
+                      Operand("scratch", torch.uint8, "[attn_o_scratch_bytes]", "scratch")), live_rows),
+            scalars=w8_scalars(prefill),
+            key=(max_rows, fp8_only, launch.key()) + (("live_rows",) if live_rows else ()),
+            geometry={"hidden": h, "width": w, "max_rows": max_rows, "fp8_weights": "only", "mode": fp8_only,
+                      **({"live_rows": True} if live_rows else {})},
             scratch={"scratch": launch.scratch_bytes},
             doc=__doc__,
         )
     launch = (_AttnOFp8 if fp8 else _AttnO)(g)
+    program_launch = (_AttnOFp8Live(launch) if fp8 else _AttnOLive(launch)) if live_rows else launch
     h, w = g.hidden, g.heads * g.head_dim
-    operands = (
+    operands = with_live_rows((
         Operand("attn", torch.bfloat16, f"[rows,{w}]"),
         Operand("gate", torch.bfloat16, f"[rows,{w}]"),
         Operand("w_o", torch.bfloat16, f"[{h},{w}]"),
         *(fp8_operands("w_o", h, w) if fp8 else ()),
         Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
         Operand("scratch", torch.uint8, "[attn_o_scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     return compile_program(
-        launch, name=qwen_core_name(g, "attn_o"), operands=operands, scalars=(Scalar("rows"),), key=(max_rows, launch.key()),
-        geometry={"hidden": h, "width": w, "max_rows": max_rows, "fp8_weights": fp8},
+        program_launch, name=qwen_core_name(g, "attn_o"), operands=operands, scalars=(Scalar("rows"),),
+        key=(max_rows, launch.key()) + (("live_rows",) if live_rows else ()),
+        geometry={"hidden": h, "width": w, "max_rows": max_rows, "fp8_weights": fp8,
+                  **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: attn_o_scratch_bytes(g, rows)},
         doc=__doc__,
     )

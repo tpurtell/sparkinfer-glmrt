@@ -21,6 +21,7 @@ from b12x._lib.intrinsics import (
 from b12x.attention.dense_mla._forward import _exit_thread
 from ._common import Operand, Scalar, compile_program
 from ._fp8_moe_kernels import META_HEAD, MoePrep, _round_bf16, meta_words
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from ._qwen4moe_topology import (
     ALL_WORLDS,
     CAPACITIES,
@@ -116,7 +117,7 @@ class _Experts:
         )
 
     @cute.jit
-    def __call__(
+    def _launch(
         self,
         x: cute.Pointer,
         ids: cute.Pointer,
@@ -132,6 +133,7 @@ class _Experts:
         scratch: cute.Pointer,
         rows: Int32,
         stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         base = Int64(scratch.toint())
 
@@ -151,13 +153,23 @@ class _Experts:
         if rows > Int32(0) and rows <= Int32(self.capacity):
             pairs = rows * Int32(TOP_K)
             tiles = (pairs + Int32(TILE_M - 1) * cutlass.min(pairs, Int32(EXPERTS))) // Int32(TILE_M)
-            self.routes(ids, first_unit, local_ids, slots).launch(
-                grid=(rows, 1, 1), block=(32, 1, 1), stream=stream
-            )
-            self.prep(local_ids, meta, pair_row, pair_pos, rows, pairs, stream)
-            self.quantize(x, x8, xs, meta, False).launch(
-                grid=(rows, HIDDEN // GROUP, 1), block=(32, 1, 1), stream=stream
-            )
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.routes(ids, first_unit, local_ids, slots).launch(
+                    grid=(rows, 1, 1), block=(32, 1, 1), stream=stream
+                )
+                self.prep(local_ids, meta, pair_row, pair_pos, rows, pairs, stream)
+                self.quantize(x, x8, xs, meta, False).launch(
+                    grid=(rows, HIDDEN // GROUP, 1), block=(32, 1, 1), stream=stream
+                )
+            else:
+                self.routes(ids, first_unit, local_ids, slots, rows, live_rows_ptr).launch(
+                    grid=(rows, 1, 1), block=(32, 1, 1), stream=stream
+                )
+                self.prep._launch(local_ids, meta, pair_row, pair_pos, rows, pairs, stream,
+                                  live_rows_ptr=live_rows_ptr)
+                self.quantize(x, x8, xs, meta, False, rows, live_rows_ptr).launch(
+                    grid=(rows, HIDDEN // GROUP, 1), block=(32, 1, 1), stream=stream
+                )
             self.project(
                 x8, xs, gate, gate_scale, up, up_scale, first_unit, meta, pair_row, gu, False
             ).launch(grid=(tiles, 2 * self.width // 32, 1), block=(128, 1, 1), stream=stream)
@@ -167,15 +179,47 @@ class _Experts:
             self.project(
                 act8, act_s, down, down_scale, down, down_scale, first_unit, meta, pair_row, y, True
             ).launch(grid=(tiles, HIDDEN // 32, 1), block=(128, 1, 1), stream=stream)
-            self.combine(y, weights, slots, pair_pos, out).launch(
-                grid=(rows, HIDDEN // 128, 1), block=(128, 1, 1), stream=stream
-            )
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.combine(y, weights, slots, pair_pos, out).launch(
+                    grid=(rows, HIDDEN // 128, 1), block=(128, 1, 1), stream=stream
+                )
+            else:
+                self.combine(y, weights, slots, pair_pos, out, rows, live_rows_ptr).launch(
+                    grid=(rows, HIDDEN // 128, 1), block=(128, 1, 1), stream=stream
+                )
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Pointer,
+        ids: cute.Pointer,
+        weights: cute.Pointer,
+        first_unit: cute.Pointer,
+        gate: cute.Pointer,
+        gate_scale: cute.Pointer,
+        up: cute.Pointer,
+        up_scale: cute.Pointer,
+        down: cute.Pointer,
+        down_scale: cute.Pointer,
+        out: cute.Pointer,
+        scratch: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self._launch(
+            x, ids, weights, first_unit, gate, gate_scale, up, up_scale, down, down_scale,
+            out, scratch, rows, stream,
+        )
 
     @cute.kernel
     def routes(
-        self, ids: cute.Pointer, first_unit: cute.Pointer, local_ids: cute.Pointer, slots: cute.Pointer
+        self, ids: cute.Pointer, first_unit: cute.Pointer, local_ids: cute.Pointer, slots: cute.Pointer,
+        rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None,
     ):
         row = Int32(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         k = Int32(cute.arch.thread_idx()[0])
         if k < Int32(TOP_K):
             start = row * Int32(TOP_K)
@@ -201,6 +245,8 @@ class _Experts:
         scales: cute.Pointer,
         meta: cute.Pointer,
         swiglu: cutlass.Constexpr,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         row, group, _ = cute.arch.block_idx()
         lane = Int32(cute.arch.thread_idx()[0])
@@ -208,6 +254,9 @@ class _Experts:
         if cutlass.const_expr(swiglu):
             if Int32(row) >= Int32(meta[2]):
                 _exit_thread()
+        elif cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         column = Int32(group) * Int32(GROUP) + lane * Int32(4)
         stride: cutlass.Constexpr = 2 * width if swiglu else width
         start = Int64(row) * Int64(stride) + Int64(column)
@@ -333,8 +382,13 @@ class _Experts:
         slots: cute.Pointer,
         pair_pos: cute.Pointer,
         out: cute.Pointer,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         row, tile, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         col = Int32(tile) * Int32(128) + Int32(cute.arch.thread_idx()[0])
         value = Float32(0)
         for rank in cutlass.range_constexpr(TOP_K):
@@ -347,12 +401,43 @@ class _Experts:
         out[Int64(row) * Int64(HIDDEN) + Int64(col)] = value.to(BFloat16)
 
 
-def compile_qwen4moe_w8a8_aot(*, max_rows: int, units_per_expert: int, owned_units: int):
+class _ExpertsLive:
+    def __init__(self, inner: _Experts):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Pointer,
+        ids: cute.Pointer,
+        weights: cute.Pointer,
+        first_unit: cute.Pointer,
+        gate: cute.Pointer,
+        gate_scale: cute.Pointer,
+        up: cute.Pointer,
+        up_scale: cute.Pointer,
+        down: cute.Pointer,
+        down_scale: cute.Pointer,
+        out: cute.Pointer,
+        scratch: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            x, ids, weights, first_unit, gate, gate_scale, up, up_scale, down, down_scale,
+            out, scratch, rows, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
+def compile_qwen4moe_w8a8_aot(*, max_rows: int, units_per_expert: int, owned_units: int,
+                              live_rows: bool = False):
     """Compile one attested local slice; both target and MTP use the same ABI."""
     plan = ExpertPlan(max_rows, units_per_expert, owned_units)
     program = _Experts(plan)
+    program_launch = _ExpertsLive(program) if live_rows else program
     fp8, f32, bf = torch.float8_e4m3fn, torch.float32, torch.bfloat16
-    operands = (
+    operands = with_live_rows((
         Operand("x", bf, "[rows,2048]"),
         Operand("ids", torch.int32, "[rows,8]", align=4),
         Operand("weights", bf, "[rows,8]", align=2),
@@ -365,13 +450,13 @@ def compile_qwen4moe_w8a8_aot(*, max_rows: int, units_per_expert: int, owned_uni
         Operand("down_scale", f32, f"[{owned_units},16,1]", align=4),
         Operand("out", bf, "[rows,2048]", "out"),
         Operand("scratch", torch.uint8, "[scratch_bytes]", "scratch"),
-    )
+    ), live_rows)
     return compile_program(
-        program,
+        program_launch,
         name=f"qwen4moe_w8a8_h2048_i512_u{units_per_expert}",
         operands=operands,
         scalars=(Scalar("rows"),),
-        key=(max_rows, units_per_expert, owned_units),
+        key=(max_rows, units_per_expert, owned_units) + (("live_rows",) if live_rows else ()),
         geometry={
             "recipe": "qwen4moe:fp8",
             "hidden": HIDDEN,
@@ -387,6 +472,7 @@ def compile_qwen4moe_w8a8_aot(*, max_rows: int, units_per_expert: int, owned_uni
             "wire": "bf16",
             "tile_m": TILE_M,
             "scratch_regions": plan.regions(),
+            **({"live_rows": True} if live_rows else {}),
         },
         scratch={"scratch": lambda rows: plan.scratch_bytes},
     )

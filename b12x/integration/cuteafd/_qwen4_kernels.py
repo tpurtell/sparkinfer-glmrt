@@ -49,6 +49,7 @@ from b12x._lib.intrinsics import (
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
 from ._glm_kernels import _block_sum, _reduction_storage, _rsqrt
+from ._live_rows import exit_thread, load_live_rows
 
 VEC = 8
 
@@ -121,16 +122,30 @@ class Qwen4HcNorm:
         self.warps = self.threads // 32
 
     @cute.jit
+    def _launch(self, delta: cute.Pointer, residual: cute.Pointer, inject: cute.Pointer, weight: cute.Pointer,
+                residual_out: cute.Pointer, normed: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(delta, residual, inject, weight, residual_out, normed).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(delta, residual, inject, weight, residual_out, normed, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, delta: cute.Pointer, residual: cute.Pointer, inject: cute.Pointer, weight: cute.Pointer,
                  residual_out: cute.Pointer, normed: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(delta, residual, inject, weight, residual_out, normed).launch(
-            grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(delta, residual, inject, weight, residual_out, normed, rows, stream)
 
     @cute.kernel
     def kernel(self, delta: cute.Pointer, residual: cute.Pointer, inject: cute.Pointer, weight: cute.Pointer,
-               residual_out: cute.Pointer, normed: cute.Pointer):
+               residual_out: cute.Pointer, normed: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         h, n = self.hidden, self.streams
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tidx = Int64(cute.arch.thread_idx()[0])
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(_reduction_storage(n, self.warps))
@@ -180,19 +195,36 @@ class Qwen4MtpNorm:
         self.warps = self.threads // 32
 
     @cute.jit
+    def _launch(self, hidden: cute.Pointer, hidden_rows: cute.Pointer, embed: cute.Pointer, norm_hidden: cute.Pointer,
+                norm_embed: cute.Pointer, normed_hidden: cute.Pointer, normed_embed: cute.Pointer,
+                inject: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        hidden_rows_t = cute.make_tensor(hidden_rows, cute.make_layout((Int64(rows),)))
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(hidden, hidden_rows_t, embed, norm_hidden,
+                        norm_embed, normed_hidden, normed_embed, inject).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(hidden, hidden_rows_t, embed, norm_hidden,
+                        norm_embed, normed_hidden, normed_embed, inject, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, hidden: cute.Pointer, hidden_rows: cute.Pointer, embed: cute.Pointer, norm_hidden: cute.Pointer,
                  norm_embed: cute.Pointer, normed_hidden: cute.Pointer, normed_embed: cute.Pointer,
                  inject: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(hidden, cute.make_tensor(hidden_rows, cute.make_layout((Int64(rows),))), embed, norm_hidden,
-                    norm_embed, normed_hidden, normed_embed, inject).launch(
-            grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(hidden, hidden_rows, embed, norm_hidden, norm_embed, normed_hidden, normed_embed,
+                     inject, rows, stream)
 
     @cute.kernel
     def kernel(self, hidden: cute.Pointer, hidden_rows: cute.Tensor, embed: cute.Pointer, norm_hidden: cute.Pointer,
                norm_embed: cute.Pointer, normed_hidden: cute.Pointer, normed_embed: cute.Pointer,
-               inject: cute.Pointer):
+               inject: cute.Pointer, rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         h, n = self.hidden, self.streams
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tidx = Int64(cute.arch.thread_idx()[0])
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(_reduction_storage(2, self.warps))
@@ -244,16 +276,32 @@ class Qwen4HcGate:
         self.width = self.lowrank + (self.streams if self.inject else 0)
 
     @cute.jit
-    def __call__(self, d: cute.Pointer, a: cute.Pointer, inject: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+    def _launch(self, d: cute.Pointer, a: cute.Pointer, inject: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
-        self.kernel(cute.make_tensor(d, cute.make_layout((m, self.width), stride=(self.width, 1))),
-                    cute.make_tensor(a, cute.make_layout((m, self.lowrank), stride=(self.lowrank, 1))),
-                    cute.make_tensor(inject, cute.make_layout((m, self.streams), stride=(self.streams, 1)))).launch(
-            grid=(rows, (self.width + self.threads - 1) // self.threads, 1), block=(self.threads, 1, 1), stream=stream)
+        d_t = cute.make_tensor(d, cute.make_layout((m, self.width), stride=(self.width, 1)))
+        a_t = cute.make_tensor(a, cute.make_layout((m, self.lowrank), stride=(self.lowrank, 1)))
+        inj_t = cute.make_tensor(inject, cute.make_layout((m, self.streams), stride=(self.streams, 1)))
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(d_t, a_t, inj_t).launch(
+                grid=(rows, (self.width + self.threads - 1) // self.threads, 1),
+                block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(d_t, a_t, inj_t, rows, live_rows_ptr).launch(
+                grid=(rows, (self.width + self.threads - 1) // self.threads, 1),
+                block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
+    def __call__(self, d: cute.Pointer, a: cute.Pointer, inject: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self._launch(d, a, inject, rows, stream)
 
     @cute.kernel
-    def kernel(self, d: cute.Tensor, a: cute.Tensor, inject: cute.Tensor):
+    def kernel(self, d: cute.Tensor, a: cute.Tensor, inject: cute.Tensor,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         col = Int64(cute.arch.block_idx()[1]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
         scale = Float32(1.0 / self.streams)
         if col < Int64(self.lowrank):
@@ -272,13 +320,26 @@ class Qwen4HcMix:
         self.threads = _row_threads(self.hidden)
 
     @cute.jit
+    def _launch(self, u: cute.Pointer, normed: cute.Pointer, y: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(u, normed, y).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(u, normed, y, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, u: cute.Pointer, normed: cute.Pointer, y: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(u, normed, y).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(u, normed, y, rows, stream)
 
     @cute.kernel
-    def kernel(self, u: cute.Pointer, normed: cute.Pointer, y: cute.Pointer):
+    def kernel(self, u: cute.Pointer, normed: cute.Pointer, y: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         h, n = self.hidden, self.streams
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tidx = Int64(cute.arch.thread_idx()[0])
         base = row * Int64(n * h * 2) + tidx * Int64(16)
         acc = cute.make_rmem_tensor(cute.make_layout((VEC,), stride=(1,)), Float32)
@@ -304,14 +365,27 @@ class Qwen4HcPost:
         self.threads = _row_threads(self.hidden)
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, residual: cute.Pointer, inject: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(x, residual, inject, out).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(x, residual, inject, out, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, residual: cute.Pointer, inject: cute.Pointer, out: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        self.kernel(x, residual, inject, out).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(x, residual, inject, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, delta: cute.Pointer, residual: cute.Pointer, inject: cute.Pointer, out: cute.Pointer):
+    def kernel(self, delta: cute.Pointer, residual: cute.Pointer, inject: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         h, n = self.hidden, self.streams
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tidx = Int64(cute.arch.thread_idx()[0])
         d = cute.make_rmem_tensor(cute.make_layout((VEC,), stride=(1,)), Float32)
         v = cute.make_rmem_tensor(cute.make_layout((VEC,), stride=(1,)), Float32)
@@ -334,11 +408,24 @@ class Qwen4Add:
         self.threads = _row_threads(self.hidden)
 
     @cute.jit
+    def _launch(self, a: cute.Pointer, b: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(a, b, out).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(a, b, out, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, a: cute.Pointer, b: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(a, b, out).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(a, b, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, a: cute.Pointer, b: cute.Pointer, out: cute.Pointer):
+    def kernel(self, a: cute.Pointer, b: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int64(cute.arch.block_idx()[0]) >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         at = Int64(cute.arch.block_idx()[0]) * Int64(self.hidden * 2) + Int64(cute.arch.thread_idx()[0]) * Int64(16)
         x = cute.make_rmem_tensor(cute.make_layout((VEC,), stride=(1,)), Float32)
         y = cute.make_rmem_tensor(cute.make_layout((VEC,), stride=(1,)), Float32)
@@ -359,16 +446,30 @@ class Qwen4SwiGLU:
         self.inter, self.stride = int(inter), int(stride)
 
     @cute.jit
-    def __call__(self, gate_up: cute.Pointer, hidden: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+    def _launch(self, gate_up: cute.Pointer, hidden: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         i = self.inter
-        self.kernel(cute.make_tensor(gate_up, cute.make_layout((m, self.stride), stride=(self.stride, 1))),
-                    cute.make_tensor(hidden, cute.make_layout((m, i), stride=(i, 1)))).launch(
-            grid=(rows, (i + self.threads - 1) // self.threads, 1), block=(self.threads, 1, 1), stream=stream)
+        gu_t = cute.make_tensor(gate_up, cute.make_layout((m, self.stride), stride=(self.stride, 1)))
+        hid_t = cute.make_tensor(hidden, cute.make_layout((m, i), stride=(i, 1)))
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(gu_t, hid_t).launch(
+                grid=(rows, (i + self.threads - 1) // self.threads, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(gu_t, hid_t, rows, live_rows_ptr).launch(
+                grid=(rows, (i + self.threads - 1) // self.threads, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
+    def __call__(self, gate_up: cute.Pointer, hidden: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self._launch(gate_up, hidden, rows, stream)
 
     @cute.kernel
-    def kernel(self, gate_up: cute.Tensor, hidden: cute.Tensor):
+    def kernel(self, gate_up: cute.Tensor, hidden: cute.Tensor,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         col = Int64(cute.arch.block_idx()[1]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
         if col < Int64(self.inter):
             silu = _bf16(_silu(Float32(gate_up[row, col])))
@@ -385,14 +486,27 @@ class Qwen4SharedGate:
         self.threads = _row_threads(self.hidden)
 
     @cute.jit
-    def __call__(self, gate_up: cute.Pointer, o: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+    def _launch(self, gate_up: cute.Pointer, o: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
-        self.kernel(cute.make_tensor(gate_up, cute.make_layout((m, self.gate_row), stride=(self.gate_row, 1))),
-                    o, out).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        gu_t = cute.make_tensor(gate_up, cute.make_layout((m, self.gate_row), stride=(self.gate_row, 1)))
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(gu_t, o, out).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(gu_t, o, out, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
+    def __call__(self, gate_up: cute.Pointer, o: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self._launch(gate_up, o, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, gate_up: cute.Tensor, o: cute.Pointer, out: cute.Pointer):
+    def kernel(self, gate_up: cute.Tensor, o: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         at = row * Int64(self.hidden * 2) + Int64(cute.arch.thread_idx()[0]) * Int64(16)
         g = _bf16(_sigmoid(Float32(gate_up[row, Int64(self.gate_col)])))
         x = cute.make_rmem_tensor(cute.make_layout((VEC,), stride=(1,)), Float32)
@@ -422,16 +536,30 @@ class Qwen4PleGather:
         self.threads = self.heads * self.vecs
 
     @cute.jit
+    def _launch(self, ids: cute.Pointer, table: cute.Pointer, scale: cute.Pointer, emb: cute.Pointer, rows: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        m = Int64(rows)
+        ids_t = cute.make_tensor(ids, cute.make_layout((m, self.heads), stride=(self.heads, 1)))
+        scale_t = cute.make_tensor(scale, cute.make_layout((1,)))
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(ids_t, table, scale_t, emb).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(ids_t, table, scale_t, emb, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, ids: cute.Pointer, table: cute.Pointer, scale: cute.Pointer, emb: cute.Pointer, rows: Int32,
                  stream: cuda.CUstream):
-        m = Int64(rows)
-        self.kernel(cute.make_tensor(ids, cute.make_layout((m, self.heads), stride=(self.heads, 1))), table,
-                    cute.make_tensor(scale, cute.make_layout((1,))), emb).launch(
-            grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(ids, table, scale, emb, rows, stream)
 
     @cute.kernel
-    def kernel(self, ids: cute.Tensor, table: cute.Pointer, scale: cute.Tensor, emb: cute.Pointer):
+    def kernel(self, ids: cute.Tensor, table: cute.Pointer, scale: cute.Tensor, emb: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tidx = Int64(cute.arch.thread_idx()[0])
         head = tidx // Int64(self.vecs)
         vec = tidx % Int64(self.vecs)
@@ -465,10 +593,20 @@ class Qwen4PleGate:
         self.warps = self.threads // 32
 
     @cute.jit
+    def _launch(self, kv: cute.Pointer, streams: cute.Pointer, norm_key: cute.Pointer, norm_query: cute.Pointer,
+                norm_conv: cute.Pointer, gv: cute.Pointer, gvn: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(kv, streams, norm_key, norm_query, norm_conv, gv, gvn).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(kv, streams, norm_key, norm_query, norm_conv, gv, gvn, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, kv: cute.Pointer, streams: cute.Pointer, norm_key: cute.Pointer, norm_query: cute.Pointer,
                  norm_conv: cute.Pointer, gv: cute.Pointer, gvn: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(kv, streams, norm_key, norm_query, norm_conv, gv, gvn).launch(
-            grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(kv, streams, norm_key, norm_query, norm_conv, gv, gvn, rows, stream)
 
     @cute.jit
     def _norm(self, values: cute.Tensor, weight: cute.Pointer, sums: cute.Tensor, tidx: Int64):
@@ -488,9 +626,13 @@ class Qwen4PleGate:
 
     @cute.kernel
     def kernel(self, kv: cute.Pointer, streams: cute.Pointer, norm_key: cute.Pointer, norm_query: cute.Pointer,
-               norm_conv: cute.Pointer, gv: cute.Pointer, gvn: cute.Pointer):
+               norm_conv: cute.Pointer, gv: cute.Pointer, gvn: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         h, n = self.hidden, self.streams
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tidx = Int64(cute.arch.thread_idx()[0])
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(_reduction_storage(n, self.warps))
@@ -564,24 +706,38 @@ class Qwen4PleConv:
             raise ValueError("PLE conv channels must divide by the CTA width")
 
     @cute.jit
+    def _launch(self, gv: cute.Pointer, gvn: cute.Pointer, weight: cute.Pointer, conv_state: cute.Pointer,
+                slots: cute.Pointer, seq_first: cute.Pointer, streams: cute.Pointer, rows: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        m = Int64(rows)
+        c = self.channels
+        gv_t = cute.make_tensor(gv, cute.make_layout((m, c), stride=(c, 1)))
+        gvn_t = cute.make_tensor(gvn, cute.make_layout((m, c), stride=(c, 1)))
+        w_t = cute.make_tensor(weight, cute.make_layout((c, self.taps), stride=(self.taps, 1)))
+        slots_t = cute.make_tensor(slots, cute.make_layout((m,)))
+        sf_t = cute.make_tensor(seq_first, cute.make_layout((m,)))
+        s_t = cute.make_tensor(streams, cute.make_layout((m, c), stride=(c, 1)))
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(gv_t, gvn_t, w_t, conv_state, slots_t, sf_t, s_t).launch(
+                grid=(rows, c // self.threads, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(gv_t, gvn_t, w_t, conv_state, slots_t, sf_t, s_t, rows, live_rows_ptr).launch(
+                grid=(rows, c // self.threads, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, gv: cute.Pointer, gvn: cute.Pointer, weight: cute.Pointer, conv_state: cute.Pointer,
                  slots: cute.Pointer, seq_first: cute.Pointer, streams: cute.Pointer, rows: Int32,
                  stream: cuda.CUstream):
-        m = Int64(rows)
-        c = self.channels
-        self.kernel(cute.make_tensor(gv, cute.make_layout((m, c), stride=(c, 1))),
-                    cute.make_tensor(gvn, cute.make_layout((m, c), stride=(c, 1))),
-                    cute.make_tensor(weight, cute.make_layout((c, self.taps), stride=(self.taps, 1))),
-                    conv_state,
-                    cute.make_tensor(slots, cute.make_layout((m,))),
-                    cute.make_tensor(seq_first, cute.make_layout((m,))),
-                    cute.make_tensor(streams, cute.make_layout((m, c), stride=(c, 1)))).launch(
-            grid=(rows, c // self.threads, 1), block=(self.threads, 1, 1), stream=stream)
+        self._launch(gv, gvn, weight, conv_state, slots, seq_first, streams, rows, stream)
 
     @cute.kernel
     def kernel(self, gv: cute.Tensor, gvn: cute.Tensor, weight: cute.Tensor, conv_state: cute.Pointer,
-               slots: cute.Tensor, seq_first: cute.Tensor, streams: cute.Tensor):
+               slots: cute.Tensor, seq_first: cute.Tensor, streams: cute.Tensor,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         ch = Int64(cute.arch.block_idx()[1]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
         first = Int64(seq_first[row])
         slot = Int64(slots[row])
@@ -630,23 +786,40 @@ class Qwen4PleConvState:
         self.channels, self.state_rows = int(channels), int(state_rows)
 
     @cute.jit
-    def __call__(self, gvn: cute.Pointer, conv_state: cute.Pointer, slots: cute.Pointer, seq_first: cute.Pointer,
-                 replay: cute.Pointer, spec: Int32, rows: Int32, stream: cuda.CUstream):
+    def _launch(self, gvn: cute.Pointer, conv_state: cute.Pointer, slots: cute.Pointer, seq_first: cute.Pointer,
+                replay: cute.Pointer, spec: Int32, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         c = self.channels
-        self.kernel(cute.make_tensor(gvn, cute.make_layout((m, c), stride=(c, 1))), conv_state,
-                    cute.make_tensor(slots, cute.make_layout((m,))),
-                    cute.make_tensor(seq_first, cute.make_layout((m,))),
-                    cute.make_tensor(replay, cute.make_layout((m, c), stride=(c, 1))), spec, rows).launch(
-            grid=(rows, c // self.threads, 1), block=(self.threads, 1, 1), stream=stream)
+        gvn_t = cute.make_tensor(gvn, cute.make_layout((m, c), stride=(c, 1)))
+        slots_t = cute.make_tensor(slots, cute.make_layout((m,)))
+        sf_t = cute.make_tensor(seq_first, cute.make_layout((m,)))
+        replay_t = cute.make_tensor(replay, cute.make_layout((m, c), stride=(c, 1)))
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(gvn_t, conv_state, slots_t, sf_t, replay_t, spec, rows).launch(
+                grid=(rows, c // self.threads, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(gvn_t, conv_state, slots_t, sf_t, replay_t, spec, rows, live_rows_ptr).launch(
+                grid=(rows, c // self.threads, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
+    def __call__(self, gvn: cute.Pointer, conv_state: cute.Pointer, slots: cute.Pointer, seq_first: cute.Pointer,
+                 replay: cute.Pointer, spec: Int32, rows: Int32, stream: cuda.CUstream):
+        self._launch(gvn, conv_state, slots, seq_first, replay, spec, rows, stream)
 
     @cute.kernel
     def kernel(self, gvn: cute.Tensor, conv_state: cute.Pointer, slots: cute.Tensor, seq_first: cute.Tensor,
-               replay: cute.Tensor, spec: Int32, rows: Int32):
+               replay: cute.Tensor, spec: Int32, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        live = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            live = load_live_rows(rows, live_rows_ptr)
+            if row >= Int64(live):
+                exit_thread()
         ch = Int64(cute.arch.block_idx()[1]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
         first = Int64(seq_first[row])
-        last = row + Int64(1) == Int64(rows)
+        last = row + Int64(1) == Int64(live)
         if not last:
             last = Int64(seq_first[row + Int64(1)]) != first
         slot = Int64(slots[row])
@@ -688,3 +861,18 @@ class Qwen4PleCommit:
             if keep > Int64(0):
                 state = _ple_state(conv_state, slot, self.state_rows, self.channels)
                 _shift_ple_state(state, replay, first, keep, ch, self.state_rows)
+
+
+class Qwen4ScaleLiveRows:
+    """Write ``min(max(*live_rows_ptr, 0), rows) * scale`` into a 1-element Int32 scratch slot."""
+
+    @cute.jit
+    def __call__(self, live_rows_ptr: cute.Pointer, out: cute.Pointer, rows: Int32, scale: Int32,
+                 stream: cuda.CUstream):
+        self.kernel(live_rows_ptr, out, rows, scale).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(self, live_rows_ptr: cute.Pointer, out: cute.Pointer, rows: Int32, scale: Int32):
+        live = load_live_rows(rows, live_rows_ptr)
+        out_t = cute.make_tensor(out, cute.make_layout((1,)))
+        out_t[0] = live * scale
