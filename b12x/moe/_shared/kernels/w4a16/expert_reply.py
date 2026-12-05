@@ -14,7 +14,7 @@ from b12x._lib.intrinsics import cvt_f32_to_e4m3, cvt_e4m3_to_f32_via_f16, div_r
 from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
 from b12x.integration.cuteafd.pointwise import _view
 from .expert_partial import _fp4_pair, fp8_scale, decode_fp4
-from b12x.integration.cuteafd.muse_tp import _ue8m0_scale
+from b12x.integration.cuteafd._tp_partials import _ue8m0_scale
 from b12x.integration.cuteafd.pointwise import _add, _mul
 
 

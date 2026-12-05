@@ -17,7 +17,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def _oracle_quant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    groups = x.float().reshape(*x.shape[:-1], 4, 32)
+    groups = x.float().unflatten(-1, (-1, 32))
     amax = groups.abs().amax(-1).clamp_min(6 * 2.0**-126)
     bits = (amax / 6).contiguous().view(torch.int32)
     scales = ((bits >> 23) + ((bits & 0x7FFFFF) != 0)).to(torch.uint8)
@@ -26,7 +26,10 @@ def _oracle_quant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Te
     order = torch.tensor([0, 2, 4, 6, 1, 3, 5, 7], device=x.device)
     pick = (groups.div(scale[..., None]).abs()[..., None] - lut[order]).abs().argmin(-1)
     code = order[pick].to(torch.uint8) | (torch.signbit(groups).to(torch.uint8) << 3)
-    return code.reshape(*x.shape[:-1], 128)[..., ::2] | (code.reshape(*x.shape[:-1], 128)[..., 1::2] << 4), scales, (lut[(code & 7).long()] * torch.where((code & 8) != 0, -1, 1) * scale[..., None]).bfloat16().reshape_as(x)
+    packed_codes = code.reshape_as(x)
+    packed = packed_codes[..., ::2] | (packed_codes[..., 1::2] << 4)
+    decoded = lut[(code & 7).long()] * torch.where((code & 8) != 0, -1, 1) * scale[..., None]
+    return packed, scales, decoded.bfloat16().reshape_as(x)
 
 
 @contextmanager
