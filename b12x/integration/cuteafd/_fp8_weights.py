@@ -282,6 +282,8 @@ class Fp8Projection:
                  rows: Int32, fp8_rows: Int32, qscratch: Int64, stream: cuda.CUstream,
                  live_rows_ptr: cute.Pointer | None = None):
         if cutlass.const_expr(self.prefill):
+            if cutlass.const_expr(live_rows_ptr is not None):
+                raise ValueError("Fp8Projection prefill route does not support live_rows_ptr")
             if cutlass.const_expr(self.w8a8 is None):
                 self.w8a16(x, w_fp8, scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
             else:

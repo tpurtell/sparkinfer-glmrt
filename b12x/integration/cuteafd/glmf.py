@@ -234,6 +234,8 @@ class _Fp8Switch:
             live_rows_ptr: cute.Pointer | None = None):
         """``__call__`` with the prefill route's quantization scratch."""
         if cutlass.const_expr(self.prefill is not None):
+            if cutlass.const_expr(live_rows_ptr is not None):
+                raise ValueError("_Fp8Switch prefill route does not support live_rows_ptr")
             if (fp8_rows & Int32(self.prefill_mask)) != Int32(0) and rows > Int32(self.activation_quant_row_threshold):
                 self.prefill(x, w_fp8, scale, out, qscratch, rows, stream)
             else:
@@ -362,11 +364,14 @@ class _ExpandedW8Run(_W8Run):
 
     @cute.jit
     def run(self, x: cute.Pointer, w: cute.Pointer, w_fp8: cute.Pointer, scale: cute.Pointer, out: cute.Pointer,
-            rows: Int32, fp8_rows: Int32, qscratch: Int64, stream: cuda.CUstream):
+            rows: Int32, fp8_rows: Int32, qscratch: Int64, stream: cuda.CUstream,
+            live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            raise ValueError("_ExpandedW8Run is prefill-only and does not support live_rows_ptr")
         if rows >= Int32(512) and (fp8_rows & Int32(self.proj.prefill_mask)) == Int32(0):
             self.expanded(x, w_fp8, scale, out, _ptr(cutlass.BFloat16, qscratch), rows, stream)
         else:
-            self.proj(x, w_fp8, scale, out, rows, fp8_rows, qscratch, stream)
+            self.proj(x, w_fp8, scale, out, rows, fp8_rows, qscratch, stream, live_rows_ptr=live_rows_ptr)
 
 
 def _w8_operands(name: str, n: int, k: int, prefill: bool) -> tuple:

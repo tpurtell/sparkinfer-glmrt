@@ -125,3 +125,215 @@ print("OK")
     res = _run_py(code, tmp_path)
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
     assert res.stdout.strip().endswith("OK")
+
+
+def test_live_rows_ptr_subclass_and_callsite_signatures():
+    """Audit every subclass overriding a ``live_rows_ptr`` method and inspect key callees."""
+    import ast
+    import inspect
+
+    # Top-level prefill-only AOT entry-point wrappers whose __call__ IS the exported C ABI
+    # (never called polymorphically with live_rows_ptr).
+    allowed_abi_overrides = {
+        ("b12x/integration/cuteafd/glmf.py", "_KdaFp8Prefill", "__call__"),
+        ("b12x/integration/cuteafd/glmf.py", "_KdaW8Prefill", "__call__"),
+    }
+
+    # Build module-qualified class table across all of b12x/ so identically named classes
+    # in unrelated modules (e.g. glm_attention._Output vs trellis_transform._Output) never collide.
+    def mod_name(path: Path) -> str:
+        rel = path.relative_to(ROOT).with_suffix("")
+        parts = rel.parts[:-1] if rel.name == "__init__" else rel.parts
+        return ".".join(parts)
+
+    classes: dict[tuple[str, str], tuple[str, list[tuple[str, str]], dict[str, tuple[int, bool]]]] = {}
+    for py in sorted((ROOT / "b12x").rglob("*.py")):
+        rel = py.relative_to(ROOT).as_posix()
+        mod = mod_name(py)
+        tree = ast.parse(py.read_text(), filename=rel)
+        imports: dict[str, tuple[str, str]] = {}
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    pkg_parts = mod.split(".")[:-node.level]
+                    base_mod = ".".join(pkg_parts + ([node.module] if node.module else []))
+                else:
+                    base_mod = node.module or ""
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    imports[local] = (base_mod, alias.name)
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            resolved_bases: list[tuple[str, str]] = []
+            for base in node.bases:
+                if isinstance(base, ast.Name):
+                    resolved_bases.append(imports.get(base.id, (mod, base.id)))
+            methods: dict[str, tuple[int, bool]] = {}
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef):
+                    params = [a.arg for a in item.args.posonlyargs + item.args.args + item.args.kwonlyargs]
+                    has_live = ("live_rows_ptr" in params) or (item.args.kwarg is not None)
+                    methods[item.name] = (item.lineno, has_live)
+            classes[(mod, node.name)] = (rel, resolved_bases, methods)
+
+    def inherited_live_methods(key: tuple[str, str], seen: set[tuple[str, str]] | None = None) -> dict[str, tuple[str, str, int]]:
+        if seen is None:
+            seen = set()
+        if key in seen or key not in classes:
+            return {}
+        seen.add(key)
+        rel, bases, methods = classes[key]
+        out: dict[str, tuple[str, str, int]] = {}
+        for base_key in bases:
+            out.update(inherited_live_methods(base_key, seen))
+        for mname, (ln, has_live) in methods.items():
+            if has_live:
+                out[mname] = (rel, key[1], ln)
+        return out
+
+    mismatches = []
+    for key, (rel, bases, methods) in sorted(classes.items()):
+        parent_live: dict[str, tuple[str, str, int]] = {}
+        for base_key in bases:
+            parent_live.update(inherited_live_methods(base_key))
+        for mname, (prel, pcls, pln) in sorted(parent_live.items()):
+            if mname in methods:
+                mln, has_live = methods[mname]
+                if not has_live and (rel, key[1], mname) not in allowed_abi_overrides:
+                    mismatches.append(
+                        f"{rel}:{mln} {key[1]}.{mname} drops live_rows_ptr inherited from {prel}:{pln} {pcls}.{mname}"
+                    )
+    assert not mismatches, "Subclass live_rows_ptr signature mismatches:\n" + "\n".join(mismatches)
+
+    # Runtime inspect.signature check on all polymorphic callees passed live_rows_ptr=...
+    from b12x.gemm.bf16_gemv._skinny import (
+        RoutedBf16Projection,
+        RowTiledBf16Projection,
+        RowTiledSkinnyBf16Gemv,
+        SkinnyBf16Gemv,
+        TmaBf16Projection,
+    )
+    from b12x.integration.cuteafd._fp8_gemv_nc import NcMmaFp8Gemv
+    from b12x.integration.cuteafd._fp8_weights import Fp8Projection, MmaFp8Gemv, TmaFp8Gemm
+    from b12x.integration.cuteafd._glm_kernels import BatchedBf16Gemm, BatchedFp8Gemm, GlmRankNormPackKV, GlmSwiGLU
+    from b12x.integration.cuteafd._glmf_kernels import GlmfKdaConv, GlmfKdaConvRows, GlmfKdaConvState
+    from b12x.integration.cuteafd.glmf import _ExpandedW8Run, _Fp8Switch, _Kda, _W8Run
+    from b12x.integration.cuteafd.kimi_split import (
+        _KdaCore,
+        _KdaCoreProjected,
+        _NoAuxProjection,
+        _NoProjection,
+        _ProjectedKdaCore,
+    )
+
+    callees = [
+        (GlmfKdaConv, "__call__"),
+        (GlmfKdaConv, "kernel"),
+        (GlmfKdaConvRows, "__call__"),
+        (GlmfKdaConvRows, "kernel"),
+        (GlmfKdaConvState, "__call__"),
+        (GlmfKdaConvState, "kernel"),
+        (_Fp8Switch, "run"),
+        (_Fp8Switch, "__call__"),
+        (_W8Run, "run"),
+        (_ExpandedW8Run, "run"),
+        (_Kda, "body"),
+        (_NoProjection, "run"),
+        (_NoAuxProjection, "__call__"),
+        (_KdaCore, "__call__"),
+        (_KdaCoreProjected, "__call__"),
+        (_ProjectedKdaCore, "__call__"),
+        (Fp8Projection, "__call__"),
+        (MmaFp8Gemv, "__call__"),
+        (NcMmaFp8Gemv, "__call__"),
+        (TmaFp8Gemm, "__call__"),
+        (SkinnyBf16Gemv, "__call__"),
+        (RowTiledSkinnyBf16Gemv, "__call__"),
+        (TmaBf16Projection, "__call__"),
+        (RowTiledBf16Projection, "__call__"),
+        (RoutedBf16Projection, "__call__"),
+        (BatchedBf16Gemm, "__call__"),
+        (BatchedFp8Gemm, "__call__"),
+        (GlmRankNormPackKV, "__call__"),
+        (GlmSwiGLU, "__call__"),
+    ]
+    for cls, method in callees:
+        sig = inspect.signature(getattr(cls, method))
+        assert "live_rows_ptr" in sig.parameters, f"{cls.__name__}.{method} missing live_rows_ptr"
+        assert sig.parameters["live_rows_ptr"].default is None, (
+            f"{cls.__name__}.{method} live_rows_ptr must default to None"
+        )
+
+
+def test_glmf_prefill_kda_aot_compiles_with_live_rows_callees(tmp_path: Path):
+    """Prefill max_rows=4096 KDA variants (prefill_expanded=False/True) compile cleanly on CPU."""
+    code = """
+from dataclasses import replace
+import cutlass
+import cutlass.cute as cute
+import torch
+from b12x._lib.aot_target import describe_target
+from b12x._lib.utils import current_cuda_stream, make_ptr
+from b12x.integration.cuteafd._common import GLM53_FLASH
+from b12x.integration.cuteafd._glmf_kernels import GlmfKdaConvRows
+from b12x.integration.cuteafd.glmf import _ExpandedW8Run, _w8, compile_glmf_kda_aot
+from b12x.integration.cuteafd.glmf_split import (
+    compile_glmf_kda_core_aot,
+    compile_glmf_projected_kda_aot,
+)
+
+describe_target("sm120")
+assert not torch.cuda.is_initialized()
+
+g = GLM53_FLASH
+g_half = replace(
+    g,
+    heads=g.heads // 2,
+    kda_heads=g.kda_heads // 2,
+    dense_inter=g.dense_inter // 2,
+    moe_inter=g.moe_inter // 2,
+)
+
+prefill_cases = [
+    ("kda_fp8_prefill_m4096", lambda: compile_glmf_kda_aot(g, max_rows=4096, fp8="prefill")),
+    ("kda_w8_prefill_m4096", lambda: compile_glmf_kda_aot(g, max_rows=4096, fp8_only="prefill", prefill_expanded=False)),
+    ("kda2_w8_expanded_m4096", lambda: compile_glmf_kda_aot(g_half, max_rows=4096, fp8_only="prefill", prefill_expanded=True)),
+    ("kda_core_prefill_m4096", lambda: compile_glmf_kda_core_aot(g, max_rows=4096, decode=False)),
+    ("kda_projected_prefill_m4096", lambda: compile_glmf_projected_kda_aot(g, max_rows=4096, decode=False)),
+]
+for label, build in prefill_cases:
+    prog = build()
+    assert "live_rows_ptr" not in [o.name for o in prog.operands], label
+    assert not prog.geometry.get("live_rows"), label
+
+# GlmfKdaConvRows compiles cleanly for both live_rows_ptr=None and non-None live_rows_ptr.
+conv_rows = GlmfKdaConvRows(channels=3 * g.kda_width, proj_width=g.kda_in_width)
+p_bf16 = make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
+p_f32 = make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16)
+p_i32 = make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4)
+p_u32 = make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
+stream = current_cuda_stream()
+cute.compile(conv_rows, p_bf16, p_f32, p_bf16, p_i32, p_i32, p_bf16, cutlass.Int32(4096), stream, None)
+cute.compile(conv_rows, p_bf16, p_f32, p_bf16, p_i32, p_i32, p_bf16, cutlass.Int32(4096), stream, p_u32)
+
+# Prefill-only _ExpandedW8Run.run fails closed if given a non-None live_rows_ptr.
+proj = _w8(4096, 4096, 4096, row_scales=True, prefill_mask=2)
+exp = _ExpandedW8Run(proj, 4096, 4096)
+p_fp8 = make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16)
+try:
+    cute.compile(
+        exp.run, p_bf16, p_bf16, p_fp8, p_f32, p_bf16,
+        cutlass.Int32(4096), cutlass.Int32(0), cutlass.Int64(0), stream, p_u32,
+    )
+except ValueError as exc:
+    assert "live_rows_ptr" in str(exc)
+else:
+    raise AssertionError("_ExpandedW8Run.run did not reject non-None live_rows_ptr")
+
+assert not torch.cuda.is_initialized()
+print("OK")
+"""
+    res = _run_py(code, tmp_path)
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    assert res.stdout.strip().endswith("OK")

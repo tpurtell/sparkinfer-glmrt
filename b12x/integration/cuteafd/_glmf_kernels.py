@@ -321,7 +321,8 @@ class GlmfKdaConvRows(GlmfKdaConv):
 
     @cute.jit
     def __call__(self, proj: cute.Pointer, weight: cute.Pointer, conv_state: cute.Pointer, slots: cute.Pointer,
-                 seq_first: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+                 seq_first: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         m = Int64(rows)
         c = self.channels
         self.kernel(
@@ -332,16 +333,22 @@ class GlmfKdaConvRows(GlmfKdaConv):
             cute.make_tensor(seq_first, cute.make_layout((m,))),
             cute.make_tensor(out, cute.make_layout((m, c), stride=(c, 1))),
             rows,
+            live_rows_ptr,
         ).launch(grid=((rows + Int32(self.ROWS - 1)) // Int32(self.ROWS), c // (self.threads * self.VEC), 1),
                  block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, proj: cute.Tensor, weight: cute.Tensor, conv_state: cute.Pointer, slots: cute.Tensor,
-               seq_first: cute.Tensor, out: cute.Tensor, rows: Int32):
+               seq_first: cute.Tensor, out: cute.Tensor, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         r0 = Int64(cute.arch.block_idx()[0]) * Int64(self.ROWS)
         ch0 = (Int64(cute.arch.block_idx()[1]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])) \
             * Int64(self.VEC)
         n = Int64(rows)
+        if cutlass.const_expr(live_rows_ptr is not None):
+            n = Int64(load_live_rows(rows, live_rows_ptr))
+            if r0 >= n:
+                exit_thread()
         window = self.ROWS + CONV_TAPS - 1
         # xs[i, v]: in-projection row r0 - 3 + i, channel ch0 + v (zero outside [0, rows)).
         xs = cute.make_rmem_tensor(cute.make_layout((window, self.VEC), stride=(self.VEC, 1)), Float32)
