@@ -264,6 +264,9 @@ class DSV4CompressorPool(_Head):
             if const_expr(self.mode == "decode"):
                 if unit >= live:
                     exit_thread()
+            elif const_expr(self.mode == "continuation"):
+                if live == Int32(0):
+                    exit_thread()
             else:
                 if (live == Int32(0)) | (unit >= live):
                     exit_thread()

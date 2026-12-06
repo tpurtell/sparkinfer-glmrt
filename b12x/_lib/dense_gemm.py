@@ -3377,8 +3377,15 @@ class DenseGemmKernel:
                                     quant_subgroups = quant_active_warps * 8
                                     quant_lane = Int32(tidx % 4)
                                     quant_subgroup = Int32(tidx // 4)
+                                    quant_rows_per_epi = (
+                                        16
+                                        if cutlass.const_expr(live_rows_ptr is None)
+                                        else self.epi_tile[0]
+                                    )
                                     quant_iters = (
-                                        16 * quant_chunks_per_epi + quant_subgroups - 1
+                                        quant_rows_per_epi * quant_chunks_per_epi
+                                        + quant_subgroups
+                                        - 1
                                     ) // quant_subgroups
                                     if warp_idx < Int32(quant_active_warps):
                                         for quant_iter in cutlass.range(
@@ -3397,26 +3404,61 @@ class DenseGemmKernel:
                                                 - quant_row
                                                 * Int32(quant_chunks_per_epi)
                                             )
-                                            quant_row_limit = Int32(
-                                                quantC_values.shape[0]
-                                            )
                                             if cutlass.const_expr(
-                                                live_rows_ptr is not None
+                                                live_rows_ptr is None
                                             ):
+                                                quant_row_valid = quant_row < Int32(
+                                                    quantC_values.shape[0]
+                                                )
+                                                quant_row_safe = quant_row
+                                                if quant_row_safe >= Int32(
+                                                    quantC_values.shape[0]
+                                                ):
+                                                    quant_row_safe = Int32(0)
+                                                quant_smem_limit = Int32(
+                                                    quantC_values.shape[0]
+                                                )
+                                            else:
+                                                quant_row_limit = Int32(
+                                                    quantC_values.shape[0]
+                                                )
                                                 if live_m < quant_row_limit:
                                                     quant_row_limit = live_m
-                                            quant_row_valid = (
-                                                quant_row < quant_row_limit
-                                            )
-                                            if cutlass.const_expr(
-                                                live_rows_ptr is not None
-                                            ):
-                                                if tile_coord_mnl[0] != Int32(0):
-                                                    quant_row_valid = cutlass.Boolean(0)
-                                            quant_row_safe = quant_row
-                                            if quant_row_safe >= quant_row_limit:
-                                                quant_row_safe = Int32(0)
-                                            if quant_row_safe < quant_row_limit:
+                                                quant_global_row = (
+                                                    tile_coord_mnl[0]
+                                                    * Int32(self.tile_shape_mnk[0])
+                                                    + Int32(epi_m * self.epi_tile[0])
+                                                    + quant_row
+                                                )
+                                                quant_col_in_group = (
+                                                    tile_coord_mnl[1]
+                                                    * Int32(self.tile_shape_mnk[1])
+                                                    + Int32(epi_n * self.epi_tile[1])
+                                                    + quant_chunk * Int32(32)
+                                                )
+                                                quant_row_valid = (
+                                                    (
+                                                        quant_row
+                                                        < Int32(self.epi_tile[0])
+                                                    )
+                                                    & (
+                                                        quant_global_row
+                                                        < quant_row_limit
+                                                    )
+                                                    & (
+                                                        quant_col_in_group
+                                                        < Int32(directC_mnl.shape[1])
+                                                    )
+                                                )
+                                                quant_row_safe = quant_row
+                                                if quant_row_safe >= Int32(
+                                                    self.epi_tile[0]
+                                                ):
+                                                    quant_row_safe = Int32(0)
+                                                quant_smem_limit = Int32(
+                                                    self.epi_tile[0]
+                                                )
+                                            if quant_row_safe < quant_smem_limit:
                                                 quant_elem0 = quant_chunk * Int32(
                                                     32
                                                 ) + quant_lane * Int32(8)
@@ -3570,39 +3612,92 @@ class DenseGemmKernel:
                                                     + quant_lane * Int32(8)
                                                 )
                                                 if quant_row_valid:
-                                                    st_global_u64(
-                                                        get_ptr_as_int64(
-                                                            quantC_values,
-                                                            quant_row
-                                                            * Int32(
-                                                                quantC_values.shape[1]
+                                                    if cutlass.const_expr(
+                                                        live_rows_ptr is None
+                                                    ):
+                                                        st_global_u64(
+                                                            get_ptr_as_int64(
+                                                                quantC_values,
+                                                                quant_row
+                                                                * Int32(
+                                                                    quantC_values.shape[
+                                                                        1
+                                                                    ]
+                                                                )
+                                                                + quant_global_col,
+                                                            ),
+                                                            quant_payload,
+                                                        )
+                                                        if quant_lane == Int32(0):
+                                                            quant_scale = cutlass.Uint8(
+                                                                quant_scale_byte
+                                                            ).bitcast(
+                                                                cutlass.Float8E8M0FNU
                                                             )
-                                                            + quant_global_col,
-                                                        ),
-                                                        quant_payload,
-                                                    )
-                                                    if quant_lane == Int32(0):
-                                                        quant_scale = cutlass.Uint8(
-                                                            quant_scale_byte
-                                                        ).bitcast(cutlass.Float8E8M0FNU)
-                                                        quantC_scale_rows[
-                                                            (
-                                                                quant_row,
-                                                                quant_global_chunk,
+                                                            quantC_scale_rows[
+                                                                (
+                                                                    quant_row,
+                                                                    quant_global_chunk,
+                                                                )
+                                                            ] = quant_scale
+                                                            quantC_scale_mma[
+                                                                (
+                                                                    quant_row,
+                                                                    Int32(0),
+                                                                    Int32(0),
+                                                                    quant_global_chunk
+                                                                    % Int32(4),
+                                                                    quant_global_chunk
+                                                                    // Int32(4),
+                                                                    Int32(0),
+                                                                )
+                                                            ] = quant_scale
+                                                    else:
+                                                        st_global_u64(
+                                                            get_ptr_as_int64(
+                                                                quantC_values,
+                                                                Int64(quant_global_row)
+                                                                * Int64(
+                                                                    quantC_values.shape[
+                                                                        1
+                                                                    ]
+                                                                )
+                                                                + Int64(
+                                                                    quant_global_col
+                                                                ),
+                                                            ),
+                                                            quant_payload,
+                                                        )
+                                                        if quant_lane == Int32(0):
+                                                            quant_scale = cutlass.Uint8(
+                                                                quant_scale_byte
+                                                            ).bitcast(
+                                                                cutlass.Float8E8M0FNU
                                                             )
-                                                        ] = quant_scale
-                                                        quantC_scale_mma[
-                                                            (
-                                                                quant_row,
-                                                                Int32(0),
-                                                                Int32(0),
-                                                                quant_global_chunk
-                                                                % Int32(4),
-                                                                quant_global_chunk
-                                                                // Int32(4),
-                                                                Int32(0),
-                                                            )
-                                                        ] = quant_scale
+                                                            quantC_scale_rows[
+                                                                (
+                                                                    quant_global_row,
+                                                                    quant_global_chunk,
+                                                                )
+                                                            ] = quant_scale
+                                                            quantC_scale_mma[
+                                                                (
+                                                                    quant_global_row
+                                                                    % Int32(32),
+                                                                    (
+                                                                        quant_global_row
+                                                                        // Int32(32)
+                                                                    )
+                                                                    % Int32(4),
+                                                                    quant_global_row
+                                                                    // Int32(128),
+                                                                    quant_global_chunk
+                                                                    % Int32(4),
+                                                                    quant_global_chunk
+                                                                    // Int32(4),
+                                                                    Int32(0),
+                                                                )
+                                                            ] = quant_scale
 
                                     # Only synchronize before a persistent CTA
                                     # reuses sC for another work tile. Kernel
@@ -5507,20 +5602,37 @@ class _DenseGemmLaunch:
             quant_c_scale_rows_ptr,
             layout=cute.make_ordered_layout((m, quant_c_chunks), order=(1, 0)),
         )
-        quant_c_scale_mma_tensor = cute.make_tensor(
-            quant_c_scale_mma_ptr,
-            layout=cute.make_layout(
-                (32, 4, 1, 4, quant_c_k_tiles, 1),
-                stride=(
-                    16,
-                    4,
-                    quant_c_k_tiles * 512,
-                    1,
-                    512,
-                    quant_c_k_tiles * 512,
+        if cutlass.const_expr(self._quantize_c and live_rows_ptr is not None):
+            quant_c_m_tiles = (m + Int32(127)) // Int32(128)
+            quant_c_scale_mma_tensor = cute.make_tensor(
+                quant_c_scale_mma_ptr,
+                layout=cute.make_layout(
+                    (32, 4, quant_c_m_tiles, 4, quant_c_k_tiles, 1),
+                    stride=(
+                        16,
+                        4,
+                        quant_c_k_tiles * 512,
+                        1,
+                        512,
+                        quant_c_m_tiles * quant_c_k_tiles * 512,
+                    ),
                 ),
-            ),
-        )
+            )
+        else:
+            quant_c_scale_mma_tensor = cute.make_tensor(
+                quant_c_scale_mma_ptr,
+                layout=cute.make_layout(
+                    (32, 4, 1, 4, quant_c_k_tiles, 1),
+                    stride=(
+                        16,
+                        4,
+                        quant_c_k_tiles * 512,
+                        1,
+                        512,
+                        quant_c_k_tiles * 512,
+                    ),
+                ),
+            )
         alpha_tensor = cute.make_tensor(
             alpha_ptr,
             layout=cute.make_ordered_layout((1,), order=(0,)),
