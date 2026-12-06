@@ -28,6 +28,7 @@ from ._fp8_weights import _e4m3x8_scaled_bf16
 
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _bf16
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from ._gqa_warp_verify import (
     LOG2_E, finalize_scale_m0_warp, finalize_scale_warp, ld_shared_i64_off, load_q_regs_slice,
     online_softmax_pack_m0_n64_sp, online_softmax_pack_warp, online_softmax_pack_warp_n64_sp,
@@ -55,10 +56,11 @@ class MuseGqaAttention(MimoGqaAttention):
         return super().key() + (self.scaled_records, "muse_warp_verify_v2")
 
     @cute.jit
-    def __call__(self, q: cute.Pointer, cache: cute.Pointer, kv_step: cute.Pointer, positions: cute.Pointer,
-                 page_table: cute.Pointer, ring_slots: cute.Pointer, seq_first: cute.Pointer,
-                 sinks: cute.Pointer, out: cute.Pointer, partial_out: cute.Pointer, partial_lse: cute.Pointer,
-                 rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream):
+    def _launch(self, q: cute.Pointer, cache: cute.Pointer, kv_step: cute.Pointer, positions: cute.Pointer,
+                page_table: cute.Pointer, ring_slots: cute.Pointer, seq_first: cute.Pointer,
+                sinks: cute.Pointer, out: cute.Pointer, partial_out: cute.Pointer, partial_lse: cute.Pointer,
+                rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         if rows > Int32(0):
             grid_splits = splits if cutlass.const_expr(self.per_row_splits) else Int32(1)
             if cutlass.const_expr(self.per_row_splits and self.paged):
@@ -67,15 +69,29 @@ class MuseGqaAttention(MimoGqaAttention):
                     cap_s = cutlass.select_(cap_s < Int32(1), Int32(1), cap_s)
                     grid_splits = cutlass.select_(splits < cap_s, splits, cap_s)
             splits_arg = Int32(self.split_cap) if cutlass.const_expr(self.per_row_splits) else splits
-            k = self.verify_kernel(
-                q, cache, kv_step, positions, page_table, ring_slots, seq_first,
-                out, partial_out, partial_lse, rows, table_stride, splits_arg,
-            )
+            if cutlass.const_expr(live_rows_ptr is None):
+                k = self.verify_kernel(
+                    q, cache, kv_step, positions, page_table, ring_slots, seq_first,
+                    out, partial_out, partial_lse, rows, table_stride, splits_arg,
+                )
+            else:
+                k = self.verify_kernel(
+                    q, cache, kv_step, positions, page_table, ring_slots, seq_first,
+                    out, partial_out, partial_lse, rows, table_stride, splits_arg, live_rows_ptr,
+                )
             is_fast_occ: cutlass.Constexpr = (self.int_layout is None)
             if cutlass.const_expr(is_fast_occ):
                 k.launch(grid=(rows, self.kv_heads, grid_splits), block=(128, 1, 1), min_blocks_per_mp=3, stream=stream)
             else:
                 k.launch(grid=(rows, self.kv_heads, grid_splits), block=(128, 1, 1), stream=stream)
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, cache: cute.Pointer, kv_step: cute.Pointer, positions: cute.Pointer,
+                 page_table: cute.Pointer, ring_slots: cute.Pointer, seq_first: cute.Pointer,
+                 sinks: cute.Pointer, out: cute.Pointer, partial_out: cute.Pointer, partial_lse: cute.Pointer,
+                 rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream):
+        self._launch(q, cache, kv_step, positions, page_table, ring_slots, seq_first,
+                     sinks, out, partial_out, partial_lse, rows, table_stride, splits, stream)
 
     @cute.jit
     def _muse_pair_mod_ok(
@@ -986,9 +1002,15 @@ class MuseGqaAttention(MimoGqaAttention):
         rows: Int32,
         table_stride: Int32,
         splits: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         """Fused Muse D=64 decode/verify kernel with per-row splits and M-burst coalescing."""
         block, kv_head_idx, split_idx = cute.arch.block_idx()
+        live_rows = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            live_rows = load_live_rows(rows, live_rows_ptr)
+            if Int32(block) >= live_rows:
+                exit_thread()
         thread = Int32(cute.arch.thread_idx()[0])
         kv_head = Int32(kv_head_idx)
         row0 = Int64(block)
@@ -1125,7 +1147,7 @@ class MuseGqaAttention(MimoGqaAttention):
                         if cutlass.const_expr((max_chunk_tokens & (max_chunk_tokens - 1)) == 0)
                         else (Int64(max_chunk_tokens) - (p_self % Int64(max_chunk_tokens)))
                     )
-                    rem_rows = Int64(rows) - row0
+                    rem_rows = Int64(live_rows) - row0
                     max_cand = Int32(cutlass.select_(rem_chunk < rem_rows, rem_chunk, rem_rows))
                     if p_self < Int64(0):
                         max_cand = Int32(1)
@@ -1737,7 +1759,7 @@ class FullAttention:
     @cute.jit
     def run(self, q: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer, page_table: cute.Pointer,
             out: cute.Pointer, scratch: cute.Pointer, rows: Int32, table_stride: Int32, splits: Int32,
-            stream: cuda.CUstream):
+            stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if cutlass.const_expr(self.merge is not None):
             # The split count is each row's own (row_split_count); the cap is a compile constant.
             # ``splits`` is the grid depth: outside 1..max_splits it means the cap.
@@ -1750,13 +1772,13 @@ class FullAttention:
             partial = cute.make_ptr(Float32, base, cute.AddressSpace.gmem, assumed_align=16)
             lse = cute.make_ptr(Float32, base + (size + Int64(1023)) // Int64(1024) * Int64(1024),
                                 cute.AddressSpace.gmem, assumed_align=16)
-            self.attn(q, kv_cache, kv_cache, positions, page_table, page_table, page_table, q, out,
-                      partial, lse, rows, table_stride, depth, stream)
-            self.merge(partial, lse, positions, out, rows, depth, stream)
+            self.attn._launch(q, kv_cache, kv_cache, positions, page_table, page_table, page_table, q, out,
+                              partial, lse, rows, table_stride, depth, stream, live_rows_ptr=live_rows_ptr)
+            self.merge._launch(partial, lse, positions, out, rows, depth, stream, live_rows_ptr=live_rows_ptr)
         else:
             f32 = cute.make_ptr(Float32, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
-            self.attn(q, kv_cache, kv_cache, positions, page_table, page_table, page_table, q, out,
-                      f32, f32, rows, table_stride, Int32(1), stream)
+            self.attn._launch(q, kv_cache, kv_cache, positions, page_table, page_table, page_table, q, out,
+                              f32, f32, rows, table_stride, Int32(1), stream, live_rows_ptr=live_rows_ptr)
 
 
 class FullPrefill(FullAttention):
@@ -1776,6 +1798,18 @@ class FullDecode(FullAttention):
         self.run(q, kv_cache, positions, page_table, out, scratch, rows, table_stride, splits, stream)
 
 
+class _FullDecodeLive:
+    def __init__(self, inner: FullDecode):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer, page_table: cute.Pointer,
+                 out: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream):
+        self.inner.run(q, kv_cache, positions, page_table, out, scratch, rows, table_stride, splits, stream,
+                       live_rows_ptr=live_rows_ptr)
+
+
 class SwaAttention:
     def __init__(self, heads, kv_heads, ring_rows, window, kv_cache="bf16", max_splits=1, split_chunk=0):
         self.heads, self.max_splits = heads, int(max_splits)
@@ -1790,22 +1824,59 @@ class SwaAttention:
                       if per_row else None)
 
     @cute.jit
-    def __call__(self, q: cute.Pointer, kv_step: cute.Pointer, ring: cute.Pointer, positions: cute.Pointer,
-                 ring_slots: cute.Pointer, seq_first: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
-                 rows: Int32, stream: cuda.CUstream):
+    def _launch(self, q: cute.Pointer, kv_step: cute.Pointer, ring: cute.Pointer, positions: cute.Pointer,
+                ring_slots: cute.Pointer, seq_first: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if cutlass.const_expr(self.merge is not None):
             base = Int64(scratch.toint())
             size = Int64(rows) * Int64(self.max_splits * self.heads * 64 * 4)
             partial = cute.make_ptr(Float32, base, cute.AddressSpace.gmem, assumed_align=16)
             lse = cute.make_ptr(Float32, base + (size + Int64(1023)) // Int64(1024) * Int64(1024),
                                 cute.AddressSpace.gmem, assumed_align=16)
-            self.attn(q, ring, kv_step, positions, seq_first, ring_slots, seq_first, q, out,
-                      partial, lse, rows, Int32(0), Int32(self.max_splits), stream)
-            self.merge(partial, lse, positions, out, rows, Int32(self.max_splits), stream)
+            self.attn._launch(q, ring, kv_step, positions, seq_first, ring_slots, seq_first, q, out,
+                              partial, lse, rows, Int32(0), Int32(self.max_splits), stream,
+                              live_rows_ptr=live_rows_ptr)
+            self.merge._launch(partial, lse, positions, out, rows, Int32(self.max_splits), stream,
+                               live_rows_ptr=live_rows_ptr)
         else:
             f32 = cute.make_ptr(Float32, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
-            self.attn(q, ring, kv_step, positions, seq_first, ring_slots, seq_first, q, out,
-                      f32, f32, rows, Int32(0), Int32(1), stream)
+            self.attn._launch(q, ring, kv_step, positions, seq_first, ring_slots, seq_first, q, out,
+                              f32, f32, rows, Int32(0), Int32(1), stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, kv_step: cute.Pointer, ring: cute.Pointer, positions: cute.Pointer,
+                 ring_slots: cute.Pointer, seq_first: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self._launch(q, kv_step, ring, positions, ring_slots, seq_first, out, scratch, rows, stream)
+
+
+class _SwaAttentionLive:
+    def __init__(self, inner: SwaAttention):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, kv_step: cute.Pointer, ring: cute.Pointer, positions: cute.Pointer,
+                 ring_slots: cute.Pointer, seq_first: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(q, kv_step, ring, positions, ring_slots, seq_first, out, scratch, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
+class _SwaCommitLive:
+    def __init__(self, inner: MimoRingCommit):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, kv_step: cute.Pointer, ring: cute.Pointer, ring_slots: cute.Pointer,
+                 seq_first: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(kv_step, ring, ring_slots, seq_first, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def _validate_live_rows(live_rows: object) -> bool:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    return live_rows
 
 
 def _check(heads, max_rows):
@@ -1839,19 +1910,23 @@ def attention_scratch_bytes(heads=128, rows=1, max_splits=1):
 
 
 def compile_attention_aot(*, heads=128, kind, route, max_rows=4096, ring_rows=6144,
-                          kv_heads=None, window=2048, kv_cache="bf16", max_splits=1, split_chunk=0):
+                          kv_heads=None, window=2048, kv_cache="bf16", max_splits=1, split_chunk=0,
+                          live_rows: bool = False):
     """``max_splits > 1`` (decode route only) splits each row's key scan across CTAs.
 
     A row with ``keys`` visible keys uses ``clamp(ceil(keys / split_chunk), 1,
     max_splits)`` splits, from its own position alone; one-split rows keep the
     single ordered scan bit for bit. Prefill keeps the single scan.
     """
+    _validate_live_rows(live_rows)
     if kv_heads is None:
         kv_heads = _check(heads, max_rows)
     elif heads <= 0 or kv_heads <= 0 or heads % kv_heads or max_rows <= 0:
         raise ValueError("Muse attention fixture requires positive divisible head counts")
     if kind not in ("full", "swa") or route not in ("prefill", "decode"):
         raise ValueError("Muse attention requires full/swa and prefill/decode")
+    if live_rows and route != "decode":
+        raise ValueError("live_rows is supported only for decode muse_attention programs")
     if window <= 0 or ring_rows < window or ring_rows % 64:
         raise ValueError("Muse ring capacity must be page-aligned and at least the positive window")
     max_splits, split_chunk = int(max_splits), int(split_chunk)
@@ -1871,47 +1946,56 @@ def compile_attention_aot(*, heads=128, kind, route, max_rows=4096, ring_rows=61
                       "scratch")
     record = record_bytes // 2 if kv_cache == "bf16" else record_bytes
     if kind == "full":
-        launch = (FullDecode if route == "decode" else FullPrefill)(heads, kv_heads, kv_cache, max_splits,
-                                                                    split_chunk)
-        operands = (q, Operand("kv_cache", dtype, f"[pages*64,{record}]", "inout"),
-                    positions, Operand("page_table", torch.int32, "[rows|1,table_stride]", align=4), out, scratch)
+        inner = (FullDecode if route == "decode" else FullPrefill)(heads, kv_heads, kv_cache, max_splits,
+                                                                   split_chunk)
+        launch = _FullDecodeLive(inner) if live_rows else inner
+        operands = with_live_rows((q, Operand("kv_cache", dtype, f"[pages*64,{record}]", "inout"),
+                    positions, Operand("page_table", torch.int32, "[rows|1,table_stride]", align=4), out, scratch),
+                    live_rows)
         scalars = (Scalar("rows"), Scalar("table_stride"))
         if route == "decode":
             scalars += (Scalar("splits"),)
     else:
-        launch = SwaAttention(heads, kv_heads, ring_rows, window, kv_cache, max_splits, split_chunk)
-        operands = (q, Operand("kv_step", dtype, f"[rows,{record}]"),
+        inner = SwaAttention(heads, kv_heads, ring_rows, window, kv_cache, max_splits, split_chunk)
+        launch = _SwaAttentionLive(inner) if live_rows else inner
+        operands = with_live_rows((q, Operand("kv_step", dtype, f"[rows,{record}]"),
                     Operand("ring", dtype, f"[rings*{ring_rows},{record}]", "inout"), positions,
                     Operand("ring_slots", torch.int64, "[rows]", align=8),
-                    Operand("seq_first", torch.int32, "[rows]", align=4), out, scratch)
+                    Operand("seq_first", torch.int32, "[rows]", align=4), out, scratch),
+                    live_rows)
         scalars = (Scalar("rows"),)
     return compile_program(launch, name=f"muse_attention_{kind}", operands=operands, scalars=scalars,
         key=(heads, kv_heads, kind, route, max_rows, ring_rows, window, kv_cache) + (
-            (max_splits, split_chunk, launch.attn.key(), launch.merge.key())
+            (max_splits, split_chunk, inner.attn.key(), inner.merge.key())
             if max_splits > 1
-            else (launch.attn.key(),)
-        ),
+            else (inner.attn.key(),)
+        ) + (("live_rows",) if live_rows else ()),
         geometry=dict(heads=heads, kv_heads=kv_heads, head_dim=64, kind=kind, route=route,
                       max_rows=max_rows, ring_rows=ring_rows, window=window if kind == "swa" else 0,
                       max_splits=max_splits, split_chunk=split_chunk, per_row_splits=max_splits > 1,
                       rows_per_cta=1, kv_cache=kv_cache,
-                      record_bytes=record_bytes, **_integer_geometry(kv_heads, kind, kv_cache)),
+                      record_bytes=record_bytes, **_integer_geometry(kv_heads, kind, kv_cache),
+                      **({"live_rows": True} if live_rows else {})),
         scratch={"scratch": lambda rows: attention_scratch_bytes(heads, rows, max_splits)})
 
 
-def compile_swa_commit_aot(*, heads=128, max_rows=4096, ring_rows=6144, kv_cache="bf16"):
+def compile_swa_commit_aot(*, heads=128, max_rows=4096, ring_rows=6144, kv_cache="bf16",
+                           live_rows: bool = False):
+    _validate_live_rows(live_rows)
     kv_heads = _check(heads, max_rows)
     record_bytes = _record_bytes(kv_heads, "swa", kv_cache)
     dtype = torch.bfloat16 if kv_cache == "bf16" else torch.uint8
     record = record_bytes // 2 if kv_cache == "bf16" else record_bytes
-    return compile_program(MimoRingCommit(record=kv_heads * 128, ring_rows=ring_rows,
-                                         record_bytes=record_bytes),
-        name="muse_swa_commit", operands=(
+    inner = MimoRingCommit(record=kv_heads * 128, ring_rows=ring_rows, record_bytes=record_bytes)
+    launch = _SwaCommitLive(inner) if live_rows else inner
+    return compile_program(launch,
+        name="muse_swa_commit", operands=with_live_rows((
             Operand("kv_step", dtype, f"[rows,{record}]"),
             Operand("ring", dtype, f"[rings*{ring_rows},{record}]", "inout"),
             Operand("ring_slots", torch.int64, "[rows]", align=8),
-            Operand("seq_first", torch.int32, "[rows]", align=4)),
-        scalars=(Scalar("rows"),), key=(heads, ring_rows, max_rows, kv_cache),
+            Operand("seq_first", torch.int32, "[rows]", align=4)), live_rows),
+        scalars=(Scalar("rows"),), key=(heads, ring_rows, max_rows, kv_cache) + (("live_rows",) if live_rows else ()),
         geometry=dict(heads=heads, kv_heads=kv_heads, ring_rows=ring_rows, max_rows=max_rows,
                       kv_cache=kv_cache, record_bytes=record_bytes,
-                      **_integer_geometry(kv_heads, "swa", kv_cache)))
+                      **_integer_geometry(kv_heads, "swa", kv_cache),
+                      **({"live_rows": True} if live_rows else {})))

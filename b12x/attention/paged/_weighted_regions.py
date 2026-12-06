@@ -19,6 +19,7 @@ from b12x._lib.intrinsics import (
     block_reduce, cvt_bf16x2x2_to_e4m3x4, fmax_f32,
     mma_m16n8k32_f32_e4m3, shared_ptr_to_u32, warp_reduce,
 )
+from b12x._lib.live_rows import exit_thread, load_live_rows
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils import current_cuda_stream, make_ptr
 from ._selected_forward import _cp_async_load_128b_zfill, _pointer_as_int64
@@ -26,17 +27,34 @@ from ._selected_forward import _cp_async_load_128b_zfill, _pointer_as_int64
 
 class _CompressRegions:
     @cute.jit
+    def _launch(self, keys: cute.Pointer, logits: cute.Pointer,
+                starts: cute.Pointer, counts: cute.Pointer, output: cute.Pointer,
+                unrounded: cute.Pointer, regions: Int32, limit: Int64, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(keys, logits, starts, counts, output, unrounded, limit).launch(
+                grid=(regions, 1, 1), block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(keys, logits, starts, counts, output, unrounded, limit,
+                        regions, live_rows_ptr).launch(
+                grid=(regions, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, keys: cute.Pointer, logits: cute.Pointer,
                  starts: cute.Pointer, counts: cute.Pointer, output: cute.Pointer,
                  unrounded: cute.Pointer, regions: Int32, limit: Int64, stream: cuda.CUstream):
-        self.kernel(keys, logits, starts, counts, output, unrounded, limit).launch(
-            grid=(regions, 1, 1), block=(256, 1, 1), stream=stream)
+        self._launch(keys, logits, starts, counts, output, unrounded, regions, limit, stream)
 
     @cute.kernel
     def kernel(self, keys: cute.Pointer, logits: cute.Pointer,
                starts: cute.Pointer, counts: cute.Pointer, output: cute.Pointer,
-               unrounded: cute.Pointer, limit: Int64):
+               unrounded: cute.Pointer, limit: Int64,
+               regions: Int32 | None = None,
+               live_rows_ptr: cute.Pointer | None = None):
         region, _, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(region) >= load_live_rows(regions, live_rows_ptr):
+                exit_thread()
         dim, _, _ = cute.arch.thread_idx()
         # Uniform early exit: incomplete/unused slots remain byte-untouched.
         start = starts[region].to(Int64)
@@ -76,13 +94,27 @@ class _WeightedRegionScore:
         self.capacity = capacity
 
     @cute.jit
+    def _launch(self, query: cute.Pointer, weights: cute.Pointer,
+                summaries: cute.Pointer, requests: cute.Pointer,
+                positions: cute.Pointer, scores: cute.Pointer,
+                rows: Int32, limit: Int64, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(query, weights, summaries, requests, positions, scores, limit).launch(
+                grid=(rows, (self.capacity + 127) // 128, 1),
+                block=(128, 1, 1), stream=stream)
+        else:
+            self.kernel(query, weights, summaries, requests, positions, scores, limit,
+                        rows, live_rows_ptr).launch(
+                grid=(rows, (self.capacity + 127) // 128, 1),
+                block=(128, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, query: cute.Pointer, weights: cute.Pointer,
                  summaries: cute.Pointer, requests: cute.Pointer,
                  positions: cute.Pointer, scores: cute.Pointer,
                  rows: Int32, limit: Int64, stream: cuda.CUstream):
-        self.kernel(query, weights, summaries, requests, positions, scores, limit).launch(
-            grid=(rows, (self.capacity + 127) // 128, 1),
-            block=(128, 1, 1), stream=stream)
+        self._launch(query, weights, summaries, requests, positions, scores, rows, limit, stream)
 
     @cute.jit
     def packed_query(self, pointer: cute.Pointer, offset: Int64):
@@ -111,8 +143,13 @@ class _WeightedRegionScore:
     @cute.kernel
     def kernel(self, query: cute.Pointer, weights: cute.Pointer,
                summaries: cute.Pointer, requests: cute.Pointer,
-               positions: cute.Pointer, scores: cute.Pointer, limit: Int64):
+               positions: cute.Pointer, scores: cute.Pointer, limit: Int64,
+               rows: Int32 | None = None,
+               live_rows_ptr: cute.Pointer | None = None):
         row, tile, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         thread, _, _ = cute.arch.thread_idx()
         lane = Int32(thread) % Int32(32)
         warp = Int32(thread) // Int32(32)

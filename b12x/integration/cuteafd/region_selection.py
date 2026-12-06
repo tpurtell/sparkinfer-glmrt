@@ -8,6 +8,13 @@ from cutlass import Float32, Int32, Int64
 import torch
 
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
+
+
+def _validate_live_rows(live_rows: object) -> bool:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    return live_rows
 
 
 class _Selection:
@@ -35,12 +42,54 @@ class _Selection:
     # of 256 threads over count=1,024 rows, enough to saturate memory.
     TARGET_BLOCKS = 1024
 
-    def __init__(self, groups, capacity):
+    def __init__(self, groups, capacity, *, live_rows_scale: int = 1):
         from b12x.attention.dsa_indexer.tiled_topk import _build_row_topk_kernel, _resolve_smem_candidate_capacity
         self.groups, self.capacity = groups, capacity
         self.tiles = (capacity + 255) // 256
         self.topk = _build_row_topk_kernel(512, False,
-            _resolve_smem_candidate_capacity(topk=512), True, True)
+            _resolve_smem_candidate_capacity(topk=512), True, True,
+            live_rows_scale=live_rows_scale)
+
+    @cute.jit
+    def _launch(self, scores: cute.Pointer, positions: cute.Pointer,
+                requests: cute.Pointer, selected: cute.Pointer,
+                normalized: cute.Pointer, lengths: cute.Pointer,
+                values: cute.Pointer, ids: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        count = rows * self.groups
+        if rows > Int32(0):
+            # Runtime row count, runtime grid: ceil(TARGET_BLOCKS/count) parts
+            # per row, never more capacity tiles than the extent has.
+            parts = min((Int32(self.TARGET_BLOCKS) + count - Int32(1)) // count,
+                        Int32(self.tiles))
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.prepare(scores, positions, requests, normalized, lengths).launch(
+                    grid=(count, parts, 1), block=(256, 1, 1), stream=stream)
+            else:
+                self.prepare(scores, positions, requests, normalized, lengths,
+                             rows, live_rows_ptr).launch(
+                    grid=(count, parts, 1), block=(256, 1, 1), stream=stream)
+            score_tensor = cute.make_tensor(normalized, cute.make_layout((Int64(count) * self.capacity,)))
+            length_tensor = cute.make_tensor(lengths, cute.make_layout((count,)))
+            value_tensor = cute.make_tensor(values, cute.make_layout((Int64(count) * 512,)))
+            id_tensor = cute.make_tensor(ids, cute.make_layout((Int64(count) * 512,)))
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.topk(score_tensor, length_tensor, length_tensor, value_tensor, id_tensor,
+                          value_tensor, id_tensor, length_tensor, Int32(0), count,
+                          Int32(self.capacity), Int32(0), Int32(0), Int32(1), Int32(1),
+                          Int32(512), Int32(0), Int32(self.capacity), Int32(0), Int32(1),
+                          Int32(1), Int32(0), stream)
+                self.expand(ids, positions, requests, selected).launch(
+                    grid=(count, 17, 1), block=(256, 1, 1), stream=stream)
+            else:
+                self.topk(score_tensor, length_tensor, length_tensor, value_tensor, id_tensor,
+                          value_tensor, id_tensor, length_tensor, Int32(0), count,
+                          Int32(self.capacity), Int32(0), Int32(0), Int32(1), Int32(1),
+                          Int32(512), Int32(0), Int32(self.capacity), Int32(0), Int32(1),
+                          Int32(1), Int32(0), stream, live_rows_ptr)
+                self.expand(ids, positions, requests, selected, rows, live_rows_ptr).launch(
+                    grid=(count, 17, 1), block=(256, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, scores: cute.Pointer, positions: cute.Pointer,
@@ -48,33 +97,20 @@ class _Selection:
                  normalized: cute.Pointer, lengths: cute.Pointer,
                  values: cute.Pointer, ids: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        count = rows * self.groups
-        if rows > Int32(0):
-            # Runtime row count, runtime grid: ceil(TARGET_BLOCKS/count) parts
-            # per row, never more capacity tiles than the extent has.
-            parts = min((Int32(self.TARGET_BLOCKS) + count - Int32(1)) // count,
-                        Int32(self.tiles))
-            self.prepare(scores, positions, requests, normalized, lengths).launch(
-                grid=(count, parts, 1), block=(256, 1, 1), stream=stream)
-            score_tensor = cute.make_tensor(normalized, cute.make_layout((Int64(count) * self.capacity,)))
-            length_tensor = cute.make_tensor(lengths, cute.make_layout((count,)))
-            value_tensor = cute.make_tensor(values, cute.make_layout((Int64(count) * 512,)))
-            id_tensor = cute.make_tensor(ids, cute.make_layout((Int64(count) * 512,)))
-            self.topk(score_tensor, length_tensor, length_tensor, value_tensor, id_tensor,
-                      value_tensor, id_tensor, length_tensor, Int32(0), count,
-                      Int32(self.capacity), Int32(0), Int32(0), Int32(1), Int32(1),
-                      Int32(512), Int32(0), Int32(self.capacity), Int32(0), Int32(1),
-                      Int32(1), Int32(0), stream)
-            self.expand(ids, positions, requests, selected).launch(
-                grid=(count, 17, 1), block=(256, 1, 1), stream=stream)
+        self._launch(scores, positions, requests, selected, normalized, lengths,
+                     values, ids, rows, stream)
 
     @cute.kernel
     def prepare(self, scores: cute.Pointer, positions: cute.Pointer,
-                requests: cute.Pointer, normalized: cute.Pointer, lengths: cute.Pointer):
+                requests: cute.Pointer, normalized: cute.Pointer, lengths: cute.Pointer,
+                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, part, _ = cute.arch.block_idx()
+        query = row // self.groups
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(query) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         _, parts, _ = cute.arch.grid_dim()
         thread, _, _ = cute.arch.thread_idx()
-        query = row // self.groups
         visible = min(max(positions[query].to(Int64) // 8, Int64(0)), Int64(self.capacity))
         if requests[query] < 0:
             visible = Int64(0)
@@ -96,11 +132,15 @@ class _Selection:
 
     @cute.kernel
     def expand(self, ids: cute.Pointer, positions: cute.Pointer,
-               requests: cute.Pointer, selected: cute.Pointer):
+               requests: cute.Pointer, selected: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, tile, _ = cute.arch.block_idx()
+        query = row // self.groups
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(query) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         thread, _, _ = cute.arch.thread_idx()
         column = tile * 256 + thread
-        query = row // self.groups
         if column < 4104:
             position = positions[query].to(Int64)
             region = position // 8
@@ -113,16 +153,45 @@ class _Selection:
             selected[Int64(row) * 4104 + column] = result
 
 
+class _SelectionLive:
+    def __init__(self, inner: _Selection):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, scores: cute.Pointer, positions: cute.Pointer,
+                 requests: cute.Pointer, selected: cute.Pointer,
+                 normalized: cute.Pointer, lengths: cute.Pointer,
+                 values: cute.Pointer, ids: cute.Pointer,
+                 live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(scores, positions, requests, selected, normalized, lengths,
+                           values, ids, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
 class _Sliding:
+    @cute.jit
+    def _launch(self, positions: cute.Pointer, requests: cute.Pointer,
+                selected: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(positions, requests, selected).launch(
+                grid=(rows, 2, 1), block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(positions, requests, selected, rows, live_rows_ptr).launch(
+                grid=(rows, 2, 1), block=(256, 1, 1), stream=stream)
+
     @cute.jit
     def __call__(self, positions: cute.Pointer, requests: cute.Pointer,
                  selected: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(positions, requests, selected).launch(
-            grid=(rows, 2, 1), block=(256, 1, 1), stream=stream)
+        self._launch(positions, requests, selected, rows, stream)
 
     @cute.kernel
-    def kernel(self, positions: cute.Pointer, requests: cute.Pointer, selected: cute.Pointer):
+    def kernel(self, positions: cute.Pointer, requests: cute.Pointer, selected: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, tile, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         thread, _, _ = cute.arch.thread_idx()
         column = tile * 256 + thread
         token = positions[row].to(Int64) - 511 + column
@@ -132,11 +201,25 @@ class _Sliding:
         selected[Int64(row) * 512 + column] = result
 
 
-def compile_region_selection_aot(*, groups, capacity):
+class _SlidingLive:
+    def __init__(self, inner: _Sliding):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, positions: cute.Pointer, requests: cute.Pointer,
+                 selected: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(positions, requests, selected, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_region_selection_aot(*, groups, capacity, live_rows: bool = False):
+    _validate_live_rows(live_rows)
     groups, capacity = int(groups), int(capacity)
     if min(groups, capacity) <= 0:
         raise ValueError("positive provider groups and summary capacity required")
-    program = compile_program(_Selection(groups, capacity), name="region_selection", operands=(
+    inner = _Selection(groups, capacity, live_rows_scale=groups if live_rows else 1)
+    launch = _SelectionLive(inner) if live_rows else inner
+    program = compile_program(launch, name="region_selection", operands=with_live_rows((
         Operand("scores", torch.float32, f"[rows,{groups},{capacity}]"),
         Operand("positions", torch.int64, "[rows]", align=8),
         Operand("requests", torch.int32, "[rows]", align=4),
@@ -144,9 +227,10 @@ def compile_region_selection_aot(*, groups, capacity):
         Operand("normalized", torch.float32, f"[rows,{groups},{capacity}]", "scratch"),
         Operand("lengths", torch.int32, f"[rows,{groups}]", "scratch", align=4),
         Operand("values", torch.float32, f"[rows,{groups},512]", "scratch"),
-        Operand("ids", torch.int32, f"[rows,{groups},512]", "scratch", align=4)),
-        scalars=(Scalar("rows"),), key=(groups, capacity),
-        geometry=dict(groups=groups, capacity=capacity, topk=512, region_tokens=8),
+        Operand("ids", torch.int32, f"[rows,{groups},512]", "scratch", align=4)), live_rows),
+        scalars=(Scalar("rows"),), key=(groups, capacity) + (("live_rows",) if live_rows else ()),
+        geometry=dict(groups=groups, capacity=capacity, topk=512, region_tokens=8,
+                      **({"live_rows": True} if live_rows else {})),
         scratch={"normalized": lambda rows: rows * groups * capacity * 4,
                  "lengths": lambda rows: rows * groups * 4,
                  "values": lambda rows: rows * groups * 512 * 4,
@@ -154,9 +238,13 @@ def compile_region_selection_aot(*, groups, capacity):
     return program
 
 
-def compile_sliding_positions_aot():
-    return compile_program(_Sliding(), name="sliding_positions", operands=(
+def compile_sliding_positions_aot(*, live_rows: bool = False):
+    _validate_live_rows(live_rows)
+    inner = _Sliding()
+    launch = _SlidingLive(inner) if live_rows else inner
+    return compile_program(launch, name="sliding_positions", operands=with_live_rows((
         Operand("positions", torch.int64, "[rows]", align=8),
         Operand("requests", torch.int32, "[rows]", align=4),
-        Operand("selected", torch.int32, "[rows,512]", "out", align=4)),
-        scalars=(Scalar("rows"),), key=(512,), geometry=dict(window=512))
+        Operand("selected", torch.int32, "[rows,512]", "out", align=4)), live_rows),
+        scalars=(Scalar("rows"),), key=(512,) + (("live_rows",) if live_rows else ()),
+        geometry=dict(window=512, **({"live_rows": True} if live_rows else {})))

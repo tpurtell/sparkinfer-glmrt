@@ -61,8 +61,12 @@ class RopeTables:
             sin[i] = cute.math.sin(frequency, fastmath=False).to(BFloat16)
 
 
-def compile_rope_tables_aot(*, rotary_span, llama3=False):
+def compile_rope_tables_aot(*, rotary_span, llama3=False, live_rows: bool = False):
     """Compile once; extent and all checkpoint recipe values are launch scalars."""
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    if live_rows:
+        raise ValueError("rope_tables_bf16 is load-time only and does not support live_rows")
     if not isinstance(rotary_span, int) or rotary_span <= 0 or rotary_span % 2:
         raise ValueError("rotary_span must be a positive even integer")
     return compile_program(RopeTables(rotary_span, bool(llama3)), name="rope_tables_bf16",

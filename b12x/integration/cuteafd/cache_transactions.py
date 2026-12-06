@@ -8,6 +8,13 @@ from cutlass import Int32, Int64, Uint16
 import torch
 
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
+
+
+def _validate_live_rows(live_rows: object) -> bool:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    return live_rows
 
 
 class _RingCommit:
@@ -15,21 +22,41 @@ class _RingCommit:
         self.width = width
 
     @cute.jit
+    def _launch(self, staged_k: cute.Pointer, staged_v: cute.Pointer,
+                starts: cute.Pointer, base_lengths: cute.Pointer,
+                accepted: cute.Pointer, staged_counts: cute.Pointer,
+                ring_k: cute.Pointer, ring_v: cute.Pointer,
+                requests: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(staged_k, staged_v, starts, base_lengths, accepted,
+                        staged_counts, ring_k, ring_v).launch(
+                grid=(requests, 512, (self.width + 255) // 256), block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(staged_k, staged_v, starts, base_lengths, accepted,
+                        staged_counts, ring_k, ring_v, requests, live_rows_ptr).launch(
+                grid=(requests, 512, (self.width + 255) // 256), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, staged_k: cute.Pointer, staged_v: cute.Pointer,
                  starts: cute.Pointer, base_lengths: cute.Pointer,
                  accepted: cute.Pointer, staged_counts: cute.Pointer,
                  ring_k: cute.Pointer, ring_v: cute.Pointer,
                  requests: Int32, stream: cuda.CUstream):
-        self.kernel(staged_k, staged_v, starts, base_lengths, accepted,
-                    staged_counts, ring_k, ring_v).launch(
-            grid=(requests, 512, (self.width + 255) // 256), block=(256, 1, 1), stream=stream)
+        self._launch(staged_k, staged_v, starts, base_lengths, accepted,
+                     staged_counts, ring_k, ring_v, requests, stream)
 
     @cute.kernel
     def kernel(self, staged_k: cute.Pointer, staged_v: cute.Pointer,
                starts: cute.Pointer, base_lengths: cute.Pointer,
                accepted: cute.Pointer, staged_counts: cute.Pointer,
-               ring_k: cute.Pointer, ring_v: cute.Pointer):
+               ring_k: cute.Pointer, ring_v: cute.Pointer,
+               requests: Int32 | None = None,
+               live_rows_ptr: cute.Pointer | None = None):
         request, slot, tile = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(request) >= load_live_rows(requests, live_rows_ptr):
+                exit_thread()
         thread, _, _ = cute.arch.thread_idx()
         dim = tile * 256 + thread
         old = base_lengths[request].to(Int64)
@@ -49,9 +76,53 @@ class _RingCommit:
                 rv[destination] = sv[source]
 
 
+class _RingCommitLive:
+    def __init__(self, inner: _RingCommit):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, staged_k: cute.Pointer, staged_v: cute.Pointer,
+                 starts: cute.Pointer, base_lengths: cute.Pointer,
+                 accepted: cute.Pointer, staged_counts: cute.Pointer,
+                 ring_k: cute.Pointer, ring_v: cute.Pointer,
+                 live_rows_ptr: cute.Pointer,
+                 requests: Int32, stream: cuda.CUstream):
+        self.inner._launch(staged_k, staged_v, starts, base_lengths, accepted,
+                           staged_counts, ring_k, ring_v, requests, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
 class _RegionCommit:
     def __init__(self, maximum, capacity):
         self.maximum, self.capacity = maximum, capacity
+
+    @cute.jit
+    def _launch(self, staged_k: cute.Pointer, staged_z: cute.Pointer,
+                starts: cute.Pointer, staged_summaries: cute.Pointer,
+                base_lengths: cute.Pointer, accepted: cute.Pointer,
+                staged_counts: cute.Pointer, summaries: cute.Pointer,
+                pending_k: cute.Pointer, pending_z: cute.Pointer,
+                lengths: cute.Pointer, requests: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.summaries(staged_summaries, base_lengths, accepted, staged_counts,
+                           summaries).launch(grid=(requests, self.maximum, 1), block=(256, 1, 1), stream=stream)
+            self.pending(staged_k, staged_z, starts, base_lengths, accepted,
+                         staged_counts, pending_k, pending_z).launch(
+                grid=(requests, 8, 1), block=(256, 1, 1), stream=stream)
+            # Separate launch: every CTA has finished reading aliased base lengths.
+            self.publish(base_lengths, accepted, staged_counts, lengths).launch(
+                grid=(requests, 1, 1), block=(32, 1, 1), stream=stream)
+        else:
+            self.summaries(staged_summaries, base_lengths, accepted, staged_counts,
+                           summaries, requests, live_rows_ptr).launch(
+                grid=(requests, self.maximum, 1), block=(256, 1, 1), stream=stream)
+            self.pending(staged_k, staged_z, starts, base_lengths, accepted,
+                         staged_counts, pending_k, pending_z, requests, live_rows_ptr).launch(
+                grid=(requests, 8, 1), block=(256, 1, 1), stream=stream)
+            # Separate launch: every CTA has finished reading aliased base lengths.
+            self.publish(base_lengths, accepted, staged_counts, lengths, requests, live_rows_ptr).launch(
+                grid=(requests, 1, 1), block=(32, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, staged_k: cute.Pointer, staged_z: cute.Pointer,
@@ -60,19 +131,18 @@ class _RegionCommit:
                  staged_counts: cute.Pointer, summaries: cute.Pointer,
                  pending_k: cute.Pointer, pending_z: cute.Pointer,
                  lengths: cute.Pointer, requests: Int32, stream: cuda.CUstream):
-        self.summaries(staged_summaries, base_lengths, accepted, staged_counts,
-                       summaries).launch(grid=(requests, self.maximum, 1), block=(256, 1, 1), stream=stream)
-        self.pending(staged_k, staged_z, starts, base_lengths, accepted,
-                     staged_counts, pending_k, pending_z).launch(
-            grid=(requests, 8, 1), block=(256, 1, 1), stream=stream)
-        # Separate launch: every CTA has finished reading aliased base lengths.
-        self.publish(base_lengths, accepted, staged_counts, lengths).launch(
-            grid=(requests, 1, 1), block=(32, 1, 1), stream=stream)
+        self._launch(staged_k, staged_z, starts, staged_summaries, base_lengths,
+                     accepted, staged_counts, summaries, pending_k, pending_z,
+                     lengths, requests, stream)
 
     @cute.kernel
     def summaries(self, staged: cute.Pointer, base_lengths: cute.Pointer,
-                  accepted: cute.Pointer, staged_counts: cute.Pointer, published: cute.Pointer):
+                  accepted: cute.Pointer, staged_counts: cute.Pointer, published: cute.Pointer,
+                  requests: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         request, region, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(request) >= load_live_rows(requests, live_rows_ptr):
+                exit_thread()
         dim, _, _ = cute.arch.thread_idx()
         old = base_lengths[request].to(Int64)
         count = accepted[request].to(Int64)
@@ -90,8 +160,12 @@ class _RegionCommit:
     def pending(self, staged_k: cute.Pointer, staged_z: cute.Pointer,
                 starts: cute.Pointer, base_lengths: cute.Pointer,
                 accepted: cute.Pointer, staged_counts: cute.Pointer,
-                pending_k: cute.Pointer, pending_z: cute.Pointer):
+                pending_k: cute.Pointer, pending_z: cute.Pointer,
+                requests: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         request, slot, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(request) >= load_live_rows(requests, live_rows_ptr):
+                exit_thread()
         dim, _, _ = cute.arch.thread_idx()
         old = base_lengths[request].to(Int64)
         count = accepted[request].to(Int64)
@@ -113,8 +187,12 @@ class _RegionCommit:
 
     @cute.kernel
     def publish(self, base_lengths: cute.Pointer, accepted: cute.Pointer,
-                staged_counts: cute.Pointer, lengths: cute.Pointer):
+                staged_counts: cute.Pointer, lengths: cute.Pointer,
+                requests: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         request, _, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(request) >= load_live_rows(requests, live_rows_ptr):
+                exit_thread()
         thread, _, _ = cute.arch.thread_idx()
         if thread == 0:
             old = base_lengths[request].to(Int64)
@@ -125,11 +203,31 @@ class _RegionCommit:
                     lengths[request] = old + count
 
 
-def compile_sliding_commit_aot(*, kv_heads, head_dim=192):
+class _RegionCommitLive:
+    def __init__(self, inner: _RegionCommit):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, staged_k: cute.Pointer, staged_z: cute.Pointer,
+                 starts: cute.Pointer, staged_summaries: cute.Pointer,
+                 base_lengths: cute.Pointer, accepted: cute.Pointer,
+                 staged_counts: cute.Pointer, summaries: cute.Pointer,
+                 pending_k: cute.Pointer, pending_z: cute.Pointer,
+                 lengths: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 requests: Int32, stream: cuda.CUstream):
+        self.inner._launch(staged_k, staged_z, starts, staged_summaries, base_lengths,
+                           accepted, staged_counts, summaries, pending_k, pending_z,
+                           lengths, requests, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_sliding_commit_aot(*, kv_heads, head_dim=192, live_rows: bool = False):
+    _validate_live_rows(live_rows)
     if kv_heads <= 0 or head_dim <= 0:
         raise ValueError("positive sliding-cache geometry required")
     width = int(kv_heads) * int(head_dim)
-    return compile_program(_RingCommit(width), name="sliding_cache_commit", operands=(
+    inner = _RingCommit(width)
+    launch = _RingCommitLive(inner) if live_rows else inner
+    return compile_program(launch, name="sliding_cache_commit", operands=with_live_rows((
         Operand("staged_k", torch.bfloat16, f"[tokens,{width}]"),
         Operand("staged_v", torch.bfloat16, f"[tokens,{width}]"),
         Operand("starts", torch.int32, "[requests]", align=4),
@@ -137,16 +235,20 @@ def compile_sliding_commit_aot(*, kv_heads, head_dim=192):
         Operand("accepted", torch.int32, "[requests]", align=4),
         Operand("staged_counts", torch.int32, "[requests]", align=4),
         Operand("ring_k", torch.bfloat16, f"[requests,512,{width}]", "inout"),
-        Operand("ring_v", torch.bfloat16, f"[requests,512,{width}]", "inout")),
-        scalars=(Scalar("requests"),), key=(width,),
-        geometry=dict(kv_heads=int(kv_heads), head_dim=int(head_dim), ring_rows=512))
+        Operand("ring_v", torch.bfloat16, f"[requests,512,{width}]", "inout")), live_rows),
+        scalars=(Scalar("requests"),), key=(width,) + (("live_rows",) if live_rows else ()),
+        geometry=dict(kv_heads=int(kv_heads), head_dim=int(head_dim), ring_rows=512,
+                      **({"live_rows": True} if live_rows else {})))
 
 
-def compile_region_commit_aot(*, max_staged_regions, capacity):
+def compile_region_commit_aot(*, max_staged_regions, capacity, live_rows: bool = False):
+    _validate_live_rows(live_rows)
     maximum, capacity = int(max_staged_regions), int(capacity)
     if min(maximum, capacity) <= 0:
         raise ValueError("positive staged and published summary capacities required")
-    return compile_program(_RegionCommit(maximum, capacity), name="region_cache_commit", operands=(
+    inner = _RegionCommit(maximum, capacity)
+    launch = _RegionCommitLive(inner) if live_rows else inner
+    return compile_program(launch, name="region_cache_commit", operands=with_live_rows((
         Operand("staged_k", torch.bfloat16, "[tokens,256]"),
         Operand("staged_z", torch.bfloat16, "[tokens,256]"),
         Operand("starts", torch.int32, "[requests]", align=4),
@@ -157,6 +259,7 @@ def compile_region_commit_aot(*, max_staged_regions, capacity):
         Operand("summaries", torch.uint8, f"[requests,{capacity},256] E4M3 bytes", "inout"),
         Operand("pending_k", torch.bfloat16, "[requests,8,256]", "inout"),
         Operand("pending_z", torch.bfloat16, "[requests,8,256]", "inout"),
-        Operand("lengths", torch.int64, "[requests]", "inout", align=8)),
-        scalars=(Scalar("requests"),), key=(maximum, capacity),
-        geometry=dict(max_staged_regions=maximum, capacity=capacity, proxy_dim=256))
+        Operand("lengths", torch.int64, "[requests]", "inout", align=8)), live_rows),
+        scalars=(Scalar("requests"),), key=(maximum, capacity) + (("live_rows",) if live_rows else ()),
+        geometry=dict(max_staged_regions=maximum, capacity=capacity, proxy_dim=256,
+                      **({"live_rows": True} if live_rows else {})))

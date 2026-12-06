@@ -702,6 +702,7 @@ class DSATiledTopkKernel:
         smem_candidate_capacity: int = _DEFAULT_SMEM_CANDIDATES,
         write_values: bool = True,
         deterministic: bool = True,
+        live_rows_scale: int = 1,
     ):
         # deterministic: the selection is the exact top-k by (score, lower logical
         # index first) whatever the atomic arrival order, and the selected entries
@@ -725,6 +726,9 @@ class DSATiledTopkKernel:
         self.output_physical_slots = bool(output_physical_slots)
         self.smem_candidate_capacity = int(smem_candidate_capacity)
         self.write_values = bool(write_values)
+        self.live_rows_scale = int(live_rows_scale)
+        if self.live_rows_scale <= 0:
+            raise ValueError(f"live_rows_scale must be positive, got {self.live_rows_scale}")
         if self.smem_candidate_capacity < self.topk:
             raise ValueError(
                 "shared candidate capacity must cover top-k output capacity, got "
@@ -866,8 +870,15 @@ class DSATiledTopkKernel:
                 input_extent // Int32(self.block_k)
             )
         if cutlass.const_expr(live_rows_ptr is not None):
-            if data_bid >= load_live_rows(batch_size, live_rows_ptr):
-                exit_thread()
+            if cutlass.const_expr(self.live_rows_scale == 1):
+                if data_bid >= load_live_rows(batch_size, live_rows_ptr):
+                    exit_thread()
+            else:
+                scale_i = Int32(self.live_rows_scale)
+                if data_bid // scale_i >= load_live_rows(
+                    batch_size // scale_i, live_rows_ptr
+                ):
+                    exit_thread()
 
         row_start = Int32(0)
         if not cutlass.const_expr(self.zero_row_start):
@@ -1674,6 +1685,7 @@ def _build_row_topk_kernel(
     smem_candidate_capacity: int = _DEFAULT_SMEM_CANDIDATES,
     write_values: bool = True,
     deterministic: bool = True,
+    live_rows_scale: int = 1,
 ):
     return DSATiledTopkKernel(
         is_tiled=False,
@@ -1685,6 +1697,7 @@ def _build_row_topk_kernel(
         output_physical_slots=output_physical_slots,
         smem_candidate_capacity=smem_candidate_capacity,
         write_values=write_values,
+        live_rows_scale=live_rows_scale,
     )
 
 
