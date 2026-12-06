@@ -41,6 +41,7 @@ from b12x.integration.cuteafd.pmul_contract import (
     CTAS_PER_SM,
     EXPERTS,
     HIDDEN,
+    INPUT_ROW_BYTES,
     K_BLOCKS,
     SITU_BETA,
     SITU_LINEAR_BETA,
@@ -49,6 +50,7 @@ from b12x.integration.cuteafd.pmul_contract import (
     UNITS,
     Role,
     Schedule,
+    output_row_bytes,
 )
 from b12x.integration.cuteafd.pmul_glue import compile_pmul_group_aot
 from scripts.qualify_kimi_pmul_k1p5_sm121 import (
@@ -746,17 +748,10 @@ def run_range_witness_suite(
     return report
 
 
-def _capture_a16_kernel_grids(
-    a_prog,
-    ws: LaneWorkspace,
-    weights: torch.Tensor,
-    subset,
-    rows: int,
-    cta_limit: int,
-    l2_bytes: int,
-) -> list[tuple[int, int, int]]:
-    """Capture ``a_prog`` on a dedicated stream and return ``(gridDimX, Y, Z)``
-    of every launched CUDA kernel node via the CUDA driver graph API."""
+def _capture_kernel_grids(launch_fn) -> list[tuple[int, int, int]]:
+    """Capture ``launch_fn(raw_stream)`` on a dedicated stream and return
+    ``(gridDimX, gridDimY, gridDimZ)`` of every launched CUDA kernel node via
+    the CUDA driver graph API."""
     cap_stream = torch.cuda.Stream()
     raw_stream = cuda.CUstream(int(cap_stream.cuda_stream))
     torch.cuda.synchronize()
@@ -767,22 +762,7 @@ def _capture_a16_kernel_grids(
     if err != cuda.CUresult.CUDA_SUCCESS:
         raise RuntimeError(f"cuStreamBeginCapture failed: {err}")
     try:
-        a_prog.launch(
-            ws.activation,
-            subset.pointers,
-            ws.group_expert,
-            ws.route_slots,
-            ws.group_count,
-            subset.unit_count,
-            subset.unit_map,
-            weights,
-            ws.intermediate,
-            ws.fc2,
-            subset.signs_out,
-            ws.output,
-            scalars=(int(rows), int(cta_limit), int(subset.unit_limit), int(l2_bytes)),
-            stream=raw_stream,
-        )
+        launch_fn(raw_stream)
     finally:
         err_end, graph = cuda.cuStreamEndCapture(raw_stream)
     if err_end != cuda.CUresult.CUDA_SUCCESS:
@@ -810,9 +790,68 @@ def _capture_a16_kernel_grids(
     return grids
 
 
+def _capture_group_kernel_grids(
+    g_prog,
+    ws: LaneWorkspace,
+    ids: torch.Tensor,
+    x_or_rows: torch.Tensor,
+    subset,
+    rows: int,
+    cta_limit: int,
+) -> list[tuple[int, int, int]]:
+    """Capture ``g_prog`` on a dedicated stream and return kernel node grids."""
+    return _capture_kernel_grids(
+        lambda raw_stream: g_prog.launch(
+            ids,
+            x_or_rows,
+            subset.signs_in,
+            ws.group_expert,
+            ws.route_slots,
+            ws.group_count,
+            ws.activation,
+            scalars=(int(rows), int(cta_limit)),
+            stream=raw_stream,
+        )
+    )
+
+
+def _capture_a16_kernel_grids(
+    a_prog,
+    ws: LaneWorkspace,
+    weights: torch.Tensor,
+    subset,
+    rows: int,
+    cta_limit: int,
+    l2_bytes: int,
+    *,
+    out_or_rows: torch.Tensor | None = None,
+) -> list[tuple[int, int, int]]:
+    """Capture ``a_prog`` on a dedicated stream and return kernel node grids."""
+    out = ws.output if out_or_rows is None else out_or_rows
+    return _capture_kernel_grids(
+        lambda raw_stream: a_prog.launch(
+            ws.activation,
+            subset.pointers,
+            ws.group_expert,
+            ws.route_slots,
+            ws.group_count,
+            subset.unit_count,
+            subset.unit_map,
+            weights,
+            ws.intermediate,
+            ws.fc2,
+            subset.signs_out,
+            out,
+            scalars=(int(rows), int(cta_limit), int(subset.unit_limit), int(l2_bytes)),
+            stream=raw_stream,
+        )
+    )
+
+
 def run_cta_limit_1_witness(snapshot: Path, *, strict: bool = True) -> dict[str, object]:
-    """Prove ``cta_limit=1`` caps every ``a16`` kernel grid to ``gridDimX == 1``
-    (including decode FC1/FC2 where ``max_groups * unit_limit >> 2``) and
+    """Prove ``cta_limit=1`` caps EVERY ``group`` (``_PmulGroup`` +
+    ``_PmulGroupSegments``) AND ``a16`` kernel grid to ``gridDimX == 1``, runs
+    single-CTA pack + ingress with bit-identical grouping/activations, and
     matches full ``cta_limit`` bitwise on real Layer-001 weights."""
     auth = authenticate_layer001(snapshot)
     props = torch.cuda.get_device_properties(0)
@@ -840,53 +879,159 @@ def run_cta_limit_1_witness(snapshot: Path, *, strict: bool = True) -> dict[str,
         "full_cta_limit": full_cta_limit,
         "cases": {},
     }
+    cases = (
+        (Schedule.DECODE, 1),
+        (Schedule.DECODE, 64),
+        (Schedule.PREFILL, 256),
+        (Schedule.SEGMENTS, 1),
+        (Schedule.SEGMENTS, 73),
+    )
     for role in (Role.RTX, Role.SPARK):
         view_dt = torch.int32 if role is Role.RTX else torch.int16
-        for sched, m in ((Schedule.DECODE, 64), (Schedule.PREFILL, 256)):
+        out_dt = torch.float32 if role is Role.RTX else torch.bfloat16
+        for sched, m in cases:
             g_prog = compile_pmul_group_aot(role, sched)
             a_prog = compile_pmul_a16_aot(role, sched)
             ws = LaneWorkspace(role, sched, witness.unit_limit)
 
-            # Warmup + full cta_limit reference.
-            out_full = launch_pair(
-                g_prog, a_prog, ws, wire256[:m], ids256[:m], w256[:m],
-                witness, m, full_cta_limit, l2_bytes,
-            )[:m].clone()
-            torch.cuda.synchronize()
+            in_pool = None
+            out_pool = None
+            out_arg = None
+            if sched is Schedule.SEGMENTS:
+                in_pool = torch.full((m * 2, INPUT_ROW_BYTES), 0xFF, dtype=torch.uint8, device="cuda")
+                out_pool = torch.zeros((m * 2, HIDDEN), dtype=out_dt, device="cuda")
+                in_ptrs = []
+                out_ptrs = []
+                for i in range(m):
+                    slot = 2 * i + 1
+                    in_pool[slot].copy_(wire256[i])
+                    in_ptrs.append(int(in_pool.data_ptr()) + slot * INPUT_ROW_BYTES)
+                    out_ptrs.append(int(out_pool.data_ptr()) + slot * output_row_bytes(role))
+                x_arg = torch.tensor(in_ptrs, dtype=torch.int64, device="cuda")
+                out_arg = torch.tensor(out_ptrs, dtype=torch.int64, device="cuda")
+            else:
+                x_arg = wire256[:m]
 
-            # Inspect actual CUDA driver kernel grid dimensions for cta_limit=1.
-            grids_cta1 = _capture_a16_kernel_grids(
-                a_prog, ws, w256[:m], witness, m, 1, l2_bytes
+            def _read_out() -> torch.Tensor:
+                if sched is Schedule.SEGMENTS:
+                    assert out_pool is not None
+                    return torch.stack([out_pool[2 * i + 1] for i in range(m)], dim=0).clone()
+                return ws.output[:m].clone()
+
+            # Warmup + full cta_limit reference (capture grouping, activation, and output).
+            launch_pair(
+                g_prog, a_prog, ws, x_arg, ids256[:m], w256[:m],
+                witness, m, full_cta_limit, l2_bytes, out_or_rows=out_arg,
+            )
+            torch.cuda.synchronize()
+            out_full = _read_out()
+            gc_full = int(ws.group_count.item())
+            ge_full = ws.group_expert[:gc_full].clone()
+            rs_full = ws.route_slots[:gc_full].clone()
+            act_full = ws.activation[:m].clone()
+
+            # Inspect actual CUDA driver kernel grid dimensions for cta_limit=1 on
+            # BOTH group and a16 (individually and as a captured end-to-end pair).
+            group_grids_cta1 = _capture_group_kernel_grids(
+                g_prog, ws, ids256[:m], x_arg, witness, m, 1
+            )
+            a16_grids_cta1 = _capture_a16_kernel_grids(
+                a_prog, ws, w256[:m], witness, m, 1, l2_bytes, out_or_rows=out_arg
+            )
+            pair_grids_cta1 = _capture_kernel_grids(
+                lambda raw_stream: launch_pair(
+                    g_prog, a_prog, ws, x_arg, ids256[:m], w256[:m],
+                    witness, m, 1, l2_bytes, out_or_rows=out_arg, stream=raw_stream,
+                )
             )
 
-            # Execute end-to-end with cta_limit=1 and compare bitwise vs full_cta_limit.
-            out_cta1 = launch_pair(
-                g_prog, a_prog, ws, wire256[:m], ids256[:m], w256[:m],
-                witness, m, 1, l2_bytes,
-            )[:m].clone()
-            torch.cuda.synchronize()
+            # Poison workspace and output before cta_limit=1 run so stale full-grid
+            # activation/group buffers cannot mask a skipped ingress or pack phase.
+            ws.group_count.fill_(-999)
+            ws.group_expert.fill_(-999)
+            ws.route_slots.fill_(-999)
+            ws.activation.zero_()
+            ws.intermediate.zero_()
+            ws.fc2.zero_()
+            if sched is Schedule.SEGMENTS:
+                assert out_pool is not None
+                out_pool.zero_()
+            else:
+                ws.output.zero_()
 
-            max_grid_x = max((g[0] for g in grids_cta1), default=0)
-            all_grid_1 = bool(grids_cta1) and all(g == (1, 1, 1) for g in grids_cta1)
+            # Execute end-to-end with cta_limit=1 and compare bitwise vs full_cta_limit.
+            launch_pair(
+                g_prog, a_prog, ws, x_arg, ids256[:m], w256[:m],
+                witness, m, 1, l2_bytes, out_or_rows=out_arg,
+            )
+            torch.cuda.synchronize()
+            out_cta1 = _read_out()
+
+            gc_cta1 = int(ws.group_count.item())
+            group_bw = (
+                gc_cta1 == gc_full
+                and gc_full > 0
+                and bool(torch.equal(ws.group_expert[:gc_full], ge_full))
+                and bool(torch.equal(ws.route_slots[:gc_full], rs_full))
+            )
+            act_bw = bool(torch.equal(ws.activation[:m].view(torch.int16), act_full.view(torch.int16)))
+            seg_even_untouched = True
+            if sched is Schedule.SEGMENTS:
+                assert out_pool is not None
+                even_rows = torch.stack([out_pool[2 * i] for i in range(m)], dim=0)
+                seg_even_untouched = bool((even_rows == 0).all().item())
+
+            group_grid_1 = len(group_grids_cta1) == 1 and group_grids_cta1[0] == (1, 1, 1)
+            a16_grid_1 = len(a16_grids_cta1) >= 3 and all(g == (1, 1, 1) for g in a16_grids_cta1)
+            pair_grid_1 = (
+                len(pair_grids_cta1) == len(group_grids_cta1) + len(a16_grids_cta1)
+                and all(g == (1, 1, 1) for g in pair_grids_cta1)
+            )
+            max_group_grid_x = max((g[0] for g in group_grids_cta1), default=0)
+            max_a16_grid_x = max((g[0] for g in a16_grids_cta1), default=0)
+            max_grid_x = max((g[0] for g in pair_grids_cta1), default=0)
             finite_nz = bool(torch.isfinite(out_cta1).all() and out_cta1.abs().max().item() > 0.0)
             bw_eq = bool(torch.equal(out_cta1.view(view_dt), out_full.view(view_dt)))
-            ok = len(grids_cta1) >= 3 and all_grid_1 and finite_nz and bw_eq
+            ok = (
+                group_grid_1
+                and a16_grid_1
+                and pair_grid_1
+                and group_bw
+                and act_bw
+                and seg_even_untouched
+                and finite_nz
+                and bw_eq
+            )
 
             key = f"{role.value}_{sched.value}_m{m}"
             report["cases"][key] = {
-                "kernel_grids_cta_limit_1": grids_cta1,
+                "group_grids_cta_limit_1": group_grids_cta1,
+                "a16_grids_cta_limit_1": a16_grids_cta1,
+                "pair_grids_cta_limit_1": pair_grids_cta1,
+                "max_group_grid_x": max_group_grid_x,
+                "max_a16_grid_x": max_a16_grid_x,
                 "max_grid_x": max_grid_x,
-                "all_grid_1": all_grid_1,
+                "group_all_grid_1": group_grid_1,
+                "a16_all_grid_1": a16_grid_1,
+                "all_grid_1": pair_grid_1,
+                "group_bitwise_eq": group_bw,
+                "activation_bitwise_eq": act_bw,
+                "segments_even_untouched": seg_even_untouched,
                 "finite_nonzero": finite_nz,
                 "bitwise_eq_full_cta_limit": bw_eq,
                 "pass": ok,
             }
             if strict:
-                assert len(grids_cta1) >= 3, f"{key}: expected >=3 kernel nodes, got {grids_cta1}"
-                assert all_grid_1, f"{key}: cta_limit=1 launched grid > 1: {grids_cta1}"
+                assert group_grid_1, f"{key}: group cta_limit=1 expected [(1, 1, 1)], got {group_grids_cta1}"
+                assert a16_grid_1, f"{key}: a16 cta_limit=1 launched grid > 1 or <3 nodes: {a16_grids_cta1}"
+                assert pair_grid_1, f"{key}: pair cta_limit=1 launched grid > 1: {pair_grids_cta1}"
+                assert group_bw, f"{key}: cta_limit=1 grouping output mismatch vs cta_limit={full_cta_limit}"
+                assert act_bw, f"{key}: cta_limit=1 ingress activation mismatch vs cta_limit={full_cta_limit}"
+                assert seg_even_untouched, f"{key}: segments clobbered untouched even slots"
                 assert finite_nz, f"{key}: cta_limit=1 output non-finite or zero"
                 assert bw_eq, f"{key}: cta_limit=1 bitwise mismatch vs cta_limit={full_cta_limit}"
-            del ws
+            del ws, in_pool, out_pool
+            torch.cuda.empty_cache()
     del witness
     torch.cuda.empty_cache()
     return report
@@ -932,19 +1077,27 @@ def main() -> None:
         choices=list(SCENARIOS.keys()),
     )
     parser.add_argument("--skip-cta-limit-1", action="store_true")
+    parser.add_argument("--only-cta-limit-1", action="store_true")
     parser.add_argument(
         "--positive-control",
         action="store_true",
         help="Do not raise on kernel failure; report exact failure metrics for unfixed baseline.",
     )
     args = parser.parse_args()
-    res = run_range_witness_suite(
-        args.snapshot, scenarios=tuple(args.scenarios), strict=not args.positive_control
-    )
-    if not args.skip_cta_limit_1:
-        res["cta_limit_1"] = run_cta_limit_1_witness(
-            args.snapshot, strict=not args.positive_control
+    if args.only_cta_limit_1:
+        res: dict[str, object] = {
+            "cta_limit_1": run_cta_limit_1_witness(
+                args.snapshot, strict=not args.positive_control
+            )
+        }
+    else:
+        res = run_range_witness_suite(
+            args.snapshot, scenarios=tuple(args.scenarios), strict=not args.positive_control
         )
+        if not args.skip_cta_limit_1:
+            res["cta_limit_1"] = run_cta_limit_1_witness(
+                args.snapshot, strict=not args.positive_control
+            )
     text = json.dumps(res, indent=2)
     if args.report_json is not None:
         args.report_json.parent.mkdir(parents=True, exist_ok=True)

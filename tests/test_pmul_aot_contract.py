@@ -260,3 +260,120 @@ def test_pmul_situ4_25_preserves_negative_sigmoid_tail():
     assert "_sigmoid_approx_f32" in src
     assert "ex2.approx.f32" in src
     assert "_tanh_approx_f32(gate * Float32(0.5))" not in src
+
+
+def test_pmul_group_grid_cap_and_single_cta_contract():
+    """Verify both _PmulGroup and _PmulGroupSegments clamp gridDimX to cta_limit
+    (including cta_limit=1 -> gridDimX=1), synchronize CTA 0 between pack and
+    single-CTA ingress, and keep multi-CTA grids unchanged for cta_limit >= 2."""
+    tree = ast.parse(GLUE_PATH.read_text())
+    classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+    assert {"_PmulGroup", "_PmulGroupSegments"} <= set(classes)
+
+    # CODE_VERSION must be bumped to >= 6 for the single-CTA grouping ABI/kernel fix.
+    code_ver = None
+    for stmt in classes["_PmulGroup"].body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            tgt = stmt.targets[0]
+            if isinstance(tgt, ast.Name) and tgt.id == "CODE_VERSION" and isinstance(stmt.value, ast.Constant):
+                code_ver = stmt.value.value
+    assert isinstance(code_ver, int) and code_ver >= 6, f"expected _PmulGroup.CODE_VERSION >= 6, got {code_ver!r}"
+
+    # Both grouping wrappers must clamp grid_x via min(..., cta_limit) and pass grid=(grid_x, 1, 1).
+    for cls_name in ("_PmulGroup", "_PmulGroupSegments"):
+        call = next(
+            n for n in classes[cls_name].body if isinstance(n, ast.FunctionDef) and n.name == "__call__"
+        )
+        grid_assign = None
+        launch_grid = None
+        for node in ast.walk(call):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                if node.targets[0].id == "grid_x":
+                    grid_assign = node.value
+                assert node.targets[0].id != "ingress_cap", (
+                    f"{cls_name}.__call__ still defines floored ingress_cap"
+                )
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "launch":
+                for kw in node.keywords:
+                    if kw.arg == "grid":
+                        launch_grid = kw.value
+        assert isinstance(grid_assign, ast.Call) and isinstance(grid_assign.func, ast.Name) and grid_assign.func.id == "min", (
+            f"{cls_name}.__call__ must compute grid_x = min(..., cta_limit)"
+        )
+        arg_names = [a.id for a in grid_assign.args if isinstance(a, ast.Name)]
+        assert "cta_limit" in arg_names, f"{cls_name}.__call__ grid_x min() must clamp against cta_limit"
+        assert isinstance(launch_grid, ast.Tuple) and len(launch_grid.elts) == 3
+        assert isinstance(launch_grid.elts[0], ast.Name) and launch_grid.elts[0].id == "grid_x"
+
+    # kernel() must handle gdim == 1 by running sync_threads() after pack and running ingress on CTA 0.
+    kernel_fn = next(
+        n for n in classes["_PmulGroup"].body if isinstance(n, ast.FunctionDef) and n.name == "kernel"
+    )
+    ingress_fn = next(
+        n for n in classes["_PmulGroup"].body if isinstance(n, ast.FunctionDef) and n.name == "ingress"
+    )
+    ingress_params = tuple(a.arg for a in ingress_fn.args.args[1:])
+    assert ingress_params[-2:] == ("ingress_bid", "ingress_grid"), (
+        f"_PmulGroup.ingress must accept explicit (ingress_bid, ingress_grid), got {ingress_params}"
+    )
+    has_grid_dim = any(
+        isinstance(n, ast.Attribute) and n.attr == "grid_dim" for n in ast.walk(kernel_fn)
+    )
+    has_sync_threads = any(
+        isinstance(n, ast.Attribute) and n.attr == "sync_threads" for n in ast.walk(kernel_fn)
+    )
+    ingress_calls = [
+        n for n in ast.walk(kernel_fn)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "ingress"
+    ]
+    assert has_grid_dim, "_PmulGroup.kernel must inspect grid_dim()[0] for single-CTA mode"
+    assert has_sync_threads, "_PmulGroup.kernel must call sync_threads() between pack and single-CTA ingress"
+    assert ingress_calls and all(len(c.args) == 6 for c in ingress_calls), (
+        "_PmulGroup.kernel must pass (x, signs_in, activation, rows, ingress_bid, ingress_grid) to self.ingress"
+    )
+
+    # Exhaustive integer check over schedules, row counts, and cta_limit values.
+    for sched in (pc.Schedule.DECODE, pc.Schedule.PREFILL, pc.Schedule.SEGMENTS):
+        g = pc.geometry(pc.Role.RTX, sched)
+        max_rows = int(g["max_rows"])
+        for rows in (1, 2, 16, 64, min(73, max_rows), min(256, max_rows), max_rows):
+            total_tasks = rows * pc.K_BLOCKS
+            ingress = (total_tasks + pc.INGRESS_WARPS - 1) // pc.INGRESS_WARPS
+            for cta_limit in (1, 2, 3, 4, 5, 6, 48, 192, 752):
+                grid_x = min(1 + ingress, cta_limit)
+                assert 1 <= grid_x <= cta_limit
+                if cta_limit == 1:
+                    assert grid_x == 1
+                else:
+                    assert grid_x == 1 + min(ingress, cta_limit - 1)
+                # Verify CTA task partition covers every ingress task [0, total_tasks) exactly once.
+                if grid_x == 1:
+                    ingress_ctas = [(0, 1)]
+                else:
+                    ingress_ctas = [(bid - 1, grid_x - 1) for bid in range(1, grid_x)]
+                covered: list[int] = []
+                for ibid, igrid in ingress_ctas:
+                    step = igrid * pc.INGRESS_WARPS
+                    for warp in range(pc.INGRESS_WARPS):
+                        task = ibid * pc.INGRESS_WARPS + warp
+                        while task < total_tasks:
+                            covered.append(task)
+                            task += step
+                assert sorted(covered) == list(range(total_tasks))
+
+
+def test_pmul_contract_fc2_is_opaque_a16_private_with_frozen_abi():
+    """fc2 preserves frozen ABI v1 shape/dtype/extent while documenting opaque a16-private scratch."""
+    assert pc.ABI_VERSION == 1
+    for role in (pc.Role.RTX, pc.Role.SPARK):
+        for sched in (pc.Schedule.DECODE, pc.Schedule.PREFILL, pc.Schedule.SEGMENTS):
+            _, a16_ops = pc.operand_specs(role, sched)
+            fc2 = next(o for o in a16_ops if o.name == "fc2")
+            max_rows = int(pc.geometry(role, sched)["max_rows"])
+            routes = max_rows * pc.TOP_K
+            assert (fc2.dtype, fc2.shape, fc2.role, fc2.align) == (
+                "float32", f"[{routes},{pc.HIDDEN}]", "scratch", 16
+            )
+            assert pc.scratch_bytes(sched, pc.UNITS)["fc2"] == routes * pc.HIDDEN * 4
+            assert "opaque" in fc2.note.lower() and "a16-private" in fc2.note.lower()
+            assert "fc2[0]" in fc2.note

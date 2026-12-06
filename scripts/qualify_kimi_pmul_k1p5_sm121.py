@@ -720,6 +720,63 @@ def run_sanitizer_suite(snapshot: Path, sm_count: int, l2_bytes: int) -> dict:
             f"segments vs prefill bitwise mismatch for {role}",
         )
 
+        # 4. Single-CTA (cta_limit=1) coverage on BOTH _PmulGroup (decode M=1 small-warp,
+        # decode M=64 8-warp, decode invalid sentinel, prefill M=73) and _PmulGroupSegments
+        # (segments M=1 small-warp and M=73 8-warp) + a16.
+        for c1_rows in (1, 64):
+            wire_c1 = wire64[:c1_rows]
+            ids_c1 = ids_skew[:c1_rows] if c1_rows == 64 else torch.from_numpy(
+                rng.choice([0, 256, 512, 895], size=(c1_rows, TOP_K)).astype(np.int32)
+            ).cuda()
+            w_c1 = w64[:c1_rows]
+            out_full_c1 = launch_pair(g_prog, a_prog, ws, wire_c1, ids_c1, w_c1, subset, c1_rows, cta_limit, l2_bytes)[:c1_rows].clone()
+            torch.cuda.synchronize()
+            ws.activation.zero_()
+            ws.group_count.fill_(-999)
+            ws.output.zero_()
+            out_c1 = launch_pair(g_prog, a_prog, ws, wire_c1, ids_c1, w_c1, subset, c1_rows, 1, l2_bytes)[:c1_rows].clone()
+            torch.cuda.synchronize()
+            _require(
+                torch.equal(out_c1.view(view_dt), out_full_c1.view(view_dt)),
+                f"cta_limit=1 decode M={c1_rows} mismatch for {role}",
+            )
+        # Invalid sentinel under cta_limit=1
+        ws.activation.zero_()
+        ws.group_count.fill_(-999)
+        ws.output.fill_(1.0)
+        launch_pair(g_prog, a_prog, ws, wire64[:16], ids_bad[:16], w64[:16], subset, 16, 1, l2_bytes)
+        torch.cuda.synchronize()
+        _require(int(ws.group_count.item()) == -1, f"cta_limit=1 invalid sentinel group_count != -1 for {role}")
+        _require((ws.output[:16] == 0).all(), f"cta_limit=1 invalid sentinel did not zero output for {role}")
+
+        # Prefill M=73 under cta_limit=1
+        pre_full_73 = ws_pre.output[:rows].clone()
+        ws_pre.activation.zero_()
+        ws_pre.group_count.fill_(-999)
+        ws_pre.output.zero_()
+        launch_pair(g_pre, a_pre, ws_pre, wire73, ids73, w73, subset, rows, 1, l2_bytes)
+        torch.cuda.synchronize()
+        _require(
+            torch.equal(ws_pre.output[:rows].view(view_dt), pre_full_73.view(view_dt)),
+            f"cta_limit=1 prefill M={rows} mismatch for {role}",
+        )
+
+        # Segments M=1 (small-warp) and M=73 (8-warp) under cta_limit=1
+        for seg_m in (1, rows):
+            out_pool.zero_()
+            ws_seg.activation.zero_()
+            ws_seg.group_count.fill_(-999)
+            launch_pair(
+                g_seg, a_seg, ws_seg, in_rows_t[:seg_m], ids73[:seg_m], w73[:seg_m],
+                subset, seg_m, 1, l2_bytes, out_or_rows=out_rows_t[:seg_m],
+            )
+            torch.cuda.synchronize()
+            seg_c1_out = torch.stack([out_pool[2 * i + 1] for i in range(seg_m)], dim=0)
+            _require(
+                torch.equal(seg_c1_out.view(view_dt), pre_full_73[:seg_m].view(view_dt)),
+                f"cta_limit=1 segments M={seg_m} mismatch for {role}",
+            )
+
     print("[SAN] ALL sanitizer test cases PASSED cleanly!", flush=True)
     return {"status": "PASS", "verified_units": subset.verified_units, "arena_bytes": subset.arena_bytes}
 

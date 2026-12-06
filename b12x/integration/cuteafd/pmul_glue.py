@@ -6,7 +6,9 @@ ascending-expert / ascending-route groups via a cooperative strided scan over
 ``expert_domain = 1024`` (``s_counts[8, 1024]`` = 32 KiB + ``prefix[1024]`` =
 4 KiB + ``s_warp_bad[8]`` + ``valid[1]`` = ~36 KiB << 99 KiB SMEM). All other
 CTAs decode FP8 E4M3 + UE8M0-K32 input rows and apply ``signs_in`` + Sylvester
-H128 once per token into rotated FP16 ``activation[rows, 3584]``.
+H128 once per token into rotated FP16 ``activation[rows, 3584]``. When launched
+with ``cta_limit == 1`` (single-CTA grid ``gridDimX == 1``), CTA 0 completes
+packing, executes ``sync_threads()``, and then runs ingress with a 1-CTA stride.
 """
 from __future__ import annotations
 
@@ -270,7 +272,7 @@ _TORCH_DTYPE = {
 class _PmulGroup:
     """E=896-safe 8-warp grouping + FP8 K32 -> rotated F16 ingress."""
 
-    CODE_VERSION = 5
+    CODE_VERSION = 6
 
     def __init__(self, role: Role | str, schedule: Schedule | str):
         self.role = Role(role)
@@ -306,11 +308,11 @@ class _PmulGroup:
             ingress = (
                 rows * Int32(self.blocks) + Int32(INGRESS_WARPS - 1)
             ) // Int32(INGRESS_WARPS)
-            ingress_cap = max(Int32(1), cta_limit - Int32(1))
+            grid_x = min(Int32(1) + ingress, cta_limit)
             self.kernel(
                 ids, x, signs_in, group_expert, route_slots, group_count, activation, rows
             ).launch(
-                grid=(Int32(1) + min(ingress, ingress_cap), 1, 1),
+                grid=(grid_x, 1, 1),
                 block=(GROUP_THREADS, 1, 1),
                 stream=stream,
             )
@@ -335,13 +337,19 @@ class _PmulGroup:
         s_warp_tot = smem.allocate_tensor(Int32, cute.make_layout(8), byte_alignment=16)
         s_warp_bad = smem.allocate_tensor(Int32, cute.make_layout(8), byte_alignment=16)
         s_small = smem.allocate_tensor(Int32, cute.make_layout(64), byte_alignment=16)
-        if Int32(cute.arch.block_idx()[0]) == Int32(0):
+        bid = Int32(cute.arch.block_idx()[0])
+        gdim = Int32(cute.arch.grid_dim()[0])
+        if bid == Int32(0):
             self.pack(
                 ids, group_expert, route_slots, group_count,
                 s_counts, s_warp_tot, s_warp_bad, s_small, rows,
             )
-        else:
-            self.ingress(x, signs_in, activation, rows)
+            if gdim == Int32(1):
+                cute.arch.sync_threads()
+        if bid > Int32(0) or gdim == Int32(1):
+            ingress_bid = bid - Int32(1) if bid > Int32(0) else Int32(0)
+            ingress_grid = gdim - Int32(1) if gdim > Int32(1) else Int32(1)
+            self.ingress(x, signs_in, activation, rows, ingress_bid, ingress_grid)
 
     @cute.jit
     def ingress(
@@ -350,12 +358,14 @@ class _PmulGroup:
         signs_in: cute.Pointer,
         activation: cute.Pointer,
         rows: Int32,
+        ingress_bid: Int32,
+        ingress_grid: Int32,
     ):
         """activation[row, block] = F16(H128(dequant_fp8k32(x[row, block]) * signs_in))."""
         thread = Int32(cute.arch.thread_idx()[0])
         lane, warp = thread & Int32(31), thread >> Int32(5)
-        task = (Int32(cute.arch.block_idx()[0]) - Int32(1)) * Int32(INGRESS_WARPS) + warp
-        step = (Int32(cute.arch.grid_dim()[0]) - Int32(1)) * Int32(INGRESS_WARPS)
+        task = ingress_bid * Int32(INGRESS_WARPS) + warp
+        step = ingress_grid * Int32(INGRESS_WARPS)
         source = Int64(x.toint())
         out = Int64(activation.toint())
         signs_addr = Int64(signs_in.toint())
@@ -750,12 +760,12 @@ class _PmulGroupSegments(_PmulGroup):
             ingress = (
                 rows * Int32(self.blocks) + Int32(INGRESS_WARPS - 1)
             ) // Int32(INGRESS_WARPS)
-            ingress_cap = max(Int32(1), cta_limit - Int32(1))
+            grid_x = min(Int32(1) + ingress, cta_limit)
             self.kernel(
                 ids, input_rows, signs_in, group_expert, route_slots,
                 group_count, activation, rows,
             ).launch(
-                grid=(Int32(1) + min(ingress, ingress_cap), 1, 1),
+                grid=(grid_x, 1, 1),
                 block=(GROUP_THREADS, 1, 1),
                 stream=stream,
             )

@@ -11,9 +11,14 @@ Design invariants:
   (``beta = 4.0``, ``linear_beta = 25.0``).
 - Single-pass FC1 across all 28 K128 blocks (no ``fc1_splits`` global partial
   scratch). FC1 gate/up tiles stay in registers/CTA shared memory.
-- Route-major ``intermediate`` (``[route, u_local, 128]`` FP16) and ``fc2``
-  (``[route, 3584]`` FP32) scratch indexed by original route ordinal
-  ``route = row * 16 + slot``. Padded group lanes consume ``route_slots`` only.
+- Route-major ``intermediate`` (``[route, u_local, 128]`` FP16) scratch indexed
+  by original route ordinal ``route = row * 16 + slot``, and opaque
+  ``a16``-private ``fc2`` internal scratch (``routes * 3584 * 4`` bytes,
+  nominal ABI shape ``[route, 3584]`` FP32; callers only allocate/pass it and
+  never read ``fc2`` outside ``a16``—internally ``a16`` may use ``fc2[0]`` as a
+  transient ``int32`` FC1 work-claim counter before FC2 writes sliced/block-major
+  exact IEEE FP32 partials consumed privately by ``a16``'s reducer). Padded
+  group lanes consume ``route_slots`` only.
 - Single invariant decode route for ``rows in 1..=64`` (no live-row
   ``DecodeCompact`` / ``DecodeGrouped`` switch); callers chunk ``65..=128``
   into contiguous ``<= 64`` chunks via :func:`decode_chunks` onto the same
@@ -273,7 +278,7 @@ def operand_specs(
         ),
         OperandSpec(
             "fc2", "float32", f"[{routes},{HIDDEN}]", "scratch", 16,
-            "route-major [route,3584] F32 expert partials",
+            "opaque a16-private scratch (routes*3584*4 B; callers never read outside a16; a16 may use fc2[0] as transient int32 FC1 work-claim counter before FC2 writes sliced/block-major exact IEEE F32 partials for a16 reducer)",
         ),
         OperandSpec("signs_out", "int8", f"[{HIDDEN}]", "in", 4),
         out_op,
@@ -304,8 +309,13 @@ def scalars(schedule: Schedule | str | None = None) -> tuple[tuple[ScalarSpec, .
 def scratch_bytes(schedule: Schedule | str, unit_limit: int) -> dict[str, int]:
     """Exact data extents per lane, excluding caller-owned input, output and static tables.
 
-    Intermediate and FC2 index original route ordinals. Padded group lanes
-    consume route_slots only. FC1 gate/up tiles live in CTA shared memory.
+    ``intermediate`` indexes original route ordinals; ``fc2`` is opaque
+    ``a16``-private internal scratch (``routes * 3584 * 4`` bytes, never read
+    outside ``a16``: internally ``a16`` may use ``fc2[0]`` as a transient
+    ``int32`` FC1 work-claim counter before FC2 writes sliced/block-major exact
+    IEEE FP32 partials consumed privately by ``a16``'s reducer). Padded group
+    lanes consume ``route_slots`` only. FC1 gate/up tiles live in CTA shared
+    memory.
     """
     if type(unit_limit) is not int or not 1 <= unit_limit <= UNITS:
         raise ValueError(f"a mounted rank needs unit_limit in 1..{UNITS}")
