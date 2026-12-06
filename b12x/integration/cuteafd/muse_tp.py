@@ -27,6 +27,16 @@ class TpCombine(PartialReader):
 
     The caller owns the fixed-address int64 table and updates it on the launch
     stream before replay. Region bases may belong to separate/P2P allocations.
+
+    When compiled with ``live_rows=True``, ``*live_rows_ptr`` bounds logical
+    output rows ``0 <= row < live`` (clamped to ``0..=rows``; null falls back
+    to ``rows``). Every physical region ``0..region_rows`` looks up its target
+    row via ``row_map[region]`` so arbitrary permutations (e.g. ``[2, 0, 1]``
+    with ``live=2``) execute faithfully. Callers launching with
+    ``region_rows`` larger than the active region count must fill unused tail
+    entries of ``row_map`` with an invalid-map sentinel (``0xFFFFFFFF`` or any
+    value ``>= rows``, or full-capacity identity indices ``>= live`` as in
+    ``OnboardedExperts::tables_for``), never ``0``.
     """
 
     @cute.jit
@@ -56,12 +66,15 @@ class TpCombine(PartialReader):
         live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
             live = load_live_rows(rows, live_rows_ptr)
-            if Int32(cute.arch.block_idx()[0]) >= live:
+            if live <= Int32(0):
                 exit_thread()
         rank_regions, row_map, weights, norm, out = (
             _view(p) for p in (rank_regions, row_map, weights, norm, out))
         region = Int64(cute.arch.block_idx()[0])
         row = Int64(row_map[region])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row < Int64(0) or row >= Int64(live):
+                exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         warp, lane = tid // Int32(32), tid % Int32(32)
         values = cute.make_rmem_tensor((self.width // 256,), Float32)

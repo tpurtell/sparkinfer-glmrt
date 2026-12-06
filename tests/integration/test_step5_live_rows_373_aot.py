@@ -28,7 +28,7 @@ pytest.importorskip("torch")
 pytest.importorskip("cutlass")
 
 ROOT = Path(__file__).resolve().parents[2]
-BASELINE_COMMIT = "f1df1be61cc9d2993eeca9151fa24604ec698660"
+BASELINE_COMMIT = "040305836dc105c22fb69b4b91861d2bd4b42bc8"
 
 
 def _run_cpu_py(code: str, tmp_path: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -435,7 +435,7 @@ print("OK")
 
 @pytest.mark.parametrize("arch", ["sm120", "sm121"])
 def test_non_live_aot_byte_exact_vs_baseline(tmp_path: Path, arch: str):
-    """Verify live_rows=False produces byte-identical .h and embedded .cubin vs baseline f1df1be61cc9."""
+    """Verify live_rows=False produces byte-identical .h and embedded .cubin vs baseline 040305836dc1."""
     check_commit = subprocess.run(
         ["git", "-c", "safe.directory=*", "cat-file", "-e", f"{BASELINE_COMMIT}^{{commit}}"],
         cwd=ROOT,
@@ -1634,23 +1634,121 @@ def test_gpu_muse_tp_combine_live_rows(fmt):
     d_live = torch.empty(1, device="cuda", dtype=torch.int32)
     out = sentinel.clone()
 
-    # Case 1: Graphed identity launch with ZERO-INITIALIZED row_map[live:] == 0 (CombineTables::image pattern).
-    # Proves CTA-uniform region >= live exit prevents overwriting out[0]!
+    def _poison_rank_bufs(inactive_regions):
+        bufs = [b.clone() for b in rank_bufs]
+        for r in inactive_regions:
+            for b in bufs:
+                if fmt == "bf16":
+                    b[r].fill_(float("nan"))
+                else:
+                    b[r].fill_(0xFF)
+        table = torch.tensor([b.data_ptr() for b in bufs], device="cuda", dtype=torch.int64)
+        return bufs, table
+
+    # Case 1: Full-capacity identity map (OnboardedExperts::tables_for pattern: row_map[i] == i).
     for live in (0, 1, 5, 11, bucket, bucket + 4, -2):
         eff = max(0, min(live, bucket))
-        rm_in = row_map.clone()
+        p_bufs, p_table = _poison_rank_bufs(range(eff, bucket))
         w_in = weights.clone()
         if eff < bucket:
-            rm_in[eff:] = 0  # critical race regression check against out[0]!
             w_in[eff:] = float("nan")
         out.copy_(sentinel)
         d_live.fill_(live)
-        live_p.launch(rank_regions, rm_in, w_in, norm, out, d_live, scalars=[ranks, bucket, bucket])
+        live_p.launch(p_table, row_map, w_in, norm, out, d_live, scalars=[ranks, bucket, bucket])
         torch.cuda.synchronize()
-        _bitwise_eq(out[:eff], ref[:eff], f"tp_combine {fmt} live={live}")
-        _bitwise_eq(out[eff:], sentinel[eff:], f"tp_combine {fmt} tail live={live}")
+        _bitwise_eq(out[:eff], ref[:eff], f"tp_combine {fmt} identity live={live}")
+        _bitwise_eq(out[eff:], sentinel[eff:], f"tp_combine {fmt} identity tail live={live}")
+        del p_bufs
 
-    # Case 2: Partial ascending region_rows < bucket with row_map entries straddling live.
+    # Case 2: live <= 0 early exit before touching row_map (even zero-filled row_map with poisoned buffers).
+    zero_map = torch.zeros(bucket, device="cuda", dtype=torch.uint32)
+    for live in (0, -2):
+        p_bufs, p_table = _poison_rank_bufs(range(bucket))
+        w_nan = torch.full_like(weights, float("nan"))
+        out.copy_(sentinel)
+        d_live.fill_(live)
+        live_p.launch(p_table, zero_map, w_nan, norm, out, d_live, scalars=[ranks, bucket, bucket])
+        torch.cuda.synchronize()
+        _bitwise_eq(out, sentinel, f"tp_combine {fmt} live={live} zero_map untouched")
+        del p_bufs
+
+    # Case 3: Review #920 exact counterexample — live=2, row_map=[2, 0, 1] where physical region 2 (>= live!)
+    # owns logical output row 1, region 1 owns row 0, and region 0 owns inactive row 2.
+    rm_920 = torch.tensor([2, 0, 1], device="cuda", dtype=torch.uint32)
+    ref_920 = sentinel[:3].clone()
+    active_920 = [b[1:3].contiguous() for b in rank_bufs]
+    active_920_table = torch.tensor([b.data_ptr() for b in active_920], device="cuda", dtype=torch.int64)
+    base_p.launch(
+        active_920_table,
+        torch.tensor([0, 1], device="cuda", dtype=torch.uint32),
+        weights[:2],
+        norm,
+        ref_920,
+        scalars=[ranks, 2, 2],
+    )
+    torch.cuda.synchronize()
+    p_bufs_920, p_table_920 = _poison_rank_bufs([0])
+    w_920 = weights[:3].clone()
+    w_920[2] = float("nan")
+    out_920 = sentinel[:3].clone()
+    d_live.fill_(2)
+    live_p.launch(p_table_920, rm_920, w_920, norm, out_920, d_live, scalars=[ranks, 3, 3])
+    torch.cuda.synchronize()
+    _bitwise_eq(out_920[:2], ref_920[:2], f"tp_combine {fmt} review-920 [2,0,1] live=2 active")
+    _bitwise_eq(out_920[2:], sentinel[2:3], f"tp_combine {fmt} review-920 [2,0,1] live=2 tail")
+    del p_bufs_920, active_920
+
+    # Case 4: Permuted row_map with live entries at high physical regions (>= live) + invalid-map sentinels
+    # (0xFFFFFFFF / -1 sign-extension hazard, 0x80000000, bucket, 0x7FFFFFFF) in inactive/padded slots.
+    perm_entries = [
+        2,           # region 0 -> row 2
+        0,           # region 1 -> row 0
+        1,           # region 2 -> row 1 (region 2 >= live when live=2!)
+        0xFFFFFFFF,  # region 3 -> invalid sentinel (-1 if sign-extended)
+        0x80000000,  # region 4 -> invalid sentinel (INT32_MIN if sign-extended)
+        bucket,      # region 5 -> out-of-range sentinel (== rows)
+        0x7FFFFFFF,  # region 6 -> out-of-range sentinel (INT32_MAX)
+        7,           # region 7 -> row 7
+        4,           # region 8 -> row 4 (region 8 >= live when live=5!)
+        0xFFFFFFFF,  # region 9 -> invalid sentinel
+        3,           # region 10 -> row 3 (region 10 >= live when live=5!)
+        0xFFFFFFFF,  # region 11 -> invalid sentinel
+        6,           # region 12 -> row 6
+        5,           # region 13 -> row 5
+        0xFFFFFFFF,  # region 14 -> invalid sentinel
+        0xFFFFFFFF,  # region 15 -> invalid sentinel
+    ]
+    perm_map = torch.tensor(perm_entries, device="cuda", dtype=torch.int64).to(torch.uint32)
+    for live in (0, 1, 2, 5, 8, bucket, bucket + 4, -3):
+        eff = max(0, min(live, bucket))
+        active_pairs = [(reg, row) for reg, row in enumerate(perm_entries) if 0 <= row < eff]
+        inactive_regs = [reg for reg, row in enumerate(perm_entries) if not (0 <= row < eff)]
+        p_bufs, p_table = _poison_rank_bufs(inactive_regs)
+        w_in = weights.clone()
+        if eff < bucket:
+            w_in[eff:] = float("nan")
+        ref_perm = sentinel.clone()
+        if active_pairs:
+            act_regs = [reg for reg, _ in active_pairs]
+            act_rows = torch.tensor([row for _, row in active_pairs], device="cuda", dtype=torch.uint32)
+            act_bufs = [b[act_regs].contiguous() for b in rank_bufs]
+            act_table = torch.tensor([b.data_ptr() for b in act_bufs], device="cuda", dtype=torch.int64)
+            base_p.launch(act_table, act_rows, weights, norm, ref_perm, scalars=[ranks, len(active_pairs), bucket])
+            torch.cuda.synchronize()
+            del act_bufs
+        out.copy_(sentinel)
+        d_live.fill_(live)
+        live_p.launch(p_table, perm_map, w_in, norm, out, d_live, scalars=[ranks, bucket, bucket])
+        torch.cuda.synchronize()
+        _bitwise_eq(out, ref_perm, f"tp_combine {fmt} permuted+sentinels live={live}")
+        # Confirm every non-mapped row and every row >= eff stayed strictly at canary sentinel.
+        written_rows = {row for _, row in active_pairs}
+        for r in range(bucket):
+            if r not in written_rows:
+                _bitwise_eq(out[r : r + 1], sentinel[r : r + 1], f"tp_combine {fmt} perm untouched row={r} live={live}")
+        del p_bufs
+
+    # Case 5: Partial ascending region_rows < bucket with row_map entries straddling live.
     sub_map = torch.tensor([1, 3, 5, 9, 12], device="cuda", dtype=torch.uint32)
     ref_sub = sentinel.clone()
     base_p.launch(rank_regions, sub_map[:3], weights, norm, ref_sub, scalars=[ranks, 3, 6])
@@ -1661,13 +1759,32 @@ def test_gpu_muse_tp_combine_live_rows(fmt):
     torch.cuda.synchronize()
     _bitwise_eq(out, ref_sub, f"tp_combine {fmt} partial ascending map")
 
-    # NULL fallback
+    # Case 6: NULL fallback (identity map AND permuted map with 0xFFFFFFFF sentinels).
     out.copy_(sentinel)
     _launch_with_null_live(live_p, rank_regions, row_map, weights, norm, out, scalars=[ranks, bucket, bucket])
     torch.cuda.synchronize()
     _bitwise_eq(out, ref)
 
-    # Frozen CUDA graph replay
+    active_all_pairs = [(reg, row) for reg, row in enumerate(perm_entries) if 0 <= row < bucket]
+    ref_perm_full = sentinel.clone()
+    act_all_bufs = [b[[reg for reg, _ in active_all_pairs]].contiguous() for b in rank_bufs]
+    act_all_table = torch.tensor([b.data_ptr() for b in act_all_bufs], device="cuda", dtype=torch.int64)
+    base_p.launch(
+        act_all_table,
+        torch.tensor([row for _, row in active_all_pairs], device="cuda", dtype=torch.uint32),
+        weights,
+        norm,
+        ref_perm_full,
+        scalars=[ranks, len(active_all_pairs), bucket],
+    )
+    torch.cuda.synchronize()
+    out.copy_(sentinel)
+    _launch_with_null_live(live_p, rank_regions, perm_map, weights, norm, out, scalars=[ranks, bucket, bucket])
+    torch.cuda.synchronize()
+    _bitwise_eq(out, ref_perm_full, f"tp_combine {fmt} NULL permuted+sentinels")
+    del act_all_bufs
+
+    # Case 7: Frozen CUDA graph replay (both identity map and permuted+sentinel map).
     _capture_and_replay(
         lambda: live_p.launch(rank_regions, row_map, weights, norm, out, d_live, scalars=[ranks, bucket, bucket]),
         d_live,
@@ -1677,6 +1794,21 @@ def test_gpu_muse_tp_combine_live_rows(fmt):
             _bitwise_eq(out[: max(0, min(live, bucket))], ref[: max(0, min(live, bucket))]),
             _bitwise_eq(out[max(0, min(live, bucket)):], sentinel[max(0, min(live, bucket)):]),
         ),
+    )
+
+    def _check_perm_live(live):
+        eff = max(0, min(live, bucket))
+        written = {row for row in perm_entries if 0 <= row < eff}
+        for r in range(bucket):
+            expected = ref_perm_full[r : r + 1] if r in written else sentinel[r : r + 1]
+            _bitwise_eq(out[r : r + 1], expected, f"tp_combine {fmt} graph perm row={r} live={live}")
+
+    _capture_and_replay(
+        lambda: live_p.launch(rank_regions, perm_map, weights, norm, out, d_live, scalars=[ranks, bucket, bucket]),
+        d_live,
+        [2, 0, 1, 5, 8, bucket, bucket + 3, -1],
+        lambda: out.copy_(sentinel),
+        _check_perm_live,
     )
 
 
