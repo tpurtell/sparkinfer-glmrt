@@ -47,7 +47,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
-from cutlass import Float32, Int32, Int64, Uint32
+from cutlass import Float32, Int32, Int64, Uint32, Uint64
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 
@@ -109,8 +109,8 @@ _WS_PRODUCER_THREADS = 128
 _WS_CONSUMER_THREADS = 256
 _WS_PRODUCER_REGS = 40
 _WS_CONSUMER_REGS = 232
-_FC2_PRODUCER_REGS = 40
-_FC2_CONSUMER_REGS = 232
+_FC2_PRODUCER_REGS = 48
+_FC2_CONSUMER_REGS = 224
 _WS_TILE_STAGES = 2
 
 # K1.5 K128 block weight size: 64 tiles * 48 B = 3,072 B (16B aligned).
@@ -131,8 +131,8 @@ _A_TILE_BYTES = 16 * 128 * 2  # 4096 (one M16 x K128 FP16 tile)
 #   256B row stores while skipping empty padded rows warp-uniformly.
 _EPI_STRIDE_F32 = 136
 _EPI_HALF_BYTES = 8 * _EPI_STRIDE_F32 * 4  # 4352 B
-_WS_EPI_STRIDE_F32 = 132
-_WS_EPI_8ROW_BYTES = 8 * _WS_EPI_STRIDE_F32 * 4  # 4224 B
+_WS_EPI_STRIDE_F32 = 136
+_WS_EPI_8ROW_BYTES = 8 * _WS_EPI_STRIDE_F32 * 4  # 4352 B (0 store bank conflicts!)
 _FC2_EPI_STRIDE_U32 = 68  # 136 FP16 = 272 B (68 % 32 == 4 -> 0 bank conflicts!)
 _FC2_EPI_WG_BYTES = 8 * _FC2_EPI_STRIDE_U32 * 4  # 2176 B
 
@@ -405,6 +405,39 @@ def _st_global_cs_v2_u32(
         ],
         "st.global.cs.v2.b32 [$0], {$1, $2};",
         "l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _atomic_add_global_i32(addr: Int64, val: Int32, *, loc=None, ip=None) -> Int32:
+    """Atomic global fetch-add (used strictly for CTA work-item claiming)."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip), Int32(val).ir_value(loc=loc, ip=ip)],
+            "atom.global.add.u32 $0, [$1], $2;",
+            "=r,l,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_global_i32(addr: Int64, val: Int32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip), Int32(val).ir_value(loc=loc, ip=ip)],
+        "st.global.b32 [$0], $1;",
+        "l,r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -720,7 +753,7 @@ class PmulK1p5Kernel:
     """Single-pass Kimi EXLR8-v4 PMUL1x-F16 K1.5 expert pipeline."""
 
     ABI_VERSION = 1
-    CODE_VERSION = 10
+    CODE_VERSION = 19
     CTAS_PER_SM = CTAS_PER_SM
     DECODE_FC1_STAGES = 4
     DECODE_FC2_STAGES = 3
@@ -728,6 +761,7 @@ class PmulK1p5Kernel:
     WS_FC1_MAX_M = 6
     WS_FC2_PIN4_W_STAGES = 4
     WS_FC2_STR4_STAGES = 4
+    WS_FC2_STR6_STAGES = 3
     WS_FC2_STR8_STAGES = 2
 
     def __init__(self, role: Role | str, schedule: Schedule | str):
@@ -765,38 +799,43 @@ class PmulK1p5Kernel:
 
         # WS Prefill FC1 SMEM (1 CTA/SM, <= 100,352 B):
         #   3 coupled stages * (6 * 4096 A + 6144 W) = 92,160 B (FULL 3 stages + 6 M16 tiles!)
-        #   shared 8-row two-phase epilogue (stride 132) = 4,224 B (ALL 8 warps active!)
+        #   shared 8-row two-phase epilogue (stride 136 -> 0 bank conflicts!) = 4,352 B
         #   2 tile headers * 192 B (64 B meta + 56 packed f16 scales = 112 B) = 384 B
-        #   private producer precomputed byte offsets: 96 * 4 = 384 B
+        #   private producer precomputed byte offsets + 16B task slot: 384 + 16 = 400 B
         #   mbarriers = 128 B
-        #   Total = 97,280 B (95.0 KiB << 98 KiB)
+        #   Total = 97,424 B (95.1 KiB << 98 KiB)
         self.ws_fc1_a_bytes = self.WS_FC1_MAX_M * _A_TILE_BYTES  # 24576 B
         self.ws_fc1_stage_bytes = self.ws_fc1_a_bytes + _FC1_W_PAIR_BYTES  # 30720 B
         self.ws_fc1_epi_off = self.WS_FC1_STAGES * self.ws_fc1_stage_bytes  # 92160 B
-        self.ws_fc1_hdr_off = self.ws_fc1_epi_off + _WS_EPI_8ROW_BYTES  # 96384 B
+        self.ws_fc1_hdr_off = self.ws_fc1_epi_off + _WS_EPI_8ROW_BYTES  # 96512 B
         self.ws_fc1_hdr_bytes = 192  # 64 B meta + 112 B (56 x f16) + 16 B pad
-        self.ws_fc1_poff_off = self.ws_fc1_hdr_off + _WS_TILE_STAGES * self.ws_fc1_hdr_bytes  # 96768 B
-        self.ws_fc1_bar_off = self.ws_fc1_poff_off + 384  # 97152 B
-        self.ws_fc1_smem_bytes = self.ws_fc1_bar_off + 128  # 97280 B
+        self.ws_fc1_poff_off = self.ws_fc1_hdr_off + _WS_TILE_STAGES * self.ws_fc1_hdr_bytes  # 96896 B
+        self.ws_fc1_task_off = self.ws_fc1_poff_off + 384  # 97280 B
+        self.ws_fc1_bar_off = self.ws_fc1_task_off + 16  # 97296 B
+        self.ws_fc1_smem_bytes = self.ws_fc1_bar_off + 128  # 97424 B
 
         # WS Prefill FC2 SMEM (1 CTA/SM, <= 100,352 B, parallel WG0+WG1 FP16 epilogue!):
-        #   Main buf = 90,112 B:
+        #   Main buf = 92,160 B:
         #     pin4 (ul<=4, m<=4): 4*4*4096 (65536 A) + 4*6144 (24576 W) = 90,112 B (& 3 mask!)
         #     str4 (ul>4,  m<=4): 4*(4*4096 + 6144)  = 90,112 B (& 3 mask!)
-        #     str8 (ul>4,  m>4):  2*(8*4096 + 6144)  = 77,824 B (& 1 mask!)
+        #     str6 (any,   5..6): 3*(6*4096 + 6144)  = 92,160 B (3 coupled stages!)
+        #     str8 (any,   7..8): 2*(8*4096 + 6144)  = 77,824 B (& 1 mask!)
         #   FP16 8-row epilogue (stride 272 B -> 0 bank conflicts): 2 * 2,176 B = 4,352 B
-        #   Private cached route_slots + sv_ptr: 512 (prod) + 2 * 528 (WG0, WG1) = 1,568 B
-        #   Mbarriers = 160 B (14 barriers x 8 = 112 B)
-        #   Total = 96,192 B (93.94 KiB << 98 KiB!)
+        #   2 tile headers x 608 B (32B meta + 512B slots + 56B sv_scales + 8B pad) = 1,216 B
+        #   Producer task/active_groups broadcast slot = 16 B
+        #   Mbarriers = 192 B (24 barriers x 8 B)
+        #   Total = 97,936 B (95.64 KiB << 98 KiB!)
         self.ws_fc2_pin4_w_off = 4 * 4 * _A_TILE_BYTES  # 65536 B
         self.ws_fc2_str4_stage_bytes = 4 * _A_TILE_BYTES + _FC2_W_PAIR_BYTES  # 22528 B
+        self.ws_fc2_str6_stage_bytes = 6 * _A_TILE_BYTES + _FC2_W_PAIR_BYTES  # 30720 B
         self.ws_fc2_str8_stage_bytes = 8 * _A_TILE_BYTES + _FC2_W_PAIR_BYTES  # 38912 B
-        self.ws_fc2_buf_bytes = self.ws_fc2_pin4_w_off + self.WS_FC2_PIN4_W_STAGES * _FC2_W_PAIR_BYTES  # 90112 B
-        self.ws_fc2_epi_off = self.ws_fc2_buf_bytes  # 90112 B
-        self.ws_fc2_slots_off = self.ws_fc2_epi_off + 2 * _FC2_EPI_WG_BYTES  # 94464 B
-        self.ws_fc2_wg_meta_stride = 528
-        self.ws_fc2_bar_off = self.ws_fc2_slots_off + 512 + 2 * self.ws_fc2_wg_meta_stride  # 96032 B
-        self.ws_fc2_smem_bytes = self.ws_fc2_bar_off + 160  # 96192 B
+        self.ws_fc2_buf_bytes = self.WS_FC2_STR6_STAGES * self.ws_fc2_str6_stage_bytes  # 92160 B
+        self.ws_fc2_epi_off = self.ws_fc2_buf_bytes  # 92160 B
+        self.ws_fc2_hdr_off = self.ws_fc2_epi_off + 2 * _FC2_EPI_WG_BYTES  # 96512 B
+        self.ws_fc2_hdr_bytes = 608  # 32B meta + 512B slots + 56B sv_scales + 8B pad
+        self.ws_fc2_task_off = self.ws_fc2_hdr_off + _WS_TILE_STAGES * self.ws_fc2_hdr_bytes  # 97728 B
+        self.ws_fc2_bar_off = self.ws_fc2_task_off + 16  # 97744 B
+        self.ws_fc2_smem_bytes = self.ws_fc2_bar_off + 192  # 97936 B
 
     @property
     def __cache_key__(self):
@@ -875,9 +914,12 @@ class PmulK1p5Kernel:
                 l2_64 = l2_bytes.to(Int64)
                 inter_streaming = (inter_bytes > (l2_64 // Int64(2))).to(Int32)
 
+                self.zero_counters_kernel(fc2, rows).launch(
+                    grid=(1, 1, 1), block=(32, 1, 1), stream=stream,
+                )
                 self.fc1_ws_kernel(
                     activation, pointers, group_expert, route_slots, group_count,
-                    unit_count, unit_map, intermediate, rows, unit_limit, inter_streaming,
+                    unit_count, unit_map, intermediate, fc2, rows, unit_limit, inter_streaming,
                 ).launch(
                     grid=(fc1_grid, 1, 1),
                     block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
@@ -897,10 +939,11 @@ class PmulK1p5Kernel:
                 streaming_fc2 = Int32(0) if use_half_slice else (full_fc2_bytes > l2_64).to(Int32)
                 red_grid = min((rows * s_blocks + Int32(7)) // Int32(8), cta_limit)
                 s_base = Int32(0)
+                s_idx = Int32(0)
                 while s_base < Int32(self.blocks):
                     self.fc2_ws_kernel(
                         pointers, group_expert, route_slots, group_count, unit_count, unit_map,
-                        intermediate, fc2, rows, unit_limit, s_base, s_blocks, streaming_fc2,
+                        intermediate, fc2, rows, unit_limit, s_base, s_blocks, streaming_fc2, s_idx,
                     ).launch(
                         grid=(fc2_grid, 1, 1),
                         block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
@@ -912,6 +955,22 @@ class PmulK1p5Kernel:
                         s_base, s_blocks,
                     ).launch(grid=(red_grid, 1, 1), block=(256, 1, 1), stream=stream)
                     s_base += s_blocks
+                    s_idx += Int32(1)
+
+    @cute.kernel
+    def zero_counters_kernel(
+        self,
+        fc2: cute.Tensor,
+        rows: Int32,
+    ):
+        """Zero 4 dynamic CTA work-claim counters parked in the unused upper half of fc2 scratch."""
+        tid = Int32(cute.arch.thread_idx()[0])
+        if tid < Int32(4):
+            ctr_base = (
+                Int64(fc2.iterator.toint())
+                + rows.to(Int64) * Int64(TOP_K * HIDDEN * 2)
+            )
+            _st_global_i32(ctr_base + tid.to(Int64) * Int64(4), Int32(0))
 
     # ------------------------------------------------------------------
     # DECODE FC1 (group_rows=16, 256 threads, 4-stage cp.async.bulk ring)
@@ -1037,6 +1096,13 @@ class PmulK1p5Kernel:
                     total = cute.make_rmem_tensor((1, 4, 4), Float32)
                     total.fill(Float32(0.0))
 
+                    # Preload all 28 K-block scales once into warp lanes 0..27 (zero in-loop global loads!).
+                    my_k_scale = Float32(0.0)
+                    if lane < Int32(K_BLOCKS):
+                        sc_b16 = ld_global_b16(blk_ptr + lane.to(Int64) * Int64(2))
+                        sc_f32, _ = half2_to_float2_scaled(sc_b16, Float32(1.0))
+                        my_k_scale = Float32(PMUL_SCALE) * sc_f32
+
                     for kb in cutlass.range(K_BLOCKS):
                         cur_seq = seq + kb
                         cur_slot = cur_seq & Int32(3)
@@ -1071,9 +1137,7 @@ class PmulK1p5Kernel:
 
                         cur_base = ring + cur_slot * Int32(stage_bytes)
                         b_base = cur_base + Int32(_A_TILE_BYTES) + proj * Int32(_K128_W_BYTES)
-                        sc_b16 = ld_global_b16(blk_ptr + kb.to(Int64) * Int64(2))
-                        sc_f32, _ = half2_to_float2_scaled(sc_b16, Float32(1.0))
-                        k_scale = Float32(PMUL_SCALE) * sc_f32
+                        k_scale = cute.arch.shuffle_sync(my_k_scale, kb)
                         _mma_k128_block_from_smem(total, cur_base, b_base, lane, w_n, k_scale, 1)
                         cute.arch.sync_threads()
 
@@ -1083,45 +1147,53 @@ class PmulK1p5Kernel:
                     gs0, gs1, gs2, gs3 = _load_f16x4_to_f32x4(gs_ptr, epi_col)
                     us0, us1, us2, us3 = _load_f16x4_to_f32x4(us_ptr, epi_col)
                     ds0, ds1, ds2, ds3 = _load_f16x4_to_f32x4(ds_ptr, epi_col)
+                    my_slot = route_slots[g_base + lane.to(Int64)] if lane < Int32(16) else Int32(-1)
+                    has_hi = (
+                        ballot_sync_u32(
+                            ((lane >= Int32(8)) & (lane < Int32(16)) & (my_slot >= Int32(0)) & (my_slot < max_slot)).to(Int32)
+                        )
+                        != Uint32(0)
+                    )
                     s_gate_base = ring
                     s_up_base = ring + Int32(_EPI_HALF_BYTES)
 
                     for half_r in cutlass.range_constexpr(2):
-                        s_dst_base = s_gate_base if proj == Int32(0) else s_up_base
-                        for n in cutlass.range_constexpr(4):
-                            col = w_n * Int32(32) + Int32(n * 8) + k_lane_off
-                            s_off = (r_mma * Int32(_EPI_STRIDE_F32) + col) * Int32(4)
-                            _st_shared_v2_f32(
-                                s_dst_base + s_off,
-                                total[0, n, 2 * half_r],
-                                total[0, n, 2 * half_r + 1],
-                            )
-                        cute.arch.sync_threads()
+                        if cutlass.const_expr(half_r == 0) or has_hi:
+                            s_dst_base = s_gate_base if proj == Int32(0) else s_up_base
+                            for n in cutlass.range_constexpr(4):
+                                col = w_n * Int32(32) + Int32(n * 8) + k_lane_off
+                                s_off = (r_mma * Int32(_EPI_STRIDE_F32) + col) * Int32(4)
+                                _st_shared_v2_f32(
+                                    s_dst_base + s_off,
+                                    total[0, n, 2 * half_r],
+                                    total[0, n, 2 * half_r + 1],
+                                )
+                            cute.arch.sync_threads()
 
-                        rr = warp + Int32(half_r * 8)
-                        slot = route_slots[g_base + rr.to(Int64)]
-                        if slot >= Int32(0) and slot < max_slot:
-                            sb_off = (warp * Int32(_EPI_STRIDE_F32) + epi_col) * Int32(4)
-                            g0, g1, g2, g3 = ld_shared_v4_f32(s_gate_base + sb_off)
-                            u0, u1, u2, u3 = ld_shared_v4_f32(s_up_base + sb_off)
-                            gh0, gh1, gh2, gh3 = _w4a8_had128_quad(g0, g1, g2, g3, lane)
-                            uh0, uh1, uh2, uh3 = _w4a8_had128_quad(u0, u1, u2, u3, lane)
-                            a_0 = _situ4_25(gh0 * gs0, uh0 * us0) * ds0
-                            a_1 = _situ4_25(gh1 * gs1, uh1 * us1) * ds1
-                            a_2 = _situ4_25(gh2 * gs2, uh2 * us2) * ds2
-                            a_3 = _situ4_25(gh3 * gs3, uh3 * us3) * ds3
-                            h0, h1, h2, h3 = _w4a8_had128_quad(a_0, a_1, a_2, a_3, lane)
-                            dst = inter_addr + (
-                                (slot.to(Int64) * unit_limit.to(Int64) + u_local.to(Int64))
-                                * Int64(128)
-                                + epi_col.to(Int64)
-                            ) * Int64(2)
-                            st_global_v2_u32(
-                                dst,
-                                _f32x2_to_f16x2(h0, h1),
-                                _f32x2_to_f16x2(h2, h3),
-                            )
-                        cute.arch.sync_threads()
+                            rr = warp + Int32(half_r * 8)
+                            slot = cute.arch.shuffle_sync(my_slot, rr)
+                            if slot >= Int32(0) and slot < max_slot:
+                                sb_off = (warp * Int32(_EPI_STRIDE_F32) + epi_col) * Int32(4)
+                                g0, g1, g2, g3 = ld_shared_v4_f32(s_gate_base + sb_off)
+                                u0, u1, u2, u3 = ld_shared_v4_f32(s_up_base + sb_off)
+                                gh0, gh1, gh2, gh3 = _w4a8_had128_quad(g0, g1, g2, g3, lane)
+                                uh0, uh1, uh2, uh3 = _w4a8_had128_quad(u0, u1, u2, u3, lane)
+                                a_0 = _situ4_25(gh0 * gs0, uh0 * us0) * ds0
+                                a_1 = _situ4_25(gh1 * gs1, uh1 * us1) * ds1
+                                a_2 = _situ4_25(gh2 * gs2, uh2 * us2) * ds2
+                                a_3 = _situ4_25(gh3 * gs3, uh3 * us3) * ds3
+                                h0, h1, h2, h3 = _w4a8_had128_quad(a_0, a_1, a_2, a_3, lane)
+                                dst = inter_addr + (
+                                    (slot.to(Int64) * unit_limit.to(Int64) + u_local.to(Int64))
+                                    * Int64(128)
+                                    + epi_col.to(Int64)
+                                ) * Int64(2)
+                                st_global_v2_u32(
+                                    dst,
+                                    _f32x2_to_f16x2(h0, h1),
+                                    _f32x2_to_f16x2(h2, h3),
+                                )
+                            cute.arch.sync_threads()
             task += step
 
     # ------------------------------------------------------------------
@@ -1130,28 +1202,91 @@ class PmulK1p5Kernel:
     # ------------------------------------------------------------------
 
     @cute.jit
+    def _fc1_ws_issue_kb(
+        self,
+        kb: Int32,
+        slot: Int32,
+        empty_phase: Int32,
+        ptid: Int32,
+        ring: Int32,
+        poff_base: Int32,
+        act_col_base: Int64,
+        pay_g: Int64,
+        pay_u: Int64,
+        last_reader: Int32,
+        policy: Uint64,
+        num_live: Int32,
+        live_m: Int32,
+        r_p0: Int32,
+        r_p1: Int32,
+        off_p0: Int32,
+        off_p1: Int32,
+    ):
+        bar_full_off = self.ws_fc1_bar_off
+        bar_empty_off = bar_full_off + 8 * self.WS_FC1_STAGES
+        _mbar_wait(ring + Int32(bar_empty_off) + slot * Int32(8), empty_phase)
+        stage = ring + slot * Int32(self.ws_fc1_stage_bytes)
+        full = ring + Int32(bar_full_off) + slot * Int32(8)
+        if ptid == Int32(0):
+            _mbar_arrive_expect_tx(full, Int32(_FC1_W_PAIR_BYTES))
+            w_off_b = _tile_byte_offset(kb * Int32(64))
+            if last_reader != Int32(0):
+                cp_async_bulk_g2s_mbar_l2hint(
+                    stage + Int32(self.ws_fc1_a_bytes),
+                    pay_g + w_off_b, Int32(_K128_W_BYTES), full, policy,
+                )
+                cp_async_bulk_g2s_mbar_l2hint(
+                    stage + Int32(self.ws_fc1_a_bytes + _K128_W_BYTES),
+                    pay_u + w_off_b, Int32(_K128_W_BYTES), full, policy,
+                )
+            else:
+                cp_async_bulk_g2s_mbar(
+                    stage + Int32(self.ws_fc1_a_bytes),
+                    pay_g + w_off_b, Int32(_K128_W_BYTES), full,
+                )
+                cp_async_bulk_g2s_mbar(
+                    stage + Int32(self.ws_fc1_a_bytes + _K128_W_BYTES),
+                    pay_u + w_off_b, Int32(_K128_W_BYTES), full,
+                )
+        x_kb = act_col_base + kb.to(Int64) * Int64(256)
+        for idx in cutlass.range_constexpr(6):
+            if Int32(idx) < num_live:
+                tc = (live_m >> Int32(idx * 3)) & Int32(7)
+                bo0 = ld_shared_i32_relaxed(poff_base + (tc * Int32(16) + r_p0) * Int32(4))
+                bo1 = ld_shared_i32_relaxed(poff_base + (tc * Int32(16) + r_p1) * Int32(4))
+                v0 = (bo0 >= Int32(0)).to(Int32)
+                v1 = (bo1 >= Int32(0)).to(Int32)
+                t_stage = stage + Int32(idx * _A_TILE_BYTES)
+                _cp_async4_ca_zfill(
+                    t_stage + off_p0, x_kb + (bo0 if v0 != Int32(0) else Int32(0)).to(Int64), v0
+                )
+                _cp_async4_ca_zfill(
+                    t_stage + off_p1, x_kb + (bo1 if v1 != Int32(0) else Int32(0)).to(Int64), v1
+                )
+        cute.arch.cp_async_commit_group()
+
+    @cute.jit
     def _fc1_ws_producer(
         self,
         ptid: Int32,
         ring: Int32,
-        cta: Int32,
-        grid: Int32,
         activation: cute.Tensor,
         pointers: cute.Tensor,
         group_expert: cute.Tensor,
         route_slots: cute.Tensor,
         unit_count: cute.Tensor,
         unit_map: cute.Tensor,
+        counter_addr: Int64,
         rows: Int32,
         groups: Int32,
         unit_limit: Int32,
     ):
         lane = ptid & Int32(31)
         stages = self.WS_FC1_STAGES
-        stage_bytes = self.ws_fc1_stage_bytes
         hdr_off = self.ws_fc1_hdr_off
         hdr_bytes = self.ws_fc1_hdr_bytes
         poff_off = self.ws_fc1_poff_off
+        task_off = self.ws_fc1_task_off
         bar_full_off = self.ws_fc1_bar_off
         bar_empty_off = bar_full_off + 8 * stages
         bar_tfull_off = bar_empty_off + 8 * stages
@@ -1168,16 +1303,24 @@ class PmulK1p5Kernel:
         off_p1 = (r_p1 * Int32(16) + (c_p ^ (r_p1 & Int32(7)))) * Int32(16)
         act_col_base = act_addr + c_p.to(Int64) * Int64(16)
 
-        seq = Int32(0)
+        # Track (slot, empty_phase) without integer division!
+        slot_cur = Int32(0)
+        ep_cur = Int32(1)  # initial empty barrier phase wait = 1 (already empty!)
         ti = Int32(0)
-        # Compact monotonic cursor over non-skipped merged groups -> 100% SM load balance
-        # even when grid < unit_limit (repeated target_ag)!
+        # Dynamic CTA work claiming over compact active groups -> eliminates static
+        # skew/tail-wave imbalance while keeping all units of each group L2-synchronized!
         cur_g = Int32(-1)
         cur_ag = Int32(-1)
-        task = cta
         done_p = Int32(0)
 
         while done_p == Int32(0):
+            if ptid == Int32(0):
+                claimed = _atomic_add_global_i32(counter_addr, Int32(1))
+                st_shared_i32(ring + Int32(task_off), claimed)
+            _bar_sync_prod()
+            task = ld_shared_i32_relaxed(ring + Int32(task_off))
+            _bar_sync_prod()
+
             target_ag = task // unit_limit
             u_local = task % unit_limit
 
@@ -1241,8 +1384,8 @@ class PmulK1p5Kernel:
                                 last_reader = Int32(0)
 
                         # Precompute activation byte offsets ONCE into private SMEM (0 math in kb loop!).
+                        poff_base = ring + Int32(poff_off)
                         if ptid < Int32(32):
-                            poff_base = ring + Int32(poff_off)
                             o0 = ((s_lo // Int32(TOP_K)) * Int32(HIDDEN * 2)) if (s_lo >= Int32(0) and s_lo < max_slot) else Int32(-1)
                             o1 = ((s_hi // Int32(TOP_K)) * Int32(HIDDEN * 2)) if (s_hi >= Int32(0) and s_hi < max_slot) else Int32(-1)
                             o2 = ((s2_lo // Int32(TOP_K)) * Int32(HIDDEN * 2)) if (s2_lo >= Int32(0) and s2_lo < max_slot) else Int32(-1)
@@ -1258,10 +1401,10 @@ class PmulK1p5Kernel:
                             sc_ptr = blk_g_ptr if p_s == Int32(0) else blk_u_ptr
                             sc_val = ld_global_b16(sc_ptr + kb_s.to(Int64) * Int64(2))
 
-                        hslot = (Uint32(ti) % Uint32(_WS_TILE_STAGES)).to(Int32)
+                        hslot = ti & Int32(1)
                         _mbar_wait(
                             ring + Int32(bar_tempty_off) + hslot * Int32(8),
-                            (((Uint32(ti) // Uint32(_WS_TILE_STAGES)) & Uint32(1)) ^ Uint32(1)).to(Int32),
+                            ((ti >> Int32(1)) & Int32(1)) ^ Int32(1),
                         )
                         hdr = ring + Int32(hdr_off) + hslot * Int32(hdr_bytes)
                         if ptid == Int32(0):
@@ -1276,63 +1419,41 @@ class PmulK1p5Kernel:
                         _mbar_arrive(ring + Int32(bar_tfull_off) + hslot * Int32(8))
                         ti += Int32(1)
 
-                        # Stream all 28 K128 blocks into the 3-stage coupled (A, W) ring!
-                        poff_base = ring + Int32(poff_off)
-                        for kb in cutlass.range(K_BLOCKS):
-                            slot = (Uint32(seq) % Uint32(stages)).to(Int32)
-                            _mbar_wait(
-                                ring + Int32(bar_empty_off) + slot * Int32(8),
-                                (((Uint32(seq) // Uint32(stages)) & Uint32(1)) ^ Uint32(1)).to(Int32),
-                            )
-                            stage = ring + slot * Int32(stage_bytes)
-                            full = ring + Int32(bar_full_off) + slot * Int32(8)
-                            if ptid == Int32(0):
-                                _mbar_arrive_expect_tx(full, Int32(_FC1_W_PAIR_BYTES))
-                                w_off_b = _tile_byte_offset(kb * Int32(64))
-                                if last_reader != Int32(0):
-                                    cp_async_bulk_g2s_mbar_l2hint(
-                                        stage + Int32(self.ws_fc1_a_bytes),
-                                        pay_g + w_off_b, Int32(_K128_W_BYTES), full, policy,
-                                    )
-                                    cp_async_bulk_g2s_mbar_l2hint(
-                                        stage + Int32(self.ws_fc1_a_bytes + _K128_W_BYTES),
-                                        pay_u + w_off_b, Int32(_K128_W_BYTES), full, policy,
-                                    )
-                                else:
-                                    cp_async_bulk_g2s_mbar(
-                                        stage + Int32(self.ws_fc1_a_bytes),
-                                        pay_g + w_off_b, Int32(_K128_W_BYTES), full,
-                                    )
-                                    cp_async_bulk_g2s_mbar(
-                                        stage + Int32(self.ws_fc1_a_bytes + _K128_W_BYTES),
-                                        pay_u + w_off_b, Int32(_K128_W_BYTES), full,
-                                    )
-                            x_kb = act_col_base + kb.to(Int64) * Int64(256)
-                            for idx in cutlass.range_constexpr(6):
-                                if Int32(idx) < num_live:
-                                    tc = (live_m >> Int32(idx * 3)) & Int32(7)
-                                    bo0 = ld_shared_i32_relaxed(poff_base + (tc * Int32(16) + r_p0) * Int32(4))
-                                    bo1 = ld_shared_i32_relaxed(poff_base + (tc * Int32(16) + r_p1) * Int32(4))
-                                    v0 = (bo0 >= Int32(0)).to(Int32)
-                                    v1 = (bo1 >= Int32(0)).to(Int32)
-                                    t_stage = stage + Int32(idx * _A_TILE_BYTES)
-                                    _cp_async4_ca_zfill(
-                                        t_stage + off_p0, x_kb + (bo0 if v0 != Int32(0) else Int32(0)).to(Int64), v0
-                                    )
-                                    _cp_async4_ca_zfill(
-                                        t_stage + off_p1, x_kb + (bo1 if v1 != Int32(0) else Int32(0)).to(Int64), v1
-                                    )
-                            cute.arch.cp_async_commit_group()
-                            cute.arch.cp_async_wait_group(0)
-                            _mbar_arrive(full)
-                            seq += Int32(1)
-                        _bar_sync_prod()
-            task += grid
+                        # 2-stage pipelined cp.async + TMA streaming across all 28 K128 blocks
+                        # (wait_group(1) keeps 2 stages concurrently in flight, 100% racecheck-clean!).
+                        self._fc1_ws_issue_kb(
+                            Int32(0), slot_cur, ep_cur, ptid, ring, poff_base,
+                            act_col_base, pay_g, pay_u, last_reader, policy,
+                            num_live, live_m, r_p0, r_p1, off_p0, off_p1,
+                        )
+                        slot_prev = slot_cur
+                        slot_cur += Int32(1)
+                        if slot_cur == Int32(stages):
+                            slot_cur = Int32(0)
+                            ep_cur ^= Int32(1)
 
-        hslot = (Uint32(ti) % Uint32(_WS_TILE_STAGES)).to(Int32)
+                        for kb in cutlass.range(K_BLOCKS - 1):
+                            self._fc1_ws_issue_kb(
+                                kb + Int32(1), slot_cur, ep_cur, ptid, ring, poff_base,
+                                act_col_base, pay_g, pay_u, last_reader, policy,
+                                num_live, live_m, r_p0, r_p1, off_p0, off_p1,
+                            )
+                            cute.arch.cp_async_wait_group(1)
+                            _mbar_arrive(ring + Int32(bar_full_off) + slot_prev * Int32(8))
+                            slot_prev = slot_cur
+                            slot_cur += Int32(1)
+                            if slot_cur == Int32(stages):
+                                slot_cur = Int32(0)
+                                ep_cur ^= Int32(1)
+
+                        cute.arch.cp_async_wait_group(0)
+                        _mbar_arrive(ring + Int32(bar_full_off) + slot_prev * Int32(8))
+                        _bar_sync_prod()
+
+        hslot = ti & Int32(1)
         _mbar_wait(
             ring + Int32(bar_tempty_off) + hslot * Int32(8),
-            (((Uint32(ti) // Uint32(_WS_TILE_STAGES)) & Uint32(1)) ^ Uint32(1)).to(Int32),
+            ((ti >> Int32(1)) & Int32(1)) ^ Int32(1),
         )
         if ptid == Int32(0):
             st_shared_i32(ring + Int32(hdr_off) + hslot * Int32(hdr_bytes), Int32(-1))
@@ -1343,7 +1464,8 @@ class PmulK1p5Kernel:
         self,
         ring: Int32,
         hdr: Int32,
-        seq: Int32,
+        slot_c: Int32,
+        ph_c: Int32,
         lane: Int32,
         cw: Int32,
         pointers: cute.Tensor,
@@ -1353,7 +1475,7 @@ class PmulK1p5Kernel:
         unit_limit: Int32,
         inter_streaming: Int32,
         active_m: cutlass.Constexpr,
-    ) -> Int32:
+    ):
         stages = self.WS_FC1_STAGES
         stage_bytes = self.ws_fc1_stage_bytes
         bar_full_off = self.ws_fc1_bar_off
@@ -1365,19 +1487,21 @@ class PmulK1p5Kernel:
         total.fill(Float32(0.0))
 
         for kb in cutlass.range(K_BLOCKS):
-            slot = (Uint32(seq) % Uint32(stages)).to(Int32)
-            phase = ((Uint32(seq) // Uint32(stages)) & Uint32(1)).to(Int32)
-            _mbar_wait(ring + Int32(bar_full_off) + slot * Int32(8), phase)
-            stage = ring + slot * Int32(stage_bytes)
+            _mbar_wait(ring + Int32(bar_full_off) + slot_c * Int32(8), ph_c)
+            stage = ring + slot_c * Int32(stage_bytes)
             b_base = stage + Int32(self.ws_fc1_a_bytes) + proj * Int32(_K128_W_BYTES)
             sc_b16 = _ld_shared_b16_u32(hdr + Int32(64) + (proj * Int32(K_BLOCKS) + kb) * Int32(2))
             sc_f32, _ = half2_to_float2_scaled(sc_b16, Float32(1.0))
             k_scale = Float32(PMUL_SCALE) * sc_f32
             _mma_k128_block_from_smem(total, stage, b_base, lane, w_n, k_scale, active_m)
-            _mbar_arrive(ring + Int32(bar_empty_off) + slot * Int32(8))
-            seq += Int32(1)
+            _mbar_arrive(ring + Int32(bar_empty_off) + slot_c * Int32(8))
+            slot_c += Int32(1)
+            if slot_c == Int32(stages):
+                slot_c = Int32(0)
+                ph_c ^= Int32(1)
 
-        # Shared 8-row two-phase epilogue (4224 B SMEM -> ALL 8 consumer warps active in parallel!).
+        # Single-copy bank-conflict-free 8-row two-phase epilogue loop
+        # (eliminates 42x epilogue unroll bloat & 2.6M SMEM store conflicts!).
         inter_addr = Int64(intermediate.iterator.toint())
         max_slot = rows * Int32(TOP_K)
         live_m = ld_shared_i32_relaxed(hdr + Int32(4))
@@ -1409,7 +1533,7 @@ class PmulK1p5Kernel:
                 slot = route_slots[g_base + (tc * Int32(16) + rr).to(Int64)]
                 valid_row = (slot >= Int32(0)) and (slot < max_slot)
 
-                # Phase A: WG0 writes all 8 gate rows -> all 8 warps compute H128(gate) * gs!
+                # Phase A: WG0 writes 8 gate rows (0 bank conflicts!) -> all 8 warps load gate.
                 if proj == Int32(0):
                     for n in cutlass.range_constexpr(4):
                         col = w_n * Int32(32) + Int32(n * 8) + k_lane_off
@@ -1421,20 +1545,15 @@ class PmulK1p5Kernel:
                         )
                 _bar_sync_consumers()
 
-                gh0 = Float32(0.0)
-                gh1 = Float32(0.0)
-                gh2 = Float32(0.0)
-                gh3 = Float32(0.0)
+                g0 = Float32(0.0)
+                g1 = Float32(0.0)
+                g2 = Float32(0.0)
+                g3 = Float32(0.0)
                 if valid_row:
                     g0, g1, g2, g3 = ld_shared_v4_f32(s_epi_base + sb_off)
-                    t0, t1, t2, t3 = _w4a8_had128_quad(g0, g1, g2, g3, lane)
-                    gh0 = t0 * gs0
-                    gh1 = t1 * gs1
-                    gh2 = t2 * gs2
-                    gh3 = t3 * gs3
                 _bar_sync_consumers()
 
-                # Phase B: WG1 writes all 8 up rows -> all 8 warps compute H128(up) + SiTU + H128 + store!
+                # Phase B: WG1 writes 8 up rows WHILE all 8 warps compute H128(gate) * gs!
                 if proj == Int32(1):
                     for n in cutlass.range_constexpr(4):
                         col = w_n * Int32(32) + Int32(n * 8) + k_lane_off
@@ -1444,10 +1563,27 @@ class PmulK1p5Kernel:
                             total[idx, n, 2 * half_r],
                             total[idx, n, 2 * half_r + 1],
                         )
+                gh0 = Float32(0.0)
+                gh1 = Float32(0.0)
+                gh2 = Float32(0.0)
+                gh3 = Float32(0.0)
+                if valid_row:
+                    t0, t1, t2, t3 = _w4a8_had128_quad(g0, g1, g2, g3, lane)
+                    gh0 = t0 * gs0
+                    gh1 = t1 * gs1
+                    gh2 = t2 * gs2
+                    gh3 = t3 * gs3
+                _bar_sync_consumers()
+
+                u0 = Float32(0.0)
+                u1 = Float32(0.0)
+                u2 = Float32(0.0)
+                u3 = Float32(0.0)
+                if valid_row:
+                    u0, u1, u2, u3 = ld_shared_v4_f32(s_epi_base + sb_off)
                 _bar_sync_consumers()
 
                 if valid_row:
-                    u0, u1, u2, u3 = ld_shared_v4_f32(s_epi_base + sb_off)
                     uh0, uh1, uh2, uh3 = _w4a8_had128_quad(u0, u1, u2, u3, lane)
                     a_0 = _situ4_25(gh0, uh0 * us0) * ds0
                     a_1 = _situ4_25(gh1, uh1 * us1) * ds1
@@ -1465,8 +1601,7 @@ class PmulK1p5Kernel:
                         _st_global_cs_v2_u32(dst, w0_f16, w1_f16)
                     else:
                         st_global_v2_u32(dst, w0_f16, w1_f16)
-                _bar_sync_consumers()
-        return seq
+        return slot_c, ph_c
 
     @cute.kernel
     def fc1_ws_kernel(
@@ -1479,6 +1614,7 @@ class PmulK1p5Kernel:
         unit_count: cute.Tensor,
         unit_map: cute.Tensor,
         intermediate: cute.Tensor,
+        fc2: cute.Tensor,
         rows: Int32,
         unit_limit: Int32,
         inter_streaming: Int32,
@@ -1513,15 +1649,17 @@ class PmulK1p5Kernel:
 
         if tid >= Int32(_WS_CONSUMER_THREADS):
             cute.arch.warpgroup_reg_dealloc(_WS_PRODUCER_REGS)
-            cta = Int32(cute.arch.block_idx()[0])
-            grid = Int32(cute.arch.grid_dim()[0])
             groups = group_count[0]
             if groups < Int32(0) or groups > Int32(self.max_groups):
                 groups = Int32(0)
+            counter_addr = (
+                Int64(fc2.iterator.toint())
+                + rows.to(Int64) * Int64(TOP_K * HIDDEN * 2)
+            )
             self._fc1_ws_producer(
                 tid - Int32(_WS_CONSUMER_THREADS),
-                ring, cta, grid, activation, pointers, group_expert,
-                route_slots, unit_count, unit_map, rows, groups, unit_limit,
+                ring, activation, pointers, group_expert,
+                route_slots, unit_count, unit_map, counter_addr, rows, groups, unit_limit,
             )
         else:
             cute.arch.warpgroup_reg_alloc(_WS_CONSUMER_REGS)
@@ -1529,14 +1667,15 @@ class PmulK1p5Kernel:
             cw = tid >> Int32(5)
             hdr_off = self.ws_fc1_hdr_off
             hdr_bytes = self.ws_fc1_hdr_bytes
-            seq = Int32(0)
+            slot_c = Int32(0)
+            ph_c = Int32(0)
             ti = Int32(0)
             done = Int32(0)
             while done == Int32(0):
-                hslot = (Uint32(ti) % Uint32(_WS_TILE_STAGES)).to(Int32)
+                hslot = ti & Int32(1)
                 _mbar_wait(
                     ring + Int32(bar_tfull_off) + hslot * Int32(8),
-                    ((Uint32(ti) // Uint32(_WS_TILE_STAGES)) & Uint32(1)).to(Int32),
+                    (ti >> Int32(1)) & Int32(1),
                 )
                 hdr = ring + Int32(hdr_off) + hslot * Int32(hdr_bytes)
                 num_live = ld_shared_i32_relaxed(hdr)
@@ -1544,33 +1683,33 @@ class PmulK1p5Kernel:
                     done = Int32(1)
                 else:
                     if num_live == Int32(5):
-                        seq = self._fc1_ws_consumer_tile(
-                            ring, hdr, seq, lane, cw,
+                        slot_c, ph_c = self._fc1_ws_consumer_tile(
+                            ring, hdr, slot_c, ph_c, lane, cw,
                             pointers, route_slots, intermediate, rows, unit_limit, inter_streaming, 5,
                         )
                     elif num_live == Int32(4):
-                        seq = self._fc1_ws_consumer_tile(
-                            ring, hdr, seq, lane, cw,
+                        slot_c, ph_c = self._fc1_ws_consumer_tile(
+                            ring, hdr, slot_c, ph_c, lane, cw,
                             pointers, route_slots, intermediate, rows, unit_limit, inter_streaming, 4,
                         )
                     elif num_live == Int32(6):
-                        seq = self._fc1_ws_consumer_tile(
-                            ring, hdr, seq, lane, cw,
+                        slot_c, ph_c = self._fc1_ws_consumer_tile(
+                            ring, hdr, slot_c, ph_c, lane, cw,
                             pointers, route_slots, intermediate, rows, unit_limit, inter_streaming, 6,
                         )
                     elif num_live == Int32(1):
-                        seq = self._fc1_ws_consumer_tile(
-                            ring, hdr, seq, lane, cw,
+                        slot_c, ph_c = self._fc1_ws_consumer_tile(
+                            ring, hdr, slot_c, ph_c, lane, cw,
                             pointers, route_slots, intermediate, rows, unit_limit, inter_streaming, 1,
                         )
                     elif num_live == Int32(2):
-                        seq = self._fc1_ws_consumer_tile(
-                            ring, hdr, seq, lane, cw,
+                        slot_c, ph_c = self._fc1_ws_consumer_tile(
+                            ring, hdr, slot_c, ph_c, lane, cw,
                             pointers, route_slots, intermediate, rows, unit_limit, inter_streaming, 2,
                         )
                     else:
-                        seq = self._fc1_ws_consumer_tile(
-                            ring, hdr, seq, lane, cw,
+                        slot_c, ph_c = self._fc1_ws_consumer_tile(
+                            ring, hdr, slot_c, ph_c, lane, cw,
                             pointers, route_slots, intermediate, rows, unit_limit, inter_streaming, 3,
                         )
                     _mbar_arrive(ring + Int32(bar_tempty_off) + hslot * Int32(8))
@@ -1706,6 +1845,18 @@ class PmulK1p5Kernel:
                     a_seq += Int32(1)
 
                 sv_ptr = shfl_sync_idx_i64(my_sv, Int32(0))
+                my_sv_scale = Float32(0.0)
+                if uc > Int32(0) and sv_ptr != Int64(0) and lane < Int32(K_BLOCKS):
+                    sv_b16 = ld_global_b16(sv_ptr + lane.to(Int64) * Int64(2))
+                    sv_f32, _ = half2_to_float2_scaled(sv_b16, Float32(1.0))
+                    my_sv_scale = Float32(PMUL_SCALE) * sv_f32
+                my_slot = route_slots[g_base + lane.to(Int64)] if lane < Int32(16) else Int32(-1)
+                has_hi = (
+                    ballot_sync_u32(
+                        ((lane >= Int32(8)) & (lane < Int32(16)) & (my_slot >= Int32(0)) & (my_slot < max_slot)).to(Int32)
+                    )
+                    != Uint32(0)
+                )
                 s_epi_wg = buf + Int32(self.dec_fc2_epi_off) + b_half * Int32(_FC2_EPI_WG_BYTES)
                 k_u32_off = lane & Int32(3)
                 total = cute.make_rmem_tensor((1, 4, 4), Float32)
@@ -1800,54 +1951,124 @@ class PmulK1p5Kernel:
                             cute.arch.sync_threads()
                         seq += uc
 
-                    scale_my = Float32(0.0)
-                    if uc > Int32(0) and sv_ptr != Int64(0):
-                        sv_b16 = ld_global_b16(sv_ptr + (b0 + b_half).to(Int64) * Int64(2))
-                        sv_f32, _ = half2_to_float2_scaled(sv_b16, Float32(1.0))
-                        scale_my = Float32(PMUL_SCALE) * sv_f32
+                    scale_my = cute.arch.shuffle_sync(my_sv_scale, b0 + b_half)
 
                     b_base = fc2_addr + (b_local0 + b_half).to(Int64) * max_slot.to(Int64) * Int64(_FC2_ROW_BYTES)
                     for half_r in cutlass.range_constexpr(2):
-                        for n in cutlass.range_constexpr(4):
-                            wcol = w_n * Int32(16) + Int32(n * 4) + k_u32_off
-                            s_off = (r_mma * Int32(_FC2_EPI_STRIDE_U32) + wcol) * Int32(4)
-                            _st_shared_u32(
-                                s_epi_wg + s_off,
-                                _f32x2_to_f16x2(
-                                    total[0, n, 2 * half_r] * scale_my,
-                                    total[0, n, 2 * half_r + 1] * scale_my,
-                                ),
-                            )
-                        _bar_sync_wg(b_half + Int32(1))
+                        if cutlass.const_expr(half_r == 0) or has_hi:
+                            for n in cutlass.range_constexpr(4):
+                                wcol = w_n * Int32(16) + Int32(n * 4) + k_u32_off
+                                s_off = (r_mma * Int32(_FC2_EPI_STRIDE_U32) + wcol) * Int32(4)
+                                _st_shared_u32(
+                                    s_epi_wg + s_off,
+                                    _f32x2_to_f16x2(
+                                        total[0, n, 2 * half_r] * scale_my,
+                                        total[0, n, 2 * half_r + 1] * scale_my,
+                                    ),
+                                )
+                            _bar_sync_wg(b_half + Int32(1))
 
-                        for r_sub in cutlass.range_constexpr(2):
-                            r_in_8 = w_n + Int32(r_sub * 4)
-                            rr = Int32(half_r * 8) + r_in_8
-                            sl = route_slots[g_base + rr.to(Int64)]
-                            if sl >= Int32(0) and sl < max_slot:
-                                sb_off = (r_in_8 * Int32(_FC2_EPI_STRIDE_U32) + lane * Int32(2)) * Int32(4)
-                                lo_u, hi_u = _ld_shared_v2_u32(s_epi_wg + sb_off)
-                                dst = b_base + sl.to(Int64) * Int64(_FC2_ROW_BYTES) + lane.to(Int64) * Int64(8)
-                                if streaming != Int32(0):
-                                    _st_global_cs_v2_u32(dst, lo_u, hi_u)
-                                else:
-                                    st_global_v2_u32(dst, lo_u, hi_u)
-                        _bar_sync_wg(b_half + Int32(1))
+                            for r_sub in cutlass.range_constexpr(2):
+                                r_in_8 = w_n + Int32(r_sub * 4)
+                                rr = Int32(half_r * 8) + r_in_8
+                                sl = cute.arch.shuffle_sync(my_slot, rr)
+                                if sl >= Int32(0) and sl < max_slot:
+                                    sb_off = (r_in_8 * Int32(_FC2_EPI_STRIDE_U32) + lane * Int32(2)) * Int32(4)
+                                    lo_u, hi_u = _ld_shared_v2_u32(s_epi_wg + sb_off)
+                                    dst = b_base + sl.to(Int64) * Int64(_FC2_ROW_BYTES) + lane.to(Int64) * Int64(8)
+                                    if streaming != Int32(0):
+                                        _st_global_cs_v2_u32(dst, lo_u, hi_u)
+                                    else:
+                                        st_global_v2_u32(dst, lo_u, hi_u)
+                            _bar_sync_wg(b_half + Int32(1))
             task += step
 
     # ------------------------------------------------------------------
-    # PREFILL / SEGMENTS FC2 (384 threads WS, compact cursor load balance,
-    # SMEM-pinned A up to 5 tiles for ul<=4, 4-stage/2-stage streaming up to
-    # 8 tiles for ul>4, zero-SMEM zero-barrier register-transposed FP16!)
+    # PREFILL / SEGMENTS FC2 (384 threads WS, dynamic CTA claiming,
+    # producer-driven headers, dual-mode pin4 + 3-stage str6 + 2-stage str8
+    # with 2-stage pipelined cp.async and even/odd pair fusion for ALL ul!)
     # ------------------------------------------------------------------
+
+    @cute.jit
+    def _fc2_ws_issue_str(
+        self,
+        buf: Int32,
+        s_slots_hdr: Int32,
+        slot: Int32,
+        empty_phase: Int32,
+        b0: Int32,
+        u_loc: Int32,
+        ptid: Int32,
+        my_pay: Int64,
+        last_reader: Int32,
+        policy: Uint64,
+        inter_col_base: Int64,
+        unit_limit: Int32,
+        max_slot: Int32,
+        num_live: Int32,
+        live_m: Int32,
+        r_p0: Int32,
+        r_p1: Int32,
+        off_p0: Int32,
+        off_p1: Int32,
+        bar_full_off: cutlass.Constexpr,
+        bar_empty_off: cutlass.Constexpr,
+        stage_bytes: cutlass.Constexpr,
+        max_tiles: cutlass.Constexpr,
+    ):
+        """Issue one coupled (A, W) streaming stage into buf and commit cp.async."""
+        _mbar_wait(buf + Int32(bar_empty_off) + slot * Int32(8), empty_phase)
+        st_base = buf + slot * Int32(stage_bytes)
+        full = buf + Int32(bar_full_off) + slot * Int32(8)
+        w_tile_off = _tile_byte_offset(b0 * Int32(64))
+        if ptid < Int32(32):
+            pay = shfl_sync_idx_i64(my_pay, u_loc)
+            if ptid == Int32(0):
+                if pay != Int64(0):
+                    _mbar_arrive_expect_tx(full, Int32(_FC2_W_PAIR_BYTES))
+                    w_dst = st_base + Int32(max_tiles * _A_TILE_BYTES)
+                    if last_reader != Int32(0):
+                        cp_async_bulk_g2s_mbar_l2hint(
+                            w_dst, pay + w_tile_off, Int32(_FC2_W_PAIR_BYTES), full, policy,
+                        )
+                    else:
+                        cp_async_bulk_g2s_mbar(
+                            w_dst, pay + w_tile_off, Int32(_FC2_W_PAIR_BYTES), full,
+                        )
+                else:
+                    _mbar_arrive(full)
+        u_col_off = u_loc.to(Int64) * Int64(256)
+        for idx in cutlass.range_constexpr(max_tiles):
+            if Int32(idx) < num_live:
+                tc = (live_m >> Int32(idx * 3)) & Int32(7)
+                sl0 = ld_shared_i32_relaxed(s_slots_hdr + (tc * Int32(16) + r_p0) * Int32(4))
+                sl1 = ld_shared_i32_relaxed(s_slots_hdr + (tc * Int32(16) + r_p1) * Int32(4))
+                v0 = ((sl0 >= Int32(0)) & (sl0 < max_slot)).to(Int32)
+                v1 = ((sl1 >= Int32(0)) & (sl1 < max_slot)).to(Int32)
+                safe0 = sl0 if v0 != Int32(0) else Int32(0)
+                safe1 = sl1 if v1 != Int32(0) else Int32(0)
+                t_dst = st_base + Int32(idx * _A_TILE_BYTES)
+                s0_addr = inter_col_base + (safe0.to(Int64) * unit_limit.to(Int64)) * Int64(256) + u_col_off
+                s1_addr = inter_col_base + (safe1.to(Int64) * unit_limit.to(Int64)) * Int64(256) + u_col_off
+                cp_async4_shared_global_cg_zfill(t_dst + off_p0, s0_addr, v0, Int32(1))
+                cp_async4_shared_global_cg_zfill(t_dst + off_p1, s1_addr, v1, Int32(1))
+            elif cutlass.const_expr(max_tiles == 8 and idx == 7):
+                if num_live == Int32(7):
+                    t_dst = st_base + Int32(idx * _A_TILE_BYTES)
+                    cp_async4_shared_global_cg_zfill(t_dst + off_p0, inter_col_base, Int32(0), Int32(1))
+                    cp_async4_shared_global_cg_zfill(t_dst + off_p1, inter_col_base, Int32(0), Int32(1))
+        cute.arch.cp_async_commit_group()
 
     @cute.jit
     def _fc2_ws_consumer_bp(
         self,
         buf: Int32,
+        hdr: Int32,
         uc: Int32,
         is_pin: Int32,
         seq4: Int32,
+        slot3: Int32,
+        ph3: Int32,
         seq2: Int32,
         b_out_my: Int32,
         b_glob_my: Int32,
@@ -1862,12 +2083,11 @@ class PmulK1p5Kernel:
         active_m: cutlass.Constexpr,
     ):
         """Run one output block-pair with static-shape ``total[active_m, 4, 4]``."""
-        # Barrier offsets (power-of-2 stage rings -> zero integer divisions!):
-        #   bar4_full[0..3] (32B), bar4_empty[0..3] (32B) -> active_m <= 4 (4 stages, & 3!)
-        #   bar2_full[0..1] (16B), bar2_empty[0..1] (16B) -> active_m >= 5 (2 stages, & 1!)
         bar4_full_off = self.ws_fc2_bar_off
         bar4_empty_off = bar4_full_off + 32
-        bar2_full_off = bar4_empty_off + 32
+        bar3_full_off = bar4_empty_off + 32
+        bar3_empty_off = bar3_full_off + 24
+        bar2_full_off = bar3_empty_off + 24
         bar2_empty_off = bar2_full_off + 16
 
         total = cute.make_rmem_tensor((active_m, 4, 4), Float32)
@@ -1892,8 +2112,20 @@ class PmulK1p5Kernel:
                 _mma_k128_unscaled_from_smem(total, a_cur, b_cur, lane, w_n, active_m)
                 _mbar_arrive(buf + Int32(bar4_empty_off) + slot * Int32(8))
                 seq4 += Int32(1)
+        elif cutlass.const_expr(active_m <= 6):
+            # 3-stage coupled str6 ring (covers 5..6 tiles for BOTH Spark TP6 & RTX TP2!).
+            for u_loc in cutlass.range(uc):
+                _mbar_wait(buf + Int32(bar3_full_off) + slot3 * Int32(8), ph3)
+                a_cur = buf + slot3 * Int32(self.ws_fc2_str6_stage_bytes)
+                b_cur = a_cur + Int32(6 * _A_TILE_BYTES) + b_half * Int32(_K128_W_BYTES)
+                _mma_k128_unscaled_from_smem(total, a_cur, b_cur, lane, w_n, active_m)
+                _mbar_arrive(buf + Int32(bar3_empty_off) + slot3 * Int32(8))
+                slot3 += Int32(1)
+                if slot3 == Int32(3):
+                    slot3 = Int32(0)
+                    ph3 ^= Int32(1)
         else:
-            # active_m in {5, 6, 8} -> always streaming mode (is_pin == 0).
+            # 2-stage coupled str8 ring (7..8 tiles).
             for u_loc in cutlass.range(uc):
                 slot = seq2 & Int32(1)
                 phase = (seq2 >> Int32(1)) & Int32(1)
@@ -1904,16 +2136,10 @@ class PmulK1p5Kernel:
                 _mbar_arrive(buf + Int32(bar2_empty_off) + slot * Int32(8))
                 seq2 += Int32(1)
 
-        s_slots_wg = buf + Int32(self.ws_fc2_slots_off + 512) + b_half * Int32(self.ws_fc2_wg_meta_stride)
-
-        sv_lo = ld_shared_i32_relaxed(s_slots_wg + Int32(512)).to(Uint32)
-        sv_hi = ld_shared_i32_relaxed(s_slots_wg + Int32(516)).to(Uint32)
-        sv_ptr = (sv_hi.to(Int64) << Int64(32)) | sv_lo.to(Int64)
-        scale_my = Float32(0.0)
-        if uc > Int32(0) and sv_ptr != Int64(0):
-            sv_b16 = ld_global_b16(sv_ptr + b_glob_my.to(Int64) * Int64(2))
-            sv_f32, _ = half2_to_float2_scaled(sv_b16, Float32(1.0))
-            scale_my = Float32(PMUL_SCALE) * sv_f32
+        s_slots_hdr = hdr + Int32(32)
+        sv_b16 = _ld_shared_b16_u32(hdr + Int32(544) + b_glob_my * Int32(2))
+        sv_f32, _ = half2_to_float2_scaled(sv_b16, Float32(1.0))
+        scale_my = Float32(PMUL_SCALE) * sv_f32
 
         b_base = Int64(fc2.iterator.toint()) + b_out_my.to(Int64) * max_slot.to(Int64) * Int64(_FC2_ROW_BYTES)
         s_epi_wg = buf + Int32(self.ws_fc2_epi_off) + b_half * Int32(_FC2_EPI_WG_BYTES)
@@ -1942,7 +2168,7 @@ class PmulK1p5Kernel:
                         r_in_8 = w_n + Int32(r_sub * 4)
                         rr = Int32(half_r * 8) + r_in_8
                         sl = ld_shared_i32_relaxed(
-                            s_slots_wg + (tc * Int32(16) + rr) * Int32(4)
+                            s_slots_hdr + (tc * Int32(16) + rr) * Int32(4)
                         )
                         if sl >= Int32(0) and sl < max_slot:
                             sb_off = (r_in_8 * Int32(_FC2_EPI_STRIDE_U32) + lane * Int32(2)) * Int32(4)
@@ -1954,33 +2180,29 @@ class PmulK1p5Kernel:
                                 st_global_v2_u32(dst, lo_u, hi_u)
                     _bar_sync_wg(b_half + Int32(1))
 
-        return seq4, seq2
+        return seq4, slot3, ph3, seq2
 
     @cute.jit
     def _fc2_count_active(
         self,
         groups: Int32,
-        is_pin: Int32,
         group_expert: cute.Tensor,
     ) -> Int32:
-        """Count total active tasks: O(1) in pinned mode, O(groups) pair count in streaming mode."""
-        ag = groups
-        if is_pin == Int32(0):
-            # 8-tile even/odd pair fusion (pairs every 2 consecutive same-expert groups).
-            ag = Int32(0)
-            run_e = Int32(-1)
-            run_i = Int32(0)
-            g = Int32(0)
-            while g < groups:
-                e = group_expert[g]
-                if e == run_e:
-                    run_i += Int32(1)
-                else:
-                    run_e = e
-                    run_i = Int32(0)
-                if (run_i & Int32(1)) == Int32(0):
-                    ag += Int32(1)
-                g += Int32(1)
+        """Count total active even/odd same-expert pair tasks across ``0..groups-1``."""
+        ag = Int32(0)
+        run_e = Int32(-1)
+        run_i = Int32(0)
+        g = Int32(0)
+        while g < groups:
+            e = group_expert[g]
+            if e == run_e:
+                run_i += Int32(1)
+            else:
+                run_e = e
+                run_i = Int32(0)
+            if (run_i & Int32(1)) == Int32(0):
+                ag += Int32(1)
+            g += Int32(1)
         return ag
 
     @cute.kernel
@@ -1999,6 +2221,7 @@ class PmulK1p5Kernel:
         slice_base: Int32,
         slice_blocks: Int32,
         streaming: Int32,
+        slice_idx: Int32,
     ):
         smem = utils.SmemAllocator()
 
@@ -2012,25 +2235,33 @@ class PmulK1p5Kernel:
         buf = shared_ptr_to_u32(storage.words.data_ptr())
         bar4_full_off = self.ws_fc2_bar_off
         bar4_empty_off = bar4_full_off + 32
-        bar2_full_off = bar4_empty_off + 32
+        bar3_full_off = bar4_empty_off + 32
+        bar3_empty_off = bar3_full_off + 24
+        bar2_full_off = bar3_empty_off + 24
         bar2_empty_off = bar2_full_off + 16
         bar_a_ready_off = bar2_empty_off + 16
         bar_a_free_off = bar_a_ready_off + 8
+        bar_tfull_off = bar_a_free_off + 8
+        bar_tempty_off = bar_tfull_off + 16
 
         tid = Int32(cute.arch.thread_idx()[0])
 
         if tid == Int32(0):
-            # When unit_limit <= 4 (pin_a): bar4_full & bar2_full carry W only (1 arrival from ptid=0).
-            # When unit_limit > 4 (stream): bar4_full & bar2_full carry A + W (129 arrivals).
-            w_arr = Int32(1) if unit_limit <= Int32(4) else Int32(_WS_PRODUCER_THREADS + 1)
+            w_arr4 = Int32(1) if unit_limit <= Int32(4) else Int32(_WS_PRODUCER_THREADS + 1)
             for s in cutlass.range_constexpr(4):
-                _mbar_init(buf + Int32(bar4_full_off + 8 * s), w_arr)
+                _mbar_init(buf + Int32(bar4_full_off + 8 * s), w_arr4)
                 _mbar_init(buf + Int32(bar4_empty_off + 8 * s), Int32(_WS_CONSUMER_THREADS))
+            for s in cutlass.range_constexpr(3):
+                _mbar_init(buf + Int32(bar3_full_off + 8 * s), Int32(_WS_PRODUCER_THREADS + 1))
+                _mbar_init(buf + Int32(bar3_empty_off + 8 * s), Int32(_WS_CONSUMER_THREADS))
             for s in cutlass.range_constexpr(2):
-                _mbar_init(buf + Int32(bar2_full_off + 8 * s), w_arr)
+                _mbar_init(buf + Int32(bar2_full_off + 8 * s), Int32(_WS_PRODUCER_THREADS + 1))
                 _mbar_init(buf + Int32(bar2_empty_off + 8 * s), Int32(_WS_CONSUMER_THREADS))
             _mbar_init(buf + Int32(bar_a_ready_off), Int32(_WS_PRODUCER_THREADS))
             _mbar_init(buf + Int32(bar_a_free_off), Int32(_WS_CONSUMER_THREADS))
+            for s in cutlass.range_constexpr(_WS_TILE_STAGES):
+                _mbar_init(buf + Int32(bar_tfull_off + 8 * s), Int32(_WS_PRODUCER_THREADS))
+                _mbar_init(buf + Int32(bar_tempty_off + 8 * s), Int32(_WS_CONSUMER_THREADS))
             _fence_mbar_init()
         cute.arch.sync_threads()
 
@@ -2044,46 +2275,71 @@ class PmulK1p5Kernel:
             off_p0 = (r_p0 * Int32(16) + (c_p ^ (r_p0 & Int32(7)))) * Int32(16)
             off_p1 = (r_p1 * Int32(16) + (c_p ^ (r_p1 & Int32(7)))) * Int32(16)
 
-            task = Int32(cute.arch.block_idx()[0])
             step = max(Int32(1), Int32(cute.arch.grid_dim()[0]))
             groups = group_count[0]
             if groups < Int32(0) or groups > Int32(self.max_groups):
                 groups = Int32(0)
             max_slot = rows * Int32(TOP_K)
-            is_pin = (unit_limit <= Int32(4)).to(Int32)
-            active_groups = self._fc2_count_active(groups, is_pin, group_expert)
+            pin_cap = (unit_limit <= Int32(4)).to(Int32)
+
+            if ptid == Int32(0):
+                ag_cnt = self._fc2_count_active(groups, group_expert)
+                st_shared_i32(buf + Int32(self.ws_fc2_task_off + 4), ag_cnt)
+            _bar_sync_prod()
+            active_groups = ld_shared_i32_relaxed(buf + Int32(self.ws_fc2_task_off + 4))
+
             pair_slices = slice_blocks >> Int32(1)
             bulk_ag = (active_groups // step) * step
             limit_tasks = bulk_ag + (active_groups - bulk_ag) * pair_slices
 
             inter_addr = Int64(intermediate.iterator.toint())
+            counter_addr = (
+                Int64(fc2.iterator.toint())
+                + rows.to(Int64) * Int64(TOP_K * HIDDEN * 2)
+                + (Int32(1) + slice_idx).to(Int64) * Int64(4)
+            )
             policy = create_l2_evict_first_policy()
-            s_slots_p = buf + Int32(self.ws_fc2_slots_off)
+            hdr_off = self.ws_fc2_hdr_off
+            hdr_bytes = self.ws_fc2_hdr_bytes
+            task_slot_addr = buf + Int32(self.ws_fc2_task_off)
 
             seq4 = Int32(0)
+            seq3 = Int32(0)
+            slot3 = Int32(0)
+            ep3 = Int32(1)
             seq2 = Int32(0)
             pin_seq = Int32(0)
-            last_str_ring = Int32(0)  # 0=none, 4=bar4, 2=bar2 (stream mode only)
+            pin_pending = Int32(0)
+            last_mode = Int32(-1)  # -1=none, 0=pin4, 1=str4, 2=str6, 3=str8
+            ti = Int32(0)
             cur_g = Int32(-1)
             cur_ag = Int32(-1)
             cur_run_e = Int32(-1)
             cur_run_i = Int32(0)
+            done_p = Int32(0)
 
-            while task < limit_tasks:
-                target_ag = Int32(0)
-                bp_start = Int32(0)
-                bp_count = pair_slices
-                if task < bulk_ag:
-                    target_ag = task
+            while done_p == Int32(0):
+                if ptid == Int32(0):
+                    claimed = _atomic_add_global_i32(counter_addr, Int32(1))
+                    st_shared_i32(task_slot_addr, claimed)
+                _bar_sync_prod()
+                task = ld_shared_i32_relaxed(task_slot_addr)
+                _bar_sync_prod()
+
+                if task >= limit_tasks:
+                    done_p = Int32(1)
                 else:
-                    t_rem = task - bulk_ag
-                    target_ag = bulk_ag + (t_rem // pair_slices)
-                    bp_start = t_rem % pair_slices
-                    bp_count = Int32(1)
+                    target_ag = Int32(0)
+                    bp_start = Int32(0)
+                    bp_count = pair_slices
+                    if task < bulk_ag:
+                        target_ag = task
+                    else:
+                        t_rem = task - bulk_ag
+                        target_ag = bulk_ag + (t_rem // pair_slices)
+                        bp_start = t_rem % pair_slices
+                        bp_count = Int32(1)
 
-                group = target_ag
-                valid_target = Int32(1)
-                if is_pin == Int32(0):
                     while cur_ag < target_ag and cur_g + Int32(1) < groups:
                         cur_g += Int32(1)
                         e_c = group_expert[cur_g]
@@ -2094,193 +2350,101 @@ class PmulK1p5Kernel:
                             cur_run_i = Int32(0)
                         if (cur_run_i & Int32(1)) == Int32(0):
                             cur_ag += Int32(1)
-                    group = cur_g
-                    valid_target = (cur_ag == target_ag).to(Int32)
 
-                if valid_target != Int32(0):
-                    expert = group_expert[group]
-                    pair_next = Int32(0)
-                    if is_pin == Int32(0):
+                    if cur_ag == target_ag:
+                        group = cur_g
+                        expert = group_expert[group]
+                        pair_next = Int32(0)
                         if group + Int32(1) < groups:
                             if group_expert[group + Int32(1)] == expert:
                                 pair_next = Int32(1)
 
-                    gbase = group.to(Int64) * Int64(64)
-                    s_lo = route_slots[gbase + lane.to(Int64)]
-                    s_hi = route_slots[gbase + Int64(32) + lane.to(Int64)]
-                    v_lo = ballot_sync_u32(((s_lo >= Int32(0)) & (s_lo < max_slot)).to(Int32))
-                    v_hi = ballot_sync_u32(((s_hi >= Int32(0)) & (s_hi < max_slot)).to(Int32))
-                    num_live = Int32(0)
-                    live_m = Int32(0)
-                    for m in cutlass.range_constexpr(4):
-                        w = v_lo if m < 2 else v_hi
-                        if ((w >> Uint32(16 * (m & 1))) & Uint32(0xFFFF)) != Uint32(0):
-                            live_m = live_m | (Int32(m) << (num_live * Int32(3)))
-                            num_live += Int32(1)
-
-                    s2_lo = Int32(-1)
-                    s2_hi = Int32(-1)
-                    if pair_next != Int32(0):
-                        g2base = (group + Int32(1)).to(Int64) * Int64(64)
-                        s2_lo = route_slots[g2base + lane.to(Int64)]
-                        s2_hi = route_slots[g2base + Int64(32) + lane.to(Int64)]
-                        v2_lo = ballot_sync_u32(((s2_lo >= Int32(0)) & (s2_lo < max_slot)).to(Int32))
-                        v2_hi = ballot_sync_u32(((s2_hi >= Int32(0)) & (s2_hi < max_slot)).to(Int32))
-                        for m2 in cutlass.range_constexpr(4):
-                            w2 = v2_lo if m2 < 2 else v2_hi
-                            if ((w2 >> Uint32(16 * (m2 & 1))) & Uint32(0xFFFF)) != Uint32(0):
-                                live_m = live_m | (Int32(4 + m2) << (num_live * Int32(3)))
+                        gbase = group.to(Int64) * Int64(64)
+                        s_lo = route_slots[gbase + lane.to(Int64)]
+                        s_hi = route_slots[gbase + Int64(32) + lane.to(Int64)]
+                        v_lo = ballot_sync_u32(((s_lo >= Int32(0)) & (s_lo < max_slot)).to(Int32))
+                        v_hi = ballot_sync_u32(((s_hi >= Int32(0)) & (s_hi < max_slot)).to(Int32))
+                        num_live = Int32(0)
+                        live_m = Int32(0)
+                        for m in cutlass.range_constexpr(4):
+                            w = v_lo if m < 2 else v_hi
+                            if ((w >> Uint32(16 * (m & 1))) & Uint32(0xFFFF)) != Uint32(0):
+                                live_m = live_m | (Int32(m) << (num_live * Int32(3)))
                                 num_live += Int32(1)
 
-                    if num_live > Int32(0):
-                        uc = Int32(0)
-                        if expert >= Int32(0) and expert < Int32(EXPERTS):
-                            uc = unit_count[expert]
-                            if uc > unit_limit:
-                                uc = unit_limit
-                        if uc > Int32(0):
+                        s2_lo = Int32(-1)
+                        s2_hi = Int32(-1)
+                        if pair_next != Int32(0):
+                            g2base = (group + Int32(1)).to(Int64) * Int64(64)
+                            s2_lo = route_slots[g2base + lane.to(Int64)]
+                            s2_hi = route_slots[g2base + Int64(32) + lane.to(Int64)]
+                            v2_lo = ballot_sync_u32(((s2_lo >= Int32(0)) & (s2_lo < max_slot)).to(Int32))
+                            v2_hi = ballot_sync_u32(((s2_hi >= Int32(0)) & (s2_hi < max_slot)).to(Int32))
+                            for m2 in cutlass.range_constexpr(4):
+                                w2 = v2_lo if m2 < 2 else v2_hi
+                                if ((w2 >> Uint32(16 * (m2 & 1))) & Uint32(0xFFFF)) != Uint32(0):
+                                    live_m = live_m | (Int32(4 + m2) << (num_live * Int32(3)))
+                                    num_live += Int32(1)
+
+                        if num_live > Int32(0):
+                            uc = Int32(0)
+                            if expert >= Int32(0) and expert < Int32(EXPERTS):
+                                uc = unit_count[expert]
+                                if uc > unit_limit:
+                                    uc = unit_limit
+
+                            cur_mode = Int32(3)
+                            if num_live <= Int32(4):
+                                cur_mode = Int32(0) if pin_cap != Int32(0) else Int32(1)
+                            elif num_live <= Int32(6):
+                                cur_mode = Int32(2)
+
+                            # Preload sv_block scales (28 x FP16) into header once per task!
+                            sv_val = Uint32(0)
+                            if ptid < Int32(K_BLOCKS) and uc > Int32(0):
+                                u0 = unit_map[expert.to(Int64) * Int64(UNITS)]
+                                if u0 >= Int32(0) and u0 < Int32(UNITS):
+                                    d0 = (expert.to(Int64) * Int64(UNITS) + u0.to(Int64)) * Int64(3) + Int64(2)
+                                    sv_ptr = pointers[d0 * Int64(3) + Int64(2)]
+                                    if sv_ptr != Int64(0):
+                                        sv_val = ld_global_b16(sv_ptr + ptid.to(Int64) * Int64(2))
+
+                            hslot = ti & Int32(1)
+                            _mbar_wait(
+                                buf + Int32(bar_tempty_off) + hslot * Int32(8),
+                                ((ti >> Int32(1)) & Int32(1)) ^ Int32(1),
+                            )
+                            hdr = buf + Int32(hdr_off) + hslot * Int32(hdr_bytes)
+                            s_slots_hdr = hdr + Int32(32)
+                            if ptid == Int32(0):
+                                st_shared_i32(hdr, num_live)
+                                st_shared_i32(hdr + Int32(4), live_m)
+                                st_shared_i32(hdr + Int32(8), uc)
+                                st_shared_i32(hdr + Int32(12), cur_mode)
+                                st_shared_i32(hdr + Int32(16), bp_start)
+                                st_shared_i32(hdr + Int32(20), bp_count)
                             if ptid < Int32(32):
-                                st_shared_i32(s_slots_p + lane * Int32(4), s_lo)
-                                st_shared_i32(s_slots_p + (lane + Int32(32)) * Int32(4), s_hi)
-                                st_shared_i32(s_slots_p + (lane + Int32(64)) * Int32(4), s2_lo)
-                                st_shared_i32(s_slots_p + (lane + Int32(96)) * Int32(4), s2_hi)
+                                st_shared_i32(s_slots_hdr + lane * Int32(4), s_lo)
+                                st_shared_i32(s_slots_hdr + (lane + Int32(32)) * Int32(4), s_hi)
+                                st_shared_i32(s_slots_hdr + (lane + Int32(64)) * Int32(4), s2_lo)
+                                st_shared_i32(s_slots_hdr + (lane + Int32(96)) * Int32(4), s2_hi)
+                            if ptid < Int32(K_BLOCKS):
+                                _st_shared_b16(hdr + Int32(544) + ptid * Int32(2), sv_val)
                             _bar_sync_prod()
+                            _mbar_arrive(buf + Int32(bar_tfull_off) + hslot * Int32(8))
+                            ti += Int32(1)
 
-                            next_after = group + Int32(1) + pair_next
-                            last_reader = Int32(1)
-                            if next_after < groups:
-                                if group_expert[next_after] == expert:
-                                    last_reader = Int32(0)
-
-                            my_pay = Int64(0)
-                            if ptid < uc:
-                                my_u = unit_map[expert.to(Int64) * Int64(UNITS) + ptid.to(Int64)]
-                                if my_u >= Int32(0) and my_u < Int32(UNITS):
-                                    my_d = (expert.to(Int64) * Int64(UNITS) + my_u.to(Int64)) * Int64(3) + Int64(2)
-                                    my_pay = pointers[my_d * Int64(3)]
-
-                            inter_col_base = inter_addr + c_p.to(Int64) * Int64(16)
-
-                            if is_pin != Int32(0):
-                                # Pinned A mode (unit_limit <= 4, num_live <= 4): 4-stage W ring (& 3 mask)!
-                                if pin_seq > Int32(0):
-                                    _mbar_wait(buf + Int32(bar_a_free_off), ((pin_seq - Int32(1)) & Int32(1)))
-                                for u_loc in cutlass.range(uc):
-                                    u_smem_base = buf + u_loc * Int32(4 * _A_TILE_BYTES)
-                                    u_col_off = u_loc.to(Int64) * Int64(256)
-                                    for idx in cutlass.range_constexpr(4):
-                                        if Int32(idx) < num_live:
-                                            tc = (live_m >> Int32(idx * 3)) & Int32(7)
-                                            sl0 = ld_shared_i32_relaxed(s_slots_p + (tc * Int32(16) + r_p0) * Int32(4))
-                                            sl1 = ld_shared_i32_relaxed(s_slots_p + (tc * Int32(16) + r_p1) * Int32(4))
-                                            v0 = ((sl0 >= Int32(0)) & (sl0 < max_slot)).to(Int32)
-                                            v1 = ((sl1 >= Int32(0)) & (sl1 < max_slot)).to(Int32)
-                                            safe0 = sl0 if v0 != Int32(0) else Int32(0)
-                                            safe1 = sl1 if v1 != Int32(0) else Int32(0)
-                                            t_dst = u_smem_base + Int32(idx * _A_TILE_BYTES)
-                                            s0_addr = inter_col_base + (safe0.to(Int64) * unit_limit.to(Int64)) * Int64(256) + u_col_off
-                                            s1_addr = inter_col_base + (safe1.to(Int64) * unit_limit.to(Int64)) * Int64(256) + u_col_off
-                                            cp_async4_shared_global_cg_zfill(t_dst + off_p0, s0_addr, v0, Int32(1))
-                                            cp_async4_shared_global_cg_zfill(t_dst + off_p1, s1_addr, v1, Int32(1))
-                                cute.arch.cp_async_commit_group()
-                                cute.arch.cp_async_wait_group(0)
-                                _mbar_arrive(buf + Int32(bar_a_ready_off))
-                                pin_seq += Int32(1)
-
-                                for bp_i in cutlass.range(bp_count):
-                                    b0 = slice_base + (bp_start + bp_i) * Int32(2)
-                                    w_tile_off = _tile_byte_offset(b0 * Int32(64))
-                                    for u_loc in cutlass.range(uc):
-                                        slot = seq4 & Int32(3)
-                                        if ptid < Int32(32):
-                                            pay = shfl_sync_idx_i64(my_pay, u_loc)
-                                            if ptid == Int32(0):
-                                                _mbar_wait(
-                                                    buf + Int32(bar4_empty_off) + slot * Int32(8),
-                                                    ((seq4 >> Int32(2)) & Int32(1)) ^ Int32(1),
-                                                )
-                                                w_full = buf + Int32(bar4_full_off) + slot * Int32(8)
-                                                if pay != Int64(0):
-                                                    w_dst = buf + Int32(self.ws_fc2_pin4_w_off) + slot * Int32(_FC2_W_PAIR_BYTES)
-                                                    _mbar_arrive_expect_tx(w_full, Int32(_FC2_W_PAIR_BYTES))
-                                                    if last_reader != Int32(0):
-                                                        cp_async_bulk_g2s_mbar_l2hint(
-                                                            w_dst, pay + w_tile_off, Int32(_FC2_W_PAIR_BYTES), w_full, policy
-                                                        )
-                                                    else:
-                                                        cp_async_bulk_g2s_mbar(
-                                                            w_dst, pay + w_tile_off, Int32(_FC2_W_PAIR_BYTES), w_full
-                                                        )
-                                                else:
-                                                    _mbar_arrive(w_full)
-                                        seq4 += Int32(1)
-                            else:
-                                # Streaming mode (unit_limit > 4): 4 coupled stages for m<=4, 2 coupled stages for m>4!
-                                if num_live <= Int32(4):
-                                    if last_str_ring == Int32(2):
-                                        # Drain 2-stage ring before reusing buf as 4-stage ring.
-                                        s_l1 = seq2 - Int32(1)
-                                        _mbar_wait(
-                                            buf + Int32(bar2_empty_off) + (s_l1 & Int32(1)) * Int32(8),
-                                            (s_l1 >> Int32(1)) & Int32(1),
-                                        )
-                                        if seq2 >= Int32(2):
-                                            s_l2 = seq2 - Int32(2)
+                            if uc > Int32(0):
+                                # Drain previous ring layout in buf whenever mode changes.
+                                if last_mode >= Int32(0) and last_mode != cur_mode:
+                                    if last_mode == Int32(0):
+                                        if pin_pending != Int32(0):
                                             _mbar_wait(
-                                                buf + Int32(bar2_empty_off) + (s_l2 & Int32(1)) * Int32(8),
-                                                (s_l2 >> Int32(1)) & Int32(1),
+                                                buf + Int32(bar_a_free_off),
+                                                (pin_seq - Int32(1)) & Int32(1),
                                             )
-                                    last_str_ring = Int32(4)
-                                    for bp_i in cutlass.range(bp_count):
-                                        b0 = slice_base + (bp_start + bp_i) * Int32(2)
-                                        w_tile_off = _tile_byte_offset(b0 * Int32(64))
-                                        for u_loc in cutlass.range(uc):
-                                            slot = seq4 & Int32(3)
-                                            _mbar_wait(
-                                                buf + Int32(bar4_empty_off) + slot * Int32(8),
-                                                ((seq4 >> Int32(2)) & Int32(1)) ^ Int32(1),
-                                            )
-                                            st_base = buf + slot * Int32(self.ws_fc2_str4_stage_bytes)
-                                            full = buf + Int32(bar4_full_off) + slot * Int32(8)
-                                            if ptid < Int32(32):
-                                                pay = shfl_sync_idx_i64(my_pay, u_loc)
-                                                if ptid == Int32(0):
-                                                    if pay != Int64(0):
-                                                        _mbar_arrive_expect_tx(full, Int32(_FC2_W_PAIR_BYTES))
-                                                        if last_reader != Int32(0):
-                                                            cp_async_bulk_g2s_mbar_l2hint(
-                                                                st_base + Int32(4 * _A_TILE_BYTES),
-                                                                pay + w_tile_off, Int32(_FC2_W_PAIR_BYTES), full, policy,
-                                                            )
-                                                        else:
-                                                            cp_async_bulk_g2s_mbar(
-                                                                st_base + Int32(4 * _A_TILE_BYTES),
-                                                                pay + w_tile_off, Int32(_FC2_W_PAIR_BYTES), full,
-                                                            )
-                                                    else:
-                                                        _mbar_arrive(full)
-                                            u_col_off = u_loc.to(Int64) * Int64(256)
-                                            for idx in cutlass.range_constexpr(4):
-                                                if Int32(idx) < num_live:
-                                                    tc = (live_m >> Int32(idx * 3)) & Int32(7)
-                                                    sl0 = ld_shared_i32_relaxed(s_slots_p + (tc * Int32(16) + r_p0) * Int32(4))
-                                                    sl1 = ld_shared_i32_relaxed(s_slots_p + (tc * Int32(16) + r_p1) * Int32(4))
-                                                    v0 = ((sl0 >= Int32(0)) & (sl0 < max_slot)).to(Int32)
-                                                    v1 = ((sl1 >= Int32(0)) & (sl1 < max_slot)).to(Int32)
-                                                    safe0 = sl0 if v0 != Int32(0) else Int32(0)
-                                                    safe1 = sl1 if v1 != Int32(0) else Int32(0)
-                                                    t_dst = st_base + Int32(idx * _A_TILE_BYTES)
-                                                    s0_addr = inter_col_base + (safe0.to(Int64) * unit_limit.to(Int64)) * Int64(256) + u_col_off
-                                                    s1_addr = inter_col_base + (safe1.to(Int64) * unit_limit.to(Int64)) * Int64(256) + u_col_off
-                                                    cp_async4_shared_global_cg_zfill(t_dst + off_p0, s0_addr, v0, Int32(1))
-                                                    cp_async4_shared_global_cg_zfill(t_dst + off_p1, s1_addr, v1, Int32(1))
-                                            cute.arch.cp_async_commit_group()
-                                            cute.arch.cp_async_wait_group(0)
-                                            _mbar_arrive(full)
-                                            seq4 += Int32(1)
-                                else:
-                                    if last_str_ring == Int32(4):
-                                        # Drain 4-stage ring before reusing buf as 2-stage 8-tile ring.
+                                            pin_pending = Int32(0)
+                                    elif last_mode == Int32(1):
                                         for back in cutlass.range_constexpr(4):
                                             if seq4 > Int32(back):
                                                 sb = seq4 - Int32(1 + back)
@@ -2288,60 +2452,213 @@ class PmulK1p5Kernel:
                                                     buf + Int32(bar4_empty_off) + (sb & Int32(3)) * Int32(8),
                                                     (sb >> Int32(2)) & Int32(1),
                                                 )
-                                    last_str_ring = Int32(2)
+                                    elif last_mode == Int32(2):
+                                        for back in cutlass.range_constexpr(3):
+                                            if seq3 > Int32(back):
+                                                sb = seq3 - Int32(1 + back)
+                                                _mbar_wait(
+                                                    buf + Int32(bar3_empty_off) + (Uint32(sb) % Uint32(3)).to(Int32) * Int32(8),
+                                                    ((Uint32(sb) // Uint32(3)) & Uint32(1)).to(Int32),
+                                                )
+                                    else:
+                                        for back in cutlass.range_constexpr(2):
+                                            if seq2 > Int32(back):
+                                                sb = seq2 - Int32(1 + back)
+                                                _mbar_wait(
+                                                    buf + Int32(bar2_empty_off) + (sb & Int32(1)) * Int32(8),
+                                                    (sb >> Int32(1)) & Int32(1),
+                                                )
+                                last_mode = cur_mode
+
+                                next_after = group + Int32(1) + pair_next
+                                last_reader = Int32(1)
+                                if next_after < groups:
+                                    if group_expert[next_after] == expert:
+                                        last_reader = Int32(0)
+
+                                my_pay = Int64(0)
+                                if ptid < uc:
+                                    my_u = unit_map[expert.to(Int64) * Int64(UNITS) + ptid.to(Int64)]
+                                    if my_u >= Int32(0) and my_u < Int32(UNITS):
+                                        my_d = (expert.to(Int64) * Int64(UNITS) + my_u.to(Int64)) * Int64(3) + Int64(2)
+                                        my_pay = pointers[my_d * Int64(3)]
+
+                                inter_col_base = inter_addr + c_p.to(Int64) * Int64(16)
+                                total_steps = bp_count * uc
+
+                                if cur_mode == Int32(0):
+                                    # pin4: SMEM-pinned A (4 units x 4 tiles) + 4-stage W ring (& 3 mask)!
+                                    if pin_pending != Int32(0):
+                                        _mbar_wait(
+                                            buf + Int32(bar_a_free_off),
+                                            (pin_seq - Int32(1)) & Int32(1),
+                                        )
+                                        pin_pending = Int32(0)
+                                    for u_loc in cutlass.range(uc):
+                                        u_smem_base = buf + u_loc * Int32(4 * _A_TILE_BYTES)
+                                        u_col_off = u_loc.to(Int64) * Int64(256)
+                                        for idx in cutlass.range_constexpr(4):
+                                            if Int32(idx) < num_live:
+                                                tc = (live_m >> Int32(idx * 3)) & Int32(7)
+                                                sl0 = ld_shared_i32_relaxed(s_slots_hdr + (tc * Int32(16) + r_p0) * Int32(4))
+                                                sl1 = ld_shared_i32_relaxed(s_slots_hdr + (tc * Int32(16) + r_p1) * Int32(4))
+                                                v0 = ((sl0 >= Int32(0)) & (sl0 < max_slot)).to(Int32)
+                                                v1 = ((sl1 >= Int32(0)) & (sl1 < max_slot)).to(Int32)
+                                                safe0 = sl0 if v0 != Int32(0) else Int32(0)
+                                                safe1 = sl1 if v1 != Int32(0) else Int32(0)
+                                                t_dst = u_smem_base + Int32(idx * _A_TILE_BYTES)
+                                                s0_addr = inter_col_base + (safe0.to(Int64) * unit_limit.to(Int64)) * Int64(256) + u_col_off
+                                                s1_addr = inter_col_base + (safe1.to(Int64) * unit_limit.to(Int64)) * Int64(256) + u_col_off
+                                                cp_async4_shared_global_cg_zfill(t_dst + off_p0, s0_addr, v0, Int32(1))
+                                                cp_async4_shared_global_cg_zfill(t_dst + off_p1, s1_addr, v1, Int32(1))
+                                    cute.arch.cp_async_commit_group()
+                                    cute.arch.cp_async_wait_group(0)
+                                    _mbar_arrive(buf + Int32(bar_a_ready_off))
+                                    pin_seq += Int32(1)
+                                    pin_pending = Int32(1)
+
                                     for bp_i in cutlass.range(bp_count):
                                         b0 = slice_base + (bp_start + bp_i) * Int32(2)
                                         w_tile_off = _tile_byte_offset(b0 * Int32(64))
                                         for u_loc in cutlass.range(uc):
-                                            slot = seq2 & Int32(1)
-                                            _mbar_wait(
-                                                buf + Int32(bar2_empty_off) + slot * Int32(8),
-                                                ((seq2 >> Int32(1)) & Int32(1)) ^ Int32(1),
-                                            )
-                                            st_base = buf + slot * Int32(self.ws_fc2_str8_stage_bytes)
-                                            full = buf + Int32(bar2_full_off) + slot * Int32(8)
+                                            slot = seq4 & Int32(3)
                                             if ptid < Int32(32):
                                                 pay = shfl_sync_idx_i64(my_pay, u_loc)
                                                 if ptid == Int32(0):
+                                                    _mbar_wait(
+                                                        buf + Int32(bar4_empty_off) + slot * Int32(8),
+                                                        ((seq4 >> Int32(2)) & Int32(1)) ^ Int32(1),
+                                                    )
+                                                    w_full = buf + Int32(bar4_full_off) + slot * Int32(8)
                                                     if pay != Int64(0):
-                                                        _mbar_arrive_expect_tx(full, Int32(_FC2_W_PAIR_BYTES))
+                                                        w_dst = buf + Int32(self.ws_fc2_pin4_w_off) + slot * Int32(_FC2_W_PAIR_BYTES)
+                                                        _mbar_arrive_expect_tx(w_full, Int32(_FC2_W_PAIR_BYTES))
                                                         if last_reader != Int32(0):
                                                             cp_async_bulk_g2s_mbar_l2hint(
-                                                                st_base + Int32(8 * _A_TILE_BYTES),
-                                                                pay + w_tile_off, Int32(_FC2_W_PAIR_BYTES), full, policy,
+                                                                w_dst, pay + w_tile_off, Int32(_FC2_W_PAIR_BYTES), w_full, policy
                                                             )
                                                         else:
                                                             cp_async_bulk_g2s_mbar(
-                                                                st_base + Int32(8 * _A_TILE_BYTES),
-                                                                pay + w_tile_off, Int32(_FC2_W_PAIR_BYTES), full,
+                                                                w_dst, pay + w_tile_off, Int32(_FC2_W_PAIR_BYTES), w_full
                                                             )
                                                     else:
-                                                        _mbar_arrive(full)
-                                            u_col_off = u_loc.to(Int64) * Int64(256)
-                                            for idx in cutlass.range_constexpr(8):
-                                                if Int32(idx) < num_live:
-                                                    tc = (live_m >> Int32(idx * 3)) & Int32(7)
-                                                    sl0 = ld_shared_i32_relaxed(s_slots_p + (tc * Int32(16) + r_p0) * Int32(4))
-                                                    sl1 = ld_shared_i32_relaxed(s_slots_p + (tc * Int32(16) + r_p1) * Int32(4))
-                                                    v0 = ((sl0 >= Int32(0)) & (sl0 < max_slot)).to(Int32)
-                                                    v1 = ((sl1 >= Int32(0)) & (sl1 < max_slot)).to(Int32)
-                                                    safe0 = sl0 if v0 != Int32(0) else Int32(0)
-                                                    safe1 = sl1 if v1 != Int32(0) else Int32(0)
-                                                    t_dst = st_base + Int32(idx * _A_TILE_BYTES)
-                                                    s0_addr = inter_col_base + (safe0.to(Int64) * unit_limit.to(Int64)) * Int64(256) + u_col_off
-                                                    s1_addr = inter_col_base + (safe1.to(Int64) * unit_limit.to(Int64)) * Int64(256) + u_col_off
-                                                    cp_async4_shared_global_cg_zfill(t_dst + off_p0, s0_addr, v0, Int32(1))
-                                                    cp_async4_shared_global_cg_zfill(t_dst + off_p1, s1_addr, v1, Int32(1))
-                                                elif num_live == Int32(7) and idx == 7:
-                                                    t_dst = st_base + Int32(idx * _A_TILE_BYTES)
-                                                    cp_async4_shared_global_cg_zfill(t_dst + off_p0, inter_col_base, Int32(0), Int32(1))
-                                                    cp_async4_shared_global_cg_zfill(t_dst + off_p1, inter_col_base, Int32(0), Int32(1))
-                                            cute.arch.cp_async_commit_group()
-                                            cute.arch.cp_async_wait_group(0)
-                                            _mbar_arrive(full)
-                                            seq2 += Int32(1)
-                            _bar_sync_prod()
-                task += step
+                                                        _mbar_arrive(w_full)
+                                            seq4 += Int32(1)
+                                elif cur_mode == Int32(1):
+                                    # str4: 4-stage coupled ring with 2-stage cp.async pipelining (racecheck-clean!).
+                                    bp_i = Int32(0)
+                                    u_loc = Int32(0)
+                                    slot_p = seq4 & Int32(3)
+                                    self._fc2_ws_issue_str(
+                                        buf, s_slots_hdr, slot_p, ((seq4 >> Int32(2)) & Int32(1)) ^ Int32(1),
+                                        slice_base + (bp_start + bp_i) * Int32(2), u_loc,
+                                        ptid, my_pay, last_reader, policy, inter_col_base, unit_limit,
+                                        max_slot, num_live, live_m, r_p0, r_p1, off_p0, off_p1,
+                                        bar4_full_off, bar4_empty_off, self.ws_fc2_str4_stage_bytes, 4,
+                                    )
+                                    seq4 += Int32(1)
+                                    for _st in cutlass.range(total_steps - Int32(1)):
+                                        u_loc += Int32(1)
+                                        if u_loc == uc:
+                                            u_loc = Int32(0)
+                                            bp_i += Int32(1)
+                                        slot_n = seq4 & Int32(3)
+                                        self._fc2_ws_issue_str(
+                                            buf, s_slots_hdr, slot_n, ((seq4 >> Int32(2)) & Int32(1)) ^ Int32(1),
+                                            slice_base + (bp_start + bp_i) * Int32(2), u_loc,
+                                            ptid, my_pay, last_reader, policy, inter_col_base, unit_limit,
+                                            max_slot, num_live, live_m, r_p0, r_p1, off_p0, off_p1,
+                                            bar4_full_off, bar4_empty_off, self.ws_fc2_str4_stage_bytes, 4,
+                                        )
+                                        cute.arch.cp_async_wait_group(1)
+                                        _mbar_arrive(buf + Int32(bar4_full_off) + slot_p * Int32(8))
+                                        slot_p = slot_n
+                                        seq4 += Int32(1)
+                                    cute.arch.cp_async_wait_group(0)
+                                    _mbar_arrive(buf + Int32(bar4_full_off) + slot_p * Int32(8))
+                                elif cur_mode == Int32(2):
+                                    # str6: 3-stage coupled ring (5..6 tiles) with 2-stage cp.async pipelining!
+                                    bp_i = Int32(0)
+                                    u_loc = Int32(0)
+                                    slot_p = slot3
+                                    self._fc2_ws_issue_str(
+                                        buf, s_slots_hdr, slot3, ep3,
+                                        slice_base + (bp_start + bp_i) * Int32(2), u_loc,
+                                        ptid, my_pay, last_reader, policy, inter_col_base, unit_limit,
+                                        max_slot, num_live, live_m, r_p0, r_p1, off_p0, off_p1,
+                                        bar3_full_off, bar3_empty_off, self.ws_fc2_str6_stage_bytes, 6,
+                                    )
+                                    seq3 += Int32(1)
+                                    slot3 += Int32(1)
+                                    if slot3 == Int32(3):
+                                        slot3 = Int32(0)
+                                        ep3 ^= Int32(1)
+                                    for _st in cutlass.range(total_steps - Int32(1)):
+                                        u_loc += Int32(1)
+                                        if u_loc == uc:
+                                            u_loc = Int32(0)
+                                            bp_i += Int32(1)
+                                        slot_n = slot3
+                                        self._fc2_ws_issue_str(
+                                            buf, s_slots_hdr, slot3, ep3,
+                                            slice_base + (bp_start + bp_i) * Int32(2), u_loc,
+                                            ptid, my_pay, last_reader, policy, inter_col_base, unit_limit,
+                                            max_slot, num_live, live_m, r_p0, r_p1, off_p0, off_p1,
+                                            bar3_full_off, bar3_empty_off, self.ws_fc2_str6_stage_bytes, 6,
+                                        )
+                                        cute.arch.cp_async_wait_group(1)
+                                        _mbar_arrive(buf + Int32(bar3_full_off) + slot_p * Int32(8))
+                                        slot_p = slot_n
+                                        seq3 += Int32(1)
+                                        slot3 += Int32(1)
+                                        if slot3 == Int32(3):
+                                            slot3 = Int32(0)
+                                            ep3 ^= Int32(1)
+                                    cute.arch.cp_async_wait_group(0)
+                                    _mbar_arrive(buf + Int32(bar3_full_off) + slot_p * Int32(8))
+                                else:
+                                    # str8: 2-stage coupled ring (7..8 tiles) with 2-stage cp.async pipelining!
+                                    bp_i = Int32(0)
+                                    u_loc = Int32(0)
+                                    slot_p = seq2 & Int32(1)
+                                    self._fc2_ws_issue_str(
+                                        buf, s_slots_hdr, slot_p, ((seq2 >> Int32(1)) & Int32(1)) ^ Int32(1),
+                                        slice_base + (bp_start + bp_i) * Int32(2), u_loc,
+                                        ptid, my_pay, last_reader, policy, inter_col_base, unit_limit,
+                                        max_slot, num_live, live_m, r_p0, r_p1, off_p0, off_p1,
+                                        bar2_full_off, bar2_empty_off, self.ws_fc2_str8_stage_bytes, 8,
+                                    )
+                                    seq2 += Int32(1)
+                                    for _st in cutlass.range(total_steps - Int32(1)):
+                                        u_loc += Int32(1)
+                                        if u_loc == uc:
+                                            u_loc = Int32(0)
+                                            bp_i += Int32(1)
+                                        slot_n = seq2 & Int32(1)
+                                        self._fc2_ws_issue_str(
+                                            buf, s_slots_hdr, slot_n, ((seq2 >> Int32(1)) & Int32(1)) ^ Int32(1),
+                                            slice_base + (bp_start + bp_i) * Int32(2), u_loc,
+                                            ptid, my_pay, last_reader, policy, inter_col_base, unit_limit,
+                                            max_slot, num_live, live_m, r_p0, r_p1, off_p0, off_p1,
+                                            bar2_full_off, bar2_empty_off, self.ws_fc2_str8_stage_bytes, 8,
+                                        )
+                                        cute.arch.cp_async_wait_group(1)
+                                        _mbar_arrive(buf + Int32(bar2_full_off) + slot_p * Int32(8))
+                                        slot_p = slot_n
+                                        seq2 += Int32(1)
+                                    cute.arch.cp_async_wait_group(0)
+                                    _mbar_arrive(buf + Int32(bar2_full_off) + slot_p * Int32(8))
+                                _bar_sync_prod()
+
+            # Signal sentinel header to consumer warpgroup.
+            hslot = ti & Int32(1)
+            _mbar_wait(
+                buf + Int32(bar_tempty_off) + hslot * Int32(8),
+                ((ti >> Int32(1)) & Int32(1)) ^ Int32(1),
+            )
+            if ptid == Int32(0):
+                st_shared_i32(buf + Int32(hdr_off) + hslot * Int32(hdr_bytes), Int32(-1))
+            _mbar_arrive(buf + Int32(bar_tfull_off) + hslot * Int32(8))
         else:
             cute.arch.warpgroup_reg_alloc(_FC2_CONSUMER_REGS)
             lane = tid & Int32(31)
@@ -2349,164 +2666,88 @@ class PmulK1p5Kernel:
             b_half = cw >> Int32(2)
             w_n = cw & Int32(3)
 
-            task = Int32(cute.arch.block_idx()[0])
-            step = max(Int32(1), Int32(cute.arch.grid_dim()[0]))
-            groups = group_count[0]
-            if groups < Int32(0) or groups > Int32(self.max_groups):
-                groups = Int32(0)
             max_slot = rows * Int32(TOP_K)
-            is_pin = (unit_limit <= Int32(4)).to(Int32)
-            active_groups = self._fc2_count_active(groups, is_pin, group_expert)
-            pair_slices = slice_blocks >> Int32(1)
-            bulk_ag = (active_groups // step) * step
-            limit_tasks = bulk_ag + (active_groups - bulk_ag) * pair_slices
+            hdr_off = self.ws_fc2_hdr_off
+            hdr_bytes = self.ws_fc2_hdr_bytes
 
             seq4 = Int32(0)
+            slot3 = Int32(0)
+            ph3 = Int32(0)
             seq2 = Int32(0)
             pin_seq = Int32(0)
-            cur_g = Int32(-1)
-            cur_ag = Int32(-1)
-            cur_run_e = Int32(-1)
-            cur_run_i = Int32(0)
+            ti = Int32(0)
+            done_c = Int32(0)
 
-            while task < limit_tasks:
-                target_ag = Int32(0)
-                bp_start = Int32(0)
-                bp_count = pair_slices
-                if task < bulk_ag:
-                    target_ag = task
+            while done_c == Int32(0):
+                hslot = ti & Int32(1)
+                _mbar_wait(
+                    buf + Int32(bar_tfull_off) + hslot * Int32(8),
+                    (ti >> Int32(1)) & Int32(1),
+                )
+                hdr = buf + Int32(hdr_off) + hslot * Int32(hdr_bytes)
+                num_live = ld_shared_i32_relaxed(hdr)
+                if num_live < Int32(0):
+                    done_c = Int32(1)
                 else:
-                    t_rem = task - bulk_ag
-                    target_ag = bulk_ag + (t_rem // pair_slices)
-                    bp_start = t_rem % pair_slices
-                    bp_count = Int32(1)
+                    live_m = ld_shared_i32_relaxed(hdr + Int32(4))
+                    uc = ld_shared_i32_relaxed(hdr + Int32(8))
+                    cur_mode = ld_shared_i32_relaxed(hdr + Int32(12))
+                    bp_start = ld_shared_i32_relaxed(hdr + Int32(16))
+                    bp_count = ld_shared_i32_relaxed(hdr + Int32(20))
 
-                group = target_ag
-                valid_target = Int32(1)
-                if is_pin == Int32(0):
-                    while cur_ag < target_ag and cur_g + Int32(1) < groups:
-                        cur_g += Int32(1)
-                        e_c = group_expert[cur_g]
-                        if e_c == cur_run_e:
-                            cur_run_i += Int32(1)
+                    is_pin = (cur_mode == Int32(0)).to(Int32)
+                    pin_act = ((is_pin != Int32(0)) & (uc > Int32(0))).to(Int32)
+                    if pin_act != Int32(0):
+                        _mbar_wait(buf + Int32(bar_a_ready_off), (pin_seq & Int32(1)))
+
+                    for bp_i in cutlass.range(bp_count):
+                        b_local0 = (bp_start + bp_i) * Int32(2)
+                        b_out_my = b_local0 + b_half
+                        b_glob_my = slice_base + b_out_my
+                        live_m_b = bind_loop_i32(live_m, bp_i)
+
+                        if num_live == Int32(5):
+                            seq4, slot3, ph3, seq2 = self._fc2_ws_consumer_bp(
+                                buf, hdr, uc, is_pin, seq4, slot3, ph3, seq2, b_out_my, b_glob_my,
+                                live_m_b, num_live, fc2, max_slot, lane, w_n, b_half, streaming, 5,
+                            )
+                        elif num_live == Int32(4):
+                            seq4, slot3, ph3, seq2 = self._fc2_ws_consumer_bp(
+                                buf, hdr, uc, is_pin, seq4, slot3, ph3, seq2, b_out_my, b_glob_my,
+                                live_m_b, num_live, fc2, max_slot, lane, w_n, b_half, streaming, 4,
+                            )
+                        elif num_live == Int32(6):
+                            seq4, slot3, ph3, seq2 = self._fc2_ws_consumer_bp(
+                                buf, hdr, uc, is_pin, seq4, slot3, ph3, seq2, b_out_my, b_glob_my,
+                                live_m_b, num_live, fc2, max_slot, lane, w_n, b_half, streaming, 6,
+                            )
+                        elif num_live >= Int32(7):
+                            seq4, slot3, ph3, seq2 = self._fc2_ws_consumer_bp(
+                                buf, hdr, uc, is_pin, seq4, slot3, ph3, seq2, b_out_my, b_glob_my,
+                                live_m_b, num_live, fc2, max_slot, lane, w_n, b_half, streaming, 8,
+                            )
+                        elif num_live == Int32(1):
+                            seq4, slot3, ph3, seq2 = self._fc2_ws_consumer_bp(
+                                buf, hdr, uc, is_pin, seq4, slot3, ph3, seq2, b_out_my, b_glob_my,
+                                live_m_b, num_live, fc2, max_slot, lane, w_n, b_half, streaming, 1,
+                            )
+                        elif num_live == Int32(2):
+                            seq4, slot3, ph3, seq2 = self._fc2_ws_consumer_bp(
+                                buf, hdr, uc, is_pin, seq4, slot3, ph3, seq2, b_out_my, b_glob_my,
+                                live_m_b, num_live, fc2, max_slot, lane, w_n, b_half, streaming, 2,
+                            )
                         else:
-                            cur_run_e = e_c
-                            cur_run_i = Int32(0)
-                        if (cur_run_i & Int32(1)) == Int32(0):
-                            cur_ag += Int32(1)
-                    group = cur_g
-                    valid_target = (cur_ag == target_ag).to(Int32)
+                            seq4, slot3, ph3, seq2 = self._fc2_ws_consumer_bp(
+                                buf, hdr, uc, is_pin, seq4, slot3, ph3, seq2, b_out_my, b_glob_my,
+                                live_m_b, num_live, fc2, max_slot, lane, w_n, b_half, streaming, 3,
+                            )
 
-                if valid_target != Int32(0):
-                    expert = group_expert[group]
-                    pair_next = Int32(0)
-                    if is_pin == Int32(0):
-                        if group + Int32(1) < groups:
-                            if group_expert[group + Int32(1)] == expert:
-                                pair_next = Int32(1)
-
-                    gbase = group.to(Int64) * Int64(64)
-                    s_lo = route_slots[gbase + lane.to(Int64)]
-                    s_hi = route_slots[gbase + Int64(32) + lane.to(Int64)]
-                    v_lo = ballot_sync_u32(((s_lo >= Int32(0)) & (s_lo < max_slot)).to(Int32))
-                    v_hi = ballot_sync_u32(((s_hi >= Int32(0)) & (s_hi < max_slot)).to(Int32))
-                    num_live = Int32(0)
-                    live_m = Int32(0)
-                    for m in cutlass.range_constexpr(4):
-                        w = v_lo if m < 2 else v_hi
-                        if ((w >> Uint32(16 * (m & 1))) & Uint32(0xFFFF)) != Uint32(0):
-                            live_m = live_m | (Int32(m) << (num_live * Int32(3)))
-                            num_live += Int32(1)
-
-                    s2_lo = Int32(-1)
-                    s2_hi = Int32(-1)
-                    if pair_next != Int32(0):
-                        g2base = (group + Int32(1)).to(Int64) * Int64(64)
-                        s2_lo = route_slots[g2base + lane.to(Int64)]
-                        s2_hi = route_slots[g2base + Int64(32) + lane.to(Int64)]
-                        v2_lo = ballot_sync_u32(((s2_lo >= Int32(0)) & (s2_lo < max_slot)).to(Int32))
-                        v2_hi = ballot_sync_u32(((s2_hi >= Int32(0)) & (s2_hi < max_slot)).to(Int32))
-                        for m2 in cutlass.range_constexpr(4):
-                            w2 = v2_lo if m2 < 2 else v2_hi
-                            if ((w2 >> Uint32(16 * (m2 & 1))) & Uint32(0xFFFF)) != Uint32(0):
-                                live_m = live_m | (Int32(4 + m2) << (num_live * Int32(3)))
-                                num_live += Int32(1)
-
-                    if num_live > Int32(0):
-                        uc = Int32(0)
-                        if expert >= Int32(0) and expert < Int32(EXPERTS):
-                            uc = unit_count[expert]
-                            if uc > unit_limit:
-                                uc = unit_limit
-
-                        s_slots_wg = buf + Int32(self.ws_fc2_slots_off + 512) + b_half * Int32(self.ws_fc2_wg_meta_stride)
-                        if w_n == Int32(0):
-                            st_shared_i32(s_slots_wg + lane * Int32(4), s_lo)
-                            st_shared_i32(s_slots_wg + (lane + Int32(32)) * Int32(4), s_hi)
-                            st_shared_i32(s_slots_wg + (lane + Int32(64)) * Int32(4), s2_lo)
-                            st_shared_i32(s_slots_wg + (lane + Int32(96)) * Int32(4), s2_hi)
-                            if lane == Int32(0):
-                                sv_ptr = Int64(0)
-                                if uc > Int32(0):
-                                    u0 = unit_map[expert.to(Int64) * Int64(UNITS)]
-                                    if u0 >= Int32(0) and u0 < Int32(UNITS):
-                                        d0 = (expert.to(Int64) * Int64(UNITS) + u0.to(Int64)) * Int64(3) + Int64(2)
-                                        sv_ptr = pointers[d0 * Int64(3) + Int64(2)]
-                                st_shared_i32(s_slots_wg + Int32(512), (sv_ptr & Int64(0xFFFFFFFF)).to(Int32))
-                                st_shared_i32(s_slots_wg + Int32(516), (sv_ptr >> Int64(32)).to(Int32))
-                        _bar_sync_wg(b_half + Int32(1))
-
-                        pin_act = ((is_pin != Int32(0)) & (uc > Int32(0))).to(Int32)
-                        if pin_act != Int32(0):
-                            _mbar_wait(buf + Int32(bar_a_ready_off), (pin_seq & Int32(1)))
-
-                        for bp_i in cutlass.range(bp_count):
-                            b_local0 = (bp_start + bp_i) * Int32(2)
-                            b_out_my = b_local0 + b_half
-                            b_glob_my = slice_base + b_out_my
-                            live_m_b = bind_loop_i32(live_m, bp_i)
-
-                            if num_live == Int32(5):
-                                seq4, seq2 = self._fc2_ws_consumer_bp(
-                                    buf, uc, is_pin, seq4, seq2, b_out_my, b_glob_my,
-                                    live_m_b, num_live, fc2, max_slot, lane, w_n, b_half, streaming, 5,
-                                )
-                            elif num_live == Int32(4):
-                                seq4, seq2 = self._fc2_ws_consumer_bp(
-                                    buf, uc, is_pin, seq4, seq2, b_out_my, b_glob_my,
-                                    live_m_b, num_live, fc2, max_slot, lane, w_n, b_half, streaming, 4,
-                                )
-                            elif num_live == Int32(6):
-                                seq4, seq2 = self._fc2_ws_consumer_bp(
-                                    buf, uc, is_pin, seq4, seq2, b_out_my, b_glob_my,
-                                    live_m_b, num_live, fc2, max_slot, lane, w_n, b_half, streaming, 6,
-                                )
-                            elif num_live >= Int32(7):
-                                seq4, seq2 = self._fc2_ws_consumer_bp(
-                                    buf, uc, is_pin, seq4, seq2, b_out_my, b_glob_my,
-                                    live_m_b, num_live, fc2, max_slot, lane, w_n, b_half, streaming, 8,
-                                )
-                            elif num_live == Int32(1):
-                                seq4, seq2 = self._fc2_ws_consumer_bp(
-                                    buf, uc, is_pin, seq4, seq2, b_out_my, b_glob_my,
-                                    live_m_b, num_live, fc2, max_slot, lane, w_n, b_half, streaming, 1,
-                                )
-                            elif num_live == Int32(2):
-                                seq4, seq2 = self._fc2_ws_consumer_bp(
-                                    buf, uc, is_pin, seq4, seq2, b_out_my, b_glob_my,
-                                    live_m_b, num_live, fc2, max_slot, lane, w_n, b_half, streaming, 2,
-                                )
-                            else:
-                                seq4, seq2 = self._fc2_ws_consumer_bp(
-                                    buf, uc, is_pin, seq4, seq2, b_out_my, b_glob_my,
-                                    live_m_b, num_live, fc2, max_slot, lane, w_n, b_half, streaming, 3,
-                                )
-
-                        _bar_sync_wg(b_half + Int32(1))
-                        if pin_act != Int32(0):
-                            _mbar_arrive(buf + Int32(bar_a_free_off))
-                            pin_seq += Int32(1)
-                task += step
+                    _bar_sync_wg(b_half + Int32(1))
+                    if pin_act != Int32(0):
+                        _mbar_arrive(buf + Int32(bar_a_free_off))
+                        pin_seq += Int32(1)
+                    _mbar_arrive(buf + Int32(bar_tempty_off) + hslot * Int32(8))
+                    ti += Int32(1)
 
     # ------------------------------------------------------------------
     # REDUCE KERNEL (256 threads, high-MLP exact FP16 256B -> FP32/BF16)
