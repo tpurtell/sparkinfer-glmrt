@@ -20,9 +20,16 @@ from b12x._lib.intrinsics import (
 )
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo, _ld_cached
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from .minimax_router import minimax_router_scores
 from ._glm_kernels import _block_sum, _reduction_storage, _rsqrt
 from .pointwise import _add, _fma, _mul, _view
+
+
+def _validate_live_rows(live_rows: object) -> bool:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    return live_rows
 
 
 class _ResidualNorm:
@@ -49,6 +56,17 @@ class _ResidualNorm:
         self.vectors = self.width // (8 * self.threads)
         self.eps = float(eps)
         self.warps = self.threads // 32
+
+    @cute.jit
+    def _launch(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(x, weight, out).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(x, weight, out, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, bias: cute.Pointer,
@@ -106,8 +124,12 @@ class _ResidualNorm:
                                       self._scaled(values[first + 7], weights[first + 7], inv)))
 
     @cute.kernel
-    def kernel(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer):
+    def kernel(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(_reduction_storage(1, self.warps))
         sums = storage.sums.get_tensor(cute.make_layout((1, self.warps), stride=(self.warps, 1)))
@@ -125,14 +147,42 @@ class _ResidualNorm:
         self._store(out_row, values, weights, inv)
 
 
+class _ResidualNormLive:
+    def __init__(self, inner: _ResidualNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, weight: cute.Pointer, bias: cute.Pointer,
+                 cos: cute.Pointer, sin: cute.Pointer, positions: cute.Pointer,
+                 out: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner._launch(x, weight, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
 class _RouterScores:
     def __init__(self):
         self.project = minimax_router_scores(128, 6144)
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, weight: cute.Pointer, logits: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        self.project._launch(x, weight, logits, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, logits: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
         self.project(x, weight, logits, rows, stream)
+
+
+class _RouterScoresLive:
+    def __init__(self, inner: _RouterScores):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, weight: cute.Pointer, logits: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(x, weight, logits, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _KvPack:
@@ -153,6 +203,18 @@ class _KvPack:
             raise ValueError(f"unsupported MiniMax KV format {kv_format!r}")
 
     @cute.jit
+    def _launch(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer,
+                key_cache: cute.Pointer, value_cache: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(k, v, slots, key_cache, value_cache).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+        else:
+            self.kernel(k, v, slots, key_cache, value_cache, rows, live_rows_ptr).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer,
                  key_cache: cute.Pointer, value_cache: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
@@ -161,8 +223,12 @@ class _KvPack:
 
     @cute.kernel
     def kernel(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer,
-               key_cache: cute.Pointer, value_cache: cute.Pointer):
+               key_cache: cute.Pointer, value_cache: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         lane = cute.arch.thread_idx()[0]
         slot = Int64(_view(slots)[Int64(row)])
         if slot >= Int64(0):
@@ -170,40 +236,71 @@ class _KvPack:
             self.v_plane.pack_row(v, value_cache, row, head, lane, slot)
 
 
-def compile_minimax_norm_aot():
+class _KvPackLive:
+    def __init__(self, inner: _KvPack):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, k: cute.Pointer, v: cute.Pointer, slots: cute.Pointer,
+                 key_cache: cute.Pointer, value_cache: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(k, v, slots, key_cache, value_cache, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
+def compile_minimax_norm_aot(*, live_rows: bool = False):
     """FP32 residual to BF16 Gemma norm, with the shared seven-pointer ABI."""
+    _validate_live_rows(live_rows)
     # Same program name, operand records and geometry dict the shared AffineNorm
     # exported: the engine validates the manifest's pointers and reads heads,
     # bias and rotary alongside width, epsilon, zero_centered and subtract_mean.
     # Version 2 keeps this block-per-row kernel off the old scalar kernel's
     # compile identity, which pairs the identical key tuple with version 1.
-    return compile_program(_ResidualNorm(width=6144, eps=1e-6), name="affine_norm",
-        operands=(
-            Operand("x", torch.float32, "[rows,1,6144]"),
-            Operand("weight", torch.bfloat16, "[6144]"),
-            Operand("bias", torch.bfloat16, "[6144] (ignored unless bias)"),
-            Operand("cos", torch.bfloat16, "[positions,0] (ignored unless rotary)"),
-            Operand("sin", torch.bfloat16, "[positions,0] (ignored unless rotary)"),
-            Operand("positions", torch.int64, "[rows] (ignored unless rotary)"),
-            Operand("out", torch.bfloat16, "[rows,1,6144]", "out")),
+    inner = _ResidualNorm(width=6144, eps=1e-6)
+    launch = _ResidualNormLive(inner) if live_rows else inner
+    operands = (
+        Operand("x", torch.float32, "[rows,1,6144]"),
+        Operand("weight", torch.bfloat16, "[6144]"),
+        Operand("bias", torch.bfloat16, "[6144] (ignored unless bias)"),
+        Operand("cos", torch.bfloat16, "[positions,0] (ignored unless rotary)"),
+        Operand("sin", torch.bfloat16, "[positions,0] (ignored unless rotary)"),
+        Operand("positions", torch.int64, "[rows] (ignored unless rotary)"),
+        Operand("out", torch.bfloat16, "[rows,1,6144]", "out"),
+    )
+    if live_rows:
+        operands = with_live_rows(operands, True)
+    return compile_program(launch, name="affine_norm",
+        operands=operands,
         scalars=(Scalar("rows"),),
-        key=(6144, 1, 1e-6, True, False, False, 0, torch.float32, torch.bfloat16),
+        key=(6144, 1, 1e-6, True, False, False, 0, torch.float32, torch.bfloat16)
+            + (("live_rows",) if live_rows else ()),
         version=2,
         geometry=dict(width=6144, heads=1, eps=1e-6, zero_centered=True,
-                      subtract_mean=False, bias=False, rotary=0))
+                      subtract_mean=False, bias=False, rotary=0,
+                      **({"live_rows": True} if live_rows else {})))
 
 
-def compile_minimax_router_scores_aot():
+def compile_minimax_router_scores_aot(*, live_rows: bool = False):
     """Retain the checkpoint's FP32 router weights and FP32 logits."""
-    return compile_program(_RouterScores(), name="minimax_router_scores", operands=(
+    _validate_live_rows(live_rows)
+    inner = _RouterScores()
+    launch = _RouterScoresLive(inner) if live_rows else inner
+    operands = (
         Operand("x", torch.bfloat16, "[rows,6144]"),
         Operand("weight", torch.float32, "[128,6144]"),
-        Operand("logits", torch.float32, "[rows,128]", "out")),
-        scalars=(Scalar("rows"),), key=(), geometry=dict(hidden=6144, experts=128))
+        Operand("logits", torch.float32, "[rows,128]", "out"),
+    )
+    if live_rows:
+        operands = with_live_rows(operands, True)
+    return compile_program(launch, name="minimax_router_scores", operands=operands,
+        scalars=(Scalar("rows"),), key=("live_rows",) if live_rows else (),
+        geometry=dict(hidden=6144, experts=128,
+                      **({"live_rows": True} if live_rows else {})))
 
 
-def compile_minimax_kv_pack_aot(*, heads=4, kv_format="fp8"):
+def compile_minimax_kv_pack_aot(*, heads=4, kv_format="fp8", live_rows: bool = False):
     """Write immutable per-token/head scaled, BF16, or integer records, skipping negative slots."""
+    _validate_live_rows(live_rows)
     if type(heads) is not int or heads not in (2, 4):
         raise ValueError("MiniMax KV pack requires 2 or 4 heads")
     launch = _KvPack(heads, kv_format)
@@ -220,13 +317,20 @@ def compile_minimax_kv_pack_aot(*, heads=4, kv_format="fp8"):
                  f"[pages,64,{record_bytes}]" + (" scaled E4M3 records" if legacy else ""))
     value_shape = (f"[pages,64,{heads},128]" if bf16 else
                    f"[pages,64,{value_bytes}]" + (" scaled E4M3 records" if legacy else ""))
-    return compile_program(launch, name="minimax_kv_pack", operands=(
+    operands = (
         Operand("k", torch.bfloat16, f"[rows,{heads},128]"),
         Operand("v", torch.bfloat16, f"[rows,{heads},128]"),
         Operand("slots", torch.int64, "[rows] (physical slots; negative skips writes)"),
         Operand("key_cache", cache_dtype, key_shape, "out"),
-        Operand("value_cache", cache_dtype, value_shape, "out")),
-        scalars=(Scalar("rows"),), key=((heads,) if heads != 4 else ()) if legacy else (heads, kv_format), version=3,
+        Operand("value_cache", cache_dtype, value_shape, "out"),
+    )
+    if live_rows:
+        launch = _KvPackLive(launch)
+        operands = with_live_rows(operands, True)
+    base_key = ((heads,) if heads != 4 else ()) if legacy else (heads, kv_format)
+    return compile_program(launch, name="minimax_kv_pack", operands=operands,
+        scalars=(Scalar("rows"),), key=base_key + (("live_rows",) if live_rows else ()), version=3,
         geometry=dict(heads=heads, head_dim=128, page_rows=64, record_bytes=record_bytes,
                       **(dict(scale_offset=64 * heads * 128, scale_stride=record_bytes - heads * 128)
-                         if legacy else dict(kv_format=kv_format, value_record_bytes=value_bytes))))
+                         if legacy else dict(kv_format=kv_format, value_record_bytes=value_bytes)),
+                      **({"live_rows": True} if live_rows else {})))

@@ -12,6 +12,13 @@ import cutlass.cute as cute
 from cutlass import Int32
 import torch
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import with_live_rows
+
+
+def _validate_live_rows(live_rows: object) -> bool:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    return live_rows
 
 
 def geometry(input_features, output_features=128, *, encoding="trellis",
@@ -39,16 +46,38 @@ def record_bytes(rows, input_features):
     return ((rows+15)//16)*(input_features//32)*528
 
 
+class _TrellisMxfp8QuantLive:
+    def __init__(self, inner):
+        self.inner = inner
+        self.bf16 = inner.bf16
+
+    @cute.jit
+    def __call__(self, rotated_inputs: cute.Pointer, records: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, rotation_id: Int32,
+                 cta_limit: Int32, stream: cuda.CUstream):
+        self.inner._launch(rotated_inputs, records, rows, rotation_id, cta_limit,
+                           stream, live_rows_ptr=live_rows_ptr)
+
+
 def compile_dense_mxfp8_quant_aot(*, input_features, max_rows=4096,
-                                 rotation_count=4, input_dtype="f16"):
+                                 rotation_count=4, input_dtype="f16",
+                                 live_rows: bool = False):
+    _validate_live_rows(live_rows)
     from b12x.gemm.dense_mxfp8 import TrellisMxfp8Quant
     g = geometry(input_features, max_rows=max_rows, rotation_count=rotation_count,
                  input_dtype=input_dtype)
-    return compile_program(TrellisMxfp8Quant(g), name="dense_mxfp8_quant", operands=(
+    inner = TrellisMxfp8Quant(g)
+    launch = _TrellisMxfp8QuantLive(inner) if live_rows else inner
+    operands = (
         Operand("rotated_inputs", torch.int64, f"[{rotation_count}]"),
-        Operand("records", torch.uint8, "[record_bytes]", "out")),
+        Operand("records", torch.uint8, "[record_bytes]", "out"),
+    )
+    if live_rows:
+        operands = with_live_rows(operands, True)
+    return compile_program(launch, name="dense_mxfp8_quant", operands=operands,
         scalars=(Scalar("rows"), Scalar("rotation_id"), Scalar("cta_limit")),
-        key=tuple(g.values()), geometry={**g, "exact_row_cap": 2**31 - 1})
+        key=tuple(g.values()) + (("live_rows",) if live_rows else ()),
+        geometry={**g, "exact_row_cap": 2**31 - 1, **({"live_rows": True} if live_rows else {})})
 
 
 # SM120 cold-L2 M1/2/4/8/16/32/64 curve, exact native group32 routes.
@@ -71,6 +100,20 @@ class RoutedNativeMxfp8:
         self.scratch_bytes = self.prefill.scratch_bytes
 
     @cute.jit
+    def _launch(self, rotated_inputs: cute.Pointer, payload: cute.Pointer,
+                scales: cute.Pointer, records: cute.Pointer, output: cute.Pointer,
+                rows: Int32, rotation_id: Int32, cta_limit: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if rows <= Int32(self.decode_rows):
+            self.decode._launch(rotated_inputs, payload, scales, records, output,
+                                rows, rotation_id, cta_limit, stream,
+                                live_rows_ptr=live_rows_ptr)
+        else:
+            self.prefill._launch(rotated_inputs, payload, scales, records, output,
+                                 rows, rotation_id, cta_limit, stream,
+                                 live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
     def __call__(self, rotated_inputs: cute.Pointer, payload: cute.Pointer,
                  scales: cute.Pointer, records: cute.Pointer, output: cute.Pointer,
                  rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream):
@@ -82,9 +125,26 @@ class RoutedNativeMxfp8:
                          rows, rotation_id, cta_limit, stream)
 
 
+class _DenseMxfp8Live:
+    def __init__(self, inner):
+        self.inner = inner
+        self.scratch_bytes = inner.scratch_bytes
+
+    @cute.jit
+    def __call__(self, rotated_inputs: cute.Pointer, payload: cute.Pointer,
+                 scales: cute.Pointer, records: cute.Pointer, output: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, rotation_id: Int32,
+                 cta_limit: Int32, stream: cuda.CUstream):
+        self.inner._launch(rotated_inputs, payload, scales, records, output,
+                           rows, rotation_id, cta_limit, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
 def compile_dense_mxfp8_aot(*, input_features, output_features, encoding="trellis",
                           sharded_side=1, max_rows=4096, rotation_count=4,
-                          input_dtype="f16", decode=False):
+                          input_dtype="f16", decode=False,
+                          live_rows: bool = False):
+    _validate_live_rows(live_rows)
     from b12x.gemm.dense_mxfp8 import NativeMxfp8Decode, TrellisPrefillMxfp8
     g = geometry(input_features, output_features, encoding=encoding,
                  sharded_side=sharded_side, max_rows=max_rows,
@@ -100,11 +160,17 @@ def compile_dense_mxfp8_aot(*, input_features, output_features, encoding="trelli
             NativeMxfp8Decode(g) if decode else TrellisPrefillMxfp8(g))
     if decode == "auto" and torch.cuda.get_device_capability()[1] != 0:
         core.decode_rows = 0
-    return compile_program(core, name="dense_mxfp8", operands=(
+    launch = _DenseMxfp8Live(core) if live_rows else core
+    operands = (
         Operand("rotated_inputs", torch.int64, f"[{rotation_count}]"),
         Operand("payload", torch.uint8, f"[{k*n//(1 if encoding == 'mxfp8' else 2)}]"),
         Operand("scales", scale_dtype, f"[{scale_count}]"),
         Operand("records", torch.uint8, "[record_bytes]"),
-        Operand("output", torch.float32, f"[rows,{n}]", "out")),
+        Operand("output", torch.float32, f"[rows,{n}]", "out"),
+    )
+    if live_rows:
+        operands = with_live_rows(operands, True)
+    return compile_program(launch, name="dense_mxfp8", operands=operands,
         scalars=(Scalar("rows"), Scalar("rotation_id"), Scalar("cta_limit")),
-        key=(*g.values(), decode), geometry={**g, "exact_row_cap": 2**31 - 1})
+        key=(*g.values(), decode) + (("live_rows",) if live_rows else ()),
+        geometry={**g, "exact_row_cap": 2**31 - 1, **({"live_rows": True} if live_rows else {})})

@@ -16,15 +16,36 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from b12x._lib.activation import gated_activation_value
 from b12x._lib.intrinsics import cvt_f32x4_to_e4m3x4, div_rn_f32
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from ._glm_kernels import _fp8_scale, _warp_max
 from ._mimo_kernels import MimoQkvRope
 from ._qwen4_attention_kernels import Qwen4AttnPost
+
+
+def _validate_live_rows(live_rows: object) -> bool:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    return live_rows
 
 
 class _Norm(Qwen4AttnPost):
     def __init__(self, heads):
         # Only _head128(..., rope=False) is used; Qwen's RoPE is not MiniMax's.
         self.heads, self.eps = int(heads), 1e-6
+
+    @cute.jit
+    def _launch(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        m = Int64(rows)
+        layout = cute.make_layout((m, self.heads, 128), stride=(self.heads * 128, 128, 1))
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.norm(cute.make_tensor(x, layout), weight, cute.make_tensor(out, layout)).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+        else:
+            self.norm(cute.make_tensor(x, layout), weight, cute.make_tensor(out, layout),
+                      rows, live_rows_ptr).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
@@ -35,8 +56,12 @@ class _Norm(Qwen4AttnPost):
             grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
 
     @cute.kernel
-    def norm(self, x: cute.Tensor, weight: cute.Pointer, out: cute.Tensor):
+    def norm(self, x: cute.Tensor, weight: cute.Pointer, out: cute.Tensor,
+             rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head = Int64(cute.arch.block_idx()[0]), Int64(cute.arch.block_idx()[1])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         lane = Int32(cute.arch.thread_idx()[0])
         self._head128(x[row, head, None], weight, x[row, head, None], lane,
                       out[row, head, None], False)
@@ -47,6 +72,23 @@ class _NormRope:
         self.heads = int(heads)
         self.norm = _Norm(heads)
         self.rope = MimoQkvRope(heads=heads, kv_heads=1, v_scale=1.0, head=128, v_head=128)
+
+    @cute.jit
+    def _launch(self, x: cute.Pointer, weight: cute.Pointer, positions: cute.Pointer,
+                cos_sin: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        self.norm._launch(x, weight, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+        m = Int64(rows)
+        layout = cute.make_layout((m, self.heads * 128), stride=(self.heads * 128, 1))
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.rotate(cute.make_tensor(scratch, layout), positions, cos_sin,
+                        cute.make_tensor(out, layout)).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+        else:
+            self.rotate(cute.make_tensor(scratch, layout), positions, cos_sin,
+                        cute.make_tensor(out, layout), rows, live_rows_ptr).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, positions: cute.Pointer,
@@ -60,8 +102,13 @@ class _NormRope:
             grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
 
     @cute.kernel
-    def rotate(self, src: cute.Tensor, positions: cute.Pointer, cos_sin: cute.Pointer, out: cute.Tensor):
+    def rotate(self, src: cute.Tensor, positions: cute.Pointer, cos_sin: cute.Pointer,
+               out: cute.Tensor, rows: Int32 | None = None,
+               live_rows_ptr: cute.Pointer | None = None):
         row, head = Int64(cute.arch.block_idx()[0]), Int64(cute.arch.block_idx()[1])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         lane = Int64(cute.arch.thread_idx()[0])
         position = Int64(positions[row])
         cs = cute.make_ptr(Float32, Int64(cos_sin.toint()) + position * Int64(64 * 4),
@@ -73,10 +120,45 @@ class _NormRope:
         out[row, base + Int64(96) + lane] = src[row, base + Int64(96) + lane]
 
 
+class _NormRopeLive:
+    def __init__(self, inner: _NormRope):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, weight: cute.Pointer, positions: cute.Pointer,
+                 cos_sin: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(x, weight, positions, cos_sin, out, scratch, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
 class _Index:
     def __init__(self, heads=4):
         self.heads = heads
         self.query, self.key = _NormRope(heads), _NormRope(1)
+
+    @cute.jit
+    def _launch(self, iq: cute.Pointer, ik: cute.Pointer, iq_norm: cute.Pointer,
+                ik_norm: cute.Pointer, positions: cute.Pointer, slots: cute.Pointer,
+                cos_sin: cute.Pointer, q_fp8: cute.Pointer, q_scale: cute.Pointer,
+                k_fp8: cute.Pointer, k_scale: cute.Pointer, cache: cute.Pointer,
+                scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        m = Int64(rows)
+        # Normalized temporary followed by rotated Q and K, all BF16.
+        rotated_q = scratch + m * Int64(self.heads * 128)
+        rotated_k = rotated_q + m * Int64(self.heads * 128)
+        self.query._launch(iq, iq_norm, positions, cos_sin, rotated_q, scratch, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
+        self.key._launch(ik, ik_norm, positions, cos_sin, rotated_k, scratch, rows, stream,
+                         live_rows_ptr=live_rows_ptr)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.pack(rotated_q, rotated_k, slots, q_fp8, q_scale, k_fp8, k_scale, cache).launch(
+                grid=(rows, self.heads + 1, 1), block=(32, 1, 1), stream=stream)
+        else:
+            self.pack(rotated_q, rotated_k, slots, q_fp8, q_scale, k_fp8, k_scale, cache,
+                      rows, live_rows_ptr).launch(
+                grid=(rows, self.heads + 1, 1), block=(32, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, iq: cute.Pointer, ik: cute.Pointer, iq_norm: cute.Pointer,
@@ -96,8 +178,12 @@ class _Index:
     @cute.kernel
     def pack(self, iq: cute.Pointer, ik: cute.Pointer, slots: cute.Pointer,
              q_fp8: cute.Pointer, q_scale: cute.Pointer, k_fp8: cute.Pointer,
-             k_scale: cute.Pointer, cache: cute.Pointer):
+             k_scale: cute.Pointer, cache: cute.Pointer,
+             rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head = Int64(cute.arch.block_idx()[0]), Int64(cute.arch.block_idx()[1])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         lane = Int64(cute.arch.thread_idx()[0])
         source = ik + row * Int64(128)
         if head < Int64(self.heads):
@@ -135,9 +221,38 @@ class _Index:
         word[0] = packed
 
 
+class _IndexProducerLive:
+    def __init__(self, inner: _Index):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, iq: cute.Pointer, ik: cute.Pointer, iq_norm: cute.Pointer,
+                 ik_norm: cute.Pointer, positions: cute.Pointer, slots: cute.Pointer,
+                 cos_sin: cute.Pointer, q_fp8: cute.Pointer, q_scale: cute.Pointer,
+                 k_fp8: cute.Pointer, k_scale: cute.Pointer, cache: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner._launch(iq, ik, iq_norm, ik_norm, positions, slots, cos_sin,
+                           q_fp8, q_scale, k_fp8, k_scale, cache, scratch, rows,
+                           stream, live_rows_ptr=live_rows_ptr)
+
+
 class _OaiSplit:
     def __init__(self, width):
         self.width = int(width)
+
+    @cute.jit
+    def _launch(self, gate: cute.Pointer, up: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(gate, up, out, rows).launch(
+                grid=((Int64(rows) * Int64(self.width) + Int64(255)) // Int64(256), 1, 1),
+                block=(256, 1, 1), stream=stream)
+        else:
+            self.kernel(gate, up, out, rows, live_rows_ptr).launch(
+                grid=((Int64(rows) * Int64(self.width) + Int64(255)) // Int64(256), 1, 1),
+                block=(256, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, gate: cute.Pointer, up: cute.Pointer, out: cute.Pointer,
@@ -147,12 +262,35 @@ class _OaiSplit:
             block=(256, 1, 1), stream=stream)
 
     @cute.kernel
-    def kernel(self, gate: cute.Pointer, up: cute.Pointer, out: cute.Pointer, rows: Int32):
-        idx = Int64(cute.arch.block_idx()[0]) * Int64(256) + Int64(cute.arch.thread_idx()[0])
-        if idx < Int64(rows) * Int64(self.width):
-            out[idx] = gated_activation_value(Float32(gate[idx]), Float32(up[idx]),
-                has_limit=True, limit_value=7.0, is_swigluoai=True,
-                alpha=1.702, offset=1.0).to(BFloat16)
+    def kernel(self, gate: cute.Pointer, up: cute.Pointer, out: cute.Pointer, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            idx = Int64(cute.arch.block_idx()[0]) * Int64(256) + Int64(cute.arch.thread_idx()[0])
+            if idx < Int64(rows) * Int64(self.width):
+                out[idx] = gated_activation_value(Float32(gate[idx]), Float32(up[idx]),
+                    has_limit=True, limit_value=7.0, is_swigluoai=True,
+                    alpha=1.702, offset=1.0).to(BFloat16)
+        else:
+            eff_rows = load_live_rows(rows, live_rows_ptr)
+            block_start = Int64(cute.arch.block_idx()[0]) * Int64(256)
+            limit = Int64(eff_rows) * Int64(self.width)
+            if block_start >= limit:
+                exit_thread()
+            idx = block_start + Int64(cute.arch.thread_idx()[0])
+            if idx < limit:
+                out[idx] = gated_activation_value(Float32(gate[idx]), Float32(up[idx]),
+                    has_limit=True, limit_value=7.0, is_swigluoai=True,
+                    alpha=1.702, offset=1.0).to(BFloat16)
+
+
+class _OaiSplitLive:
+    def __init__(self, inner: _OaiSplit):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, gate: cute.Pointer, up: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(gate, up, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 def _positive_int(name, value):
@@ -160,24 +298,34 @@ def _positive_int(name, value):
         raise ValueError(f"{name} must be a positive integer")
 
 
-def compile_minimax_norm_rope_aot(*, heads):
+def compile_minimax_norm_rope_aot(*, heads, live_rows: bool = False):
+    _validate_live_rows(live_rows)
     _positive_int("heads", heads)
-    return compile_program(_NormRope(heads), name="minimax_norm_rope", operands=(
+    inner = _NormRope(heads)
+    launch = _NormRopeLive(inner) if live_rows else inner
+    operands = (
         Operand("x", torch.bfloat16, f"[rows,{heads},128]"),
         Operand("weight", torch.bfloat16, "[128] Gemma offset"),
         Operand("positions", torch.int64, "[rows]"),
         Operand("cos_sin", torch.float32, "[positions,64] (cos32 then sin32)"),
         Operand("out", torch.bfloat16, f"[rows,{heads},128]", "out"),
-        Operand("scratch", torch.bfloat16, f"[rows,{heads},128]", "scratch")),
-        scalars=(Scalar("rows"),), key=(heads,),
+        Operand("scratch", torch.bfloat16, f"[rows,{heads},128]", "scratch"),
+    )
+    if live_rows:
+        operands = with_live_rows(operands, True)
+    return compile_program(launch, name="minimax_norm_rope", operands=operands,
+        scalars=(Scalar("rows"),), key=(heads,) + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: int(rows) * heads * 128 * 2},
-        geometry=dict(heads=heads, head_dim=128, rotary_dim=64, eps=1e-6))
+        geometry=dict(heads=heads, head_dim=128, rotary_dim=64, eps=1e-6,
+                      **({"live_rows": True} if live_rows else {})))
 
 
-def compile_minimax_index_producer_aot(*, heads=4):
+def compile_minimax_index_producer_aot(*, heads=4, live_rows: bool = False):
+    _validate_live_rows(live_rows)
     if type(heads) is not int or heads not in (2, 4):
         raise ValueError("MiniMax index producer requires 2 or 4 heads")
-    return compile_program(_Index(heads), name="minimax_index_producer", operands=(
+    launch = _Index(heads)
+    operands = (
         Operand("iq", torch.bfloat16, f"[rows,{heads},128]"),
         Operand("ik", torch.bfloat16, "[rows,128]"),
         Operand("iq_norm", torch.bfloat16, "[128] Gemma offset"),
@@ -190,17 +338,32 @@ def compile_minimax_index_producer_aot(*, heads=4):
         Operand("k_fp8", torch.float8_e4m3fn, "[rows,128]", "out"),
         Operand("k_scale", torch.float32, "[rows]", "out"),
         Operand("cache", torch.uint8, "[pool_pages,8448] keys then FP32 scales", "inout"),
-        Operand("scratch", torch.bfloat16, f"[rows,{2 * heads + 1},128]", "scratch")),
-        scalars=(Scalar("rows"),), key=(heads,) if heads != 4 else (),
+        Operand("scratch", torch.bfloat16, f"[rows,{2 * heads + 1},128]", "scratch"),
+    )
+    if live_rows:
+        launch = _IndexProducerLive(launch)
+        operands = with_live_rows(operands, True)
+    base_key = (heads,) if heads != 4 else ()
+    return compile_program(launch, name="minimax_index_producer", operands=operands,
+        scalars=(Scalar("rows"),), key=base_key + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: int(rows) * (2 * heads + 1) * 128 * 2},
-        geometry=dict(heads=heads, head_dim=128, rotary_dim=64, eps=1e-6, page_rows=64))
+        geometry=dict(heads=heads, head_dim=128, rotary_dim=64, eps=1e-6, page_rows=64,
+                      **({"live_rows": True} if live_rows else {})))
 
 
-def compile_minimax_oai_split_aot(*, width):
+def compile_minimax_oai_split_aot(*, width, live_rows: bool = False):
+    _validate_live_rows(live_rows)
     _positive_int("width", width)
-    return compile_program(_OaiSplit(width), name="minimax_oai_split", operands=(
+    inner = _OaiSplit(width)
+    launch = _OaiSplitLive(inner) if live_rows else inner
+    operands = (
         Operand("gate", torch.bfloat16, f"[rows,{width}]"),
         Operand("up", torch.bfloat16, f"[rows,{width}]"),
-        Operand("out", torch.bfloat16, f"[rows,{width}]", "out")),
-        scalars=(Scalar("rows"),), key=(width,),
-        geometry=dict(width=width, alpha=1.702, beta=1.0, limit=7.0))
+        Operand("out", torch.bfloat16, f"[rows,{width}]", "out"),
+    )
+    if live_rows:
+        operands = with_live_rows(operands, True)
+    return compile_program(launch, name="minimax_oai_split", operands=operands,
+        scalars=(Scalar("rows"),), key=(width,) + (("live_rows",) if live_rows else ()),
+        geometry=dict(width=width, alpha=1.702, beta=1.0, limit=7.0,
+                      **({"live_rows": True} if live_rows else {})))

@@ -34,6 +34,7 @@ from b12x._lib.intrinsics import (
     st_shared_u32,
     ue8m0_to_output_scale,
 )
+from b12x._lib.live_rows import exit_thread, load_live_rows
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
 M_CTA = 128
@@ -107,19 +108,24 @@ class TrellisMxfp8Quant:
 
     @cute.kernel
     def quantize(self, inputs: cute.Tensor, records: cute.Tensor,
-                 rows: Int32, rotation_id: Int32):
+                 rows: Int32, rotation_id: Int32,
+                 live_rows_ptr: cute.Pointer | None = None):
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
         tid = Int32(tid)
+        eff_rows = load_live_rows(rows, live_rows_ptr)
+        n_rb = (eff_rows + Int32(15)) // Int32(16)
+        total = n_rb * Int32(self.nk32)
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if eff_rows <= Int32(0) or task * Int32(NWARP) >= total:
+                exit_thread()
         lane, warp = tid & Int32(31), tid >> Int32(5)
         x = inputs[rotation_id]
         rbase = records.iterator.toint()
-        n_rb = (rows + Int32(15)) // Int32(16)
-        total = n_rb * Int32(self.nk32)
         task = task * Int32(NWARP) + warp
         stride = step * Int32(NWARP)
-        row_last = Float32(rows - Int32(1))
+        row_last = Float32(eff_rows - Int32(1))
         while task < total:
             rb = task // Int32(self.nk32)
             s = task % Int32(self.nk32)
@@ -187,6 +193,29 @@ class TrellisMxfp8Quant:
                              + (rb * Int32(self.nk32) + s).to(Int64) * Int64(64))
                     st_global_v2_f32(dbase + row_lo * Int64(8), m0, m1)
             task += stride
+
+    @cute.jit
+    def _launch(self, rotated_inputs: cute.Pointer, records: cute.Pointer,
+                rows: Int32, rotation_id: Int32, cta_limit: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if (rows > Int32(0) and rows <= Int32(self.max_rows)
+                and rotation_id >= Int32(0) and rotation_id < Int32(self.rotations)
+                and cta_limit > Int32(0)):
+            layout = cute.make_layout(1, stride=1)
+            tasks = ((rows + Int32(15)) // Int32(16)) * Int32(self.nk32)
+            warps = (tasks + Int32(NWARP - 1)) // Int32(NWARP)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.quantize(cute.make_tensor(rotated_inputs, layout),
+                              cute.make_tensor(records, layout),
+                              rows, rotation_id).launch(
+                    grid=(min(warps, cta_limit), 1, 1), block=(32 * NWARP, 1, 1),
+                    stream=stream)
+            else:
+                self.quantize(cute.make_tensor(rotated_inputs, layout),
+                              cute.make_tensor(records, layout),
+                              rows, rotation_id, live_rows_ptr).launch(
+                    grid=(min(warps, cta_limit), 1, 1), block=(32 * NWARP, 1, 1),
+                    stream=stream)
 
     @cute.jit
     def __call__(self, rotated_inputs: cute.Pointer, records: cute.Pointer,
@@ -316,11 +345,18 @@ class TrellisPrefillMxfp8:
     @cute.kernel
     def prefill(self, inputs: cute.Tensor, payload: cute.Tensor,
                 scales: cute.Tensor, records: cute.Tensor, output: cute.Tensor,
-                rows: Int32, rotation_id: Int32):
+                rows: Int32, rotation_id: Int32,
+                live_rows_ptr: cute.Pointer | None = None):
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
         tid = Int32(tid)
+        eff_rows = load_live_rows(rows, live_rows_ptr)
+        n_tiles = Int32((self.n + self.n_cta-1) // self.n_cta)
+        total_tasks = ((eff_rows + Int32(self.m_cta - 1)) // Int32(self.m_cta)) * n_tiles
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if task >= total_tasks:
+                exit_thread()
         lane, warp = tid & Int32(31), tid >> Int32(5)
         wbase = payload.iterator.toint()
         abase = records.iterator.toint()
@@ -328,9 +364,7 @@ class TrellisPrefillMxfp8:
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(self._storage())
         sbase = shared_ptr_to_u32(storage.w.data_ptr())
-        n_tiles = Int32((self.n + self.n_cta-1) // self.n_cta)
         nkb = self.k // 128
-        total_tasks = ((rows + Int32(self.m_cta - 1)) // Int32(self.m_cta)) * n_tiles
         # B-fragment ldmatrix rows: matrix m = lane>>3 selects (n8 of the pair,
         # k16 half); every lane addresses column n = (m>>1)*8 + (lane&7).
         blk = Int32((lane >> Int32(3)) & Int32(1))
@@ -370,7 +404,7 @@ class TrellisPrefillMxfp8:
                     for m in cutlass.range_constexpr(self.mpw):
                         # A partial CTA may have inactive M16 consumers. Reuse the
                         # final record for those consumers; their stores are masked.
-                        live_mb = min(mb + Int32(m), (rows - Int32(1)) // Int32(16))
+                        live_mb = min(mb + Int32(m), (eff_rows - Int32(1)) // Int32(16))
                         rec = (abase + (live_mb * Int32(self.nk32)).to(Int64) * Int64(MX8_REC)
                                + kb.to(Int64) * krec + Int64(k32 * MX8_REC))
                         a0, a1, a2, a3 = ld_global_nc_v4_u32(rec + lane.to(Int64) * Int64(16))
@@ -420,11 +454,41 @@ class TrellisPrefillMxfp8:
                     col = nb * Int32(self.n_cta) + i * Int32(8) + (lane & Int32(3)) * Int32(2)
                     addr = obase + (mr.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4)
                     if col < Int32(self.n):
-                        if mr < rows:
+                        if mr < eff_rows:
                             st_global_v2_f32(addr, total[m, i, 0], total[m, i, 1])
-                        if mr + Int32(8) < rows:
+                        if mr + Int32(8) < eff_rows:
                             st_global_v2_f32(addr + Int64(8 * self.n * 4), total[m, i, 2], total[m, i, 3])
             task += step
+
+    @cute.jit
+    def _launch(self, rotated_inputs: cute.Pointer, payload: cute.Pointer,
+                scales: cute.Pointer, records: cute.Pointer,
+                output: cute.Pointer, rows: Int32, rotation_id: Int32,
+                cta_limit: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if (rows > Int32(0) and rows <= Int32(self.max_rows)
+                and rotation_id >= Int32(0) and rotation_id < Int32(self.rotations)
+                and cta_limit > Int32(0)):
+            layout = cute.make_layout(1, stride=1)
+            tasks = ((rows + Int32(self.m_cta - 1)) // Int32(self.m_cta)) * Int32((self.n + self.n_cta-1) // self.n_cta)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.prefill(cute.make_tensor(rotated_inputs, layout),
+                             cute.make_tensor(payload, layout),
+                             cute.make_tensor(scales, layout),
+                             cute.make_tensor(records, layout),
+                             cute.make_tensor(output, layout),
+                             rows, rotation_id).launch(
+                    grid=(min(tasks, cta_limit), 1, 1), block=(32 * NWARP, 1, 1),
+                    stream=stream)
+            else:
+                self.prefill(cute.make_tensor(rotated_inputs, layout),
+                             cute.make_tensor(payload, layout),
+                             cute.make_tensor(scales, layout),
+                             cute.make_tensor(records, layout),
+                             cute.make_tensor(output, layout),
+                             rows, rotation_id, live_rows_ptr).launch(
+                    grid=(min(tasks, cta_limit), 1, 1), block=(32 * NWARP, 1, 1),
+                    stream=stream)
 
     @cute.jit
     def __call__(self, rotated_inputs: cute.Pointer, payload: cute.Pointer,
@@ -485,14 +549,19 @@ class NativeMxfp8Decode:
 
     @cute.kernel
     def split_decode(self, payload: cute.Tensor, scales: cute.Tensor,
-                     records: cute.Tensor, output: cute.Tensor, rows: Int32):
+                     records: cute.Tensor, output: cute.Tensor, rows: Int32,
+                     live_rows_ptr: cute.Pointer | None = None):
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
         tid, task, step = Int32(tid), Int32(task), Int32(step)
-        lane, warp = tid & Int32(31), tid >> Int32(5)
+        eff_rows = load_live_rows(rows, live_rows_ptr)
         ntiles = Int32(self.n // 8)
-        total_tasks = ((rows + Int32(15)) // Int32(16)) * ntiles
+        total_tasks = ((eff_rows + Int32(15)) // Int32(16)) * ntiles
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if task >= total_tasks:
+                exit_thread()
+        lane, warp = tid & Int32(31), tid >> Int32(5)
         wbase, sbase = payload.iterator.toint(), scales.iterator.toint()
         abase, obase = records.iterator.toint(), output.iterator.toint()
         storage = cutlass_utils.SmemAllocator().allocate_tensor(Float32,
@@ -525,12 +594,32 @@ class NativeMxfp8Decode:
                 row = mb * Int32(16) + (lane >> Int32(2))
                 col = nb * Int32(8) + (lane & Int32(3)) * Int32(2)
                 address = obase + (row.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4)
-                if row < rows:
+                if row < eff_rows:
                     st_global_v2_f32(address, total[0], total[1])
-                if row + Int32(8) < rows:
+                if row + Int32(8) < eff_rows:
                     st_global_v2_f32(address + Int64(8 * self.n * 4), total[2], total[3])
             cute.arch.sync_threads()
             task += step
+
+    @cute.jit
+    def _launch(self, rotated_inputs: cute.Pointer, payload: cute.Pointer,
+                scales: cute.Pointer, records: cute.Pointer, output: cute.Pointer,
+                rows: Int32, rotation_id: Int32, cta_limit: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if (rows > Int32(0) and rows <= Int32(self.max_rows)
+                and rotation_id >= Int32(0) and rotation_id < Int32(self.rotations)
+                and cta_limit > Int32(0)):
+            layout = cute.make_layout(1, stride=1)
+            tasks = ((rows + Int32(15)) // Int32(16)) * Int32(self.n // 8)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.split_decode(cute.make_tensor(payload, layout), cute.make_tensor(scales, layout),
+                    cute.make_tensor(records, layout), cute.make_tensor(output, layout), rows).launch(
+                    grid=(min(tasks, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
+            else:
+                self.split_decode(cute.make_tensor(payload, layout), cute.make_tensor(scales, layout),
+                    cute.make_tensor(records, layout), cute.make_tensor(output, layout),
+                    rows, live_rows_ptr).launch(
+                    grid=(min(tasks, cta_limit), 1, 1), block=(128, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, rotated_inputs: cute.Pointer, payload: cute.Pointer,

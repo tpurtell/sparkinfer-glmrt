@@ -21,6 +21,13 @@ from b12x.attention._shared.cute import ops as attention_ops
 from b12x.attention.dsa_indexer.kernel import PAGED_MQA_LOGITS_SCHEDULE_PAGES_PER_SPLIT as _SPLIT
 
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
+
+
+def _validate_live_rows(live_rows: object) -> bool:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    return live_rows
 
 
 def _layout(max_rows, max_pages, mode, heads=4):
@@ -76,11 +83,15 @@ class _Index:
         return cute.make_tensor(ptr, cute.make_layout(shape, stride=strides))
 
     @cute.kernel
-    def init(self, scale, weights, schedule, controls, lengths, rows: Int32, width: Int32):
+    def init(self, scale, weights, schedule, controls, lengths, rows: Int32, width: Int32,
+             live_rows_ptr: cute.Pointer | None = None):
         tx, _, _ = cute.arch.thread_idx()
         bx, _, _ = cute.arch.block_idx()
         idx = bx * 128 + tx
-        if idx < rows * self.heads:
+        eff_rows = rows
+        if const_expr(live_rows_ptr is not None):
+            eff_rows = load_live_rows(rows, live_rows_ptr)
+        if idx < eff_rows * self.heads:
             weights[idx] = scale[idx] * Float32(128 ** -0.5)
         if const_expr(self.mode == "decode" and not self.reference):
             # The decode scorer's max_rows intervals split the rows' live pages
@@ -89,14 +100,14 @@ class _Index:
             # Each page's score is computed whole by one CTA either way.
             if idx <= self.rows:
                 total = Int32(0)
-                for r in cutlass.range(rows):
+                for r in cutlass.range(eff_rows):
                     live = cutlass.min(lengths[r], width)
                     total += ((live + Int32(63)) // Int32(64) + Int32(_SPLIT - 1)) // Int32(_SPLIT)
                 share = total // Int32(self.rows)
                 start = idx * share + cutlass.min(idx, total - share * Int32(self.rows))
                 row, before = Int32(0), Int32(0)
                 searching = Int32(1)
-                while row < rows and searching != 0:
+                while row < eff_rows and searching != 0:
                     live = cutlass.min(lengths[row], width)
                     segments = ((live + Int32(63)) // Int32(64) + Int32(_SPLIT - 1)) // Int32(_SPLIT)
                     if before + segments <= start:
@@ -108,7 +119,10 @@ class _Index:
                 schedule[Int64(idx) * 2 + 1] = start - before
         else:
             if idx <= rows:
-                schedule[Int64(idx) * 2] = idx
+                if const_expr(live_rows_ptr is None):
+                    schedule[Int64(idx) * 2] = idx
+                else:
+                    schedule[Int64(idx) * 2] = cutlass.min(idx, eff_rows)
                 schedule[Int64(idx) * 2 + 1] = Int32(0)
         if idx == 0:
             controls[0] = width
@@ -117,13 +131,22 @@ class _Index:
             controls[1] = Int32(1)
             controls[2] = Int32(0)
             controls[3] = Int32(0)
+            if const_expr(live_rows_ptr is not None):
+                controls[4] = eff_rows * Int32(self.heads)
 
     @cute.kernel
     def finish_scores(self, source, scores, starts, lengths, k_start, k_end,
-                      rows: Int32, width: Int32):
+                      rows: Int32, width: Int32,
+                      live_rows_ptr: cute.Pointer | None = None):
         tx, _, _ = cute.arch.thread_idx()
         rh, _, _ = cute.arch.block_idx()
-        row = rh % rows
+        if const_expr(live_rows_ptr is None):
+            row = rh % rows
+        else:
+            eff_rows = load_live_rows(rows, live_rows_ptr)
+            row = rh // Int32(self.heads)
+            if row >= eff_rows:
+                exit_thread()
         start = Int32(0)
         if const_expr(self.mode == "prefill"):
             start = k_start[row] // 128
@@ -151,42 +174,132 @@ class _Index:
             block += 128
 
     @cute.kernel
-    def publish(self, indices, starts, output, rows: Int32):
+    def publish(self, indices, starts, output, rows: Int32,
+                live_rows_ptr: cute.Pointer | None = None):
         tx, _, _ = cute.arch.thread_idx()
         bx, _, _ = cute.arch.block_idx()
-        idx = bx * 128 + tx
-        if idx < rows * self.heads * 16:
-            rh, slot = idx // 16, idx % 16
-            head, row = rh // rows, rh % rows
-            value = indices[idx]
-            rank = Int32(0)
-            for other_slot in cutlass.range_constexpr(16):
-                other = indices[Int64(rh) * 16 + other_slot]
-                if (other >= 0 and (value < 0 or other < value)) or (other == value and other_slot < slot):
-                    rank += 1
-            if value >= 0:
-                value -= starts[rh]
-            output[(Int64(head) * self.rows + row) * 16 + rank] = value
+        if const_expr(live_rows_ptr is None):
+            idx = bx * 128 + tx
+            if idx < rows * self.heads * 16:
+                rh, slot = idx // 16, idx % 16
+                head, row = rh // rows, rh % rows
+                value = indices[idx]
+                rank = Int32(0)
+                for other_slot in cutlass.range_constexpr(16):
+                    other = indices[Int64(rh) * 16 + other_slot]
+                    if (other >= 0 and (value < 0 or other < value)) or (other == value and other_slot < slot):
+                        rank += 1
+                if value >= 0:
+                    value -= starts[rh]
+                output[(Int64(head) * self.rows + row) * 16 + rank] = value
+        else:
+            eff_rows = load_live_rows(rows, live_rows_ptr)
+            limit = Int64(eff_rows) * Int64(self.heads * 16)
+            if Int64(bx) * Int64(128) >= limit:
+                exit_thread()
+            idx = Int64(bx) * Int64(128) + Int64(tx)
+            if idx < limit:
+                rh = Int32(idx // Int64(16))
+                slot = Int32(idx % Int64(16))
+                row = rh // Int32(self.heads)
+                head = rh % Int32(self.heads)
+                value = indices[idx]
+                rank = Int32(0)
+                for other_slot in cutlass.range_constexpr(16):
+                    other = indices[Int64(rh) * Int64(16) + Int64(other_slot)]
+                    if (other >= 0 and (value < 0 or other < value)) or (other == value and other_slot < slot):
+                        rank += 1
+                if value >= 0:
+                    value -= starts[rh]
+                output[(Int64(head) * Int64(self.rows) + Int64(row)) * Int64(16) + Int64(rank)] = value
 
     @cute.jit
     def select(self, source, scores, starts, lengths, k_start, k_end, indices, values,
-               output, rows: Int32, width: Int32, stream: cuda.CUstream):
-        self.finish_scores(source, scores, starts, lengths, k_start, k_end, rows, width).launch(
-            grid=(rows * self.heads, 1, 1), block=(128, 1, 1), stream=stream)
+               output, rows: Int32, width: Int32, stream: cuda.CUstream,
+               live_rows_ptr: cute.Pointer | None = None,
+               live_rh_ptr: cute.Pointer | None = None):
+        if const_expr(live_rows_ptr is None):
+            self.finish_scores(source, scores, starts, lengths, k_start, k_end, rows, width).launch(
+                grid=(rows * self.heads, 1, 1), block=(128, 1, 1), stream=stream)
+        else:
+            self.finish_scores(source, scores, starts, lengths, k_start, k_end, rows, width,
+                               live_rows_ptr).launch(
+                grid=(rows * self.heads, 1, 1), block=(128, 1, 1), stream=stream)
         n = rows * self.heads
         score_t = self._tensor(scores, (n * self.blocks,), (1,))
         start_t = self._tensor(starts, (n,), (1,))
         len_t = self._tensor(lengths, (n,), (1,))
         index_t = self._tensor(indices, (n * 16,), (1,))
         value_t = self._tensor(values, (n * 16,), (1,))
-        self.selector(score_t, start_t, len_t, value_t, index_t, value_t, index_t, start_t,
-            Int32(0), n, Int32(self.blocks), Int32(1), Int32(0), Int32(1), Int32(1),
-            Int32(16), Int32(0), Int32(self.blocks), Int32(0), Int32(1), Int32(1), Int32(0), stream)
-        self.publish(indices, starts, output, rows).launch(
-            grid=((rows * self.heads * 16 + 127) // 128, 1, 1), block=(128, 1, 1), stream=stream)
+        if const_expr(live_rows_ptr is None):
+            self.selector(score_t, start_t, len_t, value_t, index_t, value_t, index_t, start_t,
+                Int32(0), n, Int32(self.blocks), Int32(1), Int32(0), Int32(1), Int32(1),
+                Int32(16), Int32(0), Int32(self.blocks), Int32(0), Int32(1), Int32(1), Int32(0), stream)
+            self.publish(indices, starts, output, rows).launch(
+                grid=((rows * self.heads * 16 + 127) // 128, 1, 1), block=(128, 1, 1), stream=stream)
+        else:
+            self.selector(score_t, start_t, len_t, value_t, index_t, value_t, index_t, start_t,
+                Int32(0), n, Int32(self.blocks), Int32(1), Int32(0), Int32(1), Int32(1),
+                Int32(16), Int32(0), Int32(self.blocks), Int32(0), Int32(1), Int32(1), Int32(0), stream,
+                live_rows_ptr=live_rh_ptr)
+            self.publish(indices, starts, output, rows, live_rows_ptr).launch(
+                grid=((rows * self.heads * 16 + 127) // 128, 1, 1), block=(128, 1, 1), stream=stream)
 
 
 class _Decode(_Index):
+    @cute.jit
+    def _launch(self, q_fp8: cute.Pointer, q_scale: cute.Pointer, index_k_cache: cute.Pointer,
+                page_table: cute.Pointer, cache_lengths: cute.Pointer, q2k_indices: cute.Pointer,
+                scratch: cute.Pointer, rows: Int32, table_width: Int32, table_stride: Int32,
+                pool_pages: Int64, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        weights = self._ptr(scratch, self.offsets["weights"], Float32)
+        schedule = self._ptr(scratch, self.offsets["schedule"], Int32)
+        controls = self._ptr(scratch, self.offsets["controls"], Int32)
+        scores = self._ptr(scratch, self.offsets["scores"], Float32)
+        pages = self._ptr(scratch, self.offsets["pages"], Float32)
+        # Threads for every row's head weights and every schedule boundary.
+        if const_expr(live_rows_ptr is None):
+            self.init(q_scale, weights, schedule, controls, cache_lengths, rows, table_width * 64).launch(
+                grid=((rows * self.heads + 127) // 128 + (self.rows + 128) // 128, 1, 1), block=(128, 1, 1), stream=stream)
+            # The scoring kernel visits only live pages; initialize the padded page scores.
+            self.clear_pages(pages, rows).launch(grid=((rows * self.heads * self.pages + 127) // 128, 1, 1),
+                                               block=(128, 1, 1), stream=stream)
+            pages_t = self._tensor(pages, (self.heads, rows, self.pages), (Int64(rows) * self.pages, self.pages, 1))
+        else:
+            self.init(q_scale, weights, schedule, controls, cache_lengths, rows, table_width * 64,
+                      live_rows_ptr).launch(
+                grid=((rows * self.heads + 127) // 128 + (self.rows + 128) // 128, 1, 1), block=(128, 1, 1), stream=stream)
+            self.clear_pages_live(pages, rows, live_rows_ptr).launch(
+                grid=(rows, self.heads, (self.pages + 127) // 128), block=(128, 1, 1), stream=stream)
+            # Row-major [rows, heads, max_pages] scratch lets finish_scores, DSATiledTopkKernel
+            # (bounded by controls[4] = eff_rows * heads), and publish exit early on padded rows
+            # while publishing identical [heads, max_rows, 16] ABI output.
+            pages_t = self._tensor(pages, (self.heads, rows, self.pages),
+                                   (Int64(self.pages), Int64(self.heads) * Int64(self.pages), 1))
+        cache_bytes = cute.recast_ptr(index_k_cache, dtype=cutlass.Uint8)
+        self.scorer(
+            cute.recast_tensor(self._tensor(cute.recast_ptr(q_fp8, dtype=cutlass.Uint8),
+                (rows, self.heads, 128), (self.heads * 128, 128, 1)), cutlass.Uint8),
+            self._tensor(weights, (rows, self.heads), (self.heads, 1)),
+            cute.recast_tensor(self._tensor(cache_bytes,
+                (Int32(pool_pages), 64, 128), (8448, 128, 1)), cutlass.Uint8),
+            self._tensor(cute.recast_ptr(controls + 2, dtype=Int64), (1,), (1,)),
+            self._tensor(controls + 1, (1,), (1,)),
+            self._tensor(cute.recast_ptr(cache_bytes + 8192, dtype=Float32),
+                         (Int32(pool_pages), 64), (2112, 1)),
+            self._tensor(page_table, (rows, table_width), (Int64(table_stride), 1)),
+            self._tensor(cache_lengths, (rows,), (1,)),
+            self._tensor(schedule, (rows + 1 if const_expr(self.reference) else self.rows + 1, 2), (2, 1)),
+            self._tensor(controls, (1,), (1,)),
+            pages_t, stream)
+        live_rh_ptr = controls + 4 if const_expr(live_rows_ptr is not None) else None
+        self.select(pages, scores, self._ptr(scratch, self.offsets["starts"], Int32),
+            self._ptr(scratch, self.offsets["lengths"], Int32), cache_lengths, cache_lengths,
+            self._ptr(scratch, self.offsets["indices"], Int32),
+            self._ptr(scratch, self.offsets["values"], Float32), q2k_indices, rows, table_width, stream,
+            live_rows_ptr=live_rows_ptr, live_rh_ptr=live_rh_ptr)
+
     @cute.jit
     def __call__(self, q_fp8: cute.Pointer, q_scale: cute.Pointer, index_k_cache: cute.Pointer,
                  page_table: cute.Pointer, cache_lengths: cute.Pointer, q2k_indices: cute.Pointer,
@@ -232,6 +345,29 @@ class _Decode(_Index):
         if idx < Int64(rows) * self.heads * self.pages:
             pages[idx] = Float32(-Float32.inf)
 
+    @cute.kernel
+    def clear_pages_live(self, pages, rows: Int32, live_rows_ptr: cute.Pointer):
+        row, head, tile = cute.arch.block_idx()
+        if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+            exit_thread()
+        page = Int32(tile) * Int32(128) + Int32(cute.arch.thread_idx()[0])
+        if page < Int32(self.pages):
+            pages[(Int64(row) * Int64(self.heads) + Int64(head)) * Int64(self.pages) + Int64(page)] = Float32(-Float32.inf)
+
+
+class _DecodeLive:
+    def __init__(self, inner: _Decode):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q_fp8: cute.Pointer, q_scale: cute.Pointer, index_k_cache: cute.Pointer,
+                 page_table: cute.Pointer, cache_lengths: cute.Pointer, q2k_indices: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 table_width: Int32, table_stride: Int32, pool_pages: Int64, stream: cuda.CUstream):
+        self.inner._launch(q_fp8, q_scale, index_k_cache, page_table, cache_lengths,
+                           q2k_indices, scratch, rows, table_width, table_stride, pool_pages,
+                           stream, live_rows_ptr=live_rows_ptr)
+
 
 class _Prefill(_Index):
     @cute.jit
@@ -264,11 +400,15 @@ class _Prefill(_Index):
             self._ptr(scratch, self.offsets["values"], Float32), q2k_indices, rows, k_rows, stream)
 
 
-def compile_minimax_index_aot(*, max_rows, max_pages, mode="decode", reference=False, heads=4):
+def compile_minimax_index_aot(*, max_rows, max_pages, mode="decode", reference=False, heads=4,
+                              live_rows: bool = False):
     """``reference``: the former decode scoring (tests only; same ABI and results)."""
+    _validate_live_rows(live_rows)
     _layout(int(max_rows), int(max_pages), mode, heads)
     if reference and mode != "decode":
         raise ValueError("the reference arm is a decode program")
+    if live_rows and mode != "decode":
+        raise ValueError("live_rows is supported only for mode='decode'")
     launch = (_Decode if mode == "decode" else _Prefill)(int(max_rows), int(max_pages), mode, reference, heads)
     operands = [Operand("q_fp8", torch.float8_e4m3fn, f"[rows,{heads},128]"),
                 Operand("q_scale", torch.float32, f"[rows,{heads}]")]
@@ -285,10 +425,15 @@ def compile_minimax_index_aot(*, max_rows, max_pages, mode="decode", reference=F
         scalars = (Scalar("rows"), Scalar("k_rows"))
     operands += [Operand("q2k_indices", torch.int32, f"[{heads},{max_rows},16]", "out", align=4),
                  Operand("scratch", torch.uint8, f"[{launch.nbytes}]", "scratch")]
+    operands_tuple = tuple(operands)
+    if live_rows:
+        launch = _DecodeLive(launch)
+        operands_tuple = with_live_rows(operands_tuple, True)
     return compile_program(launch, name=f"minimax_index_{mode}" + ("_reference" if reference else ""),
-        operands=tuple(operands), scalars=scalars,
+        operands=operands_tuple, scalars=scalars,
         key=(int(max_rows), int(max_pages), mode) + (("reference",) if reference else ())
-            + ((heads,) if heads != 4 else ()),
+            + ((heads,) if heads != 4 else ()) + (("live_rows",) if live_rows else ()),
         geometry=dict(max_rows=int(max_rows), max_pages=int(max_pages), heads=heads,
-                      head_dim=128, block_tokens=128, topk=16, mode=mode),
-        scratch={"scratch": lambda rows: launch.nbytes}, doc=__doc__)
+                      head_dim=128, block_tokens=128, topk=16, mode=mode,
+                      **({"live_rows": True} if live_rows else {})),
+        scratch={"scratch": lambda rows: launch.inner.nbytes if live_rows else launch.nbytes}, doc=__doc__)

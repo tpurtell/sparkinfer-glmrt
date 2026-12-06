@@ -42,6 +42,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import u32_as_f32
+from b12x._lib.live_rows import exit_thread, load_live_rows
 
 __all__ = [
     "MINIMAX_ROUTER_TILES",
@@ -134,6 +135,20 @@ class RouterF32Gemv:
         return cute.struct(Storage)
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        tiles = (rows + Int32(self.rows_per_tile - 1)) // Int32(self.rows_per_tile)
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(x, w, out, rows).launch(
+                grid=(self.n // self.cols, tiles, 1),
+                block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(x, w, out, rows, live_rows_ptr).launch(
+                grid=(self.n // self.cols, tiles, 1),
+                block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
         tiles = (rows + Int32(self.rows_per_tile - 1)) // Int32(self.rows_per_tile)
@@ -143,13 +158,17 @@ class RouterF32Gemv:
 
     @cute.kernel
     def kernel(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer,
-               rows: Int32):
+               rows: Int32, live_rows_ptr: cute.Pointer | None = None):
         tidx = Int32(cute.arch.thread_idx()[0])
         warp = tidx // Int32(32)
         lane = tidx % Int32(32)
         col0 = Int64(cute.arch.block_idx()[0]) * Int64(self.cols)
         tile0 = Int32(cute.arch.block_idx()[1]) * Int32(self.rows_per_tile)
-        live = rows - tile0
+        eff_rows = load_live_rows(rows, live_rows_ptr)
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if tile0 >= eff_rows:
+                exit_thread()
+        live = eff_rows - tile0
         row0 = tile0
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(self._storage())
@@ -183,13 +202,13 @@ class RouterF32Gemv:
                     self._loop(acc, w_base, x_base, 1)
                     handled = Int32(1)
             if handled == Int32(0):
-                if rows >= Int32(self.rows_per_tile):
+                if eff_rows >= Int32(self.rows_per_tile):
                     # Slide the partial tail back to a full tile: same K
                     # partition and fold, full-tile address pattern instead of a
                     # per-row clamped one.  The store keeps the unshifted window
                     # as its lower bound, so the rows the previous tile owns are
                     # written once and the shift adds no duplicate writes.
-                    row0 = rows - Int32(self.rows_per_tile)
+                    row0 = eff_rows - Int32(self.rows_per_tile)
                     shifted_base = (Int64(x.toint()) + Int64(row0) * Int64(self.k * 2)
                                     + Int64(tidx) * Int64(8))
                     self._loop(acc, w_base, shifted_base, self.rows_per_tile)
@@ -205,7 +224,7 @@ class RouterF32Gemv:
                 partial[warp, i] = acc[i]
         cute.arch.sync_threads()
         if tidx < Int32(self.outputs):
-            self._store(partial, out, col0, row0, tile0, rows, tidx)
+            self._store(partial, out, col0, row0, tile0, eff_rows, tidx)
 
     @cute.jit
     def _loop(self, acc: cute.Tensor, w_base: Int64, x_base: Int64,
@@ -304,6 +323,17 @@ class RowTiledRouterF32:
         self.kernels = [RouterF32Gemv(n, k, cols=c, rows_per_tile=r, threads=threads)
                         for _, c, r in self.tiles]
         self.default = self.kernels[-1]
+
+    @cute.jit
+    def _launch(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        for i in cutlass.range_constexpr(len(self.kernels)):
+            if rows > Int32(self.floors[i]):
+                if rows <= Int32(self.limits[i]):
+                    self.kernels[i]._launch(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
+        if rows > Int32(self.limits[-1]):
+            self.default._launch(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer,

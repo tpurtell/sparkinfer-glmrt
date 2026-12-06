@@ -16,6 +16,13 @@ import torch
 from cutlass import Int32, Int64, const_expr
 
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import load_live_rows, with_live_rows
+
+
+def _validate_live_rows(live_rows: object) -> bool:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {type(live_rows).__name__}")
+    return live_rows
 
 
 def _layout(max_rows, max_batch, mode, query_heads=64, kv_heads=4):
@@ -97,6 +104,75 @@ class _Attention:
         return cute.recast_ptr(scratch + offset, dtype=Int32)
 
     @cute.jit
+    def _launch(self, query: cute.Pointer, key_cache: cute.Pointer, value_cache: cute.Pointer,
+                page_table: cute.Pointer,
+                cache_lengths: cute.Pointer, cu_seqlens_q: cute.Pointer,
+                q2k_indices: cute.Pointer, output: cute.Pointer, lse: cute.Pointer,
+                scratch: cute.Pointer, rows: Int32, batch: Int32, table_stride: Int32,
+                pool_pages: Int64, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        work = rows if const_expr(self.mode == "decode") else (rows + 7) // 8 + batch
+        requests = self._scratch(scratch, self.offsets["requests"])
+        tiles = self._scratch(scratch, self.offsets["tiles"])
+        zeros = self._scratch(scratch, self.offsets["zeros"])
+        valid = self._scratch(scratch, self.offsets["valid"])
+        blocks = self._scratch(scratch, self.offsets["union_blocks"])
+        masks = self._scratch(scratch, self.offsets["union_masks"])
+        counts = self._scratch(scratch, self.offsets["union_counts"])
+        if const_expr(live_rows_ptr is None):
+            self.metadata(cu_seqlens_q, requests, tiles, zeros, valid, work, batch).launch(
+                grid=((work + batch + 128) // 128, 1, 1), block=(128, 1, 1), stream=stream)
+        else:
+            self.metadata(cu_seqlens_q, requests, tiles, zeros, valid, work, batch,
+                          live_rows_ptr).launch(
+                grid=((work + batch + 128) // 128, 1, 1), block=(128, 1, 1), stream=stream)
+        union_blocks, union_masks, union_counts = None, None, None
+        if const_expr(self.mode == "extend"):
+            self.union(q2k_indices, cache_lengths, cu_seqlens_q, requests, tiles, valid,
+                       blocks, masks, counts, work).launch(
+                grid=(work, self.kv_heads, 1), block=(32, 1, 1), stream=stream)
+            union_blocks = self._tensor(blocks, (work, self.kv_heads, 128), (self.kv_heads * 128, 128, 1))
+            union_masks = self._tensor(masks, (work, self.kv_heads, 128), (self.kv_heads * 128, 128, 1))
+            union_counts = self._tensor(counts, (work, self.kv_heads), (self.kv_heads, 1))
+        if const_expr(self.int_layouts is not None):
+            # Logical head shape over physical record bases. The tile loader owns
+            # head/payload/metadata addressing, hence the zero head stride.
+            kl = cute.make_layout((Int32(pool_pages), 64, self.kv_heads, 128),
+                                  stride=(64 * self.record_bytes, self.record_bytes, 0, 1))
+            vl = cute.make_layout((Int32(pool_pages), 64, self.kv_heads, 128),
+                                  stride=(64 * self.value_record_bytes, self.value_record_bytes, 0, 1))
+            k = cute.recast_tensor(cute.make_tensor(key_cache, kl), cutlass.Uint8)
+            v = cute.recast_tensor(cute.make_tensor(value_cache, vl), cutlass.Uint8)
+        elif const_expr(self.kv_format == "bf16"):
+            kl = cute.make_layout((Int32(pool_pages), 64, self.kv_heads, 128),
+                                  stride=(64 * self.kv_heads * 128, self.kv_heads * 128, 128, 1))
+            k = cute.make_tensor(key_cache, kl)
+            v = cute.make_tensor(value_cache, kl)
+        else:
+            kl = cute.make_layout((Int32(pool_pages), 64, self.kv_heads, 128),
+                                  stride=(64 * self.record_bytes, self.kv_heads * 128, 128, 1))
+            # Raw-pointer lowering erases byte signedness; restore it at the adapter boundary.
+            k = cute.recast_tensor(cute.make_tensor(key_cache, kl), cutlass.Uint8)
+            v = cute.recast_tensor(cute.make_tensor(value_cache, kl), cutlass.Uint8)
+        dummy_float = self._tensor(cute.recast_ptr(zeros, dtype=cutlass.Float32), (1,), (1,))
+        dummy_desc = self._tensor(cute.recast_ptr(zeros, dtype=Int64), (1,), (1,))
+        self.forward(
+            self._tensor(query, (rows, self.query_heads, 128), (self.query_heads * 128, 128, 1)), k, v,
+            self._tensor(page_table, (batch, table_stride), (Int64(table_stride), 1)),
+            self._tensor(cache_lengths, (batch,), (1,)),
+            self._tensor(cu_seqlens_q, (batch + 1,), (1,)),
+            self._tensor(requests, (work,), (1,)), self._tensor(tiles, (work,), (1,)),
+            self._tensor(zeros, (work,), (1,)), self._tensor(zeros, (batch + 1,), (1,)),
+            self._tensor(zeros, (1,), (1,)), self._tensor(zeros, (batch,), (1,)),
+            self._tensor(valid, (work,), (1,)),
+            self._tensor(q2k_indices, (self.kv_heads, self.rows, 16), (self.rows * 16, 16, 1)),
+            union_blocks, union_masks, union_counts, dummy_float, None,
+            self._tensor(output, (rows, self.query_heads, 128), (self.query_heads * 128, 128, 1)),
+            # The kernel indexes LSE as [head, row]; the ABI stores [rows,heads].
+            self._tensor(lse, (self.query_heads, rows), (1, self.query_heads)),
+            None, None, dummy_desc, dummy_desc, stream)
+
+    @cute.jit
     def __call__(self, query: cute.Pointer, key_cache: cute.Pointer, value_cache: cute.Pointer,
                  page_table: cute.Pointer,
                  cache_lengths: cute.Pointer, cu_seqlens_q: cute.Pointer,
@@ -160,24 +236,45 @@ class _Attention:
             None, None, dummy_desc, dummy_desc, stream)
 
     @cute.kernel
-    def metadata(self, cu, requests, tiles, zeros, valid, work: Int32, batch: Int32):
+    def metadata(self, cu, requests, tiles, zeros, valid, work: Int32, batch: Int32,
+                 live_rows_ptr: cute.Pointer | None = None):
         tx, _, _ = cute.arch.thread_idx()
         bx, _, _ = cute.arch.block_idx()
         idx = bx * 128 + tx
         if idx < work or idx <= batch:
             zeros[idx] = Int32(0)
         if idx < work:
-            req, base, searching = Int32(0), Int32(0), Int32(1)
-            while req < batch and searching != 0:
-                n = (cu[req + 1] - cu[req] + self.tokens - 1) // self.tokens
-                if idx < base + n:
-                    searching = Int32(0)
+            if const_expr(live_rows_ptr is None):
+                req, base, searching = Int32(0), Int32(0), Int32(1)
+                while req < batch and searching != 0:
+                    n = (cu[req + 1] - cu[req] + self.tokens - 1) // self.tokens
+                    if idx < base + n:
+                        searching = Int32(0)
+                    else:
+                        base += n
+                        req += 1
+                valid[idx] = Int32(req < batch)
+                requests[idx] = req if req < batch else Int32(0)
+                tiles[idx] = idx - base if req < batch else Int32(0)
+            else:
+                live_rows = load_live_rows(work, live_rows_ptr)
+                if idx < live_rows:
+                    req_limit = cutlass.min(batch, live_rows)
+                    req, base, searching = Int32(0), Int32(0), Int32(1)
+                    while req < req_limit and searching != 0:
+                        n = (cu[req + 1] - cu[req] + self.tokens - 1) // self.tokens
+                        if idx < base + n:
+                            searching = Int32(0)
+                        else:
+                            base += n
+                            req += 1
+                    valid[idx] = Int32(req < req_limit)
+                    requests[idx] = req if req < req_limit else Int32(0)
+                    tiles[idx] = idx - base if req < req_limit else Int32(0)
                 else:
-                    base += n
-                    req += 1
-            valid[idx] = Int32(req < batch)
-            requests[idx] = req if req < batch else Int32(0)
-            tiles[idx] = idx - base if req < batch else Int32(0)
+                    valid[idx] = Int32(0)
+                    requests[idx] = Int32(0)
+                    tiles[idx] = Int32(0)
 
     @cute.kernel
     def union(self, selections, lengths, cu, requests, tiles, valid,
@@ -224,7 +321,26 @@ class _Attention:
             counts[Int64(wi) * self.kv_heads + head] = count
 
 
-def compile_minimax_attention_aot(*, max_rows, max_batch, mode="decode", query_heads=64, kv_heads=4, kv_format="fp8"):
+class _AttentionLive:
+    def __init__(self, inner: _Attention):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, key_cache: cute.Pointer, value_cache: cute.Pointer,
+                 page_table: cute.Pointer, cache_lengths: cute.Pointer, cu_seqlens_q: cute.Pointer,
+                 q2k_indices: cute.Pointer, output: cute.Pointer, lse: cute.Pointer,
+                 scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, batch: Int32,
+                 table_stride: Int32, pool_pages: Int64, stream: cuda.CUstream):
+        self.inner._launch(query, key_cache, value_cache, page_table, cache_lengths,
+                           cu_seqlens_q, q2k_indices, output, lse, scratch, rows, batch,
+                           table_stride, pool_pages, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_minimax_attention_aot(*, max_rows, max_batch, mode="decode", query_heads=64, kv_heads=4,
+                                  kv_format="fp8", live_rows: bool = False):
+    _validate_live_rows(live_rows)
+    if live_rows and mode != "decode":
+        raise ValueError("live_rows is supported only for mode='decode'")
     launch = _Attention(int(max_rows), int(max_batch), mode, query_heads, kv_heads, kv_format)
     legacy = kv_format == "fp8"
     bf16 = kv_format == "bf16"
@@ -250,13 +366,19 @@ def compile_minimax_attention_aot(*, max_rows, max_batch, mode="decode", query_h
         Operand("output", torch.bfloat16, f"[rows,{query_heads},128]", "out"),
         Operand("lse", torch.float32, f"[rows,{query_heads}] base-2", "out"),
         Operand("scratch", torch.uint8, f"[{launch.nbytes}]", "scratch"))
+    nbytes = launch.nbytes
+    if live_rows:
+        launch = _AttentionLive(launch)
+        operands = with_live_rows(operands, True)
     return compile_program(launch, name=f"minimax_attention_{mode}", operands=operands,
         scalars=(Scalar("rows"), Scalar("batch"), Scalar("table_stride"), Scalar("pool_pages", "int64", "must fit signed int32 page extent")),
-        key=(int(max_rows), int(max_batch), mode) + ((query_heads, kv_heads) if kv_heads != 4 else ()) + (() if legacy else (kv_format,)),
-        scratch={"scratch": lambda rows: launch.nbytes}, version=3,
+        key=(int(max_rows), int(max_batch), mode) + ((query_heads, kv_heads) if kv_heads != 4 else ())
+            + (() if legacy else (kv_format,)) + (("live_rows",) if live_rows else ()),
+        scratch={"scratch": lambda rows: nbytes}, version=3,
         geometry=dict(max_rows=int(max_rows), max_batch=int(max_batch), page_rows=64,
                       query_heads=query_heads, kv_heads=kv_heads, head_dim=128, block_tokens=128,
                       topk=16, mode=mode, softmax_scale=128 ** -0.5,
                       record_bytes=record_bytes,
                       **(dict(scale_offset=64 * kv_heads * 128, scale_stride=record_bytes - kv_heads * 128)
-                         if legacy else dict(kv_format=kv_format, value_record_bytes=value_bytes))), doc=__doc__)
+                         if legacy else dict(kv_format=kv_format, value_record_bytes=value_bytes)),
+                      **({"live_rows": True} if live_rows else {})), doc=__doc__)
