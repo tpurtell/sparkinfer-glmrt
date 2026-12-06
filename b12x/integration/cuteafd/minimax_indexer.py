@@ -270,8 +270,11 @@ class _Decode(_Index):
             self.init(q_scale, weights, schedule, controls, cache_lengths, rows, table_width * 64,
                       live_rows_ptr).launch(
                 grid=((rows * self.heads + 127) // 128 + (self.rows + 128) // 128, 1, 1), block=(128, 1, 1), stream=stream)
+            clear_blocks = Int32(
+                (Int64(rows) * Int64(self.heads * self.pages) + Int64(127)) // Int64(128)
+            )
             self.clear_pages_live(pages, rows, live_rows_ptr).launch(
-                grid=(rows, self.heads, (self.pages + 127) // 128), block=(128, 1, 1), stream=stream)
+                grid=(clear_blocks, 1, 1), block=(128, 1, 1), stream=stream)
             # Row-major [rows, heads, max_pages] scratch lets finish_scores, DSATiledTopkKernel
             # (bounded by controls[4] = eff_rows * heads), and publish exit early on padded rows
             # while publishing identical [heads, max_rows, 16] ABI output.
@@ -347,12 +350,16 @@ class _Decode(_Index):
 
     @cute.kernel
     def clear_pages_live(self, pages, rows: Int32, live_rows_ptr: cute.Pointer):
-        row, head, tile = cute.arch.block_idx()
-        if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+        tx, _, _ = cute.arch.thread_idx()
+        bx, _, _ = cute.arch.block_idx()
+        eff_rows = load_live_rows(rows, live_rows_ptr)
+        limit = Int64(eff_rows) * Int64(self.heads * self.pages)
+        base = Int64(bx) * Int64(128)
+        if base >= limit:
             exit_thread()
-        page = Int32(tile) * Int32(128) + Int32(cute.arch.thread_idx()[0])
-        if page < Int32(self.pages):
-            pages[(Int64(row) * Int64(self.heads) + Int64(head)) * Int64(self.pages) + Int64(page)] = Float32(-Float32.inf)
+        idx = base + Int64(tx)
+        if idx < limit:
+            pages[idx] = Float32(-Float32.inf)
 
 
 class _DecodeLive:

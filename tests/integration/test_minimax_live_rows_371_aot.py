@@ -21,10 +21,13 @@ import pytest
 from ..conftest import require_b12x
 
 torch = pytest.importorskip("torch")
-pytest.importorskip("cutlass")
+cutlass = pytest.importorskip("cutlass")
+import cuda.bindings.driver as cuda_drv
+import cutlass.cute as cute
+from cutlass import Int32
 
 ROOT = Path(__file__).resolve().parents[2]
-BASELINE_COMMIT = "f1df1be61cc9d2993eeca9151fa24604ec698660"
+BASELINE_COMMIT = "040305836dc105c22fb69b4b91861d2bd4b42bc8"
 
 
 def _run_cpu_py(
@@ -368,7 +371,7 @@ print("OK")
 
 @pytest.mark.parametrize("arch", ["sm120", "sm121"])
 def test_non_live_aot_byte_exact_vs_baseline(tmp_path: Path, arch: str):
-    """Verify live_rows=False produces byte-identical .h and embedded .cubin vs baseline f1df1be61cc9."""
+    """Verify live_rows=False produces byte-identical .h and embedded .cubin vs baseline 040305836dc1."""
     check_commit = subprocess.run(
         ["git", "-c", "safe.directory=*", "cat-file", "-e", f"{BASELINE_COMMIT}^{{commit}}"],
         cwd=ROOT,
@@ -463,6 +466,179 @@ print("OK")
     for name in base_cubins:
         assert (head_out / name).read_bytes() == (base_out / name).read_bytes(), f"{arch} cubin drift: {name}"
     print(f"BYTE_EXACT {arch}: headers={len(base_headers)} cubins={len(base_cubins)}")
+
+
+@pytest.mark.parametrize("arch", ["sm120", "sm121"])
+def test_minimax_index_live_clear_grid_bounds_cpu(tmp_path: Path, arch: str):
+    """Regression for Review #921 R1 #2: clear_pages_live uses flat 1D grid.x so all _layout capacities fit CUDA grid limits."""
+    code = (
+        "import subprocess\n"
+        "from pathlib import Path\n"
+        "import torch\n"
+        "from b12x._lib.aot_target import describe_target\n"
+        "from b12x.integration.cuteafd._common import exportable_compilation, validate_exported_header\n"
+        "from b12x.integration.cuteafd.minimax_indexer import _layout, compile_minimax_index_aot\n"
+        + _CUBIN_HELPERS_SNIPPET
+        + f"""
+arch = {arch!r}
+describe_target(arch)
+assert not torch.cuda.is_initialized()
+out_dir = Path({str(tmp_path / f"idx_grid_{arch}")!r})
+out_dir.mkdir(parents=True, exist_ok=True)
+cubin_dir = out_dir / "cubins"
+cubin_dir.mkdir(parents=True, exist_ok=True)
+
+# Every capacity below is accepted by _layout():
+# - (1, 8_388_481, 2): exact Review #921 repro where old grid.z = 65_536 exceeded CUDA's 65_535 limit
+# - (2, 8_388_481, 2): multi-row bucket with >65_535 page tiles
+# - (1, 2_147_483_646, 2): absolute _layout() max_pages ceiling (heads * max_rows * blocks == 2^31 - 1)
+# - (70_000, 1, 2): max_rows > 65_535 so grid.y/z cannot hold rows either
+capacities = [
+    ("r1_p8388481_h2", 1, 8_388_481, 2),
+    ("r2_p8388481_h2", 2, 8_388_481, 2),
+    ("r1_pmax_h2", 1, 2_147_483_646, 2),
+    ("r70000_p1_h2", 70_000, 1, 2),
+]
+with exportable_compilation():
+    for tag, max_rows, max_pages, heads in capacities:
+        _layout(max_rows, max_pages, "decode", heads)
+        clear_blocks = (max_rows * heads * max_pages + 127) // 128
+        assert 1 <= clear_blocks <= (2**31 - 1), (tag, clear_blocks)
+        prog = compile_minimax_index_aot(
+            max_rows=max_rows, max_pages=max_pages, mode="decode", heads=heads, live_rows=True
+        )
+        sym = f"idx_{{tag}}_live"
+        prog.export_to_c(str(out_dir), sym, sym)
+        validate_exported_header(prog, out_dir / f"{{sym}}.h", sym)
+        res, cubins = audit_object_res_usage(out_dir / f"{{sym}}.o", cubin_dir)
+        for fn, reg, stack, shared, local in res:
+            assert local == 0, f"{{arch}} {{tag}} {{fn}}: LOCAL={{local}}"
+            assert stack == 0, f"{{arch}} {{tag}} {{fn}}: STACK={{stack}}"
+        # Confirm clear_pages_live uses only CTAID.X (never CTAID.Y or CTAID.Z).
+        found_clear = False
+        for idx, cubin in enumerate(cubins):
+            cubin_path = cubin_dir / f"{{sym}}_{{idx}}_sass.cubin"
+            cubin_path.write_bytes(cubin)
+            sass = subprocess.check_output(["cuobjdump", "-sass", str(cubin_path)], text=True)
+            cur_fn = None
+            cur_lines = []
+            for line in sass.splitlines():
+                if "Function :" in line:
+                    if cur_fn and "clear_pages_live" in cur_fn:
+                        body = "\\n".join(cur_lines)
+                        assert "SR_CTAID.Y" not in body and "SR_CTAID.Z" not in body, (tag, cur_fn)
+                        found_clear = True
+                    cur_fn = line.split("Function :", 1)[1].strip()
+                    cur_lines = []
+                else:
+                    cur_lines.append(line)
+            if cur_fn and "clear_pages_live" in cur_fn:
+                body = "\\n".join(cur_lines)
+                assert "SR_CTAID.Y" not in body and "SR_CTAID.Z" not in body, (tag, cur_fn)
+                found_clear = True
+        assert found_clear, f"{{arch}} {{tag}}: clear_pages_live kernel not found in cubin"
+        print(f"GRID_OK {{arch}} {{tag}}: clear_blocks={{clear_blocks}} kernels={{len(res)}}")
+assert not torch.cuda.is_initialized()
+print("OK")
+"""
+    )
+    res = _run_cpu_py(
+        code,
+        tmp_path,
+        extra_env={
+            "B12X_AOT_CACHE_DIR": str(tmp_path / f"idx_grid_cache_{arch}"),
+            "CUTE_DSL_CACHE_DIR": str(tmp_path / f"idx_grid_cute_{arch}"),
+        },
+    )
+    assert res.returncode == 0, f"FAILED:\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    print(res.stdout)
+    assert res.stdout.strip().endswith("OK")
+
+
+@pytest.mark.parametrize("arch", ["sm120", "sm121"])
+def test_dense_mxfp8_auto_live_active_row_routing_aot_cpu(tmp_path: Path, arch: str):
+    """Regression for Review #921 R1 #1: live decode='auto' preserves SM120 split_decode+prefill routing without duplicate kernels."""
+    code = (
+        "from pathlib import Path\n"
+        "import torch\n"
+        "from b12x._lib.aot_target import describe_target\n"
+        "from b12x.integration.cuteafd._common import exportable_compilation, validate_exported_header\n"
+        "from b12x.integration.cuteafd.dense_mxfp8 import NATIVE_DECODE_ROWS, compile_dense_mxfp8_aot\n"
+        + _CUBIN_HELPERS_SNIPPET
+        + f"""
+arch = {arch!r}
+describe_target(arch)
+assert not torch.cuda.is_initialized()
+out_dir = Path({str(tmp_path / f"mxfp8_auto_{arch}")!r})
+out_dir.mkdir(parents=True, exist_ok=True)
+cubin_dir = out_dir / "cubins"
+cubin_dir.mkdir(parents=True, exist_ok=True)
+
+shapes = [
+    ("k6144_n8192_s1", 6144, 8192, 1),
+    ("k6144_n512_s1", 6144, 512, 1),
+    ("k3072_n6144_s2", 3072, 6144, 2),
+    ("k128_n32_unmeasured", 128, 32, 1),
+]
+with exportable_compilation():
+    for tag, k, n, side in shapes:
+        cutoff = NATIVE_DECODE_ROWS.get((k, n), 0) if arch == "sm120" else 0
+        prog_base = compile_dense_mxfp8_aot(
+            input_features=k, output_features=n, encoding="mxfp8",
+            sharded_side=side, input_dtype="bf16", rotation_count=1,
+            decode="auto", live_rows=False,
+        )
+        prog_live = compile_dense_mxfp8_aot(
+            input_features=k, output_features=n, encoding="mxfp8",
+            sharded_side=side, input_dtype="bf16", rotation_count=1,
+            decode="auto", live_rows=True,
+        )
+        sym_b = f"auto_{{tag}}_base"
+        sym_l = f"auto_{{tag}}_live"
+        prog_base.export_to_c(str(out_dir), sym_b, sym_b)
+        prog_live.export_to_c(str(out_dir), sym_l, sym_l)
+        validate_exported_header(prog_base, out_dir / f"{{sym_b}}.h", sym_b)
+        validate_exported_header(prog_live, out_dir / f"{{sym_l}}.h", sym_l)
+        base_res, _ = audit_object_res_usage(out_dir / f"{{sym_b}}.o", cubin_dir)
+        live_res, _ = audit_object_res_usage(out_dir / f"{{sym_l}}.o", cubin_dir)
+        fn_names = [r[0] for r in live_res]
+        if cutoff > 0:
+            # SM120 measured shape: exactly 2 live kernels (split_decode + prefill), zero duplicates.
+            assert len(live_res) == 2, (arch, tag, fn_names)
+            assert any("split_decode" in name for name in fn_names), (arch, tag, fn_names)
+            assert any("prefill" in name for name in fn_names), (arch, tag, fn_names)
+        else:
+            # SM121 or unmeasured shape: decode_rows == 0 folds to prefill-only (1 kernel).
+            assert len(live_res) == 1, (arch, tag, fn_names)
+            assert any("prefill" in name for name in fn_names), (arch, tag, fn_names)
+        base_by_kind = {{}}
+        for fn, reg, stack, shared, local in base_res:
+            kind = "split_decode" if "split_decode" in fn else "prefill"
+            base_by_kind[kind] = (reg, stack, shared, local)
+        for fn, reg, stack, shared, local in live_res:
+            kind = "split_decode" if "split_decode" in fn else "prefill"
+            b_reg, b_stack, b_shared, b_local = base_by_kind[kind]
+            assert local == 0, f"{{arch}} {{tag}} {{fn}}: LOCAL={{local}}"
+            assert stack <= b_stack, f"{{arch}} {{tag}} {{fn}}: STACK regression {{stack}} > base {{b_stack}}"
+        print(
+            f"AUTO_ROUTING {{arch}} {{tag}}: cutoff={{cutoff}} kernels={{len(base_res)}}->{{len(live_res)}} "
+            f"res={{[(('split_decode' if 'split_decode' in r[0] else 'prefill'), r[1], r[2], r[4]) for r in live_res]}}"
+        )
+assert not torch.cuda.is_initialized()
+print("OK")
+"""
+    )
+    res = _run_cpu_py(
+        code,
+        tmp_path,
+        extra_env={
+            "B12X_AOT_CACHE_DIR": str(tmp_path / f"mxfp8_auto_cache_{arch}"),
+            "CUTE_DSL_CACHE_DIR": str(tmp_path / f"mxfp8_auto_cute_{arch}"),
+        },
+    )
+    assert res.returncode == 0, f"FAILED:\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    print(res.stdout)
+    assert res.stdout.strip().endswith("OK")
 
 
 # ---------------------------------------------------------------------------
@@ -1527,4 +1703,391 @@ def test_dense_mxfp8_trellis_f16_live_rows_gpu():
                 assert _bit_equal(out_live[:clamped], frozen_ref[:clamped]), raw_live
             assert torch.isnan(out_live[clamped:]).all(), raw_live
         assert torch.cuda.memory_allocated() == alloc_before
+
+
+# ---------------------------------------------------------------------------
+# GPU Test 7: Review #921 R1 #2 — minimax_index_decode with max_pages=8_388_481 (>65535 tiles)
+# ---------------------------------------------------------------------------
+
+def test_minimax_index_decode_live_large_max_pages_gpu():
+    """Verify clear_pages_live succeeds on GPU at max_pages=8_388_481 (65,536 page tiles, past CUDA's 65,535 grid.z cap)."""
+    device = require_b12x()
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.integration.cuteafd.minimax_indexer import _layout, compile_minimax_index_aot
+
+    heads = 2
+    max_rows = 2
+    max_pages = 8_388_481  # (max_pages + 127) // 128 == 65_536 > 65_535
+    live_table_pages = 16
+    stride = live_table_pages + 2
+    pool_pages = 32
+    _, offsets, _ = _layout(max_rows, max_pages, "decode", heads)
+
+    gen = torch.Generator(device=device).manual_seed(37108)
+    cache = torch.empty((pool_pages, 8448), dtype=torch.uint8, device=device)
+    keys = (torch.rand((pool_pages, 64, 128), generator=gen, device=device) * 4 - 2).to(torch.float8_e4m3fn)
+    scales = torch.rand((pool_pages, 64), generator=gen, device=device) + 0.5
+    cache[:, :8192] = keys.view(torch.uint8).reshape(pool_pages, 8192)
+    cache[:, 8192:] = scales.view(torch.uint8).reshape(pool_pages, 256)
+
+    q_clean = (torch.rand((max_rows, heads, 128), generator=gen, device=device) * 4 - 2).to(torch.float8_e4m3fn)
+    qs_clean = torch.rand((max_rows, heads), generator=gen, device=device) + 0.5
+    lengths_clean = torch.tensor([live_table_pages * 64 - 17, live_table_pages * 64 - 129], dtype=torch.int32, device=device)
+    table_clean = torch.full((max_rows, stride), -1, dtype=torch.int32, device=device)
+    table_clean[0, :live_table_pages] = torch.arange(live_table_pages, dtype=torch.int32, device=device)
+    table_clean[1, : live_table_pages - 2] = torch.arange(live_table_pages, 2 * live_table_pages - 2, dtype=torch.int32, device=device)
+
+    prog_live = compile_minimax_index_aot(max_rows=max_rows, max_pages=max_pages, mode="decode", heads=heads, live_rows=True)
+    prog_base = compile_minimax_index_aot(max_rows=max_rows, max_pages=max_pages, mode="decode", heads=heads, live_rows=False)
+
+    q_work, qs_work = q_clean.clone(), qs_clean.clone()
+    table_work, lengths_work = table_clean.clone(), lengths_clean.clone()
+    out_live = torch.full((heads, max_rows, 16), -77, dtype=torch.int32, device=device)
+    out_ref = torch.full((heads, max_rows, 16), -77, dtype=torch.int32, device=device)
+    scr_live = torch.empty(prog_live.scratch_bytes(max_rows)["scratch"], dtype=torch.uint8, device=device)
+    scr_ref = torch.empty(prog_base.scratch_bytes(max_rows)["scratch"], dtype=torch.uint8, device=device)
+    d_live = _live_scalar(1, device)
+
+    # Slice covering the per-row pages buffer inside scratch: [max_rows, heads, max_pages] float32.
+    pages_off = offsets["pages"]
+    pages_bytes = max_rows * heads * max_pages * 4
+    pages_view = scr_live[pages_off : pages_off + pages_bytes].view(torch.float32).reshape(max_rows, heads, max_pages)
+
+    # Warmup before guard
+    prog_base.launch(q_clean.view(torch.uint8), qs_clean, cache, table_clean, lengths_clean, out_ref, scr_ref,
+                     scalars=(max_rows, live_table_pages, stride, pool_pages))
+    prog_live.launch(q_work.view(torch.uint8), qs_work, cache, table_work, lengths_work, out_live, scr_live, d_live,
+                     scalars=(max_rows, live_table_pages, stride, pool_pages))
+    torch.cuda.synchronize()
+
+    with kernel_resolution_guard("minimax_index_decode_large_max_pages_live"):
+        for run_bucket in (1, 2):
+            for raw_live in dict.fromkeys((0, 1, run_bucket, -3, run_bucket + 4)):
+                clamped = max(0, min(raw_live, run_bucket))
+                q_work.copy_(q_clean)
+                qs_work.copy_(qs_clean)
+                table_work.copy_(table_clean)
+                lengths_work.copy_(lengths_clean)
+                if clamped < run_bucket:
+                    qs_work[clamped:run_bucket].fill_(float("nan"))
+                    table_work[clamped:run_bucket].fill_(999999999)
+                    lengths_work[clamped:run_bucket].fill_(999999999)
+                out_live.fill_(-77)
+                pages_view.fill_(123.5)
+                d_live.fill_(raw_live)
+                prog_live.launch(q_work.view(torch.uint8), qs_work, cache, table_work, lengths_work, out_live, scr_live, d_live,
+                                 scalars=(run_bucket, live_table_pages, stride, pool_pages))
+                if clamped > 0:
+                    out_ref.fill_(-77)
+                    prog_base.launch(q_clean.view(torch.uint8), qs_clean, cache, table_clean, lengths_clean, out_ref, scr_ref,
+                                     scalars=(clamped, live_table_pages, stride, pool_pages))
+                    torch.cuda.synchronize()
+                    assert torch.equal(out_live[:, :clamped, :], out_ref[:, :clamped, :]), (run_bucket, raw_live)
+                    # Verify clear_pages_live cleared the far tail of active rows (past page 65_535 * 128).
+                    assert torch.isneginf(pages_view[:clamped, :, -1]).all(), (run_bucket, raw_live)
+                    assert torch.isneginf(pages_view[:clamped, :, 8_388_480]).all(), (run_bucket, raw_live)
+                else:
+                    torch.cuda.synchronize()
+                assert (out_live[:, clamped:, :] == -77).all(), (run_bucket, raw_live)
+                # Padded rows' page scratch must remain completely untouched by clear_pages_live.
+                if clamped < max_rows:
+                    assert (pages_view[clamped:, :, 0] == 123.5).all(), (run_bucket, raw_live)
+                    assert (pages_view[clamped:, :, -1] == 123.5).all(), (run_bucket, raw_live)
+
+        # NULL fallback
+        q_work.copy_(q_clean)
+        qs_work.copy_(qs_clean)
+        table_work.copy_(table_clean)
+        lengths_work.copy_(lengths_clean)
+        out_live.fill_(-77)
+        out_ref.fill_(-77)
+        prog_live.launch(q_work.view(torch.uint8), qs_work, cache, table_work, lengths_work, out_live, scr_live,
+                         _null_i32_ptr(device), scalars=(max_rows, live_table_pages, stride, pool_pages))
+        prog_base.launch(q_clean.view(torch.uint8), qs_clean, cache, table_clean, lengths_clean, out_ref, scr_ref,
+                         scalars=(max_rows, live_table_pages, stride, pool_pages))
+        torch.cuda.synchronize()
+        assert torch.equal(out_live, out_ref)
+
+        # Frozen CUDA graph capture & replay at bucket=2, max_pages=8_388_481
+        graph = torch.cuda.CUDAGraph()
+        d_live.fill_(1)
+        with torch.cuda.graph(graph):
+            prog_live.launch(q_work.view(torch.uint8), qs_work, cache, table_work, lengths_work, out_live, scr_live, d_live,
+                             scalars=(max_rows, live_table_pages, stride, pool_pages))
+        alloc_before = torch.cuda.memory_allocated()
+        for raw_live in (0, 1, 2, -2, 7):
+            clamped = max(0, min(raw_live, max_rows))
+            q_work.copy_(q_clean)
+            qs_work.copy_(qs_clean)
+            table_work.copy_(table_clean)
+            lengths_work.copy_(lengths_clean)
+            if clamped < max_rows:
+                qs_work[clamped:].fill_(float("nan"))
+                table_work[clamped:].fill_(999999999)
+                lengths_work[clamped:].fill_(999999999)
+            out_live.fill_(-77)
+            pages_view.fill_(123.5)
+            d_live.fill_(raw_live)
+            graph.replay()
+            if clamped > 0:
+                out_ref.fill_(-77)
+                prog_base.launch(q_clean.view(torch.uint8), qs_clean, cache, table_clean, lengths_clean, out_ref, scr_ref,
+                                 scalars=(clamped, live_table_pages, stride, pool_pages))
+                torch.cuda.synchronize()
+                assert torch.equal(out_live[:, :clamped, :], out_ref[:, :clamped, :]), raw_live
+            else:
+                torch.cuda.synchronize()
+            assert (out_live[:, clamped:, :] == -77).all(), raw_live
+            if clamped < max_rows:
+                assert (pages_view[clamped:, :, 0] == 123.5).all(), raw_live
+                assert (pages_view[clamped:, :, -1] == 123.5).all(), raw_live
+        assert torch.cuda.memory_allocated() == alloc_before
+
+
+# ---------------------------------------------------------------------------
+# GPU Test 8: Review #921 R1 #1 — dense_mxfp8 decode='auto' active-row device routing
+# ---------------------------------------------------------------------------
+
+class _DenseMxfp8DecodeGuardOnly:
+    def __init__(self, inner, limit):
+        self.inner = inner
+        self.limit = limit
+
+    @cute.jit
+    def __call__(self, rotated_inputs: cute.Pointer, payload: cute.Pointer,
+                 scales: cute.Pointer, records: cute.Pointer, output: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, rotation_id: Int32,
+                 cta_limit: Int32, stream: cuda_drv.CUstream):
+        self.inner._launch(rotated_inputs, payload, scales, records, output,
+                           rows, rotation_id, cta_limit, stream,
+                           live_rows_ptr=live_rows_ptr, live_rows_max=Int32(self.limit))
+
+
+class _DenseMxfp8PrefillGuardOnly:
+    def __init__(self, inner, low):
+        self.inner = inner
+        self.low = low
+
+    @cute.jit
+    def __call__(self, rotated_inputs: cute.Pointer, payload: cute.Pointer,
+                 scales: cute.Pointer, records: cute.Pointer, output: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, rotation_id: Int32,
+                 cta_limit: Int32, stream: cuda_drv.CUstream):
+        self.inner._launch(rotated_inputs, payload, scales, records, output,
+                           rows, rotation_id, cta_limit, stream,
+                           live_rows_ptr=live_rows_ptr, live_rows_min=Int32(self.low))
+
+
+@pytest.mark.parametrize("k,n,side,cutoff", ((3072, 6144, 2, 32), (6144, 512, 1, 64)))
+def test_dense_mxfp8_auto_live_device_cutoff_routing_and_graph_gpu(k: int, n: int, side: int, cutoff: int):
+    """Non-vacuous GPU proof of RoutedNativeMxfp8 active-row device guards (split_decode <= cutoff, prefill > cutoff)."""
+    device = require_b12x()
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.gemm.dense_mxfp8 import NativeMxfp8Decode, TrellisPrefillMxfp8
+    from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
+    from b12x.integration.cuteafd._live_rows import with_live_rows
+    from b12x.integration.cuteafd.dense_mxfp8 import (
+        NATIVE_DECODE_ROWS,
+        RoutedNativeMxfp8,
+        _DenseMxfp8Live,
+        compile_dense_mxfp8_quant_aot,
+        geometry,
+        record_bytes,
+    )
+
+    assert NATIVE_DECODE_ROWS[(k, n)] == cutoff
+    g = geometry(k, n, encoding="mxfp8", sharded_side=side, input_dtype="bf16", rotation_count=1)
+    base_ops = (
+        Operand("rotated_inputs", torch.int64, "[1]"),
+        Operand("payload", torch.uint8, f"[{k * n}]"),
+        Operand("scales", torch.uint8, f"[{n * k // 32}]"),
+        Operand("records", torch.uint8, "[record_bytes]"),
+        Operand("output", torch.float32, f"[rows,{n}]", "out"),
+    )
+    live_ops = with_live_rows(base_ops, True)
+    scalars = (Scalar("rows"), Scalar("rotation_id"), Scalar("cta_limit"))
+
+    # Compile active-cutoff RoutedNativeMxfp8 directly (bypasses SM121's decode_rows=0 override so
+    # SM120's live cutoff routing is executed and sanitizer-checked on SM121 GPU hardware).
+    routed_base_core = RoutedNativeMxfp8(g)
+    routed_live_core = RoutedNativeMxfp8(g)
+    assert routed_base_core.decode_rows == cutoff and routed_live_core.decode_rows == cutoff
+
+    prog_decode_guard = compile_program(
+        _DenseMxfp8DecodeGuardOnly(NativeMxfp8Decode(g), cutoff),
+        name="dense_mxfp8_test_decode_guard",
+        operands=live_ops,
+        scalars=scalars,
+        key=("test_decode_guard", *g.values(), cutoff),
+        geometry={**g, "live_rows": True},
+    )
+    prog_prefill_guard = compile_program(
+        _DenseMxfp8PrefillGuardOnly(TrellisPrefillMxfp8(g), cutoff + 1),
+        name="dense_mxfp8_test_prefill_guard",
+        operands=live_ops,
+        scalars=scalars,
+        key=("test_prefill_guard", *g.values(), cutoff + 1),
+        geometry={**g, "live_rows": True},
+    )
+    prog_routed_base = compile_program(
+        routed_base_core,
+        name="dense_mxfp8_test_routed_base",
+        operands=base_ops,
+        scalars=scalars,
+        key=("test_routed_active_base", *g.values(), cutoff),
+        geometry=g,
+    )
+    prog_routed_live = compile_program(
+        _DenseMxfp8Live(routed_live_core),
+        name="dense_mxfp8_test_routed_live",
+        operands=live_ops,
+        scalars=scalars,
+        key=("test_routed_active_live", *g.values(), cutoff),
+        geometry={**g, "live_rows": True},
+    )
+    quant_base = compile_dense_mxfp8_quant_aot(input_features=k, input_dtype="bf16", rotation_count=1, live_rows=False)
+    quant_live = compile_dense_mxfp8_quant_aot(input_features=k, input_dtype="bf16", rotation_count=1, live_rows=True)
+
+    max_bucket = 300
+    gen = torch.Generator(device=device).manual_seed(37109 + side * 13 + cutoff)
+    x_clean = torch.randn((max_bucket, k), generator=gen, device=device).bfloat16()
+    x_work = x_clean.clone()
+    table_clean = torch.tensor([x_clean.data_ptr()], dtype=torch.int64, device=device)
+    table_work = torch.tensor([x_work.data_ptr()], dtype=torch.int64, device=device)
+
+    weight_values = torch.randn((n, k), generator=gen, device=device).to(torch.float8_e4m3fn)
+    weight_scales = torch.randint(118, 125, (n, k // 32), generator=gen, dtype=torch.uint8, device=device)
+    payload = weight_values.view(torch.uint8)
+    scales = weight_scales
+    if side == 2:
+        payload = payload.reshape(n, k // 128, 128).permute(1, 0, 2).contiguous()
+        scales = scales.reshape(n, k // 128, 4).permute(1, 0, 2).contiguous()
+
+    records_ref = torch.empty(record_bytes(max_bucket, k), dtype=torch.uint8, device=device)
+    records_live = torch.empty(record_bytes(max_bucket, k), dtype=torch.uint8, device=device)
+    out_ref = torch.empty((max_bucket, n), dtype=torch.float32, device=device)
+    out_live = torch.empty((max_bucket, n), dtype=torch.float32, device=device)
+    d_live = _live_scalar(1, device)
+    limit = torch.cuda.get_device_properties(0).multi_processor_count * 4
+
+    # Warmup all compiled programs before freezing kernel resolution.
+    quant_base.launch(table_clean, records_ref, scalars=(max_bucket, 0, limit))
+    prog_routed_base.launch(table_clean, payload, scales, records_ref, out_ref, scalars=(max_bucket, 0, limit))
+    quant_live.launch(table_work, records_live, d_live, scalars=(max_bucket, 0, limit))
+    prog_decode_guard.launch(table_work, payload, scales, records_live, out_live, d_live, scalars=(96, 0, limit))
+    prog_prefill_guard.launch(table_work, payload, scales, records_live, out_live, d_live, scalars=(96, 0, limit))
+    prog_routed_live.launch(table_work, payload, scales, records_live, out_live, d_live, scalars=(96, 0, limit))
+    torch.cuda.synchronize()
+    frozen_ref = out_ref.clone()
+
+    def _graph_node_count(graph: torch.cuda.CUDAGraph) -> int:
+        err, _, n_nodes = cuda_drv.cuGraphGetNodes(graph.raw_cuda_graph(), 0)
+        assert err == cuda_drv.CUresult.CUDA_SUCCESS, err
+        return int(n_nodes)
+
+    with kernel_resolution_guard(f"dense_mxfp8_auto_cutoff_{k}_{n}_s{side}_c{cutoff}"):
+        # Part 1: Non-vacuous disjoint guard proof at bucket=96 (> cutoff).
+        guard_bucket = 96
+        for raw_live in (-5, 0, 1, 16, cutoff, cutoff + 1, 80, guard_bucket, guard_bucket + 20):
+            clamped = max(0, min(raw_live, guard_bucket))
+            x_work.copy_(x_clean)
+            if clamped < guard_bucket:
+                x_work[clamped:guard_bucket].fill_(float("nan"))
+            records_live.fill_(0xA5)
+            d_live.fill_(raw_live)
+            quant_live.launch(table_work, records_live, d_live, scalars=(guard_bucket, 0, limit))
+
+            # split_decode(live_rows_max=cutoff) must run ONLY when 1 <= clamped <= cutoff.
+            out_live.fill_(float("nan"))
+            prog_decode_guard.launch(table_work, payload, scales, records_live, out_live, d_live, scalars=(guard_bucket, 0, limit))
+            torch.cuda.synchronize()
+            if 1 <= clamped <= cutoff:
+                assert _bit_equal(out_live[:clamped], frozen_ref[:clamped]), ("decode_guard", raw_live)
+                assert torch.isnan(out_live[clamped:]).all(), ("decode_guard_tail", raw_live)
+            else:
+                assert torch.isnan(out_live).all(), ("decode_guard_must_exit", raw_live)
+
+            # prefill(live_rows_min=cutoff+1) must run ONLY when clamped >= cutoff + 1.
+            out_live.fill_(float("nan"))
+            prog_prefill_guard.launch(table_work, payload, scales, records_live, out_live, d_live, scalars=(guard_bucket, 0, limit))
+            torch.cuda.synchronize()
+            if clamped >= cutoff + 1:
+                assert _bit_equal(out_live[:clamped], frozen_ref[:clamped]), ("prefill_guard", raw_live)
+                assert torch.isnan(out_live[clamped:]).all(), ("prefill_guard_tail", raw_live)
+            else:
+                assert torch.isnan(out_live).all(), ("prefill_guard_must_exit", raw_live)
+
+        # NULL fallback at bucket=96 (> cutoff): eff_rows=96 > cutoff -> decode exits, prefill executes.
+        x_work.copy_(x_clean)
+        quant_live.launch(table_work, records_live, _null_i32_ptr(device), scalars=(guard_bucket, 0, limit))
+        out_live.fill_(float("nan"))
+        prog_decode_guard.launch(table_work, payload, scales, records_live, out_live, _null_i32_ptr(device), scalars=(guard_bucket, 0, limit))
+        torch.cuda.synchronize()
+        assert torch.isnan(out_live).all(), "decode_guard must exit on NULL when bucket > cutoff"
+        prog_prefill_guard.launch(table_work, payload, scales, records_live, out_live, _null_i32_ptr(device), scalars=(guard_bucket, 0, limit))
+        torch.cuda.synchronize()
+        assert _bit_equal(out_live[:guard_bucket], frozen_ref[:guard_bucket])
+        assert torch.isnan(out_live[guard_bucket:]).all()
+
+        # Part 2: Combined RoutedNativeMxfp8 eager + non-live RoutedNativeMxfp8 bitwise parity.
+        for bucket in (16, cutoff, cutoff + 1, 96, max_bucket):
+            test_lives = [0, 1, 16, cutoff, cutoff + 1, 80, bucket, -4, bucket + 15]
+            for raw_live in dict.fromkeys(test_lives):
+                clamped = max(0, min(raw_live, bucket))
+                x_work.copy_(x_clean)
+                if clamped < bucket:
+                    x_work[clamped:bucket].fill_(float("nan"))
+                records_live.fill_(0xA5)
+                out_live.fill_(float("nan"))
+                d_live.fill_(raw_live)
+                quant_live.launch(table_work, records_live, d_live, scalars=(bucket, 0, limit))
+                prog_routed_live.launch(table_work, payload, scales, records_live, out_live, d_live, scalars=(bucket, 0, limit))
+                if clamped > 0:
+                    out_ref.fill_(float("nan"))
+                    quant_base.launch(table_clean, records_ref, scalars=(clamped, 0, limit))
+                    prog_routed_base.launch(table_clean, payload, scales, records_ref, out_ref, scalars=(clamped, 0, limit))
+                    torch.cuda.synchronize()
+                    assert _bit_equal(out_live[:clamped], out_ref[:clamped]), (bucket, raw_live)
+                else:
+                    torch.cuda.synchronize()
+                used_rec = record_bytes(clamped, k) if clamped > 0 else 0
+                assert (records_live[used_rec:] == 0xA5).all(), (bucket, raw_live)
+                assert torch.isnan(out_live[clamped:]).all(), (bucket, raw_live)
+
+        # Part 3: Frozen CUDA graph node counts & replay across bucket <= cutoff (1 GEMM node) vs bucket > cutoff (2 GEMM nodes).
+        for g_bucket, expected_gemm_nodes in ((cutoff, 1), (96, 2), (max_bucket, 2)):
+            graph_gemm_only = torch.cuda.CUDAGraph(keep_graph=True)
+            d_live.fill_(16)
+            with torch.cuda.graph(graph_gemm_only):
+                prog_routed_live.launch(table_work, payload, scales, records_live, out_live, d_live, scalars=(g_bucket, 0, limit))
+            assert _graph_node_count(graph_gemm_only) == expected_gemm_nodes, (g_bucket, expected_gemm_nodes)
+
+            graph = torch.cuda.CUDAGraph(keep_graph=True)
+            x_work.copy_(x_clean)
+            with torch.cuda.graph(graph):
+                quant_live.launch(table_work, records_live, d_live, scalars=(g_bucket, 0, limit))
+                prog_routed_live.launch(table_work, payload, scales, records_live, out_live, d_live, scalars=(g_bucket, 0, limit))
+            assert _graph_node_count(graph) == 1 + expected_gemm_nodes
+            alloc_before = torch.cuda.memory_allocated()
+            for raw_live in (0, 1, 16, cutoff, cutoff + 1, 80, g_bucket, -2, g_bucket + 17):
+                clamped = max(0, min(raw_live, g_bucket))
+                x_work.copy_(x_clean)
+                if clamped < g_bucket:
+                    x_work[clamped:g_bucket].fill_(float("nan"))
+                records_live.fill_(0xA5)
+                out_live.fill_(float("nan"))
+                d_live.fill_(raw_live)
+                graph.replay()
+                if clamped > 0:
+                    out_ref.fill_(float("nan"))
+                    quant_base.launch(table_clean, records_ref, scalars=(clamped, 0, limit))
+                    prog_routed_base.launch(table_clean, payload, scales, records_ref, out_ref, scalars=(clamped, 0, limit))
+                    torch.cuda.synchronize()
+                    assert _bit_equal(out_live[:clamped], out_ref[:clamped]), (g_bucket, raw_live)
+                else:
+                    torch.cuda.synchronize()
+                used_rec = record_bytes(clamped, k) if clamped > 0 else 0
+                assert (records_live[used_rec:] == 0xA5).all(), (g_bucket, raw_live)
+                assert torch.isnan(out_live[clamped:]).all(), (g_bucket, raw_live)
+            assert torch.cuda.memory_allocated() == alloc_before
 

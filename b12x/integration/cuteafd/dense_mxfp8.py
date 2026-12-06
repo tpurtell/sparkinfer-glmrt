@@ -104,14 +104,32 @@ class RoutedNativeMxfp8:
                 scales: cute.Pointer, records: cute.Pointer, output: cute.Pointer,
                 rows: Int32, rotation_id: Int32, cta_limit: Int32,
                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
-        if rows <= Int32(self.decode_rows):
-            self.decode._launch(rotated_inputs, payload, scales, records, output,
-                                rows, rotation_id, cta_limit, stream,
-                                live_rows_ptr=live_rows_ptr)
-        else:
+        if cutlass.const_expr(live_rows_ptr is None):
+            if rows <= Int32(self.decode_rows):
+                self.decode._launch(rotated_inputs, payload, scales, records, output,
+                                    rows, rotation_id, cta_limit, stream)
+            else:
+                self.prefill._launch(rotated_inputs, payload, scales, records, output,
+                                     rows, rotation_id, cta_limit, stream)
+        elif cutlass.const_expr(self.decode_rows <= 0):
             self.prefill._launch(rotated_inputs, payload, scales, records, output,
                                  rows, rotation_id, cta_limit, stream,
                                  live_rows_ptr=live_rows_ptr)
+        else:
+            # Single call site for each kernel so CuTe DSL emits each once:
+            # buckets <= decode_rows launch only split_decode; wider buckets
+            # pair split_decode (1..decode_rows) with prefill (>decode_rows)
+            # via disjoint device-side live_rows guards so CUDA graph replay
+            # preserves active-row routing.
+            self.decode._launch(rotated_inputs, payload, scales, records, output,
+                                rows, rotation_id, cta_limit, stream,
+                                live_rows_ptr=live_rows_ptr,
+                                live_rows_max=Int32(self.decode_rows))
+            if rows > Int32(self.decode_rows):
+                self.prefill._launch(rotated_inputs, payload, scales, records, output,
+                                     rows, rotation_id, cta_limit, stream,
+                                     live_rows_ptr=live_rows_ptr,
+                                     live_rows_min=Int32(self.decode_rows + 1))
 
     @cute.jit
     def __call__(self, rotated_inputs: cute.Pointer, payload: cute.Pointer,
