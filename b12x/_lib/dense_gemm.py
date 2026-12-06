@@ -3699,32 +3699,13 @@ class DenseGemmKernel:
                                                                 )
                                                             ] = quant_scale
 
-                                    # Only synchronize before a persistent CTA
-                                    # reuses sC for another work tile. Kernel
-                                    # completion orders terminal-tile stores.
+                                    # Keep sC reuse synchronized across
+                                    # epilogue subtiles independently of the
+                                    # per-work-tile scheduler update below.
                                     if cutlass.const_expr(
-                                        self.single_work_tile_per_cta
+                                        epi_m * epi_rest_n + epi_n + 1
+                                        < epi_rest_m * epi_rest_n
                                     ):
-                                        work_tile = WorkTileInfo(
-                                            work_tile.tile_idx,
-                                            cutlass.Boolean(0),
-                                        )
-                                    else:
-                                        tile_sched.advance_to_next_work()
-                                        work_tile = tile_sched.get_current_work()
-                                        if cutlass.const_expr(
-                                            live_rows_ptr is not None
-                                        ):
-                                            while work_tile.is_valid_tile and (
-                                                work_tile.tile_idx[0]
-                                                * Int32(self.tile_shape_mnk[0])
-                                                >= live_m
-                                            ):
-                                                tile_sched.advance_to_next_work()
-                                                work_tile = (
-                                                    tile_sched.get_current_work()
-                                                )
-                                    if work_tile.is_valid_tile:
                                         self.epilog_sync_barrier.arrive_and_wait()
 
                                 # Copy from shared memory to global memory
@@ -3888,23 +3869,30 @@ class DenseGemmKernel:
                                                             ]
 
                     # Advance to the next work tile
-                    if cutlass.const_expr(not self.quantize_c):
-                        if cutlass.const_expr(self.single_work_tile_per_cta):
-                            work_tile = WorkTileInfo(
-                                work_tile.tile_idx,
-                                cutlass.Boolean(0),
-                            )
-                        else:
-                            tile_sched.advance_to_next_work()
-                            work_tile = tile_sched.get_current_work()
-                            if cutlass.const_expr(live_rows_ptr is not None):
-                                while work_tile.is_valid_tile and (
-                                    work_tile.tile_idx[0]
-                                    * Int32(self.tile_shape_mnk[0])
-                                    >= live_m
-                                ):
-                                    tile_sched.advance_to_next_work()
-                                    work_tile = tile_sched.get_current_work()
+                    if cutlass.const_expr(self.single_work_tile_per_cta):
+                        work_tile = WorkTileInfo(
+                            work_tile.tile_idx,
+                            cutlass.Boolean(0),
+                        )
+                    else:
+                        tile_sched.advance_to_next_work()
+                        work_tile = tile_sched.get_current_work()
+                        if cutlass.const_expr(live_rows_ptr is not None):
+                            while work_tile.is_valid_tile and (
+                                work_tile.tile_idx[0]
+                                * Int32(self.tile_shape_mnk[0])
+                                >= live_m
+                            ):
+                                tile_sched.advance_to_next_work()
+                                work_tile = tile_sched.get_current_work()
+                    if cutlass.const_expr(
+                        self.quantize_c and self.split_k_slices == 1
+                    ):
+                        # Only synchronize before a persistent CTA reuses sC
+                        # for another work tile. Kernel completion orders
+                        # terminal-tile stores.
+                        if work_tile.is_valid_tile:
+                            self.epilog_sync_barrier.arrive_and_wait()
                     if has_multi_epi_store and cutlass.const_expr(
                         self.split_k_slices == 1
                     ):

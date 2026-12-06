@@ -444,6 +444,126 @@ with exportable_compilation():
     assert (out_cold / "manifest.json").read_text() == (out_warm / "manifest.json").read_text()
 
 
+@pytest.mark.parametrize("arch", ["sm120", "sm121"])
+def test_dense_gemm_quantize_c_multi_subtile_aot_scheduler_lockstep(tmp_path: Path, arch: str):
+    """Review #933 R3 CPU regression: persistent quantize_c with multiple epilogue subtiles must
+    compile with STACK=0/LOCAL=0 and advance tile_sched strictly ONCE after all epilogue subtiles
+    (zero scheduler updates between consecutive subtile stores; independent sC barrier preserved).
+    """
+    code = rf"""
+import struct, subprocess
+from pathlib import Path
+import cuda.bindings.driver as cuda
+import cutlass
+import cutlass.cute as cute
+from b12x._lib.aot_target import describe_target
+from b12x._lib.utils import make_ptr
+from b12x.integration.cuteafd import exportable_compilation
+from tests.integration.test_dsv4_live_rows_353_aot import _QuantCMultiSubtileLive
+
+arch = {arch!r}
+describe_target(arch)
+
+def extract_cuda_cubins(blob: bytes) -> list[bytes]:
+    elf_magic, elf64_le = b"\x7fELF", b"\x7fELF\x02\x01"
+    images, offset = [], 0
+    while (offset := blob.find(elf_magic, offset)) != -1:
+        start = offset
+        offset += 4
+        if blob[start : start + 6] != elf64_le or len(blob) - start < 64:
+            continue
+        if struct.unpack_from("<H", blob, start + 18)[0] != 190:
+            continue
+        e_shoff = struct.unpack_from("<Q", blob, start + 40)[0]
+        e_shentsize, e_shnum = struct.unpack_from("<HH", blob, start + 58)
+        e_phoff = struct.unpack_from("<Q", blob, start + 32)[0]
+        e_phentsize, e_phnum = struct.unpack_from("<HH", blob, start + 54)
+        end = max(
+            start + 64,
+            start + e_shoff + e_shentsize * e_shnum if e_shoff and e_shnum else start + 64,
+            start + e_phoff + e_phentsize * e_phnum if e_phoff and e_phnum else start + 64,
+        )
+        for i in range(e_shnum):
+            sh = start + e_shoff + i * e_shentsize
+            if sh + 40 <= len(blob) and struct.unpack_from("<I", blob, sh + 4)[0] != 8:
+                sh_off, sh_size = struct.unpack_from("<QQ", blob, sh + 24)
+                end = max(end, start + sh_off + sh_size)
+        if end <= len(blob):
+            images.append(blob[start:end])
+            offset = end
+    return images
+
+ptrs = (
+    make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16),
+    make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16),
+    make_ptr(cutlass.Float8E8M0FNU, 16, cute.AddressSpace.gmem, assumed_align=16),
+    make_ptr(cutlass.Float8E8M0FNU, 16, cute.AddressSpace.gmem, assumed_align=16),
+    make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+    make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16),
+    make_ptr(cutlass.Float8E8M0FNU, 16, cute.AddressSpace.gmem, assumed_align=16),
+    make_ptr(cutlass.Float8E8M0FNU, 16, cute.AddressSpace.gmem, assumed_align=16),
+    make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
+    make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
+)
+stream = cuda.CUstream(0)
+out_root = Path({str(tmp_path)!r}) / arch
+out_root.mkdir(parents=True, exist_ok=True)
+
+for label, mma_mn, epi_mn, expected_subtiles in (
+    ("dense_qc_128x64_epi64x32_live", (128, 64), (64, 32), 4),
+    ("dense_qc_32x64_epi32x32_live", (32, 64), (32, 32), 2),
+    ("dense_qc_16x64_epi16x32_live", (16, 64), (16, 32), 2),
+):
+    sub_dir = out_root / label
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    with exportable_compilation():
+        comp = cute.compile(
+            _QuantCMultiSubtileLive(mma_mn, epi_mn, n=4096, k=256),
+            *ptrs, cutlass.Int32(384), stream,
+            options=f"--keep-ptx --dump-dir {{sub_dir}}",
+        )
+        comp.export_to_c(str(sub_dir), label, label)
+
+    cubins = extract_cuda_cubins((sub_dir / f"{{label}}.o").read_bytes())
+    assert len(cubins) == 1, f"{{arch}} {{label}}: expected 1 cubin, got {{len(cubins)}}"
+    cubin_path = sub_dir / f"{{label}}.cubin"
+    cubin_path.write_bytes(cubins[0])
+    res_out = subprocess.check_output(["cuobjdump", "-res-usage", str(cubin_path)], text=True)
+    reg_lines = [l.strip() for l in res_out.splitlines() if l.strip().startswith("REG:")]
+    assert len(reg_lines) == 1, f"{{arch}} {{label}}: unexpected res-usage {{res_out}}"
+    vals = dict(tok.split(":", 1) for tok in reg_lines[0].split() if ":" in tok)
+    assert int(vals.get("STACK", "0")) == 0, f"{{arch}} {{label}}: STACK={{vals}}"
+    assert int(vals.get("LOCAL", "0")) == 0, f"{{arch}} {{label}}: LOCAL={{vals}}"
+
+    ptx_files = list(sub_dir.glob("*.ptx"))
+    assert len(ptx_files) == 1, f"{{arch}} {{label}}: expected 1 ptx, got {{ptx_files}}"
+    ptx_lines = ptx_files[0].read_text().splitlines()
+    store_idxs = [i for i, l in enumerate(ptx_lines) if "st.global.u64" in l]
+    assert len(store_idxs) == expected_subtiles, (
+        f"{{arch}} {{label}}: expected {{expected_subtiles}} subtile stores, got {{len(store_idxs)}}"
+    )
+    # Between consecutive subtile stores there must be an sC reuse barrier and ZERO
+    # StaticPersistentTileScheduler updates (shfl.sync.idx.b32 / mul.hi.u32).
+    for s_idx in range(expected_subtiles - 1):
+        between = "\n".join(ptx_lines[store_idxs[s_idx] : store_idxs[s_idx + 1]])
+        assert "bar.sync" in between, f"{{arch}} {{label}}: missing sC reuse barrier between subtiles {{s_idx}}->{{s_idx+1}}"
+        assert "shfl.sync.idx.b32" not in between, (
+            f"{{arch}} {{label}}: scheduler advance leaked inside epilogue subtile {{s_idx}}!"
+        )
+        assert "mul.hi.u32" not in between, (
+            f"{{arch}} {{label}}: scheduler fastdiv leaked inside epilogue subtile {{s_idx}}!"
+        )
+    # After the final subtile store, verify the post-epilogue scheduler advance is present.
+    after_last = "\n".join(ptx_lines[store_idxs[-1] :])
+    assert "shfl.sync.idx.b32" in after_last, f"{{arch}} {{label}}: missing post-epilogue scheduler advance"
+    print(f"OK {{arch}} {{label}}: {{reg_lines[0]}} subtiles={{expected_subtiles}}")
+"""
+    res = _run_cpu_py(code, tmp_path)
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    assert f"OK {arch} dense_qc_128x64_epi64x32_live:" in res.stdout
+
+
+
 # =============================================================================
 # SM12x GPU Tests (SM120 + SM121)
 # =============================================================================
@@ -1549,6 +1669,96 @@ class _QuantCLive:
         )
 
 
+class _QuantCMultiSubtileLive:
+    """Persistent DenseGemmKernel(quantize_c=True, live_rows_ptr!=None) with explicit multi-subtile epi_tile."""
+
+    def __init__(self, mma_tiler_mn: tuple[int, int], epi_tile: tuple[int, int], *, n: int, k: int):
+        self.mma_tiler_mn = mma_tiler_mn
+        self.epi_tile = epi_tile
+        self.n = n
+        self.k = k
+
+    @cute.jit
+    def __call__(
+        self,
+        a_ptr: cute.Pointer,
+        b_ptr: cute.Pointer,
+        sfa_ptr: cute.Pointer,
+        sfb_ptr: cute.Pointer,
+        c_ptr: cute.Pointer,
+        quant_c_values_ptr: cute.Pointer,
+        quant_c_scale_rows_ptr: cute.Pointer,
+        quant_c_scale_mma_ptr: cute.Pointer,
+        alpha_ptr: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        m: cutlass.Int32,
+        current_stream: cuda.CUstream,
+    ):
+        from b12x._lib.dense_gemm import DenseGemmKernel
+        from b12x._lib.utils import runtime_num_sm
+
+        a_tensor = cute.make_tensor(
+            a_ptr, layout=cute.make_ordered_layout((m, self.k, 1), order=(1, 0, 2))
+        )
+        b_tensor = cute.make_tensor(
+            b_ptr, layout=cute.make_ordered_layout((self.n, self.k, 1), order=(1, 0, 2))
+        )
+        c_tensor = cute.make_tensor(
+            c_ptr, layout=cute.make_ordered_layout((m, self.n, 1), order=(1, 0, 2))
+        )
+        quant_c_values_tensor = cute.make_tensor(
+            quant_c_values_ptr, layout=cute.make_ordered_layout((m, self.n), order=(1, 0))
+        )
+        quant_c_scale_rows_tensor = cute.make_tensor(
+            quant_c_scale_rows_ptr,
+            layout=cute.make_ordered_layout((m, self.n // 32), order=(1, 0)),
+        )
+        m_tiles = (m + cutlass.Int32(127)) // cutlass.Int32(128)
+        k_tiles = self.n // 128
+        quant_c_scale_mma_tensor = cute.make_tensor(
+            quant_c_scale_mma_ptr,
+            layout=cute.make_layout(
+                (32, 4, m_tiles, 4, k_tiles, 1),
+                stride=(16, 4, k_tiles * 512, 1, 512, m_tiles * k_tiles * 512),
+            ),
+        )
+        alpha_tensor = cute.make_tensor(
+            alpha_ptr, layout=cute.make_ordered_layout((1,), order=(0,))
+        )
+        sfa_tensor = cute.make_tensor(sfa_ptr, layout=cute.make_layout((1,)))
+        sfb_tensor = cute.make_tensor(sfb_ptr, layout=cute.make_layout((1,)))
+        gemm = DenseGemmKernel(
+            sf_vec_size=32,
+            mma_tiler_mn=self.mma_tiler_mn,
+            cluster_shape_mn=(1, 1),
+            mma_k=32,
+            tile_k=128,
+            single_work_tile_per_cta=False,
+            direct_one_m_tile_scheduler=False,
+            split_k_slices=1,
+            quantize_c=True,
+            alpha_is_one=True,
+        )
+        gemm.epi_tile = self.epi_tile
+        gemm(
+            a_tensor,
+            a_tensor,
+            alpha_tensor,
+            alpha_tensor,
+            b_tensor,
+            sfa_tensor,
+            sfb_tensor,
+            c_tensor,
+            quant_c_values_tensor,
+            quant_c_scale_rows_tensor,
+            quant_c_scale_mma_tensor,
+            alpha_tensor,
+            runtime_num_sm(),
+            current_stream,
+            live_rows_ptr=live_rows_ptr,
+        )
+
+
 def _compile_quantize_c_pair(mma_tiler_mn: tuple[int, int], *, n: int = 256, k: int = 256, sm_count: int):
     from b12x._lib.dense_gemm import _DenseGemmPolicy, _new_dense_gemm_launch
     from b12x._lib.utils import current_cuda_stream, make_ptr
@@ -1765,6 +1975,195 @@ def test_dense_gemm_quantize_c_live_rows_gpu(
                         qsr_full_u8[r],
                         f"quantize_c {mode} scale_mma row={r}",
                     )
+
+
+@pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")
+@pytest.mark.parametrize(
+    ("bucket", "mma_tiler_mn", "epi_tile", "lives"),
+    [
+        # 2x2 = 4 epilogue subtiles/tile; 3 M-tiles crossing epi_m (64), M-tile/scale-block (128, 256) boundaries.
+        (384, (128, 64), (64, 32), (0, 1, 65, 128, 129, 193, 256, 257, 384)),
+        # 1x2 = 2 epilogue subtiles/tile; 5 M-tiles crossing 32-row M-tile and 128-row scale-block boundaries.
+        (160, (32, 64), (32, 32), (0, 1, 33, 128, 129, 160)),
+    ],
+)
+def test_dense_gemm_quantize_c_persistent_multi_tile_multi_subtile_gpu(
+    bucket: int,
+    mma_tiler_mn: tuple[int, int],
+    epi_tile: tuple[int, int],
+    lives: tuple[int, ...],
+):
+    """Review #933 R3 regression: persistent quantize_c CTA owning >= 2 live GEMM work tiles
+    where each work tile has >= 2 epilogue subtiles. Verifies bitwise 0.0 parity vs exact
+    non-live oracle across all tiles/subtiles/scale blocks, untouched inactive canaries,
+    and >bucket / negative / NULL clamping without pipeline desync or skipped tiles.
+    """
+    import cutlass
+    import cutlass.cute as cute
+    import torch
+    from b12x._lib.utils import current_cuda_stream, make_ptr
+    from b12x.gemm._shared.wo_mxfp8 import quantize_mxfp8_rows_torch
+    from b12x.integration.cuteafd import exportable_compilation
+
+    dev = torch.device("cuda")
+    sm_count = int(torch.cuda.get_device_properties(dev).multi_processor_count)
+    k = 256
+    # Ensure N-tiles * 2 live M-tiles >= 2 * sm_count so persistent CTAs own >= 2 live tiles on SM121 AND SM120.
+    n = max(4096, ((sm_count + 1) // 2) * 128)
+    assert n % 128 == 0
+    subtiles_per_tile = (mma_tiler_mn[0] // epi_tile[0]) * (mma_tiler_mn[1] // epi_tile[1])
+    assert subtiles_per_tile >= 2
+    assert ((bucket // mma_tiler_mn[0]) * (n // mma_tiler_mn[1])) >= 2 * sm_count
+
+    stream = current_cuda_stream()
+    compiled_ex, _ = _compile_quantize_c_pair((16, 64), n=n, k=k, sm_count=sm_count)
+    dummy_ptrs = (
+        make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E8M0FNU, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E8M0FNU, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E8M0FNU, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E8M0FNU, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
+    )
+    dummy_live = make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4)
+    with exportable_compilation():
+        compiled_lv = cute.compile(
+            _QuantCMultiSubtileLive(mma_tiler_mn, epi_tile, n=n, k=k),
+            *dummy_ptrs,
+            dummy_live,
+            cutlass.Int32(bucket),
+            stream,
+        )
+
+    gen = torch.Generator(device="cpu").manual_seed(353933 + bucket + mma_tiler_mn[0] + epi_tile[0])
+    a_bf16 = (torch.randn((bucket, k), generator=gen) * 0.5).bfloat16().to(dev)
+    b_bf16 = (torch.randn((n, k), generator=gen) * 0.5).bfloat16().to(dev)
+    a_clean = quantize_mxfp8_rows_torch(a_bf16)
+    b_q = quantize_mxfp8_rows_torch(b_bf16)
+    alpha = torch.ones((1,), dtype=torch.float32, device=dev)
+    d_live = torch.zeros((1,), dtype=torch.int32, device=dev)
+    live_ptr = make_ptr(cutlass.Int32, int(d_live.data_ptr()), cute.AddressSpace.gmem, assumed_align=4)
+
+    canary_v, canary_sr, canary_sm, canary_c = 0x5A, 0xA5, 0x3C, 0x77
+    m_tiles = (bucket + 127) // 128
+    k_tiles = n // 128
+
+    # Compute exact non-live oracle once for all bucket rows (independent per row in 16-row chunks).
+    qv_parts, qsr_parts = [], []
+    for r0 in range(0, bucket, 16):
+        r1 = min(r0 + 16, bucket)
+        chunk = r1 - r0
+        a_ex = quantize_mxfp8_rows_torch(a_bf16[r0:r1])
+        c_ex_bf16 = torch.empty((chunk, n, 1), dtype=torch.bfloat16, device=dev)
+        c_ex_bf16.view(torch.uint8).fill_(canary_c)
+        qv_ex = torch.full((chunk, n), canary_v, dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+        qsr_ex = torch.full((chunk, n // 32), canary_sr, dtype=torch.uint8, device=dev).view(torch.float8_e8m0fnu)
+        qsm_ex_buf = torch.full((1, 1, k_tiles, 32, 4, 4), canary_sm, dtype=torch.uint8, device=dev)
+        qsm_ex = qsm_ex_buf.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
+        compiled_ex(
+            *_quantize_c_ptrs(a_ex.values, b_q.values, a_ex.scale_mma, b_q.scale_mma, c_ex_bf16, qv_ex, qsr_ex, qsm_ex, alpha),
+            cutlass.Int32(chunk),
+            stream,
+        )
+        qv_parts.append(qv_ex)
+        qsr_parts.append(qsr_ex)
+    torch.cuda.synchronize()
+    qv_oracle_full = torch.cat(qv_parts, dim=0)
+    qsr_oracle_full = torch.cat(qsr_parts, dim=0)
+    qsr_oracle_u8 = qsr_oracle_full.view(torch.uint8).reshape(bucket, k_tiles, 4)
+
+    multi_tile_exercised = False
+    for live in lives:
+        live_m_tiles = (live + mma_tiler_mn[0] - 1) // mma_tiler_mn[0] if live > 0 else 0
+        if live_m_tiles * (n // mma_tiler_mn[1]) >= 2 * sm_count:
+            multi_tile_exercised = True
+
+        d_live.fill_(live)
+        a_in = a_clean.values.clone()
+        sfa_in = a_clean.scale_mma.clone(memory_format=torch.preserve_format)
+        if live < bucket:
+            a_in.view(torch.uint8)[live:].fill_(0x7F)
+            sfa_u8 = sfa_in.view(torch.uint8)
+            for r in range(live, bucket):
+                sfa_u8[r % 32, (r // 32) % 4, r // 128, :, :, 0] = 0xFF
+
+        c_lv_bf16 = torch.empty((bucket, n, 1), dtype=torch.bfloat16, device=dev)
+        c_lv_bf16.view(torch.uint8).fill_(canary_c)
+        qv_lv = torch.full((bucket, n), canary_v, dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+        qsr_lv = torch.full((bucket, n // 32), canary_sr, dtype=torch.uint8, device=dev).view(torch.float8_e8m0fnu)
+        qsm_lv_buf = torch.full((1, m_tiles, k_tiles, 32, 4, 4), canary_sm, dtype=torch.uint8, device=dev)
+        qsm_lv = qsm_lv_buf.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
+
+        compiled_lv(
+            *_quantize_c_ptrs(a_in, b_q.values, sfa_in, b_q.scale_mma, c_lv_bf16, qv_lv, qsr_lv, qsm_lv, alpha),
+            live_ptr,
+            cutlass.Int32(bucket),
+            stream,
+        )
+        torch.cuda.synchronize()
+
+        tag = f"qc_multi bucket={bucket} tile={mma_tiler_mn} epi={epi_tile} n={n} live={live}"
+        if live > 0:
+            _assert_bits_equal(qv_lv[:live], qv_oracle_full[:live], f"{tag} values[:live]")
+            _assert_bits_equal(qsr_lv[:live], qsr_oracle_full[:live], f"{tag} scale_rows[:live]")
+            for r in range(live):
+                actual_sm_row = qsm_lv_buf[0, r // 128, :, r % 32, (r // 32) % 4, :]
+                _assert_bits_equal(actual_sm_row, qsr_oracle_u8[r], f"{tag} scale_mma row={r}")
+                assert not bool((qv_lv[r].view(torch.uint8) == canary_v).all()), f"{tag}: row {r} values untouched"
+                assert not bool((qsr_lv[r].view(torch.uint8) == canary_sr).all()), f"{tag}: row {r} scale_rows untouched"
+        if live < bucket:
+            assert bool((qv_lv[live:].view(torch.uint8) == canary_v).all()), (
+                f"{tag}: inactive quant_c_values rows {live}..{bucket} overwritten"
+            )
+            assert bool((qsr_lv[live:].view(torch.uint8) == canary_sr).all()), (
+                f"{tag}: inactive quant_c_scale_rows rows {live}..{bucket} overwritten"
+            )
+        for r in range(live, m_tiles * 128):
+            inactive_sm_row = qsm_lv_buf[0, r // 128, :, r % 32, (r // 32) % 4, :]
+            assert bool((inactive_sm_row == canary_sm).all()), (
+                f"{tag}: inactive quant_c_scale_mma row {r} overwritten"
+            )
+        assert bool((c_lv_bf16.view(torch.uint8) == canary_c).all()), f"{tag}: unused C buffer touched"
+
+    assert multi_tile_exercised, "test failed to exercise >= 2 live GEMM work tiles per persistent CTA"
+
+    # Clamping (> bucket, negative, NULL) on the multi-tile x multi-subtile kernel.
+    t_hi = torch.tensor([bucket + 100], dtype=torch.int32, device=dev)
+    t_neg = torch.tensor([-7], dtype=torch.int32, device=dev)
+    for mode, ptr_val in (
+        ("clamp_hi", make_ptr(cutlass.Int32, int(t_hi.data_ptr()), cute.AddressSpace.gmem, assumed_align=4)),
+        ("null", make_ptr(cutlass.Int32, 0, cute.AddressSpace.gmem, assumed_align=4)),
+        ("neg", make_ptr(cutlass.Int32, int(t_neg.data_ptr()), cute.AddressSpace.gmem, assumed_align=4)),
+    ):
+        c_t = torch.empty((bucket, n, 1), dtype=torch.bfloat16, device=dev)
+        c_t.view(torch.uint8).fill_(canary_c)
+        qv_t = torch.full((bucket, n), canary_v, dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+        qsr_t = torch.full((bucket, n // 32), canary_sr, dtype=torch.uint8, device=dev).view(torch.float8_e8m0fnu)
+        qsm_t_buf = torch.full((1, m_tiles, k_tiles, 32, 4, 4), canary_sm, dtype=torch.uint8, device=dev)
+        qsm_t = qsm_t_buf.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
+        compiled_lv(
+            *_quantize_c_ptrs(a_clean.values, b_q.values, a_clean.scale_mma, b_q.scale_mma, c_t, qv_t, qsr_t, qsm_t, alpha),
+            ptr_val,
+            cutlass.Int32(bucket),
+            stream,
+        )
+        torch.cuda.synchronize()
+        if mode == "neg":
+            assert bool((qv_t.view(torch.uint8) == canary_v).all())
+            assert bool((qsr_t.view(torch.uint8) == canary_sr).all())
+            assert bool((qsm_t_buf == canary_sm).all())
+        else:
+            _assert_bits_equal(qv_t, qv_oracle_full, f"qc_multi {mma_tiler_mn} {mode} values")
+            _assert_bits_equal(qsr_t, qsr_oracle_full, f"qc_multi {mma_tiler_mn} {mode} scale_rows")
+            for r in range(bucket):
+                _assert_bits_equal(
+                    qsm_t_buf[0, r // 128, :, r % 32, (r // 32) % 4, :],
+                    qsr_oracle_u8[r],
+                    f"qc_multi {mma_tiler_mn} {mode} scale_mma row={r}",
+                )
 
 
 @pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")
@@ -2726,3 +3125,43 @@ def test_dsv4_live_rows_gpu_sanitizer_sweep():
                 qc_stream,
             )
             torch.cuda.synchronize()
+
+    # Sweep persistent multi-tile x multi-subtile DenseGemmKernel(quantize_c=True) live path under compute-sanitizer.
+    qc_ms_n = max(4096, ((sm_count + 1) // 2) * 128)
+    qc_ms_bucket = 384
+    qc_ms_dummy = (
+        make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E8M0FNU, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E8M0FNU, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E8M0FNU, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E8M0FNU, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
+    )
+    with exportable_compilation():
+        qc_ms_lv = cute.compile(
+            _QuantCMultiSubtileLive((128, 64), (64, 32), n=qc_ms_n, k=256),
+            *qc_ms_dummy,
+            make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
+            cutlass.Int32(qc_ms_bucket),
+            qc_stream,
+        )
+    qc_ms_a = quantize_mxfp8_rows_torch((torch.randn((qc_ms_bucket, 256), generator=gen) * 0.5).bfloat16().to(dev))
+    qc_ms_b = quantize_mxfp8_rows_torch((torch.randn((qc_ms_n, 256), generator=gen) * 0.5).bfloat16().to(dev))
+    qc_ms_c = torch.empty((qc_ms_bucket, qc_ms_n, 1), dtype=torch.bfloat16, device=dev)
+    qc_ms_v = torch.empty((qc_ms_bucket, qc_ms_n), dtype=torch.float8_e4m3fn, device=dev)
+    qc_ms_sr = torch.empty((qc_ms_bucket, qc_ms_n // 32), dtype=torch.float8_e8m0fnu, device=dev)
+    qc_ms_sm_buf = torch.empty((1, (qc_ms_bucket + 127) // 128, qc_ms_n // 128, 32, 4, 4), dtype=torch.uint8, device=dev)
+    qc_ms_sm = qc_ms_sm_buf.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
+    for live in (0, 65, 129, 257, 384):
+        d_live.fill_(live)
+        qc_ms_lv(
+            *_quantize_c_ptrs(qc_ms_a.values, qc_ms_b.values, qc_ms_a.scale_mma, qc_ms_b.scale_mma,
+                              qc_ms_c, qc_ms_v, qc_ms_sr, qc_ms_sm, qc_alpha),
+            qc_live_ptr,
+            cutlass.Int32(qc_ms_bucket),
+            qc_stream,
+        )
+        torch.cuda.synchronize()
