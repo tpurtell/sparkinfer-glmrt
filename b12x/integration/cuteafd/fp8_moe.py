@@ -624,15 +624,31 @@ def _resolve(route: str, max_rows: int, wire: bool = True, weights: str = "fp8",
 
 def fp8_moe_scratch_bytes(g: Fp8MoeGeometry, route: str, rows: int, wire: bool = True,
                           prefill: str = "auto", mxfp4_down_a8: "bool | None" = None, *,
-                          input_kind: str | None = None) -> int:
+                          input_kind: str | None = None, max_rows: int | None = None) -> int:
     kind = _input_kind(wire, input_kind, g.kind)
     wire = kind == "fp8"
     mxfp4_down_a8 = _mxfp4_down_a8(wire, g.kind, prefill, mxfp4_down_a8)
-    route = _resolve(route, rows, wire, g.kind, prefill, geometry=g, input_kind=kind)
+    if max_rows is not None:
+        planned = int(max_rows)
+        if planned <= 0:
+            raise ValueError("max_rows must be positive")
+        if int(rows) < 0 or int(rows) > planned:
+            raise ValueError("rows exceed planned capacity")
+    else:
+        planned = max(int(rows), 1)
+    route = _resolve(route, planned, wire, g.kind, prefill, geometry=g, input_kind=kind)
     if route == "auto":
-        return max(fp8_moe_scratch_bytes(g, "decode", rows, wire, prefill, mxfp4_down_a8),
-                   fp8_moe_scratch_bytes(g, _large_route(wire, g.kind, prefill), rows, wire, prefill, mxfp4_down_a8))
-    return sum(_align(b) for b in _regions(g, route, rows, wire, mxfp4_down_a8))
+        return max(fp8_moe_scratch_bytes(g, "decode", rows, wire, prefill, mxfp4_down_a8,
+                                         input_kind=kind, max_rows=max_rows),
+                   fp8_moe_scratch_bytes(g, _large_route(wire, g.kind, prefill), rows, wire, prefill, mxfp4_down_a8,
+                                         input_kind=kind, max_rows=max_rows))
+    regions = _regions(g, route, rows, wire, mxfp4_down_a8)
+    if route == "stream":
+        # Metadata is reserved at compiled tile capacity; later regions follow live rows.
+        regions[0] = 4 * meta_words(g.experts, stream_max_tiles(g.experts, planned * g.top_k))
+    elif route == "prefill":
+        regions[0] = 4 * meta_words(g.experts, _grouped_rows(g, route, planned) // TILE_M)
+    return sum(_align(b) for b in regions)
 
 
 @cute.jit
@@ -857,8 +873,9 @@ class _StreamNvfp4A4Route:
     GEMM, route combine."""
 
     def __init__(self, g: Fp8MoeGeometry, max_rows: int, wire: bool, input_kind: str | None = None,
-                 row_addresses: bool = False):
+                 row_addresses: bool = False, live_rows: bool = False):
         self.g = g
+        self.live_rows = bool(live_rows)
         convention = {"scale_convention": g.scale_convention}
         h, i, e, k = g.hidden, g.slice, g.experts, g.top_k
         self.max_tiles = stream_max_tiles(e, int(max_rows) * k)
@@ -877,9 +894,11 @@ class _StreamNvfp4A4Route:
         self.down = StreamNvfp4LinearA4(n=h, k=i, experts=e, **convention)
         self.small_gate = ()
         self.small_down = ()
-        if self.fused:
+        if self.fused and not self.live_rows:
             # Separate kernels keep the wide tile's SMEM reservation out of the
             # sparse-expert launch. Every specialization is planned before capture.
+            # Live decode/verify keeps a single invariant route (live_min=1, live_max=128)
+            # so route selection never depends on active batch/live row count.
             self.gate_up = StreamNvfp4GateUpA4(inter=i, hidden=h, experts=e, limit=g.swiglu_limit, activation=g.activation,
                                                alpha=g.swiglu_alpha, beta=g.swiglu_beta, live_min=17, **convention)
             self.down = StreamNvfp4LinearA4(n=h, k=i, experts=e, live_min=17, **convention)
@@ -943,35 +962,42 @@ class _StreamNvfp4A4Route:
         self.prep._launch(ids_i, meta, pair_row, pair_pos, rows, pairs, stream, live_rows_ptr=live_rows_ptr)
         self.rows_in(x, pair_row, meta, s1, xq, xs, pairs, stream)
         if cutlass.const_expr(self.fused):
-            sms = runtime_num_sm()
-            # The sparsest valid routing has top_k experts, one tile each, so the
-            # sparse grid is row-count independent and at one row sits far below
-            # this device's warp capacity. Take the narrowest N tile whose grid
-            # reaches the target CTAs per queried SM: halving N doubles the CTAs
-            # and splits only output columns, never an output's K order.
-            target = sms * Int32(SMALL_GATE_CTAS_PER_SM)
-            if Int32(g.top_k * (g.slice // 16)) >= target:
-                self.small_gate[0](xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, max_tiles, stream)
-            elif Int32(g.top_k * (g.slice // 32)) >= target:
-                self.small_gate[1](xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, max_tiles, stream)
-            else:
-                self.small_gate[2](xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, max_tiles, stream)
-            # Bound by pairs, so duplicate expert ids cannot bypass the wide path.
-            if pairs > Int32(16):
+            if cutlass.const_expr(self.live_rows):
+                # Invariant single decode/verify route across all active counts (no 16/17 split).
                 self.gate_up(xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, max_tiles, stream)
+            else:
+                sms = runtime_num_sm()
+                # The sparsest valid routing has top_k experts, one tile each, so the
+                # sparse grid is row-count independent and at one row sits far below
+                # this device's warp capacity. Take the narrowest N tile whose grid
+                # reaches the target CTAs per queried SM: halving N doubles the CTAs
+                # and splits only output columns, never an output's K order.
+                target = sms * Int32(SMALL_GATE_CTAS_PER_SM)
+                if Int32(g.top_k * (g.slice // 16)) >= target:
+                    self.small_gate[0](xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, max_tiles, stream)
+                elif Int32(g.top_k * (g.slice // 32)) >= target:
+                    self.small_gate[1](xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, max_tiles, stream)
+                else:
+                    self.small_gate[2](xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, max_tiles, stream)
+                # Bound by pairs, so duplicate expert ids cannot bypass the wide path.
+                if pairs > Int32(16):
+                    self.gate_up(xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, max_tiles, stream)
         else:
             self.gate_up(xq, xs, meta, w1, s1, gate, max_tiles, stream)
             self.gate_up(xq, xs, meta, w3, s3, up, max_tiles, stream)
             self.swiglu(gate, up, meta, s2, aq, a_s, max_tiles, stream)
         if cutlass.const_expr(self.fused):
-            if Int32(g.top_k * (g.hidden // 128)) >= sms * Int32(2):
-                self.small_down[2](aq, a_s, meta, w2, s2, y, max_tiles, stream)
-            elif Int32(g.top_k * (g.hidden // 64)) >= sms * Int32(2):
-                self.small_down[1](aq, a_s, meta, w2, s2, y, max_tiles, stream)
-            else:
-                self.small_down[0](aq, a_s, meta, w2, s2, y, max_tiles, stream)
-            if pairs > Int32(16):
+            if cutlass.const_expr(self.live_rows):
                 self.down(aq, a_s, meta, w2, s2, y, max_tiles, stream)
+            else:
+                if Int32(g.top_k * (g.hidden // 128)) >= sms * Int32(2):
+                    self.small_down[2](aq, a_s, meta, w2, s2, y, max_tiles, stream)
+                elif Int32(g.top_k * (g.hidden // 64)) >= sms * Int32(2):
+                    self.small_down[1](aq, a_s, meta, w2, s2, y, max_tiles, stream)
+                else:
+                    self.small_down[0](aq, a_s, meta, w2, s2, y, max_tiles, stream)
+                if pairs > Int32(16):
+                    self.down(aq, a_s, meta, w2, s2, y, max_tiles, stream)
         else:
             self.down(aq, a_s, meta, w2, s2, y, max_tiles, stream)
         if cutlass.const_expr(not self.core_only):
@@ -1162,11 +1188,11 @@ def _segmented_route(g: Fp8MoeGeometry, route: str, max_rows: int, wire: bool, p
 
 
 def _make_route(g: Fp8MoeGeometry, route: str, max_rows: int, wire: bool, prefill: str = "auto",
-                mxfp4_down_a8: bool = False, input_kind: str | None = None):
+                mxfp4_down_a8: bool = False, input_kind: str | None = None, live_rows: bool = False):
     if route == "stream" and g.dynamic_nvfp4:
         return _StreamNvfp4DynRoute(g, max_rows, wire, input_kind)
     if route == "stream" and g.activations == "a4":
-        return _StreamNvfp4A4Route(g, max_rows, wire, input_kind)
+        return _StreamNvfp4A4Route(g, max_rows, wire, input_kind, live_rows=live_rows)
     if route == "stream":
         return _StreamRoute(g, max_rows, wire, prefill, mxfp4_down_a8)
     return _Route(g, route, max_rows, wire)
@@ -1174,12 +1200,12 @@ def _make_route(g: Fp8MoeGeometry, route: str, max_rows: int, wire: bool, prefil
 
 class _Fp8Moe:
     def __init__(self, g: Fp8MoeGeometry, route: str, max_rows: int, wire: bool, prefill: str = "auto",
-                 mxfp4_down_a8: bool = False, input_kind: str | None = None):
+                 mxfp4_down_a8: bool = False, input_kind: str | None = None, live_rows: bool = False):
         self.route = route
         self.threshold = auto_large_rows(wire, g.kind, prefill, geometry=g)
         self.decode = _Route(g, "decode", max_rows, wire) if route in ("decode", "auto") else None
         large = _large_route(wire, g.kind, prefill) if route == "auto" else route
-        self.prefill = (_make_route(g, large, max_rows, wire, prefill, mxfp4_down_a8, input_kind)
+        self.prefill = (_make_route(g, large, max_rows, wire, prefill, mxfp4_down_a8, input_kind, live_rows=live_rows)
                         if route in ("prefill", "stream", "auto") else None)
 
     def key(self) -> tuple:
@@ -1262,6 +1288,8 @@ class _Fp8Moe:
 
 class _Fp8MoeLive:
     def __init__(self, inner: _StreamNvfp4A4Route):
+        if not inner.live_rows:
+            raise ValueError("_Fp8MoeLive requires a live_rows-configured _StreamNvfp4A4Route")
         self.inner = inner
 
     @cute.jit
@@ -1299,7 +1327,7 @@ def compile_fp8_moe_aot(g: Fp8MoeGeometry, *, route: str, max_rows: int, wire: b
     if row_addresses:
         launch = _segmented_route(g, route, max_rows, wire, prefill, mxfp4_down_a8, kind)
     else:
-        launch = _Fp8Moe(g, route, max_rows, wire, prefill, mxfp4_down_a8, kind)
+        launch = _Fp8Moe(g, route, max_rows, wire, prefill, mxfp4_down_a8, kind, live_rows=live_rows)
     if live_rows and (launch.route != "stream" or not isinstance(launch.prefill, _StreamNvfp4A4Route)):
         raise ValueError("live_rows is supported only for calibrated NVFP4 W4A4 stream programs")
     if core_only:
@@ -1413,7 +1441,8 @@ def compile_fp8_moe_aot(g: Fp8MoeGeometry, *, route: str, max_rows: int, wire: b
                   **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: (fp8_moe_segment_scratch_bytes(g, rows, max_rows, prefill, mxfp4_down_a8,
                                                                     wire=wire, input_kind=kind)
-                                         if row_addresses else fp8_moe_scratch_bytes(g, route, rows, wire, prefill, mxfp4_down_a8, input_kind=kind))},
+                                         if row_addresses else fp8_moe_scratch_bytes(g, route, rows, wire, prefill, mxfp4_down_a8,
+                                                                                     input_kind=kind, max_rows=max_rows))},
         doc=__doc__,
     )
 
