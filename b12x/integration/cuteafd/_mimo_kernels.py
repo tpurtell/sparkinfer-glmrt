@@ -248,8 +248,9 @@ class MimoQkvRope:
             self.kernel(qkv_t, pos_t, cos_sin, slots_t, query_t, cache).launch(
                 grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
         else:
-            self.kernel(qkv_t, pos_t, cos_sin, slots_t, query_t, cache, rows, live_rows_ptr).launch(
-                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+            if rows > Int32(0):
+                self.kernel(qkv_t, pos_t, cos_sin, slots_t, query_t, cache, rows, live_rows_ptr).launch(
+                    grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, qkv: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
@@ -660,18 +661,27 @@ class MimoGqaAttention:
                 k = self.kernel(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
                                 partial_lse, rows, table_stride, splits, q_layout, k_layout, v_layout, p_layout,
                                 self._tiled_mma_qk(), self._tiled_mma_pv())
+                if const_expr(self.min_blocks_per_mp_hint > 0):
+                    k.launch(
+                        grid=((rows + Int32(self.tokens - 1)) // Int32(self.tokens), self.kv_heads, grid_splits),
+                        block=(self.threads, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp_hint, stream=stream)
+                else:
+                    k.launch(
+                        grid=((rows + Int32(self.tokens - 1)) // Int32(self.tokens), self.kv_heads, grid_splits),
+                        block=(self.threads, 1, 1), stream=stream)
             else:
-                k = self.kernel(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
-                                partial_lse, rows, table_stride, splits, q_layout, k_layout, v_layout, p_layout,
-                                self._tiled_mma_qk(), self._tiled_mma_pv(), live_rows_ptr)
-            if const_expr(self.min_blocks_per_mp_hint > 0):
-                k.launch(
-                    grid=((rows + Int32(self.tokens - 1)) // Int32(self.tokens), self.kv_heads, grid_splits),
-                    block=(self.threads, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp_hint, stream=stream)
-            else:
-                k.launch(
-                    grid=((rows + Int32(self.tokens - 1)) // Int32(self.tokens), self.kv_heads, grid_splits),
-                    block=(self.threads, 1, 1), stream=stream)
+                if (rows > Int32(0)) & (grid_splits > Int32(0)):
+                    k = self.kernel(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
+                                    partial_lse, rows, table_stride, splits, q_layout, k_layout, v_layout, p_layout,
+                                    self._tiled_mma_qk(), self._tiled_mma_pv(), live_rows_ptr)
+                    if const_expr(self.min_blocks_per_mp_hint > 0):
+                        k.launch(
+                            grid=((rows + Int32(self.tokens - 1)) // Int32(self.tokens), self.kv_heads, grid_splits),
+                            block=(self.threads, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp_hint, stream=stream)
+                    else:
+                        k.launch(
+                            grid=((rows + Int32(self.tokens - 1)) // Int32(self.tokens), self.kv_heads, grid_splits),
+                            block=(self.threads, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, q: cute.Pointer, cache: cute.Pointer, kv_step: cute.Pointer, positions: cute.Pointer,
@@ -2911,8 +2921,9 @@ class MimoSplitMerge:
                 self.kernel(partial_out, partial_lse, sinks, out, splits).launch(
                     grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
             else:
-                self.kernel(partial_out, partial_lse, sinks, out, splits, rows, live_rows_ptr).launch(
-                    grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
+                if rows > Int32(0):
+                    self.kernel(partial_out, partial_lse, sinks, out, splits, rows, live_rows_ptr).launch(
+                        grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, sinks: cute.Pointer,
@@ -3428,8 +3439,9 @@ class MimoRingCommit:
             self.kernel(kv_step, ring, ring_slots, seq_first, rows).launch(
                 grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
         else:
-            self.kernel(kv_step, ring, ring_slots, seq_first, rows, live_rows_ptr).launch(
-                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+            if rows > Int32(0):
+                self.kernel(kv_step, ring, ring_slots, seq_first, rows, live_rows_ptr).launch(
+                    grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, kv_step: cute.Pointer, ring: cute.Pointer, ring_slots: cute.Pointer,
@@ -3484,8 +3496,9 @@ class RouterHiLoAdd:
             self.kernel(hilo_t, logits_t).launch(
                 grid=(rows, _ceil(e, self.threads), 1), block=(self.threads, 1, 1), stream=stream)
         else:
-            self.kernel(hilo_t, logits_t, rows, live_rows_ptr).launch(
-                grid=(rows, _ceil(e, self.threads), 1), block=(self.threads, 1, 1), stream=stream)
+            if rows > Int32(0):
+                self.kernel(hilo_t, logits_t, rows, live_rows_ptr).launch(
+                    grid=(rows, _ceil(e, self.threads), 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, hilo: cute.Pointer, logits: cute.Pointer, rows: Int32, stream: cuda.CUstream):

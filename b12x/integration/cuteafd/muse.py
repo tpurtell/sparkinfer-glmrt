@@ -755,8 +755,9 @@ class RouteSelect:
         if cutlass.const_expr(live_rows_ptr is None):
             self.kernel(logits, bias, ids, weights).launch(grid=(rows, 1, 1), block=(32, 1, 1), stream=stream)
         else:
-            self.kernel(logits, bias, ids, weights, rows, live_rows_ptr).launch(
-                grid=(rows, 1, 1), block=(32, 1, 1), stream=stream)
+            if rows > Int32(0):
+                self.kernel(logits, bias, ids, weights, rows, live_rows_ptr).launch(
+                    grid=(rows, 1, 1), block=(32, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, logits: cute.Pointer, bias: cute.Pointer, ids: cute.Pointer,
@@ -851,8 +852,9 @@ class RowNorm:
         if cutlass.const_expr(live_rows_ptr is None):
             self.kernel(x, weight, out).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
         else:
-            self.kernel(x, weight, out, rows, live_rows_ptr).launch(
-                grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+            if rows > Int32(0):
+                self.kernel(x, weight, out, rows, live_rows_ptr).launch(
+                    grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,

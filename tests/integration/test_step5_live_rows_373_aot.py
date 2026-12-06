@@ -3222,3 +3222,287 @@ def test_gpu_muse_router_bounded_live_rows():
                 _bitwise_eq(o[max(0, min(live, b)) :], sn[max(0, min(live, b)) :]),
             ),
         )
+
+
+@gpu_only
+def test_gpu_step5_muse_zero_extent_live_rows():
+    """Verify rows<=0 / regions<=0 / requests<=0 / region_rows<=0 / splits<=0 are clean no-ops across all #373 live launchers."""
+    import torch
+    from b12x.integration.cuteafd._muse_attention import (
+        attention_scratch_bytes,
+        compile_attention_aot,
+        compile_swa_commit_aot,
+    )
+    from b12x.integration.cuteafd.cache_transactions import (
+        compile_region_commit_aot,
+        compile_sliding_commit_aot,
+    )
+    from b12x.integration.cuteafd.muse import (
+        compile_attention_output_aot,
+        compile_norm_aot,
+        compile_qk_norm_rope_aot,
+        compile_residual_gate_aot,
+        compile_route_select_aot,
+        compile_router_aot,
+        compile_softcap_aot,
+    )
+    from b12x.integration.cuteafd.muse_tp import compile_tp_combine_aot
+    from b12x.integration.cuteafd.region_attention import (
+        compile_region_compress_aot,
+        compile_region_scores_aot,
+        compile_selected_gqa_aot,
+    )
+    from b12x.integration.cuteafd.region_selection import (
+        compile_region_selection_aot,
+        compile_sliding_positions_aot,
+    )
+
+    d_live = torch.tensor([1], device="cuda", dtype=torch.int32)
+
+    # 1. region_compress (regions=0, -1)
+    rc_prog = compile_region_compress_aot(live_rows=True)
+    rc_keys = torch.zeros(8, 256, device="cuda", dtype=torch.bfloat16)
+    rc_logits = torch.zeros(8, 256, device="cuda", dtype=torch.bfloat16)
+    rc_starts = torch.zeros(2, device="cuda", dtype=torch.int32)
+    rc_counts = torch.full((2,), 8, device="cuda", dtype=torch.int32)
+    rc_out_s = torch.full((2, 256), 2.5, device="cuda").to(torch.float8_e4m3fn)
+    rc_raw_s = torch.full((2, 256), 123.25, device="cuda", dtype=torch.float32)
+    rc_out, rc_raw = rc_out_s.clone(), rc_raw_s.clone()
+    for regions in (0, -1):
+        rc_prog.launch(rc_keys, rc_logits, rc_starts, rc_counts, rc_out, rc_raw, d_live, scalars=[regions, 8])
+        torch.cuda.synchronize()
+        _bitwise_eq(rc_out, rc_out_s, f"region_compress out regions={regions}")
+        _bitwise_eq(rc_raw, rc_raw_s, f"region_compress raw regions={regions}")
+
+    # 2. region_scores (rows=0, -1)
+    rs_prog = compile_region_scores_aot(groups=2, capacity=64, live_rows=True)
+    rs_q = torch.zeros(2, 2, 4, 256, device="cuda", dtype=torch.bfloat16)
+    rs_w = torch.zeros(2, 2, 4, device="cuda", dtype=torch.float32)
+    rs_sum = torch.zeros(1, 64, 256, device="cuda").to(torch.float8_e4m3fn)
+    rs_req = torch.zeros(2, device="cuda", dtype=torch.int32)
+    rs_pos = torch.full((2,), 16, device="cuda", dtype=torch.int64)
+    rs_out_s = torch.full((2, 2, 64), 7.25, device="cuda", dtype=torch.float32)
+    rs_out = rs_out_s.clone()
+    for rows in (0, -1):
+        rs_prog.launch(rs_q, rs_w, rs_sum, rs_req, rs_pos, rs_out, d_live, scalars=[rows, 1])
+        torch.cuda.synchronize()
+        _bitwise_eq(rs_out, rs_out_s, f"region_scores rows={rows}")
+
+    # 3. region_selection (rows=0, -1)
+    sel_prog = compile_region_selection_aot(groups=2, capacity=64, live_rows=True)
+    sel_scores = torch.zeros(2, 2, 64, device="cuda", dtype=torch.float32)
+    sel_pos = torch.full((2,), 16, device="cuda", dtype=torch.int64)
+    sel_req = torch.zeros(2, device="cuda", dtype=torch.int32)
+    sel_out_s = torch.full((2, 2, 4104), 77, device="cuda", dtype=torch.int32)
+    sel_out = sel_out_s.clone()
+    sel_norm = torch.zeros(2, 2, 64, device="cuda", dtype=torch.float32)
+    sel_len = torch.zeros(2, 2, device="cuda", dtype=torch.int32)
+    sel_val = torch.zeros(2, 2, 512, device="cuda", dtype=torch.float32)
+    sel_ids = torch.zeros(2, 2, 512, device="cuda", dtype=torch.int32)
+    for rows in (0, -1):
+        sel_prog.launch(sel_scores, sel_pos, sel_req, sel_out, sel_norm, sel_len, sel_val, sel_ids, d_live,
+                        scalars=[rows])
+        torch.cuda.synchronize()
+        _bitwise_eq(sel_out, sel_out_s, f"region_selection rows={rows}")
+
+    # 4. sliding_positions (rows=0, -1)
+    sp_prog = compile_sliding_positions_aot(live_rows=True)
+    sp_pos = torch.full((2,), 16, device="cuda", dtype=torch.int64)
+    sp_req = torch.zeros(2, device="cuda", dtype=torch.int32)
+    sp_out_s = torch.full((2, 512), 99, device="cuda", dtype=torch.int32)
+    sp_out = sp_out_s.clone()
+    for rows in (0, -1):
+        sp_prog.launch(sp_pos, sp_req, sp_out, d_live, scalars=[rows])
+        torch.cuda.synchronize()
+        _bitwise_eq(sp_out, sp_out_s, f"sliding_positions rows={rows}")
+
+    # 5. selected_gqa (rows=0, -1 and splits=0, -1)
+    gqa_prog = compile_selected_gqa_aot(
+        query_heads=32, kv_heads=2, selection_width=512, selection_groups=1, kv_format="bf16", live_rows=True
+    )
+    gqa_q = torch.zeros(2, 32, 192, device="cuda", dtype=torch.bfloat16)
+    gqa_kc = torch.zeros(1, 64, 2, 192, device="cuda", dtype=torch.bfloat16)
+    gqa_vc = torch.zeros(1, 64, 2, 192, device="cuda", dtype=torch.bfloat16)
+    gqa_sc = torch.ones(1, device="cuda", dtype=torch.float32)
+    gqa_bt = torch.zeros(1, 1, device="cuda", dtype=torch.int32)
+    gqa_req = torch.zeros(2, device="cuda", dtype=torch.int32)
+    gqa_sel = torch.full((2, 1, 512), -1, device="cuda", dtype=torch.int32)
+    gqa_pos = torch.zeros(2, device="cuda", dtype=torch.int64)
+    gqa_part = torch.zeros(1, device="cuda", dtype=torch.float32)
+    gqa_out_s = torch.full((2, 32, 192), 13.5, device="cuda", dtype=torch.bfloat16)
+    gqa_out = gqa_out_s.clone()
+    for rows, splits in ((0, 1), (-1, 1), (2, 0), (2, -1)):
+        gqa_prog.launch(
+            gqa_q, gqa_kc, gqa_vc, gqa_sc, gqa_sc, gqa_bt, gqa_req, gqa_sel, gqa_pos,
+            gqa_part, gqa_part, gqa_out, d_live,
+            scalars=[1, 1, 1, 0.125, rows, splits],
+        )
+        torch.cuda.synchronize()
+        _bitwise_eq(gqa_out, gqa_out_s, f"selected_gqa rows={rows} splits={splits}")
+
+    # 6. sliding_commit & region_commit (requests=0, -1)
+    sc_prog = compile_sliding_commit_aot(kv_heads=2, live_rows=True)
+    sc_sk = torch.zeros(4, 384, device="cuda", dtype=torch.bfloat16)
+    sc_sv = torch.zeros(4, 384, device="cuda", dtype=torch.bfloat16)
+    sc_st = torch.zeros(2, device="cuda", dtype=torch.int32)
+    sc_bl = torch.zeros(2, device="cuda", dtype=torch.int64)
+    sc_ac = torch.ones(2, device="cuda", dtype=torch.int32)
+    sc_cnt = torch.ones(2, device="cuda", dtype=torch.int32)
+    sc_rk_s = torch.full((2, 512, 384), 5.5, device="cuda", dtype=torch.bfloat16)
+    sc_rv_s = torch.full((2, 512, 384), -5.5, device="cuda", dtype=torch.bfloat16)
+    sc_rk, sc_rv = sc_rk_s.clone(), sc_rv_s.clone()
+    for reqs in (0, -1):
+        sc_prog.launch(sc_sk, sc_sv, sc_st, sc_bl, sc_ac, sc_cnt, sc_rk, sc_rv, d_live, scalars=[reqs])
+        torch.cuda.synchronize()
+        _bitwise_eq(sc_rk, sc_rk_s, f"sliding_commit rk requests={reqs}")
+        _bitwise_eq(sc_rv, sc_rv_s, f"sliding_commit rv requests={reqs}")
+
+    rcm_prog = compile_region_commit_aot(max_staged_regions=4, capacity=64, live_rows=True)
+    rcm_sk = torch.zeros(16, 256, device="cuda", dtype=torch.bfloat16)
+    rcm_sz = torch.zeros(16, 256, device="cuda", dtype=torch.bfloat16)
+    rcm_ss = torch.zeros(2, 4, 256, device="cuda", dtype=torch.uint8)
+    rcm_sum_s = torch.full((2, 64, 256), 0x5A, device="cuda", dtype=torch.uint8)
+    rcm_pk_s = torch.full((2, 8, 256), 3.5, device="cuda", dtype=torch.bfloat16)
+    rcm_pz_s = torch.full((2, 8, 256), -3.5, device="cuda", dtype=torch.bfloat16)
+    rcm_len_s = torch.full((2,), 42, device="cuda", dtype=torch.int64)
+    rcm_sum, rcm_pk, rcm_pz, rcm_len = rcm_sum_s.clone(), rcm_pk_s.clone(), rcm_pz_s.clone(), rcm_len_s.clone()
+    for reqs in (0, -1):
+        rcm_prog.launch(
+            rcm_sk, rcm_sz, sc_st, rcm_ss, sc_bl, sc_ac, sc_cnt, rcm_sum, rcm_pk, rcm_pz, rcm_len, d_live,
+            scalars=[reqs],
+        )
+        torch.cuda.synchronize()
+        _bitwise_eq(rcm_sum, rcm_sum_s, f"region_commit sum requests={reqs}")
+        _bitwise_eq(rcm_pk, rcm_pk_s, f"region_commit pk requests={reqs}")
+        _bitwise_eq(rcm_pz, rcm_pz_s, f"region_commit pz requests={reqs}")
+        _bitwise_eq(rcm_len, rcm_len_s, f"region_commit len requests={reqs}")
+
+    # 7. Muse pointwise: router (multiband + scalar_tiled), softcap, residual_gate, route_select, norm (weighted + weightless), attention_output, qk_norm_rope
+    x8192 = torch.zeros(2, 8192, device="cuda", dtype=torch.bfloat16)
+    w_router = torch.zeros(256, 8192, device="cuda", dtype=torch.float32)
+    out_r_s = torch.full((2, 256), 9.5, device="cuda", dtype=torch.float32)
+    out_r = out_r_s.clone()
+    for label, rprog in (
+        ("router_mb", compile_router_aot(live_rows=True)),
+        ("router_st", compile_router_aot(scalar_max_rows=8, live_rows=True)),
+    ):
+        for rows in (0, -1):
+            rprog.launch(x8192, w_router, out_r, d_live, scalars=[rows])
+            torch.cuda.synchronize()
+            _bitwise_eq(out_r, out_r_s, f"{label} rows={rows}")
+
+    soft_prog = compile_softcap_aot(vocab=2048, live_rows=True)
+    soft_in = torch.zeros(2, 2048, device="cuda", dtype=torch.float32)
+    soft_out_s = torch.full((2, 2048), 11.25, device="cuda", dtype=torch.float32)
+    soft_out = soft_out_s.clone()
+    for rows in (0, -1):
+        soft_prog.launch(soft_in, soft_out, d_live, scalars=[rows])
+        torch.cuda.synchronize()
+        _bitwise_eq(soft_out, soft_out_s, f"muse_softcap rows={rows}")
+
+    rg_prog = compile_residual_gate_aot(live_rows=True)
+    rg_ab = torch.ones(8192, device="cuda", dtype=torch.float32)
+    rg_out_s = torch.full((2, 8192), 14.5, device="cuda", dtype=torch.bfloat16)
+    rg_out = rg_out_s.clone()
+    for rows in (0, -1):
+        rg_prog.launch(x8192, x8192, rg_ab, rg_ab, rg_out, d_live, scalars=[rows])
+        torch.cuda.synchronize()
+        _bitwise_eq(rg_out, rg_out_s, f"muse_residual_gate rows={rows}")
+
+    rsel_prog = compile_route_select_aot(live_rows=True)
+    rsel_logits = torch.zeros(2, 256, device="cuda", dtype=torch.float32)
+    rsel_bias = torch.zeros(256, device="cuda", dtype=torch.float32)
+    rsel_ids_s = torch.full((2, 8), 55, device="cuda", dtype=torch.int32)
+    rsel_w_s = torch.full((2, 8), 4.25, device="cuda", dtype=torch.float32)
+    rsel_ids, rsel_w = rsel_ids_s.clone(), rsel_w_s.clone()
+    for rows in (0, -1):
+        rsel_prog.launch(rsel_logits, rsel_bias, rsel_ids, rsel_w, d_live, scalars=[rows])
+        torch.cuda.synchronize()
+        _bitwise_eq(rsel_ids, rsel_ids_s, f"muse_route_select ids rows={rows}")
+        _bitwise_eq(rsel_w, rsel_w_s, f"muse_route_select weights rows={rows}")
+
+    norm_w = torch.ones(8192, device="cuda", dtype=torch.bfloat16)
+    norm_in_prog = compile_norm_aot(op="input_norm", live_rows=True)
+    norm_wl_prog = compile_norm_aot(op="embed_norm", live_rows=True)
+    norm_out_s = torch.full((2, 8192), 19.5, device="cuda", dtype=torch.bfloat16)
+    norm_out = norm_out_s.clone()
+    for rows in (0, -1):
+        norm_in_prog.launch(x8192, norm_w, norm_out, d_live, scalars=[rows])
+        torch.cuda.synchronize()
+        _bitwise_eq(norm_out, norm_out_s, f"muse_input_norm rows={rows}")
+        norm_wl_prog.launch(x8192, norm_out, d_live, scalars=[rows])
+        torch.cuda.synchronize()
+        _bitwise_eq(norm_out, norm_out_s, f"muse_embed_norm rows={rows}")
+
+    ao_prog = compile_attention_output_aot(heads=128, live_rows=True)
+    ao_attn = torch.zeros(2, 128, 64, device="cuda", dtype=torch.bfloat16)
+    ao_out_s = torch.full((2, 8192), 23.5, device="cuda", dtype=torch.bfloat16)
+    ao_out = ao_out_s.clone()
+    for rows in (0, -1):
+        ao_prog.launch(ao_attn, x8192, ao_out, d_live, scalars=[rows])
+        torch.cuda.synchronize()
+        _bitwise_eq(ao_out, ao_out_s, f"muse_attention_output rows={rows}")
+
+    qk_prog = compile_qk_norm_rope_aot(heads=128, kind="swa", kv_cache="bf16", live_rows=True)
+    qk_k = torch.zeros(2, 16, 64, device="cuda", dtype=torch.bfloat16)
+    qk_v = torch.zeros(2, 16, 64, device="cuda", dtype=torch.bfloat16)
+    qk_pos = torch.zeros(2, device="cuda", dtype=torch.int64)
+    qk_cs = torch.zeros(4, 32, device="cuda", dtype=torch.bfloat16)
+    qk_slots = torch.zeros(2, device="cuda", dtype=torch.int64)
+    qk_q_s = torch.full((2, 128, 64), 27.5, device="cuda", dtype=torch.bfloat16)
+    qk_kv_s = torch.full((4, 2048), -27.5, device="cuda", dtype=torch.bfloat16)
+    qk_q, qk_kv = qk_q_s.clone(), qk_kv_s.clone()
+    for rows in (0, -1):
+        qk_prog.launch(ao_attn, qk_k, qk_v, qk_pos, qk_cs, qk_cs, qk_slots, qk_q, qk_kv, d_live, scalars=[rows])
+        torch.cuda.synchronize()
+        _bitwise_eq(qk_q, qk_q_s, f"muse_qk_norm_rope q rows={rows}")
+        _bitwise_eq(qk_kv, qk_kv_s, f"muse_qk_norm_rope kv rows={rows}")
+
+    # 8. muse_tp_combine (region_rows<=0 and rows<=0)
+    tp_prog = compile_tp_combine_aot(format="bf16", width=4096, topk=8, live_rows=True)
+    tp_buf = torch.zeros(2, 8, 4096, device="cuda", dtype=torch.bfloat16)
+    tp_tbl = torch.tensor([tp_buf.data_ptr()], device="cuda", dtype=torch.int64)
+    tp_rmap = torch.arange(2, device="cuda", dtype=torch.int32).to(torch.uint32)
+    tp_w = torch.ones(2, 8, device="cuda", dtype=torch.float32)
+    tp_n = torch.zeros(4096, device="cuda", dtype=torch.bfloat16)
+    tp_out_s = torch.full((2, 4096), 31.5, device="cuda", dtype=torch.bfloat16)
+    tp_out = tp_out_s.clone()
+    for region_rows, rows in ((0, 2), (-1, 2), (2, 0), (2, -1)):
+        tp_prog.launch(tp_tbl, tp_rmap, tp_w, tp_n, tp_out, d_live, scalars=[1, region_rows, rows])
+        torch.cuda.synchronize()
+        _bitwise_eq(tp_out, tp_out_s, f"muse_tp_combine region_rows={region_rows} rows={rows}")
+
+    # 9. muse_attention (full/swa x unsplit/split, rows=0, -1) & muse_swa_commit (rows=0, -1)
+    m_cache = torch.zeros(64, 2048, device="cuda", dtype=torch.bfloat16)
+    m_ring = torch.zeros(2176, 2048, device="cuda", dtype=torch.bfloat16)
+    m_kv_step = torch.zeros(2, 2048, device="cuda", dtype=torch.bfloat16)
+    m_pt = torch.zeros(2, 1, device="cuda", dtype=torch.int32)
+    m_rslots = torch.zeros(2, device="cuda", dtype=torch.int64)
+    m_sfirst = torch.zeros(2, device="cuda", dtype=torch.int32)
+    m_scr = torch.zeros(attention_scratch_bytes(128, 2, 4), device="cuda", dtype=torch.uint8)
+    m_out_s = torch.full((2, 128, 64), 37.5, device="cuda", dtype=torch.bfloat16)
+    m_out = m_out_s.clone()
+    for max_splits, split_chunk in ((1, 0), (4, 64)):
+        af = compile_attention_aot(
+            heads=128, kind="full", route="decode", ring_rows=2176, kv_cache="bf16",
+            max_splits=max_splits, split_chunk=split_chunk, live_rows=True,
+        )
+        asw = compile_attention_aot(
+            heads=128, kind="swa", route="decode", ring_rows=2176, kv_cache="bf16",
+            max_splits=max_splits, split_chunk=split_chunk, live_rows=True,
+        )
+        for rows in (0, -1):
+            af.launch(ao_attn, m_cache, qk_pos, m_pt, m_out, m_scr, d_live, scalars=[rows, 1, max_splits])
+            torch.cuda.synchronize()
+            _bitwise_eq(m_out, m_out_s, f"muse_attention full sp={max_splits} rows={rows}")
+            asw.launch(ao_attn, m_kv_step, m_ring, qk_pos, m_rslots, m_sfirst, m_out, m_scr, d_live, scalars=[rows])
+            torch.cuda.synchronize()
+            _bitwise_eq(m_out, m_out_s, f"muse_attention swa sp={max_splits} rows={rows}")
+
+    swa_c = compile_swa_commit_aot(heads=128, ring_rows=2176, kv_cache="bf16", live_rows=True)
+    m_ring_s = torch.full((2176, 2048), -41.5, device="cuda", dtype=torch.bfloat16)
+    m_ring.copy_(m_ring_s)
+    for rows in (0, -1):
+        swa_c.launch(m_kv_step, m_ring, m_rslots, m_sfirst, d_live, scalars=[rows])
+        torch.cuda.synchronize()
+        _bitwise_eq(m_ring, m_ring_s, f"muse_swa_commit rows={rows}")

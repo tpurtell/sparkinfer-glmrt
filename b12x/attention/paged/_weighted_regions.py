@@ -35,9 +35,10 @@ class _CompressRegions:
             self.kernel(keys, logits, starts, counts, output, unrounded, limit).launch(
                 grid=(regions, 1, 1), block=(256, 1, 1), stream=stream)
         else:
-            self.kernel(keys, logits, starts, counts, output, unrounded, limit,
-                        regions, live_rows_ptr).launch(
-                grid=(regions, 1, 1), block=(256, 1, 1), stream=stream)
+            if regions > Int32(0):
+                self.kernel(keys, logits, starts, counts, output, unrounded, limit,
+                            regions, live_rows_ptr).launch(
+                    grid=(regions, 1, 1), block=(256, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, keys: cute.Pointer, logits: cute.Pointer,

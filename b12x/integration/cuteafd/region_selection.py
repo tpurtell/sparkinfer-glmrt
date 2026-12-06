@@ -219,8 +219,9 @@ class _Sliding:
             self.kernel(positions, requests, selected).launch(
                 grid=(rows, 2, 1), block=(256, 1, 1), stream=stream)
         else:
-            self.kernel(positions, requests, selected, rows, live_rows_ptr).launch(
-                grid=(rows, 2, 1), block=(256, 1, 1), stream=stream)
+            if rows > Int32(0):
+                self.kernel(positions, requests, selected, rows, live_rows_ptr).launch(
+                    grid=(rows, 2, 1), block=(256, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, positions: cute.Pointer, requests: cute.Pointer,

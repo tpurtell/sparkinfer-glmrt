@@ -793,35 +793,36 @@ class DSATiledTopkKernel:
                 stream=stream,
             )
         else:
-            self.kernel(
-                input_tensor,
-                row_starts,
-                lengths,
-                values,
-                indices,
-                carry_values,
-                carry_indices,
-                output_page_table,
-                output_page_table_row_stride,
-                batch_size,
-                input_stride,
-                num_k_tiles,
-                tile_k_offset,
-                block_q,
-                block_k,
-                topk_val,
-                input_index_offset,
-                input_extent,
-                output_index_offset,
-                output_page_size,
-                out_row_stride,
-                out_row_base,
-                live_rows_ptr,
-            ).launch(
-                grid=(batch_size, 1, 1),
-                block=[_THREADS_PER_CTA, 1, 1],
-                stream=stream,
-            )
+            if batch_size > Int32(0):
+                self.kernel(
+                    input_tensor,
+                    row_starts,
+                    lengths,
+                    values,
+                    indices,
+                    carry_values,
+                    carry_indices,
+                    output_page_table,
+                    output_page_table_row_stride,
+                    batch_size,
+                    input_stride,
+                    num_k_tiles,
+                    tile_k_offset,
+                    block_q,
+                    block_k,
+                    topk_val,
+                    input_index_offset,
+                    input_extent,
+                    output_index_offset,
+                    output_page_size,
+                    out_row_stride,
+                    out_row_base,
+                    live_rows_ptr,
+                ).launch(
+                    grid=(batch_size, 1, 1),
+                    block=[_THREADS_PER_CTA, 1, 1],
+                    stream=stream,
+                )
 
     @cute.kernel
     def kernel(

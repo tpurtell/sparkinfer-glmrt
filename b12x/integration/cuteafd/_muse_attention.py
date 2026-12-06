@@ -1903,9 +1903,11 @@ class MuseGqaAttention(MimoGqaAttention):
                     )
                 cute.arch.sync_threads()
                 if thread == Int32(0):
+                    cur_live = ld_shared_i32(s_work_base + Int32(4))
+                    next_row64 = Int64(ld_shared_i32(s_work_base)) + Int64(cute.arch.grid_dim()[0])
                     st_shared_i32(
                         s_work_base,
-                        ld_shared_i32(s_work_base) + Int32(cute.arch.grid_dim()[0]),
+                        cutlass.select_(next_row64 < Int64(cur_live), Int32(next_row64), cur_live),
                     )
                 cute.arch.sync_threads()
 

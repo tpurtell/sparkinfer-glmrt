@@ -49,9 +49,10 @@ class TpCombine(PartialReader):
                 self.kernel(rank_regions, row_map, weights, norm, out, ranks, region_rows, rows).launch(
                     grid=(region_rows, 1, 1), block=(256, 1, 1), stream=stream)
             else:
-                self.kernel(rank_regions, row_map, weights, norm, out, ranks, region_rows, rows,
-                            live_rows_ptr).launch(
-                    grid=(region_rows, 1, 1), block=(256, 1, 1), stream=stream)
+                if rows > Int32(0):
+                    self.kernel(rank_regions, row_map, weights, norm, out, ranks, region_rows, rows,
+                                live_rows_ptr).launch(
+                        grid=(region_rows, 1, 1), block=(256, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, rank_regions: cute.Pointer, row_map: cute.Pointer, weights: cute.Pointer,

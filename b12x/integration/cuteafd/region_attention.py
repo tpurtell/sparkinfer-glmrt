@@ -60,10 +60,11 @@ class _SelectedGqaLive:
                  live_rows_ptr: cute.Pointer,
                  num_cache_pages: Int64, table_batch: Int64, table_width: Int64,
                  softmax_scale: Float32, rows: Int32, splits: Int32, stream: cuda.CUstream):
-        self.inner._launch(query, key_cache, value_cache, k_descale, v_descale, block_table,
-                           request_ids, selected_positions, query_positions, partial_output,
-                           partial_lse, output, num_cache_pages, table_batch, table_width,
-                           softmax_scale, rows, splits, stream, live_rows_ptr=live_rows_ptr)
+        if (rows > Int32(0)) & (splits > Int32(0)):
+            self.inner._launch(query, key_cache, value_cache, k_descale, v_descale, block_table,
+                               request_ids, selected_positions, query_positions, partial_output,
+                               partial_lse, output, num_cache_pages, table_batch, table_width,
+                               softmax_scale, rows, splits, stream, live_rows_ptr=live_rows_ptr)
 
 
 def compile_region_compress_aot(*, live_rows: bool = False):
