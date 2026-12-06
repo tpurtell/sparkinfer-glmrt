@@ -154,3 +154,109 @@ def test_qualification_and_export_scripts_have_no_assert_checks():
     assert "__debug__" in qual_src
     assert "pytorch_cuda_allocator_capture_" in qual_src
     assert "pytorch_cuda_allocator_replay_" in qual_src
+
+
+def test_pmul_glue_inline_asm_memory_ordering():
+    """Every inline PTX memory op in pmul_glue.py (and SMEM/barrier helpers in
+    pmul_k1p5.py) must declare has_side_effects=True and ~{memory} clobber."""
+    mem_ops = ("ld.shared", "st.shared", "atom.shared", "ld.global", "st.global", "atom.global")
+
+    def _check_inline_asm_calls(path: Path, *, required_funcs: set[str] | None = None):
+        tree = ast.parse(path.read_text())
+        seen_funcs: set[str] = set()
+        for node in tree.body:
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            for call in ast.walk(node):
+                if not isinstance(call, ast.Call):
+                    continue
+                if not (
+                    isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "inline_asm"
+                ):
+                    continue
+                if len(call.args) < 4:
+                    continue
+                asm_node, cons_node = call.args[2], call.args[3]
+                asm_str = asm_node.value if isinstance(asm_node, ast.Constant) and isinstance(asm_node.value, str) else ""
+                cons_str = cons_node.value if isinstance(cons_node, ast.Constant) and isinstance(cons_node.value, str) else ""
+                side_eff = None
+                for kw in call.keywords:
+                    if kw.arg == "has_side_effects" and isinstance(kw.value, ast.Constant):
+                        side_eff = kw.value.value
+                needs_check = (
+                    any(op in asm_str for op in mem_ops)
+                    if required_funcs is None
+                    else node.name in required_funcs
+                )
+                if needs_check:
+                    seen_funcs.add(node.name)
+                    assert side_eff is True, (
+                        f"{path.name}:{node.name}: inline PTX memory/barrier op must set has_side_effects=True"
+                    )
+                    assert "~{memory}" in cons_str, (
+                        f"{path.name}:{node.name}: inline PTX memory/barrier op missing ~{{memory}} clobber (got {cons_str!r})"
+                    )
+        if required_funcs is not None:
+            assert seen_funcs == required_funcs, f"missing expected helpers in {path.name}: {required_funcs - seen_funcs}"
+        else:
+            assert {"_atomic_add_shared_i32", "_st_shared_v4_zero", "_ld_shared_v4_i32", "_st_shared_v4_i32", "_st_global_v4_neg1"} <= seen_funcs
+
+    _check_inline_asm_calls(GLUE_PATH)
+    _check_inline_asm_calls(
+        KERNEL_PATH,
+        required_funcs={
+            "_bar_sync_consumers",
+            "_bar_sync_wg",
+            "_bar_sync_prod",
+            "_st_shared_v2_f32",
+            "_st_shared_b16",
+            "_ld_shared_b16_u32",
+        },
+    )
+
+
+def test_pmul_a16_grid_cap_clamps_to_cta_limit():
+    """Verify decode and prefill grid caps in PmulK1p5Kernel.__call__ clamp to cta_limit
+    (specifically cta_limit=1 must never exceed 1 CTA for FC1, FC2, or Reduce)."""
+    tree = ast.parse(KERNEL_PATH.read_text())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PmulK1p5Kernel")
+    call = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__call__")
+
+    assigned: dict[str, ast.AST] = {}
+    for node in ast.walk(call):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            if node.targets[0].id in ("dec_grid_cap", "sm_grid"):
+                assigned[node.targets[0].id] = node.value
+
+    for name in ("dec_grid_cap", "sm_grid"):
+        assert name in assigned, f"missing {name} assignment in PmulK1p5Kernel.__call__"
+        val = assigned[name]
+        assert isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id == "min", (
+            f"{name} must be clamped via min(..., cta_limit)"
+        )
+        arg_names = [a.id for a in val.args if isinstance(a, ast.Name)]
+        assert "cta_limit" in arg_names, f"{name} min() must clamp against cta_limit"
+
+    # Exhaustive integer check including cta_limit=1 across all schedules and unit_limits.
+    for sched in (pc.Schedule.DECODE, pc.Schedule.PREFILL, pc.Schedule.SEGMENTS):
+        g = pc.geometry(pc.Role.RTX, sched)
+        max_groups = int(g["max_groups"])
+        blocks = int(g["k_blocks"])
+        for cta_limit in (1, 2, 3, 4, 5, 48, 192, 752):
+            sm_est = max(1, cta_limit // pc.CTAS_PER_SM)
+            cap = min(max(1, sm_est * 2), cta_limit) if sched is pc.Schedule.DECODE else min(sm_est, cta_limit)
+            assert 1 <= cap <= cta_limit
+            for unit_limit in (1, 4, 12, 24):
+                fc1_grid = min(max_groups * unit_limit, cap)
+                fc2_grid = min(max_groups * (blocks // 2), cap)
+                assert 1 <= fc1_grid <= cta_limit
+                assert 1 <= fc2_grid <= cta_limit
+
+
+def test_pmul_situ4_25_preserves_negative_sigmoid_tail():
+    """_situ4_25 must use an exp-based sigmoid preserving the negative tail (not 0.5*tanh(g/2)+0.5)."""
+    src = KERNEL_PATH.read_text()
+    assert "_sigmoid_approx_f32" in src
+    assert "ex2.approx.f32" in src
+    assert "_tanh_approx_f32(gate * Float32(0.5))" not in src

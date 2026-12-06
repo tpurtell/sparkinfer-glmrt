@@ -1,8 +1,7 @@
-"""Targeted real Layer-001 dynamic-range overflow & near-underflow GPU witness
-for Kimi EXLR8-v4 PMUL1x-F16 K1.5 (Review #919 [I2] / Duel #342).
+"""Targeted real Layer-001 dynamic-range, negative-sigmoid-tail, and cta_limit=1
+GPU witness for Kimi EXLR8-v4 PMUL1x-F16 K1.5 (Review #919 [I2] & Review #943 R2).
 
-Proves that ``fc2`` expert partials retain full IEEE FP32 range & precision
-between FC2 and Reduce under the frozen ``pmul_contract.py`` contract:
+Proves under the frozen ``pmul_contract.py`` contract:
 1. Positive & negative overflow witness (``|partial| >= 65536`` in both signs)
    multiplied by fractional ``route_weights = 1/16`` -> finite weighted output
    matching independent pure-FP32 oracle (``allow_tf32=False``, zero Inf/NaN).
@@ -11,15 +10,19 @@ between FC2 and Reduce under the frozen ``pmul_contract.py`` contract:
 3. Flush-to-zero witness (``0 < |partial| < 2.98e-8`` strictly below FP16 min
    subnormal ``2^-24``) scaled by ``route_weights`` -> non-zero output matching
    independent FP32 oracle without FP16 flush-to-zero.
-4. Strict ``BITWISE_EXACT`` ``spec == decode`` invariance across decode
+4. Negative sigmoid tail witnesses (``gate ~ -20`` with saturated ``up``, where
+   FP32 ``0.5 * tanh(gate/2) + 0.5 == 0.0`` identically, yet ``sigmoid(gate) ~
+   2.06e-9`` and ``|situ4_25| ~ 2.06e-7``): both scaled (tight FP32 oracle) and
+   unscaled raw FP16 subnormal survival (``down.suh = +/-1.0``).
+5. Strict ``BITWISE_EXACT`` ``spec == decode`` invariance across decode
    (``M in {1, 8, 64}``) and prefill (``M = 256``), plus ``cta_limit``
-   invariance, on BOTH ``Role.RTX`` (``coordinator``, F32) and ``Role.SPARK``
+   invariance and explicit ``cta_limit = 1`` CUDA-graph ``gridDimX == 1``
+   verification, on BOTH ``Role.RTX`` (``coordinator``, F32) and ``Role.SPARK``
    (``spark``, BF16).
 
 Uses authenticated real Layer-001 Kimi K1.5 weights (SHA256 + per-unit XXH64)
-with adjusted power-of-2 down scales (keeping ``intermediate`` and
-``down.sv_block`` strictly inside valid finite FP16 range so the witness
-isolates ``fc2`` partial precision).
+with controlled FP16-safe scale overrides so each witness isolates the exact
+numerical or launch-grid invariant.
 """
 from __future__ import annotations
 
@@ -28,6 +31,7 @@ import json
 import os
 from pathlib import Path
 
+from cuda.bindings import driver as cuda
 import numpy as np
 import pytest
 import torch
@@ -89,6 +93,10 @@ class ScaledRealLayerWitness:
         down_suh_scale: float,
         down_sv_mode: str,
         down_sv_val: float,
+        down_suh_mode: str = "scale",
+        gate_target_x0: np.ndarray | None = None,
+        gate_target_val: float | None = None,
+        up_target_val: float | None = None,
         device: str = "cuda",
     ):
         self.device = device
@@ -172,13 +180,56 @@ class ScaledRealLayerWitness:
                         self.verified_units += 1
 
                         if p == 2:
-                            adj_ch = (raw_ch.astype(np.float32) * np.float32(down_suh_scale)).astype(
-                                np.float16
-                            )
+                            if down_suh_mode == "scale":
+                                adj_ch = (raw_ch.astype(np.float32) * np.float32(down_suh_scale)).astype(
+                                    np.float16
+                                )
+                            elif down_suh_mode == "const_signed":
+                                ch_signs = np.where(raw_ch.astype(np.float32) < 0.0, -1.0, 1.0).astype(
+                                    np.float32
+                                )
+                                adj_ch = (ch_signs * np.float32(down_suh_scale)).astype(np.float16)
+                            else:
+                                raise ValueError(f"unknown down_suh_mode={down_suh_mode!r}")
                             if not np.isfinite(adj_ch).all():
                                 raise RuntimeError(f"non-finite adjusted down.suh for e={e} u={u}")
                             ch_to_store = adj_ch
                             blk_for_oracle = self.oracle_down_sv_blk[e].astype(np.float16)
+                        elif p == 0 and gate_target_x0 is not None and gate_target_val is not None:
+                            w_nosvh = oracle_reconstruct_unit(
+                                payload, pname, np.ones(128, dtype=np.float16), raw_blk, self.signs_in_np
+                            )
+                            proj_raw = (gate_target_x0 @ w_nosvh)[0]
+                            thresh = max(0.25, 0.5 * float(np.median(np.abs(proj_raw))))
+                            active = np.abs(proj_raw) >= thresh
+                            safe_proj = np.where(active, proj_raw, 1.0)
+                            adj_ch = np.where(
+                                active, np.float32(gate_target_val) / safe_proj, 0.0
+                            ).astype(np.float16)
+                            if not np.isfinite(adj_ch).all() or int((adj_ch != 0).sum()) < 64:
+                                raise RuntimeError(
+                                    f"invalid gate tail calibration for e={e} u={u}: active={int((adj_ch != 0).sum())}"
+                                )
+                            ch_to_store = adj_ch
+                            blk_for_oracle = raw_blk
+                        elif p == 1 and gate_target_x0 is not None and up_target_val is not None:
+                            w_nosvh = oracle_reconstruct_unit(
+                                payload, pname, np.ones(128, dtype=np.float16), raw_blk, self.signs_in_np
+                            )
+                            proj_raw = (gate_target_x0 @ w_nosvh)[0]
+                            thresh = max(0.25, 0.5 * float(np.median(np.abs(proj_raw))))
+                            active = np.abs(proj_raw) >= thresh
+                            safe_proj = np.where(active, proj_raw, 1.0)
+                            alt_sign = np.where((np.arange(128) & 1) == 0, 1.0, -1.0).astype(np.float32)
+                            adj_ch = np.where(
+                                active, (alt_sign * np.float32(up_target_val)) / safe_proj, 0.0
+                            ).astype(np.float16)
+                            if not np.isfinite(adj_ch).all() or int((adj_ch != 0).sum()) < 64:
+                                raise RuntimeError(
+                                    f"invalid up tail calibration for e={e} u={u}: active={int((adj_ch != 0).sum())}"
+                                )
+                            ch_to_store = adj_ch
+                            blk_for_oracle = raw_blk
                         else:
                             ch_to_store = raw_ch
                             blk_for_oracle = raw_blk
@@ -265,6 +316,11 @@ class ScaledRealLayerWitness:
         inter_abs_max = 0.0
         inter_sq_sum = 0.0
         inter_count = 0
+        gate_active_min = float("inf")
+        gate_active_max = float("-inf")
+        gate_active_count = 0
+        tanh_identity_nonzero = 0
+        situ_active_abs_chunks: list[np.ndarray] = []
 
         try:
             w_gu_cache: dict[tuple[int, int, int], torch.Tensor] = {}
@@ -302,11 +358,29 @@ class ScaledRealLayerWitness:
                 for u in units:
                     g = xr @ w_gu_cache[(e, u, 0)]
                     up = xr @ w_gu_cache[(e, u, 1)]
-                    sig = 1.0 / (1.0 + torch.exp(-g))
+                    sig = torch.where(
+                        g >= 0.0,
+                        1.0 / (1.0 + torch.exp(-g)),
+                        torch.exp(g) / (1.0 + torch.exp(g)),
+                    )
                     act = (
                         (SITU_BETA * torch.tanh(g / SITU_BETA) * sig)
                         * (SITU_LINEAR_BETA * torch.tanh(up / SITU_LINEAR_BETA))
                     )
+                    g_np = g.numpy().ravel()
+                    act_np = act.numpy().ravel()
+                    nz_g = g_np != 0.0
+                    if nz_g.any():
+                        ga = g_np[nz_g]
+                        gate_active_min = min(gate_active_min, float(ga.min()))
+                        gate_active_max = max(gate_active_max, float(ga.max()))
+                        gate_active_count += int(ga.size)
+                        tanh_sig = (
+                            np.float32(0.5) * np.tanh(ga.astype(np.float32) * np.float32(0.5))
+                            + np.float32(0.5)
+                        )
+                        tanh_identity_nonzero += int((tanh_sig != 0.0).sum())
+                        situ_active_abs_chunks.append(np.abs(act_np[nz_g]))
                     act_suh = act * suh_cache[(e, u)][None, :]
                     inter_h = hadamard128_np(act_suh.numpy(), -1)
                     i_abs = np.abs(inter_h)
@@ -338,6 +412,11 @@ class ScaledRealLayerWitness:
         finally:
             torch.backends.cuda.matmul.allow_tf32 = prev_tf32
 
+        situ_active_abs_median = (
+            float(np.median(np.concatenate(situ_active_abs_chunks)))
+            if situ_active_abs_chunks
+            else 0.0
+        )
         stats = {
             "fc2_min": fc2_min,
             "fc2_max": fc2_max,
@@ -351,15 +430,19 @@ class ScaledRealLayerWitness:
             "inter_rms": float(np.sqrt(inter_sq_sum / max(inter_count, 1))),
             "sv_abs_max": self.sv_abs_max,
             "sv_abs_min_nz": self.sv_abs_min_nz,
+            "gate_active_min": gate_active_min,
+            "gate_active_max": gate_active_max,
+            "gate_active_count": gate_active_count,
+            "tanh_identity_nonzero_count": tanh_identity_nonzero,
+            "situ_active_abs_median": situ_active_abs_median,
         }
         return out.numpy(), stats
 
 
-# Three real-L1 scenarios adjusting ONLY down.sv_block (exact FP16 powers of 2
-# preserving authentic Layer-001 signs) while keeping gate/up/down.suh and FP16
-# intermediate 100% unmodified at their authentic Layer-001 magnitudes!
+# Real-L1 scenarios isolating FP32 fc2 partials and exp-based negative sigmoid tail.
 SCENARIOS = {
     "overflow_pos_neg": {
+        "down_suh_mode": "scale",
         "down_suh_scale": 1.0,
         "down_sv_mode": "const_signed",
         "down_sv_val": 32768.0,
@@ -367,6 +450,7 @@ SCENARIOS = {
         "description": "Real-L1 partials >= +65536 and <= -65536 (down.sv_block=+/-32768) with fractional route_weight=1/16",
     },
     "near_underflow_subnormal": {
+        "down_suh_mode": "scale",
         "down_suh_scale": 1.0,
         "down_sv_mode": "const_signed",
         "down_sv_val": 2.0 ** -22,
@@ -374,11 +458,40 @@ SCENARIOS = {
         "description": "Real-L1 partials in (0, 6e-5) deep FP16 subnormal band (down.sv_block=+/-2^-22) scaled by route_weight=2^22",
     },
     "flush_to_zero": {
+        "down_suh_mode": "scale",
         "down_suh_scale": 2.0 ** -4,
         "down_sv_mode": "const_signed",
         "down_sv_val": 2.0 ** -24,
         "route_weight": float(2 ** 28),
         "description": "Real-L1 partials strictly below FP16 min subnormal (<2.98e-8, down.suh*2^-4, down.sv_block=+/-2^-24) scaled by route_weight=2^28",
+    },
+    "negative_sigmoid_tail": {
+        "down_suh_mode": "const_signed",
+        "down_suh_scale": 2048.0,
+        "down_sv_mode": "const_signed",
+        "down_sv_val": 1.0,
+        "route_weight": 1.0,
+        "gate_target_val": -20.25,
+        "up_target_val": 200.0,
+        # At gate=-20.25, d(ln(sigmoid(g)))/dg ~ 1 amplifies the ~3.5e-4 FP16-activation
+        # FC1 GEMM rounding error by |gate|~20x (~7e-3..1.5e-2); broken tanh returns 0.0 (rel_l2=1.0).
+        "tol_rtx": 2.0e-2,
+        "tol_spark": 2.5e-2,
+        "tol_cos": 0.9995,
+        "description": "Real-L1 gate=-20.25 negative sigmoid tail (sigmoid~1.61e-9, |situ|~1.61e-7; FP32 tanh(g/2)==-1) with scaled normal FP16 intermediate",
+    },
+    "negative_sigmoid_tail_raw_fp16": {
+        "down_suh_mode": "const_signed",
+        "down_suh_scale": 1.0,
+        "down_sv_mode": "const_signed",
+        "down_sv_val": 1.0,
+        "route_weight": 1.0,
+        "gate_target_val": -20.25,
+        "up_target_val": 200.0,
+        "tol_rtx": 0.25,
+        "tol_spark": 0.25,
+        "tol_cos": 0.96,
+        "description": "Real-L1 gate=-20.25 negative sigmoid tail with ZERO downstream scaling (down.suh=+/-1.0), proving |situ|~1.61e-7 survives raw FP16 conversion",
     },
 }
 
@@ -386,7 +499,7 @@ SCENARIOS = {
 def run_range_witness_suite(
     snapshot: Path,
     *,
-    scenarios: tuple[str, ...] = ("overflow_pos_neg", "near_underflow_subnormal", "flush_to_zero"),
+    scenarios: tuple[str, ...] = tuple(SCENARIOS.keys()),
     strict: bool = True,
 ) -> dict[str, object]:
     """Execute the real-L1 FP32 dynamic-range witness suite on GPU.
@@ -428,19 +541,34 @@ def run_range_witness_suite(
 
     for sc_name in scenarios:
         cfg = SCENARIOS[sc_name]
+        gate_target_val = cfg.get("gate_target_val")
+        up_target_val = cfg.get("up_target_val")
+        if gate_target_val is not None:
+            wire_sc_np = np.repeat(wire256_np[0:1], 256, axis=0)
+            wire_sc = torch.from_numpy(wire_sc_np).cuda()
+            x0_dec = fp8_k32_decode(wire256_np[0:1])
+        else:
+            wire_sc_np = wire256_np
+            wire_sc = wire256
+            x0_dec = None
+
         witness = ScaledRealLayerWitness(
             snapshot,
             WITNESS_UNITS,
+            down_suh_mode=cfg["down_suh_mode"],
             down_suh_scale=cfg["down_suh_scale"],
             down_sv_mode=cfg["down_sv_mode"],
             down_sv_val=cfg["down_sv_val"],
+            gate_target_x0=x0_dec,
+            gate_target_val=gate_target_val,
+            up_target_val=up_target_val,
         )
         w256_np = np.full((256, TOP_K), cfg["route_weight"], dtype=np.float32)
         w256 = torch.from_numpy(w256_np).cuda()
 
         # Oracle on first 16 rows (all 4 experts, 256 routes -> strong range statistics)
         oracle_16, stats = witness.oracle_forward_with_fc2_stats(
-            wire256_np[:16], ids256_np[:16], w256_np[:16]
+            wire_sc_np[:16], ids256_np[:16], w256_np[:16]
         )
 
         # Verify witness preconditions (independent of kernel under test!)
@@ -471,6 +599,16 @@ def run_range_witness_suite(
             assert stats["inter_rms"] > 1e-3, (
                 f"intermediate unexpectedly small: {stats}"
             )
+        elif sc_name in ("negative_sigmoid_tail", "negative_sigmoid_tail_raw_fp16"):
+            assert stats["gate_active_max"] <= -20.05 and stats["gate_active_min"] >= -22.0, (
+                f"{sc_name}: active gates outside [-22, -20.05]: {stats}"
+            )
+            assert stats["tanh_identity_nonzero_count"] == 0, (
+                f"{sc_name}: tanh(gate/2) did not round to -1 on all active channels: {stats}"
+            )
+            assert stats["situ_active_abs_median"] >= 1.4e-7, (
+                f"{sc_name}: raw |situ4_25| unexpectedly small: {stats}"
+            )
 
         sc_rec: dict[str, object] = {
             "description": cfg["description"],
@@ -493,7 +631,7 @@ def run_range_witness_suite(
             for r in range(64):
                 o1 = launch_pair(
                     g_dec, a_dec, ws_dec,
-                    wire256[r : r + 1], ids256[r : r + 1], w256[r : r + 1],
+                    wire_sc[r : r + 1], ids256[r : r + 1], w256[r : r + 1],
                     witness, 1, cta_limit, l2_bytes,
                 )
                 torch.cuda.synchronize()
@@ -513,7 +651,7 @@ def run_range_witness_suite(
                 ws = ws_dec if sched is Schedule.DECODE else ws_pre
                 gp, ap = progs[(role, sched)]
                 out_t = launch_pair(
-                    gp, ap, ws, wire256[:m], ids256[:m], w256[:m],
+                    gp, ap, ws, wire_sc[:m], ids256[:m], w256[:m],
                     witness, m, cta_limit, l2_bytes,
                 )
                 torch.cuda.synchronize()
@@ -531,26 +669,27 @@ def run_range_witness_suite(
                 cmp_rows = min(m, 16)
                 ref_cmp = oracle_16[:cmp_rows]
                 got_cmp = got_f32[:cmp_rows]
-                if n_nonfinite == 0:
+                if n_nonfinite == 0 and got_abs_max > 0.0:
                     rl2 = rel_l2(got_cmp, ref_cmp)
                     cos = cosine_sim(got_cmp, ref_cmp)
                     max_abs = float(np.max(np.abs(got_cmp - ref_cmp)))
                 else:
-                    rl2 = float("inf")
+                    rl2 = float("inf") if n_nonfinite > 0 else 1.0
                     cos = float("nan")
-                    max_abs = float("inf")
+                    max_abs = float("inf") if n_nonfinite > 0 else float(np.max(np.abs(ref_cmp)))
 
                 bw_rows = min(m, 64)
                 bitwise_eq = bool(
                     torch.equal(got_m[:bw_rows].view(view_dt), ref_m1[:bw_rows].view(view_dt))
                 )
 
-                tol = 5e-3 if role is Role.RTX else 1.2e-2
+                tol = float(cfg.get("tol_rtx", 5e-3)) if role is Role.RTX else float(cfg.get("tol_spark", 1.2e-2))
+                tol_cos = float(cfg.get("tol_cos", 0.9999))
                 ok = (
                     n_nonfinite == 0
                     and got_abs_max > 0.0
                     and rl2 < tol
-                    and cos > 0.9999
+                    and cos > tol_cos
                     and bitwise_eq
                 )
                 all_passed = all_passed and ok
@@ -573,19 +712,19 @@ def run_range_witness_suite(
                         f"(inf={n_inf}, nan={n_nan})"
                     )
                     assert got_abs_max > 0.0, f"{sc_name} {role.value} {label}: output flushed to zero!"
-                    assert rl2 < tol and cos > 0.9999, (
+                    assert rl2 < tol and cos > tol_cos, (
                         f"{sc_name} {role.value} {label}: oracle mismatch rel_l2={rl2:.6e} cos={cos:.8f}"
                     )
                     assert bitwise_eq, f"{sc_name} {role.value} {label}: bitwise mismatch vs M=1"
 
             # CTA-limit invariance on prefill M=256 (proves static/interleaved fc2_ws determinism)
             out_cta48 = launch_pair(
-                g_pre, a_pre, ws_pre, wire256, ids256, w256,
+                g_pre, a_pre, ws_pre, wire_sc, ids256, w256,
                 witness, 256, 48, l2_bytes,
             )
             torch.cuda.synchronize()
             out_cta192 = launch_pair(
-                g_pre, a_pre, ws_pre, wire256, ids256, w256,
+                g_pre, a_pre, ws_pre, wire_sc, ids256, w256,
                 witness, 256, 192, l2_bytes,
             )
             torch.cuda.synchronize()
@@ -607,6 +746,152 @@ def run_range_witness_suite(
     return report
 
 
+def _capture_a16_kernel_grids(
+    a_prog,
+    ws: LaneWorkspace,
+    weights: torch.Tensor,
+    subset,
+    rows: int,
+    cta_limit: int,
+    l2_bytes: int,
+) -> list[tuple[int, int, int]]:
+    """Capture ``a_prog`` on a dedicated stream and return ``(gridDimX, Y, Z)``
+    of every launched CUDA kernel node via the CUDA driver graph API."""
+    cap_stream = torch.cuda.Stream()
+    raw_stream = cuda.CUstream(int(cap_stream.cuda_stream))
+    torch.cuda.synchronize()
+
+    err, = cuda.cuStreamBeginCapture(
+        raw_stream, cuda.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
+    )
+    if err != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cuStreamBeginCapture failed: {err}")
+    try:
+        a_prog.launch(
+            ws.activation,
+            subset.pointers,
+            ws.group_expert,
+            ws.route_slots,
+            ws.group_count,
+            subset.unit_count,
+            subset.unit_map,
+            weights,
+            ws.intermediate,
+            ws.fc2,
+            subset.signs_out,
+            ws.output,
+            scalars=(int(rows), int(cta_limit), int(subset.unit_limit), int(l2_bytes)),
+            stream=raw_stream,
+        )
+    finally:
+        err_end, graph = cuda.cuStreamEndCapture(raw_stream)
+    if err_end != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cuStreamEndCapture failed: {err_end}")
+
+    grids: list[tuple[int, int, int]] = []
+    try:
+        err, _, num_nodes = cuda.cuGraphGetNodes(graph, 0)
+        if err != cuda.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(f"cuGraphGetNodes(count) failed: {err}")
+        err, nodes, num_nodes = cuda.cuGraphGetNodes(graph, num_nodes)
+        if err != cuda.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(f"cuGraphGetNodes(list) failed: {err}")
+        for node in nodes[:num_nodes]:
+            err, ntype = cuda.cuGraphNodeGetType(node)
+            if err != cuda.CUresult.CUDA_SUCCESS:
+                raise RuntimeError(f"cuGraphNodeGetType failed: {err}")
+            if ntype == cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+                err, params = cuda.cuGraphKernelNodeGetParams(node)
+                if err != cuda.CUresult.CUDA_SUCCESS:
+                    raise RuntimeError(f"cuGraphKernelNodeGetParams failed: {err}")
+                grids.append((int(params.gridDimX), int(params.gridDimY), int(params.gridDimZ)))
+    finally:
+        cuda.cuGraphDestroy(graph)
+    return grids
+
+
+def run_cta_limit_1_witness(snapshot: Path, *, strict: bool = True) -> dict[str, object]:
+    """Prove ``cta_limit=1`` caps every ``a16`` kernel grid to ``gridDimX == 1``
+    (including decode FC1/FC2 where ``max_groups * unit_limit >> 2``) and
+    matches full ``cta_limit`` bitwise on real Layer-001 weights."""
+    auth = authenticate_layer001(snapshot)
+    props = torch.cuda.get_device_properties(0)
+    sm_count = int(props.multi_processor_count)
+    l2_bytes = int(getattr(props, "L2_cache_size", 24 << 20))
+    full_cta_limit = sm_count * CTAS_PER_SM
+
+    witness = ScaledRealLayerWitness(
+        snapshot,
+        WITNESS_UNITS,
+        down_suh_mode="scale",
+        down_suh_scale=1.0,
+        down_sv_mode="scale",
+        down_sv_val=1.0,
+    )
+    rng = np.random.default_rng(2026120602)
+    wire256_np = fp8_k32_encode(rng.standard_normal((256, HIDDEN)).astype(np.float32))
+    wire256 = torch.from_numpy(wire256_np).cuda()
+    ids256_np = rng.choice(WITNESS_EXPERTS, size=(256, TOP_K)).astype(np.int32)
+    ids256 = torch.from_numpy(ids256_np).cuda()
+    w256 = torch.full((256, TOP_K), 1.0 / TOP_K, dtype=torch.float32, device="cuda")
+
+    report: dict[str, object] = {
+        "layer001_auth": auth,
+        "full_cta_limit": full_cta_limit,
+        "cases": {},
+    }
+    for role in (Role.RTX, Role.SPARK):
+        view_dt = torch.int32 if role is Role.RTX else torch.int16
+        for sched, m in ((Schedule.DECODE, 64), (Schedule.PREFILL, 256)):
+            g_prog = compile_pmul_group_aot(role, sched)
+            a_prog = compile_pmul_a16_aot(role, sched)
+            ws = LaneWorkspace(role, sched, witness.unit_limit)
+
+            # Warmup + full cta_limit reference.
+            out_full = launch_pair(
+                g_prog, a_prog, ws, wire256[:m], ids256[:m], w256[:m],
+                witness, m, full_cta_limit, l2_bytes,
+            )[:m].clone()
+            torch.cuda.synchronize()
+
+            # Inspect actual CUDA driver kernel grid dimensions for cta_limit=1.
+            grids_cta1 = _capture_a16_kernel_grids(
+                a_prog, ws, w256[:m], witness, m, 1, l2_bytes
+            )
+
+            # Execute end-to-end with cta_limit=1 and compare bitwise vs full_cta_limit.
+            out_cta1 = launch_pair(
+                g_prog, a_prog, ws, wire256[:m], ids256[:m], w256[:m],
+                witness, m, 1, l2_bytes,
+            )[:m].clone()
+            torch.cuda.synchronize()
+
+            max_grid_x = max((g[0] for g in grids_cta1), default=0)
+            all_grid_1 = bool(grids_cta1) and all(g == (1, 1, 1) for g in grids_cta1)
+            finite_nz = bool(torch.isfinite(out_cta1).all() and out_cta1.abs().max().item() > 0.0)
+            bw_eq = bool(torch.equal(out_cta1.view(view_dt), out_full.view(view_dt)))
+            ok = len(grids_cta1) >= 3 and all_grid_1 and finite_nz and bw_eq
+
+            key = f"{role.value}_{sched.value}_m{m}"
+            report["cases"][key] = {
+                "kernel_grids_cta_limit_1": grids_cta1,
+                "max_grid_x": max_grid_x,
+                "all_grid_1": all_grid_1,
+                "finite_nonzero": finite_nz,
+                "bitwise_eq_full_cta_limit": bw_eq,
+                "pass": ok,
+            }
+            if strict:
+                assert len(grids_cta1) >= 3, f"{key}: expected >=3 kernel nodes, got {grids_cta1}"
+                assert all_grid_1, f"{key}: cta_limit=1 launched grid > 1: {grids_cta1}"
+                assert finite_nz, f"{key}: cta_limit=1 output non-finite or zero"
+                assert bw_eq, f"{key}: cta_limit=1 bitwise mismatch vs cta_limit={full_cta_limit}"
+            del ws
+    del witness
+    torch.cuda.empty_cache()
+    return report
+
+
 @pytest.mark.parametrize("scenario", tuple(SCENARIOS.keys()))
 def test_pmul_k1p5_fp32_dynamic_range_real_l1(scenario: str) -> None:
     if not torch.cuda.is_available():
@@ -622,17 +907,44 @@ def test_pmul_k1p5_fp32_dynamic_range_real_l1(scenario: str) -> None:
         assert rdata["all_passed"], f"{scenario} {role_name} failed: {rdata}"
 
 
+def test_pmul_k1p5_cta_limit_1_grid_and_bitwise_real_l1() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA SM12x GPU required for Kimi PMUL1x K1.5 cta_limit=1 witness")
+    major, minor = torch.cuda.get_device_capability(0)
+    if major != 12 or minor not in (0, 1):
+        pytest.skip(f"SM120/SM121 GPU required, found sm_{major}{minor}")
+    snap = _snapshot_path()
+    if not (snap / "experts/exlr8-layer-001.index.safetensors").is_file():
+        pytest.skip(f"real Layer-001 Kimi K1.5 snapshot not mounted at {snap}")
+    res = run_cta_limit_1_witness(snap, strict=True)
+    for key, cdata in res["cases"].items():
+        assert cdata["pass"], f"cta_limit=1 {key} failed: {cdata}"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", type=Path, default=_snapshot_path())
     parser.add_argument("--report-json", type=Path, default=None)
     parser.add_argument(
+        "--scenarios",
+        nargs="+",
+        default=list(SCENARIOS.keys()),
+        choices=list(SCENARIOS.keys()),
+    )
+    parser.add_argument("--skip-cta-limit-1", action="store_true")
+    parser.add_argument(
         "--positive-control",
         action="store_true",
-        help="Do not raise on kernel failure; report exact failure metrics for unfixed FP16 baseline.",
+        help="Do not raise on kernel failure; report exact failure metrics for unfixed baseline.",
     )
     args = parser.parse_args()
-    res = run_range_witness_suite(args.snapshot, strict=not args.positive_control)
+    res = run_range_witness_suite(
+        args.snapshot, scenarios=tuple(args.scenarios), strict=not args.positive_control
+    )
+    if not args.skip_cta_limit_1:
+        res["cta_limit_1"] = run_cta_limit_1_witness(
+            args.snapshot, strict=not args.positive_control
+        )
     text = json.dumps(res, indent=2)
     if args.report_json is not None:
         args.report_json.parent.mkdir(parents=True, exist_ok=True)

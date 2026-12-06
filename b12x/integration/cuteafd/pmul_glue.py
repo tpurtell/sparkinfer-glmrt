@@ -88,7 +88,7 @@ def _atomic_add_shared_i32(smem_addr: Int32, val: Int32, *, loc=None, ip=None) -
             T.i32(),
             [Int32(smem_addr).ir_value(loc=loc, ip=ip), Int32(val).ir_value(loc=loc, ip=ip)],
             "atom.shared.add.u32 $0, [$1], $2;",
-            "=r,r,r",
+            "=r,r,r,~{memory}",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -104,7 +104,7 @@ def _st_shared_v4_zero(smem_addr: Int32, *, loc=None, ip=None):
         None,
         [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
         "{ .reg .b32 z; mov.b32 z, 0; st.shared.v4.b32 [$0], {z, z, z, z}; }",
-        "r",
+        "r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -119,8 +119,8 @@ def _ld_shared_v4_i32(smem_addr: Int32, *, loc=None, ip=None):
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
         [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
         "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,r",
-        has_side_effects=False,
+        "=r,=r,=r,=r,r,~{memory}",
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -148,7 +148,7 @@ def _st_shared_v4_i32(
             Int32(v3).ir_value(loc=loc, ip=ip),
         ],
         "st.shared.v4.b32 [$0], {$1, $2, $3, $4};",
-        "r,r,r,r,r",
+        "r,r,r,r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -163,7 +163,7 @@ def _st_global_v4_neg1(gmem_addr: Int64, *, loc=None, ip=None):
         None,
         [Int64(gmem_addr).ir_value(loc=loc, ip=ip)],
         "{ .reg .b32 m; mov.b32 m, 0xffffffff; st.global.v4.b32 [$0], {m, m, m, m}; }",
-        "l",
+        "l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -270,7 +270,7 @@ _TORCH_DTYPE = {
 class _PmulGroup:
     """E=896-safe 8-warp grouping + FP8 K32 -> rotated F16 ingress."""
 
-    CODE_VERSION = 4
+    CODE_VERSION = 5
 
     def __init__(self, role: Role | str, schedule: Schedule | str):
         self.role = Role(role)

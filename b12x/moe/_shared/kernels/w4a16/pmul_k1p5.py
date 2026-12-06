@@ -177,13 +177,47 @@ def _tanh_approx_f32(x: Float32, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
+def _sigmoid_approx_f32(x: Float32, *, loc=None, ip=None) -> Float32:
+    """Overflow-free, branchless FP32 sigmoid preserving the exact negative tail.
+
+    Evaluates ``e = exp(-|x|)`` via ``ex2.approx.f32`` and selects
+    ``e / (1 + e)`` for ``x < 0`` and ``1 / (1 + e)`` for ``x >= 0``.
+    Preserves the nonzero negative tail through FP32 range (unlike
+    ``0.5 * tanh(x / 2) + 0.5``, which truncates to exact zero once
+    ``tanh(x / 2)`` rounds to ``-1.0``), never overflows for large ``|x|``,
+    and propagates ``NaN`` cleanly.
+    """
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "{ .reg .f32 nag, p, e, den, inv, neg_sig; .reg .pred is_neg; "
+            "abs.f32 nag, $1; neg.f32 nag, nag; "
+            "mul.rn.f32 p, nag, 0f3fb8aa3b; "
+            "ex2.approx.f32 e, p; "
+            "add.rn.f32 den, e, 0f3f800000; "
+            "rcp.approx.f32 inv, den; "
+            "mul.rn.f32 neg_sig, e, inv; "
+            "setp.lt.f32 is_neg, $1, 0f00000000; "
+            "selp.f32 $0, neg_sig, inv, is_neg; }",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _bar_sync_consumers(*, loc=None, ip=None):
     """Named CTA barrier synchronizing only the 256 consumer threads (ID 1)."""
     llvm.inline_asm(
         None,
         [],
         "bar.sync 1, 256;",
-        "",
+        "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -199,7 +233,7 @@ def _bar_sync_wg(bar_id: Int32, *, loc=None, ip=None):
         None,
         [Int32(bar_id).ir_value(loc=loc, ip=ip)],
         "bar.sync $0, 128;",
-        "r",
+        "r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -215,7 +249,7 @@ def _bar_sync_prod(*, loc=None, ip=None):
         None,
         [],
         "bar.sync 3, 128;",
-        "",
+        "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -257,7 +291,7 @@ def _st_shared_v2_f32(smem_addr: Int32, v0: Float32, v1: Float32, *, loc=None, i
             Float32(v1).ir_value(loc=loc, ip=ip),
         ],
         "st.shared.v2.f32 [$0], {$1, $2};",
-        "r,f,f",
+        "r,f,f,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -272,7 +306,7 @@ def _st_shared_b16(smem_addr: Int32, val: Uint32, *, loc=None, ip=None):
         None,
         [Int32(smem_addr).ir_value(loc=loc, ip=ip), Uint32(val).ir_value(loc=loc, ip=ip)],
         "{ .reg .b16 h; cvt.u16.u32 h, $1; st.shared.b16 [$0], h; }",
-        "r,r",
+        "r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -288,8 +322,8 @@ def _ld_shared_b16_u32(smem_addr: Int32, *, loc=None, ip=None) -> Uint32:
             T.i32(),
             [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
             "{ .reg .b16 h; ld.shared.b16 h, [$1]; cvt.u32.u16 $0, h; }",
-            "=r,r",
-            has_side_effects=False,
+            "=r,r,~{memory}",
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -550,7 +584,7 @@ def _load_f16x4_to_f32x4(address: Int64, col: Int32):
 @cute.jit
 def _situ4_25(gate: Float32, up: Float32) -> Float32:
     """Fast hardware Kimi K3.1 SiTU: ``(4 * tanh(g / 4) * sigmoid(g)) * (25 * tanh(u / 25))``."""
-    sig = fma_rn_f32(Float32(0.5), _tanh_approx_f32(gate * Float32(0.5)), Float32(0.5))
+    sig = _sigmoid_approx_f32(gate)
     situ_gate = Float32(SITU_BETA) * _tanh_approx_f32(gate * Float32(0.25)) * sig
     situ_up = Float32(SITU_LINEAR_BETA) * _tanh_approx_f32(up * Float32(1.0 / SITU_LINEAR_BETA))
     return situ_gate * situ_up
@@ -722,7 +756,7 @@ class PmulK1p5Kernel:
     """Single-pass Kimi EXLR8-v4 PMUL1x-F16 K1.5 expert pipeline."""
 
     ABI_VERSION = 1
-    CODE_VERSION = 20
+    CODE_VERSION = 21
     CTAS_PER_SM = CTAS_PER_SM
     DECODE_FC1_STAGES = 4
     DECODE_FC2_STAGES = 3
@@ -855,7 +889,7 @@ class PmulK1p5Kernel:
         ):
             if cutlass.const_expr(self.m_tiles == 1):
                 sm_est = max(Int32(1), cta_limit // Int32(CTAS_PER_SM))
-                dec_grid_cap = max(Int32(1), sm_est * Int32(2))
+                dec_grid_cap = min(max(Int32(1), sm_est * Int32(2)), cta_limit)
                 fc1_grid = min(Int32(self.max_groups) * unit_limit, dec_grid_cap)
                 fc2_grid = min(Int32(self.max_groups * (self.blocks // 2)), dec_grid_cap)
                 red_grid = min((rows * Int32(self.blocks) + Int32(7)) // Int32(8), cta_limit)
@@ -872,7 +906,7 @@ class PmulK1p5Kernel:
                     Int32(0), Int32(self.blocks),
                 ).launch(grid=(red_grid, 1, 1), block=(256, 1, 1), stream=stream)
             else:
-                sm_grid = max(Int32(1), cta_limit // Int32(CTAS_PER_SM))
+                sm_grid = min(max(Int32(1), cta_limit // Int32(CTAS_PER_SM)), cta_limit)
                 fc1_grid = min(Int32(self.max_groups) * unit_limit, sm_grid)
                 fc2_grid = min(Int32(self.max_groups * (self.blocks // 2)), sm_grid)
 
