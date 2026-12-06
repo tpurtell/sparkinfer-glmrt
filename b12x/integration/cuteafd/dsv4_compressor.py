@@ -11,9 +11,15 @@ Three compile functions mirror ``b12x.attention.dsv4_compressor``:
 
 Each program computes the joint BF16 projection ``hidden @ joint^T`` (FP32
 accumulate, BF16 out, in place of ``torch.mm``): a bandwidth-bound skinny
-GEMV while the live ``rows`` <= 24 (C4, W=2560) / 64 (C128), else the TMA
-tensor-core GEMM (``Bf16PrefillKernel``, FP32 accumulators); the branch is on
-the ``rows`` scalar inside the program. It pools/normalizes/RoPEs
+GEMV for few live ``rows``, else the TMA tensor-core GEMM
+(``Bf16PrefillKernel``, FP32 accumulators); the branch is on the ``rows``
+scalar inside the program. The two routes round differently, so decode and
+continuation (every decode and speculative verify width) keep the skinny GEMV
+through ``COMPRESSOR_EXACT_ROWS`` = 64 live rows: a row's compressed entry and
+rolling state never depend on how many rows share its step. Initial prefill
+keeps the measured crossover (24 rows for C4, W=2560; 64 for C128). Each
+program publishes ``skinny_max_rows`` and ``exact_row_cap`` in its geometry.
+It pools/normalizes/RoPEs
 each completed group into the FP8 compressed cache (C4 also pools the
 128-dim index key: Hadamard, E2M1 QAT, FP8 + FP32 row scale into the index
 cache) and maintains the FP32 rolling state. Only the fp8 cache format is
@@ -80,12 +86,17 @@ from ._common import FLASH, DSV4Geometry, Operand, Scalar, compile_program
 from ._live_rows import with_live_rows
 
 __all__ = [
+    "COMPRESSOR_EXACT_ROWS",
     "compile_dsv4_compressor_continuation_aot",
     "compile_dsv4_compressor_decode_aot",
     "compile_dsv4_compressor_prefill_aot",
     "compressor_scratch_bytes",
     "joint_width",
 ]
+
+# Decode/verify row budget (cuteafd DECODE_ROWS, 64): decode and continuation run one
+# projection route at every width up to it, so speculative verify equals plain decode.
+COMPRESSOR_EXACT_ROWS = 64
 
 
 def joint_width(ratio: int) -> int:
@@ -105,7 +116,9 @@ class _Base:
         self.mode = mode
         self.h = geometry.hidden
         self.w = joint_width(self.ratio)
-        self.gemm = RoutedBf16Projection(self.w, self.h)
+        # Initial prefill is never compared row for row with decode; it keeps the crossover.
+        self.gemm = (RoutedBf16Projection(self.w, self.h) if mode == "prefill" else
+                     RoutedBf16Projection(self.w, self.h, max_skinny_rows=COMPRESSOR_EXACT_ROWS))
         eps = geometry.norm_eps
         self.main = DSV4CompressorPool(ratio=self.ratio, index=False, mode=mode, eps=eps)
         self.index = (DSV4CompressorPool(ratio=4, index=True, mode=mode, eps=eps)
@@ -457,7 +470,7 @@ def _weights_and_state(geometry: DSV4Geometry, ratio: int) -> tuple[Operand, ...
     return tuple(ops)
 
 
-def _compile(launch, *, geometry, ratio, mode, metadata, scalars, gemm_key,
+def _compile(launch, *, geometry, ratio, mode, metadata, scalars, gemm,
              live_rows: bool = False):
     operands = with_live_rows(
         (Operand("hidden", torch.bfloat16, f"[rows,{geometry.hidden}]"),) + metadata
@@ -468,10 +481,11 @@ def _compile(launch, *, geometry, ratio, mode, metadata, scalars, gemm_key,
         launch, name=f"dsv4_compressor_{mode}_c{ratio}",
         operands=operands,
         scalars=scalars,
-        key=(geometry.hidden, ratio, mode, geometry.norm_eps, gemm_key)
+        key=(geometry.hidden, ratio, mode, geometry.norm_eps, gemm.key())
         + (("live_rows",) if live_rows else ()),
         geometry={"hidden": geometry.hidden, "ratio": ratio, "mode": mode,
                   "joint_width": joint_width(ratio), "cache_format": "fp8",
+                  "skinny_max_rows": gemm.max_skinny_rows, "exact_row_cap": gemm.exact_row_cap,
                   **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: compressor_scratch_bytes(ratio, rows)},
         doc=__doc__,
@@ -488,7 +502,7 @@ def compile_dsv4_compressor_decode_aot(geometry: DSV4Geometry = FLASH, *, ratio:
     metadata = (_i32("positions", "[rows]"), _i32("sequence_ids", "[rows]"),
                 _i32("compressed_slots", "[rows]"))
     return _compile(launch, geometry=geometry, ratio=ratio, mode="decode", metadata=metadata,
-                    scalars=(Scalar("rows"),), gemm_key=inner.gemm.key(), live_rows=live_rows)
+                    scalars=(Scalar("rows"),), gemm=inner.gemm, live_rows=live_rows)
 
 
 def compile_dsv4_compressor_prefill_aot(geometry: DSV4Geometry = FLASH, *, ratio: int,
@@ -505,7 +519,7 @@ def compile_dsv4_compressor_prefill_aot(geometry: DSV4Geometry = FLASH, *, ratio
                 _i32("state_sequence_ids", "[C]"))
     return _compile(launch, geometry=geometry, ratio=ratio, mode="prefill", metadata=metadata,
                     scalars=(Scalar("rows"), Scalar("groups"), Scalar("sequences")),
-                    gemm_key=launch.gemm.key())
+                    gemm=launch.gemm)
 
 
 def compile_dsv4_compressor_continuation_aot(geometry: DSV4Geometry = FLASH, *, ratio: int,
@@ -524,4 +538,4 @@ def compile_dsv4_compressor_continuation_aot(geometry: DSV4Geometry = FLASH, *, 
     return _compile(launch, geometry=geometry, ratio=ratio, mode="continuation",
                     metadata=metadata,
                     scalars=(Scalar("rows"), Scalar("groups"), Scalar("sequences")),
-                    gemm_key=inner.gemm.key(), live_rows=live_rows)
+                    gemm=inner.gemm, live_rows=live_rows)

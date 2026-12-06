@@ -585,6 +585,122 @@ def test_decode_bucket_rows_preserve_projection_and_every_state_write(programs, 
 
 
 @pytest.mark.parametrize("ratio", [4, 128])
+@pytest.mark.parametrize("geometry_name", ["flash", "pro"])
+def test_decode_and_continuation_rows_match_single_row(programs, ratio, geometry_name):
+    """A row's projection, rolling state and compressed entry are bitwise the same whether it
+    runs alone or with 1..64 rows (every decode/verify width): plain decode at C5 batches 5
+    rows, speculative verify up to 30, and both must equal the row alone (spec == decode)."""
+    device = require_b12x()
+    hidden_size = 4096 if geometry_name == "flash" else 7168
+    weights = _weights(ratio, device, hidden=hidden_size)
+    prefix = "" if geometry_name == "flash" else "pro_"
+    decode = programs[(prefix + "decode", ratio)]
+    continuation = programs[(prefix + "continuation", ratio)]
+    for program in (decode, continuation):
+        assert program.geometry["exact_row_cap"] >= 64, program.geometry
+    rope = _cos_sin(ratio * 66, device)
+    hidden = _hidden(64, 7319 + ratio, device, hidden=hidden_size)
+    base = Pools(ratio, 64, device, high_page=0)
+    for name in ("kv", "score", "ikv", "iscore"):
+        value = getattr(base, name)
+        if value is not None:
+            value.normal_(mean=0.25, std=0.5)
+    i32 = dict(dtype=torch.int32, device=device)
+    # Row j is sequence j: every other row completes a group into its own slot j.
+    pos = torch.tensor([ratio * (j + 1) - 1 - (j % 2) for j in range(64)], **i32)
+    seq = torch.arange(64, **i32)
+    slots = torch.arange(64, **i32)
+
+    def run_decode(rows, first=0):
+        pools = base.clone()
+        scratch = torch.empty((decode.scratch_bytes(rows)["scratch"],), dtype=torch.uint8, device=device)
+        sl = slice(first, first + rows)
+        decode.launch(hidden[sl], pos[sl], seq[sl], slots[sl], rope, weights.joint_projection,
+                      *pools.pointers(weights), scratch, scalars=(rows,))
+        torch.cuda.synchronize()
+        return _aot_projection(decode, scratch, rows).clone(), pools
+
+    alone = [run_decode(1, j) for j in range(64)]
+    for rows in range(2, 65):
+        projection, pools = run_decode(rows)
+        for j in range(rows):
+            assert_bitwise(projection[j], alone[j][0][0], f"decode projection ratio={ratio} row={j} rows={rows}")
+            for name in ("kv", "score", "ikv", "iscore"):
+                value = getattr(pools, name)
+                if value is not None:
+                    assert_bitwise(value[j], getattr(alone[j][1], name)[j],
+                                   f"decode {name} ratio={ratio} row={j} rows={rows}")
+        written, _ = _written_rows(pools, ratio, slots[:rows])
+        for j in range(rows):
+            assert_bitwise(written[j], _written_rows(alone[j][1], ratio, slots[j:j + 1])[0][0],
+                           f"decode cache ratio={ratio} row={j} rows={rows}")
+
+    # Verify shape: sequence s continues 1..6 rows from its own position, alone and together.
+    chunks = [(ratio * (s + 1) - 1 - (s % 3), 1 + s % 6) for s in range(64)]
+    rows_of = _hidden(64 * 6, 9431 + ratio, device, hidden=hidden_size)
+
+    def continuation_meta(sequences):
+        seq_slots, sources, group_slots, offsets = [], [], [], [0]
+        for index, s in enumerate(sequences):
+            start, n = chunks[s]
+            completed = [p for p in range(start, start + n) if p % ratio == ratio - 1]
+            for k, p in enumerate(completed):
+                seq_slots.append(index)
+                sources.append(p + 1 - ratio)
+                group_slots.append(2 * s + k)
+            offsets.append(offsets[-1] + n)
+        pad = max(len(sources), 1) - len(sources)
+        return dict(
+            active_groups=torch.tensor([len(sources)], **i32),
+            group_sequence_slots=torch.tensor(seq_slots + [0] * pad, **i32),
+            group_source_positions=torch.tensor(sources + [0] * pad, **i32),
+            group_rope_positions=torch.tensor(sources + [0] * pad, **i32),
+            compressed_slots=torch.tensor(group_slots + [0] * pad, **i32),
+            active_sequences=torch.tensor([len(sequences)], **i32),
+            sequence_offsets=torch.tensor(offsets, **i32),
+            sequence_start_positions=torch.tensor([chunks[s][0] for s in sequences], **i32),
+            state_sequence_ids=torch.tensor(sequences, **i32),
+        ), max(len(sources), 1)
+
+    def run_continuation(sequences):
+        pools = base.clone()
+        meta, groups = continuation_meta(sequences)
+        source = torch.cat([rows_of[6 * s: 6 * s + chunks[s][1]] for s in sequences])
+        rows = source.shape[0]
+        scratch = torch.empty((continuation.scratch_bytes(rows)["scratch"],), dtype=torch.uint8, device=device)
+        continuation.launch(source, *[meta[k] for k in _CONT_KEYS], rope, weights.joint_projection,
+                            *pools.pointers(weights), scratch, scalars=(rows, groups, len(sequences)))
+        torch.cuda.synchronize()
+        return _aot_projection(continuation, scratch, rows).clone(), pools
+
+    # Sequences 0..17 hold 1+2+...+6 three times = 63 rows: every verify width up to 63.
+    alone = {s: run_continuation([s]) for s in range(18)}
+    for count in range(2, 19):
+        sequences = list(range(count))
+        projection, pools = run_continuation(sequences)
+        rows = projection.shape[0]
+        offset = 0
+        for s in sequences:
+            n = chunks[s][1]
+            assert_bitwise(projection[offset:offset + n], alone[s][0],
+                           f"continuation projection ratio={ratio} sequence={s} rows={rows}")
+            for name in ("kv", "score", "ikv", "iscore"):
+                value = getattr(pools, name)
+                if value is not None:
+                    assert_bitwise(value[s], getattr(alone[s][1], name)[s],
+                                   f"continuation {name} ratio={ratio} sequence={s} rows={rows}")
+            offset += n
+        for name in ("cache", "index_cache"):
+            value = getattr(pools, name)
+            if value is not None:
+                merged = getattr(base, name).clone()
+                for s in sequences:
+                    changed = getattr(alone[s][1], name) != getattr(base, name)
+                    merged[changed] = getattr(alone[s][1], name)[changed]
+                assert_bitwise(value, merged, f"continuation {name} ratio={ratio} sequences={count} rows={rows}")
+
+
+@pytest.mark.parametrize("ratio", [4, 128])
 @pytest.mark.parametrize("complete_group", [False, True])
 @pytest.mark.parametrize("negative_group_slot", [False, True])
 def test_continuation_skips_poisoned_sequence_metadata(
