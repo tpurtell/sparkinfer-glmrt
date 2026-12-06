@@ -452,6 +452,50 @@ def compile_router_aot(*, scalar_max_rows: int = ROUTER_SCALAR_MAX_ROWS,
                       **({"live_rows": True} if live_rows else {})))
 
 
+POINTWISE_MAX_LIVE_CTAS = 2048
+# 864 = 3 * 288 (exact 3 waves on 48-SM GB10, 1 persistent wave <= 1020/1128 on
+# 170-SM RTX 5090 & 188-SM RTX PRO 6000): zero wave-quantization tail while
+# launching 234x fewer CTAs than bucket=256 (202,048 CTAs) at vocab=202,048.
+SOFTCAP_MAX_LIVE_CTAS = 864
+
+
+@dsl_user_op
+def _ld_f32x4(address: Int64, *, loc=None, ip=None):
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
+        [Int64(address).ir_value(loc=loc, ip=ip)],
+        "ld.global.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=False, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc, ip=ip)
+    return tuple(Float32(llvm.extractvalue(T.f32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _st_f32x4(address: Int64, v0: Float32, v1: Float32, v2: Float32, v3: Float32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [
+            Int64(address).ir_value(loc=loc, ip=ip),
+            Float32(v0).ir_value(loc=loc, ip=ip),
+            Float32(v1).ir_value(loc=loc, ip=ip),
+            Float32(v2).ir_value(loc=loc, ip=ip),
+            Float32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.v4.f32 [$0], {$1, $2, $3, $4};",
+        "l,f,f,f,f",
+        has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc, ip=ip)
+
+
+@cute.jit
+def _softcap_f32(x: Float32) -> Float32:
+    value = _bf16(_mul(_bf16(x), Float32(0.17677669529663687)))
+    value = _bf16(div_rn_f32(value, Float32(20.0)))
+    value = _bf16(cute.math.tanh(value, fastmath=False))
+    return _bf16(_mul(value, Float32(20.0)))
+
+
 class Softcap:
     def __init__(self, vocab):
         self.vocab = int(vocab)
@@ -464,9 +508,11 @@ class Softcap:
                 grid=((Int64(rows) * Int64(self.vocab) + Int64(255)) // Int64(256), 1, 1),
                 block=(256, 1, 1), stream=stream)
         else:
-            self.kernel(logits, out, rows, live_rows_ptr).launch(
-                grid=((Int64(rows) * Int64(self.vocab) + Int64(255)) // Int64(256), 1, 1),
-                block=(256, 1, 1), stream=stream)
+            if rows > Int32(0):
+                total_vec4_blocks = (Int64(rows) * Int64(self.vocab) + Int64(1023)) // Int64(1024)
+                grid_x = Int32(min(total_vec4_blocks, Int64(SOFTCAP_MAX_LIVE_CTAS)))
+                self.kernel(logits, out, rows, live_rows_ptr).launch(
+                    grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, logits: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
@@ -475,18 +521,45 @@ class Softcap:
     @cute.kernel
     def kernel(self, logits: cute.Pointer, out: cute.Pointer, rows: Int32,
                live_rows_ptr: cute.Pointer | None = None):
-        live = rows
-        if cutlass.const_expr(live_rows_ptr is not None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            logits, out = _view(logits), _view(out)
+            i = Int64(cute.arch.block_idx()[0]) * Int64(256) + Int64(cute.arch.thread_idx()[0])
+            if i < Int64(rows) * Int64(self.vocab):
+                value = _bf16(_mul(_bf16(Float32(logits[i])), Float32(0.17677669529663687)))
+                value = _bf16(div_rn_f32(value, Float32(20.0)))
+                value = _bf16(cute.math.tanh(value, fastmath=False))
+                out[i] = _bf16(_mul(value, Float32(20.0)))
+        else:
             live = load_live_rows(rows, live_rows_ptr)
-            if Int64(cute.arch.block_idx()[0]) * Int64(256) >= Int64(live) * Int64(self.vocab):
+            if live <= Int32(0):
                 exit_thread()
-        logits, out = _view(logits), _view(out)
-        i = Int64(cute.arch.block_idx()[0]) * Int64(256) + Int64(cute.arch.thread_idx()[0])
-        if i < Int64(live) * Int64(self.vocab):
-            value = _bf16(_mul(_bf16(Float32(logits[i])), Float32(0.17677669529663687)))
-            value = _bf16(div_rn_f32(value, Float32(20.0)))
-            value = _bf16(cute.math.tanh(value, fastmath=False))
-            out[i] = _bf16(_mul(value, Float32(20.0)))
+            active_elems = Int64(live) * Int64(self.vocab)
+            bid = Int64(cute.arch.block_idx()[0])
+            if bid * Int64(1024) >= active_elems:
+                exit_thread()
+            vec4_count = active_elems // Int64(4)
+            tid = Int64(cute.arch.thread_idx()[0])
+            stride = Int64(cute.arch.grid_dim()[0]) * Int64(256)
+            logits_addr = Int64(logits.toint())
+            out_addr = Int64(out.toint())
+            idx4 = bid * Int64(256) + tid
+            while idx4 < vec4_count:
+                byte_off = idx4 * Int64(16)
+                v0, v1, v2, v3 = _ld_f32x4(logits_addr + byte_off)
+                _st_f32x4(
+                    out_addr + byte_off,
+                    _softcap_f32(v0),
+                    _softcap_f32(v1),
+                    _softcap_f32(v2),
+                    _softcap_f32(v3),
+                )
+                idx4 += stride
+            if cutlass.const_expr(self.vocab % 4 != 0):
+                if bid == Int64(0):
+                    tail_i = vec4_count * Int64(4) + tid
+                    if tail_i < active_elems:
+                        logits_t, out_t = _view(logits), _view(out)
+                        out_t[tail_i] = _softcap_f32(Float32(logits_t[tail_i]))
 
 
 class _SoftcapLive:
@@ -523,9 +596,11 @@ class ResidualGate:
                 grid=((rows * Int32(8192) + Int32(255)) // Int32(256), 1, 1),
                 block=(256, 1, 1), stream=stream)
         else:
-            self.kernel(residual, x, alpha, beta, out, rows, live_rows_ptr).launch(
-                grid=((rows * Int32(8192) + Int32(255)) // Int32(256), 1, 1),
-                block=(256, 1, 1), stream=stream)
+            if rows > Int32(0):
+                total_blocks = (Int64(rows) * Int64(8192) + Int64(255)) // Int64(256)
+                grid_x = Int32(min(total_blocks, Int64(POINTWISE_MAX_LIVE_CTAS)))
+                self.kernel(residual, x, alpha, beta, out, rows, live_rows_ptr).launch(
+                    grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, residual: cute.Pointer, x: cute.Pointer, alpha: cute.Pointer,
@@ -536,17 +611,29 @@ class ResidualGate:
     def kernel(self, residual: cute.Pointer, x: cute.Pointer, alpha: cute.Pointer,
                beta: cute.Pointer, out: cute.Pointer, rows: Int32,
                live_rows_ptr: cute.Pointer | None = None):
-        live = rows
-        if cutlass.const_expr(live_rows_ptr is not None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            residual, x, alpha, beta, out = _view(residual), _view(x), _view(alpha), _view(beta), _view(out)
+            i = Int64(cute.arch.block_idx()[0]) * Int64(256) + Int64(cute.arch.thread_idx()[0])
+            if i < Int64(rows) * Int64(8192):
+                col = i % Int64(8192)
+                out[i] = BFloat16(_add(_mul(Float32(alpha[col]), Float32(residual[i])),
+                                       _mul(Float32(beta[col]), Float32(x[i]))))
+        else:
             live = load_live_rows(rows, live_rows_ptr)
-            if Int64(cute.arch.block_idx()[0]) * Int64(256) >= Int64(live) * Int64(8192):
+            if live <= Int32(0):
                 exit_thread()
-        residual, x, alpha, beta, out = _view(residual), _view(x), _view(alpha), _view(beta), _view(out)
-        i = Int64(cute.arch.block_idx()[0]) * Int64(256) + Int64(cute.arch.thread_idx()[0])
-        if i < Int64(live) * Int64(8192):
-            col = i % Int64(8192)
-            out[i] = BFloat16(_add(_mul(Float32(alpha[col]), Float32(residual[i])),
-                                   _mul(Float32(beta[col]), Float32(x[i]))))
+            active_elems = Int64(live) * Int64(8192)
+            bid = Int64(cute.arch.block_idx()[0])
+            if bid * Int64(256) >= active_elems:
+                exit_thread()
+            residual, x, alpha, beta, out = _view(residual), _view(x), _view(alpha), _view(beta), _view(out)
+            stride = Int64(cute.arch.grid_dim()[0]) * Int64(256)
+            i = bid * Int64(256) + Int64(cute.arch.thread_idx()[0])
+            while i < active_elems:
+                col = i % Int64(8192)
+                out[i] = BFloat16(_add(_mul(Float32(alpha[col]), Float32(residual[i])),
+                                       _mul(Float32(beta[col]), Float32(x[i]))))
+                i += stride
 
 
 class _ResidualGateLive:
