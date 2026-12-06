@@ -33,7 +33,11 @@ class _Selection:
     per row, capped by the capacity tiles.  A block whose columns start past
     the visible prefix loads one scalar and exits, so the y extent has to stay
     small for short prompts; it still has to expose enough blocks to fill the
-    card when every row is at full extent.
+    card when every row is at full extent.  In the ``live_rows`` path the
+    launch grid stays fixed from the static bucket size (``count * parts``
+    CTAs), and ``prepare`` redistributes those CTAs evenly across the active
+    ``live * groups`` pairs on device so small-``live`` replays keep full
+    parallelism without host-side grid changes.
     """
 
     # Total blocks the prepare grid aims for.  At the captured serving shape
@@ -69,7 +73,7 @@ class _Selection:
             else:
                 self.prepare(scores, positions, requests, normalized, lengths,
                              rows, live_rows_ptr).launch(
-                    grid=(count, parts, 1), block=(256, 1, 1), stream=stream)
+                    grid=(count * parts, 1, 1), block=(256, 1, 1), stream=stream)
             score_tensor = cute.make_tensor(normalized, cute.make_layout((Int64(count) * self.capacity,)))
             length_tensor = cute.make_tensor(lengths, cute.make_layout((count,)))
             value_tensor = cute.make_tensor(values, cute.make_layout((Int64(count) * 512,)))
@@ -104,12 +108,23 @@ class _Selection:
     def prepare(self, scores: cute.Pointer, positions: cute.Pointer,
                 requests: cute.Pointer, normalized: cute.Pointer, lengths: cute.Pointer,
                 rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
-        row, part, _ = cute.arch.block_idx()
-        query = row // self.groups
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if Int32(query) >= load_live_rows(rows, live_rows_ptr):
+        if cutlass.const_expr(live_rows_ptr is None):
+            row, part, _ = cute.arch.block_idx()
+            query = row // self.groups
+            _, parts, _ = cute.arch.grid_dim()
+        else:
+            live = load_live_rows(rows, live_rows_ptr)
+            if live <= Int32(0):
                 exit_thread()
-        _, parts, _ = cute.arch.grid_dim()
+            total_ctas = Int32(cute.arch.grid_dim()[0])
+            linear_cta = Int32(cute.arch.block_idx()[0])
+            active_pairs = live * Int32(self.groups)
+            parts = min(total_ctas // active_pairs, Int32(self.tiles))
+            part = linear_cta // active_pairs
+            if part >= parts:
+                exit_thread()
+            row = linear_cta - part * active_pairs
+            query = row // Int32(self.groups)
         thread, _, _ = cute.arch.thread_idx()
         visible = min(max(positions[query].to(Int64) // 8, Int64(0)), Int64(self.capacity))
         if requests[query] < 0:

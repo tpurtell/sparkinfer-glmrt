@@ -28,7 +28,7 @@ pytest.importorskip("torch")
 pytest.importorskip("cutlass")
 
 ROOT = Path(__file__).resolve().parents[2]
-BASELINE_COMMIT = "040305836dc105c22fb69b4b91861d2bd4b42bc8"
+BASELINE_COMMIT = "5f66675ee4f1fa087f5af0a66956f14aaf08063e"
 
 
 def _run_cpu_py(code: str, tmp_path: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -435,7 +435,7 @@ print("OK")
 
 @pytest.mark.parametrize("arch", ["sm120", "sm121"])
 def test_non_live_aot_byte_exact_vs_baseline(tmp_path: Path, arch: str):
-    """Verify live_rows=False produces byte-identical .h and embedded .cubin vs baseline 040305836dc1."""
+    """Verify live_rows=False produces byte-identical .h and embedded .cubin vs baseline 5f66675ee4f1."""
     check_commit = subprocess.run(
         ["git", "-c", "safe.directory=*", "cat-file", "-e", f"{BASELINE_COMMIT}^{{commit}}"],
         cwd=ROOT,
@@ -835,6 +835,214 @@ def test_gpu_step5_region_selection_live_rows(groups):
             _bitwise_eq(sel[max(0, min(live, bucket)):], sentinel_sel[max(0, min(live, bucket)):]),
             _bitwise_eq(ids[max(0, min(live, bucket)) * groups:], sentinel_ids[max(0, min(live, bucket)) * groups:]),
         ),
+    )
+
+
+@gpu_only
+def test_gpu_step5_region_selection_long_context_redistributed_live_rows():
+    """Verify device-side prepare CTA redistribution across buckets at capacity=131,072 (Review #932 R2)."""
+    import struct
+    import torch
+    from b12x.integration.cuteafd.region_selection import compile_region_selection_aot
+
+    torch.manual_seed(37309)
+    max_bucket, groups, capacity = 256, 4, 131_072
+    scores = torch.randn(max_bucket, groups, capacity, device="cuda", dtype=torch.float32)
+    scores[:, 0, ::7] = 0.0
+    scores[:, 0, 1::7] = -0.0
+    # Row 0: full 1M-token visibility (131,072 regions); row 1: 0 visible; row 2: invalid request;
+    # remaining rows mix short, mid, and full visibility.
+    pos_vals = [capacity * 8, 7, capacity * 8, capacity * 8 + 15, 8 * 513 + 3] + [
+        (capacity * 8 if i % 4 == 0 else ((i * 4099) % (capacity * 8)))
+        for i in range(5, max_bucket)
+    ]
+    positions = torch.tensor(pos_vals, device="cuda", dtype=torch.int64)
+    requests = torch.zeros(max_bucket, device="cuda", dtype=torch.int32)
+    requests[2] = -1
+
+    base_prog = compile_region_selection_aot(groups=groups, capacity=capacity, live_rows=False)
+    live_prog = compile_region_selection_aot(groups=groups, capacity=capacity, live_rows=True)
+
+    sentinel_norm_val = 777.0
+    sentinel_norm_bits = struct.unpack("<i", struct.pack("<f", sentinel_norm_val))[0]
+    sentinel_sel = torch.full((max_bucket, groups, 4104), 12345, device="cuda", dtype=torch.int32)
+    sentinel_len = torch.full((max_bucket * groups,), -777, device="cuda", dtype=torch.int32)
+    sentinel_val = torch.full((max_bucket * groups, 512), 555.0, device="cuda", dtype=torch.float32)
+    sentinel_ids = torch.full((max_bucket * groups, 512), -555, device="cuda", dtype=torch.int32)
+
+    # Exact non-live reference for every active row count we will test.
+    ref_sel = {}
+    ref_len = {}
+    ref_val = {}
+    ref_ids = {}
+    r_norm = torch.empty((max_bucket, groups, capacity), device="cuda", dtype=torch.float32)
+    for live in (1, 2, 7, 16, 64, max_bucket):
+        r_sel = sentinel_sel[:live].clone()
+        r_norm[:live].fill_(sentinel_norm_val)
+        r_len = sentinel_len[: live * groups].clone()
+        r_val = sentinel_val[: live * groups].clone()
+        r_ids = sentinel_ids[: live * groups].clone()
+        base_prog.launch(
+            scores[:live], positions[:live], requests[:live],
+            r_sel, r_norm[:live], r_len, r_val, r_ids, scalars=[live],
+        )
+        torch.cuda.synchronize()
+        ref_sel[live] = r_sel
+        ref_len[live] = r_len
+        ref_val[live] = r_val
+        ref_ids[live] = r_ids
+
+    d_live = torch.empty(1, device="cuda", dtype=torch.int32)
+    sc_in = torch.empty_like(scores)
+    sel = torch.empty_like(sentinel_sel)
+    norm = torch.empty((max_bucket, groups, capacity), device="cuda", dtype=torch.float32)
+    lengths = torch.empty_like(sentinel_len)
+    values = torch.empty_like(sentinel_val)
+    ids = torch.empty_like(sentinel_ids)
+
+    def reset_for(bucket: int):
+        sel[:bucket].copy_(sentinel_sel[:bucket])
+        norm[:bucket].fill_(sentinel_norm_val)
+        lengths[: bucket * groups].copy_(sentinel_len[: bucket * groups])
+        values[: bucket * groups].copy_(sentinel_val[: bucket * groups])
+        ids[: bucket * groups].copy_(sentinel_ids[: bucket * groups])
+
+    # The shared top-k emits ascending logical ids only while visible <= 65,536
+    # (see test_cuteafd_region_selection.py); past that it preserves the exact
+    # selected (id, value) set in atomic arrival order.  Compare prepare outputs
+    # (normalized, lengths) bitwise everywhere; compare selected/ids/values
+    # bitwise for visible <= canonical_order_limit and by exact sorted (id, val)
+    # set + bitwise trailing current-region slice for full-extent rows.
+    canonical_order_limit = 2 * 1024 * 32
+    visible_rows = torch.clamp(positions // 8, min=0, max=capacity)
+    visible_rows = torch.where(requests < 0, torch.zeros_like(visible_rows), visible_rows).tolist()
+
+    def _check_selection_exact(got_sel, exp_sel, got_ids, exp_ids, got_val, exp_val, eff: int, ctx: str):
+        for r in range(eff):
+            if visible_rows[r] <= canonical_order_limit:
+                _bitwise_eq(got_sel[r], exp_sel[r], f"{ctx} sel row={r}")
+                _bitwise_eq(got_ids[r * groups : (r + 1) * groups], exp_ids[r * groups : (r + 1) * groups], f"{ctx} ids row={r}")
+                _bitwise_eq(got_val[r * groups : (r + 1) * groups], exp_val[r * groups : (r + 1) * groups], f"{ctx} val row={r}")
+            else:
+                _bitwise_eq(got_sel[r, :, 4096:], exp_sel[r, :, 4096:], f"{ctx} sel tail8 row={r}")
+                _bitwise_eq(
+                    torch.sort(got_sel[r, :, :4096], dim=-1).values,
+                    torch.sort(exp_sel[r, :, :4096], dim=-1).values,
+                    f"{ctx} sel set row={r}",
+                )
+                g_ids = got_ids[r * groups : (r + 1) * groups]
+                e_ids = exp_ids[r * groups : (r + 1) * groups]
+                g_ord = torch.argsort(g_ids, dim=-1)
+                e_ord = torch.argsort(e_ids, dim=-1)
+                _bitwise_eq(torch.gather(g_ids, -1, g_ord), torch.gather(e_ids, -1, e_ord), f"{ctx} ids set row={r}")
+                _bitwise_eq(
+                    torch.gather(got_val[r * groups : (r + 1) * groups], -1, g_ord),
+                    torch.gather(exp_val[r * groups : (r + 1) * groups], -1, e_ord),
+                    f"{ctx} val set row={r}",
+                )
+
+    # Exercise all prepare parts regimes:
+    # bucket=1 (parts=256), bucket=16 (parts=16), bucket=64 (parts=4), bucket=256 (parts=1).
+    for bucket in (1, 16, 64, max_bucket):
+        live_cases = list(dict.fromkeys(
+            [0, 1] + [v for v in (2, 7, 16, 64, bucket) if v <= bucket] + [bucket + 5, -3]
+        ))
+        for live in live_cases:
+            eff = max(0, min(live, bucket))
+            if eff > 0:
+                sc_in[:eff].copy_(scores[:eff])
+            if eff < bucket:
+                sc_in[eff:bucket].fill_(float("nan"))
+            pos_in = positions[:bucket].clone()
+            req_in = requests[:bucket].clone()
+            if eff < bucket:
+                pos_in[eff:] = 999_999_999
+                req_in[eff:] = 0
+            reset_for(bucket)
+            d_live.fill_(live)
+            live_prog.launch(
+                sc_in[:bucket], pos_in, req_in,
+                sel[:bucket], norm[:bucket], lengths[: bucket * groups],
+                values[: bucket * groups], ids[: bucket * groups],
+                d_live, scalars=[bucket],
+            )
+            torch.cuda.synchronize()
+            if eff > 0:
+                _bitwise_eq(lengths[: eff * groups], ref_len[eff], f"long region_selection len bucket={bucket} live={live}")
+                _check_selection_exact(
+                    sel, ref_sel[eff], ids, ref_ids[eff], values, ref_val[eff],
+                    eff, f"long region_selection bucket={bucket} live={live}",
+                )
+                # Check normalized prefix bitwise against exact non-live at bucket=256 for live=1 and live=7.
+                if bucket == max_bucket and eff in (1, 7):
+                    r_norm[:eff].fill_(sentinel_norm_val)
+                    r_sel_tmp = sentinel_sel[:eff].clone()
+                    r_len_tmp = sentinel_len[: eff * groups].clone()
+                    r_val_tmp = sentinel_val[: eff * groups].clone()
+                    r_ids_tmp = sentinel_ids[: eff * groups].clone()
+                    base_prog.launch(
+                        scores[:eff], positions[:eff], requests[:eff],
+                        r_sel_tmp, r_norm[:eff], r_len_tmp, r_val_tmp, r_ids_tmp, scalars=[eff],
+                    )
+                    torch.cuda.synchronize()
+                    _bitwise_eq(norm[:eff], r_norm[:eff], f"long region_selection norm bucket={bucket} live={live}")
+            # Verify padded outputs and scratch tails are completely untouched.
+            _bitwise_eq(sel[eff:bucket], sentinel_sel[eff:bucket], f"long sel tail bucket={bucket} live={live}")
+            if eff < bucket:
+                assert torch.all(norm[eff:bucket].view(torch.int32) == sentinel_norm_bits), (
+                    f"long norm tail bucket={bucket} live={live}"
+                )
+            _bitwise_eq(
+                lengths[eff * groups : bucket * groups],
+                sentinel_len[eff * groups : bucket * groups],
+                f"long len tail bucket={bucket} live={live}",
+            )
+            _bitwise_eq(
+                values[eff * groups : bucket * groups],
+                sentinel_val[eff * groups : bucket * groups],
+                f"long val tail bucket={bucket} live={live}",
+            )
+            _bitwise_eq(
+                ids[eff * groups : bucket * groups],
+                sentinel_ids[eff * groups : bucket * groups],
+                f"long ids tail bucket={bucket} live={live}",
+            )
+
+    # NULL fallback -> full bucket=256.
+    reset_for(max_bucket)
+    _launch_with_null_live(
+        live_prog, scores, positions, requests, sel, norm, lengths, values, ids, scalars=[max_bucket],
+    )
+    torch.cuda.synchronize()
+    _bitwise_eq(lengths, ref_len[max_bucket], "long region_selection NULL len")
+    _check_selection_exact(
+        sel, ref_sel[max_bucket], ids, ref_ids[max_bucket], values, ref_val[max_bucket],
+        max_bucket, "long region_selection NULL",
+    )
+
+    # Frozen CUDA graph capture & replay at bucket=256, capacity=131,072.
+    def _check_graph(live: int):
+        eff = max(0, min(live, max_bucket))
+        if eff > 0:
+            _bitwise_eq(lengths[: eff * groups], ref_len[max_bucket][: eff * groups], f"graph len live={live}")
+            _check_selection_exact(
+                sel, ref_sel[max_bucket], ids, ref_ids[max_bucket], values, ref_val[max_bucket],
+                eff, f"graph live={live}",
+            )
+        _bitwise_eq(sel[eff:], sentinel_sel[eff:], f"graph sel tail live={live}")
+        _bitwise_eq(lengths[eff * groups :], sentinel_len[eff * groups :], f"graph len tail live={live}")
+        _bitwise_eq(ids[eff * groups :], sentinel_ids[eff * groups :], f"graph ids tail live={live}")
+        if eff < max_bucket:
+            assert torch.all(norm[eff:].view(torch.int32) == sentinel_norm_bits), f"graph norm tail live={live}"
+
+    _capture_and_replay(
+        lambda: live_prog.launch(
+            scores, positions, requests, sel, norm, lengths, values, ids, d_live, scalars=[max_bucket],
+        ),
+        d_live,
+        [1, 0, 2, 7, 16, 64, max_bucket, max_bucket + 4, -2],
+        lambda: reset_for(max_bucket),
+        _check_graph,
     )
 
 
