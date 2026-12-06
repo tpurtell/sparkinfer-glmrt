@@ -109,7 +109,7 @@ class _Rank:
         if rows > Int32(0) and rows <= Int32(self.g.max_rows) and cta_limit > Int32(0):
             self.addresses(rotation_table, up_rotated, down_rotated).launch(
                 grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
-            flat = cute.make_layout(1)
+            flat = cute.make_layout(1, stride=1)
             self.up_in(x, up_suh, up_rotated, up_scales, rows, cta_limit, stream)
             # Shared original K4 M16 route, pinned for every live row count.
             self.up._legacy(cute.make_tensor(rotation_table, flat),
@@ -192,7 +192,7 @@ class _RouteRows:
     @cute.kernel
     def kernel(self, source: cute.Pointer, slots: cute.Pointer, output: cute.Pointer,
                rows: Int32, region_rows: Int32):
-        layout = cute.make_layout(1)
+        layout = cute.make_layout(1, stride=1)
         source, slots, output = (cute.make_tensor(p, layout) for p in (source,slots,output))
         tid = Int32(cute.arch.thread_idx()[0])
         task = Int32(cute.arch.block_idx()[0])
