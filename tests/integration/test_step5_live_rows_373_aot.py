@@ -28,7 +28,7 @@ pytest.importorskip("torch")
 pytest.importorskip("cutlass")
 
 ROOT = Path(__file__).resolve().parents[2]
-BASELINE_COMMIT = "5f66675ee4f1fa087f5af0a66956f14aaf08063e"
+BASELINE_COMMIT = "c2177c676c6b5298c583e98623063514bfd10d5a"
 
 
 def _run_cpu_py(code: str, tmp_path: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -1043,6 +1043,193 @@ def test_gpu_step5_region_selection_long_context_redistributed_live_rows():
         [1, 0, 2, 7, 16, 64, max_bucket, max_bucket + 4, -2],
         lambda: reset_for(max_bucket),
         _check_graph,
+    )
+
+
+@gpu_only
+def test_gpu_step5_region_selection_bucket256_bounded_expand_live_rows():
+    """Verify bounded 2,048-CTA grid-stride expand at bucket=256, groups=4 (Review #950 R4)."""
+    import torch
+    from b12x.integration.cuteafd.region_selection import compile_region_selection_aot
+
+    torch.manual_seed(37316)
+    bucket, groups, capacity = 256, 4, 1031
+    scores = torch.randn(bucket, groups, capacity, device="cuda", dtype=torch.float32)
+    scores[:, 0, ::5] = 0.0
+    scores[:, 0, 1::5] = -0.0
+    pos_vals = [0, 7, 15, 8 * 513 + 3, 8 * capacity + 5] + [
+        ((i * 61) % (8 * capacity + 16)) for i in range(5, bucket)
+    ]
+    positions = torch.tensor(pos_vals, device="cuda", dtype=torch.int64)
+    requests = torch.zeros(bucket, device="cuda", dtype=torch.int32)
+    requests[2] = -1
+    requests[65] = -1
+
+    base_prog = compile_region_selection_aot(groups=groups, capacity=capacity, live_rows=False)
+    live_prog = compile_region_selection_aot(groups=groups, capacity=capacity, live_rows=True)
+
+    sentinel_sel = torch.full((bucket, groups, 4104), 12345, device="cuda", dtype=torch.int32)
+    sentinel_norm = torch.full((bucket, groups, capacity), 777.0, device="cuda", dtype=torch.float32)
+    sentinel_len = torch.full((bucket * groups,), -777, device="cuda", dtype=torch.int32)
+    sentinel_val = torch.full((bucket * groups, 512), 555.0, device="cuda", dtype=torch.float32)
+    sentinel_ids = torch.full((bucket * groups, 512), -555, device="cuda", dtype=torch.int32)
+
+    ref_by_live = {}
+    for live in (1, 7, 64, bucket):
+        r_sel = sentinel_sel[:live].clone()
+        r_norm = sentinel_norm[:live].clone()
+        r_len = sentinel_len[: live * groups].clone()
+        r_val = sentinel_val[: live * groups].clone()
+        r_ids = sentinel_ids[: live * groups].clone()
+        base_prog.launch(
+            scores[:live], positions[:live], requests[:live],
+            r_sel, r_norm, r_len, r_val, r_ids, scalars=[live],
+        )
+        torch.cuda.synchronize()
+        ref_by_live[live] = r_sel
+
+    d_live = torch.empty(1, device="cuda", dtype=torch.int32)
+    sel = sentinel_sel.clone()
+    norm = sentinel_norm.clone()
+    lengths = sentinel_len.clone()
+    values = sentinel_val.clone()
+    ids = sentinel_ids.clone()
+
+    def reset():
+        sel.copy_(sentinel_sel)
+        norm.copy_(sentinel_norm)
+        lengths.copy_(sentinel_len)
+        values.copy_(sentinel_val)
+        ids.copy_(sentinel_ids)
+
+    sc_in = scores.clone()
+    for live in (0, 1, 7, 64, 256, 260, -2):
+        eff = max(0, min(live, bucket))
+        sc_in.copy_(scores)
+        pos_in = positions.clone()
+        req_in = requests.clone()
+        if eff < bucket:
+            sc_in[eff:] = float("nan")
+            pos_in[eff:] = 999_999_999
+            req_in[eff:] = 0
+        reset()
+        d_live.fill_(live)
+        live_prog.launch(sc_in, pos_in, req_in, sel, norm, lengths, values, ids, d_live, scalars=[bucket])
+        torch.cuda.synchronize()
+        if eff > 0:
+            _bitwise_eq(sel[:eff], ref_by_live[eff], f"region_selection b256 sel live={live}")
+        _bitwise_eq(sel[eff:], sentinel_sel[eff:], f"region_selection b256 sel tail live={live}")
+        _bitwise_eq(norm[eff:], sentinel_norm[eff:], f"region_selection b256 norm tail live={live}")
+        _bitwise_eq(lengths[eff * groups :], sentinel_len[eff * groups :], f"region_selection b256 len tail live={live}")
+        _bitwise_eq(values[eff * groups :], sentinel_val[eff * groups :], f"region_selection b256 val tail live={live}")
+        _bitwise_eq(ids[eff * groups :], sentinel_ids[eff * groups :], f"region_selection b256 ids tail live={live}")
+
+    # rows=0 no-op guard
+    reset()
+    d_live.fill_(1)
+    live_prog.launch(scores, positions, requests, sel, norm, lengths, values, ids, d_live, scalars=[0])
+    torch.cuda.synchronize()
+    _bitwise_eq(sel, sentinel_sel, "region_selection b256 rows=0")
+
+    # NULL fallback -> full bucket=256
+    reset()
+    _launch_with_null_live(live_prog, scores, positions, requests, sel, norm, lengths, values, ids, scalars=[bucket])
+    torch.cuda.synchronize()
+    _bitwise_eq(sel, ref_by_live[bucket], "region_selection b256 NULL")
+
+    # Frozen CUDA graph replay with 0 replay allocations
+    _capture_and_replay(
+        lambda: live_prog.launch(scores, positions, requests, sel, norm, lengths, values, ids, d_live, scalars=[bucket]),
+        d_live,
+        [1, 0, 7, 64, 256, 260, -2],
+        reset,
+        lambda live: (
+            _bitwise_eq(sel[: max(0, min(live, bucket))], ref_by_live[bucket][: max(0, min(live, bucket))]),
+            _bitwise_eq(sel[max(0, min(live, bucket)) :], sentinel_sel[max(0, min(live, bucket)) :]),
+            _bitwise_eq(ids[max(0, min(live, bucket)) * groups :], sentinel_ids[max(0, min(live, bucket)) * groups :]),
+        ),
+    )
+
+
+@gpu_only
+def test_gpu_step5_region_scores_bucket256_bounded_live_rows():
+    """Verify bounded 2,048-CTA grid-stride region_scores at bucket=256 with mixed MMA & -inf tiles."""
+    import torch
+    from b12x.integration.cuteafd.region_attention import compile_region_scores_aot
+
+    torch.manual_seed(37317)
+    bucket, groups, capacity, num_reqs = 256, 4, 2048, 4
+    # 256 * (2048 // 128) = 4,096 tiles -> capped to 2,048 CTAs (2 iterations/CTA at live=256).
+    query = torch.randn(bucket, groups, 4, 256, device="cuda", dtype=torch.bfloat16)
+    weights = torch.randn(bucket, groups, 4, device="cuda", dtype=torch.float32)
+    summaries = torch.randn(num_reqs, capacity, 256, device="cuda").to(torch.float8_e4m3fn)
+    requests = torch.tensor([i % num_reqs for i in range(bucket)], device="cuda", dtype=torch.int32)
+    requests[2] = -1
+    requests[129] = num_reqs  # out-of-range active request -> -inf
+    # Mix short prompts (1 tile visible) and full-capacity prompts so one CTA executes both MMA and -inf branches.
+    positions = torch.tensor(
+        [0, 8, 8 * 128, 8 * capacity] + [((i * 257) % (8 * capacity + 32)) for i in range(4, bucket)],
+        device="cuda", dtype=torch.int64,
+    )
+
+    base_prog = compile_region_scores_aot(groups=groups, capacity=capacity, live_rows=False)
+    live_prog = compile_region_scores_aot(groups=groups, capacity=capacity, live_rows=True)
+
+    sentinel = torch.full((bucket, groups, capacity), 777.5, device="cuda", dtype=torch.float32)
+    ref_by_live = {}
+    for live in (1, 7, 64, bucket):
+        r_out = sentinel[:live].clone()
+        base_prog.launch(
+            query[:live], weights[:live], summaries, requests[:live], positions[:live], r_out,
+            scalars=[live, num_reqs],
+        )
+        torch.cuda.synchronize()
+        ref_by_live[live] = r_out
+
+    d_live = torch.empty(1, device="cuda", dtype=torch.int32)
+    out = sentinel.clone()
+    q_in = query.clone()
+    w_in = weights.clone()
+    for live in (0, 1, 7, 64, 256, 260, -2):
+        eff = max(0, min(live, bucket))
+        q_in.copy_(query)
+        w_in.copy_(weights)
+        req_in = requests.clone()
+        pos_in = positions.clone()
+        if eff < bucket:
+            q_in[eff:] = float("nan")
+            w_in[eff:] = float("nan")
+            req_in[eff:] = 999_999
+            pos_in[eff:] = 999_999_999
+        out.copy_(sentinel)
+        d_live.fill_(live)
+        live_prog.launch(q_in, w_in, summaries, req_in, pos_in, out, d_live, scalars=[bucket, num_reqs])
+        torch.cuda.synchronize()
+        if eff > 0:
+            _bitwise_eq(out[:eff], ref_by_live[eff], f"region_scores b256 live={live}")
+        _bitwise_eq(out[eff:], sentinel[eff:], f"region_scores b256 tail live={live}")
+
+    # rows=0 no-op guard
+    out.copy_(sentinel)
+    d_live.fill_(1)
+    live_prog.launch(query, weights, summaries, requests, positions, out, d_live, scalars=[0, num_reqs])
+    torch.cuda.synchronize()
+    _bitwise_eq(out, sentinel, "region_scores b256 rows=0")
+
+    out.copy_(sentinel)
+    _launch_with_null_live(live_prog, query, weights, summaries, requests, positions, out, scalars=[bucket, num_reqs])
+    torch.cuda.synchronize()
+    _bitwise_eq(out, ref_by_live[bucket], "region_scores b256 NULL")
+
+    _capture_and_replay(
+        lambda: live_prog.launch(query, weights, summaries, requests, positions, out, d_live, scalars=[bucket, num_reqs]),
+        d_live,
+        [1, 0, 7, 64, 256, 260, -2],
+        lambda: out.copy_(sentinel),
+        lambda live: (
+            _bitwise_eq(out[: max(0, min(live, bucket))], ref_by_live[bucket][: max(0, min(live, bucket))]),
+            _bitwise_eq(out[max(0, min(live, bucket)) :], sentinel[max(0, min(live, bucket)) :]),
+        ),
     )
 
 
@@ -2665,3 +2852,184 @@ def test_gpu_muse_big_pid_64bit_live_rows():
     _bitwise_eq(out_swa[:live], ref_swa, "Muse swa decode big-pid >2 GiB")
     _bitwise_eq(out_swa[live:], sent_swa[live:], "Muse swa decode big-pid tail")
     del pool
+
+
+@gpu_only
+def test_gpu_muse_head_norm_and_split_attention_bucket256_bounded_live_rows():
+    """Verify bounded 2,048-CTA HeadNorm, KvRecordNorm, split-K MuseGqaAttention, and MimoRowSplitMerge at bucket=256."""
+    import torch
+    from b12x.integration.cuteafd._muse_attention import (
+        _record_bytes,
+        attention_scratch_bytes,
+        compile_attention_aot,
+    )
+    from b12x.integration.cuteafd.muse import (
+        compile_attention_output_aot,
+        compile_qk_norm_rope_aot,
+    )
+
+    torch.manual_seed(37345)
+    bucket, heads, kv_heads = 256, 128, 16
+    d_live = torch.empty(1, device="cuda", dtype=torch.int32)
+
+    # 1. HeadNorm (attention_output, 256*128=32,768 -> 2,048 CTAs)
+    ao_x = torch.randn(bucket, heads, 64, device="cuda", dtype=torch.bfloat16)
+    ao_g = torch.randn(bucket, heads * 64, device="cuda", dtype=torch.bfloat16)
+    ao_b = compile_attention_output_aot(heads=heads, live_rows=False)
+    ao_l = compile_attention_output_aot(heads=heads, live_rows=True)
+    ao_sent = torch.full((bucket, heads * 64), 55.5, device="cuda", dtype=torch.bfloat16)
+    ao_ref = ao_sent.clone()
+    ao_b.launch(ao_x, ao_g, ao_ref, scalars=[bucket])
+    torch.cuda.synchronize()
+    ao_out = ao_sent.clone()
+    for live in (0, 1, 7, 64, 256, 260, -2):
+        eff = max(0, min(live, bucket))
+        x_in, g_in = ao_x.clone(), ao_g.clone()
+        if eff < bucket:
+            x_in[eff:] = float("nan")
+            g_in[eff:] = float("nan")
+        ao_out.copy_(ao_sent)
+        d_live.fill_(live)
+        ao_l.launch(x_in, g_in, ao_out, d_live, scalars=[bucket])
+        torch.cuda.synchronize()
+        _bitwise_eq(ao_out[:eff], ao_ref[:eff], f"muse_attn_out b256 live={live}")
+        _bitwise_eq(ao_out[eff:], ao_sent[eff:], f"muse_attn_out b256 tail live={live}")
+    ao_out.copy_(ao_sent)
+    d_live.fill_(1)
+    ao_l.launch(ao_x, ao_g, ao_out, d_live, scalars=[0])
+    torch.cuda.synchronize()
+    _bitwise_eq(ao_out, ao_sent, "muse_attn_out b256 rows=0")
+    ao_out.copy_(ao_sent)
+    _launch_with_null_live(ao_l, ao_x, ao_g, ao_out, scalars=[bucket])
+    torch.cuda.synchronize()
+    _bitwise_eq(ao_out, ao_ref, "muse_attn_out b256 NULL")
+    _capture_and_replay(
+        lambda: ao_l.launch(ao_x, ao_g, ao_out, d_live, scalars=[bucket]),
+        d_live,
+        [1, 0, 7, 64, 256, 260, -2],
+        lambda: ao_out.copy_(ao_sent),
+        lambda live: (
+            _bitwise_eq(ao_out[: max(0, min(live, bucket))], ao_ref[: max(0, min(live, bucket))]),
+            _bitwise_eq(ao_out[max(0, min(live, bucket)) :], ao_sent[max(0, min(live, bucket)) :]),
+        ),
+    )
+
+    # 2. qk_norm_rope (HeadNorm 32,768->2,048 + KvRecordNorm 4,096->2,048) across bf16/fp8/i8
+    q_raw = torch.randn(bucket, heads, 64, device="cuda", dtype=torch.bfloat16)
+    k_raw = torch.randn(bucket, kv_heads, 64, device="cuda", dtype=torch.bfloat16)
+    v_in = torch.randn(bucket, kv_heads, 64, device="cuda", dtype=torch.bfloat16)
+    pos = torch.arange(bucket, device="cuda", dtype=torch.int64)
+    cos = torch.randn(bucket + 8, 32, device="cuda", dtype=torch.bfloat16)
+    sin = torch.randn(bucket + 8, 32, device="cuda", dtype=torch.bfloat16)
+    slots = torch.arange(bucket, device="cuda", dtype=torch.int64) * 2 + 1
+    slots[3] = -1
+    slots[131] = -1
+    for kind, kv_cache in (("swa", "bf16"), ("full", "fp8"), ("full", "i8")):
+        rec_bytes = _record_bytes(kv_heads, kind, kv_cache)
+        qk_b = compile_qk_norm_rope_aot(heads=heads, kind=kind, kv_cache=kv_cache, live_rows=False)
+        qk_l = compile_qk_norm_rope_aot(heads=heads, kind=kind, kv_cache=kv_cache, live_rows=True)
+        q_sent = torch.full((bucket, heads, 64), 66.5, device="cuda", dtype=torch.bfloat16)
+        if kv_cache == "bf16":
+            kv_sent = torch.full((bucket * 2 + 4, rec_bytes // 2), -17.0, device="cuda", dtype=torch.bfloat16)
+        else:
+            kv_sent = torch.full((bucket * 2 + 4, rec_bytes), 0xA5, device="cuda", dtype=torch.uint8)
+        ref_by_live = {}
+        for live in (1, 7, 64, bucket):
+            rq, rkv = q_sent[:live].clone(), kv_sent.clone()
+            qk_b.launch(q_raw[:live], k_raw[:live], v_in[:live], pos[:live], cos, sin, slots[:live], rq, rkv,
+                        scalars=[live])
+            torch.cuda.synchronize()
+            ref_by_live[live] = (rq, rkv)
+        qo, kvo = q_sent.clone(), kv_sent.clone()
+        for live in (0, 1, 7, 64, 256, 260, -2):
+            eff = max(0, min(live, bucket))
+            qr_p, kr_p, v_p, pos_p, sl_p = q_raw.clone(), k_raw.clone(), v_in.clone(), pos.clone(), slots.clone()
+            if eff < bucket:
+                qr_p[eff:] = float("nan")
+                kr_p[eff:] = float("nan")
+                v_p[eff:] = float("nan")
+                pos_p[eff:] = 99_999_999
+                sl_p[eff:] = 99_999_999
+            qo.copy_(q_sent)
+            kvo.copy_(kv_sent)
+            d_live.fill_(live)
+            qk_l.launch(qr_p, kr_p, v_p, pos_p, cos, sin, sl_p, qo, kvo, d_live, scalars=[bucket])
+            torch.cuda.synchronize()
+            if eff > 0:
+                _bitwise_eq(qo[:eff], ref_by_live[eff][0], f"qk b256 {kind} {kv_cache} q live={live}")
+                _bitwise_eq(kvo, ref_by_live[eff][1], f"qk b256 {kind} {kv_cache} kv live={live}")
+            else:
+                _bitwise_eq(kvo, kv_sent, f"qk b256 {kind} {kv_cache} kv live=0")
+            _bitwise_eq(qo[eff:], q_sent[eff:], f"qk b256 {kind} {kv_cache} q tail live={live}")
+
+    # 3. Muse split-K decode attention (full bf16 & i8, max_splits=32 -> 131,072 -> 1,536 CTAs + merge 32,768 -> 2,048 CTAs)
+    history = 1280
+    end = history + bucket
+    num_pages = (end + 63) // 64
+    q_attn = torch.randn(bucket, heads, 64, device="cuda", dtype=torch.bfloat16)
+    positions_attn = torch.arange(history, end, device="cuda", dtype=torch.int64)
+    page_table = torch.arange(num_pages, device="cuda", dtype=torch.int32).unsqueeze(0).expand(bucket, -1).contiguous()
+    for kv_cache in ("bf16", "i8"):
+        records = _make_muse_kv_records(end, kv_heads, "full", kv_cache, seed=37346 + len(kv_cache))
+        cache = torch.zeros(num_pages * 64, records.shape[1], device="cuda", dtype=records.dtype)
+        cache[:end].copy_(records)
+        a_base = compile_attention_aot(
+            heads=heads, kind="full", route="decode", ring_rows=2176, kv_cache=kv_cache,
+            max_splits=32, split_chunk=1024, live_rows=False,
+        )
+        a_live = compile_attention_aot(
+            heads=heads, kind="full", route="decode", ring_rows=2176, kv_cache=kv_cache,
+            max_splits=32, split_chunk=1024, live_rows=True,
+        )
+        scr = torch.empty(attention_scratch_bytes(heads, bucket, 32), device="cuda", dtype=torch.uint8)
+        sent = torch.full((bucket, heads, 64), 88.5, device="cuda", dtype=torch.bfloat16)
+        ref_by_live = {}
+        for live in (1, 7, 64, bucket):
+            r_out = sent[:live].clone()
+            r_scr = torch.empty(attention_scratch_bytes(heads, live, 32), device="cuda", dtype=torch.uint8)
+            a_base.launch(q_attn[:live], cache, positions_attn[:live], page_table[:live], r_out, r_scr,
+                          scalars=[live, num_pages, 32])
+            torch.cuda.synchronize()
+            ref_by_live[live] = r_out
+        out_a = sent.clone()
+        for live in (0, 1, 7, 64, 256, 260, -2):
+            eff = max(0, min(live, bucket))
+            out_a.copy_(sent)
+            d_live.fill_(live)
+            a_live.launch(q_attn, cache, positions_attn, page_table, out_a, scr, d_live,
+                          scalars=[bucket, num_pages, 32])
+            torch.cuda.synchronize()
+            if eff > 0:
+                _bitwise_eq(out_a[:eff], ref_by_live[eff], f"muse_full b256 {kv_cache} sp=32 live={live}")
+            _bitwise_eq(out_a[eff:], sent[eff:], f"muse_full b256 {kv_cache} sp=32 tail live={live}")
+        # Poisoned padded rows
+        q_p, pos_p, pt_p = q_attn.clone(), positions_attn.clone(), page_table.clone()
+        q_p[7:] = float("nan")
+        pos_p[7:] = 99_999_999
+        pt_p[7:] = 99_999_999
+        out_a.copy_(sent)
+        d_live.fill_(7)
+        a_live.launch(q_p, cache, pos_p, pt_p, out_a, scr, d_live, scalars=[bucket, num_pages, 32])
+        torch.cuda.synchronize()
+        _bitwise_eq(out_a[:7], ref_by_live[7], f"muse_full b256 {kv_cache} poison live=7")
+        _bitwise_eq(out_a[7:], sent[7:], f"muse_full b256 {kv_cache} poison tail live=7")
+        # NULL fallback
+        out_a.copy_(sent)
+        _launch_with_null_live(a_live, q_attn, cache, positions_attn, page_table, out_a, scr,
+                               scalars=[bucket, num_pages, 32])
+        torch.cuda.synchronize()
+        _bitwise_eq(out_a, ref_by_live[bucket], f"muse_full b256 {kv_cache} NULL")
+        # Frozen CUDA graph replay
+        _capture_and_replay(
+            lambda prog=a_live, c=cache, o=out_a, s=scr: prog.launch(
+                q_attn, c, positions_attn, page_table, o, s, d_live, scalars=[bucket, num_pages, 32]
+            ),
+            d_live,
+            [1, 0, 7, 64, 256, 260, -2],
+            lambda o=out_a, sn=sent: o.copy_(sn),
+            lambda live, o=out_a, r=ref_by_live[bucket], sn=sent: (
+                _bitwise_eq(o[: max(0, min(live, bucket))], r[: max(0, min(live, bucket))]),
+                _bitwise_eq(o[max(0, min(live, bucket)) :], sn[max(0, min(live, bucket)) :]),
+            ),
+        )
+        del cache, scr

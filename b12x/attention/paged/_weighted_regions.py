@@ -89,6 +89,8 @@ class _CompressRegions:
 
 
 class _WeightedRegionScore:
+    MAX_LIVE_SCORE_CTAS = 2048
+
     def __init__(self, groups: int, capacity: int):
         self.groups = groups
         self.capacity = capacity
@@ -104,10 +106,12 @@ class _WeightedRegionScore:
                 grid=(rows, (self.capacity + 127) // 128, 1),
                 block=(128, 1, 1), stream=stream)
         else:
-            self.kernel(query, weights, summaries, requests, positions, scores, limit,
-                        rows, live_rows_ptr).launch(
-                grid=(rows, (self.capacity + 127) // 128, 1),
-                block=(128, 1, 1), stream=stream)
+            if rows > Int32(0):
+                tiles = (self.capacity + 127) // 128
+                grid_x = Int32(min(Int64(rows) * Int64(tiles), Int64(self.MAX_LIVE_SCORE_CTAS)))
+                self.kernel(query, weights, summaries, requests, positions, scores, limit,
+                            rows, live_rows_ptr).launch(
+                    grid=(grid_x, 1, 1), block=(128, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, query: cute.Pointer, weights: cute.Pointer,
@@ -146,99 +150,210 @@ class _WeightedRegionScore:
                positions: cute.Pointer, scores: cute.Pointer, limit: Int64,
                rows: Int32 | None = None,
                live_rows_ptr: cute.Pointer | None = None):
-        row, tile, _ = cute.arch.block_idx()
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
-                exit_thread()
-        thread, _, _ = cute.arch.thread_idx()
-        lane = Int32(thread) % Int32(32)
-        warp = Int32(thread) // Int32(32)
-        matrix_row = lane // Int32(4)
-        matrix_pair = lane % Int32(4)
-        start = Int32(tile) * Int32(128)
-        request = requests[row].to(Int64)
-        visible = positions[row].to(Int64) // Int64(8)
-        if (request < Int64(0)) | (request >= limit) | (start.to(Int64) >= visible):
-            for group in cutlass.range_constexpr(self.groups):
-                region = start + Int32(thread)
-                if region < self.capacity:
-                    offset = (Int64(row) * Int64(self.groups) + Int64(group)) * Int64(self.capacity)
-                    scores[offset + region.to(Int64)] = Float32(-float("inf"))
+        if cutlass.const_expr(live_rows_ptr is None):
+            row, tile, _ = cute.arch.block_idx()
+            thread, _, _ = cute.arch.thread_idx()
+            lane = Int32(thread) % Int32(32)
+            warp = Int32(thread) // Int32(32)
+            matrix_row = lane // Int32(4)
+            matrix_pair = lane % Int32(4)
+            start = Int32(tile) * Int32(128)
+            request = requests[row].to(Int64)
+            visible = positions[row].to(Int64) // Int64(8)
+            if (request < Int64(0)) | (request >= limit) | (start.to(Int64) >= visible):
+                for group in cutlass.range_constexpr(self.groups):
+                    region = start + Int32(thread)
+                    if region < self.capacity:
+                        offset = (Int64(row) * Int64(self.groups) + Int64(group)) * Int64(self.capacity)
+                        scores[offset + region.to(Int64)] = Float32(-float("inf"))
+            else:
+                allocator = cutlass.utils.SmemAllocator()
+                staged = allocator.allocate_tensor(Uint32, cute.make_layout((8192,)), byte_alignment=128)
+                rounded = allocator.allocate_tensor(
+                    Uint32, cute.make_layout((self.groups * 256,)), byte_alignment=16)
+                result = allocator.allocate_tensor(
+                    Float32, cute.make_layout((self.groups * 64,)), byte_alignment=16)
+                self.stage_summary(staged.iterator, summaries, request, visible, start, Int32(thread))
+                # Convert every Q element once; all four warps retain B fragments.
+                for chunk in cutlass.range_constexpr(self.groups * 2):
+                    word = Int32(thread) + Int32(chunk * 128)
+                    qbase = Int64(row) * Int64(self.groups * 1024) + word.to(Int64) * Int64(4)
+                    rounded[word] = self.packed_query(query, qbase)
+                cute.arch.sync_threads()
+                b = cute.make_rmem_tensor(((self.groups + 1) // 2, 8, 2), Uint32)
+                w = cute.make_rmem_tensor(((self.groups + 1) // 2, 2), Float32)
+                for pair in cutlass.range_constexpr((self.groups + 1) // 2):
+                    qhead = Int32(pair * 8) + matrix_row
+                    for tile_d in cutlass.range_constexpr(8):
+                        for part in cutlass.range_constexpr(2):
+                            b[pair, tile_d, part] = Uint32(0)
+                            if qhead < Int32(self.groups * 4):
+                                b[pair, tile_d, part] = rounded[
+                                    qhead * Int32(64) + Int32(tile_d * 8 + part * 4) + matrix_pair]
+                    for part in cutlass.range_constexpr(2):
+                        head = Int32(pair * 8 + part) + matrix_pair * Int32(2)
+                        w[pair, part] = Float32(0)
+                        if head < Int32(self.groups * 4):
+                            w[pair, part] = weights[Int64(row) * Int64(self.groups * 4) + head.to(Int64)]
+                self.stage_summary(staged.iterator + 4096, summaries, request, visible,
+                                   start + Int32(64), Int32(thread))
+                for stage in cutlass.range_constexpr(2):
+                    cute.arch.cp_async_wait_group(1 - stage)
+                    cute.arch.sync_threads()
+                    d = cute.make_rmem_tensor(((self.groups + 1) // 2, 4), Float32)
+                    d.fill(Float32(0))
+                    for tile_d in cutlass.range_constexpr(8):
+                        local = warp * Int32(16) + matrix_row
+                        v0 = Int32(tile_d * 2) ^ (matrix_row & Int32(7))
+                        v1 = Int32(tile_d * 2 + 1) ^ (matrix_row & Int32(7))
+                        base = Int32(stage * 4096) + local * Int32(64) + matrix_pair
+                        a0 = staged[base + v0 * Int32(4)]
+                        a1 = staged[base + Int32(8 * 64) + v0 * Int32(4)]
+                        a2 = staged[base + v1 * Int32(4)]
+                        a3 = staged[base + Int32(8 * 64) + v1 * Int32(4)]
+                        for pair in cutlass.range_constexpr((self.groups + 1) // 2):
+                            d[pair, 0], d[pair, 1], d[pair, 2], d[pair, 3] = mma_m16n8k32_f32_e4m3(
+                                d[pair, 0], d[pair, 1], d[pair, 2], d[pair, 3],
+                                a0, a1, a2, a3, b[pair, tile_d, 0], b[pair, tile_d, 1])
+                    for group in cutlass.range_constexpr(self.groups):
+                        for part in cutlass.range_constexpr(2):
+                            first = cutlass.max(d[group // 2, part * 2], Float32(0))
+                            second = cutlass.max(d[group // 2, part * 2 + 1], Float32(0))
+                            score = Float32(0)
+                            # Preserve sequential FP32 multiply-adds, including signed zero.
+                            for head in cutlass.range_constexpr(4):
+                                source = matrix_row * Int32(4) + Int32((group % 2) * 2 + head // 2)
+                                value = cute.arch.shuffle_sync(first if head % 2 == 0 else second, source)
+                                weight = cute.arch.shuffle_sync(w[group // 2, head % 2], source)
+                                score = score + value * weight
+                            local = warp * Int32(16) + matrix_row + Int32(part * 8)
+                            region = start + Int32(stage * 64) + local
+                            if region.to(Int64) >= visible:
+                                score = Float32(-float("inf"))
+                            if matrix_pair == Int32(0):
+                                result[Int32(group * 64) + local] = score
+                    cute.arch.sync_threads()
+                    for chunk in cutlass.range_constexpr((self.groups + 1) // 2):
+                        index = Int32(chunk * 128) + Int32(thread)
+                        group = index // Int32(64)
+                        region = start + Int32(stage * 64) + index % Int32(64)
+                        if (group < self.groups) & (region < self.capacity):
+                            offset = (Int64(row) * Int64(self.groups) + group.to(Int64)) * Int64(self.capacity)
+                            scores[offset + region.to(Int64)] = result[index]
+                    cute.arch.sync_threads()
         else:
+            live = load_live_rows(rows, live_rows_ptr)
+            if live <= Int32(0):
+                exit_thread()
+            live64 = live.to(Int64)
+            tiles = Int64((self.capacity + 127) // 128)
+            active_tiles = live64 * tiles
+            bid = Int64(cute.arch.block_idx()[0])
+            if bid >= active_tiles:
+                exit_thread()
+            grid_stride = Int64(cute.arch.grid_dim()[0])
+            # tile outer, row inner: keeps low-index visible tiles spread across all CTAs
+            # even when capacity tiles is a power of two (e.g. 1024 at capacity=131,072).
+            # Precompute quotient/remainder once so the loop has zero integer divisions.
+            tile64 = bid // live64
+            row = bid - tile64 * live64
+            step_tile = grid_stride // live64
+            step_row = grid_stride - step_tile * live64
+            thread, _, _ = cute.arch.thread_idx()
+            lane = Int32(thread) % Int32(32)
+            warp = Int32(thread) // Int32(32)
+            matrix_row = lane // Int32(4)
+            matrix_pair = lane % Int32(4)
             allocator = cutlass.utils.SmemAllocator()
             staged = allocator.allocate_tensor(Uint32, cute.make_layout((8192,)), byte_alignment=128)
             rounded = allocator.allocate_tensor(
                 Uint32, cute.make_layout((self.groups * 256,)), byte_alignment=16)
             result = allocator.allocate_tensor(
                 Float32, cute.make_layout((self.groups * 64,)), byte_alignment=16)
-            self.stage_summary(staged.iterator, summaries, request, visible, start, Int32(thread))
-            # Convert every Q element once; all four warps retain B fragments.
-            for chunk in cutlass.range_constexpr(self.groups * 2):
-                word = Int32(thread) + Int32(chunk * 128)
-                qbase = Int64(row) * Int64(self.groups * 1024) + word.to(Int64) * Int64(4)
-                rounded[word] = self.packed_query(query, qbase)
-            cute.arch.sync_threads()
-            b = cute.make_rmem_tensor(((self.groups + 1) // 2, 8, 2), Uint32)
-            w = cute.make_rmem_tensor(((self.groups + 1) // 2, 2), Float32)
-            for pair in cutlass.range_constexpr((self.groups + 1) // 2):
-                qhead = Int32(pair * 8) + matrix_row
-                for tile_d in cutlass.range_constexpr(8):
-                    for part in cutlass.range_constexpr(2):
-                        b[pair, tile_d, part] = Uint32(0)
-                        if qhead < Int32(self.groups * 4):
-                            b[pair, tile_d, part] = rounded[
-                                qhead * Int32(64) + Int32(tile_d * 8 + part * 4) + matrix_pair]
-                for part in cutlass.range_constexpr(2):
-                    head = Int32(pair * 8 + part) + matrix_pair * Int32(2)
-                    w[pair, part] = Float32(0)
-                    if head < Int32(self.groups * 4):
-                        w[pair, part] = weights[Int64(row) * Int64(self.groups * 4) + head.to(Int64)]
-            self.stage_summary(staged.iterator + 4096, summaries, request, visible,
-                               start + Int32(64), Int32(thread))
-            for stage in cutlass.range_constexpr(2):
-                cute.arch.cp_async_wait_group(1 - stage)
-                cute.arch.sync_threads()
-                d = cute.make_rmem_tensor(((self.groups + 1) // 2, 4), Float32)
-                d.fill(Float32(0))
-                for tile_d in cutlass.range_constexpr(8):
-                    local = warp * Int32(16) + matrix_row
-                    v0 = Int32(tile_d * 2) ^ (matrix_row & Int32(7))
-                    v1 = Int32(tile_d * 2 + 1) ^ (matrix_row & Int32(7))
-                    base = Int32(stage * 4096) + local * Int32(64) + matrix_pair
-                    a0 = staged[base + v0 * Int32(4)]
-                    a1 = staged[base + Int32(8 * 64) + v0 * Int32(4)]
-                    a2 = staged[base + v1 * Int32(4)]
-                    a3 = staged[base + Int32(8 * 64) + v1 * Int32(4)]
+            while tile64 < tiles:
+                start = Int32(tile64) * Int32(128)
+                request = requests[row].to(Int64)
+                visible = positions[row].to(Int64) // Int64(8)
+                if (request < Int64(0)) | (request >= limit) | (start.to(Int64) >= visible):
+                    for group in cutlass.range_constexpr(self.groups):
+                        region = start + Int32(thread)
+                        if region < self.capacity:
+                            offset = (row * Int64(self.groups) + Int64(group)) * Int64(self.capacity)
+                            scores[offset + region.to(Int64)] = Float32(-float("inf"))
+                else:
+                    self.stage_summary(staged.iterator, summaries, request, visible, start, Int32(thread))
+                    # Convert every Q element once; all four warps retain B fragments.
+                    for chunk in cutlass.range_constexpr(self.groups * 2):
+                        word = Int32(thread) + Int32(chunk * 128)
+                        qbase = row * Int64(self.groups * 1024) + word.to(Int64) * Int64(4)
+                        rounded[word] = self.packed_query(query, qbase)
+                    cute.arch.sync_threads()
+                    b = cute.make_rmem_tensor(((self.groups + 1) // 2, 8, 2), Uint32)
+                    w = cute.make_rmem_tensor(((self.groups + 1) // 2, 2), Float32)
                     for pair in cutlass.range_constexpr((self.groups + 1) // 2):
-                        d[pair, 0], d[pair, 1], d[pair, 2], d[pair, 3] = mma_m16n8k32_f32_e4m3(
-                            d[pair, 0], d[pair, 1], d[pair, 2], d[pair, 3],
-                            a0, a1, a2, a3, b[pair, tile_d, 0], b[pair, tile_d, 1])
-                for group in cutlass.range_constexpr(self.groups):
-                    for part in cutlass.range_constexpr(2):
-                        first = cutlass.max(d[group // 2, part * 2], Float32(0))
-                        second = cutlass.max(d[group // 2, part * 2 + 1], Float32(0))
-                        score = Float32(0)
-                        # Preserve sequential FP32 multiply-adds, including signed zero.
-                        for head in cutlass.range_constexpr(4):
-                            source = matrix_row * Int32(4) + Int32((group % 2) * 2 + head // 2)
-                            value = cute.arch.shuffle_sync(first if head % 2 == 0 else second, source)
-                            weight = cute.arch.shuffle_sync(w[group // 2, head % 2], source)
-                            score = score + value * weight
-                        local = warp * Int32(16) + matrix_row + Int32(part * 8)
-                        region = start + Int32(stage * 64) + local
-                        if region.to(Int64) >= visible:
-                            score = Float32(-float("inf"))
-                        if matrix_pair == Int32(0):
-                            result[Int32(group * 64) + local] = score
-                cute.arch.sync_threads()
-                for chunk in cutlass.range_constexpr((self.groups + 1) // 2):
-                    index = Int32(chunk * 128) + Int32(thread)
-                    group = index // Int32(64)
-                    region = start + Int32(stage * 64) + index % Int32(64)
-                    if (group < self.groups) & (region < self.capacity):
-                        offset = (Int64(row) * Int64(self.groups) + group.to(Int64)) * Int64(self.capacity)
-                        scores[offset + region.to(Int64)] = result[index]
-                cute.arch.sync_threads()
+                        qhead = Int32(pair * 8) + matrix_row
+                        for tile_d in cutlass.range_constexpr(8):
+                            for part in cutlass.range_constexpr(2):
+                                b[pair, tile_d, part] = Uint32(0)
+                                if qhead < Int32(self.groups * 4):
+                                    b[pair, tile_d, part] = rounded[
+                                        qhead * Int32(64) + Int32(tile_d * 8 + part * 4) + matrix_pair]
+                        for part in cutlass.range_constexpr(2):
+                            head = Int32(pair * 8 + part) + matrix_pair * Int32(2)
+                            w[pair, part] = Float32(0)
+                            if head < Int32(self.groups * 4):
+                                w[pair, part] = weights[row * Int64(self.groups * 4) + head.to(Int64)]
+                    self.stage_summary(staged.iterator + 4096, summaries, request, visible,
+                                       start + Int32(64), Int32(thread))
+                    for stage in cutlass.range_constexpr(2):
+                        cute.arch.cp_async_wait_group(1 - stage)
+                        cute.arch.sync_threads()
+                        d = cute.make_rmem_tensor(((self.groups + 1) // 2, 4), Float32)
+                        d.fill(Float32(0))
+                        for tile_d in cutlass.range_constexpr(8):
+                            local = warp * Int32(16) + matrix_row
+                            v0 = Int32(tile_d * 2) ^ (matrix_row & Int32(7))
+                            v1 = Int32(tile_d * 2 + 1) ^ (matrix_row & Int32(7))
+                            base = Int32(stage * 4096) + local * Int32(64) + matrix_pair
+                            a0 = staged[base + v0 * Int32(4)]
+                            a1 = staged[base + Int32(8 * 64) + v0 * Int32(4)]
+                            a2 = staged[base + v1 * Int32(4)]
+                            a3 = staged[base + Int32(8 * 64) + v1 * Int32(4)]
+                            for pair in cutlass.range_constexpr((self.groups + 1) // 2):
+                                d[pair, 0], d[pair, 1], d[pair, 2], d[pair, 3] = mma_m16n8k32_f32_e4m3(
+                                    d[pair, 0], d[pair, 1], d[pair, 2], d[pair, 3],
+                                    a0, a1, a2, a3, b[pair, tile_d, 0], b[pair, tile_d, 1])
+                        for group in cutlass.range_constexpr(self.groups):
+                            for part in cutlass.range_constexpr(2):
+                                first = cutlass.max(d[group // 2, part * 2], Float32(0))
+                                second = cutlass.max(d[group // 2, part * 2 + 1], Float32(0))
+                                score = Float32(0)
+                                # Preserve sequential FP32 multiply-adds, including signed zero.
+                                for head in cutlass.range_constexpr(4):
+                                    source = matrix_row * Int32(4) + Int32((group % 2) * 2 + head // 2)
+                                    value = cute.arch.shuffle_sync(first if head % 2 == 0 else second, source)
+                                    weight = cute.arch.shuffle_sync(w[group // 2, head % 2], source)
+                                    score = score + value * weight
+                                local = warp * Int32(16) + matrix_row + Int32(part * 8)
+                                region = start + Int32(stage * 64) + local
+                                if region.to(Int64) >= visible:
+                                    score = Float32(-float("inf"))
+                                if matrix_pair == Int32(0):
+                                    result[Int32(group * 64) + local] = score
+                        cute.arch.sync_threads()
+                        for chunk in cutlass.range_constexpr((self.groups + 1) // 2):
+                            index = Int32(chunk * 128) + Int32(thread)
+                            group = index // Int32(64)
+                            region = start + Int32(stage * 64) + index % Int32(64)
+                            if (group < self.groups) & (region < self.capacity):
+                                offset = (row * Int64(self.groups) + group.to(Int64)) * Int64(self.capacity)
+                                scores[offset + region.to(Int64)] = result[index]
+                        cute.arch.sync_threads()
+                row = row + step_row
+                tile64 = tile64 + step_tile
+                if row >= live64:
+                    row = row - live64
+                    tile64 = tile64 + Int64(1)
 
 
 _TYPES = {torch.bfloat16: BFloat16, torch.float8_e4m3fn: Float8E4M3FN,

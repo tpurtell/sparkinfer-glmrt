@@ -3054,6 +3054,8 @@ class MimoRowSplitMerge:
     ``(64, 128, 256)``.
     """
 
+    MAX_LIVE_MERGE_CTAS = 2048
+
     def __init__(self, *, heads: int, v_head: int, split_chunk: int, split_cap: int, window: int = 0):
         self.heads, self.v_head = int(heads), int(v_head)
         self.split_chunk, self.split_cap, self.window = int(split_chunk), int(split_cap), int(window)
@@ -3075,15 +3077,17 @@ class MimoRowSplitMerge:
                     self.warp_kernel(partial_out, partial_lse, positions, out, rows, depth).launch(
                         grid=(self.heads, rows, 1), block=(32, 1, 1), stream=stream)
                 else:
+                    grid_x = Int32(min(Int64(self.heads) * Int64(rows), Int64(self.MAX_LIVE_MERGE_CTAS)))
                     self.warp_kernel(partial_out, partial_lse, positions, out, rows, depth, live_rows_ptr).launch(
-                        grid=(self.heads, rows, 1), block=(32, 1, 1), stream=stream)
+                        grid=(grid_x, 1, 1), block=(32, 1, 1), stream=stream)
             else:
                 if const_expr(live_rows_ptr is None):
                     self.kernel(partial_out, partial_lse, positions, out, rows, depth).launch(
                         grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
                 else:
+                    grid_x = Int32(min(Int64(self.heads) * Int64(rows), Int64(self.MAX_LIVE_MERGE_CTAS)))
                     self.kernel(partial_out, partial_lse, positions, out, rows, depth, live_rows_ptr).launch(
-                        grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
+                        grid=(grid_x, 1, 1), block=(self.v_head, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
@@ -3096,155 +3100,310 @@ class MimoRowSplitMerge:
                     live_rows_ptr: cute.Pointer | None = None):
         """One-warp-per-(head, row) per-row split-K merge kernel."""
         splits = Int32(self.split_cap)
-        head_i, row_i, _ = cute.arch.block_idx()
-        if const_expr(live_rows_ptr is not None):
-            if Int64(row_i) >= Int64(load_live_rows(rows, live_rows_ptr)):
+        if const_expr(live_rows_ptr is None):
+            head_i, row_i, _ = cute.arch.block_idx()
+            lane = Int32(cute.arch.thread_idx()[0])
+            head, row = Int64(head_i), Int64(row_i)
+            pos_t = cute.make_tensor(positions, cute.make_layout((Int64(rows),)))
+            row_splits = row_split_count(Int64(pos_t[row]), splits, self.split_chunk, self.window)
+            if row_splits > Int32(1):
+                lse_ptr = Int64(partial_lse.toint())
+                po_ptr = Int64(partial_out.toint())
+                dims_per_lane: cutlass.Constexpr = self.v_head // 32
+                dim_base = Int64(lane * Int32(dims_per_lane))
+                out_base = Int64(out.toint()) + ((row * Int64(self.heads) + head) * Int64(self.v_head) + dim_base) * Int64(2)
+
+                total = Float32(0.0)
+                acc = cute.make_rmem_tensor(cute.make_layout((dims_per_lane,)), Float32)
+                acc.fill(0.0)
+                too_shallow = row_splits > depth
+                # A missing split has no LSE or output in scratch. All lanes take
+                # this row-uniform branch before loading any partial.
+                if row_splits <= depth:
+                    lse_base = row * Int64(splits) * Int64(self.heads) + head
+                    lse_step = Int64(self.heads) * Int64(4)
+                    top = Float32(-Float32.inf)
+                    for p in cutlass.range((row_splits + Int32(31)) // Int32(32), unroll=1):
+                        s = p * Int32(32) + lane
+                        if s < row_splits:
+                            v = ld_global_nc_f32(lse_ptr + lse_base * Int64(4) + Int64(s) * lse_step)
+                            if v > top:
+                                top = v
+                    for off in cutlass.range_constexpr(5):
+                        other = Float32(cute.arch.shuffle_sync_bfly(top, offset=1 << off))
+                        if other > top:
+                            top = other
+
+                    for p in cutlass.range((row_splits + Int32(31)) // Int32(32), unroll=1):
+                        s_lane = p * Int32(32) + lane
+                        w_lane = Float32(0.0)
+                        if s_lane < row_splits:
+                            v = ld_global_nc_f32(lse_ptr + lse_base * Int64(4) + Int64(s_lane) * lse_step)
+                            if v > -Float32.inf:
+                                w_lane = cute.math.exp2((v - top) * Float32(LOG2_E), fastmath=False)
+                        w_sum = w_lane
+                        for off in cutlass.range_constexpr(5):
+                            w_sum = w_sum + Float32(cute.arch.shuffle_sync_bfly(w_sum, offset=1 << off))
+                        total = total + w_sum
+                        valid_in_pass = row_splits - p * Int32(32)
+                        if valid_in_pass > Int32(32):
+                            valid_in_pass = Int32(32)
+                        for s_off in cutlass.range(valid_in_pass, unroll=1):
+                            w = shfl_idx_f32(w_lane, s_off)
+                            if w > Float32(0.0):
+                                s_cur = Int64(p * Int32(32) + s_off)
+                                src = po_ptr + (((row * Int64(splits) + s_cur) * Int64(self.heads) + head) * Int64(self.v_head) + dim_base) * Int64(4)
+                                if const_expr(dims_per_lane == 2):
+                                    u0, u1 = ld_global_nc_v2_u32(src)
+                                    acc[0] = acc[0] + w * u32_as_f32(u0)
+                                    acc[1] = acc[1] + w * u32_as_f32(u1)
+                                elif const_expr(dims_per_lane == 4):
+                                    u0, u1, u2, u3 = ld_global_nc_v4_u32(src)
+                                    acc[0] = acc[0] + w * u32_as_f32(u0)
+                                    acc[1] = acc[1] + w * u32_as_f32(u1)
+                                    acc[2] = acc[2] + w * u32_as_f32(u2)
+                                    acc[3] = acc[3] + w * u32_as_f32(u3)
+                                else:
+                                    u0, u1, u2, u3 = ld_global_nc_v4_u32(src)
+                                    u4, u5, u6, u7 = ld_global_nc_v4_u32(src + Int64(16))
+                                    acc[0] = acc[0] + w * u32_as_f32(u0)
+                                    acc[1] = acc[1] + w * u32_as_f32(u1)
+                                    acc[2] = acc[2] + w * u32_as_f32(u2)
+                                    acc[3] = acc[3] + w * u32_as_f32(u3)
+                                    acc[4] = acc[4] + w * u32_as_f32(u4)
+                                    acc[5] = acc[5] + w * u32_as_f32(u5)
+                                    acc[6] = acc[6] + w * u32_as_f32(u6)
+                                    acc[7] = acc[7] + w * u32_as_f32(u7)
+
+                inv = Float32(0.0)
+                if total > Float32(0.0):
+                    inv = Float32(1.0) / total
+                nan_f = Float32(float("nan"))
+                if const_expr(dims_per_lane == 2):
+                    r0 = cutlass.select_(too_shallow, nan_f, acc[0] * inv)
+                    r1 = cutlass.select_(too_shallow, nan_f, acc[1] * inv)
+                    st_global_u32(out_base, pack_f32x2_to_bfloat2(r0, r1))
+                elif const_expr(dims_per_lane == 4):
+                    r0 = cutlass.select_(too_shallow, nan_f, acc[0] * inv)
+                    r1 = cutlass.select_(too_shallow, nan_f, acc[1] * inv)
+                    r2 = cutlass.select_(too_shallow, nan_f, acc[2] * inv)
+                    r3 = cutlass.select_(too_shallow, nan_f, acc[3] * inv)
+                    st_global_v2_u32(
+                        out_base,
+                        pack_f32x2_to_bfloat2(r0, r1),
+                        pack_f32x2_to_bfloat2(r2, r3),
+                    )
+                else:
+                    r0 = cutlass.select_(too_shallow, nan_f, acc[0] * inv)
+                    r1 = cutlass.select_(too_shallow, nan_f, acc[1] * inv)
+                    r2 = cutlass.select_(too_shallow, nan_f, acc[2] * inv)
+                    r3 = cutlass.select_(too_shallow, nan_f, acc[3] * inv)
+                    r4 = cutlass.select_(too_shallow, nan_f, acc[4] * inv)
+                    r5 = cutlass.select_(too_shallow, nan_f, acc[5] * inv)
+                    r6 = cutlass.select_(too_shallow, nan_f, acc[6] * inv)
+                    r7 = cutlass.select_(too_shallow, nan_f, acc[7] * inv)
+                    st_global_v4_u32(
+                        out_base,
+                        pack_f32x2_to_bfloat2(r0, r1),
+                        pack_f32x2_to_bfloat2(r2, r3),
+                        pack_f32x2_to_bfloat2(r4, r5),
+                        pack_f32x2_to_bfloat2(r6, r7),
+                    )
+        else:
+            live = load_live_rows(rows, live_rows_ptr)
+            if live <= Int32(0):
                 exit_thread()
-        lane = Int32(cute.arch.thread_idx()[0])
-        head, row = Int64(head_i), Int64(row_i)
-        pos_t = cute.make_tensor(positions, cute.make_layout((Int64(rows),)))
-        row_splits = row_split_count(Int64(pos_t[row]), splits, self.split_chunk, self.window)
-        if row_splits > Int32(1):
+            active_work = Int64(live) * Int64(self.heads)
+            bid = Int64(cute.arch.block_idx()[0])
+            if bid >= active_work:
+                exit_thread()
+            stride = Int64(cute.arch.grid_dim()[0])
+            lane = Int32(cute.arch.thread_idx()[0])
+            pos_t = cute.make_tensor(positions, cute.make_layout((Int64(rows),)))
             lse_ptr = Int64(partial_lse.toint())
             po_ptr = Int64(partial_out.toint())
+            out_ptr = Int64(out.toint())
             dims_per_lane: cutlass.Constexpr = self.v_head // 32
             dim_base = Int64(lane * Int32(dims_per_lane))
-            out_base = Int64(out.toint()) + ((row * Int64(self.heads) + head) * Int64(self.v_head) + dim_base) * Int64(2)
-
-            total = Float32(0.0)
             acc = cute.make_rmem_tensor(cute.make_layout((dims_per_lane,)), Float32)
-            acc.fill(0.0)
-            too_shallow = row_splits > depth
-            # A missing split has no LSE or output in scratch. All lanes take
-            # this row-uniform branch before loading any partial.
-            if row_splits <= depth:
-                lse_base = row * Int64(splits) * Int64(self.heads) + head
-                lse_step = Int64(self.heads) * Int64(4)
-                top = Float32(-Float32.inf)
-                for p in cutlass.range((row_splits + Int32(31)) // Int32(32), unroll=1):
-                    s = p * Int32(32) + lane
-                    if s < row_splits:
-                        v = ld_global_nc_f32(lse_ptr + lse_base * Int64(4) + Int64(s) * lse_step)
-                        if v > top:
-                            top = v
-                for off in cutlass.range_constexpr(5):
-                    other = Float32(cute.arch.shuffle_sync_bfly(top, offset=1 << off))
-                    if other > top:
-                        top = other
+            work_idx = bid
+            while work_idx < active_work:
+                row = work_idx // Int64(self.heads)
+                head = work_idx - row * Int64(self.heads)
+                row_splits = row_split_count(Int64(pos_t[row]), splits, self.split_chunk, self.window)
+                if row_splits > Int32(1):
+                    out_base = out_ptr + ((row * Int64(self.heads) + head) * Int64(self.v_head) + dim_base) * Int64(2)
+                    total = Float32(0.0)
+                    acc.fill(0.0)
+                    too_shallow = row_splits > depth
+                    if row_splits <= depth:
+                        lse_base = row * Int64(splits) * Int64(self.heads) + head
+                        lse_step = Int64(self.heads) * Int64(4)
+                        top = Float32(-Float32.inf)
+                        for p in cutlass.range((row_splits + Int32(31)) // Int32(32), unroll=1):
+                            s = p * Int32(32) + lane
+                            if s < row_splits:
+                                v = ld_global_nc_f32(lse_ptr + lse_base * Int64(4) + Int64(s) * lse_step)
+                                if v > top:
+                                    top = v
+                        for off in cutlass.range_constexpr(5):
+                            other = Float32(cute.arch.shuffle_sync_bfly(top, offset=1 << off))
+                            if other > top:
+                                top = other
 
-                for p in cutlass.range((row_splits + Int32(31)) // Int32(32), unroll=1):
-                    s_lane = p * Int32(32) + lane
-                    w_lane = Float32(0.0)
-                    if s_lane < row_splits:
-                        v = ld_global_nc_f32(lse_ptr + lse_base * Int64(4) + Int64(s_lane) * lse_step)
-                        if v > -Float32.inf:
-                            w_lane = cute.math.exp2((v - top) * Float32(LOG2_E), fastmath=False)
-                    w_sum = w_lane
-                    for off in cutlass.range_constexpr(5):
-                        w_sum = w_sum + Float32(cute.arch.shuffle_sync_bfly(w_sum, offset=1 << off))
-                    total = total + w_sum
-                    valid_in_pass = row_splits - p * Int32(32)
-                    if valid_in_pass > Int32(32):
-                        valid_in_pass = Int32(32)
-                    for s_off in cutlass.range(valid_in_pass, unroll=1):
-                        w = shfl_idx_f32(w_lane, s_off)
-                        if w > Float32(0.0):
-                            s_cur = Int64(p * Int32(32) + s_off)
-                            src = po_ptr + (((row * Int64(splits) + s_cur) * Int64(self.heads) + head) * Int64(self.v_head) + dim_base) * Int64(4)
-                            if const_expr(dims_per_lane == 2):
-                                u0, u1 = ld_global_nc_v2_u32(src)
-                                acc[0] = acc[0] + w * u32_as_f32(u0)
-                                acc[1] = acc[1] + w * u32_as_f32(u1)
-                            elif const_expr(dims_per_lane == 4):
-                                u0, u1, u2, u3 = ld_global_nc_v4_u32(src)
-                                acc[0] = acc[0] + w * u32_as_f32(u0)
-                                acc[1] = acc[1] + w * u32_as_f32(u1)
-                                acc[2] = acc[2] + w * u32_as_f32(u2)
-                                acc[3] = acc[3] + w * u32_as_f32(u3)
-                            else:
-                                u0, u1, u2, u3 = ld_global_nc_v4_u32(src)
-                                u4, u5, u6, u7 = ld_global_nc_v4_u32(src + Int64(16))
-                                acc[0] = acc[0] + w * u32_as_f32(u0)
-                                acc[1] = acc[1] + w * u32_as_f32(u1)
-                                acc[2] = acc[2] + w * u32_as_f32(u2)
-                                acc[3] = acc[3] + w * u32_as_f32(u3)
-                                acc[4] = acc[4] + w * u32_as_f32(u4)
-                                acc[5] = acc[5] + w * u32_as_f32(u5)
-                                acc[6] = acc[6] + w * u32_as_f32(u6)
-                                acc[7] = acc[7] + w * u32_as_f32(u7)
+                        for p in cutlass.range((row_splits + Int32(31)) // Int32(32), unroll=1):
+                            s_lane = p * Int32(32) + lane
+                            w_lane = Float32(0.0)
+                            if s_lane < row_splits:
+                                v = ld_global_nc_f32(lse_ptr + lse_base * Int64(4) + Int64(s_lane) * lse_step)
+                                if v > -Float32.inf:
+                                    w_lane = cute.math.exp2((v - top) * Float32(LOG2_E), fastmath=False)
+                            w_sum = w_lane
+                            for off in cutlass.range_constexpr(5):
+                                w_sum = w_sum + Float32(cute.arch.shuffle_sync_bfly(w_sum, offset=1 << off))
+                            total = total + w_sum
+                            valid_in_pass = row_splits - p * Int32(32)
+                            if valid_in_pass > Int32(32):
+                                valid_in_pass = Int32(32)
+                            for s_off in cutlass.range(valid_in_pass, unroll=1):
+                                w = shfl_idx_f32(w_lane, s_off)
+                                if w > Float32(0.0):
+                                    s_cur = Int64(p * Int32(32) + s_off)
+                                    src = po_ptr + (((row * Int64(splits) + s_cur) * Int64(self.heads) + head) * Int64(self.v_head) + dim_base) * Int64(4)
+                                    if const_expr(dims_per_lane == 2):
+                                        u0, u1 = ld_global_nc_v2_u32(src)
+                                        acc[0] = acc[0] + w * u32_as_f32(u0)
+                                        acc[1] = acc[1] + w * u32_as_f32(u1)
+                                    elif const_expr(dims_per_lane == 4):
+                                        u0, u1, u2, u3 = ld_global_nc_v4_u32(src)
+                                        acc[0] = acc[0] + w * u32_as_f32(u0)
+                                        acc[1] = acc[1] + w * u32_as_f32(u1)
+                                        acc[2] = acc[2] + w * u32_as_f32(u2)
+                                        acc[3] = acc[3] + w * u32_as_f32(u3)
+                                    else:
+                                        u0, u1, u2, u3 = ld_global_nc_v4_u32(src)
+                                        u4, u5, u6, u7 = ld_global_nc_v4_u32(src + Int64(16))
+                                        acc[0] = acc[0] + w * u32_as_f32(u0)
+                                        acc[1] = acc[1] + w * u32_as_f32(u1)
+                                        acc[2] = acc[2] + w * u32_as_f32(u2)
+                                        acc[3] = acc[3] + w * u32_as_f32(u3)
+                                        acc[4] = acc[4] + w * u32_as_f32(u4)
+                                        acc[5] = acc[5] + w * u32_as_f32(u5)
+                                        acc[6] = acc[6] + w * u32_as_f32(u6)
+                                        acc[7] = acc[7] + w * u32_as_f32(u7)
 
-            inv = Float32(0.0)
-            if total > Float32(0.0):
-                inv = Float32(1.0) / total
-            nan_f = Float32(float("nan"))
-            if const_expr(dims_per_lane == 2):
-                r0 = cutlass.select_(too_shallow, nan_f, acc[0] * inv)
-                r1 = cutlass.select_(too_shallow, nan_f, acc[1] * inv)
-                st_global_u32(out_base, pack_f32x2_to_bfloat2(r0, r1))
-            elif const_expr(dims_per_lane == 4):
-                r0 = cutlass.select_(too_shallow, nan_f, acc[0] * inv)
-                r1 = cutlass.select_(too_shallow, nan_f, acc[1] * inv)
-                r2 = cutlass.select_(too_shallow, nan_f, acc[2] * inv)
-                r3 = cutlass.select_(too_shallow, nan_f, acc[3] * inv)
-                st_global_v2_u32(
-                    out_base,
-                    pack_f32x2_to_bfloat2(r0, r1),
-                    pack_f32x2_to_bfloat2(r2, r3),
-                )
-            else:
-                r0 = cutlass.select_(too_shallow, nan_f, acc[0] * inv)
-                r1 = cutlass.select_(too_shallow, nan_f, acc[1] * inv)
-                r2 = cutlass.select_(too_shallow, nan_f, acc[2] * inv)
-                r3 = cutlass.select_(too_shallow, nan_f, acc[3] * inv)
-                r4 = cutlass.select_(too_shallow, nan_f, acc[4] * inv)
-                r5 = cutlass.select_(too_shallow, nan_f, acc[5] * inv)
-                r6 = cutlass.select_(too_shallow, nan_f, acc[6] * inv)
-                r7 = cutlass.select_(too_shallow, nan_f, acc[7] * inv)
-                st_global_v4_u32(
-                    out_base,
-                    pack_f32x2_to_bfloat2(r0, r1),
-                    pack_f32x2_to_bfloat2(r2, r3),
-                    pack_f32x2_to_bfloat2(r4, r5),
-                    pack_f32x2_to_bfloat2(r6, r7),
-                )
+                    inv = Float32(0.0)
+                    if total > Float32(0.0):
+                        inv = Float32(1.0) / total
+                    nan_f = Float32(float("nan"))
+                    if const_expr(dims_per_lane == 2):
+                        r0 = cutlass.select_(too_shallow, nan_f, acc[0] * inv)
+                        r1 = cutlass.select_(too_shallow, nan_f, acc[1] * inv)
+                        st_global_u32(out_base, pack_f32x2_to_bfloat2(r0, r1))
+                    elif const_expr(dims_per_lane == 4):
+                        r0 = cutlass.select_(too_shallow, nan_f, acc[0] * inv)
+                        r1 = cutlass.select_(too_shallow, nan_f, acc[1] * inv)
+                        r2 = cutlass.select_(too_shallow, nan_f, acc[2] * inv)
+                        r3 = cutlass.select_(too_shallow, nan_f, acc[3] * inv)
+                        st_global_v2_u32(
+                            out_base,
+                            pack_f32x2_to_bfloat2(r0, r1),
+                            pack_f32x2_to_bfloat2(r2, r3),
+                        )
+                    else:
+                        r0 = cutlass.select_(too_shallow, nan_f, acc[0] * inv)
+                        r1 = cutlass.select_(too_shallow, nan_f, acc[1] * inv)
+                        r2 = cutlass.select_(too_shallow, nan_f, acc[2] * inv)
+                        r3 = cutlass.select_(too_shallow, nan_f, acc[3] * inv)
+                        r4 = cutlass.select_(too_shallow, nan_f, acc[4] * inv)
+                        r5 = cutlass.select_(too_shallow, nan_f, acc[5] * inv)
+                        r6 = cutlass.select_(too_shallow, nan_f, acc[6] * inv)
+                        r7 = cutlass.select_(too_shallow, nan_f, acc[7] * inv)
+                        st_global_v4_u32(
+                            out_base,
+                            pack_f32x2_to_bfloat2(r0, r1),
+                            pack_f32x2_to_bfloat2(r2, r3),
+                            pack_f32x2_to_bfloat2(r4, r5),
+                            pack_f32x2_to_bfloat2(r6, r7),
+                        )
+                work_idx += stride
 
     @cute.kernel
     def kernel(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
                out: cute.Pointer, rows: Int32, depth: Int32,
                live_rows_ptr: cute.Pointer | None = None):
         splits = Int32(self.split_cap)
-        head_i, row_i, _ = cute.arch.block_idx()
-        if const_expr(live_rows_ptr is not None):
-            if Int64(row_i) >= Int64(load_live_rows(rows, live_rows_ptr)):
+        if const_expr(live_rows_ptr is None):
+            head_i, row_i, _ = cute.arch.block_idx()
+            dim = Int64(cute.arch.thread_idx()[0])
+            head, row = Int64(head_i), Int64(row_i)
+            pos_t = cute.make_tensor(positions, cute.make_layout((Int64(rows),)))
+            row_splits = row_split_count(Int64(pos_t[row]), splits, self.split_chunk, self.window)
+            if row_splits > Int32(1):
+                result = Float32(float("nan"))
+                if row_splits <= depth:
+                    lse = cute.make_tensor(partial_lse, cute.make_layout((Int64(1) << Int64(40),)))
+                    po = cute.make_tensor(partial_out, cute.make_layout((Int64(1) << Int64(40),)))
+                    top = Float32(-Float32.inf)
+                    for s in cutlass.range(row_splits, unroll=1):
+                        value = Float32(lse[(row * Int64(splits) + Int64(s)) * Int64(self.heads) + head])
+                        if value > top:
+                            top = value
+                    total = Float32(0.0)
+                    acc = Float32(0.0)
+                    for s in cutlass.range(row_splits, unroll=1):
+                        value = Float32(lse[(row * Int64(splits) + Int64(s)) * Int64(self.heads) + head])
+                        if value > -Float32.inf:
+                            w = cute.math.exp2((value - top) * Float32(LOG2_E), fastmath=False)
+                            total = total + w
+                            acc = acc + w * Float32(po[((row * Int64(splits) + Int64(s)) * Int64(self.heads) + head)
+                                                       * Int64(self.v_head) + dim])
+                    result = Float32(0.0)
+                    if total > Float32(0.0):
+                        result = acc / total
+                o = cute.make_tensor(out, cute.make_layout((Int64(1) << Int64(40),)))
+                o[(row * Int64(self.heads) + head) * Int64(self.v_head) + dim] = BFloat16(result)
+        else:
+            live = load_live_rows(rows, live_rows_ptr)
+            if live <= Int32(0):
                 exit_thread()
-        dim = Int64(cute.arch.thread_idx()[0])
-        head, row = Int64(head_i), Int64(row_i)
-        pos_t = cute.make_tensor(positions, cute.make_layout((Int64(rows),)))
-        row_splits = row_split_count(Int64(pos_t[row]), splits, self.split_chunk, self.window)
-        if row_splits > Int32(1):
-            result = Float32(float("nan"))
-            if row_splits <= depth:
-                lse = cute.make_tensor(partial_lse, cute.make_layout((Int64(1) << Int64(40),)))
-                po = cute.make_tensor(partial_out, cute.make_layout((Int64(1) << Int64(40),)))
-                top = Float32(-Float32.inf)
-                for s in cutlass.range(row_splits, unroll=1):
-                    value = Float32(lse[(row * Int64(splits) + Int64(s)) * Int64(self.heads) + head])
-                    if value > top:
-                        top = value
-                total = Float32(0.0)
-                acc = Float32(0.0)
-                for s in cutlass.range(row_splits, unroll=1):
-                    value = Float32(lse[(row * Int64(splits) + Int64(s)) * Int64(self.heads) + head])
-                    if value > -Float32.inf:
-                        w = cute.math.exp2((value - top) * Float32(LOG2_E), fastmath=False)
-                        total = total + w
-                        acc = acc + w * Float32(po[((row * Int64(splits) + Int64(s)) * Int64(self.heads) + head)
-                                                   * Int64(self.v_head) + dim])
-                result = Float32(0.0)
-                if total > Float32(0.0):
-                    result = acc / total
+            active_work = Int64(live) * Int64(self.heads)
+            bid = Int64(cute.arch.block_idx()[0])
+            if bid >= active_work:
+                exit_thread()
+            stride = Int64(cute.arch.grid_dim()[0])
+            dim = Int64(cute.arch.thread_idx()[0])
+            pos_t = cute.make_tensor(positions, cute.make_layout((Int64(rows),)))
+            lse = cute.make_tensor(partial_lse, cute.make_layout((Int64(1) << Int64(40),)))
+            po = cute.make_tensor(partial_out, cute.make_layout((Int64(1) << Int64(40),)))
             o = cute.make_tensor(out, cute.make_layout((Int64(1) << Int64(40),)))
-            o[(row * Int64(self.heads) + head) * Int64(self.v_head) + dim] = BFloat16(result)
+            work_idx = bid
+            while work_idx < active_work:
+                row = work_idx // Int64(self.heads)
+                head = work_idx - row * Int64(self.heads)
+                row_splits = row_split_count(Int64(pos_t[row]), splits, self.split_chunk, self.window)
+                if row_splits > Int32(1):
+                    result = Float32(float("nan"))
+                    if row_splits <= depth:
+                        top = Float32(-Float32.inf)
+                        for s in cutlass.range(row_splits, unroll=1):
+                            value = Float32(lse[(row * Int64(splits) + Int64(s)) * Int64(self.heads) + head])
+                            if value > top:
+                                top = value
+                        total = Float32(0.0)
+                        acc = Float32(0.0)
+                        for s in cutlass.range(row_splits, unroll=1):
+                            value = Float32(lse[(row * Int64(splits) + Int64(s)) * Int64(self.heads) + head])
+                            if value > -Float32.inf:
+                                w = cute.math.exp2((value - top) * Float32(LOG2_E), fastmath=False)
+                                total = total + w
+                                acc = acc + w * Float32(po[((row * Int64(splits) + Int64(s)) * Int64(self.heads) + head)
+                                                           * Int64(self.v_head) + dim])
+                        result = Float32(0.0)
+                        if total > Float32(0.0):
+                            result = acc / total
+                    o[(row * Int64(self.heads) + head) * Int64(self.v_head) + dim] = BFloat16(result)
+                work_idx += stride
 
 
 class MimoRingCommit:

@@ -898,8 +898,10 @@ class HeadNorm:
             self.kernel(x, positions, cos, sin, gate, out).launch(
                 grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
         else:
-            self.kernel(x, positions, cos, sin, gate, out, rows, live_rows_ptr).launch(
-                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+            if rows > Int32(0):
+                grid_x = Int32(min(Int64(rows) * Int64(self.heads), Int64(POINTWISE_MAX_LIVE_CTAS)))
+                self.kernel(x, positions, cos, sin, gate, out, rows, live_rows_ptr).launch(
+                    grid=(grid_x, 1, 1), block=(32, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, x: cute.Pointer, positions: cute.Pointer, cos: cute.Pointer, sin: cute.Pointer,
@@ -910,34 +912,69 @@ class HeadNorm:
     def kernel(self, x: cute.Pointer, positions: cute.Pointer, cos: cute.Pointer, sin: cute.Pointer,
                gate: cute.Pointer, out: cute.Pointer,
                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+        if cutlass.const_expr(live_rows_ptr is None):
+            x, positions, cos, sin, gate, out = _view(x), _view(positions), _view(cos), _view(sin), _view(gate), _view(out)
+            row, head = Int64(cute.arch.block_idx()[0]), Int64(cute.arch.block_idx()[1])
+            lane = Int64(cute.arch.thread_idx()[0])
+            base = (row * Int64(self.heads) + head) * Int64(64)
+            a, b = Float32(x[base + lane]), Float32(x[base + lane + Int64(32)])
+            squares = Float32(0.0)
+            if lane < Int64(16):
+                for j in cutlass.range_constexpr(4):
+                    value = Float32(x[base + lane * Int64(4) + Int64(j)])
+                    squares = _add(squares, _mul(value, value))
+            squares = _warp_sum(squares)
+            inv = div_rn_f32(Float32(1.0), _sqrt_rn(_add(_mul(squares, Float32(1.0 / 64)), Float32(1e-5))))
+            a, b = _bf16(_mul(a, inv)), _bf16(_mul(b, inv))
+            if cutlass.const_expr(self.scale != 1.0):
+                a, b = _bf16(_mul(a, Float32(self.scale))), _bf16(_mul(b, Float32(self.scale)))
+            if cutlass.const_expr(self.rotary):
+                at = Int64(positions[row]) * Int64(32) + lane
+                ra = _bf16(_add(_bf16(_mul(a, Float32(cos[at]))), _bf16(_mul(-b, Float32(sin[at])))))
+                rb = _bf16(_add(_bf16(_mul(b, Float32(cos[at]))),
+                                _bf16(_mul(a, Float32(sin[at])))))
+                a, b = ra, rb
+            if cutlass.const_expr(self.gate):
+                a = _bf16(_mul(a, _bf16(_sigmoid(Float32(gate[base + lane])))))
+                b = _bf16(_mul(b, _bf16(_sigmoid(Float32(gate[base + lane + Int64(32)])))))
+            out[base + lane], out[base + lane + Int64(32)] = BFloat16(a), BFloat16(b)
+        else:
+            live = load_live_rows(rows, live_rows_ptr)
+            if live <= Int32(0):
                 exit_thread()
-        x, positions, cos, sin, gate, out = _view(x), _view(positions), _view(cos), _view(sin), _view(gate), _view(out)
-        row, head = Int64(cute.arch.block_idx()[0]), Int64(cute.arch.block_idx()[1])
-        lane = Int64(cute.arch.thread_idx()[0])
-        base = (row * Int64(self.heads) + head) * Int64(64)
-        a, b = Float32(x[base + lane]), Float32(x[base + lane + Int64(32)])
-        squares = Float32(0.0)
-        if lane < Int64(16):
-            for j in cutlass.range_constexpr(4):
-                value = Float32(x[base + lane * Int64(4) + Int64(j)])
-                squares = _add(squares, _mul(value, value))
-        squares = _warp_sum(squares)
-        inv = div_rn_f32(Float32(1.0), _sqrt_rn(_add(_mul(squares, Float32(1.0 / 64)), Float32(1e-5))))
-        a, b = _bf16(_mul(a, inv)), _bf16(_mul(b, inv))
-        if cutlass.const_expr(self.scale != 1.0):
-            a, b = _bf16(_mul(a, Float32(self.scale))), _bf16(_mul(b, Float32(self.scale)))
-        if cutlass.const_expr(self.rotary):
-            at = Int64(positions[row]) * Int64(32) + lane
-            ra = _bf16(_add(_bf16(_mul(a, Float32(cos[at]))), _bf16(_mul(-b, Float32(sin[at])))))
-            rb = _bf16(_add(_bf16(_mul(b, Float32(cos[at]))),
-                            _bf16(_mul(a, Float32(sin[at])))))
-            a, b = ra, rb
-        if cutlass.const_expr(self.gate):
-            a = _bf16(_mul(a, _bf16(_sigmoid(Float32(gate[base + lane])))))
-            b = _bf16(_mul(b, _bf16(_sigmoid(Float32(gate[base + lane + Int64(32)])))))
-        out[base + lane], out[base + lane + Int64(32)] = BFloat16(a), BFloat16(b)
+            active_work = live.to(Int64) * Int64(self.heads)
+            bid = Int64(cute.arch.block_idx()[0])
+            if bid >= active_work:
+                exit_thread()
+            stride = Int64(cute.arch.grid_dim()[0])
+            x, positions, cos, sin, gate, out = _view(x), _view(positions), _view(cos), _view(sin), _view(gate), _view(out)
+            lane = Int64(cute.arch.thread_idx()[0])
+            work_idx = bid
+            while work_idx < active_work:
+                row = work_idx // Int64(self.heads)
+                base = work_idx * Int64(64)
+                a, b = Float32(x[base + lane]), Float32(x[base + lane + Int64(32)])
+                squares = Float32(0.0)
+                if lane < Int64(16):
+                    for j in cutlass.range_constexpr(4):
+                        value = Float32(x[base + lane * Int64(4) + Int64(j)])
+                        squares = _add(squares, _mul(value, value))
+                squares = _warp_sum(squares)
+                inv = div_rn_f32(Float32(1.0), _sqrt_rn(_add(_mul(squares, Float32(1.0 / 64)), Float32(1e-5))))
+                a, b = _bf16(_mul(a, inv)), _bf16(_mul(b, inv))
+                if cutlass.const_expr(self.scale != 1.0):
+                    a, b = _bf16(_mul(a, Float32(self.scale))), _bf16(_mul(b, Float32(self.scale)))
+                if cutlass.const_expr(self.rotary):
+                    at = Int64(positions[row]) * Int64(32) + lane
+                    ra = _bf16(_add(_bf16(_mul(a, Float32(cos[at]))), _bf16(_mul(-b, Float32(sin[at])))))
+                    rb = _bf16(_add(_bf16(_mul(b, Float32(cos[at]))),
+                                    _bf16(_mul(a, Float32(sin[at])))))
+                    a, b = ra, rb
+                if cutlass.const_expr(self.gate):
+                    a = _bf16(_mul(a, _bf16(_sigmoid(Float32(gate[base + lane])))))
+                    b = _bf16(_mul(b, _bf16(_sigmoid(Float32(gate[base + lane + Int64(32)])))))
+                out[base + lane], out[base + lane + Int64(32)] = BFloat16(a), BFloat16(b)
+                work_idx += stride
 
 
 class KvRecordNorm:
@@ -950,75 +987,153 @@ class KvRecordNorm:
     def kernel(self, k_raw: cute.Pointer, v: cute.Pointer, positions: cute.Pointer,
                cos: cute.Pointer, sin: cute.Pointer, slots: cute.Pointer, dst: cute.Pointer,
                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+        if cutlass.const_expr(live_rows_ptr is None):
+            destination = dst
+            k_raw, v, positions, cos, sin, slots, dst = (
+                _view(p) for p in (k_raw, v, positions, cos, sin, slots, dst))
+            row, head = Int64(cute.arch.block_idx()[0]), Int64(cute.arch.block_idx()[1])
+            lane = Int64(cute.arch.thread_idx()[0])
+            slot = Int64(slots[row])
+            if slot >= Int64(0):
+                base = (row * Int64(self.heads) + head) * Int64(64)
+                a, b = Float32(k_raw[base + lane]), Float32(k_raw[base + lane + Int64(32)])
+                # Match HeadNorm's arithmetic and BF16 boundaries before scattering.
+                squares = Float32(0.0)
+                if lane < Int64(16):
+                    for j in cutlass.range_constexpr(4):
+                        value = Float32(k_raw[base + lane * Int64(4) + Int64(j)])
+                        squares = _add(squares, _mul(value, value))
+                squares = _warp_sum(squares)
+                inv = div_rn_f32(Float32(1.0), _sqrt_rn(_add(_mul(squares, Float32(1.0 / 64)), Float32(1e-5))))
+                a, b = _bf16(_mul(a, inv)), _bf16(_mul(b, inv))
+                if cutlass.const_expr(self.rotary):
+                    at = Int64(positions[row]) * Int64(32) + lane
+                    ra = _bf16(_add(_bf16(_mul(a, Float32(cos[at]))), _bf16(_mul(-b, Float32(sin[at])))))
+                    rb = _bf16(_add(_bf16(_mul(b, Float32(cos[at]))),
+                                    _bf16(_mul(a, Float32(sin[at])))))
+                    a, b = ra, rb
+                if cutlass.const_expr(self.int_layout is not None):
+                    record = Int64(destination.toint()) + slot * Int64(self.int_layout.record_bytes)
+                    vals = cute.make_rmem_tensor(cute.make_layout((2,)), Float32)
+                    vals[0], vals[1] = a, b
+                    store_int_head_strided32(vals, record, Int32(head), Int32(lane), self.int_layout, True)
+                    vals[0], vals[1] = Float32(v[base + lane]), Float32(v[base + lane + Int64(32)])
+                    store_int_head_strided32(vals, record, Int32(head), Int32(lane), self.int_layout, False)
+                    if head == Int64(0):
+                        zero_record_pad(record, Int32(lane), self.int_layout)
+                elif cutlass.const_expr(self.fp8):
+                    va, vb = Float32(v[base + lane]), Float32(v[base + lane + Int64(32)])
+                    ks = _fp8_scale(_warp_max(cutlass.max(cute.math.abs(a), cute.math.abs(b))))
+                    vs = _fp8_scale(_warp_max(cutlass.max(cute.math.abs(va), cute.math.abs(vb))))
+                    ki, vi = div_rn_f32(Float32(1.0), ks), div_rn_f32(Float32(1.0), vs)
+                    record = Int64(destination.toint()) + slot * Int64(self.heads * 136)
+                    scales = cute.make_tensor(cute.make_ptr(Float32, record + Int64(self.heads * 128),
+                        cute.AddressSpace.gmem, assumed_align=16), cute.make_layout((self.heads * 2,)))
+                    if lane == Int64(0):
+                        scales[head], scales[head + Int64(self.heads)] = ks, vs
+                    words = cute.make_tensor(cute.make_ptr(Uint32, record, cute.AddressSpace.gmem,
+                        assumed_align=16), cute.make_layout((self.heads * 32,)))
+                    for item in cutlass.range_constexpr(4):
+                        value = a * ki
+                        if cutlass.const_expr(item == 1):
+                            value = b * ki
+                        elif cutlass.const_expr(item == 2):
+                            value = va * vi
+                        elif cutlass.const_expr(item == 3):
+                            value = vb * vi
+                        v1 = cute.arch.shuffle_sync_bfly(value, offset=1)
+                        v2 = cute.arch.shuffle_sync_bfly(value, offset=2)
+                        v3 = cute.arch.shuffle_sync_bfly(v1, offset=2)
+                        word_at = head * Int64(16) + lane // Int64(4) + Int64((item % 2) * 8)
+                        if cutlass.const_expr(item >= 2):
+                            word_at += Int64(self.heads * 16)
+                        if lane % Int64(4) == Int64(0):
+                            words[word_at] = cvt_f32x4_to_e4m3x4(value, v1, v2, v3)
+                else:
+                    at = slot * Int64(self.heads * 128) + head * Int64(64) + lane
+                    dst[at], dst[at + Int64(32)] = BFloat16(a), BFloat16(b)
+                    dst[at + Int64(self.heads * 64)] = v[base + lane]
+                    dst[at + Int64(self.heads * 64 + 32)] = v[base + lane + Int64(32)]
+        else:
+            live = load_live_rows(rows, live_rows_ptr)
+            if live <= Int32(0):
                 exit_thread()
-        destination = dst
-        k_raw, v, positions, cos, sin, slots, dst = (
-            _view(p) for p in (k_raw, v, positions, cos, sin, slots, dst))
-        row, head = Int64(cute.arch.block_idx()[0]), Int64(cute.arch.block_idx()[1])
-        lane = Int64(cute.arch.thread_idx()[0])
-        slot = Int64(slots[row])
-        if slot >= Int64(0):
-            base = (row * Int64(self.heads) + head) * Int64(64)
-            a, b = Float32(k_raw[base + lane]), Float32(k_raw[base + lane + Int64(32)])
-            # Match HeadNorm's arithmetic and BF16 boundaries before scattering.
-            squares = Float32(0.0)
-            if lane < Int64(16):
-                for j in cutlass.range_constexpr(4):
-                    value = Float32(k_raw[base + lane * Int64(4) + Int64(j)])
-                    squares = _add(squares, _mul(value, value))
-            squares = _warp_sum(squares)
-            inv = div_rn_f32(Float32(1.0), _sqrt_rn(_add(_mul(squares, Float32(1.0 / 64)), Float32(1e-5))))
-            a, b = _bf16(_mul(a, inv)), _bf16(_mul(b, inv))
-            if cutlass.const_expr(self.rotary):
-                at = Int64(positions[row]) * Int64(32) + lane
-                ra = _bf16(_add(_bf16(_mul(a, Float32(cos[at]))), _bf16(_mul(-b, Float32(sin[at])))))
-                rb = _bf16(_add(_bf16(_mul(b, Float32(cos[at]))),
-                                _bf16(_mul(a, Float32(sin[at])))))
-                a, b = ra, rb
+            active_work = live.to(Int64) * Int64(self.heads)
+            bid = Int64(cute.arch.block_idx()[0])
+            if bid >= active_work:
+                exit_thread()
+            stride = Int64(cute.arch.grid_dim()[0])
+            destination = dst
+            k_raw, v, positions, cos, sin, slots, dst = (
+                _view(p) for p in (k_raw, v, positions, cos, sin, slots, dst))
+            lane = Int64(cute.arch.thread_idx()[0])
             if cutlass.const_expr(self.int_layout is not None):
-                record = Int64(destination.toint()) + slot * Int64(self.int_layout.record_bytes)
                 vals = cute.make_rmem_tensor(cute.make_layout((2,)), Float32)
-                vals[0], vals[1] = a, b
-                store_int_head_strided32(vals, record, Int32(head), Int32(lane), self.int_layout, True)
-                vals[0], vals[1] = Float32(v[base + lane]), Float32(v[base + lane + Int64(32)])
-                store_int_head_strided32(vals, record, Int32(head), Int32(lane), self.int_layout, False)
-                if head == Int64(0):
-                    zero_record_pad(record, Int32(lane), self.int_layout)
-            elif cutlass.const_expr(self.fp8):
-                va, vb = Float32(v[base + lane]), Float32(v[base + lane + Int64(32)])
-                ks = _fp8_scale(_warp_max(cutlass.max(cute.math.abs(a), cute.math.abs(b))))
-                vs = _fp8_scale(_warp_max(cutlass.max(cute.math.abs(va), cute.math.abs(vb))))
-                ki, vi = div_rn_f32(Float32(1.0), ks), div_rn_f32(Float32(1.0), vs)
-                record = Int64(destination.toint()) + slot * Int64(self.heads * 136)
-                scales = cute.make_tensor(cute.make_ptr(Float32, record + Int64(self.heads * 128),
-                    cute.AddressSpace.gmem, assumed_align=16), cute.make_layout((self.heads * 2,)))
-                if lane == Int64(0):
-                    scales[head], scales[head + Int64(self.heads)] = ks, vs
-                words = cute.make_tensor(cute.make_ptr(Uint32, record, cute.AddressSpace.gmem,
-                    assumed_align=16), cute.make_layout((self.heads * 32,)))
-                for item in cutlass.range_constexpr(4):
-                    value = a * ki
-                    if cutlass.const_expr(item == 1):
-                        value = b * ki
-                    elif cutlass.const_expr(item == 2):
-                        value = va * vi
-                    elif cutlass.const_expr(item == 3):
-                        value = vb * vi
-                    v1 = cute.arch.shuffle_sync_bfly(value, offset=1)
-                    v2 = cute.arch.shuffle_sync_bfly(value, offset=2)
-                    v3 = cute.arch.shuffle_sync_bfly(v1, offset=2)
-                    word_at = head * Int64(16) + lane // Int64(4) + Int64((item % 2) * 8)
-                    if cutlass.const_expr(item >= 2):
-                        word_at += Int64(self.heads * 16)
-                    if lane % Int64(4) == Int64(0):
-                        words[word_at] = cvt_f32x4_to_e4m3x4(value, v1, v2, v3)
-            else:
-                at = slot * Int64(self.heads * 128) + head * Int64(64) + lane
-                dst[at], dst[at + Int64(32)] = BFloat16(a), BFloat16(b)
-                dst[at + Int64(self.heads * 64)] = v[base + lane]
-                dst[at + Int64(self.heads * 64 + 32)] = v[base + lane + Int64(32)]
+            work_idx = bid
+            while work_idx < active_work:
+                row = work_idx // Int64(self.heads)
+                head = work_idx - row * Int64(self.heads)
+                slot = Int64(slots[row])
+                if slot >= Int64(0):
+                    base = work_idx * Int64(64)
+                    a, b = Float32(k_raw[base + lane]), Float32(k_raw[base + lane + Int64(32)])
+                    # Match HeadNorm's arithmetic and BF16 boundaries before scattering.
+                    squares = Float32(0.0)
+                    if lane < Int64(16):
+                        for j in cutlass.range_constexpr(4):
+                            value = Float32(k_raw[base + lane * Int64(4) + Int64(j)])
+                            squares = _add(squares, _mul(value, value))
+                    squares = _warp_sum(squares)
+                    inv = div_rn_f32(Float32(1.0), _sqrt_rn(_add(_mul(squares, Float32(1.0 / 64)), Float32(1e-5))))
+                    a, b = _bf16(_mul(a, inv)), _bf16(_mul(b, inv))
+                    if cutlass.const_expr(self.rotary):
+                        at = Int64(positions[row]) * Int64(32) + lane
+                        ra = _bf16(_add(_bf16(_mul(a, Float32(cos[at]))), _bf16(_mul(-b, Float32(sin[at])))))
+                        rb = _bf16(_add(_bf16(_mul(b, Float32(cos[at]))),
+                                        _bf16(_mul(a, Float32(sin[at])))))
+                        a, b = ra, rb
+                    if cutlass.const_expr(self.int_layout is not None):
+                        record = Int64(destination.toint()) + slot * Int64(self.int_layout.record_bytes)
+                        vals[0], vals[1] = a, b
+                        store_int_head_strided32(vals, record, Int32(head), Int32(lane), self.int_layout, True)
+                        vals[0], vals[1] = Float32(v[base + lane]), Float32(v[base + lane + Int64(32)])
+                        store_int_head_strided32(vals, record, Int32(head), Int32(lane), self.int_layout, False)
+                        if head == Int64(0):
+                            zero_record_pad(record, Int32(lane), self.int_layout)
+                    elif cutlass.const_expr(self.fp8):
+                        va, vb = Float32(v[base + lane]), Float32(v[base + lane + Int64(32)])
+                        ks = _fp8_scale(_warp_max(cutlass.max(cute.math.abs(a), cute.math.abs(b))))
+                        vs = _fp8_scale(_warp_max(cutlass.max(cute.math.abs(va), cute.math.abs(vb))))
+                        ki, vi = div_rn_f32(Float32(1.0), ks), div_rn_f32(Float32(1.0), vs)
+                        record = Int64(destination.toint()) + slot * Int64(self.heads * 136)
+                        scales = cute.make_tensor(cute.make_ptr(Float32, record + Int64(self.heads * 128),
+                            cute.AddressSpace.gmem, assumed_align=16), cute.make_layout((self.heads * 2,)))
+                        if lane == Int64(0):
+                            scales[head], scales[head + Int64(self.heads)] = ks, vs
+                        words = cute.make_tensor(cute.make_ptr(Uint32, record, cute.AddressSpace.gmem,
+                            assumed_align=16), cute.make_layout((self.heads * 32,)))
+                        for item in cutlass.range_constexpr(4):
+                            value = a * ki
+                            if cutlass.const_expr(item == 1):
+                                value = b * ki
+                            elif cutlass.const_expr(item == 2):
+                                value = va * vi
+                            elif cutlass.const_expr(item == 3):
+                                value = vb * vi
+                            v1 = cute.arch.shuffle_sync_bfly(value, offset=1)
+                            v2 = cute.arch.shuffle_sync_bfly(value, offset=2)
+                            v3 = cute.arch.shuffle_sync_bfly(v1, offset=2)
+                            word_at = head * Int64(16) + lane // Int64(4) + Int64((item % 2) * 8)
+                            if cutlass.const_expr(item >= 2):
+                                word_at += Int64(self.heads * 16)
+                            if lane % Int64(4) == Int64(0):
+                                words[word_at] = cvt_f32x4_to_e4m3x4(value, v1, v2, v3)
+                    else:
+                        at = slot * Int64(self.heads * 128) + head * Int64(64) + lane
+                        dst[at], dst[at + Int64(32)] = BFloat16(a), BFloat16(b)
+                        dst[at + Int64(self.heads * 64)] = v[base + lane]
+                        dst[at + Int64(self.heads * 64 + 32)] = v[base + lane + Int64(32)]
+                work_idx += stride
 
 
 class QkNormRope:
@@ -1038,8 +1153,9 @@ class QkNormRope:
                 self.kv.kernel(k_raw, v, positions, cos, sin, kv_slots, kv_dst).launch(
                     grid=(rows, self.kv.heads, 1), block=(32, 1, 1), stream=stream)
             else:
+                kv_grid = Int32(min(Int64(rows) * Int64(self.kv.heads), Int64(POINTWISE_MAX_LIVE_CTAS)))
                 self.kv.kernel(k_raw, v, positions, cos, sin, kv_slots, kv_dst, rows, live_rows_ptr).launch(
-                    grid=(rows, self.kv.heads, 1), block=(32, 1, 1), stream=stream)
+                    grid=(kv_grid, 1, 1), block=(32, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, q_raw: cute.Pointer, k_raw: cute.Pointer, v: cute.Pointer,

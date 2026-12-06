@@ -45,6 +45,7 @@ class _Selection:
     # entries once each; the full 131,072-entry extent still gets 1,024 blocks
     # of 256 threads over count=1,024 rows, enough to saturate memory.
     TARGET_BLOCKS = 1024
+    MAX_LIVE_EXPAND_CTAS = 2048
 
     def __init__(self, groups, capacity, *, live_rows_scale: int = 1):
         from b12x.attention.dsa_indexer.tiled_topk import _build_row_topk_kernel, _resolve_smem_candidate_capacity
@@ -92,8 +93,9 @@ class _Selection:
                           Int32(self.capacity), Int32(0), Int32(0), Int32(1), Int32(1),
                           Int32(512), Int32(0), Int32(self.capacity), Int32(0), Int32(1),
                           Int32(1), Int32(0), stream, live_rows_ptr)
+                expand_grid = Int32(min(Int64(count) * Int64(17), Int64(self.MAX_LIVE_EXPAND_CTAS)))
                 self.expand(ids, positions, requests, selected, rows, live_rows_ptr).launch(
-                    grid=(count, 17, 1), block=(256, 1, 1), stream=stream)
+                    grid=(expand_grid, 1, 1), block=(256, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, scores: cute.Pointer, positions: cute.Pointer,
@@ -149,23 +151,48 @@ class _Selection:
     def expand(self, ids: cute.Pointer, positions: cute.Pointer,
                requests: cute.Pointer, selected: cute.Pointer,
                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
-        row, tile, _ = cute.arch.block_idx()
-        query = row // self.groups
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if Int32(query) >= load_live_rows(rows, live_rows_ptr):
+        if cutlass.const_expr(live_rows_ptr is None):
+            row, tile, _ = cute.arch.block_idx()
+            query = row // self.groups
+            thread, _, _ = cute.arch.thread_idx()
+            column = tile * 256 + thread
+            if column < 4104:
+                position = positions[query].to(Int64)
+                region = position // 8
+                if column < 4096:
+                    region = ids[Int64(row) * 512 + column // 8].to(Int64)
+                token = region * 8 + column % 8
+                result = Int32(-1)
+                if (requests[query] >= 0) & (region >= 0) & (token <= position):
+                    result = Int32(token)
+                selected[Int64(row) * 4104 + column] = result
+        else:
+            live = load_live_rows(rows, live_rows_ptr)
+            if live <= Int32(0):
                 exit_thread()
-        thread, _, _ = cute.arch.thread_idx()
-        column = tile * 256 + thread
-        if column < 4104:
-            position = positions[query].to(Int64)
-            region = position // 8
-            if column < 4096:
-                region = ids[Int64(row) * 512 + column // 8].to(Int64)
-            token = region * 8 + column % 8
-            result = Int32(-1)
-            if (requests[query] >= 0) & (region >= 0) & (token <= position):
-                result = Int32(token)
-            selected[Int64(row) * 4104 + column] = result
+            active_tiles = live.to(Int64) * Int64(self.groups * 17)
+            bid = Int64(cute.arch.block_idx()[0])
+            if bid >= active_tiles:
+                exit_thread()
+            grid_stride = Int64(cute.arch.grid_dim()[0])
+            thread, _, _ = cute.arch.thread_idx()
+            t = bid
+            while t < active_tiles:
+                row = t // Int64(17)
+                tile = Int32(t - row * Int64(17))
+                query = row // Int64(self.groups)
+                column = tile * Int32(256) + Int32(thread)
+                if column < Int32(4104):
+                    position = positions[query].to(Int64)
+                    region = position // Int64(8)
+                    if column < Int32(4096):
+                        region = ids[row * Int64(512) + Int64(column // Int32(8))].to(Int64)
+                    token = region * Int64(8) + Int64(column % Int32(8))
+                    result = Int32(-1)
+                    if (requests[query] >= Int32(0)) & (region >= Int64(0)) & (token <= position):
+                        result = Int32(token)
+                    selected[row * Int64(4104) + Int64(column)] = result
+                t += grid_stride
 
 
 class _SelectionLive:
