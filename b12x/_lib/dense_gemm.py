@@ -3397,17 +3397,26 @@ class DenseGemmKernel:
                                                 - quant_row
                                                 * Int32(quant_chunks_per_epi)
                                             )
-                                            quant_row_valid = quant_row < Int32(
+                                            quant_row_limit = Int32(
                                                 quantC_values.shape[0]
                                             )
+                                            if cutlass.const_expr(
+                                                live_rows_ptr is not None
+                                            ):
+                                                if live_m < quant_row_limit:
+                                                    quant_row_limit = live_m
+                                            quant_row_valid = (
+                                                quant_row < quant_row_limit
+                                            )
+                                            if cutlass.const_expr(
+                                                live_rows_ptr is not None
+                                            ):
+                                                if tile_coord_mnl[0] != Int32(0):
+                                                    quant_row_valid = cutlass.Boolean(0)
                                             quant_row_safe = quant_row
-                                            if quant_row_safe >= Int32(
-                                                quantC_values.shape[0]
-                                            ):
+                                            if quant_row_safe >= quant_row_limit:
                                                 quant_row_safe = Int32(0)
-                                            if quant_row_safe < Int32(
-                                                quantC_values.shape[0]
-                                            ):
+                                            if quant_row_safe < quant_row_limit:
                                                 quant_elem0 = quant_chunk * Int32(
                                                     32
                                                 ) + quant_lane * Int32(8)

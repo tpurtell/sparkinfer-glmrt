@@ -13,6 +13,10 @@ import pytest
 pytest.importorskip("torch")
 pytest.importorskip("cutlass")
 
+import cuda.bindings.driver as cuda
+import cutlass
+import cutlass.cute as cute
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -1159,6 +1163,444 @@ def test_dsv4_compressor_decode_and_continuation_live_rows_gpu(family: str, rati
 
 
 @pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")
+@pytest.mark.parametrize(("family", "ratio"), [("flash", 4), ("flash", 128), ("pro", 4), ("pro", 128)])
+def test_dsv4_compressor_continuation_zero_len_chunks_gpu(family: str, ratio: int):
+    """Review #906 regression: continuation zero-length chunks ([0, 1] with live=1 and [0, 0, 2, 0] with live=2)
+    plus padded/OOB chunk filtering inside a padded bucket, verified bitwise against exact non-live execution.
+    """
+    import torch
+    from b12x.integration.cuteafd import FLASH, PRO, exportable_compilation, dsv4_compressor as comp
+
+    dev = torch.device("cuda")
+    g = FLASH if family == "flash" else PRO
+    h = g.hidden
+    bucket = 16
+    sr = 16 if ratio == 4 else 256
+    pw = 1024 if ratio == 4 else 512
+    page_bytes = C4_PAGE_BYTES if ratio == 4 else C128_PAGE_BYTES
+    page_rows = 64 if ratio == 4 else 2
+    high_page = C4_HIGH_PAGE if ratio == 4 else C128_HIGH_PAGE
+    c_high_slot = high_page * page_rows + 1
+
+    with exportable_compilation():
+        cnt_ex = comp.compile_dsv4_compressor_continuation_aot(g, ratio=ratio, live_rows=False)
+        cnt_lv = comp.compile_dsv4_compressor_continuation_aot(g, ratio=ratio, live_rows=True)
+
+    w = _compressor_weights(ratio, h, dev)
+    cos_sin = _cos_sin(1024, dev)
+    gen = torch.Generator(device="cpu").manual_seed(353906 + ratio + h)
+    hidden_clean = (torch.randn((bucket, h), generator=gen) * 0.4).bfloat16().to(dev)
+    # Nonzero carry init across ALL state rows so zero-length finalization (which resets rows >= start to 0/-inf)
+    # and live-token carry writes both produce observable state changes.
+    kv_init = torch.randn((bucket, sr, pw), generator=gen, dtype=torch.float32).to(dev)
+    sc_init = torch.randn((bucket, sr, pw), generator=gen, dtype=torch.float32).to(dev)
+    ikv_init = torch.randn((bucket, 16, 256), generator=gen, dtype=torch.float32).to(dev) if ratio == 4 else None
+    isc_init = torch.randn((bucket, 16, 256), generator=gen, dtype=torch.float32).to(dev) if ratio == 4 else None
+
+    cache_lv = torch.empty((high_page + 4, page_bytes), dtype=torch.uint8, device=dev)
+    cache_ex = torch.empty((high_page + 4, page_bytes), dtype=torch.uint8, device=dev)
+    idx_lv = torch.empty((high_page + 4, INDEX_PAGE_BYTES), dtype=torch.uint8, device=dev) if ratio == 4 else None
+    idx_ex = torch.empty((high_page + 4, INDEX_PAGE_BYTES), dtype=torch.uint8, device=dev) if ratio == 4 else None
+    sc_cnt_lv = torch.empty((cnt_lv.scratch_bytes(bucket)["scratch"],), dtype=torch.uint8, device=dev)
+    sc_cnt_ex = torch.empty((cnt_ex.scratch_bytes(bucket)["scratch"],), dtype=torch.uint8, device=dev)
+    d_live = torch.zeros((1,), dtype=torch.int32, device=dev)
+
+    def _state_ptrs(cache, kv, sc, idx, ikv, isc):
+        base = (w.main_ape, w.main_norm, cache, kv, sc)
+        return base + (w.index_ape, w.index_norm, idx, ikv, isc) if ratio == 4 else base
+
+    def _pad(arr, length, fill=0):
+        return torch.tensor(arr + [fill] * (length - len(arr)), dtype=torch.int32, device=dev)
+
+    def _build_cont_meta(starts_lengths):
+        seq_slots, g_pos, g_slots, offsets, starts, state_ids = [], [], [], [0], [], []
+        for s, (start, n) in enumerate(starts_lengths):
+            for p in range(start, start + n):
+                if p % ratio == ratio - 1:
+                    seq_slots.append(s)
+                    g_pos.append(p + 1 - ratio)
+                    g_slots.append(c_high_slot if len(g_slots) == 0 else (len(g_slots) % 64))
+            offsets.append(offsets[-1] + n)
+            starts.append(start)
+            state_ids.append(s)
+        return seq_slots, g_pos, g_slots, offsets, starts, state_ids
+
+    # Case 1: chunk_lengths = [0, 1] with live = 1 (slot 1 >= live supplies the live token & completes a group;
+    #         slot 0 has length 0 and still updates carry state for rows >= start_0).
+    # Case 2: chunk_lengths = [0, 0, 2, 0] with live = 2 (active_sequences = 4 > live, including trailing
+    #         zero-length slot 3 with chunk_offset == chunk_end == live).
+    cases = [
+        ("zero_then_one", [(5 if ratio == 4 else 3, 0), (ratio - 1, 1)]),
+        ("zeros_around_two", [(2, 0), (6 if ratio == 4 else 5, 0), (ratio - 2, 2), (3, 0)]),
+    ]
+    for label, starts_lengths in cases:
+        live = sum(n for _, n in starts_lengths)
+        n_seqs = len(starts_lengths)
+        assert n_seqs > live > 0
+        seq_slots, g_pos, g_slots, offsets, starts, state_ids = _build_cont_meta(starts_lengths)
+        n_groups = len(g_pos)
+        assert n_groups >= 1
+
+        d_live.fill_(live)
+        h_in = hidden_clean.clone()
+        h_in[live:].fill_(float("nan"))
+
+        # Poison padded sequence/group tail slots beyond active_sequences/active_groups with aliasing seq 0.
+        meta_lv = (
+            torch.tensor([n_groups], dtype=torch.int32, device=dev),
+            _pad(seq_slots, bucket, 0),
+            _pad(g_pos, bucket, 0),
+            _pad(g_pos, bucket, 0),
+            _pad(g_slots, bucket, c_high_slot),
+            torch.tensor([n_seqs], dtype=torch.int32, device=dev),
+            _pad(offsets, bucket + 1, live + 4),
+            _pad(starts, bucket, 0),
+            _pad(state_ids, bucket, 0),
+        )
+        g_cap = max(n_groups, 1)
+        s_cap = max(n_seqs, 1)
+        meta_ex = (
+            torch.tensor([n_groups], dtype=torch.int32, device=dev),
+            _pad(seq_slots, g_cap, 0),
+            _pad(g_pos, g_cap, 0),
+            _pad(g_pos, g_cap, 0),
+            _pad(g_slots, g_cap, 0),
+            torch.tensor([n_seqs], dtype=torch.int32, device=dev),
+            _pad(offsets, s_cap + 1, live),
+            _pad(starts, s_cap, 0),
+            _pad(state_ids, s_cap, 0),
+        )
+
+        kv_lv, sc_lv = kv_init.clone(), sc_init.clone()
+        kv_ex, sc_ex = kv_init.clone(), sc_init.clone()
+        ikv_lv = ikv_init.clone() if ratio == 4 else None
+        isc_lv = isc_init.clone() if ratio == 4 else None
+        ikv_ex = ikv_init.clone() if ratio == 4 else None
+        isc_ex = isc_init.clone() if ratio == 4 else None
+        for pg in (0, 1, high_page):
+            cache_lv[pg].fill_(0x69)
+            cache_ex[pg].fill_(0x69)
+            if ratio == 4:
+                idx_lv[pg].fill_(0x69)
+                idx_ex[pg].fill_(0x69)
+
+        cnt_lv.launch(
+            h_in, *meta_lv, cos_sin, w.joint_projection,
+            *_state_ptrs(cache_lv, kv_lv, sc_lv, idx_lv, ikv_lv, isc_lv),
+            sc_cnt_lv, d_live, scalars=(bucket, bucket, bucket),
+        )
+        cnt_ex.launch(
+            hidden_clean[:live], *meta_ex, cos_sin, w.joint_projection,
+            *_state_ptrs(cache_ex, kv_ex, sc_ex, idx_ex, ikv_ex, isc_ex),
+            sc_cnt_ex, scalars=(live, g_cap, s_cap),
+        )
+        torch.cuda.synchronize()
+
+        _assert_bits_equal(kv_lv, kv_ex, f"{family} c{ratio} {label} kv_state")
+        _assert_bits_equal(sc_lv, sc_ex, f"{family} c{ratio} {label} score_state")
+        for pg in (0, 1, high_page):
+            _assert_bits_equal(cache_lv[pg], cache_ex[pg], f"{family} c{ratio} {label} cache pg={pg}")
+            if ratio == 4:
+                _assert_bits_equal(idx_lv[pg], idx_ex[pg], f"{family} c{ratio} {label} idx pg={pg}")
+        if ratio == 4:
+            _assert_bits_equal(ikv_lv, ikv_ex, f"{family} c{ratio} {label} ikv_state")
+            _assert_bits_equal(isc_lv, isc_ex, f"{family} c{ratio} {label} iscore_state")
+
+        # Non-vacuous: confirm both zero-length slots AND the slot >= live actually updated carry state,
+        # while unused sequence slots beyond active_sequences remain untouched.
+        for s, (start, n) in enumerate(starts_lengths):
+            assert not torch.equal(kv_lv[s], kv_init[s]), (
+                f"{family} c{ratio} {label}: slot {s} (start={start}, len={n}) carry state was not updated"
+            )
+        _assert_bits_equal(kv_lv[n_seqs:], kv_init[n_seqs:], f"{family} c{ratio} {label} inactive kv_state")
+        _assert_bits_equal(sc_lv[n_seqs:], sc_init[n_seqs:], f"{family} c{ratio} {label} inactive score_state")
+
+    # Case 3: Padded/OOB chunk filtering inside active_sequences and active_groups.
+    # Valid active slots [0, 1] (live=1) PLUS trailing OOB padded slots 2 & 3 (offsets 1..2 and 2..3 > live=1,
+    # including slot 3 aliasing active seq 0).
+    live = 1
+    d_live.fill_(live)
+    h_in = hidden_clean.clone()
+    h_in[live:].fill_(float("nan"))
+    base_sl = [(5 if ratio == 4 else 3, 0), (ratio - 1, 1)]
+    seq_slots, g_pos, g_slots, offsets, starts, state_ids = _build_cont_meta(base_sl)
+    oob_offsets = offsets + [2, 3]
+    oob_starts = starts + [0, 0]
+    oob_state_ids = state_ids + [2, 0]
+    meta_oob_lv = (
+        torch.tensor([len(g_pos)], dtype=torch.int32, device=dev),
+        _pad(seq_slots, bucket, 0),
+        _pad(g_pos, bucket, 0),
+        _pad(g_pos, bucket, 0),
+        _pad(g_slots, bucket, c_high_slot),
+        torch.tensor([4], dtype=torch.int32, device=dev),  # includes OOB slots 2 and 3
+        _pad(oob_offsets, bucket + 1, 4),
+        _pad(oob_starts, bucket, 0),
+        _pad(oob_state_ids, bucket, 0),
+    )
+    meta_oob_ex = (
+        torch.tensor([len(g_pos)], dtype=torch.int32, device=dev),
+        _pad(seq_slots, max(len(g_pos), 1), 0),
+        _pad(g_pos, max(len(g_pos), 1), 0),
+        _pad(g_pos, max(len(g_pos), 1), 0),
+        _pad(g_slots, max(len(g_pos), 1), 0),
+        torch.tensor([2], dtype=torch.int32, device=dev),
+        _pad(offsets, 3, live),
+        _pad(starts, 2, 0),
+        _pad(state_ids, 2, 0),
+    )
+    kv_lv, sc_lv = kv_init.clone(), sc_init.clone()
+    kv_ex, sc_ex = kv_init.clone(), sc_init.clone()
+    ikv_lv = ikv_init.clone() if ratio == 4 else None
+    isc_lv = isc_init.clone() if ratio == 4 else None
+    ikv_ex = ikv_init.clone() if ratio == 4 else None
+    isc_ex = isc_init.clone() if ratio == 4 else None
+    for pg in (0, 1, high_page):
+        cache_lv[pg].fill_(0x69)
+        cache_ex[pg].fill_(0x69)
+        if ratio == 4:
+            idx_lv[pg].fill_(0x69)
+            idx_ex[pg].fill_(0x69)
+    cnt_lv.launch(
+        h_in, *meta_oob_lv, cos_sin, w.joint_projection,
+        *_state_ptrs(cache_lv, kv_lv, sc_lv, idx_lv, ikv_lv, isc_lv),
+        sc_cnt_lv, d_live, scalars=(bucket, bucket, bucket),
+    )
+    cnt_ex.launch(
+        hidden_clean[:live], *meta_oob_ex, cos_sin, w.joint_projection,
+        *_state_ptrs(cache_ex, kv_ex, sc_ex, idx_ex, ikv_ex, isc_ex),
+        sc_cnt_ex, scalars=(live, max(len(g_pos), 1), 2),
+    )
+    torch.cuda.synchronize()
+    _assert_bits_equal(kv_lv, kv_ex, f"{family} c{ratio} oob_finalize kv_state")
+    _assert_bits_equal(sc_lv, sc_ex, f"{family} c{ratio} oob_finalize score_state")
+    _assert_bits_equal(kv_lv[2], kv_init[2], f"{family} c{ratio} oob_finalize slot2 untouched")
+    for pg in (0, 1, high_page):
+        _assert_bits_equal(cache_lv[pg], cache_ex[pg], f"{family} c{ratio} oob_finalize cache pg={pg}")
+        if ratio == 4:
+            _assert_bits_equal(idx_lv[pg], idx_ex[pg], f"{family} c{ratio} oob_finalize idx pg={pg}")
+
+    # Case 4: OOB group inside active_groups with unit=0 < live=2 pointing to a padded chunk (offsets 2..3 > live=2).
+    live = 2
+    d_live.fill_(live)
+    h_in = hidden_clean.clone()
+    h_in[live:].fill_(float("nan"))
+    meta_oob_grp = (
+        torch.tensor([1], dtype=torch.int32, device=dev),  # 1 poisoned OOB group at unit=0 < live=2
+        _pad([1], bucket, 0),                              # points to padded slot 1
+        _pad([0], bucket, 0),
+        _pad([0], bucket, 0),
+        _pad([c_high_slot], bucket, c_high_slot),
+        torch.tensor([2], dtype=torch.int32, device=dev),
+        _pad([0, 2, 3], bucket + 1, 3),
+        _pad([0, ratio - 1], bucket, 0),
+        _pad([0, 1], bucket, 0),
+    )
+    for pg in (0, 1, high_page):
+        cache_lv[pg].fill_(0x69)
+        cache_ex[pg].fill_(0x69)
+        if ratio == 4:
+            idx_lv[pg].fill_(0x69)
+            idx_ex[pg].fill_(0x69)
+    kv_lv, sc_lv = kv_init.clone(), sc_init.clone()
+    ikv_lv = ikv_init.clone() if ratio == 4 else None
+    isc_lv = isc_init.clone() if ratio == 4 else None
+    cnt_lv.launch(
+        h_in, *meta_oob_grp, cos_sin, w.joint_projection,
+        *_state_ptrs(cache_lv, kv_lv, sc_lv, idx_lv, ikv_lv, isc_lv),
+        sc_cnt_lv, d_live, scalars=(bucket, bucket, bucket),
+    )
+    torch.cuda.synchronize()
+    _assert_bits_equal(cache_lv[high_page], cache_ex[high_page], f"{family} c{ratio} oob_group cache untouched")
+    if ratio == 4:
+        _assert_bits_equal(idx_lv[high_page], idx_ex[high_page], f"{family} c{ratio} oob_group idx untouched")
+    _assert_bits_equal(kv_lv[1], kv_init[1], f"{family} c{ratio} oob_group slot1 untouched")
+
+
+class _QuantCLive:
+    def __init__(self, inner):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        a_ptr: cute.Pointer,
+        b_ptr: cute.Pointer,
+        sfa_ptr: cute.Pointer,
+        sfb_ptr: cute.Pointer,
+        c_ptr: cute.Pointer,
+        quant_c_values_ptr: cute.Pointer,
+        quant_c_scale_rows_ptr: cute.Pointer,
+        quant_c_scale_mma_ptr: cute.Pointer,
+        alpha_ptr: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        m: cutlass.Int32,
+        current_stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            a_ptr, b_ptr, sfa_ptr, sfb_ptr, c_ptr,
+            quant_c_values_ptr, quant_c_scale_rows_ptr, quant_c_scale_mma_ptr,
+            alpha_ptr, m, current_stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
+def _compile_quantize_c_pair(mma_tiler_mn: tuple[int, int], *, n: int = 256, k: int = 256, sm_count: int):
+    from b12x._lib.dense_gemm import _DenseGemmPolicy, _new_dense_gemm_launch
+    from b12x._lib.utils import current_cuda_stream, make_ptr
+    from b12x.integration.cuteafd import exportable_compilation
+
+    policy = _DenseGemmPolicy(
+        single_work_tile_per_cta=False,
+        direct_one_m_tile_scheduler=False,
+        use_m1_non_tma=False,
+        split_k_slices=1,
+        split_k_atomic_bf16=False,
+        large_m_unroll=False,
+    )
+    launch = _new_dense_gemm_launch(
+        n=n, k=k, l=1, c_l=1, a_major="k", b_major="k", c_major="n",
+        ab_dtype=cutlass.Float8E4M3FN, sf_dtype=cutlass.Float8E8M0FNU,
+        c_dtype=cutlass.BFloat16, alpha_dtype=cutlass.Float32,
+        sf_vec_size=32, mma_k=32, tile_k=128,
+        mma_tiler_mn=mma_tiler_mn, cluster_shape_mn=(1, 1),
+        policy=policy, sm_count=sm_count, sm_version="sm_120",
+        load_path="tma", swap_ab=False, sfb_k_reuse=False,
+        b_tile_major=False, quantize_c=True, alpha_is_one=True,
+    )
+
+    stream = current_cuda_stream()
+    dummy_ptrs = (
+        make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E8M0FNU, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E8M0FNU, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E4M3FN, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E8M0FNU, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E8M0FNU, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
+    )
+    dummy_live = make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4)
+    with exportable_compilation():
+        compiled_ex = cute.compile(launch, *dummy_ptrs, cutlass.Int32(1), stream)
+        compiled_lv = cute.compile(_QuantCLive(launch), *dummy_ptrs, dummy_live, cutlass.Int32(1), stream)
+    return compiled_ex, compiled_lv
+
+
+def _quantize_c_ptrs(a, b, sfa, sfb, c, qv, qsr, qsm, alpha):
+    import cutlass
+    import cutlass.cute as cute
+    from b12x._lib.utils import make_ptr
+
+    return (
+        make_ptr(cutlass.Float8E4M3FN, int(a.data_ptr()), cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E4M3FN, int(b.data_ptr()), cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E8M0FNU, int(sfa.data_ptr()), cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E8M0FNU, int(sfb.data_ptr()), cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.BFloat16, int(c.data_ptr()), cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E4M3FN, int(qv.data_ptr()), cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E8M0FNU, int(qsr.data_ptr()), cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float8E8M0FNU, int(qsm.data_ptr()), cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float32, int(alpha.data_ptr()), cute.AddressSpace.gmem, assumed_align=16),
+    )
+
+
+@pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")
+@pytest.mark.parametrize(("bucket", "mma_tiler_mn"), [(16, (16, 64)), (16, (32, 64)), (64, (16, 64))])
+def test_dense_gemm_quantize_c_live_rows_gpu(bucket: int, mma_tiler_mn: tuple[int, int]):
+    """Review #906 regression: DenseGemmKernel(quantize_c=True) bounds quant_row_valid (and scale stores)
+    by live_m when live_m cuts through an M tile, preserving bitwise parity on 0..live and untouched canaries
+    on live..bucket in quant_c_values, quant_c_scale_rows, and quant_c_scale_mma.
+    """
+    import cutlass
+    import cutlass.cute as cute
+    import torch
+    from b12x._lib.utils import current_cuda_stream, make_ptr
+    from b12x.gemm._shared.wo_mxfp8 import quantize_mxfp8_rows_torch
+
+    dev = torch.device("cuda")
+    sm_count = int(torch.cuda.get_device_properties(dev).multi_processor_count)
+    n, k = 256, 256
+    compiled_ex, compiled_lv = _compile_quantize_c_pair(mma_tiler_mn, n=n, k=k, sm_count=sm_count)
+    stream = current_cuda_stream()
+
+    gen = torch.Generator(device="cpu").manual_seed(3539062 + bucket + mma_tiler_mn[0])
+    a_bf16 = (torch.randn((bucket, k), generator=gen) * 0.5).bfloat16().to(dev)
+    b_bf16 = (torch.randn((n, k), generator=gen) * 0.5).bfloat16().to(dev)
+    a_clean = quantize_mxfp8_rows_torch(a_bf16)
+    b_q = quantize_mxfp8_rows_torch(b_bf16)
+    alpha = torch.ones((1,), dtype=torch.float32, device=dev)
+    d_live = torch.zeros((1,), dtype=torch.int32, device=dev)
+    live_ptr = make_ptr(cutlass.Int32, int(d_live.data_ptr()), cute.AddressSpace.gmem, assumed_align=4)
+
+    canary_v, canary_sr, canary_sm, canary_c = 0x5A, 0xA5, 0x3C, 0x77
+    for live in (0, 1, 5, 16):
+        d_live.fill_(live)
+        a_in = a_clean.values.clone()
+        sfa_in = a_clean.scale_mma.clone(memory_format=torch.preserve_format)
+        if live < bucket:
+            a_in.view(torch.uint8)[live:].fill_(0x7F)  # FP8 E4M3 NaN in inactive rows
+            sfa_u8 = sfa_in.view(torch.uint8)
+            for r in range(live, bucket):
+                sfa_u8[r % 32, r // 32, 0, :, :, 0] = 0xFF
+
+        c_lv_bf16 = torch.empty((bucket, n, 1), dtype=torch.bfloat16, device=dev)
+        c_lv_bf16.view(torch.uint8).fill_(canary_c)
+        qv_lv = torch.full((bucket, n), canary_v, dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+        qsr_lv = torch.full((bucket, n // 32), canary_sr, dtype=torch.uint8, device=dev).view(torch.float8_e8m0fnu)
+        qsm_lv_buf = torch.full((1, 1, n // 128, 32, 4, 4), canary_sm, dtype=torch.uint8, device=dev)
+        qsm_lv = qsm_lv_buf.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
+
+        compiled_lv(
+            *_quantize_c_ptrs(a_in, b_q.values, sfa_in, b_q.scale_mma, c_lv_bf16, qv_lv, qsr_lv, qsm_lv, alpha),
+            live_ptr,
+            cutlass.Int32(bucket),
+            stream,
+        )
+        if live > 0:
+            a_ex = quantize_mxfp8_rows_torch(a_bf16[:live])
+            c_ex_bf16 = torch.empty((live, n, 1), dtype=torch.bfloat16, device=dev)
+            c_ex_bf16.view(torch.uint8).fill_(canary_c)
+            qv_ex = torch.full((live, n), canary_v, dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+            qsr_ex = torch.full((live, n // 32), canary_sr, dtype=torch.uint8, device=dev).view(torch.float8_e8m0fnu)
+            qsm_ex_buf = torch.full((1, 1, n // 128, 32, 4, 4), canary_sm, dtype=torch.uint8, device=dev)
+            qsm_ex = qsm_ex_buf.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
+            compiled_ex(
+                *_quantize_c_ptrs(a_ex.values, b_q.values, a_ex.scale_mma, b_q.scale_mma, c_ex_bf16, qv_ex, qsr_ex, qsm_ex, alpha),
+                cutlass.Int32(live),
+                stream,
+            )
+        torch.cuda.synchronize()
+
+        tag = f"quantize_c bucket={bucket} tile={mma_tiler_mn} live={live}"
+        if live > 0:
+            _assert_bits_equal(qv_lv[:live], qv_ex[:live], f"{tag} values[:live]")
+            _assert_bits_equal(qsr_lv[:live], qsr_ex[:live], f"{tag} scale_rows[:live]")
+            _assert_bits_equal(
+                qsm_lv_buf[0, 0, :, :live, 0, :],
+                qsm_ex_buf[0, 0, :, :live, 0, :],
+                f"{tag} scale_mma[:live]",
+            )
+            assert not bool((qv_lv[:live].view(torch.uint8) == canary_v).all()), f"{tag}: active values unchanged"
+            assert not bool((qsr_lv[:live].view(torch.uint8) == canary_sr).all()), f"{tag}: active scale_rows unchanged"
+            assert not bool((qsm_lv_buf[0, 0, :, :live, 0, :] == canary_sm).all()), f"{tag}: active scale_mma unchanged"
+        if live < bucket:
+            assert bool((qv_lv[live:].view(torch.uint8) == canary_v).all()), (
+                f"{tag}: inactive quant_c_values rows {live}..{bucket} were overwritten"
+            )
+            assert bool((qsr_lv[live:].view(torch.uint8) == canary_sr).all()), (
+                f"{tag}: inactive quant_c_scale_rows rows {live}..{bucket} were overwritten"
+            )
+        assert bool((qsm_lv_buf[0, 0, :, live:, 0, :] == canary_sm).all()), (
+            f"{tag}: inactive quant_c_scale_mma rows {live}..32 were overwritten"
+        )
+        assert bool((qsm_lv_buf[0, 0, :, :, 1:, :] == canary_sm).all()), (
+            f"{tag}: unused quant_c_scale_mma sub-groups 1..3 were overwritten"
+        )
+        assert bool((c_lv_bf16.view(torch.uint8) == canary_c).all()), f"{tag}: unused C buffer was touched"
+
+
+@pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")
 @pytest.mark.parametrize(("family", "bucket"), [("flash", 8), ("flash", 64), ("pro", 8), ("pro", 64)])
 def test_dsv4_index_topk_decode_live_rows_gpu(family: str, bucket: int):
     """Fused (m8) and tiled (m64) index top-k decode: bitwise parity, poisoned tails, clamping/NULL, and >2 GiB big-pid."""
@@ -2049,18 +2491,20 @@ def test_dsv4_live_rows_gpu_sanitizer_sweep():
         p_cdec128.launch(x_in, cpos128_in, cseq_in, cslot128_in, cs, cw128.joint_projection,
                          cw128.main_ape, cw128.main_norm, c128_pool, kv128_st, sc128_st,
                          big_sc, d_live, scalars=(bucket,))
-        # Continuation C4 & C128 with start=ratio-1 (reads 0..ratio-2 from carry state, ratio-1 from row 0).
+        # Continuation C4 & C128 with zero-length leading chunk ([0, live]) when live > 0 (exercises active_sequences > live).
         ag = torch.tensor([1 if live > 0 else bucket], dtype=torch.int32, device=dev)
-        aseq = torch.tensor([1 if live > 0 else bucket], dtype=torch.int32, device=dev)
+        aseq = torch.tensor([2 if live > 0 else bucket], dtype=torch.int32, device=dev)
         z_b = torch.zeros((bucket,), dtype=torch.int32, device=dev)
-        st4 = torch.full((bucket,), 3, dtype=torch.int32, device=dev)
-        st128 = torch.full((bucket,), 127, dtype=torch.int32, device=dev)
-        offs = torch.tensor([0, max(live, 1)] + [max(live, 1)] * (bucket - 1), dtype=torch.int32, device=dev)
-        p_ccnt4.launch(x_in, ag, z_b, z_b, z_b, z_b, aseq, offs, st4, z_b, cs, cw4.joint_projection,
+        g_seq = torch.tensor([1] + [0] * (bucket - 1), dtype=torch.int32, device=dev)
+        st4 = torch.tensor([2, 3] + [3] * (bucket - 2), dtype=torch.int32, device=dev)
+        st128 = torch.tensor([2, 127] + [127] * (bucket - 2), dtype=torch.int32, device=dev)
+        s_ids = torch.tensor([0, 1] + [0] * (bucket - 2), dtype=torch.int32, device=dev)
+        offs = torch.tensor([0, 0, max(live, 1)] + [max(live, 1)] * (bucket - 2), dtype=torch.int32, device=dev)
+        p_ccnt4.launch(x_in, ag, g_seq, z_b, z_b, z_b, aseq, offs, st4, s_ids, cs, cw4.joint_projection,
                        cw4.main_ape, cw4.main_norm, c4_pool, kv4_st, sc4_st,
                        cw4.index_ape, cw4.index_norm, idx_pool, ikv4_st, isc4_st,
                        big_sc, d_live, scalars=(bucket, bucket, bucket))
-        p_ccnt128.launch(x_in, ag, z_b, z_b, z_b, z_b, aseq, offs, st128, z_b, cs, cw128.joint_projection,
+        p_ccnt128.launch(x_in, ag, g_seq, z_b, z_b, z_b, aseq, offs, st128, s_ids, cs, cw128.joint_projection,
                          cw128.main_ape, cw128.main_norm, c128_pool, kv128_st, sc128_st,
                          big_sc, d_live, scalars=(bucket, bucket, bucket))
         p_tkf.launch(iq_o[:8], hw_o[:8], idx_pool, itbl_in[:8], ilen_in[:8], tk_o[:8], sc_tkf, d_live,
@@ -2085,4 +2529,30 @@ def test_dsv4_live_rows_gpu_sanitizer_sweep():
         wire = torch.empty((bucket, row_bytes), dtype=torch.uint8, device=dev)
         p_qnt.launch(x_in, wire, wire[:, h:], dummy_mma, d_live,
                      scalars=(bucket, ffn.expert_input_quant_grid(h, bucket, sm_count)))
+        torch.cuda.synchronize()
+
+    # Also sweep DenseGemmKernel(quantize_c=True) live path under compute-sanitizer (bucket=64, live=0 and mid-tile live=5).
+    import cutlass
+    import cutlass.cute as cute
+    from b12x._lib.utils import current_cuda_stream, make_ptr
+    from b12x.gemm._shared.wo_mxfp8 import quantize_mxfp8_rows_torch
+
+    _, qc_lv = _compile_quantize_c_pair((16, 64), n=256, k=256, sm_count=sm_count)
+    qc_stream = current_cuda_stream()
+    qc_a = quantize_mxfp8_rows_torch((torch.randn((bucket, 256), generator=gen) * 0.5).bfloat16().to(dev))
+    qc_b = quantize_mxfp8_rows_torch((torch.randn((256, 256), generator=gen) * 0.5).bfloat16().to(dev))
+    qc_alpha = torch.ones((1,), dtype=torch.float32, device=dev)
+    qc_c = torch.empty((bucket, 256, 1), dtype=torch.bfloat16, device=dev)
+    qc_v = torch.empty((bucket, 256), dtype=torch.float8_e4m3fn, device=dev)
+    qc_sr = torch.empty((bucket, 8), dtype=torch.float8_e8m0fnu, device=dev)
+    qc_sm = torch.empty((32, 4, 1, 4, 2, 1), dtype=torch.float8_e8m0fnu, device=dev)
+    qc_live_ptr = make_ptr(cutlass.Int32, int(d_live.data_ptr()), cute.AddressSpace.gmem, assumed_align=4)
+    for live in (0, 5):
+        d_live.fill_(live)
+        qc_lv(
+            *_quantize_c_ptrs(qc_a.values, qc_b.values, qc_a.scale_mma, qc_b.scale_mma, qc_c, qc_v, qc_sr, qc_sm, qc_alpha),
+            qc_live_ptr,
+            cutlass.Int32(bucket),
+            qc_stream,
+        )
         torch.cuda.synchronize()

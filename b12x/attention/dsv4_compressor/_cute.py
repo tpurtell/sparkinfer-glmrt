@@ -326,6 +326,20 @@ class DSV4CompressorPool(_Head):
                             chunk_offset = _ld(a5, seq_slot)
                             chunk_start = _ld(a6, seq_slot)
                             prev_valid = Int32(group_start > Int32(0))
+                            if const_expr(live_rows_ptr is not None):
+                                chunk_end = _ld(a5, seq_slot + Int32(1))
+                                max_prow = (
+                                    chunk_offset
+                                    + group_start
+                                    + Int32(self.ratio - 1)
+                                    - chunk_start
+                                )
+                                active = Int32(
+                                    (chunk_offset >= Int32(0))
+                                    & (chunk_end >= chunk_offset)
+                                    & (chunk_end <= live)
+                                    & (max_prow < chunk_end)
+                                )
         if (active != Int32(0)) & (emits != Int32(0)) & (sequence >= Int64(0)):
             self._emit(projection, cos_sin, ape, norm, cache, kv_state, score_state, sums, tidx,
                        sequence, group_start, rope_position, slot, chunk_offset, chunk_start,
@@ -565,7 +579,7 @@ class DSV4CompressorFinalize(_Head):
         seq_slot = Int32(cute.arch.block_idx()[0])
         if const_expr(live_rows_ptr is not None):
             live = load_live_rows(rows_cap, live_rows_ptr)
-            if (live == Int32(0)) | (seq_slot >= live):
+            if live == Int32(0):
                 exit_thread()
         state_row = Int32(cute.arch.block_idx()[1])
         tidx = Int32(cute.arch.thread_idx()[0])
@@ -574,6 +588,13 @@ class DSV4CompressorFinalize(_Head):
             if sequence >= Int64(0):
                 chunk_offset = _ld(sequence_offsets, seq_slot)
                 chunk_end = _ld(sequence_offsets, seq_slot + Int32(1))
+                if const_expr(live_rows_ptr is not None):
+                    if (
+                        (chunk_offset < Int32(0))
+                        | (chunk_end < chunk_offset)
+                        | (chunk_end > live)
+                    ):
+                        exit_thread()
                 chunk_start = Int32(0)
                 if const_expr(self.mode == "continuation"):
                     chunk_start = _ld(sequence_start_positions, seq_slot)
