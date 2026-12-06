@@ -1629,13 +1629,18 @@ class _Hy4SinkGateUvCoalescedMma:
         rows: Int32,
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
+        live_rows_max: Int32 | None = None,
     ):
         if cutlass.const_expr(live_rows_ptr is None):
             self.kernel(attn, w_uv, gate, lse, sink, out, rows).launch(
                 grid=(self.n_tiles, self.heads, 1), block=(self.num_threads, 1, 1), stream=stream
             )
-        else:
+        elif cutlass.const_expr(live_rows_max is None):
             self.kernel(attn, w_uv, gate, lse, sink, out, rows, live_rows_ptr).launch(
+                grid=(self.n_tiles, self.heads, 1), block=(self.num_threads, 1, 1), stream=stream
+            )
+        else:
+            self.kernel(attn, w_uv, gate, lse, sink, out, rows, live_rows_ptr, live_rows_max).launch(
                 grid=(self.n_tiles, self.heads, 1), block=(self.num_threads, 1, 1), stream=stream
             )
 
@@ -1664,11 +1669,15 @@ class _Hy4SinkGateUvCoalescedMma:
         out: cute.Pointer,
         rows: Int32,
         live_rows_ptr: cute.Pointer | None = None,
+        live_rows_max: Int32 | None = None,
     ):
         eff_rows = load_live_rows(rows, live_rows_ptr) if cutlass.const_expr(live_rows_ptr is not None) else rows
         if cutlass.const_expr(live_rows_ptr is not None):
             if eff_rows <= Int32(0):
                 exit_thread()
+            if cutlass.const_expr(live_rows_max is not None):
+                if eff_rows > live_rows_max:
+                    exit_thread()
         n_tile = Int32(cute.arch.block_idx()[0])
         head = Int64(cute.arch.block_idx()[1])
         tid = Int32(cute.arch.thread_idx()[0])
@@ -1879,6 +1888,7 @@ class _Hy4SinkGateUvMmaFused:
         rows: Int32,
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
+        live_rows_min: Int32 | None = None,
     ):
         a_t = cute.make_tensor(attn, cute.make_layout((rows, self.k, self.heads), stride=(self.a_row, 1, self.a_batch)))
         w_t = cute.make_tensor(w_uv, cute.make_layout((self.n, self.k, self.heads), stride=(self.k, 1, self.n * self.k)))
@@ -1900,10 +1910,15 @@ class _Hy4SinkGateUvMmaFused:
                 tma_tensor_a, tma_tensor_b, gate, lse, sink, o_t,
                 tma_a, tma_b, s_a, s_b, tiled_mma, storage, rows,
             ).launch(grid=(grid_m, self.n_tiles, self.heads), block=[self.num_threads, 1, 1], stream=stream, min_blocks_per_mp=1)
-        else:
+        elif cutlass.const_expr(live_rows_min is None):
             self.kernel(
                 tma_tensor_a, tma_tensor_b, gate, lse, sink, o_t,
                 tma_a, tma_b, s_a, s_b, tiled_mma, storage, rows, live_rows_ptr,
+            ).launch(grid=(grid_m, self.n_tiles, self.heads), block=[self.num_threads, 1, 1], stream=stream, min_blocks_per_mp=1)
+        else:
+            self.kernel(
+                tma_tensor_a, tma_tensor_b, gate, lse, sink, o_t,
+                tma_a, tma_b, s_a, s_b, tiled_mma, storage, rows, live_rows_ptr, live_rows_min,
             ).launch(grid=(grid_m, self.n_tiles, self.heads), block=[self.num_threads, 1, 1], stream=stream, min_blocks_per_mp=1)
 
     @cute.jit
@@ -1937,11 +1952,15 @@ class _Hy4SinkGateUvMmaFused:
         SharedStorage: cutlass.Constexpr,
         num_tokens: Int32,
         live_rows_ptr: cute.Pointer | None = None,
+        live_rows_min: Int32 | None = None,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         m_tile, n_tile, batch = cute.arch.block_idx()
         eff_tokens = load_live_rows(num_tokens, live_rows_ptr) if cutlass.const_expr(live_rows_ptr is not None) else num_tokens
         if cutlass.const_expr(live_rows_ptr is not None):
+            if cutlass.const_expr(live_rows_min is not None):
+                if eff_tokens < live_rows_min:
+                    exit_thread()
             if Int32(m_tile) * Int32(self.tile_m) >= eff_tokens:
                 exit_thread()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
@@ -2075,14 +2094,39 @@ class _Hy4Tp1SinkGateUv:
         # Use one uniform 2-way K-split m16n8k16 MMA reduction order across all
         # decode/verify widths (rows 1..64) so decode and verify match bitwise.
         if rows > Int32(0):
-            if rows <= Int32(16):
-                self.mma16._launch(attn, w_uv, gate, lse, sink, out, rows, stream, live_rows_ptr=live_rows_ptr)
-            elif rows <= Int32(32):
-                self.mma32._launch(attn, w_uv, gate, lse, sink, out, rows, stream, live_rows_ptr=live_rows_ptr)
-            elif rows <= Int32(64):
-                self.mma64._launch(attn, w_uv, gate, lse, sink, out, rows, stream, live_rows_ptr=live_rows_ptr)
+            if cutlass.const_expr(live_rows_ptr is None):
+                if rows <= Int32(16):
+                    self.mma16._launch(attn, w_uv, gate, lse, sink, out, rows, stream)
+                elif rows <= Int32(32):
+                    self.mma32._launch(attn, w_uv, gate, lse, sink, out, rows, stream)
+                elif rows <= Int32(64):
+                    self.mma64._launch(attn, w_uv, gate, lse, sink, out, rows, stream)
+                else:
+                    self.mma_prefill._launch(attn, w_uv, gate, lse, sink, out, rows, stream)
             else:
-                self.mma_prefill._launch(attn, w_uv, gate, lse, sink, out, rows, stream, live_rows_ptr=live_rows_ptr)
+                if rows <= Int32(16):
+                    self.mma16._launch(attn, w_uv, gate, lse, sink, out, rows, stream, live_rows_ptr=live_rows_ptr)
+                elif rows <= Int32(32):
+                    self.mma32._launch(attn, w_uv, gate, lse, sink, out, rows, stream, live_rows_ptr=live_rows_ptr)
+                else:
+                    # Single call site for mma64 so CuTe DSL emits it once: serves
+                    # buckets 33..64 directly, and for buckets > 64 pairs with
+                    # mma_prefill via disjoint device-side live_rows guards
+                    # (mma64: 1..64, mma_prefill: >=65) to preserve exact-row bitwise parity.
+                    run_prefill = Int32(0)
+                    mma64_max_live = rows
+                    if rows > Int32(64):
+                        run_prefill = Int32(1)
+                        mma64_max_live = Int32(64)
+                    self.mma64._launch(
+                        attn, w_uv, gate, lse, sink, out, rows, stream,
+                        live_rows_ptr=live_rows_ptr, live_rows_max=mma64_max_live,
+                    )
+                    if run_prefill != Int32(0):
+                        self.mma_prefill._launch(
+                            attn, w_uv, gate, lse, sink, out, rows, stream,
+                            live_rows_ptr=live_rows_ptr, live_rows_min=Int32(65),
+                        )
 
     @cute.jit
     def __call__(

@@ -798,7 +798,7 @@ def test_hy4_ihc_live_rows_gpu_bitwise_and_clamping():
                     if h == 6144:
                         assert torch.isnan(col_h[live:].float()).all()
 
-    # 2. ihc_norm_post_pre & ihc_norm_post (H=3072)
+    # 2. ihc_norm_post_pre & ihc_norm_post (H=3072) across ALL dispatch boundaries (1 / 2 / 3..6 / 7+ / >64)
     h = 3072
     npp_ex = compile_hy4_ihc_norm_post_pre_aot(HY4_FLASH_IHC, live_rows=False)
     npp_lv = compile_hy4_ihc_norm_post_pre_aot(HY4_FLASH_IHC, live_rows=True)
@@ -811,7 +811,13 @@ def test_hy4_ihc_live_rows_gpu_bitwise_and_clamping():
     norm = (0.5 + torch.rand((h,), generator=gen)).bfloat16().to(dev)
     dnw = (0.5 + torch.rand((h,), generator=gen)).bfloat16().to(dev)
 
-    for bucket, lives in ((16, (0, 1, 5, 7, 16)), (80, (0, 1, 17, 80))):
+    for bucket, lives in (
+        (4, (0, 1, 2, 3, 4)),
+        (8, (0, 1, 2, 3, 5, 6, 7, 8)),
+        (16, (0, 1, 2, 3, 5, 6, 7, 16)),
+        (64, (0, 1, 2, 3, 5, 6, 7, 16, 64)),
+        (80, (0, 1, 2, 6, 7, 17, 64, 80)),
+    ):
         r_c = (torch.randn((bucket, 4, h), generator=gen) * 0.5).bfloat16().to(dev)
         d_c = (torch.randn((bucket, h), generator=gen) * 0.5).bfloat16().to(dev)
         pp_c = (0.5 + torch.rand((bucket, 4), generator=gen)).float().to(dev)
@@ -834,24 +840,16 @@ def test_hy4_ihc_live_rows_gpu_bitwise_and_clamping():
             torch.cuda.synchronize()
 
             if live > 0:
-                # norm_post matches non-live bitwise for all live counts!
                 r_np_rf = torch.empty((live, 4, h), dtype=torch.bfloat16, device=dev)
                 np_ex.launch(d_c[:live], dnw, r_c[:live], pp_c[:live], r_np_rf, scalars=(live,))
-                # norm_post_pre_live uses uniform 12-warp RMSNorm across all buckets (strict spec==decode invariance):
-                # matches exact-bucket live launch bitwise for ALL live >= 1, AND matches non-live bitwise for live >= 7!
                 r_npp_rf = torch.empty((live, 4, h), dtype=torch.bfloat16, device=dev)
                 p_npp_rf = torch.empty((live, 4), dtype=torch.float32, device=dev)
                 y_npp_rf = torch.empty((live, h), dtype=torch.bfloat16, device=dev)
                 sc_rf = torch.empty((live, h), dtype=torch.bfloat16, device=dev)
-                if live >= 7:
-                    npp_ex.launch(d_c[:live], dnw, r_c[:live], pp_c[:live], fn, scale, base, norm, r_npp_rf, p_npp_rf, y_npp_rf, sc_rf, scalars=(live,))
-                else:
-                    npp_lv.launch(
-                        d_c[:live], dnw, r_c[:live], pp_c[:live], fn, scale, base, norm,
-                        r_npp_rf, p_npp_rf, y_npp_rf, sc_rf,
-                        torch.tensor([live], dtype=torch.uint32, device=dev),
-                        scalars=(live,),
-                    )
+                npp_ex.launch(
+                    d_c[:live], dnw, r_c[:live], pp_c[:live], fn, scale, base, norm,
+                    r_npp_rf, p_npp_rf, y_npp_rf, sc_rf, scalars=(live,),
+                )
                 torch.cuda.synchronize()
                 _assert_bits_equal(r_np[:live], r_np_rf, f"ihc_norm_post b={bucket} live={live}")
                 _assert_bits_equal(r_npp[:live], r_npp_rf, f"ihc_norm_post_pre r b={bucket} live={live}")
@@ -861,6 +859,81 @@ def test_hy4_ihc_live_rows_gpu_bitwise_and_clamping():
                 assert torch.isnan(r_np[live:].float()).all()
                 assert torch.isnan(r_npp[live:].float()).all() and torch.isnan(p_npp[live:]).all() and torch.isnan(y_npp[live:].float()).all()
                 assert torch.isnan(sc[live:].float()).all()
+
+    # 2b. Non-vacuous adversarial BF16 rounding-midpoint test across 1 / 2 / 3..6 / 7+ boundaries:
+    # x[0]=4096.0 + x[1]=x1 puts warp-0 sum in [2^24, 2^25) (ULP=2.0, even tie-to-0 at 1.0) while
+    # warps 1..11 hold 0.0625 (warp sum = 1.0 exact): eff=7 swallows all 11 warps (+0), eff=3..6
+    # accumulates +8, eff=1 accumulates +10, eff=2 accumulates +12. Placing 248 tiny (x, w) BF16
+    # pairs (~1e-4, zero effect on sum-of-squares) nearest to BF16 half-ULP midpoints in cols 8..255
+    # forces all 4 exact non-live groupings (1, 2, 3..6, 7+) to produce 4 distinct BF16 outputs!
+    adv_b = 16
+    xs_cand = torch.tensor(
+        [0x3880 + m for m in range(128)], dtype=torch.uint16
+    ).view(torch.bfloat16).float()
+    ws_cand = torch.tensor(
+        [0x3F80 + m for m in range(128)], dtype=torch.uint16
+    ).view(torch.bfloat16).float()
+    group_sigs: dict[int, list[bytes]] = {L: [] for L in (1, 2, 3, 7)}
+    for x1_val in (792.0, 1536.0, 1776.0, 2912.0):
+        adv_d = torch.zeros((adv_b, h), dtype=torch.bfloat16, device=dev)
+        row0 = torch.full((h,), 0.0625, dtype=torch.bfloat16)
+        row0[0] = 4096.0
+        row0[1] = x1_val
+        row0[2:256] = 0.0
+        inv_est = torch.rsqrt(torch.tensor((4096.0 * 4096.0 + x1_val * x1_val) / float(h) + HY4_FLASH_IHC.rms_eps, dtype=torch.float32))
+        prod_u32 = ((xs_cand[:, None] * inv_est) * ws_cand[None, :]).view(torch.int32)
+        low16 = prod_u32 & 0xFFFF
+        dist = (low16 - 0x8000).abs().reshape(-1)
+        top = torch.argsort(dist)[:248]
+        row0[8:256] = xs_cand[top // 128].bfloat16()
+        adv_dnw = torch.ones((h,), dtype=torch.bfloat16)
+        adv_dnw[8:256] = ws_cand[top % 128].bfloat16()
+        adv_dnw = adv_dnw.to(dev)
+        adv_d[0] = row0.to(dev)
+        adv_d[1:] = (torch.randn((adv_b - 1, h), generator=gen) * 0.5).bfloat16().to(dev)
+        adv_r = torch.zeros((adv_b, 4, h), dtype=torch.bfloat16, device=dev)
+        adv_pp = torch.ones((adv_b, 4), dtype=torch.float32, device=dev)
+        exact_refs_adv = {}
+        for L in (1, 2, 3, 5, 6, 7):
+            rr = torch.empty((L, 4, h), dtype=torch.bfloat16, device=dev)
+            pr = torch.empty((L, 4), dtype=torch.float32, device=dev)
+            yr = torch.empty((L, h), dtype=torch.bfloat16, device=dev)
+            sr = torch.empty((L, h), dtype=torch.bfloat16, device=dev)
+            npp_ex.launch(adv_d[:L], adv_dnw, adv_r[:L], adv_pp[:L], fn, scale, base, norm, rr, pr, yr, sr, scalars=(L,))
+            torch.cuda.synchronize()
+            exact_refs_adv[L] = (rr, pr, yr)
+        for L in (1, 2, 3, 7):
+            group_sigs[L].append(exact_refs_adv[L][0][0, 0].view(torch.uint16).cpu().numpy().tobytes())
+        for bucket in (4, 8, 16, 64, 80):
+            d_pad = torch.cat([adv_d, torch.zeros((max(0, bucket - adv_b), h), dtype=torch.bfloat16, device=dev)], dim=0)[:bucket]
+            r_pad = torch.zeros((bucket, 4, h), dtype=torch.bfloat16, device=dev)
+            pp_pad = torch.ones((bucket, 4), dtype=torch.float32, device=dev)
+            for L in (1, 2, 3, 5, 6, 7):
+                if L > bucket:
+                    continue
+                d_live.fill_(L)
+                d_in, r_in, pp_in = d_pad.clone(), r_pad.clone(), pp_pad.clone()
+                if L < bucket:
+                    d_in[L:].fill_(float("nan"))
+                    r_in[L:].fill_(float("nan"))
+                    pp_in[L:].fill_(float("nan"))
+                rr_lv = torch.full((bucket, 4, h), float("nan"), dtype=torch.bfloat16, device=dev)
+                pr_lv = torch.full((bucket, 4), float("nan"), dtype=torch.float32, device=dev)
+                yr_lv = torch.full((bucket, h), float("nan"), dtype=torch.bfloat16, device=dev)
+                sc_lv = torch.full((bucket, h), float("nan"), dtype=torch.bfloat16, device=dev)
+                npp_lv.launch(d_in, adv_dnw, r_in, pp_in, fn, scale, base, norm, rr_lv, pr_lv, yr_lv, sc_lv, d_live, scalars=(bucket,))
+                torch.cuda.synchronize()
+                rr_ex, pr_ex, yr_ex = exact_refs_adv[L]
+                _assert_bits_equal(rr_lv[:L], rr_ex, f"adv({x1_val}) ihc_norm_post_pre r b={bucket} live={L}")
+                _assert_bits_equal(pr_lv[:L], pr_ex, f"adv({x1_val}) ihc_norm_post_pre post b={bucket} live={L}")
+                _assert_bits_equal(yr_lv[:L], yr_ex, f"adv({x1_val}) ihc_norm_post_pre y b={bucket} live={L}")
+                if L < bucket:
+                    assert torch.isnan(rr_lv[L:].float()).all() and torch.isnan(pr_lv[L:]).all() and torch.isnan(yr_lv[L:].float()).all()
+                    assert torch.isnan(sc_lv[L:].float()).all()
+    distinct_groups = {tuple(group_sigs[L]) for L in (1, 2, 3, 7)}
+    assert len(distinct_groups) == 4, (
+        f"adversarial RMSNorm midpoint test must distinguish all 4 non-live groupings (1/2/3..6/7+), got {len(distinct_groups)}"
+    )
 
     # Clamping (> bucket, negative, NULL) on ihc_norm_post
     r_c = (torch.randn((16, 4, h), generator=gen) * 0.5).bfloat16().to(dev)
@@ -1004,15 +1077,10 @@ def test_hy4_ihc_live_rows_pdl_producer_ordering_gpu():
         p_npp_rf = torch.empty((target, 4), dtype=torch.float32, device=dev)
         y_npp_rf = torch.empty((target, h), dtype=torch.bfloat16, device=dev)
         sc_rf = torch.empty((target, h), dtype=torch.bfloat16, device=dev)
-        if target >= 7:
-            npp_ex.launch(d_clean[:target], dnw, r_clean[:target], pp_clean[:target], fn, scale, base, norm, r_npp_rf, p_npp_rf, y_npp_rf, sc_rf, scalars=(target,))
-        else:
-            npp_lv.launch(
-                d_clean[:target], dnw, r_clean[:target], pp_clean[:target], fn, scale, base, norm,
-                r_npp_rf, p_npp_rf, y_npp_rf, sc_rf,
-                torch.tensor([target], dtype=torch.uint32, device=dev),
-                scalars=(target,),
-            )
+        npp_ex.launch(
+            d_clean[:target], dnw, r_clean[:target], pp_clean[:target], fn, scale, base, norm,
+            r_npp_rf, p_npp_rf, y_npp_rf, sc_rf, scalars=(target,),
+        )
 
         r_np_rf = torch.empty((target, 4, h), dtype=torch.bfloat16, device=dev)
         np_ex.launch(d_clean[:target], dnw, r_clean[:target], pp_clean[:target], r_np_rf, scalars=(target,))
@@ -1443,8 +1511,8 @@ def test_hy4_mla_prep_and_uv_live_rows_gpu_bitwise_and_clamping():
     # 2. q_absorb & sink_gate_uv across fast (h16/h32/h64) buckets (16, 32, 64, AND DFly2 80 > 64) + fallback (h64)
     for g, buckets_lives in (
         (Hy4MlaGeometry(heads=16, window_size=None, kv_cache="bf16"), ((16, (0, 1, 5, 16)),)),
-        (Hy4MlaGeometry(heads=32, window_size=None, kv_cache="bf16"), ((16, (0, 1, 5, 16)), (32, (0, 1, 17, 32)), (64, (0, 1, 33, 64)), (80, (0, 1, 17, 65, 80)))),
-        (Hy4MlaGeometry(heads=64, q_lora_rank=2048, window_size=None, kv_cache="bf16"), ((16, (0, 1, 5, 16)),)),
+        (Hy4MlaGeometry(heads=32, window_size=None, kv_cache="bf16"), ((16, (0, 1, 5, 16)), (32, (0, 1, 17, 32)), (64, (0, 1, 33, 64)), (80, (0, 1, 7, 16, 64, 65, 80)))),
+        (Hy4MlaGeometry(heads=64, q_lora_rank=2048, window_size=None, kv_cache="bf16"), ((16, (0, 1, 5, 16)), (80, (0, 1, 64, 65, 80)))),
         (Hy4MlaGeometry(heads=64, q_lora_rank=1024, window_size=None, kv_cache="bf16"), ((16, (0, 1, 5, 16)),)),
     ):
         qa_ex = compile_hy4_mla_q_absorb_aot(g, live_rows=False)
@@ -1479,17 +1547,70 @@ def test_hy4_mla_prep_and_uv_live_rows_gpu_bitwise_and_clamping():
                     qa_ex.launch(q_raw_c[:live], w_uk, pos_b[:live], inv_freq, q_rf, scalars=(live,))
                     sg_ex.launch(attn_c[:live], w_uv, gate_c[:live], lse_c[:live], sink, uv_rf, scalars=(live,))
                     torch.cuda.synchronize()
-                    # Note: coalesced MMA (rows<=64) is uniform across 1..64; prefill TMA (b=80 > 64) matches exact b=80/live when live>64,
-                    # and within exact FP32 rounding for live<=64 vs coalesced MMA (or exact vs prefill live=b).
-                    if b <= 64 or live > 64 or g.q_lora_rank == 1024 and g.heads == 64:
-                        _assert_bits_equal(q_out[:live], q_rf, f"q_absorb h={g.heads} b={b} live={live}")
-                        _assert_bits_equal(uv_out[:live], uv_rf, f"sink_gate_uv h={g.heads} b={b} live={live}")
-                    else:
-                        assert (q_out[:live].float() - q_rf.float()).abs().max().item() <= 0.02
-                        assert (uv_out[:live].float() - uv_rf.float()).abs().max().item() <= 0.02
+                    _assert_bits_equal(q_out[:live], q_rf, f"q_absorb h={g.heads} b={b} live={live}")
+                    _assert_bits_equal(uv_out[:live], uv_rf, f"sink_gate_uv h={g.heads} b={b} live={live}")
                 if live < b:
                     assert torch.isnan(q_out[live:].float()).all(), f"q_absorb tail touched h={g.heads} b={b} live={live}"
                     assert torch.isnan(uv_out[live:].float()).all(), f"sink_gate_uv tail touched h={g.heads} b={b} live={live}"
+
+    # 2b. Non-vacuous adversarial 64-row boundary test for sink_gate_uv (bucket=80, live in {1, 7, 16, 64, 65, 80}):
+    # Large opposing K-halves (even 64-K tiles positive, odd 64-K tiles negative, plus small perturbations)
+    # force coalesced 2-way K-split (rows<=64) and TMA sequential prefill (rows>64) to differ in BF16 bits,
+    # proving the disjoint guard across the 64-row boundary is non-vacuously tested bitwise 0.0!
+    g_adv = Hy4MlaGeometry(heads=32, window_size=None, kv_cache="bf16")
+    sg_ex_adv = compile_hy4_mla_sink_gate_uv_aot(g_adv, live_rows=False)
+    sg_lv_adv = compile_hy4_mla_sink_gate_uv_aot(g_adv, live_rows=True)
+    b_adv = 80
+    attn_adv = (torch.randn((b_adv, 32, 512), generator=gen) * 0.25).float()
+    w_uv_adv = (torch.randn((32, 256, 512), generator=gen) * 0.25).float()
+    for kt in range(8):
+        sign = 1.0 if (kt % 2 == 0) else -1.0
+        attn_adv[:, :, kt * 64 : (kt + 1) * 64] += sign * 16.0
+        w_uv_adv[:, :, kt * 64 : (kt + 1) * 64] += 16.0
+    attn_adv = attn_adv.bfloat16().to(dev)
+    w_uv_adv = w_uv_adv.bfloat16().to(dev)
+    gate_adv = torch.zeros((b_adv, 32, 256), dtype=torch.bfloat16, device=dev)
+    lse_adv = torch.full((b_adv, 32), 4.0, dtype=torch.float32, device=dev)
+    sink_adv = torch.zeros((32,), dtype=torch.float32, device=dev)
+    ref64 = torch.empty((64, 32, 256), dtype=torch.bfloat16, device=dev)
+    ref65 = torch.empty((65, 32, 256), dtype=torch.bfloat16, device=dev)
+    sg_ex_adv.launch(attn_adv[:64], w_uv_adv, gate_adv[:64], lse_adv[:64], sink_adv, ref64, scalars=(64,))
+    sg_ex_adv.launch(attn_adv[:65], w_uv_adv, gate_adv[:65], lse_adv[:65], sink_adv, ref65, scalars=(65,))
+    torch.cuda.synchronize()
+    assert not torch.equal(ref64[0].view(torch.uint16), ref65[0].view(torch.uint16)), (
+        "adversarial 64-row boundary test is vacuous: non-live rows=64 and rows=65 produced identical BF16 bits"
+    )
+    for live in (0, 1, 7, 16, 64, 65, 80):
+        d_live.fill_(live)
+        at_in = attn_adv.clone()
+        gt_in = gate_adv.clone()
+        ls_in = lse_adv.clone()
+        if live < b_adv:
+            at_in[live:].fill_(float("nan"))
+            gt_in[live:].fill_(float("nan"))
+            ls_in[live:].fill_(float("nan"))
+        uv_out = torch.full((b_adv, 32, 256), float("nan"), dtype=torch.bfloat16, device=dev)
+        sg_lv_adv.launch(at_in, w_uv_adv, gt_in, ls_in, sink_adv, uv_out, d_live, scalars=(b_adv,))
+        torch.cuda.synchronize()
+        if live > 0:
+            uv_rf = torch.empty((live, 32, 256), dtype=torch.bfloat16, device=dev)
+            sg_ex_adv.launch(attn_adv[:live], w_uv_adv, gate_adv[:live], lse_adv[:live], sink_adv, uv_rf, scalars=(live,))
+            torch.cuda.synchronize()
+            _assert_bits_equal(uv_out[:live], uv_rf, f"adv sink_gate_uv b=80 live={live}")
+        if live < b_adv:
+            assert torch.isnan(uv_out[live:].float()).all(), f"adv sink_gate_uv tail touched b=80 live={live}"
+    # Clamping at bucket=80 (> bucket -> 80 prefill, NULL -> 80 prefill, negative -> 0)
+    ref80 = torch.empty((b_adv, 32, 256), dtype=torch.bfloat16, device=dev)
+    sg_ex_adv.launch(attn_adv, w_uv_adv, gate_adv, lse_adv, sink_adv, ref80, scalars=(b_adv,))
+    for label, ptr_arg in (("gt", torch.tensor([999], dtype=torch.int32, device=dev)), ("null", _null_u32_ptr())):
+        uv_out = torch.full_like(ref80, float("nan"))
+        sg_lv_adv.launch(attn_adv, w_uv_adv, gate_adv, lse_adv, sink_adv, uv_out, ptr_arg, scalars=(b_adv,))
+        torch.cuda.synchronize()
+        _assert_bits_equal(uv_out, ref80, f"sink_gate_uv b=80 clamp {label}")
+    uv_neg = torch.full_like(ref80, float("nan"))
+    sg_lv_adv.launch(attn_adv, w_uv_adv, gate_adv, lse_adv, sink_adv, uv_neg, torch.tensor([-5], dtype=torch.int32, device=dev), scalars=(b_adv,))
+    torch.cuda.synchronize()
+    assert torch.isnan(uv_neg.float()).all()
 
     # 3. gate_uv (h16, h32) + clamping
     for heads in (16, 32):
@@ -2037,7 +2158,7 @@ def test_hy4_live_rows_gpu_frozen_cuda_graph_replay():
     pp_ex, pp_lv = compile_hy4_ihc_post_pre_aot(ihc_g, live_rows=False), compile_hy4_ihc_post_pre_aot(ihc_g, live_rows=True)
     po_ex, po_lv = compile_hy4_ihc_post_aot(ihc_g, live_rows=False), compile_hy4_ihc_post_aot(ihc_g, live_rows=True)
     np_ex, np_lv = compile_hy4_ihc_norm_post_aot(ihc_g, live_rows=False), compile_hy4_ihc_norm_post_aot(ihc_g, live_rows=True)
-    npp_lv = compile_hy4_ihc_norm_post_pre_aot(ihc_g, live_rows=True)
+    npp_ex, npp_lv = compile_hy4_ihc_norm_post_pre_aot(ihc_g, live_rows=False), compile_hy4_ihc_norm_post_pre_aot(ihc_g, live_rows=True)
     hd_ex, hd_lv = compile_hy4_hc_head_aot(ihc_g, live_rows=False), compile_hy4_hc_head_aot(ihc_g, live_rows=True)
     qr_ex, qr_lv = compile_hy4_indexer_query_rope_aot(idx_g, live_rows=False), compile_hy4_indexer_query_rope_aot(idx_g, live_rows=True)
     pg_ex, pg_lv = compile_hy4_indexer_pool_group_aot(idx_g, live_rows=False), compile_hy4_indexer_pool_group_aot(idx_g, live_rows=True)
@@ -2217,7 +2338,7 @@ def test_hy4_live_rows_gpu_frozen_cuda_graph_replay():
             body()
         torch.cuda.synchronize()
 
-        for live in (0, 1, 3, 7, 17, 33, 64, 5, 0):
+        for live in (0, 1, 2, 3, 6, 7, 17, 33, 64, 5, 0):
             raw_b.copy_(raw_c); res_b.copy_(res_c); keys_b.copy_(keys_c); val_b.copy_(val_c)
             delta_b.copy_(delta_c); pp_b.copy_(pp_c); q_idx_b.copy_(q_idx_c); w_idx_b.copy_(w_idx_c)
             pos_b.copy_(pos_c); pos_i32_b.copy_(pos_i32_c); toks_b.copy_(toks_c)
@@ -2248,6 +2369,10 @@ def test_hy4_live_rows_gpu_frozen_cuda_graph_replay():
                 pre_yr = torch.empty((live, h), dtype=torch.bfloat16, device=dev)
                 po_rr = torch.empty((live, 4, h), dtype=torch.bfloat16, device=dev)
                 np_rr = torch.empty((live, 4, h), dtype=torch.bfloat16, device=dev)
+                npp_rr = torch.empty((live, 4, h), dtype=torch.bfloat16, device=dev)
+                npp_pr = torch.empty((live, 4), dtype=torch.float32, device=dev)
+                npp_yr = torch.empty((live, h), dtype=torch.bfloat16, device=dev)
+                npp_scr = torch.empty((live, h), dtype=torch.bfloat16, device=dev)
                 hd_cr = torch.empty((live, h), dtype=torch.bfloat16, device=dev)
                 hd_or = torch.empty((live, h), dtype=torch.bfloat16, device=dev)
                 qr_rf = torch.empty((live, 1024), dtype=torch.bfloat16, device=dev)
@@ -2267,6 +2392,7 @@ def test_hy4_live_rows_gpu_frozen_cuda_graph_replay():
                 pre_ex.launch(res_rf, fn, scale, base, norm, pre_pr, pre_yr, scalars=(live,))
                 po_ex.launch(delta_c[:live], res_rf, pp_c[:live], po_rr, scalars=(live,))
                 np_ex.launch(delta_c[:live], dnw, res_rf, pp_c[:live], np_rr, scalars=(live,))
+                npp_ex.launch(delta_c[:live], dnw, res_rf, pp_c[:live], fn, scale, base, norm, npp_rr, npp_pr, npp_yr, npp_scr, scalars=(live,))
                 hd_ex.launch(res_rf, hfn, hscale, hbase, norm, hd_cr, hd_or, scalars=(live,))
                 rp_ex.launch(q_a_c[:live], kv_a_c[:live], q_norm, kv_norm, slots_c[:live], pos_c[:live], inv_dsa, qr_rf, rp_kvr, scalars=(live,))
                 qa_ex.launch(q_raw_c[:live], w_uk, pos_c[:live], inv_dsa, qa_qr, scalars=(live,))
@@ -2282,6 +2408,9 @@ def test_hy4_live_rows_gpu_frozen_cuda_graph_replay():
                 _assert_bits_equal(pre_y[:live], pre_yr, f"graph ihc_pre live={live}")
                 _assert_bits_equal(po_r[:live], po_rr, f"graph ihc_post live={live}")
                 _assert_bits_equal(np_r[:live], np_rr, f"graph ihc_norm_post live={live}")
+                _assert_bits_equal(npp_r[:live], npp_rr, f"graph ihc_norm_post_pre r live={live}")
+                _assert_bits_equal(npp_p[:live], npp_pr, f"graph ihc_norm_post_pre post live={live}")
+                _assert_bits_equal(npp_y[:live], npp_yr, f"graph ihc_norm_post_pre y live={live}")
                 _assert_bits_equal(hd_o[:live], hd_or, f"graph hc_head live={live}")
                 _assert_bits_equal(rp_qr[:live], qr_rf, f"graph rank_norm_pack live={live}")
                 assert torch.equal(rp_kv, rp_kvr), f"graph kv_cache live={live}"
@@ -2302,6 +2431,53 @@ def test_hy4_live_rows_gpu_frozen_cuda_graph_replay():
                 assert (te_s[live:] == -77).all() and (te_l[live:] == -77).all()
                 assert (es_s[live:] == -77).all() and (es_l[live:] == -77).all()
                 assert (gc_wr[4] == 0xA5).all() and (ip_ic[2] == 0xA5).all() and (rp_kv[2] == 0xA5).all()
+
+    # Frozen CUDA graph replay at bucket=80 across the 64-row boundary (mma64 vs mma_prefill)
+    b80 = 80
+    q_raw80_c = (torch.randn((b80, 32, 256), generator=gen) * 0.3).bfloat16().to(dev)
+    pos80_c = _thw(torch.arange(b80, dtype=torch.int64, device=dev))
+    attn80_c = (torch.randn((b80, 32, 512), generator=gen) * 0.3).bfloat16().to(dev)
+    gate80_c = (torch.randn((b80, 32, 256), generator=gen) * 0.5).bfloat16().to(dev)
+    lse80_c = (torch.randn((b80, 32), generator=gen) * 2.0).float().to(dev)
+    q_raw80_b, attn80_b, gate80_b, lse80_b = q_raw80_c.clone(), attn80_c.clone(), gate80_c.clone(), lse80_c.clone()
+    qa80_o = torch.empty((b80, 32, 576), dtype=torch.bfloat16, device=dev)
+    su80_o = torch.empty((b80, 32, 256), dtype=torch.bfloat16, device=dev)
+
+    def body80():
+        qa_lv.launch(q_raw80_b, w_uk, pos80_c, inv_dsa, qa80_o, d_live, scalars=(b80,))
+        su_lv.launch(attn80_b, w_uv, gate80_b, lse80_b, sink, su80_o, d_live, scalars=(b80,))
+
+    cap_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(cap_stream):
+        body80()
+    torch.cuda.current_stream().wait_stream(cap_stream)
+    torch.cuda.synchronize()
+    graph80 = torch.cuda.CUDAGraph()
+    with kernel_resolution_guard():
+        with torch.cuda.graph(graph80, stream=cap_stream):
+            body80()
+        torch.cuda.synchronize()
+        for live in (0, 1, 16, 64, 65, 80, 7, 0):
+            q_raw80_b.copy_(q_raw80_c); attn80_b.copy_(attn80_c); gate80_b.copy_(gate80_c); lse80_b.copy_(lse80_c)
+            if live < b80:
+                q_raw80_b[live:].fill_(float("nan")); attn80_b[live:].fill_(float("nan"))
+                gate80_b[live:].fill_(float("nan")); lse80_b[live:].fill_(float("nan"))
+            qa80_o.fill_(float("nan")); su80_o.fill_(float("nan"))
+            d_live.fill_(live)
+            alloc_before = _gpu_alloc_count()
+            graph80.replay()
+            torch.cuda.synchronize()
+            assert _gpu_alloc_count() == alloc_before, f"bucket=80 graph replay allocated at live={live}"
+            if live > 0:
+                qa_rf = torch.empty((live, 32, 576), dtype=torch.bfloat16, device=dev)
+                su_rf = torch.empty((live, 32, 256), dtype=torch.bfloat16, device=dev)
+                qa_ex.launch(q_raw80_c[:live], w_uk, pos80_c[:live], inv_dsa, qa_rf, scalars=(live,))
+                su_ex.launch(attn80_c[:live], w_uv, gate80_c[:live], lse80_c[:live], sink, su_rf, scalars=(live,))
+                torch.cuda.synchronize()
+                _assert_bits_equal(qa80_o[:live], qa_rf, f"graph80 q_absorb live={live}")
+                _assert_bits_equal(su80_o[:live], su_rf, f"graph80 sink_gate_uv live={live}")
+            if live < b80:
+                assert torch.isnan(qa80_o[live:].float()).all() and torch.isnan(su80_o[live:].float()).all()
 
 
 @pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")
@@ -2445,7 +2621,7 @@ def test_hy4_live_rows_gpu_sanitizer_sweep():
     gc = torch.zeros((2, idx_g.page_bytes), dtype=torch.uint8, device=dev)
     ic = torch.zeros((2, ig_g.page_bytes), dtype=torch.uint8, device=dev)
 
-    for live in (0, 1, 7, bucket):
+    for live in (0, 1, 2, 3, 7, bucket):
         d_live.fill_(live)
         pos = _thw(torch.arange(bucket, dtype=torch.int64, device=dev))
         slots = torch.arange(bucket, dtype=torch.int64, device=dev)
@@ -2544,4 +2720,11 @@ def test_hy4_live_rows_gpu_sanitizer_sweep():
         l80 = torch.empty((80, 16), dtype=torch.float32, device=dev)
         p_dp_bf16.launch(q80, kv_bf16, pt80, sl80, cu80, o80, l80, big_sc, d_live, scalars=(80, 64, 4))
         p_dp_i8.launch(q80, kv_i8, pt80, sl80, cu80, o80, l80, big_sc, d_live, scalars=(80, 64, 4))
+        torch.cuda.synchronize()
+
+    # Exercise bucket=80 across the 64-row boundary (mma64 active + mma_prefill active) under sanitizer
+    for live80 in (0, 1, 64, 65, 80):
+        d_live.fill_(live80)
+        p_qa.launch(torch.zeros((80, 32, 256), dtype=torch.bfloat16, device=dev), w_uk32, _thw(torch.arange(80, dtype=torch.int64, device=dev)), inv_dsa, torch.empty((80, 32, 576), dtype=torch.bfloat16, device=dev), d_live, scalars=(80,))
+        p_su.launch(torch.zeros((80, 32, 512), dtype=torch.bfloat16, device=dev), w_uv32, torch.zeros((80, 32, 256), dtype=torch.bfloat16, device=dev), torch.zeros((80, 32), dtype=torch.float32, device=dev), sink32, torch.empty((80, 32, 256), dtype=torch.bfloat16, device=dev), d_live, scalars=(80,))
         torch.cuda.synchronize()

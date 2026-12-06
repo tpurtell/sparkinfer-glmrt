@@ -1622,7 +1622,14 @@ class _Hy4IhcPreStandalone:
 
 
 class _Hy4IhcDeltaRmsNormLive:
-    """PDL-ordered live-row BF16 RMSNorm (384t, width=3072) matching ``_Hy4Bf16RmsNorm3072`` bitwise."""
+    """PDL-ordered live-row BF16 RMSNorm (384t, width=3072) matching ``_Hy4IhcNormPostPreKernel`` bitwise.
+
+    Matches the exact non-live RMSNorm reduction grouping using ``eff_rows``:
+      - ``eff_rows == 1``: 2 warps (64t), 6 chunks/lane before ``_warp_sum``
+      - ``eff_rows == 2``: 4 warps (128t), 3 chunks/lane before ``_warp_sum``
+      - ``3 <= eff_rows <= 6``: 8 warps (256t), warps 0..3 fold +8 before ``_warp_sum``
+      - ``eff_rows >= 7``: 12 warps (384t), direct ``_warp_sum`` (matching ``_Hy4Bf16RmsNorm3072``)
+    """
 
     def __init__(self, eps: float, *, use_pdl: bool):
         self.width = 3072
@@ -1633,12 +1640,14 @@ class _Hy4IhcDeltaRmsNormLive:
 
     def _storage(self):
         warps = self.warps
+        threads = self.threads
 
         class NormStorage:
             pass
 
         NormStorage.__annotations__ = {
             "sums": cute.struct.Align[cute.struct.MemRange[Float32, warps], 16],
+            "lane_sq": cute.struct.Align[cute.struct.MemRange[Float32, threads], 16],
         }
         return cute.struct(NormStorage)
 
@@ -1682,6 +1691,7 @@ class _Hy4IhcDeltaRmsNormLive:
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(self._storage())
         sums = storage.sums.get_tensor(cute.make_layout((self.warps,), stride=(1,)))
+        lane_sq = storage.lane_sq.get_tensor(cute.make_layout((self.threads,), stride=(1,)))
 
         col = Int64(tidx) * Int64(8)
         w0, w1, w2, w3 = ld_global_nc_v4_u32(w_addr + col * Int64(2))
@@ -1690,7 +1700,8 @@ class _Hy4IhcDeltaRmsNormLive:
             cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
 
-        if Int32(row) >= _load_live_rows_ordered(rows, live_rows_ptr):
+        eff_rows = _load_live_rows_ordered(rows, live_rows_ptr)
+        if Int32(row) >= eff_rows:
             exit_thread()
 
         row_off = (row * Int64(self.width) + col) * Int64(2)
@@ -1703,14 +1714,49 @@ class _Hy4IhcDeltaRmsNormLive:
         sq = ((x0 * x0 + x1 * x1) + (x2 * x2 + x3 * x3)) + (
             (x4 * x4 + x5 * x5) + (x6 * x6 + x7 * x7)
         )
-        sq = _warp_sum(sq)
-        if lane == Int32(0):
-            sums[warp] = sq
-        cute.arch.sync_threads()
-
         total = Float32(0.0)
-        for src in cutlass.range_constexpr(self.warps):
-            total = _add_rn(total, sums[src])
+        if eff_rows > Int32(_FUSED_1TOK_MAX_ROWS):
+            sq = _warp_sum(sq)
+            if lane == Int32(0):
+                sums[warp] = sq
+            cute.arch.sync_threads()
+            for src in cutlass.range_constexpr(self.warps):
+                total = _add_rn(total, sums[src])
+        else:
+            lane_sq[tidx] = sq
+            cute.arch.sync_threads()
+            active_warps = Int32(8)
+            if eff_rows == Int32(1):
+                active_warps = Int32(2)
+                if warp < Int32(2):
+                    acc = Float32(0.0)
+                    for k in cutlass.range_constexpr(6):
+                        acc = _add_rn(acc, lane_sq[tidx + Int32(k * 64)])
+                    acc = _warp_sum(acc)
+                    if lane == Int32(0):
+                        sums[warp] = acc
+            elif eff_rows == Int32(2):
+                active_warps = Int32(4)
+                if warp < Int32(4):
+                    acc = Float32(0.0)
+                    for k in cutlass.range_constexpr(3):
+                        acc = _add_rn(acc, lane_sq[tidx + Int32(k * 128)])
+                    acc = _warp_sum(acc)
+                    if lane == Int32(0):
+                        sums[warp] = acc
+            else:
+                if warp < Int32(8):
+                    acc = lane_sq[tidx]
+                    if warp < Int32(4):
+                        acc = _add_rn(acc, lane_sq[tidx + Int32(256)])
+                    acc = _warp_sum(acc)
+                    if lane == Int32(0):
+                        sums[warp] = acc
+            cute.arch.sync_threads()
+            src = Int32(0)
+            while src < active_warps:
+                total = _add_rn(total, sums[src])
+                src = src + Int32(1)
         inv = rsqrt_approx_ftz_f32(_add_rn(div_rn_f32(total, Float32(float(self.width))), Float32(self.eps)))
 
         st_global_v4_u32(
@@ -1723,7 +1769,7 @@ class _Hy4IhcDeltaRmsNormLive:
 
 
 class _Hy4IhcNormPostPreLive:
-    """Bitwise row-invariant live-row fused RMSNorm(delta) + iHC post_pre (uniform 12-warp RMSNorm)."""
+    """Live-row fused RMSNorm(delta) + iHC post_pre matching exact non-live reduction order bitwise."""
 
     def __init__(self, g: Hy4IhcGeometry):
         self.decode_norm = _Hy4IhcDeltaRmsNormLive(g.rms_eps, use_pdl=True)
