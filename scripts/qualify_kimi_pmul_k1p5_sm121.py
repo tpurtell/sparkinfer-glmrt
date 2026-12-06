@@ -557,6 +557,14 @@ class LaneWorkspace:
         out_dt = torch.float32 if role is Role.RTX else torch.bfloat16
         self.output = torch.empty((self.max_rows, HIDDEN), dtype=out_dt, device=device)
 
+    def poison_scratch(self) -> None:
+        self.group_expert.fill_(-1)
+        self.route_slots.fill_(-1)
+        self.group_count.fill_(-999)
+        self.activation.fill_(float("nan"))
+        self.intermediate.fill_(float("nan"))
+        self.fc2.fill_(float("nan"))
+
 
 def launch_pair(
     grp_prog,
@@ -731,9 +739,8 @@ def run_sanitizer_suite(snapshot: Path, sm_count: int, l2_bytes: int) -> dict:
             w_c1 = w64[:c1_rows]
             out_full_c1 = launch_pair(g_prog, a_prog, ws, wire_c1, ids_c1, w_c1, subset, c1_rows, cta_limit, l2_bytes)[:c1_rows].clone()
             torch.cuda.synchronize()
-            ws.activation.zero_()
-            ws.group_count.fill_(-999)
-            ws.output.zero_()
+            ws.poison_scratch()
+            ws.output.fill_(float("nan"))
             out_c1 = launch_pair(g_prog, a_prog, ws, wire_c1, ids_c1, w_c1, subset, c1_rows, 1, l2_bytes)[:c1_rows].clone()
             torch.cuda.synchronize()
             _require(
@@ -741,8 +748,7 @@ def run_sanitizer_suite(snapshot: Path, sm_count: int, l2_bytes: int) -> dict:
                 f"cta_limit=1 decode M={c1_rows} mismatch for {role}",
             )
         # Invalid sentinel under cta_limit=1
-        ws.activation.zero_()
-        ws.group_count.fill_(-999)
+        ws.poison_scratch()
         ws.output.fill_(1.0)
         launch_pair(g_prog, a_prog, ws, wire64[:16], ids_bad[:16], w64[:16], subset, 16, 1, l2_bytes)
         torch.cuda.synchronize()
@@ -751,9 +757,8 @@ def run_sanitizer_suite(snapshot: Path, sm_count: int, l2_bytes: int) -> dict:
 
         # Prefill M=73 under cta_limit=1
         pre_full_73 = ws_pre.output[:rows].clone()
-        ws_pre.activation.zero_()
-        ws_pre.group_count.fill_(-999)
-        ws_pre.output.zero_()
+        ws_pre.poison_scratch()
+        ws_pre.output.fill_(float("nan"))
         launch_pair(g_pre, a_pre, ws_pre, wire73, ids73, w73, subset, rows, 1, l2_bytes)
         torch.cuda.synchronize()
         _require(
@@ -763,9 +768,8 @@ def run_sanitizer_suite(snapshot: Path, sm_count: int, l2_bytes: int) -> dict:
 
         # Segments M=1 (small-warp) and M=73 (8-warp) under cta_limit=1
         for seg_m in (1, rows):
-            out_pool.zero_()
-            ws_seg.activation.zero_()
-            ws_seg.group_count.fill_(-999)
+            out_pool.fill_(float("nan"))
+            ws_seg.poison_scratch()
             launch_pair(
                 g_seg, a_seg, ws_seg, in_rows_t[:seg_m], ids73[:seg_m], w73[:seg_m],
                 subset, seg_m, 1, l2_bytes, out_or_rows=out_rows_t[:seg_m],
