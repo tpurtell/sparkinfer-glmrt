@@ -42,6 +42,7 @@ ROUTER_TILE_ROWS = 8
 ROUTER_TILE_EXPERTS = 8
 ROUTER_BLOCK_WARPS = 8
 ROUTER_BLOCK_ROW_GROUPS = 4
+ROUTER_MAX_LIVE_CTAS = 2048
 
 
 class _RouterScalar:
@@ -53,8 +54,10 @@ class _RouterScalar:
         if cutlass.const_expr(live_rows_ptr is None):
             self.kernel(x, weight, out).launch(grid=(rows, 32, 1), block=(256, 1, 1), stream=stream)
         else:
-            self.kernel(x, weight, out, rows, live_rows_ptr).launch(
-                grid=(rows, 32, 1), block=(256, 1, 1), stream=stream)
+            if rows > Int32(0):
+                grid_x = Int32(min(Int64(rows) * Int64(32), Int64(ROUTER_MAX_LIVE_CTAS)))
+                self.kernel(x, weight, out, rows, live_rows_ptr).launch(
+                    grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
@@ -64,22 +67,47 @@ class _RouterScalar:
     @cute.kernel
     def kernel(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+        if cutlass.const_expr(live_rows_ptr is None):
+            x, weight, out = _view(x), _view(weight), _view(out)
+            row = Int64(cute.arch.block_idx()[0])
+            tid = Int32(cute.arch.thread_idx()[0])
+            expert = Int64(cute.arch.block_idx()[1]) * Int64(8) + Int64(tid // Int32(32))
+            lane = Int64(tid % Int32(32))
+            total = Float32(0.0)
+            for chunk in cutlass.range(256, unroll=1):
+                col = Int64(chunk) * Int64(32) + lane
+                total = _add(total, _mul(Float32(x[row * Int64(8192) + col]),
+                                         Float32(weight[expert * Int64(8192) + col])))
+            total = _warp_sum(total)
+            if lane == Int64(0):
+                out[row * Int64(256) + expert] = total
+        else:
+            live = load_live_rows(rows, live_rows_ptr)
+            if live <= Int32(0):
                 exit_thread()
-        x, weight, out = _view(x), _view(weight), _view(out)
-        row = Int64(cute.arch.block_idx()[0])
-        tid = Int32(cute.arch.thread_idx()[0])
-        expert = Int64(cute.arch.block_idx()[1]) * Int64(8) + Int64(tid // Int32(32))
-        lane = Int64(tid % Int32(32))
-        total = Float32(0.0)
-        for chunk in cutlass.range(256, unroll=1):
-            col = Int64(chunk) * Int64(32) + lane
-            total = _add(total, _mul(Float32(x[row * Int64(8192) + col]),
-                                     Float32(weight[expert * Int64(8192) + col])))
-        total = _warp_sum(total)
-        if lane == Int64(0):
-            out[row * Int64(256) + expert] = total
+            active_tiles = Int64(live) * Int64(32)
+            bid = Int64(cute.arch.block_idx()[0])
+            if bid >= active_tiles:
+                exit_thread()
+            stride = Int64(cute.arch.grid_dim()[0])
+            x, weight, out = _view(x), _view(weight), _view(out)
+            tid = Int32(cute.arch.thread_idx()[0])
+            warp_exp = Int64(tid // Int32(32))
+            lane = Int64(tid % Int32(32))
+            t = bid
+            while t < active_tiles:
+                row = t // Int64(32)
+                exp_tile = t - row * Int64(32)
+                expert = exp_tile * Int64(8) + warp_exp
+                total = Float32(0.0)
+                for chunk in cutlass.range(256, unroll=1):
+                    col = Int64(chunk) * Int64(32) + lane
+                    total = _add(total, _mul(Float32(x[row * Int64(8192) + col]),
+                                             Float32(weight[expert * Int64(8192) + col])))
+                total = _warp_sum(total)
+                if lane == Int64(0):
+                    out[row * Int64(256) + expert] = total
+                t += stride
 
 
 class _RouterTiled:
@@ -126,10 +154,13 @@ class _RouterTiled:
                       256 // (self.experts * self.expert_groups), 1),
                 block=(32 * self.warps, 1, 1), stream=stream)
         else:
-            self.kernel(x, weight, out, rows, live_rows_ptr).launch(
-                grid=((rows + Int32(block_rows - 1)) // Int32(block_rows),
-                      256 // (self.experts * self.expert_groups), 1),
-                block=(32 * self.warps, 1, 1), stream=stream)
+            if rows > Int32(0):
+                row_tiles = (Int64(rows) + Int64(block_rows - 1)) // Int64(block_rows)
+                expert_tiles = Int64(256 // (self.experts * self.expert_groups))
+                grid_x = Int32(min(row_tiles * expert_tiles, Int64(ROUTER_MAX_LIVE_CTAS)))
+                self.kernel(x, weight, out, rows, live_rows_ptr).launch(
+                    grid=(grid_x, 1, 1),
+                    block=(32 * self.warps, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
@@ -139,60 +170,113 @@ class _RouterTiled:
     @cute.kernel
     def kernel(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer, rows: Int32,
                live_rows_ptr: cute.Pointer | None = None):
-        live_rows = rows
-        if cutlass.const_expr(live_rows_ptr is not None):
-            live_rows = load_live_rows(rows, live_rows_ptr)
-            if Int32(cute.arch.block_idx()[0]) * Int32(self.rows * self.row_groups) >= live_rows:
-                exit_thread()
-        x, weight, out = _view(x), _view(weight), _view(out)
-        tid = Int32(cute.arch.thread_idx()[0])
-        warp = Int64(tid) // Int64(32)
-        lane = Int64(tid % Int32(32))
-        row_base = (Int64(cute.arch.block_idx()[0]) * Int64(self.row_groups)
-                    + warp // Int64(self.expert_groups)) * Int64(self.rows)
-        if cutlass.const_expr(live_rows_ptr is not None):
-            if row_base >= Int64(live_rows):
-                exit_thread()
-        expert_base = (Int64(cute.arch.block_idx()[1]) * Int64(self.expert_groups)
-                       + warp % Int64(self.expert_groups)) * Int64(self.experts)
-        live, last = Int64(live_rows), Int64(live_rows) - Int64(1)
-        # Clamp every row slot to the last live row so a partial tile never reads
-        # or writes outside `x`; the clamped slots are computed and not stored.
-        col_at = cute.make_rmem_tensor(cute.make_layout((self.rows,), stride=(1,)), Int64)
-        weight_at = cute.make_rmem_tensor(cute.make_layout((self.experts,), stride=(1,)), Int64)
-        x_value = cute.make_rmem_tensor(cute.make_layout((self.unroll_k * self.rows,), stride=(1,)), Float32)
-        w_value = cute.make_rmem_tensor(cute.make_layout((self.unroll_k * self.experts,), stride=(1,)), Float32)
-        acc = cute.make_rmem_tensor(cute.make_layout((self.rows * self.experts,), stride=(1,)), Float32)
-        for r in cutlass.range_constexpr(self.rows):
-            col_at[r] = cutlass.min(row_base + Int64(r), last) * Int64(8192) + lane
-        for e in cutlass.range_constexpr(self.experts):
-            weight_at[e] = (expert_base + Int64(e)) * Int64(8192) + lane
-        for i in cutlass.range_constexpr(self.rows * self.experts):
-            acc[i] = Float32(0.0)
-        for group in cutlass.range(256 // self.unroll_k, unroll=1):
-            base_offset = Int64(group * self.unroll_k) * Int64(32)
-            # Issue unroll_k independent loads per row/expert to hide memory latency,
-            # then accumulate in exact ascending chunk order for bitwise identity.
-            for u in cutlass.range_constexpr(self.unroll_k):
-                offset = base_offset + Int64(u * 32)
-                for r in cutlass.range_constexpr(self.rows):
-                    x_value[u * self.rows + r] = Float32(x[col_at[r] + offset])
-                for e in cutlass.range_constexpr(self.experts):
-                    w_value[u * self.experts + e] = Float32(weight[weight_at[e] + offset])
-            for u in cutlass.range_constexpr(self.unroll_k):
-                for r in cutlass.range_constexpr(self.rows):
-                    xv = x_value[u * self.rows + r]
-                    for e in cutlass.range_constexpr(self.experts):
-                        at = r * self.experts + e
-                        acc[at] = _add(acc[at], _mul(xv, w_value[u * self.experts + e]))
-        for i in cutlass.range_constexpr(self.rows * self.experts):
-            acc[i] = _warp_sum(acc[i])
-        if lane == Int64(0):
+        if cutlass.const_expr(live_rows_ptr is None):
+            x, weight, out = _view(x), _view(weight), _view(out)
+            tid = Int32(cute.arch.thread_idx()[0])
+            warp = Int64(tid) // Int64(32)
+            lane = Int64(tid % Int32(32))
+            row_base = (Int64(cute.arch.block_idx()[0]) * Int64(self.row_groups)
+                        + warp // Int64(self.expert_groups)) * Int64(self.rows)
+            expert_base = (Int64(cute.arch.block_idx()[1]) * Int64(self.expert_groups)
+                           + warp % Int64(self.expert_groups)) * Int64(self.experts)
+            live, last = Int64(rows), Int64(rows) - Int64(1)
+            # Clamp every row slot to the last live row so a partial tile never reads
+            # or writes outside `x`; the clamped slots are computed and not stored.
+            col_at = cute.make_rmem_tensor(cute.make_layout((self.rows,), stride=(1,)), Int64)
+            weight_at = cute.make_rmem_tensor(cute.make_layout((self.experts,), stride=(1,)), Int64)
+            x_value = cute.make_rmem_tensor(cute.make_layout((self.unroll_k * self.rows,), stride=(1,)), Float32)
+            w_value = cute.make_rmem_tensor(cute.make_layout((self.unroll_k * self.experts,), stride=(1,)), Float32)
+            acc = cute.make_rmem_tensor(cute.make_layout((self.rows * self.experts,), stride=(1,)), Float32)
             for r in cutlass.range_constexpr(self.rows):
-                if row_base + Int64(r) < live:
+                col_at[r] = cutlass.min(row_base + Int64(r), last) * Int64(8192) + lane
+            for e in cutlass.range_constexpr(self.experts):
+                weight_at[e] = (expert_base + Int64(e)) * Int64(8192) + lane
+            for i in cutlass.range_constexpr(self.rows * self.experts):
+                acc[i] = Float32(0.0)
+            for group in cutlass.range(256 // self.unroll_k, unroll=1):
+                base_offset = Int64(group * self.unroll_k) * Int64(32)
+                # Issue unroll_k independent loads per row/expert to hide memory latency,
+                # then accumulate in exact ascending chunk order for bitwise identity.
+                for u in cutlass.range_constexpr(self.unroll_k):
+                    offset = base_offset + Int64(u * 32)
+                    for r in cutlass.range_constexpr(self.rows):
+                        x_value[u * self.rows + r] = Float32(x[col_at[r] + offset])
                     for e in cutlass.range_constexpr(self.experts):
-                        at = (row_base + Int64(r)) * Int64(256) + expert_base + Int64(e)
-                        out[at] = acc[r * self.experts + e]
+                        w_value[u * self.experts + e] = Float32(weight[weight_at[e] + offset])
+                for u in cutlass.range_constexpr(self.unroll_k):
+                    for r in cutlass.range_constexpr(self.rows):
+                        xv = x_value[u * self.rows + r]
+                        for e in cutlass.range_constexpr(self.experts):
+                            at = r * self.experts + e
+                            acc[at] = _add(acc[at], _mul(xv, w_value[u * self.experts + e]))
+            for i in cutlass.range_constexpr(self.rows * self.experts):
+                acc[i] = _warp_sum(acc[i])
+            if lane == Int64(0):
+                for r in cutlass.range_constexpr(self.rows):
+                    if row_base + Int64(r) < live:
+                        for e in cutlass.range_constexpr(self.experts):
+                            at = (row_base + Int64(r)) * Int64(256) + expert_base + Int64(e)
+                            out[at] = acc[r * self.experts + e]
+        else:
+            live_rows = load_live_rows(rows, live_rows_ptr)
+            if live_rows <= Int32(0):
+                exit_thread()
+            block_rows: cutlass.Constexpr = self.rows * self.row_groups
+            expert_tiles: cutlass.Constexpr = 256 // (self.experts * self.expert_groups)
+            live_row_tiles = (Int64(live_rows) + Int64(block_rows - 1)) // Int64(block_rows)
+            active_tiles = live_row_tiles * Int64(expert_tiles)
+            bid = Int64(cute.arch.block_idx()[0])
+            if bid >= active_tiles:
+                exit_thread()
+            stride = Int64(cute.arch.grid_dim()[0])
+            x, weight, out = _view(x), _view(weight), _view(out)
+            tid = Int32(cute.arch.thread_idx()[0])
+            warp = Int64(tid) // Int64(32)
+            lane = Int64(tid % Int32(32))
+            warp_row = (warp // Int64(self.expert_groups)) * Int64(self.rows)
+            warp_exp = (warp % Int64(self.expert_groups)) * Int64(self.experts)
+            live, last = Int64(live_rows), Int64(live_rows) - Int64(1)
+            col_at = cute.make_rmem_tensor(cute.make_layout((self.rows,), stride=(1,)), Int64)
+            weight_at = cute.make_rmem_tensor(cute.make_layout((self.experts,), stride=(1,)), Int64)
+            x_value = cute.make_rmem_tensor(cute.make_layout((self.unroll_k * self.rows,), stride=(1,)), Float32)
+            w_value = cute.make_rmem_tensor(cute.make_layout((self.unroll_k * self.experts,), stride=(1,)), Float32)
+            acc = cute.make_rmem_tensor(cute.make_layout((self.rows * self.experts,), stride=(1,)), Float32)
+            t = bid
+            while t < active_tiles:
+                row_tile = t // Int64(expert_tiles)
+                exp_tile = t - row_tile * Int64(expert_tiles)
+                row_base = row_tile * Int64(block_rows) + warp_row
+                if row_base < live:
+                    expert_base = exp_tile * Int64(self.expert_groups * self.experts) + warp_exp
+                    for r in cutlass.range_constexpr(self.rows):
+                        col_at[r] = cutlass.min(row_base + Int64(r), last) * Int64(8192) + lane
+                    for e in cutlass.range_constexpr(self.experts):
+                        weight_at[e] = (expert_base + Int64(e)) * Int64(8192) + lane
+                    for i in cutlass.range_constexpr(self.rows * self.experts):
+                        acc[i] = Float32(0.0)
+                    for group in cutlass.range(256 // self.unroll_k, unroll=1):
+                        base_offset = Int64(group * self.unroll_k) * Int64(32)
+                        for u in cutlass.range_constexpr(self.unroll_k):
+                            offset = base_offset + Int64(u * 32)
+                            for r in cutlass.range_constexpr(self.rows):
+                                x_value[u * self.rows + r] = Float32(x[col_at[r] + offset])
+                            for e in cutlass.range_constexpr(self.experts):
+                                w_value[u * self.experts + e] = Float32(weight[weight_at[e] + offset])
+                        for u in cutlass.range_constexpr(self.unroll_k):
+                            for r in cutlass.range_constexpr(self.rows):
+                                xv = x_value[u * self.rows + r]
+                                for e in cutlass.range_constexpr(self.experts):
+                                    at = r * self.experts + e
+                                    acc[at] = _add(acc[at], _mul(xv, w_value[u * self.experts + e]))
+                    for i in cutlass.range_constexpr(self.rows * self.experts):
+                        acc[i] = _warp_sum(acc[i])
+                    if lane == Int64(0):
+                        for r in cutlass.range_constexpr(self.rows):
+                            if row_base + Int64(r) < live:
+                                for e in cutlass.range_constexpr(self.experts):
+                                    at = (row_base + Int64(r)) * Int64(256) + expert_base + Int64(e)
+                                    out[at] = acc[r * self.experts + e]
+                t += stride
 
 
 @dsl_user_op
@@ -254,8 +338,9 @@ class _RouterSmemTiled:
             self.kernel(x, weight, out, rows).launch(
                 grid=(grid_m, 256 // self.experts_per_cta, 1), block=(self.threads, 1, 1), stream=stream)
         else:
-            self.kernel(x, weight, out, rows, live_rows_ptr).launch(
-                grid=(grid_m, 256 // self.experts_per_cta, 1), block=(self.threads, 1, 1), stream=stream)
+            if rows > Int32(0):
+                self.kernel(x, weight, out, rows, live_rows_ptr).launch(
+                    grid=(grid_m, 256 // self.experts_per_cta, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,

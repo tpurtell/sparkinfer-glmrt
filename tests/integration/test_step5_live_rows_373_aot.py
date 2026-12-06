@@ -374,6 +374,20 @@ if {check_fail_closed!r}:
         ("muse_attn swa prefill bf16", lambda: compile_attention_aot(heads=128, kind="swa", route="prefill", live_rows=True)),
         ("muse_attn full prefill fp8", lambda: compile_attention_aot(heads=128, kind="full", route="prefill", kv_cache="fp8", live_rows=True)),
         ("muse_attn swa prefill i8", lambda: compile_attention_aot(heads=128, kind="swa", route="prefill", kv_cache="i8", live_rows=True)),
+        (
+            "muse_attn swa decode split-K >2048 CTA budget",
+            lambda: compile_attention_aot(
+                heads=128, kv_heads=64, kind="swa", route="decode",
+                window=2048, max_splits=64, split_chunk=32, live_rows=True,
+            ),
+        ),
+        (
+            "muse_attn full decode split-K >2048 CTA budget",
+            lambda: compile_attention_aot(
+                heads=128, kv_heads=64, kind="full", route="decode",
+                max_splits=33, split_chunk=64, live_rows=True,
+            ),
+        ),
     ):
         try:
             fn()
@@ -431,6 +445,113 @@ print("OK")
     assert res_warm.stdout.strip().endswith("OK")
     for h_file in sorted(cold_dir.glob("*.h")):
         assert (warm_dir / h_file.name).read_bytes() == h_file.read_bytes(), f"warm/cold header drift: {h_file.name}"
+
+
+@pytest.mark.parametrize("arch", ["sm120", "sm121"])
+def test_muse_attention_live_split_k_cta_budget_fail_closed(tmp_path: Path, arch: str):
+    """Pure-CPU check: live split-K Muse attention rejects kv_heads*max_splits > 2048 while non-live and <=2048 pass; bounded router overrides compile zero-spill."""
+    out_dir = tmp_path / f"budget_{arch}"
+    cache_dir = tmp_path / f"cache_{arch}"
+    code = (
+        "from pathlib import Path\n"
+        "import torch\n"
+        "from b12x._lib.aot_target import describe_target\n"
+        "from b12x.integration.cuteafd._common import exportable_compilation, validate_exported_header\n"
+        "from b12x.integration.cuteafd._muse_attention import compile_attention_aot\n"
+        "from b12x.integration.cuteafd.muse import compile_router_aot\n"
+        + _CUBIN_HELPERS_SNIPPET
+        + f"""
+arch = {arch!r}
+describe_target(arch)
+assert not torch.cuda.is_initialized()
+
+out_dir = Path({str(out_dir)!r})
+out_dir.mkdir(parents=True, exist_ok=True)
+cubin_dir = out_dir / "cubins"
+cubin_dir.mkdir(parents=True, exist_ok=True)
+
+# 1. Fail closed on live split-K geometries exceeding the 2,048-CTA budget.
+for desc, fn in (
+    (
+        "swa 64*64=4096",
+        lambda: compile_attention_aot(
+            heads=128, kv_heads=64, kind="swa", route="decode",
+            window=2048, max_splits=64, split_chunk=32, live_rows=True,
+        ),
+    ),
+    (
+        "full 64*33=2112",
+        lambda: compile_attention_aot(
+            heads=128, kv_heads=64, kind="full", route="decode",
+            max_splits=33, split_chunk=64, live_rows=True,
+        ),
+    ),
+):
+    try:
+        fn()
+    except ValueError as exc:
+        assert "2048" in str(exc), (desc, str(exc))
+    else:
+        raise AssertionError(f"{{desc}} did not fail closed")
+
+with exportable_compilation():
+    # 2. Non-live SWA 64*64=4096 stays unchanged and compiles cleanly.
+    swa_nonlive = compile_attention_aot(
+        heads=128, kv_heads=64, kind="swa", route="decode",
+        window=2048, max_splits=64, split_chunk=32, live_rows=False,
+    )
+    swa_nonlive.export_to_c(str(out_dir), "swa_nonlive_4096", "swa_nonlive_4096")
+    validate_exported_header(swa_nonlive, out_dir / "swa_nonlive_4096.h", "swa_nonlive_4096")
+
+    # 3. Exact boundary kv_heads * max_splits == 2048 compiles cleanly with STACK=0, LOCAL=0.
+    for sym, prog in (
+        (
+            "swa_live_2048",
+            compile_attention_aot(
+                heads=128, kv_heads=64, kind="swa", route="decode",
+                window=2048, max_splits=64, split_chunk=64, live_rows=True,
+            ),
+        ),
+        (
+            "full_live_2048",
+            compile_attention_aot(
+                heads=128, kv_heads=64, kind="full", route="decode",
+                max_splits=32, split_chunk=64, live_rows=True,
+            ),
+        ),
+        (
+            "router_rpw1_live",
+            compile_router_aot(rows_per_warp=1, live_rows=True),
+        ),
+        (
+            "router_scalar1024_live",
+            compile_router_aot(scalar_max_rows=1024, live_rows=True),
+        ),
+    ):
+        prog.export_to_c(str(out_dir), sym, sym)
+        validate_exported_header(prog, out_dir / f"{{sym}}.h", sym)
+        res, _ = audit_object_res_usage(out_dir / f"{{sym}}.o", cubin_dir)
+        for fn_name, reg, stack, shared, local in res:
+            assert stack == 0 and local == 0, (
+                f"{{arch}} {{sym}} {{fn_name}}: REG={{reg}} STACK={{stack}} SHARED={{shared}} LOCAL={{local}}"
+            )
+            print(f"AUDIT {{arch}} {{sym}} {{fn_name}}: REG={{reg}} STACK={{stack}} LOCAL={{local}}")
+
+assert not torch.cuda.is_initialized()
+print("OK")
+"""
+    )
+    res = _run_cpu_py(
+        code,
+        tmp_path,
+        extra_env={
+            "B12X_AOT_CACHE_DIR": str(cache_dir),
+            "CUTE_DSL_CACHE_DIR": str(cache_dir / "cute_dsl"),
+        },
+    )
+    assert res.returncode == 0, f"BUDGET failed:\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    print(res.stdout)
+    assert res.stdout.strip().endswith("OK")
 
 
 @pytest.mark.parametrize("arch", ["sm120", "sm121"])
@@ -3033,3 +3154,71 @@ def test_gpu_muse_head_norm_and_split_attention_bucket256_bounded_live_rows():
             ),
         )
         del cache, scr
+
+
+@gpu_only
+def test_gpu_muse_router_bounded_live_rows():
+    """Verify bounded 2,048-CTA tiled & scalar routers (rows_per_warp=1 @ rows=1024, default @ rows=1024/4128, scalar @ rows=128)."""
+    import torch
+    from b12x.integration.cuteafd.muse import compile_router_aot
+
+    torch.manual_seed(37349)
+    d_live = torch.empty(1, device="cuda", dtype=torch.int32)
+    router_w = torch.randn(256, 8192, device="cuda", dtype=torch.float32)
+
+    cases = (
+        ("rpw1_1024", {"rows_per_warp": 1}, 1024, (0, 1, 7, 64, 1023, 1024, 1030, -2)),
+        ("default_1024", {}, 1024, (0, 1, 7, 64, 1024, 1030, -2)),
+        ("default_4128", {}, 4128, (0, 1, 7, 64, 4127, 4128, 4135, -2)),
+        ("scalar1024_128", {"scalar_max_rows": 1024}, 128, (0, 1, 7, 64, 128, 134, -2)),
+    )
+    max_rows = max(bucket for _, _, bucket, _ in cases)
+    router_x_all = torch.randn(max_rows, 8192, device="cuda", dtype=torch.bfloat16)
+
+    for label, kwargs, bucket, lives in cases:
+        x_full = router_x_all[:bucket]
+        base_p = compile_router_aot(**kwargs, live_rows=False)
+        live_p = compile_router_aot(**kwargs, live_rows=True)
+        ref = torch.empty(bucket, 256, device="cuda", dtype=torch.float32)
+        base_p.launch(x_full, router_w, ref, scalars=[bucket])
+        torch.cuda.synchronize()
+
+        sentinel = torch.full((bucket, 256), 999.25, device="cuda", dtype=torch.float32)
+        out = sentinel.clone()
+        for live in lives:
+            eff = max(0, min(live, bucket))
+            x_in = x_full.clone()
+            if eff < bucket:
+                x_in[eff:] = float("nan")
+            out.copy_(sentinel)
+            d_live.fill_(live)
+            live_p.launch(x_in, router_w, out, d_live, scalars=[bucket])
+            torch.cuda.synchronize()
+            if eff > 0:
+                _bitwise_eq(out[:eff], ref[:eff], f"muse_router {label} live={live}")
+            _bitwise_eq(out[eff:], sentinel[eff:], f"muse_router {label} tail live={live}")
+
+        # rows=0 safe no-op
+        out.copy_(sentinel)
+        d_live.fill_(1)
+        live_p.launch(x_full, router_w, out, d_live, scalars=[0])
+        torch.cuda.synchronize()
+        _bitwise_eq(out, sentinel, f"muse_router {label} rows=0")
+
+        # NULL fallback
+        out.copy_(sentinel)
+        _launch_with_null_live(live_p, x_full, router_w, out, scalars=[bucket])
+        torch.cuda.synchronize()
+        _bitwise_eq(out, ref, f"muse_router {label} NULL")
+
+        # Frozen CUDA graph replay with 0 replay allocs
+        _capture_and_replay(
+            lambda p=live_p, x=x_full, o=out, b=bucket: p.launch(x, router_w, o, d_live, scalars=[b]),
+            d_live,
+            list(lives),
+            lambda o=out, sn=sentinel: o.copy_(sn),
+            lambda live, o=out, r=ref, sn=sentinel, b=bucket: (
+                _bitwise_eq(o[: max(0, min(live, b))], r[: max(0, min(live, b))]),
+                _bitwise_eq(o[max(0, min(live, b)) :], sn[max(0, min(live, b)) :]),
+            ),
+        )

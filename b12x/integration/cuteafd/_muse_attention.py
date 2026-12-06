@@ -63,6 +63,16 @@ class MuseGqaAttention(MimoGqaAttention):
                 sinks: cute.Pointer, out: cute.Pointer, partial_out: cute.Pointer, partial_lse: cute.Pointer,
                 rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream,
                 live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(
+            live_rows_ptr is not None
+            and self.per_row_splits
+            and self.kv_heads * self.split_cap > self.MUSE_ATTN_MAX_LIVE_CTAS
+        ):
+            raise ValueError(
+                f"live split-K Muse attention requires kv_heads * max_splits <= "
+                f"{self.MUSE_ATTN_MAX_LIVE_CTAS}, got {self.kv_heads} * {self.split_cap} = "
+                f"{self.kv_heads * self.split_cap}"
+            )
         if rows > Int32(0):
             grid_splits = splits if cutlass.const_expr(self.per_row_splits) else Int32(1)
             if cutlass.const_expr(self.per_row_splits and self.paged):
@@ -83,13 +93,14 @@ class MuseGqaAttention(MimoGqaAttention):
                     k.launch(grid=(rows, self.kv_heads, grid_splits), block=(128, 1, 1), stream=stream)
             elif cutlass.const_expr(self.per_row_splits):
                 if grid_splits > Int32(0):
+                    grid_splits = Int32(
+                        cutlass.select_(grid_splits > Int32(self.split_cap), Int32(self.split_cap), grid_splits)
+                    )
                     per_row_ctas = Int32(self.kv_heads) * grid_splits
                     max_row_ctas = Int32(self.MUSE_ATTN_MAX_LIVE_CTAS) // per_row_ctas
                     if max_row_ctas > Int32(1):
                         if (max_row_ctas & Int32(1)) == Int32(0):
                             max_row_ctas = max_row_ctas - Int32(1)
-                    else:
-                        max_row_ctas = Int32(1)
                     grid_rows = Int32(cutlass.select_(rows < max_row_ctas, rows, max_row_ctas))
                     k = self.verify_kernel(
                         q, cache, kv_step, positions, page_table, ring_slots, seq_first,
@@ -2097,6 +2108,12 @@ def compile_attention_aot(*, heads=128, kind, route, max_rows=4096, ring_rows=61
         max_splits = min(max_splits, (window + split_chunk - 1) // split_chunk)
     if max_splits == 1:
         split_chunk = 0
+    if live_rows and max_splits > 1 and kv_heads * max_splits > MuseGqaAttention.MUSE_ATTN_MAX_LIVE_CTAS:
+        raise ValueError(
+            f"live split-K Muse attention requires kv_heads * max_splits <= "
+            f"{MuseGqaAttention.MUSE_ATTN_MAX_LIVE_CTAS}, got {kv_heads} * {max_splits} = "
+            f"{kv_heads * max_splits}"
+        )
     record_bytes = _record_bytes(kv_heads, kind, kv_cache)
     dtype = torch.bfloat16 if kv_cache == "bf16" else torch.uint8
     q = Operand("q", torch.bfloat16, f"[rows,{heads},64]")
