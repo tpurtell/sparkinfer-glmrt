@@ -18,6 +18,12 @@ from .glmf import (_MlaProducer, _GlmfOutput, _GlmfFfn, _check_rows, _align, _pt
                    GlmfIndexPost, GlmfPoolKeys)
 from .kimi_split import compile_kda_core_aot, compile_projected_kda_core_aot
 from .glm_attention import compile_glm_attention_stage_aot
+from .mla_bms import (
+    mla_bms_writer_geometry,
+    mla_bms_writer_operands,
+    mla_bms_writer_scalars,
+    validate_mla_bms_writer_scalars,
+)
 
 
 class _Join:
@@ -60,15 +66,30 @@ class _RankNorm:
         self.norm = _MlaProducer(g, max_rows=max_rows, kv_cache=kv_cache).pack
 
     @cute.jit
-    def __call__(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_a_norm: cute.Pointer,
-                 kv_a_norm: cute.Pointer, kv_slots: cute.Pointer, q_resid: cute.Pointer,
-                 kv_cache: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
-                 live_rows_ptr: cute.Pointer | None = None):
+    def _launch(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_a_norm: cute.Pointer,
+                kv_a_norm: cute.Pointer, kv_slots: cute.Pointer, q_resid: cute.Pointer,
+                kv_cache: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None,
+                staging: cute.Pointer | None = None,
+                staging_slots: cute.Pointer | None = None,
+                launch_rows: cute.Pointer | None = None,
+                staging_slot_stride: Int64 | None = None,
+                launch_rows_stride: Int64 | None = None):
         packed = cute.recast_ptr(scratch, dtype=BFloat16)
         self.pack(q_a, kv_a, packed, rows, stream, live_rows_ptr=live_rows_ptr)
         self.norm(packed, q_a_norm, kv_a_norm, kv_slots, kv_slots,
                   _ptr(Float32, Int64(kv_slots.toint()), 4), q_resid, kv_cache, rows, stream,
-                  live_rows_ptr=live_rows_ptr)
+                  live_rows_ptr=live_rows_ptr, staging=staging, staging_slots=staging_slots,
+                  launch_rows=launch_rows, staging_slot_stride=staging_slot_stride,
+                  launch_rows_stride=launch_rows_stride)
+
+    @cute.jit
+    def __call__(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_a_norm: cute.Pointer,
+                 kv_a_norm: cute.Pointer, kv_slots: cute.Pointer, q_resid: cute.Pointer,
+                 kv_cache: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
+        self._launch(q_a, kv_a, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache, scratch,
+                     rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _RankNormLive:
@@ -82,6 +103,40 @@ class _RankNormLive:
                  rows: Int32, stream: cuda.CUstream):
         self.inner(q_a, kv_a, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache, scratch,
                    rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _RankNormBms:
+    def __init__(self, inner: _RankNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_a_norm: cute.Pointer,
+                 kv_a_norm: cute.Pointer, kv_slots: cute.Pointer, q_resid: cute.Pointer,
+                 kv_cache: cute.Pointer, scratch: cute.Pointer, staging: cute.Pointer,
+                 staging_slots: cute.Pointer, launch_rows: cute.Pointer, rows: Int32,
+                 staging_slot_stride: Int64, launch_rows_stride: Int64, stream: cuda.CUstream):
+        self.inner._launch(q_a, kv_a, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache, scratch,
+                           rows, stream, staging=staging, staging_slots=staging_slots,
+                           launch_rows=launch_rows, staging_slot_stride=staging_slot_stride,
+                           launch_rows_stride=launch_rows_stride)
+
+
+class _RankNormBmsLive:
+    def __init__(self, inner: _RankNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_a_norm: cute.Pointer,
+                 kv_a_norm: cute.Pointer, kv_slots: cute.Pointer, q_resid: cute.Pointer,
+                 kv_cache: cute.Pointer, scratch: cute.Pointer, staging: cute.Pointer,
+                 staging_slots: cute.Pointer, launch_rows: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, staging_slot_stride: Int64, launch_rows_stride: Int64,
+                 stream: cuda.CUstream):
+        self.inner._launch(q_a, kv_a, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache, scratch,
+                           rows, stream, live_rows_ptr=live_rows_ptr, staging=staging,
+                           staging_slots=staging_slots, launch_rows=launch_rows,
+                           staging_slot_stride=staging_slot_stride,
+                           launch_rows_stride=launch_rows_stride)
 
 
 class _StageBatchedLive:
@@ -121,7 +176,17 @@ class _SwiGLULive:
 
 def compile_glmf_stage_aot(g=GLM53_FLASH, *, stage, max_rows=64, inter=2048, kv_cache: str = "fp8",
                            live_rows: bool = False):
-    """Projection-free stages, keeping the fused Flash geometry and numerics."""
+    """Projection-free stages, keeping the fused Flash geometry and numerics.
+
+    For ``stage="rank_norm"`` with ``kv_cache="i4m"`` (NoPE BMS), appends Option (a)
+    ``staging``, ``staging_slots``, and ``launch_rows`` operands (before ``live_rows_ptr``
+    when ``live_rows=True``) and ``staging_slot_stride`` / ``launch_rows_stride`` scalars.
+
+    Precondition (Review #1152 I1): within one launch, all rows sharing a non-negative
+    ``staging_slots[row] == s`` must map to the same 64-token physical page
+    (``kv_slots[row] // 64``). Split any page-crossing chunk at the 64-token boundary and seal
+    page ``N`` before reusing slot ``s`` for page ``N + 1``.
+    """
     if not isinstance(g, GLMFGeometry):
         raise ValueError("GLM Flash stages require GLMFGeometry")
     max_rows = _check_rows(max_rows)
@@ -129,17 +194,25 @@ def compile_glmf_stage_aot(g=GLM53_FLASH, *, stage, max_rows=64, inter=2048, kv_
         raise ValueError("kv_cache applies only to stage='rank_norm'")
     scratch = {}
     kv_extra = {}
+    scalars = (Scalar("rows"),)
+    validate_scalars = None
     key = (g, stage, max_rows, inter)
     if stage == "rank_norm":
         launch = _RankNorm(g, max_rows, kv_cache=kv_cache)
+        is_bms = launch.norm.is_bms
         kv_page_bytes = (
             g.kv_page_bytes
             if kv_cache == "fp8"
-            else g.page_rows * launch.norm.record_bytes
+            else launch.norm.page_stride_bytes
         )
         if kv_cache != "fp8":
             kv_extra = {"kv_cache": launch.norm.kv_cache, "record_bytes": launch.norm.record_bytes}
             key = key + (("kv_cache", launch.norm.kv_cache),)
+        if is_bms:
+            kv_extra.update(mla_bms_writer_geometry(launch.norm.kv_layout, launch.norm.page_layout))
+            key = key + ("bms_sealkv_i4_v2_launch_rows",)
+            scalars = scalars + mla_bms_writer_scalars()
+            validate_scalars = validate_mla_bms_writer_scalars
         operands = (
             Operand("q_a", torch.bfloat16, f"[rows,{g.q_lora_rank}]"),
             Operand("kv_a", torch.bfloat16, f"[rows,{g.kv_lora_rank}]"),
@@ -148,10 +221,13 @@ def compile_glmf_stage_aot(g=GLM53_FLASH, *, stage, max_rows=64, inter=2048, kv_
             Operand("kv_slots", torch.int64, "[rows]", align=8),
             Operand("q_resid", torch.bfloat16, f"[rows,{g.q_lora_rank}]", "out"),
             Operand("kv_cache", torch.uint8, f"[pages,{kv_page_bytes}]", "inout"),
-            Operand("scratch", torch.uint8, "[rank_norm_scratch]", "scratch"))
+            Operand("scratch", torch.uint8, "[rank_norm_scratch]", "scratch"),
+            *(mla_bms_writer_operands() if is_bms else ()))
         if live_rows:
             operands = with_live_rows(operands, True)
-            launch = _RankNormLive(launch)
+            launch = _RankNormBmsLive(launch) if is_bms else _RankNormLive(launch)
+        elif is_bms:
+            launch = _RankNormBms(launch)
         scratch = {"scratch": lambda rows: _align(rows * g.qkv_a_width * 2)}
     elif stage in ("absorb", "values"):
         absorb = stage == "absorb"
@@ -183,9 +259,10 @@ def compile_glmf_stage_aot(g=GLM53_FLASH, *, stage, max_rows=64, inter=2048, kv_
     if live_rows:
         key = key + (("live_rows",),)
     return compile_program(launch, name="glmf_stage_" + stage, operands=operands,
-        scalars=(Scalar("rows"),), key=key, scratch=scratch,
+        scalars=scalars, key=key, scratch=scratch,
         geometry={**vars(g), "stage": stage, "max_rows": max_rows, "inter": inter, **kv_extra,
-                  **({"live_rows": True} if live_rows else {})})
+                  **({"live_rows": True} if live_rows else {})},
+        validate_scalars=validate_scalars)
 
 
 class _ProjectedIndexKeys:

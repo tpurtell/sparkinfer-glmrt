@@ -684,7 +684,11 @@ class _Partial:
         from b12x.attention._shared.mla.smem import make_smem_layout
         from ._common import DSV4Geometry
         from .glm_sparse_mla import _traits, _topk, _kv_layout
-        from b12x.attention._shared.kv_int_quant import mla_kv_cache_tag
+        from b12x.attention._shared.kv_int_quant import (
+            KV_BMS_SEAL_ROWS,
+            mla_bms_page_layout,
+            mla_kv_cache_tag,
+        )
         from .dsv4_sparse_mla import _traits as v4_traits
         self.v4 = isinstance(g, DSV4Geometry)
         self.begin, self.heads, self.total_heads = begin, heads, g.heads
@@ -696,12 +700,25 @@ class _Partial:
             raise ValueError("DeepSeek V4 ContextSplit uses its fixed native cache")
         kv_layout = None if self.v4 else _kv_layout(g, kv_cache)
         self.kv_tag = "fp8" if self.v4 else mla_kv_cache_tag(kv_layout)
+        self.is_bms = (not self.v4) and kv_layout.content_fmt == "i4m"
         native_fp8 = self.v4 or kv_layout.content_fmt == "fp8"
         self.record_bytes = 584 if self.v4 else kv_layout.record_bytes
-        self.page_bytes = 149760 if self.v4 else self.page_rows * self.record_bytes
+        if self.v4:
+            self.page_bytes = 149760
+        elif self.is_bms:
+            if self.page_rows != KV_BMS_SEAL_ROWS:
+                raise ValueError(
+                    f"MLA BMS partial reader requires page_rows == {KV_BMS_SEAL_ROWS}, got {self.page_rows}"
+                )
+            self.page_bytes = mla_bms_page_layout(kv_layout, page_rows=self.page_rows).page_stride_bytes
+        else:
+            self.page_bytes = self.page_rows * self.record_bytes
         self.extra_page_bytes = 37440 if self.v4 else 0
         self.scale = (512 ** -0.5) if self.v4 else g.softmax_scale
         traits = v4_traits() if self.v4 else _traits(g, kv_cache)
+        if self.is_bms:
+            from b12x.attention._shared.mla.traits import with_int_decode_record_ring
+            traits = with_int_decode_record_ring(traits)
         if native_fp8 and precision == "bf16":
             from b12x.attention._shared.mla.traits import with_bf16_attention
             traits = replace(with_bf16_attention(traits), q_nope_stride=traits.d_nope + 8)
@@ -861,6 +878,9 @@ def compile_sparse_mla_partial_aot(g=GLM53, *, max_rows: int, head_begin: int = 
                 Operand("lse", torch.float32, f"[rows,{head_count}]", "out", align=4),
                 Operand("scratch", torch.uint8, "[scratch_bytes]", "scratch")), live_rows)
     callable_ = _PartialLive(launch) if live_rows else launch
+    from b12x.attention._shared.kv_int_quant import KV_BMS_PAGE_VERSION
+    from b12x.attention._shared.mla.bms import MLA_BMS_HEADER_BYTES
+
     return compile_program(callable_, name="sparse_mla_partial", operands=operands,
                            scalars=(Scalar("rows"),),
                            key=(g.heads, launch.qk, launch.topk, launch.extra_topk,
@@ -875,6 +895,12 @@ def compile_sparse_mla_partial_aot(g=GLM53, *, max_rows: int, head_begin: int = 
                                      **({"attention_precision": "bf16"} if precision == "bf16" or launch.kv_tag != "fp8" else {}),
                                      **({"kv_cache": launch.kv_tag, "page_bytes": launch.page_bytes}
                                         if launch.kv_tag != "fp8" else {}),
+                                     **({"page_stride_bytes": launch.page_bytes,
+                                         "header_bytes": MLA_BMS_HEADER_BYTES,
+                                         "bms_version": KV_BMS_PAGE_VERSION,
+                                         "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+                                         "page_rows": launch.page_rows}
+                                        if launch.is_bms else {}),
                                      **({"live_rows": True} if live_rows else {})},
                            scratch={"scratch": launch.scratch_bytes}, doc=compile_sparse_mla_partial_aot.__doc__)
 
@@ -913,8 +939,24 @@ def compile_mla_paged_staging_gather_aot(*, kv_cache: str, rope_dim: int = 64,
     widths come from the frozen layout, including padding. This entry point
     is for MLA record pages, not native planar indexer or DeepSeek pages.
     """
-    from b12x.attention._shared.kv_int_quant import parse_mla_kv_cache
+    from b12x.attention._shared.kv_int_quant import (
+        KV_BMS_SEAL_ROWS,
+        mla_bms_page_layout,
+        parse_mla_kv_cache,
+    )
 
+    if isinstance(kv_cache, str) and "i4mr" in kv_cache:
+        raise ValueError(
+            f"rotated BMS KV format {kv_cache!r} (+RHT_128) is not supported for MLA"
+        )
     layout = parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=rope_dim)
+    if layout.content_fmt == "i4m":
+        if int(page_rows) != KV_BMS_SEAL_ROWS:
+            raise ValueError(
+                f"MLA BMS staging gather requires page_rows == {KV_BMS_SEAL_ROWS}, got {page_rows}"
+            )
+        page_bytes = mla_bms_page_layout(layout, page_rows=page_rows).page_stride_bytes
+    else:
+        page_bytes = None
     return compile_paged_staging_gather_aot(row_bytes=layout.record_bytes,
-                                           page_rows=page_rows, live_rows=live_rows)
+                                           page_rows=page_rows, page_bytes=page_bytes, live_rows=live_rows)

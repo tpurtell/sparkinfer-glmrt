@@ -69,6 +69,7 @@ gate weight; the sigmoid top-8 stays native), ``glmf_expert_input_quant``
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import partial
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -80,6 +81,13 @@ from ._common import FLASH, GLM53_FLASH, AotProgram, GLMFGeometry, Operand, Scal
 from ._live_rows import with_live_rows
 from ._kda_contract import KDAGeometry, kda_layout
 from ._glm_kernels import BatchedBf16Gemm, GlmRankNormPackKV, GlmSwiGLU, glm_projection
+from .mla_bms import (
+    mla_bms_seal_inventory,
+    mla_bms_writer_geometry,
+    mla_bms_writer_operands,
+    mla_bms_writer_scalars,
+    validate_mla_bms_writer_scalars,
+)
 from ._glmf_kernels import (
     GlmfAdd,
     GlmfIndexExpand,
@@ -124,6 +132,7 @@ __all__ = [
     "compile_glmf_o_aot",
     "compile_glmf_router_scores_aot",
     "compile_glmf_prefill_router_scores_aot",
+    "glmf_bms_program_inventory",
     "kda_scratch_bytes",
     "mhc_geometry",
     "mla_producer_scratch_bytes",
@@ -1176,6 +1185,8 @@ class _MlaProducer:
         key = (self.qkv_a.key(), self.q_b.key(), self.absorb.key(), self.g)
         if self.pack.kv_layout.content_fmt != "fp8":
             key = key + (("kv_cache", self.pack.kv_cache),)
+        if self.pack.is_bms:
+            key = key + ("bms_sealkv_i4_v2_launch_rows",)
         return key
 
     @cute.jit
@@ -1191,7 +1202,12 @@ class _MlaProducer:
              w_qkv_a_scale: cute.Pointer, q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer, w_q_b: cute.Pointer,
              w_q_b_fp8: cute.Pointer, w_q_b_scale: cute.Pointer, w_uk: cute.Pointer, kv_cache: cute.Pointer,
              query: cute.Pointer, q_resid: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32,
-             stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+             stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None,
+             staging: cute.Pointer | None = None,
+             staging_slots: cute.Pointer | None = None,
+             launch_rows: cute.Pointer | None = None,
+             staging_slot_stride: Int64 | None = None,
+             launch_rows_stride: Int64 | None = None):
         g = self.g
         base = Int64(scratch.toint())
         qkv = _ptr(cutlass.BFloat16, base)
@@ -1202,10 +1218,45 @@ class _MlaProducer:
                        live_rows_ptr=live_rows_ptr)
         # No RoPE: the pack kernel never reads positions or cos_sin.
         self.pack(qkv, q_a_norm, kv_a_norm, kv_slots, kv_slots, _ptr(cutlass.Float32, Int64(kv_slots.toint()), 4),
-                  q_resid, kv_cache, rows, stream, live_rows_ptr=live_rows_ptr)
+                  q_resid, kv_cache, rows, stream, live_rows_ptr=live_rows_ptr,
+                  staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+                  staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride)
         self.q_b.run(q_resid, w_q_b, w_q_b_fp8, w_q_b_scale, q, rows, fp8_rows, qscratch, stream,
                      live_rows_ptr=live_rows_ptr)
         self.absorb(q, w_uk, query, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _MlaProducerBms:
+    def __init__(self, inner: _MlaProducer):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a: cute.Pointer, q_a_norm: cute.Pointer,
+                 kv_a_norm: cute.Pointer, w_q_b: cute.Pointer, w_uk: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, q_resid: cute.Pointer, scratch: cute.Pointer, staging: cute.Pointer,
+                 staging_slots: cute.Pointer, launch_rows: cute.Pointer, rows: Int32,
+                 staging_slot_stride: Int64, launch_rows_stride: Int64, stream: cuda.CUstream):
+        self.inner.body(x, kv_slots, w_qkv_a, w_qkv_a, w_qkv_a, q_a_norm, kv_a_norm, w_q_b, w_q_b, w_q_b,
+                        w_uk, kv_cache, query, q_resid, scratch, rows, Int32(0), stream,
+                        staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+                        staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride)
+
+
+class _MlaProducerBmsLive:
+    def __init__(self, inner: _MlaProducer):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a: cute.Pointer, q_a_norm: cute.Pointer,
+                 kv_a_norm: cute.Pointer, w_q_b: cute.Pointer, w_uk: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, q_resid: cute.Pointer, scratch: cute.Pointer, staging: cute.Pointer,
+                 staging_slots: cute.Pointer, launch_rows: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, staging_slot_stride: Int64, launch_rows_stride: Int64, stream: cuda.CUstream):
+        self.inner.body(x, kv_slots, w_qkv_a, w_qkv_a, w_qkv_a, q_a_norm, kv_a_norm, w_q_b, w_q_b, w_q_b,
+                        w_uk, kv_cache, query, q_resid, scratch, rows, Int32(0), stream,
+                        live_rows_ptr=live_rows_ptr, staging=staging, staging_slots=staging_slots,
+                        launch_rows=launch_rows, staging_slot_stride=staging_slot_stride,
+                        launch_rows_stride=launch_rows_stride)
 
 
 class _MlaProducerLive:
@@ -1248,6 +1299,42 @@ class _MlaProducerFp8Live:
                    live_rows_ptr=live_rows_ptr)
 
 
+class _MlaProducerFp8Bms:
+    def __init__(self, inner: _MlaProducerFp8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a: cute.Pointer, w_qkv_a_fp8: cute.Pointer,
+                 w_qkv_a_scale: cute.Pointer, q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer, w_q_b: cute.Pointer,
+                 w_q_b_fp8: cute.Pointer, w_q_b_scale: cute.Pointer, w_uk: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, q_resid: cute.Pointer, scratch: cute.Pointer, staging: cute.Pointer,
+                 staging_slots: cute.Pointer, launch_rows: cute.Pointer, rows: Int32, fp8_rows: Int32,
+                 staging_slot_stride: Int64, launch_rows_stride: Int64, stream: cuda.CUstream):
+        self.inner.body(x, kv_slots, w_qkv_a, w_qkv_a_fp8, w_qkv_a_scale, q_a_norm, kv_a_norm, w_q_b,
+                        w_q_b_fp8, w_q_b_scale, w_uk, kv_cache, query, q_resid, scratch, rows, fp8_rows,
+                        stream, staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+                        staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride)
+
+
+class _MlaProducerFp8BmsLive:
+    def __init__(self, inner: _MlaProducerFp8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a: cute.Pointer, w_qkv_a_fp8: cute.Pointer,
+                 w_qkv_a_scale: cute.Pointer, q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer, w_q_b: cute.Pointer,
+                 w_q_b_fp8: cute.Pointer, w_q_b_scale: cute.Pointer, w_uk: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, q_resid: cute.Pointer, scratch: cute.Pointer, staging: cute.Pointer,
+                 staging_slots: cute.Pointer, launch_rows: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, fp8_rows: Int32, staging_slot_stride: Int64, launch_rows_stride: Int64,
+                 stream: cuda.CUstream):
+        self.inner.body(x, kv_slots, w_qkv_a, w_qkv_a_fp8, w_qkv_a_scale, q_a_norm, kv_a_norm, w_q_b,
+                        w_q_b_fp8, w_q_b_scale, w_uk, kv_cache, query, q_resid, scratch, rows, fp8_rows,
+                        stream, live_rows_ptr=live_rows_ptr, staging=staging, staging_slots=staging_slots,
+                        launch_rows=launch_rows, staging_slot_stride=staging_slot_stride,
+                        launch_rows_stride=launch_rows_stride)
+
+
 class _MlaProducerW8(_MlaProducer):
     """The MLA producer over FP8-only ``q_a|kv_a`` and ``q_b`` (``Fp8Projection``)."""
 
@@ -1262,11 +1349,16 @@ class _MlaProducerW8(_MlaProducer):
         return ("w8",) + super().key()
 
     @cute.jit
-    def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a_fp8: cute.Pointer,
-                 w_qkv_a_scale: cute.Pointer, q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer,
-                 w_q_b_fp8: cute.Pointer, w_q_b_scale: cute.Pointer, w_uk: cute.Pointer, kv_cache: cute.Pointer,
-                 query: cute.Pointer, q_resid: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32,
-                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+    def _body(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a_fp8: cute.Pointer,
+              w_qkv_a_scale: cute.Pointer, q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer,
+              w_q_b_fp8: cute.Pointer, w_q_b_scale: cute.Pointer, w_uk: cute.Pointer, kv_cache: cute.Pointer,
+              query: cute.Pointer, q_resid: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32,
+              stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None,
+              staging: cute.Pointer | None = None,
+              staging_slots: cute.Pointer | None = None,
+              launch_rows: cute.Pointer | None = None,
+              staging_slot_stride: Int64 | None = None,
+              launch_rows_stride: Int64 | None = None):
         g = self.g
         base = Int64(scratch.toint())
         qkv = _ptr(cutlass.BFloat16, base)
@@ -1276,10 +1368,21 @@ class _MlaProducerW8(_MlaProducer):
         self.qkv_a(x, w_qkv_a_fp8, w_qkv_a_scale, qkv, rows, fp8_rows, qscratch, stream,
                    live_rows_ptr=live_rows_ptr)
         self.pack(qkv, q_a_norm, kv_a_norm, kv_slots, kv_slots, _ptr(cutlass.Float32, Int64(kv_slots.toint()), 4),
-                  q_resid, kv_cache, rows, stream, live_rows_ptr=live_rows_ptr)
+                  q_resid, kv_cache, rows, stream, live_rows_ptr=live_rows_ptr,
+                  staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+                  staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride)
         self.q_b(q_resid, w_q_b_fp8, w_q_b_scale, q, rows, fp8_rows, qscratch, stream,
                  live_rows_ptr=live_rows_ptr)
         self.absorb(q, w_uk, query, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a_fp8: cute.Pointer,
+                 w_qkv_a_scale: cute.Pointer, q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer,
+                 w_q_b_fp8: cute.Pointer, w_q_b_scale: cute.Pointer, w_uk: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, q_resid: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32,
+                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        self._body(x, kv_slots, w_qkv_a_fp8, w_qkv_a_scale, q_a_norm, kv_a_norm, w_q_b_fp8, w_q_b_scale,
+                   w_uk, kv_cache, query, q_resid, scratch, rows, fp8_rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _MlaProducerW8Live:
@@ -1296,6 +1399,42 @@ class _MlaProducerW8Live:
                    w_uk, kv_cache, query, q_resid, scratch, rows, fp8_rows, stream, live_rows_ptr=live_rows_ptr)
 
 
+class _MlaProducerW8Bms:
+    def __init__(self, inner: _MlaProducerW8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a_fp8: cute.Pointer,
+                 w_qkv_a_scale: cute.Pointer, q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer,
+                 w_q_b_fp8: cute.Pointer, w_q_b_scale: cute.Pointer, w_uk: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, q_resid: cute.Pointer, scratch: cute.Pointer, staging: cute.Pointer,
+                 staging_slots: cute.Pointer, launch_rows: cute.Pointer, rows: Int32, fp8_rows: Int32,
+                 staging_slot_stride: Int64, launch_rows_stride: Int64, stream: cuda.CUstream):
+        self.inner._body(x, kv_slots, w_qkv_a_fp8, w_qkv_a_scale, q_a_norm, kv_a_norm, w_q_b_fp8, w_q_b_scale,
+                         w_uk, kv_cache, query, q_resid, scratch, rows, fp8_rows, stream,
+                         staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+                         staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride)
+
+
+class _MlaProducerW8BmsLive:
+    def __init__(self, inner: _MlaProducerW8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a_fp8: cute.Pointer,
+                 w_qkv_a_scale: cute.Pointer, q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer,
+                 w_q_b_fp8: cute.Pointer, w_q_b_scale: cute.Pointer, w_uk: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, q_resid: cute.Pointer, scratch: cute.Pointer, staging: cute.Pointer,
+                 staging_slots: cute.Pointer, launch_rows: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, fp8_rows: Int32, staging_slot_stride: Int64, launch_rows_stride: Int64,
+                 stream: cuda.CUstream):
+        self.inner._body(x, kv_slots, w_qkv_a_fp8, w_qkv_a_scale, q_a_norm, kv_a_norm, w_q_b_fp8, w_q_b_scale,
+                         w_uk, kv_cache, query, q_resid, scratch, rows, fp8_rows, stream,
+                         live_rows_ptr=live_rows_ptr, staging=staging, staging_slots=staging_slots,
+                         launch_rows=launch_rows, staging_slot_stride=staging_slot_stride,
+                         launch_rows_stride=launch_rows_stride)
+
+
 def compile_glmf_mla_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: int, fp8=False,
                                   fp8_only: str | None = None, kv_cache: str = "fp8",
                                   live_rows: bool = False) -> AotProgram:
@@ -1304,15 +1443,36 @@ def compile_glmf_mla_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: in
     (``fp8="prefill"``: ``fp8_rows`` switches block-FP8 GEMMs). ``fp8_only`` (``"decode"`` /
     ``"prefill"``) takes ``w_qkv_a``/``w_q_b`` as E4M3 + scales only: decode rows up to
     ``fp8_rows`` run the GEMV, the rest the W8A16 TMA GEMM; prefill rows run W8A8 when
-    ``fp8_rows`` is nonzero, else W8A16."""
+    ``fp8_rows`` is nonzero, else W8A16.
+
+    When ``kv_cache == "i4m"`` (NoPE BMS), appends Option (a) ``staging``, ``staging_slots``,
+    and ``launch_rows`` operands (before ``live_rows_ptr`` when ``live_rows=True``) and
+    ``staging_slot_stride`` / ``launch_rows_stride`` scalars.
+
+    Precondition (Review #1152 I1): within one launch, all rows sharing a non-negative
+    ``staging_slots[row] == s`` must map to the same 64-token physical page
+    (``kv_slots[row] // 64``). Split any page-crossing chunk at the 64-token boundary and seal
+    page ``N`` before reusing slot ``s`` for page ``N + 1``.
+    """
     max_rows = _check_rows(max_rows)
     w8_prefill = _w8_mode(fp8_only)
     if w8_prefill is not None:
         if live_rows and w8_prefill:
             raise ValueError("live_rows is supported only for decode MLA producer programs")
         launch = _MlaProducerW8(g, max_rows, w8_prefill, kv_cache=kv_cache)
+        is_bms = launch.pack.is_bms
         h, q, n = g.hidden, g.q_lora_rank, g.heads
-        kv_page_bytes = g.page_rows * launch.pack.record_bytes
+        kv_page_bytes = launch.pack.page_stride_bytes
+        if is_bms:
+            program_launch = _MlaProducerW8BmsLive(launch) if live_rows else _MlaProducerW8Bms(launch)
+            bms_operands = mla_bms_writer_operands()
+            scalars = _fp8_scalars(True, w8_prefill) + mla_bms_writer_scalars()
+            validate_scalars = validate_mla_bms_writer_scalars
+        else:
+            program_launch = _MlaProducerW8Live(launch) if live_rows else launch
+            bms_operands = ()
+            scalars = _fp8_scalars(True, w8_prefill)
+            validate_scalars = None
         operands = with_live_rows((
             Operand("x", torch.bfloat16, f"[rows,{h}]"),
             Operand("kv_slots", torch.int64, "[rows]", align=8),
@@ -1325,6 +1485,7 @@ def compile_glmf_mla_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: in
             Operand("query", torch.bfloat16, f"[rows,{n},{g.latent_dim}]", "out"),
             Operand("q_resid", torch.bfloat16, f"[rows,{q}]", "out"),
             Operand("scratch", torch.uint8, "[mla_producer_scratch_bytes]", "scratch"),
+            *bms_operands,
         ), live_rows)
         geometry = {"exact_row_cap": min(launch.qkv_a.exact_row_cap, launch.q_b.exact_row_cap),
                     "hidden": h, "q_lora_rank": q, "heads": n, "max_rows": max_rows, "fp8_weights": "only",
@@ -1332,20 +1493,36 @@ def compile_glmf_mla_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: in
                     **({"live_rows": True} if live_rows else {})}
         if launch.pack.kv_layout.content_fmt != "fp8":
             geometry["kv_cache"] = launch.pack.kv_cache
-        program_launch = _MlaProducerW8Live(launch) if live_rows else launch
+        if is_bms:
+            geometry.update(mla_bms_writer_geometry(launch.pack.kv_layout, launch.pack.page_layout))
         return compile_program(
-            program_launch, name="glmf_mla_producer", operands=operands, scalars=_fp8_scalars(True, w8_prefill),
+            program_launch, name="glmf_mla_producer", operands=operands, scalars=scalars,
             key=(max_rows, "w8", fp8_only, launch.key()) + (("live_rows",) if live_rows else ()),
             geometry=geometry,
             scratch={"scratch": lambda rows: mla_producer_scratch_bytes(g, rows, w8_prefill)},
             doc=__doc__,
+            validate_scalars=validate_scalars,
         )
     fp8_on, prefill = _fp8_mode(fp8)
     if live_rows and prefill:
         raise ValueError("live_rows is supported only for decode MLA producer programs")
     launch = (_MlaProducerFp8 if fp8_on else _MlaProducer)(g, fp8, max_rows, kv_cache=kv_cache)
+    is_bms = launch.pack.is_bms
     h, q, n = g.hidden, g.q_lora_rank, g.heads
-    kv_page_bytes = g.page_rows * launch.pack.record_bytes
+    kv_page_bytes = launch.pack.page_stride_bytes
+    if is_bms:
+        if fp8_on:
+            program_launch = _MlaProducerFp8BmsLive(launch) if live_rows else _MlaProducerFp8Bms(launch)
+        else:
+            program_launch = _MlaProducerBmsLive(launch) if live_rows else _MlaProducerBms(launch)
+        bms_operands = mla_bms_writer_operands()
+        scalars = _fp8_scalars(fp8_on, prefill) + mla_bms_writer_scalars()
+        validate_scalars = validate_mla_bms_writer_scalars
+    else:
+        program_launch = (_MlaProducerFp8Live(launch) if fp8_on else _MlaProducerLive(launch)) if live_rows else launch
+        bms_operands = ()
+        scalars = _fp8_scalars(fp8_on, prefill)
+        validate_scalars = None
     operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
         Operand("kv_slots", torch.int64, "[rows]", align=8),
@@ -1360,6 +1537,7 @@ def compile_glmf_mla_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: in
         Operand("query", torch.bfloat16, f"[rows,{n},{g.latent_dim}]", "out"),
         Operand("q_resid", torch.bfloat16, f"[rows,{q}]", "out"),
         Operand("scratch", torch.uint8, "[mla_producer_scratch_bytes]", "scratch"),
+        *bms_operands,
     ), live_rows)
     geometry = {"exact_row_cap": min(launch.qkv_a.exact_row_cap, launch.q_b.exact_row_cap),
                 "hidden": h, "q_lora_rank": q, "heads": n, "max_rows": max_rows,
@@ -1367,13 +1545,15 @@ def compile_glmf_mla_producer_aot(g: GLMFGeometry = GLM53_FLASH, *, max_rows: in
                 **({"live_rows": True} if live_rows else {})}
     if launch.pack.kv_layout.content_fmt != "fp8":
         geometry["kv_cache"] = launch.pack.kv_cache
-    program_launch = (_MlaProducerFp8Live(launch) if fp8_on else _MlaProducerLive(launch)) if live_rows else launch
+    if is_bms:
+        geometry.update(mla_bms_writer_geometry(launch.pack.kv_layout, launch.pack.page_layout))
     return compile_program(
-        program_launch, name="glmf_mla_producer", operands=operands, scalars=_fp8_scalars(fp8_on, prefill),
+        program_launch, name="glmf_mla_producer", operands=operands, scalars=scalars,
         key=(max_rows, fp8, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry=geometry,
         scratch={"scratch": lambda rows: mla_producer_scratch_bytes(g, rows, prefill)},
         doc=__doc__,
+        validate_scalars=validate_scalars,
     )
 
 
@@ -2363,6 +2543,78 @@ def compile_glmf_kda_commit_c_aot(g: GLMFGeometry = GLM53_FLASH, *, state_dtype:
                   "tail_bytes": TAIL_BYTES, **_state_geometry(state_dtype, "window")},
         doc=compile_glmf_kda_commit_c_aot.__doc__,
     )
+
+
+def glmf_bms_program_inventory(
+    g: GLMFGeometry = GLM53_FLASH,
+    *,
+    prefix: str = "glmf",
+    include_bms: bool = False,
+    decode_rows: int = 64,
+    prefill_rows: int = 4096,
+    sm_count: int | None = None,
+) -> dict[str, tuple[int, partial]]:
+    """Opt-in GLM 5.3 Flash (NoPE ``i4m``) BMS export inventory (returns ``{}`` when ``include_bms=False``)."""
+    if not include_bms:
+        return {}
+    from .context_split import compile_mla_paged_staging_gather_aot
+    from .glm_sparse_mla import compile_glm_sparse_mla_aot
+    from .glmf_split import compile_glmf_stage_aot
+
+    items = mla_bms_seal_inventory(prefix, rope_fmts=(None,), mixed_nope=False, include_bms=True)
+    for cap, mode in ((decode_rows, "decode"), (prefill_rows, "prefill")):
+        items[f"{prefix}_mla_producer_kvi4m_m{cap}"] = (
+            cap,
+            partial(compile_glmf_mla_producer_aot, g, max_rows=cap, fp8_only=mode, kv_cache="i4m"),
+        )
+        items[f"{prefix}_mla_producer_bf16_kvi4m_m{cap}"] = (
+            cap,
+            partial(compile_glmf_mla_producer_aot, g, max_rows=cap, kv_cache="i4m"),
+        )
+        items[f"{prefix}_stage_rank_norm_kvi4m_m{cap}"] = (
+            cap,
+            partial(compile_glmf_stage_aot, g, stage="rank_norm", max_rows=cap, kv_cache="i4m"),
+        )
+        items[f"{prefix}_sparse_mla_{mode}_kvi4m_m{cap}"] = (
+            cap,
+            partial(
+                compile_glm_sparse_mla_aot,
+                g,
+                route=mode,
+                max_rows=cap,
+                name=f"{prefix}_sparse_mla",
+                fp32_partials=(mode == "decode"),
+                kv_cache="i4m",
+                **({"sm_count": sm_count} if sm_count is not None and mode == "decode" else {}),
+            ),
+        )
+    items[f"{prefix}_mla_producer_kvi4m_m{decode_rows}_live"] = (
+        decode_rows,
+        partial(compile_glmf_mla_producer_aot, g, max_rows=decode_rows, fp8_only="decode", kv_cache="i4m", live_rows=True),
+    )
+    items[f"{prefix}_stage_rank_norm_kvi4m_m{decode_rows}_live"] = (
+        decode_rows,
+        partial(compile_glmf_stage_aot, g, stage="rank_norm", max_rows=decode_rows, kv_cache="i4m", live_rows=True),
+    )
+    items[f"{prefix}_sparse_mla_decode_kvi4m_m{decode_rows}_live"] = (
+        decode_rows,
+        partial(
+            compile_glm_sparse_mla_aot,
+            g,
+            route="decode",
+            max_rows=decode_rows,
+            name=f"{prefix}_sparse_mla",
+            fp32_partials=True,
+            kv_cache="i4m",
+            live_rows=True,
+            **({"sm_count": sm_count} if sm_count is not None else {}),
+        ),
+    )
+    items[f"{prefix}_paged_staging_gather_kv_kvi4m"] = (
+        prefill_rows,
+        partial(compile_mla_paged_staging_gather_aot, kv_cache="i4m", rope_dim=0, page_rows=g.page_rows),
+    )
+    return items
 
 
 __all__ += [

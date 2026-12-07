@@ -45,12 +45,15 @@ from b12x._lib.intrinsics import (
 )
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo, _ld_cached
 from b12x.attention._shared.kv_int_quant import (
+    KV_BMS_SEAL_ROWS,
     finish_mla_int_i4_zps,
+    mla_bms_page_layout,
     mla_kv_cache_tag,
     parse_mla_kv_cache,
     store_mla_int_latent_group64,
     store_mla_rope_and_pad,
 )
+from b12x.attention._shared.mla.bms import MLA_BMS_CHANNELS, zero_mla_bms_headers
 
 from ._fp8_weights import _e4m3x8_scaled_bf16, _ld_f32
 from ._live_rows import exit_thread, load_live_rows
@@ -247,13 +250,27 @@ class GlmAddRmsNorm:
 
 
 class GlmRankNormPackKV:
-    """q_a/kv_a layer norms, key RoPE and the FP8 656-byte latent record.
+    """q_a/kv_a layer norms, key RoPE and the latent KV record (FP8, BF16, K1 int, or BMS ``i4m``).
 
-    ``qkv`` is BF16 ``[rows, Q + 576]`` (``[q_a | kv latent 512 | k_rot 64]``).
+    ``qkv`` is BF16 ``[rows, Q + 512 + rope]`` (``[q_a | kv latent 512 | k_rot 64]``).
     Writes ``q_resid = q_a_layernorm(q_a)`` BF16 ``[rows, Q]`` and, at
-    ``slots[row]`` (``page * 64 + row``; negative skips), the record
-    ``[512 E4M3 | 4 FP32 group scales | 64 BF16 RoPE]`` of
-    ``kv_a_layernorm(latent)`` with group scale ``amax / 448``.
+    ``slots[row]`` (``page * 64 + row``; negative skips), the latent record of
+    ``kv_a_layernorm(latent)``.
+
+    For BMS ``kv_cache`` (``i4m`` / ``i4m:bf16`` / ``i4m:i8``, ``page_rows == 64``):
+
+    * Writes the K1 open ``i4`` record at ``Int64(page) * page_stride_bytes + row * record_bytes``
+      and zeroes all 4 ``sealkv_i4`` block headers on ``row == 0``.
+    * **Review #1152 I1 page-crossing staging precondition:** within any single launch, all rows
+      sharing a non-negative ``staging_slots[row] == s`` MUST belong to the same 64-token
+      physical page (``slots[row] // 64``). The runtime must split any page-crossing chunk at
+      the 64-token boundary and seal page ``N`` before writing rows of page ``N + 1`` into
+      staging slot ``s``.
+    * **Review #1152 I2 Option (a) ``BmsLaunchRows``:** rows with ``staging_slots[row] < 0``
+      skip persistent ``staging`` with zero dereference; when ``launch_rows_stride == 512``
+      (prefill), post-norm BF16 latent rows also materialize linearly in ``launch_rows[row]``
+      for ``compile_mla_bms_seal_from_launch_rows_aot``. Decode passes ``launch_rows_stride == 0``
+      so ``launch_rows`` is never dereferenced.
     """
 
     threads = 256
@@ -263,8 +280,13 @@ class GlmRankNormPackKV:
         self.rope = int(rope)
         if self.rope not in (0, 2 * ROPE_PAIRS):
             raise ValueError("the latent record carries 64 RoPE dims or none (GLM 5.3 Flash)")
+        if isinstance(kv_cache, str) and "i4mr" in kv_cache:
+            raise ValueError(
+                f"rotated BMS KV format {kv_cache!r} (+RHT_128) is not supported for MLA"
+            )
         self.kv_layout = parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=self.rope)
         self.kv_cache = mla_kv_cache_tag(self.kv_layout)
+        self.is_bms = self.kv_layout.content_fmt == "i4m"
         # q_rank 0: MLA without q-LoRA (Mistral Large 4); no q_resid is written.
         self.q_rank = int(q_rank)
         if self.q_rank % self.threads:
@@ -279,32 +301,75 @@ class GlmRankNormPackKV:
                 f"record_bytes={self.record_bytes} mismatches kv_cache={self.kv_cache!r} "
                 f"(expected {self.kv_layout.record_bytes})"
             )
+        if self.is_bms:
+            if self.page_rows != KV_BMS_SEAL_ROWS:
+                raise ValueError(
+                    f"MLA BMS kv_cache {self.kv_cache!r} requires page_rows == {KV_BMS_SEAL_ROWS}, "
+                    f"got {self.page_rows}"
+                )
+            self.page_layout = mla_bms_page_layout(self.kv_layout, page_rows=self.page_rows)
+            self.page_stride_bytes = self.page_layout.page_stride_bytes
+            self.bms_channels = MLA_BMS_CHANNELS
+        else:
+            self.page_layout = None
+            self.page_stride_bytes = self.page_rows * self.record_bytes
+            self.bms_channels = 0
 
     @cute.jit
     def __call__(self, qkv: cute.Pointer, q_norm: cute.Pointer, kv_norm: cute.Pointer,
                  positions: cute.Pointer, slots: cute.Pointer, cos_sin: cute.Pointer,
                  q_resid: cute.Pointer, cache: cute.Pointer, rows: Int32, stream: cuda.CUstream,
-                 live_rows_ptr: cute.Pointer | None = None):
+                 live_rows_ptr: cute.Pointer | None = None,
+                 staging: cute.Pointer | None = None,
+                 staging_slots: cute.Pointer | None = None,
+                 launch_rows: cute.Pointer | None = None,
+                 staging_slot_stride: Int64 | None = None,
+                 launch_rows_stride: Int64 | None = None):
         width = self.q_rank + 512 + self.rope
         m = Int64(rows)
-        self.kernel(
-            cute.make_tensor(qkv, cute.make_layout((m, width), stride=(width, 1))),
-            cute.make_tensor(q_norm, cute.make_layout((max(self.q_rank, 1),))),
-            cute.make_tensor(kv_norm, cute.make_layout((512,))),
-            cute.make_tensor(positions, cute.make_layout((m,))),
-            cute.make_tensor(slots, cute.make_layout((m,))),
-            cos_sin,
-            cute.make_tensor(q_resid, cute.make_layout((m, max(self.q_rank, 1)), stride=(max(self.q_rank, 1), 1))),
-            cache,
-            rows,
-            live_rows_ptr,
-        ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        if cutlass.const_expr(self.is_bms):
+            if rows > Int32(0):
+                self.kernel(
+                    cute.make_tensor(qkv, cute.make_layout((m, width), stride=(width, 1))),
+                    cute.make_tensor(q_norm, cute.make_layout((max(self.q_rank, 1),))),
+                    cute.make_tensor(kv_norm, cute.make_layout((512,))),
+                    cute.make_tensor(positions, cute.make_layout((m,))),
+                    cute.make_tensor(slots, cute.make_layout((m,))),
+                    cos_sin,
+                    cute.make_tensor(q_resid, cute.make_layout((m, max(self.q_rank, 1)), stride=(max(self.q_rank, 1), 1))),
+                    cache,
+                    rows,
+                    live_rows_ptr,
+                    staging,
+                    staging_slots,
+                    launch_rows,
+                    staging_slot_stride,
+                    launch_rows_stride,
+                ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(
+                cute.make_tensor(qkv, cute.make_layout((m, width), stride=(width, 1))),
+                cute.make_tensor(q_norm, cute.make_layout((max(self.q_rank, 1),))),
+                cute.make_tensor(kv_norm, cute.make_layout((512,))),
+                cute.make_tensor(positions, cute.make_layout((m,))),
+                cute.make_tensor(slots, cute.make_layout((m,))),
+                cos_sin,
+                cute.make_tensor(q_resid, cute.make_layout((m, max(self.q_rank, 1)), stride=(max(self.q_rank, 1), 1))),
+                cache,
+                rows,
+                live_rows_ptr,
+            ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, qkv: cute.Tensor, q_norm: cute.Tensor, kv_norm: cute.Tensor,
                positions: cute.Tensor, slots: cute.Tensor, cos_sin: cute.Pointer,
                q_resid: cute.Tensor, cache: cute.Pointer, rows: Int32,
-               live_rows_ptr: cute.Pointer | None = None):
+               live_rows_ptr: cute.Pointer | None = None,
+               staging: cute.Pointer | None = None,
+               staging_slots: cute.Pointer | None = None,
+               launch_rows: cute.Pointer | None = None,
+               staging_slot_stride: Int64 | None = None,
+               launch_rows_stride: Int64 | None = None):
         token = Int64(cute.arch.block_idx()[0])
         if cutlass.const_expr(live_rows_ptr is not None):
             if token >= Int64(load_live_rows(rows, live_rows_ptr)):
@@ -345,8 +410,8 @@ class GlmRankNormPackKV:
         if slot >= Int64(0):
             page = slot // Int64(self.page_rows)
             row = slot - page * Int64(self.page_rows)
-            record = Int64(cache.toint()) + page * Int64(self.page_rows * self.record_bytes) \
-                + row * Int64(self.record_bytes)
+            page_base = Int64(cache.toint()) + page * Int64(self.page_stride_bytes)
+            record = page_base + row * Int64(self.record_bytes)
             if cutlass.const_expr(self.kv_layout.content_fmt == "fp8"):
                 if tidx < Int32(128):
                     normalized = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), Float32)
@@ -405,13 +470,33 @@ class GlmRankNormPackKV:
                 d1 = d0 + Int32(1)
                 v0 = _bf16(Float32(kv_norm[d0]) * _bf16(Float32(qkv[token, Int64(self.q_rank) + Int64(d0)]) * k_inv))
                 v1 = _bf16(Float32(kv_norm[d1]) * _bf16(Float32(qkv[token, Int64(self.q_rank) + Int64(d1)]) * k_inv))
+                if cutlass.const_expr(self.is_bms):
+                    stage_slot = Int64(
+                        cute.make_tensor(staging_slots, cute.make_layout((token + Int64(1),)))[token]
+                    )
+                    packed_latent = pack_f32x2_to_bfloat2(v0, v1)
+                    if stage_slot >= Int64(0):
+                        stage_addr = (
+                            Int64(staging.toint())
+                            + stage_slot * (staging_slot_stride * Int64(2))
+                            + row * Int64(MLA_BMS_CHANNELS * 2)
+                            + tidx.to(Int64) * Int64(4)
+                        )
+                        st_global_u32(stage_addr, packed_latent)
+                    if launch_rows_stride > Int64(0):
+                        launch_addr = (
+                            Int64(launch_rows.toint())
+                            + token * (launch_rows_stride * Int64(2))
+                            + tidx.to(Int64) * Int64(4)
+                        )
+                        st_global_u32(launch_addr, packed_latent)
                 zp_smem = shared_ptr_to_u32(storage.sums.data_ptr())
-                if cutlass.const_expr(self.kv_layout.content_fmt == "i4"):
+                if cutlass.const_expr(self.kv_layout.content_fmt in ("i4", "i4m")):
                     cute.arch.sync_threads()
                 store_mla_int_latent_group64(
                     record, v0, v1, warp_id, lane, zp_smem, layout=self.kv_layout
                 )
-                if cutlass.const_expr(self.kv_layout.content_fmt == "i4"):
+                if cutlass.const_expr(self.kv_layout.content_fmt in ("i4", "i4m")):
                     cute.arch.sync_threads()
                     finish_mla_int_i4_zps(record, tidx, zp_smem, layout=self.kv_layout)
                 if warp_id == Int32(0):
@@ -431,6 +516,9 @@ class GlmRankNormPackKV:
                     store_mla_rope_and_pad(
                         record, r0, r1, lane, layout=self.kv_layout, strided32=True
                     )
+                    if cutlass.const_expr(self.is_bms):
+                        if row == Int64(0):
+                            zero_mla_bms_headers(page_base, self.record_bytes, lane)
 
 
 class GlmQueryRope:

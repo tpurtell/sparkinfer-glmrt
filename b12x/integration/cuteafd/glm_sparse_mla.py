@@ -88,10 +88,19 @@ def _topk(g) -> int:
 
 
 def _kv_layout(g, kv_cache: str = "fp8"):
-    from b12x.attention._shared.kv_int_quant import parse_mla_kv_cache
+    from b12x.attention._shared.kv_int_quant import KV_BMS_SEAL_ROWS, parse_mla_kv_cache
 
+    if isinstance(kv_cache, str) and "i4mr" in kv_cache:
+        raise ValueError(
+            f"rotated BMS KV format {kv_cache!r} (+RHT_128) is not supported for MLA"
+        )
     rope_dim = 0 if _qk(g) == 512 else 64
-    return parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=rope_dim)
+    layout = parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=rope_dim)
+    if layout.content_fmt == "i4m" and int(g.page_rows) != KV_BMS_SEAL_ROWS:
+        raise ValueError(
+            f"MLA BMS kv_cache {kv_cache!r} requires page_rows == {KV_BMS_SEAL_ROWS}, got {g.page_rows}"
+        )
+    return layout
 
 
 def _traits(g=GLM53, kv_cache: str = "fp8"):
@@ -449,8 +458,12 @@ def compile_glm_sparse_mla_aot(g: GLMGeometry = GLM53, *, route: str = "prefill"
         buckets = launch.buckets
     else:
         raise ValueError("route must be 'prefill' or 'decode'")
+    from b12x.attention._shared.kv_int_quant import KV_BMS_PAGE_VERSION
+    from b12x.attention._shared.mla.bms import MLA_BMS_HEADER_BYTES
+
     n, k = g.heads, _topk(g)
     kv_page_bytes = getattr(launch, "kv_page_bytes", g.kv_page_bytes)
+    is_bms = launch.kv_layout.content_fmt == "i4m"
     operands = with_live_rows((
         Operand("q", torch.bfloat16, f"[rows,{n},{_qk(g)}]"),
         Operand("kv_cache", torch.uint8, f"[pages,{kv_page_bytes}]"),
@@ -477,6 +490,12 @@ def compile_glm_sparse_mla_aot(g: GLMGeometry = GLM53, *, route: str = "prefill"
                   **({"attention_precision": "bf16"} if precision == "bf16" else {}),
                   **({"kv_cache": launch.kv_tag, "record_bytes": launch.kv_layout.record_bytes}
                      if kv_cache != "fp8" else {}),
+                  **({"page_stride_bytes": kv_page_bytes,
+                      "header_bytes": MLA_BMS_HEADER_BYTES,
+                      "bms_version": KV_BMS_PAGE_VERSION,
+                      "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+                      "page_rows": g.page_rows}
+                     if is_bms else {}),
                   **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: sparse_mla_scratch_bytes(g, route=route, rows=rows, buckets=buckets,
                                                                fp32_partials=fp32_partials)},

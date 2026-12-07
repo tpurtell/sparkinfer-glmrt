@@ -5,7 +5,11 @@ import torch
 
 from b12x.attention._shared import kv_int_quant as k1
 from b12x.attention._shared.mla.bms import mla_bms_page_stride
-from b12x.integration.cuteafd.mla_bms import compile_mla_bms_open_write_aot, compile_mla_bms_seal_aot
+from b12x.integration.cuteafd.mla_bms import (
+    compile_mla_bms_open_write_aot,
+    compile_mla_bms_seal_aot,
+    compile_mla_bms_seal_from_launch_rows_aot,
+)
 from tests.attention.test_kv_int_quant import _make_adversarial_groups
 
 
@@ -86,7 +90,9 @@ def test_native_open_seal_and_page_reuse(rope_fmt, high_pid):
     pids = torch.tensor([page], device=device, dtype=torch.int32)
     writer = compile_mla_bms_open_write_aot(rope_fmt)
     seal = compile_mla_bms_seal_aot(rope_fmt)
-    writer.launch(latent, rope, pool, staging, slots, source, scalars=(64 * 512, 64))
+    seal_launch = compile_mla_bms_seal_from_launch_rows_aot(rope_fmt)
+    num_pages = page + 1
+    writer.launch(latent, rope, pool, staging, slots, source, scalars=(64 * 512, num_pages, 64))
     token_bytes = 64 * lay.record_bytes
     oracle = k1.pack_mla_record_torch(latent, rope, lay)
     if rope_fmt == "bf16":
@@ -96,13 +102,21 @@ def test_native_open_seal_and_page_reuse(rope_fmt, high_pid):
     _assert_records_equal(pool[page, :token_bytes].view(64, -1), oracle, lay, origin="BMS open vs Torch")
     assert torch.count_nonzero(pool[page, token_bytes:]) == 0
     assert torch.equal(staging[1].view(torch.int16), latent.view(torch.int16))
-    seal.launch(staging, pool, source, pids, scalars=(64 * 512, 1))
+    seal.launch(staging, pool, source, pids, scalars=(64 * 512, num_pages, 1))
     records, headers, _ = _seal_oracle(latent, rope, lay)
     expected = torch.cat((records.flatten(), headers.flatten()))
     assert torch.equal(expected, k1.seal_mla_bms_page_torch(latent, rope, k1.mla_record_layout("i4m", rope_fmt)))
     assert torch.equal(pool[page], expected)
+    # Option (a) BmsLaunchRows seal produces byte-identical pages (RFC #402 G2) with staging=None on open_write.
+    pool[page].fill_(255)
+    no_stage = torch.full((64,), -1, device=device, dtype=torch.int32)
+    writer.launch(latent, rope, pool, None, slots, no_stage, scalars=(0, num_pages, 64))
+    assert torch.count_nonzero(pool[page, token_bytes:]) == 0
+    starts = torch.tensor([0], device=device, dtype=torch.int32)
+    seal_launch.launch(latent, pool, starts, pids, scalars=(num_pages, 1))
+    assert torch.equal(pool[page], expected)
     # Row zero of the next owner also resets a previously sealed physical page.
-    writer.launch(latent, rope, pool, staging, slots, source, scalars=(64 * 512, 1))
+    writer.launch(latent, rope, pool, staging, slots, source, scalars=(64 * 512, num_pages, 1))
     assert torch.count_nonzero(pool[page, token_bytes:]) == 0
 
 

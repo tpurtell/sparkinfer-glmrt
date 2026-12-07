@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
+from functools import partial
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -80,11 +81,18 @@ from ._glm_kernels import (BatchedBf16Gemm, GlmIndexPost, GlmRankNormPackKV, _bl
                            _rsqrt)
 from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from ._query_scale import QueryScale
+from .mla_bms import (
+    mla_bms_seal_inventory,
+    mla_bms_writer_geometry,
+    mla_bms_writer_operands,
+    mla_bms_writer_scalars,
+    validate_mla_bms_writer_scalars,
+)
 
 __all__ = ["ML4", "ML4_TP2", "Ml4Geometry", "LayerNormBias", "compile_index_post_aot", "compile_layer_norm_aot",
            "compile_index_q_fp8_aot", "compile_kv_b_aot", "compile_query_scale_aot", "compile_rank_pack_aot",
-           "compile_sparse_mla_aot", "nope_attention", "rope_attention", "ML4_DRAFT", "ML4_DRAFT_TP2",
-           "Ml4DraftGeometry", "compile_draft_producer_aot", "compile_draft_attention_aot",
+           "compile_sparse_mla_aot", "ml4_bms_program_inventory", "nope_attention", "rope_attention", "ML4_DRAFT",
+           "ML4_DRAFT_TP2", "Ml4DraftGeometry", "compile_draft_producer_aot", "compile_draft_attention_aot",
            "compile_draft_output_aot"]
 
 
@@ -415,15 +423,24 @@ class _RankPack:
         key = ("rank_pack", self.pack.rope, self.pack.eps, self.pack.page_rows)
         if self.pack.kv_layout.content_fmt != "fp8":
             key = key + (("kv_cache", self.pack.kv_cache),)
+        if self.pack.is_bms:
+            key = key + ("bms_sealkv_i4_v2_launch_rows",)
         return key
 
     @cute.jit
     def _launch(self, kv: cute.Pointer, kv_a_norm: cute.Pointer, positions: cute.Pointer, slots: cute.Pointer,
                 cos_sin: cute.Pointer, cache: cute.Pointer, rows: Int32, stream: cuda.CUstream,
-                live_rows_ptr: cute.Pointer | None = None):
+                live_rows_ptr: cute.Pointer | None = None,
+                staging: cute.Pointer | None = None,
+                staging_slots: cute.Pointer | None = None,
+                launch_rows: cute.Pointer | None = None,
+                staging_slot_stride: Int64 | None = None,
+                launch_rows_stride: Int64 | None = None):
         # q_norm / q_resid are never read or written at q_rank 0: bind live pointers.
         self.pack(kv, kv_a_norm, kv_a_norm, positions, slots, cos_sin, kv, cache, rows, stream,
-                  live_rows_ptr=live_rows_ptr)
+                  live_rows_ptr=live_rows_ptr, staging=staging, staging_slots=staging_slots,
+                  launch_rows=launch_rows, staging_slot_stride=staging_slot_stride,
+                  launch_rows_stride=launch_rows_stride)
 
     @cute.jit
     def __call__(self, kv: cute.Pointer, kv_a_norm: cute.Pointer, positions: cute.Pointer, slots: cute.Pointer,
@@ -442,29 +459,86 @@ class _RankPackLive:
         self.inner._launch(kv, kv_a_norm, positions, slots, cos_sin, cache, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
+class _RankPackBms:
+    def __init__(self, inner: _RankPack):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, kv: cute.Pointer, kv_a_norm: cute.Pointer, positions: cute.Pointer, slots: cute.Pointer,
+                 cos_sin: cute.Pointer, cache: cute.Pointer, staging: cute.Pointer,
+                 staging_slots: cute.Pointer, launch_rows: cute.Pointer, rows: Int32,
+                 staging_slot_stride: Int64, launch_rows_stride: Int64, stream: cuda.CUstream):
+        self.inner._launch(kv, kv_a_norm, positions, slots, cos_sin, cache, rows, stream,
+                           staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+                           staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride)
+
+
+class _RankPackBmsLive:
+    def __init__(self, inner: _RankPack):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, kv: cute.Pointer, kv_a_norm: cute.Pointer, positions: cute.Pointer, slots: cute.Pointer,
+                 cos_sin: cute.Pointer, cache: cute.Pointer, staging: cute.Pointer,
+                 staging_slots: cute.Pointer, launch_rows: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, staging_slot_stride: Int64, launch_rows_stride: Int64,
+                 stream: cuda.CUstream):
+        self.inner._launch(kv, kv_a_norm, positions, slots, cos_sin, cache, rows, stream,
+                           live_rows_ptr=live_rows_ptr, staging=staging, staging_slots=staging_slots,
+                           launch_rows=launch_rows, staging_slot_stride=staging_slot_stride,
+                           launch_rows_stride=launch_rows_stride)
+
+
 def compile_rank_pack_aot(g: Ml4Geometry = ML4, *, rope: bool, max_rows: int, kv_cache: str = "fp8",
                           live_rows: bool = False):
+    """ML4 latent norm + RoPE (when ``rope=True``) + KV record pack.
+
+    When ``kv_cache`` is a BMS layout (``i4m`` / ``i4m:bf16`` / ``i4m:i8`` for RoPE layers,
+    ``i4m`` for NoPE layers), appends Option (a) ``staging``, ``staging_slots``, and
+    ``launch_rows`` operands (before ``live_rows_ptr`` when ``live_rows=True``) and
+    ``staging_slot_stride`` / ``launch_rows_stride`` scalars.
+
+    Precondition (Review #1152 I1): within one launch, all rows sharing a non-negative
+    ``staging_slots[row] == s`` must map to the same 64-token physical page
+    (``slots[row] // 64``). Split any page-crossing chunk at the 64-token boundary and seal
+    page ``N`` before reusing slot ``s`` for page ``N + 1``.
+    """
     if int(max_rows) <= 0:
         raise ValueError("max_rows must be positive")
     launch = _RankPack(rope, g.norm_eps, g.page_rows, kv_cache=kv_cache)
-    program_launch = _RankPackLive(launch) if live_rows else launch
+    is_bms = launch.pack.is_bms
+    if is_bms:
+        program_launch = _RankPackBmsLive(launch) if live_rows else _RankPackBms(launch)
+        bms_operands = mla_bms_writer_operands()
+        scalars = (Scalar("rows"),) + mla_bms_writer_scalars()
+        validate_scalars = validate_mla_bms_writer_scalars
+    else:
+        program_launch = _RankPackLive(launch) if live_rows else launch
+        bms_operands = ()
+        scalars = (Scalar("rows"),)
+        validate_scalars = None
     width = g.kv_lora_rank + (g.qk_rope_dim if rope else 0)
     record = launch.pack.record_bytes
+    page_bytes = launch.pack.page_stride_bytes
     operands = with_live_rows((Operand("kv", torch.bfloat16, f"[rows,{width}]"),
                 Operand("kv_a_norm", torch.bfloat16, f"[{g.kv_lora_rank}]"),
                 Operand("positions", torch.int64, "[rows]", align=8),
                 Operand("slots", torch.int64, "[rows]", align=8),
                 Operand("cos_sin", torch.float32, "[P,64]" if rope else "unused", align=4),
-                Operand("cache", torch.uint8, f"[pages,{g.page_rows * record}]", "inout")), live_rows)
+                Operand("cache", torch.uint8, f"[pages,{page_bytes}]", "inout"),
+                *bms_operands), live_rows)
     geometry = dict(rope=bool(rope), record_bytes=record, page_rows=g.page_rows, norm_eps=g.norm_eps,
                     max_rows=int(max_rows), **({"live_rows": True} if live_rows else {}))
     if launch.pack.kv_layout.content_fmt != "fp8":
         geometry["kv_cache"] = launch.pack.kv_cache
+    if is_bms:
+        geometry.update(mla_bms_writer_geometry(launch.pack.kv_layout, launch.pack.page_layout))
     return compile_program(
         program_launch, name="ml4_rank_pack" + ("" if rope else "_nope"), operands=operands,
-        scalars=(Scalar("rows"),),
+        scalars=scalars,
         key=(launch.key(), int(max_rows)) + (("live_rows",) if live_rows else ()),
-        geometry=geometry, doc=__doc__)
+        geometry=geometry, doc=__doc__,
+        validate_scalars=validate_scalars)
 
 
 class _KvBLive:
@@ -612,6 +686,10 @@ class Ml4DraftGeometry(_draft_base()):
 
         if heads not in (32, 64):
             raise ValueError("ML4 draft heads must be 32 or 64")
+        if isinstance(kv_cache, str) and "i4m" in kv_cache:
+            raise ValueError(
+                f"ML4 windowed drafter rings do not support BMS KV format {kv_cache!r} (RFC #402 C2)"
+            )
         kv_cache = canonical_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=64)
         label = name if name is not None else ("ml4_draft" if heads == 64 else "ml4_draft2")
         # The base's dataclass __init__/__post_init__ admit only the Kimi-K3-sized
@@ -813,3 +891,72 @@ def compile_draft_output_aot(g: Ml4DraftGeometry = ML4_DRAFT, *, max_rows: int =
         scalars=(Scalar("rows"),), key=(g, max_rows) + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: (rows * g.heads * 128 * 2 + 1023) // 1024 * 1024},
         geometry={**vars(g), "output_gate": False, **({"live_rows": True} if live_rows else {})})
+
+
+def ml4_bms_program_inventory(
+    g: Ml4Geometry = ML4,
+    *,
+    prefix: str = "ml4",
+    include_bms: bool = False,
+    decode_rows: int = 64,
+    prefill_rows: int = 4096,
+    sm_count: int | None = None,
+) -> dict[str, tuple[int, partial]]:
+    """Opt-in Mistral Large 4 (RoPE + NoPE) BMS export inventory (returns ``{}`` when ``include_bms=False``)."""
+    if not include_bms:
+        return {}
+    from .context_split import compile_mla_paged_staging_gather_aot
+
+    items = mla_bms_seal_inventory(prefix, rope_fmts=("bf16", "i8", None), mixed_nope=True, include_bms=True)
+    for rope, kv_pairs in (
+        (True, (("i4m:bf16", "_kvi4m"), ("i4m:i8", "_kvi4m_i8"))),
+        (False, (("i4m", "_kvi4m"),)),
+    ):
+        nope = "" if rope else "_nope"
+        for kv_cache, tag in kv_pairs:
+            for cap, mode in ((decode_rows, "decode"), (prefill_rows, "prefill")):
+                items[f"{prefix}_rank_pack{nope}{tag}_m{cap}"] = (
+                    cap,
+                    partial(compile_rank_pack_aot, g, rope=rope, max_rows=cap, kv_cache=kv_cache),
+                )
+                items[f"{prefix}_sparse_mla{nope}_{mode}{tag}_m{cap}"] = (
+                    cap,
+                    partial(
+                        compile_sparse_mla_aot,
+                        g,
+                        rope=rope,
+                        route=mode,
+                        max_rows=cap,
+                        kv_cache=kv_cache,
+                        **({"sm_count": sm_count} if sm_count is not None and mode == "decode" else {}),
+                    ),
+                )
+            items[f"{prefix}_rank_pack{nope}{tag}_m{decode_rows}_live"] = (
+                decode_rows,
+                partial(
+                    compile_rank_pack_aot, g, rope=rope, max_rows=decode_rows, kv_cache=kv_cache, live_rows=True
+                ),
+            )
+            items[f"{prefix}_sparse_mla{nope}_decode{tag}_m{decode_rows}_live"] = (
+                decode_rows,
+                partial(
+                    compile_sparse_mla_aot,
+                    g,
+                    rope=rope,
+                    route="decode",
+                    max_rows=decode_rows,
+                    kv_cache=kv_cache,
+                    live_rows=True,
+                    **({"sm_count": sm_count} if sm_count is not None else {}),
+                ),
+            )
+            items[f"{prefix}_paged_staging_gather_kv{nope}{tag}"] = (
+                prefill_rows,
+                partial(
+                    compile_mla_paged_staging_gather_aot,
+                    kv_cache=kv_cache,
+                    rope_dim=64 if rope else 0,
+                    page_rows=g.page_rows,
+                ),
+            )
+    return items
