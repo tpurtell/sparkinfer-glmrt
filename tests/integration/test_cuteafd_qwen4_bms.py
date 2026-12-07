@@ -179,15 +179,16 @@ def test_qwen4_bms_contracts_411_vectors_and_fail_closed_cpu() -> None:
             qa.compile_qwen4_sparse_gqa_aot(
                 QWEN4_MOE, max_rows=64, kv_format=fmt, route="prefill", direct_kv_warps=4
             )
-        with pytest.raises(ValueError, match="dense Qwen"):
-            qwen_dense.compile_qwen_dense_full_gqa_aot(QWEN35_9B, max_rows=64, kv_format=fmt)
-        with pytest.raises(ValueError, match="dense Qwen"):
-            qwen_dense.compile_qwen_dense_post_aot(QWEN35_9B, max_rows=64, kv_format=fmt)
-        with pytest.raises(ValueError, match="dense Qwen"):
-            qwen_dense.compile_qwen_dense_producer_aot(QWEN35_9B, max_rows=64, kv_format=fmt)
-        from b12x.integration.cuteafd import qwen_dense_fp8
-        with pytest.raises(ValueError, match="dense Qwen"):
-            qwen_dense_fp8.compile_qwen_dense_producer_fp8_aot(QWEN38_27B, max_rows=64, kv_format=fmt)
+    from b12x.integration.cuteafd import qwen_dense_fp8
+    for rot_fmt in ("i4mr", "i8:i4mr"):
+        with pytest.raises(ValueError, match="RHT_128"):
+            qwen_dense.compile_qwen_dense_full_gqa_aot(QWEN35_9B, max_rows=64, kv_format=rot_fmt)
+        with pytest.raises(ValueError, match="RHT_128"):
+            qwen_dense.compile_qwen_dense_post_aot(QWEN35_9B, max_rows=64, kv_format=rot_fmt)
+        with pytest.raises(ValueError, match="RHT_128"):
+            qwen_dense.compile_qwen_dense_producer_aot(QWEN35_9B, max_rows=64, kv_format=rot_fmt)
+        with pytest.raises(ValueError, match="RHT_128"):
+            qwen_dense_fp8.compile_qwen_dense_producer_fp8_aot(QWEN38_27B, max_rows=64, kv_format=rot_fmt)
     with pytest.raises(ValueError, match="single-plane"):
         gqa_bms_seal.compile_gqa_bms_seal_aot(kv_heads=4, k_dim=128, v_dim=0, kv_format="i8:i4m")
 

@@ -1009,20 +1009,36 @@ def test_negative_bms_page_size_not_64_and_non_bms_consumers_refuse() -> None:
     from b12x.integration.cuteafd import _muse_attention
     from b12x.integration.cuteafd.inkling2_glue import _PackInt
 
-    # 1. Non-BMS consumers must explicitly refuse i4m / i8:i4m.
+    # 1. Non-BMS consumers must explicitly refuse i4m / i8:i4m, and BMS-capable MiMo kernels
+    #    must still refuse rotated (+RHT_128), non-64 page_rows, and SWA BMS formats.
     for fmt in GQA_BMS_FORMATS:
-        with pytest.raises(ValueError):
-            MimoQkvRope(heads=32, kv_heads=4, v_scale=1.0, head=192, v_head=128, kv_int=fmt)
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="page_rows == 64"):
+            MimoQkvRope(heads=32, kv_heads=4, v_scale=1.0, head=192, v_head=128, kv_int=fmt, page_rows=32)
+        with pytest.raises(ValueError, match="page_rows == 64"):
             MimoGqaAttention(
                 heads=32, kv_heads=4, tokens=1, window=0, paged=True,
                 sink=False, direct=True, head=192, v_head=128,
+                softmax_scale=1.0, kv_int=fmt, page_rows=32,
+            )
+        with pytest.raises(ValueError):
+            MimoGqaAttention(
+                heads=32, kv_heads=4, tokens=1, window=128, paged=False,
+                sink=True, direct=True, head=192, v_head=128,
                 softmax_scale=1.0, kv_int=fmt,
             )
         with pytest.raises(ValueError):
             _muse_attention._record_bytes(8, "full", fmt)
         with pytest.raises(ValueError):
             _PackInt(8, 128, fmt)
+    for rot_fmt in ("i4mr", "i8:i4mr"):
+        with pytest.raises(ValueError, match="RHT_128"):
+            MimoQkvRope(heads=32, kv_heads=4, v_scale=1.0, head=192, v_head=128, kv_int=rot_fmt)
+        with pytest.raises(ValueError, match="RHT_128"):
+            MimoGqaAttention(
+                heads=32, kv_heads=4, tokens=1, window=0, paged=True,
+                sink=False, direct=True, head=192, v_head=128,
+                softmax_scale=1.0, kv_int=rot_fmt,
+            )
 
     mla_bms = mla_record_layout("i4m", "bf16")
     with pytest.raises(ValueError, match="BMS"):

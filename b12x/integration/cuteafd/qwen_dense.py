@@ -14,13 +14,17 @@ import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64
 
-from b12x.attention._shared.gqa_int_cache import GQA_BMS_FORMATS, GQA_INT_FORMATS
+from b12x.attention._shared.gqa_int_cache import (
+    GQA_ALL_INT_FORMATS, GQA_BMS_FORMATS, integer_page_layout,
+)
+from b12x.attention._shared.kv_int_quant import KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS
 
 from ._common import QWEN35_9B, QwenDenseGeometry, Operand, Scalar, compile_program
 from ._fp8_weights import projection
 from ._mimo_kernels import MAX_SPLITS, MimoGqaAttention, MimoRowSplitMerge, MimoSplitMerge
 from ._qwen4_attention_kernels import Qwen4AttnPost
 from ._qwen4_kernels import Qwen4Add, Qwen4HcNorm, Qwen4SwiGLU
+from .gqa_bms_seal import validate_launch_rows_stride, validate_staging_slot_stride
 from .qwen4_attention import compile_qwen4_attn_o_aot, compile_qwen4_attn_projection_aot
 from .qwen4_gdn import compile_qwen4_gdn_aot, compile_qwen4_gdn_commit_aot
 
@@ -35,10 +39,29 @@ def _rows(max_rows: int) -> int:
     return int(max_rows)
 
 
-def _check_dense_kv_format(g: QwenDenseGeometry, kv_format: str) -> int:
-    if kv_format in GQA_BMS_FORMATS:
-        raise ValueError(f"dense Qwen does not yet support BMS kv_format {kv_format!r}")
-    return g.kv_record_bytes(kv_format)
+def _check_dense_kv_format(g: QwenDenseGeometry, kv_format: str) -> tuple[int, int, bool]:
+    if kv_format in ("i4mr", "i8:i4mr"):
+        raise ValueError(
+            f"rotated BMS KV format {kv_format!r} (+RHT_128) is not yet supported in dense Qwen"
+        )
+    record_bytes = g.kv_record_bytes(kv_format)
+    is_bms = kv_format in GQA_BMS_FORMATS
+    if is_bms and g.page_rows != KV_BMS_SEAL_ROWS:
+        raise ValueError(
+            f"dense Qwen BMS kv_format {kv_format!r} requires page_rows == {KV_BMS_SEAL_ROWS}, "
+            f"got {g.page_rows}"
+        )
+    page_stride_bytes = g.kv_page_stride_bytes(kv_format)
+    return record_bytes, page_stride_bytes, is_bms
+
+
+def _bms_post_scalar_validator(min_channels: int):
+    def _validate(vals) -> None:
+        _, slot_stride, launch_stride = vals
+        validate_staging_slot_stride(slot_stride)
+        validate_launch_rows_stride(launch_stride, min_channels=min_channels)
+
+    return _validate
 
 
 def compile_qwen_dense_gdn_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_rows: int,
@@ -80,6 +103,31 @@ class _Producer:
                   query, query, gate, query, rows, stream)
 
 
+class _ProducerBms:
+    def __init__(self, g: QwenDenseGeometry, kv_format: str):
+        self.g, self.kv_format = g, kv_format
+        self.proj = projection(g.attn_in_width, g.hidden, False)
+        self.post = Qwen4AttnPost(g, kv_format=kv_format, indexed=False)
+
+    def key(self) -> tuple:
+        return (self.g, self.kv_format, self.proj.key(), "unrestricted", "bms_sealkv_i4_v2_launch_rows")
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer,
+                 rope_positions: cute.Pointer, kv_slots: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, gate: cute.Pointer, scratch: cute.Pointer,
+                 staging: cute.Pointer, staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 rows: Int32, staging_slot_stride: Int64, launch_rows_stride: Int64, stream: cuda.CUstream):
+        proj = cute.make_ptr(cutlass.BFloat16, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
+        self.proj(x, w_in, w_in, w_in, proj, rows, stream)
+        self.post._launch(
+            proj, q_norm, k_norm, q_norm, k_norm, rope_positions, kv_slots, kv_cache,
+            query, query, gate, query, rows, stream,
+            staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+            staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride,
+        )
+
+
 def compile_qwen_dense_projection_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_rows: int):
     """The BF16 in-projection has one row-dynamic program for both step capacities."""
     return replace(compile_qwen4_attn_projection_aot(g, max_rows=max_rows),
@@ -98,26 +146,86 @@ class _AttentionPost:
                   query, query, gate, query, rows, stream)
 
 
+class _AttentionPostBms:
+    def __init__(self, g: QwenDenseGeometry, kv_format: str):
+        self.post = Qwen4AttnPost(g, kv_format=kv_format, indexed=False)
+
+    @cute.jit
+    def __call__(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer,
+                 rope_positions: cute.Pointer, kv_slots: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, gate: cute.Pointer,
+                 staging: cute.Pointer, staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 rows: Int32, staging_slot_stride: Int64, launch_rows_stride: Int64, stream: cuda.CUstream):
+        self.post._launch(
+            proj, q_norm, k_norm, q_norm, k_norm, rope_positions, kv_slots, kv_cache,
+            query, query, gate, query, rows, stream,
+            staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+            staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride,
+        )
+
+
 def compile_qwen_dense_post_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_rows: int,
                                 kv_format: str = "bf16"):
     max_rows = _rows(max_rows)
-    record_bytes = _check_dense_kv_format(g, kv_format)
+    record_bytes, page_stride_bytes, is_bms = _check_dense_kv_format(g, kv_format)
+    if is_bms:
+        launch = _AttentionPostBms(g, kv_format)
+        bms_channels = launch.post.bms_channels
+        cache_shape = f"[pages,{page_stride_bytes}]"
+        bms_operands = (
+            Operand("staging", torch.bfloat16, f"[staging_slots,{g.page_rows},{bms_channels}]", "inout"),
+            Operand("staging_slots", torch.int32, "[rows]", align=4),
+            Operand(
+                "launch_rows", torch.bfloat16, f"[rows,{bms_channels}]", "out",
+                note="per-launch BF16 BMS rows [rows, C] for prefill sealing; ignored when launch_rows_stride == 0",
+            ),
+        )
+        scalars = (
+            Scalar("rows"),
+            Scalar("staging_slot_stride", "int64", "BF16 elements between staging slots (non-negative multiple of 8)"),
+            Scalar(
+                "launch_rows_stride", "int64",
+                f"BF16 elements between launch_rows rows (0 disables writes on decode; exactly {bms_channels} on prefill)",
+            ),
+        )
+        key = (max_rows, g, kv_format, "unrestricted", "bms_sealkv_i4_v2_launch_rows")
+        extra_geometry = {
+            "page_rows": g.page_rows,
+            "kv_cache": kv_format,
+            "bms_version": KV_BMS_PAGE_VERSION,
+            "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+            "header_bytes": launch.post.page_layout.header_bytes,
+            "page_stride_bytes": page_stride_bytes,
+            "staging_channels": bms_channels,
+            "staging_row_bytes": bms_channels * 2,
+        }
+        validate_scalars = _bms_post_scalar_validator(bms_channels)
+    else:
+        launch = _AttentionPost(g, kv_format)
+        cache_shape = f"[record_slots,{record_bytes}]"
+        bms_operands = ()
+        scalars = (Scalar("rows"),)
+        key = (max_rows, g, kv_format, "unrestricted")
+        extra_geometry = {}
+        validate_scalars = None
     return compile_program(
-        _AttentionPost(g, kv_format), name="qwen_dense_post", operands=(
+        launch, name="qwen_dense_post", operands=(
             Operand("proj", torch.bfloat16, f"[rows,{g.attn_in_width}]"),
             Operand("q_norm", torch.bfloat16, f"[{g.head_dim}]"),
             Operand("k_norm", torch.bfloat16, f"[{g.head_dim}]"),
             Operand("rope_positions", torch.int32, "[rows,3]", align=4),
             Operand("kv_slots", torch.int64, "[rows]", align=8),
-            Operand("kv_cache", torch.uint8, f"[record_slots,{record_bytes}]", "inout"),
+            Operand("kv_cache", torch.uint8, cache_shape, "inout"),
             Operand("query", torch.bfloat16, f"[rows,{g.heads},{g.head_dim}]", "out"),
             Operand("gate", torch.bfloat16, f"[rows,{g.heads * g.head_dim}]", "out"),
+            *bms_operands,
         ),
-        scalars=(Scalar("rows"),), key=(max_rows, g, kv_format, "unrestricted"),
+        scalars=scalars, key=key,
         geometry={"hidden": g.hidden, "heads": g.heads, "kv_heads": g.kv_heads,
                   "head_dim": g.head_dim, "in_width": g.attn_in_width, "record_bytes": record_bytes,
                   "kv_format": kv_format, "max_rows": max_rows, "rope_dim": g.rope_dim,
-                  "rope_theta": g.rope_theta, "indexed": False},
+                  "rope_theta": g.rope_theta, "indexed": False, **extra_geometry},
+        **({"validate_scalars": validate_scalars} if validate_scalars is not None else {}),
     )
 
 
@@ -129,8 +237,45 @@ def compile_qwen_dense_producer_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_row
     slots suppress writes. The target owns causal positions and cache pages.
     """
     max_rows = _rows(max_rows)
-    record_bytes = _check_dense_kv_format(g, kv_format)
-    launch = _Producer(g, kv_format)
+    record_bytes, page_stride_bytes, is_bms = _check_dense_kv_format(g, kv_format)
+    if is_bms:
+        launch = _ProducerBms(g, kv_format)
+        bms_channels = launch.post.bms_channels
+        cache_shape = f"[pages,{page_stride_bytes}]"
+        bms_operands = (
+            Operand("staging", torch.bfloat16, f"[staging_slots,{g.page_rows},{bms_channels}]", "inout"),
+            Operand("staging_slots", torch.int32, "[rows]", align=4),
+            Operand(
+                "launch_rows", torch.bfloat16, f"[rows,{bms_channels}]", "out",
+                note="per-launch BF16 BMS rows [rows, C] for prefill sealing; ignored when launch_rows_stride == 0",
+            ),
+        )
+        scalars = (
+            Scalar("rows"),
+            Scalar("staging_slot_stride", "int64", "BF16 elements between staging slots (non-negative multiple of 8)"),
+            Scalar(
+                "launch_rows_stride", "int64",
+                f"BF16 elements between launch_rows rows (0 disables writes on decode; exactly {bms_channels} on prefill)",
+            ),
+        )
+        extra_geometry = {
+            "page_rows": g.page_rows,
+            "kv_cache": kv_format,
+            "bms_version": KV_BMS_PAGE_VERSION,
+            "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+            "header_bytes": launch.post.page_layout.header_bytes,
+            "page_stride_bytes": page_stride_bytes,
+            "staging_channels": bms_channels,
+            "staging_row_bytes": bms_channels * 2,
+        }
+        validate_scalars = _bms_post_scalar_validator(bms_channels)
+    else:
+        launch = _Producer(g, kv_format)
+        cache_shape = f"[record_slots,{record_bytes}]"
+        bms_operands = ()
+        scalars = (Scalar("rows"),)
+        extra_geometry = {}
+        validate_scalars = None
     return compile_program(launch, name="qwen_dense_producer", operands=(
         Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
         Operand("w_in", torch.bfloat16, f"[{g.attn_in_width},{g.hidden}]"),
@@ -138,15 +283,17 @@ def compile_qwen_dense_producer_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_row
         Operand("k_norm", torch.bfloat16, f"[{g.head_dim}]"),
         Operand("rope_positions", torch.int32, "[rows,3]", align=4),
         Operand("kv_slots", torch.int64, "[rows]", align=8),
-        Operand("kv_cache", torch.uint8, f"[record_slots,{record_bytes}]", "inout"),
+        Operand("kv_cache", torch.uint8, cache_shape, "inout"),
         Operand("query", torch.bfloat16, f"[rows,{g.heads},{g.head_dim}]", "out"),
         Operand("gate", torch.bfloat16, f"[rows,{g.heads * g.head_dim}]", "out"),
-        Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch")),
-        scalars=(Scalar("rows"),), key=(max_rows, launch.key()),
+        Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"),
+        *bms_operands),
+        scalars=scalars, key=(max_rows, launch.key()),
         geometry={"hidden": g.hidden, "heads": g.heads, "kv_heads": g.kv_heads, "head_dim": g.head_dim,
                   "in_width": g.attn_in_width, "record_bytes": record_bytes, "kv_format": kv_format, "max_rows": max_rows,
-                  "rope_dim": g.rope_dim, "rope_theta": g.rope_theta, "indexed": False},
-        scratch={"scratch": lambda rows: _align(max(rows, 1) * g.attn_in_width * 2)})
+                  "rope_dim": g.rope_dim, "rope_theta": g.rope_theta, "indexed": False, **extra_geometry},
+        scratch={"scratch": lambda rows: _align(max(rows, 1) * g.attn_in_width * 2)},
+        validate_scalars=validate_scalars)
 
 
 def full_attention_scratch_bytes(g: QwenDenseGeometry, rows: int, max_splits: int) -> int:
@@ -162,7 +309,7 @@ class _FullAttention:
         # Large programs serve one contiguous prefill; decode keeps mixed-lane
         # queries independent. Preserve the existing BF16 reduction geometry.
         tokens = 1
-        if (kv_format == "fp8" or kv_format in GQA_INT_FORMATS) and max_rows > 64:
+        if (kv_format == "fp8" or kv_format in GQA_ALL_INT_FORMATS) and max_rows > 64:
             tokens = 1 << (max(1, 32 // (g.heads // g.kv_heads)).bit_length() - 1)
         per_row = self.split_chunk > 0
         if per_row and tokens != 1:
@@ -171,8 +318,8 @@ class _FullAttention:
             window=0, paged=True, sink=False, direct=False, softmax_scale=g.softmax_scale,
             page_rows=g.page_rows, head=g.head_dim, v_head=g.head_dim,
             kv8="e4m3" if kv_format == "fp8" else None,
-            kv_group=64 if kv_format in GQA_INT_FORMATS else 0,
-            kv_int=kv_format if kv_format in GQA_INT_FORMATS else None,
+            kv_group=64 if kv_format in GQA_ALL_INT_FORMATS else 0,
+            kv_int=kv_format if kv_format in GQA_ALL_INT_FORMATS else None,
             per_row_splits=per_row, split_chunk=self.split_chunk, split_cap=max_splits if per_row else 0)
         self.merge = (MimoRowSplitMerge(heads=g.heads, v_head=g.head_dim, split_chunk=self.split_chunk,
                                         split_cap=max_splits)
@@ -229,13 +376,25 @@ def compile_qwen_dense_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_row
     max_rows = _rows(max_rows)
     if not 1 <= int(max_splits) <= MAX_SPLITS:
         raise ValueError(f"max_splits must be in 1..{MAX_SPLITS}")
-    record_bytes = _check_dense_kv_format(g, kv_format)
+    record_bytes, page_stride_bytes, is_bms = _check_dense_kv_format(g, kv_format)
     if int(split_chunk) < 0:
         raise ValueError("split_chunk must not be negative")
     launch = _FullAttention(g, int(max_splits), kv_format, max_rows=max_rows, split_chunk=int(split_chunk))
+    cache_shape = f"[pages,{page_stride_bytes}]" if is_bms else f"[record_slots,{record_bytes}]"
+    extra_geometry = (
+        {
+            "bms_version": KV_BMS_PAGE_VERSION,
+            "header_bytes": integer_page_layout(
+                g.kv_heads, g.head_dim, g.head_dim, kv_format, page_rows=g.page_rows
+            ).header_bytes,
+            "page_stride_bytes": page_stride_bytes,
+        }
+        if is_bms
+        else {}
+    )
     return compile_program(launch, name="qwen_dense_full_gqa", operands=(
         Operand("query", torch.bfloat16, f"[rows,{g.heads},{g.head_dim}]"),
-        Operand("kv_cache", torch.uint8, f"[record_slots,{record_bytes}]"),
+        Operand("kv_cache", torch.uint8, cache_shape),
         Operand("positions", torch.int64, "[rows]", align=8),
         Operand("page_table", torch.int32, "[rows|1,table_stride]", align=4),
         Operand("out", torch.bfloat16, f"[rows,{g.heads},{g.head_dim}]", "out"),
@@ -246,7 +405,7 @@ def compile_qwen_dense_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_row
                   "page_rows": g.page_rows, "record_bytes": record_bytes, "kv_format": kv_format, "max_rows": max_rows,
                   "max_splits": int(max_splits), "causal": True, "indexed": False,
                   "empty_rows_zero": True, "split_chunk": int(split_chunk),
-                  "per_row_splits": int(split_chunk) > 0},
+                  "per_row_splits": int(split_chunk) > 0, **extra_geometry},
         scratch={"scratch": lambda rows: full_attention_scratch_bytes(g, rows, int(max_splits))})
 
 

@@ -43,18 +43,22 @@ from cutlass.utils import LayoutEnum
 
 from b12x._lib.intrinsics import (
     atomic_add_shared_i32, div_rn_f32, fabs_f32, fmax_f32, ld_global_nc_f32, ld_global_nc_v2_u32, ld_global_nc_v4_u32,
-    ld_global_v4_u32, ld_shared_f32, ld_shared_v2_u32, ld_shared_v4_u32,
+    ld_global_v4_u32, ld_shared_f32, ld_shared_u32, ld_shared_v2_u32, ld_shared_v4_u32,
     pack_f32x2_to_bfloat2, shared_ptr_to_u32,
     st_global_u32, st_global_v2_f32, st_global_v2_u32, st_global_v4_u32,
     st_shared_f32, st_shared_v4_u32, u32_as_f32,
 )
 from b12x.attention._shared.gqa_int_cache import (
-    GQA_INT_FORMATS,
-    decode_packed_int_group_scale_f16_bias, integer_record_layout, load_staged_int_group_scale_f16_bias,
-    stage_int_head_meta_async, store_int_head_strided32, zero_record_pad,
+    GQA_ALL_INT_FORMATS, GQA_BMS_FORMATS, GQA_INT_FORMATS,
+    decode_packed_int_group_scale_f16_bias, integer_bms_channels, integer_page_layout,
+    integer_record_layout, load_staged_int_group_scale_f16_bias, load_staged_sealkv_i4_scale,
+    stage_int_head_meta_async, stage_sealkv_i4_head_async,
+    store_bms_open_head_strided32, store_int_head_strided32, zero_record_pad,
 )
 from b12x.attention._shared.kv_int_quant import (
-    shfl_idx_f32, u4x8_asym_f16_1024_fma_to_bf16x2x4, u8x8_asym_f16_1024_fma_to_bf16x2x4,
+    KV_BMS_SEAL_ROWS, is_bms_fmt, sealkv_i4_gqa_header_layout,
+    shfl_idx_f32, u4x8_asym_f16_1024_fma_mu_to_bf16x2x4, u4x8_asym_f16_1024_fma_to_bf16x2x4,
+    u8x8_asym_f16_1024_fma_to_bf16x2x4, zero_bms_page_headers,
 )
 from b12x.attention._shared.contiguous import layout_utils
 from b12x.attention._shared.contiguous.forward import warp_mma_gemm
@@ -204,28 +208,162 @@ def fp8_record_bytes(kv_heads: int, kv_group: int = 64, head: int = 192, v_head:
 # ---------------------------------------------------------------------------
 
 
+@dsl_user_op
+def _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg(
+    word: Uint32,
+    scale: Float32,
+    neg_1024_zp_scale: Float32,
+    mu_word: Uint32,
+    mu_scale: Float32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Bit-identical to ``u4x8_asym_f16_1024_fma_mu_to_bf16x2x4`` with pair-interleaved live ranges
+    so 512-thread prefill CTAs stay at 0 stack / 0 local spills within the 128-reg/thread ceiling."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Float32(scale).ir_value(loc=loc, ip=ip),
+            Float32(neg_1024_zp_scale).ir_value(loc=loc, ip=ip),
+            Uint32(mu_word).ir_value(loc=loc, ip=ip),
+            Float32(mu_scale).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 xlo, xhi, r0, r1, mx, mlo, mhi, m, u0, u1;
+            .reg .f16 h0, h1, h2, h3;
+            .reg .f32 f0, f1, qm0, qm1;
+            and.b32 xlo, $4, 0x0F0F0F0F;
+            shr.b32 xhi, $4, 4;
+            and.b32 xhi, xhi, 0x0F0F0F0F;
+            xor.b32 mx, $7, 0x88888888;
+            and.b32 mlo, mx, 0x0F0F0F0F;
+            shr.b32 mhi, mx, 4;
+            and.b32 mhi, mhi, 0x0F0F0F0F;
+            mov.b32 m, 0x4B000000;
+
+            prmt.b32 r0, xlo, 0x00006400, 0x5150;
+            prmt.b32 r1, xhi, 0x00006400, 0x5150;
+            mov.b32 {h0, h2}, r0;
+            mov.b32 {h1, h3}, r1;
+            cvt.f32.f16 f0, h0;
+            cvt.f32.f16 f1, h1;
+            fma.rn.f32 f0, f0, $5, $6;
+            fma.rn.f32 f1, f1, $5, $6;
+            prmt.b32 u0, mlo, m, 0x7440;
+            prmt.b32 u1, mhi, m, 0x7440;
+            mov.b32 qm0, u0;
+            mov.b32 qm1, u1;
+            sub.f32 qm0, qm0, 0f4B000008;
+            sub.f32 qm1, qm1, 0f4B000008;
+            fma.rn.f32 f0, qm0, $8, f0;
+            fma.rn.f32 f1, qm1, $8, f1;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+
+            cvt.f32.f16 f0, h2;
+            cvt.f32.f16 f1, h3;
+            fma.rn.f32 f0, f0, $5, $6;
+            fma.rn.f32 f1, f1, $5, $6;
+            prmt.b32 u0, mlo, m, 0x7441;
+            prmt.b32 u1, mhi, m, 0x7441;
+            mov.b32 qm0, u0;
+            mov.b32 qm1, u1;
+            sub.f32 qm0, qm0, 0f4B000008;
+            sub.f32 qm1, qm1, 0f4B000008;
+            fma.rn.f32 f0, qm0, $8, f0;
+            fma.rn.f32 f1, qm1, $8, f1;
+            cvt.rn.bf16x2.f32 $1, f1, f0;
+
+            prmt.b32 r0, xlo, 0x00006400, 0x5352;
+            prmt.b32 r1, xhi, 0x00006400, 0x5352;
+            mov.b32 {h0, h2}, r0;
+            mov.b32 {h1, h3}, r1;
+            cvt.f32.f16 f0, h0;
+            cvt.f32.f16 f1, h1;
+            fma.rn.f32 f0, f0, $5, $6;
+            fma.rn.f32 f1, f1, $5, $6;
+            prmt.b32 u0, mlo, m, 0x7442;
+            prmt.b32 u1, mhi, m, 0x7442;
+            mov.b32 qm0, u0;
+            mov.b32 qm1, u1;
+            sub.f32 qm0, qm0, 0f4B000008;
+            sub.f32 qm1, qm1, 0f4B000008;
+            fma.rn.f32 f0, qm0, $8, f0;
+            fma.rn.f32 f1, qm1, $8, f1;
+            cvt.rn.bf16x2.f32 $2, f1, f0;
+
+            cvt.f32.f16 f0, h2;
+            cvt.f32.f16 f1, h3;
+            fma.rn.f32 f0, f0, $5, $6;
+            fma.rn.f32 f1, f1, $5, $6;
+            prmt.b32 u0, mlo, m, 0x7443;
+            prmt.b32 u1, mhi, m, 0x7443;
+            mov.b32 qm0, u0;
+            mov.b32 qm1, u1;
+            sub.f32 qm0, qm0, 0f4B000008;
+            sub.f32 qm1, qm1, 0f4B000008;
+            fma.rn.f32 f0, qm0, $8, f0;
+            fma.rn.f32 f1, qm1, $8, f1;
+            cvt.rn.bf16x2.f32 $3, f1, f0;
+        }
+        """,
+        "=r,=r,=r,=r,r,f,f,r,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
 class MimoQkvRope:
     """``qkv [rows, N*192 + R]`` (``[q_proj | k_proj | v_proj]``) -> ``query
     [rows, N, 192]`` with RoPE on dims 0:64 of every head, and the token's KV
     record at ``cache + slots[row] * R`` (negative slots skip): keys with
-    RoPE, values ``bf16(v * v_scale)``. One CTA per row."""
+    RoPE, values ``bf16(v * v_scale)``. One CTA per row.
+
+    BMS open-page writer (``kv_int in ("i4m", "i8:i4m")``, ``page_rows == 64``):
+    addresses ``cache`` in strict ``Int64`` via ``(slot // 64) * page_stride_bytes
+    + (slot % 64) * record_bytes``, zeros the 4 ``sealkv_i4`` page headers on
+    ``slot % 64 == 0``, writes K1-identical open-page records via
+    ``store_bms_open_head_strided32``, and mirrors post-RoPE BF16 BMS channels
+    (``[K|V]`` for ``i4m``, ``[V]`` for ``i8:i4m``) into persistent open-page
+    ``staging`` (when ``staging_slots[row] >= 0``, zero deref when ``< 0``) and
+    reusable per-launch ``launch_rows`` (when ``launch_rows_stride > 0``, zero
+    deref on decode when ``launch_rows_stride == 0``).
+
+    Precondition (I1): a single launch must never write tokens from two distinct
+    64-token pages to the same persistent ``staging_slot >= 0`` before sealing;
+    callers must split page-crossing decode/replay/prefill chunks and seal
+    between chunks, setting ``staging_slots[row] = -1`` for complete interior
+    prefill pages sealed from ``launch_rows``.
+    """
 
     threads = 256
 
     def __init__(self, *, heads: int, kv_heads: int, v_scale: float, head: int = 192, v_head: int = 128,
                  k_stride: int | None = None, kv8: str | None = None, kv_group: int = 64,
-                 kv_int: str | None = None):
+                 kv_int: str | None = None, page_rows: int = 64):
         self.heads, self.kv_heads = int(heads), int(kv_heads)
         self.head, self.v_head = int(head), int(v_head)
+        self.page_rows = int(page_rows)
         if kv8 is not None and kv8 not in KV8_FORMATS:
             raise ValueError(f"kv8 is one of {KV8_FORMATS}")
         self.kv8, self.kv_fp8, self.kv_group = kv8, kv8 is not None, int(kv_group)
+        if kv_int in ("i4mr", "i8:i4mr"):
+            raise ValueError(
+                f"rotated BMS KV format {kv_int!r} (+RHT_128) is not yet supported in MimoQkvRope"
+            )
         if kv_int is not None and (kv8 is not None or kv_group != 64):
             raise ValueError("integer KV requires group 64 and no legacy KV format")
-        if kv_int is not None and kv_int not in GQA_INT_FORMATS:
+        if kv_int is not None and kv_int not in GQA_ALL_INT_FORMATS:
             raise ValueError(
-                f"unsupported non-BMS integer KV format {kv_int!r}; supported: {GQA_INT_FORMATS}"
+                f"unsupported integer KV format {kv_int!r}; supported: {GQA_ALL_INT_FORMATS}"
             )
+        self.is_bms = kv_int in GQA_BMS_FORMATS
         self.int_layout = (integer_record_layout(self.kv_heads, head, v_head, kv_int)
                            if kv_int is not None else None)
         self.k_scales, self.v_scales = fp8_scale_counts(self.kv_group, self.head, self.v_head)
@@ -233,6 +371,31 @@ class MimoQkvRope:
             else self.kv_heads * (self.head + self.v_head) * 2
         if self.int_layout is not None:
             self.record_bytes = self.int_layout.record_bytes
+        if self.is_bms:
+            if self.page_rows != KV_BMS_SEAL_ROWS:
+                raise ValueError(
+                    f"MimoQkvRope BMS kv_int {kv_int!r} requires page_rows == {KV_BMS_SEAL_ROWS}, "
+                    f"got {self.page_rows}"
+                )
+            self.page_layout = integer_page_layout(
+                self.kv_heads, self.head, self.v_head, kv_int, page_rows=self.page_rows
+            )
+            self.page_stride_bytes = self.page_layout.page_stride_bytes
+            self.k_is_bms = is_bms_fmt(self.int_layout.k_fmt)
+            self.v_is_bms = is_bms_fmt(self.int_layout.v_fmt)
+            self.bms_channels = integer_bms_channels(self.int_layout)
+            self.k_stage_bytes = (self.kv_heads * self.head * 2) if self.k_is_bms else 0
+            self.v_stage_bytes = (self.kv_heads * self.v_head * 2) if self.v_is_bms else 0
+            self.stage_row_bytes = self.k_stage_bytes + self.v_stage_bytes
+        else:
+            self.page_layout = None
+            self.page_stride_bytes = self.page_rows * self.record_bytes
+            self.k_is_bms = False
+            self.v_is_bms = False
+            self.bms_channels = 0
+            self.k_stage_bytes = 0
+            self.v_stage_bytes = 0
+            self.stage_row_bytes = 0
         # Key heads are k_stride apart in qkv (zero padding past each 192-wide key).
         self.k_stride = self.head if k_stride is None else int(k_stride)
         self.v_scale = float(v_scale)
@@ -243,19 +406,56 @@ class MimoQkvRope:
     @cute.jit
     def _launch(self, qkv: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
                 slots: cute.Pointer, query: cute.Pointer, cache: cute.Pointer, rows: Int32,
-                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None,
+                staging: cute.Pointer | None = None, staging_slots: cute.Pointer | None = None,
+                launch_rows: cute.Pointer | None = None, staging_slot_stride: Int64 | None = None,
+                launch_rows_stride: Int64 | None = None):
         m = Int64(rows)
         qkv_t = cute.make_tensor(qkv, cute.make_layout((m, self.width), stride=(self.width, 1)))
         pos_t = cute.make_tensor(positions, cute.make_layout((m,)))
         slots_t = cute.make_tensor(slots, cute.make_layout((m,)))
         query_t = cute.make_tensor(query, cute.make_layout((m, self.q_width), stride=(self.q_width, 1)))
-        if const_expr(live_rows_ptr is None):
-            self.kernel(qkv_t, pos_t, cos_sin, slots_t, query_t, cache).launch(
-                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
-        else:
+        if const_expr(self.is_bms):
+            if const_expr(
+                staging is None
+                or staging_slots is None
+                or launch_rows is None
+                or staging_slot_stride is None
+                or launch_rows_stride is None
+            ):
+                raise ValueError(
+                    "MimoQkvRope BMS requires staging, staging_slots, launch_rows, "
+                    "staging_slot_stride, and launch_rows_stride"
+                )
             if rows > Int32(0):
-                self.kernel(qkv_t, pos_t, cos_sin, slots_t, query_t, cache, rows, live_rows_ptr).launch(
+                stage_slots_t = cute.make_tensor(staging_slots, cute.make_layout((m,)))
+                if const_expr(live_rows_ptr is None):
+                    self.bms_kernel(
+                        qkv_t, pos_t, cos_sin, slots_t, query_t, cache,
+                        staging, stage_slots_t, launch_rows, staging_slot_stride, launch_rows_stride,
+                    ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+                else:
+                    self.bms_kernel(
+                        qkv_t, pos_t, cos_sin, slots_t, query_t, cache,
+                        staging, stage_slots_t, launch_rows, staging_slot_stride, launch_rows_stride,
+                        rows, live_rows_ptr,
+                    ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            if const_expr(
+                staging is not None
+                or staging_slots is not None
+                or launch_rows is not None
+                or staging_slot_stride is not None
+                or launch_rows_stride is not None
+            ):
+                raise ValueError("non-BMS MimoQkvRope does not accept BMS staging operands")
+            if const_expr(live_rows_ptr is None):
+                self.kernel(qkv_t, pos_t, cos_sin, slots_t, query_t, cache).launch(
                     grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+            else:
+                if rows > Int32(0):
+                    self.kernel(qkv_t, pos_t, cos_sin, slots_t, query_t, cache, rows, live_rows_ptr).launch(
+                        grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, qkv: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
@@ -337,6 +537,132 @@ class MimoQkvRope:
                 if idx < Int32(self.kv_heads * self.v_head):
                     value = Float32(qkv[token, v_src + Int64(idx)])
                     record[Int64(0), v0 + Int64(idx)] = (value * Float32(self.v_scale)).to(BFloat16)
+
+    @cute.kernel
+    def bms_kernel(self, qkv: cute.Tensor, positions: cute.Tensor, cos_sin: cute.Pointer, slots: cute.Tensor,
+                   query: cute.Tensor, cache: cute.Pointer, staging: cute.Pointer,
+                   staging_slots: cute.Tensor, launch_rows: cute.Pointer, staging_slot_stride: Int64,
+                   launch_rows_stride: Int64,
+                   rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+        token = Int64(cute.arch.block_idx()[0])
+        if const_expr(live_rows_ptr is not None):
+            if token >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
+        tidx = Int32(cute.arch.thread_idx()[0])
+        position = Int64(positions[token])
+        cs = cute.make_ptr(Float32, Int64(cos_sin.toint()) + position * Int64(64 * 4),
+                           cute.AddressSpace.gmem, assumed_align=4)
+        pass_width = self.head - 2 * ROPE_HALF
+        for it in cutlass.range_constexpr(_ceil(self.heads * ROPE_HALF, self.threads)):
+            idx = Int32(it * self.threads) + tidx
+            if idx < Int32(self.heads * ROPE_HALF):
+                h = Int64(idx // Int32(ROPE_HALF))
+                i = Int32(idx % Int32(ROPE_HALF))
+                cos_v = Float32(cs[i])
+                sin_v = Float32(cs[Int32(ROPE_HALF) + i])
+                self._rope(qkv, token, h * Int64(self.head), query, token, h * Int64(self.head), cos_v, sin_v,
+                           Int64(i))
+        for it in cutlass.range_constexpr(_ceil(self.heads * pass_width, self.threads)):
+            idx = Int32(it * self.threads) + tidx
+            if idx < Int32(self.heads * pass_width):
+                h = Int64(idx // Int32(pass_width))
+                d = Int64(2 * ROPE_HALF) + Int64(idx % Int32(pass_width))
+                query[token, h * Int64(self.head) + d] = qkv[token, h * Int64(self.head) + d]
+        slot = Int64(slots[token])
+        if slot >= Int64(0):
+            page_id = slot // Int64(KV_BMS_SEAL_ROWS)
+            in_page = slot - page_id * Int64(KV_BMS_SEAL_ROWS)
+            page_base = Int64(cache.toint()) + page_id * Int64(self.page_stride_bytes)
+            rec = page_base + in_page * Int64(self.record_bytes)
+            stage_slot = Int64(staging_slots[token])
+            stage_valid = stage_slot >= Int64(0)
+            stage_row = (
+                Int64(staging.toint())
+                + stage_slot * (staging_slot_stride * Int64(2))
+                + in_page * Int64(self.stage_row_bytes)
+            )
+            launch_valid = launch_rows_stride > Int64(0)
+            launch_row = Int64(launch_rows.toint()) + token * (launch_rows_stride * Int64(2))
+            self._record_bms(qkv, token, rec, cs, tidx, stage_row, stage_valid, launch_row, launch_valid)
+            zero_record_pad(rec, tidx, self.int_layout)
+            if in_page == Int64(0):
+                zero_bms_page_headers(
+                    page_base,
+                    self.page_layout.headers_offset,
+                    self.page_layout.headers_per_page * self.page_layout.header_bytes,
+                    tidx,
+                    self.threads,
+                )
+
+    @cute.jit
+    def _record_bms(self, qkv: cute.Tensor, token: Int64, record: Int64, cs: cute.Pointer, tidx: Int32,
+                    stage_row: Int64, stage_valid, launch_row: Int64, launch_valid):
+        """Open-page BMS record write + Option (a) BF16 staging & launch-rows mirror."""
+        warp_id = tidx // Int32(32)
+        lane = tidx % Int32(32)
+        k0 = Int64(self.q_width)
+        v_src = k0 + Int64(self.kv_heads * self.k_stride)
+        k_per = self.head // 32
+        v_per = self.v_head // 32
+        cos_v = Float32(cs[lane])
+        sin_v = Float32(cs[Int32(ROPE_HALF) + lane])
+        units = 2 * self.kv_heads
+        for it in cutlass.range_constexpr(_ceil(units, self.threads // 32)):
+            unit = Int32(it * (self.threads // 32)) + warp_id
+            if unit < Int32(self.kv_heads):
+                h = Int64(unit)
+                src = k0 + h * Int64(self.k_stride)
+                vals = cute.make_rmem_tensor(cute.make_layout((k_per,)), Float32)
+                x1 = Float32(qkv[token, src + Int64(lane)])
+                x2 = Float32(qkv[token, src + Int64(ROPE_HALF) + Int64(lane)])
+                vals[0] = _bf16(x1 * cos_v - x2 * sin_v)
+                vals[1] = _bf16(x2 * cos_v + x1 * sin_v)
+                for j in cutlass.range_constexpr(2, k_per):
+                    vals[j] = Float32(qkv[token, src + Int64(32 * j) + Int64(lane)])
+                store_bms_open_head_strided32(vals, record, unit, lane, self.int_layout, True)
+                if const_expr(self.k_is_bms):
+                    if stage_valid:
+                        dst_s = cute.make_tensor(
+                            cute.make_ptr(BFloat16, stage_row + h * Int64(self.head * 2),
+                                          cute.AddressSpace.gmem, assumed_align=16),
+                            cute.make_layout((self.head,)),
+                        )
+                        for j in cutlass.range_constexpr(k_per):
+                            dst_s[Int32(32 * j) + lane] = vals[j].to(BFloat16)
+                    if launch_valid:
+                        dst_l = cute.make_tensor(
+                            cute.make_ptr(BFloat16, launch_row + h * Int64(self.head * 2),
+                                          cute.AddressSpace.gmem, assumed_align=16),
+                            cute.make_layout((self.head,)),
+                        )
+                        for j in cutlass.range_constexpr(k_per):
+                            dst_l[Int32(32 * j) + lane] = vals[j].to(BFloat16)
+            elif unit < Int32(units):
+                h = Int64(unit - Int32(self.kv_heads))
+                vals = cute.make_rmem_tensor(cute.make_layout((v_per,)), Float32)
+                for j in cutlass.range_constexpr(v_per):
+                    vals[j] = _bf16(Float32(qkv[token, v_src + h * Int64(self.v_head) + Int64(32 * j) + Int64(lane)])
+                                    * Float32(self.v_scale))
+                store_bms_open_head_strided32(vals, record, Int32(h), lane, self.int_layout, False)
+                if const_expr(self.v_is_bms):
+                    if stage_valid:
+                        dst_s = cute.make_tensor(
+                            cute.make_ptr(BFloat16,
+                                          stage_row + Int64(self.k_stage_bytes) + h * Int64(self.v_head * 2),
+                                          cute.AddressSpace.gmem, assumed_align=16),
+                            cute.make_layout((self.v_head,)),
+                        )
+                        for j in cutlass.range_constexpr(v_per):
+                            dst_s[Int32(32 * j) + lane] = vals[j].to(BFloat16)
+                    if launch_valid:
+                        dst_l = cute.make_tensor(
+                            cute.make_ptr(BFloat16,
+                                          launch_row + Int64(self.k_stage_bytes) + h * Int64(self.v_head * 2),
+                                          cute.AddressSpace.gmem, assumed_align=16),
+                            cute.make_layout((self.v_head,)),
+                        )
+                        for j in cutlass.range_constexpr(v_per):
+                            dst_l[Int32(32 * j) + lane] = vals[j].to(BFloat16)
 
 
     @cute.jit
@@ -469,12 +795,22 @@ class MimoGqaAttention:
         self.kv8, self.kv_fp8, self.kv_group = kv8, kv8 is not None, int(kv_group)
         if kv_int is not None and (kv8 is not None or kv_group != 64):
             raise ValueError("integer KV requires group 64 and no legacy KV format")
-        if kv_int is not None and kv_int not in GQA_INT_FORMATS:
+        if kv_int in ("i4mr", "i8:i4mr"):
             raise ValueError(
-                f"unsupported non-BMS integer KV format {kv_int!r}; supported: {GQA_INT_FORMATS}"
+                f"rotated BMS KV format {kv_int!r} (+RHT_128) is not yet supported in MimoGqaAttention"
+            )
+        if kv_int is not None and kv_int not in GQA_ALL_INT_FORMATS:
+            raise ValueError(
+                f"unsupported integer KV format {kv_int!r}; supported: {GQA_ALL_INT_FORMATS}"
             )
         self.int_layout = (integer_record_layout(self.kv_heads, head, v_head, kv_int)
                            if kv_int is not None else None)
+        self.k_is_bms = self.int_layout is not None and is_bms_fmt(self.int_layout.k_fmt)
+        self.v_is_bms = self.int_layout is not None and is_bms_fmt(self.int_layout.v_fmt)
+        self.is_bms = self.k_is_bms or self.v_is_bms
+        self.hdr_layout = (
+            sealkv_i4_gqa_header_layout(self.int_layout) if self.is_bms else None
+        )
         self.group = self.heads // self.kv_heads
         self.tokens = int(tokens)
         self.window = int(window)
@@ -490,6 +826,29 @@ class MimoGqaAttention:
             self.record_bytes = self.int_layout.record_bytes
             if contiguous or (window > 0 and kv_int != "i8"):
                 raise ValueError("integer attention requires paged or i8 ring storage")
+        if self.is_bms:
+            if not self.paged or self.contiguous or self.window > 0:
+                raise ValueError("MimoGqaAttention BMS requires paged full attention (window == 0)")
+            if self.page_rows != KV_BMS_SEAL_ROWS:
+                raise ValueError(
+                    f"MimoGqaAttention BMS kv_int {kv_int!r} requires page_rows == {KV_BMS_SEAL_ROWS}, "
+                    f"got {self.page_rows}"
+                )
+            self.page_layout = integer_page_layout(
+                self.kv_heads, head, v_head, kv_int, page_rows=self.page_rows
+            )
+            self.page_stride_bytes = self.page_layout.page_stride_bytes
+            self.k_hdr_slot_bytes = (
+                self.hdr_layout.k_plane.head_payload_bytes + 16 if self.k_is_bms else 0
+            )
+            self.v_hdr_slot_bytes = (
+                self.hdr_layout.v_plane.head_payload_bytes + 16 if self.v_is_bms else 0
+            )
+        else:
+            self.page_layout = None
+            self.page_stride_bytes = self.page_rows * self.record_bytes
+            self.k_hdr_slot_bytes = 0
+            self.v_hdr_slot_bytes = 0
         self.tile_n = 16 * int(kv_warps)
         self.qk_warps = _ceil(self.tokens * self.group, 16)
         # Wide compact decode prefetches both K/V into registers. Multi-query
@@ -503,6 +862,11 @@ class MimoGqaAttention:
         if self.int_layout is not None and (self.head >= 256 or self.v_head >= 256):
             # Wide K1 raw + widened SMEM tiles exceed the 101,376 B opt-in limit at N=64.
             self.tile_n = min(self.tile_n, 32)
+        if self.is_bms and (self.tile_n % 16 != 0 or self.page_rows % self.tile_n != 0):
+            raise ValueError(
+                f"MimoGqaAttention BMS requires tile_n divisible by 16 and dividing {self.page_rows}, "
+                f"got tile_n={self.tile_n}"
+            )
         self.tile_m = 16 * self.qk_warps
         self.pv_warps = 4 * self.qk_warps
         self.threads = 32 * self.pv_warps
@@ -557,8 +921,8 @@ class MimoGqaAttention:
             )
         )
         self.int_meta_bytes = 8 if meta_fits_8b else 16
-        k_is_i4 = self.int_layout is not None and self.int_layout.k_fmt == "i4"
-        v_is_i4 = self.int_layout is not None and self.int_layout.v_fmt == "i4"
+        k_is_i4 = self.int_layout is not None and self.int_layout.k_fmt in ("i4", "i4m")
+        v_is_i4 = self.int_layout is not None and self.int_layout.v_fmt in ("i4", "i4m")
         muse_sram = (
             self.smem_int_pipe and self.head == 64 and self.v_head == 64 and self.tokens == 1
         )
@@ -618,6 +982,7 @@ class MimoGqaAttention:
                 self.softmax_scale, self.page_rows, self.ring_rows, self.head, self.v_head, self.tile_n,
                 self.kv8, self.kv_group, self.contiguous) + (
                     (self.int_layout, self.pipe_v_in_qk_warps, "mimo_int_v9") if self.int_layout is not None else ()) + (
+                    ("bms_sealkv_i4_v1",) if self.is_bms else ()) + (
                     ("row_splits_v4", self.split_chunk, self.split_cap) if self.per_row_splits else ()) + (
                     ("d256_mismatch_reduction_v1",) if self.use_d256_verify_i8 else ())
 
@@ -1544,16 +1909,30 @@ class MimoGqaAttention:
             if thread == Int32(0):
                 page = Int64(cute.make_ptr(Int32, Int64(page_table.toint()) + (table_base + Int64(tile)) * Int64(4),
                                            cute.AddressSpace.gmem, assumed_align=4)[0])
-                key_addr[buf, Int32(0)] = (
-                    Int64(cache.toint()) + page * Int64(self.page_rows) * Int64(self.record_bytes)
-                )
+                if const_expr(self.is_bms):
+                    key_addr[buf, Int32(0)] = cutlass.select_(
+                        page >= Int64(0),
+                        Int64(cache.toint()) + page * Int64(self.page_stride_bytes),
+                        Int64(-1),
+                    )
+                else:
+                    key_addr[buf, Int32(0)] = (
+                        Int64(cache.toint()) + page * Int64(self.page_rows) * Int64(self.record_bytes)
+                    )
         elif const_expr(self.int_layout is not None and self.one_page_per_tile):
             page = Int64(cute.make_ptr(Int32, Int64(page_table.toint()) + (table_base + Int64(tile)) * Int64(4),
                                        cute.AddressSpace.gmem, assumed_align=4)[0])
-            page_rec_base = Int64(cache.toint()) + page * Int64(self.page_rows) * Int64(self.record_bytes)
+            if const_expr(self.is_bms):
+                page_rec_base = cutlass.select_(
+                    page >= Int64(0),
+                    Int64(cache.toint()) + page * Int64(self.page_stride_bytes),
+                    Int64(-1),
+                )
+            else:
+                page_rec_base = Int64(cache.toint()) + page * Int64(self.page_rows) * Int64(self.record_bytes)
             if thread < Int32(self.tile_n):
                 k = Int64(tile) * Int64(self.tile_n) + Int64(thread)
-                valid = k <= hi
+                valid = (k <= hi) & (page_rec_base >= Int64(0)) if const_expr(self.is_bms) else (k <= hi)
                 key_addr[buf, thread] = cutlass.select_(
                     valid, page_rec_base + Int64(thread) * Int64(self.record_bytes), Int64(-1))
                 if const_expr(not self.scalar_key_bounds):
@@ -1568,8 +1947,16 @@ class MimoGqaAttention:
                 elif const_expr(self.paged):
                     page = Int64(cute.make_ptr(Int32, Int64(page_table.toint()) + (table_base + k // Int64(
                         self.page_rows)) * Int64(4), cute.AddressSpace.gmem, assumed_align=4)[0])
-                    address = Int64(cache.toint()) + (page * Int64(self.page_rows) + k % Int64(self.page_rows)) \
-                        * record_bytes
+                    if const_expr(self.is_bms):
+                        if page >= Int64(0):
+                            address = (
+                                Int64(cache.toint())
+                                + page * Int64(self.page_stride_bytes)
+                                + (k % Int64(self.page_rows)) * record_bytes
+                            )
+                    else:
+                        address = Int64(cache.toint()) + (page * Int64(self.page_rows) + k % Int64(self.page_rows)) \
+                            * record_bytes
                 else:
                     if k >= seq_start:
                         address = Int64(kv_step.toint()) + (step_first + k - seq_start) * record_bytes
@@ -1729,12 +2116,71 @@ class MimoGqaAttention:
             cute.arch.cp_async_wait_group(0)
 
     @cute.jit
+    def _stage_bms_tile_headers_async(
+        self,
+        key_addr: cute.Tensor,
+        buf: Int32,
+        kv_head: Int32,
+        cache_fallback: Int64,
+        hdr_smem_base: Int32,
+        thread: Int32,
+        is_k: cutlass.Constexpr,
+        stage_tile: Int32,
+        hi: Int64,
+    ):
+        """Stage ``tile_n // 16`` ``sealkv_i4`` block headers for one BMS tile via ``cp.async``."""
+        tile_blocks: cutlass.Constexpr = self.tile_n // 16
+        hdr_plane = self.hdr_layout.k_plane if is_k else self.hdr_layout.v_plane
+        hdr_plane_off: cutlass.Constexpr = (
+            self.hdr_layout.k_header_offset if is_k else self.hdr_layout.v_header_offset
+        )
+        hdr_slot_bytes: cutlass.Constexpr = self.k_hdr_slot_bytes if is_k else self.v_hdr_slot_bytes
+        warp_id = thread >> Int32(5)
+        lane = thread & Int32(31)
+        if warp_id < Int32(tile_blocks):
+            tile_k0 = Int64(stage_tile) * Int64(self.tile_n)
+            if const_expr(self.one_page_per_tile):
+                page_base = Int64(key_addr[buf, Int32(0)])
+                page_blk = warp_id
+            else:
+                tiles_per_page: cutlass.Constexpr = self.page_rows // self.tile_n
+                sub_tile = stage_tile & Int32(tiles_per_page - 1)
+                in_page_0 = sub_tile * Int32(self.tile_n)
+                rec0 = Int64(key_addr[buf, Int32(0)])
+                page_base = cutlass.select_(
+                    rec0 >= Int64(0),
+                    rec0 - Int64(in_page_0) * Int64(self.record_bytes),
+                    Int64(-1),
+                )
+                page_blk = (in_page_0 >> Int32(4)) + warp_id
+            blk_k0 = tile_k0 + Int64(warp_id * Int32(16))
+            blk_valid = (page_base >= Int64(0)) & (blk_k0 <= hi)
+            hdr_ptr = cutlass.select_(
+                blk_valid,
+                page_base
+                + Int64(self.page_layout.headers_offset)
+                + Int64(page_blk) * Int64(self.hdr_layout.header_bytes)
+                + Int64(hdr_plane_off),
+                Int64(-1),
+            )
+            slot_base = hdr_smem_base + warp_id * Int32(hdr_slot_bytes)
+            stage_sealkv_i4_head_async(
+                hdr_ptr,
+                cache_fallback,
+                kv_head,
+                slot_base,
+                slot_base + Int32(hdr_plane.head_payload_bytes),
+                hdr_plane,
+                lane,
+            )
+
+    @cute.jit
     def _stage_int_plane_async(self, key_addr: cute.Tensor, buf: Int32, kv_head: Int32, cache: cute.Pointer,
                                shared: cute.Tensor, s_plane_meta: cute.Tensor, thread: Int32,
                                is_k: cutlass.Constexpr, stage_tile: Int32 = Int32(0),
                                hi: Int64 = Int64(0), stage_threads: cutlass.Constexpr = 0,
                                stage_meta: cutlass.Constexpr = True, s_extra_meta: cute.Tensor = None):
-        """Stage raw K1 K or V plane into ``shared`` and 8B/16B per-token metadata via ``cp.async``."""
+        """Stage raw K1/BMS K or V plane into ``shared`` and 8B/16B per-token metadata via ``cp.async``."""
         L = self.int_layout
         payload_offset = L.k_payload_offset if is_k else L.v_payload_offset
         head_bytes = L.k_head_payload_bytes if is_k else L.v_head_payload_bytes
@@ -1748,7 +2194,7 @@ class MimoGqaAttention:
         cache_fallback = Int64(cache.toint())
         plane_unaliased: cutlass.Constexpr = self._int_plane_unaliased(is_k)
         plane_i4_half_bankfree: cutlass.Constexpr = (
-            plane_unaliased and fmt == "i4" and width == 128 and self.tile_n == 64 and active_threads % 8 == 0
+            plane_unaliased and fmt in ("i4", "i4m") and width == 128 and self.tile_n == 64 and active_threads % 8 == 0
         )
         plane_row_strided: cutlass.Constexpr = (
             self.int_row_strided_widen and not plane_unaliased
@@ -1769,6 +2215,8 @@ class MimoGqaAttention:
                     stripe = linear % Int32(chunks16_per_row)
                 if const_expr(self.scalar_page_tile):
                     valid = (tile_k0 + Int64(token)) <= hi
+                    if const_expr(self.is_bms):
+                        valid = valid & (page_rec_base >= Int64(0))
                     base = page_rec_base + Int64(token) * Int64(self.record_bytes)
                 else:
                     base = Int64(key_addr[buf, token])
@@ -1815,6 +2263,8 @@ class MimoGqaAttention:
         if const_expr(stage_meta or s_extra_meta is not None) and thread < Int32(self.tile_n):
             if const_expr(self.scalar_page_tile):
                 m_valid = (tile_k0 + Int64(thread)) <= hi
+                if const_expr(self.is_bms):
+                    m_valid = m_valid & (page_rec_base >= Int64(0))
                 meta_rec = cutlass.select_(
                     m_valid, page_rec_base + Int64(thread) * Int64(self.record_bytes), Int64(-1)
                 )
@@ -1840,6 +2290,18 @@ class MimoGqaAttention:
                     not is_k,
                     meta_bytes=self.int_meta_bytes,
                 )
+        if const_expr(stage_meta and (self.k_is_bms if is_k else self.v_is_bms)):
+            self._stage_bms_tile_headers_async(
+                key_addr, buf, kv_head, cache_fallback,
+                shared_ptr_to_u32(s_plane_meta.iterator) + Int32(self.tile_n * self.int_meta_bytes),
+                thread, is_k, stage_tile, hi,
+            )
+        if const_expr(s_extra_meta is not None and (self.v_is_bms if is_k else self.k_is_bms)):
+            self._stage_bms_tile_headers_async(
+                key_addr, buf, kv_head, cache_fallback,
+                shared_ptr_to_u32(s_extra_meta.iterator) + Int32(self.tile_n * self.int_meta_bytes),
+                thread, not is_k, stage_tile, hi,
+            )
 
     @cute.jit
     def _stage_int_split(self, key_addr: cute.Tensor, buf: Int32, kv_head: Int32, cache: cute.Pointer,
@@ -1883,22 +2345,68 @@ class MimoGqaAttention:
         )
 
     @cute.jit
+    def _widen_int_chunk16_vals_bms(
+        self, dst_shared: cute.Tensor, token: Int32, dim: Int32,
+        s: Float32, neg_b: Float32, a: Uint32, b: Uint32,
+        mu_a: Uint32, mu_b: Uint32, mu_scale: Float32,
+    ):
+        """Widen one 16-element ``i4m`` chunk into swizzled BF16 ``dst_shared`` with ``sealkv_i4`` mean fold."""
+        w0, w1, w2, w3 = _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg(a, s, neg_b, mu_a, mu_scale)
+        st_shared_v4_u32(
+            shared_ptr_to_u32(dst_shared.iterator + cute.crd2idx((token, dim), dst_shared.layout)),
+            w0, w1, w2, w3,
+        )
+        w4, w5, w6, w7 = _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg(b, s, neg_b, mu_b, mu_scale)
+        st_shared_v4_u32(
+            shared_ptr_to_u32(dst_shared.iterator + cute.crd2idx((token, dim + Int32(8)), dst_shared.layout)),
+            w4, w5, w6, w7,
+        )
+
+    @cute.jit
+    def _widen_int_chunk16_vals_maybe_bms(
+        self, dst_shared: cute.Tensor, token: Int32, dim: Int32, fmt: cutlass.Constexpr,
+        s: Float32, neg_b: Float32, a: Uint32, b: Uint32, c: Uint32, d: Uint32,
+        plane_is_bms: cutlass.Constexpr, hdr_base: Int32, hdr_plane: cutlass.Constexpr,
+        hdr_slot_bytes: cutlass.Constexpr, kv_head: Int32,
+    ):
+        if const_expr(plane_is_bms):
+            hdr_slot = hdr_base + (token >> Int32(4)) * Int32(hdr_slot_bytes)
+            mu_scale = load_staged_sealkv_i4_scale(
+                hdr_slot + Int32(hdr_plane.head_payload_bytes), kv_head, hdr_plane
+            )
+            if mu_scale != Float32(0.0):
+                mu_a, mu_b = ld_shared_v2_u32(hdr_slot + (dim >> Int32(1)))
+                self._widen_int_chunk16_vals_bms(dst_shared, token, dim, s, neg_b, a, b, mu_a, mu_b, mu_scale)
+            else:
+                self._widen_int_chunk16_vals(dst_shared, token, dim, fmt, s, neg_b, a, b, c, d)
+        else:
+            self._widen_int_chunk16_vals(dst_shared, token, dim, fmt, s, neg_b, a, b, c, d)
+
+    @cute.jit
     def _widen_int_chunk16(self, dst_shared: cute.Tensor, meta_addr: Int32, kv_head: Int32,
                            token: Int32, grp: Int32, dim: Int32, L: cutlass.Constexpr,
                            is_k: cutlass.Constexpr, fmt: cutlass.Constexpr,
-                           a: Uint32, b: Uint32, c: Uint32 = Uint32(0), d: Uint32 = Uint32(0)):
-        """Widen one 16-element K1 chunk into swizzled BF16 ``dst_shared`` using FP16->FMA."""
+                           a: Uint32, b: Uint32, c: Uint32 = Uint32(0), d: Uint32 = Uint32(0),
+                           plane_is_bms: cutlass.Constexpr = False, hdr_base: Int32 = Int32(0),
+                           hdr_plane: cutlass.Constexpr = None, hdr_slot_bytes: cutlass.Constexpr = 0):
+        """Widen one 16-element K1/BMS chunk into swizzled BF16 ``dst_shared`` using FP16->FMA."""
         s, neg_b = self._load_meta_f16_bias(meta_addr, kv_head, grp, L, is_k)
-        self._widen_int_chunk16_vals(dst_shared, token, dim, fmt, s, neg_b, a, b, c, d)
+        self._widen_int_chunk16_vals_maybe_bms(
+            dst_shared, token, dim, fmt, s, neg_b, a, b, c, d,
+            plane_is_bms, hdr_base, hdr_plane, hdr_slot_bytes, kv_head,
+        )
 
     @cute.jit
     def _widen_int_plane(self, kv_head: Int32, src_shared: cute.Tensor, dst_shared: cute.Tensor,
                          s_plane_meta: cute.Tensor, thread: Int32, is_k: cutlass.Constexpr,
                          unaliased: cutlass.Constexpr = False, sync: cutlass.Constexpr = True,
                          widen_threads: cutlass.Constexpr = 0):
-        """Widen staged K1 payload + metadata from ``src_shared`` into swizzled BF16 ``dst_shared``."""
+        """Widen staged K1/BMS payload + metadata from ``src_shared`` into swizzled BF16 ``dst_shared``."""
         L = self.int_layout
         fmt = L.k_fmt if is_k else L.v_fmt
+        plane_is_bms: cutlass.Constexpr = self.k_is_bms if is_k else self.v_is_bms
+        hdr_plane = (self.hdr_layout.k_plane if is_k else self.hdr_layout.v_plane) if plane_is_bms else None
+        hdr_slot_bytes: cutlass.Constexpr = (self.k_hdr_slot_bytes if is_k else self.v_hdr_slot_bytes) if plane_is_bms else 0
         width: cutlass.Constexpr = self.head if is_k else self.v_head
         active_threads: cutlass.Constexpr = widen_threads if widen_threads > 0 else self.threads
         chunks16_per_row: cutlass.Constexpr = width // 16
@@ -1906,6 +2414,7 @@ class MimoGqaAttention:
         iters: cutlass.Constexpr = _ceil(total_chunks, active_threads)
         src_base = shared_ptr_to_u32(src_shared.iterator)
         meta_base = shared_ptr_to_u32(s_plane_meta.iterator)
+        hdr_base = meta_base + Int32(self.tile_n * self.int_meta_bytes) if const_expr(plane_is_bms) else Int32(0)
         groups: cutlass.Constexpr = L.k_groups_per_head if is_k else L.v_groups_per_head
         if const_expr(
             not unaliased and width == 64 and self.tile_n == 64 and active_threads == 128
@@ -1967,7 +2476,7 @@ class MimoGqaAttention:
             self._widen_int_chunk16_vals(dst_shared, t2, stripe * Int32(16), fmt, s2, nb2, a2, b2, c2, d2)
             self._widen_int_chunk16_vals(dst_shared, t3, stripe * Int32(16), fmt, s3, nb3, a3, b3, c3, d3)
         elif const_expr(
-            unaliased and fmt == "i4" and width % 32 == 0 and active_threads % 2 == 0
+            unaliased and fmt in ("i4", "i4m") and width % 32 == 0 and active_threads % 2 == 0
             and (width // 32) % 2 == 0
         ):
             chunks32_per_row: cutlass.Constexpr = width // 32
@@ -2011,13 +2520,34 @@ class MimoGqaAttention:
                         else:
                             token = linear32 // Int32(chunks32_per_row)
                             dim32 = (linear32 % Int32(chunks32_per_row)) * Int32(32)
-                        a, b, c, d = ld_shared_v4_u32(src_base + linear32 * Int32(16))
-                        self._widen_int_chunk16_vals(
-                            dst_shared, token, dim32, fmt, s, nb, a, b,
-                        )
-                        self._widen_int_chunk16_vals(
-                            dst_shared, token, dim32 + Int32(16), fmt, s, nb, c, d,
-                        )
+                        if const_expr(plane_is_bms):
+                            hdr_slot = hdr_base + (token >> Int32(4)) * Int32(hdr_slot_bytes)
+                            mu_scale = load_staged_sealkv_i4_scale(
+                                hdr_slot + Int32(hdr_plane.head_payload_bytes), kv_head, hdr_plane
+                            )
+                            src_off = src_base + linear32 * Int32(16)
+                            hdr_off = hdr_slot + (dim32 >> Int32(1))
+                            for w_idx in cutlass.range_constexpr(4):
+                                w_q = ld_shared_u32(src_off + Int32(w_idx * 4))
+                                w_mu = ld_shared_u32(hdr_off + Int32(w_idx * 4))
+                                o0, o1, o2, o3 = _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg(
+                                    w_q, s, nb, w_mu, mu_scale,
+                                )
+                                st_shared_v4_u32(
+                                    shared_ptr_to_u32(
+                                        dst_shared.iterator
+                                        + cute.crd2idx((token, dim32 + Int32(w_idx * 8)), dst_shared.layout)
+                                    ),
+                                    o0, o1, o2, o3,
+                                )
+                        else:
+                            a, b, c, d = ld_shared_v4_u32(src_base + linear32 * Int32(16))
+                            self._widen_int_chunk16_vals(
+                                dst_shared, token, dim32, fmt, s, nb, a, b,
+                            )
+                            self._widen_int_chunk16_vals(
+                                dst_shared, token, dim32 + Int32(16), fmt, s, nb, c, d,
+                            )
         elif const_expr(unaliased and active_threads % 4 == 0 and chunks16_per_row % 4 == 0):
             sub = thread & Int32(3)
             quad_base = thread & Int32(28)
@@ -2051,8 +2581,9 @@ class MimoGqaAttention:
                         else:
                             a, b = ld_shared_v2_u32(src_base + linear * Int32(8))
                             c, d = Uint32(0), Uint32(0)
-                        self._widen_int_chunk16_vals(
+                        self._widen_int_chunk16_vals_maybe_bms(
                             dst_shared, token, dim, fmt, s, nb, a, b, c, d,
+                            plane_is_bms, hdr_base, hdr_plane, hdr_slot_bytes, kv_head,
                         )
         elif const_expr(unaliased):
             for it in cutlass.range_constexpr(iters):
@@ -2070,6 +2601,8 @@ class MimoGqaAttention:
                     self._widen_int_chunk16(
                         dst_shared, meta_base + token * Int32(self.int_meta_bytes),
                         kv_head, token, grp, dim, L, is_k, fmt, a, b, c, d,
+                        plane_is_bms=plane_is_bms, hdr_base=hdr_base,
+                        hdr_plane=hdr_plane, hdr_slot_bytes=hdr_slot_bytes,
                     )
         elif const_expr(self.int_row_strided_widen):
             for it in cutlass.range_constexpr(iters):
@@ -2095,6 +2628,8 @@ class MimoGqaAttention:
                 self._widen_int_chunk16(
                     dst_shared, meta_base + token * Int32(self.int_meta_bytes),
                     kv_head, token, grp, dim, L, is_k, fmt, a, b, c, d,
+                    plane_is_bms=plane_is_bms, hdr_base=hdr_base,
+                    hdr_plane=hdr_plane, hdr_slot_bytes=hdr_slot_bytes,
                 )
         else:
             words_per_chunk: cutlass.Constexpr = 4 if fmt == "i8" else 2
@@ -2124,6 +2659,8 @@ class MimoGqaAttention:
                         dst_shared, meta_base + token * Int32(self.int_meta_bytes),
                         kv_head, token, grp, dim, L, is_k, fmt,
                         words[it, 0], words[it, 1], c_w, d_w,
+                        plane_is_bms=plane_is_bms, hdr_base=hdr_base,
+                        hdr_plane=hdr_plane, hdr_slot_bytes=hdr_slot_bytes,
                     )
         if const_expr(sync):
             cute.arch.sync_threads()
@@ -2147,7 +2684,11 @@ class MimoGqaAttention:
             acc_s.fill(0.0)
             warp_mma_gemm(
                 tiled_mma_qk, acc_s, r_q, r_k, cs_q, cs_k, c_q, c_k,
-                A_in_regs=(not is_first) or self.int_uses_sq,
+                A_in_regs=(
+                    False
+                    if const_expr(self.is_bms and self.threads >= 512 and not self.int_uses_sq)
+                    else ((not is_first) or self.int_uses_sq)
+                ),
             )
             s_mn = layout_utils.reshape_acc_to_mn(acc_s)
             coords = layout_utils.reshape_acc_to_mn(
@@ -2201,7 +2742,7 @@ class MimoGqaAttention:
                               seq_start, step_first, ring_base, key_addr, key_pos, r_thread)
             if const_expr(self.pipe_v_in_qk_warps):
                 # Warps 1-3 exclusively own V payload cp.async (16B chunk-matched for both
-                # i8 and i4) and s_v_meta came in Group 1, so no mid-CTA barrier is needed.
+                # i8 and i4) and s_v_meta (+ BMS header tail) came in Group 1, so no mid-CTA barrier is needed.
                 cute.arch.cp_async_wait_group(0)
                 self._widen_int_plane(
                     kv_head, s_v_stage, s_v, s_v_meta, r_thread, False, unaliased=True, sync=False,
@@ -2447,9 +2988,19 @@ class MimoGqaAttention:
             s_k1_meta = allocator.allocate_tensor(element_type=Float32, layout=meta_layout, byte_alignment=16)
             s_v1_meta = allocator.allocate_tensor(element_type=Float32, layout=meta_layout, byte_alignment=16)
         elif const_expr(self.smem_int_pipe):
-            meta_layout = cute.make_layout((self.tile_n * (self.int_meta_bytes // 4),))
-            s_k0_meta = allocator.allocate_tensor(element_type=Float32, layout=meta_layout, byte_alignment=16)
-            s_v0_meta = allocator.allocate_tensor(element_type=Float32, layout=meta_layout, byte_alignment=16)
+            base_meta_f32: cutlass.Constexpr = self.tile_n * (self.int_meta_bytes // 4)
+            k_meta_f32: cutlass.Constexpr = base_meta_f32 + (
+                ((self.tile_n // 16) * self.k_hdr_slot_bytes) // 4 if self.k_is_bms else 0
+            )
+            v_meta_f32: cutlass.Constexpr = base_meta_f32 + (
+                ((self.tile_n // 16) * self.v_hdr_slot_bytes) // 4 if self.v_is_bms else 0
+            )
+            s_k0_meta = allocator.allocate_tensor(
+                element_type=Float32, layout=cute.make_layout((k_meta_f32,)), byte_alignment=16
+            )
+            s_v0_meta = allocator.allocate_tensor(
+                element_type=Float32, layout=cute.make_layout((v_meta_f32,)), byte_alignment=16
+            )
             if const_expr(self.head > 64):
                 s_k_raw = allocator.allocate_tensor(
                     element_type=cutlass.Uint8,

@@ -127,12 +127,18 @@ import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64
 
-from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, integer_record_layout
-from b12x.attention._shared.kv_int_quant import KV_INT_LAYOUT_VERSION
+from b12x.attention._shared.gqa_int_cache import (
+    GQA_ALL_INT_FORMATS, GQA_BMS_FORMATS, GQA_INT_FORMATS,
+    integer_bms_channels, integer_page_layout, integer_record_layout,
+)
+from b12x.attention._shared.kv_int_quant import (
+    KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS, KV_INT_LAYOUT_VERSION,
+)
 
 from ._common import MIMO_V2_FLASH, MiMoGeometry, Operand, Scalar, compile_program
 from ._glm_kernels import glm_projection
 from ._live_rows import with_live_rows
+from .gqa_bms_seal import validate_launch_rows_stride, validate_staging_slot_stride
 from .glmf import FP8_ROWS, _Fp8Switch, _HeadFp8, _HeadFp8Live, fp8_ops
 from ._mimo_kernels import (
     MAX_SPLITS, MimoGqaAttention, MimoKvWiden, MimoQkvRope, MimoRingCommit, MimoSplitMerge, fp8_record_bytes, fp8_scale_counts,
@@ -153,6 +159,7 @@ __all__ = [
     "compile_mimo_producer_aot",
     "compile_mimo_qkv_projection_aot",
     "compile_mimo_qkv_post_aot",
+    "page_stride_bytes",
     "producer_scratch_bytes",
     "prefill_tokens",
     "record_bytes",
@@ -192,15 +199,17 @@ def prefill_tokens(g: MiMoGeometry, kind: str) -> int:
 
 
 def _check_kv(kv: str, kind: str) -> str:
-    if kv not in _KV8 and kv not in GQA_INT_FORMATS:
-        raise ValueError(f"kv is one of {tuple(_KV8) + GQA_INT_FORMATS}")
-    if kind == "swa" and kv in ("i8:i4", "i4"):
+    if kv in ("i4mr", "i8:i4mr"):
+        raise ValueError(f"rotated BMS KV format {kv!r} (+RHT_128) is not yet supported in MiMo")
+    if kv not in _KV8 and kv not in GQA_ALL_INT_FORMATS:
+        raise ValueError(f"kv is one of {tuple(_KV8) + GQA_ALL_INT_FORMATS}")
+    if kind == "swa" and kv in ("i8:i4", "i4", *GQA_BMS_FORMATS):
         raise ValueError("integer SWA supports only i8")
     return kv
 
 
 def _group(kv: str, kv_group: int | None) -> int:
-    if kv in GQA_INT_FORMATS and kv_group not in (None, 64):
+    if kv in GQA_ALL_INT_FORMATS and kv_group not in (None, 64):
         raise ValueError("integer KV group size is fixed at 64")
     return KV_GROUPS.get(kv, KV_FP8_GROUP) if kv_group is None else int(kv_group)
 
@@ -208,7 +217,7 @@ def _group(kv: str, kv_group: int | None) -> int:
 def record_bytes(g: MiMoGeometry, kind: str, kv: str = "bf16", kv_group: int | None = None) -> int:
     """Bytes of one token's physical KV record, including K1 integer padding."""
     _check_kv(kv, kind)
-    if kv in GQA_INT_FORMATS:
+    if kv in GQA_ALL_INT_FORMATS:
         _group(kv, kv_group)
         return integer_record_layout(g.kv_heads(kind), g.qk_head_dim, g.v_head_dim, kv,
                                      swa=kind == "swa").record_bytes
@@ -217,21 +226,84 @@ def record_bytes(g: MiMoGeometry, kind: str, kv: str = "bf16", kv_group: int | N
     return g.record_elems(kind) * 2
 
 
+def page_stride_bytes(g: MiMoGeometry, kind: str, kv: str = "bf16", kv_group: int | None = None) -> int:
+    """Bytes of one physical KV page (includes 4 sealkv_i4 block headers for BMS formats)."""
+    _check_kv(kv, kind)
+    if kv in GQA_BMS_FORMATS:
+        _group(kv, kv_group)
+        if g.page_rows != KV_BMS_SEAL_ROWS:
+            raise ValueError(
+                f"MiMo BMS kv {kv!r} requires page_rows == {KV_BMS_SEAL_ROWS}, got {g.page_rows}"
+            )
+        return integer_page_layout(
+            g.kv_heads(kind), g.qk_head_dim, g.v_head_dim, kv, page_rows=g.page_rows
+        ).page_stride_bytes
+    return g.page_rows * record_bytes(g, kind, kv, kv_group)
+
+
 def _kv_operand(name: str, g: MiMoGeometry, kind: str, kv: str, rows: str, mode: str = "in",
                 kv_group: int | None = None):
+    if kv in GQA_BMS_FORMATS:
+        return Operand(name, torch.uint8, f"[pages,{page_stride_bytes(g, kind, kv, kv_group)}]", mode)
     if kv != "bf16":
         return Operand(name, torch.uint8, f"[{rows},{record_bytes(g, kind, kv, kv_group)}]", mode)
     return Operand(name, torch.bfloat16, f"[{rows},{g.record_elems(kind)}]", mode)
 
 
+def _bms_staging_operands(g: MiMoGeometry, kind: str, kv: str) -> tuple[Operand, ...]:
+    layout = integer_record_layout(g.kv_heads(kind), g.qk_head_dim, g.v_head_dim, kv)
+    channels = integer_bms_channels(layout)
+    return (
+        Operand("staging", torch.bfloat16, f"[staging_slots,{g.page_rows},{channels}]", "inout"),
+        Operand("staging_slots", torch.int32, "[rows]", align=4),
+        Operand(
+            "launch_rows", torch.bfloat16, f"[rows,{channels}]", "out",
+            note="per-launch BF16 BMS rows [rows, C] for prefill sealing; ignored when launch_rows_stride == 0",
+        ),
+    )
+
+
+def _bms_staging_scalars(channels: int) -> tuple[Scalar, ...]:
+    return (
+        Scalar("staging_slot_stride", "int64", "BF16 elements between staging slots (non-negative multiple of 8)"),
+        Scalar(
+            "launch_rows_stride", "int64",
+            f"BF16 elements between launch_rows rows (0 disables writes on decode; exactly {channels} on prefill)",
+        ),
+    )
+
+
+def _bms_scalar_validator(channels: int):
+    def _validate(vals) -> None:
+        slot_stride, launch_stride = vals[-2], vals[-1]
+        validate_staging_slot_stride(slot_stride)
+        validate_launch_rows_stride(launch_stride, min_channels=channels)
+
+    return _validate
+
+
 def _kv_geometry(g: MiMoGeometry, kind: str, kv: str, kv_group: int | None) -> dict:
     kv_group = _group(kv, kv_group)
     out = {"kv": kv, "record_bytes": record_bytes(g, kind, kv, kv_group)}
-    if kv in GQA_INT_FORMATS:
+    if kv in GQA_ALL_INT_FORMATS:
         layout = integer_record_layout(g.kv_heads(kind), g.qk_head_dim, g.v_head_dim, kv, swa=kind == "swa")
         out.update({"kv_group": 64, "kv_layout_version": KV_INT_LAYOUT_VERSION, "k_format": layout.k_fmt,
                     "v_format": layout.v_fmt, "key_scales": layout.k_groups_per_head,
                     "value_scales": layout.v_groups_per_head})
+        if kv in GQA_BMS_FORMATS:
+            page_layout = integer_page_layout(
+                g.kv_heads(kind), g.qk_head_dim, g.v_head_dim, kv, page_rows=g.page_rows
+            )
+            channels = integer_bms_channels(layout)
+            out.update({
+                "kv_cache": kv,
+                "bms_version": KV_BMS_PAGE_VERSION,
+                "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+                "header_bytes": page_layout.header_bytes,
+                "page_stride_bytes": page_layout.page_stride_bytes,
+                "staging_channels": channels,
+                "staging_row_bytes": channels * 2,
+            })
     elif kv != "bf16":
         sk, sv = fp8_scale_counts(kv_group, g.qk_head_dim, g.v_head_dim)
         out.update({"kv_group": kv_group, "key_scales": sk, "value_scales": sv})
@@ -248,10 +320,13 @@ class _Producer:
         self.post = MimoQkvRope(heads=g.heads, kv_heads=g.kv_heads(kind), v_scale=g.v_scale,
                                 head=g.qk_head_dim, v_head=g.v_head_dim, k_stride=g.qkv_k_stride,
                                 kv8=_KV8.get(self.kv), kv_group=self.kv_group,
-                                kv_int=self.kv if self.kv in GQA_INT_FORMATS else None)
+                                kv_int=self.kv if self.kv in GQA_ALL_INT_FORMATS else None,
+                                page_rows=g.page_rows)
 
     def key(self) -> tuple:
-        return (self.qkv.key(), self.kind, self.g, self.fp8, self.kv, self.kv_group)
+        return (self.qkv.key(), self.kind, self.g, self.fp8, self.kv, self.kv_group) + (
+            ("bms_sealkv_i4_v2_launch_rows",) if self.kv in GQA_BMS_FORMATS else ()
+        )
 
     @cute.jit
     def __call__(self, x: cute.Pointer, positions: cute.Pointer, kv_slots: cute.Pointer, cos_sin: cute.Pointer,
@@ -260,6 +335,44 @@ class _Producer:
         qkv = cute.make_ptr(cutlass.BFloat16, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
         self.qkv(x, w_qkv, qkv, rows, stream)
         self.post(qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream)
+
+
+class _ProducerBms:
+    def __init__(self, inner: _Producer):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, positions: cute.Pointer, kv_slots: cute.Pointer, cos_sin: cute.Pointer,
+                 w_qkv: cute.Pointer, kv_cache: cute.Pointer, query: cute.Pointer, scratch: cute.Pointer,
+                 staging: cute.Pointer, staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 rows: Int32, staging_slot_stride: Int64, launch_rows_stride: Int64, stream: cuda.CUstream):
+        qkv = cute.make_ptr(cutlass.BFloat16, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
+        self.inner.qkv(x, w_qkv, qkv, rows, stream)
+        self.inner.post._launch(
+            qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream,
+            staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+            staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride,
+        )
+
+
+class _ProducerBmsLive:
+    def __init__(self, inner: _Producer):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, positions: cute.Pointer, kv_slots: cute.Pointer, cos_sin: cute.Pointer,
+                 w_qkv: cute.Pointer, kv_cache: cute.Pointer, query: cute.Pointer, scratch: cute.Pointer,
+                 staging: cute.Pointer, staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, staging_slot_stride: Int64,
+                 launch_rows_stride: Int64, stream: cuda.CUstream):
+        qkv = cute.make_ptr(cutlass.BFloat16, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
+        self.inner.qkv(x, w_qkv, qkv, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.inner.post._launch(
+            qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream,
+            live_rows_ptr=live_rows_ptr, staging=staging, staging_slots=staging_slots,
+            launch_rows=launch_rows, staging_slot_stride=staging_slot_stride,
+            launch_rows_stride=launch_rows_stride,
+        )
 
 
 class _ProducerLive:
@@ -287,6 +400,47 @@ class _ProducerFp8(_Producer):
         qkv = cute.make_ptr(cutlass.BFloat16, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
         self.qkv(x, w_qkv, w_qkv_fp8, w_qkv_scale, qkv, rows, fp8_rows, stream)
         self.post(qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream)
+
+
+class _ProducerFp8Bms:
+    def __init__(self, inner: _ProducerFp8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, positions: cute.Pointer, kv_slots: cute.Pointer, cos_sin: cute.Pointer,
+                 w_qkv: cute.Pointer, w_qkv_fp8: cute.Pointer, w_qkv_scale: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, scratch: cute.Pointer,
+                 staging: cute.Pointer, staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 rows: Int32, fp8_rows: Int32, staging_slot_stride: Int64,
+                 launch_rows_stride: Int64, stream: cuda.CUstream):
+        qkv = cute.make_ptr(cutlass.BFloat16, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
+        self.inner.qkv(x, w_qkv, w_qkv_fp8, w_qkv_scale, qkv, rows, fp8_rows, stream)
+        self.inner.post._launch(
+            qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream,
+            staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+            staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride,
+        )
+
+
+class _ProducerFp8BmsLive:
+    def __init__(self, inner: _ProducerFp8):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, positions: cute.Pointer, kv_slots: cute.Pointer, cos_sin: cute.Pointer,
+                 w_qkv: cute.Pointer, w_qkv_fp8: cute.Pointer, w_qkv_scale: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, scratch: cute.Pointer,
+                 staging: cute.Pointer, staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, fp8_rows: Int32,
+                 staging_slot_stride: Int64, launch_rows_stride: Int64, stream: cuda.CUstream):
+        qkv = cute.make_ptr(cutlass.BFloat16, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
+        self.inner.qkv(x, w_qkv, w_qkv_fp8, w_qkv_scale, qkv, rows, fp8_rows, stream, live_rows_ptr=live_rows_ptr)
+        self.inner.post._launch(
+            qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream,
+            live_rows_ptr=live_rows_ptr, staging=staging, staging_slots=staging_slots,
+            launch_rows=launch_rows, staging_slot_stride=staging_slot_stride,
+            launch_rows_stride=launch_rows_stride,
+        )
 
 
 class _ProducerFp8Live:
@@ -404,13 +558,48 @@ class _QkvPost:
         self.post = MimoQkvRope(heads=g.heads, kv_heads=g.kv_heads(kind), v_scale=g.v_scale,
                                 head=g.qk_head_dim, v_head=g.v_head_dim, k_stride=g.qkv_k_stride,
                                 kv8=_KV8.get(kv), kv_group=kv_group,
-                                kv_int=kv if kv in GQA_INT_FORMATS else None)
+                                kv_int=kv if kv in GQA_ALL_INT_FORMATS else None,
+                                page_rows=g.page_rows)
 
     @cute.jit
     def __call__(self, qkv: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
                  kv_slots: cute.Pointer, query: cute.Pointer, kv_cache: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
         self.post(qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream)
+
+
+class _QkvPostBms:
+    def __init__(self, inner: _QkvPost):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, qkv: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
+                 kv_slots: cute.Pointer, query: cute.Pointer, kv_cache: cute.Pointer,
+                 staging: cute.Pointer, staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 rows: Int32, staging_slot_stride: Int64, launch_rows_stride: Int64, stream: cuda.CUstream):
+        self.inner.post._launch(
+            qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream,
+            staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+            staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride,
+        )
+
+
+class _QkvPostBmsLive:
+    def __init__(self, inner: _QkvPost):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, qkv: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
+                 kv_slots: cute.Pointer, query: cute.Pointer, kv_cache: cute.Pointer,
+                 staging: cute.Pointer, staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, staging_slot_stride: Int64,
+                 launch_rows_stride: Int64, stream: cuda.CUstream):
+        self.inner.post._launch(
+            qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream,
+            live_rows_ptr=live_rows_ptr, staging=staging, staging_slots=staging_slots,
+            launch_rows=launch_rows, staging_slot_stride=staging_slot_stride,
+            launch_rows_stride=launch_rows_stride,
+        )
 
 
 class _QkvPostLive:
@@ -431,8 +620,21 @@ def compile_mimo_qkv_post_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, max
     max_rows = _check(kind, max_rows)
     kv = _check_kv(kv, kind)
     kv_group = _group(kv, kv_group)
+    is_bms = kv in GQA_BMS_FORMATS
     launch = _QkvPost(g, kind, kv, kv_group)
-    program_launch = _QkvPostLive(launch) if live_rows else launch
+    if is_bms:
+        channels = launch.post.bms_channels
+        program_launch = _QkvPostBmsLive(launch) if live_rows else _QkvPostBms(launch)
+        bms_operands = _bms_staging_operands(g, kind, kv)
+        scalars = (Scalar("rows"), *_bms_staging_scalars(channels))
+        key = (max_rows, g, kind, kv, kv_group, "bms_sealkv_i4_v2_launch_rows") + (("live_rows",) if live_rows else ())
+        validate_scalars = _bms_scalar_validator(channels)
+    else:
+        program_launch = _QkvPostLive(launch) if live_rows else launch
+        bms_operands = ()
+        scalars = (Scalar("rows"),)
+        key = (max_rows, g, kind, kv, kv_group) + (("live_rows",) if live_rows else ())
+        validate_scalars = None
     return compile_program(
         program_launch, name=f"mimo_{kind}_qkv_post", operands=with_live_rows((
             Operand("qkv", torch.bfloat16, f"[rows,{g.qkv_width(kind)}]"),
@@ -441,14 +643,17 @@ def compile_mimo_qkv_post_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, max
             Operand("kv_slots", torch.int64, "[rows]", align=8),
             Operand("query", torch.bfloat16, f"[rows,{g.heads},{g.qk_head_dim}]", "out"),
             _kv_operand("kv_cache", g, kind, kv, "slots", "inout", kv_group),
+            *bms_operands,
         ), live_rows),
-        scalars=(Scalar("rows"),), key=(max_rows, g, kind, kv, kv_group) + (("live_rows",) if live_rows else ()),
+        scalars=scalars, key=key,
         geometry={"kind": kind, "hidden": g.hidden, "heads": g.heads, "kv_heads": g.kv_heads(kind),
                   "record_elems": g.record_elems(kind), "max_rows": max_rows,
                   "qkv_width": g.qkv_width(kind), "k_stride": g.qkv_k_stride,
                   "v_scale": g.v_scale, "rope_theta": g.rope_theta(kind),
+                  "page_rows": g.page_rows,
                   **_kv_geometry(g, kind, kv, kv_group),
                   **({"live_rows": True} if live_rows else {})},
+        **({"validate_scalars": validate_scalars} if validate_scalars is not None else {}),
     )
 
 
@@ -466,11 +671,16 @@ class _ProducerW8(_Producer):
     def body(self, x: cute.Pointer, positions: cute.Pointer, kv_slots: cute.Pointer, cos_sin: cute.Pointer,
              w_qkv_fp8: cute.Pointer, w_qkv_scale: cute.Pointer, kv_cache: cute.Pointer, query: cute.Pointer,
              scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream,
-             live_rows_ptr: cute.Pointer | None = None):
+             live_rows_ptr: cute.Pointer | None = None,
+             staging: cute.Pointer | None = None, staging_slots: cute.Pointer | None = None,
+             launch_rows: cute.Pointer | None = None, staging_slot_stride: Int64 | None = None,
+             launch_rows_stride: Int64 | None = None):
         qkv = cute.make_ptr(cutlass.BFloat16, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
         self.project.body(x, w_qkv_fp8, w_qkv_scale, scratch, rows, fp8_rows, stream, live_rows_ptr=live_rows_ptr)
         self.post._launch(qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream,
-                          live_rows_ptr=live_rows_ptr)
+                          live_rows_ptr=live_rows_ptr, staging=staging, staging_slots=staging_slots,
+                          launch_rows=launch_rows, staging_slot_stride=staging_slot_stride,
+                          launch_rows_stride=launch_rows_stride)
 
 
 class _ProducerW8Decode(_ProducerW8):
@@ -480,6 +690,42 @@ class _ProducerW8Decode(_ProducerW8):
                  scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
         self.body(x, positions, kv_slots, cos_sin, w_qkv_fp8, w_qkv_scale, kv_cache, query, scratch, rows, fp8_rows,
                   stream)
+
+
+class _ProducerW8DecodeBms:
+    def __init__(self, inner: _ProducerW8Decode):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, positions: cute.Pointer, kv_slots: cute.Pointer, cos_sin: cute.Pointer,
+                 w_qkv_fp8: cute.Pointer, w_qkv_scale: cute.Pointer, kv_cache: cute.Pointer, query: cute.Pointer,
+                 scratch: cute.Pointer, staging: cute.Pointer, staging_slots: cute.Pointer,
+                 launch_rows: cute.Pointer, rows: Int32, fp8_rows: Int32,
+                 staging_slot_stride: Int64, launch_rows_stride: Int64, stream: cuda.CUstream):
+        self.inner.body(
+            x, positions, kv_slots, cos_sin, w_qkv_fp8, w_qkv_scale, kv_cache, query, scratch,
+            rows, fp8_rows, stream, staging=staging, staging_slots=staging_slots,
+            launch_rows=launch_rows, staging_slot_stride=staging_slot_stride,
+            launch_rows_stride=launch_rows_stride,
+        )
+
+
+class _ProducerW8DecodeBmsLive:
+    def __init__(self, inner: _ProducerW8Decode):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, positions: cute.Pointer, kv_slots: cute.Pointer, cos_sin: cute.Pointer,
+                 w_qkv_fp8: cute.Pointer, w_qkv_scale: cute.Pointer, kv_cache: cute.Pointer, query: cute.Pointer,
+                 scratch: cute.Pointer, staging: cute.Pointer, staging_slots: cute.Pointer,
+                 launch_rows: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, fp8_rows: Int32,
+                 staging_slot_stride: Int64, launch_rows_stride: Int64, stream: cuda.CUstream):
+        self.inner.body(
+            x, positions, kv_slots, cos_sin, w_qkv_fp8, w_qkv_scale, kv_cache, query, scratch,
+            rows, fp8_rows, stream, live_rows_ptr=live_rows_ptr, staging=staging,
+            staging_slots=staging_slots, launch_rows=launch_rows,
+            staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride,
+        )
 
 
 class _ProducerW8DecodeLive:
@@ -504,6 +750,24 @@ class _ProducerW8Prefill(_ProducerW8):
                   stream)
 
 
+class _ProducerW8PrefillBms:
+    def __init__(self, inner: _ProducerW8Prefill):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, positions: cute.Pointer, kv_slots: cute.Pointer, cos_sin: cute.Pointer,
+                 w_qkv_fp8: cute.Pointer, w_qkv_kscale: cute.Pointer, kv_cache: cute.Pointer, query: cute.Pointer,
+                 scratch: cute.Pointer, staging: cute.Pointer, staging_slots: cute.Pointer,
+                 launch_rows: cute.Pointer, rows: Int32, fp8_rows: Int32,
+                 staging_slot_stride: Int64, launch_rows_stride: Int64, stream: cuda.CUstream):
+        self.inner.body(
+            x, positions, kv_slots, cos_sin, w_qkv_fp8, w_qkv_kscale, kv_cache, query, scratch,
+            rows, fp8_rows, stream, staging=staging, staging_slots=staging_slots,
+            launch_rows=launch_rows, staging_slot_stride=staging_slot_stride,
+            launch_rows_stride=launch_rows_stride,
+        )
+
+
 def _compile_mimo_producer_w8(g: MiMoGeometry, kind: str, max_rows: int, mode: str, kv: str, kv_group: int,
                               live_rows: bool = False):
     from ._fp8_weights import check_w8_mode, fp8_only_operands
@@ -511,8 +775,22 @@ def _compile_mimo_producer_w8(g: MiMoGeometry, kind: str, max_rows: int, mode: s
     prefill = check_w8_mode(mode) == "prefill"
     if live_rows and prefill:
         raise ValueError("live_rows is supported only for decode mimo_producer programs")
+    is_bms = kv in GQA_BMS_FORMATS
     launch = (_ProducerW8Prefill if prefill else _ProducerW8Decode)(g, kind, max_rows, prefill, kv, kv_group)
-    program_launch = _ProducerW8DecodeLive(launch) if live_rows else launch
+    if is_bms:
+        channels = launch.post.bms_channels
+        if prefill:
+            program_launch = _ProducerW8PrefillBms(launch)
+        else:
+            program_launch = _ProducerW8DecodeBmsLive(launch) if live_rows else _ProducerW8DecodeBms(launch)
+        bms_operands = _bms_staging_operands(g, kind, kv)
+        bms_scalars = _bms_staging_scalars(channels)
+        validate_scalars = _bms_scalar_validator(channels)
+    else:
+        program_launch = _ProducerW8DecodeLive(launch) if live_rows else launch
+        bms_operands = ()
+        bms_scalars = ()
+        validate_scalars = None
     h, n, r, w = g.hidden, g.heads, g.record_elems(kind), g.qkv_width(kind)
     operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
@@ -523,18 +801,25 @@ def _compile_mimo_producer_w8(g: MiMoGeometry, kind: str, max_rows: int, mode: s
         _kv_operand("kv_cache", g, kind, kv, "slots", "inout", kv_group),
         Operand("query", torch.bfloat16, f"[rows,{n},{g.qk_head_dim}]", "out"),
         Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"),
+        *bms_operands,
     ), live_rows)
     return compile_program(
         program_launch, name=f"mimo_{kind}_producer", operands=operands,
-        scalars=(Scalar("rows"), Scalar("fp8_rows", note="decode: most rows on the FP8 GEMV; prefill: nonzero "
-                                                         "runs W8A8, 0 W8A16")),
+        scalars=(
+            Scalar("rows"),
+            Scalar("fp8_rows", note="decode: most rows on the FP8 GEMV; prefill: nonzero "
+                                    "runs W8A8, 0 W8A16"),
+            *bms_scalars,
+        ),
         key=(max_rows, mode, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry={"kind": kind, "hidden": h, "heads": n, "kv_heads": g.kv_heads(kind), "record_elems": r,
                   "max_rows": max_rows, "v_scale": g.v_scale, "rope_theta": g.rope_theta(kind), "fp8_weights": "only",
-                  "mode": mode, "qkv_width": w, "k_stride": g.qkv_k_stride, **_kv_geometry(g, kind, kv, kv_group),
+                  "mode": mode, "qkv_width": w, "k_stride": g.qkv_k_stride, "page_rows": g.page_rows,
+                  **_kv_geometry(g, kind, kv, kv_group),
                   **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: producer_scratch_bytes(g, kind, rows) + mimo_w8_scratch_bytes(h, rows, prefill)},
         doc=__doc__,
+        **({"validate_scalars": validate_scalars} if validate_scalars is not None else {}),
     )
 
 
@@ -549,8 +834,22 @@ def compile_mimo_producer_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, max
     _check_kv(kv, kind)
     if fp8_only is not None:
         return _compile_mimo_producer_w8(g, kind, max_rows, fp8_only, kv, kv_group, live_rows=live_rows)
+    is_bms = kv in GQA_BMS_FORMATS
     launch = (_ProducerFp8(g, kind, kv, kv_group) if fp8 else _Producer(g, kind, kv=kv, kv_group=kv_group))
-    program_launch = (_ProducerFp8Live(launch) if fp8 else _ProducerLive(launch)) if live_rows else launch
+    if is_bms:
+        channels = launch.post.bms_channels
+        if fp8:
+            program_launch = _ProducerFp8BmsLive(launch) if live_rows else _ProducerFp8Bms(launch)
+        else:
+            program_launch = _ProducerBmsLive(launch) if live_rows else _ProducerBms(launch)
+        bms_operands = _bms_staging_operands(g, kind, kv)
+        bms_scalars = _bms_staging_scalars(channels)
+        validate_scalars = _bms_scalar_validator(channels)
+    else:
+        program_launch = (_ProducerFp8Live(launch) if fp8 else _ProducerLive(launch)) if live_rows else launch
+        bms_operands = ()
+        bms_scalars = ()
+        validate_scalars = None
     h, n, r = g.hidden, g.heads, g.record_elems(kind)
     operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
@@ -562,17 +861,20 @@ def compile_mimo_producer_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, max
         _kv_operand("kv_cache", g, kind, kv, "slots", "inout", kv_group),
         Operand("query", torch.bfloat16, f"[rows,{n},{g.qk_head_dim}]", "out"),
         Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"),
+        *bms_operands,
     ), live_rows)
     return compile_program(
         program_launch, name=f"mimo_{kind}_producer", operands=operands,
-        scalars=(Scalar("rows"), Scalar("fp8_rows")) if fp8 else (Scalar("rows"),),
+        scalars=((Scalar("rows"), Scalar("fp8_rows")) if fp8 else (Scalar("rows"),)) + bms_scalars,
         key=(max_rows, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry={"kind": kind, "hidden": h, "heads": n, "kv_heads": g.kv_heads(kind), "record_elems": r,
                   "max_rows": max_rows, "v_scale": g.v_scale, "rope_theta": g.rope_theta(kind), "fp8_weights": fp8,
-                  "qkv_width": g.qkv_width(kind), "k_stride": g.qkv_k_stride, **_kv_geometry(g, kind, kv, kv_group),
+                  "qkv_width": g.qkv_width(kind), "k_stride": g.qkv_k_stride, "page_rows": g.page_rows,
+                  **_kv_geometry(g, kind, kv, kv_group),
                   **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: producer_scratch_bytes(g, kind, rows)},
         doc=__doc__,
+        **({"validate_scalars": validate_scalars} if validate_scalars is not None else {}),
     )
 
 
@@ -585,7 +887,7 @@ class _FullAttention:
             window=0, paged=True, sink=False, direct=not decode, softmax_scale=g.softmax_scale,
             page_rows=g.page_rows, ring_rows=g.ring_rows, head=g.qk_head_dim, v_head=g.v_head_dim,
             kv8=_KV8.get(kv), kv_group=_group(kv, kv_group),
-            kv_int=kv if kv in GQA_INT_FORMATS else None)
+            kv_int=kv if kv in GQA_ALL_INT_FORMATS else None)
         self.merge = MimoSplitMerge(heads=g.heads, v_head=g.v_head_dim, sink=False) if decode else None
         self.max_splits = int(max_splits)
 

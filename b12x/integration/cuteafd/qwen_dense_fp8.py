@@ -13,12 +13,15 @@ import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64
 
+from b12x.attention._shared.kv_int_quant import KV_BMS_PAGE_VERSION
+
 from ._common import QWEN38_27B, Operand, QwenDenseGeometry, Scalar, compile_program
 from ._fp8_weights import Fp8Projection, fp8_only_operands, projection
 from ._qwen4_attention_kernels import Qwen4AttnPost
 from ._qwen4_kernels import Qwen4SwiGLU
 from .qwen4_attention import compile_qwen4_attn_o_aot
 from .qwen4_gdn import _Gdn, _ptr, gdn_scratch_bytes
+from .qwen_dense import _bms_post_scalar_validator, _check_dense_kv_format
 
 
 def _align(n: int) -> int:
@@ -167,11 +170,7 @@ def compile_qwen_dense_gdn_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, max_row
 
 class _Producer:
     def __init__(self, g: QwenDenseGeometry, rows: int, kv_format: str = "bf16"):
-        from b12x.attention._shared.gqa_int_cache import GQA_BMS_FORMATS
-
-        if kv_format in GQA_BMS_FORMATS:
-            raise ValueError(f"dense Qwen FP8 does not yet support BMS kv_format {kv_format!r}")
-        g.kv_record_bytes(kv_format)
+        _check_dense_kv_format(g, kv_format)
         self.g, self.kv_format = g, kv_format
         self.proj = _projection(g.attn_in_width, g.hidden, rows)
         self.post = Qwen4AttnPost(g, kv_format=kv_format, indexed=False)
@@ -193,6 +192,38 @@ class _Producer:
         self.proj(x, w_in_fp8, w_in_scale, projected, rows, Int32(255), qscratch, stream)
         self.post(projected, q_norm, k_norm, q_norm, k_norm, rope_positions, kv_slots, kv_cache,
                   query, query, gate, query, rows, stream)
+
+
+class _ProducerBms:
+    def __init__(self, g: QwenDenseGeometry, rows: int, kv_format: str):
+        _check_dense_kv_format(g, kv_format)
+        self.g, self.kv_format = g, kv_format
+        self.proj = _projection(g.attn_in_width, g.hidden, rows)
+        self.post = Qwen4AttnPost(g, kv_format=kv_format, indexed=False)
+
+    def key(self):
+        return (self.g, self.kv_format, self.proj.key(), "unrestricted", "bms_sealkv_i4_v2_launch_rows")
+
+    def scratch_bytes(self, rows: int):
+        return _align(max(rows, 1) * self.g.attn_in_width * 2) + self.proj.prefill_scratch_bytes(rows)
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer,
+                 q_norm: cute.Pointer, k_norm: cute.Pointer, rope_positions: cute.Pointer,
+                 kv_slots: cute.Pointer, kv_cache: cute.Pointer, query: cute.Pointer, gate: cute.Pointer,
+                 scratch: cute.Pointer, staging: cute.Pointer, staging_slots: cute.Pointer,
+                 launch_rows: cute.Pointer, rows: Int32, staging_slot_stride: Int64,
+                 launch_rows_stride: Int64, stream: cuda.CUstream):
+        base = Int64(scratch.toint())
+        projected = _ptr(cutlass.BFloat16, base)
+        qscratch = base + (Int64(rows) * Int64(self.g.attn_in_width * 2) + Int64(1023)) // Int64(1024) * Int64(1024)
+        self.proj(x, w_in_fp8, w_in_scale, projected, rows, Int32(255), qscratch, stream)
+        self.post._launch(
+            projected, q_norm, k_norm, q_norm, k_norm, rope_positions, kv_slots, kv_cache,
+            query, query, gate, query, rows, stream,
+            staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+            staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride,
+        )
 
 
 class _AttentionProjection:
@@ -229,12 +260,45 @@ def compile_qwen_dense_projection_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, 
 
 def compile_qwen_dense_producer_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, max_rows: int,
                                       kv_format: str = "bf16"):
-    from b12x.attention._shared.gqa_int_cache import GQA_BMS_FORMATS
-
-    if kv_format in GQA_BMS_FORMATS:
-        raise ValueError(f"dense Qwen FP8 does not yet support BMS kv_format {kv_format!r}")
-    record_bytes = g.kv_record_bytes(kv_format)
-    launch = _Producer(g, max_rows, kv_format)
+    record_bytes, page_stride_bytes, is_bms = _check_dense_kv_format(g, kv_format)
+    if is_bms:
+        launch = _ProducerBms(g, max_rows, kv_format)
+        bms_channels = launch.post.bms_channels
+        cache_shape = f"[pages,{page_stride_bytes}]"
+        bms_operands = (
+            Operand("staging", torch.bfloat16, f"[staging_slots,{g.page_rows},{bms_channels}]", "inout"),
+            Operand("staging_slots", torch.int32, "[rows]", align=4),
+            Operand(
+                "launch_rows", torch.bfloat16, f"[rows,{bms_channels}]", "out",
+                note="per-launch BF16 BMS rows [rows, C] for prefill sealing; ignored when launch_rows_stride == 0",
+            ),
+        )
+        scalars = (
+            Scalar("rows"),
+            Scalar("staging_slot_stride", "int64", "BF16 elements between staging slots (non-negative multiple of 8)"),
+            Scalar(
+                "launch_rows_stride", "int64",
+                f"BF16 elements between launch_rows rows (0 disables writes on decode; exactly {bms_channels} on prefill)",
+            ),
+        )
+        extra_geometry = {
+            "page_rows": g.page_rows,
+            "kv_cache": kv_format,
+            "bms_version": KV_BMS_PAGE_VERSION,
+            "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+            "header_bytes": launch.post.page_layout.header_bytes,
+            "page_stride_bytes": page_stride_bytes,
+            "staging_channels": bms_channels,
+            "staging_row_bytes": bms_channels * 2,
+        }
+        validate_scalars = _bms_post_scalar_validator(bms_channels)
+    else:
+        launch = _Producer(g, max_rows, kv_format)
+        cache_shape = f"[record_slots,{record_bytes}]"
+        bms_operands = ()
+        scalars = (Scalar("rows"),)
+        extra_geometry = {}
+        validate_scalars = None
     return compile_program(launch, name="qwen_dense_producer_fp8", operands=(
         Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
         *fp8_only_operands("w_in", g.attn_in_width, g.hidden, prefill=_prefill(max_rows)),
@@ -242,15 +306,18 @@ def compile_qwen_dense_producer_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, ma
         Operand("k_norm", torch.bfloat16, f"[{g.head_dim}]"),
         Operand("rope_positions", torch.int32, "[rows,3]", align=4),
         Operand("kv_slots", torch.int64, "[rows]", align=8),
-        Operand("kv_cache", torch.uint8, f"[record_slots,{record_bytes}]", "inout"),
+        Operand("kv_cache", torch.uint8, cache_shape, "inout"),
         Operand("query", torch.bfloat16, f"[rows,{g.heads},{g.head_dim}]", "out"),
         Operand("gate", torch.bfloat16, f"[rows,{g.heads * g.head_dim}]", "out"),
-        Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch")),
-        scalars=(Scalar("rows"),), key=(max_rows, launch.key()),
+        Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"),
+        *bms_operands),
+        scalars=scalars, key=(max_rows, launch.key()),
         geometry={**_geometry(g, max_rows), "heads": g.heads, "kv_heads": g.kv_heads,
                   "head_dim": g.head_dim, "in_width": g.attn_in_width, "record_bytes": record_bytes,
-                  "kv_format": kv_format, "rope_dim": g.rope_dim, "rope_theta": g.rope_theta, "indexed": False},
-        scratch={"scratch": launch.scratch_bytes})
+                  "kv_format": kv_format, "rope_dim": g.rope_dim, "rope_theta": g.rope_theta, "indexed": False,
+                  **extra_geometry},
+        scratch={"scratch": launch.scratch_bytes},
+        **({"validate_scalars": validate_scalars} if validate_scalars is not None else {}))
 
 
 class _Ffn:
