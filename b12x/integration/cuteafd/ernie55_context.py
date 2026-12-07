@@ -8,6 +8,7 @@ from b12x.attention.dense_mla._forward import _exit_thread
 from .ernie55_mla_dsa import (
     BF, FP, I, U, HEADS, PAGE, TOPK, UNION, WINDOW, SELECT_CHUNK,
     DEFAULT_MLA_MAX_SPLITS, DEFAULT_MLA_SPLIT_CHUNK, DEFAULT_MLA_PARTIAL_FMT,
+    KV_BMS_SEAL_ROWS, mla_bms_page_layout, _bms_geometry_fields,
     _SELECT_SUPER_CHUNK, _SELECT_BAND_CAP, _SELECT_EXTRA_CAP, _Attention, _Select,
     _cache_kind, _compile, _op, _validate_live_rows, canonical_mla_kv_cache, mla_kv_cache_tag,
     ld_global_nc_f32, st_global_f32, ld_global_nc_u32, st_global_u32, ld_global_nc_v4_u32, st_global_v4_u32,
@@ -112,6 +113,83 @@ class _Gather:
                     a, b, c, d = ld_global_nc_v4_u32(source + src * Int64(width) + Int64(i * 16))
                     st_global_v4_u32(dest + dst * Int64(width) + Int64(i * 16), a, b, c, d)
                     i += Int32(256)
+
+
+class _GatherBms:
+    """Gather parity-striped 256-token ERNIE BMS units (4 contiguous 64-token BMS pages + 256 index keys).
+
+    Preserves all 4 x 4 = 16 block-mean headers per 256-token unit using strict ``Int64`` byte offsets.
+    Negative ``pages[p]`` entries skip with zero dereference; ``page_count <= 0`` is a safe no-op.
+    """
+
+    def __init__(self, layout):
+        if layout.content_fmt != "i4m":
+            raise ValueError(f"_GatherBms requires i4m/i4m:i8 layout, got {layout.content_fmt!r}")
+        page = mla_bms_page_layout(layout, page_rows=KV_BMS_SEAL_ROWS)
+        self.page_stride_bytes = int(page.page_stride_bytes)
+        if self.page_stride_bytes % 16 != 0:
+            raise ValueError(f"BMS page_stride_bytes must be 16-byte aligned, got {self.page_stride_bytes}")
+        self.page_v4 = self.page_stride_bytes // 16
+        self.idx_page_bytes = KV_BMS_SEAL_ROWS * 132  # 8448 B = 528 * 16 B
+        self.idx_v4 = self.idx_page_bytes // 16
+
+    @cute.jit
+    def __call__(
+        self,
+        mla0: cute.Pointer,
+        mla1: cute.Pointer,
+        idx0: cute.Pointer,
+        idx1: cute.Pointer,
+        pages: cute.Pointer,
+        staged_mla: cute.Pointer,
+        staged_index: cute.Pointer,
+        page_count: Int32,
+        stream: cuda.CUstream,
+    ):
+        if page_count > Int32(0):
+            self.kernel(mla0, mla1, idx0, idx1, pages, staged_mla, staged_index).launch(
+                grid=(page_count, 4, 1), block=(256, 1, 1), stream=stream
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        mla0: cute.Pointer,
+        mla1: cute.Pointer,
+        idx0: cute.Pointer,
+        idx1: cute.Pointer,
+        pages: cute.Pointer,
+        staged_mla: cute.Pointer,
+        staged_index: cute.Pointer,
+    ):
+        p, sub_page, _ = cute.arch.block_idx()
+        physical = Int64(pages[Int64(p)])
+        if physical >= Int64(0):
+            odd = (physical & Int64(1)) != Int64(0)
+            mla = Int64(mla1.toint()) if odd else Int64(mla0.toint())
+            idx = Int64(idx1.toint()) if odd else Int64(idx0.toint())
+            local_unit = physical >> Int64(1)
+            src_page = local_unit * Int64(4) + Int64(sub_page)
+            dst_page = Int64(p) * Int64(4) + Int64(sub_page)
+            tid = Int32(cute.arch.thread_idx()[0])
+
+            src_mla = mla + src_page * Int64(self.page_stride_bytes)
+            dst_mla = Int64(staged_mla.toint()) + dst_page * Int64(self.page_stride_bytes)
+            i = tid
+            while i < Int32(self.page_v4):
+                off = Int64(i) * Int64(16)
+                a, b, c, d = ld_global_nc_v4_u32(src_mla + off)
+                st_global_v4_u32(dst_mla + off, a, b, c, d)
+                i += Int32(256)
+
+            src_idx = idx + src_page * Int64(self.idx_page_bytes)
+            dst_idx = Int64(staged_index.toint()) + dst_page * Int64(self.idx_page_bytes)
+            j = tid
+            while j < Int32(self.idx_v4):
+                off = Int64(j) * Int64(16)
+                a, b, c, d = ld_global_nc_v4_u32(src_idx + off)
+                st_global_v4_u32(dst_idx + off, a, b, c, d)
+                j += Int32(256)
 
 
 class _Score(_Select):
@@ -359,25 +437,45 @@ class _Partial:
                 lengths: cute.Pointer, latent: cute.Pointer, lse: cute.Pointer, scratch: cute.Pointer,
                 rows: Int32, device_sm_count: Int32, stream: cuda.CUstream,
                 live_rows_ptr: cute.Pointer | None = None):
-        base = Int64(scratch.toint())
-        acc = cute.make_ptr(Float32, base, cute.AddressSpace.gmem, assumed_align=16)
-        stats = cute.make_ptr(Float32, base + Int64(rows) * Int64(self.acc_bytes), cute.AddressSpace.gmem, assumed_align=16)
-        # The sink argument is eliminated statically from both kernels.
-        self.attn._launch(query, cache, selected, lengths, lse, latent, lse, acc, stats,
-                          rows, device_sm_count, stream, live_rows_ptr=live_rows_ptr)
-        self.merge._launch(acc, stats, lengths, lse, latent, lse, rows, device_sm_count, stream,
-                           live_rows_ptr=live_rows_ptr)
+        if cutlass.const_expr(self.attn.is_bms):
+            if rows > Int32(0):
+                base = Int64(scratch.toint())
+                acc = cute.make_ptr(Float32, base, cute.AddressSpace.gmem, assumed_align=16)
+                stats = cute.make_ptr(Float32, base + Int64(rows) * Int64(self.acc_bytes), cute.AddressSpace.gmem, assumed_align=16)
+                # The sink argument is eliminated statically from both kernels.
+                self.attn._launch(query, cache, selected, lengths, lse, latent, lse, acc, stats,
+                                  rows, device_sm_count, stream, live_rows_ptr=live_rows_ptr)
+                self.merge._launch(acc, stats, lengths, lse, latent, lse, rows, device_sm_count, stream,
+                                   live_rows_ptr=live_rows_ptr)
+        else:
+            base = Int64(scratch.toint())
+            acc = cute.make_ptr(Float32, base, cute.AddressSpace.gmem, assumed_align=16)
+            stats = cute.make_ptr(Float32, base + Int64(rows) * Int64(self.acc_bytes), cute.AddressSpace.gmem, assumed_align=16)
+            # The sink argument is eliminated statically from both kernels.
+            self.attn._launch(query, cache, selected, lengths, lse, latent, lse, acc, stats,
+                              rows, device_sm_count, stream, live_rows_ptr=live_rows_ptr)
+            self.merge._launch(acc, stats, lengths, lse, latent, lse, rows, device_sm_count, stream,
+                               live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def __call__(self, query: cute.Pointer, cache: cute.Pointer, selected: cute.Pointer,
                  lengths: cute.Pointer, latent: cute.Pointer, lse: cute.Pointer, scratch: cute.Pointer,
                  rows: Int32, device_sm_count: Int32, stream: cuda.CUstream):
-        base = Int64(scratch.toint())
-        acc = cute.make_ptr(Float32, base, cute.AddressSpace.gmem, assumed_align=16)
-        stats = cute.make_ptr(Float32, base + Int64(rows) * Int64(self.acc_bytes), cute.AddressSpace.gmem, assumed_align=16)
-        # The sink argument is eliminated statically from both kernels.
-        self.attn(query, cache, selected, lengths, lse, latent, lse, acc, stats, rows, device_sm_count, stream)
-        self.merge(acc, stats, lengths, lse, latent, lse, rows, device_sm_count, stream)
+        if cutlass.const_expr(self.attn.is_bms):
+            if rows > Int32(0):
+                base = Int64(scratch.toint())
+                acc = cute.make_ptr(Float32, base, cute.AddressSpace.gmem, assumed_align=16)
+                stats = cute.make_ptr(Float32, base + Int64(rows) * Int64(self.acc_bytes), cute.AddressSpace.gmem, assumed_align=16)
+                # The sink argument is eliminated statically from both kernels.
+                self.attn(query, cache, selected, lengths, lse, latent, lse, acc, stats, rows, device_sm_count, stream)
+                self.merge(acc, stats, lengths, lse, latent, lse, rows, device_sm_count, stream)
+        else:
+            base = Int64(scratch.toint())
+            acc = cute.make_ptr(Float32, base, cute.AddressSpace.gmem, assumed_align=16)
+            stats = cute.make_ptr(Float32, base + Int64(rows) * Int64(self.acc_bytes), cute.AddressSpace.gmem, assumed_align=16)
+            # The sink argument is eliminated statically from both kernels.
+            self.attn(query, cache, selected, lengths, lse, latent, lse, acc, stats, rows, device_sm_count, stream)
+            self.merge(acc, stats, lengths, lse, latent, lse, rows, device_sm_count, stream)
 
 
 class _PartialLive:
@@ -415,6 +513,41 @@ def compile_ernie55_context_gather_aot(*, live_rows: bool = False):
         _op("pages", I, "[page_count]"), Operand("staged_mla", U, "[page_count,256,record_bytes]", "out"),
         Operand("staged_index", U, "[page_count,256,132]", "out")), scalars=("page_count", "record_bytes"),
         geometry={"page_rows": PAGE, "index_record_bytes": 132})
+
+
+def compile_ernie55_context_gather_bms_aot(*, kind, live_rows: bool = False):
+    """Compile ERNIE-5.5 ContextSplit BMS page gather carrying all 4 x 272 B headers per 64-token page."""
+    _validate_live_rows(live_rows)
+    if live_rows:
+        raise ValueError("ernie55_context_gather_* is page-staged prefill only and does not support live_rows")
+    kind = canonical_mla_kv_cache(kind)
+    layout, _, _ = _cache_kind(kind)
+    if layout.content_fmt != "i4m":
+        raise ValueError(f"compile_ernie55_context_gather_bms_aot requires i4m/i4m:i8, got {kind!r}")
+    page = mla_bms_page_layout(layout, page_rows=KV_BMS_SEAL_ROWS)
+    geometry = _bms_geometry_fields(layout, mode="context_gather")
+    geometry.update({
+        "unit_rows": PAGE,
+        "pages_per_unit": 4,
+        "unit_stride_bytes": 4 * page.page_stride_bytes,
+        "index_record_bytes": 132,
+    })
+    return _compile(
+        _GatherBms(layout),
+        "context_gather_" + mla_kv_cache_tag(layout),
+        (
+            Operand("mla0", U, f"[local_pages,{page.page_stride_bytes}]"),
+            Operand("mla1", U, f"[local_pages,{page.page_stride_bytes}]"),
+            Operand("idx0", U, "[local_tokens,132]"),
+            Operand("idx1", U, "[local_tokens,132]"),
+            _op("pages", I, "[page_count]"),
+            Operand("staged_mla", U, f"[page_count,4,{page.page_stride_bytes}]", "out"),
+            Operand("staged_index", U, "[page_count,256,132]", "out"),
+        ),
+        scalars=("page_count",),
+        geometry=geometry,
+        key=("bms_gather", kind),
+    )
 
 
 def _selector_geometry():
@@ -475,13 +608,18 @@ def compile_ernie55_context_partial_aot(*, kind, live_rows: bool = False):
     per_row, _, _ = scratch_per_row_bytes(HEADS, 512, DEFAULT_MLA_MAX_SPLITS, DEFAULT_MLA_PARTIAL_FMT)
     inner = _Partial(layout)
     launch = _PartialLive(inner) if live_rows else inner
+    geometry = {
+        "heads": HEADS, "max_rows": 64, "kv_cache": kind, "record_bytes": layout.record_bytes,
+        "max_splits": DEFAULT_MLA_MAX_SPLITS, "split_chunk": DEFAULT_MLA_SPLIT_CHUNK,
+        "runtime_sm_count": True, "partial_fmt": DEFAULT_MLA_PARTIAL_FMT, "lse_base": 2, "has_sink": False,
+    }
+    if layout.content_fmt == "i4m":
+        geometry.update(_bms_geometry_fields(layout, mode="partial"))
     return _compile(launch, "context_partial_" + mla_kv_cache_tag(layout), (
         _op("query", BF, "[rows,64,576]"), _op("cache", dtype, shape), _op("selected", I, "[rows,2176]"),
         _op("lengths", I, "[rows]"), _op("latent", BF, "[rows,64,512]", "out"), _op("lse", FP, "[rows,64]", "out"),
         Operand("scratch", U, "[scratch_bytes]", "scratch")), scalars=("rows", "device_sm_count"),
-        geometry={"heads": HEADS, "max_rows": 64, "kv_cache": kind, "record_bytes": layout.record_bytes,
-                  "max_splits": DEFAULT_MLA_MAX_SPLITS, "split_chunk": DEFAULT_MLA_SPLIT_CHUNK,
-                  "runtime_sm_count": True, "partial_fmt": DEFAULT_MLA_PARTIAL_FMT, "lse_base": 2, "has_sink": False},
+        geometry=geometry,
         key=(kind,), scratch={"scratch": lambda rows: int(rows) * per_row}, live_rows=live_rows)
 
 

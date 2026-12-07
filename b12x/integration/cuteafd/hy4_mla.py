@@ -33,7 +33,8 @@ Numeric range limits (i8 / i8:i8 fast attention paths):
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 import math
 
 import cuda.bindings.driver as cuda
@@ -64,6 +65,7 @@ from b12x._lib.intrinsics import (
     get_ptr_as_int64,
     half2_mul,
     ld_global_nc_u32,
+    ld_global_nc_u8,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
     ld_shared_f32,
@@ -95,13 +97,18 @@ from b12x._lib.intrinsics import (
     u32_as_f32,
 )
 from b12x.attention._shared.kv_int_quant import (
+    KV_BMS_BLOCK_ROWS,
+    KV_BMS_PAGE_VERSION,
+    KV_BMS_SEAL_ROWS,
     MlaRecordLayout,
     canonical_mla_kv_cache,
     cvt_f16_bits_to_f32,
     finish_mla_int_i4_zps,
+    ld_global_nc_u16,
     ld_shared_u8_zext,
     ld_shared_u16_zext,
     ld_shared_v2_f32,
+    mla_bms_page_layout,
     mla_kv_cache_tag,
     mla_record_layout,
     parse_mla_kv_cache,
@@ -113,6 +120,13 @@ from b12x.attention._shared.kv_int_quant import (
     u8x4_asym_sub_zp_to_bf16x2x2,
     u8x4_per_elem_asym_to_bf16x2x2,
     u8x4_rope_to_bf16x2x2,
+)
+from b12x.attention._shared.mla.bms import mla_bms_decode_pair
+from b12x.attention.sparse_mla.inline_bms import (
+    BMS_HEADER_BYTES,
+    BMS_HEADER_SCALE_OFFSET,
+    u4x4_cand_asym_f32_fma_mu,
+    u4x16_asym_bf16x2_fma_mu,
 )
 from b12x.attention.dense_mla._forward import DenseMlaForwardKernel, _exit_thread
 from b12x.attention.dense_mla._layout import choose_layout, make_smem_layout
@@ -155,13 +169,21 @@ from .kimi_mla import _ContextPartialMerge, _LiveDenseMlaForwardKernel, _LiveDen
 
 __all__ = [
     "Hy4MlaGeometry",
+    "compile_hy4_draft_attention_aot",
+    "compile_hy4_draft_gather_bms_aot",
     "compile_hy4_mla_attention_aot",
+    "compile_hy4_mla_bms_latent_aot",
+    "compile_hy4_mla_bms_open_write_aot",
+    "compile_hy4_mla_bms_seal_aot",
+    "compile_hy4_mla_bms_seal_from_launch_rows_aot",
     "compile_hy4_mla_dsa_partial_aot",
     "compile_hy4_mla_gate_uv_aot",
     "compile_hy4_mla_q_absorb_aot",
     "compile_hy4_mla_rank_norm_pack_aot",
     "compile_hy4_mla_sink_gate_uv_aot",
+    "compile_hy4_paged_staging_gather_kv_aot",
     "hy4_attention_layout",
+    "hy4_bms_program_inventory",
     "hy4_dsa_partial_scratch_bytes",
 ]
 
@@ -276,7 +298,11 @@ def _warp_sum_i32(v: Int32) -> Int32:
     return v
 
 
-_HY4_ALLOWED_KV_CACHES = ("bf16", "fp8", "i8", "i8:bf16", "i8:i8", "i4", "i4:bf16", "i4:i8")
+_HY4_ALLOWED_KV_CACHES = (
+    "bf16", "fp8", "i8", "i8:bf16", "i8:i8", "i4", "i4:bf16", "i4:i8",
+    "i4m", "i4m:bf16", "i4m:i8",
+)
+HY4_BMS_KV_CACHES = ("i4m:bf16", "i4m:i8")
 
 
 @dataclass(frozen=True)
@@ -294,6 +320,10 @@ class Hy4MlaGeometry:
     mrope_section: tuple = (12, 10, 10)
 
     def __post_init__(self) -> None:
+        if isinstance(self.kv_cache, str) and "i4mr" in self.kv_cache:
+            raise ValueError(
+                f"rotated BMS kv_cache {self.kv_cache!r} (+RHT_128) is unsupported for Hy4 MLA"
+            )
         if self.kv_cache not in _HY4_ALLOWED_KV_CACHES and self.kv_cache not in ("bf16:bf16", "fp8:bf16"):
             raise ValueError(
                 f"Hy4 MLA kv_cache must be one of {_HY4_ALLOWED_KV_CACHES}; got {self.kv_cache!r}"
@@ -312,6 +342,10 @@ class Hy4MlaGeometry:
             raise ValueError("unsupported Hy4 MLA dimensions")
         if self.window_size not in (None, 512):
             raise ValueError("Hy4 MLA window_size must be None (DSA) or 512 (SWA)")
+        if self.window_size is not None and self.kv_layout.content_fmt == "i4m":
+            raise ValueError(
+                f"Hy4-flash SWA-512 rings do not support BMS kv_cache {self.kv_cache!r} (RFC #402 C2)"
+            )
         _validate_mrope(self.mrope_section, self.qk_rope_dim // 2)
 
     @property
@@ -323,12 +357,39 @@ class Hy4MlaGeometry:
         return mla_kv_cache_tag(self.kv_cache, rope_dim=self.qk_rope_dim)
 
     @property
+    def is_bms(self) -> bool:
+        return self.kv_layout.content_fmt == "i4m"
+
+    @property
     def is_int_kv(self) -> bool:
-        return self.kv_layout.content_fmt in ("i8", "i4")
+        return self.kv_layout.content_fmt in ("i8", "i4", "i4m")
 
     @property
     def record_bytes(self) -> int:
         return self.kv_layout.record_bytes
+
+    @property
+    def page_stride_bytes(self) -> int:
+        if self.is_bms:
+            return mla_bms_page_layout(self.kv_layout, page_rows=KV_BMS_SEAL_ROWS).page_stride_bytes
+        return self.page_rows * self.record_bytes
+
+    def bms_manifest_geometry(self, *, mode: str) -> dict[str, object]:
+        if not self.is_bms:
+            return {}
+        page = mla_bms_page_layout(self.kv_layout, page_rows=KV_BMS_SEAL_ROWS)
+        return {
+            "kv_cache": self.kv_cache,
+            "kv_format": self.kv_cache,
+            "bms_version": KV_BMS_PAGE_VERSION,
+            "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+            "page_rows": KV_BMS_SEAL_ROWS,
+            "record_bytes": self.record_bytes,
+            "header_bytes": page.header_bytes,
+            "page_stride_bytes": page.page_stride_bytes,
+            "rope_fmt": self.kv_layout.rope_fmt,
+            "mode": mode,
+        }
 
     @property
     def softmax_scale(self) -> float:
@@ -443,9 +504,15 @@ class _Hy4RankNormPack:
         live_rows_ptr: cute.Pointer | None = None,
     ):
         if cutlass.const_expr(live_rows_ptr is None):
-            self.kernel(q_a, kv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, kv_cache).launch(
-                grid=(rows, 1, 1), block=(256, 1, 1), stream=stream
-            )
+            if cutlass.const_expr(self.g.is_bms):
+                if rows > Int32(0):
+                    self.kernel(q_a, kv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, kv_cache).launch(
+                        grid=(rows, 1, 1), block=(256, 1, 1), stream=stream
+                    )
+            else:
+                self.kernel(q_a, kv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, kv_cache).launch(
+                    grid=(rows, 1, 1), block=(256, 1, 1), stream=stream
+                )
         else:
             if rows > Int32(0):
                 self.kernel(
@@ -513,7 +580,7 @@ class _Hy4RankNormPack:
 
         slot = Int64(slots[row])
         if slot >= Int64(0):
-            if cutlass.const_expr(self.kv_layout.content_fmt in ("i8", "i4")):
+            if cutlass.const_expr(self.kv_layout.content_fmt in ("i8", "i4", "i4m")):
                 record = Int64(cache.toint()) + slot * Int64(self.kv_layout.record_bytes)
                 warp_id = tid >> Int32(5)
                 lane = tid & Int32(31)
@@ -522,19 +589,22 @@ class _Hy4RankNormPack:
                 v0 = _bf16(Float32(kv_a[row * Int64(576) + d0]) * ki * Float32(kv_norm[d0]))
                 v1 = _bf16(Float32(kv_a[row * Int64(576) + d1]) * ki * Float32(kv_norm[d1]))
                 zp_smem_addr = shared_ptr_to_u32(storage.sums.data_ptr())
-                if cutlass.const_expr(self.kv_layout.content_fmt == "i4"):
+                if cutlass.const_expr(self.kv_layout.content_fmt in ("i4", "i4m")):
                     cute.arch.barrier()
                 store_mla_int_latent_group64(
                     record, v0, v1, warp_id, lane, zp_smem_addr, layout=self.kv_layout
                 )
-                if cutlass.const_expr(self.kv_layout.content_fmt == "i4"):
+                if cutlass.const_expr(self.kv_layout.content_fmt in ("i4", "i4m")):
                     cute.arch.barrier()
                     finish_mla_int_i4_zps(record, tid, zp_smem_addr, layout=self.kv_layout)
                 if tid < Int32(32):
                     pair = Int64(tid)
                     angle = _mrope_position(positions, row, pair, self.g.mrope_section[1], self.g.mrope_section[2]) * Float32(inv_freq[pair])
-                    c = cute.math.cos(angle, fastmath=False)
-                    s = cute.math.sin(angle, fastmath=False)
+                    if cutlass.const_expr(self.kv_layout.content_fmt == "i4m"):
+                        c, s = _fast_cos_sin(angle)
+                    else:
+                        c = cute.math.cos(angle, fastmath=False)
+                        s = cute.math.sin(angle, fastmath=False)
                     x0 = Float32(kv_a[row * Int64(576) + Int64(512) + pair * Int64(2)])
                     x1 = Float32(kv_a[row * Int64(576) + Int64(512) + pair * Int64(2) + Int64(1)])
                     r0 = _bf16(x0 * c - x1 * s)
@@ -584,6 +654,142 @@ class _Hy4RankNormPack:
                     x1 = Float32(kv_a[row * Int64(576) + Int64(512) + pair * Int64(2) + Int64(1)])
                     cache[slot * Int64(576) + Int64(512) + pair * Int64(2)] = (x0 * c - x1 * s).to(BFloat16)
                     cache[slot * Int64(576) + Int64(512) + pair * Int64(2) + Int64(1)] = (x1 * c + x0 * s).to(BFloat16)
+
+
+class _Hy4BmsLatent:
+    """BF16 latent+RoPE BMS pre-pass for Hy4 / Hy4-flash (STACK: 0, strict Int64 offsets).
+
+    Computes RMSNorm(q_a) -> q_resid [rows, q_lora_rank], RMSNorm(kv_a[:, :512]) -> latent [rows, 512]
+    (Option (a) BmsLaunchRows), and interleaved M-RoPE-64(kv_a[:, 512:576]) -> rope [rows, 64]
+    feeding ``{prefix}_mla_bms_open_write_{i4m,i4m_i8}``.
+    """
+
+    def __init__(self, g: Hy4MlaGeometry):
+        self.g = g
+        self.q_rank = int(g.q_lora_rank)
+        self.q_iters = self.q_rank // 256
+
+    @cute.jit
+    def _launch(
+        self,
+        q_a: cute.Pointer,
+        kv_a: cute.Pointer,
+        q_norm: cute.Pointer,
+        kv_norm: cute.Pointer,
+        positions: cute.Pointer,
+        inv_freq: cute.Pointer,
+        q_resid: cute.Pointer,
+        latent: cute.Pointer,
+        rope: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if rows > Int32(0):
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(
+                    q_a, kv_a, q_norm, kv_norm, positions, inv_freq, q_resid, latent, rope
+                ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+            else:
+                self.kernel(
+                    q_a, kv_a, q_norm, kv_norm, positions, inv_freq, q_resid, latent, rope, rows, live_rows_ptr
+                ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.jit
+    def __call__(
+        self,
+        q_a: cute.Pointer,
+        kv_a: cute.Pointer,
+        q_norm: cute.Pointer,
+        kv_norm: cute.Pointer,
+        positions: cute.Pointer,
+        inv_freq: cute.Pointer,
+        q_resid: cute.Pointer,
+        latent: cute.Pointer,
+        rope: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self._launch(q_a, kv_a, q_norm, kv_norm, positions, inv_freq, q_resid, latent, rope, rows, stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        q_a: cute.Pointer,
+        kv_a: cute.Pointer,
+        q_norm: cute.Pointer,
+        kv_norm: cute.Pointer,
+        positions: cute.Pointer,
+        inv_freq: cute.Pointer,
+        q_resid: cute.Pointer,
+        latent: cute.Pointer,
+        rope: cute.Pointer,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
+        row = Int64(cute.arch.block_idx()[0])
+        tid = Int32(cute.arch.thread_idx()[0])
+        storage = utils.SmemAllocator().allocate(_reduction_storage(2, 8))
+        sums = storage.sums.get_tensor(cute.make_layout((2, 8), stride=(8, 1)))
+
+        q = cute.make_rmem_tensor((self.q_iters,), Float32)
+        kv = cute.make_rmem_tensor((2,), Float32)
+        qs, ks = Float32(0.0), Float32(0.0)
+        for j in cutlass.range_constexpr(self.q_iters):
+            d = Int64(j * 256) + Int64(tid)
+            q[j] = Float32(q_a[row * Int64(self.q_rank) + d])
+            qs += q[j] * q[j]
+        for j in cutlass.range_constexpr(2):
+            d = Int64(j * 256) + Int64(tid)
+            kv[j] = Float32(kv_a[row * Int64(576) + d])
+            ks += kv[j] * kv[j]
+
+        qi = _rsqrt(_block_sum(qs, sums, Int32(0), 8) / Float32(float(self.q_rank)) + Float32(self.g.norm_eps))
+        ki = _rsqrt(_block_sum(ks, sums, Int32(1), 8) / Float32(512.0) + Float32(self.g.norm_eps))
+
+        for j in cutlass.range_constexpr(self.q_iters):
+            d = Int64(j * 256) + Int64(tid)
+            q_resid[row * Int64(self.q_rank) + d] = (q[j] * qi * Float32(q_norm[d])).to(BFloat16)
+        for j in cutlass.range_constexpr(2):
+            d = Int64(j * 256) + Int64(tid)
+            latent[row * Int64(512) + d] = (kv[j] * ki * Float32(kv_norm[d])).to(BFloat16)
+        if tid < Int32(32):
+            pair = Int64(tid)
+            angle = _mrope_position(positions, row, pair, self.g.mrope_section[1], self.g.mrope_section[2]) * Float32(inv_freq[pair])
+            c, s = _fast_cos_sin(angle)
+            x0 = Float32(kv_a[row * Int64(576) + Int64(512) + pair * Int64(2)])
+            x1 = Float32(kv_a[row * Int64(576) + Int64(512) + pair * Int64(2) + Int64(1)])
+            rope[row * Int64(64) + pair * Int64(2)] = (x0 * c - x1 * s).to(BFloat16)
+            rope[row * Int64(64) + pair * Int64(2) + Int64(1)] = (x1 * c + x0 * s).to(BFloat16)
+
+
+class _Hy4BmsLatentLive:
+    def __init__(self, inner: _Hy4BmsLatent):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        q_a: cute.Pointer,
+        kv_a: cute.Pointer,
+        q_norm: cute.Pointer,
+        kv_norm: cute.Pointer,
+        positions: cute.Pointer,
+        inv_freq: cute.Pointer,
+        q_resid: cute.Pointer,
+        latent: cute.Pointer,
+        rope: cute.Pointer,
+        live_rows_ptr: cute.Pointer,
+        rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(
+            q_a, kv_a, q_norm, kv_norm, positions, inv_freq, q_resid, latent, rope,
+            rows, stream, live_rows_ptr=live_rows_ptr,
+        )
 
 
 class _Hy4QueryTailRope:
@@ -2291,6 +2497,7 @@ class _Hy4DsaPartial:
         self.qk_f16 = False if self.reg_q else (self.use_warp8_tma if qk_f16 is None else (bool(qk_f16) and self.use_warp8_tma))
         self.stages_override = stages_override
         self.use_fast_i8 = (g.kv_layout.content_fmt == "i8")
+        self.use_fast_bms = (g.kv_layout.content_fmt == "i4m")
         if self.use_fast_i8:
             self.smem = _FastDsaPartialSmemInfo(kv_stages=2 if self.reg_q else 3)
             chunks_total = (2048 + self.smem.candidates_per_chunk - 1) // self.smem.candidates_per_chunk
@@ -2312,6 +2519,31 @@ class _Hy4DsaPartial:
                 qk_f16=self.qk_f16,
                 reg_q=self.reg_q,
                 stages_override=self.stages_override,
+            )
+            self.merge = _Hy4I8MergeKernel(
+                heads=self.heads,
+                max_splits=self.splits,
+                value_dim=512,
+                base2_lse=True,
+            )
+        elif self.use_fast_bms:
+            hpb = 32 if (self.heads >= 32 and self.heads % 32 == 0) else 16
+            self.smem = _FastDsaPartialSmemInfo(kv_stages=2, heads_per_tile=hpb)
+            chunks_total = (2048 + self.smem.candidates_per_chunk - 1) // self.smem.candidates_per_chunk
+            self.chunks_per_split = (chunks_total + self.splits - 1) // self.splits
+            self.forward = _Hy4Fp8MlaForward(
+                num_heads=self.heads,
+                hpb=hpb,
+                bi=32,
+                page_size=1,
+                window_size=None,
+                max_splits=self.splits,
+                kv_layout=g.kv_layout,
+                bms_paged=True,
+                total_q_heads=g.heads,
+                head_begin=self.begin,
+                base2_lse=True,
+                emit_zero_on_empty=True,
             )
             self.merge = _Hy4I8MergeKernel(
                 heads=self.heads,
@@ -2385,7 +2617,7 @@ class _Hy4DsaPartial:
         )
         pl = cute.make_tensor(pl_ptr, cute.make_layout((rows, h, s), stride=(h * s, s, 1)))
         scale_log2 = Float32(g.softmax_scale * math.log2(math.e))
-        if cutlass.const_expr(self.use_fast_i8):
+        if cutlass.const_expr(self.use_fast_i8 or self.use_fast_bms):
             if rows > Int32(0):
                 self.forward._launch(
                     query, kv_cache, table, lengths, cu, out, lo, po, pl,
@@ -2666,12 +2898,17 @@ def _io_gather_fp8_chunk(
     page_size: cutlass.Constexpr,
     record_bytes: cutlass.Constexpr = _FP8_RECORD_BYTES,
     zero_bytes: cutlass.Constexpr = 528,
+    kv_smem_stride: cutlass.Constexpr = 0,
+    is_bms: cutlass.Constexpr = False,
+    page_stride_bytes: cutlass.Constexpr = 0,
+    warp_mbar: cutlass.Constexpr = False,
 ):
     """Gather one BI-token chunk of raw quantized MLA records with cp.async.bulk.
 
     Invalid / masked tokens issue zero global traffic and have their SMEM bytes
     zeroed, eliminating any NaN risk from uninitialized or poisoned slots.
     """
+    row_stride: cutlass.Constexpr = kv_smem_stride if kv_smem_stride > 0 else record_bytes
     full_mbar_addr = shared_ptr_to_u32(full_mbar_ptr)
     if cutlass.const_expr(page_size == 64):
         # All BI (32 or 64) tokens in [token_begin, token_begin + BI) lie in one 64-token page.
@@ -2733,34 +2970,54 @@ def _io_gather_fp8_chunk(
             if is_v != Int32(0):
                 local_valid = local_valid + Int32(1)
             else:
-                _zero_smem_bytes(kv_dst_addr + e * Int32(record_bytes), num_bytes=zero_bytes)
+                _zero_smem_bytes(kv_dst_addr + e * Int32(row_stride), num_bytes=zero_bytes)
 
         total_valid = _warp_sum_i32(local_valid)
-        cute.arch.sync_warp()
-        cute.arch.fence_acq_rel_cta()
-        if io_lane == Int32(0):
-            cute.arch.mbarrier_arrive_and_expect_tx(
-                full_mbar_ptr, total_valid * Int32(record_bytes)
-            )
+        per_tok_bytes: cutlass.Constexpr = (record_bytes + BMS_HEADER_BYTES) if is_bms else record_bytes
+        if cutlass.const_expr(warp_mbar):
+            if io_lane == Int32(0):
+                cute.arch.mbarrier_arrive_and_expect_tx(
+                    full_mbar_ptr, total_valid * Int32(per_tok_bytes)
+                )
+            cute.arch.sync_warp()
+        else:
+            cute.arch.sync_warp()
+            cute.arch.fence_acq_rel_cta()
+            if io_lane == Int32(0):
+                cute.arch.mbarrier_arrive_and_expect_tx(
+                    full_mbar_ptr, total_valid * Int32(per_tok_bytes)
+                )
         for rep in cutlass.range_constexpr(bi // 32):
             slot = slots_r[rep]
             if slot >= Int32(0):
                 e = Int32(rep * 32) + io_lane
-                src = cache_base + Int64(slot) * Int64(record_bytes)
-                cp_async_bulk_g2s_mbar(
-                    kv_dst_addr + e * Int32(record_bytes),
-                    src,
-                    Int32(record_bytes),
-                    full_mbar_addr,
-                )
+                dst = kv_dst_addr + e * Int32(row_stride)
+                if cutlass.const_expr(is_bms):
+                    slot64 = Int64(slot)
+                    page_id = slot64 >> Int64(6)
+                    in_page = slot64 & Int64(63)
+                    block_idx = in_page >> Int64(4)
+                    page_base = cache_base + page_id * Int64(page_stride_bytes)
+                    src = page_base + in_page * Int64(record_bytes)
+                    hdr_src = page_base + Int64(64 * record_bytes) + block_idx * Int64(BMS_HEADER_BYTES)
+                    cp_async_bulk_g2s_mbar(dst, src, Int32(record_bytes), full_mbar_addr)
+                    cp_async_bulk_g2s_mbar(
+                        dst + Int32(record_bytes), hdr_src, Int32(BMS_HEADER_BYTES), full_mbar_addr
+                    )
+                else:
+                    src = cache_base + Int64(slot) * Int64(record_bytes)
+                    cp_async_bulk_g2s_mbar(dst, src, Int32(record_bytes), full_mbar_addr)
+        if cutlass.const_expr(warp_mbar):
+            cute.arch.sync_warp()
+            cute.arch.mbarrier_arrive(full_mbar_ptr)
 
 
 class _Hy4Fp8MlaForward:
-    """Double-buffered raw-record quantized MLA kernel (FP8-DS / i8 / i4, BF16 / i8 RoPE).
+    """Double-buffered raw-record quantized MLA kernel (FP8-DS / i8 / i4 / i4m BMS, BF16 / i8 RoPE).
 
     Supports two compile-time specializations (both bi=32, 8 math + 1 IO warp = 288 threads):
     - ``hpb=16, bi=32`` (2-way K-split QK)
-    - ``hpb=32, bi=32`` (2 head groups/CTA; collapses ``sm_p[4] -> sm_p[1]`` for ``i8``/``i4``,
+    - ``hpb=32, bi=32`` (2 head groups/CTA; collapses ``sm_p[4] -> sm_p[1]`` for ``i8``/``i4``/``i4m``,
       reclaiming 7,680 B with in-register 64-dim V dequant and zero widened V SMEM buffer).
     """
 
@@ -2774,15 +3031,35 @@ class _Hy4Fp8MlaForward:
         window_size: int | None,
         max_splits: int,
         kv_layout: MlaRecordLayout | None = None,
+        bms_paged: bool | None = None,
+        total_q_heads: int | None = None,
+        head_begin: int = 0,
+        base2_lse: bool = False,
+        emit_zero_on_empty: bool = False,
     ):
         self.kv_layout = mla_record_layout("fp8", "bf16") if kv_layout is None else kv_layout
         self.record_bytes = int(self.kv_layout.record_bytes)
         self.content_fmt = self.kv_layout.content_fmt
         self.rope_fmt = self.kv_layout.rope_fmt
-        self.is_int_kv = self.content_fmt in ("i8", "i4")
-        self.zero_bytes = self.record_bytes if self.is_int_kv else 528
+        self.is_bms = (self.content_fmt == "i4m") if bms_paged is None else bool(bms_paged)
+        if self.is_bms and self.content_fmt != "i4m":
+            raise ValueError(f"bms_paged=True requires content_fmt=='i4m', got {self.content_fmt!r}")
+        self.is_int_kv = self.content_fmt in ("i8", "i4", "i4m")
+        self.page_stride_bytes = (
+            mla_bms_page_layout(self.kv_layout, page_rows=KV_BMS_SEAL_ROWS).page_stride_bytes
+            if self.is_bms
+            else 0
+        )
+        self.kv_smem_stride = (
+            self.record_bytes + BMS_HEADER_BYTES if self.is_bms else self.record_bytes
+        )
+        self.zero_bytes = self.kv_smem_stride if self.is_int_kv else 528
         self.sm_p_copies = 1 if self.is_int_kv else 4
         self.num_heads = int(num_heads)
+        self.total_q_heads = self.num_heads if total_q_heads is None else int(total_q_heads)
+        self.head_begin = int(head_begin)
+        self.base2_lse = bool(base2_lse)
+        self.emit_zero_on_empty = bool(emit_zero_on_empty or self.is_bms)
         self.hpb = int(hpb)
         self.bi = int(bi)
         self.head_tiles = self.num_heads // self.hpb
@@ -2802,7 +3079,7 @@ class _Hy4Fp8MlaForward:
             pass
 
         Storage.__annotations__ = {
-            "kv": cute.struct.Align[cute.struct.MemRange[Uint8, 2 * self.bi * self.record_bytes], 128],
+            "kv": cute.struct.Align[cute.struct.MemRange[Uint8, 2 * self.bi * self.kv_smem_stride], 128],
             "q_nope": cute.struct.Align[cute.struct.MemRange[BFloat16, self.hpb * self.q_nope_smem_stride], 128],
             "q_rope": cute.struct.Align[cute.struct.MemRange[BFloat16, self.hpb * self.q_rope_stride], 128],
             "sm_p": cute.struct.Align[cute.struct.MemRange[BFloat16, self.sm_p_copies * self.sm_p_group_elems], 128],
@@ -2831,6 +3108,8 @@ class _Hy4Fp8MlaForward:
         batch: Int32,
         eff_splits: Int32,
         stream: cuda.CUstream,
+        total_rows: Int32 | None = None,
+        row_offset: Int32 | None = None,
         live_rows_ptr: cute.Pointer | None = None,
     ):
         if cutlass.const_expr(live_rows_ptr is None):
@@ -2845,16 +3124,29 @@ class _Hy4Fp8MlaForward:
                 stream=stream,
             )
         else:
-            self.kernel(
-                query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
-                output, final_lse, partial_output, partial_lse,
-                sm_scale_log2, page_table_width, batch, eff_splits, rows, live_rows_ptr,
-            ).launch(
-                grid=(rows, self.head_tiles, eff_splits),
-                block=(288, 1, 1),
-                min_blocks_per_mp=1,
-                stream=stream,
-            )
+            tot = rows if cutlass.const_expr(total_rows is None) else total_rows
+            if cutlass.const_expr(row_offset is None):
+                self.kernel(
+                    query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
+                    output, final_lse, partial_output, partial_lse,
+                    sm_scale_log2, page_table_width, batch, eff_splits, tot, live_rows_ptr,
+                ).launch(
+                    grid=(rows, self.head_tiles, eff_splits),
+                    block=(288, 1, 1),
+                    min_blocks_per_mp=1,
+                    stream=stream,
+                )
+            else:
+                self.kernel(
+                    query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
+                    output, final_lse, partial_output, partial_lse,
+                    sm_scale_log2, page_table_width, batch, eff_splits, tot, live_rows_ptr, row_offset,
+                ).launch(
+                    grid=(rows, self.head_tiles, eff_splits),
+                    block=(288, 1, 1),
+                    min_blocks_per_mp=1,
+                    stream=stream,
+                )
 
     @cute.jit
     def __call__(
@@ -2889,6 +3181,7 @@ class _Hy4Fp8MlaForward:
         split: Int32,
         eff_splits: Int32,
         tid: Int32,
+        output: cute.Tensor,
         final_lse: cute.Tensor,
         partial_lse: cute.Tensor,
     ):
@@ -2900,6 +3193,16 @@ class _Hy4Fp8MlaForward:
                     final_lse[query_row, head_base + tid] = Float32(-Float32.inf)
             else:
                 final_lse[query_row, head_base + tid] = Float32(-Float32.inf)
+        if cutlass.const_expr(self.emit_zero_on_empty):
+            if (cutlass.const_expr(self.max_splits == 1) or eff_splits <= Int32(1)) and split == Int32(0):
+                z = Float32(0.0)
+                idx = tid
+                while idx < Int32(self.hpb * 256):
+                    h_loc = idx >> Int32(8)
+                    d0 = (idx & Int32(255)) * Int32(2)
+                    off = cute.crd2idx((query_row, head_base + h_loc, d0), output.layout)
+                    store_bf16x2(get_ptr_as_int64(output, off), z, z)
+                    idx = idx + Int32(288)
 
     @cute.jit
     def _write_epilogue(
@@ -2928,7 +3231,7 @@ class _Hy4Fp8MlaForward:
             inv1 = Float32(1.0) / s1 if s1 > Float32(0.0) else Float32(0.0)
             h0 = head_base + Int32(hg * 16) + gid
             h1 = h0 + Int32(8)
-            if cutlass.const_expr(self.content_fmt == "i4"):
+            if cutlass.const_expr(self.content_fmt in ("i4", "i4m")):
                 for p in cutlass.range_constexpr(4):
                     d0 = warp_id * Int32(64) + Int32(p * 16) + tid * Int32(4)
                     ev: cutlass.Constexpr = (hg * 8 + p * 2) * 4
@@ -2963,10 +3266,11 @@ class _Hy4Fp8MlaForward:
                 lse0 = (log2_approx(s0) + m0) if s0 > Float32(0.0) else Float32(-Float32.inf)
                 lse1 = (log2_approx(s1) + m1) if s1 > Float32(0.0) else Float32(-Float32.inf)
                 if cutlass.const_expr(not has_splits):
-                    if s0 > Float32(0.0):
-                        lse0 = lse0 * Float32(_LN2)
-                    if s1 > Float32(0.0):
-                        lse1 = lse1 * Float32(_LN2)
+                    if cutlass.const_expr(not self.base2_lse):
+                        if s0 > Float32(0.0):
+                            lse0 = lse0 * Float32(_LN2)
+                        if s1 > Float32(0.0):
+                            lse1 = lse1 * Float32(_LN2)
                     out_lse[query_row, h0] = lse0
                     out_lse[query_row, h1] = lse1
                 else:
@@ -2991,9 +3295,15 @@ class _Hy4Fp8MlaForward:
         eff_splits: Int32,
         rows: Int32 | None = None,
         live_rows_ptr: cute.Pointer | None = None,
+        row_offset: Int32 | None = None,
     ):
         if cutlass.const_expr(live_rows_ptr is not None):
-            if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
+            eff_q = (
+                Int32(cute.arch.block_idx()[0])
+                if cutlass.const_expr(row_offset is None)
+                else (row_offset + Int32(cute.arch.block_idx()[0]))
+            )
+            if eff_q >= load_live_rows(rows, live_rows_ptr):
                 exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
@@ -3023,7 +3333,7 @@ class _Hy4Fp8MlaForward:
             active_chunks = Int32(0)
 
         if active_chunks == Int32(0):
-            self._write_lse_empty(query_row, head_base, split, eff_splits, tid, final_lse, partial_lse)
+            self._write_lse_empty(query_row, head_base, split, eff_splits, tid, output, final_lse, partial_lse)
             _exit_thread()
 
         smem = utils.SmemAllocator()
@@ -3037,14 +3347,19 @@ class _Hy4Fp8MlaForward:
         tok_valid_base_addr = shared_ptr_to_u32(st.tok_valid.data_ptr())
         mbar_base = st.mbar.data_ptr()
 
+        use_warp_mbar: cutlass.Constexpr = self.content_fmt == "i4m"
         if tid == Int32(0):
-            cute.arch.mbarrier_init(mbar_base + Int32(0), Int32(1))
-            cute.arch.mbarrier_init(mbar_base + Int32(1), Int32(1))
-            cute.arch.mbarrier_init(mbar_base + Int32(2), Int32(1))
-            cute.arch.mbarrier_init(mbar_base + Int32(3), Int32(1))
+            full_arr: cutlass.Constexpr = 33 if use_warp_mbar else 1
+            empty_arr: cutlass.Constexpr = 256 if use_warp_mbar else 1
+            cute.arch.mbarrier_init(mbar_base + Int32(0), Int32(full_arr))
+            cute.arch.mbarrier_init(mbar_base + Int32(1), Int32(full_arr))
+            cute.arch.mbarrier_init(mbar_base + Int32(2), Int32(empty_arr))
+            cute.arch.mbarrier_init(mbar_base + Int32(3), Int32(empty_arr))
+            if cutlass.const_expr(use_warp_mbar):
+                fence_mbarrier_init_release_cluster()
         cute.arch.barrier()
 
-        kv_stage_bytes = Int32(self.bi * self.record_bytes)
+        kv_stage_bytes = Int32(self.bi * self.kv_smem_stride)
         tok_stage_bytes = Int32(self.bi * 4)
 
         if warp_id == Int32(8):
@@ -3064,6 +3379,10 @@ class _Hy4Fp8MlaForward:
                     token_begin, visible_begin, visible_end, lane,
                     bi=self.bi, page_size=self.page_size,
                     record_bytes=self.record_bytes, zero_bytes=self.zero_bytes,
+                    kv_smem_stride=self.kv_smem_stride,
+                    is_bms=self.is_bms,
+                    page_stride_bytes=self.page_stride_bytes,
+                    warp_mbar=use_warp_mbar,
                 )
                 prod_idx = prod_idx ^ Int32(1)
                 if prod_idx == Int32(0):
@@ -3071,7 +3390,9 @@ class _Hy4Fp8MlaForward:
         else:
             gid = lane >> Int32(2)
             ltid = lane & Int32(3)
-            q_gmem_base = Int64(query.toint()) + (Int64(query_row) * Int64(self.num_heads) + Int64(head_base)) * Int64(576 * 2)
+            q_gmem_base = Int64(query.toint()) + (
+                Int64(query_row) * Int64(self.total_q_heads) + Int64(self.head_begin) + Int64(head_base)
+            ) * Int64(576 * 2)
 
             # S0: Stage permuted Q-NoPE (matching v4/v2 K load order within each 128-dim FP8 or 64-dim int group) + Q-RoPE.
             total_nope_vecs: cutlass.Constexpr = self.hpb * 64
@@ -3159,7 +3480,7 @@ class _Hy4Fp8MlaForward:
                 qk3 = Float32(0.0)
                 c0 = warp_first_cand + ltid * Int32(2)
                 c1 = c0 + Int32(1)
-                cand_row_addr = kv_buf + (warp_first_cand + gid) * Int32(self.record_bytes)
+                cand_row_addr = kv_buf + (warp_first_cand + gid) * Int32(self.kv_smem_stride)
                 k_words = cute.make_rmem_tensor((8,), Uint32)
 
                 if cutlass.const_expr(self.n_hg == 1):
@@ -3167,6 +3488,13 @@ class _Hy4Fp8MlaForward:
                     if cutlass.const_expr(self.is_int_kv):
                         grp_start = qk_group * Int32(4)
                         q_nope_row_base = q_nope_addr + a_row * Int32(self.q_nope_smem_stride * 2) + a_col_byte
+                        if cutlass.const_expr(self.is_bms):
+                            mean_scale = cvt_f16_bits_to_f32(
+                                ld_shared_u16_zext(cand_row_addr + Int32(self.record_bytes + BMS_HEADER_SCALE_OFFSET))
+                            )
+                            ms_bf16x2 = pack_f32x2_to_bfloat2(mean_scale, mean_scale)
+                            scale0 = cute.arch.shuffle_sync(mean_scale, ltid * Int32(8))
+                            scale1 = cute.arch.shuffle_sync(mean_scale, ltid * Int32(8) + Int32(4))
                         for grp_i in cutlass.range_constexpr(4):
                             grp = grp_start + Int32(grp_i)
                             t0 = Float32(0.0)
@@ -3192,19 +3520,40 @@ class _Hy4Fp8MlaForward:
                                 zp = (zp_byte >> Uint32((grp & Int32(1)) * Int32(4))) & Uint32(0xF)
                                 kb = cand_row_addr + grp * Int32(32) + ltid * Int32(8)
                                 u0, u1 = ld_shared_v2_u32(kb)
-                                b00, b01, b10, b11 = u4x8_asym_sub_zp_to_bf16x2x4(u0, zp)
+                                if cutlass.const_expr(self.is_bms):
+                                    tok_scale = cvt_f16_bits_to_f32(
+                                        ld_shared_u16_zext(
+                                            cand_row_addr + Int32(self.kv_layout.latent_scales_offset) + grp * Int32(2)
+                                        )
+                                    )
+                                    if mean_scale == Float32(0.0):
+                                        tok_scale = Float32(1.0)
+                                    s_bf16x2 = pack_f32x2_to_bfloat2(tok_scale, tok_scale)
+                                    mu0, mu1 = ld_shared_v2_u32(
+                                        cand_row_addr + Int32(self.record_bytes) + grp * Int32(32) + ltid * Int32(8)
+                                    )
+                                    b00, b01, b10, b11, b20, b21, b30, b31 = u4x16_asym_bf16x2_fma_mu(
+                                        u0, u1, zp, s_bf16x2, mu0, mu1, ms_bf16x2
+                                    )
+                                else:
+                                    b00, b01, b10, b11 = u4x8_asym_sub_zp_to_bf16x2x4(u0, zp)
+                                    b20, b21, b30, b31 = u4x8_asym_sub_zp_to_bf16x2x4(u1, zp)
                                 a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q_nope_row_base + (grp * Int32(4) + Int32(0)) * Int32(32))
                                 t0, t1, t2, t3 = mma_m16n8k16_f32_bf16(t0, t1, t2, t3, a0, a1, a2, a3, b00, b01)
                                 a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q_nope_row_base + (grp * Int32(4) + Int32(1)) * Int32(32))
                                 t0, t1, t2, t3 = mma_m16n8k16_f32_bf16(t0, t1, t2, t3, a0, a1, a2, a3, b10, b11)
-                                b20, b21, b30, b31 = u4x8_asym_sub_zp_to_bf16x2x4(u1, zp)
                                 a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q_nope_row_base + (grp * Int32(4) + Int32(2)) * Int32(32))
                                 t0, t1, t2, t3 = mma_m16n8k16_f32_bf16(t0, t1, t2, t3, a0, a1, a2, a3, b20, b21)
                                 a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q_nope_row_base + (grp * Int32(4) + Int32(3)) * Int32(32))
                                 t0, t1, t2, t3 = mma_m16n8k16_f32_bf16(t0, t1, t2, t3, a0, a1, a2, a3, b30, b31)
                             sc_off = Int32(self.kv_layout.latent_scales_offset) + grp * Int32(2)
-                            ks0 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + c0 * Int32(self.record_bytes) + sc_off))
-                            ks1 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + c1 * Int32(self.record_bytes) + sc_off))
+                            ks0 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + c0 * Int32(self.kv_smem_stride) + sc_off))
+                            ks1 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + c1 * Int32(self.kv_smem_stride) + sc_off))
+                            if cutlass.const_expr(self.is_bms):
+                                if scale0 != Float32(0.0):
+                                    ks0 = Float32(1.0)
+                                if scale1 != Float32(0.0):
+                                    ks1 = Float32(1.0)
                             qk0 = qk0 + t0 * ks0
                             qk1 = qk1 + t1 * ks1
                             qk2 = qk2 + t2 * ks0
@@ -3383,6 +3732,13 @@ class _Hy4Fp8MlaForward:
                     # hpb=32, bi=32: warps 0..3 -> hg=0, warps 4..7 -> hg=1.
                     q_nope_row_base = q_nope_hg_addr + a_row * Int32(self.q_nope_smem_stride * 2) + a_col_byte
                     if cutlass.const_expr(self.is_int_kv):
+                        if cutlass.const_expr(self.is_bms):
+                            mean_scale = cvt_f16_bits_to_f32(
+                                ld_shared_u16_zext(cand_row_addr + Int32(self.record_bytes + BMS_HEADER_SCALE_OFFSET))
+                            )
+                            ms_bf16x2 = pack_f32x2_to_bfloat2(mean_scale, mean_scale)
+                            scale0 = cute.arch.shuffle_sync(mean_scale, ltid * Int32(8))
+                            scale1 = cute.arch.shuffle_sync(mean_scale, ltid * Int32(8) + Int32(4))
                         for grp in cutlass.range_constexpr(8):
                             t0 = Float32(0.0)
                             t1 = Float32(0.0)
@@ -3407,19 +3763,40 @@ class _Hy4Fp8MlaForward:
                                 zp = (zp_byte >> Uint32((grp & 1) * 4)) & Uint32(0xF)
                                 kb = cand_row_addr + Int32(grp * 32) + ltid * Int32(8)
                                 u0, u1 = ld_shared_v2_u32(kb)
-                                b00, b01, b10, b11 = u4x8_asym_sub_zp_to_bf16x2x4(u0, zp)
+                                if cutlass.const_expr(self.is_bms):
+                                    tok_scale = cvt_f16_bits_to_f32(
+                                        ld_shared_u16_zext(
+                                            cand_row_addr + Int32(self.kv_layout.latent_scales_offset + grp * 2)
+                                        )
+                                    )
+                                    if mean_scale == Float32(0.0):
+                                        tok_scale = Float32(1.0)
+                                    s_bf16x2 = pack_f32x2_to_bfloat2(tok_scale, tok_scale)
+                                    mu0, mu1 = ld_shared_v2_u32(
+                                        cand_row_addr + Int32(self.record_bytes + grp * 32) + ltid * Int32(8)
+                                    )
+                                    b00, b01, b10, b11, b20, b21, b30, b31 = u4x16_asym_bf16x2_fma_mu(
+                                        u0, u1, zp, s_bf16x2, mu0, mu1, ms_bf16x2
+                                    )
+                                else:
+                                    b00, b01, b10, b11 = u4x8_asym_sub_zp_to_bf16x2x4(u0, zp)
+                                    b20, b21, b30, b31 = u4x8_asym_sub_zp_to_bf16x2x4(u1, zp)
                                 a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q_nope_row_base + Int32((grp * 4 + 0) * 32))
                                 t0, t1, t2, t3 = mma_m16n8k16_f32_bf16(t0, t1, t2, t3, a0, a1, a2, a3, b00, b01)
                                 a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q_nope_row_base + Int32((grp * 4 + 1) * 32))
                                 t0, t1, t2, t3 = mma_m16n8k16_f32_bf16(t0, t1, t2, t3, a0, a1, a2, a3, b10, b11)
-                                b20, b21, b30, b31 = u4x8_asym_sub_zp_to_bf16x2x4(u1, zp)
                                 a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q_nope_row_base + Int32((grp * 4 + 2) * 32))
                                 t0, t1, t2, t3 = mma_m16n8k16_f32_bf16(t0, t1, t2, t3, a0, a1, a2, a3, b20, b21)
                                 a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q_nope_row_base + Int32((grp * 4 + 3) * 32))
                                 t0, t1, t2, t3 = mma_m16n8k16_f32_bf16(t0, t1, t2, t3, a0, a1, a2, a3, b30, b31)
                             sc_off: cutlass.Constexpr = self.kv_layout.latent_scales_offset + grp * 2
-                            ks0 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + c0 * Int32(self.record_bytes) + Int32(sc_off)))
-                            ks1 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + c1 * Int32(self.record_bytes) + Int32(sc_off)))
+                            ks0 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + c0 * Int32(self.kv_smem_stride) + Int32(sc_off)))
+                            ks1 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + c1 * Int32(self.kv_smem_stride) + Int32(sc_off)))
+                            if cutlass.const_expr(self.is_bms):
+                                if scale0 != Float32(0.0):
+                                    ks0 = Float32(1.0)
+                                if scale1 != Float32(0.0):
+                                    ks1 = Float32(1.0)
                             qk0 = qk0 + t0 * ks0
                             qk1 = qk1 + t1 * ks1
                             qk2 = qk2 + t2 * ks0
@@ -3585,7 +3962,7 @@ class _Hy4Fp8MlaForward:
                 pv_k_steps: cutlass.Constexpr = self.bi // 16
                 if cutlass.const_expr(self.is_int_kv):
                     v_grp_bytes: cutlass.Constexpr = 64 if self.content_fmt == "i8" else 32
-                    vbase = kv_buf + v_perm_row * Int32(self.record_bytes) + warp_id * Int32(v_grp_bytes)
+                    vbase = kv_buf + v_perm_row * Int32(self.kv_smem_stride) + warp_id * Int32(v_grp_bytes)
                     s_off = Int32(self.kv_layout.latent_scales_offset) + warp_id * Int32(2)
                     if cutlass.const_expr(self.content_fmt == "i8"):
                         z_off = Int32(self.kv_layout.latent_zps_offset) + warp_id
@@ -3602,21 +3979,21 @@ class _Hy4Fp8MlaForward:
                         k1 = k0 + Int32(1)
                         k2 = k0 + Int32(8)
                         k3 = k0 + Int32(9)
-                        s0 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + k0 * Int32(self.record_bytes) + s_off))
-                        s1 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + k1 * Int32(self.record_bytes) + s_off))
-                        s2 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + k2 * Int32(self.record_bytes) + s_off))
-                        s3 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + k3 * Int32(self.record_bytes) + s_off))
+                        s0 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + k0 * Int32(self.kv_smem_stride) + s_off))
+                        s1 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + k1 * Int32(self.kv_smem_stride) + s_off))
+                        s2 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + k2 * Int32(self.kv_smem_stride) + s_off))
+                        s3 = cvt_f16_bits_to_f32(ld_shared_u16_zext(kv_buf + k3 * Int32(self.kv_smem_stride) + s_off))
                         if cutlass.const_expr(self.content_fmt == "i8"):
-                            z0 = ld_shared_u8_zext(kv_buf + k0 * Int32(self.record_bytes) + z_off)
-                            z1 = ld_shared_u8_zext(kv_buf + k1 * Int32(self.record_bytes) + z_off)
-                            z2 = ld_shared_u8_zext(kv_buf + k2 * Int32(self.record_bytes) + z_off)
-                            z3 = ld_shared_u8_zext(kv_buf + k3 * Int32(self.record_bytes) + z_off)
+                            z0 = ld_shared_u8_zext(kv_buf + k0 * Int32(self.kv_smem_stride) + z_off)
+                            z1 = ld_shared_u8_zext(kv_buf + k1 * Int32(self.kv_smem_stride) + z_off)
+                            z2 = ld_shared_u8_zext(kv_buf + k2 * Int32(self.kv_smem_stride) + z_off)
+                            z3 = ld_shared_u8_zext(kv_buf + k3 * Int32(self.kv_smem_stride) + z_off)
                             next_code = Uint32(0)
                             for nt in cutlass.range_constexpr(8):
                                 code = Uint32(0)
                                 if cutlass.const_expr(nt % 2 == 0):
                                     code, next_code = ldmatrix_m16n16x1_trans_b8(
-                                        vbase + Int32(ks * 16 * self.record_bytes + (nt // 2) * 16)
+                                        vbase + Int32(ks * 16 * self.kv_smem_stride + (nt // 2) * 16)
                                     )
                                 else:
                                     code = next_code
@@ -3641,22 +4018,63 @@ class _Hy4Fp8MlaForward:
                                     acc_frag[bi1 + 2] = e2
                                     acc_frag[bi1 + 3] = e3
                         else:
-                            z0 = (ld_shared_u8_zext(kv_buf + k0 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF)
-                            z1 = (ld_shared_u8_zext(kv_buf + k1 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF)
-                            z2 = (ld_shared_u8_zext(kv_buf + k2 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF)
-                            z3 = (ld_shared_u8_zext(kv_buf + k3 * Int32(self.record_bytes) + z_off) >> z_shift) & Uint32(0xF)
+                            z0 = (ld_shared_u8_zext(kv_buf + k0 * Int32(self.kv_smem_stride) + z_off) >> z_shift) & Uint32(0xF)
+                            z1 = (ld_shared_u8_zext(kv_buf + k1 * Int32(self.kv_smem_stride) + z_off) >> z_shift) & Uint32(0xF)
+                            z2 = (ld_shared_u8_zext(kv_buf + k2 * Int32(self.kv_smem_stride) + z_off) >> z_shift) & Uint32(0xF)
+                            z3 = (ld_shared_u8_zext(kv_buf + k3 * Int32(self.kv_smem_stride) + z_off) >> z_shift) & Uint32(0xF)
+                            if cutlass.const_expr(self.is_bms):
+                                fc0 = -(Float32(Int32(128) + Int32(z0)) * s0)
+                                fc1 = -(Float32(Int32(128) + Int32(z1)) * s1)
+                                fc2 = -(Float32(Int32(128) + Int32(z2)) * s2)
+                                fc3 = -(Float32(Int32(128) + Int32(z3)) * s3)
+                                ms_off = Int32(self.record_bytes + BMS_HEADER_SCALE_OFFSET)
+                                ms0 = cvt_f16_bits_to_f32(
+                                    ld_shared_u16_zext(kv_buf + k0 * Int32(self.kv_smem_stride) + ms_off)
+                                )
+                                ms1 = cvt_f16_bits_to_f32(
+                                    ld_shared_u16_zext(kv_buf + k1 * Int32(self.kv_smem_stride) + ms_off)
+                                )
+                                ms2 = cvt_f16_bits_to_f32(
+                                    ld_shared_u16_zext(kv_buf + k2 * Int32(self.kv_smem_stride) + ms_off)
+                                )
+                                ms3 = cvt_f16_bits_to_f32(
+                                    ld_shared_u16_zext(kv_buf + k3 * Int32(self.kv_smem_stride) + ms_off)
+                                )
                             next_code = Uint32(0)
+                            next_mu = Uint32(0)
                             for p_idx in cutlass.range_constexpr(4):
                                 code = Uint32(0)
+                                mu_word = Uint32(0)
                                 if cutlass.const_expr(p_idx % 2 == 0):
                                     code, next_code = ldmatrix_m16n16x1_trans_b8(
-                                        vbase + Int32(ks * 16 * self.record_bytes + (p_idx // 2) * 16)
+                                        vbase + Int32(ks * 16 * self.kv_smem_stride + (p_idx // 2) * 16)
                                     )
+                                    if cutlass.const_expr(self.is_bms):
+                                        mu_word, next_mu = ldmatrix_m16n16x1_trans_b8(
+                                            vbase
+                                            + Int32(
+                                                ks * 16 * self.kv_smem_stride
+                                                + self.record_bytes
+                                                + (p_idx // 2) * 16
+                                            )
+                                        )
+                                        mu_word = mu_word ^ Uint32(0x88888888)
+                                        next_mu = next_mu ^ Uint32(0x88888888)
                                 else:
                                     code = next_code
+                                    if cutlass.const_expr(self.is_bms):
+                                        mu_word = next_mu
                                 lo_code = code & Uint32(0x0F0F0F0F)
                                 hi_code = (code >> Uint32(4)) & Uint32(0x0F0F0F0F)
-                                vb_e0, vb_e1 = u8x4_per_elem_asym_to_bf16x2x2(lo_code, s0, s1, s2, s3, z0, z1, z2, z3)
+                                if cutlass.const_expr(self.is_bms):
+                                    vb_e0, vb_e1 = u4x4_cand_asym_f32_fma_mu(
+                                        lo_code, s0, s1, s2, s3, fc0, fc1, fc2, fc3,
+                                        mu_word & Uint32(0x0F0F0F0F), ms0, ms1, ms2, ms3,
+                                    )
+                                else:
+                                    vb_e0, vb_e1 = u8x4_per_elem_asym_to_bf16x2x2(
+                                        lo_code, s0, s1, s2, s3, z0, z1, z2, z3
+                                    )
                                 bi_e0: cutlass.Constexpr = (p_idx * 2) * 4
                                 d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
                                     acc_frag[bi_e0 + 0], acc_frag[bi_e0 + 1], acc_frag[bi_e0 + 2], acc_frag[bi_e0 + 3],
@@ -3676,7 +4094,15 @@ class _Hy4Fp8MlaForward:
                                     acc_frag[bi_e1 + 1] = e1
                                     acc_frag[bi_e1 + 2] = e2
                                     acc_frag[bi_e1 + 3] = e3
-                                vb_o0, vb_o1 = u8x4_per_elem_asym_to_bf16x2x2(hi_code, s0, s1, s2, s3, z0, z1, z2, z3)
+                                if cutlass.const_expr(self.is_bms):
+                                    vb_o0, vb_o1 = u4x4_cand_asym_f32_fma_mu(
+                                        hi_code, s0, s1, s2, s3, fc0, fc1, fc2, fc3,
+                                        (mu_word >> Uint32(4)) & Uint32(0x0F0F0F0F), ms0, ms1, ms2, ms3,
+                                    )
+                                else:
+                                    vb_o0, vb_o1 = u8x4_per_elem_asym_to_bf16x2x2(
+                                        hi_code, s0, s1, s2, s3, z0, z1, z2, z3
+                                    )
                                 bi_o0: cutlass.Constexpr = (p_idx * 2 + 1) * 4
                                 d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
                                     acc_frag[bi_o0 + 0], acc_frag[bi_o0 + 1], acc_frag[bi_o0 + 2], acc_frag[bi_o0 + 3],
@@ -3735,7 +4161,9 @@ class _Hy4Fp8MlaForward:
                                 acc_frag[bi1 + 3] = e3
 
                 cute.arch.barrier(barrier_id=3, number_of_threads=256)
-                if tid == Int32(0):
+                if cutlass.const_expr(use_warp_mbar):
+                    cute.arch.mbarrier_arrive(mbar_base + Int32(2) + cons_idx)
+                elif tid == Int32(0):
                     cute.arch.mbarrier_arrive(mbar_base + Int32(2) + cons_idx)
                 cons_idx = cons_idx ^ Int32(1)
                 if cons_idx == Int32(0):
@@ -7635,13 +8063,17 @@ class _Hy4Attention:
         reg_q: bool | None = None,
         max_swa_splits: int | None = None,
         live_rows: bool = False,
+        bms_paged: bool | None = None,
     ):
         self.g = g
         self.page_size = int(page_size)
         self.max_context = int(max_context)
+        self.bms_paged = g.is_bms if bms_paged is None else bool(bms_paged)
+        if self.bms_paged and not g.is_bms:
+            raise ValueError(f"bms_paged=True requires BMS kv_cache (i4m / i4m:i8), got {g.kv_cache!r}")
         self.layout = hy4_attention_layout(g, rows, max_context=max_context, mode=mode)
         self.splits = self.layout["num_splits"]
-        self.use_fast_fp8 = g.kv_layout.content_fmt in ("fp8", "i8", "i4") and _use_fast_mla(g)
+        self.use_fast_fp8 = g.kv_layout.content_fmt in ("fp8", "i8", "i4", "i4m") and _use_fast_mla(g)
         self.use_swa_i8_prefill = (
             self.use_fast_fp8
             and self.page_size == 64
@@ -7745,7 +8177,7 @@ class _Hy4Attention:
                 _Hy4Fp8MlaForward(
                     num_heads=g.heads, hpb=16, bi=32, page_size=self.page_size,
                     window_size=g.window_size, max_splits=self.splits,
-                    kv_layout=g.kv_layout,
+                    kv_layout=g.kv_layout, bms_paged=self.bms_paged,
                 )
                 if (not self.has_h32 or (self.page_size != 1 and self.splits > 1)) else None
             )
@@ -7753,7 +8185,7 @@ class _Hy4Attention:
                 _Hy4Fp8MlaForward(
                     num_heads=g.heads, hpb=32, bi=32, page_size=self.page_size,
                     window_size=g.window_size, max_splits=self.splits,
-                    kv_layout=g.kv_layout,
+                    kv_layout=g.kv_layout, bms_paged=self.bms_paged,
                 )
                 if self.has_h32 else None
             )
@@ -8115,9 +8547,19 @@ class _Hy4AttentionLive:
         )
 
 
-def compile_hy4_mla_rank_norm_pack_aot(g: Hy4MlaGeometry, *, live_rows: bool = False):
+def compile_hy4_mla_rank_norm_pack_aot(
+    g: Hy4MlaGeometry,
+    *,
+    live_rows: bool = False,
+    name: str | None = None,
+):
     _check_live_rows(live_rows)
     is_bf16 = g.kv_cache == "bf16"
+    kv_shape = (
+        "[pages,64,576]"
+        if is_bf16
+        else (f"[draft_tokens,{g.record_bytes}]" if g.is_bms else f"[pages,64,{g.record_bytes}]")
+    )
     operands = with_live_rows(
         (
             Operand("q_a", torch.bfloat16, f"[rows,{g.q_lora_rank}]"),
@@ -8131,7 +8573,7 @@ def compile_hy4_mla_rank_norm_pack_aot(g: Hy4MlaGeometry, *, live_rows: bool = F
             Operand(
                 "kv_cache",
                 torch.bfloat16 if is_bf16 else torch.uint8,
-                "[pages,64,576]" if is_bf16 else f"[pages,64,{g.record_bytes}]",
+                kv_shape,
                 "inout",
             ),
         ),
@@ -8150,16 +8592,66 @@ def compile_hy4_mla_rank_norm_pack_aot(g: Hy4MlaGeometry, *, live_rows: bool = F
         **({"q_lora_rank": g.q_lora_rank} if g.q_lora_rank != 1024 else {}),
         **({"live_rows": True} if live_rows else {}),
     }
+    if g.is_bms:
+        geometry.update(g.bms_manifest_geometry(mode="draft_pack"))
     inner = _Hy4RankNormPack(g)
     launch = _Hy4RankNormPackLive(inner) if live_rows else inner
     return compile_program(
         launch,
-        name=f"hy4_mla_rank_norm_pack_{g.kv_cache_tag}",
+        name=f"hy4_mla_rank_norm_pack_{g.kv_cache_tag}" if name is None else name,
         operands=operands,
         scalars=(Scalar("rows"),),
         key=key,
         geometry=geometry,
         doc=__doc__,
+    )
+
+
+def compile_hy4_mla_bms_latent_aot(
+    g: Hy4MlaGeometry,
+    *,
+    live_rows: bool = False,
+    name: str = "hy4_mla_bms_latent",
+):
+    """Compile Hy4 / Hy4-flash BF16 latent+RoPE BMS pre-pass feeding ``{prefix}_mla_bms_open_write_*``."""
+    _check_live_rows(live_rows)
+    if g.window_size is not None:
+        raise ValueError("Hy4-flash SWA-512 rings do not support BMS latent pre-pass (RFC #402 C2)")
+    operands = with_live_rows(
+        (
+            Operand("q_a", torch.bfloat16, f"[rows,{g.q_lora_rank}]"),
+            Operand("kv_a", torch.bfloat16, "[rows,576]"),
+            Operand("q_norm", torch.bfloat16, f"[{g.q_lora_rank}]"),
+            Operand("kv_norm", torch.bfloat16, "[512]"),
+            Operand("positions", torch.int64, "[rows,3]", align=8, note="M-RoPE (T,H,W) rotary positions"),
+            Operand("inv_freq", torch.float32, "[32]", align=4),
+            Operand("q_resid", torch.bfloat16, f"[rows,{g.q_lora_rank}]", "out"),
+            Operand("latent", torch.bfloat16, "[rows,512]", "out"),
+            Operand("rope", torch.bfloat16, "[rows,64]", "out"),
+        ),
+        live_rows,
+    )
+    inner = _Hy4BmsLatent(g)
+    launch = _Hy4BmsLatentLive(inner) if live_rows else inner
+    return compile_program(
+        launch,
+        name=name,
+        operands=operands,
+        scalars=(Scalar("rows"),),
+        key=(g.q_lora_rank, g.norm_eps, g.mrope_section, "bms_latent") + (("live_rows",) if live_rows else ()),
+        geometry={
+            "q_lora_rank": g.q_lora_rank,
+            "kv_lora_rank": 512,
+            "qk_rope_dim": 64,
+            "norm_eps": g.norm_eps,
+            "mrope_section": list(g.mrope_section),
+            "bms_version": KV_BMS_PAGE_VERSION,
+            "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+            "page_rows": KV_BMS_SEAL_ROWS,
+            "mode": "latent_prepass",
+            **({"live_rows": True} if live_rows else {}),
+        },
+        doc=compile_hy4_mla_bms_latent_aot.__doc__,
     )
 
 
@@ -8267,6 +8759,7 @@ def compile_hy4_mla_dsa_partial_aot(
     num_splits: int = 16,
     row_chunk_size: int = 64,
     live_rows: bool = False,
+    name: str | None = None,
 ):
     """Sink-free Hy4 DSA ContextSplit partial + base-2 FP32 LSE over owned page_size=1 slots.
 
@@ -8296,13 +8789,18 @@ def compile_hy4_mla_dsa_partial_aot(
         live_rows=live_rows,
     )
     launch = _Hy4DsaPartialChunksLive(inner) if live_rows else inner
+    kv_shape = (
+        f"[pages,{g.page_stride_bytes}]"
+        if g.is_bms
+        else ("[pool_tokens,576]" if g.kv_cache == "bf16" else f"[pool_tokens,{g.record_bytes}]")
+    )
     operands = with_live_rows(
         (
             Operand("query", torch.bfloat16, f"[rows,{g.heads},576]"),
             Operand(
                 "kv_cache",
                 torch.bfloat16 if g.kv_cache == "bf16" else torch.uint8,
-                "[pool_tokens,576]" if g.kv_cache == "bf16" else f"[pool_tokens,{g.record_bytes}]",
+                kv_shape,
             ),
             Operand("page_table", torch.int32, "[rows,page_table_width]", align=4),
             Operand("cache_seqlens", torch.int32, "[rows]", align=4),
@@ -8313,9 +8811,26 @@ def compile_hy4_mla_dsa_partial_aot(
         ),
         live_rows,
     )
+    geometry = {
+        **vars(g),
+        "head_begin": int(head_begin),
+        "head_count": int(head_count),
+        "heads_per_tile": inner.smem.heads_per_tile,
+        "num_splits": int(num_splits),
+        "chunks_per_split": inner.chunks_per_split,
+        "max_rows": int(max_rows),
+        "topk": 2048,
+        "page_size": 1,
+        "row_chunk_size": inner.row_chunk_size,
+        "lse_base": 2,
+        **({"record_bytes": g.record_bytes} if g.is_int_kv else {}),
+        **({"live_rows": True} if live_rows else {}),
+    }
+    if g.is_bms:
+        geometry.update(g.bms_manifest_geometry(mode="partial"))
     return compile_program(
         launch,
-        name=f"hy4_mla_dsa_partial_{g.kv_cache_tag}_h{head_begin}",
+        name=f"hy4_mla_dsa_partial_{g.kv_cache_tag}_h{head_begin}" if name is None else name,
         operands=operands,
         scalars=(Scalar("rows"), Scalar("page_table_width", "int64"), Scalar("active_splits")),
         key=(
@@ -8332,22 +8847,8 @@ def compile_hy4_mla_dsa_partial_aot(
             inner.smem.math_warps_per_query,
             (inner.use_warp8_tma, inner.pv_f16, inner.qk_f16, inner.reg_q, inner.stages_override) if inner.use_fast_i8 else (False, False, False, False, None),
             "dsa_partial_base2_bf16_v2",
-        ) + (("live_rows",) if live_rows else ()),
-        geometry={
-            **vars(g),
-            "head_begin": int(head_begin),
-            "head_count": int(head_count),
-            "heads_per_tile": inner.smem.heads_per_tile,
-            "num_splits": int(num_splits),
-            "chunks_per_split": inner.chunks_per_split,
-            "max_rows": int(max_rows),
-            "topk": 2048,
-            "page_size": 1,
-            "row_chunk_size": inner.row_chunk_size,
-            "lse_base": 2,
-            **({"record_bytes": g.record_bytes} if g.is_int_kv else {}),
-            **({"live_rows": True} if live_rows else {}),
-        },
+        ) + (("bms_partial",) if inner.use_fast_bms else ()) + (("live_rows",) if live_rows else ()),
+        geometry=geometry,
         scratch={"scratch": inner.scratch_bytes},
         doc=compile_hy4_mla_dsa_partial_aot.__doc__,
     )
@@ -8355,24 +8856,33 @@ def compile_hy4_mla_dsa_partial_aot(
 
 def compile_hy4_mla_attention_aot(g: Hy4MlaGeometry, *, max_rows: int = 64, max_context: int = 2048,
                                   mode: str = "decode", page_size: int | None = None,
-                                  live_rows: bool = False):
+                                  live_rows: bool = False, bms_paged: bool | None = None,
+                                  name: str | None = None):
     _check_live_rows(live_rows)
     ps = (64 if g.window_size is not None else 1) if page_size is None else int(page_size)
     if ps == 1 and mode != "decode":
         raise ValueError("DSA page_size=1 selected-token gather uses mode='decode' (singleton requests)")
     if live_rows and mode != "decode":
         raise ValueError("live_rows is supported only for mode='decode'")
-    inner = _Hy4Attention(g, int(max_rows), int(max_context), mode, page_size=ps, live_rows=live_rows)
+    eff_bms_paged = g.is_bms if bms_paged is None else bool(bms_paged)
+    inner = _Hy4Attention(
+        g, int(max_rows), int(max_context), mode, page_size=ps, live_rows=live_rows, bms_paged=eff_bms_paged,
+    )
     launch = _Hy4AttentionLive(inner) if live_rows else inner
     tag = f"swa{g.window_size}" if g.window_size is not None else f"dsa_p{ps}"
     is_bf16 = g.kv_cache == "bf16"
+    kv_shape = (
+        f"[pages,{g.page_stride_bytes}]"
+        if eff_bms_paged
+        else ("[pool_tokens,576]" if is_bf16 else f"[pool_tokens,{g.record_bytes}]")
+    )
     operands = with_live_rows(
         (
             Operand("query", torch.bfloat16, f"[rows,{g.heads},576]"),
             Operand(
                 "kv_cache",
                 torch.bfloat16 if is_bf16 else torch.uint8,
-                "[pool_tokens,576]" if is_bf16 else f"[pool_tokens,{g.record_bytes}]",
+                kv_shape,
             ),
             Operand("page_table", torch.int32, "[batch,page_table_width]", align=4),
             Operand("cache_seqlens", torch.int32, "[batch]", align=4),
@@ -8398,25 +8908,497 @@ def compile_hy4_mla_attention_aot(g: Hy4MlaGeometry, *, max_rows: int = 64, max_
         if inner.use_i8_decode_fast
         else (1 if inner.use_swa_i8_prefill else 0)
     )
+    geometry = {
+        **vars(g),
+        **inner.layout,
+        "mode": mode,
+        "page_size": ps,
+        "max_rows": int(max_rows),
+        "max_context": int(max_context),
+        "lse_base": "e",
+        **({"live_rows": True} if live_rows else {}),
+    }
+    if g.is_bms:
+        geometry.update(g.bms_manifest_geometry(mode="decode" if eff_bms_paged else "draft_attention"))
+        geometry["bms_paged"] = eff_bms_paged
     return compile_program(
         launch,
-        name=f"hy4_mla_{tag}_{mode}_h{g.heads}_{g.kv_cache_tag}",
+        name=f"hy4_mla_{tag}_{mode}_h{g.heads}_{g.kv_cache_tag}" if name is None else name,
         operands=operands,
         scalars=(Scalar("rows"), Scalar("batch"), Scalar("page_table_width", "int64"), Scalar("active_splits")),
         key=(
             g, int(max_rows), int(max_context), mode, ps, inner.use_fast_fp8, inner.use_swa_i8_prefill,
             inner.use_i8_decode_fast, key_hpb, "i8_bf16_partials_v2",
-        ) + (("live_rows",) if live_rows else ()),
-        geometry={
-            **vars(g),
-            **inner.layout,
-            "mode": mode,
-            "page_size": ps,
-            "max_rows": int(max_rows),
-            "max_context": int(max_context),
-            "lse_base": "e",
-            **({"live_rows": True} if live_rows else {}),
-        },
+        ) + ((("bms_paged", eff_bms_paged),) if g.is_bms else ()) + (("live_rows",) if live_rows else ()),
+        geometry=geometry,
         scratch={"scratch": lambda rows: hy4_attention_layout(g, rows, max_context=max_context, mode=mode)["scratch_bytes"]},
         doc=__doc__,
     )
+
+
+def compile_hy4_draft_attention_aot(
+    g: Hy4MlaGeometry,
+    *,
+    max_rows: int = 7 * 64,
+    max_context: int = 2048 + 7,
+    live_rows: bool = False,
+    name: str | None = None,
+):
+    """Compile Hy4 / Hy4-flash DFly2 draft attention over flat K1 draft staging (``bms_paged=False``)."""
+    return compile_hy4_mla_attention_aot(
+        g,
+        max_rows=max_rows,
+        max_context=max_context,
+        mode="decode",
+        page_size=1,
+        live_rows=live_rows,
+        bms_paged=False if g.is_bms else None,
+        name=f"hy4_draft_attention_{g.kv_cache_tag}" if name is None else name,
+    )
+
+
+class _Hy4PagedStagingGatherBms:
+    """Gather whole 64-token BMS pages (records + all 4 x 272 B headers) with strict Int64 offsets."""
+
+    def __init__(self, g: Hy4MlaGeometry):
+        if not g.is_bms:
+            raise ValueError(f"_Hy4PagedStagingGatherBms requires BMS kv_cache, got {g.kv_cache!r}")
+        self.page_stride_bytes = int(g.page_stride_bytes)
+        if self.page_stride_bytes % 16 != 0:
+            raise ValueError(f"BMS page_stride_bytes must be 16-byte aligned, got {self.page_stride_bytes}")
+        self.page_v4 = self.page_stride_bytes // 16
+
+    @cute.jit
+    def __call__(
+        self,
+        pool: cute.Pointer,
+        table: cute.Pointer,
+        staging: cute.Pointer,
+        rows: Int32,
+        page_stride: Int32,
+        page_offset: Int32,
+        stream: cuda.CUstream,
+    ):
+        if rows > Int32(0):
+            pages = (rows + Int32(KV_BMS_SEAL_ROWS - 1)) // Int32(KV_BMS_SEAL_ROWS)
+            if pages > Int32(0):
+                self.kernel(pool, table, staging, page_stride, page_offset).launch(
+                    grid=(pages, 1, 1), block=(256, 1, 1), stream=stream
+                )
+
+    @cute.kernel
+    def kernel(
+        self,
+        pool: cute.Pointer,
+        table: cute.Pointer,
+        staging: cute.Pointer,
+        page_stride: Int32,
+        page_offset: Int32,
+    ):
+        col = Int64(cute.arch.block_idx()[0])
+        page = Int64(table[col])
+        if page >= Int64(0):
+            logical_page = col * Int64(page_stride) + Int64(page_offset)
+            src = Int64(pool.toint()) + page * Int64(self.page_stride_bytes)
+            dst = Int64(staging.toint()) + logical_page * Int64(self.page_stride_bytes)
+            tid = Int32(cute.arch.thread_idx()[0])
+            i = tid
+            while i < Int32(self.page_v4):
+                off = Int64(i) * Int64(16)
+                a, b, c, d = ld_global_nc_v4_u32(src + off)
+                st_global_v4_u32(dst + off, a, b, c, d)
+                i = i + Int32(256)
+
+
+def compile_hy4_paged_staging_gather_kv_aot(
+    g: Hy4MlaGeometry,
+    *,
+    name: str | None = None,
+):
+    """Compile Hy4 / Hy4-flash ContextSplit BMS page staging gather preserving all 4 x 272 B headers."""
+    if not g.is_bms:
+        raise ValueError(f"compile_hy4_paged_staging_gather_kv_aot requires BMS kv_cache, got {g.kv_cache!r}")
+    geometry = g.bms_manifest_geometry(mode="paged_staging_gather")
+    geometry.update({
+        "row_bytes": g.record_bytes,
+        "page_bytes": g.page_stride_bytes,
+    })
+    return compile_program(
+        _Hy4PagedStagingGatherBms(g),
+        name=f"hy42_paged_staging_gather_kv_{g.kv_cache_tag}" if name is None else name,
+        operands=(
+            Operand("pool", torch.uint8, f"[pages,{g.page_stride_bytes}]"),
+            Operand("table", torch.int32, "[pages_local]", align=4),
+            Operand("staging", torch.uint8, f"[pages_logical,{g.page_stride_bytes}]", "out"),
+        ),
+        scalars=(Scalar("rows"), Scalar("page_stride"), Scalar("page_offset")),
+        key=("hy4_bms_paged_staging_gather", g.kv_cache, g.page_stride_bytes),
+        geometry=geometry,
+        doc=compile_hy4_paged_staging_gather_kv_aot.__doc__,
+    )
+
+
+class _Hy4DraftGatherBms:
+    """Gather scattered target BMS tokens into flat DFly2 K1 staging (``[rows, record_bytes]``).
+
+    - Open target BMS pages (``header_scale == 0``): copies ``record_bytes`` verbatim (G3 bitwise!).
+    - Sealed target BMS pages (``header_scale != 0``): reconstructs exact ``residual + mu`` in BF16,
+      re-packs 512 latent channels as a self-contained K1 ``i4`` record, and copies RoPE bytes +
+      metadata/padding ``[276 .. record_bytes)`` verbatim.
+    - Negative ``table[row]`` skips with zero dereference; ``rows <= 0`` is a safe no-op.
+    - All pool and staging offsets are computed in strict ``Int64``.
+    """
+
+    def __init__(self, g: Hy4MlaGeometry):
+        if not g.is_bms:
+            raise ValueError(f"_Hy4DraftGatherBms requires BMS kv_cache, got {g.kv_cache!r}")
+        self.layout = g.kv_layout
+        self.record_bytes = int(g.record_bytes)
+        self.page_stride_bytes = int(g.page_stride_bytes)
+        self.rec_v4 = self.record_bytes // 16
+        if (
+            self.record_bytes % 16 != 0
+            or self.layout.rope_payload_offset % 4 != 0
+            or self.layout.rope_payload_bytes % 4 != 0
+            or self.layout.rope_meta_offset % 4 != 0
+            or self.layout.rope_meta_bytes % 4 != 0
+            or self.layout.unaligned_bytes % 4 != 0
+            or self.layout.pad_bytes % 4 != 0
+            or self.layout.rope_meta_gap_bytes != 0
+        ):
+            raise ValueError("unexpected MLA i4 record alignment")
+        self.rope_words = self.layout.rope_payload_bytes // 4
+        self.rope_meta_words = self.layout.rope_meta_bytes // 4
+        self.pad_words = self.layout.pad_bytes // 4
+
+    @cute.jit
+    def __call__(
+        self,
+        pool: cute.Pointer,
+        table: cute.Pointer,
+        staging: cute.Pointer,
+        rows: Int32,
+        page_stride: Int32,
+        page_offset: Int32,
+        stream: cuda.CUstream,
+    ):
+        if rows > Int32(0):
+            self.kernel(pool, table, staging, page_stride, page_offset).launch(
+                grid=(rows, 1, 1), block=(256, 1, 1), stream=stream
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        pool: cute.Pointer,
+        table: cute.Pointer,
+        staging: cute.Pointer,
+        page_stride: Int32,
+        page_offset: Int32,
+    ):
+        smem = utils.SmemAllocator()
+        zp_tmp = smem.allocate_tensor(Int32, cute.make_layout(8))
+        zp_addr = shared_ptr_to_u32(zp_tmp.iterator)
+
+        row = Int64(cute.arch.block_idx()[0])
+        tid = Int32(cute.arch.thread_idx()[0])
+        slot = Int64(table[row])
+        if slot >= Int64(0):
+            dst_idx = row * Int64(page_stride) + Int64(page_offset)
+            page_id = slot >> Int64(6)
+            in_page = slot & Int64(63)
+            block_idx = in_page >> Int64(4)
+            page_base = Int64(pool.toint()) + page_id * Int64(self.page_stride_bytes)
+            src_rec = page_base + in_page * Int64(self.record_bytes)
+            hdr = page_base + Int64(KV_BMS_SEAL_ROWS * self.record_bytes) + block_idx * Int64(BMS_HEADER_BYTES)
+            dst_rec = Int64(staging.toint()) + dst_idx * Int64(self.record_bytes)
+
+            mean_scale = cvt_f16_bits_to_f32(ld_global_nc_u16(hdr + Int64(BMS_HEADER_SCALE_OFFSET)))
+            if mean_scale == Float32(0.0):
+                # Open page: exact verbatim copy (G3 bitwise parity with K1 draft_gather).
+                if tid < Int32(self.rec_v4):
+                    off = Int64(tid) * Int64(16)
+                    a, b, c, d = ld_global_nc_v4_u32(src_rec + off)
+                    st_global_v4_u32(dst_rec + off, a, b, c, d)
+            else:
+                # Sealed page: reconstruct exact residual + mu -> BF16 and re-pack K1 i4 latent.
+                warp_id = tid >> Int32(5)
+                lane = tid & Int32(31)
+                r_byte = ld_global_nc_u8(src_rec + Int64(tid))
+                tok_scale = cvt_f16_bits_to_f32(
+                    ld_global_nc_u16(src_rec + Int64(self.layout.latent_scales_offset) + Int64(warp_id * Int32(2)))
+                )
+                zp_byte = ld_global_nc_u8(
+                    src_rec + Int64(self.layout.latent_zps_offset) + Int64(warp_id >> Int32(1))
+                )
+                zp = Int32((zp_byte >> Uint32((warp_id & Int32(1)) * Int32(4))) & Uint32(0xF))
+                q_r0 = Int32(r_byte & Uint32(0xF))
+                q_r1 = Int32((r_byte >> Uint32(4)) & Uint32(0xF))
+                m_byte = ld_global_nc_u8(hdr + Int64(tid))
+                mu0, mu1 = mla_bms_decode_pair(m_byte, mean_scale)
+                v0 = _bf16(Float32(q_r0 - zp) * tok_scale + mu0)
+                v1 = _bf16(Float32(q_r1 - zp) * tok_scale + mu1)
+                store_mla_int_latent_group64(dst_rec, v0, v1, warp_id, lane, zp_addr, layout=self.layout)
+                if cutlass.const_expr(self.rope_words > 0):
+                    if tid < Int32(self.rope_words):
+                        r_off = Int64(self.layout.rope_payload_offset) + Int64(tid) * Int64(4)
+                        st_global_u32(dst_rec + r_off, ld_global_nc_u32(src_rec + r_off))
+                if cutlass.const_expr(self.rope_meta_words > 0):
+                    if tid < Int32(self.rope_meta_words):
+                        m_off = Int64(self.layout.rope_meta_offset) + Int64(tid) * Int64(4)
+                        st_global_u32(dst_rec + m_off, ld_global_nc_u32(src_rec + m_off))
+                if cutlass.const_expr(self.pad_words > 0):
+                    if tid < Int32(self.pad_words):
+                        p_off = Int64(self.layout.unaligned_bytes) + Int64(tid) * Int64(4)
+                        st_global_u32(dst_rec + p_off, Uint32(0))
+                cute.arch.barrier()
+                finish_mla_int_i4_zps(dst_rec, tid, zp_addr, layout=self.layout)
+
+
+def compile_hy4_draft_gather_bms_aot(
+    g: Hy4MlaGeometry,
+    *,
+    name: str | None = None,
+):
+    """Compile Hy4 / Hy4-flash DFly2 draft gather reading scattered target BMS pages into flat K1 staging."""
+    if not g.is_bms:
+        raise ValueError(f"compile_hy4_draft_gather_bms_aot requires BMS kv_cache, got {g.kv_cache!r}")
+    geometry = g.bms_manifest_geometry(mode="draft_gather")
+    geometry.update({
+        "row_bytes": g.record_bytes,
+        "page_bytes": g.page_stride_bytes,
+        "dst_record_bytes": g.record_bytes,
+    })
+    return compile_program(
+        _Hy4DraftGatherBms(g),
+        name=f"hy4_draft_gather_{g.kv_cache_tag}" if name is None else name,
+        operands=(
+            Operand("pool", torch.uint8, f"[pages,{g.page_stride_bytes}]"),
+            Operand("table", torch.int32, "[rows]", align=4),
+            Operand("staging", torch.uint8, f"[rows,{g.record_bytes}]", "out"),
+        ),
+        scalars=(Scalar("rows"), Scalar("page_stride"), Scalar("page_offset")),
+        key=("hy4_bms_draft_gather", g.kv_cache, g.record_bytes, g.page_stride_bytes),
+        geometry=geometry,
+        doc=compile_hy4_draft_gather_bms_aot.__doc__,
+    )
+
+
+def _with_bms_kv_format(program):
+    geom = dict(program.geometry)
+    if "kv_cache" in geom and "kv_format" not in geom:
+        geom["kv_format"] = geom["kv_cache"]
+    return replace(program, geometry=geom)
+
+
+def compile_hy4_mla_bms_open_write_aot(g: Hy4MlaGeometry, *, name: str | None = None):
+    from .mla_bms import compile_mla_bms_open_write_aot
+
+    if not g.is_bms:
+        raise ValueError(f"Hy4 BMS open_write requires i4m / i4m:i8, got {g.kv_cache!r}")
+    sym = f"hy4_mla_bms_open_write_{g.kv_cache_tag}" if name is None else name
+    return _with_bms_kv_format(compile_mla_bms_open_write_aot(rope_fmt=g.kv_layout.rope_fmt, name=sym))
+
+
+def compile_hy4_mla_bms_seal_aot(g: Hy4MlaGeometry, *, name: str | None = None):
+    from .mla_bms import compile_mla_bms_seal_aot
+
+    if not g.is_bms:
+        raise ValueError(f"Hy4 BMS seal requires i4m / i4m:i8, got {g.kv_cache!r}")
+    sym = f"hy4_mla_bms_seal_{g.kv_cache_tag}" if name is None else name
+    return _with_bms_kv_format(compile_mla_bms_seal_aot(rope_fmt=g.kv_layout.rope_fmt, name=sym))
+
+
+def compile_hy4_mla_bms_seal_from_launch_rows_aot(g: Hy4MlaGeometry, *, name: str | None = None):
+    from .mla_bms import compile_mla_bms_seal_from_launch_rows_aot
+
+    if not g.is_bms:
+        raise ValueError(f"Hy4 BMS seal_from requires i4m / i4m:i8, got {g.kv_cache!r}")
+    sym = f"hy4_mla_bms_seal_from_{g.kv_cache_tag}" if name is None else name
+    return _with_bms_kv_format(compile_mla_bms_seal_from_launch_rows_aot(rope_fmt=g.kv_layout.rope_fmt, name=sym))
+
+
+def hy4_bms_program_inventory(
+    *,
+    family: str = "hy4",
+    tp: int = 1,
+    include_bms: bool = False,
+    max_rows: int = 4096,
+    decode_rows: int = 64,
+    include_live: bool = True,
+):
+    """Opt-in Hy4 / Hy4-flash BMS (#421) AOT program inventory.
+
+    Returns an empty mapping when ``include_bms=False`` so default non-BMS inventories stay untouched.
+    SWA-512 rings never use BMS (RFC #402 C2) and remain on their existing ``i8`` / ``i8:i8`` exports.
+    """
+    if family not in ("hy4", "hy4f"):
+        raise ValueError(f"family must be 'hy4' or 'hy4f', got {family!r}")
+    if tp not in (1, 2):
+        raise ValueError(f"tp must be 1 or 2, got {tp!r}")
+    if not include_bms:
+        return {}
+
+    flash = (family == "hy4f")
+    prefix = ("hy4f" if tp == 1 else "hy4f2") if flash else ("hy4" if tp == 1 else "hy42")
+    gather_prefix = "hy4f" if flash else "hy4"
+    dsa_heads = (32 if tp == 1 else 16) if flash else (64 if tp == 1 else 32)
+    full_heads = 32 if flash else 64
+    half = full_heads // 2
+    draft_width = 6 if flash else 7
+    draft_rows = draft_width * decode_rows
+    draft_context = 2048 + draft_width
+    dims = {"q_lora_rank": 1024, "norm_eps": 1e-5} if flash else {"q_lora_rank": 2048, "norm_eps": 1e-6}
+
+    def geom(kv_cache: str, *, heads: int = dsa_heads) -> Hy4MlaGeometry:
+        return Hy4MlaGeometry(heads=heads, window_size=None, kv_cache=kv_cache, **dims)
+
+    items = {}
+    latent_g = geom("i4m:bf16")
+    items[f"{prefix}_mla_bms_latent"] = (
+        max_rows,
+        partial(compile_hy4_mla_bms_latent_aot, latent_g, live_rows=False, name=f"{prefix}_mla_bms_latent"),
+    )
+    if include_live:
+        items[f"{prefix}_mla_bms_latent_live"] = (
+            decode_rows,
+            partial(compile_hy4_mla_bms_latent_aot, latent_g, live_rows=True, name=f"{prefix}_mla_bms_latent"),
+        )
+
+    for kv_cache in HY4_BMS_KV_CACHES:
+        g = geom(kv_cache)
+        tag = g.kv_cache_tag
+        items[f"{prefix}_mla_bms_open_write_{tag}"] = (
+            max_rows,
+            partial(compile_hy4_mla_bms_open_write_aot, g, name=f"{prefix}_mla_bms_open_write_{tag}"),
+        )
+        items[f"{prefix}_mla_bms_seal_{tag}"] = (
+            decode_rows,
+            partial(compile_hy4_mla_bms_seal_aot, g, name=f"{prefix}_mla_bms_seal_{tag}"),
+        )
+        items[f"{prefix}_mla_bms_seal_from_{tag}"] = (
+            max_rows,
+            partial(compile_hy4_mla_bms_seal_from_launch_rows_aot, g, name=f"{prefix}_mla_bms_seal_from_{tag}"),
+        )
+        items[f"{prefix}_mla_dsa_decode_{tag}"] = (
+            max_rows,
+            partial(
+                compile_hy4_mla_attention_aot,
+                g,
+                max_rows=max_rows,
+                max_context=2048,
+                mode="decode",
+                page_size=1,
+                live_rows=False,
+                bms_paged=True,
+                name=f"{prefix}_mla_dsa_decode_{tag}",
+            ),
+        )
+        if include_live:
+            items[f"{prefix}_mla_dsa_decode_{tag}_live"] = (
+                decode_rows,
+                partial(
+                    compile_hy4_mla_attention_aot,
+                    g,
+                    max_rows=max_rows,
+                    max_context=2048,
+                    mode="decode",
+                    page_size=1,
+                    live_rows=True,
+                    bms_paged=True,
+                    name=f"{prefix}_mla_dsa_decode_{tag}",
+                ),
+            )
+        if tp == 2:
+            g_full = geom(kv_cache, heads=full_heads)
+            for begin in (0, half):
+                items[f"{prefix}_mla_dsa_partial_{tag}_h{begin}"] = (
+                    max_rows,
+                    partial(
+                        compile_hy4_mla_dsa_partial_aot,
+                        g_full,
+                        max_rows=max_rows,
+                        head_begin=begin,
+                        head_count=half,
+                        num_splits=16,
+                        row_chunk_size=64,
+                        live_rows=False,
+                        name=f"{prefix}_mla_dsa_partial_{tag}_h{begin}",
+                    ),
+                )
+                if include_live:
+                    items[f"{prefix}_mla_dsa_partial_{tag}_h{begin}_live"] = (
+                        decode_rows,
+                        partial(
+                            compile_hy4_mla_dsa_partial_aot,
+                            g_full,
+                            max_rows=max_rows,
+                            head_begin=begin,
+                            head_count=half,
+                            num_splits=16,
+                            row_chunk_size=64,
+                            live_rows=True,
+                            name=f"{prefix}_mla_dsa_partial_{tag}_h{begin}",
+                        ),
+                    )
+            items[f"{prefix}_paged_staging_gather_kv_{tag}"] = (
+                max_rows,
+                partial(
+                    compile_hy4_paged_staging_gather_kv_aot,
+                    g_full,
+                    name=f"{prefix}_paged_staging_gather_kv_{tag}",
+                ),
+            )
+        # DFly2 draft pack + draft attention (flat K1 staging, bms_paged=False) + TP1 recall gather
+        items[f"{prefix}_mla_rank_norm_pack_{tag}"] = (
+            draft_rows,
+            partial(
+                compile_hy4_mla_rank_norm_pack_aot,
+                g,
+                live_rows=False,
+                name=f"{prefix}_mla_rank_norm_pack_{tag}",
+            ),
+        )
+        if include_live:
+            items[f"{prefix}_mla_rank_norm_pack_{tag}_live"] = (
+                draft_rows,
+                partial(
+                    compile_hy4_mla_rank_norm_pack_aot,
+                    g,
+                    live_rows=True,
+                    name=f"{prefix}_mla_rank_norm_pack_{tag}",
+                ),
+            )
+        items[f"{prefix}_draft_attention_{tag}"] = (
+            draft_rows,
+            partial(
+                compile_hy4_draft_attention_aot,
+                g,
+                max_rows=draft_rows,
+                max_context=draft_context,
+                live_rows=False,
+                name=f"{prefix}_draft_attention_{tag}",
+            ),
+        )
+        if include_live:
+            items[f"{prefix}_draft_attention_{tag}_live"] = (
+                draft_rows,
+                partial(
+                    compile_hy4_draft_attention_aot,
+                    g,
+                    max_rows=draft_rows,
+                    max_context=draft_context,
+                    live_rows=True,
+                    name=f"{prefix}_draft_attention_{tag}",
+                ),
+            )
+        if tp == 1:
+            items[f"{gather_prefix}_draft_gather_{tag}"] = (
+                draft_rows,
+                partial(
+                    compile_hy4_draft_gather_bms_aot,
+                    g,
+                    name=f"{gather_prefix}_draft_gather_{tag}",
+                ),
+            )
+    return items
