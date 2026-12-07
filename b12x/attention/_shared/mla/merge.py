@@ -729,7 +729,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
         )
         merge_spec = KernelCompileSpec.from_key(
             "attention.mla.merge",
-            8,
+            7,
             merge_cache_key,
             labels=(
                 "tmp_output",
@@ -792,7 +792,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
     )
     merge_spec = KernelCompileSpec.from_key(
         "attention.mla.sink_merge",
-        8,
+        7,
         merge_cache_key,
         labels=(
             "tmp_output",

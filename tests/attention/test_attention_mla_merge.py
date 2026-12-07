@@ -322,6 +322,30 @@ def test_sparse_mla_split_decode_sink_merge_graph_replay_matches_fp32_oracle() -
     _run_fixed_merge_graph_case(with_sink=True)
 
 
+@torch.inference_mode()
+def test_merge_skips_unwritten_empty_split_vectors() -> None:
+    # Run under initcheck to detect reads that leave numerical outputs intact.
+    device = require_b12x()
+    rows, heads, chunks = 2, 8, 5
+    (partials, _), _ = _make_merge_scenarios(
+        rows=rows, heads=heads, chunks=chunks, device=device
+    )
+    for sink in (None, torch.arange(heads, dtype=torch.float32, device=device)):
+        problem = _make_fixed_merge_problem(rows=rows, heads=heads, chunks=chunks, device=device)
+        problem.tmp_lse.fill_(-torch.inf)
+        problem.tmp_lse[0, :, 2].fill_(0.0)
+        problem.tmp_output[0, :, 2].copy_(partials[0, :, 2])
+        expected = _split_merge_fp32_oracle(partials, problem.tmp_lse, chunks=chunks, attn_sink=sink)
+        binding = mla_merge.build_sparse_mla_split_decode_merge_binding(
+            tmp_output=problem.tmp_output, tmp_lse=problem.tmp_lse,
+            num_chunks_ptr=problem.num_chunks_ptr, output=problem.output,
+            num_chunks=chunks, attn_sink=sink,
+        )
+        binding.run()
+        torch.testing.assert_close(problem.output.float(), expected.float(), rtol=0.01, atol=0.002)
+        assert torch.count_nonzero(problem.output[1]) == 0
+
+
 def test_split_merge_covers_every_slot_up_to_capacity_across_calls() -> None:
     """Merge partial counts up to the workspace's slot capacity, repeatedly.
 
