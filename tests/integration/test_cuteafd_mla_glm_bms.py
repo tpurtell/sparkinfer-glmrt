@@ -346,6 +346,18 @@ def test_fail_closed_invalid_rotated_and_page_rows_cpu():
         with pytest.raises(ValueError):
             Ml4DraftGeometry(heads=32, kv_cache=bad_draft)
 
+    # Seal validators reject negative/bool counts cleanly (Review #1180 I1)
+    from b12x.integration.cuteafd.mla_bms import (
+        _validate_direct_seal_scalars,
+        _validate_staging_seal_scalars,
+    )
+
+    for bad_count in (-1, -64, True):
+        with pytest.raises(ValueError):
+            _validate_staging_seal_scalars((64 * 512, 4, bad_count))
+        with pytest.raises(ValueError):
+            _validate_direct_seal_scalars((4, bad_count))
+
 
 def test_default_inventories_exclude_bms_and_include_bms_matches_contract():
     """Default include_bms=False leaves every inventory empty; include_bms=True matches #419 names."""

@@ -118,7 +118,13 @@ def mla_bms_writer_operands() -> tuple[Operand, ...]:
             "inout",
             note="persistent open-page BF16 staging [max_seqs, num_bms_layers, 64, 512]; ignored when staging_slots[row] < 0",
         ),
-        Operand("staging_slots", torch.int32, "[rows]", align=4),
+        Operand(
+            "staging_slots",
+            torch.int32,
+            "[rows]",
+            align=4,
+            note="staging slot index per row (<0 skips staging; rows with kv slots[row] < 0 skip KV, staging, and launch_rows)",
+        ),
         Operand(
             "launch_rows",
             torch.bfloat16,
@@ -167,15 +173,25 @@ def mla_bms_writer_geometry(
     }
 
 
+def _validate_count(count: object) -> int:
+    if isinstance(count, bool) or not isinstance(count, int):
+        raise ValueError(f"count must be an int, got {count!r}")
+    if count < 0:
+        raise ValueError(f"count must be non-negative, got {count}")
+    return count
+
+
 def _validate_staging_seal_scalars(scalars: Sequence[object]) -> None:
-    staging_slot_stride, num_pages, _ = scalars
+    staging_slot_stride, num_pages, count = scalars
     validate_staging_slot_stride(staging_slot_stride)
     validate_num_pages(num_pages)
+    _validate_count(count)
 
 
 def _validate_direct_seal_scalars(scalars: Sequence[object]) -> None:
-    num_pages, _ = scalars
+    num_pages, count = scalars
     validate_num_pages(num_pages)
+    _validate_count(count)
 
 
 class _MlaBmsSealFromLaunchRowsAot:
@@ -270,14 +286,20 @@ def compile_mla_bms_seal_from_launch_rows_aot(
     bytes) and ``BmsSeal::start >= 0``. Byte-identical to :func:`compile_mla_bms_seal_aot`
     (RFC #402 G2) because both execute the exact same :class:`MlaBmsSeal` kernel.
 
+    Precondition (frozen Option (a) 2-scalar ABI shared with ``gqa_bms_seal.py`` and CuteAFD
+    ``SEAL_FROM`` / ``PrefillSealer``): entries with ``token_starts[i] < 0`` are skipped; for
+    every entry with ``token_starts[i] >= 0``, the host caller MUST guarantee
+    ``0 <= token_starts[i]`` and ``token_starts[i] + 64 <= launch_rows.shape[0]`` (the kernel
+    intentionally omits a ``rows`` scalar to keep the identical 2-scalar ABI across GQA and MLA).
+
     ABI::
 
         launch_rows   bf16  [rows,512]                  in
         cache         u8    [pages,page_stride_bytes]   inout
-        token_starts  i32   [count]                     in  (<0 skips)
+        token_starts  i32   [count]                     in  (<0 skips; caller guarantees start+64 <= rows)
         page_ids      i32   [count]                     in  (<0 or >=num_pages skips)
         num_pages     int64 cache pool page count (bounds check: 0 <= page_id < num_pages)
-        count         int32 runtime number of pages to seal (0 is a safe no-op)
+        count         int32 runtime number of pages to seal (>=0; 0 is a safe no-op)
     """
     layout, page_layout = _resolve_mla_bms_layout(rope_fmt)
     kernel = _MlaBmsSealFromLaunchRowsAot(layout)
@@ -287,7 +309,13 @@ def compile_mla_bms_seal_from_launch_rows_aot(
         operands=(
             Operand("launch_rows", torch.bfloat16, f"[rows,{MLA_BMS_CHANNELS}]"),
             Operand("cache", torch.uint8, f"[pages,{page_layout.page_stride_bytes}]", "inout"),
-            Operand("token_starts", torch.int32, "[count]", align=4),
+            Operand(
+                "token_starts",
+                torch.int32,
+                "[count]",
+                align=4,
+                note="<0 skips; caller guarantees token_starts[i] + 64 <= launch_rows.shape[0]",
+            ),
             Operand("page_ids", torch.int32, "[count]", align=4),
         ),
         scalars=(
@@ -343,7 +371,13 @@ def compile_mla_bms_open_write_aot(
                 note="ignored when staging_slots[row] < 0",
             ),
             Operand("physical_slots", torch.int64, "[rows]", align=8),
-            Operand("staging_slots", torch.int32, "[rows]", align=4),
+            Operand(
+            "staging_slots",
+            torch.int32,
+            "[rows]",
+            align=4,
+            note="staging slot index per row (<0 skips staging; rows with kv slots[row] < 0 skip KV, staging, and launch_rows)",
+        ),
         ),
         scalars=(
             Scalar(

@@ -261,6 +261,11 @@ class GlmRankNormPackKV:
 
     * Writes the K1 open ``i4`` record at ``Int64(page) * page_stride_bytes + row * record_bytes``
       and zeroes all 4 ``sealkv_i4`` block headers on ``row == 0``.
+    * **Masked/padding rows (`slots[row] < 0`):** matching ``MlaBmsOpenWrite`` and all GQA BMS
+      writers, any row with ``slots[row] < 0`` skips ALL KV, ``staging``, and ``launch_rows``
+      writes because its in-page row index (``slots[row] % 64``) is undefined. Callers must
+      ensure every row with ``staging_slots[row] >= 0`` (or included in sealed ``launch_rows``)
+      has a valid ``slots[row] >= 0``.
     * **Review #1152 I1 page-crossing staging precondition:** within any single launch, all rows
       sharing a non-negative ``staging_slots[row] == s`` MUST belong to the same 64-token
       physical page (``slots[row] // 64``). The runtime must split any page-crossing chunk at
@@ -341,7 +346,7 @@ class GlmRankNormPackKV:
                     rows,
                     live_rows_ptr,
                     staging,
-                    staging_slots,
+                    cute.make_tensor(staging_slots, cute.make_layout((m,))),
                     launch_rows,
                     staging_slot_stride,
                     launch_rows_stride,
@@ -366,7 +371,7 @@ class GlmRankNormPackKV:
                q_resid: cute.Tensor, cache: cute.Pointer, rows: Int32,
                live_rows_ptr: cute.Pointer | None = None,
                staging: cute.Pointer | None = None,
-               staging_slots: cute.Pointer | None = None,
+               staging_slots: cute.Tensor | None = None,
                launch_rows: cute.Pointer | None = None,
                staging_slot_stride: Int64 | None = None,
                launch_rows_stride: Int64 | None = None):
@@ -471,9 +476,7 @@ class GlmRankNormPackKV:
                 v0 = _bf16(Float32(kv_norm[d0]) * _bf16(Float32(qkv[token, Int64(self.q_rank) + Int64(d0)]) * k_inv))
                 v1 = _bf16(Float32(kv_norm[d1]) * _bf16(Float32(qkv[token, Int64(self.q_rank) + Int64(d1)]) * k_inv))
                 if cutlass.const_expr(self.is_bms):
-                    stage_slot = Int64(
-                        cute.make_tensor(staging_slots, cute.make_layout((token + Int64(1),)))[token]
-                    )
+                    stage_slot = Int64(staging_slots[token])
                     packed_latent = pack_f32x2_to_bfloat2(v0, v1)
                     if stage_slot >= Int64(0):
                         stage_addr = (
