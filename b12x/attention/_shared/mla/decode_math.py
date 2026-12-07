@@ -984,10 +984,15 @@ def apply_int_pv(acc, meta, pbuf: Int32, ring_base: Int32, warp: Int32, lane: In
         s9, fz9 = _int_scale_zp_unpack(row_meta[3], i4=i4)
         if cutlass.const_expr(bms is not None):
             base, stride, slots0, slots32, record_bytes = bms
-            if cutlass.const_expr(ks % 2 == 0):
-                slots = slots32 if cutlass.const_expr(ks >= 2) else slots0
-                mean_scale, words = pv_header_words(base, stride, slots, warp, record_bytes)
-            mean_scales = [cute.arch.shuffle_sync(mean_scale, pos) for pos in sources]
+            slots = slots32 if cutlass.const_expr(ks >= 2) else slots0
+            # One 16-row tensor-core K-step leaves two lanes per candidate.
+            # Lanes [0,16) and [16,32) supply the low/high four column pairs.
+            owner = (lane & Int32(15)) + Int32((ks % 2) * 16)
+            slot = cute.arch.shuffle_sync(slots, owner)
+            mean_scale, words = pv_header_words(base, stride, slot, warp, lane >> Int32(4), record_bytes)
+            first = tid * Int32(2) + ((gid >> Int32(2)) * Int32(16))
+            mean_sources = (first, first + Int32(1), first + Int32(8), first + Int32(9))
+            mean_scales = [cute.arch.shuffle_sync(mean_scale, pos) for pos in mean_sources]
             scales = (s0, s1, s8, s9)
             all_sealed = ((mean_scales[0] != 0) & (mean_scales[1] != 0) &
                           (mean_scales[2] != 0) & (mean_scales[3] != 0))
@@ -1019,7 +1024,7 @@ def apply_int_pv(acc, meta, pbuf: Int32, ring_base: Int32, warp: Int32, lane: In
                 # This transposed B fragment holds four candidates at one output
                 # channel. An even/odd n8 tile pair shares the same four mean bytes.
                 if cutlass.const_expr(nt % 2 == 0):
-                    mean_bytes = [pv_mean_byte(words[nt], words[nt + 1], pos, gid) for pos in sources]
+                    mean_bytes = [pv_mean_byte(words[nt // 2], pos, gid) for pos in mean_sources]
                 orig = (b0, b0 >> Uint32(16), b1, b1 >> Uint32(16))
                 fragment = [
                     pv_element_bits(code >> Uint32(j * 8), row_meta[j], scales[j], mean_bytes[j],

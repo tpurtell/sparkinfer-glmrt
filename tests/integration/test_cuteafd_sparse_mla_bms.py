@@ -100,11 +100,16 @@ def test_sparse_inline_pv_transpose(capture, pages):
         words = headers[selected // 16, warp * 32:(warp + 1) * 32].contiguous().view(torch.int32)
         scales = headers[selected // 16, 256:258].contiguous().view(torch.float16).float().flatten()
         for ks in range(4):
+            # Each lane fetches one 32-bit word; the transpose selects a
+            # carrier lane for the candidate and the four-pair column half.
+            carriers = (ks // 2) * 32 + (ks % 2) * 16 + lane % 16
             src = (ks // 2) * 32 + (ks % 2) * 16 + (lane % 4) * 2
             candidates = src[:, None] + torch.tensor([0, 1, 8, 9])
             gid = lane // 4
             for nt in range(8):
-                word = words[candidates, (2 * (nt // 2) + gid // 4)[:, None]]
+                fetched = words[carriers, 2 * (nt // 2) + lane // 16]
+                first = 2 * (lane % 4) + 16 * (gid // 4)
+                word = fetched[first[:, None] + torch.tensor([0, 1, 8, 9])]
                 nibble = (word >> ((gid % 4) * 8 + (nt % 2) * 4)[:, None]) & 15
                 got = ((nibble ^ 8) - 8).float() * scales[candidates]
                 dim = warp * 64 + 16 * (nt // 2) + 2 * gid + nt % 2
