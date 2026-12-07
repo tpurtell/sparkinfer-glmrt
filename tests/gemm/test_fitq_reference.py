@@ -1,0 +1,98 @@
+"""CPU gates of the MC-FITQ oracle against the FITQ format's published vectors."""
+import numpy as np
+import pytest
+import torch
+
+from tests._reference import fitq_trellis as ref
+
+# FORMAT.md section 6.8 (CC BY 4.0): xorshift32 stream words, first values, sums.
+VECTORS = {
+    "fitq_t4": dict(
+        q=[32, 31, 20, 36, 16, 31, 45, 43, 21, 28, 22, 14, 34, 26, 31, 39,
+           36, 29, 31, 33, 37, 17, 30, 40, 17, 39, 31, 23, 26, 39, 26, 25,
+           25, 39, 42, 34, 14, 12, 24, 22, 22, 26, 25, 23, 48, 36, 36, 47,
+           17, 25, 20, 27, 18, 30, 11, 20, 31, 52, 29, 33, 36, 39, 31, 13],
+        total=7444, check=0x000E8E63,
+        w=[0x3E0F8FFF, 0x3DCD16DA, 0xBEAE536D, 0x3E99D124, 0xBF002E49, 0x3DCD16DA, 0x3F2932DA, 0x3F14B092]),
+    "fitq_t6": dict(
+        q=[102, 110, 116, 167, 91, 120, 156, 160, 107, 121, 118, 98, 131, 118, 119, 150,
+           155, 77, 98, 121, 136, 92, 124, 154, 64, 154, 120, 60, 99, 169, 108, 64,
+           129, 150, 148, 127, 57, 81, 111, 78, 130, 140, 109, 90, 153, 133, 138, 182,
+           104, 113, 113, 135, 56, 94, 73, 86, 111, 187, 149, 177, 118, 138, 88, 72],
+        total=29236, check=0x0038D490,
+        w=[0xBE03C81C, 0xBCFB0341, 0x3D2FB57B, 0x3F2B009E, 0xBE86EB59, 0x3DBC4270, 0x3F087CF8, 0x3F1509EF]),
+}
+
+
+def _xorshift_words(count):
+    x, out = 0x12345678, []
+    for _ in range(count):
+        x ^= (x << 13) & 0xFFFFFFFF
+        x ^= x >> 17
+        x ^= (x << 5) & 0xFFFFFFFF
+        out.append(x)
+    return out
+
+
+def _interleave(words, codebook):
+    """FITQ ``C`` then ``F`` word order to the MC tile order."""
+    coarse, fine = words[:16], words[16:]
+    per = len(fine) // 16
+    tile = []
+    for j in range(16):
+        tile.append(coarse[j])
+        tile.extend(fine[per * j:per * j + per])
+    return np.array(tile, dtype="<u4").tobytes()
+
+
+@pytest.mark.parametrize("codebook", ["fitq_t4", "fitq_t6"])
+def test_split_trellis_matches_format_vectors(codebook):
+    vector = VECTORS[codebook]
+    data = _interleave(_xorshift_words(8 * ref.BITS[codebook]), codebook)
+    q = ref.decode_codes(data, codebook)[0]
+    assert q[:64].tolist() == vector["q"]
+    assert int(q.sum()) == vector["total"]
+    assert int((q * torch.arange(1, 257)).sum()) & 0xFFFFFFFF == vector["check"]
+    srow = torch.tensor([0x3555], dtype=torch.int16).view(torch.float16)
+    weight = ref.format_weight(q[:8], srow.expand(8), codebook)
+    assert (weight.view(torch.int32).to(torch.int64) & 0xFFFFFFFF).tolist() == vector["w"]
+    # Both orders round twice, so the engine's folded scale is within two FP32 ulps.
+    fragments = ref.engine_fragments(data, codebook)[0].to(torch.float32)
+    engine = fragments * ref.engine_scale(srow, codebook)
+    exact = ref.format_weight(q, srow.expand(256), codebook)
+    assert (engine.view(torch.int32) - exact.view(torch.int32)).abs().max() <= 2
+
+
+@pytest.mark.parametrize("codebook", ["fitq_t4", "fitq_t6"])
+def test_all_zero_stream_decodes_to_zero_codes(codebook):
+    assert not ref.decode_codes(bytes(32 * ref.BITS[codebook]), codebook).any()
+
+
+def test_plain8_is_the_tile_bytes():
+    data = bytes(range(256))
+    assert ref.decode_codes(data, "fitq_plain8")[0].tolist() == list(range(256))
+    assert ref.engine_fragments(data, "fitq_plain8")[0].tolist() == [u - 128 for u in range(256)]
+
+
+def test_value_order_is_the_tensor_core_order():
+    matrix = ref.tile_matrix(torch.arange(256).reshape(1, 256))[0]
+    for lane in range(32):
+        r, c = 2 * (lane % 4), lane // 4
+        positions = ((r, c), (r+1, c), (r+8, c), (r+9, c), (r, c+8), (r+1, c+8), (r+8, c+8), (r+9, c+8))
+        assert [int(matrix[row, col]) for row, col in positions] == list(range(8 * lane, 8 * lane + 8))
+
+
+@pytest.mark.parametrize("bits,codebook", [(4, "fitq_t6"), (6, "fitq_plain8"), (8, "fitq_t4"), (5, "fitq_t4")])
+def test_geometry_rejects_mismatched_fitq_bitrate(bits, codebook):
+    pytest.importorskip("cutlass")
+    from b12x.integration.cuteafd.trellis_linear import geometry
+    with pytest.raises(ValueError):
+        geometry(1152, 256, bits=bits, codebook=codebook)
+
+
+@pytest.mark.parametrize("codebook", ["fitq", "fitq_t5", "FITQ_T4", "t4"])
+def test_geometry_rejects_unknown_fitq_codebook(codebook):
+    pytest.importorskip("cutlass")
+    from b12x.integration.cuteafd.trellis_linear import geometry
+    with pytest.raises(ValueError):
+        geometry(1152, 256, bits=4, codebook=codebook)

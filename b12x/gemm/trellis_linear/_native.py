@@ -28,6 +28,10 @@ from b12x._lib.intrinsics import (
     trellis_align_stream_u32x2, u32_as_f32,
 )
 from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
+from ._fitq import (
+    FITQ_CODEBOOKS, FITQ_PLAIN8, fitq_lane_words, fitq_plain8_to_half2x4, fitq_split_to_half2x4,
+    fitq_t4_own_word_to_half2x4, fitq_t6_pair_words_to_half2x4, is_fitq,
+)
 from b12x.moe._shared.kernels.w4a16.exlr8 import _e4m3_round_half2, _side_value
 from b12x.moe._shared.kernels.w4a16.mixed_trellis_ws import (
     _cp_async_mbar_arrive_noinc,
@@ -69,8 +73,8 @@ def live_rows_unsupported(g):
     from ._glmf_k8 import is_glmf_k8_mcg
     if g.get("groups", 1) != 1 and g.get("sharded_side", 1) != 1:
         return "grouped live trellis decode requires sharded_side == 1"
-    if g["codebook"] not in ("mcg", "mul1"):
-        return "live trellis decode requires the mcg or mul1 codebook"
+    if g["codebook"] not in ("mcg", "mul1", *FITQ_CODEBOOKS):
+        return "live trellis decode requires the mcg, mul1 or a fitq codebook"
     if g["max_rows"] > LIVE_DECODE_MAX_ROWS:
         return f"live trellis decode supports max_rows <= {LIVE_DECODE_MAX_ROWS}"
     if g.get("compact_head_shard") or (
@@ -248,6 +252,9 @@ def decode_route_thresholds(g):
     bits, k, n, splits = (g[key] for key in ("bits", "input_features", "output_features", "splits"))
     if g.get("groups", 1) == 4:
         edges = [] if bits < 5 else [_GROUPED_DECODE_ROWS, _GROUPED_WIDE2_ROWS, 48]
+    elif is_fitq(g["codebook"]):
+        # FitqTrellisLinear decodes through the base multiply / multiply_wide routes.
+        edges = [] if bits < 5 else [_K6_DECODE_ROWS, 32, 48]
     elif bits == 6:
         folded = k & (k - 1) != 0 and ((2 < splits <= 6 and n <= 4096) or (2 < splits <= 8 and n <= 1536))
         narrow = False
@@ -942,6 +949,8 @@ def _k8_shfl_prev_pure(u1: Uint32, prev_lane: Int32, *, loc=None, ip=None) -> Ui
 def _dequant_k8_words_to_half2x4(
     z0: Uint32, u0: Uint32, u1: Uint32, mul1: bool = False, *, loc=None, ip=None
 ):
+    if is_fitq(mul1):
+        return fitq_plain8_to_half2x4(u0, u1, loc=loc, ip=ip)
     lines = [
         "shf.r.wrap.b32 w0, $5, $4, 24; and.b32 w0, w0, 0xffff;",
         "shr.u32 w1, $5, 16;",
@@ -1060,10 +1069,25 @@ def decode_tile_k8(address: Int64, tile: Int32, lane: Int32,
 
 
 @cute.jit
+def _decode_fitq_from_base(base: Int64, lane: Int32, kind: cutlass.Constexpr, policy):
+    """One lane of a FITQ tile as exact integer FP16 fragments (see ``_fitq``)."""
+    if cutlass.const_expr(kind == FITQ_PLAIN8):
+        u0, u1 = _load_word_v2(base + lane.to(Int64) * Int64(8), policy)
+        return fitq_plain8_to_half2x4(u0, u1)
+    ic, ip, il = fitq_lane_words(lane, kind)
+    coarse = _load_word(base + ic.to(Int64) * Int64(4), policy)
+    previous = _load_word(base + ip.to(Int64) * Int64(4), policy)
+    fine = _load_word(base + il.to(Int64) * Int64(4), policy)
+    return fitq_split_to_half2x4(coarse, previous, fine, lane & Int32(1), kind)
+
+
+@cute.jit
 def decode_tile_raw(address: Int64, tile: Int32, lane: Int32,
                     bits: cutlass.Constexpr, mul1: cutlass.Constexpr = False, policy=None):
     """Decode exact FP16 weights, retaining the caller's L2 payload policy."""
     base = address + tile.to(Int64) * Int64(32 * bits)
+    if cutlass.const_expr(is_fitq(mul1)):
+        return _decode_fitq_from_base(base, lane, mul1, policy)
 
     if cutlass.const_expr(bits == 4):
         b = _load_word(base + lane.to(Int64) * Int64(4), policy)
@@ -1123,6 +1147,10 @@ def decode_tile_from_base(base: Int64, lane: Int32,
                           mul1: cutlass.Constexpr = False, policy=None,
                           lane_preadded: cutlass.Constexpr = False):
     """One warp's 16x16 trellis tile from a pre-computed 64-bit tile base pointer."""
+    if cutlass.const_expr(is_fitq(mul1)):
+        if cutlass.const_expr(lane_preadded):
+            base = base - lane.to(Int64) * Int64(bits)
+        return _decode_fitq_from_base(base, lane, mul1, policy)
     if cutlass.const_expr(bits == 8):
         addr = base if cutlass.const_expr(lane_preadded) else base + lane.to(Int64) * Int64(8)
         u0, u1 = _load_word_v2(addr, policy)
@@ -1197,6 +1225,9 @@ class NativeTrellisLinear:
         self.k, self.n = g["input_features"], g["output_features"]
         self.bits, self.e4m3 = g["bits"], g["codebook"] == "e4m3"
         self.mul1 = g["codebook"] == "mul1"
+        # Decode selector of the FITQ-capable routes: the fitq id, else the mul1 flag.
+        self.fitq = g["codebook"] if is_fitq(g["codebook"]) else None
+        self.codec = self.fitq or self.mul1
         self.input_bf16 = g.get("input_dtype", "f16") == "bf16"
         self.decode_rows = decode_rows(g)
         from ._glmf_k8 import GlmfK8Decode, is_glmf_k8_mcg
@@ -2383,9 +2414,9 @@ class NativeTrellisLinear:
                             if cutlass.const_expr(self.input_units):
                                 tile = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + Int32(k16 * 8) + warp * Int32(2) + Int32(n16)
                             if cutlass.const_expr(self.bits == 8 and use_k8_shfl):
-                                b0, b1, b2, b3 = decode_tile_k8(payload.iterator.toint(), tile, lane, self.e4m3, self.mul1, policy)
+                                b0, b1, b2, b3 = decode_tile_k8(payload.iterator.toint(), tile, lane, self.e4m3, self.codec, policy)
                             else:
-                                b0, b1, b2, b3 = decode_tile(payload.iterator.toint(), tile, lane, self.bits, self.e4m3, self.mul1, policy)
+                                b0, b1, b2, b3 = decode_tile(payload.iterator.toint(), tile, lane, self.bits, self.e4m3, self.codec, policy)
                             d0, d1, d2, d3 = self.mma(
                                 acc[2*n16, 0], acc[2*n16, 1], acc[2*n16, 2], acc[2*n16, 3],
                                 a0, a1, a2, a3, b0, b1)
@@ -2475,7 +2506,7 @@ class NativeTrellisLinear:
                                 tile = nb * Int32(self.k // 16 * 8) + (kb * Int32(8) + Int32(k16)) * Int32(8) + warp * Int32(2) + Int32(n16)
                                 if cutlass.const_expr(self.input_units):
                                     tile = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + Int32(k16 * 8) + warp * Int32(2) + Int32(n16)
-                                b0, b1, b2, b3 = decode_tile(payload.iterator.toint(), tile, lane, self.bits, self.e4m3, self.mul1, policy)
+                                b0, b1, b2, b3 = decode_tile(payload.iterator.toint(), tile, lane, self.bits, self.e4m3, self.codec, policy)
                                 for mb in cutlass.range_constexpr(active):
                                     d0, d1, d2, d3 = self.mma(
                                         acc[mb, 2 * n16, 0], acc[mb, 2 * n16, 1], acc[mb, 2 * n16, 2], acc[mb, 2 * n16, 3],
@@ -2499,7 +2530,7 @@ class NativeTrellisLinear:
                                 tile = nb * Int32(self.k // 16 * 8) + (kb * Int32(8) + Int32(k16)) * Int32(8) + warp * Int32(2) + Int32(n16)
                                 if cutlass.const_expr(self.input_units):
                                     tile = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + Int32(k16 * 8) + warp * Int32(2) + Int32(n16)
-                                b0, b1, b2, b3 = decode_tile(payload.iterator.toint(), tile, lane, self.bits, self.e4m3, self.mul1, policy)
+                                b0, b1, b2, b3 = decode_tile(payload.iterator.toint(), tile, lane, self.bits, self.e4m3, self.codec, policy)
                                 for mb in cutlass.range_constexpr(active):
                                     a0 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16) * 16))
                                     a1 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16 + 8) * 16))
@@ -2529,7 +2560,7 @@ class NativeTrellisLinear:
                                     tile = nb * Int32(self.k // 16 * 8) + (kb * Int32(8) + k16) * Int32(8) + warp * Int32(2) + Int32(n16)
                                     if cutlass.const_expr(self.input_units):
                                         tile = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + k16 * Int32(8) + warp * Int32(2) + Int32(n16)
-                                    b0, b1, b2, b3 = decode_tile(payload.iterator.toint(), tile, lane, self.bits, self.e4m3, self.mul1, policy)
+                                    b0, b1, b2, b3 = decode_tile(payload.iterator.toint(), tile, lane, self.bits, self.e4m3, self.codec, policy)
                                     for mb in cutlass.range_constexpr(active):
                                         a0 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16) * 16))
                                         a1 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16 + 8) * 16))
@@ -2649,7 +2680,9 @@ class NativeTrellisLinear:
                     b = w_s0[k16_in_64, 0]
                     a = cute.arch.shuffle_sync(b, prev_lane)
                     wa, wb = b, (a << Uint32(16)) | (b >> Uint32(16))
-                    if cutlass.const_expr(self.mul1):
+                    if cutlass.const_expr(self.fitq is not None):
+                        b0, b1, b2, b3 = fitq_t4_own_word_to_half2x4(b, lane)
+                    elif cutlass.const_expr(self.mul1):
                         b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(wa, wb, 4)
                     else:
                         b0, b1, b2, b3 = packed_dequant_trellis_to_half2x4(wa, wb, 4)
@@ -2698,7 +2731,9 @@ class NativeTrellisLinear:
                     b = w_s1[k16_in_64, 0]
                     a = cute.arch.shuffle_sync(b, prev_lane)
                     wa, wb = b, (a << Uint32(16)) | (b >> Uint32(16))
-                    if cutlass.const_expr(self.mul1):
+                    if cutlass.const_expr(self.fitq is not None):
+                        b0, b1, b2, b3 = fitq_t4_own_word_to_half2x4(b, lane)
+                    elif cutlass.const_expr(self.mul1):
                         b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(wa, wb, 4)
                     else:
                         b0, b1, b2, b3 = packed_dequant_trellis_to_half2x4(wa, wb, 4)
@@ -3897,7 +3932,7 @@ class NativeTrellisLinear:
                             tile = nb * Int32(self.k // 16 * 8) + (kb * Int32(8) + Int32(k16)) * Int32(8) + warp * Int32(2) + Int32(n16)
                             if cutlass.const_expr(self.input_units):
                                 tile = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + Int32(k16 * 8) + warp * Int32(2) + Int32(n16)
-                            b0, b1, b2, b3 = decode_tile(payload_ptr, tile, lane, self.bits, self.e4m3, self.mul1, policy)
+                            b0, b1, b2, b3 = decode_tile(payload_ptr, tile, lane, self.bits, self.e4m3, self.codec, policy)
                             d0, d1, d2, d3 = self.mma(
                                 acc[2*n16, 0], acc[2*n16, 1], acc[2*n16, 2], acc[2*n16, 3],
                                 a0, a1, a2, a3, b0, b1)
@@ -4001,11 +4036,11 @@ class NativeTrellisLinear:
                                     if cutlass.const_expr(self.bits == 6):
                                         b0, b1, b2, b3 = _decode_k6_pair_shfl(
                                             w_kb, (k16 * 8 + n16) * 192, prev_lane, shift,
-                                            self.e4m3, self.mul1, self.input_bf16, policy)
+                                            self.e4m3, self.codec, self.input_bf16, policy)
                                     else:
                                         u0, u1 = _ld_l2_v2_off_pf(w_kb, (k16 * 8 + n16) * 256, policy)
                                         b0, b1, b2, b3 = _decode_k8_words_shfl(
-                                            u0, u1, prev_lane, self.e4m3, self.mul1, self.input_bf16)
+                                            u0, u1, prev_lane, self.e4m3, self.codec, self.input_bf16)
                                     for mb in cutlass.range_constexpr(active):
                                         a0 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16) * 16))
                                         a1 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16 + 8) * 16))
@@ -4027,11 +4062,11 @@ class NativeTrellisLinear:
                                         if cutlass.const_expr(self.bits == 6):
                                             b0, b1, b2, b3 = _decode_k6_pair_shfl(
                                                 w_ko, ki * 8 * 192, prev_lane, shift,
-                                                self.e4m3, self.mul1, self.input_bf16, policy)
+                                                self.e4m3, self.codec, self.input_bf16, policy)
                                         else:
                                             u0, u1 = _ld_l2_v2_off_pf(w_ko, ki * 2048, policy)
                                             b0, b1, b2, b3 = _decode_k8_words_shfl(
-                                                u0, u1, prev_lane, self.e4m3, self.mul1, self.input_bf16)
+                                                u0, u1, prev_lane, self.e4m3, self.codec, self.input_bf16)
                                         for mb in cutlass.range_constexpr(active):
                                             a0 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16) * 16))
                                             a1 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16 + 8) * 16))
@@ -4058,7 +4093,7 @@ class NativeTrellisLinear:
                                     tile = nb * Int32(self.k // 16 * 8) + (kb * Int32(8) + Int32(k16)) * Int32(8) + warp * Int32(2) + Int32(n16)
                                     if cutlass.const_expr(self.input_units):
                                         tile = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + Int32(k16 * 8) + warp * Int32(2) + Int32(n16)
-                                    b0, b1, b2, b3 = decode_tile(payload_ptr, tile, lane, self.bits, self.e4m3, self.mul1, policy)
+                                    b0, b1, b2, b3 = decode_tile(payload_ptr, tile, lane, self.bits, self.e4m3, self.codec, policy)
                                     for mb in cutlass.range_constexpr(active):
                                         a0 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16) * 16))
                                         a1 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16 + 8) * 16))
@@ -4080,7 +4115,7 @@ class NativeTrellisLinear:
                                         tile = nb * Int32(self.k // 16 * 8) + (kb * Int32(8) + k16) * Int32(8) + warp * Int32(2) + Int32(n16)
                                         if cutlass.const_expr(self.input_units):
                                             tile = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + k16 * Int32(8) + warp * Int32(2) + Int32(n16)
-                                        b0, b1, b2, b3 = decode_tile(payload_ptr, tile, lane, self.bits, self.e4m3, self.mul1, policy)
+                                        b0, b1, b2, b3 = decode_tile(payload_ptr, tile, lane, self.bits, self.e4m3, self.codec, policy)
                                         for mb in cutlass.range_constexpr(active):
                                             a0 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16) * 16))
                                             a1 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16 + 8) * 16))
@@ -4467,7 +4502,9 @@ class NativeTrellisLinear:
             _cp_async_commit()
             for k16_in_64 in cutlass.range_constexpr(4):
                 wa, wb = _k6_align_shfl(w_s0[k16_in_64, 0], w_s0[k16_in_64, 1], prev_lane, shift)
-                if cutlass.const_expr(self.mul1):
+                if cutlass.const_expr(self.fitq is not None):
+                    b0, b1, b2, b3 = fitq_t6_pair_words_to_half2x4(w_s0[k16_in_64, 0], w_s0[k16_in_64, 1], lane)
+                elif cutlass.const_expr(self.mul1):
                     b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(wa, wb, 6)
                 else:
                     b0, b1, b2, b3 = packed_dequant_trellis_stream_to_half2x4(wa, wb, 6)
@@ -4499,7 +4536,9 @@ class NativeTrellisLinear:
             x_cur = x_cur + Int64(256)
             for k16_in_64 in cutlass.range_constexpr(4):
                 wa, wb = _k6_align_shfl(w_s1[k16_in_64, 0], w_s1[k16_in_64, 1], prev_lane, shift)
-                if cutlass.const_expr(self.mul1):
+                if cutlass.const_expr(self.fitq is not None):
+                    b0, b1, b2, b3 = fitq_t6_pair_words_to_half2x4(w_s1[k16_in_64, 0], w_s1[k16_in_64, 1], lane)
+                elif cutlass.const_expr(self.mul1):
                     b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(wa, wb, 6)
                 else:
                     b0, b1, b2, b3 = packed_dequant_trellis_stream_to_half2x4(wa, wb, 6)
@@ -4581,7 +4620,7 @@ class NativeTrellisLinear:
             for k16_in_64 in cutlass.range_constexpr(4):
                 z0 = _k8_shfl_prev(w_s0[k16_in_64, 1], prev_lane)
                 b0, b1, b2, b3 = _dequant_k8_words_to_half2x4(
-                    z0, w_s0[k16_in_64, 0], w_s0[k16_in_64, 1], self.mul1)
+                    z0, w_s0[k16_in_64, 0], w_s0[k16_in_64, 1], self.codec)
                 if cutlass.const_expr(self.e4m3):
                     e01 = _f16x2x2_to_e4m3x4(b0, b1)
                     e23 = _f16x2x2_to_e4m3x4(b2, b3)
@@ -4610,7 +4649,7 @@ class NativeTrellisLinear:
             for k16_in_64 in cutlass.range_constexpr(4):
                 z0 = _k8_shfl_prev(w_s1[k16_in_64, 1], prev_lane)
                 b0, b1, b2, b3 = _dequant_k8_words_to_half2x4(
-                    z0, w_s1[k16_in_64, 0], w_s1[k16_in_64, 1], self.mul1)
+                    z0, w_s1[k16_in_64, 0], w_s1[k16_in_64, 1], self.codec)
                 if cutlass.const_expr(self.e4m3):
                     e01 = _f16x2x2_to_e4m3x4(b0, b1)
                     e23 = _f16x2x2_to_e4m3x4(b2, b3)
@@ -7173,7 +7212,9 @@ def _decode_k6_pair_shfl(
     w0 = _ld_l2_off_pure(w_kb, offset, policy)
     w1 = _ld_l2_off_pure(w_kb, offset + 4, policy)
     wa, wb = _k6_align_shfl(w0, w1, prev_lane, shift)
-    if cutlass.const_expr(mul1):
+    if cutlass.const_expr(is_fitq(mul1)):
+        b0, b1, b2, b3 = fitq_t6_pair_words_to_half2x4(w0, w1, (prev_lane + Int32(1)) & Int32(31))
+    elif cutlass.const_expr(mul1):
         b0, b1, b2, b3 = packed_dequant_trellis_mul1_to_half2x4(wa, wb, 6)
     else:
         b0, b1, b2, b3 = packed_dequant_trellis_stream_to_half2x4(wa, wb, 6)
