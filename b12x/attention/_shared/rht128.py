@@ -78,7 +78,6 @@ from b12x._lib.intrinsics import (
     u32_as_f32,
 )
 from b12x._lib.program_cache import register_program_cache
-from b12x._lib.utils import current_cuda_stream
 
 RHT_BLOCK = 128
 RHT_LAYOUT_VERSION = 1
@@ -498,8 +497,11 @@ def rht128_cache_size() -> int:
 
 
 def _byte_view(tensor: torch.Tensor) -> cute.Tensor:
+    # Loads and stores are explicit PTX on Int64 addresses; _validate_io
+    # checks the alignment each layout's vector width needs, so the DSL
+    # pointer only claims byte alignment (a legal 2/4/8 B slice stays legal).
     base = torch.as_strided(tensor.view(torch.uint8), size=(1,), stride=(1,))
-    converted = from_dlpack(base, assumed_align=16)
+    converted = from_dlpack(base, assumed_align=1)
     converted.element_type = cutlass.Uint8
     return converted.mark_layout_dynamic(leading_dim=0)
 
@@ -529,7 +531,8 @@ def _validate_io(t: torch.Tensor, name: str, layout: str) -> str:
     return _IO_DTYPES[t.dtype]
 
 
-def _launch_args(x, out, sign_words, mode, layout):
+def _validate(x, out, sign_words, mode, layout):
+    """Check every argument (also for zero tokens) and return the 3D views."""
     if mode not in RHT_MODES:
         raise ValueError(f"mode must be one of {RHT_MODES}, got {mode!r}")
     if layout not in RHT_LAYOUTS:
@@ -547,33 +550,31 @@ def _launch_args(x, out, sign_words, mode, layout):
     if (sign_words.dtype != torch.int32 or sign_words.dim() != 1 or not sign_words.is_contiguous()
             or sign_words.numel() != head_dim // 32 or sign_words.device != x3.device):
         raise ValueError(f"sign_words must be contiguous int32 [{head_dim // 32}] on {x3.device}")
+    key = ("rht128", x3.device.index, head_dim, in_dtype, out_dtype, mode, layout)
+    return x3, out3, key
+
+
+def _launch_args(x3, out3, sign_words):
+    """Launch arguments; call inside ``torch.cuda.device(x3.device)``."""
     words = from_dlpack(sign_words, assumed_align=4)
     words.element_type = cutlass.Int32
     words = words.mark_layout_dynamic(leading_dim=0)
     in_elem = x3.element_size()
     out_elem = out3.element_size()
-    args = (
+    return (
         _byte_view(x3), _byte_view(out3), words,
         Int32(int(x3.shape[0])), Int32(int(x3.shape[1])),
         Int64(int(x3.stride(0)) * in_elem), Int64(int(x3.stride(1)) * in_elem),
         Int64(int(out3.stride(0)) * out_elem), Int64(int(out3.stride(1)) * out_elem),
-        current_cuda_stream(),
+        cuda.CUstream(torch.cuda.current_stream(x3.device).cuda_stream),
     )
-    key = ("rht128", x3.device.index, head_dim, in_dtype, out_dtype, mode, layout)
-    return key, head_dim, in_dtype, out_dtype, args
 
 
-def compile_rht128_transform(x: torch.Tensor, out: torch.Tensor, sign_words: torch.Tensor, *,
-                             mode: str = "forward", layout: str = "contig4") -> object:
-    """Compile (or fetch) the standalone kernel; call before CUDA graph capture.
-
-    The key holds only static geometry (head dim, dtypes, mode, layout,
-    device); token and head counts and strides are runtime launch scalars.
-    """
-    key, head_dim, in_dtype, out_dtype, args = _launch_args(x, out, sign_words, mode, layout)
+def _compile(x3, out3, sign_words, key, mode, layout):
     with _LOCK:
         compiled = _CACHE.get(key)
     if compiled is None:
+        _, _, head_dim, in_dtype, out_dtype, _, _ = key
         kernel = _Rht128Kernel(head_dim=head_dim, in_dtype=in_dtype, out_dtype=out_dtype,
                                mode=mode, layout=layout)
         spec = KernelCompileSpec.from_fields(
@@ -585,10 +586,25 @@ def compile_rht128_transform(x: torch.Tensor, out: torch.Tensor, sign_words: tor
             key_field("mode", mode),
             key_field("layout", layout),
         )
-        compiled = compile_cute(kernel, *args, compile_spec=spec)
+        compiled = compile_cute(kernel, *_launch_args(x3, out3, sign_words), compile_spec=spec)
         with _LOCK:
             _CACHE[key] = compiled
     return compiled
+
+
+def compile_rht128_transform(x: torch.Tensor, out: torch.Tensor, sign_words: torch.Tensor, *,
+                             mode: str = "forward", layout: str = "contig4") -> object:
+    """Compile (or fetch) the standalone kernel; call before CUDA graph capture.
+
+    The key holds only static geometry (head dim, dtypes, mode, layout,
+    device); token and head counts and strides are runtime launch scalars.
+    Compiles on ``x``'s device whatever device is current.
+    """
+    x3, out3, key = _validate(x, out, sign_words, mode, layout)
+    if x3.numel() == 0:
+        raise ValueError("compile_rht128_transform needs at least one token")
+    with torch.cuda.device(x3.device):
+        return _compile(x3, out3, sign_words, key, mode, layout)
 
 
 def rht128_transform(x: torch.Tensor, out: torch.Tensor, sign_words: torch.Tensor, *,
@@ -597,20 +613,22 @@ def rht128_transform(x: torch.Tensor, out: torch.Tensor, sign_words: torch.Tenso
     of the last dim of ``x`` (``[tokens, D]`` or ``[tokens, heads, D]``, BF16
     or FP32, arbitrary token/head strides) into ``out`` (same shape, BF16 or
     FP32; ``out`` may alias ``x``). ``mode="identity"`` copies (benchmark
-    baseline). ``layout`` picks the lane layout of the device functions."""
-    if x.numel() == 0:
+    baseline). ``layout`` picks the lane layout of the device functions.
+    Launches on ``x``'s device and that device's current stream."""
+    x3, out3, key = _validate(x, out, sign_words, mode, layout)
+    if x3.numel() == 0:
         return out
-    key, _, _, _, args = _launch_args(x, out, sign_words, mode, layout)
-    with _LOCK:
-        compiled = _CACHE.get(key)
-    if compiled is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "RHT_128 compile miss during CUDA graph capture; "
-                "precompile with compile_rht128_transform before capture"
-            )
-        compiled = compile_rht128_transform(x, out, sign_words, mode=mode, layout=layout)
-    run_compiled(compiled, args)
+    with torch.cuda.device(x3.device):
+        with _LOCK:
+            compiled = _CACHE.get(key)
+        if compiled is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "RHT_128 compile miss during CUDA graph capture; "
+                    "precompile with compile_rht128_transform before capture"
+                )
+            compiled = _compile(x3, out3, sign_words, key, mode, layout)
+        run_compiled(compiled, _launch_args(x3, out3, sign_words))
     return out
 
 

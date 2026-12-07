@@ -344,6 +344,106 @@ def test_launcher_validation() -> None:
         rht128_transform(misaligned, torch.empty_like(x), words)
 
 
+@pytest.mark.parametrize("layout,offset_elems", [("contig4", 4), ("pairs64", 2), ("strided32", 1)])
+def test_minimally_aligned_bf16_slices(layout: str, offset_elems: int) -> None:
+    """Slices aligned only to the layout's vector width (8/4/2 B, not 16)."""
+    device = require_b12x()
+    signs, words = _signs_and_words(128, 3, "k", device)
+    tokens, heads = 9, 2
+    width = offset_elems + heads * 128 + 4  # row bytes stay a multiple of 8
+    buf = torch.randn(tokens, width, device=device).to(torch.bfloat16)
+    x = buf[:, offset_elems: offset_elems + heads * 128].view(tokens, heads, 128)
+    assert x.data_ptr() % 16 != 0 and x.data_ptr() % (2 * offset_elems) == 0
+    expected = rht128_fp32_emulate(x.cpu(), signs, layout=layout).to(torch.bfloat16)
+    rest = buf[:, :offset_elems].clone()
+    rht128_transform(x, x, words, layout=layout)
+    torch.cuda.synchronize(device)
+    assert torch.equal(x.cpu().view(torch.int16), expected.view(torch.int16))
+    assert torch.equal(buf[:, :offset_elems], rest)
+
+
+def test_zero_tokens_still_validates() -> None:
+    device = require_b12x()
+    _, words = _signs_and_words(128, 0, "k", device)
+    x = torch.empty(0, 2, 128, device=device)
+    out = torch.empty_like(x)
+    assert rht128_transform(x, out, words) is out
+    with pytest.raises(ValueError):
+        rht128_transform(x, out, words, mode="sideways")
+    with pytest.raises(ValueError):
+        rht128_transform(x, out, words, layout="diagonal")
+    with pytest.raises(ValueError):
+        rht128_transform(x, torch.empty(0, 2, 256, device=device), words)
+    with pytest.raises(ValueError):
+        rht128_transform(x, out, words.to(torch.int64))
+    with pytest.raises(TypeError):
+        rht128_transform(x, out.to(torch.float16), words)
+    with pytest.raises(ValueError):
+        rht128_transform(x, torch.empty(0, 2, 128), words)
+
+
+def test_launch_uses_tensor_device_context_and_stream(monkeypatch) -> None:
+    """Device and stream come from x, not from the current device (TP ranks)."""
+    import b12x.attention._shared.rht128 as rht
+
+    device = require_b12x()
+    _, words = _signs_and_words(128, 0, "k", device)
+    x = torch.randn(5, 3, 128, device=device)
+    out = torch.empty_like(x)
+    entered, streams, launches = [], [], []
+    real_device = torch.cuda.device
+    real_stream = torch.cuda.current_stream
+    real_run = rht.run_compiled
+
+    class _Device:
+        def __init__(self, dev):
+            self.inner = real_device(dev)
+            self.dev = torch.device(dev)
+
+        def __enter__(self):
+            entered.append(self.dev)
+            return self.inner.__enter__()
+
+        def __exit__(self, *exc):
+            entered.pop()
+            return self.inner.__exit__(*exc)
+
+    def _stream(dev=None):
+        streams.append(None if dev is None else torch.device(dev))
+        return real_stream(dev)
+
+    def _run(compiled, args):
+        launches.append(list(entered))
+        return real_run(compiled, args)
+
+    monkeypatch.setattr(torch.cuda, "device", _Device)
+    monkeypatch.setattr(torch.cuda, "current_stream", _stream)
+    monkeypatch.setattr(rht, "run_compiled", _run)
+    compile_rht128_transform(x, out, words)
+    rht128_transform(x, out, words)
+    torch.cuda.synchronize(device)
+    assert launches == [[x.device]]
+    assert streams and all(s == x.device for s in streams)
+
+
+def test_second_gpu_while_first_is_current() -> None:
+    require_b12x()
+    if torch.cuda.device_count() < 2:
+        pytest.skip("needs two GPUs")
+    dev1 = torch.device("cuda:1")
+    signs, words = _signs_and_words(128, 6, "k", dev1)
+    x = torch.randn(11, 4, 128, device=dev1).to(torch.bfloat16)
+    out = torch.empty_like(x)
+    with torch.cuda.device(0):
+        compile_rht128_transform(x, out, words)
+        side = torch.cuda.Stream(dev1)
+        with torch.cuda.stream(side):
+            rht128_transform(x, out, words)
+        side.synchronize()
+    assert torch.equal(out.cpu().view(torch.int16),
+                       rht128_fp32_emulate(x.cpu(), signs).to(torch.bfloat16).view(torch.int16))
+
+
 # =============================================================================
 # CUDA graphs and frozen kernel resolution
 # =============================================================================
