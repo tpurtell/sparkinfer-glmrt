@@ -69,7 +69,7 @@ def test_prepared_native_swiglu_eager_compile_and_capture(monkeypatch):
             graph.reset()
 
 
-def test_mhc_runtime_projection_splits_share_code_across_prepared_plans(monkeypatch):
+def test_mhc_prepared_projection_programs_shared_across_rows(monkeypatch):
     from b12x._lib import compiler
     from b12x.norm import mhc
     from b12x.norm.mhc import _impl as impl
@@ -140,15 +140,19 @@ def test_mhc_runtime_projection_splits_share_code_across_prepared_plans(monkeypa
     with PreparationSession(device=device, autotune=False, compile_workers=2) as session:
         session.prepare(requests)
         plans = {request.name: request.plan for request in requests}
-        projection, finalizers = set(), set()
-        for plan in plans.values():
+        # The TF32 projection is compiled per K split count (its program name
+        # carries _ks{k_splits}); row capacity must not add programs.
+        projection, finalizers = {1: set(), 16: set()}, {1: set(), 16: set()}
+        for name, plan in plans.items():
+            splits = int(name.rsplit("-s", 1)[1])
             for program in require_prepared(plan, "norm.mhc").launchers["partial"].__b12x_programs__:
                 if "mhc_prefill_tf32_project_tma_" in program.name:
-                    projection.add(program)
+                    projection[splits].add(program)
                 if "mhc_finalize_gram_" in program.name:
-                    finalizers.add(program)
-        assert len(projection) == 1
-        assert len(finalizers) == 2
+                    finalizers[splits].add(program)
+        for programs in (projection, finalizers):
+            assert all(len(shared) == 1 for shared in programs.values()), programs
+            assert programs[1].isdisjoint(programs[16]), programs
 
         def forbidden(*args, **kwargs):
             raise AssertionError("prepared runtime reached compiler or loader")
