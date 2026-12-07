@@ -23,7 +23,8 @@ from b12x._lib.intrinsics import (
     st_shared_u32,
     st_shared_v4_u32,
 )
-from b12x.attention._shared.mla.bms import mla_bms_header_ptr
+from b12x.attention._shared.mla.bms import MLA_BMS_SCALE_OFFSET, mla_bms_header_ptr
+from ._bms import sealkv_i4x8_to_f32x8, u4x16_asym_fma_to_bf16x2x8
 from b12x.attention._shared.kv_int_quant import (
     MlaRecordLayout,
     cvt_f16_bits_to_f32,
@@ -280,6 +281,8 @@ def issue_ds_mla_page_gather_pipelined(
     batch_r = cute.make_rmem_tensor((4,), Uint32)
 
     warp_source_base = Int64(0)
+    warp_physical = Int32(0)
+    warp_in_page = Int32(0)
     if cutlass.const_expr(
         page_size >= records_per_warp
         and page_size % records_per_warp == 0
@@ -296,6 +299,44 @@ def issue_ds_mla_page_gather_pipelined(
             warp_physical.to(Int64) * page_stride_bytes
             + warp_in_page.to(Int64) * record_stride_bytes_global,
         )
+
+    if cutlass.const_expr(bms):
+        bms_mu = cute.make_rmem_tensor((16,), Float32)
+        for m_i in cutlass.range_constexpr(16):
+            bms_mu[m_i] = Float32(0.0)
+        if warp_token_begin < token_end:
+            hdr_ptr = mla_bms_header_ptr(
+                get_ptr_as_int64(cache_bytes, Int64(0)),
+                warp_physical.to(Int64),
+                page_stride_bytes,
+                Int64(page_size),
+                record_stride_bytes_global,
+                warp_in_page >> Int32(4),
+            )
+            # Issue header scale + payload loads together BEFORE mbarrier_wait so
+            # DRAM latency overlaps completely with the math warps' previous chunk.
+            bms_scale_bits = ld_global_nc_u16(hdr_ptr + Int64(MLA_BMS_SCALE_OFFSET))
+            h0, h1 = ld_global_nc_v2_u32(hdr_ptr + (io_lane * Int32(8)).to(Int64))
+            if bms_scale_bits != Uint32(0):
+                bms_scale = cvt_f16_bits_to_f32(bms_scale_bits)
+                m0, m1, m2, m3, m4, m5, m6, m7 = sealkv_i4x8_to_f32x8(h0, bms_scale)
+                m8, m9, m10, m11, m12, m13, m14, m15 = sealkv_i4x8_to_f32x8(h1, bms_scale)
+                bms_mu[0] = m0
+                bms_mu[1] = m1
+                bms_mu[2] = m2
+                bms_mu[3] = m3
+                bms_mu[4] = m4
+                bms_mu[5] = m5
+                bms_mu[6] = m6
+                bms_mu[7] = m7
+                bms_mu[8] = m8
+                bms_mu[9] = m9
+                bms_mu[10] = m10
+                bms_mu[11] = m11
+                bms_mu[12] = m12
+                bms_mu[13] = m13
+                bms_mu[14] = m14
+                bms_mu[15] = m15
 
     for b in cutlass.range_constexpr(batches_per_warp):
         for sub in cutlass.range_constexpr(4):
@@ -411,11 +452,18 @@ def issue_int_mla_page_gather_pipelined(
     io_warps: cutlass.Constexpr,
     kv_layout: MlaRecordLayout,
     bms: cutlass.Constexpr = False,
-    bms_scales: Int32 = Int32(0),
 ):
     """Multi-warp vectorized i8/i4 MLA gather with K1 prmt-widen into BF16 SMEM."""
     records_per_warp: cutlass.Constexpr = candidates_per_chunk // io_warps
     batches_per_warp: cutlass.Constexpr = records_per_warp // 4
+    if cutlass.const_expr(bms):
+        if cutlass.const_expr(
+            kv_layout.content_fmt != "i4"
+            or page_size != 64
+            or 16 % records_per_warp != 0
+            or candidates_per_chunk % records_per_warp != 0
+        ):
+            raise ValueError("BMS fused gather requires 64-row i4 pages with <=16 records per IO warp")
 
     warp_entry_base = io_warp * Int32(records_per_warp)
     warp_token_begin = token_begin + warp_entry_base
@@ -444,6 +492,8 @@ def issue_int_mla_page_gather_pipelined(
     prefetch_r = cute.make_rmem_tensor((records_per_warp,), Uint32)
 
     warp_source_base = Int64(0)
+    warp_physical = Int32(0)
+    warp_in_page = Int32(0)
     if cutlass.const_expr(
         page_size >= records_per_warp
         and page_size % records_per_warp == 0
@@ -460,6 +510,44 @@ def issue_int_mla_page_gather_pipelined(
             warp_physical.to(Int64) * page_stride_bytes
             + warp_in_page.to(Int64) * record_stride_bytes_global,
         )
+
+    if cutlass.const_expr(bms):
+        bms_mu = cute.make_rmem_tensor((16,), Float32)
+        for m_i in cutlass.range_constexpr(16):
+            bms_mu[m_i] = Float32(0.0)
+        if warp_token_begin < token_end:
+            hdr_ptr = mla_bms_header_ptr(
+                get_ptr_as_int64(cache_bytes, Int64(0)),
+                warp_physical.to(Int64),
+                page_stride_bytes,
+                Int64(page_size),
+                record_stride_bytes_global,
+                warp_in_page >> Int32(4),
+            )
+            # Issue header scale + payload loads together BEFORE mbarrier_wait so
+            # DRAM latency overlaps completely with the math warps' previous chunk.
+            bms_scale_bits = ld_global_nc_u16(hdr_ptr + Int64(MLA_BMS_SCALE_OFFSET))
+            h0, h1 = ld_global_nc_v2_u32(hdr_ptr + (io_lane * Int32(8)).to(Int64))
+            if bms_scale_bits != Uint32(0):
+                bms_scale = cvt_f16_bits_to_f32(bms_scale_bits)
+                m0, m1, m2, m3, m4, m5, m6, m7 = sealkv_i4x8_to_f32x8(h0, bms_scale)
+                m8, m9, m10, m11, m12, m13, m14, m15 = sealkv_i4x8_to_f32x8(h1, bms_scale)
+                bms_mu[0] = m0
+                bms_mu[1] = m1
+                bms_mu[2] = m2
+                bms_mu[3] = m3
+                bms_mu[4] = m4
+                bms_mu[5] = m5
+                bms_mu[6] = m6
+                bms_mu[7] = m7
+                bms_mu[8] = m8
+                bms_mu[9] = m9
+                bms_mu[10] = m10
+                bms_mu[11] = m11
+                bms_mu[12] = m12
+                bms_mu[13] = m13
+                bms_mu[14] = m14
+                bms_mu[15] = m15
 
     for b in cutlass.range_constexpr(batches_per_warp):
         for sub in cutlass.range_constexpr(4):
@@ -501,7 +589,12 @@ def issue_int_mla_page_gather_pipelined(
                 w0, w1 = ld_global_nc_v2_u32(rec_src + lat_lane_off)
                 zp_byte = ld_global_nc_u8(rec_src + zp_lane_off)
                 zp = (zp_byte >> zp_nibble_shift) & Uint32(0xF)
-                o0, o1, o2, o3, o4, o5, o6, o7 = u4x16_asym_to_bf16x2x8(w0, w1, scale, zp)
+                if cutlass.const_expr(bms):
+                    o0, o1, o2, o3, o4, o5, o6, o7 = u4x16_asym_fma_to_bf16x2x8(
+                        w0, w1, scale, zp, bms_mu
+                    )
+                else:
+                    o0, o1, o2, o3, o4, o5, o6, o7 = u4x16_asym_to_bf16x2x8(w0, w1, scale, zp)
 
             r_val = Uint32(0)
             if cutlass.const_expr(kv_layout.rope_fmt == "bf16"):
@@ -527,29 +620,6 @@ def issue_int_mla_page_gather_pipelined(
             prefetch_r[r] = r_val
 
     cute.arch.mbarrier_wait(empty_mbar_ptr, phase=producer_phase)
-
-    if cutlass.const_expr(bms):
-        if io_warp < Int32(candidates_per_chunk // 16):
-            block_token = token_begin + io_warp * Int32(16)
-            scale = Float32(0)
-            lo, hi = Uint32(0), Uint32(0)
-            if block_token < token_end:
-                logical_page = block_token // Int32(page_size)
-                physical = Int64(page_table[row_table_offset + logical_page.to(Int64)])
-                in_page = block_token % Int32(page_size)
-                header = mla_bms_header_ptr(get_ptr_as_int64(cache_bytes, Int64(0)),
-                    physical, page_stride_bytes, Int64(page_size), record_stride_bytes_global,
-                    in_page // Int32(16))
-                lo, hi = ld_global_nc_v2_u32(header + io_lane.to(Int64) * Int64(8))
-                if io_lane == Int32(0):
-                    scale = cvt_f16_bits_to_f32(ld_global_nc_u16(header + Int64(256)))
-            if io_lane == Int32(0):
-                st_shared_f32(bms_scales + io_warp * Int32(4), scale)
-            row = io_warp * Int32(16) + io_lane // Int32(2)
-            pad = kv_dst_addr + row * Int32(record_stride_bytes) + Int32(record_stride_bytes - 16)
-            pad += (io_lane & Int32(1)) * Int32(8)
-            st_shared_u32(pad, lo)
-            st_shared_u32(pad + Int32(4), hi)
 
     for r in cutlass.range_constexpr(records_per_warp):
         dst = warp_dst_base + Int32(r * record_stride_bytes)

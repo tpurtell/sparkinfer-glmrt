@@ -1046,11 +1046,6 @@ class _LiveDenseMlaForwardKernel(DenseMlaForwardKernel):
         weight_scale_smem_addr = shared_ptr_to_u32(storage.weight_scale.data_ptr())
         weight_smem_addr = shared_ptr_to_u32(storage.weight.data_ptr())
         mbar_base = storage.mbar.data_ptr()
-        bms_scales = Int32(0)
-        if cutlass.const_expr(self.bms):
-            block_scales = smem.allocate_tensor(Float32,
-                cute.make_layout(self.kv_stages * (self.candidates_per_chunk // 16)))
-            bms_scales = shared_ptr_to_u32(block_scales.iterator)
 
         if tid == Int32(0):
             for stage in cutlass.range_constexpr(self.kv_stages):
@@ -1126,7 +1121,6 @@ class _LiveDenseMlaForwardKernel(DenseMlaForwardKernel):
                         candidates_per_chunk=self.candidates_per_chunk,
                         io_warps=self.io_warps,
                         kv_layout=self.kv_record_layout, bms=self.bms,
-                        bms_scales=bms_scales + buffer * Int32(self.candidates_per_chunk // 16 * 4),
                     )
                 else:
                     cute.arch.mbarrier_wait(
@@ -1211,7 +1205,6 @@ class _LiveDenseMlaForwardKernel(DenseMlaForwardKernel):
             self._run_math_group(
                 q_smem_addr,
                 kv_smem_addr,
-                bms_scales,
                 reduce_max_addr,
                 reduce_sum_addr,
                 weight_scale_smem_addr,

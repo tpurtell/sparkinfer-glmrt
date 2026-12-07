@@ -16,7 +16,6 @@ from b12x._lib.intrinsics import (
     shared_ptr_to_u32,
 )
 
-from ._bms import fold_scores, fold_values
 from ._io import (
     issue_dense_page_gather,
     issue_ds_mla_page_gather,
@@ -230,7 +229,6 @@ class DenseMlaForwardKernel:
         self,
         q_smem_addr: Int32,
         kv_smem_addr: Int32,
-        bms_scales: Int32,
         reduce_max_addr: Int32,
         reduce_sum_addr: Int32,
         weight_scale_addr: Int32,
@@ -304,7 +302,6 @@ class DenseMlaForwardKernel:
             if cutlass.const_expr(self.kv_stages > 1):
                 buffer = Int32(local_chunk) % Int32(self.kv_stages)
             kv_buffer_addr = kv_smem_addr + buffer * kv_buffer_bytes
-            stage_scales = bms_scales + buffer * Int32(self.candidates_per_chunk // 16 * 4)
             cute.arch.mbarrier_wait(
                 mbar_base + consumer_index,
                 phase=consumer_phase,
@@ -342,10 +339,6 @@ class DenseMlaForwardKernel:
                         record_stride_bytes=self.layout.record_stride_bytes,
                         qk_dim=self.qk_dim,
                     )
-                    if cutlass.const_expr(self.bms):
-                        qk = fold_scores(qk, q_smem_addr, kv_buffer_addr, stage_scales,
-                                         local_warp, lane, stride=self.layout.record_stride_bytes,
-                                         head_tiles=1, pipelined=True)
                     qk = mask_and_scale_pipelined(
                         qk,
                         chunk_begin,
@@ -415,10 +408,6 @@ class DenseMlaForwardKernel:
                             qk_dim=self.qk_dim,
                             heads_per_tile=self.heads_per_tile,
                         )
-                    if cutlass.const_expr(self.bms):
-                        qk = fold_scores(qk, q_smem_addr, kv_buffer_addr, stage_scales,
-                                         local_warp, lane, stride=self.layout.record_stride_bytes,
-                                         head_tiles=self.head_tiles_per_row, pipelined=False)
                     qk = mask_and_scale(
                         qk,
                         chunk_begin,
@@ -484,11 +473,6 @@ class DenseMlaForwardKernel:
                             math_warps_per_query=self.math_warps_per_query,
                             barrier_threads=self.group_threads,
                         )
-                if cutlass.const_expr(self.bms):
-                    accumulator = fold_values(accumulator, weight_addr, kv_buffer_addr, stage_scales,
-                        local_warp, lane, stride=self.layout.record_stride_bytes,
-                        heads=self.heads_per_tile, candidates=self.candidates_per_chunk,
-                        math_warps=self.math_warps_per_query)
                 for idx in cutlass.range_constexpr(self.accumulator_slots):
                     accumulator_fragment[idx] = accumulator[idx]
                 for idx in cutlass.range_constexpr(self.pair_count):
@@ -766,11 +750,6 @@ class DenseMlaForwardKernel:
         weight_scale_smem_addr = shared_ptr_to_u32(storage.weight_scale.data_ptr())
         weight_smem_addr = shared_ptr_to_u32(storage.weight.data_ptr())
         mbar_base = storage.mbar.data_ptr()
-        bms_scales = Int32(0)
-        if cutlass.const_expr(self.bms):
-            block_scales = smem.allocate_tensor(Float32,
-                cute.make_layout(self.kv_stages * (self.candidates_per_chunk // 16)))
-            bms_scales = shared_ptr_to_u32(block_scales.iterator)
 
         if tid == Int32(0):
             for stage in cutlass.range_constexpr(self.kv_stages):
@@ -850,7 +829,6 @@ class DenseMlaForwardKernel:
                         candidates_per_chunk=self.candidates_per_chunk,
                         io_warps=self.io_warps,
                         kv_layout=self.kv_record_layout, bms=self.bms,
-                        bms_scales=bms_scales + buffer * Int32(self.candidates_per_chunk // 16 * 4),
                     )
                 else:
                     cute.arch.mbarrier_wait(
@@ -957,7 +935,6 @@ class DenseMlaForwardKernel:
                 self._run_math_group(
                     group_q_addr,
                     kv_smem_addr,
-                    bms_scales,
                     reduce_max_addr,
                     reduce_sum_addr,
                     group_weight_scale_addr,
@@ -987,7 +964,6 @@ class DenseMlaForwardKernel:
                 self._run_math_group(
                     group_q_addr,
                     kv_smem_addr,
-                    bms_scales,
                     reduce_max_addr,
                     reduce_sum_addr,
                     group_weight_scale_addr,
@@ -1017,7 +993,6 @@ class DenseMlaForwardKernel:
                 self._run_math_group(
                     group_q_addr,
                     kv_smem_addr,
-                    bms_scales,
                     reduce_max_addr,
                     reduce_sum_addr,
                     group_weight_scale_addr,
@@ -1047,7 +1022,6 @@ class DenseMlaForwardKernel:
                 self._run_math_group(
                     group_q_addr,
                     kv_smem_addr,
-                    bms_scales,
                     reduce_max_addr,
                     reduce_sum_addr,
                     group_weight_scale_addr,
