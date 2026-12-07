@@ -67,7 +67,13 @@ def test_mhc_prepared_norm_matches_native_oracle(tokens: int, rms_eps: float, hi
         torch.testing.assert_close(actual[2], expected_comb, **FP32_TOL)
 
 
-def test_mhc_prepared_projection_splits_share_projection_and_keep_finalizers_distinct() -> None:
+def test_mhc_prepared_projection_shared_across_rows_and_distinct_per_split() -> None:
+    """Row capacity reuses one projection and finalizer; K splits change both.
+
+    The TF32 projection is compiled per ``projection_k_splits`` (its program
+    name carries ``_ks{k_splits}``), and the finalizer per compacted split
+    count. Plans that differ only in row capacity must share both programs.
+    """
     device, hidden = require_b12x(), 4096
     requests = []
     for rows in (1, 128):
@@ -81,15 +87,17 @@ def test_mhc_prepared_projection_splits_share_projection_and_keep_finalizers_dis
             requests.append(declaration.request(name=name, prepare_call=lambda state, values=(x, residual, previous_post, previous_comb, fn, scale, bias, norm): _bound_call(state, x=values[0], residual=values[1], previous_post=values[2], previous_comb=values[3], fn=values[4], scale=values[5], bias=values[6], norm=values[7], rms_eps=1e-6)))
     with PreparationSession(device=device, autotune=False, compile_workers=2) as session:
         result = session.prepare(requests)
-        projection, finalizers = set(), set()
-        for plan in result.plans.values():
+        projection, finalizers = {1: set(), 16: set()}, {1: set(), 16: set()}
+        for name, plan in result.plans.items():
+            splits = int(name.rsplit("-s", 1)[1])
             for program in require_prepared(plan, "norm.mhc").launchers["partial"].__b12x_programs__:
                 if "mhc_prefill_tf32_project_tma_" in program.name:
-                    projection.add(program)
+                    projection[splits].add(program)
                 if "mhc_finalize_gram_" in program.name:
-                    finalizers.add(program)
-        assert len(projection) == 1
-        assert len(finalizers) == 2
+                    finalizers[splits].add(program)
+        for programs in (projection, finalizers):
+            assert all(len(shared) == 1 for shared in programs.values()), programs
+            assert programs[1].isdisjoint(programs[16]), programs
 
 
 def test_mhc_prepared_high_slot_capture_replays_changed_inputs() -> None:
