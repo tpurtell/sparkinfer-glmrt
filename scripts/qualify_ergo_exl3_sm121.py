@@ -585,6 +585,39 @@ def run_partial(progs, fmt, fc2, ids, T, dev, svh_dummy, emap):
     return out
 
 
+def encode_wire_exact(x, fmt):
+    """encode_wire_torch with an IEEE div.rn NVFP4 scale quotient.
+
+    PyTorch CUDA lowers ``tensor / python_scalar`` to a reciprocal multiply,
+    which can land on an E4M3 tie (e.g. amax=0x40e3ffff: amax*(1/6) rounds to
+    1.1875, div.rn gives 1.1874999 -> 1.125). Kernels use div_rn_f32.
+    """
+    if fmt != "nvfp4":
+        return encode_wire_torch(x, fmt)
+    xf = x.float().contiguous()
+    width = xf.shape[-1]
+    groups = xf.reshape(-1, width // 16, 16)
+    amax = groups.abs().amax(dim=-1)
+    q = amax / torch.full_like(amax, 6.0)
+    codes = q.clamp(max=448.0).to(torch.float8_e4m3fn).view(torch.uint8)
+    codes = torch.where(amax == 0, torch.zeros_like(codes), codes.clamp_min(1))
+    scale = codes.view(torch.float8_e4m3fn).float()
+    normed = groups / torch.where(scale == 0, torch.ones_like(scale), scale).unsqueeze(-1)
+    mag = normed.abs()
+    lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=xf.device)
+    dist = (mag.clamp_max(6.0).unsqueeze(-1) - lut).abs()
+    best = torch.zeros_like(mag, dtype=torch.int64)
+    min_d = dist[..., 0]
+    for i in range(1, 8):
+        pick = (dist[..., i] < min_d) | ((dist[..., i] == min_d) & (i % 2 == 0) & (best % 2 == 1))
+        best = torch.where(pick, i, best)
+        min_d = torch.minimum(min_d, dist[..., i])
+    nib = best.to(torch.uint8) | (torch.signbit(normed).to(torch.uint8) << 3)
+    nib = torch.where((amax == 0).unsqueeze(-1), torch.zeros_like(nib), nib).reshape(-1, width)
+    packed = nib[:, ::2] | (nib[:, 1::2] << 4)
+    return torch.cat((packed, codes.reshape(-1, width // 16)), dim=-1).reshape(*xf.shape[:-1], width // 2 + width // 16)
+
+
 def wire_mismatch(fc2, wire, exp, fmt):
     """Describe kernel-vs-independent wire differences per quantization group."""
     w8, e8 = wire.reshape(-1, wire.shape[-1]).view(torch.uint8), exp.reshape(-1, exp.shape[-1]).view(torch.uint8)
@@ -652,8 +685,12 @@ def run_pipeline(ck, progs, res, dev):
                 for fmt in FORMATS:
                     wire = run_partial(progs, fmt, fc2, ids, T, dev, svh_dummy, emap)
                     torch.cuda.synchronize()
-                    exp = encode_wire_torch(fc2, fmt)
+                    exp = encode_wire_exact(fc2, fmt)
                     ok = bits_equal(wire, exp) if fmt == "bf16" else torch.equal(wire, exp)
+                    if fmt == "nvfp4":
+                        legacy = torch.equal(wire, encode_wire_torch(fc2, fmt))
+                        res.setdefault("nvfp4_scalar_div_encoder_diverged", 0)
+                        res["nvfp4_scalar_div_encoder_diverged"] += int(not legacy)
                     if not ok:
                         mism = wire_mismatch(fc2, wire, exp, fmt)
                         res.setdefault("partial_mismatch", []).append(dict(world=world, T=T, rank=rank, fmt=fmt, **mism))
