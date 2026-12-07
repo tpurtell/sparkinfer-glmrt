@@ -3248,6 +3248,7 @@ class UnifiedPrefillMGKernel:
                         rope_stride = stride_extra_kv_block
                         rope_delta = get_ptr_as_int64(extra_kv_cache_u8, Int64(0)) - get_ptr_as_int64(kv_cache_u8, Int64(0))
 
+                bms = None
                 acc0 = [
                     [
                         acc0_frag[at * 4 + 0],
@@ -3329,6 +3330,14 @@ class UnifiedPrefillMGKernel:
                             fp8_rope=t.fp8_rope,
                         )
                 elif cutlass.const_expr(kv_int_or_bf16):
+                    if cutlass.const_expr(t.inline_bms):
+                        tile_length = split_cand_end - split_cand_start
+                        bms_slot0, bms_slot32 = Int32(-1), Int32(-1)
+                        if lane < tile_length:
+                            bms_slot0 = _ld_global_index_i32(index_base_ptr, lane)
+                        if lane + Int32(32) < tile_length:
+                            bms_slot32 = _ld_global_index_i32(index_base_ptr, lane + Int32(32))
+                        bms = (rope_cache_base_ptr, rope_stride, bms_slot0, bms_slot32, t.kv_gmem_stride)
                     qk0, qk1 = s1_qk_nope_kv_int_or_bf16_mg2(
                         qk0,
                         qk1,
@@ -3344,7 +3353,7 @@ class UnifiedPrefillMGKernel:
                         scale_format=t.scale_format,
                         latent_scales_offset=t.latent_scales_offset,
                         latent_zps_offset=t.latent_zps_offset,
-                        n_hg=n_hg,
+                        n_hg=n_hg, bms=bms,
                     )
                     if cutlass.const_expr(
                         has_rope and int_ring and L.kv_smem_stride == t.kv_gmem_stride
@@ -3758,12 +3767,14 @@ class UnifiedPrefillMGKernel:
                     # fragment. A masked candidate takes a zero scale in
                     # registers, so nothing writes the staged rows.
                     tile_length = split_cand_end - split_cand_start
-                    index0 = Int32(-1)
-                    if lane < tile_length:
-                        index0 = _ld_global_index_i32(index_base_ptr, lane)
-                    index32 = Int32(-1)
-                    if lane + Int32(32) < tile_length:
-                        index32 = _ld_global_index_i32(index_base_ptr, lane + Int32(32))
+                    if cutlass.const_expr(t.inline_bms):
+                        index0, index32 = bms[2], bms[3]
+                    else:
+                        index0, index32 = Int32(-1), Int32(-1)
+                        if lane < tile_length:
+                            index0 = _ld_global_index_i32(index_base_ptr, lane)
+                        if lane + Int32(32) < tile_length:
+                            index32 = _ld_global_index_i32(index_base_ptr, lane + Int32(32))
                     v_meta = snapshot_int_pv_meta(
                         kv_fp8_b, index0, index32, warp_id, lane, stride=L.kv_smem_stride,
                         scales_offset=t.latent_scales_offset, zps_offset=t.latent_zps_offset,
@@ -3785,13 +3796,13 @@ class UnifiedPrefillMGKernel:
                         acc0, acc1 = apply_int_pv(
                             acc0, v_meta, w_fp8_addr, kv_fp8_b, warp_id, lane,
                             pstride=L.sm_p_full_stride, record_stride=L.kv_smem_stride,
-                            i4=t.scale_format == ScaleFormat.INT4_ASYM_G64, acc1=acc1,
+                            i4=t.scale_format == ScaleFormat.INT4_ASYM_G64, bms=bms, acc1=acc1,
                             pbuf1=w_fp8_addr + Int32(L.sm_p_full_stride * t.hpb * 2))
                     else:
                         acc0 = apply_int_pv(
                             acc0, v_meta, w_fp8_addr, kv_fp8_b, warp_id, lane,
                             pstride=L.sm_p_full_stride, record_stride=L.kv_smem_stride,
-                            i4=t.scale_format == ScaleFormat.INT4_ASYM_G64)
+                            i4=t.scale_format == ScaleFormat.INT4_ASYM_G64, bms=bms)
                 elif cutlass.const_expr(kv_int_or_bf16):
                     tile_length = split_cand_end - split_cand_start
                     for part in cutlass.range_constexpr(

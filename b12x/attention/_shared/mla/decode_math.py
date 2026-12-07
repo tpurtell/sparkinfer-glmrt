@@ -55,6 +55,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x.attention._shared.cute.ops import LOG2_E
+from b12x.attention.sparse_mla.inline_bms import header_for_slot, pv_element_bits, pv_header_words, pv_mean_byte
 from b12x._lib.intrinsics import (
     atomic_max_shared_f32,
     byte_perm,
@@ -107,6 +108,7 @@ from b12x.attention._shared.kv_int_quant import (
     ld_shared_u16_zext,
     ld_shared_v2_f32,
     u4x2_asym_to_bf16x2,
+    u4x16_asym_fma_mu_to_bf16x2x8,
     u8x2_asym_to_bf16x2,
     u8x2_rope_to_bf16x2,
 )
@@ -950,7 +952,7 @@ def deinterleave_i4_acc(acc):
 @cute.jit
 def apply_int_pv(acc, meta, pbuf: Int32, ring_base: Int32, warp: Int32, lane: Int32, *,
                  pstride: cutlass.Constexpr, record_stride: cutlass.Constexpr,
-                 i4: cutlass.Constexpr, acc1=None, pbuf1=None):
+                 i4: cutlass.Constexpr, acc1=None, pbuf1=None, bms=None):
     """BF16 P.V over K1 asymmetric-int V read straight from the record ring.
 
     Same tile geometry as ``apply_glm_pv``: heads are the MMA M dimension, the
@@ -974,10 +976,21 @@ def apply_int_pv(acc, meta, pbuf: Int32, ring_base: Int32, warp: Int32, lane: In
         if cutlass.const_expr(acc1 is not None):
             c0, c1, c2, c3 = ldmatrix_m8n8x4_b16(pbase + (pbuf1 - pbuf) + Int32(ks * 32))
         src = tid * Int32(2) + Int32((ks % 2) * 16)
-        s0, fz0 = _int_scale_zp_unpack(cute.arch.shuffle_sync(meta[ks // 2], src), i4=i4)
-        s1, fz1 = _int_scale_zp_unpack(cute.arch.shuffle_sync(meta[ks // 2], src + Int32(1)), i4=i4)
-        s8, fz8 = _int_scale_zp_unpack(cute.arch.shuffle_sync(meta[ks // 2], src + Int32(8)), i4=i4)
-        s9, fz9 = _int_scale_zp_unpack(cute.arch.shuffle_sync(meta[ks // 2], src + Int32(9)), i4=i4)
+        sources = (src, src + Int32(1), src + Int32(8), src + Int32(9))
+        row_meta = [cute.arch.shuffle_sync(meta[ks // 2], pos) for pos in sources]
+        s0, fz0 = _int_scale_zp_unpack(row_meta[0], i4=i4)
+        s1, fz1 = _int_scale_zp_unpack(row_meta[1], i4=i4)
+        s8, fz8 = _int_scale_zp_unpack(row_meta[2], i4=i4)
+        s9, fz9 = _int_scale_zp_unpack(row_meta[3], i4=i4)
+        if cutlass.const_expr(bms is not None):
+            base, stride, slots0, slots32, record_bytes = bms
+            if cutlass.const_expr(ks % 2 == 0):
+                slots = slots32 if cutlass.const_expr(ks >= 2) else slots0
+                mean_scale, words = pv_header_words(base, stride, slots, warp, record_bytes)
+            mean_scales = [cute.arch.shuffle_sync(mean_scale, pos) for pos in sources]
+            scales = (s0, s1, s8, s9)
+            all_sealed = ((mean_scales[0] != 0) & (mean_scales[1] != 0) &
+                          (mean_scales[2] != 0) & (mean_scales[3] != 0))
         for nt in cutlass.range_constexpr(8):
             if cutlass.const_expr(i4):
                 # Byte 8 * (nt // 2) + g holds dims 16 * (nt // 2) + 2g (+1):
@@ -996,7 +1009,25 @@ def apply_int_pv(acc, meta, pbuf: Int32, ring_base: Int32, warp: Int32, lane: In
                         vbase + Int32(ks * 16 * record_stride + (nt // 2) * 16))
                 else:
                     code = next_code
-            b0, b1 = _u8x4_cand_asym_to_bf16x2x2(code, s0, s1, s8, s9, fz0, fz1, fz8, fz9, i4=i4)
+            b0, b1 = Uint32(0), Uint32(0)
+            if cutlass.const_expr(bms is None):
+                b0, b1 = _u8x4_cand_asym_to_bf16x2x2(code, s0, s1, s8, s9, fz0, fz1, fz8, fz9, i4=i4)
+            else:
+                if not all_sealed:
+                    b0, b1 = _u8x4_cand_asym_to_bf16x2x2(code, s0, s1, s8, s9, fz0, fz1, fz8, fz9, i4=True)
+            if cutlass.const_expr(bms is not None):
+                # This transposed B fragment holds four candidates at one output
+                # channel. An even/odd n8 tile pair shares the same four mean bytes.
+                if cutlass.const_expr(nt % 2 == 0):
+                    mean_bytes = [pv_mean_byte(words[nt], words[nt + 1], pos, gid) for pos in sources]
+                orig = (b0, b0 >> Uint32(16), b1, b1 >> Uint32(16))
+                fragment = [
+                    pv_element_bits(code >> Uint32(j * 8), row_meta[j], scales[j], mean_bytes[j],
+                                    mean_scales[j], orig[j], nt % 2 == 1)
+                    for j in range(4)
+                ]
+                b0 = fragment[0] | (fragment[1] << Uint32(16))
+                b1 = fragment[2] | (fragment[3] << Uint32(16))
             acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3] = mma_m16n8k16_f32_bf16(
                 acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3], a0, a1, a2, a3, b0, b1)
             if cutlass.const_expr(acc1 is not None):
@@ -4324,6 +4355,7 @@ def s1_qk_nope_kv_int_or_bf16_mg2(
     latent_zps_offset: cutlass.Constexpr = 0,
     n_hg: cutlass.Constexpr = 1,
     reg_prefix=None,
+    bms=None,
 ):
     """S1 (KV_BF16 / INT8_ASYM_G64 / INT4_ASYM_G64): BF16 QK-NoPE MMA.
 
@@ -4373,6 +4405,16 @@ def s1_qk_nope_kv_int_or_bf16_mg2(
     # lane's B fragments of a group's four MMA steps are sixteen contiguous
     # features of its candidate: one vector load of the stored codes.
     c0 = warp_first_cand + tid * Int32(2)
+    if cutlass.const_expr(bms is not None):
+        base, page_stride, slots0, slots32, record_bytes = bms
+        slots = slots0
+        if warp_first_cand >= Int32(32):
+            slots = slots32
+        source = cute.arch.shuffle_sync(slots, kv_gid_row & Int32(31))
+        header, mean_scale = header_for_slot(base, page_stride, source, record_bytes)
+        # QK inputs belong to gid; output columns belong to tid*2 and tid*2+1.
+        scale0 = cute.arch.shuffle_sync(mean_scale, tid * Int32(8))
+        scale1 = cute.arch.shuffle_sync(mean_scale, tid * Int32(8) + Int32(4))
     n_prefix = cutlass.const_expr(len(reg_prefix) if reg_prefix is not None else 0)
     q0_row = q_nope_bf16_g0_addr + a_row * Int32(q_nope_bf16_stride * 2) + a_col * Int32(2)
     q1_row = q_nope_bf16_g1_addr + a_row * Int32(q_nope_bf16_stride * 2) + a_col * Int32(2)
@@ -4396,8 +4438,21 @@ def s1_qk_nope_kv_int_or_bf16_mg2(
                 else (zp_byte & Uint32(0xF))
             )
             w0, w1 = ld_shared_v2_u32(kv_row_addr + Int32(blk * 32) + tid * Int32(8))
-            p0, p1, p2, p3 = _u4x8_sub_fmz_to_bf16x2x4(w0, fmz)
-            p4, p5, p6, p7 = _u4x8_sub_fmz_to_bf16x2x4(w1, fmz)
+            if cutlass.const_expr(bms is None):
+                p0, p1, p2, p3 = _u4x8_sub_fmz_to_bf16x2x4(w0, fmz)
+                p4, p5, p6, p7 = _u4x8_sub_fmz_to_bf16x2x4(w1, fmz)
+            else:
+                if mean_scale == Float32(0):
+                    p0, p1, p2, p3 = _u4x8_sub_fmz_to_bf16x2x4(w0, fmz)
+                    p4, p5, p6, p7 = _u4x8_sub_fmz_to_bf16x2x4(w1, fmz)
+                else:
+                    mu0, mu1 = ld_global_nc_v2_u32(header + Int64(blk * 32) + Int64(tid * 8))
+                    scale = cvt_f16_bits_to_f32(ld_shared_u16_zext(
+                        kv_row_addr + Int32(latent_scales_offset + blk * 2)))
+                    zp = (zp_byte >> Uint32((blk & 1) * 4)) & Uint32(15)
+                    p0, p1, p2, p3, p4, p5, p6, p7 = u4x16_asym_fma_mu_to_bf16x2x8(
+                        w0, w1, scale, zp, mu0, mu1, mean_scale)
+
         frags = ((p0, p1), (p2, p3), (p4, p5), (p6, p7))
         for ks in cutlass.range_constexpr(quant_tile // 16):
             b0, b1 = frags[ks]
@@ -4421,6 +4476,11 @@ def s1_qk_nope_kv_int_or_bf16_mg2(
         ks1 = cvt_f16_bits_to_f32(
             ld_shared_u16_zext(scale_at + (c0 + Int32(1)) * Int32(kv_smem_stride))
         )
+        if cutlass.const_expr(bms is not None):
+            if scale0 != Float32(0):
+                ks0 = Float32(1)
+            if scale1 != Float32(0):
+                ks1 = Float32(1)
         qk0[0] = qk0[0] + t0[0] * ks0
         qk0[1] = qk0[1] + t0[1] * ks1
         qk0[2] = qk0[2] + t0[2] * ks0

@@ -119,6 +119,7 @@ class UnifiedMLATraits:
     # Leading Q features a decode warp keeps as register A fragments instead of
     # staging them (whole 64-wide groups; the staged Q row starts after them).
     q_reg_prefix: int = 0
+    inline_bms: bool = False
 
 
 def make_unified_traits(

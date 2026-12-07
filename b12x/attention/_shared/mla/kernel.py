@@ -2047,6 +2047,11 @@ class UnifiedDecodeKernel:
                     sync_named_barrier(barrier_id=4, number_of_threads=self.block_threads)
                 else:
                     cute.arch.mbarrier_wait(mbar_base + cons_idx, phase=cons_phase)
+                bms = None
+                if cutlass.const_expr(t.inline_bms):
+                    bms = (Int64(kv_cache_u8.iterator.toint()), stride_kv_block,
+                           Int32(tok_buf_view[lane]), Int32(tok_buf_view[lane + Int32(32)]),
+                           t.kv_gmem_stride)
                 if cutlass.const_expr(self.dsv41_bf16_tile):
                     if cutlass.const_expr(has_extra):
                         if ci >= num_main_chunks:
@@ -2332,7 +2337,7 @@ class UnifiedDecodeKernel:
                             latent_scales_offset=t.latent_scales_offset,
                             latent_zps_offset=t.latent_zps_offset,
                             n_hg=1,
-                            reg_prefix=q_prefix,
+                            reg_prefix=q_prefix, bms=bms,
                         )
                     elif cutlass.const_expr(t.pv_bf16):
                         qk, _unused = s1_qk_nope_bf16_mg2(
@@ -2511,7 +2516,7 @@ class UnifiedDecodeKernel:
                             acc_nope = apply_int_pv(
                                 acc_nope, v_meta, sm_p_full_addr, kv_fp8_b, warp_id, lane,
                                 pstride=L.sm_p_full_stride, record_stride=staged_kv_stride,
-                                i4=t.scale_format == ScaleFormat.INT4_ASYM_G64)
+                                i4=t.scale_format == ScaleFormat.INT4_ASYM_G64, bms=bms)
                         elif cutlass.const_expr(self.kv_int_or_bf16):
                             acc_nope = s6_xv_nope_nvfp4_bf16(
                                 acc_nope,

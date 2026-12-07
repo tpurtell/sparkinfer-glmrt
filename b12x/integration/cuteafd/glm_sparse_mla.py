@@ -103,6 +103,8 @@ def _traits(g=GLM53, kv_cache: str = "fp8"):
         resolve_unplanned_traits,
     )
 
+    from dataclasses import replace
+
     lay = _kv_layout(g, kv_cache)
     if lay.content_fmt == "fp8":
         if _qk(g) == 512:
@@ -113,13 +115,15 @@ def _traits(g=GLM53, kv_cache: str = "fp8"):
         "bf16": ScaleFormat.KV_BF16,
         "i8": ScaleFormat.INT8_ASYM_G64,
         "i4": ScaleFormat.INT4_ASYM_G64,
+        "i4m": ScaleFormat.INT4_ASYM_G64,
     }[lay.content_fmt]
-    return make_unified_traits(
+    traits = make_unified_traits(
         model_type,
         ComputeMode.BF16,
         scale_format,
         i8_rope=(lay.rope_fmt == "i8"),
     )
+    return replace(traits, inline_bms=True) if lay.content_fmt == "i4m" else traits
 
 
 _QK = 576
@@ -152,7 +156,10 @@ def decode_buckets(g: GLMGeometry, max_rows: int, *, full_launch_splits: int | N
     )
 
     if sm_count is None:
-        sm_count = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+        from b12x._lib.aot_target import active_target
+        target = active_target()
+        sm_count = (target.multi_processor_count if target is not None else
+                    torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count)
     sms = int(sm_count)
     h_blocks = g.heads // 16
     max_chunks = -(-_topk(g) // _CAND)
@@ -191,7 +198,7 @@ class _Prefill:
     def __init__(self, g: GLMGeometry, zero_masked_v=False, precision="fp8", kv_cache: str = "fp8"):
         from dataclasses import replace
 
-        from b12x.attention._shared.kv_int_quant import mla_kv_cache_tag
+        from b12x.attention._shared.kv_int_quant import mla_bms_page_layout, mla_kv_cache_tag
         from b12x.attention._shared.mla.prefill import _mg_head_partitions
         from b12x.attention._shared.mla.prefill_mg import UnifiedPrefillMGKernel
         from b12x.attention._shared.mla.smem_mg import make_smem_layout_mg, max_mg_head_groups
@@ -201,7 +208,7 @@ class _Prefill:
         self.heads, self.topk, self.qk = g.heads, _topk(g), _qk(g)
         self.kv_layout = _kv_layout(g, kv_cache)
         self.kv_tag = mla_kv_cache_tag(self.kv_layout)
-        self.kv_page_bytes = g.page_rows * self.kv_layout.record_bytes
+        self.kv_page_bytes = mla_bms_page_layout(self.kv_layout, page_rows=g.page_rows).page_stride_bytes
         if self.kv_layout.content_fmt == "fp8":
             traits = replace(_traits(g, kv_cache), compute_mode=ComputeMode.FP8)
             if precision == "bf16":
@@ -263,7 +270,7 @@ class _Decode:
     def __init__(self, g: GLMGeometry, max_rows: int, fp32_partials=False, full_launch_splits=None,
                  sm_count: int | None = None, plan_capacity_rows: int | None = None,
                  zero_masked_v=False, elide_single_split=True, precision="fp8", kv_cache: str = "fp8"):
-        from b12x.attention._shared.kv_int_quant import mla_kv_cache_tag
+        from b12x.attention._shared.kv_int_quant import mla_bms_page_layout, mla_kv_cache_tag
         from b12x.attention._shared.mla.kernel import UnifiedDecodeKernel
         from b12x.attention._shared.mla.merge import SparseMLASplitDecodeMergeKernel
         from b12x.attention._shared.mla.smem import make_smem_layout
@@ -275,21 +282,25 @@ class _Decode:
         self.heads, self.topk, self.qk = g.heads, _topk(g), _qk(g)
         self.kv_layout = _kv_layout(g, kv_cache)
         self.kv_tag = mla_kv_cache_tag(self.kv_layout)
-        self.kv_page_bytes = g.page_rows * self.kv_layout.record_bytes
+        self.kv_page_bytes = mla_bms_page_layout(self.kv_layout, page_rows=g.page_rows).page_stride_bytes
         traits = _traits(g, kv_cache)
         if self.kv_layout.content_fmt == "fp8" and precision == "bf16":
             from dataclasses import replace
             from b12x.attention._shared.mla.traits import with_bf16_attention
             traits = replace(with_bf16_attention(traits), q_nope_stride=traits.d_nope + 8)
-        if self.kv_layout.content_fmt in ("i8", "i4"):
+        if self.kv_layout.content_fmt in ("i8", "i4", "i4m"):
             from b12x.attention._shared.mla.traits import with_int_decode_record_ring
             traits = with_int_decode_record_ring(traits)
         layout = make_smem_layout(traits)
         hpb = int(traits.hpb)
         if self.heads % hpb:
             raise ValueError("GLM decode needs heads divisible by 16")
-        self.buckets = decode_buckets(g, plan_capacity_rows or max_rows, full_launch_splits=full_launch_splits,
-                                      sm_count=sm_count)
+        plan_rows = 1 if traits.inline_bms else (plan_capacity_rows or max_rows)
+        self.buckets = decode_buckets(g, plan_rows, full_launch_splits=full_launch_splits, sm_count=sm_count)
+        if traits.inline_bms:
+            # One numerical plan covers the full graph capacity. Row count only bounds the grid.
+            _, splits, chunks = self.buckets[0]
+            self.buckets = ((max_rows, splits, chunks),)
         n = self.heads
         self.kernels, self.merges = [], []
         for _, splits, per_split in self.buckets:
