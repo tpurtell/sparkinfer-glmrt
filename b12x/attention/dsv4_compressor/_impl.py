@@ -1066,6 +1066,9 @@ def _update_pool_pack_main_kernel(
     positional = tl.load(ape + lane * PROJECTED_WIDTH + pd, mask=pmask, other=0.0)
     tl.store(kv_state + state_base + pd, projected, mask=pmask)
     tl.store(score_state + state_base + pd, scores + positional, mask=pmask)
+    # The pool below reloads this row with a different thread mapping (the
+    # overlap half at HEAD_DIM + d). Order the CTA's global stores first.
+    tl.debug_barrier()
 
     emits = lane + 1 == RATIO
     if emits:
@@ -1335,6 +1338,9 @@ def _update_pool_pack_index_kernel(
     positional = tl.load(ape + lane * PROJECTED_WIDTH + pd)
     tl.store(kv_state + state_base + pd, projected)
     tl.store(score_state + state_base + pd, scores + positional)
+    # The pool below reloads this row with a different thread mapping (the
+    # overlap half at HEAD_DIM + d). Order the CTA's global stores first.
+    tl.debug_barrier()
 
     emits = lane + 1 == RATIO
     if emits:

@@ -542,6 +542,81 @@ def test_c4_decode_rolls_overlap_and_writes_main_and_index_pages(
         assert torch.count_nonzero(main_cache[0, 288:304]) == 0
 
 
+@pytest.mark.parametrize("cache_format", ("fp8", "nvfp4"))
+def test_c4_decode_is_bitwise_stable_across_replays(cache_format: str) -> None:
+    """C4 decode reloads the row it just stored with another thread mapping.
+
+    Without a CTA barrier between the state store and the pool reload, about
+    7% of launches on SM121 pooled stale state and wrote different main and
+    index cache rows. Replaying one launch from the same inputs must give the
+    same bytes every time.
+    """
+    require_b12x()
+    torch.manual_seed(20260809)
+    hidden = 4_096
+    plan = dsv4_compressor.plan(
+        dsv4_compressor.Caps(
+            device="cuda",
+            max_tokens=1,
+            hidden=hidden,
+            compress_ratio=4,
+            with_indexer=True,
+            cache_format=cache_format,
+        )
+    )
+    weights = dsv4_compressor.pack_weights(
+        _random((1_024, hidden), torch.bfloat16, 1 / 64),
+        _random((1_024, hidden), torch.bfloat16, 1 / 64),
+        _random((4, 1_024), torch.float32, 1 / 16),
+        (_random((512,), torch.bfloat16, 1 / 16) + 1).contiguous(),
+        index_wkv=_random((256, hidden), torch.bfloat16, 1 / 64),
+        index_wgate=_random((256, hidden), torch.bfloat16, 1 / 64),
+        index_ape=_random((4, 256), torch.float32, 1 / 16),
+        index_norm=(_random((128,), torch.bfloat16, 1 / 16) + 1).contiguous(),
+    )
+    outputs = {
+        "compressed_main_cache": torch.zeros(
+            (1, plan.caps.main_page_bytes), device="cuda", dtype=torch.uint8
+        ),
+        "index_cache": torch.zeros((1, 8_448), device="cuda", dtype=torch.uint8),
+        "main_kv_state": _random((1, 16, 1_024), torch.float32, 1 / 4),
+        "main_score_state": _random((1, 16, 1_024), torch.float32, 1 / 4),
+        "index_kv_state": _random((1, 16, 256), torch.float32, 1 / 4),
+        "index_score_state": _random((1, 16, 256), torch.float32, 1 / 4),
+    }
+    initial = {name: value.clone() for name, value in outputs.items()}
+    scratch = torch.empty(
+        plan.scratch_specs()[0].shape, device="cuda", dtype=torch.uint8
+    )
+    binding = dsv4_compressor.bind_decode(
+        plan,
+        scratch=scratch,
+        hidden_states=_random((1, hidden), torch.bfloat16),
+        positions=torch.tensor([7], device="cuda", dtype=torch.int32),
+        sequence_ids=torch.tensor([0], device="cuda", dtype=torch.int32),
+        compressed_slots=torch.tensor([0], device="cuda", dtype=torch.int32),
+        compressed_cos_sin_cache=_cos_sin(32),
+        weights=weights,
+        eps=1.0e-6,
+        rows_are_sequence_unique=True,
+        **outputs,
+    )
+    dsv4_compressor.run_decode(binding=binding)
+    first = {name: value.clone() for name, value in outputs.items()}
+    # Evicting L2 between replays slows the state stores and widens the race.
+    evict = torch.empty(256 << 20, device="cuda", dtype=torch.uint8)
+    for replay in range(512):
+        for name, value in outputs.items():
+            value.copy_(initial[name])
+        if replay % 2:
+            evict.zero_()
+        dsv4_compressor.run_decode(binding=binding)
+        changed = [
+            name for name, value in outputs.items() if not torch.equal(value, first[name])
+        ]
+        assert not changed, f"replay {replay} changed {changed}"
+
+
 def test_native_dsv4_nvfp4_compressor_addresses_pages_past_int32_byte_range() -> None:
     """Exercise a live C4 page whose byte base is greater than 2 GiB."""
 
