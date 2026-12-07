@@ -77,6 +77,7 @@ from b12x.attention.sparse_mla.inline_bms import BMS_HEADER_BYTES, BMS_HEADER_SC
 
 from .io import (
     io_gather_int_bms_tma,
+    io_gather_int_tma,
     io_issue_gather,
     io_issue_gather_packed,
     io_issue_packed_payload,
@@ -587,6 +588,18 @@ class UnifiedDecodeKernel:
             and not bool(has_extra)
             and int(traits.kv_smem_stride) >= int(traits.kv_gmem_stride) + BMS_HEADER_BYTES
         )
+        self.int_tma = bool(
+            self.int_ring
+            and not traits.inline_bms
+            and not bool(has_extra)
+            and int(traits.bi) == 64
+            and int(traits.kv_gmem_stride) % 16 == 0
+            and int(traits.kv_smem_stride) % 16 == 0
+            and not self.native_h16
+            and not self.native_h8
+            and int(traits.block_threads) - int(traits.math_threads) == 32
+        )
+        self.int_tma_ring = self.bms_staged or self.int_tma
         self.vector_decode_bf16 = bool(vector_q and traits.pv_bf16)
         self.q_reg_prefix = int(traits.q_reg_prefix)
         if self.q_reg_prefix and not (
@@ -1526,7 +1539,7 @@ class UnifiedDecodeKernel:
             tid_sel = tid - group * Int32(128)
             warp_first_cand = warp_sel * Int32(16)
 
-        if cutlass.const_expr(self.bms_staged):
+        if cutlass.const_expr(self.int_tma_ring):
             if tid == Int32(0):
                 for s in cutlass.range_constexpr(n_buf):
                     cute.arch.mbarrier_init(mbar_base + s, Int32(self.io_threads))
@@ -1725,7 +1738,7 @@ class UnifiedDecodeKernel:
         # ════════════════════════════════════════════════════════════════════
         if is_io:
             io_lane = tid - Int32(self.math_threads)
-            if cutlass.const_expr(self.bms_staged):
+            if cutlass.const_expr(self.int_tma_ring):
                 g_start0 = split_first_chunk * Int32(_CAND_WINDOW)
                 g_end0 = g_start0 + Int32(_CAND_WINDOW)
                 if g_end0 > section_len:
@@ -1734,22 +1747,39 @@ class UnifiedDecodeKernel:
                     token_idx_view.iterator,
                     cute.make_layout(int(L.token_idx_buf_bytes // 4)),
                 )
-                io_gather_int_bms_tma(
-                    kv_cache_u8,
-                    topk_row,
-                    kv_raw_addr,
-                    tok_buf0,
-                    mbar_base,
-                    g_start0,
-                    g_end0,
-                    stride_kv_block,
-                    io_lane,
-                    bi=t.bi,
-                    page_size=self.page_block_size,
-                    record_bytes=t.kv_gmem_stride,
-                    smem_stride=staged_kv_stride,
-                    header_bytes=BMS_HEADER_BYTES,
-                )
+                if cutlass.const_expr(self.bms_staged):
+                    io_gather_int_bms_tma(
+                        kv_cache_u8,
+                        topk_row,
+                        kv_raw_addr,
+                        tok_buf0,
+                        mbar_base,
+                        g_start0,
+                        g_end0,
+                        stride_kv_block,
+                        io_lane,
+                        bi=t.bi,
+                        page_size=self.page_block_size,
+                        record_bytes=t.kv_gmem_stride,
+                        smem_stride=staged_kv_stride,
+                        header_bytes=BMS_HEADER_BYTES,
+                    )
+                else:
+                    io_gather_int_tma(
+                        kv_cache_u8,
+                        topk_row,
+                        kv_raw_addr,
+                        tok_buf0,
+                        mbar_base,
+                        g_start0,
+                        g_end0,
+                        stride_kv_block,
+                        io_lane,
+                        bi=t.bi,
+                        page_size=self.page_block_size,
+                        record_bytes=t.kv_gmem_stride,
+                        smem_stride=staged_kv_stride,
+                    )
                 for lc in cutlass.range(active_chunks, unroll=1):
                     next_lc = Int32(lc) + Int32(1)
                     if cutlass.const_expr(n_buf == 1):
@@ -1765,22 +1795,39 @@ class UnifiedDecodeKernel:
                             token_idx_view.iterator + next_buf * tok_buf_elems,
                             cute.make_layout(int(L.token_idx_buf_bytes // 4)),
                         )
-                        io_gather_int_bms_tma(
-                            kv_cache_u8,
-                            topk_row,
-                            kv_raw_addr + next_buf * kv_fp8_buf,
-                            tok_next,
-                            mbar_base + next_buf,
-                            g_start,
-                            g_end,
-                            stride_kv_block,
-                            io_lane,
-                            bi=t.bi,
-                            page_size=self.page_block_size,
-                            record_bytes=t.kv_gmem_stride,
-                            smem_stride=staged_kv_stride,
-                            header_bytes=BMS_HEADER_BYTES,
-                        )
+                        if cutlass.const_expr(self.bms_staged):
+                            io_gather_int_bms_tma(
+                                kv_cache_u8,
+                                topk_row,
+                                kv_raw_addr + next_buf * kv_fp8_buf,
+                                tok_next,
+                                mbar_base + next_buf,
+                                g_start,
+                                g_end,
+                                stride_kv_block,
+                                io_lane,
+                                bi=t.bi,
+                                page_size=self.page_block_size,
+                                record_bytes=t.kv_gmem_stride,
+                                smem_stride=staged_kv_stride,
+                                header_bytes=BMS_HEADER_BYTES,
+                            )
+                        else:
+                            io_gather_int_tma(
+                                kv_cache_u8,
+                                topk_row,
+                                kv_raw_addr + next_buf * kv_fp8_buf,
+                                tok_next,
+                                mbar_base + next_buf,
+                                g_start,
+                                g_end,
+                                stride_kv_block,
+                                io_lane,
+                                bi=t.bi,
+                                page_size=self.page_block_size,
+                                record_bytes=t.kv_gmem_stride,
+                                smem_stride=staged_kv_stride,
+                            )
                     if cutlass.const_expr(n_buf > 1):
                         sync_named_barrier(barrier_id=4, number_of_threads=self.block_threads)
             else:
@@ -2124,6 +2171,14 @@ class UnifiedDecodeKernel:
 
                 if cutlass.const_expr(self.bms_staged):
                     pass
+                elif cutlass.const_expr(self.int_tma):
+                    if cutlass.const_expr(n_buf == 1):
+                        cute.arch.mbarrier_wait(mbar_base, phase=(Int32(lc) & Int32(1)))
+                    else:
+                        cute.arch.mbarrier_wait(
+                            mbar_base + (Int32(lc) & Int32(1)),
+                            phase=((Int32(lc) >> Int32(1)) & Int32(1)),
+                        )
                 elif cutlass.const_expr(self.int_ring):
                     sync_named_barrier(barrier_id=4, number_of_threads=self.block_threads)
                 else:
@@ -2733,6 +2788,9 @@ class UnifiedDecodeKernel:
                                 mbar_base + (next_lc & Int32(1)),
                                 phase=((next_lc >> Int32(1)) & Int32(1)),
                             )
+                elif cutlass.const_expr(self.int_tma):
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    sync_named_barrier(barrier_id=4, number_of_threads=self.block_threads)
                 elif cutlass.const_expr(self.int_ring and n_buf == 1):
                     # The sole slot cannot be reused while any reader still
                     # needs it. Release it only after this chunk's final loads.

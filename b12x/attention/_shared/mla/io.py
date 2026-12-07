@@ -243,6 +243,74 @@ def _gather_int_records(
 
 
 @cute.jit
+def io_gather_int_tma(
+    kv_cache: cute.Tensor,
+    indices: cute.Tensor,
+    dst: Int32,
+    token_idx: cute.Tensor,
+    full_mbar_ptr,
+    start: Int32,
+    end: Int32,
+    page_stride: Int64,
+    io_lane: Int32,
+    *,
+    bi: cutlass.Constexpr,
+    page_size: cutlass.Constexpr,
+    record_bytes: cutlass.Constexpr,
+    smem_stride: cutlass.Constexpr,
+):
+    """Gather one BI=64 plain K1 integer tile into SMEM via async ``cp.async.bulk``.
+
+    Each of the 32 IO lanes stages two 16-byte-aligned K1 records
+    (``io_lane`` and ``io_lane + 32``), publishes their raw validity indices to
+    ``token_idx``, fences CTA-scope, arrives with its ``2 * record_bytes``
+    transaction count, and launches two async bulk copies using strict ``Int64``
+    pool byte addressing. Masked or out-of-range entries copy slot 0 so every
+    lane meets its exact transaction count while ``token_idx`` carries ``-1``.
+    """
+    assert bi == 64 and record_bytes % 16 == 0 and smem_stride % 16 == 0
+    entry0 = io_lane
+    entry1 = io_lane + Int32(32)
+    raw0 = Int32(-1)
+    raw1 = Int32(-1)
+    if start + entry0 < end:
+        raw0 = Int32(indices[start + entry0])
+    if start + entry1 < end:
+        raw1 = Int32(indices[start + entry1])
+    token_idx[entry0] = raw0
+    token_idx[entry1] = raw1
+    cute.arch.fence_acq_rel_cta()
+    cute.arch.mbarrier_arrive_and_expect_tx(
+        full_mbar_ptr, Int32(2 * record_bytes)
+    )
+    full_mbar_u32 = shared_ptr_to_u32(full_mbar_ptr)
+    idx0 = raw0
+    if idx0 < Int32(0):
+        idx0 = Int32(0)
+    idx1 = raw1
+    if idx1 < Int32(0):
+        idx1 = Int32(0)
+    page0 = idx0 // Int32(page_size)
+    loc0 = idx0 - page0 * Int32(page_size)
+    page1 = idx1 // Int32(page_size)
+    loc1 = idx1 - page1 * Int32(page_size)
+    rec0_off = Int64(page0) * page_stride + Int64(loc0) * Int64(record_bytes)
+    rec1_off = Int64(page1) * page_stride + Int64(loc1) * Int64(record_bytes)
+    cp_async_bulk_g2s_mbar(
+        dst + entry0 * Int32(smem_stride),
+        get_ptr_as_int64(kv_cache, rec0_off),
+        Int32(record_bytes),
+        full_mbar_u32,
+    )
+    cp_async_bulk_g2s_mbar(
+        dst + entry1 * Int32(smem_stride),
+        get_ptr_as_int64(kv_cache, rec1_off),
+        Int32(record_bytes),
+        full_mbar_u32,
+    )
+
+
+@cute.jit
 def io_gather_int_bms_tma(
     kv_cache: cute.Tensor,
     indices: cute.Tensor,
