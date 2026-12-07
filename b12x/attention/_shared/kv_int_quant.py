@@ -120,11 +120,22 @@ KV_FP16_MAX = 65504.0
 KV_INT8_QMAX = 255
 KV_INT4_QMAX = 15
 
-_MLA_CONTENT_FORMATS = ("bf16", "fp8", "i8", "i4")
+# Design B 16-token INT4 Block-Mean Subtraction (BMS) frozen contract (RFC #402 + #411).
+KV_BMS_BLOCK_ROWS = 16
+KV_BMS_SEAL_ROWS = 64
+KV_BMS_PAGE_VERSION = 1
+KV_SEALKV_I4_QMAX = 7
+
+_MLA_CONTENT_FORMATS = ("bf16", "fp8", "i8", "i4", "i4m")
 _MLA_ROPE_FORMATS = (None, "bf16", "i8")
 # "fp8_mimo_g64" is explicitly named for MiMo's per-64 FP32-scale E4M3 layout
 # (distinct from Qwen/Muse per-head FP8 layouts).
-_GQA_PLANE_FORMATS = ("bf16", "fp8_mimo_g64", "i8", "i4")
+_GQA_PLANE_FORMATS = ("bf16", "fp8_mimo_g64", "i8", "i4", "i4m")
+
+
+def is_bms_fmt(fmt: str | None) -> bool:
+    """Return True if a single plane or MLA content format uses Design B BMS ``sealkv_i4``."""
+    return fmt == "i4m"
 
 
 @dataclass(frozen=True)
@@ -224,7 +235,7 @@ def _plane_elem_geometry(head_dim: int, fmt: str) -> tuple[int, int, int, int]:
         return groups, head_dim, 4, 0
     if fmt == "i8":
         return groups, head_dim, 2, groups
-    # i4: packed 2 codes/byte and per-head packed 2 zero points/byte (ceil(G/2)).
+    # i4 / i4m: packed 2 codes/byte and per-head packed 2 zero points/byte (ceil(G/2)).
     return groups, head_dim // 2, 2, (groups + 1) // 2
 
 
@@ -579,6 +590,228 @@ def gqa_record_layout(
         record_bytes=record_bytes,
         pad_bytes=record_bytes - cursor,
     )
+
+
+@dataclass(frozen=True)
+class SealkvI4PlaneLayout:
+    """16 B-aligned binary layout of one ``sealkv_i4`` 16-token block-mean header plane.
+
+    Locked format (RFC #402 Q1 + #411):
+    - ``[0, kv_heads * (head_dim // 2))``: packed zero-is-zero two's-complement 4-bit
+      signed nibbles ``(q_signed & 0xF)`` with ``q_signed in [-7..+7]`` (``head h`` at
+      ``h * (head_dim // 2)``; low nibble = even dim ``2k``, high nibble = odd dim ``2k+1``).
+    - ``[scales_offset, scales_offset + kv_heads * 2)``: per-head FP16 round-up scales
+      (``head h`` at ``scales_offset + h * 2``).
+    - ``[unaligned_bytes, header_bytes)``: zero padding up to 16 B alignment.
+    All-zero bytes decode to exact IEEE ``+0.0`` (``q = 0``, ``scale = +0.0``).
+    """
+
+    kv_heads: int
+    head_dim: int
+    head_payload_bytes: int
+    payload_offset: int
+    payload_bytes: int
+    scales_offset: int
+    scales_bytes: int
+    unaligned_bytes: int
+    header_bytes: int
+    pad_bytes: int
+
+
+@dataclass(frozen=True)
+class SealkvI4GqaHeaderLayout:
+    """16 B-aligned ``sealkv_i4`` block header for a GQA page (combined K+V row or single plane).
+
+    - ``i4m`` K+V row: ``[K sealkv_i4 plane (16-B aligned) | V sealkv_i4 plane (16-B aligned)]``
+    - ``i8:i4m`` K+V row: ``[V sealkv_i4 plane (16-B aligned)]`` (``k_plane=None``)
+    - Single ``i4m`` plane (``v_dim == 0``): ``[K sealkv_i4 plane (16-B aligned)]``
+    - Non-BMS layouts: ``k_plane=None, v_plane=None, header_bytes=0``.
+    """
+
+    kv_heads: int
+    k_dim: int
+    v_dim: int
+    k_plane: SealkvI4PlaneLayout | None
+    v_plane: SealkvI4PlaneLayout | None
+    k_header_offset: int
+    v_header_offset: int
+    header_bytes: int
+
+
+@dataclass(frozen=True)
+class BmsPageLayout:
+    """16 B-aligned BMS page layout (``KV_BMS_PAGE_VERSION = 1``).
+
+    A page stores ``page_rows`` (positive multiple of 64) K1 token records of
+    ``record_bytes`` followed by ``page_rows // 16`` ``sealkv_i4`` headers of
+    ``header_bytes`` each. ``header_bytes == 0`` represents a plain (non-BMS) page.
+    """
+
+    page_rows: int
+    record_bytes: int
+    header_bytes: int
+    headers_per_page: int
+    headers_offset: int
+    page_stride_bytes: int
+    bytes_per_token: int
+
+
+def sealkv_i4_plane_layout(kv_heads: int, head_dim: int) -> SealkvI4PlaneLayout:
+    """Compute exact 16 B-aligned ``sealkv_i4`` header layout for one ``[kv_heads, head_dim]`` plane."""
+    kv_heads = int(kv_heads)
+    head_dim = int(head_dim)
+    if kv_heads <= 0:
+        raise ValueError(f"kv_heads must be positive, got {kv_heads}")
+    if head_dim <= 0 or head_dim % KV_INT_GROUP_SIZE != 0:
+        raise ValueError(
+            f"head_dim must be a positive multiple of {KV_INT_GROUP_SIZE}, got {head_dim}"
+        )
+    head_payload_bytes = head_dim // 2
+    payload_bytes = kv_heads * head_payload_bytes
+    scales_offset = payload_bytes
+    scales_bytes = kv_heads * 2
+    unaligned_bytes = scales_offset + scales_bytes
+    header_bytes = align_up(unaligned_bytes, KV_RECORD_ALIGN)
+    return SealkvI4PlaneLayout(
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        head_payload_bytes=head_payload_bytes,
+        payload_offset=0,
+        payload_bytes=payload_bytes,
+        scales_offset=scales_offset,
+        scales_bytes=scales_bytes,
+        unaligned_bytes=unaligned_bytes,
+        header_bytes=header_bytes,
+        pad_bytes=header_bytes - unaligned_bytes,
+    )
+
+
+def sealkv_i4_gqa_header_layout(layout: GqaRecordLayout) -> SealkvI4GqaHeaderLayout:
+    """Compute exact 16 B-aligned ``sealkv_i4`` block header layout for a GQA record layout."""
+    k_plane = (
+        sealkv_i4_plane_layout(layout.kv_heads, layout.k_dim)
+        if is_bms_fmt(layout.k_fmt)
+        else None
+    )
+    v_plane = (
+        sealkv_i4_plane_layout(layout.kv_heads, layout.v_dim)
+        if layout.v_dim > 0 and is_bms_fmt(layout.v_fmt)
+        else None
+    )
+    k_header_offset = 0
+    v_header_offset = k_plane.header_bytes if k_plane is not None else 0
+    header_bytes = v_header_offset + (v_plane.header_bytes if v_plane is not None else 0)
+    return SealkvI4GqaHeaderLayout(
+        kv_heads=layout.kv_heads,
+        k_dim=layout.k_dim,
+        v_dim=layout.v_dim,
+        k_plane=k_plane,
+        v_plane=v_plane,
+        k_header_offset=k_header_offset,
+        v_header_offset=v_header_offset,
+        header_bytes=header_bytes,
+    )
+
+
+def sealkv_i4_mla_header_layout(layout: MlaRecordLayout) -> SealkvI4PlaneLayout | None:
+    """Return the 16 B-aligned ``sealkv_i4`` header layout for MLA ``i4m`` (272 B for D=512), else ``None``."""
+    if not is_bms_fmt(layout.content_fmt):
+        return None
+    return sealkv_i4_plane_layout(1, layout.latent_dim)
+
+
+def bms_page_layout(
+    record_bytes: int,
+    header_bytes: int,
+    *,
+    page_rows: int = KV_BMS_SEAL_ROWS,
+) -> BmsPageLayout:
+    """Compute exact 16 B-aligned BMS page layout for ``page_rows`` records and ``page_rows // 16`` headers."""
+    page_rows = int(page_rows)
+    record_bytes = int(record_bytes)
+    header_bytes = int(header_bytes)
+    if page_rows <= 0 or page_rows % KV_BMS_SEAL_ROWS != 0:
+        raise ValueError(
+            f"BMS page_rows must be a positive multiple of {KV_BMS_SEAL_ROWS}, got {page_rows}"
+        )
+    if record_bytes <= 0 or record_bytes % KV_RECORD_ALIGN != 0:
+        raise ValueError(
+            f"record_bytes must be a positive multiple of {KV_RECORD_ALIGN}, got {record_bytes}"
+        )
+    if header_bytes < 0 or header_bytes % KV_RECORD_ALIGN != 0:
+        raise ValueError(
+            f"header_bytes must be a non-negative multiple of {KV_RECORD_ALIGN}, got {header_bytes}"
+        )
+    headers_per_page = page_rows // KV_BMS_BLOCK_ROWS
+    headers_offset = page_rows * record_bytes
+    page_stride_bytes = headers_offset + headers_per_page * header_bytes
+    bytes_per_token = record_bytes + header_bytes // KV_BMS_BLOCK_ROWS
+    return BmsPageLayout(
+        page_rows=page_rows,
+        record_bytes=record_bytes,
+        header_bytes=header_bytes,
+        headers_per_page=headers_per_page,
+        headers_offset=headers_offset,
+        page_stride_bytes=page_stride_bytes,
+        bytes_per_token=bytes_per_token,
+    )
+
+
+def gqa_bms_page_layout(
+    layout: GqaRecordLayout,
+    *,
+    page_rows: int = KV_BMS_SEAL_ROWS,
+) -> BmsPageLayout:
+    """Compute the :class:`BmsPageLayout` for a GQA record layout (plain stride when non-BMS)."""
+    hdr = sealkv_i4_gqa_header_layout(layout)
+    return bms_page_layout(layout.record_bytes, hdr.header_bytes, page_rows=page_rows)
+
+
+def mla_bms_page_layout(
+    layout: MlaRecordLayout,
+    *,
+    page_rows: int = KV_BMS_SEAL_ROWS,
+) -> BmsPageLayout:
+    """Compute the :class:`BmsPageLayout` for an MLA record layout (plain stride when non-BMS)."""
+    hdr = sealkv_i4_mla_header_layout(layout)
+    return bms_page_layout(
+        layout.record_bytes,
+        hdr.header_bytes if hdr is not None else 0,
+        page_rows=page_rows,
+    )
+
+
+def bms_header_byte_offset(
+    page_id: int,
+    block_idx: int,
+    page_layout: BmsPageLayout,
+) -> int:
+    """Host mirror of 64-bit byte offset of block header ``block_idx`` within ``page_id``."""
+    page_id = int(page_id)
+    block_idx = int(block_idx)
+    if page_id < 0:
+        raise ValueError("page_id must be non-negative")
+    if block_idx < 0 or block_idx >= page_layout.headers_per_page:
+        raise ValueError(
+            f"block_idx must be in [0, {page_layout.headers_per_page}), got {block_idx}"
+        )
+    return (
+        page_id * page_layout.page_stride_bytes
+        + page_layout.headers_offset
+        + block_idx * page_layout.header_bytes
+    )
+
+
+def bms_row_header_byte_offset(
+    slot: int,
+    page_layout: BmsPageLayout,
+) -> int:
+    """Host mirror of 64-bit byte offset of the 16-token block header covering ``slot``."""
+    slot = int(slot)
+    if slot < 0:
+        raise ValueError("slot must be non-negative")
+    page_id, in_page = divmod(slot, page_layout.page_rows)
+    return bms_header_byte_offset(page_id, in_page >> 4, page_layout)
 
 
 def slot_byte_offset(
@@ -2642,6 +2875,804 @@ def bf16_bits_to_f32(bits: Uint32, *, loc=None, ip=None) -> Float32:
     )
 
 
+@dsl_user_op
+def add_rn_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    """Strict IEEE-754 ``add.rn.f32`` (prevents FMA contraction across routes)."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
+            "add.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def sub_rn_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    """Strict IEEE-754 ``sub.rn.f32`` (prevents FMA contraction on ``x - mu_hat``)."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
+            "sub.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def mul_rn_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    """Strict IEEE-754 ``mul.rn.f32`` (prevents FMA contraction across routes)."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
+            "mul.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def fabs_f32(x: Float32, *, loc=None, ip=None) -> Float32:
+    """Exact IEEE-754 ``abs.f32``."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "abs.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def sealkv_i4x8_to_f32x8(
+    word: Uint32, scale: Float32, *, loc=None, ip=None
+) -> Tuple[Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32]:
+    """Decode 8 packed ``sealkv_i4`` two's-complement nibbles into exact FP32 ``q_signed * scale``.
+
+    Uses ``word ^ 0x88888888`` to convert zero-is-zero two's-complement nibbles
+    ``[-7..+7]`` into offset-binary ``[1..15]`` (``0 -> 8``) in one instruction,
+    then ``prmt + sub.f32 0f4B000008 + mul.rn.f32 scale``. All-zero bytes with
+    ``scale = +0.0`` decode to exact IEEE ``+0.0``.
+    """
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * 8),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Float32(scale).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 mx, mlo, mhi, m, u0, u1, u2, u3, u4, u5, u6, u7;
+            .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7;
+            xor.b32 mx, $8, 0x88888888;
+            and.b32 mlo, mx, 0x0F0F0F0F;
+            shr.b32 mhi, mx, 4;
+            and.b32 mhi, mhi, 0x0F0F0F0F;
+            mov.b32 m, 0x4B000000;
+            prmt.b32 u0, mlo, m, 0x7440;
+            prmt.b32 u1, mhi, m, 0x7440;
+            prmt.b32 u2, mlo, m, 0x7441;
+            prmt.b32 u3, mhi, m, 0x7441;
+            prmt.b32 u4, mlo, m, 0x7442;
+            prmt.b32 u5, mhi, m, 0x7442;
+            prmt.b32 u6, mlo, m, 0x7443;
+            prmt.b32 u7, mhi, m, 0x7443;
+            mov.b32 f0, u0;
+            mov.b32 f1, u1;
+            mov.b32 f2, u2;
+            mov.b32 f3, u3;
+            mov.b32 f4, u4;
+            mov.b32 f5, u5;
+            mov.b32 f6, u6;
+            mov.b32 f7, u7;
+            sub.f32 f0, f0, 0f4B000008;
+            sub.f32 f1, f1, 0f4B000008;
+            sub.f32 f2, f2, 0f4B000008;
+            sub.f32 f3, f3, 0f4B000008;
+            sub.f32 f4, f4, 0f4B000008;
+            sub.f32 f5, f5, 0f4B000008;
+            sub.f32 f6, f6, 0f4B000008;
+            sub.f32 f7, f7, 0f4B000008;
+            mul.rn.f32 $0, f0, $9;
+            mul.rn.f32 $1, f1, $9;
+            mul.rn.f32 $2, f2, $9;
+            mul.rn.f32 $3, f3, $9;
+            mul.rn.f32 $4, f4, $9;
+            mul.rn.f32 $5, f5, $9;
+            mul.rn.f32 $6, f6, $9;
+            mul.rn.f32 $7, f7, $9;
+        }
+        """,
+        "=f,=f,=f,=f,=f,=f,=f,=f,r,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), result, [i], loc=loc, ip=ip)) for i in range(8))
+
+
+@dsl_user_op
+def sealkv_i4x8_sub8_bf16x2x4(
+    word: Uint32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Decode 8 packed ``sealkv_i4`` nibbles into 4 exact unscaled ``bf16x2(q_signed)`` words.
+
+    Uses ``xor 0x88888888`` + ``prmt`` + ``lop3 0x43004300`` + ``add.rn.bf16x2 0xC308C308``
+    (``(128 + u) - 136 = q_signed in [-7..+7]``, exact in BF16; ``0x00 -> +0.0``).
+    """
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Uint32(word).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b32 mx, xhi, r0, r1, r2, r3, neg136;
+            xor.b32 mx, $4, 0x88888888;
+            shr.b32 xhi, mx, 4;
+            prmt.b32 r0, mx, xhi, 0x0400;
+            prmt.b32 r1, mx, xhi, 0x0501;
+            prmt.b32 r2, mx, xhi, 0x0602;
+            prmt.b32 r3, mx, xhi, 0x0703;
+            lop3.b32 r0, r0, 0x000F000F, 0x43004300, 0xEA;
+            lop3.b32 r1, r1, 0x000F000F, 0x43004300, 0xEA;
+            lop3.b32 r2, r2, 0x000F000F, 0x43004300, 0xEA;
+            lop3.b32 r3, r3, 0x000F000F, 0x43004300, 0xEA;
+            mov.b32 neg136, 0xC308C308;
+            add.rn.bf16x2 $0, r0, neg136;
+            add.rn.bf16x2 $1, r1, neg136;
+            add.rn.bf16x2 $2, r2, neg136;
+            add.rn.bf16x2 $3, r3, neg136;
+        }
+        """,
+        "=r,=r,=r,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def sealkv_i4x8_to_bf16x2x4(
+    word: Uint32, scale: Float32, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Decode 8 packed ``sealkv_i4`` nibbles into 4 scaled ``bf16x2(q_signed * scale)`` words."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Float32(scale).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 mx, mlo, mhi, m, u0, u1, u2, u3, u4, u5, u6, u7;
+            .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7;
+            xor.b32 mx, $4, 0x88888888;
+            and.b32 mlo, mx, 0x0F0F0F0F;
+            shr.b32 mhi, mx, 4;
+            and.b32 mhi, mhi, 0x0F0F0F0F;
+            mov.b32 m, 0x4B000000;
+            prmt.b32 u0, mlo, m, 0x7440;
+            prmt.b32 u1, mhi, m, 0x7440;
+            prmt.b32 u2, mlo, m, 0x7441;
+            prmt.b32 u3, mhi, m, 0x7441;
+            prmt.b32 u4, mlo, m, 0x7442;
+            prmt.b32 u5, mhi, m, 0x7442;
+            prmt.b32 u6, mlo, m, 0x7443;
+            prmt.b32 u7, mhi, m, 0x7443;
+            mov.b32 f0, u0;
+            mov.b32 f1, u1;
+            mov.b32 f2, u2;
+            mov.b32 f3, u3;
+            mov.b32 f4, u4;
+            mov.b32 f5, u5;
+            mov.b32 f6, u6;
+            mov.b32 f7, u7;
+            sub.f32 f0, f0, 0f4B000008;
+            sub.f32 f1, f1, 0f4B000008;
+            sub.f32 f2, f2, 0f4B000008;
+            sub.f32 f3, f3, 0f4B000008;
+            sub.f32 f4, f4, 0f4B000008;
+            sub.f32 f5, f5, 0f4B000008;
+            sub.f32 f6, f6, 0f4B000008;
+            sub.f32 f7, f7, 0f4B000008;
+            mul.rn.f32 f0, f0, $5;
+            mul.rn.f32 f1, f1, $5;
+            mul.rn.f32 f2, f2, $5;
+            mul.rn.f32 f3, f3, $5;
+            mul.rn.f32 f4, f4, $5;
+            mul.rn.f32 f5, f5, $5;
+            mul.rn.f32 f6, f6, $5;
+            mul.rn.f32 f7, f7, $5;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+            cvt.rn.bf16x2.f32 $1, f3, f2;
+            cvt.rn.bf16x2.f32 $2, f5, f4;
+            cvt.rn.bf16x2.f32 $3, f7, f6;
+        }
+        """,
+        "=r,=r,=r,=r,r,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def u4x8_asym_fma_mu_to_bf16x2x4(
+    word: Uint32,
+    scale: Float32,
+    zp: Uint32,
+    mu_word: Uint32,
+    mu_scale: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Widen 8 packed ``u4`` residual codes + 8 packed ``sealkv_i4`` mean nibbles via ``fma.rn.f32``.
+
+    Computes ``bf16(fma.rn.f32(q - zp, scale, mu_hat_f32))``. When ``mu_word == 0`` and
+    ``mu_scale == +0.0`` (open page), matches :func:`u4x8_asym_to_bf16x2x4` bit-for-bit.
+    """
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Float32(scale).ir_value(loc=loc, ip=ip),
+            Uint32(zp).ir_value(loc=loc, ip=ip),
+            Uint32(mu_word).ir_value(loc=loc, ip=ip),
+            Float32(mu_scale).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 xlo, xhi, mx, mlo, mhi, m, mz, u0, u1, u2, u3, u4, u5, u6, u7;
+            .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7, fmz;
+            .reg .f32 mu0, mu1, mu2, mu3, mu4, mu5, mu6, mu7;
+            mov.b32 m, 0x4B000000;
+            xor.b32 mx, $7, 0x88888888;
+            and.b32 mlo, mx, 0x0F0F0F0F;
+            shr.b32 mhi, mx, 4;
+            and.b32 mhi, mhi, 0x0F0F0F0F;
+            prmt.b32 u0, mlo, m, 0x7440;
+            prmt.b32 u1, mhi, m, 0x7440;
+            prmt.b32 u2, mlo, m, 0x7441;
+            prmt.b32 u3, mhi, m, 0x7441;
+            prmt.b32 u4, mlo, m, 0x7442;
+            prmt.b32 u5, mhi, m, 0x7442;
+            prmt.b32 u6, mlo, m, 0x7443;
+            prmt.b32 u7, mhi, m, 0x7443;
+            mov.b32 mu0, u0;
+            mov.b32 mu1, u1;
+            mov.b32 mu2, u2;
+            mov.b32 mu3, u3;
+            mov.b32 mu4, u4;
+            mov.b32 mu5, u5;
+            mov.b32 mu6, u6;
+            mov.b32 mu7, u7;
+            sub.f32 mu0, mu0, 0f4B000008;
+            sub.f32 mu1, mu1, 0f4B000008;
+            sub.f32 mu2, mu2, 0f4B000008;
+            sub.f32 mu3, mu3, 0f4B000008;
+            sub.f32 mu4, mu4, 0f4B000008;
+            sub.f32 mu5, mu5, 0f4B000008;
+            sub.f32 mu6, mu6, 0f4B000008;
+            sub.f32 mu7, mu7, 0f4B000008;
+            mul.rn.f32 mu0, mu0, $8;
+            mul.rn.f32 mu1, mu1, $8;
+            mul.rn.f32 mu2, mu2, $8;
+            mul.rn.f32 mu3, mu3, $8;
+            mul.rn.f32 mu4, mu4, $8;
+            mul.rn.f32 mu5, mu5, $8;
+            mul.rn.f32 mu6, mu6, $8;
+            mul.rn.f32 mu7, mu7, $8;
+            and.b32 xlo, $4, 0x0F0F0F0F;
+            shr.b32 xhi, $4, 4;
+            and.b32 xhi, xhi, 0x0F0F0F0F;
+            or.b32 mz, m, $6;
+            mov.b32 fmz, mz;
+            prmt.b32 u0, xlo, m, 0x7440;
+            prmt.b32 u1, xhi, m, 0x7440;
+            prmt.b32 u2, xlo, m, 0x7441;
+            prmt.b32 u3, xhi, m, 0x7441;
+            prmt.b32 u4, xlo, m, 0x7442;
+            prmt.b32 u5, xhi, m, 0x7442;
+            prmt.b32 u6, xlo, m, 0x7443;
+            prmt.b32 u7, xhi, m, 0x7443;
+            mov.b32 f0, u0;
+            mov.b32 f1, u1;
+            mov.b32 f2, u2;
+            mov.b32 f3, u3;
+            mov.b32 f4, u4;
+            mov.b32 f5, u5;
+            mov.b32 f6, u6;
+            mov.b32 f7, u7;
+            sub.f32 f0, f0, fmz;
+            sub.f32 f1, f1, fmz;
+            sub.f32 f2, f2, fmz;
+            sub.f32 f3, f3, fmz;
+            sub.f32 f4, f4, fmz;
+            sub.f32 f5, f5, fmz;
+            sub.f32 f6, f6, fmz;
+            sub.f32 f7, f7, fmz;
+            fma.rn.f32 f0, f0, $5, mu0;
+            fma.rn.f32 f1, f1, $5, mu1;
+            fma.rn.f32 f2, f2, $5, mu2;
+            fma.rn.f32 f3, f3, $5, mu3;
+            fma.rn.f32 f4, f4, $5, mu4;
+            fma.rn.f32 f5, f5, $5, mu5;
+            fma.rn.f32 f6, f6, $5, mu6;
+            fma.rn.f32 f7, f7, $5, mu7;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+            cvt.rn.bf16x2.f32 $1, f3, f2;
+            cvt.rn.bf16x2.f32 $2, f5, f4;
+            cvt.rn.bf16x2.f32 $3, f7, f6;
+        }
+        """,
+        "=r,=r,=r,=r,r,f,r,r,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def u4x8_asym_fmz_fma_mu_to_bf16x2x4(
+    word: Uint32,
+    scale: Float32,
+    fmz: Float32,
+    mu_word: Uint32,
+    mu_scale: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Widen 8 packed ``u4`` residual codes with precomputed ``fmz = 2^23 + zp`` + ``sealkv_i4`` mean."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Float32(scale).ir_value(loc=loc, ip=ip),
+            Float32(fmz).ir_value(loc=loc, ip=ip),
+            Uint32(mu_word).ir_value(loc=loc, ip=ip),
+            Float32(mu_scale).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 xlo, xhi, mx, mlo, mhi, m, u0, u1, u2, u3, u4, u5, u6, u7;
+            .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7;
+            .reg .f32 mu0, mu1, mu2, mu3, mu4, mu5, mu6, mu7;
+            mov.b32 m, 0x4B000000;
+            xor.b32 mx, $7, 0x88888888;
+            and.b32 mlo, mx, 0x0F0F0F0F;
+            shr.b32 mhi, mx, 4;
+            and.b32 mhi, mhi, 0x0F0F0F0F;
+            prmt.b32 u0, mlo, m, 0x7440;
+            prmt.b32 u1, mhi, m, 0x7440;
+            prmt.b32 u2, mlo, m, 0x7441;
+            prmt.b32 u3, mhi, m, 0x7441;
+            prmt.b32 u4, mlo, m, 0x7442;
+            prmt.b32 u5, mhi, m, 0x7442;
+            prmt.b32 u6, mlo, m, 0x7443;
+            prmt.b32 u7, mhi, m, 0x7443;
+            mov.b32 mu0, u0;
+            mov.b32 mu1, u1;
+            mov.b32 mu2, u2;
+            mov.b32 mu3, u3;
+            mov.b32 mu4, u4;
+            mov.b32 mu5, u5;
+            mov.b32 mu6, u6;
+            mov.b32 mu7, u7;
+            sub.f32 mu0, mu0, 0f4B000008;
+            sub.f32 mu1, mu1, 0f4B000008;
+            sub.f32 mu2, mu2, 0f4B000008;
+            sub.f32 mu3, mu3, 0f4B000008;
+            sub.f32 mu4, mu4, 0f4B000008;
+            sub.f32 mu5, mu5, 0f4B000008;
+            sub.f32 mu6, mu6, 0f4B000008;
+            sub.f32 mu7, mu7, 0f4B000008;
+            mul.rn.f32 mu0, mu0, $8;
+            mul.rn.f32 mu1, mu1, $8;
+            mul.rn.f32 mu2, mu2, $8;
+            mul.rn.f32 mu3, mu3, $8;
+            mul.rn.f32 mu4, mu4, $8;
+            mul.rn.f32 mu5, mu5, $8;
+            mul.rn.f32 mu6, mu6, $8;
+            mul.rn.f32 mu7, mu7, $8;
+            and.b32 xlo, $4, 0x0F0F0F0F;
+            shr.b32 xhi, $4, 4;
+            and.b32 xhi, xhi, 0x0F0F0F0F;
+            prmt.b32 u0, xlo, m, 0x7440;
+            prmt.b32 u1, xhi, m, 0x7440;
+            prmt.b32 u2, xlo, m, 0x7441;
+            prmt.b32 u3, xhi, m, 0x7441;
+            prmt.b32 u4, xlo, m, 0x7442;
+            prmt.b32 u5, xhi, m, 0x7442;
+            prmt.b32 u6, xlo, m, 0x7443;
+            prmt.b32 u7, xhi, m, 0x7443;
+            mov.b32 f0, u0;
+            mov.b32 f1, u1;
+            mov.b32 f2, u2;
+            mov.b32 f3, u3;
+            mov.b32 f4, u4;
+            mov.b32 f5, u5;
+            mov.b32 f6, u6;
+            mov.b32 f7, u7;
+            sub.f32 f0, f0, $6;
+            sub.f32 f1, f1, $6;
+            sub.f32 f2, f2, $6;
+            sub.f32 f3, f3, $6;
+            sub.f32 f4, f4, $6;
+            sub.f32 f5, f5, $6;
+            sub.f32 f6, f6, $6;
+            sub.f32 f7, f7, $6;
+            fma.rn.f32 f0, f0, $5, mu0;
+            fma.rn.f32 f1, f1, $5, mu1;
+            fma.rn.f32 f2, f2, $5, mu2;
+            fma.rn.f32 f3, f3, $5, mu3;
+            fma.rn.f32 f4, f4, $5, mu4;
+            fma.rn.f32 f5, f5, $5, mu5;
+            fma.rn.f32 f6, f6, $5, mu6;
+            fma.rn.f32 f7, f7, $5, mu7;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+            cvt.rn.bf16x2.f32 $1, f3, f2;
+            cvt.rn.bf16x2.f32 $2, f5, f4;
+            cvt.rn.bf16x2.f32 $3, f7, f6;
+        }
+        """,
+        "=r,=r,=r,=r,r,f,f,r,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def u4x8_asym_f16_1024_fma_mu_to_bf16x2x4(
+    word: Uint32,
+    scale: Float32,
+    neg_1024_zp_scale: Float32,
+    mu_word: Uint32,
+    mu_scale: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Widen 8 packed ``u4`` codes via ``0x6400`` FP16->F32 + FMA, then fold ``sealkv_i4`` mean.
+
+    Because both ``(q - zp) * scale`` (<= 15 sig bits) and ``q_mu * mu_scale`` (<= 14 sig bits)
+    are exact in FP32, ``fma.rn.f32(q_mu, mu_scale, (q - zp) * scale)`` is bit-for-bit identical
+    to ``fma.rn.f32(q - zp, scale, mu_hat_f32)`` while saving 8 FP32 multiplies per 8 elements.
+    """
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(word).ir_value(loc=loc, ip=ip),
+            Float32(scale).ir_value(loc=loc, ip=ip),
+            Float32(neg_1024_zp_scale).ir_value(loc=loc, ip=ip),
+            Uint32(mu_word).ir_value(loc=loc, ip=ip),
+            Float32(mu_scale).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 xlo, xhi, r0, r1, r2, r3, mx, mlo, mhi, m, u0, u1, u2, u3, u4, u5, u6, u7;
+            .reg .f16 h0, h1, h2, h3, h4, h5, h6, h7;
+            .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7;
+            .reg .f32 qm0, qm1, qm2, qm3, qm4, qm5, qm6, qm7;
+            and.b32 xlo, $4, 0x0F0F0F0F;
+            shr.b32 xhi, $4, 4;
+            and.b32 xhi, xhi, 0x0F0F0F0F;
+            prmt.b32 r0, xlo, 0x00006400, 0x5150;
+            prmt.b32 r1, xhi, 0x00006400, 0x5150;
+            prmt.b32 r2, xlo, 0x00006400, 0x5352;
+            prmt.b32 r3, xhi, 0x00006400, 0x5352;
+            mov.b32 {h0, h2}, r0;
+            mov.b32 {h1, h3}, r1;
+            mov.b32 {h4, h6}, r2;
+            mov.b32 {h5, h7}, r3;
+            cvt.f32.f16 f0, h0;
+            cvt.f32.f16 f1, h1;
+            cvt.f32.f16 f2, h2;
+            cvt.f32.f16 f3, h3;
+            cvt.f32.f16 f4, h4;
+            cvt.f32.f16 f5, h5;
+            cvt.f32.f16 f6, h6;
+            cvt.f32.f16 f7, h7;
+            fma.rn.f32 f0, f0, $5, $6;
+            fma.rn.f32 f1, f1, $5, $6;
+            fma.rn.f32 f2, f2, $5, $6;
+            fma.rn.f32 f3, f3, $5, $6;
+            fma.rn.f32 f4, f4, $5, $6;
+            fma.rn.f32 f5, f5, $5, $6;
+            fma.rn.f32 f6, f6, $5, $6;
+            fma.rn.f32 f7, f7, $5, $6;
+            xor.b32 mx, $7, 0x88888888;
+            and.b32 mlo, mx, 0x0F0F0F0F;
+            shr.b32 mhi, mx, 4;
+            and.b32 mhi, mhi, 0x0F0F0F0F;
+            mov.b32 m, 0x4B000000;
+            prmt.b32 u0, mlo, m, 0x7440;
+            prmt.b32 u1, mhi, m, 0x7440;
+            prmt.b32 u2, mlo, m, 0x7441;
+            prmt.b32 u3, mhi, m, 0x7441;
+            prmt.b32 u4, mlo, m, 0x7442;
+            prmt.b32 u5, mhi, m, 0x7442;
+            prmt.b32 u6, mlo, m, 0x7443;
+            prmt.b32 u7, mhi, m, 0x7443;
+            mov.b32 qm0, u0;
+            mov.b32 qm1, u1;
+            mov.b32 qm2, u2;
+            mov.b32 qm3, u3;
+            mov.b32 qm4, u4;
+            mov.b32 qm5, u5;
+            mov.b32 qm6, u6;
+            mov.b32 qm7, u7;
+            sub.f32 qm0, qm0, 0f4B000008;
+            sub.f32 qm1, qm1, 0f4B000008;
+            sub.f32 qm2, qm2, 0f4B000008;
+            sub.f32 qm3, qm3, 0f4B000008;
+            sub.f32 qm4, qm4, 0f4B000008;
+            sub.f32 qm5, qm5, 0f4B000008;
+            sub.f32 qm6, qm6, 0f4B000008;
+            sub.f32 qm7, qm7, 0f4B000008;
+            fma.rn.f32 f0, qm0, $8, f0;
+            fma.rn.f32 f1, qm1, $8, f1;
+            fma.rn.f32 f2, qm2, $8, f2;
+            fma.rn.f32 f3, qm3, $8, f3;
+            fma.rn.f32 f4, qm4, $8, f4;
+            fma.rn.f32 f5, qm5, $8, f5;
+            fma.rn.f32 f6, qm6, $8, f6;
+            fma.rn.f32 f7, qm7, $8, f7;
+            cvt.rn.bf16x2.f32 $0, f1, f0;
+            cvt.rn.bf16x2.f32 $1, f3, f2;
+            cvt.rn.bf16x2.f32 $2, f5, f4;
+            cvt.rn.bf16x2.f32 $3, f7, f6;
+        }
+        """,
+        "=r,=r,=r,=r,r,f,f,r,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@cute.jit
+def u4x16_asym_fma_mu_to_bf16x2x8(
+    lo: Uint32,
+    hi: Uint32,
+    scale: Float32,
+    zp: Uint32,
+    mu_lo: Uint32,
+    mu_hi: Uint32,
+    mu_scale: Float32,
+):
+    """Widen 16 packed ``u4`` residual codes + 16 ``sealkv_i4`` mean nibbles into 8 ``bf16x2`` words."""
+    b0, b1, b2, b3 = u4x8_asym_fma_mu_to_bf16x2x4(lo, scale, zp, mu_lo, mu_scale)
+    b4, b5, b6, b7 = u4x8_asym_fma_mu_to_bf16x2x4(hi, scale, zp, mu_hi, mu_scale)
+    return b0, b1, b2, b3, b4, b5, b6, b7
+
+
+@cute.jit
+def bms_mean16_prescaled_pairwise_f32(
+    y0: Float32,
+    y1: Float32,
+    y2: Float32,
+    y3: Float32,
+    y4: Float32,
+    y5: Float32,
+    y6: Float32,
+    y7: Float32,
+    y8: Float32,
+    y9: Float32,
+    y10: Float32,
+    y11: Float32,
+    y12: Float32,
+    y13: Float32,
+    y14: Float32,
+    y15: Float32,
+) -> Float32:
+    """Balanced pairwise tree sum of 16 pre-scaled (``sanitize(x_t) * 0.0625f``) values."""
+    s0 = add_rn_f32(y0, y1)
+    s1 = add_rn_f32(y2, y3)
+    s2 = add_rn_f32(y4, y5)
+    s3 = add_rn_f32(y6, y7)
+    s4 = add_rn_f32(y8, y9)
+    s5 = add_rn_f32(y10, y11)
+    s6 = add_rn_f32(y12, y13)
+    s7 = add_rn_f32(y14, y15)
+    t0 = add_rn_f32(s0, s1)
+    t1 = add_rn_f32(s2, s3)
+    t2 = add_rn_f32(s4, s5)
+    t3 = add_rn_f32(s6, s7)
+    u0 = add_rn_f32(t0, t1)
+    u1 = add_rn_f32(t2, t3)
+    return sanitize_f32_for_kv_quant(add_rn_f32(u0, u1))
+
+
+@cute.jit
+def bms_mean16_pairwise_f32(
+    x0: Float32,
+    x1: Float32,
+    x2: Float32,
+    x3: Float32,
+    x4: Float32,
+    x5: Float32,
+    x6: Float32,
+    x7: Float32,
+    x8: Float32,
+    x9: Float32,
+    x10: Float32,
+    x11: Float32,
+    x12: Float32,
+    x13: Float32,
+    x14: Float32,
+    x15: Float32,
+) -> Float32:
+    """Zero-overflow balanced pairwise tree mean over 16 BF16-rounded rows in FP32.
+
+    Sanitizes each input first (``NaN -> +0.0``, clamp ``[-2^126, +2^126]``), pre-scales
+    by exact ``0.0625f`` (``2^-4``), then sums in exact balanced pairwise order so even
+    all-``±2^126`` inputs never overflow ``FLT_MAX``.
+    """
+    inv16 = Float32(0.0625)
+    return bms_mean16_prescaled_pairwise_f32(
+        mul_rn_f32(sanitize_f32_for_kv_quant(x0), inv16),
+        mul_rn_f32(sanitize_f32_for_kv_quant(x1), inv16),
+        mul_rn_f32(sanitize_f32_for_kv_quant(x2), inv16),
+        mul_rn_f32(sanitize_f32_for_kv_quant(x3), inv16),
+        mul_rn_f32(sanitize_f32_for_kv_quant(x4), inv16),
+        mul_rn_f32(sanitize_f32_for_kv_quant(x5), inv16),
+        mul_rn_f32(sanitize_f32_for_kv_quant(x6), inv16),
+        mul_rn_f32(sanitize_f32_for_kv_quant(x7), inv16),
+        mul_rn_f32(sanitize_f32_for_kv_quant(x8), inv16),
+        mul_rn_f32(sanitize_f32_for_kv_quant(x9), inv16),
+        mul_rn_f32(sanitize_f32_for_kv_quant(x10), inv16),
+        mul_rn_f32(sanitize_f32_for_kv_quant(x11), inv16),
+        mul_rn_f32(sanitize_f32_for_kv_quant(x12), inv16),
+        mul_rn_f32(sanitize_f32_for_kv_quant(x13), inv16),
+        mul_rn_f32(sanitize_f32_for_kv_quant(x14), inv16),
+        mul_rn_f32(sanitize_f32_for_kv_quant(x15), inv16),
+    )
+
+
+@cute.jit
+def bms_mean16_lane16_f32(x: Float32) -> Float32:
+    """16-lane butterfly mirror of :func:`bms_mean16_pairwise_f32` (half-warp lanes ``0..15`` or ``16..31``)."""
+    val = mul_rn_f32(sanitize_f32_for_kv_quant(x), Float32(0.0625))
+    for shift in cutlass.range_constexpr(4):
+        other = Float32(cute.arch.shuffle_sync_bfly(val, offset=1 << shift))
+        val = add_rn_f32(val, other)
+    return sanitize_f32_for_kv_quant(val)
+
+
+@cute.jit
+def compute_sealkv_i4_scale(max_abs: Float32):
+    """Per-head / per-latent ``sealkv_i4`` FP16 round-up scale solver.
+
+    Returns ``(scale_f16_bits: Uint32, scale_f32: Float32)``. All-zero input returns ``(0, +0.0)``.
+    """
+    scale_f16_bits = Uint32(0)
+    scale = Float32(0.0)
+    if max_abs > Float32(0.0):
+        raw_scale = div_rn_f32(max_abs, Float32(float(KV_SEALKV_I4_QMAX)))
+        clamped_scale = fmin_f32(
+            fmax_f32(raw_scale, Float32(KV_FP16_MIN_SUBNORMAL)),
+            Float32(KV_FP16_MAX),
+        )
+        scale_f16_bits = cvt_f32_to_f16_bits_rp(clamped_scale)
+        scale = cvt_f16_bits_to_f32(scale_f16_bits)
+    return scale_f16_bits, scale
+
+
+@cute.jit
+def quantize_value_sealkv_i4(mu: Float32, scale: Float32) -> Int32:
+    """Quantize one sanitized FP32 mean value to signed ``[-7, +7]`` (returns ``0`` when ``scale == 0``)."""
+    q = Int32(0)
+    if scale > Float32(0.0):
+        qf = div_rn_f32(mu, scale)
+        qf = fmin_f32(
+            fmax_f32(qf, Float32(-float(KV_SEALKV_I4_QMAX))),
+            Float32(float(KV_SEALKV_I4_QMAX)),
+        )
+        q = cvt_rni_s32_f32(qf)
+    return q
+
+
+@cute.jit
+def sealkv_i4_signed_to_nibble(q_signed: Int32) -> Int32:
+    """Encode signed ``q_signed in [-7..+7]`` as zero-is-zero 4-bit two's-complement nibble."""
+    return q_signed & Int32(0xF)
+
+
+@cute.jit
+def sealkv_i4_pack_pair(q_even: Int32, q_odd: Int32) -> Uint8:
+    """Pack even/odd signed ``sealkv_i4`` codes into one byte (low nibble = even, high = odd)."""
+    return Uint8((q_even & Int32(0xF)) | ((q_odd & Int32(0xF)) << Int32(4)))
+
+
+@cute.jit
+def dequantize_sealkv_i4_scalar(q_signed: Int32, scale: Float32) -> Float32:
+    """Exact FP32 reconstruction ``mul.rn.f32(float(q_signed), scale)`` (``0 * +0.0 == +0.0``)."""
+    return mul_rn_f32(Float32(q_signed), scale)
+
+
+@cute.jit
+def slot_to_bms_header_ptr(
+    cache_base: Int64,
+    slot: Int64,
+    page_size: Int64,
+    page_stride_bytes: Int64,
+    headers_offset: Int64,
+    header_bytes: Int64,
+) -> Int64:
+    """64-bit address of the 16-token BMS header covering ``slot`` (strict ``Int64`` arithmetic)."""
+    page_id = slot // page_size
+    in_page = slot - page_id * page_size
+    block_idx = in_page >> Int64(4)
+    return cache_base + page_id * page_stride_bytes + headers_offset + block_idx * header_bytes
+
+
+@cute.jit
+def zero_bms_page_headers(
+    page_base: Int64,
+    headers_offset: cutlass.Constexpr,
+    total_header_bytes: cutlass.Constexpr,
+    tid: Int32,
+    num_threads: cutlass.Constexpr,
+):
+    """Zero all 16 B-aligned BMS headers of one page (RFC C4 header-zero invariant on row 0)."""
+    if const_expr(total_header_bytes > 0):
+        total_vecs: cutlass.Constexpr = total_header_bytes // 16
+        hdr_base = page_base + Int64(headers_offset)
+        for it in cutlass.range_constexpr((total_vecs + num_threads - 1) // num_threads):
+            vec = Int32(it * num_threads) + tid
+            if vec < Int32(total_vecs):
+                st_global_v4_u32(
+                    hdr_base + vec.to(Int64) * Int64(16),
+                    Uint32(0),
+                    Uint32(0),
+                    Uint32(0),
+                    Uint32(0),
+                )
+
+
 @cute.jit
 def _slot_to_record_ptr(
     cache_base: Int64,
@@ -2720,7 +3751,7 @@ def finish_mla_int_i4_zps(
     layout: MlaRecordLayout,
 ):
     """After a CTA barrier following :func:`store_mla_int_latent_group64`, pack ``i4`` ZP pairs."""
-    if const_expr(layout.content_fmt == "i4"):
+    if const_expr(layout.content_fmt in ("i4", "i4m")):
         num_pairs: cutlass.Constexpr = (layout.latent_groups + 1) // 2
         if tid < Int32(num_pairs):
             z0 = ld_shared_i32(zp_smem_addr + (tid * Int32(2)) * Int32(4))
@@ -4425,8 +5456,8 @@ def pack_mla_record_torch(
     latent: torch.Tensor, rope: torch.Tensor | None, layout: MlaRecordLayout
 ) -> torch.Tensor:
     """Bit-exact Torch reference packer returning ``uint8 [num_tokens, layout.record_bytes]``."""
-    if layout.content_fmt not in ("i8", "i4"):
-        raise ValueError(f"pack_mla_record_torch supports i8/i4, got {layout.content_fmt!r}")
+    if layout.content_fmt not in ("i8", "i4", "i4m"):
+        raise ValueError(f"pack_mla_record_torch supports i8/i4/i4m, got {layout.content_fmt!r}")
     num_tokens = latent.shape[0]
     out = torch.zeros((num_tokens, layout.record_bytes), dtype=torch.uint8, device=latent.device)
     bits = 8 if layout.content_fmt == "i8" else 4
@@ -4464,8 +5495,8 @@ def unpack_mla_record_torch(
     records: torch.Tensor, layout: MlaRecordLayout
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Bit-exact Torch reference unpacker returning ``(latent_bf16, rope_bf16 | None)``."""
-    if layout.content_fmt not in ("i8", "i4"):
-        raise ValueError(f"unpack_mla_record_torch supports i8/i4, got {layout.content_fmt!r}")
+    if layout.content_fmt not in ("i8", "i4", "i4m"):
+        raise ValueError(f"unpack_mla_record_torch supports i8/i4/i4m, got {layout.content_fmt!r}")
     num_tokens = records.shape[0]
     raw_payload = records[
         :, layout.latent_payload_offset : layout.latent_payload_offset + layout.latent_payload_bytes
@@ -4669,9 +5700,471 @@ def unpack_gqa_record_torch(
     return k, v
 
 
+def bms_mean16_torch(x: torch.Tensor, *, dim: int = -3) -> torch.Tensor:
+    """Bit-exact Torch mirror of :func:`bms_mean16_pairwise_f32` over 16 BF16-rounded rows.
+
+    Sanitizes each input first (K1 rule), pre-scales by exact ``0.0625f`` (``2^-4``) to prevent
+    ``±2^126`` FP32 overflow, and sums in exact balanced pairwise order ``(((y0+y1)+(y2+y3))+...)``.
+    """
+    dim = dim % x.ndim
+    if x.shape[dim] != KV_BMS_BLOCK_ROWS:
+        raise ValueError(
+            f"bms_mean16_torch expects size {KV_BMS_BLOCK_ROWS} along dim {dim}, got {x.shape[dim]}"
+        )
+    xs = sanitize_f32_for_kv_quant_torch(x.to(torch.bfloat16))
+    y = xs.movedim(dim, -1) * 0.0625
+    s8 = y[..., 0::2] + y[..., 1::2]
+    s4 = s8[..., 0::2] + s8[..., 1::2]
+    s2 = s4[..., 0::2] + s4[..., 1::2]
+    total = s2[..., 0] + s2[..., 1]
+    return sanitize_f32_for_kv_quant_torch(total)
+
+
+def quantize_sealkv_i4_header_torch(
+    mu: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Bit-exact Torch oracle for zero-is-zero symmetric two's-complement INT4 ``sealkv_i4`` header.
+
+    Input ``mu`` has shape ``[..., D]`` (``D`` even, typically a multiple of 64).
+    Returns ``(packed_u8 [..., D // 2], scale_f16 [...])`` where:
+    - low nibble = even dim ``2k``, high nibble = odd dim ``2k+1``
+    - stored nibble = ``q_signed & 0xF`` (``q_signed in [-7..+7]``, ``0 -> 0x0``)
+    - all-zero input gives ``scale_f16 = +0.0``, ``packed_u8 = 0x00``.
+    """
+    if mu.shape[-1] <= 0 or mu.shape[-1] % 2 != 0:
+        raise ValueError(f"sealkv_i4 last dim must be a positive even integer, got {mu.shape[-1]}")
+    muf = sanitize_f32_for_kv_quant_torch(mu)
+    max_abs = muf.abs().amax(dim=-1, keepdim=True)
+    nonzero = max_abs > 0.0
+    raw_scale = _div_rn_f32_torch(max_abs, float(KV_SEALKV_I4_QMAX))
+    clamped_scale = raw_scale.clamp(KV_FP16_MIN_SUBNORMAL, KV_FP16_MAX)
+    scale_f16 = torch.where(
+        nonzero,
+        f32_to_fp16_rp_torch(clamped_scale),
+        torch.zeros_like(clamped_scale, dtype=torch.float16),
+    )
+    scale = scale_f16.to(torch.float32)
+    safe_scale = torch.where(nonzero, scale, torch.ones_like(scale))
+    qf = (muf / safe_scale).clamp(-float(KV_SEALKV_I4_QMAX), float(KV_SEALKV_I4_QMAX))
+    q_signed = torch.where(
+        nonzero,
+        torch.round(qf).to(torch.int32),
+        torch.zeros_like(muf, dtype=torch.int32),
+    )
+    nibbles_u8 = (q_signed & 0xF).to(torch.uint8)
+    packed_u8 = _pack_u4_nibbles_torch(nibbles_u8)
+    return packed_u8, scale_f16.squeeze(-1)
+
+
+def dequantize_sealkv_i4_header_torch(
+    packed_u8: torch.Tensor, scale_f16: torch.Tensor
+) -> torch.Tensor:
+    """Bit-exact Torch oracle decoding ``sealkv_i4`` ``(packed_u8 [..., D // 2], scale_f16 [...])`` -> FP32 ``[..., D]``."""
+    d = packed_u8.shape[-1] * 2
+    nibbles = _unpack_u4_nibbles_torch(packed_u8, d)
+    q_signed = ((nibbles ^ 8).to(torch.int32) - 8).to(torch.float32)
+    scale = scale_f16.to(torch.float32).unsqueeze(-1)
+    return q_signed * scale
+
+
+def pack_sealkv_i4_plane_torch(
+    mu: torch.Tensor, plane_layout: SealkvI4PlaneLayout
+) -> torch.Tensor:
+    """Pack ``mu [..., kv_heads, head_dim]`` into 16 B-aligned ``uint8 [..., plane_layout.header_bytes]``."""
+    if mu.shape[-2:] != (plane_layout.kv_heads, plane_layout.head_dim):
+        raise ValueError(
+            f"mu trailing shape must be {(plane_layout.kv_heads, plane_layout.head_dim)}, got {tuple(mu.shape[-2:])}"
+        )
+    prefix = mu.shape[:-2]
+    out = torch.zeros((*prefix, plane_layout.header_bytes), dtype=torch.uint8, device=mu.device)
+    packed_u8, scale_f16 = quantize_sealkv_i4_header_torch(mu)
+    out[..., plane_layout.payload_offset : plane_layout.payload_offset + plane_layout.payload_bytes] = (
+        packed_u8.reshape(*prefix, plane_layout.payload_bytes)
+    )
+    out[..., plane_layout.scales_offset : plane_layout.scales_offset + plane_layout.scales_bytes] = (
+        scale_f16.contiguous().view(torch.uint8).reshape(*prefix, plane_layout.scales_bytes)
+    )
+    return out
+
+
+def unpack_sealkv_i4_plane_torch(
+    header_bytes: torch.Tensor, plane_layout: SealkvI4PlaneLayout
+) -> torch.Tensor:
+    """Unpack ``uint8 [..., plane_layout.header_bytes]`` into exact FP32 ``mu_hat [..., kv_heads, head_dim]``."""
+    if header_bytes.shape[-1] != plane_layout.header_bytes:
+        raise ValueError(
+            f"header_bytes last dim must be {plane_layout.header_bytes}, got {header_bytes.shape[-1]}"
+        )
+    prefix = header_bytes.shape[:-1]
+    packed_u8 = (
+        header_bytes[
+            ..., plane_layout.payload_offset : plane_layout.payload_offset + plane_layout.payload_bytes
+        ]
+        .contiguous()
+        .reshape(*prefix, plane_layout.kv_heads, plane_layout.head_payload_bytes)
+    )
+    scale_f16 = (
+        header_bytes[
+            ..., plane_layout.scales_offset : plane_layout.scales_offset + plane_layout.scales_bytes
+        ]
+        .contiguous()
+        .view(torch.float16)
+        .reshape(*prefix, plane_layout.kv_heads)
+    )
+    return dequantize_sealkv_i4_header_torch(packed_u8, scale_f16)
+
+
+def _dequantize_group64_asym_fma_mu_torch(
+    codes_u8: torch.Tensor,
+    scale_f16: torch.Tensor,
+    zp_u8: torch.Tensor,
+    mu_hat_f32: torch.Tensor,
+) -> torch.Tensor:
+    """Bit-exact Torch oracle for BMS widen-FMA: ``bf16(fma.rn.f32(q - zp, s, mu_hat_f32))``."""
+    q = codes_u8.to(torch.float32)
+    z = zp_u8.to(torch.float32).unsqueeze(-1)
+    s = scale_f16.to(torch.float32).unsqueeze(-1)
+    mu = mu_hat_f32.reshape(q.shape)
+    return fma_rn_f32_torch(q - z, s, mu).to(torch.bfloat16).reshape(
+        *codes_u8.shape[:-2], codes_u8.shape[-2] * codes_u8.shape[-1]
+    )
+
+
+def seal_gqa_bms_page_torch(
+    k: torch.Tensor,
+    v: torch.Tensor | None,
+    layout: GqaRecordLayout,
+    *,
+    page_rows: int = KV_BMS_SEAL_ROWS,
+) -> torch.Tensor:
+    """Bit-exact Torch oracle sealing one GQA BMS page (``page_rows`` BF16 rows -> ``uint8 [page_stride_bytes]``).
+
+    For ``i4m`` planes: computes exact balanced pairwise tree 16-token means, encodes 16-B aligned
+    ``sealkv_i4`` headers, subtracts ``mu_hat_f32`` from sanitized BF16 inputs via exact FP32
+    ``sub.rn.f32``, and quantizes residuals into unchanged K1 v1 ``i4`` token records.
+    Non-BMS planes (e.g., K in ``i8:i4m``) are packed with unchanged K1 v1 token records.
+    """
+    page_layout = gqa_bms_page_layout(layout, page_rows=page_rows)
+    hdr_layout = sealkv_i4_gqa_header_layout(layout)
+    if k.shape != (page_rows, layout.kv_heads, layout.k_dim):
+        raise ValueError(
+            f"k must have shape {(page_rows, layout.kv_heads, layout.k_dim)}, got {tuple(k.shape)}"
+        )
+    if layout.v_dim > 0:
+        if v is None or v.shape != (page_rows, layout.kv_heads, layout.v_dim):
+            raise ValueError(
+                f"v must have shape {(page_rows, layout.kv_heads, layout.v_dim)}, got {None if v is None else tuple(v.shape)}"
+            )
+    num_blocks = page_layout.headers_per_page
+    page = torch.zeros((page_layout.page_stride_bytes,), dtype=torch.uint8, device=k.device)
+    records = page[: page_layout.headers_offset].reshape(page_rows, layout.record_bytes)
+    headers = (
+        page[page_layout.headers_offset :].reshape(num_blocks, page_layout.header_bytes)
+        if page_layout.header_bytes > 0
+        else None
+    )
+
+    # K plane
+    if is_bms_fmt(layout.k_fmt):
+        assert hdr_layout.k_plane is not None and headers is not None
+        k_s = sanitize_f32_for_kv_quant_torch(k.to(torch.bfloat16))
+        k_blk = k_s.reshape(num_blocks, KV_BMS_BLOCK_ROWS, layout.kv_heads, layout.k_dim)
+        mu_k = bms_mean16_torch(k_blk, dim=1)
+        hdr_k = pack_sealkv_i4_plane_torch(mu_k, hdr_layout.k_plane)
+        headers[
+            :, hdr_layout.k_header_offset : hdr_layout.k_header_offset + hdr_layout.k_plane.header_bytes
+        ] = hdr_k
+        mu_k_hat = unpack_sealkv_i4_plane_torch(hdr_k, hdr_layout.k_plane)
+        k_res = (k_blk - mu_k_hat.unsqueeze(1)).reshape(page_rows, layout.kv_heads, layout.k_dim)
+        _pack_gqa_plane_into_torch(
+            k_res,
+            records,
+            fmt="i4",
+            kv_heads=layout.kv_heads,
+            head_dim=layout.k_dim,
+            payload_offset=layout.k_payload_offset,
+            payload_bytes=layout.k_payload_bytes,
+            scales_offset=layout.k_scales_offset,
+            scales_bytes=layout.k_scales_bytes,
+            zps_offset=layout.k_zps_offset,
+            zps_bytes=layout.k_zps_bytes,
+        )
+    else:
+        _pack_gqa_plane_into_torch(
+            k,
+            records,
+            fmt=layout.k_fmt,
+            kv_heads=layout.kv_heads,
+            head_dim=layout.k_dim,
+            payload_offset=layout.k_payload_offset,
+            payload_bytes=layout.k_payload_bytes,
+            scales_offset=layout.k_scales_offset,
+            scales_bytes=layout.k_scales_bytes,
+            zps_offset=layout.k_zps_offset,
+            zps_bytes=layout.k_zps_bytes,
+        )
+
+    # V plane
+    if layout.v_dim > 0:
+        assert v is not None
+        if is_bms_fmt(layout.v_fmt):
+            assert hdr_layout.v_plane is not None and headers is not None
+            v_s = sanitize_f32_for_kv_quant_torch(v.to(torch.bfloat16))
+            v_blk = v_s.reshape(num_blocks, KV_BMS_BLOCK_ROWS, layout.kv_heads, layout.v_dim)
+            mu_v = bms_mean16_torch(v_blk, dim=1)
+            hdr_v = pack_sealkv_i4_plane_torch(mu_v, hdr_layout.v_plane)
+            headers[
+                :, hdr_layout.v_header_offset : hdr_layout.v_header_offset + hdr_layout.v_plane.header_bytes
+            ] = hdr_v
+            mu_v_hat = unpack_sealkv_i4_plane_torch(hdr_v, hdr_layout.v_plane)
+            v_res = (v_blk - mu_v_hat.unsqueeze(1)).reshape(page_rows, layout.kv_heads, layout.v_dim)
+            _pack_gqa_plane_into_torch(
+                v_res,
+                records,
+                fmt="i4",
+                kv_heads=layout.kv_heads,
+                head_dim=layout.v_dim,
+                payload_offset=layout.v_payload_offset,
+                payload_bytes=layout.v_payload_bytes,
+                scales_offset=layout.v_scales_offset,
+                scales_bytes=layout.v_scales_bytes,
+                zps_offset=layout.v_zps_offset,
+                zps_bytes=layout.v_zps_bytes,
+            )
+        else:
+            _pack_gqa_plane_into_torch(
+                v,
+                records,
+                fmt=layout.v_fmt,
+                kv_heads=layout.kv_heads,
+                head_dim=layout.v_dim,
+                payload_offset=layout.v_payload_offset,
+                payload_bytes=layout.v_payload_bytes,
+                scales_offset=layout.v_scales_offset,
+                scales_bytes=layout.v_scales_bytes,
+                zps_offset=layout.v_zps_offset,
+                zps_bytes=layout.v_zps_bytes,
+            )
+    return page
+
+
+def unpack_gqa_bms_page_torch(
+    page_bytes: torch.Tensor,
+    layout: GqaRecordLayout,
+    *,
+    page_rows: int = KV_BMS_SEAL_ROWS,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Bit-exact Torch oracle unpacking one GQA BMS page (open or sealed) -> ``(k_bf16, v_bf16 | None)``."""
+    page_layout = gqa_bms_page_layout(layout, page_rows=page_rows)
+    hdr_layout = sealkv_i4_gqa_header_layout(layout)
+    if page_bytes.ndim != 1 or page_bytes.shape[0] < page_layout.page_stride_bytes:
+        raise ValueError(
+            f"page_bytes must be 1D uint8 with >= {page_layout.page_stride_bytes} bytes, got {tuple(page_bytes.shape)}"
+        )
+    num_blocks = page_layout.headers_per_page
+    records = page_bytes[: page_layout.headers_offset].reshape(page_rows, layout.record_bytes)
+    headers = (
+        page_bytes[page_layout.headers_offset : page_layout.page_stride_bytes].reshape(
+            num_blocks, page_layout.header_bytes
+        )
+        if page_layout.header_bytes > 0
+        else None
+    )
+
+    def _unpack_one(
+        fmt: str,
+        head_dim: int,
+        groups_per_head: int,
+        head_payload_bytes: int,
+        payload_offset: int,
+        payload_bytes: int,
+        scales_offset: int,
+        scales_bytes: int,
+        zp_bytes_per_head: int,
+        zps_offset: int,
+        zps_bytes: int,
+        hdr_plane: SealkvI4PlaneLayout | None,
+        hdr_offset: int,
+    ) -> torch.Tensor:
+        if not is_bms_fmt(fmt):
+            return _unpack_gqa_plane_from_torch(
+                records,
+                fmt=fmt,
+                kv_heads=layout.kv_heads,
+                head_dim=head_dim,
+                groups_per_head=groups_per_head,
+                head_payload_bytes=head_payload_bytes,
+                payload_offset=payload_offset,
+                payload_bytes=payload_bytes,
+                scales_offset=scales_offset,
+                scales_bytes=scales_bytes,
+                zp_bytes_per_head=zp_bytes_per_head,
+                zps_offset=zps_offset,
+                zps_bytes=zps_bytes,
+            )
+        assert hdr_plane is not None and headers is not None
+        raw_payload = records[:, payload_offset : payload_offset + payload_bytes].contiguous()
+        scales_f16 = (
+            records[:, scales_offset : scales_offset + scales_bytes]
+            .contiguous()
+            .view(torch.float16)
+            .reshape(page_rows, layout.kv_heads, groups_per_head)
+        )
+        raw_zps = (
+            records[:, zps_offset : zps_offset + zps_bytes]
+            .contiguous()
+            .reshape(page_rows, layout.kv_heads, zp_bytes_per_head)
+        )
+        codes = _unpack_u4_nibbles_torch(
+            raw_payload.reshape(page_rows, layout.kv_heads, head_payload_bytes), head_dim
+        ).reshape(page_rows, layout.kv_heads, groups_per_head, KV_INT_GROUP_SIZE)
+        zps = _unpack_u4_nibbles_torch(raw_zps, groups_per_head)
+        hdr_slice = headers[:, hdr_offset : hdr_offset + hdr_plane.header_bytes]
+        mu_hat = (
+            unpack_sealkv_i4_plane_torch(hdr_slice, hdr_plane)
+            .unsqueeze(1)
+            .expand(num_blocks, KV_BMS_BLOCK_ROWS, layout.kv_heads, head_dim)
+            .reshape(page_rows, layout.kv_heads, head_dim)
+        )
+        return _dequantize_group64_asym_fma_mu_torch(codes, scales_f16, zps, mu_hat)
+
+    k = _unpack_one(
+        layout.k_fmt,
+        layout.k_dim,
+        layout.k_groups_per_head,
+        layout.k_head_payload_bytes,
+        layout.k_payload_offset,
+        layout.k_payload_bytes,
+        layout.k_scales_offset,
+        layout.k_scales_bytes,
+        layout.k_zp_bytes_per_head,
+        layout.k_zps_offset,
+        layout.k_zps_bytes,
+        hdr_layout.k_plane,
+        hdr_layout.k_header_offset,
+    )
+    v: torch.Tensor | None = None
+    if layout.v_dim > 0:
+        v = _unpack_one(
+            layout.v_fmt,
+            layout.v_dim,
+            layout.v_groups_per_head,
+            layout.v_head_payload_bytes,
+            layout.v_payload_offset,
+            layout.v_payload_bytes,
+            layout.v_scales_offset,
+            layout.v_scales_bytes,
+            layout.v_zp_bytes_per_head,
+            layout.v_zps_offset,
+            layout.v_zps_bytes,
+            hdr_layout.v_plane,
+            hdr_layout.v_header_offset,
+        )
+    return k, v
+
+
+def seal_mla_bms_page_torch(
+    latent: torch.Tensor,
+    rope: torch.Tensor | None,
+    layout: MlaRecordLayout,
+    *,
+    page_rows: int = KV_BMS_SEAL_ROWS,
+) -> torch.Tensor:
+    """Bit-exact Torch oracle sealing one MLA ``i4m`` BMS page (``page_rows`` rows -> ``uint8 [page_stride_bytes]``)."""
+    if not is_bms_fmt(layout.content_fmt):
+        raise ValueError(f"seal_mla_bms_page_torch requires content_fmt='i4m', got {layout.content_fmt!r}")
+    if latent.shape != (page_rows, layout.latent_dim):
+        raise ValueError(
+            f"latent must have shape {(page_rows, layout.latent_dim)}, got {tuple(latent.shape)}"
+        )
+    page_layout = mla_bms_page_layout(layout, page_rows=page_rows)
+    hdr_plane = sealkv_i4_mla_header_layout(layout)
+    assert hdr_plane is not None
+    num_blocks = page_layout.headers_per_page
+    page = torch.zeros((page_layout.page_stride_bytes,), dtype=torch.uint8, device=latent.device)
+    lat_s = sanitize_f32_for_kv_quant_torch(latent.to(torch.bfloat16))
+    lat_blk = lat_s.reshape(num_blocks, KV_BMS_BLOCK_ROWS, 1, layout.latent_dim)
+    mu = bms_mean16_torch(lat_blk, dim=1)  # [num_blocks, 1, latent_dim]
+    hdr_bytes = pack_sealkv_i4_plane_torch(mu, hdr_plane)
+    page[page_layout.headers_offset :] = hdr_bytes.reshape(-1)
+    mu_hat = unpack_sealkv_i4_plane_torch(hdr_bytes, hdr_plane)  # [num_blocks, 1, latent_dim]
+    lat_res = (lat_blk - mu_hat.unsqueeze(1)).reshape(page_rows, layout.latent_dim)
+    records = pack_mla_record_torch(lat_res, rope, layout)
+    page[: page_layout.headers_offset] = records.reshape(-1)
+    return page
+
+
+def unpack_mla_bms_page_torch(
+    page_bytes: torch.Tensor,
+    layout: MlaRecordLayout,
+    *,
+    page_rows: int = KV_BMS_SEAL_ROWS,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Bit-exact Torch oracle unpacking one MLA ``i4m`` BMS page (open or sealed) -> ``(latent_bf16, rope_bf16 | None)``."""
+    if not is_bms_fmt(layout.content_fmt):
+        raise ValueError(f"unpack_mla_bms_page_torch requires content_fmt='i4m', got {layout.content_fmt!r}")
+    page_layout = mla_bms_page_layout(layout, page_rows=page_rows)
+    hdr_plane = sealkv_i4_mla_header_layout(layout)
+    assert hdr_plane is not None
+    if page_bytes.ndim != 1 or page_bytes.shape[0] < page_layout.page_stride_bytes:
+        raise ValueError(
+            f"page_bytes must be 1D uint8 with >= {page_layout.page_stride_bytes} bytes, got {tuple(page_bytes.shape)}"
+        )
+    num_blocks = page_layout.headers_per_page
+    records = page_bytes[: page_layout.headers_offset].reshape(page_rows, layout.record_bytes)
+    headers = page_bytes[page_layout.headers_offset : page_layout.page_stride_bytes].reshape(
+        num_blocks, hdr_plane.header_bytes
+    )
+    raw_payload = records[
+        :, layout.latent_payload_offset : layout.latent_payload_offset + layout.latent_payload_bytes
+    ].contiguous()
+    scales_f16 = (
+        records[:, layout.latent_scales_offset : layout.latent_scales_offset + layout.latent_scales_bytes]
+        .contiguous()
+        .view(torch.float16)
+        .reshape(page_rows, layout.latent_groups)
+    )
+    raw_zps = records[
+        :, layout.latent_zps_offset : layout.latent_zps_offset + layout.latent_zps_bytes
+    ].contiguous()
+    codes = _unpack_u4_nibbles_torch(raw_payload, layout.latent_dim).reshape(
+        page_rows, layout.latent_groups, KV_INT_GROUP_SIZE
+    )
+    zps = _unpack_u4_nibbles_torch(raw_zps, layout.latent_groups)
+    mu_hat = (
+        unpack_sealkv_i4_plane_torch(headers, hdr_plane)
+        .squeeze(1)
+        .unsqueeze(1)
+        .expand(num_blocks, KV_BMS_BLOCK_ROWS, layout.latent_dim)
+        .reshape(page_rows, layout.latent_dim)
+    )
+    latent = _dequantize_group64_asym_fma_mu_torch(codes, scales_f16, zps, mu_hat)
+    _, rope = unpack_mla_record_torch(records, layout)
+    return latent, rope
+
+
+def seal_bms_page_torch(
+    first: torch.Tensor,
+    second: torch.Tensor | None,
+    layout: GqaRecordLayout | MlaRecordLayout,
+    *,
+    page_rows: int = KV_BMS_SEAL_ROWS,
+) -> torch.Tensor:
+    """Unified bit-exact Torch oracle sealing one GQA or MLA BMS page."""
+    if isinstance(layout, GqaRecordLayout):
+        return seal_gqa_bms_page_torch(first, second, layout, page_rows=page_rows)
+    if isinstance(layout, MlaRecordLayout):
+        return seal_mla_bms_page_torch(first, second, layout, page_rows=page_rows)
+    raise TypeError(f"unsupported BMS layout type {type(layout).__name__}")
+
+
 __all__ = [
+    "BmsPageLayout",
     "GqaPlaneLayout",
     "GqaRecordLayout",
+    "KV_BMS_BLOCK_ROWS",
+    "KV_BMS_PAGE_VERSION",
+    "KV_BMS_SEAL_ROWS",
     "KV_FP16_MAX",
     "KV_FP16_MIN_SUBNORMAL",
     "KV_INT4_QMAX",
@@ -4680,8 +6173,19 @@ __all__ = [
     "KV_INT_LAYOUT_VERSION",
     "KV_INT_MAX_ABS_INPUT",
     "KV_RECORD_ALIGN",
+    "KV_SEALKV_I4_QMAX",
     "MlaRecordLayout",
+    "SealkvI4GqaHeaderLayout",
+    "SealkvI4PlaneLayout",
+    "add_rn_f32",
     "bf16_bits_to_f32",
+    "bms_header_byte_offset",
+    "bms_mean16_lane16_f32",
+    "bms_mean16_pairwise_f32",
+    "bms_mean16_prescaled_pairwise_f32",
+    "bms_mean16_torch",
+    "bms_page_layout",
+    "bms_row_header_byte_offset",
     "canonical_mla_kv_cache",
     "clear_kv_int_quant_caches",
     "compile_gqa_int_pack",
@@ -4690,52 +6194,80 @@ __all__ = [
     "compile_mla_int_unpack",
     "compute_asym_scale_zp",
     "compute_rope_i8_scale_offset",
+    "compute_sealkv_i4_scale",
     "cvt_f16_bits_to_f32",
     "cvt_f32_to_f16_bits",
     "cvt_f32_to_f16_bits_rp",
     "cvt_rni_s32_f32",
     "dequantize_group64_asym_torch",
     "dequantize_group64_rope_i8_torch",
+    "dequantize_sealkv_i4_header_torch",
+    "dequantize_sealkv_i4_scalar",
     "f32_to_fp16_rp_torch",
+    "fabs_f32",
     "finish_mla_int_i4_zps",
     "fma_rn_f32_torch",
+    "gqa_bms_page_layout",
     "gqa_plane_layout",
     "gqa_record_layout",
+    "is_bms_fmt",
     "kv_int_quant_cache_size",
     "ld_global_nc_u16",
     "ld_global_nc_v2_f32",
     "ld_shared_u16_zext",
     "ld_shared_u8_zext",
     "ld_shared_v2_f32",
+    "mla_bms_page_layout",
     "mla_kv_cache_tag",
     "mla_record_layout",
+    "mul_rn_f32",
     "pack_gqa_int_kv",
     "pack_gqa_record_torch",
     "pack_mla_int_kv",
     "pack_mla_record_torch",
+    "pack_sealkv_i4_plane_torch",
     "parse_mla_kv_cache",
     "quantize_group64_asym",
     "quantize_group64_asym_torch",
     "quantize_group64_rope_i8",
     "quantize_group64_rope_i8_torch",
+    "quantize_sealkv_i4_header_torch",
+    "quantize_value_sealkv_i4",
     "quantize_value_u8_rope",
     "quantize_value_u_asym",
     "sanitize_f32_for_kv_quant",
     "sanitize_f32_for_kv_quant_torch",
     "scale_bf16x2_by_f32x2",
+    "seal_bms_page_torch",
+    "seal_gqa_bms_page_torch",
+    "seal_mla_bms_page_torch",
+    "sealkv_i4_gqa_header_layout",
+    "sealkv_i4_mla_header_layout",
+    "sealkv_i4_pack_pair",
+    "sealkv_i4_plane_layout",
+    "sealkv_i4_signed_to_nibble",
+    "sealkv_i4x8_sub8_bf16x2x4",
+    "sealkv_i4x8_to_bf16x2x4",
+    "sealkv_i4x8_to_f32x8",
     "slot_byte_offset",
+    "slot_to_bms_header_ptr",
     "store_group64_u4_pairs",
     "store_group64_u4_strided32",
     "store_group64_u8_pairs",
     "store_group64_u8_strided32",
     "store_mla_int_latent_group64",
     "store_mla_rope_and_pad",
+    "sub_rn_f32",
+    "u4x16_asym_fma_mu_to_bf16x2x8",
     "u4x16_asym_to_bf16x2x8",
     "u4x2_asym_sub_zp_to_bf16x2",
     "u4x2_asym_to_bf16x2",
     "u4x4x2_per_elem_sub_zp_bf16x2x4",
+    "u4x8_asym_f16_1024_fma_mu_to_bf16x2x4",
     "u4x8_asym_f16_1024_fma_to_bf16x2x4",
     "u4x8_asym_f16_1024_noshift_to_bf16x2x4",
+    "u4x8_asym_fma_mu_to_bf16x2x4",
+    "u4x8_asym_fmz_fma_mu_to_bf16x2x4",
     "u4x8_asym_fmz_to_bf16x2x4",
     "u4x8_asym_sub_zp_fmz_to_bf16x2x4",
     "u4x8_asym_sub_zp_to_bf16x2x4",
@@ -4760,11 +6292,15 @@ __all__ = [
     "u8x8_asym_to_bf16x2x4",
     "u8x8_rope_to_bf16x2x4",
     "u8x8_sub_zp_bf16x2x4",
+    "unpack_gqa_bms_page_torch",
     "unpack_gqa_int_kv",
     "unpack_gqa_record_torch",
+    "unpack_mla_bms_page_torch",
     "unpack_mla_int_kv",
     "unpack_mla_record_torch",
+    "unpack_sealkv_i4_plane_torch",
     "warp_max_f32",
     "warp_min_f32",
+    "zero_bms_page_headers",
     "zp_to_magic_f32",
 ]
