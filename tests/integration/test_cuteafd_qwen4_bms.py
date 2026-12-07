@@ -3,9 +3,16 @@
 Covers:
   - CPU contracts, #411 shared vector page layouts, fail-closed guards (i4mr/i8:i4mr,
     dense Qwen non-BMS guards, decode max_rows <= 64, pre-AOT SMEM guard, qwen4moe_core
-    backwards-compatible 46-entry default vs 54-entry include_bms=True, offline SM120/SM121 AOT export)
-  - Shared AotProgram GQA BMS sealers (staging & direct-from-KV) + open packer across all
-    B5 GQA geometries: (2, 256), (4, 256), (4, 128), (8, 128), MiMo (4, 192|128), planar (4, 128|0)
+    backwards-compatible 46-entry default vs 56-entry include_bms=True, N3 host stride
+    alignment guards, offline SM120/SM121 AOT export)
+  - Shared AotProgram GQA BMS sealers (staging, packed BmsLaunchRows, separate K/V) + open
+    packer across all B5 GQA geometries: (2, 256), (4, 256), (4, 128), (8, 128), MiMo
+    (4, 192|128), planar (4, 128|0), plus N1 byte-for-byte parity vs #403 kv_int_quant.py
+    and N2 OOB page_id >= num_pages safe-skip proof
+  - I1 cold-replay / multi-row page-crossing staging hazard negative proof AND split-and-seal
+    positive proof reusing a single staging slot
+  - I2 Option (a) mixed-prefill E2E test (37 prefix + 160 prefill across P0/P1/P2 sealed + P3
+    open + decode completion) using strictly 1 persistent staging slot + reusable BmsLaunchRows
   - End-to-end Qwen4AttnPost open write -> AotProgram 64-token seal -> qwen4_sparse_gqa
     decode/verify/prefill (i4m & i8:i4m) vs Torch oracle + G3 bitwise K1 parity on open pages
   - Big-PID Int64 (> 4 GiB page pool tail with poisoned lower pool) across writer, sealer, attention
@@ -150,6 +157,8 @@ def test_qwen4_bms_contracts_411_vectors_and_fail_closed_cpu() -> None:
         with pytest.raises(ValueError, match="RHT_128"):
             gqa_bms_seal.compile_gqa_bms_seal_aot(kv_heads=2, head_dim=256, kv_format=rotated)
         with pytest.raises(ValueError, match="RHT_128"):
+            gqa_bms_seal.compile_gqa_bms_seal_from_launch_rows_aot(kv_heads=2, head_dim=256, kv_format=rotated)
+        with pytest.raises(ValueError, match="RHT_128"):
             gqa_bms_seal.compile_gqa_bms_seal_from_kv_aot(kv_heads=2, head_dim=256, kv_format=rotated)
         with pytest.raises(ValueError, match="RHT_128"):
             gqa_bms_seal.compile_gqa_bms_open_pack_aot(kv_heads=2, head_dim=256, kv_format=rotated)
@@ -182,11 +191,28 @@ def test_qwen4_bms_contracts_411_vectors_and_fail_closed_cpu() -> None:
     with pytest.raises(ValueError, match="single-plane"):
         gqa_bms_seal.compile_gqa_bms_seal_aot(kv_heads=4, k_dim=128, v_dim=0, kv_format="i8:i4m")
 
-    # 4. qwen4moe_core inventory backwards compatibility (46 default, 54 with include_bms=True).
+    # 3b. N3 host stride alignment & num_pages validation (CPU).
+    assert gqa_bms_seal.validate_staging_slot_stride(0) == 0
+    assert gqa_bms_seal.validate_staging_slot_stride(64 * 1024) == 64 * 1024
+    for bad_stride in (-8, -1, 1, 2, 4, 7, 64 * 1024 + 4, True):
+        with pytest.raises(ValueError, match="staging_slot_stride"):
+            gqa_bms_seal.validate_staging_slot_stride(bad_stride)
+    assert gqa_bms_seal.validate_launch_rows_stride(0, min_channels=1024) == 0
+    assert gqa_bms_seal.validate_launch_rows_stride(1024, min_channels=1024) == 1024
+    for bad_launch_stride in (-8, 512, 1020, 1025, 1028, False):
+        with pytest.raises(ValueError, match="launch_rows_stride"):
+            gqa_bms_seal.validate_launch_rows_stride(bad_launch_stride, min_channels=1024)
+    assert gqa_bms_seal.validate_num_pages(0) == 0
+    assert gqa_bms_seal.validate_num_pages(16) == 16
+    for bad_pages in (-1, -64, True):
+        with pytest.raises(ValueError, match="num_pages"):
+            gqa_bms_seal.validate_num_pages(bad_pages)
+
+    # 4. qwen4moe_core inventory backwards compatibility (46 default, 56 with include_bms=True).
     base_inv = core.program_inventory()
     full_inv = core.program_inventory(include_bms=True)
     assert len(base_inv) == 46
-    assert len(full_inv) == 54
+    assert len(full_inv) == 56
     expected_bms = {
         "qwen4moe_attn_post_kv_i8_i4m",
         "qwen4moe_attn_post_kv_i4m",
@@ -196,14 +222,20 @@ def test_qwen4_bms_contracts_411_vectors_and_fail_closed_cpu() -> None:
         "qwen4moe_sparse_gqa_kv_i4m_m4096",
         "qwen4moe_bms_seal_kv_i8_i4m",
         "qwen4moe_bms_seal_kv_i4m",
+        "qwen4moe_bms_seal_from_kv_i8_i4m",
+        "qwen4moe_bms_seal_from_kv_i4m",
     }
     assert set(full_inv) - set(base_inv) == expected_bms
     with pytest.raises(ValueError, match="no Qwen4 MoE nonexpert export"):
         core.compile_qwen4moe_core("qwen4moe_sparse_gqa_kv_i4m_m128")
-    with pytest.raises(ValueError, match="live_rows"):
-        core.compile_qwen4moe_core("qwen4moe_bms_seal_kv_i4m", live_rows=True)
-    with pytest.raises(ValueError, match="live_rows"):
-        core.compile_qwen4moe_core("qwen4moe_bms_seal_kv_i8_i4m", live_rows=True)
+    for eager_seal in (
+        "qwen4moe_bms_seal_kv_i4m",
+        "qwen4moe_bms_seal_kv_i8_i4m",
+        "qwen4moe_bms_seal_from_kv_i4m",
+        "qwen4moe_bms_seal_from_kv_i8_i4m",
+    ):
+        with pytest.raises(ValueError, match="live_rows"):
+            core.compile_qwen4moe_core(eager_seal, live_rows=True)
 
 
 @pytest.mark.parametrize("arch", (120, 121))
@@ -214,6 +246,8 @@ def test_qwen4moe_bms_offline_aot_export(tmp_path: Path, arch: int) -> None:
         "qwen4moe_sparse_gqa_kv_i4m_m64",
         "qwen4moe_bms_seal_kv_i4m",
         "qwen4moe_bms_seal_kv_i8_i4m",
+        "qwen4moe_bms_seal_from_kv_i4m",
+        "qwen4moe_bms_seal_from_kv_i8_i4m",
     )
     subprocess.run(
         [
@@ -234,28 +268,65 @@ def test_qwen4moe_bms_offline_aot_export(tmp_path: Path, arch: int) -> None:
     gqa_i4m = docs["qwen4moe_sparse_gqa_kv_i4m_m64"]
     seal_i4m = docs["qwen4moe_bms_seal_kv_i4m"]
     seal_i8 = docs["qwen4moe_bms_seal_kv_i8_i4m"]
+    seal_from_i4m = docs["qwen4moe_bms_seal_from_kv_i4m"]
+    seal_from_i8 = docs["qwen4moe_bms_seal_from_kv_i8_i4m"]
 
     assert post_i4m["geometry"]["bms_version"] == 1
+    assert post_i4m["geometry"]["kv_bms_page_version"] == 1
     assert post_i4m["geometry"]["page_stride_bytes"] == 38_016
     assert post_i4m["geometry"]["staging_channels"] == 1024
-    assert post_i4m["abi"]["pointers"][-2:] == [
+    assert post_i4m["geometry"]["staging_row_bytes"] == 2048
+    assert post_i4m["abi"]["pointers"][-3:] == [
         ["staging", "bfloat16", "[staging_slots,64,1024]", "inout"],
         ["staging_slots", "int32", "[rows]", "in"],
+        ["launch_rows", "bfloat16", "[rows,1024]", "out"],
     ]
-    assert post_i4m["abi"]["scalars"] == [["rows", "int32"], ["staging_slot_stride", "int64"]]
+    assert post_i4m["abi"]["scalars"] == [
+        ["rows", "int32"],
+        ["staging_slot_stride", "int64"],
+        ["launch_rows_stride", "int64"],
+    ]
 
     assert post_i8["geometry"]["page_stride_bytes"] == 53_312
     assert post_i8["geometry"]["staging_channels"] == 512
+    assert post_i8["geometry"]["staging_row_bytes"] == 1024
+    assert post_i8["abi"]["pointers"][-1] == ["launch_rows", "bfloat16", "[rows,512]", "out"]
 
     assert gqa_i4m["geometry"]["bms_version"] == 1
     assert gqa_i4m["geometry"]["page_stride_bytes"] == 38_016
     assert gqa_i4m["abi"]["pointers"][1] == ["kv_cache", "uint8", "[pages,38016]", "in"]
 
+    assert seal_i4m["geometry"]["kv_cache"] == "i4m"
+    assert seal_i4m["geometry"]["kv_bms_page_version"] == 1
     assert seal_i4m["geometry"]["page_stride_bytes"] == 38_016
     assert seal_i4m["geometry"]["staging_channels"] == 1024
-    assert seal_i4m["abi"]["scalars"] == [["staging_slot_stride", "int64"], ["count", "int32"]]
+    assert seal_i4m["geometry"]["staging_row_bytes"] == 2048
+    assert seal_i4m["abi"]["scalars"] == [
+        ["staging_slot_stride", "int64"],
+        ["num_pages", "int64"],
+        ["count", "int32"],
+    ]
+    assert seal_i8["geometry"]["kv_cache"] == "i8:i4m"
     assert seal_i8["geometry"]["page_stride_bytes"] == 53_312
     assert seal_i8["geometry"]["staging_channels"] == 512
+    assert seal_i8["geometry"]["staging_row_bytes"] == 1024
+
+    assert seal_from_i4m["geometry"]["mode"] == "launch_rows"
+    assert seal_from_i4m["geometry"]["kv_cache"] == "i4m"
+    assert seal_from_i4m["geometry"]["page_stride_bytes"] == 38_016
+    assert seal_from_i4m["geometry"]["staging_row_bytes"] == 2048
+    assert seal_from_i4m["abi"]["pointers"] == [
+        ["launch_rows", "bfloat16", "[rows,1024]", "in"],
+        ["kv_cache", "uint8", "[pages,38016]", "inout"],
+        ["token_starts", "int32", "[count]", "in"],
+        ["page_ids", "int32", "[count]", "in"],
+    ]
+    assert seal_from_i4m["abi"]["scalars"] == [["num_pages", "int64"], ["count", "int32"]]
+    assert seal_from_i8["geometry"]["mode"] == "launch_rows"
+    assert seal_from_i8["geometry"]["kv_cache"] == "i8:i4m"
+    assert seal_from_i8["geometry"]["page_stride_bytes"] == 53_312
+    assert seal_from_i8["abi"]["pointers"][0] == ["launch_rows", "bfloat16", "[rows,512]", "in"]
+    assert seal_from_i8["abi"]["scalars"] == [["num_pages", "int64"], ["count", "int32"]]
 
     expected_machine = 62 if arch == 120 else 183
     for name, rec in docs.items():
@@ -298,6 +369,7 @@ def test_shared_gqa_bms_seal_aot_geometries(kv_heads: int, k_dim: int, v_dim: in
     from b12x.integration.cuteafd.gqa_bms_seal import (
         compile_gqa_bms_open_pack_aot,
         compile_gqa_bms_seal_from_kv_aot,
+        compile_gqa_bms_seal_from_launch_rows_aot,
         compile_gqa_bms_seal_pages_aot,
     )
 
@@ -309,6 +381,7 @@ def test_shared_gqa_bms_seal_aot_geometries(kv_heads: int, k_dim: int, v_dim: in
     stride = page_layout.page_stride_bytes
 
     num_pages = 3
+    pool_pages = num_pages + 2
     k, v = _make_adversarial_kv(num_pages * 64, kv_heads, k_dim, v_dim, device=device, seed=19 + kv_heads)
 
     # Multi-layer strided BmsStaging layout: [req_slots, layers, 64, C] (testing layer 1 slice).
@@ -318,18 +391,30 @@ def test_shared_gqa_bms_seal_aot_geometries(kv_heads: int, k_dim: int, v_dim: in
     staging_layer = staging_all[:, 1]
     slot_stride_elems = num_layers * 64 * channels
 
+    # Packed BmsLaunchRows [tokens, C] matching staging per-row layout.
+    if kv_format == "i4m" and v is not None:
+        launch_rows = torch.cat([k.reshape(-1, kv_heads * k_dim), v.reshape(-1, kv_heads * v_dim)], dim=1).contiguous()
+    elif kv_format == "i8:i4m":
+        assert v is not None
+        launch_rows = v.reshape(-1, kv_heads * v_dim).contiguous()
+    else:
+        launch_rows = k.reshape(-1, kv_heads * k_dim).contiguous()
+
     # Pool layout with poison 0xFF and sentinel page 0 (0x5A) untouched.
-    pool_staging = torch.full((num_pages + 2, stride), 0xFF, dtype=torch.uint8, device=device)
+    pool_staging = torch.full((pool_pages, stride), 0xFF, dtype=torch.uint8, device=device)
     pool_staging[0].fill_(0x5A)
     pool_staging[-1].fill_(0xA5)
     pool_direct = pool_staging.clone()
+    pool_launch = pool_staging.clone()
 
     kw = dict(kv_heads=kv_heads, k_dim=k_dim, v_dim=v_dim, kv_format=kv_format)
     open_prog = compile_gqa_bms_open_pack_aot(**kw)
     seal_prog = compile_gqa_bms_seal_pages_aot(**kw)
+    launch_prog = compile_gqa_bms_seal_from_launch_rows_aot(**kw)
     direct_prog = compile_gqa_bms_seal_from_kv_aot(**kw)
     assert seal_prog.geometry["page_stride_bytes"] == stride
     assert seal_prog.geometry["staging_channels"] == channels
+    assert launch_prog.geometry["staging_row_bytes"] == channels * 2
 
     # Map logical pages 0,1,2 -> physical pages 3,1,2 and staging slots 2,0,3.
     phys_pages = [3, 1, 2]
@@ -345,17 +430,21 @@ def test_shared_gqa_bms_seal_aot_geometries(kv_heads: int, k_dim: int, v_dim: in
         # Open-pack all 3 pages (plus 0-row no-op check).
         if v is not None:
             open_prog.launch(
-                k, v, pool_staging, staging_layer, phys_slots, stage_slots, scalars=(slot_stride_elems, 0)
+                k, v, pool_staging, staging_layer, phys_slots, stage_slots,
+                scalars=(slot_stride_elems, pool_pages, 0),
             )
             open_prog.launch(
-                k, v, pool_staging, staging_layer, phys_slots, stage_slots, scalars=(slot_stride_elems, 192)
+                k, v, pool_staging, staging_layer, phys_slots, stage_slots,
+                scalars=(slot_stride_elems, pool_pages, 192),
             )
         else:
             open_prog.launch(
-                k, pool_staging, staging_layer, phys_slots, stage_slots, scalars=(slot_stride_elems, 0)
+                k, pool_staging, staging_layer, phys_slots, stage_slots,
+                scalars=(slot_stride_elems, pool_pages, 0),
             )
             open_prog.launch(
-                k, pool_staging, staging_layer, phys_slots, stage_slots, scalars=(slot_stride_elems, 192)
+                k, pool_staging, staging_layer, phys_slots, stage_slots,
+                scalars=(slot_stride_elems, pool_pages, 192),
             )
         torch.cuda.synchronize()
 
@@ -367,8 +456,9 @@ def test_shared_gqa_bms_seal_aot_geometries(kv_heads: int, k_dim: int, v_dim: in
             assert torch.equal(rec_bytes, expected_open[lp * 64 : (lp + 1) * 64])
             assert torch.count_nonzero(hdr_bytes) == 0
 
-        # Copy open-packed pages into pool_direct (for i8:i4m, K stays from open pack).
+        # Copy open-packed pages into pool_direct & pool_launch (for i8:i4m, K stays from open pack).
         pool_direct.copy_(pool_staging)
+        pool_launch.copy_(pool_staging)
 
         # Seal dynamically: count=0 (no-op), count=1, then count=3 (including negative-skip entry).
         seal_slots_t = torch.tensor([src_slots[0], -1, src_slots[1], src_slots[2]], dtype=torch.int32, device=device)
@@ -376,34 +466,42 @@ def test_shared_gqa_bms_seal_aot_geometries(kv_heads: int, k_dim: int, v_dim: in
         tok_starts_t = torch.tensor([0, -1, 64, 128], dtype=torch.int32, device=device)
 
         seal_prog.launch(
-            staging_layer, pool_staging, seal_slots_t, seal_pages_t, scalars=(slot_stride_elems, 0)
+            staging_layer, pool_staging, seal_slots_t, seal_pages_t,
+            scalars=(slot_stride_elems, pool_pages, 0),
         )
         seal_prog.launch(
-            staging_layer, pool_staging, seal_slots_t[:1], seal_pages_t[:1], scalars=(slot_stride_elems, 1)
+            staging_layer, pool_staging, seal_slots_t[:1], seal_pages_t[:1],
+            scalars=(slot_stride_elems, pool_pages, 1),
         )
         seal_prog.launch(
-            staging_layer, pool_staging, seal_slots_t[1:], seal_pages_t[1:], scalars=(slot_stride_elems, 3)
+            staging_layer, pool_staging, seal_slots_t[1:], seal_pages_t[1:],
+            scalars=(slot_stride_elems, pool_pages, 3),
         )
+
+        launch_prog.launch(launch_rows, pool_launch, tok_starts_t, seal_pages_t, scalars=(pool_pages, 0))
+        launch_prog.launch(launch_rows, pool_launch, tok_starts_t, seal_pages_t, scalars=(pool_pages, 4))
 
         if kv_format == "i4m" and v is not None:
-            direct_prog.launch(k, v, pool_direct, tok_starts_t, seal_pages_t, scalars=(0,))
-            direct_prog.launch(k, v, pool_direct, tok_starts_t, seal_pages_t, scalars=(4,))
+            direct_prog.launch(k, v, pool_direct, tok_starts_t, seal_pages_t, scalars=(pool_pages, 0))
+            direct_prog.launch(k, v, pool_direct, tok_starts_t, seal_pages_t, scalars=(pool_pages, 4))
         elif kv_format == "i8:i4m":
             assert v is not None
-            direct_prog.launch(v, pool_direct, tok_starts_t, seal_pages_t, scalars=(0,))
-            direct_prog.launch(v, pool_direct, tok_starts_t, seal_pages_t, scalars=(4,))
+            direct_prog.launch(v, pool_direct, tok_starts_t, seal_pages_t, scalars=(pool_pages, 0))
+            direct_prog.launch(v, pool_direct, tok_starts_t, seal_pages_t, scalars=(pool_pages, 4))
         else:
-            direct_prog.launch(k, pool_direct, tok_starts_t, seal_pages_t, scalars=(0,))
-            direct_prog.launch(k, pool_direct, tok_starts_t, seal_pages_t, scalars=(4,))
+            direct_prog.launch(k, pool_direct, tok_starts_t, seal_pages_t, scalars=(pool_pages, 0))
+            direct_prog.launch(k, pool_direct, tok_starts_t, seal_pages_t, scalars=(pool_pages, 4))
         torch.cuda.synchronize()
 
-    # G1 + G2: staging seal == direct-KV seal == Torch oracle BYTE-FOR-BYTE!
+    # G1 + G2: staging seal == launch_rows seal == direct-KV seal == Torch oracle BYTE-FOR-BYTE!
     for lp, pp in enumerate(phys_pages):
         span = slice(lp * 64, (lp + 1) * 64)
         want = seal_gqa_bms_page_torch(k[span], None if v is None else v[span], layout)
         assert torch.equal(pool_staging[pp], want)
+        assert torch.equal(pool_launch[pp], want)
         assert torch.equal(pool_direct[pp], want)
     assert (pool_staging[0] == 0x5A).all() and (pool_staging[-1] == 0xA5).all()
+    assert (pool_launch[0] == 0x5A).all() and (pool_launch[-1] == 0xA5).all()
     assert (pool_direct[0] == 0x5A).all() and (pool_direct[-1] == 0xA5).all()
 
 
@@ -447,8 +545,9 @@ def test_shared_gqa_bms_seal_aot_411_vectors_and_big_pid_graph() -> None:
     seal_prog = compile_gqa_bms_seal_aot(kv_heads=2, head_dim=256, kv_format="i4m")
     want = seal_gqa_bms_page_torch(k, v, layout)
 
+    pool_pages = high_page + 2
     with kernel_resolution_guard("big-pid sealer graph"):
-        seal_prog.launch(staging, pool, src_slots, pids, scalars=(64 * 1024, 1))
+        seal_prog.launch(staging, pool, src_slots, pids, scalars=(64 * 1024, pool_pages, 1))
         torch.cuda.synchronize()
         assert torch.equal(pool[high_page], want)
         assert (pool[0] == 0x5A).all()
@@ -456,7 +555,7 @@ def test_shared_gqa_bms_seal_aot_411_vectors_and_big_pid_graph() -> None:
         # CUDA graph capture/replay of sealer (direct outside-decode-graph launch is also graph-safe).
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            seal_prog.launch(staging, pool, src_slots, pids, scalars=(64 * 1024, 1))
+            seal_prog.launch(staging, pool, src_slots, pids, scalars=(64 * 1024, pool_pages, 1))
         pool[high_page].fill_(0xFF)
         alloc = torch.cuda.memory_allocated()
         graph.replay()
@@ -567,7 +666,7 @@ def test_qwen4_bms_end_to_end_open_seal_attend(fmt: str, geom_kind: str, route: 
     assert bms_post.geometry["page_stride_bytes"] == page_stride
     assert bms_post.geometry["staging_channels"] == channels
 
-    # Also test negative kv_slots skip and negative staging_slots skip in a separate probe slice.
+    # Also test negative kv_slots skip, negative staging_slots skip, and disabled launch_rows (None, stride=0).
     probe_cache = torch.full((2, page_stride), 0xA5, dtype=torch.uint8, device=device)
     probe_stage = torch.full((2, 64, channels), 3.0, dtype=torch.bfloat16, device=device)
     probe_kv_slots = torch.tensor([-1, 64], dtype=torch.int64, device=device)
@@ -581,7 +680,7 @@ def test_qwen4_bms_end_to_end_open_seal_attend(fmt: str, geom_kind: str, route: 
         proj[:2], *norms, rope_pos[:2], block_pos[:2], probe_kv_slots,
         torch.tensor([-1, -1], dtype=torch.int64, device=device),
         probe_cache, probe_raw, probe_idx, probe_q, probe_gate, probe_iq,
-        probe_stage, probe_stage_slots, scalars=(2, 64 * channels),
+        probe_stage, probe_stage_slots, None, scalars=(2, 64 * channels, 0),
     )
     torch.cuda.synchronize()
     assert (probe_cache[0] == 0xA5).all()  # negative kv_slots skipped page 0
@@ -589,11 +688,12 @@ def test_qwen4_bms_end_to_end_open_seal_attend(fmt: str, geom_kind: str, route: 
     assert torch.count_nonzero(probe_cache[1, page_layout.headers_offset :]) == 0  # row 1 wrote in_page==0 & zeroed headers!
     assert (probe_raw[:64] == 7.0).all()  # negative kv_slots skipped token_keys
 
-    # Main 256-token open-page write.
+    # Main 256-token open-page write (with launch_rows enabled too!).
+    bms_launch_rows = torch.full((total_tokens, channels), float("nan"), dtype=torch.bfloat16, device=device)
     bms_post.launch(
         proj, *norms, rope_pos, block_pos, kv_slots, pool_slots,
         bms_cache, bms_raw, bms_idx, bms_q, bms_gate, bms_iq,
-        staging_layer, staging_slots, scalars=(total_tokens, slot_stride_elems),
+        staging_layer, staging_slots, bms_launch_rows, scalars=(total_tokens, slot_stride_elems, channels),
     )
     torch.cuda.synchronize()
 
@@ -660,7 +760,7 @@ def test_qwen4_bms_end_to_end_open_seal_attend(fmt: str, geom_kind: str, route: 
     seal_prog = compile_gqa_bms_seal_aot(kv_heads=g.kv_heads, head_dim=g.head_dim, kv_format=fmt)
     seal_src = torch.tensor([1, 2, 3], dtype=torch.int32, device=device)
     seal_pids = torch.tensor(phys_pages[:3], dtype=torch.int32, device=device)
-    seal_prog.launch(staging_layer, bms_cache, seal_src, seal_pids, scalars=(slot_stride_elems, 3))
+    seal_prog.launch(staging_layer, bms_cache, seal_src, seal_pids, scalars=(slot_stride_elems, num_pages + 2, 3))
     torch.cuda.synchronize()
 
     # Check sealed page bytes bit-exact vs Torch oracle & unpack mixed sealed + open oracle!
@@ -707,8 +807,8 @@ def test_qwen4_bms_end_to_end_open_seal_attend(fmt: str, geom_kind: str, route: 
         torch.tensor([phys_pages[0] * 64], dtype=torch.int64, device=device),
         torch.tensor([-1], dtype=torch.int64, device=device),
         bms_cache, bms_raw, bms_idx, bms_q[:1], bms_gate[:1], bms_iq[:1],
-        staging_layer, torch.tensor([0], dtype=torch.int32, device=device),
-        scalars=(1, slot_stride_elems),
+        staging_layer, torch.tensor([0], dtype=torch.int32, device=device), None,
+        scalars=(1, slot_stride_elems, 0),
     )
     torch.cuda.synchronize()
     assert torch.count_nonzero(bms_cache[phys_pages[0], page_layout.headers_offset :]) == 0
@@ -766,18 +866,18 @@ def test_qwen4moe_bms_live_rows_and_core_inventory_gpu(fmt: str) -> None:
     iq_e = torch.full((bucket, g.index_heads, 128), float("nan"), dtype=torch.bfloat16, device=device)
     iq_l = iq_e.clone()
 
-    # Populate full page 0 first, then seal page 0, then compare live_rows=3 on page 1.
+    # Populate full page 0 first, then seal page 0, then compare live_rows=3 on page 1 (launch_rows disabled).
     full_q = torch.empty(64, g.heads, 256, dtype=torch.bfloat16, device=device)
     full_gate = torch.empty(64, g.heads * 256, dtype=torch.bfloat16, device=device)
     full_iq = torch.empty(64, g.index_heads, 128, dtype=torch.bfloat16, device=device)
     post_eager.launch(
         proj, *norms, rope, block_rope, kv_slots, pool_slots,
         cache_e, raw_e, idx_e, full_q, full_gate, full_iq,
-        stage_e, stage_slots, scalars=(64, 64 * channels),
+        stage_e, stage_slots, None, scalars=(64, 64 * channels, 0),
     )
     seal_prog.launch(
         stage_e, cache_e, torch.tensor([0], dtype=torch.int32, device=device),
-        torch.tensor([0], dtype=torch.int32, device=device), scalars=(64 * channels, 1),
+        torch.tensor([0], dtype=torch.int32, device=device), scalars=(64 * channels, 2, 1),
     )
     torch.cuda.synchronize()
     cache_l.copy_(cache_e)
@@ -788,12 +888,12 @@ def test_qwen4moe_bms_live_rows_and_core_inventory_gpu(fmt: str) -> None:
     post_eager.launch(
         proj[:live], *norms, rope[:live], block_rope[:live], slots_p1[:live], pool_slots[:live],
         cache_e, raw_e, idx_e, q_e[:live], gate_e[:live], iq_e[:live],
-        stage_e, stage_slots_p1[:live], scalars=(live, 64 * channels),
+        stage_e, stage_slots_p1[:live], None, scalars=(live, 64 * channels, 0),
     )
     post_live.launch(
         proj[:bucket], *norms, rope[:bucket], block_rope[:bucket], slots_p1, pool_slots[:bucket],
         cache_l, raw_l, idx_l, q_l, gate_l, iq_l,
-        stage_l, stage_slots_p1, d_live, scalars=(bucket, 64 * channels),
+        stage_l, stage_slots_p1, None, d_live, scalars=(bucket, 64 * channels, 0),
     )
     torch.cuda.synchronize()
 
@@ -881,13 +981,13 @@ def test_qwen4_bms_big_pid_int64(fmt: str, route: str) -> None:
     post_prog.launch(
         proj, *norms, rope, block_rope, low_slots, pool_slots,
         low_cache, low_raw, low_idx, q_low, gate_low, iq_low,
-        low_stage, stage_slots, scalars=(total_tokens, 64 * channels),
+        low_stage, stage_slots, None, scalars=(total_tokens, 64 * channels, 0),
     )
     seal_prog.launch(
         low_stage, low_cache,
         torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
         torch.tensor(low_pages[:3], dtype=torch.int32, device=device),
-        scalars=(64 * channels, 3),
+        scalars=(64 * channels, 6, 3),
     )
     torch.cuda.synchronize()
 
@@ -909,13 +1009,13 @@ def test_qwen4_bms_big_pid_int64(fmt: str, route: str) -> None:
     post_prog.launch(
         proj, *norms, rope, block_rope, high_slots, pool_slots,
         big_cache, big_raw, big_idx, q_big, gate_big, iq_big,
-        big_stage, stage_slots, scalars=(total_tokens, 64 * channels),
+        big_stage, stage_slots, None, scalars=(total_tokens, 64 * channels, 0),
     )
     seal_prog.launch(
         big_stage, big_cache,
         torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
         torch.tensor(high_pages[:3], dtype=torch.int32, device=device),
-        scalars=(64 * channels, 3),
+        scalars=(64 * channels, high_page + num_pages, 3),
     )
     torch.cuda.synchronize()
 
@@ -1028,11 +1128,11 @@ def test_qwen4_bms_spec_eq_decode_and_cuda_graph(fmt: str, geom_kind: str, plan_
     d_live = torch.tensor([64], dtype=torch.int32, device=device)
 
     with kernel_resolution_guard("Qwen4 BMS spec == decode & graphs"):
-        # Populate all 4 pages as open first.
+        # Populate all 4 pages as open first (launch_rows disabled).
         post_prog.launch(
             proj, *norms, rope, block_rope, kv_slots, pool_slots,
             cache, raw, idx_cache, q_all, gate_all, iq_all,
-            staging, stage_slots, scalars=(total_tokens, 64 * channels),
+            staging, stage_slots, None, scalars=(total_tokens, 64 * channels, 0),
         )
         torch.cuda.synchronize()
 
@@ -1051,7 +1151,7 @@ def test_qwen4_bms_spec_eq_decode_and_cuda_graph(fmt: str, geom_kind: str, plan_
                 staging, cache,
                 torch.tensor([seal_page], dtype=torch.int32, device=device),
                 torch.tensor([seal_page], dtype=torch.int32, device=device),
-                scalars=(64 * channels, 1),
+                scalars=(64 * channels, num_pages, 1),
             )
             torch.cuda.synchronize()
             d_live.fill_(64)
@@ -1113,7 +1213,7 @@ def test_qwen4_bms_spec_eq_decode_and_cuda_graph(fmt: str, geom_kind: str, plan_
             post_live.launch(
                 proj[192:256], *norms, rope[192:256], block_rope[192:256], p3_slots, pool_slots[192:256],
                 cache, raw, idx_cache, post_q, post_gate, post_iq,
-                staging, p3_stage_slots, d_live, scalars=(64, 64 * channels),
+                staging, p3_stage_slots, None, d_live, scalars=(64, 64 * channels, 0),
             )
         ref_p3 = cache[3].clone()
         ref_stage3 = staging[3].clone()
@@ -1126,3 +1226,605 @@ def test_qwen4_bms_spec_eq_decode_and_cuda_graph(fmt: str, geom_kind: str, plan_
         assert torch.cuda.memory_allocated() == alloc
         assert torch.equal(cache[3], ref_p3)
         assert torch.equal(staging[3].view(torch.int16), ref_stage3.view(torch.int16))
+
+
+# ---------------------------------------------------------------------------
+# GPU: Review #1152 N1 (#403 Parity), N2 (OOB page_id Guard), N3 (Host Stride Guards)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "kv_heads,k_dim,v_dim,kv_format",
+    [
+        (2, 256, 256, "i4m"),
+        (2, 256, 256, "i8:i4m"),
+        (4, 192, 128, "i4m"),
+        (4, 128, 0, "i4m"),
+    ],
+)
+def test_gqa_bms_seal_aot_matches_403_kernels_byte_for_byte(
+    kv_heads: int, k_dim: int, v_dim: int, kv_format: str
+) -> None:
+    """N1: Verify gqa_bms_seal.py AOT programs match #403 kv_int_quant.py kernels byte-for-byte."""
+    require_b12x()
+    from b12x.attention._shared.gqa_int_cache import integer_bms_channels
+    from b12x.attention._shared.kv_int_quant import (
+        allocate_bms_kv_cache,
+        gqa_bms_page_layout,
+        gqa_record_layout,
+        pack_gqa_bms_open_kv,
+        seal_gqa_bms_pages,
+        seal_gqa_bms_pages_from_kv,
+    )
+    from b12x.integration.cuteafd.gqa_bms_seal import (
+        compile_gqa_bms_open_pack_aot,
+        compile_gqa_bms_seal_aot,
+        compile_gqa_bms_seal_from_kv_aot,
+        compile_gqa_bms_seal_from_launch_rows_aot,
+    )
+
+    device = torch.device("cuda")
+    k_fmt, _, v_fmt = kv_format.partition(":")
+    layout = gqa_record_layout(kv_heads, k_dim, v_dim, k_fmt, v_fmt or k_fmt if v_dim > 0 else "bf16")
+    page_layout = gqa_bms_page_layout(layout, page_rows=64)
+    channels = integer_bms_channels(layout)
+
+    def _strided_view(raw: torch.Tensor) -> torch.Tensor:
+        return torch.as_strided(
+            raw,
+            size=(raw.shape[0], page_layout.page_rows, page_layout.record_bytes),
+            stride=(page_layout.page_stride_bytes, page_layout.record_bytes, 1),
+        )
+
+    num_pages = 3
+    pool_pages = 5
+    k, v = _make_adversarial_kv(num_pages * 64, kv_heads, k_dim, v_dim, device=device, seed=1152 + kv_heads)
+
+    phys_pages = [3, 1, 2]
+    src_slots = [2, 0, 1]
+    phys_slots = torch.cat([torch.arange(p * 64, p * 64 + 64, dtype=torch.int64, device=device) for p in phys_pages])
+    stage_slots = torch.cat([torch.full((64,), s, dtype=torch.int32, device=device) for s in src_slots])
+    seal_slots = torch.tensor(src_slots, dtype=torch.int32, device=device)
+    seal_pages = torch.tensor(phys_pages, dtype=torch.int32, device=device)
+    tok_starts = torch.tensor([0, 64, 128], dtype=torch.int32, device=device)
+
+    # 1. Open-pack parity vs #403 pack_gqa_bms_open_kv.
+    pool_403, view_403 = allocate_bms_kv_cache(pool_pages, page_layout, device=device, fill=0xEE)
+    pool_aot = pool_403.clone()
+    stage_403 = torch.full((3, 64, channels), 1.25, dtype=torch.bfloat16, device=device)
+    stage_aot = stage_403.clone()
+
+    pack_gqa_bms_open_kv(k, v, view_403, stage_403, phys_slots, stage_slots, layout)
+    open_prog = compile_gqa_bms_open_pack_aot(kv_heads=kv_heads, k_dim=k_dim, v_dim=v_dim, kv_format=kv_format)
+    if v is not None:
+        open_prog.launch(k, v, pool_aot, stage_aot, phys_slots, stage_slots, scalars=(64 * channels, pool_pages, 192))
+    else:
+        open_prog.launch(k, pool_aot, stage_aot, phys_slots, stage_slots, scalars=(64 * channels, pool_pages, 192))
+    torch.cuda.synchronize()
+
+    assert torch.equal(pool_aot, pool_403)
+    assert torch.equal(stage_aot.view(torch.int16), stage_403.view(torch.int16))
+
+    # 2. Staging seal parity vs #403 seal_gqa_bms_pages.
+    pool_seal_403 = pool_403.clone()
+    pool_seal_aot = pool_403.clone()
+    seal_gqa_bms_pages(stage_403, _strided_view(pool_seal_403), seal_slots, seal_pages, layout)
+    seal_prog = compile_gqa_bms_seal_aot(kv_heads=kv_heads, k_dim=k_dim, v_dim=v_dim, kv_format=kv_format)
+    seal_prog.launch(stage_aot, pool_seal_aot, seal_slots, seal_pages, scalars=(64 * channels, pool_pages, 3))
+    torch.cuda.synchronize()
+    assert torch.equal(pool_seal_aot, pool_seal_403)
+
+    # 3. Direct KV seal & packed launch_rows seal parity vs #403 seal_gqa_bms_pages_from_kv.
+    pool_kv_403 = pool_403.clone()
+    pool_kv_aot = pool_403.clone()
+    pool_lr_aot = pool_403.clone()
+    seal_gqa_bms_pages_from_kv(
+        None if kv_format == "i8:i4m" else k,
+        None if v_dim == 0 else v,
+        _strided_view(pool_kv_403),
+        tok_starts,
+        seal_pages,
+        layout,
+    )
+    direct_prog = compile_gqa_bms_seal_from_kv_aot(kv_heads=kv_heads, k_dim=k_dim, v_dim=v_dim, kv_format=kv_format)
+    if kv_format == "i4m" and v is not None:
+        direct_prog.launch(k, v, pool_kv_aot, tok_starts, seal_pages, scalars=(pool_pages, 3))
+        launch_rows = torch.cat([k.reshape(-1, kv_heads * k_dim), v.reshape(-1, kv_heads * v_dim)], dim=1).contiguous()
+    elif kv_format == "i8:i4m":
+        assert v is not None
+        direct_prog.launch(v, pool_kv_aot, tok_starts, seal_pages, scalars=(pool_pages, 3))
+        launch_rows = v.reshape(-1, kv_heads * v_dim).contiguous()
+    else:
+        direct_prog.launch(k, pool_kv_aot, tok_starts, seal_pages, scalars=(pool_pages, 3))
+        launch_rows = k.reshape(-1, kv_heads * k_dim).contiguous()
+
+    lr_prog = compile_gqa_bms_seal_from_launch_rows_aot(
+        kv_heads=kv_heads, k_dim=k_dim, v_dim=v_dim, kv_format=kv_format
+    )
+    lr_prog.launch(launch_rows, pool_lr_aot, tok_starts, seal_pages, scalars=(pool_pages, 3))
+    torch.cuda.synchronize()
+
+    assert torch.equal(pool_kv_aot, pool_kv_403)
+    assert torch.equal(pool_lr_aot, pool_kv_403)
+    assert torch.equal(pool_lr_aot, pool_seal_403)
+
+
+@pytest.mark.parametrize("fmt", BMS_FORMATS)
+def test_gqa_bms_oob_page_id_and_stride_alignment_guards(fmt: str) -> None:
+    """N2 + N3: Prove OOB page_id >= num_pages skips safely with 0 writes and host stride checks reject misalignment."""
+    require_b12x()
+    from b12x.attention._shared.gqa_int_cache import (
+        integer_bms_channels,
+        integer_page_layout,
+        integer_record_layout,
+    )
+    from b12x.attention._shared.kv_int_quant import pack_gqa_record_torch, seal_gqa_bms_page_torch
+    from b12x.integration.cuteafd._common import QWEN4_MOE as g
+    from b12x.integration.cuteafd.gqa_bms_seal import (
+        compile_gqa_bms_open_pack_aot,
+        compile_gqa_bms_seal_aot,
+        compile_gqa_bms_seal_from_kv_aot,
+        compile_gqa_bms_seal_from_launch_rows_aot,
+    )
+    from b12x.integration.cuteafd.qwen4_attention import compile_qwen4_attn_post_aot
+
+    device = torch.device("cuda")
+    layout = integer_record_layout(g.kv_heads, g.head_dim, g.head_dim, fmt)
+    page_layout = integer_page_layout(g.kv_heads, g.head_dim, g.head_dim, fmt)
+    channels = integer_bms_channels(layout)
+    stride = page_layout.page_stride_bytes
+
+    k, v = _make_adversarial_kv(64, g.kv_heads, g.head_dim, g.head_dim, device=device, seed=222)
+    assert v is not None
+    staging = torch.empty((2, 64, channels), dtype=torch.bfloat16, device=device)
+    if fmt == "i4m":
+        launch_rows = torch.cat([k.reshape(64, 512), v.reshape(64, 512)], dim=1).contiguous()
+    else:
+        launch_rows = v.reshape(64, 512).contiguous()
+    staging[0].copy_(launch_rows)
+    staging[1].copy_(launch_rows)
+
+    kw = dict(kv_heads=g.kv_heads, head_dim=g.head_dim, kv_format=fmt)
+    seal_prog = compile_gqa_bms_seal_aot(**kw)
+    lr_prog = compile_gqa_bms_seal_from_launch_rows_aot(**kw)
+    kv_prog = compile_gqa_bms_seal_from_kv_aot(**kw)
+    open_prog = compile_gqa_bms_open_pack_aot(**kw)
+    post_prog = compile_qwen4_attn_post_aot(g, max_rows=64, kv_format=fmt)
+
+    # N2: Allocate a 5-page backing buffer filled with sentinel 0x5A, expose only num_pages=3 to the kernels,
+    # and include OOB page_ids [3, 4, 1<<29] alongside in-bounds page 1 and negative -1.
+    num_pages = 3
+    backing = torch.full((5, stride), 0x5A, dtype=torch.uint8, device=device)
+    backing[1, : page_layout.headers_offset].copy_(pack_gqa_record_torch(k, v, layout).reshape(-1))
+    backing[1, page_layout.headers_offset :].zero_()
+    want_sealed = seal_gqa_bms_page_torch(k, v, layout)
+
+    src_slots = torch.tensor([0, 0, 1, 1, 0], dtype=torch.int32, device=device)
+    tok_starts = torch.tensor([0, 0, 0, 0, 0], dtype=torch.int32, device=device)
+    oob_pages = torch.tensor([1, 3, 4, 1 << 29, -1], dtype=torch.int32, device=device)
+
+    for label, run in (
+        ("staging", lambda buf: seal_prog.launch(staging, buf[:num_pages], src_slots, oob_pages, scalars=(64 * channels, num_pages, 5))),
+        ("launch_rows", lambda buf: lr_prog.launch(launch_rows, buf[:num_pages], tok_starts, oob_pages, scalars=(num_pages, 5))),
+        ("from_kv", lambda buf: kv_prog.launch(*( (k, v) if fmt == "i4m" else (v,) ), buf[:num_pages], tok_starts, oob_pages, scalars=(num_pages, 5))),
+    ):
+        buf = backing.clone()
+        run(buf)
+        torch.cuda.synchronize()
+        assert torch.equal(buf[1], want_sealed), label
+        assert (buf[0] == 0x5A).all() and (buf[2] == 0x5A).all(), label
+        assert (buf[3] == 0x5A).all() and (buf[4] == 0x5A).all(), f"{label} wrote OOB page_id >= num_pages!"
+
+    # Also verify open_pack skips slot >= num_pages * 64 with 0 writes.
+    open_buf = torch.full((5, stride), 0x5A, dtype=torch.uint8, device=device)
+    open_stage = torch.full((2, 64, channels), 9.0, dtype=torch.bfloat16, device=device)
+    open_slots = torch.tensor([64, 3 * 64, 4 * 64 + 7, (1 << 29) * 64, -1], dtype=torch.int64, device=device)
+    open_stage_slots = torch.tensor([0, 1, 1, 1, 1], dtype=torch.int32, device=device)
+    open_prog.launch(k[:5], v[:5], open_buf[:num_pages], open_stage, open_slots, open_stage_slots, scalars=(64 * channels, num_pages, 5))
+    torch.cuda.synchronize()
+    assert (open_buf[0] == 0x5A).all() and (open_buf[2] == 0x5A).all()
+    assert (open_buf[3] == 0x5A).all() and (open_buf[4] == 0x5A).all()
+    assert (open_stage[1] == 9.0).all()
+
+    # N3: Host validation on .launch() rejects staging_slot_stride % 8 != 0 and invalid launch_rows_stride.
+    with pytest.raises(ValueError, match="multiple of 8"):
+        seal_prog.launch(staging, backing[:num_pages], src_slots[:1], oob_pages[:1], scalars=(64 * channels + 4, num_pages, 1))
+    with pytest.raises(ValueError, match="multiple of 8"):
+        open_prog.launch(k[:1], v[:1], open_buf[:num_pages], open_stage, open_slots[:1], open_stage_slots[:1], scalars=(64 * channels + 2, num_pages, 1))
+    with pytest.raises(ValueError, match="num_pages"):
+        lr_prog.launch(launch_rows, backing[:num_pages], tok_starts[:1], oob_pages[:1], scalars=(-1, 1))
+
+    proj = torch.zeros(1, g.attn_in_width, dtype=torch.bfloat16, device=device)
+    norms = [torch.zeros(d, dtype=torch.bfloat16, device=device) for d in (256, 256, 128, 128)]
+    rope = torch.zeros(1, 3, dtype=torch.int32, device=device)
+    z_i64 = torch.tensor([0], dtype=torch.int64, device=device)
+    z_i32 = torch.tensor([0], dtype=torch.int32, device=device)
+    raw = torch.zeros(64, 128, dtype=torch.bfloat16, device=device)
+    idx_c = torch.zeros(1, 128, dtype=torch.bfloat16, device=device)
+    q_o = torch.empty(1, g.heads, 256, dtype=torch.bfloat16, device=device)
+    g_o = torch.empty(1, g.heads * 256, dtype=torch.bfloat16, device=device)
+    iq_o = torch.empty(1, g.index_heads, 128, dtype=torch.bfloat16, device=device)
+    with pytest.raises(ValueError, match="staging_slot_stride"):
+        post_prog.launch(
+            proj, *norms, rope, rope, z_i64, z_i64, backing[:num_pages], raw, idx_c, q_o, g_o, iq_o,
+            staging, z_i32, None, scalars=(1, 64 * channels + 4, 0),
+        )
+    with pytest.raises(ValueError, match="launch_rows_stride"):
+        post_prog.launch(
+            proj, *norms, rope, rope, z_i64, z_i64, backing[:num_pages], raw, idx_c, q_o, g_o, iq_o,
+            staging, z_i32, launch_rows[:1], scalars=(1, 64 * channels, channels + 4),
+        )
+    with pytest.raises(ValueError, match="launch_rows_stride"):
+        post_prog.launch(
+            proj, *norms, rope, rope, z_i64, z_i64, backing[:num_pages], raw, idx_c, q_o, g_o, iq_o,
+            staging, z_i32, launch_rows[:1], scalars=(1, 64 * channels, channels - 8),
+        )
+
+
+# ---------------------------------------------------------------------------
+# GPU: Review #1152 I1 — Cold-Replay / Page-Crossing Staging Hazard & Split Proof
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fmt", BMS_FORMATS)
+def test_qwen4_bms_page_crossing_staging_hazard_and_split_contract(fmt: str) -> None:
+    """I1: Negative proof of unsplit page-crossing overwrite + positive proof of split-and-seal reusing 1 slot."""
+    require_b12x()
+    from b12x.attention._shared.gqa_int_cache import (
+        integer_bms_channels,
+        integer_page_layout,
+        integer_record_layout,
+    )
+    from b12x.attention._shared.kv_int_quant import pack_gqa_record_torch, seal_gqa_bms_page_torch
+    from b12x.integration.cuteafd._common import QWEN4_MOE as g
+    from b12x.integration.cuteafd.gqa_bms_seal import compile_gqa_bms_seal_aot
+    from b12x.integration.cuteafd.qwen4_attention import compile_qwen4_attn_post_aot
+
+    device = torch.device("cuda")
+    torch.manual_seed(115201)
+    layout = integer_record_layout(g.kv_heads, g.head_dim, g.head_dim, fmt)
+    page_layout = integer_page_layout(g.kv_heads, g.head_dim, g.head_dim, fmt)
+    channels = integer_bms_channels(layout)
+    stride = page_layout.page_stride_bytes
+
+    total_tokens = 128  # Page N (0..64) and Page N+1 (64..128)
+    phys_pages = [2, 1]  # non-contiguous physical pages
+    pool_pages = 4
+    proj = _make_biased_proj(total_tokens, g.attn_in_width, device=device, seed=4121)
+    norms = [(torch.randn(d, device=device) * 0.1).bfloat16() for d in (256, 256, 128, 128)]
+    rope = torch.arange(total_tokens, dtype=torch.int32, device=device)[:, None].expand(-1, 3).contiguous()
+    block_rope = (rope // 4) * 4
+    kv_slots = torch.cat([torch.arange(p * 64, p * 64 + 64, dtype=torch.int64, device=device) for p in phys_pages])
+    pool_slots = torch.full((total_tokens,), -1, dtype=torch.int64, device=device)
+
+    # Reference post-RoPE BF16 K and V for both pages.
+    bf16_cache = torch.zeros((pool_pages, 64 * g.kv_record_bytes("bf16")), dtype=torch.uint8, device=device)
+    raw_ref = torch.zeros(pool_pages * 64, 128, dtype=torch.bfloat16, device=device)
+    idx_ref = torch.zeros(total_tokens // 4, 128, dtype=torch.bfloat16, device=device)
+    q_tmp = torch.empty(total_tokens, g.heads, 256, dtype=torch.bfloat16, device=device)
+    gate_tmp = torch.empty(total_tokens, g.heads * 256, dtype=torch.bfloat16, device=device)
+    iq_tmp = torch.empty(total_tokens, g.index_heads, 128, dtype=torch.bfloat16, device=device)
+    bf16_post = compile_qwen4_attn_post_aot(g, max_rows=total_tokens, kv_format="bf16")
+    bf16_post.launch(
+        proj, *norms, rope, block_rope, kv_slots, pool_slots,
+        bf16_cache, raw_ref, idx_ref, q_tmp, gate_tmp, iq_tmp, scalars=(total_tokens,),
+    )
+    torch.cuda.synchronize()
+    bf16_pages = bf16_cache.view(torch.bfloat16).reshape(pool_pages, 64, 2, g.kv_heads, g.head_dim)
+    k_ref = torch.cat([bf16_pages[p, :, 0] for p in phys_pages], dim=0).contiguous()
+    v_ref = torch.cat([bf16_pages[p, :, 1] for p in phys_pages], dim=0).contiguous()
+    want_page0 = seal_gqa_bms_page_torch(k_ref[:64], v_ref[:64], layout)
+    want_page1 = seal_gqa_bms_page_torch(k_ref[64:], v_ref[64:], layout)
+
+    bms_post = compile_qwen4_attn_post_aot(g, max_rows=64, kv_format=fmt)
+    seal_prog = compile_gqa_bms_seal_aot(kv_heads=g.kv_heads, head_dim=g.head_dim, kv_format=fmt)
+
+    # Strictly 1 persistent staging slot (shape [1, 64, C]).
+    def _init_prefix_62():
+        cache = torch.full((pool_pages, stride), 0xFF, dtype=torch.uint8, device=device)
+        cache[0].fill_(0x5A)
+        staging = torch.full((1, 64, channels), float("nan"), dtype=torch.bfloat16, device=device)
+        raw = torch.zeros_like(raw_ref)
+        idx_c = torch.zeros_like(idx_ref)
+        s0 = torch.zeros(62, dtype=torch.int32, device=device)
+        bms_post.launch(
+            proj[:62], *norms, rope[:62], block_rope[:62], kv_slots[:62], pool_slots[:62],
+            cache, raw, idx_c, q_tmp[:62], gate_tmp[:62], iq_tmp[:62],
+            staging, s0, None, scalars=(62, 64 * channels, 0),
+        )
+        torch.cuda.synchronize()
+        return cache, staging, raw, idx_c
+
+    # 1. NEGATIVE PROOF: unsplit page-crossing chunk [62, 63, 64, 65] sharing staging_slot=0
+    #    overwrites staging[0, 0:2] with page N+1's rows before page N seals!
+    neg_cache, neg_stage, neg_raw, neg_idx = _init_prefix_62()
+    orig_rows_0_2 = neg_stage[0, :2].clone()
+    cross_slice = slice(62, 66)  # 62, 63 on page N; 64, 65 (in_page 0, 1) on page N+1
+    bms_post.launch(
+        proj[cross_slice], *norms, rope[cross_slice], block_rope[cross_slice],
+        kv_slots[cross_slice], pool_slots[cross_slice],
+        neg_cache, neg_raw, neg_idx, q_tmp[:4], gate_tmp[:4], iq_tmp[:4],
+        neg_stage, torch.zeros(4, dtype=torch.int32, device=device), None,
+        scalars=(4, 64 * channels, 0),
+    )
+    seal_prog.launch(
+        neg_stage, neg_cache,
+        torch.tensor([0], dtype=torch.int32, device=device),
+        torch.tensor([phys_pages[0]], dtype=torch.int32, device=device),
+        scalars=(64 * channels, pool_pages, 1),
+    )
+    torch.cuda.synchronize()
+    # Rows 0..2 of staging[0] were overwritten by page N+1's rows 64..66!
+    assert not torch.equal(neg_stage[0, :2].view(torch.int16), orig_rows_0_2.view(torch.int16))
+    # Sealing page N from corrupted staging[0] MUST NOT match Torch oracle for page N!
+    assert not torch.equal(neg_cache[phys_pages[0]], want_page0)
+
+    # 2. POSITIVE PROOF: split exact same [62, 63, 64, 65] chunk at page boundary:
+    #    [62..64] -> seal page N -> [64..66] on page N+1 reusing the exact same staging_slot=0!
+    pos_cache, pos_stage, pos_raw, pos_idx = _init_prefix_62()
+    # Chunk A: [62, 63] completes page N in staging[0].
+    bms_post.launch(
+        proj[62:64], *norms, rope[62:64], block_rope[62:64], kv_slots[62:64], pool_slots[62:64],
+        pos_cache, pos_raw, pos_idx, q_tmp[:2], gate_tmp[:2], iq_tmp[:2],
+        pos_stage, torch.zeros(2, dtype=torch.int32, device=device), None,
+        scalars=(2, 64 * channels, 0),
+    )
+    # Seal page N from staging[0] before touching page N+1.
+    seal_prog.launch(
+        pos_stage, pos_cache,
+        torch.tensor([0], dtype=torch.int32, device=device),
+        torch.tensor([phys_pages[0]], dtype=torch.int32, device=device),
+        scalars=(64 * channels, pool_pages, 1),
+    )
+    # Chunk B: [64, 65] opens page N+1, reusing the SAME staging_slot=0!
+    bms_post.launch(
+        proj[64:66], *norms, rope[64:66], block_rope[64:66], kv_slots[64:66], pool_slots[64:66],
+        pos_cache, pos_raw, pos_idx, q_tmp[:2], gate_tmp[:2], iq_tmp[:2],
+        pos_stage, torch.zeros(2, dtype=torch.int32, device=device), None,
+        scalars=(2, 64 * channels, 0),
+    )
+    torch.cuda.synchronize()
+    # Verify open page N+1 right after chunk B has zeroed headers and exact K1 records for rows 0..2.
+    assert torch.count_nonzero(pos_cache[phys_pages[1], page_layout.headers_offset :]) == 0
+    want_open_p1 = pack_gqa_record_torch(k_ref[64:66], v_ref[64:66], layout)
+    assert torch.equal(
+        pos_cache[phys_pages[1], : 2 * layout.record_bytes].view(2, layout.record_bytes),
+        want_open_p1,
+    )
+    # Complete remaining 62 tokens [66..128] of page N+1 into staging[0] and seal page N+1!
+    bms_post.launch(
+        proj[66:128], *norms, rope[66:128], block_rope[66:128], kv_slots[66:128], pool_slots[66:128],
+        pos_cache, pos_raw, pos_idx, q_tmp[:62], gate_tmp[:62], iq_tmp[:62],
+        pos_stage, torch.zeros(62, dtype=torch.int32, device=device), None,
+        scalars=(62, 64 * channels, 0),
+    )
+    seal_prog.launch(
+        pos_stage, pos_cache,
+        torch.tensor([0], dtype=torch.int32, device=device),
+        torch.tensor([phys_pages[1]], dtype=torch.int32, device=device),
+        scalars=(64 * channels, pool_pages, 1),
+    )
+    torch.cuda.synchronize()
+
+    # BOTH sealed pages match Torch oracle BYTE-FOR-BYTE using 1 staging slot!
+    assert torch.equal(pos_cache[phys_pages[0]], want_page0)
+    assert torch.equal(pos_cache[phys_pages[1]], want_page1)
+    assert (pos_cache[0] == 0x5A).all()
+
+
+# ---------------------------------------------------------------------------
+# GPU: Review #1152 I2 Option (a) — Mixed Prefill E2E (1 Staging Slot + BmsLaunchRows)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fmt", BMS_FORMATS)
+def test_qwen4_bms_mixed_prefill_single_staging_slot_e2e(fmt: str) -> None:
+    """I2 Option (a): Prefix-cached 37 tokens + 160-token prefill across P0/P1/P2/P3 with strictly 1 staging slot.
+
+    Follows CuteAFD's BmsLaunchRows + prefill_unit_end / prefill_stages contract:
+      - Prefix restored: 37 tokens on P0 in open cache + staging[0, 0:37] (staging.shape == [1, 64, C]).
+      - Unit 1 (mid-page resume 37..64, 27 tokens): staging_slots=0 completes P0 -> seal P0 from staging[0].
+      - Unit 2 (aligned prefill 64..197, 133 tokens in ONE Qwen4AttnPost launch):
+          * P1 (64..128) & P2 (128..192): staging_slots=-1 (skip persistent staging), written to launch_rows[0:128],
+            then sealed in ONE launch via qwen4moe_bms_seal_from_kv_{tag}!
+          * P3 (192..197, 5 trailing open tokens): staging_slots=0 reuses staging[0, 0:5] after P0 sealed!
+      - Verifies exact Torch oracle bytes across ALL 4 pages (P0, P1, P2 sealed + P3 open),
+        attention accuracy over all 197 tokens, and seamless decode completion (59 rows, launch_rows=None,
+        launch_rows_stride=0) sealing P3 byte-exact!
+    """
+    require_b12x()
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.attention._shared.gqa_int_cache import (
+        integer_bms_channels,
+        integer_page_layout,
+        integer_record_layout,
+    )
+    from b12x.attention._shared.kv_int_quant import (
+        pack_gqa_record_torch,
+        seal_gqa_bms_page_torch,
+        unpack_gqa_bms_page_torch,
+        unpack_gqa_record_torch,
+    )
+    from b12x.integration.cuteafd._common import QWEN4_MOE as g
+    from b12x.integration.cuteafd.qwen4_attention import compile_qwen4_attn_post_aot
+    from b12x.integration.cuteafd.qwen4moe_core import compile_qwen4moe_core
+
+    device = torch.device("cuda")
+    torch.manual_seed(115202)
+    tag = fmt.replace(":", "_")
+    layout = integer_record_layout(g.kv_heads, g.head_dim, g.head_dim, fmt)
+    page_layout = integer_page_layout(g.kv_heads, g.head_dim, g.head_dim, fmt)
+    channels = integer_bms_channels(layout)
+    stride = page_layout.page_stride_bytes
+
+    total_tokens = 256  # 4 full pages: 37 prefix + 160 prefill (=197) + 59 decode (=256)
+    phys_pages = [4, 2, 5, 1]  # non-contiguous physical pages with sentinel page 0
+    pool_pages = 7
+    proj = _make_biased_proj(total_tokens, g.attn_in_width, device=device, seed=4122, include_adversarial=True)
+    norms = [(torch.randn(d, device=device) * 0.1).bfloat16() for d in (256, 256, 128, 128)]
+    rope = torch.arange(total_tokens, dtype=torch.int32, device=device)[:, None].expand(-1, 3).contiguous()
+    block_rope = (rope // 4) * 4
+    kv_slots = torch.cat([torch.arange(p * 64, p * 64 + 64, dtype=torch.int64, device=device) for p in phys_pages])
+    pool_slots = torch.full((total_tokens,), -1, dtype=torch.int64, device=device)
+
+    # Ground-truth post-RoPE BF16 K/V and queries for all 256 tokens.
+    bf16_cache = torch.zeros((pool_pages, 64 * g.kv_record_bytes("bf16")), dtype=torch.uint8, device=device)
+    raw_ref = torch.zeros(pool_pages * 64, 128, dtype=torch.bfloat16, device=device)
+    idx_ref = torch.zeros(total_tokens // 4, 128, dtype=torch.bfloat16, device=device)
+    q_ref = torch.empty(total_tokens, g.heads, 256, dtype=torch.bfloat16, device=device)
+    gate_ref = torch.empty(total_tokens, g.heads * 256, dtype=torch.bfloat16, device=device)
+    iq_ref = torch.empty(total_tokens, g.index_heads, 128, dtype=torch.bfloat16, device=device)
+    bf16_post = compile_qwen4_attn_post_aot(g, max_rows=total_tokens, kv_format="bf16")
+    bf16_post.launch(
+        proj, *norms, rope, block_rope, kv_slots, pool_slots,
+        bf16_cache, raw_ref, idx_ref, q_ref, gate_ref, iq_ref, scalars=(total_tokens,),
+    )
+    torch.cuda.synchronize()
+    bf16_pages = bf16_cache.view(torch.bfloat16).reshape(pool_pages, 64, 2, g.kv_heads, g.head_dim)
+    k_ref = torch.cat([bf16_pages[p, :, 0] for p in phys_pages], dim=0).contiguous()
+    v_ref = torch.cat([bf16_pages[p, :, 1] for p in phys_pages], dim=0).contiguous()
+
+    # Compile real qwen4moe_core BMS exports!
+    post_prog = compile_qwen4moe_core(f"qwen4moe_attn_post_kv_{tag}")
+    seal_staging_prog = compile_qwen4moe_core(f"qwen4moe_bms_seal_kv_{tag}")
+    seal_launch_prog = compile_qwen4moe_core(f"qwen4moe_bms_seal_from_kv_{tag}")
+    gqa_prefill_prog = compile_qwen4moe_core(f"qwen4moe_sparse_gqa_kv_{tag}_m4096")
+
+    # Strictly 1 persistent staging slot for the ENTIRE request (multi-layer strided [1, num_layers, 64, C]).
+    num_layers = 3
+    staging_all = torch.full((1, num_layers, 64, channels), float("nan"), dtype=torch.bfloat16, device=device)
+    staging_layer = staging_all[:, 1]
+    slot_stride_elems = num_layers * 64 * channels
+
+    # Reusable per-launch BmsLaunchRows scratch (133 rows x C BF16).
+    launch_rows = torch.full((133, channels), float("nan"), dtype=torch.bfloat16, device=device)
+
+    bms_cache = torch.full((pool_pages, stride), 0xFF, dtype=torch.uint8, device=device)
+    bms_cache[0].fill_(0x5A)
+    bms_raw = torch.zeros_like(raw_ref)
+    bms_idx = torch.zeros_like(idx_ref)
+    bms_q = torch.empty_like(q_ref)
+    bms_gate = torch.empty_like(gate_ref)
+    bms_iq = torch.empty_like(iq_ref)
+
+    with kernel_resolution_guard("mixed-prefill single staging slot E2E"):
+        # Step 0: Prefix-cached partial leading page P0 (37 tokens in open cache + staging[0, 0:37]).
+        post_prog.launch(
+            proj[:37], *norms, rope[:37], block_rope[:37], kv_slots[:37], pool_slots[:37],
+            bms_cache, bms_raw, bms_idx, bms_q[:37], bms_gate[:37], bms_iq[:37],
+            staging_layer, torch.zeros(37, dtype=torch.int32, device=device), None,
+            scalars=(37, slot_stride_elems, 0),
+        )
+
+        # Step 1: Prefill Unit 1 (mid-page resume 37..64, 27 tokens completing P0 -> staging_slots=0).
+        post_prog.launch(
+            proj[37:64], *norms, rope[37:64], block_rope[37:64], kv_slots[37:64], pool_slots[37:64],
+            bms_cache, bms_raw, bms_idx, bms_q[37:64], bms_gate[37:64], bms_iq[37:64],
+            staging_layer, torch.zeros(27, dtype=torch.int32, device=device), None,
+            scalars=(27, slot_stride_elems, 0),
+        )
+        # Seal P0 from staging[0] BEFORE Unit 2 reuses staging[0] for P3!
+        seal_staging_prog.launch(
+            staging_layer, bms_cache,
+            torch.tensor([0], dtype=torch.int32, device=device),
+            torch.tensor([phys_pages[0]], dtype=torch.int32, device=device),
+            scalars=(slot_stride_elems, pool_pages, 1),
+        )
+
+        # Step 2: Prefill Unit 2 (133 tokens: 64..197):
+        #   - 128 interior tokens (P1, P2) have staging_slots=-1 (skip staging!) -> launch_rows[0:128]
+        #   - 5 trailing open tokens (P3) have staging_slots=0 -> reuse staging[0, 0:5]!
+        # Fill staging[0, 5:] with sentinel NaN to prove interior rows (staging_slots=-1) NEVER touch staging!
+        staging_layer[0, 5:].fill_(float("nan"))
+        unit2_stage_slots = torch.cat([
+            torch.full((128,), -1, dtype=torch.int32, device=device),
+            torch.zeros(5, dtype=torch.int32, device=device),
+        ])
+        post_prog.launch(
+            proj[64:197], *norms, rope[64:197], block_rope[64:197], kv_slots[64:197], pool_slots[64:197],
+            bms_cache, bms_raw, bms_idx, bms_q[64:197], bms_gate[64:197], bms_iq[64:197],
+            staging_layer, unit2_stage_slots, launch_rows,
+            scalars=(133, slot_stride_elems, channels),
+        )
+        # Seal BOTH interior complete pages P1 & P2 directly from launch_rows in ONE launch!
+        seal_launch_prog.launch(
+            launch_rows, bms_cache,
+            torch.tensor([0, 64], dtype=torch.int32, device=device),
+            torch.tensor([phys_pages[1], phys_pages[2]], dtype=torch.int32, device=device),
+            scalars=(pool_pages, 2),
+        )
+        torch.cuda.synchronize()
+
+    # Verify sentinel untouched & staging[0, 5:] untouched by the 128 interior rows (staging_slots == -1)!
+    assert (bms_cache[0] == 0x5A).all()
+    assert torch.isnan(staging_layer[0, 5:]).all()
+
+    # Verify exact Torch oracle match across ALL 4 pages: P0, P1, P2 sealed + P3 open (5 tokens)!
+    for lp in (0, 1, 2):
+        want_sealed = seal_gqa_bms_page_torch(k_ref[lp * 64 : (lp + 1) * 64], v_ref[lp * 64 : (lp + 1) * 64], layout)
+        assert torch.equal(bms_cache[phys_pages[lp]], want_sealed), f"sealed page P{lp} mismatch"
+
+    want_p3_open = pack_gqa_record_torch(k_ref[192:197], v_ref[192:197], layout)
+    assert torch.equal(
+        bms_cache[phys_pages[3], : 5 * layout.record_bytes].view(5, layout.record_bytes),
+        want_p3_open,
+    )
+    assert torch.count_nonzero(bms_cache[phys_pages[3], page_layout.headers_offset :]) == 0
+    if fmt == "i4m":
+        assert torch.equal(staging_layer[0, :5, :512].view(torch.int16), k_ref[192:197].reshape(5, 512).view(torch.int16))
+        assert torch.equal(staging_layer[0, :5, 512:].view(torch.int16), v_ref[192:197].reshape(5, 512).view(torch.int16))
+    else:
+        assert torch.equal(staging_layer[0, :5].view(torch.int16), v_ref[192:197].reshape(5, 512).view(torch.int16))
+
+    # Verify sparse GQA prefill attention over all 197 tokens (P0, P1, P2 sealed + P3 open 5 tokens)!
+    kd_list, vd_list = [], []
+    for lp in (0, 1, 2):
+        kd, vd = unpack_gqa_bms_page_torch(bms_cache[phys_pages[lp]], layout)
+        kd_list.append(kd)
+        vd_list.append(vd)
+    kd3, vd3 = unpack_gqa_record_torch(
+        bms_cache[phys_pages[3], : 5 * layout.record_bytes].view(5, layout.record_bytes), layout
+    )
+    kd_all = torch.cat([*kd_list, kd3], dim=0)
+    vd_all = torch.cat([*vd_list, vd3], dim=0)
+
+    q_att = bms_q[192:197].contiguous()
+    pos_att = torch.arange(192, 197, dtype=torch.int64, device=device)
+    table = torch.tensor([phys_pages], dtype=torch.int32, device=device)
+    sel = torch.full((5, g.sparse_topk), -1, dtype=torch.int32, device=device)
+    for r in range(5):
+        n = 192 + r + 1
+        sel[r, :n] = torch.arange(n, dtype=torch.int32, device=device)
+    scratch = torch.empty(gqa_prefill_prog.scratch_bytes(4096)["scratch"], dtype=torch.uint8, device=device)
+    out_att = torch.empty(5, g.heads * 256, dtype=torch.bfloat16, device=device)
+    gqa_prefill_prog.launch(q_att, bms_cache, pos_att, table, sel, out_att, scratch, scalars=(5, 4, 0, 5))
+    torch.cuda.synchronize()
+
+    heads_per_kv = g.heads // g.kv_heads
+    for r in range(5):
+        n = 192 + r + 1
+        keys = kd_all[:n].double().repeat_interleave(heads_per_kv, dim=1)
+        vals = vd_all[:n].double().repeat_interleave(heads_per_kv, dim=1)
+        scores = torch.einsum("hd,thd->ht", q_att[r].double(), keys) / 16.0
+        expected = torch.einsum("ht,thd->hd", scores.softmax(-1), vals).flatten()
+        rel = (out_att[r].double() - expected).norm() / expected.norm()
+        cos = F.cosine_similarity(out_att[r].double().unsqueeze(0), expected.unsqueeze(0)).item()
+        assert torch.isfinite(out_att[r]).all() and rel < 0.01 and cos > 0.9999, (fmt, r, rel.item(), cos)
+
+    # Step 3: Decode continuation completes P3 (59 tokens 197..256 with launch_rows=None, stride=0) and seals P3!
+    post_prog.launch(
+        proj[197:256], *norms, rope[197:256], block_rope[197:256], kv_slots[197:256], pool_slots[197:256],
+        bms_cache, bms_raw, bms_idx, bms_q[197:256], bms_gate[197:256], bms_iq[197:256],
+        staging_layer, torch.zeros(59, dtype=torch.int32, device=device), None,
+        scalars=(59, slot_stride_elems, 0),
+    )
+    seal_staging_prog.launch(
+        staging_layer, bms_cache,
+        torch.tensor([0], dtype=torch.int32, device=device),
+        torch.tensor([phys_pages[3]], dtype=torch.int32, device=device),
+        scalars=(slot_stride_elems, pool_pages, 1),
+    )
+    torch.cuda.synchronize()
+    want_p3_sealed = seal_gqa_bms_page_torch(k_ref[192:256], v_ref[192:256], layout)
+    assert torch.equal(bms_cache[phys_pages[3]], want_p3_sealed)
+    assert (bms_cache[0] == 0x5A).all()

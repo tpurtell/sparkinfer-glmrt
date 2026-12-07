@@ -752,6 +752,9 @@ class AotProgram:
     geometry: Mapping[str, object] = field(default_factory=dict)
     scratch: Mapping[str, Callable[[int], int]] = field(default_factory=dict)
     doc: str = ""
+    validate_scalars: Callable[[Sequence[object]], None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     @property
     def abi(self) -> dict[str, object]:
@@ -783,6 +786,8 @@ class AotProgram:
             scalars = (*scalars, sms)
         if len(scalars) != len(self.scalars):
             raise ValueError(f"{self.name}: expected {len(self.scalars)} scalars")
+        if self.validate_scalars is not None:
+            self.validate_scalars(scalars)
         pointers = []
         for operand, tensor in zip(self.operands, tensors):
             address = 16 if tensor is None else int(tensor.data_ptr())
@@ -805,6 +810,7 @@ def compile_program(
     scratch: Mapping[str, Callable[[int], int]] | None = None,
     doc: str = "",
     version: int = 1,
+    validate_scalars: Callable[[Sequence[object]], None] | None = None,
 ) -> AotProgram:
     """Compile ``launch(*pointers, *scalars, stream)`` into an AotProgram."""
     device = torch.cuda.current_device()
@@ -820,6 +826,7 @@ def compile_program(
     return AotProgram(
         name=name, compiled=compiled, operands=tuple(operands), scalars=tuple(scalars),
         geometry=dict(geometry or {}), scratch=dict(scratch or {}), doc=doc,
+        validate_scalars=validate_scalars,
     )
 
 

@@ -122,6 +122,16 @@ def program_inventory(*, include_bms: bool = False):
                     name=f"qwen4moe_bms_seal{tag}",
                 ),
             )
+            items[f"qwen4moe_bms_seal_from{tag}"] = (
+                4096,
+                partial(
+                    gqa_bms_seal.compile_gqa_bms_seal_from_launch_rows_aot,
+                    kv_heads=g.kv_heads,
+                    head_dim=g.head_dim,
+                    kv_format=fmt,
+                    name=f"qwen4moe_bms_seal_from{tag}",
+                ),
+            )
     return items
 
 

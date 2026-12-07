@@ -109,6 +109,26 @@ class Qwen4AttnPost:
     ``26..29`` index query heads (``iq_norm`` + RoPE -> ``index_q``), ``30``
     the raw index key -> ``token_keys[kv_slots[row]]``. Negative slots skip
     the cache writes.
+
+    BMS contract (``kv_format in ("i4m", "i8:i4m")``):
+    - **Page-crossing staging precondition (RFC #402 / Review #1152 I1):**
+      within a single launch, all rows sharing a non-negative
+      ``staging_slots[row] == s`` MUST belong to the same 64-token physical
+      page (``kv_slots[row] // 64``). If a decode, verify, cold-replay, or
+      mid-page-resume chunk crosses a 64-token page boundary, the runtime MUST
+      split the chunk at the page boundary and seal page ``N`` before writing
+      rows of page ``N + 1`` into staging slot ``s``; otherwise rows ``0..k``
+      of page ``N + 1`` overwrite page ``N``'s staged rows prior to sealing.
+    - **Prefill launch-rows Option (a) contract (``BmsLaunchRows``, Review
+      #1152 I2):** persistent open-page ``staging`` stays strictly one page per
+      request (``[max_seqs, num_bms_layers, 64, C]``). Complete interior prefill
+      pages set ``staging_slots[row] == -1`` (skipping persistent ``staging``)
+      and rely on ``launch_rows`` (``bf16[rows, C]``, enabled when
+      ``launch_rows_stride > 0``), which receives linear post-RoPE BF16
+      ``[K | V]`` (``i4m``) or ``[V]`` (``i8:i4m``) for sealing via
+      ``compile_gqa_bms_seal_from_launch_rows_aot``. Decode passes
+      ``launch_rows_stride == 0`` to skip ``launch_rows`` writes with zero
+      dereference.
     """
 
     def __init__(self, g, kv_format: str = "bf16", indexed: bool = True):
@@ -160,31 +180,43 @@ class Qwen4AttnPost:
                 token_keys: cute.Pointer, query: cute.Pointer, gate: cute.Pointer, index_q: cute.Pointer,
                 rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None,
                 staging: cute.Pointer | None = None, staging_slots: cute.Pointer | None = None,
-                staging_slot_stride: Int64 | None = None):
+                launch_rows: cute.Pointer | None = None, staging_slot_stride: Int64 | None = None,
+                launch_rows_stride: Int64 | None = None):
         if cutlass.const_expr(self.is_bms):
-            if cutlass.const_expr(staging is None or staging_slots is None or staging_slot_stride is None):
+            if cutlass.const_expr(
+                staging is None
+                or staging_slots is None
+                or launch_rows is None
+                or staging_slot_stride is None
+                or launch_rows_stride is None
+            ):
                 raise ValueError(
                     f"Qwen4AttnPost BMS kv_format {self.kv_format!r} requires staging, "
-                    "staging_slots, and staging_slot_stride"
+                    "staging_slots, launch_rows, staging_slot_stride, and launch_rows_stride"
                 )
             if rows > Int32(0):
                 if cutlass.const_expr(live_rows_ptr is None):
                     self.bms_kernel(
                         proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache,
-                        token_keys, query, gate, index_q, staging, staging_slots, staging_slot_stride,
+                        token_keys, query, gate, index_q, staging, staging_slots, launch_rows,
+                        staging_slot_stride, launch_rows_stride,
                     ).launch(grid=(rows, self.items, 1), block=(32, 1, 1), stream=stream)
                 else:
                     self.bms_kernel(
                         proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache,
-                        token_keys, query, gate, index_q, staging, staging_slots, staging_slot_stride,
-                        rows, live_rows_ptr,
+                        token_keys, query, gate, index_q, staging, staging_slots, launch_rows,
+                        staging_slot_stride, launch_rows_stride, rows, live_rows_ptr,
                     ).launch(grid=(rows, self.items, 1), block=(32, 1, 1), stream=stream)
         else:
             if cutlass.const_expr(
-                staging is not None or staging_slots is not None or staging_slot_stride is not None
+                staging is not None
+                or staging_slots is not None
+                or launch_rows is not None
+                or staging_slot_stride is not None
+                or launch_rows_stride is not None
             ):
                 raise ValueError(
-                    f"non-BMS kv_format {self.kv_format!r} does not accept staging operands"
+                    f"non-BMS kv_format {self.kv_format!r} does not accept staging or launch_rows operands"
                 )
             if cutlass.const_expr(live_rows_ptr is None):
                 self.kernel(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache, token_keys, query,
@@ -256,7 +288,8 @@ class Qwen4AttnPost:
     def _head256(self, src: Int64, weight: cute.Pointer, position: cute.Tensor, lane: Int32, out: Int64,
                  scale_out: Int64 = Int64(0), fp8: cutlass.Constexpr = False,
                  integer: cutlass.Constexpr = False, head: Int32 = Int32(0),
-                 bms_stage_out: Int64 | None = None, bms_stage_valid=None):
+                 bms_stage_out: Int64 | None = None, bms_stage_valid=None,
+                 bms_launch_out: Int64 | None = None, bms_launch_valid=None):
         """Norm (1 + w) + RoPE of one 256-wide head at ``src``; lane owns dims 8l..8l+7."""
         x = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), Float32)
         self._load8(src + Int64(lane) * Int64(16), x)
@@ -275,6 +308,9 @@ class Qwen4AttnPost:
         if cutlass.const_expr(bms_stage_out is not None):
             if bms_stage_valid:
                 self._store8(bms_stage_out + Int64(lane) * Int64(16), x)
+        if cutlass.const_expr(bms_launch_out is not None):
+            if bms_launch_valid:
+                self._store8(bms_launch_out + Int64(lane) * Int64(16), x)
         if cutlass.const_expr(integer):
             self._store_int_head(out, head, lane, x, True)
         elif cutlass.const_expr(fp8):
@@ -310,7 +346,8 @@ class Qwen4AttnPost:
               ik_norm: cute.Pointer, rope_positions: cute.Pointer, kv_slots: cute.Pointer, kv_cache: cute.Pointer,
               token_keys: cute.Pointer, query: cute.Pointer, gate: cute.Pointer, index_q: cute.Pointer,
               staging: cute.Pointer | None = None, staging_slots: cute.Pointer | None = None,
-              staging_slot_stride: Int64 | None = None,
+              launch_rows: cute.Pointer | None = None, staging_slot_stride: Int64 | None = None,
+              launch_rows_stride: Int64 | None = None,
               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
         if cutlass.const_expr(live_rows_ptr is not None):
@@ -348,6 +385,11 @@ class Qwen4AttnPost:
                         + stage_slot * (staging_slot_stride * Int64(2))
                         + in_page * Int64(self.stage_row_bytes)
                     )
+                    launch_valid = launch_rows_stride > Int64(0)
+                    launch_row = (
+                        Int64(launch_rows.toint())
+                        + row * (launch_rows_stride * Int64(2))
+                    )
                     v_words = ld_global_v4_u32(
                         base + Int64(self.v_off * 2) + kh * Int64(self.d * 2) + Int64(lane) * Int64(16)
                     )
@@ -366,6 +408,8 @@ class Qwen4AttnPost:
                             head=Int32(kh),
                             bms_stage_out=stage_row + kh * Int64(self.d * 2),
                             bms_stage_valid=stage_valid,
+                            bms_launch_out=launch_row + kh * Int64(self.d * 2),
+                            bms_launch_valid=launch_valid,
                         )
                     else:
                         self._head256(
@@ -382,6 +426,15 @@ class Qwen4AttnPost:
                             v_stage_head = stage_row + Int64(self.k_stage_bytes) + kh * Int64(self.d * 2)
                             st_global_v4_u32(
                                 v_stage_head + Int64(lane) * Int64(16),
+                                v_words[0],
+                                v_words[1],
+                                v_words[2],
+                                v_words[3],
+                            )
+                        if launch_valid:
+                            v_launch_head = launch_row + Int64(self.k_stage_bytes) + kh * Int64(self.d * 2)
+                            st_global_v4_u32(
+                                v_launch_head + Int64(lane) * Int64(16),
                                 v_words[0],
                                 v_words[1],
                                 v_words[2],
@@ -452,11 +505,12 @@ class Qwen4AttnPost:
                    ik_norm: cute.Pointer, rope_positions: cute.Pointer, kv_slots: cute.Pointer,
                    kv_cache: cute.Pointer, token_keys: cute.Pointer, query: cute.Pointer, gate: cute.Pointer,
                    index_q: cute.Pointer, staging: cute.Pointer, staging_slots: cute.Pointer,
-                   staging_slot_stride: Int64, rows: Int32 | None = None,
-                   live_rows_ptr: cute.Pointer | None = None):
+                   launch_rows: cute.Pointer, staging_slot_stride: Int64, launch_rows_stride: Int64,
+                   rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         self._body(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache,
                    token_keys, query, gate, index_q, staging=staging, staging_slots=staging_slots,
-                   staging_slot_stride=staging_slot_stride, rows=rows, live_rows_ptr=live_rows_ptr)
+                   launch_rows=launch_rows, staging_slot_stride=staging_slot_stride,
+                   launch_rows_stride=launch_rows_stride, rows=rows, live_rows_ptr=live_rows_ptr)
 
 
 class Qwen4PoolKeys:

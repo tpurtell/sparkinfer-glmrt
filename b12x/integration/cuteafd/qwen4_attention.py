@@ -369,13 +369,14 @@ class _AttentionPostBms:
              kv_slots: cute.Pointer, pool_slots: cute.Pointer, kv_cache: cute.Pointer,
              token_keys: cute.Pointer, index_cache: cute.Pointer, query: cute.Pointer, gate: cute.Pointer,
              index_q: cute.Pointer, staging: cute.Pointer, staging_slots: cute.Pointer,
-             rows: Int32, staging_slot_stride: Int64, stream: cuda.CUstream,
+             launch_rows: cute.Pointer, rows: Int32, staging_slot_stride: Int64,
+             launch_rows_stride: Int64, stream: cuda.CUstream,
              live_rows_ptr: cute.Pointer | None = None):
         if rows > Int32(0):
             self.post._launch(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache, token_keys,
                               query, gate, index_q, rows, stream, live_rows_ptr=live_rows_ptr,
-                              staging=staging, staging_slots=staging_slots,
-                              staging_slot_stride=staging_slot_stride)
+                              staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+                              staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride)
             self.pool._launch(block_rope_positions, kv_slots, pool_slots, ik_norm, token_keys, index_cache, rows,
                               stream, live_rows_ptr=live_rows_ptr)
 
@@ -385,10 +386,11 @@ class _AttentionPostBms:
                  kv_slots: cute.Pointer, pool_slots: cute.Pointer, kv_cache: cute.Pointer,
                  token_keys: cute.Pointer, index_cache: cute.Pointer, query: cute.Pointer, gate: cute.Pointer,
                  index_q: cute.Pointer, staging: cute.Pointer, staging_slots: cute.Pointer,
-                 rows: Int32, staging_slot_stride: Int64, stream: cuda.CUstream):
+                 launch_rows: cute.Pointer, rows: Int32, staging_slot_stride: Int64,
+                 launch_rows_stride: Int64, stream: cuda.CUstream):
         self.body(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, block_rope_positions,
                   kv_slots, pool_slots, kv_cache, token_keys, index_cache, query, gate, index_q,
-                  staging, staging_slots, rows, staging_slot_stride, stream)
+                  staging, staging_slots, launch_rows, rows, staging_slot_stride, launch_rows_stride, stream)
 
 
 class _AttentionPostBmsLive:
@@ -401,18 +403,40 @@ class _AttentionPostBmsLive:
                  kv_slots: cute.Pointer, pool_slots: cute.Pointer, kv_cache: cute.Pointer,
                  token_keys: cute.Pointer, index_cache: cute.Pointer, query: cute.Pointer, gate: cute.Pointer,
                  index_q: cute.Pointer, staging: cute.Pointer, staging_slots: cute.Pointer,
-                 live_rows_ptr: cute.Pointer, rows: Int32, staging_slot_stride: Int64, stream: cuda.CUstream):
+                 launch_rows: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 staging_slot_stride: Int64, launch_rows_stride: Int64, stream: cuda.CUstream):
         self.inner.body(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, block_rope_positions,
                         kv_slots, pool_slots, kv_cache, token_keys, index_cache, query, gate, index_q,
-                        staging, staging_slots, rows, staging_slot_stride, stream,
-                        live_rows_ptr=live_rows_ptr)
+                        staging, staging_slots, launch_rows, rows, staging_slot_stride, launch_rows_stride,
+                        stream, live_rows_ptr=live_rows_ptr)
 
 
 def compile_qwen4_attn_post_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: int,
                                 kv_format: str = "bf16", live_rows: bool = False) -> AotProgram:
-    """Format-specific writer and index pool, independent of projection weights or row capacity."""
+    """Format-specific writer and index pool, independent of projection weights or row capacity.
+
+    For BMS formats (``"i4m"``, ``"i8:i4m"``), appends ``staging``, ``staging_slots``, and
+    ``launch_rows`` pointers (before optional ``live_rows_ptr``) and scalars
+    ``(rows, staging_slot_stride, launch_rows_stride)``:
+
+    * **Page-crossing staging precondition (Review #1152 I1):** within a single launch, all rows
+      sharing a non-negative ``staging_slots[row] == s`` must map to the same 64-token physical
+      page (``kv_slots[row] // 64``). The runtime must split any decode, verify, cold-replay, or
+      mid-page-resume chunk that crosses a 64-token page boundary and seal page ``N`` before
+      writing rows of page ``N + 1`` into slot ``s``.
+    * **Prefill ``BmsLaunchRows`` contract (Review #1152 I2 Option (a)):** persistent open-page
+      ``staging`` remains ``[max_seqs, num_bms_layers, 64, C]`` (1 page per request). Complete
+      interior prefill pages pass ``staging_slots[row] == -1`` (skipping ``staging``) and set
+      ``launch_rows_stride = C`` so post-RoPE BF16 rows land linearly in reusable ``launch_rows``
+      (``[rows, C]``) for ``compile_gqa_bms_seal_from_launch_rows_aot``. Decode sets
+      ``launch_rows_stride = 0`` to skip ``launch_rows`` writes with zero dereference.
+    * **Host alignment assertion (Review #1152 N3):** ``staging_slot_stride`` must be a
+      non-negative multiple of 8 BF16 elements (16-byte aligned), and ``launch_rows_stride`` must
+      be 0 or a multiple of 8 >= ``staging_channels``.
+    """
     from b12x.attention._shared.gqa_int_cache import GQA_BMS_FORMATS
     from b12x.attention._shared.kv_int_quant import KV_BMS_PAGE_VERSION
+    from .gqa_bms_seal import validate_launch_rows_stride, validate_staging_slot_stride
 
     max_rows = _check_rows(max_rows)
     record_bytes = g.kv_record_bytes(kv_format)
@@ -425,18 +449,50 @@ def compile_qwen4_attn_post_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_row
         bms_operands = (
             Operand("staging", torch.bfloat16, f"[staging_slots,{g.page_rows},{bms_channels}]", "inout"),
             Operand("staging_slots", torch.int32, "[rows]", align=4),
+            Operand(
+                "launch_rows",
+                torch.bfloat16,
+                f"[rows,{bms_channels}]",
+                "out",
+                note="per-launch BF16 BMS rows [rows, C] for prefill sealing; ignored when launch_rows_stride == 0",
+            ),
         )
         scalars = (
             Scalar("rows"),
-            Scalar("staging_slot_stride", "int64", "BF16 elements between staging slots (multiple of 8)"),
+            Scalar(
+                "staging_slot_stride",
+                "int64",
+                "BF16 elements between staging slots (non-negative multiple of 8)",
+            ),
+            Scalar(
+                "launch_rows_stride",
+                "int64",
+                f"BF16 elements between launch_rows rows (0 disables writes on decode; multiple of 8 >= {bms_channels} on prefill)",
+            ),
         )
-        key = ("mrope-v1", max_rows, g, kv_format, "sealkv_i4_v1") + (("live_rows",) if live_rows else ())
+        key = (
+            "mrope-v1",
+            max_rows,
+            g,
+            kv_format,
+            "sealkv_i4_v2_launch_rows",
+        ) + (("live_rows",) if live_rows else ())
         extra_geometry = {
+            "kv_cache": kv_format,
             "bms_version": KV_BMS_PAGE_VERSION,
+            "kv_bms_page_version": KV_BMS_PAGE_VERSION,
             "header_bytes": launch.post.page_layout.header_bytes,
             "page_stride_bytes": page_stride_bytes,
             "staging_channels": bms_channels,
+            "staging_row_bytes": bms_channels * 2,
         }
+
+        def _validate_bms_post_scalars(vals, *, _channels=bms_channels) -> None:
+            _, slot_stride, launch_stride = vals
+            validate_staging_slot_stride(slot_stride)
+            validate_launch_rows_stride(launch_stride, min_channels=_channels)
+
+        validate_scalars = _validate_bms_post_scalars
     else:
         launch = _AttentionPost(g, kv_format)
         program_launch = _AttentionPostLive(launch) if live_rows else launch
@@ -444,6 +500,7 @@ def compile_qwen4_attn_post_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_row
         scalars = (Scalar("rows"),)
         key = ("mrope-v1", max_rows, g, kv_format) + (("live_rows",) if live_rows else ())
         extra_geometry = {}
+        validate_scalars = None
     return compile_program(
         program_launch, name=qwen_core_name(g, "attn_post"), operands=with_live_rows((
             Operand("proj", torch.bfloat16, f"[rows,{g.attn_in_width}]"),
@@ -471,6 +528,7 @@ def compile_qwen4_attn_post_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_row
                   "kv_format": kv_format, "page_rows": g.page_rows, "eps": g.norm_eps, "max_rows": max_rows,
                   **extra_geometry,
                   **({"live_rows": True} if live_rows else {})},
+        validate_scalars=validate_scalars,
     )
 
 
