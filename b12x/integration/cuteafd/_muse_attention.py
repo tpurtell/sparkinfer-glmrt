@@ -2063,6 +2063,10 @@ def _record_bytes(kv_heads, kind, kv_cache):
         return kv_heads * 256
     if kv_cache == "fp8":
         return kv_heads * 136
+    if kv_cache not in GQA_INT_FORMATS:
+        raise ValueError(
+            f"Muse does not support integer KV format {kv_cache!r}; supported: {GQA_INT_FORMATS}"
+        )
     return integer_record_layout(kv_heads, 64, 64, kv_cache, swa=kind == "swa").record_bytes
 
 

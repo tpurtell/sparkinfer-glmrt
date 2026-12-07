@@ -37,6 +37,7 @@ from b12x.attention._shared.gqa_int_cache import (
     stage_int_head_meta_async,
 )
 from b12x.attention._shared.kv_int_quant import (
+    KV_BMS_SEAL_ROWS,
     cvt_f16_bits_to_f32,
     gqa_bms_page_layout,
     is_bms_fmt,
@@ -232,6 +233,10 @@ class _SelectedPositionPagedForwardKernel:
             self.v_is_bms = is_bms_fmt(value_layout.k_fmt if planar else int_layout.v_fmt)
             k_has_bms = self.k_is_bms or ((not planar) and self.v_is_bms)
             v_has_bms = self.v_is_bms if planar else k_has_bms
+            if (k_has_bms or v_has_bms) and int(page_size) != KV_BMS_SEAL_ROWS:
+                raise ValueError(
+                    f"BMS integer selected KV requires page_size={KV_BMS_SEAL_ROWS}, got {page_size}"
+                )
             k_page_stride = (
                 gqa_bms_page_layout(int_layout, page_rows=page_size).page_stride_bytes
                 if k_has_bms

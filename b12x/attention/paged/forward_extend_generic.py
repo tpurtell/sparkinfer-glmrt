@@ -41,10 +41,13 @@ from b12x.attention._shared.gqa_int_cache import (
     stage_sealkv_i4_head_async,
 )
 from b12x.attention._shared.kv_int_quant import (
+    KV_BMS_SEAL_ROWS,
+    add_rn_f32,
     cvt_f16_bits_to_f32,
     is_bms_fmt,
     ld_global_nc_u16,
     ld_shared_u16_zext,
+    mul_rn_f32,
     scale_bf16x2_by_f32x2,
     sealkv_i4_gqa_header_layout,
     sealkv_i4x8_sub8_bf16x2x4,
@@ -3239,16 +3242,16 @@ def _literal_qk_mma_into_sfrag_int_raw_body(
             s_frag[0, 0, 6] = s_frag[0, 0, 6] + t6 * ks2
             s_frag[0, 0, 7] = s_frag[0, 0, 7] + t7 * ks3
     if const_expr(add_mu):
-        q_mu0 = q_mu_d0 * mu_k_scale
-        q_mu1 = q_mu_d1 * mu_k_scale
-        s_frag[0, 0, 0] = s_frag[0, 0, 0] + q_mu0
-        s_frag[0, 0, 1] = s_frag[0, 0, 1] + q_mu0
-        s_frag[0, 0, 2] = s_frag[0, 0, 2] + q_mu1
-        s_frag[0, 0, 3] = s_frag[0, 0, 3] + q_mu1
-        s_frag[0, 0, 4] = s_frag[0, 0, 4] + q_mu0
-        s_frag[0, 0, 5] = s_frag[0, 0, 5] + q_mu0
-        s_frag[0, 0, 6] = s_frag[0, 0, 6] + q_mu1
-        s_frag[0, 0, 7] = s_frag[0, 0, 7] + q_mu1
+        q_mu0 = mul_rn_f32(q_mu_d0, mu_k_scale)
+        q_mu1 = mul_rn_f32(q_mu_d1, mu_k_scale)
+        s_frag[0, 0, 0] = add_rn_f32(s_frag[0, 0, 0], q_mu0)
+        s_frag[0, 0, 1] = add_rn_f32(s_frag[0, 0, 1], q_mu0)
+        s_frag[0, 0, 2] = add_rn_f32(s_frag[0, 0, 2], q_mu1)
+        s_frag[0, 0, 3] = add_rn_f32(s_frag[0, 0, 3], q_mu1)
+        s_frag[0, 0, 4] = add_rn_f32(s_frag[0, 0, 4], q_mu0)
+        s_frag[0, 0, 5] = add_rn_f32(s_frag[0, 0, 5], q_mu0)
+        s_frag[0, 0, 6] = add_rn_f32(s_frag[0, 0, 6], q_mu1)
+        s_frag[0, 0, 7] = add_rn_f32(s_frag[0, 0, 7], q_mu1)
 
 
 @cute.jit
@@ -3517,8 +3520,8 @@ def _literal_pv_mma_into_ofrag_int_raw(
             p_sum0, p_sum1 = bf16_rowsum_m16k16_f32(
                 Float32(0.0), Float32(0.0), p0, p1, p2, p3
             )
-            ps0_mu = p_sum0 * mu_v_scale
-            ps1_mu = p_sum1 * mu_v_scale
+            ps0_mu = mul_rn_f32(p_sum0, mu_v_scale)
+            ps1_mu = mul_rn_f32(p_sum1, mu_v_scale)
             for p_idx in cutlass.range_constexpr(4):
                 w_lo = ld_shared_u16_zext(
                     warp_hdr_addr + Int32(p_idx * 16) + tid * Int32(2)
@@ -3531,22 +3534,22 @@ def _literal_pv_mma_into_ofrag_int_raw(
                 )
                 ev: cutlass.Constexpr = p_idx * 2
                 od: cutlass.Constexpr = p_idx * 2 + 1
-                o_frag[0, ev, 0] = o_frag[0, ev, 0] + ps0_mu * m0
-                o_frag[0, od, 0] = o_frag[0, od, 0] + ps0_mu * m1
-                o_frag[0, ev, 1] = o_frag[0, ev, 1] + ps0_mu * m2
-                o_frag[0, od, 1] = o_frag[0, od, 1] + ps0_mu * m3
-                o_frag[0, ev, 2] = o_frag[0, ev, 2] + ps1_mu * m0
-                o_frag[0, od, 2] = o_frag[0, od, 2] + ps1_mu * m1
-                o_frag[0, ev, 3] = o_frag[0, ev, 3] + ps1_mu * m2
-                o_frag[0, od, 3] = o_frag[0, od, 3] + ps1_mu * m3
-                o_frag[0, ev, 4] = o_frag[0, ev, 4] + ps0_mu * m4
-                o_frag[0, od, 4] = o_frag[0, od, 4] + ps0_mu * m5
-                o_frag[0, ev, 5] = o_frag[0, ev, 5] + ps0_mu * m6
-                o_frag[0, od, 5] = o_frag[0, od, 5] + ps0_mu * m7
-                o_frag[0, ev, 6] = o_frag[0, ev, 6] + ps1_mu * m4
-                o_frag[0, od, 6] = o_frag[0, od, 6] + ps1_mu * m5
-                o_frag[0, ev, 7] = o_frag[0, ev, 7] + ps1_mu * m6
-                o_frag[0, od, 7] = o_frag[0, od, 7] + ps1_mu * m7
+                o_frag[0, ev, 0] = _fma_rn_f32(ps0_mu, m0, o_frag[0, ev, 0])
+                o_frag[0, od, 0] = _fma_rn_f32(ps0_mu, m1, o_frag[0, od, 0])
+                o_frag[0, ev, 1] = _fma_rn_f32(ps0_mu, m2, o_frag[0, ev, 1])
+                o_frag[0, od, 1] = _fma_rn_f32(ps0_mu, m3, o_frag[0, od, 1])
+                o_frag[0, ev, 2] = _fma_rn_f32(ps1_mu, m0, o_frag[0, ev, 2])
+                o_frag[0, od, 2] = _fma_rn_f32(ps1_mu, m1, o_frag[0, od, 2])
+                o_frag[0, ev, 3] = _fma_rn_f32(ps1_mu, m2, o_frag[0, ev, 3])
+                o_frag[0, od, 3] = _fma_rn_f32(ps1_mu, m3, o_frag[0, od, 3])
+                o_frag[0, ev, 4] = _fma_rn_f32(ps0_mu, m4, o_frag[0, ev, 4])
+                o_frag[0, od, 4] = _fma_rn_f32(ps0_mu, m5, o_frag[0, od, 4])
+                o_frag[0, ev, 5] = _fma_rn_f32(ps0_mu, m6, o_frag[0, ev, 5])
+                o_frag[0, od, 5] = _fma_rn_f32(ps0_mu, m7, o_frag[0, od, 5])
+                o_frag[0, ev, 6] = _fma_rn_f32(ps1_mu, m4, o_frag[0, ev, 6])
+                o_frag[0, od, 6] = _fma_rn_f32(ps1_mu, m5, o_frag[0, od, 6])
+                o_frag[0, ev, 7] = _fma_rn_f32(ps1_mu, m6, o_frag[0, ev, 7])
+                o_frag[0, od, 7] = _fma_rn_f32(ps1_mu, m7, o_frag[0, od, 7])
 
 
 @dsl_user_op
@@ -4034,6 +4037,18 @@ class PagedForwardKernel:
             raise ValueError(
                 f"paged extend kernel supports page_size 64 or 128, got {self.page_size}"
             )
+        has_bms = self.int_k_is_bms or self.int_v_is_bms
+        if has_bms:
+            if self.page_size != KV_BMS_SEAL_ROWS:
+                raise ValueError(
+                    f"BMS integer paged attention requires page_size={KV_BMS_SEAL_ROWS}, "
+                    f"got {self.page_size}"
+                )
+            if self.window_left >= 0:
+                raise ValueError(
+                    "BMS integer paged attention does not support sliding-window attention "
+                    "(window_left >= 0)"
+                )
         # Number of page-table entries that span one 128-token MSA block.
         self.entries_per_block = self.MSA_BLOCK_TOKENS // self.page_size
         self.kv_is_fp8 = dtype_kv == cutlass.Float8E4M3FN
@@ -4055,6 +4070,21 @@ class PagedForwardKernel:
             and traits.cta_tile_q == 16
             and traits.cta_tile_kv == 64
         )
+        if has_bms and not self.use_int_raw_decode:
+            # RFC #402 C1: every BMS decode/verify route MUST use one single realization
+            # (the raw decode fold). Only explicit multi-Q-warp prefill/extend tiles
+            # (dense cta_tile_q > 16 or MSA union-tile extend) may use widen-FMA.
+            is_prefill_extend = (
+                traits.cta_tile_q > 16
+                and traits.num_warps_q > 1
+                and traits.num_warps_kv == 1
+            )
+            if not is_prefill_extend:
+                raise ValueError(
+                    "BMS decode/verify requires the single raw decode realization "
+                    "(cta_tile_q=16, cta_tile_kv=64, num_warps_q=1, num_warps_kv=4, "
+                    "window_left<0, msa_union_tile=False); refusing non-raw BMS decode/verify traits"
+                )
         self.int_raw_meta_bytes = (
             8
             if (
@@ -4927,10 +4957,17 @@ class PagedForwardKernel:
             safe_sparse_page_id = cutlass.select_(
                 sparse_page_valid, sparse_page_id, Int32(0)
             )
-            sparse_page_byte_base = (
-                Int64(safe_sparse_page_id) * Int64(page_stride_bytes)
-                + Int64(kv_head_idx) * Int64(head_stride_bytes)
-            )
+            if const_expr(self.int_plane_layouts is not None):
+                if const_expr(not isinstance(head_stride_bytes, int) or head_stride_bytes != 0):
+                    raise ValueError(
+                        "integer paged KV tile requires static head_stride_bytes == 0"
+                    )
+                sparse_page_byte_base = Int64(safe_sparse_page_id) * Int64(page_stride_bytes)
+            else:
+                sparse_page_byte_base = (
+                    Int64(safe_sparse_page_id) * Int64(page_stride_bytes)
+                    + Int64(kv_head_idx) * Int64(head_stride_bytes)
+                )
             for tile_iter in cutlass.range_constexpr(
                 self.traits.num_mma_kv * 4 // self.traits.num_warps_q
             ):
@@ -4998,10 +5035,13 @@ class PagedForwardKernel:
                         page_id = mPageTable[request_idx, page_iter]
                         row_valid = page_id >= Int32(0)
                     safe_page_id = cutlass.select_(row_valid, page_id, Int32(0))
-                    dense_page_byte_base = (
-                        Int64(safe_page_id) * Int64(page_stride_bytes)
-                        + Int64(kv_head_idx) * Int64(head_stride_bytes)
-                    )
+                    if const_expr(
+                        not isinstance(head_stride_bytes, int) or head_stride_bytes != 0
+                    ):
+                        raise ValueError(
+                            "integer paged KV tile requires static head_stride_bytes == 0"
+                        )
+                    dense_page_byte_base = Int64(safe_page_id) * Int64(page_stride_bytes)
                     self._widen_int_tile_row_to_smem(
                         mCacheBytes,
                         dense_page_byte_base,
@@ -5835,6 +5875,16 @@ class PagedForwardKernel:
         cache_dtype = cutlass.Uint8 if const_expr(self.int_plane_layouts is not None) else self.dtype_kv_storage
         if const_expr(mKCache.element_type != cache_dtype or mVCache.element_type != cache_dtype):
             raise TypeError("mKCache/mVCache dtype must match physical cache storage")
+        if const_expr(self.int_plane_layouts is not None):
+            if const_expr(
+                not isinstance(mKCache.stride[2], int)
+                or mKCache.stride[2] != 0
+                or not isinstance(mVCache.stride[2], int)
+                or mVCache.stride[2] != 0
+            ):
+                raise ValueError(
+                    "integer paged KV caches must have static head stride 0 (stride[2] == 0)"
+                )
         if const_expr(mO.element_type != self.dtype_o):
             raise TypeError("mO dtype must match dtype_o")
         if const_expr(mLSE.element_type != Float32):

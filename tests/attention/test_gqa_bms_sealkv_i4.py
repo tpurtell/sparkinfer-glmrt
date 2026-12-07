@@ -18,7 +18,9 @@ Covers all acceptance gates G1-G7:
 from __future__ import annotations
 
 import hashlib
+import json
 import math
+import pathlib
 import struct
 
 import cuda.bindings.driver as cuda
@@ -27,10 +29,18 @@ import cutlass.cute as cute
 import pytest
 import torch
 import torch.nn.functional as F
-from cutlass import BFloat16, Float32, Int32, Int64, Uint8
+from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
 
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.compiler import run_compiled
+from b12x._lib.intrinsics import (
+    fabs_f32,
+    fmax_f32,
+    get_ptr_as_int64,
+    ld_global_nc_u32,
+    st_global_u8,
+    st_global_u16,
+)
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x._lib.utils import current_cuda_stream, make_ptr
 from b12x.attention._shared.gqa_int_cache import (
@@ -47,6 +57,7 @@ from b12x.attention._shared.kv_int_quant import (
     KV_SEALKV_I4_QMAX,
     allocate_bms_kv_cache,
     bms_header_byte_offset,
+    bms_mean16_pairwise_f32,
     bms_mean16_torch,
     bms_page_layout,
     compile_gqa_bms_open_pack,
@@ -54,9 +65,13 @@ from b12x.attention._shared.kv_int_quant import (
     compile_gqa_bms_seal_from_kv,
     compile_gqa_int_pack,
     compile_gqa_int_unpack,
+    compute_sealkv_i4_scale,
+    cvt_f16_bits_to_f32,
     dequantize_sealkv_i4_header_torch,
+    dequantize_sealkv_i4_scalar,
     gqa_bms_page_layout,
     gqa_record_layout,
+    ld_global_nc_u16,
     mla_bms_page_layout,
     mla_record_layout,
     pack_gqa_bms_open_kv,
@@ -64,15 +79,22 @@ from b12x.attention._shared.kv_int_quant import (
     pack_gqa_record_torch,
     pack_sealkv_i4_plane_torch,
     quantize_sealkv_i4_header_torch,
+    quantize_value_sealkv_i4,
+    sanitize_f32_for_kv_quant,
     seal_bms_page_torch,
     seal_gqa_bms_page_torch,
     seal_gqa_bms_pages,
     seal_gqa_bms_pages_from_kv,
     sealkv_i4_gqa_header_layout,
+    sealkv_i4_mla_header_layout,
+    sealkv_i4_pack_pair,
     sealkv_i4_plane_layout,
+    sealkv_i4x8_to_f32x8,
+    slot_to_bms_header_ptr,
     unpack_gqa_bms_page_torch,
     unpack_gqa_int_kv,
     unpack_sealkv_i4_plane_torch,
+    warp_max_f32,
 )
 from b12x.attention.paged._selected_forward import (
     _MAX_SELECTED_FORWARD_SMEM_BYTES,
@@ -979,26 +1001,198 @@ def test_g1_gqa_bms_writer_sealer_unpack_bit_exact(
         assert torch.equal(vo.view(torch.uint16), ev_sealed.view(torch.uint16))
 
 
-def test_g1_page_rows_128_seal_row_offsets() -> None:
-    """G1 extension: sealing two 64-row halves of a 128-row page via seal_row_offsets matches oracle."""
+def test_negative_bms_page_size_not_64_and_non_bms_consumers_refuse() -> None:
+    """Negative contract checks: page_size != 64, non-zero head stride, and non-BMS consumer refusal."""
+    from b12x.attention.dense_mla._forward import DenseMlaForwardKernel
+    from b12x.attention.dense_mla._layout import make_smem_layout
+    from b12x.integration.cuteafd._mimo_kernels import MimoGqaAttention, MimoQkvRope
+    from b12x.integration.cuteafd import _muse_attention
+    from b12x.integration.cuteafd.inkling2_glue import _PackInt
+
+    # 1. Non-BMS consumers must explicitly refuse i4m / i8:i4m.
+    for fmt in GQA_BMS_FORMATS:
+        with pytest.raises(ValueError):
+            MimoQkvRope(heads=32, kv_heads=4, v_scale=1.0, head=192, v_head=128, kv_int=fmt)
+        with pytest.raises(ValueError):
+            MimoGqaAttention(
+                heads=32, kv_heads=4, tokens=1, window=0, paged=True,
+                sink=False, direct=True, head=192, v_head=128,
+                softmax_scale=1.0, kv_int=fmt,
+            )
+        with pytest.raises(ValueError):
+            _muse_attention._record_bytes(8, "full", fmt)
+        with pytest.raises(ValueError):
+            _PackInt(8, 128, fmt)
+
+    mla_bms = mla_record_layout("i4m", "bf16")
+    with pytest.raises(ValueError, match="BMS"):
+        DenseMlaForwardKernel(
+            layout=make_smem_layout(query_tile=1, fp8=False),
+            page_size=64,
+            num_heads=16,
+            num_splits=1,
+            chunks_per_split=1,
+            query_tile=1,
+            fp8=False,
+            qk_dim=576,
+            value_dim=512,
+            window_size=None,
+            kv_record_layout=mla_bms,
+        )
+
+    # 2. PagedForwardKernel and _SelectedPositionPagedForwardKernel refuse page_size != 64 for BMS.
+    for fmt in GQA_BMS_FORMATS:
+        lay = integer_record_layout(8, 128, 128, fmt)
+        with pytest.raises(ValueError, match="page_size=64"):
+            PagedForwardKernel(
+                cutlass.BFloat16,
+                cutlass.BFloat16,
+                cutlass.BFloat16,
+                cutlass.BFloat16,
+                traits=_make_d128_extend_traits(raw_decode=True),
+                page_size=128,
+                int_plane_layouts=(lay, lay),
+            )
+        lay256 = integer_record_layout(2, 256, 256, fmt)
+        pl128 = gqa_bms_page_layout(lay256, page_rows=128)
+        strides128 = (pl128.page_stride_bytes, lay256.record_bytes, 0)
+        with pytest.raises(ValueError, match="page_size=64"):
+            PagedForwardKernel.selected_positions(
+                q_heads=24,
+                kv_heads=2,
+                kv_is_fp8=False,
+                direct_output=True,
+                kv_warps=2,
+                page_size=128,
+                key_strides=strides128,
+                value_strides=strides128,
+                selection_width=128,
+                head_dim=256,
+                int_layout=lay256,
+            )
+
+    # 3. GQA BMS writers, sealers, and unpackers refuse page_size != 64 (e.g. 128 and 32)
+    # and seal_row_offsets != None, and PagedForwardKernel refuses head_stride_bytes != 0.
     device = require_b12x()
     layout = integer_record_layout(4, 128, 128, "i4m")
-    page_layout = gqa_bms_page_layout(layout, page_rows=128)
-    k, v = _make_bms_test_kv(128, 4, 128, 128, device=device, seed=1280, include_adversarial=True)
-    raw_pool, kv_cache = allocate_bms_kv_cache(1, page_layout, device=device, fill=0xEE)
+    channels = integer_bms_channels(layout)
+    for bad_page_rows in (128, 32):
+        raw_bad = torch.zeros(
+            (1, bad_page_rows * layout.record_bytes + 8 * 1056), dtype=torch.uint8, device=device
+        )
+        kv_bad = torch.as_strided(
+            raw_bad,
+            size=(1, bad_page_rows, layout.record_bytes),
+            stride=(raw_bad.shape[1], layout.record_bytes, 1),
+        )
+        k = torch.zeros((64, 4, 128), dtype=torch.bfloat16, device=device)
+        v = torch.zeros((64, 4, 128), dtype=torch.bfloat16, device=device)
+        staging = torch.zeros((1, 64, channels), dtype=torch.bfloat16, device=device)
+        slots = torch.arange(64, dtype=torch.int32, device=device)
+        st_slots = torch.zeros((64,), dtype=torch.int32, device=device)
+        s_idx = torch.tensor([0], dtype=torch.int32, device=device)
+        with pytest.raises(ValueError, match="page_size == 64"):
+            pack_gqa_int_kv(k, v, kv_bad, slots, layout)
+        with pytest.raises(ValueError, match="page_size == 64"):
+            pack_gqa_bms_open_kv(k, v, kv_bad, staging, slots, st_slots, layout)
+        with pytest.raises(ValueError, match="page_size == 64"):
+            seal_gqa_bms_pages(staging, kv_bad, s_idx, s_idx, layout)
+        with pytest.raises(ValueError, match="page_size == 64"):
+            seal_gqa_bms_pages_from_kv(k, v, kv_bad, s_idx, s_idx, layout)
+        with pytest.raises(ValueError, match="page_size == 64"):
+            unpack_gqa_int_kv(kv_bad, slots, k, v, layout)
 
-    seal_gqa_bms_pages_from_kv(
-        k,
-        v,
-        kv_cache,
-        torch.tensor([0, 64], dtype=torch.int32, device=device),
-        torch.tensor([0, 0], dtype=torch.int32, device=device),
-        layout,
-        seal_row_offsets=torch.tensor([0, 64], dtype=torch.int32, device=device),
-    )
-    torch.cuda.synchronize()
-    expected = seal_bms_page_torch(k, v, layout, page_rows=128)
-    assert torch.equal(raw_pool[0], expected)
+    # seal_row_offsets != None fails closed even on valid 64-row pages.
+    pl64 = gqa_bms_page_layout(layout, page_rows=64)
+    _, kv64 = allocate_bms_kv_cache(1, pl64, device=device, fill=0)
+    k64 = torch.zeros((64, 4, 128), dtype=torch.bfloat16, device=device)
+    v64 = torch.zeros((64, 4, 128), dtype=torch.bfloat16, device=device)
+    st64 = torch.zeros((1, 64, channels), dtype=torch.bfloat16, device=device)
+    z1 = torch.tensor([0], dtype=torch.int32, device=device)
+    with pytest.raises(ValueError, match="seal_row_offsets"):
+        seal_gqa_bms_pages(st64, kv64, z1, z1, layout, seal_row_offsets=z1)
+    with pytest.raises(ValueError, match="seal_row_offsets"):
+        seal_gqa_bms_pages_from_kv(k64, v64, kv64, z1, z1, layout, seal_row_offsets=z1)
+
+    # Non-zero static head_stride_bytes (stride[2] != 0) must fail closed in PagedForwardKernel.
+    class _BadHeadStrideRunner:
+        def __init__(self, lay, stride):
+            self.lay = lay
+            self.stride = stride
+            self.fwd = PagedForwardKernel(
+                cutlass.BFloat16,
+                cutlass.BFloat16,
+                cutlass.BFloat16,
+                cutlass.BFloat16,
+                traits=_make_d128_extend_traits(raw_decode=False),
+                page_size=64,
+                int_plane_layouts=(lay, lay),
+            )
+
+        @cute.jit
+        def __call__(
+            self,
+            q_ptr: cute.Pointer,
+            k_ptr: cute.Pointer,
+            v_ptr: cute.Pointer,
+            pt_ptr: cute.Pointer,
+            cs_ptr: cute.Pointer,
+            cuq_ptr: cute.Pointer,
+            i32_ptr: cute.Pointer,
+            f32_ptr: cute.Pointer,
+            i64_ptr: cute.Pointer,
+            o_ptr: cute.Pointer,
+            lse_ptr: cute.Pointer,
+            stream: cuda.CUstream,
+        ):
+            def _t(ptr, shape, stride):
+                return cute.make_tensor(ptr, cute.make_layout(shape, stride=stride))
+
+            mQ = _t(q_ptr, (1, 16, 128), (16 * 128, 128, 1))
+            mK = cute.recast_tensor(
+                _t(k_ptr, (1, 64, 4, 128), (self.stride, self.lay.record_bytes, 16, 1)),
+                cutlass.Uint8,
+            )
+            mV = cute.recast_tensor(
+                _t(v_ptr, (1, 64, 4, 128), (self.stride, self.lay.record_bytes, 16, 1)),
+                cutlass.Uint8,
+            )
+            mPT = _t(pt_ptr, (1, 1), (Int64(1), 1))
+            mCS = _t(cs_ptr, (1,), (1,))
+            mCuQ = _t(cuq_ptr, (2,), (1,))
+            mI32 = _t(i32_ptr, (2,), (1,))
+            mSink = _t(f32_ptr, (1,), (1,))
+            mDesc = _t(i64_ptr, (1,), (1,))
+            mO = _t(o_ptr, (1, 16, 128), (16 * 128, 128, 1))
+            mLSE = _t(lse_ptr, (16, 1), (1, 16))
+            self.fwd(
+                mQ, mK, mV, mPT, mCS, mCuQ, mI32, mI32, mI32, mI32, mI32, mI32, mI32,
+                None, None, None, None, mSink, None, mO, mLSE, None, None, mDesc, mDesc, stream,
+            )
+
+    bad_runner = _BadHeadStrideRunner(layout, pl64.page_stride_bytes)
+    q1 = torch.zeros((1, 16, 128), dtype=torch.bfloat16, device=device)
+    o1 = torch.empty_like(q1)
+    lse1 = torch.empty((1, 16), dtype=torch.float32, device=device)
+    i32_2 = torch.zeros((2,), dtype=torch.int32, device=device)
+    f32_1 = torch.zeros((1,), dtype=torch.float32, device=device)
+    i64_1 = torch.zeros((1,), dtype=torch.int64, device=device)
+    with pytest.raises((ValueError, Exception), match="head stride"):
+        b12x_compile(
+            bad_runner,
+            make_ptr(BFloat16, q1.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Uint8, kv64.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Uint8, kv64.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Int32, i32_2.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Int32, i32_2.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Int32, i32_2.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Int32, i32_2.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Float32, f32_1.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Int64, i64_1.data_ptr(), cute.AddressSpace.gmem, assumed_align=8),
+            make_ptr(BFloat16, o1.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Float32, lse1.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+            current_cuda_stream(),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2019,3 +2213,672 @@ def test_g7_cuda_graph_replay_and_frozen_kernel_resolution() -> None:
         )
         torch.cuda.synchronize()
         assert torch.equal(o256_g.view(torch.uint16), o256_e.view(torch.uint16))
+
+
+# ---------------------------------------------------------------------------
+# Review #1145 I2: Committed #411 Shared Vectors Verified on Device
+# ---------------------------------------------------------------------------
+
+_VECTORS_411_PATH = pathlib.Path(__file__).resolve().parent / "fixtures" / "bms-sealkv-i4-vectors.json"
+_VECTORS_411_SHA256 = "21c30653335efbc87e2c18a029149f2a40798d8cedc8b63c0f30e8d207141679"
+
+
+class _DeviceBmsMean16Kernel:
+    """CuTe DSL device harness evaluating bms_mean16_pairwise_f32 over [N, 16] BF16 rows."""
+
+    @cute.jit
+    def __call__(
+        self,
+        rows_ptr: cute.Pointer,
+        out_ptr: cute.Pointer,
+        n_cases: Int32,
+        stream: cuda.CUstream,
+    ):
+        rows_bf16 = cute.make_tensor(rows_ptr, cute.make_layout((n_cases * Int32(16),), stride=(1,)))
+        out_f32 = cute.make_tensor(out_ptr, cute.make_layout((n_cases,), stride=(1,)))
+        self.kernel(rows_bf16, out_f32, n_cases).launch(
+            grid=(1, 1, 1), block=(32, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def kernel(self, rows_bf16: cute.Tensor, out_f32: cute.Tensor, n_cases: Int32):
+        tid = Int32(cute.arch.thread_idx()[0])
+        if tid < n_cases:
+            base = tid * Int32(16)
+            out_f32[tid] = bms_mean16_pairwise_f32(
+                Float32(rows_bf16[base + Int32(0)]),
+                Float32(rows_bf16[base + Int32(1)]),
+                Float32(rows_bf16[base + Int32(2)]),
+                Float32(rows_bf16[base + Int32(3)]),
+                Float32(rows_bf16[base + Int32(4)]),
+                Float32(rows_bf16[base + Int32(5)]),
+                Float32(rows_bf16[base + Int32(6)]),
+                Float32(rows_bf16[base + Int32(7)]),
+                Float32(rows_bf16[base + Int32(8)]),
+                Float32(rows_bf16[base + Int32(9)]),
+                Float32(rows_bf16[base + Int32(10)]),
+                Float32(rows_bf16[base + Int32(11)]),
+                Float32(rows_bf16[base + Int32(12)]),
+                Float32(rows_bf16[base + Int32(13)]),
+                Float32(rows_bf16[base + Int32(14)]),
+                Float32(rows_bf16[base + Int32(15)]),
+            )
+
+
+class _DeviceSealkvI4EncodeKernel:
+    """CuTe DSL device harness packing a sealkv_i4 header plane and writing scalar-decoded FP32."""
+
+    def __init__(self, kv_heads: int, head_dim: int):
+        self.kv_heads = int(kv_heads)
+        self.head_dim = int(head_dim)
+        self.plane = sealkv_i4_plane_layout(self.kv_heads, self.head_dim)
+        self.threads = 128
+
+    @cute.jit
+    def __call__(
+        self,
+        means_ptr: cute.Pointer,
+        hdr_ptr: cute.Pointer,
+        dec_scalar_ptr: cute.Pointer,
+        stream: cuda.CUstream,
+    ):
+        n_elems = self.kv_heads * self.head_dim
+        means_f32 = cute.make_tensor(means_ptr, cute.make_layout((n_elems,), stride=(1,)))
+        hdr_bytes = cute.make_tensor(
+            hdr_ptr, cute.make_layout((self.plane.header_bytes,), stride=(1,))
+        )
+        dec_scalar_f32 = cute.make_tensor(dec_scalar_ptr, cute.make_layout((n_elems,), stride=(1,)))
+        self.kernel(means_f32, hdr_bytes, dec_scalar_f32).launch(
+            grid=(self.kv_heads, 1, 1), block=(self.threads, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        means_f32: cute.Tensor,
+        hdr_bytes: cute.Tensor,
+        dec_scalar_f32: cute.Tensor,
+    ):
+        head = Int32(cute.arch.block_idx()[0])
+        tidx = Int32(cute.arch.thread_idx()[0])
+        warp_id = tidx // Int32(32)
+        lane = tidx % Int32(32)
+        allocator = cutlass.utils.SmemAllocator()
+        s_mu = allocator.allocate_tensor(
+            element_type=Float32,
+            layout=cute.make_layout((self.head_dim,), stride=(1,)),
+            byte_alignment=16,
+        )
+        s_q = allocator.allocate_tensor(
+            element_type=Int32,
+            layout=cute.make_layout((self.head_dim,), stride=(1,)),
+            byte_alignment=16,
+        )
+        s_wmax = allocator.allocate_tensor(
+            element_type=Float32,
+            layout=cute.make_layout((4,), stride=(1,)),
+            byte_alignment=16,
+        )
+
+        # 1. Sanitize inputs and compute head-wide max_abs.
+        local_max = Float32(0.0)
+        head_base = head * Int32(self.head_dim)
+        for it in cutlass.range_constexpr((self.head_dim + 127) // 128):
+            d = Int32(it * 128) + tidx
+            if d < Int32(self.head_dim):
+                v = sanitize_f32_for_kv_quant(means_f32[head_base + d])
+                s_mu[d] = v
+                local_max = fmax_f32(local_max, fabs_f32(v))
+        wmax = warp_max_f32(local_max)
+        if lane == Int32(0):
+            s_wmax[warp_id] = wmax
+        cute.arch.sync_threads()
+        max_abs = fmax_f32(
+            fmax_f32(s_wmax[Int32(0)], s_wmax[Int32(1)]),
+            fmax_f32(s_wmax[Int32(2)], s_wmax[Int32(3)]),
+        )
+
+        # 2. Quantize sealkv_i4 codes + scale and write exact header bytes.
+        scale_bits, scale_f32 = compute_sealkv_i4_scale(max_abs)
+        for it in cutlass.range_constexpr((self.head_dim + 127) // 128):
+            d = Int32(it * 128) + tidx
+            if d < Int32(self.head_dim):
+                q = quantize_value_sealkv_i4(s_mu[d], scale_f32)
+                s_q[d] = q
+                dec_scalar_f32[head_base + d] = dequantize_sealkv_i4_scalar(q, scale_f32)
+        cute.arch.sync_threads()
+
+        hdr_base = get_ptr_as_int64(hdr_bytes, Int64(0))
+        head_payload = self.plane.head_payload_bytes
+        for it in cutlass.range_constexpr((head_payload + 127) // 128):
+            bi = Int32(it * 128) + tidx
+            if bi < Int32(head_payload):
+                packed = sealkv_i4_pack_pair(s_q[bi * Int32(2)], s_q[bi * Int32(2) + Int32(1)])
+                st_global_u8(
+                    hdr_base + head.to(Int64) * Int64(head_payload) + bi.to(Int64),
+                    packed,
+                )
+        if tidx == Int32(0):
+            st_global_u16(
+                hdr_base + Int64(self.plane.scales_offset) + head.to(Int64) * Int64(2),
+                scale_bits,
+            )
+        if cutlass.const_expr(self.plane.pad_bytes > 0):
+            if head == Int32(0) and tidx < Int32(self.plane.pad_bytes):
+                st_global_u8(
+                    hdr_base + Int64(self.plane.unaligned_bytes) + tidx.to(Int64),
+                    Uint8(0),
+                )
+
+
+class _DeviceSealkvI4DecodeKernel:
+    """Separate-launch CuTe DSL device decoder via sealkv_i4x8_to_f32x8 (stream-coherent ld.global.nc)."""
+
+    def __init__(self, kv_heads: int, head_dim: int):
+        self.kv_heads = int(kv_heads)
+        self.head_dim = int(head_dim)
+        self.plane = sealkv_i4_plane_layout(self.kv_heads, self.head_dim)
+        self.threads = 128
+
+    @cute.jit
+    def __call__(
+        self,
+        hdr_ptr: cute.Pointer,
+        dec_vec_ptr: cute.Pointer,
+        stream: cuda.CUstream,
+    ):
+        n_elems = self.kv_heads * self.head_dim
+        hdr_bytes = cute.make_tensor(
+            hdr_ptr, cute.make_layout((self.plane.header_bytes,), stride=(1,))
+        )
+        dec_vec_f32 = cute.make_tensor(dec_vec_ptr, cute.make_layout((n_elems,), stride=(1,)))
+        self.kernel(hdr_bytes, dec_vec_f32).launch(
+            grid=(self.kv_heads, 1, 1), block=(self.threads, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def kernel(self, hdr_bytes: cute.Tensor, dec_vec_f32: cute.Tensor):
+        head = Int32(cute.arch.block_idx()[0])
+        tidx = Int32(cute.arch.thread_idx()[0])
+        hdr_base = get_ptr_as_int64(hdr_bytes, Int64(0))
+        head_base = head * Int32(self.head_dim)
+        head_payload = self.plane.head_payload_bytes
+        scale_read = cvt_f16_bits_to_f32(
+            ld_global_nc_u16(
+                hdr_base + Int64(self.plane.scales_offset) + head.to(Int64) * Int64(2)
+            )
+        )
+        words_per_head = self.head_dim // 8
+        for it in cutlass.range_constexpr((words_per_head + 127) // 128):
+            wi = Int32(it * 128) + tidx
+            if wi < Int32(words_per_head):
+                w = ld_global_nc_u32(
+                    hdr_base + head.to(Int64) * Int64(head_payload) + wi.to(Int64) * Int64(4)
+                )
+                f0, f1, f2, f3, f4, f5, f6, f7 = sealkv_i4x8_to_f32x8(w, scale_read)
+                dbase = head_base + wi * Int32(8)
+                dec_vec_f32[dbase + Int32(0)] = f0
+                dec_vec_f32[dbase + Int32(1)] = f1
+                dec_vec_f32[dbase + Int32(2)] = f2
+                dec_vec_f32[dbase + Int32(3)] = f3
+                dec_vec_f32[dbase + Int32(4)] = f4
+                dec_vec_f32[dbase + Int32(5)] = f5
+                dec_vec_f32[dbase + Int32(6)] = f6
+                dec_vec_f32[dbase + Int32(7)] = f7
+
+
+class _DeviceBmsHeaderOffsetKernel:
+    """CuTe DSL device harness checking slot_to_bms_header_ptr across all 40 page layouts."""
+
+    @cute.jit
+    def __call__(
+        self,
+        slots_ptr: cute.Pointer,
+        page_rows_ptr: cute.Pointer,
+        strides_ptr: cute.Pointer,
+        hdr_offs_ptr: cute.Pointer,
+        hdr_bytes_ptr: cute.Pointer,
+        out_ptrs_ptr: cute.Pointer,
+        n_cases: Int32,
+        stream: cuda.CUstream,
+    ):
+        slots_i64 = cute.make_tensor(slots_ptr, cute.make_layout((n_cases,), stride=(1,)))
+        page_rows_i64 = cute.make_tensor(page_rows_ptr, cute.make_layout((n_cases,), stride=(1,)))
+        strides_i64 = cute.make_tensor(strides_ptr, cute.make_layout((n_cases,), stride=(1,)))
+        hdr_offs_i64 = cute.make_tensor(hdr_offs_ptr, cute.make_layout((n_cases,), stride=(1,)))
+        hdr_bytes_i64 = cute.make_tensor(hdr_bytes_ptr, cute.make_layout((n_cases,), stride=(1,)))
+        out_ptrs_i64 = cute.make_tensor(out_ptrs_ptr, cute.make_layout((n_cases,), stride=(1,)))
+        self.kernel(
+            slots_i64, page_rows_i64, strides_i64, hdr_offs_i64, hdr_bytes_i64, out_ptrs_i64, n_cases
+        ).launch(grid=((n_cases + Int32(127)) // Int32(128), 1, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        slots_i64: cute.Tensor,
+        page_rows_i64: cute.Tensor,
+        strides_i64: cute.Tensor,
+        hdr_offs_i64: cute.Tensor,
+        hdr_bytes_i64: cute.Tensor,
+        out_ptrs_i64: cute.Tensor,
+        n_cases: Int32,
+    ):
+        idx = Int32(cute.arch.block_idx()[0]) * Int32(128) + Int32(cute.arch.thread_idx()[0])
+        if idx < n_cases:
+            out_ptrs_i64[idx] = slot_to_bms_header_ptr(
+                Int64(0),
+                slots_i64[idx],
+                page_rows_i64[idx],
+                strides_i64[idx],
+                hdr_offs_i64[idx],
+                hdr_bytes_i64[idx],
+            )
+
+
+def _hex_f32_to_tensor(hex_list: list[str], device: torch.device) -> torch.Tensor:
+    u32 = torch.tensor([int(h, 16) for h in hex_list], dtype=torch.uint32, device=device)
+    return u32.view(torch.float32)
+
+
+def test_shared_411_vectors_on_device() -> None:
+    """Committed device test loading #411 shared vectors (17 planes, 40 pages, 13 means, 6 headers)."""
+    assert _VECTORS_411_PATH.is_file(), f"missing fixture {_VECTORS_411_PATH}"
+    raw_json = _VECTORS_411_PATH.read_bytes()
+    assert hashlib.sha256(raw_json).hexdigest() == _VECTORS_411_SHA256
+    vec = json.loads(raw_json.decode("utf-8"))
+    assert vec["page_version"] == KV_BMS_PAGE_VERSION
+    assert vec["page_rows"] == KV_BMS_SEAL_ROWS
+    assert len(vec["planes"]) == 17
+    assert len(vec["pages"]) == 40
+    assert len(vec["block_means"]) == 13
+    assert len(vec["headers"]) == 6
+
+    device = require_b12x()
+
+    # 1. All 17 plane layouts.
+    for entry in vec["planes"]:
+        pl = sealkv_i4_plane_layout(entry["kv_heads"], entry["head_dim"])
+        assert [pl.payload_offset, pl.payload_bytes] == entry["codes"]
+        assert [pl.scales_offset, pl.scales_bytes] == entry["scales"]
+        assert pl.header_bytes == entry["bytes"]
+
+    # 2. All 40 page layouts (host + Int64 device slot_to_bms_header_ptr at page 0 and > 2^32 B).
+    dev_slots: list[int] = []
+    dev_page_rows: list[int] = []
+    dev_strides: list[int] = []
+    dev_hdr_offs: list[int] = []
+    dev_hdr_bytes: list[int] = []
+    expected_dev_ptrs: list[int] = []
+
+    for entry in vec["pages"]:
+        kind = entry["kind"]
+        kv_heads = int(entry["kv_heads"])
+        k_dim = int(entry["k_dim"])
+        v_dim = int(entry["v_dim"])
+        if kind == "gqa_rows":
+            rec = integer_record_layout(kv_heads, k_dim, v_dim, entry["layout"])
+            page = gqa_bms_page_layout(rec, page_rows=64)
+            hdr = sealkv_i4_gqa_header_layout(rec)
+            actual_planes = []
+            if hdr.k_plane is not None:
+                actual_planes.append(
+                    ("K", hdr.k_header_offset, kv_heads, k_dim, hdr.k_plane.header_bytes)
+                )
+            if hdr.v_plane is not None:
+                actual_planes.append(
+                    ("V", hdr.v_header_offset, kv_heads, v_dim, hdr.v_plane.header_bytes)
+                )
+        elif kind == "gqa_plane":
+            rec = gqa_record_layout(kv_heads, k_dim, 0, "i4m")
+            page = gqa_bms_page_layout(rec, page_rows=64)
+            hdr = sealkv_i4_gqa_header_layout(rec)
+            assert hdr.k_plane is not None
+            actual_planes = [("plane", 0, kv_heads, k_dim, hdr.k_plane.header_bytes)]
+        elif kind == "mla":
+            rec = mla_record_layout("i4m", entry["rope"], latent_dim=k_dim, rope_dim=(64 if entry["rope"] else 0))
+            page = mla_bms_page_layout(rec, page_rows=64)
+            mla_hdr = sealkv_i4_mla_header_layout(rec)
+            assert mla_hdr is not None
+            actual_planes = [("latent", 0, 1, k_dim, mla_hdr.header_bytes)]
+        else:
+            raise AssertionError(f"unexpected page kind {kind!r}")
+
+        assert page.record_bytes == entry["record_bytes"], entry["name"]
+        assert page.header_bytes == entry["header_bytes"], entry["name"]
+        assert page.page_stride_bytes == entry["stride"], entry["name"]
+        assert page.bytes_per_token == entry["bytes_per_token"], entry["name"]
+        assert [bms_header_byte_offset(0, b, page) for b in range(4)] == entry["header_offsets"]
+        assert len(actual_planes) == len(entry["planes"])
+        for got_p, exp_p in zip(actual_planes, entry["planes"]):
+            assert got_p[1] == exp_p["offset"]
+            assert got_p[2] == exp_p["kv_heads"]
+            assert got_p[3] == exp_p["head_dim"]
+            assert got_p[4] == exp_p["bytes"]
+
+        big_pid = (1 << 32) // page.page_stride_bytes + 7
+        for pid in (0, big_pid):
+            for b in range(4):
+                dev_slots.append(pid * 64 + b * 16 + (b * 3 + 1))
+                dev_page_rows.append(64)
+                dev_strides.append(page.page_stride_bytes)
+                dev_hdr_offs.append(page.headers_offset)
+                dev_hdr_bytes.append(page.header_bytes)
+                expected_dev_ptrs.append(pid * page.page_stride_bytes + entry["header_offsets"][b])
+
+    n_off = len(dev_slots)
+    t_slots = torch.tensor(dev_slots, dtype=torch.int64, device=device)
+    t_prows = torch.tensor(dev_page_rows, dtype=torch.int64, device=device)
+    t_strides = torch.tensor(dev_strides, dtype=torch.int64, device=device)
+    t_hoffs = torch.tensor(dev_hdr_offs, dtype=torch.int64, device=device)
+    t_hbytes = torch.tensor(dev_hdr_bytes, dtype=torch.int64, device=device)
+    t_out = torch.empty((n_off,), dtype=torch.int64, device=device)
+    off_kernel = _DeviceBmsHeaderOffsetKernel()
+
+    def _u1d(t: torch.Tensor, dt, align: int):
+        return make_ptr(dt, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align)
+
+    off_args = (
+        _u1d(t_slots, Int64, 8),
+        _u1d(t_prows, Int64, 8),
+        _u1d(t_strides, Int64, 8),
+        _u1d(t_hoffs, Int64, 8),
+        _u1d(t_hbytes, Int64, 8),
+        _u1d(t_out, Int64, 8),
+        Int32(n_off),
+        current_cuda_stream(),
+    )
+    run_compiled(b12x_compile(off_kernel, *off_args), off_args)
+    torch.cuda.synchronize()
+    assert t_out.tolist() == expected_dev_ptrs
+
+    # 3. All 13 block means on device (bms_mean16_pairwise_f32 + production GQA sealer).
+    mean_rows_bf16 = torch.stack(
+        [_hex_f32_to_tensor(m["rows_f32_bits"], device).to(torch.bfloat16) for m in vec["block_means"]],
+        dim=0,
+    ).contiguous()  # [13, 16]
+    expected_mean_bits = [int(m["mean_f32_bits"], 16) for m in vec["block_means"]]
+    out_means = torch.empty((13,), dtype=torch.float32, device=device)
+    mean_kernel = _DeviceBmsMean16Kernel()
+    mean_args = (
+        _u1d(mean_rows_bf16.reshape(-1), BFloat16, 16),
+        _u1d(out_means, Float32, 16),
+        Int32(13),
+        current_cuda_stream(),
+    )
+    run_compiled(b12x_compile(mean_kernel, *mean_args), mean_args)
+    torch.cuda.synchronize()
+    got_mean_bits = out_means.view(torch.uint32).tolist()
+    assert got_mean_bits == expected_mean_bits, [
+        (vec["block_means"][i]["name"], hex(got_mean_bits[i]), hex(expected_mean_bits[i]))
+        for i in range(13)
+        if got_mean_bits[i] != expected_mean_bits[i]
+    ]
+
+    # Also push all 13 block_means rows through the production GQA sealer (1 head x 64 dims).
+    seal_lay = gqa_record_layout(1, 64, 0, "i4m")
+    seal_page_lay = gqa_bms_page_layout(seal_lay, page_rows=64)
+    raw_seal, view_seal = allocate_bms_kv_cache(1, seal_page_lay, device=device, fill=0xAA)
+    k_page = torch.zeros((64, 1, 64), dtype=torch.bfloat16, device=device)
+    k_page[:16, 0, :13] = mean_rows_bf16.transpose(0, 1)
+    seal_gqa_bms_pages_from_kv(
+        k_page,
+        None,
+        view_seal,
+        torch.tensor([0], dtype=torch.int32, device=device),
+        torch.tensor([0], dtype=torch.int32, device=device),
+        seal_lay,
+    )
+    torch.cuda.synchronize()
+    exp_seal_page = seal_gqa_bms_page_torch(k_page, None, seal_lay)
+    assert torch.equal(raw_seal[0], exp_seal_page)
+
+    # 4. All 6 header planes (bytes + decoded FP32 bits) on device.
+    for h_entry in vec["headers"]:
+        kv_heads = int(h_entry["kv_heads"])
+        head_dim = int(h_entry["head_dim"])
+        means_f32 = _hex_f32_to_tensor(h_entry["means_f32_bits"], device).reshape(kv_heads, head_dim).contiguous()
+        exp_bytes = torch.tensor(list(bytes.fromhex(h_entry["bytes_hex"])), dtype=torch.uint8, device=device)
+        exp_dec_bits = [int(x, 16) for x in h_entry["decoded_f32_bits"]]
+
+        # Torch oracle sanity
+        plane = sealkv_i4_plane_layout(kv_heads, head_dim)
+        torch_hdr = pack_sealkv_i4_plane_torch(means_f32, plane)
+        assert torch.equal(torch_hdr, exp_bytes), f"Torch oracle bytes mismatch on {h_entry['name']}"
+
+        # CuTe DSL device encode + separate-launch PTX vector decode (sealkv_i4x8_to_f32x8) + scalar decode
+        dev_hdr = torch.full((plane.header_bytes,), 0xCD, dtype=torch.uint8, device=device)
+        dev_dec_vec = torch.empty((kv_heads * head_dim,), dtype=torch.float32, device=device)
+        dev_dec_scalar = torch.empty((kv_heads * head_dim,), dtype=torch.float32, device=device)
+        enc_k = _DeviceSealkvI4EncodeKernel(kv_heads, head_dim)
+        enc_args = (
+            _u1d(means_f32.reshape(-1), Float32, 16),
+            _u1d(dev_hdr, Uint8, 16),
+            _u1d(dev_dec_scalar, Float32, 16),
+            current_cuda_stream(),
+        )
+        run_compiled(b12x_compile(enc_k, *enc_args), enc_args)
+        dec_k = _DeviceSealkvI4DecodeKernel(kv_heads, head_dim)
+        dec_args = (
+            _u1d(dev_hdr, Uint8, 16),
+            _u1d(dev_dec_vec, Float32, 16),
+            current_cuda_stream(),
+        )
+        run_compiled(b12x_compile(dec_k, *dec_args), dec_args)
+        torch.cuda.synchronize()
+
+        assert torch.equal(dev_hdr, exp_bytes), f"device header bytes mismatch on {h_entry['name']}"
+        assert dev_dec_vec.view(torch.uint32).tolist() == exp_dec_bits, (
+            f"device sealkv_i4x8_to_f32x8 decoded bits mismatch on {h_entry['name']}"
+        )
+        assert dev_dec_scalar.view(torch.uint32).tolist() == exp_dec_bits, (
+            f"device dequantize_sealkv_i4_scalar decoded bits mismatch on {h_entry['name']}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Review #1145 I3: Single Realization for BMS Decode/Verify (Fail-Closed)
+# ---------------------------------------------------------------------------
+
+
+def test_i3_single_realization_bms_decode_verify_fail_closed() -> None:
+    """RFC C1 / Review I3: non-raw BMS decode/verify traits fail closed; widths 1..64 share one kernel."""
+    lay = integer_record_layout(8, 128, 128, "i4m")
+    lay_i8 = integer_record_layout(8, 128, 128, "i8:i4m")
+
+    def _custom_traits(
+        *, cta_tile_q: int, cta_tile_kv: int, num_warps_q: int, num_warps_kv: int, num_mma_q: int = 1
+    ) -> PagedForwardTraits:
+        return PagedForwardTraits(
+            cta_tile_q=cta_tile_q,
+            cta_tile_kv=cta_tile_kv,
+            num_mma_q=num_mma_q,
+            num_mma_kv=max(1, cta_tile_kv // (16 * num_warps_kv)),
+            num_mma_d_qk=8,
+            num_mma_d_vo=8,
+            num_warps_q=num_warps_q,
+            num_warps_kv=num_warps_kv,
+            num_threads=32 * num_warps_q * num_warps_kv,
+            head_dim_qk=128,
+            head_dim_vo=128,
+            upcast_stride_q=16,
+            upcast_stride_k=16,
+            upcast_stride_v=16,
+            upcast_stride_o=16,
+            q_dtype=torch.bfloat16,
+            kv_dtype=torch.bfloat16,
+            o_dtype=torch.bfloat16,
+            q_smem_bytes=cta_tile_q * 256,
+            shared_storage_bytes=65536,
+            max_smem_per_sm=102400,
+            num_ctas_per_sm=1,
+            max_smem_per_threadblock=101376,
+        )
+
+    # 1. Invalid / non-raw decode/verify BMS configurations MUST fail closed.
+    bad_configs = [
+        # Mismatched cta_tile_kv on decode tile
+        dict(
+            traits=_custom_traits(cta_tile_q=16, cta_tile_kv=32, num_warps_q=1, num_warps_kv=4),
+            window_left=-1,
+            msa_union_tile=False,
+        ),
+        # Mismatched warp split on decode tile
+        dict(
+            traits=_custom_traits(cta_tile_q=16, cta_tile_kv=64, num_warps_q=1, num_warps_kv=2),
+            window_left=-1,
+            msa_union_tile=False,
+        ),
+        dict(
+            traits=_custom_traits(cta_tile_q=16, cta_tile_kv=64, num_warps_q=2, num_warps_kv=2),
+            window_left=-1,
+            msa_union_tile=False,
+        ),
+        # msa_union_tile=True on cta_tile_q=16 decode tile
+        dict(
+            traits=_custom_traits(cta_tile_q=16, cta_tile_kv=64, num_warps_q=1, num_warps_kv=4),
+            window_left=-1,
+            msa_union_tile=True,
+        ),
+        # Sliding-window attention (SWA) forbidden for BMS on both decode and extend tiles
+        dict(
+            traits=_make_d128_extend_traits(raw_decode=True),
+            window_left=128,
+            msa_union_tile=False,
+        ),
+        dict(
+            traits=_make_d128_extend_traits(raw_decode=False),
+            window_left=128,
+            msa_union_tile=False,
+        ),
+    ]
+    for cfg in bad_configs:
+        for test_lay in (lay, lay_i8):
+            with pytest.raises(ValueError):
+                PagedForwardKernel(
+                    cutlass.BFloat16,
+                    cutlass.BFloat16,
+                    cutlass.BFloat16,
+                    cutlass.BFloat16,
+                    traits=cfg["traits"],
+                    window_left=cfg["window_left"],
+                    msa_union_tile=cfg["msa_union_tile"],
+                    page_size=64,
+                    int_plane_layouts=(test_lay, test_lay),
+                )
+
+    # 2. Valid decode/verify traits always take the single raw decode fold realization;
+    # explicit multi-Q-warp prefill/extend (dense + MSA union-tile) construct cleanly.
+    for test_lay in (lay, lay_i8):
+        for msa in (False, True):
+            k_dec = PagedForwardKernel(
+                cutlass.BFloat16,
+                cutlass.BFloat16,
+                cutlass.BFloat16,
+                cutlass.BFloat16,
+                traits=_make_d128_extend_traits(raw_decode=True),
+                msa_block_sparse=msa,
+                page_size=64,
+                int_plane_layouts=(test_lay, test_lay),
+            )
+            assert k_dec.use_int_raw_decode is True
+
+        k_pre = PagedForwardKernel(
+            cutlass.BFloat16,
+            cutlass.BFloat16,
+            cutlass.BFloat16,
+            cutlass.BFloat16,
+            traits=_make_d128_extend_traits(raw_decode=False),
+            page_size=64,
+            int_plane_layouts=(test_lay, test_lay),
+        )
+        assert k_pre.use_int_raw_decode is False
+
+        k_msa_ext = PagedForwardKernel(
+            cutlass.BFloat16,
+            cutlass.BFloat16,
+            cutlass.BFloat16,
+            cutlass.BFloat16,
+            traits=_custom_traits(
+                cta_tile_q=128, cta_tile_kv=32, num_warps_q=4, num_warps_kv=1, num_mma_q=2
+            ),
+            msa_block_sparse=True,
+            msa_union_tile=True,
+            page_size=64,
+            int_plane_layouts=(test_lay, test_lay),
+        )
+        assert k_msa_ext.use_int_raw_decode is False
+
+    # 3. On device, prove widths 1..64 (including non-power-of-two 3, 17, 63) reuse the exact
+    # same single compiled raw-decode-fold kernel under frozen resolution and match bitwise.
+    device = require_b12x()
+    q_heads, kv_heads, head_dim = 32, 8, 128
+    pl = gqa_bms_page_layout(lay, page_rows=64)
+    cache_len = 220  # 3 sealed pages + 28 open rows
+    k_all, v_all = _make_bms_test_kv(cache_len, kv_heads, head_dim, head_dim, device=device, seed=1145)
+    raw_pool, _ = allocate_bms_kv_cache(4, pl, device=device, fill=0xFF)
+    for p in range(3):
+        raw_pool[p].copy_(
+            seal_gqa_bms_page_torch(k_all[p * 64 : (p + 1) * 64], v_all[p * 64 : (p + 1) * 64], lay)
+        )
+    raw_pool[3].zero_()
+    raw_pool[3, : 28 * lay.record_bytes].copy_(
+        pack_gqa_record_torch(k_all[192:cache_len], v_all[192:cache_len], lay).reshape(-1)
+    )
+    page_table = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=device)
+    gen = torch.Generator(device=device).manual_seed(11450)
+    q64 = torch.randn((64, q_heads, head_dim), generator=gen, device=device, dtype=torch.bfloat16)
+
+    dec_runner, dec_compiled = _get_extend_runner(
+        q_heads=q_heads,
+        kv_heads=kv_heads,
+        k_layout=lay,
+        v_layout=lay,
+        k_page_stride=pl.page_stride_bytes,
+        v_page_stride=pl.page_stride_bytes,
+        raw_decode=True,
+        msa_block_sparse=False,
+        device=device,
+    )
+    assert dec_runner.fwd.use_int_raw_decode is True
+
+    with kernel_resolution_guard("i3_single_realization_decode_verify"):
+        single_outs = []
+        for i in range(64):
+            out1 = torch.empty((1, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+            lse1 = torch.empty((1, q_heads), dtype=torch.float32, device=device)
+            _launch_extend(
+                dec_compiled,
+                dec_runner,
+                q=q64[i : i + 1],
+                k_pool_raw=raw_pool,
+                v_pool_raw=raw_pool,
+                page_table=page_table,
+                cache_seqlens=torch.tensor([cache_len - 64 + i + 1], dtype=torch.int32, device=device),
+                cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32, device=device),
+                out=out1,
+                lse=lse1,
+            )
+            single_outs.append(out1)
+        torch.cuda.synchronize()
+        dec_ref = torch.cat(single_outs, dim=0)
+
+        for width in (1, 2, 3, 7, 16, 17, 32, 63, 64):
+            qv = q64[64 - width :].contiguous()
+            outv = torch.empty((width, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+            lsev = torch.empty((width, q_heads), dtype=torch.float32, device=device)
+            _launch_extend(
+                dec_compiled,
+                dec_runner,
+                q=qv,
+                k_pool_raw=raw_pool,
+                v_pool_raw=raw_pool,
+                page_table=page_table,
+                cache_seqlens=torch.tensor([cache_len], dtype=torch.int32, device=device),
+                cu_seqlens_q=torch.tensor([0, width], dtype=torch.int32, device=device),
+                out=outv,
+                lse=lsev,
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(
+                outv.view(torch.uint16), dec_ref[64 - width :].view(torch.uint16)
+            ), f"I3 single-realization spec == decode mismatch at width={width}"

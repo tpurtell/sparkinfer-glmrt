@@ -49,6 +49,7 @@ from b12x._lib.intrinsics import (
     st_shared_f32, st_shared_v4_u32, u32_as_f32,
 )
 from b12x.attention._shared.gqa_int_cache import (
+    GQA_INT_FORMATS,
     decode_packed_int_group_scale_f16_bias, integer_record_layout, load_staged_int_group_scale_f16_bias,
     stage_int_head_meta_async, store_int_head_strided32, zero_record_pad,
 )
@@ -221,6 +222,10 @@ class MimoQkvRope:
         self.kv8, self.kv_fp8, self.kv_group = kv8, kv8 is not None, int(kv_group)
         if kv_int is not None and (kv8 is not None or kv_group != 64):
             raise ValueError("integer KV requires group 64 and no legacy KV format")
+        if kv_int is not None and kv_int not in GQA_INT_FORMATS:
+            raise ValueError(
+                f"unsupported non-BMS integer KV format {kv_int!r}; supported: {GQA_INT_FORMATS}"
+            )
         self.int_layout = (integer_record_layout(self.kv_heads, head, v_head, kv_int)
                            if kv_int is not None else None)
         self.k_scales, self.v_scales = fp8_scale_counts(self.kv_group, self.head, self.v_head)
@@ -464,6 +469,10 @@ class MimoGqaAttention:
         self.kv8, self.kv_fp8, self.kv_group = kv8, kv8 is not None, int(kv_group)
         if kv_int is not None and (kv8 is not None or kv_group != 64):
             raise ValueError("integer KV requires group 64 and no legacy KV format")
+        if kv_int is not None and kv_int not in GQA_INT_FORMATS:
+            raise ValueError(
+                f"unsupported non-BMS integer KV format {kv_int!r}; supported: {GQA_INT_FORMATS}"
+            )
         self.int_layout = (integer_record_layout(self.kv_heads, head, v_head, kv_int)
                            if kv_int is not None else None)
         self.group = self.heads // self.kv_heads

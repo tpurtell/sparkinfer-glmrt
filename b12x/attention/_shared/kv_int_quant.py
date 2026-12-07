@@ -802,18 +802,6 @@ def bms_header_byte_offset(
     )
 
 
-def bms_row_header_byte_offset(
-    slot: int,
-    page_layout: BmsPageLayout,
-) -> int:
-    """Host mirror of 64-bit byte offset of the 16-token block header covering ``slot``."""
-    slot = int(slot)
-    if slot < 0:
-        raise ValueError("slot must be non-negative")
-    page_id, in_page = divmod(slot, page_layout.page_rows)
-    return bms_header_byte_offset(page_id, in_page >> 4, page_layout)
-
-
 def slot_byte_offset(
     slot: int,
     *,
@@ -3060,74 +3048,6 @@ def sealkv_i4x8_sub8_bf16x2x4(
 
 
 @dsl_user_op
-def sealkv_i4x8_to_bf16x2x4(
-    word: Uint32, scale: Float32, *, loc=None, ip=None
-) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
-    """Decode 8 packed ``sealkv_i4`` nibbles into 4 scaled ``bf16x2(q_signed * scale)`` words."""
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
-        [
-            Uint32(word).ir_value(loc=loc, ip=ip),
-            Float32(scale).ir_value(loc=loc, ip=ip),
-        ],
-        """
-        {
-            .reg .b32 mx, mlo, mhi, m, u0, u1, u2, u3, u4, u5, u6, u7;
-            .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7;
-            xor.b32 mx, $4, 0x88888888;
-            and.b32 mlo, mx, 0x0F0F0F0F;
-            shr.b32 mhi, mx, 4;
-            and.b32 mhi, mhi, 0x0F0F0F0F;
-            mov.b32 m, 0x4B000000;
-            prmt.b32 u0, mlo, m, 0x7440;
-            prmt.b32 u1, mhi, m, 0x7440;
-            prmt.b32 u2, mlo, m, 0x7441;
-            prmt.b32 u3, mhi, m, 0x7441;
-            prmt.b32 u4, mlo, m, 0x7442;
-            prmt.b32 u5, mhi, m, 0x7442;
-            prmt.b32 u6, mlo, m, 0x7443;
-            prmt.b32 u7, mhi, m, 0x7443;
-            mov.b32 f0, u0;
-            mov.b32 f1, u1;
-            mov.b32 f2, u2;
-            mov.b32 f3, u3;
-            mov.b32 f4, u4;
-            mov.b32 f5, u5;
-            mov.b32 f6, u6;
-            mov.b32 f7, u7;
-            sub.f32 f0, f0, 0f4B000008;
-            sub.f32 f1, f1, 0f4B000008;
-            sub.f32 f2, f2, 0f4B000008;
-            sub.f32 f3, f3, 0f4B000008;
-            sub.f32 f4, f4, 0f4B000008;
-            sub.f32 f5, f5, 0f4B000008;
-            sub.f32 f6, f6, 0f4B000008;
-            sub.f32 f7, f7, 0f4B000008;
-            mul.rn.f32 f0, f0, $5;
-            mul.rn.f32 f1, f1, $5;
-            mul.rn.f32 f2, f2, $5;
-            mul.rn.f32 f3, f3, $5;
-            mul.rn.f32 f4, f4, $5;
-            mul.rn.f32 f5, f5, $5;
-            mul.rn.f32 f6, f6, $5;
-            mul.rn.f32 f7, f7, $5;
-            cvt.rn.bf16x2.f32 $0, f1, f0;
-            cvt.rn.bf16x2.f32 $1, f3, f2;
-            cvt.rn.bf16x2.f32 $2, f5, f4;
-            cvt.rn.bf16x2.f32 $3, f7, f6;
-        }
-        """,
-        "=r,=r,=r,=r,r,f",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
-
-
-@dsl_user_op
 def u4x8_asym_fma_mu_to_bf16x2x4(
     word: Uint32,
     scale: Float32,
@@ -3573,16 +3493,6 @@ def bms_mean16_pairwise_f32(
 
 
 @cute.jit
-def bms_mean16_lane16_f32(x: Float32) -> Float32:
-    """16-lane butterfly mirror of :func:`bms_mean16_pairwise_f32` (half-warp lanes ``0..15`` or ``16..31``)."""
-    val = mul_rn_f32(sanitize_f32_for_kv_quant(x), Float32(0.0625))
-    for shift in cutlass.range_constexpr(4):
-        other = Float32(cute.arch.shuffle_sync_bfly(val, offset=1 << shift))
-        val = add_rn_f32(val, other)
-    return sanitize_f32_for_kv_quant(val)
-
-
-@cute.jit
 def compute_sealkv_i4_scale(max_abs: Float32):
     """Per-head / per-latent ``sealkv_i4`` FP16 round-up scale solver.
 
@@ -3613,12 +3523,6 @@ def quantize_value_sealkv_i4(mu: Float32, scale: Float32) -> Int32:
         )
         q = cvt_rni_s32_f32(qf)
     return q
-
-
-@cute.jit
-def sealkv_i4_signed_to_nibble(q_signed: Int32) -> Int32:
-    """Encode signed ``q_signed in [-7..+7]`` as zero-is-zero 4-bit two's-complement nibble."""
-    return q_signed & Int32(0xF)
 
 
 @cute.jit
@@ -4424,25 +4328,14 @@ class _GqaIntPackKernel:
                         page_id = slot // page_size
                         in_page = slot - page_id * page_size
                         if in_page == Int64(0):
-                            hdr_base = (
-                                cache_base
-                                + page_id * page_stride_bytes
-                                + page_size * Int64(self.layout.record_bytes)
+                            zero_bms_page_headers(
+                                cache_base + page_id * page_stride_bytes,
+                                KV_BMS_SEAL_ROWS * self.layout.record_bytes,
+                                (KV_BMS_SEAL_ROWS // KV_BMS_BLOCK_ROWS)
+                                * self.hdr_layout.header_bytes,
+                                tidx,
+                                self.threads,
                             )
-                            total_vecs = (page_size >> Int64(4)) * Int64(
-                                self.hdr_layout.header_bytes // 16
-                            )
-                            vec = tidx.to(Int64)
-                            step = Int64(self.threads)
-                            while vec < total_vecs:
-                                st_global_v4_u32(
-                                    hdr_base + vec * Int64(16),
-                                    Uint32(0),
-                                    Uint32(0),
-                                    Uint32(0),
-                                    Uint32(0),
-                                )
-                                vec = vec + step
 
 
 class _GqaBmsOpenPackKernel(_GqaIntPackKernel):
@@ -4596,32 +4489,22 @@ class _GqaBmsOpenPackKernel(_GqaIntPackKernel):
                             rec_ptr, self.layout.unaligned_bytes, self.layout.pad_bytes, lane
                         )
                     if in_page == Int64(0):
-                        hdr_base = (
-                            cache_base
-                            + page_id * page_stride_bytes
-                            + page_size * Int64(self.layout.record_bytes)
+                        zero_bms_page_headers(
+                            cache_base + page_id * page_stride_bytes,
+                            KV_BMS_SEAL_ROWS * self.layout.record_bytes,
+                            (KV_BMS_SEAL_ROWS // KV_BMS_BLOCK_ROWS)
+                            * self.hdr_layout.header_bytes,
+                            tidx,
+                            self.threads,
                         )
-                        total_vecs = (page_size >> Int64(4)) * Int64(
-                            self.hdr_layout.header_bytes // 16
-                        )
-                        vec = tidx.to(Int64)
-                        step = Int64(self.threads)
-                        while vec < total_vecs:
-                            st_global_v4_u32(
-                                hdr_base + vec * Int64(16),
-                                Uint32(0),
-                                Uint32(0),
-                                Uint32(0),
-                                Uint32(0),
-                            )
-                            vec = vec + step
                     req_slot = Int64(staging_slots[tok])
                     if req_slot >= Int64(0):
-                        in_seal_row = in_page & Int64(KV_BMS_SEAL_ROWS - 1)
+                        # _validate_gqa_cache_pool enforces page_size == KV_BMS_SEAL_ROWS (64),
+                        # so in_page is strictly in [0, 64) with zero staging row aliasing.
                         dst_stage = (
                             staging_base
                             + req_slot * staging_slot_stride_bytes
-                            + in_seal_row * staging_row_stride_bytes
+                            + in_page * staging_row_stride_bytes
                         )
                         if const_expr(self.k_is_bms):
                             k_vecs: cutlass.Constexpr = self.k_stage_bytes // 16
@@ -4863,6 +4746,90 @@ class _GqaBmsSealKernel:
             stream=stream,
         )
 
+    @cute.jit
+    def _seal_plane(
+        self,
+        is_k: cutlass.Constexpr,
+        head: Int32,
+        src_idx: Int64,
+        block_b: Int32,
+        block_row_base: Int32,
+        page_base: Int64,
+        hdr_base: Int64,
+        src_k_base: Int64,
+        src_v_base: Int64,
+        src_k_slot_stride_bytes: Int64,
+        src_k_row_stride_bytes: Int64,
+        src_v_row_stride_bytes: Int64,
+        tidx: Int32,
+        s_x: cute.Tensor,
+        s_mu: cute.Tensor,
+        s_q: cute.Tensor,
+        s_warp_max: cute.Tensor,
+        zero_rec_pad: cutlass.Constexpr,
+    ):
+        head_dim: cutlass.Constexpr = self.layout.k_dim if is_k else self.layout.v_dim
+        payload_offset: cutlass.Constexpr = (
+            self.layout.k_payload_offset if is_k else self.layout.v_payload_offset
+        )
+        scales_offset: cutlass.Constexpr = (
+            self.layout.k_scales_offset if is_k else self.layout.v_scales_offset
+        )
+        zps_offset: cutlass.Constexpr = (
+            self.layout.k_zps_offset if is_k else self.layout.v_zps_offset
+        )
+        zp_bytes_per_head: cutlass.Constexpr = (
+            self.layout.k_zp_bytes_per_head if is_k else self.layout.v_zp_bytes_per_head
+        )
+        plane_layout = self.hdr_layout.k_plane if is_k else self.hdr_layout.v_plane
+        hdr_plane_off: cutlass.Constexpr = (
+            self.hdr_layout.k_header_offset if is_k else self.hdr_layout.v_header_offset
+        )
+        stage_plane_off: cutlass.Constexpr = (
+            0 if is_k else (self.k_stage_bytes if self.k_is_bms else 0)
+        )
+        block_tok64 = (block_b * Int32(KV_BMS_BLOCK_ROWS)).to(Int64)
+        if const_expr(self.from_staging):
+            src_head = (
+                src_k_base
+                + src_idx * src_k_slot_stride_bytes
+                + block_tok64 * src_k_row_stride_bytes
+                + Int64(stage_plane_off)
+                + head.to(Int64) * Int64(head_dim * 2)
+            )
+            src_row_stride = src_k_row_stride_bytes
+        else:
+            src_base = src_k_base if const_expr(is_k) else src_v_base
+            src_row_stride = src_k_row_stride_bytes if const_expr(is_k) else src_v_row_stride_bytes
+            src_head = (
+                src_base
+                + (src_idx + block_tok64) * src_row_stride
+                + head.to(Int64) * Int64(head_dim * 2)
+            )
+        seal_gqa_bms_block16_plane_device(
+            src_head,
+            src_row_stride,
+            page_base,
+            hdr_base + Int64(hdr_plane_off),
+            block_row_base,
+            head,
+            tidx,
+            s_x,
+            s_mu,
+            s_q,
+            s_warp_max,
+            head_dim=head_dim,
+            record_bytes=self.layout.record_bytes,
+            payload_offset=payload_offset,
+            scales_offset=scales_offset,
+            zps_offset=zps_offset,
+            zp_bytes_per_head=zp_bytes_per_head,
+            plane_layout=plane_layout,
+            record_unaligned_bytes=self.layout.unaligned_bytes,
+            record_pad_bytes=self.layout.pad_bytes,
+            zero_rec_pad=zero_rec_pad,
+        )
+
     @cute.kernel
     def kernel(
         self,
@@ -4911,189 +4878,102 @@ class _GqaBmsSealKernel:
             src_idx = Int64(seal_src_indices[seal_idx])
             page_id = Int64(seal_pages[seal_idx])
             if src_idx >= Int64(0) and page_id >= Int64(0) and page_id < num_pages:
-                seal_row_off = (
-                    Int32(seal_row_offsets[seal_idx])
-                    if const_expr(self.has_row_offsets)
-                    else Int32(0)
-                )
-                block_row_base = seal_row_off + block_b * Int32(KV_BMS_BLOCK_ROWS)
-                block_idx_in_page = (seal_row_off >> Int32(4)) + block_b
+                block_row_base = block_b * Int32(KV_BMS_BLOCK_ROWS)
                 cache_base = get_ptr_as_int64(cache_bytes, Int64(0))
                 page_base = cache_base + page_id * page_stride_bytes
                 hdr_base = (
                     page_base
-                    + page_size * Int64(self.layout.record_bytes)
-                    + block_idx_in_page.to(Int64) * Int64(self.hdr_layout.header_bytes)
+                    + Int64(KV_BMS_SEAL_ROWS * self.layout.record_bytes)
+                    + block_b.to(Int64) * Int64(self.hdr_layout.header_bytes)
                 )
                 src_k_base = get_ptr_as_int64(src_k_or_staging_bytes, Int64(0))
                 src_v_base = get_ptr_as_int64(src_v_bytes, Int64(0))
 
                 if const_expr(self.k_is_bms and self.v_is_bms):
                     if hz < Int32(self.layout.kv_heads):
-                        head = hz
-                        if const_expr(self.from_staging):
-                            src_head = (
-                                src_k_base
-                                + src_idx * src_k_slot_stride_bytes
-                                + (block_b * Int32(KV_BMS_BLOCK_ROWS)).to(Int64)
-                                * src_k_row_stride_bytes
-                                + head.to(Int64) * Int64(self.layout.k_dim * 2)
-                            )
-                        else:
-                            src_head = (
-                                src_k_base
-                                + (src_idx + (block_b * Int32(KV_BMS_BLOCK_ROWS)).to(Int64))
-                                * src_k_row_stride_bytes
-                                + head.to(Int64) * Int64(self.layout.k_dim * 2)
-                            )
-                        seal_gqa_bms_block16_plane_device(
-                            src_head,
-                            src_k_row_stride_bytes,
-                            page_base,
-                            hdr_base + Int64(self.hdr_layout.k_header_offset),
+                        self._seal_plane(
+                            True,
+                            hz,
+                            src_idx,
+                            block_b,
                             block_row_base,
-                            head,
+                            page_base,
+                            hdr_base,
+                            src_k_base,
+                            src_v_base,
+                            src_k_slot_stride_bytes,
+                            src_k_row_stride_bytes,
+                            src_v_row_stride_bytes,
                             tidx,
                             s_x,
                             s_mu,
                             s_q,
                             s_warp_max,
-                            head_dim=self.layout.k_dim,
-                            record_bytes=self.layout.record_bytes,
-                            payload_offset=self.layout.k_payload_offset,
-                            scales_offset=self.layout.k_scales_offset,
-                            zps_offset=self.layout.k_zps_offset,
-                            zp_bytes_per_head=self.layout.k_zp_bytes_per_head,
-                            plane_layout=self.hdr_layout.k_plane,
-                            record_unaligned_bytes=self.layout.unaligned_bytes,
-                            record_pad_bytes=self.layout.pad_bytes,
-                            zero_rec_pad=True,
+                            True,
                         )
                     else:
-                        head = hz - Int32(self.layout.kv_heads)
-                        if const_expr(self.from_staging):
-                            src_head = (
-                                src_k_base
-                                + src_idx * src_k_slot_stride_bytes
-                                + (block_b * Int32(KV_BMS_BLOCK_ROWS)).to(Int64)
-                                * src_k_row_stride_bytes
-                                + Int64(self.k_stage_bytes)
-                                + head.to(Int64) * Int64(self.layout.v_dim * 2)
-                            )
-                            v_stride = src_k_row_stride_bytes
-                        else:
-                            src_head = (
-                                src_v_base
-                                + (src_idx + (block_b * Int32(KV_BMS_BLOCK_ROWS)).to(Int64))
-                                * src_v_row_stride_bytes
-                                + head.to(Int64) * Int64(self.layout.v_dim * 2)
-                            )
-                            v_stride = src_v_row_stride_bytes
-                        seal_gqa_bms_block16_plane_device(
-                            src_head,
-                            v_stride,
-                            page_base,
-                            hdr_base + Int64(self.hdr_layout.v_header_offset),
+                        self._seal_plane(
+                            False,
+                            hz - Int32(self.layout.kv_heads),
+                            src_idx,
+                            block_b,
                             block_row_base,
-                            head,
+                            page_base,
+                            hdr_base,
+                            src_k_base,
+                            src_v_base,
+                            src_k_slot_stride_bytes,
+                            src_k_row_stride_bytes,
+                            src_v_row_stride_bytes,
                             tidx,
                             s_x,
                             s_mu,
                             s_q,
                             s_warp_max,
-                            head_dim=self.layout.v_dim,
-                            record_bytes=self.layout.record_bytes,
-                            payload_offset=self.layout.v_payload_offset,
-                            scales_offset=self.layout.v_scales_offset,
-                            zps_offset=self.layout.v_zps_offset,
-                            zp_bytes_per_head=self.layout.v_zp_bytes_per_head,
-                            plane_layout=self.hdr_layout.v_plane,
-                            record_unaligned_bytes=self.layout.unaligned_bytes,
-                            record_pad_bytes=self.layout.pad_bytes,
-                            zero_rec_pad=False,
+                            False,
                         )
                 elif const_expr(self.k_is_bms):
-                    head = hz
-                    if const_expr(self.from_staging):
-                        src_head = (
-                            src_k_base
-                            + src_idx * src_k_slot_stride_bytes
-                            + (block_b * Int32(KV_BMS_BLOCK_ROWS)).to(Int64)
-                            * src_k_row_stride_bytes
-                            + head.to(Int64) * Int64(self.layout.k_dim * 2)
-                        )
-                    else:
-                        src_head = (
-                            src_k_base
-                            + (src_idx + (block_b * Int32(KV_BMS_BLOCK_ROWS)).to(Int64))
-                            * src_k_row_stride_bytes
-                            + head.to(Int64) * Int64(self.layout.k_dim * 2)
-                        )
-                    seal_gqa_bms_block16_plane_device(
-                        src_head,
-                        src_k_row_stride_bytes,
-                        page_base,
-                        hdr_base + Int64(self.hdr_layout.k_header_offset),
+                    self._seal_plane(
+                        True,
+                        hz,
+                        src_idx,
+                        block_b,
                         block_row_base,
-                        head,
+                        page_base,
+                        hdr_base,
+                        src_k_base,
+                        src_v_base,
+                        src_k_slot_stride_bytes,
+                        src_k_row_stride_bytes,
+                        src_v_row_stride_bytes,
                         tidx,
                         s_x,
                         s_mu,
                         s_q,
                         s_warp_max,
-                        head_dim=self.layout.k_dim,
-                        record_bytes=self.layout.record_bytes,
-                        payload_offset=self.layout.k_payload_offset,
-                        scales_offset=self.layout.k_scales_offset,
-                        zps_offset=self.layout.k_zps_offset,
-                        zp_bytes_per_head=self.layout.k_zp_bytes_per_head,
-                        plane_layout=self.hdr_layout.k_plane,
-                        record_unaligned_bytes=self.layout.unaligned_bytes,
-                        record_pad_bytes=self.layout.pad_bytes,
-                        zero_rec_pad=True,
+                        True,
                     )
                 else:
                     # V-only BMS (e.g., i8:i4m): leaves K bytes untouched, seals V + zero pad.
-                    head = hz
-                    if const_expr(self.from_staging):
-                        src_head = (
-                            src_k_base
-                            + src_idx * src_k_slot_stride_bytes
-                            + (block_b * Int32(KV_BMS_BLOCK_ROWS)).to(Int64)
-                            * src_k_row_stride_bytes
-                            + head.to(Int64) * Int64(self.layout.v_dim * 2)
-                        )
-                        v_stride = src_k_row_stride_bytes
-                    else:
-                        src_head = (
-                            src_v_base
-                            + (src_idx + (block_b * Int32(KV_BMS_BLOCK_ROWS)).to(Int64))
-                            * src_v_row_stride_bytes
-                            + head.to(Int64) * Int64(self.layout.v_dim * 2)
-                        )
-                        v_stride = src_v_row_stride_bytes
-                    seal_gqa_bms_block16_plane_device(
-                        src_head,
-                        v_stride,
-                        page_base,
-                        hdr_base + Int64(self.hdr_layout.v_header_offset),
+                    self._seal_plane(
+                        False,
+                        hz,
+                        src_idx,
+                        block_b,
                         block_row_base,
-                        head,
+                        page_base,
+                        hdr_base,
+                        src_k_base,
+                        src_v_base,
+                        src_k_slot_stride_bytes,
+                        src_k_row_stride_bytes,
+                        src_v_row_stride_bytes,
                         tidx,
                         s_x,
                         s_mu,
                         s_q,
                         s_warp_max,
-                        head_dim=self.layout.v_dim,
-                        record_bytes=self.layout.record_bytes,
-                        payload_offset=self.layout.v_payload_offset,
-                        scales_offset=self.layout.v_scales_offset,
-                        zps_offset=self.layout.v_zps_offset,
-                        zp_bytes_per_head=self.layout.v_zp_bytes_per_head,
-                        plane_layout=self.hdr_layout.v_plane,
-                        record_unaligned_bytes=self.layout.unaligned_bytes,
-                        record_pad_bytes=self.layout.pad_bytes,
-                        zero_rec_pad=True,
+                        True,
                     )
 
 
@@ -5994,12 +5874,16 @@ def unpack_gqa_int_kv(
 def _validate_gqa_cache_pool(
     kv_cache: torch.Tensor, layout: GqaRecordLayout
 ) -> tuple[int, int, int]:
-    """Validate 3D paged uint8 GQA cache, enforcing BMS page geometry when ``i4m`` is active."""
+    """Validate 3D paged uint8 GQA cache, enforcing BMS 64-row page geometry when ``i4m`` is active."""
     page_size, page_stride_bytes, slot_capacity = _validate_cache_pool(
         kv_cache, layout.record_bytes
     )
     hdr = sealkv_i4_gqa_header_layout(layout)
     if hdr.header_bytes > 0:
+        if page_size != KV_BMS_SEAL_ROWS:
+            raise ValueError(
+                f"GQA BMS kv_cache requires page_size == {KV_BMS_SEAL_ROWS}, got {page_size}"
+            )
         page_layout = bms_page_layout(layout.record_bytes, hdr.header_bytes, page_rows=page_size)
         if page_stride_bytes < page_layout.page_stride_bytes:
             raise ValueError(
@@ -6294,10 +6178,10 @@ def _gqa_bms_seal_staging_launch(
     _validate_slots(seal_slots)
     _validate_slots(seal_pages, seal_slots.shape[0])
     if seal_row_offsets is not None:
-        _validate_slots(seal_row_offsets, seal_slots.shape[0])
-        row_off_tensor = seal_row_offsets
-    else:
-        row_off_tensor = seal_slots
+        raise ValueError(
+            f"GQA BMS sealing requires full {KV_BMS_SEAL_ROWS}-row pages; seal_row_offsets is unsupported"
+        )
+    row_off_tensor = seal_slots
 
     page_size, page_stride_bytes, _ = _validate_gqa_cache_pool(kv_cache, layout)
     num_pages = int(kv_cache.shape[0])
@@ -6475,10 +6359,10 @@ def _gqa_bms_seal_direct_launch(
     _validate_slots(seal_token_starts)
     _validate_slots(seal_pages, seal_token_starts.shape[0])
     if seal_row_offsets is not None:
-        _validate_slots(seal_row_offsets, seal_token_starts.shape[0])
-        row_off_tensor = seal_row_offsets
-    else:
-        row_off_tensor = seal_token_starts
+        raise ValueError(
+            f"GQA BMS sealing requires full {KV_BMS_SEAL_ROWS}-row pages; seal_row_offsets is unsupported"
+        )
+    row_off_tensor = seal_token_starts
 
     page_size, page_stride_bytes, _ = _validate_gqa_cache_pool(kv_cache, layout)
     num_pages = int(kv_cache.shape[0])
@@ -7515,12 +7399,10 @@ __all__ = [
     "allocate_bms_kv_cache",
     "bf16_bits_to_f32",
     "bms_header_byte_offset",
-    "bms_mean16_lane16_f32",
     "bms_mean16_pairwise_f32",
     "bms_mean16_prescaled_pairwise_f32",
     "bms_mean16_torch",
     "bms_page_layout",
-    "bms_row_header_byte_offset",
     "canonical_mla_kv_cache",
     "clear_kv_int_quant_caches",
     "compile_gqa_bms_open_pack",
@@ -7587,9 +7469,7 @@ __all__ = [
     "sealkv_i4_mla_header_layout",
     "sealkv_i4_pack_pair",
     "sealkv_i4_plane_layout",
-    "sealkv_i4_signed_to_nibble",
     "sealkv_i4x8_sub8_bf16x2x4",
-    "sealkv_i4x8_to_bf16x2x4",
     "sealkv_i4x8_to_f32x8",
     "slot_byte_offset",
     "slot_to_bms_header_ptr",

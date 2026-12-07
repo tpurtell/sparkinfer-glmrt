@@ -22,7 +22,7 @@ from ._io import (
     issue_ds_mla_page_gather_pipelined,
     issue_int_mla_page_gather_pipelined,
 )
-from b12x.attention._shared.kv_int_quant import MlaRecordLayout
+from b12x.attention._shared.kv_int_quant import MlaRecordLayout, is_bms_fmt
 from ._layout import (
     SmemLayout,
     get_shared_storage_cls,
@@ -119,6 +119,10 @@ class DenseMlaForwardKernel:
             raise ValueError("dense MLA FP8 only supports the 8/64/4 tile")
         self.ds_mla_record = bool(ds_mla_record)
         self.kv_record_layout = kv_record_layout
+        if kv_record_layout is not None and is_bms_fmt(kv_record_layout.content_fmt):
+            raise ValueError(
+                f"DenseMlaForwardKernel does not support BMS MLA format {kv_record_layout.content_fmt!r}"
+            )
         self.int_mla_record = (
             kv_record_layout is not None and kv_record_layout.content_fmt in ("i8", "i4")
         )

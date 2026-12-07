@@ -104,6 +104,10 @@ class _PackInt:
     """One warp per head; quantize the same BF16-rounded inputs as native pack."""
 
     def __init__(self, heads, dim, kv_format):
+        if kv_format not in GQA_INT_FORMATS:
+            raise ValueError(
+                f"Inkling2 _PackInt does not support KV format {kv_format!r}; supported: {GQA_INT_FORMATS}"
+            )
         self.heads, self.dim = heads, dim
         self.layout = integer_record_layout(heads, dim, dim, kv_format)
         self.record_bytes = self.layout.record_bytes
