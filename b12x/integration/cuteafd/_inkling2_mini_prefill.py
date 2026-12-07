@@ -66,12 +66,17 @@ from b12x._lib.intrinsics import (
     st_shared_v4_u32,
 )
 from b12x.attention._shared.gqa_int_cache import (
+    GQA_ALL_INT_FORMATS,
     GQA_INT_FORMATS,
+    integer_page_layout,
     integer_record_layout,
 )
 from b12x.attention._shared.kv_int_quant import (
+    KV_BMS_SEAL_ROWS,
     cvt_f16_bits_to_f32,
+    is_bms_fmt,
     ld_global_nc_u16,
+    sealkv_i4_gqa_header_layout,
     shfl_idx_u32,
     u4x8_asym_f16_1024_fma_to_bf16x2x4,
     u8x8_asym_f16_1024_fma_to_bf16x2x4,
@@ -80,7 +85,7 @@ from b12x.attention.dense_mla._math import exp2_approx
 from b12x.attention.paged._selected_forward import _cp_async_load_128b_zfill
 
 from ._inkling2_kernels import _ld_shared_bf16_f32_off
-from ._mimo_kernels import LOG2_E
+from ._mimo_kernels import LOG2_E, _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg
 
 __all__ = ["InklingM128IntPrefill", "InklingMiniGlobalFp8Prefill", "InklingMiniLocalBf16Prefill"]
 
@@ -716,7 +721,7 @@ def _load_int_meta_u32_pair_256(
             else:
                 z0 = Uint32(ld_global_nc_u8(rec_m + zp_off))
                 z1 = Uint32(ld_global_nc_u8(rec_m + zp_off + Int64(1)))
-        elif const_expr(k_fmt == "i4" and v_fmt == "i4"):
+        elif const_expr(k_fmt in ("i4", "i4m") and v_fmt in ("i4", "i4m")):
             zp_off = cutlass.select_(is_k_m, k_zp_off, v_zp_off)
             packed_zp = Uint32(ld_global_nc_u8(rec_m + zp_off))
             z0 = packed_zp & Uint32(15)
@@ -772,14 +777,19 @@ def _prefetch_int_paged_kv_256(
     k_words: cute.Tensor,
     v_words: cute.Tensor,
     meta_reg: cute.Tensor,
+    is_bms: cutlass.Constexpr = False,
 ):
-    """Non-blocking 256-thread register prefetch of 64x128 K1 K+V payload and packed meta (paged)."""
+    """Non-blocking 256-thread register prefetch of 64x128 K1/BMS K+V payload and packed meta (paged)."""
     k_col_off = k_plane_off + Int64(c16 * Int32(16 if k_fmt == "i8" else 8))
     v_col_off = v_plane_off + Int64(c16 * Int32(16 if v_fmt == "i8" else 8))
     rec0 = page_base + Int64(tok0) * Int64(rec_bytes)
     rec1 = rec0 + Int64(32 * rec_bytes)
-    v0 = (k0 + Int64(tok0)) <= hi
-    v1 = (k0 + Int64(tok0 + Int32(32))) <= hi
+    if const_expr(is_bms):
+        v0 = ((k0 + Int64(tok0)) <= hi) & (page_base >= Int64(0))
+        v1 = ((k0 + Int64(tok0 + Int32(32))) <= hi) & (page_base >= Int64(0))
+    else:
+        v0 = (k0 + Int64(tok0)) <= hi
+        v1 = (k0 + Int64(tok0 + Int32(32))) <= hi
     if const_expr(k_fmt == "i8"):
         k_words[0] = k_words[1] = k_words[2] = k_words[3] = Uint32(0)
         k_words[4] = k_words[5] = k_words[6] = k_words[7] = Uint32(0)
@@ -911,14 +921,46 @@ def _widen_store_int_kv_256(
     swiz1: Int32,
     k_fmt: cutlass.Constexpr,
     v_fmt: cutlass.Constexpr,
+    k_is_bms: cutlass.Constexpr = False,
+    v_is_bms: cutlass.Constexpr = False,
+    page_table: cute.Pointer = None,
+    table_base: Int64 = Int64(0),
+    cache_base: Int64 = Int64(0),
+    widen_tile: Int32 = Int32(0),
+    hi: Int64 = Int64(0),
+    kv_head: Int32 = Int32(0),
+    page_stride_bytes: cutlass.Constexpr = 0,
+    page_layout: cutlass.Constexpr = None,
+    hdr_layout: cutlass.Constexpr = None,
 ):
-    """Widen register-staged K+V payloads via FP16->FMA into Swizzle<3,3,3> SMEM stages."""
+    """Widen register-staged K1/BMS K+V payloads via FP16->FMA (+ on-demand sealkv_i4 mean fold) into Swizzle<3,3,3> SMEM.
+
+    For BMS formats, ``sealkv_i4`` block headers are loaded on-demand inside the widen window (when
+    ``acc_s`` / ``p_u32`` are dead) via L1-cached ``.nc`` loads so zero extra registers stay live
+    across QK/softmax/PV, keeping SM120/SM121 at ``STACK == 0, LOCAL == 0``.
+    """
     m_g1 = shfl_idx_u32(meta_reg[1], lane_base + (c16 & Int32(3)))
     meta_u32 = cutlass.select_((c16 & Int32(4)) != Int32(0), m_g1, meta_reg[0])
     s_dec = cvt_f16_bits_to_f32(meta_u32 & Uint32(0xFFFF))
     zp_dec = Int32((meta_u32 >> Uint32(16)) & Uint32(0xFF))
     nb_dec = -(Float32(Int32(1024) + zp_dec) * s_dec)
     grp_lane = lane_base + (c16 & Int32(4))
+    pb_w = Int64(-1)
+    k0_w = Int64(0)
+    hdr0_base = Int64(0)
+    if const_expr(k_is_bms or v_is_bms):
+        page_w = Int64(Int32(page_table[table_base + Int64(widen_tile)]))
+        pb_w = cutlass.select_(
+            page_w >= Int64(0),
+            cache_base + page_w * Int64(page_stride_bytes),
+            Int64(-1),
+        )
+        k0_w = Int64(widen_tile) * Int64(_TILE_N)
+        hdr0_base = (
+            pb_w
+            + Int64(page_layout.headers_offset)
+            + Int64(tok0 >> Int32(4)) * Int64(hdr_layout.header_bytes)
+        )
     for it in cutlass.range_constexpr(2):
         src_k = grp_lane + Int32(it)
         sk = _shfl_idx_f32(s_dec, src_k)
@@ -931,6 +973,31 @@ def _widen_store_int_kv_256(
             )
             wk4, wk5, wk6, wk7 = u8x8_asym_f16_1024_fma_to_bf16x2x4(
                 k_words[koff + 2], k_words[koff + 3], sk, nbk
+            )
+        elif const_expr(k_is_bms):
+            koff: cutlass.Constexpr = it * 2
+            v_ok = ((k0_w + Int64(tok0 + Int32(it * 32))) <= hi) & (pb_w >= Int64(0))
+            mu0 = Uint32(0)
+            mu1 = Uint32(0)
+            mu_sk = Float32(0.0)
+            if v_ok:
+                hdr_it = hdr0_base + Int64(it * 2 * hdr_layout.header_bytes)
+                k_col = (
+                    Int64(hdr_layout.k_header_offset)
+                    + Int64(kv_head) * Int64(hdr_layout.k_plane.head_payload_bytes)
+                    + Int64(c16 * Int32(8))
+                )
+                mu0, mu1 = ld_global_nc_v2_u32(hdr_it + k_col)
+                ks_off = (
+                    Int64(hdr_layout.k_header_offset + hdr_layout.k_plane.scales_offset)
+                    + Int64(kv_head) * Int64(2)
+                )
+                mu_sk = cvt_f16_bits_to_f32(ld_global_nc_u16(hdr_it + ks_off) & Uint32(0xFFFF))
+            wk0, wk1, wk2, wk3 = _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg(
+                k_words[koff], sk, nbk, mu0, mu_sk
+            )
+            wk4, wk5, wk6, wk7 = _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg(
+                k_words[koff + 1], sk, nbk, mu1, mu_sk
             )
         else:
             koff: cutlass.Constexpr = it * 2
@@ -950,6 +1017,31 @@ def _widen_store_int_kv_256(
             )
             wv4, wv5, wv6, wv7 = u8x8_asym_f16_1024_fma_to_bf16x2x4(
                 v_words[voff + 2], v_words[voff + 3], sv, nbv
+            )
+        elif const_expr(v_is_bms):
+            voff: cutlass.Constexpr = it * 2
+            v_ok = ((k0_w + Int64(tok0 + Int32(it * 32))) <= hi) & (pb_w >= Int64(0))
+            mu0 = Uint32(0)
+            mu1 = Uint32(0)
+            mu_sv = Float32(0.0)
+            if v_ok:
+                hdr_it = hdr0_base + Int64(it * 2 * hdr_layout.header_bytes)
+                v_col = (
+                    Int64(hdr_layout.v_header_offset)
+                    + Int64(kv_head) * Int64(hdr_layout.v_plane.head_payload_bytes)
+                    + Int64(c16 * Int32(8))
+                )
+                mu0, mu1 = ld_global_nc_v2_u32(hdr_it + v_col)
+                vs_off = (
+                    Int64(hdr_layout.v_header_offset + hdr_layout.v_plane.scales_offset)
+                    + Int64(kv_head) * Int64(2)
+                )
+                mu_sv = cvt_f16_bits_to_f32(ld_global_nc_u16(hdr_it + vs_off) & Uint32(0xFFFF))
+            wv0, wv1, wv2, wv3 = _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg(
+                v_words[voff], sv, nbv, mu0, mu_sv
+            )
+            wv4, wv5, wv6, wv7 = _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg(
+                v_words[voff + 1], sv, nbv, mu1, mu_sv
             )
         else:
             voff: cutlass.Constexpr = it * 2
@@ -1081,11 +1173,34 @@ class InklingM128IntPrefill:
         self.scale_log2 = float(softmax_scale) * LOG2_E
         self.bias_scale = 1.0 / float(softmax_scale)
         self.kv_format = kv_format
-        if kv_format not in (GQA_INT_FORMATS if self.paged else ("i8",)):
+        if kv_format in ("i4mr", "i8:i4mr"):
+            raise ValueError(
+                f"rotated BMS KV format {kv_format!r} (+RHT_128) is not yet supported in InklingM128IntPrefill"
+            )
+        if kv_format not in (GQA_ALL_INT_FORMATS if self.paged else ("i8",)):
             raise ValueError(f"unsupported InklingM128Int format {kv_format!r}")
         self.int_layout = integer_record_layout(
             self.kv_heads, _HEAD_DIM, _HEAD_DIM, kv_format, swa=not self.paged
         )
+        self.k_is_bms = is_bms_fmt(self.int_layout.k_fmt)
+        self.v_is_bms = is_bms_fmt(self.int_layout.v_fmt)
+        self.is_bms = self.k_is_bms or self.v_is_bms
+        if self.is_bms:
+            if not self.paged or self.window > 0:
+                raise ValueError("InklingM128IntPrefill BMS requires paged global attention (window == 0)")
+            if self.page_rows != KV_BMS_SEAL_ROWS:
+                raise ValueError(
+                    f"InklingM128IntPrefill BMS requires page_rows == {KV_BMS_SEAL_ROWS}, got {self.page_rows}"
+                )
+            self.page_layout = integer_page_layout(
+                self.kv_heads, _HEAD_DIM, _HEAD_DIM, kv_format, page_rows=self.page_rows
+            )
+            self.hdr_layout = sealkv_i4_gqa_header_layout(self.int_layout)
+            self.page_stride_bytes = self.page_layout.page_stride_bytes
+        else:
+            self.page_layout = None
+            self.hdr_layout = None
+            self.page_stride_bytes = self.page_rows * self.int_layout.record_bytes
 
     def key(self) -> tuple:
         return (
@@ -1099,7 +1214,7 @@ class InklingM128IntPrefill:
             self.ring_rows,
             self.kv_format,
             self.softmax_scale,
-        )
+        ) + (("bms_sealkv_i4_v1",) if self.is_bms else ())
 
     @cute.jit
     def __call__(
@@ -1263,6 +1378,10 @@ class InklingM128IntPrefill:
             k_words = cute.make_rmem_tensor((8 if k_fmt == "i8" else 4,), Uint32)
             v_words = cute.make_rmem_tensor((8 if v_fmt == "i8" else 4,), Uint32)
             meta_reg = cute.make_rmem_tensor((2,), Uint32)
+            k_is_bms: cutlass.Constexpr = self.k_is_bms
+            v_is_bms: cutlass.Constexpr = self.v_is_bms
+            is_bms: cutlass.Constexpr = self.is_bms
+            page_stride_bytes: cutlass.Constexpr = self.page_stride_bytes
 
             if const_expr(self.paged):
                 tile_count = Int32((hi + Int64(_TILE_N)) // Int64(_TILE_N))
@@ -1278,10 +1397,19 @@ class InklingM128IntPrefill:
 
                 if tile_count > Int32(0):
                     page0 = Int64(Int32(page_table[table_base]))
-                    pb0 = cache_base + page0 * Int64(_TILE_N * rec_bytes)
+                    pb0 = (
+                        cutlass.select_(
+                            page0 >= Int64(0),
+                            cache_base + page0 * Int64(page_stride_bytes),
+                            Int64(-1),
+                        )
+                        if const_expr(is_bms)
+                        else (cache_base + page0 * Int64(_TILE_N * rec_bytes))
+                    )
                     _prefetch_int_paged_kv_256(
                         pb0, Int64(0), hi, kv_head, rec_bytes, k_plane_off, v_plane_off,
                         L, k_fmt, v_fmt, tok0, c16, k_words, v_words, meta_reg,
+                        is_bms=is_bms,
                     )
                     if first_rel_tile == Int32(0):
                         _cp_async_rel_tile(
@@ -1293,13 +1421,27 @@ class InklingM128IntPrefill:
                     _widen_store_int_kv_256(
                         k_words, v_words, meta_reg, sk_base, sv_base,
                         tok0, c16, lane_base, swiz0, swiz1, k_fmt, v_fmt,
+                        k_is_bms=k_is_bms, v_is_bms=v_is_bms,
+                        page_table=page_table, table_base=table_base, cache_base=cache_base,
+                        widen_tile=Int32(0), hi=hi, kv_head=kv_head,
+                        page_stride_bytes=page_stride_bytes,
+                        page_layout=self.page_layout, hdr_layout=self.hdr_layout,
                     )
                     if tile_count > Int32(1):
                         page1 = Int64(Int32(page_table[table_base + Int64(1)]))
-                        pb1 = cache_base + page1 * Int64(_TILE_N * rec_bytes)
+                        pb1 = (
+                            cutlass.select_(
+                                page1 >= Int64(0),
+                                cache_base + page1 * Int64(page_stride_bytes),
+                                Int64(-1),
+                            )
+                            if const_expr(is_bms)
+                            else (cache_base + page1 * Int64(_TILE_N * rec_bytes))
+                        )
                         _prefetch_int_paged_kv_256(
                             pb1, Int64(_TILE_N), hi, kv_head, rec_bytes, k_plane_off, v_plane_off,
                             L, k_fmt, v_fmt, tok0, c16, k_words, v_words, meta_reg,
+                            is_bms=is_bms,
                         )
                     if first_rel_tile == Int32(0):
                         cute.arch.cp_async_wait_group(0)
@@ -1333,16 +1475,30 @@ class InklingM128IntPrefill:
                         _widen_store_int_kv_256(
                             k_words, v_words, meta_reg, sk_nxt, sv_nxt,
                             tok0, c16, lane_base, swiz0, swiz1, k_fmt, v_fmt,
+                            k_is_bms=k_is_bms, v_is_bms=v_is_bms,
+                            page_table=page_table, table_base=table_base, cache_base=cache_base,
+                            widen_tile=next_tile, hi=hi, kv_head=kv_head,
+                            page_stride_bytes=page_stride_bytes,
+                            page_layout=self.page_layout, hdr_layout=self.hdr_layout,
                         )
                         cute.arch.sync_threads()
                         next2 = tile + Int32(2)
                         if next2 < tile_count:
                             page_n2 = Int64(Int32(page_table[table_base + Int64(next2)]))
-                            pb_n2 = cache_base + page_n2 * Int64(_TILE_N * rec_bytes)
+                            pb_n2 = (
+                                cutlass.select_(
+                                    page_n2 >= Int64(0),
+                                    cache_base + page_n2 * Int64(page_stride_bytes),
+                                    Int64(-1),
+                                )
+                                if const_expr(is_bms)
+                                else (cache_base + page_n2 * Int64(_TILE_N * rec_bytes))
+                            )
                             k0_n2 = Int64(next2) * Int64(_TILE_N)
                             _prefetch_int_paged_kv_256(
                                 pb_n2, k0_n2, hi, kv_head, rec_bytes, k_plane_off, v_plane_off,
                                 L, k_fmt, v_fmt, tok0, c16, k_words, v_words, meta_reg,
+                                is_bms=is_bms,
                             )
 
                 if (first_rel_tile > Int32(0)) & (first_rel_tile < tile_count):
@@ -1395,15 +1551,29 @@ class InklingM128IntPrefill:
                         _widen_store_int_kv_256(
                             k_words, v_words, meta_reg, sk_nxt, sv_nxt,
                             tok0, c16, lane_base, swiz0, swiz1, k_fmt, v_fmt,
+                            k_is_bms=k_is_bms, v_is_bms=v_is_bms,
+                            page_table=page_table, table_base=table_base, cache_base=cache_base,
+                            widen_tile=next_tile, hi=hi, kv_head=kv_head,
+                            page_stride_bytes=page_stride_bytes,
+                            page_layout=self.page_layout, hdr_layout=self.hdr_layout,
                         )
                         next2 = tile + Int32(2)
                         if next2 < tile_count:
                             page_n2 = Int64(Int32(page_table[table_base + Int64(next2)]))
-                            pb_n2 = cache_base + page_n2 * Int64(_TILE_N * rec_bytes)
+                            pb_n2 = (
+                                cutlass.select_(
+                                    page_n2 >= Int64(0),
+                                    cache_base + page_n2 * Int64(page_stride_bytes),
+                                    Int64(-1),
+                                )
+                                if const_expr(is_bms)
+                                else (cache_base + page_n2 * Int64(_TILE_N * rec_bytes))
+                            )
                             k0_n2 = Int64(next2) * Int64(_TILE_N)
                             _prefetch_int_paged_kv_256(
                                 pb_n2, k0_n2, hi, kv_head, rec_bytes, k_plane_off, v_plane_off,
                                 L, k_fmt, v_fmt, tok0, c16, k_words, v_words, meta_reg,
+                                is_bms=is_bms,
                             )
                         cute.arch.cp_async_wait_group(0)
                         cute.arch.sync_threads()

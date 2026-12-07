@@ -36,9 +36,17 @@ import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64
 
-from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, integer_record_layout
+from b12x.attention._shared.gqa_int_cache import (
+    GQA_ALL_INT_FORMATS,
+    GQA_BMS_FORMATS,
+    GQA_INT_FORMATS,
+    integer_bms_channels,
+    integer_page_layout,
+    integer_record_layout,
+)
+from b12x.attention._shared.kv_int_quant import KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS
 
-from ._common import INKLING2_MINI, INKLING2_SMALL, Inkling2Geometry, Operand, Scalar, compile_program
+from ._common import INKLING2_MINI, INKLING2_SMALL, AotProgram, Inkling2Geometry, Operand, Scalar, compile_program
 from ._inkling2_kernels import DEFAULT_SPLIT_CHUNK, InklingGqaAttention, InklingSplitMerge
 from ._inkling2_mini_prefill import (
     InklingM128IntPrefill,
@@ -46,13 +54,20 @@ from ._inkling2_mini_prefill import (
     InklingMiniLocalBf16Prefill,
 )
 from ._mimo_kernels import MAX_SPLITS, MimoRingCommit
+from .gqa_bms_seal import (
+    compile_gqa_bms_seal_aot,
+    compile_gqa_bms_seal_from_launch_rows_aot,
+)
 
 __all__ = [
     "DEFAULT_MAX_SPLITS",
     "DEFAULT_SPLIT_CHUNK",
     "attention_scratch_bytes",
     "compile_inkling2_attention_aot",
+    "compile_inkling2_bms_seal_aot",
+    "compile_inkling2_bms_seal_from_launch_rows_aot",
     "device_max_splits",
+    "page_stride_bytes",
     "prefill_tokens",
     "record_bytes",
     "row_splits",
@@ -79,11 +94,37 @@ def _check(kind: str, route: str, max_rows: int) -> int:
 
 def record_bytes(g: Inkling2Geometry, kv_format: str = "bf16") -> int:
     """Bytes of one token's physical KV record."""
-    if kv_format in GQA_INT_FORMATS:
+    if kv_format in ("i4mr", "i8:i4mr"):
+        raise ValueError(
+            f"rotated BMS KV format {kv_format!r} (+RHT_128) is not yet supported in Inkling"
+        )
+    if kv_format in GQA_ALL_INT_FORMATS:
         return integer_record_layout(g.kv_heads, g.head_dim, g.head_dim, kv_format).record_bytes
     if kv_format not in ("bf16", "fp8"):
         raise ValueError("unsupported Inkling KV format")
     return g.record_elems + g.kv_heads * 8 if kv_format == "fp8" else g.record_elems * 2
+
+
+def page_stride_bytes(g: Inkling2Geometry, kind: str = "global", kv_format: str = "bf16") -> int:
+    """Bytes of one physical KV page (includes 4 ``sealkv_i4`` block headers for BMS formats)."""
+    if kind not in KINDS:
+        raise ValueError("kind is 'global' or 'local'")
+    if kv_format in ("i4mr", "i8:i4mr"):
+        raise ValueError(
+            f"rotated BMS KV format {kv_format!r} (+RHT_128) is not yet supported in Inkling"
+        )
+    if kv_format in GQA_BMS_FORMATS:
+        if kind != "global":
+            raise ValueError(f"Inkling local/SWA attention does not support BMS format {kv_format!r}")
+        if g.page_rows != KV_BMS_SEAL_ROWS:
+            raise ValueError(
+                f"Inkling BMS kv_format {kv_format!r} requires page_rows == {KV_BMS_SEAL_ROWS}, "
+                f"got {g.page_rows}"
+            )
+        return integer_page_layout(
+            g.kv_heads, g.head_dim, g.head_dim, kv_format, page_rows=g.page_rows
+        ).page_stride_bytes
+    return g.page_rows * record_bytes(g, kv_format)
 
 
 def prefill_tokens(g: Inkling2Geometry) -> int:
@@ -165,7 +206,7 @@ class _GlobalAttention:
         self.runtime_sm_count = per_row
         if not decode and kv_format == "fp8" and _is_inkling2_mini_geometry(g):
             self.attn = InklingMiniGlobalFp8Prefill(softmax_scale=g.softmax_scale, kv_format="fp8")
-        elif not decode and kv_format in GQA_INT_FORMATS and _is_m128_int_prefill_supported(g, "global"):
+        elif not decode and kv_format in GQA_ALL_INT_FORMATS and _is_m128_int_prefill_supported(g, "global"):
             self.attn = InklingM128IntPrefill(
                 heads=g.heads, kv_heads=g.kv_heads, window=0, paged=True,
                 extent=g.extent("global"), softmax_scale=g.softmax_scale,
@@ -275,8 +316,20 @@ def compile_inkling2_attention_aot(g: Inkling2Geometry = INKLING2_SMALL, *, kind
                                    kv_format: str = "bf16"):
     """Biased-sink GQA attention of ``kind`` for ``rows <= max_rows``; see the module docstring."""
     max_rows = _check(kind, route, max_rows)
-    if kv_format not in (("bf16", "fp8", *GQA_INT_FORMATS) if kind == "global" else ("bf16", "i8")):
+    if kv_format in ("i4mr", "i8:i4mr"):
+        raise ValueError(
+            f"rotated BMS KV format {kv_format!r} (+RHT_128) is not yet supported in Inkling attention"
+        )
+    if kind == "local" and kv_format in GQA_BMS_FORMATS:
+        raise ValueError(f"Inkling local/SWA attention does not support BMS format {kv_format!r}")
+    if kv_format not in (("bf16", "fp8", *GQA_ALL_INT_FORMATS) if kind == "global" else ("bf16", "i8")):
         raise ValueError("unsupported Inkling global/local KV format")
+    is_bms = kv_format in GQA_BMS_FORMATS
+    if is_bms and g.page_rows != KV_BMS_SEAL_ROWS:
+        raise ValueError(
+            f"Inkling BMS kv_format {kv_format!r} requires page_rows == {KV_BMS_SEAL_ROWS}, "
+            f"got {g.page_rows}"
+        )
     if not 1 <= int(max_splits) <= MAX_SPLITS:
         raise ValueError(f"max_splits must be in 1..{MAX_SPLITS}")
     if int(split_chunk) <= 0:
@@ -292,8 +345,12 @@ def compile_inkling2_attention_aot(g: Inkling2Geometry = INKLING2_SMALL, *, kind
     if kind == "global":
         cls = _GlobalAttentionDecode if runtime_sm_count else _GlobalAttentionDirect
         launch = cls(g, route, max_splits, split_chunk, kv_format)
-        operands = (q, Operand("kv_cache", torch.uint8 if kv_format != "bf16" else torch.bfloat16,
-                                  f"[pages*{g.page_rows},{record_bytes(g, kv_format)} bytes]"),
+        kv_shape = (
+            f"[pages,{page_stride_bytes(g, kind, kv_format)}]"
+            if is_bms
+            else f"[pages*{g.page_rows},{record_bytes(g, kv_format)} bytes]"
+        )
+        operands = (q, Operand("kv_cache", torch.uint8 if kv_format != "bf16" else torch.bfloat16, kv_shape),
                     Operand("positions", torch.int64, "[rows]", align=8),
                     Operand("page_table", torch.int32, "[tables,table_stride]", align=4),
                     Operand("table_indices", torch.int32, "[rows]", align=4),
@@ -322,10 +379,89 @@ def compile_inkling2_attention_aot(g: Inkling2Geometry = INKLING2_SMALL, *, kind
                 "split_chunk": int(split_chunk) if runtime_sm_count else 0,
                 "runtime_sm_count": runtime_sm_count,
                 "rows_per_cta": launch.attn.tokens}
+    if is_bms:
+        bms_layout = integer_record_layout(g.kv_heads, d, d, kv_format)
+        bms_page = integer_page_layout(g.kv_heads, d, d, kv_format, page_rows=g.page_rows)
+        bms_channels = integer_bms_channels(bms_layout)
+        geometry.update({
+            "kv_cache": kv_format,
+            "bms_version": KV_BMS_PAGE_VERSION,
+            "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+            "header_bytes": bms_page.header_bytes,
+            "page_stride_bytes": bms_page.page_stride_bytes,
+            "staging_channels": bms_channels,
+            "staging_row_bytes": bms_channels * 2,
+        })
     return compile_program(
         launch, name=f"inkling2_{kind}_attention", operands=operands, scalars=scalars,
         key=("cache_v2", max_rows, kind, route, kv_format, launch.key()),
         geometry=geometry,
         scratch={"scratch": lambda rows: attention_scratch_bytes(g, kind, route, rows, max_splits)},
         doc=__doc__,
+    )
+
+
+def _check_inkling_bms_seal_args(g: Inkling2Geometry, kv_format: str) -> str:
+    if kv_format in ("i4mr", "i8:i4mr"):
+        raise ValueError(
+            f"rotated BMS KV format {kv_format!r} (+RHT_128) is not yet supported in Inkling BMS sealers"
+        )
+    if kv_format not in GQA_BMS_FORMATS:
+        raise ValueError(
+            f"Inkling BMS sealer requires one of {GQA_BMS_FORMATS}, got {kv_format!r}"
+        )
+    if g.page_rows != KV_BMS_SEAL_ROWS:
+        raise ValueError(
+            f"Inkling BMS sealer requires page_rows == {KV_BMS_SEAL_ROWS}, got {g.page_rows}"
+        )
+    if (g.kv_heads, g.head_dim) not in ((8, 128), (4, 128)):
+        raise ValueError(
+            f"Inkling BMS sealer supports (kv_heads, head_dim) in ((8, 128), (4, 128)), "
+            f"got ({g.kv_heads}, {g.head_dim})"
+        )
+    return kv_format.replace(":", "_")
+
+
+def compile_inkling2_bms_seal_aot(
+    g: Inkling2Geometry = INKLING2_SMALL,
+    *,
+    kv_format: str = "i4m",
+    name: str | None = None,
+) -> AotProgram:
+    """Compile the family-prefixed 64-token Inkling BMS page sealer reading from open-page staging.
+
+    Delegates directly to :func:`b12x.integration.cuteafd.gqa_bms_seal.compile_gqa_bms_seal_aot`
+    (with ``num_pages: int64`` bounds guard and exact ``sealkv_i4`` / ``shared/bms_kernels.rs``
+    geometry alignment).
+    """
+    tag = _check_inkling_bms_seal_args(g, kv_format)
+    resolved_name = name if name is not None else f"{g.name}_bms_seal_kv_{tag}"
+    return compile_gqa_bms_seal_aot(
+        kv_heads=g.kv_heads,
+        head_dim=g.head_dim,
+        kv_format=kv_format,
+        name=resolved_name,
+    )
+
+
+def compile_inkling2_bms_seal_from_launch_rows_aot(
+    g: Inkling2Geometry = INKLING2_SMALL,
+    *,
+    kv_format: str = "i4m",
+    name: str | None = None,
+) -> AotProgram:
+    """Compile the family-prefixed 64-token Inkling BMS prefill sealer reading from ``BmsLaunchRows``.
+
+    Delegates directly to
+    :func:`b12x.integration.cuteafd.gqa_bms_seal.compile_gqa_bms_seal_from_launch_rows_aot`
+    (with ``num_pages: int64`` bounds guard and exact byte-for-byte identity with
+    :func:`compile_inkling2_bms_seal_aot`).
+    """
+    tag = _check_inkling_bms_seal_args(g, kv_format)
+    resolved_name = name if name is not None else f"{g.name}_bms_seal_from_kv_{tag}"
+    return compile_gqa_bms_seal_from_launch_rows_aot(
+        kv_heads=g.kv_heads,
+        head_dim=g.head_dim,
+        kv_format=kv_format,
+        name=resolved_name,
     )

@@ -57,6 +57,7 @@ from b12x._lib.intrinsics import (
     u32_as_f32,
 )
 from b12x.attention._shared.gqa_int_cache import (
+    GQA_ALL_INT_FORMATS,
     GQA_INT_FORMATS,
     decode_packed_int_group_scale_f16_bias,
     load_staged_int_group_scale_f16_bias,
@@ -178,16 +179,20 @@ class InklingGqaAttention(MimoGqaAttention):
                  softmax_scale: float, direct: bool = True, page_rows: int = 64, ring_rows: int = 2048,
                  kv_warps: int = 4, kv_format: str = "bf16", per_row_splits: bool = False,
                  split_chunk: int = DEFAULT_SPLIT_CHUNK):
+        if kv_format in ("i4mr", "i8:i4mr"):
+            raise ValueError(
+                f"rotated BMS KV format {kv_format!r} (+RHT_128) is not yet supported in InklingGqaAttention"
+            )
+        if kv_format not in (("bf16", "fp8", *GQA_ALL_INT_FORMATS) if paged else ("bf16", "i8")):
+            raise ValueError("unsupported Inkling global/local KV format")
         super().__init__(heads=heads, kv_heads=kv_heads, tokens=tokens, window=window, paged=paged, sink=True,
                          direct=direct, softmax_scale=softmax_scale, page_rows=page_rows, ring_rows=ring_rows,
                          head=128, v_head=128, kv_warps=kv_warps,
-                         kv_int=kv_format if kv_format in GQA_INT_FORMATS else None)
+                         kv_int=kv_format if kv_format in GQA_ALL_INT_FORMATS else None)
         # Inkling's kernel allocates full (2, tile_n) key_pos and _qk_bias_softmax always
         # consumes key_pos[buf, col] on boundary/partial tiles, so _resolve must populate it.
         self.scalar_key_bounds = False
         self.kv_format = kv_format
-        if kv_format not in (("bf16", "fp8", *GQA_INT_FORMATS) if paged else ("bf16", "i8")):
-            raise ValueError("unsupported Inkling global/local KV format")
         self.per_row_splits = bool(per_row_splits)
         self.split_chunk = int(split_chunk)
         if self.split_chunk <= 0:
@@ -217,7 +222,9 @@ class InklingGqaAttention(MimoGqaAttention):
         # (2 CTAs/SM), allowing Warps 1-3 to widen V in parallel with Warp 0's QK/softmax while
         # overlapping next (K+rel, V) cp.async with PV.
         self.pipe_kv = self.tile_m == self.tile_n
-        self.dec_k_unaliased = (not self.pipe_kv and self.int_layout is not None and self.int_layout.k_fmt == "i4")
+        self.dec_k_unaliased = (
+            not self.pipe_kv and self.int_layout is not None and self.int_layout.k_fmt in ("i4", "i4m")
+        )
         self.dec_v_unaliased = (not self.pipe_kv and self.int_layout is not None)
         self.dec_v_raw_i8_in_sq = (
             self.dec_v_unaliased and not self.dec_k_unaliased and self.int_layout.v_fmt == "i8"
@@ -1942,18 +1949,19 @@ class InklingGqaAttention(MimoGqaAttention):
                     self._verify_i8_path_general(*common_args, *lane_args, rel_m_cap)
 
     @cute.jit
-    def _stage_k_rel(self, tile: Int32, buf: Int32, lo: Int64, p_min: Int64, row0: Int64, kv_head: Int32,
+    def _stage_k_rel(self, tile: Int32, buf: Int32, lo: Int64, hi: Int64, p_min: Int64, row0: Int64, kv_head: Int32,
                      cache: cute.Pointer, rel: cute.Pointer, live: Int32, token_pos: cute.Tensor,
                      key_addr: cute.Tensor, s_k: cute.Tensor, s_rel: cute.Tensor, s_k_sc: cute.Tensor,
                      thread: Int32, s_extra_meta: cute.Tensor = None):
-        """Issue one ``cp.async`` commit group for ``K`` (raw FP8 + scales or BF16) and ``rel``."""
+        """Issue one ``cp.async`` commit group for ``K`` (raw FP8 + scales, K1/BMS int, or BF16) and ``rel``."""
         k_vectors = self.head // 8
         cache_fallback = Int64(cache.toint())
         if const_expr(self.kv_format == "fp8"):
             self._stage_fp8_plane_async(key_addr, buf, kv_head, cache_fallback, s_k, s_k_sc, thread, False)
         elif const_expr(self.int_layout is not None):
             self._stage_int_plane_async(
-                key_addr, buf, kv_head, cache, s_k, s_k_sc, thread, True, s_extra_meta=s_extra_meta,
+                key_addr, buf, kv_head, cache, s_k, s_k_sc, thread, True,
+                stage_tile=tile, hi=hi, s_extra_meta=s_extra_meta,
             )
         else:
             for it_k in cutlass.range_constexpr(self.tile_n * k_vectors // self.threads):
@@ -2009,10 +2017,10 @@ class InklingGqaAttention(MimoGqaAttention):
         cute.arch.cp_async_commit_group()
 
     @cute.jit
-    def _stage_v(self, buf: Int32, kv_head: Int32, cache: cute.Pointer, key_addr: cute.Tensor,
+    def _stage_v(self, tile: Int32, buf: Int32, hi: Int64, kv_head: Int32, cache: cute.Pointer, key_addr: cute.Tensor,
                  s_v: cute.Tensor, s_v_sc: cute.Tensor, thread: Int32,
                  stage_threads: cutlass.Constexpr = 0, stage_meta: cutlass.Constexpr = True):
-        """Issue one ``cp.async`` commit group for ``V`` (raw FP8 + scales or BF16)."""
+        """Issue one ``cp.async`` commit group for ``V`` (raw FP8 + scales, K1/BMS int, or BF16)."""
         v_vectors = self.v_head // 8
         v0 = self.kv_heads * self.head
         cache_fallback = Int64(cache.toint())
@@ -2021,7 +2029,7 @@ class InklingGqaAttention(MimoGqaAttention):
         elif const_expr(self.int_layout is not None):
             self._stage_int_plane_async(
                 key_addr, buf, kv_head, cache, s_v, s_v_sc, thread, False,
-                stage_threads=stage_threads, stage_meta=stage_meta,
+                stage_tile=tile, hi=hi, stage_threads=stage_threads, stage_meta=stage_meta,
             )
         else:
             for it_v in cutlass.range_constexpr(self.tile_n * v_vectors // self.threads):
@@ -2043,27 +2051,27 @@ class InklingGqaAttention(MimoGqaAttention):
         cute.arch.cp_async_commit_group()
 
     @cute.jit
-    def _stage_tile(self, tile: Int32, buf: Int32, lo: Int64, p_min: Int64, row0: Int64, kv_head: Int32,
+    def _stage_tile(self, tile: Int32, buf: Int32, lo: Int64, hi: Int64, p_min: Int64, row0: Int64, kv_head: Int32,
                     cache: cute.Pointer, rel: cute.Pointer, live: Int32, token_pos: cute.Tensor,
                     key_addr: cute.Tensor, s_k: cute.Tensor, s_v: cute.Tensor, s_rel: cute.Tensor,
                     s_k_sc: cute.Tensor, s_v_sc: cute.Tensor, thread: Int32):
         """Issue ``cp.async`` commit groups for ``tile`` from ``key_addr[buf]``:
-        group 1 stages ``K``, ``rel`` (and ``s_v_sc`` on decode int); group 2 stages ``V``."""
+        group 1 stages ``K``, ``rel`` (and ``s_v_sc`` + BMS headers on decode int); group 2 stages ``V``."""
         if const_expr(not self.pipe_kv and self.int_layout is not None):
-            self._stage_k_rel(tile, buf, lo, p_min, row0, kv_head, cache, rel, live, token_pos,
+            self._stage_k_rel(tile, buf, lo, hi, p_min, row0, kv_head, cache, rel, live, token_pos,
                               key_addr, s_k, s_rel, s_k_sc, thread, s_extra_meta=s_v_sc)
             qk_threads: cutlass.Constexpr = self.qk_warps * 32
             if thread >= Int32(qk_threads):
                 self._stage_v(
-                    buf, kv_head, cache, key_addr, s_v, s_v_sc,
+                    tile, buf, hi, kv_head, cache, key_addr, s_v, s_v_sc,
                     thread - Int32(qk_threads),
                     stage_threads=self.threads - qk_threads,
                     stage_meta=False,
                 )
         else:
-            self._stage_k_rel(tile, buf, lo, p_min, row0, kv_head, cache, rel, live, token_pos,
+            self._stage_k_rel(tile, buf, lo, hi, p_min, row0, kv_head, cache, rel, live, token_pos,
                               key_addr, s_k, s_rel, s_k_sc, thread)
-            self._stage_v(buf, kv_head, cache, key_addr, s_v, s_v_sc, thread)
+            self._stage_v(tile, buf, hi, kv_head, cache, key_addr, s_v, s_v_sc, thread)
 
     @cute.jit
     def _stage_fp8_plane_async(self, key_addr: cute.Tensor, buf: Int32, kv_head: Int32, cache_fallback: Int64,
@@ -2321,7 +2329,7 @@ class InklingGqaAttention(MimoGqaAttention):
         has_next2 = (idx + Int32(2)) < my_tiles
         tile_cur = split + idx * splits
         if has_next:
-            self._stage_tile(tile_cur + splits, Int32(next_buf), lo, p_min, row0, kv_head, cache, rel, live,
+            self._stage_tile(tile_cur + splits, Int32(next_buf), lo, hi, p_min, row0, kv_head, cache, rel, live,
                              token_pos, key_addr, s_k_next, s_v_next, s_rel_next, s_k_sc_next, s_v_sc_next, thread)
         k0 = lo + Int64(tile_cur) * Int64(self.tile_n)
         self._qk_bias_softmax(Int32(cur_buf), k0, p_min, p_max, live, token_pos, key_pos, s_p, s_scale,
@@ -2392,7 +2400,7 @@ class InklingGqaAttention(MimoGqaAttention):
             cute.arch.sync_threads()
             if has_next:
                 self._stage_tile(
-                    tile_cur + splits, Int32(1) - buf, lo, p_min, row0, kv_head, cache, rel, live,
+                    tile_cur + splits, Int32(1) - buf, lo, hi, p_min, row0, kv_head, cache, rel, live,
                     token_pos, key_addr, s_k_raw, s_v_raw, s_rel, s_k_sc, s_v_sc, thread,
                 )
             self._pv_step(s_scale, thread, tiled_mma_pv, r_p, r_v, c_p, c_v, cs_p, cs_v, acc_o, is_first)
@@ -2416,12 +2424,12 @@ class InklingGqaAttention(MimoGqaAttention):
             if const_expr(self.kv_format == "fp8"):
                 self._widen_fp8_plane(s_v, s_v_sc, thread)
             if has_next:
-                self._stage_k_rel(tile_cur + splits, Int32(1) - buf, lo, p_min, row0, kv_head, cache, rel, live,
+                self._stage_k_rel(tile_cur + splits, Int32(1) - buf, lo, hi, p_min, row0, kv_head, cache, rel, live,
                                   token_pos, key_addr, s_k_raw, s_rel, s_k_sc, thread)
             self._pv_step(s_scale, thread, tiled_mma_pv, r_p, r_v, c_p, c_v, cs_p, cs_v, acc_o, is_first)
             cute.arch.sync_threads()
             if has_next:
-                self._stage_v(Int32(1) - buf, kv_head, cache, key_addr, s_v_raw, s_v_sc, thread)
+                self._stage_v(tile_cur + splits, Int32(1) - buf, hi, kv_head, cache, key_addr, s_v_raw, s_v_sc, thread)
                 cute.arch.cp_async_wait_group(1)
                 cute.arch.sync_threads()
 
@@ -2544,7 +2552,7 @@ class InklingGqaAttention(MimoGqaAttention):
 
         if const_expr(self.pipe_kv):
             if my_tiles > Int32(0):
-                self._stage_tile(split, Int32(0), lo, p_min, row0, kv_head, cache, rel, live, token_pos,
+                self._stage_tile(split, Int32(0), lo, hi, p_min, row0, kv_head, cache, rel, live, token_pos,
                                  key_addr, s_k0, s_v0, s_rel0, s_k_sc0, s_v_sc0, thread)
                 if my_tiles > Int32(1):
                     self._resolve(split + row_splits, Int32(1), lo, hi, cache, kv_step, page_table, table_base,
@@ -2585,7 +2593,7 @@ class InklingGqaAttention(MimoGqaAttention):
                                     cur_buf=1, is_first=False)
         else:
             if my_tiles > Int32(0):
-                self._stage_tile(split, Int32(0), lo, p_min, row0, kv_head, cache, rel, live, token_pos,
+                self._stage_tile(split, Int32(0), lo, hi, p_min, row0, kv_head, cache, rel, live, token_pos,
                                  key_addr, s_k_raw, s_v_raw, s_rel0, s_k_sc0, s_v_sc0, thread)
                 if const_expr(self.int_layout is not None):
                     if thread < Int32(self.qk_warps * 32):
@@ -2793,12 +2801,26 @@ class InklingGqaAttention(MimoGqaAttention):
             else:
                 s_k_sc1, s_v_sc1 = s_k_sc0, s_v_sc0
         elif const_expr(self.int_layout is not None):
-            int_meta_layout = cute.make_layout((self.tile_n * (self.int_meta_bytes // 4),))
-            s_k_sc0 = allocator.allocate_tensor(element_type=Float32, layout=int_meta_layout, byte_alignment=16)
-            s_v_sc0 = allocator.allocate_tensor(element_type=Float32, layout=int_meta_layout, byte_alignment=16)
+            base_meta_f32: cutlass.Constexpr = self.tile_n * (self.int_meta_bytes // 4)
+            k_meta_f32: cutlass.Constexpr = base_meta_f32 + (
+                ((self.tile_n // 16) * self.k_hdr_slot_bytes) // 4 if self.k_is_bms else 0
+            )
+            v_meta_f32: cutlass.Constexpr = base_meta_f32 + (
+                ((self.tile_n // 16) * self.v_hdr_slot_bytes) // 4 if self.v_is_bms else 0
+            )
+            s_k_sc0 = allocator.allocate_tensor(
+                element_type=Float32, layout=cute.make_layout((k_meta_f32,)), byte_alignment=16
+            )
+            s_v_sc0 = allocator.allocate_tensor(
+                element_type=Float32, layout=cute.make_layout((v_meta_f32,)), byte_alignment=16
+            )
             if const_expr(self.pipe_kv):
-                s_k_sc1 = allocator.allocate_tensor(element_type=Float32, layout=int_meta_layout, byte_alignment=16)
-                s_v_sc1 = allocator.allocate_tensor(element_type=Float32, layout=int_meta_layout, byte_alignment=16)
+                s_k_sc1 = allocator.allocate_tensor(
+                    element_type=Float32, layout=cute.make_layout((k_meta_f32,)), byte_alignment=16
+                )
+                s_v_sc1 = allocator.allocate_tensor(
+                    element_type=Float32, layout=cute.make_layout((v_meta_f32,)), byte_alignment=16
+                )
             else:
                 s_k_sc1, s_v_sc1 = s_k_sc0, s_v_sc0
         else:
