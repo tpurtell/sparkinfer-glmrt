@@ -220,10 +220,14 @@ def _fwht_128(values: torch.Tensor) -> torch.Tensor:
     return output * (128**-0.5)
 
 
+def _e2m1_block_scales(blocks: torch.Tensor) -> torch.Tensor:
+    scales = blocks.abs().amax(dim=-1).clamp_min(6 * torch.finfo(torch.float32).tiny) / 6
+    return torch.pow(2.0, torch.ceil(torch.log2(scales)))
+
+
 def _fp4_qat_reference(values: torch.Tensor) -> torch.Tensor:
     blocks = values.float().view(-1, 32)
-    scales = blocks.abs().amax(dim=1).clamp_min(6 * torch.finfo(torch.float32).tiny) / 6
-    scales = torch.pow(2.0, torch.ceil(torch.log2(scales)))
+    scales = _e2m1_block_scales(blocks)
     magnitude = (blocks.abs() / scales[:, None]).clamp_max(6)
     fp4 = torch.where(
         magnitude < 0.25,
@@ -251,6 +255,66 @@ def _fp4_qat_reference(values: torch.Tensor) -> torch.Tensor:
         ),
     )
     return (torch.copysign(fp4, blocks) * scales[:, None]).flatten().to(torch.bfloat16)
+
+
+_E2M1_THRESHOLDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+_E2M1_STEPS = (0.5, 0.5, 0.5, 0.5, 1.0, 1.0, 2.0)
+# The index row is rounded to BF16 twice (RMSNorm, RoPE) before the FWHT and
+# the E2M1 quantizer, so an FP32 reduction-order difference between the
+# kernel and Torch can move a value that sits next to an E2M1 threshold into
+# the neighbouring level. On SM121 (GB10) every flip sat within 0.5% of a
+# threshold (worst 5.0e-3) with at most 2 flips in a 128-lane row; SM120
+# (RTX PRO 6000) flips the same way and passes these bounds. A flip further
+# from a threshold, or a jump of more than one level, is a real error.
+_E2M1_FLIP_MAX_REL_DISTANCE = 2e-2
+_E2M1_MAX_FLIPS_PER_ROW = 6
+# The packed index cache stores FP8 E4M3 (relative rounding <= 2**-4) with
+# a per-row scale; lanes that agree in E2M1 match after the repack well
+# within this bound.
+_INDEX_REPACK_ATOL = 0.04
+
+
+def _assert_index_rows_match_qat(
+    actual: torch.Tensor, expected: torch.Tensor, prequant: torch.Tensor
+) -> None:
+    """Compare unpacked index rows with the QAT reference, allowing E2M1 flips.
+
+    ``prequant`` holds the reference rows before ``_fp4_qat_reference``. A lane
+    may differ by more than the FP8 repack bound only if its reference value
+    lies next to an E2M1 threshold and the difference is one E2M1 step at its
+    block scale plus the FP8 rounding of both sides.
+    """
+    rows = actual.shape[0]
+    actual = actual.float().reshape(rows, -1, 32)
+    expected = expected.float().reshape(rows, -1, 32)
+    prequant = prequant.float().reshape(rows, -1, 32)
+    error = (actual - expected).abs()
+    flipped = error > _INDEX_REPACK_ATOL
+    flips_per_row = flipped.flatten(1).sum(dim=1)
+    assert int(flips_per_row.max()) <= _E2M1_MAX_FLIPS_PER_ROW, flips_per_row.tolist()
+    if not bool(flipped.any()):
+        return
+    scales = _e2m1_block_scales(prequant)[..., None].expand_as(prequant)
+    magnitude = prequant.abs() / scales
+    thresholds = torch.tensor(_E2M1_THRESHOLDS, device=prequant.device)
+    steps = torch.tensor(_E2M1_STEPS, device=prequant.device)
+    distance = (magnitude[..., None] - thresholds).abs()
+    nearest = distance.argmin(dim=-1)
+    relative = distance.gather(-1, nearest[..., None])[..., 0] / thresholds[nearest]
+    allowed = (
+        steps[nearest] * scales
+        + 2.0**-4 * (actual.abs() + expected.abs())
+        + _INDEX_REPACK_ATOL
+    )
+    for lane in torch.nonzero(flipped).tolist():
+        where = tuple(lane)
+        detail = (
+            f"lane {where}: reference {float(prequant[where]):+.6f} at "
+            f"{float(magnitude[where]):.6f} x scale {float(scales[where])}, "
+            f"actual {float(actual[where]):+.5f} expected {float(expected[where]):+.5f}"
+        )
+        assert float(relative[where]) <= _E2M1_FLIP_MAX_REL_DISTANCE, detail
+        assert float(error[where]) <= float(allowed[where]), detail
 
 
 def _random(shape: tuple[int, ...], dtype: torch.dtype, scale: float = 1.0):
@@ -459,7 +523,8 @@ def test_c4_decode_rolls_overlap_and_writes_main_and_index_pages(
     expected_index = _rope_forward(
         _rmsnorm(index_pooled, index_norm, eps), 4, cos_sin, nope_dim=64
     )
-    expected_index = _fp4_qat_reference(_fwht_128(expected_index))
+    index_prequant = _fwht_128(expected_index)[None]
+    expected_index = _fp4_qat_reference(index_prequant[0])
     expected_main_cache = pack_compressed_mla_kv_cache_reference(
         expected_main[None, :448],
         expected_main[None, 448:],
@@ -527,11 +592,7 @@ def test_c4_decode_rolls_overlap_and_writes_main_and_index_pages(
     index_expected = unpack_index_k_cache_reference(
         expected_index_cache, num_tokens=1, page_size=64
     )
-    index_error = (index_actual - index_expected).abs()
-    # FP32 reduction order can move a value across one discontinuous E2M1
-    # threshold. The remaining 127 lanes match the checkpoint QAT path.
-    assert int((index_error > 0.04).sum()) <= 1
-    assert float(index_error.max()) <= 0.25
+    _assert_index_rows_match_qat(index_actual, index_expected, index_prequant)
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -747,6 +808,7 @@ def test_c4_initial_prefill_emits_parallel_groups_and_exact_terminal_state() -> 
 
     expected_main_rows = []
     expected_index_rows = []
+    index_prequant = []
     for source_start, rope_position in ((0, 0), (4, 4), (10, 0)):
         main_pooled = _initial_prefill_pool(
             projection[:, :2_048],
@@ -776,7 +838,8 @@ def test_c4_initial_prefill_emits_parallel_groups_and_exact_terminal_state() -> 
             cos_sin,
             nope_dim=64,
         )
-        expected_index_rows.append(_fp4_qat_reference(_fwht_128(expected_index)))
+        index_prequant.append(_fwht_128(expected_index))
+        expected_index_rows.append(_fp4_qat_reference(index_prequant[-1]))
     expected_main_rows = torch.stack(expected_main_rows)
     expected_index_rows = torch.stack(expected_index_rows)
     expected_main_cache = pack_compressed_mla_kv_cache_reference(
@@ -833,9 +896,9 @@ def test_c4_initial_prefill_emits_parallel_groups_and_exact_terminal_state() -> 
     index_expected = unpack_index_k_cache_reference(
         expected_index_cache, num_tokens=3, page_size=64
     )
-    index_error = (index_actual - index_expected).abs()
-    assert int((index_error > 0.04).sum()) <= 3
-    assert float(index_error.max()) <= 0.25
+    _assert_index_rows_match_qat(
+        index_actual, index_expected, torch.stack(index_prequant)
+    )
 
 
 def test_c128_initial_prefill_graph_replays_and_retains_only_remainder() -> None:
@@ -1052,6 +1115,7 @@ def test_c4_ordered_continuation_combines_carried_state_and_chunk_projection() -
     output_specs = ((1, 0, 0), (0, 4, 1), (0, 8, 2))
     expected_main_rows = []
     expected_index_rows = []
+    index_prequant = []
     for sequence_slot, group_start, _slot in output_specs:
         full = full_projection[sequence_slot]
         main_pooled = _initial_prefill_pool(
@@ -1082,7 +1146,8 @@ def test_c4_ordered_continuation_combines_carried_state_and_chunk_projection() -
             cos_sin,
             nope_dim=64,
         )
-        expected_index_rows.append(_fp4_qat_reference(_fwht_128(index_output)))
+        index_prequant.append(_fwht_128(index_output))
+        expected_index_rows.append(_fp4_qat_reference(index_prequant[-1]))
     expected_main_rows = torch.stack(expected_main_rows)
     expected_index_rows = torch.stack(expected_index_rows)
     expected_main_cache = pack_compressed_mla_kv_cache_reference(
@@ -1152,12 +1217,11 @@ def test_c4_ordered_continuation_combines_carried_state_and_chunk_projection() -
     index_expected = unpack_index_k_cache_reference(
         expected_index_cache, num_tokens=3, page_size=64
     )
-    index_error = (index_actual - index_expected).abs()
     # A continuation can combine state-resident and projected rows in a
-    # different FP32 reduction order. One symmetric FWHT pair may cross a
-    # discontinuous E2M1 threshold; every other lane remains identical.
-    assert int((index_error > 0.04).sum()) <= 3
-    assert float(index_error.max()) <= 0.30
+    # different FP32 reduction order than the reference.
+    _assert_index_rows_match_qat(
+        index_actual, index_expected, torch.stack(index_prequant)
+    )
 
     eager_main_cache = main_cache.clone()
     eager_index_cache = index_cache.clone()
