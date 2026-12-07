@@ -4442,6 +4442,8 @@ def s1_qk_nope_kv_int_or_bf16_mg2(
                 p0, p1, p2, p3 = _u4x8_sub_fmz_to_bf16x2x4(w0, fmz)
                 p4, p5, p6, p7 = _u4x8_sub_fmz_to_bf16x2x4(w1, fmz)
             else:
+                p0, p1, p2, p3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                p4, p5, p6, p7 = p0, p1, p2, p3
                 if mean_scale == Float32(0):
                     p0, p1, p2, p3 = _u4x8_sub_fmz_to_bf16x2x4(w0, fmz)
                     p4, p5, p6, p7 = _u4x8_sub_fmz_to_bf16x2x4(w1, fmz)
