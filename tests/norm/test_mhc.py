@@ -6,7 +6,7 @@ import torch
 from b12x.norm import mhc
 from b12x.norm.mhc import _impl
 from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall, require_prepared
-from b12x.testing.mhc import make_inputs, post_reference, pre_reference
+from b12x.testing.mhc import BF16_TOL, FP32_TOL, make_inputs, post_reference, pre_reference
 
 from ..conftest import require_b12x
 
@@ -69,11 +69,10 @@ def test_mhc_prepared_post_pre_matches_native_rounding(tokens: int) -> None:
         expected_residual = post_reference(x, residual, previous_post, previous_comb)
         expected_y, expected_post, expected_comb = pre_reference(expected_residual, fn, scale, bias, rms_eps=1e-6, hc_eps=1e-6, sinkhorn_iters=20)
         assert tuple(value.data_ptr() for value in actual) == (out.data_ptr(), post.data_ptr(), comb.data_ptr(), y.data_ptr())
-        torch.testing.assert_close(actual[0], expected_residual, rtol=0.0, atol=2e-2)
-        torch.testing.assert_close(actual[3], expected_y, rtol=0.0, atol=8e-3)
-        scalar_atol = 2e-5 if tokens >= 8 else 1e-5
-        torch.testing.assert_close(actual[1], expected_post, rtol=2e-6, atol=scalar_atol)
-        torch.testing.assert_close(actual[2], expected_comb, rtol=2e-6, atol=scalar_atol)
+        torch.testing.assert_close(actual[0], expected_residual, **BF16_TOL)
+        torch.testing.assert_close(actual[3], expected_y, **BF16_TOL)
+        torch.testing.assert_close(actual[1], expected_post, **FP32_TOL)
+        torch.testing.assert_close(actual[2], expected_comb, **FP32_TOL)
 
 
 def test_mhc_prepared_post_pre_capture_replays_changed_inputs() -> None:
@@ -111,10 +110,10 @@ def test_mhc_prepared_post_pre_capture_replays_changed_inputs() -> None:
             graph.replay()
             torch.cuda.synchronize(device)
             assert tuple(value.data_ptr() for value in outputs) == pointers
-            torch.testing.assert_close(outputs[0], expected_residual, rtol=0.0, atol=2e-2)
-            torch.testing.assert_close(outputs[3], expected_y, rtol=0.0, atol=4e-3)
-            torch.testing.assert_close(outputs[1], expected_post, rtol=2e-6, atol=1e-5)
-            torch.testing.assert_close(outputs[2], expected_comb, rtol=2e-6, atol=1e-5)
+            torch.testing.assert_close(outputs[0], expected_residual, **BF16_TOL)
+            torch.testing.assert_close(outputs[3], expected_y, **BF16_TOL)
+            torch.testing.assert_close(outputs[1], expected_post, **FP32_TOL)
+            torch.testing.assert_close(outputs[2], expected_comb, **FP32_TOL)
         finally:
             graph.reset()
 
@@ -143,7 +142,7 @@ def test_mhc_prepared_post_pre_norm_uses_unrounded_variance(tokens, norm_dtype):
             sinkhorn_iters=20, y_dtype=torch.float32)
         rms_scale = torch.rsqrt(y_raw.square().mean(-1, keepdim=True) + 1e-6)
         expected_y = (y_raw.bfloat16().float() * rms_scale * norm.float()).bfloat16()
-        torch.testing.assert_close(current, residual_ref, rtol=0, atol=2e-2)
-        torch.testing.assert_close(y, expected_y, rtol=0, atol=6e-3)
-        torch.testing.assert_close(post, post_ref, rtol=2e-6, atol=1e-5)
-        torch.testing.assert_close(comb, comb_ref, rtol=2e-6, atol=4e-5)
+        torch.testing.assert_close(current, residual_ref, **BF16_TOL)
+        torch.testing.assert_close(y, expected_y, **BF16_TOL)
+        torch.testing.assert_close(post, post_ref, **FP32_TOL)
+        torch.testing.assert_close(comb, comb_ref, **FP32_TOL)

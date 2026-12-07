@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import pytest
 import torch
-import torch.nn.functional as F
 
 from b12x.norm import mhc
 from b12x.norm.mhc import _impl
 from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall, require_prepared
-from b12x.testing.mhc import make_inputs, post_reference, pre_reference
+from b12x.testing.mhc import BF16_TOL, FP32_TOL, make_inputs, post_reference, pre_reference, project_reference
 
 from ..conftest import require_b12x
 
@@ -62,10 +61,10 @@ def test_mhc_prepared_norm_matches_native_oracle(tokens: int, rms_eps: float, hi
         scratch = torch.empty(state.scratch_specs()[0].shape, dtype=torch.uint8, device=device)
         binding = mhc.bind(plan, scratch=scratch, tokens=tokens, out=torch.empty_like(residual), post=torch.empty_like(previous_post), comb=torch.empty_like(previous_comb), y=torch.empty_like(x))
         actual = mhc.run_post_pre(x, residual, previous_post, previous_comb, fn, scale, bias, rms_eps=rms_eps, hc_eps=1e-6, sinkhorn_iters=20, norm_weight=norm, norm_eps=rms_eps, binding=binding)
-        torch.testing.assert_close(actual[0], expected_carry, rtol=0.0, atol=2e-2)
-        torch.testing.assert_close(actual[3], expected_y, rtol=0.0, atol=6e-3)
-        torch.testing.assert_close(actual[1], expected_post, rtol=2e-6, atol=1e-5)
-        torch.testing.assert_close(actual[2], expected_comb, rtol=2e-6, atol=4e-5)
+        torch.testing.assert_close(actual[0], expected_carry, **BF16_TOL)
+        torch.testing.assert_close(actual[3], expected_y, **BF16_TOL)
+        torch.testing.assert_close(actual[1], expected_post, **FP32_TOL)
+        torch.testing.assert_close(actual[2], expected_comb, **FP32_TOL)
 
 
 def test_mhc_prepared_projection_splits_share_projection_and_keep_finalizers_distinct() -> None:
@@ -126,10 +125,10 @@ def test_mhc_prepared_high_slot_capture_replays_changed_inputs() -> None:
             graph.replay()
             torch.cuda.synchronize(device)
             assert tuple(output.data_ptr() for output in outputs) == pointers
-            torch.testing.assert_close(outputs[0], expected_carry, rtol=0.0, atol=2e-2)
-            torch.testing.assert_close(outputs[3], expected_y, rtol=0.0, atol=8e-3)
-            torch.testing.assert_close(outputs[1], expected_post, rtol=2e-6, atol=1e-5)
-            torch.testing.assert_close(outputs[2], expected_comb, rtol=2e-6, atol=1e-5)
+            torch.testing.assert_close(outputs[0], expected_carry, **BF16_TOL)
+            torch.testing.assert_close(outputs[3], expected_y, **BF16_TOL)
+            torch.testing.assert_close(outputs[1], expected_post, **FP32_TOL)
+            torch.testing.assert_close(outputs[2], expected_comb, **FP32_TOL)
         finally:
             graph.reset()
 
@@ -217,7 +216,7 @@ def _mhc_head_reference(
     norm_eps: float,
 ) -> torch.Tensor:
     flat = residual.flatten(1).float()
-    mixes = F.linear(flat, fn) * torch.rsqrt(
+    mixes = project_reference(flat, fn) * torch.rsqrt(
         flat.square().mean(dim=-1, keepdim=True) + rms_eps
     )
     pre = torch.sigmoid(mixes * scale + bias) + hc_eps
@@ -240,7 +239,7 @@ def _mhc_head_collapsed_reference(
     hc_eps: float,
 ) -> torch.Tensor:
     flat = residual.flatten(1).float()
-    mixes = F.linear(flat, fn) * torch.rsqrt(
+    mixes = project_reference(flat, fn) * torch.rsqrt(
         flat.square().mean(dim=-1, keepdim=True) + rms_eps
     )
     pre = torch.sigmoid(mixes * scale + bias) + hc_eps
@@ -321,8 +320,8 @@ def test_b12x_mhc_head_matches_reference_and_capture(
         rms_eps=rms_eps,
         hc_eps=hc_eps,
     )
-    torch.testing.assert_close(collapsed, expected_collapsed, atol=1.6e-2, rtol=0.0)
-    torch.testing.assert_close(actual, expected, atol=1.6e-2, rtol=0.0)
+    torch.testing.assert_close(collapsed, expected_collapsed, **BF16_TOL)
+    torch.testing.assert_close(actual, expected, **BF16_TOL)
 
     functional = b12x_mhc_head(
         residual,
@@ -334,7 +333,7 @@ def test_b12x_mhc_head_matches_reference_and_capture(
         hc_eps=hc_eps,
         norm_eps=norm_eps,
     )
-    torch.testing.assert_close(functional, expected, atol=1.6e-2, rtol=0.0)
+    torch.testing.assert_close(functional, expected, **BF16_TOL)
 
     torch.cuda.synchronize(device)
     graph = torch.cuda.CUDAGraph()
@@ -380,10 +379,8 @@ def test_b12x_mhc_head_matches_reference_and_capture(
         hc_eps=hc_eps,
     )
     assert torch.isfinite(captured).all()
-    torch.testing.assert_close(
-        collapsed, expected_collapsed_live, atol=1.6e-2, rtol=0.0
-    )
-    torch.testing.assert_close(captured, expected_live, atol=1.6e-2, rtol=0.0)
+    torch.testing.assert_close(collapsed, expected_collapsed_live, **BF16_TOL)
+    torch.testing.assert_close(captured, expected_live, **BF16_TOL)
 
     graph.reset()
 
