@@ -84,14 +84,18 @@ def validate_launch_rows_stride(
     min_channels: int,
     name: str = "launch_rows_stride",
 ) -> int:
-    """Host assertion: per-launch BF16 row stride is either 0 (disabled) or >= C and a multiple of 8."""
+    """Host assertion: per-launch BF16 row stride is either 0 (disabled) or exactly ``C``.
+
+    The ``launch_rows`` sealer indexes rows linearly with stride ``C`` (``min_channels``),
+    so any padded stride ``> C`` would silently misalign the writer and sealer.
+    """
     if isinstance(launch_rows_stride, bool) or not isinstance(launch_rows_stride, int):
         raise ValueError(f"{name} must be an int, got {launch_rows_stride!r}")
     if launch_rows_stride == 0:
         return 0
-    if launch_rows_stride < min_channels or launch_rows_stride % 8 != 0:
+    if launch_rows_stride != min_channels or launch_rows_stride % 8 != 0:
         raise ValueError(
-            f"{name} must be 0 (disabled) or a multiple of 8 BF16 elements >= {min_channels}, "
+            f"{name} must be 0 (disabled) or exactly {min_channels} BF16 elements (16-byte aligned), "
             f"got {launch_rows_stride}"
         )
     return launch_rows_stride

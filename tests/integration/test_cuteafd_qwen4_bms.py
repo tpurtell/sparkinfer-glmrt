@@ -199,7 +199,7 @@ def test_qwen4_bms_contracts_411_vectors_and_fail_closed_cpu() -> None:
             gqa_bms_seal.validate_staging_slot_stride(bad_stride)
     assert gqa_bms_seal.validate_launch_rows_stride(0, min_channels=1024) == 0
     assert gqa_bms_seal.validate_launch_rows_stride(1024, min_channels=1024) == 1024
-    for bad_launch_stride in (-8, 512, 1020, 1025, 1028, False):
+    for bad_launch_stride in (-8, 512, 1020, 1025, 1028, 1032, 2048, False):
         with pytest.raises(ValueError, match="launch_rows_stride"):
             gqa_bms_seal.validate_launch_rows_stride(bad_launch_stride, min_channels=1024)
     assert gqa_bms_seal.validate_num_pages(0) == 0
@@ -1452,7 +1452,7 @@ def test_gqa_bms_oob_page_id_and_stride_alignment_guards(fmt: str) -> None:
     with pytest.raises(ValueError, match="launch_rows_stride"):
         post_prog.launch(
             proj, *norms, rope, rope, z_i64, z_i64, backing[:num_pages], raw, idx_c, q_o, g_o, iq_o,
-            staging, z_i32, launch_rows[:1], scalars=(1, 64 * channels, channels + 4),
+            staging, z_i32, launch_rows[:1], scalars=(1, 64 * channels, channels + 8),
         )
     with pytest.raises(ValueError, match="launch_rows_stride"):
         post_prog.launch(
