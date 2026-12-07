@@ -61,12 +61,15 @@ __all__ = [
 def validate_staging_slot_stride(
     staging_slot_stride: object,
     *,
+    min_stride: int | None = None,
     name: str = "staging_slot_stride",
 ) -> int:
     """Host assertion: staging-slot stride in BF16 elements must be a non-negative multiple of 8.
 
     16-byte vector loads/stores (``ld/st.global.v4.u32``) require 16-byte alignment, which
-    corresponds to multiples of 8 BF16 elements.
+    corresponds to multiples of 8 BF16 elements. When ``min_stride`` is provided (typically
+    ``KV_BMS_SEAL_ROWS * channels``), enforces ``staging_slot_stride >= min_stride`` so adjacent
+    persistent staging slots cannot alias.
     """
     if isinstance(staging_slot_stride, bool) or not isinstance(staging_slot_stride, int):
         raise ValueError(f"{name} must be an int, got {staging_slot_stride!r}")
@@ -74,6 +77,11 @@ def validate_staging_slot_stride(
         raise ValueError(
             f"{name} must be a non-negative multiple of 8 BF16 elements (16-byte aligned), "
             f"got {staging_slot_stride}"
+        )
+    if min_stride is not None and staging_slot_stride < min_stride:
+        raise ValueError(
+            f"{name} must be >= {min_stride} BF16 elements (64 rows * staging channels) "
+            f"so adjacent staging slots do not alias, got {staging_slot_stride}"
         )
     return staging_slot_stride
 
@@ -491,10 +499,13 @@ def _bms_geometry_dict(
     }
 
 
-def _validate_staging_seal_scalars(scalars: Sequence[object]) -> None:
-    staging_slot_stride, num_pages, _ = scalars
-    validate_staging_slot_stride(staging_slot_stride)
-    validate_num_pages(num_pages)
+def _make_staging_seal_scalar_validator(min_stride: int):
+    def _validate(scalars: Sequence[object]) -> None:
+        staging_slot_stride, num_pages, _ = scalars
+        validate_staging_slot_stride(staging_slot_stride, min_stride=min_stride)
+        validate_num_pages(num_pages)
+
+    return _validate
 
 
 def _validate_direct_seal_scalars(scalars: Sequence[object]) -> None:
@@ -564,7 +575,7 @@ def compile_gqa_bms_seal_aot(
             layout.v_fmt,
         ) + ((channels,) if channels != plane_channels else ()),
         geometry=_bms_geometry_dict(layout, page_layout, channels, geo_fmt, "staging"),
-        validate_scalars=_validate_staging_seal_scalars,
+        validate_scalars=_make_staging_seal_scalar_validator(KV_BMS_SEAL_ROWS * channels),
     )
 
 

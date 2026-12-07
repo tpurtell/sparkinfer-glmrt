@@ -2245,6 +2245,11 @@ def compile_attention_aot(*, heads=128, kind, route, max_rows=4096, ring_rows=61
         )
     record_bytes = _record_bytes(kv_heads, kind, kv_cache)
     is_bms = kv_cache in GQA_BMS_FORMATS
+    if kind == "swa" and is_bms:
+        raise ValueError(
+            f"Muse SWA attention does not support BMS KV format {kv_cache!r}; "
+            "BMS is supported on full-attention layers only"
+        )
     dtype = torch.bfloat16 if kv_cache == "bf16" else torch.uint8
     q = Operand("q", torch.bfloat16, f"[rows,{heads},64]")
     positions = Operand("positions", torch.int64, "[rows]", align=8)

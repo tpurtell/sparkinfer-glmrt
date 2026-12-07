@@ -19,7 +19,7 @@ from b12x._lib.intrinsics import (
     div_rn_f32, ld_global_v4_f32, pack_f32x2_to_bfloat2, st_global_v4_u32,
 )
 from b12x.attention._shared.gqa_int_cache import (
-    GQA_ALL_INT_FORMATS, GQA_BMS_FORMATS, GQA_INT_FORMATS,
+    GQA_BMS_FORMATS, GQA_INT_FORMATS,
     store_bms_open_head_strided32, zero_record_pad,
 )
 from b12x.attention._shared.kv_int_quant import (
@@ -518,9 +518,11 @@ def compile_minimax_router_scores_aot(*, live_rows: bool = False):
 
 
 def _minimax_bms_scalar_validator(channels: int):
+    min_slot_stride = KV_BMS_SEAL_ROWS * channels
+
     def _validate(vals) -> None:
         slot_stride, launch_stride = vals[-2], vals[-1]
-        validate_staging_slot_stride(slot_stride)
+        validate_staging_slot_stride(slot_stride, min_stride=min_slot_stride)
         validate_launch_rows_stride(launch_stride, min_channels=channels)
 
     return _validate
@@ -538,6 +540,7 @@ def compile_minimax_kv_pack_aot(*, heads=4, kv_format="fp8", live_rows: bool = F
     _validate_live_rows(live_rows)
     if type(heads) is not int or heads not in (2, 4):
         raise ValueError("MiniMax KV pack requires 2 or 4 heads")
+    # Local import kept for AST-isolated contract tests (test_cuteafd_minimax_attention_contract.py).
     from b12x.attention._shared.gqa_int_cache import GQA_BMS_FORMATS
 
     inner = _KvPack(heads, kv_format)

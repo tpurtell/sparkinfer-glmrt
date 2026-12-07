@@ -827,7 +827,7 @@ class MimoGqaAttention:
             if contiguous or (window > 0 and kv_int != "i8"):
                 raise ValueError("integer attention requires paged or i8 ring storage")
         if self.is_bms:
-            if not self.paged or self.contiguous or self.window > 0 or self.sink:
+            if not self.paged or self.contiguous or self.window > 0 or (self.sink and type(self) is MimoGqaAttention):
                 raise ValueError("MimoGqaAttention BMS requires sinkless paged full attention (window == 0)")
             if self.page_rows != KV_BMS_SEAL_ROWS:
                 raise ValueError(

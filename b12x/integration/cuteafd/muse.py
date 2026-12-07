@@ -1540,9 +1540,11 @@ def _heads(heads):
 
 
 def _muse_bms_scalar_validator(channels: int):
+    min_slot_stride = KV_BMS_SEAL_ROWS * channels
+
     def _validate(vals) -> None:
         slot_stride, launch_stride = vals[-2], vals[-1]
-        validate_staging_slot_stride(slot_stride)
+        validate_staging_slot_stride(slot_stride, min_stride=min_slot_stride)
         validate_launch_rows_stride(launch_stride, min_channels=channels)
 
     return _validate

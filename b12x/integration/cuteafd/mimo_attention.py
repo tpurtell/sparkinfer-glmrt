@@ -121,6 +121,8 @@ E4M3 LM head with per-row x 128-K scales::
 
 from __future__ import annotations
 
+from functools import partial
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -1220,8 +1222,20 @@ def _mimo_seal_prefix(g: MiMoGeometry, prefix: str | None) -> str:
     if prefix is not None:
         return prefix
     if g.name == "mimo_v2_pro" or g.hidden == 6144:
-        return "mimop" if g.full_kv_heads == 8 else ("mimop2" if g.full_kv_heads == 4 else "mimo")
-    return "mimof" if g.full_kv_heads == 4 else ("mimof2" if g.full_kv_heads == 2 else "mimo")
+        if g.full_kv_heads == 8:
+            return "mimop"
+        if g.full_kv_heads == 4:
+            return "mimop2"
+        raise ValueError(
+            f"no MiMo Pro BMS seal prefix for full_kv_heads={g.full_kv_heads}; pass prefix="
+        )
+    if g.full_kv_heads == 4:
+        return "mimof"
+    if g.full_kv_heads == 2:
+        return "mimof2"
+    raise ValueError(
+        f"no MiMo Flash BMS seal prefix for full_kv_heads={g.full_kv_heads}; pass prefix="
+    )
 
 
 def compile_mimo_bms_seal_aot(
@@ -1273,8 +1287,6 @@ def compile_mimo_bms_seal_from_aot(
 
 def mimo_bms_seal_programs(g: MiMoGeometry = MIMO_V2_FLASH, *, prefix: str | None = None) -> dict:
     """Opt-in MiMo-V2 full-attention BMS seal program builders keyed by canonical export name."""
-    from functools import partial
-
     fam = _mimo_seal_prefix(g, prefix)
     out = {}
     for kv in ("i4m", "i8:i4m"):

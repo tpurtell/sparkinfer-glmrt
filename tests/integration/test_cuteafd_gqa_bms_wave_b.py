@@ -344,12 +344,12 @@ from b12x.integration.cuteafd import (
 
 describe_target(120)
 
-def expect_value_error(fn, *args):
+def expect_value_error(fn, *args, **kwargs):
     try:
-        fn(*args)
+        fn(*args, **kwargs)
     except ValueError:
         return
-    raise AssertionError(f"Expected ValueError for {args!r}")
+    raise AssertionError(f"Expected ValueError for args={args!r} kwargs={kwargs!r}")
 
 with exportable_compilation():
     # 1. Non-BMS ABI non-regression: no BMS operands, scalars, or geometry keys.
@@ -388,9 +388,9 @@ with exportable_compilation():
         # Valid decode (launch_rows_stride == 0) and prefill (launch_rows_stride == C)
         prog.validate_scalars([16, 64 * c, 0])
         prog.validate_scalars([16, 64 * c, c])
-        prog.validate_scalars([16, 0, 0])
-        # Bad staging_slot_stride
-        for bad_slot in (-8, 1, 7, 12, True):
+        prog.validate_scalars([16, 64 * c + 8, 0])
+        # Bad staging_slot_stride (including 0 and any < 64*c aliasing stride)
+        for bad_slot in (-8, 0, 1, 7, 8, 12, 64 * c - 8, True):
             expect_value_error(prog.validate_scalars, [16, bad_slot, 0])
         # Bad launch_rows_stride (including C + 8, C - 8, 8, -C, bool)
         for bad_lr in (-c, 8, c - 8, c + 8, 2 * c, True):
@@ -411,11 +411,22 @@ with exportable_compilation():
     ]:
         assert prog.validate_scalars is not None
         prog.validate_scalars([64 * c, 10, 2])
-        prog.validate_scalars([0, 0, 0])
-        for bad_slot in (-8, 1, 7, 12, True):
+        prog.validate_scalars([64 * c, 0, 0])
+        for bad_slot in (-8, 0, 1, 7, 8, 12, 64 * c - 8, True):
             expect_value_error(prog.validate_scalars, [bad_slot, 10, 2])
         for bad_pages in (-1, -64, True):
             expect_value_error(prog.validate_scalars, [64 * c, bad_pages, 2])
+
+    # 4. Review #1198 I1/I2 fail-closed checks: unrecognized MiMo seal geometry and Muse SWA BMS.
+    bad_mimo = MiMoGeometry(
+        name="mimo_v2_flash_weird", hidden=MIMO_V2_FLASH.hidden,
+        heads=MIMO_V2_FLASH.heads, full_kv_heads=8, swa_kv_heads=MIMO_V2_FLASH.swa_kv_heads,
+    )
+    expect_value_error(ma.compile_mimo_bms_seal_aot, bad_mimo, kv="i4m")
+    expect_value_error(ma.mimo_bms_seal_programs, bad_mimo)
+    for swa_bms in ("i4m", "i8:i4m"):
+        expect_value_error(_muse_attention.compile_attention_aot, heads=128, kind="swa", route="decode", kv_cache=swa_bms)
+        expect_value_error(_muse_attention.compile_attention_aot, heads=64, kind="swa", route="prefill", kv_cache=swa_bms)
 
     for prog in [
         region_attention.compile_step5_bms_seal_from_aot(kv_format="i8:i4m"),
