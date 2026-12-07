@@ -1,0 +1,180 @@
+"""BMS page bytes, physical page addressing, native attention and graph replays."""
+
+import pytest
+import torch
+
+from b12x.attention._shared import kv_int_quant as k1
+from b12x.attention._shared.mla.bms import mla_bms_page_stride
+from b12x.integration.cuteafd.mla_bms import compile_mla_bms_open_write_aot, compile_mla_bms_seal_aot
+from tests.attention.test_kv_int_quant import _make_adversarial_groups
+
+
+def _seal_oracle(latent, rope, layout):
+    blocks = k1.sanitize_f32_for_kv_quant_torch(latent).view(4, 16, 512)
+    sums = blocks * 0.0625
+    for _ in range(4):
+        sums = sums[:, ::2] + sums[:, 1::2]
+    mean = sums.squeeze(1)
+    maximum = mean.abs().amax(dim=1, keepdim=True)
+    raw = k1._div_rn_f32_torch(maximum, 7)
+    scales = k1.f32_to_fp16_rp_torch(raw.clamp(k1.KV_FP16_MIN_SUBNORMAL, k1.KV_FP16_MAX))
+    scales = torch.where(maximum == 0, 0, scales)
+    divisor = torch.where(maximum == 0, 1, scales.float())
+    signed = (mean / divisor).clamp(-7, 7).round().to(torch.int32)
+    mu = signed.float() * scales.float()
+    residual = (blocks - mu[:, None]).reshape(64, 512)
+    records = k1.pack_mla_record_torch(residual, rope, layout)
+    headers = torch.zeros((4, 272), device=latent.device, dtype=torch.uint8)
+    headers[:, :256] = ((signed[:, ::2] & 15) | ((signed[:, 1::2] & 15) << 4)).to(torch.uint8)
+    headers[:, 256:258] = scales.contiguous().view(torch.uint8)
+    return records, headers, mu
+
+
+@pytest.mark.parametrize("rope_fmt", (None, "bf16", "i8"))
+def test_reference_matches_shared_codec(rope_fmt):
+    groups = _make_adversarial_groups(torch.device("cpu"), 64 * 8)
+    latent = groups.reshape(64, 512)
+    rope = groups[:64] if rope_fmt is not None else None
+    records, headers, _ = _seal_oracle(latent, rope, k1.mla_record_layout("i4", rope_fmt))
+    expected = k1.seal_mla_bms_page_torch(latent, rope, k1.mla_record_layout("i4m", rope_fmt))
+    assert torch.equal(torch.cat((records.flatten(), headers.flatten())), expected)
+
+
+def test_reference_extreme_and_zero_headers():
+    # The established K1 adversarial set includes both BF16 extrema in group 8,
+    # plus constant zeros and NaNs. Repeat these actual inputs along token rows.
+    groups = _make_adversarial_groups(torch.device("cpu"), 14)
+    latent = groups[[8, 8, 8, 8, 8, 8, 8, 8]].reshape(1, 512).repeat(64, 1)
+    latent[16:32] = groups[0].repeat(8)
+    _, headers, mean = _seal_oracle(latent, None, k1.mla_record_layout("i4", None))
+    assert headers[0, 0].item() == 0x79
+    assert headers[0, 256:258].tolist() == [255, 123]
+    assert torch.count_nonzero(headers[1]) == 0
+    assert not torch.signbit(mean[1]).any()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("rope_fmt,high_pid", [(None, False), ("bf16", False), ("i8", True)])
+def test_native_open_seal_and_page_reuse(rope_fmt, high_pid):
+    device = torch.device("cuda")
+    lay = k1.mla_record_layout("i4", rope_fmt)
+    stride = mla_bms_page_stride(64, lay.record_bytes)
+    page = (1 << 32) // stride + 1 if high_pid else 2
+    pool = torch.empty((page + 1, stride), dtype=torch.uint8, device=device)
+    pool[page].fill_(255)
+    groups = _make_adversarial_groups(device, 64 * 8)
+    latent = groups.reshape(64, 512)
+    rope = groups[:64].contiguous() if rope_fmt is not None else None
+    staging = torch.empty((3, 64, 512), device=device, dtype=torch.bfloat16)
+    slots = torch.arange(page * 64, page * 64 + 64, device=device, dtype=torch.int64)
+    source = torch.full((64,), 1, device=device, dtype=torch.int32)
+    pids = torch.tensor([page], device=device, dtype=torch.int32)
+    writer = compile_mla_bms_open_write_aot(rope_fmt)
+    seal = compile_mla_bms_seal_aot(rope_fmt)
+    writer.launch(latent, rope, pool, staging, slots, source, scalars=(64 * 512, 64))
+    token_bytes = 64 * lay.record_bytes
+    assert torch.equal(pool[page, :token_bytes].view(64, -1), k1.pack_mla_record_torch(latent, rope, lay))
+    assert torch.count_nonzero(pool[page, token_bytes:]) == 0
+    assert torch.equal(staging[1].view(torch.int16), latent.view(torch.int16))
+    seal.launch(staging, pool, source, pids, scalars=(64 * 512, 1))
+    records, headers, _ = _seal_oracle(latent, rope, lay)
+    expected = torch.cat((records.flatten(), headers.flatten()))
+    assert torch.equal(expected, k1.seal_mla_bms_page_torch(latent, rope, k1.mla_record_layout("i4m", rope_fmt)))
+    assert torch.equal(pool[page], expected)
+    # Row zero of the next owner also resets a previously sealed physical page.
+    writer.launch(latent, rope, pool, staging, slots, source, scalars=(64 * 512, 1))
+    assert torch.count_nonzero(pool[page, token_bytes:]) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("mode,rows", [("decode", 1), ("verify", 8), ("extend", 8)])
+def test_native_fold_and_replay(mode, rows):
+    from b12x.integration.cuteafd.kimi_mla import KimiMlaGeometry, compile_kimi_dense_mla_aot
+    from tests.integration.test_cuteafd_kimi_int_extend_range import _inputs
+    from tests.integration.test_cuteafd_mla_k2_int_bf16 import _rel_rmse
+
+    fmt = "i4:i8"
+    q, k1_cache, table, lengths, cu = _inputs(fmt, "control")
+    q, cu = q[:rows], cu.clone()
+    cu[-1] = rows
+    lay = k1.mla_record_layout("i4", "i8")
+    geom = KimiMlaGeometry(kv_cache=fmt)
+    stride = mla_bms_page_stride(64, lay.record_bytes)
+    pages = k1_cache.shape[0]
+    token_bytes = 64 * lay.record_bytes
+    pool = torch.zeros((pages, stride), device=q.device, dtype=torch.uint8)
+    pool[:, :token_bytes] = k1_cache.reshape(pages, -1)
+    out = torch.empty_like(q[..., :512].contiguous())
+    lse = torch.empty(q.shape[:2], device=q.device, dtype=torch.float32)
+    k1_reader, bms_reader = [
+        compile_kimi_dense_mla_aot(geom, max_rows=8, max_context=256, mode=mode, bms=bms)
+        for bms in (False, True)
+    ]
+    scratch = torch.empty(max(16, bms_reader.scratch["scratch"](8)), dtype=torch.uint8, device=q.device)
+    def run(program, cache):
+        program.launch(q, cache, table, lengths, cu, out, lse, scratch, scalars=(rows, 1, 4, program.geometry["num_splits"]))
+    run(k1_reader, k1_cache)
+    expected, expected_lse = out.clone(), lse.clone()
+    run(bms_reader, pool)
+    assert torch.equal(out, expected) and torch.equal(lse, expected_lse)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(bms_reader, pool)
+
+    # Replay the same captured attention after sealing each of three complete
+    # logical pages, keeping the current partial page in its original open state.
+    logical = table[0].tolist()
+    full_kv = []
+    for rec in k1_cache:
+        c, r = k1.unpack_mla_record_torch(rec, lay)
+        full_kv.append(torch.cat((c, r), dim=1).float())
+    for pid in logical[:3]:
+        c, r = k1.unpack_mla_record_torch(k1_cache[pid], lay)
+        rec, hdr, mean = _seal_oracle(c, r, lay)
+        pool[pid] = torch.cat((rec.flatten(), hdr.flatten()))
+        residual, rope = k1.unpack_mla_record_torch(rec, lay)
+        full_kv[pid] = torch.cat((residual.float() + mean.repeat_interleave(16, dim=0), rope.float()), dim=1)
+        run(bms_reader, pool)
+        eager, eager_lse = out.clone(), lse.clone()
+        graph.replay()
+        assert torch.equal(out, eager) and torch.equal(lse, eager_lse)
+        kv = torch.cat([full_kv[p] for p in logical])[:int(lengths.item())]
+        for t in range(rows):
+            visible = kv[:len(kv) - rows + t + 1]
+            score = (q[t].float() @ visible.T) * geom.softmax_scale
+            oracle = score.softmax(dim=-1) @ visible[:, :512]
+            assert _rel_rmse(out[t].float(), oracle) < 0.008
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_fold_physical_page_past_four_gib():
+    from b12x.integration.cuteafd.kimi_mla import KimiMlaGeometry, compile_kimi_dense_mla_aot
+    from tests.integration.test_cuteafd_kimi_int_extend_range import _inputs
+
+    fmt = "i4:i8"
+    q, records, _, _, _ = _inputs(fmt, "control")
+    q = q[:1]
+    lay = k1.mla_record_layout("i4", "i8")
+    stride = mla_bms_page_stride(64, lay.record_bytes)
+    high = (1 << 32) // stride + 1
+    cache = torch.empty((high + 1, stride), device=q.device, dtype=torch.uint8)
+    latent, rope = k1.unpack_mla_record_torch(records[0], lay)
+    rec, hdr, _ = _seal_oracle(latent, rope, lay)
+    cache[0] = torch.cat((rec.flatten(), hdr.flatten()))
+    cache[high].copy_(cache[0])
+    geom = KimiMlaGeometry(kv_cache=fmt)
+    table = torch.tensor([0], device=q.device, dtype=torch.int32)
+    lengths = torch.tensor([64], device=q.device, dtype=torch.int32)
+    cu = torch.tensor([0, 1], device=q.device, dtype=torch.int32)
+    output = torch.empty((1, geom.heads, 512), dtype=torch.bfloat16, device=q.device)
+    lse = torch.empty((1, geom.heads), device=q.device)
+    for mode in ("decode", "extend"):
+        prog = compile_kimi_dense_mla_aot(geom, max_rows=1, max_context=64, mode=mode, bms=True)
+        scratch = torch.empty(max(16, prog.scratch_bytes(1)["scratch"]), dtype=torch.uint8, device=q.device)
+        table.fill_(0)
+        prog.launch(q, cache, table, lengths, cu, output, lse, scratch, scalars=(1, 1, 1, 1))
+        expected, expected_lse = output.clone(), lse.clone()
+        assert torch.isfinite(expected).all() and expected.abs().max() > 0
+        table.fill_(high)
+        prog.launch(q, cache, table, lengths, cu, output, lse, scratch, scalars=(1, 1, 1, 1))
+        assert torch.equal(expected, output) and torch.equal(expected_lse, lse)

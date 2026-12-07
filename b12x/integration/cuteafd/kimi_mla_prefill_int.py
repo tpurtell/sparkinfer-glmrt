@@ -16,6 +16,7 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64
 
 from b12x.attention._shared.kv_int_quant import parse_mla_kv_cache
+from b12x.attention._shared.mla.bms import mla_bms_page_stride
 from b12x.attention.dense_mla._prefill_int import (
     CHUNK,
     HEADS_PER_TILE,
@@ -31,12 +32,14 @@ class _IntPrefillAsDenseMla:
     """The ``kimi_dense_mla`` extend ABI: scratch and active_splits are unused
     (the route never splits), so the engine's call site is unchanged."""
 
-    def __init__(self, g):
+    def __init__(self, g, *, bms: bool = False):
         self.g = g
         self.kv_layout = parse_mla_kv_cache(g.kv_cache, latent_dim=512, rope_dim=64)
+        self.page_stride = (mla_bms_page_stride(g.page_rows, self.kv_layout.record_bytes) if bms
+                            else g.page_rows * self.kv_layout.record_bytes)
         self.kernel = DenseMlaIntPrefillKernel(
             num_heads=g.heads, kv_layout=self.kv_layout, page_size=g.page_rows,
-            min_blocks=DEFAULT_INT_PREFILL_TILE[3],
+            min_blocks=DEFAULT_INT_PREFILL_TILE[3], bms=bms,
         )
 
     @cute.jit
@@ -54,7 +57,7 @@ class _IntPrefillAsDenseMla:
         lse_out = cute.make_tensor(lse, cute.make_layout((rows, g.heads), stride=(g.heads, 1)))
         self.kernel(q, kv, table, lengths, cu, out, lse_out,
                     Float32(g.softmax_scale * math.log2(math.e)),
-                    Int64(g.heads * 576 * 2), Int64(g.page_rows * self.kv_layout.record_bytes),
+                    Int64(g.heads * 576 * 2), Int64(self.page_stride),
                     page_table_width, rows, batch, stream)
 
 

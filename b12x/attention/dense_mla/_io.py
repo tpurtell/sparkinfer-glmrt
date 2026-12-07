@@ -19,9 +19,11 @@ from b12x._lib.intrinsics import (
     ld_global_nc_v4_u32,
     pack_f32x2_to_bfloat2,
     shared_ptr_to_u32,
+    st_shared_f32,
     st_shared_u32,
     st_shared_v4_u32,
 )
+from b12x.attention._shared.mla.bms import mla_bms_header_ptr
 from b12x.attention._shared.kv_int_quant import (
     MlaRecordLayout,
     cvt_f16_bits_to_f32,
@@ -408,6 +410,8 @@ def issue_int_mla_page_gather_pipelined(
     candidates_per_chunk: cutlass.Constexpr,
     io_warps: cutlass.Constexpr,
     kv_layout: MlaRecordLayout,
+    bms: cutlass.Constexpr = False,
+    bms_scales: Int32 = Int32(0),
 ):
     """Multi-warp vectorized i8/i4 MLA gather with K1 prmt-widen into BF16 SMEM."""
     records_per_warp: cutlass.Constexpr = candidates_per_chunk // io_warps
@@ -523,6 +527,29 @@ def issue_int_mla_page_gather_pipelined(
             prefetch_r[r] = r_val
 
     cute.arch.mbarrier_wait(empty_mbar_ptr, phase=producer_phase)
+
+    if cutlass.const_expr(bms):
+        if io_warp < Int32(candidates_per_chunk // 16):
+            block_token = token_begin + io_warp * Int32(16)
+            scale = Float32(0)
+            lo, hi = Uint32(0), Uint32(0)
+            if block_token < token_end:
+                logical_page = block_token // Int32(page_size)
+                physical = Int64(page_table[row_table_offset + logical_page.to(Int64)])
+                in_page = block_token % Int32(page_size)
+                header = mla_bms_header_ptr(get_ptr_as_int64(cache_bytes, Int64(0)),
+                    physical, page_stride_bytes, Int64(page_size), record_stride_bytes_global,
+                    in_page // Int32(16))
+                lo, hi = ld_global_nc_v2_u32(header + io_lane.to(Int64) * Int64(8))
+                if io_lane == Int32(0):
+                    scale = cvt_f16_bits_to_f32(ld_global_nc_u16(header + Int64(256)))
+            if io_lane == Int32(0):
+                st_shared_f32(bms_scales + io_warp * Int32(4), scale)
+            row = io_warp * Int32(16) + io_lane // Int32(2)
+            pad = kv_dst_addr + row * Int32(record_stride_bytes) + Int32(record_stride_bytes - 16)
+            pad += (io_lane & Int32(1)) * Int32(8)
+            st_shared_u32(pad, lo)
+            st_shared_u32(pad + Int32(4), hi)
 
     for r in cutlass.range_constexpr(records_per_warp):
         dst = warp_dst_base + Int32(r * record_stride_bytes)

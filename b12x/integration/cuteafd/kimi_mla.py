@@ -39,6 +39,7 @@ from b12x.attention._shared.kv_int_quant import (
     store_mla_int_latent_group64,
     store_mla_rope_and_pad,
 )
+from b12x.attention._shared.mla.bms import mla_bms_page_stride
 from b12x.attention.dense_mla._forward import DenseMlaForwardKernel
 from b12x.attention.dense_mla._io import (
     issue_dense_page_gather,
@@ -97,6 +98,9 @@ class KimiMlaGeometry:
                 raise ValueError(
                     f"Kimi MLA cache must be 'bf16', 'fp8', 'i8[:bf16|i8]', or 'i4[:bf16|i8]'; {exc}"
                 ) from exc
+            if _kv_cache_layout(canon).content_fmt == "i4m":
+                raise ValueError("Kimi fused cache writers require a K1 token format; "
+                                 "compile the BMS open writer, seal and dense reader together")
             object.__setattr__(self, "kv_cache", canon)
         if self.heads not in (48, 96):
             raise ValueError("Kimi MLA requires 48 or 96 heads")
@@ -1042,6 +1046,11 @@ class _LiveDenseMlaForwardKernel(DenseMlaForwardKernel):
         weight_scale_smem_addr = shared_ptr_to_u32(storage.weight_scale.data_ptr())
         weight_smem_addr = shared_ptr_to_u32(storage.weight.data_ptr())
         mbar_base = storage.mbar.data_ptr()
+        bms_scales = Int32(0)
+        if cutlass.const_expr(self.bms):
+            block_scales = smem.allocate_tensor(Float32,
+                cute.make_layout(self.kv_stages * (self.candidates_per_chunk // 16)))
+            bms_scales = shared_ptr_to_u32(block_scales.iterator)
 
         if tid == Int32(0):
             for stage in cutlass.range_constexpr(self.kv_stages):
@@ -1116,7 +1125,8 @@ class _LiveDenseMlaForwardKernel(DenseMlaForwardKernel):
                         record_stride_bytes=self.layout.record_stride_bytes,
                         candidates_per_chunk=self.candidates_per_chunk,
                         io_warps=self.io_warps,
-                        kv_layout=self.kv_record_layout,
+                        kv_layout=self.kv_record_layout, bms=self.bms,
+                        bms_scales=bms_scales + buffer * Int32(self.candidates_per_chunk // 16 * 4),
                     )
                 else:
                     cute.arch.mbarrier_wait(
@@ -1201,6 +1211,7 @@ class _LiveDenseMlaForwardKernel(DenseMlaForwardKernel):
             self._run_math_group(
                 q_smem_addr,
                 kv_smem_addr,
+                bms_scales,
                 reduce_max_addr,
                 reduce_sum_addr,
                 weight_scale_smem_addr,
@@ -1367,9 +1378,11 @@ class _LiveDenseMlaMergeKernel(DenseMlaMergeKernel):
 
 class _Attention:
     def __init__(self, g, rows, max_context, mode, *, page_size=64, singleton_requests=False,
-                 live_rows: bool = False):
+                 live_rows: bool = False, bms: bool = False):
         self.g = g
         self.page_size = int(page_size)
+        self.page_stride = (mla_bms_page_stride(self.page_size, g.record_bytes) if bms
+                            else self.page_size * g.record_bytes)
         self.layout = attention_layout(g, rows, max_context=max_context, mode=mode)
         self.splits = self.layout["num_splits"]
         # Decode and verify keep one query row per tile; a prefill tile shares
@@ -1387,7 +1400,7 @@ class _Attention:
             noncausal_block=isinstance(g, MlaDraftGeometry) and not isinstance(g, CausalMlaDraftGeometry),
             ds_mla_record=(kv_lay.content_fmt == "fp8"),
             kv_record_layout=(kv_lay if kv_lay.content_fmt in ("i8", "i4") else None),
-            singleton_requests=singleton_requests)
+            singleton_requests=singleton_requests, bms=bms)
         self.merge = merge_cls(num_splits=self.splits, value_dim=512) if self.splits > 1 else None
 
     @cute.jit
@@ -1437,14 +1450,14 @@ class _Attention:
         if cutlass.const_expr(live_rows_ptr is None):
             self.forward(q, kv, table, lengths, cu, out, lse_out, po, pl, lse_out, lse_out,
                 score_scale_log2, Int64(g.heads * 576 * 2), Int64(576 * 2),
-                Int64(self.page_size * g.record_bytes), Int64(g.record_bytes), page_table_width, rows, batch, active_splits, stream)
+                Int64(self.page_stride), Int64(g.record_bytes), page_table_width, rows, batch, active_splits, stream)
             if cutlass.const_expr(self.splits > 1):
                 if active_splits > Int32(1):
                     self.merge(po, pl, out, lse_out, active_splits, stream)
         else:
             self.forward(q, kv, table, lengths, cu, out, lse_out, po, pl, lse_out, lse_out,
                 score_scale_log2, Int64(g.heads * 576 * 2), Int64(576 * 2),
-                Int64(self.page_size * g.record_bytes), Int64(g.record_bytes), page_table_width,
+                Int64(self.page_stride), Int64(g.record_bytes), page_table_width,
                 rows, batch, active_splits, total_rows, row_offset, live_rows_ptr, stream)
             if cutlass.const_expr(self.splits > 1):
                 if active_splits > Int32(1):
@@ -1740,14 +1753,20 @@ def compile_kimi_mla_output_aot(g=KimiMlaGeometry(), *, max_rows=64, live_rows: 
 
 
 def compile_kimi_dense_mla_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=1048576,
-                               mode="decode", live_rows: bool = False):
+                               mode="decode", live_rows: bool = False, bms: bool = False):
+    if bms and (isinstance(g, MlaDraftGeometry) or _kv_cache_layout(g.kv_cache).content_fmt != "i4"):
+        raise ValueError("BMS requires an i4 target latent")
+    bms_key = ("sealkv_i4_v1",) if bms else ()
+    bms_geometry = ({"bms_version": 1, "page_stride_bytes": mla_bms_page_stride(64, g.record_bytes)}
+                    if bms else {})
     if live_rows and mode == "extend":
         raise ValueError("live_rows is supported only for decode/verify dense MLA")
     layout = attention_layout(g, max_rows, max_context=max_context, mode=mode)
     smem = dense_mla_layout(g, max_rows, mode=mode)
     operands = with_live_rows((
         Operand("query", torch.bfloat16, f"[rows,{g.heads},576]"),
-        _kv_cache_operand(g),
+        (Operand("kv_cache", torch.uint8, f"[pages,{bms_geometry['page_stride_bytes']}]")
+         if bms else _kv_cache_operand(g)),
         Operand("page_table", torch.int32, "[batch,page_table_width]", align=4),
         Operand("cache_seqlens", torch.int32, "[batch]", align=4),
         Operand("cu_seqlens_q", torch.int32, "[batch+1]", align=4),
@@ -1779,13 +1798,13 @@ def compile_kimi_dense_mla_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=
         layout = {**layout, "num_splits": 1, "chunks_per_split": layout["num_splits"] * layout["chunks_per_split"],
                   "partial_output_bytes": 0, "partial_lse_bytes": 0, "scratch_bytes": 0}
         kv_tag = mla_kv_cache_tag(_kv_cache_layout(g.kv_cache))
-        return compile_program(_IntPrefillAsDenseMla(g), name="kimi_dense_mla",
+        return compile_program(_IntPrefillAsDenseMla(g, bms=bms), name="kimi_dense_mla",
             operands=operands, scalars=(Scalar("rows"), Scalar("batch"), Scalar("page_table_width", "int64"), Scalar("active_splits")),
-            key=(g, max_rows, max_context, mode, "native_int_prefill", DEFAULT_INT_PREFILL_TILE, kv_tag),
+            key=(g, max_rows, max_context, mode, "native_int_prefill", DEFAULT_INT_PREFILL_TILE, kv_tag) + bms_key,
             scratch={"scratch": lambda rows: 0},
             geometry={**vars(g), **layout, "mode": mode, "max_context": max_context,
-                      "native_int_prefill": DEFAULT_INT_PREFILL_TILE})
-    inner = _Attention(g, max_rows, max_context, mode, live_rows=live_rows)
+                      "native_int_prefill": DEFAULT_INT_PREFILL_TILE, **bms_geometry})
+    inner = _Attention(g, max_rows, max_context, mode, live_rows=live_rows, bms=bms)
     launch = _AttentionLive(inner) if live_rows else inner
     return compile_program(launch, name="kimi_dense_mla",
         operands=operands, scalars=(Scalar("rows"), Scalar("batch"), Scalar("page_table_width", "int64"), Scalar("active_splits")),
@@ -1795,10 +1814,10 @@ def compile_kimi_dense_mla_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=
         # cubin built for a different tile.
         key=(g, max_rows, max_context, mode, smem.query_tile, smem.fp8,
              smem.kv_stages, smem.heads_per_tile, smem.candidates_per_chunk,
-             smem.math_warps_per_query) + (("live_rows",) if live_rows else ()),
+             smem.math_warps_per_query) + (("live_rows",) if live_rows else ()) + bms_key,
         scratch={"scratch": lambda rows: attention_layout(g, rows, max_context=max_context, mode=mode)["scratch_bytes"]},
         geometry={**vars(g), **layout, "mode": mode, "max_context": max_context,
-                  **({"live_rows": True} if live_rows else {})})
+                  **({"live_rows": True} if live_rows else {}), **bms_geometry})
 
 
 KIMI_CONTEXT_H16_MIN_ROWS = 4
