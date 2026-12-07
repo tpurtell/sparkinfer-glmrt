@@ -18,7 +18,6 @@ loop, and ``common/kv_cache_io.cuh`` ``io_bulk_gather_tile``/``io_gather_scales`
                         count. The full barrier flips its phase only when BOTH
                         the arrival (1, by the leader) AND tx==0 are met -- i.e.
                         when every byte of buffer ``s`` has landed.
-  * K1 uses one full arrival per IO lane, each counting its share of the bytes.
   * ``mbar_empty[s]`` : the math consumer arrives (one math thread) when it is
                         done reading buffer ``s``; the IO warp waits on it
                         before overwriting ``s``.
@@ -52,11 +51,13 @@ from b12x._lib.intrinsics import (
     cvt_e4m3_to_f32_via_f16,
     get_ptr_as_int64,
     ld_global_nc_v4_u32,
+    ld_global_v4_u32,
     ld_global_nc_v2_u32,
     pack_f32x2_to_f16x2,
     pow2_ceil_ue8m0,
     shared_ptr_to_u32,
     st_shared_u32,
+    st_shared_v4_u32,
     ue8m0_to_output_scale,
 )
 
@@ -212,6 +213,36 @@ def stage_dsv41_fp8_scales(
 
 
 @cute.jit
+def _gather_int_records(
+    kv_cache: cute.Tensor, indices: cute.Tensor, dst: Int32, token_idx: cute.Tensor,
+    start: Int32, end: Int32, page_size: Int32, page_stride: Int64, io_lane: Int32,
+    *, bi: cutlass.Constexpr, record_bytes: cutlass.Constexpr,
+):
+    # Four eight-lane groups per IO warp. Each group copies one selected
+    # record in contiguous 16-byte vectors; masked slots still copy record 0.
+    assert record_bytes % 16 == 0 and bi % 4 == 0
+    lane = io_lane & Int32(7)
+    for batch in cutlass.range(bi // 4, unroll=1):
+        entry = Int32(batch) * Int32(4) + (io_lane >> Int32(3))
+        raw = Int32(-1)
+        if start + entry < end:
+            raw = Int32(indices[start + entry])
+        if lane == Int32(0):
+            token_idx[entry] = raw
+        idx = raw
+        if idx < Int32(0):
+            idx = Int32(0)
+        page = idx // page_size
+        local = idx - page * page_size
+        src = get_ptr_as_int64(kv_cache, Int64(page) * page_stride + Int64(local) * Int64(record_bytes))
+        for group in cutlass.range_constexpr((record_bytes + 127) // 128):
+            offset = Int32(group * 128) + lane * Int32(16)
+            if offset < Int32(record_bytes):
+                words = ld_global_v4_u32(src + Int64(offset))
+                st_shared_v4_u32(dst + entry * Int32(record_bytes) + offset, *words)
+
+
+@cute.jit
 def io_issue_gather(
     kv_cache_u8: cute.Tensor,  # flat 1-D u8 view of the paged DSV4 KV cache
     topk_indices: cute.Tensor,  # 1-D int32 topk slice for this query token
@@ -276,6 +307,15 @@ def io_issue_gather(
     IDENTICAL across sections, so this body is section-agnostic and the no-extra
     DSV4 / GLM PTX is unchanged (the caller never emits the extra branch).
     """
+    if cutlass.const_expr(scale_format in (4, 5)):
+        assert io_threads == 32
+        _gather_int_records(
+            kv_cache_u8, topk_indices, kv_fp8_dst_addr, token_idx_view,
+            g_start, g_end, page_block_size, stride_kv_block, io_lane,
+            bi=bi, record_bytes=kv_smem_stride,
+        )
+        return
+
     # Section-agnostic gather: ``kv_cache_u8`` / ``topk_indices`` /
     # ``page_block_size`` / ``stride_kv_block`` are THIS section's pool (the caller
     # selects main vs extra). Aliased to the historical ``_section_*`` names used
@@ -314,8 +354,8 @@ def io_issue_gather(
             _IOS = Int64(_GLM_NEXT_NVFP4_GMEM_STRIDE)
             _ROPE = Int32(0)
             _ROPE_SRC = Int64(_GLM_NEXT_NVFP4_GMEM_STRIDE)
-    elif cutlass.const_expr(scale_format in (3, 4, 5)):
-        # K2 raw BF16 or K1 asymmetric int MLA: entire record staged contiguously in kv_fp8.
+    elif cutlass.const_expr(scale_format == 3):
+        # K2 raw BF16: stage the entire record contiguously in kv_fp8.
         _IOS = Int64(kv_smem_stride)
         _NOPE = Int32(kv_smem_stride)
         _ROPE = Int32(0)
@@ -536,16 +576,6 @@ def io_issue_gather(
                     )
                 st_shared_u32(kv_sc_dst_addr + entry * Int32(4), f1)
         eo += Int32(io_threads)
-
-    if cutlass.const_expr(scale_format in (4, 5)):
-        # Every K1 IO lane publishes its own indices and accounts for its own
-        # bulk copies. A lane-zero release cannot publish other lanes' stores.
-        assert bi % io_threads == 0
-        cute.arch.mbarrier_arrive_and_expect_tx(
-            full_mbar_ptr, Int32(bulk_tx_bytes // io_threads)
-        )
-        _issue_payload()
-        return
 
     # --- (2) CTA-scope fence: footer/index stores visible before release. ---
     # == FlashInfer __threadfence_block() (issue_gather :281). try_wait.parity

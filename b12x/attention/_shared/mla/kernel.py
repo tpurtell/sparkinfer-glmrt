@@ -72,6 +72,8 @@ from .decode_math import (
     s6b_xv_rope_h8_swap_ab,
     s7_epilogue,
 )
+from b12x._lib.named_barrier import sync_named_barrier
+
 from .io import io_issue_gather, io_issue_gather_packed, io_issue_packed_payload
 from .native_v41_records import (
     DSV41_BF16_RAW_ROW_OFFSET,
@@ -567,7 +569,7 @@ class UnifiedDecodeKernel:
         self.kv_int_or_bf16 = bool(is_kv_int_or_bf16(traits.scale_format))
         # K1 asymmetric-int records: PV reads V from the record ring as each
         # MMA needs it and masks in registers, so no stage writes the staged
-        # rows and each warp releases its buffer on its own.
+        # rows. All warps meet at the next buffer handoff.
         self.int_ring = bool(
             int(traits.scale_format)
             in (int(ScaleFormat.INT8_ASYM_G64), int(ScaleFormat.INT4_ASYM_G64))
@@ -1512,16 +1514,12 @@ class UnifiedDecodeKernel:
             tid_sel = tid - group * Int32(128)
             warp_first_cand = warp_sel * Int32(16)
 
-        full_arrivals = 2 if self.native_h16 else 1
-        if cutlass.const_expr(self.int_ring):
-            full_arrivals = self.io_threads
-        if tid == Int32(0):
-            for s in cutlass.range_constexpr(n_buf):
-                cute.arch.mbarrier_init(mbar_base + s, Int32(full_arrivals))
-                cute.arch.mbarrier_init(mbar_base + n_buf + s, Int32(8 if (t.glm_record_ring or self.int_ring) else 1))  # empty[s]
-            if cutlass.const_expr(self.int_ring):
-                # Publish initialization before other warps issue bulk copies.
-                cute.arch.fence_proxy("async.shared", space="cta")
+        if cutlass.const_expr(not self.int_ring):
+            full_arrivals = 2 if self.native_h16 else 1
+            if tid == Int32(0):
+                for s in cutlass.range_constexpr(n_buf):
+                    cute.arch.mbarrier_init(mbar_base + s, Int32(full_arrivals))
+                    cute.arch.mbarrier_init(mbar_base + n_buf + s, Int32(8 if t.glm_record_ring else 1))
         cute.arch.barrier()  # Full-CTA structural fence.
 
         # ── Length-independent prologue work. The Q staging and the first
@@ -1720,7 +1718,8 @@ class UnifiedDecodeKernel:
                         ci = extra_first_chunk + active_idx - main_chunk_count
                 buf = Int32(0) if cutlass.const_expr(n_buf == 1) else (Int32(lc) & Int32(1))
 
-                cute.arch.mbarrier_wait(mbar_base + n_buf + prod_idx, phase=prod_phase)
+                if cutlass.const_expr(not self.int_ring):
+                    cute.arch.mbarrier_wait(mbar_base + n_buf + prod_idx, phase=prod_phase)
 
                 tok_buf_view = cute.make_tensor(
                     token_idx_view.iterator + buf * tok_buf_elems,
@@ -1904,6 +1903,12 @@ class UnifiedDecodeKernel:
                             io_lane,
                             **io_kw,
                         )
+                if cutlass.const_expr(self.int_ring):
+                    # All warps meet once per chunk. With two slots this also
+                    # retires the previous slot before the producer wraps.
+                    sync_named_barrier(barrier_id=4, number_of_threads=self.block_threads)
+                    if cutlass.const_expr(n_buf == 1):
+                        sync_named_barrier(barrier_id=4, number_of_threads=self.block_threads)
                 prod_idx += Int32(1)
                 if prod_idx == Int32(n_buf):
                     prod_idx = Int32(0)
@@ -2038,7 +2043,10 @@ class UnifiedDecodeKernel:
                 global_max = [gmax_frag[0], gmax_frag[1]]
                 global_sum = [gsum_frag[0], gsum_frag[1]]
 
-                cute.arch.mbarrier_wait(mbar_base + cons_idx, phase=cons_phase)
+                if cutlass.const_expr(self.int_ring):
+                    sync_named_barrier(barrier_id=4, number_of_threads=self.block_threads)
+                else:
+                    cute.arch.mbarrier_wait(mbar_base + cons_idx, phase=cons_phase)
                 if cutlass.const_expr(self.dsv41_bf16_tile):
                     if cutlass.const_expr(has_extra):
                         if ci >= num_main_chunks:
@@ -2492,8 +2500,7 @@ class UnifiedDecodeKernel:
                             acc_nope = apply_glm_pv(acc_nope, v_codes, v_scales, sm_p_full_addr,
                                                     lane, pstride=L.sm_p_full_stride)
                         elif cutlass.const_expr(self.int_ring):
-                            # The other record buffer is already being filled:
-                            # read V per MMA and release this one per warp.
+                            # Read V from the current record as each MMA needs it.
                             v_meta = snapshot_int_pv_meta(
                                 kv_fp8_b, Int32(tok_buf_view[lane]),
                                 Int32(tok_buf_view[lane + Int32(32)]), warp_id, lane,
@@ -2505,12 +2512,10 @@ class UnifiedDecodeKernel:
                                 acc_nope, v_meta, sm_p_full_addr, kv_fp8_b, warp_id, lane,
                                 pstride=L.sm_p_full_stride, record_stride=staged_kv_stride,
                                 i4=t.scale_format == ScaleFormat.INT4_ASYM_G64)
-                            # Order each lane's generic reads before the async
-                            # overwrite authorized by this warp's empty arrival.
-                            cute.arch.fence_proxy("async.shared", space="cta")
-                            cute.arch.sync_warp()
-                            if lane == Int32(0):
-                                cute.arch.mbarrier_arrive(mbar_base + n_buf + cons_idx)
+                            if cutlass.const_expr(n_buf == 1):
+                                # The producer must wait for the last V loads
+                                # before refilling this same slot.
+                                sync_named_barrier(barrier_id=4, number_of_threads=self.block_threads)
                         elif cutlass.const_expr(self.kv_int_or_bf16):
                             acc_nope = s6_xv_nope_nvfp4_bf16(
                                 acc_nope,
