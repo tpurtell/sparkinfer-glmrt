@@ -20,7 +20,7 @@ def _decode_pair(state: Uint32, *, loc=None, ip=None) -> Uint32:
     bits = llvm.inline_asm(
         T.i32(), [state.ir_value(loc=loc, ip=ip)],
         """{
-        .reg .u32 a,b,even,odd,lo,hi,h;
+        .reg .b32 a,b,even,odd,lo,hi,h,bias;
         mul.lo.u32 a, $1, 0x13755ec1;
         mul.lo.u32 b, $1, 0xf8d9b559;
         prmt.b32 even, a, b, 0x7610;
@@ -28,7 +28,8 @@ def _decode_pair(state: Uint32, *, loc=None, ip=None) -> Uint32:
         dp4a.u32.u32 lo, even, 0x01010101, 0x6400;
         dp4a.u32.u32 hi, odd, 0x01010101, 0x6400;
         prmt.b32 h, lo, hi, 0x5410;
-        add.rn.f16x2 $0, h, 0xe5fee5fe;
+        mov.b32 bias, 0xe5fee5fe;
+        add.rn.f16x2 $0, h, bias;
         }""", "=r,r", has_side_effects=False, is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
     return Uint32(bits)
