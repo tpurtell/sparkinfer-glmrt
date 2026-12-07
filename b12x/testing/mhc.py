@@ -6,6 +6,38 @@ import torch
 import torch.nn.functional as F
 
 
+# Kernel-versus-oracle bounds per output precision. The mHC kernels differ
+# from the oracle only in FP32 reduction order (split-K partials, the split
+# TF32 projection, warp reductions, Sinkhorn normalization).
+#
+# BF16 outputs (residual carry, y) are rounded from those FP32 values once,
+# or twice for the normalized y (bf16(bf16(raw) * rms * norm)), so they can
+# land one or two BF16 ulps (each <= 2**-7 relative) from the oracle.
+# Worst measured: one-ulp flips, 7.8e-3 absolute on SM121 (GB10) and
+# 1.6e-2 absolute (a value above 2) on SM120 (RTX PRO 6000 Max-Q), at most
+# 20% and 24% of this four-ulp bound.
+BF16_TOL = {"rtol": 2**-5, "atol": 2**-7}
+# FP32 outputs (post, comb, lagged pre mix) accumulate K = 4 * hidden (up to
+# 28672) products and 20 Sinkhorn iterations in a different order. Worst
+# measured: 1.05e-5 absolute on SM121 and 1.74e-5 absolute (5.7e-5 relative
+# on smaller values) on SM120, at most 17% and 34% of this bound. A TF32
+# projection moves post and comb by up to 2.4e-4.
+FP32_TOL = {"rtol": 4e-5, "atol": 2e-5}
+
+
+def project_reference(flat: torch.Tensor, fn: torch.Tensor) -> torch.Tensor:
+    """FP32 mHC projection ``flat @ fn.T`` from an FP64 GEMM.
+
+    NGC PyTorch images set TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1, which makes
+    FP32 cuBLAS GEMMs run in TF32 whatever
+    ``torch.backends.cuda.matmul.allow_tf32`` says. A TF32 reference at
+    K = 4 * hidden moves post and comb by up to 2.4e-4 on SM120 and SM121,
+    an order of magnitude more than the kernels under test. The FP64 GEMM
+    rounded once to FP32 is the oracle.
+    """
+    return F.linear(flat.double(), fn.double()).float()
+
+
 def pre_reference(
     residual: torch.Tensor,
     fn: torch.Tensor,
@@ -18,7 +50,7 @@ def pre_reference(
     y_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     flat = residual.flatten(1).float()
-    mixes = F.linear(flat, fn) * torch.rsqrt(
+    mixes = project_reference(flat, fn) * torch.rsqrt(
         flat.square().mean(dim=-1, keepdim=True) + rms_eps
     )
     pre = torch.sigmoid(mixes[:, :4] * scale[0] + bias[:4]) + hc_eps

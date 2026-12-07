@@ -3,16 +3,15 @@ from __future__ import annotations
 
 import pytest
 import torch
-import torch.nn.functional as F
 
 from b12x.norm import mhc
-from b12x.testing.mhc import make_inputs as _make_inputs, pre_reference as _mhc_pre_reference, post_reference as _mhc_post_reference
+from b12x.testing.mhc import BF16_TOL, FP32_TOL, make_inputs as _make_inputs, pre_reference as _mhc_pre_reference, post_reference as _mhc_post_reference, project_reference
 from ..conftest import require_b12x as require_sm120
 from ._mhc import prepare, bind, prepare_collapse, mhc_session
 
 def _lagged_reference(residual, fn, scale, bias, incoming, weight):
     flat = residual.flatten(1).float()
-    projection = F.linear(flat, fn) * torch.rsqrt(
+    projection = project_reference(flat, fn) * torch.rsqrt(
         flat.square().mean(-1, keepdim=True) + 1e-20
     )
     predicted = torch.sigmoid(projection[:, :4] * scale[0] + bias[:4]) + 1e-6
@@ -57,10 +56,10 @@ def test_mhc_lagged_multisublayer_propagation(hidden_size, mhc_session):
                 pre_mix=incoming, pre_out=predicted, plan=plan, rms_eps=1e-20,
                 hc_eps=1e-6, sinkhorn_iters=20, norm_weight=weight, norm_eps=1e-20,
             )
-        torch.testing.assert_close(actual[0], current, rtol=0, atol=0.008)
+        torch.testing.assert_close(actual[0], current, **BF16_TOL)
         expected = _lagged_reference(actual[0], fn, scale, bias, incoming, weight)
         for got, want in zip((*actual[1:], predicted), expected, strict=True):
-            torch.testing.assert_close(got, want, rtol=2e-5, atol=0.008 if got.dtype == torch.bfloat16 else 4e-5)
+            torch.testing.assert_close(got, want, **(BF16_TOL if got.dtype == torch.bfloat16 else FP32_TOL))
         residual, prev_post, prev_comb, x = actual
         incoming = predicted
         # Distinct sublayer projections prevent accidentally carrying a stale mix.
@@ -168,10 +167,10 @@ def test_mhc_lagged_frozen_multilive_graph(phase, capacity, fuse_norm, mhc_sessi
             residual[:live] if phase == "pre" else
             _mhc_post_reference(x[:live], residual[:live], prev_post[:live], prev_comb[:live])
         )
-        torch.testing.assert_close(actual[0], current, rtol=0, atol=0.008)
+        torch.testing.assert_close(actual[0], current, **BF16_TOL)
         expected = _lagged_reference(actual[0], fn, scale, bias, incoming[:live], weight)
         for got, want in zip((*actual[1:], predicted[:live]), expected, strict=True):
-            torch.testing.assert_close(got, want, rtol=2e-5, atol=0.008 if got.dtype == torch.bfloat16 else 4e-5)
+            torch.testing.assert_close(got, want, **(BF16_TOL if got.dtype == torch.bfloat16 else FP32_TOL))
         assert bool(torch.isnan(predicted[live:]).all())
         graph.reset()
 
@@ -371,11 +370,10 @@ def test_lagged_post_pre_tf32_small_projection_tile(
         assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocated
         assert tuple(t.data_ptr() for t in (*actual, predicted)) == pointers
         current = _mhc_post_reference(x, residual, prev_post, prev_comb)
-        torch.testing.assert_close(actual[0], current, rtol=0, atol=0.008)
+        torch.testing.assert_close(actual[0], current, **BF16_TOL)
         expected = _lagged_reference(actual[0], fn, scale, bias, incoming, weight)
         for got, want in zip((*actual[1:], predicted), expected, strict=True):
             assert bool(torch.isfinite(got).all()) and bool(got.count_nonzero())
-            torch.testing.assert_close(got, want, rtol=2e-5,
-                atol=0.008 if got.dtype == torch.bfloat16 else 4e-5)
+            torch.testing.assert_close(got, want, **(BF16_TOL if got.dtype == torch.bfloat16 else FP32_TOL))
     finally:
         graph.reset()
