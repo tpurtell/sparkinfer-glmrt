@@ -268,13 +268,13 @@ def test_selected_forward_bms_smem_guard(kv_format: str, planar: bool) -> None:
             int_layout=lay,
         )
 
-    # D256 kv_warps=4 fails closed pre-AOT; kv_warps=2 fits cleanly (+512 B for key_hdr_bases).
+    # D256 kv_warps=4 fails closed pre-AOT; kv_warps=2 fits cleanly with deduplicated async BMS header staging.
     with pytest.raises(ValueError, match=str(_MAX_SELECTED_FORWARD_SMEM_BYTES)):
         _build(24, 2, 256, 2112, 1, 4)
     k256 = _build(24, 2, 256, 2112, 1, 2)
     assert k256.static_smem_bytes() <= _MAX_SELECTED_FORWARD_SMEM_BYTES
     if not planar:
-        expected = 62_656 if kv_format == "i4m" else 66_752
+        expected = 71_184 if kv_format == "i4m" else 71_056
         assert k256.static_smem_bytes() == expected
 
     # D192 fits for both kv_warps=2 and kv_warps=4.

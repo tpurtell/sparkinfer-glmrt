@@ -33,18 +33,17 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import LayoutEnum
 
 from b12x.attention._shared.gqa_int_cache import (
+    cp_async_load_32b_zfill,
     load_staged_int_group_scale_f16_bias,
+    load_staged_sealkv_i4_scale,
     stage_int_head_meta_async,
 )
 from b12x.attention._shared.kv_int_quant import (
     KV_BMS_SEAL_ROWS,
-    cvt_f16_bits_to_f32,
     gqa_bms_page_layout,
     is_bms_fmt,
-    ld_global_nc_u16,
     sealkv_i4_gqa_header_layout,
     shfl_idx_f32,
-    u4x8_asym_f16_1024_fma_mu_to_bf16x2x4,
     u4x8_asym_f16_1024_fma_to_bf16x2x4,
     u8x8_asym_f16_1024_fma_to_bf16x2x4,
 )
@@ -65,6 +64,7 @@ from b12x._lib.intrinsics import (
     fp8x4_e4m3_to_bfloat2x2_native_sm120,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
+    ld_shared_u32,
     ld_shared_v2_u32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
@@ -176,6 +176,178 @@ def _popc_u32(value: Uint32, *, loc=None, ip=None) -> Int32:
             ip=ip,
         )
     )
+
+
+@dsl_user_op
+def _match_any_sync_i64(value: Int64, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(value).ir_value(loc=loc, ip=ip)],
+            "match.any.sync.b64 $0, $1, 0xffffffff;",
+            "=r,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ctz_u32(value: Uint32, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(value).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b32 r; brev.b32 r, $1; clz.b32 $0, r; }",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _shfl_idx_i32(value: Int32, src_lane: Int32, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int32(value).ir_value(loc=loc, ip=ip),
+                Int32(src_lane).ir_value(loc=loc, ip=ip),
+            ],
+            "shfl.sync.idx.b32 $0, $1, $2, 31, 0xffffffff;",
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _shfl_idx_u32(value: Uint32, src_lane: Int32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(value).ir_value(loc=loc, ip=ip),
+                Int32(src_lane).ir_value(loc=loc, ip=ip),
+            ],
+            "shfl.sync.idx.b32 $0, $1, $2, 31, 0xffffffff;",
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _split_f32_to_bf16x2_hi_lo_bcast(
+    scale: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32]:
+    """Split FP32 scale (from FP16 header) into broadcast BF16x2 ``(hi, lo)`` with exact 14-bit precision."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Float32(scale).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b32 hi_pair, r_hi;
+            .reg .f32 f_hi, rem;
+            cvt.rn.bf16x2.f32 hi_pair, $2, $2;
+            and.b32 r_hi, hi_pair, 0xFFFF0000;
+            mov.b32 f_hi, r_hi;
+            sub.rn.f32 rem, $2, f_hi;
+            mov.b32 $0, hi_pair;
+            cvt.rn.bf16x2.f32 $1, rem, rem;
+        }
+        """,
+        "=r,=r,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    r0 = llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)
+    r1 = llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)
+    return Uint32(r0), Uint32(r1)
+
+
+@dsl_user_op
+def _add_sealkv_i4x8_bf16x2_2term(
+    b0: Uint32,
+    b1: Uint32,
+    b2: Uint32,
+    b3: Uint32,
+    mu_word: Uint32,
+    s_hi: Uint32,
+    s_lo: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Inline-decode 8 ``sealkv_i4`` nibbles and accumulate ``q * (s_hi + s_lo)`` into ``b0..b3`` via HFMA2."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Uint32(b0).ir_value(loc=loc, ip=ip),
+            Uint32(b1).ir_value(loc=loc, ip=ip),
+            Uint32(b2).ir_value(loc=loc, ip=ip),
+            Uint32(b3).ir_value(loc=loc, ip=ip),
+            Uint32(mu_word).ir_value(loc=loc, ip=ip),
+            Uint32(s_hi).ir_value(loc=loc, ip=ip),
+            Uint32(s_lo).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 mx, xhi, r0, r1, r2, r3, neg136, t0, t1, t2, t3;
+            xor.b32 mx, $8, 0x88888888;
+            shr.b32 xhi, mx, 4;
+            prmt.b32 r0, mx, xhi, 0x0400;
+            prmt.b32 r1, mx, xhi, 0x0501;
+            prmt.b32 r2, mx, xhi, 0x0602;
+            prmt.b32 r3, mx, xhi, 0x0703;
+            lop3.b32 r0, r0, 0x000F000F, 0x43004300, 0xEA;
+            lop3.b32 r1, r1, 0x000F000F, 0x43004300, 0xEA;
+            lop3.b32 r2, r2, 0x000F000F, 0x43004300, 0xEA;
+            lop3.b32 r3, r3, 0x000F000F, 0x43004300, 0xEA;
+            mov.b32 neg136, 0xC308C308;
+            add.rn.bf16x2 r0, r0, neg136;
+            add.rn.bf16x2 r1, r1, neg136;
+            add.rn.bf16x2 r2, r2, neg136;
+            add.rn.bf16x2 r3, r3, neg136;
+            fma.rn.bf16x2 t0, r0, $10, $4;
+            fma.rn.bf16x2 t1, r1, $10, $5;
+            fma.rn.bf16x2 t2, r2, $10, $6;
+            fma.rn.bf16x2 t3, r3, $10, $7;
+            fma.rn.bf16x2 $0, r0, $9, t0;
+            fma.rn.bf16x2 $1, r1, $9, t1;
+            fma.rn.bf16x2 $2, r2, $9, t2;
+            fma.rn.bf16x2 $3, r3, $9, t3;
+        }
+        """,
+        "=r,=r,=r,=r,r,r,r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
 
 
 class _SelectedPositionPagedForwardKernel:
@@ -376,8 +548,18 @@ class _SelectedPositionPagedForwardKernel:
             _alloc(self.tile_n * 16, 16)
             if self.k_hdr_layout is not None:
                 _alloc(2 * self.tile_n * 8, 16)
+                _alloc(2 * self.tile_n, 16)
+                _alloc(2 * 4, 4)
             if self.v_hdr_layout is not None and not self.shared_hdr_bases:
                 _alloc(2 * self.tile_n * 8, 16)
+                _alloc(2 * self.tile_n, 16)
+                _alloc(2 * 4, 4)
+            if self.k_is_bms:
+                _alloc(self.tile_n * self.k_hdr_plane.head_payload_bytes, 16)
+                _alloc(self.tile_n * 4, 16)
+            if self.v_is_bms:
+                _alloc(self.tile_n * self.v_hdr_plane.head_payload_bytes, 16)
+                _alloc(self.tile_n * 4, 16)
         if self.rows_per_cta != 1:
             _alloc(self.pv_warps * 4, 16)
         return offset
@@ -675,14 +857,25 @@ class _SelectedPositionPagedForwardKernel:
         value_bases: cute.Tensor,
         key_hdr_bases,
         value_hdr_bases,
+        key_tok_hdr_slot,
+        value_tok_hdr_slot,
+        key_hdr_num_uniq,
+        value_hdr_num_uniq,
         num_cache_pages: Int64,
         table_width: Int64,
         lane: Int32,
     ) -> None:
         key_head_offset = kv_head.to(Int64) * Int64(self.key_head_stride)
         value_head_offset = kv_head.to(Int64) * Int64(self.value_head_stride)
+        lane_mask = (Uint32(1) << Uint32(lane)) - Uint32(1)
+        k_uniq_total = Int32(0)
+        v_uniq_total = Int32(0)
         for col_iter in cutlass.range_constexpr((self.tile_n + 31) // 32):
             column = lane + Int32(col_iter * 32)
+            key_base = Int64(-1)
+            value_base = Int64(-1)
+            key_hdr_base = Int64(-1)
+            value_hdr_base = Int64(-1)
             if column < Int32(self.tile_n):
                 selected_column = tile * Int32(self.tile_n) + column
                 valid = request_valid & (selected_column < Int32(self.selection_width))
@@ -711,10 +904,6 @@ class _SelectedPositionPagedForwardKernel:
                             logical_position - logical_page * Int32(self.page_size)
                         ).to(Int64)
 
-                key_base = Int64(-1)
-                value_base = Int64(-1)
-                key_hdr_base = Int64(-1)
-                value_hdr_base = Int64(-1)
                 if valid:
                     key_page_base = physical_page * Int64(self.key_page_stride)
                     key_base = (
@@ -749,12 +938,48 @@ class _SelectedPositionPagedForwardKernel:
                 key_bases[stage, column] = key_base
                 if const_expr(not self.shared_cache_strides):
                     value_bases[stage, column] = value_base
-                if const_expr(self.k_hdr_layout is not None):
-                    key_hdr_bases[stage, column] = key_hdr_base
-                if const_expr(
-                    (self.v_hdr_layout is not None) and (not self.shared_hdr_bases)
-                ):
-                    value_hdr_bases[stage, column] = value_hdr_base
+            if const_expr(self.k_hdr_layout is not None):
+                same_mask = _match_any_sync_i64(key_hdr_base)
+                leader = _ctz_u32(same_mask)
+                is_uniq = (key_hdr_base >= Int64(0)) & (lane == leader)
+                uniq_ballot = _vote_ballot_sync(Int32(is_uniq))
+                my_slot = k_uniq_total + _popc_u32(uniq_ballot & lane_mask)
+                if is_uniq:
+                    key_hdr_bases[stage, my_slot] = key_hdr_base
+                tok_slot = cutlass.select_(
+                    key_hdr_base >= Int64(0),
+                    _shfl_idx_i32(my_slot, leader),
+                    Int32(255),
+                )
+                if column < Int32(self.tile_n):
+                    key_tok_hdr_slot[stage, column] = Uint8(tok_slot)
+                k_uniq_total = k_uniq_total + _popc_u32(uniq_ballot)
+            if const_expr(
+                (self.v_hdr_layout is not None) and (not self.shared_hdr_bases)
+            ):
+                same_mask_v = _match_any_sync_i64(value_hdr_base)
+                leader_v = _ctz_u32(same_mask_v)
+                is_uniq_v = (value_hdr_base >= Int64(0)) & (lane == leader_v)
+                uniq_ballot_v = _vote_ballot_sync(Int32(is_uniq_v))
+                my_slot_v = v_uniq_total + _popc_u32(uniq_ballot_v & lane_mask)
+                if is_uniq_v:
+                    value_hdr_bases[stage, my_slot_v] = value_hdr_base
+                tok_slot_v = cutlass.select_(
+                    value_hdr_base >= Int64(0),
+                    _shfl_idx_i32(my_slot_v, leader_v),
+                    Int32(255),
+                )
+                if column < Int32(self.tile_n):
+                    value_tok_hdr_slot[stage, column] = Uint8(tok_slot_v)
+                v_uniq_total = v_uniq_total + _popc_u32(uniq_ballot_v)
+        if const_expr(self.k_hdr_layout is not None):
+            if lane == Int32(0):
+                key_hdr_num_uniq[stage] = k_uniq_total
+        if const_expr(
+            (self.v_hdr_layout is not None) and (not self.shared_hdr_bases)
+        ):
+            if lane == Int32(0):
+                value_hdr_num_uniq[stage] = v_uniq_total
 
     @cute.jit
     def _issue_int_async_copy(
@@ -765,11 +990,18 @@ class _SelectedPositionPagedForwardKernel:
         bases: cute.Tensor,
         raw_addr: Int32,
         meta_addr: Int32,
+        hdr_bases,
+        hdr_num_uniq,
+        s_hdr_raw_addr: Int32,
+        s_hdr_scale_addr: Int32,
         thread: Int32,
         layout: cutlass.Constexpr,
         is_k: cutlass.Constexpr,
+        hdr_plane: cutlass.Constexpr,
+        hdr_plane_offset: cutlass.Constexpr,
+        is_bms: cutlass.Constexpr,
     ) -> None:
-        """Stage one raw K1 K or V plane and its 16B per-token metadata into SMEM via ``cp.async``."""
+        """Stage raw K1 payload, 16B meta, and deduplicated BMS headers into SMEM via ``cp.async``."""
         payload_offset = layout.k_payload_offset if is_k else layout.v_payload_offset
         head_bytes = layout.k_head_payload_bytes if is_k else layout.v_head_payload_bytes
         vecs_per_row: cutlass.Constexpr = head_bytes // 16
@@ -809,6 +1041,46 @@ class _SelectedPositionPagedForwardKernel:
                 layout,
                 is_k,
             )
+        if const_expr(is_bms):
+            num_uniq = Int32(hdr_num_uniq[stage])
+            hdr_head_bytes: cutlass.Constexpr = hdr_plane.head_payload_bytes
+            hdr_vecs_per_row: cutlass.Constexpr = hdr_head_bytes // 16
+            total_hdr_vecs = num_uniq * Int32(hdr_vecs_per_row)
+            max_hdr_iters: cutlass.Constexpr = (
+                self.tile_n * hdr_vecs_per_row + self.threads - 1
+            ) // self.threads
+            for hi in cutlass.range_constexpr(max_hdr_iters):
+                linear = thread + Int32(hi * self.threads)
+                if linear < total_hdr_vecs:
+                    u_slot = linear // Int32(hdr_vecs_per_row)
+                    vec = linear - u_slot * Int32(hdr_vecs_per_row)
+                    hdr_off = Int64(hdr_bases[stage, u_slot])
+                    src_ptr = _pointer_as_int64(
+                        cache,
+                        hdr_off
+                        + Int64(hdr_plane_offset)
+                        + kv_head.to(Int64) * Int64(hdr_head_bytes)
+                        + Int64(vec * 16),
+                    )
+                    _cp_async_load_128b_zfill(
+                        s_hdr_raw_addr + linear * Int32(16),
+                        src_ptr,
+                        Int32(16),
+                    )
+            if thread < num_uniq:
+                hdr_off = Int64(hdr_bases[stage, thread])
+                s_ptr = _pointer_as_int64(
+                    cache,
+                    hdr_off
+                    + Int64(hdr_plane_offset)
+                    + Int64(hdr_plane.scales_offset)
+                    + kv_head.to(Int64) * Int64(2),
+                )
+                cp_async_load_32b_zfill(
+                    s_hdr_scale_addr + thread * Int32(4),
+                    s_ptr & ~Int64(3),
+                    Int32(4),
+                )
         cute.arch.cp_async_commit_group()
 
     @cute.jit
@@ -816,15 +1088,16 @@ class _SelectedPositionPagedForwardKernel:
         self,
         stage: Int32,
         kv_head: Int32,
-        cache: cute.Pointer,
-        hdr_bases,
+        tok_hdr_slot,
+        s_hdr_raw_addr: Int32,
+        s_hdr_scale_addr: Int32,
         raw_addr: Int32,
         meta_addr: Int32,
         destination: cute.Tensor,
         thread: Int32,
         is_k: cutlass.Constexpr,
     ) -> None:
-        """Widen staged K1/BMS integer payloads with 4-thread quad metadata preload into swizzled BF16 SMEM."""
+        """Widen staged K1/BMS integer payloads with inline 2-term BF16 HFMA2 header fold (zero extra barriers)."""
         layout = (
             self.int_layout
             if const_expr(is_k or self.int_value_layout is None)
@@ -834,7 +1107,7 @@ class _SelectedPositionPagedForwardKernel:
         fmt = layout.k_fmt if eff_is_k else layout.v_fmt
         is_bms: cutlass.Constexpr = is_bms_fmt(fmt)
         hdr_plane = self.k_hdr_plane if is_k else self.v_hdr_plane
-        hdr_plane_offset = self.k_hdr_plane_offset if is_k else self.v_hdr_plane_offset
+        hdr_row_bytes: cutlass.Constexpr = self.head_dim // 2
         chunks16_per_row: cutlass.Constexpr = self.head_dim // 16
         total_chunks16: cutlass.Constexpr = self.tile_n * chunks16_per_row
         iters: cutlass.Constexpr = (total_chunks16 + self.threads - 1) // self.threads
@@ -845,7 +1118,9 @@ class _SelectedPositionPagedForwardKernel:
             linear_meta = thread + Int32((batch_start + sub) * self.threads)
             s_m = Float32(0.0)
             nb_m = Float32(0.0)
-            mu_s_m = Float32(0.0)
+            slot_m = Int32(255)
+            mu_hi_m = Uint32(0)
+            mu_lo_m = Uint32(0)
             if (sub < Int32(batch_sz)) and (
                 const_expr(total_chunks16 % self.threads == 0)
                 or (linear_meta < Int32(total_chunks16))
@@ -856,30 +1131,29 @@ class _SelectedPositionPagedForwardKernel:
                     meta_addr + tok_m * Int32(16), kv_head, grp_m, layout, eff_is_k
                 )
                 if const_expr(is_bms):
-                    hdr_off_m = Int64(hdr_bases[stage, tok_m])
-                    if hdr_off_m >= Int64(0):
-                        mu_s_m = cvt_f16_bits_to_f32(
-                            ld_global_nc_u16(
-                                _pointer_as_int64(
-                                    cache,
-                                    hdr_off_m
-                                    + Int64(hdr_plane_offset)
-                                    + Int64(hdr_plane.scales_offset)
-                                    + kv_head.to(Int64) * Int64(2),
-                                )
-                            )
+                    slot_m = Int32(tok_hdr_slot[stage, tok_m])
+                    if slot_m < Int32(self.tile_n):
+                        mu_sc_m = load_staged_sealkv_i4_scale(
+                            s_hdr_scale_addr + slot_m * Int32(4), kv_head, hdr_plane
                         )
+                        if mu_sc_m != Float32(0.0):
+                            mu_hi_m, mu_lo_m = _split_f32_to_bf16x2_hi_lo_bcast(mu_sc_m)
             for k in cutlass.range_constexpr(batch_sz):
                 vi = batch_start + k
                 linear = thread + Int32(vi * self.threads)
                 scale = shfl_idx_f32(s_m, quad_base + Int32(k))
                 neg_b = shfl_idx_f32(nb_m, quad_base + Int32(k))
-                mu_scale = Float32(0.0)
+                slot = Int32(255)
+                mu_hi = Uint32(0)
+                mu_lo = Uint32(0)
                 if const_expr(is_bms):
-                    mu_scale = shfl_idx_f32(mu_s_m, quad_base + Int32(k))
+                    slot = _shfl_idx_i32(slot_m, quad_base + Int32(k))
+                    mu_hi = _shfl_idx_u32(mu_hi_m, quad_base + Int32(k))
+                    mu_lo = _shfl_idx_u32(mu_lo_m, quad_base + Int32(k))
                 if const_expr(total_chunks16 % self.threads == 0) or (linear < Int32(total_chunks16)):
                     token = linear // Int32(chunks16_per_row)
-                    dim = (linear % Int32(chunks16_per_row)) * Int32(16)
+                    c = linear - token * Int32(chunks16_per_row)
+                    dim = c * Int32(16)
                     b0 = Uint32(0)
                     b1 = Uint32(0)
                     b2 = Uint32(0)
@@ -889,31 +1163,23 @@ class _SelectedPositionPagedForwardKernel:
                     b6 = Uint32(0)
                     b7 = Uint32(0)
                     if const_expr(fmt == "i8"):
-                        a, b, c, d = ld_shared_v4_u32(raw_addr + linear * Int32(16))
+                        a, b, c_w, d_w = ld_shared_v4_u32(raw_addr + linear * Int32(16))
                         b0, b1, b2, b3 = u8x8_asym_f16_1024_fma_to_bf16x2x4(a, b, scale, neg_b)
-                        b4, b5, b6, b7 = u8x8_asym_f16_1024_fma_to_bf16x2x4(c, d, scale, neg_b)
+                        b4, b5, b6, b7 = u8x8_asym_f16_1024_fma_to_bf16x2x4(c_w, d_w, scale, neg_b)
                     elif const_expr(is_bms):
                         a, b = ld_shared_v2_u32(raw_addr + linear * Int32(8))
-                        if mu_scale != Float32(0.0):
-                            hdr_off = Int64(hdr_bases[stage, token])
-                            mu_a, mu_b = ld_global_nc_v2_u32(
-                                _pointer_as_int64(
-                                    cache,
-                                    hdr_off
-                                    + Int64(hdr_plane_offset)
-                                    + kv_head.to(Int64) * Int64(hdr_plane.head_payload_bytes)
-                                    + (dim >> Int32(1)).to(Int64),
-                                )
+                        b0, b1, b2, b3 = u4x8_asym_f16_1024_fma_to_bf16x2x4(a, scale, neg_b)
+                        b4, b5, b6, b7 = u4x8_asym_f16_1024_fma_to_bf16x2x4(b, scale, neg_b)
+                        if mu_hi != Uint32(0):
+                            mu_a, mu_b = ld_shared_v2_u32(
+                                s_hdr_raw_addr + slot * Int32(hdr_row_bytes) + c * Int32(8)
                             )
-                            b0, b1, b2, b3 = u4x8_asym_f16_1024_fma_mu_to_bf16x2x4(
-                                a, scale, neg_b, mu_a, mu_scale
+                            b0, b1, b2, b3 = _add_sealkv_i4x8_bf16x2_2term(
+                                b0, b1, b2, b3, mu_a, mu_hi, mu_lo
                             )
-                            b4, b5, b6, b7 = u4x8_asym_f16_1024_fma_mu_to_bf16x2x4(
-                                b, scale, neg_b, mu_b, mu_scale
+                            b4, b5, b6, b7 = _add_sealkv_i4x8_bf16x2_2term(
+                                b4, b5, b6, b7, mu_b, mu_hi, mu_lo
                             )
-                        else:
-                            b0, b1, b2, b3 = u4x8_asym_f16_1024_fma_to_bf16x2x4(a, scale, neg_b)
-                            b4, b5, b6, b7 = u4x8_asym_f16_1024_fma_to_bf16x2x4(b, scale, neg_b)
                     else:
                         a, b = ld_shared_v2_u32(raw_addr + linear * Int32(8))
                         b0, b1, b2, b3 = u4x8_asym_f16_1024_fma_to_bf16x2x4(a, scale, neg_b)
@@ -937,11 +1203,30 @@ class _SelectedPositionPagedForwardKernel:
         shared_key: cute.Tensor,
         s_k_raw_addr: Int32,
         s_k_meta_addr: Int32,
+        key_hdr_bases,
+        key_hdr_num_uniq,
+        s_k_hdr_raw_addr: Int32,
+        s_k_hdr_scale_addr: Int32,
         thread: Int32,
     ) -> None:
         if const_expr(self.int_layout is not None):
             self._issue_int_async_copy(
-                stage, kv_head, key_cache, key_bases, s_k_raw_addr, s_k_meta_addr, thread, self.int_layout, True
+                stage,
+                kv_head,
+                key_cache,
+                key_bases,
+                s_k_raw_addr,
+                s_k_meta_addr,
+                key_hdr_bases,
+                key_hdr_num_uniq,
+                s_k_hdr_raw_addr,
+                s_k_hdr_scale_addr,
+                thread,
+                self.int_layout,
+                True,
+                self.k_hdr_plane,
+                self.k_hdr_plane_offset,
+                self.k_is_bms,
             )
         elif const_expr(self.async_kv):
             tokens_per_iter = self.threads // 8
@@ -1037,6 +1322,10 @@ class _SelectedPositionPagedForwardKernel:
         shared_value: cute.Tensor,
         s_v_raw_addr: Int32,
         s_v_meta_addr: Int32,
+        v_hdr_bases,
+        v_hdr_num_uniq,
+        s_v_hdr_raw_addr: Int32,
+        s_v_hdr_scale_addr: Int32,
         thread: Int32,
     ) -> None:
         if const_expr(self.int_layout is not None):
@@ -1044,7 +1333,22 @@ class _SelectedPositionPagedForwardKernel:
             v_eff_layout = self.int_value_layout if const_expr(self.int_value_layout is not None) else self.int_layout
             v_eff_is_k = True if const_expr(self.int_value_layout is not None) else False
             self._issue_int_async_copy(
-                stage, kv_head, value_cache, v_bases, s_v_raw_addr, s_v_meta_addr, thread, v_eff_layout, v_eff_is_k
+                stage,
+                kv_head,
+                value_cache,
+                v_bases,
+                s_v_raw_addr,
+                s_v_meta_addr,
+                v_hdr_bases,
+                v_hdr_num_uniq,
+                s_v_hdr_raw_addr,
+                s_v_hdr_scale_addr,
+                thread,
+                v_eff_layout,
+                v_eff_is_k,
+                self.v_hdr_plane,
+                self.v_hdr_plane_offset,
+                self.v_is_bms,
             )
         elif const_expr(self.async_kv):
             tokens_per_iter = self.threads // 8
@@ -1370,12 +1674,20 @@ class _SelectedPositionPagedForwardKernel:
         s_v_raw_addr: Int32,
         s_k_meta_addr: Int32,
         s_v_meta_addr: Int32,
+        s_k_hdr_raw_addr: Int32,
+        s_k_hdr_scale_addr: Int32,
+        s_v_hdr_raw_addr: Int32,
+        s_v_hdr_scale_addr: Int32,
         shared_probability: cute.Tensor,
         shared_row_scale: cute.Tensor,
         key_bases: cute.Tensor,
         value_bases: cute.Tensor,
         key_hdr_bases,
         value_hdr_bases,
+        key_tok_hdr_slot,
+        value_tok_hdr_slot,
+        key_hdr_num_uniq,
+        value_hdr_num_uniq,
         tile_flags: cute.Tensor,
         active_tiles: cute.Tensor,
         shared_num_extra: cute.Tensor,
@@ -1448,6 +1760,12 @@ class _SelectedPositionPagedForwardKernel:
         v_hdr_bases = (
             key_hdr_bases if const_expr(self.shared_hdr_bases) else value_hdr_bases
         )
+        v_tok_hdr_slot = (
+            key_tok_hdr_slot if const_expr(self.shared_hdr_bases) else value_tok_hdr_slot
+        )
+        v_hdr_num_uniq = (
+            key_hdr_num_uniq if const_expr(self.shared_hdr_bases) else value_hdr_num_uniq
+        )
         if thread < Int32(32):
             self._resolve_selected_bases_warp(
                 split,
@@ -1463,6 +1781,10 @@ class _SelectedPositionPagedForwardKernel:
                 value_bases,
                 key_hdr_bases,
                 value_hdr_bases,
+                key_tok_hdr_slot,
+                value_tok_hdr_slot,
+                key_hdr_num_uniq,
+                value_hdr_num_uniq,
                 num_cache_pages,
                 table_width,
                 thread,
@@ -1480,6 +1802,10 @@ class _SelectedPositionPagedForwardKernel:
             shared_key,
             s_k_raw_addr,
             s_k_meta_addr,
+            key_hdr_bases,
+            key_hdr_num_uniq,
+            s_k_hdr_raw_addr,
+            s_k_hdr_scale_addr,
             thread,
         )
         self._issue_value_load(
@@ -1491,6 +1817,10 @@ class _SelectedPositionPagedForwardKernel:
             shared_value,
             s_v_raw_addr,
             s_v_meta_addr,
+            v_hdr_bases,
+            v_hdr_num_uniq,
+            s_v_hdr_raw_addr,
+            s_v_hdr_scale_addr,
             thread,
         )
         if tiles_per_split > Int32(1):
@@ -1512,8 +1842,9 @@ class _SelectedPositionPagedForwardKernel:
             self._widen_int_plane(
                 Int32(0),
                 kv_head,
-                key_cache,
-                key_hdr_bases,
+                key_tok_hdr_slot,
+                s_k_hdr_raw_addr,
+                s_k_hdr_scale_addr,
                 s_k_raw_addr,
                 s_k_meta_addr,
                 shared_key,
@@ -1577,6 +1908,10 @@ class _SelectedPositionPagedForwardKernel:
                         value_bases,
                         key_hdr_bases,
                         value_hdr_bases,
+                        key_tok_hdr_slot,
+                        value_tok_hdr_slot,
+                        key_hdr_num_uniq,
+                        value_hdr_num_uniq,
                         num_cache_pages,
                         table_width,
                         resolver_lane,
@@ -1595,14 +1930,19 @@ class _SelectedPositionPagedForwardKernel:
                 shared_key,
                 s_k_raw_addr,
                 s_k_meta_addr,
+                key_hdr_bases,
+                key_hdr_num_uniq,
+                s_k_hdr_raw_addr,
+                s_k_hdr_scale_addr,
                 thread,
             )
         if const_expr(self.int_layout is not None):
             self._widen_int_plane(
                 Int32(0),
                 kv_head,
-                value_cache,
-                v_hdr_bases,
+                v_tok_hdr_slot,
+                s_v_hdr_raw_addr,
+                s_v_hdr_scale_addr,
                 s_v_raw_addr,
                 s_v_meta_addr,
                 shared_value,
@@ -1620,6 +1960,10 @@ class _SelectedPositionPagedForwardKernel:
                     shared_value,
                     s_v_raw_addr,
                     s_v_meta_addr,
+                    v_hdr_bases,
+                    v_hdr_num_uniq,
+                    s_v_hdr_raw_addr,
+                    s_v_hdr_scale_addr,
                     thread,
                 )
         self._selected_pv_mma(
@@ -1650,6 +1994,10 @@ class _SelectedPositionPagedForwardKernel:
                     shared_value,
                     s_v_raw_addr,
                     s_v_meta_addr,
+                    v_hdr_bases,
+                    v_hdr_num_uniq,
+                    s_v_hdr_raw_addr,
+                    s_v_hdr_scale_addr,
                     thread,
                 )
             if const_expr(self.async_kv):
@@ -1659,8 +2007,9 @@ class _SelectedPositionPagedForwardKernel:
                 self._widen_int_plane(
                     stage,
                     kv_head,
-                    key_cache,
-                    key_hdr_bases,
+                    key_tok_hdr_slot,
+                    s_k_hdr_raw_addr,
+                    s_k_hdr_scale_addr,
                     s_k_raw_addr,
                     s_k_meta_addr,
                     shared_key,
@@ -1705,6 +2054,10 @@ class _SelectedPositionPagedForwardKernel:
                         value_bases,
                         key_hdr_bases,
                         value_hdr_bases,
+                        key_tok_hdr_slot,
+                        value_tok_hdr_slot,
+                        key_hdr_num_uniq,
+                        value_hdr_num_uniq,
                         num_cache_pages,
                         table_width,
                         resolver_lane,
@@ -1722,14 +2075,19 @@ class _SelectedPositionPagedForwardKernel:
                     shared_key,
                     s_k_raw_addr,
                     s_k_meta_addr,
+                    key_hdr_bases,
+                    key_hdr_num_uniq,
+                    s_k_hdr_raw_addr,
+                    s_k_hdr_scale_addr,
                     thread,
                 )
             if const_expr(self.int_layout is not None):
                 self._widen_int_plane(
                     stage,
                     kv_head,
-                    value_cache,
-                    v_hdr_bases,
+                    v_tok_hdr_slot,
+                    s_v_hdr_raw_addr,
+                    s_v_hdr_scale_addr,
                     s_v_raw_addr,
                     s_v_meta_addr,
                     shared_value,
@@ -1747,6 +2105,10 @@ class _SelectedPositionPagedForwardKernel:
                         shared_value,
                         s_v_raw_addr,
                         s_v_meta_addr,
+                        v_hdr_bases,
+                        v_hdr_num_uniq,
+                        s_v_hdr_raw_addr,
+                        s_v_hdr_scale_addr,
                         thread,
                     )
             self._selected_pv_mma(
@@ -1981,8 +2343,16 @@ class _SelectedPositionPagedForwardKernel:
         s_v_raw_addr = Int32(0)
         s_k_meta_addr = Int32(0)
         s_v_meta_addr = Int32(0)
+        s_k_hdr_raw_addr = Int32(0)
+        s_k_hdr_scale_addr = Int32(0)
+        s_v_hdr_raw_addr = Int32(0)
+        s_v_hdr_scale_addr = Int32(0)
         key_hdr_bases = None
         value_hdr_bases = None
+        key_tok_hdr_slot = None
+        value_tok_hdr_slot = None
+        key_hdr_num_uniq = None
+        value_hdr_num_uniq = None
         if const_expr(self.int_layout is not None):
             v_raw_layout = (
                 self.int_value_layout if const_expr(self.int_value_layout is not None) else self.int_layout
@@ -2023,6 +2393,16 @@ class _SelectedPositionPagedForwardKernel:
                     layout=cute.make_layout((2, self.tile_n), stride=(self.tile_n, 1)),
                     byte_alignment=16,
                 )
+                key_tok_hdr_slot = allocator.allocate_tensor(
+                    element_type=Uint8,
+                    layout=cute.make_layout((2, self.tile_n), stride=(self.tile_n, 1)),
+                    byte_alignment=16,
+                )
+                key_hdr_num_uniq = allocator.allocate_tensor(
+                    element_type=Int32,
+                    layout=cute.make_layout((2,), stride=(1,)),
+                    byte_alignment=4,
+                )
             if const_expr(
                 (self.v_hdr_layout is not None) and (not self.shared_hdr_bases)
             ):
@@ -2031,6 +2411,46 @@ class _SelectedPositionPagedForwardKernel:
                     layout=cute.make_layout((2, self.tile_n), stride=(self.tile_n, 1)),
                     byte_alignment=16,
                 )
+                value_tok_hdr_slot = allocator.allocate_tensor(
+                    element_type=Uint8,
+                    layout=cute.make_layout((2, self.tile_n), stride=(self.tile_n, 1)),
+                    byte_alignment=16,
+                )
+                value_hdr_num_uniq = allocator.allocate_tensor(
+                    element_type=Int32,
+                    layout=cute.make_layout((2,), stride=(1,)),
+                    byte_alignment=4,
+                )
+            if const_expr(self.k_is_bms):
+                shared_key_hdr_raw = allocator.allocate_tensor(
+                    element_type=Uint8,
+                    layout=cute.make_layout(
+                        (self.tile_n * self.k_hdr_plane.head_payload_bytes,), stride=(1,)
+                    ),
+                    byte_alignment=16,
+                )
+                shared_key_hdr_scale = allocator.allocate_tensor(
+                    element_type=Uint8,
+                    layout=cute.make_layout((self.tile_n * 4,), stride=(1,)),
+                    byte_alignment=16,
+                )
+                s_k_hdr_raw_addr = shared_ptr_to_u32(shared_key_hdr_raw.iterator)
+                s_k_hdr_scale_addr = shared_ptr_to_u32(shared_key_hdr_scale.iterator)
+            if const_expr(self.v_is_bms):
+                shared_value_hdr_raw = allocator.allocate_tensor(
+                    element_type=Uint8,
+                    layout=cute.make_layout(
+                        (self.tile_n * self.v_hdr_plane.head_payload_bytes,), stride=(1,)
+                    ),
+                    byte_alignment=16,
+                )
+                shared_value_hdr_scale = allocator.allocate_tensor(
+                    element_type=Uint8,
+                    layout=cute.make_layout((self.tile_n * 4,), stride=(1,)),
+                    byte_alignment=16,
+                )
+                s_v_hdr_raw_addr = shared_ptr_to_u32(shared_value_hdr_raw.iterator)
+                s_v_hdr_scale_addr = shared_ptr_to_u32(shared_value_hdr_scale.iterator)
 
         tile_count = Int32(self.tile_count)
         tiles_per_split = (tile_count - split + splits - Int32(1)) // splits
@@ -2126,12 +2546,20 @@ class _SelectedPositionPagedForwardKernel:
                 s_v_raw_addr,
                 s_k_meta_addr,
                 s_v_meta_addr,
+                s_k_hdr_raw_addr,
+                s_k_hdr_scale_addr,
+                s_v_hdr_raw_addr,
+                s_v_hdr_scale_addr,
                 shared_probability,
                 shared_row_scale,
                 key_bases,
                 value_bases,
                 key_hdr_bases,
                 value_hdr_bases,
+                key_tok_hdr_slot,
+                value_tok_hdr_slot,
+                key_hdr_num_uniq,
+                value_hdr_num_uniq,
                 tile_flags,
                 active_tiles,
                 shared_num_extra,
@@ -2324,12 +2752,20 @@ class _SelectedPositionPagedForwardKernel:
                     s_v_raw_addr,
                     s_k_meta_addr,
                     s_v_meta_addr,
+                    s_k_hdr_raw_addr,
+                    s_k_hdr_scale_addr,
+                    s_v_hdr_raw_addr,
+                    s_v_hdr_scale_addr,
                     shared_probability,
                     shared_row_scale,
                     key_bases,
                     value_bases,
                     key_hdr_bases,
                     value_hdr_bases,
+                    key_tok_hdr_slot,
+                    value_tok_hdr_slot,
+                    key_hdr_num_uniq,
+                    value_hdr_num_uniq,
                     tile_flags,
                     active_tiles,
                     shared_num_extra,
