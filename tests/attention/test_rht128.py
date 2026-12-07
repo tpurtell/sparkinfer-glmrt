@@ -154,8 +154,8 @@ def _emulate_out(x, signs, *, inverse, layout, out_dtype):
 
 @pytest.mark.parametrize("dim", [128, 256])
 @pytest.mark.parametrize("layout", RHT_LAYOUTS)
-@pytest.mark.parametrize("in_dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("in_dtype", [torch.bfloat16, torch.float32], ids=["in_bf16", "in_f32"])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32], ids=["out_bf16", "out_f32"])
 @pytest.mark.parametrize("mode", ["forward", "inverse"])
 def test_device_bit_exact_vs_emulation_and_fp64(dim, layout, in_dtype, out_dtype, mode) -> None:
     device = require_b12x()
