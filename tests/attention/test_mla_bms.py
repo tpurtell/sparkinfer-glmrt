@@ -53,6 +53,21 @@ def test_reference_extreme_and_zero_headers():
     assert not torch.signbit(mean[1]).any()
 
 
+def _assert_records_equal(actual, expected, layout, *, origin):
+    mismatch = (actual != expected).nonzero()
+    if not mismatch.numel():
+        return
+    row, offset = mismatch[0].tolist()
+    regions = ("latent_payload", "rope_payload", "latent_scales", "rope_meta_gap",
+               "rope_meta", "latent_zps")
+    field = next((name for name in regions
+                  if getattr(layout, name + "_offset") <= offset <
+                  getattr(layout, name + "_offset") + getattr(layout, name + "_bytes")), "padding")
+    pytest.fail(f"{origin}: {len(mismatch)} differing bytes; first row={row} byte={offset} "
+                f"page_offset={row * layout.record_bytes + offset} field={field} "
+                f"actual=0x{actual[row, offset].item():02x} expected=0x{expected[row, offset].item():02x}")
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("rope_fmt,high_pid", [(None, False), ("bf16", False), ("i8", True)])
 def test_native_open_seal_and_page_reuse(rope_fmt, high_pid):
@@ -73,7 +88,12 @@ def test_native_open_seal_and_page_reuse(rope_fmt, high_pid):
     seal = compile_mla_bms_seal_aot(rope_fmt)
     writer.launch(latent, rope, pool, staging, slots, source, scalars=(64 * 512, 64))
     token_bytes = 64 * lay.record_bytes
-    assert torch.equal(pool[page, :token_bytes].view(64, -1), k1.pack_mla_record_torch(latent, rope, lay))
+    oracle = k1.pack_mla_record_torch(latent, rope, lay)
+    if rope_fmt == "bf16":
+        native = torch.empty((1, 64, lay.record_bytes), dtype=torch.uint8, device=device)
+        k1.pack_mla_int_kv(latent, rope, native, torch.arange(64, device=device), lay)
+        _assert_records_equal(native[0], oracle, lay, origin="K1 writer vs Torch")
+    _assert_records_equal(pool[page, :token_bytes].view(64, -1), oracle, lay, origin="BMS open vs Torch")
     assert torch.count_nonzero(pool[page, token_bytes:]) == 0
     assert torch.equal(staging[1].view(torch.int16), latent.view(torch.int16))
     seal.launch(staging, pool, source, pids, scalars=(64 * 512, 1))

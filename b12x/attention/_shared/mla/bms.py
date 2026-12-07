@@ -10,7 +10,7 @@ from cutlass import Float32, Int32, Int64, Uint8, Uint32
 
 from b12x._lib.intrinsics import (
     fabs_f32, fmax_f32, get_ptr_as_int64,
-    shared_ptr_to_u32, st_global_u8, st_global_u16,
+    ld_global_nc_u32, shared_ptr_to_u32, st_global_u8, st_global_u16, st_global_u32,
 )
 from b12x.attention._shared import kv_int_quant as k1
 
@@ -179,11 +179,18 @@ class MlaBmsOpenWrite:
             k1.store_mla_int_latent_group64(rec, Float32(x0), Float32(x1),
                                             warp, lane, zp_addr, layout=self.layout)
             if warp == Int32(0):
-                r0, r1 = Float32(0), Float32(0)
-                if cutlass.const_expr(self.layout.rope_fmt is not None):
-                    offset = t * Int64(64) + lane.to(Int64) * Int64(2)
-                    r0, r1 = Float32(rope[offset]), Float32(rope[offset + Int64(1)])
-                k1.store_mla_rope_and_pad(rec, r0, r1, lane, layout=self.layout)
+                if cutlass.const_expr(self.layout.rope_fmt == "bf16"):
+                    # K1 copies the input pair verbatim, including the sign and payload of NaNs.
+                    pair_offset = lane.to(Int64) * Int64(4)
+                    bits = ld_global_nc_u32(Int64(rope.toint()) + t * Int64(128) + pair_offset)
+                    st_global_u32(rec + Int64(self.layout.rope_payload_offset) + pair_offset, bits)
+                    k1._zero_byte_range(rec, self.layout.unaligned_bytes, self.layout.pad_bytes, lane)
+                else:
+                    r0, r1 = Float32(0), Float32(0)
+                    if cutlass.const_expr(self.layout.rope_fmt == "i8"):
+                        offset = t * Int64(64) + lane.to(Int64) * Int64(2)
+                        r0, r1 = Float32(rope[offset]), Float32(rope[offset + Int64(1)])
+                    k1.store_mla_rope_and_pad(rec, r0, r1, lane, layout=self.layout)
                 if row == Int64(0):
                     zero_mla_bms_headers(page, self.layout.record_bytes, lane)
             cute.arch.barrier()
