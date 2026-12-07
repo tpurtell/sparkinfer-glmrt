@@ -1,7 +1,8 @@
 """Sparse-MLA decode IO-warp PRODUCER (P6 warp-specialized pipeline).
 
 The generic SM120 decode CTA uses 8 math warps plus one IO warp; native GLM H8
-uses 4 math warps plus one IO warp. This module is the producer body: per chunk
+uses 4 math warps plus one IO warp. K1 stages whole integer records with ordinary vector loads and stores and joins
+the math warps at a named CTA barrier. For the asynchronous FP8 paths, per chunk
 it waits on the ``empty`` mbarrier for the target KV buffer, gathers the BI=64
 candidate rows from the paged FP8 KV cache into the double-buffered smem KV
 regions via ``cp.async.bulk``, gathers DSV4 UE8M0 footer scales when present,
@@ -218,28 +219,27 @@ def _gather_int_records(
     start: Int32, end: Int32, page_size: Int32, page_stride: Int64, io_lane: Int32,
     *, bi: cutlass.Constexpr, record_bytes: cutlass.Constexpr,
 ):
-    # Four eight-lane groups per IO warp. Each group copies one selected
-    # record in contiguous 16-byte vectors; masked slots still copy record 0.
-    assert record_bytes % 16 == 0 and bi % 4 == 0
-    lane = io_lane & Int32(7)
-    for batch in cutlass.range(bi // 4, unroll=1):
-        entry = Int32(batch) * Int32(4) + (io_lane >> Int32(3))
+    # Stripe the flat stage across the IO warp in contiguous 16-byte vectors.
+    # The lane copying the first vector of a row also publishes its index.
+    vectors_per_row = record_bytes // 16
+    assert record_bytes % 16 == 0 and bi * vectors_per_row % 32 == 0
+    for batch in cutlass.range(bi * vectors_per_row // 32, unroll=1):
+        vector = Int32(batch) * Int32(32) + io_lane
+        entry = vector // Int32(vectors_per_row)
+        column = vector - entry * Int32(vectors_per_row)
         raw = Int32(-1)
         if start + entry < end:
             raw = Int32(indices[start + entry])
-        if lane == Int32(0):
+        if column == Int32(0):
             token_idx[entry] = raw
         idx = raw
         if idx < Int32(0):
             idx = Int32(0)
         page = idx // page_size
         local = idx - page * page_size
-        src = get_ptr_as_int64(kv_cache, Int64(page) * page_stride + Int64(local) * Int64(record_bytes))
-        for group in cutlass.range_constexpr((record_bytes + 127) // 128):
-            offset = Int32(group * 128) + lane * Int32(16)
-            if offset < Int32(record_bytes):
-                words = ld_global_v4_u32(src + Int64(offset))
-                st_shared_v4_u32(dst + entry * Int32(record_bytes) + offset, *words)
+        offset = Int64(page) * page_stride + Int64(local) * Int64(record_bytes) + Int64(column * Int32(16))
+        words = ld_global_v4_u32(get_ptr_as_int64(kv_cache, offset))
+        st_shared_v4_u32(dst + vector * Int32(16), *words)
 
 
 @cute.jit

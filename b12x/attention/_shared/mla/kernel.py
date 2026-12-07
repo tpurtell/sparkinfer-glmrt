@@ -1908,7 +1908,7 @@ class UnifiedDecodeKernel:
                     # retires the previous slot before the producer wraps.
                     sync_named_barrier(barrier_id=4, number_of_threads=self.block_threads)
                     if cutlass.const_expr(n_buf == 1):
-                        sync_named_barrier(barrier_id=4, number_of_threads=self.block_threads)
+                        sync_named_barrier(barrier_id=5, number_of_threads=self.block_threads)
                 prod_idx += Int32(1)
                 if prod_idx == Int32(n_buf):
                     prod_idx = Int32(0)
@@ -2512,10 +2512,6 @@ class UnifiedDecodeKernel:
                                 acc_nope, v_meta, sm_p_full_addr, kv_fp8_b, warp_id, lane,
                                 pstride=L.sm_p_full_stride, record_stride=staged_kv_stride,
                                 i4=t.scale_format == ScaleFormat.INT4_ASYM_G64)
-                            if cutlass.const_expr(n_buf == 1):
-                                # The producer must wait for the last V loads
-                                # before refilling this same slot.
-                                sync_named_barrier(barrier_id=4, number_of_threads=self.block_threads)
                         elif cutlass.const_expr(self.kv_int_or_bf16):
                             acc_nope = s6_xv_nope_nvfp4_bf16(
                                 acc_nope,
@@ -2621,6 +2617,10 @@ class UnifiedDecodeKernel:
                     cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
                     if tid == Int32(0):
                         cute.arch.mbarrier_arrive(mbar_base + n_buf + cons_idx)
+                if cutlass.const_expr(self.int_ring and n_buf == 1):
+                    # The sole slot cannot be reused while any reader still
+                    # needs it. Release it only after this chunk's final loads.
+                    sync_named_barrier(barrier_id=5, number_of_threads=self.block_threads)
                 cons_idx += Int32(1)
                 if cons_idx == Int32(n_buf):
                     cons_idx = Int32(0)
