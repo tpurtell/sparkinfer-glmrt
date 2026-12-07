@@ -285,10 +285,11 @@ with exportable_compilation():
         live_res = audit_object_res_usage(out_dir / f"{{sym_live}}.o", cubin_dir)
         assert len(live_res) <= len(base_res), f"{{label}}: duplicate kernels ({{len(live_res)}} > {{len(base_res)}})"
         if label in ("tp1_ffn", "tp2_ffn"):
-            # Live NVFP4 A4 FFN uses one invariant gate/up + down route (5 kernels:
-            # MoePrep, ChunkRowsA4, StreamNvfp4GateUpA4, StreamNvfp4LinearA4, MoeCombine)
-            # with zero 16/17 small-tile route split.
-            assert len(live_res) == 5, f"{{arch}} {{label}}: expected 5 invariant live FFN kernels, got {{live_res}}"
+            # Live NVFP4 A4 FFN: one invariant 16-row-chunk route (9 kernels: MoePrep,
+            # ChunkRowsA4, the three SM-scaled sparse gate/up and three sparse down N tiles,
+            # MoeCombine); the exact program's wide 128-row gate/up and down are never built.
+            assert len(live_res) == 9, f"{{arch}} {{label}}: expected 9 invariant live FFN kernels, got {{live_res}}"
+            assert len(base_res) == 11, f"{{arch}} {{label}}: expected 11 exact FFN kernels, got {{base_res}}"
         base_max_stack = max(r[2] for r in base_res)
         live_max_stack = max(r[2] for r in live_res)
         for fn, reg, stack, shared, local in live_res:
@@ -367,7 +368,10 @@ print("OK")
 
 
 def test_lfm3_ffn_scratch_layout_and_invariant_route(tmp_path: Path):
-    """Pure-CPU regression for Review #911: compiled-capacity metadata scratch extent & invariant live W4A4 route."""
+    """Pure-CPU regression for Review #911: compiled-capacity metadata scratch extent & invariant live W4A4 route.
+
+    The live route cuts grouped rows into 16-row chunks and runs only the sparse tile_m=16
+    kernels; one tile_rows binds MoePrep, the chunk stride, scratch_bytes and reply_layout."""
     code = r"""
 import os
 import torch
@@ -375,6 +379,7 @@ from b12x._lib.aot_target import describe_target
 from b12x.integration.cuteafd._fp8_moe_kernels import meta_words
 from b12x.integration.cuteafd._fp8_moe_stream import STREAM_TILE_M, stream_max_tiles
 from b12x.integration.cuteafd.fp8_moe import (
+    A4_LIVE_TILE_ROWS,
     GEOMETRIES,
     _Fp8MoeLive,
     _StreamNvfp4A4Route,
@@ -385,13 +390,16 @@ from b12x.integration.cuteafd.fp8_moe import (
 )
 
 describe_target("sm120")
+assert A4_LIVE_TILE_ROWS == 16
 
-def expected_a4_layout(g, max_rows: int, bucket: int, fused: bool) -> tuple[int, int, int]:
+def expected_a4_layout(g, max_rows: int, bucket: int, fused: bool, tile_rows: int = STREAM_TILE_M) -> tuple[int, int, int]:
     rows = max(int(bucket), 1)
     pairs = rows * g.top_k
-    live_tiles = stream_max_tiles(g.experts, pairs)
-    padded = live_tiles * STREAM_TILE_M
-    compiled_tiles = stream_max_tiles(g.experts, int(max_rows) * g.top_k)
+    # Independent restatement of the runtime formula: ceil(pairs / T) + min(E, pairs) chunks.
+    live_tiles = -(-pairs // tile_rows) + min(g.experts, pairs)
+    assert live_tiles == stream_max_tiles(g.experts, pairs, tile_rows)
+    padded = live_tiles * tile_rows
+    compiled_tiles = -(-(int(max_rows) * g.top_k) // tile_rows) + min(g.experts, int(max_rows) * g.top_k)
     meta_bytes = _align(4 * meta_words(g.experts, compiled_tiles))
     pair_row_at = meta_bytes
     pair_pos_at = pair_row_at + _align(pairs * 4)
@@ -409,16 +417,36 @@ def expected_a4_layout(g, max_rows: int, bucket: int, fused: bool) -> tuple[int,
 for world in (1, 2):
     g = GEOMETRIES["lfm3_dense_nvfp4"].with_tp(world)
 
-    # Structural check: live_rows=True locks _StreamNvfp4A4Route to one invariant gate/up + down
-    # route (live_min=1, live_max=128, no 16/17 small_gate/small_down split); non-live untouched.
+    # Structural check: live_rows=True cuts 16-row chunks and builds only the sparse tile_m=16
+    # kernels (live_min=1, live_max=16, one per SM-scaled N tile), so no route depends on the
+    # active row count; the exact route keeps 128-row chunks and its 16/17 sparse/wide split.
     route_base = _StreamNvfp4A4Route(g, max_rows=32768, wire=False, live_rows=False)
     route_live = _StreamNvfp4A4Route(g, max_rows=32768, wire=False, live_rows=True)
-    assert route_live.small_gate == () and route_live.small_down == ()
-    assert (route_live.gate_up.live_min, route_live.gate_up.live_max) == (1, 128)
-    assert (route_live.down.live_min, route_live.down.live_max) == (1, 128)
+    assert route_live.gate_up is None and route_live.down is None and route_live.swiglu is None
+    assert route_live.tile_rows == 16 and route_live.prep.tile_rows == 16 and route_live.rows_in.chunk_rows == 16
+    assert route_live.max_tiles == 32768 // 16 + 1
+    assert [p.tile_n for p in route_live.small_gate] == [32, 64, 128]
+    assert [p.tile_n for p in route_live.small_down] == [32, 64, 128]
+    for p in route_live.small_gate + route_live.small_down:
+        assert (p.tile_m, p.live_min, p.live_max, p.chunk_rows) == (16, 1, 16, 16)
+        assert ("chunk_rows", 16) in p.key()
+    assert route_live.key()[-1] == ("tile_rows", 16)
+    assert route_base.tile_rows == 128 and route_base.prep.tile_rows == 128 and route_base.rows_in.chunk_rows == 128
+    assert route_base.max_tiles == 32768 // 128 + 1
     assert (route_base.gate_up.live_min, route_base.gate_up.live_max) == (17, 128)
     assert (route_base.down.live_min, route_base.down.live_max) == (17, 128)
     assert len(route_base.small_gate) == 3 and len(route_base.small_down) == 3
+    for p in route_base.small_gate + route_base.small_down + (route_base.gate_up, route_base.down, route_base.rows_in):
+        assert not any(isinstance(part, tuple) and part[:1] == ("chunk_rows",) for part in p.key())
+    assert not any(isinstance(part, tuple) and part[:1] == ("tile_rows",) for part in route_base.key())
+    # The unfused A/B form of the live route keeps the same 16-row chunks.
+    os.environ["B12X_NVFP4_A4_FUSED"] = "0"
+    route_live_unfused = _StreamNvfp4A4Route(g, max_rows=64, wire=False, live_rows=True)
+    os.environ["B12X_NVFP4_A4_FUSED"] = "1"
+    assert route_live_unfused.small_gate == () and route_live_unfused.small_down == ()
+    for p in (route_live_unfused.gate_up, route_live_unfused.down, route_live_unfused.swiglu):
+        assert p.chunk_rows == 16
+    assert (route_live_unfused.gate_up.tile_m, route_live_unfused.down.tile_m) == (16, 16)
 
     try:
         _Fp8MoeLive(route_base)
@@ -431,14 +459,18 @@ for world in (1, 2):
     for max_rows in (64, 4096, 32768):
         for fused in (True, False):
             os.environ["B12X_NVFP4_A4_FUSED"] = "1" if fused else "0"
-            for bucket in (1, 4, 16, 64):
-                meta_bytes, y_at, expected_total = expected_a4_layout(g, max_rows, bucket, fused)
-                reported = fp8_moe_scratch_bytes(g, "stream", bucket, wire=False, max_rows=max_rows)
-                reply = fp8_moe_reply_layout(g, route="stream", rows=bucket, max_rows=max_rows, wire=False)
-                assert reported == expected_total, (world, max_rows, fused, bucket, reported, expected_total)
-                assert reply["scratch_bytes"] == expected_total
-                assert reply["y_offset"] == y_at
-                assert y_at + bucket * g.top_k * g.hidden * 2 <= reported
+            for bucket in (1, 4, 16, 17, 32, 64):
+                for live, tile_rows in ((False, STREAM_TILE_M), (True, 16)):
+                    meta_bytes, y_at, expected_total = expected_a4_layout(g, max_rows, bucket, fused, tile_rows)
+                    reported = fp8_moe_scratch_bytes(g, "stream", bucket, wire=False, max_rows=max_rows, live_rows=live)
+                    reply = fp8_moe_reply_layout(g, route="stream", rows=bucket, max_rows=max_rows, wire=False,
+                                                 live_rows=live)
+                    assert reported == expected_total, (world, max_rows, fused, bucket, live, reported, expected_total)
+                    assert reply["scratch_bytes"] == expected_total
+                    assert reply["y_offset"] == y_at
+                    assert y_at + bucket * g.top_k * g.hidden * 2 <= reported
+                    if not live:
+                        assert reported == fp8_moe_scratch_bytes(g, "stream", bucket, wire=False, max_rows=max_rows)
 
             # Concrete Review #911 boundary: E=1, topk=1, max_rows=32768, bucket=1 -> meta is 2048B vs 1024B!
             if max_rows == 32768:
@@ -450,11 +482,22 @@ for world in (1, 2):
 
     # End-to-end AotProgram.scratch_bytes(bucket) on compiled max_rows=32768 programs (base & live).
     for live in (False, True):
+        tile_rows = 16 if live else STREAM_TILE_M
         prog = compile_fp8_moe_aot(g=g, route="stream", max_rows=32768, wire=False, live_rows=live)
-        for bucket in (0, 1, 4, 16, 64, 32768):
-            _, _, expected_total = expected_a4_layout(g, 32768, bucket, fused=True)
+        for bucket in (0, 1, 4, 16, 17, 64, 32768):
+            _, _, expected_total = expected_a4_layout(g, 32768, bucket, fused=True, tile_rows=tile_rows)
             assert prog.scratch_bytes(bucket)["scratch"] == expected_total, (world, live, bucket)
-        assert prog.scratch_bytes(1)["scratch"] == fp8_moe_scratch_bytes(g, "stream", 1, wire=False) + 1024
+            assert expected_total == fp8_moe_scratch_bytes(g, "stream", bucket, wire=False, max_rows=32768,
+                                                           live_rows=live)
+        if live:
+            # Zero-slack boundary: 2049 compiled 16-row chunks reserve 9 KiB of metadata (aligned);
+            # a bucket-only (max_rows=1) live table would hold 2 chunks in 1 KiB.
+            meta_b, _, _ = expected_a4_layout(g, 32768, 1, True, 16)
+            assert meta_b == _align(4 * meta_words(g.experts, 2049)) == 9216, meta_b
+            assert prog.scratch_bytes(1)["scratch"] == fp8_moe_scratch_bytes(g, "stream", 1, wire=False,
+                                                                              live_rows=True) + 8192
+        else:
+            assert prog.scratch_bytes(1)["scratch"] == fp8_moe_scratch_bytes(g, "stream", 1, wire=False) + 1024
         for bad_rows in (-1, 32769):
             try:
                 prog.scratch_bytes(bad_rows)
@@ -469,6 +512,21 @@ except ValueError:
     pass
 else:
     raise AssertionError("max_rows=0 did not fail closed")
+
+# live_rows layouts exist only for the calibrated W4A4 stream route.
+for bad in (
+    lambda: fp8_moe_scratch_bytes(GEOMETRIES["mimop"].with_tp(2), "stream", 1, wire=False, max_rows=64, live_rows=True),
+    lambda: fp8_moe_scratch_bytes(GEOMETRIES["inkling2_nvfp4"].with_tp(4), "stream", 1, wire=False, max_rows=64,
+                                  live_rows=True),
+    lambda: fp8_moe_reply_layout(GEOMETRIES["mimop"].with_tp(2), route="stream", rows=1, max_rows=64, wire=False,
+                                 live_rows=True),
+):
+    try:
+        bad()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("non-A4 live_rows layout did not fail closed")
 
 assert not torch.cuda.is_initialized()
 print("OK")
@@ -1585,7 +1643,8 @@ def test_lfm3_kv_and_attention_big_pid_over_2gib(fmt: str):
 @pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")
 @pytest.mark.parametrize("world", [1, 2])
 def test_lfm3_dense_nvfp4_ffn_live_rows_gpu_bitwise(world: int):
-    """GPU oracle: lfm3_dense_nvfp4 W4A4 FFN across 16<->17 sparse/wide boundary, clamping, NULL, and -1 ids."""
+    """GPU oracle: lfm3_dense_nvfp4 W4A4 FFN vs the exact program (sparse <= 16 / wide >= 17 rows) at
+    live counts across the 16-row chunk edges, clamping, NULL, and -1 ids."""
     import torch
     from b12x.integration.cuteafd.fp8_moe import GEOMETRIES, compile_fp8_moe_aot
 
@@ -1658,6 +1717,16 @@ def test_lfm3_dense_nvfp4_ffn_live_rows_gpu_bitwise(world: int):
                     live_row0_across_counts[1],
                     f"lfm3_ffn strict row0 invariance bucket=64 live={live_a} vs live=1 tp={world}",
                 )
+            # Every row, not only row 0: rows [0, a) at live a equal the same rows at live 64.
+            outs = {}
+            for live_a in (1, 16, 17, 32, 64):
+                o = torch.empty((bucket, g.hidden), dtype=torch.bfloat16, device=device)
+                d_live.fill_(live_a)
+                _call(ffn_live, x_full, ids_full, weights_full, w1, s1, w3, s3, w2, s2, o, scratch_live, d_live, bucket)
+                outs[live_a] = o
+            for live_a in (1, 16, 17, 32):
+                _assert_bits_equal(outs[live_a][:live_a], outs[64][:live_a],
+                                   f"lfm3_ffn rows invariance bucket=64 live={live_a} vs live=64 tp={world}")
 
     # Active skipped route (-1 expert id) + negative clamp + >bucket clamp + NULL fallback.
     bucket = 32
@@ -1700,6 +1769,61 @@ def test_lfm3_dense_nvfp4_ffn_live_rows_gpu_bitwise(world: int):
 
 @pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")
 @pytest.mark.parametrize("world", [1, 2])
+def test_lfm3_dense_nvfp4_ffn_live_rows_every_count_gpu_bitwise(world: int):
+    """spec == decode at every live count 1..64: the live program's rows equal the exact program's and
+    the same rows of the full 64-row step in every bucket that holds them (one compiled callable)."""
+    import torch
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.integration.cuteafd.fp8_moe import GEOMETRIES, compile_fp8_moe_aot
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device="cpu").manual_seed(36780 + world)
+    g = GEOMETRIES["lfm3_dense_nvfp4"].with_tp(world)
+    ffn_base = compile_fp8_moe_aot(g=g, route="stream", max_rows=64, wire=False, live_rows=False)
+    ffn_live = compile_fp8_moe_aot(g=g, route="stream", max_rows=64, wire=False, live_rows=True)
+    w1, s1, w3, s3, w2, s2 = _make_lfm3_nvfp4_weights(g, device, seed=36780 + world)
+    x = (torch.randn(64, g.hidden, generator=gen) * 0.9).bfloat16().to(device)
+    ids = torch.zeros((64, 1), dtype=torch.int32, device=device)
+    weights = torch.ones((64, 1), dtype=torch.float32, device=device)
+    d_live = torch.zeros(1, dtype=torch.int32, device=device)
+    sentinel_bits = 0x3E21
+
+    exact = {}
+    for live in range(1, 65):
+        ref = torch.empty((live, g.hidden), dtype=torch.bfloat16, device=device)
+        _call(ffn_base, x[:live].contiguous(), ids[:live].contiguous(), weights[:live].contiguous(),
+              w1, s1, w3, s3, w2, s2, ref,
+              torch.empty(_scratch(ffn_base, live), dtype=torch.uint8, device=device), live)
+        exact[live] = ref
+    _assert_finite_nonzero(exact[64], f"lfm3_ffn exact tp={world}")
+
+    full = None
+    with kernel_resolution_guard():
+        for bucket in (1, 2, 4, 8, 16, 32, 64):
+            scratch = torch.empty(_scratch(ffn_live, bucket), dtype=torch.uint8, device=device)
+            for live in range(1, bucket + 1):
+                x_pad = x[:bucket].clone()
+                ids_pad = ids[:bucket].clone()
+                weights_pad = weights[:bucket].clone()
+                x_pad[live:] = float("nan")
+                weights_pad[live:] = float("nan")
+                out = torch.empty((bucket, g.hidden), dtype=torch.bfloat16, device=device)
+                out.view(torch.uint16).fill_(sentinel_bits)
+                d_live.fill_(live)
+                _call(ffn_live, x_pad, ids_pad, weights_pad, w1, s1, w3, s3, w2, s2, out, scratch, d_live, bucket)
+                if bucket == 64 and live == 64:
+                    full = out.clone()
+                # Rows equal to the exact program, which runs the wide tile above 16 rows.
+                _assert_bits_equal(out[:live], exact[live], f"lfm3_ffn tp={world} b={bucket} l={live}")
+                # Row j at any live count equals row j at every other live count.
+                _assert_bits_equal(out[:live], exact[64][:live], f"lfm3_ffn rows tp={world} b={bucket} l={live}")
+                assert bool((out[live:].view(torch.uint16) == sentinel_bits).all()), (world, bucket, live)
+    _assert_bits_equal(full, exact[64], f"lfm3_ffn full tp={world}")
+    torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")
+@pytest.mark.parametrize("world", [1, 2])
 def test_lfm3_dense_nvfp4_ffn_large_capacity_small_bucket_scratch_gpu(world: int):
     """GPU + compute-sanitizer regression for Review #911 Blocker: max_rows=32768 with small buckets (1, 4, 16, 64)."""
     import torch
@@ -1712,9 +1836,12 @@ def test_lfm3_dense_nvfp4_ffn_large_capacity_small_bucket_scratch_gpu(world: int
 
     ffn_base = compile_fp8_moe_aot(g=g, route="stream", max_rows=max_rows, wire=False, live_rows=False)
     ffn_live = compile_fp8_moe_aot(g=g, route="stream", max_rows=max_rows, wire=False, live_rows=True)
-    # Prove we are strictly above the 1024B metadata alignment threshold (2048B vs bucket-only 1024B).
-    assert _scratch(ffn_live, 1) == fp8_moe_scratch_bytes(g, "stream", 1, wire=False) + 1024
-    assert _scratch(ffn_base, 1) == _scratch(ffn_live, 1)
+    # Prove we are strictly above the 1024B metadata alignment threshold: exact 2048B vs bucket-only
+    # 1024B (128-row chunks), live 9216B vs bucket-only 1024B (2049 compiled 16-row chunks).
+    assert _scratch(ffn_base, 1) == fp8_moe_scratch_bytes(g, "stream", 1, wire=False) + 1024
+    assert _scratch(ffn_live, 1) == fp8_moe_scratch_bytes(g, "stream", 1, wire=False, live_rows=True) + 8192
+    assert _scratch(ffn_live, 1) == fp8_moe_scratch_bytes(g, "stream", 1, wire=False, max_rows=max_rows, live_rows=True)
+    guard_bytes, guard_fill = 4096, 0xA5
 
     w1, s1, w3, s3, w2, s2 = _make_lfm3_nvfp4_weights(g, device, seed=36770 + world)
     d_live = torch.zeros(1, dtype=torch.int32, device=device)
@@ -1742,10 +1869,16 @@ def test_lfm3_dense_nvfp4_ffn_large_capacity_small_bucket_scratch_gpu(world: int
             weights_pad[live:] = float("nan")
         out_live = torch.empty((bucket, g.hidden), dtype=torch.bfloat16, device=device)
         out_live.view(torch.uint16).fill_(sentinel_bits)
-        # Allocate the EXACT reported scratch extent (0 slack) so memcheck catches any +1B overrun.
-        scratch_exact = torch.empty(_scratch(ffn_live, bucket), dtype=torch.uint8, device=device)
+        # The EXACT reported scratch extent (0 slack): a guard band after it must stay untouched
+        # (any write past the extent), and memcheck (PYTORCH_NO_CUDA_MEMORY_CACHING=1) sees reads too.
+        extent = _scratch(ffn_live, bucket)
+        scratch_guarded = torch.full((extent + guard_bytes,), guard_fill, dtype=torch.uint8, device=device)
+        scratch_exact = scratch_guarded[:extent]
         d_live.fill_(live)
         _call(ffn_live, x_pad, ids_pad, weights_pad, w1, s1, w3, s3, w2, s2, out_live, scratch_exact, d_live, bucket)
+        assert bool((scratch_guarded[extent:] == guard_fill).all()), (world, bucket, live, "scratch overrun")
+        scratch_only = torch.empty(extent, dtype=torch.uint8, device=device)
+        _call(ffn_live, x_pad, ids_pad, weights_pad, w1, s1, w3, s3, w2, s2, out_live, scratch_only, d_live, bucket)
 
         ref = torch.empty((live, g.hidden), dtype=torch.bfloat16, device=device)
         _call(

@@ -236,7 +236,8 @@ def test_nvfp4_a4_segment_scratch_is_bf16_row_stream_at_live_rows(fused):
     names = {"_regions", "fp8_moe_segment_scratch_bytes"}
     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
     env.update(Fp8MoeGeometry=object, STREAM_TILE_M=128, nvfp4_a4_fused=lambda: fused,
-               stream_max_tiles=lambda experts, pairs: (pairs + 127) // 128 + min(experts, pairs),
+               stream_max_tiles=lambda experts, pairs, tile_rows=128: (pairs + tile_rows - 1) // tile_rows
+               + min(experts, pairs),
                meta_words=lambda experts, tiles: 4 + 3 * experts + tiles,
                _align=lambda value: (value + 1023) // 1024 * 1024,
                mxfp8_down_row_bytes=lambda width: (width + width // 32 + 15) // 16 * 16)

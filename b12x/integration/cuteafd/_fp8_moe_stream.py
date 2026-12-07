@@ -80,22 +80,23 @@ __all__ = ["STREAM_TILE_M", "StreamFp8Down", "StreamFp8GateUp", "stream_max_tile
 STREAM_TILE_M = 128
 
 
-def stream_max_tiles(experts: int, pairs: int) -> int:
-    """Upper bound of 128-row chunks over ``pairs`` grouped rows."""
+def stream_max_tiles(experts: int, pairs: int, tile_rows: int = STREAM_TILE_M) -> int:
+    """Upper bound of ``tile_rows``-row chunks (default 128) over ``pairs`` grouped rows."""
     pairs = max(int(pairs), 1)
-    return -(-pairs // STREAM_TILE_M) + min(int(experts), pairs)
+    return -(-pairs // int(tile_rows)) + min(int(experts), pairs)
 
 
 @cute.jit
-def _chunk(meta: cute.Pointer, experts: cutlass.Constexpr, tile: Int32):
-    """(expert, first grouped row, live rows) of chunk ``tile``."""
+def _chunk(meta: cute.Pointer, experts: cutlass.Constexpr, tile: Int32,
+           tile_rows: cutlass.Constexpr = STREAM_TILE_M):
+    """(expert, first grouped row, live rows) of chunk ``tile`` (``tile_rows``-row chunks)."""
     m_at = Int64(meta.toint())
     code = _i32_at(m_at + Int64(4 * (META_HEAD + 3 * experts)), tile)
     e = code & Int32(0xFFFF)
-    row0 = (code >> Int32(16)) * Int32(STREAM_TILE_M)
+    row0 = (code >> Int32(16)) * Int32(tile_rows)
     live = _i32_at(m_at + Int64(4 * META_HEAD), e) - row0
-    if live > Int32(STREAM_TILE_M):
-        live = Int32(STREAM_TILE_M)
+    if live > Int32(tile_rows):
+        live = Int32(tile_rows)
     first = _i32_at(m_at + Int64(4 * (META_HEAD + experts)), e) + row0
     return e, first, live
 

@@ -77,6 +77,18 @@ from ._nvfp4_moe_kernels import nvfp4_alpha_offset
 __all__ = ["ChunkRowsA4", "ChunkSwiGLUA4", "StreamNvfp4GateUpA4", "StreamNvfp4LinearA4", "nvfp4_input_scale_offset"]
 
 
+def _chunk_rows(rows: int) -> int:
+    """Grouped rows per chunk of the packed activation table: the wide 128 or the 16-row live chunk."""
+    if int(rows) not in (16, STREAM_TILE_M):
+        raise ValueError("NVFP4 A4 chunks hold 16 or 128 grouped rows")
+    return int(rows)
+
+
+def _chunk_key(rows: int) -> tuple:
+    # The default 128-row chunk keeps its historical keys (and programs) unchanged.
+    return () if rows == STREAM_TILE_M else (("chunk_rows", rows),)
+
+
 def nvfp4_input_scale_offset(experts: int, rows: int, k: int) -> int:
     """Byte offset of the FP32 input scales in an NVFP4 scale operand (after the alphas)."""
     return nvfp4_alpha_offset(experts, rows, k) + 4 * int(experts)
@@ -134,7 +146,8 @@ class ChunkRowsA4:
     threads = 128
 
     def __init__(self, *, k: int, wire: bool, experts: int, scale_rows: int, scale_convention: str = "multiplier",
-                 input_kind: str | None = None, row_addresses: bool = False):
+                 input_kind: str | None = None, row_addresses: bool = False, chunk_rows: int = STREAM_TILE_M):
+        self.chunk_rows = _chunk_rows(chunk_rows)
         self.divisor = scale_convention == "divisor"
         self.modelopt = scale_convention == "modelopt"
         self.scale_key = () if scale_convention == "multiplier" else (scale_convention,)
@@ -154,7 +167,8 @@ class ChunkRowsA4:
         return (("chunk_rows_a4", 2, self.k, self.wire, self.experts, self.in_offset)
                 + self.scale_key
                 + (("row_addresses",) if self.row_addresses else ())
-                + (("nvfp4_input",) if self.input_kind == "nvfp4" else ()))
+                + (("nvfp4_input",) if self.input_kind == "nvfp4" else ())
+                + _chunk_key(self.chunk_rows))
 
     @cute.jit
     def row_base(self, src: cute.Pointer, row: Int32) -> Int64:
@@ -181,15 +195,15 @@ class ChunkRowsA4:
         end = _i32_at(Int64(meta.toint()), 1)
         while tile + Int32(1) < end:
             mid = (tile + end) // Int32(2)
-            _, start, _ = _chunk(meta, self.experts, mid)
+            _, start, _ = _chunk(meta, self.experts, mid, self.chunk_rows)
             if start <= p:
                 tile = mid
             else:
                 end = mid
         if tile < _i32_at(Int64(meta.toint()), 1):
-            e, first, live = _chunk(meta, self.experts, tile)
+            e, first, live = _chunk(meta, self.experts, tile, self.chunk_rows)
             r = p - first
-            i = Int64(tile) * Int64(STREAM_TILE_M) + Int64(r)
+            i = Int64(tile) * Int64(self.chunk_rows) + Int64(r)
             if r < live:
                 source = _i32_at(Int64(pair_row.toint()), first + r)
                 row = self.row_base(src, source)
@@ -232,7 +246,8 @@ class ChunkSwiGLUA4:
 
     def __init__(self, *, inter: int, hidden: int, experts: int, limit: float = 0.0,
                  activation: str = "silu_bf16_product", alpha: float | None = None, beta: float | None = None,
-                 scale_convention: str = "multiplier"):
+                 scale_convention: str = "multiplier", chunk_rows: int = STREAM_TILE_M):
+        self.chunk_rows = _chunk_rows(chunk_rows)
         self.divisor = scale_convention == "divisor"
         self.modelopt = scale_convention == "modelopt"
         self.scale_key = () if scale_convention == "multiplier" else (scale_convention,)
@@ -245,13 +260,13 @@ class ChunkSwiGLUA4:
     def key(self) -> tuple:
         return ("chunk_swiglu_a4", self.inter, self.experts, self.limit, self.in_offset) + (
             ("silu_post_clamp_fp32_product",) if self.post_silu else ()) + (
-                ("swigluoai", self.alpha, self.beta) if self.oai else ()) + self.scale_key
+                ("swigluoai", self.alpha, self.beta) if self.oai else ()) + self.scale_key + _chunk_key(self.chunk_rows)
 
     @cute.jit
     def __call__(self, g: cute.Pointer, u: cute.Pointer, meta: cute.Pointer, scales: cute.Pointer,
                  aq: cute.Pointer, a_s: cute.Pointer, max_tiles: Int32, stream: cuda.CUstream):
         self.kernel(g, u, meta, scales, aq, a_s).launch(
-            grid=(max_tiles * Int32(STREAM_TILE_M), _ceil(self.inter // 16, self.threads), 1),
+            grid=(max_tiles * Int32(self.chunk_rows), _ceil(self.inter // 16, self.threads), 1),
             block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
@@ -259,11 +274,11 @@ class ChunkSwiGLUA4:
                a_s: cute.Pointer):
         i = Int32(cute.arch.block_idx()[0])
         grp = Int32(cute.arch.block_idx()[1]) * Int32(self.threads) + Int32(cute.arch.thread_idx()[0])
-        tile = i // Int32(STREAM_TILE_M)
-        r = i % Int32(STREAM_TILE_M)
+        tile = i // Int32(self.chunk_rows)
+        r = i % Int32(self.chunk_rows)
         groups = self.inter // 16
         if (tile < _i32_at(Int64(meta.toint()), 1)) & (grp < Int32(groups)):
-            e, first, live = _chunk(meta, self.experts, tile)
+            e, first, live = _chunk(meta, self.experts, tile, self.chunk_rows)
             if r < live:
                 gs = _input_global_scale(_ld_f32(Int64(scales.toint()) + Int64(self.in_offset) + Int64(e) * Int64(4)),
                                          self.divisor, self.modelopt)
@@ -310,7 +325,8 @@ class StreamNvfp4LinearA4:
 
     def __init__(self, *, n: int, k: int, experts: int, tile_m: int = 128, tile_n: int = 128,
                  live_min: int = 1, live_max: int = 128, scale_convention: str = "multiplier",
-                 k_block: int | None = None):
+                 k_block: int | None = None, chunk_rows: int = STREAM_TILE_M):
+        self.chunk_rows = _chunk_rows(chunk_rows)
         self.divisor = scale_convention == "divisor"
         self.modelopt = scale_convention == "modelopt"
         self.scale_key = () if scale_convention == "multiplier" else (scale_convention,)
@@ -321,6 +337,8 @@ class StreamNvfp4LinearA4:
             raise ValueError("NVFP4 A4 tile needs M in (16,128), N in (32,64,128)")
         if self.tile_m == 128 and self.tile_n != 128:
             raise ValueError("the wide NVFP4 A4 tile needs N=128")
+        if self.tile_m > self.chunk_rows or self.live_max > self.chunk_rows:
+            raise ValueError("an NVFP4 A4 tile cannot span more rows than its chunk")
         self.threads = 64 if self.tile_m == 16 else 256
         self.warp_rows = 16 if self.tile_m == 16 else 32
         self.m_tiles = self.warp_rows // 16
@@ -350,7 +368,7 @@ class StreamNvfp4LinearA4:
 
     def key(self) -> tuple:
         return ("stream_linear_nvfp4_a4", 6, self.n, self.k, self.experts, self.k_block,
-                self.tile_m, self.tile_n, self.live_min, self.live_max) + self.scale_key
+                self.tile_m, self.tile_n, self.live_min, self.live_max) + self.scale_key + _chunk_key(self.chunk_rows)
 
     def _storage(self):
         class Storage:
@@ -503,15 +521,15 @@ class StreamNvfp4LinearA4:
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(self._storage())
         if tile < _i32_at(Int64(meta.toint()), 1):
-            e, first, live = _chunk(meta, self.experts, tile)
+            e, first, live = _chunk(meta, self.experts, tile, self.chunk_rows)
             if (live >= Int32(self.live_min)) & (live <= Int32(self.live_max)):
                 tidx = Int32(cute.arch.thread_idx()[0])
                 warp_id = tidx // Int32(32)
                 lane = tidx % Int32(32)
                 ring = shared_ptr_to_u32(storage.ring.data_ptr())
                 n0 = n_blk * Int32(self.tile_n)
-                a_rows = Int64(aq.toint()) + Int64(tile) * Int64(STREAM_TILE_M) * Int64(self.k // 2)
-                as_rows = Int64(a_s.toint()) + Int64(tile) * Int64(STREAM_TILE_M) * Int64(self.k // 16)
+                a_rows = Int64(aq.toint()) + Int64(tile) * Int64(self.chunk_rows) * Int64(self.k // 2)
+                as_rows = Int64(a_s.toint()) + Int64(tile) * Int64(self.chunk_rows) * Int64(self.k // 16)
                 w_rows = Int64(w.toint()) + (Int64(e) * Int64(self.n) + Int64(n0)) * Int64(self.k // 2)
                 s_rows = Int64(s.toint()) + (Int64(e) * Int64(self.n) + Int64(n0)) * Int64(self.k // 16)
                 if const_expr(self.divisor):
@@ -606,9 +624,10 @@ class StreamNvfp4GateUpA4(StreamNvfp4LinearA4):
     def __init__(self, *, inter: int, hidden: int, experts: int, limit: float = 0.0, k_block: int | None = None,
                  stages: int = 2, tile_m: int = 128, tile_n: int = 128,
                  live_min: int = 1, live_max: int = 128, activation: str = "silu_bf16_product", alpha: float | None = None, beta: float | None = None,
-                 scale_convention: str = "multiplier"):
+                 scale_convention: str = "multiplier", chunk_rows: int = STREAM_TILE_M):
         super().__init__(n=2 * int(inter), k=hidden, experts=experts, tile_m=tile_m, tile_n=tile_n,
-                         live_min=live_min, live_max=live_max, scale_convention=scale_convention, k_block=k_block)
+                         live_min=live_min, live_max=live_max, scale_convention=scale_convention, k_block=k_block,
+                         chunk_rows=chunk_rows)
         self.half_n = self.tile_n // 2
         self.x_stride = 2 * self.tile_n + 16
         self.inter, self.limit = int(inter), float(limit)
@@ -629,7 +648,7 @@ class StreamNvfp4GateUpA4(StreamNvfp4LinearA4):
         return ("stream_gate_up_nvfp4_a4", 6, self.inter, self.k, self.experts, self.k_block, self.stages,
                 self.limit, self.down_in_offset, self.tile_m, self.tile_n, self.live_min, self.live_max) + (
                     ("silu_post_clamp_fp32_product",) if self.post_silu else ()) + (
-                ("swigluoai", self.alpha, self.beta) if self.oai else ()) + self.scale_key
+                ("swigluoai", self.alpha, self.beta) if self.oai else ()) + self.scale_key + _chunk_key(self.chunk_rows)
 
     def _storage(self):
         class Storage:
@@ -674,15 +693,15 @@ class StreamNvfp4GateUpA4(StreamNvfp4LinearA4):
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(self._storage())
         if tile < _i32_at(Int64(meta.toint()), 1):
-            e, first, live = _chunk(meta, self.experts, tile)
+            e, first, live = _chunk(meta, self.experts, tile, self.chunk_rows)
             if (live >= Int32(self.live_min)) & (live <= Int32(self.live_max)):
                 tidx = Int32(cute.arch.thread_idx()[0])
                 warp_id = tidx // Int32(32)
                 lane = tidx % Int32(32)
                 ring = shared_ptr_to_u32(storage.ring.data_ptr())
                 n0 = n_blk * Int32(self.half_n)
-                a_rows = Int64(aq.toint()) + Int64(tile) * Int64(STREAM_TILE_M) * Int64(self.k // 2)
-                as_rows = Int64(a_s.toint()) + Int64(tile) * Int64(STREAM_TILE_M) * Int64(self.k // 16)
+                a_rows = Int64(aq.toint()) + Int64(tile) * Int64(self.chunk_rows) * Int64(self.k // 2)
+                as_rows = Int64(a_s.toint()) + Int64(tile) * Int64(self.chunk_rows) * Int64(self.k // 16)
                 w_off = Int64(e) * Int64(self.inter) + Int64(n0)
                 w_rows = Int64(w1.toint()) + w_off * Int64(self.k // 2)
                 w_up = Int64(w3.toint()) + w_off * Int64(self.k // 2)
@@ -758,7 +777,7 @@ class StreamNvfp4GateUpA4(StreamNvfp4LinearA4):
                             uw = ld_shared_v4_u32(at + Int32(self.half_n * 2 + 16 * half))
                             _swiglu16(gw, uw, values, 8 * half, self.limit, self.post_silu,
                                       self.oai, self.alpha, self.beta)
-                        i = Int64(tile) * Int64(STREAM_TILE_M) + Int64(row)
+                        i = Int64(tile) * Int64(self.chunk_rows) + Int64(row)
                         col16 = Int64(n0 // Int32(16) + grp)
                         _quantize_row16(values, gs, Int64(act.toint()) + i * Int64(self.inter // 2) + col16 * Int64(8),
                                         Int64(act_s.toint()) + i * Int64(self.inter // 16) + col16, self.modelopt)
