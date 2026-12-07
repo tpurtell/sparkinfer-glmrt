@@ -16,11 +16,14 @@ from b12x._lib.intrinsics import (
     shared_ptr_to_u32, st_global_u32, st_global_v2_f32, st_shared_f32, st_shared_i32, st_shared_v4_u32,
 )
 from b12x.attention._shared.gqa_int_cache import (
-    GQA_INT_FORMATS, decode_packed_int_group_scale_f16_bias, integer_record_layout,
-    stage_int_head_meta_async,
+    GQA_ALL_INT_FORMATS, GQA_BMS_FORMATS, GQA_INT_FORMATS,
+    decode_packed_int_group_scale_f16_bias, integer_bms_channels, integer_page_layout,
+    integer_record_layout, load_staged_sealkv_i4_scale, stage_int_head_meta_async,
+    stage_sealkv_i4_head_async,
 )
 from b12x.attention._shared.kv_int_quant import (
-    KV_INT_LAYOUT_VERSION, shfl_idx_f32, u4x8_asym_f16_1024_fma_to_bf16x2x4,
+    KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS, KV_INT_LAYOUT_VERSION, is_bms_fmt,
+    shfl_idx_f32, u4x8_asym_f16_1024_fma_to_bf16x2x4,
     u8x8_asym_f16_1024_fma_to_bf16x2x4,
 )
 from b12x.attention.paged._selected_forward import _cp_async_load_128b_zfill
@@ -36,7 +39,8 @@ from ._gqa_warp_verify import (
     qk_bf16_swiz_warp, st_shared_i64_off,
 )
 from ._mimo_kernels import (
-    MAX_SPLITS, MimoGqaAttention, MimoRingCommit, MimoRowSplitMerge, _ceil, row_split_count,
+    MAX_SPLITS, MimoGqaAttention, MimoRingCommit, MimoRowSplitMerge, _ceil,
+    _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg, row_split_count,
 )
 from ._inkling2_kernels import _cp_async_load_32b_zfill
 from .pointwise import _mul
@@ -50,6 +54,7 @@ class MuseGqaAttention(MimoGqaAttention):
         self.scaled_records = bool(scaled_records)
         if self.scaled_records:
             self.record_bytes = self.kv_heads * 136
+            self.page_stride_bytes = self.page_rows * self.record_bytes
         if self.head != 64 or self.v_head != 64:
             raise ValueError("MuseGqaAttention fast warp-verify kernel requires head_dim == 64")
 
@@ -265,8 +270,10 @@ class MuseGqaAttention(MimoGqaAttention):
         s_ctx_base: Int32,
         thread: Int32,
         in_place_k: cutlass.Constexpr = False,
+        s_hdr_k_base: Int32 = Int32(0),
+        s_hdr_v_base: Int32 = Int32(0),
     ):
-        """Stage unaliased ``K_raw``, ``V_raw``, and ``s_meta`` in a single ``cp.async`` commit group."""
+        """Stage unaliased ``K_raw``, ``V_raw``, ``s_meta``, and BMS block headers in one ``cp.async`` group."""
         fallback = Int64(cache.toint())
         hi_max = ld_shared_i64_off(s_ctx_base, 0)
         lo_tile = ld_shared_i64_off(s_ctx_base, 16)
@@ -278,7 +285,7 @@ class MuseGqaAttention(MimoGqaAttention):
             page = Int64(pt_t[table_base + Int64(tile)])
             page_rec_base = cutlass.select_(
                 page >= Int64(0),
-                Int64(cache.toint()) + page * Int64(64) * Int64(self.record_bytes),
+                Int64(cache.toint()) + page * Int64(self.page_stride_bytes),
                 Int64(-1),
             )
         else:
@@ -442,6 +449,33 @@ class MuseGqaAttention(MimoGqaAttention):
                     cutlass.select_(valid, rec + v_pay_base + Int64(stripe * 16), fallback),
                     cutlass.select_(valid, Int32(16), Int32(0)),
                 )
+        if cutlass.const_expr(self.is_bms):
+            blk = thread >> Int32(5)
+            h_lane = thread & Int32(31)
+            blk_valid = (page_rec_base >= Int64(0)) & ((k0 + Int64(blk * 16)) <= hi_max)
+            hdr_base = (
+                page_rec_base
+                + Int64(self.page_layout.headers_offset)
+                + Int64(blk) * Int64(self.hdr_layout.header_bytes)
+            )
+            if cutlass.const_expr(self.k_is_bms):
+                k_hdr_ptr = cutlass.select_(
+                    blk_valid, hdr_base + Int64(self.hdr_layout.k_header_offset), Int64(-1)
+                )
+                slot_k = s_hdr_k_base + blk * Int32(48)
+                stage_sealkv_i4_head_async(
+                    k_hdr_ptr, fallback, kv_head, slot_k, slot_k + Int32(32),
+                    self.hdr_layout.k_plane, h_lane,
+                )
+            if cutlass.const_expr(self.v_is_bms):
+                v_hdr_ptr = cutlass.select_(
+                    blk_valid, hdr_base + Int64(self.hdr_layout.v_header_offset), Int64(-1)
+                )
+                slot_v = s_hdr_v_base + blk * Int32(48)
+                stage_sealkv_i4_head_async(
+                    v_hdr_ptr, fallback, kv_head, slot_v, slot_v + Int32(32),
+                    self.hdr_layout.v_plane, h_lane,
+                )
         cute.arch.cp_async_commit_group()
 
     @cute.jit
@@ -454,6 +488,7 @@ class MuseGqaAttention(MimoGqaAttention):
         thread: Int32,
         is_k: cutlass.Constexpr,
         in_place_k: cutlass.Constexpr = False,
+        s_hdr_base: Int32 = Int32(0),
     ):
         """Widen raw quantized K or V into Swizzle<3,3,3> BF16 using quad/pair warp meta sharing."""
         meta_off: cutlass.Constexpr = 0 if is_k else 8
@@ -541,6 +576,7 @@ class MuseGqaAttention(MimoGqaAttention):
                 w4, w5, w6, w7 = u8x8_asym_f16_1024_fma_to_bf16x2x4(c, d, sc, bs)
                 st_shared_v4_u32(dst_row + c1 * Int32(16), w4, w5, w6, w7)
         else:
+            plane_is_bms: cutlass.Constexpr = self.k_is_bms if is_k else self.v_is_bms
             tok = thread >> Int32(1)
             half = thread & Int32(1)
             pair_base = thread & Int32(30)
@@ -555,14 +591,28 @@ class MuseGqaAttention(MimoGqaAttention):
             row_swiz = tok & Int32(7)
             dst_row = s_dst_base + tok * Int32(128)
             a, b, c, d = ld_shared_v4_u32(src_addr)
-            w0, w1, w2, w3 = u4x8_asym_f16_1024_fma_to_bf16x2x4(a, sc, bs)
-            st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(0)) ^ row_swiz) * Int32(16), w0, w1, w2, w3)
-            w4, w5, w6, w7 = u4x8_asym_f16_1024_fma_to_bf16x2x4(b, sc, bs)
-            st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(1)) ^ row_swiz) * Int32(16), w4, w5, w6, w7)
-            u0, u1, u2, u3 = u4x8_asym_f16_1024_fma_to_bf16x2x4(c, sc, bs)
-            st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(2)) ^ row_swiz) * Int32(16), u0, u1, u2, u3)
-            u4, u5, u6, u7 = u4x8_asym_f16_1024_fma_to_bf16x2x4(d, sc, bs)
-            st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(3)) ^ row_swiz) * Int32(16), u4, u5, u6, u7)
+            if cutlass.const_expr(plane_is_bms):
+                hdr_plane = self.hdr_layout.k_plane if is_k else self.hdr_layout.v_plane
+                hdr_slot = s_hdr_base + (tok >> Int32(4)) * Int32(48)
+                mu_sc = load_staged_sealkv_i4_scale(hdr_slot + Int32(32), kv_head, hdr_plane)
+                m0, m1, m2, m3 = ld_shared_v4_u32(hdr_slot + half * Int32(16))
+                w0, w1, w2, w3 = _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg(a, sc, bs, m0, mu_sc)
+                st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(0)) ^ row_swiz) * Int32(16), w0, w1, w2, w3)
+                w4, w5, w6, w7 = _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg(b, sc, bs, m1, mu_sc)
+                st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(1)) ^ row_swiz) * Int32(16), w4, w5, w6, w7)
+                u0, u1, u2, u3 = _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg(c, sc, bs, m2, mu_sc)
+                st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(2)) ^ row_swiz) * Int32(16), u0, u1, u2, u3)
+                u4, u5, u6, u7 = _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg(d, sc, bs, m3, mu_sc)
+                st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(3)) ^ row_swiz) * Int32(16), u4, u5, u6, u7)
+            else:
+                w0, w1, w2, w3 = u4x8_asym_f16_1024_fma_to_bf16x2x4(a, sc, bs)
+                st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(0)) ^ row_swiz) * Int32(16), w0, w1, w2, w3)
+                w4, w5, w6, w7 = u4x8_asym_f16_1024_fma_to_bf16x2x4(b, sc, bs)
+                st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(1)) ^ row_swiz) * Int32(16), w4, w5, w6, w7)
+                u0, u1, u2, u3 = u4x8_asym_f16_1024_fma_to_bf16x2x4(c, sc, bs)
+                st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(2)) ^ row_swiz) * Int32(16), u0, u1, u2, u3)
+                u4, u5, u6, u7 = u4x8_asym_f16_1024_fma_to_bf16x2x4(d, sc, bs)
+                st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(3)) ^ row_swiz) * Int32(16), u4, u5, u6, u7)
 
     @cute.jit
     def _widen_quant_plane_v_workers(
@@ -574,6 +624,7 @@ class MuseGqaAttention(MimoGqaAttention):
         w_tid: Int32,
         w_stride: cutlass.Constexpr = 96,
         iters: cutlass.Constexpr = 3,
+        s_hdr_v_base: Int32 = Int32(0),
     ):
         """Widen raw quantized V using V-worker warps (96 or 64 threads) concurrently with QK."""
         is_fp8: cutlass.Constexpr = self.scaled_records
@@ -641,14 +692,29 @@ class MuseGqaAttention(MimoGqaAttention):
                     a, b, c, d = ld_shared_v4_u32(s_raw_base + linear * Int32(16))
                     row_swiz = tok & Int32(7)
                     dst_row = s_dst_base + tok * Int32(128)
-                    w0, w1, w2, w3 = u4x8_asym_f16_1024_fma_to_bf16x2x4(a, sc, bs)
-                    st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(0)) ^ row_swiz) * Int32(16), w0, w1, w2, w3)
-                    w4, w5, w6, w7 = u4x8_asym_f16_1024_fma_to_bf16x2x4(b, sc, bs)
-                    st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(1)) ^ row_swiz) * Int32(16), w4, w5, w6, w7)
-                    u0, u1, u2, u3 = u4x8_asym_f16_1024_fma_to_bf16x2x4(c, sc, bs)
-                    st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(2)) ^ row_swiz) * Int32(16), u0, u1, u2, u3)
-                    u4, u5, u6, u7 = u4x8_asym_f16_1024_fma_to_bf16x2x4(d, sc, bs)
-                    st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(3)) ^ row_swiz) * Int32(16), u4, u5, u6, u7)
+                    if cutlass.const_expr(self.v_is_bms):
+                        hdr_slot = s_hdr_v_base + (tok >> Int32(4)) * Int32(48)
+                        mu_sc = load_staged_sealkv_i4_scale(
+                            hdr_slot + Int32(32), kv_head, self.hdr_layout.v_plane
+                        )
+                        m0, m1, m2, m3 = ld_shared_v4_u32(hdr_slot + half * Int32(16))
+                        w0, w1, w2, w3 = _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg(a, sc, bs, m0, mu_sc)
+                        st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(0)) ^ row_swiz) * Int32(16), w0, w1, w2, w3)
+                        w4, w5, w6, w7 = _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg(b, sc, bs, m1, mu_sc)
+                        st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(1)) ^ row_swiz) * Int32(16), w4, w5, w6, w7)
+                        u0, u1, u2, u3 = _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg(c, sc, bs, m2, mu_sc)
+                        st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(2)) ^ row_swiz) * Int32(16), u0, u1, u2, u3)
+                        u4, u5, u6, u7 = _u4x8_asym_f16_1024_fma_mu_to_bf16x2x4_lowreg(d, sc, bs, m3, mu_sc)
+                        st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(3)) ^ row_swiz) * Int32(16), u4, u5, u6, u7)
+                    else:
+                        w0, w1, w2, w3 = u4x8_asym_f16_1024_fma_to_bf16x2x4(a, sc, bs)
+                        st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(0)) ^ row_swiz) * Int32(16), w0, w1, w2, w3)
+                        w4, w5, w6, w7 = u4x8_asym_f16_1024_fma_to_bf16x2x4(b, sc, bs)
+                        st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(1)) ^ row_swiz) * Int32(16), w4, w5, w6, w7)
+                        u0, u1, u2, u3 = u4x8_asym_f16_1024_fma_to_bf16x2x4(c, sc, bs)
+                        st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(2)) ^ row_swiz) * Int32(16), u0, u1, u2, u3)
+                        u4, u5, u6, u7 = u4x8_asym_f16_1024_fma_to_bf16x2x4(d, sc, bs)
+                        st_shared_v4_u32(dst_row + ((half * Int32(4) + Int32(3)) ^ row_swiz) * Int32(16), u4, u5, u6, u7)
 
     @cute.jit
     def _muse_qk_m0_score_mask(
@@ -827,6 +893,8 @@ class MuseGqaAttention(MimoGqaAttention):
         OFF_K_RAW: cutlass.Constexpr,
         OFF_V_RAW: cutlass.Constexpr,
         OFF_META: cutlass.Constexpr,
+        OFF_HDR_K: cutlass.Constexpr,
+        OFF_HDR_V: cutlass.Constexpr,
         OFF_EP_INV: cutlass.Constexpr,
         OFF_P_1: cutlass.Constexpr,
         OFF_ALPHA_1: cutlass.Constexpr,
@@ -917,6 +985,8 @@ class MuseGqaAttention(MimoGqaAttention):
                     cur_tile, cur_k0_mod, kv_head, cache, kv_step, pt_t,
                     smem_base + Int32(OFF_K_RAW), smem_base + Int32(OFF_V_RAW),
                     smem_base + Int32(OFF_META), s_ctx_base, thread, in_place_k=in_place_k_swiz,
+                    s_hdr_k_base=smem_base + Int32(OFF_HDR_K),
+                    s_hdr_v_base=smem_base + Int32(OFF_HDR_V),
                 )
                 if warp_id_q == Int32(0):
                     h0_q = kv_head * Int32(self.group) + group_q
@@ -937,6 +1007,7 @@ class MuseGqaAttention(MimoGqaAttention):
                     self._widen_quant_plane(
                         kv_head, smem_base + Int32(OFF_K_RAW), s_k_cur,
                         smem_base + Int32(OFF_META), thread, True, in_place_k=in_place_k_swiz,
+                        s_hdr_base=smem_base + Int32(OFF_HDR_K),
                     )
                     cute.arch.sync_threads()
 
@@ -955,6 +1026,7 @@ class MuseGqaAttention(MimoGqaAttention):
                         self._widen_quant_plane_v_workers(
                             kv_head, smem_base + Int32(OFF_V_RAW), s_v_cur,
                             smem_base + Int32(OFF_META), thread - Int32(32), 96, 3,
+                            s_hdr_v_base=smem_base + Int32(OFF_HDR_V),
                         )
                     cute.arch.sync_threads()
 
@@ -971,6 +1043,8 @@ class MuseGqaAttention(MimoGqaAttention):
                             next_tile, next_k0_mod, kv_head, cache, kv_step, pt_t,
                             smem_base + Int32(OFF_K_RAW), smem_base + Int32(OFF_V_RAW),
                             smem_base + Int32(OFF_META), s_ctx_base, thread, in_place_k=in_place_k_swiz,
+                            s_hdr_k_base=smem_base + Int32(OFF_HDR_K),
+                            s_hdr_v_base=smem_base + Int32(OFF_HDR_V),
                         )
 
                     if local_idx > Int32(0):
@@ -1066,6 +1140,8 @@ class MuseGqaAttention(MimoGqaAttention):
         OFF_K_RAW: cutlass.Constexpr,
         OFF_V_RAW: cutlass.Constexpr,
         OFF_META: cutlass.Constexpr,
+        OFF_HDR_K: cutlass.Constexpr,
+        OFF_HDR_V: cutlass.Constexpr,
         OFF_CTX: cutlass.Constexpr,
         CTX_META_OFF: cutlass.Constexpr,
         OFF_FLAG: cutlass.Constexpr,
@@ -1280,8 +1356,8 @@ class MuseGqaAttention(MimoGqaAttention):
                     q, cache, kv_step, pt_t, out, partial_out, partial_lse,
                     r_q0, r_q1, r_q2, r_q3, acc_o, kv_head, cur_k0_mod, step_mod,
                     row_splits, my_tiles, splits, smem_base, s_ctx_base, thread, warp_id_q, lane, group_q, tid_q,
-                    is_bf16, in_place_k_swiz, OFF_K, OFF_V, OFF_K_RAW, OFF_V_RAW, OFF_META, OFF_EP_INV,
-                    OFF_P_1, OFF_ALPHA_1, CTX_META_OFF,
+                    is_bf16, in_place_k_swiz, OFF_K, OFF_V, OFF_K_RAW, OFF_V_RAW, OFF_META, OFF_HDR_K, OFF_HDR_V,
+                    OFF_EP_INV, OFF_P_1, OFF_ALPHA_1, CTX_META_OFF,
                     use_smem_work=use_smem_work, s_work_base=s_work_base,
                 )
             elif (chunk_tokens == Int32(1)) & cutlass.const_expr(self.group <= 8):
@@ -1289,8 +1365,8 @@ class MuseGqaAttention(MimoGqaAttention):
                     q, cache, kv_step, pt_t, out, partial_out, partial_lse,
                     r_q0, r_q1, r_q2, r_q3, acc_o, kv_head, cur_k0_mod, step_mod,
                     row_splits, my_tiles, splits, smem_base, s_ctx_base, thread, warp_id_q, lane, group_q, tid_q,
-                    is_bf16, in_place_k_swiz, OFF_K, OFF_V, OFF_K_RAW, OFF_V_RAW, OFF_META, OFF_EP_INV,
-                    OFF_P_1, OFF_ALPHA_1, CTX_META_OFF,
+                    is_bf16, in_place_k_swiz, OFF_K, OFF_V, OFF_K_RAW, OFF_V_RAW, OFF_META, OFF_HDR_K, OFF_HDR_V,
+                    OFF_EP_INV, OFF_P_1, OFF_ALPHA_1, CTX_META_OFF,
                     use_smem_work=use_smem_work, s_work_base=s_work_base,
                 )
             elif cutlass.const_expr(small_quant_sp):
@@ -1325,6 +1401,8 @@ class MuseGqaAttention(MimoGqaAttention):
                         cur_tile, cur_k0_mod, kv_head, cache, kv_step, pt_t,
                         smem_base + Int32(OFF_K_RAW), smem_base + Int32(OFF_V_RAW),
                         smem_base + Int32(OFF_META), s_ctx_base, thread,
+                        s_hdr_k_base=smem_base + Int32(OFF_HDR_K),
+                        s_hdr_v_base=smem_base + Int32(OFF_HDR_V),
                     )
                     if qk_active != Int32(0):
                         load_q_regs_slice(
@@ -1342,6 +1420,7 @@ class MuseGqaAttention(MimoGqaAttention):
                         self._widen_quant_plane(
                             kv_head, smem_base + Int32(OFF_K_RAW), s_k_cur,
                             smem_base + Int32(OFF_META), thread, True,
+                            s_hdr_base=smem_base + Int32(OFF_HDR_K),
                         )
                         cute.arch.sync_threads()
 
@@ -1361,6 +1440,7 @@ class MuseGqaAttention(MimoGqaAttention):
                             self._widen_quant_plane_v_workers(
                                 kv_head, smem_base + Int32(OFF_V_RAW), s_v_cur,
                                 smem_base + Int32(OFF_META), v_tid, 96, 3,
+                                s_hdr_v_base=smem_base + Int32(OFF_HDR_V),
                             )
                         cute.arch.sync_threads()
 
@@ -1377,6 +1457,8 @@ class MuseGqaAttention(MimoGqaAttention):
                                 next_tile, next_k0_mod, kv_head, cache, kv_step, pt_t,
                                 smem_base + Int32(OFF_K_RAW), smem_base + Int32(OFF_V_RAW),
                                 smem_base + Int32(OFF_META), s_ctx_base, thread,
+                                s_hdr_k_base=smem_base + Int32(OFF_HDR_K),
+                                s_hdr_v_base=smem_base + Int32(OFF_HDR_V),
                             )
 
                         if local_idx > Int32(0):
@@ -1587,6 +1669,8 @@ class MuseGqaAttention(MimoGqaAttention):
                                 cur_tile, cur_k0_mod, kv_head, cache, kv_step, pt_t,
                                 smem_base + Int32(OFF_K_RAW), smem_base + Int32(OFF_V_RAW), smem_base + Int32(OFF_META),
                                 s_ctx_base, thread,
+                                s_hdr_k_base=smem_base + Int32(OFF_HDR_K),
+                                s_hdr_v_base=smem_base + Int32(OFF_HDR_V),
                             )
                             if warp_active != Int32(0):
                                 m0_q = warp_id_q * Int32(16) + group_q
@@ -1626,10 +1710,12 @@ class MuseGqaAttention(MimoGqaAttention):
                                 self._widen_quant_plane(
                                     kv_head, smem_base + Int32(OFF_K_RAW), smem_base + Int32(OFF_K),
                                     smem_base + Int32(OFF_META), thread, True,
+                                    s_hdr_base=smem_base + Int32(OFF_HDR_K),
                                 )
                                 self._widen_quant_plane(
                                     kv_head, smem_base + Int32(OFF_V_RAW), smem_base + Int32(OFF_V),
                                     smem_base + Int32(OFF_META), thread, False,
+                                    s_hdr_base=smem_base + Int32(OFF_HDR_V),
                                 )
                                 cute.arch.sync_threads()
 
@@ -1647,6 +1733,8 @@ class MuseGqaAttention(MimoGqaAttention):
                                         cur_tile + row_splits, next_k0_mod, kv_head, cache, kv_step, pt_t,
                                         smem_base + Int32(OFF_K_RAW), smem_base + Int32(OFF_V_RAW),
                                         smem_base + Int32(OFF_META), s_ctx_base, thread,
+                                        s_hdr_k_base=smem_base + Int32(OFF_HDR_K),
+                                        s_hdr_v_base=smem_base + Int32(OFF_HDR_V),
                                     )
 
                                 if warp_active != Int32(0):
@@ -1804,7 +1892,11 @@ class MuseGqaAttention(MimoGqaAttention):
         OFF_K_RAW: cutlass.Constexpr = OFF_K if in_place_k_swiz else 16384
         OFF_V_RAW: cutlass.Constexpr = 16384 if in_place_k_swiz else (OFF_K_RAW + k_raw_bytes)
         OFF_META: cutlass.Constexpr = 0 if is_bf16 else (OFF_V_RAW + v_raw_bytes)
-        OFF_CTX: cutlass.Constexpr = 32768 if is_bf16 else (OFF_META + 1024)
+        hdr_k_bytes: cutlass.Constexpr = 192 if self.k_is_bms else 0
+        hdr_v_bytes: cutlass.Constexpr = 192 if self.v_is_bms else 0
+        OFF_HDR_K: cutlass.Constexpr = 0 if is_bf16 else (OFF_META + 1024)
+        OFF_HDR_V: cutlass.Constexpr = OFF_HDR_K + hdr_k_bytes
+        OFF_CTX: cutlass.Constexpr = 32768 if is_bf16 else (OFF_HDR_V + hdr_v_bytes)
         CTX_META_OFF: cutlass.Constexpr = 32 if self.paged else 64
         OFF_FLAG: cutlass.Constexpr = OFF_CTX + (40 if self.paged else 72)
         OFF_EP_INV: cutlass.Constexpr = OFF_FLAG + 32
@@ -1853,7 +1945,7 @@ class MuseGqaAttention(MimoGqaAttention):
                     out, partial_out, partial_lse, table_stride, splits,
                     row0, kv_head, split, p_self, row_splits, live_rows, thread, smem_base, Int32(0),
                     max_chunk_tokens, is_bf16, in_place_k_swiz, small_quant_sp,
-                    OFF_K, OFF_V, OFF_K_RAW, OFF_V_RAW, OFF_META, OFF_CTX, CTX_META_OFF,
+                    OFF_K, OFF_V, OFF_K_RAW, OFF_V_RAW, OFF_META, OFF_HDR_K, OFF_HDR_V, OFF_CTX, CTX_META_OFF,
                     OFF_FLAG, OFF_EP_INV, OFF_P_1, OFF_ALPHA_1, False,
                 )
         else:
@@ -1898,7 +1990,7 @@ class MuseGqaAttention(MimoGqaAttention):
                         out, partial_out, partial_lse, table_stride, splits,
                         row0, kv_head, split, p_self, row_splits, live_rows, thread, smem_base, s_work_base,
                         max_chunk_tokens, is_bf16, in_place_k_swiz, small_quant_sp,
-                        OFF_K, OFF_V, OFF_K_RAW, OFF_V_RAW, OFF_META, OFF_CTX, CTX_META_OFF,
+                        OFF_K, OFF_V, OFF_K_RAW, OFF_V_RAW, OFF_META, OFF_HDR_K, OFF_HDR_V, OFF_CTX, CTX_META_OFF,
                         OFF_FLAG, OFF_EP_INV, OFF_P_1, OFF_ALPHA_1, True,
                     )
                 cute.arch.sync_threads()
@@ -1923,7 +2015,7 @@ class FullAttention:
         per_row = self.max_splits > 1
         self.attn = MuseGqaAttention(heads=heads, kv_heads=kv_heads, tokens=1, window=0,
             paged=True, sink=False, direct=not per_row, softmax_scale=1.0, head=64, v_head=64,
-            scaled_records=kv_cache == "fp8", kv_int=kv_cache if kv_cache in GQA_INT_FORMATS else None,
+            scaled_records=kv_cache == "fp8", kv_int=kv_cache if kv_cache in GQA_ALL_INT_FORMATS else None,
             per_row_splits=per_row, split_chunk=split_chunk if per_row else 0,
             split_cap=self.max_splits if per_row else 0)
         self.merge = (MimoRowSplitMerge(heads=heads, v_head=64, split_chunk=split_chunk, split_cap=self.max_splits)
@@ -2063,19 +2155,50 @@ def _record_bytes(kv_heads, kind, kv_cache):
         return kv_heads * 256
     if kv_cache == "fp8":
         return kv_heads * 136
-    if kv_cache not in GQA_INT_FORMATS:
+    if kv_cache in ("i4mr", "i8:i4mr"):
         raise ValueError(
-            f"Muse does not support integer KV format {kv_cache!r}; supported: {GQA_INT_FORMATS}"
+            f"rotated BMS KV format {kv_cache!r} (+RHT_128) is not supported for Muse head_dim=64"
+        )
+    if kv_cache not in GQA_ALL_INT_FORMATS:
+        raise ValueError(
+            f"Muse does not support integer KV format {kv_cache!r}; supported: {GQA_ALL_INT_FORMATS}"
         )
     return integer_record_layout(kv_heads, 64, 64, kv_cache, swa=kind == "swa").record_bytes
 
 
+def _page_stride_bytes(kv_heads, kind, kv_cache):
+    if kv_cache in GQA_BMS_FORMATS:
+        return integer_page_layout(
+            kv_heads, 64, 64, kv_cache, page_rows=KV_BMS_SEAL_ROWS, swa=kind == "swa"
+        ).page_stride_bytes
+    return KV_BMS_SEAL_ROWS * _record_bytes(kv_heads, kind, kv_cache)
+
+
 def _integer_geometry(kv_heads, kind, kv_cache):
-    if kv_cache not in GQA_INT_FORMATS:
+    if kv_cache in ("i4mr", "i8:i4mr"):
+        raise ValueError(
+            f"rotated BMS KV format {kv_cache!r} (+RHT_128) is not supported for Muse head_dim=64"
+        )
+    if kv_cache not in GQA_ALL_INT_FORMATS:
         return {}
     layout = integer_record_layout(kv_heads, 64, 64, kv_cache, swa=kind == "swa")
-    return dict(kv_layout_version=KV_INT_LAYOUT_VERSION, kv_group=64,
-                k_format=layout.k_fmt, v_format=layout.v_fmt)
+    out = dict(kv_layout_version=KV_INT_LAYOUT_VERSION, kv_group=64,
+               k_format=layout.k_fmt, v_format=layout.v_fmt)
+    if kv_cache in GQA_BMS_FORMATS:
+        page_layout = integer_page_layout(
+            kv_heads, 64, 64, kv_cache, page_rows=KV_BMS_SEAL_ROWS, swa=False
+        )
+        channels = integer_bms_channels(layout)
+        out.update(
+            bms_version=KV_BMS_PAGE_VERSION,
+            kv_bms_page_version=KV_BMS_PAGE_VERSION,
+            page_rows=KV_BMS_SEAL_ROWS,
+            header_bytes=page_layout.header_bytes,
+            page_stride_bytes=page_layout.page_stride_bytes,
+            staging_channels=channels,
+            staging_row_bytes=channels * 2,
+        )
+    return out
 
 
 def attention_scratch_bytes(heads=128, rows=1, max_splits=1):
@@ -2121,6 +2244,7 @@ def compile_attention_aot(*, heads=128, kind, route, max_rows=4096, ring_rows=61
             f"{kv_heads * max_splits}"
         )
     record_bytes = _record_bytes(kv_heads, kind, kv_cache)
+    is_bms = kv_cache in GQA_BMS_FORMATS
     dtype = torch.bfloat16 if kv_cache == "bf16" else torch.uint8
     q = Operand("q", torch.bfloat16, f"[rows,{heads},64]")
     positions = Operand("positions", torch.int64, "[rows]", align=8)
@@ -2132,7 +2256,12 @@ def compile_attention_aot(*, heads=128, kind, route, max_rows=4096, ring_rows=61
         inner = (FullDecode if route == "decode" else FullPrefill)(heads, kv_heads, kv_cache, max_splits,
                                                                    split_chunk)
         launch = _FullDecodeLive(inner) if live_rows else inner
-        operands = with_live_rows((q, Operand("kv_cache", dtype, f"[pages*64,{record}]", "inout"),
+        kv_shape = (
+            f"[pages,{_page_stride_bytes(kv_heads, kind, kv_cache)}]"
+            if is_bms
+            else f"[pages*64,{record}]"
+        )
+        operands = with_live_rows((q, Operand("kv_cache", dtype, kv_shape, "inout"),
                     positions, Operand("page_table", torch.int32, "[rows|1,table_stride]", align=4), out, scratch),
                     live_rows)
         scalars = (Scalar("rows"), Scalar("table_stride"))

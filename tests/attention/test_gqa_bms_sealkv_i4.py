@@ -1029,7 +1029,13 @@ def test_negative_bms_page_size_not_64_and_non_bms_consumers_refuse() -> None:
                 softmax_scale=1.0, kv_int=fmt,
             )
         with pytest.raises(ValueError):
-            _muse_attention._record_bytes(8, "full", fmt)
+            MimoGqaAttention(
+                heads=32, kv_heads=4, tokens=1, window=0, paged=True,
+                sink=True, direct=True, head=192, v_head=128,
+                softmax_scale=1.0, kv_int=fmt,
+            )
+        with pytest.raises(ValueError):
+            _muse_attention._record_bytes(8, "swa", fmt)
         with pytest.raises(ValueError):
             _PackInt(8, 128, fmt)
     for rot_fmt in ("i4mr", "i8:i4mr"):

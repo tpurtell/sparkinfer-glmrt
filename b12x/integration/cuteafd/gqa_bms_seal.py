@@ -115,7 +115,9 @@ def _resolve_gqa_bms_layout(
     k_dim: int | None,
     v_dim: int | None,
     kv_format: str,
-) -> tuple[GqaRecordLayout, BmsPageLayout, SealkvI4GqaHeaderLayout, int]:
+    staging_channels: int | None = None,
+    geometry_kv_format: str | None = None,
+) -> tuple[GqaRecordLayout, BmsPageLayout, SealkvI4GqaHeaderLayout, int, str]:
     if kv_format in ("i4mr", "i8:i4mr"):
         raise ValueError(
             f"rotated BMS KV format {kv_format!r} (+RHT_128) is not yet supported in GQA BMS AOT sealers"
@@ -124,6 +126,15 @@ def _resolve_gqa_bms_layout(
         raise ValueError(
             f"GQA BMS AOT sealer requires one of {GQA_BMS_FORMATS}, got {kv_format!r}"
         )
+    if geometry_kv_format is not None:
+        if geometry_kv_format in ("i4mr", "i8:i4mr"):
+            raise ValueError(
+                f"rotated BMS KV format {geometry_kv_format!r} (+RHT_128) is not yet supported in GQA BMS AOT sealers"
+            )
+        if geometry_kv_format not in GQA_BMS_FORMATS:
+            raise ValueError(
+                f"geometry_kv_format must be one of {GQA_BMS_FORMATS}, got {geometry_kv_format!r}"
+            )
     if type(kv_heads) is not int or kv_heads <= 0:
         raise ValueError(f"kv_heads must be a positive int, got {kv_heads!r}")
     if head_dim is not None:
@@ -153,12 +164,29 @@ def _resolve_gqa_bms_layout(
             )
         layout = gqa_record_layout(kv_heads, resolved_k_dim, 0, "i4m")
     else:
+        if geometry_kv_format is not None and geometry_kv_format != kv_format:
+            raise ValueError(
+                f"geometry_kv_format={geometry_kv_format!r} must match kv_format={kv_format!r} "
+                "for combined K+V layouts (v_dim > 0)"
+            )
         layout = integer_record_layout(kv_heads, resolved_k_dim, resolved_v_dim, kv_format)
 
     page_layout = gqa_bms_page_layout(layout, page_rows=KV_BMS_SEAL_ROWS)
     hdr_layout = sealkv_i4_gqa_header_layout(layout)
-    channels = integer_bms_channels(layout)
-    return layout, page_layout, hdr_layout, channels
+    plane_channels = integer_bms_channels(layout)
+    if staging_channels is None:
+        resolved_channels = plane_channels
+    else:
+        if isinstance(staging_channels, bool) or not isinstance(staging_channels, int):
+            raise ValueError(f"staging_channels must be an int, got {staging_channels!r}")
+        if staging_channels < plane_channels or staging_channels % 8 != 0:
+            raise ValueError(
+                f"staging_channels must be >= {plane_channels} and a multiple of 8 BF16 elements "
+                f"(16-byte aligned), got {staging_channels}"
+            )
+        resolved_channels = staging_channels
+    resolved_geo_fmt = kv_format if geometry_kv_format is None else geometry_kv_format
+    return layout, page_layout, hdr_layout, resolved_channels, resolved_geo_fmt
 
 
 class _GqaBmsSealStagingAot:
@@ -481,6 +509,8 @@ def compile_gqa_bms_seal_aot(
     k_dim: int | None = None,
     v_dim: int | None = None,
     kv_format: str = "i4m",
+    staging_channels: int | None = None,
+    geometry_kv_format: str | None = None,
     name: str = "gqa_bms_seal",
 ) -> AotProgram:
     """Compile an AOT 64-token GQA BMS page sealer reading from open-page BF16 staging.
@@ -495,9 +525,16 @@ def compile_gqa_bms_seal_aot(
         num_pages            int64 page capacity of kv_cache (bounds check: 0 <= page_id < num_pages)
         count                int32 runtime number of pages to seal (0 is a safe no-op)
     """
-    layout, page_layout, _, channels = _resolve_gqa_bms_layout(
-        kv_heads=kv_heads, head_dim=head_dim, k_dim=k_dim, v_dim=v_dim, kv_format=kv_format
+    layout, page_layout, _, channels, geo_fmt = _resolve_gqa_bms_layout(
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        k_dim=k_dim,
+        v_dim=v_dim,
+        kv_format=kv_format,
+        staging_channels=staging_channels,
+        geometry_kv_format=geometry_kv_format,
     )
+    plane_channels = integer_bms_channels(layout)
     kernel = _GqaBmsSealStagingAot(layout, page_layout, channels)
     return compile_program(
         kernel,
@@ -525,8 +562,8 @@ def compile_gqa_bms_seal_aot(
             layout.v_dim,
             layout.k_fmt,
             layout.v_fmt,
-        ),
-        geometry=_bms_geometry_dict(layout, page_layout, channels, kv_format, "staging"),
+        ) + ((channels,) if channels != plane_channels else ()),
+        geometry=_bms_geometry_dict(layout, page_layout, channels, geo_fmt, "staging"),
         validate_scalars=_validate_staging_seal_scalars,
     )
 
@@ -541,6 +578,8 @@ def compile_gqa_bms_seal_from_launch_rows_aot(
     k_dim: int | None = None,
     v_dim: int | None = None,
     kv_format: str = "i4m",
+    staging_channels: int | None = None,
+    geometry_kv_format: str | None = None,
     name: str = "gqa_bms_seal_from_launch_rows",
 ) -> AotProgram:
     """Compile an AOT 64-token GQA BMS prefill sealer reading from packed ``BmsLaunchRows``.
@@ -559,9 +598,16 @@ def compile_gqa_bms_seal_from_launch_rows_aot(
         num_pages            int64 page capacity of kv_cache (bounds check: 0 <= page_id < num_pages)
         count                int32 runtime number of pages to seal (0 is a safe no-op)
     """
-    layout, page_layout, _, channels = _resolve_gqa_bms_layout(
-        kv_heads=kv_heads, head_dim=head_dim, k_dim=k_dim, v_dim=v_dim, kv_format=kv_format
+    layout, page_layout, _, channels, geo_fmt = _resolve_gqa_bms_layout(
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        k_dim=k_dim,
+        v_dim=v_dim,
+        kv_format=kv_format,
+        staging_channels=staging_channels,
+        geometry_kv_format=geometry_kv_format,
     )
+    plane_channels = integer_bms_channels(layout)
     kernel = _GqaBmsSealFromLaunchRowsAot(layout, page_layout, channels)
     return compile_program(
         kernel,
@@ -584,8 +630,8 @@ def compile_gqa_bms_seal_from_launch_rows_aot(
             layout.v_dim,
             layout.k_fmt,
             layout.v_fmt,
-        ),
-        geometry=_bms_geometry_dict(layout, page_layout, channels, kv_format, "launch_rows"),
+        ) + ((channels,) if channels != plane_channels else ()),
+        geometry=_bms_geometry_dict(layout, page_layout, channels, geo_fmt, "launch_rows"),
         validate_scalars=_validate_direct_seal_scalars,
     )
 
@@ -604,7 +650,7 @@ def compile_gqa_bms_seal_from_kv_aot(
     Produces byte-identical pages to :func:`compile_gqa_bms_seal_aot` and
     :func:`compile_gqa_bms_seal_from_launch_rows_aot` (RFC #402 G2).
     """
-    layout, page_layout, hdr_layout, channels = _resolve_gqa_bms_layout(
+    layout, page_layout, hdr_layout, channels, _ = _resolve_gqa_bms_layout(
         kv_heads=kv_heads, head_dim=head_dim, k_dim=k_dim, v_dim=v_dim, kv_format=kv_format
     )
     k_is_bms = hdr_layout.k_plane is not None
@@ -668,7 +714,7 @@ def compile_gqa_bms_open_pack_aot(
     (``physical_slots[row] // 64``). The runtime must split any page-crossing chunk at the 64-token
     boundary and seal the completed page before reusing that staging slot for the next page.
     """
-    layout, page_layout, _, channels = _resolve_gqa_bms_layout(
+    layout, page_layout, _, channels, _ = _resolve_gqa_bms_layout(
         kv_heads=kv_heads, head_dim=head_dim, k_dim=k_dim, v_dim=v_dim, kv_format=kv_format
     )
     if layout.v_dim > 0:

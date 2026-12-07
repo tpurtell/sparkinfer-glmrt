@@ -138,7 +138,12 @@ from b12x.attention._shared.kv_int_quant import (
 from ._common import MIMO_V2_FLASH, MiMoGeometry, Operand, Scalar, compile_program
 from ._glm_kernels import glm_projection
 from ._live_rows import with_live_rows
-from .gqa_bms_seal import validate_launch_rows_stride, validate_staging_slot_stride
+from .gqa_bms_seal import (
+    compile_gqa_bms_seal_aot,
+    compile_gqa_bms_seal_from_launch_rows_aot,
+    validate_launch_rows_stride,
+    validate_staging_slot_stride,
+)
 from .glmf import FP8_ROWS, _Fp8Switch, _HeadFp8, _HeadFp8Live, fp8_ops
 from ._mimo_kernels import (
     MAX_SPLITS, MimoGqaAttention, MimoKvWiden, MimoQkvRope, MimoRingCommit, MimoSplitMerge, fp8_record_bytes, fp8_scale_counts,
@@ -154,11 +159,14 @@ __all__ = [
     "KV_FP8_GROUP",
     "attention_scratch_bytes",
     "compile_mimo_attention_aot",
+    "compile_mimo_bms_seal_aot",
+    "compile_mimo_bms_seal_from_aot",
     "compile_mimo_head_fp8_aot",
     "compile_mimo_o_aot",
     "compile_mimo_producer_aot",
     "compile_mimo_qkv_projection_aot",
     "compile_mimo_qkv_post_aot",
+    "mimo_bms_seal_programs",
     "page_stride_bytes",
     "producer_scratch_bytes",
     "prefill_tokens",
@@ -1206,6 +1214,78 @@ def compile_mimo_o_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, max_rows: int, fp8: b
         geometry={"hidden": h, "width": w, "max_rows": max_rows, "fp8_weights": fp8,
                   **({"live_rows": True} if live_rows else {})}, doc=__doc__,
     )
+
+
+def _mimo_seal_prefix(g: MiMoGeometry, prefix: str | None) -> str:
+    if prefix is not None:
+        return prefix
+    if g.name == "mimo_v2_pro" or g.hidden == 6144:
+        return "mimop" if g.full_kv_heads == 8 else ("mimop2" if g.full_kv_heads == 4 else "mimo")
+    return "mimof" if g.full_kv_heads == 4 else ("mimof2" if g.full_kv_heads == 2 else "mimo")
+
+
+def compile_mimo_bms_seal_aot(
+    g: MiMoGeometry = MIMO_V2_FLASH,
+    *,
+    kv: str = "i4m",
+    from_launch_rows: bool = False,
+    prefix: str | None = None,
+    name: str | None = None,
+):
+    """Compile a MiMo-V2 full-attention BMS page sealer (``mimo{f,p}[2]_bms_seal[_from]_kv_*``).
+
+    Delegates directly to :mod:`b12x.integration.cuteafd.gqa_bms_seal` (and #403's shared
+    ``_GqaBmsSealKernel``) for unequal K/V head dims (``k_dim=192``, ``v_dim=128``).
+    """
+    _check_kv(kv, "full")
+    if kv not in GQA_BMS_FORMATS:
+        raise ValueError(f"MiMo BMS sealer requires one of {GQA_BMS_FORMATS}, got {kv!r}")
+    if g.page_rows != KV_BMS_SEAL_ROWS:
+        raise ValueError(
+            f"MiMo BMS sealer requires page_rows == {KV_BMS_SEAL_ROWS}, got {g.page_rows}"
+        )
+    fam = _mimo_seal_prefix(g, prefix)
+    suffix = "_kv_" + kv.replace(":", "_")
+    stem = f"{fam}_bms_seal_from" if from_launch_rows else f"{fam}_bms_seal"
+    resolved_name = f"{stem}{suffix}" if name is None else name
+    compiler = compile_gqa_bms_seal_from_launch_rows_aot if from_launch_rows else compile_gqa_bms_seal_aot
+    return compiler(
+        kv_heads=g.full_kv_heads,
+        k_dim=g.qk_head_dim,
+        v_dim=g.v_head_dim,
+        kv_format=kv,
+        name=resolved_name,
+    )
+
+
+def compile_mimo_bms_seal_from_aot(
+    g: MiMoGeometry = MIMO_V2_FLASH,
+    *,
+    kv: str = "i4m",
+    prefix: str | None = None,
+    name: str | None = None,
+):
+    """Compile the MiMo-V2 ``BmsLaunchRows`` prefill sealer (``mimo{f,p}[2]_bms_seal_from_kv_*``)."""
+    return compile_mimo_bms_seal_aot(
+        g, kv=kv, from_launch_rows=True, prefix=prefix, name=name
+    )
+
+
+def mimo_bms_seal_programs(g: MiMoGeometry = MIMO_V2_FLASH, *, prefix: str | None = None) -> dict:
+    """Opt-in MiMo-V2 full-attention BMS seal program builders keyed by canonical export name."""
+    from functools import partial
+
+    fam = _mimo_seal_prefix(g, prefix)
+    out = {}
+    for kv in ("i4m", "i8:i4m"):
+        suffix = "_kv_" + kv.replace(":", "_")
+        out[f"{fam}_bms_seal{suffix}"] = partial(
+            compile_mimo_bms_seal_aot, g, kv=kv, from_launch_rows=False, prefix=fam
+        )
+        out[f"{fam}_bms_seal_from{suffix}"] = partial(
+            compile_mimo_bms_seal_aot, g, kv=kv, from_launch_rows=True, prefix=fam
+        )
+    return out
 
 
 def compile_mimo_head_fp8_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, live_rows: bool = False):

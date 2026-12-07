@@ -55,19 +55,40 @@ class _Attention:
         self.rows, self.batch, self.mode = max_rows, max_batch, mode
         from .pointwise import fp8_kv_plane_bytes
         self.query_heads, self.kv_heads = query_heads, kv_heads
-        from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS
-        from b12x.attention._shared.kv_int_quant import gqa_record_layout
+        from b12x.attention._shared.gqa_int_cache import GQA_ALL_INT_FORMATS, GQA_BMS_FORMATS
+        from b12x.attention._shared.kv_int_quant import (
+            KV_BMS_SEAL_ROWS, gqa_bms_page_layout, gqa_record_layout,
+        )
+        if kv_format in ("i4mr", "i8:i4mr"):
+            raise ValueError(
+                f"rotated BMS KV format {kv_format!r} (+RHT_128) is not yet supported in MiniMax attention"
+            )
         self.kv_format = kv_format
+        self.is_bms = kv_format in GQA_BMS_FORMATS
         self.int_layouts = None
+        self.key_header_bytes = 0
+        self.value_header_bytes = 0
         if kv_format == "fp8":
             self.record_bytes = self.value_record_bytes = fp8_kv_plane_bytes(kv_heads, 128)
+            self.key_page_stride_bytes = self.value_page_stride_bytes = 64 * self.record_bytes
         elif kv_format == "bf16":
             self.record_bytes = self.value_record_bytes = kv_heads * 256
-        elif kv_format in GQA_INT_FORMATS:
+            self.key_page_stride_bytes = self.value_page_stride_bytes = 64 * self.record_bytes
+        elif kv_format in GQA_ALL_INT_FORMATS:
             kfmt, _, vfmt = kv_format.partition(":")
             self.int_layouts = (gqa_record_layout(kv_heads, 128, 0, kfmt),
                                 gqa_record_layout(kv_heads, 128, 0, vfmt or kfmt))
             self.record_bytes, self.value_record_bytes = (l.record_bytes for l in self.int_layouts)
+            if self.is_bms:
+                k_page = gqa_bms_page_layout(self.int_layouts[0], page_rows=KV_BMS_SEAL_ROWS)
+                v_page = gqa_bms_page_layout(self.int_layouts[1], page_rows=KV_BMS_SEAL_ROWS)
+                self.key_page_stride_bytes = k_page.page_stride_bytes
+                self.value_page_stride_bytes = v_page.page_stride_bytes
+                self.key_header_bytes = k_page.header_bytes
+                self.value_header_bytes = v_page.header_bytes
+            else:
+                self.key_page_stride_bytes = 64 * self.record_bytes
+                self.value_page_stride_bytes = 64 * self.value_record_bytes
         else:
             raise ValueError(f"unsupported MiniMax KV format {kv_format!r}")
         bf16 = kv_format == "bf16"
@@ -138,9 +159,9 @@ class _Attention:
             # Logical head shape over physical record bases. The tile loader owns
             # head/payload/metadata addressing, hence the zero head stride.
             kl = cute.make_layout((Int32(pool_pages), 64, self.kv_heads, 128),
-                                  stride=(64 * self.record_bytes, self.record_bytes, 0, 1))
+                                  stride=(self.key_page_stride_bytes, self.record_bytes, 0, 1))
             vl = cute.make_layout((Int32(pool_pages), 64, self.kv_heads, 128),
-                                  stride=(64 * self.value_record_bytes, self.value_record_bytes, 0, 1))
+                                  stride=(self.value_page_stride_bytes, self.value_record_bytes, 0, 1))
             k = cute.recast_tensor(cute.make_tensor(key_cache, kl), cutlass.Uint8)
             v = cute.recast_tensor(cute.make_tensor(value_cache, vl), cutlass.Uint8)
         elif const_expr(self.kv_format == "bf16"):
@@ -201,9 +222,9 @@ class _Attention:
             # Logical head shape over physical record bases. The tile loader owns
             # head/payload/metadata addressing, hence the zero head stride.
             kl = cute.make_layout((Int32(pool_pages), 64, self.kv_heads, 128),
-                                  stride=(64 * self.record_bytes, self.record_bytes, 0, 1))
+                                  stride=(self.key_page_stride_bytes, self.record_bytes, 0, 1))
             vl = cute.make_layout((Int32(pool_pages), 64, self.kv_heads, 128),
-                                  stride=(64 * self.value_record_bytes, self.value_record_bytes, 0, 1))
+                                  stride=(self.value_page_stride_bytes, self.value_record_bytes, 0, 1))
             k = cute.recast_tensor(cute.make_tensor(key_cache, kl), cutlass.Uint8)
             v = cute.recast_tensor(cute.make_tensor(value_cache, vl), cutlass.Uint8)
         elif const_expr(self.kv_format == "bf16"):
@@ -341,9 +362,13 @@ def compile_minimax_attention_aot(*, max_rows, max_batch, mode="decode", query_h
     _validate_live_rows(live_rows)
     if live_rows and mode != "decode":
         raise ValueError("live_rows is supported only for mode='decode'")
+    from b12x.attention._shared.gqa_int_cache import GQA_BMS_FORMATS
+    from b12x.attention._shared.kv_int_quant import KV_BMS_PAGE_VERSION
+
     launch = _Attention(int(max_rows), int(max_batch), mode, query_heads, kv_heads, kv_format)
     legacy = kv_format == "fp8"
     bf16 = kv_format == "bf16"
+    is_bms = kv_format in GQA_BMS_FORMATS
     if legacy:
         record_bytes = value_bytes = (kv_heads * 132 + 15) // 16 * 16
     elif bf16:
@@ -351,10 +376,14 @@ def compile_minimax_attention_aot(*, max_rows, max_batch, mode="decode", query_h
     else:
         record_bytes, value_bytes = launch.record_bytes, launch.value_record_bytes
     cache_dtype = torch.bfloat16 if bf16 else torch.uint8
-    key_shape = (f"[pool_pages,64,{kv_heads},128]" if bf16 else
-                 f"[pool_pages,64,{record_bytes}]" + (" scaled E4M3 records" if legacy else ""))
-    value_shape = (f"[pool_pages,64,{kv_heads},128]" if bf16 else
-                   f"[pool_pages,64,{value_bytes}]" + (" scaled E4M3 records" if legacy else ""))
+    if is_bms:
+        key_shape = f"[pool_pages,{launch.key_page_stride_bytes}] BMS pages"
+        value_shape = f"[pool_pages,{launch.value_page_stride_bytes}] BMS pages"
+    else:
+        key_shape = (f"[pool_pages,64,{kv_heads},128]" if bf16 else
+                     f"[pool_pages,64,{record_bytes}]" + (" scaled E4M3 records" if legacy else ""))
+        value_shape = (f"[pool_pages,64,{kv_heads},128]" if bf16 else
+                       f"[pool_pages,64,{value_bytes}]" + (" scaled E4M3 records" if legacy else ""))
     operands = (
         Operand("query", torch.bfloat16, f"[rows,{query_heads},128]"),
         Operand("key_cache", cache_dtype, key_shape),
@@ -367,6 +396,18 @@ def compile_minimax_attention_aot(*, max_rows, max_batch, mode="decode", query_h
         Operand("lse", torch.float32, f"[rows,{query_heads}] base-2", "out"),
         Operand("scratch", torch.uint8, f"[{launch.nbytes}]", "scratch"))
     nbytes = launch.nbytes
+    bms_geometry = (
+        dict(
+            key_header_bytes=launch.key_header_bytes,
+            value_header_bytes=launch.value_header_bytes,
+            key_page_stride_bytes=launch.key_page_stride_bytes,
+            value_page_stride_bytes=launch.value_page_stride_bytes,
+            bms_version=KV_BMS_PAGE_VERSION,
+            kv_bms_page_version=KV_BMS_PAGE_VERSION,
+        )
+        if is_bms
+        else {}
+    )
     if live_rows:
         launch = _AttentionLive(launch)
         operands = with_live_rows(operands, True)
@@ -381,4 +422,5 @@ def compile_minimax_attention_aot(*, max_rows, max_batch, mode="decode", query_h
                       record_bytes=record_bytes,
                       **(dict(scale_offset=64 * kv_heads * 128, scale_stride=record_bytes - kv_heads * 128)
                          if legacy else dict(kv_format=kv_format, value_record_bytes=value_bytes)),
+                      **bms_geometry,
                       **({"live_rows": True} if live_rows else {})), doc=__doc__)

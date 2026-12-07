@@ -16,13 +16,24 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import cvt_f32x4_to_e4m3x4, div_rn_f32, ld_global_nc_v2_u32
 from b12x.attention._shared.gqa_int_cache import (
-    GQA_INT_FORMATS, integer_record_layout, store_int_head_strided32, zero_record_pad,
+    GQA_ALL_INT_FORMATS, GQA_BMS_FORMATS, GQA_INT_FORMATS,
+    integer_bms_channels, integer_page_layout, integer_record_layout,
+    store_bms_open_head_strided32, store_int_head_strided32, zero_record_pad,
+)
+from b12x.attention._shared.kv_int_quant import (
+    KV_BMS_SEAL_ROWS, is_bms_fmt, zero_bms_page_headers,
 )
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _bf16, _fp8_scale, _warp_sum, _warp_max
 from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from ._qwen4_kernels import _sigmoid
+from .gqa_bms_seal import (
+    compile_gqa_bms_seal_aot,
+    compile_gqa_bms_seal_from_launch_rows_aot,
+    validate_launch_rows_stride,
+    validate_staging_slot_stride,
+)
 from .pointwise import _add, _mul, _sqrt_rn, _view
 
 
@@ -1065,10 +1076,199 @@ class HeadNorm:
 
 
 class KvRecordNorm:
+    """Muse QK-norm KV record writer (BF16, FP8, K1 int, or Design B BMS ``sealkv_i4``).
+
+    BMS open-page writer (``kv_cache in ("i4m", "i8:i4m")``, ``rotary=False``, 64-row pages):
+    addresses ``dst`` in strict ``Int64`` via ``(slot // 64) * page_stride_bytes + (slot % 64)
+    * record_bytes``, zeros the 4 ``sealkv_i4`` page headers on ``slot % 64 == 0`` (head 0 CTA
+    only, zero cross-CTA races), writes K1-identical open-page records via
+    ``store_bms_open_head_strided32``, and mirrors post-norm BF16 BMS channels (``[K | V]`` for
+    ``i4m``, ``[V]`` for ``i8:i4m``) into persistent open-page ``staging`` (when
+    ``staging_slots[row] >= 0``, zero deref when ``< 0``) and reusable per-launch ``launch_rows``
+    (when ``launch_rows_stride > 0``, zero deref on decode when ``launch_rows_stride == 0``).
+
+    Precondition (I1): a single launch must never write tokens from two distinct 64-token pages
+    to the same persistent ``staging_slot >= 0`` before sealing; callers must split page-crossing
+    decode/replay/prefill chunks and seal between chunks, setting ``staging_slots[row] = -1`` for
+    complete interior prefill pages sealed from ``launch_rows``.
+    """
+
     def __init__(self, heads, rotary, kv_cache="bf16"):
+        if kv_cache in ("i4mr", "i8:i4mr"):
+            raise ValueError(
+                f"rotated BMS KV format {kv_cache!r} (+RHT_128) is not supported for Muse head_dim=64"
+            )
+        if rotary and kv_cache in GQA_BMS_FORMATS:
+            raise ValueError(f"Muse SWA (rotary=True) does not support BMS format {kv_cache!r}")
         self.heads, self.rotary, self.fp8 = heads, rotary, kv_cache == "fp8"
+        self.is_bms = kv_cache in GQA_BMS_FORMATS
         self.int_layout = (integer_record_layout(heads, 64, 64, kv_cache, swa=rotary)
-                           if kv_cache in GQA_INT_FORMATS else None)
+                           if kv_cache in GQA_ALL_INT_FORMATS else None)
+        if self.is_bms:
+            self.page_layout = integer_page_layout(
+                heads, 64, 64, kv_cache, page_rows=KV_BMS_SEAL_ROWS, swa=False
+            )
+            self.page_stride_bytes = self.page_layout.page_stride_bytes
+            self.k_is_bms = is_bms_fmt(self.int_layout.k_fmt)
+            self.v_is_bms = is_bms_fmt(self.int_layout.v_fmt)
+            self.bms_channels = integer_bms_channels(self.int_layout)
+            self.k_stage_bytes = (heads * 64 * 2) if self.k_is_bms else 0
+            self.v_stage_bytes = (heads * 64 * 2) if self.v_is_bms else 0
+            self.stage_row_bytes = self.k_stage_bytes + self.v_stage_bytes
+        else:
+            self.page_layout = None
+            self.page_stride_bytes = 0
+            self.k_is_bms = False
+            self.v_is_bms = False
+            self.bms_channels = 0
+            self.k_stage_bytes = 0
+            self.v_stage_bytes = 0
+            self.stage_row_bytes = 0
+
+    @cute.jit
+    def _write_bms_row_head(
+        self,
+        k_raw: cute.Tensor,
+        v: cute.Tensor,
+        slots: cute.Tensor,
+        destination: cute.Pointer,
+        staging: cute.Pointer,
+        staging_slots: cute.Tensor,
+        launch_rows: cute.Pointer,
+        staging_slot_stride: Int64,
+        launch_rows_stride: Int64,
+        row: Int64,
+        head: Int64,
+        lane: Int64,
+        vals: cute.Tensor,
+    ):
+        slot = Int64(slots[row])
+        if slot >= Int64(0):
+            base = (row * Int64(self.heads) + head) * Int64(64)
+            a, b = Float32(k_raw[base + lane]), Float32(k_raw[base + lane + Int64(32)])
+            squares = Float32(0.0)
+            if lane < Int64(16):
+                for j in cutlass.range_constexpr(4):
+                    value = Float32(k_raw[base + lane * Int64(4) + Int64(j)])
+                    squares = _add(squares, _mul(value, value))
+            squares = _warp_sum(squares)
+            inv = div_rn_f32(Float32(1.0), _sqrt_rn(_add(_mul(squares, Float32(1.0 / 64)), Float32(1e-5))))
+            a, b = _bf16(_mul(a, inv)), _bf16(_mul(b, inv))
+            page_id = slot // Int64(KV_BMS_SEAL_ROWS)
+            in_page = slot - page_id * Int64(KV_BMS_SEAL_ROWS)
+            page_base = Int64(destination.toint()) + page_id * Int64(self.page_stride_bytes)
+            record = page_base + in_page * Int64(self.int_layout.record_bytes)
+            vals[0], vals[1] = a, b
+            store_bms_open_head_strided32(vals, record, Int32(head), Int32(lane), self.int_layout, True)
+            va = Float32(v[base + lane])
+            vb = Float32(v[base + lane + Int64(32)])
+            vals[0], vals[1] = va, vb
+            store_bms_open_head_strided32(vals, record, Int32(head), Int32(lane), self.int_layout, False)
+            if head == Int64(0):
+                zero_record_pad(record, Int32(lane), self.int_layout)
+                if in_page == Int64(0):
+                    zero_bms_page_headers(
+                        page_base,
+                        self.page_layout.headers_offset,
+                        self.page_layout.headers_per_page * self.page_layout.header_bytes,
+                        Int32(lane),
+                        32,
+                    )
+            stage_slot = Int64(staging_slots[row])
+            stage_valid = stage_slot >= Int64(0)
+            stage_row = (
+                Int64(staging.toint())
+                + stage_slot * (staging_slot_stride * Int64(2))
+                + in_page * Int64(self.stage_row_bytes)
+            )
+            launch_valid = launch_rows_stride > Int64(0)
+            launch_row = Int64(launch_rows.toint()) + row * (launch_rows_stride * Int64(2))
+            if cutlass.const_expr(self.k_is_bms):
+                if stage_valid:
+                    dst_sk = cute.make_tensor(
+                        cute.make_ptr(BFloat16, stage_row + head * Int64(64 * 2),
+                                      cute.AddressSpace.gmem, assumed_align=16),
+                        cute.make_layout((64,)),
+                    )
+                    dst_sk[Int32(lane)] = BFloat16(a)
+                    dst_sk[Int32(lane) + Int32(32)] = BFloat16(b)
+                if launch_valid:
+                    dst_lk = cute.make_tensor(
+                        cute.make_ptr(BFloat16, launch_row + head * Int64(64 * 2),
+                                      cute.AddressSpace.gmem, assumed_align=16),
+                        cute.make_layout((64,)),
+                    )
+                    dst_lk[Int32(lane)] = BFloat16(a)
+                    dst_lk[Int32(lane) + Int32(32)] = BFloat16(b)
+            if cutlass.const_expr(self.v_is_bms):
+                if stage_valid:
+                    dst_sv = cute.make_tensor(
+                        cute.make_ptr(BFloat16,
+                                      stage_row + Int64(self.k_stage_bytes) + head * Int64(64 * 2),
+                                      cute.AddressSpace.gmem, assumed_align=16),
+                        cute.make_layout((64,)),
+                    )
+                    dst_sv[Int32(lane)] = BFloat16(va)
+                    dst_sv[Int32(lane) + Int32(32)] = BFloat16(vb)
+                if launch_valid:
+                    dst_lv = cute.make_tensor(
+                        cute.make_ptr(BFloat16,
+                                      launch_row + Int64(self.k_stage_bytes) + head * Int64(64 * 2),
+                                      cute.AddressSpace.gmem, assumed_align=16),
+                        cute.make_layout((64,)),
+                    )
+                    dst_lv[Int32(lane)] = BFloat16(va)
+                    dst_lv[Int32(lane) + Int32(32)] = BFloat16(vb)
+
+    @cute.kernel
+    def bms_kernel(
+        self,
+        k_raw: cute.Pointer,
+        v: cute.Pointer,
+        slots: cute.Pointer,
+        dst: cute.Pointer,
+        staging: cute.Pointer,
+        staging_slots: cute.Pointer,
+        launch_rows: cute.Pointer,
+        staging_slot_stride: Int64,
+        launch_rows_stride: Int64,
+        rows: Int32 | None = None,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        if cutlass.const_expr(live_rows_ptr is None):
+            k_raw_t, v_t, slots_t, stage_slots_t = (
+                _view(p) for p in (k_raw, v, slots, staging_slots)
+            )
+            row, head = Int64(cute.arch.block_idx()[0]), Int64(cute.arch.block_idx()[1])
+            lane = Int64(cute.arch.thread_idx()[0])
+            vals = cute.make_rmem_tensor(cute.make_layout((2,)), Float32)
+            self._write_bms_row_head(
+                k_raw_t, v_t, slots_t, dst, staging, stage_slots_t, launch_rows,
+                staging_slot_stride, launch_rows_stride, row, head, lane, vals,
+            )
+        else:
+            live = load_live_rows(rows, live_rows_ptr)
+            if live <= Int32(0):
+                exit_thread()
+            active_work = live.to(Int64) * Int64(self.heads)
+            bid = Int64(cute.arch.block_idx()[0])
+            if bid >= active_work:
+                exit_thread()
+            stride = Int64(cute.arch.grid_dim()[0])
+            k_raw_t, v_t, slots_t, stage_slots_t = (
+                _view(p) for p in (k_raw, v, slots, staging_slots)
+            )
+            lane = Int64(cute.arch.thread_idx()[0])
+            vals = cute.make_rmem_tensor(cute.make_layout((2,)), Float32)
+            work_idx = bid
+            while work_idx < active_work:
+                row = work_idx // Int64(self.heads)
+                head = work_idx - row * Int64(self.heads)
+                self._write_bms_row_head(
+                    k_raw_t, v_t, slots_t, dst, staging, stage_slots_t, launch_rows,
+                    staging_slot_stride, launch_rows_stride, row, head, lane, vals,
+                )
+                work_idx += stride
 
     @cute.kernel
     def kernel(self, k_raw: cute.Pointer, v: cute.Pointer, positions: cute.Pointer,
@@ -1233,16 +1433,47 @@ class QkNormRope:
                 positions: cute.Pointer, cos: cute.Pointer, sin: cute.Pointer,
                 kv_slots: cute.Pointer, q: cute.Pointer, kv_dst: cute.Pointer,
                 rows: Int32, stream: cuda.CUstream,
-                live_rows_ptr: cute.Pointer | None = None):
-        if rows > Int32(0):
-            self.q._launch(q_raw, positions, cos, sin, q_raw, q, rows, stream, live_rows_ptr=live_rows_ptr)
-            if cutlass.const_expr(live_rows_ptr is None):
-                self.kv.kernel(k_raw, v, positions, cos, sin, kv_slots, kv_dst).launch(
-                    grid=(rows, self.kv.heads, 1), block=(32, 1, 1), stream=stream)
-            else:
-                kv_grid = Int32(min(Int64(rows) * Int64(self.kv.heads), Int64(POINTWISE_MAX_LIVE_CTAS)))
-                self.kv.kernel(k_raw, v, positions, cos, sin, kv_slots, kv_dst, rows, live_rows_ptr).launch(
-                    grid=(kv_grid, 1, 1), block=(32, 1, 1), stream=stream)
+                live_rows_ptr: cute.Pointer | None = None,
+                staging: cute.Pointer | None = None,
+                staging_slots: cute.Pointer | None = None,
+                launch_rows: cute.Pointer | None = None,
+                staging_slot_stride: Int64 | None = None,
+                launch_rows_stride: Int64 | None = None):
+        if cutlass.const_expr(self.kv.is_bms):
+            if cutlass.const_expr(
+                staging is None
+                or staging_slots is None
+                or launch_rows is None
+                or staging_slot_stride is None
+                or launch_rows_stride is None
+            ):
+                raise ValueError(
+                    "QkNormRope BMS requires staging, staging_slots, launch_rows, "
+                    "staging_slot_stride, and launch_rows_stride"
+                )
+            if rows > Int32(0):
+                self.q._launch(q_raw, positions, cos, sin, q_raw, q, rows, stream, live_rows_ptr=live_rows_ptr)
+                if cutlass.const_expr(live_rows_ptr is None):
+                    self.kv.bms_kernel(
+                        k_raw, v, kv_slots, kv_dst, staging, staging_slots, launch_rows,
+                        staging_slot_stride, launch_rows_stride,
+                    ).launch(grid=(rows, self.kv.heads, 1), block=(32, 1, 1), stream=stream)
+                else:
+                    kv_grid = Int32(min(Int64(rows) * Int64(self.kv.heads), Int64(POINTWISE_MAX_LIVE_CTAS)))
+                    self.kv.bms_kernel(
+                        k_raw, v, kv_slots, kv_dst, staging, staging_slots, launch_rows,
+                        staging_slot_stride, launch_rows_stride, rows, live_rows_ptr,
+                    ).launch(grid=(kv_grid, 1, 1), block=(32, 1, 1), stream=stream)
+        else:
+            if rows > Int32(0):
+                self.q._launch(q_raw, positions, cos, sin, q_raw, q, rows, stream, live_rows_ptr=live_rows_ptr)
+                if cutlass.const_expr(live_rows_ptr is None):
+                    self.kv.kernel(k_raw, v, positions, cos, sin, kv_slots, kv_dst).launch(
+                        grid=(rows, self.kv.heads, 1), block=(32, 1, 1), stream=stream)
+                else:
+                    kv_grid = Int32(min(Int64(rows) * Int64(self.kv.heads), Int64(POINTWISE_MAX_LIVE_CTAS)))
+                    self.kv.kernel(k_raw, v, positions, cos, sin, kv_slots, kv_dst, rows, live_rows_ptr).launch(
+                        grid=(kv_grid, 1, 1), block=(32, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, q_raw: cute.Pointer, k_raw: cute.Pointer, v: cute.Pointer,
@@ -1265,22 +1496,106 @@ class _QkNormRopeLive:
                            rows, stream, live_rows_ptr=live_rows_ptr)
 
 
+class _QkNormRopeBms:
+    def __init__(self, inner: QkNormRope):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q_raw: cute.Pointer, k_raw: cute.Pointer, v: cute.Pointer,
+                 positions: cute.Pointer, cos: cute.Pointer, sin: cute.Pointer,
+                 kv_slots: cute.Pointer, q: cute.Pointer, kv_dst: cute.Pointer,
+                 staging: cute.Pointer, staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 rows: Int32, staging_slot_stride: Int64, launch_rows_stride: Int64,
+                 stream: cuda.CUstream):
+        self.inner._launch(
+            q_raw, k_raw, v, positions, cos, sin, kv_slots, q, kv_dst, rows, stream,
+            staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+            staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride,
+        )
+
+
+class _QkNormRopeBmsLive:
+    def __init__(self, inner: QkNormRope):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q_raw: cute.Pointer, k_raw: cute.Pointer, v: cute.Pointer,
+                 positions: cute.Pointer, cos: cute.Pointer, sin: cute.Pointer,
+                 kv_slots: cute.Pointer, q: cute.Pointer, kv_dst: cute.Pointer,
+                 staging: cute.Pointer, staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, staging_slot_stride: Int64,
+                 launch_rows_stride: Int64, stream: cuda.CUstream):
+        self.inner._launch(
+            q_raw, k_raw, v, positions, cos, sin, kv_slots, q, kv_dst, rows, stream,
+            live_rows_ptr=live_rows_ptr, staging=staging, staging_slots=staging_slots,
+            launch_rows=launch_rows, staging_slot_stride=staging_slot_stride,
+            launch_rows_stride=launch_rows_stride,
+        )
+
+
 def _heads(heads):
     if heads not in (64, 128):
         raise ValueError("Muse query heads must be 128 (whole) or 64 (TP2)")
     return heads, heads // 8
 
 
+def _muse_bms_scalar_validator(channels: int):
+    def _validate(vals) -> None:
+        slot_stride, launch_stride = vals[-2], vals[-1]
+        validate_staging_slot_stride(slot_stride)
+        validate_launch_rows_stride(launch_stride, min_channels=channels)
+
+    return _validate
+
+
 def compile_qk_norm_rope_aot(*, heads=128, kind="swa", kv_cache="bf16", live_rows: bool = False):
+    """Compile Muse QK-norm (+RoPE for SWA) KV writer.
+
+    For BMS full layers (``kv_cache in ("i4m", "i8:i4m")``), appends Option (a)
+    ``BmsLaunchRows`` operands (``staging``, ``staging_slots``, ``launch_rows``) and scalars
+    (``staging_slot_stride``, ``launch_rows_stride``). Precondition (I1): a single launch must
+    never write two distinct 64-token pages to the same persistent ``staging_slot >= 0`` before
+    sealing.
+    """
     _validate_live_rows(live_rows)
     heads, kv_heads = _heads(heads)
     if kind not in ("swa", "full"):
         raise ValueError("Muse attention kind must be swa or full")
-    from ._muse_attention import _record_bytes, _integer_geometry
+    from ._muse_attention import _record_bytes, _page_stride_bytes, _integer_geometry
 
     record = _record_bytes(kv_heads, kind, kv_cache)
+    is_bms = kv_cache in GQA_BMS_FORMATS
     inner = QkNormRope(heads, kv_heads, kind == "swa", kv_cache)
-    launch = _QkNormRopeLive(inner) if live_rows else inner
+    if is_bms:
+        channels = inner.kv.bms_channels
+        page_stride = _page_stride_bytes(kv_heads, kind, kv_cache)
+        launch = _QkNormRopeBmsLive(inner) if live_rows else _QkNormRopeBms(inner)
+        kv_dst_shape = f"[pages,{page_stride}]"
+        bms_operands = (
+            Operand("staging", torch.bfloat16, f"[staging_slots,{KV_BMS_SEAL_ROWS},{channels}]", "inout"),
+            Operand("staging_slots", torch.int32, "[rows]", align=4),
+            Operand(
+                "launch_rows", torch.bfloat16, f"[rows,{channels}]", "out",
+                note="per-launch BF16 BMS rows [rows, C] for prefill sealing; ignored when launch_rows_stride == 0",
+            ),
+        )
+        scalars = (
+            Scalar("rows"),
+            Scalar("staging_slot_stride", "int64", "BF16 elements between staging slots (non-negative multiple of 8)"),
+            Scalar(
+                "launch_rows_stride", "int64",
+                f"BF16 elements between launch_rows rows (0 disables writes on decode; exactly {channels} on prefill)",
+            ),
+        )
+        key = (heads, kind, kv_cache, "bms_sealkv_i4_v2_launch_rows") + (("live_rows",) if live_rows else ())
+        validate_scalars = _muse_bms_scalar_validator(channels)
+    else:
+        launch = _QkNormRopeLive(inner) if live_rows else inner
+        kv_dst_shape = f"[records,{record // 2 if kv_cache == 'bf16' else record}]"
+        bms_operands = ()
+        scalars = (Scalar("rows"),)
+        key = (heads, kind, kv_cache) + (("live_rows",) if live_rows else ())
+        validate_scalars = None
     return compile_program(launch,
         name="muse_qk_norm_rope_swa" if kind == "swa" else "muse_qk_norm_nope_full",
         operands=with_live_rows((
@@ -1292,11 +1607,76 @@ def compile_qk_norm_rope_aot(*, heads=128, kind="swa", kv_cache="bf16", live_row
             Operand("kv_slots", torch.int64, "[rows]", align=8),
             Operand("q", torch.bfloat16, f"[rows,{heads},64]", "out"),
             Operand("kv_dst", torch.bfloat16 if kv_cache == "bf16" else torch.uint8,
-                    f"[records,{record // 2 if kv_cache == 'bf16' else record}]", "inout")), live_rows),
-        scalars=(Scalar("rows"),), key=(heads, kind, kv_cache) + (("live_rows",) if live_rows else ()),
+                    kv_dst_shape, "inout"),
+            *bms_operands), live_rows),
+        scalars=scalars, key=key,
         geometry=dict(heads=heads, kv_heads=kv_heads, kind=kind, kv_cache=kv_cache, record_bytes=record,
                       **_integer_geometry(kv_heads, kind, kv_cache),
-                      **({"live_rows": True} if live_rows else {})))
+                      **({"live_rows": True} if live_rows else {})),
+        **({"validate_scalars": validate_scalars} if validate_scalars is not None else {}))
+
+
+def compile_muse_bms_seal_aot(
+    *,
+    heads: int = 128,
+    kv_format: str = "i4m",
+    from_launch_rows: bool = False,
+    name: str | None = None,
+):
+    """Compile a Muse Spark BMS page sealer (``muse[2]_bms_seal[_from]_kv_{i4m,i8_i4m}``).
+
+    Delegates directly to :mod:`b12x.integration.cuteafd.gqa_bms_seal` (and #403's shared
+    ``_GqaBmsSealKernel``) for ``head_dim=64`` combined K+V pages. Rotated ``+RHT_128`` formats
+    are refused (head_dim=64 is not a multiple of 128).
+    """
+    _, kv_heads = _heads(heads)
+    if kv_format in ("i4mr", "i8:i4mr"):
+        raise ValueError(
+            f"rotated BMS KV format {kv_format!r} (+RHT_128) is not supported for Muse head_dim=64"
+        )
+    if kv_format not in GQA_BMS_FORMATS:
+        raise ValueError(f"Muse BMS sealer requires one of {GQA_BMS_FORMATS}, got {kv_format!r}")
+    prefix = "muse" if heads == 128 else "muse2"
+    suffix = "_kv_" + kv_format.replace(":", "_")
+    stem = f"{prefix}_bms_seal_from" if from_launch_rows else f"{prefix}_bms_seal"
+    resolved_name = f"{stem}{suffix}" if name is None else name
+    compiler = compile_gqa_bms_seal_from_launch_rows_aot if from_launch_rows else compile_gqa_bms_seal_aot
+    return compiler(
+        kv_heads=kv_heads,
+        head_dim=64,
+        kv_format=kv_format,
+        name=resolved_name,
+    )
+
+
+def compile_muse_bms_seal_from_aot(
+    *,
+    heads: int = 128,
+    kv_format: str = "i4m",
+    name: str | None = None,
+):
+    """Compile the Muse Spark ``BmsLaunchRows`` prefill sealer (``muse[2]_bms_seal_from_kv_*``)."""
+    return compile_muse_bms_seal_aot(
+        heads=heads, kv_format=kv_format, from_launch_rows=True, name=name
+    )
+
+
+def muse_bms_seal_programs(*, heads: int = 128) -> dict:
+    """Opt-in Muse Spark BMS seal program builders keyed by canonical export name."""
+    from functools import partial
+
+    _heads(heads)
+    prefix = "muse" if heads == 128 else "muse2"
+    out = {}
+    for kv_format in ("i4m", "i8:i4m"):
+        suffix = "_kv_" + kv_format.replace(":", "_")
+        out[f"{prefix}_bms_seal{suffix}"] = partial(
+            compile_muse_bms_seal_aot, heads=heads, kv_format=kv_format, from_launch_rows=False
+        )
+        out[f"{prefix}_bms_seal_from{suffix}"] = partial(
+            compile_muse_bms_seal_aot, heads=heads, kv_format=kv_format, from_launch_rows=True
+        )
+    return out
 
 
 class AttentionOutput:

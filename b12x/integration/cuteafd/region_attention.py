@@ -127,17 +127,36 @@ def compile_selected_gqa_aot(*, query_heads, kv_heads, page_rows=64,
         selection_groups = kv_heads
     if head_dim not in (192, 256) or min(query_heads, kv_heads, page_rows, selection_width) <= 0:
         raise ValueError("positive selected GQA geometry and D192/D256 required")
-    from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS
-    from b12x.attention._shared.kv_int_quant import gqa_record_layout
+    from b12x.attention._shared.gqa_int_cache import GQA_ALL_INT_FORMATS, GQA_BMS_FORMATS
+    from b12x.attention._shared.kv_int_quant import (
+        KV_BMS_PAGE_VERSION,
+        KV_BMS_SEAL_ROWS,
+        gqa_bms_page_layout,
+        gqa_record_layout,
+        is_bms_fmt,
+    )
 
-    if kv_format not in ("bf16", "fp8", *GQA_INT_FORMATS):
-        raise ValueError("KV format must be bf16, fp8, i8, i8:i4 or i4")
-    integer = kv_format in GQA_INT_FORMATS
+    if kv_format in ("i4mr", "i8:i4mr"):
+        raise ValueError(
+            f"rotated BMS KV format {kv_format!r} (+RHT_128) is not supported in selected_paged_gqa"
+        )
+    if kv_format not in ("bf16", "fp8", *GQA_ALL_INT_FORMATS):
+        raise ValueError("KV format must be bf16, fp8, i8, i8:i4, i4, i8:i4m or i4m")
+    integer = kv_format in GQA_ALL_INT_FORMATS
+    is_bms = kv_format in GQA_BMS_FORMATS
+    if is_bms and int(page_rows) != KV_BMS_SEAL_ROWS:
+        raise ValueError(
+            f"BMS selected_paged_gqa requires page_rows == {KV_BMS_SEAL_ROWS}, got {page_rows}"
+        )
     k_layout = v_layout = None
+    k_page_layout = v_page_layout = None
+    k_is_bms = v_is_bms = False
     if integer:
         k_fmt, _, v_fmt = kv_format.partition(":")
         k_layout = gqa_record_layout(kv_heads, head_dim, 0, k_fmt)
         v_layout = gqa_record_layout(kv_heads, head_dim, 0, v_fmt or k_fmt)
+        k_is_bms = is_bms_fmt(k_layout.k_fmt)
+        v_is_bms = is_bms_fmt(v_layout.k_fmt)
     fp8 = kv_format == "fp8"
     token_stride = int(kv_heads) * int(head_dim)
     if fp8:
@@ -146,8 +165,14 @@ def compile_selected_gqa_aot(*, query_heads, kv_heads, page_rows=64,
     if integer:
         token_stride = k_layout.record_bytes
         value_stride = v_layout.record_bytes
-        strides = (int(page_rows) * token_stride, token_stride, 0)
-        value_strides = (int(page_rows) * value_stride, value_stride, 0)
+        if is_bms:
+            k_page_layout = gqa_bms_page_layout(k_layout, page_rows=int(page_rows))
+            v_page_layout = gqa_bms_page_layout(v_layout, page_rows=int(page_rows))
+            strides = (k_page_layout.page_stride_bytes, token_stride, 0)
+            value_strides = (v_page_layout.page_stride_bytes, value_stride, 0)
+        else:
+            strides = (int(page_rows) * token_stride, token_stride, 0)
+            value_strides = (int(page_rows) * value_stride, value_stride, 0)
     else:
         strides = (int(page_rows) * token_stride, token_stride, int(head_dim))
         value_stride, value_strides = token_stride, strides
@@ -160,9 +185,21 @@ def compile_selected_gqa_aot(*, query_heads, kv_heads, page_rows=64,
         int_layout=k_layout, int_value_layout=v_layout)
     launch = _SelectedGqaLive(inner) if live_rows else inner
     cache_dtype = torch.uint8 if fp8 or integer else torch.bfloat16
-    cache_shape = (f"[num_cache_pages,{page_rows},{token_stride}]" if fp8 or integer else
-                   f"[num_cache_pages,{page_rows},{kv_heads},{head_dim}]")
-    value_shape = f"[num_cache_pages,{page_rows},{value_stride}]" if integer else cache_shape
+    if is_bms:
+        cache_shape = (
+            f"[num_cache_pages,{k_page_layout.page_stride_bytes}]"
+            if k_is_bms
+            else f"[num_cache_pages,{page_rows},{token_stride}]"
+        )
+        value_shape = (
+            f"[num_cache_pages,{v_page_layout.page_stride_bytes}]"
+            if v_is_bms
+            else f"[num_cache_pages,{page_rows},{value_stride}]"
+        )
+    else:
+        cache_shape = (f"[num_cache_pages,{page_rows},{token_stride}]" if fp8 or integer else
+                       f"[num_cache_pages,{page_rows},{kv_heads},{head_dim}]")
+        value_shape = f"[num_cache_pages,{page_rows},{value_stride}]" if integer else cache_shape
     operands = with_live_rows((
         Operand("query", torch.bfloat16, f"[rows,{query_heads},{head_dim}]"),
         Operand("key_cache", cache_dtype, cache_shape),
@@ -188,4 +225,99 @@ def compile_selected_gqa_aot(*, query_heads, kv_heads, page_rows=64,
                       head_dim=int(head_dim), key_strides=strides, value_strides=value_strides,
                       kv_format=kv_format, record_bytes=token_stride * (1 if fp8 or integer else 2),
                       **({"value_record_bytes": value_stride} if integer else {}),
+                      **({
+                          "bms_version": KV_BMS_PAGE_VERSION,
+                          "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+                          "key_header_bytes": k_page_layout.header_bytes,
+                          "value_header_bytes": v_page_layout.header_bytes,
+                          "key_page_stride_bytes": k_page_layout.page_stride_bytes,
+                          "value_page_stride_bytes": v_page_layout.page_stride_bytes,
+                      } if is_bms else {}),
                       **({"live_rows": True} if live_rows else {})))
+
+
+def compile_step5_bms_seal_aot(
+    *,
+    kv_heads: int = 4,
+    head_dim: int = 192,
+    kv_format: str = "i4m",
+    from_launch_rows: bool = False,
+    name: str | None = None,
+):
+    """Compile a Step-5 CSA single-plane (``v_dim=0``) BMS sealer matching ``shared/bms_kernels.rs``.
+
+    Step-5 CSA stages ``[K | V]`` interleaved BF16 rows of ``2 * kv_heads * head_dim`` channels
+    (1536 for ``i4m``) or ``kv_heads * head_dim`` channels (768 for ``i8:i4m``), sealing one
+    single-plane ``i4m`` plane per launch (V operands offset by ``kv_heads * head_dim`` BF16
+    elements for ``i4m``). Rotated ``+RHT_128`` formats are refused (D=192 is not a multiple of 128).
+    """
+    from b12x.attention._shared.gqa_int_cache import GQA_BMS_FORMATS
+    from .gqa_bms_seal import (
+        compile_gqa_bms_seal_aot,
+        compile_gqa_bms_seal_from_launch_rows_aot,
+    )
+
+    if kv_format in ("i4mr", "i8:i4mr"):
+        raise ValueError(
+            f"rotated BMS KV format {kv_format!r} (+RHT_128) is not supported for Step-5 head_dim={head_dim}"
+        )
+    if kv_format not in GQA_BMS_FORMATS:
+        raise ValueError(f"Step-5 BMS sealer requires one of {GQA_BMS_FORMATS}, got {kv_format!r}")
+    if type(kv_heads) is not int or kv_heads <= 0 or head_dim not in (192, 256):
+        raise ValueError("Step-5 BMS sealer requires positive kv_heads and head_dim in (192, 256)")
+    plane_channels = kv_heads * head_dim
+    staging_channels = (2 * plane_channels) if kv_format == "i4m" else plane_channels
+    suffix = "_kv_" + kv_format.replace(":", "_")
+    stem = "step5_bms_seal_from" if from_launch_rows else "step5_bms_seal"
+    resolved_name = f"{stem}{suffix}" if name is None else name
+    compiler = compile_gqa_bms_seal_from_launch_rows_aot if from_launch_rows else compile_gqa_bms_seal_aot
+    return compiler(
+        kv_heads=kv_heads,
+        k_dim=head_dim,
+        v_dim=0,
+        kv_format="i4m",
+        staging_channels=staging_channels,
+        geometry_kv_format=kv_format,
+        name=resolved_name,
+    )
+
+
+def compile_step5_bms_seal_from_aot(
+    *,
+    kv_heads: int = 4,
+    head_dim: int = 192,
+    kv_format: str = "i4m",
+    name: str | None = None,
+):
+    """Compile the Step-5 CSA ``BmsLaunchRows`` prefill sealer (``step5_bms_seal_from_kv_*``)."""
+    return compile_step5_bms_seal_aot(
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        kv_format=kv_format,
+        from_launch_rows=True,
+        name=name,
+    )
+
+
+def step5_bms_seal_programs(*, kv_heads: int = 4, head_dim: int = 192) -> dict:
+    """Opt-in Step-5 CSA BMS seal program builders keyed by canonical export name."""
+    from functools import partial
+
+    out = {}
+    for kv_format in ("i4m", "i8:i4m"):
+        suffix = "_kv_" + kv_format.replace(":", "_")
+        out[f"step5_bms_seal{suffix}"] = partial(
+            compile_step5_bms_seal_aot,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            kv_format=kv_format,
+            from_launch_rows=False,
+        )
+        out[f"step5_bms_seal_from{suffix}"] = partial(
+            compile_step5_bms_seal_aot,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            kv_format=kv_format,
+            from_launch_rows=True,
+        )
+    return out
