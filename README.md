@@ -420,5 +420,9 @@ The older synthetic indexer and V4.1 MLA diagnostic scripts remain available.
   the `Initial DSV41 bringup` backport (`674cacac5226baf8143327560040ce1e2e67fea5`).
   Its JSON/CSV records preserve migration-era paths and hashes as provenance;
   they do not qualify subsequent changes to this standalone tree.
+- `scripts/qualify_ergo_sm121.py` (MXFP4) and `scripts/qualify_ergo_exl3_sm121.py`
+  (EXL3-K4, sealed `wrldsuksgo2mars/Ergo-EXL3-K4-MC` checkpoint) are the standalone
+  SM121 Ergo qualification harnesses: `--mode oracle|sanitizer|probe|bench`
+  (run the sanitizer mode under `compute-sanitizer --tool memcheck|synccheck|racecheck`).
 
 Failing that, ask your friendly neighborhood AI agent — it does fine here.
