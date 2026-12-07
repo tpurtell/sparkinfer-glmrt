@@ -639,19 +639,30 @@ def ple_scratch_bytes(g: Qwen4Geometry, rows: int) -> int:
 
 
 class _Ple:
-    def __init__(self, g: Qwen4Geometry, fp8: bool):
+    def __init__(self, g: Qwen4Geometry, fp8: bool, *, fixed_decode: bool = False):
         self.g, self.fp8 = g, fp8
         c, h = g.hc_width, g.hidden
         if g.ple_dim != g.ple_rows * g.ple_row_dim:
             raise ValueError("PLE rows do not tile the PLE width")
         self.gather = Qwen4PleGather(g.ple_rows, g.ple_row_dim, fp8)
-        self.kv = _projection(c + h, g.ple_dim, geometry=g)
+        if fixed_decode:
+            if g != QWEN38_FLASH_NEXT:
+                raise ValueError("fixed decode PLE requires FlashNext geometry")
+            from b12x.gemm.bf16_gemv._skinny import SkinnyBf16Gemv, skinny_config
+
+            # Preserve the singleton SIMT K fold across every target verify width.
+            config = skinny_config(c + h, g.ple_dim, cutlass.BFloat16)
+            self.kv = SkinnyBf16Gemv(c + h, g.ple_dim, out_dtype=cutlass.BFloat16, **config)
+            self.kv_key = ("fixed_decode_skinny", c + h, g.ple_dim, tuple(sorted(config.items())))
+        else:
+            self.kv = _projection(c + h, g.ple_dim, geometry=g)
+            self.kv_key = _key(self.kv)
         self.gate = Qwen4PleGate(h, g.hc_count, g.norm_eps)
         self.conv = Qwen4PleConv(c, g.ple_conv, g.ngram_size)
         self.state = Qwen4PleConvState(c, g.ple_state_rows)
 
     def key(self) -> tuple:
-        return (self.g, self.fp8, _key(self.kv))
+        return (self.g, self.fp8, self.kv_key)
 
     @cute.jit
     def body(self, streams: cute.Pointer, ids: cute.Pointer, table: cute.Pointer, scale: cute.Pointer,
@@ -700,11 +711,14 @@ class _PleLive:
 
 
 def compile_qwen4_ple_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, fp8: bool,
-                          live_rows: bool = False) -> AotProgram:
+                          live_rows: bool = False, fixed_decode: bool = False) -> AotProgram:
     """The PLE layer (see the module docstring); ``fp8`` selects an E4M3 table."""
     if isinstance(g, Qwen4MoeGeometry) and not fp8:
         raise ValueError("the official Qwen4 MoE table uses checkpoint E4M3 rows")
-    launch = _Ple(g, fp8)
+    launch = _Ple(g, fp8, fixed_decode=fixed_decode)
+    op = "ple_fp8" if fp8 else "ple_bf16"
+    if fixed_decode:
+        op += "_decode"
     program_launch = _PleLive(launch) if live_rows else launch
     c, h = g.hc_width, g.hidden
     table = torch.float8_e4m3fn if fp8 else torch.bfloat16
@@ -727,11 +741,12 @@ def compile_qwen4_ple_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, fp8: bool,
         Operand("scratch", torch.uint8, "[ple_scratch_bytes]", "scratch"),
     ), live_rows)
     return compile_program(
-        program_launch, name=qwen_core_name(g, "ple_fp8" if fp8 else "ple_bf16"), operands=operands,
+        program_launch, name=qwen_core_name(g, op), operands=operands,
         scalars=(Scalar("rows"), Scalar("spec")),
         key=launch.key() + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "streams": g.hc_count, "rows_per_token": g.ple_rows, "row_dim": g.ple_row_dim,
                   "taps": g.ple_conv, "dilation": g.ngram_size, "state_rows": g.ple_state_rows, "fp8": fp8,
+                  **({"decode_projection": "singleton_simt"} if fixed_decode else {}),
                   **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: ple_scratch_bytes(g, rows)}, doc=__doc__,
     )
