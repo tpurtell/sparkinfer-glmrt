@@ -9,12 +9,14 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64
 import torch
 
-from . import qwen4, qwen4_attention as attention, qwen4_gdn as gdn
+from . import gqa_bms_seal, qwen4, qwen4_attention as attention, qwen4_gdn as gdn
 from ._common import QWEN4_MOE, Operand, Scalar, compile_program
 from ._live_rows import exit_thread, load_live_rows, with_live_rows
 
 CAPACITIES = (64, 128, 4096)
 KV_SUFFIXES = {"bf16": "", "fp8": "_kv_fp8", "i8": "_kv_i8", "i8:i4": "_kv_i8_i4", "i4": "_kv_i4"}
+BMS_KV_SUFFIXES = {"i8:i4m": "_kv_i8_i4m", "i4m": "_kv_i4m"}
+ALL_KV_SUFFIXES = {**KV_SUFFIXES, **BMS_KV_SUFFIXES}
 MAX_CONTEXT = 1_048_576
 
 
@@ -76,7 +78,7 @@ def compile_router_scores(g, *, live_rows: bool = False):
                   **({"live_rows": True} if live_rows else {})})
 
 
-def program_inventory():
+def program_inventory(*, include_bms: bool = False):
     """Map the public link names to (capacity, compiler). All inputs here are static."""
     g = QWEN4_MOE
     items = {}
@@ -103,18 +105,35 @@ def program_inventory():
                 add(f"attn_post{tag}", cap, attention.compile_qwen4_attn_post_aot, max_rows=cap, kv_format=fmt)
             add(f"sparse_gqa{tag}_m{cap}", cap, attention.compile_qwen4_sparse_gqa_aot,
                 max_rows=cap, kv_format=fmt, route="decode" if decode else "prefill")
+    if include_bms:
+        for fmt, tag in BMS_KV_SUFFIXES.items():
+            add(f"attn_post{tag}", 4096, attention.compile_qwen4_attn_post_aot, max_rows=4096, kv_format=fmt)
+            add(f"sparse_gqa{tag}_m64", 64, attention.compile_qwen4_sparse_gqa_aot,
+                max_rows=64, kv_format=fmt, route="decode")
+            add(f"sparse_gqa{tag}_m4096", 4096, attention.compile_qwen4_sparse_gqa_aot,
+                max_rows=4096, kv_format=fmt, route="prefill")
+            items[f"qwen4moe_bms_seal{tag}"] = (
+                64,
+                partial(
+                    gqa_bms_seal.compile_gqa_bms_seal_aot,
+                    kv_heads=g.kv_heads,
+                    head_dim=g.head_dim,
+                    kv_format=fmt,
+                    name=f"qwen4moe_bms_seal{tag}",
+                ),
+            )
     return items
 
 
 def compile_qwen4moe_core(name, *, live_rows: bool = False):
     """Compile one exact checkpoint operand layout and expose its distinct link name."""
     try:
-        _, build = program_inventory()[name]
+        _, build = program_inventory(include_bms=True)[name]
     except KeyError:
         raise ValueError(f"no Qwen4 MoE nonexpert export for {name!r}") from None
     if live_rows:
         suffix = name.removeprefix("qwen4moe_")
-        if suffix.startswith(("ple_commit", "gdn_commit")):
-            raise ValueError(f"{name!r} is an eager commit program and does not support live_rows")
+        if suffix.startswith(("ple_commit", "gdn_commit", "bms_seal")):
+            raise ValueError(f"{name!r} is an eager program and does not support live_rows")
         return replace(build(live_rows=True), name=name)
     return replace(build(), name=name)

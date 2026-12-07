@@ -489,16 +489,30 @@ class QwenHybridGeometry:
         return self.page_rows * self.record_bytes
 
     def kv_record_bytes(self, kv_format: str = "bf16") -> int:
-        """Bytes of one physical token KV record (BF16, FP8, or K3 integer)."""
-        from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, integer_record_layout
+        """Bytes of one physical token KV record (BF16, FP8, K3 integer, or BMS sealkv_i4)."""
+        from b12x.attention._shared.gqa_int_cache import GQA_ALL_INT_FORMATS, integer_record_layout
 
-        if kv_format in GQA_INT_FORMATS:
+        if kv_format in ("i4mr", "i8:i4mr"):
+            raise ValueError(
+                f"rotated BMS KV format {kv_format!r} (+RHT_128) is not yet supported for Qwen"
+            )
+        if kv_format in GQA_ALL_INT_FORMATS:
             return integer_record_layout(self.kv_heads, self.head_dim, self.head_dim, kv_format).record_bytes
         if kv_format == "bf16":
             return self.record_bytes
         if kv_format == "fp8":
             return 2 * self.kv_heads * (self.head_dim + 4)
         raise ValueError(f"unsupported Qwen KV format: {kv_format}")
+
+    def kv_page_stride_bytes(self, kv_format: str = "bf16") -> int:
+        """Bytes of one physical KV page (includes 4 sealkv_i4 block headers for BMS formats)."""
+        from b12x.attention._shared.gqa_int_cache import GQA_BMS_FORMATS, integer_page_layout
+
+        if kv_format in GQA_BMS_FORMATS:
+            return integer_page_layout(
+                self.kv_heads, self.head_dim, self.head_dim, kv_format, page_rows=self.page_rows
+            ).page_stride_bytes
+        return self.page_rows * self.kv_record_bytes(kv_format)
 
     @property
     def softmax_scale(self) -> float:

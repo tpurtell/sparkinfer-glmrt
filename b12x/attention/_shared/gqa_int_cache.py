@@ -63,19 +63,10 @@ def integer_bms_channels(layout: GqaRecordLayout) -> int:
 
 
 @cute.jit
-def store_int_head_strided32(vals: cute.Tensor, record: Int64, head: Int32,
-                             lane: Int32, layout: cutlass.Constexpr,
-                             is_k: cutlass.Constexpr):
-    """One warp owns a head; lane l holds values l + 32*j.
-
-    Sole ownership of each head ensures packed i4 metadata never races; the
-    unused high nibble for an odd number of groups is explicitly zero.
-    """
+def _store_int_head_strided32_impl(vals: cute.Tensor, record: Int64, head: Int32,
+                                   lane: Int32, layout: cutlass.Constexpr,
+                                   is_k: cutlass.Constexpr):
     fmt = layout.k_fmt if is_k else layout.v_fmt
-    if const_expr(is_bms_fmt(fmt)):
-        raise ValueError(
-            f"store_int_head_strided32 does not support BMS format {fmt!r}; use pack_gqa_bms_open_kv"
-        )
     groups = layout.k_groups_per_head if is_k else layout.v_groups_per_head
     payload = record + Int64(layout.k_payload_offset if is_k else layout.v_payload_offset)
     payload += Int64(head) * Int64(layout.k_head_payload_bytes if is_k else layout.v_head_payload_bytes)
@@ -100,6 +91,37 @@ def store_int_head_strided32(vals: cute.Tensor, record: Int64, head: Int32,
                     st_global_u8(zps + Int64(g//2), Uint8(packed_zp))
             else:
                 st_global_u8(zps + Int64(g//2), Uint8(packed_zp | (z << Int32(4))))
+
+
+@cute.jit
+def store_int_head_strided32(vals: cute.Tensor, record: Int64, head: Int32,
+                             lane: Int32, layout: cutlass.Constexpr,
+                             is_k: cutlass.Constexpr):
+    """One warp owns a head; lane l holds values l + 32*j.
+
+    Sole ownership of each head ensures packed i4 metadata never races; the
+    unused high nibble for an odd number of groups is explicitly zero.
+    """
+    fmt = layout.k_fmt if is_k else layout.v_fmt
+    if const_expr(is_bms_fmt(fmt)):
+        raise ValueError(
+            f"store_int_head_strided32 does not support BMS format {fmt!r}; use pack_gqa_bms_open_kv"
+        )
+    _store_int_head_strided32_impl(vals, record, head, lane, layout, is_k)
+
+
+@cute.jit
+def store_bms_open_head_strided32(vals: cute.Tensor, record: Int64, head: Int32,
+                                  lane: Int32, layout: cutlass.Constexpr,
+                                  is_k: cutlass.Constexpr):
+    """Open-page BMS head writer (identical K1 v1 token record bytes).
+
+    Callers MUST address ``record`` using 64-bit BMS ``page_stride_bytes``,
+    zero the 4 ``sealkv_i4`` page headers on ``in_page == 0`` via
+    :func:`zero_bms_page_headers`, and mirror BF16 BMS channels into open-page
+    staging so the 64-token sealer can seal directly from staging.
+    """
+    _store_int_head_strided32_impl(vals, record, head, lane, layout, is_k)
 
 
 @cute.jit

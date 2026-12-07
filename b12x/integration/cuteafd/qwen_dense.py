@@ -14,7 +14,7 @@ import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64
 
-from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS
+from b12x.attention._shared.gqa_int_cache import GQA_BMS_FORMATS, GQA_INT_FORMATS
 
 from ._common import QWEN35_9B, QwenDenseGeometry, Operand, Scalar, compile_program
 from ._fp8_weights import projection
@@ -33,6 +33,12 @@ def _rows(max_rows: int) -> int:
     if int(max_rows) <= 0:
         raise ValueError("max_rows must be positive")
     return int(max_rows)
+
+
+def _check_dense_kv_format(g: QwenDenseGeometry, kv_format: str) -> int:
+    if kv_format in GQA_BMS_FORMATS:
+        raise ValueError(f"dense Qwen does not yet support BMS kv_format {kv_format!r}")
+    return g.kv_record_bytes(kv_format)
 
 
 def compile_qwen_dense_gdn_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_rows: int,
@@ -95,7 +101,7 @@ class _AttentionPost:
 def compile_qwen_dense_post_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_rows: int,
                                 kv_format: str = "bf16"):
     max_rows = _rows(max_rows)
-    record_bytes = g.kv_record_bytes(kv_format)
+    record_bytes = _check_dense_kv_format(g, kv_format)
     return compile_program(
         _AttentionPost(g, kv_format), name="qwen_dense_post", operands=(
             Operand("proj", torch.bfloat16, f"[rows,{g.attn_in_width}]"),
@@ -123,7 +129,7 @@ def compile_qwen_dense_producer_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_row
     slots suppress writes. The target owns causal positions and cache pages.
     """
     max_rows = _rows(max_rows)
-    record_bytes = g.kv_record_bytes(kv_format)
+    record_bytes = _check_dense_kv_format(g, kv_format)
     launch = _Producer(g, kv_format)
     return compile_program(launch, name="qwen_dense_producer", operands=(
         Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
@@ -152,7 +158,7 @@ class _FullAttention:
     def __init__(self, g: QwenDenseGeometry, max_splits: int, kv_format: str = "bf16", *, max_rows: int,
                  split_chunk: int = 0):
         self.g, self.max_splits, self.split_chunk = g, max_splits, int(split_chunk)
-        g.kv_record_bytes(kv_format)
+        _check_dense_kv_format(g, kv_format)
         # Large programs serve one contiguous prefill; decode keeps mixed-lane
         # queries independent. Preserve the existing BF16 reduction geometry.
         tokens = 1
@@ -223,7 +229,7 @@ def compile_qwen_dense_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_row
     max_rows = _rows(max_rows)
     if not 1 <= int(max_splits) <= MAX_SPLITS:
         raise ValueError(f"max_splits must be in 1..{MAX_SPLITS}")
-    record_bytes = g.kv_record_bytes(kv_format)
+    record_bytes = _check_dense_kv_format(g, kv_format)
     if int(split_chunk) < 0:
         raise ValueError("split_chunk must not be negative")
     launch = _FullAttention(g, int(max_splits), kv_format, max_rows=max_rows, split_chunk=int(split_chunk))

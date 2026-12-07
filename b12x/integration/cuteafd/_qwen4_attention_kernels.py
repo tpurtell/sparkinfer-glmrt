@@ -26,7 +26,19 @@ from b12x._lib.intrinsics import (
     st_global_v4_u32,
 )
 from b12x.attention._shared.gqa_int_cache import (
-    GQA_INT_FORMATS, integer_record_layout, store_int_head_strided32, zero_record_pad,
+    GQA_ALL_INT_FORMATS,
+    GQA_BMS_FORMATS,
+    integer_bms_channels,
+    integer_page_layout,
+    integer_record_layout,
+    store_bms_open_head_strided32,
+    store_int_head_strided32,
+    zero_record_pad,
+)
+from b12x.attention._shared.kv_int_quant import (
+    KV_BMS_SEAL_ROWS,
+    is_bms_fmt,
+    zero_bms_page_headers,
 )
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
@@ -103,8 +115,32 @@ class Qwen4AttnPost:
         self.g = g
         self.kv_format = kv_format
         self.record_bytes = g.kv_record_bytes(kv_format)
+        self.is_bms = kv_format in GQA_BMS_FORMATS
         self.int_layout = (integer_record_layout(g.kv_heads, g.head_dim, g.head_dim, kv_format)
-                           if kv_format in GQA_INT_FORMATS else None)
+                           if kv_format in GQA_ALL_INT_FORMATS else None)
+        if self.is_bms:
+            if g.page_rows != KV_BMS_SEAL_ROWS:
+                raise ValueError(
+                    f"Qwen4AttnPost BMS kv_format {kv_format!r} requires page_rows == {KV_BMS_SEAL_ROWS}, "
+                    f"got {g.page_rows}"
+                )
+            self.page_layout = integer_page_layout(
+                g.kv_heads, g.head_dim, g.head_dim, kv_format, page_rows=g.page_rows
+            )
+            self.page_stride_bytes = self.page_layout.page_stride_bytes
+            self.k_is_bms = is_bms_fmt(self.int_layout.k_fmt)
+            self.v_is_bms = is_bms_fmt(self.int_layout.v_fmt)
+            self.bms_channels = integer_bms_channels(self.int_layout)
+            self.k_stage_bytes = (g.kv_heads * g.head_dim * 2) if self.k_is_bms else 0
+            self.stage_row_bytes = self.bms_channels * 2
+        else:
+            self.page_layout = None
+            self.page_stride_bytes = g.page_rows * self.record_bytes
+            self.k_is_bms = False
+            self.v_is_bms = False
+            self.bms_channels = 0
+            self.k_stage_bytes = 0
+            self.stage_row_bytes = 0
         self.heads, self.kv_heads, self.d = g.heads, g.kv_heads, g.head_dim
         self.ih, self.id = (g.index_heads, g.index_head_dim) if indexed else (0, 128)
         self.width = g.attn_in_width
@@ -122,14 +158,41 @@ class Qwen4AttnPost:
     def _launch(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer, iq_norm: cute.Pointer,
                 ik_norm: cute.Pointer, rope_positions: cute.Pointer, kv_slots: cute.Pointer, kv_cache: cute.Pointer,
                 token_keys: cute.Pointer, query: cute.Pointer, gate: cute.Pointer, index_q: cute.Pointer,
-                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
-        if cutlass.const_expr(live_rows_ptr is None):
-            self.kernel(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache, token_keys, query,
-                        gate, index_q).launch(grid=(rows, self.items, 1), block=(32, 1, 1), stream=stream)
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None,
+                staging: cute.Pointer | None = None, staging_slots: cute.Pointer | None = None,
+                staging_slot_stride: Int64 | None = None):
+        if cutlass.const_expr(self.is_bms):
+            if cutlass.const_expr(staging is None or staging_slots is None or staging_slot_stride is None):
+                raise ValueError(
+                    f"Qwen4AttnPost BMS kv_format {self.kv_format!r} requires staging, "
+                    "staging_slots, and staging_slot_stride"
+                )
+            if rows > Int32(0):
+                if cutlass.const_expr(live_rows_ptr is None):
+                    self.bms_kernel(
+                        proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache,
+                        token_keys, query, gate, index_q, staging, staging_slots, staging_slot_stride,
+                    ).launch(grid=(rows, self.items, 1), block=(32, 1, 1), stream=stream)
+                else:
+                    self.bms_kernel(
+                        proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache,
+                        token_keys, query, gate, index_q, staging, staging_slots, staging_slot_stride,
+                        rows, live_rows_ptr,
+                    ).launch(grid=(rows, self.items, 1), block=(32, 1, 1), stream=stream)
         else:
-            self.kernel(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache, token_keys, query,
-                        gate, index_q, rows, live_rows_ptr).launch(
-                grid=(rows, self.items, 1), block=(32, 1, 1), stream=stream)
+            if cutlass.const_expr(
+                staging is not None or staging_slots is not None or staging_slot_stride is not None
+            ):
+                raise ValueError(
+                    f"non-BMS kv_format {self.kv_format!r} does not accept staging operands"
+                )
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache, token_keys, query,
+                            gate, index_q).launch(grid=(rows, self.items, 1), block=(32, 1, 1), stream=stream)
+            else:
+                self.kernel(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache, token_keys, query,
+                            gate, index_q, rows, live_rows_ptr).launch(
+                    grid=(rows, self.items, 1), block=(32, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer, iq_norm: cute.Pointer,
@@ -184,12 +247,16 @@ class Qwen4AttnPost:
                 if lane % Int32(8) == Int32(i):
                     value = candidate
             vals[j] = _bf16(value)
-        store_int_head_strided32(vals, record, head, lane, self.int_layout, is_k)
+        if cutlass.const_expr(self.is_bms):
+            store_bms_open_head_strided32(vals, record, head, lane, self.int_layout, is_k)
+        else:
+            store_int_head_strided32(vals, record, head, lane, self.int_layout, is_k)
 
     @cute.jit
     def _head256(self, src: Int64, weight: cute.Pointer, position: cute.Tensor, lane: Int32, out: Int64,
                  scale_out: Int64 = Int64(0), fp8: cutlass.Constexpr = False,
-                 integer: cutlass.Constexpr = False, head: Int32 = Int32(0)):
+                 integer: cutlass.Constexpr = False, head: Int32 = Int32(0),
+                 bms_stage_out: Int64 | None = None, bms_stage_valid=None):
         """Norm (1 + w) + RoPE of one 256-wide head at ``src``; lane owns dims 8l..8l+7."""
         x = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), Float32)
         self._load8(src + Int64(lane) * Int64(16), x)
@@ -205,6 +272,9 @@ class Qwen4AttnPost:
             dim = Int32(8) * lane + Int32(j)
             if lane < Int32(8):
                 x[j] = self.rope.apply(x[j], partner, dim, position)
+        if cutlass.const_expr(bms_stage_out is not None):
+            if bms_stage_valid:
+                self._store8(bms_stage_out + Int64(lane) * Int64(16), x)
         if cutlass.const_expr(integer):
             self._store_int_head(out, head, lane, x, True)
         elif cutlass.const_expr(fp8):
@@ -235,11 +305,13 @@ class Qwen4AttnPost:
         for j in cutlass.range_constexpr(4):
             out[Int32(4) * lane + Int32(j)] = x[j].to(BFloat16)
 
-    @cute.kernel
-    def kernel(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer, iq_norm: cute.Pointer,
-               ik_norm: cute.Pointer, rope_positions: cute.Pointer, kv_slots: cute.Pointer, kv_cache: cute.Pointer,
-               token_keys: cute.Pointer, query: cute.Pointer, gate: cute.Pointer, index_q: cute.Pointer,
-               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+    @cute.jit
+    def _body(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer, iq_norm: cute.Pointer,
+              ik_norm: cute.Pointer, rope_positions: cute.Pointer, kv_slots: cute.Pointer, kv_cache: cute.Pointer,
+              token_keys: cute.Pointer, query: cute.Pointer, gate: cute.Pointer, index_q: cute.Pointer,
+              staging: cute.Pointer | None = None, staging_slots: cute.Pointer | None = None,
+              staging_slot_stride: Int64 | None = None,
+              rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
         if cutlass.const_expr(live_rows_ptr is not None):
             if row >= Int64(load_live_rows(rows, live_rows_ptr)):
@@ -262,26 +334,91 @@ class Qwen4AttnPost:
         elif item < Int32(self.heads + self.kv_heads):
             kh = Int64(item - Int32(self.heads))
             if slot >= Int64(0):
-                record = Int64(kv_cache.toint()) + slot * Int64(self.record_bytes)
-                v = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), Float32)
-                self._load8(base + Int64(self.v_off * 2) + kh * Int64(self.d * 2) + Int64(lane) * Int64(16), v)
-                if cutlass.const_expr(self.int_layout is not None):
-                    self._head256(base + Int64(self.k_off * 2) + kh * Int64(self.d * 2), k_norm,
-                                  position, lane, record, integer=True, head=Int32(kh))
+                if cutlass.const_expr(self.is_bms):
+                    page_id = slot // Int64(KV_BMS_SEAL_ROWS)
+                    in_page = slot - page_id * Int64(KV_BMS_SEAL_ROWS)
+                    page_base = Int64(kv_cache.toint()) + page_id * Int64(self.page_stride_bytes)
+                    record = page_base + in_page * Int64(self.record_bytes)
+                    stage_slot = Int64(
+                        cute.make_tensor(staging_slots, cute.make_layout((row + Int64(1),)))[row]
+                    )
+                    stage_valid = stage_slot >= Int64(0)
+                    stage_row = (
+                        Int64(staging.toint())
+                        + stage_slot * (staging_slot_stride * Int64(2))
+                        + in_page * Int64(self.stage_row_bytes)
+                    )
+                    v_words = ld_global_v4_u32(
+                        base + Int64(self.v_off * 2) + kh * Int64(self.d * 2) + Int64(lane) * Int64(16)
+                    )
+                    v = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), Float32)
+                    for i in cutlass.range_constexpr(4):
+                        v[2 * i] = _bf16_lo(v_words[i])
+                        v[2 * i + 1] = _bf16_hi(v_words[i])
+                    if cutlass.const_expr(self.k_is_bms):
+                        self._head256(
+                            base + Int64(self.k_off * 2) + kh * Int64(self.d * 2),
+                            k_norm,
+                            position,
+                            lane,
+                            record,
+                            integer=True,
+                            head=Int32(kh),
+                            bms_stage_out=stage_row + kh * Int64(self.d * 2),
+                            bms_stage_valid=stage_valid,
+                        )
+                    else:
+                        self._head256(
+                            base + Int64(self.k_off * 2) + kh * Int64(self.d * 2),
+                            k_norm,
+                            position,
+                            lane,
+                            record,
+                            integer=True,
+                            head=Int32(kh),
+                        )
+                    if cutlass.const_expr(self.v_is_bms):
+                        if stage_valid:
+                            v_stage_head = stage_row + Int64(self.k_stage_bytes) + kh * Int64(self.d * 2)
+                            st_global_v4_u32(
+                                v_stage_head + Int64(lane) * Int64(16),
+                                v_words[0],
+                                v_words[1],
+                                v_words[2],
+                                v_words[3],
+                            )
                     self._store_int_head(record, Int32(kh), lane, v, False)
                     if kh == Int64(0):
                         zero_record_pad(record, lane, self.int_layout)
-                elif cutlass.const_expr(self.kv_format == "fp8"):
-                    scales = record + Int64(2 * self.kv_heads * self.d)
-                    self._head256(base + Int64(self.k_off * 2) + kh * Int64(self.d * 2), k_norm,
-                                  position, lane, record + kh * Int64(self.d), scales + kh * Int64(4), True)
-                    self._store_fp8_head(record + Int64(self.kv_heads * self.d) + kh * Int64(self.d),
-                                         scales + Int64(self.kv_heads * 4) + kh * Int64(4), lane, v)
+                        if in_page == Int64(0):
+                            zero_bms_page_headers(
+                                page_base,
+                                self.page_layout.headers_offset,
+                                self.page_layout.headers_per_page * self.page_layout.header_bytes,
+                                lane,
+                                32,
+                            )
                 else:
-                    self._head256(base + Int64(self.k_off * 2) + kh * Int64(self.d * 2), k_norm, position, lane,
-                                  record + kh * Int64(self.d * 2))
-                    self._store8(record + Int64(self.kv_heads * self.d * 2) + kh * Int64(self.d * 2)
-                                 + Int64(lane) * Int64(16), v)
+                    record = Int64(kv_cache.toint()) + slot * Int64(self.record_bytes)
+                    v = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), Float32)
+                    self._load8(base + Int64(self.v_off * 2) + kh * Int64(self.d * 2) + Int64(lane) * Int64(16), v)
+                    if cutlass.const_expr(self.int_layout is not None):
+                        self._head256(base + Int64(self.k_off * 2) + kh * Int64(self.d * 2), k_norm,
+                                      position, lane, record, integer=True, head=Int32(kh))
+                        self._store_int_head(record, Int32(kh), lane, v, False)
+                        if kh == Int64(0):
+                            zero_record_pad(record, lane, self.int_layout)
+                    elif cutlass.const_expr(self.kv_format == "fp8"):
+                        scales = record + Int64(2 * self.kv_heads * self.d)
+                        self._head256(base + Int64(self.k_off * 2) + kh * Int64(self.d * 2), k_norm,
+                                      position, lane, record + kh * Int64(self.d), scales + kh * Int64(4), True)
+                        self._store_fp8_head(record + Int64(self.kv_heads * self.d) + kh * Int64(self.d),
+                                             scales + Int64(self.kv_heads * 4) + kh * Int64(4), lane, v)
+                    else:
+                        self._head256(base + Int64(self.k_off * 2) + kh * Int64(self.d * 2), k_norm, position, lane,
+                                      record + kh * Int64(self.d * 2))
+                        self._store8(record + Int64(self.kv_heads * self.d * 2) + kh * Int64(self.d * 2)
+                                     + Int64(lane) * Int64(16), v)
         elif item < Int32(self.heads + self.kv_heads + self.ih):
             ih = Int64(item - Int32(self.heads + self.kv_heads))
             src = cute.make_tensor(
@@ -301,6 +438,25 @@ class Qwen4AttnPost:
                                   cute.AddressSpace.gmem, assumed_align=16), cute.make_layout((self.id,)))
                 for j in cutlass.range_constexpr(4):
                     out[Int32(4) * lane + Int32(j)] = src[Int32(4) * lane + Int32(j)]
+
+    @cute.kernel
+    def kernel(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer, iq_norm: cute.Pointer,
+               ik_norm: cute.Pointer, rope_positions: cute.Pointer, kv_slots: cute.Pointer, kv_cache: cute.Pointer,
+               token_keys: cute.Pointer, query: cute.Pointer, gate: cute.Pointer, index_q: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+        self._body(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache,
+                   token_keys, query, gate, index_q, rows=rows, live_rows_ptr=live_rows_ptr)
+
+    @cute.kernel
+    def bms_kernel(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer, iq_norm: cute.Pointer,
+                   ik_norm: cute.Pointer, rope_positions: cute.Pointer, kv_slots: cute.Pointer,
+                   kv_cache: cute.Pointer, token_keys: cute.Pointer, query: cute.Pointer, gate: cute.Pointer,
+                   index_q: cute.Pointer, staging: cute.Pointer, staging_slots: cute.Pointer,
+                   staging_slot_stride: Int64, rows: Int32 | None = None,
+                   live_rows_ptr: cute.Pointer | None = None):
+        self._body(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache,
+                   token_keys, query, gate, index_q, staging=staging, staging_slots=staging_slots,
+                   staging_slot_stride=staging_slot_stride, rows=rows, live_rows_ptr=live_rows_ptr)
 
 
 class Qwen4PoolKeys:

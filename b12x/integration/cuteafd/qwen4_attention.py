@@ -358,12 +358,92 @@ class _AttentionPostLive:
                         rows, stream, live_rows_ptr=live_rows_ptr)
 
 
+class _AttentionPostBms:
+    def __init__(self, g: Qwen4Geometry, kv_format: str):
+        self.post = Qwen4AttnPost(g, kv_format)
+        self.pool = Qwen4PoolKeys(g)
+
+    @cute.jit
+    def body(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer, iq_norm: cute.Pointer,
+             ik_norm: cute.Pointer, rope_positions: cute.Pointer, block_rope_positions: cute.Pointer,
+             kv_slots: cute.Pointer, pool_slots: cute.Pointer, kv_cache: cute.Pointer,
+             token_keys: cute.Pointer, index_cache: cute.Pointer, query: cute.Pointer, gate: cute.Pointer,
+             index_q: cute.Pointer, staging: cute.Pointer, staging_slots: cute.Pointer,
+             rows: Int32, staging_slot_stride: Int64, stream: cuda.CUstream,
+             live_rows_ptr: cute.Pointer | None = None):
+        if rows > Int32(0):
+            self.post._launch(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, kv_slots, kv_cache, token_keys,
+                              query, gate, index_q, rows, stream, live_rows_ptr=live_rows_ptr,
+                              staging=staging, staging_slots=staging_slots,
+                              staging_slot_stride=staging_slot_stride)
+            self.pool._launch(block_rope_positions, kv_slots, pool_slots, ik_norm, token_keys, index_cache, rows,
+                              stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
+    def __call__(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer, iq_norm: cute.Pointer,
+                 ik_norm: cute.Pointer, rope_positions: cute.Pointer, block_rope_positions: cute.Pointer,
+                 kv_slots: cute.Pointer, pool_slots: cute.Pointer, kv_cache: cute.Pointer,
+                 token_keys: cute.Pointer, index_cache: cute.Pointer, query: cute.Pointer, gate: cute.Pointer,
+                 index_q: cute.Pointer, staging: cute.Pointer, staging_slots: cute.Pointer,
+                 rows: Int32, staging_slot_stride: Int64, stream: cuda.CUstream):
+        self.body(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, block_rope_positions,
+                  kv_slots, pool_slots, kv_cache, token_keys, index_cache, query, gate, index_q,
+                  staging, staging_slots, rows, staging_slot_stride, stream)
+
+
+class _AttentionPostBmsLive:
+    def __init__(self, inner: _AttentionPostBms):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer, iq_norm: cute.Pointer,
+                 ik_norm: cute.Pointer, rope_positions: cute.Pointer, block_rope_positions: cute.Pointer,
+                 kv_slots: cute.Pointer, pool_slots: cute.Pointer, kv_cache: cute.Pointer,
+                 token_keys: cute.Pointer, index_cache: cute.Pointer, query: cute.Pointer, gate: cute.Pointer,
+                 index_q: cute.Pointer, staging: cute.Pointer, staging_slots: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, staging_slot_stride: Int64, stream: cuda.CUstream):
+        self.inner.body(proj, q_norm, k_norm, iq_norm, ik_norm, rope_positions, block_rope_positions,
+                        kv_slots, pool_slots, kv_cache, token_keys, index_cache, query, gate, index_q,
+                        staging, staging_slots, rows, staging_slot_stride, stream,
+                        live_rows_ptr=live_rows_ptr)
+
+
 def compile_qwen4_attn_post_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: int,
                                 kv_format: str = "bf16", live_rows: bool = False) -> AotProgram:
     """Format-specific writer and index pool, independent of projection weights or row capacity."""
+    from b12x.attention._shared.gqa_int_cache import GQA_BMS_FORMATS
+    from b12x.attention._shared.kv_int_quant import KV_BMS_PAGE_VERSION
+
     max_rows = _check_rows(max_rows)
-    launch = _AttentionPost(g, kv_format)
-    program_launch = _AttentionPostLive(launch) if live_rows else launch
+    record_bytes = g.kv_record_bytes(kv_format)
+    page_stride_bytes = g.kv_page_stride_bytes(kv_format)
+    is_bms = kv_format in GQA_BMS_FORMATS
+    if is_bms:
+        launch = _AttentionPostBms(g, kv_format)
+        program_launch = _AttentionPostBmsLive(launch) if live_rows else launch
+        bms_channels = launch.post.bms_channels
+        bms_operands = (
+            Operand("staging", torch.bfloat16, f"[staging_slots,{g.page_rows},{bms_channels}]", "inout"),
+            Operand("staging_slots", torch.int32, "[rows]", align=4),
+        )
+        scalars = (
+            Scalar("rows"),
+            Scalar("staging_slot_stride", "int64", "BF16 elements between staging slots (multiple of 8)"),
+        )
+        key = ("mrope-v1", max_rows, g, kv_format, "sealkv_i4_v1") + (("live_rows",) if live_rows else ())
+        extra_geometry = {
+            "bms_version": KV_BMS_PAGE_VERSION,
+            "header_bytes": launch.post.page_layout.header_bytes,
+            "page_stride_bytes": page_stride_bytes,
+            "staging_channels": bms_channels,
+        }
+    else:
+        launch = _AttentionPost(g, kv_format)
+        program_launch = _AttentionPostLive(launch) if live_rows else launch
+        bms_operands = ()
+        scalars = (Scalar("rows"),)
+        key = ("mrope-v1", max_rows, g, kv_format) + (("live_rows",) if live_rows else ())
+        extra_geometry = {}
     return compile_program(
         program_launch, name=qwen_core_name(g, "attn_post"), operands=with_live_rows((
             Operand("proj", torch.bfloat16, f"[rows,{g.attn_in_width}]"),
@@ -375,19 +455,21 @@ def compile_qwen4_attn_post_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_row
             Operand("block_rope_positions", torch.int32, "[rows,3]", align=4),
             Operand("kv_slots", torch.int64, "[rows]", align=8),
             Operand("pool_slots", torch.int64, "[rows]", align=8),
-            Operand("kv_cache", torch.uint8, f"[pages,{g.page_rows * g.kv_record_bytes(kv_format)}]", "inout"),
+            Operand("kv_cache", torch.uint8, f"[pages,{page_stride_bytes}]", "inout"),
             Operand("token_keys", torch.bfloat16, f"[record_slots,{g.index_head_dim}]", "inout"),
             Operand("index_cache", torch.bfloat16, f"[pool_slots,{g.index_head_dim}]", "inout"),
             Operand("query", torch.bfloat16, f"[rows,{g.heads},{g.head_dim}]", "out"),
             Operand("gate", torch.bfloat16, f"[rows,{g.heads * g.head_dim}]", "out"),
             Operand("index_q", torch.bfloat16, f"[rows,{g.index_heads},{g.index_head_dim}]", "out"),
+            *bms_operands,
         ), live_rows),
-        scalars=(Scalar("rows"),),
-        key=("mrope-v1", max_rows, g, kv_format) + (("live_rows",) if live_rows else ()),
+        scalars=scalars,
+        key=key,
         geometry={"hidden": g.hidden, "heads": g.heads, "kv_heads": g.kv_heads, "head_dim": g.head_dim,
                   "index_heads": g.index_heads, "rope_dim": g.rope_dim, "rope_theta": g.rope_theta,
-                  "mrope_section": [11, 11, 10], "record_bytes": g.kv_record_bytes(kv_format),
+                  "mrope_section": [11, 11, 10], "record_bytes": record_bytes,
                   "kv_format": kv_format, "page_rows": g.page_rows, "eps": g.norm_eps, "max_rows": max_rows,
+                  **extra_geometry,
                   **({"live_rows": True} if live_rows else {})},
     )
 
@@ -566,6 +648,14 @@ def compile_qwen4_attn_producer_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max
     ``"prefill"``) takes them in place of ``w_in``."""
     if isinstance(g, Qwen4MoeGeometry):
         raise ValueError("Qwen4 MoE uses the separate attention projection and record writer")
+    from b12x.attention._shared.gqa_int_cache import GQA_BMS_FORMATS
+
+    g.kv_record_bytes(kv_format)
+    if kv_format in GQA_BMS_FORMATS:
+        raise ValueError(
+            f"BMS kv_format {kv_format!r} requires split compile_qwen4_attn_projection_aot + "
+            "compile_qwen4_attn_post_aot with staging operands"
+        )
     max_rows = _check_rows(max_rows)
     if fp8_only is not None and fp8:
         raise ValueError("fp8 and fp8_only are exclusive")
@@ -808,11 +898,26 @@ class _SparseGqa:
         self.plan_capacity_rows = int(plan_capacity_rows)
         self.layout = _gqa_layout(g, max_rows, route=route)
         self.kv_format = kv_format
-        from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, integer_record_layout
+        from b12x.attention._shared.gqa_int_cache import (
+            GQA_ALL_INT_FORMATS, GQA_BMS_FORMATS, integer_page_layout, integer_record_layout,
+        )
+        from b12x.attention._shared.kv_int_quant import KV_BMS_SEAL_ROWS
+
+        record_bytes = g.kv_record_bytes(kv_format)
+        self.is_bms = kv_format in GQA_BMS_FORMATS
+        if self.is_bms and g.page_rows != KV_BMS_SEAL_ROWS:
+            raise ValueError(
+                f"Qwen4 BMS sparse_gqa requires page_rows == {KV_BMS_SEAL_ROWS}, got {g.page_rows}"
+            )
         self.int_layout = (integer_record_layout(g.kv_heads, g.head_dim, g.head_dim, kv_format)
-                           if kv_format in GQA_INT_FORMATS else None)
-        token = g.kv_record_bytes(kv_format) // (1 if kv_format == "fp8" or self.int_layout is not None else 2)
-        strides = (g.page_rows * token, token, 0 if self.int_layout is not None else g.head_dim)
+                           if kv_format in GQA_ALL_INT_FORMATS else None)
+        self.page_layout = (integer_page_layout(g.kv_heads, g.head_dim, g.head_dim, kv_format,
+                                                page_rows=g.page_rows)
+                            if self.is_bms else None)
+        token = record_bytes // (1 if kv_format == "fp8" or self.int_layout is not None else 2)
+        page_stride = (self.page_layout.page_stride_bytes
+                       if self.page_layout is not None else g.page_rows * token)
+        strides = (page_stride, token, 0 if self.int_layout is not None else g.head_dim)
         common = dict(q_heads=g.heads, kv_heads=g.kv_heads, kv_is_fp8=kv_format == "fp8", page_size=g.page_rows,
                       key_strides=strides, value_strides=strides, selection_width=g.sparse_topk,
                       inline_scale_offsets=(2 * g.kv_heads * g.head_dim,
@@ -924,6 +1029,9 @@ def compile_qwen4_sparse_gqa_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_ro
                                  plan_capacity_rows: int = SPLIT_MAX_ROWS,
                                  live_rows: bool = False) -> AotProgram:
     """Explicit prefill/direct or decode/split GQA; live rows never choose the recipe."""
+    from b12x.attention._shared.gqa_int_cache import GQA_BMS_FORMATS
+    from b12x.attention._shared.kv_int_quant import KV_BMS_PAGE_VERSION
+
     max_rows = _check_rows(max_rows)
     if route not in ("decode", "prefill"):
         raise ValueError("route must be decode or prefill")
@@ -931,6 +1039,13 @@ def compile_qwen4_sparse_gqa_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_ro
         raise ValueError("live_rows is supported only for decode sparse_gqa programs")
     if type(plan_capacity_rows) is not int or not 1 <= plan_capacity_rows <= SPLIT_MAX_ROWS:
         raise ValueError("plan_capacity_rows outside sparse GQA numerical domain")
+    record_bytes = g.kv_record_bytes(kv_format)
+    page_stride_bytes = g.kv_page_stride_bytes(kv_format)
+    is_bms = kv_format in GQA_BMS_FORMATS
+    if is_bms and route == "decode" and max_rows > SPLIT_MAX_ROWS:
+        raise ValueError(
+            f"BMS decode sparse_gqa requires max_rows <= {SPLIT_MAX_ROWS} (RFC #402 C5), got {max_rows}"
+        )
     # The MoE target, prefill and verify use the same direct per-query reduction.
     physical_route = "prefill" if isinstance(g, Qwen4MoeGeometry) else route
     launch = _SparseGqa(g, max_rows, direct_kv_warps, split_kv_warps, kv_format, physical_route, plan_capacity_rows)
@@ -938,7 +1053,7 @@ def compile_qwen4_sparse_gqa_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_ro
     n, d = g.heads, g.head_dim
     operands = with_live_rows((
         Operand("query", torch.bfloat16, f"[rows,{n},{d}]"),
-        Operand("kv_cache", torch.uint8, f"[pages,{g.page_rows * g.kv_record_bytes(kv_format)}]"),
+        Operand("kv_cache", torch.uint8, f"[pages,{page_stride_bytes}]"),
         Operand("positions", torch.int64, "[rows]", align=8),
         Operand("page_table", torch.int32, "[rows|1,table_stride]", align=4),
         Operand("indices", torch.int32, f"[rows,{g.sparse_topk}]", align=4),
@@ -952,7 +1067,12 @@ def compile_qwen4_sparse_gqa_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_ro
         geometry={"heads": n, "kv_heads": g.kv_heads, "head_dim": d, "width": g.sparse_topk,
                   "softmax_scale": g.softmax_scale, "max_rows": max_rows, "split_max_rows": SPLIT_MAX_ROWS,
                   "kv_warps": list(launch.kv_warps), "kv_format": kv_format,
-                  "record_bytes": g.kv_record_bytes(kv_format), "route": route,
+                  "record_bytes": record_bytes, "route": route,
+                  **({"bms_version": KV_BMS_PAGE_VERSION,
+                      "header_bytes": launch.page_layout.header_bytes,
+                      "page_stride_bytes": page_stride_bytes,
+                      "page_rows": g.page_rows}
+                     if is_bms else {}),
                   **({"reduction": "direct"} if isinstance(g, Qwen4MoeGeometry) else {}),
                   **({"attention_plan_capacity_rows": plan_capacity_rows,
                       "attention_plan_scratch": [{"rows_cap": cap, "scratch": sparse_gqa_scratch_bytes(

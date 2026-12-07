@@ -167,6 +167,10 @@ def compile_qwen_dense_gdn_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, max_row
 
 class _Producer:
     def __init__(self, g: QwenDenseGeometry, rows: int, kv_format: str = "bf16"):
+        from b12x.attention._shared.gqa_int_cache import GQA_BMS_FORMATS
+
+        if kv_format in GQA_BMS_FORMATS:
+            raise ValueError(f"dense Qwen FP8 does not yet support BMS kv_format {kv_format!r}")
         g.kv_record_bytes(kv_format)
         self.g, self.kv_format = g, kv_format
         self.proj = _projection(g.attn_in_width, g.hidden, rows)
@@ -225,6 +229,10 @@ def compile_qwen_dense_projection_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, 
 
 def compile_qwen_dense_producer_fp8_aot(g: QwenDenseGeometry = QWEN38_27B, *, max_rows: int,
                                       kv_format: str = "bf16"):
+    from b12x.attention._shared.gqa_int_cache import GQA_BMS_FORMATS
+
+    if kv_format in GQA_BMS_FORMATS:
+        raise ValueError(f"dense Qwen FP8 does not yet support BMS kv_format {kv_format!r}")
     record_bytes = g.kv_record_bytes(kv_format)
     launch = _Producer(g, max_rows, kv_format)
     return compile_program(launch, name="qwen_dense_producer_fp8", operands=(
