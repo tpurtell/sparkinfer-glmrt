@@ -29,7 +29,8 @@ def _encode(x, format):
     groups = x.reshape(*x.shape[:-1], width // block, block)
     amax = groups.abs().amax(-1)
     if format == "nvfp4":
-        scale = (amax / 6).clamp(max=448).to(torch.float8_e4m3fn).float().clamp_min(2.0 ** -9)
+        # IEEE division like div_rn_f32 (no scalar reciprocal multiply near E4M3 ties).
+        scale = (amax / torch.full_like(amax, 6.0)).clamp(max=448).to(torch.float8_e4m3fn).float().clamp_min(2.0 ** -9)
         values = groups / scale[..., None]
         grid = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6.])
         dist = (values.abs().clamp_max(6)[..., None] - grid).abs()

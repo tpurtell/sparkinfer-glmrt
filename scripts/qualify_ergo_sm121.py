@@ -102,7 +102,9 @@ def oracle_mxfp4_quant_dequant_f32(x: torch.Tensor) -> torch.Tensor:
     orig_shape = x.shape
     groups = x.float().reshape(-1, orig_shape[-1] // 32, 32)
     amax = groups.abs().amax(dim=-1).clamp_min(6.0 * (2.0 ** -126))
-    bits = (amax / 6.0).contiguous().view(torch.int32)
+    # Tensor/tensor IEEE division like the kernels' div_rn_f32: PyTorch CUDA lowers
+    # tensor / python_scalar to a reciprocal multiply (e.g. amax=6.0 -> 1.0000001).
+    bits = (amax / torch.full_like(amax, 6.0)).contiguous().view(torch.int32)
     scale_u8 = ((bits >> 23) + ((bits & 0x7FFFFF) != 0)).to(torch.uint8)
     scale_f32 = (scale_u8.int() << 23).view(torch.float32)
     scaled = groups / scale_f32.unsqueeze(-1)
@@ -142,7 +144,9 @@ def encode_wire_torch(x: torch.Tensor, fmt: str) -> torch.Tensor:
     if fmt == "nvfp4":
         groups = xf.reshape(-1, width // 16, 16)
         amax = groups.abs().amax(dim=-1)
-        codes = (amax / 6.0).clamp(max=448.0).to(torch.float8_e4m3fn).view(torch.uint8)
+        # IEEE division like div_rn_f32; a scalar reciprocal multiply can land on an
+        # E4M3 tie (amax=0x40e3ffff: 1.1875 -> 1.25 instead of 1.1874999 -> 1.125).
+        codes = (amax / torch.full_like(amax, 6.0)).clamp(max=448.0).to(torch.float8_e4m3fn).view(torch.uint8)
         codes = torch.where(amax == 0, torch.zeros_like(codes), codes.clamp_min(1))
         scale = codes.view(torch.float8_e4m3fn).float()
         normed = groups / torch.where(scale == 0, torch.ones_like(scale), scale).unsqueeze(-1)
