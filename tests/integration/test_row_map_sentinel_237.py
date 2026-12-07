@@ -3,7 +3,7 @@
 ``Int64(row_map[i])`` sign-extends a uint32 0xFFFFFFFF to -1, which passed
 the old ``row < rows`` guards: expert_partial read up to ``topk*width`` elements
 before ``fc2`` and Muse TP combine read ``weights`` and wrote ``out`` before
-their bases. Guarded regions must leave their records untouched/zero, valid
+their bases. Guarded regions must leave their records untouched, valid
 regions must stay bitwise identical, and memcheck must stay clean with each
 operand in its own allocation.
 """
@@ -70,8 +70,9 @@ def test_expert_partial_sentinel_rows_skipped(format, rotated):
     view = (lambda t: t.view(torch.int16)) if out.dtype == torch.bfloat16 else (lambda t: t)
     for region in (0, 2, 3):
         assert torch.equal(view(out[region]), view(ref[region])), region
-    # A skipped region writes zero records (no pad bytes leak in).
-    assert (out[1].contiguous().view(torch.uint8) == 0).all()
+    # A skipped region is left untouched, exactly like a row >= rows.
+    fill = torch.full_like(out[1], 0x55 if out.dtype == torch.uint8 else 7.0)
+    assert torch.equal(view(out[1]), view(fill))
 
 
 @pytest.mark.parametrize("format", FORMATS)
