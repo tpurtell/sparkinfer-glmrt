@@ -245,8 +245,7 @@ def _split_lse_head_view(
 # Merge CTA geometry: one CTA per (row, head, 128-wide output group) with
 # 128 threads. Thread ``t`` owns output vector ``t & 15`` (eight bf16) and
 # split lane ``t >> 4``. A pass covers 64 split slots (eight per lane), so
-# every partial vector of a pass is fetched by exactly one thread and all of
-# a thread's loads are issued before any is consumed; passes repeat until
+# each nonzero-weight partial vector is fetched by one thread. Passes repeat until
 # ``num_chunks`` slots are covered, and the lanes are summed through shared
 # memory.
 _MERGE_THREADS = 128
@@ -293,54 +292,34 @@ def _merge_accumulate_pass(
 ):
     """Accumulate this thread's slots ``slot_base + slot_lane + 8k`` into ``acc``.
 
-    Load indices are clamped to ``last_slot`` so absent slots re-read a valid
-    partial; their weight is zero and the zero-weight guard keeps a poisoned
-    partial of an empty split out of the sum.
+    A zero-weight split can have unwritten partials. Check its weight before
+    accessing tmp_output, including for an empty row or a padded split slot.
     """
-    if cutlass.const_expr(vector_partials):
-        loaded = []
-        for k in cutlass.range_constexpr(slots_per_lane):
-            slot = slot_base + slot_lane + Int32(k * _MERGE_SLOT_LANES)
+    for k in cutlass.range_constexpr(slots_per_lane):
+        slot = slot_base + slot_lane + Int32(k * _MERGE_SLOT_LANES)
+        w = ld_shared_f32(weights_addr + slot * Int32(4))
+        if w != Float32(0.0):
             if slot > last_slot:
                 slot = last_slot
-            src = get_ptr_as_int64(
-                tmp_output,
-                cute.crd2idx((q_idx, head_idx, slot, dim0), tmp_output.layout),
-            )
-            if cutlass.const_expr(tmp_output.element_type == Float32):
-                lo = ld_global_v4_u32(src)
-                hi = ld_global_v4_u32(src + Int64(16))
-                loaded.append((lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]))
-            else:
-                loaded.append(ld_global_v4_u32(src))
-        for k in cutlass.range_constexpr(slots_per_lane):
-            w = ld_shared_f32(
-                weights_addr
-                + (slot_base + slot_lane + Int32(k * _MERGE_SLOT_LANES)) * Int32(4)
-            )
-            if w != Float32(0.0):
+            if cutlass.const_expr(vector_partials):
+                src = get_ptr_as_int64(
+                    tmp_output,
+                    cute.crd2idx((q_idx, head_idx, slot, dim0), tmp_output.layout),
+                )
                 if cutlass.const_expr(tmp_output.element_type == Float32):
+                    words = ld_global_v4_u32(src) + ld_global_v4_u32(src + Int64(16))
                     i = 0
-                    for x in loaded[k]:
+                    for x in words:
                         acc[i] = acc[i] + w * _u32_to_f32(x)
                         i += 1
                 else:
-                    x0, x1, x2, x3 = loaded[k]
+                    words = ld_global_v4_u32(src)
                     i = 0
-                    for x in (x0, x1, x2, x3):
+                    for x in words:
                         acc[i] = acc[i] + w * _u32_to_f32(x << Uint32(16))
                         acc[i + 1] = acc[i + 1] + w * _u32_to_f32(x & Uint32(0xFFFF0000))
                         i += 2
-    else:
-        for k in cutlass.range_constexpr(slots_per_lane):
-            slot = slot_base + slot_lane + Int32(k * _MERGE_SLOT_LANES)
-            if slot > last_slot:
-                slot = last_slot
-            w = ld_shared_f32(
-                weights_addr
-                + (slot_base + slot_lane + Int32(k * _MERGE_SLOT_LANES)) * Int32(4)
-            )
-            if w != Float32(0.0):
+            else:
                 for i in cutlass.range_constexpr(8):
                     acc[i] = acc[i] + w * Float32(
                         tmp_output[q_idx, head_idx, slot, dim0 + Int32(i)]
@@ -369,8 +348,8 @@ def _merge_split_partials(
     optional sink into the normalizer exactly as the previous per-lane online
     merge did, and stores every slot's normalized weight (zero past
     ``num_chunks`` and for -inf LSEs) to shared memory.
-    Phase 2: passes of 64 slots accumulate weighted partials in fp32 with the
-    loads of a pass issued up front, and the eight split lanes are summed
+    Phase 2: passes of 64 slots accumulate nonzero-weight partials in fp32,
+    and the eight split lanes are summed
     through shared memory before the sixteen output vectors are stored.
     """
     static_passes, slots_per_lane = _merge_pass_plan(static_num_chunks)
@@ -750,7 +729,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
         )
         merge_spec = KernelCompileSpec.from_key(
             "attention.mla.merge",
-            7,
+            8,
             merge_cache_key,
             labels=(
                 "tmp_output",
@@ -813,7 +792,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
     )
     merge_spec = KernelCompileSpec.from_key(
         "attention.mla.sink_merge",
-        7,
+        8,
         merge_cache_key,
         labels=(
             "tmp_output",
