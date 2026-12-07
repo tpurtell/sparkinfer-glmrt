@@ -84,6 +84,12 @@ from b12x.attention._shared.kv_int_quant import (
     ld_shared_u16_zext,
     u8x4_rope_to_bf16x2x2,
 )
+from b12x.attention._shared.mla.bms import (
+    MLA_BMS_HEADER_BYTES,
+    MLA_BMS_SCALE_OFFSET,
+    mla_bms_decode_pair,
+    mla_bms_header_ptr,
+)
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
 from ._math import (
@@ -388,9 +394,14 @@ def _u8x4_per_elem_bias_to_bf16x2x2(
     )
 
 
-def smem_bytes(record_bytes: int) -> int:
+_BMS_HEADERS = (CHUNK // 16) * MLA_BMS_HEADER_BYTES
+_BMS_SCORES = QUERY_TILE * HEADS_PER_TILE * (CHUNK // 16) * 4
+
+
+def smem_bytes(record_bytes: int, *, bms: bool = False) -> int:
     """Dynamic shared storage of one tile (the three areas are 16-byte aligned)."""
-    return Q_BYTES + max(HALF_CHUNK * int(record_bytes), STAGING_BYTES) + P_HALF_BYTES
+    return (Q_BYTES + max(HALF_CHUNK * int(record_bytes), STAGING_BYTES) + P_HALF_BYTES
+            + (_BMS_HEADERS + _BMS_SCORES if bms else 0))
 
 
 class DenseMlaIntPrefillKernel:
@@ -403,6 +414,7 @@ class DenseMlaIntPrefillKernel:
         window_size: int | None = None,
         use_f16_i8: bool = False,
         coalesced_epilogue: bool = False,
+        bms: bool = False,
         min_blocks: int = 1,
     ):
         if num_heads % HEADS_PER_TILE:
@@ -426,6 +438,9 @@ class DenseMlaIntPrefillKernel:
             raise ValueError("unsupported int MLA record alignment")
         if use_f16_i8 and lay.content_fmt != "i8":
             raise ValueError("use_f16_i8 requires i8 latent records")
+        self.bms = bool(bms)
+        if self.bms and (page_size != CHUNK or lay.content_fmt != "i4"):
+            raise ValueError("MLA block means require 64-row pages of i4 latent records")
         self.kv_layout = lay
         self.num_heads = int(num_heads)
         self.page_size = int(page_size)
@@ -449,7 +464,7 @@ class DenseMlaIntPrefillKernel:
             and (not self.i4)
             and (self.kv_bytes >= 16384)
         )
-        total = smem_bytes(self.record_bytes)
+        total = smem_bytes(self.record_bytes, bms=self.bms)
         if total + _STATIC_SMEM >= 101376:
             raise ValueError(f"int MLA prefill tile needs {total} bytes of SMEM")
 
@@ -463,6 +478,10 @@ class DenseMlaIntPrefillKernel:
             "kv": cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, self.kv_bytes], 16],
             "p": cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, P_HALF_BYTES], 16],
         }
+        if self.bms:
+            Storage.__annotations__["bms"] = cute.struct.Align[
+                cute.struct.MemRange[cutlass.Uint8, _BMS_HEADERS + _BMS_SCORES], 16
+            ]
         return cute.struct(Storage)
 
     @cute.jit
@@ -697,6 +716,87 @@ class DenseMlaIntPrefillKernel:
 
     # ------------------------------------------------------------------ math
     @cute.jit
+    def _prepare_bms_page(
+        self, q_addr: Int32, header_smem: Int32, header_global: Int64,
+        warp: Int32, lane: Int32,
+    ):
+        """Load all four physical headers once and compute Q · mean for the tile."""
+        thread = warp * Int32(32) + lane
+        # The previous page's final PV reads can still be in flight on other warps.
+        cute.arch.barrier(barrier_id=2, number_of_threads=256)
+        if thread < Int32(_BMS_HEADERS // 16):
+            offset = thread * Int32(16)
+            h0, h1, h2, h3 = ld_global_nc_v4_u32(header_global + offset.to(Int64))
+            st_shared_v4_u32(header_smem + offset, h0, h1, h2, h3)
+        cute.arch.barrier(barrier_id=2, number_of_threads=256)
+
+        # Each warp owns one query row and eight heads. A warp dot uses eight
+        # consecutive pairs per lane across all 512 dimensions. Undo the query
+        # writer's within-32-channel transpose when loading a pair.
+        query = warp >> Int32(1)
+        head_start = (warp & Int32(1)) * Int32(8)
+        row = q_addr + (query * Int32(HEADS_PER_TILE) + head_start) * Int32(Q_ROW_BYTES)
+        for block in cutlass.range_constexpr(CHUNK // 16):
+            header = header_smem + Int32(block * MLA_BMS_HEADER_BYTES)
+            scale = cvt_f16_bits_to_f32(ld_shared_u16_zext(header + Int32(MLA_BMS_SCALE_OFFSET)))
+            score = cute.make_rmem_tensor(8, Float32)
+            for h in cutlass.range_constexpr(8):
+                score[h] = Float32(0)
+            if scale > Float32(0):
+                for step in cutlass.range_constexpr(8):
+                    pair = Int32(step * 32) + lane
+                    mu0, mu1 = mla_bms_decode_pair(ld_shared_u8_zext(header + pair), scale)
+                    perm = (pair & Int32(-16)) + ((pair & Int32(3)) << Int32(2)) + ((pair >> Int32(2)) & Int32(3))
+                    for h in cutlass.range_constexpr(8):
+                        qw = ld_shared_u32(row + Int32(h * Q_ROW_BYTES) + perm * Int32(4))
+                        score[h] = score[h] + _bf16_lo(qw) * mu0
+                        score[h] = score[h] + _bf16_hi(qw) * mu1
+            for h in cutlass.range_constexpr(8):
+                dot = score[h]
+                for bit in cutlass.range_constexpr(5):
+                    dot = dot + cute.arch.shuffle_sync_bfly(dot, offset=1 << bit)
+                if lane == Int32(0):
+                    slot = (query * Int32(HEADS_PER_TILE) + head_start + Int32(h)) * Int32(4)
+                    st_shared_f32(header_smem + Int32(_BMS_HEADERS) + (slot + Int32(block)) * Int32(4), dot)
+        cute.arch.barrier(barrier_id=2, number_of_threads=256)
+
+    @cute.jit
+    def _fold_bms_scores(self, scores, header_smem: Int32, query: Int32, head: Int32, block: Int32):
+        for h in cutlass.range_constexpr(2):
+            slot = (query * Int32(HEADS_PER_TILE) + head + Int32(8 * h)) * Int32(4) + block
+            delta = ld_shared_f32(header_smem + Int32(_BMS_HEADERS) + slot * Int32(4))
+            if delta != Float32(0):
+                scores[h * 2] = scores[h * 2] + delta
+                scores[h * 2 + 1] = scores[h * 2 + 1] + delta
+        return scores
+
+    @cute.jit
+    def _fold_bms_values(self, acc, p_regs, header: Int32, warp: Int32, tid: Int32):
+        # Use the exact staged BF16 probabilities consumed by the residual MMA.
+        scale = cvt_f16_bits_to_f32(ld_shared_u16_zext(header + Int32(MLA_BMS_SCALE_OFFSET)))
+        if scale > Float32(0):
+            sums = cute.make_rmem_tensor((QUERY_TILE, 2), Float32)
+            for q in cutlass.range_constexpr(QUERY_TILE):
+                for h in cutlass.range_constexpr(2):
+                    a, b = p_regs[q][h], p_regs[q][h + 2]
+                    partial = (_bf16_lo(a) + _bf16_hi(a)) + (_bf16_lo(b) + _bf16_hi(b))
+                    for offset in (1, 2):
+                        partial = partial + cute.arch.shuffle_sync_bfly(partial, offset=offset)
+                    sums[q, h] = partial
+            # The i4 value epilogue interleaves two neighboring nibbles from
+            # adjacent N-tiles. Lane t owns channels 4t..4t+3 in each group of 16.
+            for tile in cutlass.range_constexpr(4):
+                for pair in cutlass.range_constexpr(2):
+                    byte = warp * Int32(32) + Int32(tile * 8 + pair) + tid * Int32(2)
+                    m0, m1 = mla_bms_decode_pair(ld_shared_u8_zext(header + byte), scale)
+                    for q in cutlass.range_constexpr(QUERY_TILE):
+                        for h in cutlass.range_constexpr(2):
+                            i = tile * 8 + pair + 2 * h
+                            acc[q][i] = acc[q][i] + sums[q, h] * m0
+                            acc[q][i + 4] = acc[q][i + 4] + sums[q, h] * m1
+        return acc
+
+    @cute.jit
     def _scores(self, q_base_addr: Int32, q_pair: Int32, s_kv: Int32, first_in_half: Int32, lane: Int32):
         """Sixteen heads x 8 candidates for the two queries staged at ``q_base_addr + q_pair``."""
         rec = self.record_bytes
@@ -926,6 +1026,7 @@ class DenseMlaIntPrefillKernel:
         q_addr: Int32,
         kv_base: Int32,
         p_base: Int32,
+        bms_addr: Int32,
         mbar_base,
         cache_bytes: cute.Tensor,
         page_table: cute.Tensor,
@@ -987,9 +1088,19 @@ class DenseMlaIntPrefillKernel:
                 else Int32(local) * Int32(CHUNK)
             )
 
+            if cutlass.const_expr(self.bms):
+                page_id = Int64(page_table[table_base + chunk_begin.to(Int64) // Int64(CHUNK)])
+                header = mla_bms_header_ptr(get_ptr_as_int64(cache_bytes, Int64(0)), page_id,
+                                            page_stride_bytes, Int64(CHUNK), Int64(rec), Int32(0))
+                self._prepare_bms_page(q_addr, bms_addr, header, warp_id, lane)
+
             # --- Half chunk 0 (records 0..31) ---
             cute.arch.mbarrier_wait(mbar_base + Int32(0), phase=phase)
             qk_h0_a, qk_h0_b = self._scores(q_addr, q_pair, kv_base, first_in_half_h0, lane)
+            if cutlass.const_expr(self.bms):
+                block = s_my + Int32(0)
+                qk_h0_a = self._fold_bms_scores(qk_h0_a, bms_addr, q_pair * Int32(2), gid, block)
+                qk_h0_b = self._fold_bms_scores(qk_h0_b, bms_addr, q_pair * Int32(2) + Int32(1), gid, block)
             codes0, sc01_0, sc89_0, zps0 = self._snapshot_values(kv_base, warp_id, lane)
             codes1, sc01_1, sc89_1, zps1 = self._snapshot_values(slab1, warp_id, lane)
 
@@ -1027,6 +1138,10 @@ class DenseMlaIntPrefillKernel:
             cute.arch.mbarrier_wait(mbar_base + Int32(1), phase=phase)
             phase ^= Int32(1)
             qk_h1_a, qk_h1_b = self._scores(q_addr, q_pair, kv_base, first_in_half_h1, lane)
+            if cutlass.const_expr(self.bms):
+                block = s_my + Int32(2)
+                qk_h1_a = self._fold_bms_scores(qk_h1_a, bms_addr, q_pair * Int32(2), gid, block)
+                qk_h1_b = self._fold_bms_scores(qk_h1_b, bms_addr, q_pair * Int32(2) + Int32(1), gid, block)
             codes2, sc01_2, sc89_2, zps2 = self._snapshot_values(kv_base, warp_id, lane)
             codes3, sc01_3, sc89_3, zps3 = self._snapshot_values(slab1, warp_id, lane)
 
@@ -1337,6 +1452,10 @@ class DenseMlaIntPrefillKernel:
                                     a0, a1, a2, a3, b0, b1,
                                 )
 
+                        if cutlass.const_expr(self.bms):
+                            header = bms_addr + Int32((half * 2 + slab) * MLA_BMS_HEADER_BYTES)
+                            acc = self._fold_bms_values(acc, p_regs, header, warp_id, tid)
+
             for q in cutlass.range_constexpr(QUERY_TILE):
                 for i in cutlass.range_constexpr(32):
                     acc_frag[q * 32 + i] = acc[q][i]
@@ -1563,6 +1682,9 @@ class DenseMlaIntPrefillKernel:
         kv_addr = shared_ptr_to_u32(storage.kv.data_ptr())
         q_addr = shared_ptr_to_u32(storage.q.data_ptr())
         p_addr = shared_ptr_to_u32(storage.p.data_ptr())
+        bms_addr = Int32(0)
+        if cutlass.const_expr(self.bms):
+            bms_addr = shared_ptr_to_u32(storage.bms.data_ptr())
         mbar_base = cute.recast_ptr(
             storage.q.data_ptr() + Int32(MBAR_OFFSET), dtype=cutlass.Uint64
         )
@@ -1623,7 +1745,7 @@ class DenseMlaIntPrefillKernel:
             visible_end_3 = Int32(0)
 
         self._run_quad(
-            q_addr, kv_addr, p_addr, mbar_base,
+            q_addr, kv_addr, p_addr, bms_addr, mbar_base,
             cache_bytes, page_table, table_base, page_stride_bytes, cache_length,
             first_chunk, active_chunks,
             visible_end_0, visible_end_1, visible_end_2, visible_end_3,
