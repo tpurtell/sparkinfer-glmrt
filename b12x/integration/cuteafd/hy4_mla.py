@@ -3308,6 +3308,10 @@ class _Hy4Fp8MlaForward:
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid & Int32(31)
         warp_id = tid >> Int32(5)
+        # Note: `_Hy4DsaPartialChunks._launch` already advances `query`, `page_table`,
+        # `cache_seqlens`, `output`, and `final_lse` by `row_offset` (while `partial_output` /
+        # `partial_lse` scratch is sized for one chunk `count <= row_chunk_size`), so
+        # `query_row` is intentionally chunk-local (matching `_Hy4I8MlaForward` & `_Hy4I8MergeKernel`).
         query_row = Int32(cute.arch.block_idx()[0])
         head_tile = Int32(cute.arch.block_idx()[1])
         split = Int32(cute.arch.block_idx()[2])

@@ -1202,13 +1202,62 @@ def test_hy4_and_hy4f_bms_context_split_partial_and_gather_gpu(family: str, kv_c
         cos = _cosine(out_cs[r], out_full[r])
         assert cos >= 0.999, f"family={family} r={r} cos={cos}"
 
-    # live_rows check on partial
+    # live_rows check on partial (single chunk)
     o_l = torch.full_like(o0_h0, 3.0)
     l_l = torch.full_like(l0_h0, 3.0)
     _run(p_p0_live, query, pool0, pt0, len0, cu, o_l, l_l, sc_p,
               torch.tensor([2], device=dev, dtype=torch.int32), rows, pt_w, 16)
     assert torch.equal(o_l[:2], o0_h0[:2]) and torch.equal(l_l[:2], l0_h0[:2])
     assert (o_l[2:] == 3.0).all() and (l_l[2:] == 3.0).all()
+
+    # 3. Multi-chunk row_offset > 0 regression (Review #1196):
+    #    rows=96 > row_chunk_size=64 (chunk 0 = [0..63], chunk 1 = [64..95] with first=64)
+    #    and live_rows=80 > 64 across both h0 and h_half. Proves chunk 1 reads rows [64..79]
+    #    and writes [64..79] without corrupting chunk 0 [0..63] or touching padded tail [80..95].
+    p_p1_live = hmla.compile_hy4_mla_dsa_partial_aot(
+        g_full, max_rows=128, head_begin=half, head_count=half, num_splits=16, row_chunk_size=64, live_rows=True
+    )
+    mc_rows, mc_live = 96, 80
+    mc_q = torch.randn((mc_rows, full_heads, 576), device=dev, dtype=torch.bfloat16) * 0.4
+    # Make chunk 1 queries strongly distinct from chunk 0 queries so any mis-indexing fails immediately.
+    mc_q[64:] = -mc_q[64:] - 0.35
+    mc_pt = torch.full((mc_rows, pt_w), -1, device=dev, dtype=torch.int32)
+    mc_len = torch.empty((mc_rows,), device=dev, dtype=torch.int32)
+    for r in range(mc_rows):
+        L = 24 + ((r * 19) % 150)
+        mc_pt[r, :L] = torch.randperm(n_tok_r, device=dev, dtype=torch.int32)[:L]
+        mc_len[r] = L
+    mc_cu = torch.arange(mc_rows + 1, device=dev, dtype=torch.int32)
+    sc_mc = torch.empty((p_p0.scratch["scratch"](mc_rows),), device=dev, dtype=torch.uint8)
+    live_80 = torch.tensor([mc_live], device=dev, dtype=torch.int32)
+
+    for hb, p_base, p_live in ((0, p_p0, p_p0_live), (half, p_p1, p_p1_live)):
+        mc_o_ref = torch.empty((mc_rows, half, 512), device=dev, dtype=torch.bfloat16)
+        mc_l_ref = torch.empty((mc_rows, half), device=dev, dtype=torch.float32)
+        _run(p_base, mc_q, pool0, mc_pt, mc_len, mc_cu, mc_o_ref, mc_l_ref, sc_mc, mc_rows, pt_w, 16)
+
+        mc_o_live = torch.full((mc_rows, half, 512), 3.0, device=dev, dtype=torch.bfloat16)
+        mc_l_live = torch.full((mc_rows, half), 3.0, device=dev, dtype=torch.float32)
+        _run(p_live, mc_q, pool0, mc_pt, mc_len, mc_cu, mc_o_live, mc_l_live, sc_mc, live_80, mc_rows, pt_w, 16)
+
+        # Bitwise equality across ALL 80 live rows (both chunk 0 [0..63] and chunk 1 [64..79])
+        assert torch.equal(mc_o_live[:mc_live], mc_o_ref[:mc_live]), f"multichunk live out mismatch hb={hb}"
+        assert torch.equal(mc_l_live[:mc_live], mc_l_ref[:mc_live]), f"multichunk live lse mismatch hb={hb}"
+        # Padded tail [80..95] strictly untouched
+        assert (mc_o_live[mc_live:] == 3.0).all() and (mc_l_live[mc_live:] == 3.0).all()
+
+        # Verify representative rows in BOTH chunk 0 (0, 17, 63) and chunk 1 (64, 71, 79) against FP32 Torch oracle
+        for r in (0, 17, 63, 64, 71, 79):
+            L = int(mc_len[r].item())
+            sl = mc_pt[r, :L]
+            kl, kr = _torch_dequant_bms_slots(pool0, sl, g_full.kv_layout)
+            ref_a, ref_l = _torch_sparse_mla_oracle(
+                mc_q[r, hb : hb + half], kl, kr, sl >= 0, sink=None, lse_base="2"
+            )
+            cos = _cosine(mc_o_live[r], ref_a)
+            lse_err = (mc_l_live[r] - ref_l).abs().max().item()
+            assert cos >= 0.999, f"multichunk family={family} hb={hb} r={r} cos={cos}"
+            assert lse_err <= 0.04, f"multichunk family={family} hb={hb} r={r} lse_err={lse_err}"
 
 
 @pytest.mark.parametrize("family", ["hy4", "hy4f"])
