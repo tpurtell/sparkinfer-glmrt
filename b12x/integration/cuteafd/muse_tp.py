@@ -82,7 +82,8 @@ class TpCombine(PartialReader):
         accumulator = cute.make_rmem_tensor((self.width // 256,), Float32)
         accumulator.fill(0.0)
         totals = cutlass.utils.SmemAllocator().allocate_tensor(Float32, cute.make_layout((8,)))
-        if row < Int64(live):
+        # row_map is uint32: Int64() sign-extends 0xFFFFFFFF to -1, so bound both sides.
+        if row >= Int64(0) and row < Int64(live):
             for route in cutlass.range_constexpr(self.topk):
                 squares = Float32(0.0)
                 for slab in cutlass.range_constexpr(self.width // 1024):
