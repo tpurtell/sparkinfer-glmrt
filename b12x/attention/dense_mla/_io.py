@@ -281,8 +281,6 @@ def issue_ds_mla_page_gather_pipelined(
     batch_r = cute.make_rmem_tensor((4,), Uint32)
 
     warp_source_base = Int64(0)
-    warp_physical = Int32(0)
-    warp_in_page = Int32(0)
     if cutlass.const_expr(
         page_size >= records_per_warp
         and page_size % records_per_warp == 0
@@ -299,44 +297,6 @@ def issue_ds_mla_page_gather_pipelined(
             warp_physical.to(Int64) * page_stride_bytes
             + warp_in_page.to(Int64) * record_stride_bytes_global,
         )
-
-    if cutlass.const_expr(bms):
-        bms_mu = cute.make_rmem_tensor((16,), Float32)
-        for m_i in cutlass.range_constexpr(16):
-            bms_mu[m_i] = Float32(0.0)
-        if warp_token_begin < token_end:
-            hdr_ptr = mla_bms_header_ptr(
-                get_ptr_as_int64(cache_bytes, Int64(0)),
-                warp_physical.to(Int64),
-                page_stride_bytes,
-                Int64(page_size),
-                record_stride_bytes_global,
-                warp_in_page >> Int32(4),
-            )
-            # Issue header scale + payload loads together BEFORE mbarrier_wait so
-            # DRAM latency overlaps completely with the math warps' previous chunk.
-            bms_scale_bits = ld_global_nc_u16(hdr_ptr + Int64(MLA_BMS_SCALE_OFFSET))
-            h0, h1 = ld_global_nc_v2_u32(hdr_ptr + (io_lane * Int32(8)).to(Int64))
-            if bms_scale_bits != Uint32(0):
-                bms_scale = cvt_f16_bits_to_f32(bms_scale_bits)
-                m0, m1, m2, m3, m4, m5, m6, m7 = sealkv_i4x8_to_f32x8(h0, bms_scale)
-                m8, m9, m10, m11, m12, m13, m14, m15 = sealkv_i4x8_to_f32x8(h1, bms_scale)
-                bms_mu[0] = m0
-                bms_mu[1] = m1
-                bms_mu[2] = m2
-                bms_mu[3] = m3
-                bms_mu[4] = m4
-                bms_mu[5] = m5
-                bms_mu[6] = m6
-                bms_mu[7] = m7
-                bms_mu[8] = m8
-                bms_mu[9] = m9
-                bms_mu[10] = m10
-                bms_mu[11] = m11
-                bms_mu[12] = m12
-                bms_mu[13] = m13
-                bms_mu[14] = m14
-                bms_mu[15] = m15
 
     for b in cutlass.range_constexpr(batches_per_warp):
         for sub in cutlass.range_constexpr(4):

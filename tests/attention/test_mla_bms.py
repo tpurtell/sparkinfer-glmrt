@@ -236,3 +236,72 @@ def test_spec_decode_invariance_and_frozen_resolution():
             p_ver.launch(q64[-rows:], pool, table, lengths, cu, out, lse, scratch,
                          scalars=(rows, 1, pages, p_ver.geometry["num_splits"]))
             assert torch.equal(out[-1:], ref_out) and torch.equal(lse[-1:], ref_lse)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("fmt", ("i4:i8", "i4:bf16"))
+def test_odd_chunks_partial_tail_and_bf16_rope(fmt):
+    from b12x.integration.cuteafd.kimi_mla import KimiMlaGeometry, compile_kimi_dense_mla_aot
+    from tests.integration.test_cuteafd_kimi_int_extend_range import _inputs
+    from tests.integration.test_cuteafd_mla_k2_int_bf16 import _rel_rmse
+
+    rope_fmt = fmt.split(":")[1]
+    q_base, k1_cache, table, _, _ = _inputs(fmt, "control")
+    lay = k1.mla_record_layout("i4", rope_fmt)
+    geom = KimiMlaGeometry(kv_cache=fmt)
+    stride = mla_bms_page_stride(64, lay.record_bytes)
+    pages = 3
+    token_bytes = 64 * lay.record_bytes
+    pool = torch.zeros((pages, stride), device=q_base.device, dtype=torch.uint8)
+    pool[:, :token_bytes] = k1_cache[:pages].reshape(pages, -1)
+    tbl3 = torch.arange(pages, device=q_base.device, dtype=torch.int32).view(1, pages)
+    # Odd chunk count with partial tail (175 = 2*64 + 47) exercises 3-slot ring buffer + odd-chunk Q*mu pairing.
+    n_tail = 175
+    lengths = torch.tensor([n_tail], device=q_base.device, dtype=torch.int32)
+    rows = 4
+    q = q_base[:rows].contiguous()
+    cu = torch.tensor([0, rows], device=q_base.device, dtype=torch.int32)
+    out = torch.empty((rows, geom.heads, 512), dtype=torch.bfloat16, device=q_base.device)
+    lse = torch.empty((rows, geom.heads), device=q_base.device, dtype=torch.float32)
+
+    for mode in ("decode", "extend"):
+        m_rows = 1 if mode == "decode" else rows
+        qm = q[:m_rows].contiguous()
+        cum = torch.tensor([0, m_rows], device=q_base.device, dtype=torch.int32)
+        om = out[:m_rows]
+        lm = lse[:m_rows]
+        k1_prog = compile_kimi_dense_mla_aot(geom, max_rows=m_rows, max_context=pages * 64, mode=mode, bms=False)
+        bms_prog = compile_kimi_dense_mla_aot(geom, max_rows=m_rows, max_context=pages * 64, mode=mode, bms=True)
+        scratch = torch.empty(max(16, bms_prog.scratch_bytes(m_rows)["scratch"]), dtype=torch.uint8, device=q_base.device)
+        k1_prog.launch(qm, k1_cache[:pages].contiguous(), tbl3, lengths, cum, om, lm, scratch,
+                       scalars=(m_rows, 1, pages, k1_prog.geometry["num_splits"]))
+        k1_o, k1_l = om.clone(), lm.clone()
+        bms_prog.launch(qm, pool, tbl3, lengths, cum, om, lm, scratch,
+                        scalars=(m_rows, 1, pages, bms_prog.geometry["num_splits"]))
+        assert torch.equal(om, k1_o) and torch.equal(lm, k1_l)
+
+    full_kv = []
+    for pid in range(pages):
+        c, r = k1.unpack_mla_record_torch(k1_cache[pid], lay)
+        if pid < 2:
+            rec, hdr, mean = _seal_oracle(c, r, lay)
+            pool[pid] = torch.cat((rec.flatten(), hdr.flatten()))
+            res, rope = k1.unpack_mla_record_torch(rec, lay)
+            full_kv.append(torch.cat((res.float() + mean.repeat_interleave(16, dim=0), rope.float()), dim=1))
+        else:
+            full_kv.append(torch.cat((c, r), dim=1).float())
+    kv = torch.cat([full_kv[p] for p in tbl3[0].tolist()])[:n_tail]
+    for mode in ("decode", "extend"):
+        m_rows = 1 if mode == "decode" else rows
+        qm = q[:m_rows].contiguous()
+        cum = torch.tensor([0, m_rows], device=q_base.device, dtype=torch.int32)
+        om = out[:m_rows]
+        lm = lse[:m_rows]
+        bms_prog = compile_kimi_dense_mla_aot(geom, max_rows=m_rows, max_context=pages * 64, mode=mode, bms=True)
+        scratch = torch.empty(max(16, bms_prog.scratch_bytes(m_rows)["scratch"]), dtype=torch.uint8, device=q_base.device)
+        bms_prog.launch(qm, pool, tbl3, lengths, cum, om, lm, scratch,
+                        scalars=(m_rows, 1, pages, bms_prog.geometry["num_splits"]))
+        for t in range(m_rows):
+            visible = kv[: n_tail - m_rows + t + 1]
+            oracle = ((qm[t].float() @ visible.T) * geom.softmax_scale).softmax(dim=-1) @ visible[:, :512]
+            assert _rel_rmse(om[t].float(), oracle) < 0.008
