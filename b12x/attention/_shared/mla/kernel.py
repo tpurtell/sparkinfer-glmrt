@@ -1358,6 +1358,8 @@ class UnifiedDecodeKernel:
         native_bounds=None,
         live_rows_cap=None,
         live_rows_ptr=None,
+        live_rows_offset=None,
+        swa_indices_row_stride=None,
     ):
         t = self.traits
         L = self.layout
@@ -1368,7 +1370,12 @@ class UnifiedDecodeKernel:
         token_idx, head_block, split_idx = cute.arch.block_idx()
         token_idx = Int32(token_idx)
         if cutlass.const_expr(live_rows_ptr is not None):
-            if token_idx >= load_live_rows(live_rows_cap, live_rows_ptr):
+            live_row_idx = (
+                token_idx
+                if cutlass.const_expr(live_rows_offset is None)
+                else (live_rows_offset + token_idx)
+            )
+            if live_row_idx >= load_live_rows(live_rows_cap, live_rows_ptr):
                 _exit_thread()
         head_block = Int32(head_block)
         split_idx = Int32(split_idx)
@@ -1490,16 +1497,19 @@ class UnifiedDecodeKernel:
         # ``ci < num_main_chunks(==0)`` branch is unreachable, so the kernel
         # attends ONLY the extra section. This is a const_expr (concrete-shape
         # trace), so the non-zero-main DSV4/GLM traces are byte-identical.
+        indices_row_stride = (
+            Int64(self.swa_indices_stride_row)
+            if cutlass.const_expr(swa_indices_row_stride is None)
+            else swa_indices_row_stride
+        )
         if cutlass.const_expr(self.topk == 0):
             topk_row = cute.make_tensor(
-                swa_indices.iterator
-                + token_idx.to(Int64) * Int64(self.swa_indices_stride_row),
+                swa_indices.iterator + token_idx.to(Int64) * indices_row_stride,
                 cute.make_layout(1),
             )
         else:
             topk_row = cute.make_tensor(
-                swa_indices.iterator
-                + token_idx.to(Int64) * Int64(self.swa_indices_stride_row),
+                swa_indices.iterator + token_idx.to(Int64) * indices_row_stride,
                 cute.make_layout(self.topk),
             )
         # extra_indices for THIS token row (DSV4 dual-cache). Built ONLY when

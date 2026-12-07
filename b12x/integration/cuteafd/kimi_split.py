@@ -13,6 +13,7 @@ import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Int32, Int64
 
+from b12x.attention._shared.kv_int_quant import mla_kv_cache_tag
 from ._common import GLMFGeometry, Operand, Scalar, compile_program
 from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from ._glm_kernels import BatchedBf16Gemm, glm_projection
@@ -21,7 +22,14 @@ from ._kda_contract import KDAGeometry, kda_layout
 from ._qwen4_attention_kernels import Qwen4GateMul
 from .glmf import (_Kda, _check_rows, _kda_state, _ptr, _state_geometry,
                    _replay_geometry, _align_i64, kda_scratch_bytes)
-from .kimi_mla import KimiMlaGeometry, _KimiGateMulLive, _RankNormPack, _QueryTail, _align
+from .kimi_mla import (KimiMlaGeometry, _KimiGateMulLive, _RankNormPack, _QueryTail,
+                       _align, _kv_cache_operand)
+from .mla_bms import (
+    mla_bms_writer_geometry,
+    mla_bms_writer_operands,
+    mla_bms_writer_scalars,
+    validate_mla_bms_writer_scalars,
+)
 
 
 class _NoProjection:
@@ -408,11 +416,26 @@ class _MlaRankNorm:
     def _launch(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_a_norm: cute.Pointer,
                 kv_a_norm: cute.Pointer, kv_slots: cute.Pointer, q_resid: cute.Pointer,
                 kv_cache: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
-                live_rows_ptr: cute.Pointer | None = None):
-        packed = cute.recast_ptr(scratch, dtype=BFloat16)
-        self.pack._launch(q_a, kv_a, packed, rows, stream, live_rows_ptr=live_rows_ptr)
-        self.norm._launch(packed, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache, rows, stream,
-                          live_rows_ptr=live_rows_ptr)
+                live_rows_ptr: cute.Pointer | None = None,
+                staging: cute.Pointer | None = None,
+                staging_slots: cute.Pointer | None = None,
+                launch_rows: cute.Pointer | None = None,
+                staging_slot_stride: Int64 | None = None,
+                launch_rows_stride: Int64 | None = None):
+        if cutlass.const_expr(self.norm.is_bms):
+            if rows > Int32(0):
+                packed = cute.recast_ptr(scratch, dtype=BFloat16)
+                self.pack._launch(q_a, kv_a, packed, rows, stream, live_rows_ptr=live_rows_ptr)
+                self.norm._launch(packed, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache, rows, stream,
+                                  live_rows_ptr=live_rows_ptr, staging=staging,
+                                  staging_slots=staging_slots, launch_rows=launch_rows,
+                                  staging_slot_stride=staging_slot_stride,
+                                  launch_rows_stride=launch_rows_stride)
+        else:
+            packed = cute.recast_ptr(scratch, dtype=BFloat16)
+            self.pack._launch(q_a, kv_a, packed, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.norm._launch(packed, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache, rows, stream,
+                              live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def __call__(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_a_norm: cute.Pointer,
@@ -432,6 +455,41 @@ class _MlaRankNormLive:
                  rows: Int32, stream: cuda.CUstream):
         self.inner._launch(q_a, kv_a, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache,
                            scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _MlaRankNormBms:
+    def __init__(self, inner: _MlaRankNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_a_norm: cute.Pointer,
+                 kv_a_norm: cute.Pointer, kv_slots: cute.Pointer, q_resid: cute.Pointer,
+                 kv_cache: cute.Pointer, scratch: cute.Pointer,
+                 staging: cute.Pointer, staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 rows: Int32, staging_slot_stride: Int64, launch_rows_stride: Int64,
+                 stream: cuda.CUstream):
+        self.inner._launch(q_a, kv_a, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache,
+                           scratch, rows, stream, staging=staging, staging_slots=staging_slots,
+                           launch_rows=launch_rows, staging_slot_stride=staging_slot_stride,
+                           launch_rows_stride=launch_rows_stride)
+
+
+class _MlaRankNormBmsLive:
+    def __init__(self, inner: _MlaRankNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, q_a: cute.Pointer, kv_a: cute.Pointer, q_a_norm: cute.Pointer,
+                 kv_a_norm: cute.Pointer, kv_slots: cute.Pointer, q_resid: cute.Pointer,
+                 kv_cache: cute.Pointer, scratch: cute.Pointer,
+                 staging: cute.Pointer, staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, staging_slot_stride: Int64,
+                 launch_rows_stride: Int64, stream: cuda.CUstream):
+        self.inner._launch(q_a, kv_a, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache,
+                           scratch, rows, stream, live_rows_ptr=live_rows_ptr, staging=staging,
+                           staging_slots=staging_slots, launch_rows=launch_rows,
+                           staging_slot_stride=staging_slot_stride,
+                           launch_rows_stride=launch_rows_stride)
 
 
 class _MlaQuery:
@@ -513,23 +571,41 @@ def compile_kimi_mla_rank_norm_aot(g=KimiMlaGeometry(), *, max_rows=64, kv_strid
     del geometry["heads"]
     if kv_stride not in (576, 640):
         raise ValueError("kv_stride must be logical 576 or padded 640")
-    operands = with_live_rows((
+    inner = _MlaRankNorm(g, kv_stride)
+    is_bms = inner.norm.is_bms
+    base_operands = (
         Operand("q_a", torch.bfloat16, "[rows,1536]"),
         Operand("kv_a", torch.bfloat16, f"[rows,{kv_stride}]"),
         Operand("q_a_norm", torch.bfloat16, "[1536]"),
         Operand("kv_a_norm", torch.bfloat16, "[512]"),
         Operand("kv_slots", torch.int64, "[rows]", align=8),
         Operand("q_resid", torch.bfloat16, "[rows,1536]", "out"),
-        Operand("kv_cache", torch.bfloat16 if g.kv_cache == "bf16" else torch.uint8,
-                "[pages,64,576]" if g.kv_cache == "bf16" else f"[pages,64,{g.record_bytes}]", "inout"),
-        Operand("scratch", torch.uint8, "[align(rows*2112*2)]", "scratch")), live_rows)
-    inner = _MlaRankNorm(g, kv_stride)
-    launch = _MlaRankNormLive(inner) if live_rows else inner
+        _kv_cache_operand(g, "inout"),
+        Operand("scratch", torch.uint8, "[align(rows*2112*2)]", "scratch"),
+    )
+    if is_bms:
+        operands = with_live_rows(base_operands + mla_bms_writer_operands(), live_rows)
+        launch = _MlaRankNormBmsLive(inner) if live_rows else _MlaRankNormBms(inner)
+        scalars = (Scalar("rows"),) + mla_bms_writer_scalars()
+        validate_scalars = validate_mla_bms_writer_scalars
+        bms_geometry = {
+            **mla_bms_writer_geometry(inner.norm.kv_layout, inner.norm.page_layout),
+            "record_bytes": g.record_bytes,
+            "kv_cache_tag": mla_kv_cache_tag(inner.norm.kv_layout),
+        }
+    else:
+        operands = with_live_rows(base_operands, live_rows)
+        launch = _MlaRankNormLive(inner) if live_rows else inner
+        scalars = (Scalar("rows"),)
+        validate_scalars = None
+        bms_geometry = {}
     return compile_program(launch, name="kimi_mla_rank_norm",
-        operands=operands, scalars=(Scalar("rows"),),
+        operands=operands, scalars=scalars,
         key=(g, max_rows, kv_stride) + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: _align(rows * 2112 * 2)},
-        geometry={**geometry, "kv_stride": kv_stride, **({"live_rows": True} if live_rows else {})})
+        geometry={**geometry, "kv_stride": kv_stride, **bms_geometry,
+                  **({"live_rows": True} if live_rows else {})},
+        validate_scalars=validate_scalars)
 
 
 def compile_kimi_mla_query_aot(g=KimiMlaGeometry(), *, max_rows=64, live_rows: bool = False):

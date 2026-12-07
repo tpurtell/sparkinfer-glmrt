@@ -15,7 +15,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64
 
-from b12x.attention._shared.kv_int_quant import parse_mla_kv_cache
+from b12x.attention._shared.kv_int_quant import mla_record_layout, parse_mla_kv_cache
 from b12x.attention._shared.mla.bms import mla_bms_page_stride
 from b12x.attention.dense_mla._prefill_int import (
     CHUNK,
@@ -34,12 +34,18 @@ class _IntPrefillAsDenseMla:
 
     def __init__(self, g, *, bms: bool = False):
         self.g = g
-        self.kv_layout = parse_mla_kv_cache(g.kv_cache, latent_dim=512, rope_dim=64)
-        self.page_stride = (mla_bms_page_stride(g.page_rows, self.kv_layout.record_bytes) if bms
+        raw_layout = parse_mla_kv_cache(g.kv_cache, latent_dim=512, rope_dim=64)
+        use_bms = bool(bms) or raw_layout.content_fmt == "i4m"
+        self.kv_layout = (
+            mla_record_layout("i4", raw_layout.rope_fmt)
+            if raw_layout.content_fmt == "i4m"
+            else raw_layout
+        )
+        self.page_stride = (mla_bms_page_stride(g.page_rows, self.kv_layout.record_bytes) if use_bms
                             else g.page_rows * self.kv_layout.record_bytes)
         self.kernel = DenseMlaIntPrefillKernel(
             num_heads=g.heads, kv_layout=self.kv_layout, page_size=g.page_rows,
-            min_blocks=DEFAULT_INT_PREFILL_TILE[3], bms=bms,
+            min_blocks=DEFAULT_INT_PREFILL_TILE[3], bms=use_bms,
         )
 
     @cute.jit

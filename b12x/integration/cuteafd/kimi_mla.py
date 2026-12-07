@@ -9,6 +9,7 @@ tile to BF16 arithmetic; native FP8 tensor-core attention is not implemented.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 import math
 
 import cuda.bindings.driver as cuda
@@ -27,19 +28,30 @@ from b12x._lib.intrinsics import (
     ld_global_v4_u32,
     pack_f32x2_to_bfloat2,
     shared_ptr_to_u32,
+    st_global_u32,
     st_global_v2_u32,
     st_global_v4_u32,
 )
 import torch
 
 from b12x.attention._shared.kv_int_quant import (
+    KV_BMS_PAGE_VERSION,
+    KV_BMS_SEAL_ROWS,
     canonical_mla_kv_cache,
     finish_mla_int_i4_zps,
+    mla_bms_page_layout,
+    mla_kv_cache_tag,
+    mla_record_layout,
     parse_mla_kv_cache,
     store_mla_int_latent_group64,
     store_mla_rope_and_pad,
 )
-from b12x.attention._shared.mla.bms import mla_bms_page_stride
+from b12x.attention._shared.mla.bms import (
+    MLA_BMS_CHANNELS,
+    MLA_BMS_HEADER_BYTES,
+    mla_bms_page_stride,
+    zero_mla_bms_headers,
+)
 from b12x.attention.dense_mla._forward import DenseMlaForwardKernel
 from b12x.attention.dense_mla._io import (
     issue_dense_page_gather,
@@ -55,6 +67,14 @@ from ._glm_kernels import (BatchedBf16Gemm, _bf16, _block_sum, _fp8_scale, _redu
                            _rsqrt, _warp_max, glm_projection)
 from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from ._qwen4_attention_kernels import Qwen4GateMul
+from .mla_bms import (
+    mla_bms_seal_inventory,
+    mla_bms_writer_geometry,
+    mla_bms_writer_operands,
+    mla_bms_writer_scalars,
+    validate_mla_bms_writer_scalars,
+    validate_num_pages,
+)
 
 
 def _wide(n: int, k: int, capacity: int) -> dict:
@@ -69,7 +89,32 @@ def _kv_cache_layout(kv_cache: str):
     return parse_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=64)
 
 
-def _kv_cache_operand(g, direction: str = "in"):
+def _k1_record_layout(kv_cache: str):
+    lay = _kv_cache_layout(kv_cache)
+    if lay.content_fmt == "i4m":
+        return mla_record_layout("i4", lay.rope_fmt)
+    return lay
+
+
+def _resolve_bms(g, bms: bool | None) -> bool:
+    if bms is not None and not isinstance(bms, bool):
+        raise ValueError("bms must be boolean or None")
+    is_geom_bms = _kv_cache_layout(g.kv_cache).content_fmt == "i4m"
+    if bms is False and is_geom_bms:
+        raise ValueError(f"BMS kv_cache {g.kv_cache!r} cannot be compiled with bms=False")
+    use_bms = is_geom_bms if bms is None else bool(bms)
+    if use_bms:
+        if isinstance(g, MlaDraftGeometry):
+            raise ValueError("BMS is not supported for MLA block-draft geometries")
+        if _kv_cache_layout(g.kv_cache).content_fmt not in ("i4", "i4m"):
+            raise ValueError("BMS requires an i4 or i4m target latent")
+    return use_bms
+
+
+def _kv_cache_operand(g, direction: str = "in", *, bms: bool = False):
+    if bms or _kv_cache_layout(g.kv_cache).content_fmt == "i4m":
+        stride = mla_bms_page_stride(g.page_rows, g.record_bytes)
+        return Operand("kv_cache", torch.uint8, f"[pages,{stride}]", direction)
     if g.kv_cache == "bf16":
         return Operand("kv_cache", torch.bfloat16, "[pages,64,576]", direction)
     return Operand("kv_cache", torch.uint8, f"[pages,64,{g.record_bytes}]", direction)
@@ -91,16 +136,17 @@ class KimiMlaGeometry:
 
     def __post_init__(self):
         if self.kv_cache not in ("bf16", "fp8"):
+            if isinstance(self.kv_cache, str) and "i4mr" in self.kv_cache:
+                raise ValueError(
+                    f"rotated BMS KV format {self.kv_cache!r} (+RHT_128) is not supported for MLA"
+                )
             from b12x.attention._shared.kv_int_quant import canonical_mla_kv_cache
             try:
                 canon = canonical_mla_kv_cache(self.kv_cache, latent_dim=512, rope_dim=64)
             except ValueError as exc:
                 raise ValueError(
-                    f"Kimi MLA cache must be 'bf16', 'fp8', 'i8[:bf16|i8]', or 'i4[:bf16|i8]'; {exc}"
+                    f"Kimi MLA cache must be 'bf16', 'fp8', 'i8[:bf16|i8]', 'i4[:bf16|i8]', or 'i4m[:bf16|i8]'; {exc}"
                 ) from exc
-            if _kv_cache_layout(canon).content_fmt == "i4m":
-                raise ValueError("Kimi fused cache writers require a K1 token format; "
-                                 "compile the BMS open writer, seal and dense reader together")
             object.__setattr__(self, "kv_cache", canon)
         if self.heads not in (48, 96):
             raise ValueError("Kimi MLA requires 48 or 96 heads")
@@ -118,6 +164,16 @@ class KimiMlaGeometry:
     @property
     def record_bytes(self):
         return _kv_cache_layout(self.kv_cache).record_bytes
+
+    @property
+    def is_bms(self):
+        return _kv_cache_layout(self.kv_cache).content_fmt == "i4m"
+
+    @property
+    def page_stride_bytes(self):
+        if self.is_bms:
+            return mla_bms_page_stride(self.page_rows, self.record_bytes)
+        return self.page_rows * self.record_bytes
 
     @property
     def softmax_scale(self):
@@ -139,6 +195,10 @@ class MlaDraftGeometry(KimiMlaGeometry):
 
     def __post_init__(self):
         if self.kv_cache not in ("bf16", "fp8"):
+            if isinstance(self.kv_cache, str) and "i4mr" in self.kv_cache:
+                raise ValueError(
+                    f"rotated BMS KV format {self.kv_cache!r} (+RHT_128) is not supported for MLA"
+                )
             from b12x.attention._shared.kv_int_quant import canonical_mla_kv_cache
             try:
                 canon = canonical_mla_kv_cache(self.kv_cache, latent_dim=512, rope_dim=64)
@@ -146,6 +206,8 @@ class MlaDraftGeometry(KimiMlaGeometry):
                 raise ValueError(
                     f"MLA draft cache must be 'bf16', 'fp8', 'i8[:bf16|i8]', or 'i4[:bf16|i8]'; {exc}"
                 ) from exc
+            if _kv_cache_layout(canon).content_fmt == "i4m":
+                raise ValueError("MLA block draft does not support BMS KV cache formats")
             object.__setattr__(self, "kv_cache", canon)
         if (self.hidden, self.heads, self.q_lora_rank, self.kv_lora_rank,
             self.qk_nope_dim, self.qk_rope_dim, self.v_head_dim,
@@ -173,6 +235,10 @@ class CausalMlaDraftGeometry(MlaDraftGeometry):
 
     def __post_init__(self):
         if self.kv_cache not in ("bf16", "fp8"):
+            if isinstance(self.kv_cache, str) and "i4mr" in self.kv_cache:
+                raise ValueError(
+                    f"rotated BMS KV format {self.kv_cache!r} (+RHT_128) is not supported for MLA"
+                )
             from b12x.attention._shared.kv_int_quant import canonical_mla_kv_cache
             try:
                 canon = canonical_mla_kv_cache(self.kv_cache, latent_dim=512, rope_dim=64)
@@ -180,6 +246,8 @@ class CausalMlaDraftGeometry(MlaDraftGeometry):
                 raise ValueError(
                     f"MLA draft cache must be 'bf16', 'fp8', 'i8[:bf16|i8]', or 'i4[:bf16|i8]'; {exc}"
                 ) from exc
+            if _kv_cache_layout(canon).content_fmt == "i4m":
+                raise ValueError("MLA block draft does not support BMS KV cache formats")
             object.__setattr__(self, "kv_cache", canon)
         if (self.hidden, self.heads, self.q_lora_rank, self.kv_lora_rank,
             self.qk_nope_dim, self.qk_rope_dim, self.v_head_dim,
@@ -240,13 +308,38 @@ class _RankNormPack:
     def __init__(self, g):
         self.g = g
         self.kv_layout = _kv_cache_layout(g.kv_cache)
+        self.is_bms = self.kv_layout.content_fmt == "i4m"
+        self.page_rows = int(g.page_rows)
+        self.record_bytes = self.kv_layout.record_bytes
+        if self.is_bms:
+            if self.page_rows != KV_BMS_SEAL_ROWS:
+                raise ValueError(
+                    f"MLA BMS kv_cache {g.kv_cache!r} requires page_rows == {KV_BMS_SEAL_ROWS}, "
+                    f"got {self.page_rows}"
+                )
+            self.page_layout = mla_bms_page_layout(self.kv_layout, page_rows=self.page_rows)
+            self.page_stride_bytes = self.page_layout.page_stride_bytes
+        else:
+            self.page_layout = None
+            self.page_stride_bytes = self.page_rows * self.record_bytes
 
     @cute.jit
     def _launch(self, qkv: cute.Pointer, q_norm: cute.Pointer, kv_norm: cute.Pointer,
                 slots: cute.Pointer, q_resid: cute.Pointer, cache: cute.Pointer,
                 rows: Int32, stream: cuda.CUstream,
-                live_rows_ptr: cute.Pointer | None = None):
-        if cutlass.const_expr(live_rows_ptr is None):
+                live_rows_ptr: cute.Pointer | None = None,
+                staging: cute.Pointer | None = None,
+                staging_slots: cute.Pointer | None = None,
+                launch_rows: cute.Pointer | None = None,
+                staging_slot_stride: Int64 | None = None,
+                launch_rows_stride: Int64 | None = None):
+        if cutlass.const_expr(self.is_bms):
+            if rows > Int32(0):
+                self.kernel(
+                    qkv, q_norm, kv_norm, slots, q_resid, cache, rows, live_rows_ptr,
+                    staging, staging_slots, launch_rows, staging_slot_stride, launch_rows_stride,
+                ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
+        elif cutlass.const_expr(live_rows_ptr is None):
             self.kernel(qkv, q_norm, kv_norm, slots, q_resid, cache).launch(
                 grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
         else:
@@ -262,7 +355,11 @@ class _RankNormPack:
     @cute.kernel
     def kernel(self, qkv: cute.Pointer, q_norm: cute.Pointer, kv_norm: cute.Pointer,
                slots: cute.Pointer, q_resid: cute.Pointer, cache: cute.Pointer,
-               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None,
+               staging: cute.Pointer | None = None, staging_slots: cute.Pointer | None = None,
+               launch_rows: cute.Pointer | None = None,
+               staging_slot_stride: Int64 | None = None,
+               launch_rows_stride: Int64 | None = None):
         if cutlass.const_expr(live_rows_ptr is not None):
             if Int32(cute.arch.block_idx()[0]) >= load_live_rows(rows, live_rows_ptr):
                 exit_thread()
@@ -318,20 +415,44 @@ class _RankNormPack:
                 if tid < Int32(64):
                     cache[slot * Int64(576) + Int64(512) + Int64(tid)] = qkv[row * Int64(2112) + Int64(2048) + Int64(tid)]
             else:
-                record = Int64(cache.toint()) + slot * Int64(self.g.record_bytes)
+                if cutlass.const_expr(self.is_bms):
+                    page = slot // Int64(self.page_rows)
+                    in_page = slot - page * Int64(self.page_rows)
+                    page_base = Int64(cache.toint()) + page * Int64(self.page_stride_bytes)
+                    record = page_base + in_page * Int64(self.record_bytes)
+                else:
+                    record = Int64(cache.toint()) + slot * Int64(self.g.record_bytes)
                 warp_id = tid // Int32(32)
                 lane = tid % Int32(32)
                 d0 = warp_id * Int32(64) + lane * Int32(2)
                 d1 = d0 + Int32(1)
                 v0 = _bf16(Float32(kv_norm[d0]) * _bf16(Float32(qkv[row * Int64(2112) + Int64(1536) + Int64(d0)]) * ki))
                 v1 = _bf16(Float32(kv_norm[d1]) * _bf16(Float32(qkv[row * Int64(2112) + Int64(1536) + Int64(d1)]) * ki))
+                if cutlass.const_expr(self.is_bms):
+                    stage_slot = Int64(staging_slots[row])
+                    packed_latent = pack_f32x2_to_bfloat2(v0, v1)
+                    if stage_slot >= Int64(0):
+                        stage_addr = (
+                            Int64(staging.toint())
+                            + stage_slot * (staging_slot_stride * Int64(2))
+                            + in_page * Int64(MLA_BMS_CHANNELS * 2)
+                            + Int64(tid) * Int64(4)
+                        )
+                        st_global_u32(stage_addr, packed_latent)
+                    if launch_rows_stride > Int64(0):
+                        launch_addr = (
+                            Int64(launch_rows.toint())
+                            + row * (launch_rows_stride * Int64(2))
+                            + Int64(tid) * Int64(4)
+                        )
+                        st_global_u32(launch_addr, packed_latent)
                 zp_smem = shared_ptr_to_u32(storage.sums.data_ptr())
-                if cutlass.const_expr(self.kv_layout.content_fmt == "i4"):
+                if cutlass.const_expr(self.kv_layout.content_fmt in ("i4", "i4m")):
                     cute.arch.sync_threads()
                 store_mla_int_latent_group64(
                     record, v0, v1, warp_id, lane, zp_smem, layout=self.kv_layout
                 )
-                if cutlass.const_expr(self.kv_layout.content_fmt == "i4"):
+                if cutlass.const_expr(self.kv_layout.content_fmt in ("i4", "i4m")):
                     cute.arch.sync_threads()
                     finish_mla_int_i4_zps(record, tid, zp_smem, layout=self.kv_layout)
                 if warp_id == Int32(0):
@@ -340,6 +461,9 @@ class _RankNormPack:
                     store_mla_rope_and_pad(
                         record, r0, r1, lane, layout=self.kv_layout, strided32=False
                     )
+                    if cutlass.const_expr(self.is_bms):
+                        if in_page == Int64(0):
+                            zero_mla_bms_headers(page_base, self.record_bytes, lane)
 
 
 class _RankNormPackLive:
@@ -352,6 +476,41 @@ class _RankNormPackLive:
                  live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
         self.inner._launch(qkv, q_norm, kv_norm, slots, q_resid, cache, rows, stream,
                            live_rows_ptr=live_rows_ptr)
+
+
+class _RankNormPackBms:
+    def __init__(self, inner: _RankNormPack):
+        self.inner = inner
+        self.g = inner.g
+
+    @cute.jit
+    def __call__(self, qkv: cute.Pointer, q_norm: cute.Pointer, kv_norm: cute.Pointer,
+                 slots: cute.Pointer, q_resid: cute.Pointer, cache: cute.Pointer,
+                 staging: cute.Pointer, staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 rows: Int32, staging_slot_stride: Int64, launch_rows_stride: Int64,
+                 stream: cuda.CUstream):
+        self.inner._launch(qkv, q_norm, kv_norm, slots, q_resid, cache, rows, stream,
+                           staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+                           staging_slot_stride=staging_slot_stride,
+                           launch_rows_stride=launch_rows_stride)
+
+
+class _RankNormPackBmsLive:
+    def __init__(self, inner: _RankNormPack):
+        self.inner = inner
+        self.g = inner.g
+
+    @cute.jit
+    def __call__(self, qkv: cute.Pointer, q_norm: cute.Pointer, kv_norm: cute.Pointer,
+                 slots: cute.Pointer, q_resid: cute.Pointer, cache: cute.Pointer,
+                 staging: cute.Pointer, staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, staging_slot_stride: Int64,
+                 launch_rows_stride: Int64, stream: cuda.CUstream):
+        self.inner._launch(qkv, q_norm, kv_norm, slots, q_resid, cache, rows, stream,
+                           live_rows_ptr=live_rows_ptr, staging=staging,
+                           staging_slots=staging_slots, launch_rows=launch_rows,
+                           staging_slot_stride=staging_slot_stride,
+                           launch_rows_stride=launch_rows_stride)
 
 
 class _KimiGateMulLive:
@@ -506,16 +665,36 @@ class _Producer:
                 q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer, w_q_b: cute.Pointer,
                 w_uk: cute.Pointer, kv_cache: cute.Pointer, query: cute.Pointer,
                 q_resid: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
-                live_rows_ptr: cute.Pointer | None = None):
-        qkv = cute.recast_ptr(scratch, dtype=BFloat16)
-        q = cute.make_ptr(BFloat16, Int64(scratch.toint()) + _offset(Int64(rows) * Int64(self.g.qkv_a_width * 2)),
-                          cute.AddressSpace.gmem, assumed_align=16)
-        self.qkv(x, w_qkv_a, qkv, rows, stream, live_rows_ptr=live_rows_ptr)
-        self.norm._launch(qkv, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache, rows, stream,
-                          live_rows_ptr=live_rows_ptr)
-        self.q_b(q_resid, w_q_b, q, rows, stream, live_rows_ptr=live_rows_ptr)
-        self.uk(q, w_uk, query, rows, stream, live_rows_ptr=live_rows_ptr)
-        self.tail._launch(q, query, rows, stream, live_rows_ptr=live_rows_ptr)
+                live_rows_ptr: cute.Pointer | None = None,
+                staging: cute.Pointer | None = None,
+                staging_slots: cute.Pointer | None = None,
+                launch_rows: cute.Pointer | None = None,
+                staging_slot_stride: Int64 | None = None,
+                launch_rows_stride: Int64 | None = None):
+        if cutlass.const_expr(self.norm.is_bms):
+            if rows > Int32(0):
+                qkv = cute.recast_ptr(scratch, dtype=BFloat16)
+                q = cute.make_ptr(BFloat16, Int64(scratch.toint()) + _offset(Int64(rows) * Int64(self.g.qkv_a_width * 2)),
+                                  cute.AddressSpace.gmem, assumed_align=16)
+                self.qkv(x, w_qkv_a, qkv, rows, stream, live_rows_ptr=live_rows_ptr)
+                self.norm._launch(qkv, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache, rows, stream,
+                                  live_rows_ptr=live_rows_ptr, staging=staging,
+                                  staging_slots=staging_slots, launch_rows=launch_rows,
+                                  staging_slot_stride=staging_slot_stride,
+                                  launch_rows_stride=launch_rows_stride)
+                self.q_b(q_resid, w_q_b, q, rows, stream, live_rows_ptr=live_rows_ptr)
+                self.uk(q, w_uk, query, rows, stream, live_rows_ptr=live_rows_ptr)
+                self.tail._launch(q, query, rows, stream, live_rows_ptr=live_rows_ptr)
+        else:
+            qkv = cute.recast_ptr(scratch, dtype=BFloat16)
+            q = cute.make_ptr(BFloat16, Int64(scratch.toint()) + _offset(Int64(rows) * Int64(self.g.qkv_a_width * 2)),
+                              cute.AddressSpace.gmem, assumed_align=16)
+            self.qkv(x, w_qkv_a, qkv, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.norm._launch(qkv, q_a_norm, kv_a_norm, kv_slots, q_resid, kv_cache, rows, stream,
+                              live_rows_ptr=live_rows_ptr)
+            self.q_b(q_resid, w_q_b, q, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.uk(q, w_uk, query, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.tail._launch(q, query, rows, stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a: cute.Pointer,
@@ -539,6 +718,45 @@ class _ProducerLive:
         self.inner._launch(x, kv_slots, w_qkv_a, q_a_norm, kv_a_norm, w_q_b, w_uk,
                            kv_cache, query, q_resid, scratch, rows, stream,
                            live_rows_ptr=live_rows_ptr)
+
+
+class _ProducerBms:
+    def __init__(self, inner: _Producer):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a: cute.Pointer,
+                 q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer, w_q_b: cute.Pointer,
+                 w_uk: cute.Pointer, kv_cache: cute.Pointer, query: cute.Pointer,
+                 q_resid: cute.Pointer, scratch: cute.Pointer,
+                 staging: cute.Pointer, staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 rows: Int32, staging_slot_stride: Int64, launch_rows_stride: Int64,
+                 stream: cuda.CUstream):
+        self.inner._launch(x, kv_slots, w_qkv_a, q_a_norm, kv_a_norm, w_q_b, w_uk,
+                           kv_cache, query, q_resid, scratch, rows, stream,
+                           staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+                           staging_slot_stride=staging_slot_stride,
+                           launch_rows_stride=launch_rows_stride)
+
+
+class _ProducerBmsLive:
+    def __init__(self, inner: _Producer):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, kv_slots: cute.Pointer, w_qkv_a: cute.Pointer,
+                 q_a_norm: cute.Pointer, kv_a_norm: cute.Pointer, w_q_b: cute.Pointer,
+                 w_uk: cute.Pointer, kv_cache: cute.Pointer, query: cute.Pointer,
+                 q_resid: cute.Pointer, scratch: cute.Pointer,
+                 staging: cute.Pointer, staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, staging_slot_stride: Int64,
+                 launch_rows_stride: Int64, stream: cuda.CUstream):
+        self.inner._launch(x, kv_slots, w_qkv_a, q_a_norm, kv_a_norm, w_q_b, w_uk,
+                           kv_cache, query, q_resid, scratch, rows, stream,
+                           live_rows_ptr=live_rows_ptr, staging=staging,
+                           staging_slots=staging_slots, launch_rows=launch_rows,
+                           staging_slot_stride=staging_slot_stride,
+                           launch_rows_stride=launch_rows_stride)
 
 
 class _DraftRotary:
@@ -1381,7 +1599,7 @@ class _Attention:
         # Decode and verify keep one query row per tile; a prefill tile shares
         # one gathered KV window across all of its query rows.
         self.smem = dense_mla_layout(g, rows, mode=mode)
-        kv_lay = _kv_cache_layout(g.kv_cache)
+        kv_lay = _k1_record_layout(g.kv_cache) if bms else _kv_cache_layout(g.kv_cache)
         forward_cls = _LiveDenseMlaForwardKernel if live_rows else DenseMlaForwardKernel
         merge_cls = _LiveDenseMlaMergeKernel if live_rows else DenseMlaMergeKernel
         self.forward = forward_cls(layout=self.smem,
@@ -1667,26 +1885,47 @@ def compile_kimi_mla_packed_rank_norm_aot(g=KimiMlaGeometry(), *, max_rows=4096,
 
     The packed input is independent of the cache record format. Keep the F4
     operand name ``cache`` while using the canonical Kimi cache dtype/shape.
+    For BMS ``kv_cache`` (``i4m:bf16`` / ``i4m:i8``), appends Option (a)
+    ``staging`` / ``staging_slots`` / ``launch_rows`` operands and
+    ``staging_slot_stride`` / ``launch_rows_stride`` scalars.
     """
     from dataclasses import replace
     g = replace(g, heads=96)
     if type(g) is not KimiMlaGeometry:
         raise ValueError("packed target rank norm requires KimiMlaGeometry (NoPE)")
-    operands = with_live_rows((
+    inner = _RankNormPack(g)
+    is_bms = inner.is_bms
+    base_operands = (
         Operand("qkv", torch.bfloat16, "[rows,2112]"),
         Operand("q_norm", torch.bfloat16, "[1536]"),
         Operand("kv_norm", torch.bfloat16, "[512]"),
         Operand("slots", torch.int64, "[rows]", align=8),
         Operand("q_resid", torch.bfloat16, "[rows,1536]", "out"),
-        kimi_mla_packed_rank_norm_cache_operand(g)), live_rows)
-    inner = _RankNormPack(g)
-    launch = _RankNormPackLive(inner) if live_rows else inner
+        kimi_mla_packed_rank_norm_cache_operand(g),
+    )
+    if is_bms:
+        operands = with_live_rows(base_operands + mla_bms_writer_operands(), live_rows)
+        launch = _RankNormPackBmsLive(inner) if live_rows else _RankNormPackBms(inner)
+        scalars = (Scalar("rows"),) + mla_bms_writer_scalars()
+        validate_scalars = validate_mla_bms_writer_scalars
+        bms_geometry = {
+            **mla_bms_writer_geometry(inner.kv_layout, inner.page_layout),
+            "record_bytes": g.record_bytes,
+            "kv_cache_tag": mla_kv_cache_tag(inner.kv_layout),
+        }
+    else:
+        operands = with_live_rows(base_operands, live_rows)
+        launch = _RankNormPackLive(inner) if live_rows else inner
+        scalars = (Scalar("rows"),)
+        validate_scalars = None
+        bms_geometry = {}
     return compile_program(launch, name="kimi_mla_packed_rank_norm", operands=operands,
-        scalars=(Scalar("rows"),),
+        scalars=scalars,
         key=(g.norm_eps, g.kv_cache, max_rows) + (("live_rows",) if live_rows else ()),
         geometry={"q_lora_rank": 1536, "kv_lora_rank": 512, "page_rows": 64, "qkv_width": 2112,
                   "norm_eps": g.norm_eps, "kv_cache": g.kv_cache, "max_rows": max_rows,
-                  **({"live_rows": True} if live_rows else {})})
+                  **bms_geometry, **({"live_rows": True} if live_rows else {})},
+        validate_scalars=validate_scalars)
 
 
 def compile_kimi_mla_stock_query_aot(*, heads, max_rows, live_rows: bool = False):
@@ -1708,7 +1947,9 @@ def compile_kimi_mla_stock_query_aot(*, heads, max_rows, live_rows: bool = False
 
 
 def compile_kimi_mla_producer_aot(g=KimiMlaGeometry(), *, max_rows=64, live_rows: bool = False):
-    operands = with_live_rows((
+    inner = _Producer(g, wide_capacity=max_rows)
+    is_bms = inner.norm.is_bms
+    base_operands = (
         Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
         Operand("kv_slots", torch.int64, "[rows]", align=8),
         Operand("w_qkv_a", torch.bfloat16, f"[{g.qkv_a_width},{g.hidden}]"),
@@ -1719,13 +1960,29 @@ def compile_kimi_mla_producer_aot(g=KimiMlaGeometry(), *, max_rows=64, live_rows
         _kv_cache_operand(g, "inout"),
         Operand("query", torch.bfloat16, f"[rows,{g.heads},576]", "out"),
         Operand("q_resid", torch.bfloat16, "[rows,1536]", "out"),
-        Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch")), live_rows)
-    inner = _Producer(g, wide_capacity=max_rows)
-    launch = _ProducerLive(inner) if live_rows else inner
+        Operand("scratch", torch.uint8, "[producer_scratch_bytes]", "scratch"),
+    )
+    if is_bms:
+        operands = with_live_rows(base_operands + mla_bms_writer_operands(), live_rows)
+        launch = _ProducerBmsLive(inner) if live_rows else _ProducerBms(inner)
+        scalars = (Scalar("rows"),) + mla_bms_writer_scalars()
+        validate_scalars = validate_mla_bms_writer_scalars
+        bms_geometry = {
+            **mla_bms_writer_geometry(inner.norm.kv_layout, inner.norm.page_layout),
+            "record_bytes": g.record_bytes,
+            "kv_cache_tag": mla_kv_cache_tag(inner.norm.kv_layout),
+        }
+    else:
+        operands = with_live_rows(base_operands, live_rows)
+        launch = _ProducerLive(inner) if live_rows else inner
+        scalars = (Scalar("rows"),)
+        validate_scalars = None
+        bms_geometry = {}
     return compile_program(launch, name="kimi_mla_producer", operands=operands,
-        scalars=(Scalar("rows"),), key=(g, max_rows) + (("live_rows",) if live_rows else ()),
+        scalars=scalars, key=(g, max_rows) + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: producer_scratch_bytes(g, rows)},
-        geometry={**vars(g), **({"live_rows": True} if live_rows else {})})
+        geometry={**vars(g), **bms_geometry, **({"live_rows": True} if live_rows else {})},
+        validate_scalars=validate_scalars)
 
 
 def compile_kimi_mla_output_aot(g=KimiMlaGeometry(), *, max_rows=64, live_rows: bool = False):
@@ -1746,20 +2003,27 @@ def compile_kimi_mla_output_aot(g=KimiMlaGeometry(), *, max_rows=64, live_rows: 
 
 
 def compile_kimi_dense_mla_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=1048576,
-                               mode="decode", live_rows: bool = False, bms: bool = False):
-    if bms and (isinstance(g, MlaDraftGeometry) or _kv_cache_layout(g.kv_cache).content_fmt != "i4"):
-        raise ValueError("BMS requires an i4 target latent")
-    bms_key = ("sealkv_i4_v1",) if bms else ()
-    bms_geometry = ({"bms_version": 1, "page_stride_bytes": mla_bms_page_stride(64, g.record_bytes)}
-                    if bms else {})
+                               mode="decode", live_rows: bool = False, bms: bool | None = None):
+    use_bms = _resolve_bms(g, bms)
+    bms_key = ("sealkv_i4_v1",) if use_bms else ()
+    bms_geometry = (
+        {
+            "bms_version": KV_BMS_PAGE_VERSION,
+            "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+            "header_bytes": MLA_BMS_HEADER_BYTES,
+            "page_stride_bytes": mla_bms_page_stride(64, g.record_bytes),
+            "record_bytes": g.record_bytes,
+        }
+        if use_bms
+        else {}
+    )
     if live_rows and mode == "extend":
         raise ValueError("live_rows is supported only for decode/verify dense MLA")
     layout = attention_layout(g, max_rows, max_context=max_context, mode=mode)
     smem = dense_mla_layout(g, max_rows, mode=mode)
     operands = with_live_rows((
         Operand("query", torch.bfloat16, f"[rows,{g.heads},576]"),
-        (Operand("kv_cache", torch.uint8, f"[pages,{bms_geometry['page_stride_bytes']}]")
-         if bms else _kv_cache_operand(g)),
+        _kv_cache_operand(g, bms=use_bms),
         Operand("page_table", torch.int32, "[batch,page_table_width]", align=4),
         Operand("cache_seqlens", torch.int32, "[batch]", align=4),
         Operand("cu_seqlens_q", torch.int32, "[batch+1]", align=4),
@@ -1780,24 +2044,23 @@ def compile_kimi_dense_mla_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=
             scratch={"scratch": lambda rows: 0},
             geometry={**vars(g), **layout, "mode": mode, "max_context": max_context,
                       "native_fp8_prefill": DEFAULT_FP8_PREFILL_TILE})
-    native_int_extend = (_kv_cache_layout(g.kv_cache).content_fmt in ("i8", "i4") and mode == "extend"
+    native_int_extend = (_kv_cache_layout(g.kv_cache).content_fmt in ("i8", "i4", "i4m") and mode == "extend"
                          and not isinstance(g, MlaDraftGeometry))
     if native_int_extend:
         # K1 int records on the causal extend route are read natively by the
         # four-query tile (no split, no scratch); decode/verify keep the
         # shared widening reader.
-        from b12x.attention._shared.kv_int_quant import mla_kv_cache_tag
         from .kimi_mla_prefill_int import DEFAULT_INT_PREFILL_TILE, _IntPrefillAsDenseMla
         layout = {**layout, "num_splits": 1, "chunks_per_split": layout["num_splits"] * layout["chunks_per_split"],
                   "partial_output_bytes": 0, "partial_lse_bytes": 0, "scratch_bytes": 0}
         kv_tag = mla_kv_cache_tag(_kv_cache_layout(g.kv_cache))
-        return compile_program(_IntPrefillAsDenseMla(g, bms=bms), name="kimi_dense_mla",
+        return compile_program(_IntPrefillAsDenseMla(g, bms=use_bms), name="kimi_dense_mla",
             operands=operands, scalars=(Scalar("rows"), Scalar("batch"), Scalar("page_table_width", "int64"), Scalar("active_splits")),
             key=(g, max_rows, max_context, mode, "native_int_prefill", DEFAULT_INT_PREFILL_TILE, kv_tag) + bms_key,
             scratch={"scratch": lambda rows: 0},
             geometry={**vars(g), **layout, "mode": mode, "max_context": max_context,
                       "native_int_prefill": DEFAULT_INT_PREFILL_TILE, **bms_geometry})
-    inner = _Attention(g, max_rows, max_context, mode, live_rows=live_rows, bms=bms)
+    inner = _Attention(g, max_rows, max_context, mode, live_rows=live_rows, bms=use_bms)
     launch = _AttentionLive(inner) if live_rows else inner
     return compile_program(launch, name="kimi_dense_mla",
         operands=operands, scalars=(Scalar("rows"), Scalar("batch"), Scalar("page_table_width", "int64"), Scalar("active_splits")),
@@ -1966,14 +2229,20 @@ class _ContextPartialMerge:
 class _ContextPartial:
     def __init__(self, g, max_rows, max_context, begin, heads, splits,
                  device_splits=False, heads_per_tile=16, explicit_intervals=False, page_size=64,
-                 singleton_requests=False, live_rows: bool = False):
+                 singleton_requests=False, live_rows: bool = False, bms: bool = False):
         self.g, self.begin, self.heads, self.splits = g, begin, heads, splits
         self.page_size = int(page_size)
+        self.bms = bool(bms)
+        self.page_stride = (
+            mla_bms_page_stride(self.page_size, g.record_bytes)
+            if self.bms
+            else self.page_size * g.record_bytes
+        )
         self.device_splits = device_splits
         self.smem = make_smem_layout(query_tile=1, fp8=False, heads_per_tile=heads_per_tile)
         chunks = (max_context + self.smem.candidates_per_chunk - 1) // self.smem.candidates_per_chunk
         self.chunks_per_split = (chunks + splits - 1) // splits
-        kv_lay = _kv_cache_layout(g.kv_cache)
+        kv_lay = _k1_record_layout(g.kv_cache) if self.bms else _kv_cache_layout(g.kv_cache)
         forward_cls = _LiveDenseMlaForwardKernel if live_rows else DenseMlaForwardKernel
         self.forward = forward_cls(
             layout=self.smem, page_size=self.page_size, num_heads=heads,
@@ -1982,7 +2251,8 @@ class _ContextPartial:
             ds_mla_record=(kv_lay.content_fmt == "fp8"),
             kv_record_layout=(kv_lay if kv_lay.content_fmt in ("i8", "i4") else None),
             dynamic_split_chunks=True, device_splits=device_splits,
-            explicit_intervals=explicit_intervals, singleton_requests=singleton_requests)
+            explicit_intervals=explicit_intervals, singleton_requests=singleton_requests,
+            bms=self.bms)
         self.merge = _ContextPartialMerge(heads, splits, device_splits)
 
     def scratch_bytes(self, rows):
@@ -2029,18 +2299,23 @@ class _ContextPartial:
             Int64(scratch.toint()) + _offset(Int64(rows) * Int64(h * s * 512 * 2)),
             cute.AddressSpace.gmem, assumed_align=16)
         pl = cute.make_tensor(pl_ptr, cute.make_layout((rows, h, s), stride=(h * s, s, 1)))
+        page_stride = (
+            Int64(self.page_stride)
+            if cutlass.const_expr(self.bms)
+            else Int64(self.page_size * g.record_bytes)
+        )
         # Always take the split-output branch: its LSE is base2. The ordinary
         # dense final/merge ABI emits natural logs and cannot go on this wire.
         if cutlass.const_expr(live_rows_ptr is None):
             self.forward(q, kv, table, lengths, cu, out, lo, po, pl, lo, lo,
                 Float32(g.softmax_scale * math.log2(math.e)), Int64(g.heads * 576 * 2), Int64(576 * 2),
-                Int64(self.page_size * g.record_bytes), Int64(g.record_bytes), page_table_width,
+                page_stride, Int64(g.record_bytes), page_table_width,
                 rows, rows, active_splits, stream)
             self.merge(po, pl, attn, lse, rows, active_splits, stream)
         else:
             self.forward(q, kv, table, lengths, cu, out, lo, po, pl, lo, lo,
                 Float32(g.softmax_scale * math.log2(math.e)), Int64(g.heads * 576 * 2), Int64(576 * 2),
-                Int64(self.page_size * g.record_bytes), Int64(g.record_bytes), page_table_width,
+                page_stride, Int64(g.record_bytes), page_table_width,
                 rows, rows, active_splits, total_rows, row_offset, live_rows_ptr, stream)
             self.merge._launch(po, pl, attn, lse, rows, active_splits, stream,
                                total_rows=total_rows, row_offset=row_offset,
@@ -2255,7 +2530,7 @@ class _ContextPartialDeviceLive:
 def compile_kimi_mla_partial_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=1048576,
                                  head_begin=0, head_count=48, num_splits=16,
                                  device_splits=False, heads_per_tile=16,
-                                 live_rows: bool = False):
+                                 live_rows: bool = False, bms: bool | None = None):
     """Owned-page Kimi decode/verify: normalized BF16 partial and base2 FP32 LSE.
 
     Query rows retain the full h96 stride; output is compact h48. Each row is
@@ -2269,6 +2544,7 @@ def compile_kimi_mla_partial_aot(g=KimiMlaGeometry(), *, max_rows=64, max_contex
     """
     if type(g) is not KimiMlaGeometry or g.heads != 96:
         raise ValueError("Kimi context partial requires the h96 target geometry")
+    use_bms = _resolve_bms(g, bms)
     if not 1 <= max_rows <= 4096 or not 1 <= max_context <= 1048576:
         raise ValueError("invalid planned row or owned-context capacity")
     if head_begin not in (0, 48) or head_count != 48:
@@ -2277,11 +2553,23 @@ def compile_kimi_mla_partial_aot(g=KimiMlaGeometry(), *, max_rows=64, max_contex
         raise ValueError("Kimi context partial requires capacity for 16 splits")
     if heads_per_tile not in (8, 16):
         raise ValueError("Kimi context partial requires an 8- or 16-head tile")
+    bms_key = ("sealkv_i4_v1",) if use_bms else ()
+    bms_geometry = (
+        {
+            "bms_version": KV_BMS_PAGE_VERSION,
+            "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+            "header_bytes": MLA_BMS_HEADER_BYTES,
+            "page_stride_bytes": mla_bms_page_stride(64, g.record_bytes),
+            "record_bytes": g.record_bytes,
+        }
+        if use_bms
+        else {}
+    )
     launch = _ContextPartial(g, max_rows, max_context, head_begin, head_count, num_splits,
-                             device_splits, heads_per_tile, live_rows=live_rows)
+                             device_splits, heads_per_tile, live_rows=live_rows, bms=use_bms)
     operands = (
         Operand("query", torch.bfloat16, "[rows,96,576]"),
-        _kv_cache_operand(g),
+        _kv_cache_operand(g, bms=use_bms),
         Operand("page_table", torch.int32, "[rows,page_table_width]", align=4),
         Operand("cache_seqlens", torch.int32, "[rows]", align=4),
         Operand("cu_seqlens_q", torch.int32, "[rows+1]", align=4),
@@ -2302,14 +2590,14 @@ def compile_kimi_mla_partial_aot(g=KimiMlaGeometry(), *, max_rows=64, max_contex
         key=(g, max_rows, max_context, head_begin, head_count, num_splits,
              launch.smem.query_tile, launch.smem.kv_stages, launch.smem.heads_per_tile,
              launch.smem.candidates_per_chunk, launch.smem.math_warps_per_query,
-             "base2", device_splits) + (("live_rows",) if live_rows else ()),
+             "base2", device_splits) + (("live_rows",) if live_rows else ()) + bms_key,
         scratch={"scratch": launch.scratch_bytes},
         geometry={**vars(g), "head_begin": head_begin, "head_count": head_count,
                   "heads_per_tile": launch.smem.heads_per_tile,
                   "max_rows": max_rows, "max_context": max_context,
                   "num_splits": num_splits, "runtime_splits": True,
                   "device_splits": device_splits, "fixed_split_grid": num_splits if device_splits else 0,
-                  "lse_base": 2, **({"live_rows": True} if live_rows else {})},
+                  "lse_base": 2, **({"live_rows": True} if live_rows else {}), **bms_geometry},
         doc=compile_kimi_mla_partial_aot.__doc__)
 
 
@@ -2355,3 +2643,279 @@ def compile_mla_draft_partial_aot(g: MlaDraftGeometry, *, max_rows=64, max_conte
                   "explicit_intervals": True, "runtime_attention_scale": True,
                   "lse_base": 2, **({"live_rows": True} if live_rows else {})},
         doc=compile_mla_draft_partial_aot.__doc__)
+
+
+class _KimiBmsPageCommit:
+    """Full-page BMS commit: copies complete 64-row BMS pages (records + 1088-byte
+    headers) from contiguous logical staging back to physical pool pages in Int64.
+    """
+
+    def __init__(self, page_bytes: int):
+        self.page_bytes = int(page_bytes)
+        if self.page_bytes <= 0 or self.page_bytes % 16 != 0:
+            raise ValueError("BMS page_bytes must be a positive multiple of 16")
+
+    @cute.jit
+    def __call__(self, staging: cute.Pointer, pool: cute.Pointer,
+                 logical_pages: cute.Pointer, physical_pages: cute.Pointer,
+                 num_pages: Int64, count: Int32, stream: cuda.CUstream):
+        if count > Int32(0):
+            self.kernel(staging, pool, logical_pages, physical_pages, num_pages).launch(
+                grid=(count, 1, 1), block=(256, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(self, staging: cute.Pointer, pool: cute.Pointer,
+               logical_pages: cute.Pointer, physical_pages: cute.Pointer,
+               num_pages: Int64):
+        idx = Int64(cute.arch.block_idx()[0])
+        src_page = Int64(logical_pages[idx])
+        dst_page = Int64(physical_pages[idx])
+        if src_page >= Int64(0) and dst_page >= Int64(0) and dst_page < num_pages:
+            src = cute.make_ptr(
+                cutlass.Uint128,
+                Int64(staging.toint()) + src_page * Int64(self.page_bytes),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            )
+            dst = cute.make_ptr(
+                cutlass.Uint128,
+                Int64(pool.toint()) + dst_page * Int64(self.page_bytes),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            )
+            i = Int32(cute.arch.thread_idx()[0])
+            while i < Int32(self.page_bytes // 16):
+                cute.arch.store(dst + Int64(i), cute.arch.load(src + Int64(i), cutlass.Uint128))
+                i += Int32(256)
+
+
+def _validate_kimi_bms_page_commit_scalars(scalars) -> None:
+    num_pages, count = scalars
+    validate_num_pages(num_pages)
+    if isinstance(count, bool) or not isinstance(count, int):
+        raise ValueError(f"count must be an int, got {count!r}")
+    if count < 0:
+        raise ValueError(f"count must be non-negative, got {count}")
+
+
+def _resolve_kimi_bms_layout(kv_cache: str):
+    if isinstance(kv_cache, str) and "i4mr" in kv_cache:
+        raise ValueError(
+            f"rotated BMS KV format {kv_cache!r} (+RHT_128) is not supported for MLA"
+        )
+    canon = canonical_mla_kv_cache(kv_cache, latent_dim=512, rope_dim=64)
+    lay = parse_mla_kv_cache(canon, latent_dim=512, rope_dim=64)
+    if lay.content_fmt != "i4m":
+        raise ValueError(f"Kimi BMS page helper requires 'i4m[:bf16|i8]', got {kv_cache!r}")
+    page_lay = mla_bms_page_layout(lay, page_rows=KV_BMS_SEAL_ROWS)
+    return canon, lay, page_lay
+
+
+def compile_kimi_bms_page_commit_aot(kv_cache: str = "i4m:bf16", *, name: str = "kimi_bms_page_commit"):
+    """Commit complete BMS pages (records + 1088-byte headers) from logical staging to pool.
+
+    ABI::
+
+        staging         u8    [pages_logical,page_stride_bytes]   in
+        pool            u8    [pages_physical,page_stride_bytes]  inout
+        logical_pages   i32   [count]                             in  (<0 skips)
+        physical_pages  i32   [count]                             in  (<0 or >=num_pages skips)
+        num_pages       int64 pool page count (bounds check: 0 <= physical_page < num_pages)
+        count           int32 runtime page count (0 is a safe no-op)
+    """
+    canon, lay, page_lay = _resolve_kimi_bms_layout(kv_cache)
+    page_bytes = page_lay.page_stride_bytes
+    operands = (
+        Operand("staging", torch.uint8, f"[pages_logical,{page_bytes}]"),
+        Operand("pool", torch.uint8, f"[pages_physical,{page_bytes}]", "inout"),
+        Operand("logical_pages", torch.int32, "[count]", align=4),
+        Operand("physical_pages", torch.int32, "[count]", align=4),
+    )
+    scalars = (
+        Scalar("num_pages", "int64", "pool page count (bounds check: 0 <= physical_page < num_pages)"),
+        Scalar("count"),
+    )
+    return compile_program(
+        _KimiBmsPageCommit(page_bytes),
+        name=name,
+        operands=operands,
+        scalars=scalars,
+        key=("kimi_bms_page_commit", canon, page_bytes),
+        geometry={
+            "kv_cache": canon,
+            "kv_cache_tag": mla_kv_cache_tag(lay),
+            "row_bytes": lay.record_bytes,
+            "record_bytes": lay.record_bytes,
+            "page_rows": KV_BMS_SEAL_ROWS,
+            "header_bytes": page_lay.header_bytes,
+            "page_bytes": page_bytes,
+            "page_stride_bytes": page_bytes,
+            "bms_version": KV_BMS_PAGE_VERSION,
+            "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+        },
+        validate_scalars=_validate_kimi_bms_page_commit_scalars,
+        doc=compile_kimi_bms_page_commit_aot.__doc__,
+    )
+
+
+def compile_kimi_bms_page_gather_aot(kv_cache: str = "i4m:bf16"):
+    """Full-page BMS gather delegating to ``compile_mla_paged_staging_gather_aot``."""
+    from .context_split import compile_mla_paged_staging_gather_aot
+
+    canon, _, _ = _resolve_kimi_bms_layout(kv_cache)
+    return compile_mla_paged_staging_gather_aot(
+        kv_cache=canon, rope_dim=64, page_rows=KV_BMS_SEAL_ROWS
+    )
+
+
+def kimi_bms_program_inventory(
+    *,
+    prefix: str = "kimik3",
+    include_bms: bool = False,
+    decode_rows: int = 64,
+    prefill_rows: int = 4096,
+    norm_eps: float = 1e-6,
+    include_sparse: bool = False,
+) -> dict[str, tuple[int, partial]]:
+    """Opt-in Kimi K3 / K3.1 BMS export inventory (returns ``{}`` when ``include_bms=False``)."""
+    if not include_bms:
+        return {}
+    from .kimi_split import compile_kimi_mla_rank_norm_aot
+
+    items = mla_bms_seal_inventory(prefix, rope_fmts=("bf16", "i8"), mixed_nope=False, include_bms=True)
+    geom_name = "kimi_k31_mla" if include_sparse else "kimi_k3_mla"
+    for kv_cache, tag in (("i4m:bf16", "_i4m"), ("i4m:i8", "_i4m_i8")):
+        g96 = KimiMlaGeometry(name=geom_name, heads=96, norm_eps=norm_eps, kv_cache=kv_cache)
+        g48 = KimiMlaGeometry(name=geom_name, heads=48, norm_eps=norm_eps, kv_cache=kv_cache)
+        # Full-page BMS staging gather and commit helpers.
+        items[f"{prefix}_paged_staging_gather{tag}"] = (
+            prefill_rows,
+            partial(compile_kimi_bms_page_gather_aot, kv_cache=kv_cache),
+        )
+        commit_name = f"{prefix}_bms_page_commit{tag}"
+        items[commit_name] = (
+            prefill_rows,
+            partial(compile_kimi_bms_page_commit_aot, kv_cache=kv_cache, name=commit_name),
+        )
+        # Rank-norm & fused producer BMS open-page writers (Option (a)).
+        items[f"{prefix}_mla_packed_rank_norm{tag}_m{prefill_rows}"] = (
+            prefill_rows,
+            partial(compile_kimi_mla_packed_rank_norm_aot, g96, max_rows=prefill_rows),
+        )
+        items[f"{prefix}_mla_packed_rank_norm{tag}_m{prefill_rows}_live"] = (
+            prefill_rows,
+            partial(compile_kimi_mla_packed_rank_norm_aot, g96, max_rows=prefill_rows, live_rows=True),
+        )
+        for kv_stride in (576, 640):
+            items[f"{prefix}_mla_rank_norm{tag}_kv{kv_stride}_m{prefill_rows}"] = (
+                prefill_rows,
+                partial(compile_kimi_mla_rank_norm_aot, g96, max_rows=prefill_rows, kv_stride=kv_stride),
+            )
+            items[f"{prefix}_mla_rank_norm{tag}_kv{kv_stride}_m{prefill_rows}_live"] = (
+                prefill_rows,
+                partial(
+                    compile_kimi_mla_rank_norm_aot,
+                    g96,
+                    max_rows=prefill_rows,
+                    kv_stride=kv_stride,
+                    live_rows=True,
+                ),
+            )
+        for g, h_tag in ((g48, ""), (g96, "_h96")):
+            items[f"{prefix}_mla_producer{h_tag}{tag}_m{decode_rows}"] = (
+                decode_rows,
+                partial(compile_kimi_mla_producer_aot, g, max_rows=decode_rows),
+            )
+            items[f"{prefix}_mla_producer{h_tag}{tag}_m{decode_rows}_live"] = (
+                decode_rows,
+                partial(compile_kimi_mla_producer_aot, g, max_rows=decode_rows, live_rows=True),
+            )
+            items[f"{prefix}_mla_producer{h_tag}{tag}_m{prefill_rows}"] = (
+                prefill_rows,
+                partial(compile_kimi_mla_producer_aot, g, max_rows=prefill_rows),
+            )
+            # Dense MLA BMS readers (decode, verify, extend).
+            for mode in ("decode", "verify"):
+                items[f"{prefix}_dense_mla_{mode}{h_tag}{tag}_m{decode_rows}"] = (
+                    decode_rows,
+                    partial(compile_kimi_dense_mla_aot, g, max_rows=decode_rows, mode=mode),
+                )
+                items[f"{prefix}_dense_mla_{mode}{h_tag}{tag}_m{decode_rows}_live"] = (
+                    decode_rows,
+                    partial(compile_kimi_dense_mla_aot, g, max_rows=decode_rows, mode=mode, live_rows=True),
+                )
+            items[f"{prefix}_dense_mla_extend{h_tag}{tag}_m{prefill_rows}"] = (
+                prefill_rows,
+                partial(compile_kimi_dense_mla_aot, g, max_rows=prefill_rows, mode="extend"),
+            )
+        # Dense ContextSplit partial BMS readers.
+        for head_begin in (0, 48):
+            for tile in (8, 16):
+                items[f"{prefix}_mla_partial{tag}_h{head_begin}_t{tile}_m{decode_rows}"] = (
+                    decode_rows,
+                    partial(
+                        compile_kimi_mla_partial_aot,
+                        g96,
+                        max_rows=decode_rows,
+                        head_begin=head_begin,
+                        heads_per_tile=tile,
+                    ),
+                )
+                items[f"{prefix}_mla_partial{tag}_h{head_begin}_t{tile}_m{decode_rows}_live"] = (
+                    decode_rows,
+                    partial(
+                        compile_kimi_mla_partial_aot,
+                        g96,
+                        max_rows=decode_rows,
+                        head_begin=head_begin,
+                        heads_per_tile=tile,
+                        live_rows=True,
+                    ),
+                )
+        if include_sparse:
+            from .kimi_dsa import compile_kimi_sparse_mla_aot, compile_kimi_sparse_mla_partial_aot
+
+            for g, h_tag in ((g48, ""), (g96, "_h96")):
+                items[f"{prefix}_sparse_mla{h_tag}{tag}_m{decode_rows}"] = (
+                    decode_rows,
+                    partial(compile_kimi_sparse_mla_aot, g, max_rows=decode_rows),
+                )
+                items[f"{prefix}_sparse_mla{h_tag}{tag}_m{decode_rows}_live"] = (
+                    decode_rows,
+                    partial(compile_kimi_sparse_mla_aot, g, max_rows=decode_rows, live_rows=True),
+                )
+                items[f"{prefix}_sparse_mla{h_tag}{tag}_m{prefill_rows}"] = (
+                    prefill_rows,
+                    partial(compile_kimi_sparse_mla_aot, g, max_rows=prefill_rows, row_chunk_size=64),
+                )
+            for head_begin in (0, 48):
+                items[f"{prefix}_sparse_mla_partial{tag}_h{head_begin}_m{decode_rows}"] = (
+                    decode_rows,
+                    partial(
+                        compile_kimi_sparse_mla_partial_aot,
+                        g96,
+                        max_rows=decode_rows,
+                        head_begin=head_begin,
+                    ),
+                )
+                items[f"{prefix}_sparse_mla_partial{tag}_h{head_begin}_m{decode_rows}_live"] = (
+                    decode_rows,
+                    partial(
+                        compile_kimi_sparse_mla_partial_aot,
+                        g96,
+                        max_rows=decode_rows,
+                        head_begin=head_begin,
+                        live_rows=True,
+                    ),
+                )
+                items[f"{prefix}_sparse_mla_partial{tag}_h{head_begin}_m{prefill_rows}"] = (
+                    prefill_rows,
+                    partial(
+                        compile_kimi_sparse_mla_partial_aot,
+                        g96,
+                        max_rows=prefill_rows,
+                        head_begin=head_begin,
+                        row_chunk_size=64,
+                    ),
+                )
+    return items
