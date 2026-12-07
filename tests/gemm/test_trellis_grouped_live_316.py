@@ -294,7 +294,8 @@ def test_grouped_trellis_live_bitwise_invariance_poison_and_graph(case):
        buckets `{1, 4, 8, 16, 32, 48, 64}` vs exact `_g4` (`live_rows=False`) and
        exact standalone references.
     2. Poison/sentinel checks on input & output padded rows `live..bucket` proving
-       ZERO reads and ZERO writes past `*live_rows_ptr`.
+       ZERO writes past `*live_rows_ptr` and no NaN leakage into live rows
+       (zero reads of uninitialized tail rows are proved by `compute-sanitizer --tool initcheck`).
     3. Frozen kernel resolution (`kernel_resolution_guard`) + CUDA graph capture/replay
        bitwise == eager across varying `*d_live_rows` with ZERO allocations.
     """

@@ -67,6 +67,8 @@ LIVE_DECODE_MAX_ROWS = 64
 def live_rows_unsupported(g):
     """Why a geometry has no ``*_live`` decode program, or ``None`` when it has one."""
     from ._glmf_k8 import is_glmf_k8_mcg
+    if g.get("groups", 1) != 1 and g.get("sharded_side", 1) != 1:
+        return "grouped live trellis decode requires sharded_side == 1"
     if g["codebook"] not in ("mcg", "mul1"):
         return "live trellis decode requires the mcg or mul1 codebook"
     if g["max_rows"] > LIVE_DECODE_MAX_ROWS:
@@ -2450,11 +2452,11 @@ class NativeTrellisLinear:
                     for s in cutlass.range_constexpr(2 * active):
                         row = r_grp + Int32(s * 8) if cutlass.const_expr(active < 4) else group * Int32(M) + r_grp + Int32(s * 8)
                         v0, v1, v2, v3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                        if cutlass.const_expr(active in (2, 3) and s < 2 * (active - 1) and live_rows_ptr is None):
+                        if cutlass.const_expr(active in (2, 3) and s < 2 * (active - 1)):
                             v0, v1, v2, v3 = ld_global_nc_v4_u32(
                                 x + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2))
                         else:
-                            if row < rows:
+                            if row < bucket_rows:
                                 v0, v1, v2, v3 = ld_global_nc_v4_u32(
                                     x + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2))
                         st_shared_v4_u32(sx_store + Int32(s * 8 * 16), v0, v1, v2, v3)
@@ -3982,10 +3984,9 @@ class NativeTrellisLinear:
                         payloads[2].iterator.toint(), payloads[3].iterator.toint(),
                     )
                     if cutlass.const_expr(live_rows_ptr is not None and self.bits in (6, 8)):
+                        # Grouped live decode rejects sharded_side != 1 in live_rows_unsupported.
                         prev_lane = (lane + Int32(31)) & Int32(31)
                         tile_kb = nb * Int32(self.k // 16 * 8) + kb * Int32(64) + warp * Int32(2)
-                        if cutlass.const_expr(self.input_units):
-                            tile_kb = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + warp * Int32(2)
                         if cutlass.const_expr(self.bits == 6):
                             idx0 = (lane >> Int32(1)) * Int32(3) + (lane & Int32(1))
                             shift = ((lane & Int32(1)) ^ Int32(1)) << Int32(4)

@@ -322,6 +322,9 @@ class _GroupedTransform:
             else:
                 y3[offset], y3[offset + Int64(1)], y3[offset + Int64(2)], y3[offset + Int64(3)] = e0, e1, e2, e3
             if cutlass.const_expr(self.ingress):
+                # At live_rows == 0 the loop runs zero iterations and leaves
+                # block_scales unwritten; downstream *_g4_live cores also exit
+                # at entry when live_rows == 0 without reading block_scales.
                 if row == Int32(0) and lane == Int32(0):
                     if proj == Int32(0):
                         b0[block] = Float16(1.)

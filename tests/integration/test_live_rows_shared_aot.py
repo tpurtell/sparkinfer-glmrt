@@ -148,6 +148,7 @@ def test_trellis_linear_live_rows_rejects_unsupported_geometry():
     assert "max_rows" in live_rows_unsupported(g(groups=4, rotation_count=4, max_rows=65))
     assert "codebook" in live_rows_unsupported(g(bits=4, codebook="e4m3", input_dtype="f16"))
     assert "codebook" in live_rows_unsupported(g(bits=6, codebook="e4m3", groups=4, rotation_count=4))
+    assert "sharded_side" in live_rows_unsupported(g(groups=4, rotation_count=4, sharded_side=2))
     assert "compact" in live_rows_unsupported(g(k=4608, n=201088))
     assert "compact" in live_rows_unsupported(g(k=4608, n=100608, compact_head_shard=True))
     assert "fused K8" in live_rows_unsupported(g(bits=8, k=4096, n=4096))
@@ -156,6 +157,8 @@ def test_trellis_linear_live_rows_rejects_unsupported_geometry():
         dict(input_features=7168, output_features=3072, bits=6, codebook="mcg", max_rows=4096),
         dict(input_features=7168, output_features=6144, bits=6, codebook="mcg", max_rows=65,
              groups=4, rotation_count=4),
+        dict(input_features=7168, output_features=6144, bits=6, codebook="mcg", max_rows=64,
+             groups=4, rotation_count=4, sharded_side=2),
         dict(input_features=4096, output_features=4096, bits=8, codebook="mcg", max_rows=64),
     ):
         kwargs.setdefault("rotation_count", 1)
