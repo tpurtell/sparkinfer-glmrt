@@ -268,19 +268,21 @@ def test_selected_forward_bms_smem_guard(kv_format: str, planar: bool) -> None:
             int_layout=lay,
         )
 
-    # D256 kv_warps=4 fails closed pre-AOT; kv_warps=2 fits cleanly with pre-decoded BF16 BMS headers.
+    # D256 kv_warps=4 fails closed pre-AOT; kv_warps=2 fits cleanly with FP32 pre-decoded / overlaid-raw BMS headers (~23.5 KB margin).
     with pytest.raises(ValueError, match=str(_MAX_SELECTED_FORWARD_SMEM_BYTES)):
         _build(24, 2, 256, 2112, 1, 4)
     k256 = _build(24, 2, 256, 2112, 1, 2)
     assert k256.static_smem_bytes() <= _MAX_SELECTED_FORWARD_SMEM_BYTES
     if not planar:
-        expected = 96_304 if kv_format == "i4m" else 83_216
+        expected = 77_872 if kv_format == "i4m" else 74_000
         assert k256.static_smem_bytes() == expected
 
-    # D192 fits for both kv_warps=2 and kv_warps=4.
+    # D192 fits cleanly for both kv_warps=2 and kv_warps=4.
     for w in (2, 4):
         k192 = _build(64, 4, 192, 4104, 4, w)
         assert k192.static_smem_bytes() <= _MAX_SELECTED_FORWARD_SMEM_BYTES
+        if w == 2 and planar:
+            assert k192.static_smem_bytes() <= 54_000
 
 
 # ---------------------------------------------------------------------------
@@ -2898,3 +2900,454 @@ def test_i3_single_realization_bms_decode_verify_fail_closed() -> None:
             assert torch.equal(
                 outv.view(torch.uint16), dec_ref[64 - width :].view(torch.uint16)
             ), f"I3 single-realization spec == decode mismatch at width={width}"
+
+
+# ---------------------------------------------------------------------------
+# Review #1168 B1 / I1 / I2: Sealed-Page Bitwise Parity & 128K V-Mean Precision
+# ---------------------------------------------------------------------------
+
+
+_SELECTED_BF16_RUNNER_CACHE: dict[tuple, tuple[object, object | None]] = {}
+
+
+def _get_selected_bf16_compiled(
+    *,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    selection_width: int,
+    selection_groups: int,
+    direct_output: bool,
+    kv_warps: int,
+    device: torch.device,
+):
+    key = (
+        device.index,
+        q_heads,
+        kv_heads,
+        head_dim,
+        selection_width,
+        selection_groups,
+        direct_output,
+        kv_warps,
+    )
+    if key in _SELECTED_BF16_RUNNER_CACHE:
+        return _SELECTED_BF16_RUNNER_CACHE[key]
+    strides = (64 * kv_heads * head_dim, kv_heads * head_dim, head_dim)
+    kern = PagedForwardKernel.selected_positions(
+        q_heads=q_heads,
+        kv_heads=kv_heads,
+        kv_is_fp8=False,
+        direct_output=direct_output,
+        kv_warps=kv_warps,
+        page_size=64,
+        key_strides=strides,
+        value_strides=strides,
+        selection_width=selection_width,
+        head_dim=head_dim,
+        selection_groups=selection_groups,
+        int_layout=None,
+        int_value_layout=None,
+    )
+
+    def _fp(dtype):
+        return make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=max(1, dtype.width // 8))
+
+    compiled = b12x_compile(
+        kern,
+        _fp(BFloat16),
+        _fp(BFloat16),
+        _fp(BFloat16),
+        _fp(Float32),
+        _fp(Float32),
+        _fp(Int32),
+        _fp(Int32),
+        _fp(Int32),
+        _fp(Int64),
+        _fp(Float32),
+        _fp(Float32),
+        _fp(BFloat16),
+        Int64(1),
+        Int64(1),
+        Int64(1),
+        Float32(1.0),
+        Int32(1),
+        Int32(1),
+        current_cuda_stream(),
+    )
+    merge_compiled = None
+    if not direct_output:
+        merge_k = _SparseGqaMergeKernel(q_heads=q_heads, head_dim=head_dim)
+        merge_compiled = b12x_compile(
+            merge_k,
+            _fp(Float32),
+            _fp(Float32),
+            _fp(BFloat16),
+            Int32(1),
+            Int32(1),
+            current_cuda_stream(),
+        )
+    _SELECTED_BF16_RUNNER_CACHE[key] = (compiled, merge_compiled)
+    return compiled, merge_compiled
+
+
+@pytest.mark.parametrize("fmt", GQA_BMS_FORMATS)
+@pytest.mark.parametrize(
+    ("q_heads", "kv_heads", "head_dim", "planar", "sel_groups", "kv_warps", "direct_output"),
+    [
+        (24, 2, 256, False, 1, 2, True),
+        (24, 2, 256, False, 1, 2, False),
+        (32, 4, 192, True, 4, 2, True),
+        (32, 4, 192, True, 4, 4, True),
+    ],
+)
+def test_i2_selected_forward_sealed_bitwise_parity_vs_torch_unpack(
+    fmt: str,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    planar: bool,
+    sel_groups: int,
+    kv_warps: int,
+    direct_output: bool,
+) -> None:
+    """Review #1168 B1/I2: sealed-page _selected_forward is exact bitwise torch.equal to unpack_gqa_bms_page_torch."""
+    device = require_b12x()
+    num_pages = 20
+    cache_len = num_pages * 64  # 1,280 all-sealed tokens (enough for stride17 > 32 uniq blocks/tile!)
+    rows = 2
+    sel_w = 256
+
+    k, v = _make_bms_test_kv(cache_len, kv_heads, head_dim, head_dim, device=device, seed=1168)
+    # Inject small FP16-subnormal-regime means on page 2 to stress exact single-rounding FMA!
+    k[128:192] = (k[128:192].float() * 1e-4).to(torch.bfloat16)
+    v[128:192] = (v[128:192].float() * 1e-4).to(torch.bfloat16)
+
+    gen = torch.Generator(device=device).manual_seed(11680)
+    q = torch.randn((rows, q_heads, head_dim), generator=gen, device=device, dtype=torch.bfloat16)
+
+    kf, _, vf = fmt.partition(":")
+    vf = vf or kf
+    starts = torch.arange(num_pages, dtype=torch.int32, device=device) * 64
+    pages = torch.arange(num_pages, dtype=torch.int32, device=device)
+    sl = torch.arange(cache_len, dtype=torch.int32, device=device)
+    if planar:
+        k_lay = gqa_record_layout(kv_heads, head_dim, 0, kf)
+        v_lay = gqa_record_layout(kv_heads, head_dim, 0, vf)
+        kp = gqa_bms_page_layout(k_lay, page_rows=64)
+        vp = gqa_bms_page_layout(v_lay, page_rows=64)
+        raw_k, view_k = allocate_bms_kv_cache(num_pages, kp, device=device, fill=0xFF)
+        raw_v, view_v = allocate_bms_kv_cache(num_pages, vp, device=device, fill=0xFF)
+        pack_gqa_int_kv(k, None, view_k, sl, k_lay)
+        pack_gqa_int_kv(v, None, view_v, sl, v_lay)
+        if kf == "i4m":
+            seal_gqa_bms_pages_from_kv(k, None, view_k, starts, pages, k_lay)
+        if vf == "i4m":
+            seal_gqa_bms_pages_from_kv(v, None, view_v, starts, pages, v_lay)
+        k_stride, v_stride = kp.page_stride_bytes, vp.page_stride_bytes
+        v_arg = v_lay
+        k_deq = torch.stack([unpack_gqa_bms_page_torch(raw_k[p], k_lay)[0] for p in range(num_pages)], dim=0)
+        v_deq = torch.stack([unpack_gqa_bms_page_torch(raw_v[p], v_lay)[0] for p in range(num_pages)], dim=0)
+    else:
+        lay = integer_record_layout(kv_heads, head_dim, head_dim, fmt)
+        pl = gqa_bms_page_layout(lay, page_rows=64)
+        raw_k, view_k = allocate_bms_kv_cache(num_pages, pl, device=device, fill=0xFF)
+        pack_gqa_int_kv(k, v, view_k, sl, lay)
+        seal_gqa_bms_pages_from_kv(k, v, view_k, starts, pages, lay)
+        raw_v = raw_k
+        k_lay = lay
+        v_arg = None
+        k_stride = v_stride = pl.page_stride_bytes
+        pairs = [unpack_gqa_bms_page_torch(raw_k[p], lay) for p in range(num_pages)]
+        k_deq = torch.stack([p[0] for p in pairs], dim=0)
+        v_deq = torch.stack([p[1] for p in pairs], dim=0)
+    k_deq = k_deq.contiguous()  # [num_pages, 64, kv_heads, head_dim] BF16
+    v_deq = v_deq.contiguous()
+    torch.cuda.synchronize()
+
+    bms_compiled, bms_merge = _get_selected_compiled(
+        q_heads=q_heads,
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        selection_width=sel_w,
+        selection_groups=sel_groups,
+        direct_output=direct_output,
+        kv_warps=kv_warps,
+        k_layout=k_lay,
+        v_layout=v_arg,
+        k_page_stride=k_stride,
+        v_page_stride=v_stride,
+        device=device,
+    )
+    bf16_compiled, bf16_merge = _get_selected_bf16_compiled(
+        q_heads=q_heads,
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        selection_width=sel_w,
+        selection_groups=sel_groups,
+        direct_output=direct_output,
+        kv_warps=kv_warps,
+        device=device,
+    )
+
+    block_table = torch.arange(num_pages, dtype=torch.int32, device=device).unsqueeze(0)
+    request_ids = torch.zeros((rows,), dtype=torch.int32, device=device)
+    query_positions = torch.tensor([cache_len - 2, cache_len - 1], dtype=torch.int64, device=device)
+    dummy_s = torch.ones((1,), dtype=torch.float32, device=device)
+    splits = 1 if direct_output else 2
+
+    def _p(t: torch.Tensor, dtype):
+        return make_ptr(dtype, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=max(1, dtype.width // 8))
+
+    # Check contig, stride3, AND stride17 (forces >32 unique headers/tile on kv_warps=4 fallback path!)
+    for pat_name, stride in (("contig", 1), ("stride3", 3), ("stride17", 17)):
+        sel_pos = torch.empty((rows, sel_groups, sel_w), dtype=torch.int32, device=device)
+        for r in range(rows):
+            for sg in range(sel_groups):
+                vals = (torch.arange(sel_w, dtype=torch.int32, device=device) * stride + r * 7 + sg * 5) % cache_len
+                sel_pos[r, sg] = vals
+                if pat_name != "stride17":
+                    sel_pos[r, sg, -9:] = -1
+
+        out_bms = torch.empty((rows, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+        out_bf16 = torch.empty((rows, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+        po_bms = torch.empty((rows, splits, q_heads, head_dim), dtype=torch.float32, device=device)
+        plse_bms = torch.empty((rows, splits, q_heads), dtype=torch.float32, device=device)
+        po_bf16 = torch.empty((rows, splits, q_heads, head_dim), dtype=torch.float32, device=device)
+        plse_bf16 = torch.empty((rows, splits, q_heads), dtype=torch.float32, device=device)
+
+        _launch_selected(
+            bms_compiled,
+            bms_merge,
+            q=q,
+            k_pool_raw=raw_k,
+            v_pool_raw=raw_v,
+            block_table=block_table,
+            request_ids=request_ids,
+            selected_positions=sel_pos,
+            query_positions=query_positions,
+            out=out_bms,
+            splits=splits,
+            partial_out=po_bms,
+            partial_lse=plse_bms,
+            dummy_scale=dummy_s,
+        )
+        run_compiled(
+            bf16_compiled,
+            (
+                _p(q, BFloat16),
+                _p(k_deq, BFloat16),
+                _p(v_deq, BFloat16),
+                _p(dummy_s, Float32),
+                _p(dummy_s, Float32),
+                _p(block_table, Int32),
+                _p(request_ids, Int32),
+                _p(sel_pos, Int32),
+                _p(query_positions, Int64),
+                _p(po_bf16, Float32),
+                _p(plse_bf16, Float32),
+                _p(out_bf16, BFloat16),
+                Int64(num_pages),
+                Int64(1),
+                Int64(num_pages),
+                Float32(1.0 / math.sqrt(head_dim)),
+                Int32(rows),
+                Int32(splits),
+                current_cuda_stream(),
+            ),
+        )
+        if bf16_merge is not None:
+            run_compiled(
+                bf16_merge,
+                (
+                    _p(po_bf16, Float32),
+                    _p(plse_bf16, Float32),
+                    _p(out_bf16, BFloat16),
+                    Int32(rows),
+                    Int32(splits),
+                    current_cuda_stream(),
+                ),
+            )
+        torch.cuda.synchronize()
+        assert torch.equal(out_bms.view(torch.uint16), out_bf16.view(torch.uint16)), (
+            f"Sealed-page _selected_forward bitwise mismatch vs unpack_gqa_bms_page_torch "
+            f"(fmt={fmt}, D={head_dim}, planar={planar}, kv_warps={kv_warps}, direct={direct_output}, pat={pat_name})"
+        )
+        if not direct_output:
+            assert torch.equal(po_bms.view(torch.uint32), po_bf16.view(torch.uint32))
+            assert torch.equal(plse_bms.view(torch.uint32), plse_bf16.view(torch.uint32))
+
+
+@pytest.mark.parametrize("fmt", GQA_BMS_FORMATS)
+def test_i2_extend_decode_128k_long_context_v_mean_precision(fmt: str) -> None:
+    """Review #1168 I1/I2: 128K (131,072 tok = 2,048 sealed pages) V-mean precision without d - d_prev cancellation.
+
+    Head 0 drives per-warp running softmax denominator d to 16,384 (ulp(d) = 2^-9) on pages 0..1023
+    with V = 0, then feeds 1,024 sealed pages with per-block p_sum ~ 4.7e-4 < 0.25 * ulp(d) and strong
+    sealed mu_V: naive d - d_prev loses 100% of p_sum (O == 0, cos == 0), while exact per-tile FP32
+    rowsum + FP32 w_mu preserves cos >= 0.999999.
+    Head 1 exercises diffuse early pages + monotonic 16-tile logit ramps (stressing repeated scale_term
+    rescaling of w_mu) + peaked late tokens on page 2047.
+    """
+    device = require_b12x()
+    seq_len = 131_072
+    num_pages = seq_len // 64  # 2,048 sealed pages
+    q_heads, kv_heads, head_dim = 8, 2, 128
+    half_seq = seq_len // 2
+
+    lay = integer_record_layout(kv_heads, head_dim, head_dim, fmt)
+    pl = gqa_bms_page_layout(lay, page_rows=64)
+    raw_pool, view_pool = allocate_bms_kv_cache(num_pages, pl, device=device, fill=0xFF)
+
+    gen = torch.Generator(device=device).manual_seed(131072)
+    q = torch.randn((1, q_heads, head_dim), generator=gen, device=device, dtype=torch.bfloat16)
+    # KV head 0 (Q heads 0..3): unit query so q.k is exact and controllable.
+    q[:, :4, :] = 1.0
+
+    k = torch.empty((seq_len, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    v = torch.empty((seq_len, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+
+    # --- KV head 0: catastrophic cancellation torture test ---
+    # Pages 0..1023: K=0 -> q.k=0 -> exp2(0)=1 -> per-warp d = 1024 * 16 = 16384.0 (ulp = 2^-9), V=0.
+    k[:half_seq, 0, :].zero_()
+    v[:half_seq, 0, :].zero_()
+    # Pages 1024..2047: K = -0.921875 (-118/128) -> q.k = -118 -> p ~ 2^-15.05 -> p_sum ~ 4.72e-4 < 0.25*ulp(16384).
+    k[half_seq:, 0, :].fill_(-0.921875)
+    # Pure sealed mu_V on exact sealkv_i4 grid (q_mu in [-7..+7] * 40.0 -> zero residual, 100% V-mean fold!).
+    dim_codes = ((torch.arange(head_dim, device=device) % 15) - 7).to(torch.float32)  # [-7..+7]
+    mu_v0 = (dim_codes * 40.0).to(torch.bfloat16)
+    v[half_seq:, 0, :] = mu_v0.unsqueeze(0)
+
+    # --- KV head 1: diffuse early + 16-tile monotonic logit ramp + peaked late page 2047 ---
+    # Construct K1 with block-varying mean + small residual and monotonic 16-tile ramp along dim 0.
+    q[:, 4:, :] = q[:, 4:, :] * 0.5
+    q[:, 4:, 0] = 2.0
+    num_blks = seq_len // 16
+    blk_k_mu = torch.randn((num_blks, head_dim), generator=gen, device=device, dtype=torch.float32) * 0.4
+    # Within every 16-page window (64 blocks = 16 tiles/warp), ramp K[:, 1, 0] to trigger repeated scale_term rescales.
+    tile_idx_per_blk = (torch.arange(num_blks, device=device) // 4) % 16
+    blk_k_mu[:, 0] = -1.5 + tile_idx_per_blk.float() * 0.25
+    k_res1 = torch.randn((seq_len, head_dim), generator=gen, device=device, dtype=torch.float32) * 0.15
+    k[:, 1, :] = (blk_k_mu.repeat_interleave(16, dim=0) + k_res1).to(torch.bfloat16)
+    # Peaked late tokens on final sealed page 2047 (strong logit boost so final softmax combines early + late).
+    k[-64:, 1, :] = (q[0, 4, :].float() * 0.45).unsqueeze(0).to(torch.bfloat16)
+
+    blk_v_mu = torch.randn((num_blks, head_dim), generator=gen, device=device, dtype=torch.float32) * 3.0 + 1.5
+    v_res1 = torch.randn((seq_len, head_dim), generator=gen, device=device, dtype=torch.float32) * 0.2
+    v[:, 1, :] = (blk_v_mu.repeat_interleave(16, dim=0) + v_res1).to(torch.bfloat16)
+    v[-64:, 1, :] = (-2.5 * dim_codes / 7.0).unsqueeze(0).to(torch.bfloat16)
+
+    # Pack and seal all 2,048 pages on GPU.
+    sl = torch.arange(seq_len, dtype=torch.int32, device=device)
+    pack_gqa_int_kv(k, v, view_pool, sl, lay)
+    starts = torch.arange(num_pages, dtype=torch.int32, device=device) * 64
+    pages = torch.arange(num_pages, dtype=torch.int32, device=device)
+    seal_gqa_bms_pages_from_kv(k, v, view_pool, starts, pages, lay)
+    torch.cuda.synchronize()
+
+    # Spot-check GPU unpack == Torch unpack on pages 0, 1024, 2047 before streaming FP32 oracle.
+    for sample_p in (0, 1024, num_pages - 1):
+        tk, tv = unpack_gqa_bms_page_torch(raw_pool[sample_p], lay)
+        gk = torch.empty((64, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+        gv = torch.empty((64, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+        unpack_gqa_int_kv(
+            view_pool,
+            torch.arange(sample_p * 64, (sample_p + 1) * 64, dtype=torch.int32, device=device),
+            gk,
+            gv,
+            lay,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(gk.view(torch.uint16), tk.view(torch.uint16))
+        assert torch.equal(gv.view(torch.uint16), tv.view(torch.uint16))
+
+    # Streaming exact FP64/FP32 Torch oracle over all 131,072 unpacked BMS tokens.
+    scale = 1.0 / math.sqrt(head_dim)
+    qf = q[0].to(torch.float64)  # [Hq, D]
+    g = q_heads // kv_heads
+    m_run = torch.full((q_heads,), float("-inf"), dtype=torch.float64, device=device)
+    d_run = torch.zeros((q_heads,), dtype=torch.float64, device=device)
+    o_run = torch.zeros((q_heads, head_dim), dtype=torch.float64, device=device)
+    chunk_toks = 16_384
+    gk_buf = torch.empty((chunk_toks, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    gv_buf = torch.empty((chunk_toks, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    for start in range(0, seq_len, chunk_toks):
+        c_slots = torch.arange(start, start + chunk_toks, dtype=torch.int32, device=device)
+        unpack_gqa_int_kv(view_pool, c_slots, gk_buf, gv_buf, lay)
+        kf = gk_buf.to(torch.float64).repeat_interleave(g, dim=1)  # [C, Hq, D]
+        vf = gv_buf.to(torch.float64).repeat_interleave(g, dim=1)
+        scores = torch.einsum("hd,chd->hc", qf, kf) * scale  # [Hq, C]
+        c_max = scores.max(dim=-1).values
+        m_new = torch.maximum(m_run, c_max)
+        alpha = torch.exp(m_run - m_new)
+        p_c = torch.exp(scores - m_new.unsqueeze(-1))
+        d_run = d_run * alpha + p_c.sum(dim=-1)
+        o_run = o_run * alpha.unsqueeze(-1) + torch.einsum("hc,chd->hd", p_c, vf)
+        m_run = m_new
+    ref = (o_run / d_run.unsqueeze(-1)).unsqueeze(0).to(torch.float32)  # [1, Hq, D]
+
+    # Verify the old d - d_prev bug WOULD fail Head 0 catastrophically!
+    d_sim = torch.tensor(16384.0, dtype=torch.float32)
+    p_tok_sim = torch.tensor(math.exp(-118.0 * scale), dtype=torch.bfloat16).float()
+    p_blk_sim = p_tok_sim * 16.0
+    d_next_sim = d_sim + p_blk_sim
+    assert float(d_next_sim - d_sim) == 0.0, "128K Head 0 must trigger exact d - d_prev cancellation!"
+    assert ref[0, 0].abs().max().item() > 5e-3, "Head 0 reference signal must be cleanly nonzero!"
+
+    # Run production forward_extend_generic raw decode at seq_len = 131,072.
+    runner, compiled = _get_extend_runner(
+        q_heads=q_heads,
+        kv_heads=kv_heads,
+        k_layout=lay,
+        v_layout=lay,
+        k_page_stride=pl.page_stride_bytes,
+        v_page_stride=pl.page_stride_bytes,
+        raw_decode=True,
+        device=device,
+    )
+    page_table = torch.arange(num_pages, dtype=torch.int32, device=device).unsqueeze(0)
+    out = torch.empty((1, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+    lse = torch.empty((1, q_heads), dtype=torch.float32, device=device)
+    _launch_extend(
+        compiled,
+        runner,
+        q=q,
+        k_pool_raw=raw_pool,
+        v_pool_raw=raw_pool,
+        page_table=page_table,
+        cache_seqlens=torch.tensor([seq_len], dtype=torch.int32, device=device),
+        cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32, device=device),
+        out=out,
+        lse=lse,
+    )
+    torch.cuda.synchronize()
+    out_f = out.float()
+    assert torch.isfinite(out_f).all()
+
+    # Head group 0 (cancellation torture): tight max_abs_err (<= 1.0e-4, ~0.5 BF16 ULP) & cos >= 0.999995.
+    # (BF16 output rounding floor on ~8e-3 values is ~0.5 ULP = 3.05e-5 -> cos ~ 0.999998-0.999999.)
+    ref_bf16 = ref.to(torch.bfloat16).float()
+    cos_h0 = F.cosine_similarity(out_f[:, :4].double().reshape(-1), ref[:, :4].double().reshape(-1), dim=0).item()
+    cos_h0_floor = F.cosine_similarity(
+        ref_bf16[:, :4].double().reshape(-1), ref[:, :4].double().reshape(-1), dim=0
+    ).item()
+    max_err_h0 = (out_f[:, :4] - ref[:, :4]).abs().max().item()
+    assert cos_h0 >= 0.999995 and cos_h0 >= cos_h0_floor - 3e-6, (
+        f"128K Head 0 cancellation test failed ({fmt}): cos={cos_h0:.7f}, bf16_floor={cos_h0_floor:.7f}, max_err={max_err_h0:.6e}"
+    )
+    assert max_err_h0 <= 1.0e-4, f"128K Head 0 max_abs_err too large ({fmt}): {max_err_h0:.6e}"
+
+    # Head group 1 (diffuse + monotonic ramp + peaked late): matches FP64 oracle to ~0.5 BF16 ULP
+    # and matches BF16-rounded FP64 oracle to cos >= 0.999999!
+    cos_h1 = F.cosine_similarity(out_f[:, 4:].double().reshape(-1), ref[:, 4:].double().reshape(-1), dim=0).item()
+    cos_h1_bf16 = F.cosine_similarity(
+        out_f[:, 4:].double().reshape(-1), ref_bf16[:, 4:].double().reshape(-1), dim=0
+    ).item()
+    max_err_h1 = (out_f[:, 4:] - ref[:, 4:]).abs().max().item()
+    assert cos_h1 >= 0.999998, (
+        f"128K Head 1 long-context V test failed ({fmt}): cos={cos_h1:.7f}, max_err={max_err_h1:.6e}"
+    )
+    assert cos_h1_bf16 >= 0.999999, (
+        f"128K Head 1 vs BF16-rounded oracle failed ({fmt}): cos_bf16={cos_h1_bf16:.7f}, max_err={max_err_h1:.6e}"
+    )
+    assert max_err_h1 <= 5e-3, f"128K Head 1 max_abs_err too large ({fmt}): {max_err_h1:.6e}"
