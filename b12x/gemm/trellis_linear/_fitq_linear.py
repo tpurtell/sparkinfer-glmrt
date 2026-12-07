@@ -52,12 +52,23 @@ class FitqTrellisLinear(NativeTrellisLinear):
                         inputs, payload, scales, output, rows, rotation_id,
                         Int32(0), Int32(0), Int32(0), prefill_tiles, cta_limit, stream)
                 else:
-                    self._legacy(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+                    self._fitq_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
             else:
-                self._legacy(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+                self._fitq_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
             self.scale_rows(payload, output, rows, live_rows_ptr).launch(
                 grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
                 block=(128, 1, 1), stream=stream)
+
+    @cute.jit
+    def _fitq_decode(self, inputs: cute.Tensor, payload: cute.Tensor,
+                     scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
+                     rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
+                     live_rows_ptr: cute.Pointer | None = None):
+        # plain8 words need no neighbour lane, so every K8 decode route serves them.
+        if cutlass.const_expr(self.bits == 8):
+            self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+        else:
+            self._legacy(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def call_grouped(self, inputs: cute.Tensor,

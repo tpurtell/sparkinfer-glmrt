@@ -252,8 +252,8 @@ def decode_route_thresholds(g):
     bits, k, n, splits = (g[key] for key in ("bits", "input_features", "output_features", "splits"))
     if g.get("groups", 1) == 4:
         edges = [] if bits < 5 else [_GROUPED_DECODE_ROWS, _GROUPED_WIDE2_ROWS, 48]
-    elif is_fitq(g["codebook"]):
-        # FitqTrellisLinear decodes through the base multiply / multiply_wide routes.
+    elif is_fitq(g["codebook"]) and bits != 8:
+        # FitqTrellisLinear decodes K4/K6 through the base multiply / multiply_wide routes.
         edges = [] if bits < 5 else [_K6_DECODE_ROWS, 32, 48]
     elif bits == 6:
         folded = k & (k - 1) != 0 and ((2 < splits <= 6 and n <= 4096) or (2 < splits <= 8 and n <= 1536))
@@ -5785,7 +5785,7 @@ class NativeTrellisLinear:
                             for n16 in cutlass.range_constexpr(2):
                                 b0, b1, b2, b3 = _decode_k8_words_shfl(
                                     u0_buf[k16, n16], u1_buf[k16, n16], prev_lane,
-                                    self.e4m3, self.mul1, self.input_bf16)
+                                    self.e4m3, self.codec, self.input_bf16)
                                 for mb in cutlass.range_constexpr(active):
                                     d0, d1, d2, d3 = self.mma_ready(
                                         acc[mb, 2 * n16, 0], acc[mb, 2 * n16, 1], acc[mb, 2 * n16, 2], acc[mb, 2 * n16, 3],
@@ -5816,7 +5816,7 @@ class NativeTrellisLinear:
                                 for ki in cutlass.range_constexpr(unroll_k16):
                                     b0, b1, b2, b3 = _decode_k8_words_shfl(
                                         u0_buf[ki], u1_buf[ki], prev_lane,
-                                        self.e4m3, self.mul1, self.input_bf16)
+                                        self.e4m3, self.codec, self.input_bf16)
                                     for mb in cutlass.range_constexpr(active):
                                         a0 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16) * 16))
                                         a1 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16 + 8) * 16))
@@ -5944,7 +5944,7 @@ class NativeTrellisLinear:
                     for k16 in cutlass.range_constexpr(8):
                         b0, b1, b2, b3 = _decode_k8_words_shfl(
                             u0_buf[k16], u1_buf[k16], prev_lane,
-                            self.e4m3, self.mul1, self.input_bf16)
+                            self.e4m3, self.codec, self.input_bf16)
                         d0, d1, _, _ = self.mma_ready(
                             acc[0, 0], acc[0, 1], Float32(0.0), Float32(0.0),
                             a0_buf[k16], Uint32(0), a2_buf[k16], Uint32(0), b0, b1)
@@ -6117,7 +6117,7 @@ class NativeTrellisLinear:
                     for k16 in cutlass.range_constexpr(8):
                         b0, b1, b2, b3 = _decode_k8_words_shfl(
                             u0_buf[k16], u1_buf[k16], prev_lane,
-                            self.e4m3, self.mul1, self.input_bf16)
+                            self.e4m3, self.codec, self.input_bf16)
                         d0, d1, d2, d3 = self.mma_ready(
                             acc[0, 0], acc[0, 1], acc[0, 2], acc[0, 3],
                             a0_buf[k16], a1_buf[k16], a2_buf[k16], a3_buf[k16], b0, b1)
