@@ -295,31 +295,43 @@ def _merge_accumulate_pass(
     A zero-weight split can have unwritten partials. Check its weight before
     accessing tmp_output, including for an empty row or a padded split slot.
     """
-    for k in cutlass.range_constexpr(slots_per_lane):
-        slot = slot_base + slot_lane + Int32(k * _MERGE_SLOT_LANES)
-        w = ld_shared_f32(weights_addr + slot * Int32(4))
-        if w != Float32(0.0):
-            if slot > last_slot:
-                slot = last_slot
-            if cutlass.const_expr(vector_partials):
+    if cutlass.const_expr(vector_partials):
+        words_per_slot = 8 if cutlass.const_expr(tmp_output.element_type == Float32) else 4
+        weights = cute.make_rmem_tensor(slots_per_lane, Float32)
+        loaded = cute.make_rmem_tensor((slots_per_lane, words_per_slot), Uint32)
+        for k in cutlass.range_constexpr(slots_per_lane):
+            slot = slot_base + slot_lane + Int32(k * _MERGE_SLOT_LANES)
+            weights[k] = ld_shared_f32(weights_addr + slot * Int32(4))
+        for k in cutlass.range_constexpr(slots_per_lane):
+            if weights[k] != Float32(0.0):
+                slot = slot_base + slot_lane + Int32(k * _MERGE_SLOT_LANES)
+                if slot > last_slot:
+                    slot = last_slot
                 src = get_ptr_as_int64(
                     tmp_output,
                     cute.crd2idx((q_idx, head_idx, slot, dim0), tmp_output.layout),
                 )
-                if cutlass.const_expr(tmp_output.element_type == Float32):
-                    words = ld_global_v4_u32(src) + ld_global_v4_u32(src + Int64(16))
-                    i = 0
-                    for x in words:
+                for v in cutlass.range_constexpr(words_per_slot // 4):
+                    words = ld_global_v4_u32(src + Int64(v * 16))
+                    for i in cutlass.range_constexpr(4):
+                        loaded[k, v * 4 + i] = words[i]
+        for k in cutlass.range_constexpr(slots_per_lane):
+            w = weights[k]
+            if w != Float32(0.0):
+                for i in cutlass.range_constexpr(words_per_slot):
+                    x = loaded[k, i]
+                    if cutlass.const_expr(tmp_output.element_type == Float32):
                         acc[i] = acc[i] + w * _u32_to_f32(x)
-                        i += 1
-                else:
-                    words = ld_global_v4_u32(src)
-                    i = 0
-                    for x in words:
-                        acc[i] = acc[i] + w * _u32_to_f32(x << Uint32(16))
-                        acc[i + 1] = acc[i + 1] + w * _u32_to_f32(x & Uint32(0xFFFF0000))
-                        i += 2
-            else:
+                    else:
+                        acc[2 * i] = acc[2 * i] + w * _u32_to_f32(x << Uint32(16))
+                        acc[2 * i + 1] = acc[2 * i + 1] + w * _u32_to_f32(x & Uint32(0xFFFF0000))
+    else:
+        for k in cutlass.range_constexpr(slots_per_lane):
+            slot = slot_base + slot_lane + Int32(k * _MERGE_SLOT_LANES)
+            w = ld_shared_f32(weights_addr + slot * Int32(4))
+            if w != Float32(0.0):
+                if slot > last_slot:
+                    slot = last_slot
                 for i in cutlass.range_constexpr(8):
                     acc[i] = acc[i] + w * Float32(
                         tmp_output[q_idx, head_idx, slot, dim0 + Int32(i)]
@@ -348,9 +360,9 @@ def _merge_split_partials(
     optional sink into the normalizer exactly as the previous per-lane online
     merge did, and stores every slot's normalized weight (zero past
     ``num_chunks`` and for -inf LSEs) to shared memory.
-    Phase 2: passes of 64 slots accumulate nonzero-weight partials in fp32,
-    and the eight split lanes are summed
-    through shared memory before the sixteen output vectors are stored.
+    Phase 2 checks each split weight before reading its partial. A vector pass
+    stages the contributing loads before accumulating them in fp32. The eight
+    split lanes are summed through shared memory for the sixteen output vectors.
     """
     static_passes, slots_per_lane = _merge_pass_plan(static_num_chunks)
     tid = Int32(cute.arch.thread_idx()[0])
