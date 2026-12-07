@@ -560,7 +560,7 @@ def compile_gqa_bms_seal_aot(
             Scalar(
                 "staging_slot_stride",
                 "int64",
-                "BF16 elements between source slots (non-negative multiple of 8)",
+                f"BF16 elements between source slots (multiple of 8, >= {KV_BMS_SEAL_ROWS * channels})",
             ),
             Scalar("num_pages", "int64", "kv_cache pool page count (bounds check: page_id < num_pages)"),
             Scalar("count"),

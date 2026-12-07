@@ -1583,7 +1583,11 @@ def compile_qk_norm_rope_aot(*, heads=128, kind="swa", kv_cache="bf16", live_row
         )
         scalars = (
             Scalar("rows"),
-            Scalar("staging_slot_stride", "int64", "BF16 elements between staging slots (non-negative multiple of 8)"),
+            Scalar(
+                "staging_slot_stride",
+                "int64",
+                f"BF16 elements between staging slots (multiple of 8, >= {KV_BMS_SEAL_ROWS * channels} even when staging_slots are -1)",
+            ),
             Scalar(
                 "launch_rows_stride", "int64",
                 f"BF16 elements between launch_rows rows (0 disables writes on decode; exactly {channels} on prefill)",

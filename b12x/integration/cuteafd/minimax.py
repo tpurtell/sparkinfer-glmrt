@@ -575,7 +575,11 @@ def compile_minimax_kv_pack_aot(*, heads=4, kv_format="fp8", live_rows: bool = F
             operands = with_live_rows(operands, True)
         scalars = (
             Scalar("rows"),
-            Scalar("staging_slot_stride", "int64", "BF16 elements between staging slots (non-negative multiple of 8)"),
+            Scalar(
+                "staging_slot_stride",
+                "int64",
+                f"BF16 elements between staging slots (multiple of 8, >= {KV_BMS_SEAL_ROWS * channels} even when staging_slots are -1)",
+            ),
             Scalar(
                 "launch_rows_stride", "int64",
                 f"BF16 elements between launch_rows rows (0 disables writes on decode; exactly {channels} on prefill)",

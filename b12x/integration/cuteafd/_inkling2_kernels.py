@@ -174,6 +174,7 @@ class InklingGqaAttention(MimoGqaAttention):
     """
 
     allow_scalar_page_tile = False
+    _bms_sink_supported = True
 
     def __init__(self, *, heads: int, kv_heads: int, tokens: int, window: int, paged: bool, extent: int,
                  softmax_scale: float, direct: bool = True, page_rows: int = 64, ring_rows: int = 2048,

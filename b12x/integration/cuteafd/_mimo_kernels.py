@@ -776,6 +776,7 @@ class MimoGqaAttention:
 
     allow_scalar_page_tile = True
     dec_k_row_strided = False
+    _bms_sink_supported = False
 
     def __init__(self, *, heads: int, kv_heads: int, tokens: int, window: int, paged: bool, sink: bool,
                  direct: bool, softmax_scale: float, page_rows: int = 64, ring_rows: int = 256,
@@ -827,8 +828,10 @@ class MimoGqaAttention:
             if contiguous or (window > 0 and kv_int != "i8"):
                 raise ValueError("integer attention requires paged or i8 ring storage")
         if self.is_bms:
-            if not self.paged or self.contiguous or self.window > 0 or (self.sink and type(self) is MimoGqaAttention):
-                raise ValueError("MimoGqaAttention BMS requires sinkless paged full attention (window == 0)")
+            if not self.paged or self.contiguous or self.window > 0:
+                raise ValueError(f"{type(self).__name__} BMS requires paged full attention (window == 0)")
+            if self.sink and not self._bms_sink_supported:
+                raise ValueError(f"{type(self).__name__} BMS does not support sink=True")
             if self.page_rows != KV_BMS_SEAL_ROWS:
                 raise ValueError(
                     f"MimoGqaAttention BMS kv_int {kv_int!r} requires page_rows == {KV_BMS_SEAL_ROWS}, "
