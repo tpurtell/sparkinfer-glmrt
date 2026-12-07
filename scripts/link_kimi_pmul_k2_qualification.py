@@ -8,17 +8,20 @@ import sys
 
 def link(root):
     manifest=json.loads((root/"manifest.json").read_bytes())
-    assert manifest["arch"]=="sm120" and manifest["role"]=="coordinator"
+    if manifest["arch"] != "sm120" or manifest["role"] != "coordinator":
+        raise ValueError("expected an SM120 coordinator qualification manifest")
     runtime=Path(subprocess.check_output([sys.executable,"-m","cutlass.cute.export.aot_config","--libdir"],text=True).strip())
     source=[]
     objects=[]
     for e in manifest["programs"]:
         name=e["name"]
-        assert name.isidentifier()
+        if not name.isidentifier():
+            raise ValueError(f"invalid AOT program name {name!r}")
         obj=root/(name+".o")
         header=root/(name+".h")
         for p,key in ((obj,"object_sha256"),(header,"header_sha256")):
-            assert hashlib.sha256(p.read_bytes()).hexdigest()==e[key]
+            if hashlib.sha256(p.read_bytes()).hexdigest() != e[key]:
+                raise ValueError(f"{p}: AOT {key} mismatch")
         objects.append(str(obj))
         args=[f"void *p{i}" for i in range(len(e["pointers"]))]
         vals=[f"p{i}" for i in range(len(args))]

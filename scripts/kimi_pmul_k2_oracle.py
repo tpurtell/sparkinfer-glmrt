@@ -15,6 +15,11 @@ H, I, UNIT = 7168, 6144, 128
 GSS = np.array(0x1eee, dtype="<u2").view("<f2").astype("f4")
 
 
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
 class Safe:
     def __init__(self, path):
         self.path = path
@@ -25,13 +30,14 @@ class Safe:
 
     def tensor(self, name, dtype, shape, count=None):
         record = self.header[name]
-        assert record["dtype"] == dtype and tuple(record["shape"]) == tuple(shape), record
+        require(record["dtype"] == dtype and tuple(record["shape"]) == tuple(shape),
+                f"{name}: expected {dtype} {shape}, got {record}")
         types = {"U8":"u1","I8":"i1","U64":"<u8","I64":"<i8","BF16":"<u2","F16":"<f2"}
         lo, hi = record["data_offsets"]
-        assert hi-lo == np.prod(shape)*np.dtype(types[dtype]).itemsize
+        require(hi-lo == np.prod(shape)*np.dtype(types[dtype]).itemsize, f"{name}: invalid tensor extent")
         if count is None:
             count = shape[0]
-        assert 0 < count <= shape[0]
+        require(0 < count <= shape[0], f"{name}: invalid requested row count {count}")
         return np.memmap(self.path, dtype=types[dtype], mode="r", offset=self.base+lo,
                          shape=(count,*shape[1:]))
 
@@ -39,7 +45,7 @@ class Safe:
 def had(x):
     """Normalized natural-order Sylvester transform."""
     out = np.array(x,dtype=np.float32,order="C",copy=True)
-    assert out.shape[-1] % 128 == 0
+    require(out.shape[-1] % 128 == 0, f"H128 requires a multiple of 128 channels, got {out.shape}")
     for span in (1,2,4,8,16,32,64):
         view = out.reshape(-1,2,span)
         left,right = view[:,0].copy(),view[:,1].copy()
@@ -72,17 +78,22 @@ def decode(packed,down):
 
 
 def layer(snapshot):
-    assert snapshot.name == REVISION
+    require(snapshot.name == REVISION, f"expected official snapshot {REVISION}, got {snapshot.name}")
     payload = Safe(snapshot/"experts/exlr8-layer-001.k2.safetensors")
     index = Safe(snapshot/"experts/exlr8-layer-001.index.safetensors")
     for src in (index,payload):
         meta = src.header["__metadata__"]
-        assert meta["codebook"]==CODEBOOK and meta["layer"]=="1"
-        assert meta["gate_up_order"]=="grouped" and meta["down_order"]=="item128"
-        assert int(meta["shared_hidden_size"])==H and int(meta["shared_intermediate_size"])==I
+        require(meta["codebook"] == CODEBOOK and meta["layer"] == "1", f"{src.path}: wrong codebook or layer")
+        require(meta["gate_up_order"] == "grouped" and meta["down_order"] == "item128",
+                f"{src.path}: unsupported shared tile order")
+        require(int(meta["shared_hidden_size"]) == H and int(meta["shared_intermediate_size"]) == I,
+                f"{src.path}: incorrect shared projection dimensions")
     table = index.tensor("shared.k2.index","I64",(1,3,48,2))[0]
     checksums = index.tensor("shared.k2.checksum","U64",(1,3,48))[0]
-    xxh = ctypes.CDLL(ctypes.util.find_library("xxhash")).XXH64
+    lib = ctypes.util.find_library("xxhash")
+    if lib is None:
+        raise RuntimeError("libxxhash is required to verify shared K2 checksums")
+    xxh = ctypes.CDLL(lib).XXH64
     xxh.argtypes = (ctypes.c_void_p,ctypes.c_size_t,ctypes.c_uint64)
     xxh.restype = ctypes.c_uint64
     data = {}
@@ -95,11 +106,13 @@ def layer(snapshot):
         ch = index.tensor(base+("suh" if down else "svh"),"F16",(1,I))[0]
         block = index.tensor(base+("sv_block" if down else "su_block"),"F16",(1,H//128))[0]
         signs = index.tensor("shared.signs."+("out" if down else "in"),"I8",(H,))
-        assert np.isfinite(ch).all() and np.isfinite(block).all() and set(np.unique(signs))=={-1,1}
+        require(np.isfinite(ch).all() and np.isfinite(block).all() and set(np.unique(signs)) == {-1,1},
+                f"{projection}: invalid checkpoint scales or signs")
         for u,(offset,size) in enumerate(table[p]):
-            assert offset==first+u*H*UNIT//4 and size==H*UNIT//4
+            require(offset == first+u*H*UNIT//4 and size == H*UNIT//4,
+                    f"{projection} unit {u}: incorrect absolute offset or payload size")
             logical = raw[u*size:(u+1)*size].tobytes()+ch[u*UNIT:(u+1)*UNIT].tobytes()+block.tobytes()
-            assert xxh(logical,len(logical),0)==checksums[p,u],(projection,u)
+            require(xxh(logical,len(logical),0) == checksums[p,u], f"{projection} unit {u}: XXH64 mismatch")
         data[projection]=(raw,ch,block,signs)
     embed = Safe(snapshot/"dense/exlr8-vocab.safetensors")
     inputs = embed.tensor("embed_tokens.bf16","BF16",(163840,H),4096)
@@ -129,7 +142,8 @@ def reference(snapshot,output):
             else:
                 y[:,unit]=had(rotated@w)*ch[unit].astype("f4")
         result[p] = had(y)*np.repeat(block.astype("f4"),128)*signs if down else y
-        assert np.isfinite(result[p]).all() and (np.linalg.norm(result[p],axis=1)>0).all()
+        require(np.isfinite(result[p]).all() and (np.linalg.norm(result[p],axis=1)>0).all(),
+                f"{p}: non-finite or zero reference row")
     np.savez(output, **result)
     print(json.dumps({"snapshot":snapshot.name,"source_rows":len(rows),"unit_checksums":144,
                       "oracle_sha256":hashlib.sha256(output.read_bytes()).hexdigest()}),flush=True)

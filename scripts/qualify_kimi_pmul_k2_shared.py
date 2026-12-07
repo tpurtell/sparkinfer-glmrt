@@ -9,7 +9,7 @@ import statistics
 import numpy as np
 import torch
 
-from kimi_pmul_k2_oracle import H, I, layer
+from kimi_pmul_k2_oracle import H, I, layer, require
 
 M_VALUES=(1,2,4,8,16,32,64,128,256,512,1024,2048,4096)
 
@@ -77,11 +77,14 @@ class Projection:
 def check_reference(actual,expected):
     a=actual.float().cpu().numpy().astype("f8")
     b=expected.astype("f8")
-    assert a.shape==b.shape and np.isfinite(a).all() and np.isfinite(b).all()
+    require(a.shape == b.shape, f"oracle shape mismatch: {a.shape} vs {b.shape}")
+    require(np.isfinite(a).all() and np.isfinite(b).all(), "oracle comparison contains non-finite values")
     rms=np.sqrt(np.mean(b*b,axis=1))
+    require(np.all(rms > 0), "oracle reference contains a zero row")
     rel=np.sqrt(np.mean((a-b)**2,axis=1))/rms
     cos=np.sum(a*b,axis=1)/(np.linalg.norm(a,axis=1)*np.linalg.norm(b,axis=1))
-    assert np.all(rms>0) and np.max(rel)<0.005 and np.min(cos)>0.99998,(np.max(rel),np.min(cos))
+    require(np.max(rel) < 0.005 and np.min(cos) > 0.99998,
+            f"oracle mismatch: max relative L2={np.max(rel)}, min cosine={np.min(cos)}")
     return dict(rows=len(a),max_row_relative_l2=float(rel.max()),min_row_cosine=float(cos.min()))
 
 
@@ -102,7 +105,7 @@ def graph_replay(proj,cap,expected):
         graph.replay()
         equal(proj.y[:m],expected[:m],f"graph replay {m}")
         for out in (proj.y,proj.part,proj.rot):
-            assert torch.isnan(out[m:cap]).all().item(), ("inactive writes",m)
+            require(torch.isnan(out[m:cap]).all().item(), f"graph replay wrote inactive rows at live count {m}")
 
 
 def timing(proj,m):
@@ -117,7 +120,7 @@ def timing(proj,m):
 
 
 def main(args):
-    assert torch.cuda.get_device_capability()==(12,0)
+    require(torch.cuda.get_device_capability() == (12,0), "qualification requires an SM120 device")
     bits,data=layer(args.snapshot)
     cap=17 if args.sanitize else max(M_VALUES)
     x=device_copy(bits[:cap]).view(torch.bfloat16)
