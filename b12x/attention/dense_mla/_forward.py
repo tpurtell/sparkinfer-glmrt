@@ -340,8 +340,10 @@ class DenseMlaForwardKernel:
                     )
                     if cutlass.const_expr(self.bms):
                         qk = fold_scores(qk, q_smem_addr, kv_buffer_addr, stage_scales,
-                                         local_warp, lane, stride=self.layout.record_stride_bytes,
-                                         head_tiles=1, pipelined=True)
+                                         weight_addr, local_warp, lane, stride=self.layout.record_stride_bytes,
+                                         heads=self.heads_per_tile, candidates=self.candidates_per_chunk,
+                                         math_warps=self.math_warps_per_query, barrier_id=barrier_id,
+                                         pipelined=True)
                     qk = mask_and_scale_pipelined(
                         qk,
                         chunk_begin,
@@ -413,8 +415,10 @@ class DenseMlaForwardKernel:
                         )
                     if cutlass.const_expr(self.bms):
                         qk = fold_scores(qk, q_smem_addr, kv_buffer_addr, stage_scales,
-                                         local_warp, lane, stride=self.layout.record_stride_bytes,
-                                         head_tiles=self.head_tiles_per_row, pipelined=False)
+                                         weight_addr, local_warp, lane, stride=self.layout.record_stride_bytes,
+                                         heads=self.heads_per_tile, candidates=self.candidates_per_chunk,
+                                         math_warps=self.math_warps_per_query, barrier_id=barrier_id,
+                                         pipelined=False)
                     qk = mask_and_scale(
                         qk,
                         chunk_begin,
