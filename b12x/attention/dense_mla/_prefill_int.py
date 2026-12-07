@@ -73,6 +73,7 @@ from b12x._lib.intrinsics import (
     st_global_u32,
     st_shared_f32,
     st_shared_u32,
+    st_shared_v2_u32,
     st_shared_v4_f32,
     st_shared_v4_u32,
     u32_as_f32,
@@ -82,6 +83,7 @@ from b12x.attention._shared.kv_int_quant import (
     cvt_f16_bits_to_f32,
     ld_shared_u8_zext,
     ld_shared_u16_zext,
+    shfl_idx_u32,
     u8x4_rope_to_bf16x2x2,
 )
 from b12x.attention._shared.mla.bms import (
@@ -90,8 +92,6 @@ from b12x.attention._shared.mla.bms import (
     mla_bms_header_ptr,
 )
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
-
-from ._bms import bf16x2_add, sealkv_i4x2_scaled_to_bf16x2_dup
 
 from ._math import (
     bf16x16_reduce_amax,
@@ -288,11 +288,19 @@ def _bf16x2_split_scales(sc: Uint32, *, loc=None, ip=None):
     )
 
 
-def _u4x4_cand_to_bf16x2x2_impl(word, zb01, zb89, sh01, sh89, sl01, sl89, *, hi_nibble, loc, ip):
+def _u4x4_cand_to_bf16x2x2_impl(word, zb01, zb89, sh01, sh89, sl01, sl89, *, hi_nibble, mean, loc, ip):
     shift = "shr.b32 sh, $2, 1;" if hi_nibble else "shl.b32 sh, $2, 3;"
+    args = [word, zb01, zb89, sh01, sh89, sl01, sl89]
+    if mean is None:
+        low_product = "mul.rn.bf16x2 t0, d0, $7; mul.rn.bf16x2 t1, d1, $8;"
+    else:
+        # Include the block mean in the minor scale product before the major
+        # FMA. A zero mean yields the K1 operand in an open page.
+        args.append(mean)
+        low_product = "fma.rn.bf16x2 t0, d0, $7, $9; fma.rn.bf16x2 t1, d1, $8, $9;"
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32()]),
-        [Uint32(v).ir_value(loc=loc, ip=ip) for v in (word, zb01, zb89, sh01, sh89, sl01, sl89)],
+        [Uint32(v).ir_value(loc=loc, ip=ip) for v in args],
         f"""
         {{
             .reg .b32 sh, m, d0, d1, t0, t1;
@@ -303,13 +311,12 @@ def _u4x4_cand_to_bf16x2x2_impl(word, zb01, zb89, sh01, sh89, sl01, sl89, *, hi_
             prmt.b32 d1, sh, m, 0x4342;
             add.rn.bf16x2 d0, d0, $3;
             add.rn.bf16x2 d1, d1, $4;
-            mul.rn.bf16x2 t0, d0, $7;
-            mul.rn.bf16x2 t1, d1, $8;
+            {low_product}
             fma.rn.bf16x2 $0, d0, $5, t0;
             fma.rn.bf16x2 $1, d1, $6, t1;
         }}
         """,
-        "=r,=r,r,r,r,r,r,r,r",
+        "=r,=r" + ",r" * len(args),
         has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -324,7 +331,7 @@ def _u4x4_cand_to_bf16x2x2_impl(word, zb01, zb89, sh01, sh89, sl01, sl89, *, hi_
 
 @dsl_user_op
 def _u4x4_cand_lo_to_bf16x2x2(word: Uint32, zb01: Uint32, zb89: Uint32, sh01: Uint32,
-                               sh89: Uint32, sl01: Uint32, sl89: Uint32, *, loc=None, ip=None):
+                               sh89: Uint32, sl01: Uint32, sl89: Uint32, mean=None, *, loc=None, ip=None):
     """Low nibbles of four records' bytes to two ``bf16x2((code - zp_i) * s_i)`` words.
 
     ``zb`` is ``bf16x2(-16 - zp)`` and ``(sh, sl)`` the split scale: the exact
@@ -334,15 +341,15 @@ def _u4x4_cand_lo_to_bf16x2x2(word: Uint32, zb01: Uint32, zb89: Uint32, sh01: Ui
     of the value).
     """
     return _u4x4_cand_to_bf16x2x2_impl(word, zb01, zb89, sh01, sh89, sl01, sl89,
-                                       hi_nibble=False, loc=loc, ip=ip)
+                                       hi_nibble=False, mean=mean, loc=loc, ip=ip)
 
 
 @dsl_user_op
 def _u4x4_cand_hi_to_bf16x2x2(word: Uint32, zb01: Uint32, zb89: Uint32, sh01: Uint32,
-                               sh89: Uint32, sl01: Uint32, sl89: Uint32, *, loc=None, ip=None):
+                               sh89: Uint32, sl01: Uint32, sl89: Uint32, mean=None, *, loc=None, ip=None):
     """High-nibble counterpart of ``_u4x4_cand_lo_to_bf16x2x2``."""
     return _u4x4_cand_to_bf16x2x2_impl(word, zb01, zb89, sh01, sh89, sl01, sl89,
-                                       hi_nibble=True, loc=loc, ip=ip)
+                                       hi_nibble=True, mean=mean, loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -398,8 +405,8 @@ def _u8x4_per_elem_bias_to_bf16x2x2(
 _BMS_HEADERS = (CHUNK // 16) * MLA_BMS_HEADER_BYTES
 _BMS_HEADER_STAGES = 2
 _BMS_PARTIALS_OFFSET = _BMS_HEADER_STAGES * _BMS_HEADERS
-# K-split Q·mu partials: [q_pair:2][q:2][b_pair:2][gid:8][slab:4] x float4 (16 B).
-_BMS_PARTIALS = 4096
+# Q·mean partials: [query pair][block][head pair][K half] x two queries x two heads.
+_BMS_PARTIALS = (QUERY_TILE // 2) * (CHUNK // 16) * 8 * 2 * 16
 
 
 def smem_bytes(record_bytes: int, *, bms: bool = False) -> int:
@@ -753,60 +760,41 @@ class DenseMlaIntPrefillKernel:
         self, q_addr: Int32, hdr_cur: Int32, bms_partials: Int32,
         warp_id: Int32, lane: Int32,
     ):
-        """Compute 1/4-K tensor-core slice of Q · q_mu (16 HMMAs/warp, zero extra barriers)."""
+        """One query and 256 K channels per warp; two partials per score."""
         s0 = ld_shared_u16_zext(hdr_cur + Int32(MLA_BMS_SCALE_OFFSET))
         s1 = ld_shared_u16_zext(hdr_cur + Int32(MLA_BMS_HEADER_BYTES + MLA_BMS_SCALE_OFFSET))
         s2 = ld_shared_u16_zext(hdr_cur + Int32(2 * MLA_BMS_HEADER_BYTES + MLA_BMS_SCALE_OFFSET))
         s3 = ld_shared_u16_zext(hdr_cur + Int32(3 * MLA_BMS_HEADER_BYTES + MLA_BMS_SCALE_OFFSET))
         if (s0 | s1 | s2 | s3) != Uint32(0):
             q_pair = warp_id >> Int32(2)
-            slab = warp_id & Int32(3)
+            query = warp_id & Int32(1)
+            k_half = (warp_id >> Int32(1)) & Int32(1)
             gid = lane >> Int32(2)
             tid = lane & Int32(3)
             a_row = (lane & Int32(7)) + ((lane >> Int32(3)) & Int32(1)) * Int32(8)
-            a_col_bytes = (lane >> Int32(4)) * Int32(16)
-            q_base = q_addr + q_pair * Int32(2 * HEADS_PER_TILE * Q_ROW_BYTES)
-            q0_lane = q_base + a_row * Int32(Q_ROW_BYTES) + a_col_bytes
-            q1_lane = q0_lane + Int32(HEADS_PER_TILE * Q_ROW_BYTES)
-            b_row = lane & Int32(3)
-            b_col = (lane >> Int32(3)) * Int32(16)
-            h_lane = hdr_cur + b_row * Int32(MLA_BMS_HEADER_BYTES) + b_col + slab * Int32(64)
-            k0, k1, k2, k3 = ldmatrix_m8n8x4_b16(h_lane)
-            k_slab = (k0, k1, k2, k3)
-            p0 = [Float32(0.0) for _ in range(4)]
-            p1 = [Float32(0.0) for _ in range(4)]
-            zp136 = Uint32(0x43084308)
-            for j in cutlass.range_constexpr(4):
-                o0, o1, o2, o3 = _u4x8_sub_zp128_to_bf16x2x4(
-                    k_slab[j] ^ Uint32(0x88888888), zp136
-                )
-                dims_base = (slab * Int32(4) + Int32(j)) * Int32(32)
-                a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q0_lane + dims_base * Int32(2))
-                p0[0], p0[1], p0[2], p0[3] = mma_m16n8k16_f32_bf16(
-                    p0[0], p0[1], p0[2], p0[3], a0, a1, a2, a3, o0, o1,
-                )
-                c0, c1, c2, c3 = ldmatrix_m8n8x4_b16(q1_lane + dims_base * Int32(2))
-                p1[0], p1[1], p1[2], p1[3] = mma_m16n8k16_f32_bf16(
-                    p1[0], p1[1], p1[2], p1[3], c0, c1, c2, c3, o0, o1,
-                )
-                a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
-                    q0_lane + (dims_base + Int32(16)) * Int32(2)
-                )
-                p0[0], p0[1], p0[2], p0[3] = mma_m16n8k16_f32_bf16(
-                    p0[0], p0[1], p0[2], p0[3], a0, a1, a2, a3, o2, o3,
-                )
-                c0, c1, c2, c3 = ldmatrix_m8n8x4_b16(
-                    q1_lane + (dims_base + Int32(16)) * Int32(2)
-                )
-                p1[0], p1[1], p1[2], p1[3] = mma_m16n8k16_f32_bf16(
-                    p1[0], p1[1], p1[2], p1[3], c0, c1, c2, c3, o2, o3,
-                )
+            col = (lane >> Int32(4)) * Int32(16)
+            q_row = (q_pair * Int32(2) + query) * Int32(HEADS_PER_TILE) + a_row
+            q_lane = q_addr + q_row * Int32(Q_ROW_BYTES) + col + k_half * Int32(512)
+            h_lane = (hdr_cur + tid * Int32(MLA_BMS_HEADER_BYTES)
+                      + (lane >> Int32(3)) * Int32(16) + k_half * Int32(128))
+            partial = (Float32(0), Float32(0), Float32(0), Float32(0))
+            for stripe in cutlass.range_constexpr(2):
+                codes = ldmatrix_m8n8x4_b16(h_lane + Int32(stripe * 64))
+                for j in cutlass.range_constexpr(4):
+                    words = _u4x8_sub_zp128_to_bf16x2x4(
+                        codes[j] ^ Uint32(0x88888888), Uint32(0x43084308))
+                    for k in cutlass.range_constexpr(2):
+                        dims = stripe * 128 + j * 32 + k * 16
+                        a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(q_lane + Int32(dims * 2))
+                        partial = mma_m16n8k16_f32_bf16(
+                            partial[0], partial[1], partial[2], partial[3],
+                            a0, a1, a2, a3, words[k * 2], words[k * 2 + 1])
             if tid < Int32(2):
-                blk_ev = tid * Int32(2)
-                slot_ev = ((q_pair * Int32(4) + blk_ev) * Int32(8) + gid) * Int32(4) + slab
-                slot_od = ((q_pair * Int32(4) + blk_ev + Int32(1)) * Int32(8) + gid) * Int32(4) + slab
-                st_shared_v4_f32(bms_partials + slot_ev * Int32(16), p0[0], p0[2], p1[0], p1[2])
-                st_shared_v4_f32(bms_partials + slot_od * Int32(16), p0[1], p0[3], p1[1], p1[3])
+                for odd in cutlass.range_constexpr(2):
+                    block = tid * Int32(2) + Int32(odd)
+                    slot = ((q_pair * Int32(4) + block) * Int32(8) + gid) * Int32(2) + k_half
+                    st_shared_v2_u32(bms_partials + slot * Int32(16) + query * Int32(8),
+                                     f32_to_raw_bits(partial[odd]), f32_to_raw_bits(partial[odd + 2]))
 
     @cute.jit
     def _fold_bms_scores(
@@ -818,21 +806,13 @@ class DenseMlaIntPrefillKernel:
         )
         if s_bits != Uint32(0):
             scale = cvt_f16_bits_to_f32(s_bits)
-            base = ((q_pair * Int32(4) + block) * Int32(8) + gid) * Int32(4)
-            sum_a0 = Float32(0.0)
-            sum_a1 = Float32(0.0)
-            sum_b0 = Float32(0.0)
-            sum_b1 = Float32(0.0)
-            for s in cutlass.range_constexpr(4):
-                a0, a1, b0, b1 = ld_shared_v4_f32(bms_partials + (base + Int32(s)) * Int32(16))
-                sum_a0 = sum_a0 + a0
-                sum_a1 = sum_a1 + a1
-                sum_b0 = sum_b0 + b0
-                sum_b1 = sum_b1 + b1
-            da0 = sum_a0 * scale
-            da1 = sum_a1 * scale
-            db0 = sum_b0 * scale
-            db1 = sum_b1 * scale
+            base = ((q_pair * Int32(4) + block) * Int32(8) + gid) * Int32(32)
+            a0, a1, b0, b1 = ld_shared_v4_f32(bms_partials + base)
+            c0, c1, d0, d1 = ld_shared_v4_f32(bms_partials + base + Int32(16))
+            da0 = (a0 + c0) * scale
+            da1 = (a1 + c1) * scale
+            db0 = (b0 + d0) * scale
+            db1 = (b1 + d1) * scale
             qk_a[0] = qk_a[0] + da0
             qk_a[1] = qk_a[1] + da0
             qk_a[2] = qk_a[2] + da1
@@ -1057,13 +1037,13 @@ class DenseMlaIntPrefillKernel:
         )
 
     @cute.jit
-    def _value_operand(self, codes, n: cutlass.Constexpr, sz):
+    def _value_operand(self, codes, n: cutlass.Constexpr, sz, mean=None):
         """BF16 B operand ``(b0, b1)`` of accumulator tile ``n`` of the group."""
         if cutlass.const_expr(self.i4):
             zb01, zb89, sh01, sh89, sl01, sl89 = sz
             if cutlass.const_expr(n % 2 == 0):
-                return _u4x4_cand_lo_to_bf16x2x2(codes[n // 2], zb01, zb89, sh01, sh89, sl01, sl89)
-            return _u4x4_cand_hi_to_bf16x2x2(codes[n // 2], zb01, zb89, sh01, sh89, sl01, sl89)
+                return _u4x4_cand_lo_to_bf16x2x2(codes[n // 2], zb01, zb89, sh01, sh89, sl01, sl89, mean)
+            return _u4x4_cand_hi_to_bf16x2x2(codes[n // 2], zb01, zb89, sh01, sh89, sl01, sl89, mean)
         s0, s1, s8, s9, z0, z1, z8, z9 = sz
         return _u8x4_per_elem_bias_to_bf16x2x2(codes[n], s0, s1, s8, s9, z0, z1, z8, z9)
 
@@ -1490,47 +1470,33 @@ class DenseMlaIntPrefillKernel:
                         if cutlass.const_expr(self.bms):
                             blk: cutlass.Constexpr = half * 2 + slab
                             hdr_blk = hdr_cur + Int32(blk * MLA_BMS_HEADER_BYTES)
-                            s_bits = ld_shared_u16_zext(hdr_blk + Int32(MLA_BMS_SCALE_OFFSET))
-                            scale_b = cvt_f16_bits_to_f32(s_bits)
+                            bits = ld_shared_u16_zext(hdr_blk + Int32(MLA_BMS_SCALE_OFFSET))
+                            scale = cvt_f16_bits_to_f32(bits)
+                            # One distributed lookup table per warp and 16-record slab.
+                            # Each lane converts just one exact signed-code product.
+                            signed_code = ((lane & Int32(15)) ^ Int32(8)) - Int32(8)
+                            decoded = Float32(signed_code) * scale
+                            mean_table = pack_f32x2_to_bfloat2(decoded, decoded)
                             hdr_col = hdr_blk + warp_id * Int32(32) + gid
-                            for tile in cutlass.range_constexpr(4):
-                                h_byte = ld_shared_u8_zext(hdr_col + Int32(tile * 8))
-                                mu_lo_h2, mu_hi_h2 = sealkv_i4x2_scaled_to_bf16x2_dup(
-                                    h_byte, scale_b
-                                )
-                                for sub_n in cutlass.range_constexpr(2):
-                                    n: cutlass.Constexpr = tile * 2 + sub_n
-                                    b0, b1 = self._value_operand(codes, n, sz)
-                                    mu_h2 = (
-                                        mu_lo_h2
-                                        if cutlass.const_expr(sub_n == 0)
-                                        else mu_hi_h2
-                                    )
-                                    b0 = bf16x2_add(b0, mu_h2)
-                                    b1 = bf16x2_add(b1, mu_h2)
-                                    for q in cutlass.range_constexpr(QUERY_TILE):
-                                        a0, a1, a2, a3 = p_regs[q]
-                                        (
-                                            acc[q][n * 4], acc[q][n * 4 + 1],
-                                            acc[q][n * 4 + 2], acc[q][n * 4 + 3],
-                                        ) = mma_m16n8k16_f32_bf16(
-                                            acc[q][n * 4], acc[q][n * 4 + 1],
-                                            acc[q][n * 4 + 2], acc[q][n * 4 + 3],
-                                            a0, a1, a2, a3, b0, b1,
-                                        )
-                        else:
-                            for n in cutlass.range_constexpr(8):
+                        for n in cutlass.range_constexpr(8):
+                            if cutlass.const_expr(self.bms):
+                                if cutlass.const_expr(n % 2 == 0):
+                                    h_byte = ld_shared_u8_zext(hdr_col + Int32((n // 2) * 8))
+                                code = (h_byte >> Uint32(4 * (n % 2))) & Uint32(15)
+                                mean = shfl_idx_u32(mean_table, Int32(code))
+                                b0, b1 = self._value_operand(codes, n, sz, mean)
+                            else:
                                 b0, b1 = self._value_operand(codes, n, sz)
-                                for q in cutlass.range_constexpr(QUERY_TILE):
-                                    a0, a1, a2, a3 = p_regs[q]
-                                    (
-                                        acc[q][n * 4], acc[q][n * 4 + 1],
-                                        acc[q][n * 4 + 2], acc[q][n * 4 + 3],
-                                    ) = mma_m16n8k16_f32_bf16(
-                                        acc[q][n * 4], acc[q][n * 4 + 1],
-                                        acc[q][n * 4 + 2], acc[q][n * 4 + 3],
-                                        a0, a1, a2, a3, b0, b1,
-                                    )
+                            for q in cutlass.range_constexpr(QUERY_TILE):
+                                a0, a1, a2, a3 = p_regs[q]
+                                (
+                                    acc[q][n * 4], acc[q][n * 4 + 1],
+                                    acc[q][n * 4 + 2], acc[q][n * 4 + 3],
+                                ) = mma_m16n8k16_f32_bf16(
+                                    acc[q][n * 4], acc[q][n * 4 + 1],
+                                    acc[q][n * 4 + 2], acc[q][n * 4 + 3],
+                                    a0, a1, a2, a3, b0, b1,
+                                )
 
             for q in cutlass.range_constexpr(QUERY_TILE):
                 for i in cutlass.range_constexpr(32):
