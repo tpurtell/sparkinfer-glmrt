@@ -160,7 +160,8 @@ class ExpertPartial(PartialWriter):
         col = Int64(slab) * Int64(128) + Int64(lane) * Int64(4)
         values = cute.make_rmem_tensor((4,), Float32)
         values.fill(0.0)
-        if row < Int64(rows):
+        # row_map is uint32: Int64() sign-extends 0xFFFFFFFF to -1, so bound both sides.
+        if row >= Int64(0) and row < Int64(rows):
             if cutlass.const_expr(self.rotated):
                 raw = Int32(ids[row * Int64(self.topk) + Int64(route)])
                 expert = Int32(-1)
