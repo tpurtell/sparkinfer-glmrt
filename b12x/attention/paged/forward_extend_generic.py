@@ -66,7 +66,6 @@ from b12x._lib.intrinsics import (
 )
 from b12x._lib.smem import make_smem_memrange_alias
 from b12x._lib.intrinsics import (
-    bf16_mma_m16n8k16_f32,
     bf16_mma_m16n16k16_f32,
     bf16_rowsum_m16k16_f32,
     bfloat2_mul,
@@ -3009,80 +3008,188 @@ def _shfl_sync_i64(val: Int64, src_lane: Int32, *, loc=None, ip=None) -> Int64:
 
 
 @dsl_user_op
-def _pack_f32x2_to_bf16x2_hi_lo(
-    f0: Float32,
-    f1: Float32,
+def _neg_zero_f32(*, loc=None, ip=None) -> Float32:
+    """Return IEEE-754 ``-0.0f`` so ``add.rn.f32(x, -0.0)`` is bitwise identical to ``x``."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [],
+            "mov.f32 $0, 0f80000000;",
+            "=f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _fadd_rn_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    """Strict IEEE-754 ``add.rn.f32`` preventing FMA reassociation across K1's group sum."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Float32(a).ir_value(loc=loc, ip=ip),
+                Float32(b).ir_value(loc=loc, ip=ip),
+            ],
+            "add.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _cond_insert_bf16x2_pair(
+    match_pred: Int32,
+    old0: Uint32,
+    old1: Uint32,
+    ps01: Uint32,
+    sel0: Uint32,
+    sel1: Uint32,
     *,
     loc=None,
     ip=None,
 ) -> tuple[Uint32, Uint32]:
-    """Split two FP32 values into 2-term BF16x2 ``(hi, lo)`` with ~15-bit mantissa accuracy."""
+    """Conditionally insert low/high BF16 halves of ``ps01`` into ``(old0, old1)`` via predicated ``prmt.b32``."""
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32()]),
         [
-            Float32(f0).ir_value(loc=loc, ip=ip),
-            Float32(f1).ir_value(loc=loc, ip=ip),
+            Int32(match_pred).ir_value(loc=loc, ip=ip),
+            Uint32(old0).ir_value(loc=loc, ip=ip),
+            Uint32(old1).ir_value(loc=loc, ip=ip),
+            Uint32(ps01).ir_value(loc=loc, ip=ip),
+            Uint32(sel0).ir_value(loc=loc, ip=ip),
+            Uint32(sel1).ir_value(loc=loc, ip=ip),
         ],
         """
         {
-            .reg .b32 hi, r0, r1;
-            .reg .f32 fh0, fh1, rem0, rem1;
-            cvt.rn.bf16x2.f32 hi, $3, $2;
-            shl.b32 r0, hi, 16;
-            and.b32 r1, hi, 0xFFFF0000;
-            mov.b32 fh0, r0;
-            mov.b32 fh1, r1;
-            sub.rn.f32 rem0, $2, fh0;
-            sub.rn.f32 rem1, $3, fh1;
-            mov.b32 $0, hi;
-            cvt.rn.bf16x2.f32 $1, rem1, rem0;
+            .reg .pred p;
+            .reg .b32 t0, t1;
+            setp.ne.s32 p, $2, 0;
+            mov.b32 t0, $3;
+            mov.b32 t1, $4;
+            @p prmt.b32 t0, $3, $5, $6;
+            @p prmt.b32 t1, $4, $5, $7;
+            mov.b32 $0, t0;
+            mov.b32 $1, t1;
         }
         """,
-        "=r,=r,f,f",
+        "=r,=r,r,r,r,r,r,r",
         has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
     )
-    r0 = llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)
-    r1 = llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)
-    return Uint32(r0), Uint32(r1)
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _unpack_bf16x2_to_f32x2(word: Uint32, *, loc=None, ip=None) -> tuple[Float32, Float32]:
+    """Unpack one ``bf16x2`` word into ``(lo_f32, hi_f32)``."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Uint32(word).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b32 r0, r1; shl.b32 r0, $2, 16; and.b32 r1, $2, 0xFFFF0000; mov.b32 $0, r0; mov.b32 $1, r1; }",
+        "=f,=f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _pack_f32x2_to_bf16x2(
+    f0: Float32,
+    f1: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Pack two FP32 values into one ``bf16x2`` word with round-to-nearest-even."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Float32(f0).ir_value(loc=loc, ip=ip),
+                Float32(f1).ir_value(loc=loc, ip=ip),
+            ],
+            "cvt.rn.bf16x2.f32 $0, $2, $1;",
+            "=r,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @cute.jit
-def _batch_bms_k_mu_gemm(
+def _batch_bms_k_mu_gemm_16(
     q_smem_base_addr: Int32,
     k_hdr_ptr_my: Int64,
-    mu_k_scale_my: Float32,
-    bms_k_mask: Int32,
+    k_valid_my: Int32,
+    k_sc_rel_off: Int64,
     lane: Int32,
 ):
-    """Compute ``Q[16, 128] @ mu_K[0..7, 128]^T * mu_k_scale[0..7]`` via 8 ``m16n8k16`` HMMAs."""
+    """Compute ``Q[16, 128] @ mu_K[0..15, 128]^T * mu_k_scale[0..15]`` via 8 ``m16n16k16`` HMMAs."""
     gid = lane >> Int32(2)
     tid = lane & Int32(3)
-    my_k_ptr = _shfl_sync_i64(k_hdr_ptr_my, gid)
-    my_n_active = ((bms_k_mask >> gid) & Int32(1)) != Int32(0)
-    d0, d1, d2, d3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-    q_row_int = lane & Int32(15)
-    q_col_half_int = lane >> Int32(4)
-    qa0, qa1, qa2, qa3 = ldmatrix_m8n8x4_b16(
-        _smem_addr_from_b128_offset(
-            q_smem_base_addr, _permuted_offset_128b(q_row_int, q_col_half_int, 16)
+    my_k_ptr0 = _shfl_sync_i64(k_hdr_ptr_my, gid)
+    my_k_ptr1 = _shfl_sync_i64(k_hdr_ptr_my, gid + Int32(8))
+    my_v0 = Int32(cute.arch.shuffle_sync(k_valid_my, gid)) != Int32(0)
+    my_v1 = Int32(cute.arch.shuffle_sync(k_valid_my, gid + Int32(8))) != Int32(0)
+    mu_k_scale_my = Float32(0.0)
+    if (lane < Int32(16)) and (k_valid_my != Int32(0)):
+        mu_k_scale_my = cvt_f16_bits_to_f32(ld_global_nc_u16(k_hdr_ptr_my + k_sc_rel_off))
+    a_u0, a_u1, a_u2, a_u3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+    b_u0, b_u1, b_u2, b_u3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+    if my_v0:
+        a_u0, a_u1 = ld_global_nc_v2_u32(my_k_ptr0 + Int64(tid * 8))
+        a_u2, a_u3 = ld_global_nc_v2_u32(my_k_ptr0 + Int64(32) + Int64(tid * 8))
+    if my_v1:
+        b_u0, b_u1 = ld_global_nc_v2_u32(my_k_ptr1 + Int64(tid * 8))
+        b_u2, b_u3 = ld_global_nc_v2_u32(my_k_ptr1 + Int64(32) + Int64(tid * 8))
+    bms_k_mask = cute.arch.make_warp_uniform(
+        _vote_ballot_sync_i32(
+            Int32((lane < Int32(16)) and (mu_k_scale_my != Float32(0.0)))
         )
     )
-    for grp in cutlass.range_constexpr(2):
-        mu_u0, mu_u1 = Uint32(0), Uint32(0)
-        if my_n_active:
-            mu_u0, mu_u1 = ld_global_nc_v2_u32(
-                my_k_ptr + Int64(grp * 32) + Int64(tid * 8)
+    d0, d1, d2, d3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+    d4, d5, d6, d7 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+    if bms_k_mask != Int32(0):
+        q_row_int = lane & Int32(15)
+        q_col_half_int = lane >> Int32(4)
+        qa0, qa1, qa2, qa3 = ldmatrix_m8n8x4_b16(
+            _smem_addr_from_b128_offset(
+                q_smem_base_addr, _permuted_offset_128b(q_row_int, q_col_half_int, 16)
             )
-        for half_u in cutlass.range_constexpr(2):
-            m0, m1, m2, m3 = sealkv_i4x8_sub8_bf16x2x4(
-                mu_u0 if const_expr(half_u == 0) else mu_u1
-            )
+        )
+        a_words = (a_u0, a_u1, a_u2, a_u3)
+        b_words = (b_u0, b_u1, b_u2, b_u3)
+        for w_idx in cutlass.range_constexpr(4):
+            ma0, ma1, ma2, ma3 = sealkv_i4x8_sub8_bf16x2x4(a_words[w_idx])
+            mb0, mb1, mb2, mb3 = sealkv_i4x8_sub8_bf16x2x4(b_words[w_idx])
             for ks_pair in cutlass.range_constexpr(2):
-                ks = grp * 4 + half_u * 2 + ks_pair
+                ks = w_idx * 2 + ks_pair
                 na0, na1, na2, na3 = qa0, qa1, qa2, qa3
                 if const_expr(ks < 7):
                     na0, na1, na2, na3 = ldmatrix_m8n8x4_b16(
@@ -3093,21 +3200,29 @@ def _batch_bms_k_mu_gemm(
                             ),
                         )
                     )
-                d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
-                    d0, d1, d2, d3,
+                d0, d1, d2, d3, d4, d5, d6, d7 = bf16_mma_m16n16k16_f32(
+                    d0, d1, d2, d3, d4, d5, d6, d7,
                     qa0, qa1, qa2, qa3,
-                    m0 if const_expr(ks_pair == 0) else m2,
-                    m1 if const_expr(ks_pair == 0) else m3,
+                    ma0 if const_expr(ks_pair == 0) else ma2,
+                    ma1 if const_expr(ks_pair == 0) else ma3,
+                    mb0 if const_expr(ks_pair == 0) else mb2,
+                    mb1 if const_expr(ks_pair == 0) else mb3,
                 )
                 qa0, qa1, qa2, qa3 = na0, na1, na2, na3
-    sc_even = Float32(cute.arch.shuffle_sync(mu_k_scale_my, tid * Int32(2)))
-    sc_odd = Float32(cute.arch.shuffle_sync(mu_k_scale_my, tid * Int32(2) + Int32(1)))
-    return (
-        mul_rn_f32(d0, sc_even),
-        mul_rn_f32(d1, sc_odd),
-        mul_rn_f32(d2, sc_even),
-        mul_rn_f32(d3, sc_odd),
-    )
+        k_lo = tid * Int32(2)
+        sc0 = Float32(cute.arch.shuffle_sync(mu_k_scale_my, k_lo))
+        sc1 = Float32(cute.arch.shuffle_sync(mu_k_scale_my, k_lo + Int32(1)))
+        sc2 = Float32(cute.arch.shuffle_sync(mu_k_scale_my, k_lo + Int32(8)))
+        sc3 = Float32(cute.arch.shuffle_sync(mu_k_scale_my, k_lo + Int32(9)))
+        d0 = mul_rn_f32(d0, sc0)
+        d1 = mul_rn_f32(d1, sc1)
+        d2 = mul_rn_f32(d2, sc0)
+        d3 = mul_rn_f32(d3, sc1)
+        d4 = mul_rn_f32(d4, sc2)
+        d5 = mul_rn_f32(d5, sc3)
+        d6 = mul_rn_f32(d6, sc2)
+        d7 = mul_rn_f32(d7, sc3)
+    return bms_k_mask, d0, d1, d2, d3, d4, d5, d6, d7
 
 
 @cute.jit
@@ -3122,6 +3237,13 @@ def _literal_qk_mma_into_sfrag_int_raw(
     k_layout: cutlass.Constexpr,
     q_regs_int: cute.Tensor | None = None,
     meta_bytes: cutlass.Constexpr = 16,
+    use_bms_q_addr: cutlass.Constexpr = False,
+    k_bms_active: Int32 | None = None,
+    kv_slot: Int32 | None = None,
+    q_mu_batch0: Float32 | None = None,
+    q_mu_batch1: Float32 | None = None,
+    q_mu_batch2: Float32 | None = None,
+    q_mu_batch3: Float32 | None = None,
 ):
     """D128 decode Q @ K^T from preloaded Q regs (or 1-step SMEM ``ldmatrix``) + raw K1 SMEM."""
     k_fmt = k_layout.k_fmt
@@ -3136,12 +3258,39 @@ def _literal_qk_mma_into_sfrag_int_raw(
     if const_expr(q_regs_int is None):
         q_row_int = lane & Int32(15)
         q_col_half_int = lane >> Int32(4)
-        qa0, qa1, qa2, qa3 = ldmatrix_m8n8x4_b16(
-            _smem_addr_from_b128_offset(
+        if const_expr(use_bms_q_addr):
+            q_addr0 = _smem_addr_from_b128_offset(
                 q_smem_base_addr, _permuted_offset_128b(q_row_int, q_col_half_int, 16)
             )
-        )
+            q_addr1 = _smem_addr_from_b128_offset(
+                q_smem_base_addr, _permuted_offset_128b(q_row_int, Int32(2) + q_col_half_int, 16)
+            )
+            q_addr2 = _smem_addr_from_b128_offset(
+                q_smem_base_addr, _permuted_offset_128b(q_row_int, Int32(4) + q_col_half_int, 16)
+            )
+            q_addr3 = _smem_addr_from_b128_offset(
+                q_smem_base_addr, _permuted_offset_128b(q_row_int, Int32(6) + q_col_half_int, 16)
+            )
+            q_bms_addrs = (q_addr0, q_addr1, q_addr2, q_addr3)
+            qa0, qa1, qa2, qa3 = ldmatrix_m8n8x4_b16(q_addr0)
+        else:
+            qa0, qa1, qa2, qa3 = ldmatrix_m8n8x4_b16(
+                _smem_addr_from_b128_offset(
+                    q_smem_base_addr, _permuted_offset_128b(q_row_int, q_col_half_int, 16)
+                )
+            )
 
+    q_mu0 = Float32(0.0)
+    q_mu1 = Float32(0.0)
+    if const_expr(q_mu_batch0 is not None):
+        src_t = (lane & Int32(28)) | ((kv_slot & Int32(7)) >> Int32(1))
+        is_odd = (kv_slot & Int32(1)) != Int32(0)
+        v0 = cutlass.select_(is_odd, q_mu_batch1, q_mu_batch0)
+        v1 = cutlass.select_(is_odd, q_mu_batch3, q_mu_batch2)
+        neg_z = _neg_zero_f32()
+        k_bms_on = k_bms_active != Int32(0)
+        q_mu0 = cutlass.select_(k_bms_on, Float32(cute.arch.shuffle_sync(v0, src_t)), neg_z)
+        q_mu1 = cutlass.select_(k_bms_on, Float32(cute.arch.shuffle_sync(v1, src_t)), neg_z)
     for grp in cutlass.range_constexpr(2):
         t0, t1, t2, t3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
         t4, t5, t6, t7 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
@@ -3189,12 +3338,21 @@ def _literal_qk_mma_into_sfrag_int_raw(
                     else:
                         na0, na1, na2, na3 = qa0, qa1, qa2, qa3
                         if const_expr(ks < 7):
-                            na0, na1, na2, na3 = ldmatrix_m8n8x4_b16(
-                                _smem_addr_from_b128_offset(
-                                    q_smem_base_addr,
-                                    _permuted_offset_128b(q_row_int, Int32((ks + 1) * 2) + q_col_half_int, 16),
+                            if const_expr(use_bms_q_addr):
+                                nks: cutlass.Constexpr = ks + 1
+                                n_addr = (
+                                    q_bms_addrs[nks & 3] + Int32(128)
+                                    if const_expr(nks >= 4)
+                                    else q_bms_addrs[nks & 3]
                                 )
-                            )
+                                na0, na1, na2, na3 = ldmatrix_m8n8x4_b16(n_addr)
+                            else:
+                                na0, na1, na2, na3 = ldmatrix_m8n8x4_b16(
+                                    _smem_addr_from_b128_offset(
+                                        q_smem_base_addr,
+                                        _permuted_offset_128b(q_row_int, Int32((ks + 1) * 2) + q_col_half_int, 16),
+                                    )
+                                )
                         t0, t1, t2, t3, t4, t5, t6, t7 = bf16_mma_m16n16k16_f32(
                             t0, t1, t2, t3, t4, t5, t6, t7,
                             qa0, qa1, qa2, qa3,
@@ -3248,12 +3406,21 @@ def _literal_qk_mma_into_sfrag_int_raw(
                     else:
                         na0, na1, na2, na3 = qa0, qa1, qa2, qa3
                         if const_expr(ks < 7):
-                            na0, na1, na2, na3 = ldmatrix_m8n8x4_b16(
-                                _smem_addr_from_b128_offset(
-                                    q_smem_base_addr,
-                                    _permuted_offset_128b(q_row_int, Int32((ks + 1) * 2) + q_col_half_int, 16),
+                            if const_expr(use_bms_q_addr):
+                                nks: cutlass.Constexpr = ks + 1
+                                n_addr = (
+                                    q_bms_addrs[nks & 3] + Int32(128)
+                                    if const_expr(nks >= 4)
+                                    else q_bms_addrs[nks & 3]
                                 )
-                            )
+                                na0, na1, na2, na3 = ldmatrix_m8n8x4_b16(n_addr)
+                            else:
+                                na0, na1, na2, na3 = ldmatrix_m8n8x4_b16(
+                                    _smem_addr_from_b128_offset(
+                                        q_smem_base_addr,
+                                        _permuted_offset_128b(q_row_int, Int32((ks + 1) * 2) + q_col_half_int, 16),
+                                    )
+                                )
                         t0, t1, t2, t3, t4, t5, t6, t7 = bf16_mma_m16n16k16_f32(
                             t0, t1, t2, t3, t4, t5, t6, t7,
                             qa0, qa1, qa2, qa3,
@@ -3305,110 +3472,130 @@ def _literal_qk_mma_into_sfrag_int_raw(
             s_frag[0, 0, 5] = s_frag[0, 0, 5] + t5 * ks3
             s_frag[0, 0, 6] = s_frag[0, 0, 6] + t6 * ks2
             s_frag[0, 0, 7] = s_frag[0, 0, 7] + t7 * ks3
+    if const_expr(q_mu_batch0 is not None):
+        s_frag[0, 0, 0] = _fadd_rn_f32(s_frag[0, 0, 0], q_mu0)
+        s_frag[0, 0, 1] = _fadd_rn_f32(s_frag[0, 0, 1], q_mu0)
+        s_frag[0, 0, 2] = _fadd_rn_f32(s_frag[0, 0, 2], q_mu1)
+        s_frag[0, 0, 3] = _fadd_rn_f32(s_frag[0, 0, 3], q_mu1)
+        s_frag[0, 0, 4] = _fadd_rn_f32(s_frag[0, 0, 4], q_mu0)
+        s_frag[0, 0, 5] = _fadd_rn_f32(s_frag[0, 0, 5], q_mu0)
+        s_frag[0, 0, 6] = _fadd_rn_f32(s_frag[0, 0, 6], q_mu1)
+        s_frag[0, 0, 7] = _fadd_rn_f32(s_frag[0, 0, 7], q_mu1)
 
 
 @cute.jit
 def _flush_bms_v_mu_mma_direct(
     o_frag: cute.Tensor,
-    w_mu_frag: cute.Tensor,
+    w_mu_bf16: cute.Tensor,
     s_v_mu_warp_addr: Int32,
     v_hdr_ptr_my: Int64,
-    mu_v_scale_my: Float32,
-    bms_v_mask: Int32,
+    v_valid_my: Int32,
+    v_sc_rel_off: Int64,
     lane: Int32,
 ):
-    """Flush up to 16 ``(p_sum, sealkv_i4 mu_V)`` blocks via 256B SMEM + 2-term BF16 MMA."""
-    tid = lane & Int32(3)
-    k_lo = tid * Int32(2)
-    sc0 = Float32(cute.arch.shuffle_sync(mu_v_scale_my, k_lo))
-    sc1 = Float32(cute.arch.shuffle_sync(mu_v_scale_my, k_lo + Int32(1)))
-    sc2 = Float32(cute.arch.shuffle_sync(mu_v_scale_my, k_lo + Int32(8)))
-    sc3 = Float32(cute.arch.shuffle_sync(mu_v_scale_my, k_lo + Int32(9)))
-    a_hi0, a_lo0 = _pack_f32x2_to_bf16x2_hi_lo(
-        cutlass.select_(sc0 != Float32(0.0), mul_rn_f32(w_mu_frag[0], sc0), Float32(0.0)),
-        cutlass.select_(sc1 != Float32(0.0), mul_rn_f32(w_mu_frag[1], sc1), Float32(0.0)),
-    )
-    a_hi1, a_lo1 = _pack_f32x2_to_bf16x2_hi_lo(
-        cutlass.select_(sc0 != Float32(0.0), mul_rn_f32(w_mu_frag[2], sc0), Float32(0.0)),
-        cutlass.select_(sc1 != Float32(0.0), mul_rn_f32(w_mu_frag[3], sc1), Float32(0.0)),
-    )
-    a_hi2, a_lo2 = _pack_f32x2_to_bf16x2_hi_lo(
-        cutlass.select_(sc2 != Float32(0.0), mul_rn_f32(w_mu_frag[4], sc2), Float32(0.0)),
-        cutlass.select_(sc3 != Float32(0.0), mul_rn_f32(w_mu_frag[5], sc3), Float32(0.0)),
-    )
-    a_hi3, a_lo3 = _pack_f32x2_to_bf16x2_hi_lo(
-        cutlass.select_(sc2 != Float32(0.0), mul_rn_f32(w_mu_frag[6], sc2), Float32(0.0)),
-        cutlass.select_(sc3 != Float32(0.0), mul_rn_f32(w_mu_frag[7], sc3), Float32(0.0)),
-    )
+    """Flush up to 16 packed-BF16 ``(p_sum, sealkv_i4 mu_V)`` blocks via parallel LDG + 1-term BF16 MMA."""
     blk_id = lane & Int32(15)
-    blk_active = ((bms_v_mask >> blk_id) & Int32(1)) != Int32(0)
+    blk_valid = Int32(cute.arch.shuffle_sync(v_valid_my, blk_id)) != Int32(0)
     my_v_ptr = _shfl_sync_i64(v_hdr_ptr_my, blk_id)
-    l16 = lane & Int32(15)
-    v_perm_row = (l16 & Int32(1)) | ((l16 & Int32(12)) >> Int32(1)) | ((l16 & Int32(2)) << Int32(2))
-    v_ldm_addr = s_v_mu_warp_addr + v_perm_row * Int32(16)
-    neg136 = Uint32(0xC308C308)
-    xor8 = Uint32(0x88888888)
-    for half_p in cutlass.range_constexpr(2):
-        chunk_off = Int64(half_p * 32) + Int64((lane >> Int32(4)) * 16)
-        h0, h1, h2, h3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-        if blk_active:
-            h0, h1, h2, h3 = ld_global_nc_v4_u32(my_v_ptr + chunk_off)
-        for sub_p in cutlass.range_constexpr(2):
-            if const_expr(sub_p == 0):
-                if lane < Int32(16):
-                    st_shared_v4_u32(s_v_mu_warp_addr + blk_id * Int32(16), h0, h1, h2, h3)
-            else:
-                if lane >= Int32(16):
-                    st_shared_v4_u32(s_v_mu_warp_addr + blk_id * Int32(16), h0, h1, h2, h3)
-            cute.arch.sync_warp()
-            code0, code1 = ldmatrix_m16n16x1_trans_b8(v_ldm_addr)
-            vb_e0, vb_e1, vb_o0, vb_o1 = u4x4x2_per_elem_sub_zp_bf16x2x4(
-                code0 ^ xor8, neg136, neg136
-            )
-            vb_e2, vb_e3, vb_o2, vb_o3 = u4x4x2_per_elem_sub_zp_bf16x2x4(
-                code1 ^ xor8, neg136, neg136
-            )
-            p_idx: cutlass.Constexpr = half_p * 2 + sub_p
-            ev: cutlass.Constexpr = p_idx * 2
-            e0, e1, e2, e3, e4, e5, e6, e7 = bf16_mma_m16n16k16_f32(
-                o_frag[0, ev, 0], o_frag[0, ev, 1], o_frag[0, ev, 2], o_frag[0, ev, 3],
-                o_frag[0, ev, 4], o_frag[0, ev, 5], o_frag[0, ev, 6], o_frag[0, ev, 7],
-                a_hi0, a_hi1, a_hi2, a_hi3, vb_e0, vb_e1, vb_e2, vb_e3,
-            )
-            e0, e1, e2, e3, e4, e5, e6, e7 = bf16_mma_m16n16k16_f32(
-                e0, e1, e2, e3, e4, e5, e6, e7,
-                a_lo0, a_lo1, a_lo2, a_lo3, vb_e0, vb_e1, vb_e2, vb_e3,
-            )
-            o_frag[0, ev, 0] = e0
-            o_frag[0, ev, 1] = e1
-            o_frag[0, ev, 2] = e2
-            o_frag[0, ev, 3] = e3
-            o_frag[0, ev, 4] = e4
-            o_frag[0, ev, 5] = e5
-            o_frag[0, ev, 6] = e6
-            o_frag[0, ev, 7] = e7
+    hi_lane_off = Int64((lane >> Int32(4)) * 16)
+    mu_v_scale_my = Float32(0.0)
+    if (lane < Int32(16)) and (v_valid_my != Int32(0)):
+        mu_v_scale_my = cvt_f16_bits_to_f32(ld_global_nc_u16(v_hdr_ptr_my + v_sc_rel_off))
+    h0_0, h0_1, h0_2, h0_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+    h1_0, h1_1, h1_2, h1_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+    if blk_valid:
+        h0_0, h0_1, h0_2, h0_3 = ld_global_nc_v4_u32(my_v_ptr + hi_lane_off)
+        h1_0, h1_1, h1_2, h1_3 = ld_global_nc_v4_u32(my_v_ptr + Int64(32) + hi_lane_off)
+    bms_v_mask = cute.arch.make_warp_uniform(
+        _vote_ballot_sync_i32(
+            Int32((lane < Int32(16)) and (mu_v_scale_my != Float32(0.0)))
+        )
+    )
+    if bms_v_mask != Int32(0):
+        tid = lane & Int32(3)
+        k_lo = tid * Int32(2)
+        sc0 = Float32(cute.arch.shuffle_sync(mu_v_scale_my, k_lo))
+        sc1 = Float32(cute.arch.shuffle_sync(mu_v_scale_my, k_lo + Int32(1)))
+        sc2 = Float32(cute.arch.shuffle_sync(mu_v_scale_my, k_lo + Int32(8)))
+        sc3 = Float32(cute.arch.shuffle_sync(mu_v_scale_my, k_lo + Int32(9)))
+        w0, w1 = _unpack_bf16x2_to_f32x2(w_mu_bf16[0])
+        w2, w3 = _unpack_bf16x2_to_f32x2(w_mu_bf16[1])
+        w4, w5 = _unpack_bf16x2_to_f32x2(w_mu_bf16[2])
+        w6, w7 = _unpack_bf16x2_to_f32x2(w_mu_bf16[3])
+        a0 = _pack_f32x2_to_bf16x2(
+            cutlass.select_(sc0 != Float32(0.0), mul_rn_f32(w0, sc0), Float32(0.0)),
+            cutlass.select_(sc1 != Float32(0.0), mul_rn_f32(w1, sc1), Float32(0.0)),
+        )
+        a1 = _pack_f32x2_to_bf16x2(
+            cutlass.select_(sc0 != Float32(0.0), mul_rn_f32(w2, sc0), Float32(0.0)),
+            cutlass.select_(sc1 != Float32(0.0), mul_rn_f32(w3, sc1), Float32(0.0)),
+        )
+        a2 = _pack_f32x2_to_bf16x2(
+            cutlass.select_(sc2 != Float32(0.0), mul_rn_f32(w4, sc2), Float32(0.0)),
+            cutlass.select_(sc3 != Float32(0.0), mul_rn_f32(w5, sc3), Float32(0.0)),
+        )
+        a3 = _pack_f32x2_to_bf16x2(
+            cutlass.select_(sc2 != Float32(0.0), mul_rn_f32(w6, sc2), Float32(0.0)),
+            cutlass.select_(sc3 != Float32(0.0), mul_rn_f32(w7, sc3), Float32(0.0)),
+        )
+        l16 = lane & Int32(15)
+        v_perm_row = (l16 & Int32(1)) | ((l16 & Int32(12)) >> Int32(1)) | ((l16 & Int32(2)) << Int32(2))
+        v_ldm_addr = s_v_mu_warp_addr + v_perm_row * Int32(16)
+        neg136 = Uint32(0xC308C308)
+        xor8 = Uint32(0x88888888)
+        for half_p in cutlass.range_constexpr(2):
+            h0 = h0_0 if const_expr(half_p == 0) else h1_0
+            h1 = h0_1 if const_expr(half_p == 0) else h1_1
+            h2 = h0_2 if const_expr(half_p == 0) else h1_2
+            h3 = h0_3 if const_expr(half_p == 0) else h1_3
+            for sub_p in cutlass.range_constexpr(2):
+                if const_expr(sub_p == 0):
+                    if lane < Int32(16):
+                        st_shared_v4_u32(s_v_mu_warp_addr + blk_id * Int32(16), h0, h1, h2, h3)
+                else:
+                    if lane >= Int32(16):
+                        st_shared_v4_u32(s_v_mu_warp_addr + blk_id * Int32(16), h0, h1, h2, h3)
+                cute.arch.sync_warp()
+                code0, code1 = ldmatrix_m16n16x1_trans_b8(v_ldm_addr)
+                vb_e0, vb_e1, vb_o0, vb_o1 = u4x4x2_per_elem_sub_zp_bf16x2x4(
+                    code0 ^ xor8, neg136, neg136
+                )
+                vb_e2, vb_e3, vb_o2, vb_o3 = u4x4x2_per_elem_sub_zp_bf16x2x4(
+                    code1 ^ xor8, neg136, neg136
+                )
+                p_idx: cutlass.Constexpr = half_p * 2 + sub_p
+                ev: cutlass.Constexpr = p_idx * 2
+                e0, e1, e2, e3, e4, e5, e6, e7 = bf16_mma_m16n16k16_f32(
+                    o_frag[0, ev, 0], o_frag[0, ev, 1], o_frag[0, ev, 2], o_frag[0, ev, 3],
+                    o_frag[0, ev, 4], o_frag[0, ev, 5], o_frag[0, ev, 6], o_frag[0, ev, 7],
+                    a0, a1, a2, a3, vb_e0, vb_e1, vb_e2, vb_e3,
+                )
+                o_frag[0, ev, 0] = e0
+                o_frag[0, ev, 1] = e1
+                o_frag[0, ev, 2] = e2
+                o_frag[0, ev, 3] = e3
+                o_frag[0, ev, 4] = e4
+                o_frag[0, ev, 5] = e5
+                o_frag[0, ev, 6] = e6
+                o_frag[0, ev, 7] = e7
 
-            od: cutlass.Constexpr = p_idx * 2 + 1
-            d0, d1, d2, d3, d4, d5, d6, d7 = bf16_mma_m16n16k16_f32(
-                o_frag[0, od, 0], o_frag[0, od, 1], o_frag[0, od, 2], o_frag[0, od, 3],
-                o_frag[0, od, 4], o_frag[0, od, 5], o_frag[0, od, 6], o_frag[0, od, 7],
-                a_hi0, a_hi1, a_hi2, a_hi3, vb_o0, vb_o1, vb_o2, vb_o3,
-            )
-            d0, d1, d2, d3, d4, d5, d6, d7 = bf16_mma_m16n16k16_f32(
-                d0, d1, d2, d3, d4, d5, d6, d7,
-                a_lo0, a_lo1, a_lo2, a_lo3, vb_o0, vb_o1, vb_o2, vb_o3,
-            )
-            o_frag[0, od, 0] = d0
-            o_frag[0, od, 1] = d1
-            o_frag[0, od, 2] = d2
-            o_frag[0, od, 3] = d3
-            o_frag[0, od, 4] = d4
-            o_frag[0, od, 5] = d5
-            o_frag[0, od, 6] = d6
-            o_frag[0, od, 7] = d7
-            cute.arch.sync_warp()
-    for wi in cutlass.range_constexpr(8):
-        w_mu_frag[wi] = Float32(0.0)
+                od: cutlass.Constexpr = p_idx * 2 + 1
+                d0, d1, d2, d3, d4, d5, d6, d7 = bf16_mma_m16n16k16_f32(
+                    o_frag[0, od, 0], o_frag[0, od, 1], o_frag[0, od, 2], o_frag[0, od, 3],
+                    o_frag[0, od, 4], o_frag[0, od, 5], o_frag[0, od, 6], o_frag[0, od, 7],
+                    a0, a1, a2, a3, vb_o0, vb_o1, vb_o2, vb_o3,
+                )
+                o_frag[0, od, 0] = d0
+                o_frag[0, od, 1] = d1
+                o_frag[0, od, 2] = d2
+                o_frag[0, od, 3] = d3
+                o_frag[0, od, 4] = d4
+                o_frag[0, od, 5] = d5
+                o_frag[0, od, 6] = d6
+                o_frag[0, od, 7] = d7
+                cute.arch.sync_warp()
+    for wi in cutlass.range_constexpr(4):
+        w_mu_bf16[wi] = Uint32(0)
 
 
 @cute.jit
@@ -3793,10 +3980,9 @@ def _literal_update_mdo_states_fp32_pack_p(
             )
             d_frag[mma_q, row_slot] = Float32(d_frag[mma_q, row_slot] * scale_term)
             if const_expr(w_mu_frag is not None):
-                w_mu_frag[row_slot * 2 + 0] = Float32(w_mu_frag[row_slot * 2 + 0] * scale_term)
-                w_mu_frag[row_slot * 2 + 1] = Float32(w_mu_frag[row_slot * 2 + 1] * scale_term)
-                w_mu_frag[row_slot * 2 + 4] = Float32(w_mu_frag[row_slot * 2 + 4] * scale_term)
-                w_mu_frag[row_slot * 2 + 5] = Float32(w_mu_frag[row_slot * 2 + 5] * scale_term)
+                st_b2 = _pack_f32x2_to_bf16x2(scale_term, scale_term)
+                w_mu_frag[row_slot] = bfloat2_mul(w_mu_frag[row_slot], st_b2)
+                w_mu_frag[row_slot + 2] = bfloat2_mul(w_mu_frag[row_slot + 2], st_b2)
             for mma_d in cutlass.range_constexpr(num_mma_d_vo):
                 o_frag[mma_q, mma_d, row_slot * 2 + 0] *= scale_term
                 o_frag[mma_q, mma_d, row_slot * 2 + 1] *= scale_term
@@ -5250,9 +5436,8 @@ class PagedForwardKernel:
             )
 
     @cute.jit
-    def _resolve_bms_lane_hdr(
+    def _resolve_bms_lane_pid(
         self,
-        mBytes: cute.Tensor,
         mPageTable: cute.Tensor,
         mQ2KIndices: cute.Tensor | None,
         mMSAUnionBlocks: cute.Tensor | None,
@@ -5264,16 +5449,10 @@ class PagedForwardKernel:
         tile_base_k: Int32,
         chunk_end: Int32,
         page_size: Int32,
-        page_stride_bytes,
-        token_stride_bytes,
         warp_kv_idx: Int32,
-        hdr_total_bytes: cutlass.Constexpr,
-        hdr_plane_off: cutlass.Constexpr,
-        hdr_plane: cutlass.Constexpr,
-    ):
-        """Resolve one lane's BMS header payload pointer and FP32 scale for ``tile_base_k``."""
-        hdr_payload_ptr = Int64(0)
-        mu_scale = Float32(0.0)
+    ) -> Int32:
+        """Resolve one lane's active BMS page_id (or -1 if out-of-range / invalid)."""
+        out_pid = Int32(-1)
         if tile_base_k < chunk_end:
             p_idx = self._tile_page_idx(
                 mQ2KIndices, mMSAUnionBlocks, work_idx, kv_head_idx, msa_q_row_idx, tile_base_k, page_size
@@ -5290,31 +5469,8 @@ class PagedForwardKernel:
             )
             vr = cutlass.select_(live < (t_lim - tile_base_k), live, t_lim - tile_base_k)
             if (warp_kv_idx * Int32(16) < vr) and (pid >= Int32(0)):
-                page_row_base = (
-                    Int32(0)
-                    if const_expr(
-                        not self.split_kv and self.window_left < 0 and self.stage_tile_rows == self.page_size
-                    )
-                    else tile_base_k - (tile_base_k // page_size) * page_size
-                )
-                block_idx = (page_row_base >> Int32(4)) + warp_kv_idx
-                hdr_off = (
-                    Int64(pid) * Int64(page_stride_bytes)
-                    + Int64(self.page_size) * Int64(token_stride_bytes)
-                    + Int64(block_idx) * Int64(hdr_total_bytes)
-                    + Int64(hdr_plane_off)
-                )
-                hdr_ptr = get_ptr_as_int64(mBytes, hdr_off)
-                sc_bits = ld_global_nc_u16(
-                    hdr_ptr + Int64(hdr_plane.scales_offset) + Int64(kv_head_idx) * Int64(2)
-                )
-                mu_scale = cvt_f16_bits_to_f32(sc_bits)
-                hdr_payload_ptr = (
-                    hdr_ptr
-                    + Int64(hdr_plane.payload_offset)
-                    + Int64(kv_head_idx) * Int64(hdr_plane.head_payload_bytes)
-                )
-        return hdr_payload_ptr, mu_scale
+                out_pid = pid
+        return out_pid
 
     @cute.jit
     def _run_int_raw_decode_mainloop(
@@ -5369,17 +5525,58 @@ class PagedForwardKernel:
         q_regs_int = None
 
         w_mu_frag = None
-        s_v_mu_warp_addr = Int32(0)
         if const_expr(self.int_v_is_bms):
-            w_mu_frag = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), Float32)
-            w_mu_frag.fill(0.0)
-            s_v_mu_warp_addr = s_v_mu_base + warp_kv_idx * Int32(256)
+            w_mu_frag = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), Uint32)
+            w_mu_frag.fill(0)
+
+        # Loop-invariant BMS header base pointers & relative scale offsets (page_size == 64 == stage_tile_rows).
+        bms_chunk_page_row_base = (
+            Int32(0)
+            if const_expr(not self.split_kv and self.window_left < 0 and self.stage_tile_rows == self.page_size)
+            else chunk_start - (chunk_start // page_size) * page_size
+        )
+        bms_block_idx_const = (bms_chunk_page_row_base >> Int32(4)) + warp_kv_idx
+        k_hdr_base_ptr = Int64(0)
+        k_sc_rel_off = Int64(0)
+        if const_expr(self.int_k_is_bms):
+            k_hdr_base_ptr = get_ptr_as_int64(
+                mKBytes,
+                Int64(self.page_size) * Int64(k_token_stride_bytes)
+                + Int64(bms_block_idx_const) * Int64(self.int_k_hdr_total_bytes)
+                + Int64(self.int_k_hdr_plane_off)
+                + Int64(self.int_k_hdr_plane.payload_offset)
+                + Int64(kv_head_idx) * Int64(self.int_k_hdr_plane.head_payload_bytes),
+            )
+            k_sc_rel_off = (
+                Int64(self.int_k_hdr_plane.scales_offset - self.int_k_hdr_plane.payload_offset)
+                + Int64(kv_head_idx) * Int64(2 - self.int_k_hdr_plane.head_payload_bytes)
+            )
+        v_hdr_base_ptr = Int64(0)
+        v_sc_rel_off = Int64(0)
+        if const_expr(self.int_v_is_bms):
+            v_hdr_base_ptr = get_ptr_as_int64(
+                mVBytes,
+                Int64(self.page_size) * Int64(v_token_stride_bytes)
+                + Int64(bms_block_idx_const) * Int64(self.int_v_hdr_total_bytes)
+                + Int64(self.int_v_hdr_plane_off)
+                + Int64(self.int_v_hdr_plane.payload_offset)
+                + Int64(kv_head_idx) * Int64(self.int_v_hdr_plane.head_payload_bytes),
+            )
+            v_sc_rel_off = (
+                Int64(self.int_v_hdr_plane.scales_offset - self.int_v_hdr_plane.payload_offset)
+                + Int64(kv_head_idx) * Int64(2 - self.int_v_hdr_plane.head_payload_bytes)
+            )
 
         bms_k_mask = Int32(0)
+        batch_pid_my = Int32(-1)
         q_mu_batch0 = Float32(0.0)
         q_mu_batch1 = Float32(0.0)
         q_mu_batch2 = Float32(0.0)
         q_mu_batch3 = Float32(0.0)
+        q_mu_batch4 = Float32(0.0)
+        q_mu_batch5 = Float32(0.0)
+        q_mu_batch6 = Float32(0.0)
+        q_mu_batch7 = Float32(0.0)
 
         kb_stage0, kb_stage1, kb_stage2 = Int32(0), Int32(0), Int32(0)
         vr_stage0, vr_stage1, vr_stage2 = Int32(0), Int32(0), Int32(0)
@@ -5453,30 +5650,36 @@ class PagedForwardKernel:
         )
         while tile_base < chunk_end:
             next_tile_base = prefetch_base
-            k_slot = tile_iter & Int32(7)
-            v_slot = tile_iter & Int32(15)
-            # Overlap 8-tile K-mu GEMM and 16-tile V-mu scale prefetch with in-flight cp.async!
+            kv_slot = tile_iter & Int32(15)
+            # Unified 16-tile K-mu GEMM (parallel scale+payload LDG, N=16 m16n16k16 -> 2x fewer batches & sQ LDSMs!).
             if const_expr(self.int_k_is_bms):
-                if k_slot == Int32(0):
-                    k_hdr_ptr_my = Int64(0)
-                    mu_k_scale_my = Float32(0.0)
-                    if lane < Int32(8):
-                        k_hdr_ptr_my, mu_k_scale_my = self._resolve_bms_lane_hdr(
-                            mKBytes, mPageTable, mQ2KIndices, mMSAUnionBlocks,
+                if kv_slot == Int32(0):
+                    batch_pid_my = Int32(-1)
+                    if lane < Int32(16):
+                        batch_pid_my = self._resolve_bms_lane_pid(
+                            mPageTable, mQ2KIndices, mMSAUnionBlocks,
                             request_idx, work_idx, kv_head_idx, msa_q_row_idx, msa_visible_len,
                             tile_base + lane * Int32(self.stage_tile_rows), chunk_end, page_size,
-                            k_page_stride_bytes, k_token_stride_bytes, warp_kv_idx,
-                            self.int_k_hdr_total_bytes, self.int_k_hdr_plane_off, self.int_k_hdr_plane,
+                            warp_kv_idx,
                         )
-                    bms_k_mask = cute.arch.make_warp_uniform(
-                        _vote_ballot_sync_i32(
-                            Int32((lane < Int32(8)) and (mu_k_scale_my != Float32(0.0)))
-                        )
+                    k_valid_my = Int32(batch_pid_my >= Int32(0))
+                    k_hdr_ptr_my = cutlass.select_(
+                        batch_pid_my >= Int32(0),
+                        k_hdr_base_ptr + Int64(batch_pid_my) * Int64(k_page_stride_bytes),
+                        Int64(0),
                     )
-                    if bms_k_mask != Int32(0):
-                        q_mu_batch0, q_mu_batch1, q_mu_batch2, q_mu_batch3 = _batch_bms_k_mu_gemm(
-                            q_smem_base_addr, k_hdr_ptr_my, mu_k_scale_my, bms_k_mask, lane
-                        )
+                    (
+                        bms_k_mask,
+                        q_mu_batch0, q_mu_batch1, q_mu_batch2, q_mu_batch3,
+                        q_mu_batch4, q_mu_batch5, q_mu_batch6, q_mu_batch7,
+                    ) = _batch_bms_k_mu_gemm_16(
+                        q_smem_base_addr, k_hdr_ptr_my, k_valid_my, k_sc_rel_off, lane
+                    )
+                elif kv_slot == Int32(8):
+                    q_mu_batch0 = q_mu_batch4
+                    q_mu_batch1 = q_mu_batch5
+                    q_mu_batch2 = q_mu_batch6
+                    q_mu_batch3 = q_mu_batch7
 
             if const_expr(self.num_stages >= 3):
                 if tile_base + Int32(2 * self.stage_tile_rows) < chunk_end:
@@ -5507,34 +5710,43 @@ class PagedForwardKernel:
                     cutlass.select_(consume_stage_idx == Int32(1), vr_stage1, vr_stage2),
                 )
 
-            _literal_qk_mma_into_sfrag_int_raw(
-                s_frag,
-                q_smem_base_addr,
-                s_k_raw_base + consume_stage_idx * k_raw_stage_bytes,
-                s_k_meta_base + consume_stage_idx * meta_stage_bytes,
-                kv_head_idx,
-                lane,
-                warp_kv_idx,
-                k_layout,
-                q_regs_int=q_regs_int,
-                meta_bytes=meta_bytes,
-            )
             if const_expr(self.int_k_is_bms):
-                if ((bms_k_mask >> k_slot) & Int32(1)) != Int32(0):
-                    src_t = (lane & Int32(28)) | (k_slot >> Int32(1))
-                    is_odd = (k_slot & Int32(1)) != Int32(0)
-                    v0 = cutlass.select_(is_odd, q_mu_batch1, q_mu_batch0)
-                    v1 = cutlass.select_(is_odd, q_mu_batch3, q_mu_batch2)
-                    q_mu0 = Float32(cute.arch.shuffle_sync(v0, src_t))
-                    q_mu1 = Float32(cute.arch.shuffle_sync(v1, src_t))
-                    s_frag[0, 0, 0] = add_rn_f32(s_frag[0, 0, 0], q_mu0)
-                    s_frag[0, 0, 1] = add_rn_f32(s_frag[0, 0, 1], q_mu0)
-                    s_frag[0, 0, 2] = add_rn_f32(s_frag[0, 0, 2], q_mu1)
-                    s_frag[0, 0, 3] = add_rn_f32(s_frag[0, 0, 3], q_mu1)
-                    s_frag[0, 0, 4] = add_rn_f32(s_frag[0, 0, 4], q_mu0)
-                    s_frag[0, 0, 5] = add_rn_f32(s_frag[0, 0, 5], q_mu0)
-                    s_frag[0, 0, 6] = add_rn_f32(s_frag[0, 0, 6], q_mu1)
-                    s_frag[0, 0, 7] = add_rn_f32(s_frag[0, 0, 7], q_mu1)
+                k_bms_active = cute.arch.make_warp_uniform(
+                    (bms_k_mask >> kv_slot) & Int32(1)
+                )
+                _literal_qk_mma_into_sfrag_int_raw(
+                    s_frag,
+                    q_smem_base_addr,
+                    s_k_raw_base + consume_stage_idx * k_raw_stage_bytes,
+                    s_k_meta_base + consume_stage_idx * meta_stage_bytes,
+                    kv_head_idx,
+                    lane,
+                    warp_kv_idx,
+                    k_layout,
+                    q_regs_int=q_regs_int,
+                    meta_bytes=meta_bytes,
+                    use_bms_q_addr=True,
+                    k_bms_active=k_bms_active,
+                    kv_slot=kv_slot,
+                    q_mu_batch0=q_mu_batch0,
+                    q_mu_batch1=q_mu_batch1,
+                    q_mu_batch2=q_mu_batch2,
+                    q_mu_batch3=q_mu_batch3,
+                )
+            else:
+                _literal_qk_mma_into_sfrag_int_raw(
+                    s_frag,
+                    q_smem_base_addr,
+                    s_k_raw_base + consume_stage_idx * k_raw_stage_bytes,
+                    s_k_meta_base + consume_stage_idx * meta_stage_bytes,
+                    kv_head_idx,
+                    lane,
+                    warp_kv_idx,
+                    k_layout,
+                    q_regs_int=q_regs_int,
+                    meta_bytes=meta_bytes,
+                    use_bms_q_addr=self.int_v_is_bms,
+                )
 
             if warp_kv_base < tile_tokens:
                 tile_fully_visible_i32 = cutlass.select_(
@@ -5595,18 +5807,23 @@ class PagedForwardKernel:
                     v_is_k=self.int_v_is_k,
                 )
                 if const_expr(self.int_v_is_bms):
-                    p_sum0 = d0 - d_prev0
-                    p_sum1 = d1 - d_prev1
-                    tid = lane & Int32(3)
-                    k_lo = tid * Int32(2)
-                    w_mu_frag[0] = cutlass.select_(v_slot == k_lo, p_sum0, w_mu_frag[0])
-                    w_mu_frag[1] = cutlass.select_(v_slot == (k_lo + Int32(1)), p_sum0, w_mu_frag[1])
-                    w_mu_frag[2] = cutlass.select_(v_slot == k_lo, p_sum1, w_mu_frag[2])
-                    w_mu_frag[3] = cutlass.select_(v_slot == (k_lo + Int32(1)), p_sum1, w_mu_frag[3])
-                    w_mu_frag[4] = cutlass.select_(v_slot == (k_lo + Int32(8)), p_sum0, w_mu_frag[4])
-                    w_mu_frag[5] = cutlass.select_(v_slot == (k_lo + Int32(9)), p_sum0, w_mu_frag[5])
-                    w_mu_frag[6] = cutlass.select_(v_slot == (k_lo + Int32(8)), p_sum1, w_mu_frag[6])
-                    w_mu_frag[7] = cutlass.select_(v_slot == (k_lo + Int32(9)), p_sum1, w_mu_frag[7])
+                    ps01 = _pack_f32x2_to_bf16x2(d0 - d_prev0, d1 - d_prev1)
+                    match_tid = Int32((lane & Int32(3)) == ((kv_slot >> Int32(1)) & Int32(3)))
+                    is_odd_v = (kv_slot & Int32(1)) != Int32(0)
+                    sel0 = cutlass.select_(is_odd_v, Uint32(0x5410), Uint32(0x3254))
+                    sel1 = cutlass.select_(is_odd_v, Uint32(0x7610), Uint32(0x3276))
+                    if cute.arch.make_warp_uniform((kv_slot & Int32(8)) == Int32(0)):
+                        w0_n, w1_n = _cond_insert_bf16x2_pair(
+                            match_tid, w_mu_frag[0], w_mu_frag[1], ps01, sel0, sel1
+                        )
+                        w_mu_frag[0] = w0_n
+                        w_mu_frag[1] = w1_n
+                    else:
+                        w2_n, w3_n = _cond_insert_bf16x2_pair(
+                            match_tid, w_mu_frag[2], w_mu_frag[3], ps01, sel0, sel1
+                        )
+                        w_mu_frag[2] = w2_n
+                        w_mu_frag[3] = w3_n
 
             if next_tile_base < chunk_end:
                 cute.arch.sync_warp()
@@ -5659,31 +5876,32 @@ class PagedForwardKernel:
                 prefetch_base += Int32(self.stage_tile_rows)
 
             if const_expr(self.int_v_is_bms):
-                if v_slot == Int32(15):
-                    v_grp_base = tile_base - Int32(15 * self.stage_tile_rows)
-                    v_hdr_ptr_f = Int64(0)
-                    mu_v_scale_f = Float32(0.0)
-                    if lane < Int32(16):
-                        v_hdr_ptr_f, mu_v_scale_f = self._resolve_bms_lane_hdr(
-                            mVBytes, mPageTable, mQ2KIndices, mMSAUnionBlocks,
-                            request_idx, work_idx, kv_head_idx, msa_q_row_idx, msa_visible_len,
-                            v_grp_base + lane * Int32(self.stage_tile_rows), chunk_end, page_size,
-                            v_page_stride_bytes, v_token_stride_bytes, warp_kv_idx,
-                            self.int_v_hdr_total_bytes, self.int_v_hdr_plane_off, self.int_v_hdr_plane,
-                        )
-                    bms_v_mask_f = cute.arch.make_warp_uniform(
-                        _vote_ballot_sync_i32(
-                            Int32((lane < Int32(16)) and (mu_v_scale_f != Float32(0.0)))
-                        )
-                    )
-                    if bms_v_mask_f != Int32(0):
-                        _flush_bms_v_mu_mma_direct(
-                            o_frag, w_mu_frag, s_v_mu_warp_addr,
-                            v_hdr_ptr_f, mu_v_scale_f, bms_v_mask_f, lane,
-                        )
+                do_v_flush = cute.arch.make_warp_uniform(
+                    (kv_slot == Int32(15)) | ((tile_base + Int32(self.stage_tile_rows)) >= chunk_end)
+                )
+                if do_v_flush:
+                    if const_expr(self.int_k_is_bms):
+                        v_pid_f = batch_pid_my
                     else:
-                        for wi in cutlass.range_constexpr(8):
-                            w_mu_frag[wi] = Float32(0.0)
+                        v_grp_base = tile_base - kv_slot * Int32(self.stage_tile_rows)
+                        v_pid_f = Int32(-1)
+                        if lane < Int32(16):
+                            v_pid_f = self._resolve_bms_lane_pid(
+                                mPageTable, mQ2KIndices, mMSAUnionBlocks,
+                                request_idx, work_idx, kv_head_idx, msa_q_row_idx, msa_visible_len,
+                                v_grp_base + lane * Int32(self.stage_tile_rows), chunk_end, page_size,
+                                warp_kv_idx,
+                            )
+                    v_valid_f = Int32(v_pid_f >= Int32(0))
+                    v_hdr_ptr_f = cutlass.select_(
+                        v_pid_f >= Int32(0),
+                        v_hdr_base_ptr + Int64(v_pid_f) * Int64(v_page_stride_bytes),
+                        Int64(0),
+                    )
+                    _flush_bms_v_mu_mma_direct(
+                        o_frag, w_mu_frag, s_v_mu_base + warp_kv_idx * Int32(256),
+                        v_hdr_ptr_f, v_valid_f, v_sc_rel_off, lane,
+                    )
 
             if const_expr(self.num_stages == 2):
                 consume_stage_idx = Int32(1) - consume_stage_idx
@@ -5692,31 +5910,6 @@ class PagedForwardKernel:
                 consume_stage_idx = cutlass.select_(nxt_c == Int32(self.num_stages), Int32(0), nxt_c)
             tile_base += Int32(self.stage_tile_rows)
             tile_iter += Int32(1)
-
-        if const_expr(self.int_v_is_bms):
-            rem_v = tile_iter & Int32(15)
-            if rem_v != Int32(0):
-                v_grp_base = tile_base - rem_v * Int32(self.stage_tile_rows)
-                v_hdr_ptr_f = Int64(0)
-                mu_v_scale_f = Float32(0.0)
-                if lane < Int32(16):
-                    v_hdr_ptr_f, mu_v_scale_f = self._resolve_bms_lane_hdr(
-                        mVBytes, mPageTable, mQ2KIndices, mMSAUnionBlocks,
-                        request_idx, work_idx, kv_head_idx, msa_q_row_idx, msa_visible_len,
-                        v_grp_base + lane * Int32(self.stage_tile_rows), chunk_end, page_size,
-                        v_page_stride_bytes, v_token_stride_bytes, warp_kv_idx,
-                        self.int_v_hdr_total_bytes, self.int_v_hdr_plane_off, self.int_v_hdr_plane,
-                    )
-                bms_v_mask_f = cute.arch.make_warp_uniform(
-                    _vote_ballot_sync_i32(
-                        Int32((lane < Int32(16)) and (mu_v_scale_f != Float32(0.0)))
-                    )
-                )
-                if bms_v_mask_f != Int32(0):
-                    _flush_bms_v_mu_mma_direct(
-                        o_frag, w_mu_frag, s_v_mu_warp_addr,
-                        v_hdr_ptr_f, mu_v_scale_f, bms_v_mask_f, lane,
-                    )
 
         # All warps must finish reading sQ before epilogue overwrites payload[0..] with sSyncO.
         cute.arch.sync_threads()
