@@ -1147,10 +1147,6 @@ def decode_tile_from_base(base: Int64, lane: Int32,
                           mul1: cutlass.Constexpr = False, policy=None,
                           lane_preadded: cutlass.Constexpr = False):
     """One warp's 16x16 trellis tile from a pre-computed 64-bit tile base pointer."""
-    if cutlass.const_expr(is_fitq(mul1)):
-        if cutlass.const_expr(lane_preadded):
-            base = base - lane.to(Int64) * Int64(bits)
-        return _decode_fitq_from_base(base, lane, mul1, policy)
     if cutlass.const_expr(bits == 8):
         addr = base if cutlass.const_expr(lane_preadded) else base + lane.to(Int64) * Int64(8)
         u0, u1 = _load_word_v2(addr, policy)
