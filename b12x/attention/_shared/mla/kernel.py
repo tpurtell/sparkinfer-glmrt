@@ -1513,10 +1513,15 @@ class UnifiedDecodeKernel:
             warp_first_cand = warp_sel * Int32(16)
 
         full_arrivals = 2 if self.native_h16 else 1
+        if cutlass.const_expr(self.int_ring):
+            full_arrivals = self.io_threads
         if tid == Int32(0):
             for s in cutlass.range_constexpr(n_buf):
                 cute.arch.mbarrier_init(mbar_base + s, Int32(full_arrivals))
                 cute.arch.mbarrier_init(mbar_base + n_buf + s, Int32(8 if (t.glm_record_ring or self.int_ring) else 1))  # empty[s]
+            if cutlass.const_expr(self.int_ring):
+                # Publish initialization before other warps issue bulk copies.
+                cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.barrier()  # Full-CTA structural fence.
 
         # ── Length-independent prologue work. The Q staging and the first
@@ -2500,6 +2505,9 @@ class UnifiedDecodeKernel:
                                 acc_nope, v_meta, sm_p_full_addr, kv_fp8_b, warp_id, lane,
                                 pstride=L.sm_p_full_stride, record_stride=staged_kv_stride,
                                 i4=t.scale_format == ScaleFormat.INT4_ASYM_G64)
+                            # Order each lane's generic reads before the async
+                            # overwrite authorized by this warp's empty arrival.
+                            cute.arch.fence_proxy("async.shared", space="cta")
                             cute.arch.sync_warp()
                             if lane == Int32(0):
                                 cute.arch.mbarrier_arrive(mbar_base + n_buf + cons_idx)

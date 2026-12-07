@@ -18,6 +18,7 @@ loop, and ``common/kv_cache_io.cuh`` ``io_bulk_gather_tile``/``io_gather_scales`
                         count. The full barrier flips its phase only when BOTH
                         the arrival (1, by the leader) AND tx==0 are met -- i.e.
                         when every byte of buffer ``s`` has landed.
+  * K1 uses one full arrival per IO lane, each counting its share of the bytes.
   * ``mbar_empty[s]`` : the math consumer arrives (one math thread) when it is
                         done reading buffer ``s``; the IO warp waits on it
                         before overwriting ``s``.
@@ -535,6 +536,16 @@ def io_issue_gather(
                     )
                 st_shared_u32(kv_sc_dst_addr + entry * Int32(4), f1)
         eo += Int32(io_threads)
+
+    if cutlass.const_expr(scale_format in (4, 5)):
+        # Every K1 IO lane publishes its own indices and accounts for its own
+        # bulk copies. A lane-zero release cannot publish other lanes' stores.
+        assert bi % io_threads == 0
+        cute.arch.mbarrier_arrive_and_expect_tx(
+            full_mbar_ptr, Int32(bulk_tx_bytes // io_threads)
+        )
+        _issue_payload()
+        return
 
     # --- (2) CTA-scope fence: footer/index stores visible before release. ---
     # == FlashInfer __threadfence_block() (issue_gather :281). try_wait.parity
