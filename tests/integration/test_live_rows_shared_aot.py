@@ -125,7 +125,7 @@ print("OK")
 
 
 def test_trellis_linear_live_rows_rejects_unsupported_geometry():
-    """Live trellis cores exist only for 1..64-row ungrouped MCG/MUL1 decode geometries."""
+    """Live trellis cores exist only for 1..64-row MCG/MUL1 decode geometries."""
     from b12x.gemm.trellis_linear._native import LIVE_DECODE_MAX_ROWS, live_rows_unsupported
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot, geometry
 
@@ -141,17 +141,20 @@ def test_trellis_linear_live_rows_rejects_unsupported_geometry():
     assert live_rows_unsupported(g()) is None
     assert live_rows_unsupported(g(bits=4, codebook="mul1", k=4096, n=4096)) is None
     assert live_rows_unsupported(g(bits=8, codebook="mul1", k=4096, n=12288)) is None
+    assert live_rows_unsupported(g(groups=4, rotation_count=4, k=7168, n=6144)) is None
+    assert live_rows_unsupported(g(bits=8, codebook="mul1", groups=4, rotation_count=4, k=7168, n=6144)) is None
     assert "max_rows" in live_rows_unsupported(g(max_rows=65))
     assert "max_rows" in live_rows_unsupported(g(max_rows=4096))
-    assert "grouped" in live_rows_unsupported(g(groups=4, rotation_count=4))
+    assert "max_rows" in live_rows_unsupported(g(groups=4, rotation_count=4, max_rows=65))
     assert "codebook" in live_rows_unsupported(g(bits=4, codebook="e4m3", input_dtype="f16"))
+    assert "codebook" in live_rows_unsupported(g(bits=6, codebook="e4m3", groups=4, rotation_count=4))
     assert "compact" in live_rows_unsupported(g(k=4608, n=201088))
     assert "compact" in live_rows_unsupported(g(k=4608, n=100608, compact_head_shard=True))
     assert "fused K8" in live_rows_unsupported(g(bits=8, k=4096, n=4096))
 
     for kwargs in (
         dict(input_features=7168, output_features=3072, bits=6, codebook="mcg", max_rows=4096),
-        dict(input_features=7168, output_features=6144, bits=6, codebook="mcg", max_rows=64,
+        dict(input_features=7168, output_features=6144, bits=6, codebook="mcg", max_rows=65,
              groups=4, rotation_count=4),
         dict(input_features=4096, output_features=4096, bits=8, codebook="mcg", max_rows=64),
     ):
@@ -188,6 +191,7 @@ def test_live_rows_ptr_threaded_through_trellis_decode():
 
     names = (
         "__call__", "_generic_call", "_decode", "_gemini_decode", "_decode_existing", "_legacy",
+        "call_grouped", "_generic_grouped", "multiply_grouped", "multiply_wide_grouped", "reduce_grouped",
         "_launch_k8_opt", "_launch_k8_mult", "_decode_k8", "_launch_parallel_k128", "_launch_k6_opt",
         "_launch_k6_pair", "_launch_k6_wide_one", "_decode_k6", "_decode_k6_astra",
         "reduce_gemini", "reduce_nc_128", "multiply_narrow", "multiply_gemini", "multiply_wide_gemini",

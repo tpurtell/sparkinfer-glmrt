@@ -126,6 +126,36 @@ class _GroupedPointers:
             rows, rotation_id, cta_limit, stream)
 
 
+class _GroupedPointersLive:
+    def __init__(self, g):
+        from b12x.gemm.trellis_linear._native import NativeTrellisLinear
+        self.core = NativeTrellisLinear(g)
+
+    @cute.jit
+    def __call__(self, rotated_inputs: cute.Pointer,
+                 q_payload: cute.Pointer, k_payload: cute.Pointer,
+                 v_payload: cute.Pointer, g_payload: cute.Pointer,
+                 q_input_block_scales: cute.Pointer, k_input_block_scales: cute.Pointer,
+                 v_input_block_scales: cute.Pointer, g_input_block_scales: cute.Pointer,
+                 partial: cute.Pointer,
+                 q_output: cute.Pointer, k_output: cute.Pointer,
+                 v_output: cute.Pointer, g_output: cute.Pointer,
+                 live_rows_ptr: cute.Pointer,
+                 rows: cutlass.Int32, rotation_id: cutlass.Int32,
+                 cta_limit: cutlass.Int32, stream: cuda.CUstream):
+        layout = cute.make_layout(1, stride=1)
+        self.core.call_grouped(
+            cute.make_tensor(rotated_inputs, layout),
+            (cute.make_tensor(q_payload, layout), cute.make_tensor(k_payload, layout),
+             cute.make_tensor(v_payload, layout), cute.make_tensor(g_payload, layout)),
+            (cute.make_tensor(q_input_block_scales, layout), cute.make_tensor(k_input_block_scales, layout),
+             cute.make_tensor(v_input_block_scales, layout), cute.make_tensor(g_input_block_scales, layout)),
+            cute.make_tensor(partial, layout),
+            (cute.make_tensor(q_output, layout), cute.make_tensor(k_output, layout),
+             cute.make_tensor(v_output, layout), cute.make_tensor(g_output, layout)),
+            rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+
+
 def compile_trellis_linear_aot(*, input_features, output_features, bits=4,
                                codebook="e4m3", sharded_side=1,
                                rotation_count=4, max_rows=4096, groups=1, input_dtype="f16",
@@ -150,14 +180,14 @@ def compile_trellis_linear_aot(*, input_features, output_features, bits=4,
         ), live_rows)
         pointers = _PointersLive(g) if live_rows else _Pointers(g)
     else:
-        operands = (
+        operands = with_live_rows((
             Operand("rotated_inputs", torch.int64, f"[{rotation_count}]"),
             *(Operand(f"{p}_payload", torch.uint8, f"[{k*n*bits//8}]") for p in GROUP_NAMES),
             *(Operand(f"{p}_input_block_scales", torch.float16, f"[{k//128}]") for p in GROUP_NAMES),
             Operand("partial", torch.float32, f"[rows,{s},{groups*n}]", "scratch"),
             *(Operand(f"{p}_output", torch.float32, f"[rows,{n}]", "out") for p in GROUP_NAMES),
-        )
-        pointers = _GroupedPointers(g)
+        ), live_rows)
+        pointers = _GroupedPointersLive(g) if live_rows else _GroupedPointers(g)
     from b12x.gemm.trellis_linear._native import decode_route_thresholds
     routes = list(decode_route_thresholds(g))
     return compile_program(pointers, name="trellis_linear", operands=operands,

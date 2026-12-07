@@ -67,8 +67,6 @@ LIVE_DECODE_MAX_ROWS = 64
 def live_rows_unsupported(g):
     """Why a geometry has no ``*_live`` decode program, or ``None`` when it has one."""
     from ._glmf_k8 import is_glmf_k8_mcg
-    if g.get("groups", 1) != 1:
-        return "grouped trellis projections have no live-rows route"
     if g["codebook"] not in ("mcg", "mul1"):
         return "live trellis decode requires the mcg or mul1 codebook"
     if g["max_rows"] > LIVE_DECODE_MAX_ROWS:
@@ -2452,11 +2450,11 @@ class NativeTrellisLinear:
                     for s in cutlass.range_constexpr(2 * active):
                         row = r_grp + Int32(s * 8) if cutlass.const_expr(active < 4) else group * Int32(M) + r_grp + Int32(s * 8)
                         v0, v1, v2, v3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                        if cutlass.const_expr(active in (2, 3) and s < 2 * (active - 1)):
+                        if cutlass.const_expr(active in (2, 3) and s < 2 * (active - 1) and live_rows_ptr is None):
                             v0, v1, v2, v3 = ld_global_nc_v4_u32(
                                 x + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2))
                         else:
-                            if row < bucket_rows:
+                            if row < rows:
                                 v0, v1, v2, v3 = ld_global_nc_v4_u32(
                                     x + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2))
                         st_shared_v4_u32(sx_store + Int32(s * 8 * 16), v0, v1, v2, v3)
@@ -3761,7 +3759,9 @@ class NativeTrellisLinear:
                      partial: cute.Tensor,
                      outputs: tuple[cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor],
                      rows: Int32, rotation_id: Int32, cta_limit: Int32,
-                     stream: cuda.CUstream):
+                     stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is not None and self.live_unsupported is not None):
+            raise ValueError(f"NativeTrellisLinear live_rows_ptr: {self.live_unsupported}")
         if rows > Int32(0) and rows <= Int32(self.max_rows) and rotation_id >= Int32(0) and rotation_id + Int32(3) < Int32(self.rotations) and cta_limit > Int32(0):
             if cutlass.const_expr(self.e4m3 and self.max_rows > _E4M3_DECODE_ROWS):
                 if rows > Int32(_E4M3_DECODE_ROWS):
@@ -3771,9 +3771,9 @@ class NativeTrellisLinear:
                         block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
                         min_blocks_per_mp=1, stream=stream)
                 else:
-                    self._generic_grouped(inputs, payloads, scales, partial, outputs, rows, rotation_id, cta_limit, stream)
+                    self._generic_grouped(inputs, payloads, scales, partial, outputs, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
             else:
-                self._generic_grouped(inputs, payloads, scales, partial, outputs, rows, rotation_id, cta_limit, stream)
+                self._generic_grouped(inputs, payloads, scales, partial, outputs, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def _generic_grouped(self, inputs: cute.Tensor,
@@ -3782,7 +3782,7 @@ class NativeTrellisLinear:
                      partial: cute.Tensor,
                      outputs: tuple[cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor],
                      rows: Int32, rotation_id: Int32, cta_limit: Int32,
-                     stream: cuda.CUstream):
+                     stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if rows > Int32(0) and rows <= Int32(self.max_rows) and rotation_id >= Int32(0) and rotation_id + Int32(3) < Int32(self.rotations) and cta_limit > Int32(0):
             group_tiles = Int32(4 * (self.n // 128) * self.splits)
             if cutlass.const_expr(self.max_rows >= _PREFILL_MIN_ROWS):
@@ -3794,50 +3794,50 @@ class NativeTrellisLinear:
                         min_blocks_per_mp=1, stream=stream)
                 else:
                     if cutlass.const_expr(self.bits < 5):
-                        self.multiply_grouped(inputs, payloads, scales, partial, rows, rotation_id).launch(
+                        self.multiply_grouped(inputs, payloads, scales, partial, rows, rotation_id, live_rows_ptr).launch(
                             grid=(min(((rows + Int32(15)) // Int32(16)) * group_tiles, cta_limit), 1, 1),
                             block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
                     elif rows <= Int32(_GROUPED_DECODE_ROWS):
-                        self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 1, 8).launch(
+                        self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 1, 8, live_rows_ptr).launch(
                             grid=(min(group_tiles, cta_limit), 1, 1),
                             block=(128, 1, 1), min_blocks_per_mp=4, stream=stream)
                     elif rows <= Int32(_GROUPED_WIDE2_ROWS):
-                        self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 2, 4).launch(
+                        self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 2, 4, live_rows_ptr).launch(
                             grid=(min(group_tiles, cta_limit), 1, 1),
                             block=(128, 1, 1), min_blocks_per_mp=4, stream=stream)
                     elif rows <= Int32(48):
-                        self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 3, 8 if self.mul1 else 4).launch(
+                        self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 3, 8 if self.mul1 else 4, live_rows_ptr).launch(
                             grid=(min(group_tiles, cta_limit), 1, 1),
                             block=(128, 1, 1), min_blocks_per_mp=2 if self.mul1 else 3, stream=stream)
                     else:
-                        self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 4, 4).launch(
+                        self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 4, 4, live_rows_ptr).launch(
                             grid=(min(((rows + Int32(63)) // Int32(64)) * group_tiles, cta_limit), 1, 1),
                             block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
-                    self.reduce_grouped(partial, outputs, rows).launch(
+                    self.reduce_grouped(partial, outputs, rows, live_rows_ptr).launch(
                         grid=(min(rows * Int32(4 * (self.n // 128)), cta_limit), 1, 1),
                         block=(128, 1, 1), stream=stream)
             else:
                 if cutlass.const_expr(self.bits < 5):
-                    self.multiply_grouped(inputs, payloads, scales, partial, rows, rotation_id).launch(
+                    self.multiply_grouped(inputs, payloads, scales, partial, rows, rotation_id, live_rows_ptr).launch(
                         grid=(min(((rows + Int32(15)) // Int32(16)) * group_tiles, cta_limit), 1, 1),
                         block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
                 elif rows <= Int32(_GROUPED_DECODE_ROWS):
-                    self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 1, 8).launch(
+                    self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 1, 8, live_rows_ptr).launch(
                         grid=(min(group_tiles, cta_limit), 1, 1),
                         block=(128, 1, 1), min_blocks_per_mp=4, stream=stream)
                 elif rows <= Int32(_GROUPED_WIDE2_ROWS):
-                    self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 2, 4).launch(
+                    self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 2, 4, live_rows_ptr).launch(
                         grid=(min(group_tiles, cta_limit), 1, 1),
                         block=(128, 1, 1), min_blocks_per_mp=4, stream=stream)
                 elif rows <= Int32(48):
-                    self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 3, 8 if self.mul1 else 4).launch(
+                    self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 3, 8 if self.mul1 else 4, live_rows_ptr).launch(
                         grid=(min(group_tiles, cta_limit), 1, 1),
                         block=(128, 1, 1), min_blocks_per_mp=2 if self.mul1 else 3, stream=stream)
                 else:
-                    self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 4, 4).launch(
+                    self.multiply_wide_grouped(inputs, payloads, scales, partial, rows, rotation_id, 4, 4, live_rows_ptr).launch(
                         grid=(min(((rows + Int32(63)) // Int32(64)) * group_tiles, cta_limit), 1, 1),
                         block=(128, 1, 1), min_blocks_per_mp=self.min_blocks_per_mp, stream=stream)
-                self.reduce_grouped(partial, outputs, rows).launch(
+                self.reduce_grouped(partial, outputs, rows, live_rows_ptr).launch(
                     grid=(min(rows * Int32(4 * (self.n // 128)), cta_limit), 1, 1),
                     block=(128, 1, 1), stream=stream)
 
@@ -3845,7 +3845,10 @@ class NativeTrellisLinear:
     def multiply_grouped(self, inputs: cute.Tensor,
                          payloads: tuple[cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor],
                          scales: tuple[cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor],
-                         partial: cute.Tensor, rows: Int32, rotation_id: Int32):
+                         partial: cute.Tensor, rows: Int32, rotation_id: Int32,
+                         live_rows_ptr: cute.Pointer | None = None):
+        bucket_rows = rows
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -3869,7 +3872,7 @@ class NativeTrellisLinear:
                 proj, scales[0].iterator.toint(), scales[1].iterator.toint(),
                 scales[2].iterator.toint(), scales[3].iterator.toint(),
             )
-            proj_partial = proj.to(Int64) * (rows.to(Int64) * Int64(self.splits * self.n))
+            proj_partial = proj.to(Int64) * (bucket_rows.to(Int64) * Int64(self.splits * self.n))
             row0 = group * Int32(16) + lane // Int32(4)
             row1 = row0 + Int32(8)
             total = cute.make_rmem_tensor((4, 4), Float32)
@@ -3920,7 +3923,10 @@ class NativeTrellisLinear:
                               payloads: tuple[cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor],
                               scales: tuple[cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor],
                               partial: cute.Tensor, rows: Int32, rotation_id: Int32,
-                              active: cutlass.Constexpr, unroll_k16: cutlass.Constexpr):
+                              active: cutlass.Constexpr, unroll_k16: cutlass.Constexpr,
+                              live_rows_ptr: cute.Pointer | None = None):
+        bucket_rows = rows
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -3958,7 +3964,7 @@ class NativeTrellisLinear:
                     for s in cutlass.range_constexpr(2 * active):
                         row = r_grp + Int32(s * 8) if cutlass.const_expr(active < 4) else group * Int32(M) + r_grp + Int32(s * 8)
                         v0, v1, v2, v3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                        if cutlass.const_expr(active in (2, 3) and s < 2 * (active - 1)):
+                        if cutlass.const_expr(active in (2, 3) and s < 2 * (active - 1) and live_rows_ptr is None):
                             v0, v1, v2, v3 = ld_global_nc_v4_u32(
                                 x + (row.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2))
                         else:
@@ -3975,42 +3981,88 @@ class NativeTrellisLinear:
                         proj, payloads[0].iterator.toint(), payloads[1].iterator.toint(),
                         payloads[2].iterator.toint(), payloads[3].iterator.toint(),
                     )
-                    for n16 in cutlass.range_constexpr(2):
-                        acc = cute.make_rmem_tensor((active, 2, 4), Float32)
-                        acc.fill(Float32(0.0))
-                        if cutlass.const_expr(unroll_k16 == 8):
-                            for k16 in cutlass.range_constexpr(8):
-                                tile = nb * Int32(self.k // 16 * 8) + (kb * Int32(8) + Int32(k16)) * Int32(8) + warp * Int32(2) + Int32(n16)
-                                if cutlass.const_expr(self.input_units):
-                                    tile = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + Int32(k16 * 8) + warp * Int32(2) + Int32(n16)
-                                b0, b1, b2, b3 = decode_tile(payload_ptr, tile, lane, self.bits, self.e4m3, self.mul1, policy)
-                                for mb in cutlass.range_constexpr(active):
-                                    a0 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16) * 16))
-                                    a1 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16 + 8) * 16))
-                                    a2 = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16) * 16))
-                                    a3 = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16 + 8) * 16))
-                                    d0, d1, d2, d3 = self.mma(
-                                        acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3],
-                                        a0, a1, a2, a3, b0, b1)
-                                    acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3] = d0, d1, d2, d3
-                                    d0, d1, d2, d3 = self.mma(
-                                        acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3],
-                                        a0, a1, a2, a3, b2, b3)
-                                    acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3] = d0, d1, d2, d3
+                    if cutlass.const_expr(live_rows_ptr is not None and self.bits in (6, 8)):
+                        prev_lane = (lane + Int32(31)) & Int32(31)
+                        tile_kb = nb * Int32(self.k // 16 * 8) + kb * Int32(64) + warp * Int32(2)
+                        if cutlass.const_expr(self.input_units):
+                            tile_kb = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + warp * Int32(2)
+                        if cutlass.const_expr(self.bits == 6):
+                            idx0 = (lane >> Int32(1)) * Int32(3) + (lane & Int32(1))
+                            shift = ((lane & Int32(1)) ^ Int32(1)) << Int32(4)
+                            w_kb = payload_ptr + idx0.to(Int64) * Int64(4) + tile_kb.to(Int64) * Int64(192)
                         else:
-                            for ko in cutlass.range(8 // unroll_k16, unroll=1):
-                                sx_k = sx_read + ko * Int32(2 * unroll_k16 * M_PAD * 16)
-                                for ki in cutlass.range_constexpr(unroll_k16):
-                                    k16 = ko * Int32(unroll_k16) + Int32(ki)
-                                    tile = nb * Int32(self.k // 16 * 8) + (kb * Int32(8) + k16) * Int32(8) + warp * Int32(2) + Int32(n16)
+                            w_kb = payload_ptr + lane.to(Int64) * Int64(8) + tile_kb.to(Int64) * Int64(256)
+                        for n16 in cutlass.range_constexpr(2):
+                            acc = cute.make_rmem_tensor((active, 2, 4), Float32)
+                            acc.fill(Float32(0.0))
+                            if cutlass.const_expr(unroll_k16 == 8):
+                                for k16 in cutlass.range_constexpr(8):
+                                    if cutlass.const_expr(self.bits == 6):
+                                        b0, b1, b2, b3 = _decode_k6_pair_shfl(
+                                            w_kb, (k16 * 8 + n16) * 192, prev_lane, shift,
+                                            self.e4m3, self.mul1, self.input_bf16, policy)
+                                    else:
+                                        u0, u1 = _ld_l2_v2_off_pf(w_kb, (k16 * 8 + n16) * 256, policy)
+                                        b0, b1, b2, b3 = _decode_k8_words_shfl(
+                                            u0, u1, prev_lane, self.e4m3, self.mul1, self.input_bf16)
+                                    for mb in cutlass.range_constexpr(active):
+                                        a0 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16) * 16))
+                                        a1 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16 + 8) * 16))
+                                        a2 = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16) * 16))
+                                        a3 = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16 + 8) * 16))
+                                        d0, d1, d2, d3 = self.mma_ready(
+                                            acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3],
+                                            a0, a1, a2, a3, b0, b1)
+                                        acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3] = d0, d1, d2, d3
+                                        d0, d1, d2, d3 = self.mma_ready(
+                                            acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3],
+                                            a0, a1, a2, a3, b2, b3)
+                                        acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3] = d0, d1, d2, d3
+                            else:
+                                for ko in cutlass.range(8 // unroll_k16, unroll=1):
+                                    sx_k = sx_read + ko * Int32(2 * unroll_k16 * M_PAD * 16)
+                                    w_ko = w_kb + (ko * Int32(unroll_k16 * 8) + Int32(n16)).to(Int64) * Int64(32 * self.bits)
+                                    for ki in cutlass.range_constexpr(unroll_k16):
+                                        if cutlass.const_expr(self.bits == 6):
+                                            b0, b1, b2, b3 = _decode_k6_pair_shfl(
+                                                w_ko, ki * 8 * 192, prev_lane, shift,
+                                                self.e4m3, self.mul1, self.input_bf16, policy)
+                                        else:
+                                            u0, u1 = _ld_l2_v2_off_pf(w_ko, ki * 2048, policy)
+                                            b0, b1, b2, b3 = _decode_k8_words_shfl(
+                                                u0, u1, prev_lane, self.e4m3, self.mul1, self.input_bf16)
+                                        for mb in cutlass.range_constexpr(active):
+                                            a0 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16) * 16))
+                                            a1 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16 + 8) * 16))
+                                            a2 = ld_shared_u32(sx_k + Int32(((2 * ki + 1) * M_PAD + mb * 16) * 16))
+                                            a3 = ld_shared_u32(sx_k + Int32(((2 * ki + 1) * M_PAD + mb * 16 + 8) * 16))
+                                            d0, d1, d2, d3 = self.mma_ready(
+                                                acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3],
+                                                a0, a1, a2, a3, b0, b1)
+                                            acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3] = d0, d1, d2, d3
+                                            d0, d1, d2, d3 = self.mma_ready(
+                                                acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3],
+                                                a0, a1, a2, a3, b2, b3)
+                                            acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3] = d0, d1, d2, d3
+                            for mb in cutlass.range_constexpr(active):
+                                for v in cutlass.range_constexpr(4):
+                                    total[mb, 2 * n16, v] = total[mb, 2 * n16, v] + acc[mb, 0, v] * scale
+                                    total[mb, 2 * n16 + 1, v] = total[mb, 2 * n16 + 1, v] + acc[mb, 1, v] * scale
+                    else:
+                        for n16 in cutlass.range_constexpr(2):
+                            acc = cute.make_rmem_tensor((active, 2, 4), Float32)
+                            acc.fill(Float32(0.0))
+                            if cutlass.const_expr(unroll_k16 == 8):
+                                for k16 in cutlass.range_constexpr(8):
+                                    tile = nb * Int32(self.k // 16 * 8) + (kb * Int32(8) + Int32(k16)) * Int32(8) + warp * Int32(2) + Int32(n16)
                                     if cutlass.const_expr(self.input_units):
-                                        tile = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + k16 * Int32(8) + warp * Int32(2) + Int32(n16)
+                                        tile = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + Int32(k16 * 8) + warp * Int32(2) + Int32(n16)
                                     b0, b1, b2, b3 = decode_tile(payload_ptr, tile, lane, self.bits, self.e4m3, self.mul1, policy)
                                     for mb in cutlass.range_constexpr(active):
-                                        a0 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16) * 16))
-                                        a1 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16 + 8) * 16))
-                                        a2 = ld_shared_u32(sx_k + Int32(((2 * ki + 1) * M_PAD + mb * 16) * 16))
-                                        a3 = ld_shared_u32(sx_k + Int32(((2 * ki + 1) * M_PAD + mb * 16 + 8) * 16))
+                                        a0 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16) * 16))
+                                        a1 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16 + 8) * 16))
+                                        a2 = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16) * 16))
+                                        a3 = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16 + 8) * 16))
                                         d0, d1, d2, d3 = self.mma(
                                             acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3],
                                             a0, a1, a2, a3, b0, b1)
@@ -4019,12 +4071,34 @@ class NativeTrellisLinear:
                                             acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3],
                                             a0, a1, a2, a3, b2, b3)
                                         acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3] = d0, d1, d2, d3
-                        for mb in cutlass.range_constexpr(active):
-                            for v in cutlass.range_constexpr(4):
-                                total[mb, 2 * n16, v] = total[mb, 2 * n16, v] + acc[mb, 0, v] * scale
-                                total[mb, 2 * n16 + 1, v] = total[mb, 2 * n16 + 1, v] + acc[mb, 1, v] * scale
+                            else:
+                                for ko in cutlass.range(8 // unroll_k16, unroll=1):
+                                    sx_k = sx_read + ko * Int32(2 * unroll_k16 * M_PAD * 16)
+                                    for ki in cutlass.range_constexpr(unroll_k16):
+                                        k16 = ko * Int32(unroll_k16) + Int32(ki)
+                                        tile = nb * Int32(self.k // 16 * 8) + (kb * Int32(8) + k16) * Int32(8) + warp * Int32(2) + Int32(n16)
+                                        if cutlass.const_expr(self.input_units):
+                                            tile = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + k16 * Int32(8) + warp * Int32(2) + Int32(n16)
+                                        b0, b1, b2, b3 = decode_tile(payload_ptr, tile, lane, self.bits, self.e4m3, self.mul1, policy)
+                                        for mb in cutlass.range_constexpr(active):
+                                            a0 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16) * 16))
+                                            a1 = ld_shared_u32(sx_k + Int32(((2 * ki) * M_PAD + mb * 16 + 8) * 16))
+                                            a2 = ld_shared_u32(sx_k + Int32(((2 * ki + 1) * M_PAD + mb * 16) * 16))
+                                            a3 = ld_shared_u32(sx_k + Int32(((2 * ki + 1) * M_PAD + mb * 16 + 8) * 16))
+                                            d0, d1, d2, d3 = self.mma(
+                                                acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3],
+                                                a0, a1, a2, a3, b0, b1)
+                                            acc[mb, 0, 0], acc[mb, 0, 1], acc[mb, 0, 2], acc[mb, 0, 3] = d0, d1, d2, d3
+                                            d0, d1, d2, d3 = self.mma(
+                                                acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3],
+                                                a0, a1, a2, a3, b2, b3)
+                                            acc[mb, 1, 0], acc[mb, 1, 1], acc[mb, 1, 2], acc[mb, 1, 3] = d0, d1, d2, d3
+                            for mb in cutlass.range_constexpr(active):
+                                for v in cutlass.range_constexpr(4):
+                                    total[mb, 2 * n16, v] = total[mb, 2 * n16, v] + acc[mb, 0, v] * scale
+                                    total[mb, 2 * n16 + 1, v] = total[mb, 2 * n16 + 1, v] + acc[mb, 1, v] * scale
                     cute.arch.sync_threads()
-            proj_partial = proj.to(Int64) * (rows.to(Int64) * Int64(self.splits * self.n))
+            proj_partial = proj.to(Int64) * (bucket_rows.to(Int64) * Int64(self.splits * self.n))
             row_base = (lane >> Int32(2)) if cutlass.const_expr(active < 4) else group * Int32(M) + (lane >> Int32(2))
             for mb in cutlass.range_constexpr(active):
                 row0 = row_base + Int32(mb * 16)
@@ -4032,7 +4106,7 @@ class NativeTrellisLinear:
                 for n in cutlass.range_constexpr(4):
                     col = nb * Int32(128) + warp * Int32(32) + Int32(n*8) + (lane & Int32(3)) * Int32(2)
                     base = proj_partial + (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col.to(Int64)
-                    if cutlass.const_expr(active < 4 and mb < active - 1):
+                    if cutlass.const_expr(active < 4 and mb < active - 1 and live_rows_ptr is None):
                         partial[base], partial[base + Int64(1)] = total[mb, n, 0], total[mb, n, 1]
                         base += Int64(8 * self.splits * self.n)
                         partial[base], partial[base + Int64(1)] = total[mb, n, 2], total[mb, n, 3]
@@ -4047,7 +4121,9 @@ class NativeTrellisLinear:
     @cute.kernel
     def reduce_grouped(self, partial: cute.Tensor,
                        outputs: tuple[cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor],
-                       rows: Int32):
+                       rows: Int32, live_rows_ptr: cute.Pointer | None = None):
+        bucket_rows = rows
+        rows = _kernel_rows(rows, live_rows_ptr)
         tid, _, _ = cute.arch.thread_idx()
         task, _, _ = cute.arch.block_idx()
         step, _, _ = cute.arch.grid_dim()
@@ -4058,7 +4134,7 @@ class NativeTrellisLinear:
             rem = task % group_blocks
             proj = rem // n_blocks
             col = (rem % n_blocks) * Int32(128) + Int32(tid)
-            proj_partial = proj.to(Int64) * (rows.to(Int64) * Int64(self.splits * self.n))
+            proj_partial = proj.to(Int64) * (bucket_rows.to(Int64) * Int64(self.splits * self.n))
             total = Float32(0.0)
             for split in cutlass.range_constexpr(self.splits):
                 total += partial[proj_partial + (row.to(Int64) * Int64(self.splits) + Int64(split)) * Int64(self.n) + col.to(Int64)]

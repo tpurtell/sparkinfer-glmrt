@@ -239,9 +239,10 @@ class _GroupedTransform:
                  scales: tuple[cute.Pointer, cute.Pointer, cute.Pointer, cute.Pointer],
                  outputs: tuple[cute.Pointer, cute.Pointer, cute.Pointer, cute.Pointer],
                  block_scales: tuple[cute.Pointer, cute.Pointer, cute.Pointer, cute.Pointer],
-                 rows: Int32, cta_limit: Int32, stream: cuda.CUstream):
+                 rows: Int32, cta_limit: Int32, stream: cuda.CUstream,
+                 live_rows_ptr: cute.Pointer | None = None):
         if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
-            self.kernel(sources, scales, outputs, block_scales, rows).launch(
+            self.kernel(sources, scales, outputs, block_scales, rows, live_rows_ptr).launch(
                 grid=(min(rows * Int32(self.blocks), cta_limit), 1, 1),
                 block=(128, 1, 1), stream=stream)
 
@@ -250,11 +251,12 @@ class _GroupedTransform:
                scales: tuple[cute.Pointer, cute.Pointer, cute.Pointer, cute.Pointer],
                outputs: tuple[cute.Pointer, cute.Pointer, cute.Pointer, cute.Pointer],
                block_scales: tuple[cute.Pointer, cute.Pointer, cute.Pointer, cute.Pointer],
-               rows: Int32):
+               rows: Int32, live_rows_ptr: cute.Pointer | None = None):
         tid = Int32(cute.arch.thread_idx()[0])
         lane, proj = tid & Int32(31), tid >> Int32(5)
         task = Int32(cute.arch.block_idx()[0])
         step = Int32(cute.arch.grid_dim()[0])
+        live_rows = load_live_rows(rows, live_rows_ptr)
         x0 = cute.make_tensor(sources[0], cute.make_layout(self.max_rows * self.features))
         x1 = cute.make_tensor(sources[1], cute.make_layout(self.max_rows * self.features))
         x2 = cute.make_tensor(sources[2], cute.make_layout(self.max_rows * self.features))
@@ -271,7 +273,7 @@ class _GroupedTransform:
         b1 = cute.make_tensor(block_scales[1], cute.make_layout(self.blocks))
         b2 = cute.make_tensor(block_scales[2], cute.make_layout(self.blocks))
         b3 = cute.make_tensor(block_scales[3], cute.make_layout(self.blocks))
-        while task < rows * Int32(self.blocks):
+        while task < live_rows * Int32(self.blocks):
             row, block = task // Int32(self.blocks), task % Int32(self.blocks)
             col = block * Int32(128) + lane * Int32(4)
             offset = row.to(Int64) * Int64(self.features) + col.to(Int64)
@@ -352,6 +354,27 @@ class _GroupedInput:
                   rows, cta_limit, stream)
 
 
+class _GroupedInputLive:
+    def __init__(self, features, max_rows):
+        self.core = _GroupedTransform(features, max_rows, True)
+
+    @cute.jit
+    def __call__(self, input: cute.Pointer,
+                 q_suh: cute.Pointer, k_suh: cute.Pointer,
+                 v_suh: cute.Pointer, g_suh: cute.Pointer,
+                 q_rotated: cute.Pointer, k_rotated: cute.Pointer,
+                 v_rotated: cute.Pointer, g_rotated: cute.Pointer,
+                 q_input_block_scales: cute.Pointer, k_input_block_scales: cute.Pointer,
+                 v_input_block_scales: cute.Pointer, g_input_block_scales: cute.Pointer,
+                 live_rows_ptr: cute.Pointer,
+                 rows: Int32, cta_limit: Int32, stream: cuda.CUstream):
+        self.core((input, input, input, input), (q_suh, k_suh, v_suh, g_suh),
+                  (q_rotated, k_rotated, v_rotated, g_rotated),
+                  (q_input_block_scales, k_input_block_scales,
+                   v_input_block_scales, g_input_block_scales),
+                  rows, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+
+
 class _GroupedOutput:
     def __init__(self, features, max_rows):
         self.core = _GroupedTransform(features, max_rows, False)
@@ -370,6 +393,25 @@ class _GroupedOutput:
                   rows, cta_limit, stream)
 
 
+class _GroupedOutputLive:
+    def __init__(self, features, max_rows):
+        self.core = _GroupedTransform(features, max_rows, False)
+
+    @cute.jit
+    def __call__(self, q_input: cute.Pointer, k_input: cute.Pointer,
+                 v_input: cute.Pointer, g_input: cute.Pointer,
+                 q_svh: cute.Pointer, k_svh: cute.Pointer,
+                 v_svh: cute.Pointer, g_svh: cute.Pointer,
+                 q_output: cute.Pointer, k_output: cute.Pointer,
+                 v_output: cute.Pointer, g_output: cute.Pointer,
+                 live_rows_ptr: cute.Pointer,
+                 rows: Int32, cta_limit: Int32, stream: cuda.CUstream):
+        svh = (q_svh, k_svh, v_svh, g_svh)
+        self.core((q_input, k_input, v_input, g_input), svh,
+                  (q_output, k_output, v_output, g_output), svh,
+                  rows, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+
+
 def _geometry(features, max_rows, groups=1):
     if any(type(v) is not int or v <= 0 for v in (features, max_rows)) or features % 128:
         raise ValueError("trellis transforms require positive H128-aligned features and rows")
@@ -382,8 +424,6 @@ def _geometry(features, max_rows, groups=1):
 def compile_trellis_input_aot(*, features, input_dtype="bf16", max_rows=4096, output_dtype="f16", groups=1,
                               live_rows: bool = False):
     _geometry(features, max_rows, groups)
-    if live_rows and groups != 1:
-        raise ValueError("live_rows is supported only for groups=1 trellis transforms")
     if input_dtype not in ("bf16", "f32"):
         raise ValueError("trellis input transform requires bf16/f32")
     if output_dtype not in ("f16", "bf16"):
@@ -403,11 +443,11 @@ def compile_trellis_input_aot(*, features, input_dtype="bf16", max_rows=4096, ou
                     Operand("rotated", out_dt, f"[rows,{features}]", "out"),
                     Operand("input_block_scales", torch.float16, f"[{features//128}]", "out")), live_rows)
     else:
-        launch = _GroupedInput(features, max_rows)
-        operands = (Operand("input", in_dt, f"[rows,{features}]"),
+        launch = _GroupedInputLive(features, max_rows) if live_rows else _GroupedInput(features, max_rows)
+        operands = with_live_rows((Operand("input", in_dt, f"[rows,{features}]"),
                     *(Operand(f"{p}_suh", torch.float16, f"[{features}]") for p in GROUP_NAMES),
                     *(Operand(f"{p}_rotated", out_dt, f"[rows,{features}]", "out") for p in GROUP_NAMES),
-                    *(Operand(f"{p}_input_block_scales", torch.float16, f"[{features//128}]", "out") for p in GROUP_NAMES))
+                    *(Operand(f"{p}_input_block_scales", torch.float16, f"[{features//128}]", "out") for p in GROUP_NAMES)), live_rows)
     return compile_program(launch, name="trellis_input", operands=operands,
         scalars=(Scalar("rows"), Scalar("cta_limit")),
         key=tuple(g.values()) + (("live_rows",) if live_rows else ()),
@@ -417,8 +457,6 @@ def compile_trellis_input_aot(*, features, input_dtype="bf16", max_rows=4096, ou
 def compile_trellis_output_aot(*, features, output_dtype="bf16", max_rows=4096, groups=1,
                                live_rows: bool = False):
     _geometry(features, max_rows, groups)
-    if live_rows and groups != 1:
-        raise ValueError("live_rows is supported only for groups=1 trellis transforms")
     if output_dtype not in ("bf16", "f32"):
         raise ValueError("trellis output transform requires bf16/f32")
     g = dict(features=features, output_dtype=output_dtype, max_rows=max_rows)
@@ -432,10 +470,10 @@ def compile_trellis_output_aot(*, features, output_dtype="bf16", max_rows=4096, 
                     Operand("svh", torch.float16, f"[{features}]"),
                     Operand("output", out_dt, f"[rows,{features}]", "out")), live_rows)
     else:
-        launch = _GroupedOutput(features, max_rows)
-        operands = (*(Operand(f"{p}_input", torch.float32, f"[rows,{features}]") for p in GROUP_NAMES),
+        launch = _GroupedOutputLive(features, max_rows) if live_rows else _GroupedOutput(features, max_rows)
+        operands = with_live_rows((*(Operand(f"{p}_input", torch.float32, f"[rows,{features}]") for p in GROUP_NAMES),
                     *(Operand(f"{p}_svh", torch.float16, f"[{features}]") for p in GROUP_NAMES),
-                    *(Operand(f"{p}_output", out_dt, f"[rows,{features}]", "out") for p in GROUP_NAMES))
+                    *(Operand(f"{p}_output", out_dt, f"[rows,{features}]", "out") for p in GROUP_NAMES)), live_rows)
     return compile_program(launch, name="trellis_output", operands=operands,
         scalars=(Scalar("rows"), Scalar("cta_limit")),
         key=tuple(g.values()) + (("live_rows",) if live_rows else ()),
