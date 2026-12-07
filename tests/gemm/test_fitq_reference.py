@@ -96,3 +96,21 @@ def test_geometry_rejects_unknown_fitq_codebook(codebook):
     from b12x.integration.cuteafd.trellis_linear import geometry
     with pytest.raises(ValueError):
         geometry(1152, 256, bits=4, codebook=codebook)
+
+
+@pytest.mark.parametrize("codebook", ["fitq_t4", "fitq_t6", "fitq_plain8"])
+def test_oracle_matches_quantizer_golden_tiles(codebook):
+    """The quantizer's golden tiles (its own reference decoder) decode to the same codes."""
+    import base64
+    import json
+    from pathlib import Path
+    path = Path(ref.__file__).parent / "data" / "mc_fitq_golden_decode.json"
+    golden = json.loads(path.read_text())["decode"][codebook]
+    tile = base64.b64decode(golden["tile_int16_b64"])
+    assert len(tile) == 32 * ref.BITS[codebook]
+    if codebook == "fitq_plain8":
+        expected = np.frombuffer(base64.b64decode(golden["q_i16_b64"]), dtype="<i2")
+        assert ref.engine_fragments(tile, codebook)[0].tolist() == expected.tolist()
+    else:
+        expected = np.frombuffer(base64.b64decode(golden["q_u8_b64"]), dtype=np.uint8)
+        assert ref.decode_codes(tile, codebook)[0].tolist() == expected.tolist()
