@@ -243,6 +243,97 @@ def _gather_int_records(
 
 
 @cute.jit
+def io_gather_int_bms_tma(
+    kv_cache: cute.Tensor,
+    indices: cute.Tensor,
+    dst: Int32,
+    token_idx: cute.Tensor,
+    full_mbar_ptr,
+    start: Int32,
+    end: Int32,
+    page_stride: Int64,
+    io_lane: Int32,
+    *,
+    bi: cutlass.Constexpr,
+    page_size: cutlass.Constexpr,
+    record_bytes: cutlass.Constexpr,
+    smem_stride: cutlass.Constexpr,
+    header_bytes: cutlass.Constexpr = 272,
+):
+    """Gather one BI=64 K1+BMS tile into SMEM via async ``cp.async.bulk``.
+
+    Each of the 32 IO lanes stages two candidates: its 16-byte-aligned K1
+    record at ``[0, record_bytes)`` and its 16-byte-aligned 272-byte
+    ``sealkv_i4`` block-mean header (256B nibbles + FP16 scale) immediately
+    afterward at ``[record_bytes, record_bytes + header_bytes)``. Every lane
+    publishes its own validity indices, fences CTA-scope, arrives with its own
+    byte count, and launches four bulk copies so all 64 records and headers
+    land asynchronously in SMEM with zero math-warp global loads.
+    """
+    assert bi == 64 and record_bytes % 16 == 0 and header_bytes % 16 == 0
+    entry0 = io_lane
+    entry1 = io_lane + Int32(32)
+    raw0 = Int32(-1)
+    raw1 = Int32(-1)
+    if start + entry0 < end:
+        raw0 = Int32(indices[start + entry0])
+    if start + entry1 < end:
+        raw1 = Int32(indices[start + entry1])
+    token_idx[entry0] = raw0
+    token_idx[entry1] = raw1
+    cute.arch.fence_acq_rel_cta()
+    cute.arch.mbarrier_arrive_and_expect_tx(
+        full_mbar_ptr, Int32(2 * (record_bytes + header_bytes))
+    )
+    full_mbar_u32 = shared_ptr_to_u32(full_mbar_ptr)
+    idx0 = raw0
+    if idx0 < Int32(0):
+        idx0 = Int32(0)
+    idx1 = raw1
+    if idx1 < Int32(0):
+        idx1 = Int32(0)
+    page0 = idx0 // Int32(page_size)
+    loc0 = idx0 - page0 * Int32(page_size)
+    blk0 = loc0 >> Int32(4)
+    page1 = idx1 // Int32(page_size)
+    loc1 = idx1 - page1 * Int32(page_size)
+    blk1 = loc1 >> Int32(4)
+    headers_off = Int64(page_size * record_bytes)
+    page0_base = Int64(page0) * page_stride
+    page1_base = Int64(page1) * page_stride
+    rec0_off = page0_base + Int64(loc0) * Int64(record_bytes)
+    hdr0_off = page0_base + headers_off + Int64(blk0) * Int64(header_bytes)
+    rec1_off = page1_base + Int64(loc1) * Int64(record_bytes)
+    hdr1_off = page1_base + headers_off + Int64(blk1) * Int64(header_bytes)
+    row0_dst = dst + entry0 * Int32(smem_stride)
+    row1_dst = dst + entry1 * Int32(smem_stride)
+    cp_async_bulk_g2s_mbar(
+        row0_dst,
+        get_ptr_as_int64(kv_cache, rec0_off),
+        Int32(record_bytes),
+        full_mbar_u32,
+    )
+    cp_async_bulk_g2s_mbar(
+        row0_dst + Int32(record_bytes),
+        get_ptr_as_int64(kv_cache, hdr0_off),
+        Int32(header_bytes),
+        full_mbar_u32,
+    )
+    cp_async_bulk_g2s_mbar(
+        row1_dst,
+        get_ptr_as_int64(kv_cache, rec1_off),
+        Int32(record_bytes),
+        full_mbar_u32,
+    )
+    cp_async_bulk_g2s_mbar(
+        row1_dst + Int32(record_bytes),
+        get_ptr_as_int64(kv_cache, hdr1_off),
+        Int32(header_bytes),
+        full_mbar_u32,
+    )
+
+
+@cute.jit
 def io_issue_gather(
     kv_cache_u8: cute.Tensor,  # flat 1-D u8 view of the paged DSV4 KV cache
     topk_indices: cute.Tensor,  # 1-D int32 topk slice for this query token

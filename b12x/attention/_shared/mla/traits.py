@@ -600,14 +600,24 @@ def with_int_decode_record_ring(traits: UnifiedMLATraits) -> UnifiedMLATraits:
     Decode alternates two whole-record buffers so the producer gathers a tile
     while math consumes the previous one. A 672-byte ``i8:bf16`` record needs
     8 KiB more than the SM120 carveout leaves beside a fully staged Q, so its
-    first 256 Q features move to registers. The choice is a function of the
-    record geometry alone.
+    first 256 Q features move to registers. Inline BMS (``i4m``) stages each
+    candidate's 272-byte ``sealkv_i4`` header behind its record when two full
+    buffers fit with at most a 128-feature register prefix, letting decode math
+    read both residual and block mean from SMEM with zero global loads. The
+    choice is a function of the record geometry alone.
     """
     if int(traits.scale_format) not in (
         int(ScaleFormat.INT8_ASYM_G64), int(ScaleFormat.INT4_ASYM_G64)
     ):
         return traits
     from .smem import make_smem_layout
+
+    if traits.inline_bms:
+        staged = replace(traits, kv_smem_stride=traits.kv_gmem_stride + 272)
+        for prefix in (0, 64, 128):
+            arm = replace(staged, q_reg_prefix=prefix, q_nope_stride=staged.q_nope_stride - prefix)
+            if make_smem_layout(arm).kv_bufs == 2:
+                return arm
 
     for prefix in (0, 64, 128, 192, 256):
         arm = replace(traits, q_reg_prefix=prefix, q_nope_stride=traits.q_nope_stride - prefix)

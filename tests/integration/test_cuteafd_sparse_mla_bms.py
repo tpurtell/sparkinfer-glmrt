@@ -178,8 +178,22 @@ def test_sparse_native_bms(capture, pages, route, high_page):
         cosine = torch.nn.functional.cosine_similarity(out[i].cpu().float().flatten(), oracle.flatten(), dim=0)
         assert cosine > 0.9999, float(cosine)
     if decode:
-        # Same graph objects, capacities, input pointers and row-zero cache bytes.
-        live.fill_(1)
-        out[1:].fill_(float("nan"))
-        graph.replay()
-        assert torch.equal(out[0], graph_result[0]) and torch.isnan(out[1:]).all()
+        from b12x._lib.runtime_control import kernel_resolution_guard
+
+        # Strict spec == decode bitwise invariance under frozen kernel resolution
+        # with zero replay allocations across live widths 64 -> 1.
+        with kernel_resolution_guard("sparse BMS decode graph replay must stay frozen"):
+            for live_n in (64, 32, 16, 8, 4, 2, 1):
+                live.fill_(live_n)
+                out.fill_(float("nan"))
+                torch.cuda.synchronize()
+                allocs_before = torch.cuda.memory_stats()["allocation.all.allocated"]
+                graph.replay()
+                torch.cuda.synchronize()
+                assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocs_before
+                assert torch.equal(
+                    out[:live_n].view(torch.int16),
+                    graph_result[:live_n].view(torch.int16),
+                ), f"spec/decode bitwise drift at live_n={live_n}"
+                if live_n < rows:
+                    assert torch.isnan(out[live_n:]).all()
