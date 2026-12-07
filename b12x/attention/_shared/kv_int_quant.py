@@ -4191,8 +4191,12 @@ class _MlaIntUnpackKernel:
 
 
 class _GqaIntPackKernel:
-    """Quantize-on-write paged GQA/SWA K+V record packer (supports ``bf16``/``i8``/``i4``,
-    equal or unequal K/V head dims, and mixed ``k_fmt:v_fmt`` such as ``i8:i4``)."""
+    """Quantize-on-write paged GQA/SWA K+V record packer (supports ``bf16``/``i8``/``i4``/``i4m``,
+    equal or unequal K/V head dims, and mixed ``k_fmt:v_fmt`` such as ``i8:i4`` / ``i8:i4m``).
+
+    For BMS layouts (``k_fmt == "i4m"`` or ``v_fmt == "i4m"``), writing in-page row 0
+    zeroes all ``sealkv_i4`` block headers of that page (RFC #402 C4 header-zero invariant).
+    """
 
     def __init__(
         self,
@@ -4202,9 +4206,12 @@ class _GqaIntPackKernel:
         strided32_lanes: bool = False,
     ):
         for name, fmt in (("k_fmt", layout.k_fmt), ("v_fmt", layout.v_fmt)):
-            if fmt not in ("bf16", "i8", "i4"):
-                raise ValueError(f"_GqaIntPackKernel expects bf16/i8/i4 for {name}, got {fmt!r}")
+            if fmt not in ("bf16", "i8", "i4", "i4m"):
+                raise ValueError(
+                    f"_GqaIntPackKernel expects bf16/i8/i4/i4m for {name}, got {fmt!r}"
+                )
         self.layout = layout
+        self.hdr_layout = sealkv_i4_gqa_header_layout(layout)
         self.tokens_per_cta = int(tokens_per_cta)
         self.strided32_lanes = bool(strided32_lanes)
         self.warps_per_token = 4
@@ -4324,7 +4331,7 @@ class _GqaIntPackKernel:
                         if const_expr(fmt == "i8"):
                             st_global_u8(dst_zps_head_ptr + Int64(g_odd), Uint8(z1 & Int32(0xFF)))
 
-                if const_expr(fmt == "i4"):
+                if const_expr(fmt in ("i4", "i4m")):
                     if lane == Int32(0):
                         zp_byte = Uint8((z0 & Int32(0xF)) | ((z1 & Int32(0xF)) << Int32(4)))
                         st_global_u8(dst_zps_head_ptr + Int64(pair_idx), zp_byte)
@@ -4413,16 +4420,694 @@ class _GqaIntPackKernel:
                         _zero_byte_range(
                             rec_ptr, self.layout.unaligned_bytes, self.layout.pad_bytes, lane
                         )
+                    if const_expr(self.hdr_layout.header_bytes > 0):
+                        page_id = slot // page_size
+                        in_page = slot - page_id * page_size
+                        if in_page == Int64(0):
+                            hdr_base = (
+                                cache_base
+                                + page_id * page_stride_bytes
+                                + page_size * Int64(self.layout.record_bytes)
+                            )
+                            total_vecs = (page_size >> Int64(4)) * Int64(
+                                self.hdr_layout.header_bytes // 16
+                            )
+                            vec = tidx.to(Int64)
+                            step = Int64(self.threads)
+                            while vec < total_vecs:
+                                st_global_v4_u32(
+                                    hdr_base + vec * Int64(16),
+                                    Uint32(0),
+                                    Uint32(0),
+                                    Uint32(0),
+                                    Uint32(0),
+                                )
+                                vec = vec + step
+
+
+class _GqaBmsOpenPackKernel(_GqaIntPackKernel):
+    """Fused BMS open-page GQA writer: writes open-page K1 token records, zeroes page headers
+    on in-page row 0, and stages BF16 BMS channels into ``staging[req_slot, in_page % 64, C]``."""
+
+    def __init__(
+        self,
+        layout: GqaRecordLayout,
+        *,
+        tokens_per_cta: int = 1,
+        strided32_lanes: bool = False,
+    ):
+        super().__init__(
+            layout, tokens_per_cta=tokens_per_cta, strided32_lanes=strided32_lanes
+        )
+        if self.hdr_layout.header_bytes == 0:
+            raise ValueError(
+                f"_GqaBmsOpenPackKernel requires at least one i4m plane, got {layout.k_fmt}:{layout.v_fmt}"
+            )
+        self.k_is_bms = is_bms_fmt(layout.k_fmt)
+        self.v_is_bms = layout.v_dim > 0 and is_bms_fmt(layout.v_fmt)
+        self.k_stage_bytes = layout.kv_heads * layout.k_dim * 2 if self.k_is_bms else 0
+        self.v_stage_bytes = layout.kv_heads * layout.v_dim * 2 if self.v_is_bms else 0
+        self.stage_row_bytes = self.k_stage_bytes + self.v_stage_bytes
+
+    @cute.jit
+    def __call__(
+        self,
+        k_bytes: cute.Tensor,
+        v_bytes: cute.Tensor,
+        cache_bytes: cute.Tensor,
+        staging_bytes: cute.Tensor,
+        slots: cute.Tensor,
+        staging_slots: cute.Tensor,
+        k_row_stride_bytes: Int64,
+        v_row_stride_bytes: Int64,
+        staging_slot_stride_bytes: Int64,
+        staging_row_stride_bytes: Int64,
+        page_size: Int64,
+        page_stride_bytes: Int64,
+        slot_capacity: Int64,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        grid_x = (num_tokens + Int32(self.tokens_per_cta - 1)) // Int32(self.tokens_per_cta)
+        self.open_kernel(
+            k_bytes,
+            v_bytes,
+            cache_bytes,
+            staging_bytes,
+            slots,
+            staging_slots,
+            k_row_stride_bytes,
+            v_row_stride_bytes,
+            staging_slot_stride_bytes,
+            staging_row_stride_bytes,
+            page_size,
+            page_stride_bytes,
+            slot_capacity,
+            num_tokens,
+        ).launch(grid=(grid_x, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.kernel
+    def open_kernel(
+        self,
+        k_bytes: cute.Tensor,
+        v_bytes: cute.Tensor,
+        cache_bytes: cute.Tensor,
+        staging_bytes: cute.Tensor,
+        slots: cute.Tensor,
+        staging_slots: cute.Tensor,
+        k_row_stride_bytes: Int64,
+        v_row_stride_bytes: Int64,
+        staging_slot_stride_bytes: Int64,
+        staging_row_stride_bytes: Int64,
+        page_size: Int64,
+        page_stride_bytes: Int64,
+        slot_capacity: Int64,
+        num_tokens: Int32,
+    ):
+        tidx = Int32(cute.arch.thread_idx()[0])
+        warp_id = tidx // Int32(32)
+        lane = tidx % Int32(32)
+        bidx = Int32(cute.arch.block_idx()[0])
+
+        k_base = get_ptr_as_int64(k_bytes, Int64(0))
+        v_base = get_ptr_as_int64(v_bytes, Int64(0))
+        cache_base = get_ptr_as_int64(cache_bytes, Int64(0))
+        staging_base = get_ptr_as_int64(staging_bytes, Int64(0))
+
+        has_v = self.layout.v_dim > 0
+        units = self.layout.kv_heads * (2 if has_v else 1)
+
+        for local_t in cutlass.range_constexpr(self.tokens_per_cta):
+            tok = bidx * Int32(self.tokens_per_cta) + Int32(local_t)
+            if tok < num_tokens:
+                slot = Int64(slots[tok])
+                if slot >= Int64(0) and slot < slot_capacity:
+                    tok64 = tok.to(Int64)
+                    page_id = slot // page_size
+                    in_page = slot - page_id * page_size
+                    rec_ptr = (
+                        cache_base
+                        + page_id * page_stride_bytes
+                        + in_page * Int64(self.layout.record_bytes)
+                    )
+                    for it in cutlass.range_constexpr(
+                        (units + self.warps_per_token - 1) // self.warps_per_token
+                    ):
+                        unit = Int32(it * self.warps_per_token) + warp_id
+                        if unit < Int32(self.layout.kv_heads):
+                            h = unit.to(Int64)
+                            self._pack_plane_head(
+                                k_base + tok64 * k_row_stride_bytes + h * Int64(self.layout.k_dim * 2),
+                                rec_ptr
+                                + Int64(self.layout.k_payload_offset)
+                                + h * Int64(self.layout.k_head_payload_bytes),
+                                rec_ptr
+                                + Int64(self.layout.k_scales_offset)
+                                + h * Int64(self.layout.k_groups_per_head * 2),
+                                rec_ptr
+                                + Int64(self.layout.k_zps_offset)
+                                + h * Int64(self.layout.k_zp_bytes_per_head),
+                                self.layout.k_fmt,
+                                self.layout.k_dim,
+                                lane,
+                            )
+                        elif const_expr(has_v):
+                            if unit < Int32(units):
+                                h = (unit - Int32(self.layout.kv_heads)).to(Int64)
+                                self._pack_plane_head(
+                                    v_base
+                                    + tok64 * v_row_stride_bytes
+                                    + h * Int64(self.layout.v_dim * 2),
+                                    rec_ptr
+                                    + Int64(self.layout.v_payload_offset)
+                                    + h * Int64(self.layout.v_head_payload_bytes),
+                                    rec_ptr
+                                    + Int64(self.layout.v_scales_offset)
+                                    + h * Int64(self.layout.v_groups_per_head * 2),
+                                    rec_ptr
+                                    + Int64(self.layout.v_zps_offset)
+                                    + h * Int64(self.layout.v_zp_bytes_per_head),
+                                    self.layout.v_fmt,
+                                    self.layout.v_dim,
+                                    lane,
+                                )
+                    if warp_id == Int32(0):
+                        _zero_byte_range(
+                            rec_ptr, self.layout.unaligned_bytes, self.layout.pad_bytes, lane
+                        )
+                    if in_page == Int64(0):
+                        hdr_base = (
+                            cache_base
+                            + page_id * page_stride_bytes
+                            + page_size * Int64(self.layout.record_bytes)
+                        )
+                        total_vecs = (page_size >> Int64(4)) * Int64(
+                            self.hdr_layout.header_bytes // 16
+                        )
+                        vec = tidx.to(Int64)
+                        step = Int64(self.threads)
+                        while vec < total_vecs:
+                            st_global_v4_u32(
+                                hdr_base + vec * Int64(16),
+                                Uint32(0),
+                                Uint32(0),
+                                Uint32(0),
+                                Uint32(0),
+                            )
+                            vec = vec + step
+                    req_slot = Int64(staging_slots[tok])
+                    if req_slot >= Int64(0):
+                        in_seal_row = in_page & Int64(KV_BMS_SEAL_ROWS - 1)
+                        dst_stage = (
+                            staging_base
+                            + req_slot * staging_slot_stride_bytes
+                            + in_seal_row * staging_row_stride_bytes
+                        )
+                        if const_expr(self.k_is_bms):
+                            k_vecs: cutlass.Constexpr = self.k_stage_bytes // 16
+                            src_k = k_base + tok64 * k_row_stride_bytes
+                            for it in cutlass.range_constexpr(
+                                (k_vecs + self.threads - 1) // self.threads
+                            ):
+                                vi = Int32(it * self.threads) + tidx
+                                if vi < Int32(k_vecs):
+                                    w0, w1, w2, w3 = ld_global_v4_u32(
+                                        src_k + vi.to(Int64) * Int64(16)
+                                    )
+                                    st_global_v4_u32(
+                                        dst_stage + vi.to(Int64) * Int64(16), w0, w1, w2, w3
+                                    )
+                        if const_expr(self.v_is_bms):
+                            v_vecs: cutlass.Constexpr = self.v_stage_bytes // 16
+                            src_v = v_base + tok64 * v_row_stride_bytes
+                            dst_v = dst_stage + Int64(self.k_stage_bytes)
+                            for it in cutlass.range_constexpr(
+                                (v_vecs + self.threads - 1) // self.threads
+                            ):
+                                vi = Int32(it * self.threads) + tidx
+                                if vi < Int32(v_vecs):
+                                    w0, w1, w2, w3 = ld_global_v4_u32(
+                                        src_v + vi.to(Int64) * Int64(16)
+                                    )
+                                    st_global_v4_u32(
+                                        dst_v + vi.to(Int64) * Int64(16), w0, w1, w2, w3
+                                    )
+
+
+@cute.jit
+def seal_gqa_bms_block16_plane_device(
+    src_head_base: Int64,
+    src_row_stride_bytes: Int64,
+    page_base: Int64,
+    hdr_plane_ptr: Int64,
+    block_row_base: Int32,
+    head: Int32,
+    tidx: Int32,
+    s_x: cute.Tensor,
+    s_mu: cute.Tensor,
+    s_q: cute.Tensor,
+    s_warp_max: cute.Tensor,
+    *,
+    head_dim: cutlass.Constexpr,
+    record_bytes: cutlass.Constexpr,
+    payload_offset: cutlass.Constexpr,
+    scales_offset: cutlass.Constexpr,
+    zps_offset: cutlass.Constexpr,
+    zp_bytes_per_head: cutlass.Constexpr,
+    plane_layout: cutlass.Constexpr,
+    record_unaligned_bytes: cutlass.Constexpr,
+    record_pad_bytes: cutlass.Constexpr,
+    zero_rec_pad: cutlass.Constexpr,
+):
+    """Shared pure device function sealing one 16-token BMS block of one GQA plane head.
+
+    Called identically by both the decode/staging seal kernel and the prefill direct-rows
+    seal kernel, guaranteeing byte-exact route identity (RFC #402 G2).
+    Requires a 128-thread (4-warp) CTA.
+    """
+    warp_id = tidx // Int32(32)
+    lane = tidx % Int32(32)
+    head_payload_bytes: cutlass.Constexpr = head_dim // 2
+    num_groups: cutlass.Constexpr = head_dim // KV_INT_GROUP_SIZE
+    num_pairs: cutlass.Constexpr = (num_groups + 1) // 2
+
+    # 1. Load & sanitize 16 x head_dim BF16 values into s_x.
+    total_elems: cutlass.Constexpr = KV_BMS_BLOCK_ROWS * head_dim
+    for it in cutlass.range_constexpr(total_elems // 128):
+        idx = Int32(it * 128) + tidx
+        t = idx // Int32(head_dim)
+        d = idx - t * Int32(head_dim)
+        src_ptr = src_head_base + t.to(Int64) * src_row_stride_bytes + d.to(Int64) * Int64(2)
+        s_x[idx] = sanitize_f32_for_kv_quant(bf16_bits_to_f32(ld_global_nc_u16(src_ptr)))
+    cute.arch.sync_threads()
+
+    # 2. Exact zero-overflow balanced pairwise mean over 16 rows + head-wide max_abs.
+    inv16 = Float32(0.0625)
+    local_max = Float32(0.0)
+    for it in cutlass.range_constexpr((head_dim + 127) // 128):
+        d = Int32(it * 128) + tidx
+        if d < Int32(head_dim):
+            mu = bms_mean16_prescaled_pairwise_f32(
+                mul_rn_f32(s_x[Int32(0 * head_dim) + d], inv16),
+                mul_rn_f32(s_x[Int32(1 * head_dim) + d], inv16),
+                mul_rn_f32(s_x[Int32(2 * head_dim) + d], inv16),
+                mul_rn_f32(s_x[Int32(3 * head_dim) + d], inv16),
+                mul_rn_f32(s_x[Int32(4 * head_dim) + d], inv16),
+                mul_rn_f32(s_x[Int32(5 * head_dim) + d], inv16),
+                mul_rn_f32(s_x[Int32(6 * head_dim) + d], inv16),
+                mul_rn_f32(s_x[Int32(7 * head_dim) + d], inv16),
+                mul_rn_f32(s_x[Int32(8 * head_dim) + d], inv16),
+                mul_rn_f32(s_x[Int32(9 * head_dim) + d], inv16),
+                mul_rn_f32(s_x[Int32(10 * head_dim) + d], inv16),
+                mul_rn_f32(s_x[Int32(11 * head_dim) + d], inv16),
+                mul_rn_f32(s_x[Int32(12 * head_dim) + d], inv16),
+                mul_rn_f32(s_x[Int32(13 * head_dim) + d], inv16),
+                mul_rn_f32(s_x[Int32(14 * head_dim) + d], inv16),
+                mul_rn_f32(s_x[Int32(15 * head_dim) + d], inv16),
+            )
+            s_mu[d] = mu
+            local_max = fmax_f32(local_max, fabs_f32(mu))
+    wmax = warp_max_f32(local_max)
+    if lane == Int32(0):
+        s_warp_max[warp_id] = wmax
+    cute.arch.sync_threads()
+    max_abs = fmax_f32(
+        fmax_f32(s_warp_max[Int32(0)], s_warp_max[Int32(1)]),
+        fmax_f32(s_warp_max[Int32(2)], s_warp_max[Int32(3)]),
+    )
+
+    # 3. Quantize sealkv_i4 header, store packed nibbles + FP16 scale (+ pad), keep mu_hat in s_mu.
+    scale_f16_bits, scale_f32 = compute_sealkv_i4_scale(max_abs)
+    for it in cutlass.range_constexpr((head_dim + 127) // 128):
+        d = Int32(it * 128) + tidx
+        if d < Int32(head_dim):
+            q = quantize_value_sealkv_i4(s_mu[d], scale_f32)
+            s_q[d] = q
+            s_mu[d] = dequantize_sealkv_i4_scalar(q, scale_f32)
+    cute.arch.sync_threads()
+    if tidx < Int32(head_payload_bytes):
+        packed_b = sealkv_i4_pack_pair(s_q[tidx * Int32(2)], s_q[tidx * Int32(2) + Int32(1)])
+        st_global_u8(
+            hdr_plane_ptr + head.to(Int64) * Int64(head_payload_bytes) + tidx.to(Int64),
+            packed_b,
+        )
+    if tidx == Int32(0):
+        st_global_u16(
+            hdr_plane_ptr + Int64(plane_layout.scales_offset) + head.to(Int64) * Int64(2),
+            scale_f16_bits,
+        )
+    if const_expr(plane_layout.pad_bytes > 0):
+        if head == Int32(0) and tidx < Int32(plane_layout.pad_bytes):
+            st_global_u8(
+                hdr_plane_ptr + Int64(plane_layout.unaligned_bytes) + tidx.to(Int64),
+                Uint8(0),
+            )
+
+    # 4. Re-quantize all 16 tokens' residuals into K1 v1 i4 token records (4 tokens per warp).
+    for t_it in cutlass.range_constexpr(4):
+        t = warp_id + Int32(t_it * 4)
+        rec_ptr = page_base + (block_row_base + t).to(Int64) * Int64(record_bytes)
+        dst_payload = rec_ptr + Int64(payload_offset) + head.to(Int64) * Int64(head_payload_bytes)
+        dst_scales = rec_ptr + Int64(scales_offset) + head.to(Int64) * Int64(num_groups * 2)
+        dst_zps = rec_ptr + Int64(zps_offset) + head.to(Int64) * Int64(zp_bytes_per_head)
+        row_off = t * Int32(head_dim)
+        for pair_idx in cutlass.range_constexpr(num_pairs):
+            g_even = pair_idx * 2
+            g_odd = g_even + 1
+            d0 = Int32(g_even * KV_INT_GROUP_SIZE) + lane * Int32(2)
+            r0 = sub_rn_f32(s_x[row_off + d0], s_mu[d0])
+            r1 = sub_rn_f32(s_x[row_off + d0 + Int32(1)], s_mu[d0 + Int32(1)])
+            q0, q1, s0, z0 = quantize_group64_asym(r0, r1, KV_INT4_QMAX)
+            store_group64_u4_pairs(dst_payload + Int64(g_even * 32), q0, q1, lane)
+            if lane == Int32(0):
+                st_global_u16(dst_scales + Int64(g_even * 2), s0)
+            z1 = Int32(0)
+            if const_expr(g_odd < num_groups):
+                d1 = Int32(g_odd * KV_INT_GROUP_SIZE) + lane * Int32(2)
+                p_r0 = sub_rn_f32(s_x[row_off + d1], s_mu[d1])
+                p_r1 = sub_rn_f32(s_x[row_off + d1 + Int32(1)], s_mu[d1 + Int32(1)])
+                p0, p1, s1, z1 = quantize_group64_asym(p_r0, p_r1, KV_INT4_QMAX)
+                store_group64_u4_pairs(dst_payload + Int64(g_odd * 32), p0, p1, lane)
+                if lane == Int32(0):
+                    st_global_u16(dst_scales + Int64(g_odd * 2), s1)
+            if lane == Int32(0):
+                zp_byte = Uint8((z0 & Int32(0xF)) | ((z1 & Int32(0xF)) << Int32(4)))
+                st_global_u8(dst_zps + Int64(pair_idx), zp_byte)
+        if const_expr(zero_rec_pad and record_pad_bytes > 0):
+            if head == Int32(0):
+                _zero_byte_range(rec_ptr, record_unaligned_bytes, record_pad_bytes, lane)
+
+
+class _GqaBmsSealKernel:
+    """64-token paged GQA BMS sealer (decode staging route & prefill direct-rows route).
+
+    Both modes invoke the identical :func:`seal_gqa_bms_block16_plane_device`, guaranteeing
+    byte-for-byte route identity (G2). Grid = ``(num_seals, 4, kv_heads * num_bms_planes)``,
+    Block = 128 threads (4 warps). Zero live counts in compile/cache keys.
+    """
+
+    def __init__(self, layout: GqaRecordLayout, *, from_staging: bool, has_row_offsets: bool):
+        self.layout = layout
+        self.hdr_layout = sealkv_i4_gqa_header_layout(layout)
+        if self.hdr_layout.header_bytes == 0:
+            raise ValueError(
+                f"_GqaBmsSealKernel requires at least one i4m plane, got {layout.k_fmt}:{layout.v_fmt}"
+            )
+        self.from_staging = bool(from_staging)
+        self.has_row_offsets = bool(has_row_offsets)
+        self.k_is_bms = self.hdr_layout.k_plane is not None
+        self.v_is_bms = self.hdr_layout.v_plane is not None
+        self.num_bms_planes = (1 if self.k_is_bms else 0) + (1 if self.v_is_bms else 0)
+        self.max_dim = max(
+            layout.k_dim if self.k_is_bms else 0,
+            layout.v_dim if self.v_is_bms else 0,
+        )
+        self.k_stage_bytes = layout.kv_heads * layout.k_dim * 2 if self.k_is_bms else 0
+        self.threads = 128
+
+    @cute.jit
+    def __call__(
+        self,
+        src_k_or_staging_bytes: cute.Tensor,
+        src_v_bytes: cute.Tensor,
+        cache_bytes: cute.Tensor,
+        seal_src_indices: cute.Tensor,
+        seal_pages: cute.Tensor,
+        seal_row_offsets: cute.Tensor,
+        src_k_slot_stride_bytes: Int64,
+        src_k_row_stride_bytes: Int64,
+        src_v_row_stride_bytes: Int64,
+        page_size: Int64,
+        page_stride_bytes: Int64,
+        num_pages: Int64,
+        num_seals: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            src_k_or_staging_bytes,
+            src_v_bytes,
+            cache_bytes,
+            seal_src_indices,
+            seal_pages,
+            seal_row_offsets,
+            src_k_slot_stride_bytes,
+            src_k_row_stride_bytes,
+            src_v_row_stride_bytes,
+            page_size,
+            page_stride_bytes,
+            num_pages,
+            num_seals,
+        ).launch(
+            grid=(num_seals, 4, self.layout.kv_heads * self.num_bms_planes),
+            block=(self.threads, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        src_k_or_staging_bytes: cute.Tensor,
+        src_v_bytes: cute.Tensor,
+        cache_bytes: cute.Tensor,
+        seal_src_indices: cute.Tensor,
+        seal_pages: cute.Tensor,
+        seal_row_offsets: cute.Tensor,
+        src_k_slot_stride_bytes: Int64,
+        src_k_row_stride_bytes: Int64,
+        src_v_row_stride_bytes: Int64,
+        page_size: Int64,
+        page_stride_bytes: Int64,
+        num_pages: Int64,
+        num_seals: Int32,
+    ):
+        seal_idx = Int32(cute.arch.block_idx()[0])
+        block_b = Int32(cute.arch.block_idx()[1])
+        hz = Int32(cute.arch.block_idx()[2])
+        tidx = Int32(cute.arch.thread_idx()[0])
+
+        allocator = cutlass.utils.SmemAllocator()
+        s_x = allocator.allocate_tensor(
+            element_type=Float32,
+            layout=cute.make_layout((KV_BMS_BLOCK_ROWS * self.max_dim,), stride=(1,)),
+            byte_alignment=16,
+        )
+        s_mu = allocator.allocate_tensor(
+            element_type=Float32,
+            layout=cute.make_layout((self.max_dim,), stride=(1,)),
+            byte_alignment=16,
+        )
+        s_q = allocator.allocate_tensor(
+            element_type=Int32,
+            layout=cute.make_layout((self.max_dim,), stride=(1,)),
+            byte_alignment=16,
+        )
+        s_warp_max = allocator.allocate_tensor(
+            element_type=Float32,
+            layout=cute.make_layout((4,), stride=(1,)),
+            byte_alignment=16,
+        )
+
+        if seal_idx < num_seals:
+            src_idx = Int64(seal_src_indices[seal_idx])
+            page_id = Int64(seal_pages[seal_idx])
+            if src_idx >= Int64(0) and page_id >= Int64(0) and page_id < num_pages:
+                seal_row_off = (
+                    Int32(seal_row_offsets[seal_idx])
+                    if const_expr(self.has_row_offsets)
+                    else Int32(0)
+                )
+                block_row_base = seal_row_off + block_b * Int32(KV_BMS_BLOCK_ROWS)
+                block_idx_in_page = (seal_row_off >> Int32(4)) + block_b
+                cache_base = get_ptr_as_int64(cache_bytes, Int64(0))
+                page_base = cache_base + page_id * page_stride_bytes
+                hdr_base = (
+                    page_base
+                    + page_size * Int64(self.layout.record_bytes)
+                    + block_idx_in_page.to(Int64) * Int64(self.hdr_layout.header_bytes)
+                )
+                src_k_base = get_ptr_as_int64(src_k_or_staging_bytes, Int64(0))
+                src_v_base = get_ptr_as_int64(src_v_bytes, Int64(0))
+
+                if const_expr(self.k_is_bms and self.v_is_bms):
+                    if hz < Int32(self.layout.kv_heads):
+                        head = hz
+                        if const_expr(self.from_staging):
+                            src_head = (
+                                src_k_base
+                                + src_idx * src_k_slot_stride_bytes
+                                + (block_b * Int32(KV_BMS_BLOCK_ROWS)).to(Int64)
+                                * src_k_row_stride_bytes
+                                + head.to(Int64) * Int64(self.layout.k_dim * 2)
+                            )
+                        else:
+                            src_head = (
+                                src_k_base
+                                + (src_idx + (block_b * Int32(KV_BMS_BLOCK_ROWS)).to(Int64))
+                                * src_k_row_stride_bytes
+                                + head.to(Int64) * Int64(self.layout.k_dim * 2)
+                            )
+                        seal_gqa_bms_block16_plane_device(
+                            src_head,
+                            src_k_row_stride_bytes,
+                            page_base,
+                            hdr_base + Int64(self.hdr_layout.k_header_offset),
+                            block_row_base,
+                            head,
+                            tidx,
+                            s_x,
+                            s_mu,
+                            s_q,
+                            s_warp_max,
+                            head_dim=self.layout.k_dim,
+                            record_bytes=self.layout.record_bytes,
+                            payload_offset=self.layout.k_payload_offset,
+                            scales_offset=self.layout.k_scales_offset,
+                            zps_offset=self.layout.k_zps_offset,
+                            zp_bytes_per_head=self.layout.k_zp_bytes_per_head,
+                            plane_layout=self.hdr_layout.k_plane,
+                            record_unaligned_bytes=self.layout.unaligned_bytes,
+                            record_pad_bytes=self.layout.pad_bytes,
+                            zero_rec_pad=True,
+                        )
+                    else:
+                        head = hz - Int32(self.layout.kv_heads)
+                        if const_expr(self.from_staging):
+                            src_head = (
+                                src_k_base
+                                + src_idx * src_k_slot_stride_bytes
+                                + (block_b * Int32(KV_BMS_BLOCK_ROWS)).to(Int64)
+                                * src_k_row_stride_bytes
+                                + Int64(self.k_stage_bytes)
+                                + head.to(Int64) * Int64(self.layout.v_dim * 2)
+                            )
+                            v_stride = src_k_row_stride_bytes
+                        else:
+                            src_head = (
+                                src_v_base
+                                + (src_idx + (block_b * Int32(KV_BMS_BLOCK_ROWS)).to(Int64))
+                                * src_v_row_stride_bytes
+                                + head.to(Int64) * Int64(self.layout.v_dim * 2)
+                            )
+                            v_stride = src_v_row_stride_bytes
+                        seal_gqa_bms_block16_plane_device(
+                            src_head,
+                            v_stride,
+                            page_base,
+                            hdr_base + Int64(self.hdr_layout.v_header_offset),
+                            block_row_base,
+                            head,
+                            tidx,
+                            s_x,
+                            s_mu,
+                            s_q,
+                            s_warp_max,
+                            head_dim=self.layout.v_dim,
+                            record_bytes=self.layout.record_bytes,
+                            payload_offset=self.layout.v_payload_offset,
+                            scales_offset=self.layout.v_scales_offset,
+                            zps_offset=self.layout.v_zps_offset,
+                            zp_bytes_per_head=self.layout.v_zp_bytes_per_head,
+                            plane_layout=self.hdr_layout.v_plane,
+                            record_unaligned_bytes=self.layout.unaligned_bytes,
+                            record_pad_bytes=self.layout.pad_bytes,
+                            zero_rec_pad=False,
+                        )
+                elif const_expr(self.k_is_bms):
+                    head = hz
+                    if const_expr(self.from_staging):
+                        src_head = (
+                            src_k_base
+                            + src_idx * src_k_slot_stride_bytes
+                            + (block_b * Int32(KV_BMS_BLOCK_ROWS)).to(Int64)
+                            * src_k_row_stride_bytes
+                            + head.to(Int64) * Int64(self.layout.k_dim * 2)
+                        )
+                    else:
+                        src_head = (
+                            src_k_base
+                            + (src_idx + (block_b * Int32(KV_BMS_BLOCK_ROWS)).to(Int64))
+                            * src_k_row_stride_bytes
+                            + head.to(Int64) * Int64(self.layout.k_dim * 2)
+                        )
+                    seal_gqa_bms_block16_plane_device(
+                        src_head,
+                        src_k_row_stride_bytes,
+                        page_base,
+                        hdr_base + Int64(self.hdr_layout.k_header_offset),
+                        block_row_base,
+                        head,
+                        tidx,
+                        s_x,
+                        s_mu,
+                        s_q,
+                        s_warp_max,
+                        head_dim=self.layout.k_dim,
+                        record_bytes=self.layout.record_bytes,
+                        payload_offset=self.layout.k_payload_offset,
+                        scales_offset=self.layout.k_scales_offset,
+                        zps_offset=self.layout.k_zps_offset,
+                        zp_bytes_per_head=self.layout.k_zp_bytes_per_head,
+                        plane_layout=self.hdr_layout.k_plane,
+                        record_unaligned_bytes=self.layout.unaligned_bytes,
+                        record_pad_bytes=self.layout.pad_bytes,
+                        zero_rec_pad=True,
+                    )
+                else:
+                    # V-only BMS (e.g., i8:i4m): leaves K bytes untouched, seals V + zero pad.
+                    head = hz
+                    if const_expr(self.from_staging):
+                        src_head = (
+                            src_k_base
+                            + src_idx * src_k_slot_stride_bytes
+                            + (block_b * Int32(KV_BMS_BLOCK_ROWS)).to(Int64)
+                            * src_k_row_stride_bytes
+                            + head.to(Int64) * Int64(self.layout.v_dim * 2)
+                        )
+                        v_stride = src_k_row_stride_bytes
+                    else:
+                        src_head = (
+                            src_v_base
+                            + (src_idx + (block_b * Int32(KV_BMS_BLOCK_ROWS)).to(Int64))
+                            * src_v_row_stride_bytes
+                            + head.to(Int64) * Int64(self.layout.v_dim * 2)
+                        )
+                        v_stride = src_v_row_stride_bytes
+                    seal_gqa_bms_block16_plane_device(
+                        src_head,
+                        v_stride,
+                        page_base,
+                        hdr_base + Int64(self.hdr_layout.v_header_offset),
+                        block_row_base,
+                        head,
+                        tidx,
+                        s_x,
+                        s_mu,
+                        s_q,
+                        s_warp_max,
+                        head_dim=self.layout.v_dim,
+                        record_bytes=self.layout.record_bytes,
+                        payload_offset=self.layout.v_payload_offset,
+                        scales_offset=self.layout.v_scales_offset,
+                        zps_offset=self.layout.v_zps_offset,
+                        zp_bytes_per_head=self.layout.v_zp_bytes_per_head,
+                        plane_layout=self.hdr_layout.v_plane,
+                        record_unaligned_bytes=self.layout.unaligned_bytes,
+                        record_pad_bytes=self.layout.pad_bytes,
+                        zero_rec_pad=True,
+                    )
 
 
 class _GqaIntUnpackKernel:
-    """``prmt``-widen paged GQA/SWA K+V record unpacker."""
+    """``prmt``-widen paged GQA/SWA K+V record unpacker (open & sealed BMS ``i4m`` aware)."""
 
     def __init__(self, layout: GqaRecordLayout):
         for name, fmt in (("k_fmt", layout.k_fmt), ("v_fmt", layout.v_fmt)):
-            if fmt not in ("bf16", "i8", "i4"):
-                raise ValueError(f"_GqaIntUnpackKernel expects bf16/i8/i4 for {name}, got {fmt!r}")
+            if fmt not in ("bf16", "i8", "i4", "i4m"):
+                raise ValueError(
+                    f"_GqaIntUnpackKernel expects bf16/i8/i4/i4m for {name}, got {fmt!r}"
+                )
         self.layout = layout
+        self.hdr_layout = sealkv_i4_gqa_header_layout(layout)
         self.threads = 128
 
     @cute.jit
@@ -4457,6 +5142,7 @@ class _GqaIntUnpackKernel:
     def _unpack_plane(
         self,
         rec_ptr: Int64,
+        hdr_plane_ptr: Int64,
         out_row_ptr: Int64,
         fmt: cutlass.Constexpr,
         head_dim: cutlass.Constexpr,
@@ -4466,6 +5152,7 @@ class _GqaIntUnpackKernel:
         scales_offset: cutlass.Constexpr,
         zp_bytes_per_head: cutlass.Constexpr,
         zps_offset: cutlass.Constexpr,
+        hdr_plane: cutlass.Constexpr,
         tidx: Int32,
     ):
         kv_heads = self.layout.kv_heads
@@ -4507,7 +5194,7 @@ class _GqaIntUnpackKernel:
                     scale = cvt_f16_bits_to_f32(s_bits)
                     b0, b1, b2, b3 = u8x8_asym_to_bf16x2x4(lo, hi, scale, zp)
                     st_global_v4_u32(out_row_ptr + chunk.to(Int64) * Int64(16), b0, b1, b2, b3)
-        else:  # i4
+        else:  # i4 or i4m
             chunks_per_head = head_dim // 16
             total_chunks = kv_heads * chunks_per_head
             for it in cutlass.range_constexpr((total_chunks + self.threads - 1) // self.threads):
@@ -4535,7 +5222,23 @@ class _GqaIntUnpackKernel:
                     )
                     zp = (zp_byte >> Uint32((g & Int32(1)) * Int32(4))) & Uint32(0xF)
                     scale = cvt_f16_bits_to_f32(s_bits)
-                    b0, b1, b2, b3, b4, b5, b6, b7 = u4x16_asym_to_bf16x2x8(lo, hi, scale, zp)
+                    if const_expr(is_bms_fmt(fmt)):
+                        mu_lo, mu_hi = ld_global_nc_v2_u32(
+                            hdr_plane_ptr
+                            + h.to(Int64) * Int64(hdr_plane.head_payload_bytes)
+                            + c_in_h.to(Int64) * Int64(8)
+                        )
+                        mu_s_bits = ld_global_nc_u16(
+                            hdr_plane_ptr
+                            + Int64(hdr_plane.scales_offset)
+                            + h.to(Int64) * Int64(2)
+                        )
+                        mu_scale = cvt_f16_bits_to_f32(mu_s_bits)
+                        b0, b1, b2, b3, b4, b5, b6, b7 = u4x16_asym_fma_mu_to_bf16x2x8(
+                            lo, hi, scale, zp, mu_lo, mu_hi, mu_scale
+                        )
+                    else:
+                        b0, b1, b2, b3, b4, b5, b6, b7 = u4x16_asym_to_bf16x2x8(lo, hi, scale, zp)
                     dst = out_row_ptr + chunk.to(Int64) * Int64(32)
                     st_global_v4_u32(dst, b0, b1, b2, b3)
                     st_global_v4_u32(dst + Int64(16), b4, b5, b6, b7)
@@ -4561,15 +5264,18 @@ class _GqaIntUnpackKernel:
             if slot >= Int64(0) and slot < slot_capacity:
                 tok64 = tok.to(Int64)
                 cache_base = get_ptr_as_int64(cache_bytes, Int64(0))
-                rec_ptr = _slot_to_record_ptr(
-                    cache_base,
-                    slot,
-                    page_size,
-                    page_stride_bytes,
-                    Int64(self.layout.record_bytes),
+                page_id = slot // page_size
+                in_page = slot - page_id * page_size
+                page_base = cache_base + page_id * page_stride_bytes
+                rec_ptr = page_base + in_page * Int64(self.layout.record_bytes)
+                hdr_base = (
+                    page_base
+                    + page_size * Int64(self.layout.record_bytes)
+                    + (in_page >> Int64(4)) * Int64(self.hdr_layout.header_bytes)
                 )
                 self._unpack_plane(
                     rec_ptr,
+                    hdr_base + Int64(self.hdr_layout.k_header_offset),
                     get_ptr_as_int64(k_out_bytes, Int64(0)) + tok64 * k_row_stride_bytes,
                     self.layout.k_fmt,
                     self.layout.k_dim,
@@ -4579,11 +5285,13 @@ class _GqaIntUnpackKernel:
                     self.layout.k_scales_offset,
                     self.layout.k_zp_bytes_per_head,
                     self.layout.k_zps_offset,
+                    self.hdr_layout.k_plane,
                     tidx,
                 )
                 if const_expr(self.layout.v_dim > 0):
                     self._unpack_plane(
                         rec_ptr,
+                        hdr_base + Int64(self.hdr_layout.v_header_offset),
                         get_ptr_as_int64(v_out_bytes, Int64(0)) + tok64 * v_row_stride_bytes,
                         self.layout.v_fmt,
                         self.layout.v_dim,
@@ -4593,6 +5301,7 @@ class _GqaIntUnpackKernel:
                         self.layout.v_scales_offset,
                         self.layout.v_zp_bytes_per_head,
                         self.layout.v_zps_offset,
+                        self.hdr_layout.v_plane,
                         tidx,
                     )
 
@@ -5053,9 +5762,7 @@ def _gqa_pack_launch(
         v_ptr_tensor = _byte_base_pointer(k)
         v_row_stride_bytes = 0
 
-    page_size, page_stride_bytes, slot_capacity = _validate_cache_pool(
-        kv_cache, layout.record_bytes
-    )
+    page_size, page_stride_bytes, slot_capacity = _validate_gqa_cache_pool(kv_cache, layout)
     kernel = _GqaIntPackKernel(
         layout, tokens_per_cta=tokens_per_cta, strided32_lanes=strided32_lanes
     )
@@ -5214,9 +5921,7 @@ def _gqa_unpack_launch(
         v_ptr_tensor = _byte_base_pointer(k_out)
         v_row_stride_bytes = 0
 
-    page_size, page_stride_bytes, slot_capacity = _validate_cache_pool(
-        kv_cache, layout.record_bytes
-    )
+    page_size, page_stride_bytes, slot_capacity = _validate_gqa_cache_pool(kv_cache, layout)
     kernel = _GqaIntUnpackKernel(layout)
     args = (
         _to_cute_1d(_byte_base_pointer(kv_cache), cutlass.Uint8, align=16),
@@ -5283,6 +5988,635 @@ def unpack_gqa_int_kv(
             )
         compiled = compile_gqa_int_unpack(kv_cache, slots, k_out, v_out, layout)
     _, args, _ = _gqa_unpack_launch(kv_cache, slots, k_out, v_out, layout)
+    run_compiled(compiled, args)
+
+
+def _validate_gqa_cache_pool(
+    kv_cache: torch.Tensor, layout: GqaRecordLayout
+) -> tuple[int, int, int]:
+    """Validate 3D paged uint8 GQA cache, enforcing BMS page geometry when ``i4m`` is active."""
+    page_size, page_stride_bytes, slot_capacity = _validate_cache_pool(
+        kv_cache, layout.record_bytes
+    )
+    hdr = sealkv_i4_gqa_header_layout(layout)
+    if hdr.header_bytes > 0:
+        page_layout = bms_page_layout(layout.record_bytes, hdr.header_bytes, page_rows=page_size)
+        if page_stride_bytes < page_layout.page_stride_bytes:
+            raise ValueError(
+                f"BMS kv_cache page stride ({page_stride_bytes}) must be >= "
+                f"{page_layout.page_stride_bytes} (page_rows={page_size}, "
+                f"record_bytes={layout.record_bytes}, header_bytes={hdr.header_bytes})"
+            )
+    return page_size, page_stride_bytes, slot_capacity
+
+
+def allocate_bms_kv_cache(
+    num_pages: int,
+    page_layout: BmsPageLayout,
+    *,
+    device: torch.device | str,
+    fill: int | None = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Allocate a paged BMS KV buffer ``[num_pages, page_stride_bytes]`` and return
+    ``(raw_pages, kv_cache_view)`` where ``kv_cache_view`` has shape
+    ``[num_pages, page_rows, record_bytes]`` and ``stride(0) == page_stride_bytes``."""
+    raw = torch.empty(
+        (int(num_pages), page_layout.page_stride_bytes), dtype=torch.uint8, device=device
+    )
+    if fill is not None:
+        raw.fill_(int(fill))
+    view = torch.as_strided(
+        raw,
+        size=(int(num_pages), page_layout.page_rows, page_layout.record_bytes),
+        stride=(page_layout.page_stride_bytes, page_layout.record_bytes, 1),
+    )
+    return raw, view
+
+
+def _gqa_bms_open_pack_signature(
+    device_idx: int,
+    layout: GqaRecordLayout,
+    slot_dtype: torch.dtype,
+    staging_slot_dtype: torch.dtype,
+    tokens_per_cta: int,
+    strided32_lanes: bool,
+) -> tuple:
+    return (
+        "gqa_bms_open_pack",
+        int(device_idx),
+        layout.kv_heads,
+        layout.k_dim,
+        layout.v_dim,
+        layout.k_fmt,
+        layout.v_fmt,
+        slot_dtype,
+        staging_slot_dtype,
+        int(tokens_per_cta),
+        bool(strided32_lanes),
+    )
+
+
+def _gqa_bms_open_pack_launch(
+    k: torch.Tensor,
+    v: torch.Tensor | None,
+    kv_cache: torch.Tensor,
+    staging: torch.Tensor,
+    slots: torch.Tensor,
+    staging_slots: torch.Tensor,
+    layout: GqaRecordLayout,
+    *,
+    tokens_per_cta: int,
+    strided32_lanes: bool,
+):
+    if (
+        k.dtype != torch.bfloat16
+        or k.ndim != 3
+        or k.shape[1:] != (layout.kv_heads, layout.k_dim)
+        or not k.is_contiguous()
+    ):
+        raise ValueError(
+            f"k must be contiguous BF16 [tokens, {layout.kv_heads}, {layout.k_dim}]"
+        )
+    _validate_aligned_bf16(k, "k")
+    _validate_slots(slots, k.shape[0])
+    _validate_slots(staging_slots, k.shape[0])
+    if layout.v_dim > 0:
+        if (
+            v is None
+            or v.dtype != torch.bfloat16
+            or v.ndim != 3
+            or v.shape != (k.shape[0], layout.kv_heads, layout.v_dim)
+            or not v.is_contiguous()
+        ):
+            raise ValueError(
+                f"v must be contiguous BF16 [{k.shape[0]}, {layout.kv_heads}, {layout.v_dim}]"
+            )
+        _validate_aligned_bf16(v, "v")
+        v_ptr_tensor = _byte_base_pointer(v)
+        v_row_stride_bytes = int(v.stride(0)) * 2
+    else:
+        v_ptr_tensor = _byte_base_pointer(k)
+        v_row_stride_bytes = 0
+
+    kernel = _GqaBmsOpenPackKernel(
+        layout, tokens_per_cta=tokens_per_cta, strided32_lanes=strided32_lanes
+    )
+    expected_channels = kernel.stage_row_bytes // 2
+    if (
+        staging.dtype != torch.bfloat16
+        or staging.ndim != 3
+        or staging.shape[1:] != (KV_BMS_SEAL_ROWS, expected_channels)
+        or staging.stride(2) != 1
+    ):
+        raise ValueError(
+            f"staging must be BF16 [num_slots, {KV_BMS_SEAL_ROWS}, {expected_channels}] "
+            f"contiguous in last dim, got {staging.dtype} {tuple(staging.shape)}"
+        )
+    _validate_aligned_bf16(staging, "staging")
+    if (int(staging.stride(1)) * 2) % KV_RECORD_ALIGN != 0:
+        raise ValueError("staging row byte stride must be 16-byte aligned")
+
+    page_size, page_stride_bytes, slot_capacity = _validate_gqa_cache_pool(kv_cache, layout)
+    args = (
+        _to_cute_1d(_byte_base_pointer(k), cutlass.Uint8, align=16),
+        _to_cute_1d(v_ptr_tensor, cutlass.Uint8, align=16),
+        _to_cute_1d(_byte_base_pointer(kv_cache), cutlass.Uint8, align=16),
+        _to_cute_1d(_byte_base_pointer(staging), cutlass.Uint8, align=16),
+        _to_cute_1d(slots, _slot_cutlass_dtype(slots), align=8 if slots.dtype == torch.int64 else 4),
+        _to_cute_1d(
+            staging_slots,
+            _slot_cutlass_dtype(staging_slots),
+            align=8 if staging_slots.dtype == torch.int64 else 4,
+        ),
+        Int64(int(k.stride(0)) * 2),
+        Int64(v_row_stride_bytes),
+        Int64(int(staging.stride(0)) * 2),
+        Int64(int(staging.stride(1)) * 2),
+        Int64(page_size),
+        Int64(page_stride_bytes),
+        Int64(slot_capacity),
+        Int32(int(slots.shape[0])),
+        current_cuda_stream(),
+    )
+    spec = KernelCompileSpec.from_fields(
+        "attention.kv_int_quant.gqa_bms_open_pack",
+        KV_BMS_PAGE_VERSION,
+        key_field("kv_heads", layout.kv_heads),
+        key_field("k_dim", layout.k_dim),
+        key_field("v_dim", layout.v_dim),
+        key_field("k_fmt", layout.k_fmt),
+        key_field("v_fmt", layout.v_fmt),
+        key_field("slot_dtype", str(slots.dtype)),
+        key_field("staging_slot_dtype", str(staging_slots.dtype)),
+        key_field("tokens_per_cta", int(tokens_per_cta)),
+        key_field("strided32_lanes", bool(strided32_lanes)),
+    )
+    return kernel, args, spec
+
+
+def compile_gqa_bms_open_pack(
+    k: torch.Tensor,
+    v: torch.Tensor | None,
+    kv_cache: torch.Tensor,
+    staging: torch.Tensor,
+    slots: torch.Tensor,
+    staging_slots: torch.Tensor,
+    layout: GqaRecordLayout,
+    *,
+    tokens_per_cta: int = 1,
+    strided32_lanes: bool = False,
+) -> object:
+    sig = _gqa_bms_open_pack_signature(
+        _device_index(k), layout, slots.dtype, staging_slots.dtype, tokens_per_cta, strided32_lanes
+    )
+    with _LOCK:
+        compiled = _CACHE.get(sig)
+    if compiled is None:
+        kernel, args, spec = _gqa_bms_open_pack_launch(
+            k,
+            v,
+            kv_cache,
+            staging,
+            slots,
+            staging_slots,
+            layout,
+            tokens_per_cta=tokens_per_cta,
+            strided32_lanes=strided32_lanes,
+        )
+        compiled = compile_cute(kernel, *args, compile_spec=spec)
+        with _LOCK:
+            _CACHE[sig] = compiled
+    return compiled
+
+
+def pack_gqa_bms_open_kv(
+    k: torch.Tensor,
+    v: torch.Tensor | None,
+    kv_cache: torch.Tensor,
+    staging: torch.Tensor,
+    slots: torch.Tensor,
+    staging_slots: torch.Tensor,
+    layout: GqaRecordLayout,
+    *,
+    tokens_per_cta: int = 1,
+    strided32_lanes: bool = False,
+) -> None:
+    """Write open-page GQA BMS records (zeroing headers on row 0) and stage BF16 BMS channels."""
+    if int(slots.shape[0]) == 0:
+        return
+    sig = _gqa_bms_open_pack_signature(
+        _device_index(k), layout, slots.dtype, staging_slots.dtype, tokens_per_cta, strided32_lanes
+    )
+    with _LOCK:
+        compiled = _CACHE.get(sig)
+    if compiled is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "GQA BMS open-page pack compile miss during CUDA graph capture; "
+                "precompile with compile_gqa_bms_open_pack before capture"
+            )
+        compiled = compile_gqa_bms_open_pack(
+            k,
+            v,
+            kv_cache,
+            staging,
+            slots,
+            staging_slots,
+            layout,
+            tokens_per_cta=tokens_per_cta,
+            strided32_lanes=strided32_lanes,
+        )
+    _, args, _ = _gqa_bms_open_pack_launch(
+        k,
+        v,
+        kv_cache,
+        staging,
+        slots,
+        staging_slots,
+        layout,
+        tokens_per_cta=tokens_per_cta,
+        strided32_lanes=strided32_lanes,
+    )
+    run_compiled(compiled, args)
+
+
+def _gqa_bms_seal_signature(
+    device_idx: int,
+    layout: GqaRecordLayout,
+    *,
+    from_staging: bool,
+    src_idx_dtype: torch.dtype,
+    page_dtype: torch.dtype,
+    row_offset_dtype: torch.dtype | None,
+) -> tuple:
+    return (
+        "gqa_bms_seal",
+        int(device_idx),
+        layout.kv_heads,
+        layout.k_dim,
+        layout.v_dim,
+        layout.k_fmt,
+        layout.v_fmt,
+        bool(from_staging),
+        src_idx_dtype,
+        page_dtype,
+        row_offset_dtype,
+    )
+
+
+def _gqa_bms_seal_staging_launch(
+    staging: torch.Tensor,
+    kv_cache: torch.Tensor,
+    seal_slots: torch.Tensor,
+    seal_pages: torch.Tensor,
+    layout: GqaRecordLayout,
+    *,
+    seal_row_offsets: torch.Tensor | None = None,
+):
+    kernel = _GqaBmsSealKernel(
+        layout, from_staging=True, has_row_offsets=seal_row_offsets is not None
+    )
+    expected_channels = (
+        (layout.kv_heads * layout.k_dim if kernel.k_is_bms else 0)
+        + (layout.kv_heads * layout.v_dim if kernel.v_is_bms else 0)
+    )
+    if (
+        staging.dtype != torch.bfloat16
+        or staging.ndim != 3
+        or staging.shape[1:] != (KV_BMS_SEAL_ROWS, expected_channels)
+        or staging.stride(2) != 1
+    ):
+        raise ValueError(
+            f"staging must be BF16 [num_slots, {KV_BMS_SEAL_ROWS}, {expected_channels}] "
+            f"contiguous in last dim, got {staging.dtype} {tuple(staging.shape)}"
+        )
+    _validate_aligned_bf16(staging, "staging")
+    _validate_slots(seal_slots)
+    _validate_slots(seal_pages, seal_slots.shape[0])
+    if seal_row_offsets is not None:
+        _validate_slots(seal_row_offsets, seal_slots.shape[0])
+        row_off_tensor = seal_row_offsets
+    else:
+        row_off_tensor = seal_slots
+
+    page_size, page_stride_bytes, _ = _validate_gqa_cache_pool(kv_cache, layout)
+    num_pages = int(kv_cache.shape[0])
+    args = (
+        _to_cute_1d(_byte_base_pointer(staging), cutlass.Uint8, align=16),
+        _to_cute_1d(_byte_base_pointer(staging), cutlass.Uint8, align=16),
+        _to_cute_1d(_byte_base_pointer(kv_cache), cutlass.Uint8, align=16),
+        _to_cute_1d(
+            seal_slots,
+            _slot_cutlass_dtype(seal_slots),
+            align=8 if seal_slots.dtype == torch.int64 else 4,
+        ),
+        _to_cute_1d(
+            seal_pages,
+            _slot_cutlass_dtype(seal_pages),
+            align=8 if seal_pages.dtype == torch.int64 else 4,
+        ),
+        _to_cute_1d(
+            row_off_tensor,
+            _slot_cutlass_dtype(row_off_tensor),
+            align=8 if row_off_tensor.dtype == torch.int64 else 4,
+        ),
+        Int64(int(staging.stride(0)) * 2),
+        Int64(int(staging.stride(1)) * 2),
+        Int64(int(staging.stride(1)) * 2),
+        Int64(page_size),
+        Int64(page_stride_bytes),
+        Int64(num_pages),
+        Int32(int(seal_slots.shape[0])),
+        current_cuda_stream(),
+    )
+    spec = KernelCompileSpec.from_fields(
+        "attention.kv_int_quant.gqa_bms_seal_staging",
+        KV_BMS_PAGE_VERSION,
+        key_field("kv_heads", layout.kv_heads),
+        key_field("k_dim", layout.k_dim),
+        key_field("v_dim", layout.v_dim),
+        key_field("k_fmt", layout.k_fmt),
+        key_field("v_fmt", layout.v_fmt),
+        key_field("src_idx_dtype", str(seal_slots.dtype)),
+        key_field("page_dtype", str(seal_pages.dtype)),
+        key_field(
+            "row_offset_dtype",
+            str(seal_row_offsets.dtype) if seal_row_offsets is not None else "none",
+        ),
+    )
+    return kernel, args, spec
+
+
+def compile_gqa_bms_seal(
+    staging: torch.Tensor,
+    kv_cache: torch.Tensor,
+    seal_slots: torch.Tensor,
+    seal_pages: torch.Tensor,
+    layout: GqaRecordLayout,
+    *,
+    seal_row_offsets: torch.Tensor | None = None,
+) -> object:
+    sig = _gqa_bms_seal_signature(
+        _device_index(staging),
+        layout,
+        from_staging=True,
+        src_idx_dtype=seal_slots.dtype,
+        page_dtype=seal_pages.dtype,
+        row_offset_dtype=None if seal_row_offsets is None else seal_row_offsets.dtype,
+    )
+    with _LOCK:
+        compiled = _CACHE.get(sig)
+    if compiled is None:
+        kernel, args, spec = _gqa_bms_seal_staging_launch(
+            staging,
+            kv_cache,
+            seal_slots,
+            seal_pages,
+            layout,
+            seal_row_offsets=seal_row_offsets,
+        )
+        compiled = compile_cute(kernel, *args, compile_spec=spec)
+        with _LOCK:
+            _CACHE[sig] = compiled
+    return compiled
+
+
+def seal_gqa_bms_pages(
+    staging: torch.Tensor,
+    kv_cache: torch.Tensor,
+    seal_slots: torch.Tensor,
+    seal_pages: torch.Tensor,
+    layout: GqaRecordLayout,
+    *,
+    seal_row_offsets: torch.Tensor | None = None,
+) -> None:
+    """Seal 64-token GQA BMS pages from open-page BF16 staging ``[num_slots, 64, C]``."""
+    if int(seal_slots.shape[0]) == 0:
+        return
+    sig = _gqa_bms_seal_signature(
+        _device_index(staging),
+        layout,
+        from_staging=True,
+        src_idx_dtype=seal_slots.dtype,
+        page_dtype=seal_pages.dtype,
+        row_offset_dtype=None if seal_row_offsets is None else seal_row_offsets.dtype,
+    )
+    with _LOCK:
+        compiled = _CACHE.get(sig)
+    if compiled is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "GQA BMS seal compile miss during CUDA graph capture; "
+                "precompile with compile_gqa_bms_seal before capture"
+            )
+        compiled = compile_gqa_bms_seal(
+            staging,
+            kv_cache,
+            seal_slots,
+            seal_pages,
+            layout,
+            seal_row_offsets=seal_row_offsets,
+        )
+    _, args, _ = _gqa_bms_seal_staging_launch(
+        staging,
+        kv_cache,
+        seal_slots,
+        seal_pages,
+        layout,
+        seal_row_offsets=seal_row_offsets,
+    )
+    run_compiled(compiled, args)
+
+
+def _gqa_bms_seal_direct_launch(
+    k: torch.Tensor | None,
+    v: torch.Tensor | None,
+    kv_cache: torch.Tensor,
+    seal_token_starts: torch.Tensor,
+    seal_pages: torch.Tensor,
+    layout: GqaRecordLayout,
+    *,
+    seal_row_offsets: torch.Tensor | None = None,
+):
+    kernel = _GqaBmsSealKernel(
+        layout, from_staging=False, has_row_offsets=seal_row_offsets is not None
+    )
+    if kernel.k_is_bms:
+        if (
+            k is None
+            or k.dtype != torch.bfloat16
+            or k.ndim != 3
+            or k.shape[1:] != (layout.kv_heads, layout.k_dim)
+            or not k.is_contiguous()
+        ):
+            raise ValueError(
+                f"k must be contiguous BF16 [tokens, {layout.kv_heads}, {layout.k_dim}]"
+            )
+        _validate_aligned_bf16(k, "k")
+    if kernel.v_is_bms:
+        if (
+            v is None
+            or v.dtype != torch.bfloat16
+            or v.ndim != 3
+            or v.shape[1:] != (layout.kv_heads, layout.v_dim)
+            or not v.is_contiguous()
+        ):
+            raise ValueError(
+                f"v must be contiguous BF16 [tokens, {layout.kv_heads}, {layout.v_dim}]"
+            )
+        _validate_aligned_bf16(v, "v")
+    anchor = k if k is not None else v
+    assert anchor is not None
+    k_ptr_tensor = _byte_base_pointer(k if k is not None else anchor)
+    v_ptr_tensor = _byte_base_pointer(v if v is not None else anchor)
+    k_row_stride_bytes = int(k.stride(0)) * 2 if k is not None else 0
+    v_row_stride_bytes = int(v.stride(0)) * 2 if v is not None else 0
+
+    _validate_slots(seal_token_starts)
+    _validate_slots(seal_pages, seal_token_starts.shape[0])
+    if seal_row_offsets is not None:
+        _validate_slots(seal_row_offsets, seal_token_starts.shape[0])
+        row_off_tensor = seal_row_offsets
+    else:
+        row_off_tensor = seal_token_starts
+
+    page_size, page_stride_bytes, _ = _validate_gqa_cache_pool(kv_cache, layout)
+    num_pages = int(kv_cache.shape[0])
+    args = (
+        _to_cute_1d(k_ptr_tensor, cutlass.Uint8, align=16),
+        _to_cute_1d(v_ptr_tensor, cutlass.Uint8, align=16),
+        _to_cute_1d(_byte_base_pointer(kv_cache), cutlass.Uint8, align=16),
+        _to_cute_1d(
+            seal_token_starts,
+            _slot_cutlass_dtype(seal_token_starts),
+            align=8 if seal_token_starts.dtype == torch.int64 else 4,
+        ),
+        _to_cute_1d(
+            seal_pages,
+            _slot_cutlass_dtype(seal_pages),
+            align=8 if seal_pages.dtype == torch.int64 else 4,
+        ),
+        _to_cute_1d(
+            row_off_tensor,
+            _slot_cutlass_dtype(row_off_tensor),
+            align=8 if row_off_tensor.dtype == torch.int64 else 4,
+        ),
+        Int64(0),
+        Int64(k_row_stride_bytes),
+        Int64(v_row_stride_bytes),
+        Int64(page_size),
+        Int64(page_stride_bytes),
+        Int64(num_pages),
+        Int32(int(seal_token_starts.shape[0])),
+        current_cuda_stream(),
+    )
+    spec = KernelCompileSpec.from_fields(
+        "attention.kv_int_quant.gqa_bms_seal_direct",
+        KV_BMS_PAGE_VERSION,
+        key_field("kv_heads", layout.kv_heads),
+        key_field("k_dim", layout.k_dim),
+        key_field("v_dim", layout.v_dim),
+        key_field("k_fmt", layout.k_fmt),
+        key_field("v_fmt", layout.v_fmt),
+        key_field("src_idx_dtype", str(seal_token_starts.dtype)),
+        key_field("page_dtype", str(seal_pages.dtype)),
+        key_field(
+            "row_offset_dtype",
+            str(seal_row_offsets.dtype) if seal_row_offsets is not None else "none",
+        ),
+    )
+    return kernel, args, spec
+
+
+def compile_gqa_bms_seal_from_kv(
+    k: torch.Tensor | None,
+    v: torch.Tensor | None,
+    kv_cache: torch.Tensor,
+    seal_token_starts: torch.Tensor,
+    seal_pages: torch.Tensor,
+    layout: GqaRecordLayout,
+    *,
+    seal_row_offsets: torch.Tensor | None = None,
+) -> object:
+    anchor = k if k is not None else v
+    if anchor is None:
+        raise ValueError("at least one of k or v must be provided")
+    sig = _gqa_bms_seal_signature(
+        _device_index(anchor),
+        layout,
+        from_staging=False,
+        src_idx_dtype=seal_token_starts.dtype,
+        page_dtype=seal_pages.dtype,
+        row_offset_dtype=None if seal_row_offsets is None else seal_row_offsets.dtype,
+    )
+    with _LOCK:
+        compiled = _CACHE.get(sig)
+    if compiled is None:
+        kernel, args, spec = _gqa_bms_seal_direct_launch(
+            k,
+            v,
+            kv_cache,
+            seal_token_starts,
+            seal_pages,
+            layout,
+            seal_row_offsets=seal_row_offsets,
+        )
+        compiled = compile_cute(kernel, *args, compile_spec=spec)
+        with _LOCK:
+            _CACHE[sig] = compiled
+    return compiled
+
+
+def seal_gqa_bms_pages_from_kv(
+    k: torch.Tensor | None,
+    v: torch.Tensor | None,
+    kv_cache: torch.Tensor,
+    seal_token_starts: torch.Tensor,
+    seal_pages: torch.Tensor,
+    layout: GqaRecordLayout,
+    *,
+    seal_row_offsets: torch.Tensor | None = None,
+) -> None:
+    """Seal 64-token GQA BMS pages directly from prefill BF16 ``k``/``v`` rows (byte-identical to staging seal)."""
+    if int(seal_token_starts.shape[0]) == 0:
+        return
+    anchor = k if k is not None else v
+    if anchor is None:
+        raise ValueError("at least one of k or v must be provided")
+    sig = _gqa_bms_seal_signature(
+        _device_index(anchor),
+        layout,
+        from_staging=False,
+        src_idx_dtype=seal_token_starts.dtype,
+        page_dtype=seal_pages.dtype,
+        row_offset_dtype=None if seal_row_offsets is None else seal_row_offsets.dtype,
+    )
+    with _LOCK:
+        compiled = _CACHE.get(sig)
+    if compiled is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "GQA BMS direct seal compile miss during CUDA graph capture; "
+                "precompile with compile_gqa_bms_seal_from_kv before capture"
+            )
+        compiled = compile_gqa_bms_seal_from_kv(
+            k,
+            v,
+            kv_cache,
+            seal_token_starts,
+            seal_pages,
+            layout,
+            seal_row_offsets=seal_row_offsets,
+        )
+    _, args, _ = _gqa_bms_seal_direct_launch(
+        k,
+        v,
+        kv_cache,
+        seal_token_starts,
+        seal_pages,
+        layout,
+        seal_row_offsets=seal_row_offsets,
+    )
     run_compiled(compiled, args)
 
 
@@ -6178,6 +7512,7 @@ __all__ = [
     "SealkvI4GqaHeaderLayout",
     "SealkvI4PlaneLayout",
     "add_rn_f32",
+    "allocate_bms_kv_cache",
     "bf16_bits_to_f32",
     "bms_header_byte_offset",
     "bms_mean16_lane16_f32",
@@ -6188,6 +7523,9 @@ __all__ = [
     "bms_row_header_byte_offset",
     "canonical_mla_kv_cache",
     "clear_kv_int_quant_caches",
+    "compile_gqa_bms_open_pack",
+    "compile_gqa_bms_seal",
+    "compile_gqa_bms_seal_from_kv",
     "compile_gqa_int_pack",
     "compile_gqa_int_unpack",
     "compile_mla_int_pack",
@@ -6221,6 +7559,7 @@ __all__ = [
     "mla_kv_cache_tag",
     "mla_record_layout",
     "mul_rn_f32",
+    "pack_gqa_bms_open_kv",
     "pack_gqa_int_kv",
     "pack_gqa_record_torch",
     "pack_mla_int_kv",
@@ -6239,7 +7578,10 @@ __all__ = [
     "sanitize_f32_for_kv_quant_torch",
     "scale_bf16x2_by_f32x2",
     "seal_bms_page_torch",
+    "seal_gqa_bms_block16_plane_device",
     "seal_gqa_bms_page_torch",
+    "seal_gqa_bms_pages",
+    "seal_gqa_bms_pages_from_kv",
     "seal_mla_bms_page_torch",
     "sealkv_i4_gqa_header_layout",
     "sealkv_i4_mla_header_layout",

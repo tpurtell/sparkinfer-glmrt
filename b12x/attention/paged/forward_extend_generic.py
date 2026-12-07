@@ -36,13 +36,20 @@ from b12x.attention._shared.gqa_int_cache import (
     load_staged_int_group_neg_zp_bf16x2,
     load_staged_int_group_scale,
     load_staged_int_group_scale_zp,
+    load_staged_sealkv_i4_scale,
     stage_int_head_meta_async,
+    stage_sealkv_i4_head_async,
 )
 from b12x.attention._shared.kv_int_quant import (
     cvt_f16_bits_to_f32,
+    is_bms_fmt,
     ld_global_nc_u16,
+    ld_shared_u16_zext,
     scale_bf16x2_by_f32x2,
+    sealkv_i4_gqa_header_layout,
+    sealkv_i4x8_sub8_bf16x2x4,
     u4x4x2_per_elem_sub_zp_bf16x2x4,
+    u4x8_asym_fmz_fma_mu_to_bf16x2x4,
     u4x8_asym_fmz_to_bf16x2x4,
     u4x8_sub_zp_bf16x2x4,
     u8_zp_to_neg_bf16x2,
@@ -2957,8 +2964,56 @@ def _load_q_permuted_int_decode(
         st_shared_u32(dst_base + ((c8 + Int32(3)) ^ row_swiz) * Int32(16), e)
 
 
+@dsl_user_op
+def _bf16_mma_m16n8k16_col0_f32(
+    d0: Float32,
+    d1: Float32,
+    a0: Uint32,
+    a1: Uint32,
+    a2: Uint32,
+    a3: Uint32,
+    b0: Uint32,
+    b1: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Float32, Float32]:
+    """Warp m16n8k16 BF16->F32 MMA accumulating column 0 (broadcast vector dot product)."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [
+            Uint32(a0).ir_value(loc=loc, ip=ip),
+            Uint32(a1).ir_value(loc=loc, ip=ip),
+            Uint32(a2).ir_value(loc=loc, ip=ip),
+            Uint32(a3).ir_value(loc=loc, ip=ip),
+            Uint32(b0).ir_value(loc=loc, ip=ip),
+            Uint32(b1).ir_value(loc=loc, ip=ip),
+            Float32(d0).ir_value(loc=loc, ip=ip),
+            Float32(d1).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32
+            {$0, _, $1, _},
+            {$2, $3, $4, $5},
+            {$6, $7},
+            {$0, 0., $1, 0.};
+        }
+        """,
+        "=f,=f,r,r,r,r,r,r,0,1",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    r0 = llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)
+    r1 = llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)
+    return Float32(r0), Float32(r1)
+
+
 @cute.jit
-def _literal_qk_mma_into_sfrag_int_raw(
+def _literal_qk_mma_into_sfrag_int_raw_body(
     s_frag: cute.Tensor,
     q_smem_base_addr: Int32,
     k_raw_addr: Int32,
@@ -2967,10 +3022,13 @@ def _literal_qk_mma_into_sfrag_int_raw(
     lane: Int32,
     warp_kv_idx: Int32,
     k_layout: cutlass.Constexpr,
-    q_regs_int: cute.Tensor | None = None,
-    meta_bytes: cutlass.Constexpr = 16,
+    q_regs_int: cute.Tensor | None,
+    meta_bytes: cutlass.Constexpr,
+    warp_hdr_addr: Int32,
+    mu_k_scale: Float32,
+    add_mu: cutlass.Constexpr,
 ):
-    """D128 decode Q @ K^T from preloaded Q regs (or 1-step SMEM ``ldmatrix``) + raw K1 SMEM."""
+    """Straight-line D128 decode Q @ K^T inner loop (optional fused BMS Q @ mu_K^T)."""
     k_fmt = k_layout.k_fmt
     warp_kv_base = warp_kv_idx * Int32(16)
     gid = lane >> Int32(2)
@@ -2978,7 +3036,10 @@ def _literal_qk_mma_into_sfrag_int_raw(
     pair = tid * Int32(2)
     row0 = warp_kv_base + gid
     row1 = row0 + Int32(8)
-    k_raw_row_bytes: cutlass.Constexpr = 64 if k_fmt == "i4" else 128
+    k_raw_row_bytes: cutlass.Constexpr = 64 if k_fmt in ("i4", "i4m") else 128
+
+    q_mu_d0 = Float32(0.0)
+    q_mu_d1 = Float32(0.0)
 
     if const_expr(q_regs_int is None):
         q_row_int = lane & Int32(15)
@@ -2992,7 +3053,7 @@ def _literal_qk_mma_into_sfrag_int_raw(
     for grp in cutlass.range_constexpr(2):
         t0, t1, t2, t3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
         t4, t5, t6, t7 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-        if const_expr(k_fmt == "i4"):
+        if const_expr(k_fmt in ("i4", "i4m")):
             if const_expr(meta_bytes == 8):
                 zw0 = ld_shared_u32(k_meta_addr + row0 * Int32(8) + Int32(4))
                 zw1 = ld_shared_u32(k_meta_addr + row1 * Int32(8) + Int32(4))
@@ -3015,6 +3076,12 @@ def _literal_qk_mma_into_sfrag_int_raw(
             u0_r1, u1_r1 = ld_shared_v2_u32(
                 k_raw_addr + row1 * Int32(k_raw_row_bytes) + (chunk ^ (row1 & Int32(3))) * Int32(16) + in_chunk
             )
+            mu_u0 = Uint32(0)
+            mu_u1 = Uint32(0)
+            if const_expr(add_mu):
+                mu_u0, mu_u1 = ld_shared_v2_u32(
+                    warp_hdr_addr + Int32(grp * 32) + tid * Int32(8)
+                )
             for half_u in cutlass.range_constexpr(2):
                 b0, b1, b2, b3 = u4x8_sub_zp_bf16x2x4(
                     u0_r0 if const_expr(half_u == 0) else u1_r0, nz0
@@ -3022,6 +3089,11 @@ def _literal_qk_mma_into_sfrag_int_raw(
                 c0, c1, c2, c3 = u4x8_sub_zp_bf16x2x4(
                     u0_r1 if const_expr(half_u == 0) else u1_r1, nz1
                 )
+                m0, m1, m2, m3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                if const_expr(add_mu):
+                    m0, m1, m2, m3 = sealkv_i4x8_sub8_bf16x2x4(
+                        mu_u0 if const_expr(half_u == 0) else mu_u1
+                    )
                 for ks_pair in cutlass.range_constexpr(2):
                     ks = grp * 4 + half_u * 2 + ks_pair
                     if const_expr(q_regs_int is not None):
@@ -3033,6 +3105,13 @@ def _literal_qk_mma_into_sfrag_int_raw(
                             c0 if const_expr(ks_pair == 0) else c2,
                             c1 if const_expr(ks_pair == 0) else c3,
                         )
+                        if const_expr(add_mu):
+                            q_mu_d0, q_mu_d1 = _bf16_mma_m16n8k16_col0_f32(
+                                q_mu_d0, q_mu_d1,
+                                q_regs_int[ks, 0], q_regs_int[ks, 1], q_regs_int[ks, 2], q_regs_int[ks, 3],
+                                m0 if const_expr(ks_pair == 0) else m2,
+                                m1 if const_expr(ks_pair == 0) else m3,
+                            )
                     else:
                         na0, na1, na2, na3 = qa0, qa1, qa2, qa3
                         if const_expr(ks < 7):
@@ -3050,6 +3129,13 @@ def _literal_qk_mma_into_sfrag_int_raw(
                             c0 if const_expr(ks_pair == 0) else c2,
                             c1 if const_expr(ks_pair == 0) else c3,
                         )
+                        if const_expr(add_mu):
+                            q_mu_d0, q_mu_d1 = _bf16_mma_m16n8k16_col0_f32(
+                                q_mu_d0, q_mu_d1,
+                                qa0, qa1, qa2, qa3,
+                                m0 if const_expr(ks_pair == 0) else m2,
+                                m1 if const_expr(ks_pair == 0) else m3,
+                            )
                         qa0, qa1, qa2, qa3 = na0, na1, na2, na3
         else:
             if const_expr(meta_bytes == 8):
@@ -3152,6 +3238,117 @@ def _literal_qk_mma_into_sfrag_int_raw(
             s_frag[0, 0, 5] = s_frag[0, 0, 5] + t5 * ks3
             s_frag[0, 0, 6] = s_frag[0, 0, 6] + t6 * ks2
             s_frag[0, 0, 7] = s_frag[0, 0, 7] + t7 * ks3
+    if const_expr(add_mu):
+        q_mu0 = q_mu_d0 * mu_k_scale
+        q_mu1 = q_mu_d1 * mu_k_scale
+        s_frag[0, 0, 0] = s_frag[0, 0, 0] + q_mu0
+        s_frag[0, 0, 1] = s_frag[0, 0, 1] + q_mu0
+        s_frag[0, 0, 2] = s_frag[0, 0, 2] + q_mu1
+        s_frag[0, 0, 3] = s_frag[0, 0, 3] + q_mu1
+        s_frag[0, 0, 4] = s_frag[0, 0, 4] + q_mu0
+        s_frag[0, 0, 5] = s_frag[0, 0, 5] + q_mu0
+        s_frag[0, 0, 6] = s_frag[0, 0, 6] + q_mu1
+        s_frag[0, 0, 7] = s_frag[0, 0, 7] + q_mu1
+
+
+@cute.jit
+def _literal_qk_mma_into_sfrag_int_raw(
+    s_frag: cute.Tensor,
+    q_smem_base_addr: Int32,
+    k_raw_addr: Int32,
+    k_meta_addr: Int32,
+    kv_head_idx: Int32,
+    lane: Int32,
+    warp_kv_idx: Int32,
+    k_layout: cutlass.Constexpr,
+    q_regs_int: cute.Tensor | None = None,
+    meta_bytes: cutlass.Constexpr = 16,
+    s_k_hdr_addr: Int32 = Int32(0),
+    k_hdr_plane: cutlass.Constexpr = None,
+):
+    """D128 decode Q @ K^T from preloaded Q regs (or 1-step SMEM ``ldmatrix``) + raw K1/BMS SMEM."""
+    k_is_bms: cutlass.Constexpr = is_bms_fmt(k_layout.k_fmt)
+    if const_expr(k_is_bms):
+        warp_hdr_addr = s_k_hdr_addr + warp_kv_idx * Int32(80)
+        mu_k_scale = load_staged_sealkv_i4_scale(
+            warp_hdr_addr + Int32(64), kv_head_idx, k_hdr_plane
+        )
+        if mu_k_scale != Float32(0.0):
+            _literal_qk_mma_into_sfrag_int_raw_body(
+                s_frag, q_smem_base_addr, k_raw_addr, k_meta_addr, kv_head_idx,
+                lane, warp_kv_idx, k_layout, q_regs_int, meta_bytes,
+                warp_hdr_addr, mu_k_scale, True,
+            )
+        else:
+            _literal_qk_mma_into_sfrag_int_raw_body(
+                s_frag, q_smem_base_addr, k_raw_addr, k_meta_addr, kv_head_idx,
+                lane, warp_kv_idx, k_layout, q_regs_int, meta_bytes,
+                Int32(0), Float32(0.0), False,
+            )
+    else:
+        _literal_qk_mma_into_sfrag_int_raw_body(
+            s_frag, q_smem_base_addr, k_raw_addr, k_meta_addr, kv_head_idx,
+            lane, warp_kv_idx, k_layout, q_regs_int, meta_bytes,
+            Int32(0), Float32(0.0), False,
+        )
+
+
+@dsl_user_op
+def _sealkv_i4x8_to_unscaled_f32x8(
+    word: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32]:
+    """Decode 8 packed ``sealkv_i4`` nibbles into 8 unscaled FP32 ``q_signed in [-7..+7]``."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * 8),
+        [Uint32(word).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b32 mx, xhi, m0, m1, m2, m3, m4, m5, m6, m7;
+            .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7;
+            xor.b32 mx, $8, 0x88888888;
+            shr.b32 xhi, mx, 4;
+            prmt.b32 m0, mx, 0x4B000000, 0x7650;
+            prmt.b32 m1, xhi, 0x4B000000, 0x7650;
+            prmt.b32 m2, mx, 0x4B000000, 0x7651;
+            prmt.b32 m3, xhi, 0x4B000000, 0x7651;
+            prmt.b32 m4, mx, 0x4B000000, 0x7652;
+            prmt.b32 m5, xhi, 0x4B000000, 0x7652;
+            prmt.b32 m6, mx, 0x4B000000, 0x7653;
+            prmt.b32 m7, xhi, 0x4B000000, 0x7653;
+            and.b32 m0, m0, 0xFFFFFF0F;
+            and.b32 m1, m1, 0xFFFFFF0F;
+            and.b32 m2, m2, 0xFFFFFF0F;
+            and.b32 m3, m3, 0xFFFFFF0F;
+            and.b32 m4, m4, 0xFFFFFF0F;
+            and.b32 m5, m5, 0xFFFFFF0F;
+            and.b32 m6, m6, 0xFFFFFF0F;
+            and.b32 m7, m7, 0xFFFFFF0F;
+            mov.b32 f0, m0; mov.b32 f1, m1; mov.b32 f2, m2; mov.b32 f3, m3;
+            mov.b32 f4, m4; mov.b32 f5, m5; mov.b32 f6, m6; mov.b32 f7, m7;
+            sub.rn.f32 $0, f0, 0f4B000008;
+            sub.rn.f32 $1, f1, 0f4B000008;
+            sub.rn.f32 $2, f2, 0f4B000008;
+            sub.rn.f32 $3, f3, 0f4B000008;
+            sub.rn.f32 $4, f4, 0f4B000008;
+            sub.rn.f32 $5, f5, 0f4B000008;
+            sub.rn.f32 $6, f6, 0f4B000008;
+            sub.rn.f32 $7, f7, 0f4B000008;
+        }
+        """,
+        "=f,=f,=f,=f,=f,=f,=f,=f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Float32(llvm.extractvalue(T.f32(), result, [i], loc=loc, ip=ip))
+        for i in range(8)
+    )
 
 
 @cute.jit
@@ -3165,13 +3362,17 @@ def _literal_pv_mma_into_ofrag_int_raw(
     warp_kv_idx: Int32,
     v_layout: cutlass.Constexpr,
     meta_bytes: cutlass.Constexpr = 16,
+    v_is_k: cutlass.Constexpr = True,
+    s_v_hdr_addr: Int32 = Int32(0),
+    v_hdr_plane: cutlass.Constexpr = None,
 ):
-    """D128 decode P @ V directly from staged raw K1 SMEM via pre-scaled P + unscaled V FMZ widen.
+    """D128 decode P @ V directly from staged raw K1/BMS SMEM via pre-scaled P + unscaled V FMZ widen.
 
-    When ``v_fmt == "i4"``, ``o_frag[0, 2*p]`` accumulates the 16 even dims and
+    When ``v_fmt in ("i4", "i4m")``, ``o_frag[0, 2*p]`` accumulates the 16 even dims and
     ``o_frag[0, 2*p+1]`` accumulates the 16 odd dims of each 32-dim slice ``p``.
     """
-    v_fmt = v_layout.k_fmt
+    v_fmt = v_layout.k_fmt if v_is_k else v_layout.v_fmt
+    v_is_bms: cutlass.Constexpr = is_bms_fmt(v_fmt)
     warp_kv_base = warp_kv_idx * Int32(16)
     tid = lane & Int32(3)
     k0 = warp_kv_base + tid * Int32(2)
@@ -3182,33 +3383,33 @@ def _literal_pv_mma_into_ofrag_int_raw(
     v_perm_row = (l16 & Int32(1)) | ((l16 & Int32(12)) >> Int32(1)) | ((l16 & Int32(2)) << Int32(2))
     v_row = warp_kv_base + v_perm_row
     p0, p1, p2, p3 = p_frag[0, 0, 0], p_frag[0, 0, 1], p_frag[0, 0, 2], p_frag[0, 0, 3]
-    v_raw_row_bytes: cutlass.Constexpr = 64 if v_fmt == "i4" else 128
+    v_raw_row_bytes: cutlass.Constexpr = 64 if v_fmt in ("i4", "i4m") else 128
 
     for grp in cutlass.range_constexpr(2):
         if const_expr(v_fmt == "i8"):
             if const_expr(meta_bytes == 8):
                 vs01_0, vz01_0, vs01_1, vz01_1 = ld_shared_v4_u32(v_meta_addr + k0 * Int32(8))
                 vs01_2, vz01_2, vs01_3, vz01_3 = ld_shared_v4_u32(v_meta_addr + k2 * Int32(8))
-                s0 = decode_packed_int_group_scale(vs01_0, kv_head_idx, grp, v_layout, True)
-                s1 = decode_packed_int_group_scale(vs01_1, kv_head_idx, grp, v_layout, True)
-                s2 = decode_packed_int_group_scale(vs01_2, kv_head_idx, grp, v_layout, True)
-                s3 = decode_packed_int_group_scale(vs01_3, kv_head_idx, grp, v_layout, True)
-                zp0 = decode_packed_int_group_zp(vz01_0, kv_head_idx, grp, v_layout, True)
-                zp1 = decode_packed_int_group_zp(vz01_1, kv_head_idx, grp, v_layout, True)
-                zp2 = decode_packed_int_group_zp(vz01_2, kv_head_idx, grp, v_layout, True)
-                zp3 = decode_packed_int_group_zp(vz01_3, kv_head_idx, grp, v_layout, True)
+                s0 = decode_packed_int_group_scale(vs01_0, kv_head_idx, grp, v_layout, v_is_k)
+                s1 = decode_packed_int_group_scale(vs01_1, kv_head_idx, grp, v_layout, v_is_k)
+                s2 = decode_packed_int_group_scale(vs01_2, kv_head_idx, grp, v_layout, v_is_k)
+                s3 = decode_packed_int_group_scale(vs01_3, kv_head_idx, grp, v_layout, v_is_k)
+                zp0 = decode_packed_int_group_zp(vz01_0, kv_head_idx, grp, v_layout, v_is_k)
+                zp1 = decode_packed_int_group_zp(vz01_1, kv_head_idx, grp, v_layout, v_is_k)
+                zp2 = decode_packed_int_group_zp(vz01_2, kv_head_idx, grp, v_layout, v_is_k)
+                zp3 = decode_packed_int_group_zp(vz01_3, kv_head_idx, grp, v_layout, v_is_k)
             else:
                 s0, zp0 = load_staged_int_group_scale_zp(
-                    v_meta_addr + k0 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, True, meta_bytes=meta_bytes
+                    v_meta_addr + k0 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, v_is_k, meta_bytes=meta_bytes
                 )
                 s1, zp1 = load_staged_int_group_scale_zp(
-                    v_meta_addr + k1 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, True, meta_bytes=meta_bytes
+                    v_meta_addr + k1 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, v_is_k, meta_bytes=meta_bytes
                 )
                 s2, zp2 = load_staged_int_group_scale_zp(
-                    v_meta_addr + k2 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, True, meta_bytes=meta_bytes
+                    v_meta_addr + k2 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, v_is_k, meta_bytes=meta_bytes
                 )
                 s3, zp3 = load_staged_int_group_scale_zp(
-                    v_meta_addr + k3 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, True, meta_bytes=meta_bytes
+                    v_meta_addr + k3 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, v_is_k, meta_bytes=meta_bytes
                 )
             ps0 = scale_bf16x2_by_f32x2(p0, s0, s1)
             ps1 = scale_bf16x2_by_f32x2(p1, s0, s1)
@@ -3241,26 +3442,26 @@ def _literal_pv_mma_into_ofrag_int_raw(
             if const_expr(meta_bytes == 8):
                 vs01_0, vz01_0, vs01_1, vz01_1 = ld_shared_v4_u32(v_meta_addr + k0 * Int32(8))
                 vs01_2, vz01_2, vs01_3, vz01_3 = ld_shared_v4_u32(v_meta_addr + k2 * Int32(8))
-                s0 = decode_packed_int_group_scale(vs01_0, kv_head_idx, grp, v_layout, True)
-                s1 = decode_packed_int_group_scale(vs01_1, kv_head_idx, grp, v_layout, True)
-                s2 = decode_packed_int_group_scale(vs01_2, kv_head_idx, grp, v_layout, True)
-                s3 = decode_packed_int_group_scale(vs01_3, kv_head_idx, grp, v_layout, True)
-                zp0 = decode_packed_int_group_zp(vz01_0, kv_head_idx, grp, v_layout, True)
-                zp1 = decode_packed_int_group_zp(vz01_1, kv_head_idx, grp, v_layout, True)
-                zp2 = decode_packed_int_group_zp(vz01_2, kv_head_idx, grp, v_layout, True)
-                zp3 = decode_packed_int_group_zp(vz01_3, kv_head_idx, grp, v_layout, True)
+                s0 = decode_packed_int_group_scale(vs01_0, kv_head_idx, grp, v_layout, v_is_k)
+                s1 = decode_packed_int_group_scale(vs01_1, kv_head_idx, grp, v_layout, v_is_k)
+                s2 = decode_packed_int_group_scale(vs01_2, kv_head_idx, grp, v_layout, v_is_k)
+                s3 = decode_packed_int_group_scale(vs01_3, kv_head_idx, grp, v_layout, v_is_k)
+                zp0 = decode_packed_int_group_zp(vz01_0, kv_head_idx, grp, v_layout, v_is_k)
+                zp1 = decode_packed_int_group_zp(vz01_1, kv_head_idx, grp, v_layout, v_is_k)
+                zp2 = decode_packed_int_group_zp(vz01_2, kv_head_idx, grp, v_layout, v_is_k)
+                zp3 = decode_packed_int_group_zp(vz01_3, kv_head_idx, grp, v_layout, v_is_k)
             else:
                 s0, zp0 = load_staged_int_group_scale_zp(
-                    v_meta_addr + k0 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, True, meta_bytes=meta_bytes
+                    v_meta_addr + k0 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, v_is_k, meta_bytes=meta_bytes
                 )
                 s1, zp1 = load_staged_int_group_scale_zp(
-                    v_meta_addr + k1 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, True, meta_bytes=meta_bytes
+                    v_meta_addr + k1 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, v_is_k, meta_bytes=meta_bytes
                 )
                 s2, zp2 = load_staged_int_group_scale_zp(
-                    v_meta_addr + k2 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, True, meta_bytes=meta_bytes
+                    v_meta_addr + k2 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, v_is_k, meta_bytes=meta_bytes
                 )
                 s3, zp3 = load_staged_int_group_scale_zp(
-                    v_meta_addr + k3 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, True, meta_bytes=meta_bytes
+                    v_meta_addr + k3 * Int32(meta_bytes), kv_head_idx, Int32(grp), v_layout, v_is_k, meta_bytes=meta_bytes
                 )
             ps0 = scale_bf16x2_by_f32x2(p0, s0, s1)
             ps1 = scale_bf16x2_by_f32x2(p1, s0, s1)
@@ -3306,6 +3507,46 @@ def _literal_pv_mma_into_ofrag_int_raw(
                 o_frag[0, od, 5] = d5
                 o_frag[0, od, 6] = d6
                 o_frag[0, od, 7] = d7
+
+    if const_expr(v_is_bms):
+        warp_hdr_addr = s_v_hdr_addr + warp_kv_idx * Int32(80)
+        mu_v_scale = load_staged_sealkv_i4_scale(
+            warp_hdr_addr + Int32(64), kv_head_idx, v_hdr_plane
+        )
+        if mu_v_scale != Float32(0.0):
+            p_sum0, p_sum1 = bf16_rowsum_m16k16_f32(
+                Float32(0.0), Float32(0.0), p0, p1, p2, p3
+            )
+            ps0_mu = p_sum0 * mu_v_scale
+            ps1_mu = p_sum1 * mu_v_scale
+            for p_idx in cutlass.range_constexpr(4):
+                w_lo = ld_shared_u16_zext(
+                    warp_hdr_addr + Int32(p_idx * 16) + tid * Int32(2)
+                )
+                w_hi = ld_shared_u16_zext(
+                    warp_hdr_addr + Int32(p_idx * 16 + 8) + tid * Int32(2)
+                )
+                m0, m1, m2, m3, m4, m5, m6, m7 = _sealkv_i4x8_to_unscaled_f32x8(
+                    w_lo | (w_hi << Uint32(16))
+                )
+                ev: cutlass.Constexpr = p_idx * 2
+                od: cutlass.Constexpr = p_idx * 2 + 1
+                o_frag[0, ev, 0] = o_frag[0, ev, 0] + ps0_mu * m0
+                o_frag[0, od, 0] = o_frag[0, od, 0] + ps0_mu * m1
+                o_frag[0, ev, 1] = o_frag[0, ev, 1] + ps0_mu * m2
+                o_frag[0, od, 1] = o_frag[0, od, 1] + ps0_mu * m3
+                o_frag[0, ev, 2] = o_frag[0, ev, 2] + ps1_mu * m0
+                o_frag[0, od, 2] = o_frag[0, od, 2] + ps1_mu * m1
+                o_frag[0, ev, 3] = o_frag[0, ev, 3] + ps1_mu * m2
+                o_frag[0, od, 3] = o_frag[0, od, 3] + ps1_mu * m3
+                o_frag[0, ev, 4] = o_frag[0, ev, 4] + ps0_mu * m4
+                o_frag[0, od, 4] = o_frag[0, od, 4] + ps0_mu * m5
+                o_frag[0, ev, 5] = o_frag[0, ev, 5] + ps0_mu * m6
+                o_frag[0, od, 5] = o_frag[0, od, 5] + ps0_mu * m7
+                o_frag[0, ev, 6] = o_frag[0, ev, 6] + ps1_mu * m4
+                o_frag[0, od, 6] = o_frag[0, od, 6] + ps1_mu * m5
+                o_frag[0, ev, 7] = o_frag[0, ev, 7] + ps1_mu * m6
+                o_frag[0, od, 7] = o_frag[0, od, 7] + ps1_mu * m7
 
 
 @dsl_user_op
@@ -3726,17 +3967,57 @@ class PagedForwardKernel:
         self.inline_scale_offsets = inline_scale_offsets
         self.inline_scale_stride = inline_scale_stride
         self.int_plane_layouts = int_plane_layouts
-        if int_plane_layouts is not None and (
-            not msa_block_sparse or dtype_kv != cutlass.BFloat16
-            or dtype_kv_storage != cutlass.BFloat16
-            or enable_paged_kv_tma or use_native_fp8_qk or use_native_fp8_pv
-            or use_fp8_pv_repack or inline_scale_offsets is not None
-            or len(int_plane_layouts) != 2
-            or any(l.k_dim != 128 or l.v_dim != 0 or l.k_fmt not in ("i8", "i4")
-                   for l in int_plane_layouts)
-            or traits.head_dim_qk != 128 or traits.head_dim_vo != 128
-        ):
-            raise ValueError("integer MSA planes require D128 BF16 compute tiles")
+        self.int_k_is_k = True
+        self.int_v_is_k = True
+        self.int_k_fmt = ""
+        self.int_v_fmt = ""
+        self.int_k_is_bms = False
+        self.int_v_is_bms = False
+        self.int_k_hdr_total_bytes = 0
+        self.int_k_hdr_plane = None
+        self.int_k_hdr_plane_off = 0
+        self.int_v_hdr_total_bytes = 0
+        self.int_v_hdr_plane = None
+        self.int_v_hdr_plane_off = 0
+        if int_plane_layouts is not None:
+            if (
+                dtype_kv != cutlass.BFloat16
+                or dtype_kv_storage != cutlass.BFloat16
+                or enable_paged_kv_tma or use_native_fp8_qk or use_native_fp8_pv
+                or use_fp8_pv_repack or inline_scale_offsets is not None
+                or len(int_plane_layouts) != 2
+                or int_plane_layouts[0].k_dim != 128
+                or int_plane_layouts[0].v_dim not in (0, 128)
+                or int_plane_layouts[0].k_fmt not in ("i8", "i4", "i4m")
+                or int_plane_layouts[1].k_dim != 128
+                or int_plane_layouts[1].v_dim not in (0, 128)
+                or (
+                    int_plane_layouts[1].k_fmt
+                    if int_plane_layouts[1].v_dim == 0
+                    else int_plane_layouts[1].v_fmt
+                ) not in ("i8", "i4", "i4m")
+                or traits.head_dim_qk != 128 or traits.head_dim_vo != 128
+            ):
+                raise ValueError("integer paged planes require D128 BF16 compute tiles")
+            k_lay, v_lay = int_plane_layouts
+            self.int_k_is_k = True
+            self.int_v_is_k = v_lay.v_dim == 0
+            self.int_k_fmt = k_lay.k_fmt
+            self.int_v_fmt = v_lay.k_fmt if self.int_v_is_k else v_lay.v_fmt
+            self.int_k_is_bms = is_bms_fmt(self.int_k_fmt)
+            self.int_v_is_bms = is_bms_fmt(self.int_v_fmt)
+            if self.int_k_is_bms:
+                k_hdr = sealkv_i4_gqa_header_layout(k_lay)
+                self.int_k_hdr_total_bytes = k_hdr.header_bytes
+                self.int_k_hdr_plane = k_hdr.k_plane
+                self.int_k_hdr_plane_off = k_hdr.k_header_offset
+            if self.int_v_is_bms:
+                v_hdr = sealkv_i4_gqa_header_layout(v_lay)
+                self.int_v_hdr_total_bytes = v_hdr.header_bytes
+                self.int_v_hdr_plane = v_hdr.k_plane if self.int_v_is_k else v_hdr.v_plane
+                self.int_v_hdr_plane_off = (
+                    v_hdr.k_header_offset if self.int_v_is_k else v_hdr.v_header_offset
+                )
         if inline_scale_offsets is not None and (
             not msa_block_sparse or dtype_kv != cutlass.Float8E4M3FN
             or enable_paged_kv_tma or use_native_fp8_qk or use_native_fp8_pv
@@ -3768,6 +4049,7 @@ class PagedForwardKernel:
         self.use_int_raw_decode = bool(
             int_plane_layouts is not None
             and not msa_union_tile
+            and self.window_left < 0
             and traits.num_warps_kv == 4
             and traits.num_warps_q == 1
             and traits.cta_tile_q == 16
@@ -3778,27 +4060,40 @@ class PagedForwardKernel:
             if (
                 self.use_int_raw_decode
                 and all(
-                    L.k_groups_per_head <= 2
+                    (L.k_groups_per_head if is_k else L.v_groups_per_head) <= 2
                     and all(
                         ((off + h * stride) & 3) + stride <= 4
                         for h in range(L.kv_heads)
                         for off, stride in (
-                            (L.k_scales_offset, 2 * L.k_groups_per_head),
-                            (L.k_zps_offset, L.k_zp_bytes_per_head),
+                            (
+                                L.k_scales_offset if is_k else L.v_scales_offset,
+                                2 * (L.k_groups_per_head if is_k else L.v_groups_per_head),
+                            ),
+                            (
+                                L.k_zps_offset if is_k else L.v_zps_offset,
+                                L.k_zp_bytes_per_head if is_k else L.v_zp_bytes_per_head,
+                            ),
                         )
                     )
-                    for L in int_plane_layouts
+                    for L, is_k in (
+                        (int_plane_layouts[0], self.int_k_is_k),
+                        (int_plane_layouts[1], self.int_v_is_k),
+                    )
                 )
             )
             else 16
         )
+        int_raw_hdr_stage_bytes = (
+            (320 if self.int_k_is_bms else 0) + (320 if self.int_v_is_bms else 0)
+        )
         int_raw_stage_bytes = (
             self.stage_tile_rows
             * (
-                (64 if int_plane_layouts[0].k_fmt == "i4" else 128)
-                + (64 if int_plane_layouts[1].k_fmt == "i4" else 128)
+                (64 if self.int_k_fmt in ("i4", "i4m") else 128)
+                + (64 if self.int_v_fmt in ("i4", "i4m") else 128)
                 + 2 * self.int_raw_meta_bytes
             )
+            + int_raw_hdr_stage_bytes
             if self.use_int_raw_decode
             else 0
         )
@@ -4447,6 +4742,149 @@ class PagedForwardKernel:
             )
 
     @cute.jit
+    def _widen_int_tile_row_to_smem(
+        self,
+        mCacheBytes: cute.Tensor,
+        page_byte_base: Int64,
+        entry_idx: Int32,
+        token_stride_bytes,
+        row_valid,
+        row_idx: Int32,
+        kv_head_idx: Int32,
+        row_bytes,
+        sStageBytes: cute.Tensor,
+        stage_byte_offset,
+        lane: Int32,
+        lane_col: Int32,
+        upcast_stride,
+        fill_zero: cutlass.Constexpr,
+    ):
+        layout = self.int_plane_layouts[1 if fill_zero else 0]
+        is_k: cutlass.Constexpr = self.int_v_is_k if fill_zero else self.int_k_is_k
+        fmt = self.int_v_fmt if fill_zero else self.int_k_fmt
+        is_bms: cutlass.Constexpr = self.int_v_is_bms if fill_zero else self.int_k_is_bms
+        hdr_total_bytes: cutlass.Constexpr = (
+            self.int_v_hdr_total_bytes if fill_zero else self.int_k_hdr_total_bytes
+        )
+        hdr_plane = self.int_v_hdr_plane if fill_zero else self.int_k_hdr_plane
+        hdr_plane_off: cutlass.Constexpr = (
+            self.int_v_hdr_plane_off if fill_zero else self.int_k_hdr_plane_off
+        )
+        scales_offset: cutlass.Constexpr = (
+            layout.k_scales_offset if is_k else layout.v_scales_offset
+        )
+        zps_offset: cutlass.Constexpr = (
+            layout.k_zps_offset if is_k else layout.v_zps_offset
+        )
+        zp_bytes_per_head: cutlass.Constexpr = (
+            layout.k_zp_bytes_per_head if is_k else layout.v_zp_bytes_per_head
+        )
+        payload_offset: cutlass.Constexpr = (
+            layout.k_payload_offset if is_k else layout.v_payload_offset
+        )
+        head_payload_bytes: cutlass.Constexpr = (
+            layout.k_head_payload_bytes if is_k else layout.v_head_payload_bytes
+        )
+        row_byte_base = page_byte_base + Int64(entry_idx) * Int64(token_stride_bytes)
+        is_leader = (lane & Int32(7)) == Int32(0)
+        group_leader = lane & Int32(24)
+        rec_ptr = get_ptr_as_int64(mCacheBytes, row_byte_base)
+        sc_pack = Uint32(0)
+        zp_pack = Uint32(0)
+        mu_sc_bits = Uint32(0)
+        hdr_ptr = Int64(0)
+        if const_expr(is_bms):
+            hdr_ptr = get_ptr_as_int64(
+                mCacheBytes,
+                page_byte_base
+                + Int64(self.page_size) * Int64(token_stride_bytes)
+                + Int64(entry_idx >> Int32(4)) * Int64(hdr_total_bytes)
+                + Int64(hdr_plane_off),
+            )
+        if is_leader and row_valid:
+            sc_pack = ld_global_nc_u32(
+                rec_ptr + Int64(scales_offset) + Int64(kv_head_idx) * Int64(4)
+            )
+            z_ptr = rec_ptr + Int64(zps_offset) + Int64(kv_head_idx) * Int64(zp_bytes_per_head)
+            if const_expr(fmt == "i8"):
+                zp_pack = ld_global_nc_u16(z_ptr)
+            else:
+                zp_pack = Uint32(ld_global_nc_u8(z_ptr))
+            if const_expr(is_bms):
+                mu_sc_bits = ld_global_nc_u16(
+                    hdr_ptr + Int64(hdr_plane.scales_offset) + Int64(kv_head_idx) * Int64(2)
+                )
+        sc_pack = Uint32(cute.arch.shuffle_sync(sc_pack, group_leader))
+        zp_pack = Uint32(cute.arch.shuffle_sync(zp_pack, group_leader))
+        mu_scale = Float32(0.0)
+        hdr_nib_head_ptr = Int64(0)
+        if const_expr(is_bms):
+            mu_sc_bits = Uint32(cute.arch.shuffle_sync(mu_sc_bits, group_leader))
+            mu_scale = cvt_f16_bits_to_f32(mu_sc_bits)
+            hdr_nib_head_ptr = hdr_ptr + Int64(kv_head_idx) * Int64(hdr_plane.head_payload_bytes)
+        payload_head_off = Int64(payload_offset) + Int64(kv_head_idx) * Int64(head_payload_bytes)
+        for vec_iter in cutlass.range_constexpr((row_bytes + 127) // 128):
+            vec_idx = Int32(lane_col + vec_iter * 8)
+            dst_byte_idx = (
+                stage_byte_offset
+                + _permuted_offset_128b(row_idx, vec_idx, upcast_stride) * 16
+            )
+            b0, b1, b2, b3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+            if row_valid and (vec_idx * Int32(16) < row_bytes):
+                sc_bits = (
+                    (sc_pack & Uint32(0xFFFF))
+                    if const_expr(vec_iter == 0)
+                    else (sc_pack >> Uint32(16))
+                )
+                s = cvt_f16_bits_to_f32(sc_bits)
+                if const_expr(fmt == "i8"):
+                    zp = (
+                        (zp_pack & Uint32(0xFF))
+                        if const_expr(vec_iter == 0)
+                        else ((zp_pack >> Uint32(8)) & Uint32(0xFF))
+                    )
+                    fmz = zp_to_magic_f32(zp)
+                    lo, hi = ld_global_nc_v2_u32(
+                        rec_ptr + payload_head_off + Int64(vec_idx * 8)
+                    )
+                    b0, b1, b2, b3 = u8x8_asym_fmz_to_bf16x2x4(lo, hi, s, fmz)
+                elif const_expr(is_bms):
+                    zp = (
+                        (zp_pack & Uint32(15))
+                        if const_expr(vec_iter == 0)
+                        else ((zp_pack >> Uint32(4)) & Uint32(15))
+                    )
+                    fmz = zp_to_magic_f32(zp)
+                    word = ld_global_nc_u32(
+                        rec_ptr + payload_head_off + Int64(vec_idx * 4)
+                    )
+                    if mu_scale != Float32(0.0):
+                        mu_word = ld_global_nc_u32(hdr_nib_head_ptr + Int64(vec_idx * 4))
+                        b0, b1, b2, b3 = u4x8_asym_fmz_fma_mu_to_bf16x2x4(
+                            word, s, fmz, mu_word, mu_scale
+                        )
+                    else:
+                        b0, b1, b2, b3 = u4x8_asym_fmz_to_bf16x2x4(word, s, fmz)
+                else:
+                    zp = (
+                        (zp_pack & Uint32(15))
+                        if const_expr(vec_iter == 0)
+                        else ((zp_pack >> Uint32(4)) & Uint32(15))
+                    )
+                    fmz = zp_to_magic_f32(zp)
+                    word = ld_global_nc_u32(
+                        rec_ptr + payload_head_off + Int64(vec_idx * 4)
+                    )
+                    b0, b1, b2, b3 = u4x8_asym_fmz_to_bf16x2x4(word, s, fmz)
+            st_shared_v4_u32(
+                shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
+                b0,
+                b1,
+                b2,
+                b3,
+            )
+
+    @cute.jit
     def _async_copy_paged_tile_permuted_128b(
         self,
         mCacheBytes: cute.Tensor,
@@ -4501,80 +4939,28 @@ class PagedForwardKernel:
                 )
                 entry_idx = sparse_page_row_base + row_idx
                 row_valid = (row_idx < valid_rows) and sparse_page_valid
-                row_byte_base = (
-                    sparse_page_byte_base
-                    + Int64(entry_idx) * Int64(token_stride_bytes)
-                )
                 if const_expr(self.int_plane_layouts is not None):
-                    layout = self.int_plane_layouts[1 if fill_zero else 0]
-                    fmt = layout.k_fmt
-                    is_leader = (lane & Int32(7)) == Int32(0)
-                    group_leader = lane & Int32(24)
-                    rec_ptr = get_ptr_as_int64(mCacheBytes, row_byte_base)
-                    sc_pack = Uint32(0)
-                    zp_pack = Uint32(0)
-                    if is_leader and row_valid:
-                        sc_pack = ld_global_nc_u32(
-                            rec_ptr + Int64(layout.k_scales_offset) + Int64(kv_head_idx) * Int64(4)
-                        )
-                        z_ptr = (
-                            rec_ptr
-                            + Int64(layout.k_zps_offset)
-                            + Int64(kv_head_idx) * Int64(layout.k_zp_bytes_per_head)
-                        )
-                        if const_expr(fmt == "i8"):
-                            zp_pack = ld_global_nc_u16(z_ptr)
-                        else:
-                            zp_pack = Uint32(ld_global_nc_u8(z_ptr))
-                    sc_pack = Uint32(cute.arch.shuffle_sync(sc_pack, group_leader))
-                    zp_pack = Uint32(cute.arch.shuffle_sync(zp_pack, group_leader))
-                    payload_head_off = Int64(layout.k_payload_offset) + Int64(kv_head_idx) * Int64(
-                        layout.k_head_payload_bytes
+                    self._widen_int_tile_row_to_smem(
+                        mCacheBytes,
+                        sparse_page_byte_base,
+                        entry_idx,
+                        token_stride_bytes,
+                        row_valid,
+                        row_idx,
+                        kv_head_idx,
+                        row_bytes,
+                        sStageBytes,
+                        stage_byte_offset,
+                        lane,
+                        lane_col,
+                        upcast_stride,
+                        fill_zero,
                     )
-                    for vec_iter in cutlass.range_constexpr((row_bytes + 127) // 128):
-                        vec_idx = Int32(lane_col + vec_iter * 8)
-                        dst_byte_idx = (
-                            stage_byte_offset
-                            + _permuted_offset_128b(row_idx, vec_idx, upcast_stride) * 16
-                        )
-                        b0, b1, b2, b3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                        if row_valid and (vec_idx * Int32(16) < row_bytes):
-                            sc_bits = (
-                                (sc_pack & Uint32(0xFFFF))
-                                if const_expr(vec_iter == 0)
-                                else (sc_pack >> Uint32(16))
-                            )
-                            s = cvt_f16_bits_to_f32(sc_bits)
-                            if const_expr(fmt == "i8"):
-                                zp = (
-                                    (zp_pack & Uint32(0xFF))
-                                    if const_expr(vec_iter == 0)
-                                    else ((zp_pack >> Uint32(8)) & Uint32(0xFF))
-                                )
-                                fmz = zp_to_magic_f32(zp)
-                                lo, hi = ld_global_nc_v2_u32(
-                                    rec_ptr + payload_head_off + Int64(vec_idx * 8)
-                                )
-                                b0, b1, b2, b3 = u8x8_asym_fmz_to_bf16x2x4(lo, hi, s, fmz)
-                            else:
-                                zp = (
-                                    (zp_pack & Uint32(15))
-                                    if const_expr(vec_iter == 0)
-                                    else ((zp_pack >> Uint32(4)) & Uint32(15))
-                                )
-                                fmz = zp_to_magic_f32(zp)
-                                word = ld_global_nc_u32(
-                                    rec_ptr + payload_head_off + Int64(vec_idx * 4)
-                                )
-                                b0, b1, b2, b3 = u4x8_asym_fmz_to_bf16x2x4(word, s, fmz)
-                        st_shared_v4_u32(
-                            shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
-                            b0,
-                            b1,
-                            b2,
-                            b3,
-                        )
                 else:
+                    row_byte_base = (
+                        sparse_page_byte_base
+                        + Int64(entry_idx) * Int64(token_stride_bytes)
+                    )
                     for vec_iter in cutlass.range_constexpr((row_bytes + 127) // 128):
                         vec_idx = Int32(lane_col + vec_iter * 8)
                         src_byte_idx = row_byte_base + vec_idx * 16
@@ -4602,61 +4988,80 @@ class PagedForwardKernel:
                 row_idx = Int32(
                     warp_linear_idx * 4 + lane_row + tile_iter * self.total_warps * 4
                 )
-                if const_expr(self.use_kv_repack):
-                    token_idx = Uint32(tile_token_base + row_idx)
-                    page_iter = token_idx >> Uint32(7)
-                    entry_idx = token_idx & Uint32(127)
-                else:
+                if const_expr(self.int_plane_layouts is not None):
                     token_idx = Int32(tile_token_base + row_idx)
-                    page_iter = (
-                        page_idx
-                        if const_expr(self.msa_block_sparse)
-                        else token_idx // page_size
-                    )
-                    entry_idx = (
-                        (
-                            tile_token_base
-                            - (tile_token_base // page_size) * page_size
-                        )
-                        + row_idx
-                        if const_expr(self.msa_block_sparse)
-                        else token_idx - page_iter * page_size
-                    )
-                page_id = mPageTable[request_idx, page_iter]
-                row_valid = row_idx < valid_rows
-                row_byte_base = (
-                    (
-                        Int64(Uint32(page_id)) * Int64(page_stride_bytes)
-                        + Int64(Uint32(entry_idx)) * Int64(token_stride_bytes)
-                        + Int64(Uint32(kv_head_idx)) * Int64(head_stride_bytes)
-                    )
-                    if const_expr(self.use_kv_repack)
-                    else (
-                        Int64(page_id) * Int64(page_stride_bytes)
-                        + Int64(entry_idx) * Int64(token_stride_bytes)
+                    page_iter = token_idx // page_size
+                    entry_idx = token_idx - page_iter * page_size
+                    row_valid = row_idx < valid_rows
+                    page_id = Int32(0)
+                    if row_valid:
+                        page_id = mPageTable[request_idx, page_iter]
+                        row_valid = page_id >= Int32(0)
+                    safe_page_id = cutlass.select_(row_valid, page_id, Int32(0))
+                    dense_page_byte_base = (
+                        Int64(safe_page_id) * Int64(page_stride_bytes)
                         + Int64(kv_head_idx) * Int64(head_stride_bytes)
                     )
-                )
-                for vec_iter in cutlass.range_constexpr((row_bytes + 127) // 128):
-                    vec_idx = Int32(lane_col + vec_iter * 8)
-                    src_byte_idx = row_byte_base + vec_idx * 16
-                    dst_byte_idx = (
-                        stage_byte_offset
-                        + _permuted_offset_128b(row_idx, vec_idx, upcast_stride) * 16
+                    self._widen_int_tile_row_to_smem(
+                        mCacheBytes,
+                        dense_page_byte_base,
+                        entry_idx,
+                        token_stride_bytes,
+                        row_valid,
+                        row_idx,
+                        kv_head_idx,
+                        row_bytes,
+                        sStageBytes,
+                        stage_byte_offset,
+                        lane,
+                        lane_col,
+                        upcast_stride,
+                        fill_zero,
                     )
-                    vec_valid = row_valid and (vec_idx * Int32(16) < row_bytes)
-                    if const_expr(fill_zero):
-                        _cp_async_load_128b_zfill(
-                            shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
-                            get_ptr_as_int64(mCacheBytes, src_byte_idx),
-                            cutlass.select_(vec_valid, Int32(16), Int32(0)),
-                        )
+                else:
+                    if const_expr(self.use_kv_repack):
+                        token_idx = Uint32(tile_token_base + row_idx)
+                        page_iter = token_idx >> Uint32(7)
+                        entry_idx = token_idx & Uint32(127)
                     else:
-                        _cp_async_load_128b_pred(
-                            shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
-                            get_ptr_as_int64(mCacheBytes, src_byte_idx),
-                            Int32(vec_valid),
+                        token_idx = Int32(tile_token_base + row_idx)
+                        page_iter = token_idx // page_size
+                        entry_idx = token_idx - page_iter * page_size
+                    page_id = mPageTable[request_idx, page_iter]
+                    row_valid = row_idx < valid_rows
+                    row_byte_base = (
+                        (
+                            Int64(Uint32(page_id)) * Int64(page_stride_bytes)
+                            + Int64(Uint32(entry_idx)) * Int64(token_stride_bytes)
+                            + Int64(Uint32(kv_head_idx)) * Int64(head_stride_bytes)
                         )
+                        if const_expr(self.use_kv_repack)
+                        else (
+                            Int64(page_id) * Int64(page_stride_bytes)
+                            + Int64(entry_idx) * Int64(token_stride_bytes)
+                            + Int64(kv_head_idx) * Int64(head_stride_bytes)
+                        )
+                    )
+                    for vec_iter in cutlass.range_constexpr((row_bytes + 127) // 128):
+                        vec_idx = Int32(lane_col + vec_iter * 8)
+                        src_byte_idx = row_byte_base + vec_idx * 16
+                        dst_byte_idx = (
+                            stage_byte_offset
+                            + _permuted_offset_128b(row_idx, vec_idx, upcast_stride) * 16
+                        )
+                        vec_valid = row_valid and (vec_idx * Int32(16) < row_bytes)
+                        if const_expr(fill_zero):
+                            _cp_async_load_128b_zfill(
+                                shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
+                                get_ptr_as_int64(mCacheBytes, src_byte_idx),
+                                cutlass.select_(vec_valid, Int32(16), Int32(0)),
+                            )
+                        else:
+                            _cp_async_load_128b_pred(
+                                shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
+                                get_ptr_as_int64(mCacheBytes, src_byte_idx),
+                                Int32(vec_valid),
+                            )
 
     @cute.jit
     def _async_copy_int_raw_warp_tile(
@@ -4683,7 +5088,9 @@ class PagedForwardKernel:
         page_byte_base = Int64(safe_page_id) * Int64(page_stride_bytes)
         page_row_base = (
             Int32(0)
-            if const_expr(not self.split_kv and self.stage_tile_rows == self.page_size)
+            if const_expr(
+                not self.split_kv and self.window_left < 0 and self.stage_tile_rows == self.page_size
+            )
             else tile_token_base - (tile_token_base // page_size) * page_size
         )
         fmt = layout.k_fmt if is_k else layout.v_fmt
@@ -4692,7 +5099,7 @@ class PagedForwardKernel:
         head_payload_off = Int64(payload_offset) + Int64(kv_head_idx) * Int64(head_bytes)
         token_stride_64 = Int64(token_stride_bytes)
         base_ptr_i64 = get_ptr_as_int64(mCacheBytes, Int64(0)) + page_byte_base + head_payload_off
-        if const_expr(fmt == "i4"):
+        if const_expr(fmt in ("i4", "i4m")):
             chunk = lane & Int32(3)
             lane_row = lane >> Int32(2)
             row0_idx = warp_kv_idx * Int32(16) + lane_row
@@ -4759,7 +5166,9 @@ class PagedForwardKernel:
             safe_page_id = cutlass.select_(page_valid, page_id, Int32(0))
             page_row_base = (
                 Int32(0)
-                if const_expr(not self.split_kv and self.stage_tile_rows == self.page_size)
+                if const_expr(
+                    not self.split_kv and self.window_left < 0 and self.stage_tile_rows == self.page_size
+                )
                 else tile_token_base - (tile_token_base // page_size) * page_size
             )
             row_idx = warp_kv_idx * Int32(16) + lane
@@ -4771,12 +5180,87 @@ class PagedForwardKernel:
             v_rec = cutlass.select_(row_valid, get_ptr_as_int64(mVBytes, v_off), Int64(-1))
             stage_int_head_meta_async(
                 k_rec, k_fallback_ptr, kv_head_idx, s_k_meta_addr + row_idx * Int32(meta_bytes),
-                k_layout, True, meta_bytes=meta_bytes,
+                k_layout, self.int_k_is_k, meta_bytes=meta_bytes,
             )
             stage_int_head_meta_async(
                 v_rec, v_fallback_ptr, kv_head_idx, s_v_meta_addr + row_idx * Int32(meta_bytes),
-                v_layout, True, meta_bytes=meta_bytes,
+                v_layout, self.int_v_is_k, meta_bytes=meta_bytes,
             )
+
+    @cute.jit
+    def _async_copy_int_raw_warp_hdr(
+        self,
+        mKBytes: cute.Tensor,
+        mVBytes: cute.Tensor,
+        page_id: Int32,
+        tile_token_base: Int32,
+        kv_head_idx: Int32,
+        k_page_stride_bytes,
+        k_token_stride_bytes,
+        v_page_stride_bytes,
+        v_token_stride_bytes,
+        s_k_hdr_stage_addr: Int32,
+        s_v_hdr_stage_addr: Int32,
+        k_fallback_ptr: Int64,
+        v_fallback_ptr: Int64,
+        lane: Int32,
+        warp_kv_idx: Int32,
+        valid_rows: Int32,
+    ):
+        """Stage per-warp 16-token BMS ``sealkv_i4`` header (64B nibbles + 4B scale word)."""
+        if const_expr(self.int_k_is_bms or self.int_v_is_bms):
+            page_size = Int32(self.page_size)
+            page_valid = page_id >= Int32(0)
+            safe_page_id = cutlass.select_(page_valid, page_id, Int32(0))
+            page_row_base = (
+                Int32(0)
+                if const_expr(
+                    not self.split_kv and self.window_left < 0 and self.stage_tile_rows == self.page_size
+                )
+                else tile_token_base - (tile_token_base // page_size) * page_size
+            )
+            block_valid = (warp_kv_idx * Int32(16) < valid_rows) and page_valid
+            block_idx = (page_row_base >> Int32(4)) + warp_kv_idx
+            if const_expr(self.int_k_is_bms):
+                k_hdr_off = (
+                    Int64(safe_page_id) * Int64(k_page_stride_bytes)
+                    + Int64(self.page_size) * Int64(k_token_stride_bytes)
+                    + Int64(block_idx) * Int64(self.int_k_hdr_total_bytes)
+                    + Int64(self.int_k_hdr_plane_off)
+                )
+                k_hdr_ptr = cutlass.select_(
+                    block_valid, get_ptr_as_int64(mKBytes, k_hdr_off), Int64(-1)
+                )
+                slot_addr = s_k_hdr_stage_addr + warp_kv_idx * Int32(80)
+                stage_sealkv_i4_head_async(
+                    k_hdr_ptr,
+                    k_fallback_ptr,
+                    kv_head_idx,
+                    slot_addr,
+                    slot_addr + Int32(64),
+                    self.int_k_hdr_plane,
+                    lane,
+                )
+            if const_expr(self.int_v_is_bms):
+                v_hdr_off = (
+                    Int64(safe_page_id) * Int64(v_page_stride_bytes)
+                    + Int64(self.page_size) * Int64(v_token_stride_bytes)
+                    + Int64(block_idx) * Int64(self.int_v_hdr_total_bytes)
+                    + Int64(self.int_v_hdr_plane_off)
+                )
+                v_hdr_ptr = cutlass.select_(
+                    block_valid, get_ptr_as_int64(mVBytes, v_hdr_off), Int64(-1)
+                )
+                slot_addr = s_v_hdr_stage_addr + warp_kv_idx * Int32(80)
+                stage_sealkv_i4_head_async(
+                    v_hdr_ptr,
+                    v_fallback_ptr,
+                    kv_head_idx,
+                    slot_addr,
+                    slot_addr + Int32(64),
+                    self.int_v_hdr_plane,
+                    lane,
+                )
 
     @cute.jit
     def _run_int_raw_decode_mainloop(
@@ -4803,6 +5287,8 @@ class PagedForwardKernel:
         s_v_raw_base: Int32,
         s_k_meta_base: Int32,
         s_v_meta_base: Int32,
+        s_k_hdr_base: Int32,
+        s_v_hdr_base: Int32,
         k_fallback_ptr: Int64,
         v_fallback_ptr: Int64,
         lane: Int32,
@@ -4818,13 +5304,14 @@ class PagedForwardKernel:
         p_frag: cute.Tensor,
         score_scale_log2: Float32,
     ):
-        """Multi-stage async SMEM raw K1 decode mainloop with SMEM Q + warp-local FMZ QK/PV MMA."""
+        """Multi-stage async SMEM raw K1/BMS decode mainloop with SMEM Q + warp-local FMZ QK/PV MMA."""
         k_layout = self.int_plane_layouts[0]
         v_layout = self.int_plane_layouts[1]
         meta_bytes: cutlass.Constexpr = self.int_raw_meta_bytes
-        k_raw_stage_bytes = Int32(self.stage_tile_rows * (64 if k_layout.k_fmt == "i4" else 128))
-        v_raw_stage_bytes = Int32(self.stage_tile_rows * (64 if v_layout.k_fmt == "i4" else 128))
+        k_raw_stage_bytes = Int32(self.stage_tile_rows * (64 if self.int_k_fmt in ("i4", "i4m") else 128))
+        v_raw_stage_bytes = Int32(self.stage_tile_rows * (64 if self.int_v_fmt in ("i4", "i4m") else 128))
         meta_stage_bytes = Int32(self.stage_tile_rows * meta_bytes)
+        hdr_stage_bytes = Int32(320)
         num_mma_d_vo = self.traits.num_mma_d_vo
 
         q_regs_int = None
@@ -4866,12 +5353,12 @@ class PagedForwardKernel:
             self._async_copy_int_raw_warp_tile(
                 mKBytes, page_id, prefetch_base, kv_head_idx, k_page_stride_bytes, k_token_stride_bytes,
                 s_k_raw_base + preload_stage_idx * k_raw_stage_bytes,
-                k_fallback_ptr, lane, warp_kv_idx, valid_rows, k_layout, True, use_bank_perm=True,
+                k_fallback_ptr, lane, warp_kv_idx, valid_rows, k_layout, self.int_k_is_k, use_bank_perm=True,
             )
             self._async_copy_int_raw_warp_tile(
                 mVBytes, page_id, prefetch_base, kv_head_idx, v_page_stride_bytes, v_token_stride_bytes,
                 s_v_raw_base + preload_stage_idx * v_raw_stage_bytes,
-                v_fallback_ptr, lane, warp_kv_idx, valid_rows, v_layout, True, use_bank_perm=False,
+                v_fallback_ptr, lane, warp_kv_idx, valid_rows, v_layout, self.int_v_is_k, use_bank_perm=False,
             )
             self._async_copy_int_raw_warp_meta(
                 mKBytes, mVBytes, page_id, prefetch_base, kv_head_idx,
@@ -4880,6 +5367,13 @@ class PagedForwardKernel:
                 s_v_meta_base + preload_stage_idx * meta_stage_bytes,
                 k_fallback_ptr, v_fallback_ptr, lane, warp_kv_idx, valid_rows,
                 k_layout, v_layout, meta_bytes=meta_bytes,
+            )
+            self._async_copy_int_raw_warp_hdr(
+                mKBytes, mVBytes, page_id, prefetch_base, kv_head_idx,
+                k_page_stride_bytes, k_token_stride_bytes, v_page_stride_bytes, v_token_stride_bytes,
+                s_k_hdr_base + preload_stage_idx * hdr_stage_bytes,
+                s_v_hdr_base + preload_stage_idx * hdr_stage_bytes,
+                k_fallback_ptr, v_fallback_ptr, lane, warp_kv_idx, valid_rows,
             )
             cute.arch.cp_async_commit_group()
             prefetch_base += Int32(self.stage_tile_rows)
@@ -4940,6 +5434,8 @@ class PagedForwardKernel:
                 k_layout,
                 q_regs_int=q_regs_int,
                 meta_bytes=meta_bytes,
+                s_k_hdr_addr=s_k_hdr_base + consume_stage_idx * hdr_stage_bytes,
+                k_hdr_plane=self.int_k_hdr_plane,
             )
 
             if warp_kv_base < tile_tokens:
@@ -4995,6 +5491,9 @@ class PagedForwardKernel:
                     warp_kv_idx,
                     v_layout,
                     meta_bytes=meta_bytes,
+                    v_is_k=self.int_v_is_k,
+                    s_v_hdr_addr=s_v_hdr_base + consume_stage_idx * hdr_stage_bytes,
+                    v_hdr_plane=self.int_v_hdr_plane,
                 )
 
             if next_tile_base < chunk_end:
@@ -5029,12 +5528,12 @@ class PagedForwardKernel:
                 self._async_copy_int_raw_warp_tile(
                     mKBytes, next_page_id, next_tile_base, kv_head_idx, k_page_stride_bytes, k_token_stride_bytes,
                     s_k_raw_base + consume_stage_idx * k_raw_stage_bytes,
-                    k_fallback_ptr, lane, warp_kv_idx, next_valid_rows, k_layout, True, use_bank_perm=True,
+                    k_fallback_ptr, lane, warp_kv_idx, next_valid_rows, k_layout, self.int_k_is_k, use_bank_perm=True,
                 )
                 self._async_copy_int_raw_warp_tile(
                     mVBytes, next_page_id, next_tile_base, kv_head_idx, v_page_stride_bytes, v_token_stride_bytes,
                     s_v_raw_base + consume_stage_idx * v_raw_stage_bytes,
-                    v_fallback_ptr, lane, warp_kv_idx, next_valid_rows, v_layout, True, use_bank_perm=False,
+                    v_fallback_ptr, lane, warp_kv_idx, next_valid_rows, v_layout, self.int_v_is_k, use_bank_perm=False,
                 )
                 self._async_copy_int_raw_warp_meta(
                     mKBytes, mVBytes, next_page_id, next_tile_base, kv_head_idx,
@@ -5043,6 +5542,13 @@ class PagedForwardKernel:
                     s_v_meta_base + consume_stage_idx * meta_stage_bytes,
                     k_fallback_ptr, v_fallback_ptr, lane, warp_kv_idx, next_valid_rows,
                     k_layout, v_layout, meta_bytes=meta_bytes,
+                )
+                self._async_copy_int_raw_warp_hdr(
+                    mKBytes, mVBytes, next_page_id, next_tile_base, kv_head_idx,
+                    k_page_stride_bytes, k_token_stride_bytes, v_page_stride_bytes, v_token_stride_bytes,
+                    s_k_hdr_base + consume_stage_idx * hdr_stage_bytes,
+                    s_v_hdr_base + consume_stage_idx * hdr_stage_bytes,
+                    k_fallback_ptr, v_fallback_ptr, lane, warp_kv_idx, next_valid_rows,
                 )
                 cute.arch.cp_async_commit_group()
                 prefetch_base += Int32(self.stage_tile_rows)
@@ -5564,7 +6070,7 @@ class PagedForwardKernel:
                 else tile_window_start
             )
             msa_q_row_idx = Int32(0)
-            msa_visible_len = Int32(0)
+            msa_visible_len = cache_len if const_expr(self.int_plane_layouts is not None) else Int32(0)
             msa_tile_first_token = Int32(0)
             msa_tile_token_count = Int32(0)
             msa_tile_max_visible_len = Int32(0)
@@ -5623,6 +6129,8 @@ class PagedForwardKernel:
         int_raw_v_base_addr = Int32(0)
         int_raw_k_meta_addr = Int32(0)
         int_raw_v_meta_addr = Int32(0)
+        int_raw_k_hdr_addr = Int32(0)
+        int_raw_v_hdr_addr = Int32(0)
         warp_linear_idx = warp_kv_idx * self.traits.num_warps_q + warp_q_idx
         tidx = lane + 32 * (warp_q_idx + self.traits.num_warps_q * warp_kv_idx)
 
@@ -5673,21 +6181,26 @@ class PagedForwardKernel:
                 sV = sQ
                 sVStageBytes = payload_u8
                 k_raw_stage_bytes = self.num_stages * stage_tile_rows * (
-                    64 if self.int_plane_layouts[0].k_fmt == "i4" else 128
+                    64 if self.int_k_fmt in ("i4", "i4m") else 128
                 )
                 v_raw_stage_bytes = self.num_stages * stage_tile_rows * (
-                    64 if self.int_plane_layouts[1].k_fmt == "i4" else 128
+                    64 if self.int_v_fmt in ("i4", "i4m") else 128
                 )
                 meta_total_bytes = self.num_stages * stage_tile_rows * self.int_raw_meta_bytes
+                k_hdr_total_smem = self.num_stages * 320 if self.int_k_is_bms else 0
                 k_raw_off = q_bytes
                 v_raw_off = k_raw_off + k_raw_stage_bytes
                 k_meta_off = v_raw_off + v_raw_stage_bytes
                 v_meta_off = k_meta_off + meta_total_bytes
+                k_hdr_off = v_meta_off + meta_total_bytes
+                v_hdr_off = k_hdr_off + k_hdr_total_smem
                 payload_base_addr = shared_ptr_to_u32(payload_u8.iterator)
                 int_raw_k_base_addr = payload_base_addr + Int32(k_raw_off)
                 int_raw_v_base_addr = payload_base_addr + Int32(v_raw_off)
                 int_raw_k_meta_addr = payload_base_addr + Int32(k_meta_off)
                 int_raw_v_meta_addr = payload_base_addr + Int32(v_meta_off)
+                int_raw_k_hdr_addr = payload_base_addr + Int32(k_hdr_off)
+                int_raw_v_hdr_addr = payload_base_addr + Int32(v_hdr_off)
             else:
                 sK = _make_payload_tensor(
                     payload_u8,
@@ -6663,6 +7176,8 @@ class PagedForwardKernel:
                 int_raw_v_base_addr,
                 int_raw_k_meta_addr,
                 int_raw_v_meta_addr,
+                int_raw_k_hdr_addr,
+                int_raw_v_hdr_addr,
                 get_ptr_as_int64(mKBytes, Int64(0)),
                 get_ptr_as_int64(mVBytes, Int64(0)),
                 lane,
@@ -8620,7 +9135,7 @@ class PagedForwardKernel:
                         sSyncMD[warp_kv_idx, packed_row_local, 1] = d_frag[
                             mma_q, row_slot
                         ]
-                    if const_expr(self.use_int_raw_decode and self.int_plane_layouts[1].k_fmt == "i4"):
+                    if const_expr(self.use_int_raw_decode and self.int_v_fmt in ("i4", "i4m")):
                         for p_idx in cutlass.range_constexpr(num_mma_d_vo // 2):
                             ev = p_idx * 2
                             od = p_idx * 2 + 1
