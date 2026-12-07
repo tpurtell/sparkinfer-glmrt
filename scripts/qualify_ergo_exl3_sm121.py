@@ -539,6 +539,8 @@ def run_oracle(ck, out_dir):
     res["checkpoint_tensor_sha256"] = dict(ck.hashes)
     run_pipeline(ck, progs, res, dev)
     (out_dir / "oracle.json").write_text(json.dumps(res, indent=1, default=str))
+    if res.get("partial_mismatch"):
+        raise QualFail(f"{len(res['partial_mismatch'])} expert_partial wire mismatches (see oracle.json)")
     log("ORACLE PASS")
     return res
 
@@ -583,6 +585,40 @@ def run_partial(progs, fmt, fc2, ids, T, dev, svh_dummy, emap):
     return out
 
 
+def wire_mismatch(fc2, wire, exp, fmt):
+    """Describe kernel-vs-independent wire differences per quantization group."""
+    w8, e8 = wire.reshape(-1, wire.shape[-1]).view(torch.uint8), exp.reshape(-1, exp.shape[-1]).view(torch.uint8)
+    src = fc2.reshape(-1, HIDDEN)
+    bad = torch.nonzero(w8 != e8)
+    groups = []
+    if fmt == "bf16":
+        for r, c in bad[:16].tolist():
+            v = src[r, c // 2]
+            groups.append(dict(route=r, col=c // 2, src_hex=hex(v.view(torch.int32).item()), src=float(v)))
+        return dict(bytes=int(bad.shape[0]), groups=groups)
+    g = 16 if fmt == "nvfp4" else 32
+    pay = HIDDEN // 2 if fmt == "nvfp4" else HIDDEN
+    seen = set()
+    for r, c in bad.tolist():
+        grp = (c * 2 // g) if (fmt == "nvfp4" and c < pay) else (c // g if c < pay else c - pay)
+        if (r, grp) in seen:
+            continue
+        seen.add((r, grp))
+        vals = src[r, grp * g:(grp + 1) * g]
+        if fmt == "nvfp4":
+            kb = w8[r, grp * 8:(grp + 1) * 8].tolist() + [w8[r, pay + grp].item()]
+            eb = e8[r, grp * 8:(grp + 1) * 8].tolist() + [e8[r, pay + grp].item()]
+        else:
+            kb = w8[r, grp * 32:(grp + 1) * 32].tolist() + [w8[r, pay + grp].item()]
+            eb = e8[r, grp * 32:(grp + 1) * 32].tolist() + [e8[r, pay + grp].item()]
+        groups.append(dict(route=r, group=grp, amax=float(vals.abs().max()),
+                           src_hex=[hex(v) for v in vals.view(torch.int32).tolist()],
+                           kernel=kb, expected=eb))
+        if len(groups) >= 16:
+            break
+    return dict(bytes=int(bad.shape[0]), groups=groups)
+
+
 def run_pipeline(ck, progs, res, dev):
     layer = PIPE_LAYER
     x, d = real_inputs(ck, layer)
@@ -619,8 +655,9 @@ def run_pipeline(ck, progs, res, dev):
                     exp = encode_wire_torch(fc2, fmt)
                     ok = bits_equal(wire, exp) if fmt == "bf16" else torch.equal(wire, exp)
                     if not ok:
-                        diff = (wire.view(torch.uint8) != exp.view(torch.uint8)).sum().item()
-                        raise QualFail(f"TP{world} T={T} r{rank} partial {fmt} != independent encoder ({diff} bytes)")
+                        mism = wire_mismatch(fc2, wire, exp, fmt)
+                        res.setdefault("partial_mismatch", []).append(dict(world=world, T=T, rank=rank, fmt=fmt, **mism))
+                        log(f"MISMATCH TP{world} T={T} r{rank} partial {fmt}: {mism['bytes']} bytes, groups {mism['groups'][:4]}")
                     sums[fmt] += decode_wire_torch(wire, fmt, HIDDEN).double()
                 if world == 6:
                     first_token.setdefault(rank, []).append(fc2[0].clone())
