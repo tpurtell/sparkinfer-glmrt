@@ -848,7 +848,9 @@ def run_probe():
     for fmt in FORMATS:
         prog = compile_expert_partial_aot(width=HIDDEN, topk=TOPK, format=fmt, rotated=False)
         T = 4
-        pad = (1 << 20) // 4
+        # PROBE_NO_PAD=1 (with caching off) puts fc2 at its own cudaMalloc start:
+        # a positive control that memcheck instruments these CuTe kernels.
+        pad = 0 if os.environ.get("PROBE_NO_PAD") else (1 << 20) // 4
         pool = torch.full((pad + T * TOPK * HIDDEN,), 3.0, dtype=torch.float32, device=dev)
         fc2 = pool[pad:].view(T, TOPK, HIDDEN)
         fc2.fill_(1.0)
