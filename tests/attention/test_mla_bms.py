@@ -198,3 +198,41 @@ def test_fold_physical_page_past_four_gib():
         table.fill_(high)
         prog.launch(q, cache, table, lengths, cu, output, lse, scratch, scalars=(1, 1, 1, 1))
         assert torch.equal(expected, output) and torch.equal(expected_lse, lse)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_spec_decode_invariance_and_frozen_resolution():
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.integration.cuteafd.kimi_mla import KimiMlaGeometry, compile_kimi_dense_mla_aot
+    from tests.integration.test_cuteafd_kimi_int_extend_range import _inputs
+
+    fmt = "i4:i8"
+    q_base, k1_cache, table, lengths, _ = _inputs(fmt, "control")
+    lay = k1.mla_record_layout("i4", "i8")
+    geom = KimiMlaGeometry(kv_cache=fmt)
+    stride = mla_bms_page_stride(64, lay.record_bytes)
+    pages = k1_cache.shape[0]
+    token_bytes = 64 * lay.record_bytes
+    pool = torch.zeros((pages, stride), device=q_base.device, dtype=torch.uint8)
+    pool[:, :token_bytes] = k1_cache.reshape(pages, -1)
+    for pid in table[0].tolist()[:3]:
+        c, r = k1.unpack_mla_record_torch(k1_cache[pid], lay)
+        rec, hdr, _ = _seal_oracle(c, r, lay)
+        pool[pid] = torch.cat((rec.flatten(), hdr.flatten()))
+    q64 = q_base.repeat(8, 1, 1)[:64].contiguous()
+    p_dec = compile_kimi_dense_mla_aot(geom, max_rows=1, max_context=256, mode="decode", bms=True)
+    p_ver = compile_kimi_dense_mla_aot(geom, max_rows=64, max_context=256, mode="verify", bms=True)
+    scratch = torch.empty(max(16, p_ver.scratch_bytes(64)["scratch"]), dtype=torch.uint8, device=q64.device)
+    ref_out = torch.empty((1, geom.heads, 512), dtype=torch.bfloat16, device=q64.device)
+    ref_lse = torch.empty((1, geom.heads), device=q64.device)
+    cu1 = torch.tensor([0, 1], dtype=torch.int32, device=q64.device)
+    p_dec.launch(q64[-1:], pool, table, lengths, cu1, ref_out, ref_lse, scratch,
+                 scalars=(1, 1, pages, p_dec.geometry["num_splits"]))
+    with kernel_resolution_guard("bms_spec_decode_invariance"):
+        for rows in (1, 2, 4, 8, 16, 32, 64):
+            cu = torch.tensor([0, rows], dtype=torch.int32, device=q64.device)
+            out = torch.empty((rows, geom.heads, 512), dtype=torch.bfloat16, device=q64.device)
+            lse = torch.empty((rows, geom.heads), device=q64.device)
+            p_ver.launch(q64[-rows:], pool, table, lengths, cu, out, lse, scratch,
+                         scalars=(rows, 1, pages, p_ver.geometry["num_splits"]))
+            assert torch.equal(out[-1:], ref_out) and torch.equal(lse[-1:], ref_lse)
