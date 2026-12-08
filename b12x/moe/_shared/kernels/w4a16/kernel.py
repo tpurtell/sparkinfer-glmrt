@@ -210,7 +210,24 @@ _TRELLIS256_W13_LAYOUTS = {"packed", "trellis_t256_proj"}
 # Native QSRT t256 tiles contain 256 tail-biting codes at one compile-time
 # bitrate. Their exact storage is [16*bits] int16 == [8*bits] uint32 per tile.
 _TRELLIS256_BITS = (2, 3, 4, 5, 6)
-_TRELLIS256_CODEBOOKS = {MCG, MUL1, SQG_E4M3, SQG_FP16, FITQ}
+_TRELLIS256_CODEBOOKS = {MCG, MUL1, SQG_E4M3, SQG_FP16}
+# FITQ tiles also decode here, but only the mixed Trellis driver binds their
+# per-column FP16 fitq_srow tables to the global-scale slots; the direct fused
+# APIs keep the scalar per-expert global scale, so they refuse FITQ.
+_FITQ_DIRECT_REFUSAL = (
+    "fitq routed experts run only through the mixed Trellis driver "
+    "(per-column fitq_srow row-scale ABI); the direct W4A16 APIs refuse it"
+)
+
+
+def _check_trellis256_codebook(codebook: str, mixed_fitq_row_scales: bool) -> None:
+    if codebook == FITQ and not mixed_fitq_row_scales:
+        raise ValueError(_FITQ_DIRECT_REFUSAL)
+    if codebook not in _TRELLIS256_CODEBOOKS | ({FITQ} if mixed_fitq_row_scales else set()):
+        raise ValueError(
+            "trellis_t256 codebook must be one of "
+            f"{sorted(_TRELLIS256_CODEBOOKS)}, got {codebook!r}"
+        )
 _TRELLIS256_DENSE_CODEBOOKS = {MCG, SQG_E4M3, SQG_FP16}
 _SQG_XOR_CHEB_T12_LUT_ENTRIES = 1 << 12
 _SQG_XOR_CHEB_T12_SMEM_REGION_BYTES = _SQG_XOR_CHEB_T12_LUT_ENTRIES
@@ -1070,6 +1087,7 @@ class W4A16GemmKernel:
         l2_evict_first_b: bool = False,
         l2_prefetch_k_tiles: int = 0,
         compile_sms: int | None = None,
+        mixed_fitq_row_scales: bool = False,
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
@@ -1088,11 +1106,7 @@ class W4A16GemmKernel:
             w13_layout = "packed"
             source_n_rotation = 0
         if weight_layout == "trellis_t256":
-            if trellis_codebook not in _TRELLIS256_CODEBOOKS:
-                raise ValueError(
-                    "trellis_t256 codebook must be one of "
-                    f"{sorted(_TRELLIS256_CODEBOOKS)}, got {trellis_codebook!r}"
-                )
+            _check_trellis256_codebook(trellis_codebook, mixed_fitq_row_scales)
             if trellis_bits not in _TRELLIS256_BITS:
                 raise ValueError(
                     "trellis_t256 bits must be one of "
@@ -6887,6 +6901,7 @@ class W4A16FusedMoeKernel:
         fc2_l2_prefetch_k_tiles: int = 0,
         phase_l2_prefetch: bool = False,
         workspace_sms: int | None = None,
+        mixed_fitq_row_scales: bool = False,
     ):
         activation = normalize_moe_activation(activation)
         is_gated = validate_activation(activation)
@@ -6983,11 +6998,7 @@ class W4A16FusedMoeKernel:
         self.trellis_bits = int(trellis_bits)
         self.trellis_codebook = str(trellis_codebook).lower()
         if self.weight_layout == "trellis_t256":
-            if self.trellis_codebook not in _TRELLIS256_CODEBOOKS:
-                raise ValueError(
-                    "trellis_t256 codebook must be one of "
-                    f"{sorted(_TRELLIS256_CODEBOOKS)}, got {self.trellis_codebook!r}"
-                )
+            _check_trellis256_codebook(self.trellis_codebook, mixed_fitq_row_scales)
         self.fc1_trellis_pair_kind = (
             None
             if fc1_trellis_pair_kind is None
@@ -7132,6 +7143,7 @@ class W4A16FusedMoeKernel:
             w13_layout=w13_layout,
             trellis_bits=self.trellis_bits,
             trellis_codebook=self.trellis_codebook,
+            mixed_fitq_row_scales=mixed_fitq_row_scales,
             trellis_pair_kind=self.fc1_trellis_pair_kind,
             trellis_rate_axis=(
                 "n" if self.fc1_trellis_pair_kind is not None else None
@@ -7169,6 +7181,7 @@ class W4A16FusedMoeKernel:
             w13_layout=("packed" if weight_layout == "trellis_t256" else w13_layout),
             trellis_bits=self.trellis_bits,
             trellis_codebook=self.trellis_codebook,
+            mixed_fitq_row_scales=mixed_fitq_row_scales,
             trellis_pair_kind=self.fc2_trellis_pair_kind,
             trellis_rate_axis=(
                 "k" if self.fc2_trellis_pair_kind is not None else None
@@ -11956,6 +11969,8 @@ def compile_w4a16_gemm(
     trellis_rate_axis: str | None = None,
     dense_route_fast_path: bool = False,
 ) -> W4A16GemmCompileResult:
+    if str(trellis_codebook).lower() == FITQ:
+        raise ValueError(_FITQ_DIRECT_REFUSAL)
     scale_format = _normalize_scale_format(scale_format)
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
     if torch.cuda.is_available():
@@ -12156,6 +12171,8 @@ def compile_w4a16_fused_moe(
     broadcast_suh: bool = False,
     _require_cached: bool = False,
 ) -> W4A16FusedMoeCompileResult:
+    if str(trellis_codebook).lower() == FITQ:
+        raise ValueError(_FITQ_DIRECT_REFUSAL)
     scale_format = _normalize_scale_format(scale_format)
     intermediate_rotation = bool(intermediate_rotation)
     full_rotation = bool(full_rotation)
@@ -14407,6 +14424,8 @@ def _compile_w4a16_gemm_launch(
     route_slots: int | None = None,
     force_tile_config: tuple[int, int] | None = None,
 ) -> _W4A16GemmLaunch:
+    if str(trellis_codebook).lower() == FITQ:
+        raise ValueError(_FITQ_DIRECT_REFUSAL)
     planner_weight_bits = (
         max(4, int(trellis_bits)) if weight_layout == "trellis_t256" else 4
     )
@@ -14943,6 +14962,8 @@ def run_w4a16_moe(
     route_pack_launches=None,
     stream: cuda.CUstream | None = None,
 ) -> torch.Tensor:
+    if str(getattr(prepared, "trellis_codebook", "")).lower() == FITQ:
+        raise ValueError(_FITQ_DIRECT_REFUSAL)
     activation = normalize_moe_activation(activation)
     is_gated = validate_activation(activation)
     swiglu_limit, swiglu_alpha, swiglu_beta = _normalize_activation_swiglu_params(

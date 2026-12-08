@@ -2718,6 +2718,7 @@ def compile_mixed_trellis(
             w13_layout="trellis_t256_proj",
             trellis_bits=bits,
             trellis_codebook=trellis_codebook,
+            mixed_fitq_row_scales=trellis_codebook == FITQ,
             intermediate_rotation=True,
             full_rotation=True,
             workspace_sms=workspace_sms,
