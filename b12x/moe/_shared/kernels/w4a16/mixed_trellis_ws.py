@@ -2981,6 +2981,9 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             and "nodecode" not in self.ws_exp
             and "nomma" not in self.ws_exp
         )
+        fitq_consts = ()
+        if cutlass.const_expr(gemm.fitq):
+            fitq_consts = fitq_lane_decode_consts(lane)
         b_col_off = (cw * Int32(2) * Int32(32) + lane) * Int32(4)
 
         b = Int32(0)
@@ -3049,7 +3052,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                     a_addr_q = a_row_base + pos * Int32(16)
                     self._ws_kloop_step(
                         gemm, bits, active, mb_count, chain, acc, a_addr_q, row_addr, lane,
-                        cw, lut_addr,
+                        cw, lut_addr, fitq_consts,
                     )
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
             _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
