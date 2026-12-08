@@ -155,6 +155,16 @@ def mla_bms_writer_scalars() -> tuple[Scalar, ...]:
     )
 
 
+def _validate_optional_staging_slot_stride(slot_stride: object) -> None:
+    """Validate optional persistent staging stride (0 disabled, or multiple of 8 >= 32768)."""
+    if isinstance(slot_stride, bool) or not isinstance(slot_stride, int):
+        raise ValueError(f"staging_slot_stride must be an int, got {slot_stride!r}")
+    if slot_stride == 0:
+        validate_staging_slot_stride(slot_stride)
+    else:
+        validate_staging_slot_stride(slot_stride, min_stride=MLA_BMS_STAGING_SLOT_ELEMS)
+
+
 def validate_mla_bms_writer_scalars(vals: Sequence[object]) -> None:
     """Host validator for fused MLA BMS writers (trailing ``staging_slot_stride``, ``launch_rows_stride``).
 
@@ -163,13 +173,7 @@ def validate_mla_bms_writer_scalars(vals: Sequence[object]) -> None:
     must be a multiple of 8 and at least ``64 * 512 == 32768`` BF16 elements (one full
     64-row staging slot) so adjacent persistent slots cannot overlap.
     """
-    slot_stride = vals[-2]
-    if isinstance(slot_stride, bool) or not isinstance(slot_stride, int):
-        raise ValueError(f"staging_slot_stride must be an int, got {slot_stride!r}")
-    if slot_stride == 0:
-        validate_staging_slot_stride(slot_stride)
-    else:
-        validate_staging_slot_stride(slot_stride, min_stride=MLA_BMS_STAGING_SLOT_ELEMS)
+    _validate_optional_staging_slot_stride(vals[-2])
     validate_launch_rows_stride(vals[-1], min_channels=MLA_BMS_CHANNELS)
 
 
@@ -195,6 +199,13 @@ def _validate_count(count: object) -> int:
     if count < 0:
         raise ValueError(f"count must be non-negative, got {count}")
     return count
+
+
+def _validate_open_write_scalars(scalars: Sequence[object]) -> None:
+    staging_slot_stride, num_pages, rows = scalars
+    _validate_count(rows)
+    _validate_optional_staging_slot_stride(staging_slot_stride)
+    validate_num_pages(num_pages)
 
 
 def _validate_staging_seal_scalars(scalars: Sequence[object]) -> None:
@@ -279,7 +290,7 @@ def compile_mla_bms_seal_aot(
             Scalar(
                 "staging_slot_stride",
                 "int64",
-                "BF16 elements between source slots (non-negative multiple of 8)",
+                "BF16 elements between source slots (multiple of 8 >= 32768 when count > 0; 0 allowed only when count == 0)",
             ),
             Scalar("num_pages", "int64", "cache pool page count (bounds check: 0 <= page_id < num_pages)"),
             Scalar("count"),
@@ -402,14 +413,14 @@ def compile_mla_bms_open_write_aot(
             Scalar(
                 "staging_slot_stride",
                 "int64",
-                "BF16 elements between staging slots (non-negative multiple of 8)",
+                "BF16 elements between staging slots (0 when staging disabled with staging_slots < 0, or multiple of 8 >= 32768)",
             ),
             Scalar("num_pages", "int64", "cache pool page count (bounds check: 0 <= slot // 64 < num_pages)"),
             Scalar("rows"),
         ),
         key=("sealkv_i4_v2_shared426", "open_write", rope_fmt),
         geometry=_mla_bms_geometry(layout, page_layout, "open_write"),
-        validate_scalars=_validate_staging_seal_scalars,
+        validate_scalars=_validate_open_write_scalars,
     )
 
 

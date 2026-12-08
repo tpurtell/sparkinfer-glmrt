@@ -219,10 +219,11 @@ def test_kimi_bms_geometry_and_fail_closed():
 
 
 def test_kimi_bms_host_validate_scalars(monkeypatch):
-    from b12x.integration.cuteafd import kimi_mla, kimi_split
+    from b12x.integration.cuteafd import kimi_mla, kimi_split, mla_bms
 
     monkeypatch.setattr(kimi_mla, "compile_program", lambda launch, **kw: kw)
     monkeypatch.setattr(kimi_split, "compile_program", lambda launch, **kw: kw)
+    monkeypatch.setattr(mla_bms, "compile_program", lambda launch, **kw: kw)
 
     for kv_cache in ("i4m:bf16", "i4m:i8"):
         g = kimi_mla.KimiMlaGeometry(kv_cache=kv_cache)
@@ -271,6 +272,35 @@ def test_kimi_bms_host_validate_scalars(monkeypatch):
             vc((1024, -1))
         with pytest.raises(ValueError):
             vc((1024, True))
+
+    # Shared open_write vs staging sealer host validators (Review #1207):
+    # - open_write allows staging_slot_stride == 0 for nonzero rows (staging disabled via staging_slots < 0),
+    #   while requiring full 64x512=32768-element 8-aligned stride whenever positive.
+    # - staging sealer requires full 32768-element stride whenever count > 0 (0 allowed only for count == 0).
+    for rope_fmt in ("bf16", "i8", None):
+        ow = mla_bms.compile_mla_bms_open_write_aot(rope_fmt=rope_fmt)
+        vow = ow["validate_scalars"]
+        assert vow is not None
+        for ok in ((0, 0, 0), (0, 16, 8), (64 * 512, 16, 8), (64 * 512 + 8, 16, 8)):
+            vow(ok)
+        for bad_ss in (-8, -1, 1, 8, 512, 4096, 64 * 512 - 8, 64 * 512 + 1, True, False):
+            with pytest.raises(ValueError):
+                vow((bad_ss, 16, 8))
+        for bad_args in ((0, -1, 8), (0, 16, -1), (0, 16, True)):
+            with pytest.raises(ValueError):
+                vow(bad_args)
+
+        seal = mla_bms.compile_mla_bms_seal_aot(rope_fmt=rope_fmt)
+        vs = seal["validate_scalars"]
+        assert vs is not None
+        for ok in ((0, 0, 0), (0, 16, 0), (64 * 512, 16, 4), (64 * 512 + 8, 16, 4)):
+            vs(ok)
+        for bad_ss in (0, -8, -1, 1, 8, 512, 4096, 64 * 512 - 8, 64 * 512 + 1, True, False):
+            with pytest.raises(ValueError):
+                vs((bad_ss, 16, 4))
+        for bad_args in ((64 * 512, -1, 4), (64 * 512, 16, -1), (64 * 512, 16, True)):
+            with pytest.raises(ValueError):
+                vs(bad_args)
 
 
 def test_kimi_bms_inventory_opt_in_default_empty():
