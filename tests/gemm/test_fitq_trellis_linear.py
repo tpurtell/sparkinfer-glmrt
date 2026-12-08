@@ -31,12 +31,17 @@ def _fragments(raw, codebook, k, n, side):
 class Weight:
     """One random FITQ operand: tiles, row scales, and the oracle's rotated weight."""
 
-    def __init__(self, rng, k, n, side, codebook):
+    def __init__(self, rng, k, n, side, codebook, lane=False):
         bits = ref.BITS[codebook]
         self.raw = rng.integers(0, 256, k * n * bits // 8, dtype=np.uint8)
         self.srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=torch.float16)
         tail = np.frombuffer(self.srow.numpy().tobytes(), dtype=np.uint8)
-        self.payload = torch.tensor(np.concatenate([self.raw, tail]), dtype=torch.uint8, device="cuda")
+        stored = self.raw
+        if lane == "packed":
+            from b12x.gemm.trellis_linear._fitq import fitq_lane_pack
+            stored = fitq_lane_pack(self.raw, k, n, codebook, side)
+            assert sorted(stored.tolist()) == sorted(self.raw.tolist())
+        self.payload = torch.tensor(np.concatenate([stored, tail]), dtype=torch.uint8, device="cuda")
         self.fragments = _fragments(self.raw, codebook, k, n, side)
         self.scale = ref.engine_scale(self.srow, codebook)
 
@@ -50,7 +55,7 @@ class Case:
         from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
         rng = np.random.default_rng(444)
         self.k, self.n, self.live = k, n, live_rows
-        self.w = Weight(rng, k, n, side, codebook)
+        self.w = Weight(rng, k, n, side, codebook, lane)
         dtype = torch.bfloat16 if input_dtype == "bf16" else torch.float16
         self.x = torch.tensor(rng.normal(0, .1, (rows, k)), device="cuda", dtype=dtype)
         self.other_x = torch.tensor(rng.normal(0, .1, (rows, k)), device="cuda", dtype=dtype)
@@ -185,7 +190,7 @@ def test_lane_owned_tile_fragments_bitwise_equal_reference(codebook):
 @pytest.mark.parametrize("codebook", CODEBOOKS)
 @pytest.mark.parametrize("side", [1, 2])
 @pytest.mark.parametrize("input_dtype", ["f16", "bf16"])
-@pytest.mark.parametrize("lane", [False, True])
+@pytest.mark.parametrize("lane", [False, "tiles", "packed"])
 def test_gemm_rows_of_decoded_weight_bitwise(codebook, side, input_dtype, lane):
     """One-hot inputs read weight rows back: fragment * (srow * unit / 2), one FP32 product."""
     c = Case(codebook, side=side, input_dtype=input_dtype, rows=256, block_scales=False, lane=lane)
@@ -203,7 +208,7 @@ def test_gemm_rows_of_decoded_weight_bitwise(codebook, side, input_dtype, lane):
 @pytest.mark.parametrize("codebook", CODEBOOKS)
 @pytest.mark.parametrize("side", [1, 2])
 @pytest.mark.parametrize("input_dtype", ["f16", "bf16"])
-@pytest.mark.parametrize("lane", [False, True])
+@pytest.mark.parametrize("lane", [False, "tiles", "packed"])
 def test_accuracy_rows_and_cta_invariance(codebook, side, input_dtype, lane):
     c = Case(codebook, side=side, input_dtype=input_dtype, lane=lane)
     c.launch(64, rotation=0)
@@ -237,7 +242,7 @@ def test_accuracy_rows_and_cta_invariance(codebook, side, input_dtype, lane):
 
 
 @pytest.mark.parametrize("codebook", CODEBOOKS)
-@pytest.mark.parametrize("lane", [False, True])
+@pytest.mark.parametrize("lane", [False, "tiles", "packed"])
 def test_graph_replay_and_invalid_launch(codebook, lane):
     c = Case(codebook, k=1152, n=128, rows=256, lane=lane)
     for graph_rows in (17, 200):
@@ -261,7 +266,7 @@ def test_graph_replay_and_invalid_launch(codebook, lane):
 
 @pytest.mark.parametrize("codebook", CODEBOOKS)
 @pytest.mark.parametrize("side", [1, 2])
-@pytest.mark.parametrize("lane", [False, True])
+@pytest.mark.parametrize("lane", [False, "tiles", "packed"])
 def test_live_rows_match_exact_rows_and_leave_padding(codebook, side, lane):
     exact = Case(codebook, side=side, rows=64, lane=lane)
     live = Case(codebook, side=side, rows=64, live_rows=True, lane=lane)

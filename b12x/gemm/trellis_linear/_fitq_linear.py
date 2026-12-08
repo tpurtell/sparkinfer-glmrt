@@ -62,8 +62,9 @@ class FitqTrellisLinear(NativeTrellisLinear):
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
         # Opt-in decode route: its FP32 summation order differs from the other FITQ routes
         # (grouped, fused K8, prefill), so a program selects it for all its decode rows.
-        self.lane_decode = bool(g.get("fitq_lane"))
-        if self.lane_decode and g.get("groups", 1) != 1:
+        # "tiles" reads the native payload; "packed" reads fitq_lane_pack's load order.
+        self.lane_decode = g.get("fitq_lane") or None
+        if self.lane_decode is not None and g.get("groups", 1) != 1:
             raise ValueError("fitq_lane has no grouped route")
 
     @cute.jit
@@ -74,7 +75,10 @@ class FitqTrellisLinear(NativeTrellisLinear):
         if cutlass.const_expr(live_rows_ptr is not None and self.live_unsupported is not None):
             raise ValueError(f"NativeTrellisLinear live_rows_ptr: {self.live_unsupported}")
         if rows > Int32(0) and rows <= Int32(self.max_rows) and rotation_id >= Int32(0) and rotation_id < Int32(self.rotations) and cta_limit > Int32(0):
-            if cutlass.const_expr(self.wide_prefill is not None):
+            if cutlass.const_expr(self.lane_decode == "packed"):
+                # Only the lane kernel reads the packed load order: it serves every row count.
+                self._lane_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr)
+            elif cutlass.const_expr(self.wide_prefill is not None):
                 # BF16 programs above 64 rows: the wide prefill kernels of the MCG/MUL1 routes.
                 if rows > Int32(64):
                     self._generic_call(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
@@ -106,7 +110,7 @@ class FitqTrellisLinear(NativeTrellisLinear):
                      scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
                      rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
                      live_rows_ptr: cute.Pointer | None = None):
-        if cutlass.const_expr(self.lane_decode):
+        if cutlass.const_expr(self.lane_decode is not None):
             self._lane_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr)
         else:
             self._fitq_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
@@ -183,10 +187,16 @@ class FitqTrellisLinear(NativeTrellisLinear):
                     tile = nb * Int32(self.k // 16 * 8) + k_tile * Int32(8) + nu
                     if cutlass.const_expr(self.input_units):
                         tile = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + (chunk * Int32(4) + t) * Int32(8) + nu
-                    base = payload.iterator.toint() + tile.to(Int64) * Int64(4 * words_per_tile)
                     words = []
-                    for piece in cutlass.range_constexpr(words_per_tile // 4):
-                        words.extend(ld_global_nc_v4_u32_l2hint(base + Int64(16 * piece), policy))
+                    if cutlass.const_expr(self.lane_decode == "packed"):
+                        # Warp tile in load order: piece p of this lane's tile at (32 p + lane) * 16.
+                        base = payload.iterator.toint() + (tile - nu - t * Int32(8)).to(Int64) * Int64(4 * words_per_tile) + lane.to(Int64) * Int64(16)
+                        for piece in cutlass.range_constexpr(words_per_tile // 4):
+                            words.extend(ld_global_nc_v4_u32_l2hint(base + Int64(512 * piece), policy, no_allocate=True))
+                    else:
+                        base = payload.iterator.toint() + tile.to(Int64) * Int64(4 * words_per_tile)
+                        for piece in cutlass.range_constexpr(words_per_tile // 4):
+                            words.extend(ld_global_nc_v4_u32_l2hint(base + Int64(16 * piece), policy))
                     a = cute.make_rmem_tensor((4, 4), Uint32)
                     a.fill(Uint32(0))
                     k_col = k_tile * Int32(16)
@@ -309,7 +319,9 @@ class FitqTrellisLinear(NativeTrellisLinear):
     @property
     def exact_row_cap(self):
         """Rows that share one arithmetic: the lane route below the wide prefill kernels."""
-        if self.lane_decode and self.wide_prefill is not None:
+        if self.lane_decode == "packed":
+            return self.max_rows
+        if self.lane_decode is not None and self.wide_prefill is not None:
             return 64
         return super().exact_row_cap
 

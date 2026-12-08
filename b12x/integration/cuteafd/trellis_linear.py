@@ -164,7 +164,7 @@ def compile_trellis_linear_aot(*, input_features, output_features, bits=4,
                                codebook="e4m3", sharded_side=1,
                                rotation_count=4, max_rows=4096, groups=1, input_dtype="f16",
                                compact_head_shard=False, live_rows: bool = False,
-                               fitq_lane: bool = False):
+                               fitq_lane: bool | str = False):
     g = geometry(input_features, output_features, bits=bits, codebook=codebook,
                  sharded_side=sharded_side, rotation_count=rotation_count,
                  max_rows=max_rows, groups=groups, input_dtype=input_dtype,
@@ -173,7 +173,9 @@ def compile_trellis_linear_aot(*, input_features, output_features, bits=4,
         # FITQ lane-owned-tile decode route (see ``_fitq_linear``); absent from other geometries.
         if codebook not in FITQ_BITS or groups != 1:
             raise ValueError("fitq_lane requires an ungrouped fitq codebook")
-        g = {**g, "fitq_lane": True}
+        if fitq_lane not in (True, "tiles", "packed"):
+            raise ValueError("fitq_lane is 'tiles' (native payload) or 'packed' (fitq_lane_pack order)")
+        g = {**g, "fitq_lane": "tiles" if fitq_lane is True else fitq_lane}
     if live_rows:
         from b12x.gemm.trellis_linear._native import live_rows_unsupported
         reason = live_rows_unsupported(g)

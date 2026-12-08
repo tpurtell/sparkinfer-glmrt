@@ -145,6 +145,27 @@ def fitq_lane_tile_words(kind: str) -> int:
     return 8 * FITQ_BITS[kind]
 
 
+def fitq_lane_pack(tiles, input_features: int, output_features: int, kind: str, sharded_side: int):
+    """Tile bytes of a native payload in the ``fitq_lane="packed"`` load order.
+
+    A pure byte permutation inside each warp tile (32 consecutive tiles: 128
+    outputs x 64 inputs): 16-byte piece ``p`` of the tile lane ``l`` owns moves
+    to ``(32*p + l) * 16``, so each of the lane kernel's load instructions reads
+    512 contiguous bytes (the TensorFold FITQ load order). ``tiles`` is the
+    payload without its row-scale tail, as a NumPy ``uint8`` array.
+    """
+    pieces = FITQ_BITS[kind] * 2
+    if sharded_side == 1:
+        lead = (output_features // 128, input_features // 64)
+    else:
+        lead = (input_features // 128, output_features // 128, 2)
+    # Native order inside a warp tile: input tile t (4), output tile nu (8); lane = 4*nu + t.
+    view = tiles.reshape(*lead, 4, 8, pieces, 16)
+    axes = tuple(range(len(lead)))
+    n = len(lead)
+    return view.transpose(*axes, n + 2, n + 1, n, n + 3).reshape(-1).copy()
+
+
 def fitq_lane_step_words(step: int, kind: str):
     """Tile word indices ``(coarse, previous coarse, fine)`` of trellis step ``step``."""
     group, phase = step >> 2, step & 3
