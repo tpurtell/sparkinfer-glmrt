@@ -136,3 +136,17 @@ def st_shared_v2_u32_a8(addr, a, b, *, loc=None, ip=None):
         has_side_effects=True, is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
     )
+
+
+@dsl_user_op
+def dp4a_s8_ones(u, acc, *, loc=None, ip=None) -> Int32:
+    """Exact signed sum of 4 int8 bytes in ``u`` added to ``acc`` (1 SASS IDP instruction)."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [Uint32(u).ir_value(loc=loc, ip=ip), Int32(acc).ir_value(loc=loc, ip=ip)],
+            "dp4a.s32.s32 $0, $1, 0x01010101, $2;",
+            "=r,r,r",
+            loc=loc, ip=ip,
+        )
+    )

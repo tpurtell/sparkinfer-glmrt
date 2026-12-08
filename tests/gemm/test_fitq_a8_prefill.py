@@ -190,3 +190,84 @@ def test_fitq_a8_gaussian_accuracy_and_graph_replay(codebook: str):
     g.replay()
     torch.cuda.synchronize()
     assert torch.equal(graph_out, output)
+
+
+def _had128_cpu_double(x: torch.Tensor) -> torch.Tensor:
+    """Exact orthonormal H128 along the last dimension in FP64."""
+    h = np.array([[1.0]], dtype=np.float64)
+    for _ in range(7):
+        h = np.block([[h, h], [h, -h]])
+    h = torch.from_numpy(h / np.sqrt(128.0))
+    orig = x.shape
+    return (x.reshape(-1, 128).double() @ h).reshape(orig)
+
+
+@pytest.mark.parametrize("codebook", CODEBOOKS)
+@pytest.mark.parametrize("k,n,side", [(1024, 1536, 1), (1024, 512, 2)])
+def test_fitq_h128_a8_fused_and_prequant_match_oracle_and_graph(codebook: str, k: int, n: int, side: int):
+    """Fused H128+A8 and split ingress+prequant match bit-identically, meet accuracy bounds, and graph-replay."""
+    from b12x.integration.cuteafd.trellis_linear import (
+        compile_trellis_input_a8_aot,
+        compile_trellis_linear_a8_prequant_aot,
+        compile_trellis_linear_h128_a8_aot,
+    )
+
+    max_rows = 512
+    rng = np.random.default_rng(4477 + k + n + side)
+    w = _FitqWeight(rng, k, n, side, codebook)
+    x_raw = torch.tensor(rng.normal(0.0, 0.25, (max_rows, k)), dtype=torch.bfloat16, device="cuda")
+    suh = torch.tensor(rng.choice([-1.0, 1.0], k).astype(np.float16), dtype=torch.float16, device="cuda")
+
+    fused = compile_trellis_linear_h128_a8_aot(
+        input_features=k, output_features=n, bits=ref.BITS[codebook], codebook=codebook,
+        sharded_side=side, max_rows=max_rows, input_dtype="bf16",
+    )
+    ingress = compile_trellis_input_a8_aot(
+        features=k, codebook=codebook, max_rows=max_rows,
+    )
+    preq = compile_trellis_linear_a8_prequant_aot(
+        input_features=k, output_features=n, bits=ref.BITS[codebook], codebook=codebook,
+        sharded_side=side, max_rows=max_rows, input_dtype="bf16",
+    )
+
+    scratch_fused = torch.empty(fused.scratch["scratch"](max_rows), dtype=torch.uint8, device="cuda")
+    scratch_ing = torch.empty(ingress.scratch["scratch"](max_rows), dtype=torch.uint8, device="cuda")
+    out_fused = torch.empty((max_rows, n), dtype=torch.float32, device="cuda")
+    out_preq = torch.empty((max_rows, n), dtype=torch.float32, device="cuda")
+    cta_limit = torch.cuda.get_device_properties(0).multi_processor_count * 4
+
+    x_rot_exact = _had128_cpu_double(x_raw.cpu().double() * suh.cpu().double()[None, :])
+    ref_w = w.exact()
+
+    for rows in (130, 512):
+        out_fused.fill_(float("nan"))
+        out_preq.fill_(float("nan"))
+        fused.launch(x_raw, suh, w.payload, scratch_fused, out_fused[:rows].flatten(), scalars=(rows, cta_limit))
+        ingress.launch(x_raw, suh, scratch_ing, scalars=(rows, cta_limit))
+        preq.launch(w.payload, scratch_ing, out_preq[:rows].flatten(), scalars=(rows, cta_limit))
+        torch.cuda.synchronize()
+
+        assert torch.equal(out_fused[:rows].view(torch.int32), out_preq[:rows].view(torch.int32))
+        got = out_fused[:rows].cpu()
+        expected = (x_rot_exact[:rows] @ ref_w).float()
+        assert torch.isfinite(got).all()
+        rel_l2 = float(torch.linalg.norm(got - expected) / torch.linalg.norm(expected))
+        cos = float(torch.nn.functional.cosine_similarity(got.flatten(), expected.flatten(), dim=0))
+        scale_t = float(expected.std().clamp_min(1e-6))
+        p = torch.softmax(expected / scale_t, dim=-1)
+        q = torch.softmax(got / scale_t, dim=-1)
+        kl = float((p * (torch.log(p.clamp_min(1e-12)) - torch.log(q.clamp_min(1e-12)))).sum(dim=-1).mean())
+        assert rel_l2 < 8e-3, f"{codebook} fused rows={rows}: rel_l2={rel_l2}"
+        assert cos > 0.99995, f"{codebook} fused rows={rows}: cos={cos}"
+        assert kl < 1e-3, f"{codebook} fused rows={rows}: kl={kl}"
+
+    # Zero-allocation CUDA graph capture and replay
+    g_out = torch.full((max_rows, n), -999.0, dtype=torch.float32, device="cuda")
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        fused.launch(x_raw, suh, w.payload, scratch_fused, g_out.flatten(), scalars=(max_rows, cta_limit))
+    g_out.fill_(-999.0)
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(g_out, out_fused)
+
