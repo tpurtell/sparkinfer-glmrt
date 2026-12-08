@@ -388,15 +388,18 @@ class Bf16PrefillKernel:
         )
         cute.arch.sync_threads()
         if const_expr(live_rows_ptr is not None):
-            # Resolved after the CTA prologue (descriptor prefetch, scales, barrier init),
-            # which overlaps the header load, and before any TMA load is issued. The exit
-            # is CTA-uniform.
-            live_tokens = resolve_live_rows(raw_live, num_tokens)
-            if const_expr(live_rows_min is not None):
-                if live_tokens < live_rows_min:
+            # The first M tile does not wait for the header here: a bucketed step has a
+            # live row in it, so it runs its mainloop while the load is in flight and masks
+            # its stores by the live count at the epilogue (none if the count is 0). A later
+            # M tile resolves the count after the CTA prologue, before any TMA load, and
+            # leaves (CTA-uniform) if it holds no live row.
+            if m_tile > Int32(0):
+                early_live = resolve_live_rows(raw_live, num_tokens)
+                if const_expr(live_rows_min is not None):
+                    if early_live < live_rows_min:
+                        exit_thread()
+                if m_tile * Int32(self.tile_m) >= early_live:
                     exit_thread()
-            if m_tile * Int32(self.tile_m) >= live_tokens:
-                exit_thread()
 
         gA = cute.local_tile(
             source,
@@ -559,6 +562,13 @@ class Bf16PrefillKernel:
             coordinates = thr_mma.partition_C(
                 cute.make_identity_tensor((self.tile_m, self.tile_n))
             )
+            store_rows = live_tokens
+            if const_expr(live_rows_ptr is not None):
+                # Resolved at the first store: rows past the live count (and every row when
+                # the count is under live_rows_min, where the grid would leave) store nothing.
+                store_rows = resolve_live_rows(raw_live, num_tokens)
+                if const_expr(live_rows_min is not None):
+                    store_rows = cutlass.select_(store_rows < live_rows_min, Int32(0), store_rows)
             if const_expr(output.element_type == cutlass.BFloat16 and self.n % 2 == 0):
                 # Accumulator pairs (2i, 2i + 1) are adjacent columns of one
                 # row: one packed BF16x2 store each (the same RN conversion).
@@ -567,7 +577,7 @@ class Bf16PrefillKernel:
                     coord = coordinates[2 * pair]
                     token = m_tile * Int32(self.tile_m) + coord[0]
                     column = n_tile * Int32(self.tile_n) + coord[1]
-                    if token < live_tokens and column < Int32(self.n):
+                    if token < store_rows and column < Int32(self.n):
                         at = Int64(cute.crd2idx((Int64(token), Int64(column)), output.layout)) * Int64(2)
                         a, b = acc[2 * pair], acc[2 * pair + 1]
                         if const_expr(channel_scales is not None):
@@ -579,7 +589,7 @@ class Bf16PrefillKernel:
                     coord = coordinates[index]
                     token = m_tile * Int32(self.tile_m) + coord[0]
                     column = n_tile * Int32(self.tile_n) + coord[1]
-                    if token < live_tokens and column < Int32(self.n):
+                    if token < store_rows and column < Int32(self.n):
                         value = acc[index]
                         if const_expr(channel_scales is not None):
                             value = value * s_scales[coord[1]]
