@@ -186,7 +186,7 @@ class FitqTrellisLinear(NativeTrellisLinear):
                     base = payload.iterator.toint() + tile.to(Int64) * Int64(4 * words_per_tile)
                     words = []
                     for piece in cutlass.range_constexpr(words_per_tile // 4):
-                        words.extend(ld_global_nc_v4_u32_l2hint(base + Int64(16 * piece), policy, no_allocate=True))
+                        words.extend(ld_global_nc_v4_u32_l2hint(base + Int64(16 * piece), policy))
                     a = cute.make_rmem_tensor((4, 4), Uint32)
                     a.fill(Uint32(0))
                     k_col = k_tile * Int32(16)
