@@ -38,6 +38,7 @@ from b12x.attention._shared.gqa_int_cache import (
     store_int_head_strided32,
     zero_record_pad,
 )
+from b12x.attention._shared.gqa_bms_rht128 import rht_bms_head_strided32
 from b12x.attention._shared.kv_int_quant import (
     KV_BMS_PAGE_VERSION,
     KV_BMS_SEAL_ROWS,
@@ -1213,7 +1214,8 @@ class _QkvPostCore:
                    slots: cute.Pointer, query: cute.Pointer, cache: cute.Pointer,
                    gate: cute.Pointer, staging: cute.Pointer, staging_slots: cute.Pointer,
                    launch_rows: cute.Pointer, staging_slot_stride: Int64, launch_rows_stride: Int64,
-                   rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+                   rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None,
+                   rht_k_signs: cute.Pointer | None = None, rht_v_signs: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
         raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
@@ -1239,6 +1241,10 @@ class _QkvPostCore:
                 src_t, row_base + h * Int64(128), _view(q_weight),
                 cos_t, sin_t, pos, lane, vals,
             )
+            if cutlass.const_expr(rht_k_signs is not None):
+                rht_bms_head_strided32(vals, Int64(rht_k_signs.toint()), lane, 128)
+                for j in cutlass.range_constexpr(4):
+                    vals[j] = _bf16(vals[j])
             query_t = _view(query)
             dst_base = (row * Int64(self.heads) + h) * Int64(128)
             for j in cutlass.range_constexpr(4):
@@ -1260,6 +1266,14 @@ class _QkvPostCore:
                 v_base = row_base + Int64(self.v_offset) + kh64 * Int64(128)
                 for j in cutlass.range_constexpr(4):
                     v_vals[j] = Float32(src_t[v_base + Int64(j * 32) + Int64(lane)])
+                if cutlass.const_expr(rht_k_signs is not None):
+                    rht_bms_head_strided32(k_vals, Int64(rht_k_signs.toint()), lane, 128)
+                    for j in cutlass.range_constexpr(4):
+                        k_vals[j] = _bf16(k_vals[j])
+                if cutlass.const_expr(rht_v_signs is not None):
+                    rht_bms_head_strided32(v_vals, Int64(rht_v_signs.toint()), lane, 128)
+                    for j in cutlass.range_constexpr(4):
+                        v_vals[j] = _bf16(v_vals[j])
                 page_id = slot // Int64(KV_BMS_SEAL_ROWS)
                 in_page = slot - page_id * Int64(KV_BMS_SEAL_ROWS)
                 page_base = Int64(cache.toint()) + page_id * Int64(self.page_stride_bytes)
