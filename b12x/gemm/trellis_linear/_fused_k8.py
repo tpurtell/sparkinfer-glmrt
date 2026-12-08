@@ -53,6 +53,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.intrinsics import (
     bf16_mma_m16n8k16_f32,
     f16x2_to_f32x2,
+    ld_global_nc_u32,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
     ld_shared_u32,
@@ -121,8 +122,10 @@ class FusedK8TrellisDecode:
         self.splits = int(g["splits"])
         self.output_dtype = str(g["output_dtype"])
         self.raw_f32 = self.output_dtype == "raw_f32"
-        # FITQ row scales are applied in the egress, so FITQ never stores raw partials directly.
+        # Keep direct_raw_f32 False for FITQ (CPU contract); use fitq_direct_raw_f32
+        # to fuse row-scale multiplication into the splits==1 raw_f32 GEMM store.
         self.direct_raw_f32 = self.raw_f32 and self.splits == 1 and self.fitq is None
+        self.fitq_direct_raw_f32 = self.raw_f32 and self.splits == 1 and self.fitq is not None
         self.out_bf16 = self.output_dtype == "bf16"
         self.n_tiles_64 = self.n // 64
         self.n_tiles_128 = self.n // 128
@@ -361,13 +364,28 @@ class FusedK8TrellisDecode:
                     + col_base.to(Int64)
                 ) * Int64(4)
                 p_addr = dst.iterator.toint() + p_off
-                if row0 < live_rows:
-                    for n in cutlass.range_constexpr(2):
-                        st_global_v2_f32(p_addr + Int64(n * 32), total[n, 0], total[n, 1])
-                if row1 < live_rows:
-                    p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
-                    for n in cutlass.range_constexpr(2):
-                        st_global_v2_f32(p_addr1 + Int64(n * 32), total[n, 2], total[n, 3])
+                if cutlass.const_expr(self.fitq_direct_raw_f32):
+                    srow_ptr = payload.iterator.toint() + Int64(self.row_scale_offset)
+                    unit = u32_as_f32(Uint32(self.output_unit_bits))
+                    s0_0, s1_0 = f16x2_to_f32x2(ld_global_nc_u32(srow_ptr + col_base.to(Int64) * Int64(2)))
+                    s0_1, s1_1 = f16x2_to_f32x2(ld_global_nc_u32(srow_ptr + (col_base + Int32(8)).to(Int64) * Int64(2)))
+                    s0_0, s1_0 = s0_0 * unit, s1_0 * unit
+                    s0_1, s1_1 = s0_1 * unit, s1_1 * unit
+                    if row0 < live_rows:
+                        st_global_v2_f32(p_addr, _mul(Float32(0.0) + total[0, 0], s0_0), _mul(Float32(0.0) + total[0, 1], s1_0))
+                        st_global_v2_f32(p_addr + Int64(32), _mul(Float32(0.0) + total[1, 0], s0_1), _mul(Float32(0.0) + total[1, 1], s1_1))
+                    if row1 < live_rows:
+                        p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
+                        st_global_v2_f32(p_addr1, _mul(Float32(0.0) + total[0, 2], s0_0), _mul(Float32(0.0) + total[0, 3], s1_0))
+                        st_global_v2_f32(p_addr1 + Int64(32), _mul(Float32(0.0) + total[1, 2], s0_1), _mul(Float32(0.0) + total[1, 3], s1_1))
+                else:
+                    if row0 < live_rows:
+                        for n in cutlass.range_constexpr(2):
+                            st_global_v2_f32(p_addr + Int64(n * 32), total[n, 0], total[n, 1])
+                    if row1 < live_rows:
+                        p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
+                        for n in cutlass.range_constexpr(2):
+                            st_global_v2_f32(p_addr1 + Int64(n * 32), total[n, 2], total[n, 3])
             if task + step < total_tiles:
                 cute.arch.sync_threads()
             task += step
@@ -755,24 +773,66 @@ class FusedK8TrellisDecode:
 
             col_base = n16_base * Int32(16) + (lane & Int32(3)) * Int32(2)
             p_base = dst.iterator.toint()
-            for mb in cutlass.range_constexpr(active):
-                if cutlass.const_expr(mb == 0 or not gate_mb):
-                    row0 = row_group_base + lane_r + Int32(mb * 16)
-                    row1 = row0 + Int32(8)
-                    p_off = (
-                        (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n)
-                        + col_base.to(Int64)
-                    ) * Int64(4)
-                    p_addr = p_base + p_off
-                    if row0 < live_rows:
-                        for n in cutlass.range_constexpr(2 * n16_per_warp):
-                            st_global_v2_f32(p_addr + Int64(n * 32), total[mb, n, 0], total[mb, n, 1])
-                    if row1 < live_rows:
-                        p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
-                        for n in cutlass.range_constexpr(2 * n16_per_warp):
-                            st_global_v2_f32(p_addr1 + Int64(n * 32), total[mb, n, 2], total[mb, n, 3])
-                else:
-                    if Int32(mb) < live_mb:
+            if cutlass.const_expr(self.fitq_direct_raw_f32):
+                srow_ptr = payload.iterator.toint() + Int64(self.row_scale_offset)
+                unit = u32_as_f32(Uint32(self.output_unit_bits))
+                sc = cute.make_rmem_tensor((2 * n16_per_warp, 2), Float32)
+                for n in cutlass.range_constexpr(2 * n16_per_warp):
+                    rs0, rs1 = f16x2_to_f32x2(
+                        ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
+                    )
+                    sc[n, 0], sc[n, 1] = rs0 * unit, rs1 * unit
+                for mb in cutlass.range_constexpr(active):
+                    if cutlass.const_expr(mb == 0 or not gate_mb):
+                        row0 = row_group_base + lane_r + Int32(mb * 16)
+                        row1 = row0 + Int32(8)
+                        p_off = (
+                            (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n)
+                            + col_base.to(Int64)
+                        ) * Int64(4)
+                        p_addr = p_base + p_off
+                        if row0 < live_rows:
+                            for n in cutlass.range_constexpr(2 * n16_per_warp):
+                                st_global_v2_f32(
+                                    p_addr + Int64(n * 32),
+                                    _mul(Float32(0.0) + total[mb, n, 0], sc[n, 0]),
+                                    _mul(Float32(0.0) + total[mb, n, 1], sc[n, 1]),
+                                )
+                        if row1 < live_rows:
+                            p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
+                            for n in cutlass.range_constexpr(2 * n16_per_warp):
+                                st_global_v2_f32(
+                                    p_addr1 + Int64(n * 32),
+                                    _mul(Float32(0.0) + total[mb, n, 2], sc[n, 0]),
+                                    _mul(Float32(0.0) + total[mb, n, 3], sc[n, 1]),
+                                )
+                    else:
+                        if Int32(mb) < live_mb:
+                            row0 = row_group_base + lane_r + Int32(mb * 16)
+                            row1 = row0 + Int32(8)
+                            p_off = (
+                                (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n)
+                                + col_base.to(Int64)
+                            ) * Int64(4)
+                            p_addr = p_base + p_off
+                            if row0 < live_rows:
+                                for n in cutlass.range_constexpr(2 * n16_per_warp):
+                                    st_global_v2_f32(
+                                        p_addr + Int64(n * 32),
+                                        _mul(Float32(0.0) + total[mb, n, 0], sc[n, 0]),
+                                        _mul(Float32(0.0) + total[mb, n, 1], sc[n, 1]),
+                                    )
+                            if row1 < live_rows:
+                                p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
+                                for n in cutlass.range_constexpr(2 * n16_per_warp):
+                                    st_global_v2_f32(
+                                        p_addr1 + Int64(n * 32),
+                                        _mul(Float32(0.0) + total[mb, n, 2], sc[n, 0]),
+                                        _mul(Float32(0.0) + total[mb, n, 3], sc[n, 1]),
+                                    )
+            else:
+                for mb in cutlass.range_constexpr(active):
+                    if cutlass.const_expr(mb == 0 or not gate_mb):
                         row0 = row_group_base + lane_r + Int32(mb * 16)
                         row1 = row0 + Int32(8)
                         p_off = (
@@ -787,6 +847,22 @@ class FusedK8TrellisDecode:
                             p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
                             for n in cutlass.range_constexpr(2 * n16_per_warp):
                                 st_global_v2_f32(p_addr1 + Int64(n * 32), total[mb, n, 2], total[mb, n, 3])
+                    else:
+                        if Int32(mb) < live_mb:
+                            row0 = row_group_base + lane_r + Int32(mb * 16)
+                            row1 = row0 + Int32(8)
+                            p_off = (
+                                (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n)
+                                + col_base.to(Int64)
+                            ) * Int64(4)
+                            p_addr = p_base + p_off
+                            if row0 < live_rows:
+                                for n in cutlass.range_constexpr(2 * n16_per_warp):
+                                    st_global_v2_f32(p_addr + Int64(n * 32), total[mb, n, 0], total[mb, n, 1])
+                            if row1 < live_rows:
+                                p_addr1 = p_addr + Int64(8 * self.splits * self.n * 4)
+                                for n in cutlass.range_constexpr(2 * n16_per_warp):
+                                    st_global_v2_f32(p_addr1 + Int64(n * 32), total[mb, n, 2], total[mb, n, 3])
             task += step
 
     @cute.kernel
@@ -832,10 +908,14 @@ class FusedK8TrellisDecode:
                 t3 = t3 + u32_as_f32(v3)
             if cutlass.const_expr(self.fitq is not None):
                 srow_ptr = payload.iterator.toint() + Int64(self.row_scale_offset)
-                t0 = _mul(t0, fitq_row_scale(srow_ptr, col, self.output_unit_bits))
-                t1 = _mul(t1, fitq_row_scale(srow_ptr, col + Int32(1), self.output_unit_bits))
-                t2 = _mul(t2, fitq_row_scale(srow_ptr, col + Int32(2), self.output_unit_bits))
-                t3 = _mul(t3, fitq_row_scale(srow_ptr, col + Int32(3), self.output_unit_bits))
+                sr01, sr23 = ld_global_nc_v2_u32(srow_ptr + col.to(Int64) * Int64(2))
+                rs0, rs1 = f16x2_to_f32x2(sr01)
+                rs2, rs3 = f16x2_to_f32x2(sr23)
+                unit = u32_as_f32(Uint32(self.output_unit_bits))
+                t0 = _mul(t0, rs0 * unit)
+                t1 = _mul(t1, rs1 * unit)
+                t2 = _mul(t2, rs2 * unit)
+                t3 = _mul(t3, rs3 * unit)
             if cutlass.const_expr(self.raw_f32):
                 out_addr = o_ptr + (row.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4)
                 st_global_v4_f32(out_addr, t0, t1, t2, t3)
@@ -943,7 +1023,7 @@ class FusedK8TrellisDecode:
     ):
         if rows > Int32(0) and rows <= Int32(self.max_rows) and cta_limit > Int32(0):
             self._launch_ingress(x, suh, scratch, rows, cta_limit, stream, live_rows_ptr)
-            dst = output if cutlass.const_expr(self.direct_raw_f32) else scratch
+            dst = output if cutlass.const_expr(self.direct_raw_f32 or self.fitq_direct_raw_f32) else scratch
             n16_mid = 2 if self.use_smem128_mid else 1
             if cutlass.const_expr(self.use_n16_all):
                 tiles = ((rows + Int32(15)) // Int32(16)) * Int32((self.n // 16) * self.splits)
@@ -976,6 +1056,7 @@ class FusedK8TrellisDecode:
                 n16_hi = 2 if self.is_vocab_head else 1
                 self._launch_rot_smem(payload, scratch, dst, rows, cta_limit, stream, 4, n16_hi, live_rows_ptr)
             if cutlass.const_expr(self.fitq is not None):
-                self._launch_reduce(scratch, svh, output, rows, cta_limit, stream, live_rows_ptr, payload)
+                if cutlass.const_expr(not self.fitq_direct_raw_f32):
+                    self._launch_reduce(scratch, svh, output, rows, cta_limit, stream, live_rows_ptr, payload)
             elif cutlass.const_expr(not self.direct_raw_f32):
                 self._launch_reduce(scratch, svh, output, rows, cta_limit, stream, live_rows_ptr)

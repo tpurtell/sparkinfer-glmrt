@@ -121,8 +121,9 @@ from b12x.moe._shared.trellis_codebooks import (
 )
 from b12x.gemm.trellis_linear._fitq import (
     FITQ_OUTPUT_UNIT_BITS,
-    fitq_t4_own_word_to_half2x4,
-    fitq_t6_pair_words_to_half2x4,
+    FITQ_T4,
+    FITQ_T6,
+    fitq_cf_to_half2x4,
 )
 from b12x._lib.quant.sqg_fp16_d3l import (
     sqg_fp16_d3l_descriptors,
@@ -4520,25 +4521,29 @@ class W4A16GemmKernel:
 
     @cute.jit
     def _fitq_lane_words(self, b_region: Int32, tile_base_u32: Int32, lane: Int32):
-        """One FITQ tile's staged words for ``lane``: t4 holds ``T[lane]``
-        (the group words arrive by shuffle); t6 holds ``T[3j + (l & 1)]`` and
-        the next word, ``j = l >> 1``. ``_fitq_fragments`` decodes them."""
+        """One FITQ tile's staged ``(coarse, fine)`` words for ``lane``.
+
+        ``fitq_t4`` loads adjacent ``(C[j], F[j])`` in one conflict-free 64-bit
+        ``LDS.64``; ``fitq_t6`` loads ``C[j]`` and ``F[2j + (l & 1)]`` directly.
+        """
         if cutlass.const_expr(self.trellis_bits == 4):
-            return ld_shared_u32(b_region + (tile_base_u32 + lane) * Int32(4)), Uint32(0)
-        first = tile_base_u32 + (lane >> Int32(1)) * Int32(3) + (lane & Int32(1))
+            return ld_shared_v2_u32(
+                b_region + (tile_base_u32 + (lane & Int32(30))) * Int32(4)
+            )
+        coarse_idx = tile_base_u32 + (lane >> Int32(1)) * Int32(3)
+        fine_idx = coarse_idx + Int32(1) + (lane & Int32(1))
         return (
-            ld_shared_u32(b_region + first * Int32(4)),
-            ld_shared_u32(b_region + (first + Int32(1)) * Int32(4)),
+            ld_shared_u32(b_region + coarse_idx * Int32(4)),
+            ld_shared_u32(b_region + fine_idx * Int32(4)),
         )
 
     @cute.jit
     def _fitq_fragments(self, win_a: Uint32, win_b: Uint32, bits: cutlass.Constexpr[int]):
         """Exact FP16 fragments ``2q - 2*centre`` of the lane's FITQ words
-        (warp-collective: every lane of the warp must call it)."""
+        (warp-collective: 1 shuffle + optimized split-trellis decode)."""
         lane = cute.arch.lane_idx()
-        if cutlass.const_expr(int(bits) == 4):
-            return fitq_t4_own_word_to_half2x4(win_a, lane)
-        return fitq_t6_pair_words_to_half2x4(win_a, win_b, lane)
+        kind = FITQ_T4 if int(bits) == 4 else FITQ_T6
+        return fitq_cf_to_half2x4(win_a, win_b, lane, kind)
 
     @cute.jit
     def _fitq_row_scales(self, global_scale: cute.Tensor, expert_idx: Int32,
