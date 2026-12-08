@@ -1044,7 +1044,11 @@ def _decode_k8_words_shfl(
     u0: Uint32, u1: Uint32, prev_lane: Int32,
     e4m3: cutlass.Constexpr, mul1: cutlass.Constexpr, input_bf16: cutlass.Constexpr,
 ):
-    z0 = _k8_shfl_prev(u1, prev_lane)
+    # fitq_plain8 bytes need no neighbour word (``mul1`` is the fitq id there).
+    if cutlass.const_expr(is_fitq(mul1)):
+        z0 = u1
+    else:
+        z0 = _k8_shfl_prev(u1, prev_lane)
     b0, b1, b2, b3 = _dequant_k8_words_to_half2x4(z0, u0, u1, mul1)
     if cutlass.const_expr(e4m3):
         b0, b1 = _e4m3_round_half2(b0), _e4m3_round_half2(b1)

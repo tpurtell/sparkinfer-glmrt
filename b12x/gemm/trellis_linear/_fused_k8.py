@@ -26,6 +26,12 @@ Execution pipeline inside one unified AOT program:
    reduction prior to a single egress). Zero ``accumulator`` global write/read
    and zero standalone ``trellis_output`` launch.
 
+``fitq_plain8`` decodes the integer codes ``u - 128`` (see ``_fitq``) and the
+egress multiplies the reduced sum by ``fl32(fp32(srow) * unit)`` before the
+output H128 (and before the raw F32 store), as the unfused ``scale_rows`` does.
+Its FP16 ``srow`` follows the tiles in ``payload`` (offset ``K * N``), and the
+egress always runs, also for ``splits == 1`` raw F32.
+
 Bitwise contract:
 Every route ``1..=129`` preserves identical ``_mul`` + ``_w4a8_had128_quad`` +
 ``bf16_mma_m16n8k16_f32`` + ascending K128 ``fma_rn_f32(acc, 1.0, total)`` +
@@ -61,6 +67,9 @@ from b12x._lib.intrinsics import (
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from b12x.integration.cuteafd.pointwise import _mul
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
+
+from ._fitq import FITQ_BITS, FITQ_OUTPUT_UNIT_BITS, is_fitq
+from ._fitq_linear import fitq_row_scale
 
 
 FUSED_DECODE_MAX_ROWS = 129
@@ -99,12 +108,21 @@ class FusedK8TrellisDecode:
         self.n = int(g["output_features"])
         self.bits = int(g["bits"])
         self.mul1 = g["codebook"] == "mul1"
+        # K8 decode selector: the fitq id, else the mul1 flag.
+        self.fitq = g["codebook"] if is_fitq(g["codebook"]) else None
+        self.codec = self.fitq or self.mul1
+        if self.fitq is not None:
+            if FITQ_BITS[self.fitq] != self.bits:
+                raise ValueError(f"fused K8 decode has no {self.fitq} route")
+            self.row_scale_offset = self.k * self.n * self.bits // 8
+            self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
         self.input_units = int(g["sharded_side"]) == 2
         self.max_rows = int(g["max_rows"])
         self.splits = int(g["splits"])
         self.output_dtype = str(g["output_dtype"])
         self.raw_f32 = self.output_dtype == "raw_f32"
-        self.direct_raw_f32 = self.raw_f32 and self.splits == 1
+        # FITQ row scales are applied in the egress, so FITQ never stores raw partials directly.
+        self.direct_raw_f32 = self.raw_f32 and self.splits == 1 and self.fitq is None
         self.out_bf16 = self.output_dtype == "bf16"
         self.n_tiles_64 = self.n // 64
         self.n_tiles_128 = self.n // 128
@@ -289,7 +307,7 @@ class FusedK8TrellisDecode:
                         a1 = ld_global_nc_u32_offset(x1_kb, k16 * 32)
                         a3 = ld_global_nc_u32_offset(x1_kb, k16 * 32 + 16)
                         b0, b1, b2, b3 = _decode_k8_words_shfl(
-                            u0_buf[k16], u1_buf[k16], prev_lane, False, self.mul1, True
+                            u0_buf[k16], u1_buf[k16], prev_lane, False, self.codec, True
                         )
                         d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
                             acc[0, 0], acc[0, 1], acc[0, 2], acc[0, 3],
@@ -507,7 +525,7 @@ class FusedK8TrellisDecode:
                             for ki in cutlass.range_constexpr(prefetch_k16):
                                 k16 = k_base + ki
                                 b0, b1, b2, b3 = _decode_k8_words_shfl(
-                                    u0_buf[ki], u1_buf[ki], prev_lane, False, self.mul1, True
+                                    u0_buf[ki], u1_buf[ki], prev_lane, False, self.codec, True
                                 )
                                 for mb in cutlass.range_constexpr(active):
                                     if cutlass.const_expr(mb == 0 or not gate_mb):
@@ -580,7 +598,7 @@ class FusedK8TrellisDecode:
                                             a[mb, 3] = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16 + 8) * 16))
                                         for ni in cutlass.range_constexpr(2):
                                             b0, b1, b2, b3 = _decode_k8_words_shfl(
-                                                u0_buf[k16, ni], u1_buf[k16, ni], prev_lane, False, self.mul1, True
+                                                u0_buf[k16, ni], u1_buf[k16, ni], prev_lane, False, self.codec, True
                                             )
                                             for mb in cutlass.range_constexpr(2):
                                                 d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
@@ -617,7 +635,7 @@ class FusedK8TrellisDecode:
                                         a3 = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + 8) * 16))
                                         for ni in cutlass.range_constexpr(2):
                                             b0, b1, b2, b3 = _decode_k8_words_shfl(
-                                                u0_buf1[k16, ni], u1_buf1[k16, ni], prev_lane, False, self.mul1, True
+                                                u0_buf1[k16, ni], u1_buf1[k16, ni], prev_lane, False, self.codec, True
                                             )
                                             d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
                                                 acc1[2 * ni, 0], acc1[2 * ni, 1],
@@ -654,7 +672,7 @@ class FusedK8TrellisDecode:
                                         a[mb, 3] = ld_shared_u32(sx_read + Int32(((2 * k16 + 1) * M_PAD + mb * 16 + 8) * 16))
                                     for ni in cutlass.range_constexpr(2):
                                         b0, b1, b2, b3 = _decode_k8_words_shfl(
-                                            u0_buf[k16, ni], u1_buf[k16, ni], prev_lane, False, self.mul1, True
+                                            u0_buf[k16, ni], u1_buf[k16, ni], prev_lane, False, self.codec, True
                                         )
                                         for mb in cutlass.range_constexpr(active):
                                             d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
@@ -689,7 +707,7 @@ class FusedK8TrellisDecode:
                                         u0_buf[ki], u1_buf[ki] = u0, u1
                                     for ki in cutlass.range_constexpr(4):
                                         b0, b1, b2, b3 = _decode_k8_words_shfl(
-                                            u0_buf[ki], u1_buf[ki], prev_lane, False, self.mul1, True
+                                            u0_buf[ki], u1_buf[ki], prev_lane, False, self.codec, True
                                         )
                                         for mb in cutlass.range_constexpr(active):
                                             if cutlass.const_expr(mb == 0 or not gate_mb):
@@ -779,8 +797,12 @@ class FusedK8TrellisDecode:
         output: cute.Tensor,
         rows: Int32,
         live_rows_ptr: cute.Pointer | None = None,
+        payload: cute.Tensor | None = None,
     ):
-        """Ascending split-K F32 sum fused with output H128 * svh -> BF16/F32 (or raw F32)."""
+        """Ascending split-K F32 sum fused with output H128 * svh -> BF16/F32 (or raw F32).
+
+        FITQ: ``payload`` carries the FP16 row scales after the tiles.
+        """
         tid, _, _ = cute.arch.thread_idx()
         block_idx, _, _ = cute.arch.block_idx()
         grid_dim, _, _ = cute.arch.grid_dim()
@@ -808,6 +830,12 @@ class FusedK8TrellisDecode:
                 t1 = t1 + u32_as_f32(v1)
                 t2 = t2 + u32_as_f32(v2)
                 t3 = t3 + u32_as_f32(v3)
+            if cutlass.const_expr(self.fitq is not None):
+                srow_ptr = payload.iterator.toint() + Int64(self.row_scale_offset)
+                t0 = _mul(t0, fitq_row_scale(srow_ptr, col, self.output_unit_bits))
+                t1 = _mul(t1, fitq_row_scale(srow_ptr, col + Int32(1), self.output_unit_bits))
+                t2 = _mul(t2, fitq_row_scale(srow_ptr, col + Int32(2), self.output_unit_bits))
+                t3 = _mul(t3, fitq_row_scale(srow_ptr, col + Int32(3), self.output_unit_bits))
             if cutlass.const_expr(self.raw_f32):
                 out_addr = o_ptr + (row.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4)
                 st_global_v4_f32(out_addr, t0, t1, t2, t3)
@@ -883,13 +911,21 @@ class FusedK8TrellisDecode:
         cta_limit: Int32,
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
+        payload: cute.Tensor | None = None,
     ):
         total_tasks = rows * Int32(self.n // 128)
-        self.reduce_fused_egress(scratch, svh, output, rows, live_rows_ptr).launch(
-            grid=(min((total_tasks + Int32(3)) // Int32(4), cta_limit), 1, 1),
-            block=(128, 1, 1),
-            stream=stream,
-        )
+        if cutlass.const_expr(self.fitq is None):
+            self.reduce_fused_egress(scratch, svh, output, rows, live_rows_ptr).launch(
+                grid=(min((total_tasks + Int32(3)) // Int32(4), cta_limit), 1, 1),
+                block=(128, 1, 1),
+                stream=stream,
+            )
+        else:
+            self.reduce_fused_egress(scratch, svh, output, rows, live_rows_ptr, payload).launch(
+                grid=(min((total_tasks + Int32(3)) // Int32(4), cta_limit), 1, 1),
+                block=(128, 1, 1),
+                stream=stream,
+            )
 
     @cute.jit
     def __call__(
@@ -939,5 +975,7 @@ class FusedK8TrellisDecode:
             else:
                 n16_hi = 2 if self.is_vocab_head else 1
                 self._launch_rot_smem(payload, scratch, dst, rows, cta_limit, stream, 4, n16_hi, live_rows_ptr)
-            if cutlass.const_expr(not self.direct_raw_f32):
+            if cutlass.const_expr(self.fitq is not None):
+                self._launch_reduce(scratch, svh, output, rows, cta_limit, stream, live_rows_ptr, payload)
+            elif cutlass.const_expr(not self.direct_raw_f32):
                 self._launch_reduce(scratch, svh, output, rows, cta_limit, stream, live_rows_ptr)

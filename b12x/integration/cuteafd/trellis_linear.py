@@ -17,7 +17,7 @@ import cutlass.cute as cute
 import torch
 from cuda.bindings import driver as cuda
 
-from b12x.gemm.trellis_linear._fitq import FITQ_BITS
+from b12x.gemm.trellis_linear._fitq import FITQ_BITS, FITQ_PLAIN8
 
 from ._common import Operand, Scalar, compile_program
 from ._live_rows import with_live_rows
@@ -265,8 +265,8 @@ def fused_geometry(input_features, output_features, *, bits=8, codebook="mul1",
         raise ValueError(f"fused trellis decode supports max_rows <= {FUSED_DECODE_MAX_ROWS}")
     if input_features % 128 or output_features % 128:
         raise ValueError("fused trellis input/output dimensions must be multiples of 128")
-    if bits != 8 or codebook not in ("mcg", "mul1") or sharded_side not in (1, 2):
-        raise ValueError("fused trellis decode requires K8, mcg/mul1, and sharded_side 1/2")
+    if bits != 8 or codebook not in ("mcg", "mul1", FITQ_PLAIN8) or sharded_side not in (1, 2):
+        raise ValueError("fused trellis decode requires K8, mcg/mul1/fitq_plain8, and sharded_side 1/2")
     if input_dtype != "bf16" or output_dtype not in ("bf16", "f32", "raw_f32"):
         raise ValueError("fused trellis decode requires input_dtype='bf16' and output_dtype in ('bf16', 'f32', 'raw_f32')")
     splits = (input_features + 1023) // 1024
@@ -386,7 +386,11 @@ def compile_trellis_linear_fused_aot(*, input_features, output_features, bits=8,
                                      codebook="mul1", sharded_side=1, max_rows=64,
                                      input_dtype="bf16", output_dtype="bf16",
                                      live_rows: bool = False):
-    """Compile fused H128-ingress + K8 decode + fused split-K/H128-egress program."""
+    """Compile fused H128-ingress + K8 decode + fused split-K/H128-egress program.
+
+    ``fitq_plain8`` payloads append the FP16 per-output row scales after the
+    tiles (``K*N + 2*N`` bytes); the egress applies them before the output H128.
+    """
     from b12x.gemm.trellis_linear._fused_k8 import fused_scratch_bytes
 
     g = fused_geometry(
@@ -396,10 +400,11 @@ def compile_trellis_linear_fused_aot(*, input_features, output_features, bits=8,
     )
     k, n = g["input_features"], g["output_features"]
     scratch_bytes_cap = fused_scratch_bytes(max_rows, k, n)
+    payload_bytes = k*n*bits//8 + (2*n if codebook in FITQ_BITS else 0)
     if output_dtype == "raw_f32":
         operands = with_live_rows((
             Operand("x", torch.bfloat16, f"[rows,{k}]"),
-            Operand("payload", torch.uint8, f"[{k*n*bits//8}]"),
+            Operand("payload", torch.uint8, f"[{payload_bytes}]"),
             Operand("suh", torch.float16, f"[{k}]"),
             Operand("scratch", torch.uint8, f"[{scratch_bytes_cap}]", "scratch"),
             Operand("output", torch.float32, f"[rows,{n}]", "out"),
@@ -409,7 +414,7 @@ def compile_trellis_linear_fused_aot(*, input_features, output_features, bits=8,
         out_dt = torch.bfloat16 if output_dtype == "bf16" else torch.float32
         operands = with_live_rows((
             Operand("x", torch.bfloat16, f"[rows,{k}]"),
-            Operand("payload", torch.uint8, f"[{k*n*bits//8}]"),
+            Operand("payload", torch.uint8, f"[{payload_bytes}]"),
             Operand("suh", torch.float16, f"[{k}]"),
             Operand("svh", torch.float16, f"[{n}]"),
             Operand("scratch", torch.uint8, f"[{scratch_bytes_cap}]", "scratch"),

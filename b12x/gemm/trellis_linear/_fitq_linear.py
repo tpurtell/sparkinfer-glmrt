@@ -21,6 +21,16 @@ from ._native import (
 )
 
 
+@cute.jit
+def fitq_row_scale(row_scales: Int64, col: Int32, unit_bits: cutlass.Constexpr) -> Float32:
+    """FP32 factor of output feature ``col``: ``fp32(srow[col]) * unit``.
+
+    ``row_scales`` addresses the FP16 vector after the payload tiles. The
+    unfused ``scale_rows`` and the fused K8 egress share it bit for bit.
+    """
+    return _side_value(row_scales, col) * u32_as_f32(cutlass.Uint32(unit_bits))
+
+
 def native_trellis_linear(g):
     """The native trellis core for a geometry, FITQ codebooks included."""
     return FitqTrellisLinear(g) if is_fitq(g["codebook"]) else NativeTrellisLinear(g)
@@ -64,8 +74,20 @@ class FitqTrellisLinear(NativeTrellisLinear):
                      scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
                      rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
                      live_rows_ptr: cute.Pointer | None = None):
-        # plain8 words need no neighbour lane, so every K8 decode route serves them.
-        if cutlass.const_expr(self.bits == 8):
+        # plain8 words need no neighbour lane, so every K8 decode route serves them,
+        # the GLM Flash K8 routes included (same dispatch as NativeTrellisLinear._decode).
+        if cutlass.const_expr(self.bits == 8 and self.glmf_k8 is not None):
+            if rows <= Int32(64):
+                if cutlass.const_expr(self.glmf_k8.stock_narrow):
+                    if rows <= Int32(8):
+                        self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+                    else:
+                        self.glmf_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+                else:
+                    self.glmf_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+            else:
+                self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+        elif cutlass.const_expr(self.bits == 8):
             self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
         else:
             self._legacy(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
@@ -97,8 +119,7 @@ class FitqTrellisLinear(NativeTrellisLinear):
 
     @cute.jit
     def _row_scale(self, payload_ptr: Int64, col: Int32) -> Float32:
-        stored = _side_value(payload_ptr + Int64(self.row_scale_offset), col)
-        return stored * u32_as_f32(cutlass.Uint32(self.output_unit_bits))
+        return fitq_row_scale(payload_ptr + Int64(self.row_scale_offset), col, self.output_unit_bits)
 
     @cute.kernel
     def scale_rows(self, payload: cute.Tensor, output: cute.Tensor, rows: Int32,

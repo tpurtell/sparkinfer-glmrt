@@ -1,6 +1,7 @@
-"""Specialized K8 MCG/MUL1 BF16 decode kernels for GLM 5.3 Flash (exact rows 1..64).
+"""Specialized K8 MCG/MUL1/FITQ-plain8 BF16 decode kernels for GLM 5.3 Flash (exact rows 1..64).
 
-Only the ten GLM 5.3 Flash standalone K8 MCG/MUL1 BF16 projections reach this module.
+Only the ten GLM 5.3 Flash standalone K8 MCG/MUL1/fitq_plain8 BF16 projections reach
+this module (FITQ row scales are applied by the caller, after the integer-code GEMM).
 All other trellis shapes, bitrates, codebooks, dtypes, and grouped paths stay on
 the unchanged stock paths in ``_native.py``.
 
@@ -28,6 +29,8 @@ from b12x._lib.intrinsics import (
 )
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
+from ._fitq import FITQ_PLAIN8
+
 
 _GLMF_K8_SHAPES = frozenset({
     (4096, 4096, 1),  # kda_qkv_tp2
@@ -46,7 +49,7 @@ _GLMF_K8_SHAPES = frozenset({
 def is_glmf_k8_mcg(g) -> bool:
     return (
         g["bits"] == 8
-        and g["codebook"] in ("mcg", "mul1")
+        and g["codebook"] in ("mcg", "mul1", FITQ_PLAIN8)
         and g.get("input_dtype") == "bf16"
         and g.get("groups", 1) == 1
         and g.get("rotation_count") == 1
@@ -93,7 +96,8 @@ class GlmfK8Decode:
         self.k = g["input_features"]
         self.n = g["output_features"]
         self.splits = g["splits"]
-        self.mul1 = g["codebook"] == "mul1"
+        # K8 decode selector: the fitq_plain8 id, else the mul1 flag.
+        self.codec = FITQ_PLAIN8 if g["codebook"] == FITQ_PLAIN8 else g["codebook"] == "mul1"
         self.input_units = g["sharded_side"] == 2
         self.routes, self.stock_narrow = _route_for_shape(self.k, self.n, self.splits)
 
@@ -223,7 +227,7 @@ class GlmfK8Decode:
                         for ki in cutlass.range_constexpr(prefetch_k16):
                             k16 = k_base + ki
                             b0, b1, b2, b3 = _decode_k8_words_shfl(
-                                u0_buf[ki], u1_buf[ki], prev_lane, False, self.mul1, True
+                                u0_buf[ki], u1_buf[ki], prev_lane, False, self.codec, True
                             )
                             for mb in cutlass.range_constexpr(active):
                                 a0 = ld_shared_u32(sx_read + Int32(((2 * k16) * M_PAD + mb * 16) * 16))
@@ -357,7 +361,7 @@ class GlmfK8Decode:
                         a0 = ld_global_nc_u32_offset(x0_kb, k16 * 32)
                         a2 = ld_global_nc_u32_offset(x0_kb, k16 * 32 + 16)
                         b0, b1, b2, b3 = _decode_k8_words_shfl(
-                            u0_buf[k16], u1_buf[k16], prev_lane, False, self.mul1, True
+                            u0_buf[k16], u1_buf[k16], prev_lane, False, self.codec, True
                         )
                         d0, d1, _, _ = bf16_mma_m16n8k16_f32(
                             acc[0, 0], acc[0, 1], Float32(0.0), Float32(0.0),
@@ -565,7 +569,7 @@ class GlmfK8Decode:
                                 a3 = ld_global_nc_u32_offset(x_base_kb + Int64(8 * self.k * 2), k_off + 16)
 
                             b0, b1, b2, b3 = _decode_k8_words_shfl(
-                                u0_buf[ki], u1_buf[ki], prev_lane, False, self.mul1, True
+                                u0_buf[ki], u1_buf[ki], prev_lane, False, self.codec, True
                             )
 
                             for mb in cutlass.range_constexpr(active):
