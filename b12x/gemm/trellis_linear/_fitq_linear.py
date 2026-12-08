@@ -53,8 +53,9 @@ class FitqTrellisLinear(NativeTrellisLinear):
             self.input_bf16 and g.get("groups", 1) == 1 and self.max_rows > 64
         )
         self.fitq_wide = None
-        # 128x64 prefill tiles: the fused multiply_prefill (True) or FitqPrefill128x64 (False).
-        self.prefill_fused_srow = self.fitq_wide_prefill_enabled and g.get("fitq_p128x64", "native") == "native"
+        # 128x64 prefill tiles, picked per code from same-session A/B on SM120 and SM121:
+        # K6/K8 run the fused multiply_prefill, K4 keeps FitqPrefill128x64 (agy round 2).
+        self.prefill_fused_srow = self.fitq_wide_prefill_enabled and self.bits != 4
         self.fitq_p128x64 = None
         self.fitq_tail_sk = None
         if self.fitq_wide_prefill_enabled:
