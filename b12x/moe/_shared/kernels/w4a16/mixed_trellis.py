@@ -40,9 +40,12 @@ from b12x._lib.intrinsics import (
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils import current_cuda_stream, make_ptr
 from b12x.moe._shared.trellis_codebooks import (
+    FITQ,
+    FITQ_CODES,
     MCG,
     MUL1,
     normalize_codebook,
+    normalize_mixed_codebook,
     validate_codebook_bits,
 )
 
@@ -162,7 +165,7 @@ def _normalize_mixed_trellis_format(
     kernel. This is deliberately independent of model identity.
     """
 
-    normalized = normalize_codebook(codebook)
+    normalized = normalize_mixed_codebook(codebook)
     tiers = tuple(int(value) for value in bits)
     if len(tiers) not in (2, 3):
         raise ValueError("mixed Trellis requires exactly two or three tiers")
@@ -916,22 +919,47 @@ class W4A16MixedTrellisKernel:
                 stride=(1,),
             ),
         )
-        t0_w13_global = cute.make_tensor(
-            t0_w13_global_ptr,
-            layout=cute.make_layout((tier0_experts,), stride=(1,)),
-        )
-        t0_w2_global = cute.make_tensor(
-            t0_w2_global_ptr,
-            layout=cute.make_layout((tier0_fc2,), stride=(1,)),
-        )
-        t1_w13_global = cute.make_tensor(
-            t1_w13_global_ptr,
-            layout=cute.make_layout((tier1_experts,), stride=(1,)),
-        )
-        t1_w2_global = cute.make_tensor(
-            t1_w2_global_ptr,
-            layout=cute.make_layout((tier1_fc2,), stride=(1,)),
-        )
+        if cutlass.const_expr(self.driver.trellis_codebook == FITQ):
+            # FITQ: FP16 fitq_srow per output column. FC1 tables mirror the
+            # tight [gate | up] payload planes, sized by the gate count so the
+            # up plane starts at half the extent (as the W13 tensor above).
+            t0_w13_global = cute.make_tensor(
+                t0_w13_global_ptr,
+                layout=cute.make_layout(
+                    (tier0_gate * cutlass.Int64(self.driver.fc1_cols),), stride=(1,)),
+            )
+            t0_w2_global = cute.make_tensor(
+                t0_w2_global_ptr,
+                layout=cute.make_layout(
+                    (tier0_fc2 * cutlass.Int64(self.hidden_size),), stride=(1,)),
+            )
+            t1_w13_global = cute.make_tensor(
+                t1_w13_global_ptr,
+                layout=cute.make_layout(
+                    (tier1_gate * cutlass.Int64(self.driver.fc1_cols),), stride=(1,)),
+            )
+            t1_w2_global = cute.make_tensor(
+                t1_w2_global_ptr,
+                layout=cute.make_layout(
+                    (tier1_fc2 * cutlass.Int64(self.hidden_size),), stride=(1,)),
+            )
+        else:
+            t0_w13_global = cute.make_tensor(
+                t0_w13_global_ptr,
+                layout=cute.make_layout((tier0_experts,), stride=(1,)),
+            )
+            t0_w2_global = cute.make_tensor(
+                t0_w2_global_ptr,
+                layout=cute.make_layout((tier0_fc2,), stride=(1,)),
+            )
+            t1_w13_global = cute.make_tensor(
+                t1_w13_global_ptr,
+                layout=cute.make_layout((tier1_experts,), stride=(1,)),
+            )
+            t1_w2_global = cute.make_tensor(
+                t1_w2_global_ptr,
+                layout=cute.make_layout((tier1_fc2,), stride=(1,)),
+            )
         # Descriptor rows are gate, up, and down. A projection-independent
         # partition is represented by three identical rows.
         descriptor_map = cute.make_tensor(
@@ -2627,6 +2655,14 @@ def compile_mixed_trellis(
         (tier0_bits, tier1_bits),
     )
     tier0_bits, tier1_bits = bits
+    if trellis_codebook == FITQ and (
+        compact_weights or paired_boundary is not None or activations != "a16"
+        or row_addresses or input_format != "bf16"
+    ):
+        raise ValueError(
+            "fitq routed experts run A16 over resident per-expert weights "
+            "(no compact, paired-boundary, A8, row-address or wire-input variant)"
+        )
     if activations == "a8" and trellis_codebook not in (MCG, MUL1):
         raise ValueError("EXL3 A8 INT8 weight conversion requires the MCG codebook or MUL1")
     # 192-wide and unequal FC1/FC2 N tiles exist only in the warp-specialized
@@ -3820,6 +3856,23 @@ def combine_trellis_rotations(
     )
 
 
+def fitq_row_scale_table(row_scales: Sequence[torch.Tensor], *, device: torch.device) -> torch.Tensor:
+    """One tier's FITQ row-scale table: its FP16 ``fitq_srow`` vectors, concatenated.
+
+    Payload order: for FC1 every gate projection then every up projection of
+    the tier (the tight ``[gate | up]`` W13 planes), for FC2 every down
+    projection. It binds to the tier's global-scale slot; the kernels multiply
+    each FP32 accumulator by ``fp32(fitq_srow) * unit / 2`` of its column before
+    the FP16 store, ahead of the output Hadamard. An empty tier binds an empty
+    table.
+    """
+    if any(s.dtype != torch.float16 for s in row_scales):
+        raise ValueError("fitq_srow must be FP16")
+    if not row_scales:
+        return torch.empty(0, dtype=torch.float16, device=device)
+    return torch.cat([s.reshape(-1).to(device) for s in row_scales]).contiguous()
+
+
 def _compact_trellis_layout(rows, *, hidden_size, intermediate_size, bits, descriptor_bits=9):
     """Canonical compact ABI: three tier/local rows, live width, three U32 offsets."""
     if len(rows) != 4 or not rows[0] or any(len(row) != len(rows[0]) for row in rows):
@@ -3882,8 +3935,13 @@ def _validate_mixed_trellis_tier_storage(
     gate_experts: int | None = None,
     up_experts: int | None = None,
     compact_payload: tuple[int, int, int] | None = None,
+    fitq: bool = False,
 ) -> None:
-    """Fail closed before binding expert-sized storage as raw CuTe pointers."""
+    """Fail closed before binding expert-sized storage as raw CuTe pointers.
+
+    A ``fitq`` tier's global scales are FP16 ``fitq_srow`` tables: one value per
+    FC1 output column of every gate then up plane, and one per FC2 output
+    column of every down expert."""
     expected_experts = int(expected_experts)
     bits = int(bits)
     # Per-projection membership lets a tier hold a different number of FC2
@@ -3969,14 +4027,14 @@ def _validate_mixed_trellis_tier_storage(
         (
             "w13_global_scale",
             tier.w13_global_scale,
-            torch.float32,
-            expected_experts,
+            torch.float16 if fitq else torch.float32,
+            (gate_experts + up_experts) * int(intermediate_size) if fitq else expected_experts,
         ),
         (
             "w2_global_scale",
             tier.w2_global_scale,
-            torch.float32,
-            fc2_experts,
+            torch.float16 if fitq else torch.float32,
+            fc2_experts * int(hidden_size) if fitq else fc2_experts,
         ),
     )
     for field, tensor, expected_dtype, expected_elements in expected:
@@ -4128,6 +4186,7 @@ def bind_mixed_trellis(
             up_experts=up_counts[tier_id],
             compact_payload=None if compact_payloads is None else (
                 *compact_payloads[tier_id], compact_counts[tier_id][2]),
+            fitq=launch.trellis_codebook == FITQ,
         )
 
     total_experts = sum(counts)

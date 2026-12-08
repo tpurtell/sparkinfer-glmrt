@@ -12,6 +12,11 @@ setting; four are defined:
   frozen E4M3 reconstruction staircase; defined for K2/K3/K4.
 - ``sqg_fp16``: D3L descriptor decode to fp16; defined for uniform K5/K6.
 
+``fitq`` (MC-FITQ, :mod:`b12x.gemm.trellis_linear._fitq`) is a routed-expert
+codebook of the mixed Trellis kernels only: K4 tiles are ``fitq_t4`` and K6
+tiles ``fitq_t6``. It is not a BTX or fused-MoE codebook, so it stays out of
+:data:`CODEBOOKS`; :func:`normalize_mixed_codebook` admits it.
+
 This module is torch-free. Kernel modules embed the ids as compile-time
 constants, so the ids participate in kernel cache keys.
 """
@@ -24,6 +29,9 @@ SQG_E4M3 = "sqg_e4m3"
 SQG_FP16 = "sqg_fp16"
 
 CODEBOOKS: tuple[str, ...] = (MCG, MUL1, SQG_E4M3, SQG_FP16)
+FITQ = "fitq"
+# Mixed Trellis decode id of each FITQ width (the per-tier code).
+FITQ_CODES: dict[int, str] = {4: "fitq_t4", 6: "fitq_t6"}
 
 MCG_MULTIPLIER = 0xCBAC1FED
 MUL1_MULTIPLIER = 0x83DCD12D
@@ -57,6 +65,14 @@ def normalize_codebook(codebook: str | int) -> str:
     )
 
 
+def normalize_mixed_codebook(codebook: str | int) -> str:
+    """:func:`normalize_codebook`, plus the mixed-Trellis-only ``fitq``."""
+
+    if isinstance(codebook, str) and codebook.strip().lower() == FITQ:
+        return FITQ
+    return normalize_codebook(codebook)
+
+
 def validate_codebook_bits(codebook: str, bits: int) -> None:
     """Reject (codebook, bitrate) pairs the decoders do not define.
 
@@ -72,3 +88,5 @@ def validate_codebook_bits(codebook: str, bits: int) -> None:
         raise ValueError("sqg_e4m3 is defined only for K2/K3/K4")
     if codebook == SQG_FP16 and bits not in (5, 6):
         raise ValueError("sqg_fp16 is defined only for uniform K5/K6")
+    if codebook == FITQ and bits not in FITQ_CODES:
+        raise ValueError("fitq routed experts are defined only for K4 (t4) and K6 (t6)")

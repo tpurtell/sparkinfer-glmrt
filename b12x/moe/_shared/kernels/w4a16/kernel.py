@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import struct
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import NamedTuple
@@ -110,11 +111,18 @@ from b12x.moe._shared.kernels.trellis_ring import (
     trellis256_lane_geom_bits as _trellis_ring_lane_geom_bits,
 )
 from b12x.moe._shared.trellis_codebooks import (
+    FITQ,
+    FITQ_CODES,
     MCG,
     MUL1,
     SQG_E4M3,
     SQG_FP16,
     validate_codebook_bits,
+)
+from b12x.gemm.trellis_linear._fitq import (
+    FITQ_OUTPUT_UNIT_BITS,
+    fitq_t4_own_word_to_half2x4,
+    fitq_t6_pair_words_to_half2x4,
 )
 from b12x._lib.quant.sqg_fp16_d3l import (
     sqg_fp16_d3l_descriptors,
@@ -202,7 +210,7 @@ _TRELLIS256_W13_LAYOUTS = {"packed", "trellis_t256_proj"}
 # Native QSRT t256 tiles contain 256 tail-biting codes at one compile-time
 # bitrate. Their exact storage is [16*bits] int16 == [8*bits] uint32 per tile.
 _TRELLIS256_BITS = (2, 3, 4, 5, 6)
-_TRELLIS256_CODEBOOKS = {MCG, MUL1, SQG_E4M3, SQG_FP16}
+_TRELLIS256_CODEBOOKS = {MCG, MUL1, SQG_E4M3, SQG_FP16, FITQ}
 _TRELLIS256_DENSE_CODEBOOKS = {MCG, SQG_E4M3, SQG_FP16}
 _SQG_XOR_CHEB_T12_LUT_ENTRIES = 1 << 12
 _SQG_XOR_CHEB_T12_SMEM_REGION_BYTES = _SQG_XOR_CHEB_T12_LUT_ENTRIES
@@ -1219,6 +1227,18 @@ class W4A16GemmKernel:
         self.trellis_pair_kind = trellis_pair_kind
         self.trellis_rate_axis = trellis_rate_axis
         self.weight_layout_trellis256_pair = trellis_pair_kind is not None
+        # MC-FITQ tiles decode to exact integer fragments; the per-output row
+        # scale (fitq_srow * unit / 2, FP32) multiplies each accumulator before
+        # its FP16 store, ahead of the caller's output Hadamard. The global
+        # scale operand then holds that per-column table instead of one scale
+        # per expert (see _fitq_row_scales).
+        self.fitq = weight_layout == "trellis_t256" and trellis_codebook == FITQ
+        if self.fitq and (trellis_pair_kind is not None or not self.is_fp16):
+            raise ValueError("fitq trellis tiles require unpaired fp16 GEMM operands")
+        # FITQ output factor: fp32(fitq_srow) * unit / 2 per output column.
+        self.fitq_output_unit = (
+            struct.unpack("<f", struct.pack("<I", FITQ_OUTPUT_UNIT_BITS[FITQ_CODES[self.trellis_bits]]))[0]
+            if self.fitq else None)
         self.trellis_pair_dynamic = trellis_pair_kind in {"PDYNAMIC", "P33_P43"}
         self.trellis_pair_compact_offsets = trellis_pair_kind == "P33_P43"
         static_pair_rates = {
@@ -2503,7 +2523,10 @@ class W4A16GemmKernel:
         output_n_tile: Int32,
         active_size_m: Int32,
     ):
-        global_scale_f32 = global_scale[expert_idx].to(cutlass.Float32)
+        if cutlass.const_expr(self.fitq):
+            global_scale_f32 = cutlass.Float32(1.0)
+        else:
+            global_scale_f32 = global_scale[expert_idx].to(cutlass.Float32)
         if cutlass.const_expr(self.native_nvfp4_scales and not self.is_fp16):
             global_scale_f32 *= cutlass.Float32(128.0)
         if cutlass.const_expr(self.scale_format_e8m0_k32):
@@ -2763,6 +2786,9 @@ class W4A16GemmKernel:
             True,
         )
 
+        row_scales = None
+        if cutlass.const_expr(self.fitq):
+            row_scales = self._fitq_row_scales(global_scale, expert_idx, output_n_tile)
         self._finish_tile(
             acc,
             acc,
@@ -2780,6 +2806,7 @@ class W4A16GemmKernel:
             reduce_slice_idx,
             lock_slot,
             True,
+            row_scales,
         )
 
     @cute.jit
@@ -3195,6 +3222,9 @@ class W4A16GemmKernel:
                 False,
             )
 
+        row_scales = None
+        if cutlass.const_expr(self.fitq):
+            row_scales = self._fitq_row_scales(global_scale, expert_idx, output_n_tile)
         self._finish_tile(
             acc0,
             acc1,
@@ -3212,6 +3242,7 @@ class W4A16GemmKernel:
             reduce_slice_idx,
             lock_slot,
             False,
+            row_scales,
         )
 
     def _run_mma_pipeline_occupied(self, active: int, *args):
@@ -3714,6 +3745,7 @@ class W4A16GemmKernel:
         reduce_slice_idx: Int32,
         lock_slot: Int32,
         uses_m_block_8: cutlass.Constexpr[bool],
+        row_scales: Int64 | None = None,
     ):
         if cutlass.const_expr(uses_m_block_8):
             self._fold_cta_partials_m8(acc0, smem_base, tid)
@@ -3761,6 +3793,7 @@ class W4A16GemmKernel:
                     output_n_tile,
                     block_valid_rows,
                     global_scale_f32,
+                    row_scales,
                 )
             else:
                 self._store_tile_large_m(
@@ -3774,6 +3807,7 @@ class W4A16GemmKernel:
                     output_n_tile,
                     block_valid_rows,
                     global_scale_f32,
+                    row_scales,
                 )
 
     @cute.jit
@@ -4471,6 +4505,46 @@ class W4A16GemmKernel:
         )
 
     @cute.jit
+    def _fitq_lane_words(self, b_region: Int32, tile_base_u32: Int32, lane: Int32):
+        """One FITQ tile's staged words for ``lane``: t4 holds ``T[lane]``
+        (the group words arrive by shuffle); t6 holds ``T[3j + (l & 1)]`` and
+        the next word, ``j = l >> 1``. ``_fitq_fragments`` decodes them."""
+        if cutlass.const_expr(self.trellis_bits == 4):
+            return ld_shared_u32(b_region + (tile_base_u32 + lane) * Int32(4)), Uint32(0)
+        first = tile_base_u32 + (lane >> Int32(1)) * Int32(3) + (lane & Int32(1))
+        return (
+            ld_shared_u32(b_region + first * Int32(4)),
+            ld_shared_u32(b_region + (first + Int32(1)) * Int32(4)),
+        )
+
+    @cute.jit
+    def _fitq_fragments(self, win_a: Uint32, win_b: Uint32, bits: cutlass.Constexpr[int]):
+        """Exact FP16 fragments ``2q - 2*centre`` of the lane's FITQ words
+        (warp-collective: every lane of the warp must call it)."""
+        lane = cute.arch.lane_idx()
+        if cutlass.const_expr(int(bits) == 4):
+            return fitq_t4_own_word_to_half2x4(win_a, lane)
+        return fitq_t6_pair_words_to_half2x4(win_a, win_b, lane)
+
+    @cute.jit
+    def _fitq_row_scales(self, global_scale: cute.Tensor, expert_idx: Int32,
+                         output_n_tile: Int32) -> Int64:
+        """Address of the FP16 ``fitq_srow`` of this tile's first output column.
+
+        The tier's ``global_scale`` slot carries its raw row scales. FC1
+        (projection-major W13) tables mirror the payload planes:
+        ``[gate experts, N/2]`` then ``[up experts, N/2]``, the up plane at
+        half the table; FC2 tables are ``[experts, N]``."""
+        n0 = output_n_tile.to(Int64) * Int64(self.tile_n)
+        index = Int64(expert_idx) * Int64(self.size_n) + n0
+        if cutlass.const_expr(self.weight_layout_trellis256_proj):
+            half = Int64(self.size_n // 2)
+            proj = (n0 >= half).to(Int64)
+            plane = Int64(cute.size(global_scale)) // Int64(2)
+            index = proj * plane + Int64(expert_idx) * half + (n0 - proj * half)
+        return get_ptr_as_int64(global_scale, Int32(0)) + index * Int64(2)
+
+    @cute.jit
     def _trellis_funnel256(self, a: Uint32, b: Uint32, s2: Int32):
         merged = (Int64(a) << Int64(32)) | Int64(b)
         return Uint32(merged >> Int64(s2))
@@ -4484,7 +4558,9 @@ class W4A16GemmKernel:
         trellis_lut_addr: Int64,
         bits: cutlass.Constexpr[int],
     ):
-        if cutlass.const_expr(self.trellis_codebook == "mcg"):
+        if cutlass.const_expr(self.fitq):
+            o0, o1, o2, o3 = self._fitq_fragments(win_a, win_b, bits)
+        elif cutlass.const_expr(self.trellis_codebook == "mcg"):
             if cutlass.const_expr(int(bits) == 6):
                 if cutlass.const_expr(self.is_fp16):
                     o0, o1, o2, o3 = packed_dequant_trellis_stream_to_half2x4(
@@ -4829,7 +4905,12 @@ class W4A16GemmKernel:
         )
         wa = [Uint32(0), Uint32(0), Uint32(0), Uint32(0)]
         wb = [Uint32(0), Uint32(0), Uint32(0), Uint32(0)]
-        if cutlass.const_expr(self.trellis_bits == 4):
+        if cutlass.const_expr(self.fitq):
+            # Raw tile words; the decode gathers each lane's FITQ group.
+            for jj in cutlass.range_constexpr(4):
+                tbase = base_u32 + Int32(jj * tile_u32)
+                wa[jj], wb[jj] = self._fitq_lane_words(b_region, tbase, lane)
+        elif cutlass.const_expr(self.trellis_bits == 4):
             # K4's eight codes occupy exactly one ring word per lane.  The
             # preceding word is already held by the preceding warp lane.
             previous_lane = (lane + Int32(31)) & Int32(31)
@@ -6168,6 +6249,57 @@ class W4A16GemmKernel:
         cute.arch.sync_threads()
 
     @cute.jit
+    def _fitq_row_scale_pair(self, row_scales: Int64, even_column: Int32):
+        """FP32 factors ``fp32(fitq_srow) * unit / 2`` of columns
+        ``even_column`` and ``even_column + 1`` (one aligned FP16 pair)."""
+        word = ld_global_nc_u32(row_scales + even_column.to(Int64) * Int64(2))
+        lo, hi = f16x2_to_f32x2(word)
+        unit = cutlass.Float32(self.fitq_output_unit)
+        return lo * unit, hi * unit
+
+    @cute.jit
+    def _fitq_scale_m8(self, acc, row_scales: Int64, tid: Int32):
+        """Scale M8 accumulators by their output column's FITQ row factor.
+
+        Fragment ``4*jj + i`` holds column ``64*warp + 16*jj + lane/4``
+        (``+8`` for ``i >= 2``); warps past the N warps hold no output."""
+        lane = tid & Int32(31)
+        warp = tid // Int32(32)
+        if warp < Int32(self.tb_n_warps):
+            column = warp * Int32(64) + lane // Int32(4)
+            for jj in cutlass.range_constexpr(4):
+                for half in cutlass.range_constexpr(2):
+                    scale_lo, scale_hi = self._fitq_row_scale_pair(
+                        row_scales, (column + Int32(16 * jj + 8 * half)) & Int32(-2))
+                    scale = cutlass.select_((lane & Int32(4)) != Int32(0), scale_hi, scale_lo)
+                    for row in cutlass.range_constexpr(2):
+                        i = jj * 4 + 2 * half + row
+                        frag = acc[i // _SCALAR_ACC_FRAGMENT_WIDTH]
+                        frag[i % _SCALAR_ACC_FRAGMENT_WIDTH] = (
+                            frag[i % _SCALAR_ACC_FRAGMENT_WIDTH] * scale)
+
+    @cute.jit
+    def _fitq_scale_large_m(self, acc, row_scales: Int64, tid: Int32):
+        """Scale one M16 block's accumulators by their column's FITQ row scale.
+
+        Fragment ``8*jj + 4*h + 2*r + c`` holds column
+        ``64*warp + 16*jj + 8*h + 2*(lane % 4) + c`` (``r`` selects row +8)."""
+        lane = tid & Int32(31)
+        warp = tid // Int32(32)
+        if warp < Int32(self.tb_n_warps):
+            column = warp * Int32(64) + (lane % Int32(4)) * Int32(2)
+            for jj in cutlass.range_constexpr(4):
+                for h in cutlass.range_constexpr(2):
+                    scales = self._fitq_row_scale_pair(row_scales, column + Int32(16 * jj + 8 * h))
+                    for c in cutlass.range_constexpr(2):
+                        scale = scales[c]
+                        for r in cutlass.range_constexpr(2):
+                            i = jj * 8 + 4 * h + 2 * r + c
+                            frag = acc[i // _SCALAR_ACC_FRAGMENT_WIDTH]
+                            frag[i % _SCALAR_ACC_FRAGMENT_WIDTH] = (
+                                frag[i % _SCALAR_ACC_FRAGMENT_WIDTH] * scale)
+
+    @cute.jit
     def _store_tile_m8(
         self,
         acc,
@@ -6177,6 +6309,7 @@ class W4A16GemmKernel:
         output_n_tile: Int32,
         block_valid_rows: Int32,
         global_scale_f32: cutlass.Float32,
+        row_scales: Int64 | None = None,
     ):
         if cutlass.const_expr(self.has_n_tile_tail):
             (
@@ -6198,6 +6331,9 @@ class W4A16GemmKernel:
                 c_sh_rd,
             ) = self._output_store_cursor(tid, output_n_tile)
             c_gl_stride_covered = c_gl_stride
+        if cutlass.const_expr(row_scales is not None):
+            # FITQ: each fragment row is one output column (swap-AB M8 MMA).
+            self._fitq_scale_m8(acc, row_scales, tid)
         c_sh_wr = (
             Int32(8) * c_sh_stride * (((tid & Int32(31)) % Int32(4)) * Int32(2))
             + (tid & Int32(31)) // Int32(4)
@@ -6522,6 +6658,7 @@ class W4A16GemmKernel:
         output_n_tile: Int32,
         block_valid_rows: Int32,
         global_scale_f32: cutlass.Float32,
+        row_scales: Int64 | None = None,
     ):
         if cutlass.const_expr(self.has_n_tile_tail):
             (
@@ -6543,6 +6680,10 @@ class W4A16GemmKernel:
                 c_sh_rd,
             ) = self._output_store_cursor(tid, output_n_tile)
             c_gl_stride_covered = c_gl_stride
+        if cutlass.const_expr(row_scales is not None):
+            for mb in cutlass.range_constexpr(self.cta_m_blocks):
+                self._fitq_scale_large_m(
+                    (acc0, acc1, acc2, acc3)[mb], row_scales, tid)
         c_sh_wr = (
             Int32(4) * c_sh_stride * ((tid & Int32(31)) // Int32(4))
             + (tid & Int32(31)) % Int32(4)
