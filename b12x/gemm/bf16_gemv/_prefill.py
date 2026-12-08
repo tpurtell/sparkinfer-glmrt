@@ -23,7 +23,7 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.compiler import DimKey, KernelCompileSpec, compile as b12x_compile, launch, run_compiled, tensor_key
 from b12x._lib.utils import current_cuda_stream
 from b12x._lib.intrinsics import pack_f32x2_to_bfloat2, st_global_u32
-from b12x._lib.live_rows import exit_thread, load_live_rows
+from b12x._lib.live_rows import exit_thread, issue_live_rows, resolve_live_rows
 
 def _to_kernel_tensor(tensor, dtype, *, dynamic_layout=False):
     if hasattr(tensor, "fake_mode"):
@@ -344,13 +344,10 @@ class Bf16PrefillKernel:
     ):
         tidx, _, _ = cute.arch.thread_idx()
         m_tile, n_tile, block_z = cute.arch.block_idx()
-        live_tokens = load_live_rows(num_tokens, live_rows_ptr)
+        live_tokens = num_tokens
+        raw_live = num_tokens
         if const_expr(live_rows_ptr is not None):
-            if const_expr(live_rows_min is not None):
-                if live_tokens < live_rows_min:
-                    exit_thread()
-            if m_tile * Int32(self.tile_m) >= live_tokens:
-                exit_thread()
+            raw_live = issue_live_rows(num_tokens, live_rows_ptr)
         k_part = block_z if const_expr(self.split_k > 1) else Int32(0)
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
@@ -390,6 +387,16 @@ class Bf16PrefillKernel:
             cta_layout_vmnk=cute.make_layout((1, 1, 1, 1)),
         )
         cute.arch.sync_threads()
+        if const_expr(live_rows_ptr is not None):
+            # Resolved after the CTA prologue (descriptor prefetch, scales, barrier init),
+            # which overlaps the header load, and before any TMA load is issued. The exit
+            # is CTA-uniform.
+            live_tokens = resolve_live_rows(raw_live, num_tokens)
+            if const_expr(live_rows_min is not None):
+                if live_tokens < live_rows_min:
+                    exit_thread()
+            if m_tile * Int32(self.tile_m) >= live_tokens:
+                exit_thread()
 
         gA = cute.local_tile(
             source,
