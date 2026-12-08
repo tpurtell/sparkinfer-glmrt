@@ -65,7 +65,7 @@ from b12x._lib.intrinsics import (
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo, _ld_cached, _ld_stream
 
 from ._fp8_weights import _e4m3x4_bf16x2x2, _e4m3x8_scaled_bf16, _ld_f32
-from ._live_rows import exit_thread, load_live_rows
+from ._live_rows import exit_thread, issue_live_rows, ld_global_i32_held, resolve_live_rows
 
 META_HEAD = 4
 
@@ -214,10 +214,10 @@ class MoePrep:
         ids_at = Int64(ids.toint())
         rows_at = Int64(pair_row.toint())
         pos_at = Int64(pair_pos.toint())
-        eff_rows = rows
+        raw_live = rows
         if const_expr(live_rows_ptr is not None):
-            eff_rows = load_live_rows(rows, live_rows_ptr)
-        pairs = eff_rows * Int32(self.top_k)
+            raw_live = issue_live_rows(rows, live_rows_ptr)
+        pairs = rows * Int32(self.top_k)
         if tidx < e_count:
             counts[tidx] = Int32(0)
         g = tidx
@@ -225,6 +225,9 @@ class MoePrep:
             _set_i32(rows_at, g, Int32(-1))
             g = g + Int32(self.threads)
         cute.arch.sync_threads()
+        if const_expr(live_rows_ptr is not None):
+            # Resolved after the pair-map fill and its barrier: the header load overlaps them.
+            pairs = resolve_live_rows(raw_live, rows) * Int32(self.top_k)
         p = tidx
         while p < pairs:
             e = _i32_at(ids_at, p)
@@ -434,8 +437,16 @@ class MoeCombine:
     def kernel(self, y: cute.Pointer, pair_pos: cute.Pointer, weights: cute.Pointer, out: cute.Pointer,
                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int32(cute.arch.block_idx()[0])
+        raw_live = rows
         if const_expr(live_rows_ptr is not None):
-            if row >= load_live_rows(rows, live_rows_ptr):
+            raw_live = issue_live_rows(rows, live_rows_ptr)
+            # The row's route positions load with the header (the bucket's pair map is in
+            # bounds; a row past the live count reads a stale entry and leaves unused).
+            first_pos = cute.make_rmem_tensor(cute.make_layout((self.top_k,), stride=(1,)), Int32)
+            for k in cutlass.range_constexpr(self.top_k):
+                first_pos[k] = ld_global_i32_held(Int64(pos_base(pair_pos))
+                                                  + Int64(row * Int32(self.top_k) + Int32(k)) * Int64(4))
+            if row >= resolve_live_rows(raw_live, rows):
                 exit_thread()
         tidx = Int32(cute.arch.thread_idx()[0])
         destination = Int64(out.toint()) + Int64(row) * Int64(self.hidden * 2)
@@ -449,7 +460,10 @@ class MoeCombine:
                 for j in cutlass.range_constexpr(8):
                     acc[j] = Float32(0.0)
                 for k in cutlass.range_constexpr(self.top_k):
-                    p = _i32_at(Int64(pos_base(pair_pos)), row * Int32(self.top_k) + Int32(k))
+                    if const_expr(live_rows_ptr is not None):
+                        p = first_pos[k]
+                    else:
+                        p = _i32_at(Int64(pos_base(pair_pos)), row * Int32(self.top_k) + Int32(k))
                     if p >= Int32(0):
                         w = Float32(1.0)
                         if const_expr(not self.unit_weights):
