@@ -88,6 +88,7 @@ from ._gqa_warp_verify import (
     rcp_approx_ftz_f32,
     st_shared_i64,
 )
+from ._live_rows import exit_thread, load_live_rows
 from ._mimo_kernels import LOG2_E, MAX_SPLITS, MimoGqaAttention, MimoSplitMerge, _ceil
 from ._fp8_weights import _e4m3x8_scaled_bf16
 
@@ -2746,13 +2747,17 @@ class InklingGqaAttention(MimoGqaAttention):
                sinks: cute.Pointer, out: cute.Pointer, partial_out: cute.Pointer, partial_lse: cute.Pointer,
                rows: Int32, table_stride: Int32, tiles: Int32, splits: Int32, q_layout: cute.ComposedLayout,
                k_layout: cute.ComposedLayout, v_layout: cute.ComposedLayout, p_layout: cute.ComposedLayout,
-               tiled_mma_qk: cute.TiledMma, tiled_mma_pv: cute.TiledMma):
+               tiled_mma_qk: cute.TiledMma, tiled_mma_pv: cute.TiledMma, live_rows_ptr: cute.Pointer | None = None):
         block, kv_head_idx, split_idx = cute.arch.block_idx()
         thread = Int32(cute.arch.thread_idx()[0])
         kv_head = Int32(kv_head_idx)
         split = Int32(split_idx)
         row0 = Int64(tile_rows[Int64(block)])
         live = Int32(rows) - Int32(row0)
+        if const_expr(live_rows_ptr is not None):
+            live = load_live_rows(rows, live_rows_ptr) - Int32(row0)
+            if live <= Int32(0):
+                exit_thread()
         if live > Int32(self.tokens):
             live = Int32(self.tokens)
         # Segment starts are absolute packed-row indices, not logical positions.
@@ -2989,8 +2994,12 @@ class InklingSplitMerge(MimoSplitMerge):
 
     @cute.kernel
     def kernel(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
-               sinks: cute.Pointer, out: cute.Pointer, rows: Int32, max_splits: Int32):
+               sinks: cute.Pointer, out: cute.Pointer, rows: Int32, max_splits: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         head_i, row_i, _ = cute.arch.block_idx()
+        if const_expr(live_rows_ptr is not None):
+            if Int64(row_i) >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         lane = Int32(cute.arch.thread_idx()[0])
         head, row = Int64(head_i), Int64(row_i)
         if const_expr(self.per_row_splits):
