@@ -79,6 +79,7 @@ from b12x._lib.intrinsics import (
     f16x2_to_f32x2,
     fabs_f32,
     fmax_f32,
+    fmin_f32,
     get_ptr_as_int64,
     half2_mul,
     ld_global_nc_u32,
@@ -94,6 +95,7 @@ from b12x._lib.intrinsics import (
     pack_f32x2_to_f16x2,
     packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4,
     shared_ptr_to_u32,
+    st_global_f32,
     st_global_u32,
     st_global_v2_u32,
     st_global_v2_u32_l2hint,
@@ -121,9 +123,25 @@ from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
 from .k4_mul1_policy import resolve_k4_mul1_ws_policy
 from .kernel import _SQG_XOR_CHEB_T12_LUT_ENTRIES, _lane_bit_sign_f32
 from .ws_a8 import (
+    A8_H2_ABS_MASK,
+    A8_H2_NEG_ONE,
+    A8_H2_ONE,
+    A8_H2_PRESCALE,
+    A8_INV_MAX,
     A8_MAGIC_BITS,
+    A8_H2_LIFT,
+    A8_ROT_UNSCALE,
+    A8_TINY_AMAX,
     A8_W_SCALE,
     a8_rescale,
+    b32_and,
+    h2_add,
+    h2_butterfly,
+    h2_fma,
+    h2_max,
+    h2_mul,
+    h2_pair_scale_to_s8x4,
+    h2_sub,
     dp4a_s8_ones,
     f16x2_pair_to_s8x4,
     f32x4_to_s8x4,
@@ -438,6 +456,16 @@ def ws_prerotate_default(wire: bool, activations: str, capability=None) -> bool:
     return tuple(capability) != (12, 1)
 
 
+def ws_a8_prerotate_default(capability=None) -> bool:
+    """Whether native FITQ A8 warp-specialized FC1 hoists its rotate + quantize
+    pass (one launch writing route-major int8 gate and up rows with their K128
+    scales) or runs it in the FC1 producers. Measurements: PeerSwarm #490."""
+    if capability is None:
+        import torch
+        capability = tuple(torch.cuda.get_device_capability())
+    return tuple(capability) != (12, 1)
+
+
 class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
     """Warp-specialized two-tier mixed Trellis for packed-route prefill."""
 
@@ -461,6 +489,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         compact_weights: bool = False,
         prerotate: bool | None = None,
         row_addresses: bool = False,
+        a8_schedule: str | None = None,
     ):
         super().__init__(driver=driver, tier0=tier0, tier1=tier1,
                          descriptor_bits=descriptor_bits, compact_weights=compact_weights)
@@ -479,10 +508,31 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         # Hoisted token-major FC1 input rotation (one launch ahead of FC1)
         # versus in-tile rotation by the FC1 producers. Bit-identical; None
         # resolves the measured hardware-class default (`ws_prerotate_default`).
-        if prerotate and (self.ws_wire or activations != "a16"):
+        if a8_schedule not in (None, "retrofit", "native"):
+            raise ValueError(f"unsupported A8 schedule {a8_schedule!r}")
+        # FITQ A8 native schedule: the input rotation runs in packed FP16 with
+        # a quarter row per thread and quantizes straight to the IMMA K order,
+        # either in the FC1 producers or hoisted once per route ahead of FC1.
+        # "retrofit" keeps the BF16 kernel's per-lane FP32 rotation.
+        self.ws_a8_native = bool(
+            activations == "a8" and driver.fc1.fitq and a8_schedule != "retrofit"
+        )
+        if a8_schedule == "native" and not self.ws_a8_native:
+            raise ValueError("the native A8 schedule requires FITQ A8 activations")
+        a8_hoist_ok = (
+            self.ws_a8_native and not self.ws_wire and int(driver.top_k) <= 8
+            and int(driver.moe_block_size) in (16, 32, 64)
+        )
+        if prerotate and (self.ws_wire or activations != "a16") and not a8_hoist_ok:
             raise ValueError("hoisted WS prerotation needs BF16 input rows and A16 activations")
-        self.ws_prerotate = (ws_prerotate_default(self.ws_wire, activations)
-                             if prerotate is None else bool(prerotate))
+        if self.ws_a8_native:
+            self.ws_prerotate = bool(
+                a8_hoist_ok
+                and (ws_a8_prerotate_default() if prerotate is None else prerotate)
+            )
+        else:
+            self.ws_prerotate = (ws_prerotate_default(self.ws_wire, activations)
+                                 if prerotate is None else bool(prerotate))
         if self.row_addresses:
             self.ws_prerotate = False
         if ws_tile_n is None:
@@ -505,7 +555,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             capacity=int(d.size_m),
             block=block,
         )
-        if prerotate is None and not self.row_addresses and ws_policy.override_prerotate is not None:
+        if (prerotate is None and not self.row_addresses and not self.ws_a8_native
+                and ws_policy.override_prerotate is not None):
             self.ws_prerotate = bool(ws_policy.override_prerotate)
         is_ernie55f_sm120 = ws_policy.is_ernie_sm120
         is_ernie55f_sm121 = ws_policy.is_ernie_sm121
@@ -613,6 +664,14 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self.ws_bc_slot = 4 * (max(self.ws_tiles) // 16) * 32 * self.ws_max_bits
         self.ws_tile_slot = 4 * (_TILE_HEADER_WORDS + block)
         self.ws_a8 = activations == "a8"
+        # The native in-tile rotation holds a quarter row (16 packed words) and
+        # its SUH words per producer thread, and the A8 consumers need far
+        # fewer than the BF16 kernel's 208: 112 producer registers against 192
+        # (256 * 192 + 128 * 112 = 63488, leaving the setmaxnreg pool the slack
+        # an exact 65536 split deadlocks without).
+        self.ws_producer_regs, self.ws_consumer_regs = (
+            (112, 192) if self.ws_a8_native else (_PRODUCER_REGS, _CONSUMER_REGS)
+        )
         self.ws_fitq_a8_t6 = bool(self.ws_a8 and self.ws_fitq and (6 in self.ws_bits))
         # FITQ A8 stores each row's per-K128 scale (+ t6 bias) in the unused bytes
         # 128..135 of the row's 256-byte A slot, preserving a_stages=3, bc_stages=4.
@@ -776,6 +835,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 self.ws_fused_fc1_act,
                 self.ws_stream_store,
             ),)
+        if self.ws_a8_native:
+            key += (("fitq_a8_native", 1),)
         return key + (("row_addresses",),) if self.row_addresses else key
 
     def _ws_set_phase(self, is_fc1: bool):
@@ -944,7 +1005,9 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self._ws_set_phase(True)
         # The fused FC1+activation kernel is its own entry point, so the plain FC1 kernel keeps
         # the parameter list every other target and family compiles.
-        if cutlass.const_expr(self.ws_fused_fc1_act):
+        if cutlass.const_expr("nofc1" in self.ws_exp):
+            pass
+        elif cutlass.const_expr(self.ws_fused_fc1_act):
             self.ws_fc1_act_kernel(
                 rotation_input,
                 t0_w13,
@@ -1003,7 +1066,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 min_blocks_per_mp=1,
                 stream=stream,
             )
-        if cutlass.const_expr(not self.ws_fused_fc1_act):
+        if cutlass.const_expr(not self.ws_fused_fc1_act and "noact" not in self.ws_exp):
             self.ws_act_kernel(
                 fc1,
                 activated,
@@ -1021,30 +1084,31 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 stream=stream,
             )
         self._ws_set_phase(False)
-        self.ws_fc2_kernel(
-            activated,
-            t0_w2,
-            t1_w2,
-            t0_w2_global,
-            t1_w2_global,
-            fc2,
-            packed_route_indices,
-            block_expert_ids,
-            packed_route_count,
-            descriptor_map,
-            trellis_lut,
-            tier0_num_experts,
-            tier1_num_experts,
-            tier0_fc2_experts,
-            tier1_fc2_experts,
-            active_m,
-            workspace,
-        ).launch(
-            grid=(grid_x, 1, 1),
-            block=[self.ws_threads, 1, 1],
-            min_blocks_per_mp=1,
-            stream=stream,
-        )
+        if cutlass.const_expr("nofc2" not in self.ws_exp):
+            self.ws_fc2_kernel(
+                activated,
+                t0_w2,
+                t1_w2,
+                t0_w2_global,
+                t1_w2_global,
+                fc2,
+                packed_route_indices,
+                block_expert_ids,
+                packed_route_count,
+                descriptor_map,
+                trellis_lut,
+                tier0_num_experts,
+                tier1_num_experts,
+                tier0_fc2_experts,
+                tier1_fc2_experts,
+                active_m,
+                workspace,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self.ws_threads, 1, 1],
+                min_blocks_per_mp=1,
+                stream=stream,
+            )
         self.ws_smem_bytes = self._ws_max_smem_bytes
         self.shared_words = self._ws_max_shared_words
 
@@ -1062,11 +1126,18 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         tid, _, _ = cute.arch.thread_idx()
         cta, _, _ = cute.arch.block_idx()
         grid, _, _ = cute.arch.grid_dim()
-        self._run_input_rotation_token_major_ws(
-            x, gate, up, gate_suh, up_suh, ids, global_to_combined,
-            route_num_experts, total_experts, Int32(tid), Int32(cta),
-            Int32(grid), active_m,
-        )
+        if cutlass.const_expr(self.ws_a8_native):
+            self._ws_a8_prerotate(
+                x, gate, up, gate_suh, up_suh, ids, global_to_combined,
+                route_num_experts, total_experts, Int32(tid), Int32(cta),
+                Int32(grid), active_m,
+            )
+        else:
+            self._run_input_rotation_token_major_ws(
+                x, gate, up, gate_suh, up_suh, ids, global_to_combined,
+                route_num_experts, total_experts, Int32(tid), Int32(cta),
+                Int32(grid), active_m,
+            )
 
     @cute.kernel
     def ws_act_kernel(
@@ -1331,7 +1402,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         lut_addr = get_ptr_as_int64(trellis_lut, Int32(0))
         if tid >= Int32(self.ws_consumer_slots):
             if cutlass.const_expr(self.ws_setmaxnreg):
-                cute.arch.warpgroup_reg_dealloc(_PRODUCER_REGS)
+                cute.arch.warpgroup_reg_dealloc(self.ws_producer_regs)
             self._ws_producer(
                 is_fc1,
                 k_size,
@@ -1362,7 +1433,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             )
         else:
             if cutlass.const_expr(self.ws_setmaxnreg):
-                cute.arch.warpgroup_reg_alloc(_CONSUMER_REGS)
+                cute.arch.warpgroup_reg_alloc(self.ws_consumer_regs)
             if cutlass.const_expr(self.ws_consumer_slots == self.ws_consumer_threads):
                 self._ws_consumer(
                     is_fc1, k_size, n_total, base, lut_addr, tid, c_out, intermediate_rotations
@@ -1756,7 +1827,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
     ):
         """Source row element offsets of the rows this producer thread copies
         (rows ptid/16 + 8i): tokens for FC1, routes for FC2, -1 for padding."""
-        if cutlass.const_expr((is_fc1 and self.ws_wire) or (not is_fc1 and self.ws_a8)):
+        if cutlass.const_expr(
+            (is_fc1 and self.ws_wire) or (not is_fc1 and self.ws_a8)
+            or (is_fc1 and self.ws_a8_native and self.ws_prerotate)
+        ):
             self._ws_load_rows_wire(rows, packed_route_indices, rb, ptid, live, a_src, is_fc1)
         else:
             c_off = (ptid & Int32(15)) * Int32(8)
@@ -1986,7 +2060,13 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         nt: Int32,
         n_tiles: Int32,
     ):
-        if cutlass.const_expr(is_fc1 and self.ws_prerotate):
+        if cutlass.const_expr(is_fc1 and self.ws_prerotate and self.ws_a8_native):
+            # Hoisted int8 rows + K128 scales: the FC2 A8 row format.
+            if nt >= n_tiles // Int32(2):
+                self._ws_issue_a8(k_size, a_up, rows, base, slot, kblock, ptid, bar)
+            else:
+                self._ws_issue_a8(k_size, a_src, rows, base, slot, kblock, ptid, bar)
+        elif cutlass.const_expr(is_fc1 and self.ws_prerotate):
             if nt >= n_tiles // Int32(2):
                 self._ws_issue_a(k_size, a_up, rows, base, slot, kblock, ptid, bar)
             else:
@@ -2173,6 +2253,202 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                     base + Int32(self.ws_s_off) + slot * Int32(self.ws_s_slot) + row * Int32(4),
                                     cutlass.Float32(0.0),
                                 )
+
+    # ------------------------------------------------------------------
+    # Native FITQ A8 input rotation (packed FP16, a quarter row per thread)
+    # ------------------------------------------------------------------
+
+    @cute.jit
+    def _a8_rot32(self, xs, sw, lane: Int32):
+        """int8(had128(x * suh)) for the 32 K elements one lane of a quad holds
+        (the quad's four lanes hold one 128-wide row block: lane p elements
+        32p..32p+31 as 16 f16x2 words). ``xs`` are the prescaled FP16 inputs,
+        ``sw`` the SUH words. All seven butterfly stages run in packed FP16
+        (the 2^-3 prescale keeps the unnormalized sums in range; each stage
+        rounds once, well under the int8 step). Returns the eight int8x4 words
+        of the lane's two K16 chunks in IMMA K order, the block's real scale
+        and its -sum(q) * scale bias (quad-uniform)."""
+        w = [h2_mul(xs[i], sw[i]) for i in range(16)]
+        # Element bits 5, 6: across the quad's lanes.
+        for bi in cutlass.range_constexpr(2):
+            sgn = cutlass.select_(
+                ((lane >> Int32(bi)) & Int32(1)) != Int32(0),
+                Uint32(A8_H2_NEG_ONE), Uint32(A8_H2_ONE),
+            )
+            for i in cutlass.range_constexpr(16):
+                w[i] = h2_fma(w[i], sgn, cute.arch.shuffle_sync_bfly(w[i], offset=1 << bi))
+        # Element bit 0: inside each packed pair.
+        for i in cutlass.range_constexpr(16):
+            w[i] = h2_butterfly(w[i])
+        # Element bits 1..4: across the lane's words.
+        for bi in cutlass.range_constexpr(4):
+            b = 1 << bi
+            for i in cutlass.range_constexpr(16):
+                if cutlass.const_expr(i & b == 0):
+                    lo = w[i]
+                    hi = w[i | b]
+                    w[i] = h2_add(lo, hi)
+                    w[i | b] = h2_sub(lo, hi)
+        m = b32_and(w[0], Uint32(A8_H2_ABS_MASK))
+        for i in cutlass.range_constexpr(1, 16):
+            m = h2_max(m, b32_and(w[i], Uint32(A8_H2_ABS_MASK)))
+        m0, m1 = f16x2_to_f32x2(m)
+        amax = fmax_f32(m0, m1)
+        for bi in cutlass.range_constexpr(2):
+            amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << bi))
+        # A tiny block (127 / amax past the FP16 range) is first lifted by an
+        # exact 2^12, so it keeps all 127 levels instead of a clamped scale.
+        tiny = amax < cutlass.Float32(A8_TINY_AMAX)
+        lift = cutlass.select_(tiny, Uint32(A8_H2_LIFT), Uint32(A8_H2_ONE))
+        amax = amax * cutlass.select_(tiny, cutlass.Float32(4096.0), cutlass.Float32(1.0))
+        unscale = cutlass.select_(
+            tiny, cutlass.Float32(A8_ROT_UNSCALE / 4096.0), cutlass.Float32(A8_ROT_UNSCALE)
+        )
+        inv = cutlass.Float32(0.0)
+        if amax > cutlass.Float32(0.0):
+            inv = fmin_f32(cutlass.Float32(127.0) / amax, cutlass.Float32(A8_INV_MAX))
+        inv2 = pack_f32x2_to_f16x2(inv, inv)
+        inv_r, _inv_hi = f16x2_to_f32x2(inv2)
+        a_sc = cutlass.Float32(0.0)
+        if amax > cutlass.Float32(0.0):
+            a_sc = unscale / inv_r
+        q = []
+        for ch in cutlass.range_constexpr(2):
+            for t in cutlass.range_constexpr(4):
+                q.append(h2_pair_scale_to_s8x4(
+                    h2_mul(w[8 * ch + t], lift), h2_mul(w[8 * ch + t + 4], lift), inv2
+                ))
+        bias = cutlass.Float32(0.0)
+        if cutlass.const_expr(self.ws_fitq_a8_t6):
+            s_sum = Int32(0)
+            for i in cutlass.range_constexpr(8):
+                s_sum = dp4a_s8_ones(q[i], s_sum)
+            for bi in cutlass.range_constexpr(2):
+                s_sum = s_sum + cute.arch.shuffle_sync_bfly(s_sum, offset=1 << bi)
+            bias = -cutlass.Float32(s_sum) * a_sc
+        return q, a_sc, bias
+
+    @cute.jit
+    def _ws_rotate_block_a8(self, base: Int32, slot: Int32, valid: Int32, sw, ptid: Int32):
+        """Rotate + quantize one staged 128-wide K block in place: a quad per
+        row (a warp takes eight rows per pass), BF16 chunks in, int8 chunks in
+        the IMMA layout plus the row's scale (and t6 bias) out."""
+        lane = ptid & Int32(31)
+        part = lane & Int32(3)
+        quad = lane >> Int32(2)
+        warp = ptid >> Int32(5)
+        a_slot = base + Int32(self.ws_a_off) + slot * Int32(self.ws_a_slot)
+        sws = [h2_mul(sw[i], Uint32(A8_H2_PRESCALE)) for i in range(16)]
+        for g in cutlass.range_constexpr((self.ws_m + 31) // 32):
+            first_row = Int32(8) * (warp + Int32(_PRODUCER_WARPS * g))
+            row = first_row + quad
+            row_base = a_slot + row * Int32(256)
+            if first_row < valid and first_row < Int32(self.ws_m):
+                xs = []
+                for i in cutlass.range_constexpr(4):
+                    # 16-byte BF16 chunk c = 4 part + i at (c & 8) | ((c ^ row) & 7).
+                    c = part * Int32(4) + Int32(i)
+                    pos = (c & Int32(8)) | ((c ^ row) & Int32(7))
+                    x0, x1, x2, x3 = ld_shared_v4_u32(row_base + pos * Int32(16))
+                    xs.extend((x0, x1, x2, x3))
+                xh = [cvt_bf16x2_to_f16x2(xs[i]) for i in range(16)]
+                q, a_sc, bias = self._a8_rot32(xh, sws, lane)
+                for ch in cutlass.range_constexpr(2):
+                    c8 = part * Int32(2) + Int32(ch)
+                    st_shared_v4_u32(
+                        row_base + ((c8 ^ row) & Int32(7)) * Int32(16),
+                        q[4 * ch], q[4 * ch + 1], q[4 * ch + 2], q[4 * ch + 3],
+                    )
+                if part == Int32(0):
+                    st_shared_f32(row_base + Int32(128), a_sc)
+                    if cutlass.const_expr(self.ws_fitq_a8_t6):
+                        st_shared_f32(row_base + Int32(132), bias)
+            else:
+                if part == Int32(0) and first_row < Int32(self.ws_m):
+                    st_shared_f32(row_base + Int32(128), cutlass.Float32(0.0))
+                    if cutlass.const_expr(self.ws_fitq_a8_t6):
+                        st_shared_f32(row_base + Int32(132), cutlass.Float32(0.0))
+
+    @cute.jit
+    def _ws_a8_prerotate(
+        self,
+        x_input: cute.Tensor,
+        a_gate: cute.Tensor,
+        a_up: cute.Tensor,
+        gate_suh: cute.Tensor,
+        up_suh: cute.Tensor,
+        raw_topk_ids: cute.Tensor,
+        global_to_combined: cute.Tensor,
+        route_num_experts: Int32,
+        total_experts: Int32,
+        tid: Int32,
+        cta: Int32,
+        grid_x: Int32,
+        active_m: Int32,
+    ):
+        """Hoisted native A8 FC1 input: one warp per (token, 128-wide K block)
+        reads the token's block once and writes each route's int8 gate and up
+        row blocks (the FC2 A8 row format: K int8 in IMMA order, then K/128
+        FP32 scales, then K/128 t6 biases, at a 2K-byte row stride)."""
+        lane = tid & Int32(31)
+        part = lane & Int32(3)
+        quad = lane >> Int32(2)
+        warps_per_cta = Int32(self.cta_threads // 32)
+        hidden = Int64(self.hidden_size)
+        nblk = Int32(self.hidden_size // 128)
+        unit = cta * warps_per_cta + (tid >> Int32(5))
+        unit_stride = grid_x * warps_per_cta
+        x_base = get_ptr_as_int64(x_input, Int64(0))
+        suh_bases = (get_ptr_as_int64(gate_suh, Int64(0)), get_ptr_as_int64(up_suh, Int64(0)))
+        out_bases = (get_ptr_as_int64(a_gate, Int64(0)), get_ptr_as_int64(a_up, Int64(0)))
+        col = Int64(part) * Int64(32)
+        while unit < active_m * nblk:
+            token = unit // nblk
+            blk = unit - token * nblk
+            my_expert = Int32(-1)
+            if lane < Int32(self.top_k):
+                global_expert = raw_topk_ids[token * Int32(self.top_k) + lane].to(Int32)
+                if global_expert >= Int32(0) and global_expert < route_num_experts:
+                    route_expert = global_to_combined[global_expert].to(Int32)
+                    if route_expert >= Int32(0) and route_expert < total_experts:
+                        my_expert = route_expert
+            expert = cute.arch.shuffle_sync(my_expert, quad)
+            ok = (expert >= Int32(0)).to(Int32)
+            safe = cutlass.select_(ok != Int32(0), expert, Int32(0))
+            blk_col = Int64(blk) * Int64(128) + col
+            xh = []
+            for i in cutlass.range_constexpr(4):
+                x0, x1, x2, x3 = ld_global_nc_v4_u32(
+                    x_base + (Int64(token) * hidden + blk_col) * Int64(2) + Int64(16 * i)
+                )
+                xh.append(h2_mul(cvt_bf16x2_to_f16x2(x0), Uint32(A8_H2_PRESCALE)))
+                xh.append(h2_mul(cvt_bf16x2_to_f16x2(x1), Uint32(A8_H2_PRESCALE)))
+                xh.append(h2_mul(cvt_bf16x2_to_f16x2(x2), Uint32(A8_H2_PRESCALE)))
+                xh.append(h2_mul(cvt_bf16x2_to_f16x2(x3), Uint32(A8_H2_PRESCALE)))
+            route = Int64(token) * Int64(self.top_k) + Int64(quad)
+            row_off = route * (hidden * Int64(2))
+            for proj in cutlass.range_constexpr(2):
+                sw = []
+                for i in cutlass.range_constexpr(4):
+                    s0, s1, s2, s3 = ld_global_nc_v4_u32(
+                        suh_bases[proj] + (Int64(safe) * hidden + blk_col) * Int64(2) + Int64(16 * i)
+                    )
+                    sw.extend((s0, s1, s2, s3))
+                q, a_sc, bias = self._a8_rot32(xh, sw, lane)
+                if ok != Int32(0):
+                    out = out_bases[proj] + row_off
+                    for ch in cutlass.range_constexpr(2):
+                        st_global_v4_u32(
+                            out + blk_col + Int64(16 * ch),
+                            q[4 * ch], q[4 * ch + 1], q[4 * ch + 2], q[4 * ch + 3],
+                        )
+                    if part == Int32(0):
+                        st_global_f32(out + hidden + Int64(blk) * Int64(4), a_sc)
+                        if cutlass.const_expr(self.ws_fitq_a8_t6):
+                            st_global_f32(
+                                out + hidden + Int64(self.hidden_size // 128 + blk) * Int64(4), bias
+                            )
+            unit += unit_stride
 
     @cute.jit
     def _ws_a8_store(self, a_slot: Int32, s_slot: Int32, row: Int32, l16: Int32, v):
@@ -2475,7 +2751,13 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             )
             ti += Int32(1)
             suh_addr = Int64(0)
-            if cutlass.const_expr(is_fc1 and not self.ws_prerotate):
+            if cutlass.const_expr(is_fc1 and not self.ws_prerotate and self.ws_a8_native):
+                # A quarter row (32 K) per thread: 16 SUH words per block.
+                suh_off = dcomb * Int32(k_size) + (ptid & Int32(3)) * Int32(32)
+                suh_addr = get_ptr_as_int64(gate_suh, suh_off)
+                if dnt >= n_tiles // Int32(2):
+                    suh_addr = get_ptr_as_int64(up_suh, suh_off)
+            elif cutlass.const_expr(is_fc1 and not self.ws_prerotate):
                 suh_off = dcomb * Int32(k_size) + l16 * Int32(8)
                 suh_addr = get_ptr_as_int64(gate_suh, suh_off)
                 if dnt >= n_tiles // Int32(2):
@@ -2484,7 +2766,23 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 suh_next[0], suh_next[1], suh_next[2], suh_next[3] = w0, w1, w2, w3
             b = Int32(0)
             while b < blocks_per_tile:
-                if cutlass.const_expr(is_fc1 and not self.ws_prerotate):
+                if cutlass.const_expr(is_fc1 and not self.ws_prerotate and self.ws_a8_native):
+                    # The block's SUH words load under the wait for its rows.
+                    sw = []
+                    for i in cutlass.range_constexpr(4):
+                        sa0, sa1, sa2, sa3 = ld_global_nc_v4_u32(
+                            suh_addr + Int64(b) * Int64(256) + Int64(16 * i)
+                        )
+                        sw.extend((sa0, sa1, sa2, sa3))
+                    a_slot = blk % Int32(na)
+                    _mbar_wait(
+                        base + Int32(self.ws_bar_a_raw) + a_slot * Int32(_BARRIER_BYTES),
+                        (blk // Int32(na)) & Int32(1),
+                    )
+                    if cutlass.const_expr("norot" not in self.ws_exp):
+                        self._ws_rotate_block_a8(base, a_slot, dvalid, sw, ptid)
+                    _mbar_arrive(base + Int32(self.ws_bar_a_full) + a_slot * Int32(_BARRIER_BYTES))
+                elif cutlass.const_expr(is_fc1 and not self.ws_prerotate):
                     suh_w = (suh_next[0], suh_next[1], suh_next[2], suh_next[3])
                     if b + Int32(1) < blocks_per_tile:
                         # The next block's SUH words load under this block's

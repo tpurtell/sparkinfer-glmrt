@@ -150,3 +150,93 @@ def dp4a_s8_ones(u, acc, *, loc=None, ip=None) -> Int32:
             loc=loc, ip=ip,
         )
     )
+
+
+# ---------------------------------------------------------------------------
+# Packed FP16 Hadamard + quantize helpers (FITQ A8 fast input rotation)
+# ---------------------------------------------------------------------------
+
+A8_H2_ONE = 0x3C003C00       # (+1.0, +1.0)
+A8_H2_NEG_ONE = 0xBC00BC00   # (-1.0, -1.0)
+A8_H2_PRESCALE = 0x30003000  # (0.125, 0.125)
+A8_H2_ABS_MASK = 0x7FFF7FFF
+# 1 / (prescale * sqrt(128)): real rotated value = packed value * this.
+A8_ROT_UNSCALE = 8.0 * 0.088388347648
+A8_INV_MAX = 65504.0
+A8_H2_LIFT = 0x6C006C00      # (4096.0, 4096.0)
+# Below this block absmax 127 / amax leaves the FP16 range (127 / 65504).
+A8_TINY_AMAX = 0.001953125
+
+
+def _h2_binary(name: str):
+    @dsl_user_op
+    def op(a, b, *, loc=None, ip=None) -> Uint32:
+        return Uint32(
+            _asm(
+                T.i32(),
+                [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
+                f"{name} $0, $1, $2;",
+                "=r,r,r",
+                loc=loc, ip=ip,
+            )
+        )
+
+    return op
+
+
+h2_add = _h2_binary("add.rn.f16x2")
+h2_sub = _h2_binary("sub.rn.f16x2")
+h2_mul = _h2_binary("mul.rn.f16x2")
+h2_max = _h2_binary("max.f16x2")
+b32_and = _h2_binary("and.b32")
+
+
+@dsl_user_op
+def h2_fma(a, b, c, *, loc=None, ip=None) -> Uint32:
+    """Packed ``a * b + c`` (one rounding per half)."""
+    return Uint32(
+        _asm(
+            T.i32(),
+            [Uint32(v).ir_value(loc=loc, ip=ip) for v in (a, b, c)],
+            "fma.rn.f16x2 $0, $1, $2, $3;",
+            "=r,r,r,r",
+            loc=loc, ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def h2_butterfly(a, *, loc=None, ip=None) -> Uint32:
+    """(lo + hi, lo - hi) of one packed pair."""
+    return Uint32(
+        _asm(
+            T.i32(),
+            [Uint32(a).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b32 s, k;\n"
+            "shf.l.wrap.b32 s, $1, $1, 16;\n"
+            "mov.b32 k, 0xBC003C00;\n"  # (+1.0, -1.0)
+            "fma.rn.f16x2 $0, $1, k, s; }",
+            "=r,r",
+            loc=loc, ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def h2_pair_scale_to_s8x4(lo, hi, inv2, *, loc=None, ip=None) -> Uint32:
+    """Two f16x2 words (k 2t,2t+1 and 2t+8,2t+9) -> int8x4 of round(v * inv):
+    fma(v, inv, 1536) lands the integer in each half's low mantissa byte
+    (|v * inv| <= 127.1)."""
+    return Uint32(
+        _asm(
+            T.i32(),
+            [Uint32(v).ir_value(loc=loc, ip=ip) for v in (lo, hi, inv2)],
+            "{ .reg .b32 c, x, y;\n"
+            "mov.b32 c, 0x66006600;\n"  # (1536.0, 1536.0)
+            "fma.rn.f16x2 x, $1, $3, c;\n"
+            "fma.rn.f16x2 y, $2, $3, c;\n"
+            "prmt.b32 $0, x, y, 0x6420; }",
+            "=r,r,r,r",
+            loc=loc, ip=ip,
+        )
+    )

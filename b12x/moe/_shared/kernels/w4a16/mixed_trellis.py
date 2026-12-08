@@ -2613,9 +2613,12 @@ def compile_mixed_trellis(
     workspace_sms: int | None = None,
     ws_prerotate: bool | None = None,
     row_addresses: bool = False,
+    a8_schedule: str | None = None,
     _kimi_tp6_override: bool | None = None,
     _k4_decode_override: bool | None = None,
 ) -> MixedTrellisCompileResult:
+    if a8_schedule is not None and (activations != "a8" or not warp_specialized):
+        raise ValueError("a8_schedule applies to warp-specialized A8 activations")
     if row_addresses and not 0 < int(size_m) <= 8192:
         raise ValueError("row-address WS capacity must be in 1..8192")
     if row_addresses and (not warp_specialized or activations != "a16"):
@@ -2756,6 +2759,7 @@ def compile_mixed_trellis(
                 compact_weights=compact_weights,
                 prerotate=ws_prerotate,
                 row_addresses=row_addresses,
+                **({} if a8_schedule is None else {"a8_schedule": a8_schedule}),
             )
         use_kimi_tp6 = (
             _kimi_tp6_override
