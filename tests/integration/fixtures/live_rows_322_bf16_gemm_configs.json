@@ -1,0 +1,6688 @@
+{
+ "source": "cuteafd #322 survey: every *_live program of the live-row families (cuteafd dev 97b8f96123, step5 77914d13d4, mimo 7847a9aa00, ergo a0829cf4f7, ernie f74609f140, hy4 aa4fd4364a, lfm3 1ad570faaa), traced on SparkInfer 30dce1e9; one entry per Bf16PrefillKernel built with a live_rows_ptr",
+ "qualified": [
+  "glmf",
+  "dsv4",
+  "glm",
+  "step5",
+  "lfm3"
+ ],
+ "configs": [
+  {
+   "n": 8,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_index_weight_live"
+   ]
+  },
+  {
+   "n": 8,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_index_weight_live"
+   ]
+  },
+  {
+   "n": 8,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_index_weight_live"
+   ]
+  },
+  {
+   "n": 16,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_indexer_weights_live",
+    "hy4f_indexer_weights_live"
+   ]
+  },
+  {
+   "n": 16,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_indexer_weights_live",
+    "hy4f_indexer_weights_live"
+   ]
+  },
+  {
+   "n": 16,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_indexer_weights_live",
+    "hy4f_indexer_weights_live"
+   ]
+  },
+  {
+   "n": 16,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step5_index_weight_live"
+   ]
+  },
+  {
+   "n": 16,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step5_index_weight_live"
+   ]
+  },
+  {
+   "n": 16,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step5_index_weight_live"
+   ]
+  },
+  {
+   "n": 32,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_attn_gate_live"
+   ]
+  },
+  {
+   "n": 32,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_attn_gate_live"
+   ]
+  },
+  {
+   "n": 32,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_attn_gate_live"
+   ]
+  },
+  {
+   "n": 32,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_indexer_weights_live",
+    "hy4_indexer_weights_live"
+   ]
+  },
+  {
+   "n": 32,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_indexer_weights_live",
+    "hy4_indexer_weights_live"
+   ]
+  },
+  {
+   "n": 32,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_indexer_weights_live",
+    "hy4_indexer_weights_live"
+   ]
+  },
+  {
+   "n": 64,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "dsv4",
+    "step5"
+   ],
+   "programs": [
+    "dsv4f_index_producer_m64_live",
+    "step5_attn_gate_live"
+   ]
+  },
+  {
+   "n": 64,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step5_attn_gate_live"
+   ]
+  },
+  {
+   "n": 64,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step5_attn_gate_live"
+   ]
+  },
+  {
+   "n": 64,
+   "k": 7168,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "dsv4"
+   ],
+   "programs": [
+    "dsv4p_index_producer_m64_live"
+   ]
+  },
+  {
+   "n": 128,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_indexer_wk_live",
+    "hy4f_indexer_wk_live"
+   ]
+  },
+  {
+   "n": 128,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_indexer_wk_live",
+    "hy4f_indexer_wk_live"
+   ]
+  },
+  {
+   "n": 128,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_indexer_wk_live",
+    "hy4f_indexer_wk_live"
+   ]
+  },
+  {
+   "n": 128,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_indexer_wk_live",
+    "hy4_indexer_wk_live"
+   ]
+  },
+  {
+   "n": 128,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_indexer_wk_live",
+    "hy4_indexer_wk_live"
+   ]
+  },
+  {
+   "n": 128,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_indexer_wk_live",
+    "hy4_indexer_wk_live"
+   ]
+  },
+  {
+   "n": 160,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "glm_index_producer_bf16_m64_live",
+    "glm_index_producer_m64_live",
+    "ml4_index_kw_live"
+   ]
+  },
+  {
+   "n": 160,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "glm_index_producer_bf16_m64_live",
+    "glm_index_producer_m64_live",
+    "ml4_index_kw_live"
+   ]
+  },
+  {
+   "n": 160,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "glm_index_producer_bf16_m64_live",
+    "glm_index_producer_m64_live",
+    "ml4_index_kw_live"
+   ]
+  },
+  {
+   "n": 256,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_index_kz_live",
+    "step5_index_kz_live"
+   ]
+  },
+  {
+   "n": 256,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_index_kz_live",
+    "step5_index_kz_live"
+   ]
+  },
+  {
+   "n": 256,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_index_kz_live",
+    "step5_index_kz_live"
+   ]
+  },
+  {
+   "n": 256,
+   "k": 8192,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "ergo"
+   ],
+   "programs": [
+    "draft_bf16_k8192_n256_f32_static_live"
+   ]
+  },
+  {
+   "n": 288,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glmf"
+   ],
+   "programs": [
+    "glmf2_stage_kda_core_m64_live"
+   ]
+  },
+  {
+   "n": 288,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "glmf"
+   ],
+   "programs": [
+    "glmf2_stage_kda_core_m128_live",
+    "glmf2_stage_kda_core_m64_live",
+    "glmf_index_producer_c_m128_live",
+    "glmf_index_producer_c_m64_live",
+    "glmf_index_producer_m128_live",
+    "glmf_index_producer_m64_live"
+   ]
+  },
+  {
+   "n": 288,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glmf"
+   ],
+   "programs": [
+    "glmf2_stage_kda_core_m128_live",
+    "glmf_index_producer_c_m128_live",
+    "glmf_index_producer_c_m64_live",
+    "glmf_index_producer_m128_live",
+    "glmf_index_producer_m64_live"
+   ]
+  },
+  {
+   "n": 288,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "glmf"
+   ],
+   "programs": [
+    "glmf2_stage_kda_core_m128_live",
+    "glmf_index_producer_c_m128_live",
+    "glmf_index_producer_c_m64_live",
+    "glmf_index_producer_m128_live",
+    "glmf_index_producer_m64_live"
+   ]
+  },
+  {
+   "n": 288,
+   "k": 4096,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "glmf"
+   ],
+   "programs": [
+    "glmf_router_scores_live"
+   ]
+  },
+  {
+   "n": 320,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "glmf"
+   ],
+   "programs": [
+    "glmf_stage_kda_core_m128_live",
+    "glmf_stage_kda_core_m64_live"
+   ]
+  },
+  {
+   "n": 320,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glmf"
+   ],
+   "programs": [
+    "glmf_stage_kda_core_m128_live",
+    "glmf_stage_kda_core_m64_live"
+   ]
+  },
+  {
+   "n": 320,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "glmf"
+   ],
+   "programs": [
+    "glmf_stage_kda_core_m128_live",
+    "glmf_stage_kda_core_m64_live"
+   ]
+  },
+  {
+   "n": 352,
+   "k": 4096,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_router_live",
+    "step5_router_live"
+   ]
+  },
+  {
+   "n": 352,
+   "k": 4096,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_router_live",
+    "step5_router_live"
+   ]
+  },
+  {
+   "n": 352,
+   "k": 4096,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_router_live",
+    "step5_router_live"
+   ]
+  },
+  {
+   "n": 384,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_attn_kv_live"
+   ]
+  },
+  {
+   "n": 384,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_attn_kv_live"
+   ]
+  },
+  {
+   "n": 384,
+   "k": 6144,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "mimo"
+   ],
+   "programs": [
+    "mimop_router_scores_live"
+   ]
+  },
+  {
+   "n": 512,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n512_live"
+   ]
+  },
+  {
+   "n": 512,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n512_live"
+   ]
+  },
+  {
+   "n": 512,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n512_live"
+   ]
+  },
+  {
+   "n": 512,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n512_live"
+   ]
+  },
+  {
+   "n": 512,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n512_live"
+   ]
+  },
+  {
+   "n": 512,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n512_live"
+   ]
+  },
+  {
+   "n": 576,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_kv_a_live",
+    "hy4f_kv_a_live"
+   ]
+  },
+  {
+   "n": 576,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_kv_a_live",
+    "hy4f_kv_a_live"
+   ]
+  },
+  {
+   "n": 576,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_kv_a_live",
+    "hy4f_kv_a_live"
+   ]
+  },
+  {
+   "n": 576,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n576_live"
+   ]
+  },
+  {
+   "n": 576,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n576_live"
+   ]
+  },
+  {
+   "n": 576,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n576_live"
+   ]
+  },
+  {
+   "n": 576,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n576_live",
+    "hy42_kv_a_live",
+    "hy4_kv_a_live"
+   ]
+  },
+  {
+   "n": 576,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n576_live",
+    "hy42_kv_a_live",
+    "hy4_kv_a_live"
+   ]
+  },
+  {
+   "n": 576,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n576_live",
+    "hy42_kv_a_live",
+    "hy4_kv_a_live"
+   ]
+  },
+  {
+   "n": 768,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_shared_gate_up_live"
+   ]
+  },
+  {
+   "n": 768,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_shared_gate_up_live"
+   ]
+  },
+  {
+   "n": 768,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_shared_gate_up_live"
+   ]
+  },
+  {
+   "n": 768,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step5_attn_kv_live"
+   ]
+  },
+  {
+   "n": 768,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step5_attn_kv_live"
+   ]
+  },
+  {
+   "n": 768,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step5_attn_kv_live"
+   ]
+  },
+  {
+   "n": 1024,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_q_a_live",
+    "hy4f_q_a_live"
+   ]
+  },
+  {
+   "n": 1024,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_q_a_live",
+    "hy4f_q_a_live"
+   ]
+  },
+  {
+   "n": 1024,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_q_a_live",
+    "hy4f_q_a_live"
+   ]
+  },
+  {
+   "n": 1024,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "dsv4",
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n1024_live",
+    "dsv4f_compressor_continuation_c128_live",
+    "dsv4f_compressor_decode_c128_live"
+   ]
+  },
+  {
+   "n": 1024,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n1024_live"
+   ]
+  },
+  {
+   "n": 1024,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n1024_live"
+   ]
+  },
+  {
+   "n": 1024,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n1024_live",
+    "hy42_shared_gate_up_live"
+   ]
+  },
+  {
+   "n": 1024,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 16,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     2
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n1024_live",
+    "hy42_shared_gate_up_live"
+   ]
+  },
+  {
+   "n": 1024,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n1024_live",
+    "hy42_shared_gate_up_live"
+   ]
+  },
+  {
+   "n": 1024,
+   "k": 7168,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "dsv4"
+   ],
+   "programs": [
+    "dsv4p_compressor_continuation_c128_live",
+    "dsv4p_compressor_decode_c128_live"
+   ]
+  },
+  {
+   "n": 1536,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_latent_down_live",
+    "hy4f_latent_down_live",
+    "hy4f_shared_gate_up_live"
+   ]
+  },
+  {
+   "n": 1536,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_latent_down_live",
+    "hy4f_latent_down_live",
+    "hy4f_shared_gate_up_live"
+   ]
+  },
+  {
+   "n": 1536,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_latent_down_live",
+    "hy4f_latent_down_live",
+    "hy4f_shared_gate_up_live"
+   ]
+  },
+  {
+   "n": 1536,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_latent_down_live",
+    "hy4f_latent_down_live",
+    "hy4f_shared_gate_up_live"
+   ]
+  },
+  {
+   "n": 1544,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "lfm3"
+   ],
+   "programs": [
+    "lfm3_linear_2048_1544_live"
+   ]
+  },
+  {
+   "n": 1544,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "lfm3"
+   ],
+   "programs": [
+    "lfm3_linear_2048_1544_live"
+   ]
+  },
+  {
+   "n": 1544,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "lfm3"
+   ],
+   "programs": [
+    "lfm3_linear_2048_1544_live"
+   ]
+  },
+  {
+   "n": 1544,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "lfm3"
+   ],
+   "programs": [
+    "lfm3_linear_2048_1544_live"
+   ]
+  },
+  {
+   "n": 2048,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4",
+    "lfm3"
+   ],
+   "programs": [
+    "hy4f2_indexer_wq_b_live",
+    "hy4f_indexer_wq_b_live",
+    "lfm3_linear_1024_2048_live"
+   ]
+  },
+  {
+   "n": 2048,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4",
+    "lfm3"
+   ],
+   "programs": [
+    "hy4f2_indexer_wq_b_live",
+    "hy4f_indexer_wq_b_live",
+    "lfm3_linear_1024_2048_live"
+   ]
+  },
+  {
+   "n": 2048,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4",
+    "lfm3"
+   ],
+   "programs": [
+    "hy4f2_indexer_wq_b_live",
+    "hy4f_indexer_wq_b_live",
+    "lfm3_linear_1024_2048_live"
+   ]
+  },
+  {
+   "n": 2048,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "hy4",
+    "lfm3"
+   ],
+   "programs": [
+    "hy4f2_indexer_wq_b_live",
+    "hy4f_indexer_wq_b_live",
+    "lfm3_linear_1024_2048_live"
+   ]
+  },
+  {
+   "n": 2048,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "lfm3"
+   ],
+   "programs": [
+    "lfm3_linear_2048_2048_live"
+   ]
+  },
+  {
+   "n": 2048,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "lfm3"
+   ],
+   "programs": [
+    "lfm3_linear_2048_2048_live"
+   ]
+  },
+  {
+   "n": 2048,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "lfm3"
+   ],
+   "programs": [
+    "lfm3_linear_2048_2048_live"
+   ]
+  },
+  {
+   "n": 2048,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "lfm3"
+   ],
+   "programs": [
+    "lfm3_linear_2048_2048_live"
+   ]
+  },
+  {
+   "n": 2048,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "ernie",
+    "step5"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n2048_live",
+    "step52_index_q_live"
+   ]
+  },
+  {
+   "n": 2048,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "ernie",
+    "step5"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n2048_live",
+    "step52_index_q_live"
+   ]
+  },
+  {
+   "n": 2048,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ernie",
+    "step5"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n2048_live",
+    "step52_index_q_live"
+   ]
+  },
+  {
+   "n": 2048,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "ernie",
+    "step5"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n2048_live",
+    "step52_index_q_live"
+   ]
+  },
+  {
+   "n": 2048,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n2048_live",
+    "glm2_ffn_i1024_bf16_m64_live",
+    "hy42_q_a_live",
+    "hy4_q_a_live",
+    "hy4_shared_gate_up_live"
+   ]
+  },
+  {
+   "n": 2048,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n2048_live",
+    "glm2_ffn_i1024_bf16_m64_live",
+    "hy42_q_a_live",
+    "hy4_q_a_live",
+    "hy4_shared_gate_up_live"
+   ]
+  },
+  {
+   "n": 2048,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n2048_live",
+    "glm2_ffn_i1024_bf16_m64_live",
+    "hy42_q_a_live",
+    "hy4_q_a_live",
+    "hy4_shared_gate_up_live"
+   ]
+  },
+  {
+   "n": 2048,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n2048_live",
+    "glm2_ffn_i1024_bf16_m64_live",
+    "hy42_q_a_live",
+    "hy4_q_a_live",
+    "hy4_shared_gate_up_live"
+   ]
+  },
+  {
+   "n": 2560,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "dsv4"
+   ],
+   "programs": [
+    "dsv4f_compressor_continuation_c4_live",
+    "dsv4f_compressor_decode_c4_live"
+   ]
+  },
+  {
+   "n": 2560,
+   "k": 7168,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "dsv4"
+   ],
+   "programs": [
+    "dsv4p_compressor_continuation_c4_live",
+    "dsv4p_compressor_decode_c4_live"
+   ]
+  },
+  {
+   "n": 2624,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "glm2_producer_bf16_kvbf16_m64_live",
+    "glm2_producer_bf16_kvi4_i8_m64_live",
+    "glm2_producer_bf16_kvi4_m64_live",
+    "glm2_producer_bf16_kvi8_i8_m64_live",
+    "glm2_producer_bf16_kvi8_m64_live",
+    "glm2_producer_bf16_m64_live",
+    "glm_producer_bf16_kvbf16_m64_live",
+    "glm_producer_bf16_kvi4_i8_m64_live",
+    "glm_producer_bf16_kvi4_m64_live",
+    "glm_producer_bf16_kvi8_i8_m64_live",
+    "glm_producer_bf16_kvi8_m64_live",
+    "glm_producer_bf16_m64_live"
+   ]
+  },
+  {
+   "n": 2624,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "glm2_producer_bf16_kvbf16_m64_live",
+    "glm2_producer_bf16_kvi4_i8_m64_live",
+    "glm2_producer_bf16_kvi4_m64_live",
+    "glm2_producer_bf16_kvi8_i8_m64_live",
+    "glm2_producer_bf16_kvi8_m64_live",
+    "glm2_producer_bf16_m64_live",
+    "glm_producer_bf16_kvbf16_m64_live",
+    "glm_producer_bf16_kvi4_i8_m64_live",
+    "glm_producer_bf16_kvi4_m64_live",
+    "glm_producer_bf16_kvi8_i8_m64_live",
+    "glm_producer_bf16_kvi8_m64_live",
+    "glm_producer_bf16_m64_live"
+   ]
+  },
+  {
+   "n": 2624,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "glm2_producer_bf16_kvbf16_m64_live",
+    "glm2_producer_bf16_kvi4_i8_m64_live",
+    "glm2_producer_bf16_kvi4_m64_live",
+    "glm2_producer_bf16_kvi8_i8_m64_live",
+    "glm2_producer_bf16_kvi8_m64_live",
+    "glm2_producer_bf16_m64_live",
+    "glm_producer_bf16_kvbf16_m64_live",
+    "glm_producer_bf16_kvi4_i8_m64_live",
+    "glm_producer_bf16_kvi4_m64_live",
+    "glm_producer_bf16_kvi8_i8_m64_live",
+    "glm_producer_bf16_kvi8_m64_live",
+    "glm_producer_bf16_m64_live"
+   ]
+  },
+  {
+   "n": 2624,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "glm2_producer_bf16_kvbf16_m64_live",
+    "glm2_producer_bf16_kvi4_i8_m64_live",
+    "glm2_producer_bf16_kvi4_m64_live",
+    "glm2_producer_bf16_kvi8_i8_m64_live",
+    "glm2_producer_bf16_kvi8_m64_live",
+    "glm2_producer_bf16_m64_live",
+    "glm_producer_bf16_kvbf16_m64_live",
+    "glm_producer_bf16_kvi4_i8_m64_live",
+    "glm_producer_bf16_kvi4_m64_live",
+    "glm_producer_bf16_kvi8_i8_m64_live",
+    "glm_producer_bf16_kvi8_m64_live",
+    "glm_producer_bf16_m64_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 768,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_shared_down_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 768,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_shared_down_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 768,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_shared_down_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 768,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_shared_down_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 1536,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_engram_value_live",
+    "hy4f2_latent_up_live",
+    "hy4f_engram_value_live",
+    "hy4f_latent_up_live",
+    "hy4f_shared_down_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 1536,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_engram_value_live",
+    "hy4f2_latent_up_live",
+    "hy4f_engram_value_live",
+    "hy4f_latent_up_live",
+    "hy4f_shared_down_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 1536,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_engram_value_live",
+    "hy4f2_latent_up_live",
+    "hy4f_engram_value_live",
+    "hy4f_latent_up_live",
+    "hy4f_shared_down_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 1536,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_engram_value_live",
+    "hy4f2_latent_up_live",
+    "hy4f_engram_value_live",
+    "hy4f_latent_up_live",
+    "hy4f_shared_down_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "lfm3"
+   ],
+   "programs": [
+    "lfm3_linear_2048_3072_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "lfm3"
+   ],
+   "programs": [
+    "lfm3_linear_2048_3072_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "lfm3"
+   ],
+   "programs": [
+    "lfm3_linear_2048_3072_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "lfm3"
+   ],
+   "programs": [
+    "lfm3_linear_2048_3072_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 12,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_shared_gate_up_live",
+    "step5_shared_gate_up_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_shared_gate_up_live",
+    "step5_shared_gate_up_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_shared_gate_up_live",
+    "step5_shared_gate_up_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 4096,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 12,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_o_proj_dsa_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 4096,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_o_proj_dsa_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 4096,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_o_proj_dsa_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 6912,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_dense_down_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 6912,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_dense_down_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 6912,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_dense_down_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 6912,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_dense_down_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 8192,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f_o_proj_dsa_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 8192,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f_o_proj_dsa_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 8192,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f_o_proj_dsa_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 8192,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f_o_proj_dsa_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 8192,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_o_proj_swa_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 8192,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_o_proj_swa_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 8192,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_o_proj_swa_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 8192,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_o_proj_swa_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 13824,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f_dense_down_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 13824,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f_dense_down_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 13824,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f_dense_down_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 13824,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f_dense_down_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 16384,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f_o_proj_swa_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 16384,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f_o_proj_swa_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 16384,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f_o_proj_swa_live"
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 16384,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f_o_proj_swa_live"
+   ]
+  },
+  {
+   "n": 3088,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "lfm3"
+   ],
+   "programs": [
+    "lfm3_linear_2048_3088_live"
+   ]
+  },
+  {
+   "n": 3088,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "lfm3"
+   ],
+   "programs": [
+    "lfm3_linear_2048_3088_live"
+   ]
+  },
+  {
+   "n": 3088,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "lfm3"
+   ],
+   "programs": [
+    "lfm3_linear_2048_3088_live"
+   ]
+  },
+  {
+   "n": 3088,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "lfm3"
+   ],
+   "programs": [
+    "lfm3_linear_2048_3088_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "ernie",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n4096_live",
+    "hy4f2_q_b_dsa_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "ernie",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n4096_live",
+    "hy4f2_q_b_dsa_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ernie",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n4096_live",
+    "hy4f2_q_b_dsa_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "ernie",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n4096_live",
+    "hy4f2_q_b_dsa_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 1024,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n4096_f32_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 1024,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n4096_f32_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 1024,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n4096_f32_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 1024,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n4096_f32_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 1536,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glmf",
+    "step5"
+   ],
+   "programs": [
+    "glmf_index_producer_c_m128_live",
+    "glmf_index_producer_c_m64_live",
+    "glmf_index_producer_m128_live",
+    "glmf_index_producer_m64_live",
+    "step52_shared_down_live",
+    "step5_shared_down_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 1536,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "glmf",
+    "step5"
+   ],
+   "programs": [
+    "glmf_index_producer_c_m128_live",
+    "glmf_index_producer_c_m64_live",
+    "glmf_index_producer_m128_live",
+    "glmf_index_producer_m64_live",
+    "step52_shared_down_live",
+    "step5_shared_down_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 1536,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 2,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 128
+   },
+   "families": [
+    "glmf"
+   ],
+   "programs": [
+    "glmf_index_producer_c_m128_live",
+    "glmf_index_producer_m128_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 1536,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glmf",
+    "step5"
+   ],
+   "programs": [
+    "glmf_index_producer_c_m128_live",
+    "glmf_index_producer_c_m64_live",
+    "glmf_index_producer_m128_live",
+    "glmf_index_producer_m64_live",
+    "step52_shared_down_live",
+    "step5_shared_down_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 1536,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "glmf",
+    "step5"
+   ],
+   "programs": [
+    "glmf_index_producer_c_m128_live",
+    "glmf_index_producer_c_m64_live",
+    "glmf_index_producer_m128_live",
+    "glmf_index_producer_m64_live",
+    "step52_shared_down_live",
+    "step5_shared_down_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "ernie",
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k2048_n4096_live",
+    "glm_index_producer_bf16_m64_live",
+    "hy42_indexer_wq_b_live",
+    "hy4_indexer_wq_b_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "ernie",
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k2048_n4096_live",
+    "glm_index_producer_bf16_m64_live",
+    "hy42_indexer_wq_b_live",
+    "hy4_indexer_wq_b_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ernie",
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k2048_n4096_live",
+    "glm_index_producer_bf16_m64_live",
+    "hy42_indexer_wq_b_live",
+    "hy4_indexer_wq_b_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "ernie",
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k2048_n4096_live",
+    "glm_index_producer_bf16_m64_live",
+    "hy42_indexer_wq_b_live",
+    "hy4_indexer_wq_b_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_linear_gate_dsa_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_linear_gate_dsa_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_linear_gate_dsa_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_linear_gate_dsa_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "glmf",
+    "step5"
+   ],
+   "programs": [
+    "glmf2_kda_m64_live",
+    "step5_index_q_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glmf",
+    "step5"
+   ],
+   "programs": [
+    "glmf2_kda_m64_live",
+    "step5_index_q_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glmf",
+    "step5"
+   ],
+   "programs": [
+    "glmf2_kda_m64_live",
+    "step5_index_q_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 7,
+    "compensated": false,
+    "warp_layout": [
+     4,
+     1
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "glmf",
+    "step5"
+   ],
+   "programs": [
+    "glmf2_kda_m64_live",
+    "step5_index_q_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 4096,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n4096_f32_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 4096,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n4096_f32_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 4096,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n4096_f32_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 4096,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 7,
+    "compensated": false,
+    "warp_layout": [
+     4,
+     1
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n4096_f32_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 12,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm",
+    "step5"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n4096_live",
+    "glm_ffn_i2048_bf16_m64_live",
+    "step52_attn_out_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm",
+    "step5"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n4096_live",
+    "glm_ffn_i2048_bf16_m64_live",
+    "step52_attn_out_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 9,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm",
+    "step5"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n4096_live",
+    "glm_ffn_i2048_bf16_m64_live",
+    "step52_attn_out_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 6144,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 12,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm",
+    "step5"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n4096_f32_live",
+    "step52_attn_out_partial_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 6144,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm",
+    "step5"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n4096_f32_live",
+    "step52_attn_out_partial_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 6144,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 9,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm",
+    "step5"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n4096_f32_live",
+    "step52_attn_out_partial_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 7168,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k7168_n4096_f32_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 7168,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k7168_n4096_f32_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 7168,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k7168_n4096_f32_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 7168,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k7168_n4096_f32_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 8192,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 1,
+    "tile_n": 32,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "glmf"
+   ],
+   "programs": [
+    "glmf_kda_m128_live",
+    "glmf_kda_m64_live",
+    "glmf_kda_s16_m128_live",
+    "glmf_kda_s16_m64_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 8192,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k8192_n4096_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 8192,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ergo",
+    "ernie",
+    "glmf"
+   ],
+   "programs": [
+    "draft_bf16_k8192_n4096_live",
+    "draft_bf16_k8192_n4096_static_live",
+    "glmf_kda_m128_live",
+    "glmf_kda_m64_live",
+    "glmf_kda_s16_m128_live",
+    "glmf_kda_s16_m64_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 8192,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glmf"
+   ],
+   "programs": [
+    "glmf_kda_m128_live",
+    "glmf_kda_m64_live",
+    "glmf_kda_s16_m128_live",
+    "glmf_kda_s16_m64_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 8192,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k8192_n4096_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 8192,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 7,
+    "compensated": false,
+    "warp_layout": [
+     4,
+     1
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k8192_n4096_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 12288,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step5_attn_out_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 12288,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 9,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step5_attn_out_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 12288,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step5_attn_out_partial_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 12288,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 9,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step5_attn_out_partial_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 13824,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_dense_down_live",
+    "step5_dense_down_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 13824,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_dense_down_live",
+    "step5_dense_down_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 13824,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_dense_down_live",
+    "step5_dense_down_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 13824,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_dense_down_live",
+    "step5_dense_down_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 14336,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k14336_n4096_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 14336,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k14336_n4096_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 14336,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k14336_n4096_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 14336,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k14336_n4096_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 16384,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k16384_n4096_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 16384,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k16384_n4096_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 16384,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k16384_n4096_live"
+   ]
+  },
+  {
+   "n": 4096,
+   "k": 16384,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 7,
+    "compensated": false,
+    "warp_layout": [
+     4,
+     1
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k16384_n4096_live"
+   ]
+  },
+  {
+   "n": 5120,
+   "k": 8192,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ergo"
+   ],
+   "programs": [
+    "draft_bf16_k8192_n5120_static_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n6144_live",
+    "glm2_ffn_i1024_bf16_m64_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n6144_live",
+    "glm2_ffn_i1024_bf16_m64_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n6144_live",
+    "glm2_ffn_i1024_bf16_m64_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 9,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n6144_live",
+    "glm2_ffn_i1024_bf16_m64_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 1024,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_shared_down_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 1024,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_shared_down_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 1024,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_shared_down_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 1024,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 9,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_shared_down_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm",
+    "hy4",
+    "lfm3"
+   ],
+   "programs": [
+    "draft_bf16_k2048_n6144_live",
+    "glm_ffn_i2048_bf16_m64_live",
+    "hy4_shared_down_live",
+    "lfm3_linear_2048_6144_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "glm",
+    "hy4",
+    "lfm3"
+   ],
+   "programs": [
+    "draft_bf16_k2048_n6144_live",
+    "glm_ffn_i2048_bf16_m64_live",
+    "hy4_shared_down_live",
+    "lfm3_linear_2048_6144_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "glm",
+    "hy4",
+    "lfm3"
+   ],
+   "programs": [
+    "draft_bf16_k2048_n6144_live",
+    "glm_ffn_i2048_bf16_m64_live",
+    "hy4_shared_down_live",
+    "lfm3_linear_2048_6144_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 9,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm",
+    "hy4",
+    "lfm3"
+   ],
+   "programs": [
+    "draft_bf16_k2048_n6144_live",
+    "glm_ffn_i2048_bf16_m64_live",
+    "hy4_shared_down_live",
+    "lfm3_linear_2048_6144_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm",
+    "step5"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n6144_live",
+    "step52_attn_q_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "glm",
+    "step5"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n6144_live",
+    "step52_attn_q_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "glm",
+    "step5"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n6144_live",
+    "step52_attn_q_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 9,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm",
+    "step5"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n6144_live",
+    "step52_attn_q_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n6144_live",
+    "glm2_ffn_i6144_bf16_m64_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n6144_live",
+    "glm2_ffn_i6144_bf16_m64_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n6144_live",
+    "glm2_ffn_i6144_bf16_m64_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 9,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n6144_live",
+    "glm2_ffn_i6144_bf16_m64_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 8192,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm",
+    "mimo"
+   ],
+   "programs": [
+    "draft_bf16_k8192_n6144_live",
+    "glm2_o_bf16_m64_live",
+    "mimop2_o_m64_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 8192,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm",
+    "mimo"
+   ],
+   "programs": [
+    "draft_bf16_k8192_n6144_live",
+    "glm2_o_bf16_m64_live",
+    "mimop2_o_m64_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 8192,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k8192_n6144_f32_live",
+    "hy42_o_proj_dsa_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 8192,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k8192_n6144_f32_live",
+    "hy42_o_proj_dsa_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 9216,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_dense_down_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 9216,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_dense_down_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 9216,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_dense_down_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 9216,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 9,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_dense_down_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 12288,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k12288_n6144_live",
+    "glm_ffn_i12288_bf16_m64_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 12288,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k12288_n6144_live",
+    "glm_ffn_i12288_bf16_m64_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 12288,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k12288_n6144_live",
+    "glm_ffn_i12288_bf16_m64_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 12288,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 9,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k12288_n6144_live",
+    "glm_ffn_i12288_bf16_m64_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 16384,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm",
+    "hy4",
+    "mimo"
+   ],
+   "programs": [
+    "draft_bf16_k16384_n6144_live",
+    "glm_o_bf16_m64_live",
+    "hy4_o_proj_dsa_live",
+    "mimop_o_m64_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 16384,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm",
+    "hy4",
+    "mimo"
+   ],
+   "programs": [
+    "draft_bf16_k16384_n6144_live",
+    "glm_o_bf16_m64_live",
+    "hy4_o_proj_dsa_live",
+    "mimop_o_m64_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 18432,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4_dense_down_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 18432,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4_dense_down_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 18432,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4_dense_down_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 18432,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 9,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4_dense_down_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 24576,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k24576_n6144_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 24576,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k24576_n6144_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 24576,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k24576_n6144_live"
+   ]
+  },
+  {
+   "n": 6144,
+   "k": 24576,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 9,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k24576_n6144_live"
+   ]
+  },
+  {
+   "n": 6912,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_dense_gate_up_live"
+   ]
+  },
+  {
+   "n": 6912,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_dense_gate_up_live"
+   ]
+  },
+  {
+   "n": 6912,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_dense_gate_up_live"
+   ]
+  },
+  {
+   "n": 6912,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 9,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_dense_gate_up_live"
+   ]
+  },
+  {
+   "n": 7168,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n7168_live"
+   ]
+  },
+  {
+   "n": 7168,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n7168_live"
+   ]
+  },
+  {
+   "n": 7168,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n7168_live"
+   ]
+  },
+  {
+   "n": 7168,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 9,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n7168_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ernie",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n8192_live",
+    "hy4f2_q_b_swa_live",
+    "hy4f_q_b_dsa_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "ernie",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n8192_live",
+    "hy4f2_q_b_swa_live",
+    "hy4f_q_b_dsa_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "ernie",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n8192_live",
+    "hy4f2_q_b_swa_live",
+    "hy4f_q_b_dsa_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 9,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "ernie",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n8192_live",
+    "hy4f2_q_b_swa_live",
+    "hy4f_q_b_dsa_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k2048_n8192_live",
+    "glm2_producer_bf16_kvbf16_m64_live",
+    "glm2_producer_bf16_kvi4_i8_m64_live",
+    "glm2_producer_bf16_kvi4_m64_live",
+    "glm2_producer_bf16_kvi8_i8_m64_live",
+    "glm2_producer_bf16_kvi8_m64_live",
+    "glm2_producer_bf16_m64_live",
+    "hy42_q_b_dsa_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k2048_n8192_live",
+    "glm2_producer_bf16_kvbf16_m64_live",
+    "glm2_producer_bf16_kvi4_i8_m64_live",
+    "glm2_producer_bf16_kvi4_m64_live",
+    "glm2_producer_bf16_kvi8_i8_m64_live",
+    "glm2_producer_bf16_kvi8_m64_live",
+    "glm2_producer_bf16_m64_live",
+    "hy42_q_b_dsa_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 2048,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k2048_n8192_f32_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 2048,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k2048_n8192_f32_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_linear_gate_swa_live",
+    "hy4f_linear_gate_dsa_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_linear_gate_swa_live",
+    "hy4f_linear_gate_dsa_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_linear_gate_swa_live",
+    "hy4f_linear_gate_dsa_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 9,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_linear_gate_swa_live",
+    "hy4f_linear_gate_dsa_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 4096,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ergo"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n8192_f32_static_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_linear_gate_dsa_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 64
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_linear_gate_dsa_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 8,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_linear_gate_dsa_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 9,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_linear_gate_dsa_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 8192,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ergo"
+   ],
+   "programs": [
+    "draft_bf16_k8192_n8192_static_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 16384,
+   "out": "Float32",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ergo"
+   ],
+   "programs": [
+    "draft_bf16_k16384_n8192_f32_static_live"
+   ]
+  },
+  {
+   "n": 8192,
+   "k": 32768,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ergo"
+   ],
+   "programs": [
+    "draft_bf16_k32768_n8192_static_live"
+   ]
+  },
+  {
+   "n": 9216,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy42_dense_gate_up_live"
+   ]
+  },
+  {
+   "n": 10240,
+   "k": 8192,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ergo"
+   ],
+   "programs": [
+    "draft_bf16_k8192_n10240_static_live"
+   ]
+  },
+  {
+   "n": 12288,
+   "k": 1536,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f2_engram_key_live",
+    "hy4f_engram_key_live"
+   ]
+  },
+  {
+   "n": 12288,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step5_attn_q_live"
+   ]
+  },
+  {
+   "n": 12288,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n12288_live",
+    "glm2_ffn_i6144_bf16_m64_live"
+   ]
+  },
+  {
+   "n": 12288,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n12288_live"
+   ]
+  },
+  {
+   "n": 12576,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glmf"
+   ],
+   "programs": [
+    "glmf2_kda_m64_live"
+   ]
+  },
+  {
+   "n": 13824,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f_dense_gate_up_live"
+   ]
+  },
+  {
+   "n": 14336,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n14336_live"
+   ]
+  },
+  {
+   "n": 14336,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k4096_n14336_live"
+   ]
+  },
+  {
+   "n": 16384,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ernie",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n16384_live",
+    "hy4f_q_b_swa_live"
+   ]
+  },
+  {
+   "n": 16384,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n16384_live"
+   ]
+  },
+  {
+   "n": 16384,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 32,
+    "num_stages": 10,
+    "compensated": false,
+    "warp_layout": [
+     2,
+     2
+    ],
+    "tile_m": 32
+   },
+   "families": [
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k2048_n16384_live",
+    "glm_producer_bf16_kvbf16_m64_live",
+    "glm_producer_bf16_kvi4_i8_m64_live",
+    "glm_producer_bf16_kvi4_m64_live",
+    "glm_producer_bf16_kvi8_i8_m64_live",
+    "glm_producer_bf16_kvi8_m64_live",
+    "glm_producer_bf16_m64_live",
+    "hy4_q_b_dsa_live"
+   ]
+  },
+  {
+   "n": 16384,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k2048_n16384_live",
+    "glm_producer_bf16_kvbf16_m64_live",
+    "glm_producer_bf16_kvi4_i8_m64_live",
+    "glm_producer_bf16_kvi4_m64_live",
+    "glm_producer_bf16_kvi8_i8_m64_live",
+    "glm_producer_bf16_kvi8_m64_live",
+    "glm_producer_bf16_m64_live",
+    "hy4_q_b_dsa_live"
+   ]
+  },
+  {
+   "n": 16384,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm",
+    "hy4"
+   ],
+   "programs": [
+    "draft_bf16_k2048_n16384_live",
+    "glm_producer_bf16_kvbf16_m64_live",
+    "glm_producer_bf16_kvi4_i8_m64_live",
+    "glm_producer_bf16_kvi4_m64_live",
+    "glm_producer_bf16_kvi8_i8_m64_live",
+    "glm_producer_bf16_kvi8_m64_live",
+    "glm_producer_bf16_m64_live",
+    "hy4_q_b_dsa_live"
+   ]
+  },
+  {
+   "n": 16384,
+   "k": 3072,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4f_linear_gate_swa_live"
+   ]
+  },
+  {
+   "n": 16384,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4_linear_gate_dsa_live"
+   ]
+  },
+  {
+   "n": 16384,
+   "k": 8192,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ergo"
+   ],
+   "programs": [
+    "draft_bf16_k8192_n16384_static_live"
+   ]
+  },
+  {
+   "n": 18432,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "hy4"
+   ],
+   "programs": [
+    "hy4_dense_gate_up_live"
+   ]
+  },
+  {
+   "n": 24576,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n24576_live",
+    "glm_ffn_i12288_bf16_m64_live"
+   ]
+  },
+  {
+   "n": 24576,
+   "k": 6144,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "glm"
+   ],
+   "programs": [
+    "draft_bf16_k6144_n24576_live"
+   ]
+  },
+  {
+   "n": 24896,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 1,
+    "tile_n": 32,
+    "num_stages": 4,
+    "compensated": false
+   },
+   "families": [
+    "glmf"
+   ],
+   "programs": [
+    "glmf_kda_m128_live",
+    "glmf_kda_m64_live",
+    "glmf_kda_s16_m128_live",
+    "glmf_kda_s16_m64_live"
+   ]
+  },
+  {
+   "n": 24896,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 2,
+    "compensated": false
+   },
+   "families": [
+    "glmf"
+   ],
+   "programs": [
+    "glmf_kda_m128_live",
+    "glmf_kda_m64_live",
+    "glmf_kda_s16_m128_live",
+    "glmf_kda_s16_m64_live"
+   ]
+  },
+  {
+   "n": 24896,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "glmf"
+   ],
+   "programs": [
+    "glmf_kda_m128_live",
+    "glmf_kda_m64_live",
+    "glmf_kda_s16_m128_live",
+    "glmf_kda_s16_m64_live"
+   ]
+  },
+  {
+   "n": 27648,
+   "k": 4096,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "step5"
+   ],
+   "programs": [
+    "step52_dense_gate_up_live",
+    "step5_dense_gate_up_live"
+   ]
+  },
+  {
+   "n": 32768,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n32768_live"
+   ]
+  },
+  {
+   "n": 32768,
+   "k": 1024,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 64,
+    "num_stages": 6,
+    "compensated": false,
+    "warp_layout": [
+     1,
+     4
+    ],
+    "tile_m": 16
+   },
+   "families": [
+    "ernie"
+   ],
+   "programs": [
+    "draft_bf16_k1024_n32768_live"
+   ]
+  },
+  {
+   "n": 32768,
+   "k": 8192,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "ergo"
+   ],
+   "programs": [
+    "draft_bf16_k8192_n32768_static_live"
+   ]
+  },
+  {
+   "n": 64000,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "lfm3"
+   ],
+   "programs": [
+    "lfm3_linear_2048_64000_live"
+   ]
+  },
+  {
+   "n": 128000,
+   "k": 2048,
+   "out": "BFloat16",
+   "config": {
+    "compute_warps": 4,
+    "tile_n": 128,
+    "num_stages": 3,
+    "compensated": false
+   },
+   "families": [
+    "lfm3"
+   ],
+   "programs": [
+    "lfm3_linear_2048_128000_live"
+   ]
+  }
+ ]
+}
