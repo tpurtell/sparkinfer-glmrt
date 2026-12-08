@@ -90,7 +90,7 @@ def _route_for_shape(k: int, n: int, splits: int):
 
 
 class GlmfK8Decode:
-    """Cliff-free K8 MCG/MUL1 BF16 decode kernels for rows 1..64 on GLM 5.3 Flash shapes."""
+    """Cliff-free K8 MCG/MUL1/fitq_plain8 BF16 decode kernels for rows 1..64 on GLM 5.3 Flash shapes."""
 
     def __init__(self, g):
         self.k = g["input_features"]
