@@ -229,8 +229,9 @@ def test_accuracy_rows_and_cta_invariance(codebook, side, input_dtype, lane):
         exact = c.reference(c.x[:rows])
         error = torch.linalg.vector_norm(c.output[:rows].cpu().double() - exact) / torch.linalg.vector_norm(exact)
         assert error <= 1e-5, error.item()
-        # The lane decode route keeps its own FP32 order up to the exact row cap (129 rows).
-        if not lane or rows < 130:
+        # Rows above the program's exact row cap may take another FP32 order (lane route:
+        # 64 rows below the wide BF16 prefill kernels, else 129).
+        if rows <= c.program.geometry["exact_row_cap"] or not lane:
             assert torch.equal(c.output[:64].view(torch.int32), expected.view(torch.int32))
         assert torch.isnan(c.output[rows:]).all()
 
