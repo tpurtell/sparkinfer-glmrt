@@ -1102,28 +1102,50 @@ class FitqDecode:
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
     ):
-        if rows <= Int32(8):
-            self._launch_bucket(
-                inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
-                0, self.routes[0], live_rows_ptr,
-            )
-        elif rows <= Int32(16):
-            self._launch_bucket(
-                inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
-                1, self.routes[1], live_rows_ptr,
-            )
-        elif rows <= Int32(32):
-            self._launch_bucket(
-                inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
-                2, self.routes[2], live_rows_ptr,
-            )
-        elif rows <= Int32(48):
-            self._launch_bucket(
-                inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
-                3, self.routes[3], live_rows_ptr,
-            )
+        if cutlass.const_expr(self.splits == 2 and self.n >= 8192 and self.routes[0] == self.routes[1]):
+            if rows <= Int32(16):
+                self._launch_bucket(
+                    inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
+                    1, self.routes[1], live_rows_ptr,
+                )
+            elif rows <= Int32(32):
+                self._launch_bucket(
+                    inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
+                    2, self.routes[2], live_rows_ptr,
+                )
+            elif rows <= Int32(48):
+                self._launch_bucket(
+                    inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
+                    3, self.routes[3], live_rows_ptr,
+                )
+            else:
+                self._launch_bucket(
+                    inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
+                    4, self.routes[4], live_rows_ptr,
+                )
         else:
-            self._launch_bucket(
-                inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
-                4, self.routes[4], live_rows_ptr,
-            )
+            if rows <= Int32(8):
+                self._launch_bucket(
+                    inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
+                    0, self.routes[0], live_rows_ptr,
+                )
+            elif rows <= Int32(16):
+                self._launch_bucket(
+                    inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
+                    1, self.routes[1], live_rows_ptr,
+                )
+            elif rows <= Int32(32):
+                self._launch_bucket(
+                    inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
+                    2, self.routes[2], live_rows_ptr,
+                )
+            elif rows <= Int32(48):
+                self._launch_bucket(
+                    inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
+                    3, self.routes[3], live_rows_ptr,
+                )
+            else:
+                self._launch_bucket(
+                    inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
+                    4, self.routes[4], live_rows_ptr,
+                )

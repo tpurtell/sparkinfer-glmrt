@@ -407,6 +407,202 @@ def fitq_plain8_to_bf16x2x4(u0: Uint32, u1: Uint32, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def fitq_plain8_to_bf16x2x4_i2f(u0: Uint32, u1: Uint32, *, loc=None, ip=None):
+    """One lane's eight plain8 bytes to four exact BF16x2 pairs via ``I2F.BF16.S8``."""
+    lines = ["{ .reg .b32 sb; .reg .s32 v; .reg .b16 lo, hi;"]
+    for word in range(2):
+        lines.append(f"xor.b32 sb, ${4 + word}, 0x80808080;")
+        for pair in range(2):
+            lines += [
+                f"bfe.s32 v, sb, {16 * pair}, 8;",
+                "cvt.rn.bf16.s32 lo, v;",
+                f"bfe.s32 v, sb, {16 * pair + 8}, 8;",
+                "cvt.rn.bf16.s32 hi, v;",
+                f"mov.b32 ${2 * word + pair}, {{lo, hi}};",
+            ]
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [Uint32(u0).ir_value(loc=loc, ip=ip), Uint32(u1).ir_value(loc=loc, ip=ip)],
+        "\n".join(lines + ["}"]), "=&r,=&r,=&r,=&r,r,r", has_side_effects=False,
+        is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def fitq_split_to_bf16x2x4_hoisted_i2f(
+    coarse: Uint32,
+    previous: Uint32,
+    fine: Uint32,
+    k0_0: Uint32,
+    k1_0: Uint32,
+    k0_1: Uint32,
+    k1_1: Uint32,
+    sh0: Int32,
+    sh1: Int32,
+    fsh: Int32,
+    kind: str,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Hoisted split-trellis decode to BF16x2x4 using ``I2F.BF16.U8`` + ``HFMA2`` for t6."""
+    t4 = kind == FITQ_T4
+    if t4:
+        lines = [
+            "{ .reg .b32 x, A, B, t, c, f, r, p, kneg, kexp, fb;",
+            "mov.b32 kexp, 0x43434343;",
+            "mov.b32 kneg, 0xc339c339;",
+            "shr.u32 fb, $6, $13;",
+        ]
+    else:
+        lines = [
+            "{ .reg .b32 x, A, B, t, c, f, r, p, k2, km225; .reg .u32 v; .reg .b16 h0, h1;",
+            "mov.b32 k2, 0x40004000;",
+            "mov.b32 km225, 0xc361c361;",
+        ]
+    step_ops = (("$7", "$8", "$11"), ("$9", "$10", "$12"))
+    for step, (k0_op, k1_op, sh_op) in enumerate(step_ops):
+        lines += _split_decode_step_ptx(step, t4, k0_op, k1_op, sh_op, "$4", "$5", "$6")
+        if t4:
+            lines.append("shl.b32 r, r, 1;")
+            for pair, selector in enumerate((0x4140, 0x4342)):
+                lines += [
+                    f"prmt.b32 p, r, kexp, {selector:#x};",
+                    f"add.bf16x2 ${2 * step + pair}, p, kneg;",
+                ]
+        else:
+            for pair in range(2):
+                lines += [
+                    f"bfe.u32 v, r, {16 * pair}, 8;",
+                    "cvt.rn.bf16.u32 h0, v;",
+                    f"bfe.u32 v, r, {16 * pair + 8}, 8;",
+                    "cvt.rn.bf16.u32 h1, v;",
+                    "mov.b32 p, {h0, h1};",
+                    f"fma.rn.bf16x2 ${2 * step + pair}, p, k2, km225;",
+                ]
+    asm_inputs = [
+        Uint32(coarse).ir_value(loc=loc, ip=ip),
+        Uint32(previous).ir_value(loc=loc, ip=ip),
+        Uint32(fine).ir_value(loc=loc, ip=ip),
+        Uint32(k0_0).ir_value(loc=loc, ip=ip),
+        Uint32(k1_0).ir_value(loc=loc, ip=ip),
+        Uint32(k0_1).ir_value(loc=loc, ip=ip),
+        Uint32(k1_1).ir_value(loc=loc, ip=ip),
+        Int32(sh0).ir_value(loc=loc, ip=ip),
+        Int32(sh1).ir_value(loc=loc, ip=ip),
+    ]
+    if t4:
+        asm_inputs.append(Int32(fsh).ir_value(loc=loc, ip=ip))
+    constraints = "=&r,=&r,=&r,=&r," + ",".join(["r"] * len(asm_inputs))
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        asm_inputs,
+        "\n".join(lines + ["}"]),
+        constraints,
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def fitq_plain8_to_s8x4x2(u0: Uint32, u1: Uint32, *, loc=None, ip=None):
+    """Exact signed INT8x4 pair ``u - 128`` in IMMA B-fragment order (zero weight error)."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(u0).ir_value(loc=loc, ip=ip), Uint32(u1).ir_value(loc=loc, ip=ip)],
+        "xor.b32 $0, $2, 0x80808080;\nxor.b32 $1, $3, 0x80808080;",
+        "=r,=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def fitq_split_to_s8x4x2_hoisted(
+    coarse: Uint32,
+    previous: Uint32,
+    fine: Uint32,
+    k0_0: Uint32,
+    k1_0: Uint32,
+    k0_1: Uint32,
+    k1_1: Uint32,
+    sh0: Int32,
+    sh1: Int32,
+    fsh: Int32,
+    kind: str,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Exact signed INT8x4 pair in IMMA B-fragment order (zero weight quantization error).
+
+    - ``fitq_t4``: returns exact ``2*q - 57 in [-57, +57]`` (scale matches ``FITQ_OUTPUT_UNIT_BITS``).
+    - ``fitq_t6``: returns exact ``q - 112 in [-112, +113]``; caller forms ``2*dot - sum(x_q)``
+      to recover exact ``sum_k x_q[k] * (2*q[k] - 225)``.
+    """
+    t4 = kind == FITQ_T4
+    lines = ["{ .reg .b32 x, A, B, t, c, f, r, fb;"]
+    if t4:
+        lines.append("shr.u32 fb, $4, $11;")
+    step_ops = (("$5", "$6", "$9"), ("$7", "$8", "$10"))
+    for step, (k0_op, k1_op, sh_op) in enumerate(step_ops):
+        lines += _split_decode_step_ptx(step, t4, k0_op, k1_op, sh_op, "$2", "$3", "$4")
+        if t4:
+            # 2*q + 71 in [71, 185] (no per-byte carry); XOR 0x80 -> signed 2*q - 57 in [-57, +57].
+            lines += [
+                "shl.b32 r, r, 1;",
+                "add.u32 r, r, 0x47474747;",
+                f"xor.b32 ${step}, r, 0x80808080;",
+            ]
+        else:
+            # q + 16 in [16, 241] (no per-byte carry); XOR 0x80 -> signed q - 112 in [-112, +113].
+            lines += [
+                "add.u32 r, r, 0x10101010;",
+                f"xor.b32 ${step}, r, 0x80808080;",
+            ]
+    asm_inputs = [
+        Uint32(coarse).ir_value(loc=loc, ip=ip),
+        Uint32(previous).ir_value(loc=loc, ip=ip),
+        Uint32(fine).ir_value(loc=loc, ip=ip),
+        Uint32(k0_0).ir_value(loc=loc, ip=ip),
+        Uint32(k1_0).ir_value(loc=loc, ip=ip),
+        Uint32(k0_1).ir_value(loc=loc, ip=ip),
+        Uint32(k1_1).ir_value(loc=loc, ip=ip),
+        Int32(sh0).ir_value(loc=loc, ip=ip),
+        Int32(sh1).ir_value(loc=loc, ip=ip),
+    ]
+    if t4:
+        asm_inputs.append(Int32(fsh).ir_value(loc=loc, ip=ip))
+    constraints = "=&r,=&r," + ",".join(["r"] * len(asm_inputs))
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        asm_inputs,
+        "\n".join(lines + ["}"]),
+        constraints,
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def _shfl_idx(value: Uint32, lane: Int32, *, loc=None, ip=None) -> Uint32:
     return Uint32(llvm.inline_asm(
         T.i32(), [Uint32(value).ir_value(loc=loc, ip=ip), Int32(lane).ir_value(loc=loc, ip=ip)],
@@ -485,5 +681,45 @@ def fitq_cf_to_bf16x2x4_hoisted(
     """Hoisted-constant split-trellis decode from ``(coarse, fine)`` to BF16x2x4 (1 shuffle)."""
     previous = _shfl_idx(coarse, prev_lane)
     return fitq_split_to_bf16x2x4_hoisted(
+        coarse, previous, fine, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh, kind
+    )
+
+
+def fitq_cf_to_bf16x2x4_hoisted_i2f(
+    coarse: Uint32,
+    fine: Uint32,
+    prev_lane: Int32,
+    k0_0: Uint32,
+    k1_0: Uint32,
+    k0_1: Uint32,
+    k1_1: Uint32,
+    sh0: Int32,
+    sh1: Int32,
+    fsh: Int32,
+    kind: str,
+):
+    """Hoisted split-trellis decode from ``(coarse, fine)`` to BF16x2x4 using I2F.BF16.U8 (1 shuffle)."""
+    previous = _shfl_idx(coarse, prev_lane)
+    return fitq_split_to_bf16x2x4_hoisted_i2f(
+        coarse, previous, fine, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh, kind
+    )
+
+
+def fitq_cf_to_s8x4x2_hoisted(
+    coarse: Uint32,
+    fine: Uint32,
+    prev_lane: Int32,
+    k0_0: Uint32,
+    k1_0: Uint32,
+    k0_1: Uint32,
+    k1_1: Uint32,
+    sh0: Int32,
+    sh1: Int32,
+    fsh: Int32,
+    kind: str,
+):
+    """Hoisted split-trellis decode from ``(coarse, fine)`` to exact signed INT8x4 pair (1 shuffle)."""
+    previous = _shfl_idx(coarse, prev_lane)
+    return fitq_split_to_s8x4x2_hoisted(
         coarse, previous, fine, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh, kind
     )

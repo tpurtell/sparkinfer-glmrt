@@ -41,7 +41,7 @@ from ._fitq import (
     FITQ_OUTPUT_UNIT_BITS,
     FITQ_PLAIN8,
     FITQ_T4,
-    fitq_cf_to_bf16x2x4_hoisted,
+    fitq_cf_to_bf16x2x4_hoisted_i2f as fitq_cf_to_bf16x2x4_hoisted,
     fitq_lane_decode_consts,
     fitq_plain8_to_bf16x2x4,
 )
@@ -535,7 +535,7 @@ class WidePrefillK8K6:
         m_tiles_lim: Int32, swizzle_cfg: Int32, cut_row_tiles: Int32, m_split: Int32,
         scales: cute.Tensor, output: cute.Tensor, rows: Int32, ring: Int32,
         cons_a_base0: Int32, cons_a_base1: Int32, cons_b_base: Int32,
-        step_k128: Int32, payload_ptr: Int64 = Int64(0),
+        step_k128: Int32, payload_t=None,
     ) -> Int32:
         a_frag = cute.make_rmem_tensor((4, 4), Uint32)
         acc = cute.make_rmem_tensor((4, 4, 4), Float32)
@@ -655,14 +655,14 @@ class WidePrefillK8K6:
         col_base = nb * Int32(128) + (cw_out & Int32(3)) * Int32(32) + (lane_out & Int32(3)) * Int32(2)
         out_col_base = output_ptr + col_base.to(Int64) * Int64(4)
         if cutlass.const_expr(self.fitq is not None):
-            srow_ptr = payload_ptr + Int64(self.row_scale_offset)
+            srow_ptr = payload_t.iterator.toint() + Int64(self.row_scale_offset)
             unit = u32_as_f32(Uint32(self.output_unit_bits))
             sc = cute.make_rmem_tensor((4, 2), Float32)
             for n in cutlass.range_constexpr(4):
                 rs0, rs1 = f16x2_to_f32x2(
                     ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
                 )
-                sc[n, 0], sc[n, 1] = rs0 * unit, rs1 * unit
+                sc[n, 0], sc[n, 1] = (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
             for m_local in cutlass.range_constexpr(4):
                 row0 = row_base + Int32(m_local * 16)
                 row1 = row0 + Int32(8)
@@ -798,7 +798,7 @@ class WidePrefillK8K6:
                     step_k128 = self._consume_128_tile(
                         total, out_lo, c_task, m_tiles_lim, swizzle_cfg, cut_row_tiles, m_split,
                         scales, output, rows, ring, cons_a_base0, cons_a_base1, cons_b_base,
-                        step_k128, payload.iterator.toint(),
+                        step_k128, payload,
                     )
                 else:
                     step_k128 = self._consume_128_tile(
@@ -978,7 +978,7 @@ class WidePrefillK8K6:
         scales: cute.Tensor, output: cute.Tensor, rows: Int32, ring: Int32,
         cons_a_base0: Int32, cons_a_base1: Int32,
         cons_b0: Int32, cons_b1: Int32, cons_b2: Int32,
-        step_k128: Int32, payload_ptr: Int64 = Int64(0),
+        step_k128: Int32, payload_t=None,
     ) -> Int32:
         a_frag = cute.make_rmem_tensor((4, 4), Uint32)
         acc = cute.make_rmem_tensor((4, 3, 4), Float32)
@@ -1106,7 +1106,7 @@ class WidePrefillK8K6:
         col_base = col0 + (cw_out & Int32(3)) * Int32(24) + (lane_out & Int32(3)) * Int32(2)
         out_col_base = output_ptr + col_base.to(Int64) * Int64(4)
         if cutlass.const_expr(self.fitq is not None):
-            srow_ptr = payload_ptr + Int64(self.row_scale_offset)
+            srow_ptr = payload_t.iterator.toint() + Int64(self.row_scale_offset)
             unit = u32_as_f32(Uint32(self.output_unit_bits))
             sc = cute.make_rmem_tensor((3, 2), Float32)
             for n in cutlass.range_constexpr(3):
@@ -1114,12 +1114,12 @@ class WidePrefillK8K6:
                 if cutlass.const_expr(self.n % 96 != 0):
                     if c_n < Int32(self.n):
                         rs0, rs1 = f16x2_to_f32x2(ld_global_nc_u32(srow_ptr + c_n.to(Int64) * Int64(2)))
-                        sc[n, 0], sc[n, 1] = rs0 * unit, rs1 * unit
+                        sc[n, 0], sc[n, 1] = (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
                     else:
                         sc[n, 0], sc[n, 1] = Float32(1.0), Float32(1.0)
                 else:
                     rs0, rs1 = f16x2_to_f32x2(ld_global_nc_u32(srow_ptr + c_n.to(Int64) * Int64(2)))
-                    sc[n, 0], sc[n, 1] = rs0 * unit, rs1 * unit
+                    sc[n, 0], sc[n, 1] = (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
             for m_local in cutlass.range_constexpr(4):
                 row0 = row_base + Int32(m_local * 16)
                 row1 = row0 + Int32(8)
@@ -1262,7 +1262,7 @@ class WidePrefillK8K6:
                     step_k128 = self._consume_128x96_tile(
                         total, out_lo, c_task, m_split, part_96_groups, n96_full, m_main,
                         scales, output, rows, ring, cons_a_base0, cons_a_base1,
-                        cons_b0, cons_b1, cons_b2, step_k128, payload.iterator.toint(),
+                        cons_b0, cons_b1, cons_b2, step_k128, payload,
                     )
                 else:
                     step_k128 = self._consume_128x96_tile(
@@ -1425,7 +1425,7 @@ class WidePrefillK8K6:
         scales_ptr: Int64, dst_ptr: Int64, rows: Int32,
         cons_a_base0: Int32, cons_a_base1: Int32, cons_b_base: Int32,
         bar_full: Int32, bar_empty: Int32, step_k128: Int32,
-        payload_ptr: Int64 = Int64(0),
+        payload_t=None,
     ) -> Int32:
         a_frag = cute.make_rmem_tensor((2, 4), Uint32)
         b0 = cute.make_rmem_tensor((2, 4), Uint32)
@@ -1506,14 +1506,14 @@ class WidePrefillK8K6:
         else:
             out_col_base = dst_ptr + col_base.to(Int64) * Int64(4)
             if cutlass.const_expr(self.fitq is not None):
-                srow_ptr = payload_ptr + Int64(self.row_scale_offset)
+                srow_ptr = payload_t.iterator.toint() + Int64(self.row_scale_offset)
                 unit = u32_as_f32(Uint32(self.output_unit_bits))
                 sc = cute.make_rmem_tensor((4, 2), Float32)
                 for n in cutlass.range_constexpr(4):
                     rs0, rs1 = f16x2_to_f32x2(
                         ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
                     )
-                    sc[n, 0], sc[n, 1] = rs0 * unit, rs1 * unit
+                    sc[n, 0], sc[n, 1] = (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
                 for m_local in cutlass.range_constexpr(2):
                     row0 = row_base + Int32(m_local * 16)
                     row1 = row0 + Int32(8)
@@ -1616,7 +1616,7 @@ class WidePrefillK8K6:
                         total, grand, tid, m_block, nb64, Int32(0), Int32(self.splits), False,
                         scales_ptr, output_ptr, rows,
                         cons_a_base0, cons_a_base1, cons_b_base, bar_full, bar_empty, step_k128,
-                        payload.iterator.toint(),
+                        payload,
                     )
                 else:
                     step_k128 = self._consume_64_tile(

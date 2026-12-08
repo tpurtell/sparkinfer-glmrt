@@ -430,3 +430,74 @@ def compile_trellis_linear_fused_aot(*, input_features, output_features, bits=8,
                   **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: fused_scratch_bytes(rows, k, n)}, doc=__doc__,
     )
+
+
+class _FitqA8Pointers:
+    def __init__(self, g):
+        from b12x.gemm.trellis_linear._fitq_a8 import FitqPrefillA8
+        self.core = FitqPrefillA8(
+            g["input_features"],
+            g["output_features"],
+            g["codebook"],
+            sharded_side=g["sharded_side"],
+            max_rows=g["max_rows"],
+        )
+
+    @cute.jit
+    def __call__(self, rotated_inputs: cute.Pointer, payload: cute.Pointer,
+                 input_block_scales: cute.Pointer, scratch: cute.Pointer,
+                 output: cute.Pointer, rows: cutlass.Int32,
+                 rotation_id: cutlass.Int32, cta_limit: cutlass.Int32,
+                 stream: cuda.CUstream):
+        layout = cute.make_layout(1, stride=1)
+        self.core(
+            cute.make_tensor(rotated_inputs, layout),
+            cute.make_tensor(payload, layout),
+            cute.make_tensor(input_block_scales, layout),
+            cute.make_tensor(scratch, layout),
+            cute.make_tensor(output, layout),
+            rows, rotation_id, cta_limit, stream,
+        )
+
+
+def compile_trellis_linear_a8_aot(*, input_features, output_features, bits=8,
+                                  codebook="fitq_plain8", sharded_side=1,
+                                  rotation_count=4, max_rows=4096,
+                                  input_dtype="bf16"):
+    """Explicit opt-in INT8 IMMA (A8) prefill program for FITQ dense projections.
+
+    Separate ABI from ``compile_trellis_linear_aot``: never replaces exact A16
+    automatically. Dynamically quantizes BF16 rotated activations per
+    ``(row, K128)`` to INT8 while decoding FITQ weights with zero weight
+    quantization error onto Blackwell ``m16n8k32`` INT8 IMMA.
+    """
+    from b12x.gemm.trellis_linear._fitq_a8 import fitq_a8_scratch_bytes
+
+    if codebook not in FITQ_BITS:
+        raise ValueError(f"trellis_linear_fitq_a8 requires a FITQ codebook, got {codebook!r}")
+    if input_dtype != "bf16":
+        raise ValueError("trellis_linear_fitq_a8 requires input_dtype='bf16'")
+    g = geometry(
+        input_features, output_features, bits=bits, codebook=codebook,
+        sharded_side=sharded_side, rotation_count=rotation_count,
+        max_rows=max_rows, groups=1, input_dtype=input_dtype,
+    )
+    k, n = g["input_features"], g["output_features"]
+    payload_bytes = k * n * bits // 8 + 2 * n
+    scratch_bytes_cap = fitq_a8_scratch_bytes(max_rows, k)
+    operands = (
+        Operand("rotated_inputs", torch.int64, f"[{rotation_count}]"),
+        Operand("payload", torch.uint8, f"[{payload_bytes}]"),
+        Operand("input_block_scales", torch.float16, f"[{k//128}]"),
+        Operand("scratch", torch.uint8, f"[{scratch_bytes_cap}]", "scratch"),
+        Operand("output", torch.float32, f"[rows,{n}]", "out"),
+    )
+    return compile_program(
+        _FitqA8Pointers(g), name="trellis_linear_fitq_a8",
+        operands=operands, scalars=tuple(Scalar(name) for name in SCALARS),
+        key=tuple(g.values()) + ("fitq_a8",), version=1,
+        geometry={**g, "activation_precision": "int8_k128",
+                  "exact_row_cap": max_rows, "decode_route_thresholds": []},
+        scratch={"scratch": lambda rows: fitq_a8_scratch_bytes(rows, k)},
+        doc=__doc__,
+    )
