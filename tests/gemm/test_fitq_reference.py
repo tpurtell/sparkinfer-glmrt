@@ -114,3 +114,29 @@ def test_oracle_matches_quantizer_golden_tiles(codebook):
     else:
         expected = np.frombuffer(base64.b64decode(golden["q_u8_b64"]), dtype=np.uint8)
         assert ref.decode_codes(tile, codebook)[0].tolist() == expected.tolist()
+
+
+def test_fitq_reachable_kernels_take_the_codec_and_other_routes_refuse():
+    """No kernel FITQ can reach decodes with the bare MUL1 flag; the other routes fail closed."""
+    pytest.importorskip("cutlass")
+    import inspect
+    from b12x.gemm.trellis_linear._fitq_linear import FitqTrellisLinear
+    from b12x.gemm.trellis_linear._native import NativeTrellisLinear
+
+    decode_calls = ("decode_tile(", "decode_tile_k8(", "_decode_k8_words_shfl(", "_decode_k6_pair_shfl(",
+                    "_dequant_k8_words_to_half2x4(")
+    for name in ("multiply", "multiply_wide", "multiply_grouped", "multiply_wide_grouped",
+                 "multiply_k8_wide", "multiply_k8_opt_narrow", "multiply_k8_opt_16",
+                 "_prefill_produce_tile_k8"):
+        source = inspect.getsource(inspect.unwrap(getattr(NativeTrellisLinear, name)))
+        assert any(call in source for call in decode_calls), name
+        assert "self.mul1" not in source, name
+    for name in ("_prefill_produce_tile_generic", "_prefill_produce_tile_k6"):
+        source = inspect.getsource(inspect.unwrap(getattr(NativeTrellisLinear, name)))
+        assert source.count("self.fitq is not None") == 2, name
+    for name in ("_generic_call", "_decode", "_decode_existing", "_gemini_decode", "_decode_k6",
+                 "_decode_k6_astra", "_launch_parallel_k128", "_launch_head_tile", "_launch_p128_swizzled",
+                 "_launch_p128x96_swizzled", "_launch_p64_swizzled", "call_static_prefill"):
+        assert hasattr(NativeTrellisLinear, name), name
+        with pytest.raises(ValueError, match="no FITQ decode"):
+            getattr(FitqTrellisLinear, name)(None)
