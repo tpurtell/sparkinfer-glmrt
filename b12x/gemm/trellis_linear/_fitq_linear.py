@@ -165,7 +165,16 @@ class FitqTrellisLinear(NativeTrellisLinear):
             else:
                 mode = Int32(2)
         else:
-            if tiles64 <= sms * Int32(2) and (
+            # The 64x64 CTA serializes the existing K1024 splits. On a
+            # short wave, expose those independent sums before the same
+            # ordered FP32 fold. Small devices favor a full 128-row tile.
+            if cutlass.const_expr(self.splits > 1 and self.n <= 1536) and tiles64 * Int32(2) <= sms:
+                mode = Int32(4)
+            elif cutlass.const_expr(self.n % 384 == 0 and self.n <= 1536) and tiles128 < sms and tiles64 >= sms:
+                mode = Int32(3)
+            elif cutlass.const_expr(self.n <= 512) and tiles128 >= sms:
+                mode = Int32(0)
+            elif tiles64 <= sms * Int32(2) and (
                 (sms > Int32(64) and cutlass.const_expr(w_bits <= 24 * 1024 * 1024 * 8))
                 or (sms <= Int32(64) and cutlass.const_expr(w_bits <= 10 * 1024 * 1024 * 8))
             ):

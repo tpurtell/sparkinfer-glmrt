@@ -104,6 +104,12 @@ from b12x._lib.intrinsics import (
     st_shared_v4_u32,
     trellis_align_stream_u32x2,
 )
+from b12x.gemm.trellis_linear._fitq import (
+    FITQ_T4,
+    FITQ_T6,
+    fitq_cf_to_half2x4_hoisted,
+    fitq_lane_decode_consts,
+)
 from b12x.moe._shared.kernels.activations import (
     SITU_DEFAULT_BETA,
     SITU_DEFAULT_LINEAR_BETA,
@@ -2684,6 +2690,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         lane: Int32,
         cw: Int32,
         lut_addr: Int64,
+        fitq_consts,
     ):
         a_regs = []
         for mb in cutlass.range_constexpr(active):
@@ -2705,6 +2712,16 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 aw = cute.arch.shuffle_sync(bw, prev_lane)
                 b_frag = packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4(bw, aw)
                 self._ws_mma_step(active, mb_count, chain, jj, acc, a_regs, b_frag)
+        elif cutlass.const_expr(gemm.fitq and "nodecode" not in self.ws_exp and "nomma" not in self.ws_exp):
+            kind = FITQ_T4 if bits == 4 else FITQ_T6
+            for jj in cutlass.range_constexpr(2):
+                tile = (cw * Int32(2) + Int32(jj)) * Int32(8 * bits)
+                coarse, fine = gemm._fitq_lane_words(row_addr, tile, lane)
+                prev, k00, k10, k01, k11, sh0, sh1, fsh = fitq_consts
+                frag = fitq_cf_to_half2x4_hoisted(
+                    coarse, fine, prev, k00, k10, k01, k11, sh0, sh1, fsh, kind
+                )
+                self._ws_mma_step(active, mb_count, chain, jj, acc, a_regs, frag)
         else:
             b_regs = []
             for jj in cutlass.range_constexpr(2):
@@ -2758,6 +2775,9 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         gemm = (self.tier0, self.tier1)[tier_idx].fc2
         if cutlass.const_expr(is_fc1):
             gemm = (self.tier0, self.tier1)[tier_idx].fc1
+        fitq_consts = ()
+        if cutlass.const_expr(gemm.fitq):
+            fitq_consts = fitq_lane_decode_consts(lane)
         b = Int32(0)
         while b < blocks:
             a_slot = blk % Int32(na)
@@ -2788,7 +2808,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 a_addr_q = a_row_base + pos * Int32(16)
                 self._ws_kloop_step(
                     gemm, bits, active, mb_count, chain, acc, a_addr_q, row_addr, lane,
-                    cw, lut_addr,
+                    cw, lut_addr, fitq_consts,
                 )
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
