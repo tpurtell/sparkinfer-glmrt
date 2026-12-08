@@ -140,6 +140,95 @@ def fitq_plain8_to_half2x4(u0: Uint32, u1: Uint32, *, loc=None, ip=None):
     return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
 
 
+def fitq_lane_tile_words(kind: str) -> int:
+    """Words of one tile: the stream a lane holds when it decodes a whole tile."""
+    return 8 * FITQ_BITS[kind]
+
+
+def fitq_lane_step_words(step: int, kind: str):
+    """Tile word indices ``(coarse, previous coarse, fine)`` of trellis step ``step``."""
+    group, phase = step >> 2, step & 3
+    previous = (group + 15) & 15
+    if kind == FITQ_T4:
+        return 2 * group, 2 * previous, 2 * group + 1
+    return 3 * group, 3 * previous, 3 * group + 1 + (phase >> 1)
+
+
+@dsl_user_op
+def fitq_lane_step_to_half2x2(coarse: Uint32, previous: Uint32, fine: Uint32,
+                              phase: int, kind: str, *, loc=None, ip=None):
+    """One split-trellis step (four values) as two exact FP16 pairs.
+
+    ``phase`` is the step index modulo four, a compile-time constant: the
+    coarse window, both multipliers and the fine shift are immediates, so a
+    lane that holds a whole tile needs no neighbour lane. Same values as
+    :func:`fitq_split_to_half2x4`.
+    """
+    lines = [
+        "{ .reg .b32 z, x, A, B, t, c, f, r, p, kneg;",
+        "mov.b32 z, 0;",
+        f"mov.b32 kneg, {_half_const(FITQ_CENTRE2[kind]):#x};",
+        "mov.b32 x, $2;" if phase == 3 else f"shf.r.wrap.b32 x, $2, $3, {24 - 8 * phase};",
+        f"mul.lo.u32 A, x, {FITQ_K0[phase]:#x};",
+        f"mul.lo.u32 B, x, {FITQ_K1[phase]:#x};",
+        "shr.u32 t, A, 4;",
+        "and.b32 A, A, 0x0f0f0f0f;",
+        "and.b32 t, t, 0x0f0f0f0f;",
+        "and.b32 B, B, 0x0f0f0f0f;",
+        "add.u32 c, A, t;",
+        "add.u32 c, c, B;",
+    ]
+    if kind == FITQ_T4:
+        lines += [
+            f"shr.u32 f, $4, {2 * phase};",
+            "and.b32 f, f, 0x03030303;",
+            "shl.b32 f, f, 2;",
+            "add.u32 r, c, f;",
+        ]
+    else:
+        lines += [
+            f"shr.u32 f, $4, {4 * (phase & 1)};",
+            "and.b32 f, f, 0x0f0f0f0f;",
+            "shl.b32 c, c, 2;",
+            "mad.lo.u32 r, f, 3, c;",
+        ]
+    for pair, selector in enumerate((0x4140, 0x4342)):
+        lines += [
+            f"prmt.b32 p, r, z, {selector:#x};",
+            "mad.lo.u32 p, p, 2, 0x64006400;",
+            f"add.rn.f16x2 ${pair}, p, kneg;",
+        ]
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 2),
+        [Uint32(coarse).ir_value(loc=loc, ip=ip), Uint32(previous).ir_value(loc=loc, ip=ip),
+         Uint32(fine).ir_value(loc=loc, ip=ip)],
+        "\n".join(lines + ["}"]), "=&r,=&r,r,r,r", has_side_effects=False,
+        is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(2))
+
+
+@dsl_user_op
+def fitq_plain8_word_to_half2x2(word: Uint32, *, loc=None, ip=None):
+    """One plain8 tile word (four values) as two exact FP16 pairs of ``u - 128``."""
+    lines = ["{ .reg .b32 k, p, kneg;", "mov.b32 k, 0x64646464;",
+             f"mov.b32 kneg, {_half_const(128):#x};"]
+    for pair, selector in enumerate((0x4140, 0x4342)):
+        lines += [f"prmt.b32 p, $2, k, {selector:#x};", f"add.rn.f16x2 ${pair}, p, kneg;"]
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 2), [Uint32(word).ir_value(loc=loc, ip=ip)],
+        "\n".join(lines + ["}"]), "=&r,=&r,r", has_side_effects=False,
+        is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(2))
+
+
+def fitq_lane_step(words, step: int, kind: str):
+    """Step ``step`` (values ``4*step .. 4*step+3``) of a tile a lane holds as ``words``."""
+    if kind == FITQ_PLAIN8:
+        return fitq_plain8_word_to_half2x2(words[step])
+    coarse, previous, fine = fitq_lane_step_words(step, kind)
+    return fitq_lane_step_to_half2x2(words[coarse], words[previous], words[fine], step & 3, kind)
+
+
 @dsl_user_op
 def _shfl_idx(value: Uint32, lane: Int32, *, loc=None, ip=None) -> Uint32:
     return Uint32(llvm.inline_asm(

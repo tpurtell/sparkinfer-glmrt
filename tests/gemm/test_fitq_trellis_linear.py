@@ -46,7 +46,7 @@ class Weight:
 
 class Case:
     def __init__(self, codebook, k=1152, n=256, side=1, rows=512, input_dtype="bf16",
-                 live_rows=False, block_scales=True):
+                 live_rows=False, block_scales=True, lane=False):
         from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
         rng = np.random.default_rng(444)
         self.k, self.n, self.live = k, n, live_rows
@@ -63,7 +63,7 @@ class Case:
         self.program = compile_trellis_linear_aot(
             input_features=k, output_features=n, sharded_side=side, bits=ref.BITS[codebook],
             codebook=codebook, rotation_count=2, max_rows=rows, input_dtype=input_dtype,
-            live_rows=live_rows)
+            live_rows=live_rows, fitq_lane=lane)
 
     def reference(self, x):
         weight = self.w.exact() * self.scales.cpu().double().repeat_interleave(128)[:, None]
@@ -141,11 +141,54 @@ def test_decoded_fragments_bitwise_equal_reference(codebook, staged):
 
 
 @pytest.mark.parametrize("codebook", CODEBOOKS)
+def test_lane_owned_tile_fragments_bitwise_equal_reference(codebook):
+    """The decode route's steps: one lane holds a whole tile and decodes its 64 steps."""
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import Int32, Int64
+    from cutlass.cute.runtime import from_dlpack
+    from cuda.bindings import driver as cuda
+    from b12x._lib.intrinsics import ld_global_nc_v4_u32
+    from b12x.gemm.trellis_linear._fitq import fitq_lane_step, fitq_lane_tile_words
+
+    words_per_tile = fitq_lane_tile_words(codebook)
+
+    @cute.kernel
+    def decode(payload: cute.Tensor, output: cute.Tensor):
+        lane, _, _ = cute.arch.thread_idx()
+        block, _, _ = cute.arch.block_idx()
+        tile = Int32(block) * Int32(32) + Int32(lane)
+        base = Int64(payload.iterator.toint()) + tile.to(Int64) * Int64(4 * words_per_tile)
+        words = []
+        for piece in cutlass.range_constexpr(words_per_tile // 4):
+            words.extend(ld_global_nc_v4_u32(base + Int64(16 * piece)))
+        for step in cutlass.range_constexpr(64):
+            b0, b1 = fitq_lane_step(words, step, codebook)
+            output[tile * 128 + 2 * step] = b0
+            output[tile * 128 + 2 * step + 1] = b1
+
+    @cute.jit
+    def probe(payload: cute.Tensor, output: cute.Tensor, stream):
+        decode(payload, output).launch(grid=(128, 1, 1), block=(32, 1, 1), stream=stream)
+
+    raw = np.random.default_rng(447).integers(0, 256, 4096 * 4 * words_per_tile, dtype=np.uint8)
+    p = torch.tensor(raw, device="cuda")
+    out = torch.empty(4096 * 128, dtype=torch.uint32, device="cuda")
+    pv, ov = from_dlpack(p), from_dlpack(out)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    cute.compile(probe, pv, ov, stream)(pv, ov, stream)
+    values = out.view(torch.float16).cpu().reshape(4096, 256)
+    expected = ref.engine_fragments(raw.tobytes(), codebook)
+    assert torch.equal(values.view(torch.int16), expected.to(torch.float16).view(torch.int16))
+
+
+@pytest.mark.parametrize("codebook", CODEBOOKS)
 @pytest.mark.parametrize("side", [1, 2])
 @pytest.mark.parametrize("input_dtype", ["f16", "bf16"])
-def test_gemm_rows_of_decoded_weight_bitwise(codebook, side, input_dtype):
+@pytest.mark.parametrize("lane", [False, True])
+def test_gemm_rows_of_decoded_weight_bitwise(codebook, side, input_dtype, lane):
     """One-hot inputs read weight rows back: fragment * (srow * unit / 2), one FP32 product."""
-    c = Case(codebook, side=side, input_dtype=input_dtype, rows=256, block_scales=False)
+    c = Case(codebook, side=side, input_dtype=input_dtype, rows=256, block_scales=False, lane=lane)
     picks = torch.randperm(c.k, generator=torch.Generator().manual_seed(444))[:256]
     c.x.zero_()
     c.x[torch.arange(256), picks.cuda()] = 1.0
@@ -160,8 +203,9 @@ def test_gemm_rows_of_decoded_weight_bitwise(codebook, side, input_dtype):
 @pytest.mark.parametrize("codebook", CODEBOOKS)
 @pytest.mark.parametrize("side", [1, 2])
 @pytest.mark.parametrize("input_dtype", ["f16", "bf16"])
-def test_accuracy_rows_and_cta_invariance(codebook, side, input_dtype):
-    c = Case(codebook, side=side, input_dtype=input_dtype)
+@pytest.mark.parametrize("lane", [False, True])
+def test_accuracy_rows_and_cta_invariance(codebook, side, input_dtype, lane):
+    c = Case(codebook, side=side, input_dtype=input_dtype, lane=lane)
     c.launch(64, rotation=0)
     other_expected = c.output[:64].clone()
     c.launch(64)
@@ -185,13 +229,16 @@ def test_accuracy_rows_and_cta_invariance(codebook, side, input_dtype):
         exact = c.reference(c.x[:rows])
         error = torch.linalg.vector_norm(c.output[:rows].cpu().double() - exact) / torch.linalg.vector_norm(exact)
         assert error <= 1e-5, error.item()
-        assert torch.equal(c.output[:64].view(torch.int32), expected.view(torch.int32))
+        # The lane decode route keeps its own FP32 order up to the exact row cap (129 rows).
+        if not lane or rows < 130:
+            assert torch.equal(c.output[:64].view(torch.int32), expected.view(torch.int32))
         assert torch.isnan(c.output[rows:]).all()
 
 
 @pytest.mark.parametrize("codebook", CODEBOOKS)
-def test_graph_replay_and_invalid_launch(codebook):
-    c = Case(codebook, k=1152, n=128, rows=256)
+@pytest.mark.parametrize("lane", [False, True])
+def test_graph_replay_and_invalid_launch(codebook, lane):
+    c = Case(codebook, k=1152, n=128, rows=256, lane=lane)
     for graph_rows in (17, 200):
         c.launch(graph_rows)
         expected = c.output[:graph_rows].clone()
@@ -213,9 +260,10 @@ def test_graph_replay_and_invalid_launch(codebook):
 
 @pytest.mark.parametrize("codebook", CODEBOOKS)
 @pytest.mark.parametrize("side", [1, 2])
-def test_live_rows_match_exact_rows_and_leave_padding(codebook, side):
-    exact = Case(codebook, side=side, rows=64)
-    live = Case(codebook, side=side, rows=64, live_rows=True)
+@pytest.mark.parametrize("lane", [False, True])
+def test_live_rows_match_exact_rows_and_leave_padding(codebook, side, lane):
+    exact = Case(codebook, side=side, rows=64, lane=lane)
+    live = Case(codebook, side=side, rows=64, live_rows=True, lane=lane)
     exact.launch(64)
     expected = exact.output.clone()
     for bucket in (1, 8, 16, 17, 32, 33, 48, 49, 64):

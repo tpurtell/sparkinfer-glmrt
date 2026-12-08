@@ -1,24 +1,38 @@
 """Native trellis linear for the MC-FITQ codebooks.
 
-The decode kernels are those of :class:`NativeTrellisLinear`, with FITQ decode
-selected at compile time. Every route stores the integer-code GEMM; one
-trailing kernel then applies the per-output row scale and the code unit, so the
-result is independent of the route and of the row count.
+With ``fitq_lane`` the decode rows run :meth:`FitqTrellisLinear.multiply_lane`: every lane decodes one
+whole 16x16 tile from registers (a warp covers 128 outputs x 64 inputs), so the
+trellis window needs no neighbour lane and no shared-memory staging, and each
+lane loads its tile in 16-byte pieces. The geometry follows the FITQ kernels of
+TensorFold (https://github.com/ashhart/TensorFold with the Morrowmake FITQ
+patch, Apache-2.0), on exact FP16/BF16 tensor cores instead of int8. Prefill and
+grouped rows keep the kernels of :class:`NativeTrellisLinear` with FITQ decode
+selected at compile time. Every route stores the integer-code GEMM and then
+applies the per-output row scale and the code unit.
 """
 from __future__ import annotations
 
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64
+import cutlass.utils as cutlass_utils
+from cutlass import Float32, Int32, Int64, Uint32
 
-from b12x._lib.intrinsics import u32_as_f32
+from b12x._lib.intrinsics import (
+    ld_global_nc_v4_u32, ld_global_nc_v4_u32_l2hint, ld_shared_v4_f32, shared_ptr_to_u32,
+    st_shared_f32, u32_as_f32, weight_stream_policy,
+)
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
-from ._fitq import FITQ_BITS, FITQ_OUTPUT_UNIT_BITS, is_fitq
+from ._fitq import (
+    FITQ_BITS, FITQ_OUTPUT_UNIT_BITS, fitq_lane_step, fitq_lane_tile_words, is_fitq,
+)
 from ._native import (
     _PREFILL_BM, _PREFILL_BN, _PREFILL_MIN_ROWS, NativeTrellisLinear, _kernel_rows,
 )
+
+# Warps of a lane-decode CTA: one K128 block each, a whole K split per CTA.
+_LANE_WARPS = 8
 
 
 @cute.jit
@@ -46,6 +60,11 @@ class FitqTrellisLinear(NativeTrellisLinear):
         # FP16 row scales follow the tiles in every payload operand.
         self.row_scale_offset = self.k * self.n * self.bits // 8
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
+        # Opt-in decode route: its FP32 summation order differs from the other FITQ routes
+        # (grouped, fused K8, prefill), so a program selects it for all its decode rows.
+        self.lane_decode = bool(g.get("fitq_lane"))
+        if self.lane_decode and g.get("groups", 1) != 1:
+            raise ValueError("fitq_lane has no grouped route")
 
     @cute.jit
     def __call__(self, inputs: cute.Tensor, payload: cute.Tensor,
@@ -61,13 +80,169 @@ class FitqTrellisLinear(NativeTrellisLinear):
                     self._launch_multiply_prefill(
                         inputs, payload, scales, output, rows, rotation_id,
                         Int32(0), Int32(0), Int32(0), prefill_tiles, cta_limit, stream)
+                    self._launch_scale_rows(payload, output, rows, cta_limit, stream, live_rows_ptr)
                 else:
-                    self._fitq_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+                    self._decode_rows(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr)
             else:
-                self._fitq_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
-            self.scale_rows(payload, output, rows, live_rows_ptr).launch(
-                grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
-                block=(128, 1, 1), stream=stream)
+                self._decode_rows(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr)
+
+    @cute.jit
+    def _launch_scale_rows(self, payload: cute.Tensor, output: cute.Tensor, rows: Int32,
+                           cta_limit: Int32, stream: cuda.CUstream,
+                           live_rows_ptr: cute.Pointer | None = None):
+        self.scale_rows(payload, output, rows, live_rows_ptr).launch(
+            grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
+            block=(128, 1, 1), stream=stream)
+
+    @cute.jit
+    def _decode_rows(self, inputs: cute.Tensor, payload: cute.Tensor,
+                     scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
+                     rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
+                     live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(self.lane_decode):
+            self._lane_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr)
+        else:
+            self._fitq_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+            self._launch_scale_rows(payload, output, rows, cta_limit, stream, live_rows_ptr)
+
+    @cute.jit
+    def _lane_decode(self, inputs: cute.Tensor, payload: cute.Tensor,
+                     scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
+                     rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
+                     live_rows_ptr: cute.Pointer | None = None):
+        """Lane-owned-tile decode, then one kernel for the split sum and the row scale.
+
+        The arithmetic of a row depends on neither the row count nor the grid.
+        """
+        units = Int32(self.n // 128 * self.splits)
+        self.multiply_lane(inputs, payload, scales, partial, rows, rotation_id, live_rows_ptr).launch(
+            grid=(min(((rows + Int32(15)) // Int32(16)) * units, cta_limit), 1, 1),
+            block=(32 * _LANE_WARPS, 1, 1), min_blocks_per_mp=1, stream=stream)
+        self.reduce_scaled(payload, partial, output, rows, live_rows_ptr).launch(
+            grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
+            block=(128, 1, 1), stream=stream)
+
+    def _lane_storage(self):
+        class Storage:
+            pass
+        Storage.__annotations__ = {
+            "sums": cute.struct.Align[cute.struct.MemRange[Float32, _LANE_WARPS * 16 * 128], 16],
+        }
+        return cute.struct(Storage)
+
+    @cute.kernel
+    def multiply_lane(self, inputs: cute.Tensor, payload: cute.Tensor,
+                      scales: cute.Tensor, partial: cute.Tensor,
+                      rows: Int32, rotation_id: Int32, live_rows_ptr: cute.Pointer | None = None):
+        """One CTA per (16-row group, 128 outputs, K split); warp ``w`` owns K block ``w``.
+
+        Lane ``(nu, t) = (lane >> 2, lane & 3)`` holds tile ``(output tile nu,
+        input tile t)`` of each 64-input chunk. Step ``s`` of that tile is one B
+        fragment pair: output ``8*(s&1) + (s>>3)`` of the tile, input columns
+        ``{2g, 2g+1, 8+2g, 9+2g}`` with ``g = (s>>1) & 3``. The MMA output rows
+        are then the 8 output tiles at one in-tile output, and the A fragment
+        of lane ``(m, t)`` is its token's 16 inputs of input tile ``t``.
+        Summation order per output: the block's 8 MMAs in K order, the block
+        scale, the 8 blocks of the split in order.
+        """
+        rows = _kernel_rows(rows, live_rows_ptr)
+        tid, _, _ = cute.arch.thread_idx()
+        task, _, _ = cute.arch.block_idx()
+        step, _, _ = cute.arch.grid_dim()
+        tid = Int32(tid)
+        lane, warp = tid & Int32(31), tid >> Int32(5)
+        nu, t = lane >> Int32(2), lane & Int32(3)
+        x = inputs[rotation_id]
+        words_per_tile = fitq_lane_tile_words(self.fitq)
+        units = Int32(self.n // 128 * self.splits)
+        smem = cutlass_utils.SmemAllocator()
+        storage = smem.allocate(self._lane_storage())
+        sums = shared_ptr_to_u32(storage.sums.data_ptr())
+        groups = (rows + Int32(15)) // Int32(16)
+        while task < groups * units:
+            split = task % Int32(self.splits)
+            nb = (task // Int32(self.splits)) % Int32(self.n // 128)
+            group = task // units
+            # Each 16-row group re-reads the weights; the last one evicts them first.
+            policy = weight_stream_policy((group + Int32(1) == groups).to(Int32))
+            kb = split * Int32(8) + warp
+            row0 = group * Int32(16) + nu
+            row1 = row0 + Int32(8)
+            acc = cute.make_rmem_tensor((16, 4), Float32)
+            acc.fill(Float32(0.0))
+            if kb < Int32(self.k // 128):
+                for chunk in cutlass.range(2, unroll=1):
+                    k_tile = kb * Int32(8) + chunk * Int32(4) + t
+                    tile = nb * Int32(self.k // 16 * 8) + k_tile * Int32(8) + nu
+                    if cutlass.const_expr(self.input_units):
+                        tile = kb * Int32(self.n // 16 * 8) + nb * Int32(64) + (chunk * Int32(4) + t) * Int32(8) + nu
+                    base = payload.iterator.toint() + tile.to(Int64) * Int64(4 * words_per_tile)
+                    words = []
+                    for piece in cutlass.range_constexpr(words_per_tile // 4):
+                        words.extend(ld_global_nc_v4_u32_l2hint(base + Int64(16 * piece), policy, no_allocate=True))
+                    a = cute.make_rmem_tensor((4, 4), Uint32)
+                    a.fill(Uint32(0))
+                    k_col = k_tile * Int32(16)
+                    if row0 < rows:
+                        addr = x + (row0.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2)
+                        a[0, 0], a[0, 1], a[0, 2], a[0, 3] = ld_global_nc_v4_u32(addr)
+                        a[2, 0], a[2, 1], a[2, 2], a[2, 3] = ld_global_nc_v4_u32(addr + Int64(16))
+                    if row1 < rows:
+                        addr = x + (row1.to(Int64) * Int64(self.k) + k_col.to(Int64)) * Int64(2)
+                        a[1, 0], a[1, 1], a[1, 2], a[1, 3] = ld_global_nc_v4_u32(addr)
+                        a[3, 0], a[3, 1], a[3, 2], a[3, 3] = ld_global_nc_v4_u32(addr + Int64(16))
+                    for s in cutlass.range_constexpr(64):
+                        g, o = (s >> 1) & 3, 8 * (s & 1) + (s >> 3)
+                        b0, b1 = fitq_lane_step(words, s, self.fitq)
+                        d0, d1, d2, d3 = self.mma(
+                            acc[o, 0], acc[o, 1], acc[o, 2], acc[o, 3],
+                            a[0, g], a[1, g], a[2, g], a[3, g], b0, b1)
+                        acc[o, 0], acc[o, 1], acc[o, 2], acc[o, 3] = d0, d1, d2, d3
+                scale = _side_value(scales.iterator.toint(), kb)
+                for o in cutlass.range_constexpr(16):
+                    for v in cutlass.range_constexpr(4):
+                        acc[o, v] = acc[o, v] * scale
+            # sums[warp][row][o][output tile]: this lane has rows nu, nu + 8 and tiles 2t, 2t + 1.
+            slot = sums + ((warp * Int32(16) + nu) * Int32(128) + t * Int32(2)) * Int32(4)
+            for o in cutlass.range_constexpr(16):
+                st_shared_f32(slot + Int32(o * 32), acc[o, 0])
+                st_shared_f32(slot + Int32(o * 32 + 4), acc[o, 1])
+                st_shared_f32(slot + Int32(8 * 128 * 4 + o * 32), acc[o, 2])
+                st_shared_f32(slot + Int32(8 * 128 * 4 + o * 32 + 4), acc[o, 3])
+            cute.arch.sync_threads()
+            for half in cutlass.range_constexpr(2):
+                # 512 pieces of four output tiles: (row, o, half) = (piece >> 5, (piece >> 1) & 15, piece & 1).
+                row, o = tid >> Int32(4), tid & Int32(15)
+                piece = sums + ((row * Int32(16) + o) * Int32(8) + Int32(4 * half)) * Int32(4)
+                t0, t1, t2, t3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+                for w in cutlass.range_constexpr(_LANE_WARPS):
+                    p0, p1, p2, p3 = ld_shared_v4_f32(piece + Int32(w * 16 * 128 * 4))
+                    t0, t1, t2, t3 = t0 + p0, t1 + p1, t2 + p2, t3 + p3
+                out_row = group * Int32(16) + row
+                if out_row < rows:
+                    index = (out_row.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + (nb * Int32(128) + Int32(64 * half) + o).to(Int64)
+                    partial[index] = t0
+                    partial[index + Int64(16)] = t1
+                    partial[index + Int64(32)] = t2
+                    partial[index + Int64(48)] = t3
+            cute.arch.sync_threads()
+            task += step
+
+    @cute.kernel
+    def reduce_scaled(self, payload: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
+                      rows: Int32, live_rows_ptr: cute.Pointer | None = None):
+        """``reduce`` then ``scale_rows`` in one launch, with the same FP32 operations."""
+        rows = _kernel_rows(rows, live_rows_ptr)
+        tid, _, _ = cute.arch.thread_idx()
+        task, _, _ = cute.arch.block_idx()
+        step, _, _ = cute.arch.grid_dim()
+        while task < rows * Int32(self.n // 128):
+            row, col = task // Int32(self.n // 128), (task % Int32(self.n // 128)) * Int32(128) + Int32(tid)
+            total = Float32(0.0)
+            for split in cutlass.range(self.splits):
+                total += partial[(row.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n) + col.to(Int64)]
+            output[row.to(Int64) * Int64(self.n) + col.to(Int64)] = total * self._row_scale(payload.iterator.toint(), col)
+            task += step
 
     @cute.jit
     def _fitq_decode(self, inputs: cute.Tensor, payload: cute.Tensor,
