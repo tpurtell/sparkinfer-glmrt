@@ -16,8 +16,10 @@ from b12x._lib.intrinsics import u32_as_f32
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
 from ._fitq import FITQ_BITS, FITQ_OUTPUT_UNIT_BITS, is_fitq
+from ._fitq_decode import FitqDecode
 from ._native import (
-    _PREFILL_BM, _PREFILL_BN, _PREFILL_MIN_ROWS, NativeTrellisLinear, _kernel_rows,
+    _PREFILL_BM, _PREFILL_BN, _PREFILL_MIN_ROWS, _WS_CONSUMER_THREADS, _WS_PRODUCER_THREADS,
+    NativeTrellisLinear, _kernel_rows,
 )
 
 
@@ -46,6 +48,240 @@ class FitqTrellisLinear(NativeTrellisLinear):
         # FP16 row scales follow the tiles in every payload operand.
         self.row_scale_offset = self.k * self.n * self.bits // 8
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
+        self.fitq_decode = FitqDecode(g)
+        self.fitq_wide_prefill_enabled = (
+            self.input_bf16 and g.get("groups", 1) == 1 and self.max_rows > 64
+        )
+        self.fitq_wide = None
+        if self.fitq_wide_prefill_enabled:
+            from ._prefill_wide import WidePrefillK8K6
+            self.fitq_wide = WidePrefillK8K6(self)
+
+    @cute.jit
+    def _fitq_launch_p128(
+        self, inputs: cute.Tensor, payload: cute.Tensor,
+        scales: cute.Tensor, output: cute.Tensor,
+        rows: Int32, rotation_id: Int32,
+        swizzle_cfg: Int32, m_tiles_lim: Int32, task_limit: Int32,
+        cut_row_tiles: Int32, m_split: Int32,
+        sms: Int32, cta_limit: Int32, stream: cuda.CUstream,
+    ):
+        self.fitq_wide.prefill_128_swizzled(
+            inputs, payload, scales, output, rows, rotation_id,
+            swizzle_cfg, m_tiles_lim, task_limit, cut_row_tiles, m_split,
+        ).launch(
+            grid=(min(task_limit, min(sms, cta_limit)), 1, 1),
+            block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
+            min_blocks_per_mp=1, stream=stream)
+
+    @cute.jit
+    def _fitq_launch_p128x96(
+        self, inputs: cute.Tensor, payload: cute.Tensor,
+        scales: cute.Tensor, output: cute.Tensor,
+        rows: Int32, rotation_id: Int32,
+        m_split: Int32, part_96_groups: Int32, n96_full: Int32, m_main: Int32,
+        total_tasks: Int32, sms: Int32, cta_limit: Int32, stream: cuda.CUstream,
+    ):
+        self.fitq_wide.prefill_128x96_swizzled(
+            inputs, payload, scales, output, rows, rotation_id,
+            m_split, part_96_groups, n96_full, m_main, total_tasks,
+        ).launch(
+            grid=(min(total_tasks, min(sms, cta_limit)), 1, 1),
+            block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
+            min_blocks_per_mp=1, stream=stream)
+
+    @cute.jit
+    def _fitq_launch_p64(
+        self, inputs: cute.Tensor, payload: cute.Tensor,
+        scales: cute.Tensor, output: cute.Tensor,
+        rows: Int32, rotation_id: Int32,
+        group_m: Int32, prefix_128: Int32, m_main: Int32, swizzle_128: Int32,
+        grid_tasks: Int32, sms: Int32, cta_limit: Int32, stream: cuda.CUstream,
+    ):
+        self.fitq_wide.prefill_64_swizzled(
+            inputs, payload, scales, output, rows, rotation_id,
+            group_m, prefix_128, m_main, swizzle_128,
+        ).launch(
+            grid=(min(grid_tasks, min(sms * Int32(2), cta_limit)), 1, 1),
+            block=(256, 1, 1), min_blocks_per_mp=2, stream=stream)
+
+    @cute.jit
+    def _fitq_wide_prefill(
+        self, inputs: cute.Tensor, payload: cute.Tensor,
+        scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
+        rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
+    ):
+        """Wide-prefill dispatch for BF16 FITQ (rows > 64) with fused row-scale epilogue."""
+        sms = max(Int32(1), cta_limit // Int32(4))
+        m128 = (rows + Int32(127)) // Int32(128)
+        m_main = rows // Int32(128)
+        m64 = (rows + Int32(63)) // Int32(64)
+        n128 = Int32(self.n // 128)
+        n64 = Int32(self.n // 64)
+        tiles128 = m128 * n128
+        tiles64 = m64 * n64
+        w_bits = self.k * self.n * self.bits
+        # mode: 0=p128 (+optional tail), 2=p64_only, 3=p128x96, 4=p64_splitk
+        # tail_mode (when mode==0): 0=none, 1=p64, 3=p128x96
+        mode = Int32(0)
+        tail_mode = Int32(0)
+        p128_mlim = m128
+        p128_tasks = tiles128
+        p128_sw = Int32(0)
+        p128_cut = Int32(-1)
+        p128_msplit = Int32(0)
+        p64_prefix = Int32(0)
+        p64_tasks = tiles64
+        p96_msplit = Int32(-1)
+        p96_part = Int32(0)
+        p96_nfull = Int32(0)
+        p96_mmain = m128
+        p96_tasks = Int32(0)
+        if rows < Int32(_PREFILL_MIN_ROWS):
+            use_splitk = Int32(0)
+            if cutlass.const_expr(self.splits > 1):
+                if tiles64 < sms:
+                    use_splitk = Int32(1)
+                elif sms > Int32(64) and tiles64 <= sms * Int32(2):
+                    sk_per_cta = (tiles64 * Int32(self.splits) + sms * Int32(2) - Int32(1)) // (sms * Int32(2))
+                    if sk_per_cta < Int32(self.splits):
+                        use_splitk = Int32(1)
+            if use_splitk > Int32(0):
+                mode = Int32(4)
+            elif rows <= Int32(128):
+                if sms > Int32(64):
+                    if tiles64 > sms * Int32(2):
+                        if cutlass.const_expr(self.n % 384 == 0) and Int32(self.n // 96) <= sms:
+                            mode = Int32(3)
+                        else:
+                            mode = Int32(0)
+                    else:
+                        mode = Int32(2)
+                else:
+                    if cutlass.const_expr(w_bits >= 12 * 1024 * 1024 * 8 and self.n >= 4096):
+                        mode = Int32(0)
+                    else:
+                        mode = Int32(2)
+            else:
+                mode = Int32(2)
+        else:
+            if tiles64 <= sms * Int32(2) and (
+                (sms > Int32(64) and cutlass.const_expr(w_bits <= 24 * 1024 * 1024 * 8))
+                or (sms <= Int32(64) and cutlass.const_expr(w_bits <= 10 * 1024 * 1024 * 8))
+            ):
+                mode = Int32(2)
+            elif tiles128 < sms and tiles128 * Int32(10) <= sms * Int32(6) and tiles64 <= sms * Int32(2):
+                mode = Int32(2)
+            elif cutlass.const_expr(self.n % 384 == 0) and tiles128 < sms and m128 * Int32(self.n // 96) <= sms:
+                mode = Int32(3)
+            else:
+                mode = Int32(0)
+        if mode == Int32(0):
+            full_tiles = m_main * n128
+            prefix_128 = (full_tiles // sms) * sms
+            rem_full = full_tiles - prefix_128
+            m_tail64 = m64 - m_main * Int32(2)
+            has_tail_row = (rows > m_main * Int32(128)).to(Int32)
+            need_q = rem_full * Int32(4) + m_tail64 * n64
+            w128 = (tiles128 + sms - Int32(1)) // sms
+            q_two = sms * Int32(2)
+            q_full = need_q // q_two
+            q_rem = need_q - q_full * q_two
+            if prefix_128 > Int32(0) and (rem_full > Int32(0) or has_tail_row > Int32(0)):
+                fw_cost = (prefix_128 // sms) * Int32(100)
+                if sms <= Int32(64):
+                    if need_q <= sms and fw_cost + Int32(28 + 5 + 8) < w128 * Int32(100):
+                        tail_mode = Int32(1)
+                    else:
+                        q_rem_c = Int32(54) if q_rem > sms else (Int32(28) if q_rem > Int32(0) else Int32(0))
+                        cost_sp = fw_cost + q_full * Int32(54) + q_rem_c + Int32(5)
+                        if need_q <= q_two and rem_full * Int32(2) <= sms and cost_sp + Int32(10) < w128 * Int32(100):
+                            tail_mode = Int32(1)
+                else:
+                    if need_q <= sms and fw_cost + Int32(42 + 6 + 8) < w128 * Int32(100):
+                        tail_mode = Int32(1)
+                    else:
+                        picked_96 = Int32(0)
+                        if cutlass.const_expr(self.n >= 384):
+                            g_per_row = Int32(self.n // 384)
+                            max_groups = m_main * g_per_row
+                            need_groups = (rem_full + Int32(2)) // Int32(3)
+                            t128_96 = full_tiles - need_groups * Int32(3)
+                            n96_full = need_groups * Int32(4)
+                            need_96 = n96_full + has_tail_row * Int32((self.n + 95) // 96)
+                            w128_96 = (t128_96 + sms - Int32(1)) // sms
+                            if (
+                                need_groups <= max_groups
+                                and need_96 <= sms
+                                and t128_96 <= prefix_128
+                                and w128_96 * Int32(100) + Int32(76 + 6 + 8) < w128 * Int32(100)
+                            ):
+                                picked_96 = Int32(1)
+                                tail_mode = Int32(3)
+                                p128_tasks = t128_96
+                                p128_mlim = m_main
+                                if need_groups > Int32(0):
+                                    full_96_rows = need_groups // g_per_row
+                                    part_96_groups = need_groups - full_96_rows * g_per_row
+                                    m_split = m_main - Int32(1) - full_96_rows
+                                    p128_cut = m_split * n128 + n128 - part_96_groups * Int32(3)
+                                    p128_msplit = m_split
+                                    p96_msplit = m_split
+                                    p96_part = part_96_groups
+                                else:
+                                    p128_cut = Int32(-1)
+                                    p96_msplit = m_main
+                                    p96_part = Int32(0)
+                                p96_nfull = n96_full
+                                p96_mmain = m_main
+                                p96_tasks = need_96
+                        if picked_96 == Int32(0):
+                            q_rem_c = Int32(72) if q_rem > sms else (Int32(42) if q_rem > Int32(0) else Int32(0))
+                            cost_sp = fw_cost + q_full * Int32(72) + q_rem_c + Int32(6)
+                            if cost_sp + Int32(8) < w128 * Int32(100):
+                                tail_mode = Int32(1)
+            if tail_mode == Int32(1):
+                p128_mlim = m_main
+                p128_tasks = prefix_128
+                p64_prefix = prefix_128
+                p64_tasks = need_q
+            p128_sw = self._swizzle_128_cfg(p128_mlim, sms)
+            if p128_tasks > Int32(0):
+                self._fitq_launch_p128(
+                    inputs, payload, scales, output, rows, rotation_id,
+                    p128_sw, p128_mlim, p128_tasks, p128_cut, p128_msplit,
+                    sms, cta_limit, stream,
+                )
+        elif mode == Int32(3):
+            if cutlass.const_expr(self.n % 384 == 0):
+                p96_msplit = Int32(-1)
+                p96_part = Int32(0)
+                p96_nfull = m128 * Int32(self.n // 96)
+                p96_mmain = m128
+                p96_tasks = p96_nfull
+        elif mode == Int32(4):
+            if cutlass.const_expr(self.splits > 1):
+                gm64 = min(m64, Int32(8))
+                self.fitq_wide.prefill_64_splitk(
+                    inputs, payload, scales, partial, rows, rotation_id, gm64,
+                ).launch(
+                    grid=(min(tiles64 * Int32(self.splits), min(sms * Int32(2), cta_limit)), 1, 1),
+                    block=(256, 1, 1), min_blocks_per_mp=2, stream=stream)
+                self.fitq_decode.launch_reduce(partial, payload, output, rows, cta_limit, stream)
+        if cutlass.const_expr(self.n >= 384):
+            if mode == Int32(3) or tail_mode == Int32(3):
+                self._fitq_launch_p128x96(
+                    inputs, payload, scales, output, rows, rotation_id,
+                    p96_msplit, p96_part, p96_nfull, p96_mmain,
+                    p96_tasks, sms, cta_limit, stream,
+                )
+        if mode == Int32(2) or tail_mode == Int32(1):
+            gm64 = min(m64, Int32(8))
+            self._fitq_launch_p64(
+                inputs, payload, scales, output, rows, rotation_id,
+                gm64, p64_prefix, m_main, p128_sw,
+                p64_tasks, sms, cta_limit, stream,
+            )
 
     @cute.jit
     def __call__(self, inputs: cute.Tensor, payload: cute.Tensor,
@@ -55,42 +291,74 @@ class FitqTrellisLinear(NativeTrellisLinear):
         if cutlass.const_expr(live_rows_ptr is not None and self.live_unsupported is not None):
             raise ValueError(f"NativeTrellisLinear live_rows_ptr: {self.live_unsupported}")
         if rows > Int32(0) and rows <= Int32(self.max_rows) and rotation_id >= Int32(0) and rotation_id < Int32(self.rotations) and cta_limit > Int32(0):
-            if cutlass.const_expr(self.max_rows >= _PREFILL_MIN_ROWS):
+            if cutlass.const_expr(self.fitq_wide_prefill_enabled):
+                if rows > Int32(64):
+                    self._fitq_wide_prefill(
+                        inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
+                    )
+                else:
+                    self._fitq_decode(
+                        inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
+                        live_rows_ptr=live_rows_ptr,
+                    )
+            elif cutlass.const_expr(self.max_rows >= _PREFILL_MIN_ROWS):
                 if rows >= Int32(_PREFILL_MIN_ROWS):
                     prefill_tiles = ((rows + Int32(_PREFILL_BM - 1)) // Int32(_PREFILL_BM)) * Int32(self.n // _PREFILL_BN)
                     self._launch_multiply_prefill(
                         inputs, payload, scales, output, rows, rotation_id,
                         Int32(0), Int32(0), Int32(0), prefill_tiles, cta_limit, stream)
+                    self.scale_rows(payload, output, rows, live_rows_ptr).launch(
+                        grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
+                        block=(128, 1, 1), stream=stream)
+                elif rows <= Int32(64):
+                    self._fitq_decode(
+                        inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
+                        live_rows_ptr=live_rows_ptr,
+                    )
                 else:
-                    self._fitq_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+                    if cutlass.const_expr(self.bits == 8):
+                        self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+                    else:
+                        self._legacy(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+                    self.scale_rows(payload, output, rows, live_rows_ptr).launch(
+                        grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
+                        block=(128, 1, 1), stream=stream)
+            elif cutlass.const_expr(self.max_rows <= 64):
+                self._fitq_decode(
+                    inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
+                    live_rows_ptr=live_rows_ptr,
+                )
             else:
-                self._fitq_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
-            self.scale_rows(payload, output, rows, live_rows_ptr).launch(
-                grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
-                block=(128, 1, 1), stream=stream)
+                if rows <= Int32(64):
+                    self._fitq_decode(
+                        inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream,
+                        live_rows_ptr=live_rows_ptr,
+                    )
+                else:
+                    if cutlass.const_expr(self.bits == 8):
+                        self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+                    else:
+                        self._legacy(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+                    self.scale_rows(payload, output, rows, live_rows_ptr).launch(
+                        grid=(min(rows * Int32(self.n // 128), cta_limit), 1, 1),
+                        block=(128, 1, 1), stream=stream)
 
     @cute.jit
     def _fitq_decode(self, inputs: cute.Tensor, payload: cute.Tensor,
                      scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
                      rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
                      live_rows_ptr: cute.Pointer | None = None):
-        # plain8 words need no neighbour lane, so every K8 decode route serves them,
-        # the GLM Flash K8 routes included (same dispatch as NativeTrellisLinear._decode).
-        if cutlass.const_expr(self.bits == 8 and self.glmf_k8 is not None):
-            if rows <= Int32(64):
-                if cutlass.const_expr(self.glmf_k8.stock_narrow):
-                    if rows <= Int32(8):
-                        self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
-                    else:
-                        self.glmf_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+        # All routes below fuse FP16 fitq_srow scaling directly into output store/reduce.
+        if cutlass.const_expr(self.bits == 8 and self.glmf_k8 is not None and live_rows_ptr is None):
+            if cutlass.const_expr(self.glmf_k8.stock_narrow):
+                if rows <= Int32(8):
+                    self.fitq_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
                 else:
                     self.glmf_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
             else:
-                self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
-        elif cutlass.const_expr(self.bits == 8):
-            self._decode_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+                self.glmf_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
         else:
-            self._legacy(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+            self.fitq_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def call_grouped(self, inputs: cute.Tensor,

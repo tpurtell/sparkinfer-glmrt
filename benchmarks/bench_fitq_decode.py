@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import re
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -169,28 +170,78 @@ def time_interleaved_graphs(
 # ---------------------------------------------------------------------------
 
 
-def parse_cuobjdump_resources(obj_path: Path) -> list[dict[str, Any]]:
-    out = subprocess.check_output(
-        ["cuobjdump", "--dump-resource-usage", str(obj_path)],
-        text=True,
-        stderr=subprocess.STDOUT,
-    )
+def extract_embedded_cubins(blob: bytes) -> list[bytes]:
+    """Extract embedded EM_CUDA (190) cubins from an AOT-exported host ``.o`` object."""
+    images: list[bytes] = []
+    pos = 0
+    while True:
+        idx = blob.find(b"\x7fELF", pos)
+        if idx < 0 or idx + 64 > len(blob):
+            break
+        ei_class = blob[idx + 4]
+        ei_data = blob[idx + 5]
+        if ei_class == 2 and ei_data == 1:
+            e_machine = struct.unpack_from("<H", blob, idx + 18)[0]
+            if e_machine == 190:
+                e_phoff, e_shoff = struct.unpack_from("<QQ", blob, idx + 32)
+                e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from("<HHHH", blob, idx + 54)
+                end = max(64, e_phoff + e_phentsize * e_phnum, e_shoff + e_shentsize * e_shnum)
+                for s in range(e_shnum):
+                    sh_off = idx + e_shoff + s * e_shentsize
+                    if sh_off + 40 <= len(blob):
+                        sh_type = struct.unpack_from("<I", blob, sh_off + 4)[0]
+                        s_offset, s_size = struct.unpack_from("<QQ", blob, sh_off + 24)
+                        if sh_type != 8:
+                            end = max(end, s_offset + s_size)
+                if idx + end <= len(blob):
+                    images.append(blob[idx : idx + end])
+                    pos = idx + end
+                    continue
+        pos = idx + 4
+    return images
+
+
+def parse_cuobjdump_resources(obj_path: Path, dump_sass: bool = False) -> tuple[list[dict[str, Any]], list[str], str]:
+    cubins = extract_embedded_cubins(obj_path.read_bytes())
+    if not cubins:
+        raise RuntimeError(f"no embedded cubins found in {obj_path}")
+    cubin_hashes = [hashlib.sha256(b).hexdigest() for b in cubins]
     entries: list[dict[str, Any]] = []
-    cur_func = None
-    for line in out.splitlines():
-        m_fn = re.search(r"Function\s+([^:]+):", line)
-        if m_fn:
-            cur_func = m_fn.group(1).strip()
-            continue
-        if "REG:" in line and cur_func is not None:
-            rec: dict[str, Any] = {"function": cur_func}
-            for key in ("REG", "STACK", "SHARED", "LOCAL", "CONSTANT", "TEXTURE", "SURFACE", "SAMPLER"):
-                m = re.search(rf"{key}:(\d+)", line)
-                if m:
-                    rec[key] = int(m.group(1))
-            entries.append(rec)
+    sass_parts: list[str] = []
+    for ci, cbytes in enumerate(cubins):
+        cpath = obj_path.with_suffix(f".cubin{ci}")
+        cpath.write_bytes(cbytes)
+        try:
+            out = subprocess.check_output(
+                ["cuobjdump", "--dump-resource-usage", str(cpath)],
+                text=True,
+                stderr=subprocess.STDOUT,
+            )
             cur_func = None
-    return entries
+            for line in out.splitlines():
+                m_fn = re.search(r"Function\s+([^:]+):", line)
+                if m_fn:
+                    cur_func = m_fn.group(1).strip()
+                    continue
+                if "REG:" in line and cur_func is not None:
+                    rec: dict[str, Any] = {"function": cur_func, "cubin_index": ci}
+                    for key in ("REG", "STACK", "SHARED", "LOCAL", "CONSTANT", "TEXTURE", "SURFACE", "SAMPLER"):
+                        m = re.search(rf"{key}:(\d+)", line)
+                        if m:
+                            rec[key] = int(m.group(1))
+                    entries.append(rec)
+                    cur_func = None
+            if dump_sass:
+                sass_parts.append(
+                    subprocess.check_output(
+                        ["cuobjdump", "--dump-sass", str(cpath)],
+                        text=True,
+                        stderr=subprocess.STDOUT,
+                    )
+                )
+        finally:
+            cpath.unlink(missing_ok=True)
+    return entries, cubin_hashes, "\n".join(sass_parts)
 
 
 def sha256_file(path: Path) -> str:
@@ -237,12 +288,14 @@ def run_hashes_mode(out_path: Path | None) -> dict[str, Any]:
             idx += 1
             prog.export_to_c(str(tdir), stem, f"sym_{stem}")
             obj = tdir / f"{stem}.o"
+            res, cubin_hashes, _ = parse_cuobjdump_resources(obj)
             results["programs"][label] = {
                 "sha256": sha256_file(obj),
+                "cubin_sha256": cubin_hashes,
                 "bytes": obj.stat().st_size,
-                "resources": parse_cuobjdump_resources(obj),
+                "resources": res,
             }
-            print(f"[hash] {label}: {results['programs'][label]['sha256'][:16]}... ({obj.stat().st_size} B)")
+            print(f"[hash] {label}: obj={results['programs'][label]['sha256'][:16]} cubins={len(cubin_hashes)} ({obj.stat().st_size} B)")
 
         fused_specs = [
             ("fused_k8_mul1_4096x4096_s1_bf16", dict(input_features=4096, output_features=4096, bits=8, codebook="mul1", sharded_side=1, max_rows=64, input_dtype="bf16", output_dtype="bf16")),
@@ -256,12 +309,14 @@ def run_hashes_mode(out_path: Path | None) -> dict[str, Any]:
             idx += 1
             prog.export_to_c(str(tdir), stem, f"sym_{stem}")
             obj = tdir / f"{stem}.o"
+            res, cubin_hashes, _ = parse_cuobjdump_resources(obj)
             results["programs"][label] = {
                 "sha256": sha256_file(obj),
+                "cubin_sha256": cubin_hashes,
                 "bytes": obj.stat().st_size,
-                "resources": parse_cuobjdump_resources(obj),
+                "resources": res,
             }
-            print(f"[hash] {label}: {results['programs'][label]['sha256'][:16]}... ({obj.stat().st_size} B)")
+            print(f"[hash] {label}: obj={results['programs'][label]['sha256'][:16]} cubins={len(cubin_hashes)} ({obj.stat().st_size} B)")
 
         moe_specs = [
             ("moe_mul1_k34_glmf_tp2_cap16_b8", dict(size_m=16, hidden_size=4096, intermediate_size=1024, tier0_num_experts=144, tier1_num_experts=144, route_num_experts=288, top_k=8, moe_block_size=8, tier0_bits=3, tier1_bits=4, trellis_codebook="mul1", activation="silu", swiglu_limit=10.0, force_tile_config=(64, 128, 64, 128), warp_specialized=False)),
@@ -285,12 +340,14 @@ def run_hashes_mode(out_path: Path | None) -> dict[str, Any]:
             idx += 1
             launch.compiled.export_to_c(str(tdir), stem, f"sym_{stem}")
             obj = tdir / f"{stem}.o"
+            res, cubin_hashes, _ = parse_cuobjdump_resources(obj)
             results["programs"][label] = {
                 "sha256": sha256_file(obj),
+                "cubin_sha256": cubin_hashes,
                 "bytes": obj.stat().st_size,
-                "resources": parse_cuobjdump_resources(obj),
+                "resources": res,
             }
-            print(f"[hash] {label}: {results['programs'][label]['sha256'][:16]}... ({obj.stat().st_size} B)")
+            print(f"[hash] {label}: obj={results['programs'][label]['sha256'][:16]} cubins={len(cubin_hashes)} ({obj.stat().st_size} B)")
 
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -321,25 +378,25 @@ def run_resources_mode(out_path: Path | None, sass_dir: Path | None) -> dict[str
         idx = 0
 
         def inspect_obj(label: str, obj: Path) -> None:
-            res = parse_cuobjdump_resources(obj)
+            res, cubin_hashes, sass = parse_cuobjdump_resources(obj, dump_sass=(sass_dir is not None))
             max_stack = max((e.get("STACK", 0) for e in res), default=0)
             max_local = max((e.get("LOCAL", 0) for e in res), default=0)
             max_reg = max((e.get("REG", 0) for e in res), default=0)
             results["programs"][label] = {
                 "bytes": obj.stat().st_size,
+                "cubin_sha256": cubin_hashes,
                 "max_reg": max_reg,
                 "max_stack": max_stack,
                 "max_local": max_local,
                 "entries": res,
             }
-            print(f"[res] {label}: entries={len(res)} maxREG={max_reg} STACK={max_stack} LOCAL={max_local}")
+            print(f"[res] {label}: cubins={len(cubin_hashes)} entries={len(res)} maxREG={max_reg} STACK={max_stack} LOCAL={max_local}")
             for e in res:
                 print(
                     f"      {e['function']}: REG={e.get('REG',0)} SHARED={e.get('SHARED',0)} "
                     f"STACK={e.get('STACK',0)} LOCAL={e.get('LOCAL',0)}"
                 )
             if sass_dir is not None:
-                sass = subprocess.check_output(["cuobjdump", "--dump-sass", str(obj)], text=True)
                 (sass_dir / f"{label}.sass").write_text(sass)
 
         dense_specs = [
@@ -862,7 +919,13 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=21)
     parser.add_argument("--json-out", type=Path, default=None)
     parser.add_argument("--sass-dir", type=Path, default=None)
+    parser.add_argument("--offline-arch", choices=["sm120", "sm121"], default=None,
+                        help="CPU-only AOT export target (for --mode hashes/resources without GPU)")
     args = parser.parse_args()
+
+    if args.offline_arch is not None:
+        from b12x._lib.aot_target import describe_target
+        describe_target(args.offline_arch)
 
     if args.mode == "hashes":
         run_hashes_mode(args.json_out)

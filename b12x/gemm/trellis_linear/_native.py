@@ -29,7 +29,8 @@ from b12x._lib.intrinsics import (
 )
 from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
 from ._fitq import (
-    FITQ_CODEBOOKS, FITQ_PLAIN8, fitq_lane_words, fitq_plain8_to_half2x4, fitq_split_to_half2x4,
+    FITQ_CODEBOOKS, FITQ_PLAIN8, FITQ_T4, fitq_cf_to_half2x4, fitq_lane_words,
+    fitq_plain8_to_bf16x2x4, fitq_plain8_to_half2x4, fitq_split_to_half2x4,
     fitq_t4_own_word_to_half2x4, fitq_t6_pair_words_to_half2x4, is_fitq,
 )
 from b12x.moe._shared.kernels.w4a16.exlr8 import _e4m3_round_half2, _side_value
@@ -253,8 +254,8 @@ def decode_route_thresholds(g):
     if g.get("groups", 1) == 4:
         edges = [] if bits < 5 else [_GROUPED_DECODE_ROWS, _GROUPED_WIDE2_ROWS, 48]
     elif is_fitq(g["codebook"]) and bits != 8:
-        # FitqTrellisLinear decodes K4/K6 through the base multiply / multiply_wide routes.
-        edges = [] if bits < 5 else [_K6_DECODE_ROWS, 32, 48]
+        # FitqTrellisLinear uses dedicated FitqDecode buckets (8, 16, 32, 48) for K4/K6.
+        edges = [8, 16, 32, 48]
     elif bits == 6:
         folded = k & (k - 1) != 0 and ((2 < splits <= 6 and n <= 4096) or (2 < splits <= 8 and n <= 1536))
         narrow = False
@@ -1044,11 +1045,13 @@ def _decode_k8_words_shfl(
     u0: Uint32, u1: Uint32, prev_lane: Int32,
     e4m3: cutlass.Constexpr, mul1: cutlass.Constexpr, input_bf16: cutlass.Constexpr,
 ):
-    # fitq_plain8 bytes need no neighbour word (``mul1`` is the fitq id there).
+    # fitq_plain8 bytes need no neighbour word (``mul1`` is the fitq id there);
+    # decode directly to BF16x2 when input_bf16=True (zero F2F/F2FP).
     if cutlass.const_expr(is_fitq(mul1)):
-        z0 = u1
-    else:
-        z0 = _k8_shfl_prev(u1, prev_lane)
+        if cutlass.const_expr(input_bf16):
+            return fitq_plain8_to_bf16x2x4(u0, u1)
+        return fitq_plain8_to_half2x4(u0, u1)
+    z0 = _k8_shfl_prev(u1, prev_lane)
     b0, b1, b2, b3 = _dequant_k8_words_to_half2x4(z0, u0, u1, mul1)
     if cutlass.const_expr(e4m3):
         b0, b1 = _e4m3_round_half2(b0), _e4m3_round_half2(b1)
@@ -1078,11 +1081,13 @@ def _decode_fitq_from_base(base: Int64, lane: Int32, kind: cutlass.Constexpr, po
     if cutlass.const_expr(kind == FITQ_PLAIN8):
         u0, u1 = _load_word_v2(base + lane.to(Int64) * Int64(8), policy)
         return fitq_plain8_to_half2x4(u0, u1)
-    ic, ip, il = fitq_lane_words(lane, kind)
-    coarse = _load_word(base + ic.to(Int64) * Int64(4), policy)
-    previous = _load_word(base + ip.to(Int64) * Int64(4), policy)
-    fine = _load_word(base + il.to(Int64) * Int64(4), policy)
-    return fitq_split_to_half2x4(coarse, previous, fine, lane & Int32(1), kind)
+    if cutlass.const_expr(kind == FITQ_T4):
+        coarse, fine = _load_word_v2(base + (lane & Int32(30)).to(Int64) * Int64(4), policy)
+        return fitq_cf_to_half2x4(coarse, fine, lane, kind)
+    g = (lane >> Int32(1)) * Int32(3)
+    coarse = _load_word(base + g.to(Int64) * Int64(4), policy)
+    fine = _load_word(base + (g + Int32(1) + (lane & Int32(1))).to(Int64) * Int64(4), policy)
+    return fitq_cf_to_half2x4(coarse, fine, lane, kind)
 
 
 @cute.jit

@@ -19,7 +19,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, Iterator
 
-from b12x.moe._shared.trellis_codebooks import MUL1
+from b12x.moe._shared.trellis_codebooks import FITQ, MUL1
 
 # Context-local policy mode for matched A/B qualification ("auto" = production
 # per-shape policy table; "legacy" = fc7e7a80 ERNIE-only behavior).
@@ -205,6 +205,31 @@ def _is_glmf_mul1_shape(
         and bool(has_swiglu_limit)
         and str(codebook).strip().lower() == MUL1
         and (int(tier0_bits), int(tier1_bits)) == (3, 4)
+    )
+
+
+def _is_glmf_fitq_shape(
+    *,
+    hidden_size: int,
+    intermediate_size: int,
+    top_k: int,
+    tier0_bits: int,
+    tier1_bits: int,
+    codebook: str,
+    activation: str,
+    has_swiglu_limit: bool,
+    compact_weights: bool,
+) -> bool:
+    return (
+        int(hidden_size) == 4096
+        and int(intermediate_size) % 128 == 0
+        and int(intermediate_size) in (256, 384, 512, 640, 768, 1024, 2048)
+        and int(top_k) == 8
+        and not compact_weights
+        and str(activation).strip().lower() == "silu"
+        and bool(has_swiglu_limit)
+        and str(codebook).strip().lower() == FITQ
+        and (int(tier0_bits), int(tier1_bits)) == (4, 6)
     )
 
 
@@ -444,6 +469,32 @@ def resolve_k4_mul1_ws_policy(
         )
         return replace(pol, **ws_override) if ws_override else pol
 
+    # 6. GLM 5.3 Flash FITQ (H=4096, I in {256..2048}, k=8, silu clamp=10, (4, 6)).
+    #    Keep use_k4_pipe=False (FITQ WS uses conflict-free LDS.64 + 1-SHFL decode)
+    #    and widen N-tiles + dynamic bidirectional claims for prefill throughput.
+    if _is_glmf_fitq_shape(
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        tier0_bits=tier0_bits,
+        tier1_bits=tier1_bits,
+        codebook=codebook,
+        activation=activation,
+        has_swiglu_limit=has_swiglu_limit,
+        compact_weights=compact_weights,
+    ):
+        pol = K4Mul1WSPolicy(
+            profile_id="glmf_fitq_sm120" if cc == (12, 0) else "glmf_fitq_sm121",
+            use_k4_pipe=False,
+            force_dynamic_tiles=True,
+            bidir_claim=True,
+            stream_store=(int(capacity) >= 1024),
+            fused_fc1_act=False,
+            widen_fc1_from_128_to_256=(int(intermediate_size) % 256 == 0),
+            widen_fc2_from_128_to_256=True,
+        )
+        return replace(pol, **ws_override) if ws_override else pol
+
     return K4Mul1WSPolicy()
 
 
@@ -642,6 +693,40 @@ def resolve_k4_mul1_decode_policy(
             sm120_fc2_wait_nanosleep=32,
             sm120_medm_fc1_stages=2,
             sm120_medm_direct_prerot=False,
+        )
+        return replace(pol, **decode_override) if decode_override else pol
+
+    # 6. FITQ (4, 6) routed experts: admit into persistent small-M / med-M decode
+    #    on both SM120 and SM121 with strictly static capacity/device dispatch
+    #    (never branching on live active_m -> strict spec==decode prefix invariance).
+    if (
+        str(codebook).strip().lower() == FITQ
+        and (int(tier0_bits), int(tier1_bits)) == (4, 6)
+        and not compact_weights
+    ):
+        if cc == (12, 0):
+            pol = K4Mul1DecodePolicy(
+                profile_id="fitq_k46_sm120",
+                enable_k4_decode=(full_rotation_output_dtype in ("fp32", "bf16")),
+                use_branchless_rot=True,
+                static_persistent_dispatch=True,
+                sm120_min_blocks_per_mp=True,
+                sm120_rot_nanosleep=16,
+                sm120_fc2_wait_nanosleep=32,
+                sm120_medm_direct_prerot=True,
+            )
+            return replace(pol, **decode_override) if decode_override else pol
+        pol = K4Mul1DecodePolicy(
+            profile_id="fitq_k46_sm121",
+            enable_k4_decode=(full_rotation_output_dtype in ("fp32", "bf16")),
+            preserve_parent_shared_words=True,
+            use_bw_aw_decode=False,
+            use_branchless_rot=True,
+            use_act_l2_evict=True,
+            sync_before_poll_and_epilogue=True,
+            static_persistent_dispatch=True,
+            keep_l2_small_m1=False,
+            wait_nanosleep=32,
         )
         return replace(pol, **decode_override) if decode_override else pol
 

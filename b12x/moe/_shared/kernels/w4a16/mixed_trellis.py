@@ -2849,7 +2849,7 @@ def compile_mixed_trellis(
                     )
                     or _decode_policy.enable_k4_decode
                 )
-                and trellis_codebook in (MCG, MUL1)
+                and trellis_codebook in (MCG, MUL1, FITQ)
                 and rotation_input_dtype == "bf16"
                 and int(size_m) <= 80
                 and int(moe_block_size) == 8
@@ -2902,7 +2902,7 @@ def compile_mixed_trellis(
                 (int(tier0_bits) == 4 and int(tier1_bits) in (5, 6))
                 or _decode_policy.enable_k4_decode
             )
-            and trellis_codebook in (MCG, MUL1)
+            and trellis_codebook in (MCG, MUL1, FITQ)
             and rotation_input_dtype == "bf16"
             and full_rotation_output_dtype in ("fp32", "bf16")
             and int(size_m) <= 80
