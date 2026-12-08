@@ -35,6 +35,7 @@ from b12x.attention._shared.gqa_int_cache import (
     store_int_head_strided32,
     zero_record_pad,
 )
+from b12x.attention._shared.gqa_bms_rht128 import rht_bms_head_contig8
 from b12x.attention._shared.kv_int_quant import (
     KV_BMS_SEAL_ROWS,
     is_bms_fmt,
@@ -289,7 +290,8 @@ class Qwen4AttnPost:
                  scale_out: Int64 = Int64(0), fp8: cutlass.Constexpr = False,
                  integer: cutlass.Constexpr = False, head: Int32 = Int32(0),
                  bms_stage_out: Int64 | None = None, bms_stage_valid=None,
-                 bms_launch_out: Int64 | None = None, bms_launch_valid=None):
+                 bms_launch_out: Int64 | None = None, bms_launch_valid=None,
+                 rht_signs: cute.Pointer | None = None):
         """Norm (1 + w) + RoPE of one 256-wide head at ``src``; lane owns dims 8l..8l+7."""
         x = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), Float32)
         self._load8(src + Int64(lane) * Int64(16), x)
@@ -305,6 +307,10 @@ class Qwen4AttnPost:
             dim = Int32(8) * lane + Int32(j)
             if lane < Int32(8):
                 x[j] = self.rope.apply(x[j], partner, dim, position)
+        if cutlass.const_expr(rht_signs is not None):
+            rht_bms_head_contig8(x, Int64(rht_signs.toint()), lane)
+            for j in cutlass.range_constexpr(8):
+                x[j] = _bf16(x[j])
         if cutlass.const_expr(bms_stage_out is not None):
             if bms_stage_valid:
                 self._store8(bms_stage_out + Int64(lane) * Int64(16), x)
@@ -348,7 +354,8 @@ class Qwen4AttnPost:
               staging: cute.Pointer | None = None, staging_slots: cute.Pointer | None = None,
               launch_rows: cute.Pointer | None = None, staging_slot_stride: Int64 | None = None,
               launch_rows_stride: Int64 | None = None,
-              rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+              rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None,
+              rht_k_signs: cute.Pointer | None = None, rht_v_signs: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
         if cutlass.const_expr(live_rows_ptr is not None):
             if row >= Int64(load_live_rows(rows, live_rows_ptr)):
@@ -363,7 +370,8 @@ class Qwen4AttnPost:
         if item < Int32(self.heads):
             h = Int64(item)
             self._head256(base + h * Int64(2 * self.d * 2), q_norm, position, lane,
-                          Int64(query.toint()) + (row * Int64(self.heads) + h) * Int64(self.d * 2))
+                          Int64(query.toint()) + (row * Int64(self.heads) + h) * Int64(self.d * 2),
+                          rht_signs=rht_k_signs)
             g = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), Float32)
             self._load8(base + h * Int64(2 * self.d * 2) + Int64(self.d * 2) + Int64(lane) * Int64(16), g)
             self._store8(Int64(gate.toint()) + (row * Int64(self.heads) + h) * Int64(self.d * 2)
@@ -397,6 +405,10 @@ class Qwen4AttnPost:
                     for i in cutlass.range_constexpr(4):
                         v[2 * i] = _bf16_lo(v_words[i])
                         v[2 * i + 1] = _bf16_hi(v_words[i])
+                    if cutlass.const_expr(rht_v_signs is not None):
+                        rht_bms_head_contig8(v, Int64(rht_v_signs.toint()), lane)
+                        for j in cutlass.range_constexpr(8):
+                            v[j] = _bf16(v[j])
                     if cutlass.const_expr(self.k_is_bms):
                         self._head256(
                             base + Int64(self.k_off * 2) + kh * Int64(self.d * 2),
@@ -410,6 +422,7 @@ class Qwen4AttnPost:
                             bms_stage_valid=stage_valid,
                             bms_launch_out=launch_row + kh * Int64(self.d * 2),
                             bms_launch_valid=launch_valid,
+                            rht_signs=rht_k_signs,
                         )
                     else:
                         self._head256(
@@ -420,26 +433,33 @@ class Qwen4AttnPost:
                             record,
                             integer=True,
                             head=Int32(kh),
+                            rht_signs=rht_k_signs,
                         )
                     if cutlass.const_expr(self.v_is_bms):
                         if stage_valid:
                             v_stage_head = stage_row + Int64(self.k_stage_bytes) + kh * Int64(self.d * 2)
-                            st_global_v4_u32(
-                                v_stage_head + Int64(lane) * Int64(16),
-                                v_words[0],
-                                v_words[1],
-                                v_words[2],
-                                v_words[3],
-                            )
+                            if cutlass.const_expr(rht_v_signs is not None):
+                                self._store8(v_stage_head + Int64(lane) * Int64(16), v)
+                            else:
+                                st_global_v4_u32(
+                                    v_stage_head + Int64(lane) * Int64(16),
+                                    v_words[0],
+                                    v_words[1],
+                                    v_words[2],
+                                    v_words[3],
+                                )
                         if launch_valid:
                             v_launch_head = launch_row + Int64(self.k_stage_bytes) + kh * Int64(self.d * 2)
-                            st_global_v4_u32(
-                                v_launch_head + Int64(lane) * Int64(16),
-                                v_words[0],
-                                v_words[1],
-                                v_words[2],
-                                v_words[3],
-                            )
+                            if cutlass.const_expr(rht_v_signs is not None):
+                                self._store8(v_launch_head + Int64(lane) * Int64(16), v)
+                            else:
+                                st_global_v4_u32(
+                                    v_launch_head + Int64(lane) * Int64(16),
+                                    v_words[0],
+                                    v_words[1],
+                                    v_words[2],
+                                    v_words[3],
+                                )
                     self._store_int_head(record, Int32(kh), lane, v, False)
                     if kh == Int64(0):
                         zero_record_pad(record, lane, self.int_layout)
