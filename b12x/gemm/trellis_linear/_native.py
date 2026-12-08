@@ -1248,10 +1248,10 @@ class NativeTrellisLinear:
         self.splits = g["splits"]
         self.decode_cta_warps = 2
         self.prefill_stages = _K8_PREFILL_STAGES if self.bits in (6, 8) else _PREFILL_STAGES
-        # Cover all standalone K4/K5/K6/K8 BF16 MCG/MUL1 projections (except compact heads).
+        # Cover all standalone K4/K5/K6/K8 BF16 MCG/MUL1/FITQ projections (except compact heads).
         self.prefill_128_body = (
             self.bits in (4, 5, 6, 8) and self.input_bf16
-            and g["codebook"] in ("mcg", "mul1")
+            and (g["codebook"] in ("mcg", "mul1") or self.fitq is not None)
             and g.get("groups", 1) == 1
             and not self.compact_head
         )

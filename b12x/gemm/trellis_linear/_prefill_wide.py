@@ -34,6 +34,9 @@ from b12x._lib.intrinsics import (
 )
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
+from ._fitq import (
+    fitq_plain8_to_half2x4, fitq_t4_own_word_to_half2x4, fitq_t6_pair_words_to_half2x4, is_fitq,
+)
 from ._native import (
     _WS_A_STAGE_BYTES,
     _WS_CONSUMER_THREADS,
@@ -182,7 +185,16 @@ def _dequant_bf16_tile(
     u0: Uint32, u1: Uint32, prev_lane: Int32, shift: Int32, lane_r: Int32,
     bits: cutlass.Constexpr, mul1: cutlass.Constexpr,
 ):
-    if cutlass.const_expr(bits == 4):
+    if cutlass.const_expr(is_fitq(mul1)):
+        # ``mul1`` is the fitq id; the producers stage the words the FITQ helpers expect.
+        lane = (prev_lane + Int32(1)) & Int32(31)
+        if cutlass.const_expr(bits == 4):
+            b0, b1, b2, b3 = fitq_t4_own_word_to_half2x4(u0, lane)
+        elif cutlass.const_expr(bits == 6):
+            b0, b1, b2, b3 = fitq_t6_pair_words_to_half2x4(u0, u1, lane)
+        else:
+            b0, b1, b2, b3 = fitq_plain8_to_half2x4(u0, u1)
+    elif cutlass.const_expr(bits == 4):
         if cutlass.const_expr(mul1):
             aw = _k8_shfl_prev_pure(u0, prev_lane)
             b0, b1, b2, b3 = packed_dequant_trellis_mul1_k4_bw_aw_to_half2x4(u0, aw)
@@ -298,7 +310,7 @@ class WidePrefillK8K6:
         self.k = native.k
         self.n = native.n
         self.bits = native.bits
-        self.mul1 = native.mul1
+        self.mul1 = native.codec
         self.input_units = native.input_units
         self.splits = native.splits
         self.rotations = native.rotations

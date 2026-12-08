@@ -74,7 +74,14 @@ class FitqTrellisLinear(NativeTrellisLinear):
         if cutlass.const_expr(live_rows_ptr is not None and self.live_unsupported is not None):
             raise ValueError(f"NativeTrellisLinear live_rows_ptr: {self.live_unsupported}")
         if rows > Int32(0) and rows <= Int32(self.max_rows) and rotation_id >= Int32(0) and rotation_id < Int32(self.rotations) and cta_limit > Int32(0):
-            if cutlass.const_expr(self.max_rows >= _PREFILL_MIN_ROWS):
+            if cutlass.const_expr(self.wide_prefill is not None):
+                # BF16 programs above 64 rows: the wide prefill kernels of the MCG/MUL1 routes.
+                if rows > Int32(64):
+                    self._generic_call(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+                    self._launch_scale_rows(payload, output, rows, cta_limit, stream, live_rows_ptr)
+                else:
+                    self._decode_rows(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr)
+            elif cutlass.const_expr(self.max_rows >= _PREFILL_MIN_ROWS):
                 if rows >= Int32(_PREFILL_MIN_ROWS):
                     prefill_tiles = ((rows + Int32(_PREFILL_BM - 1)) // Int32(_PREFILL_BM)) * Int32(self.n // _PREFILL_BN)
                     self._launch_multiply_prefill(
@@ -287,10 +294,24 @@ class FitqTrellisLinear(NativeTrellisLinear):
         raise ValueError("this trellis route has no FITQ decode")
 
     # Routes whose kernels decode MCG/MUL1 only; the dispatch above never selects them.
-    _generic_call = _decode = _decode_existing = _gemini_decode = _refuse
+    _decode_existing = _gemini_decode = _refuse
     _decode_k6 = _decode_k6_astra = _launch_parallel_k128 = _launch_head_tile = _refuse
-    _launch_p128_swizzled = _launch_p128x96_swizzled = _launch_p64_swizzled = _refuse
     call_static_prefill = _refuse
+
+    @cute.jit
+    def _decode(self, inputs: cute.Tensor, payload: cute.Tensor,
+                scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
+                rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        # ``_generic_call`` below 65 rows; ``__call__`` routes those rows itself.
+        self._fitq_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
+
+    @property
+    def exact_row_cap(self):
+        """Rows that share one arithmetic: the lane route below the wide prefill kernels."""
+        if self.lane_decode and self.wide_prefill is not None:
+            return 64
+        return super().exact_row_cap
 
     @cute.jit
     def _row_scale(self, payload_ptr: Int64, col: Int32) -> Float32:
