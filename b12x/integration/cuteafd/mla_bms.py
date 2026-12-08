@@ -135,13 +135,17 @@ def mla_bms_writer_operands() -> tuple[Operand, ...]:
     )
 
 
+MLA_BMS_STAGING_SLOT_ELEMS = KV_BMS_SEAL_ROWS * MLA_BMS_CHANNELS
+
+
 def mla_bms_writer_scalars() -> tuple[Scalar, ...]:
     """Option (a) BMS stride scalars appended to fused MLA writers."""
     return (
         Scalar(
             "staging_slot_stride",
             "int64",
-            "BF16 elements between staging slots (non-negative multiple of 8)",
+            f"BF16 elements between staging slots (0 disables staging when staging_slots < 0; "
+            f"otherwise multiple of 8 and >= {MLA_BMS_STAGING_SLOT_ELEMS})",
         ),
         Scalar(
             "launch_rows_stride",
@@ -152,8 +156,20 @@ def mla_bms_writer_scalars() -> tuple[Scalar, ...]:
 
 
 def validate_mla_bms_writer_scalars(vals: Sequence[object]) -> None:
-    """Host validator for fused MLA BMS writers (trailing ``staging_slot_stride``, ``launch_rows_stride``)."""
-    validate_staging_slot_stride(vals[-2])
+    """Host validator for fused MLA BMS writers (trailing ``staging_slot_stride``, ``launch_rows_stride``).
+
+    ``staging_slot_stride == 0`` explicitly preserves disabled persistent staging
+    (callers must pass ``staging_slots < 0`` / no staging writes); any positive stride
+    must be a multiple of 8 and at least ``64 * 512 == 32768`` BF16 elements (one full
+    64-row staging slot) so adjacent persistent slots cannot overlap.
+    """
+    slot_stride = vals[-2]
+    if isinstance(slot_stride, bool) or not isinstance(slot_stride, int):
+        raise ValueError(f"staging_slot_stride must be an int, got {slot_stride!r}")
+    if slot_stride == 0:
+        validate_staging_slot_stride(slot_stride)
+    else:
+        validate_staging_slot_stride(slot_stride, min_stride=MLA_BMS_STAGING_SLOT_ELEMS)
     validate_launch_rows_stride(vals[-1], min_channels=MLA_BMS_CHANNELS)
 
 
@@ -183,9 +199,12 @@ def _validate_count(count: object) -> int:
 
 def _validate_staging_seal_scalars(scalars: Sequence[object]) -> None:
     staging_slot_stride, num_pages, count = scalars
-    validate_staging_slot_stride(staging_slot_stride)
+    c = _validate_count(count)
+    if c == 0 and not isinstance(staging_slot_stride, bool) and staging_slot_stride == 0:
+        validate_staging_slot_stride(staging_slot_stride)
+    else:
+        validate_staging_slot_stride(staging_slot_stride, min_stride=MLA_BMS_STAGING_SLOT_ELEMS)
     validate_num_pages(num_pages)
-    _validate_count(count)
 
 
 def _validate_direct_seal_scalars(scalars: Sequence[object]) -> None:

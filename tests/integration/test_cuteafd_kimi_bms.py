@@ -238,15 +238,23 @@ def test_kimi_bms_host_validate_scalars(monkeypatch):
             v = w["validate_scalars"]
             assert v is not None
             assert [s.name for s in w["scalars"]] == ["rows", "staging_slot_stride", "launch_rows_stride"]
-            # Positive Option (a) scalar combinations
-            for ok in ((0, 0, 0), (8, 64 * 512, 0), (8, 0, 512), (8, 64 * 512, 512), (1, 8, 512)):
+            # Positive Option (a) scalar combinations:
+            # staging_slot_stride == 0 explicitly disables staging (staging_slots < 0);
+            # enabled strides must cover a full 64x512 = 32768-element slot and be 8-aligned.
+            for ok in (
+                (0, 0, 0),
+                (8, 64 * 512, 0),
+                (8, 64 * 512 + 8, 0),
+                (8, 0, 512),
+                (8, 64 * 512, 512),
+            ):
                 v(ok)
-            # Negative staging_slot_stride
-            for bad_ss in (-8, -1, 1, 7, 9, 513):
+            # Negative staging_slot_stride (including positive overlapping strides < 64*512)
+            for bad_ss in (-8, -1, 1, 7, 8, 9, 512, 513, 4096, 64 * 512 - 8, 64 * 512 + 1, True, False):
                 with pytest.raises(ValueError):
                     v((8, bad_ss, 0))
             # Negative launch_rows_stride (must be exact 0 or 512)
-            for bad_lr in (-1, 1, 8, 256, 504, 520, 1024):
+            for bad_lr in (-1, 1, 8, 256, 504, 520, 1024, True, False):
                 with pytest.raises(ValueError):
                     v((8, 64 * 512, bad_lr))
 
