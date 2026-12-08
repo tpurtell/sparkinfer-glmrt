@@ -86,6 +86,15 @@ class FitqTrellisLinear(NativeTrellisLinear):
                 grid=(min(rows * Int32(4 * (self.n // 128)), cta_limit), 1, 1),
                 block=(128, 1, 1), stream=stream)
 
+    def _refuse(self, *args, **kwargs):
+        raise ValueError("this trellis route has no FITQ decode")
+
+    # Routes whose kernels decode MCG/MUL1 only; the dispatch above never selects them.
+    _generic_call = _decode = _decode_existing = _gemini_decode = _refuse
+    _decode_k6 = _decode_k6_astra = _launch_parallel_k128 = _launch_head_tile = _refuse
+    _launch_p128_swizzled = _launch_p128x96_swizzled = _launch_p64_swizzled = _refuse
+    call_static_prefill = _refuse
+
     @cute.jit
     def _row_scale(self, payload_ptr: Int64, col: Int32) -> Float32:
         stored = _side_value(payload_ptr + Int64(self.row_scale_offset), col)

@@ -349,3 +349,58 @@ def test_core_shapes_against_reference(codebook, k, n, side):
         assert error <= 1e-5, error.item()
         assert torch.equal(c.output[:min(rows, 64)].view(torch.int32), expected[:min(rows, 64)].view(torch.int32))
         assert torch.isnan(c.output[rows:]).all()
+
+
+def _route_rows(geometry, max_rows):
+    """Both sides of every arithmetic edge of a program, plus the prefill edge."""
+    from b12x.gemm.trellis_linear._native import decode_route_thresholds
+    edges = set(decode_route_thresholds(geometry)) | {8, 16, 32, 48, 64, 129}
+    return sorted(r for r in {1, max_rows} | edges | {e + 1 for e in edges} if r <= max_rows)
+
+
+@pytest.mark.parametrize("codebook", CODEBOOKS)
+@pytest.mark.parametrize("side", [1, 2])
+@pytest.mark.parametrize("groups", [1, 4])
+@pytest.mark.parametrize("live_rows", [False, True])
+def test_every_route_reads_reference_weights_bitwise(codebook, side, groups, live_rows):
+    """Each program route (narrow, wide, prefill; grouped; live) against the oracle's weights."""
+    from b12x.gemm.trellis_linear._native import live_rows_unsupported
+    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot, geometry
+
+    rng = np.random.default_rng(1212)
+    k, n, bits = 1152, 256, ref.BITS[codebook]
+    max_rows = 64 if live_rows else 256
+    common = dict(input_features=k, output_features=n, bits=bits, codebook=codebook, sharded_side=side,
+                  rotation_count=4, max_rows=max_rows, groups=groups, input_dtype="bf16")
+    g = geometry(**{key: value for key, value in common.items()})
+    if live_rows and live_rows_unsupported(g) is not None:
+        with pytest.raises(ValueError):
+            compile_trellis_linear_aot(live_rows=True, **common)
+        return
+    program = compile_trellis_linear_aot(live_rows=live_rows, **common)
+    weights = [Weight(rng, k, n, side, codebook) for _ in range(groups)]
+    picks = [torch.randperm(k, generator=torch.Generator().manual_seed(7 + i))[:max_rows] for i in range(4)]
+    xs = []
+    for pick in picks:
+        x = torch.zeros((max_rows, k), device="cuda", dtype=torch.bfloat16)
+        x[torch.arange(max_rows), pick.cuda()] = 1.0
+        xs.append(x)
+    inputs = torch.tensor([x.data_ptr() for x in xs], device="cuda", dtype=torch.int64)
+    ones = [torch.ones(k // 128, device="cuda", dtype=torch.float16) for _ in range(groups)]
+    partial = torch.empty((groups, max_rows, (k + 1023) // 1024, n), device="cuda", dtype=torch.float32)
+    outputs = [torch.empty((max_rows, n), device="cuda", dtype=torch.float32) for _ in range(groups)]
+    live = torch.zeros(1, dtype=torch.int32, device="cuda")
+    rotation = 0 if groups == 4 else 2
+    expected = [(w.fragments[picks[i if groups == 4 else rotation]].to(torch.float32) * w.scale[None, :])
+                for i, w in enumerate(weights)]
+    for rows in _route_rows(g, max_rows):
+        count = max(1, rows - 1) if live_rows else rows
+        for out in outputs:
+            out.fill_(float("nan"))
+        live.fill_(count)
+        program.launch(inputs, *(w.payload for w in weights), *ones, partial.flatten(),
+                       *(out.flatten() for out in outputs), *((live,) if live_rows else ()),
+                       scalars=(rows, rotation, 188 * 4))
+        for out, want in zip(outputs, expected):
+            assert torch.equal(out[:count].cpu().view(torch.int32), want[:count].view(torch.int32)), rows
+            assert torch.isnan(out[count:]).all(), rows
