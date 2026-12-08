@@ -356,6 +356,10 @@ class Qwen4AttnPost:
               launch_rows_stride: Int64 | None = None,
               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None,
               rht_k_signs: cute.Pointer | None = None, rht_v_signs: cute.Pointer | None = None):
+        if cutlass.const_expr((rht_k_signs is None) != (rht_v_signs is None)):
+            raise ValueError("RHT K/V sign tables must both be bound")
+        if cutlass.const_expr(rht_k_signs is not None and not self.is_bms):
+            raise ValueError("RHT sign tables require a BMS producer")
         row = Int64(cute.arch.block_idx()[0])
         if cutlass.const_expr(live_rows_ptr is not None):
             if row >= Int64(load_live_rows(rows, live_rows_ptr)):

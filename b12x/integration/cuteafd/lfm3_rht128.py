@@ -145,7 +145,7 @@ class _RhtSplitMerge128:
     def kernel(self, partial_out: cute.Pointer, partial_lse: cute.Pointer,
                gate: cute.Pointer, out: cute.Pointer, v_signs: cute.Pointer,
                rows: Int32, splits: Int32, live: cute.Pointer):
-        head_i, row_i, _ = cute.arch.block_idx()
+        row_i, head_i, _ = cute.arch.block_idx()
         if Int32(row_i) >= load_live_rows(rows, live):
             exit_thread()
         lane = Int32(cute.arch.thread_idx()[0])
@@ -201,7 +201,7 @@ class _RhtFullGqa:
                pages: cute.Pointer, gate: cute.Pointer, out: cute.Pointer,
                scratch: cute.Pointer, v_signs: cute.Pointer, live: cute.Pointer,
                rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream):
-        if rows > Int32(0):
+        if (rows > Int32(0)) & (splits > Int32(0)):
             addr = Int64(scratch.toint())
             uv_bytes = Int64(rows) * Int64(splits) * Int64(self.heads * 128 * 4)
             uv = cute.make_ptr(Float32, addr, cute.AddressSpace.gmem, assumed_align=16)
@@ -210,7 +210,7 @@ class _RhtFullGqa:
             self.attention._launch(q, cache, cache, positions, pages, pages, pages, q,
                                    out, uv, lse, rows, table_stride, splits, stream, live_rows_ptr=live)
             self.merge.kernel(uv, lse, gate, out, v_signs, rows, splits, live).launch(
-                grid=(self.heads, rows, 1), block=(32, 1, 1), stream=stream)
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
 
 
 class _RhtGatedFullGqa(_RhtFullGqa):

@@ -14,6 +14,8 @@ routes remains required before any public registration.
 """
 from __future__ import annotations
 
+import math
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -27,7 +29,7 @@ from b12x.attention._shared.gqa_int_cache import integer_page_layout, integer_re
 from b12x.attention._shared.rht128 import RHT_LAYOUT_VERSION
 from b12x.attention.paged.forward_extend_generic import PagedForwardKernel
 
-from ._common import AotProgram, Operand, Scalar, QWEN38_FLASH_NEXT, compile_program
+from ._common import AotProgram, Operand, Scalar, QWEN38_FLASH_NEXT, Qwen4Geometry, compile_program, qwen_core_name
 from ._qwen4_attention_kernels import Qwen4AttnPost, Qwen4PoolKeys, Qwen4RowTables
 from .gqa_bms_rht128_post import RhtBmsInverseStore
 from .gqa_bms_seal import validate_launch_rows_stride, validate_staging_slot_stride
@@ -70,9 +72,13 @@ class _QwenRhtPost(Qwen4AttnPost):
 
 def compile_qwen4_rht128_post_aot(g=QWEN38_FLASH_NEXT, *, max_rows: int, kv_format: str) -> AotProgram:
     """Fused post-norm/rope RHT Q/K, rotated V, BMS open record and staging."""
+    if not isinstance(g, Qwen4Geometry):
+        raise ValueError("expected Qwen4Geometry")
     fmt = rotated_bms_base_format(kv_format, g.head_dim, g.head_dim)
-    if max_rows <= 0:
-        raise ValueError("max_rows must be positive")
+    if not 1 <= max_rows <= 2**31-1:
+        raise ValueError("max_rows outside Int32 launch domain")
+    if g.heads + g.kv_heads + g.index_heads + 1 > 65535:
+        raise ValueError("Qwen post head items exceed grid.y")
     launch = _QwenRhtPost(g, fmt)
     launch.pool = Qwen4PoolKeys(g)
     c, d, h, i = launch.bms_channels, g.head_dim, g.heads, g.index_head_dim
@@ -83,7 +89,7 @@ def compile_qwen4_rht128_post_aot(g=QWEN38_FLASH_NEXT, *, max_rows: int, kv_form
         validate_staging_slot_stride(slot_stride)
         validate_launch_rows_stride(launch_stride, min_channels=c)
     return compile_program(
-        launch, name="qwen4_rht128_attn_post",
+        launch, name=qwen_core_name(g, "rht128_attn_post"),
         operands=(
             Operand("proj", torch.bfloat16, f"[rows,{g.attn_in_width}]"),
             Operand("q_norm", torch.bfloat16, f"[{d}]"),
@@ -178,12 +184,19 @@ def compile_rht128_selected_attention_aot(*, heads: int, kv_heads: int, dim: int
     fmt = rotated_bms_base_format(kv_format, dim, dim)
     if dim != 256:
         raise ValueError("selected-position RHT reader currently requires D256")
-    if max_rows <= 0 or heads <= 0 or kv_heads <= 0 or heads % kv_heads:
+    # Qwen4RowTables ceil-div adds threads-1 in signed Int32.
+    if not 1 <= max_rows <= 2**31-Qwen4RowTables.threads or not 1 <= heads <= 65535 or not 1 <= kv_heads <= heads or heads % kv_heads or not 1 <= width <= 2**31-1:
         raise ValueError("invalid GQA capacity or heads")
+    scale = float(scale)
+    if not math.isfinite(scale) or not 2**-149 <= scale <= (2-2**-23)*2**127:
+        raise ValueError("scale must be positive finite FP32")
     launch = _RhtSelectedAttention(heads, kv_heads, dim, width, max_rows, fmt, scale)
     def validate(vals):
-        if not 0 <= vals[0] <= max_rows:
+        rows, table_width, table_stride = vals
+        if not 0 <= rows <= max_rows:
             raise ValueError("rows outside planned capacity")
+        if not 0 <= table_width <= 2**31-1 or not 0 <= table_stride <= 2**31-1:
+            raise ValueError("table width and stride must be nonnegative Int32")
     return compile_program(
         launch, name="gqa_rht128_selected",
         operands=(
@@ -191,7 +204,7 @@ def compile_rht128_selected_attention_aot(*, heads: int, kv_heads: int, dim: int
             Operand("kv_cache", torch.uint8, f"[pages,{launch.page.page_stride_bytes}]"),
             Operand("positions", torch.int64, "[rows]", align=8),
             Operand("page_table", torch.int32, "[rows|1,table_stride]", align=4),
-            Operand("indices", torch.int32, f"[rows,{width}]", align=4),
+            Operand("indices", torch.int32, f"[rows,{width}]", align=16 if width % 4 == 0 else 4),
             Operand("out", torch.bfloat16, f"[rows,{heads*dim}]", "out"),
             Operand("scratch", torch.uint8, "[rht_attention_scratch]", "scratch"),
             Operand("signs", torch.int32, f"[{dim//32}]", align=4),
@@ -202,5 +215,5 @@ def compile_rht128_selected_attention_aot(*, heads: int, kv_heads: int, dim: int
         geometry={"kv_format": kv_format, "base_layout": fmt, "head_dim": dim,
                   "max_rows": max_rows, "rht_layout_version": RHT_LAYOUT_VERSION,
                   "live_rows": True, "route": "fixed_one_split_f32_inverse"},
-        scratch={"rht_attention_scratch": lambda rows: launch.scratch_bytes}, validate_scalars=validate,
+        scratch={"scratch": lambda rows: launch.scratch_bytes}, validate_scalars=validate,
     )

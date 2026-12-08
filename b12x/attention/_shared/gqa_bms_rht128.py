@@ -32,6 +32,8 @@ def rotated_bms_base_format(fmt: str, k_dim: int, v_dim: int) -> str:
 def rht_bms_head_strided32(vals: cute.Tensor, signs: Int64, lane: Int32,
                            head_dim: cutlass.Constexpr, inverse: cutlass.Constexpr = False):
     """One warp holds lane+32*j; process every complete 128-dim block."""
+    if const_expr(head_dim not in (128, 256)):
+        raise ValueError("RHT_128 GQA requires D128 or D256")
     for block in cutlass.range_constexpr(head_dim // 128):
         v = cute.make_rmem_tensor((4,), Float32)
         m = cute.make_rmem_tensor((4,), Float32)

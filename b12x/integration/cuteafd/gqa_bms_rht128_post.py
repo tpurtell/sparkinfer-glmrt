@@ -20,6 +20,7 @@ from b12x.attention._shared.gqa_int_cache import (
     store_bms_open_head_strided32, zero_record_pad,
 )
 from b12x.attention._shared.kv_int_quant import is_bms_fmt, zero_bms_page_headers
+from b12x.attention._shared.rht128 import RHT_LAYOUT_VERSION
 
 from ._common import AotProgram, Operand, Scalar, compile_program
 from ._live_rows import exit_thread, load_live_rows
@@ -122,7 +123,7 @@ class _RhtBmsPost:
 def compile_gqa_rht128_post_aot(*, heads: int, kv_heads: int, dim: int,
                                 kv_format: str, max_rows: int) -> AotProgram:
     fmt = rotated_bms_base_format(kv_format, dim, dim)
-    if max_rows <= 0 or heads <= 0 or kv_heads <= 0 or heads % kv_heads:
+    if not 1 <= max_rows <= 2**31-1 or heads <= 0 or kv_heads <= 0 or heads % kv_heads or heads+2*kv_heads > 65535:
         raise ValueError("invalid GQA geometry")
     launch = _RhtBmsPost(heads, kv_heads, dim, fmt)
     c = launch.channels
@@ -148,8 +149,9 @@ def compile_gqa_rht128_post_aot(*, heads: int, kv_heads: int, dim: int,
             Operand("v_signs", torch.int32, f"[{dim//32}]", align=4),
             Operand("live", torch.int32, "[1]", align=4),
         ), scalars=(Scalar("rows"), Scalar("staging_stride","int64"), Scalar("launch_stride","int64")),
-        key=(heads,kv_heads,dim,kv_format,max_rows),
-        geometry={"kv_format":kv_format,"dim":dim,"max_rows":max_rows,
+        key=(heads,kv_heads,dim,kv_format,max_rows,RHT_LAYOUT_VERSION),
+        geometry={"kv_format":kv_format,"base_layout":fmt,"rht_layout_version":RHT_LAYOUT_VERSION,
+                  "dim":dim,"max_rows":max_rows,
                   "page_stride_bytes":launch.page.page_stride_bytes,
                   "staging_channels":c,"live_rows":True}, validate_scalars=validate,
     )
@@ -170,12 +172,12 @@ class RhtBmsInverseStore:
                  live: cute.Pointer, rows: Int32, stream: cuda.CUstream):
         if rows > Int32(0):
             self.kernel(partial, out, signs, rows, live).launch(
-                grid=(self.heads, rows, 1), block=(32, 1, 1), stream=stream)
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, partial: cute.Pointer, out: cute.Pointer,
                signs: cute.Pointer, rows: Int32, live: cute.Pointer):
-        head, row, _ = cute.arch.block_idx()
+        row, head, _ = cute.arch.block_idx()
         if Int32(row) >= load_live_rows(rows, live):
             exit_thread()
         lane = Int32(cute.arch.thread_idx()[0])
@@ -190,13 +192,17 @@ class RhtBmsInverseStore:
 
 def compile_gqa_rht128_inverse_aot(*, heads: int, dim: int, max_rows: int) -> AotProgram:
     """Private CPU AOT witness for the shared inverse-store geometry."""
-    if dim not in (128, 256) or heads <= 0 or max_rows <= 0:
+    if dim not in (128, 256) or not 1 <= heads <= 65535 or not 1 <= max_rows <= 2**31-1:
         raise ValueError("invalid RHT geometry")
+    def validate(vals):
+        if not 0 <= vals[0] <= max_rows:
+            raise ValueError("rows outside planned capacity")
     return compile_program(
         RhtBmsInverseStore(heads, dim), name="gqa_rht128_inverse",
         operands=(Operand("partial",torch.float32,f"[rows,{heads},{dim}]"),
                   Operand("out",torch.bfloat16,f"[rows,{heads},{dim}]","out"),
                   Operand("signs",torch.int32,f"[{dim//32}]",align=4),
                   Operand("live",torch.int32,"[1]",align=4)),
-        scalars=(Scalar("rows"),), key=(heads,dim,max_rows),
-        geometry={"head_dim":dim,"heads":heads,"max_rows":max_rows,"live_rows":True})
+        scalars=(Scalar("rows"),), key=(heads,dim,max_rows,RHT_LAYOUT_VERSION),
+        geometry={"head_dim":dim,"heads":heads,"max_rows":max_rows,"live_rows":True,
+                  "rht_layout_version":RHT_LAYOUT_VERSION},validate_scalars=validate)
