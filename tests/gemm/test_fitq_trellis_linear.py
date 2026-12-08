@@ -404,3 +404,30 @@ def test_every_route_reads_reference_weights_bitwise(codebook, side, groups, liv
         for out, want in zip(outputs, expected):
             assert torch.equal(out[:count].cpu().view(torch.int32), want[:count].view(torch.int32)), rows
             assert torch.isnan(out[count:]).all(), rows
+
+
+@pytest.mark.parametrize("codebook", CODEBOOKS)
+@pytest.mark.parametrize("k,n,side", [(4096, 512, 1), (1024, 1536, 2)])
+def test_narrow_prefill_128x64_fused_row_scale(codebook, k, n, side):
+    """Narrow-N prefill takes MUL1's schedule, 128x64 tiles with the row scale fused into the stores."""
+    rows = 2048
+    c = Case(codebook, k=k, n=n, side=side, rows=rows, block_scales=False)
+    for m in (130, 512, 1000, 2048):
+        for limit in (48 * 4, 188 * 4):
+            c.output.fill_(float("nan"))
+            c.launch(m, limit)
+            exact = c.reference(c.x[:m])
+            error = torch.linalg.vector_norm(c.output[:m].cpu().double() - exact) / torch.linalg.vector_norm(exact)
+            assert error <= 1e-5, (m, limit, error.item())
+            assert torch.isnan(c.output[m:]).all()
+    # One-hot rows: fragment * (srow * unit / 2), one FP32 product, as the unfused scale_rows gives.
+    picks = torch.randint(0, k, (rows,), generator=torch.Generator().manual_seed(447))
+    c.x.zero_()
+    c.x[torch.arange(rows), picks.cuda()] = 1.0
+    expected = c.w.fragments[picks].to(torch.float32) * c.w.scale[None, :]
+    for m in (512, 2048):
+        for limit in (48 * 4, 188 * 4):
+            c.output.fill_(float("nan"))
+            c.launch(m, limit)
+            assert torch.equal(c.output[:m].cpu().view(torch.int32), expected[:m].view(torch.int32)), (m, limit)
+
