@@ -48,7 +48,7 @@ from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _bf16, _fp8_scale, _reduction_storage, _warp_max, _warp_sum
-from ._live_rows import exit_thread, load_live_rows, with_live_rows
+from ._live_rows import exit_thread, issue_live_rows, load_live_rows, load_row_held, resolve_live_rows, with_live_rows
 from ._mimo_kernels import LOG2_E
 from ._qwen4_kernels import _sigmoid
 from .gqa_bms_seal import validate_launch_rows_stride, validate_staging_slot_stride
@@ -101,9 +101,9 @@ class ShortConv:
                  first: cute.Pointer, slots: cute.Pointer, out: cute.Pointer, history_stride: Int64,
                  rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         col = Int64(cute.arch.block_idx()[1]) * self.threads + Int64(cute.arch.thread_idx()[0])
         begin = Int64(first[row])
         slot = Int64(slots[row])
@@ -120,6 +120,12 @@ class ShortConv:
                 acc = _add(acc, _mul(Float32(x), Float32(weight[col * self.taps + tap])))
             c = Float32(proj[row * (3 * self.channels) + self.channels + col])
             result = BFloat16(Float32(BFloat16(acc)) * c)
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # Checked at the only store: the header load overlaps the row's reads. A
+            # row past the live count reads its bucket row (padded rows carry the -1
+            # slot sentinel) and stores nothing.
+            if row >= Int64(resolve_live_rows(raw_live, rows)):
+                exit_thread()
         out[row * self.channels + col] = result
 
     @cute.kernel
@@ -127,13 +133,19 @@ class ShortConv:
                slots: cute.Pointer, rows: Int32, history_stride: Int64,
                live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        raw_live = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            raw_live = issue_live_rows(rows, live_rows_ptr)
+        col = Int64(cute.arch.block_idx()[1]) * self.threads + Int64(cute.arch.thread_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            slot = load_row_held(slots, row)
+        else:
+            slot = Int64(slots[row])
         effective_rows = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            effective_rows = load_live_rows(rows, live_rows_ptr)
+            effective_rows = resolve_live_rows(raw_live, rows)
             if row >= Int64(effective_rows):
                 exit_thread()
-        col = Int64(cute.arch.block_idx()[1]) * self.threads + Int64(cute.arch.thread_idx()[0])
-        slot = Int64(slots[row])
         last = row + 1 == Int64(effective_rows)
         if row + 1 < Int64(effective_rows):
             last = Int64(first[row + 1]) != Int64(first[row]) or Int64(slots[row + 1]) != slot
@@ -335,10 +347,14 @@ class _Embedding:
     def kernel(self, table: cute.Pointer, tokens: cute.Pointer, out: cute.Pointer, vocab_start: Int32,
                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         token = Int64(tokens[row]) - Int64(vocab_start)
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # Resolved after the first row loads are issued, so the header load overlaps them.
+            if row >= Int64(resolve_live_rows(raw_live, rows)):
+                exit_thread()
         for tile in cutlass.range_constexpr(8):
             col = Int64(tile * 256) + Int64(cute.arch.thread_idx()[0])
             value = BFloat16(0)
@@ -640,9 +656,9 @@ class _Lfm3RmsNorm:
     def kernel(self, x_addr: Int64, w_addr: Int64, out_addr: Int64,
                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         tidx = Int64(cute.arch.thread_idx()[0])
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(_reduction_storage(1, self.warps))
@@ -663,6 +679,11 @@ class _Lfm3RmsNorm:
             vals[8 * v + 6] = x6
             vals[8 * v + 7] = x7
             sq = _add(sq, _sum_sq8(x0, x1, x2, x3, x4, x5, x6, x7))
+
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # Resolved after the first row loads are issued, so the header load overlaps them.
+            if row >= Int64(resolve_live_rows(raw_live, rows)):
+                exit_thread()
 
         total = _block_sum_8warps(sq, sums, Int32(0))
         inv = _inv_rms_exact(total, Float32(float(self.width)), Float32(self.eps))
@@ -757,9 +778,9 @@ class _Lfm3PostNormResidual:
     def kernel(self, hidden_addr: Int64, branch_addr: Int64, pw_addr: Int64, out_addr: Int64,
                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         tidx = Int64(cute.arch.thread_idx()[0])
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(_reduction_storage(1, self.warps))
@@ -780,6 +801,11 @@ class _Lfm3PostNormResidual:
             bvals[8 * v + 6] = b6
             bvals[8 * v + 7] = b7
             sq = _add(sq, _sum_sq8(b0, b1, b2, b3, b4, b5, b6, b7))
+
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # Resolved after the first row loads are issued, so the header load overlaps them.
+            if row >= Int64(resolve_live_rows(raw_live, rows)):
+                exit_thread()
 
         total = _block_sum_8warps(sq, sums, Int32(0))
         inv = _inv_rms_exact(total, Float32(float(self.width)), Float32(self.eps))
@@ -883,9 +909,9 @@ class _Lfm3PostNormResidualPreNorm:
                pre_w_addr: Int64, hidden_out_addr: Int64, norm_out_addr: Int64,
                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         tidx = Int64(cute.arch.thread_idx()[0])
         smem = cutlass_utils.SmemAllocator()
         storage = smem.allocate(_reduction_storage(2, self.warps))
@@ -906,6 +932,11 @@ class _Lfm3PostNormResidualPreNorm:
             vals[8 * v + 6] = b6
             vals[8 * v + 7] = b7
             sq_post = _add(sq_post, _sum_sq8(b0, b1, b2, b3, b4, b5, b6, b7))
+
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # Resolved after the first row loads are issued, so the header load overlaps them.
+            if row >= Int64(resolve_live_rows(raw_live, rows)):
+                exit_thread()
 
         total_post = _block_sum_8warps(sq_post, sums, Int32(0))
         inv_post = _inv_rms_exact(total_post, Float32(float(self.width)), Float32(self.eps))
@@ -1105,15 +1136,21 @@ class _QkvPostCore:
                gate: cute.Pointer,
                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         item = Int32(cute.arch.block_idx()[1])
         lane = Int32(cute.arch.thread_idx()[0])
 
         src_t = _view(src)
         cos_t, sin_t = _view(cos), _view(sin)
-        pos = Int64(_view(positions)[row])
+        if cutlass.const_expr(live_rows_ptr is None):
+            pos = Int64(_view(positions)[row])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # Resolved after the row's position load is issued, so the two loads overlap.
+            pos = load_row_held(positions, row)
+            if row >= Int64(resolve_live_rows(raw_live, rows)):
+                exit_thread()
         row_base = row * Int64(self.in_width)
 
         if item < Int32(self.heads):
@@ -1178,15 +1215,21 @@ class _QkvPostCore:
                    launch_rows: cute.Pointer, staging_slot_stride: Int64, launch_rows_stride: Int64,
                    rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         item = Int32(cute.arch.block_idx()[1])
         lane = Int32(cute.arch.thread_idx()[0])
 
         src_t = _view(src)
         cos_t, sin_t = _view(cos), _view(sin)
-        pos = Int64(_view(positions)[row])
+        if cutlass.const_expr(live_rows_ptr is None):
+            pos = Int64(_view(positions)[row])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # Resolved after the row's position load is issued, so the two loads overlap.
+            pos = load_row_held(positions, row)
+            if row >= Int64(resolve_live_rows(raw_live, rows)):
+                exit_thread()
         row_base = row * Int64(self.in_width)
 
         if item < Int32(self.heads):
@@ -1603,9 +1646,9 @@ class _GatedSplitMerge:
                gate: cute.Pointer, out: cute.Pointer, splits: Int32,
                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         head_i, row_i, _ = cute.arch.block_idx()
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            if Int64(row_i) >= Int64(load_live_rows(rows, live_rows_ptr)):
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         dim = Int64(cute.arch.thread_idx()[0])
         head, row = Int64(head_i), Int64(row_i)
         lse = _view(partial_lse)
@@ -1618,6 +1661,10 @@ class _GatedSplitMerge:
             value = Float32(lse[(row * Int64(splits) + Int64(s)) * Int64(self.heads) + head])
             if value > top:
                 top = value
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # Resolved after the row's LSE reads, so the header load overlaps them.
+            if Int64(row_i) >= Int64(resolve_live_rows(raw_live, rows)):
+                exit_thread()
         total = Float32(0.0)
         acc = Float32(0.0)
         for s in cutlass.range(splits, unroll=1):
