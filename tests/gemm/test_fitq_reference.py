@@ -134,9 +134,14 @@ def test_fitq_reachable_kernels_take_the_codec_and_other_routes_refuse():
     for name in ("_prefill_produce_tile_generic", "_prefill_produce_tile_k6"):
         source = inspect.getsource(inspect.unwrap(getattr(NativeTrellisLinear, name)))
         assert source.count("self.fitq is not None") == 2, name
-    for name in ("_generic_call", "_decode", "_decode_existing", "_gemini_decode", "_decode_k6",
-                 "_decode_k6_astra", "_launch_parallel_k128", "_launch_head_tile", "_launch_p128_swizzled",
-                 "_launch_p128x96_swizzled", "_launch_p64_swizzled", "call_static_prefill"):
+    # The wide BF16 prefill kernels (rows above 64) decode through one helper that takes the codec.
+    from b12x.gemm.trellis_linear import _prefill_wide
+    wide = inspect.getsource(_prefill_wide.WidePrefillK8K6)
+    assert "self.mul1 = native.codec" in wide
+    assert wide.count("_dequant_bf16_tile(") == 3 and wide.count("self.bits, self.mul1)") == 3
+    assert "is_fitq(mul1)" in inspect.getsource(inspect.unwrap(_prefill_wide._dequant_bf16_tile))
+    for name in ("_decode_existing", "_gemini_decode", "_decode_k6",
+                 "_decode_k6_astra", "_launch_parallel_k128", "_launch_head_tile", "call_static_prefill"):
         assert hasattr(NativeTrellisLinear, name), name
         with pytest.raises(ValueError, match="no FITQ decode"):
             getattr(FitqTrellisLinear, name)(None)

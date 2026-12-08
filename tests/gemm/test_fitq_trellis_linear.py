@@ -242,6 +242,34 @@ def test_accuracy_rows_and_cta_invariance(codebook, side, input_dtype, lane):
 
 
 @pytest.mark.parametrize("codebook", CODEBOOKS)
+@pytest.mark.parametrize("k,n,side", [(2048, 768, 1), (1024, 1536, 2)])
+def test_wide_prefill_kernels_against_reference(codebook, k, n, side):
+    """Rows above 64 of a BF16 program: the 128x128, 128x96 and 64x64 wide prefill kernels."""
+    c = Case(codebook, k=k, n=n, side=side, rows=1024)
+    onehot = torch.zeros_like(c.x)
+    picks = torch.randperm(k, generator=torch.Generator().manual_seed(447))[:1024]
+    onehot[torch.arange(1024), picks.cuda()] = 1.0
+    weight = c.w.fragments[picks].to(torch.float32) * c.w.scale[None, :]
+    blocks = c.scales.cpu().float().repeat_interleave(128)[picks]
+    for rows in (65, 96, 128, 129, 130, 192, 320, 448, 512, 1000, 1024):
+        for limit in (48 * 4, 188 * 4):
+            c.output.fill_(float("nan"))
+            c.launch(rows, limit)
+            exact = c.reference(c.x[:rows])
+            error = torch.linalg.vector_norm(c.output[:rows].cpu().double() - exact) / torch.linalg.vector_norm(exact)
+            assert error <= 1e-5, (rows, limit, error.item())
+            assert torch.isnan(c.output[rows:]).all()
+    # One-hot rows read single weights back: one product by the block scale, one by the row scale.
+    c.x.copy_(onehot)
+    expected = weight * blocks[:, None]
+    for rows in (65, 130, 512, 1024):
+        c.output.fill_(float("nan"))
+        c.launch(rows)
+        got = c.output[:rows].cpu()
+        assert torch.allclose(got, expected[:rows], rtol=1e-6, atol=0), rows
+
+
+@pytest.mark.parametrize("codebook", CODEBOOKS)
 @pytest.mark.parametrize("lane", [False, "tiles", "packed"])
 def test_graph_replay_and_invalid_launch(codebook, lane):
     c = Case(codebook, k=1152, n=128, rows=256, lane=lane)
