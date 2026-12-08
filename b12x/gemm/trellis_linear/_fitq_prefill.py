@@ -169,6 +169,9 @@ class FitqPrefill128x64:
         k16_stride = 8 * tile_bytes
         tile_init = nb128 * Int32(64 if self.input_units else (self.k // 16 * 8)) + n16_in_128
         kb_w_stride = Int64((self.n // 2 if self.input_units else 64) * tile_bytes)
+        # A uniform lookahead avoids predicating both load groups in a narrow
+        # projection. On the last iteration the pointers stay on the last K128.
+        narrow_plain = cutlass.const_expr(self.bits == 8 and self.n <= 1536)
         lane_byte, fine_delta = _fitq_lane_byte(lane, self.bits)
         prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh = fitq_lane_decode_consts(lane)
         p0 = payload_ptr + tile_init.to(Int64) * Int64(tile_bytes) + lane_byte.to(Int64)
@@ -216,6 +219,7 @@ class FitqPrefill128x64:
                 p0 = p0 + kb_w_stride
                 if cutlass.const_expr(self.bits == 6):
                     p0_f = p0_f + kb_w_stride
+            if narrow_plain or has_next:
                 for k16_in_64 in cutlass.range_constexpr(4):
                     u0, u1 = _fitq_load_words(p0, p0_f, k16_in_64 * k16_stride, self.bits)
                     w_s0[k16_in_64, 0], w_s0[k16_in_64, 1] = u0, u1
@@ -238,7 +242,7 @@ class FitqPrefill128x64:
                 )
             _cp_async_wait_n(1)
             _mbar_arrive(bf_pair)
-            if has_next:
+            if narrow_plain or has_next:
                 for k16_in_64 in cutlass.range_constexpr(4):
                     v0, v1 = _fitq_load_words(p0, p0_f, (4 + k16_in_64) * k16_stride, self.bits)
                     w_s1[k16_in_64, 0], w_s1[k16_in_64, 1] = v0, v1
@@ -334,7 +338,10 @@ class FitqPrefill128x64:
             rs0, rs1 = f16x2_to_f32x2(
                 ld_global_nc_u32(srow_ptr + (col_base + Int32(n8 * 8)).to(Int64) * Int64(2))
             )
-            sc[n8, 0], sc[n8, 1] = rs0 * unit, rs1 * unit
+            if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
+                sc[n8, 0], sc[n8, 1] = rs0, rs1
+            else:
+                sc[n8, 0], sc[n8, 1] = rs0 * unit, rs1 * unit
         for m_sub in cutlass.range_constexpr(2):
             row0 = m0 + cw_m * Int32(32) + Int32(m_sub * 16) + (lane >> Int32(2))
             row1 = row0 + Int32(8)
