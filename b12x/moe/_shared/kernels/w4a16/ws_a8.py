@@ -132,8 +132,8 @@ def a8_rescale_pair(acc0, acc1, bits0, bits1, scale, *, loc=None, ip=None):
         llvm.StructType.get_literal([T.f32(), T.f32()]),
         [value.ir_value(loc=loc, ip=ip) for value in
          (Float32(acc0), Float32(acc1), Uint32(bits0), Uint32(bits1), Float32(scale))],
-        "{ .reg .b64 a, d, s; mov.b64 a, {$2, $3}; mov.b64 d, {$4, $5}; "
-        "mov.b64 s, {$6, $6}; sub.rn.f32x2 d, d, 0x4B4000004B400000; "
+        "{ .reg .b64 a, d, s, magic; mov.b64 magic, 0x4B4000004B400000; mov.b64 a, {$2, $3}; mov.b64 d, {$4, $5}; "
+        "mov.b64 s, {$6, $6}; sub.rn.f32x2 d, d, magic; "
         "fma.rn.f32x2 a, d, s, a; mov.b64 {$0, $1}, a; }",
         "=f,=f,f,f,r,r,f",
         loc=loc, ip=ip,
