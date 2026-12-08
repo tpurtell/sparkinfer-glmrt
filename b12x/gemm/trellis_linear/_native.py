@@ -17,6 +17,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.live_rows import exit_thread, load_live_rows
 from b12x._lib.intrinsics import (
+    f16x2_to_f32x2,
     bf16_mma_m16n8k16_f32, _f16x2_to_bf16x2,
     f16_mma_m16n8k16_f32, ld_global_nc_u32, ld_global_nc_u32_l2hint, ld_global_nc_v4_u32,
     weight_stream_policy, ldmatrix_m8n8x2_b16,
@@ -1211,6 +1212,8 @@ def decode_tile_from_base(base: Int64, lane: Int32,
 
 
 class NativeTrellisLinear:
+    # FITQ programs with a fused row-scale epilogue set this (see FitqTrellisLinear).
+    prefill_fused_srow = False
     ABI_VERSION = 1
     CTAS_PER_SM = 4
 
@@ -2774,19 +2777,32 @@ class NativeTrellisLinear:
 
 
     @cute.jit
-    def _prefill_consume_tile(self, tid: Int32, base: Int32, scales_ptr: Int64, output_ptr: Int64, rows: Int32, m0: Int32, nb64: Int32, stage_cnt: Int32) -> Int32:
+    def _prefill_consume_tile(self, tid: Int32, base: Int32, scales_ptr: Int64, output_ptr: Int64, rows: Int32, m0: Int32, nb64: Int32, stage_cnt: Int32, srow_ptr=None) -> Int32:
+        # ``srow_ptr`` (FITQ only): FP16 row scales multiplied into the stored outputs.
         if cutlass.const_expr(self.bits == 8):
-            return self._prefill_consume_tile_k8(tid, base, scales_ptr, output_ptr, rows, m0, nb64, stage_cnt)
+            return self._prefill_consume_tile_k8(tid, base, scales_ptr, output_ptr, rows, m0, nb64, stage_cnt, srow_ptr)
         elif cutlass.const_expr(self.bits == 6):
-            return self._prefill_consume_tile_k6(tid, base, scales_ptr, output_ptr, rows, m0, nb64, stage_cnt)
+            return self._prefill_consume_tile_k6(tid, base, scales_ptr, output_ptr, rows, m0, nb64, stage_cnt, srow_ptr)
         else:
-            return self._prefill_consume_tile_generic(tid, base, scales_ptr, output_ptr, rows, m0, nb64, stage_cnt)
+            return self._prefill_consume_tile_generic(tid, base, scales_ptr, output_ptr, rows, m0, nb64, stage_cnt, srow_ptr)
+
+    @cute.jit
+    def _prefill_scale_rows_fused(self, grand_total, srow_ptr: Int64, col_base: Int32):
+        """``scale_rows`` on the consumer's 128x64 fragment registers: the same FP32 products."""
+        unit = u32_as_f32(Uint32(self.output_unit_bits))
+        for n8 in cutlass.range_constexpr(4):
+            rs0, rs1 = f16x2_to_f32x2(ld_global_nc_u32(srow_ptr + (col_base + Int32(n8 * 8)).to(Int64) * Int64(2)))
+            rs0, rs1 = rs0 * unit, rs1 * unit
+            for m_sub in cutlass.range_constexpr(2):
+                idx = m_sub * 4 + n8
+                grand_total[idx, 0], grand_total[idx, 1] = grand_total[idx, 0] * rs0, grand_total[idx, 1] * rs1
+                grand_total[idx, 2], grand_total[idx, 3] = grand_total[idx, 2] * rs0, grand_total[idx, 3] * rs1
 
     @cute.jit
     def _prefill_consume_tile_generic(self, tid: Int32, base: Int32,
                               scales_ptr: Int64, output_ptr: Int64,
                               rows: Int32, m0: Int32, nb64: Int32,
-                              stage_cnt: Int32) -> Int32:
+                              stage_cnt: Int32, srow_ptr=None) -> Int32:
         w_tile_bytes = 256 if self.e4m3 else 512
         a_stage_bytes = _PREFILL_BM * 64 * 2
         stage_bytes = a_stage_bytes + 16 * w_tile_bytes
@@ -2853,6 +2869,8 @@ class NativeTrellisLinear:
                 for v in cutlass.range_constexpr(4):
                     grand_total[n8, v] = grand_total[n8, v] + split_total[n8, v]
         col_base = nb64 * Int32(64) + cw_n * Int32(32) + (lane & Int32(3)) * Int32(2)
+        if cutlass.const_expr(srow_ptr is not None):
+            self._prefill_scale_rows_fused(grand_total, srow_ptr, col_base)
         for m_sub in cutlass.range_constexpr(2):
             row0 = m0 + cw_m * Int32(32) + Int32(m_sub * 16) + (lane >> Int32(2))
             row1 = row0 + Int32(8)
@@ -2951,7 +2969,12 @@ class NativeTrellisLinear:
                 m0, nb64 = self._prefill_128x64_tile_coords(
                     task, m_tiles, n_tiles, prefix_128, m_main, swizzle_128, band_major,
                 )
-                stage_cnt = self._prefill_consume_tile(tid, base, scales_ptr, output_ptr, rows, m0, nb64, stage_cnt)
+                if cutlass.const_expr(self.prefill_fused_srow):
+                    stage_cnt = self._prefill_consume_tile(
+                        tid, base, scales_ptr, output_ptr, rows, m0, nb64, stage_cnt,
+                        payload.iterator.toint() + Int64(self.row_scale_offset))
+                else:
+                    stage_cnt = self._prefill_consume_tile(tid, base, scales_ptr, output_ptr, rows, m0, nb64, stage_cnt)
                 task += step
 
 
@@ -4569,9 +4592,9 @@ class NativeTrellisLinear:
     def _prefill_consume_tile_k6(self, tid: Int32, base: Int32,
                               scales_ptr: Int64, output_ptr: Int64,
                               rows: Int32, m0: Int32, nb64: Int32,
-                              stage_cnt: Int32) -> Int32:
+                              stage_cnt: Int32, srow_ptr=None) -> Int32:
         return self._prefill_consume_tile_k8(
-            tid, base, scales_ptr, output_ptr, rows, m0, nb64, stage_cnt
+            tid, base, scales_ptr, output_ptr, rows, m0, nb64, stage_cnt, srow_ptr
         )
 
     @cute.jit
@@ -4676,7 +4699,7 @@ class NativeTrellisLinear:
     def _prefill_consume_tile_k8(self, tid: Int32, base: Int32,
                               scales_ptr: Int64, output_ptr: Int64,
                               rows: Int32, m0: Int32, nb64: Int32,
-                              stage_cnt: Int32) -> Int32:
+                              stage_cnt: Int32, srow_ptr=None) -> Int32:
         w_tile_bytes = 256 if self.e4m3 else 512
         a_stage_bytes = _PREFILL_BM * 64 * 2
         stage_bytes = a_stage_bytes + 16 * w_tile_bytes
@@ -4753,6 +4776,8 @@ class NativeTrellisLinear:
                 for v in cutlass.range_constexpr(4):
                     grand_total[n8, v] = grand_total[n8, v] + split_total[n8, v]
         col_base = nb64 * Int32(64) + cw_n * Int32(32) + (lane & Int32(3)) * Int32(2)
+        if cutlass.const_expr(srow_ptr is not None):
+            self._prefill_scale_rows_fused(grand_total, srow_ptr, col_base)
         for m_sub in cutlass.range_constexpr(2):
             row0 = m0 + cw_m * Int32(32) + Int32(m_sub * 16) + (lane >> Int32(2))
             row1 = row0 + Int32(8)

@@ -53,6 +53,8 @@ class FitqTrellisLinear(NativeTrellisLinear):
             self.input_bf16 and g.get("groups", 1) == 1 and self.max_rows > 64
         )
         self.fitq_wide = None
+        # 128x64 prefill tiles: the fused multiply_prefill (True) or FitqPrefill128x64 (False).
+        self.prefill_fused_srow = self.fitq_wide_prefill_enabled and g.get("fitq_p128x64", "native") == "native"
         self.fitq_p128x64 = None
         self.fitq_tail_sk = None
         if self.fitq_wide_prefill_enabled:
@@ -327,11 +329,19 @@ class FitqTrellisLinear(NativeTrellisLinear):
                     block=(256, 1, 1), min_blocks_per_mp=2, stream=stream)
                 self.fitq_decode.launch_reduce(partial, payload, output, rows, cta_limit, stream)
         if mode == Int32(1) or tail_mode == Int32(2):
-            self._fitq_launch_p128x64(
-                inputs, payload, scales, output, rows, rotation_id,
-                p128x64_prefix, m_main, p128_sw, p128x64_tasks,
-                sms, cta_limit, stream,
-            )
+            if cutlass.const_expr(self.prefill_fused_srow):
+                # NativeTrellisLinear.multiply_prefill with the row scale fused into its stores
+                # (claude round 2, e033c2e4).
+                self._launch_multiply_prefill(
+                    inputs, payload, scales, output, rows, rotation_id,
+                    p128x64_prefix, m_main, p128_sw, p128x64_tasks, cta_limit, stream,
+                )
+            else:
+                self._fitq_launch_p128x64(
+                    inputs, payload, scales, output, rows, rotation_id,
+                    p128x64_prefix, m_main, p128_sw, p128x64_tasks,
+                    sms, cta_limit, stream,
+                )
         if cutlass.const_expr(self.n >= 384):
             if mode == Int32(3) or tail_mode == Int32(3):
                 self._fitq_launch_p128x96(
