@@ -1,0 +1,192 @@
+"""Tests for explicit opt-in INT8 IMMA (A8) prefill for MC-FITQ dense projections."""
+
+import numpy as np
+import pytest
+import torch
+
+from tests._reference import fitq_trellis as ref
+
+CODEBOOKS = ("fitq_t4", "fitq_t6", "fitq_plain8")
+
+
+def _sm12x_available() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    major, minor = torch.cuda.get_device_capability()
+    return major == 12 and minor in (0, 1)
+
+
+pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")
+
+
+def _fragments(raw: np.ndarray, codebook: str, k: int, n: int, side: int) -> torch.Tensor:
+    def unit(chunk, projection, hidden):
+        tiles = ref.tile_matrix(ref.engine_fragments(chunk.tobytes(), codebook))
+        return ref.unit_matrix(tiles, projection, hidden)
+
+    if side == 1:
+        return torch.cat([unit(chunk, "gate", k) for chunk in raw.reshape(n // 128, -1)], dim=1)
+    return torch.cat([unit(chunk, "down", n) for chunk in raw.reshape(k // 128, -1)], dim=0)
+
+
+class _FitqWeight:
+    def __init__(self, rng: np.random.Generator, k: int, n: int, side: int, codebook: str):
+        bits = ref.BITS[codebook]
+        self.raw = rng.integers(0, 256, k * n * bits // 8, dtype=np.uint8)
+        self.srow = torch.tensor(rng.uniform(0.25, 4.0, n), dtype=torch.float16)
+        tail = np.frombuffer(self.srow.numpy().tobytes(), dtype=np.uint8)
+        self.payload = torch.tensor(np.concatenate([self.raw, tail]), dtype=torch.uint8, device="cuda")
+        self.fragments = _fragments(self.raw, codebook, k, n, side)
+        self.scale = ref.engine_scale(self.srow, codebook)
+
+    def exact(self) -> torch.Tensor:
+        return self.fragments.double() * self.scale.double()[None, :]
+
+
+@pytest.mark.parametrize("codebook", CODEBOOKS)
+def test_a8_s8_decoders_exact_reference(codebook: str):
+    """Exact zero-weight-error s8 decoders match the FITQ reference bit-for-bit."""
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import Int32, Int64
+    from cutlass.cute.runtime import from_dlpack
+    from cuda.bindings import driver as cuda
+
+    from b12x.gemm.trellis_linear._fitq import FITQ_BITS, fitq_lane_decode_consts
+    from b12x.gemm.trellis_linear._fitq_a8 import (
+        _a8_fitq_decode_s8,
+        _a8_fitq_lane_byte,
+        _a8_fitq_load_words,
+    )
+
+    bits = FITQ_BITS[codebook]
+
+    @cute.kernel
+    def probe_k(payload: cute.Tensor, output: cute.Tensor):
+        lane = Int32(cute.arch.thread_idx()[0])
+        tile = Int32(cute.arch.block_idx()[0])
+        lane_byte, fine_delta = _a8_fitq_lane_byte(lane, bits)
+        prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh = fitq_lane_decode_consts(lane)
+        p0 = payload.iterator.toint() + tile.to(Int64) * Int64(32 * bits) + lane_byte.to(Int64)
+        u0, u1 = _a8_fitq_load_words(p0, 0, fine_delta, bits)
+        w0, w1 = _a8_fitq_decode_s8(u0, u1, prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh, codebook)
+        output[tile * Int32(64) + lane * Int32(2)] = w0
+        output[tile * Int32(64) + lane * Int32(2) + Int32(1)] = w1
+
+    @cute.jit
+    def probe(payload: cute.Tensor, output: cute.Tensor, stream):
+        probe_k(payload, output).launch(grid=(2048, 1, 1), block=(32, 1, 1), stream=stream)
+
+    raw = np.random.default_rng(447).integers(0, 256, 2048 * 32 * bits, dtype=np.uint8)
+    p = torch.tensor(raw, device="cuda")
+    out = torch.empty(2048 * 64, dtype=torch.uint32, device="cuda")
+    pv, ov = from_dlpack(p), from_dlpack(out)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    cute.compile(probe, pv, ov, stream)(pv, ov, stream)
+
+    got = out.view(torch.int8).cpu().reshape(2048, 256)
+    codes = ref.decode_codes(raw.tobytes(), codebook).to(torch.int32)
+    if codebook == "fitq_plain8":
+        expected = (codes - 128).to(torch.int8)
+    elif codebook == "fitq_t4":
+        expected = (2 * codes - 57).to(torch.int8)
+    else:
+        expected = (codes - 112).to(torch.int8)
+    assert torch.equal(got, expected)
+
+
+@pytest.mark.parametrize("codebook", CODEBOOKS)
+@pytest.mark.parametrize(
+    "k,n,side,rows,cta_limit",
+    [
+        # Exercises prefill_64_a8 (narrow N, non-multiple-of-64 rows)
+        (640, 256, 1, 130, 188 * 4),
+        # Exercises prefill_128_a8 (wide N, non-multiple-of-128 rows; sms=4 forces 128x128 path)
+        (1024, 1024, 1, 259, 4 * 4),
+        # Exercises sharded_side=2 (down-projection unit layout; sms=4 forces 128x128 path)
+        (1024, 512, 2, 256, 4 * 4),
+    ],
+)
+def test_fitq_a8_exact_on_quantized_inputs(codebook: str, k: int, n: int, side: int, rows: int, cta_limit: int):
+    """When BF16 inputs already lie on the per-(row, K128) int8 grid, A8 IMMA matches FP64 oracle to FP32 precision."""
+    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_a8_aot
+
+    rng = np.random.default_rng(4470 + k + n + side)
+    w = _FitqWeight(rng, k, n, side, codebook)
+    # Build BF16 inputs that are exact integer multiples in [-127, 127] with max |x|=127 per (row, K128)
+    # so dynamic quantization incurs ZERO rounding error.
+    x_int = rng.integers(-64, 65, (rows, k // 128, 128), dtype=np.int32)
+    x_int[:, :, 0] = 127
+    x_bf16 = torch.tensor(x_int.reshape(rows, k), dtype=torch.bfloat16, device="cuda")
+    other_x = torch.zeros_like(x_bf16)
+    inputs = torch.tensor([other_x.data_ptr(), x_bf16.data_ptr()], dtype=torch.int64, device="cuda")
+    scales = torch.tensor(rng.uniform(0.5, 2.0, k // 128), dtype=torch.float16, device="cuda")
+
+    prog = compile_trellis_linear_a8_aot(
+        input_features=k, output_features=n, bits=ref.BITS[codebook], codebook=codebook,
+        sharded_side=side, rotation_count=2, max_rows=512, input_dtype="bf16",
+    )
+    scratch = torch.empty(prog.scratch["scratch"](512), dtype=torch.uint8, device="cuda")
+    output = torch.full((rows, n), float("nan"), dtype=torch.float32, device="cuda")
+    prog.launch(inputs, w.payload, scales, scratch, output.flatten(), scalars=(rows, 1, cta_limit))
+    torch.cuda.synchronize()
+
+    ref_w = w.exact() * scales.cpu().double().repeat_interleave(128)[:, None]
+    expected = (x_bf16.cpu().double() @ ref_w).float()
+    got = output.cpu()
+    assert torch.isfinite(got).all()
+    rel_l2 = float(torch.linalg.norm(got - expected) / torch.linalg.norm(expected))
+    assert rel_l2 < 1e-5, f"{codebook} {k}x{n} s{side} rows={rows}: rel_l2={rel_l2:.3e}"
+
+
+@pytest.mark.parametrize("codebook", CODEBOOKS)
+def test_fitq_a8_gaussian_accuracy_and_graph_replay(codebook: str):
+    """Realistic BF16 Gaussian activations achieve high cosine / low KL and replay cleanly inside CUDA graphs."""
+    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_a8_aot
+
+    k, n, side, max_rows = 1024, 1024, 1, 512
+    rng = np.random.default_rng(4479)
+    w = _FitqWeight(rng, k, n, side, codebook)
+    x_bf16 = torch.tensor(rng.normal(0.0, 0.25, (max_rows, k)), dtype=torch.bfloat16, device="cuda")
+    inputs = torch.tensor([x_bf16.data_ptr()], dtype=torch.int64, device="cuda")
+    scales = torch.tensor(rng.uniform(0.5, 2.0, k // 128), dtype=torch.float16, device="cuda")
+
+    prog = compile_trellis_linear_a8_aot(
+        input_features=k, output_features=n, bits=ref.BITS[codebook], codebook=codebook,
+        sharded_side=side, rotation_count=1, max_rows=max_rows, input_dtype="bf16",
+    )
+    scratch = torch.empty(prog.scratch["scratch"](max_rows), dtype=torch.uint8, device="cuda")
+    output = torch.empty((max_rows, n), dtype=torch.float32, device="cuda")
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    cta_limit = sms * 4
+
+    # Warmup & eager check across multiple live row counts with the same compiled callable
+    ref_w = w.exact() * scales.cpu().double().repeat_interleave(128)[:, None]
+    for rows in (128, 512):
+        output.fill_(float("nan"))
+        prog.launch(inputs, w.payload, scales, scratch, output[:rows].flatten(), scalars=(rows, 0, cta_limit))
+        torch.cuda.synchronize()
+        got = output[:rows].cpu()
+        expected = (x_bf16[:rows].cpu().double() @ ref_w).float()
+        assert torch.isfinite(got).all()
+        rel_l2 = float(torch.linalg.norm(got - expected) / torch.linalg.norm(expected))
+        cos = float(torch.nn.functional.cosine_similarity(got.flatten(), expected.flatten(), dim=0))
+        # Normalized softmax KL proxy (temperature-scaled unit-variance logits)
+        scale_t = float(expected.std().clamp_min(1e-6))
+        p = torch.softmax(expected / scale_t, dim=-1)
+        q = torch.softmax(got / scale_t, dim=-1)
+        kl = float((p * (torch.log(p.clamp_min(1e-12)) - torch.log(q.clamp_min(1e-12)))).sum(dim=-1).mean())
+        # Theoretical per-K128 int8 Gaussian noise floor: E[max_128 |Z|] / (127 * sqrt(12)) ~= 0.00643.
+        assert rel_l2 < 8e-3, f"{codebook} rows={rows}: rel_l2={rel_l2}"
+        assert cos > 0.99995, f"{codebook} rows={rows}: cos={cos}"
+        assert kl < 1e-3, f"{codebook} rows={rows}: kl={kl}"
+
+    # CUDA graph capture and replay with zero allocations
+    graph_out = torch.full((max_rows, n), -999.0, dtype=torch.float32, device="cuda")
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        prog.launch(inputs, w.payload, scales, scratch, graph_out.flatten(), scalars=(max_rows, 0, cta_limit))
+    graph_out.fill_(-999.0)
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(graph_out, output)

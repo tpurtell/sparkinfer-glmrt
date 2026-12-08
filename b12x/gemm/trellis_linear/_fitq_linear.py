@@ -53,9 +53,15 @@ class FitqTrellisLinear(NativeTrellisLinear):
             self.input_bf16 and g.get("groups", 1) == 1 and self.max_rows > 64
         )
         self.fitq_wide = None
+        self.fitq_p128x64 = None
+        self.fitq_tail_sk = None
         if self.fitq_wide_prefill_enabled:
+            from ._fitq_prefill import FitqPrefill128x64, FitqPrefillSplitKTail
             from ._prefill_wide import WidePrefillK8K6
             self.fitq_wide = WidePrefillK8K6(self)
+            self.fitq_p128x64 = FitqPrefill128x64(self)
+            if self.splits > 1:
+                self.fitq_tail_sk = FitqPrefillSplitKTail(self, self.fitq_wide)
 
     @cute.jit
     def _fitq_launch_p128(
@@ -106,6 +112,22 @@ class FitqTrellisLinear(NativeTrellisLinear):
             block=(256, 1, 1), min_blocks_per_mp=2, stream=stream)
 
     @cute.jit
+    def _fitq_launch_p128x64(
+        self, inputs: cute.Tensor, payload: cute.Tensor,
+        scales: cute.Tensor, output: cute.Tensor,
+        rows: Int32, rotation_id: Int32,
+        prefix_128: Int32, m_main: Int32, swizzle_128: Int32,
+        total_tiles: Int32, sms: Int32, cta_limit: Int32, stream: cuda.CUstream,
+    ):
+        self.fitq_p128x64.prefill_128x64_swizzled(
+            inputs, payload, scales, output, rows, rotation_id,
+            prefix_128, m_main, swizzle_128, total_tiles,
+        ).launch(
+            grid=(min(total_tiles, min(sms, cta_limit)), 1, 1),
+            block=(_WS_CONSUMER_THREADS + _WS_PRODUCER_THREADS, 1, 1),
+            min_blocks_per_mp=1, stream=stream)
+
+    @cute.jit
     def _fitq_wide_prefill(
         self, inputs: cute.Tensor, payload: cute.Tensor,
         scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
@@ -120,9 +142,10 @@ class FitqTrellisLinear(NativeTrellisLinear):
         n64 = Int32(self.n // 64)
         tiles128 = m128 * n128
         tiles64 = m64 * n64
+        wave_64 = m128 * n64
         w_bits = self.k * self.n * self.bits
-        # mode: 0=p128 (+optional tail), 2=p64_only, 3=p128x96, 4=p64_splitk
-        # tail_mode (when mode==0): 0=none, 1=p64, 3=p128x96
+        # mode: 0=p128 (+optional tail), 1=p128x64, 2=p64_only, 3=p128x96, 4=p64_splitk
+        # tail_mode (when mode==0): 0=none, 1=p64, 2=p128x64, 3=p128x96, 4=p64_splitk_tail
         mode = Int32(0)
         tail_mode = Int32(0)
         p128_mlim = m128
@@ -132,6 +155,8 @@ class FitqTrellisLinear(NativeTrellisLinear):
         p128_msplit = Int32(0)
         p64_prefix = Int32(0)
         p64_tasks = tiles64
+        p128x64_prefix = Int32(0)
+        p128x64_tasks = wave_64
         p96_msplit = Int32(-1)
         p96_part = Int32(0)
         p96_nfull = Int32(0)
@@ -160,20 +185,35 @@ class FitqTrellisLinear(NativeTrellisLinear):
                 else:
                     if cutlass.const_expr(w_bits >= 12 * 1024 * 1024 * 8 and self.n >= 4096):
                         mode = Int32(0)
+                    elif cutlass.const_expr(w_bits >= 12 * 1024 * 1024 * 8) and n64 <= sms:
+                        mode = Int32(1)
                     else:
                         mode = Int32(2)
             else:
                 mode = Int32(2)
         else:
-            if tiles64 <= sms * Int32(2) and (
+            if (
+                cutlass.const_expr(self.splits > 1)
+                and sms > Int32(64)
+                and cutlass.const_expr(self.n <= 1024)
+                and tiles64 <= sms
+            ):
+                # Narrow prefill shapes (kv_a N=512, shared_gu N=1024 at m=512)
+                # saturate SM120 occupancy via split-K + fused-srow reduce.
+                mode = Int32(4)
+            elif tiles64 <= sms and (
                 (sms > Int32(64) and cutlass.const_expr(w_bits <= 24 * 1024 * 1024 * 8))
-                or (sms <= Int32(64) and cutlass.const_expr(w_bits <= 10 * 1024 * 1024 * 8))
+                or (sms <= Int32(64) and cutlass.const_expr(w_bits <= 6 * 1024 * 1024 * 8))
             ):
                 mode = Int32(2)
+            elif wave_64 <= sms:
+                mode = Int32(1)
             elif tiles128 < sms and tiles128 * Int32(10) <= sms * Int32(6) and tiles64 <= sms * Int32(2):
                 mode = Int32(2)
             elif cutlass.const_expr(self.n % 384 == 0) and tiles128 < sms and m128 * Int32(self.n // 96) <= sms:
                 mode = Int32(3)
+            elif sms <= Int32(64) and cutlass.const_expr(w_bits <= 10 * 1024 * 1024 * 8):
+                mode = Int32(1)
             else:
                 mode = Int32(0)
         if mode == Int32(0):
@@ -183,6 +223,7 @@ class FitqTrellisLinear(NativeTrellisLinear):
             m_tail64 = m64 - m_main * Int32(2)
             has_tail_row = (rows > m_main * Int32(128)).to(Int32)
             need_q = rem_full * Int32(4) + m_tail64 * n64
+            need_64 = rem_full * Int32(2) + has_tail_row * n64
             w128 = (tiles128 + sms - Int32(1)) // sms
             q_two = sms * Int32(2)
             q_full = need_q // q_two
@@ -192,14 +233,26 @@ class FitqTrellisLinear(NativeTrellisLinear):
                 if sms <= Int32(64):
                     if need_q <= sms and fw_cost + Int32(28 + 5 + 8) < w128 * Int32(100):
                         tail_mode = Int32(1)
+                    elif need_64 <= sms and fw_cost + Int32(52 + 5 + 8) < w128 * Int32(100):
+                        tail_mode = Int32(2)
                     else:
                         q_rem_c = Int32(54) if q_rem > sms else (Int32(28) if q_rem > Int32(0) else Int32(0))
                         cost_sp = fw_cost + q_full * Int32(54) + q_rem_c + Int32(5)
                         if need_q <= q_two and rem_full * Int32(2) <= sms and cost_sp + Int32(10) < w128 * Int32(100):
                             tail_mode = Int32(1)
                 else:
-                    if need_q <= sms and fw_cost + Int32(42 + 6 + 8) < w128 * Int32(100):
+                    if (
+                        cutlass.const_expr(self.splits > 1)
+                        and need_q <= sms
+                        and need_q * Int32(self.splits) >= sms // Int32(3)
+                    ):
+                        # Small tail waves (e.g. dense_gu m=512/2048, q_a m=2048: 4..16 tiles
+                        # past full 188-SM waves) use bit-exact 64x64 split-K tail + tile reduce.
+                        tail_mode = Int32(4)
+                    elif need_q <= sms and fw_cost + Int32(42 + 6 + 8) < w128 * Int32(100):
                         tail_mode = Int32(1)
+                    elif need_64 <= sms and fw_cost + Int32(54 + 6 + 8) < w128 * Int32(100):
+                        tail_mode = Int32(2)
                     else:
                         picked_96 = Int32(0)
                         if cutlass.const_expr(self.n >= 384):
@@ -240,11 +293,16 @@ class FitqTrellisLinear(NativeTrellisLinear):
                             cost_sp = fw_cost + q_full * Int32(72) + q_rem_c + Int32(6)
                             if cost_sp + Int32(8) < w128 * Int32(100):
                                 tail_mode = Int32(1)
-            if tail_mode == Int32(1):
+            if tail_mode == Int32(1) or tail_mode == Int32(4):
                 p128_mlim = m_main
                 p128_tasks = prefix_128
                 p64_prefix = prefix_128
                 p64_tasks = need_q
+            elif tail_mode == Int32(2):
+                p128_mlim = m_main
+                p128_tasks = prefix_128
+                p128x64_prefix = prefix_128
+                p128x64_tasks = need_64
             p128_sw = self._swizzle_128_cfg(p128_mlim, sms)
             if p128_tasks > Int32(0):
                 self._fitq_launch_p128(
@@ -268,6 +326,12 @@ class FitqTrellisLinear(NativeTrellisLinear):
                     grid=(min(tiles64 * Int32(self.splits), min(sms * Int32(2), cta_limit)), 1, 1),
                     block=(256, 1, 1), min_blocks_per_mp=2, stream=stream)
                 self.fitq_decode.launch_reduce(partial, payload, output, rows, cta_limit, stream)
+        if mode == Int32(1) or tail_mode == Int32(2):
+            self._fitq_launch_p128x64(
+                inputs, payload, scales, output, rows, rotation_id,
+                p128x64_prefix, m_main, p128_sw, p128x64_tasks,
+                sms, cta_limit, stream,
+            )
         if cutlass.const_expr(self.n >= 384):
             if mode == Int32(3) or tail_mode == Int32(3):
                 self._fitq_launch_p128x96(
@@ -282,6 +346,20 @@ class FitqTrellisLinear(NativeTrellisLinear):
                 gm64, p64_prefix, m_main, p128_sw,
                 p64_tasks, sms, cta_limit, stream,
             )
+        if cutlass.const_expr(self.splits > 1):
+            if tail_mode == Int32(4):
+                self.fitq_tail_sk.prefill_64_splitk_tail(
+                    inputs, payload, scales, partial, rows, rotation_id,
+                    p64_prefix, m_main, p128_sw,
+                ).launch(
+                    grid=(min(p64_tasks * Int32(self.splits), min(sms * Int32(2), cta_limit)), 1, 1),
+                    block=(256, 1, 1), min_blocks_per_mp=2, stream=stream,
+                )
+                self.fitq_tail_sk.reduce_64_splitk_tail(
+                    partial, payload, output, rows, p64_prefix, m_main, p128_sw,
+                ).launch(
+                    grid=(p64_tasks, 1, 1), block=(256, 1, 1), stream=stream,
+                )
 
     @cute.jit
     def __call__(self, inputs: cute.Tensor, payload: cute.Tensor,

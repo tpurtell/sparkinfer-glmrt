@@ -104,6 +104,13 @@ from b12x._lib.intrinsics import (
     st_shared_v4_u32,
     trellis_align_stream_u32x2,
 )
+from b12x.gemm.trellis_linear._fitq import (
+    FITQ_T4,
+    FITQ_T6,
+    fitq_lane_decode_consts,
+    fitq_lane_words,
+    fitq_split_to_half2x4_hoisted,
+)
 from b12x.moe._shared.kernels.activations import (
     SITU_DEFAULT_BETA,
     SITU_DEFAULT_LINEAR_BETA,
@@ -2726,6 +2733,47 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 self._ws_mma_step(active, mb_count, chain, jj, acc, a_regs, b_regs[jj])
 
     @cute.jit
+    def _ws_kloop_step_fitq(
+        self,
+        bits: cutlass.Constexpr,
+        active: cutlass.Constexpr,
+        mb_count: cutlass.Constexpr,
+        chain: cutlass.Constexpr,
+        acc,
+        a_addr_q: Int32,
+        row_addr: Int32,
+        cw: Int32,
+        ci_b: Int32,
+        pi_b: Int32,
+        fi_b: Int32,
+        fk0_0: Uint32,
+        fk1_0: Uint32,
+        fk0_1: Uint32,
+        fk1_1: Uint32,
+        fsh0: Int32,
+        fsh1: Int32,
+        ffsh: Int32,
+    ):
+        """Zero-SHFL, hoisted-constant FITQ K16 step reading native staged tiles from SMEM."""
+        a_regs = []
+        for mb in cutlass.range_constexpr(active):
+            a_regs.append(ldmatrix_m8n8x4_b16(a_addr_q + Int32(4096 * mb)))
+        kind = FITQ_T4 if cutlass.const_expr(bits == 4) else FITQ_T6
+        tile_bytes = 32 * bits
+        for jj in cutlass.range_constexpr(2):
+            tile = row_addr + (cw * Int32(2) + Int32(jj)) * Int32(tile_bytes)
+            previous = ld_shared_u32(tile + pi_b)
+            if cutlass.const_expr(bits == 4):
+                coarse, fine = ld_shared_v2_u32(tile + ci_b)
+            else:
+                coarse = ld_shared_u32(tile + ci_b)
+                fine = ld_shared_u32(tile + fi_b)
+            b_frag = fitq_split_to_half2x4_hoisted(
+                coarse, previous, fine, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh, kind
+            )
+            self._ws_mma_step(active, mb_count, chain, jj, acc, a_regs, b_frag)
+
+    @cute.jit
     def _ws_kloop(
         self,
         is_fc1: cutlass.Constexpr,
@@ -2758,6 +2806,18 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         gemm = (self.tier0, self.tier1)[tier_idx].fc2
         if cutlass.const_expr(is_fc1):
             gemm = (self.tier0, self.tier1)[tier_idx].fc1
+        fitq_fast = (
+            gemm.fitq
+            and "nodecode" not in self.ws_exp
+            and "nomma" not in self.ws_exp
+        )
+        if cutlass.const_expr(fitq_fast):
+            kind = FITQ_T4 if cutlass.const_expr(bits == 4) else FITQ_T6
+            ci, pi, fi = fitq_lane_words(lane, kind)
+            ci_b = ci * Int32(4)
+            pi_b = pi * Int32(4)
+            fi_b = fi * Int32(4)
+            _, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh = fitq_lane_decode_consts(lane)
         b = Int32(0)
         while b < blocks:
             a_slot = blk % Int32(na)
@@ -2786,10 +2846,16 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 c = Int32(2 * q) + lchunk
                 pos = (c & Int32(8)) | ((c & Int32(7)) ^ lrow7)
                 a_addr_q = a_row_base + pos * Int32(16)
-                self._ws_kloop_step(
-                    gemm, bits, active, mb_count, chain, acc, a_addr_q, row_addr, lane,
-                    cw, lut_addr,
-                )
+                if cutlass.const_expr(fitq_fast):
+                    self._ws_kloop_step_fitq(
+                        bits, active, mb_count, chain, acc, a_addr_q, row_addr, cw,
+                        ci_b, pi_b, fi_b, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh,
+                    )
+                else:
+                    self._ws_kloop_step(
+                        gemm, bits, active, mb_count, chain, acc, a_addr_q, row_addr, lane,
+                        cw, lut_addr,
+                    )
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
             _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
@@ -3076,6 +3142,14 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             if cutlass.const_expr(n_total % (2 * self.ws_n) != 0):
                 col = (nt // Int32(half_tiles)) * Int32(n_total // 2) + local_col
             col_valid = (local_col < live_n).to(Int32)
+        fitq_sc = []
+        if cutlass.const_expr(row_scales is not None):
+            sc_base = cw * Int32(32) + Int32(2) * q
+            for w_idx in cutlass.range_constexpr(4):
+                rs0, rs1 = f16x2_to_f32x2(
+                    ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
+                )
+                fitq_sc.append((rs0 * scale, rs1 * scale))
         for mb in cutlass.range_constexpr(active):
             for rh in cutlass.range_constexpr(2):
                 if cutlass.const_expr(rh == 0) or Int32(16 * mb + 8 * rh) < valid:
@@ -3090,7 +3164,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                             if cutlass.const_expr(row_scales is None):
                                 w.append(Int32(pack_f32x2_to_f16x2(v0 * scale, v1 * scale)))
                             else:
-                                w.append(Int32(self._ws_fitq_pack(v0, v1, row_scales, scale, cw, q, 2 * jj + h)))
+                                sc0, sc1 = fitq_sc[2 * jj + h]
+                                w.append(Int32(pack_f32x2_to_f16x2(v0 * sc0, v1 * sc1)))
                     # Stage 1 (xor 2): words 2,3 of lanes 0,1 <-> words 0,1 of lanes 2,3.
                     t0 = cute.arch.shuffle_sync_bfly(cutlass.select_(b1 != Int32(0), w[0], w[2]), offset=2)
                     t1 = cute.arch.shuffle_sync_bfly(cutlass.select_(b1 != Int32(0), w[1], w[3]), offset=2)
@@ -3152,6 +3227,14 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         row_bytes = self.ws_n * 2
         local_col = cw * Int32(32) + Int32(8) * q
         gate_base = base + Int32(self.ws_gate_off) + local_col * Int32(2)
+        fitq_sc = []
+        if cutlass.const_expr(row_scales is not None):
+            sc_base = cw * Int32(32) + Int32(2) * q
+            for w_idx in cutlass.range_constexpr(4):
+                rs0, rs1 = f16x2_to_f32x2(
+                    ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
+                )
+                fitq_sc.append((rs0 * scale, rs1 * scale))
         for mb in cutlass.range_constexpr(active):
             for rh in cutlass.range_constexpr(2):
                 if cutlass.const_expr(rh == 0) or Int32(16 * mb + 8 * rh) < valid:
@@ -3166,7 +3249,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                             if cutlass.const_expr(row_scales is None):
                                 w.append(Int32(pack_f32x2_to_f16x2(v0 * scale, v1 * scale)))
                             else:
-                                w.append(Int32(self._ws_fitq_pack(v0, v1, row_scales, scale, cw, q, 2 * jj + h)))
+                                sc0, sc1 = fitq_sc[2 * jj + h]
+                                w.append(Int32(pack_f32x2_to_f16x2(v0 * sc0, v1 * sc1)))
                     t0 = cute.arch.shuffle_sync_bfly(cutlass.select_(b1 != Int32(0), w[0], w[2]), offset=2)
                     t1 = cute.arch.shuffle_sync_bfly(cutlass.select_(b1 != Int32(0), w[1], w[3]), offset=2)
                     w[2] = cutlass.select_(b1 != Int32(0), w[2], t0)
@@ -3255,6 +3339,14 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         g_ld_base = base + Int32(self.ws_gate_off) + col_in_tile * Int32(2)
         u_ld_addr = base + Int32(self.ws_up_tmp_off) + warp_row * Int32(row_bytes) + col_in_tile * Int32(2)
         store_policy = create_l2_evict_first_policy()
+        fitq_sc = []
+        if cutlass.const_expr(row_scales is not None):
+            sc_base = cw * Int32(32) + Int32(2) * q
+            for w_idx in cutlass.range_constexpr(4):
+                rs0, rs1 = f16x2_to_f32x2(
+                    ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
+                )
+                fitq_sc.append((rs0 * scale, rs1 * scale))
 
         for mb in cutlass.range_constexpr(active):
             for rh in cutlass.range_constexpr(2):
@@ -3269,7 +3361,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                             if cutlass.const_expr(row_scales is None):
                                 w.append(Int32(pack_f32x2_to_f16x2(v0 * scale, v1 * scale)))
                             else:
-                                w.append(Int32(self._ws_fitq_pack(v0, v1, row_scales, scale, cw, q, 2 * jj + h)))
+                                sc0, sc1 = fitq_sc[2 * jj + h]
+                                w.append(Int32(pack_f32x2_to_f16x2(v0 * sc0, v1 * sc1)))
                     t0 = cute.arch.shuffle_sync_bfly(cutlass.select_(b1 != Int32(0), w[0], w[2]), offset=2)
                     t1 = cute.arch.shuffle_sync_bfly(cutlass.select_(b1 != Int32(0), w[1], w[3]), offset=2)
                     w[2] = cutlass.select_(b1 != Int32(0), w[2], t0)
