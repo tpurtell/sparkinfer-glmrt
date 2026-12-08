@@ -126,6 +126,22 @@ def a8_rescale(acc, bits, scale, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
+def a8_rescale_pair(acc0, acc1, bits0, bits1, scale, *, loc=None, ip=None):
+    """Rescale adjacent IMMA columns of a row with packed FP32 operations."""
+    out = _asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [value.ir_value(loc=loc, ip=ip) for value in
+         (Float32(acc0), Float32(acc1), Uint32(bits0), Uint32(bits1), Float32(scale))],
+        "{ .reg .b64 a, d, s; mov.b64 a, {$2, $3}; mov.b64 d, {$4, $5}; "
+        "mov.b64 s, {$6, $6}; sub.rn.f32x2 d, d, 0x4B4000004B400000; "
+        "fma.rn.f32x2 a, d, s, a; mov.b64 {$0, $1}, a; }",
+        "=f,=f,f,f,r,r,f",
+        loc=loc, ip=ip,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), out, [i], loc=loc, ip=ip)) for i in range(2))
+
+
+@dsl_user_op
 def st_shared_v2_u32_a8(addr, a, b, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
