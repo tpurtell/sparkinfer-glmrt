@@ -159,7 +159,7 @@ from b12x.moe._shared.kernels.activations import (
 from b12x.moe._shared.kernels.micro import (
     MoEMicroKernelBackend,
 )
-from .ws_a8 import f32x4_to_s8x4, prmt_b32
+from .ws_a8 import dp4a_s8_ones, f32x4_to_s8x4, prmt_b32
 
 
 _ALLOWED_ROUTED_SIZES = _W4A16_ALLOWED_ROUTED_SIZES
@@ -7078,9 +7078,9 @@ class W4A16FusedMoeKernel:
         self.activation_output_a8 = bool(activation_output_a8)
         if self.activation_output_a8 and (
             not self.full_rotation or coupled_hadamard or self.collect_activation_amax
-            or element_dtype != "fp16" or self.trellis_codebook not in (MCG, MUL1)
+            or element_dtype != "fp16" or self.trellis_codebook not in (MCG, MUL1, FITQ)
         ):
-            raise ValueError("A8 activation output requires MCG or MUL1 FP16 H128 full rotation")
+            raise ValueError("A8 activation output requires MCG, MUL1, or FITQ FP16 H128 full rotation")
         # FC1 rotates the staged token input itself (no rotation phase, no
         # materialized per-route copies). Requires BF16 input, per-expert SUH
         # and packed routes; the caller binds the SUH tables per FC1 tile.
@@ -8703,10 +8703,26 @@ class W4A16FusedMoeKernel:
                     base = get_ptr_as_int64(activated_bf16_flat, Int64(0))
                     row_base = base + Int64(row) * Int64(2 * self.intermediate_size)
                     st_global_u32(row_base + Int64(blk) * Int64(128) + Int64(elem), packed)
-                    if lane == Int32(0):
-                        st_global_f32(row_base + Int64(self.intermediate_size)
-                                      + Int64(blk) * Int64(4),
-                                      amax * cutlass.Float32(1.0 / 127.0))
+                    if cutlass.const_expr(self.trellis_codebook == FITQ):
+                        s_sum = dp4a_s8_ones(natural, Int32(0))
+                        for si in cutlass.range_constexpr(5):
+                            s_sum = s_sum + cute.arch.shuffle_sync_bfly(s_sum, offset=1 << si)
+                        if lane == Int32(0):
+                            a_sc = amax * cutlass.Float32(1.0 / 127.0)
+                            st_global_f32(
+                                row_base + Int64(self.intermediate_size) + Int64(blk) * Int64(4),
+                                a_sc,
+                            )
+                            st_global_f32(
+                                row_base + Int64(self.intermediate_size)
+                                + Int64(self.intermediate_size // 128 + blk) * Int64(4),
+                                -cutlass.Float32(s_sum) * a_sc,
+                            )
+                    else:
+                        if lane == Int32(0):
+                            st_global_f32(row_base + Int64(self.intermediate_size)
+                                          + Int64(blk) * Int64(4),
+                                          amax * cutlass.Float32(1.0 / 127.0))
                 else:
                     out_base = row * isz + col0
                     activated_bf16_flat[out_base + Int32(0)] = self._cast_elem(o0)

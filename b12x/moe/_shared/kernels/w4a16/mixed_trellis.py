@@ -2656,15 +2656,16 @@ def compile_mixed_trellis(
     )
     tier0_bits, tier1_bits = bits
     if trellis_codebook == FITQ and (
-        compact_weights or paired_boundary is not None or activations != "a16"
+        compact_weights or paired_boundary is not None
+        or (activations == "a8" and not warp_specialized)
         or row_addresses or input_format != "bf16"
     ):
         raise ValueError(
-            "fitq routed experts run A16 over resident per-expert weights "
-            "(no compact, paired-boundary, A8, row-address or wire-input variant)"
+            "fitq routed experts run over resident per-expert weights "
+            "(no compact, paired-boundary, non-WS A8, row-address or wire-input variant)"
         )
-    if activations == "a8" and trellis_codebook not in (MCG, MUL1):
-        raise ValueError("EXL3 A8 INT8 weight conversion requires the MCG codebook or MUL1")
+    if activations == "a8" and trellis_codebook not in (MCG, MUL1, FITQ):
+        raise ValueError("EXL3 A8 INT8 weight conversion requires MCG, MUL1, or FITQ")
     # 192-wide and unequal FC1/FC2 N tiles exist only in the warp-specialized
     # kernel; its cooperative sub-kernels (decode helpers, activation) keep 128.
     ws_tile_n = None

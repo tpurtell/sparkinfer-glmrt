@@ -404,3 +404,34 @@ def test_every_route_reads_reference_weights_bitwise(codebook, side, groups, liv
         for out, want in zip(outputs, expected):
             assert torch.equal(out[:count].cpu().view(torch.int32), want[:count].view(torch.int32)), rows
             assert torch.isnan(out[count:]).all(), rows
+
+
+@pytest.mark.parametrize("codebook", CODEBOOKS)
+@pytest.mark.parametrize(
+    "k,n,side,rows,cta_limit",
+    [
+        # Exercises FitqPrefill128x96Full mode=5 on SM120 (N=4096 m=512 -> 172 CTAs)
+        # and tail_mode=5 on SM121 (96 p128 + 43 p128x96).
+        (1024, 4096, 1, 512, 188 * 4),
+        (1024, 4096, 1, 512, 48 * 4),
+        # Exercises FitqPrefill128x96Full mode=5 on SM121 (N=1024 m=512 -> 44 CTAs)
+        # and SM120 split-K p64_sk (N=1024/1536 m=512 with splits>1).
+        (2048, 1024, 1, 512, 48 * 4),
+        (2048, 1536, 1, 512, 188 * 4),
+        # Non-multiple-of-128 rows on sharded_side=2 exercising general m_start + N-tail clamping.
+        (1024, 1024, 2, 450, 48 * 4),
+    ],
+)
+def test_prefill_128x96_and_wide_modes_against_reference(codebook, k, n, side, rows, cta_limit):
+    """General 128x96 WS prefill and wide-mode dispatch match FP64 oracle and preserve NaN tail."""
+    max_rows = rows + 17
+    c = Case(codebook, k=k, n=n, side=side, rows=max_rows, input_dtype="bf16")
+    c.output.fill_(float("nan"))
+    c.launch(rows, limit=cta_limit)
+    exact = c.reference(c.x[:rows])
+    got = c.output[:rows].cpu()
+    assert torch.isfinite(got).all()
+    error = torch.linalg.vector_norm(got.double() - exact) / torch.linalg.vector_norm(exact)
+    assert error <= 1e-5, f"{codebook} {k}x{n} s{side} m={rows} lim={cta_limit}: err={error.item()}"
+    assert torch.isnan(c.output[rows:]).all()
+

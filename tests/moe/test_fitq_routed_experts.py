@@ -282,15 +282,90 @@ _BASE = dict(size_m=64, hidden_size=512, intermediate_size=256, tier0_num_expert
 @pytest.mark.parametrize("option", [
     {"compact_weights": True},
     {"paired_boundary": "last"},
-    {"warp_specialized": True, "activations": "a8"},
+    {"warp_specialized": False, "activations": "a8"},
     {"warp_specialized": True, "row_addresses": True},
     {"warp_specialized": True, "input_format": "e4m3_k32"},
 ])
 def test_fitq_refuses_unsupported_mixed_variants(option):
-    with pytest.raises(ValueError, match="fitq"):
+    with pytest.raises(ValueError, match="fitq|warp-specialized"):
         compile_mixed_trellis(**{**_BASE, **option})
 
 
 def test_fitq_routed_experts_are_k4_and_k6_only():
     with pytest.raises(ValueError, match="K4"):
         compile_mixed_trellis(**{**_BASE, "tier0_bits": 3, "tier1_bits": 4})
+
+
+@pytest.mark.parametrize(
+    ("ws_dynamic", "shape"),
+    [
+        (False, (256, 256, (64, 128, 64, 128))),
+        (True, (512, 512, (64, 256, 64, 256))),
+    ],
+)
+def test_fitq_mixed_trellis_ws_a8_accuracy_and_graph_replay(ws_dynamic, shape):
+    """Opt-in FITQ WS A8 (mixed t4 + t6 tiers) matches Exact A16 within A8 noise floor and graph-replays."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    hidden, intermediate, tile_config = shape
+    capacity, block_m, experts, top_k = 256, 64, 4, 2
+    tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
+        hidden, intermediate, tile_config, "silu", device, seed=447_800 + hidden + int(ws_dynamic)
+    )
+    slots = max_packed_route_slots(capacity * top_k, block_m, experts)
+    common = dict(
+        size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
+        tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
+        max_m_blocks=(slots + block_m - 1) // block_m,
+        sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
+        force_tile_config=tile_config, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq",
+        moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
+        direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=ws_dynamic,
+    )
+    launch_a16 = compile_mixed_trellis(**common, activations="a16")
+    launch_a8 = compile_mixed_trellis(**common, activations="a8")
+    binding_a16 = bind_mixed_trellis(
+        tiers[0], tiers[1], mapping, descriptor, rotations, launch_a16, gate_experts=(2, 2), up_experts=(2, 2)
+    )
+    binding_a8 = bind_mixed_trellis(
+        tiers[0], tiers[1], mapping, descriptor, rotations, launch_a8, gate_experts=(2, 2), up_experts=(2, 2)
+    )
+    buf_a16 = make_mixed_trellis_buffers(launch_a16, device=device, sms=int(props.multi_processor_count))
+    buf_a8 = make_mixed_trellis_buffers(launch_a8, device=device, sms=int(props.multi_processor_count))
+
+    rng = torch.Generator(device="cpu").manual_seed(4479 + hidden)
+    x = (torch.randn((capacity, hidden), generator=rng) * 0.05).to(device=device, dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(capacity)]).to(
+        device=device, dtype=torch.int32
+    )
+    weights = torch.softmax(torch.randn((capacity, top_k), generator=rng), dim=-1).to(device)
+
+    for rows in (17, 130, capacity):
+        buf_a16.output.fill_(float("nan"))
+        buf_a8.output.fill_(float("nan"))
+        ref_out = run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], binding_a16, buf_a16).clone()
+        got_out = run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], binding_a8, buf_a8).clone()
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(got_out).all()
+        ref_f = ref_out.float().cpu()
+        got_f = got_out.float().cpu()
+        rel_l2 = float(torch.linalg.norm(got_f - ref_f) / torch.linalg.norm(ref_f))
+        cos = float(torch.nn.functional.cosine_similarity(got_f.flatten(), ref_f.flatten(), dim=0))
+        scale_t = float(ref_f.std().clamp_min(1e-6))
+        p = torch.softmax(ref_f / scale_t, dim=-1)
+        q = torch.softmax(got_f / scale_t, dim=-1)
+        kl = float((p * (torch.log(p.clamp_min(1e-12)) - torch.log(q.clamp_min(1e-12)))).sum(dim=-1).mean())
+        assert rel_l2 < 2.5e-2, f"ws_a8 dyn={ws_dynamic} rows={rows}: rel_l2={rel_l2}"
+        assert cos > 0.9995, f"ws_a8 dyn={ws_dynamic} rows={rows}: cos={cos}"
+        assert kl < 5e-3, f"ws_a8 dyn={ws_dynamic} rows={rows}: kl={kl}"
+
+    # Zero-allocation CUDA graph capture and replay
+    expected_full = got_out.clone()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        run_bound_mixed_trellis(x, weights, ids, binding_a8, buf_a8)
+    buf_a8.output.fill_(float("nan"))
+    g.replay()
+    torch.cuda.synchronize(device)
+    assert torch.equal(buf_a8.output[:capacity], expected_full)
+

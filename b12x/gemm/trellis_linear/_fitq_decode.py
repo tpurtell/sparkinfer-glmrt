@@ -359,7 +359,9 @@ class FitqDecode:
                         rs0, rs1 = f16x2_to_f32x2(
                             ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
                         )
-                        sc[n, 0], sc[n, 1] = rs0 * unit, rs1 * unit
+                        sc[n, 0], sc[n, 1] = (
+                            (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
+                        )
                     for mb in cutlass.range_constexpr(active):
                         row0 = lane_r + Int32(mb * 16)
                         row1 = row0 + Int32(8)
@@ -568,10 +570,12 @@ class FitqDecode:
                             rs0, rs1 = f16x2_to_f32x2(
                                 ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
                             )
+                            sc0 = rs0 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else rs0 * unit
+                            sc1 = rs1 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else rs1 * unit
                             st_global_v2_f32(
                                 o_addr + Int64(n * 32),
-                                (Float32(0.0) + total[n, 0]) * (rs0 * unit),
-                                (Float32(0.0) + total[n, 1]) * (rs1 * unit),
+                                (Float32(0.0) + total[n, 0]) * sc0,
+                                (Float32(0.0) + total[n, 1]) * sc1,
                             )
                 else:
                     if sub == Int32(0) and split_local > Int32(0):
@@ -595,7 +599,9 @@ class FitqDecode:
                             rs0, rs1 = f16x2_to_f32x2(
                                 ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
                             )
-                            st_global_v2_f32(o_addr + Int64(n * 32), s0 * (rs0 * unit), s1 * (rs1 * unit))
+                            sc0 = rs0 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else rs0 * unit
+                            sc1 = rs1 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else rs1 * unit
+                            st_global_v2_f32(o_addr + Int64(n * 32), s0 * sc0, s1 * sc1)
 
                 if task + step < tiles:
                     cute.arch.sync_threads()
@@ -829,7 +835,9 @@ class FitqDecode:
                             rs0, rs1 = f16x2_to_f32x2(
                                 ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
                             )
-                            sc[n, 0], sc[n, 1] = rs0 * unit, rs1 * unit
+                            sc[n, 0], sc[n, 1] = (
+                                (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
+                            )
                         for mb in cutlass.range_constexpr(active):
                             row0 = lane_r + Int32(mb * 16)
                             row1 = row0 + Int32(8)
@@ -874,7 +882,9 @@ class FitqDecode:
                             rs0, rs1 = f16x2_to_f32x2(
                                 ld_global_nc_u32(srow_ptr + (col_base + Int32(n * 8)).to(Int64) * Int64(2))
                             )
-                            sc[n, 0], sc[n, 1] = rs0 * unit, rs1 * unit
+                            sc[n, 0], sc[n, 1] = (
+                                (rs0, rs1) if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else (rs0 * unit, rs1 * unit)
+                            )
                         for mb in cutlass.range_constexpr(active):
                             row0 = lane_r + Int32(mb * 16)
                             row1 = row0 + Int32(8)
@@ -944,13 +954,16 @@ class FitqDecode:
             rs0, rs1 = f16x2_to_f32x2(sr01)
             rs2, rs3 = f16x2_to_f32x2(sr23)
             out_addr = o_ptr + (row.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4)
-            st_global_v4_f32(
-                out_addr,
-                t0 * (rs0 * unit),
-                t1 * (rs1 * unit),
-                t2 * (rs2 * unit),
-                t3 * (rs3 * unit),
-            )
+            if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
+                st_global_v4_f32(out_addr, t0 * rs0, t1 * rs1, t2 * rs2, t3 * rs3)
+            else:
+                st_global_v4_f32(
+                    out_addr,
+                    t0 * (rs0 * unit),
+                    t1 * (rs1 * unit),
+                    t2 * (rs2 * unit),
+                    t3 * (rs3 * unit),
+                )
             task += step
 
     @cute.kernel
@@ -989,13 +1002,16 @@ class FitqDecode:
             rs0, rs1 = f16x2_to_f32x2(sr01)
             rs2, rs3 = f16x2_to_f32x2(sr23)
             out_addr = o_ptr + (row.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4)
-            st_global_v4_f32(
-                out_addr,
-                t0 * (rs0 * unit),
-                t1 * (rs1 * unit),
-                t2 * (rs2 * unit),
-                t3 * (rs3 * unit),
-            )
+            if cutlass.const_expr(self.fitq == FITQ_PLAIN8):
+                st_global_v4_f32(out_addr, t0 * rs0, t1 * rs1, t2 * rs2, t3 * rs3)
+            else:
+                st_global_v4_f32(
+                    out_addr,
+                    t0 * (rs0 * unit),
+                    t1 * (rs1 * unit),
+                    t2 * (rs2 * unit),
+                    t3 * (rs3 * unit),
+                )
             task += step
 
     @cute.jit

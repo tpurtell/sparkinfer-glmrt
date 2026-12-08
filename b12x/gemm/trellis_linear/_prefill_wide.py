@@ -411,7 +411,12 @@ class WidePrefillK8K6:
         )
         if cutlass.const_expr(self.fitq is not None):
             lane_byte, fine_delta = _fitq_lane_byte(lane, self.bits)
-            prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh = fitq_lane_decode_consts(lane)
+            if cutlass.const_expr(self.bits != 8):
+                prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh = fitq_lane_decode_consts(lane)
+            else:
+                prev_lane = Int32(0)
+                k0_0 = k1_0 = k0_1 = k1_1 = Uint32(0)
+                sh0 = sh1 = fsh = Int32(0)
             shift, lane_r = Int32(0), Int32(0)
         else:
             prev_lane, lane_byte, shift, lane_r = _trellis_lane_params(lane, self.bits)
@@ -754,7 +759,9 @@ class WidePrefillK8K6:
             _fence_mbar_init()
         cute.arch.sync_threads()
         if tid >= Int32(_WS_CONSUMER_THREADS):
-            cute.arch.warpgroup_reg_dealloc(_P128_PRODUCER_REGS)
+            cute.arch.warpgroup_reg_dealloc(
+                56 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else _P128_PRODUCER_REGS
+            )
             ptid = tid - Int32(_WS_CONSUMER_THREADS)
             pw = ptid >> Int32(5)
             lane = ptid & Int32(31)
@@ -779,7 +786,9 @@ class WidePrefillK8K6:
                 _cp_async_wait_n(0)
                 _mbar_arrive(bar_full + Int32(24))
         else:
-            cute.arch.warpgroup_reg_alloc(_P128_CONSUMER_REGS)
+            cute.arch.warpgroup_reg_alloc(
+                224 if cutlass.const_expr(self.fitq == FITQ_PLAIN8) else _P128_CONSUMER_REGS
+            )
             lane = tid & Int32(31)
             cw = tid >> Int32(5)
             m_warp = cw >> Int32(2)
@@ -834,7 +843,12 @@ class WidePrefillK8K6:
         unit_stride = 64 if self.input_units else (self.k // 16 * 8)
         if cutlass.const_expr(self.fitq is not None):
             lane_byte, fine_delta = _fitq_lane_byte(lane, self.bits)
-            prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh = fitq_lane_decode_consts(lane)
+            if cutlass.const_expr(self.bits != 8):
+                prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh = fitq_lane_decode_consts(lane)
+            else:
+                prev_lane = Int32(0)
+                k0_0 = k1_0 = k0_1 = k1_1 = Uint32(0)
+                sh0 = sh1 = fsh = Int32(0)
             shift, lane_r = Int32(0), Int32(0)
         else:
             prev_lane, lane_byte, shift, lane_r = _trellis_lane_params(lane, self.bits)
@@ -1329,7 +1343,12 @@ class WidePrefillK8K6:
         unit_stride = 64 if self.input_units else (self.k // 16 * 8)
         if cutlass.const_expr(self.fitq is not None):
             lane_byte, fine_delta = _fitq_lane_byte(lane, self.bits)
-            prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh = fitq_lane_decode_consts(lane)
+            if cutlass.const_expr(self.bits != 8):
+                prev_lane, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh = fitq_lane_decode_consts(lane)
+            else:
+                prev_lane = Int32(0)
+                k0_0 = k1_0 = k0_1 = k1_1 = Uint32(0)
+                sh0 = sh1 = fsh = Int32(0)
             shift, lane_r = Int32(0), Int32(0)
         else:
             prev_lane, lane_byte, shift, lane_r = _trellis_lane_params(lane, self.bits)
