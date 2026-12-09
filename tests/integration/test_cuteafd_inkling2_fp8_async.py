@@ -288,7 +288,7 @@ def test_fp8_local_ring_step_wrap_and_width(geom_name, prefix):
         return out
 
     # Independent biased/sink F32 oracle over exactly the decoded stored K/V.
-    ref = torch.empty_like(q)
+    ref = torch.empty_like(q,dtype=torch.float32)
     for row in range(rows):
         p = int(pos[row])
         start = 0 if row == 0 else 1
@@ -299,7 +299,7 @@ def test_fp8_local_ring_step_wrap_and_width(geom_name, prefix):
         score = torch.einsum("hd,khd->hk",q[row].float(),keys) * g.softmax_scale
         score += rel[row].float()[:,torch.arange(p-low,-1,-1,device="cuda")]
         prob = torch.cat((score,sinks[row,:,None]),1).softmax(1)[:,:-1]
-        ref[row] = torch.einsum("hk,khd->hd",prob,vals).bfloat16()
+        ref[row] = torch.einsum("hk,khd->hd",prob,vals)
 
     def fresh():
         return ring0.clone()
@@ -341,7 +341,50 @@ def test_fp8_local_ring_step_wrap_and_width(geom_name, prefix):
     pout = launch(prefill,pref_ring,records,q,pos,slots,first,ptiles,rel,sinks)
     torch.cuda.synchronize()
     assert torch.equal(pref_ring,expected)
-    for actual in (out,pout):
+    # Strict BF16 attention-tier ceiling on the same decoded storage.
+    # This is not the storage-loss comparison; model panels are separate.
+    deq_records = torch.cat((deq[:1],deq[1+prefix:length]))
+    bf16_ring0 = torch.full((2*g.ring_rows,g.record_elems),17,device="cuda",dtype=torch.bfloat16)
+    bf16_ring0[g.ring_rows + torch.arange(lo,prefix,device="cuda") % g.ring_rows] = deq[1+lo:1+prefix]
+    for route,cap,actual,tr in (("decode",64,out,tiles),("prefill",4096,pout,ptiles)):
+        strict_bf16 = compile_inkling2_attention_aot(g,kind="local",route=route,max_rows=cap,kv_format="bf16")
+        baseline = launch(strict_bf16,bf16_ring0.clone(),deq_records,q,pos,slots,first,tr,rel,sinks)
+        torch.cuda.synchronize()
         assert torch.isfinite(actual).all()
-        cosine = torch.nn.functional.cosine_similarity(actual.float().flatten(1),ref.float().flatten(1),dim=1)
+        cosine = torch.nn.functional.cosine_similarity(actual.float().flatten(1),ref.flatten(1),dim=1)
         assert torch.min(cosine).item() > 0.9999
+        candidate_error = (actual.float()-ref).square().sum((1,2))
+        baseline_error = (baseline.float()-ref).square().sum((1,2))
+        assert torch.all(candidate_error <= baseline_error), (
+            f"{geom_name} {route} prefix={prefix}: FP8-decoded attention exceeds strict BF16 F32-oracle error"
+        )
+
+
+@pytest.mark.parametrize("geom_name", ["small_tp1", "small_tp2", "mini"])
+def test_fp8_local_prefill_last_write_after_multiple_live_wraps(geom_name):
+    """A prefill unit can traverse a ring more than twice. Only the last
+    logical writer to each slot may publish payload + descales."""
+    require_b12x()
+    from b12x.integration.cuteafd import INKLING2_MINI, INKLING2_SMALL
+    from b12x.integration.cuteafd.inkling2_attention import compile_inkling2_attention_aot, prefill_tokens
+    from .test_cuteafd_inkling2_attention import _Inputs
+    g = {"small_tp1": INKLING2_SMALL,
+         "small_tp2": replace(INKLING2_SMALL, heads=24, kv_heads=4),
+         "mini": INKLING2_MINI}[geom_name]
+    rows = 2*g.ring_rows+7
+    x = _Inputs(g,"local",rows,seed=2311)
+    codes,_ = _pack_and_dequant_fp8(x.k,x.v,g)
+    ring = torch.full((g.ring_rows,codes.shape[1]),0xA5,device="cuda",dtype=torch.uint8)
+    pos = torch.arange(rows,device="cuda",dtype=torch.int64)
+    slots = pos % g.ring_rows
+    first = torch.zeros(rows,device="cuda",dtype=torch.int32)
+    tiles = torch.arange(0,rows,prefill_tokens(g),device="cuda",dtype=torch.int32)
+    out = torch.empty_like(x.q)
+    scratch = torch.empty(1024,device="cuda",dtype=torch.uint8)
+    reader = compile_inkling2_attention_aot(g,kind="local",route="prefill",max_rows=4096,kv_format="fp8")
+    reader.launch(x.q,codes[:rows],ring,pos,slots,first,tiles,x.rel,x.sinks,out,scratch,
+                  scalars=(rows,len(tiles)))
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all()
+    last = pos[-g.ring_rows:]
+    assert torch.equal(ring[last%g.ring_rows],codes[last])
