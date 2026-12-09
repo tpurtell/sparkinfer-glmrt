@@ -170,15 +170,21 @@ class _Experts:
                 self.quantize(x, x8, xs, meta, False, rows, live_rows_ptr).launch(
                     grid=(rows, HIDDEN // GROUP, 1), block=(32, 1, 1), stream=stream
                 )
+            # min_blocks_per_mp=1 lifts ptxas's default 40-register occupancy
+            # target, so each K128 block's operand loads issue together before
+            # its four MMAs (one memory round trip per block, not one per K32
+            # step). Same MMA/scale instruction sequence: results are unchanged.
             self.project(
                 x8, xs, gate, gate_scale, up, up_scale, first_unit, meta, pair_row, gu, False
-            ).launch(grid=(tiles, 2 * self.width // 32, 1), block=(128, 1, 1), stream=stream)
+            ).launch(grid=(tiles, 2 * self.width // 32, 1), block=(128, 1, 1), stream=stream,
+                     min_blocks_per_mp=1)
             self.quantize(gu, act8, act_s, meta, True).launch(
                 grid=(pairs, self.units, 1), block=(32, 1, 1), stream=stream
             )
             self.project(
                 act8, act_s, down, down_scale, down, down_scale, first_unit, meta, pair_row, y, True
-            ).launch(grid=(tiles, HIDDEN // 32, 1), block=(128, 1, 1), stream=stream)
+            ).launch(grid=(tiles, HIDDEN // 32, 1), block=(128, 1, 1), stream=stream,
+                     min_blocks_per_mp=1)
             if cutlass.const_expr(live_rows_ptr is None):
                 self.combine(y, weights, slots, pair_pos, out).launch(
                     grid=(rows, HIDDEN // 128, 1), block=(128, 1, 1), stream=stream
