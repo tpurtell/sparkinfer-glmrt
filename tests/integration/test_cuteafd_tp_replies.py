@@ -629,6 +629,10 @@ def test_ergo_reply_timing():
         read_ms = timed(lambda: reader.launch(table, rowmap, ids, weights, scale, out, scalars=[ranks, rows, rows]))
         assert torch.isfinite(out.float()).all()
         result["formats"][format] = {"row_bytes": stride, "write_ms": round(write_ms, 3), "combine_ms": round(read_ms, 3)}
-    with open(target, "w") as handle:
-        json.dump(result, handle, indent=1)
-    print(json.dumps(result))
+    import warnings
+    warnings.warn("reply timing " + json.dumps(result))  # reaches the log of a passing run
+    try:
+        with open(target, "w") as handle:
+            json.dump(result, handle, indent=1)
+    except OSError:
+        pass

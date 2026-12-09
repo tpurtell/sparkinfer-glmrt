@@ -321,7 +321,8 @@ def _routed_reference(parts, scale, ids, gamma, rotated=False):
     return routed.bfloat16()
 
 
-def test_checkpoint_combine(checkpoint):
+@pytest.mark.parametrize("format", ("bf16", "nvfp4", "fp8", "nvfp4r", "i8", "i8r"))
+def test_checkpoint_combine(checkpoint, format):
     device = require_b12x()
     from b12x.integration.cuteafd.ergo_tp import compile_ergo_tp_combine_aot
     read, prefix, x, experts, ids, local, gamma = checkpoint
@@ -330,35 +331,35 @@ def test_checkpoint_combine(checkpoint):
     parts = [_reference(x, local, _weights(read, prefix, experts, start, 672))
              for start in (2752, 3424)]
     mapped = torch.tensor([1, 0], dtype=torch.uint32, device=device)
-    for format in ("bf16", "nvfp4", "fp8", "nvfp4r", "i8", "i8r"):
-        encoded = [_encode(p, format) for p in parts]
-        expected = _routed_reference([_decode(p, format, 8192) for p in encoded], scale, ids, gamma,
-                                     rotated=format == "i8r")
-        data = [p.flip(0).to(device) for p in encoded]
-        table = _rank_regions(data)
-        out = torch.empty_like(expected, device=device)
-        program = compile_ergo_tp_combine_aot(format=format)
-        operands = (ids.to(device=device, dtype=torch.uint32), gamma.to(device), scale.to(device), out)
-        program.launch(table, mapped, *operands, scalars=(2, 2, 2))
-        assert torch.equal(out.cpu(), expected)
-        out.zero_()
-        program.launch(table, mapped, *operands, scalars=(2, 0, 2))
-        assert out.count_nonzero() == 0
-        # Masked expert slots (-1 / 0xFFFFFFFF and >= 256) must be skipped cleanly
-        # without sign-extended out-of-bounds reads into scale.
-        masked_ids = ids.clone()
-        masked_ids[0, 0] = -1
-        masked_ids[1, 7] = 256
-        masked_expected = _routed_reference(
-            [_decode(p, format, 8192) for p in encoded], scale, masked_ids.clamp(0, 255),
-            torch.where((masked_ids >= 0) & (masked_ids < 256), gamma, 0.0), rotated=format == "i8r",
-        )
-        out.zero_()
-        program.launch(
-            table, mapped, masked_ids.to(device=device, dtype=torch.int32).view(torch.uint32),
-            gamma.to(device), scale.to(device), out, scalars=(2, 2, 2),
-        )
-        assert torch.equal(out.cpu(), masked_expected)
+    encoded = [_encode(p, format) for p in parts]
+    expected = _routed_reference([_decode(p, format, 8192) for p in encoded], scale, ids, gamma,
+                                 rotated=format == "i8r")
+    data = [p.flip(0).to(device) for p in encoded]
+    table = _rank_regions(data)
+    out = torch.empty_like(expected, device=device)
+    program = compile_ergo_tp_combine_aot(format=format)
+    operands = (ids.to(device=device, dtype=torch.uint32), gamma.to(device), scale.to(device), out)
+    program.launch(table, mapped, *operands, scalars=(2, 2, 2))
+    difference = (out.cpu().float() - expected.float()).abs()
+    assert torch.equal(out.cpu(), expected), (int((difference > 0).sum()), float(difference.max()))
+    out.zero_()
+    program.launch(table, mapped, *operands, scalars=(2, 0, 2))
+    assert out.count_nonzero() == 0
+    # Masked expert slots (-1 / 0xFFFFFFFF and >= 256) must be skipped cleanly
+    # without sign-extended out-of-bounds reads into scale.
+    masked_ids = ids.clone()
+    masked_ids[0, 0] = -1
+    masked_ids[1, 7] = 256
+    masked_expected = _routed_reference(
+        [_decode(p, format, 8192) for p in encoded], scale, masked_ids.clamp(0, 255),
+        torch.where((masked_ids >= 0) & (masked_ids < 256), gamma, 0.0), rotated=format == "i8r",
+    )
+    out.zero_()
+    program.launch(
+        table, mapped, masked_ids.to(device=device, dtype=torch.int32).view(torch.uint32),
+        gamma.to(device), scale.to(device), out, scalars=(2, 2, 2),
+    )
+    assert torch.equal(out.cpu(), masked_expected)
 
 
 def test_checkpoint_rms_oracle(checkpoint):
