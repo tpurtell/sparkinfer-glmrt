@@ -108,6 +108,63 @@ class _RouterScoresSplitLive:
         self.inner._launch(x, w, logits, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
+class _RouterPartials:
+    """The split-K router projection alone: FP32 partials ``[splits, rows, experts]`` at the start of
+    ``scratch`` (part stride = the ``rows`` launch scalar), the same values ``_RouterScoresSplit``
+    folds. The consumer (cuteafd's fused fold + softmax top-k) folds them in increasing part order
+    and rounds once to BF16, so its logits equal ``FoldScores`` bit for bit."""
+
+    def __init__(self, g):
+        self.scores = _RouterScoresSplit(g)
+
+    def key(self) -> tuple:
+        return ("partials",) + self.scores.key()
+
+    def scratch_bytes(self, rows: int) -> int:
+        return self.scores.scratch_bytes(rows)
+
+    @cute.jit
+    def _launch(self, x: cute.Pointer, w: cute.Pointer, scratch: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        part = cute.make_ptr(Float32, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
+        self.scores.projection(x, w, part, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w: cute.Pointer, scratch: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self._launch(x, w, scratch, rows, stream)
+
+
+class _RouterPartialsLive:
+    def __init__(self, inner: _RouterPartials):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(x, w, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_router_partials(g, *, live_rows: bool = False):
+    """#552 stage 3: ``qwen4moe_router_scores`` without its ``FoldScores`` launch (decode/verify)."""
+    splits = qwen4moe_split_k(g.routed_experts, g.hidden)
+    if splits < 2:
+        raise ValueError("qwen4moe_router_partials needs the split-K router")
+    launch = _RouterPartials(g)
+    program_launch = _RouterPartialsLive(launch) if live_rows else launch
+    io = (Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
+          Operand("w", torch.bfloat16, f"[{g.routed_experts},{g.hidden}]"),
+          Operand("scratch", torch.uint8, "[router_scratch_bytes]", "scratch"))
+    geometry = {"hidden": g.hidden, "experts": g.routed_experts, "top_k": g.top_k, "splits": splits,
+                "partials": "f32[splits,rows,experts] at scratch+0, part stride rows",
+                "fold": "increasing part order in f32, then bf16",
+                **({"live_rows": True} if live_rows else {})}
+    return compile_program(program_launch, name="qwen4moe_router_partials",
+        operands=with_live_rows(io, live_rows), scalars=(Scalar("rows"),),
+        key=launch.key() + (("live_rows",) if live_rows else ()),
+        geometry=geometry, scratch={"scratch": launch.scratch_bytes})
+
+
 def compile_router_scores(g, *, live_rows: bool = False):
     io = (Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
           Operand("w", torch.bfloat16, f"[{g.routed_experts},{g.hidden}]"),
@@ -140,6 +197,7 @@ def program_inventory(*, include_bms: bool = False, include_rht128: bool = False
     for stem in ("hc_pre", "hc_post_pre", "hc_post", "head", "mtp_feedback", "shared", "add"):
         add(stem, 4096, getattr(qwen4, f"compile_qwen4_{stem}_aot"))
     add("router_scores", 4096, compile_router_scores)
+    add("router_partials", 4096, compile_router_partials)
     add("ple_fp8", 4096, qwen4.compile_qwen4_ple_aot, fp8=True)
     add("index_expand", 4096, attention.compile_qwen4_index_expand_aot)
     for cap in CAPACITIES:
