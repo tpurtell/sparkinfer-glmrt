@@ -10,7 +10,8 @@ from cutlass import Float32, Int32, Int64
 import torch
 
 from . import gqa_bms_seal, qwen4, qwen4_attention as attention, qwen4_gdn as gdn, qwen4_rht128 as rht128
-from ._common import QWEN4_MOE, Operand, Scalar, compile_program
+from ._common import QWEN4_MOE, Operand, Scalar, compile_program, qwen4moe_decode_tiles, qwen4moe_split_k
+from . import _qwen4moe_splitk as splitk
 from ._live_rows import exit_thread, load_live_rows, with_live_rows
 
 CAPACITIES = (64, 128, 4096)
@@ -66,17 +67,67 @@ class _RouterScoresLive:
         self.inner._launch(x, w, logits, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
+class _RouterScoresSplit:
+    """Fixed split-K router (``_qwen4moe_splitk``): FP32 partials in ``scratch``, folded to
+    ``f32(bf16(sum))`` -- the same BF16-before-softmax ABI as ``_RouterScores``."""
+
+    def __init__(self, g):
+        self.g = g
+        self.splits = qwen4moe_split_k(g.routed_experts, g.hidden)
+        # The router shares the 256-row HC final-mixer decode tiles.
+        self.projection = splitk.SplitKBf16Projection(g.routed_experts, g.hidden, self.splits,
+                                                      qwen4moe_decode_tiles(g.routed_experts, g.hc_width))
+        self.fold = splitk.FoldScores(g.routed_experts, self.splits)
+
+    def key(self) -> tuple:
+        return (self.g,) + self.projection.key()
+
+    def scratch_bytes(self, rows: int) -> int:
+        return splitk.partial_bytes(self.g.routed_experts, self.splits, rows)
+
+    @cute.jit
+    def _launch(self, x: cute.Pointer, w: cute.Pointer, logits: cute.Pointer, scratch: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        part = cute.make_ptr(Float32, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
+        self.projection(x, w, part, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.fold._launch(part, logits, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w: cute.Pointer, logits: cute.Pointer, scratch: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self._launch(x, w, logits, scratch, rows, stream)
+
+
+class _RouterScoresSplitLive:
+    def __init__(self, inner: _RouterScoresSplit):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w: cute.Pointer, logits: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(x, w, logits, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
 def compile_router_scores(g, *, live_rows: bool = False):
+    io = (Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
+          Operand("w", torch.bfloat16, f"[{g.routed_experts},{g.hidden}]"),
+          Operand("logits", torch.float32, f"[rows,{g.routed_experts}]", "out"))
+    geometry = {"hidden": g.hidden, "experts": g.routed_experts, "top_k": g.top_k,
+                "logits_rounding": "bf16_before_fp32_softmax", **({"live_rows": True} if live_rows else {})}
+    if qwen4moe_split_k(g.routed_experts, g.hidden) > 1:
+        launch = _RouterScoresSplit(g)
+        program_launch = _RouterScoresSplitLive(launch) if live_rows else launch
+        return compile_program(program_launch, name="qwen4moe_router_scores",
+            operands=with_live_rows(io + (Operand("scratch", torch.uint8, "[router_scratch_bytes]", "scratch"),),
+                                    live_rows),
+            scalars=(Scalar("rows"),), key=launch.key() + (("live_rows",) if live_rows else ()),
+            geometry={**geometry, "splits": launch.splits}, scratch={"scratch": launch.scratch_bytes})
     launch = _RouterScores(g)
     program_launch = _RouterScoresLive(launch) if live_rows else launch
     return compile_program(program_launch, name="qwen4moe_router_scores",
-        operands=with_live_rows((Operand("x", torch.bfloat16, f"[rows,{g.hidden}]"),
-                  Operand("w", torch.bfloat16, f"[{g.routed_experts},{g.hidden}]"),
-                  Operand("logits", torch.float32, f"[rows,{g.routed_experts}]", "out")), live_rows),
+        operands=with_live_rows(io, live_rows),
         scalars=(Scalar("rows"),), key=(g,) + (("live_rows",) if live_rows else ()),
-        geometry={"hidden": g.hidden, "experts": g.routed_experts, "top_k": g.top_k,
-                  "logits_rounding": "bf16_before_fp32_softmax",
-                  **({"live_rows": True} if live_rows else {})})
+        geometry=geometry)
 
 
 def program_inventory(*, include_bms: bool = False, include_rht128: bool = False):

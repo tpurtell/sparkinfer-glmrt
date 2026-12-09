@@ -138,9 +138,9 @@ class FoldHcGate(_Fold):
     for the low-rank columns and ``inject_s = bf16(2 * bf16(sigmoid(bf16(d / streams))))``
     (``Qwen4HcGate`` on the folded ``d``)."""
 
-    def __init__(self, lowrank: int, streams: int, splits: int):
-        self.lowrank, self.streams = int(lowrank), int(streams)
-        super().__init__(self.lowrank + self.streams, splits)
+    def __init__(self, lowrank: int, streams: int, splits: int, inject: bool = True):
+        self.lowrank, self.streams, self.inject = int(lowrank), int(streams), bool(inject)
+        super().__init__(self.lowrank + (self.streams if self.inject else 0), splits)
 
     @cute.jit
     def _launch(self, partial: cute.Pointer, a: cute.Pointer, inject: cute.Pointer, rows: Int32,
@@ -166,9 +166,10 @@ class FoldHcGate(_Fold):
                 a_t = cute.make_tensor(a, cute.make_layout((Int64(rows) * Int64(self.lowrank),)))
                 a_t[row * Int64(self.lowrank) + col] = _silu(_bf16(d * scale)).to(BFloat16)
             else:
-                e = _bf16(_sigmoid(_bf16(d * scale)))
-                inj = cute.make_tensor(inject, cute.make_layout((Int64(rows) * Int64(self.streams),)))
-                inj[row * Int64(self.streams) + col - Int64(self.lowrank)] = (Float32(2.0) * e).to(BFloat16)
+                if cutlass.const_expr(self.inject):
+                    e = _bf16(_sigmoid(_bf16(d * scale)))
+                    inj = cute.make_tensor(inject, cute.make_layout((Int64(rows) * Int64(self.streams),)))
+                    inj[row * Int64(self.streams) + col - Int64(self.lowrank)] = (Float32(2.0) * e).to(BFloat16)
 
 
 class FoldSwiGLU(_Fold):

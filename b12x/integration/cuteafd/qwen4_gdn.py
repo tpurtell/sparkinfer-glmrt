@@ -67,7 +67,8 @@ from cutlass import Float32, Int32, Int64
 from ._fp8_weights import FP8_DECODE_ROWS, Fp8Projection, check_w8_mode, fp8_only_operands, fp8_operands, projection, \
     w8_scalars
 from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, Qwen4MoeGeometry, QwenHybridGeometry, Scalar, compile_program, qwen_core_name, \
-    qwen4moe_decode_tiles
+    qwen4moe_decode_tiles, qwen4moe_split_k
+from . import _qwen4moe_splitk as splitk
 from ._glm_kernels import glm_projection
 from ._glmf_kernels import GlmfKdaConvState
 from ._live_rows import with_live_rows
@@ -226,11 +227,20 @@ class _Gdn:
         self.fp8 = bool(fp8)
         # w8 ("decode" / "prefill"): FP8-only projections (no BF16 weight operands).
         self.w8 = w8
+        self.o_splits = qwen4moe_split_k(g.hidden, v) if fixed and w8 is None and not self.fp8 else 1
         if w8 is None:
             self.in_proj = projection(p, g.hidden, self.fp8, fixed_bf16=fixed,
                                       fixed_tiles=qwen4moe_decode_tiles(p, g.hidden) if fixed else ())
-            self.o_proj = projection(g.hidden, v, self.fp8, fixed_bf16=fixed,
-                                     fixed_tiles=qwen4moe_decode_tiles(g.hidden, v) if fixed else ())
+            if self.o_splits > 1:
+                # Fixed K partition. The partials reuse the projection/conv/o regions, dead once y is
+                # written: S * H * 4 bytes a row against the (P + C + V) * 2 before y.
+                if self.o_splits * g.hidden * 4 > (p + c + v) * 2:
+                    raise ValueError("GDN o_proj partials do not fit the scratch before y")
+                self.o_proj = splitk.SplitKBf16Projection(g.hidden, v, self.o_splits, qwen4moe_decode_tiles(g.hidden, v))
+                self.o_fold = splitk.FoldBf16(g.hidden, self.o_splits)
+            else:
+                self.o_proj = projection(g.hidden, v, self.fp8, fixed_bf16=fixed,
+                                         fixed_tiles=qwen4moe_decode_tiles(g.hidden, v) if fixed else ())
         else:
             rows = int(max_rows) if prefill else None
             # The block-FP8 (W8A8) GEMM wants whole 128-row blocks; P = 16480 is not.
@@ -291,7 +301,13 @@ class _Gdn:
         self.in_proj(x, w_in, w_in_fp8, w_in_scale, proj, rows, stream, live_rows_ptr=live_rows_ptr)
         self.core(conv_w, a_log, dt_bias, norm_w, conv_state, state, slots, seq_first, replay, scratch, rows, spec,
                   stream, live_rows_ptr=live_rows_ptr)
-        self.o_proj(_ptr(bf16, y_off), w_out, w_out_fp8, w_out_scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
+        if cutlass.const_expr(self.o_splits > 1):
+            part = _ptr(cutlass.Float32, base)
+            self.o_proj(_ptr(bf16, y_off), w_out, part, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.o_fold._launch(part, out, rows, stream, live_rows_ptr=live_rows_ptr)
+        else:
+            self.o_proj(_ptr(bf16, y_off), w_out, w_out_fp8, w_out_scale, out, rows, stream,
+                        live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def core(self, conv_w: cute.Pointer, a_log: cute.Pointer, dt_bias: cute.Pointer, norm_w: cute.Pointer,
