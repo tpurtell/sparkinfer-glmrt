@@ -475,11 +475,14 @@ class _KdaChunked:
     """One sequence's KDA recurrence through b12x's chunked delta-rule
     prefill (prologue, then prepare + recurrence per window of tiles on one
     stream), over the same q|k|v, gate, beta, state and output buffers as
-    ``GlmfKdaRecurrent``. Beta is ``bf16(sigmoid(b))``, matching the recurrent
-    decode/verify path and the reference. A BF16 state (``state_dtype``) is loaded into FP32 and
+    ``GlmfKdaRecurrent``. Beta follows ``kda_layout(g)["round_recurrent_beta"]``
+    (``bf16(sigmoid(b))`` for ``GLMFGeometry``, FP32 ``sigmoid(b)`` for
+    ``KDAGeometry``), matching the recurrent decode/verify path and the
+    reference. A BF16 state (``state_dtype``) is loaded into FP32 and
     rounded where each window stores it (``round_tiles``: after every 16-row tile)."""
 
-    def __init__(self, g: GLMFGeometry, max_rows: int, state_dtype=Float32, round_tiles: bool = False):
+    def __init__(self, g: GLMFGeometry, max_rows: int, state_dtype=Float32, round_tiles: bool = False,
+                 round_beta: bool | None = None):
         from b12x.sequence._shared.delta_prefill import _cute_kernels as dk
         from b12x.sequence._shared.delta_prefill.contract import materialize_layout
         from b12x.sequence._shared.delta_prefill.workspace import default_window_tiles
@@ -494,6 +497,7 @@ class _KdaChunked:
         self.layout, self.heads, self.d = layout, heads, d
         self.tiles_per_window = layout.window_tiles
         self.lower_bound = float(g.gate_lower_bound)
+        self.round_beta = bool(kda_layout(g)["round_recurrent_beta"] if round_beta is None else round_beta)
         self.meta = _SequenceMeta()
         self.prologue = dk._PrologueKernel(
             max_seqs=1, tiles_capacity=caps.tiles_capacity, window_tiles=layout.window_tiles,
@@ -501,7 +505,7 @@ class _KdaChunked:
         self.prepare = dk._PrepareKernel(
             heads=heads, key_heads=heads, is_gdn=False, tiles_capacity=caps.tiles_capacity,
             window_tiles=layout.window_tiles, qk_l2norm=True, a_log_type=cutlass.Float32,
-            dt_bias_type=cutlass.Float32, round_beta=True)
+            dt_bias_type=cutlass.Float32, round_beta=self.round_beta)
         self.recurrence = dk._RecurrenceKernel(
             heads=heads, tiles_capacity=caps.tiles_capacity, window_tiles=layout.window_tiles,
             rows=layout.recurrence_rows, v_split=64, k_split=1, stages=3, checkpoint_export=False,
@@ -511,7 +515,8 @@ class _KdaChunked:
 
     def key(self) -> tuple:
         lay = self.layout
-        return (lay.window_tiles, lay.max_windows, lay.recurrence_rows, lay.v_split, lay.k_split, lay.stages)
+        base = (lay.window_tiles, lay.max_windows, lay.recurrence_rows, lay.v_split, lay.k_split, lay.stages)
+        return base if self.round_beta else base + (("round_beta", False),)
 
     @cute.jit
     def __call__(self, qkv: cute.Pointer, g_raw: cute.Pointer, b_raw: cute.Pointer, a_log: cute.Pointer,
@@ -651,10 +656,11 @@ class _Kda:
         # The recurrence's CTAs per head block, a step's sequences shared among them: likewise only past 1.
         self.seq_ctas = int(seq_ctas)
         self.seq_key = () if self.seq_ctas == 1 else (("seq_ctas", self.seq_ctas),)
-        self.chunked = _KdaChunked(g, max_rows, state, round_tiles) if structure > CHUNKED_MIN_ROWS else None
+        layout = kda_layout(g)
+        self.chunked = (_KdaChunked(g, max_rows, state, round_tiles, round_beta=layout["round_recurrent_beta"])
+                        if structure > CHUNKED_MIN_ROWS else None)
         d, p = g.kda_width, g.kda_in_width
         self.d, self.p = d, p
-        layout = kda_layout(g)
         self.full_rank_gate = layout["full_rank_gate"]
         self.fg_stride = layout["fg_stride"]
         self.gate_offset, self.gate_stride = layout["gate_offset"], layout["gate_stride"]

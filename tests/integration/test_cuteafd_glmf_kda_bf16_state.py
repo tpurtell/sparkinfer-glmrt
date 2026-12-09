@@ -270,15 +270,25 @@ def test_kda_s16_prefill_past_a_window_and_per_tile():
         assert _rel(out16, out32) < 2e-2 and _rel(s16, s32) < 2e-2
 
 
+@pytest.mark.parametrize("geometry_kind", ["glmf", "kda"])
 @pytest.mark.parametrize("rows", [65, 128])
-def test_chunked_beta_matches_bf16_decode_reference(rows):
-    from b12x.integration.cuteafd import KDAGeometry
+def test_chunked_beta_matches_geometry_beta_policy(geometry_kind, rows):
+    from dataclasses import replace
+    from b12x.integration.cuteafd import GLM53_FLASH, KDAGeometry
     from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
     from b12x.integration.cuteafd.glmf import _KdaChunked
     from b12x.sequence._shared.delta_prefill.workspace import WorkspaceRecord as REC
 
-    g = KDAGeometry(hidden=7168, kda_heads=8)
+    g = (replace(GLM53_FLASH, kda_heads=8) if geometry_kind == "glmf"
+         else KDAGeometry(hidden=7168, kda_heads=8))
     core = _KdaChunked(g, rows)
+    expect_round = geometry_kind == "glmf"
+    assert core.round_beta is expect_round
+    assert core.prepare.round_beta is expect_round
+    if expect_round:
+        assert len(core.key()) == 6
+    else:
+        assert core.key()[-1] == ("round_beta", False)
     h, d = g.kda_heads, g.kda_width
 
     class Chunked:
@@ -300,7 +310,7 @@ def test_chunked_beta_matches_bf16_decode_reference(rows):
                   Operand("slots", torch.int32, "[rows]"),
                   Operand("out", torch.bfloat16, f"[rows,{d}]", "out"),
                   Operand("scratch", torch.uint8, "[scratch_bytes]", "scratch")),
-        scalars=(Scalar("live"),), key=(rows,))
+        scalars=(Scalar("live"),), key=(geometry_kind, rows, core.key()))
     gen = torch.Generator(device="cuda").manual_seed(801 + rows)
     qkv = torch.randn(rows, 3 * d, generator=gen, device="cuda").bfloat16()
     gate = torch.full((rows, d), -2.0, dtype=torch.bfloat16, device="cuda")
@@ -319,8 +329,13 @@ def test_chunked_beta_matches_bf16_decode_reference(rows):
     records = ws[:tiles * h * REC.BYTES].view(tiles, h, REC.BYTES)
     actual = records[..., REC.BETA:REC.BETA + 64].contiguous().view(torch.float32)
     actual = actual.permute(0, 2, 1).reshape(-1, h)[:rows]
-    expected = torch.sigmoid(beta.float()).bfloat16().float()
-    assert torch.equal(actual, expected)
+    expected_fp32 = torch.sigmoid(beta.float())
+    expected_bf16 = expected_fp32.bfloat16().float()
+    if expect_round:
+        assert torch.equal(actual, expected_bf16)
+    else:
+        assert float((actual - expected_fp32).abs().max()) < 1e-6
+        assert not torch.equal(actual, expected_bf16)
     assert torch.isfinite(out).all() and torch.isfinite(state).all()
 
 

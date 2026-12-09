@@ -183,7 +183,20 @@ def test_chunked_kda_rounds_beta_without_changing_other_prepare_callers():
     chunked = next(n for n in integration.body if isinstance(n, ast.ClassDef) and n.name == "_KdaChunked")
     call = next(n for n in ast.walk(chunked) if isinstance(n, ast.Call)
                 and ast.unparse(n.func) == "dk._PrepareKernel")
-    assert ast.literal_eval(next(k.value for k in call.keywords if k.arg == "round_beta")) is True
+    assert ast.unparse(next(k.value for k in call.keywords if k.arg == "round_beta")) == "self.round_beta"
+    # _KdaChunked defaults round_beta from kda_layout(g)["round_recurrent_beta"] (True for GLMFGeometry,
+    # False for KDAGeometry), and _Kda threads that same flag to both _KdaChunked and GlmfKdaRecurrent.
+    chunked_init = next(n for n in chunked.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+    assert 'kda_layout(g)[\'round_recurrent_beta\']' in ast.unparse(chunked_init)
+    chunked_key = next(n for n in chunked.body if isinstance(n, ast.FunctionDef) and n.name == "key")
+    assert "('round_beta', False)" in ast.unparse(chunked_key)
+    kda_cls = next(n for n in integration.body if isinstance(n, ast.ClassDef) and n.name == "_Kda")
+    for callee in ("_KdaChunked", "GlmfKdaRecurrent"):
+        kda_call = next(n for n in ast.walk(kda_cls) if isinstance(n, ast.Call)
+                        and ast.unparse(n.func) == callee)
+        assert ast.unparse(next(k.value for k in kda_call.keywords if k.arg == "round_beta")) == (
+            "layout['round_recurrent_beta']"
+        )
     # GDN already rounds beta, and the standalone KDA API retains its original policy.
     for path in (source, ROOT / "b12x/integration/cuteafd/qwen4_gdn.py"):
         for call in ast.walk(ast.parse(path.read_text())):
