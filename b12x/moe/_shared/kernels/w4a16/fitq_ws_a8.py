@@ -545,24 +545,20 @@ def fitq_ws_a8_prerotate_default(
 
 @cute.jit
 def _round_fp12x2(word: Uint32):
-    """Round two FP16 significands to six fraction bits; saturate finite overflow."""
-    # Add half-ulp minus one plus the retained parity bit for nearest-even.
-    # Separating sign bits prevents carry across half words for finite inputs.
+    """Round finite FP16 values to nearest even E5M6, saturating finite overflow."""
     mag = word & Uint32(0x7fff7fff)
+    # Separate sign bits give each nonnegative half an independent guard bit.
     rounded = mag + Uint32(0x00070007) + ((mag >> Uint32(4)) & Uint32(0x00010001))
-    # vmin2 operates independently on the two unsigned 16-bit halves.
-    capped = _clamp_fp12_finite(rounded)
-    return (word & Uint32(0x80008000)) | (capped & Uint32(0x7ff07ff0))
-
-
-@dsl_user_op
-def _clamp_fp12_finite(word: Uint32, *, loc=None, ip=None) -> Uint32:
-    return Uint32(llvm.inline_asm(
-        T.i32(), [word.ir_value(loc=loc, ip=ip)],
-        "min.u16x2 $0, $1, 0x7bf07bf0;", "=r,r",
-        has_side_effects=False, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc, ip=ip,
-    ))
+    exponent = mag & Uint32(0x7c007c00)
+    special = (exponent + Uint32(0x04000400)) & Uint32(0x80008000)
+    rounded_special = ((rounded & Uint32(0x7c007c00)) + Uint32(0x04000400)) & Uint32(0x80008000)
+    finite_overflow = (rounded_special & ~special) >> Uint32(11)
+    finite = (rounded - finite_overflow) & Uint32(0x7ff07ff0)
+    # A nonzero fraction makes the high bit of (fraction + 1023) set.
+    quiet = (((mag & Uint32(0x03ff03ff)) + Uint32(0x03ff03ff)) & Uint32(0x04000400)) >> Uint32(1)
+    special_mask = special | (special - (special >> Uint32(15)))
+    return ((word & Uint32(0x80008000)) | (finite & ~special_mask)
+            | ((Uint32(0x7c007c00) | quiet) & special_mask))
 
 
 @cute.jit
