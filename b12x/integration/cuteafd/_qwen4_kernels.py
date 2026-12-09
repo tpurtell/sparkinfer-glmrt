@@ -180,6 +180,76 @@ class Qwen4HcNorm:
             _store8(n_row + Int64(s * h * 2), values, s * VEC)
 
 
+class Qwen4AddPostNorm:
+    """``Qwen4Add`` then ``Qwen4HcNorm(post=True)`` in one launch (#552 stage 3): ``delta = bf16(a + b)``
+    (stored), ``S_s = bf16(S_s + bf16(delta * inject_s))`` into ``residual_out``, ``normed = hc_norm(S)``.
+    Same row-thread layout and arithmetic as the two kernels, so every output matches them bit for bit.
+    """
+
+    def __init__(self, hidden: int, streams: int, eps: float):
+        self.hidden, self.streams, self.eps = int(hidden), int(streams), float(eps)
+        self.threads = _row_threads(self.hidden)
+        self.warps = self.threads // 32
+
+    @cute.jit
+    def _launch(self, a: cute.Pointer, b: cute.Pointer, residual: cute.Pointer, inject: cute.Pointer,
+                weight: cute.Pointer, delta: cute.Pointer, residual_out: cute.Pointer, normed: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(a, b, residual, inject, weight, delta, residual_out, normed).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(a, b, residual, inject, weight, delta, residual_out, normed, rows, live_rows_ptr).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(self, a: cute.Pointer, b: cute.Pointer, residual: cute.Pointer, inject: cute.Pointer,
+               weight: cute.Pointer, delta: cute.Pointer, residual_out: cute.Pointer, normed: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+        h, n = self.hidden, self.streams
+        row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
+        tidx = Int64(cute.arch.thread_idx()[0])
+        smem = cutlass_utils.SmemAllocator()
+        storage = smem.allocate(_reduction_storage(n, self.warps))
+        sums = storage.sums.get_tensor(cute.make_layout((n, self.warps), stride=(self.warps, 1)))
+        at = row * Int64(h * 2) + tidx * Int64(16)
+        d = cute.make_rmem_tensor(cute.make_layout((VEC,), stride=(1,)), Float32)
+        e = cute.make_rmem_tensor(cute.make_layout((VEC,), stride=(1,)), Float32)
+        _load8(Int64(a.toint()) + at, d, 0)
+        _load8(Int64(b.toint()) + at, e, 0)
+        for k in cutlass.range_constexpr(VEC):
+            d[k] = _bf16(d[k] + e[k])
+        _store8(Int64(delta.toint()) + at, d, 0)
+        s_row = Int64(residual.toint()) + row * Int64(n * h * 2) + tidx * Int64(16)
+        values = cute.make_rmem_tensor(cute.make_layout((n * VEC,), stride=(1,)), Float32)
+        for s in cutlass.range_constexpr(n):
+            _load8(s_row + Int64(s * h * 2), values, s * VEC)
+        inj = _row_scalars(inject, row, n)
+        for s in cutlass.range_constexpr(n):
+            w = Float32(inj[s])
+            for k in cutlass.range_constexpr(VEC):
+                values[s * VEC + k] = _bf16(values[s * VEC + k] + _bf16(d[k] * w))
+        o_row = Int64(residual_out.toint()) + row * Int64(n * h * 2) + tidx * Int64(16)
+        for s in cutlass.range_constexpr(n):
+            _store8(o_row + Int64(s * h * 2), values, s * VEC)
+        wv = cute.make_rmem_tensor(cute.make_layout((n * VEC,), stride=(1,)), Float32)
+        for s in cutlass.range_constexpr(n):
+            _load8(Int64(weight.toint()) + Int64(s * h * 2) + tidx * Int64(16), wv, s * VEC)
+        n_row = Int64(normed.toint()) + row * Int64(n * h * 2) + tidx * Int64(16)
+        for s in cutlass.range_constexpr(n):
+            square = Float32(0.0)
+            for k in cutlass.range_constexpr(VEC):
+                square = square + values[s * VEC + k] * values[s * VEC + k]
+            total = _block_sum(square, sums, Int32(s), self.warps)
+            inv = _rsqrt(total / Float32(h) + Float32(self.eps))
+            for k in cutlass.range_constexpr(VEC):
+                values[s * VEC + k] = values[s * VEC + k] * inv * (Float32(1.0) + wv[s * VEC + k])
+            _store8(n_row + Int64(s * h * 2), values, s * VEC)
+
+
 class Qwen4MtpNorm:
     """MTP feedback norms (``residual_linear_shared``, vLLM ``Qwen4ExpMultiTokenPredictor``):
     ``nh = bf16(h * rsqrt(mean(h^2) + eps) * (1 + wh))`` over ALL ``streams * hidden``
