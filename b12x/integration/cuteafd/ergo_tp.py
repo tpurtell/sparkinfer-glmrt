@@ -39,6 +39,7 @@ from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _bf16, _warp_sum
 from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from ._tp_partials import PartialReader, _ue8m0_scale
+from b12x.moe._shared.kernels.w4a16.expert_partial import INTEGER_FORMATS
 from .pointwise import _add, _mul, _sqrt_rn, _view
 
 
@@ -117,7 +118,7 @@ def _ld_global_nc_f32_l2hint(base_ptr: Int64, cache_policy: Uint64, *, loc=None,
 
 
 class ErgoTpCombine(PartialReader):
-    reads_rotated = True
+    reads_integer = True
 
     def __init__(self, width, topk, format):
         if width != 8192:
@@ -125,9 +126,10 @@ class ErgoTpCombine(PartialReader):
         super().__init__(width, topk, format)
         # Match each format's per-pass width to a single 16-byte (v4.u32) global load.
         # "nvfp4r" (row-scaled NVFP4, expert_partial.py) reads like "nvfp4" plus one row scale.
-        # "i8r" (rotated K1 i8, expert_partial.py) is summed a 128-column block per warp
-        # (_sum_rotated); after that it is a BF16 row like any other.
-        self.elems_per_pass = 8 if self.format in ("bf16", "i8r") else (16 if self.format == "fp8" else 32)
+        # "i8" and "i8r" (K1 i8, rotated or not; expert_partial.py) are summed a 128-column
+        # block per warp (_sum_integer); after that the row is BF16 like any other.
+        self.integer = self.format in INTEGER_FORMATS
+        self.elems_per_pass = 8 if self.format == "bf16" or self.integer else (16 if self.format == "fp8" else 32)
         self.passes = self.width // (256 * self.elems_per_pass)
 
     def _storage(self):
@@ -193,12 +195,12 @@ class ErgoTpCombine(PartialReader):
             summed[off + 2 * k + 1] = _add(summed[off + 2 * k + 1], _mul(_bf16_hi(bwords[k]), sc))
 
     @cute.jit
-    def _sum_rotated(self, vals_smem: Int32, ptrs, regions, ranks: Int32, row_off: Int64,
+    def _sum_integer(self, vals_smem: Int32, ptrs, regions, ranks: Int32, row_off: Int64,
                      thread: Int32, policy: Uint64):
-        """The BF16 rank sum of one "i8r" row, into vals_smem.
+        """The BF16 rank sum of one "i8" / "i8r" row, into vals_smem.
 
         Warp w owns the 128-column blocks w, w + 8, ...; lane l holds columns 4 l .. 4 l + 3
-        of the block (RHT layout "contig4"). The ranks are summed in the rotated basis and
+        of the block (RHT layout "contig4"). "i8r" ranks are summed in the rotated basis and
         the inverse rotation is applied once, before the BF16 round.
         """
         warp, lane = thread // Int32(32), thread % Int32(32)
@@ -219,9 +221,10 @@ class ErgoTpCombine(PartialReader):
                 summed[1] = _add(summed[1], _mul(_bf16_hi(b0), scale))
                 summed[2] = _add(summed[2], _mul(_bf16_lo(b1), scale))
                 summed[3] = _add(summed[3], _mul(_bf16_hi(b1), scale))
-            m = cute.make_rmem_tensor((4,), Float32)
-            rht128_hash_multipliers(m, Int32(p * 8) + warp, lane, "contig4")
-            rht128_warp_inverse(summed, m, lane)
+            if const_expr(self.format == "i8r"):
+                m = cute.make_rmem_tensor((4,), Float32)
+                rht128_hash_multipliers(m, Int32(p * 8) + warp, lane, "contig4")
+                rht128_warp_inverse(summed, m, lane)
             st_shared_v2_u32(vals_smem + Int32(col0) * Int32(2),
                              pack_f32x2_to_bfloat2(summed[0], summed[1]),
                              pack_f32x2_to_bfloat2(summed[2], summed[3]))
@@ -292,9 +295,9 @@ class ErgoTpCombine(PartialReader):
                 # which sign-extends when widened to Int64). They have no scale row.
                 if expert >= Int64(0) and expert < Int64(256):
                     row_off = (region * Int64(self.topk) + Int64(route)) * stride_bytes
-                    if const_expr(self.format == "i8r"):
-                        self._sum_rotated(vals_smem, ptrs, regions, ranks, row_off, thread, policy)
-                    for p in cutlass.range_constexpr(0 if self.format == "i8r" else passes):
+                    if const_expr(self.integer):
+                        self._sum_integer(vals_smem, ptrs, regions, ranks, row_off, thread, policy)
+                    for p in cutlass.range_constexpr(0 if self.integer else passes):
                         col0 = Int64(p * 256 * ep) + Int64(thread) * Int64(ep)
                         summed = cute.make_rmem_tensor((ep,), Float32)
                         summed.fill(0.0)
@@ -418,9 +421,9 @@ class _ErgoTpCombineLive(ErgoTpCombine):
                 expert = Int64(ids[slot])
                 if expert >= Int64(0) and expert < Int64(256):
                     row_off = (region * Int64(self.topk) + Int64(route)) * stride_bytes
-                    if const_expr(self.format == "i8r"):
-                        self._sum_rotated(vals_smem, ptrs, regions, ranks, row_off, thread, policy)
-                    for p in cutlass.range_constexpr(0 if self.format == "i8r" else passes):
+                    if const_expr(self.integer):
+                        self._sum_integer(vals_smem, ptrs, regions, ranks, row_off, thread, policy)
+                    for p in cutlass.range_constexpr(0 if self.integer else passes):
                         col0 = Int64(p * 256 * ep) + Int64(thread) * Int64(ep)
                         summed = cute.make_rmem_tensor((ep,), Float32)
                         summed.fill(0.0)
