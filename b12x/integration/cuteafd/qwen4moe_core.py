@@ -1,4 +1,9 @@
-"""Native BF16 nonexpert program inventory for Qwen4-35B-A3B-FP8."""
+"""Native nonexpert program inventory for Qwen4-35B-A3B-FP8.
+
+The checkpoint keeps every nonexpert module BF16 (``modules_to_not_convert``); the
+``*_w8*`` and ``head_fp8`` programs take E4M3 copies a serve configuration makes at
+load instead (GDN in/out, attention in/o projections and the LM head, each
+selectable): ``FP8_CORE_STEMS``."""
 
 from dataclasses import replace
 from functools import partial
@@ -19,6 +24,10 @@ BMS_KV_SUFFIXES = {"i8:i4m": "_kv_i8_i4m", "i4m": "_kv_i4m"}
 RHT_BMS_KV_SUFFIXES = {"i8:i4mr": "_kv_i8_i4mr", "i4mr": "_kv_i4mr"}
 ALL_KV_SUFFIXES = {**KV_SUFFIXES, **BMS_KV_SUFFIXES, **RHT_BMS_KV_SUFFIXES}
 MAX_CONTEXT = 1_048_576
+# FP8-only projection programs per capacity (stem -> compile options) and the FP8 head.
+GDN_W8_PARTS = {"gdn_w8": "both", "gdn_w8in": "in", "gdn_w8out": "out"}
+ATTN_W8_STEMS = ("attn_projection_w8", "attn_o_w8")
+FP8_CORE_STEMS = (*GDN_W8_PARTS, *ATTN_W8_STEMS)
 
 
 class _RouterScores:
@@ -90,6 +99,7 @@ def program_inventory(*, include_bms: bool = False, include_rht128: bool = False
         add(stem, 4096, getattr(qwen4, f"compile_qwen4_{stem}_aot"))
     add("router_scores", 4096, compile_router_scores)
     add("ple_fp8", 4096, qwen4.compile_qwen4_ple_aot, fp8=True)
+    add("head_fp8", 64, qwen4.compile_qwen4_head_fp8_aot)
     add("index_expand", 4096, attention.compile_qwen4_index_expand_aot)
     for cap in CAPACITIES:
         decode = cap <= 128
@@ -101,6 +111,12 @@ def program_inventory(*, include_bms: bool = False, include_rht128: bool = False
         add(f"attn_projection_m{cap}", cap, attention.compile_qwen4_attn_projection_aot, max_rows=cap)
         add(f"attn_o_m{cap}", cap, attention.compile_qwen4_attn_o_aot, max_rows=cap)
         add(f"index_topk_m{cap}", cap, attention.compile_qwen4_index_topk_aot, max_rows=cap, max_context=MAX_CONTEXT)
+        mode = "decode" if decode else "prefill"
+        for stem, parts in GDN_W8_PARTS.items():
+            add(f"{stem}_m{cap}", cap, gdn.compile_qwen4_gdn_aot, max_rows=cap, fp8_only=mode, fp8_parts=parts)
+        add(f"attn_projection_w8_m{cap}", cap, attention.compile_qwen4_attn_projection_aot, max_rows=cap,
+            fp8_only=mode)
+        add(f"attn_o_w8_m{cap}", cap, attention.compile_qwen4_attn_o_aot, max_rows=cap, fp8_only=mode)
         for fmt, tag in KV_SUFFIXES.items():
             if not decode:
                 add(f"attn_post{tag}", cap, attention.compile_qwen4_attn_post_aot, max_rows=cap, kv_format=fmt)

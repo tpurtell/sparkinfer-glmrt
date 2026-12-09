@@ -332,10 +332,8 @@ def compile_qwen4_head_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, live_rows: b
 def compile_qwen4_head_fp8_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: int | None = None,
                                live_rows: bool = False) -> AotProgram:
     """FP32 logits of up to ``max_rows`` rows (default 64) over an E4M3 copy of ``lm_head``
-    with per-row x 128-K scales (the MTP drafts' head; the target keeps the BF16 head):
+    with per-row x 128-K scales (the head made at load when the BF16 checkpoint head is held as E4M3):
     x bf16 [rows,H], w_fp8 [V,H], scale f32 [V,H/128], logits f32 [rows,V]."""
-    if isinstance(g, Qwen4MoeGeometry):
-        raise ValueError("this optional Flash Next representation has no Qwen4 MoE export")
     from ._fp8_weights import FP8_DECODE_ROWS
     from .glmf import _HeadFp8, _HeadFp8Live
 
