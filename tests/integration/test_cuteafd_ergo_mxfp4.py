@@ -328,7 +328,7 @@ def test_checkpoint_combine(checkpoint):
     parts = [_reference(x, local, _weights(read, prefix, experts, start, 672))
              for start in (2752, 3424)]
     mapped = torch.tensor([1, 0], dtype=torch.uint32, device=device)
-    for format in ("bf16", "nvfp4", "fp8"):
+    for format in ("bf16", "nvfp4", "fp8", "nvfp4r"):
         encoded = [_encode(p, format) for p in parts]
         expected = _routed_reference([_decode(p, format, 8192) for p in encoded], scale, ids, gamma)
         data = [p.flip(0).to(device) for p in encoded]
@@ -364,7 +364,7 @@ def test_checkpoint_rms_oracle(checkpoint):
     parts = [_reference(x, local, _weights(read, prefix, experts, start, 672))
              for start in (2752, 3424)]
     scale = read(prefix + "expert_output_norm.scale")
-    for format in ("bf16", "nvfp4", "fp8"):
+    for format in ("bf16", "nvfp4", "fp8", "nvfp4r"):
         wire = [_decode(_encode(p, format), format, 8192) for p in parts]
         summed = (wire[0] + wire[1]).bfloat16().float()
         normalized = torch.nn.functional.rms_norm(summed, (8192,), eps=1e-12)

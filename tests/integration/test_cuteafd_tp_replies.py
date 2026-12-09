@@ -10,15 +10,32 @@ from .test_cuteafd_muse import _canonical_norm
 
 ROWS = (1, 8, 16, 64, 65, 80, 2752, 4096)
 FORMATS = ("bf16", "nvfp4", "fp8")
+# The plain records, then the row-scaled NVFP4 record (H1024 widths only).
+CODECS = FORMATS + ("nvfp4r",)
 
 
 def _rank_regions(data):
     return torch.tensor([plane.data_ptr() for plane in data], dtype=torch.int64, device="cuda")
 
 
+def _row_scale(x):
+    """The "nvfp4r" row scale: 2^(e - 10) for 2^e <= row maximum < 2^(e + 1), 0 for a zero row."""
+    amax = x.abs().amax(-1)
+    exponent = ((amax.view(torch.int32) >> 23) & 255) - 10
+    scale = (exponent.clamp(1, 253) << 23).view(torch.float32)
+    return torch.where(amax.view(torch.int32) == 0, 0., scale)
+
+
 def _encode(x, format):
     x = x.cpu().float().contiguous()
     width = x.shape[-1]
+    if format == "nvfp4r":
+        # Dividing by the power-of-two row scale is exact; the blocks are plain NVFP4.
+        scale = _row_scale(x)
+        inverse = torch.where(scale == 0, 0., 1 / scale)
+        trailer = torch.zeros(*scale.shape, 16, dtype=torch.uint8)
+        trailer[..., :4] = scale.unsqueeze(-1).contiguous().view(torch.uint8)
+        return torch.cat((_encode(x * inverse[..., None], "nvfp4"), trailer), -1)
     if x.numel() > 2**21 and format != "bf16":
         records = x.reshape(-1, width)
         chunks = [_encode(chunk, format) for chunk in records.split(256)]
@@ -57,6 +74,11 @@ def _encode(x, format):
 def _decode(data, format, width):
     if format == "bf16":
         return data.float()
+    if format == "nvfp4r":
+        scale = data[..., -16:-12].contiguous().view(torch.float32)
+        assert not data[..., -12:].any()
+        # Exact in F64, then exactly representable in F32 (six significant bits).
+        return (_decode(data[..., :-16], "nvfp4", width).double() * scale.double()).float()
     if format == "nvfp4":
         packed, scales = data[..., :width // 2], data[..., width // 2:]
         code = torch.stack((packed & 15, packed >> 4), -1).flatten(-2)
@@ -151,7 +173,78 @@ def test_empty_regions_in_uniform_wave(wide_format, active_format):
         assert torch.equal(combined, saved)
 
 
-@pytest.mark.parametrize("format", FORMATS)
+def _scale_edges(width):
+    """Rows on and around the row-scale exponent boundaries, the E4M3 floor and F32's ends."""
+    gen = torch.Generator().manual_seed(540)
+    rows = []
+    for peak in (2.0 ** 120, 3.0e38, 2688., 448., 2048., 2047.9999, 1024., 6., 1., .2, .06, 1e-3,
+                 2.0 ** -9, 1e-5, 1e-9, 2.0 ** -116, 2.0 ** -117, 2.0 ** -126, 2.0 ** -140, 2.0 ** -149):
+        row = (torch.rand(width, generator=gen) * 2 - 1) * peak
+        row[5] = -peak
+        rows.append(row)
+    mixed = randn(width, generator=gen) * .05
+    mixed[16:32] = 0                      # a zero block beside a live one
+    mixed[32:64] *= 2.0 ** -9             # small blocks in a larger row
+    mixed[64:80] *= 2.0 ** -15            # near the last full-mantissa block scale
+    mixed[80:96] *= 2.0 ** -19            # below the scaled 2^-9 floor
+    rows.extend((mixed, torch.zeros(width), -torch.zeros(width)))
+    return torch.stack(rows)
+
+
+def _relative_error(x, decoded):
+    return ((decoded - x).double().norm(dim=-1) / x.double().norm(dim=-1)).max().item()
+
+
+def test_row_scaled_nvfp4_reference():
+    """CPU reference of the "nvfp4r" record: layout, exactness and error bounds (no kernel)."""
+    from b12x.moe._shared.kernels.w4a16.expert_partial import partial_row_bytes
+    assert partial_row_bytes(8192, "nvfp4r") == 4624 and partial_row_bytes(1024, "nvfp4r") % 16 == 0
+    with pytest.raises(ValueError, match="H1024"):
+        partial_row_bytes(512, "nvfp4r")
+    torch.set_flush_denormal(False)
+    gen = torch.Generator().manual_seed(541)
+    width = 1024
+    x = randn(64, width, generator=gen)
+    encoded = _encode(x, "nvfp4r")
+    assert encoded.shape[-1] == partial_row_bytes(width, "nvfp4r")
+    # The row scale puts the row maximum in [1024, 2048): every block scale is below 342.
+    scale = encoded[..., -16:-12].contiguous().view(torch.float32)
+    assert ((x.abs().amax(-1) / scale.squeeze(-1) >= 1024) & (x.abs().amax(-1) / scale.squeeze(-1) < 2048)).all()
+    assert encoded[..., width // 2:-16].view(torch.float8_e4m3fn).float().max() < 342
+    reference = _relative_error(x, _decode(encoded, "nvfp4r", width))
+    assert reference < 0.12
+    # Scaling a row by a power of two scales its decoded values by the same power: the
+    # relative error does not depend on the magnitude. The plain record's does.
+    for power in (-100, -40, -17, -12, -9, -4, 3, 11, 60):
+        shifted = x * 2.0 ** power
+        decoded = _decode(_encode(shifted, "nvfp4r"), "nvfp4r", width)
+        assert torch.equal(decoded, _decode(encoded, "nvfp4r", width) * 2.0 ** power), power
+    assert _relative_error(x * 2.0 ** -6, _decode(_encode(x * 2.0 ** -6, "nvfp4"), "nvfp4", width)) > 0.12
+    assert _relative_error(x * 2.0 ** -10, _decode(_encode(x * 2.0 ** -10, "nvfp4"), "nvfp4", width)) > 0.5
+    # Rows that peak at 0.06 to 0.2 before a per-expert norm, the case the record is for.
+    for peak in (.2, .06):
+        small = x * (peak / x.abs().amax(-1, keepdim=True))
+        assert _relative_error(small, _decode(_encode(small, "nvfp4r"), "nvfp4r", width)) < 0.12
+        assert _relative_error(small, _decode(_encode(small, "nvfp4"), "nvfp4", width)) > 0.15
+    # Per value: at most 3/16 of its block maximum (half the top E2M1 step, with the E4M3
+    # scale within 1/16 of amax / 6), wherever the block scale is a normal E4M3 number:
+    # for every block within 2^-13 of the row maximum, in every row that peaks at 2^-116
+    # or above (smaller peaks clamp the row scale at 2^-126).
+    edges = _scale_edges(width)
+    decoded = _decode(_encode(edges, "nvfp4r"), "nvfp4r", width)
+    assert torch.isfinite(decoded).all()
+    blocks, got = edges.unflatten(-1, (-1, 16)).double(), decoded.unflatten(-1, (-1, 16)).double()
+    block_max = blocks.abs().amax(-1, keepdim=True)
+    bounded = (block_max >= edges.abs().amax(-1).double()[:, None, None] * 2.0 ** -13).expand_as(blocks).clone()
+    bounded[17:20] = False
+    assert ((got - blocks).abs() <= block_max * 3 / 16)[bounded].all()
+    assert bounded[:17].all() and _relative_error(edges[:17], decoded[:17]) < 0.12
+    # A zero row is an all-zero record, and an all-zero record decodes to zeros.
+    assert not _encode(edges[-2:], "nvfp4r").any()
+    assert not _decode(torch.zeros(2, partial_row_bytes(width, "nvfp4r"), dtype=torch.uint8), "nvfp4r", width).any()
+
+
+@pytest.mark.parametrize("format", CODECS)
 @pytest.mark.parametrize("rows", ROWS)
 def test_partial_codec(rows, format):
     require_b12x()
@@ -159,7 +252,7 @@ def test_partial_codec(rows, format):
     # Codec qualification takes the exact F32 partial as input; the worker
     # unrotation is qualified separately against the existing epilogue.
     gen = torch.Generator().manual_seed(51)
-    width = 512  # Every format's unpadded record is 16-byte aligned.
+    width = 1024 if format == "nvfp4r" else 512  # Every format's unpadded record is 16-byte aligned.
     x = randn(rows, 8, width, generator=gen)
     x[0, 0] = -0.
     x[0, 1, :16] = torch.linspace(-1e-5, 1e-5, 16)
@@ -167,6 +260,11 @@ def test_partial_codec(rows, format):
     if format == "fp8":
         for route, value in enumerate((448., 449., 1.75, 2.0**-140, 2.0**-126, 2.0**120), 2):
             x[0, route] = value
+    if format == "nvfp4r":
+        torch.set_flush_denormal(False)
+        edges = _scale_edges(width)
+        count = min(len(edges), rows * 8 - 3)
+        x.view(-1, width)[3:3 + count] = edges[:count]
     expect = _encode(x, format)
     program = compile_expert_partial_aot(width=width, topk=8, format=format, rotated=False)
     data = x.cuda()
@@ -181,7 +279,7 @@ def test_partial_codec(rows, format):
         assert torch.equal(small, out[row:row + 1])
 
 
-@pytest.mark.parametrize("format", FORMATS)
+@pytest.mark.parametrize("format", CODECS)
 @pytest.mark.parametrize("rows", ROWS)
 def test_tp_combine(rows, format):
     require_b12x()
@@ -189,6 +287,10 @@ def test_tp_combine(rows, format):
     gen = torch.Generator().manual_seed(52)
     ranks, topk, width = 2, 8, 4096
     partials = randn(ranks, rows, topk, width, generator=gen)
+    if format == "nvfp4r":
+        # A different row scale for every route and rank, down to rows the plain record crushes.
+        partials = partials * torch.exp2(-3. * torch.arange(topk))[:, None]
+        partials[1] = partials[1] * 2.0 ** -5
     encoded = _encode(partials, format)
     dequantized = _decode(encoded, format, width)
     weights = torch.rand(rows, topk, generator=gen)
@@ -201,11 +303,12 @@ def test_tp_combine(rows, format):
     out = torch.empty(rows, width, dtype=torch.bfloat16, device="cuda")
     table = _rank_regions(data)
     program.launch(table, rowmap, w, n, out, scalars=[ranks, rows, rows])
-    from ._muse_tp_contiguous_oracle import compile_contiguous_oracle_aot
-    old = torch.empty_like(out)
-    compile_contiguous_oracle_aot(format=format).launch(
-        data, rowmap, w, n, old, scalars=[ranks, rows, rows])
-    assert torch.equal(out.view(torch.int16), old.view(torch.int16))
+    if format != "nvfp4r":  # The frozen oracle predates the row-scaled record.
+        from ._muse_tp_contiguous_oracle import compile_contiguous_oracle_aot
+        old = torch.empty_like(out)
+        compile_contiguous_oracle_aot(format=format).launch(
+            data, rowmap, w, n, old, scalars=[ranks, rows, rows])
+        assert torch.equal(out.view(torch.int16), old.view(torch.int16))
     assert torch.equal(out.cpu(), expected), (out.cpu().float() - expected.float()).abs().max()
     small = torch.empty_like(out[:1])
     for row in sorted({0, rows // 2, rows - 1}):
@@ -224,7 +327,7 @@ def _unrotate(x):
     return (work * np.float32(0.088388347648)).reshape_as(x)
 
 
-@pytest.mark.parametrize("format", FORMATS)
+@pytest.mark.parametrize("format", CODECS)
 def test_rotated_partial_and_mixed_maps(format):
     require_b12x()
     from b12x.moe._shared.kernels.w4a16.expert_partial import compile_expert_partial_aot

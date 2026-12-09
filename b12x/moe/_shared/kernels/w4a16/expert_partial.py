@@ -8,6 +8,7 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+import cutlass.utils as cutlass_utils
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
 from cutlass._mlir.dialects import llvm
@@ -20,14 +21,38 @@ from b12x.integration.cuteafd.pointwise import _view
 from .kernel import W4A16TopKSumKernel
 
 
-FORMATS = ("bf16", "nvfp4", "fp8")
+FORMATS = ("bf16", "nvfp4", "fp8", "nvfp4r")
+
+# "nvfp4r": the row-scaled NVFP4 record, for partials that are normalized after
+# the reply (per-expert RMS norm), where a row may be arbitrarily small.
+#
+#   [width/2]   E2M1 values, two per byte, low nibble first
+#   [width/16]  one E4M3 scale per 16 values
+#   [16]        the row scale as little-endian F32, then 12 zero bytes
+#
+# value = E2M1 * E4M3 scale * row scale. The plain record has no row scale: E4M3
+# has full 3-bit mantissas only down to 2^-6 and nothing below 2^-9, so a block
+# whose largest value is under 6 * 2^-6 (0.094) gets a coarse scale and one
+# under 6 * 2^-9 (0.012) is crushed.
+#
+# The row scale is the power of two 2^(e - 10), where 2^e <= row maximum <
+# 2^(e + 1): the row divided by it peaks in [1024, 2048), so every block scale is
+# below 342 and keeps a full mantissa down to 2^-14.4 of the row maximum. The
+# biased exponent is clamped to 1..253, so the scale and its reciprocal are
+# normal F32 numbers; an all-zero row stores 0.0, which makes an all-zero record
+# decode to zeros. Scaling by a power of two is exact, so the only rounding is
+# NVFP4's own: the relative error of a row does not depend on its magnitude.
+ROW_SCALE_BYTES = 16
 
 
 def partial_row_bytes(width, format):
     if width <= 0 or width % 128 or format not in FORMATS:
-        raise ValueError("expert partials require a positive H128 width and bf16/nvfp4/fp8")
+        raise ValueError("expert partials require a positive H128 width and bf16/nvfp4/fp8/nvfp4r")
+    if format == "nvfp4r" and width % 1024:
+        raise ValueError("row-scaled NVFP4 partials require an H1024 width")
     stride = {"bf16": width * 2, "nvfp4": width // 2 + width // 16,
-              "fp8": width + width // 32}[format]
+              "fp8": width + width // 32,
+              "nvfp4r": width // 2 + width // 16 + ROW_SCALE_BYTES}[format]
     if stride % 16:
         raise ValueError(f"expert partial {format} width {width} has a non-16-byte-aligned record ({stride} bytes)")
     return stride
@@ -74,6 +99,35 @@ def fp8_scale(amax, *, loc=None, ip=None):
             Uint32(llvm.extractvalue(T.i32(), result, [1])))
 
 
+@dsl_user_op
+def row_scale(amax, *, loc=None, ip=None):
+    """The row scale of the "nvfp4r" record for a row maximum: (F32 bits, reciprocal).
+
+    2^(e - 10) for 2^e <= amax < 2^(e + 1), biased exponent clamped to 1..253;
+    (0, 0.0) for a zero maximum. Multiplying a row by the reciprocal is exact.
+    """
+    result = llvm.inline_asm(llvm.StructType.get_literal([T.i32(), T.f32()]),
+        [Float32(amax).ir_value()], """
+        { .reg .pred zero; .reg .b32 bits, inverse; .reg .s32 exponent;
+          mov.b32 bits, $2;
+          setp.eq.u32 zero, bits, 0;
+          bfe.u32 exponent, bits, 23, 8;
+          sub.s32 exponent, exponent, 10;
+          max.s32 exponent, exponent, 1;
+          min.s32 exponent, exponent, 253;
+          shl.b32 bits, exponent, 23;
+          sub.s32 exponent, 254, exponent;
+          shl.b32 inverse, exponent, 23;
+          @zero mov.b32 bits, 0;
+          @zero mov.b32 inverse, 0;
+          mov.b32 $0, bits;
+          mov.b32 $1, inverse;
+        }""", "=r,=f,f", has_side_effects=False, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT)
+    return (Uint32(llvm.extractvalue(T.i32(), result, [0])),
+            Float32(llvm.extractvalue(T.f32(), result, [1])))
+
+
 @cute.jit
 def decode_fp4(code: Uint32):
     magnitude = code & Uint32(7)
@@ -104,10 +158,12 @@ class PartialWriter:
             amax = Float32(0.0)
             for j in cutlass.range_constexpr(4):
                 amax = cutlass.max(amax, cute.math.abs(values[j]))
-            for shift in cutlass.range_constexpr(2 if self.format == "nvfp4" else 3):
+            for shift in cutlass.range_constexpr(3 if self.format == "fp8" else 2):
                 amax = cutlass.max(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << shift, mask=mask))
             scale, code = Float32(1.0), Uint32(0)
-            if cutlass.const_expr(self.format == "nvfp4"):
+            # A row-scaled record stores its blocks as plain NVFP4; the caller has
+            # already multiplied the values by the reciprocal row scale.
+            if cutlass.const_expr(self.format != "fp8"):
                 if amax > Float32(0.0):
                     code = cvt_f32_to_e4m3(div_rn_f32(amax, Float32(6.0)))
                     scale = cvt_e4m3_to_f32_via_f16(code)
@@ -146,8 +202,77 @@ class ExpertPartial(PartialWriter):
                  region_rows: Int32, rows: Int32, local_experts: Int32, experts: Int32,
                  stream: cuda.CUstream):
         if region_rows > Int32(0):
-            self.kernel(fc2, svh, ids, expert_map, row_map, out, rows, local_experts, experts).launch(
-                grid=(region_rows, self.topk, self.width // 128), block=(32, 1, 1), stream=stream)
+            if cutlass.const_expr(self.format == "nvfp4r"):
+                self.row_kernel(fc2, svh, ids, expert_map, row_map, out, rows, local_experts, experts).launch(
+                    grid=(region_rows, self.topk, 1), block=(256, 1, 1), stream=stream)
+            else:
+                self.kernel(fc2, svh, ids, expert_map, row_map, out, rows, local_experts, experts).launch(
+                    grid=(region_rows, self.topk, self.width // 128), block=(32, 1, 1), stream=stream)
+
+    @cute.kernel
+    def row_kernel(self, fc2: cute.Pointer, svh: cute.Pointer, ids: cute.Pointer,
+                   expert_map: cute.Pointer, row_map: cute.Pointer, out: cute.Pointer,
+                   rows: Int32, local_experts: Int32, experts: Int32):
+        """One block per record: the row maximum sets the row scale before any block is stored.
+
+        Warp w owns the 128-column slabs w, w + 8, ...; a thread keeps its four columns of each
+        slab in registers between the maximum and the store, so the source is read once.
+        """
+        fc2, svh, ids, expert_map, row_map, out = (_view(p) for p in (fc2, svh, ids, expert_map, row_map, out))
+        region, route, _ = cute.arch.block_idx()
+        thread = Int32(cute.arch.thread_idx()[0])
+        warp, lane = thread // Int32(32), thread % Int32(32)
+        slabs = self.width // 1024
+        row = Int64(row_map[Int64(region)])
+        maxima = cutlass_utils.SmemAllocator().allocate_tensor(Float32, cute.make_layout((8,)))
+        values = cute.make_rmem_tensor((4 * slabs,), Float32)
+        values.fill(0.0)
+        # row_map is uint32: Int64() sign-extends 0xFFFFFFFF to -1, so bound both sides.
+        if row >= Int64(0) and row < Int64(rows):
+            source = (row * Int64(self.topk) + Int64(route)) * Int64(self.width)
+            expert = Int32(0)
+            if cutlass.const_expr(self.rotated):
+                raw = Int32(ids[row * Int64(self.topk) + Int64(route)])
+                expert = Int32(-1)
+                if raw >= Int32(0) and raw < experts:
+                    expert = Int32(expert_map[Int64(raw)])
+            amax = Float32(0.0)
+            for i in cutlass.range_constexpr(slabs):
+                col = (Int64(warp) + Int64(8 * i)) * Int64(128) + Int64(lane) * Int64(4)
+                if cutlass.const_expr(self.rotated):
+                    if expert >= Int32(0) and expert < local_experts:
+                        v0, v1, v2, v3 = self.hadamard._had128_quad(
+                            Float32(fc2[source + col]), Float32(fc2[source + col + Int64(1)]),
+                            Float32(fc2[source + col + Int64(2)]), Float32(fc2[source + col + Int64(3)]), lane)
+                        quad = (v0, v1, v2, v3)
+                        for j in cutlass.range_constexpr(4):
+                            values[4 * i + j] = quad[j] * Float32(
+                                svh[Int64(expert) * Int64(self.width) + col + Int64(j)])
+                else:
+                    for j in cutlass.range_constexpr(4):
+                        values[4 * i + j] = Float32(fc2[source + col + Int64(j)])
+                for j in cutlass.range_constexpr(4):
+                    amax = cutlass.max(amax, cute.math.abs(values[4 * i + j]))
+            for shift in cutlass.range_constexpr(5):
+                amax = cutlass.max(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << shift))
+            if lane == Int32(0):
+                maxima[warp] = amax
+            cute.arch.sync_threads()
+            for w in cutlass.range_constexpr(8):
+                amax = cutlass.max(amax, Float32(maxima[w]))
+            bits, inverse = row_scale(amax)
+            pair = Int64(region) * Int64(self.topk) + Int64(route)
+            if thread < Int32(ROW_SCALE_BYTES):
+                byte = Uint32(0)
+                if thread < Int32(4):
+                    byte = (bits >> (Uint32(thread) * Uint32(8))) & Uint32(255)
+                out[pair * Int64(self.stride) + Int64(self.width // 2 + self.width // 16) + Int64(thread)] = Uint8(byte)
+            quad = cute.make_rmem_tensor((4,), Float32)
+            for i in cutlass.range_constexpr(slabs):
+                col = (Int64(warp) + Int64(8 * i)) * Int64(128) + Int64(lane) * Int64(4)
+                for j in cutlass.range_constexpr(4):
+                    quad[j] = values[4 * i + j] * inverse
+                self.store(quad, out, pair, col, lane)
 
     @cute.kernel
     def kernel(self, fc2: cute.Pointer, svh: cute.Pointer, ids: cute.Pointer,
