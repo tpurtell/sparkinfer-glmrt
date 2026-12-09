@@ -16,12 +16,15 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import (cvt_f32_to_e4m3, cvt_e4m3_to_f32_via_f16,
                                  div_rn_f32)
+from b12x.attention._shared.kv_int_quant import (compute_asym_scale_zp, fmax_f32, fmin_f32,
+                                                 quantize_value_u_asym, sanitize_f32_for_kv_quant)
+from b12x.attention._shared.rht128 import rht128_hash_multipliers, rht128_warp_forward
 from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
 from b12x.integration.cuteafd.pointwise import _view
 from .kernel import W4A16TopKSumKernel
 
 
-FORMATS = ("bf16", "nvfp4", "fp8", "nvfp4r")
+FORMATS = ("bf16", "nvfp4", "fp8", "nvfp4r", "i8r")
 
 # "nvfp4r": the row-scaled NVFP4 record, for partials that are normalized after
 # the reply (per-expert RMS norm), where a row may be arbitrarily small.
@@ -45,15 +48,30 @@ FORMATS = ("bf16", "nvfp4", "fp8", "nvfp4r")
 # NVFP4's own: the relative error of a row does not depend on its magnitude.
 ROW_SCALE_BYTES = 16
 
+# "i8r": the rotated integer record. Each 128-column block is rotated by RHT_128
+# (attention/_shared/rht128.py, table-free signs) and stored as two K1 v1
+# asymmetric per-64 "i8" groups (attention/_shared/kv_int_quant.py):
+#
+#   [width]      u8 codes of the rotated row
+#   [width/32]   one FP16 scale per 64 values, little-endian
+#   [width/64]   one u8 zero point per 64 values
+#
+# rotated value = (code - zero point) * scale. The reader sums the ranks in the
+# rotated basis and applies the inverse rotation once per row, before any
+# per-column weight; an RMS over the row is the same in either basis.
+
 
 def partial_row_bytes(width, format):
     if width <= 0 or width % 128 or format not in FORMATS:
-        raise ValueError("expert partials require a positive H128 width and bf16/nvfp4/fp8/nvfp4r")
+        raise ValueError("expert partials require a positive H128 width and bf16/nvfp4/fp8/nvfp4r/i8r")
     if format == "nvfp4r" and width % 1024:
         raise ValueError("row-scaled NVFP4 partials require an H1024 width")
+    if format == "i8r" and width % 1024:
+        raise ValueError("rotated i8 partials require an H1024 width")
     stride = {"bf16": width * 2, "nvfp4": width // 2 + width // 16,
               "fp8": width + width // 32,
-              "nvfp4r": width // 2 + width // 16 + ROW_SCALE_BYTES}[format]
+              "nvfp4r": width // 2 + width // 16 + ROW_SCALE_BYTES,
+              "i8r": width + width // 32 + width // 64}[format]
     if stride % 16:
         raise ValueError(f"expert partial {format} width {width} has a non-16-byte-aligned record ({stride} bytes)")
     return stride
@@ -149,8 +167,38 @@ class PartialWriter:
         self.stride = partial_row_bytes(width, format)
 
     @cute.jit
+    def store_rotated(self, values, out, pair, col, lane):
+        """The "i8r" record of one warp-owned 128-column block: lane l holds columns
+        col .. col + 3 = 4 l .. 4 l + 3 of the block (RHT layout "contig4")."""
+        base = pair * Int64(self.stride)
+        m = cute.make_rmem_tensor((4,), Float32)
+        rht128_hash_multipliers(m, Int32(col // Int64(128)), lane, "contig4")
+        rht128_warp_forward(values, m, lane)
+        # Lanes 0..15 hold the block's first group of 64, lanes 16..31 the second.
+        lo, hi = Float32(0.0), Float32(0.0)
+        for j in cutlass.range_constexpr(4):
+            values[j] = sanitize_f32_for_kv_quant(values[j])
+            lo, hi = fmin_f32(lo, values[j]), fmax_f32(hi, values[j])
+        for shift in cutlass.range_constexpr(4):
+            lo = fmin_f32(lo, Float32(cute.arch.shuffle_sync_bfly(lo, offset=1 << shift)))
+            hi = fmax_f32(hi, Float32(cute.arch.shuffle_sync_bfly(hi, offset=1 << shift)))
+        bits, scale, zero = compute_asym_scale_zp(lo, hi, 255)
+        for j in cutlass.range_constexpr(4):
+            code = Int32(0)
+            if scale > Float32(0.0):
+                code = quantize_value_u_asym(values[j], scale, zero, 255)
+            out[base + col + Int64(j)] = Uint8(code & Int32(0xFF))
+        if lane % Int32(16) == Int32(0):
+            group = col // Int64(64)
+            out[base + Int64(self.width) + group * Int64(2)] = Uint8(bits & Uint32(0xFF))
+            out[base + Int64(self.width) + group * Int64(2) + Int64(1)] = Uint8(bits >> Uint32(8))
+            out[base + Int64(self.width + self.width // 32) + group] = Uint8(zero & Int32(0xFF))
+
+    @cute.jit
     def store(self, values, out, pair, col, lane, mask=0xFFFFFFFF):
         base = pair * Int64(self.stride)
+        if cutlass.const_expr(self.format == "i8r"):
+            raise ValueError("the rotated record is stored a whole 128-column block at a time (store_rotated)")
         if cutlass.const_expr(self.format == "bf16"):
             base = pair * Int64(self.width)
             for j in cutlass.range_constexpr(4):
@@ -304,7 +352,10 @@ class ExpertPartial(PartialWriter):
             else:
                 for j in cutlass.range_constexpr(4):
                     values[j] = Float32(fc2[(row * Int64(self.topk) + Int64(route)) * Int64(self.width) + col + Int64(j)])
-            self.store(values, out, Int64(region) * Int64(self.topk) + Int64(route), col, lane)
+            if cutlass.const_expr(self.format == "i8r"):
+                self.store_rotated(values, out, Int64(region) * Int64(self.topk) + Int64(route), col, lane)
+            else:
+                self.store(values, out, Int64(region) * Int64(self.topk) + Int64(route), col, lane)
 
 
 def compile_expert_partial_aot(*, width=4096, topk=8, format, rotated=True):

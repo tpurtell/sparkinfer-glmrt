@@ -49,6 +49,11 @@ Entry points:
   and out, any token/head strides, in place allowed);
 * Torch: :func:`rht128_signs`, :func:`rht128_sign_words`,
   :func:`rht128_reference` (FP64 oracle) and :func:`rht128_fp32_emulate`.
+
+Table-free signs. A kernel with no sign-table operand (the Spark reply records,
+``expert_partial``) takes its signs from an integer hash of the element index:
+:func:`rht128_hash_multipliers` on the device and :func:`rht128_hash_signs` in
+Torch give the same vector, and the transform itself is the one above.
 """
 
 from __future__ import annotations
@@ -90,6 +95,10 @@ RHT_ROLES = {"k": 0, "v": 1}
 RHT_LAYOUTS = ("contig4", "strided32", "pairs64")
 RHT_MODES = ("forward", "inverse", "identity")
 
+# Table-free signs: element i is negative when the top bit of
+# ((i * M0) ^ ((i * M0) >> 15)) * M1 (mod 2^32) is set.
+RHT_HASH_MULTIPLIERS = (0x9E3779B1, 0x85EBCA6B)
+
 # Index bit butterflied by each device stage, in execution order: register
 # bit 0, register bit 1, then lane bits 0..4.
 RHT_STAGE_BIT_ORDER = {
@@ -128,6 +137,14 @@ def rht128_signs(dim: int, seed: int, *, device=None) -> torch.Tensor:
     bits = torch.randint(0, 2, (dim,), generator=generator, dtype=torch.int64)
     signs = bits.to(torch.float32) * 2.0 - 1.0
     return signs if device is None else signs.to(device)
+
+
+def rht128_hash_signs(dim: int) -> torch.Tensor:
+    """The table-free +/-1 FP32 vector ``[dim]`` of :func:`rht128_hash_multipliers`."""
+    _check_dim(dim)
+    x = (torch.arange(dim, dtype=torch.int64) * RHT_HASH_MULTIPLIERS[0]) & 0xFFFFFFFF
+    x = ((x ^ (x >> 15)) * RHT_HASH_MULTIPLIERS[1]) & 0xFFFFFFFF
+    return 1.0 - 2.0 * (x >> 31).to(torch.float32)
 
 
 def rht128_sign_words(signs: torch.Tensor) -> torch.Tensor:
@@ -269,6 +286,26 @@ def rht128_lane_multipliers(
         word = ld_global_nc_u32(word_addr)
         negative = (word >> Uint32(index & Int32(31))) & Uint32(1)
         m[e] = u32_as_f32(Uint32(RHT_SCALE_BITS) | (negative << Uint32(31)))
+
+
+@dsl_user_op
+def _hash_sign_bit(index: Int32, *, loc=None, ip=None) -> Uint32:
+    """0x80000000 when element ``index`` of the table-free sign vector is negative, else 0."""
+    return Uint32(llvm.inline_asm(
+        T.i32(), [Int32(index).ir_value(loc=loc, ip=ip)],
+        "{ .reg .u32 x, y; "
+        f"mul.lo.u32 x, $1, {RHT_HASH_MULTIPLIERS[0]}; shr.u32 y, x, 15; xor.b32 x, x, y; "
+        f"mul.lo.u32 x, x, {RHT_HASH_MULTIPLIERS[1]}; and.b32 $0, x, 2147483648; }}",
+        "=r,r", has_side_effects=False, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT))
+
+
+@cute.jit
+def rht128_hash_multipliers(m: cute.Tensor, block: Int32, lane: Int32, layout: cutlass.Constexpr):
+    """:func:`rht128_lane_multipliers` with the table-free signs (:func:`rht128_hash_signs`):
+    element ``128 * block + i`` of a vector of any H128 length."""
+    for e in cutlass.range_constexpr(4):
+        index = block * Int32(RHT_BLOCK) + rht128_lane_index(lane, e, layout)
+        m[e] = u32_as_f32(Uint32(RHT_SCALE_BITS) | _hash_sign_bit(index))
 
 
 @cute.jit
