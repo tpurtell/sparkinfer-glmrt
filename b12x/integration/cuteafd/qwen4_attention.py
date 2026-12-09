@@ -281,8 +281,8 @@ def compile_qwen4_attn_projection_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, m
                                      fp8: bool = False, fp8_only: str | None = None,
                                      live_rows: bool = False) -> AotProgram:
     """Only the native in-projection; output is the BF16 prefix of producer scratch."""
-    if isinstance(g, Qwen4MoeGeometry) and (fp8 or fp8_only is not None):
-        raise ValueError("Qwen4 MoE attention requires checkpoint BF16 projections")
+    if isinstance(g, Qwen4MoeGeometry) and fp8:
+        raise ValueError("Qwen4 MoE attention takes BF16 or FP8-only projections, not both copies")
     max_rows = _check_rows(max_rows)
     if fp8_only is not None and fp8:
         raise ValueError("fp8 and fp8_only are exclusive")
@@ -1271,8 +1271,8 @@ def compile_qwen4_attn_o_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_rows: 
     ``w_o_fp8``/``w_o_scale`` for rows up to the program's decode capacity;
     ``fp8_only`` (``"decode"`` /
     ``"prefill"``) takes them in place of ``w_o``."""
-    if isinstance(g, Qwen4MoeGeometry) and (fp8 or fp8_only is not None):
-        raise ValueError("Qwen4 MoE attention requires checkpoint BF16 projections")
+    if isinstance(g, Qwen4MoeGeometry) and fp8:
+        raise ValueError("Qwen4 MoE attention takes BF16 or FP8-only projections, not both copies")
     max_rows = _check_rows(max_rows)
     if fp8_only is not None:
         if fp8:
