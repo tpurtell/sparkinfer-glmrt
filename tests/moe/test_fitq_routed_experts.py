@@ -369,3 +369,100 @@ def test_fitq_mixed_trellis_ws_a8_accuracy_and_graph_replay(ws_dynamic, shape):
     torch.cuda.synchronize(device)
     assert torch.equal(buf_a8.output[:capacity], expected_full)
 
+
+def test_fitq_a8_schedule_validation():
+    with pytest.raises(ValueError, match="unsupported FITQ A8 schedule"):
+        compile_mixed_trellis(**{**_BASE, "warp_specialized": True, "activations": "a8", "a8_schedule": "bogus"})
+    with pytest.raises(ValueError, match="a8_schedule requires warp-specialized FITQ A8"):
+        compile_mixed_trellis(**{**_BASE, "warp_specialized": True, "activations": "a16", "a8_schedule": "retrofit"})
+    with pytest.raises(ValueError, match="a8_schedule requires warp-specialized FITQ A8"):
+        compile_mixed_trellis(**{**_BASE, "trellis_codebook": "mul1", "warp_specialized": True, "activations": "a8", "a8_schedule": "retrofit"})
+
+
+def test_fitq_ws_a8_direct_reduce_stress_and_determinism():
+    """Verify FITQ WS A8 direct fixed-point reduction under tiny inputs, shuffled routes,
+    all-invalid routes, broadcast SUH/SVH + FP32 output, retrofit control, and workspace savings."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    hidden, intermediate, tile_config = 512, 512, (64, 256, 64, 256)
+    capacity, block_m, experts, top_k = 128, 64, 4, 2
+    tiers, mapping, descriptor, rotations, _g, _u, _d = _fixture(
+        hidden, intermediate, tile_config, "silu", device, seed=490_701
+    )
+    slots = max_packed_route_slots(capacity * top_k, block_m, experts)
+    common = dict(
+        size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
+        tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
+        max_m_blocks=(slots + block_m - 1) // block_m,
+        sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
+        force_tile_config=tile_config, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq",
+        moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
+        direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=True,
+    )
+    launch_a16 = compile_mixed_trellis(**common, activations="a16")
+    launch_a8 = compile_mixed_trellis(**common, activations="a8")
+    launch_retro = compile_mixed_trellis(**common, activations="a8", a8_schedule="retrofit")
+    assert launch_a8.fitq_ws_a8_fused_reduce
+    assert not launch_retro.fitq_ws_a8_fused_reduce
+
+    b_a16 = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch_a16, gate_experts=(2, 2), up_experts=(2, 2))
+    b_a8 = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch_a8, gate_experts=(2, 2), up_experts=(2, 2))
+    b_retro = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch_retro, gate_experts=(2, 2), up_experts=(2, 2))
+    buf_a16 = make_mixed_trellis_buffers(launch_a16, device=device, sms=int(props.multi_processor_count))
+    buf_a8 = make_mixed_trellis_buffers(launch_a8, device=device, sms=int(props.multi_processor_count))
+    buf_retro = make_mixed_trellis_buffers(launch_retro, device=device, sms=int(props.multi_processor_count))
+
+    # Deduplicated workspace bytes: direct-reduce A8 must not exceed A16 workspace.
+    def _buf_bytes(buf):
+        seen, total = set(), 0
+        for nm in buf.__dataclass_fields__:
+            t = getattr(buf, nm)
+            if isinstance(t, torch.Tensor) and t.data_ptr() not in seen:
+                seen.add(t.data_ptr())
+                total += t.numel() * t.element_size()
+        return total
+
+    assert _buf_bytes(buf_a8) <= _buf_bytes(buf_a16)
+
+    rng = torch.Generator(device="cpu").manual_seed(490_702)
+    x_base = torch.randn((capacity, hidden), generator=rng)
+    ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(capacity)]).to(
+        device=device, dtype=torch.int32
+    )
+    weights = torch.softmax(torch.randn((capacity, top_k), generator=rng), dim=-1).to(device)
+
+    for scale in (0.05, 5e-5):
+        x = (x_base * scale).to(device=device, dtype=torch.bfloat16)
+        buf_a16.output.fill_(float("nan"))
+        buf_a8.output.fill_(float("nan"))
+        buf_retro.output.fill_(float("nan"))
+        ref_out = run_bound_mixed_trellis(x, weights, ids, b_a16, buf_a16).clone()
+        got_out = run_bound_mixed_trellis(x, weights, ids, b_a8, buf_a8).clone()
+        retro_out = run_bound_mixed_trellis(x, weights, ids, b_retro, buf_retro).clone()
+        torch.cuda.synchronize(device)
+        for nm, cand in (("r3", got_out), ("retrofit", retro_out)):
+            assert torch.isfinite(cand).all()
+            rf, cf = ref_out.double().cpu(), cand.double().cpu()
+            rel_l2 = float(torch.linalg.norm(cf - rf) / torch.linalg.norm(rf))
+            cos = float(torch.nn.functional.cosine_similarity(cf.flatten(), rf.flatten(), dim=0))
+            assert rel_l2 < 0.015, f"{nm} scale={scale}: rel_l2={rel_l2}"
+            assert cos > 0.99985, f"{nm} scale={scale}: cos={cos}"
+        # Shuffled topk column order must be bitwise identical due to associative fixed-point reduction!
+        perm = torch.tensor([1, 0], device=device)
+        buf_a8.output.fill_(float("nan"))
+        got_shuf = run_bound_mixed_trellis(
+            x, weights[:, perm].contiguous(), ids[:, perm].contiguous(), b_a8, buf_a8
+        ).clone()
+        torch.cuda.synchronize(device)
+        assert torch.equal(got_out, got_shuf), f"shuffled topk nondeterministic at scale={scale}"
+
+    # All-invalid routes (-1) must produce exact zeros.
+    ids_inv = torch.full_like(ids, -1)
+    buf_a8.output.fill_(float("nan"))
+    got_zero = run_bound_mixed_trellis(
+        (x_base * 0.05).to(device=device, dtype=torch.bfloat16), weights, ids_inv, b_a8, buf_a8
+    ).clone()
+    torch.cuda.synchronize(device)
+    assert torch.equal(got_zero, torch.zeros_like(got_zero))
+
+

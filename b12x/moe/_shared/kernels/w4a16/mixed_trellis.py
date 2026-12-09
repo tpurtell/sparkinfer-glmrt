@@ -144,6 +144,11 @@ class MixedTrellisCompileResult:
     decode_schedule: str | None = field(default=None, kw_only=True)
     # AOT workspace capacity; None preserves device-sized JIT allocations.
     workspace_sms: int | None = field(default=None, kw_only=True)
+    # Dedicated FITQ WS A8 fused direct-to-output FC2 reduction metadata.
+    fitq_ws_a8_fused_reduce: bool = field(default=False, kw_only=True)
+    fitq_ws_a8_workspace_words: int = field(default=0, kw_only=True)
+    fitq_ws_a8_prerotate: bool = field(default=False, kw_only=True)
+    fitq_ws_a8_in_kernel_finalize: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -2612,6 +2617,7 @@ def compile_mixed_trellis(
     decode_schedule: str | None = None,
     workspace_sms: int | None = None,
     ws_prerotate: bool | None = None,
+    a8_schedule: str | None = None,
     row_addresses: bool = False,
     _kimi_tp6_override: bool | None = None,
     _k4_decode_override: bool | None = None,
@@ -2624,6 +2630,11 @@ def compile_mixed_trellis(
         raise ValueError(f"unsupported EXL3 activations {activations!r}")
     if activations == "a8" and not warp_specialized:
         raise ValueError("EXL3 A8 requires the warp-specialized prefill kernel")
+    if a8_schedule is not None:
+        if a8_schedule not in ("fused", "retrofit"):
+            raise ValueError(f"unsupported FITQ A8 schedule {a8_schedule!r}")
+        if not (warp_specialized and normalize_mixed_codebook(trellis_codebook) == FITQ and activations == "a8"):
+            raise ValueError("a8_schedule requires warp-specialized FITQ A8")
     schedule = parse_decode_schedule(decode_schedule)
     if schedule is not None and (
         warp_specialized or paired_boundary is not None
@@ -2733,7 +2744,8 @@ def compile_mixed_trellis(
         )
 
     use_fitq_ws_a8 = (
-        warp_specialized
+        a8_schedule != "retrofit"
+        and warp_specialized
         and trellis_codebook == FITQ
         and activations == "a8"
         and not compact_weights
@@ -2767,6 +2779,8 @@ def compile_mixed_trellis(
                     ws_tile_n=ws_tile_n,
                     dynamic_tiles=ws_dynamic_tiles,
                     prerotate=ws_prerotate,
+                    full_rotation_output_dtype=full_rotation_output_dtype,
+                    broadcast_svh=broadcast_svh,
                 )
             from .mixed_trellis_ws import W4A16MixedTrellisWSKernel
 
@@ -3027,6 +3041,12 @@ def compile_mixed_trellis(
             use_expert_map=True,
             full_rotation_output_dtype=full_rotation_output_dtype,
             broadcast_svh=broadcast_svh,
+            in_kernel_finalize=bool(kernel.ws_fc2_in_kernel_finalize),
+            accum_bits=int(kernel.ws_accum_bits),
+            target_shift=int(kernel.ws_accum_target_shift),
+            size_m=int(size_m),
+            slice_halves=int(kernel.ws_fc2_slice_halves),
+            tok_exp_rel_off=int(kernel.ws_tok_exp_off - kernel.WS_ACCUM_BASE_OFF),
         )
     else:
         topk_sum = compile_w4a16_topk_sum(
@@ -3139,6 +3159,15 @@ def compile_mixed_trellis(
         Int32(tier1_num_experts),
         Int32(route_num_experts),
     )
+    if use_fitq_ws_a8:
+        fitq_out_dtype = (
+            cutlass.BFloat16 if full_rotation_output_dtype == "bf16" else cutlass.Float32
+        )
+        compile_args = (
+            *compile_args,
+            make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(fitq_out_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
+        )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
     )
@@ -3198,6 +3227,10 @@ def compile_mixed_trellis(
         activations=activations,
         decode_schedule=decode_schedule,
         workspace_sms=workspace_sms,
+        fitq_ws_a8_fused_reduce=bool(use_fitq_ws_a8),
+        fitq_ws_a8_workspace_words=int(kernel.ws_workspace_words) if use_fitq_ws_a8 else 0,
+        fitq_ws_a8_prerotate=bool(kernel.ws_prerotate_a8) if use_fitq_ws_a8 else False,
+        fitq_ws_a8_in_kernel_finalize=bool(kernel.ws_fc2_in_kernel_finalize) if use_fitq_ws_a8 else False,
     )
     _CACHE[cache_key] = result
     return result
@@ -3514,6 +3547,60 @@ def _make_mixed_trellis_buffers(
             f"{launch.max_m_blocks}"
         )
     fc1_cols = 2 * launch.intermediate_size
+    if getattr(launch, "fitq_ws_a8_fused_reduce", False):
+        ws_words = max(
+            max(sms * 4, launch.blocks_per_sm * sms) + 256,
+            int(getattr(launch, "fitq_ws_a8_workspace_words", 0)),
+        )
+        workspace = torch.zeros(ws_words, dtype=torch.int32, device=device)
+        use_prerot = bool(getattr(launch, "fitq_ws_a8_prerotate", False))
+        if use_prerot:
+            rot_rows = launch.size_m if getattr(launch, "broadcast_suh", False) else capacity_rows
+            rotation_gate = torch.empty(
+                (rot_rows, launch.hidden_size), dtype=torch.float16, device=device
+            )
+            rotation_up = rotation_gate
+            fc1_buf = torch.empty(
+                (rot_rows, max(launch.hidden_size // 16, 1)),
+                dtype=torch.float16,
+                device=device,
+            )
+        else:
+            rotation_gate = torch.empty((8,), dtype=torch.float16, device=device)
+            rotation_up = rotation_gate
+            fc1_buf = torch.empty((8,), dtype=torch.float16, device=device)
+        fc2_buf = torch.empty((8,), dtype=torch.float16, device=device)
+        act_row_u16 = ((launch.intermediate_size + launch.intermediate_size // 16 + 15) & ~15) // 2
+        return MixedTrellisBuffers(
+            rotation_gate=rotation_gate,
+            rotation_up=rotation_up,
+            fc1=fc1_buf,
+            activated=torch.empty(
+                (capacity_rows, act_row_u16),
+                dtype=torch.float16,
+                device=device,
+            ),
+            fc2=fc2_buf,
+            output=torch.empty(
+                (launch.size_m, launch.hidden_size),
+                dtype=(
+                    torch.bfloat16
+                    if launch.topk_sum.full_rotation_output_dtype == "bf16"
+                    else torch.float32
+                ),
+                device=device,
+            ),
+            packed_route_indices=torch.empty(route_slots, dtype=torch.int32, device=device),
+            block_expert_ids=torch.empty(route_blocks, dtype=torch.int32, device=device),
+            packed_route_count=torch.empty(1, dtype=torch.int32, device=device),
+            expert_offsets=torch.empty(
+                route_num_experts + 1, dtype=torch.int32, device=device
+            ),
+            expert_counts=torch.empty(route_num_experts, dtype=torch.int32, device=device),
+            fc1_scratch=torch.empty((4,), dtype=torch.float32, device=device),
+            fc2_scratch=torch.empty((4,), dtype=torch.float32, device=device),
+            workspace=workspace,
+        )
     # FC1 consumes rotation_gate before the grid-wide activation barrier. FC2
     # starts only after that barrier, so its output can safely reuse the same
     # storage without changing either phase's tensor layout.
@@ -4476,6 +4563,21 @@ def run_bound_mixed_trellis(
         )
         raw_topk_ids = topk_ids.reshape(-1)
     stream = current_cuda_stream()
+    fitq_extra_kwargs = (
+        {
+            "down_svh_ptr": binding.down_svh_ptr,
+            "output_ptr": make_ptr(
+                cutlass.BFloat16
+                if launch.topk_sum.full_rotation_output_dtype == "bf16"
+                else cutlass.Float32,
+                buffers.output.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+        }
+        if getattr(launch, "fitq_ws_a8_fused_reduce", False)
+        else {}
+    )
     launch.compiled(
         make_ptr(
             cutlass.Int64 if launch.row_addresses else cutlass.Uint8 if wire_input else _cutlass_element_dtype(launch.rotation_input_dtype),
@@ -4526,11 +4628,17 @@ def run_bound_mixed_trellis(
         tier0_up_experts=Int32(binding.up_counts[0]),
         tier1_up_experts=Int32(binding.up_counts[1]),
         route_num_experts=Int32(binding.route_num_experts),
+        **fitq_extra_kwargs,
     )
     launch.topk_sum.compiled(
         make_ptr(
             cutlass.Float16,
-            buffers.fc2.data_ptr(),
+            (
+                buffers.workspace.data_ptr() + 1536
+                if getattr(launch, "fitq_ws_a8_fused_reduce", False)
+                and not getattr(launch, "fitq_ws_a8_in_kernel_finalize", False)
+                else buffers.fc2.data_ptr()
+            ),
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
