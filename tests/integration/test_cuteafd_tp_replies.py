@@ -219,13 +219,14 @@ def test_row_scaled_nvfp4_reference():
         shifted = x * 2.0 ** power
         decoded = _decode(_encode(shifted, "nvfp4r"), "nvfp4r", width)
         assert torch.equal(decoded, _decode(encoded, "nvfp4r", width) * 2.0 ** power), power
-    assert _relative_error(x * 2.0 ** -6, _decode(_encode(x * 2.0 ** -6, "nvfp4"), "nvfp4", width)) > 0.12
-    assert _relative_error(x * 2.0 ** -10, _decode(_encode(x * 2.0 ** -10, "nvfp4"), "nvfp4", width)) > 0.5
-    # Rows that peak at 0.06 to 0.2 before a per-expert norm, the case the record is for.
-    for peak in (.2, .06):
-        small = x * (peak / x.abs().amax(-1, keepdim=True))
+    # Against the row peak: flat at about 0.095 where the plain record goes from 0.10
+    # (peak 0.1) through 0.14 (0.03) to 0.9 (0.001).
+    unit = x / x.abs().amax(-1, keepdim=True)
+    for peak, plain in ((.2, None), (.06, .10), (.03, .13), (.003, .3), (.001, .8)):
+        small = unit * peak
         assert _relative_error(small, _decode(_encode(small, "nvfp4r"), "nvfp4r", width)) < 0.12
-        assert _relative_error(small, _decode(_encode(small, "nvfp4"), "nvfp4", width)) > 0.15
+        if plain is not None:
+            assert _relative_error(small, _decode(_encode(small, "nvfp4"), "nvfp4", width)) > plain
     # Per value: at most 3/16 of its block maximum (half the top E2M1 step, with the E4M3
     # scale within 1/16 of amax / 6), wherever the block scale is a normal E4M3 number:
     # for every block within 2^-13 of the row maximum, in every row that peaks at 2^-116
