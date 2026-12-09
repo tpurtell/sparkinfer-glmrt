@@ -25,8 +25,6 @@ stage 1's bits.
       [--rows 1,2,4,8,16] [--iters 15] [--launches 64] [--compile-only]
 """
 
-from __future__ import annotations
-
 import argparse
 import json
 import sys
@@ -54,18 +52,100 @@ def _ptr(dtype, address, align=16):
     return cute.make_ptr(dtype, address, cute.AddressSpace.gmem, assumed_align=align)
 
 
-def build_arms(site: str):
-    """[(label, program, outputs)] for one site: stage 1 first."""
+class _Arm:
+    """One site program: ``pre`` (projection) then ``post`` (consumer or fold), wired by ``kind``."""
+
+    def __init__(self, kind: str, proj, post=None, key=()):
+        self.kind, self.proj, self.post, self._key = kind, proj, post, tuple(key)
+
+    def key(self):
+        return (self.kind,) + self._key
+
+
+def _arm_classes():
     import cutlass
     import cutlass.cute as cute
     from cutlass import Int32, Int64
 
+    bf16, f32 = cutlass.BFloat16, cutlass.Float32
+
+    class Plain(_Arm):
+        @cute.jit
+        def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                     rows: Int32, stream):
+            self.proj(x, w, out, rows, stream)
+
+    class SplitFold1(_Arm):
+        """split-K, then a fold with one output (FoldBf16, FoldScores)."""
+
+        @cute.jit
+        def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                     rows: Int32, stream):
+            p = _ptr(f32, Int64(scratch.toint()))
+            self.proj(x, w, p, rows, stream)
+            self.post._launch(p, out, rows, stream)
+
+    class RouterStage1(_Arm):
+        @cute.jit
+        def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                     rows: Int32, stream):
+            self.proj._launch(x, w, out, rows, stream)
+
+    class HcGateStage1(_Arm):
+        @cute.jit
+        def __call__(self, x: cute.Pointer, w: cute.Pointer, a: cute.Pointer, inject: cute.Pointer,
+                     scratch: cute.Pointer, rows: Int32, stream):
+            d = _ptr(bf16, Int64(scratch.toint()))
+            self.proj(x, w, d, rows, stream)
+            self.post._launch(d, a, inject, rows, stream)
+
+    class SplitFold2(_Arm):
+        """split-K, then a fold with two outputs (FoldHcGate, FoldSwiGLU)."""
+
+        @cute.jit
+        def __call__(self, x: cute.Pointer, w: cute.Pointer, a: cute.Pointer, b: cute.Pointer,
+                     scratch: cute.Pointer, rows: Int32, stream):
+            p = _ptr(f32, Int64(scratch.toint()))
+            self.proj(x, w, p, rows, stream)
+            self.post._launch(p, a, b, rows, stream)
+
+    class SwiGLUStage1(_Arm):
+        @cute.jit
+        def __call__(self, x: cute.Pointer, w: cute.Pointer, hidden: cute.Pointer, gate_logit: cute.Pointer,
+                     scratch: cute.Pointer, rows: Int32, stream):
+            gu = _ptr(bf16, Int64(scratch.toint()))
+            self.proj(x, w, gu, rows, stream)
+            self.post._launch(gu, hidden, rows, stream)
+
+    class SharedGateStage1(_Arm):
+        @cute.jit
+        def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, gate_logit: cute.Pointer,
+                     scratch: cute.Pointer, rows: Int32, stream):
+            o = _ptr(bf16, Int64(scratch.toint()))
+            self.proj(x, w, o, rows, stream)
+            self.post._launch(gate_logit, o, out, rows, stream)
+
+    class SharedGateSplit(_Arm):
+        @cute.jit
+        def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, gate_logit: cute.Pointer,
+                     scratch: cute.Pointer, rows: Int32, stream):
+            p = _ptr(f32, Int64(scratch.toint()))
+            self.proj(x, w, p, rows, stream)
+            self.post._launch(p, gate_logit, out, rows, stream)
+
+    return dict(Plain=Plain, SplitFold1=SplitFold1, RouterStage1=RouterStage1, HcGateStage1=HcGateStage1,
+                SplitFold2=SplitFold2, SwiGLUStage1=SwiGLUStage1, SharedGateStage1=SharedGateStage1,
+                SharedGateSplit=SharedGateSplit)
+
+
+def build_arms(site: str):
+    """(n, k, [(label, program, outputs)]) for one site: stage 1 first."""
     from b12x.gemm.bf16_gemv._skinny import TmaBf16Projection
     from b12x.integration.cuteafd import _qwen4moe_splitk as sk
     from b12x.integration.cuteafd._common import QWEN4_MOE as g, Operand, Scalar, compile_program, qwen4moe_decode_tiles
     from b12x.integration.cuteafd._qwen4_kernels import Qwen4HcGate, Qwen4SharedGate, Qwen4SwiGLU
 
-    bf16, f32 = cutlass.BFloat16, cutlass.Float32
+    A = _arm_classes()
     h, c, r, i = g.hidden, g.hc_width, g.hc_lowrank, g.shared_inter
     shapes = {"hc_down": (r + g.hc_count, c), "o_proj": (h, 4096), "gate_up": (2 * i + 1, h),
               "down": (h, i), "router": (g.routed_experts, h), "hc_up": (c, r)}
@@ -76,194 +156,65 @@ def build_arms(site: str):
     scratch_op = Operand("scratch", torch.uint8, "[bytes]", "scratch")
     arms = []
 
-    def compile_arm(label, launch, outs):
+    def add(label, launch, outs):
         prog = compile_program(launch, name=f"bench_qwen4moe_splitk_{site}",
                                operands=(x_op, w_op, *outs, scratch_op), scalars=(Scalar("rows"),),
                                key=(site, label) + launch.key())
         arms.append((label, prog, outs))
 
+    def split(s, tiles=table):
+        return sk.SplitKBf16Projection(n, k, s, tiles)
+
     if site == "hc_up":
-        out = (Operand("out", torch.bfloat16, f"[rows,{n}]", "out"),)
+        outs = (Operand("out", torch.bfloat16, f"[rows,{n}]", "out"),)
         for tiles in HC_UP_TILES:
             proj = TmaBf16Projection(n, k, tiles_by_rows=table if tiles is None else tiles)
-
-            class Up:
-                def key(self, p=proj):
-                    return p.key()
-
-                @cute.jit
-                def __call__(self, x, w, out, scratch, rows: Int32, stream, p=proj):
-                    p(x, w, out, rows, stream)
-
-            compile_arm("stage1" if tiles is None else f"{tiles[0][4]}n/w{tiles[0][2]}/s{tiles[0][5]}", Up(), out)
-        return n, k, arms
-
-    if site == "hc_down":
+            label = "stage1" if tiles is None else f"{tiles[0][4]}n/w{tiles[0][2]}/s{tiles[0][5]}"
+            add(label, A["Plain"]("plain", proj, key=proj.key()), outs)
+    elif site == "hc_down":
         outs = (Operand("a", torch.bfloat16, f"[rows,{r}]", "out"),
                 Operand("inject", torch.bfloat16, f"[rows,{g.hc_count}]", "out", align=2))
         proj = TmaBf16Projection(n, k, tiles_by_rows=table)
-        gate = Qwen4HcGate(r, g.hc_count, True)
-
-        class Stage1:
-            def key(self):
-                return proj.key()
-
-            @cute.jit
-            def __call__(self, x, w, a, inject, scratch, rows: Int32, stream):
-                d = _ptr(bf16, Int64(scratch.toint()))
-                proj(x, w, d, rows, stream)
-                gate._launch(d, a, inject, rows, stream)
-
-        compile_arm("stage1", Stage1(), outs)
+        add("stage1", A["HcGateStage1"]("hcgate", proj, Qwen4HcGate(r, g.hc_count, True), proj.key()), outs)
         for s in SPLITS[site]:
-            split = sk.SplitKBf16Projection(n, k, s, table)
-            fold = sk.FoldHcGate(r, g.hc_count, s)
-
-            class Split:
-                def key(self, sp=split):
-                    return sp.key()
-
-                @cute.jit
-                def __call__(self, x, w, a, inject, scratch, rows: Int32, stream, sp=split, fo=fold):
-                    p = _ptr(f32, Int64(scratch.toint()))
-                    sp(x, w, p, rows, stream)
-                    fo._launch(p, a, inject, rows, stream)
-
-            compile_arm(f"split{s}", Split(), outs)
-        return n, k, arms
-
-    if site == "o_proj":
+            sp = split(s)
+            add(f"split{s}", A["SplitFold2"]("fold_hcgate", sp, sk.FoldHcGate(r, g.hc_count, s), sp.key()), outs)
+    elif site == "o_proj":
         outs = (Operand("out", torch.bfloat16, f"[rows,{n}]", "out"),)
         proj = TmaBf16Projection(n, k, tiles_by_rows=table)
-
-        class Stage1:
-            def key(self):
-                return proj.key()
-
-            @cute.jit
-            def __call__(self, x, w, out, scratch, rows: Int32, stream):
-                proj(x, w, out, rows, stream)
-
-        compile_arm("stage1", Stage1(), outs)
+        add("stage1", A["Plain"]("plain", proj, key=proj.key()), outs)
         for s in SPLITS[site]:
-            split = sk.SplitKBf16Projection(n, k, s, table)
-            fold = sk.FoldBf16(n, s)
-
-            class Split:
-                def key(self, sp=split):
-                    return sp.key()
-
-                @cute.jit
-                def __call__(self, x, w, out, scratch, rows: Int32, stream, sp=split, fo=fold):
-                    p = _ptr(f32, Int64(scratch.toint()))
-                    sp(x, w, p, rows, stream)
-                    fo._launch(p, out, rows, stream)
-
-            compile_arm(f"split{s}", Split(), outs)
-        return n, k, arms
-
-    if site == "gate_up":
+            sp = split(s)
+            add(f"split{s}", A["SplitFold1"]("fold_bf16", sp, sk.FoldBf16(n, s), sp.key()), outs)
+    elif site == "gate_up":
         outs = (Operand("hidden", torch.bfloat16, f"[rows,{i}]", "out"),
                 Operand("gate_logit", torch.bfloat16, "[rows]", "out", align=2))
         proj = TmaBf16Projection(n, k, tiles_by_rows=table)
-        swiglu = Qwen4SwiGLU(i, n)
-
-        class Stage1:
-            def key(self):
-                return proj.key()
-
-            @cute.jit
-            def __call__(self, x, w, hidden, gate_logit, scratch, rows: Int32, stream):
-                gu = _ptr(bf16, Int64(scratch.toint()))
-                proj(x, w, gu, rows, stream)
-                swiglu._launch(gu, hidden, rows, stream)
-
-        compile_arm("stage1", Stage1(), outs)
+        add("stage1", A["SwiGLUStage1"]("swiglu", proj, Qwen4SwiGLU(i, n), proj.key()), outs)
         for s in SPLITS[site]:
-            split = sk.SplitKBf16Projection(n, k, s, table)
-            fold = sk.FoldSwiGLU(i, s)
-
-            class Split:
-                def key(self, sp=split):
-                    return sp.key()
-
-                @cute.jit
-                def __call__(self, x, w, hidden, gate_logit, scratch, rows: Int32, stream, sp=split, fo=fold):
-                    p = _ptr(f32, Int64(scratch.toint()))
-                    sp(x, w, p, rows, stream)
-                    fo._launch(p, hidden, gate_logit, rows, stream)
-
-            compile_arm(f"split{s}", Split(), outs)
-        return n, k, arms
-
-    if site == "down":
+            sp = split(s)
+            add(f"split{s}", A["SplitFold2"]("fold_swiglu", sp, sk.FoldSwiGLU(i, s), sp.key()), outs)
+    elif site == "down":
         outs = (Operand("out", torch.bfloat16, f"[rows,{n}]", "out"),
                 Operand("gate_logit", torch.bfloat16, "[rows]", align=2))
         proj = TmaBf16Projection(n, k, tiles_by_rows=table)
         # Stage 1 reads the logit from column 2I of the gate/up rows; here a one-column array.
-        scale = Qwen4SharedGate(n, 1, 0)
-
-        class Stage1:
-            def key(self):
-                return proj.key()
-
-            @cute.jit
-            def __call__(self, x, w, out, gate_logit, scratch, rows: Int32, stream):
-                o = _ptr(bf16, Int64(scratch.toint()))
-                proj(x, w, o, rows, stream)
-                scale._launch(gate_logit, o, out, rows, stream)
-
-        compile_arm("stage1", Stage1(), outs)
+        add("stage1", A["SharedGateStage1"]("sharedgate", proj, Qwen4SharedGate(n, 1, 0), proj.key()), outs)
         for s in SPLITS[site]:
-            split = sk.SplitKBf16Projection(n, k, s, table)
-            fold = sk.FoldSharedGate(n, s)
-
-            class Split:
-                def key(self, sp=split):
-                    return sp.key()
-
-                @cute.jit
-                def __call__(self, x, w, out, gate_logit, scratch, rows: Int32, stream, sp=split, fo=fold):
-                    p = _ptr(f32, Int64(scratch.toint()))
-                    sp(x, w, p, rows, stream)
-                    fo._launch(p, gate_logit, out, rows, stream)
-
-            compile_arm(f"split{s}", Split(), outs)
-        return n, k, arms
-
-    if site == "router":
+            sp = split(s)
+            add(f"split{s}", A["SharedGateSplit"]("fold_sharedgate", sp, sk.FoldSharedGate(n, s), sp.key()), outs)
+    elif site == "router":
         from b12x.integration.cuteafd.qwen4moe_core import _RouterScores
 
         outs = (Operand("logits", torch.float32, f"[rows,{n}]", "out"),)
-        router = _RouterScores(g)
-
-        class Stage1:
-            def key(self):
-                return ("v41_router_scores",)
-
-            @cute.jit
-            def __call__(self, x, w, logits, scratch, rows: Int32, stream):
-                router._launch(x, w, logits, rows, stream)
-
-        compile_arm("stage1", Stage1(), outs)
+        add("stage1", A["RouterStage1"]("v41", _RouterScores(g), key=("v41_router_scores",)), outs)
         tiles = qwen4moe_decode_tiles(256, 8192)  # the 256-row HC final-mixer tiles
         for s in SPLITS[site]:
-            split = sk.SplitKBf16Projection(n, k, s, tiles)
-            fold = sk.FoldScores(n, s)
-
-            class Split:
-                def key(self, sp=split):
-                    return sp.key()
-
-                @cute.jit
-                def __call__(self, x, w, logits, scratch, rows: Int32, stream, sp=split, fo=fold):
-                    p = _ptr(f32, Int64(scratch.toint()))
-                    sp(x, w, p, rows, stream)
-                    fo._launch(p, logits, rows, stream)
-
-            compile_arm(f"split{s}", Split(), outs)
-        return n, k, arms
-    raise ValueError(site)
+            sp = split(s, tiles)
+            add(f"split{s}", A["SplitFold1"]("fold_scores", sp, sk.FoldScores(n, s), sp.key()), outs)
+    else:
+        raise ValueError(site)
+    return n, k, arms
 
 
 def reference(site: str, x: torch.Tensor, w: torch.Tensor, extra: dict) -> torch.Tensor:
