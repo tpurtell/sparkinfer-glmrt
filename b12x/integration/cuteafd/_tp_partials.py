@@ -33,6 +33,12 @@ class PartialReader:
             code = (code >> (Uint32(col % Int64(2)) * Uint32(4))) & Uint32(15)
             scale = cvt_e4m3_to_f32_via_f16(Uint32(data[base + Int64(self.width // 2) + col // Int64(16)]))
             value = _mul(decode_fp4(code), scale)
+        elif cutlass.const_expr(self.format == "nvfp4r"):
+            # Row-scaled NVFP4 (expert_partial.py): rank_sum multiplies by the row scale.
+            code = Uint32(data[base + col // Int64(2)])
+            code = (code >> (Uint32(col % Int64(2)) * Uint32(4))) & Uint32(15)
+            scale = cvt_e4m3_to_f32_via_f16(Uint32(data[base + Int64(self.width // 2) + col // Int64(16)]))
+            value = _mul(decode_fp4(code), scale)
         else:
             code = Uint32(data[base + col])
             scale = _ue8m0_scale(Uint32(data[base + Int64(self.width) + col // Int64(32)]))
@@ -47,5 +53,11 @@ class PartialReader:
         for rank in cutlass.range(ranks, unroll=1):
             data = _view(cute.make_ptr(BFloat16 if self.format == "bf16" else Uint8,
                 Int64(regions[Int64(rank)]), cute.AddressSpace.gmem, assumed_align=16))
-            summed = _add(summed, self.partial(data, base, col))
+            value = self.partial(data, base, col)
+            if cutlass.const_expr(self.format == "nvfp4r"):
+                # Exact: E2M1 * E4M3 has six significant bits and the row scale is a power of two.
+                row_scales = _view(cute.make_ptr(Float32, Int64(regions[Int64(rank)]) + base
+                    + Int64(self.width // 2 + self.width // 16), cute.AddressSpace.gmem, assumed_align=16))
+                value = _mul(value, Float32(row_scales[Int64(0)]))
+            summed = _add(summed, value)
         return summed

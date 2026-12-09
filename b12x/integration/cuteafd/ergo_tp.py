@@ -96,12 +96,29 @@ def _ld_global_nc_u16_l2hint(base_ptr: Int64, cache_policy: Uint64, *, loc=None,
     ))
 
 
+@dsl_user_op
+def _ld_global_nc_f32_l2hint(base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None) -> Float32:
+    """One F32 non-coherent global load with an L2 cache policy."""
+    return Float32(llvm.inline_asm(
+        T.f32(),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip), Uint64(cache_policy).ir_value(loc=loc, ip=ip)],
+        "{ .reg .u32 w; ld.global.nc.L2::cache_hint.u32 w, [$1], $2; mov.b32 $0, w; }",
+        "=f,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    ))
+
+
 class ErgoTpCombine(PartialReader):
     def __init__(self, width, topk, format):
         if width != 8192:
             raise ValueError(f"ErgoTpCombine is specialized for hidden width 8192, got {width}")
         super().__init__(width, topk, format)
         # Match each format's per-pass width to a single 16-byte (v4.u32) global load.
+        # "nvfp4r" (row-scaled NVFP4, expert_partial.py) reads like "nvfp4" plus one row scale.
         self.elems_per_pass = 8 if self.format == "bf16" else (16 if self.format == "fp8" else 32)
         self.passes = self.width // (256 * self.elems_per_pass)
 
@@ -178,6 +195,9 @@ class ErgoTpCombine(PartialReader):
         else:
             w0, w1, w2, w3 = ld_global_nc_v4_u32_l2hint(at + col0 // Int64(2), policy, no_allocate=True)
             s0 = _ld_global_nc_u16_l2hint(at + Int64(self.width // 2) + col0 // Int64(16), policy)
+            if const_expr(self.format == "nvfp4r"):
+                return (w0, w1, w2, w3, s0, _ld_global_nc_f32_l2hint(
+                    at + Int64(self.width // 2 + self.width // 16), policy))
             return (w0, w1, w2, w3, s0)
 
     @cute.jit
@@ -191,6 +211,9 @@ class ErgoTpCombine(PartialReader):
         else:
             sc0 = cvt_e4m3_to_f32_via_f16(pkt[4] & Uint32(0xFF))
             sc1 = cvt_e4m3_to_f32_via_f16(pkt[4] >> Uint32(8))
+            if const_expr(self.format == "nvfp4r"):
+                # Exact: a four-bit scale times a power of two.
+                sc0, sc1 = _mul(sc0, pkt[5]), _mul(sc1, pkt[5])
             self._accum_nvfp4_8(summed, 0, pkt[0], sc0)
             self._accum_nvfp4_8(summed, 8, pkt[1], sc0)
             self._accum_nvfp4_8(summed, 16, pkt[2], sc1)
