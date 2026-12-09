@@ -160,6 +160,9 @@ def _ling3_inv_freq(device, theta: float = 6_000_000.0) -> torch.Tensor:
     return (1.0 / (theta ** (torch.arange(0, 64, 2, dtype=torch.int64).float() / 64.0))).to(device)
 
 
+YARN_1M_MSCALE = 0.1 * math.log(4.0) + 1.0  # 1.138629436111989 (YaRN 1M factor=4)
+
+
 def _ling3_mrope_phase_oracle(
     positions: torch.Tensor,
     inv_freq: torch.Tensor,
@@ -167,8 +170,11 @@ def _ling3_mrope_phase_oracle(
     mrope_layout: str = "video_rope",
     rope_phase_round: str = "bf16",
     mrope_section: tuple[int, int, int] = (8, 12, 12),
+    rope_mscale: float = 1.0,
+    rope_mscale_round: str = "single",
+    use_fp64: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact L1b mrope_phase over ``positions [rows, 3]`` (T, H, W)."""
+    """Exact L1b/L8 mrope_phase over ``positions [rows, 3]`` (T, H, W)."""
     t_sec, h_sec, w_sec = mrope_section
     if mrope_layout == "sections":
         axes = [0] * t_sec + [1] * h_sec + [2] * w_sec
@@ -176,12 +182,34 @@ def _ling3_mrope_phase_oracle(
         axes = [1 if p % 2 == 0 else 2 for p in range(h_sec + w_sec)] + [0] * t_sec
     axes_t = torch.tensor(axes, dtype=torch.long, device=positions.device)
     # positions[:, axes_t] -> [rows, 32]
-    freq = positions[:, axes_t].float() * inv_freq.unsqueeze(0)
-    cos = torch.cos(freq)
-    sin = torch.sin(freq)
-    if rope_phase_round == "bf16":
-        cos = _bf16_round(cos)
-        sin = _bf16_round(sin)
+    if use_fp64:
+        freq = positions[:, axes_t].double() * inv_freq.double().unsqueeze(0)
+        cos = torch.cos(freq)
+        sin = torch.sin(freq)
+        if rope_phase_round == "bf16":
+            if rope_mscale_round == "double":
+                cos = (_bf16_round(cos.float()) * float(rope_mscale)).to(torch.bfloat16).float()
+                sin = (_bf16_round(sin.float()) * float(rope_mscale)).to(torch.bfloat16).float()
+            else:
+                cos = (cos * float(rope_mscale)).to(torch.bfloat16).float()
+                sin = (sin * float(rope_mscale)).to(torch.bfloat16).float()
+        else:
+            cos = (cos * float(rope_mscale)).float()
+            sin = (sin * float(rope_mscale)).float()
+    else:
+        freq = positions[:, axes_t].float() * inv_freq.unsqueeze(0)
+        cos = torch.cos(freq)
+        sin = torch.sin(freq)
+        if rope_phase_round == "bf16":
+            if rope_mscale_round == "double":
+                cos = _bf16_round(_bf16_round(cos) * float(rope_mscale))
+                sin = _bf16_round(_bf16_round(sin) * float(rope_mscale))
+            else:
+                cos = _bf16_round(cos * float(rope_mscale))
+                sin = _bf16_round(sin * float(rope_mscale))
+        else:
+            cos = cos * float(rope_mscale)
+            sin = sin * float(rope_mscale)
     return cos.repeat_interleave(2, dim=-1), sin.repeat_interleave(2, dim=-1)
 
 
@@ -210,9 +238,10 @@ def _ling3_mla_l1b_oracle(
     rope_phase_round: str = "bf16",
     mla_gate_round: str = "bf16",
     softmax_scale: float = 192.0 ** -0.5,
+    rope_mscale: float = 1.0,
     kv_override: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Exact L1b Gated MLA oracle matching python/reference/families/ling3/model.py."""
+    """Exact L1b/L8 Gated MLA oracle matching python/reference/families/ling3/model.py."""
     rows = x.shape[0]
     xf = x.float()
 
@@ -223,7 +252,8 @@ def _ling3_mla_l1b_oracle(
         return (v * inv) * w.float()
 
     cos, sin = _ling3_mrope_phase_oracle(
-        positions, inv_freq, mrope_layout=mrope_layout, rope_phase_round=rope_phase_round
+        positions, inv_freq, mrope_layout=mrope_layout, rope_phase_round=rope_phase_round,
+        rope_mscale=rope_mscale,
     )
     q_a = xf @ w_q_a.float().T
     q_resid = _ln(q_a, q_a_norm)
@@ -857,6 +887,7 @@ def _mla_progs(heads: int, kv_cache: str, max_rows: int = 64, max_context: int =
         }
         if g.is_bms:
             bundle["bms_latent"] = compile_ling3_mla_bms_latent_aot(g, live_rows=False)
+            bundle["bms_latent_live"] = compile_ling3_mla_bms_latent_aot(g, live_rows=True)
             bundle["bms_open_write"] = compile_ling3_mla_bms_open_write_aot(g)
             bundle["bms_seal"] = compile_ling3_mla_bms_seal_aot(g)
             bundle["bms_seal_from"] = compile_ling3_mla_bms_seal_from_launch_rows_aot(g)
@@ -960,7 +991,7 @@ def test_ling3_mla_e2e_all_8_kv_modes_and_l1b_oracle(kv_cache):
         launch_rows = torch.empty((rows, 512), dtype=torch.bfloat16, device="cuda")
         progs["pack"].launch(
             qkv_a, w["q_a_norm"], w["kv_a_norm"], slots, positions, inv_freq, q_resid, kv_cache_buf,
-            staging, st_slots, launch_rows, scalars=(rows, 64 * 512, 512),
+            staging, st_slots, launch_rows, scalars=(rows, 64 * 512, 512, 1.0),
         )
         # Seal page 0 directly from launch_rows (mixed sealed page 0 + open page 1!).
         progs["bms_seal_from"].launch(
@@ -974,7 +1005,7 @@ def test_ling3_mla_e2e_all_8_kv_modes_and_l1b_oracle(kv_cache):
         lat_sp = torch.empty((rows, 512), dtype=torch.bfloat16, device="cuda")
         rope_sp = torch.empty((rows, 64), dtype=torch.bfloat16, device="cuda")
         progs["bms_latent"].launch(qkv_a, w["q_a_norm"], w["kv_a_norm"], positions, inv_freq, q_res_sp, lat_sp, rope_sp,
-                                   scalars=(rows,))
+                                   scalars=(rows, 1.0))
         kv_sp = _alloc_kv_cache(g, pages)
         st_sp = torch.empty((1, 64, 512), dtype=torch.bfloat16, device="cuda")
         progs["bms_open_write"].launch(lat_sp, rope_sp, kv_sp, st_sp, slots, st_slots, scalars=(64 * 512, pages, rows))
@@ -985,7 +1016,7 @@ def test_ling3_mla_e2e_all_8_kv_modes_and_l1b_oracle(kv_cache):
     else:
         progs["pack"].launch(
             qkv_a, w["q_a_norm"], w["kv_a_norm"], slots, positions, inv_freq, q_resid, kv_cache_buf,
-            scalars=(rows,),
+            scalars=(rows, 1.0),
         )
 
     # 3. Native FP8 q_b [12288, 1536] + Q-absorb FP8 (w_uk) + video_rope query tail
@@ -995,7 +1026,7 @@ def test_ling3_mla_e2e_all_8_kv_modes_and_l1b_oracle(kv_cache):
     p_qb.launch(q_resid, w["w_q_b"], w["s_q_b"], q_raw.view(rows, heads * 192), sc_qb, scalars=(rows, 0))
 
     query = torch.empty((rows, heads, 576), dtype=torch.bfloat16, device="cuda")
-    progs["q_absorb_dec"].launch(q_raw, w["w_uk"], w["s_uk"], positions, inv_freq, query, scalars=(rows,))
+    progs["q_absorb_dec"].launch(q_raw, w["w_uk"], w["s_uk"], positions, inv_freq, query, scalars=(rows, 1.0))
 
     # 4. Dense MLA extend (causal prefill over all 96 rows) + decode over last 32 rows
     page_table = torch.tensor([[0, 1]], dtype=torch.int32, device="cuda")
@@ -1137,11 +1168,11 @@ def test_ling3_mla_e2e_all_8_kv_modes_and_l1b_oracle(kv_cache):
         p_qkv.launch(x, w_mtp["w_qkv_a"], w_mtp["s_qkv_a"], qkv_mtp, sc_qkv, scalars=(rows, 0))
         q_res_mtp = torch.empty_like(q_resid)
         progs["pack"].launch(qkv_mtp, w_mtp["q_a_norm"], w_mtp["kv_a_norm"], slots, positions, inv_freq,
-                             q_res_mtp, kv_mtp, scalars=(rows,))
+                             q_res_mtp, kv_mtp, scalars=(rows, 1.0))
         q_raw_mtp = torch.empty_like(q_raw)
         p_qb.launch(q_res_mtp, w_mtp["w_q_b"], w_mtp["s_q_b"], q_raw_mtp.view(rows, heads * 192), sc_qb, scalars=(rows, 0))
         query_mtp = torch.empty_like(query)
-        progs["q_absorb_dec"].launch(q_raw_mtp, w_mtp["w_uk"], w_mtp["s_uk"], positions, inv_freq, query_mtp, scalars=(rows,))
+        progs["q_absorb_dec"].launch(q_raw_mtp, w_mtp["w_uk"], w_mtp["s_uk"], positions, inv_freq, query_mtp, scalars=(rows, 1.0))
         attn_mtp = torch.empty_like(attn_ext)
         progs["attn_ext"].launch(query_mtp, kv_mtp, page_table, cache_seqlens, cu_seqlens_q, attn_mtp, lse_ext, sc_ext,
                                  scalars=(rows, 1, 2, 1))
@@ -1198,7 +1229,7 @@ def test_ling3_mla_strict_spec_decode_bitwise_invariance_m64_m128(kv_cache):
         launch_rows = torch.empty((total_tokens, 512), dtype=torch.bfloat16, device="cuda")
         progs_cap["pack"].launch(
             qkv_all, w["q_a_norm"], w["kv_a_norm"], slots_all, positions_all, inv_freq, q_resid, kv_buf,
-            staging, st_slots, launch_rows, scalars=(total_tokens, 64 * 512, 512),
+            staging, st_slots, launch_rows, scalars=(total_tokens, 64 * 512, 512, 1.0),
         )
         progs_cap["bms_seal_from"].launch(
             launch_rows, kv_buf,
@@ -1209,13 +1240,13 @@ def test_ling3_mla_strict_spec_decode_bitwise_invariance_m64_m128(kv_cache):
     else:
         progs_cap["pack"].launch(
             qkv_all, w["q_a_norm"], w["kv_a_norm"], slots_all, positions_all, inv_freq, q_resid, kv_buf,
-            scalars=(total_tokens,),
+            scalars=(total_tokens, 1.0),
         )
 
     # Full-batch cap rows (64 for BMS, 128 for non-BMS) at active_splits=2.
     query_full = torch.empty((cap, heads, 576), dtype=torch.bfloat16, device="cuda")
     progs_cap["q_absorb_dec"].launch(
-        q_raw_all, w["w_uk"], w["s_uk"], positions_all[prefix:], inv_freq, query_full, scalars=(cap,)
+        q_raw_all, w["w_uk"], w["s_uk"], positions_all[prefix:], inv_freq, query_full, scalars=(cap, 1.0)
     )
     pt = torch.arange(pages, dtype=torch.int32, device="cuda").unsqueeze(0)
     attn_full = torch.empty((cap, heads, 512), dtype=torch.bfloat16, device="cuda")
@@ -1238,7 +1269,7 @@ def test_ling3_mla_strict_spec_decode_bitwise_invariance_m64_m128(kv_cache):
         q1 = torch.empty((1, heads, 576), dtype=torch.bfloat16, device="cuda")
         progs64["q_absorb_dec"].launch(
             q_raw_all[r:r + 1], w["w_uk"], w["s_uk"], positions_all[prefix + r:prefix + r + 1],
-            inv_freq, q1, scalars=(1,),
+            inv_freq, q1, scalars=(1, 1.0),
         )
         a1 = torch.empty((1, heads, 512), dtype=torch.bfloat16, device="cuda")
         l1 = torch.empty((1, heads), dtype=torch.float32, device="cuda")
@@ -1264,7 +1295,7 @@ def test_ling3_mla_strict_spec_decode_bitwise_invariance_m64_m128(kv_cache):
     l_l = torch.full((cap, heads), float("nan"), dtype=torch.float32, device="cuda")
     o_l = torch.full((cap, heads, 128), float("nan"), dtype=torch.bfloat16, device="cuda")
     progs_cap["q_absorb_dec_live"].launch(
-        q_raw_all, w["w_uk"], w["s_uk"], positions_all[prefix:], inv_freq, q_l, lr, scalars=(cap,)
+        q_raw_all, w["w_uk"], w["s_uk"], positions_all[prefix:], inv_freq, q_l, lr, scalars=(cap, 1.0)
     )
     progs_cap["attn_dec_live"].launch(
         q_l, kv_buf, pt,
@@ -1303,7 +1334,7 @@ def test_ling3_mla_big_pid_int64_addressing(kv_cache):
     w = _make_mla_layer_weights(heads, seed=50361)
 
     query = torch.empty((rows, heads, 576), dtype=torch.bfloat16, device="cuda")
-    progs["q_absorb_dec"].launch(q_raw, w["w_uk"], w["s_uk"], positions, inv_freq, query, scalars=(rows,))
+    progs["q_absorb_dec"].launch(q_raw, w["w_uk"], w["s_uk"], positions, inv_freq, query, scalars=(rows, 1.0))
 
     # Low-PID control pool (pages 0, 1)
     ctrl_kv = _alloc_kv_cache(g, 2)
@@ -1314,12 +1345,12 @@ def test_ling3_mla_big_pid_int64_addressing(kv_cache):
         st_slots = torch.full((rows,), -1, dtype=torch.int32, device="cuda")
         lr_lo = torch.empty((rows, 512), dtype=torch.bfloat16, device="cuda")
         progs["pack"].launch(qkv_a, w["q_a_norm"], w["kv_a_norm"], slots_lo, positions, inv_freq,
-                             q_res_lo, ctrl_kv, st_lo, st_slots, lr_lo, scalars=(rows, 64 * 512, 512))
+                             q_res_lo, ctrl_kv, st_lo, st_slots, lr_lo, scalars=(rows, 64 * 512, 512, 1.0))
         progs["bms_seal_from"].launch(lr_lo, ctrl_kv, torch.tensor([0], dtype=torch.int32, device="cuda"),
                                       torch.tensor([0], dtype=torch.int32, device="cuda"), scalars=(2, 1))
     else:
         progs["pack"].launch(qkv_a, w["q_a_norm"], w["kv_a_norm"], slots_lo, positions, inv_freq,
-                             q_res_lo, ctrl_kv, scalars=(rows,))
+                             q_res_lo, ctrl_kv, scalars=(rows, 1.0))
 
     # High-PID pool (> 2^31 bytes offset!)
     if g.is_bms:
@@ -1337,12 +1368,12 @@ def test_ling3_mla_big_pid_int64_addressing(kv_cache):
     if g.is_bms:
         lr_hi = torch.empty((rows, 512), dtype=torch.bfloat16, device="cuda")
         progs["pack"].launch(qkv_a, w["q_a_norm"], w["kv_a_norm"], slots_hi, positions, inv_freq,
-                             q_res_hi, big_kv, st_lo, st_slots, lr_hi, scalars=(rows, 64 * 512, 512))
+                             q_res_hi, big_kv, st_lo, st_slots, lr_hi, scalars=(rows, 64 * 512, 512, 1.0))
         progs["bms_seal_from"].launch(lr_hi, big_kv, torch.tensor([0], dtype=torch.int32, device="cuda"),
                                       torch.tensor([high_p0], dtype=torch.int32, device="cuda"), scalars=(num_pages, 1))
     else:
         progs["pack"].launch(qkv_a, w["q_a_norm"], w["kv_a_norm"], slots_hi, positions, inv_freq,
-                             q_res_hi, big_kv, scalars=(rows,))
+                             q_res_hi, big_kv, scalars=(rows, 1.0))
 
     # Compare extend + decode outputs bit-for-bit!
     pt_lo = torch.tensor([[0, 1]], dtype=torch.int32, device="cuda")
@@ -1412,9 +1443,9 @@ def test_ling3_mla_frozen_resolution_and_cuda_graph_replay():
             seqlens.fill_(live_n)
             cu[1] = live_n
             progs["pack_live"].launch(qkv_a, w["q_a_norm"], w["kv_a_norm"], slots, positions, inv_freq,
-                                      q_resid, kv_buf, lr, scalars=(cap,))
+                                      q_resid, kv_buf, lr, scalars=(cap, 1.0))
             progs["q_absorb_dec_live"].launch(q_raw, w["w_uk"], w["s_uk"], positions, inv_freq,
-                                              query, lr, scalars=(cap,))
+                                              query, lr, scalars=(cap, 1.0))
             progs["attn_dec_live"].launch(query, kv_buf, pt, seqlens, cu, attn, lse, sc, lr,
                                           scalars=(cap, 1, 2, 2))
             progs["gate_uv_dec_live"].launch(attn, w["w_uv"], w["s_uv"], g_logits, out, lr, scalars=(cap,))
@@ -1428,9 +1459,9 @@ def test_ling3_mla_frozen_resolution_and_cuda_graph_replay():
         cu[1] = live_n
         out_ref = torch.full((cap, heads, 128), float("nan"), dtype=torch.bfloat16, device="cuda")
         progs["pack_live"].launch(qkv_a, w["q_a_norm"], w["kv_a_norm"], slots, positions, inv_freq,
-                                  q_resid, kv_buf, lr, scalars=(cap,))
+                                  q_resid, kv_buf, lr, scalars=(cap, 1.0))
         progs["q_absorb_dec_live"].launch(q_raw, w["w_uk"], w["s_uk"], positions, inv_freq,
-                                          query, lr, scalars=(cap,))
+                                          query, lr, scalars=(cap, 1.0))
         progs["attn_dec_live"].launch(query, kv_buf, pt, seqlens, cu, attn, lse, sc, lr,
                                       scalars=(cap, 1, 2, 2))
         progs["gate_uv_dec_live"].launch(attn, w["w_uv"], w["s_uv"], g_logits, out_ref, lr, scalars=(cap,))
@@ -1439,9 +1470,9 @@ def test_ling3_mla_frozen_resolution_and_cuda_graph_replay():
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             progs["pack_live"].launch(qkv_a, w["q_a_norm"], w["kv_a_norm"], slots, positions, inv_freq,
-                                      q_resid, kv_buf, lr, scalars=(cap,))
+                                      q_resid, kv_buf, lr, scalars=(cap, 1.0))
             progs["q_absorb_dec_live"].launch(q_raw, w["w_uk"], w["s_uk"], positions, inv_freq,
-                                              query, lr, scalars=(cap,))
+                                              query, lr, scalars=(cap, 1.0))
             progs["attn_dec_live"].launch(query, kv_buf, pt, seqlens, cu, attn, lse, sc, lr,
                                           scalars=(cap, 1, 2, 2))
             progs["gate_uv_dec_live"].launch(attn, w["w_uv"], w["s_uv"], g_logits, out, lr, scalars=(cap,))
@@ -1485,9 +1516,9 @@ def test_ling3_mla_tp2_heads32_and_zero_rows_and_bf16_phase():
     kv_buf = _alloc_kv_cache(g, 1)
     slots = torch.arange(rows, dtype=torch.int64, device="cuda")
     progs["pack"].launch(dummy_bf16, w["q_a_norm"], w["kv_a_norm"], slots[:1], positions[:1], inv_freq,
-                         dummy_bf16[:, :1536].contiguous(), kv_buf, scalars=(0,))
+                         dummy_bf16[:, :1536].contiguous(), kv_buf, scalars=(0, 1.0))
     progs["q_absorb_dec"].launch(dummy_q[:, :, :192].contiguous(), w["w_uk"], w["s_uk"], positions[:1], inv_freq,
-                                 dummy_q, scalars=(0,))
+                                 dummy_q, scalars=(0, 1.0))
     progs["uv_dec"].launch(dummy_a, w["w_uv"], w["s_uv"], dummy_o, scalars=(0,))
     progs["gate_uv_dec"].launch(dummy_a, w["w_uv"], w["s_uv"], dummy_g, dummy_o, scalars=(0,))
     torch.cuda.synchronize()
@@ -1497,7 +1528,7 @@ def test_ling3_mla_tp2_heads32_and_zero_rows_and_bf16_phase():
     qkv_direct = (torch.randn((rows, 2176), generator=gen, device="cuda") * 2.0).bfloat16()
     q_res = torch.empty((rows, 1536), dtype=torch.bfloat16, device="cuda")
     progs["pack"].launch(qkv_direct, w["q_a_norm"], w["kv_a_norm"], slots, positions, inv_freq, q_res, kv_buf,
-                         scalars=(rows,))
+                         scalars=(rows, 1.0))
     torch.cuda.synchronize()
     k_rope_gpu = kv_buf.view(-1, 576)[:rows, 512:]
     cos_bf16, sin_bf16 = _ling3_mrope_phase_oracle(positions, inv_freq, rope_phase_round="bf16")
@@ -1521,13 +1552,13 @@ def test_ling3_mla_tp2_heads32_and_zero_rows_and_bf16_phase():
                  torch.empty(p_qkv.scratch_bytes(rows)["scratch"], dtype=torch.uint8, device="cuda"),
                  scalars=(rows, 0))
     progs["pack"].launch(qkv_a, w["q_a_norm"], w["kv_a_norm"], slots, positions, inv_freq, q_res, kv_buf,
-                         scalars=(rows,))
+                         scalars=(rows, 1.0))
     q_raw = torch.empty((rows, heads, 192), dtype=torch.bfloat16, device="cuda")
     p_qb.launch(q_res, w["w_q_b"], w["s_q_b"], q_raw.view(rows, heads * 192),
                 torch.empty(p_qb.scratch_bytes(rows)["scratch"], dtype=torch.uint8, device="cuda"),
                 scalars=(rows, 0))
     query = torch.empty((rows, heads, 576), dtype=torch.bfloat16, device="cuda")
-    progs["q_absorb_dec"].launch(q_raw, w["w_uk"], w["s_uk"], positions, inv_freq, query, scalars=(rows,))
+    progs["q_absorb_dec"].launch(q_raw, w["w_uk"], w["s_uk"], positions, inv_freq, query, scalars=(rows, 1.0))
     attn = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device="cuda")
     lse = torch.empty((rows, heads), dtype=torch.float32, device="cuda")
     progs["attn_ext"].launch(
@@ -1880,7 +1911,7 @@ def test_ling3_direct_frozen_reference_model_py():
             launch_rows = torch.empty((rows, 512), dtype=torch.bfloat16, device="cuda")
             progs["pack"].launch(
                 qkv_a, w["q_a_norm"], w["kv_a_norm"], slots_i64, positions_r3, inv_freq, q_resid, kv_buf,
-                staging, st_slots, launch_rows, scalars=(rows, 64 * 512, 512),
+                staging, st_slots, launch_rows, scalars=(rows, 64 * 512, 512, 1.0),
             )
             progs["bms_seal_from"].launch(
                 launch_rows, kv_buf,
@@ -1891,12 +1922,12 @@ def test_ling3_direct_frozen_reference_model_py():
         else:
             progs["pack"].launch(
                 qkv_a, w["q_a_norm"], w["kv_a_norm"], slots_i64, positions_r3, inv_freq, q_resid, kv_buf,
-                scalars=(rows,),
+                scalars=(rows, 1.0),
             )
 
         q_raw = _run_fp8(p_qb, q_resid, w["w_q_b"], w["s_q_b"], sc_qb).view(rows, heads, 192)
         query = torch.empty((rows, heads, 576), dtype=torch.bfloat16, device="cuda")
-        progs["q_absorb_dec"].launch(q_raw, w["w_uk"], w["s_uk"], positions_r3, inv_freq, query, scalars=(rows,))
+        progs["q_absorb_dec"].launch(q_raw, w["w_uk"], w["s_uk"], positions_r3, inv_freq, query, scalars=(rows, 1.0))
 
         # Prefill (extend) over all 96 rows
         attn_ext = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device="cuda")
@@ -1925,4 +1956,513 @@ def test_ling3_direct_frozen_reference_model_py():
         assert _rel_l2(out_dec, ref_mla_out[rows - dec_rows:]) < tol, (
             f"{kv_cache} decode vs model.py: {_rel_l2(out_dec, ref_mla_out[rows - dec_rows:]):.4e}"
         )
+
+
+# ---------------------------------------------------------------------------
+# 3. Ling L8 (#566) YaRN 1M rope_mscale F32 Scalar Verification
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kv_cache", ["bf16", "fp8", "i8:bf16", "i8:i8", "i4:bf16", "i4:i8", "i4m:bf16", "i4m:i8"])
+def test_ling3_mla_yarn_1m_rope_mscale_individual_and_e2e_oracle(kv_cache):
+    """Verify YaRN 1M ``rope_mscale = 0.1 * ln(4.0) + 1.0`` (1.138629436111989) across all 8 KV modes:
+    - Individually validates ``k_rope`` (rank_norm_pack + bms_latent) and ``q_rope`` (q_absorb_fp8
+      decode/prefill/live, TP1 h64 + TP2 h32) against independent FP32 and FP64 PyTorch oracles.
+    - Proves ``q_resid``, ``c_kv``, and ``q_nope`` are 100% bit-identical between mscale=1.0 and YaRN 1M.
+    - Proves single-round BF16 ``(cos * mscale).to(bf16)`` separates from double-round and unrounded F32.
+    - Validates end-to-end ``q_absorb -> rank_norm_pack -> dense_mla`` attention logits (LSE) and outputs
+      with unmodified ``mla_softmax_scale = 192^-0.5``."""
+    heads = 64
+    rows = 96  # 1 full sealed page (64) + 1 open tail page (32) for BMS
+    pages = 2
+    mscale = YARN_1M_MSCALE
+    assert abs(mscale - 1.138629436111989) < 1e-12
+
+    gen = torch.Generator(device="cuda").manual_seed(56601)
+    # Use direct BF16 inputs to q_absorb and rank_norm_pack for zero upstream GEMM noise on q_rope/k_rope!
+    qkv_a = (torch.randn((rows, 2176), generator=gen, device="cuda") * 1.2).bfloat16()
+    q_raw = (torch.randn((rows, heads, 192), generator=gen, device="cuda") * 1.2).bfloat16()
+    positions = _make_multimodal_positions(rows, gen)
+    inv_freq = _ling3_inv_freq("cuda")
+    w = _make_mla_layer_weights(heads, seed=56602)
+
+    dec_cap = 64 if kv_cache.startswith("i4m") else 128
+    progs = _mla_progs(heads, kv_cache, max_rows=dec_cap, max_context=4096)
+    g = progs["g"]
+    assert g.softmax_scale == pytest.approx(192.0 ** -0.5)
+
+    slots = torch.arange(rows, dtype=torch.int64, device="cuda")
+
+    def _run_pack_and_q(ms: float):
+        kv_buf = _alloc_kv_cache(g, pages)
+        q_resid = torch.empty((rows, 1536), dtype=torch.bfloat16, device="cuda")
+        if g.is_bms:
+            staging = torch.empty((1, 64, 512), dtype=torch.bfloat16, device="cuda")
+            st_slots = torch.cat([
+                torch.full((64,), -1, dtype=torch.int32, device="cuda"),
+                torch.zeros(32, dtype=torch.int32, device="cuda"),
+            ])
+            launch_rows = torch.empty((rows, 512), dtype=torch.bfloat16, device="cuda")
+            progs["pack"].launch(
+                qkv_a, w["q_a_norm"], w["kv_a_norm"], slots, positions, inv_freq, q_resid, kv_buf,
+                staging, st_slots, launch_rows, scalars=(rows, 64 * 512, 512, ms),
+            )
+            progs["bms_seal_from"].launch(
+                launch_rows, kv_buf,
+                torch.tensor([0], dtype=torch.int32, device="cuda"),
+                torch.tensor([0], dtype=torch.int32, device="cuda"),
+                scalars=(pages, 1),
+            )
+        else:
+            progs["pack"].launch(
+                qkv_a, w["q_a_norm"], w["kv_a_norm"], slots, positions, inv_freq, q_resid, kv_buf,
+                scalars=(rows, ms),
+            )
+        query = torch.empty((rows, heads, 576), dtype=torch.bfloat16, device="cuda")
+        progs["q_absorb_dec"].launch(q_raw, w["w_uk"], w["s_uk"], positions, inv_freq, query, scalars=(rows, ms))
+        return q_resid, kv_buf, query
+
+    q_res_1, kv_1, query_1 = _run_pack_and_q(1.0)
+    q_res_y, kv_y, query_y = _run_pack_and_q(mscale)
+
+    # Prefill q_absorb must match decode q_absorb bit-for-bit at YaRN mscale.
+    query_y_pre = torch.empty_like(query_y)
+    progs["q_absorb_pre"].launch(q_raw, w["w_uk"], w["s_uk"], positions, inv_freq, query_y_pre, scalars=(rows, mscale))
+    torch.cuda.synchronize()
+    assert torch.equal(query_y_pre[:, :, 512:], query_y[:, :, 512:])
+
+    # 1. Non-RoPE slices MUST be 100% bit-identical between mscale=1.0 and YaRN 1M!
+    c_kv_1, k_rope_1 = _unpack_ling3_kv_cache(kv_1, g, rows)
+    c_kv_y, k_rope_y = _unpack_ling3_kv_cache(kv_y, g, rows)
+    assert torch.equal(q_res_y, q_res_1), f"{kv_cache}: q_resid changed under rope_mscale"
+    assert torch.equal(c_kv_y, c_kv_1), f"{kv_cache}: c_kv changed under rope_mscale"
+    assert torch.equal(query_y[:, :, :512], query_1[:, :, :512]), f"{kv_cache}: q_nope changed under rope_mscale"
+
+    # 2. Independent FP32 AND FP64 PyTorch oracles for k_rope and q_rope individually.
+    cos_f32, sin_f32 = _ling3_mrope_phase_oracle(positions, inv_freq, rope_mscale=mscale, use_fp64=False)
+    cos_f64, sin_f64 = _ling3_mrope_phase_oracle(positions, inv_freq, rope_mscale=mscale, use_fp64=True)
+    cos_1, sin_1 = _ling3_mrope_phase_oracle(positions, inv_freq, rope_mscale=1.0, use_fp64=True)
+
+    k_rope_ref_f32 = _rotate_interleaved(qkv_a[:, 2048:2112].float(), cos_f32, sin_f32).bfloat16()
+    k_rope_ref_f64 = _rotate_interleaved(qkv_a[:, 2048:2112].double(), cos_f64.double(), sin_f64.double()).bfloat16()
+    k_rope_ref_1 = _rotate_interleaved(qkv_a[:, 2048:2112].float(), cos_1, sin_1).bfloat16()
+
+    q_rope_ref_f32 = _rotate_interleaved(
+        q_raw[:, :, 128:].float(), cos_f32.unsqueeze(1), sin_f32.unsqueeze(1)
+    ).bfloat16()
+    q_rope_ref_f64 = _rotate_interleaved(
+        q_raw[:, :, 128:].double(), cos_f64.double().unsqueeze(1), sin_f64.double().unsqueeze(1)
+    ).bfloat16()
+    q_rope_ref_1 = _rotate_interleaved(
+        q_raw[:, :, 128:].float(), cos_1.unsqueeze(1), sin_1.unsqueeze(1)
+    ).bfloat16()
+
+    # Check q_rope (BF16 in query[..., 512:]) directly against FP32 and FP64 oracles!
+    err_q_f32 = _rel_l2(query_y[:, :, 512:], q_rope_ref_f32)
+    err_q_f64 = _rel_l2(query_y[:, :, 512:], q_rope_ref_f64)
+    err_q_vs_1 = _rel_l2(query_y[:, :, 512:], q_rope_ref_1)
+    assert err_q_f32 < 2e-4, f"{kv_cache}: q_rope rel_l2 vs FP32 oracle = {err_q_f32:.4e}"
+    assert err_q_f64 < 2e-4, f"{kv_cache}: q_rope rel_l2 vs FP64 oracle = {err_q_f64:.4e}"
+    assert err_q_vs_1 > 0.12, f"{kv_cache}: q_rope must separate from mscale=1.0 (got {err_q_vs_1:.4e})"
+
+    # Check k_rope unpacked from KV cache against FP32 and FP64 oracles!
+    rope_is_i8 = g.kv_layout.rope_fmt == "i8"
+    k_tol = 1.5e-2 if rope_is_i8 else 2e-4
+    err_k_f32 = _rel_l2(k_rope_y, k_rope_ref_f32)
+    err_k_f64 = _rel_l2(k_rope_y, k_rope_ref_f64)
+    err_k_vs_1 = _rel_l2(k_rope_y, k_rope_ref_1)
+    assert err_k_f32 < k_tol, f"{kv_cache}: k_rope rel_l2 vs FP32 oracle = {err_k_f32:.4e}"
+    assert err_k_f64 < k_tol, f"{kv_cache}: k_rope rel_l2 vs FP64 oracle = {err_k_f64:.4e}"
+    assert err_k_vs_1 > 0.12, f"{kv_cache}: k_rope must separate from mscale=1.0 (got {err_k_vs_1:.4e})"
+
+    # 3. For BMS formats: verify split bms_latent + bms_latent_live + bms_open_write parity at YaRN mscale!
+    if g.is_bms:
+        q_res_bl = torch.empty_like(q_res_y)
+        lat_bl = torch.empty((rows, 512), dtype=torch.bfloat16, device="cuda")
+        rope_bl = torch.empty((rows, 64), dtype=torch.bfloat16, device="cuda")
+        progs["bms_latent"].launch(
+            qkv_a, w["q_a_norm"], w["kv_a_norm"], positions, inv_freq, q_res_bl, lat_bl, rope_bl,
+            scalars=(rows, mscale),
+        )
+        kv_bl = _alloc_kv_cache(g, pages)
+        st_bl = torch.empty((1, 64, 512), dtype=torch.bfloat16, device="cuda")
+        st_slots_bl = torch.cat([
+            torch.full((64,), -1, dtype=torch.int32, device="cuda"),
+            torch.zeros(32, dtype=torch.int32, device="cuda"),
+        ])
+        progs["bms_open_write"].launch(lat_bl, rope_bl, kv_bl, st_bl, slots, st_slots_bl, scalars=(64 * 512, pages, rows))
+
+        # bms_latent_live NaN-poisoned tail check at YaRN mscale
+        live_n = 41
+        lr_bl = torch.tensor([live_n], dtype=torch.int32, device="cuda")
+        q_res_bll = torch.full((64, 1536), float("nan"), dtype=torch.bfloat16, device="cuda")
+        lat_bll = torch.full((64, 512), float("nan"), dtype=torch.bfloat16, device="cuda")
+        rope_bll = torch.full((64, 64), float("nan"), dtype=torch.bfloat16, device="cuda")
+        progs["bms_latent_live"].launch(
+            qkv_a[:64], w["q_a_norm"], w["kv_a_norm"], positions[:64], inv_freq,
+            q_res_bll, lat_bll, rope_bll, lr_bl, scalars=(64, mscale),
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(q_res_bl, q_res_y)
+        assert _rel_l2(rope_bl, k_rope_ref_f64) < 2e-4
+        assert torch.equal(kv_bl[1], kv_y[1]), f"{kv_cache}: split bms_latent + open_write must match fused pack byte-for-byte"
+        assert torch.equal(q_res_bll[:live_n], q_res_bl[:live_n]) and torch.isnan(q_res_bll[live_n:]).all()
+        assert torch.equal(lat_bll[:live_n], lat_bl[:live_n]) and torch.isnan(lat_bll[live_n:]).all()
+        assert torch.equal(rope_bll[:live_n], rope_bl[:live_n]) and torch.isnan(rope_bll[live_n:]).all()
+
+    # 4. On bf16 (zero KV quant noise): prove single-round BF16 phase semantics + TP2 (h32) parity!
+    if kv_cache == "bf16":
+        cos_dbl, sin_dbl = _ling3_mrope_phase_oracle(
+            positions, inv_freq, rope_mscale=mscale, rope_mscale_round="double"
+        )
+        cos_unr, sin_unr = _ling3_mrope_phase_oracle(
+            positions, inv_freq, rope_phase_round="f32", rope_mscale=mscale
+        )
+        q_rope_dbl = _rotate_interleaved(
+            q_raw[:, :, 128:].float(), cos_dbl.unsqueeze(1), sin_dbl.unsqueeze(1)
+        ).bfloat16()
+        q_rope_unr = _rotate_interleaved(
+            q_raw[:, :, 128:].float(), cos_unr.unsqueeze(1), sin_unr.unsqueeze(1)
+        ).bfloat16()
+        assert _rel_l2(query_y[:, :, 512:], q_rope_ref_f32) * 5.0 < _rel_l2(query_y[:, :, 512:], q_rope_dbl), (
+            "q_rope must match single-round bf16(cos*mscale) strictly closer than double-round"
+        )
+        assert _rel_l2(query_y[:, :, 512:], q_rope_ref_f32) * 5.0 < _rel_l2(query_y[:, :, 512:], q_rope_unr), (
+            "q_rope must match single-round bf16(cos*mscale) strictly closer than unrounded f32"
+        )
+
+        # TP2 heads=32 q_absorb_fp8 (decode, decode_live, prefill) at YaRN mscale
+        progs32 = _mla_progs(32, "bf16", max_rows=128, max_context=4096)
+        w32 = _make_mla_layer_weights(32, seed=56632)
+        q_raw32 = q_raw[:, :32, :].contiguous()
+        q32_dec = torch.empty((rows, 32, 576), dtype=torch.bfloat16, device="cuda")
+        q32_pre = torch.empty_like(q32_dec)
+        q32_live = torch.full((rows, 32, 576), float("nan"), dtype=torch.bfloat16, device="cuda")
+        lr32 = torch.tensor([37], dtype=torch.int32, device="cuda")
+        progs32["q_absorb_dec"].launch(q_raw32, w32["w_uk"], w32["s_uk"], positions, inv_freq, q32_dec, scalars=(rows, mscale))
+        progs32["q_absorb_pre"].launch(q_raw32, w32["w_uk"], w32["s_uk"], positions, inv_freq, q32_pre, scalars=(rows, mscale))
+        progs32["q_absorb_dec_live"].launch(
+            q_raw32, w32["w_uk"], w32["s_uk"], positions, inv_freq, q32_live, lr32, scalars=(rows, mscale)
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(q32_pre[:, :, 512:], q32_dec[:, :, 512:])
+        assert torch.equal(q32_dec[:, :, 512:], query_y[:, :32, 512:])
+        assert torch.equal(q32_live[:37], q32_dec[:37]) and torch.isnan(q32_live[37:]).all()
+
+    # 5. End-to-end q_absorb -> rank_norm_pack -> dense_mla (extend + decode) attention logits & output!
+    #    Verifies unmodified softmax_scale = 192^-0.5 against independent FP64 PyTorch oracle!
+    page_table = torch.tensor([[0, 1]], dtype=torch.int32, device="cuda")
+    cache_seqlens = torch.tensor([rows], dtype=torch.int32, device="cuda")
+    cu_ext = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
+    attn_y_ext = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device="cuda")
+    lse_y_ext = torch.empty((rows, heads), dtype=torch.float32, device="cuda")
+    sc_ext = torch.empty(max(256, progs["attn_ext"].scratch_bytes(rows)["scratch"]), dtype=torch.uint8, device="cuda")
+    progs["attn_ext"].launch(
+        query_y, kv_y, page_table, cache_seqlens, cu_ext, attn_y_ext, lse_y_ext, sc_ext,
+        scalars=(rows, 1, 2, 1),
+    )
+
+    # Also run mscale=1.0 through dense_mla to prove decisive separation on LSE and attn!
+    attn_1_ext = torch.empty_like(attn_y_ext)
+    lse_1_ext = torch.empty_like(lse_y_ext)
+    progs["attn_ext"].launch(
+        query_1, kv_1, page_table, cache_seqlens, cu_ext, attn_1_ext, lse_1_ext, sc_ext,
+        scalars=(rows, 1, 2, 1),
+    )
+
+    # Decode over tail 32 rows with active_splits=2
+    dec_rows = 32
+    attn_y_dec = torch.empty((dec_rows, heads, 512), dtype=torch.bfloat16, device="cuda")
+    lse_y_dec = torch.empty((dec_rows, heads), dtype=torch.float32, device="cuda")
+    sc_dec = torch.empty(max(256, progs["attn_dec"].scratch_bytes(dec_cap)["scratch"]), dtype=torch.uint8, device="cuda")
+    progs["attn_dec"].launch(
+        query_y[rows - dec_rows:].contiguous(), kv_y, page_table, cache_seqlens,
+        torch.tensor([0, dec_rows], dtype=torch.int32, device="cuda"),
+        attn_y_dec, lse_y_dec, sc_dec, scalars=(dec_rows, 1, 2, 2),
+    )
+    torch.cuda.synchronize()
+
+    # Independent FP64 PyTorch oracle from exact absorbed query_y + dequantized KV (c_kv_y, k_rope_y)
+    # using unmodified softmax_scale = 192.0 ** -0.5!
+    q64 = query_y.double()
+    kv64 = torch.cat((c_kv_y.double(), k_rope_y.double()), dim=-1)  # [rows, 576]
+    logits64 = torch.einsum("thd,sd->ths", q64, kv64) * (192.0 ** -0.5)
+    future = torch.triu(torch.ones((rows, rows), dtype=torch.bool, device="cuda"), diagonal=1)
+    logits64 = logits64.masked_fill(future.unsqueeze(1), float("-inf"))
+    lse_ref64 = torch.logsumexp(logits64, dim=-1).float()  # [rows, heads]
+    probs64 = torch.softmax(logits64, dim=-1)
+    attn_ref64 = torch.einsum("ths,sd->thd", probs64, c_kv_y.double()).float()
+
+    err_lse_ext = _rel_l2(lse_y_ext, lse_ref64)
+    err_lse_dec = _rel_l2(lse_y_dec, lse_ref64[rows - dec_rows:])
+    err_attn_ext = _rel_l2(attn_y_ext, attn_ref64)
+    err_attn_dec = _rel_l2(attn_y_dec, attn_ref64[rows - dec_rows:])
+    assert err_lse_ext < 1.5e-3, f"{kv_cache}: YaRN LSE extend rel_l2 vs FP64 oracle = {err_lse_ext:.4e}"
+    assert err_lse_dec < 1.5e-3, f"{kv_cache}: YaRN LSE decode rel_l2 vs FP64 oracle = {err_lse_dec:.4e}"
+    assert err_attn_ext < 6e-3, f"{kv_cache}: YaRN attn extend rel_l2 vs FP64 oracle = {err_attn_ext:.4e}"
+    assert err_attn_dec < 6e-3, f"{kv_cache}: YaRN attn decode rel_l2 vs FP64 oracle = {err_attn_dec:.4e}"
+    # Decisive separation from mscale=1.0 on attention logits (LSE) and output!
+    assert _rel_l2(lse_y_ext, lse_1_ext) > 1e-2, f"{kv_cache}: YaRN LSE must separate from mscale=1.0"
+    assert _rel_l2(attn_y_ext, attn_1_ext) > 2e-2, f"{kv_cache}: YaRN attn must separate from mscale=1.0"
+
+
+@pytest.mark.parametrize("kv_cache", ["fp8", "i4m:bf16"])
+def test_ling3_mla_yarn_mscale_cuda_graph_live_rows_and_big_pid(kv_cache):
+    """Verify under frozen kernel resolution (zero recompilation):
+    1. CUDA graph capture & replay at BOTH rope_mscale=1.0 AND YaRN 1M (1.1386294...) with
+       NaN-poisoned outputs, alloc == 0, and dynamic live_rows_ptr tail invariance.
+    2. Big-PID Int64 addressing (pid * page_stride > 2^31) at YaRN 1M rope_mscale."""
+    from b12x._lib.runtime_control import kernel_resolution_guard
+
+    heads = 64
+    is_bms = kv_cache.startswith("i4m")
+    cap = 64 if is_bms else 128
+    mscale = YARN_1M_MSCALE
+
+    progs = _mla_progs(heads, kv_cache, max_rows=cap, max_context=4096)
+    g = progs["g"]
+
+    gen = torch.Generator(device="cuda").manual_seed(56610)
+    qkv_a = (torch.randn((cap, 2176), generator=gen, device="cuda") * 0.8).bfloat16()
+    q_raw = (torch.randn((cap, heads, 192), generator=gen, device="cuda") * 0.8).bfloat16()
+    g_logits = (torch.randn((cap, heads), generator=gen, device="cuda") * 0.8).bfloat16()
+    positions = _make_multimodal_positions(cap, gen)
+    inv_freq = _ling3_inv_freq("cuda")
+    w = _make_mla_layer_weights(heads, seed=56611)
+
+    pages = (cap + 63) // 64
+    kv_buf = _alloc_kv_cache(g, pages)
+    q_resid = torch.empty((cap, 1536), dtype=torch.bfloat16, device="cuda")
+    query = torch.empty((cap, heads, 576), dtype=torch.bfloat16, device="cuda")
+    attn = torch.empty((cap, heads, 512), dtype=torch.bfloat16, device="cuda")
+    lse = torch.empty((cap, heads), dtype=torch.float32, device="cuda")
+    out = torch.empty((cap, heads, 128), dtype=torch.bfloat16, device="cuda")
+    sc = torch.empty(max(256, progs["attn_dec_live"].scratch_bytes(cap)["scratch"]), dtype=torch.uint8, device="cuda")
+    slots = torch.arange(cap, dtype=torch.int64, device="cuda")
+    pt = torch.arange(pages, dtype=torch.int32, device="cuda").unsqueeze(0)
+    seqlens = torch.tensor([cap], dtype=torch.int32, device="cuda")
+    cu = torch.tensor([0, cap], dtype=torch.int32, device="cuda")
+    lr = torch.tensor([1], dtype=torch.int32, device="cuda")
+    if is_bms:
+        staging = torch.empty((1, 64, 512), dtype=torch.bfloat16, device="cuda")
+        st_slots = torch.zeros(cap, dtype=torch.int32, device="cuda")
+        launch_rows = torch.empty((cap, 512), dtype=torch.bfloat16, device="cuda")
+
+    def _run_pipeline(ms: float, out_dst: torch.Tensor):
+        if is_bms:
+            progs["pack_live"].launch(
+                qkv_a, w["q_a_norm"], w["kv_a_norm"], slots, positions, inv_freq, q_resid, kv_buf,
+                staging, st_slots, launch_rows, lr, scalars=(cap, 64 * 512, 512, ms),
+            )
+        else:
+            progs["pack_live"].launch(
+                qkv_a, w["q_a_norm"], w["kv_a_norm"], slots, positions, inv_freq, q_resid, kv_buf,
+                lr, scalars=(cap, ms),
+            )
+        progs["q_absorb_dec_live"].launch(
+            q_raw, w["w_uk"], w["s_uk"], positions, inv_freq, query, lr, scalars=(cap, ms)
+        )
+        progs["attn_dec_live"].launch(
+            query, kv_buf, pt, seqlens, cu, attn, lse, sc, lr, scalars=(cap, 1, pages, 2)
+        )
+        progs["gate_uv_dec_live"].launch(attn, w["w_uv"], w["s_uv"], g_logits, out_dst, lr, scalars=(cap,))
+
+    # 1. Frozen kernel resolution: capture once per mscale (1.0 & YaRN 1M) with ZERO recompilation,
+    #    then replay across dynamic live_rows_ptr values with NaN-poisoned outputs & alloc == 0!
+    with kernel_resolution_guard("ling3_mla_yarn_mscale_frozen"):
+        # Warmup eager pass under guard (proves no lazy compile on mscale change!)
+        for ms in (1.0, mscale):
+            lr.fill_(19)
+            seqlens.fill_(19)
+            cu[1] = 19
+            _run_pipeline(ms, out)
+        torch.cuda.synchronize()
+
+        graphs: dict[float, torch.cuda.CUDAGraph] = {}
+        for ms in (1.0, mscale):
+            g_cap = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_cap):
+                _run_pipeline(ms, out)
+            graphs[ms] = g_cap
+
+        live_counts = (23, 53) if is_bms else (37, 89)
+        replayed_outs: dict[tuple[float, int], torch.Tensor] = {}
+        replayed_queries: dict[tuple[float, int], torch.Tensor] = {}
+        for live_n in live_counts:
+            for ms in (1.0, mscale):
+                lr.fill_(live_n)
+                seqlens.fill_(live_n)
+                cu[1] = live_n
+
+                # Eager reference
+                out_ref = torch.full((cap, heads, 128), float("nan"), dtype=torch.bfloat16, device="cuda")
+                _run_pipeline(ms, out_ref)
+                q_ref = query.clone()
+                torch.cuda.synchronize()
+
+                # Poison outputs with NaN, replay graph, assert alloc == 0 & bit-exact parity + NaN tail!
+                q_resid.fill_(float("nan"))
+                query.fill_(float("nan"))
+                attn.fill_(float("nan"))
+                lse.fill_(float("nan"))
+                out.fill_(float("nan"))
+                kv_buf.zero_()
+                torch.cuda.synchronize()
+                mem_before = torch.cuda.memory_allocated()
+                graphs[ms].replay()
+                torch.cuda.synchronize()
+                assert torch.cuda.memory_allocated() == mem_before
+                assert torch.equal(query[:live_n], q_ref[:live_n]) and torch.isnan(query[live_n:]).all()
+                assert torch.equal(out[:live_n], out_ref[:live_n]) and torch.isnan(out[live_n:]).all()
+                replayed_outs[(ms, live_n)] = out[:live_n].clone()
+                replayed_queries[(ms, live_n)] = query[:live_n].clone()
+
+            # Verify graph(1.0) vs graph(YaRN 1M) keep q_nope bit-identical and separate on q_rope & out!
+            assert torch.equal(replayed_queries[(1.0, live_n)][:, :, :512], replayed_queries[(mscale, live_n)][:, :, :512])
+            assert _rel_l2(replayed_queries[(1.0, live_n)][:, :, 512:], replayed_queries[(mscale, live_n)][:, :, 512:]) > 0.12
+            assert _rel_l2(replayed_outs[(1.0, live_n)], replayed_outs[(mscale, live_n)]) > 2e-2
+
+    # 2. Big-PID Int64 addressing (pid * page_stride > 2^31) at YaRN 1M rope_mscale!
+    rows_bp = 96
+    min_pages_2g = ((1 << 31) // g.page_stride_bytes) + 64
+    num_pages = min_pages_2g + 4
+    high_p0, high_p1 = min_pages_2g, min_pages_2g + 1
+    assert high_p0 * g.page_stride_bytes > (1 << 31)
+
+    qkv_bp = (torch.randn((rows_bp, 2176), generator=gen, device="cuda") * 0.6).bfloat16()
+    q_raw_bp = (torch.randn((rows_bp, heads, 192), generator=gen, device="cuda") * 0.6).bfloat16()
+    pos_bp = _make_multimodal_positions(rows_bp, gen)
+    q_bp = torch.empty((rows_bp, heads, 576), dtype=torch.bfloat16, device="cuda")
+    progs["q_absorb_dec"].launch(q_raw_bp, w["w_uk"], w["s_uk"], pos_bp, inv_freq, q_bp, scalars=(rows_bp, mscale))
+
+    ctrl_kv = _alloc_kv_cache(g, 2)
+    big_kv = (
+        torch.empty((num_pages, g.page_stride_bytes), dtype=torch.uint8, device="cuda")
+        if is_bms
+        else torch.empty((num_pages, 64, g.record_bytes), dtype=torch.uint8, device="cuda")
+    )
+    q_res_lo = torch.empty((rows_bp, 1536), dtype=torch.bfloat16, device="cuda")
+    q_res_hi = torch.empty_like(q_res_lo)
+    slots_lo = torch.arange(rows_bp, dtype=torch.int64, device="cuda")
+    slots_hi = torch.cat([
+        torch.arange(64, dtype=torch.int64, device="cuda") + high_p0 * 64,
+        torch.arange(32, dtype=torch.int64, device="cuda") + high_p1 * 64,
+    ])
+    if is_bms:
+        st_bp = torch.empty((1, 64, 512), dtype=torch.bfloat16, device="cuda")
+        st_slots_bp = torch.full((rows_bp,), -1, dtype=torch.int32, device="cuda")
+        lr_lo = torch.empty((rows_bp, 512), dtype=torch.bfloat16, device="cuda")
+        lr_hi = torch.empty((rows_bp, 512), dtype=torch.bfloat16, device="cuda")
+        progs["pack"].launch(qkv_bp, w["q_a_norm"], w["kv_a_norm"], slots_lo, pos_bp, inv_freq,
+                             q_res_lo, ctrl_kv, st_bp, st_slots_bp, lr_lo, scalars=(rows_bp, 64 * 512, 512, mscale))
+        progs["bms_seal_from"].launch(lr_lo, ctrl_kv, torch.tensor([0], dtype=torch.int32, device="cuda"),
+                                      torch.tensor([0], dtype=torch.int32, device="cuda"), scalars=(2, 1))
+        progs["pack"].launch(qkv_bp, w["q_a_norm"], w["kv_a_norm"], slots_hi, pos_bp, inv_freq,
+                             q_res_hi, big_kv, st_bp, st_slots_bp, lr_hi, scalars=(rows_bp, 64 * 512, 512, mscale))
+        progs["bms_seal_from"].launch(lr_hi, big_kv, torch.tensor([0], dtype=torch.int32, device="cuda"),
+                                      torch.tensor([high_p0], dtype=torch.int32, device="cuda"), scalars=(num_pages, 1))
+    else:
+        progs["pack"].launch(qkv_bp, w["q_a_norm"], w["kv_a_norm"], slots_lo, pos_bp, inv_freq,
+                             q_res_lo, ctrl_kv, scalars=(rows_bp, mscale))
+        progs["pack"].launch(qkv_bp, w["q_a_norm"], w["kv_a_norm"], slots_hi, pos_bp, inv_freq,
+                             q_res_hi, big_kv, scalars=(rows_bp, mscale))
+
+    pt_lo = torch.tensor([[0, 1]], dtype=torch.int32, device="cuda")
+    pt_hi = torch.tensor([[high_p0, high_p1]], dtype=torch.int32, device="cuda")
+    seqlens_bp = torch.tensor([rows_bp], dtype=torch.int32, device="cuda")
+    cu_dec = torch.tensor([0, 32], dtype=torch.int32, device="cuda")
+    sc_dec = torch.empty(max(256, progs["attn_dec"].scratch_bytes(cap)["scratch"]), dtype=torch.uint8, device="cuda")
+    a_lo = torch.empty((32, heads, 512), dtype=torch.bfloat16, device="cuda")
+    l_lo = torch.empty((32, heads), dtype=torch.float32, device="cuda")
+    a_hi = torch.empty_like(a_lo)
+    l_hi = torch.empty_like(l_lo)
+    progs["attn_dec"].launch(q_bp[64:].contiguous(), ctrl_kv, pt_lo, seqlens_bp, cu_dec, a_lo, l_lo, sc_dec,
+                             scalars=(32, 1, 2, 2))
+    progs["attn_dec"].launch(q_bp[64:].contiguous(), big_kv, pt_hi, seqlens_bp, cu_dec, a_hi, l_hi, sc_dec,
+                             scalars=(32, 1, 2, 2))
+    torch.cuda.synchronize()
+    assert torch.equal(q_res_hi, q_res_lo)
+    assert torch.equal(a_hi, a_lo) and torch.equal(l_hi, l_lo)
+    del big_kv
+    torch.cuda.empty_cache()
+
+
+def test_ling3_mla_rope_mscale_fail_closed_gpu():
+    """Prove invalid rope_mscale values (NaN, +/-inf, 0.0, negative, float32 overflow/underflow, bool)
+    fail closed BEFORE kernel launch across all 3 RoPE program families (base & _live, non-BMS & BMS)."""
+    heads = 64
+    rows = 16
+    progs_fp8 = _mla_progs(heads, "fp8", max_rows=64, max_context=4096)
+    progs_bms = _mla_progs(heads, "i4m:bf16", max_rows=64, max_context=4096)
+    w = _make_mla_layer_weights(heads, seed=56620)
+    gen = torch.Generator(device="cuda").manual_seed(56621)
+
+    qkv_a = torch.randn((rows, 2176), generator=gen, device="cuda").bfloat16()
+    q_raw = torch.randn((rows, heads, 192), generator=gen, device="cuda").bfloat16()
+    positions = _make_multimodal_positions(rows, gen)
+    inv_freq = _ling3_inv_freq("cuda")
+    slots = torch.arange(rows, dtype=torch.int64, device="cuda")
+    lr = torch.tensor([rows], dtype=torch.int32, device="cuda")
+
+    q_res = torch.full((rows, 1536), float("nan"), dtype=torch.bfloat16, device="cuda")
+    lat = torch.full((rows, 512), float("nan"), dtype=torch.bfloat16, device="cuda")
+    rope = torch.full((rows, 64), float("nan"), dtype=torch.bfloat16, device="cuda")
+    query = torch.full((rows, heads, 576), float("nan"), dtype=torch.bfloat16, device="cuda")
+    kv_fp8 = _alloc_kv_cache(progs_fp8["g"], 1)
+    kv_bms = _alloc_kv_cache(progs_bms["g"], 1)
+    staging = torch.empty((1, 64, 512), dtype=torch.bfloat16, device="cuda")
+    st_slots = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    launch_rows = torch.full((rows, 512), float("nan"), dtype=torch.bfloat16, device="cuda")
+
+    for bad in (float("nan"), float("inf"), float("-inf"), 0.0, -0.0, -1.0, 1e39, 1e-46, True, False):
+        with pytest.raises(ValueError, match="rope_mscale"):
+            progs_fp8["pack"].launch(
+                qkv_a, w["q_a_norm"], w["kv_a_norm"], slots, positions, inv_freq, q_res, kv_fp8,
+                scalars=(rows, bad),
+            )
+        with pytest.raises(ValueError, match="rope_mscale"):
+            progs_fp8["pack_live"].launch(
+                qkv_a, w["q_a_norm"], w["kv_a_norm"], slots, positions, inv_freq, q_res, kv_fp8, lr,
+                scalars=(rows, bad),
+            )
+        with pytest.raises(ValueError, match="rope_mscale"):
+            progs_bms["pack"].launch(
+                qkv_a, w["q_a_norm"], w["kv_a_norm"], slots, positions, inv_freq, q_res, kv_bms,
+                staging, st_slots, launch_rows, scalars=(rows, 64 * 512, 512, bad),
+            )
+        with pytest.raises(ValueError, match="rope_mscale"):
+            progs_bms["pack_live"].launch(
+                qkv_a, w["q_a_norm"], w["kv_a_norm"], slots, positions, inv_freq, q_res, kv_bms,
+                staging, st_slots, launch_rows, lr, scalars=(rows, 64 * 512, 512, bad),
+            )
+        with pytest.raises(ValueError, match="rope_mscale"):
+            progs_bms["bms_latent"].launch(
+                qkv_a, w["q_a_norm"], w["kv_a_norm"], positions, inv_freq, q_res, lat, rope,
+                scalars=(rows, bad),
+            )
+        with pytest.raises(ValueError, match="rope_mscale"):
+            progs_bms["bms_latent_live"].launch(
+                qkv_a, w["q_a_norm"], w["kv_a_norm"], positions, inv_freq, q_res, lat, rope, lr,
+                scalars=(rows, bad),
+            )
+        with pytest.raises(ValueError, match="rope_mscale"):
+            progs_fp8["q_absorb_dec"].launch(
+                q_raw, w["w_uk"], w["s_uk"], positions, inv_freq, query, scalars=(rows, bad),
+            )
+        with pytest.raises(ValueError, match="rope_mscale"):
+            progs_fp8["q_absorb_dec_live"].launch(
+                q_raw, w["w_uk"], w["s_uk"], positions, inv_freq, query, lr, scalars=(rows, bad),
+            )
+        with pytest.raises(ValueError, match="rope_mscale"):
+            progs_fp8["q_absorb_pre"].launch(
+                q_raw, w["w_uk"], w["s_uk"], positions, inv_freq, query, scalars=(rows, bad),
+            )
+
+    torch.cuda.synchronize()
+    assert torch.isnan(q_res).all()
+    assert torch.isnan(lat).all()
+    assert torch.isnan(rope).all()
+    assert torch.isnan(query).all()
+    assert torch.isnan(launch_rows).all()
+
 

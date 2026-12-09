@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import math
 import os
 import sys
 from pathlib import Path
@@ -423,7 +424,51 @@ def test_ling3_mla_exported_program_abi_and_validate_scalars_pinned(monkeypatch)
             return ("kv_cache", "bfloat16", "[pages,64,576]", role, 16)
         return ("kv_cache", "uint8", f"[pages,64,{g.record_bytes}]", role, 16)
 
-    # 1. rank_norm_pack across all 8 KV formats (+ live_rows + BMS validate_scalars).
+    yarn_1m_mscale = 0.1 * math.log(4.0) + 1.0
+    bad_mscales = (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        0.0,
+        -0.0,
+        -1.0,
+        -0.25,
+        1e39,   # finite float64, overflows to +inf in float32
+        1e-46,  # positive float64, flushes to 0.0 in float32
+        True,
+        False,
+        "1.0",
+        None,
+    )
+
+    def _check_rope_validator_2(prog):
+        v = prog.validate_scalars
+        assert v is not None
+        v((0, 1.0))
+        v((8, 1.0))
+        v((8, 1))
+        v((8, yarn_1m_mscale))
+        for bad in bad_mscales:
+            with pytest.raises(ValueError, match="rope_mscale"):
+                v((8, bad))
+        for bad_rows in (-1, True, False, 1.5):
+            with pytest.raises(ValueError, match="rows"):
+                v((bad_rows, 1.0))
+        for bad_arity in ((8,), (8, 1.0, 2.0)):
+            with pytest.raises(ValueError):
+                v(bad_arity)
+
+    # 0. Non-Ling mla_bms.py writer contract stays 100% untouched (2 scalars, no rope_mscale).
+    assert [(s.name, s.ctype) for s in mla_bms.mla_bms_writer_scalars()] == [
+        ("staging_slot_stride", "int64"),
+        ("launch_rows_stride", "int64"),
+    ]
+    mla_bms.validate_mla_bms_writer_scalars((8, 0, 0))
+    mla_bms.validate_mla_bms_writer_scalars((8, 64 * 512, 512))
+    with pytest.raises(ValueError):
+        mla_bms.validate_mla_bms_writer_scalars((8, 512, 0))
+
+    # 1. rank_norm_pack across all 8 KV formats (+ live_rows + rope_mscale/BMS validate_scalars).
     for fmt in LING3_MLA_ALL_KV_FORMATS:
         g = LingMlaGeometry(kv_cache=fmt)
         for live_rows in (False, True):
@@ -448,21 +493,34 @@ def test_ling3_mla_exported_program_abi_and_validate_scalars_pinned(monkeypatch)
                 expected_ptrs.append(("live_rows_ptr", "int32", "[1]", "in", 4))
             ptrs, scalars = _abi_with_align(prog)
             assert ptrs == expected_ptrs, (fmt, live_rows)
+            assert prog.geometry["rope_mscale"] == "runtime_float32"
             if g.is_bms:
                 assert scalars == [
                     ("rows", "int32"),
                     ("staging_slot_stride", "int64"),
                     ("launch_rows_stride", "int64"),
+                    ("rope_mscale", "float32"),
                 ]
                 assert prog.validate_scalars is not None
-                prog.validate_scalars((8, 0, 0))
-                prog.validate_scalars((8, 64 * 512, 512))
+                prog.validate_scalars((0, 0, 0, 1.0))
+                prog.validate_scalars((8, 0, 0, 1.0))
+                prog.validate_scalars((8, 64 * 512, 512, yarn_1m_mscale))
                 with pytest.raises(ValueError):
-                    prog.validate_scalars((8, 512, 0))
+                    prog.validate_scalars((8, 512, 0, 1.0))
                 with pytest.raises(ValueError):
-                    prog.validate_scalars((8, 64 * 512, 256))
+                    prog.validate_scalars((8, 64 * 512, 256, 1.0))
+                for bad in bad_mscales:
+                    with pytest.raises(ValueError, match="rope_mscale"):
+                        prog.validate_scalars((8, 0, 0, bad))
+                for bad_rows in (-1, True, False, 1.5):
+                    with pytest.raises(ValueError, match="rows"):
+                        prog.validate_scalars((bad_rows, 0, 0, 1.0))
+                for bad_arity in ((8, 0, 0), (8, 0, 0, 1.0, 2.0)):
+                    with pytest.raises(ValueError):
+                        prog.validate_scalars(bad_arity)
             else:
-                assert scalars == [("rows", "int32")]
+                assert scalars == [("rows", "int32"), ("rope_mscale", "float32")]
+                _check_rope_validator_2(prog)
 
     # 2. Split BMS latent pre-pass + open_write / seal / seal_from_launch_rows.
     for live_rows in (False, True):
@@ -481,7 +539,9 @@ def test_ling3_mla_exported_program_abi_and_validate_scalars_pinned(monkeypatch)
             expected_ptrs.append(("live_rows_ptr", "int32", "[1]", "in", 4))
         ptrs, scalars = _abi_with_align(prog)
         assert ptrs == expected_ptrs
-        assert scalars == [("rows", "int32")]
+        assert scalars == [("rows", "int32"), ("rope_mscale", "float32")]
+        assert prog.geometry["rope_mscale"] == "runtime_float32"
+        _check_rope_validator_2(prog)
 
     for bms_fmt in ("i4m:bf16", "i4m:i8"):
         g = LingMlaGeometry(kv_cache=bms_fmt)
@@ -544,7 +604,9 @@ def test_ling3_mla_exported_program_abi_and_validate_scalars_pinned(monkeypatch)
             ]
             if live_rows:
                 expected_qa.append(("live_rows_ptr", "int32", "[1]", "in", 4))
-            assert _abi_with_align(qa) == (expected_qa, [("rows", "int32")])
+            assert _abi_with_align(qa) == (expected_qa, [("rows", "int32"), ("rope_mscale", "float32")])
+            assert qa.geometry["rope_mscale"] == "runtime_float32"
+            _check_rope_validator_2(qa)
 
             uv = compile_ling3_mla_uv_fp8_aot(g, mode=mode, live_rows=live_rows)
             expected_uv = [

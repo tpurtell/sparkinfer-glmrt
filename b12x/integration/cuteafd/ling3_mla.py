@@ -18,8 +18,10 @@ prefill/extend (``m4096``):
 * ``mrope_layout = "video_rope"`` (``mrope_section = (8, 12, 12)``: pairs ``0..23``
   alternate H/W, pairs ``24..31`` take T; signed Int64 ``positions[row, 3]`` supports
   negative centred vLLM H/W coordinates), ``rope_pairing = "interleaved"``,
-  ``rope_phase_round = "bf16"`` (exact FP32 cos/sin rounded to BF16 before rotation)
-* ``mla_softmax_scale = "qk_head_dim"`` (``192^-0.5``, no YaRN mscale)
+  ``rope_phase_round = "bf16"`` (exact FP32 ``cos/sin * rope_mscale`` rounded once
+  to BF16 before rotation; runtime ``rope_mscale: float32`` scalar validated finite
+  ``> 0.0``, 100% bit-identical at ``1.0``)
+* ``mla_softmax_scale = "qk_head_dim"`` (``192^-0.5``, never modified by ``rope_mscale``)
 * ``mla_gate_input = "normed"``, ``mla_gate_round = "bf16"``: head-wise scalar gate
   ``bf16(sigmoid(f32(g_logits[row, head])))`` applied via unfused ``uv_fp8`` +
   ``pointwise.HeadGate`` OR bit-identical fused ``BatchedFp8GateUvGemm``
@@ -36,6 +38,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 import math
+import numbers
+import struct
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -415,6 +419,55 @@ def make_ling3_dense_mla_scalar_validator(
     return _validate
 
 
+def _validate_non_negative_rows(rows: object, *, prog: str) -> None:
+    if isinstance(rows, bool) or not isinstance(rows, int):
+        raise ValueError(f"{prog} rows must be an int, got {rows!r}")
+    if rows < 0:
+        raise ValueError(f"{prog} rows must be non-negative, got {rows}")
+
+
+def _validate_rope_mscale(value: object, *, prog: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{prog} rope_mscale must be a finite positive float, got {value!r}")
+    m = float(value)
+    if not math.isfinite(m) or m <= 0.0:
+        raise ValueError(f"{prog} rope_mscale must be finite and > 0.0, got {value!r}")
+    try:
+        m32 = struct.unpack("<f", struct.pack("<f", m))[0]
+    except OverflowError as exc:
+        raise ValueError(f"{prog} rope_mscale overflows float32, got {value!r}") from exc
+    if not math.isfinite(m32) or m32 <= 0.0:
+        raise ValueError(f"{prog} rope_mscale must be finite and > 0.0 in float32, got {value!r}")
+
+
+def validate_ling3_mla_rope_scalars(scalars: Sequence[object]) -> None:
+    """Host validator for Ling MLA RoPE programs with ``(rows, rope_mscale)`` scalars."""
+    if len(scalars) != 2:
+        raise ValueError(f"ling3_mla expects 2 scalars (rows, rope_mscale), got {len(scalars)}")
+    rows, rope_mscale = scalars
+    _validate_non_negative_rows(rows, prog="ling3_mla")
+    _validate_rope_mscale(rope_mscale, prog="ling3_mla")
+
+
+def validate_ling3_mla_bms_rank_norm_pack_scalars(scalars: Sequence[object]) -> None:
+    """Host validator for Ling BMS ``rank_norm_pack`` ``(rows, staging_slot_stride, launch_rows_stride, rope_mscale)``."""
+    if len(scalars) != 4:
+        raise ValueError(
+            "ling3_mla_rank_norm_pack (BMS) expects 4 scalars "
+            f"(rows, staging_slot_stride, launch_rows_stride, rope_mscale), got {len(scalars)}"
+        )
+    _validate_non_negative_rows(scalars[0], prog="ling3_mla_rank_norm_pack")
+    validate_mla_bms_writer_scalars(scalars[:-1])
+    _validate_rope_mscale(scalars[-1], prog="ling3_mla_rank_norm_pack")
+
+
+_ROPE_MSCALE_SCALAR = Scalar(
+    "rope_mscale",
+    "float32",
+    "YaRN RoPE cos/sin attention_scaling (finite > 0.0; 1.0 disables scaling)",
+)
+
+
 # ---------------------------------------------------------------------------
 # Ling video_rope M-RoPE + L1b BF16 phase rounding
 # ---------------------------------------------------------------------------
@@ -443,10 +496,10 @@ def _video_mrope_position(
 
 
 @cute.jit
-def _bf16_cos_sin(angle: Float32) -> tuple[Float32, Float32]:
-    """Frozen L1b ``rope_phase_round='bf16'``: exact FP32 trig rounded to BF16 (RNE)."""
-    c = _bf16(cute.math.cos(angle, fastmath=False))
-    s = _bf16(cute.math.sin(angle, fastmath=False))
+def _bf16_cos_sin(angle: Float32, rope_mscale: Float32) -> tuple[Float32, Float32]:
+    """Frozen L1b/L8 ``rope_phase_round='bf16'``: exact FP32 ``trig * rope_mscale`` rounded once to BF16 (RNE)."""
+    c = _bf16(cute.math.cos(angle, fastmath=False) * rope_mscale)
+    s = _bf16(cute.math.sin(angle, fastmath=False) * rope_mscale)
     return c, s
 
 
@@ -487,6 +540,7 @@ class _LingRankNormPack:
         q_resid: cute.Pointer,
         cache: cute.Pointer,
         rows: Int32,
+        rope_mscale: Float32,
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
         staging: cute.Pointer | None = None,
@@ -500,23 +554,25 @@ class _LingRankNormPack:
                 if cutlass.const_expr(live_rows_ptr is None):
                     self.kernel(
                         qkv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, cache,
+                        rope_mscale,
                         staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
                         staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride,
                     ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
                 else:
                     self.kernel(
                         qkv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, cache,
+                        rope_mscale,
                         rows=rows, live_rows_ptr=live_rows_ptr,
                         staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
                         staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride,
                     ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
             elif cutlass.const_expr(live_rows_ptr is None):
                 self.kernel(
-                    qkv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, cache
+                    qkv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, cache, rope_mscale
                 ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
             else:
                 self.kernel(
-                    qkv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, cache,
+                    qkv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, cache, rope_mscale,
                     rows=rows, live_rows_ptr=live_rows_ptr,
                 ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
 
@@ -532,9 +588,13 @@ class _LingRankNormPack:
         q_resid: cute.Pointer,
         kv_cache: cute.Pointer,
         rows: Int32,
+        rope_mscale: Float32,
         stream: cuda.CUstream,
     ):
-        self._launch(qkv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, kv_cache, rows, stream)
+        self._launch(
+            qkv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, kv_cache,
+            rows, rope_mscale, stream,
+        )
 
     @cute.kernel
     def kernel(
@@ -547,6 +607,7 @@ class _LingRankNormPack:
         inv_freq: cute.Pointer,
         q_resid: cute.Pointer,
         cache: cute.Pointer,
+        rope_mscale: Float32,
         rows: Int32 | None = None,
         live_rows_ptr: cute.Pointer | None = None,
         staging: cute.Pointer | None = None,
@@ -596,7 +657,7 @@ class _LingRankNormPack:
                     angle = _video_mrope_position(
                         positions, row, pair, self.g.mrope_section[1], self.g.mrope_section[2]
                     ) * Float32(inv_freq[pair])
-                    c, s = _bf16_cos_sin(angle)
+                    c, s = _bf16_cos_sin(angle, rope_mscale)
                     x0 = Float32(qkv_a[qkv_base + Int64(self.q_rank + 512) + pair * Int64(2)])
                     x1 = Float32(qkv_a[qkv_base + Int64(self.q_rank + 512) + pair * Int64(2) + Int64(1)])
                     rec[Int64(512) + pair * Int64(2)] = (x0 * c - x1 * s).to(BFloat16)
@@ -625,7 +686,7 @@ class _LingRankNormPack:
                     angle = _video_mrope_position(
                         positions, row, pair, self.g.mrope_section[1], self.g.mrope_section[2]
                     ) * Float32(inv_freq[pair])
-                    c, s = _bf16_cos_sin(angle)
+                    c, s = _bf16_cos_sin(angle, rope_mscale)
                     x0 = Float32(qkv_a[qkv_base + Int64(self.q_rank + 512) + pair * Int64(2)])
                     x1 = Float32(qkv_a[qkv_base + Int64(self.q_rank + 512) + pair * Int64(2) + Int64(1)])
                     tail = cute.make_ptr(BFloat16, record + Int64(528), cute.AddressSpace.gmem, assumed_align=2)
@@ -677,7 +738,7 @@ class _LingRankNormPack:
                     angle = _video_mrope_position(
                         positions, row, pair, self.g.mrope_section[1], self.g.mrope_section[2]
                     ) * Float32(inv_freq[pair])
-                    c, s = _bf16_cos_sin(angle)
+                    c, s = _bf16_cos_sin(angle, rope_mscale)
                     x0 = Float32(qkv_a[qkv_base + Int64(self.q_rank + 512) + pair * Int64(2)])
                     x1 = Float32(qkv_a[qkv_base + Int64(self.q_rank + 512) + pair * Int64(2) + Int64(1)])
                     r0 = _bf16(x0 * c - x1 * s)
@@ -707,11 +768,12 @@ class _LingRankNormPackLive:
         kv_cache: cute.Pointer,
         live_rows_ptr: cute.Pointer,
         rows: Int32,
+        rope_mscale: Float32,
         stream: cuda.CUstream,
     ):
         self.inner._launch(
             qkv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, kv_cache,
-            rows, stream, live_rows_ptr=live_rows_ptr,
+            rows, rope_mscale, stream, live_rows_ptr=live_rows_ptr,
         )
 
 
@@ -736,11 +798,12 @@ class _LingRankNormPackBms:
         rows: Int32,
         staging_slot_stride: Int64,
         launch_rows_stride: Int64,
+        rope_mscale: Float32,
         stream: cuda.CUstream,
     ):
         self.inner._launch(
             qkv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, kv_cache,
-            rows, stream,
+            rows, rope_mscale, stream,
             staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
             staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride,
         )
@@ -768,11 +831,12 @@ class _LingRankNormPackBmsLive:
         rows: Int32,
         staging_slot_stride: Int64,
         launch_rows_stride: Int64,
+        rope_mscale: Float32,
         stream: cuda.CUstream,
     ):
         self.inner._launch(
             qkv_a, q_norm, kv_norm, slots, positions, inv_freq, q_resid, kv_cache,
-            rows, stream, live_rows_ptr=live_rows_ptr,
+            rows, rope_mscale, stream, live_rows_ptr=live_rows_ptr,
             staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
             staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride,
         )
@@ -799,17 +863,19 @@ class _LingBmsLatent:
         latent: cute.Pointer,
         rope: cute.Pointer,
         rows: Int32,
+        rope_mscale: Float32,
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
     ):
         if rows > Int32(0):
             if cutlass.const_expr(live_rows_ptr is None):
-                self.kernel(qkv_a, q_norm, kv_norm, positions, inv_freq, q_resid, latent, rope).launch(
-                    grid=(rows, 1, 1), block=(256, 1, 1), stream=stream
-                )
+                self.kernel(
+                    qkv_a, q_norm, kv_norm, positions, inv_freq, q_resid, latent, rope, rope_mscale
+                ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
             else:
                 self.kernel(
-                    qkv_a, q_norm, kv_norm, positions, inv_freq, q_resid, latent, rope, rows, live_rows_ptr
+                    qkv_a, q_norm, kv_norm, positions, inv_freq, q_resid, latent, rope,
+                    rope_mscale, rows, live_rows_ptr,
                 ).launch(grid=(rows, 1, 1), block=(256, 1, 1), stream=stream)
 
     @cute.jit
@@ -824,9 +890,13 @@ class _LingBmsLatent:
         latent: cute.Pointer,
         rope: cute.Pointer,
         rows: Int32,
+        rope_mscale: Float32,
         stream: cuda.CUstream,
     ):
-        self._launch(qkv_a, q_norm, kv_norm, positions, inv_freq, q_resid, latent, rope, rows, stream)
+        self._launch(
+            qkv_a, q_norm, kv_norm, positions, inv_freq, q_resid, latent, rope,
+            rows, rope_mscale, stream,
+        )
 
     @cute.kernel
     def kernel(
@@ -839,6 +909,7 @@ class _LingBmsLatent:
         q_resid: cute.Pointer,
         latent: cute.Pointer,
         rope: cute.Pointer,
+        rope_mscale: Float32,
         rows: Int32 | None = None,
         live_rows_ptr: cute.Pointer | None = None,
     ):
@@ -877,7 +948,7 @@ class _LingBmsLatent:
             angle = _video_mrope_position(
                 positions, row, pair, self.g.mrope_section[1], self.g.mrope_section[2]
             ) * Float32(inv_freq[pair])
-            c, s = _bf16_cos_sin(angle)
+            c, s = _bf16_cos_sin(angle, rope_mscale)
             x0 = Float32(qkv_a[qkv_base + Int64(self.q_rank + 512) + pair * Int64(2)])
             x1 = Float32(qkv_a[qkv_base + Int64(self.q_rank + 512) + pair * Int64(2) + Int64(1)])
             rope[row * Int64(64) + pair * Int64(2)] = (x0 * c - x1 * s).to(BFloat16)
@@ -901,11 +972,12 @@ class _LingBmsLatentLive:
         rope: cute.Pointer,
         live_rows_ptr: cute.Pointer,
         rows: Int32,
+        rope_mscale: Float32,
         stream: cuda.CUstream,
     ):
         self.inner._launch(
             qkv_a, q_norm, kv_norm, positions, inv_freq, q_resid, latent, rope,
-            rows, stream, live_rows_ptr=live_rows_ptr,
+            rows, rope_mscale, stream, live_rows_ptr=live_rows_ptr,
         )
 
 
@@ -931,18 +1003,19 @@ class _LingQueryTailRope:
         inv_freq: cute.Pointer,
         query: cute.Pointer,
         rows: Int32,
+        rope_mscale: Float32,
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
     ):
         if rows > Int32(0):
             if cutlass.const_expr(live_rows_ptr is None):
-                self.kernel(q_raw, positions, inv_freq, query).launch(
+                self.kernel(q_raw, positions, inv_freq, query, rope_mscale).launch(
                     grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream
                 )
             else:
-                self.kernel(q_raw, positions, inv_freq, query, rows, live_rows_ptr).launch(
-                    grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream
-                )
+                self.kernel(
+                    q_raw, positions, inv_freq, query, rope_mscale, rows, live_rows_ptr
+                ).launch(grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
 
     @cute.jit
     def __call__(
@@ -952,9 +1025,10 @@ class _LingQueryTailRope:
         inv_freq: cute.Pointer,
         query: cute.Pointer,
         rows: Int32,
+        rope_mscale: Float32,
         stream: cuda.CUstream,
     ):
-        self._launch(q_raw, positions, inv_freq, query, rows, stream)
+        self._launch(q_raw, positions, inv_freq, query, rows, rope_mscale, stream)
 
     @cute.kernel
     def kernel(
@@ -963,6 +1037,7 @@ class _LingQueryTailRope:
         positions: cute.Pointer,
         inv_freq: cute.Pointer,
         query: cute.Pointer,
+        rope_mscale: Float32,
         rows: Int32 | None = None,
         live_rows_ptr: cute.Pointer | None = None,
     ):
@@ -974,7 +1049,7 @@ class _LingQueryTailRope:
         angle = _video_mrope_position(
             positions, Int64(row), pair, self.mrope_section[1], self.mrope_section[2]
         ) * Float32(inv_freq[pair])
-        c, s = _bf16_cos_sin(angle)
+        c, s = _bf16_cos_sin(angle, rope_mscale)
         h = Int64(row) * Int64(self.heads) + Int64(head)
         src = h * Int64(192) + Int64(128) + pair * Int64(2)
         dst = h * Int64(576) + Int64(512) + pair * Int64(2)
@@ -1011,12 +1086,16 @@ class _LingQAbsorbFp8:
         inv_freq: cute.Pointer,
         query: cute.Pointer,
         rows: Int32,
+        rope_mscale: Float32,
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
     ):
         if rows > Int32(0):
             self.uk(q_raw, w_uk, s_uk, query, rows, stream, live_rows_ptr=live_rows_ptr)
-            self.tail._launch(q_raw, positions, inv_freq, query, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.tail._launch(
+                q_raw, positions, inv_freq, query, rows, rope_mscale, stream,
+                live_rows_ptr=live_rows_ptr,
+            )
 
     @cute.jit
     def __call__(
@@ -1028,9 +1107,10 @@ class _LingQAbsorbFp8:
         inv_freq: cute.Pointer,
         query: cute.Pointer,
         rows: Int32,
+        rope_mscale: Float32,
         stream: cuda.CUstream,
     ):
-        self._launch(q_raw, w_uk, s_uk, positions, inv_freq, query, rows, stream)
+        self._launch(q_raw, w_uk, s_uk, positions, inv_freq, query, rows, rope_mscale, stream)
 
 
 class _LingQAbsorbFp8Live:
@@ -1048,10 +1128,12 @@ class _LingQAbsorbFp8Live:
         query: cute.Pointer,
         live_rows_ptr: cute.Pointer,
         rows: Int32,
+        rope_mscale: Float32,
         stream: cuda.CUstream,
     ):
         self.inner._launch(
-            q_raw, w_uk, s_uk, positions, inv_freq, query, rows, stream, live_rows_ptr=live_rows_ptr
+            q_raw, w_uk, s_uk, positions, inv_freq, query, rows, rope_mscale, stream,
+            live_rows_ptr=live_rows_ptr,
         )
 
 
@@ -1595,8 +1677,8 @@ def compile_ling3_mla_rank_norm_pack_aot(
     if inner.is_bms:
         operands = with_live_rows(base_operands + mla_bms_writer_operands(), live_rows)
         launch = _LingRankNormPackBmsLive(inner) if live_rows else _LingRankNormPackBms(inner)
-        scalars = (Scalar("rows"),) + mla_bms_writer_scalars()
-        validate_scalars = validate_mla_bms_writer_scalars
+        scalars = (Scalar("rows"),) + mla_bms_writer_scalars() + (_ROPE_MSCALE_SCALAR,)
+        validate_scalars = validate_ling3_mla_bms_rank_norm_pack_scalars
         bms_geometry = {
             **mla_bms_writer_geometry(inner.kv_layout, inner.page_layout),
             **g.bms_manifest_geometry(mode="rank_norm_pack"),
@@ -1604,8 +1686,8 @@ def compile_ling3_mla_rank_norm_pack_aot(
     else:
         operands = with_live_rows(base_operands, live_rows)
         launch = _LingRankNormPackLive(inner) if live_rows else inner
-        scalars = (Scalar("rows"),)
-        validate_scalars = None
+        scalars = (Scalar("rows"), _ROPE_MSCALE_SCALAR)
+        validate_scalars = validate_ling3_mla_rope_scalars
         bms_geometry = {}
     return compile_program(
         launch,
@@ -1626,6 +1708,7 @@ def compile_ling3_mla_rank_norm_pack_aot(
             "mrope_section": list(g.mrope_section),
             "rope_pairing": "interleaved",
             "rope_phase_round": "bf16",
+            "rope_mscale": "runtime_float32",
             "kv_cache": g.kv_cache,
             "kv_cache_tag": g.kv_cache_tag,
             "record_bytes": g.record_bytes,
@@ -1634,6 +1717,7 @@ def compile_ling3_mla_rank_norm_pack_aot(
             **bms_geometry,
             **({"live_rows": True} if live_rows else {}),
         },
+        version=2,
         validate_scalars=validate_scalars,
         doc=compile_ling3_mla_rank_norm_pack_aot.__doc__,
     )
@@ -1667,7 +1751,7 @@ def compile_ling3_mla_bms_latent_aot(
         launch,
         name=name,
         operands=operands,
-        scalars=(Scalar("rows"),),
+        scalars=(Scalar("rows"), _ROPE_MSCALE_SCALAR),
         key=("ling3_mla_bms_latent", g.qkv_a_stride, g.norm_eps, g.mrope_section)
         + (("live_rows",) if live_rows else ()),
         geometry={
@@ -1682,12 +1766,15 @@ def compile_ling3_mla_bms_latent_aot(
             "mrope_section": list(g.mrope_section),
             "rope_pairing": "interleaved",
             "rope_phase_round": "bf16",
+            "rope_mscale": "runtime_float32",
             "bms_version": KV_BMS_PAGE_VERSION,
             "kv_bms_page_version": KV_BMS_PAGE_VERSION,
             "page_rows": KV_BMS_SEAL_ROWS,
             "mode": "latent_prepass",
             **({"live_rows": True} if live_rows else {}),
         },
+        version=2,
+        validate_scalars=validate_ling3_mla_rope_scalars,
         doc=compile_ling3_mla_bms_latent_aot.__doc__,
     )
 
@@ -1755,7 +1842,7 @@ def compile_ling3_mla_q_absorb_fp8_aot(
         launch,
         name=f"ling3_mla_q_absorb_fp8_h{g.heads}_{mode}" if name is None else name,
         operands=operands,
-        scalars=(Scalar("rows"),),
+        scalars=(Scalar("rows"), _ROPE_MSCALE_SCALAR),
         key=("ling3_mla_q_absorb_fp8", g.heads, mode, g.mrope_section, inner.uk.key())
         + (("live_rows",) if live_rows else ()),
         geometry={
@@ -1772,8 +1859,11 @@ def compile_ling3_mla_q_absorb_fp8_aot(
             "mrope_section": list(g.mrope_section),
             "rope_pairing": "interleaved",
             "rope_phase_round": "bf16",
+            "rope_mscale": "runtime_float32",
             **({"live_rows": True} if live_rows else {}),
         },
+        version=2,
+        validate_scalars=validate_ling3_mla_rope_scalars,
         doc=compile_ling3_mla_q_absorb_fp8_aot.__doc__,
     )
 
@@ -2137,4 +2227,6 @@ __all__ = [
     "make_ling3_dense_mla_scalar_validator",
     "pack_ling3_kv_b_fp8",
     "pack_ling3_qkv_a_fp8",
+    "validate_ling3_mla_bms_rank_norm_pack_scalars",
+    "validate_ling3_mla_rope_scalars",
 ]
