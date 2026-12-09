@@ -2612,6 +2612,14 @@ def compile_mixed_trellis(
     decode_schedule: str | None = None,
     workspace_sms: int | None = None,
     ws_prerotate: bool | None = None,
+    a8_schedule: str | None = None,
+    a8_fc2_group: int | None = None,
+    a8_srow_exact: bool | None = None,
+    a8_rot_f16: bool | None = None,
+    a8_gate_bits: int | None = None,
+    a8_fc2_bits: int | None = None,
+    a8_wide_scales: bool | None = None,
+    a8_fc2_srow_exact: bool | None = None,
     row_addresses: bool = False,
     _kimi_tp6_override: bool | None = None,
     _k4_decode_override: bool | None = None,
@@ -2732,8 +2740,21 @@ def compile_mixed_trellis(
             **({} if schedule is None else schedule.kernel_options()),
         )
 
+    if a8_schedule not in (None, "fused", "retrofit"):
+        raise ValueError(f"unsupported a8_schedule {a8_schedule!r}")
+    if (a8_schedule, a8_fc2_group, a8_srow_exact, a8_rot_f16, a8_gate_bits, a8_fc2_bits, a8_wide_scales,
+            a8_fc2_srow_exact) != (None,) * 8 and not (
+        activations == "a8" and warp_specialized and trellis_codebook == FITQ
+    ):
+        raise ValueError("the a8_* schedule options require warp-specialized FITQ activations='a8'")
+    fitq_a8_fc2_group = 32 if a8_fc2_group is None else int(a8_fc2_group)
+    fitq_a8_srow_exact = True if a8_srow_exact is None else bool(a8_srow_exact)
+    fitq_a8_fc2_bits = 9 if a8_fc2_bits is None else int(a8_fc2_bits)
+    fitq_a8_wide_scales = True if a8_wide_scales is None else bool(a8_wide_scales)
+    fitq_a8_fc2_srow_exact = False if a8_fc2_srow_exact is None else bool(a8_fc2_srow_exact)
     use_fitq_ws_a8 = (
-        warp_specialized
+        a8_schedule != "retrofit"
+        and warp_specialized
         and trellis_codebook == FITQ
         and activations == "a8"
         and not compact_weights
@@ -2767,6 +2788,13 @@ def compile_mixed_trellis(
                     ws_tile_n=ws_tile_n,
                     dynamic_tiles=ws_dynamic_tiles,
                     prerotate=ws_prerotate,
+                    fc2_group=fitq_a8_fc2_group,
+                    srow_exact=fitq_a8_srow_exact,
+                    rot_f16=True if a8_rot_f16 is None else bool(a8_rot_f16),
+                    gate_bits=10 if a8_gate_bits is None else int(a8_gate_bits),
+                    fc2_bits=fitq_a8_fc2_bits,
+                    wide_scales=fitq_a8_wide_scales,
+                    fc2_srow_exact=fitq_a8_fc2_srow_exact,
                 )
             from .mixed_trellis_ws import W4A16MixedTrellisWSKernel
 
@@ -3027,6 +3055,10 @@ def compile_mixed_trellis(
             use_expert_map=True,
             full_rotation_output_dtype=full_rotation_output_dtype,
             broadcast_svh=broadcast_svh,
+            fc2_group=fitq_a8_fc2_group,
+            srow_exact=fitq_a8_fc2_srow_exact,
+            fc2_bits=fitq_a8_fc2_bits,
+            wide_scales=fitq_a8_wide_scales,
         )
     else:
         topk_sum = compile_w4a16_topk_sum(

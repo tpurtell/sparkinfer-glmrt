@@ -369,3 +369,245 @@ def test_fitq_mixed_trellis_ws_a8_accuracy_and_graph_replay(ws_dynamic, shape):
     torch.cuda.synchronize(device)
     assert torch.equal(buf_a8.output[:capacity], expected_full)
 
+
+
+# ---------------------------------------------------------------------------
+# Fused FITQ A8 schedule (packed-FP16 rotate + quantize, fused FC1 + activation,
+# compact FC2 rows with a selectable precision)
+# ---------------------------------------------------------------------------
+
+
+class _RawFitqProjection:
+    """A FITQ projection's stored tensors only (the A8 tests' oracle is the exact A16 kernel)."""
+
+    def __init__(self, k: int, n: int, bits: int, seed: int, device: torch.device):
+        rng = np.random.default_rng(seed)
+        raw = rng.integers(-32768, 32768, size=(k // 16, n // 16, 16 * bits), dtype=np.int16)
+        self.trellis = torch.from_numpy(raw).to(device)
+        self.suh = torch.from_numpy(rng.choice([-1.0, 1.0], k).astype(np.float16)).to(device)
+        self.svh = torch.from_numpy(rng.choice([-1.0, 1.0], n).astype(np.float16)).to(device)
+        self.srow = torch.from_numpy(rng.uniform(0.25, 4.0, n).astype(np.float16)).to(device)
+
+
+def _a8_fixture(hidden, intermediate, tile_config, device, seed):
+    bits = (4, 6)
+    experts = len(GATE_TIERS)
+    gate = [_RawFitqProjection(hidden, intermediate, bits[GATE_TIERS[e]], seed + 7 * e, device) for e in range(experts)]
+    up = [_RawFitqProjection(hidden, intermediate, bits[UP_TIERS[e]], seed + 7 * e + 1, device) for e in range(experts)]
+    down = [_RawFitqProjection(intermediate, hidden, bits[DOWN_TIERS[e]], seed + 7 * e + 2, device) for e in range(experts)]
+    rotations = MixedTrellisRotations(
+        intermediate=torch.cat((torch.stack([p.svh for p in gate]), torch.stack([p.svh for p in up]),
+                                torch.stack([p.suh for p in down])), dim=1).contiguous(),
+        gate_suh=torch.stack([p.suh for p in gate]).contiguous(),
+        up_suh=torch.stack([p.suh for p in up]).contiguous(),
+        down_svh=torch.stack([p.svh for p in down]).contiguous(),
+    )
+    tiers = []
+    for tier, tier_bits in enumerate(bits):
+        g = [gate[e] for e in range(experts) if GATE_TIERS[e] == tier]
+        u = [up[e] for e in range(experts) if UP_TIERS[e] == tier]
+        d = [down[e] for e in range(experts) if DOWN_TIERS[e] == tier]
+        w13 = torch.stack((torch.stack([p.trellis for p in g]), torch.stack([p.trellis for p in u]))).contiguous()
+        w2 = torch.stack([p.trellis for p in d]).contiguous()
+        prepared = prepare_trellis256_moe_weights(
+            w13, w2, hidden_size=hidden, intermediate_size=intermediate, num_experts=len(g),
+            activation="silu", fc1_tile_n=tile_config[1], fc2_tile_n=tile_config[3],
+            params_dtype=torch.float16, w13_layout="trellis_t256_proj", trellis_bits=tier_bits,
+            codebook="mul1", gate_suh=rotations.gate_suh[:len(g)].contiguous(),
+            up_suh=rotations.up_suh[:len(g)].contiguous(),
+            intermediate_rotations=rotations.intermediate[:len(g)].contiguous(),
+            down_svh=rotations.down_svh[:len(g)].contiguous(), tile_config=tile_config)
+        tiers.append(replace(
+            prepared, trellis=replace(prepared.trellis, codebook="fitq"),
+            w13_global_scale=fitq_row_scale_table([p.srow for p in g] + [p.srow for p in u], device=device),
+            w2_global_scale=fitq_row_scale_table([p.srow for p in d], device=device)))
+    mapping, descriptor = build_projection_tiered_maps(
+        GATE_TIERS, UP_TIERS, DOWN_TIERS, tier_slots=(2, 2), device=device)
+    return tiers, mapping, descriptor, rotations
+
+
+def _a8_arm(tiers, mapping, descriptor, rotations, common, device, sms, **kw):
+    launch = compile_mixed_trellis(**common, **kw)
+    binding = bind_mixed_trellis(
+        tiers[0], tiers[1], mapping, descriptor, rotations, launch, gate_experts=(2, 2), up_experts=(2, 2))
+    buffers = make_mixed_trellis_buffers(launch, device=device, sms=sms)
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import warmup_mixed_trellis_route_pack
+    warmup_mixed_trellis_route_pack(launch, buffers, expert_map=mapping)
+    return launch, binding, buffers
+
+
+def _a8_error(got: torch.Tensor, ref: torch.Tensor) -> tuple[float, float]:
+    g, r = got.double().cpu(), ref.double().cpu()
+    rel = float(torch.linalg.norm(g - r) / torch.linalg.norm(r).clamp_min(1e-30))
+    cos = float(torch.nn.functional.cosine_similarity(g.flatten(), r.flatten(), dim=0))
+    return rel, cos
+
+
+def _a8_common(capacity, hidden, intermediate, tile_config, block_m, top_k, props, ws_dynamic):
+    slots = max_packed_route_slots(capacity * top_k, block_m, len(GATE_TIERS))
+    return dict(
+        size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
+        tier0_num_experts=2, tier1_num_experts=2, route_num_experts=len(GATE_TIERS), top_k=top_k,
+        max_m_blocks=(slots + block_m - 1) // block_m,
+        sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
+        force_tile_config=tile_config, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq",
+        moe_block_size=block_m, activation="silu", swiglu_limit=10.0,
+        rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
+        direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=ws_dynamic,
+    )
+
+
+def test_fitq_a8_options_are_fitq_ws_a8_only():
+    for option in ({"a8_schedule": "fused"}, {"a8_fc2_bits": 9}, {"a8_fc2_group": 16}, {"a8_gate_bits": 10},
+                   {"a8_srow_exact": True}, {"a8_rot_f16": True}, {"a8_wide_scales": True},
+                   {"a8_fc2_srow_exact": True}):
+        with pytest.raises(ValueError, match="require warp-specialized FITQ"):
+            compile_mixed_trellis(**{**_BASE, "warp_specialized": True, **option})
+    with pytest.raises(ValueError, match="unsupported a8_schedule"):
+        compile_mixed_trellis(**{**_BASE, "warp_specialized": True, "activations": "a8", "a8_schedule": "fast"})
+
+
+_A8_LEADER_R1 = {"a8_fc2_bits": 8, "a8_fc2_group": 32, "a8_srow_exact": False, "a8_gate_bits": 8, "a8_rot_f16": False,
+                 "a8_wide_scales": False}
+
+
+@pytest.mark.parametrize(
+    ("prerotate", "ws_dynamic", "block_m", "top_k", "shape", "options", "slack"),
+    [
+        (False, False, 64, 2, (256, 256, (64, 128, 64, 128)), {}, 1.15),
+        (True, False, 64, 2, (256, 256, (64, 128, 64, 128)), {}, 1.15),
+        (False, True, 64, 8, (512, 512, (64, 256, 64, 256)), {}, 1.15),
+        (True, True, 64, 8, (512, 512, (64, 256, 64, 256)), {}, 1.15),
+        (False, True, 32, 4, (512, 256, (64, 128, 64, 128)), {}, 1.15),
+        (True, True, 32, 4, (512, 256, (64, 128, 64, 128)), {}, 1.15),
+        (False, True, 16, 8, (512, 384, (64, 128, 64, 128)), {}, 1.15),
+        (False, True, 64, 8, (512, 512, (64, 256, 64, 256)), {"a8_fc2_bits": 10, "a8_fc2_group": 8}, 1.1),
+        (True, True, 64, 8, (512, 512, (64, 256, 64, 256)), {"a8_fc2_bits": 10, "a8_fc2_group": 16}, 1.1),
+        (False, True, 64, 8, (512, 512, (64, 256, 64, 256)), {"a8_fc2_bits": 8}, 1.3),
+        (True, True, 64, 8, (512, 512, (64, 256, 64, 256)), {"a8_fc2_bits": 8}, 1.3),
+        (False, True, 64, 8, (512, 512, (64, 256, 64, 256)), {"a8_fc2_bits": 8, "a8_fc2_group": 16, "a8_fc2_srow_exact": True}, 1.25),
+        (True, False, 64, 2, (256, 256, (64, 128, 64, 128)), {"a8_fc2_bits": 8, "a8_fc2_group": 8, "a8_fc2_srow_exact": True}, 1.25),
+        (False, True, 32, 4, (512, 256, (64, 128, 64, 128)), {"a8_fc2_bits": 9, "a8_fc2_group": 16, "a8_fc2_srow_exact": True}, 1.15),
+        (True, True, 64, 8, (512, 512, (64, 256, 64, 256)), {"a8_fc2_bits": 10, "a8_fc2_srow_exact": True}, 1.1),
+        (False, True, 16, 8, (512, 384, (64, 128, 64, 128)), {"a8_fc2_srow_exact": True}, 1.15),
+        (False, True, 64, 8, (512, 512, (64, 256, 64, 256)), {"a8_gate_bits": 8}, 1.35),
+        (False, True, 64, 8, (512, 512, (64, 256, 64, 256)), {"a8_rot_f16": False}, 1.15),
+        (True, True, 64, 8, (512, 512, (64, 256, 64, 256)), {"a8_rot_f16": False}, 1.15),
+        (False, True, 64, 8, (512, 512, (64, 256, 64, 256)), _A8_LEADER_R1, 1.6),
+        (True, True, 64, 8, (512, 512, (64, 256, 64, 256)), _A8_LEADER_R1, 1.6),
+    ],
+)
+def test_fitq_ws_a8_fused_accuracy_frozen_graph_replay(prerotate, ws_dynamic, block_m, top_k, shape, options, slack):
+    """The fused A8 schedule (in-tile and hoisted packed-FP16 rotate + quantize, 10-bit staged
+    gate, compact FC2 rows at 8/9/10 bits, optionally quantized ahead of the row scale) tracks exact A16 within
+    ``slack`` of the 52f7efb5 schedule's error over mixed t4/t6 tiers, uniform and one-hot-expert
+    routing, non-unit row scales and input magnitudes from 5e-5 to 10; multiple live (T, R) counts
+    capture and replay bit-identically under frozen kernel resolution without allocating."""
+    from b12x._lib.runtime_control import kernel_resolution_guard
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    sms = int(props.multi_processor_count)
+    hidden, intermediate, tile_config = shape
+    capacity, experts = 256, len(GATE_TIERS)
+    fixture = _a8_fixture(hidden, intermediate, tile_config, device, seed=490_100 + hidden + block_m)
+    common = _a8_common(capacity, hidden, intermediate, tile_config, block_m, top_k, props, ws_dynamic)
+    _, b_a16, buf_a16 = _a8_arm(*fixture, common, device, sms, activations="a16")
+    _, b_old, buf_old = _a8_arm(*fixture, common, device, sms, activations="a8", a8_schedule="retrofit")
+    launch, b_new, buf_new = _a8_arm(
+        *fixture, common, device, sms, activations="a8", ws_prerotate=prerotate, **options)
+    assert launch.activations == "a8"
+
+    rng = torch.Generator(device="cpu").manual_seed(4900 + hidden + top_k)
+    x_unit = torch.randn((capacity, hidden), generator=rng)
+    perms = torch.stack([torch.randperm(experts, generator=rng)[: min(top_k, experts)] for _ in range(capacity)])
+    ids = torch.full((capacity, top_k), -1, dtype=torch.int32)
+    ids[:, : perms.shape[1]] = perms.to(torch.int32)
+    hot = ids.clone()
+    hot[:, 0] = 1
+    hot[:, 1:] = -1
+    weights = torch.softmax(torch.randn((capacity, top_k), generator=rng), dim=-1).to(device)
+
+    def run(binding, buffers, x, w, i):
+        buffers.output.fill_(float("nan"))
+        return run_bound_mixed_trellis(x, w, i, binding, buffers).clone()
+
+    live_counts = (1, 17, 130, capacity)
+    with kernel_resolution_guard("fitq a8 fused: every live count reuses the compiled programs"):
+        # At magnitude 10 the pre-activations sit on the SwiGLU clamp, where either schedule's
+        # int8 error is several times larger; at 5e-5 the inputs are FP16 subnormals after the
+        # packed rotation's 2^-3 prescale, which costs it a few percent. One row is a small sample.
+        for magnitude, bound, extra in ((0.05, 2.5e-2, 0.0), (1e-3, 2.5e-2, 0.0), (5e-5, 3e-2, 0.2), (10.0, 0.12, 0.2)):
+            x = (x_unit * magnitude).to(device=device, dtype=torch.bfloat16)
+            for route_ids in (ids.to(device), hot.to(device)):
+                for rows in live_counts:
+                    args = (x[:rows], weights[:rows], route_ids[:rows])
+                    ref = run(b_a16, buf_a16, *args)
+                    old = run(b_old, buf_old, *args)
+                    new = run(b_new, buf_new, *args)
+                    torch.cuda.synchronize(device)
+                    assert torch.isfinite(new).all() and float(new.float().abs().max()) > 0.0
+                    rel_new, cos_new = _a8_error(new, ref)
+                    rel_old, _ = _a8_error(old, ref)
+                    label = f"pre={prerotate} {options} mag={magnitude} rows={rows}: new={rel_new:.4f} old={rel_old:.4f}"
+                    assert rel_new < bound and cos_new > 1.0 - bound * bound, label
+                    assert rel_new < (slack + extra + (0.25 if rows == 1 else 0.0)) * rel_old + 1e-3, label
+
+        x = (x_unit * 0.05).to(device=device, dtype=torch.bfloat16)
+        route_ids = ids.to(device)
+        for rows in live_counts:
+            args = (x[:rows], weights[:rows], route_ids[:rows])
+            expected = run(b_new, buf_new, *args)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                run_bound_mixed_trellis(*args, b_new, buf_new)
+            torch.cuda.synchronize(device)
+            buf_new.output.fill_(float("nan"))
+            allocated, reserved = torch.cuda.memory_allocated(device), torch.cuda.memory_reserved(device)
+            for _ in range(3):
+                graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.cuda.memory_allocated(device) == allocated
+            assert torch.cuda.memory_reserved(device) == reserved
+            assert torch.equal(buf_new.output[:rows], expected), f"graph replay rows={rows}"
+            del graph
+
+
+@pytest.mark.parametrize("prerotate", [False, True])
+def test_fitq_ws_a8_fused_rows_past_2gib(prerotate):
+    """Live routes whose hoisted int8 FC1 rows and compact FC2 rows (data, block scales, residual
+    plane and row-scale address) sit past the 2^31-byte line of their buffers (route * 8192 B >
+    2^31 from route 262144): every row offset is 64-bit."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    free, _total = torch.cuda.mem_get_info(device)
+    if free < 24 << 30:
+        pytest.skip("needs 24 GiB of free device memory")
+    sms = int(props.multi_processor_count)
+    hidden, intermediate, tile_config, block_m, top_k = 4096, 256, (64, 256, 64, 256), 64, 8
+    capacity = 40_000
+    assert capacity * top_k * 2 * hidden > 2**31 + 2**28
+    fixture = _a8_fixture(hidden, intermediate, tile_config, device, seed=490_231)
+    common = _a8_common(capacity, hidden, intermediate, tile_config, block_m, top_k, props, True)
+    _, b_a16, buf_a16 = _a8_arm(*fixture, common, device, sms, activations="a16")
+    ref_buf = buf_a16.output
+    rng = torch.Generator(device="cpu").manual_seed(490_2311)
+    x = (torch.randn((capacity, hidden), generator=rng) * 0.05).to(device=device, dtype=torch.bfloat16)
+    ids = torch.full((capacity, top_k), -1, dtype=torch.int32)
+    ids[:, :4] = torch.stack([torch.randperm(4, generator=rng) for _ in range(capacity)]).to(torch.int32)
+    ids = ids.to(device)
+    weights = torch.softmax(torch.randn((capacity, top_k), generator=rng), dim=-1).to(device)
+    ref_buf.fill_(float("nan"))
+    ref = run_bound_mixed_trellis(x, weights, ids, b_a16, buf_a16).clone()
+    del b_a16, buf_a16, ref_buf
+    torch.cuda.empty_cache()
+    _, b_new, buf_new = _a8_arm(*fixture, common, device, sms, activations="a8", ws_prerotate=prerotate)
+    assert buf_new.fc2.numel() * buf_new.fc2.element_size() > 2**31
+    buf_new.output.fill_(float("nan"))
+    new = run_bound_mixed_trellis(x, weights, ids, b_new, buf_new)
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(new).all()
+    first_high_token = 2**31 // (2 * hidden * top_k) + 1
+    for lo, hi in ((0, 4096), (first_high_token, capacity), (capacity - 4096, capacity)):
+        rel, cos = _a8_error(new[lo:hi], ref[lo:hi])
+        assert rel < 2.5e-2 and cos > 0.9995, f"tokens {lo}:{hi} rel_l2={rel} cos={cos}"
