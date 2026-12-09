@@ -207,10 +207,10 @@ def test_row_scaled_nvfp4_reference():
     x = randn(64, width, generator=gen)
     encoded = _encode(x, "nvfp4r")
     assert encoded.shape[-1] == partial_row_bytes(width, "nvfp4r")
-    # The row scale puts the row maximum in [1024, 2048): every block scale is below 342.
+    # The row scale puts the row maximum in [1024, 2048): every block scale is at most 352.
     scale = encoded[..., -16:-12].contiguous().view(torch.float32)
     assert ((x.abs().amax(-1) / scale.squeeze(-1) >= 1024) & (x.abs().amax(-1) / scale.squeeze(-1) < 2048)).all()
-    assert encoded[..., width // 2:-16].view(torch.float8_e4m3fn).float().max() < 342
+    assert encoded[..., width // 2:-16].view(torch.float8_e4m3fn).float().max() <= 352
     reference = _relative_error(x, _decode(encoded, "nvfp4r", width))
     assert reference < 0.12
     # Scaling a row by a power of two scales its decoded values by the same power: the

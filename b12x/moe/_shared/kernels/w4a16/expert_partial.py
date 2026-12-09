@@ -37,7 +37,8 @@ FORMATS = ("bf16", "nvfp4", "fp8", "nvfp4r")
 #
 # The row scale is the power of two 2^(e - 10), where 2^e <= row maximum <
 # 2^(e + 1): the row divided by it peaks in [1024, 2048), so every block scale is
-# below 342 and keeps a full mantissa down to 2^-14.4 of the row maximum. The
+# at most 352 (E4M3 reaches 448) and keeps a full mantissa down to 2^-13.4 of
+# the row maximum. The
 # biased exponent is clamped to 1..253, so the scale and its reciprocal are
 # normal F32 numbers; an all-zero row stores 0.0, which makes an all-zero record
 # decode to zeros. Scaling by a power of two is exact, so the only rounding is
