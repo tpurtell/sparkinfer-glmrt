@@ -79,3 +79,50 @@ def kda_layout(g):
         "o_norm_dtype": getattr(g, "o_norm_dtype", "bfloat16"),
         "round_recurrent_beta": not isinstance(g, KDAGeometry),
     }
+
+
+def kda_round_qk(g) -> bool:
+    """Whether L2-normalized q and k round to BF16 before q scaling and recurrence.
+
+    False for GLM 5.3 Flash and Kimi K3/K3.1; True for Ling-3.2-flash (L1b #514
+    frozen switch ``kda_qk_round="bf16"``).
+    """
+    return bool(getattr(g, "round_qk", False))
+
+
+@dataclass(frozen=True)
+class LingKdaGeometry(KDAGeometry):
+    """Static Ling-3.2-flash (``bailing_moe_v3_vl``) KDA geometry (63 layers).
+
+    Inherits :class:`KDAGeometry` (so ``kda_layout`` keeps ``full_rank_gate=True``
+    and FP32 beta ``round_recurrent_beta=False``) without altering ``KDAGeometry``
+    fields or existing GLM Flash / Kimi K3 cache keys and control cubins.
+
+    Frozen L1b (#514) numerics:
+    - hidden=4096, kda_heads=64 (TP1) or 32 (TP2 via ``head_split(2)``), head_dim=128
+    - conv_kernel=4 with SiLU rounded to BF16 (``kda_conv_round="bf16"``)
+    - gate_lower_bound=-5.0 (``kda_gate="lower_bound"``)
+    - FP32 sigmoid beta (``kda_beta="f32"``)
+    - L2 norm eps=1e-6 with BF16 rounding before ``128^-0.5`` query scaling (``kda_qk_round="bf16"``)
+    - o_norm BF16 ``[128]``, norm_eps=1e-6 (``kda_onorm_eps="config"``), sigmoid gate
+    """
+
+    hidden: int = 4096
+    kda_heads: int = 64
+    kda_head_dim: int = 128
+    conv_kernel: int = 4
+    gate_lower_bound: float = -5.0
+    norm_eps: float = 1.0e-6
+    output_gate: str = "full_rank"
+    o_norm_dtype: str = "bfloat16"
+    round_qk: bool = True
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not isinstance(self.round_qk, bool):
+            raise ValueError("Ling KDA round_qk must be a boolean")
+        if self.output_gate != "full_rank":
+            raise ValueError("Ling KDA requires output_gate='full_rank'")
+        if self.o_norm_dtype != "bfloat16":
+            raise ValueError("Ling KDA requires o_norm_dtype='bfloat16'")
+

@@ -79,7 +79,7 @@ from cutlass import Float32, Int32, Int64
 
 from ._common import FLASH, GLM53_FLASH, AotProgram, GLMFGeometry, Operand, Scalar, compile_program
 from ._live_rows import with_live_rows
-from ._kda_contract import KDAGeometry, kda_layout
+from ._kda_contract import KDAGeometry, kda_layout, kda_round_qk
 from ._glm_kernels import BatchedBf16Gemm, GlmRankNormPackKV, GlmSwiGLU, glm_projection
 from .mla_bms import (
     mla_bms_seal_inventory,
@@ -482,7 +482,7 @@ class _KdaChunked:
     rounded where each window stores it (``round_tiles``: after every 16-row tile)."""
 
     def __init__(self, g: GLMFGeometry, max_rows: int, state_dtype=Float32, round_tiles: bool = False,
-                 round_beta: bool | None = None):
+                 round_beta: bool | None = None, round_qk: bool | None = None):
         from b12x.sequence._shared.delta_prefill import _cute_kernels as dk
         from b12x.sequence._shared.delta_prefill.contract import materialize_layout
         from b12x.sequence._shared.delta_prefill.workspace import default_window_tiles
@@ -498,6 +498,7 @@ class _KdaChunked:
         self.tiles_per_window = layout.window_tiles
         self.lower_bound = float(g.gate_lower_bound)
         self.round_beta = bool(kda_layout(g)["round_recurrent_beta"] if round_beta is None else round_beta)
+        self.round_qk = bool(kda_round_qk(g) if round_qk is None else round_qk)
         self.meta = _SequenceMeta()
         self.prologue = dk._PrologueKernel(
             max_seqs=1, tiles_capacity=caps.tiles_capacity, window_tiles=layout.window_tiles,
@@ -505,7 +506,7 @@ class _KdaChunked:
         self.prepare = dk._PrepareKernel(
             heads=heads, key_heads=heads, is_gdn=False, tiles_capacity=caps.tiles_capacity,
             window_tiles=layout.window_tiles, qk_l2norm=True, a_log_type=cutlass.Float32,
-            dt_bias_type=cutlass.Float32, round_beta=self.round_beta)
+            dt_bias_type=cutlass.Float32, round_beta=self.round_beta, round_qk=self.round_qk)
         self.recurrence = dk._RecurrenceKernel(
             heads=heads, tiles_capacity=caps.tiles_capacity, window_tiles=layout.window_tiles,
             rows=layout.recurrence_rows, v_split=64, k_split=1, stages=3, checkpoint_export=False,
@@ -516,7 +517,11 @@ class _KdaChunked:
     def key(self) -> tuple:
         lay = self.layout
         base = (lay.window_tiles, lay.max_windows, lay.recurrence_rows, lay.v_split, lay.k_split, lay.stages)
-        return base if self.round_beta else base + (("round_beta", False),)
+        if not self.round_beta:
+            base = base + (("round_beta", False),)
+        if self.round_qk:
+            base = base + (("round_qk", True),)
+        return base
 
     @cute.jit
     def __call__(self, qkv: cute.Pointer, g_raw: cute.Pointer, b_raw: cute.Pointer, a_log: cute.Pointer,
@@ -609,8 +614,9 @@ def _seq_geometry(launch) -> dict:
 def _kda_geometry(g) -> dict:
     if not isinstance(g, KDAGeometry):
         return {}
+    extra = {"round_qk": True} if kda_round_qk(g) else {}
     return {"output_gate": g.output_gate, "o_norm_dtype": g.o_norm_dtype,
-            "beta_sigmoid_dtype": "float32", "use_gate_in_kernel": True, "safe_gate": True}
+            "beta_sigmoid_dtype": "float32", "use_gate_in_kernel": True, "safe_gate": True, **extra}
 
 
 # TMA tiles of the BF16 KDA projections by live rows, per weight shape [N, K] (``decode_tiles``;
@@ -657,7 +663,9 @@ class _Kda:
         self.seq_ctas = int(seq_ctas)
         self.seq_key = () if self.seq_ctas == 1 else (("seq_ctas", self.seq_ctas),)
         layout = kda_layout(g)
-        self.chunked = (_KdaChunked(g, max_rows, state, round_tiles, round_beta=layout["round_recurrent_beta"])
+        round_qk = kda_round_qk(g)
+        self.chunked = (_KdaChunked(g, max_rows, state, round_tiles,
+                                    round_beta=layout["round_recurrent_beta"], round_qk=round_qk)
                         if structure > CHUNKED_MIN_ROWS else None)
         d, p = g.kda_width, g.kda_in_width
         self.d, self.p = d, p
@@ -693,7 +701,8 @@ class _Kda:
         self.conv_state = GlmfKdaConvState(channels=3 * d, proj_width=p, row_block=64 if wide else 0)
         self.recurrent = GlmfKdaRecurrent(heads=g.kda_heads, lower_bound=g.gate_lower_bound, qkv_width=3 * d,
                                           g_stride=self.fg_stride, b_stride=p, state_dtype=state, replay_rows=self.replay_rows,
-                                          seq_ctas=self.seq_ctas, round_beta=layout["round_recurrent_beta"])
+                                          seq_ctas=self.seq_ctas, round_beta=layout["round_recurrent_beta"],
+                                          round_qk=round_qk)
         self.norm = GlmfKdaGatedNorm(heads=g.kda_heads, eps=g.norm_eps, gate_stride=self.gate_stride)
         self.o_proj = _Fp8Switch(g.hidden, d, fp8=fp8, row_scales=True, prefill_rows=prefill_rows, prefill_mask=2,
                                  tiles_by_rows=self.decode_tiles.get("out", ()), bf16_wide_min_rows=out_wide)

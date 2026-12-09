@@ -514,6 +514,29 @@ class _PrologueKernel:
             tile += Int32(_PROLOGUE_THREADS)
 
 
+@dsl_user_op
+def _round_bf16_f32(value: Float32, *, loc=None, ip=None) -> Float32:
+    """Round FP32 to BF16 (RNE) and widen back via explicit PTX so LLVM cannot fold it."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(value).ir_value(loc=loc, ip=ip)],
+            "{\n\t"
+            ".reg .b32 p;\n\t"
+            "cvt.rn.bf16x2.f32 p, $1, $1;\n\t"
+            "shl.b32 p, p, 16;\n\t"
+            "mov.b32 $0, p;\n\t"
+            "}",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 class _PrepareKernel:
     """Per (tile, head): gates, norms, decayed operands, WY inverse, Mqk."""
 
@@ -529,8 +552,10 @@ class _PrepareKernel:
         a_log_type: type[cutlass.Numeric],
         dt_bias_type: type[cutlass.Numeric],
         round_beta: bool = False,
+        round_qk: bool = False,
     ) -> None:
         self.round_beta = bool(round_beta)
+        self.round_qk = bool(round_qk)
         self.heads = int(heads)
         self.head_ratio = int(heads) // int(key_heads)
         self.is_gdn = bool(is_gdn)
@@ -828,6 +853,9 @@ class _PrepareKernel:
                     rinv_k = s_factors[Int32(_CHUNK + t)]
                     lam = s_factors[Int32(2 * _CHUNK + t)]
                     lam_r = s_factors[Int32(3 * _CHUNK + t)]
+                    q_tilde = BFloat16(q_values[t] * rinv_q * lam * scale)
+                    k_tilde = BFloat16(k_values[t] * rinv_k * lam)
+                    k_r = BFloat16(k_values[t] * rinv_k * lam_r)
                 else:
                     rinv_q, rinv_k = Float32(1.0), Float32(1.0)
                     if cutlass.const_expr(self.qk_l2norm):
@@ -836,10 +864,18 @@ class _PrepareKernel:
                     lam = _exp2_approx_ftz_f32(g_cum[t])
                     lam_inv = _exp2_approx_ftz_f32(-g_cum[t])
                     lam_r = _exp2_approx_ftz_f32(last - g_cum[t])
-                    k_inv = BFloat16(k_values[t] * rinv_k * lam_inv)
-                q_tilde = BFloat16(q_values[t] * rinv_q * lam * scale)
-                k_tilde = BFloat16(k_values[t] * rinv_k * lam)
-                k_r = BFloat16(k_values[t] * rinv_k * lam_r)
+                    if cutlass.const_expr(self.round_qk):
+                        qn = _round_bf16_f32(q_values[t] * rinv_q)
+                        kn = _round_bf16_f32(k_values[t] * rinv_k)
+                        k_inv = BFloat16(kn * lam_inv)
+                        q_tilde = BFloat16(qn * lam * scale)
+                        k_tilde = BFloat16(kn * lam)
+                        k_r = BFloat16(kn * lam_r)
+                    else:
+                        k_inv = BFloat16(k_values[t] * rinv_k * lam_inv)
+                        q_tilde = BFloat16(q_values[t] * rinv_q * lam * scale)
+                        k_tilde = BFloat16(k_values[t] * rinv_k * lam)
+                        k_r = BFloat16(k_values[t] * rinv_k * lam_r)
                 if cutlass.const_expr(self.is_gdn):
                     summary_finite = (summary_finite
                                       & (Float32(k_tilde) > Float32(float("-inf")))
