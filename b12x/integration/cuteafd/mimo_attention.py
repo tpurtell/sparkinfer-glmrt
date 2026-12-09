@@ -129,6 +129,7 @@ import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64
 
+from b12x.attention._shared.gqa_bms_rht128 import rotated_bms_base_format
 from b12x.attention._shared.gqa_int_cache import (
     GQA_ALL_INT_FORMATS, GQA_BMS_FORMATS, GQA_INT_FORMATS,
     integer_bms_channels, integer_page_layout, integer_record_layout,
@@ -136,6 +137,7 @@ from b12x.attention._shared.gqa_int_cache import (
 from b12x.attention._shared.kv_int_quant import (
     KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS, KV_INT_LAYOUT_VERSION,
 )
+from b12x.attention._shared.rht128 import RHT_BLOCK, RHT_LAYOUT_VERSION
 
 from ._common import MIMO_V2_FLASH, MiMoGeometry, Operand, Scalar, compile_program
 from ._glm_kernels import glm_projection
@@ -148,7 +150,8 @@ from .gqa_bms_seal import (
 )
 from .glmf import FP8_ROWS, _Fp8Switch, _HeadFp8, _HeadFp8Live, fp8_ops
 from ._mimo_kernels import (
-    MAX_SPLITS, MimoGqaAttention, MimoKvWiden, MimoQkvRope, MimoRingCommit, MimoSplitMerge, fp8_record_bytes, fp8_scale_counts,
+    MAX_SPLITS, MimoGqaAttention, MimoKvWiden, MimoQkvRope, MimoRingCommit, MimoSplitMerge,
+    _RhtMimoSplitMerge128, fp8_record_bytes, fp8_scale_counts,
 )
 
 # 8-bit KV records (``kv="fp8"``: E4M3, ``kv="int8"``: signed bytes): one FP32 scale per this
@@ -208,30 +211,44 @@ def prefill_tokens(g: MiMoGeometry, kind: str) -> int:
     return 64 // (g.heads // g.kv_heads(kind))
 
 
+def _base_kv(kv: str) -> str:
+    return "i8:i4m" if kv == "i8:i4mr" else kv
+
+
 def _check_kv(kv: str, kind: str) -> str:
-    if kv in ("i4mr", "i8:i4mr"):
-        raise ValueError(f"rotated BMS KV format {kv!r} (+RHT_128) is not yet supported in MiMo")
+    if kv == "i4mr":
+        raise ValueError(
+            "rotated BMS KV format 'i4mr' (+RHT_128) is permanently unsupported in MiMo (k_dim=192)"
+        )
+    if kv == "i8:i4mr":
+        if kind != "full":
+            raise ValueError(
+                "rotated BMS KV format 'i8:i4mr' (+RHT_128) is supported only for MiMo full attention"
+            )
+        return kv
     if kv not in _KV8 and kv not in GQA_ALL_INT_FORMATS:
-        raise ValueError(f"kv is one of {tuple(_KV8) + GQA_ALL_INT_FORMATS}")
+        raise ValueError(f"kv is one of {tuple(_KV8) + GQA_ALL_INT_FORMATS + ('i8:i4mr',)}")
     if kind == "swa" and kv in ("i8:i4", "i4", *GQA_BMS_FORMATS):
         raise ValueError("integer SWA supports only i8")
     return kv
 
 
 def _group(kv: str, kv_group: int | None) -> int:
-    if kv in GQA_ALL_INT_FORMATS and kv_group not in (None, 64):
+    base_kv = _base_kv(kv)
+    if base_kv in GQA_ALL_INT_FORMATS and kv_group not in (None, 64):
         raise ValueError("integer KV group size is fixed at 64")
-    return KV_GROUPS.get(kv, KV_FP8_GROUP) if kv_group is None else int(kv_group)
+    return KV_GROUPS.get(base_kv, KV_FP8_GROUP) if kv_group is None else int(kv_group)
 
 
 def record_bytes(g: MiMoGeometry, kind: str, kv: str = "bf16", kv_group: int | None = None) -> int:
     """Bytes of one token's physical KV record, including K1 integer padding."""
     _check_kv(kv, kind)
-    if kv in GQA_ALL_INT_FORMATS:
+    base_kv = _base_kv(kv)
+    if base_kv in GQA_ALL_INT_FORMATS:
         _group(kv, kv_group)
-        return integer_record_layout(g.kv_heads(kind), g.qk_head_dim, g.v_head_dim, kv,
+        return integer_record_layout(g.kv_heads(kind), g.qk_head_dim, g.v_head_dim, base_kv,
                                      swa=kind == "swa").record_bytes
-    if kv != "bf16":
+    if base_kv != "bf16":
         return fp8_record_bytes(g.kv_heads(kind), _group(kv, kv_group), g.qk_head_dim, g.v_head_dim)
     return g.record_elems(kind) * 2
 
@@ -239,29 +256,31 @@ def record_bytes(g: MiMoGeometry, kind: str, kv: str = "bf16", kv_group: int | N
 def page_stride_bytes(g: MiMoGeometry, kind: str, kv: str = "bf16", kv_group: int | None = None) -> int:
     """Bytes of one physical KV page (includes 4 sealkv_i4 block headers for BMS formats)."""
     _check_kv(kv, kind)
-    if kv in GQA_BMS_FORMATS:
+    base_kv = _base_kv(kv)
+    if base_kv in GQA_BMS_FORMATS:
         _group(kv, kv_group)
         if g.page_rows != KV_BMS_SEAL_ROWS:
             raise ValueError(
                 f"MiMo BMS kv {kv!r} requires page_rows == {KV_BMS_SEAL_ROWS}, got {g.page_rows}"
             )
         return integer_page_layout(
-            g.kv_heads(kind), g.qk_head_dim, g.v_head_dim, kv, page_rows=g.page_rows
+            g.kv_heads(kind), g.qk_head_dim, g.v_head_dim, base_kv, page_rows=g.page_rows
         ).page_stride_bytes
     return g.page_rows * record_bytes(g, kind, kv, kv_group)
 
 
 def _kv_operand(name: str, g: MiMoGeometry, kind: str, kv: str, rows: str, mode: str = "in",
                 kv_group: int | None = None):
-    if kv in GQA_BMS_FORMATS:
+    base_kv = _base_kv(kv)
+    if base_kv in GQA_BMS_FORMATS:
         return Operand(name, torch.uint8, f"[pages,{page_stride_bytes(g, kind, kv, kv_group)}]", mode)
-    if kv != "bf16":
+    if base_kv != "bf16":
         return Operand(name, torch.uint8, f"[{rows},{record_bytes(g, kind, kv, kv_group)}]", mode)
     return Operand(name, torch.bfloat16, f"[{rows},{g.record_elems(kind)}]", mode)
 
 
 def _bms_staging_operands(g: MiMoGeometry, kind: str, kv: str) -> tuple[Operand, ...]:
-    layout = integer_record_layout(g.kv_heads(kind), g.qk_head_dim, g.v_head_dim, kv)
+    layout = integer_record_layout(g.kv_heads(kind), g.qk_head_dim, g.v_head_dim, _base_kv(kv))
     channels = integer_bms_channels(layout)
     return (
         Operand("staging", torch.bfloat16, f"[staging_slots,{g.page_rows},{channels}]", "inout"),
@@ -294,15 +313,17 @@ def _bms_scalar_validator(channels: int):
 
 def _kv_geometry(g: MiMoGeometry, kind: str, kv: str, kv_group: int | None) -> dict:
     kv_group = _group(kv, kv_group)
+    base_kv = _base_kv(kv)
+    is_rht = kv == "i8:i4mr"
     out = {"kv": kv, "record_bytes": record_bytes(g, kind, kv, kv_group)}
-    if kv in GQA_ALL_INT_FORMATS:
-        layout = integer_record_layout(g.kv_heads(kind), g.qk_head_dim, g.v_head_dim, kv, swa=kind == "swa")
+    if base_kv in GQA_ALL_INT_FORMATS:
+        layout = integer_record_layout(g.kv_heads(kind), g.qk_head_dim, g.v_head_dim, base_kv, swa=kind == "swa")
         out.update({"kv_group": 64, "kv_layout_version": KV_INT_LAYOUT_VERSION, "k_format": layout.k_fmt,
                     "v_format": layout.v_fmt, "key_scales": layout.k_groups_per_head,
                     "value_scales": layout.v_groups_per_head})
-        if kv in GQA_BMS_FORMATS:
+        if base_kv in GQA_BMS_FORMATS:
             page_layout = integer_page_layout(
-                g.kv_heads(kind), g.qk_head_dim, g.v_head_dim, kv, page_rows=g.page_rows
+                g.kv_heads(kind), g.qk_head_dim, g.v_head_dim, base_kv, page_rows=g.page_rows
             )
             channels = integer_bms_channels(layout)
             out.update({
@@ -314,7 +335,13 @@ def _kv_geometry(g: MiMoGeometry, kind: str, kv: str, kv_group: int | None) -> d
                 "staging_channels": channels,
                 "staging_row_bytes": channels * 2,
             })
-    elif kv != "bf16":
+            if is_rht:
+                out.update({
+                    "base_layout": base_kv,
+                    "rht_layout_version": RHT_LAYOUT_VERSION,
+                    "rht_block": RHT_BLOCK,
+                })
+    elif base_kv != "bf16":
         sk, sv = fp8_scale_counts(kv_group, g.qk_head_dim, g.v_head_dim)
         out.update({"kv_group": kv_group, "key_scales": sk, "value_scales": sv})
     return out
@@ -594,6 +621,24 @@ class _QkvPostBms:
         )
 
 
+class _QkvPostBmsRhtV:
+    def __init__(self, inner: _QkvPost):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, qkv: cute.Pointer, positions: cute.Pointer, cos_sin: cute.Pointer,
+                 kv_slots: cute.Pointer, query: cute.Pointer, kv_cache: cute.Pointer,
+                 staging: cute.Pointer, staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 v_signs: cute.Pointer, rows: Int32, staging_slot_stride: Int64,
+                 launch_rows_stride: Int64, stream: cuda.CUstream):
+        self.inner.post._launch(
+            qkv, positions, cos_sin, kv_slots, query, kv_cache, rows, stream,
+            staging=staging, staging_slots=staging_slots, launch_rows=launch_rows,
+            staging_slot_stride=staging_slot_stride, launch_rows_stride=launch_rows_stride,
+            rht_v_signs=v_signs,
+        )
+
+
 class _QkvPostBmsLive:
     def __init__(self, inner: _QkvPost):
         self.inner = inner
@@ -630,14 +675,32 @@ def compile_mimo_qkv_post_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, max
     max_rows = _check(kind, max_rows)
     kv = _check_kv(kv, kind)
     kv_group = _group(kv, kv_group)
-    is_bms = kv in GQA_BMS_FORMATS
-    launch = _QkvPost(g, kind, kv, kv_group)
+    is_rht = kv == "i8:i4mr"
+    if is_rht:
+        if live_rows:
+            raise ValueError("rotated BMS KV format 'i8:i4mr' (+RHT_128) requires live_rows=False")
+        base_kv = rotated_bms_base_format(kv, g.qk_head_dim, g.v_head_dim)
+        if g.v_head_dim != 128:
+            raise ValueError(f"MiMo RHT_128 V-only 'i8:i4mr' requires v_head_dim == 128, got {g.v_head_dim}")
+    else:
+        base_kv = kv
+    is_bms = base_kv in GQA_BMS_FORMATS
+    launch = _QkvPost(g, kind, base_kv, kv_group)
     if is_bms:
         channels = launch.post.bms_channels
-        program_launch = _QkvPostBmsLive(launch) if live_rows else _QkvPostBms(launch)
-        bms_operands = _bms_staging_operands(g, kind, kv)
+        if is_rht:
+            program_launch = _QkvPostBmsRhtV(launch)
+            bms_operands = _bms_staging_operands(g, kind, kv) + (
+                Operand("v_signs", torch.int32, "[4]", align=4),
+            )
+            key = (max_rows, g, kind, kv, kv_group, "bms_sealkv_i4_v2_launch_rows", RHT_LAYOUT_VERSION)
+        else:
+            program_launch = _QkvPostBmsLive(launch) if live_rows else _QkvPostBms(launch)
+            bms_operands = _bms_staging_operands(g, kind, kv)
+            key = (max_rows, g, kind, kv, kv_group, "bms_sealkv_i4_v2_launch_rows") + (
+                ("live_rows",) if live_rows else ()
+            )
         scalars = (Scalar("rows"), *_bms_staging_scalars(channels))
-        key = (max_rows, g, kind, kv, kv_group, "bms_sealkv_i4_v2_launch_rows") + (("live_rows",) if live_rows else ())
         validate_scalars = _bms_scalar_validator(channels)
     else:
         program_launch = _QkvPostLive(launch) if live_rows else launch
@@ -842,6 +905,11 @@ def compile_mimo_producer_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, max
     ``"int8"`` / ``"fp8"`` write 8-bit records, see ``_mimo_kernels``)."""
     max_rows = _check(kind, max_rows)
     _check_kv(kv, kind)
+    if kv == "i8:i4mr":
+        raise ValueError(
+            "rotated BMS KV format 'i8:i4mr' (+RHT_128) is supported via split "
+            "compile_mimo_qkv_post_aot, not fused compile_mimo_producer_aot"
+        )
     if fp8_only is not None:
         return _compile_mimo_producer_w8(g, kind, max_rows, fp8_only, kv, kv_group, live_rows=live_rows)
     is_bms = kv in GQA_BMS_FORMATS
@@ -958,6 +1026,69 @@ class _FullAttentionPrefill(_FullAttention):
         self.run(q, kv_cache, positions, page_table, out, scratch, rows, table_stride, Int32(1), stream)
 
 
+class _FullAttentionDecodeRhtV:
+    """MiMo full-attention decode over V-only ``i8:i4mr``: reuses ``MimoGqaAttention(direct=False)``
+    with fused ``_RhtMimoSplitMerge128`` inverse before single BF16 store (0 B extra scratch)."""
+
+    def __init__(self, g: MiMoGeometry, max_splits: int, kv_group: int | None = None):
+        self.g = g
+        self.attn = MimoGqaAttention(
+            heads=g.heads, kv_heads=g.full_kv_heads, tokens=1,
+            window=0, paged=True, sink=False, direct=False, softmax_scale=g.softmax_scale,
+            page_rows=g.page_rows, ring_rows=g.ring_rows, head=g.qk_head_dim, v_head=g.v_head_dim,
+            kv8=None, kv_group=_group("i8:i4m", kv_group), kv_int="i8:i4m")
+        self.merge = _RhtMimoSplitMerge128(heads=g.heads)
+        self.max_splits = int(max_splits)
+
+    def key(self) -> tuple:
+        return (self.attn.key(), "decode", self.max_splits, "rht128_v_only", RHT_LAYOUT_VERSION)
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer, page_table: cute.Pointer,
+                 out: cute.Pointer, scratch: cute.Pointer, v_signs: cute.Pointer,
+                 rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream):
+        clamped = splits
+        if clamped > Int32(self.max_splits):
+            clamped = Int32(self.max_splits)
+        if clamped < Int32(1):
+            clamped = Int32(1)
+        if rows > Int32(0):
+            base = Int64(scratch.toint())
+            partials = cute.make_ptr(cutlass.Float32, base, cute.AddressSpace.gmem, assumed_align=16)
+            lse_off = base + (Int64(rows) * Int64(self.max_splits * self.g.heads * self.g.v_head_dim * 4)
+                              + Int64(_ALIGN - 1)) // Int64(_ALIGN) * Int64(_ALIGN)
+            lse = cute.make_ptr(cutlass.Float32, lse_off, cute.AddressSpace.gmem, assumed_align=16)
+            self.attn._launch(q, kv_cache, kv_cache, positions, page_table, page_table, page_table, q,
+                              out, partials, lse, rows, table_stride, clamped, stream)
+            self.merge._launch(partials, lse, out, v_signs, rows, clamped, stream)
+
+
+class _FullAttentionPrefillRhtV:
+    """MiMo full-attention prefill over V-only ``i8:i4mr``: fuses inverse RHT_128 into
+    ``MimoGqaAttention(direct=True)`` epilogue via dead K/V SMEM (0 B extra scratch, 1024 B)."""
+
+    def __init__(self, g: MiMoGeometry, kv_group: int | None = None):
+        self.g = g
+        self.attn = MimoGqaAttention(
+            heads=g.heads, kv_heads=g.full_kv_heads, tokens=prefill_tokens(g, "full"),
+            window=0, paged=True, sink=False, direct=True, softmax_scale=g.softmax_scale,
+            page_rows=g.page_rows, ring_rows=g.ring_rows, head=g.qk_head_dim, v_head=g.v_head_dim,
+            kv8=None, kv_group=_group("i8:i4m", kv_group), kv_int="i8:i4m")
+
+    def key(self) -> tuple:
+        return (self.attn.key(), "prefill", 1, "rht128_v_only_direct", RHT_LAYOUT_VERSION)
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer, page_table: cute.Pointer,
+                 out: cute.Pointer, scratch: cute.Pointer, v_signs: cute.Pointer,
+                 rows: Int32, table_stride: Int32, stream: cuda.CUstream):
+        if rows > Int32(0):
+            f32 = cute.make_ptr(cutlass.Float32, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
+            self.attn._launch(q, kv_cache, kv_cache, positions, page_table, page_table, page_table, q,
+                              out, f32, f32, rows, table_stride, Int32(1), stream,
+                              rht_v_signs=v_signs)
+
+
 class _SwaAttention:
     def __init__(self, g: MiMoGeometry, route: str, kv: str = "bf16", kv_group: int | None = None):
         self.g, self.route = g, route
@@ -1035,8 +1166,15 @@ def compile_mimo_attention_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, ro
     ``"int8"`` / ``"fp8"``: 8-bit records, see ``_mimo_kernels``)."""
     max_rows = _check(kind, max_rows)
     _check_kv(kv, kind)
+    is_rht = kv == "i8:i4mr"
     if route not in ("decode", "prefill"):
         raise ValueError("route is 'decode' or 'prefill'")
+    if is_rht:
+        if live_rows:
+            raise ValueError("rotated BMS KV format 'i8:i4mr' (+RHT_128) requires live_rows=False")
+        rotated_bms_base_format(kv, g.qk_head_dim, g.v_head_dim)
+        if g.v_head_dim != 128:
+            raise ValueError(f"MiMo RHT_128 V-only 'i8:i4mr' requires v_head_dim == 128, got {g.v_head_dim}")
     if live_rows and route != "decode":
         raise ValueError("live_rows is supported only for decode mimo_attention programs")
     if not 1 <= int(max_splits) <= MAX_SPLITS:
@@ -1047,15 +1185,22 @@ def compile_mimo_attention_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, ro
     scratch = Operand("scratch", torch.uint8, "[attention_scratch_bytes]", "scratch")
     if kind == "full":
         wide = route == "prefill" and kv in ("fp8", "int8")
-        cls = _FullAttentionDecode if route == "decode" else _FullAttentionPrefillWide if wide else _FullAttentionPrefill
-        launch = cls(g, route, max_splits, kv, kv_group)
-        program_launch = _FullAttentionDecodeLive(launch) if live_rows else launch
+        if is_rht:
+            launch = (_FullAttentionDecodeRhtV(g, max_splits, kv_group)
+                      if route == "decode" else _FullAttentionPrefillRhtV(g, kv_group))
+            program_launch = launch
+        else:
+            cls = _FullAttentionDecode if route == "decode" else _FullAttentionPrefillWide if wide else _FullAttentionPrefill
+            launch = cls(g, route, max_splits, kv, kv_group)
+            program_launch = _FullAttentionDecodeLive(launch) if live_rows else launch
         operands = (q, _kv_operand("kv_cache", g, kind, kv, f"pages*{g.page_rows}", "in", kv_group),
                     Operand("positions", torch.int64, "[rows]", align=8),
                     Operand("page_table", torch.int32, "[rows|1,table_stride]", align=4))
         if wide:
             operands += (Operand("kv_wide", torch.bfloat16, f"[keys,{r}]", "out"),)
         operands += (out, scratch)
+        if is_rht:
+            operands += (Operand("v_signs", torch.int32, "[4]", align=4),)
         scalars = (Scalar("rows"), Scalar("table_stride"))
         if route == "decode":
             scalars += (Scalar("splits"),)
@@ -1079,6 +1224,7 @@ def compile_mimo_attention_aot(g: MiMoGeometry = MIMO_V2_FLASH, *, kind: str, ro
                   "max_rows": max_rows, "window": g.window if kind == "swa" else 0, "ring_rows": g.ring_rows,
                   "page_rows": g.page_rows, "max_splits": int(max_splits) if kind == "full" and route == "decode"
                   else 1, "rows_per_cta": launch.attn.tokens, **_kv_geometry(g, kind, kv, kv_group),
+                  **({"inverse_fused": True} if is_rht else {}),
                   **({"live_rows": True} if live_rows else {})},
         scratch={"scratch": lambda rows: attention_scratch_bytes(g, kind, route, rows, max_splits)},
         doc=__doc__,
@@ -1251,6 +1397,10 @@ def compile_mimo_bms_seal_aot(
     Delegates directly to :mod:`b12x.integration.cuteafd.gqa_bms_seal` (and #403's shared
     ``_GqaBmsSealKernel``) for unequal K/V head dims (``k_dim=192``, ``v_dim=128``).
     """
+    if kv in ("i4mr", "i8:i4mr"):
+        raise ValueError(
+            f"rotated BMS KV format {kv!r} (+RHT_128) reuses unrotated sealers and is not supported in MiMo BMS sealers"
+        )
     _check_kv(kv, "full")
     if kv not in GQA_BMS_FORMATS:
         raise ValueError(f"MiMo BMS sealer requires one of {GQA_BMS_FORMATS}, got {kv!r}")
