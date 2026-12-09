@@ -11,9 +11,10 @@ topk=geometry.index_topk, mode=mode, output_index_space="physical")``:
   packs the chunk's index-K rows contiguously, the contiguous FP8 prefill
   scorer writes tiled logits, and the tiled radix top-k folds the chunk into
   a ping-pong carry; the final chunk emits physical slots.
-* ``mode="decode"`` (per-row page tables): the fused score+select kernel
-  when the plan chooses it (Flash: up to 16 rows, Pro: up to 6), otherwise
-  the paged streaming supertile scorer + the same tiled top-k fold.
+* ``mode="decode"`` (per-row page tables): the paged streaming supertile scorer
+  + tiled top-k fold in deterministic mode (the default, since ``paged_fused``
+  breaks ties and emits outputs in atomic arrival order); ``paged_fused`` is
+  reachable only when ``B12X_DSA_TOPK_DETERMINISTIC=0`` (A/B builds).
 
 ABI (``rows <= max_rows`` live query rows, ``K`` = geometry.index_topk)::
 
@@ -106,8 +107,39 @@ def _prepared_layout(geometry: DSV4Geometry, max_rows: int, max_pages: int, mode
     return plan.layout
 
 
+def _resolve_topk_route(mode: str, *, scored_logical: bool = False,
+                        deterministic: bool | None = None) -> str:
+    """Requested indexer route for CuteAFD AOT index top-k exports.
+
+    Deterministic selection (the default) and context-split ``scored_logical``
+    require total logical-index tie-breaking and canonical ascending output
+    order, which only ``paged_tiled`` provides for decode. ``paged_fused`` is
+    an arrival-order selector and is reachable only when
+    ``B12X_DSA_TOPK_DETERMINISTIC=0`` (A/B builds).
+    """
+    from b12x.attention.dsa_indexer.tiled_topk import deterministic_topk
+
+    det = True if scored_logical else (
+        deterministic_topk() if deterministic is None else bool(deterministic)
+    )
+    return "paged_tiled" if det and mode == "decode" else "auto"
+
+
+def _require_deterministic_route(route: str, *, deterministic: bool) -> None:
+    if deterministic and route == "paged_fused":
+        raise RuntimeError(
+            "deterministic index_topk refused non-deterministic arrival-order route 'paged_fused'"
+        )
+
+
 def index_topk_route(geometry: DSV4Geometry, *, max_rows: int, max_pages: int, mode: str) -> str:
-    return _prepared_layout(geometry, max_rows, max_pages, mode).route
+    from b12x.attention.dsa_indexer.tiled_topk import deterministic_topk
+
+    deterministic = deterministic_topk()
+    route = _resolve_topk_route(mode, deterministic=deterministic)
+    resolved = _prepared_layout(geometry, max_rows, max_pages, mode, route=route).route
+    _require_deterministic_route(resolved, deterministic=deterministic)
+    return resolved
 
 
 def index_topk_scratch_bytes(geometry: DSV4Geometry, *, max_rows: int, max_pages: int,
@@ -122,9 +154,16 @@ def index_topk_scratch_bytes(geometry: DSV4Geometry, *, max_rows: int, max_pages
     ``4``, and for the fused decode route the merge pack
     ``2 * num_sms*K*4`` and merge state ``R * 8968 * 4``.
     """
-    layout = _prepared_layout(geometry, max_rows, max_pages, mode)
-    if layout.route == "paged_fused":
-        layout = _prepared_layout(geometry, max_rows, max_pages, mode, sm_count=256)
+    from b12x.attention.dsa_indexer.tiled_topk import deterministic_topk
+
+    deterministic = deterministic_topk()
+    route = _resolve_topk_route(mode, deterministic=deterministic)
+    layout = _prepared_layout(geometry, max_rows, max_pages, mode, route=route)
+    _require_deterministic_route(layout.route, deterministic=deterministic)
+    runtime_tiled = layout.route == "paged_tiled" and mode == "decode" and int(max_rows) < 64
+    if layout.route == "paged_fused" or runtime_tiled:
+        layout = _prepared_layout(geometry, max_rows, max_pages, mode, route=route, sm_count=256)
+        _require_deterministic_route(layout.route, deterministic=deterministic)
     return int(layout.nbytes)
 
 
@@ -141,19 +180,27 @@ class _TopK:
 
         self.heads = int(heads)
         self.scored_logical = bool(scored_logical)
-        # The tiled selector has the total logical-index tie order. The fused
-        # arrival-order selector cannot provide this context-split contract.
-        route = "paged_tiled" if scored_logical and mode == "decode" else "auto"
+        # Deterministic select (index tie-break, canonical ascending output) unless
+        # B12X_DSA_TOPK_DETERMINISTIC=0 (A/B builds). Context-split scored_logical
+        # always requires determinism.
+        self.deterministic = True if scored_logical else deterministic_topk()
+        # The tiled selector has the total logical-index tie order and canonical
+        # ascending output. The fused arrival-order selector cannot provide
+        # deterministic tie-breaking or the context-split contract.
+        route = _resolve_topk_route(mode, scored_logical=self.scored_logical,
+                                    deterministic=self.deterministic)
         # Scored Context decode captures one capacity-wide scan. The scorer reads
         # live lengths on device; a single fold avoids dead supertile launches.
         supertile_tokens = int(max_pages) * _PAGE if scored_logical and mode == "decode" else 0
         layout = _prepared_layout(geometry, max_rows, max_pages, mode, self.heads, route,
                                   supertile_tokens=supertile_tokens)
+        _require_deterministic_route(layout.route, deterministic=self.deterministic)
         self.runtime_tiled = layout.route == "paged_tiled" and mode == "decode" and max_rows < 64
         if layout.route == "paged_fused" or self.runtime_tiled:
             # A capacity bound, not a card identity. Live grouping uses the launch device.
             layout = _prepared_layout(geometry, max_rows, max_pages, mode, self.heads, route, sm_count=256,
                                       supertile_tokens=supertile_tokens)
+            _require_deterministic_route(layout.route, deterministic=self.deterministic)
         self.admitted_tile = scored_logical and mode == "decode"
         if self.admitted_tile:
             # Fixed-size metadata first; the deployment-sized logits are last.
@@ -215,9 +262,6 @@ class _TopK:
         self.k_tiles = self.supertile // self.block_k
         capacity = _resolve_smem_candidate_capacity(topk=self.topk)
         # (is_first, physical output); non-final chunks keep values for the carry.
-        # Deterministic select (index tie-break, canonical ascending output) unless
-        # B12X_DSA_TOPK_DETERMINISTIC=0 (A/B builds).
-        self.deterministic = True if scored_logical else deterministic_topk()
         self.topk_kernels = {
             (first, phys): _build_tiled_topk_kernel(
                 _TILE_BLOCK_Q, self.block_k, self.topk, True, first,
@@ -559,7 +603,13 @@ def compile_dsv4_index_topk_aot(geometry: DSV4Geometry = FLASH, *, max_rows: int
         raise ValueError("live_rows is supported only for mode='decode'")
     if int(max_rows) <= 0 or int(max_pages) <= 0:
         raise ValueError("max_rows and max_pages must be positive")
+    from b12x.attention.dsa_indexer.tiled_topk import deterministic_topk
+
     launch = _TopK(geometry, int(max_rows), int(max_pages), mode)
+    _require_deterministic_route(
+        launch.route,
+        deterministic=getattr(launch, "deterministic", deterministic_topk()),
+    )
     k = launch.topk
     table_shape = "[table_width]" if mode == "prefill" else "[rows,table_stride]"
     operands = with_live_rows((

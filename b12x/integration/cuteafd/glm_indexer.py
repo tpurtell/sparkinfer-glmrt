@@ -39,18 +39,25 @@ __all__ = ["compile_glm_index_topk_aot", "glm_index_topk_scratch_bytes"]
 
 
 def glm_index_topk_scratch_bytes(g: GLMGeometry = GLM53, *, max_rows: int, max_pages: int, mode: str) -> int:
-    from .dsv4_indexer import _prepared_layout
+    from b12x.attention.dsa_indexer.tiled_topk import deterministic_topk
+    from .dsv4_indexer import _prepared_layout, _require_deterministic_route, _resolve_topk_route
 
-    layout = _prepared_layout(g, max_rows, max_pages, mode, g.index_heads)
-    if layout.route == "paged_fused":
-        layout = _prepared_layout(g, max_rows, max_pages, mode, g.index_heads, sm_count=256)
+    deterministic = deterministic_topk()
+    route = _resolve_topk_route(mode, deterministic=deterministic)
+    layout = _prepared_layout(g, max_rows, max_pages, mode, g.index_heads, route=route)
+    _require_deterministic_route(layout.route, deterministic=deterministic)
+    runtime_tiled = layout.route == "paged_tiled" and mode == "decode" and int(max_rows) < 64
+    if layout.route == "paged_fused" or runtime_tiled:
+        layout = _prepared_layout(g, max_rows, max_pages, mode, g.index_heads, route=route, sm_count=256)
+        _require_deterministic_route(layout.route, deterministic=deterministic)
     return int(layout.nbytes)
 
 
 def compile_glm_index_topk_aot(g: GLMGeometry = GLM53, *, max_rows: int, max_pages: int,
                                mode: str = "prefill", live_rows: bool = False):
     """GLM index top-k for ``rows <= max_rows`` and ``table_width <= max_pages``."""
-    from .dsv4_indexer import _TopK, _topk_program_launch
+    from b12x.attention.dsa_indexer.tiled_topk import deterministic_topk
+    from .dsv4_indexer import _TopK, _require_deterministic_route, _topk_program_launch
 
     if mode not in ("prefill", "decode"):
         raise ValueError("mode must be prefill or decode")
@@ -59,6 +66,10 @@ def compile_glm_index_topk_aot(g: GLMGeometry = GLM53, *, max_rows: int, max_pag
     if int(max_rows) <= 0 or int(max_pages) <= 0:
         raise ValueError("max_rows and max_pages must be positive")
     launch = _TopK(g, int(max_rows), int(max_pages), mode, heads=g.index_heads)
+    _require_deterministic_route(
+        launch.route,
+        deterministic=getattr(launch, "deterministic", deterministic_topk()),
+    )
     k, i = launch.topk, g.index_heads
     table_shape = "[table_width]" if mode == "prefill" else "[rows,table_stride]"
     operands = with_live_rows((
