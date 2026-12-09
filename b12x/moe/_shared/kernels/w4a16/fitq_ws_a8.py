@@ -2694,7 +2694,14 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                     _cp_async16_zfill(meta_dst + Int32(pair * 16), meta_src_addr + Int64(pair * 16), ok * Int32(16))
             else:
                 _cp_async8_zfill(meta_dst, meta_src_addr, ok * Int32(8))
-        _cp_async_mbar_arrive_noinc(bar)
+        if cutlass.const_expr(self.direct):
+            # Complete each producer's row and scale copies before publishing
+            # this ring slot to the matrix and scalar consumer loads.
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
+            _mbar_arrive(bar)
+        else:
+            _cp_async_mbar_arrive_noinc(bar)
 
     # ------------------------------------------------------------------
     # Producer: Mode B (SM121 in-tile 16-row ping-pong BF16 -> H128 -> INT8)
