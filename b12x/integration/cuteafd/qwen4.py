@@ -52,7 +52,8 @@ import torch
 from cutlass import Int32, Int64
 
 from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, Qwen4Geometry, Qwen4MoeGeometry, Scalar, compile_program, qwen_core_name, \
-    qwen4moe_decode_tiles
+    qwen4moe_decode_tiles, qwen4moe_split_k
+from . import _qwen4moe_splitk as splitk
 from ._live_rows import with_live_rows
 from ._qwen4_kernels import (
     Qwen4Add,
@@ -131,12 +132,24 @@ def _key(projection) -> tuple:
 # ---------------------------------------------------------------------------
 
 
+def _hc_splits(g: Qwen4Geometry, inject: bool) -> int:
+    """Qwen4 MoE's fixed K partition of the HC down projection (1: unsplit)."""
+    if not isinstance(g, Qwen4MoeGeometry):
+        return 1
+    return qwen4moe_split_k(g.hc_lowrank + (g.hc_count if inject else 0), g.hc_width)
+
+
 def hc_scratch_bytes(g: Qwen4Geometry, rows: int, inject: bool = True) -> int:
-    """normed [rows,C], d [rows,R(+4)], a [rows,R], u [rows,C] (BF16)."""
+    """normed [rows,C], d [rows,R(+4)], a [rows,R], u [rows,C] (BF16). A split HC down's FP32
+    partials [split,rows,R(+4)] share u's region: the fold consumes them before HC up writes u."""
     rows = max(int(rows), 1)
     c, r = g.hc_width, g.hc_lowrank
-    return (_align(rows * c * 2) + _align(rows * (r + (g.hc_count if inject else 0)) * 2)
-            + _align(rows * r * 2) + _align(rows * c * 2))
+    d_width = r + (g.hc_count if inject else 0)
+    splits = _hc_splits(g, inject)
+    u = rows * c * 2
+    if splits > 1:
+        u = max(u, splitk.partial_bytes(d_width, splits, rows))
+    return _align(rows * c * 2) + _align(rows * d_width * 2) + _align(rows * r * 2) + _align(u)
 
 
 class _Hc:
@@ -147,8 +160,14 @@ class _Hc:
         c, r = g.hc_width, g.hc_lowrank
         self.d_width = r + (g.hc_count if inject else 0)
         self.norm = Qwen4HcNorm(g.hidden, g.hc_count, g.norm_eps, post)
-        self.di = _projection(self.d_width, c, geometry=g)
-        self.gate = Qwen4HcGate(r, g.hc_count, inject)
+        self.splits = _hc_splits(g, inject)
+        if self.splits > 1:
+            # Fixed K partition; the fold computes d and absorbs Qwen4HcGate.
+            self.di = splitk.SplitKBf16Projection(self.d_width, c, self.splits, qwen4moe_decode_tiles(self.d_width, c))
+            self.gate = splitk.FoldHcGate(r, g.hc_count, self.splits, inject)
+        else:
+            self.di = _projection(self.d_width, c, geometry=g)
+            self.gate = Qwen4HcGate(r, g.hc_count, inject)
         self.up = _projection(c, r, geometry=g)
         self.mix = Qwen4HcMix(g.hidden, g.hc_count)
 
@@ -170,9 +189,14 @@ class _Hc:
         normed = _ptr(bf16, base)
         self.norm._launch(delta, residual, inject, norm, residual_out, normed, rows, stream,
                           live_rows_ptr=live_rows_ptr)
-        self.di(normed, w_di, _ptr(bf16, d_off), rows, stream, live_rows_ptr=live_rows_ptr)
-        self.gate._launch(_ptr(bf16, d_off), _ptr(bf16, a_off), inject, rows, stream,
-                          live_rows_ptr=live_rows_ptr)
+        if cutlass.const_expr(self.splits > 1):
+            part = _ptr(cutlass.Float32, u_off)
+            self.di(normed, w_di, part, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.gate._launch(part, _ptr(bf16, a_off), inject, rows, stream, live_rows_ptr=live_rows_ptr)
+        else:
+            self.di(normed, w_di, _ptr(bf16, d_off), rows, stream, live_rows_ptr=live_rows_ptr)
+            self.gate._launch(_ptr(bf16, d_off), _ptr(bf16, a_off), inject, rows, stream,
+                              live_rows_ptr=live_rows_ptr)
         self.up(_ptr(bf16, a_off), w_up, _ptr(bf16, u_off), rows, stream, live_rows_ptr=live_rows_ptr)
         self.mix._launch(_ptr(bf16, u_off), normed, y, rows, stream, live_rows_ptr=live_rows_ptr)
 
@@ -507,10 +531,28 @@ def _shared_rows(g: Qwen4Geometry) -> int:
     return 2 * g.shared_inter + 1 if isinstance(g, Qwen4MoeGeometry) else SHARED_ROWS
 
 
+def _shared_splits(g: Qwen4Geometry) -> tuple[int, int]:
+    """Qwen4 MoE's fixed K partitions of the shared gate/up and down projections ((1, 1): unsplit)."""
+    if not isinstance(g, Qwen4MoeGeometry):
+        return 1, 1
+    gate_up = qwen4moe_split_k(_shared_rows(g), g.hidden)
+    down = qwen4moe_split_k(g.hidden, g.shared_inter)
+    if down > 1 and gate_up == 1:
+        raise ValueError("a split shared down needs the split gate/up's BF16 shared-gate logit")
+    return gate_up, down
+
+
 def shared_scratch_bytes(g: Qwen4Geometry, rows: int) -> int:
-    """gate|up|gate-logit [rows,1296], hidden [rows,I], down [rows,H] (BF16)."""
+    """gate|up|gate-logit [rows,1296], hidden [rows,I], down [rows,H] (BF16), then (split) the BF16
+    shared-gate logit [rows] and one FP32 partial plane reused by both projections."""
     rows = max(int(rows), 1)
-    return _align(rows * _shared_rows(g) * 2) + _align(rows * g.shared_inter * 2) + _align(rows * g.hidden * 2)
+    base = _align(rows * _shared_rows(g) * 2) + _align(rows * g.shared_inter * 2) + _align(rows * g.hidden * 2)
+    gate_up, down = _shared_splits(g)
+    if gate_up == 1:
+        return base
+    plane = max(splitk.partial_bytes(_shared_rows(g), gate_up, rows),
+                splitk.partial_bytes(g.hidden, down, rows) if down > 1 else 0)
+    return base + _align(rows * 2) + _align(plane)
 
 
 class _Shared:
@@ -520,10 +562,23 @@ class _Shared:
         self.rows = _shared_rows(g)
         if self.rows < 2 * i + 1:
             raise ValueError("shared expert rows do not fit the gate/up/gate block")
-        self.gate_up = _projection(self.rows, g.hidden, geometry=g)
-        self.swiglu = Qwen4SwiGLU(i, self.rows)
-        self.down = _projection(g.hidden, i, geometry=g)
-        self.scale = Qwen4SharedGate(g.hidden, self.rows, 2 * i)
+        self.splits = _shared_splits(g)
+        if self.splits[0] > 1:
+            # Fixed K partition; the fold absorbs Qwen4SwiGLU and keeps the BF16 shared-gate logit.
+            self.gate_up = splitk.SplitKBf16Projection(self.rows, g.hidden, self.splits[0],
+                                                       qwen4moe_decode_tiles(self.rows, g.hidden))
+            self.swiglu = splitk.FoldSwiGLU(i, self.splits[0])
+            if self.splits[1] > 1:
+                self.down = splitk.SplitKBf16Projection(g.hidden, i, self.splits[1], qwen4moe_decode_tiles(g.hidden, i))
+                self.scale = splitk.FoldSharedGate(g.hidden, self.splits[1])
+            else:
+                self.down = _projection(g.hidden, i, geometry=g)
+                self.scale = Qwen4SharedGate(g.hidden, 1, 0)  # the [rows] logit array
+        else:
+            self.gate_up = _projection(self.rows, g.hidden, geometry=g)
+            self.swiglu = Qwen4SwiGLU(i, self.rows)
+            self.down = _projection(g.hidden, i, geometry=g)
+            self.scale = Qwen4SharedGate(g.hidden, self.rows, 2 * i)
 
     def key(self) -> tuple:
         return (self.g, _key(self.gate_up), _key(self.down))
@@ -538,10 +593,24 @@ class _Shared:
         hid = base + _align_i64(m * Int64(self.rows * 2))
         down = hid + _align_i64(m * Int64(g.shared_inter * 2))
         bf16 = cutlass.BFloat16
-        self.gate_up(x, w_gate_up, _ptr(bf16, base), rows, stream, live_rows_ptr=live_rows_ptr)
-        self.swiglu._launch(_ptr(bf16, base), _ptr(bf16, hid), rows, stream, live_rows_ptr=live_rows_ptr)
-        self.down(_ptr(bf16, hid), w_down, _ptr(bf16, down), rows, stream, live_rows_ptr=live_rows_ptr)
-        self.scale._launch(_ptr(bf16, base), _ptr(bf16, down), out, rows, stream, live_rows_ptr=live_rows_ptr)
+        if cutlass.const_expr(self.splits[0] > 1):
+            logit = down + _align_i64(m * Int64(g.hidden * 2))
+            part = _ptr(cutlass.Float32, logit + _align_i64(m * Int64(2)))
+            self.gate_up(x, w_gate_up, part, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.swiglu._launch(part, _ptr(bf16, hid), _ptr(bf16, logit, 2), rows, stream,
+                                live_rows_ptr=live_rows_ptr)
+            if cutlass.const_expr(self.splits[1] > 1):
+                self.down(_ptr(bf16, hid), w_down, part, rows, stream, live_rows_ptr=live_rows_ptr)
+                self.scale._launch(part, _ptr(bf16, logit, 2), out, rows, stream, live_rows_ptr=live_rows_ptr)
+            else:
+                self.down(_ptr(bf16, hid), w_down, _ptr(bf16, down), rows, stream, live_rows_ptr=live_rows_ptr)
+                self.scale._launch(_ptr(bf16, logit, 2), _ptr(bf16, down), out, rows, stream,
+                                   live_rows_ptr=live_rows_ptr)
+        else:
+            self.gate_up(x, w_gate_up, _ptr(bf16, base), rows, stream, live_rows_ptr=live_rows_ptr)
+            self.swiglu._launch(_ptr(bf16, base), _ptr(bf16, hid), rows, stream, live_rows_ptr=live_rows_ptr)
+            self.down(_ptr(bf16, hid), w_down, _ptr(bf16, down), rows, stream, live_rows_ptr=live_rows_ptr)
+            self.scale._launch(_ptr(bf16, base), _ptr(bf16, down), out, rows, stream, live_rows_ptr=live_rows_ptr)
 
     @cute.jit
     def __call__(self, x: cute.Pointer, w_gate_up: cute.Pointer, w_down: cute.Pointer, out: cute.Pointer,

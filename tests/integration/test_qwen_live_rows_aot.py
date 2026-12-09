@@ -24,6 +24,10 @@ pytest.importorskip("cutlass")
 
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE_COMMIT = "9bd444322b76e24f3728914e7fbdccc7d8451228"
+# Programs whose ABI or kernels changed on purpose after the baseline: still exported and held to
+# cold/warm cache determinism, but not byte-compared with it. qwen4moe_router_scores gained a scratch
+# operand and the fixed split-K + fold kernels (#552 stage 2).
+BASELINE_CHANGED = ("qwen4moe_router_scores_",)
 
 
 def _run_cpu_py(code: str, tmp_path: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -469,10 +473,15 @@ print("OK")
     assert res_warm.returncode == 0, f"WARM failed:\n{res_warm.stdout}\n{res_warm.stderr}"
 
     # Non-live byte-exactness vs baseline commit.
-    for p in sorted(base_out.glob("*.h")):
-        assert (cold_out / p.name).read_bytes() == p.read_bytes(), f"{arch} header drift in {p.name}"
-    for p in sorted(base_out.glob("*.cubin")):
-        assert (cold_out / p.name).read_bytes() == p.read_bytes(), f"{arch} cubin drift in {p.name}"
+    compared = 0
+    for ext in ("*.h", "*.cubin"):
+        for p in sorted(base_out.glob(ext)):
+            assert (cold_out / p.name).is_file(), f"{arch} missing {p.name}"
+            if p.name.startswith(BASELINE_CHANGED):
+                continue
+            compared += 1
+            assert (cold_out / p.name).read_bytes() == p.read_bytes(), f"{arch} {ext[2:]} drift in {p.name}"
+    assert compared
 
     # Cold vs warm cache determinism for both non-live and live.
     for ext in ("*.h", "*.cubin"):
@@ -773,6 +782,10 @@ def test_qwen4_core_live_rows_gpu_bitwise(family: str):
     p_rtr_e = qwen4.compile_qwen4_router_scores_aot(g)
     p_rtr_l = qwen4.compile_qwen4_router_scores_aot(g, live_rows=True)
     w_rtr = (torch.randn((g.routed_experts, h), generator=gen) * 0.2).bfloat16().to(dev)
+    # Qwen4 MoE's split-K router folds FP32 partials from a scratch operand; Flash Next's has none.
+    rtr_sc = tuple(torch.empty((p_rtr_l.scratch_bytes(64)["scratch"],), dtype=torch.uint8, device=dev)
+                   for _ in p_rtr_l.scratch)
+    rtr_sc_r = tuple(torch.empty_like(t) for t in rtr_sc)
 
     p_sh_e = qwen4.compile_qwen4_shared_aot(g)
     p_sh_l = qwen4.compile_qwen4_shared_aot(g, live_rows=True)
@@ -796,7 +809,7 @@ def test_qwen4_core_live_rows_gpu_bitwise(family: str):
             d_live.fill_(live)
 
             r_l = torch.full((bucket, g.routed_experts), float("nan"), dtype=torch.float32, device=dev)
-            p_rtr_l.launch(x_in, w_rtr, r_l, d_live, scalars=(bucket,))
+            p_rtr_l.launch(x_in, w_rtr, r_l, *rtr_sc, d_live, scalars=(bucket,))
             s_l = torch.full((bucket, h), float("nan"), dtype=torch.bfloat16, device=dev)
             p_sh_l.launch(x_in, w_gu, w_dn, s_l, sh_sc, d_live, scalars=(bucket,))
             a_l = torch.full((bucket, h), float("nan"), dtype=torch.bfloat16, device=dev)
@@ -804,7 +817,7 @@ def test_qwen4_core_live_rows_gpu_bitwise(family: str):
             torch.cuda.synchronize()
             if live > 0:
                 r_r = torch.empty((live, g.routed_experts), dtype=torch.float32, device=dev)
-                p_rtr_e.launch(x_clean[:live], w_rtr, r_r, scalars=(live,))
+                p_rtr_e.launch(x_clean[:live], w_rtr, r_r, *rtr_sc_r, scalars=(live,))
                 s_r = torch.empty((live, h), dtype=torch.bfloat16, device=dev)
                 p_sh_e.launch(x_clean[:live], w_gu, w_dn, s_r, sh_sc_r, scalars=(live,))
                 a_r = torch.empty((live, h), dtype=torch.bfloat16, device=dev)
@@ -1663,6 +1676,10 @@ def test_qwen_live_rows_frozen_cuda_graph_replay_gpu(family: str):
     p_ao_e = attn.compile_qwen4_attn_o_aot(g, **p_ao_kw, live_rows=False)
     p_ao_l = attn.compile_qwen4_attn_o_aot(g, **p_ao_kw, live_rows=True)
     p_rtr_e, p_rtr_l = qwen4.compile_qwen4_router_scores_aot(g), qwen4.compile_qwen4_router_scores_aot(g, live_rows=True)
+    # Qwen4 MoE's split-K router folds FP32 partials from a scratch operand; Flash Next's has none.
+    rtr_sc = tuple(torch.empty((p_rtr_l.scratch_bytes(64)["scratch"],), dtype=torch.uint8, device=dev)
+                   for _ in p_rtr_l.scratch)
+    rtr_sc_r = tuple(torch.empty_like(t) for t in rtr_sc)
     p_sh_e, p_sh_l = qwen4.compile_qwen4_shared_aot(g), qwen4.compile_qwen4_shared_aot(g, live_rows=True)
     p_add_e, p_add_l = qwen4.compile_qwen4_add_aot(g), qwen4.compile_qwen4_add_aot(g, live_rows=True)
     p_ple_e = qwen4.compile_qwen4_ple_aot(g, fp8=True, live_rows=False)
@@ -1820,7 +1837,7 @@ def test_qwen_live_rows_frozen_cuda_graph_replay_gpu(family: str):
         p_exp_l.launch(pos_topk_buf, topk_blk, exp_idx, exp_len, d_live, scalars=(bucket,))
         p_sg_l.launch(q_buf, kvc, pos_buf, pt_gqa0, idx_buf, sg_out, sc_sg, d_live, scalars=(bucket, 2, 0, 64))
         p_ao_l.launch(sg_out, gt_buf, *wo_ops, ao_out, sc_ao, d_live, scalars=(bucket,))
-        p_rtr_l.launch(ao_out, w_rtr, rtr_out, d_live, scalars=(bucket,))
+        p_rtr_l.launch(ao_out, w_rtr, rtr_out, *rtr_sc, d_live, scalars=(bucket,))
         p_sh_l.launch(ao_out, w_gu, w_dn, sh_out, sc_sh, d_live, scalars=(bucket,))
         if family == "qwen4moe":
             p_w8_l.launch(ao_out, moe_ids_buf, moe_w_buf, fu, mg, mgs, mu, mus, md, mds,
@@ -1932,7 +1949,7 @@ def test_qwen_live_rows_frozen_cuda_graph_replay_gpu(family: str):
                 r_ao = torch.empty((live, h), dtype=torch.bfloat16, device=dev)
                 p_ao_e.launch(r_sg, r_gt, *wo_ops, r_ao, sc_ao, scalars=(live,))
                 r_rtr = torch.empty((live, g.routed_experts), dtype=torch.float32, device=dev)
-                p_rtr_e.launch(r_ao, w_rtr, r_rtr, scalars=(live,))
+                p_rtr_e.launch(r_ao, w_rtr, r_rtr, *rtr_sc_r, scalars=(live,))
                 r_sh = torch.empty((live, h), dtype=torch.bfloat16, device=dev)
                 p_sh_e.launch(r_ao, w_gu, w_dn, r_sh, sc_sh, scalars=(live,))
                 r_add = torch.empty((live, h), dtype=torch.bfloat16, device=dev)
