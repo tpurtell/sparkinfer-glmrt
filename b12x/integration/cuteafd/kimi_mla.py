@@ -1173,7 +1173,12 @@ class _LiveDenseMlaForwardKernel(DenseMlaForwardKernel):
         if row_offset + query_tile_index >= load_live_rows(total_rows, live_rows_ptr):
             exit_thread()
         if cutlass.const_expr(self.device_splits):
-            active_splits = Int32(active_splits[0])
+            if cutlass.const_expr(self.per_row_splits):
+                # The nonchunked Context target binds the vector to this local
+                # row order; live masking above precedes any vector read.
+                active_splits = Int32(active_splits[query_tile_index])
+            else:
+                active_splits = Int32(active_splits[0])
             if active_splits < Int32(2) or active_splits > Int32(self.num_splits) or split >= active_splits:
                 exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
@@ -2159,9 +2164,12 @@ def draft_context_split_plan(*, owned_pages: int, rows: int, sm_count: int) -> i
 
 
 class _ContextPartialMerge:
-    def __init__(self, heads, splits, device_splits=False):
+    def __init__(self, heads, splits, device_splits=False, per_row_splits=False):
         self.heads, self.splits = heads, splits
         self.device_splits = device_splits
+        self.per_row_splits = per_row_splits
+        if per_row_splits and (not device_splits or splits != 16):
+            raise ValueError("per-row Context merge requires fixed16 device splits")
 
     @cute.jit
     def _launch(self, partial: cute.Tensor, partial_lse: cute.Tensor,
@@ -2193,7 +2201,14 @@ class _ContextPartialMerge:
             if row_offset + Int32(row) >= load_live_rows(total_rows, live_rows_ptr):
                 exit_thread()
         if cutlass.const_expr(self.device_splits):
-            active_splits = Int32(active_splits[0])
+            if cutlass.const_expr(self.per_row_splits):
+                active_splits = Int32(active_splits[row])
+                # Mirror the forward guard before reading partial LSE/value
+                # scratch, which may be poisoned for rejected rows.
+                if active_splits < Int32(2) or active_splits > Int32(self.splits):
+                    exit_thread()
+            else:
+                active_splits = Int32(active_splits[0])
         tid = Int32(cute.arch.thread_idx()[0])
         weights = cute.make_rmem_tensor((self.splits,), Float32)
         m = Float32(float("-inf"))
@@ -2230,7 +2245,11 @@ class _ContextPartialMerge:
 class _ContextPartial:
     def __init__(self, g, max_rows, max_context, begin, heads, splits,
                  device_splits=False, heads_per_tile=16, explicit_intervals=False, page_size=64,
-                 singleton_requests=False, live_rows: bool = False, bms: bool = False):
+                 singleton_requests=False, live_rows: bool = False, bms: bool = False,
+                 per_row_splits: bool = False):
+        if per_row_splits and (not device_splits or bms or explicit_intervals
+                               or page_size != 64 or singleton_requests or splits != 16):
+            raise ValueError("per-row splits require the nonchunked non-BMS Context target")
         self.g, self.begin, self.heads, self.splits = g, begin, heads, splits
         self.page_size = int(page_size)
         self.bms = bool(bms)
@@ -2251,10 +2270,10 @@ class _ContextPartial:
             query_tile=1, fp8=False, qk_dim=576, value_dim=512, window_size=None,
             ds_mla_record=(kv_lay.content_fmt == "fp8"),
             kv_record_layout=(kv_lay if kv_lay.content_fmt in ("i8", "i4") else None),
-            dynamic_split_chunks=True, device_splits=device_splits,
+            dynamic_split_chunks=True, device_splits=device_splits, per_row_splits=per_row_splits,
             explicit_intervals=explicit_intervals, singleton_requests=singleton_requests,
             bms=self.bms)
-        self.merge = _ContextPartialMerge(heads, splits, device_splits)
+        self.merge = _ContextPartialMerge(heads, splits, device_splits, per_row_splits)
 
     def scratch_bytes(self, rows):
         n = int(rows) * self.heads * self.splits
@@ -2531,7 +2550,8 @@ class _ContextPartialDeviceLive:
 def compile_kimi_mla_partial_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=1048576,
                                  head_begin=0, head_count=48, num_splits=16,
                                  device_splits=False, heads_per_tile=16,
-                                 live_rows: bool = False, bms: bool | None = None):
+                                 live_rows: bool = False, bms: bool | None = None,
+                                 per_row_splits: bool = False):
     """Owned-page Kimi decode/verify: normalized BF16 partial and base2 FP32 LSE.
 
     Query rows retain the full h96 stride; output is compact h48. Each row is
@@ -2540,12 +2560,16 @@ def compile_kimi_mla_partial_aot(g=KimiMlaGeometry(), *, max_rows=64, max_contex
     physical page IDs. All rows execute in one forward grid plus one merge.
     Empty shards emit zero and -inf without reading poisoned split vectors.
     num_splits is the fixed scratch capacity (16). active_splits is a runtime
-    scalar in 2..16, chosen from live work/device SM count before graph capture.
+    scalar in 2..16, or an i32 [rows] vector with per_row_splits=True.
+    Vector entries are derived independently from each row's causal context
+    and static device geometry, retained in row order through graph replay.
     This is not the gathered, multi-query-tiled prefill route.
     """
     if type(g) is not KimiMlaGeometry or g.heads != 96:
         raise ValueError("Kimi context partial requires the h96 target geometry")
     use_bms = _resolve_bms(g, bms)
+    if per_row_splits and (not device_splits or use_bms):
+        raise ValueError("per-row splits require non-BMS Context device splits")
     if not 1 <= max_rows <= 4096 or not 1 <= max_context <= 1048576:
         raise ValueError("invalid planned row or owned-context capacity")
     if head_begin not in (0, 48) or head_count != 48:
@@ -2567,7 +2591,8 @@ def compile_kimi_mla_partial_aot(g=KimiMlaGeometry(), *, max_rows=64, max_contex
         else {}
     )
     launch = _ContextPartial(g, max_rows, max_context, head_begin, head_count, num_splits,
-                             device_splits, heads_per_tile, live_rows=live_rows, bms=use_bms)
+                             device_splits, heads_per_tile, live_rows=live_rows, bms=use_bms,
+                             per_row_splits=per_row_splits)
     operands = (
         Operand("query", torch.bfloat16, "[rows,96,576]"),
         _kv_cache_operand(g, bms=use_bms),
@@ -2578,7 +2603,7 @@ def compile_kimi_mla_partial_aot(g=KimiMlaGeometry(), *, max_rows=64, max_contex
         Operand("lse", torch.float32, "[rows,48]", "out", align=4),
         Operand("scratch", torch.uint8, "[attention_scratch_bytes]", "scratch"))
     if device_splits:
-        operands += (Operand("active_splits", torch.int32, "[1]", align=4),)
+        operands += (Operand("active_splits", torch.int32, "[rows]" if per_row_splits else "[1]", align=4),)
     operands = with_live_rows(operands, live_rows)
     if live_rows:
         program_launch = _ContextPartialDeviceLive(launch) if device_splits else _ContextPartialLive(launch)
@@ -2591,14 +2616,16 @@ def compile_kimi_mla_partial_aot(g=KimiMlaGeometry(), *, max_rows=64, max_contex
         key=(g, max_rows, max_context, head_begin, head_count, num_splits,
              launch.smem.query_tile, launch.smem.kv_stages, launch.smem.heads_per_tile,
              launch.smem.candidates_per_chunk, launch.smem.math_warps_per_query,
-             "base2", device_splits) + (("live_rows",) if live_rows else ()) + bms_key,
+             "base2", device_splits) + (("per_row_splits_v1",) if per_row_splits else ())
+             + (("live_rows",) if live_rows else ()) + bms_key,
         scratch={"scratch": launch.scratch_bytes},
         geometry={**vars(g), "head_begin": head_begin, "head_count": head_count,
                   "heads_per_tile": launch.smem.heads_per_tile,
                   "max_rows": max_rows, "max_context": max_context,
                   "num_splits": num_splits, "runtime_splits": True,
                   "device_splits": device_splits, "fixed_split_grid": num_splits if device_splits else 0,
-                  "lse_base": 2, **({"live_rows": True} if live_rows else {}), **bms_geometry},
+                  "lse_base": 2, **({"per_row_splits": True} if per_row_splits else {}),
+                  **({"live_rows": True} if live_rows else {}), **bms_geometry},
         doc=compile_kimi_mla_partial_aot.__doc__)
 
 
