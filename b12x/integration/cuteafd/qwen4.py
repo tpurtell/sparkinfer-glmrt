@@ -51,7 +51,8 @@ import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64
 
-from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, Qwen4Geometry, Qwen4MoeGeometry, Scalar, compile_program, qwen_core_name
+from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, Qwen4Geometry, Qwen4MoeGeometry, Scalar, compile_program, qwen_core_name, \
+    qwen4moe_decode_tiles
 from ._live_rows import with_live_rows
 from ._qwen4_kernels import (
     Qwen4Add,
@@ -111,8 +112,9 @@ def _projection(n: int, k: int, out_dtype=cutlass.BFloat16, *, geometry=None):
     from b12x.gemm.bf16_gemv._skinny import RoutedBf16Projection, TmaBf16Projection
 
     if isinstance(geometry, Qwen4MoeGeometry):
-        # One accumulation order from a single token through prefill and verify.
-        return TmaBf16Projection(n, k, out_dtype=out_dtype, tiles_by_rows=())
+        # One accumulation order from a single token through prefill and verify: the row
+        # tiles only retile prefill_config's K16 MMA fold.
+        return TmaBf16Projection(n, k, out_dtype=out_dtype, tiles_by_rows=qwen4moe_decode_tiles(n, k))
     # K = R (320) has no skinny GEMV split (K/8 = 40 threads); the TMA route serves every row count.
     if (k // 8) % 32:
         return TmaBf16Projection(n, k, out_dtype=out_dtype)

@@ -567,7 +567,7 @@ class GlmfKdaRecurrent:
 
     def __init__(self, *, heads: int, lower_bound: float, qkv_width: int, g_stride: int, b_stride: int,
                  eps: float = 1.0e-6, state_dtype=Float32, replay_rows: int = REPLAY_ROWS, seq_ctas: int = 1,
-                 round_beta: bool = True):
+                 round_beta: bool = True, round_qk: bool = False):
         self.heads = int(heads)
         self.width = self.heads * KDA_HEAD
         self.lower_bound = float(lower_bound)
@@ -578,6 +578,7 @@ class GlmfKdaRecurrent:
         self.replay_rows = int(replay_rows)
         self.seq_ctas = int(seq_ctas)
         self.round_beta = bool(round_beta)
+        self.round_qk = bool(round_qk)
         if not 1 <= self.seq_ctas <= 65535:
             raise ValueError("seq_ctas is a grid dimension, 1 to 65535")
 
@@ -708,8 +709,12 @@ class GlmfKdaRecurrent:
             q_norm = cute.math.sqrt(_warp_sum(q_sq) + Float32(self.eps), fastmath=False)
             k_norm = cute.math.sqrt(_warp_sum(k_sq) + Float32(self.eps), fastmath=False)
             for i in cutlass.range_constexpr(4):
-                q[i] = div_rn_f32(q[i], q_norm) * Float32(self.scale)
-                k[i] = div_rn_f32(k[i], k_norm)
+                if cutlass.const_expr(self.round_qk):
+                    q[i] = _bf16(div_rn_f32(q[i], q_norm)) * Float32(self.scale)
+                    k[i] = _bf16(div_rn_f32(k[i], k_norm))
+                else:
+                    q[i] = div_rn_f32(q[i], q_norm) * Float32(self.scale)
+                    k[i] = div_rn_f32(k[i], k_norm)
             beta = _sigmoid(Float32(b_raw[row, head]))
             if cutlass.const_expr(self.round_beta):
                 beta = _bf16(beta)

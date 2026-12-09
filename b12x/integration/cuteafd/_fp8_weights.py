@@ -165,10 +165,12 @@ class RoutedFp8Projection:
 class _Bf16Projection:
     """The BF16 projection behind the FP8 call signature (FP8 operands unused)."""
 
-    def __init__(self, n: int, k: int, *, fixed_tma: bool = False):
+    def __init__(self, n: int, k: int, *, fixed_tma: bool = False, fixed_tiles: tuple = ()):
         from ._glm_kernels import glm_projection
 
-        self.inner = TmaBf16Projection(n, k, tiles_by_rows=()) if fixed_tma else glm_projection(n, k)
+        if fixed_tiles and not fixed_tma:
+            raise ValueError("fixed_tiles retile the fixed TMA route only")
+        self.inner = TmaBf16Projection(n, k, tiles_by_rows=fixed_tiles) if fixed_tma else glm_projection(n, k)
         self.fixed_tma = fixed_tma
 
     @property
@@ -185,17 +187,21 @@ class _Bf16Projection:
         self.inner(x, w_bf16, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
-def projection(n: int, k: int, fp8: bool, *, decode_rows: int | None = None, fixed_bf16: bool = False):
+def projection(n: int, k: int, fp8: bool, *, decode_rows: int | None = None, fixed_bf16: bool = False,
+               fixed_tiles: tuple = ()):
     """A GLM projection with the ``(x, w, w_fp8, scale, out, rows, stream)`` call.
 
     ``decode_rows`` (FP8 only): the GEMV's row capacity, defaulting to
     ``FP8_DECODE_ROWS``. One ``projection`` serves both a decode program (whose
     rows are the decode stream, canonical to its capacity) and a prefill program
     (whose narrow steps are prefill tails, not the decode stream), so a caller
-    that wants a narrower capacity passes it explicitly."""
+    that wants a narrower capacity passes it explicitly. ``fixed_tiles`` (fixed BF16 only):
+    row tiles that retile the fixed TMA route's K16 fold, bitwise identical at every width."""
     if fixed_bf16 and fp8:
         raise ValueError("fixed BF16 projection requires native BF16 weights")
-    return RoutedFp8Projection(n, k, decode_rows=decode_rows) if fp8 else _Bf16Projection(n, k, fixed_tma=fixed_bf16)
+    if fp8:
+        return RoutedFp8Projection(n, k, decode_rows=decode_rows)
+    return _Bf16Projection(n, k, fixed_tma=fixed_bf16, fixed_tiles=fixed_tiles)
 
 
 class Fp8Projection:
