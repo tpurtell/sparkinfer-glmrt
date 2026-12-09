@@ -81,6 +81,7 @@ class DenseMlaForwardKernel:
         block_window: bool = False,
         dynamic_split_chunks: bool = False,
         device_splits: bool = False,
+        per_row_splits: bool = False,
         explicit_intervals: bool = False,
         singleton_requests: bool = False,
     ):
@@ -101,6 +102,12 @@ class DenseMlaForwardKernel:
         if self.device_splits and not self.dynamic_split_chunks:
             raise ValueError("device splits require dynamic split chunks")
         self.query_tile = int(query_tile)
+        self.per_row_splits = bool(per_row_splits)
+        if self.per_row_splits and (
+            not self.device_splits or self.query_tile != 1 or self.num_splits != 16
+            or bms or explicit_intervals or singleton_requests or window_size is not None or noncausal_block
+        ):
+            raise ValueError("per-row device splits require the fixed16 non-BMS Context query-tile-1 route")
         self.singleton_requests = bool(singleton_requests)
         if self.singleton_requests and self.query_tile != 1:
             raise ValueError("singleton requests require one query per tile")
@@ -597,7 +604,10 @@ class DenseMlaForwardKernel:
         head_tile = Int32(head_tile)
         split = Int32(split)
         if cutlass.const_expr(self.device_splits):
-            active_splits = Int32(active_splits[0])
+            if cutlass.const_expr(self.per_row_splits):
+                active_splits = Int32(active_splits[query_tile_index])
+            else:
+                active_splits = Int32(active_splits[0])
             # Uniform CTA exit precedes metadata, scratch and barrier accesses.
             if active_splits < Int32(2) or active_splits > Int32(self.num_splits) or split >= active_splits:
                 _exit_thread()
