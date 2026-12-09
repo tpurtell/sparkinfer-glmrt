@@ -2732,16 +2732,44 @@ def compile_mixed_trellis(
             **({} if schedule is None else schedule.kernel_options()),
         )
 
+    use_fitq_ws_a8 = (
+        warp_specialized
+        and trellis_codebook == FITQ
+        and activations == "a8"
+        and not compact_weights
+        and not row_addresses
+        and input_format == "bf16"
+        and str(activation).strip().lower() in ("silu", "silu_post_clamp", "situ")
+        and int(moe_block_size) in (16, 32, 64)
+        and int(hidden_size) % 128 == 0
+        and int(intermediate_size) % 128 == 0
+        and int(fc1_tile_k) == 64
+        and int(fc2_tile_k) == 64
+    )
+
     def build_kernel(grouped_m8_fc2: bool) -> W4A16MixedTrellisKernel:
         common = {"grouped_m8_fc2": grouped_m8_fc2}
         if warp_specialized:
-            from .mixed_trellis_ws import W4A16MixedTrellisWSKernel
-
             if paired_boundary is not None or token_major_rotation:
                 raise ValueError(
                     "warp-specialized mixed Trellis has its own input rotation "
                     "and no paired boundary"
                 )
+            if use_fitq_ws_a8:
+                from .fitq_ws_a8 import FitqMixedTrellisWSA8Kernel
+
+                return FitqMixedTrellisWSA8Kernel(
+                    driver=make_kernel(total_experts, tier0_bits, **common),
+                    tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
+                    tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
+                    descriptor_bits=descriptor_bits,
+                    max_shared_mem=int(max_shared_mem),
+                    ws_tile_n=ws_tile_n,
+                    dynamic_tiles=ws_dynamic_tiles,
+                    prerotate=ws_prerotate,
+                )
+            from .mixed_trellis_ws import W4A16MixedTrellisWSKernel
+
             return W4A16MixedTrellisWSKernel(
                 driver=make_kernel(total_experts, tier0_bits, **common),
                 tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
@@ -2987,20 +3015,34 @@ def compile_mixed_trellis(
         int(max_m_blocks),
         direct_topk_routes,
     )
-    topk_sum = compile_w4a16_topk_sum(
-        m=size_m,
-        topk=top_k,
-        hidden_size=hidden_size,
-        element_dtype="fp16",
-        full_rotation=True,
-        full_rotation_output_dtype=full_rotation_output_dtype,
-        num_experts=total_experts,
-        route_num_experts=route_num_experts,
-        route_ids_dtype=route_ids_dtype,
-        use_expert_map=True,
-        broadcast_svh=broadcast_svh,
-        row_addresses=row_addresses,
-    )
+    if use_fitq_ws_a8:
+        from .fitq_ws_a8 import compile_fitq_topk_sum_a8
+
+        topk_sum = compile_fitq_topk_sum_a8(
+            topk=top_k,
+            hidden_size=hidden_size,
+            num_experts=total_experts,
+            route_num_experts=route_num_experts,
+            route_ids_dtype=route_ids_dtype,
+            use_expert_map=True,
+            full_rotation_output_dtype=full_rotation_output_dtype,
+            broadcast_svh=broadcast_svh,
+        )
+    else:
+        topk_sum = compile_w4a16_topk_sum(
+            m=size_m,
+            topk=top_k,
+            hidden_size=hidden_size,
+            element_dtype="fp16",
+            full_rotation=True,
+            full_rotation_output_dtype=full_rotation_output_dtype,
+            num_experts=total_experts,
+            route_num_experts=route_num_experts,
+            route_ids_dtype=route_ids_dtype,
+            use_expert_map=True,
+            broadcast_svh=broadcast_svh,
+            row_addresses=row_addresses,
+        )
     # The schedule this program runs, as built: a prefetch depth past a GEMM's
     # K tiles builds the same program as that bound, and reports the bound.
     decode_schedule = None if schedule is None else effective_decode_schedule(kernel.driver)
