@@ -349,8 +349,8 @@ for desc, fn in (
     ("moe_gdn_commit_m128", lambda: moe_core.compile_qwen4moe_core("qwen4moe_gdn_commit_m128", live_rows=True)),
     ("moe_gdn_m4096", lambda: moe_core.compile_qwen4moe_core("qwen4moe_gdn_m4096", live_rows=True)),
     ("moe_sparse_gqa_m4096", lambda: moe_core.compile_qwen4moe_core("qwen4moe_sparse_gqa_m4096", live_rows=True)),
-    *((f"moe_{stem}_m4096", (lambda name: lambda: moe_core.compile_qwen4moe_core(name, live_rows=True))(
-        f"qwen4moe_{stem}_m4096"))
+    *((f"moe_{{stem}}_m4096", (lambda name: lambda: moe_core.compile_qwen4moe_core(name, live_rows=True))(
+        f"qwen4moe_{{stem}}_m4096"))
       for stem in ("gdn_w8", "gdn_w8in", "gdn_w8out", "attn_projection_w8", "attn_o_w8")),
 ):
     try:
