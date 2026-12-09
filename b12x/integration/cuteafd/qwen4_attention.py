@@ -120,7 +120,8 @@ from cutlass import Float32, Int32, Int64
 
 from ._fp8_weights import FP8_DECODE_ROWS, Fp8Projection, check_w8_mode, fp8_only_operands, fp8_operands, projection, \
     w8_scalars
-from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, Qwen4Geometry, Qwen4MoeGeometry, Scalar, compile_program, qwen_core_name
+from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, Qwen4Geometry, Qwen4MoeGeometry, Scalar, compile_program, qwen_core_name, \
+    qwen4moe_decode_tiles
 from ._glm_kernels import glm_projection
 from ._live_rows import with_live_rows
 from ._qwen4_attention_kernels import (
@@ -188,7 +189,9 @@ def attn_producer_scratch_bytes(g: Qwen4Geometry, rows: int) -> int:
 
 class _AttentionProjection:
     def __init__(self, g: Qwen4Geometry, fp8: bool = False):
-        self.proj = projection(g.attn_in_width, g.hidden, fp8, fixed_bf16=isinstance(g, Qwen4MoeGeometry))
+        moe = isinstance(g, Qwen4MoeGeometry)
+        self.proj = projection(g.attn_in_width, g.hidden, fp8, fixed_bf16=moe,
+                               fixed_tiles=qwen4moe_decode_tiles(g.attn_in_width, g.hidden) if moe else ())
 
     @cute.jit
     def body(self, x: cute.Pointer, w_in: cute.Pointer, w_in_fp8: cute.Pointer,
@@ -1156,7 +1159,9 @@ class _AttnO:
     def __init__(self, g: Qwen4Geometry, fp8: bool = False):
         self.g, self.fp8 = g, bool(fp8)
         self.gate = Qwen4GateMul(g.heads * g.head_dim)
-        self.o_proj = projection(g.hidden, g.heads * g.head_dim, self.fp8, fixed_bf16=isinstance(g, Qwen4MoeGeometry))
+        moe = isinstance(g, Qwen4MoeGeometry)
+        self.o_proj = projection(g.hidden, g.heads * g.head_dim, self.fp8, fixed_bf16=moe,
+                                 fixed_tiles=qwen4moe_decode_tiles(g.hidden, g.heads * g.head_dim) if moe else ())
 
     def key(self) -> tuple:
         return (self.o_proj.key(), self.g, self.fp8)

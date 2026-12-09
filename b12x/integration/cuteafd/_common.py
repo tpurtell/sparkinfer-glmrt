@@ -682,6 +682,26 @@ QWEN38_27B = QwenDenseGeometry(name="qwen38_27b", hidden=5120, intermediate=1740
 QWEN38_FLASH_NEXT = Qwen4Geometry()
 QWEN4_MOE = Qwen4MoeGeometry()
 
+# Qwen4 MoE's fixed BF16 projections: decode/verify row tiles per weight shape [N, K]
+# (``RowTiledBf16Projection`` entries). Every entry retiles ``prefill_config``'s K16 MMA
+# accumulation, so a single token, verify rows and prefill keep one per-element K order
+# (bitwise identical); rows past the last entry run ``prefill_config``. Shapes left out keep
+# ``prefill_config`` at every row count. Measured by
+# benchmarks/bench_cuteafd_qwen4moe_decode_tiles.py (RTX PRO 6000, L2-cold).
+QWEN4_MOE_DECODE_TILES: dict[tuple[int, int], tuple] = {
+    (260, 8192): ((16, 1, 2, 16, 16, 8), (64, 2, 2, 32, 32, 8)),
+    (256, 8192): ((16, 1, 2, 16, 16, 8), (64, 2, 2, 32, 32, 8)),
+    (8192, 256): ((16, 1, 4, 16, 64, 9), (32, 2, 2, 32, 64, 8), (64, 2, 2, 64, 64, 6)),
+    (2048, 4096): ((16, 1, 4, 16, 32, 10), (32, 2, 2, 32, 32, 10), (64, 2, 2, 64, 64, 6)),
+    (1025, 2048): ((16, 1, 4, 16, 32, 10), (32, 2, 2, 32, 32, 10), (64, 2, 2, 64, 64, 6)),
+    (2048, 512): ((16, 1, 4, 16, 32, 10), (32, 2, 2, 32, 32, 10), (64, 2, 2, 64, 64, 6)),
+}
+
+
+def qwen4moe_decode_tiles(n: int, k: int) -> tuple:
+    """``QWEN4_MOE_DECODE_TILES`` entry for a fixed Qwen4 MoE BF16 projection, else ``()``."""
+    return QWEN4_MOE_DECODE_TILES.get((int(n), int(k)), ())
+
 
 _TORCH_TO_CUTE = {
     torch.bfloat16: cutlass.BFloat16,
