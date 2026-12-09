@@ -498,6 +498,29 @@ def resolve_k4_mul1_ws_policy(
     return K4Mul1WSPolicy()
 
 
+def ling3_fixed64_decode_policy(*, hidden_size: int, intermediate_size: int,
+                               route_num_experts: int, top_k: int, tier0_bits: int,
+                               tier1_bits: int, codebook: str, activation: str,
+                               swiglu_limit: float | None, compact_weights: bool,
+                               capability: tuple[int, int] | None = None) -> K4Mul1DecodePolicy:
+    """Explicit opt-in for Ling's noncompact H128 K4 m1/m80 exports.
+
+    No shape inference in the legacy resolver: a caller must bind the Ling
+    class and static device contract before compiling. Live rows never select
+    persistent vs medium-M arithmetic in this policy.
+    """
+    cc = _resolve_capability(capability)
+    if (cc not in ((12, 0), (12, 1)) or hidden_size != 4096
+            or intermediate_size not in (128, 256, 384, 512, 640, 1280)
+            or route_num_experts != 512 or top_k != 8 or (tier0_bits, tier1_bits) != (4, 5)
+            or str(codebook).lower() != "mul1" or compact_weights
+            or not ((activation == "silu" and swiglu_limit is None)
+                    or (activation == "silu_post_clamp" and swiglu_limit == 10.0))):
+        raise ValueError("Ling fixed64 decode requires exact K4 MUL1 H128 layout and off/post10 activation")
+    return K4Mul1DecodePolicy(profile_id=f"ling3_fixed64_sm{cc[0]}{cc[1]}",
+                             enable_k4_decode=True, static_persistent_dispatch=True)
+
+
 def resolve_k4_mul1_decode_policy(
     *,
     hidden_size: int,

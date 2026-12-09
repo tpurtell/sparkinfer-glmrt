@@ -2662,6 +2662,7 @@ def compile_mixed_trellis(
     row_addresses: bool = False,
     _kimi_tp6_override: bool | None = None,
     _k4_decode_override: bool | None = None,
+    ling_fixed64: bool = False,
 ) -> MixedTrellisCompileResult:
     if row_addresses and not 0 < int(size_m) <= 8192:
         raise ValueError("row-address WS capacity must be in 1..8192")
@@ -2748,6 +2749,24 @@ def compile_mixed_trellis(
     if route_num_experts is None:
         route_num_experts = total_experts
     route_num_experts = int(route_num_experts)
+    ling_policy = None
+    if ling_fixed64:
+        from .k4_mul1_policy import ling3_fixed64_decode_policy
+
+        if (size_m not in (1, 80) or (fc1_tile_k, fc2_tile_k) != (64, 64)
+                or fc1_tile_n not in (128, 256) or fc2_tile_n not in (128, 256)
+                or moe_block_size != 8 or warp_specialized or row_addresses
+                or activations != "a16" or input_format != "bf16" or rotation_input_dtype != "bf16"
+                or full_rotation_output_dtype not in ("fp32", "bf16")
+                or direct_topk_routes or broadcast_suh or paired_boundary is not None
+                or token_major_rotation or fused_input_rotation or _k4_decode_override is not None
+                or _kimi_tp6_override is not None):
+            raise ValueError("Ling fixed64 requires the canonical noncompact m1/m80 K64 decode program")
+        ling_policy = ling3_fixed64_decode_policy(
+            hidden_size=hidden_size, intermediate_size=intermediate_size, route_num_experts=route_num_experts,
+            top_k=top_k, tier0_bits=tier0_bits, tier1_bits=tier1_bits, codebook=str(trellis_codebook),
+            activation=activation, swiglu_limit=swiglu_limit, compact_weights=compact_weights,
+        )
     descriptor_bits = _descriptor_bits(route_num_experts)
     def make_kernel(
         num_experts: int,
@@ -2947,7 +2966,7 @@ def compile_mixed_trellis(
             top_k, compact_weights, tier1_bits,
         )
         _is_extended_sm121_k4 = _geom_key in _extended_sm121_k4_geoms
-        _decode_policy = resolve_k4_mul1_decode_policy(
+        _decode_policy = ling_policy or resolve_k4_mul1_decode_policy(
             hidden_size=int(hidden_size),
             intermediate_size=int(intermediate_size),
             top_k=int(top_k),
@@ -3017,6 +3036,7 @@ def compile_mixed_trellis(
                     (_is_extended_sm121_k4 or _decode_policy.preserve_parent_shared_words)
                     and _k4_decode_override is None
                 ),
+                ling_policy=ling_policy,
             )
         use_sm120_k4_decode = (
             _k4_decode_override is not False
@@ -3066,7 +3086,10 @@ def compile_mixed_trellis(
                 tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
                 descriptor_bits=descriptor_bits,
                 compact_weights=compact_weights,
+                ling_policy=ling_policy,
             )
+        if ling_policy is not None:
+            raise ValueError("Ling fixed64 cannot fall back to generic mixed Trellis")
         return W4A16MixedTrellisKernel(
             driver=make_kernel(total_experts, tier0_bits, **common),
             tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),

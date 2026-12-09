@@ -97,6 +97,8 @@ from ._nvfp4_moe_dynamic import (ChunkActDyn, ChunkActSmallDyn, ChunkRowsDyn, Co
                                  DownSmallDynReg, GateUpSmallDyn, GateUpSmallDynReg, PrepQuantSmallDyn,
                                  StreamNvfp4GateUpDyn, StreamNvfp4LinearDyn, nvfp4_amax_offset)
 from ._inkling2_mini_moe import mini_max_groups
+from ._fp8_activation_contract import (SILU_FP32_ONCE, LING_ONCE0, LING_POST10,
+    ling_fixed_fp8_geometry, ling_fixed_fp8_decode_groups)
 
 __all__ = ["Fp8MoeGeometry", "GEOMETRIES", "PREFILL_FORMS", "compile_fp8_moe_aot", "fp8_moe_scratch_bytes",
            "prefill_forms", "fp8_moe_segment_scratch_bytes"]
@@ -326,7 +328,7 @@ class Fp8MoeGeometry:
     def __post_init__(self) -> None:
         import math
 
-        if self.activation not in ("silu_bf16_product", "silu_post_clamp_fp32_product", "swigluoai", "situ"):
+        if self.activation not in ("silu_bf16_product", "silu_post_clamp_fp32_product", "swigluoai", "situ", SILU_FP32_ONCE):
             raise ValueError("unknown expert activation contract")
         # SiTU (route weight before FC2) is the Inkling contract: MXFP8 W8A8 experts always carry it,
         # and NVFP4 carries it only as the dynamic-amax W4A4 route.
@@ -374,6 +376,17 @@ class Fp8MoeGeometry:
             raise ValueError("MXFP8 experts need a 128-aligned hidden and whole 32-blocks per rank")
         if not 1 <= self.top_k <= 16:
             raise ValueError("top_k must be 1..16")
+        _ = self.ling_fixed64
+
+    @property
+    def ling_fixed64(self) -> bool:
+        # Legacy calls do not infer this policy from shape. Class-specific
+        # registry/package selection is a later, separately gated cut.
+        if self.name not in (LING_ONCE0, LING_POST10) and self.activation != SILU_FP32_ONCE:
+            return False
+        return ling_fixed_fp8_geometry(self.name, self.hidden, self.experts, self.top_k,
+            self.intermediate, self.tp, self.slice, self.weights, self.activations,
+            self.activation, self.swiglu_limit)
 
     @property
     def slice(self) -> int:
@@ -406,6 +419,14 @@ class Fp8MoeGeometry:
         return Fp8MoeGeometry(self.name, self.hidden, self.experts, self.top_k, self.intermediate, int(tp),
                               self.swiglu_limit, self.weights, self.activations, self.activation, self.projection,
                               self.swiglu_alpha, self.swiglu_beta, self.situ_gate_cap, self.situ_up_cap, self.scale_convention)
+
+
+def ling3_fp8_geometry(*, limit: float) -> Fp8MoeGeometry:
+    """Explicit, unregistered native class; no default package/export changes."""
+    name = LING_ONCE0 if limit == 0.0 else LING_POST10
+    return Fp8MoeGeometry(name, hidden=4096, experts=512, top_k=8, intermediate=1280,
+                          swiglu_limit=limit, activation=(SILU_FP32_ONCE if name == LING_ONCE0
+                          else "silu_post_clamp_fp32_product"))
 
 
 # MiMo V2 Flash (no SwiGLU clamp in its config) and the GLM 5.3 MTP layer.
@@ -699,7 +720,8 @@ class _Route:
             gemv = GroupedMxfp4Gemv if g.weights == "mxfp4" else GroupedFp8Gemv
             native = {"native_bf16": True} if g.weights == "bf16" else {}
             self.gate_up = gemv(n=2 * i, k=h, experts=e, split=i, max_rows=tile_rows, warps=warps_h,
-                                groups=_gate_up_groups(tile_rows), gather=True, **native)
+                                groups=(ling_fixed_fp8_decode_groups(max_rows) if g.ling_fixed64
+                                        else _gate_up_groups(tile_rows)), gather=True, **native)
             # K split over warps in whole 128 blocks: 4 where they divide evenly,
             # else the largest divisor <= 8 of the blocks (Qwen's 640: 5 warps).
             warps_i = 4 if i % 512 == 0 else max(d for d in range(1, 9) if (i // 128) % d == 0)
@@ -1377,6 +1399,11 @@ def compile_fp8_moe_aot(g: Fp8MoeGeometry, *, route: str, max_rows: int, wire: b
         raise ValueError("route is 'decode', 'prefill', 'stream' or 'auto'")
     if int(max_rows) <= 0:
         raise ValueError("max_rows must be positive")
+    if g.ling_fixed64:
+        if route == "auto":
+            raise ValueError("Ling native arithmetic requires an explicit decode or prefill route")
+        if route == "decode":
+            ling_fixed_fp8_decode_groups(max_rows)
     kind = _input_kind(wire, input_kind, g.kind)
     wire = kind == "fp8"
     mxfp4_down_a8 = _mxfp4_down_a8(wire, g.kind, prefill, mxfp4_down_a8)

@@ -40,6 +40,8 @@ atomic placement is deterministic in value.
 
 from __future__ import annotations
 
+from ._fp8_activation_contract import post_silu_contract_key
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -368,10 +370,11 @@ class MoeSwiGLU:
 
     def __init__(self, *, inter: int, limit: float = 0.0, activation: str = "silu_bf16_product"):
         self.inter, self.limit = int(inter), float(limit)
-        self.post_silu = activation == "silu_post_clamp_fp32_product"
+        self.post_silu_key = post_silu_contract_key(activation, self.limit)
+        self.post_silu = bool(self.post_silu_key)
 
     def key(self) -> tuple:
-        return (self.inter, self.limit) + (("silu_post_clamp_fp32_product",) if self.post_silu else ())
+        return (self.inter, self.limit) + self.post_silu_key
 
     @cute.jit
     def __call__(self, gu: cute.Pointer, meta: cute.Pointer, act: cute.Pointer, max_rows: Int32,
