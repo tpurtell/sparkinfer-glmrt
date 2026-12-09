@@ -91,6 +91,18 @@ _ALIGN = 1024
 CHUNKED_MIN_ROWS = 64
 
 
+# FP8-only GDN programs: both projections ("both", ``qwen4*_gdn_w8_m*``), or only the
+# in-projection ("in", ``*_gdn_w8in_m*``) or only the out-projection ("out", ``*_gdn_w8out_m*``)
+# with the other kept as the checkpoint's BF16 weight.
+W8_PARTS = ("both", "in", "out")
+
+
+def check_w8_parts(parts: str) -> str:
+    if parts not in W8_PARTS:
+        raise ValueError(f"w8_parts must be one of {W8_PARTS}, got {parts!r}")
+    return parts
+
+
 def _align(value: int) -> int:
     return (int(value) + _ALIGN - 1) // _ALIGN * _ALIGN
 
@@ -211,7 +223,7 @@ def gdn_scratch_bytes(g: QwenHybridGeometry, rows: int, chunked: int = 0) -> int
 
 class _Gdn:
     def __init__(self, g: QwenHybridGeometry, max_rows: int = 64, fp8: bool = False, w8: str | None = None,
-                 activation: str = "sigmoid", decode: bool | None = None):
+                 activation: str = "sigmoid", decode: bool | None = None, w8_parts: str = "both"):
         self.g = g
         self.activation = activation
         prefill = w8 is not None and check_w8_mode(w8) == "prefill"
@@ -226,6 +238,8 @@ class _Gdn:
         self.fp8 = bool(fp8)
         # w8 ("decode" / "prefill"): FP8-only projections (no BF16 weight operands).
         self.w8 = w8
+        # Rows the decode programs' FP8 GEMV covers (the launch's ``fp8_rows``); W8A16 above.
+        self.fp8_decode_rows = FP8_DECODE_ROWS
         if w8 is None:
             self.in_proj = projection(p, g.hidden, self.fp8, fixed_bf16=fixed,
                                       fixed_tiles=qwen4moe_decode_tiles(p, g.hidden) if fixed else ())
@@ -233,10 +247,23 @@ class _Gdn:
                                      fixed_tiles=qwen4moe_decode_tiles(g.hidden, v) if fixed else ())
         else:
             rows = int(max_rows) if prefill else None
-            # The block-FP8 (W8A8) GEMM wants whole 128-row blocks; P = 16480 is not.
-            self.in_proj = (Fp8Projection(p, g.hidden, prefill_rows=rows) if rows is None or p % 128 == 0
-                            else _PrefillW8A16(p, g.hidden))
-            self.o_proj = Fp8Projection(g.hidden, v, prefill_rows=rows)
+            # w8_parts "in" / "out": only that projection is FP8-only, the other keeps the
+            # checkpoint BF16 weight (``_GdnW8Mixed``).
+            self.w8_parts = check_w8_parts(w8_parts)
+            # Qwen4 MoE decode programs run the FP8 GEMV to their whole capacity (m128 too), so
+            # every decode width reduces K in one order; Flash Next keeps FP8_DECODE_ROWS.
+            if fixed and not prefill:
+                self.fp8_decode_rows = max(int(max_rows), FP8_DECODE_ROWS)
+            decode_rows = None if prefill else self.fp8_decode_rows
+            # The block-FP8 (W8A8) GEMM wants whole 128-row blocks; Flash Next P = 16480 and
+            # Qwen4 MoE P = 12352 (96.5 blocks) are not, so their prefill in_proj is W8A16 only.
+            self.in_proj = ((Fp8Projection(p, g.hidden, prefill_rows=rows, decode_rows=decode_rows)
+                             if rows is None or p % 128 == 0 else _PrefillW8A16(p, g.hidden)) if w8_parts != "out"
+                            else projection(p, g.hidden, False, fixed_bf16=fixed,
+                                            fixed_tiles=qwen4moe_decode_tiles(p, g.hidden) if fixed else ()))
+            self.o_proj = (Fp8Projection(g.hidden, v, prefill_rows=rows, decode_rows=decode_rows) if w8_parts != "in"
+                           else projection(g.hidden, v, False, fixed_bf16=fixed,
+                                           fixed_tiles=qwen4moe_decode_tiles(g.hidden, v) if fixed else ()))
         self.conv = Qwen4GdnConv(channels=c, proj_width=p)
         self.conv_state = GlmfKdaConvState(channels=c, proj_width=p)
         self.recurrent = Qwen4GdnRecurrent(heads=g.gdn_value_heads, key_heads=g.gdn_key_heads, ab_stride=p,
@@ -253,6 +280,8 @@ class _Gdn:
         if self.activation != "sigmoid":
             key = (*key, "gate", self.activation)
         key = key if self.w8 is None else (*key, "w8", self.w8)
+        if self.w8 is not None and self.w8_parts != "both":
+            key = (*key, "w8_parts", self.w8_parts)
         return key + self.replay_key
 
     def chunked_bytes(self) -> int:
@@ -262,7 +291,8 @@ class _Gdn:
         """``gdn_scratch_bytes``, then (FP8-only prefill programs) the W8A8 quantized rows."""
         extra = 0
         if self.w8 is not None:
-            extra = max(self.in_proj.prefill_scratch_bytes(rows), self.o_proj.prefill_scratch_bytes(rows))
+            extra = max(getattr(proj, "prefill_scratch_bytes", lambda _: 0)(rows)
+                        for proj in (self.in_proj, self.o_proj))
         return gdn_scratch_bytes(self.g, rows, self.chunked_bytes()) + extra
 
     @cute.jit
@@ -432,7 +462,7 @@ class _GdnW8Decode(_GdnW8):
                  seq_first: cute.Pointer, out: cute.Pointer, replay: cute.Pointer, scratch: cute.Pointer,
                  rows: Int32, spec: Int32, stream: cuda.CUstream):
         self.body_w8(x, w_in_fp8, w_in_scale, conv_w, a_log, dt_bias, norm_w, w_out_fp8, w_out_scale, conv_state,
-                     state, slots, seq_first, out, replay, scratch, rows, spec, Int32(FP8_DECODE_ROWS), stream)
+                     state, slots, seq_first, out, replay, scratch, rows, spec, Int32(self.fp8_decode_rows), stream)
 
 
 class _GdnW8DecodeLive:
@@ -446,7 +476,8 @@ class _GdnW8DecodeLive:
                  seq_first: cute.Pointer, out: cute.Pointer, replay: cute.Pointer, scratch: cute.Pointer,
                  live_rows_ptr: cute.Pointer, rows: Int32, spec: Int32, stream: cuda.CUstream):
         self.inner.body_w8(x, w_in_fp8, w_in_scale, conv_w, a_log, dt_bias, norm_w, w_out_fp8, w_out_scale, conv_state,
-                           state, slots, seq_first, out, replay, scratch, rows, spec, Int32(FP8_DECODE_ROWS), stream,
+                           state, slots, seq_first, out, replay, scratch, rows, spec,
+                           Int32(self.inner.fp8_decode_rows), stream,
                            live_rows_ptr=live_rows_ptr)
 
 
@@ -463,27 +494,147 @@ class _GdnW8Prefill(_GdnW8):
                      state, slots, seq_first, out, state, scratch, rows, Int32(0), fp8_rows, stream)
 
 
+class _GdnW8Mixed(_Gdn):
+    """The GDN layer with ONE FP8-only projection (``w8_parts`` "in" or "out", ``Fp8Projection``)
+    and the other the checkpoint's BF16 weight (the same projection as the BF16 programs).
+    ``w_in_a``/``w_in_b`` and ``w_out_a``/``w_out_b`` are the E4M3 values and scales of the FP8
+    part, or the BF16 weight twice for the BF16 part."""
+
+    @cute.jit
+    def body_mixed(self, x: cute.Pointer, w_in_a: cute.Pointer, w_in_b: cute.Pointer, conv_w: cute.Pointer,
+                   a_log: cute.Pointer, dt_bias: cute.Pointer, norm_w: cute.Pointer, w_out_a: cute.Pointer,
+                   w_out_b: cute.Pointer, conv_state: cute.Pointer, state: cute.Pointer, slots: cute.Pointer,
+                   seq_first: cute.Pointer, out: cute.Pointer, replay: cute.Pointer, scratch: cute.Pointer,
+                   rows: Int32, spec: Int32, fp8_rows: Int32, stream: cuda.CUstream,
+                   live_rows_ptr: cute.Pointer | None = None):
+        c, v, p = self.c, self.v, self.p
+        m = Int64(rows)
+        base = Int64(scratch.toint())
+        y_off = base + _align_i64(m * Int64(p * 2)) + _align_i64(m * Int64(c * 2)) + _align_i64(m * Int64(v * 2))
+        qscratch = y_off + _align_i64(m * Int64(v * 2)) + Int64(_align(self.chunked_bytes()))
+        proj = _ptr(cutlass.BFloat16, base)
+        y = _ptr(cutlass.BFloat16, y_off)
+        if cutlass.const_expr(self.w8_parts == "out"):
+            self.in_proj(x, w_in_a, w_in_a, w_in_a, proj, rows, stream, live_rows_ptr=live_rows_ptr)
+        elif cutlass.const_expr(live_rows_ptr is None):
+            self.in_proj(x, w_in_a, w_in_b, proj, rows, fp8_rows, qscratch, stream)
+        else:
+            self.in_proj(x, w_in_a, w_in_b, proj, rows, fp8_rows, qscratch, stream, live_rows_ptr=live_rows_ptr)
+        self.core(conv_w, a_log, dt_bias, norm_w, conv_state, state, slots, seq_first, replay, scratch, rows, spec,
+                  stream, live_rows_ptr=live_rows_ptr)
+        if cutlass.const_expr(self.w8_parts == "in"):
+            self.o_proj(y, w_out_a, w_out_a, w_out_a, out, rows, stream, live_rows_ptr=live_rows_ptr)
+        elif cutlass.const_expr(live_rows_ptr is None):
+            self.o_proj(y, w_out_a, w_out_b, out, rows, fp8_rows, qscratch, stream)
+        else:
+            self.o_proj(y, w_out_a, w_out_b, out, rows, fp8_rows, qscratch, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _GdnW8InDecode(_GdnW8Mixed):
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer, conv_w: cute.Pointer,
+                 a_log: cute.Pointer, dt_bias: cute.Pointer, norm_w: cute.Pointer, w_out: cute.Pointer,
+                 conv_state: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, seq_first: cute.Pointer,
+                 out: cute.Pointer, replay: cute.Pointer, scratch: cute.Pointer, rows: Int32, spec: Int32,
+                 stream: cuda.CUstream):
+        self.body_mixed(x, w_in_fp8, w_in_scale, conv_w, a_log, dt_bias, norm_w, w_out, w_out, conv_state, state,
+                        slots, seq_first, out, replay, scratch, rows, spec, Int32(self.fp8_decode_rows), stream)
+
+
+class _GdnW8InDecodeLive:
+    def __init__(self, inner: _GdnW8InDecode):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer, conv_w: cute.Pointer,
+                 a_log: cute.Pointer, dt_bias: cute.Pointer, norm_w: cute.Pointer, w_out: cute.Pointer,
+                 conv_state: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, seq_first: cute.Pointer,
+                 out: cute.Pointer, replay: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, spec: Int32, stream: cuda.CUstream):
+        self.inner.body_mixed(x, w_in_fp8, w_in_scale, conv_w, a_log, dt_bias, norm_w, w_out, w_out, conv_state,
+                              state, slots, seq_first, out, replay, scratch, rows, spec,
+                              Int32(self.inner.fp8_decode_rows), stream, live_rows_ptr=live_rows_ptr)
+
+
+class _GdnW8InPrefill(_GdnW8Mixed):
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer, conv_w: cute.Pointer,
+                 a_log: cute.Pointer, dt_bias: cute.Pointer, norm_w: cute.Pointer, w_out: cute.Pointer,
+                 conv_state: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, seq_first: cute.Pointer,
+                 out: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+        self.body_mixed(x, w_in_fp8, w_in_scale, conv_w, a_log, dt_bias, norm_w, w_out, w_out, conv_state, state,
+                        slots, seq_first, out, state, scratch, rows, Int32(0), fp8_rows, stream)
+
+
+class _GdnW8OutDecode(_GdnW8Mixed):
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in: cute.Pointer, conv_w: cute.Pointer, a_log: cute.Pointer,
+                 dt_bias: cute.Pointer, norm_w: cute.Pointer, w_out_fp8: cute.Pointer, w_out_scale: cute.Pointer,
+                 conv_state: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, seq_first: cute.Pointer,
+                 out: cute.Pointer, replay: cute.Pointer, scratch: cute.Pointer, rows: Int32, spec: Int32,
+                 stream: cuda.CUstream):
+        self.body_mixed(x, w_in, w_in, conv_w, a_log, dt_bias, norm_w, w_out_fp8, w_out_scale, conv_state, state,
+                        slots, seq_first, out, replay, scratch, rows, spec, Int32(self.fp8_decode_rows), stream)
+
+
+class _GdnW8OutDecodeLive:
+    def __init__(self, inner: _GdnW8OutDecode):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in: cute.Pointer, conv_w: cute.Pointer, a_log: cute.Pointer,
+                 dt_bias: cute.Pointer, norm_w: cute.Pointer, w_out_fp8: cute.Pointer, w_out_scale: cute.Pointer,
+                 conv_state: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, seq_first: cute.Pointer,
+                 out: cute.Pointer, replay: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, spec: Int32, stream: cuda.CUstream):
+        self.inner.body_mixed(x, w_in, w_in, conv_w, a_log, dt_bias, norm_w, w_out_fp8, w_out_scale, conv_state,
+                              state, slots, seq_first, out, replay, scratch, rows, spec,
+                              Int32(self.inner.fp8_decode_rows), stream, live_rows_ptr=live_rows_ptr)
+
+
+class _GdnW8OutPrefill(_GdnW8Mixed):
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w_in: cute.Pointer, conv_w: cute.Pointer, a_log: cute.Pointer,
+                 dt_bias: cute.Pointer, norm_w: cute.Pointer, w_out_fp8: cute.Pointer, w_out_scale: cute.Pointer,
+                 conv_state: cute.Pointer, state: cute.Pointer, slots: cute.Pointer, seq_first: cute.Pointer,
+                 out: cute.Pointer, scratch: cute.Pointer, rows: Int32, fp8_rows: Int32, stream: cuda.CUstream):
+        self.body_mixed(x, w_in, w_in, conv_w, a_log, dt_bias, norm_w, w_out_fp8, w_out_scale, conv_state, state,
+                        slots, seq_first, out, state, scratch, rows, Int32(0), fp8_rows, stream)
+
+
+_W8_LAUNCH = {
+    # parts: (decode, decode live, prefill)
+    "both": (lambda: _GdnW8Decode, lambda: _GdnW8DecodeLive, lambda: _GdnW8Prefill),
+    "in": (lambda: _GdnW8InDecode, lambda: _GdnW8InDecodeLive, lambda: _GdnW8InPrefill),
+    "out": (lambda: _GdnW8OutDecode, lambda: _GdnW8OutDecodeLive, lambda: _GdnW8OutPrefill),
+}
+
+
 def _compile_gdn_w8(g: QwenHybridGeometry, max_rows: int, mode: str,
                     activation: str = "sigmoid", norm_dtype: torch.dtype = torch.bfloat16,
-                    live_rows: bool = False) -> AotProgram:
+                    live_rows: bool = False, parts: str = "both") -> AotProgram:
     prefill = check_w8_mode(mode) == "prefill"
     spec = not prefill
     if live_rows and prefill:
         raise ValueError("live_rows is supported only for decode qwen4_gdn programs")
     if prefill and max_rows <= CHUNKED_MIN_ROWS:
         raise ValueError("FP8-only GDN prefill programs require max_rows > CHUNKED_MIN_ROWS")
-    launch = (_GdnW8Prefill if prefill else _GdnW8Decode)(g, max_rows, w8=mode, activation=activation, decode=spec)
-    program_launch = _GdnW8DecodeLive(launch) if live_rows else launch
+    decode_cls, live_cls, prefill_cls = (make() for make in _W8_LAUNCH[check_w8_parts(parts)])
+    launch = (prefill_cls if prefill else decode_cls)(g, max_rows, w8=mode, activation=activation, decode=spec,
+                                                      w8_parts=parts)
+    program_launch = live_cls(launch) if live_rows else launch
     record = launch.replay["bytes"]
     h, c, v, p, heads = g.hidden, g.gdn_conv_width, g.gdn_value_width, g.gdn_in_width, g.gdn_value_heads
     operands = with_live_rows((
         Operand("x", torch.bfloat16, f"[rows,{h}]"),
-        *fp8_only_operands("w_in", p, h, prefill=prefill),
+        *(fp8_only_operands("w_in", p, h, prefill=prefill) if parts != "out" else
+          (Operand("w_in", torch.bfloat16, f"[{p},{h}]", note="cat(in_proj_qkv, in_proj_z, in_proj_b, in_proj_a)"),)),
         Operand("conv_w", torch.float32, f"[{c},4]", align=4),
         Operand("a_log", torch.float32, f"[{heads}]", align=4),
         Operand("dt_bias", torch.float32, f"[{heads}]", align=4),
         Operand("norm_w", norm_dtype, f"[{g.gdn_head_dim}]"),
-        *fp8_only_operands("w_out", h, v, prefill=prefill),
+        *(fp8_only_operands("w_out", h, v, prefill=prefill) if parts != "in" else
+          (Operand("w_out", torch.bfloat16, f"[{h},{v}]"),)),
         Operand("conv_state", torch.bfloat16, f"[slots,3,{c}]", "inout", align=2),
         Operand("state", torch.float32, f"[slots,{heads},128,128]", "inout"),
         Operand("slots", torch.int32, "[rows]", align=4),
@@ -499,8 +650,9 @@ def _compile_gdn_w8(g: QwenHybridGeometry, max_rows: int, mode: str,
         key=(max_rows, mode, launch.key()) + (() if norm_dtype == torch.bfloat16 else (str(norm_dtype),))
         + (("live_rows",) if live_rows else ()),
         geometry={"hidden": h, "key_heads": g.gdn_key_heads, "value_heads": heads, "head_dim": g.gdn_head_dim,
-                  "max_rows": max_rows, "in_width": p, "eps": g.norm_eps, "fp8_weights": "only", "mode": mode,
-                  "fp8_gemv_rows": FP8_DECODE_ROWS if not prefill else 0,
+                  "max_rows": max_rows, "in_width": p, "eps": g.norm_eps,
+                  "fp8_weights": "only" if parts == "both" else parts, "mode": mode,
+                  "fp8_gemv_rows": launch.fp8_decode_rows if not prefill else 0,
                   "chunked_min_rows": CHUNKED_MIN_ROWS if launch.chunked is not None else None,
                   "replay_rows": launch.replay_rows if spec else None, "replay_bytes": record if spec else None,
                   **({"live_rows": True} if live_rows else {})},
@@ -512,7 +664,7 @@ def _compile_gdn_w8(g: QwenHybridGeometry, max_rows: int, mode: str,
 def compile_qwen4_gdn_aot(g: QwenHybridGeometry = QWEN38_FLASH_NEXT, *, max_rows: int, fp8: bool = False,
                           fp8_only: str | None = None, activation: str = "sigmoid",
                           norm_dtype: torch.dtype = torch.bfloat16, decode: bool | None = None,
-                          live_rows: bool = False) -> AotProgram:
+                          live_rows: bool = False, fp8_parts: str = "both") -> AotProgram:
     """One GDN layer for ``rows <= max_rows``; see the module docstring. ``fp8``
     adds ``w_in_fp8``/``w_in_scale`` and ``w_out_fp8``/``w_out_scale`` (E4M3 with
     FP32 128x128 block scales) after each BF16 weight for rows up to the program's
@@ -520,9 +672,13 @@ def compile_qwen4_gdn_aot(g: QwenHybridGeometry = QWEN38_FLASH_NEXT, *, max_rows
     (``"decode"`` for speculative decode programs, ``"prefill"`` for chunked prefill
     capacities > 64) takes those E4M3 weights and scales in place of the BF16 ones
     (no BF16 weight operand). ``decode=True`` keeps the decode structures (token-sequential
-    recurrence and ``max_rows``-row replay record) for wide verify capacities > 64."""
-    if isinstance(g, Qwen4MoeGeometry) and (fp8 or fp8_only is not None or activation != "sigmoid"):
-        raise ValueError("Qwen4 MoE GDN requires checkpoint BF16 projections and sigmoid gating")
+    recurrence and ``max_rows``-row replay record) for wide verify capacities > 64. ``fp8_parts``
+    (with ``fp8_only``): "in" or "out" holds only that projection FP8-only and keeps the other's
+    BF16 operand (``w_in`` / ``w_out``); geometry ``fp8_weights`` names the FP8 part."""
+    if isinstance(g, Qwen4MoeGeometry) and (fp8 or activation != "sigmoid"):
+        raise ValueError("Qwen4 MoE GDN takes BF16 or FP8-only projections and sigmoid gating")
+    if check_w8_parts(fp8_parts) != "both" and fp8_only is None:
+        raise ValueError("fp8_parts selects the FP8-only projections of an fp8_only program")
     if activation not in ("sigmoid", "silu"):
         raise ValueError("GDN output activation must be sigmoid or silu")
     if norm_dtype not in (torch.bfloat16, torch.float32):
@@ -535,7 +691,7 @@ def compile_qwen4_gdn_aot(g: QwenHybridGeometry = QWEN38_FLASH_NEXT, *, max_rows
             raise ValueError("fp8 and fp8_only are exclusive")
         if decode is not None and bool(decode) != (check_w8_mode(fp8_only) == "decode"):
             raise ValueError("decode disagrees with fp8_only mode")
-        return _compile_gdn_w8(g, max_rows, fp8_only, activation, norm_dtype, live_rows=live_rows)
+        return _compile_gdn_w8(g, max_rows, fp8_only, activation, norm_dtype, live_rows=live_rows, parts=fp8_parts)
     spec = (True if fp8 else max_rows <= CHUNKED_MIN_ROWS) if decode is None else bool(decode)
     if live_rows and not spec:
         raise ValueError("live_rows is supported only for decode qwen4_gdn programs")
