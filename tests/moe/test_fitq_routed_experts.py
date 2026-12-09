@@ -459,7 +459,8 @@ def _a8_common(capacity, hidden, intermediate, tile_config, block_m, top_k, prop
 
 def test_fitq_a8_options_are_fitq_ws_a8_only():
     for option in ({"a8_schedule": "fused"}, {"a8_fc2_bits": 9}, {"a8_fc2_group": 16}, {"a8_gate_bits": 10},
-                   {"a8_srow_exact": True}, {"a8_rot_f16": True}, {"a8_wide_scales": True},
+                   {"a8_srow_exact": True}, {"a8_rot_f16": True}, {"a8_rot_adapt": True}, {"a8_rot_prescale_log2": 0},
+                   {"a8_wide_scales": True},
                    {"a8_fc2_srow_exact": True}):
         with pytest.raises(ValueError, match="require warp-specialized FITQ"):
             compile_mixed_trellis(**{**_BASE, "warp_specialized": True, **option})
@@ -493,6 +494,10 @@ _A8_LEADER_R1 = {"a8_fc2_bits": 8, "a8_fc2_group": 32, "a8_srow_exact": False, "
         (False, True, 64, 8, (512, 512, (64, 256, 64, 256)), {"a8_gate_bits": 8}, 1.35),
         (False, True, 64, 8, (512, 512, (64, 256, 64, 256)), {"a8_rot_f16": False}, 1.15),
         (True, True, 64, 8, (512, 512, (64, 256, 64, 256)), {"a8_rot_f16": False}, 1.15),
+        (False, True, 64, 8, (512, 512, (64, 256, 64, 256)), {"a8_rot_adapt": True}, 1.15),
+        (True, False, 64, 2, (256, 256, (64, 128, 64, 128)), {"a8_rot_adapt": True}, 1.15),
+        (False, True, 64, 8, (512, 512, (64, 256, 64, 256)), {"a8_rot_prescale_log2": -3}, 1.15),
+        (True, True, 64, 8, (512, 512, (64, 256, 64, 256)), {"a8_rot_prescale_log2": -3}, 1.15),
         (False, True, 64, 8, (512, 512, (64, 256, 64, 256)), _A8_LEADER_R1, 1.6),
         (True, True, 64, 8, (512, 512, (64, 256, 64, 256)), _A8_LEADER_R1, 1.6),
     ],
@@ -535,9 +540,12 @@ def test_fitq_ws_a8_fused_accuracy_frozen_graph_replay(prerotate, ws_dynamic, bl
     live_counts = (1, 17, 130, capacity)
     with kernel_resolution_guard("fitq a8 fused: every live count reuses the compiled programs"):
         # At magnitude 10 the pre-activations sit on the SwiGLU clamp, where either schedule's
-        # int8 error is several times larger; at 5e-5 the inputs are FP16 subnormals after the
-        # packed rotation's 2^-3 prescale, which costs it a few percent. One row is a small sample.
-        for magnitude, bound, extra in ((0.05, 2.5e-2, 0.0), (1e-3, 2.5e-2, 0.0), (5e-5, 3e-2, 0.2), (10.0, 0.12, 0.2)):
+        # int8 error is several times larger. At 5e-5 a 2^-3 rotation prescale leaves the inputs
+        # in the FP16 subnormals (the default 2^0 and the per-block a8_rot_adapt do not), and
+        # FP16 block scales lose bits too. One row is a small sample.
+        fixed = options.get("a8_rot_prescale_log2") == -3 or options.get("a8_wide_scales") is False
+        for magnitude, bound, extra in ((0.05, 2.5e-2, 0.0), (1e-3, 2.5e-2, 0.0),
+                                        (5e-5, 3e-2, 0.2 if fixed else 0.05), (10.0, 0.12, 0.2)):
             x = (x_unit * magnitude).to(device=device, dtype=torch.bfloat16)
             for route_ids in (ids.to(device), hot.to(device)):
                 for rows in live_counts:

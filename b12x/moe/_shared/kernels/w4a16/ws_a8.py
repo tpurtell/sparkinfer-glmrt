@@ -158,10 +158,7 @@ def dp4a_s8_ones(u, acc, *, loc=None, ip=None) -> Int32:
 
 A8_H2_ONE = 0x3C003C00       # (+1.0, +1.0)
 A8_H2_NEG_ONE = 0xBC00BC00   # (-1.0, -1.0)
-A8_H2_PRESCALE = 0x30003000  # (0.125, 0.125)
 A8_H2_ABS_MASK = 0x7FFF7FFF
-# 1 / (prescale * sqrt(128)): real rotated value = packed value * this.
-A8_ROT_UNSCALE = 8.0 * 0.088388347648
 A8_INV_MAX = 65504.0
 A8_H2_LIFT = 0x6C006C00      # (4096.0, 4096.0)
 # Below this block absmax 127 / amax leaves the FP16 range (127 / 65504).

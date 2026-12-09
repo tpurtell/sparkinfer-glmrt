@@ -127,10 +127,8 @@ from .ws_a8 import (
     A8_H2_LIFT,
     A8_H2_NEG_ONE,
     A8_H2_ONE,
-    A8_H2_PRESCALE,
     A8_INV_MAX,
     A8_MAGIC_BITS,
-    A8_ROT_UNSCALE,
     A8_TINY_AMAX,
     b32_and,
     h2_add,
@@ -253,6 +251,48 @@ def _fmax_abs_f32(acc: Float32, v: Float32, *, loc=None, ip=None) -> Float32:
             [Float32(acc).ir_value(loc=loc, ip=ip), Float32(v).ir_value(loc=loc, ip=ip)],
             "{ .reg .f32 av; abs.f32 av, $2; max.f32 $0, $1, av; }",
             "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _u32_as_f32(v: Uint32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Uint32(v).ir_value(loc=loc, ip=ip)],
+            "mov.b32 $0, $1;",
+            "=f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _cvt_bf16x2_scaled_to_f16x2(packed: Uint32, scale: Float32, *, loc=None, ip=None) -> Uint32:
+    """bf16x2 -> f16x2 with both values multiplied by ``scale`` in FP32 first, so a
+    power-of-two ``scale`` moves the pair into the FP16 range without losing bits."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(packed).ir_value(loc=loc, ip=ip), Float32(scale).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b16 blo, bhi; .reg .f32 flo, fhi;\n"
+            "mov.b32 {blo, bhi}, $1;\n"
+            "cvt.f32.bf16 flo, blo;\n"
+            "cvt.f32.bf16 fhi, bhi;\n"
+            "mul.f32 flo, flo, $2;\n"
+            "mul.f32 fhi, fhi, $2;\n"
+            "cvt.rn.f16x2.f32 $0, fhi, flo; }",
+            "=r,r,f",
             has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1093,6 +1133,8 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         fc2_group: int = 32,
         srow_exact: bool = False,
         rot_f16: bool = False,
+        rot_adapt: bool = False,
+        rot_prescale_log2: int = -3,
         gate_bits: int = 8,
         fc2_bits: int = 8,
         wide_scales: bool = False,
@@ -1112,6 +1154,16 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         self.a8_fc2_group = int(fc2_group)
         self.a8_srow_exact = bool(srow_exact)
         self.a8_rot_f16 = bool(rot_f16)
+        self.a8_rot_adapt = bool(rot_adapt) and self.a8_rot_f16
+        # Power-of-two prescale of the packed-FP16 rotation: the H128 sums stay finite while a
+        # 128-wide block's mean |x| is below 512 / 2**k, and BF16 inputs keep their bits down to
+        # a block maximum near 2**-(13 + k). The adaptive path normalizes each block itself.
+        k = -3 if self.a8_rot_adapt else int(rot_prescale_log2)
+        if not -8 <= k <= 4:
+            raise ValueError("rot_prescale_log2 must be in [-8, 4]")
+        self.a8_rot_pre_log2 = k
+        self.a8_rot_pre_word = ((15 + k) << 10) * 0x10001
+        self.a8_rot_unscale = _RS_H128 / float(2.0 ** k)
         super().__init__(
             driver=driver,
             tier0=tier0,
@@ -1314,6 +1366,8 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             self.a8_fc2_group,
             self.a8_srow_exact,
             self.a8_rot_f16,
+            self.a8_rot_adapt,
+            self.a8_rot_pre_log2,
             self.a8_gate_bits,
             self.ws_raw_stages,
             self.a8_fc2_rb,
@@ -1856,15 +1910,24 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             ok = (expert >= Int32(0)).to(Int32)
             safe = cutlass.select_(ok != Int32(0), expert, Int32(0))
             blk_col = Int64(kb) * Int64(128) + col
-            xh = []
+            xr = []
             for i in cutlass.range_constexpr(4):
                 x0, x1, x2, x3 = ld_global_nc_v4_u32(
                     x_base + (Int64(tok) * h_i64 + blk_col) * Int64(2) + Int64(16 * i)
                 )
-                xh.append(h2_mul(cvt_bf16x2_to_f16x2(x0), Uint32(A8_H2_PRESCALE)))
-                xh.append(h2_mul(cvt_bf16x2_to_f16x2(x1), Uint32(A8_H2_PRESCALE)))
-                xh.append(h2_mul(cvt_bf16x2_to_f16x2(x2), Uint32(A8_H2_PRESCALE)))
-                xh.append(h2_mul(cvt_bf16x2_to_f16x2(x3), Uint32(A8_H2_PRESCALE)))
+                xr.extend((x0, x1, x2, x3))
+            post = Float32(1.0)
+            xh = []
+            if cutlass.const_expr(self.a8_rot_adapt):
+                pre, post = self._a8_h2_block_pow2(xr, 16, 2)
+                for i in cutlass.range_constexpr(16):
+                    xh.append(h2_mul(_cvt_bf16x2_scaled_to_f16x2(xr[i], pre), Uint32(self.a8_rot_pre_word)))
+            else:
+                for i in cutlass.range_constexpr(16):
+                    if cutlass.const_expr(self.a8_rot_pre_log2 == 0):
+                        xh.append(cvt_bf16x2_to_f16x2(xr[i]))
+                    else:
+                        xh.append(h2_mul(cvt_bf16x2_to_f16x2(xr[i]), Uint32(self.a8_rot_pre_word)))
             route_id = Int64(tok) * Int64(self.top_k) + Int64(quad)
             row_rot = rot_base + route_id * (Int64(2) * h_i64)
             row_meta = meta_base + route_id * meta_row_b + Int64(kb) * Int64(8)
@@ -1879,7 +1942,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                     w.append(h2_mul(xh[4 * i + 2], s2))
                     w.append(h2_mul(xh[4 * i + 3], s3))
                 self._a8_h2_rotate(w, 16, lane, 2)
-                q, a_sc, bias = self._a8_h2_quantize(w, 16, lane, 2, True)
+                q, a_sc, bias = self._a8_h2_quantize(w, 16, lane, 2, True, post)
                 if ok != Int32(0):
                     out = row_rot + Int64(proj) * h_i64 + blk_col
                     for ch in cutlass.range_constexpr(2):
@@ -2692,10 +2755,31 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                     st_shared_f32(a_slot + Int32(self.ws_a_payload_bytes) + row * Int32(8), a_sc)
 
     @cute.jit
+    def _a8_h2_block_pow2(self, xw, nw: cutlass.Constexpr, lane_bits: cutlass.Constexpr):
+        """Powers of two that move one 128-wide block of raw BF16 words (``nw`` per lane,
+        ``2 ** lane_bits`` lanes) into the packed-FP16 rotation's exact range and back:
+        ``(2 ** (128 - e), 2 ** (e - 128))`` for the block's largest BF16 exponent field ``e``,
+        so the prescaled block maximum sits in [0.25, 0.5) whatever the input magnitude."""
+        # Sign-cleared BF16 patterns order like the FP16 values they spell, per half.
+        m = b32_and(xw[0], Uint32(A8_H2_ABS_MASK))
+        for i in cutlass.range_constexpr(1, nw):
+            m = h2_max(m, b32_and(xw[i], Uint32(A8_H2_ABS_MASK)))
+        hi = m >> Uint32(16)
+        lo = m & Uint32(0xFFFF)
+        e = cutlass.select_(hi > lo, hi, lo)
+        for bi in cutlass.range_constexpr(lane_bits):
+            o = cute.arch.shuffle_sync_bfly(e, offset=1 << bi)
+            e = cutlass.select_(o > e, o, e)
+        ef = e >> Uint32(7)
+        ef = cutlass.select_(ef < Uint32(1), Uint32(1), ef)
+        ef = cutlass.select_(ef > Uint32(254), Uint32(254), ef)
+        return _u32_as_f32((Uint32(255) - ef) << Uint32(23)), _u32_as_f32((ef - Uint32(1)) << Uint32(23))
+
+    @cute.jit
     def _a8_h2_quantize(self, w, nw: cutlass.Constexpr, lane: Int32, lane_bits: cutlass.Constexpr,
-                        emit_t6_bias: cutlass.Constexpr):
+                        emit_t6_bias: cutlass.Constexpr, post: Float32):
         """Quantize the ``nw`` packed-FP16 words one lane holds of a rotated 128-wide row block
-        (the block spans ``2 ** lane_bits`` lanes; values carry the 2^-3 prescale) to int8 with
+        (the block spans ``2 ** lane_bits`` lanes; values carry the rotation prescale) to int8 with
         the block's absmax scale: K16 chunk c of the lane as four int8x4 words in IMMA K order,
         the block's real scale and its -sum(q) * scale bias (block-uniform)."""
         m = b32_and(w[0], Uint32(A8_H2_ABS_MASK))
@@ -2711,13 +2795,15 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         lift = cutlass.select_(tiny, Uint32(A8_H2_LIFT), Uint32(A8_H2_ONE))
         amax = amax * cutlass.select_(tiny, Float32(4096.0), Float32(1.0))
         unscale = cutlass.select_(
-            tiny, Float32(A8_ROT_UNSCALE / (4096.0 * 127.0)), Float32(A8_ROT_UNSCALE / 127.0)
+            tiny, Float32(self.a8_rot_unscale / (4096.0 * 127.0)), Float32(self.a8_rot_unscale / 127.0)
         )
         inv = fmin_f32(_rcp_approx_127(amax), Float32(A8_INV_MAX))
         inv2 = pack_f32x2_to_f16x2(inv, inv)
         inv_r, _inv_hi = f16x2_to_f32x2(inv2)
         # q = round(v * inv_r)  =>  real = q * (unscale / inv_r); 127 / inv_r without a division.
         a_sc = unscale * _rcp_approx_127(inv_r)
+        if cutlass.const_expr(self.a8_rot_adapt):
+            a_sc = a_sc * post
         q = []
         for ch in cutlass.range_constexpr(nw // 8):
             for t in cutlass.range_constexpr(4):
@@ -2775,17 +2861,23 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         t8 = lane & Int32(7)
         r_loc = (ptid >> Int32(5)) * Int32(4) + (lane >> Int32(3))
         row = Int32(16 * ch) + r_loc
-        w = []
+        xr = []
         for i in cutlass.range_constexpr(2):
             c = t8 * Int32(2) + Int32(i)
             pos = (c & Int32(8)) | ((c & Int32(7)) ^ (r_loc & Int32(7)))
             x0, x1, x2, x3 = ld_shared_v4_u32(raw_buf_addr + r_loc * Int32(256) + pos * Int32(16))
-            w.append(h2_mul(cvt_bf16x2_to_f16x2(x0), sws[4 * i]))
-            w.append(h2_mul(cvt_bf16x2_to_f16x2(x1), sws[4 * i + 1]))
-            w.append(h2_mul(cvt_bf16x2_to_f16x2(x2), sws[4 * i + 2]))
-            w.append(h2_mul(cvt_bf16x2_to_f16x2(x3), sws[4 * i + 3]))
+            xr.extend((x0, x1, x2, x3))
+        post = Float32(1.0)
+        w = []
+        if cutlass.const_expr(self.a8_rot_adapt):
+            pre, post = self._a8_h2_block_pow2(xr, 8, 3)
+            for i in cutlass.range_constexpr(8):
+                w.append(h2_mul(_cvt_bf16x2_scaled_to_f16x2(xr[i], pre), sws[i]))
+        else:
+            for i in cutlass.range_constexpr(8):
+                w.append(h2_mul(cvt_bf16x2_to_f16x2(xr[i]), sws[i]))
         self._a8_h2_rotate(w, 8, lane, 3)
-        q, a_sc, bias = self._a8_h2_quantize(w, 8, lane, 3, emit_t6_bias)
+        q, a_sc, bias = self._a8_h2_quantize(w, 8, lane, 3, emit_t6_bias, post)
         st_shared_v4_u32(
             a_slot + row * Int32(128) + ((t8 ^ row) & Int32(7)) * Int32(16), q[0], q[1], q[2], q[3]
         )
@@ -2823,7 +2915,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         raw0 = base + Int32(self.ws_raw_off)
         a_slot = base + Int32(self.ws_a_off) + a_slot_idx * Int32(self.ws_a_slot)
         if cutlass.const_expr(self.a8_rot_f16):
-            sws = [h2_mul(suh_w[i], Uint32(A8_H2_PRESCALE)) for i in range(8)]
+            sws = [h2_mul(suh_w[i], Uint32(self.a8_rot_pre_word)) for i in range(8)]
         else:
             s0, s1 = f16x2_to_f32x2(suh_w[0])
             s2, s3 = f16x2_to_f32x2(suh_w[1])

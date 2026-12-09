@@ -2616,6 +2616,8 @@ def compile_mixed_trellis(
     a8_fc2_group: int | None = None,
     a8_srow_exact: bool | None = None,
     a8_rot_f16: bool | None = None,
+    a8_rot_adapt: bool | None = None,
+    a8_rot_prescale_log2: int | None = None,
     a8_gate_bits: int | None = None,
     a8_fc2_bits: int | None = None,
     a8_wide_scales: bool | None = None,
@@ -2742,8 +2744,8 @@ def compile_mixed_trellis(
 
     if a8_schedule not in (None, "fused", "retrofit"):
         raise ValueError(f"unsupported a8_schedule {a8_schedule!r}")
-    if (a8_schedule, a8_fc2_group, a8_srow_exact, a8_rot_f16, a8_gate_bits, a8_fc2_bits, a8_wide_scales,
-            a8_fc2_srow_exact) != (None,) * 8 and not (
+    if (a8_schedule, a8_fc2_group, a8_srow_exact, a8_rot_f16, a8_rot_adapt, a8_rot_prescale_log2, a8_gate_bits,
+            a8_fc2_bits, a8_wide_scales, a8_fc2_srow_exact) != (None,) * 10 and not (
         activations == "a8" and warp_specialized and trellis_codebook == FITQ
     ):
         raise ValueError("the a8_* schedule options require warp-specialized FITQ activations='a8'")
@@ -2791,6 +2793,8 @@ def compile_mixed_trellis(
                     fc2_group=fitq_a8_fc2_group,
                     srow_exact=fitq_a8_srow_exact,
                     rot_f16=True if a8_rot_f16 is None else bool(a8_rot_f16),
+                    rot_adapt=False if a8_rot_adapt is None else bool(a8_rot_adapt),
+                    rot_prescale_log2=0 if a8_rot_prescale_log2 is None else int(a8_rot_prescale_log2),
                     gate_bits=10 if a8_gate_bits is None else int(a8_gate_bits),
                     fc2_bits=fitq_a8_fc2_bits,
                     wide_scales=fitq_a8_wide_scales,
