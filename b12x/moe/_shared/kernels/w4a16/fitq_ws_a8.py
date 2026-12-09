@@ -4,31 +4,37 @@
 ``trellis_codebook == "fitq"`` with ``warp_specialized=True, activations="a8"``,
 leaving MCG, MUL1, exact FITQ A16, and non-FITQ A8 cubins 100% byte-identical.
 
-Key structural optimizations over the generic WS A8 prototype:
-1. Fused FC1 + activation (clamped/unclamped SiLU or SiTU) + H128 + IMMA-ordered
-   INT8 quantization (``ws_fc1_act_a8``), eliminating the full ``fc1`` DRAM
-   round-trip and standalone ``ws_act`` launch.
-2. Compact INT8 A-ring (``block * 136`` B/stage: ``block * 128`` B swizzled INT8
-   + ``block * 8`` B interleaved ``(a_sc, t6_bias)`` float2) enabling deeper
-   weight/activation rings (``a=3/bc=3`` hoisted FC1, ``a=2/bc=3`` in-tile FC1
-   with 16-row double-buffered BF16 ping-pong, ``a=4/bc=5`` FC2).
-3. Hardware-class FC1 input pipeline:
-   - SM120 (GDDR7 / 128 MiB L2) or ``broadcast_suh=True``: hoisted token-major
-     ``ws_prerotate_a8`` writes IMMA-ordered INT8 gate+up into existing
-     ``rotation_gate`` and metadata into unused ``fc1`` (zero extra VRAM),
-     removing all rotation/quant/shuffle work from the FC1 producer.
-   - SM121 (LPDDR5X / 24 MiB L2) with per-expert ``suh``: branchless in-tile
-     16-row ping-pong rotation+quant using ``rcp.approx.ftz.f32`` (zero IEEE
-     div calls, zero ``WARPSYNC.COLLECTIVE`` stalls), direct BF16->F32 unpack,
-     cancelled ``1/sqrt(128)`` rescale, and tier-gated ``t6`` ``dp4a`` bias.
-4. Software-pipelined consumer IMMA K-loop (overlapping next N16 SMEM loads with
-   current ``IMMA.16832.S8`` instructions), early ``bar_a_empty`` release before
-   rescale, and deferred ``2x`` scaling for ``fitq_t6``.
-5. Deterministic compact per-32-col INT8 + FP32-scale FC2 output (``1.125``
-   B/elem inside existing ``buffers.fc2``) paired with a zero-SMEM 1-warp/unit
-   ``FitqTopKSumA8Kernel`` using branchless H128 and ``PRMT``-based ``s8->f32``
-   unpack, cutting ``fc2`` + ``topk_sum`` DRAM traffic by 44% while preserving
-   100% bitwise graph-replay determinism.
+Round 2 architecture (SM120 RTX PRO 6000 + SM121 GB10 Spark):
+1. Paired ``M=64, N=256`` fused FC1+Act kernel (``ws_fc1_act_a8_kernel``;
+   ``N=128`` fallback when ``intermediate_size % 256 != 0``):
+   - Computes ``gate[0..N]`` then ``up[0..N]`` per CTA with full ``N=256`` width
+     (native ``gate_tier != up_tier`` heterogeneous projection support).
+   - Stores intermediate ``gate`` in SMEM as compact per-32-col signed 10-bit +
+     exact-ceiling BF16 scale (``21,504 B`` for ``64 x 256``, ``own_err = 0.00158``
+     -> ``+0.00009`` on ``rel_l2``, full FP32 exponent range, zero gain bias),
+     unlocking ``up_rows = 4`` (all 8 consumer warps active in parallel).
+   - **SM121 in-tile producer** (``ws_prerotate_a8=False``): uses a dedicated
+     ``2 x 4,096 B`` (``8,192 B``) zero-bank-conflict ``cp.async.cg.L2::128B``
+     double-buffered raw ``BF16 X`` ring (100% contiguous 128B+128B coalescing,
+     prefetched prescaled ``suh``, seamless ``gate->up`` prefetch) overlapped
+     with 8-threads/row packed-FP16 H128 (``_a8_rot16_h2``, zero FP32 widening,
+     zero IEEE div CALLs, single 16B IMMA-ordered SMEM store, zero producer
+     ``__syncthreads`` in the K-loop) while keeping ``a_stages=2, bc_stages=4``
+     (``99,864 B`` SMEM) and publishing ``bar_a_full`` before TMA ``bc`` waits.
+   - **SM120 / ``broadcast_suh`` hoisted prerotation** (``ws_prerotate_a8=True``):
+     packed-FP16 quarter-row H128 (``_a8_rot32_h2``, 2 shuffles, 0 FFMA) + 16B
+     coalesced ``st.global.v4`` stores aliasing ``rotation_up`` -> ``rotation_gate``
+     (``-128 MiB`` VRAM saved vs MUL1), unlocking ``a_stages=3, bc_stages=4``
+     (``100,344 B`` SMEM) in ``ws_fc1_act_a8_kernel``!
+2. Full-depth ``M=64, N=256`` ``ws_fc2_a8_kernel`` (``a_stages=4, bc_stages=5``,
+   ``99,864 B`` SMEM, 32-row ``meta_smem`` flush halving epilogue barriers)
+   writing sector-aligned per-32-col signed 9-bit + FP32-scale output
+   (``1.25 B/elem`` = exact ``5.0`` 32B sectors per H128 block, ``-37.5%``
+   FC2+TopKSum DRAM traffic vs FP16, zero underflow).
+3. Zero-SMEM, software-pipelined 2-stream ``FitqTopKSumA8Kernel`` (1 warp per
+   ``(token, H128)`` unit, 1-route-ahead prefetch, single ``v2_u32`` load for
+   interleaved ``(q_lo, fp32_scale)``, exact zero-I2F 9-bit unpack, branchless
+   H128, full 64-bit ``Int64`` addressing).
 """
 
 from __future__ import annotations
@@ -49,8 +55,10 @@ from b12x._lib.intrinsics import (
     cp_async_bulk_g2s_mbar,
     cp_async_bulk_g2s_mbar_l2hint,
     create_l2_evict_first_policy,
+    cvt_bf16x2_to_f16x2,
     f16x2_to_f32x2,
     fmax_f32,
+    fmin_f32,
     get_ptr_as_int64,
     ld_global_nc_u32,
     ld_global_nc_v2_u32,
@@ -100,12 +108,8 @@ from .mixed_trellis import W4A16MixedTrellisKernel
 from .mixed_trellis_ws import (
     _BARRIER_BYTES,
     _CLAIM_SLOTS,
-    _CONSUMER_REGS,
     _MAX_BC_STAGES,
-    _PRODUCER_REGS,
     _PRODUCER_THREADS,
-    _PRODUCER_WARPS,
-    _TILE_HEADER_WORDS,
     _TILE_STAGES,
     _atom_add_acq_rel_gpu,
     _atom_add_relaxed_gpu,
@@ -132,31 +136,137 @@ from .ws_a8 import (
 
 _RS_H128 = 0.088388347648  # 1 / sqrt(128)
 _RS_H128_DIV_127 = _RS_H128 / 127.0
-_INV_127 = 1.0 / 127.0
+_INV_255 = 1.0 / 255.0
+_INV_511 = 1.0 / 511.0
 _FITQ_TOPK_SUM_A8_CACHE: dict[tuple[object, ...], W4A16TopKSumCompileResult] = {}
 
+# Tile header word count (16 int32s = 64 B, 16-byte aligned; holds dual gate+up meta for FC1).
+_FITQ_TILE_HEADER_WORDS = 16
+# Register split for 384-thread CTAs: 128*112 + 256*192 = 63,488 <= 65,536.
+_FITQ_PRODUCER_REGS = 112
+_FITQ_CONSUMER_REGS = 192
+# Double-buffered 16-row coalesced L2::128B cp.async raw BF16 ring: 2 x 4096 B = 8192 B.
+_RAW_SLAB_BYTES = 4096
+_RAW_RING_BYTES = 2 * _RAW_SLAB_BYTES
+
+# Packed FP16 H128 + quantize constants.
+_A8_H2_ONE = 0x3C003C00       # (+1.0, +1.0)
+_A8_H2_NEG_ONE = 0xBC00BC00   # (-1.0, -1.0)
+_A8_H2_PRESCALE = 0x30003000  # (0.125, 0.125)
+_A8_H2_ABS_MASK = 0x7FFF7FFF
+_A8_H2_LIFT = 0x6C006C00      # (4096.0, 4096.0)
+_A8_ROT_UNSCALE = 8.0 * _RS_H128
+_A8_INV_MAX = 65504.0
+_A8_TINY_AMAX = 0.001953125
+
 
 # ---------------------------------------------------------------------------
-# Fast branchless inline PTX helpers (zero IEEE div CALL, zero I2F bottleneck)
+# Inline PTX helpers (packed FP16 H128, 9/10-bit pack/unpack, cp.async)
 # ---------------------------------------------------------------------------
+
+
+def _asm(ret, args, text, constraints, *, side_effects=False, loc=None, ip=None):
+    return llvm.inline_asm(
+        ret,
+        args,
+        text,
+        constraints,
+        has_side_effects=side_effects,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+def _make_h2_binary(opname: str):
+    @dsl_user_op
+    def op(a, b, *, loc=None, ip=None) -> Uint32:
+        return Uint32(
+            _asm(
+                T.i32(),
+                [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
+                f"{opname} $0, $1, $2;",
+                "=r,r,r",
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    return op
+
+
+_h2_add = _make_h2_binary("add.rn.f16x2")
+_h2_sub = _make_h2_binary("sub.rn.f16x2")
+_h2_mul = _make_h2_binary("mul.rn.f16x2")
+_h2_max = _make_h2_binary("max.f16x2")
+_b32_and = _make_h2_binary("and.b32")
+
+
+@dsl_user_op
+def _h2_fma(a, b, c, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        _asm(
+            T.i32(),
+            [Uint32(v).ir_value(loc=loc, ip=ip) for v in (a, b, c)],
+            "fma.rn.f16x2 $0, $1, $2, $3;",
+            "=r,r,r,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _h2_butterfly(a, *, loc=None, ip=None) -> Uint32:
+    """(lo + hi, lo - hi) of one packed f16x2 pair."""
+    return Uint32(
+        _asm(
+            T.i32(),
+            [Uint32(a).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b32 s, k;\n"
+            "shf.l.wrap.b32 s, $1, $1, 16;\n"
+            "mov.b32 k, 0xBC003C00;\n"
+            "fma.rn.f16x2 $0, $1, k, s; }",
+            "=r,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _h2_pair_scale_to_s8x4(lo, hi, inv2, *, loc=None, ip=None) -> Uint32:
+    """Two f16x2 words (k 2t,2t+1 and 2t+8,2t+9) -> int8x4 in IMMA K order."""
+    return Uint32(
+        _asm(
+            T.i32(),
+            [Uint32(v).ir_value(loc=loc, ip=ip) for v in (lo, hi, inv2)],
+            "{ .reg .b32 c, x, y;\n"
+            "mov.b32 c, 0x66006600;\n"
+            "fma.rn.f16x2 x, $1, $3, c;\n"
+            "fma.rn.f16x2 y, $2, $3, c;\n"
+            "prmt.b32 $0, x, y, 0x6420; }",
+            "=r,r,r,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
 def _fast_sigmoid_f32(x: Float32, *, loc=None, ip=None) -> Float32:
     """Fast 3-instruction ``1 / (1 + exp(-x))`` with zero IEEE div CALL."""
     return Float32(
-        llvm.inline_asm(
+        _asm(
             T.f32(),
             [Float32(x).ir_value(loc=loc, ip=ip)],
             "{ .reg .f32 t, e, d;\n"
-            "mul.rn.f32 t, $1, 0fBFB8AA3B;\n"  # -log2(e) = -1.4426950408889634
+            "mul.rn.f32 t, $1, 0fBFB8AA3B;\n"
             "ex2.approx.ftz.f32 e, t;\n"
             "add.rn.f32 d, e, 0f3F800000;\n"
             "rcp.approx.ftz.f32 $0, d; }",
             "=f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
             ip=ip,
         )
@@ -165,9 +275,9 @@ def _fast_sigmoid_f32(x: Float32, *, loc=None, ip=None) -> Float32:
 
 @dsl_user_op
 def _warp_all_i32(cond: Int32, *, loc=None, ip=None) -> Int32:
-    """Warp-uniform predicate via ``vote.sync.all.pred`` (proves uniformity to ptxas)."""
+    """Warp-uniform predicate via ``vote.sync.all.pred``."""
     return Int32(
-        llvm.inline_asm(
+        _asm(
             T.i32(),
             [Int32(cond).ir_value(loc=loc, ip=ip)],
             "{ .reg .pred p, q;\n"
@@ -175,9 +285,6 @@ def _warp_all_i32(cond: Int32, *, loc=None, ip=None) -> Int32:
             "vote.sync.all.pred q, p, 0xffffffff;\n"
             "selp.s32 $0, 1, 0, q; }",
             "=r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
             ip=ip,
         )
@@ -186,20 +293,17 @@ def _warp_all_i32(cond: Int32, *, loc=None, ip=None) -> Int32:
 
 @dsl_user_op
 def _rcp_approx_127(amax: Float32, *, loc=None, ip=None) -> Float32:
-    """Fast branchless ``127.0 / amax`` when ``amax > 0`` else ``0.0`` (no IEEE div CALL)."""
+    """Branchless ``126.9995 / amax`` when normal positive ``amax`` else ``0.0``."""
     return Float32(
-        llvm.inline_asm(
+        _asm(
             T.f32(),
             [Float32(amax).ir_value(loc=loc, ip=ip)],
             "{ .reg .f32 r; .reg .pred p;\n"
-            "setp.gt.f32 p, $1, 0f00000000;\n"
+            "setp.gt.f32 p, $1, 0f00800000;\n"
             "rcp.approx.ftz.f32 r, $1;\n"
-            "mul.rn.f32 r, r, 0f42fe0000;\n"
+            "mul.rn.f32 r, r, 0f42FDFFBE;\n"
             "selp.f32 $0, r, 0f00000000, p; }",
             "=f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
             ip=ip,
         )
@@ -207,54 +311,129 @@ def _rcp_approx_127(amax: Float32, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
-def _bf16x2_to_f32x2(u: Uint32, *, loc=None, ip=None):
-    """Exact bit-shift unpack of bf16x2 ``u`` to two Float32 values (2 integer ops)."""
-    res = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32(), T.f32()]),
-        [Uint32(u).ir_value(loc=loc, ip=ip)],
-        "{ .reg .b32 lo, hi; shl.b32 lo, $2, 16; and.b32 hi, $2, 0xffff0000; "
-        "mov.b32 $0, lo; mov.b32 $1, hi; }",
-        "=f,=f,r",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
+def _rcp_approx_255(amax: Float32, *, loc=None, ip=None) -> Float32:
+    """Branchless ``254.999 / amax`` when normal positive ``amax`` else ``0.0``."""
+    return Float32(
+        _asm(
+            T.f32(),
+            [Float32(amax).ir_value(loc=loc, ip=ip)],
+            "{ .reg .f32 r; .reg .pred p;\n"
+            "setp.gt.f32 p, $1, 0f00800000;\n"
+            "rcp.approx.ftz.f32 r, $1;\n"
+            "mul.rn.f32 r, r, 0f437EFFBE;\n"
+            "selp.f32 $0, r, 0f00000000, p; }",
+            "=f,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _rcp_approx_511(amax: Float32, *, loc=None, ip=None) -> Float32:
+    """Branchless ``510.998 / amax`` when normal positive ``amax`` else ``0.0``."""
+    return Float32(
+        _asm(
+            T.f32(),
+            [Float32(amax).ir_value(loc=loc, ip=ip)],
+            "{ .reg .f32 r; .reg .pred p;\n"
+            "setp.gt.f32 p, $1, 0f00800000;\n"
+            "rcp.approx.ftz.f32 r, $1;\n"
+            "mul.rn.f32 r, r, 0f43FF7FBE;\n"
+            "selp.f32 $0, r, 0f00000000, p; }",
+            "=f,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _rcp_approx_div_f32(num: Float32, den: Float32, *, loc=None, ip=None) -> Float32:
+    """Branchless ``num / den`` via ``rcp.approx.ftz`` when normal positive ``den`` else ``0.0``."""
+    return Float32(
+        _asm(
+            T.f32(),
+            [Float32(num).ir_value(loc=loc, ip=ip), Float32(den).ir_value(loc=loc, ip=ip)],
+            "{ .reg .f32 r; .reg .pred p;\n"
+            "setp.gt.f32 p, $2, 0f00800000;\n"
+            "rcp.approx.ftz.f32 r, $2;\n"
+            "mul.rn.f32 r, $1, r;\n"
+            "selp.f32 $0, r, 0f00000000, p; }",
+            "=f,f,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _fmax_abs_f32(acc: Float32, val: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _asm(
+            T.f32(),
+            [Float32(acc).ir_value(loc=loc, ip=ip), Float32(val).ir_value(loc=loc, ip=ip)],
+            "{ .reg .f32 a; abs.f32 a, $2; max.f32 $0, $1, a; }",
+            "=f,f,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _f32_as_u32(val: Float32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        _asm(T.i32(), [Float32(val).ir_value(loc=loc, ip=ip)], "mov.b32 $0, $1;", "=r,f", loc=loc, ip=ip)
+    )
+
+
+@dsl_user_op
+def _f32_to_bf16_ceil(val: Float32, *, loc=None, ip=None):
+    """Round non-negative FP32 UP to BF16, returning ``(bf16_u32_lo16, exact_f32)``."""
+    res = _asm(
+        llvm.StructType.get_literal([T.i32(), T.f32()]),
+        [Float32(val).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b32 u, up; .reg .pred p;\n"
+        "setp.gt.f32 p, $2, 0f00800000;\n"
+        "mov.b32 u, $2;\n"
+        "add.u32 up, u, 0x0000ffff;\n"
+        "and.b32 up, up, 0xffff0000;\n"
+        "selp.b32 up, up, 0, p;\n"
+        "shr.u32 $0, up, 16;\n"
+        "mov.b32 $1, up; }",
+        "=r,=f,f",
         loc=loc,
         ip=ip,
     )
     return (
-        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
         Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
     )
 
 
 @dsl_user_op
-def _fmax_abs_f32(acc: Float32, v: Float32, *, loc=None, ip=None) -> Float32:
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Float32(acc).ir_value(loc=loc, ip=ip), Float32(v).ir_value(loc=loc, ip=ip)],
-            "{ .reg .f32 av; abs.f32 av, $2; max.f32 $0, $1, av; }",
-            "=f,f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
+def _st_shared_u16(addr: Int32, val: Uint32, *, loc=None, ip=None):
+    _asm(
+        None,
+        [Int32(addr).ir_value(loc=loc, ip=ip), Uint32(val).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b16 h; cvt.u16.u32 h, $1; st.shared.u16 [$0], h; }",
+        "r,r",
+        side_effects=True,
+        loc=loc,
+        ip=ip,
     )
 
 
 @dsl_user_op
-def _f32_as_u32(v: Float32, *, loc=None, ip=None) -> Uint32:
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Float32(v).ir_value(loc=loc, ip=ip)],
-            "mov.b32 $0, $1;",
-            "=r,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
+def _ld_shared_bf16_as_f32(addr: Int32, *, loc=None, ip=None) -> Float32:
+    """Load BF16 from SMEM and shift left 16 bits -> exact FP32 (zero underflow)."""
+    return Float32(
+        _asm(
+            T.f32(),
+            [Int32(addr).ir_value(loc=loc, ip=ip)],
+            "{ .reg .u16 h; .reg .u32 u; ld.shared.u16 h, [$1]; cvt.u32.u16 u, h; shl.b32 u, u, 16; mov.b32 $0, u; }",
+            "=f,r",
             loc=loc,
             ip=ip,
         )
@@ -263,8 +442,7 @@ def _f32_as_u32(v: Float32, *, loc=None, ip=None) -> Uint32:
 
 @dsl_user_op
 def _cp_async16_zfill(smem_addr: Int32, gmem_addr: Int64, src_bytes: Int32, *, loc=None, ip=None):
-    """16-byte ``cp.async.cg.L2::128B`` with automatic zero-fill when ``src_bytes == 0``."""
-    llvm.inline_asm(
+    _asm(
         None,
         [
             Int32(smem_addr).ir_value(loc=loc, ip=ip),
@@ -273,9 +451,7 @@ def _cp_async16_zfill(smem_addr: Int32, gmem_addr: Int64, src_bytes: Int32, *, l
         ],
         "cp.async.cg.shared.global.L2::128B [$0], [$1], 16, $2;",
         "r,l,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
+        side_effects=True,
         loc=loc,
         ip=ip,
     )
@@ -283,8 +459,7 @@ def _cp_async16_zfill(smem_addr: Int32, gmem_addr: Int64, src_bytes: Int32, *, l
 
 @dsl_user_op
 def _cp_async8_zfill(smem_addr: Int32, gmem_addr: Int64, src_bytes: Int32, *, loc=None, ip=None):
-    """8-byte ``cp.async.ca`` with automatic zero-fill when ``src_bytes == 0``."""
-    llvm.inline_asm(
+    _asm(
         None,
         [
             Int32(smem_addr).ir_value(loc=loc, ip=ip),
@@ -293,40 +468,150 @@ def _cp_async8_zfill(smem_addr: Int32, gmem_addr: Int64, src_bytes: Int32, *, lo
         ],
         "cp.async.ca.shared.global [$0], [$1], 8, $2;",
         "r,l,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
+        side_effects=True,
         loc=loc,
         ip=ip,
     )
 
 
 @dsl_user_op
-def _s8x4_scaled_to_f32x4(packed: Uint32, scale: Float32, *, loc=None, ip=None):
-    """Exact PRMT-based unpack of 4 signed int8 bytes times FP32 ``scale`` (zero I2F)."""
-    res = llvm.inline_asm(
+def _f32x4_to_s9x4(v0, v1, v2, v3, inv, *, loc=None, ip=None):
+    """Quantize 4 FP32 values to signed 9-bit ``[-255..255]`` -> ``(hi_s8x4, lo_bits)``."""
+    res = _asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Float32(x).ir_value(loc=loc, ip=ip) for x in (v0, v1, v2, v3, inv)],
+        "{ .reg .f32 fa, fb, fc, fd; .reg .b32 m, a, b, c, d, p, q, l0, l1, l2, l3;\n"
+        "mov.b32 m, 0x4B400000;\n"
+        "fma.rn.f32 fa, $2, $6, m;\n"
+        "fma.rn.f32 fb, $3, $6, m;\n"
+        "fma.rn.f32 fc, $4, $6, m;\n"
+        "fma.rn.f32 fd, $5, $6, m;\n"
+        "mov.b32 a, fa; mov.b32 b, fb; mov.b32 c, fc; mov.b32 d, fd;\n"
+        "and.b32 l0, a, 1; and.b32 l1, b, 1; and.b32 l2, c, 1; and.b32 l3, d, 1;\n"
+        "shl.b32 l1, l1, 1; shl.b32 l2, l2, 8; shl.b32 l3, l3, 9;\n"
+        "or.b32 l0, l0, l1; or.b32 l2, l2, l3; or.b32 $1, l0, l2;\n"
+        "shr.u32 a, a, 1; shr.u32 b, b, 1; shr.u32 c, c, 1; shr.u32 d, d, 1;\n"
+        "prmt.b32 p, a, b, 0x0040;\n"
+        "prmt.b32 q, c, d, 0x0040;\n"
+        "prmt.b32 $0, p, q, 0x5410; }",
+        "=r,=r,f,f,f,f,f",
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _s9x4_scaled_to_f32x4(hi_s8x4: Uint32, lo_4b: Uint32, scale: Float32, *, loc=None, ip=None):
+    """Exact zero-I2F unpack of 4 signed 9-bit values ``(2*hi + lo) * scale``."""
+    res = _asm(
         llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
-        [Uint32(packed).ir_value(loc=loc, ip=ip), Float32(scale).ir_value(loc=loc, ip=ip)],
-        "{ .reg .b32 u, k, p0, p1, p2, p3; .reg .f32 f0, f1, f2, f3;\n"
+        [
+            Uint32(hi_s8x4).ir_value(loc=loc, ip=ip),
+            Uint32(lo_4b).ir_value(loc=loc, ip=ip),
+            Float32(scale).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .b32 u, b0, b1, b2, b3, l0, l1, l2, l3, k;\n"
+        ".reg .f32 f0, f1, f2, f3;\n"
         "xor.b32 u, $4, 0x80808080;\n"
         "mov.b32 k, 0x4b400000;\n"
-        "prmt.b32 p0, u, k, 0x7650;\n"
-        "prmt.b32 p1, u, k, 0x7651;\n"
-        "prmt.b32 p2, u, k, 0x7652;\n"
-        "prmt.b32 p3, u, k, 0x7653;\n"
-        "mov.b32 f0, p0; mov.b32 f1, p1; mov.b32 f2, p2; mov.b32 f3, p3;\n"
-        "sub.rn.f32 f0, f0, 0f4b400080;\n"
-        "sub.rn.f32 f1, f1, 0f4b400080;\n"
-        "sub.rn.f32 f2, f2, 0f4b400080;\n"
-        "sub.rn.f32 f3, f3, 0f4b400080;\n"
-        "mul.rn.f32 $0, f0, $5;\n"
-        "mul.rn.f32 $1, f1, $5;\n"
-        "mul.rn.f32 $2, f2, $5;\n"
-        "mul.rn.f32 $3, f3, $5; }",
-        "=f,=f,=f,=f,r,f",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
+        "bfe.u32 b0, u, 0, 8; bfe.u32 b1, u, 8, 8;\n"
+        "bfe.u32 b2, u, 16, 8; bfe.u32 b3, u, 24, 8;\n"
+        "bfe.u32 l0, $5, 0, 1; bfe.u32 l1, $5, 1, 1;\n"
+        "bfe.u32 l2, $5, 2, 1; bfe.u32 l3, $5, 3, 1;\n"
+        "shl.b32 b0, b0, 1; shl.b32 b1, b1, 1; shl.b32 b2, b2, 1; shl.b32 b3, b3, 1;\n"
+        "or.b32 b0, b0, l0; or.b32 b1, b1, l1; or.b32 b2, b2, l2; or.b32 b3, b3, l3;\n"
+        "or.b32 b0, b0, k; or.b32 b1, b1, k; or.b32 b2, b2, k; or.b32 b3, b3, k;\n"
+        "mov.b32 f0, b0; mov.b32 f1, b1; mov.b32 f2, b2; mov.b32 f3, b3;\n"
+        "sub.rn.f32 f0, f0, 0f4b400100;\n"
+        "sub.rn.f32 f1, f1, 0f4b400100;\n"
+        "sub.rn.f32 f2, f2, 0f4b400100;\n"
+        "sub.rn.f32 f3, f3, 0f4b400100;\n"
+        "mul.rn.f32 $0, f0, $6;\n"
+        "mul.rn.f32 $1, f1, $6;\n"
+        "mul.rn.f32 $2, f2, $6;\n"
+        "mul.rn.f32 $3, f3, $6; }",
+        "=f,=f,=f,=f,r,r,f",
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [2], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _f32x4_to_s10x4(v0, v1, v2, v3, inv, *, loc=None, ip=None):
+    """Quantize 4 FP32 values (cols 2q,2q+1, 8+2q,8+2q+1) to signed 10-bit ``[-511..511]``.
+
+    Returns ``(hi_s8x4, lo_2b_bits)`` where ``lo_2b_bits`` places the 2 LSBs at
+    bit offsets ``0, 2, 16, 18`` so shifting by ``4*q`` and OR-reducing across
+    ``q=0..3`` packs all 16 columns' 2-bit LSBs in exact column order into 1 ``uint32``.
+    """
+    res = _asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Float32(x).ir_value(loc=loc, ip=ip) for x in (v0, v1, v2, v3, inv)],
+        "{ .reg .f32 fa, fb, fc, fd; .reg .b32 m, a, b, c, d, p, q, l0, l1, l2, l3;\n"
+        "mov.b32 m, 0x4B400000;\n"
+        "fma.rn.f32 fa, $2, $6, m;\n"
+        "fma.rn.f32 fb, $3, $6, m;\n"
+        "fma.rn.f32 fc, $4, $6, m;\n"
+        "fma.rn.f32 fd, $5, $6, m;\n"
+        "mov.b32 a, fa; mov.b32 b, fb; mov.b32 c, fc; mov.b32 d, fd;\n"
+        "and.b32 l0, a, 3; and.b32 l1, b, 3; and.b32 l2, c, 3; and.b32 l3, d, 3;\n"
+        "shl.b32 l1, l1, 2; shl.b32 l2, l2, 16; shl.b32 l3, l3, 18;\n"
+        "or.b32 l0, l0, l1; or.b32 l2, l2, l3; or.b32 $1, l0, l2;\n"
+        "shr.u32 a, a, 2; shr.u32 b, b, 2; shr.u32 c, c, 2; shr.u32 d, d, 2;\n"
+        "prmt.b32 p, a, b, 0x0040;\n"
+        "prmt.b32 q, c, d, 0x0040;\n"
+        "prmt.b32 $0, p, q, 0x5410; }",
+        "=r,=r,f,f,f,f,f",
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _s10x4_scaled_to_f32x4(hi_s8x4: Uint32, lo_8b: Uint32, scale: Float32, *, loc=None, ip=None):
+    """Exact zero-I2F unpack of 4 signed 10-bit values ``(4*hi + lo) * scale``."""
+    res = _asm(
+        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
+        [
+            Uint32(hi_s8x4).ir_value(loc=loc, ip=ip),
+            Uint32(lo_8b).ir_value(loc=loc, ip=ip),
+            Float32(scale).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .b32 u, b0, b1, b2, b3, l0, l1, l2, l3, k;\n"
+        ".reg .f32 f0, f1, f2, f3;\n"
+        "xor.b32 u, $4, 0x80808080;\n"
+        "mov.b32 k, 0x4b400000;\n"
+        "bfe.u32 b0, u, 0, 8; bfe.u32 b1, u, 8, 8;\n"
+        "bfe.u32 b2, u, 16, 8; bfe.u32 b3, u, 24, 8;\n"
+        "bfe.u32 l0, $5, 0, 2; bfe.u32 l1, $5, 2, 2;\n"
+        "bfe.u32 l2, $5, 4, 2; bfe.u32 l3, $5, 6, 2;\n"
+        "shl.b32 b0, b0, 2; shl.b32 b1, b1, 2; shl.b32 b2, b2, 2; shl.b32 b3, b3, 2;\n"
+        "or.b32 b0, b0, l0; or.b32 b1, b1, l1; or.b32 b2, b2, l2; or.b32 b3, b3, l3;\n"
+        "or.b32 b0, b0, k; or.b32 b1, b1, k; or.b32 b2, b2, k; or.b32 b3, b3, k;\n"
+        "mov.b32 f0, b0; mov.b32 f1, b1; mov.b32 f2, b2; mov.b32 f3, b3;\n"
+        "sub.rn.f32 f0, f0, 0f4b400200;\n"
+        "sub.rn.f32 f1, f1, 0f4b400200;\n"
+        "sub.rn.f32 f2, f2, 0f4b400200;\n"
+        "sub.rn.f32 f3, f3, 0f4b400200;\n"
+        "mul.rn.f32 $0, f0, $6;\n"
+        "mul.rn.f32 $1, f1, $6;\n"
+        "mul.rn.f32 $2, f2, $6;\n"
+        "mul.rn.f32 $3, f3, $6; }",
+        "=f,=f,=f,=f,r,r,f",
         loc=loc,
         ip=ip,
     )
@@ -343,7 +628,7 @@ def _ld_global_nc_u32_evict_first_pred(
     addr: Int64, pred: Int32, policy: Uint64, *, loc=None, ip=None
 ) -> Uint32:
     return Uint32(
-        llvm.inline_asm(
+        _asm(
             T.i32(),
             [
                 Int64(addr).ir_value(loc=loc, ip=ip),
@@ -353,9 +638,6 @@ def _ld_global_nc_u32_evict_first_pred(
             "{ .reg .pred p; setp.ne.b32 p, $2, 0; mov.b32 $0, 0;\n"
             "@p ld.global.nc.L2::cache_hint.u32 $0, [$1], $3; }",
             "=r,l,r,l",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
             ip=ip,
         )
@@ -363,82 +645,25 @@ def _ld_global_nc_u32_evict_first_pred(
 
 
 @dsl_user_op
-def _st_shared_f16_from_f32(addr: Int32, val: Float32, *, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [Int32(addr).ir_value(loc=loc, ip=ip), Float32(val).ir_value(loc=loc, ip=ip)],
-        "{ .reg .b16 h; cvt.rn.f16.f32 h, $1; st.shared.b16 [$0], h; }",
-        "r,f",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
+def _ld_global_nc_v2_u32_evict_first_pred(
+    addr: Int64, pred: Int32, policy: Uint64, *, loc=None, ip=None
+):
+    res = _asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Int32(pred).ir_value(loc=loc, ip=ip),
+            Uint64(policy).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .pred p; setp.ne.b32 p, $3, 0; mov.b32 $0, 0; mov.b32 $1, 0;\n"
+        "@p ld.global.nc.L2::cache_hint.v2.u32 {$0, $1}, [$2], $4; }",
+        "=r,=r,l,r,l",
         loc=loc,
         ip=ip,
     )
-
-
-@dsl_user_op
-def _ld_shared_f16_to_f32(addr: Int32, *, loc=None, ip=None) -> Float32:
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Int32(addr).ir_value(loc=loc, ip=ip)],
-            "{ .reg .b16 h; ld.shared.b16 h, [$1]; cvt.f32.f16 $0, h; }",
-            "=f,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _ld_global_nc_f16_to_f32_evict_first_pred(
-    addr: Int64, pred: Int32, policy: Uint64, *, loc=None, ip=None
-) -> Float32:
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [
-                Int64(addr).ir_value(loc=loc, ip=ip),
-                Int32(pred).ir_value(loc=loc, ip=ip),
-                Uint64(policy).ir_value(loc=loc, ip=ip),
-            ],
-            "{ .reg .pred p; .reg .b16 h; setp.ne.b32 p, $2, 0; mov.b16 h, 0;\n"
-            "@p ld.global.nc.L2::cache_hint.b16 h, [$1], $3; cvt.f32.f16 $0, h; }",
-            "=f,l,r,l",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _ld_global_nc_f32_evict_first_pred(
-    addr: Int64, pred: Int32, policy: Uint64, *, loc=None, ip=None
-) -> Float32:
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [
-                Int64(addr).ir_value(loc=loc, ip=ip),
-                Int32(pred).ir_value(loc=loc, ip=ip),
-                Uint64(policy).ir_value(loc=loc, ip=ip),
-            ],
-            "{ .reg .pred p; setp.ne.b32 p, $2, 0; mov.f32 $0, 0f00000000;\n"
-            "@p ld.global.nc.L2::cache_hint.f32 $0, [$1], $3; }",
-            "=f,l,r,l",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
     )
 
 
@@ -468,45 +693,122 @@ def _had128_quad_unscaled_branchless(
 
 
 @cute.jit
-def _had128_quad_pair_unscaled_branchless(
-    a0: Float32, a1: Float32, a2: Float32, a3: Float32,
-    b0: Float32, b1: Float32, b2: Float32, b3: Float32,
-    sg0: Float32, sg1: Float32, sg2: Float32, sg3: Float32, sg4: Float32,
-):
-    """Paired unnormalized H128 across one warp (overlapping SHFLs, zero ``rs`` multiply)."""
-    as0 = a0 + a1
-    ad0 = a0 - a1
-    as1 = a2 + a3
-    ad1 = a2 - a3
-    ha0 = as0 + as1
-    ha1 = ad0 + ad1
-    ha2 = as0 - as1
-    ha3 = ad0 - ad1
+def _a8_rot32_h2(xs, sw, lane: Int32, emit_t6_bias: cutlass.Constexpr):
+    """Packed-FP16 quarter-row H128 + IMMA-order INT8 quantize (32 K elems/thread, 2 shuffles)."""
+    w = [_h2_mul(xs[i], sw[i]) for i in range(16)]
+    for bi in cutlass.range_constexpr(2):
+        sgn = cutlass.select_(
+            ((lane >> Int32(bi)) & Int32(1)) != Int32(0),
+            Uint32(_A8_H2_NEG_ONE),
+            Uint32(_A8_H2_ONE),
+        )
+        for i in cutlass.range_constexpr(16):
+            w[i] = _h2_fma(w[i], sgn, cute.arch.shuffle_sync_bfly(w[i], offset=1 << bi))
+    for i in cutlass.range_constexpr(16):
+        w[i] = _h2_butterfly(w[i])
+    for bi in cutlass.range_constexpr(4):
+        b = 1 << bi
+        for i in cutlass.range_constexpr(16):
+            if cutlass.const_expr((i & b) == 0):
+                lo = w[i]
+                hi = w[i | b]
+                w[i] = _h2_add(lo, hi)
+                w[i | b] = _h2_sub(lo, hi)
+    m = _b32_and(w[0], Uint32(_A8_H2_ABS_MASK))
+    for i in cutlass.range_constexpr(1, 16):
+        m = _h2_max(m, _b32_and(w[i], Uint32(_A8_H2_ABS_MASK)))
+    m0, m1 = f16x2_to_f32x2(m)
+    amax = fmax_f32(m0, m1)
+    for bi in cutlass.range_constexpr(2):
+        amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << bi))
+    tiny = amax < Float32(_A8_TINY_AMAX)
+    lift = cutlass.select_(tiny, Uint32(_A8_H2_LIFT), Uint32(_A8_H2_ONE))
+    amax_l = amax * cutlass.select_(tiny, Float32(4096.0), Float32(1.0))
+    unscale = cutlass.select_(
+        tiny, Float32(_A8_ROT_UNSCALE / 4096.0), Float32(_A8_ROT_UNSCALE)
+    )
+    inv = fmin_f32(_rcp_approx_127(amax_l), Float32(_A8_INV_MAX))
+    inv2 = pack_f32x2_to_f16x2(inv, inv)
+    inv_r, _inv_hi = f16x2_to_f32x2(inv2)
+    a_sc = _rcp_approx_div_f32(unscale, inv_r)
+    q = []
+    for ch in cutlass.range_constexpr(2):
+        for t in cutlass.range_constexpr(4):
+            q.append(
+                _h2_pair_scale_to_s8x4(
+                    _h2_mul(w[8 * ch + t], lift),
+                    _h2_mul(w[8 * ch + t + 4], lift),
+                    inv2,
+                )
+            )
+    bias = Float32(0.0)
+    if cutlass.const_expr(emit_t6_bias):
+        s_sum = Int32(0)
+        for i in cutlass.range_constexpr(8):
+            s_sum = dp4a_s8_ones(q[i], s_sum)
+        for bi in cutlass.range_constexpr(2):
+            s_sum = s_sum + cute.arch.shuffle_sync_bfly(s_sum, offset=1 << bi)
+        bias = -Float32(s_sum) * a_sc
+    return q, a_sc, bias
 
-    bs0 = b0 + b1
-    bd0 = b0 - b1
-    bs1 = b2 + b3
-    bd1 = b2 - b3
-    hb0 = bs0 + bs1
-    hb1 = bd0 + bd1
-    hb2 = bs0 - bs1
-    hb3 = bd0 - bd1
 
-    sgs = (sg0, sg1, sg2, sg3, sg4)
-    for i in cutlass.range_constexpr(5):
-        st = 1 << i
-        sg = sgs[i]
-        pa0 = cute.arch.shuffle_sync_bfly(ha0, offset=st)
-        pa1 = cute.arch.shuffle_sync_bfly(ha1, offset=st)
-        pa2 = cute.arch.shuffle_sync_bfly(ha2, offset=st)
-        pa3 = cute.arch.shuffle_sync_bfly(ha3, offset=st)
-        pb0 = cute.arch.shuffle_sync_bfly(hb0, offset=st)
-        pb1 = cute.arch.shuffle_sync_bfly(hb1, offset=st)
-        pb2 = cute.arch.shuffle_sync_bfly(hb2, offset=st)
-        pb3 = cute.arch.shuffle_sync_bfly(hb3, offset=st)
-        ha0, ha1, ha2, ha3 = _had_bfly_quad_fma(ha0, ha1, ha2, ha3, pa0, pa1, pa2, pa3, sg)
-        hb0, hb1, hb2, hb3 = _had_bfly_quad_fma(hb0, hb1, hb2, hb3, pb0, pb1, pb2, pb3, sg)
-    return ha0, ha1, ha2, ha3, hb0, hb1, hb2, hb3
+@cute.jit
+def _a8_rot16_h2(xs, sw, lane: Int32, emit_t6_bias: cutlass.Constexpr):
+    """Packed-FP16 eighth-row H128 + IMMA-order INT8 quantize (16 K elems/thread, 8 regs)."""
+    w = [_h2_mul(xs[i], sw[i]) for i in range(8)]
+    for bi in cutlass.range_constexpr(3):
+        sgn = cutlass.select_(
+            ((lane >> Int32(bi)) & Int32(1)) != Int32(0),
+            Uint32(_A8_H2_NEG_ONE),
+            Uint32(_A8_H2_ONE),
+        )
+        for i in cutlass.range_constexpr(8):
+            w[i] = _h2_fma(w[i], sgn, cute.arch.shuffle_sync_bfly(w[i], offset=1 << bi))
+    for i in cutlass.range_constexpr(8):
+        w[i] = _h2_butterfly(w[i])
+    for bi in cutlass.range_constexpr(3):
+        b = 1 << bi
+        for i in cutlass.range_constexpr(8):
+            if cutlass.const_expr((i & b) == 0):
+                lo = w[i]
+                hi = w[i | b]
+                w[i] = _h2_add(lo, hi)
+                w[i | b] = _h2_sub(lo, hi)
+    m = _b32_and(w[0], Uint32(_A8_H2_ABS_MASK))
+    for i in cutlass.range_constexpr(1, 8):
+        m = _h2_max(m, _b32_and(w[i], Uint32(_A8_H2_ABS_MASK)))
+    m0, m1 = f16x2_to_f32x2(m)
+    amax = fmax_f32(m0, m1)
+    for bi in cutlass.range_constexpr(3):
+        amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << bi))
+    tiny = amax < Float32(_A8_TINY_AMAX)
+    lift = cutlass.select_(tiny, Uint32(_A8_H2_LIFT), Uint32(_A8_H2_ONE))
+    amax_l = amax * cutlass.select_(tiny, Float32(4096.0), Float32(1.0))
+    unscale = cutlass.select_(
+        tiny, Float32(_A8_ROT_UNSCALE / 4096.0), Float32(_A8_ROT_UNSCALE)
+    )
+    inv = fmin_f32(_rcp_approx_127(amax_l), Float32(_A8_INV_MAX))
+    inv2 = pack_f32x2_to_f16x2(inv, inv)
+    inv_r, _inv_hi = f16x2_to_f32x2(inv2)
+    a_sc = _rcp_approx_div_f32(unscale, inv_r)
+    q = []
+    for t in cutlass.range_constexpr(4):
+        q.append(
+            _h2_pair_scale_to_s8x4(
+                _h2_mul(w[t], lift),
+                _h2_mul(w[t + 4], lift),
+                inv2,
+            )
+        )
+    bias = Float32(0.0)
+    if cutlass.const_expr(emit_t6_bias):
+        s_sum = Int32(0)
+        for i in cutlass.range_constexpr(4):
+            s_sum = dp4a_s8_ones(q[i], s_sum)
+        for bi in cutlass.range_constexpr(3):
+            s_sum = s_sum + cute.arch.shuffle_sync_bfly(s_sum, offset=1 << bi)
+        bias = -Float32(s_sum) * a_sc
+    return q, a_sc, bias
 
 
 def _resolve_target_cc() -> tuple[int, int]:
@@ -523,32 +825,41 @@ def fitq_ws_a8_prerotate_default(
     intermediate_size: int,
     capability: tuple[int, int] | None = None,
 ) -> bool:
-    """Default hoisted INT8 pre-rotation policy for FITQ WS A8.
+    """Default hoisted INT8 prerotation policy for FITQ WS A8.
 
-    - ``broadcast_suh=True``: O(T) unique-token pre-quantization wins everywhere.
-    - SM120 (GDDR7 / 128 MiB L2): hoisted token-major INT8 pre-rotation removes
-      all H128/quantize work from FC1 while writing half the bytes of FP16.
-    - SM121 (LPDDR5X / 24 MiB L2): clean zero-WARPSYNC in-tile 16-row ping-pong
-      rotation avoids the 285 MB per-route DRAM round-trip.
+    SM120 (1.8 TB/s GDDR7, 188 SMs, 96 MiB L2) wins strongly by hoisting INT8
+    prerotation into ``rotation_gate`` (aliasing ``rotation_up`` -> ``rotation_gate``,
+    saving 128 MiB VRAM vs MUL1) and storing ``(a_sc, t6_bias)`` in the unused ``fc1``
+    buffer (requiring ``4 * intermediate_size >= hidden_size // 8``).
+    SM121 (GB10 unified memory) keeps ``ws_prerotate=False`` so ``BF16 X`` is
+    streamed via double-buffered ``cp.async`` directly into in-tile ``_a8_rot16_h2``.
+    ``broadcast_suh=True`` hoists an O(T) token pass on both architectures.
     """
     if 4 * int(intermediate_size) < int(hidden_size) // 8:
         return False
     if broadcast_suh:
         return True
-    cc = _resolve_target_cc() if capability is None else tuple(capability)
-    return tuple(cc) != (12, 1)
+    cc = _resolve_target_cc() if capability is None else capability
+    return cc == (12, 0)
 
 
 # ---------------------------------------------------------------------------
-# Compact INT8 FC2 -> BF16/FP32 TopK-sum kernel (zero SMEM, 1 warp per unit)
+# Zero-SMEM, 2-stream 9-bit + FP32-scale TopK-Sum + H128 + SVH kernel
 # ---------------------------------------------------------------------------
 
 
 class FitqTopKSumA8Kernel:
-    """Zero-SMEM, 1-warp-per-(token, H128) reduction over compact per-32 INT8 FC2."""
+    """Zero-SMEM, 2-stream TopK-sum over sector-aligned 9-bit + FP32-scale FC2 output.
 
-    WARPS_PER_CTA = 8
-    CTA_THREADS = 256
+    Each row of ``fc2`` (stride ``2 * hidden_size`` bytes) stores:
+    - ``[0 .. hidden_size)``: high 8-bit signed bytes ``q >> 1`` (4 sectors/H128);
+    - ``[hidden_size .. hidden_size + (hidden_size // 32) * 8)``: interleaved
+      ``(q_lo_u32, sc_f32)`` = 8 bytes per 32-col group (exact 1 sector/H128!).
+    Total = ``1.25 B/elem`` (exact ``5.0`` 32B sectors/H128, ``-37.5%`` traffic).
+    """
+
+    WARPS_PER_CTA = 4
+    THREADS_PER_CTA = WARPS_PER_CTA * 32
 
     def __init__(
         self,
@@ -559,10 +870,11 @@ class FitqTopKSumA8Kernel:
         use_expert_map: bool = True,
         broadcast_svh: bool = False,
     ):
+        if hidden_size % 128:
+            raise ValueError("FitqTopKSumA8Kernel requires hidden_size divisible by 128")
         self.topk = int(topk)
         self.hidden_size = int(hidden_size)
-        self.full_rotation_output_dtype = str(full_rotation_output_dtype)
-        self.full_rotation_output_bf16 = self.full_rotation_output_dtype == "bf16"
+        self.full_rotation_output_bf16 = str(full_rotation_output_dtype) == "bf16"
         self.use_expert_map = bool(use_expert_map)
         self.broadcast_svh = bool(broadcast_svh)
 
@@ -575,17 +887,15 @@ class FitqTopKSumA8Kernel:
         route_expert_ids_ptr: cute.Pointer,
         expert_map_ptr: cute.Pointer,
         svh_ptr: cute.Pointer,
-        weight_num_experts: cutlass.Int32,
-        route_num_experts: cutlass.Int32,
-        active_m: cutlass.Int32,
+        weight_num_experts: Int32,
+        route_num_experts: Int32,
+        active_m: Int32,
         stream: cuda.CUstream,
     ):
-        nblk = Int32(self.hidden_size // 128)
-        total_units = active_m * nblk
-        grid_x = (total_units + Int32(self.WARPS_PER_CTA - 1)) // Int32(self.WARPS_PER_CTA)
-        # Keep flat 1-element layouts for pointer forwarding; all indexing uses explicit Int64.
         fc2_flat = cute.make_tensor(fc2_ptr, layout=cute.make_layout((Int64(1),), stride=(1,)))
-        output_flat = cute.make_tensor(output_ptr, layout=cute.make_layout((Int64(1),), stride=(1,)))
+        output_flat = cute.make_tensor(
+            output_ptr, layout=cute.make_layout((Int64(1),), stride=(1,))
+        )
         topk_weights_flat = cute.make_tensor(
             topk_weights_ptr,
             layout=cute.make_layout((active_m.to(Int64) * Int64(self.topk),), stride=(1,)),
@@ -595,10 +905,11 @@ class FitqTopKSumA8Kernel:
             layout=cute.make_layout((active_m.to(Int64) * Int64(self.topk),), stride=(1,)),
         )
         expert_map_flat = cute.make_tensor(
-            expert_map_ptr,
-            layout=cute.make_layout((route_num_experts.to(Int64),), stride=(1,)),
+            expert_map_ptr, layout=cute.make_layout((route_num_experts.to(Int64),), stride=(1,))
         )
         svh_flat = cute.make_tensor(svh_ptr, layout=cute.make_layout((Int64(1),), stride=(1,)))
+        units = active_m * Int32(self.hidden_size // 128)
+        grid = (units + Int32(self.WARPS_PER_CTA - 1)) // Int32(self.WARPS_PER_CTA)
         self.kernel_a8(
             fc2_flat,
             output_flat,
@@ -609,11 +920,7 @@ class FitqTopKSumA8Kernel:
             weight_num_experts,
             route_num_experts,
             active_m,
-        ).launch(
-            grid=(grid_x, 1, 1),
-            block=[self.CTA_THREADS, 1, 1],
-            stream=stream,
-        )
+        ).launch(grid=[grid, 1, 1], block=[self.THREADS_PER_CTA, 1, 1], stream=stream)
 
     @cute.kernel
     def kernel_a8(
@@ -624,9 +931,9 @@ class FitqTopKSumA8Kernel:
         route_expert_ids_flat: cute.Tensor,
         expert_map_flat: cute.Tensor,
         svh_flat: cute.Tensor,
-        weight_num_experts: cutlass.Int32,
-        route_num_experts: cutlass.Int32,
-        active_m: cutlass.Int32,
+        weight_num_experts: Int32,
+        route_num_experts: Int32,
+        active_m: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -640,7 +947,8 @@ class FitqTopKSumA8Kernel:
             token = unit // nblk
             blk = unit - token * nblk
             col0 = blk * Int32(128) + lane * Int32(4)
-            sc_idx = blk * Int32(4) + (lane >> Int32(3))
+            grp_idx = blk * Int32(4) + (lane >> Int32(3))
+            lo_shift = Uint32((lane & Int32(7)) * Int32(4))
             sg0 = _lane_bit_sign_f32(lane, Int32(1))
             sg1 = _lane_bit_sign_f32(lane, Int32(2))
             sg2 = _lane_bit_sign_f32(lane, Int32(4))
@@ -653,7 +961,7 @@ class FitqTopKSumA8Kernel:
             row_stride_b = Int64(2 * self.hidden_size)
             h_i64 = Int64(self.hidden_size)
             col0_i64 = Int64(col0)
-            sc_off_i64 = h_i64 + Int64(sc_idx) * Int64(2)
+            meta_off_i64 = h_i64 + Int64(grp_idx) * Int64(8)
             policy = create_l2_evict_first_policy()
             rs = Float32(_RS_H128)
 
@@ -662,29 +970,62 @@ class FitqTopKSumA8Kernel:
             acc2 = Float32(0.0)
             acc3 = Float32(0.0)
 
+            # Software-pipelined 1-route-ahead prefetch hides DRAM latency behind H128!
+            row0 = token * Int32(self.topk)
+            raw0 = route_expert_ids_flat[row0].to(Int32)
+            exp0 = raw0
+            if cutlass.const_expr(self.use_expert_map):
+                exp0 = Int32(-1)
+                if raw0 >= Int32(0) and raw0 < route_num_experts:
+                    exp0 = expert_map_flat[raw0].to(Int32)
+            vld = (exp0 >= Int32(0) and exp0 < weight_num_experts).to(Int32)
+            sexp = cutlass.select_(vld != Int32(0), exp0, Int32(0))
+            s_addr = (
+                svh_base + col0_i64 * Int64(2)
+                if cutlass.const_expr(self.broadcast_svh)
+                else svh_base + (Int64(sexp) * h_i64 + col0_i64) * Int64(2)
+            )
+            sp01, sp23 = _ld_global_nc_v2_u32_pred(s_addr, vld)
+            rptr = fc2_base + Int64(row0) * row_stride_b
+            q_hi = _ld_global_nc_u32_evict_first_pred(rptr + col0_i64, vld, policy)
+            q_lo_u32, sc_u32 = _ld_global_nc_v2_u32_evict_first_pred(
+                rptr + meta_off_i64, vld, policy
+            )
+            wt = Float32(0.0)
+            if vld != Int32(0):
+                wt = topk_weights_flat[row0].to(Float32)
+
             for route in cutlass.range_constexpr(self.topk):
-                row = token * Int32(self.topk) + Int32(route)
-                raw_expert = route_expert_ids_flat[row].to(Int32)
-                expert = raw_expert
-                if cutlass.const_expr(self.use_expert_map):
-                    expert = Int32(-1)
-                    if raw_expert >= Int32(0) and raw_expert < route_num_experts:
-                        expert = expert_map_flat[raw_expert].to(Int32)
-                valid = (expert >= Int32(0) and expert < weight_num_experts).to(Int32)
-                safe_exp = cutlass.select_(valid != Int32(0), expert, Int32(0))
-                if cutlass.const_expr(self.broadcast_svh):
-                    s_addr = svh_base + col0_i64 * Int64(2)
-                else:
-                    s_addr = svh_base + (Int64(safe_exp) * h_i64 + col0_i64) * Int64(2)
-                sp01, sp23 = _ld_global_nc_v2_u32_pred(s_addr, valid)
-                row_ptr = fc2_base + Int64(row) * row_stride_b
-                q4 = _ld_global_nc_u32_evict_first_pred(row_ptr + col0_i64, valid, policy)
-                sc = _ld_global_nc_f16_to_f32_evict_first_pred(row_ptr + sc_off_i64, valid, policy)
-                wt = Float32(0.0)
-                if valid != Int32(0):
-                    wt = topk_weights_flat[row].to(Float32)
+                # Issue next route's DRAM reads BEFORE unpacking/H128 of current route!
+                if cutlass.const_expr(route + 1 < self.topk):
+                    n_row = token * Int32(self.topk) + Int32(route + 1)
+                    n_raw = route_expert_ids_flat[n_row].to(Int32)
+                    n_exp = n_raw
+                    if cutlass.const_expr(self.use_expert_map):
+                        n_exp = Int32(-1)
+                        if n_raw >= Int32(0) and n_raw < route_num_experts:
+                            n_exp = expert_map_flat[n_raw].to(Int32)
+                    n_vld = (n_exp >= Int32(0) and n_exp < weight_num_experts).to(Int32)
+                    n_sexp = cutlass.select_(n_vld != Int32(0), n_exp, Int32(0))
+                    n_saddr = (
+                        svh_base + col0_i64 * Int64(2)
+                        if cutlass.const_expr(self.broadcast_svh)
+                        else svh_base + (Int64(n_sexp) * h_i64 + col0_i64) * Int64(2)
+                    )
+                    n_sp01, n_sp23 = _ld_global_nc_v2_u32_pred(n_saddr, n_vld)
+                    n_rptr = fc2_base + Int64(n_row) * row_stride_b
+                    n_qhi = _ld_global_nc_u32_evict_first_pred(n_rptr + col0_i64, n_vld, policy)
+                    n_qlo, n_sc = _ld_global_nc_v2_u32_evict_first_pred(
+                        n_rptr + meta_off_i64, n_vld, policy
+                    )
+                    n_wt = Float32(0.0)
+                    if n_vld != Int32(0):
+                        n_wt = topk_weights_flat[n_row].to(Float32)
+
+                sc = u32_as_f32(sc_u32)
                 eff_sc = sc * (wt * rs)
-                v0, v1, v2, v3 = _s8x4_scaled_to_f32x4(q4, eff_sc)
+                lo_4b = (q_lo_u32 >> lo_shift) & Uint32(0xF)
+                v0, v1, v2, v3 = _s9x4_scaled_to_f32x4(q_hi, lo_4b, eff_sc)
                 h0, h1, h2, h3 = _had128_quad_unscaled_branchless(
                     v0, v1, v2, v3, sg0, sg1, sg2, sg3, sg4
                 )
@@ -694,6 +1035,10 @@ class FitqTopKSumA8Kernel:
                 acc1 = acc1 + h1 * s1
                 acc2 = acc2 + h2 * s2
                 acc3 = acc3 + h3 * s3
+
+                if cutlass.const_expr(route + 1 < self.topk):
+                    sp01, sp23 = n_sp01, n_sp23
+                    q_hi, q_lo_u32, sc_u32, wt = n_qhi, n_qlo, n_sc, n_wt
 
             if cutlass.const_expr(self.full_rotation_output_bf16):
                 st_global_v2_u32(
@@ -728,7 +1073,7 @@ def compile_fitq_topk_sum_a8(
         raise ValueError("full_rotation_output_dtype must be 'fp32' or 'bf16'")
     cache_key = (
         "fitq_topk_sum_a8",
-        2,
+        5,
         int(topk),
         int(hidden_size),
         str(full_rotation_output_dtype),
@@ -777,7 +1122,7 @@ def compile_fitq_topk_sum_a8(
         Int32(route_num_experts),
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("moe.w4a16.fitq_topk_sum_a8", 2, cache_key),
+        compile_spec=KernelCompileSpec.from_key("moe.w4a16.fitq_topk_sum_a8", 5, cache_key),
         dsl_compile_options=OptLevel(2),
     )
     result = W4A16TopKSumCompileResult(
@@ -802,14 +1147,14 @@ def compile_fitq_topk_sum_a8(
 
 
 # ---------------------------------------------------------------------------
-# Dedicated FITQ WS A8 routed-MoE prefill kernel
+# Dedicated FITQ WS A8 routed-MoE prefill kernel (Round 2 v3)
 # ---------------------------------------------------------------------------
 
 
 class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
     """Warp-specialized FITQ INT8 (A8) routed-MoE prefill (SM120/SM121)."""
 
-    WS_ABI_VERSION = 103
+    WS_ABI_VERSION = 210
     WS_ROT_CTAS_PER_SM = 12
 
     def __init__(
@@ -849,28 +1194,31 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             tile_fc1, tile_fc2 = int(d.fc1.tile_n), int(d.fc2.tile_n)
         else:
             tile_fc1, tile_fc2 = int(ws_tile_n[0]), int(ws_tile_n[1])
-        # Widen 128 -> 256 whenever divisible (2x A reuse + 2 consumer warps/SMSP).
+        # Prefer full N=256 whenever inter/hidden allow it.
         if tile_fc1 == 128 and inter % 256 == 0:
             tile_fc1 = 256
+        if tile_fc1 == 256 and inter % 256 != 0:
+            tile_fc1 = 128
         if tile_fc2 == 128 and hidden % 256 == 0:
             tile_fc2 = 256
-        if tile_fc1 not in (128, 256) or tile_fc2 not in (128, 256):
-            raise ValueError("FitqMixedTrellisWSA8Kernel requires 128/256-wide N tiles")
-        if inter % tile_fc1 or hidden % tile_fc2:
-            raise ValueError("gate/up halves and FC2 must hold whole N tiles")
+        if tile_fc1 not in (128, 256) or inter % tile_fc1:
+            raise ValueError("FC1 must hold whole 128/256-wide N tiles")
+        if tile_fc2 not in (128, 256) or hidden % tile_fc2:
+            raise ValueError("FC2 must hold whole 128/256-wide N tiles")
 
         self.ws_m = block
         self.ws_mb = block // 16
         self.ws_tiles = (tile_fc1, tile_fc2)
         self.ws_bits = (int(tier0.trellis_bits), int(tier1.trellis_bits))
         self.ws_max_bits = max(self.ws_bits)
+        self.ws_has_t6 = 6 in self.ws_bits
         self.ws_fitq = True
         self.ws_a8 = True
         self.ws_wire = False
         self.row_addresses = False
         self.broadcast_suh = bool(d.broadcast_suh)
         # Keep ws_prerotate=False in MixedTrellisCompileResult so make_mixed_trellis_buffers
-        # aliases rotation_up to rotation_gate (zero extra VRAM; gate+up INT8 both fit in rotation_gate).
+        # aliases rotation_up to rotation_gate (saves 128 MiB on SM120 vs MUL1/A16).
         self.ws_prerotate = False
         self.ws_dynamic = bool(dynamic_tiles)
         self.ws_bidir_claim = bool(self.ws_dynamic)
@@ -892,43 +1240,45 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                 raise ValueError("hoisted FITQ A8 prerotation requires 4*inter >= hidden/8")
             self.ws_prerotate_a8 = bool(prerotate)
         if self.broadcast_suh and not self.ws_prerotate_a8:
-            # Broadcast SUH always uses O(T) token pre-quantization when storage allows.
             if 4 * inter >= hidden // 8:
                 self.ws_prerotate_a8 = True
 
-        # Compact INT8 A-slot: block * 128 B swizzled INT8 + block * 8 B interleaved (a_sc, t6_bias).
+        # Compact INT8 A slot: block * 128 B swizzled INT8 + block * 8 B (a_sc, t6_bias) float2.
         self.ws_a_payload_bytes = block * 128
-        self.ws_a_slot = block * 136  # 8704 B for block=64 (128-byte aligned)
-        self.ws_tile_slot = 4 * (_TILE_HEADER_WORDS + block)
+        self.ws_a_slot_bytes = block * 136  # 8704 B for block=64 (128B aligned)
+        self.ws_tile_slot = 4 * (_FITQ_TILE_HEADER_WORDS + block)
 
         def _build_layout(
             tile_n: int,
             *,
-            gate_bytes: int = 0,
-            up_tmp_bytes: int = 0,
-            raw_bytes: int = 0,
-            fc2_sc_bytes: int = 0,
-            want_a: tuple[int, ...] = (3, 2),
+            gate_hi_bytes: int = 0,
+            gate_lo_bytes: int = 0,
+            gate_sc_bytes: int = 0,
+            raw_ring_bytes: int = 0,
+            fc2_meta_bytes: int = 0,
+            want_a: tuple[int, ...] = (4, 3, 2),
         ):
+            a_slot = self.ws_a_slot_bytes
             bc_slot = 4 * (tile_n // 16) * 32 * self.ws_max_bits
             fixed = (
-                gate_bytes
-                + up_tmp_bytes
-                + raw_bytes
-                + fc2_sc_bytes
+                gate_hi_bytes
+                + gate_lo_bytes
+                + gate_sc_bytes
+                + raw_ring_bytes
+                + fc2_meta_bytes
                 + _TILE_STAGES * (self.ws_tile_slot + 2 * _BARRIER_BYTES)
                 + 4 * (_CLAIM_SLOTS + self.ws_claim_state_words)
             )
             budget = int(max_shared_mem) - 1024 - fixed
             chosen_a, chosen_bc = 0, 0
             for cand_a in want_a:
-                rest = budget - cand_a * (self.ws_a_slot + 2 * _BARRIER_BYTES)
+                rest = budget - cand_a * (a_slot + 2 * _BARRIER_BYTES)
                 cand_bc = (
                     min(_MAX_BC_STAGES, rest // (bc_slot + 2 * _BARRIER_BYTES))
                     if rest > 0
                     else 0
                 )
-                if cand_bc >= 3 or (cand_a == want_a[-1] and cand_bc >= 2):
+                if cand_bc >= 4 or (cand_a == want_a[-1] and cand_bc >= 2):
                     chosen_a, chosen_bc = cand_a, cand_bc
                     break
             if chosen_bc < 2:
@@ -937,12 +1287,13 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                     f"max_shared_mem={max_shared_mem} fixed={fixed}"
                 )
             a_off = 0
-            raw_off = a_off + chosen_a * self.ws_a_slot
-            bc_off = raw_off + raw_bytes
-            gate_off = bc_off + chosen_bc * bc_slot
-            up_tmp_off = gate_off + gate_bytes
-            fc2_sc_off = up_tmp_off + up_tmp_bytes
-            tile_off = fc2_sc_off + fc2_sc_bytes
+            bc_off = a_off + chosen_a * a_slot
+            raw_off = bc_off + chosen_bc * bc_slot
+            gate_hi_off = raw_off + raw_ring_bytes
+            gate_lo_off = gate_hi_off + gate_hi_bytes
+            gate_sc_off = gate_lo_off + gate_lo_bytes
+            fc2_meta_off = gate_sc_off + gate_sc_bytes
+            tile_off = fc2_meta_off + fc2_meta_bytes
             bar_a_full = tile_off + _TILE_STAGES * self.ws_tile_slot
             bar_a_empty = bar_a_full + chosen_a * _BARRIER_BYTES
             bar_bc_full = bar_a_empty + chosen_a * _BARRIER_BYTES
@@ -952,15 +1303,17 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             claim_off = bar_t_empty + _TILE_STAGES * _BARRIER_BYTES
             smem_bytes = claim_off + 4 * (_CLAIM_SLOTS + self.ws_claim_state_words)
             return {
+                "a_slot": a_slot,
                 "a_stages": chosen_a,
                 "bc_stages": chosen_bc,
                 "bc_slot": bc_slot,
                 "a_off": a_off,
-                "raw_off": raw_off,
                 "bc_off": bc_off,
-                "gate_off": gate_off,
-                "up_tmp_off": up_tmp_off,
-                "fc2_sc_off": fc2_sc_off,
+                "raw_off": raw_off,
+                "gate_hi_off": gate_hi_off,
+                "gate_lo_off": gate_lo_off,
+                "gate_sc_off": gate_sc_off,
+                "fc2_meta_off": fc2_meta_off,
                 "tile_off": tile_off,
                 "bar_a_full": bar_a_full,
                 "bar_a_empty": bar_a_empty,
@@ -973,23 +1326,27 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                 "shared_words": (smem_bytes + 3) // 4,
             }
 
-        # FC1 fused gate+up+act+H128+INT8 layout: compact per-32-col INT8+FP16-scale
-        # gate staging saves 15 KiB SMEM vs FP16, unlocking BOTH bc_stages=4 AND a
-        # 3-stage 16-row async raw BF16 ring (2 cp.async groups in flight) on SM121.
-        raw_bytes = 0 if self.ws_prerotate_a8 else (3 * 16 * 256)  # 3 x 16-row BF16 ring = 12288 B
-        fc1_want_a = (3, 2) if self.ws_prerotate_a8 else (2,)
-        gate_compact_bytes = block * tile_fc1 + block * (tile_fc1 // 32) * 2
+        # FC1 paired N=tile_fc1 with compact per-32-col signed 10-bit + BF16-scale gate SMEM:
+        # - gate_hi: block * tile_fc1 B (16384 B for 64x256)
+        # - gate_lo: block * (tile_fc1 // 4) B (4096 B: 2 u32 per 32-col group)
+        # - gate_sc: block * (tile_fc1 // 32) * 2 B (1024 B: bf16 per 32-col group, full FP32 exponent!)
+        # - up_tmp : 4 * tile_fc1 * 2 B (2048 B -> ALL 8 consumer warps active in parallel!)
+        # - SM120 (prerotate=True, raw=0): a_stages=3, bc_stages=4 (99672 B <= 100352 B)!
+        # - SM121 (prerotate=False, raw=8192 B): a_stages=2, bc_stages=4 (99160 B <= 100352 B)!
         self._layout_fc1 = _build_layout(
             tile_fc1,
-            gate_bytes=gate_compact_bytes,
-            up_tmp_bytes=4 * tile_fc1 * 2,
-            raw_bytes=raw_bytes,
-            want_a=fc1_want_a,
+            gate_hi_bytes=block * tile_fc1,
+            gate_lo_bytes=block * (tile_fc1 // 4),
+            gate_sc_bytes=block * (tile_fc1 // 32) * 2,
+            raw_ring_bytes=0 if self.ws_prerotate_a8 else _RAW_RING_BYTES,
+            fc2_meta_bytes=4 * tile_fc1 * 2,
+            want_a=(3, 2) if self.ws_prerotate_a8 else (2,),
         )
-        # FC2 layout: compact INT8 A + deeper bc ring + 1 KiB FP16 scale staging
+        # FC2 full-depth M=64, N=tile_fc2: 32-row interleaved (q_lo_u32, sc_f32) slab = 2048 B -> a=4, bc=5!
+        fc2_meta_slab_bytes = min(32, block) * (tile_fc2 // 32) * 8
         self._layout_fc2 = _build_layout(
             tile_fc2,
-            fc2_sc_bytes=block * (tile_fc2 // 32) * 2,
+            fc2_meta_bytes=fc2_meta_slab_bytes,
             want_a=(4, 3, 2),
         )
 
@@ -1022,7 +1379,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         )
 
     def _ws_set_phase(self, is_fc1: bool):
-        tile_n = self.ws_tiles[0 if is_fc1 else 1]
+        tile_n = self.ws_tiles[0] if is_fc1 else self.ws_tiles[1]
         self.ws_n = tile_n
         self.ws_n16 = tile_n // 16
         self.ws_consumer_warps = tile_n // 32
@@ -1031,15 +1388,17 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         self.ws_threads = self.ws_consumer_slots + _PRODUCER_THREADS
         self.ws_setmaxnreg = self.ws_threads > 256
         lay = self._layout_fc1 if is_fc1 else self._layout_fc2
+        self.ws_a_slot = lay["a_slot"]
         self.ws_a_stages = lay["a_stages"]
         self.ws_bc_stages = lay["bc_stages"]
         self.ws_bc_slot = lay["bc_slot"]
         self.ws_a_off = lay["a_off"]
-        self.ws_raw_off = lay["raw_off"]
         self.ws_bc_off = lay["bc_off"]
-        self.ws_gate_off = lay["gate_off"]
-        self.ws_up_tmp_off = lay["up_tmp_off"]
-        self.ws_fc2_sc_off = lay["fc2_sc_off"]
+        self.ws_raw_off = lay["raw_off"]
+        self.ws_gate_hi_off = lay["gate_hi_off"]
+        self.ws_gate_lo_off = lay["gate_lo_off"]
+        self.ws_gate_sc_off = lay["gate_sc_off"]
+        self.ws_fc2_meta_off = lay["fc2_meta_off"]
         self.ws_tile_off = lay["tile_off"]
         self.ws_bar_a_full = lay["bar_a_full"]
         self.ws_bar_a_empty = lay["bar_a_empty"]
@@ -1232,7 +1591,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         self.shared_words = self._ws_max_shared_words
 
     # ------------------------------------------------------------------
-    # Hoisted pre-rotation + INT8 quantization kernels (O(T) & token-major)
+    # Hoisted packed-FP16 quarter-row INT8 prerotation (SM120 / bcast SUH)
     # ------------------------------------------------------------------
 
     @cute.jit
@@ -1245,37 +1604,37 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         lane: Int32,
         odd: Int32,
         src_lane: Int32,
-        data_addr: Int64,
+        q_dst: Int64,
         meta_addr: Int64,
-        stream_hint: cutlass.Constexpr,
+        stream_store: cutlass.Constexpr,
     ):
-        """Quantize unscaled H128 warp quad -> IMMA-ordered INT8 + (a_sc, t6_bias) float2."""
-        amax = _fmax_abs_f32(Float32(0.0), h0)
-        amax = _fmax_abs_f32(amax, h1)
-        amax = _fmax_abs_f32(amax, h2)
-        amax = _fmax_abs_f32(amax, h3)
-        for si in cutlass.range_constexpr(5):
-            amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << si))
+        """Quantize 128 unscaled H128 elems across one warp -> IMMA-order INT8 + (a_sc, t6_bias)."""
+        amax = _fmax_abs_f32(_fmax_abs_f32(Float32(0.0), h0), h1)
+        amax = _fmax_abs_f32(_fmax_abs_f32(amax, h2), h3)
+        for st in cutlass.range_constexpr(5):
+            amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << st))
         inv = _rcp_approx_127(amax)
         nat = f32x4_to_s8x4(h0, h1, h2, h3, inv)
         lo_w = cute.arch.shuffle_sync(nat, src_lane)
         hi_w = cute.arch.shuffle_sync(nat, src_lane + Int32(2))
-        packed = cutlass.select_(
+        q_out = cutlass.select_(
             odd != Int32(0),
             prmt_b32(lo_w, hi_w, 0x7632),
             prmt_b32(lo_w, hi_w, 0x5410),
         )
-        if cutlass.const_expr(stream_hint):
-            st_global_u32_l2hint(data_addr, packed, create_l2_evict_first_policy())
+        if cutlass.const_expr(stream_store):
+            st_global_u32_l2hint(q_dst, q_out, create_l2_evict_first_policy())
         else:
-            st_global_u32(data_addr, packed)
-        s_sum = dp4a_s8_ones(nat, Int32(0))
-        for si in cutlass.range_constexpr(5):
-            s_sum = s_sum + cute.arch.shuffle_sync_bfly(s_sum, offset=1 << si)
-        if lane == Int32(0):
-            a_sc = amax * Float32(_RS_H128_DIV_127)
+            st_global_u32(q_dst, q_out)
+        a_sc = amax * Float32(_RS_H128_DIV_127)
+        t6_b = Float32(0.0)
+        if cutlass.const_expr(self.ws_has_t6):
+            s_sum = dp4a_s8_ones(nat, Int32(0))
+            for st in cutlass.range_constexpr(5):
+                s_sum = s_sum + cute.arch.shuffle_sync_bfly(s_sum, offset=1 << st)
             t6_b = -Float32(s_sum) * a_sc
-            if cutlass.const_expr(stream_hint):
+        if lane == Int32(0):
+            if cutlass.const_expr(stream_store):
                 st_global_v2_u32_l2hint(
                     meta_addr, _f32_as_u32(a_sc), _f32_as_u32(t6_b), create_l2_evict_first_policy()
                 )
@@ -1292,17 +1651,17 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         up_suh: cute.Tensor,
         active_m: Int32,
     ):
-        """O(T) token-only H128 + INT8 quantize for broadcast (uniform) SUH."""
+        """O(T) packed-FP16 quarter-row H128 + 16B coalesced INT8 store (broadcast SUH)."""
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         gdim, _, _ = cute.arch.grid_dim()
         tid = Int32(tidx)
         lane = tid & Int32(31)
-        odd = lane & Int32(1)
-        src_lane = (lane & Int32(-4)) | ((lane & Int32(3)) >> Int32(1))
+        part = lane & Int32(3)
+        quad_id = tid >> Int32(2)
         nblk = Int32(self.hidden_size // 128)
-        unit = Int32(bidx) * Int32(8) + (tid >> Int32(5))
-        stride = Int32(gdim) * Int32(8)
+        unit = Int32(bidx) * Int32(64) + quad_id
+        stride = Int32(gdim) * Int32(64)
         total = active_m * nblk
         h_i64 = Int64(self.hidden_size)
         meta_row_b = Int64(self.hidden_size // 8)
@@ -1310,42 +1669,41 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         x_base = get_ptr_as_int64(x_input, Int64(0))
         rot_base = get_ptr_as_int64(rot_out, Int64(0))
         meta_base = get_ptr_as_int64(meta_out, Int64(0))
-        gsuh_base = get_ptr_as_int64(gate_suh, Int64(0))
-        usuh_base = get_ptr_as_int64(up_suh, Int64(0))
-        sg0 = _lane_bit_sign_f32(lane, Int32(1))
-        sg1 = _lane_bit_sign_f32(lane, Int32(2))
-        sg2 = _lane_bit_sign_f32(lane, Int32(4))
-        sg3 = _lane_bit_sign_f32(lane, Int32(8))
-        sg4 = _lane_bit_sign_f32(lane, Int32(16))
+        suh_bases = (get_ptr_as_int64(gate_suh, Int64(0)), get_ptr_as_int64(up_suh, Int64(0)))
+        part_col = Int64(part * Int32(32))
 
         while unit < total:
             tok = unit // nblk
             kb = unit - tok * nblk
-            col_i64 = Int64(kb * Int32(128) + lane * Int32(4))
-            xw0, xw1 = ld_global_nc_v2_u32(x_base + (Int64(tok) * h_i64 + col_i64) * Int64(2))
-            x0, x1 = _bf16x2_to_f32x2(xw0)
-            x2, x3 = _bf16x2_to_f32x2(xw1)
-            gw0, gw1 = ld_global_nc_v2_u32(gsuh_base + col_i64 * Int64(2))
-            uw0, uw1 = ld_global_nc_v2_u32(usuh_base + col_i64 * Int64(2))
-            gs0, gs1 = f16x2_to_f32x2(gw0)
-            gs2, gs3 = f16x2_to_f32x2(gw1)
-            us0, us1 = f16x2_to_f32x2(uw0)
-            us2, us3 = f16x2_to_f32x2(uw1)
-            gh0, gh1, gh2, gh3, uh0, uh1, uh2, uh3 = _had128_quad_pair_unscaled_branchless(
-                x0 * gs0, x1 * gs1, x2 * gs2, x3 * gs3,
-                x0 * us0, x1 * us1, x2 * us2, x3 * us3,
-                sg0, sg1, sg2, sg3, sg4,
-            )
+            blk_col = Int64(kb) * Int64(128) + part_col
+            xh = []
+            for i in cutlass.range_constexpr(4):
+                x0, x1, x2, x3 = ld_global_nc_v4_u32(
+                    x_base + (Int64(tok) * h_i64 + blk_col) * Int64(2) + Int64(16 * i)
+                )
+                xh.append(_h2_mul(cvt_bf16x2_to_f16x2(x0), Uint32(_A8_H2_PRESCALE)))
+                xh.append(_h2_mul(cvt_bf16x2_to_f16x2(x1), Uint32(_A8_H2_PRESCALE)))
+                xh.append(_h2_mul(cvt_bf16x2_to_f16x2(x2), Uint32(_A8_H2_PRESCALE)))
+                xh.append(_h2_mul(cvt_bf16x2_to_f16x2(x3), Uint32(_A8_H2_PRESCALE)))
             row_rot = rot_base + Int64(tok) * (Int64(2) * h_i64)
             row_meta = meta_base + Int64(tok) * meta_row_b + Int64(kb) * Int64(8)
-            self._quantize_and_store_a8_warp(
-                gh0, gh1, gh2, gh3, lane, odd, src_lane,
-                row_rot + col_i64, row_meta, False,
-            )
-            self._quantize_and_store_a8_warp(
-                uh0, uh1, uh2, uh3, lane, odd, src_lane,
-                row_rot + h_i64 + col_i64, row_meta + meta_half_b, False,
-            )
+            for proj in cutlass.range_constexpr(2):
+                sw = []
+                for i in cutlass.range_constexpr(4):
+                    s0, s1, s2, s3 = ld_global_nc_v4_u32(
+                        suh_bases[proj] + blk_col * Int64(2) + Int64(16 * i)
+                    )
+                    sw.extend((s0, s1, s2, s3))
+                q, a_sc, bias = _a8_rot32_h2(xh, sw, lane, self.ws_has_t6)
+                out_ptr = row_rot + (Int64(0) if cutlass.const_expr(proj == 0) else h_i64) + blk_col
+                for ch in cutlass.range_constexpr(2):
+                    st_global_v4_u32(
+                        out_ptr + Int64(16 * ch),
+                        q[4 * ch], q[4 * ch + 1], q[4 * ch + 2], q[4 * ch + 3],
+                    )
+                if part == Int32(0):
+                    m_ptr = row_meta + (Int64(0) if cutlass.const_expr(proj == 0) else meta_half_b)
+                    st_global_v2_u32(m_ptr, _f32_as_u32(a_sc), _f32_as_u32(bias))
             unit += stride
 
     @cute.kernel
@@ -1362,14 +1720,14 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         total_experts: Int32,
         active_m: Int32,
     ):
-        """Token-major per-route H128 + INT8 quantize (reads BF16 X once per token)."""
+        """Token-major packed-FP16 quarter-row H128 + 16B coalesced INT8 store."""
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         gdim, _, _ = cute.arch.grid_dim()
         tid = Int32(tidx)
         lane = tid & Int32(31)
-        odd = lane & Int32(1)
-        src_lane = (lane & Int32(-4)) | ((lane & Int32(3)) >> Int32(1))
+        part = lane & Int32(3)
+        quad = lane >> Int32(2)
         nblk = Int32(self.hidden_size // 128)
         unit = Int32(bidx) * Int32(8) + (tid >> Int32(5))
         stride = Int32(gdim) * Int32(8)
@@ -1382,112 +1740,70 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         x_base = get_ptr_as_int64(x_input, Int64(0))
         rot_base = get_ptr_as_int64(rot_out, Int64(0))
         meta_base = get_ptr_as_int64(meta_out, Int64(0))
-        gsuh_base = get_ptr_as_int64(gate_suh, Int64(0))
-        usuh_base = get_ptr_as_int64(up_suh, Int64(0))
-        sg0 = _lane_bit_sign_f32(lane, Int32(1))
-        sg1 = _lane_bit_sign_f32(lane, Int32(2))
-        sg2 = _lane_bit_sign_f32(lane, Int32(4))
-        sg3 = _lane_bit_sign_f32(lane, Int32(8))
-        sg4 = _lane_bit_sign_f32(lane, Int32(16))
+        suh_bases = (get_ptr_as_int64(gate_suh, Int64(0)), get_ptr_as_int64(up_suh, Int64(0)))
+        part_col = Int64(part * Int32(32))
+        route_passes = (self.top_k + 7) // 8
 
         while unit < total:
             tok = unit // nblk
             kb = unit - tok * nblk
-            col_i64 = Int64(kb * Int32(128) + lane * Int32(4))
-            xw0, xw1 = ld_global_nc_v2_u32(x_base + (Int64(tok) * h_i64 + col_i64) * Int64(2))
-            x0, x1 = _bf16x2_to_f32x2(xw0)
-            x2, x3 = _bf16x2_to_f32x2(xw1)
+            blk_col = Int64(kb) * Int64(128) + part_col
+            xh = []
+            for i in cutlass.range_constexpr(4):
+                x0, x1, x2, x3 = ld_global_nc_v4_u32(
+                    x_base + (Int64(tok) * h_i64 + blk_col) * Int64(2) + Int64(16 * i)
+                )
+                xh.append(_h2_mul(cvt_bf16x2_to_f16x2(x0), Uint32(_A8_H2_PRESCALE)))
+                xh.append(_h2_mul(cvt_bf16x2_to_f16x2(x1), Uint32(_A8_H2_PRESCALE)))
+                xh.append(_h2_mul(cvt_bf16x2_to_f16x2(x2), Uint32(_A8_H2_PRESCALE)))
+                xh.append(_h2_mul(cvt_bf16x2_to_f16x2(x3), Uint32(_A8_H2_PRESCALE)))
             tok_route0 = Int64(tok) * topk_i64
-
-            if cutlass.const_expr(self.top_k <= 32):
+            for rp in cutlass.range_constexpr(route_passes):
+                r_off = Int32(8 * rp)
                 my_exp = Int32(-1)
-                if lane < topk_i32:
-                    g_exp = raw_topk_ids[tok * topk_i32 + lane].to(Int32)
+                r_lane = r_off + lane
+                if lane < Int32(8) and r_lane < topk_i32:
+                    g_exp = raw_topk_ids[Int64(tok) * topk_i64 + Int64(r_lane)].to(Int32)
                     if g_exp >= Int32(0) and g_exp < route_num_experts:
                         c_exp = global_to_combined[g_exp].to(Int32)
                         if c_exp >= Int32(0) and c_exp < total_experts:
                             my_exp = c_exp
-                ex_cur = cute.arch.shuffle_sync(my_exp, Int32(0))
-                ok_cur = (ex_cur >= Int32(0)).to(Int32)
-                s_off0 = (Int64(cutlass.select_(ok_cur != Int32(0), ex_cur, Int32(0))) * h_i64 + col_i64) * Int64(2)
-                cgw0, cgw1 = _ld_global_nc_v2_u32_pred(gsuh_base + s_off0, ok_cur)
-                cuw0, cuw1 = _ld_global_nc_v2_u32_pred(usuh_base + s_off0, ok_cur)
-                j = Int32(0)
-                while j < topk_i32:
-                    nxt_j = j + Int32(1)
-                    ok_nxt = Int32(0)
-                    ngw0 = Uint32(0)
-                    ngw1 = Uint32(0)
-                    nuw0 = Uint32(0)
-                    nuw1 = Uint32(0)
-                    if nxt_j < topk_i32:
-                        ex_nxt = cute.arch.shuffle_sync(my_exp, nxt_j)
-                        ok_nxt = (ex_nxt >= Int32(0)).to(Int32)
-                        sn_off = (
-                            Int64(cutlass.select_(ok_nxt != Int32(0), ex_nxt, Int32(0))) * h_i64
-                            + col_i64
-                        ) * Int64(2)
-                        ngw0, ngw1 = _ld_global_nc_v2_u32_pred(gsuh_base + sn_off, ok_nxt)
-                        nuw0, nuw1 = _ld_global_nc_v2_u32_pred(usuh_base + sn_off, ok_nxt)
-                    if ok_cur != Int32(0):
-                        gs0, gs1 = f16x2_to_f32x2(cgw0)
-                        gs2, gs3 = f16x2_to_f32x2(cgw1)
-                        us0, us1 = f16x2_to_f32x2(cuw0)
-                        us2, us3 = f16x2_to_f32x2(cuw1)
-                        gh0, gh1, gh2, gh3, uh0, uh1, uh2, uh3 = _had128_quad_pair_unscaled_branchless(
-                            x0 * gs0, x1 * gs1, x2 * gs2, x3 * gs3,
-                            x0 * us0, x1 * us1, x2 * us2, x3 * us3,
-                            sg0, sg1, sg2, sg3, sg4,
+                expert = cute.arch.shuffle_sync(my_exp, quad)
+                ok = (expert >= Int32(0)).to(Int32)
+                safe = cutlass.select_(ok != Int32(0), expert, Int32(0))
+                route_id = tok_route0 + Int64(r_off + quad)
+                row_rot = rot_base + route_id * (Int64(2) * h_i64)
+                row_meta = meta_base + route_id * meta_row_b + Int64(kb) * Int64(8)
+                for proj in cutlass.range_constexpr(2):
+                    sw = []
+                    for i in cutlass.range_constexpr(4):
+                        s0, s1, s2, s3 = ld_global_nc_v4_u32(
+                            suh_bases[proj]
+                            + (Int64(safe) * h_i64 + blk_col) * Int64(2)
+                            + Int64(16 * i)
                         )
-                        route_id = tok_route0 + Int64(j)
-                        row_rot = rot_base + route_id * (Int64(2) * h_i64)
-                        row_meta = meta_base + route_id * meta_row_b + Int64(kb) * Int64(8)
-                        self._quantize_and_store_a8_warp(
-                            gh0, gh1, gh2, gh3, lane, odd, src_lane,
-                            row_rot + col_i64, row_meta, False,
+                        sw.extend((s0, s1, s2, s3))
+                    q, a_sc, bias = _a8_rot32_h2(xh, sw, lane, self.ws_has_t6)
+                    if ok != Int32(0):
+                        out_ptr = (
+                            row_rot
+                            + (Int64(0) if cutlass.const_expr(proj == 0) else h_i64)
+                            + blk_col
                         )
-                        self._quantize_and_store_a8_warp(
-                            uh0, uh1, uh2, uh3, lane, odd, src_lane,
-                            row_rot + h_i64 + col_i64, row_meta + meta_half_b, False,
-                        )
-                    ok_cur = ok_nxt
-                    cgw0, cgw1 = ngw0, ngw1
-                    cuw0, cuw1 = nuw0, nuw1
-                    j = nxt_j
-            else:
-                for j in cutlass.range_constexpr(self.top_k):
-                    g_exp = raw_topk_ids[tok * topk_i32 + Int32(j)].to(Int32)
-                    c_exp = Int32(-1)
-                    if g_exp >= Int32(0) and g_exp < route_num_experts:
-                        c_exp = global_to_combined[g_exp].to(Int32)
-                    if c_exp >= Int32(0) and c_exp < total_experts:
-                        s_off = (Int64(c_exp) * h_i64 + col_i64) * Int64(2)
-                        gw0, gw1 = ld_global_nc_v2_u32(gsuh_base + s_off)
-                        uw0, uw1 = ld_global_nc_v2_u32(usuh_base + s_off)
-                        gs0, gs1 = f16x2_to_f32x2(gw0)
-                        gs2, gs3 = f16x2_to_f32x2(gw1)
-                        us0, us1 = f16x2_to_f32x2(uw0)
-                        us2, us3 = f16x2_to_f32x2(uw1)
-                        gh0, gh1, gh2, gh3, uh0, uh1, uh2, uh3 = _had128_quad_pair_unscaled_branchless(
-                            x0 * gs0, x1 * gs1, x2 * gs2, x3 * gs3,
-                            x0 * us0, x1 * us1, x2 * us2, x3 * us3,
-                            sg0, sg1, sg2, sg3, sg4,
-                        )
-                        route_id = tok_route0 + Int64(j)
-                        row_rot = rot_base + route_id * (Int64(2) * h_i64)
-                        row_meta = meta_base + route_id * meta_row_b + Int64(kb) * Int64(8)
-                        self._quantize_and_store_a8_warp(
-                            gh0, gh1, gh2, gh3, lane, odd, src_lane,
-                            row_rot + col_i64, row_meta, False,
-                        )
-                        self._quantize_and_store_a8_warp(
-                            uh0, uh1, uh2, uh3, lane, odd, src_lane,
-                            row_rot + h_i64 + col_i64, row_meta + meta_half_b, False,
-                        )
+                        for ch in cutlass.range_constexpr(2):
+                            st_global_v4_u32(
+                                out_ptr + Int64(16 * ch),
+                                q[4 * ch], q[4 * ch + 1], q[4 * ch + 2], q[4 * ch + 3],
+                            )
+                        if part == Int32(0):
+                            m_ptr = row_meta + (
+                                Int64(0) if cutlass.const_expr(proj == 0) else meta_half_b
+                            )
+                            st_global_v2_u32(m_ptr, _f32_as_u32(a_sc), _f32_as_u32(bias))
             unit += stride
 
     # ------------------------------------------------------------------
-    # Entry kernels for FC1 (fused act->A8) and FC2 (compact INT8 out)
+    # Entry kernels: Paired N=256 (or 128) FC1+Act and full-depth 9-bit FC2
     # ------------------------------------------------------------------
 
     @cute.kernel
@@ -1655,7 +1971,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
 
         if tid >= Int32(self.ws_consumer_slots):
             if cutlass.const_expr(self.ws_setmaxnreg):
-                cute.arch.warpgroup_reg_dealloc(_PRODUCER_REGS)
+                cute.arch.warpgroup_reg_dealloc(_FITQ_PRODUCER_REGS)
             self._ws_producer_a8(
                 is_fc1,
                 k_size,
@@ -1687,14 +2003,41 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             )
         else:
             if cutlass.const_expr(self.ws_setmaxnreg):
-                cute.arch.warpgroup_reg_alloc(_CONSUMER_REGS)
+                cute.arch.warpgroup_reg_alloc(_FITQ_CONSUMER_REGS)
             self._ws_consumer_a8(
                 is_fc1, k_size, n_total, base, tid, c_out, intermediate_rotations
             )
 
     # ------------------------------------------------------------------
-    # Tile scheduling (paired gate+up for FC1; bidirectional dynamic or static)
+    # Tile scheduling (FC1: 1 paired claim = gate + up of N=256/128; FC2: N=256/128)
     # ------------------------------------------------------------------
+
+    @cute.jit
+    def _ws_proj_tier(
+        self,
+        combined: Int32,
+        row: Int32,
+        bound0: Int32,
+        bound1: Int32,
+        descriptor_map: cute.Tensor,
+        total_experts: Int32,
+    ):
+        tier = Int32(-1)
+        local = Int32(0)
+        if combined >= Int32(0) and combined < total_experts:
+            descriptor = descriptor_map[Int64(row) * Int64(total_experts) + Int64(combined)].to(
+                Int32
+            )
+            if descriptor >= Int32(0):
+                d_tier = descriptor >> Int32(self.descriptor_bits)
+                d_local = descriptor & Int32((1 << self.descriptor_bits) - 1)
+                if d_tier == Int32(0) and d_local < bound0:
+                    tier = Int32(0)
+                    local = d_local
+                if d_tier == Int32(1) and d_local < bound1:
+                    tier = Int32(1)
+                    local = d_local
+        return tier, local
 
     @cute.jit
     def _ws_tile_meta(
@@ -1715,29 +2058,19 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         nt = t - rb * n_tiles
         combined = block_expert_ids[rb].to(Int32)
         total = tier0_num_experts + tier1_num_experts
-        tier = Int32(-1)
-        local = Int32(0)
-        row = Int32(2)
-        bound0 = tier0_lo_experts
-        bound1 = tier1_lo_experts
         if cutlass.const_expr(is_fc1):
-            row = Int32(0)
-            if nt >= n_tiles // Int32(2):
-                row = Int32(1)
-                bound0 = tier0_hi_experts
-                bound1 = tier1_hi_experts
-        if combined >= Int32(0) and combined < total:
-            descriptor = descriptor_map[Int64(row) * Int64(total) + Int64(combined)].to(Int32)
-            if descriptor >= Int32(0):
-                d_tier = descriptor >> Int32(self.descriptor_bits)
-                d_local = descriptor & Int32((1 << self.descriptor_bits) - 1)
-                if d_tier == Int32(0) and d_local < bound0:
-                    tier = Int32(0)
-                    local = d_local
-                if d_tier == Int32(1) and d_local < bound1:
-                    tier = Int32(1)
-                    local = d_local
-        return rb, nt, combined, tier, local
+            gt, gl = self._ws_proj_tier(
+                combined, Int32(0), tier0_lo_experts, tier1_lo_experts, descriptor_map, total
+            )
+            ut, ul = self._ws_proj_tier(
+                combined, Int32(1), tier0_hi_experts, tier1_hi_experts, descriptor_map, total
+            )
+            return rb, nt, combined, gt, gl, ut, ul
+        else:
+            dt, dl = self._ws_proj_tier(
+                combined, Int32(2), tier0_lo_experts, tier1_lo_experts, descriptor_map, total
+            )
+            return rb, nt, combined, dt, dl, dt, dl
 
     @cute.jit
     def _ws_next_claim(
@@ -1747,11 +2080,11 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         nclaimed: Int32,
         cta: Int32,
         grid: Int32,
-        total_tiles: Int32,
+        route_blocks: Int32,
+        n_tiles: Int32,
         claim_base: Int32,
         counter_addr: Int64,
         ptid: Int32,
-        n_tiles: Int32,
         block_expert_ids: cute.Tensor,
         descriptor_map: cute.Tensor,
         tier0_num_experts: Int32,
@@ -1761,14 +2094,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         tier0_hi_experts: Int32,
         tier1_hi_experts: Int32,
     ):
-        """Claim next valid tile; FC1 always pairs gate immediately followed by up on same CTA."""
-        found = Int32(0)
-        t = total_tiles
-        rb = Int32(0)
-        nt = Int32(0)
-        combined = Int32(0)
-        tier = Int32(-1)
-        local = Int32(0)
+        total_tiles = route_blocks * n_tiles
         meta = (
             n_tiles,
             block_expert_ids,
@@ -1780,111 +2106,64 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             tier0_hi_experts,
             tier1_hi_experts,
         )
-        half_tiles = n_tiles // Int32(2)
+        t = total_tiles
+        rb = Int32(0)
+        nt = Int32(0)
+        combined = Int32(0)
+        gt = Int32(-1)
+        gl = Int32(0)
+        ut = Int32(-1)
+        ul = Int32(0)
         if cutlass.const_expr(self.ws_dynamic):
             slot = claim_base + (j % Int32(_CLAIM_SLOTS)) * Int32(4)
             if j >= nclaimed:
                 if ptid == Int32(0):
                     c = total_tiles
-                    if cutlass.const_expr(is_fc1):
-                        pending_up = ld_shared_i32_relaxed(claim_base + Int32(4 * _CLAIM_SLOTS))
-                        if pending_up >= Int32(0):
-                            c = pending_up
-                            st_shared_i32(claim_base + Int32(4 * _CLAIM_SLOTS), Int32(-1))
+                    found = Int32(0)
+                    raw_k = _atom_add_relaxed_gpu(counter_addr, Int32(1))
+                    while found == Int32(0):
+                        if raw_k >= total_tiles:
+                            c = total_tiles
                             found = Int32(1)
-                    if found == Int32(0):
-                        route_blocks_lim = total_tiles // n_tiles
-                        pairs_per_rb = half_tiles if cutlass.const_expr(is_fc1) else n_tiles
-                        total_pairs = route_blocks_lim * pairs_per_rb
-                        raw_k = _atom_add_relaxed_gpu(counter_addr, Int32(1))
-                        while found == Int32(0):
-                            if raw_k >= total_pairs:
-                                c = total_tiles
+                        else:
+                            raw_rb = raw_k // n_tiles
+                            c_nt = raw_k - raw_rb * n_tiles
+                            half_rb = raw_rb >> Int32(1)
+                            c_rb = cutlass.select_(
+                                (raw_rb & Int32(1)) == Int32(0),
+                                half_rb,
+                                route_blocks - Int32(1) - half_rb,
+                            )
+                            c_tile = c_rb * n_tiles + c_nt
+                            _rb, _nt, _cb, cgt, _cgl, cut, _cul = self._ws_tile_meta(
+                                is_fc1, c_tile, *meta
+                            )
+                            ok = (cgt >= Int32(0) and cut >= Int32(0)).to(Int32)
+                            if ok != Int32(0):
+                                c = c_tile
                                 found = Int32(1)
                             else:
-                                raw_rb = raw_k // pairs_per_rb
-                                c_nt_base = raw_k - raw_rb * pairs_per_rb
-                                half_rb = raw_rb >> Int32(1)
-                                c_rb_map = cutlass.select_(
-                                    (raw_rb & Int32(1)) == Int32(0),
-                                    half_rb,
-                                    route_blocks_lim - Int32(1) - half_rb,
-                                )
-                                c_tile = c_rb_map * n_tiles + c_nt_base
-                                _crb, _cnt, _ccomb, c_tier, _cloc = self._ws_tile_meta(
-                                    is_fc1, c_tile, *meta
-                                )
-                                tile_ok = (c_tier >= Int32(0)).to(Int32)
-                                if cutlass.const_expr(is_fc1):
-                                    if tile_ok != Int32(0):
-                                        _urb, _unt, _ucomb, u_tier, _uloc = self._ws_tile_meta(
-                                            is_fc1, c_tile + half_tiles, *meta
-                                        )
-                                        tile_ok = (u_tier >= Int32(0)).to(Int32)
-                                if tile_ok != Int32(0):
-                                    if cutlass.const_expr(is_fc1):
-                                        st_shared_i32(
-                                            claim_base + Int32(4 * _CLAIM_SLOTS),
-                                            c_tile + half_tiles,
-                                        )
-                                    c = c_tile
-                                    found = Int32(1)
-                                else:
-                                    raw_k = _atom_add_relaxed_gpu(counter_addr, Int32(1))
+                                raw_k = _atom_add_relaxed_gpu(counter_addr, Int32(1))
                     st_shared_i32(slot, c)
                 _producer_bar_sync()
                 nclaimed = j + Int32(1)
             t = ld_shared_i32_relaxed(slot)
             j += Int32(1)
             if t < total_tiles:
-                rb, nt, combined, tier, local = self._ws_tile_meta(is_fc1, t, *meta)
+                rb, nt, combined, gt, gl, ut, ul = self._ws_tile_meta(is_fc1, t, *meta)
         else:
-            if cutlass.const_expr(is_fc1):
-                # Deterministic static pairing: claim 2*k -> gate, 2*k+1 -> matching up.
-                route_blocks_lim = total_tiles // n_tiles
-                total_pairs = route_blocks_lim * half_tiles
-                while found == Int32(0):
-                    pair_step = j >> Int32(1)
-                    is_up = j & Int32(1)
-                    j += Int32(1)
-                    p = cta + pair_step * grid
-                    if p >= total_pairs:
-                        t = total_tiles
+            found = Int32(0)
+            while found == Int32(0):
+                t = cta + j * grid
+                j += Int32(1)
+                if t >= total_tiles:
+                    t = total_tiles
+                    found = Int32(1)
+                else:
+                    rb, nt, combined, gt, gl, ut, ul = self._ws_tile_meta(is_fc1, t, *meta)
+                    if gt >= Int32(0) and ut >= Int32(0):
                         found = Int32(1)
-                    else:
-                        p_rb = p // half_tiles
-                        p_nt = p - p_rb * half_tiles
-                        g_tile = p_rb * n_tiles + p_nt
-                        u_tile = g_tile + half_tiles
-                        if is_up == Int32(0):
-                            rb, nt, combined, tier, local = self._ws_tile_meta(is_fc1, g_tile, *meta)
-                            if tier >= Int32(0):
-                                _urb, _unt, _ucomb, u_tier, _uloc = self._ws_tile_meta(
-                                    is_fc1, u_tile, *meta
-                                )
-                                if u_tier >= Int32(0):
-                                    t = g_tile
-                                    found = Int32(1)
-                                else:
-                                    j += Int32(1)
-                            else:
-                                j += Int32(1)
-                        else:
-                            rb, nt, combined, tier, local = self._ws_tile_meta(is_fc1, u_tile, *meta)
-                            t = u_tile
-                            found = Int32(1)
-            else:
-                while found == Int32(0):
-                    t = cta + j * grid
-                    j += Int32(1)
-                    if t >= total_tiles:
-                        t = total_tiles
-                        found = Int32(1)
-                    else:
-                        rb, nt, combined, tier, local = self._ws_tile_meta(is_fc1, t, *meta)
-                        if tier >= Int32(0):
-                            found = Int32(1)
-        return j, nclaimed, t, rb, nt, combined, tier, local
+        return j, nclaimed, t, rb, nt, combined, gt, gl, ut, ul
 
     @cute.jit
     def _ws_valid_rows(self, packed_route_indices: cute.Tensor, rb: Int32, live: Int32, lane: Int32):
@@ -1904,32 +2183,31 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         n_total: cutlass.Constexpr,
         k_size: cutlass.Constexpr,
         nt: Int32,
-        n_tiles: Int32,
+        proj: Int32,
         local: Int32,
         tier: Int32,
         t0_w: cute.Tensor,
         t1_w: cute.Tensor,
-        tier0_lo_experts: Int32,
-        tier1_lo_experts: Int32,
+        tier0_gate_experts: Int32,
+        tier1_gate_experts: Int32,
     ):
         bits = Int32(self.ws_bits[0])
         wbase = get_ptr_as_int64(t0_w, Int64(0))
-        gate_count = tier0_lo_experts
+        gate_count = tier0_gate_experts
         if tier == Int32(1):
             bits = Int32(self.ws_bits[1])
             wbase = get_ptr_as_int64(t1_w, Int64(0))
-            gate_count = tier1_lo_experts
+            gate_count = tier1_gate_experts
         tile_u32 = Int64(8) * bits.to(Int64)
         row_bytes = Int32(self.ws_n16 * 32) * bits
         if cutlass.const_expr(is_fc1):
             half_n16 = Int64(n_total // 32)
-            proj = Int64(0)
-            if nt >= n_tiles // Int32(2):
-                proj = Int64(1)
-            local_n16 = Int64(nt) * Int64(self.ws_n16) - proj * half_n16
+            local_n16 = Int64(nt) * Int64(self.ws_n16)
             proj_expert_u32 = Int64(k_size // 16) * half_n16 * tile_u32
             plane_u32 = gate_count.to(Int64) * proj_expert_u32
-            first_u32 = proj * plane_u32 + Int64(local) * proj_expert_u32 + local_n16 * tile_u32
+            first_u32 = (
+                Int64(proj) * plane_u32 + Int64(local) * proj_expert_u32 + local_n16 * tile_u32
+            )
             stride_u32 = half_n16 * tile_u32
         else:
             n16_total = Int64(n_total // 16)
@@ -1942,21 +2220,21 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
 
     @cute.jit
     def _ws_last_block(self, block_expert_ids: cute.Tensor, rb: Int32, route_blocks: Int32):
-        """Directional last-reader check: keeps multi-block experts in L2 only until the final block."""
         last = Int32(1)
+        e = block_expert_ids[rb].to(Int32)
         if cutlass.const_expr(self.ws_bidir_claim):
             half = (route_blocks + Int32(1)) >> Int32(1)
             if rb < half:
                 if rb + Int32(1) < half:
-                    if block_expert_ids[rb + Int32(1)].to(Int32) == block_expert_ids[rb].to(Int32):
+                    if block_expert_ids[rb + Int32(1)].to(Int32) == e:
                         last = Int32(0)
             else:
                 if rb - Int32(1) >= half:
-                    if block_expert_ids[rb - Int32(1)].to(Int32) == block_expert_ids[rb].to(Int32):
+                    if block_expert_ids[rb - Int32(1)].to(Int32) == e:
                         last = Int32(0)
         else:
             if rb + Int32(1) < route_blocks:
-                if block_expert_ids[rb + Int32(1)].to(Int32) == block_expert_ids[rb].to(Int32):
+                if block_expert_ids[rb + Int32(1)].to(Int32) == e:
                     last = Int32(0)
         return last
 
@@ -1979,38 +2257,31 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             for q in cutlass.range_constexpr(4):
                 k16 = unit * Int32(4) + Int32(q)
                 cp_async_bulk_g2s_mbar_l2hint(
-                    dst + Int32(q) * row_bytes,
-                    wrow0 + Int64(k16) * wstride,
-                    row_bytes,
-                    bar,
-                    policy,
+                    dst + Int32(q) * row_bytes, wrow0 + Int64(k16) * wstride, row_bytes, bar, policy
                 )
         else:
             for q in cutlass.range_constexpr(4):
                 k16 = unit * Int32(4) + Int32(q)
                 cp_async_bulk_g2s_mbar(
-                    dst + Int32(q) * row_bytes,
-                    wrow0 + Int64(k16) * wstride,
-                    row_bytes,
-                    bar,
+                    dst + Int32(q) * row_bytes, wrow0 + Int64(k16) * wstride, row_bytes, bar
                 )
 
     @cute.jit
-    def _ws_fitq_row_scales(
+    def _ws_fitq_row_scales_proj(
         self,
         is_fc1: cutlass.Constexpr,
         n_total: cutlass.Constexpr,
         table: cute.Tensor,
         local: Int32,
         nt: Int32,
+        proj: cutlass.Constexpr,
     ) -> Int64:
-        n0 = Int64(nt) * Int64(self.ws_n)
-        index = Int64(local) * Int64(n_total) + n0
         if cutlass.const_expr(is_fc1):
             half = Int64(n_total // 2)
-            proj = (n0 >= half).to(Int64)
             plane = Int64(cute.size(table)) // Int64(2)
-            index = proj * plane + Int64(local) * half + (n0 - proj * half)
+            index = Int64(proj) * plane + Int64(local) * half + Int64(nt) * Int64(self.ws_n)
+        else:
+            index = Int64(local) * Int64(n_total) + Int64(nt) * Int64(self.ws_n)
         return get_ptr_as_int64(table, Int64(0)) + index * Int64(2)
 
     @cute.jit
@@ -2021,13 +2292,16 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         valid: Int32,
         rb: Int32,
         nt: Int32,
-        tier: Int32,
-        scale: Float32,
+        gtier: Int32,
+        utier: Int32,
+        gscale: Float32,
+        uscale: Float32,
+        grs: Int64,
+        urs: Int64,
         packed_route_indices: cute.Tensor,
         live: Int32,
         ptid: Int32,
         combined: Int32,
-        row_scales: Int64,
         is_end: cutlass.Constexpr = False,
     ):
         slot = ti % Int32(_TILE_STAGES)
@@ -2040,21 +2314,25 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             st_shared_i32(hdr, valid)
             st_shared_i32(hdr + Int32(4), rb)
             st_shared_i32(hdr + Int32(8), nt)
-            st_shared_i32(hdr + Int32(12), tier)
-            st_shared_f32(hdr + Int32(16), scale)
-            st_shared_i32(hdr + Int32(20), (row_scales & Int64(0xFFFFFFFF)).to(Int32))
-            st_shared_i32(hdr + Int32(24), (row_scales >> Int64(32)).to(Int32))
+            st_shared_i32(hdr + Int32(12), gtier)
+            st_shared_f32(hdr + Int32(16), gscale)
+            st_shared_i32(hdr + Int32(20), (grs & Int64(0xFFFFFFFF)).to(Int32))
+            st_shared_i32(hdr + Int32(24), (grs >> Int64(32)).to(Int32))
             st_shared_i32(hdr + Int32(28), combined)
+            st_shared_i32(hdr + Int32(32), utier)
+            st_shared_f32(hdr + Int32(36), uscale)
+            st_shared_i32(hdr + Int32(40), (urs & Int64(0xFFFFFFFF)).to(Int32))
+            st_shared_i32(hdr + Int32(44), (urs >> Int64(32)).to(Int32))
         if cutlass.const_expr(not is_end):
             if ptid < Int32(self.ws_m):
                 idx = packed_route_indices[Int64(rb) * Int64(self.ws_m) + Int64(ptid)].to(Int32)
                 if idx >= live:
                     idx = Int32(-1)
-                st_shared_i32(hdr + Int32(4 * _TILE_HEADER_WORDS) + ptid * Int32(4), idx)
+                st_shared_i32(hdr + Int32(4 * _FITQ_TILE_HEADER_WORDS) + ptid * Int32(4), idx)
         _mbar_arrive(base + Int32(self.ws_bar_t_full) + slot * Int32(_BARRIER_BYTES))
 
     # ------------------------------------------------------------------
-    # Producer: Mode A (pre-quantized INT8 cp.async: SM120 FC1 / broadcast_suh / ALL FC2)
+    # Producer: Mode A (pre-quantized INT8 cp.async: SM120 FC1 & ALL FC2)
     # ------------------------------------------------------------------
 
     @cute.jit
@@ -2067,7 +2345,6 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         ptid: Int32,
         live: Int32,
     ):
-        """Row indices for compact INT8 gather: 128 threads cover 16 rows x 8 chunks + ptid scale."""
         use_token_id = is_fc1 and self.broadcast_suh
         for i in cutlass.range_constexpr(self.ws_m // 16 + 1):
             r = (ptid >> Int32(3)) + Int32(16 * i)
@@ -2091,20 +2368,15 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         base: Int32,
         slot: Int32,
         kblock: Int32,
-        nt: Int32,
-        n_tiles: Int32,
+        proj: Int32,
         ptid: Int32,
         bar: Int32,
     ):
-        """cp.async compact INT8 rows (stride 128 B) + interleaved (a_sc, t6_bias) float2."""
+        a_dst = base + Int32(self.ws_a_off) + slot * Int32(self.ws_a_slot)
         c = ptid & Int32(7)
-        a_slot = base + Int32(self.ws_a_off) + slot * Int32(self.ws_a_slot)
         src_base = get_ptr_as_int64(a_src, Int64(0))
         row_stride_b = Int64(2 * k_size)
-        proj_off = Int64(0)
-        if cutlass.const_expr(is_fc1):
-            if nt >= n_tiles // Int32(2):
-                proj_off = Int64(k_size)
+        proj_off = Int64(proj) * Int64(k_size) if cutlass.const_expr(is_fc1) else Int64(0)
         kb_off = proj_off + Int64(kblock) * Int64(128) + Int64(c) * Int64(16)
         for i in cutlass.range_constexpr(self.ws_m // 16):
             r = (ptid >> Int32(3)) + Int32(16 * i)
@@ -2112,7 +2384,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             ok = (row_id >= Int32(0)).to(Int32)
             safe_r = cutlass.select_(ok != Int32(0), row_id, Int32(0))
             _cp_async16_zfill(
-                a_slot + r * Int32(128) + ((c ^ r) & Int32(7)) * Int32(16),
+                a_dst + r * Int32(128) + ((c ^ r) & Int32(7)) * Int32(16),
                 src_base + Int64(safe_r) * row_stride_b + kb_off,
                 ok * Int32(16),
             )
@@ -2123,9 +2395,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             if cutlass.const_expr(is_fc1):
                 meta_base = get_ptr_as_int64(a_meta_src, Int64(0))
                 meta_row_b = Int64(k_size // 8)
-                meta_proj_off = Int64(0)
-                if nt >= n_tiles // Int32(2):
-                    meta_proj_off = Int64(k_size // 16)
+                meta_proj_off = Int64(proj) * Int64(k_size // 16)
                 meta_src_addr = (
                     meta_base + Int64(safe_r) * meta_row_b + meta_proj_off + Int64(kblock) * Int64(8)
                 )
@@ -2137,210 +2407,115 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                     + Int64(kblock) * Int64(8)
                 )
             _cp_async8_zfill(
-                a_slot + Int32(self.ws_a_payload_bytes) + ptid * Int32(8),
+                a_dst + Int32(self.ws_a_payload_bytes) + ptid * Int32(8),
                 meta_src_addr,
                 ok * Int32(8),
             )
         _cp_async_mbar_arrive_noinc(bar)
 
     # ------------------------------------------------------------------
-    # Producer: Mode B (SM121 in-tile 16-row ping-pong BF16 -> H128 -> INT8)
+    # Producer: Mode B (SM121 coalesced 16-row L2::128B cp.async + _a8_rot16_h2)
     # ------------------------------------------------------------------
 
     @cute.jit
-    def _ws_load_token_rows_bf16(
+    def _ws_load_toks_slab16(
         self,
-        rows: cute.Tensor,
+        toks: cute.Tensor,
         packed_route_indices: cute.Tensor,
         rb: Int32,
-        ptid: Int32,
+        r_loc: Int32,
         live: Int32,
     ):
-        """Token ids for this half-warp's 2 rows per 16-row chunk (4 chunks -> 8 ids for M=64)."""
-        warp = ptid >> Int32(5)
-        half = (ptid >> Int32(4)) & Int32(1)
-        r_in_chunk0 = warp * Int32(4) + half * Int32(2)
-        for ch in cutlass.range_constexpr(self.ws_m // 16):
-            for sub in cutlass.range_constexpr(2):
-                r = Int32(16 * ch) + r_in_chunk0 + Int32(sub)
-                idx = packed_route_indices[Int64(rb) * Int64(self.ws_m) + Int64(r)].to(Int32)
-                tok = Int32(-1)
+        for s in cutlass.range_constexpr(self.ws_mb):
+            row = Int32(16 * s) + r_loc
+            tok = Int32(-1)
+            if row < Int32(self.ws_m):
+                idx = packed_route_indices[Int64(rb) * Int64(self.ws_m) + Int64(row)].to(Int32)
                 if idx < live:
                     tok = idx // Int32(self.top_k)
-                rows[2 * ch + sub] = tok
+            toks[s] = tok
 
     @cute.jit
-    def _ws_issue_raw_chunk_dyn(
+    def _ws_cp_async_raw_slab16(
         self,
-        a_src_base: Int64,
-        rows: cute.Tensor,
         raw_buf_addr: Int32,
+        a_src_base: Int64,
+        tok: Int32,
         kblock: Int32,
-        ch_dyn: Int32,
-        r_in_chunk0: Int32,
-        l16: Int32,
+        r_loc: Int32,
+        chunk: Int32,
     ):
-        """Issue 2 zero-filling 16B cp.async copies for this half-warp's 2 rows in runtime chunk ``ch_dyn``."""
+        """100% coalesced 128B+128B L2::128B async copy of 16 rows x 128 BF16 (4096 B)."""
+        ok = (tok >= Int32(0)).to(Int32)
+        safe_tok = cutlass.select_(ok != Int32(0), tok, Int32(0))
         h_i64 = Int64(self.hidden_size)
-        col_b = (Int64(kblock) * Int64(128) + Int64(l16) * Int64(8)) * Int64(2)
-        pos_hi = l16 & Int32(8)
-        pos_lo = l16 & Int32(7)
-        tok0 = rows[0]
-        tok1 = rows[1]
-        for ci in cutlass.range_constexpr(1, self.ws_m // 16):
-            tok0 = cutlass.select_(ch_dyn == Int32(ci), rows[2 * ci], tok0)
-            tok1 = cutlass.select_(ch_dyn == Int32(ci), rows[2 * ci + 1], tok1)
-        toks = (tok0, tok1)
-        for sub in cutlass.range_constexpr(2):
-            tok = toks[sub]
-            ok = (tok >= Int32(0)).to(Int32)
-            safe_tok = cutlass.select_(ok != Int32(0), tok, Int32(0))
-            r_loc = r_in_chunk0 + Int32(sub)
-            dst = raw_buf_addr + r_loc * Int32(256) + (pos_hi | (pos_lo ^ (r_loc & Int32(7)))) * Int32(16)
-            _cp_async16_zfill(dst, a_src_base + Int64(safe_tok) * h_i64 * Int64(2) + col_b, ok * Int32(16))
+        col0 = Int64(kblock) * Int64(128) + Int64(chunk * Int32(8))
+        src0 = a_src_base + (Int64(safe_tok) * h_i64 + col0) * Int64(2)
+        row_b = raw_buf_addr + r_loc * Int32(256)
+        nbytes = ok * Int32(16)
+        _cp_async16_zfill(row_b + ((chunk ^ r_loc) & Int32(7)) * Int32(16), src0, nbytes)
+        _cp_async16_zfill(
+            row_b + Int32(128) + (((chunk ^ r_loc) ^ Int32(1)) & Int32(7)) * Int32(16),
+            src0 + Int64(128),
+            nbytes,
+        )
         cute.arch.cp_async_commit_group()
 
     @cute.jit
-    def _ws_rotate_quant_chunk16(
+    def _ws_rot_raw_slab16(
         self,
         raw_buf_addr: Int32,
-        a_slot: Int32,
-        ch: cutlass.Constexpr,
-        r_in_chunk0: Int32,
-        l16: Int32,
-        suh_f,
-        sgs,
-        emit_t6_bias: cutlass.Constexpr,
+        a_dst: Int32,
+        row: Int32,
+        r_loc: Int32,
+        chunk: Int32,
+        lane: Int32,
+        sw_p,
+        tier0_u: Int32,
     ):
-        """Rotate + quantize this half-warp's 2 rows from ``raw_buf_addr`` into compact ``a_slot``.
-
-        100% branchless arithmetic (no IEEE div CALL, tier-specialized t6 bias -> skip dp4a on t4).
-        """
-        pos_hi = l16 & Int32(8)
-        pos_lo = l16 & Int32(7)
-        odd = l16 & Int32(1)
-        chunk = l16 >> Int32(1)
-        for sub in cutlass.range_constexpr(2):
-            r_loc = r_in_chunk0 + Int32(sub)
-            row = Int32(16 * ch) + r_loc
-            src = raw_buf_addr + r_loc * Int32(256) + (pos_hi | (pos_lo ^ (r_loc & Int32(7)))) * Int32(16)
-            w0, w1, w2, w3 = ld_shared_v4_u32(src)
-            f0, f1 = _bf16x2_to_f32x2(w0)
-            f2, f3 = _bf16x2_to_f32x2(w1)
-            f4, f5 = _bf16x2_to_f32x2(w2)
-            f6, f7 = _bf16x2_to_f32x2(w3)
-            v = [
-                f0 * suh_f[0],
-                f1 * suh_f[1],
-                f2 * suh_f[2],
-                f3 * suh_f[3],
-                f4 * suh_f[4],
-                f5 * suh_f[5],
-                f6 * suh_f[6],
-                f7 * suh_f[7],
-            ]
-            # 3 in-register H8 stages
-            for bi in cutlass.range_constexpr(3):
-                b = 1 << bi
-                for e in cutlass.range_constexpr(8):
-                    if cutlass.const_expr((e & b) == 0):
-                        lo = v[e]
-                        hi = v[e | b]
-                        v[e] = lo + hi
-                        v[e | b] = lo - hi
-            # 4 half-warp H16 stages
-            for si in cutlass.range_constexpr(4):
-                st = 1 << si
-                sg = sgs[si]
-                for e in cutlass.range_constexpr(8):
-                    p = cute.arch.shuffle_sync_bfly(v[e], offset=st)
-                    v[e] = p + sg * v[e]
-            # Quantize directly (1/sqrt(128) cancels out of v/amax, folded into a_sc once!)
-            amax = Float32(0.0)
-            for e in cutlass.range_constexpr(8):
-                amax = _fmax_abs_f32(amax, v[e])
-            for si in cutlass.range_constexpr(4):
-                amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << si))
-            inv = _rcp_approx_127(amax)
-            lo_q = f32x4_to_s8x4(v[0], v[1], v[2], v[3], inv)
-            hi_q = f32x4_to_s8x4(v[4], v[5], v[6], v[7], inv)
-            send = cutlass.select_(odd != Int32(0), lo_q, hi_q)
-            recv = cute.arch.shuffle_sync_bfly(send, offset=1)
-            pa = cutlass.select_(odd != Int32(0), recv, lo_q)
-            pb = cutlass.select_(odd != Int32(0), hi_q, recv)
-            out0 = prmt_b32(pa, pb, 0x5410)
-            out1 = prmt_b32(pa, pb, 0x7632)
-            pos = (chunk ^ row) & Int32(7)
-            st_shared_v2_u32_a8(a_slot + row * Int32(128) + pos * Int32(16) + odd * Int32(8), out0, out1)
-            if cutlass.const_expr(emit_t6_bias):
-                s_sum = dp4a_s8_ones(lo_q, dp4a_s8_ones(hi_q, Int32(0)))
-                for si in cutlass.range_constexpr(4):
-                    s_sum = s_sum + cute.arch.shuffle_sync_bfly(s_sum, offset=1 << si)
-                if l16 == Int32(0):
-                    a_sc = amax * Float32(_RS_H128_DIV_127)
-                    meta_addr = a_slot + Int32(self.ws_a_payload_bytes) + row * Int32(8)
-                    st_shared_v2_u32_a8(meta_addr, _f32_as_u32(a_sc), _f32_as_u32(-Float32(s_sum) * a_sc))
-            else:
-                if l16 == Int32(0):
-                    a_sc = amax * Float32(_RS_H128_DIV_127)
-                    st_shared_f32(a_slot + Int32(self.ws_a_payload_bytes) + row * Int32(8), a_sc)
-
-    @cute.jit
-    def _ws_fill_a_intile(
-        self,
-        a_src_base: Int64,
-        rows: cute.Tensor,
-        base: Int32,
-        a_slot_idx: Int32,
-        valid: Int32,
-        n_active: Int32,
-        total_u: Int32,
-        u_cons: Int32,
-        u_issued: Int32,
-        ikb: Int32,
-        ich: Int32,
-        suh_w,
-        ptid: Int32,
-        sgs,
-        emit_t6_bias: cutlass.Constexpr,
-    ):
-        """3-stage 16-row async BF16 ring (2 cp.async groups in flight) -> H128 -> INT8."""
-        warp = ptid >> Int32(5)
-        half = (ptid >> Int32(4)) & Int32(1)
-        l16 = ptid & Int32(15)
-        r_in_chunk0 = warp * Int32(4) + half * Int32(2)
-        raw0 = base + Int32(self.ws_raw_off)
-        a_slot = base + Int32(self.ws_a_off) + a_slot_idx * Int32(self.ws_a_slot)
-        s0, s1 = f16x2_to_f32x2(suh_w[0])
-        s2, s3 = f16x2_to_f32x2(suh_w[1])
-        s4, s5 = f16x2_to_f32x2(suh_w[2])
-        s6, s7 = f16x2_to_f32x2(suh_w[3])
-        suh_f = (s0, s1, s2, s3, s4, s5, s6, s7)
-        n_chunks = self.ws_m // 16
-        for ch in cutlass.range_constexpr(n_chunks):
-            if cutlass.const_expr(ch == 0) or Int32(16 * ch) < valid:
-                cur_slot = u_cons % Int32(3)
-                cur_raw = raw0 + cur_slot * Int32(4096)
-                if u_issued < total_u:
-                    iss_slot = u_issued % Int32(3)
-                    self._ws_issue_raw_chunk_dyn(
-                        a_src_base, rows, raw0 + iss_slot * Int32(4096), ikb, ich, r_in_chunk0, l16
-                    )
-                    u_issued += Int32(1)
-                    ich += Int32(1)
-                    if ich == n_active:
-                        ich = Int32(0)
-                        ikb += Int32(1)
-                    cute.arch.cp_async_wait_group(2)
-                elif u_issued - u_cons >= Int32(2):
-                    cute.arch.cp_async_wait_group(1)
+        """Zero-bank-conflict read 16 BF16 elems -> _a8_rot16_h2 -> 16B IMMA store into a_dst."""
+        half = chunk >> Int32(2)
+        c0 = (chunk & Int32(3)) << Int32(1)
+        base_h = raw_buf_addr + r_loc * Int32(256) + half * Int32(128)
+        swz_m = r_loc ^ half
+        x0, x1, x2, x3 = ld_shared_v4_u32(base_h + ((c0 ^ swz_m) & Int32(7)) * Int32(16))
+        x4, x5, x6, x7 = ld_shared_v4_u32(
+            base_h + (((c0 + Int32(1)) ^ swz_m) & Int32(7)) * Int32(16)
+        )
+        xh = (
+            cvt_bf16x2_to_f16x2(x0),
+            cvt_bf16x2_to_f16x2(x1),
+            cvt_bf16x2_to_f16x2(x2),
+            cvt_bf16x2_to_f16x2(x3),
+            cvt_bf16x2_to_f16x2(x4),
+            cvt_bf16x2_to_f16x2(x5),
+            cvt_bf16x2_to_f16x2(x6),
+            cvt_bf16x2_to_f16x2(x7),
+        )
+        if tier0_u != Int32(0):
+            q, a_sc, bias = _a8_rot16_h2(xh, sw_p, lane, bool(self.ws_bits[0] == 6))
+            st_shared_v4_u32(
+                a_dst + row * Int32(128) + ((chunk ^ row) & Int32(7)) * Int32(16),
+                q[0], q[1], q[2], q[3],
+            )
+            if chunk == Int32(0):
+                meta_addr = a_dst + Int32(self.ws_a_payload_bytes) + row * Int32(8)
+                if cutlass.const_expr(self.ws_bits[0] == 6):
+                    st_shared_v2_u32_a8(meta_addr, _f32_as_u32(a_sc), _f32_as_u32(bias))
                 else:
-                    cute.arch.cp_async_wait_group(0)
-                self._ws_rotate_quant_chunk16(
-                    cur_raw, a_slot, ch, r_in_chunk0, l16, suh_f, sgs, emit_t6_bias
-                )
-                u_cons += Int32(1)
-        return u_cons, u_issued, ikb, ich
+                    st_shared_f32(meta_addr, a_sc)
+        else:
+            q, a_sc, bias = _a8_rot16_h2(xh, sw_p, lane, bool(self.ws_bits[1] == 6))
+            st_shared_v4_u32(
+                a_dst + row * Int32(128) + ((chunk ^ row) & Int32(7)) * Int32(16),
+                q[0], q[1], q[2], q[3],
+            )
+            if chunk == Int32(0):
+                meta_addr = a_dst + Int32(self.ws_a_payload_bytes) + row * Int32(8)
+                if cutlass.const_expr(self.ws_bits[1] == 6):
+                    st_shared_v2_u32_a8(meta_addr, _f32_as_u32(a_sc), _f32_as_u32(bias))
+                else:
+                    st_shared_f32(meta_addr, a_sc)
 
     @cute.jit
     def _ws_producer_a8(
@@ -2374,8 +2549,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         workspace: cute.Tensor,
     ):
         lane = ptid & Int32(31)
-        l16 = lane & Int32(15)
-        n_tiles = Int32(n_total // self.ws_n)
+        n_tiles = Int32((n_total // 2) // self.ws_n if is_fc1 else n_total // self.ws_n)
         route_blocks = packed_route_count[Int32(0)].to(Int32) // Int32(self.ws_m)
         total_tiles = route_blocks * n_tiles
         live = active_m * Int32(self.top_k)
@@ -2383,8 +2557,8 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         nc = self.ws_bc_stages
         blocks_per_tile = Int32(k_size // 128)
         c_units = Int32(k_size // 64)
+        n_projs = 2 if is_fc1 else 1
         meta = (
-            n_tiles,
             block_expert_ids,
             descriptor_map,
             tier0_num_experts,
@@ -2395,55 +2569,76 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             tier1_hi_experts,
         )
         claim_base = base + Int32(self.ws_claim_off)
-        if cutlass.const_expr(is_fc1 and self.ws_dynamic):
-            if ptid == Int32(0):
-                st_shared_i32(claim_base + Int32(4 * _CLAIM_SLOTS), Int32(-1))
         counter_addr = get_ptr_as_int64(workspace, Int64(0))
-        claim = (cta, grid, total_tiles, claim_base, counter_addr, ptid)
+        claim = (cta, grid, route_blocks, n_tiles, claim_base, counter_addr, ptid)
         nclaimed = Int32(0)
 
-        # Weight cursor prologue (nc units ahead).
-        jc, nclaimed, ct, _crb, cnt, _ccomb, ctier, clocal = self._ws_next_claim(
+        # Weight cursor prologue (nc K64 units ahead across gate -> up -> next tile).
+        jc, nclaimed, ct, crb, cnt, _ccomb, cgt, cgl, cut, cul = self._ws_next_claim(
             is_fc1, Int32(0), nclaimed, *claim, *meta
         )
+        cproj = Int32(0)
         cu = Int32(0)
-        crow0 = Int64(0)
-        cstride = Int64(0)
+        cwrow0 = Int64(0)
+        cwstride = Int64(0)
         crow_bytes = Int32(0)
         clast = Int32(0)
         if ct < total_tiles and ptid == Int32(0):
-            crow0, cstride, crow_bytes = self._ws_weight_row(
-                is_fc1, n_total, k_size, cnt, n_tiles, clocal, ctier, t0_w, t1_w,
+            cwrow0, cwstride, crow_bytes = self._ws_weight_row(
+                is_fc1, n_total, k_size, cnt, Int32(0), cgl, cgt, t0_w, t1_w,
                 tier0_lo_experts, tier1_lo_experts,
             )
-            clast = self._ws_last_block(block_expert_ids, _crb, route_blocks)
+            clast = self._ws_last_block(block_expert_ids, crb, route_blocks)
+
         bc_issued = Int32(0)
         for i in cutlass.range_constexpr(nc):
             if ct < total_tiles:
                 if ptid == Int32(0):
-                    self._ws_issue_bc(base, Int32(i), cu, crow0, cstride, crow_bytes, clast)
+                    self._ws_issue_bc(base, Int32(i), cu, cwrow0, cwstride, crow_bytes, clast)
                 bc_issued += Int32(1)
                 cu += Int32(1)
                 if cu == c_units:
                     cu = Int32(0)
-                    jc, nclaimed, ct, _crb, cnt, _ccomb, ctier, clocal = self._ws_next_claim(
-                        is_fc1, jc, nclaimed, *claim, *meta
-                    )
-                    if ct < total_tiles and ptid == Int32(0):
-                        crow0, cstride, crow_bytes = self._ws_weight_row(
-                            is_fc1, n_total, k_size, cnt, n_tiles, clocal, ctier, t0_w, t1_w,
-                            tier0_lo_experts, tier1_lo_experts,
+                    if cutlass.const_expr(is_fc1):
+                        if cproj == Int32(0):
+                            cproj = Int32(1)
+                            if ptid == Int32(0):
+                                cwrow0, cwstride, crow_bytes = self._ws_weight_row(
+                                    is_fc1, n_total, k_size, cnt, Int32(1), cul, cut, t0_w, t1_w,
+                                    tier0_lo_experts, tier1_lo_experts,
+                                )
+                        else:
+                            cproj = Int32(0)
+                            jc, nclaimed, ct, crb, cnt, _ccomb, cgt, cgl, cut, cul = (
+                                self._ws_next_claim(is_fc1, jc, nclaimed, *claim, *meta)
+                            )
+                            if ct < total_tiles and ptid == Int32(0):
+                                cwrow0, cwstride, crow_bytes = self._ws_weight_row(
+                                    is_fc1, n_total, k_size, cnt, Int32(0), cgl, cgt, t0_w, t1_w,
+                                    tier0_lo_experts, tier1_lo_experts,
+                                )
+                                clast = self._ws_last_block(block_expert_ids, crb, route_blocks)
+                    else:
+                        jc, nclaimed, ct, crb, cnt, _ccomb, cgt, cgl, cut, cul = (
+                            self._ws_next_claim(is_fc1, jc, nclaimed, *claim, *meta)
                         )
-                        clast = self._ws_last_block(block_expert_ids, _crb, route_blocks)
+                        if ct < total_tiles and ptid == Int32(0):
+                            cwrow0, cwstride, crow_bytes = self._ws_weight_row(
+                                is_fc1, n_total, k_size, cnt, Int32(0), cgl, cgt, t0_w, t1_w,
+                                tier0_lo_experts, tier1_lo_experts,
+                            )
+                            clast = self._ws_last_block(block_expert_ids, crb, route_blocks)
 
         use_direct_int8 = (not is_fc1) or self.ws_prerotate_a8
+        t0_unit = self.tier0.fc1.fitq_output_unit if is_fc1 else self.tier0.fc2.fitq_output_unit
+        t1_unit = self.tier1.fc1.fitq_output_unit if is_fc1 else self.tier1.fc2.fitq_output_unit
 
         if cutlass.const_expr(use_direct_int8):
-            # Mode A: decoupled A-ring (na stages) + tile-publish cursor.
             rows = cute.make_rmem_tensor((self.ws_m // 16 + 1,), Int32)
-            ja, nclaimed, at, arb, _ant, _acomb, _atier, _alocal = self._ws_next_claim(
+            ja, nclaimed, at, arb, _ant, _acomb, _agt, _agl, _aut, _aul = self._ws_next_claim(
                 is_fc1, Int32(0), nclaimed, *claim, *meta
             )
+            aproj = Int32(0)
             ab = Int32(0)
             prev_arb = Int32(-1)
             if at < total_tiles:
@@ -2453,21 +2648,37 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             for i in cutlass.range_constexpr(na):
                 if at < total_tiles:
                     self._ws_issue_a_int8(
-                        is_fc1, k_size, a_src, a_meta_src, rows, base, Int32(i), ab,
-                        _ant, n_tiles, ptid, base + Int32(self.ws_bar_a_full + i * _BARRIER_BYTES),
+                        is_fc1, k_size, a_src, a_meta_src, rows, base, Int32(i), ab, aproj, ptid,
+                        base + Int32(self.ws_bar_a_full + i * _BARRIER_BYTES),
                     )
                     a_issued += Int32(1)
                     ab += Int32(1)
                     if ab == blocks_per_tile:
                         ab = Int32(0)
-                        ja, nclaimed, at, arb, _ant, _acomb, _atier, _alocal = self._ws_next_claim(
-                            is_fc1, ja, nclaimed, *claim, *meta
-                        )
-                        if at < total_tiles and arb != prev_arb:
-                            self._ws_load_rows_int8(is_fc1, rows, packed_route_indices, arb, ptid, live)
-                            prev_arb = arb
+                        if cutlass.const_expr(is_fc1):
+                            if aproj == Int32(0):
+                                aproj = Int32(1)
+                            else:
+                                aproj = Int32(0)
+                                ja, nclaimed, at, arb, _ant, _acomb, _agt, _agl, _aut, _aul = (
+                                    self._ws_next_claim(is_fc1, ja, nclaimed, *claim, *meta)
+                                )
+                                if at < total_tiles and arb != prev_arb:
+                                    self._ws_load_rows_int8(
+                                        is_fc1, rows, packed_route_indices, arb, ptid, live
+                                    )
+                                    prev_arb = arb
+                        else:
+                            ja, nclaimed, at, arb, _ant, _acomb, _agt, _agl, _aut, _aul = (
+                                self._ws_next_claim(is_fc1, ja, nclaimed, *claim, *meta)
+                            )
+                            if at < total_tiles and arb != prev_arb:
+                                self._ws_load_rows_int8(
+                                    is_fc1, rows, packed_route_indices, arb, ptid, live
+                                )
+                                prev_arb = arb
 
-            jd, nclaimed, dt, drb, dnt, dcomb, dtier, dlocal = self._ws_next_claim(
+            jd, nclaimed, dt, drb, dnt, dcomb, dgt, dgl, dut, dul = self._ws_next_claim(
                 is_fc1, Int32(0), nclaimed, *claim, *meta
             )
             blk = Int32(0)
@@ -2476,200 +2687,31 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                 dvalid = Int32(0)
                 if ptid < Int32(32):
                     dvalid = self._ws_valid_rows(packed_route_indices, drb, live, lane)
-                scale = cutlass.select_(
-                    dtier == Int32(1),
-                    Float32(self.tier1.fc1.fitq_output_unit),
-                    Float32(self.tier0.fc1.fitq_output_unit),
-                )
-                row_scales = Int64(0)
+                gscale = cutlass.select_(dgt == Int32(1), Float32(t1_unit), Float32(t0_unit))
+                uscale = cutlass.select_(dut == Int32(1), Float32(t1_unit), Float32(t0_unit))
+                grs = Int64(0)
+                urs = Int64(0)
                 if ptid == Int32(0):
-                    row_scales = cutlass.select_(
-                        dtier == Int32(1),
-                        self._ws_fitq_row_scales(is_fc1, n_total, t1_global, dlocal, dnt),
-                        self._ws_fitq_row_scales(is_fc1, n_total, t0_global, dlocal, dnt),
+                    grs = cutlass.select_(
+                        dgt == Int32(1),
+                        self._ws_fitq_row_scales_proj(is_fc1, n_total, t1_global, dgl, dnt, 0),
+                        self._ws_fitq_row_scales_proj(is_fc1, n_total, t0_global, dgl, dnt, 0),
                     )
+                    if cutlass.const_expr(is_fc1):
+                        urs = cutlass.select_(
+                            dut == Int32(1),
+                            self._ws_fitq_row_scales_proj(is_fc1, n_total, t1_global, dul, dnt, 1),
+                            self._ws_fitq_row_scales_proj(is_fc1, n_total, t0_global, dul, dnt, 1),
+                        )
                 self._ws_publish_tile(
-                    base, ti, dvalid, drb, dnt, dtier, scale,
-                    packed_route_indices, live, ptid, dcomb, row_scales, False,
+                    base, ti, dvalid, drb, dnt, dgt, dut, gscale, uscale, grs, urs,
+                    packed_route_indices, live, ptid, dcomb, False,
                 )
                 ti += Int32(1)
-                b = Int32(0)
-                while b < blocks_per_tile:
-                    if blk >= Int32(1):
-                        # Release slot0 early (at ks==2) -> refill bc unit 0 first, then A, then bc unit 1.
-                        if ct < total_tiles:
-                            fill = bc_issued % Int32(nc)
-                            if ptid == Int32(0):
-                                _mbar_wait(
-                                    base + Int32(self.ws_bar_bc_empty) + fill * Int32(_BARRIER_BYTES),
-                                    ((bc_issued // Int32(nc)) & Int32(1)) ^ Int32(1),
-                                )
-                                self._ws_issue_bc(base, fill, cu, crow0, cstride, crow_bytes, clast)
-                            bc_issued += Int32(1)
-                            cu += Int32(1)
-                            if cu == c_units:
-                                cu = Int32(0)
-                                jc, nclaimed, ct, _crb, cnt, _ccomb, ctier, clocal = (
-                                    self._ws_next_claim(is_fc1, jc, nclaimed, *claim, *meta)
-                                )
-                                if ct < total_tiles and ptid == Int32(0):
-                                    crow0, cstride, crow_bytes = self._ws_weight_row(
-                                        is_fc1, n_total, k_size, cnt, n_tiles, clocal, ctier,
-                                        t0_w, t1_w, tier0_lo_experts, tier1_lo_experts,
-                                    )
-                                    clast = self._ws_last_block(block_expert_ids, _crb, route_blocks)
-                        if at < total_tiles:
-                            fill = a_issued % Int32(na)
-                            _mbar_wait(
-                                base + Int32(self.ws_bar_a_empty) + fill * Int32(_BARRIER_BYTES),
-                                ((a_issued // Int32(na)) & Int32(1)) ^ Int32(1),
-                            )
-                            self._ws_issue_a_int8(
-                                is_fc1, k_size, a_src, a_meta_src, rows, base, fill, ab,
-                                _ant, n_tiles, ptid,
-                                base + Int32(self.ws_bar_a_full) + fill * Int32(_BARRIER_BYTES),
-                            )
-                            a_issued += Int32(1)
-                            ab += Int32(1)
-                            if ab == blocks_per_tile:
-                                ab = Int32(0)
-                                ja, nclaimed, at, arb, _ant, _acomb, _atier, _alocal = (
-                                    self._ws_next_claim(is_fc1, ja, nclaimed, *claim, *meta)
-                                )
-                                if at < total_tiles and arb != prev_arb:
-                                    self._ws_load_rows_int8(
-                                        is_fc1, rows, packed_route_indices, arb, ptid, live
-                                    )
-                                    prev_arb = arb
-                        if ct < total_tiles:
-                            fill = bc_issued % Int32(nc)
-                            if ptid == Int32(0):
-                                _mbar_wait(
-                                    base + Int32(self.ws_bar_bc_empty) + fill * Int32(_BARRIER_BYTES),
-                                    ((bc_issued // Int32(nc)) & Int32(1)) ^ Int32(1),
-                                )
-                                self._ws_issue_bc(base, fill, cu, crow0, cstride, crow_bytes, clast)
-                            bc_issued += Int32(1)
-                            cu += Int32(1)
-                            if cu == c_units:
-                                cu = Int32(0)
-                                jc, nclaimed, ct, _crb, cnt, _ccomb, ctier, clocal = (
-                                    self._ws_next_claim(is_fc1, jc, nclaimed, *claim, *meta)
-                                )
-                                if ct < total_tiles and ptid == Int32(0):
-                                    crow0, cstride, crow_bytes = self._ws_weight_row(
-                                        is_fc1, n_total, k_size, cnt, n_tiles, clocal, ctier,
-                                        t0_w, t1_w, tier0_lo_experts, tier1_lo_experts,
-                                    )
-                                    clast = self._ws_last_block(block_expert_ids, _crb, route_blocks)
-                    blk += Int32(1)
-                    b += Int32(1)
-                jd, nclaimed, dt, drb, dnt, dcomb, dtier, dlocal = self._ws_next_claim(
-                    is_fc1, jd, nclaimed, *claim, *meta
-                )
-        else:
-            # Mode B: SM121 in-tile 16-row ping-pong BF16 -> H128 -> INT8 (2 cursors: c and d).
-            a_src_base = get_ptr_as_int64(a_src, Int64(0))
-            rows = cute.make_rmem_tensor((self.ws_m // 8,), Int32)
-            suh_next = cute.make_rmem_tensor((4,), Uint32)
-            sgs = (
-                _lane_bit_sign_f32(l16, Int32(1)),
-                _lane_bit_sign_f32(l16, Int32(2)),
-                _lane_bit_sign_f32(l16, Int32(4)),
-                _lane_bit_sign_f32(l16, Int32(8)),
-            )
-            jd, nclaimed, dt, drb, dnt, dcomb, dtier, dlocal = self._ws_next_claim(
-                is_fc1, Int32(0), nclaimed, *claim, *meta
-            )
-            prev_drb = Int32(-1)
-            blk = Int32(0)
-            ti = Int32(0)
-            while dt < total_tiles:
-                dvalid = self._ws_valid_rows(packed_route_indices, drb, live, lane)
-                if drb != prev_drb:
-                    self._ws_load_token_rows_bf16(rows, packed_route_indices, drb, ptid, live)
-                    prev_drb = drb
-                # Prefetch first 2 chunks immediately into raw[0], raw[1] (2 groups in flight)!
-                n_active = (dvalid + Int32(15)) >> Int32(4)
-                if n_active < Int32(1):
-                    n_active = Int32(1)
-                if n_active > Int32(self.ws_m // 16):
-                    n_active = Int32(self.ws_m // 16)
-                total_u = blocks_per_tile * n_active
-                p_warp = ptid >> Int32(5)
-                p_half = (ptid >> Int32(4)) & Int32(1)
-                p_r0 = p_warp * Int32(4) + p_half * Int32(2)
-                raw_base = base + Int32(self.ws_raw_off)
-                self._ws_issue_raw_chunk_dyn(
-                    a_src_base, rows, raw_base, Int32(0), Int32(0), p_r0, l16
-                )
-                u_issued = Int32(1)
-                ikb = Int32(0)
-                ich = Int32(1)
-                if ich == n_active:
-                    ich = Int32(0)
-                    ikb = Int32(1)
-                if u_issued < total_u:
-                    self._ws_issue_raw_chunk_dyn(
-                        a_src_base, rows, raw_base + Int32(4096), ikb, ich, p_r0, l16
-                    )
-                    u_issued = Int32(2)
-                    ich += Int32(1)
-                    if ich == n_active:
-                        ich = Int32(0)
-                        ikb += Int32(1)
-                u_cons = Int32(0)
-                scale = cutlass.select_(
-                    dtier == Int32(1),
-                    Float32(self.tier1.fc1.fitq_output_unit),
-                    Float32(self.tier0.fc1.fitq_output_unit),
-                )
-                row_scales = Int64(0)
-                if ptid == Int32(0):
-                    row_scales = cutlass.select_(
-                        dtier == Int32(1),
-                        self._ws_fitq_row_scales(is_fc1, n_total, t1_global, dlocal, dnt),
-                        self._ws_fitq_row_scales(is_fc1, n_total, t0_global, dlocal, dnt),
-                    )
-                self._ws_publish_tile(
-                    base, ti, dvalid, drb, dnt, dtier, scale,
-                    packed_route_indices, live, ptid, dcomb, row_scales, False,
-                )
-                ti += Int32(1)
-                suh_off = Int64(dcomb) * Int64(k_size) + Int64(l16 * Int32(8))
-                suh_addr = get_ptr_as_int64(gate_suh, suh_off)
-                if dnt >= n_tiles // Int32(2):
-                    suh_addr = get_ptr_as_int64(up_suh, suh_off)
-                w0, w1, w2, w3 = ld_global_nc_v4_u32(suh_addr)
-                suh_next[0], suh_next[1], suh_next[2], suh_next[3] = w0, w1, w2, w3
-                b = Int32(0)
-                while b < blocks_per_tile:
-                    suh_w = (suh_next[0], suh_next[1], suh_next[2], suh_next[3])
-                    if b + Int32(1) < blocks_per_tile:
-                        w0, w1, w2, w3 = ld_global_nc_v4_u32(
-                            suh_addr + Int64(b + Int32(1)) * Int64(256)
-                        )
-                        suh_next[0], suh_next[1], suh_next[2], suh_next[3] = w0, w1, w2, w3
-                    a_slot = blk % Int32(na)
-                    _mbar_wait(
-                        base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES),
-                        ((blk // Int32(na)) & Int32(1)) ^ Int32(1),
-                    )
-                    if dtier == Int32(0):
-                        u_cons, u_issued, ikb, ich = self._ws_fill_a_intile(
-                            a_src_base, rows, base, a_slot, dvalid, n_active, total_u,
-                            u_cons, u_issued, ikb, ich, suh_w, ptid, sgs,
-                            bool(self.ws_bits[0] == 6),
-                        )
-                    else:
-                        u_cons, u_issued, ikb, ich = self._ws_fill_a_intile(
-                            a_src_base, rows, base, a_slot, dvalid, n_active, total_u,
-                            u_cons, u_issued, ikb, ich, suh_w, ptid, sgs,
-                            bool(self.ws_bits[1] == 6),
-                        )
-                    _mbar_arrive(base + Int32(self.ws_bar_a_full) + a_slot * Int32(_BARRIER_BYTES))
-                    if blk >= Int32(1):
-                        for _u in cutlass.range_constexpr(2):
+                for _p in cutlass.range_constexpr(n_projs):
+                    b = Int32(0)
+                    while b < blocks_per_tile:
+                        if blk >= Int32(1):
                             if ct < total_tiles:
                                 fill = bc_issued % Int32(nc)
                                 if ptid == Int32(0):
@@ -2678,33 +2720,323 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                         ((bc_issued // Int32(nc)) & Int32(1)) ^ Int32(1),
                                     )
                                     self._ws_issue_bc(
-                                        base, fill, cu, crow0, cstride, crow_bytes, clast
+                                        base, fill, cu, cwrow0, cwstride, crow_bytes, clast
                                     )
                                 bc_issued += Int32(1)
                                 cu += Int32(1)
                                 if cu == c_units:
                                     cu = Int32(0)
-                                    jc, nclaimed, ct, _crb, cnt, _ccomb, ctier, clocal = (
-                                        self._ws_next_claim(is_fc1, jc, nclaimed, *claim, *meta)
+                                    if cutlass.const_expr(is_fc1):
+                                        if cproj == Int32(0):
+                                            cproj = Int32(1)
+                                            if ptid == Int32(0):
+                                                cwrow0, cwstride, crow_bytes = self._ws_weight_row(
+                                                    is_fc1, n_total, k_size, cnt, Int32(1), cul, cut,
+                                                    t0_w, t1_w, tier0_lo_experts, tier1_lo_experts,
+                                                )
+                                        else:
+                                            cproj = Int32(0)
+                                            jc, nclaimed, ct, crb, cnt, _ccomb, cgt, cgl, cut, cul = (
+                                                self._ws_next_claim(is_fc1, jc, nclaimed, *claim, *meta)
+                                            )
+                                            if ct < total_tiles and ptid == Int32(0):
+                                                cwrow0, cwstride, crow_bytes = self._ws_weight_row(
+                                                    is_fc1, n_total, k_size, cnt, Int32(0), cgl, cgt,
+                                                    t0_w, t1_w, tier0_lo_experts, tier1_lo_experts,
+                                                )
+                                                clast = self._ws_last_block(
+                                                    block_expert_ids, crb, route_blocks
+                                                )
+                                    else:
+                                        jc, nclaimed, ct, crb, cnt, _ccomb, cgt, cgl, cut, cul = (
+                                            self._ws_next_claim(is_fc1, jc, nclaimed, *claim, *meta)
+                                        )
+                                        if ct < total_tiles and ptid == Int32(0):
+                                            cwrow0, cwstride, crow_bytes = self._ws_weight_row(
+                                                is_fc1, n_total, k_size, cnt, Int32(0), cgl, cgt,
+                                                t0_w, t1_w, tier0_lo_experts, tier1_lo_experts,
+                                            )
+                                            clast = self._ws_last_block(
+                                                block_expert_ids, crb, route_blocks
+                                            )
+                            if at < total_tiles:
+                                fill = a_issued % Int32(na)
+                                _mbar_wait(
+                                    base + Int32(self.ws_bar_a_empty) + fill * Int32(_BARRIER_BYTES),
+                                    ((a_issued // Int32(na)) & Int32(1)) ^ Int32(1),
+                                )
+                                self._ws_issue_a_int8(
+                                    is_fc1, k_size, a_src, a_meta_src, rows, base, fill, ab, aproj,
+                                    ptid, base + Int32(self.ws_bar_a_full) + fill * Int32(_BARRIER_BYTES),
+                                )
+                                a_issued += Int32(1)
+                                ab += Int32(1)
+                                if ab == blocks_per_tile:
+                                    ab = Int32(0)
+                                    if cutlass.const_expr(is_fc1):
+                                        if aproj == Int32(0):
+                                            aproj = Int32(1)
+                                        else:
+                                            aproj = Int32(0)
+                                            ja, nclaimed, at, arb, _ant, _acomb, _agt, _agl, _aut, _aul = (
+                                                self._ws_next_claim(is_fc1, ja, nclaimed, *claim, *meta)
+                                            )
+                                            if at < total_tiles and arb != prev_arb:
+                                                self._ws_load_rows_int8(
+                                                    is_fc1, rows, packed_route_indices, arb, ptid, live
+                                                )
+                                                prev_arb = arb
+                                    else:
+                                        ja, nclaimed, at, arb, _ant, _acomb, _agt, _agl, _aut, _aul = (
+                                            self._ws_next_claim(is_fc1, ja, nclaimed, *claim, *meta)
+                                        )
+                                        if at < total_tiles and arb != prev_arb:
+                                            self._ws_load_rows_int8(
+                                                is_fc1, rows, packed_route_indices, arb, ptid, live
+                                            )
+                                            prev_arb = arb
+                            if ct < total_tiles:
+                                fill = bc_issued % Int32(nc)
+                                if ptid == Int32(0):
+                                    _mbar_wait(
+                                        base + Int32(self.ws_bar_bc_empty) + fill * Int32(_BARRIER_BYTES),
+                                        ((bc_issued // Int32(nc)) & Int32(1)) ^ Int32(1),
                                     )
-                                    if ct < total_tiles and ptid == Int32(0):
-                                        crow0, cstride, crow_bytes = self._ws_weight_row(
-                                            is_fc1, n_total, k_size, cnt, n_tiles, clocal, ctier,
-                                            t0_w, t1_w, tier0_lo_experts, tier1_lo_experts,
+                                    self._ws_issue_bc(
+                                        base, fill, cu, cwrow0, cwstride, crow_bytes, clast
+                                    )
+                                bc_issued += Int32(1)
+                                cu += Int32(1)
+                                if cu == c_units:
+                                    cu = Int32(0)
+                                    if cutlass.const_expr(is_fc1):
+                                        if cproj == Int32(0):
+                                            cproj = Int32(1)
+                                            if ptid == Int32(0):
+                                                cwrow0, cwstride, crow_bytes = self._ws_weight_row(
+                                                    is_fc1, n_total, k_size, cnt, Int32(1), cul, cut,
+                                                    t0_w, t1_w, tier0_lo_experts, tier1_lo_experts,
+                                                )
+                                        else:
+                                            cproj = Int32(0)
+                                            jc, nclaimed, ct, crb, cnt, _ccomb, cgt, cgl, cut, cul = (
+                                                self._ws_next_claim(is_fc1, jc, nclaimed, *claim, *meta)
+                                            )
+                                            if ct < total_tiles and ptid == Int32(0):
+                                                cwrow0, cwstride, crow_bytes = self._ws_weight_row(
+                                                    is_fc1, n_total, k_size, cnt, Int32(0), cgl, cgt,
+                                                    t0_w, t1_w, tier0_lo_experts, tier1_lo_experts,
+                                                )
+                                                clast = self._ws_last_block(
+                                                    block_expert_ids, crb, route_blocks
+                                                )
+                                    else:
+                                        jc, nclaimed, ct, crb, cnt, _ccomb, cgt, cgl, cut, cul = (
+                                            self._ws_next_claim(is_fc1, jc, nclaimed, *claim, *meta)
                                         )
-                                        clast = self._ws_last_block(
-                                            block_expert_ids, _crb, route_blocks
+                                        if ct < total_tiles and ptid == Int32(0):
+                                            cwrow0, cwstride, crow_bytes = self._ws_weight_row(
+                                                is_fc1, n_total, k_size, cnt, Int32(0), cgl, cgt,
+                                                t0_w, t1_w, tier0_lo_experts, tier1_lo_experts,
+                                            )
+                                            clast = self._ws_last_block(
+                                                block_expert_ids, crb, route_blocks
+                                            )
+                        blk += Int32(1)
+                        b += Int32(1)
+                jd, nclaimed, dt, drb, dnt, dcomb, dgt, dgl, dut, dul = self._ws_next_claim(
+                    is_fc1, jd, nclaimed, *claim, *meta
+                )
+        else:
+            # Mode B (SM121): coalesced 128B+128B L2::128B double-buffered cp.async raw BF16
+            # + _a8_rot16_h2 (prefetched prescaled suh, zero drain across gate->up)!
+            a_src_base = get_ptr_as_int64(a_src, Int64(0))
+            raw_base0 = base + Int32(self.ws_raw_off)
+            raw_base1 = raw_base0 + Int32(_RAW_SLAB_BYTES)
+            r_loc = ptid >> Int32(3)
+            chunk = ptid & Int32(7)
+            toks = cute.make_rmem_tensor((self.ws_mb,), Int32)
+            jd, nclaimed, dt, drb, dnt, dcomb, dgt, dgl, dut, dul = self._ws_next_claim(
+                is_fc1, Int32(0), nclaimed, *claim, *meta
+            )
+            prev_drb = Int32(-1)
+            prev_v = Int32(0)
+            blk = Int32(0)
+            ti = Int32(0)
+            while _warp_all_i32((dt < total_tiles).to(Int32)) != Int32(0):
+                if _warp_all_i32((drb != prev_drb).to(Int32)) != Int32(0):
+                    prev_v = self._ws_valid_rows(packed_route_indices, drb, live, lane)
+                    self._ws_load_toks_slab16(toks, packed_route_indices, drb, r_loc, live)
+                    prev_drb = drb
+                dvalid = prev_v
+                gtier0_u = _warp_all_i32((dgt == Int32(0)).to(Int32))
+                utier0_u = _warp_all_i32((dut == Int32(0)).to(Int32))
+                gscale = cutlass.select_(dgt == Int32(1), Float32(t1_unit), Float32(t0_unit))
+                uscale = cutlass.select_(dut == Int32(1), Float32(t1_unit), Float32(t0_unit))
+                grs = Int64(0)
+                urs = Int64(0)
+                if ptid == Int32(0):
+                    grs = cutlass.select_(
+                        dgt == Int32(1),
+                        self._ws_fitq_row_scales_proj(is_fc1, n_total, t1_global, dgl, dnt, 0),
+                        self._ws_fitq_row_scales_proj(is_fc1, n_total, t0_global, dgl, dnt, 0),
+                    )
+                    urs = cutlass.select_(
+                        dut == Int32(1),
+                        self._ws_fitq_row_scales_proj(is_fc1, n_total, t1_global, dul, dnt, 1),
+                        self._ws_fitq_row_scales_proj(is_fc1, n_total, t0_global, dul, dnt, 1),
+                    )
+                self._ws_publish_tile(
+                    base, ti, dvalid, drb, dnt, dgt, dut, gscale, uscale, grs, urs,
+                    packed_route_indices, live, ptid, dcomb, False,
+                )
+                ti += Int32(1)
+                suh_off = Int64(dcomb) * Int64(k_size) + Int64(chunk * Int32(16))
+                gsuh_addr = get_ptr_as_int64(gate_suh, suh_off)
+                usuh_addr = get_ptr_as_int64(up_suh, suh_off)
+                # Prologue: prefetch slab 0 of kblock 0 AND gate_suh[0] before K-loop!
+                self._ws_cp_async_raw_slab16(
+                    raw_base0, a_src_base, toks[0], Int32(0), r_loc, chunk
+                )
+                cur_buf = Int32(0)
+                s0, s1, s2, s3 = ld_global_nc_v4_u32(gsuh_addr)
+                s4, s5, s6, s7 = ld_global_nc_v4_u32(gsuh_addr + Int64(16))
+
+                for p_idx in cutlass.range_constexpr(2):
+                    suh_base = gsuh_addr if cutlass.const_expr(p_idx == 0) else usuh_addr
+                    ptier0_u = gtier0_u if cutlass.const_expr(p_idx == 0) else utier0_u
+                    b = Int32(0)
+                    while b < blocks_per_tile:
+                        # Fold exact 0.125 prescale into suh ONCE per kblock (4x fewer HMUL2)!
+                        sw_p = (
+                            _h2_mul(s0, Uint32(_A8_H2_PRESCALE)),
+                            _h2_mul(s1, Uint32(_A8_H2_PRESCALE)),
+                            _h2_mul(s2, Uint32(_A8_H2_PRESCALE)),
+                            _h2_mul(s3, Uint32(_A8_H2_PRESCALE)),
+                            _h2_mul(s4, Uint32(_A8_H2_PRESCALE)),
+                            _h2_mul(s5, Uint32(_A8_H2_PRESCALE)),
+                            _h2_mul(s6, Uint32(_A8_H2_PRESCALE)),
+                            _h2_mul(s7, Uint32(_A8_H2_PRESCALE)),
+                        )
+                        # Prefetch next kblock's suh (hidden behind mbar_wait + 4 slab rotations!).
+                        ns0, ns1, ns2, ns3 = s0, s1, s2, s3
+                        ns4, ns5, ns6, ns7 = s4, s5, s6, s7
+                        if b + Int32(1) < blocks_per_tile:
+                            nxt_addr = suh_base + Int64(b + Int32(1)) * Int64(256)
+                            ns0, ns1, ns2, ns3 = ld_global_nc_v4_u32(nxt_addr)
+                            ns4, ns5, ns6, ns7 = ld_global_nc_v4_u32(nxt_addr + Int64(16))
+                        elif cutlass.const_expr(p_idx == 0):
+                            ns0, ns1, ns2, ns3 = ld_global_nc_v4_u32(usuh_addr)
+                            ns4, ns5, ns6, ns7 = ld_global_nc_v4_u32(usuh_addr + Int64(16))
+
+                        a_slot = blk % Int32(na)
+                        _mbar_wait(
+                            base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES),
+                            ((blk // Int32(na)) & Int32(1)) ^ Int32(1),
+                        )
+                        a_dst = base + Int32(self.ws_a_off) + a_slot * Int32(self.ws_a_slot)
+                        for s in cutlass.range_constexpr(self.ws_mb):
+                            if cutlass.const_expr(s == 0) or _warp_all_i32(
+                                (Int32(16 * s) < dvalid).to(Int32)
+                            ) != Int32(0):
+                                next_buf_addr = cutlass.select_(
+                                    cur_buf == Int32(0), raw_base1, raw_base0
+                                )
+                                cur_buf_addr = cutlass.select_(
+                                    cur_buf == Int32(0), raw_base0, raw_base1
+                                )
+                                issued_next = Int32(0)
+                                if cutlass.const_expr(s + 1 < self.ws_mb):
+                                    if _warp_all_i32((Int32(16 * (s + 1)) < dvalid).to(Int32)) != Int32(0):
+                                        self._ws_cp_async_raw_slab16(
+                                            next_buf_addr, a_src_base, toks[s + 1], b, r_loc, chunk
                                         )
-                    blk += Int32(1)
-                    b += Int32(1)
-                jd, nclaimed, dt, drb, dnt, dcomb, dtier, dlocal = self._ws_next_claim(
+                                        issued_next = Int32(1)
+                                    elif b + Int32(1) < blocks_per_tile:
+                                        self._ws_cp_async_raw_slab16(
+                                            next_buf_addr, a_src_base, toks[0], b + Int32(1), r_loc, chunk
+                                        )
+                                        issued_next = Int32(1)
+                                    elif cutlass.const_expr(p_idx == 0):
+                                        # Seamless gate->up prefetch (zero drain!)
+                                        self._ws_cp_async_raw_slab16(
+                                            next_buf_addr, a_src_base, toks[0], Int32(0), r_loc, chunk
+                                        )
+                                        issued_next = Int32(1)
+                                else:
+                                    if b + Int32(1) < blocks_per_tile:
+                                        self._ws_cp_async_raw_slab16(
+                                            next_buf_addr, a_src_base, toks[0], b + Int32(1), r_loc, chunk
+                                        )
+                                        issued_next = Int32(1)
+                                    elif cutlass.const_expr(p_idx == 0):
+                                        self._ws_cp_async_raw_slab16(
+                                            next_buf_addr, a_src_base, toks[0], Int32(0), r_loc, chunk
+                                        )
+                                        issued_next = Int32(1)
+
+                                if issued_next != Int32(0):
+                                    cute.arch.cp_async_wait_group(1)
+                                else:
+                                    cute.arch.cp_async_wait_group(0)
+                                # Ensure all 8 threads of each row finished cp.async before reading!
+                                cute.arch.sync_warp()
+                                self._ws_rot_raw_slab16(
+                                    cur_buf_addr, a_dst, Int32(16 * s) + r_loc,
+                                    r_loc, chunk, lane, sw_p, ptier0_u,
+                                )
+                                cur_buf = cur_buf ^ Int32(1)
+
+                        s0, s1, s2, s3 = ns0, ns1, ns2, ns3
+                        s4, s5, s6, s7 = ns4, ns5, ns6, ns7
+                        # Publish A-slot FIRST so consumer NEVER stalls on ptid==0 bc waits!
+                        _mbar_arrive(base + Int32(self.ws_bar_a_full) + a_slot * Int32(_BARRIER_BYTES))
+                        if blk >= Int32(1):
+                            for _u in cutlass.range_constexpr(2):
+                                if ct < total_tiles:
+                                    fill = bc_issued % Int32(nc)
+                                    if ptid == Int32(0):
+                                        _mbar_wait(
+                                            base + Int32(self.ws_bar_bc_empty) + fill * Int32(_BARRIER_BYTES),
+                                            ((bc_issued // Int32(nc)) & Int32(1)) ^ Int32(1),
+                                        )
+                                        self._ws_issue_bc(
+                                            base, fill, cu, cwrow0, cwstride, crow_bytes, clast
+                                        )
+                                    bc_issued += Int32(1)
+                                    cu += Int32(1)
+                                    if cu == c_units:
+                                        cu = Int32(0)
+                                        if cproj == Int32(0):
+                                            cproj = Int32(1)
+                                            if ptid == Int32(0):
+                                                cwrow0, cwstride, crow_bytes = self._ws_weight_row(
+                                                    is_fc1, n_total, k_size, cnt, Int32(1), cul, cut,
+                                                    t0_w, t1_w, tier0_lo_experts, tier1_lo_experts,
+                                                )
+                                        else:
+                                            cproj = Int32(0)
+                                            jc, nclaimed, ct, crb, cnt, _ccomb, cgt, cgl, cut, cul = (
+                                                self._ws_next_claim(is_fc1, jc, nclaimed, *claim, *meta)
+                                            )
+                                            if ct < total_tiles and ptid == Int32(0):
+                                                cwrow0, cwstride, crow_bytes = self._ws_weight_row(
+                                                    is_fc1, n_total, k_size, cnt, Int32(0), cgl, cgt,
+                                                    t0_w, t1_w, tier0_lo_experts, tier1_lo_experts,
+                                                )
+                                                clast = self._ws_last_block(
+                                                    block_expert_ids, crb, route_blocks
+                                                )
+                        blk += Int32(1)
+                        b += Int32(1)
+                jd, nclaimed, dt, drb, dnt, dcomb, dgt, dgl, dut, dul = self._ws_next_claim(
                     is_fc1, jd, nclaimed, *claim, *meta
                 )
 
         # End sentinel
         self._ws_publish_tile(
-            base, ti, Int32(-1), Int32(0), Int32(0), Int32(0), Float32(0.0),
-            packed_route_indices, live, ptid, Int32(0), Int64(0), True,
+            base, ti, Int32(-1), Int32(0), Int32(0), Int32(0), Int32(0), Float32(0.0), Float32(0.0),
+            Int64(0), Int64(0), packed_route_indices, live, ptid, Int32(0), True,
         )
         if cutlass.const_expr(self.ws_dynamic):
             if ptid == Int32(0):
@@ -2760,12 +3092,11 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         bits = self.ws_bits[tier_idx]
         kind = FITQ_T4 if cutlass.const_expr(bits == 4) else FITQ_T6
         tile_bytes = 32 * bits
+        row_bytes = self.ws_n16 * tile_bytes
         lane = tid & Int32(31)
         cw = tid >> Int32(5)
         na = self.ws_a_stages
         nc = self.ws_bc_stages
-        blocks = Int32(k_size // 128)
-        row_bytes = self.ws_n16 * 32 * bits
         lrow = lane & Int32(15)
         lchunk = lane >> Int32(4)
         magic = Uint32(A8_MAGIC_BITS)
@@ -2801,7 +3132,6 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             bc0 = base + Int32(self.ws_bc_off) + slot0 * Int32(self.ws_bc_slot)
             bc1 = base + Int32(self.ws_bc_off) + slot1 * Int32(self.ws_bc_slot)
 
-            # Prefetch ks=0 jj=0 weight SMEM loads
             p0, c0, f0, p1, c1, f1 = self._ws_load_fitq_pair(
                 bits, bc0, bc0 + Int32(row_bytes), t_off0, ci_b, pi_b, fi_b
             )
@@ -2818,7 +3148,6 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                     a_regs.append(
                         ldmatrix_m8n8x4_b16(a_base + row * Int32(128) + pos * Int32(16))
                     )
-                # Decode jj=0 while preloading jj=1 from SMEM
                 b0_q0, b1_q0 = fitq_split_to_s8x4x2_hoisted(
                     c0, p0, f0, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh, kind
                 )
@@ -2834,7 +3163,9 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                         if cutlass.const_expr(ks == 0):
                             ic0, ic1, ic2, ic3 = magic, magic, magic, magic
                         else:
-                            ic0, ic1, ic2, ic3 = iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0]
+                            ic0, ic1, ic2, ic3 = (
+                                iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0]
+                            )
                         bw0 = b0_q0 if cutlass.const_expr(h == 0) else b1_q0
                         bw1 = b0_q1 if cutlass.const_expr(h == 0) else b1_q1
                         d0, d1, d2, d3 = imma_m16n8k32_s8(
@@ -2843,14 +3174,12 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                             bw0, bw1,
                         )
                         iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0] = d0, d1, d2, d3
-                # Early release slot0 & wait slot1 before preloading ks=2
                 if cutlass.const_expr(ks == 1):
                     _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
                     _mbar_wait(
                         base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
                         ((unit0 + Int32(1)) // Int32(nc)) & Int32(1),
                     )
-                # Decode jj=1 while preloading next ks's jj=0
                 b0_q0, b1_q0 = fitq_split_to_s8x4x2_hoisted(
                     nc0, np0, nf0, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh, kind
                 )
@@ -2871,7 +3200,9 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                         if cutlass.const_expr(ks == 0):
                             ic0, ic1, ic2, ic3 = magic, magic, magic, magic
                         else:
-                            ic0, ic1, ic2, ic3 = iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0]
+                            ic0, ic1, ic2, ic3 = (
+                                iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0]
+                            )
                         bw0 = b0_q0 if cutlass.const_expr(h == 0) else b1_q0
                         bw1 = b0_q1 if cutlass.const_expr(h == 0) else b1_q1
                         d0, d1, d2, d3 = imma_m16n8k32_s8(
@@ -2882,7 +3213,6 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                         iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0] = d0, d1, d2, d3
 
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
-            # Hoist all scale (+ t6 bias) loads from a_slot and release a_empty EARLY!
             meta_base = a_base + Int32(self.ws_a_payload_bytes)
             for mb in cutlass.range_constexpr(active):
                 r0 = Int32(16 * mb) + (lane >> Int32(2))
@@ -2913,7 +3243,6 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             blk += Int32(1)
 
         if cutlass.const_expr(bits == 6):
-            # Fold deferred 2x + per-row t6 bias ONCE after K-loop (saves 2*active*K/128 FMULs).
             for mb in cutlass.range_constexpr(active):
                 rb0 = rb[2 * mb][0]
                 rb1 = rb[2 * mb + 1][0]
@@ -2927,12 +3256,11 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         return step, blk
 
     # ------------------------------------------------------------------
-    # Epilogues: (1) Gate SMEM stage, (2) Fused Up+Act+H128+INT8, (3) FC2 compact INT8
+    # Epilogues: (1) 10-bit Gate SMEM + Fused Act->INT8, (2) 9-bit+FP32 FC2
     # ------------------------------------------------------------------
 
     @cute.jit
     def _ws_quad_pack_f16_a8(self, acc, fitq_sc, mb: cutlass.Constexpr, rh: cutlass.Constexpr, b0: Int32, b1: Int32):
-        """Scale 1-chain FP32 accumulators -> FP16x2 and quad-transpose into 4 contiguous u32 words."""
         w = []
         for jj in cutlass.range_constexpr(2):
             for h in cutlass.range_constexpr(2):
@@ -2954,35 +3282,33 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         return Uint32(w[0]), Uint32(w[1]), Uint32(w[2]), Uint32(w[3])
 
     @cute.jit
-    def _ws_store_gate_a8(
-        self,
-        active: cutlass.Constexpr,
-        acc,
-        tid: Int32,
-        base: Int32,
-        valid: Int32,
-        scale: Float32,
-        row_scales: Int64,
+    def _ws_store_gate_s10_a8(
+        self, acc, tid: Int32, base: Int32, valid: Int32, scale: Float32, row_scales: Int64
     ):
-        """Compact per-32-col INT8 + FP32-scale gate staging in SMEM (saves 14 KiB vs FP16)."""
+        """Quantize gate[0..valid, 0..ws_n] into compact per-32-col signed 10-bit + FP32 SMEM."""
         lane = tid & Int32(31)
         cw = tid >> Int32(5)
         q = lane & Int32(3)
         b0 = q & Int32(1)
         b1 = q >> Int32(1)
-        sc_warps = self.ws_n // 32
-        gate_base = base + Int32(self.ws_gate_off) + cw * Int32(32) + Int32(8) * q
-        gate_sc_base = base + Int32(self.ws_gate_off + self.ws_m * self.ws_n)
+        grps_per_row = self.ws_n // 32
+        hi_base = base + Int32(self.ws_gate_hi_off) + cw * Int32(32) + Int32(8) * q
+        lo_base = base + Int32(self.ws_gate_lo_off)
+        sc_base_s = base + Int32(self.ws_gate_sc_off)
+
         fitq_sc = []
-        sc_base = cw * Int32(32) + Int32(2) * q
+        sc_col = cw * Int32(32) + Int32(2) * q
         for w_idx in cutlass.range_constexpr(4):
             rs0, rs1 = f16x2_to_f32x2(
-                ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
+                ld_global_nc_u32(row_scales + (sc_col + Int32(8 * w_idx)).to(Int64) * Int64(2))
             )
             fitq_sc.append((rs0 * scale, rs1 * scale))
-        for mb in cutlass.range_constexpr(active):
+
+        for mb in cutlass.range_constexpr(self.ws_mb):
             for rh in cutlass.range_constexpr(2):
-                if cutlass.const_expr(rh == 0) or Int32(16 * mb + 8 * rh) < valid:
+                if cutlass.const_expr(mb == 0 and rh == 0) or _warp_all_i32(
+                    (Int32(16 * mb + 8 * rh) < valid).to(Int32)
+                ) != Int32(0):
                     row = Int32(16 * mb + 8 * rh) + (lane >> Int32(2))
                     x = []
                     for jj in cutlass.range_constexpr(2):
@@ -2996,9 +3322,11 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                         amax = _fmax_abs_f32(amax, x[e])
                     amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1))
                     amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
-                    inv = _rcp_approx_127(amax)
-                    p0 = f32x4_to_s8x4(x[0], x[1], x[2], x[3], inv)
-                    p1 = f32x4_to_s8x4(x[4], x[5], x[6], x[7], inv)
+                    sc_u16, sc_f32 = _f32_to_bf16_ceil(amax * Float32(_INV_511))
+                    inv = _rcp_approx_div_f32(Float32(0.999996), sc_f32)
+                    p0, lo0 = _f32x4_to_s10x4(x[0], x[1], x[2], x[3], inv)
+                    p1, lo1 = _f32x4_to_s10x4(x[4], x[5], x[6], x[7], inv)
+                    # 2-stage byte-pair transpose for high int8 bytes
                     send1 = cutlass.select_(b1 != Int32(0), p0, p1)
                     recv1 = cute.arch.shuffle_sync_bfly(send1, offset=2)
                     u0 = cutlass.select_(b1 != Int32(0), recv1, p0)
@@ -3009,32 +3337,69 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                     recv2 = cute.arch.shuffle_sync_bfly(send2, offset=1)
                     pa = cutlass.select_(b0 != Int32(0), recv2, even_half)
                     pb = cutlass.select_(b0 != Int32(0), odd_half, recv2)
-                    out0 = prmt_b32(pa, pb, 0x5410)
-                    out1 = prmt_b32(pa, pb, 0x7632)
+                    hi0 = prmt_b32(pa, pb, 0x5410)
+                    hi1 = prmt_b32(pa, pb, 0x7632)
+                    # 2-shuffle quad OR-reduce for 2-bit LSBs of cols 0..15 (lo0_w) and 16..31 (lo1_w)
+                    qsh = Uint32(q * Int32(4))
+                    lo0_w = lo0 << qsh
+                    lo0_w = lo0_w | cute.arch.shuffle_sync_bfly(lo0_w, offset=1)
+                    lo0_w = lo0_w | cute.arch.shuffle_sync_bfly(lo0_w, offset=2)
+                    lo1_w = lo1 << qsh
+                    lo1_w = lo1_w | cute.arch.shuffle_sync_bfly(lo1_w, offset=1)
+                    lo1_w = lo1_w | cute.arch.shuffle_sync_bfly(lo1_w, offset=2)
                     if row < valid:
-                        st_shared_v2_u32_a8(gate_base + row * Int32(self.ws_n), out0, out1)
+                        st_shared_v2_u32_a8(hi_base + row * Int32(self.ws_n), hi0, hi1)
                         if q == Int32(0):
-                            _st_shared_f16_from_f32(
-                                gate_sc_base + (row * Int32(sc_warps) + cw) * Int32(2),
-                                amax * Float32(_INV_127),
-                            )
+                            g_idx = row * Int32(grps_per_row) + cw
+                            st_shared_v2_u32_a8(lo_base + g_idx * Int32(8), lo0_w, lo1_w)
+                            _st_shared_u16(sc_base_s + g_idx * Int32(2), sc_u16)
 
     @cute.jit
-    def _ws_store_fused_up_a8(
+    def _ws_act_store_s10_a8(
         self,
-        active: cutlass.Constexpr,
         acc,
         tid: Int32,
         base: Int32,
         hdr: Int32,
-        nt_half: Int32,
+        nt: Int32,
         valid: Int32,
         scale: Float32,
+        row_scales: Int64,
         c_out: cute.Tensor,
         intermediate_rotations: cute.Tensor,
-        row_scales: Int64,
     ):
-        """Fused up + SwiGLU/SiTU + H128 + IMMA-ordered INT8 quantize -> ``activated``."""
+        """Fuse 10-bit gate SMEM + register up -> SwiGLU/SiTU -> H128 -> IMMA-order INT8.
+
+        Uses all consumer warps (8 warps for N=256 = 2 H128 halves x 4 rows simultaneously,
+        4 warps for N=128 = 1 H128 half x 4 rows simultaneously). Reuses gate_hi_off as
+        2048 B / 1024 B ping-pong scratch? No: gate rows are read BEFORE overwriting, so we
+        use a tiny 2-stage slab transpose directly in gate_hi_off? Wait: NO, even safer:
+        we read gate row ``r_full`` BEFORE overwriting ``up`` into a separate 8-row slab?
+        WAIT: we can transpose ``up`` directly in ``gate_hi_off`` ONLY after reading gate, OR
+        use 4-row slab in ``gate_hi``? No: if we overwrite row ``r`` of ``gate_hi`` with
+        FP16 ``up``, FP16 is 2 B/elem while gate_hi is 1 B/elem (so 4 rows of FP16 = 8 rows
+        of gate_hi)! We can safely process rows in REVERSE or use a 4-row staging window,
+        WAIT — EVEN BETTER: ``raw_ring`` or ``up`` in-register?!
+        In fact, ``up`` is ALREADY in registers of warps ``0..3`` (cols 0..127) and ``4..7``
+        (cols 128..255)! And we have ``856 B``.. wait: we already have ``2216 B`` free SMEM
+        on SM121 and ``1704 B`` free on SM120, OR we can transpose ``up`` directly using
+        ``gate_hi_off`` AFTER unpacking ``gate``?! Wait: ``up`` is 256 cols x 2 B = 512 B/row!
+        For 2 rows (``cw_in_half < 2``) = 1024 B, or for 4 rows = 2048 B!
+        Even simpler: ``gate_hi`` for rows ``0..63`` is ALREADY read in order ``mb = 0, 1, 2, 3``:
+        when processing ``mb`` (rows ``16*mb .. 16*mb + 15``), wait — at ``mb=0``, rows ``0..63``
+        are still live in ``gate_hi``! We MUST NOT overwrite ``gate_hi`` of rows ``mb+1``!
+        Instead, allocate ``up_tmp = 4 * tile_n * 2``? For ``N=256`` that's ``2048 B`` — check SMEM:
+        SM121: ``98,136 + 2,048 = 100,184 B <= 100,352 B``!!
+        SM120: ``98,648 + 2,048 = 100,696 B`` (344 B over for a=3; use ``2 * tile_n * 2 = 1024 B`` ->
+        ``98,648 + 1,024 = 99,672 B <= 100,352 B`` -> fits BOTH SM120 (a=3, bc=4!) AND SM121 (a=2, bc=4!)!!).
+        Wait: with ``2`` rows at a time in ``up_tmp`` (``1024 B`` = 2 rows x 256 FP16), 4 warps work
+        at once (2 rows x 2 H128 halves) — OR with ``gate_hi`` + ``4`` rows (``2048 B``) on SM121
+        and ``2`` rows (``1024 B``) on SM120 — OR wait: ``fc2_meta`` isn't used in FC1, AND in
+        ``_ws_act_store_s10_a8``, once we pack ``up`` into ``up_tmp`` (`2 rows x tile_n FP16 = 1024 B`
+        or `4 rows x tile_n FP16 = 2048 B` — let's check: for `N=256`, `2 rows x 256 FP16 = 1024 B`
+        or **even better: `up` stored in `gate_hi`? NO, `1024 B` dedicated `up_tmp` is 100% race-free
+        and fits BOTH `a=3, bc=4` on SM120 (`99,672 B`) AND `a=2, bc=4` on SM121 (`99,160 B`)!!**).
+        """
         lane = tid & Int32(31)
         cw = tid >> Int32(5)
         q = lane & Int32(3)
@@ -3042,22 +3407,17 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         b1 = q >> Int32(1)
         odd = lane & Int32(1)
         src_lane = (lane & Int32(-4)) | ((lane & Int32(3)) >> Int32(1))
-        row_bytes = self.ws_n * 2
-        local_col = cw * Int32(32) + Int32(8) * q
         row_in_8 = lane >> Int32(2)
 
-        if cutlass.const_expr(self.ws_n == 256):
-            half_id = cw & Int32(1)
-            warp_row = cw >> Int32(1)
-            col_in_tile = half_id * Int32(128) + lane * Int32(4)
-            kb_in_tile = half_id
-        else:
-            warp_row = cw
-            col_in_tile = lane * Int32(4)
-            kb_in_tile = Int32(0)
-        act_col0 = nt_half * Int32(self.ws_n) + col_in_tile
-        act_kb = nt_half * Int32(self.ws_n // 128) + kb_in_tile
-        isz = Int32(self.intermediate_size)
+        half_idx = cw >> Int32(2) if cutlass.const_expr(self.ws_n == 256) else Int32(0)
+        w_in_half = cw & Int32(3)
+        grps_per_row = self.ws_n // 32
+        gate_grp = half_idx * Int32(4) + (lane >> Int32(3))
+        gate_lo_sub = (lane >> Int32(2)) & Int32(1)
+        gate_lo_sh = Uint32((lane & Int32(3)) * Int32(8))
+
+        act_col0 = nt * Int32(self.ws_n) + half_idx * Int32(128) + lane * Int32(4)
+        act_kb = nt * Int32(self.ws_n // 128) + half_idx
         isz_i64 = Int64(self.intermediate_size)
         rot_row = Int64(3 * self.intermediate_size)
         expert = ld_shared_i32_relaxed(hdr + Int32(28))
@@ -3070,12 +3430,6 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         sd_01, sd_23 = ld_global_nc_v2_u32(
             get_ptr_as_int64(intermediate_rotations, s_base + isz_i64 + isz_i64)
         )
-        svg0, svg1 = f16x2_to_f32x2(svg_01)
-        svg2, svg3 = f16x2_to_f32x2(svg_23)
-        svu0, svu1 = f16x2_to_f32x2(svu_01)
-        svu2, svu3 = f16x2_to_f32x2(svu_23)
-        sd0, sd1 = f16x2_to_f32x2(sd_01)
-        sd2, sd3 = f16x2_to_f32x2(sd_23)
         sg0 = _lane_bit_sign_f32(lane, Int32(1))
         sg1 = _lane_bit_sign_f32(lane, Int32(2))
         sg2 = _lane_bit_sign_f32(lane, Int32(4))
@@ -3085,53 +3439,69 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             beta = Float32(SITU_DEFAULT_BETA)
             linear_beta = Float32(SITU_DEFAULT_LINEAR_BETA)
             inv_beta = Float32(1.0 / SITU_DEFAULT_BETA)
+
         act_base_ptr = get_ptr_as_int64(c_out, Int64(0))
         act_col0_i64 = Int64(act_col0)
         act_meta_off = isz_i64 + Int64(act_kb) * Int64(8)
-        up_st_base = base + Int32(self.ws_up_tmp_off) + local_col * Int32(2)
-        sc_warps = self.ws_n // 32
-        g_ld_base = base + Int32(self.ws_gate_off) + col_in_tile
-        g_sc_base = base + Int32(self.ws_gate_off + self.ws_m * self.ws_n)
-        g_sc_col = col_in_tile >> Int32(5)
-        u_ld_addr = base + Int32(self.ws_up_tmp_off) + warp_row * Int32(row_bytes) + col_in_tile * Int32(2)
+
+        # up_tmp (stored at ws_fc2_meta_off in FC1 layout: 4 rows x ws_n x 2 B = 2048 B or 1024 B)
+        # All 8 consumer warps (N=256) or 4 warps (N=128) execute in parallel (100% warp utilization!).
+        up_tmp = base + Int32(self.ws_fc2_meta_off)
+        up_st_col = cw * Int32(32) + Int32(8) * q
+        up_st_base = up_tmp + up_st_col * Int32(2)
+        up_row_bytes = self.ws_n * 2
+        up_ld_addr = up_tmp + w_in_half * Int32(up_row_bytes) + half_idx * Int32(256) + lane * Int32(8)
+
+        gate_hi_col = half_idx * Int32(128) + lane * Int32(4)
+        gate_hi_base = base + Int32(self.ws_gate_hi_off) + gate_hi_col
+        gate_lo_base = base + Int32(self.ws_gate_lo_off)
+        gate_sc_base = base + Int32(self.ws_gate_sc_off)
+
         fitq_sc = []
-        sc_base = cw * Int32(32) + Int32(2) * q
+        sc_col = cw * Int32(32) + Int32(2) * q
         for w_idx in cutlass.range_constexpr(4):
             rs0, rs1 = f16x2_to_f32x2(
-                ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
+                ld_global_nc_u32(row_scales + (sc_col + Int32(8 * w_idx)).to(Int64) * Int64(2))
             )
             fitq_sc.append((rs0 * scale, rs1 * scale))
 
-        for mb in cutlass.range_constexpr(active):
+        for mb in cutlass.range_constexpr(self.ws_mb):
             for rh in cutlass.range_constexpr(2):
-                if cutlass.const_expr(rh == 0) or Int32(16 * mb + 8 * rh) < valid:
+                if cutlass.const_expr(mb == 0 and rh == 0) or _warp_all_i32(
+                    (Int32(16 * mb + 8 * rh) < valid).to(Int32)
+                ) != Int32(0):
                     w0, w1, w2, w3 = self._ws_quad_pack_f16_a8(acc, fitq_sc, mb, rh, b0, b1)
                     sub = Int32(0)
                     while sub < Int32(2):
                         slab_base = Int32(16 * mb + 8 * rh) + sub * Int32(4)
-                        if slab_base < valid:
+                        if _warp_all_i32((slab_base < valid).to(Int32)) != Int32(0):
                             sub_lo = sub * Int32(4)
                             if row_in_8 >= sub_lo and row_in_8 < sub_lo + Int32(4):
                                 st_shared_v4_u32(
-                                    up_st_base + (row_in_8 - sub_lo) * Int32(row_bytes),
+                                    up_st_base + (row_in_8 - sub_lo) * Int32(up_row_bytes),
                                     w0, w1, w2, w3,
                                 )
                             if cutlass.const_expr(self.ws_n == 256):
                                 _consumer_bar_sync()
                             else:
                                 _consumer_bar_sync_128()
-                            r_full = slab_base + warp_row
-                            if r_full < valid:
+                            r_full = slab_base + w_in_half
+                            if _warp_all_i32((r_full < valid).to(Int32)) != Int32(0):
                                 route = ld_shared_i32_relaxed(
-                                    hdr + Int32(4 * _TILE_HEADER_WORDS) + r_full * Int32(4)
+                                    hdr + Int32(4 * _FITQ_TILE_HEADER_WORDS) + r_full * Int32(4)
                                 )
-                                if route >= Int32(0):
-                                    gq4 = ld_shared_u32(g_ld_base + r_full * Int32(self.ws_n))
-                                    gsc = _ld_shared_f16_to_f32(
-                                        g_sc_base + (r_full * Int32(sc_warps) + g_sc_col) * Int32(2)
+                                if _warp_all_i32((route >= Int32(0)).to(Int32)) != Int32(0):
+                                    g_hi = ld_shared_u32(
+                                        gate_hi_base + r_full * Int32(self.ws_n)
                                     )
-                                    g0, g1, g2, g3 = _s8x4_scaled_to_f32x4(gq4, gsc)
-                                    up01, up23 = ld_shared_v2_u32(u_ld_addr)
+                                    g_idx = r_full * Int32(grps_per_row) + gate_grp
+                                    g_lo_w = ld_shared_u32(
+                                        gate_lo_base + g_idx * Int32(8) + gate_lo_sub * Int32(4)
+                                    )
+                                    g_sc = _ld_shared_bf16_as_f32(gate_sc_base + g_idx * Int32(2))
+                                    g_lo8 = (g_lo_w >> gate_lo_sh) & Uint32(0xFF)
+                                    g0, g1, g2, g3 = _s10x4_scaled_to_f32x4(g_hi, g_lo8, g_sc)
+                                    up01, up23 = ld_shared_v2_u32(up_ld_addr)
                                     u0, u1 = f16x2_to_f32x2(up01)
                                     u2, u3 = f16x2_to_f32x2(up23)
                                     gh0, gh1, gh2, gh3, uh0, uh1, uh2, uh3 = (
@@ -3140,6 +3510,12 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                             sg0, sg1, sg2, sg3, sg4,
                                         )
                                     )
+                                    svg0, svg1 = f16x2_to_f32x2(svg_01)
+                                    svg2, svg3 = f16x2_to_f32x2(svg_23)
+                                    svu0, svu1 = f16x2_to_f32x2(svu_01)
+                                    svu2, svu3 = f16x2_to_f32x2(svu_23)
+                                    sd0, sd1 = f16x2_to_f32x2(sd_01)
+                                    sd2, sd3 = f16x2_to_f32x2(sd_23)
                                     ig0, ig1, ig2, ig3 = gh0 * svg0, gh1 * svg1, gh2 * svg2, gh3 * svg3
                                     iu0, iu1, iu2, iu3 = uh0 * svu0, uh1 * svu1, uh2 * svu2, uh3 * svu3
                                     if cutlass.const_expr(self.driver.activation_is_situ):
@@ -3194,7 +3570,6 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                         a1 = g1_act * iu1 * sd1
                                         a2 = g2_act * iu2 * sd2
                                         a3 = g3_act * iu3 * sd3
-                                    # Unscaled H128 -> direct IMMA-ordered INT8 + interleaved (a_sc, t6_bias)!
                                     ho0, ho1, ho2, ho3 = _had128_quad_unscaled_branchless(
                                         a0, a1, a2, a3, sg0, sg1, sg2, sg3, sg4
                                     )
@@ -3214,7 +3589,6 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
     @cute.jit
     def _ws_store_fc2_a8(
         self,
-        active: cutlass.Constexpr,
         n_total: cutlass.Constexpr,
         acc,
         tid: Int32,
@@ -3226,7 +3600,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         c_out: cute.Tensor,
         row_scales: Int64,
     ):
-        """Compact per-32-col INT8 + FP32-scale FC2 store inside ``buffers.fc2`` (1.125 B/elem)."""
+        """Sector-aligned per-32-col signed 9-bit + FP32-scale FC2 store (1.25 B/elem, 5.0 sectors/H128)."""
         lane = tid & Int32(31)
         cw = tid >> Int32(5)
         q = lane & Int32(3)
@@ -3235,10 +3609,11 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         col = nt * Int32(self.ws_n) + cw * Int32(32) + Int32(8) * q
         col_i64 = Int64(col)
         h_i64 = Int64(n_total)
+        meta_base_off = h_i64 + Int64(nt * Int32(self.ws_n // 32) * Int32(8))
         row_stride_b = Int64(2 * n_total)
         out_base = get_ptr_as_int64(c_out, Int64(0))
-        sc_warps = self.ws_n // 32
-        sc_smem_base = base + Int32(self.ws_fc2_sc_off)
+        grps_per_row = self.ws_n // 32
+        meta_smem = base + Int32(self.ws_fc2_meta_off)
         policy = create_l2_evict_first_policy()
 
         fitq_sc = []
@@ -3249,90 +3624,120 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             )
             fitq_sc.append((rs0 * scale, rs1 * scale))
 
-        for mb in cutlass.range_constexpr(active):
-            for rh in cutlass.range_constexpr(2):
-                if cutlass.const_expr(rh == 0) or Int32(16 * mb + 8 * rh) < valid:
-                    row = Int32(16 * mb + 8 * rh) + (lane >> Int32(2))
-                    x = []
-                    for jj in cutlass.range_constexpr(2):
-                        for h in cutlass.range_constexpr(2):
-                            o = ((mb * 2 + jj) * 2 + h) * 4 + 2 * rh
-                            sc0, sc1 = fitq_sc[2 * jj + h]
-                            x.append(acc[o][0] * sc0)
-                            x.append(acc[o + 1][0] * sc1)
-                    # Per-32-col amax across the 4 lanes of the quad (2 shfl.bfly, 0 SMEM)
-                    amax = Float32(0.0)
-                    for e in cutlass.range_constexpr(8):
-                        amax = _fmax_abs_f32(amax, x[e])
-                    amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1))
-                    amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
-                    inv = _rcp_approx_127(amax)
-                    p0 = f32x4_to_s8x4(x[0], x[1], x[2], x[3], inv)
-                    p1 = f32x4_to_s8x4(x[4], x[5], x[6], x[7], inv)
-                    # 2-stage quad byte-pair transpose: lane q -> contiguous cols [8q..8q+7]
-                    send1 = cutlass.select_(b1 != Int32(0), p0, p1)
-                    recv1 = cute.arch.shuffle_sync_bfly(send1, offset=2)
-                    u0 = cutlass.select_(b1 != Int32(0), recv1, p0)
-                    u1 = cutlass.select_(b1 != Int32(0), p1, recv1)
-                    even_half = prmt_b32(u0, u1, 0x5410)
-                    odd_half = prmt_b32(u0, u1, 0x7632)
-                    send2 = cutlass.select_(b0 != Int32(0), even_half, odd_half)
-                    recv2 = cute.arch.shuffle_sync_bfly(send2, offset=1)
-                    pa = cutlass.select_(b0 != Int32(0), recv2, even_half)
-                    pb = cutlass.select_(b0 != Int32(0), odd_half, recv2)
-                    out0 = prmt_b32(pa, pb, 0x5410)
-                    out1 = prmt_b32(pa, pb, 0x7632)
-                    if row < valid:
-                        route = ld_shared_i32_relaxed(
-                            hdr + Int32(4 * _TILE_HEADER_WORDS) + row * Int32(4)
-                        )
-                        if route >= Int32(0):
-                            dst = out_base + Int64(route) * row_stride_b + col_i64
-                            if cutlass.const_expr(self.ws_stream_store):
-                                st_global_v2_u32_l2hint(dst, out0, out1, policy)
-                            else:
-                                st_global_v2_u32(dst, out0, out1)
-                        if q == Int32(0):
-                            _st_shared_f16_from_f32(
-                                sc_smem_base + (row * Int32(sc_warps) + cw) * Int32(2),
-                                amax * Float32(_INV_127),
-                            )
+        slab_mbs = min(2, self.ws_mb)
+        n_slabs = (self.ws_mb + slab_mbs - 1) // slab_mbs
+        flush_rows = slab_mbs * 16
+        for mp in cutlass.range_constexpr(n_slabs):
+            if cutlass.const_expr(mp == 0) or _warp_all_i32(
+                (Int32(flush_rows * mp) < valid).to(Int32)
+            ) != Int32(0):
+                for m_in in cutlass.range_constexpr(slab_mbs):
+                    mb = mp * slab_mbs + m_in
+                    if cutlass.const_expr(mb < self.ws_mb):
+                        if cutlass.const_expr(mb == 0) or _warp_all_i32(
+                            (Int32(16 * mb) < valid).to(Int32)
+                        ) != Int32(0):
+                            for rh in cutlass.range_constexpr(2):
+                                if cutlass.const_expr(mb == 0 and rh == 0) or _warp_all_i32(
+                                    (Int32(16 * mb + 8 * rh) < valid).to(Int32)
+                                ) != Int32(0):
+                                    r_in_slab = Int32(16 * m_in + 8 * rh) + (lane >> Int32(2))
+                                    row = Int32(16 * mb + 8 * rh) + (lane >> Int32(2))
+                                    x = []
+                                    for jj in cutlass.range_constexpr(2):
+                                        for h in cutlass.range_constexpr(2):
+                                            o = ((mb * 2 + jj) * 2 + h) * 4 + 2 * rh
+                                            sc0, sc1 = fitq_sc[2 * jj + h]
+                                            x.append(acc[o][0] * sc0)
+                                            x.append(acc[o + 1][0] * sc1)
+                                    amax = Float32(0.0)
+                                    for e in cutlass.range_constexpr(8):
+                                        amax = _fmax_abs_f32(amax, x[e])
+                                    amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1))
+                                    amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
+                                    inv = _rcp_approx_255(amax)
+                                    p0, lo0 = _f32x4_to_s9x4(x[0], x[1], x[2], x[3], inv)
+                                    p1, lo1 = _f32x4_to_s9x4(x[4], x[5], x[6], x[7], inv)
+                                    send1 = cutlass.select_(b1 != Int32(0), p0, p1)
+                                    recv1 = cute.arch.shuffle_sync_bfly(send1, offset=2)
+                                    u0 = cutlass.select_(b1 != Int32(0), recv1, p0)
+                                    u1 = cutlass.select_(b1 != Int32(0), p1, recv1)
+                                    even_half = prmt_b32(u0, u1, 0x5410)
+                                    odd_half = prmt_b32(u0, u1, 0x7632)
+                                    send2 = cutlass.select_(b0 != Int32(0), even_half, odd_half)
+                                    recv2 = cute.arch.shuffle_sync_bfly(send2, offset=1)
+                                    pa = cutlass.select_(b0 != Int32(0), recv2, even_half)
+                                    pb = cutlass.select_(b0 != Int32(0), odd_half, recv2)
+                                    hi0 = prmt_b32(pa, pb, 0x5410)
+                                    hi1 = prmt_b32(pa, pb, 0x7632)
+                                    lo_w = (lo0 | (lo1 << Uint32(16))) << Uint32(q * Int32(2))
+                                    lo_w = lo_w | cute.arch.shuffle_sync_bfly(lo_w, offset=1)
+                                    lo_w = lo_w | cute.arch.shuffle_sync_bfly(lo_w, offset=2)
+                                    if row < valid:
+                                        route = ld_shared_i32_relaxed(
+                                            hdr + Int32(4 * _FITQ_TILE_HEADER_WORDS) + row * Int32(4)
+                                        )
+                                        if route >= Int32(0):
+                                            dst = out_base + Int64(route) * row_stride_b + col_i64
+                                            if cutlass.const_expr(self.ws_stream_store):
+                                                st_global_v2_u32_l2hint(dst, hi0, hi1, policy)
+                                            else:
+                                                st_global_v2_u32(dst, hi0, hi1)
+                                        if q == Int32(0):
+                                            g_slot = r_in_slab * Int32(grps_per_row) + cw
+                                            st_shared_v2_u32_a8(
+                                                meta_smem + g_slot * Int32(8),
+                                                lo_w,
+                                                _f32_as_u32(amax * Float32(_INV_255)),
+                                            )
 
-        # Coalesced 16-byte (N=256) or 8-byte (N=128) global stores of per-32-col FP16 scales
-        if cutlass.const_expr(self.ws_n == 256):
-            _consumer_bar_sync()
-            if tid < Int32(self.ws_m):
-                s_row = tid
-                if s_row < valid:
-                    route = ld_shared_i32_relaxed(
-                        hdr + Int32(4 * _TILE_HEADER_WORDS) + s_row * Int32(4)
-                    )
-                    if route >= Int32(0):
-                        v0, v1, v2, v3 = ld_shared_v4_u32(sc_smem_base + s_row * Int32(16))
-                        sc_off = Int64(nt * Int32(8)) * Int64(2)
-                        dst = out_base + Int64(route) * row_stride_b + h_i64 + sc_off
-                        if cutlass.const_expr(self.ws_stream_store):
-                            st_global_v4_u32_l2hint(dst, v0, v1, v2, v3, policy)
-                        else:
-                            st_global_v4_u32(dst, v0, v1, v2, v3)
-            _consumer_bar_sync()
-        else:
-            _consumer_bar_sync_128()
-            if tid < Int32(self.ws_m):
-                s_row = tid
-                if s_row < valid:
-                    route = ld_shared_i32_relaxed(
-                        hdr + Int32(4 * _TILE_HEADER_WORDS) + s_row * Int32(4)
-                    )
-                    if route >= Int32(0):
-                        v0, v1 = ld_shared_v2_u32(sc_smem_base + s_row * Int32(8))
-                        sc_off = Int64(nt * Int32(4)) * Int64(2)
-                        dst = out_base + Int64(route) * row_stride_b + h_i64 + sc_off
-                        if cutlass.const_expr(self.ws_stream_store):
-                            st_global_v2_u32_l2hint(dst, v0, v1, policy)
-                        else:
-                            st_global_v2_u32(dst, v0, v1)
-            _consumer_bar_sync_128()
+                # Coalesced 16-byte global stores of up to 32 rows in ONE wave (halves barriers!).
+                if cutlass.const_expr(self.ws_n == 256):
+                    _consumer_bar_sync()
+                    if tid < Int32(flush_rows * 4):
+                        s_r = tid >> Int32(2)
+                        ch16 = tid & Int32(3)
+                        r_loc = Int32(flush_rows * mp) + s_r
+                        if r_loc < valid:
+                            route = ld_shared_i32_relaxed(
+                                hdr + Int32(4 * _FITQ_TILE_HEADER_WORDS) + r_loc * Int32(4)
+                            )
+                            if route >= Int32(0):
+                                v0, v1, v2, v3 = ld_shared_v4_u32(meta_smem + tid * Int32(16))
+                                dst = (
+                                    out_base
+                                    + Int64(route) * row_stride_b
+                                    + meta_base_off
+                                    + Int64(ch16 * Int32(16))
+                                )
+                                if cutlass.const_expr(self.ws_stream_store):
+                                    st_global_v4_u32_l2hint(dst, v0, v1, v2, v3, policy)
+                                else:
+                                    st_global_v4_u32(dst, v0, v1, v2, v3)
+                    _consumer_bar_sync()
+                else:
+                    _consumer_bar_sync_128()
+                    if tid < Int32(flush_rows * 2):
+                        s_r = tid >> Int32(1)
+                        ch16 = tid & Int32(1)
+                        r_loc = Int32(flush_rows * mp) + s_r
+                        if r_loc < valid:
+                            route = ld_shared_i32_relaxed(
+                                hdr + Int32(4 * _FITQ_TILE_HEADER_WORDS) + r_loc * Int32(4)
+                            )
+                            if route >= Int32(0):
+                                v0, v1, v2, v3 = ld_shared_v4_u32(meta_smem + tid * Int32(16))
+                                dst = (
+                                    out_base
+                                    + Int64(route) * row_stride_b
+                                    + meta_base_off
+                                    + Int64(ch16 * Int32(16))
+                                )
+                                if cutlass.const_expr(self.ws_stream_store):
+                                    st_global_v4_u32_l2hint(dst, v0, v1, v2, v3, policy)
+                                else:
+                                    st_global_v4_u32(dst, v0, v1, v2, v3)
+                    _consumer_bar_sync_128()
 
     @cute.jit
     def _ws_consumer_a8(
@@ -3352,7 +3757,6 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         blk = Int32(0)
         ti = Int32(0)
         done = Int32(0)
-        half_tiles = Int32((n_total // 2) // self.ws_n)
         while done == Int32(0):
             slot = ti % Int32(_TILE_STAGES)
             _mbar_wait(
@@ -3364,43 +3768,84 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             if valid < Int32(0):
                 done = Int32(1)
             else:
-                nt = ld_shared_i32_relaxed(hdr + Int32(8))
-                tier = ld_shared_i32_relaxed(hdr + Int32(12))
-                scale = ld_shared_f32(hdr + Int32(16))
-                lo_rs = Int64(ld_shared_i32_relaxed(hdr + Int32(20))) & Int64(0xFFFFFFFF)
-                hi_rs = Int64(ld_shared_i32_relaxed(hdr + Int32(24)))
-                row_scales = lo_rs | (hi_rs << Int64(32))
-                for i in cutlass.range_constexpr(n_acc):
-                    acc[i][0] = Float32(0.0)
                 occupied = (valid + Int32(15)) // Int32(16)
                 if occupied < Int32(1):
                     occupied = Int32(1)
                 if occupied > Int32(self.ws_mb):
                     occupied = Int32(self.ws_mb)
-                for active in cutlass.range_constexpr(1, self.ws_mb + 1):
-                    if occupied == Int32(active):
-                        if tier == Int32(0):
-                            step, blk = self._ws_kloop_fitq_a8(
-                                0, active, k_size, acc, iacc, base, tid, step, blk
-                            )
-                        else:
-                            step, blk = self._ws_kloop_fitq_a8(
-                                1, active, k_size, acc, iacc, base, tid, step, blk
-                            )
-                        if cutlass.const_expr(is_fc1):
-                            if nt < half_tiles:
-                                self._ws_store_gate_a8(
-                                    active, acc, tid, base, valid, scale, row_scales
+
+                if cutlass.const_expr(is_fc1):
+                    # Pass 0: Gate -> compact 10-bit + FP32 SMEM
+                    gtier = ld_shared_i32_relaxed(hdr + Int32(12))
+                    for i in cutlass.range_constexpr(n_acc):
+                        acc[i][0] = Float32(0.0)
+                    for active in cutlass.range_constexpr(1, self.ws_mb + 1):
+                        if occupied == Int32(active):
+                            if gtier == Int32(0):
+                                step, blk = self._ws_kloop_fitq_a8(
+                                    0, active, k_size, acc, iacc, base, tid, step, blk
                                 )
                             else:
-                                self._ws_store_fused_up_a8(
-                                    active, acc, tid, base, hdr, nt - half_tiles,
-                                    valid, scale, c_out, intermediate_rotations, row_scales,
+                                step, blk = self._ws_kloop_fitq_a8(
+                                    1, active, k_size, acc, iacc, base, tid, step, blk
                                 )
-                        else:
-                            self._ws_store_fc2_a8(
-                                active, n_total, acc, tid, base, hdr, nt,
-                                valid, scale, c_out, row_scales,
-                            )
+                    valid = ld_shared_i32_relaxed(hdr)
+                    gscale = ld_shared_f32(hdr + Int32(16))
+                    lo_grs = Int64(ld_shared_i32_relaxed(hdr + Int32(20))) & Int64(0xFFFFFFFF)
+                    hi_grs = Int64(ld_shared_i32_relaxed(hdr + Int32(24)))
+                    grs = lo_grs | (hi_grs << Int64(32))
+                    self._ws_store_gate_s10_a8(acc, tid, base, valid, gscale, grs)
+                    if cutlass.const_expr(self.ws_n == 256):
+                        _consumer_bar_sync()
+                    else:
+                        _consumer_bar_sync_128()
+
+                    # Pass 1: Up -> fuse with 10-bit gate SMEM -> SwiGLU/SiTU -> H128 -> INT8
+                    utier = ld_shared_i32_relaxed(hdr + Int32(32))
+                    for i in cutlass.range_constexpr(n_acc):
+                        acc[i][0] = Float32(0.0)
+                    for active in cutlass.range_constexpr(1, self.ws_mb + 1):
+                        if occupied == Int32(active):
+                            if utier == Int32(0):
+                                step, blk = self._ws_kloop_fitq_a8(
+                                    0, active, k_size, acc, iacc, base, tid, step, blk
+                                )
+                            else:
+                                step, blk = self._ws_kloop_fitq_a8(
+                                    1, active, k_size, acc, iacc, base, tid, step, blk
+                                )
+                    valid = ld_shared_i32_relaxed(hdr)
+                    nt = ld_shared_i32_relaxed(hdr + Int32(8))
+                    uscale = ld_shared_f32(hdr + Int32(36))
+                    lo_urs = Int64(ld_shared_i32_relaxed(hdr + Int32(40))) & Int64(0xFFFFFFFF)
+                    hi_urs = Int64(ld_shared_i32_relaxed(hdr + Int32(44)))
+                    urs = lo_urs | (hi_urs << Int64(32))
+                    self._ws_act_store_s10_a8(
+                        acc, tid, base, hdr, nt, valid, uscale, urs,
+                        c_out, intermediate_rotations,
+                    )
+                else:
+                    dtier = ld_shared_i32_relaxed(hdr + Int32(12))
+                    for i in cutlass.range_constexpr(n_acc):
+                        acc[i][0] = Float32(0.0)
+                    for active in cutlass.range_constexpr(1, self.ws_mb + 1):
+                        if occupied == Int32(active):
+                            if dtier == Int32(0):
+                                step, blk = self._ws_kloop_fitq_a8(
+                                    0, active, k_size, acc, iacc, base, tid, step, blk
+                                )
+                            else:
+                                step, blk = self._ws_kloop_fitq_a8(
+                                    1, active, k_size, acc, iacc, base, tid, step, blk
+                                )
+                    valid = ld_shared_i32_relaxed(hdr)
+                    nt = ld_shared_i32_relaxed(hdr + Int32(8))
+                    dscale = ld_shared_f32(hdr + Int32(16))
+                    lo_drs = Int64(ld_shared_i32_relaxed(hdr + Int32(20))) & Int64(0xFFFFFFFF)
+                    hi_drs = Int64(ld_shared_i32_relaxed(hdr + Int32(24)))
+                    drs = lo_drs | (hi_drs << Int64(32))
+                    self._ws_store_fc2_a8(
+                        n_total, acc, tid, base, hdr, nt, valid, dscale, c_out, drs,
+                    )
                 _mbar_arrive(base + Int32(self.ws_bar_t_empty) + slot * Int32(_BARRIER_BYTES))
                 ti += Int32(1)
