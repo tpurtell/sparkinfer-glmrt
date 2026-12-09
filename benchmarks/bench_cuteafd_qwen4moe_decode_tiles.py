@@ -133,6 +133,9 @@ def main() -> int:
         return arms
 
     if args.compile_only:
+        from b12x._lib.aot_target import describe_target
+
+        describe_target(120)  # CPU-only: compile for the RTX target without a driver
         total = 0
         for n, k in shapes:
             arms = build(n, k)
