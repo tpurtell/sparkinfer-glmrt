@@ -19,7 +19,13 @@ def _ue8m0_scale(code, *, loc=None, ip=None):
 
 
 class PartialReader:
+    # A reader of the rotated "i8r" record sums whole 128-column blocks and undoes the
+    # rotation itself; partial() and rank_sum() read one column at a time and cannot.
+    reads_rotated = False
+
     def __init__(self, width, topk, format):
+        if format == "i8r" and not self.reads_rotated:
+            raise ValueError(f"{type(self).__name__} has no reader for the rotated i8r record")
         self.width, self.topk, self.format = width, topk, format
         self.stride = partial_row_bytes(width, format)
 

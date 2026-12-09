@@ -27,7 +27,7 @@ def main():
                     dict(ingress=ingress, max_rows=args.rows))
                    for name, ingress in (("gather", True), ("scatter", False)))
     pending.extend((f"ergo_exl3_partial_{fmt}", compile_ergo_exl3_partial_aot, dict(format=fmt))
-                   for fmt in ("bf16", "fp8", "nvfp4", "nvfp4r"))
+                   for fmt in ("bf16", "fp8", "nvfp4", "nvfp4r", "i8r"))
     for name, factory, kw in pending:
         print(name, kw, flush=True)
         with exportable_compilation():

@@ -19,6 +19,7 @@ from b12x._lib.intrinsics import (
     cvt_e4m3_to_f32_via_f16,
     cvt_e4m3x4_to_f32x4,
     div_rn_f32,
+    ld_global_nc_u32_l2hint,
     ld_global_nc_v4_u32_l2hint,
     ld_global_v4_f32,
     ld_shared_bf16_to_f32,
@@ -27,9 +28,12 @@ from b12x._lib.intrinsics import (
     pack_f32x2_to_bfloat2_rn,
     shared_ptr_to_u32,
     st_global_v4_u32_l2hint,
+    st_shared_v2_u32,
     st_shared_v4_u32,
     weight_stream_policy,
 )
+from b12x.attention._shared.kv_int_quant import cvt_f16_bits_to_f32, u8x4_asym_sub_zp_to_bf16x2x2
+from b12x.attention._shared.rht128 import rht128_hash_multipliers, rht128_warp_inverse
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _bf16, _warp_sum
@@ -113,13 +117,17 @@ def _ld_global_nc_f32_l2hint(base_ptr: Int64, cache_policy: Uint64, *, loc=None,
 
 
 class ErgoTpCombine(PartialReader):
+    reads_rotated = True
+
     def __init__(self, width, topk, format):
         if width != 8192:
             raise ValueError(f"ErgoTpCombine is specialized for hidden width 8192, got {width}")
         super().__init__(width, topk, format)
         # Match each format's per-pass width to a single 16-byte (v4.u32) global load.
         # "nvfp4r" (row-scaled NVFP4, expert_partial.py) reads like "nvfp4" plus one row scale.
-        self.elems_per_pass = 8 if self.format == "bf16" else (16 if self.format == "fp8" else 32)
+        # "i8r" (rotated K1 i8, expert_partial.py) is summed a 128-column block per warp
+        # (_sum_rotated); after that it is a BF16 row like any other.
+        self.elems_per_pass = 8 if self.format in ("bf16", "i8r") else (16 if self.format == "fp8" else 32)
         self.passes = self.width // (256 * self.elems_per_pass)
 
     def _storage(self):
@@ -183,6 +191,40 @@ class ErgoTpCombine(PartialReader):
         for k in cutlass.range_constexpr(4):
             summed[off + 2 * k] = _add(summed[off + 2 * k], _mul(_bf16_lo(bwords[k]), sc))
             summed[off + 2 * k + 1] = _add(summed[off + 2 * k + 1], _mul(_bf16_hi(bwords[k]), sc))
+
+    @cute.jit
+    def _sum_rotated(self, vals_smem: Int32, ptrs, regions, ranks: Int32, row_off: Int64,
+                     thread: Int32, policy: Uint64):
+        """The BF16 rank sum of one "i8r" row, into vals_smem.
+
+        Warp w owns the 128-column blocks w, w + 8, ...; lane l holds columns 4 l .. 4 l + 3
+        of the block (RHT layout "contig4"). The ranks are summed in the rotated basis and
+        the inverse rotation is applied once, before the BF16 round.
+        """
+        warp, lane = thread // Int32(32), thread % Int32(32)
+        for p in cutlass.range_constexpr(self.width // 1024):
+            col0 = Int64(p * 1024) + Int64(thread) * Int64(4)
+            summed = cute.make_rmem_tensor((4,), Float32)
+            summed.fill(0.0)
+            for rank in cutlass.range(ranks, unroll=1):
+                at = self._rank_base(rank, ptrs, regions) + row_off
+                word = ld_global_nc_u32_l2hint(at + col0, policy)
+                group = col0 // Int64(64)
+                scale = cvt_f16_bits_to_f32(
+                    _ld_global_nc_u16_l2hint(at + Int64(self.width) + group * Int64(2), policy))
+                zero = _ld_global_nc_u8_l2hint(at + Int64(self.width + self.width // 32) + group, policy)
+                # Exact code - zero point (at most 255 in magnitude), then one multiply.
+                b0, b1 = u8x4_asym_sub_zp_to_bf16x2x2(word, zero)
+                summed[0] = _add(summed[0], _mul(_bf16_lo(b0), scale))
+                summed[1] = _add(summed[1], _mul(_bf16_hi(b0), scale))
+                summed[2] = _add(summed[2], _mul(_bf16_lo(b1), scale))
+                summed[3] = _add(summed[3], _mul(_bf16_hi(b1), scale))
+            m = cute.make_rmem_tensor((4,), Float32)
+            rht128_hash_multipliers(m, Int32(p * 8) + warp, lane, "contig4")
+            rht128_warp_inverse(summed, m, lane)
+            st_shared_v2_u32(vals_smem + Int32(col0) * Int32(2),
+                             pack_f32x2_to_bfloat2(summed[0], summed[1]),
+                             pack_f32x2_to_bfloat2(summed[2], summed[3]))
 
     @cute.jit
     def _load_one_rank(self, at: Int64, col0: Int64, policy: Uint64):
@@ -250,7 +292,9 @@ class ErgoTpCombine(PartialReader):
                 # which sign-extends when widened to Int64). They have no scale row.
                 if expert >= Int64(0) and expert < Int64(256):
                     row_off = (region * Int64(self.topk) + Int64(route)) * stride_bytes
-                    for p in cutlass.range_constexpr(passes):
+                    if const_expr(self.format == "i8r"):
+                        self._sum_rotated(vals_smem, ptrs, regions, ranks, row_off, thread, policy)
+                    for p in cutlass.range_constexpr(0 if self.format == "i8r" else passes):
                         col0 = Int64(p * 256 * ep) + Int64(thread) * Int64(ep)
                         summed = cute.make_rmem_tensor((ep,), Float32)
                         summed.fill(0.0)
@@ -374,7 +418,9 @@ class _ErgoTpCombineLive(ErgoTpCombine):
                 expert = Int64(ids[slot])
                 if expert >= Int64(0) and expert < Int64(256):
                     row_off = (region * Int64(self.topk) + Int64(route)) * stride_bytes
-                    for p in cutlass.range_constexpr(passes):
+                    if const_expr(self.format == "i8r"):
+                        self._sum_rotated(vals_smem, ptrs, regions, ranks, row_off, thread, policy)
+                    for p in cutlass.range_constexpr(0 if self.format == "i8r" else passes):
                         col0 = Int64(p * 256 * ep) + Int64(thread) * Int64(ep)
                         summed = cute.make_rmem_tensor((ep,), Float32)
                         summed.fill(0.0)

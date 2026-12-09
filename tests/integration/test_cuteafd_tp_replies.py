@@ -10,8 +10,14 @@ from .test_cuteafd_muse import _canonical_norm
 
 ROWS = (1, 8, 16, 64, 65, 80, 2752, 4096)
 FORMATS = ("bf16", "nvfp4", "fp8")
-# The plain records, then the row-scaled NVFP4 record (H1024 widths only).
-CODECS = FORMATS + ("nvfp4r",)
+# The plain records, then the row-scaled NVFP4 and rotated i8 records (H1024 widths only).
+CODECS = FORMATS + ("nvfp4r", "i8r")
+
+
+def _rotation(x, inverse=False):
+    """RHT_128 with the table-free signs, as the "i8r" writer (forward) and reader (inverse) apply it."""
+    from b12x.attention._shared.rht128 import rht128_fp32_emulate, rht128_hash_signs
+    return rht128_fp32_emulate(x.float(), rht128_hash_signs(x.shape[-1]), inverse=inverse, layout="contig4")
 
 
 def _rank_regions(data):
@@ -29,6 +35,11 @@ def _row_scale(x):
 def _encode(x, format):
     x = x.cpu().float().contiguous()
     width = x.shape[-1]
+    if format == "i8r":
+        # The rotated row as K1 v1 per-64 i8 groups: codes, FP16 scales, zero points.
+        from b12x.attention._shared.kv_int_quant import quantize_group64_asym_torch
+        codes, scales, zeros = quantize_group64_asym_torch(_rotation(x), bits=8)
+        return torch.cat((codes.flatten(-2), scales.contiguous().view(torch.uint8), zeros), -1)
     if format == "nvfp4r":
         # Dividing by the power-of-two row scale is exact; the blocks are plain NVFP4.
         scale = _row_scale(x)
@@ -72,8 +83,15 @@ def _encode(x, format):
 
 
 def _decode(data, format, width):
+    """The F32 values a reader sums over the ranks. For "i8r" they are in the rotated basis:
+    apply _rotation(sum, inverse=True) to the rank sum."""
     if format == "bf16":
         return data.float()
+    if format == "i8r":
+        codes = data[..., :width].float().unflatten(-1, (-1, 64))
+        scales = data[..., width:width + width // 32].contiguous().view(torch.float16).float()
+        zeros = data[..., width + width // 32:].float()
+        return ((codes - zeros[..., None]) * scales[..., None]).flatten(-2)
     if format == "nvfp4r":
         scale = data[..., -16:-12].contiguous().view(torch.float32)
         assert not data[..., -12:].any()
@@ -245,6 +263,53 @@ def test_row_scaled_nvfp4_reference():
     assert not _decode(torch.zeros(2, partial_row_bytes(width, "nvfp4r"), dtype=torch.uint8), "nvfp4r", width).any()
 
 
+def test_rotated_i8_reference():
+    """CPU reference of the "i8r" record: layout, signs, zero rows and error (no kernel)."""
+    from b12x.attention._shared.rht128 import rht128_hash_signs
+    from b12x.moe._shared.kernels.w4a16.expert_partial import partial_row_bytes
+    assert partial_row_bytes(8192, "i8r") == 8576 and partial_row_bytes(1024, "i8r") % 16 == 0
+    with pytest.raises(ValueError, match="H1024"):
+        partial_row_bytes(512, "i8r")
+    signs = rht128_hash_signs(8192)
+    assert ((signs == 1) | (signs == -1)).all() and abs(signs.sum().item()) < 3 * 8192 ** .5
+    # No 128-block repeats another, and no block is all one sign.
+    blocks = signs.view(64, 128)
+    assert len({tuple(block.tolist()) for block in blocks}) == 64 and (blocks.sum(-1).abs() < 64).all()
+    gen = torch.Generator().manual_seed(542)
+    width = 1024
+    x = randn(64, width, generator=gen)
+    assert torch.allclose(_rotation(_rotation(x), inverse=True), x, atol=1e-5)
+    assert torch.allclose(_rotation(x).norm(dim=-1), x.norm(dim=-1), rtol=1e-5)
+    encoded = _encode(x, "i8r")
+    assert encoded.dtype == torch.uint8 and encoded.shape[-1] == partial_row_bytes(width, "i8r")
+    assert _relative_error(x, _rotation(_decode(encoded, "i8r", width), inverse=True)) < 0.012
+    # Heavy tails, which cost the unrotated K1 record most: one large value per 64.
+    spiky = x.clone()
+    spiky[:, ::64] *= 40
+    from b12x.attention._shared.kv_int_quant import quantize_group64_asym_torch
+    codes, scales, zeros = quantize_group64_asym_torch(spiky, bits=8)
+    plain = ((codes.float() - zeros.float()[..., None]) * scales.float()[..., None]).flatten(-2)
+    rotated = _rotation(_decode(_encode(spiky, "i8r"), "i8r", width), inverse=True)
+    assert _relative_error(spiky, rotated) < 0.7 * _relative_error(spiky, plain) < 0.012
+    # Rank sums commute with the rotation up to F32 rounding.
+    parts = randn(6, 8, width, generator=gen)
+    decoded = _decode(_encode(parts, "i8r"), "i8r", width)
+    total = decoded[0]
+    for rank in decoded[1:]:
+        total = total + rank
+    assert torch.allclose(_rotation(total, inverse=True), _rotation(decoded, inverse=True).sum(0), atol=1e-5)
+    assert _relative_error(parts.sum(0), _rotation(total, inverse=True)) < 0.012
+    # The relative error does not depend on the magnitude, down to the FP16 scale's range.
+    for power in (-9, 3, 11):
+        shifted = _rotation(_decode(_encode(x * 2.0 ** power, "i8r"), "i8r", width), inverse=True)
+        assert _relative_error(x * 2.0 ** power, shifted) < 0.012, power
+    # A zero row is an all-zero record, and an all-zero record decodes to zeros.
+    zero = torch.stack((torch.zeros(width), -torch.zeros(width)))
+    assert not _encode(zero, "i8r").any()
+    assert not _decode(torch.zeros(2, partial_row_bytes(width, "i8r"), dtype=torch.uint8), "i8r", width).any()
+    assert torch.isfinite(_decode(_encode(_scale_edges(width), "i8r"), "i8r", width)).all()
+
+
 @pytest.mark.parametrize("format", CODECS)
 @pytest.mark.parametrize("rows", ROWS)
 def test_partial_codec(rows, format):
@@ -253,7 +318,7 @@ def test_partial_codec(rows, format):
     # Codec qualification takes the exact F32 partial as input; the worker
     # unrotation is qualified separately against the existing epilogue.
     gen = torch.Generator().manual_seed(51)
-    width = 1024 if format == "nvfp4r" else 512  # Every format's unpadded record is 16-byte aligned.
+    width = 1024 if format in ("nvfp4r", "i8r") else 512  # Every format's unpadded record is 16-byte aligned.
     x = randn(rows, 8, width, generator=gen)
     x[0, 0] = -0.
     x[0, 1, :16] = torch.linspace(-1e-5, 1e-5, 16)
@@ -280,7 +345,13 @@ def test_partial_codec(rows, format):
         assert torch.equal(small, out[row:row + 1])
 
 
-@pytest.mark.parametrize("format", CODECS)
+def test_rotated_record_needs_a_block_reader():
+    from b12x.integration.cuteafd._tp_partials import PartialReader
+    with pytest.raises(ValueError, match="no reader for the rotated i8r record"):
+        PartialReader(8192, 8, "i8r")
+
+
+@pytest.mark.parametrize("format", FORMATS + ("nvfp4r",))
 @pytest.mark.parametrize("rows", ROWS)
 def test_tp_combine(rows, format):
     require_b12x()
