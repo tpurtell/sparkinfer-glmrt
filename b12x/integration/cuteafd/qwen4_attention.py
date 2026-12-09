@@ -237,10 +237,20 @@ class _AttentionProjectionFp8Live:
         self.inner.body(x, w_in, w_in_fp8, w_in_scale, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
+def _w8_decode_rows(g: Qwen4Geometry, max_rows: int, prefill: bool) -> int | None:
+    """FP8 GEMV rows of an FP8-only decode projection (None: prefill). Qwen4 MoE covers the
+    program's whole capacity (m128 too), so every decode width reduces K in one order."""
+    if prefill:
+        return None
+    return max(int(max_rows), FP8_DECODE_ROWS) if isinstance(g, Qwen4MoeGeometry) else FP8_DECODE_ROWS
+
+
 class _AttentionProjectionW8:
     def __init__(self, g: Qwen4Geometry, max_rows: int, prefill: bool):
         self.width = g.attn_in_width
-        self.proj = Fp8Projection(g.attn_in_width, g.hidden, prefill_rows=int(max_rows) if prefill else None)
+        self.fp8_decode_rows = _w8_decode_rows(g, max_rows, prefill) or FP8_DECODE_ROWS
+        self.proj = Fp8Projection(g.attn_in_width, g.hidden, prefill_rows=int(max_rows) if prefill else None,
+                                  decode_rows=_w8_decode_rows(g, max_rows, prefill))
 
     @cute.jit
     def body(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer,
@@ -256,7 +266,7 @@ class _AttentionProjectionW8Decode(_AttentionProjectionW8):
     @cute.jit
     def __call__(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer,
                  scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.body(x, w_in_fp8, w_in_scale, scratch, rows, Int32(FP8_DECODE_ROWS), stream)
+        self.body(x, w_in_fp8, w_in_scale, scratch, rows, Int32(self.fp8_decode_rows), stream)
 
 
 class _AttentionProjectionW8DecodeLive:
@@ -266,7 +276,7 @@ class _AttentionProjectionW8DecodeLive:
     @cute.jit
     def __call__(self, x: cute.Pointer, w_in_fp8: cute.Pointer, w_in_scale: cute.Pointer,
                  scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.inner.body(x, w_in_fp8, w_in_scale, scratch, rows, Int32(FP8_DECODE_ROWS), stream,
+        self.inner.body(x, w_in_fp8, w_in_scale, scratch, rows, Int32(self.inner.fp8_decode_rows), stream,
                         live_rows_ptr=live_rows_ptr)
 
 
@@ -1219,7 +1229,9 @@ class _AttnOW8:
     def __init__(self, g: Qwen4Geometry, max_rows: int, prefill: bool):
         self.g = g
         self.gate = Qwen4GateMul(g.heads * g.head_dim)
-        self.o_proj = Fp8Projection(g.hidden, g.heads * g.head_dim, prefill_rows=int(max_rows) if prefill else None)
+        self.fp8_decode_rows = _w8_decode_rows(g, max_rows, prefill) or FP8_DECODE_ROWS
+        self.o_proj = Fp8Projection(g.hidden, g.heads * g.head_dim, prefill_rows=int(max_rows) if prefill else None,
+                                    decode_rows=_w8_decode_rows(g, max_rows, prefill))
 
     def key(self) -> tuple:
         return ("w8", self.o_proj.key(), self.g)
@@ -1242,7 +1254,7 @@ class _AttnOW8Decode(_AttnOW8):
     @cute.jit
     def __call__(self, attn: cute.Pointer, gate: cute.Pointer, w_o_fp8: cute.Pointer, w_o_scale: cute.Pointer,
                  out: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.body(attn, gate, w_o_fp8, w_o_scale, out, scratch, rows, Int32(FP8_DECODE_ROWS), stream)
+        self.body(attn, gate, w_o_fp8, w_o_scale, out, scratch, rows, Int32(self.fp8_decode_rows), stream)
 
 
 class _AttnOW8DecodeLive:
@@ -1253,7 +1265,7 @@ class _AttnOW8DecodeLive:
     def __call__(self, attn: cute.Pointer, gate: cute.Pointer, w_o_fp8: cute.Pointer, w_o_scale: cute.Pointer,
                  out: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        self.inner.body(attn, gate, w_o_fp8, w_o_scale, out, scratch, rows, Int32(FP8_DECODE_ROWS), stream,
+        self.inner.body(attn, gate, w_o_fp8, w_o_scale, out, scratch, rows, Int32(self.inner.fp8_decode_rows), stream,
                         live_rows_ptr=live_rows_ptr)
 
 
