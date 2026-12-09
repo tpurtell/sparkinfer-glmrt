@@ -244,147 +244,288 @@ def test_fp8_global_decode_verify_matches_decode_across_bucket_edges(geom_name, 
             )
 
 
-@pytest.mark.parametrize("geom_name", ["small_tp1", "small_tp2", "mini"])
-@pytest.mark.parametrize("prefix", [1023, 1087, 2175])
-def test_fp8_local_ring_step_wrap_and_width(geom_name, prefix):
-    """Native generated K/V: independently decoded oracle, mixed member wrap,
-    exact full row commit and decode m64/m128/eager/graph/serial equality."""
-    require_b12x()
+def _local_geometry(geom_name):
     from b12x.integration.cuteafd import INKLING2_MINI, INKLING2_SMALL
+    return {"small_tp1": INKLING2_SMALL,
+            "small_tp2": replace(INKLING2_SMALL, heads=24, kv_heads=4),
+            "mini": INKLING2_MINI}[geom_name]
+
+
+def _same_kernel_bf16_local(g, route, max_rows):
+    """Use the same generic biased-sink kernel, not Mini's specialized BF16
+    prefill. The predicate override is scoped to compilation of this control."""
+    from unittest.mock import patch
+    from b12x.integration.cuteafd import inkling2_attention as a
+
+    if route == "prefill" and a._is_inkling2_mini_geometry(g):
+        with patch.object(a, "_is_inkling2_mini_geometry", return_value=False):
+            assert isinstance(a._LocalAttention(g, route, "bf16").attn, a.InklingGqaAttention)
+            return a.compile_inkling2_attention_aot(g, kind="local", route=route,
+                                                     max_rows=max_rows, kv_format="bf16")
+    assert isinstance(a._LocalAttention(g, route, "bf16").attn, a.InklingGqaAttention)
+    return a.compile_inkling2_attention_aot(g, kind="local", route=route,
+                                             max_rows=max_rows, kv_format="bf16")
+
+
+def _local_f32_oracle(g, q, rel, sinks, decoded, positions, starts):
+    """Independent F32 oracle over the exact BF16-decoded FP8 record bytes.
+
+    positions/starts describe the original sequence, not physical ring slots.
+    For a long prefill callers may select boundary/upper-warp rows; the native
+    candidate is separately matched bitwise against every row of its control.
+    """
+    out = torch.empty_like(q, dtype=torch.float32)
+    for row, (pos, start) in enumerate(zip(positions, starts, strict=True)):
+        lo = max(0, pos-g.window+1)
+        keys, vals = decoded[start+lo:start+pos+1].reshape(-1, 2, g.kv_heads, 128).unbind(1)
+        keys = keys.float().repeat_interleave(g.heads//g.kv_heads, 1)
+        vals = vals.float().repeat_interleave(g.heads//g.kv_heads, 1)
+        scores = torch.einsum("hd,khd->hk", q[row].float(), keys) * g.softmax_scale
+        distance = torch.arange(pos-lo, -1, -1, device="cuda")
+        scores += rel[row].float()[:, distance]
+        prob = torch.cat((scores, sinks[row,:,None]), 1).softmax(1)[:, :-1]
+        out[row] = torch.einsum("hk,khd->hd", prob, vals)
+    return out
+
+
+def _check_local_f32(label, actual, ref):
+    from .test_cuteafd_inkling2_attention import COS, ULPS
+    assert torch.isfinite(actual).all() and torch.count_nonzero(actual)
+    cosine = torch.nn.functional.cosine_similarity(actual.float().flatten(1), ref.flatten(1), dim=1)
+    # The repo's established BF16 bound uses the maximum magnitude of
+    # the reference step, not a zero-margin comparison to a different kernel.
+    delta = (actual.float()-ref).abs().max()
+    bound = ref.abs().max() * (ULPS * 2.0 ** -8)
+    assert torch.min(cosine).item() >= COS, (label, cosine.tolist())
+    assert delta <= bound, (label, delta.item(), bound.item())
+
+
+def _exercise_fp8_local(reader, ring, tail, initial, expected_one, expected_all,
+                        step, q, positions, slots, first, tiles, rel, sinks, scratch,
+                        *, canary=None):
+    """Real reader at 1/full runtime counts; no new kernel resolution, no
+    replay allocation, unused output rows poisoned and every physical ring
+    byte (including scales) checked after eager and graph launch."""
+    from b12x._lib.runtime_control import kernel_resolution_guard
+
+    rows = len(q)
+    graph_out = torch.empty_like(q)
+    operands = (q, step, ring, positions, slots, first, tiles, rel, sinks, graph_out, scratch)
+    pointers = tuple(t.data_ptr() for t in operands)
+    single = None
+    with kernel_resolution_guard("Inkling FP8 local live counts and replay"):
+        for n, expected in ((1, expected_one), (rows, expected_all)):
+            count_tiles = 1 if n == 1 else len(tiles)
+
+            def launch():
+                reader.launch(*operands, scalars=(n, count_tiles))
+
+            tail.copy_(initial)
+            graph_out.fill_(float("nan"))
+            launch()
+            torch.cuda.synchronize()
+            assert torch.isfinite(graph_out[:n]).all()
+            assert torch.count_nonzero(graph_out[:n])
+            assert torch.isnan(graph_out[n:]).all()
+            assert torch.equal(tail, expected)
+            if canary is not None:
+                assert (canary == 0x5A).all()
+            eager = graph_out[:n].clone()
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                launch()
+            # Replay must actually rewrite the output and update the original
+            # ring rather than accidentally comparing a prior eager result.
+            tail.copy_(initial)
+            graph_out.fill_(float("nan"))
+            allocated = torch.cuda.memory_allocated()
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_allocated() == allocated
+            assert tuple(t.data_ptr() for t in operands) == pointers
+            assert torch.equal(graph_out[:n], eager)
+            assert torch.isnan(graph_out[n:]).all()
+            assert torch.equal(tail, expected)
+            if canary is not None:
+                assert (canary == 0x5A).all()
+            if n == 1:
+                single = graph_out[:1].clone()
+            else:
+                assert torch.equal(single, graph_out[:1])
+    return graph_out
+
+
+def _mixed_local_case(geom_name, prefix, *, big_pid):
+    from b12x._lib.runtime_control import kernel_resolution_guard
     from b12x.integration.cuteafd.inkling2_attention import compile_inkling2_attention_aot, prefill_tokens
 
-    g = {"small_tp1": INKLING2_SMALL,
-         "small_tp2": replace(INKLING2_SMALL, heads=24, kv_heads=4),
-         "mini": INKLING2_MINI}[geom_name]
+    g = _local_geometry(geom_name)
     torch.manual_seed(2301 + prefix)
     torch.backends.cuda.matmul.allow_tf32 = False
-    counts = (1, 8)
+    # This exceeds both geometries' prefill M tiles (Small=10, Mini=21)
+    # and exercises their upper M warps and a second partial tile.
+    counts = (1, 25)
     length = 1 + prefix + counts[1]
     k = torch.randn((length, g.kv_heads, 128), device="cuda").bfloat16()
-    # Independent head/plane/token scales, not a zero or repeated fixture.
     v = (torch.randn_like(k) * 3).contiguous()
     codes, deq = _pack_and_dequant_fp8(k, v, g)
-    records = torch.cat((codes[:1], codes[1+prefix: length]))
-    rows = len(records)
-    pos = torch.tensor([0, *range(prefix,prefix+counts[1])], device="cuda", dtype=torch.int64)
-    slots = pos % g.ring_rows
-    slots[1:] += g.ring_rows
+    step = torch.cat((codes[:1], codes[1+prefix:length]))
+    rows = len(step)
+    logical_positions = [0, *range(prefix, prefix+counts[1])]
+    positions = torch.tensor(logical_positions, device="cuda", dtype=torch.int64)
+    logical_slots = positions % g.ring_rows
+    logical_slots[1:] += g.ring_rows
     first = torch.tensor([0] + [1]*counts[1], device="cuda", dtype=torch.int32)
-    q = torch.randn((rows,g.heads,128), device="cuda").bfloat16()
-    rel = torch.randn((rows,g.heads,g.window), device="cuda").bfloat16()
-    sinks = torch.randn((rows,g.heads), device="cuda").float()
-    ring0 = torch.full((2*g.ring_rows,codes.shape[1]),0xA5,device="cuda",dtype=torch.uint8)
-    # Only chronological retained prior rows may be stored in the second ring.
-    lo = max(0,prefix-g.ring_rows)
-    ring0[g.ring_rows + torch.arange(lo,prefix,device="cuda") % g.ring_rows] = codes[1+lo:1+prefix]
-    expected = ring0.clone()
-    expected[slots] = records
-    scratch = torch.empty(1024,device="cuda",dtype=torch.uint8)
+    q = torch.randn((rows, g.heads, 128), device="cuda").bfloat16()
+    rel = torch.randn((rows, g.heads, g.window), device="cuda").bfloat16()
+    sinks = torch.randn((rows, g.heads), device="cuda").float()
+    width = codes.shape[1]
+    initial = torch.full((2*g.ring_rows, width), 0xA5, device="cuda", dtype=torch.uint8)
+    lo = max(0, prefix-g.ring_rows)
+    retained = g.ring_rows + torch.arange(lo, prefix, device="cuda") % g.ring_rows
+    initial[retained] = codes[1+lo:1+prefix]
+    expected_one = initial.clone()
+    expected_one[logical_slots[:1]] = step[:1]
+    expected_all = initial.clone()
+    expected_all[logical_slots] = step
 
-    def launch(reader, ring, rs, qr, pr, sr, fr, tr, rr, sk):
-        out = torch.empty_like(qr)
-        reader.launch(qr,rs,ring,pr,sr,fr,tr,rr,sk,out,scratch,
-                      scalars=(len(qr),len(tr)))
-        return out
+    # A legitimately allocated mostly-uninitialized backing, not forged
+    # pointers or a sliced base: absolute slot * record_bytes exceeds 2^31.
+    # Keep two real rings at its tail and a canary at the actual low offset.
+    high = (1 << 31) // (g.ring_rows*width) + 2 if big_pid else 0
+    if big_pid:
+        assert high*g.ring_rows*width > (1 << 31)
+    pool = torch.empty(((high+2)*g.ring_rows, width), device="cuda", dtype=torch.uint8)
+    tail = pool[high*g.ring_rows:]
+    slots = logical_slots + high*g.ring_rows
+    canary = pool[0] if big_pid else None
+    if canary is not None:
+        canary.fill_(0x5A)
+    scratch = torch.empty(1024, device="cuda", dtype=torch.uint8)
+    dtiles = torch.arange(rows, device="cuda", dtype=torch.int32)
+    ptiles = torch.tensor([0, *range(1, rows, prefill_tokens(g))], device="cuda", dtype=torch.int32)
+    ref = _local_f32_oracle(g, q, rel, sinks, deq, logical_positions, [0] + [1]*counts[1])
 
-    # Independent biased/sink F32 oracle over exactly the decoded stored K/V.
-    ref = torch.empty_like(q,dtype=torch.float32)
-    for row in range(rows):
-        p = int(pos[row])
-        start = 0 if row == 0 else 1
-        low = max(0,p-g.window+1)
-        keys,vals = deq[start+low:start+p+1].reshape(-1,2,g.kv_heads,128).unbind(1)
-        keys = keys.float().repeat_interleave(g.heads//g.kv_heads,1)
-        vals = vals.float().repeat_interleave(g.heads//g.kv_heads,1)
-        score = torch.einsum("hd,khd->hk",q[row].float(),keys) * g.softmax_scale
-        score += rel[row].float()[:,torch.arange(p-low,-1,-1,device="cuda")]
-        prob = torch.cat((score,sinks[row,:,None]),1).softmax(1)[:,:-1]
-        ref[row] = torch.einsum("hk,khd->hd",prob,vals)
+    # The same program instance handles live counts and captures without
+    # resolving another kernel. Big-PID uses the same full pool each time.
+    decode_outputs = []
+    for cap in (64, 128):
+        decoder = compile_inkling2_attention_aot(g, kind="local", route="decode", max_rows=cap, kv_format="fp8")
+        decode_outputs.append(_exercise_fp8_local(
+            decoder, pool, tail, initial, expected_one, expected_all, step, q,
+            positions, slots, first, dtiles, rel, sinks, scratch, canary=canary))
+        if cap == 64:
+            # Every row in isolation must reproduce packed verify and exactly
+            # the same byte state, even for the 25-row member across the wrap.
+            tail.copy_(initial)
+            z = torch.zeros(1, device="cuda", dtype=torch.int32)
+            one = torch.empty_like(q[:1])
+            with kernel_resolution_guard("Inkling FP8 local serial decode"):
+                for row in range(rows):
+                    sl = slice(row, row+1)
+                    one.fill_(float("nan"))
+                    decoder.launch(q[sl], step[sl], pool, positions[sl], slots[sl], z, z,
+                                   rel[sl], sinks[sl], one, scratch, scalars=(1, 1))
+                    torch.cuda.synchronize()
+                    assert torch.equal(one[0], decode_outputs[0][row])
+            assert torch.equal(tail, expected_all)
+            if canary is not None:
+                assert (canary == 0x5A).all()
+    assert torch.equal(*decode_outputs)
+    prefill = compile_inkling2_attention_aot(g, kind="local", route="prefill", max_rows=4096, kv_format="fp8")
+    pout = _exercise_fp8_local(prefill, pool, tail, initial, expected_one, expected_all,
+                               step, q, positions, slots, first, ptiles, rel, sinks, scratch, canary=canary)
 
-    def fresh():
-        return ring0.clone()
-
-    tiles = torch.arange(rows,device="cuda",dtype=torch.int32)
-    decode64 = compile_inkling2_attention_aot(g,kind="local",route="decode",max_rows=64,kv_format="fp8")
-    ring = fresh()
-    out = launch(decode64,ring,records,q,pos,slots,first,tiles,rel,sinks)
-    torch.cuda.synchronize()
-    assert torch.equal(ring,expected)
-    # Every row alone, including same-member speculative rows, must be
-    # identical to the packed result and leave exactly the same byte state.
-    sequential = fresh()
-    z = torch.zeros(1,device="cuda",dtype=torch.int32)
-    for row in range(rows):
-        sl = slice(row,row+1)
-        one = launch(decode64,sequential,records[sl],q[sl],pos[sl],slots[sl],z,z,rel[sl],sinks[sl])
+    # Every candidate route, including Mini prefill, must match the identical
+    # generic kernel on independently decoded BF16 storage bit-for-bit. Do
+    # not compare zero-margin errors against Mini's different BF16 algorithm.
+    bf16_step = torch.cat((deq[:1], deq[1+prefix:length]))
+    bf16_initial = torch.full((2*g.ring_rows, g.record_elems), 17, device="cuda", dtype=torch.bfloat16)
+    bf16_initial[retained] = deq[1+lo:1+prefix]
+    bf16_expected = bf16_initial.clone()
+    bf16_expected[logical_slots] = bf16_step
+    for route, cap, actual, tiles in (("decode", 64, decode_outputs[0], dtiles),
+                                      ("decode", 128, decode_outputs[1], dtiles),
+                                      ("prefill", 4096, pout, ptiles)):
+        control = _same_kernel_bf16_local(g, route, cap)
+        control_ring = bf16_initial.clone()
+        baseline = torch.empty_like(q)
+        with kernel_resolution_guard("Inkling same-kernel BF16 local control"):
+            control.launch(q, bf16_step, control_ring, positions, logical_slots, first, tiles,
+                           rel, sinks, baseline, scratch, scalars=(rows, len(tiles)))
         torch.cuda.synchronize()
-        assert torch.equal(one[0],out[row])
-    assert torch.equal(sequential,expected)
-    decode128 = compile_inkling2_attention_aot(g,kind="local",route="decode",max_rows=128,kv_format="fp8")
-    wide = fresh()
-    wide_out = launch(decode128,wide,records,q,pos,slots,first,tiles,rel,sinks)
-    torch.cuda.synchronize()
-    assert torch.equal(wide_out,out) and torch.equal(wide,expected)
-    # Graph replay starts from the exact same restored ring, including scales.
-    graph_out = torch.empty_like(q)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        decode128.launch(q,records,wide,pos,slots,first,tiles,rel,sinks,graph_out,scratch,scalars=(rows,rows))
-    wide.copy_(ring0)
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(graph_out,out) and torch.equal(wide,expected)
-
-    prefill = compile_inkling2_attention_aot(g,kind="local",route="prefill",max_rows=4096,kv_format="fp8")
-    ptiles = torch.tensor([0,*range(1,rows,prefill_tokens(g))],device="cuda",dtype=torch.int32)
-    pref_ring = fresh()
-    pout = launch(prefill,pref_ring,records,q,pos,slots,first,ptiles,rel,sinks)
-    torch.cuda.synchronize()
-    assert torch.equal(pref_ring,expected)
-    # Strict BF16 attention-tier ceiling on the same decoded storage.
-    # This is not the storage-loss comparison; model panels are separate.
-    deq_records = torch.cat((deq[:1],deq[1+prefix:length]))
-    bf16_ring0 = torch.full((2*g.ring_rows,g.record_elems),17,device="cuda",dtype=torch.bfloat16)
-    bf16_ring0[g.ring_rows + torch.arange(lo,prefix,device="cuda") % g.ring_rows] = deq[1+lo:1+prefix]
-    for route,cap,actual,tr in (("decode",64,out,tiles),("prefill",4096,pout,ptiles)):
-        strict_bf16 = compile_inkling2_attention_aot(g,kind="local",route=route,max_rows=cap,kv_format="bf16")
-        baseline = launch(strict_bf16,bf16_ring0.clone(),deq_records,q,pos,slots,first,tr,rel,sinks)
-        torch.cuda.synchronize()
-        assert torch.isfinite(actual).all()
-        cosine = torch.nn.functional.cosine_similarity(actual.float().flatten(1),ref.flatten(1),dim=1)
-        assert torch.min(cosine).item() > 0.9999
-        candidate_error = (actual.float()-ref).square().sum((1,2))
-        baseline_error = (baseline.float()-ref).square().sum((1,2))
-        assert torch.all(candidate_error <= baseline_error), (
-            f"{geom_name} {route} prefix={prefix}: FP8-decoded attention exceeds strict BF16 F32-oracle error"
+        assert torch.equal(control_ring, bf16_expected)
+        assert torch.equal(actual, baseline), (
+            geom_name, route, cap, prefix, "FP8 vs same-kernel decoded BF16 differs"
         )
+        _check_local_f32((geom_name, route, cap, prefix, big_pid), actual, ref)
+
+
+@pytest.mark.parametrize("geom_name", ["small_tp1", "small_tp2", "mini"])
+@pytest.mark.parametrize("prefix", [1023, 1087, 1120, 2175])
+def test_fp8_local_ring_step_wrap_and_width(geom_name, prefix):
+    """Mixed member, numerical upper-warp prefill and wrapped historical
+    reads (1120 crosses physical 1087->0), exact serial/verify/graph bytes."""
+    require_b12x()
+    _mixed_local_case(geom_name, prefix, big_pid=False)
+
+
+@pytest.mark.parametrize("geom_name", ["small_tp1", "small_tp2", "mini"])
+def test_fp8_local_big_pid_ring(geom_name):
+    """Both decode capacities and prefill with true ring byte offsets >2 GiB."""
+    require_b12x()
+    _mixed_local_case(geom_name, 1120, big_pid=True)
 
 
 @pytest.mark.parametrize("geom_name", ["small_tp1", "small_tp2", "mini"])
 def test_fp8_local_prefill_last_write_after_multiple_live_wraps(geom_name):
-    """A prefill unit can traverse a ring more than twice. Only the last
-    logical writer to each slot may publish payload + descales."""
+    """More than two live wraps in one unit: latest row wins each slot,
+    all output rows match decoded BF16 and independent boundary oracles."""
     require_b12x()
-    from b12x.integration.cuteafd import INKLING2_MINI, INKLING2_SMALL
+    from b12x._lib.runtime_control import kernel_resolution_guard
     from b12x.integration.cuteafd.inkling2_attention import compile_inkling2_attention_aot, prefill_tokens
     from .test_cuteafd_inkling2_attention import _Inputs
-    g = {"small_tp1": INKLING2_SMALL,
-         "small_tp2": replace(INKLING2_SMALL, heads=24, kv_heads=4),
-         "mini": INKLING2_MINI}[geom_name]
+
+    g = _local_geometry(geom_name)
+    torch.backends.cuda.matmul.allow_tf32 = False
     rows = 2*g.ring_rows+7
-    x = _Inputs(g,"local",rows,seed=2311)
-    codes,_ = _pack_and_dequant_fp8(x.k,x.v,g)
-    ring = torch.full((g.ring_rows,codes.shape[1]),0xA5,device="cuda",dtype=torch.uint8)
-    pos = torch.arange(rows,device="cuda",dtype=torch.int64)
+    x = _Inputs(g, "local", rows, seed=2311)
+    codes, deq = _pack_and_dequant_fp8(x.k, x.v, g)
+    step = codes[:rows]
+    initial = torch.full((g.ring_rows, codes.shape[1]), 0xA5, device="cuda", dtype=torch.uint8)
+    ring = torch.empty_like(initial)
+    pos = torch.arange(rows, device="cuda", dtype=torch.int64)
     slots = pos % g.ring_rows
-    first = torch.zeros(rows,device="cuda",dtype=torch.int32)
-    tiles = torch.arange(0,rows,prefill_tokens(g),device="cuda",dtype=torch.int32)
-    out = torch.empty_like(x.q)
-    scratch = torch.empty(1024,device="cuda",dtype=torch.uint8)
-    reader = compile_inkling2_attention_aot(g,kind="local",route="prefill",max_rows=4096,kv_format="fp8")
-    reader.launch(x.q,codes[:rows],ring,pos,slots,first,tiles,x.rel,x.sinks,out,scratch,
-                  scalars=(rows,len(tiles)))
+    first = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    tiles = torch.arange(0, rows, prefill_tokens(g), device="cuda", dtype=torch.int32)
+    scratch = torch.empty(1024, device="cuda", dtype=torch.uint8)
+    expected_one = initial.clone()
+    expected_one[0] = step[0]
+    latest = pos[-g.ring_rows:]
+    expected_all = initial.clone()
+    expected_all[latest % g.ring_rows] = step[latest]
+    reader = compile_inkling2_attention_aot(g, kind="local", route="prefill", max_rows=4096, kv_format="fp8")
+    out = _exercise_fp8_local(reader, ring, ring, initial, expected_one, expected_all,
+                              step, x.q, pos, slots, first, tiles, x.rel, x.sinks, scratch)
+
+    control = _same_kernel_bf16_local(g, "prefill", 4096)
+    bf16_ring = torch.full((g.ring_rows, g.record_elems), 17, device="cuda", dtype=torch.bfloat16)
+    baseline = torch.empty_like(x.q)
+    with kernel_resolution_guard("Inkling multiwrap same-kernel BF16 control"):
+        control.launch(x.q, deq[:rows], bf16_ring, pos, slots, first, tiles, x.rel,
+                       x.sinks, baseline, scratch, scalars=(rows, len(tiles)))
     torch.cuda.synchronize()
-    assert torch.isfinite(out).all()
-    last = pos[-g.ring_rows:]
-    assert torch.equal(ring[last%g.ring_rows],codes[last])
+    assert torch.equal(out, baseline)
+    assert torch.equal(bf16_ring[latest % g.ring_rows], deq[latest])
+
+    # Independent F32 arithmetic at window/ring rollovers, partial tiles,
+    # upper M warps, and the last row. Bitwise equality above covers every
+    # output row; these boundary probes independently bound the arithmetic.
+    tile = prefill_tokens(g)
+    probes = sorted({0, 1, tile-1, tile, tile+1, 2*tile-1, rows-1,
+                     *[p for center in (g.window, g.ring_rows, 2*g.ring_rows)
+                       for p in (center-1, center, center+1, center+6) if p < rows]})
+    indices = torch.tensor(probes, device="cuda", dtype=torch.int64)
+    ref = _local_f32_oracle(g, x.q[indices], x.rel[indices], x.sinks[indices], deq, probes, [0]*len(probes))
+    _check_local_f32((geom_name, "multiwrap", probes), out[indices], ref)
