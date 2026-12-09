@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -291,3 +292,398 @@ def test_delta_prefill_prepare_defaults_unchanged():
     defaults = dict(zip((a.arg for a in init.args.kwonlyargs), init.args.kw_defaults))
     assert ast.literal_eval(defaults["round_beta"]) is False
     assert ast.literal_eval(defaults["round_qk"]) is False
+
+
+def _stub_compile_program(launch, *, name, operands, scalars, key, geometry=None, scratch=None,
+                          doc="", version=1, validate_scalars=None):
+    from b12x.integration.cuteafd._common import AotProgram
+
+    return AotProgram(
+        name=name,
+        compiled=launch,
+        operands=tuple(operands),
+        scalars=tuple(scalars),
+        geometry=dict(geometry or {}),
+        scratch=dict(scratch or {}),
+        doc=doc,
+        validate_scalars=validate_scalars,
+    )
+
+
+def _abi_with_align(prog) -> tuple[list[tuple[str, str, str, str, int]], list[tuple[str, str]]]:
+    pointers = [
+        (o.name, str(o.dtype).removeprefix("torch."), o.shape, o.role, o.align)
+        for o in prog.operands
+    ]
+    scalars = [(s.name, s.ctype) for s in prog.scalars]
+    return pointers, scalars
+
+
+def test_ling3_kda_exported_program_abi_pinned(monkeypatch):
+    """Pin complete exported ABI (operand order, dtypes, shapes, roles, alignment, scalars) for Ling KDA."""
+    from b12x.integration.cuteafd import glmf, kimi_split
+    from b12x.integration.cuteafd._glmf_kernels import kda_replay_layout
+    from b12x.integration.cuteafd.ling3_kda import (
+        LING3_KDA,
+        LING3_KDA_TP2,
+        compile_ling3_kda_commit_aot,
+        compile_ling3_kda_core_aot,
+    )
+
+    monkeypatch.setattr(kimi_split, "compile_program", _stub_compile_program)
+    monkeypatch.setattr(glmf, "compile_program", _stub_compile_program)
+    if not torch.cuda.is_available():
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    for g in (LING3_KDA, LING3_KDA_TP2):
+        h, d = g.kda_heads, g.kda_width
+        for state_dtype in ("float32", "bfloat16"):
+            for max_rows, decode, live_rows in (
+                (64, True, False),
+                (64, True, True),
+                (128, True, False),
+                (128, True, True),
+                (4096, False, False),
+            ):
+                prog = compile_ling3_kda_core_aot(
+                    g, max_rows=max_rows, decode=decode, state_dtype=state_dtype, live_rows=live_rows
+                )
+                replay_rows = max(64, max_rows) if decode else 64
+                replay_elems = kda_replay_layout(h, 3 * d, replay_rows)[2] // 4
+                expected_ptrs = [
+                    ("q", "bfloat16", f"[rows,{d}]", "in", 16),
+                    ("k", "bfloat16", f"[rows,{d}]", "in", 16),
+                    ("v", "bfloat16", f"[rows,{d}]", "in", 16),
+                    ("decay", "bfloat16", f"[rows,{d}]", "in", 16),
+                    ("gate", "bfloat16", f"[rows,{d}]", "in", 16),
+                    ("beta", "bfloat16", f"[rows,{h}]", "in", 16),
+                    ("conv_w", "float32", f"[{3 * d},4]", "in", 4),
+                    ("a_log", "float32", f"[{h}]", "in", 4),
+                    ("dt_bias", "float32", f"[{d}]", "in", 4),
+                    ("o_norm", "bfloat16", "[128]", "in", 16),
+                    ("conv_state", "bfloat16", f"[slots,3,{3 * d}]", "inout", 2),
+                    ("state", state_dtype, f"[slots,{h},128,128]", "inout", 16),
+                    ("slots", "int32", "[rows]", "in", 4),
+                    ("seq_first", "int32", "[rows]", "in", 4),
+                    ("out", "bfloat16", f"[rows,{d}]", "out", 16),
+                    ("replay", "float32", f"[{replay_elems}]", "inout", 16),
+                    ("scratch", "uint8", "[projected_kda_scratch_bytes]", "scratch", 16),
+                ]
+                if live_rows:
+                    expected_ptrs.append(("live_rows_ptr", "int32", "[1]", "in", 4))
+                ptrs, scalars = _abi_with_align(prog)
+                assert ptrs == expected_ptrs, (g, state_dtype, max_rows, decode, live_rows)
+                assert scalars == [("rows", "int32"), ("spec", "int32")]
+                assert prog.geometry["family"] == "ling3"
+                assert prog.geometry["kda_beta"] == "f32"
+                assert prog.geometry["kda_qk_round"] == "bf16"
+                assert prog.geometry["kda_gate"] == "lower_bound"
+                assert prog.geometry["kda_onorm_eps"] == 1.0e-6
+                assert prog.geometry["kda_onorm_gate"] == "sigmoid"
+
+            for replay_rows in (64, 128):
+                cprog = compile_ling3_kda_commit_aot(g, state_dtype=state_dtype, replay_rows=replay_rows)
+                replay_elems = kda_replay_layout(h, 3 * d, replay_rows)[2] // 4
+                ptrs, scalars = _abi_with_align(cprog)
+                assert ptrs == [
+                    ("state", state_dtype, f"[layers,slots,{h},128,128]", "inout", 16),
+                    ("conv_state", "bfloat16", f"[layers,slots,3,{3 * d}]", "inout", 2),
+                    ("replay", "float32", f"[layers,{replay_elems}]", "in", 16),
+                    ("tables", "int32", "[3,sequences]", "in", 4),
+                ]
+                assert scalars == [("sequences", "int32"), ("layers", "int32"), ("slots", "int32")]
+
+
+def test_ling3_mla_exported_program_abi_and_validate_scalars_pinned(monkeypatch):
+    """Pin complete exported ABI for every Ling Gated MLA program AND validate_scalars contracts."""
+    from b12x.integration.cuteafd import ling3_mla, mla_bms
+    from b12x.integration.cuteafd.ling3_mla import (
+        LING3_MLA,
+        LING3_MLA_ALL_KV_FORMATS,
+        LingMlaGeometry,
+        compile_ling3_dense_mla_aot,
+        compile_ling3_mla_bms_latent_aot,
+        compile_ling3_mla_bms_open_write_aot,
+        compile_ling3_mla_bms_seal_aot,
+        compile_ling3_mla_bms_seal_from_launch_rows_aot,
+        compile_ling3_mla_gate_uv_fp8_aot,
+        compile_ling3_mla_q_absorb_fp8_aot,
+        compile_ling3_mla_rank_norm_pack_aot,
+        compile_ling3_mla_uv_fp8_aot,
+        make_ling3_dense_mla_scalar_validator,
+    )
+
+    monkeypatch.setattr(ling3_mla, "compile_program", _stub_compile_program)
+    monkeypatch.setattr(mla_bms, "compile_program", _stub_compile_program)
+
+    def _expected_kv_operand(g: LingMlaGeometry, role: str) -> tuple[str, str, str, str, int]:
+        if g.is_bms:
+            return ("kv_cache", "uint8", f"[pages,{g.page_stride_bytes}]", role, 16)
+        if g.kv_cache == "bf16":
+            return ("kv_cache", "bfloat16", "[pages,64,576]", role, 16)
+        return ("kv_cache", "uint8", f"[pages,64,{g.record_bytes}]", role, 16)
+
+    # 1. rank_norm_pack across all 8 KV formats (+ live_rows + BMS validate_scalars).
+    for fmt in LING3_MLA_ALL_KV_FORMATS:
+        g = LingMlaGeometry(kv_cache=fmt)
+        for live_rows in (False, True):
+            prog = compile_ling3_mla_rank_norm_pack_aot(g, live_rows=live_rows)
+            expected_ptrs = [
+                ("qkv_a", "bfloat16", "[rows,2176]", "in", 16),
+                ("q_norm", "bfloat16", "[1536]", "in", 16),
+                ("kv_norm", "bfloat16", "[512]", "in", 16),
+                ("slots", "int64", "[rows]", "in", 8),
+                ("positions", "int64", "[rows,3]", "in", 8),
+                ("inv_freq", "float32", "[32]", "in", 4),
+                ("q_resid", "bfloat16", "[rows,1536]", "out", 16),
+                _expected_kv_operand(g, "inout"),
+            ]
+            if g.is_bms:
+                expected_ptrs.extend([
+                    ("staging", "bfloat16", "[staging_slots,64,512]", "inout", 16),
+                    ("staging_slots", "int32", "[rows]", "in", 4),
+                    ("launch_rows", "bfloat16", "[rows,512]", "out", 16),
+                ])
+            if live_rows:
+                expected_ptrs.append(("live_rows_ptr", "int32", "[1]", "in", 4))
+            ptrs, scalars = _abi_with_align(prog)
+            assert ptrs == expected_ptrs, (fmt, live_rows)
+            if g.is_bms:
+                assert scalars == [
+                    ("rows", "int32"),
+                    ("staging_slot_stride", "int64"),
+                    ("launch_rows_stride", "int64"),
+                ]
+                assert prog.validate_scalars is not None
+                prog.validate_scalars((8, 0, 0))
+                prog.validate_scalars((8, 64 * 512, 512))
+                with pytest.raises(ValueError):
+                    prog.validate_scalars((8, 512, 0))
+                with pytest.raises(ValueError):
+                    prog.validate_scalars((8, 64 * 512, 256))
+            else:
+                assert scalars == [("rows", "int32")]
+
+    # 2. Split BMS latent pre-pass + open_write / seal / seal_from_launch_rows.
+    for live_rows in (False, True):
+        prog = compile_ling3_mla_bms_latent_aot(LING3_MLA, live_rows=live_rows)
+        expected_ptrs = [
+            ("qkv_a", "bfloat16", "[rows,2176]", "in", 16),
+            ("q_norm", "bfloat16", "[1536]", "in", 16),
+            ("kv_norm", "bfloat16", "[512]", "in", 16),
+            ("positions", "int64", "[rows,3]", "in", 8),
+            ("inv_freq", "float32", "[32]", "in", 4),
+            ("q_resid", "bfloat16", "[rows,1536]", "out", 16),
+            ("latent", "bfloat16", "[rows,512]", "out", 16),
+            ("rope", "bfloat16", "[rows,64]", "out", 16),
+        ]
+        if live_rows:
+            expected_ptrs.append(("live_rows_ptr", "int32", "[1]", "in", 4))
+        ptrs, scalars = _abi_with_align(prog)
+        assert ptrs == expected_ptrs
+        assert scalars == [("rows", "int32")]
+
+    for bms_fmt in ("i4m:bf16", "i4m:i8"):
+        g = LingMlaGeometry(kv_cache=bms_fmt)
+        ow = compile_ling3_mla_bms_open_write_aot(g)
+        ptrs, scalars = _abi_with_align(ow)
+        assert ptrs == [
+            ("latent", "bfloat16", "[rows,512]", "in", 16),
+            ("rope", "bfloat16", "[rows,64]", "in", 16),
+            ("cache", "uint8", f"[pages,{g.page_stride_bytes}]", "inout", 16),
+            ("staging", "bfloat16", "[staging_slots,64,512]", "inout", 16),
+            ("physical_slots", "int64", "[rows]", "in", 8),
+            ("staging_slots", "int32", "[rows]", "in", 4),
+        ]
+        assert scalars == [("staging_slot_stride", "int64"), ("num_pages", "int64"), ("rows", "int32")]
+        assert ow.validate_scalars is not None
+        ow.validate_scalars((64 * 512, 16, 8))
+        with pytest.raises(ValueError):
+            ow.validate_scalars((512, 16, 8))
+
+        seal = compile_ling3_mla_bms_seal_aot(g)
+        ptrs, scalars = _abi_with_align(seal)
+        assert ptrs == [
+            ("staging", "bfloat16", "[staging_slots,64,512]", "in", 16),
+            ("cache", "uint8", f"[pages,{g.page_stride_bytes}]", "inout", 16),
+            ("source_slots", "int32", "[count]", "in", 4),
+            ("page_ids", "int32", "[count]", "in", 4),
+        ]
+        assert scalars == [("staging_slot_stride", "int64"), ("num_pages", "int64"), ("count", "int32")]
+        assert seal.validate_scalars is not None
+        seal.validate_scalars((64 * 512, 16, 2))
+        with pytest.raises(ValueError):
+            seal.validate_scalars((0, 16, 2))
+
+        seal_from = compile_ling3_mla_bms_seal_from_launch_rows_aot(g)
+        ptrs, scalars = _abi_with_align(seal_from)
+        assert ptrs == [
+            ("launch_rows", "bfloat16", "[rows,512]", "in", 16),
+            ("cache", "uint8", f"[pages,{g.page_stride_bytes}]", "inout", 16),
+            ("token_starts", "int32", "[count]", "in", 4),
+            ("page_ids", "int32", "[count]", "in", 4),
+        ]
+        assert scalars == [("num_pages", "int64"), ("count", "int32")]
+        assert seal_from.validate_scalars is not None
+        seal_from.validate_scalars((16, 2))
+        with pytest.raises(ValueError):
+            seal_from.validate_scalars((-1, 2))
+
+    # 3. Native FP8 q_absorb, uv, and fused gate_uv (64H and 32H, decode/live/prefill).
+    for heads in (64, 32):
+        g = LingMlaGeometry(heads=heads, kv_cache="fp8")
+        for mode, live_rows in (("decode", False), ("decode", True), ("prefill", False)):
+            qa = compile_ling3_mla_q_absorb_fp8_aot(g, mode=mode, live_rows=live_rows)
+            expected_qa = [
+                ("q_raw", "bfloat16", f"[rows,{heads},192]", "in", 16),
+                ("w_uk", "uint8", f"[{heads},512,128]", "in", 16),
+                ("s_uk", "float32", f"[{heads},512,2]", "in", 4),
+                ("positions", "int64", "[rows,3]", "in", 8),
+                ("inv_freq", "float32", "[32]", "in", 4),
+                ("query", "bfloat16", f"[rows,{heads},576]", "out", 16),
+            ]
+            if live_rows:
+                expected_qa.append(("live_rows_ptr", "int32", "[1]", "in", 4))
+            assert _abi_with_align(qa) == (expected_qa, [("rows", "int32")])
+
+            uv = compile_ling3_mla_uv_fp8_aot(g, mode=mode, live_rows=live_rows)
+            expected_uv = [
+                ("attn", "bfloat16", f"[rows,{heads},512]", "in", 16),
+                ("w_uv", "uint8", f"[{heads},128,512]", "in", 16),
+                ("s_uv", "float32", f"[{heads},128,8]", "in", 4),
+                ("out", "bfloat16", f"[rows,{heads},128]", "out", 16),
+            ]
+            if live_rows:
+                expected_uv.append(("live_rows_ptr", "int32", "[1]", "in", 4))
+            assert _abi_with_align(uv) == (expected_uv, [("rows", "int32")])
+
+            guv = compile_ling3_mla_gate_uv_fp8_aot(g, mode=mode, live_rows=live_rows)
+            expected_guv = [
+                ("attn", "bfloat16", f"[rows,{heads},512]", "in", 16),
+                ("w_uv", "uint8", f"[{heads},128,512]", "in", 16),
+                ("s_uv", "float32", f"[{heads},128,8]", "in", 4),
+                ("g_logits", "bfloat16", f"[rows,{heads}]", "in", 16),
+                ("out", "bfloat16", f"[rows,{heads},128]", "out", 16),
+            ]
+            if live_rows:
+                expected_guv.append(("live_rows_ptr", "int32", "[1]", "in", 4))
+            assert _abi_with_align(guv) == (expected_guv, [("rows", "int32")])
+
+    # 4. Dense MLA decode & extend across ALL 8 KV formats + strict active_splits validate_scalars!
+    expected_dense_scalars = [
+        ("rows", "int32"),
+        ("batch", "int32"),
+        ("page_table_width", "int64"),
+        ("active_splits", "int32"),
+    ]
+    for fmt in LING3_MLA_ALL_KV_FORMATS:
+        g = LingMlaGeometry(heads=64, kv_cache=fmt)
+        # Decode (m64 + live_rows=True; plus m128 for non-BMS)
+        dec_cases = [(64, False), (64, True)] + ([] if g.is_bms else [(128, False), (128, True)])
+        for cap, live_rows in dec_cases:
+            prog = compile_ling3_dense_mla_aot(g, max_rows=cap, max_context=1048576, mode="decode", live_rows=live_rows)
+            expected_ptrs = [
+                ("query", "bfloat16", "[rows,64,576]", "in", 16),
+                _expected_kv_operand(g, "in"),
+                ("page_table", "int32", "[batch,page_table_width]", "in", 4),
+                ("cache_seqlens", "int32", "[batch]", "in", 4),
+                ("cu_seqlens_q", "int32", "[batch+1]", "in", 4),
+                ("attn", "bfloat16", "[rows,64,512]", "out", 16),
+                ("lse", "float32", "[rows,64]", "out", 4),
+                ("scratch", "uint8", "[attention_scratch_bytes]", "scratch", 16),
+            ]
+            if live_rows:
+                expected_ptrs.append(("live_rows_ptr", "int32", "[1]", "in", 4))
+            assert _abi_with_align(prog) == (expected_ptrs, expected_dense_scalars)
+            num_splits = prog.geometry["num_splits"]
+            assert num_splits == 16
+            v = prog.validate_scalars
+            assert v is not None
+            v((0, 0, 0, 1))
+            v((cap, 1, 16, 1))
+            v((cap, 1, 16, num_splits))
+            for bad_splits in (0, -1, num_splits + 1, 32, True, False):
+                with pytest.raises(ValueError, match="active_splits"):
+                    v((1, 1, 1, bad_splits))
+            for bad_vals in ((-1, 1, 1, 1), (cap + 1, 1, 1, 1), (1, -1, 1, 1), (1, 1, -1, 1), (1, 1, 1)):
+                with pytest.raises(ValueError):
+                    v(bad_vals)
+
+        # Extend (all 3 backend branches: bf16, fp8, int/bms) -> active_splits MUST be == 1!
+        ext = compile_ling3_dense_mla_aot(g, max_rows=4096, max_context=1048576, mode="extend", live_rows=False)
+        expected_ext_ptrs = [
+            ("query", "bfloat16", "[rows,64,576]", "in", 16),
+            _expected_kv_operand(g, "in"),
+            ("page_table", "int32", "[batch,page_table_width]", "in", 4),
+            ("cache_seqlens", "int32", "[batch]", "in", 4),
+            ("cu_seqlens_q", "int32", "[batch+1]", "in", 4),
+            ("attn", "bfloat16", "[rows,64,512]", "out", 16),
+            ("lse", "float32", "[rows,64]", "out", 4),
+            ("scratch", "uint8", "[attention_scratch_bytes]", "scratch", 16),
+        ]
+        assert _abi_with_align(ext) == (expected_ext_ptrs, expected_dense_scalars)
+        assert ext.geometry["num_splits"] == 1
+        ve = ext.validate_scalars
+        assert ve is not None
+        ve((0, 0, 0, 1))
+        ve((4096, 1, 64, 1))
+        for bad_splits in (0, -1, 2, 16, True, False):
+            with pytest.raises(ValueError, match="active_splits"):
+                ve((16, 1, 1, bad_splits))
+        with pytest.raises(ValueError, match="rows"):
+            ve((4097, 1, 1, 1))
+
+    # Decode with small max_context (num_splits == 2) rejects active_splits == 3!
+    small_dec = compile_ling3_dense_mla_aot(LING3_MLA, max_rows=64, max_context=128, mode="decode")
+    assert small_dec.geometry["num_splits"] == 2
+    small_dec.validate_scalars((4, 1, 2, 1))
+    small_dec.validate_scalars((4, 1, 2, 2))
+    with pytest.raises(ValueError, match="active_splits"):
+        small_dec.validate_scalars((4, 1, 2, 3))
+
+    # Direct validator constructor fail-closed checks.
+    with pytest.raises(ValueError):
+        make_ling3_dense_mla_scalar_validator(mode="bad", num_splits=1, max_rows=64)
+    with pytest.raises(ValueError):
+        make_ling3_dense_mla_scalar_validator(mode="decode", num_splits=0, max_rows=64)
+
+
+def test_ling3_positions_3t_to_rows3_contract_cpu():
+    """Verify explicit [3, T] -> [rows, 3] Int64 transpose (including negative H/W min=-3)."""
+    # Always verify the transpose contract on CPU, and when CUTEAFD_REPO_DIR (or sibling checkout)
+    # is available, cross-check directly against frozen python/reference/families/ling3/model.py!
+    candidates: list[Path] = []
+    env_dir = os.environ.get("CUTEAFD_REPO_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.extend([
+        Path("/cuteafd"),
+        Path("/home/tj/Developer/cuteafd/peerswarm.state/peers/agy/main"),
+        ROOT.parent / "cuteafd",
+    ])
+    ref_dir = next((p / "python/reference" for p in candidates if (p / "python/reference/families/ling3/model.py").is_file()), None)
+    if ref_dir is not None:
+        if str(ref_dir) not in sys.path:
+            sys.path.insert(0, str(ref_dir))
+        from families.ling3 import model as ling3_ref
+
+        # 1 image (16x16 grid with merge=2 -> 8x8=64 vision tokens, centred H/W min == -3) + 32 text tokens = 96.
+        token_types = [1] * 64 + [0] * 32
+        pos_3t = ling3_ref.vllm_mrope_positions(token_types, image_grids=[(1, 16, 16)])
+        assert pos_3t.shape == (3, 96) and pos_3t.dtype == torch.int64
+        assert int(pos_3t.min()) == -3
+    else:
+        t = torch.arange(96, dtype=torch.int64)
+        h = t - 3
+        w = t - 3
+        pos_3t = torch.stack((t, h, w), dim=0)
+        assert pos_3t.shape == (3, 96) and int(pos_3t.min()) == -3
+
+    pos_r3 = pos_3t.transpose(0, 1).contiguous()
+    assert pos_r3.shape == (96, 3)
+    assert pos_r3.dtype == torch.int64
+    assert pos_r3.is_contiguous()
+    assert int(pos_r3.min()) == -3
+    assert torch.equal(pos_r3[:, 0], pos_3t[0])
+    assert torch.equal(pos_r3[:, 1], pos_3t[1])
+    assert torch.equal(pos_r3[:, 2], pos_3t[2])

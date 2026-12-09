@@ -33,6 +33,9 @@ Verifies on SM120 (``maxq``) and SM121 (``cassowary``):
 from __future__ import annotations
 
 import math
+import os
+import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -449,6 +452,73 @@ def test_ling3_kda_l1b_oracle_and_switch_separation(heads, state_dtype):
         # Also verify chunked prefill matches L1b kda_qk_round=bf16 & beta=f32 closer than wrong policies.
         err_pre_l1b = _rel_l2(state_pre, ref_state)
         assert err_pre_l1b < _rel_l2(state_pre, state_beta_bf16)
+
+        # Decisive chunked-prefill kda_qk_round='bf16' separation test:
+        # Use two orthogonal constant-support key subspaces whose L2-normalized entries sit on
+        # opposite sides of BF16 midpoints (1/sqrt(58)=0.131306 -> 0.130859 = -0.340% DOWN on
+        # K[0:58] for even rows / V[0:64]; 1/sqrt(57)=0.132453 -> 0.132812 = +0.271% UP on
+        # K[64:121] for odd rows / V[64:128]). Opposite-sign shifts are orthogonal to RMSNorm,
+        # so BOTH state_sep AND post-norm out_sep separate decisively (>3x on state, >2x on out);
+        # a no-op prefill round_qk=False immediately flips both inequalities and fails.
+        sep_rows = 96
+        k_even = torch.zeros((128,), dtype=torch.bfloat16, device="cuda")
+        k_even[:58] = 1.0
+        k_odd = torch.zeros((128,), dtype=torch.bfloat16, device="cuda")
+        k_odd[64:121] = 1.0
+        q_both = (k_even + k_odd).contiguous()
+        v_even = torch.zeros((128,), dtype=torch.bfloat16, device="cuda")
+        v_even[:64] = 0.5
+        v_odd = torch.zeros((128,), dtype=torch.bfloat16, device="cuda")
+        v_odd[64:] = 0.5
+
+        row_even = (torch.arange(sep_rows, device="cuda") % 2 == 0).view(sep_rows, 1, 1)
+        k_sep = torch.where(row_even, k_even.view(1, 1, 128), k_odd.view(1, 1, 128)).expand(sep_rows, heads, 128).reshape(sep_rows, d).contiguous()
+        q_sep = q_both.view(1, 1, 128).expand(sep_rows, heads, 128).reshape(sep_rows, d).contiguous()
+        v_sep = torch.where(row_even, v_even.view(1, 1, 128), v_odd.view(1, 1, 128)).expand(sep_rows, heads, 128).reshape(sep_rows, d).contiguous()
+        # Uniform moderate decay: g = -5 * sigmoid(-4.119) ≈ -0.080/step (non-power-of-2 lam),
+        # small beta (sigmoid(-3.0) ≈ 0.0474 << 1 - lam) so state is linear in k with no feedback cancellation.
+        decay_sep = torch.full((sep_rows, d), -4.119, dtype=torch.bfloat16, device="cuda")
+        gate_sep = torch.zeros((sep_rows, d), dtype=torch.bfloat16, device="cuda")
+        beta_sep = torch.full((sep_rows, heads), -3.0, dtype=torch.bfloat16, device="cuda")
+        conv_w_id = torch.zeros((3 * d, 4), dtype=torch.float32, device="cuda")
+        conv_w_id[:, 3] = 1.0
+        a_log_sep = torch.zeros((heads,), dtype=torch.float32, device="cuda")
+        dt_bias_sep = torch.zeros((d,), dtype=torch.float32, device="cuda")
+        o_norm_sep = torch.ones((128,), dtype=torch.bfloat16, device="cuda")
+        init_conv_sep = torch.zeros((1, 3, 3 * d), dtype=torch.bfloat16, device="cuda")
+        init_state_sep = torch.zeros((1, heads, 128, 128), dtype=torch.float32, device="cuda")
+
+        out_sep = torch.empty((sep_rows, d), dtype=torch.bfloat16, device="cuda")
+        conv_sep = init_conv_sep.clone()
+        state_sep = init_state_sep.clone()
+        pre_prog.launch(
+            q_sep, k_sep, v_sep, decay_sep, gate_sep, beta_sep,
+            conv_w_id, a_log_sep, dt_bias_sep, o_norm_sep,
+            conv_sep, state_sep, slots, first, out_sep, replay_pre, scratch_pre,
+            scalars=(sep_rows, 0),
+        )
+        torch.cuda.synchronize()
+        ref_sep_out_bf16, ref_sep_s_bf16, _ = _ling3_kda_l1b_oracle(
+            q_sep, k_sep, v_sep, decay_sep, gate_sep, beta_sep,
+            conv_w_id, a_log_sep, dt_bias_sep, o_norm_sep,
+            init_conv_sep, init_state_sep, kda_qk_round="bf16",
+        )
+        ref_sep_out_f32, ref_sep_s_f32, _ = _ling3_kda_l1b_oracle(
+            q_sep, k_sep, v_sep, decay_sep, gate_sep, beta_sep,
+            conv_w_id, a_log_sep, dt_bias_sep, o_norm_sep,
+            init_conv_sep, init_state_sep, kda_qk_round="f32",
+        )
+        err_pre_qk_bf16 = _rel_l2(state_sep, ref_sep_s_bf16)
+        err_pre_qk_f32 = _rel_l2(state_sep, ref_sep_s_f32)
+        assert err_pre_qk_bf16 < 1.5e-3, f"prefill round_qk=bf16 state error too high: {err_pre_qk_bf16:.4e}"
+        assert err_pre_qk_bf16 * 3.0 < err_pre_qk_f32, (
+            f"prefill must match kda_qk_round='bf16' ({err_pre_qk_bf16:.4e}) >=3x closer than 'f32' ({err_pre_qk_f32:.4e})"
+        )
+        err_pre_out_bf16 = _rel_l2(out_sep, ref_sep_out_bf16)
+        err_pre_out_f32 = _rel_l2(out_sep, ref_sep_out_f32)
+        assert err_pre_out_bf16 * 1.5 < err_pre_out_f32, (
+            f"prefill out must match kda_qk_round='bf16' ({err_pre_out_bf16:.4e}) >=1.5x closer than 'f32' ({err_pre_out_f32:.4e})"
+        )
 
 
 @pytest.mark.parametrize("heads", [64, 32])
@@ -1048,6 +1118,18 @@ def test_ling3_mla_e2e_all_8_kv_modes_and_l1b_oracle(kv_cache):
             heads=heads, rope_phase_round="f32",
         )
         assert _rel_l2(k_rope_actual, ref["k_rope"]) < 4e-3
+        assert _rel_l2(ref["k_rope"], ref_f32_phase["k_rope"]) > 5e-4, (
+            "test positions must separate rope_phase_round='bf16' from 'f32'"
+        )
+        assert _rel_l2(k_rope_actual, ref["k_rope"]) < _rel_l2(k_rope_actual, ref_f32_phase["k_rope"]), (
+            "k_rope written into bf16 cache must match rope_phase_round='bf16' closer than 'f32'"
+        )
+        # Also verify zero-FP8-GEMM-noise phase rounding directly from qkv_a input to rank_norm_pack.
+        cos_b, sin_b = _ling3_mrope_phase_oracle(positions, inv_freq, rope_phase_round="bf16")
+        cos_f, sin_f = _ling3_mrope_phase_oracle(positions, inv_freq, rope_phase_round="f32")
+        kr_from_qkv_b = _rotate_interleaved(qkv_a[:, 2048:2112].float(), cos_b, sin_b).bfloat16()
+        kr_from_qkv_f = _rotate_interleaved(qkv_a[:, 2048:2112].float(), cos_f, sin_f).bfloat16()
+        assert _rel_l2(k_rope_actual, kr_from_qkv_b) * 5.0 < _rel_l2(k_rope_actual, kr_from_qkv_f)
         # Verify MTP Layer 72 verbatim reuse on independent weights & KV cache.
         w_mtp = _make_mla_layer_weights(heads, seed=50372)
         kv_mtp = _alloc_kv_cache(g, pages)
@@ -1475,4 +1557,372 @@ def test_ling3_mla_tp2_heads32_and_zero_rows_and_bf16_phase():
         heads=heads,
     )
     assert _rel_l2(out, ref["out"]) < 8e-3
+
+
+def test_ling3_mla_gate_round_bf16_separation():
+    """Decisively separate frozen L1b mla_gate_round='bf16' from unrounded 'f32' sigmoid
+    on BOTH fused BatchedFp8GateUvGemm and unfused uv_fp8 + pointwise.HeadGate."""
+    heads = 64
+    rows = 32
+    progs = _mla_progs(heads, "bf16", max_rows=64, max_context=4096)
+
+    # Part A: Exact zero-GEMM-noise check.
+    # g = 0.00775146484375 (exact BF16) has sigmoid_f32 = 0.5019379 -> bf16(sigmoid) = 0.5000000.
+    # With exact uv = 0.75: bf16(0.75 * 0.5000) = 0.375 vs bf16(0.75 * 0.5019379) = 0.376953125 (5.2e-3 diff!).
+    attn_exact = torch.zeros((rows, heads, 512), dtype=torch.bfloat16, device="cuda")
+    attn_exact[:, :, 0] = 0.75
+    w_uv_exact = torch.ones((heads, 128, 512), dtype=torch.float8_e4m3fn, device="cuda").view(torch.uint8).contiguous()
+    s_uv_exact = torch.ones((heads, 128, 8), dtype=torch.float32, device="cuda")
+    g_mid = torch.full((rows, heads), 0.00775146484375, dtype=torch.bfloat16, device="cuda")
+
+    uv_ex = torch.empty((rows, heads, 128), dtype=torch.bfloat16, device="cuda")
+    gated_unfused_ex = torch.empty_like(uv_ex)
+    gated_fused_ex = torch.empty_like(uv_ex)
+    progs["uv_dec"].launch(attn_exact, w_uv_exact, s_uv_exact, uv_ex, scalars=(rows,))
+    progs["head_gate"].launch(uv_ex, g_mid, gated_unfused_ex, scalars=(rows,))
+    progs["gate_uv_dec"].launch(attn_exact, w_uv_exact, s_uv_exact, g_mid, gated_fused_ex, scalars=(rows,))
+    torch.cuda.synchronize()
+
+    expected_bf16 = (uv_ex.float() * _bf16_round(torch.sigmoid(g_mid.float())).unsqueeze(-1)).bfloat16()
+    expected_f32 = (uv_ex.float() * torch.sigmoid(g_mid.float()).unsqueeze(-1)).bfloat16()
+    assert torch.equal(gated_fused_ex, gated_unfused_ex)
+    assert torch.equal(gated_fused_ex, expected_bf16)
+    assert _rel_l2(gated_fused_ex, expected_f32) > 5.0e-3
+
+    # Part B: Realistic random attn & native FP8 w_uv/s_uv with BF16-midpoint g_logits.
+    gen = torch.Generator(device="cuda").manual_seed(50388)
+    w = _make_mla_layer_weights(heads, seed=50389)
+    attn_rand = (torch.randn((rows, heads, 512), generator=gen, device="cuda") * 0.5).bfloat16()
+    # Alternate two exact BF16 logits whose sigmoids both round coherently DOWN by ~0.38%.
+    g_rand = torch.where(
+        (torch.arange(rows, device="cuda").unsqueeze(1) + torch.arange(heads, device="cuda").unsqueeze(0)) % 2 == 0,
+        torch.tensor(0.00775146484375, dtype=torch.bfloat16, device="cuda"),
+        torch.tensor(0.0234375, dtype=torch.bfloat16, device="cuda"),
+    )
+    uv_r = torch.empty((rows, heads, 128), dtype=torch.bfloat16, device="cuda")
+    gated_unfused_r = torch.empty_like(uv_r)
+    gated_fused_r = torch.empty_like(uv_r)
+    progs["uv_dec"].launch(attn_rand, w["w_uv"], w["s_uv"], uv_r, scalars=(rows,))
+    progs["head_gate"].launch(uv_r, g_rand, gated_unfused_r, scalars=(rows,))
+    progs["gate_uv_dec"].launch(attn_rand, w["w_uv"], w["s_uv"], g_rand, gated_fused_r, scalars=(rows,))
+    torch.cuda.synchronize()
+
+    assert torch.equal(gated_fused_r, gated_unfused_r)
+    # Exact bitwise match to bf16-rounded gate on uv_r vs >3e-3 error for unrounded f32 gate.
+    ref_uv_bf16 = (uv_r.float() * _bf16_round(torch.sigmoid(g_rand.float())).unsqueeze(-1)).bfloat16()
+    ref_uv_f32 = (uv_r.float() * torch.sigmoid(g_rand.float()).unsqueeze(-1)).bfloat16()
+    assert torch.equal(gated_fused_r, ref_uv_bf16)
+    assert _rel_l2(gated_fused_r, ref_uv_f32) > 3.0e-3
+    # Full FP32 dequantized oracle separation (BF16 output floor ~2.5e-3 vs ~4.7e-3 for unrounded f32).
+    w_uv_f32 = w["w_uv"].view(torch.float8_e4m3fn).float() * w["s_uv"].repeat_interleave(64, dim=-1)
+    uv_oracle = torch.einsum("rhd,hnd->rhn", attn_rand.float(), w_uv_f32)
+    ref_full_bf16 = uv_oracle * _bf16_round(torch.sigmoid(g_rand.float())).unsqueeze(-1)
+    ref_full_f32 = uv_oracle * torch.sigmoid(g_rand.float()).unsqueeze(-1)
+    err_full_bf16 = _rel_l2(gated_fused_r, ref_full_bf16)
+    err_full_f32 = _rel_l2(gated_fused_r, ref_full_f32)
+    assert err_full_bf16 * 1.5 < err_full_f32, (
+        f"gate_uv must match mla_gate_round='bf16' ({err_full_bf16:.4e}) >=1.5x closer than 'f32' ({err_full_f32:.4e})"
+    )
+
+
+@pytest.mark.parametrize("kv_cache", ["bf16", "fp8", "i4:i8", "i4m:bf16"])
+def test_ling3_mla_active_splits_fail_closed_gpu(kv_cache):
+    """Prove invalid active_splits (0, -1, num_splits+1 in decode; 0, -1, 2 in extend) are rejected
+    fail-closed BEFORE kernel launch via validate_scalars AND guarded in the compiled host wrapper."""
+    import cutlass
+    import cutlass.cute as cute
+    from b12x._lib.utils import current_cuda_stream, make_ptr
+
+    heads = 64
+    rows = 16
+    is_bms = kv_cache.startswith("i4m")
+    cap = 64 if is_bms else 128
+    progs = _mla_progs(heads, kv_cache, max_rows=cap, max_context=4096)
+    g = progs["g"]
+
+    query = torch.randn((rows, heads, 576), dtype=torch.bfloat16, device="cuda")
+    kv_buf = _alloc_kv_cache(g, 1)
+    pt = torch.zeros((1, 1), dtype=torch.int32, device="cuda")
+    seqlens = torch.tensor([rows], dtype=torch.int32, device="cuda")
+    cu = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
+    attn = torch.full((rows, heads, 512), float("nan"), dtype=torch.bfloat16, device="cuda")
+    lse = torch.full((rows, heads), float("nan"), dtype=torch.float32, device="cuda")
+    sc_dec = torch.full((max(256, progs["attn_dec"].scratch_bytes(cap)["scratch"]),), 0xA5, dtype=torch.uint8, device="cuda")
+    sc_ext = torch.full((256,), 0xA5, dtype=torch.uint8, device="cuda")
+    lr = torch.tensor([rows], dtype=torch.int32, device="cuda")
+
+    num_splits = progs["attn_dec"].geometry["num_splits"]
+    assert num_splits == 16
+
+    # 1. Python AotProgram.launch() must fail closed with ValueError BEFORE launching any kernel.
+    for bad_dec in (0, -1, num_splits + 1):
+        with pytest.raises(ValueError, match="active_splits"):
+            progs["attn_dec"].launch(query, kv_buf, pt, seqlens, cu, attn, lse, sc_dec,
+                                     scalars=(rows, 1, 1, bad_dec))
+        with pytest.raises(ValueError, match="active_splits"):
+            progs["attn_dec_live"].launch(query, kv_buf, pt, seqlens, cu, attn, lse, sc_dec, lr,
+                                          scalars=(rows, 1, 1, bad_dec))
+    for bad_ext in (0, -1, 2):
+        with pytest.raises(ValueError, match="active_splits"):
+            progs["attn_ext"].launch(query, kv_buf, pt, seqlens, cu, attn, lse, sc_ext,
+                                     scalars=(rows, 1, 1, bad_ext))
+    torch.cuda.synchronize()
+    assert torch.isnan(attn).all() and torch.isnan(lse).all()
+
+    # 2. Defense-in-depth: even bypassing AotProgram.launch() and calling compiled C/MLIR host
+    #    wrapper directly with out-of-range active_splits must NOT launch any kernel or corrupt output.
+    def _raw_call(prog, tensors, scalars):
+        ptrs = [
+            make_ptr(o.cute_dtype, int(t.data_ptr()), cute.AddressSpace.gmem, assumed_align=o.align)
+            for o, t in zip(prog.operands, tensors)
+        ]
+        vals = [s.value(v) for s, v in zip(prog.scalars, scalars)]
+        prog.compiled(*ptrs, *vals, current_cuda_stream())
+
+    dec_tensors = (query, kv_buf, pt, seqlens, cu, attn, lse, sc_dec)
+    for bad_dec in (0, -1, num_splits + 1):
+        _raw_call(progs["attn_dec"], dec_tensors, (rows, 1, 1, bad_dec))
+    ext_tensors = (query, kv_buf, pt, seqlens, cu, attn, lse, sc_ext)
+    for bad_ext in (0, -1, 2):
+        _raw_call(progs["attn_ext"], ext_tensors, (rows, 1, 1, bad_ext))
+    torch.cuda.synchronize()
+    assert torch.isnan(attn).all() and torch.isnan(lse).all()
+
+
+def _resolve_cuteafd_repo() -> Path | None:
+    env_dir = os.environ.get("CUTEAFD_REPO_DIR")
+    if env_dir:
+        p = Path(env_dir)
+        assert (p / "python/reference/families/ling3/model.py").is_file(), (
+            f"CUTEAFD_REPO_DIR={env_dir!r} does not contain python/reference/families/ling3/model.py"
+        )
+        return p
+    for candidate in (
+        Path("/cuteafd"),
+        Path("/home/tj/Developer/cuteafd/peerswarm.state/peers/agy/main"),
+        Path(__file__).resolve().parents[3] / "cuteafd",
+    ):
+        if (candidate / "python/reference/families/ling3/model.py").is_file():
+            return candidate
+    return None
+
+
+def test_ling3_direct_frozen_reference_model_py():
+    """Directly import frozen ``python/reference/families/ling3/model.py`` (#514) and verify
+    KDA decode + KDA prefill + Gated MLA decode + prefill with explicit [3, T] -> [rows, 3]
+    vLLM M-RoPE transpose (including negative centred H/W min == -3)."""
+    cuteafd_repo = _resolve_cuteafd_repo()
+    if cuteafd_repo is None:
+        pytest.skip("CUTEAFD_REPO_DIR not set and frozen families/ling3/model.py not found")
+
+    ref_root = cuteafd_repo / "python/reference"
+    if str(ref_root) not in sys.path:
+        sys.path.insert(0, str(ref_root))
+    from families.ling3 import model as ling3_ref
+    from b12x.integration.cuteafd._glmf_kernels import kda_replay_layout
+
+    fixture_dir = cuteafd_repo / "rust/crates/cuteafd-loader/src/families/ling3/fixtures"
+    cfg = ling3_ref.load_config(fixture_dir)
+    n = ling3_ref.DEFAULT_NUMERICS
+    assert (n.kda_gate, n.kda_beta, n.kda_qk_round, n.kda_onorm_gate) == ("lower_bound", "f32", "bf16", "sigmoid")
+    assert (n.mla_norm_round, n.mrope_layout, n.rope_pairing, n.rope_phase_round) == (
+        "f32", "video_rope", "interleaved", "bf16"
+    )
+    assert (n.mla_softmax_scale, n.mla_gate_input, n.mla_gate_round) == ("qk_head_dim", "normed", "bf16")
+
+    rows = 96
+    heads = 64
+    d = heads * 128
+    gen = torch.Generator(device="cuda").manual_seed(50390)
+    x = (torch.randn((rows, 4096), generator=gen, device="cuda") * 0.4).bfloat16()
+
+    # 1. Explicit [3, T] -> [rows, 3] positions transpose via frozen vllm_mrope_positions (min == -3!).
+    token_types = [1] * 64 + [0] * 32  # 16x16 image (merge=2 -> 8x8=64 vision tokens, centred min=-3) + 32 text
+    pos_3t = ling3_ref.vllm_mrope_positions(token_types, image_grids=[(1, 16, 16)])
+    assert pos_3t.shape == (3, rows) and pos_3t.dtype == torch.int64
+    assert int(pos_3t.min()) == -3
+    positions_r3 = pos_3t.transpose(0, 1).contiguous().to(device="cuda", dtype=torch.int64)
+    assert positions_r3.shape == (rows, 3) and int(positions_r3.min()) == -3
+    inv_freq = ling3_ref.inv_freq(cfg).to("cuda")
+
+    # 2. Direct model.py KDA decode (m128) + chunked prefill (m256) with native FP8 projections.
+    w_q, s_q = _make_fp8_weight(d, 4096, gen, std=0.04)
+    w_k, s_k = _make_fp8_weight(d, 4096, gen, std=0.04)
+    w_v, s_v = _make_fp8_weight(d, 4096, gen, std=0.04)
+    w_f, s_f = _make_fp8_weight(d, 4096, gen, std=0.04)
+    w_g_kda, s_g_kda = _make_fp8_weight(d, 4096, gen, std=0.04)
+    w_o, s_o = _make_fp8_weight(4096, d, gen, std=0.04)
+    w_b = (torch.randn((heads, 4096), generator=gen, device="cuda") * 0.05).bfloat16()
+    conv_q = (torch.randn((d, 1, 4), generator=gen, device="cuda") * 0.25).bfloat16()
+    conv_k = (torch.randn((d, 1, 4), generator=gen, device="cuda") * 0.25).bfloat16()
+    conv_v = (torch.randn((d, 1, 4), generator=gen, device="cuda") * 0.25).bfloat16()
+    a_log = torch.log(torch.rand((heads,), generator=gen, device="cuda") * 3.0 + 0.5).float()
+    dt_bias = (torch.randn((d,), generator=gen, device="cuda") * 0.1).float()
+    o_norm = (1.0 + torch.randn((128,), generator=gen, device="cuda") * 0.1).bfloat16()
+
+    w_kda_ref = {
+        "attention.q_proj.weight": ling3_ref.dequant_fp8(w_q.view(torch.float8_e4m3fn), s_q),
+        "attention.k_proj.weight": ling3_ref.dequant_fp8(w_k.view(torch.float8_e4m3fn), s_k),
+        "attention.v_proj.weight": ling3_ref.dequant_fp8(w_v.view(torch.float8_e4m3fn), s_v),
+        "attention.f_proj.weight": ling3_ref.dequant_fp8(w_f.view(torch.float8_e4m3fn), s_f),
+        "attention.g_proj.weight": ling3_ref.dequant_fp8(w_g_kda.view(torch.float8_e4m3fn), s_g_kda),
+        "attention.b_proj.weight": w_b.float(),
+        "attention.q_conv1d.weight": conv_q.float(),
+        "attention.k_conv1d.weight": conv_k.float(),
+        "attention.v_conv1d.weight": conv_v.float(),
+        "attention.A_log": a_log,
+        "attention.dt_bias": dt_bias,
+        "attention.o_norm.weight": o_norm.float(),
+        "attention.o_proj.weight": ling3_ref.dequant_fp8(w_o.view(torch.float8_e4m3fn), s_o),
+    }
+    ref_kda_out_dec, ref_kda_st_dec = ling3_ref.kda_attention(x.float(), w_kda_ref, cfg, state=None, recurrent=True)
+    ref_kda_out_pre, ref_kda_st_pre = ling3_ref.kda_attention(x.float(), w_kda_ref, cfg, state=None, recurrent=False)
+    ref_s_dec_vk = ref_kda_st_dec["recurrent"].transpose(-1, -2)  # [H, K, V] -> [H, V, K]
+    ref_s_pre_vk = ref_kda_st_pre["recurrent"].transpose(-1, -2)
+
+    p_proj = _fp8_lin_prog(4096, d, max_rows=128, decode=True)
+    p_o = _fp8_lin_prog(d, 4096, max_rows=128, decode=True)
+    p_b = _bf16_proj_prog(4096, heads)
+    sc_proj = torch.empty(p_proj.scratch_bytes(rows)["scratch"], dtype=torch.uint8, device="cuda")
+    sc_o = torch.empty(p_o.scratch_bytes(rows)["scratch"], dtype=torch.uint8, device="cuda")
+
+    def _run_fp8(prog, inp_t, w_u8, s_t, sc_t):
+        out_t = torch.empty((rows, w_u8.shape[0]), dtype=torch.bfloat16, device="cuda")
+        prog.launch(inp_t, w_u8, s_t, out_t, sc_t, scalars=(rows, 0))
+        return out_t
+
+    q_p = _run_fp8(p_proj, x, w_q, s_q, sc_proj)
+    k_p = _run_fp8(p_proj, x, w_k, s_k, sc_proj)
+    v_p = _run_fp8(p_proj, x, w_v, s_v, sc_proj)
+    f_p = _run_fp8(p_proj, x, w_f, s_f, sc_proj)
+    g_p = _run_fp8(p_proj, x, w_g_kda, s_g_kda, sc_proj)
+    b_p = torch.empty((rows, heads), dtype=torch.bfloat16, device="cuda")
+    p_b.launch(x, w_b, b_p, scalars=(rows,))
+    conv_w = torch.cat([conv_q.squeeze(1), conv_k.squeeze(1), conv_v.squeeze(1)], dim=0).float().contiguous()
+
+    dec_prog = _kda_prog(heads, 128, decode=True, state_dtype="float32")
+    pre_prog = _kda_prog(heads, 256, decode=False, state_dtype="float32")
+    slots0 = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    first0 = torch.zeros(rows, dtype=torch.int32, device="cuda")
+
+    # KDA decode m128
+    core_dec = torch.empty((rows, d), dtype=torch.bfloat16, device="cuda")
+    conv_st_dec = torch.zeros((1, 3, 3 * d), dtype=torch.bfloat16, device="cuda")
+    st_dec = torch.zeros((1, heads, 128, 128), dtype=torch.float32, device="cuda")
+    rep_dec = torch.zeros(kda_replay_layout(heads, 3 * d, 128)[2] // 4, device="cuda")
+    sc_kda_dec = torch.empty(dec_prog.scratch_bytes(128)["scratch"], dtype=torch.uint8, device="cuda")
+    dec_prog.launch(q_p, k_p, v_p, f_p, g_p, b_p, conv_w, a_log, dt_bias, o_norm,
+                    conv_st_dec, st_dec, slots0, first0, core_dec, rep_dec, sc_kda_dec, scalars=(rows, 0))
+    out_kda_dec = _run_fp8(p_o, core_dec, w_o, s_o, sc_o)
+
+    # KDA chunked prefill m256
+    core_pre = torch.empty((rows, d), dtype=torch.bfloat16, device="cuda")
+    conv_st_pre = torch.zeros((1, 3, 3 * d), dtype=torch.bfloat16, device="cuda")
+    st_pre = torch.zeros((1, heads, 128, 128), dtype=torch.float32, device="cuda")
+    rep_pre = torch.zeros(kda_replay_layout(heads, 3 * d, 64)[2] // 4, device="cuda")
+    sc_kda_pre = torch.empty(pre_prog.scratch_bytes(256)["scratch"], dtype=torch.uint8, device="cuda")
+    pre_prog.launch(q_p, k_p, v_p, f_p, g_p, b_p, conv_w, a_log, dt_bias, o_norm,
+                    conv_st_pre, st_pre, slots0, first0, core_pre, rep_pre, sc_kda_pre, scalars=(rows, 0))
+    out_kda_pre = _run_fp8(p_o, core_pre, w_o, s_o, sc_o)
+    torch.cuda.synchronize()
+
+    assert _rel_l2(out_kda_dec, ref_kda_out_dec) < 1.2e-2
+    assert _rel_l2(st_dec[0], ref_s_dec_vk) < 1.0e-2
+    assert _rel_l2(out_kda_pre, ref_kda_out_pre) < 1.5e-2
+    assert _rel_l2(st_pre[0], ref_s_pre_vk) < 1.0e-2
+
+    # 3. Direct model.py Gated MLA prefill (extend) AND decode (tail 32 rows, active_splits=2)
+    #    passing [3, T] directly to model.py and transposed [rows, 3] to Ling kernels!
+    w = _make_mla_layer_weights(heads, seed=50391)
+    w_mla_ref = {
+        "attention.q_a_proj.weight": ling3_ref.dequant_fp8(w["q_a_w"].view(torch.float8_e4m3fn), w["q_a_s"]),
+        "attention.q_a_layernorm.weight": w["q_a_norm"].float(),
+        "attention.q_b_proj.weight": ling3_ref.dequant_fp8(w["w_q_b"].view(torch.float8_e4m3fn), w["s_q_b"]),
+        "attention.kv_a_proj_with_mqa.weight": ling3_ref.dequant_fp8(w["kv_a_w"].view(torch.float8_e4m3fn), w["kv_a_s"]),
+        "attention.kv_a_layernorm.weight": w["kv_a_norm"].float(),
+        "attention.kv_b_proj.weight": ling3_ref.dequant_fp8(w["kv_b_w"].view(torch.float8_e4m3fn), w["kv_b_s"]),
+        "attention.g_proj.weight": w["w_g"].float(),
+        "attention.dense.weight": ling3_ref.dequant_fp8(w["w_dense"].view(torch.float8_e4m3fn), w["s_dense"]),
+    }
+    ref_mla_out = ling3_ref.mla_attention(x.float(), w_mla_ref, cfg, pos_3t.to("cuda"))
+
+    p_qkv = _fp8_lin_prog(4096, 2176, max_rows=128, decode=True)
+    p_qb = _fp8_lin_prog(1536, heads * 192, max_rows=128, decode=True)
+    p_g = _bf16_proj_prog(4096, heads)
+    p_dense = _fp8_lin_prog(heads * 128, 4096, max_rows=128, decode=True)
+
+    qkv_a = _run_fp8(p_qkv, x, w["w_qkv_a"], w["s_qkv_a"],
+                     torch.empty(p_qkv.scratch_bytes(rows)["scratch"], dtype=torch.uint8, device="cuda"))
+    g_logits = torch.empty((rows, heads), dtype=torch.bfloat16, device="cuda")
+    p_g.launch(x, w["w_g"], g_logits, scalars=(rows,))
+
+    dec_rows = 32
+    pt = torch.tensor([[0, 1]], dtype=torch.int32, device="cuda")
+    seqlens = torch.tensor([rows], dtype=torch.int32, device="cuda")
+    cu_ext = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
+    cu_dec = torch.tensor([0, dec_rows], dtype=torch.int32, device="cuda")
+    slots_i64 = torch.arange(rows, dtype=torch.int64, device="cuda")
+    sc_qb = torch.empty(p_qb.scratch_bytes(rows)["scratch"], dtype=torch.uint8, device="cuda")
+    sc_dense = torch.empty(p_dense.scratch_bytes(rows)["scratch"], dtype=torch.uint8, device="cuda")
+
+    for kv_cache, tol in (("bf16", 1.2e-2), ("fp8", 4.5e-2), ("i4m:bf16", 1.3e-1)):
+        dec_cap = 64 if kv_cache.startswith("i4m") else 128
+        progs = _mla_progs(heads, kv_cache, max_rows=dec_cap, max_context=4096)
+        g = progs["g"]
+        kv_buf = _alloc_kv_cache(g, 2)
+        q_resid = torch.empty((rows, 1536), dtype=torch.bfloat16, device="cuda")
+        if g.is_bms:
+            staging = torch.empty((1, 64, 512), dtype=torch.bfloat16, device="cuda")
+            st_slots = torch.cat([
+                torch.full((64,), -1, dtype=torch.int32, device="cuda"),
+                torch.zeros(32, dtype=torch.int32, device="cuda"),
+            ])
+            launch_rows = torch.empty((rows, 512), dtype=torch.bfloat16, device="cuda")
+            progs["pack"].launch(
+                qkv_a, w["q_a_norm"], w["kv_a_norm"], slots_i64, positions_r3, inv_freq, q_resid, kv_buf,
+                staging, st_slots, launch_rows, scalars=(rows, 64 * 512, 512),
+            )
+            progs["bms_seal_from"].launch(
+                launch_rows, kv_buf,
+                torch.tensor([0], dtype=torch.int32, device="cuda"),
+                torch.tensor([0], dtype=torch.int32, device="cuda"),
+                scalars=(2, 1),
+            )
+        else:
+            progs["pack"].launch(
+                qkv_a, w["q_a_norm"], w["kv_a_norm"], slots_i64, positions_r3, inv_freq, q_resid, kv_buf,
+                scalars=(rows,),
+            )
+
+        q_raw = _run_fp8(p_qb, q_resid, w["w_q_b"], w["s_q_b"], sc_qb).view(rows, heads, 192)
+        query = torch.empty((rows, heads, 576), dtype=torch.bfloat16, device="cuda")
+        progs["q_absorb_dec"].launch(q_raw, w["w_uk"], w["s_uk"], positions_r3, inv_freq, query, scalars=(rows,))
+
+        # Prefill (extend) over all 96 rows
+        attn_ext = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device="cuda")
+        lse_ext = torch.empty((rows, heads), dtype=torch.float32, device="cuda")
+        sc_ext = torch.empty(max(256, progs["attn_ext"].scratch_bytes(rows)["scratch"]), dtype=torch.uint8, device="cuda")
+        progs["attn_ext"].launch(query, kv_buf, pt, seqlens, cu_ext, attn_ext, lse_ext, sc_ext, scalars=(rows, 1, 2, 1))
+        gated_ext = torch.empty((rows, heads, 128), dtype=torch.bfloat16, device="cuda")
+        progs["gate_uv_dec"].launch(attn_ext, w["w_uv"], w["s_uv"], g_logits, gated_ext, scalars=(rows,))
+        out_ext = _run_fp8(p_dense, gated_ext.view(rows, heads * 128), w["w_dense"], w["s_dense"], sc_dense)
+
+        # Decode over tail 32 rows (with active_splits=2!)
+        attn_dec = torch.empty((dec_rows, heads, 512), dtype=torch.bfloat16, device="cuda")
+        lse_dec = torch.empty((dec_rows, heads), dtype=torch.float32, device="cuda")
+        sc_dec = torch.empty(max(256, progs["attn_dec"].scratch_bytes(dec_cap)["scratch"]), dtype=torch.uint8, device="cuda")
+        progs["attn_dec"].launch(query[rows - dec_rows:].contiguous(), kv_buf, pt, seqlens, cu_dec,
+                                 attn_dec, lse_dec, sc_dec, scalars=(dec_rows, 1, 2, 2))
+        gated_dec = torch.empty((dec_rows, heads, 128), dtype=torch.bfloat16, device="cuda")
+        progs["gate_uv_dec"].launch(attn_dec, w["w_uv"], w["s_uv"], g_logits[rows - dec_rows:].contiguous(),
+                                    gated_dec, scalars=(dec_rows,))
+        out_dec = torch.empty((dec_rows, 4096), dtype=torch.bfloat16, device="cuda")
+        p_dense.launch(gated_dec.view(dec_rows, heads * 128), w["w_dense"], w["s_dense"], out_dec, sc_dense,
+                       scalars=(dec_rows, 0))
+        torch.cuda.synchronize()
+
+        assert _rel_l2(out_ext, ref_mla_out) < tol, f"{kv_cache} prefill vs model.py: {_rel_l2(out_ext, ref_mla_out):.4e}"
+        assert _rel_l2(out_dec, ref_mla_out[rows - dec_rows:]) < tol, (
+            f"{kv_cache} decode vs model.py: {_rel_l2(out_dec, ref_mla_out[rows - dec_rows:]):.4e}"
+        )
 

@@ -32,6 +32,7 @@ prefill/extend (``m4096``):
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 import math
@@ -71,7 +72,6 @@ from b12x.attention._shared.kv_int_quant import (
 )
 from b12x.attention._shared.mla.bms import (
     MLA_BMS_CHANNELS,
-    MLA_BMS_HEADER_BYTES,
     mla_bms_page_stride,
     zero_mla_bms_headers,
 )
@@ -356,6 +356,63 @@ def ling3_attention_layout(g: LingMlaGeometry, rows: int, *, max_context: int, m
         partial_lse_bytes=lse,
         scratch_bytes=part + lse,
     )
+
+
+def make_ling3_dense_mla_scalar_validator(
+    *,
+    mode: str,
+    num_splits: int,
+    max_rows: int,
+) -> Callable[[Sequence[object]], None]:
+    """Build host ``validate_scalars`` contract for ``compile_ling3_dense_mla_aot``.
+
+    Enforces fail-closed bounds before kernel launch:
+    - ``rows`` in ``0..max_rows``, ``batch >= 0``, ``page_table_width >= 0``
+    - decode mode: ``1 <= active_splits <= num_splits`` (prevents scratch OOB)
+    - extend mode: ``active_splits == 1`` (prevents concurrent race on ``attn``/``lse``)
+    """
+    if mode not in ("decode", "extend"):
+        raise ValueError(f"Ling dense MLA mode must be 'decode' or 'extend', got {mode!r}")
+    if isinstance(num_splits, bool) or not isinstance(num_splits, int) or num_splits < 1:
+        raise ValueError(f"Ling dense MLA num_splits must be >= 1, got {num_splits!r}")
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
+        raise ValueError(f"Ling dense MLA max_rows must be >= 1, got {max_rows!r}")
+    expected_splits = 1 if mode == "extend" else int(num_splits)
+
+    def _validate(scalars: Sequence[object]) -> None:
+        if len(scalars) != 4:
+            raise ValueError(
+                f"ling3_dense_mla expects 4 scalars (rows, batch, page_table_width, active_splits), "
+                f"got {len(scalars)}"
+            )
+        rows, batch, page_table_width, active_splits = scalars
+        for name, val in (
+            ("rows", rows),
+            ("batch", batch),
+            ("page_table_width", page_table_width),
+            ("active_splits", active_splits),
+        ):
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"ling3_dense_mla {name} must be an int, got {val!r}")
+        if not 0 <= rows <= max_rows:
+            raise ValueError(f"ling3_dense_mla rows must be in 0..{max_rows}, got {rows}")
+        if batch < 0:
+            raise ValueError(f"ling3_dense_mla batch must be non-negative, got {batch}")
+        if page_table_width < 0:
+            raise ValueError(f"ling3_dense_mla page_table_width must be non-negative, got {page_table_width}")
+        if mode == "extend":
+            if active_splits != 1:
+                raise ValueError(
+                    f"ling3_dense_mla extend mode requires active_splits == 1, got {active_splits}"
+                )
+        else:
+            if not 1 <= active_splits <= expected_splits:
+                raise ValueError(
+                    f"ling3_dense_mla decode mode requires 1 <= active_splits <= {expected_splits}, "
+                    f"got {active_splits}"
+                )
+
+    return _validate
 
 
 # ---------------------------------------------------------------------------
@@ -1062,7 +1119,7 @@ class _LingDenseMlaAttention:
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
     ):
-        if rows > Int32(0):
+        if rows > Int32(0) and active_splits >= Int32(1) and active_splits <= Int32(self.splits):
             g = self.g
             score_scale_log2 = Float32(g.softmax_scale * math.log2(math.e))
             q = cute.make_tensor(cute.recast_ptr(query, dtype=cutlass.Uint8), cute.make_layout((1,)))
@@ -1163,6 +1220,36 @@ class _LingDenseMlaAttentionLive:
             attn, lse, scratch, rows, batch, page_table_width, active_splits,
             stream, live_rows_ptr=live_rows_ptr,
         )
+
+
+class _LingExtendAsDenseMla:
+    """Host-guarded extend adapter enforcing ``rows > 0`` and ``active_splits == 1`` even via raw C FFI."""
+
+    def __init__(self, inner: object):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        query: cute.Pointer,
+        kv_cache: cute.Pointer,
+        page_table: cute.Pointer,
+        cache_seqlens: cute.Pointer,
+        cu_seqlens_q: cute.Pointer,
+        attn: cute.Pointer,
+        lse: cute.Pointer,
+        scratch: cute.Pointer,
+        rows: Int32,
+        batch: Int32,
+        page_table_width: Int64,
+        active_splits: Int32,
+        stream: cuda.CUstream,
+    ):
+        if rows > Int32(0) and active_splits == Int32(1):
+            self.inner(
+                query, kv_cache, page_table, cache_seqlens, cu_seqlens_q,
+                attn, lse, scratch, rows, batch, page_table_width, active_splits, stream,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1752,7 +1839,12 @@ def compile_ling3_dense_mla_aot(
         Scalar("rows"),
         Scalar("batch"),
         Scalar("page_table_width", "int64"),
-        Scalar("active_splits"),
+        Scalar("active_splits", note="1..num_splits in decode; must be 1 in extend"),
+    )
+    validate_scalars = make_ling3_dense_mla_scalar_validator(
+        mode=mode,
+        num_splits=(1 if mode == "extend" else layout["num_splits"]),
+        max_rows=max_rows,
     )
     if g.kv_cache == "fp8" and mode == "extend":
         ext_layout = {
@@ -1764,13 +1856,15 @@ def compile_ling3_dense_mla_aot(
             "scratch_bytes": 0,
         }
         return compile_program(
-            _Fp8PrefillAsDenseMla(g, DEFAULT_FP8_PREFILL_TILE),
+            _LingExtendAsDenseMla(_Fp8PrefillAsDenseMla(g, DEFAULT_FP8_PREFILL_TILE)),
             name=sym,
             operands=operands,
             scalars=scalars,
             key=("ling3_dense_mla", g, max_rows, max_context, mode, "native_fp8_prefill", DEFAULT_FP8_PREFILL_TILE),
             scratch={"scratch": lambda rows: 0},
             geometry={**base_geom, **ext_layout, "native_fp8_prefill": list(DEFAULT_FP8_PREFILL_TILE)},
+            version=2,
+            validate_scalars=validate_scalars,
             doc=compile_ling3_dense_mla_aot.__doc__,
         )
     if g.is_int_kv and mode == "extend":
@@ -1783,7 +1877,7 @@ def compile_ling3_dense_mla_aot(
             "scratch_bytes": 0,
         }
         return compile_program(
-            _IntPrefillAsDenseMla(g, bms=g.is_bms),
+            _LingExtendAsDenseMla(_IntPrefillAsDenseMla(g, bms=g.is_bms)),
             name=sym,
             operands=operands,
             scalars=scalars,
@@ -1791,6 +1885,8 @@ def compile_ling3_dense_mla_aot(
                  DEFAULT_INT_PREFILL_TILE, g.kv_cache_tag) + (("sealkv_i4_v1",) if g.is_bms else ()),
             scratch={"scratch": lambda rows: 0},
             geometry={**base_geom, **ext_layout, "native_int_prefill": list(DEFAULT_INT_PREFILL_TILE)},
+            version=2,
+            validate_scalars=validate_scalars,
             doc=compile_ling3_dense_mla_aot.__doc__,
         )
     inner = _LingDenseMlaAttention(g, max_rows, max_context, mode, live_rows=live_rows)
@@ -1807,6 +1903,8 @@ def compile_ling3_dense_mla_aot(
         ) + (("live_rows",) if live_rows else ()) + (("sealkv_i4_v1",) if g.is_bms else ()),
         scratch={"scratch": lambda rows: ling3_attention_layout(g, rows, max_context=max_context, mode=mode)["scratch_bytes"]},
         geometry={**base_geom, **layout, **({"live_rows": True} if live_rows else {})},
+        version=2,
+        validate_scalars=validate_scalars,
         doc=compile_ling3_dense_mla_aot.__doc__,
     )
 
@@ -2036,6 +2134,7 @@ __all__ = [
     "ling3_attention_layout",
     "ling3_dense_mla_layout",
     "ling3_mla_program_inventory",
+    "make_ling3_dense_mla_scalar_validator",
     "pack_ling3_kv_b_fp8",
     "pack_ling3_qkv_a_fp8",
 ]
