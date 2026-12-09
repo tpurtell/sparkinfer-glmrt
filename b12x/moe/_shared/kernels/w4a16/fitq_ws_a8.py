@@ -867,7 +867,7 @@ class FitqTopKSumA8Kernel:
         svh_flat = cute.make_tensor(svh_ptr, layout=cute.make_layout((Int64(1),), stride=(1,)))
         if cutlass.const_expr(self.direct):
             self.finalize_direct(fc2_flat, output_flat, active_m).launch(
-                grid=((self.hidden_size + 255) // 256, active_m, 1), block=[256, 1, 1], stream=stream)
+                grid=(active_m, (self.hidden_size + 255) // 256, 1), block=[256, 1, 1], stream=stream)
         else:
             self.kernel_a8(
                 fc2_flat,
@@ -888,7 +888,7 @@ class FitqTopKSumA8Kernel:
     @cute.kernel
     def finalize_direct(self, fc2: cute.Tensor, output: cute.Tensor, active_m: Int32):
         tid, _, _ = cute.arch.thread_idx()
-        group, token, _ = cute.arch.block_idx()
+        token, group, _ = cute.arch.block_idx()
         col = Int32(group) * Int32(256) + Int32(tid)
         if col < Int32(self.hidden_size):
             row = Int64(token) * Int64(4 * (self.hidden_size + 4))
