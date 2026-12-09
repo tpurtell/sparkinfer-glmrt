@@ -173,3 +173,44 @@ def test_a8_live_rows_twin_matches_exact(checkpoint, rows):
     live.launch(padded_source, padded_ids, *planes, padded_map, got, scratch, live_rows,
                 scalars=(bucket, bucket))
     assert torch.equal(got[:rows], want)
+
+
+def _synthetic_planes(experts, width, device):
+    """Random MXFP4 planes in the checkpoint layout; E8M0 scales near 2^0 keep values finite."""
+    g = torch.Generator().manual_seed(width)
+    up = torch.randint(0, 256, (experts, width, 4096), dtype=torch.uint8, generator=g)
+    us = torch.randint(118, 124, (experts, width, 256), dtype=torch.uint8, generator=g)
+    down = torch.randint(0, 256, (experts, 8192, width // 2), dtype=torch.uint8, generator=g)
+    ds = torch.randint(118, 124, (experts, 8192, width // 32), dtype=torch.uint8, generator=g)
+    return tuple(t.to(device) for t in (up, us, down, ds))
+
+
+@pytest.mark.parametrize("activations", ["a8", "a4"])
+@pytest.mark.parametrize("width,input_format", [(672, "fp8"), (2048, "bf16")])
+def test_synthetic_launch_matrix(activations, width, input_format):
+    """Checkpoint-free launches of the A8 programs (and the A4 control) over every row
+    bucket, a ragged K32 width and a trailing expert: finite outputs and one-row == batch
+    bits. Sized for compute-sanitizer runs on hosts without the checkpoint."""
+    device = require_b12x()
+    if activations == "a8":
+        from b12x.integration.cuteafd.ergo_mxfp4_a8 import compile_ergo_mxfp4_a8_partials_aot as compile_
+    else:
+        from b12x.integration.cuteafd.ergo_mxfp4 import compile_ergo_mxfp4_partials_aot as compile_
+    planes = _synthetic_planes(2, width, device)
+    for format in ("bf16", "fp8", "nvfp4"):
+        program = compile_(slice_width=width, input_format=input_format, format=format)
+        for route_ids in (_concentrated_route_ids(5, 2), _concentrated_route_ids(24, 4),
+                          _concentrated_route_ids(100, 14), _concentrated_route_ids(136, 19)):
+            m = route_ids.shape[0]
+            x = torch.randn(m, 8192) * 4
+            source = (_encode(x, "fp8") if input_format == "fp8" else x.bfloat16()).to(device)
+            ids = route_ids.to(device=device, dtype=torch.int32)
+            mapped = torch.arange(m, dtype=torch.int32, device=device).view(torch.uint32)
+            scratch = torch.empty(program.scratch_bytes(m)["scratch"], dtype=torch.uint8, device=device)
+            out = torch.empty_like(_encode(torch.zeros(m, 8, 8192), format), device=device)
+            program.launch(source, ids, *planes, mapped, out, scratch, scalars=(m, m))
+            assert torch.isfinite(_decode(out.cpu(), format, 8192)).all()
+            one = torch.empty_like(out[:1])
+            for r in sorted({0, m - 1}):
+                program.launch(source, ids, *planes, mapped[r:r + 1], one, scratch, scalars=(1, m))
+                assert torch.equal(one, out[r:r + 1])
