@@ -52,9 +52,7 @@ def test_partial_compile_contract(monkeypatch):
     assert p["geometry"]["lse_base"] == 2
     assert p["geometry"]["heads_per_tile"] == 16 and p8["geometry"]["heads_per_tile"] == 8
     assert p["key"] != p8["key"]
-    assert k.kimi_context_heads_per_tile(rows=1) == 8
-    assert k.kimi_context_heads_per_tile(rows=4) == 16
-    assert k.kimi_context_heads_per_tile(rows=16) == 16
+    assert [k.kimi_context_heads_per_tile(rows=r) for r in range(1, 129)] == [8] * 128
     launch = calls[0][0]
     assert launch.forward.query_tile == 1 and launch.forward.num_heads == 48
     assert launch.smem.heads_per_tile == 16 and calls[1][0].smem.heads_per_tile == 8

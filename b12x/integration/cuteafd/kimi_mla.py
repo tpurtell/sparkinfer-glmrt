@@ -2076,14 +2076,15 @@ def compile_kimi_dense_mla_aot(g=KimiMlaGeometry(), *, max_rows=64, max_context=
                   **({"live_rows": True} if live_rows else {}), **bms_geometry})
 
 
-KIMI_CONTEXT_H16_MIN_ROWS = 4
-
-
 def kimi_context_heads_per_tile(*, rows: int) -> int:
-    """Choose the compiled partial head tile for a graph row bucket before capture."""
+    """Use the scalar-decode head tile for every Context graph width.
+
+    Both t8 and t16 are still compiled, but strict decode/verify parity must
+    never select a different arithmetic route because of aggregate row count.
+    """
     if rows <= 0:
         raise ValueError("invalid Kimi context row count")
-    return 8 if rows < KIMI_CONTEXT_H16_MIN_ROWS else 16
+    return 8
 
 
 def kimi_context_split_plan(*, owned_pages: int, rows: int, sm_count: int) -> int:
