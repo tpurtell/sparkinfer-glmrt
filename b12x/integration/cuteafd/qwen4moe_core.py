@@ -198,6 +198,8 @@ def program_inventory(*, include_bms: bool = False, include_rht128: bool = False
         add(stem, 4096, getattr(qwen4, f"compile_qwen4_{stem}_aot"))
     add("router_scores", 4096, compile_router_scores)
     add("router_partials", 4096, compile_router_partials)
+    add("add_post_norm", 4096, qwen4.compile_qwen4_add_post_norm_aot)
+    add("hc_normed", 4096, qwen4.compile_qwen4_hc_normed_aot)
     add("ple_fp8", 4096, qwen4.compile_qwen4_ple_aot, fp8=True)
     add("index_expand", 4096, attention.compile_qwen4_index_expand_aot)
     for cap in CAPACITIES:

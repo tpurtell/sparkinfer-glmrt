@@ -57,6 +57,7 @@ from . import _qwen4moe_splitk as splitk
 from ._live_rows import with_live_rows
 from ._qwen4_kernels import (
     Qwen4Add,
+    Qwen4AddPostNorm,
     Qwen4HcGate,
     Qwen4HcMix,
     Qwen4HcNorm,
@@ -74,6 +75,8 @@ from ._qwen4_kernels import (
 
 __all__ = [
     "compile_qwen4_add_aot",
+    "compile_qwen4_add_post_norm_aot",
+    "compile_qwen4_hc_normed_aot",
     "compile_qwen4_expert_input_quant_aot",
     "compile_qwen4_hc_post_aot",
     "compile_qwen4_hc_post_pre_aot",
@@ -179,6 +182,16 @@ class _Hc:
              w_di: cute.Pointer, w_up: cute.Pointer, residual_out: cute.Pointer, y: cute.Pointer,
              scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
              live_rows_ptr: cute.Pointer | None = None):
+        normed = _ptr(cutlass.BFloat16, Int64(scratch.toint()))
+        self.norm._launch(delta, residual, inject, norm, residual_out, normed, rows, stream,
+                          live_rows_ptr=live_rows_ptr)
+        self._tail(normed, inject, w_di, w_up, y, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+
+    @cute.jit
+    def _tail(self, normed: cute.Pointer, inject: cute.Pointer, w_di: cute.Pointer, w_up: cute.Pointer,
+              y: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+              live_rows_ptr: cute.Pointer | None = None):
+        """Everything after the norm: down projection, gate (writes ``inject``), up projection, mix."""
         g = self.g
         m = Int64(rows)
         base = Int64(scratch.toint())
@@ -186,9 +199,6 @@ class _Hc:
         a_off = d_off + _align_i64(m * Int64(self.d_width * 2))
         u_off = a_off + _align_i64(m * Int64(g.hc_lowrank * 2))
         bf16 = cutlass.BFloat16
-        normed = _ptr(bf16, base)
-        self.norm._launch(delta, residual, inject, norm, residual_out, normed, rows, stream,
-                          live_rows_ptr=live_rows_ptr)
         if cutlass.const_expr(self.splits > 1):
             part = _ptr(cutlass.Float32, u_off)
             self.di(normed, w_di, part, rows, stream, live_rows_ptr=live_rows_ptr)
@@ -244,6 +254,60 @@ class _HcPostPreLive:
                  scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
         self.inner.body(x, residual, inject, norm, w_di, w_up, residual_out, y, scratch, rows, stream,
                         live_rows_ptr=live_rows_ptr)
+
+
+class _HcNormed(_Hc):
+    """``hc_post_pre`` after its norm (#552 stage 3): the sublayer output was already posted and
+    normed by ``add_post_norm``; this runs the down projection, gate, up projection and mix."""
+
+    def __init__(self, g: Qwen4Geometry):
+        super().__init__(g, post=True, inject=True)
+
+    def key(self) -> tuple:
+        return ("normed",) + super().key()
+
+    @cute.jit
+    def __call__(self, normed: cute.Pointer, inject: cute.Pointer, w_di: cute.Pointer, w_up: cute.Pointer,
+                 y: cute.Pointer, scratch: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self._tail(normed, inject, w_di, w_up, y, scratch, rows, stream)
+
+
+class _HcNormedLive:
+    def __init__(self, inner: _HcNormed):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, normed: cute.Pointer, inject: cute.Pointer, w_di: cute.Pointer, w_up: cute.Pointer,
+                 y: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner._tail(normed, inject, w_di, w_up, y, scratch, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _AddPostNorm:
+    def __init__(self, g: Qwen4Geometry):
+        self.g = g
+        self.kernel = Qwen4AddPostNorm(g.hidden, g.hc_count, g.norm_eps)
+
+    def key(self) -> tuple:
+        return ("add_post_norm", self.g)
+
+    @cute.jit
+    def __call__(self, a: cute.Pointer, b: cute.Pointer, residual: cute.Pointer, inject: cute.Pointer,
+                 norm: cute.Pointer, out: cute.Pointer, residual_out: cute.Pointer, normed: cute.Pointer,
+                 rows: Int32, stream: cuda.CUstream):
+        self.kernel._launch(a, b, residual, inject, norm, out, residual_out, normed, rows, stream)
+
+
+class _AddPostNormLive:
+    def __init__(self, inner: _AddPostNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, a: cute.Pointer, b: cute.Pointer, residual: cute.Pointer, inject: cute.Pointer,
+                 norm: cute.Pointer, out: cute.Pointer, residual_out: cute.Pointer, normed: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner.kernel._launch(a, b, residual, inject, norm, out, residual_out, normed, rows, stream,
+                                  live_rows_ptr=live_rows_ptr)
 
 
 class _HcPostLive:
@@ -323,6 +387,39 @@ def compile_qwen4_hc_post_pre_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, live_
                 live_rows)
     return compile_program(program_launch, name=qwen_core_name(g, "hc_post_pre"), operands=operands, scalars=(Scalar("rows"),),
                            key=launch.key() + (("live_rows",) if live_rows else ()),
+                           geometry={**_hc_geometry(g), **({"live_rows": True} if live_rows else {})},
+                           scratch={"scratch": lambda rows: hc_scratch_bytes(g, rows)}, doc=__doc__)
+
+
+def compile_qwen4_add_post_norm_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, live_rows: bool = False) -> AotProgram:
+    """``add`` then ``hc_post_pre``'s post and norm in one launch (#552 stage 3): ``out = bf16(a + b)``,
+    ``residual_out = bf16(S + bf16(out * inject))``, ``normed = hc_norm(residual_out)``. Bit-identical
+    to ``add`` + the first launch of ``hc_post_pre``; ``hc_normed`` runs the rest of the site."""
+    launch = _AddPostNorm(g)
+    program_launch = _AddPostNormLive(launch) if live_rows else launch
+    o = _hc_operands(g)
+    h, n = g.hidden, g.hc_count
+    operands = with_live_rows((Operand("a", torch.bfloat16, f"[rows,{h}]"), Operand("b", torch.bfloat16, f"[rows,{h}]"),
+                o["streams"], Operand("inject", torch.bfloat16, f"[rows,{n}]", align=2), o["norm"],
+                Operand("out", torch.bfloat16, f"[rows,{h}]", "out"),
+                Operand("residual_out", torch.bfloat16, f"[rows,{n},{h}]", "out"),
+                Operand("normed", torch.bfloat16, f"[rows,{n},{h}]", "out")), live_rows)
+    return compile_program(program_launch, name=qwen_core_name(g, "add_post_norm"), operands=operands,
+                           scalars=(Scalar("rows"),), key=launch.key() + (("live_rows",) if live_rows else ()),
+                           geometry={**_hc_geometry(g), **({"live_rows": True} if live_rows else {})}, doc=__doc__)
+
+
+def compile_qwen4_hc_normed_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, live_rows: bool = False) -> AotProgram:
+    """``hc_post_pre`` after ``add_post_norm``: the down projection, gate, up projection and mix of
+    the already-normed streams (bit-identical to the rest of ``hc_post_pre``)."""
+    launch = _HcNormed(g)
+    program_launch = _HcNormedLive(launch) if live_rows else launch
+    o = _hc_operands(g)
+    operands = with_live_rows((Operand("normed", torch.bfloat16, f"[rows,{g.hc_count},{g.hidden}]"),
+                Operand("inject", torch.bfloat16, f"[rows,{g.hc_count}]", "out", align=2),
+                o["w_di"], o["w_up"], o["y"], o["scratch"]), live_rows)
+    return compile_program(program_launch, name=qwen_core_name(g, "hc_normed"), operands=operands,
+                           scalars=(Scalar("rows"),), key=launch.key() + (("live_rows",) if live_rows else ()),
                            geometry={**_hc_geometry(g), **({"live_rows": True} if live_rows else {})},
                            scratch={"scratch": lambda rows: hc_scratch_bytes(g, rows)}, doc=__doc__)
 
