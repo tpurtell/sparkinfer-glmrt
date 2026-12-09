@@ -12,19 +12,27 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import Int32, Int64
+from cutlass import BFloat16, Float32, Int32, Int64
 
+from b12x.attention._shared.gqa_bms_rht128 import (
+    rht_bms_head_strided32,
+    rotated_bms_base_format,
+    rotated_bms_rotates_k,
+)
 from b12x.attention._shared.gqa_int_cache import (
     GQA_ALL_INT_FORMATS, GQA_BMS_FORMATS, integer_page_layout,
 )
 from b12x.attention._shared.kv_int_quant import KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS
+from b12x.attention._shared.rht128 import RHT_LAYOUT_VERSION
 
 from ._common import QWEN35_9B, QwenDenseGeometry, Operand, Scalar, compile_program
 from ._fp8_weights import projection
-from ._mimo_kernels import MAX_SPLITS, MimoGqaAttention, MimoRowSplitMerge, MimoSplitMerge
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
+from ._mimo_kernels import LOG2_E, MAX_SPLITS, MimoGqaAttention, MimoRowSplitMerge, MimoSplitMerge
 from ._qwen4_attention_kernels import Qwen4AttnPost
 from ._qwen4_kernels import Qwen4Add, Qwen4HcNorm, Qwen4SwiGLU
 from .gqa_bms_seal import validate_launch_rows_stride, validate_staging_slot_stride
+from .pointwise import _view
 from .qwen4_attention import compile_qwen4_attn_o_aot, compile_qwen4_attn_projection_aot
 from .qwen4_gdn import compile_qwen4_gdn_aot, compile_qwen4_gdn_commit_aot
 
@@ -482,3 +490,465 @@ def compile_qwen_dense_ffn_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_rows: in
         geometry={"hidden": g.hidden, "intermediate": g.intermediate, "max_rows": max_rows},
         scratch={"scratch": lambda rows: _align(max(1, rows) * g.intermediate * 4)
                  + _align(max(1, rows) * g.intermediate * 2)})
+
+
+# ---------------------------------------------------------------------------
+# Explicit RHT_128 rotated BMS GQA (qwen3_5 9B & qwen3_8 27B)
+# ---------------------------------------------------------------------------
+
+
+class _DenseRhtPostCore(Qwen4AttnPost):
+    def __init__(self, g: QwenDenseGeometry, fmt: str):
+        super().__init__(g, kv_format=fmt, indexed=False)
+
+    @cute.jit
+    def _launch_rht(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer,
+                    rope_positions: cute.Pointer, kv_slots: cute.Pointer, kv_cache: cute.Pointer,
+                    query: cute.Pointer, gate: cute.Pointer, staging: cute.Pointer,
+                    staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                    k_signs: cute.Pointer | None, v_signs: cute.Pointer,
+                    rows: Int32, staging_slot_stride: Int64, launch_rows_stride: Int64,
+                    stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if rows > Int32(0):
+            if cutlass.const_expr(k_signs is not None and live_rows_ptr is not None):
+                self.rht_kernel(
+                    proj, q_norm, k_norm, rope_positions, kv_slots, kv_cache, query, gate,
+                    staging, staging_slots, launch_rows, v_signs,
+                    staging_slot_stride, launch_rows_stride,
+                    k_signs=k_signs, rows=rows, live_rows_ptr=live_rows_ptr,
+                ).launch(grid=(rows, self.items, 1), block=(32, 1, 1), stream=stream)
+            elif cutlass.const_expr(k_signs is not None):
+                self.rht_kernel(
+                    proj, q_norm, k_norm, rope_positions, kv_slots, kv_cache, query, gate,
+                    staging, staging_slots, launch_rows, v_signs,
+                    staging_slot_stride, launch_rows_stride,
+                    k_signs=k_signs,
+                ).launch(grid=(rows, self.items, 1), block=(32, 1, 1), stream=stream)
+            elif cutlass.const_expr(live_rows_ptr is not None):
+                self.rht_kernel(
+                    proj, q_norm, k_norm, rope_positions, kv_slots, kv_cache, query, gate,
+                    staging, staging_slots, launch_rows, v_signs,
+                    staging_slot_stride, launch_rows_stride,
+                    rows=rows, live_rows_ptr=live_rows_ptr,
+                ).launch(grid=(rows, self.items, 1), block=(32, 1, 1), stream=stream)
+            else:
+                self.rht_kernel(
+                    proj, q_norm, k_norm, rope_positions, kv_slots, kv_cache, query, gate,
+                    staging, staging_slots, launch_rows, v_signs,
+                    staging_slot_stride, launch_rows_stride,
+                ).launch(grid=(rows, self.items, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.kernel
+    def rht_kernel(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer,
+                   rope_positions: cute.Pointer, kv_slots: cute.Pointer, kv_cache: cute.Pointer,
+                   query: cute.Pointer, gate: cute.Pointer, staging: cute.Pointer,
+                   staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                   v_signs: cute.Pointer, staging_slot_stride: Int64, launch_rows_stride: Int64,
+                   k_signs: cute.Pointer | None = None, rows: Int32 | None = None,
+                   live_rows_ptr: cute.Pointer | None = None):
+        # No index items are launched (indexed=False), so index operands are unused placeholders.
+        self._body(
+            proj, q_norm, k_norm, q_norm, k_norm, rope_positions, kv_slots, kv_cache,
+            query, query, gate, query, staging=staging, staging_slots=staging_slots,
+            launch_rows=launch_rows, staging_slot_stride=staging_slot_stride,
+            launch_rows_stride=launch_rows_stride, rows=rows, live_rows_ptr=live_rows_ptr,
+            rht_k_signs=k_signs, rht_v_signs=v_signs,
+        )
+
+
+class _DenseRhtPostKV:
+    def __init__(self, core: _DenseRhtPostCore):
+        self.core = core
+
+    @cute.jit
+    def __call__(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer,
+                 rope_positions: cute.Pointer, kv_slots: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, gate: cute.Pointer, staging: cute.Pointer,
+                 staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 k_signs: cute.Pointer, v_signs: cute.Pointer,
+                 rows: Int32, staging_slot_stride: Int64, launch_rows_stride: Int64,
+                 stream: cuda.CUstream):
+        self.core._launch_rht(
+            proj, q_norm, k_norm, rope_positions, kv_slots, kv_cache, query, gate,
+            staging, staging_slots, launch_rows, k_signs, v_signs, rows,
+            staging_slot_stride, launch_rows_stride, stream,
+        )
+
+
+class _DenseRhtPostKVLive:
+    def __init__(self, core: _DenseRhtPostCore):
+        self.core = core
+
+    @cute.jit
+    def __call__(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer,
+                 rope_positions: cute.Pointer, kv_slots: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, gate: cute.Pointer, staging: cute.Pointer,
+                 staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 k_signs: cute.Pointer, v_signs: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, staging_slot_stride: Int64, launch_rows_stride: Int64,
+                 stream: cuda.CUstream):
+        self.core._launch_rht(
+            proj, q_norm, k_norm, rope_positions, kv_slots, kv_cache, query, gate,
+            staging, staging_slots, launch_rows, k_signs, v_signs, rows,
+            staging_slot_stride, launch_rows_stride, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
+class _DenseRhtPostV:
+    def __init__(self, core: _DenseRhtPostCore):
+        self.core = core
+
+    @cute.jit
+    def __call__(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer,
+                 rope_positions: cute.Pointer, kv_slots: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, gate: cute.Pointer, staging: cute.Pointer,
+                 staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 v_signs: cute.Pointer,
+                 rows: Int32, staging_slot_stride: Int64, launch_rows_stride: Int64,
+                 stream: cuda.CUstream):
+        self.core._launch_rht(
+            proj, q_norm, k_norm, rope_positions, kv_slots, kv_cache, query, gate,
+            staging, staging_slots, launch_rows, None, v_signs, rows,
+            staging_slot_stride, launch_rows_stride, stream,
+        )
+
+
+class _DenseRhtPostVLive:
+    def __init__(self, core: _DenseRhtPostCore):
+        self.core = core
+
+    @cute.jit
+    def __call__(self, proj: cute.Pointer, q_norm: cute.Pointer, k_norm: cute.Pointer,
+                 rope_positions: cute.Pointer, kv_slots: cute.Pointer, kv_cache: cute.Pointer,
+                 query: cute.Pointer, gate: cute.Pointer, staging: cute.Pointer,
+                 staging_slots: cute.Pointer, launch_rows: cute.Pointer,
+                 v_signs: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, staging_slot_stride: Int64, launch_rows_stride: Int64,
+                 stream: cuda.CUstream):
+        self.core._launch_rht(
+            proj, q_norm, k_norm, rope_positions, kv_slots, kv_cache, query, gate,
+            staging, staging_slots, launch_rows, None, v_signs, rows,
+            staging_slot_stride, launch_rows_stride, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
+def compile_qwen_dense_rht128_post_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_rows: int,
+                                       kv_format: str, live_rows: bool = False):
+    """Dense Qwen (qwen3_5 / qwen3_8) RHT_128 + BMS post-norm/RoPE KV writer.
+
+    - ``i4mr``: binds ``k_signs`` and ``v_signs`` (rotates Q, K, V).
+    - ``i8:i4mr``: binds ``v_signs`` only (omits ``k_signs``; Q and INT8 K stay unrotated).
+    - Default ``live_rows=False`` emits the exact-row ABI (no trailing live pointer).
+    """
+    if not isinstance(g, QwenDenseGeometry):
+        raise ValueError("expected QwenDenseGeometry")
+    if not isinstance(live_rows, bool):
+        raise ValueError("live_rows must be boolean")
+    max_rows = _rows(max_rows)
+    if max_rows > 2**31 - 1:
+        raise ValueError("max_rows outside Int32 launch domain")
+    fmt = rotated_bms_base_format(kv_format, g.head_dim, g.head_dim)
+    rotates_k = rotated_bms_rotates_k(kv_format)
+    if g.page_rows != KV_BMS_SEAL_ROWS:
+        raise ValueError(
+            f"dense Qwen RHT BMS kv_format {kv_format!r} requires page_rows == {KV_BMS_SEAL_ROWS}, "
+            f"got {g.page_rows}"
+        )
+    record_bytes = g.kv_record_bytes(fmt)
+    page_stride_bytes = g.kv_page_stride_bytes(fmt)
+    core = _DenseRhtPostCore(g, fmt)
+    bms_channels = core.bms_channels
+    if rotates_k:
+        launch = _DenseRhtPostKVLive(core) if live_rows else _DenseRhtPostKV(core)
+        sign_operands = (
+            Operand("k_signs", torch.int32, f"[{g.head_dim // 32}]", align=4),
+            Operand("v_signs", torch.int32, f"[{g.head_dim // 32}]", align=4),
+        )
+    else:
+        launch = _DenseRhtPostVLive(core) if live_rows else _DenseRhtPostV(core)
+        sign_operands = (
+            Operand("v_signs", torch.int32, f"[{g.head_dim // 32}]", align=4),
+        )
+
+    def validate(vals) -> None:
+        rows, slot_stride, launch_stride = vals
+        if not 0 <= rows <= max_rows:
+            raise ValueError("rows outside planned capacity")
+        validate_staging_slot_stride(slot_stride)
+        validate_launch_rows_stride(launch_stride, min_channels=bms_channels)
+
+    operands = with_live_rows(
+        (
+            Operand("proj", torch.bfloat16, f"[rows,{g.attn_in_width}]"),
+            Operand("q_norm", torch.bfloat16, f"[{g.head_dim}]"),
+            Operand("k_norm", torch.bfloat16, f"[{g.head_dim}]"),
+            Operand("rope_positions", torch.int32, "[rows,3]", align=4),
+            Operand("kv_slots", torch.int64, "[rows]", align=8),
+            Operand("kv_cache", torch.uint8, f"[pages,{page_stride_bytes}]", "inout"),
+            Operand("query", torch.bfloat16, f"[rows,{g.heads},{g.head_dim}]", "out"),
+            Operand("gate", torch.bfloat16, f"[rows,{g.heads * g.head_dim}]", "out"),
+            Operand("staging", torch.bfloat16, f"[staging_slots,{g.page_rows},{bms_channels}]", "inout"),
+            Operand("staging_slots", torch.int32, "[rows]", align=4),
+            Operand(
+                "launch_rows", torch.bfloat16, f"[rows,{bms_channels}]", "out",
+                note="per-launch BF16 BMS rows [rows, C] for prefill sealing; ignored when launch_rows_stride == 0",
+            ),
+            *sign_operands,
+        ),
+        live_rows,
+    )
+    return compile_program(
+        launch,
+        name="qwen_dense_post",
+        operands=operands,
+        scalars=(
+            Scalar("rows"),
+            Scalar("staging_slot_stride", "int64", "BF16 elements between staging slots (non-negative multiple of 8)"),
+            Scalar(
+                "launch_rows_stride", "int64",
+                f"BF16 elements between launch_rows rows (0 disables writes on decode; exactly {bms_channels} on prefill)",
+            ),
+        ),
+        key=("rht128", max_rows, g, kv_format, RHT_LAYOUT_VERSION)
+        + (("live_rows",) if live_rows else ()),
+        geometry={
+            "hidden": g.hidden,
+            "heads": g.heads,
+            "kv_heads": g.kv_heads,
+            "head_dim": g.head_dim,
+            "in_width": g.attn_in_width,
+            "record_bytes": record_bytes,
+            "kv_format": kv_format,
+            "base_layout": fmt,
+            "kv_cache": kv_format,
+            "max_rows": max_rows,
+            "rope_dim": g.rope_dim,
+            "rope_theta": g.rope_theta,
+            "indexed": False,
+            "page_rows": g.page_rows,
+            "bms_version": KV_BMS_PAGE_VERSION,
+            "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+            "header_bytes": core.page_layout.header_bytes,
+            "page_stride_bytes": page_stride_bytes,
+            "staging_channels": bms_channels,
+            "staging_row_bytes": bms_channels * 2,
+            "rht_layout_version": RHT_LAYOUT_VERSION,
+            **({"live_rows": True} if live_rows else {}),
+        },
+        validate_scalars=validate,
+    )
+
+
+class _RhtSplitMerge256:
+    """Ordered FP32 split merge for D256 with fused in-register inverse RHT_128 before BF16 store."""
+
+    def __init__(self, heads: int):
+        self.heads = int(heads)
+
+    @cute.jit
+    def _launch(self, partial_out: cute.Pointer, partial_lse: cute.Pointer,
+                out: cute.Pointer, v_signs: cute.Pointer, rows: Int32, splits: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(partial_out, partial_lse, out, v_signs, splits).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream
+            )
+        else:
+            self.kernel(
+                partial_out, partial_lse, out, v_signs, splits,
+                rows=rows, live_rows_ptr=live_rows_ptr,
+            ).launch(grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(self, partial_out: cute.Pointer, partial_lse: cute.Pointer,
+               out: cute.Pointer, v_signs: cute.Pointer, splits: Int32,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+        row_i, head_i, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row_i) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
+        lane = Int32(cute.arch.thread_idx()[0])
+        head, row = Int64(head_i), Int64(row_i)
+        lse, po, o = _view(partial_lse), _view(partial_out), _view(out)
+        top = Float32(-Float32.inf)
+        for s in cutlass.range(splits, unroll=1):
+            value = Float32(lse[(row * Int64(splits) + Int64(s)) * Int64(self.heads) + head])
+            if value > top:
+                top = value
+        total = Float32(0.0)
+        acc = cute.make_rmem_tensor((8,), Float32)
+        for j in cutlass.range_constexpr(8):
+            acc[j] = Float32(0.0)
+        for s in cutlass.range(splits, unroll=1):
+            base = (row * Int64(splits) + Int64(s)) * Int64(self.heads) + head
+            value = Float32(lse[base])
+            if value > -Float32.inf:
+                w = cute.math.exp2((value - top) * Float32(LOG2_E), fastmath=False)
+                total = total + w
+                po_base = base * Int64(256)
+                for j in cutlass.range_constexpr(8):
+                    acc[j] = acc[j] + w * Float32(po[po_base + Int64(32 * j) + Int64(lane)])
+        for j in cutlass.range_constexpr(8):
+            result = Float32(0.0)
+            if total > Float32(0.0):
+                result = acc[j] / total
+            acc[j] = result
+        rht_bms_head_strided32(acc, Int64(v_signs.toint()), lane, 256, inverse=True)
+        out_base = (row * Int64(self.heads) + head) * Int64(256)
+        for j in cutlass.range_constexpr(8):
+            o[out_base + Int64(32 * j) + Int64(lane)] = BFloat16(acc[j])
+
+
+class _RhtFullAttention:
+    def __init__(self, g: QwenDenseGeometry, max_splits: int, fmt: str, *, max_rows: int):
+        self.g, self.max_splits = g, int(max_splits)
+        tokens = 1
+        if max_rows > 64:
+            tokens = 1 << (max(1, 32 // (g.heads // g.kv_heads)).bit_length() - 1)
+        self.attn = MimoGqaAttention(
+            heads=g.heads, kv_heads=g.kv_heads, tokens=tokens,
+            window=0, paged=True, sink=False, direct=False, softmax_scale=g.softmax_scale,
+            page_rows=g.page_rows, head=g.head_dim, v_head=g.head_dim,
+            kv8=None, kv_group=64, kv_int=fmt,
+            per_row_splits=False, split_chunk=0, split_cap=0,
+        )
+        self.merge = _RhtSplitMerge256(g.heads)
+
+    def key(self) -> tuple:
+        return ("rht128", self.g, self.max_splits, self.attn.key(), "empty_rows_zero", RHT_LAYOUT_VERSION)
+
+    @cute.jit
+    def body(self, query: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer,
+             page_table: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+             v_signs: cute.Pointer, rows: Int32, table_stride: Int32, splits: Int32,
+             stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if (rows > Int32(0)) & (splits > Int32(0)):
+            base = Int64(scratch.toint())
+            partial = cute.make_ptr(cutlass.Float32, base, cute.AddressSpace.gmem, assumed_align=16)
+            size = Int64(rows) * Int64(self.max_splits * self.g.heads * self.g.head_dim * 4)
+            lse = cute.make_ptr(
+                cutlass.Float32,
+                base + (size + Int64(1023)) // Int64(1024) * Int64(1024),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            )
+            self.attn._launch(
+                query, kv_cache, kv_cache, positions, page_table, page_table, page_table, query,
+                out, partial, lse, rows, table_stride, splits, stream, live_rows_ptr=live_rows_ptr,
+            )
+            self.merge._launch(
+                partial, lse, out, v_signs, rows, splits, stream, live_rows_ptr=live_rows_ptr,
+            )
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer,
+                 page_table: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 v_signs: cute.Pointer, rows: Int32, table_stride: Int32, splits: Int32,
+                 stream: cuda.CUstream):
+        self.body(
+            query, kv_cache, positions, page_table, out, scratch, v_signs,
+            rows, table_stride, splits, stream,
+        )
+
+
+class _RhtFullAttentionLive:
+    def __init__(self, inner: _RhtFullAttention):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer,
+                 page_table: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 v_signs: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream):
+        self.inner.body(
+            query, kv_cache, positions, page_table, out, scratch, v_signs,
+            rows, table_stride, splits, stream, live_rows_ptr=live_rows_ptr,
+        )
+
+
+def compile_qwen_dense_rht128_full_gqa_aot(g: QwenDenseGeometry = QWEN35_9B, *, max_rows: int,
+                                           max_splits: int = 1, kv_format: str,
+                                           split_chunk: int = 0, live_rows: bool = False):
+    """Dense Qwen (qwen3_5 / qwen3_8) RHT_128 + BMS causal paged GQA with fused inverse merge.
+
+    Fuses ``rht_bms_head_strided32(..., dim=256, inverse=True)`` directly into
+    ``_RhtSplitMerge256`` before BF16 output store so scratch is byte-identical
+    to unrotated ``i4m`` / ``i8:i4m`` (0 B extra scratch).
+    """
+    if not isinstance(g, QwenDenseGeometry):
+        raise ValueError("expected QwenDenseGeometry")
+    if not isinstance(live_rows, bool):
+        raise ValueError("live_rows must be boolean")
+    max_rows = _rows(max_rows)
+    if max_rows > 2**31 - 1:
+        raise ValueError("max_rows outside Int32 launch domain")
+    if not 1 <= int(max_splits) <= MAX_SPLITS:
+        raise ValueError(f"max_splits must be in 1..{MAX_SPLITS}")
+    if int(split_chunk) != 0:
+        raise ValueError("rotated dense Qwen full GQA does not support per_row_splits (split_chunk > 0)")
+    if live_rows and max_rows > 64:
+        raise ValueError("live_rows is supported only for decode full_gqa (max_rows <= 64)")
+    fmt = rotated_bms_base_format(kv_format, g.head_dim, g.head_dim)
+    if g.page_rows != KV_BMS_SEAL_ROWS:
+        raise ValueError(
+            f"dense Qwen RHT BMS kv_format {kv_format!r} requires page_rows == {KV_BMS_SEAL_ROWS}, "
+            f"got {g.page_rows}"
+        )
+    record_bytes = g.kv_record_bytes(fmt)
+    page_stride_bytes = g.kv_page_stride_bytes(fmt)
+    inner = _RhtFullAttention(g, int(max_splits), fmt, max_rows=max_rows)
+    launch = _RhtFullAttentionLive(inner) if live_rows else inner
+
+    def validate(vals) -> None:
+        rows, table_stride, splits = vals
+        if not 0 <= rows <= max_rows:
+            raise ValueError("rows outside planned capacity")
+        if not 0 <= table_stride <= 2**31 - 1:
+            raise ValueError("table_stride must be nonnegative Int32")
+        if not 1 <= splits <= int(max_splits):
+            raise ValueError(f"splits must be in 1..{int(max_splits)}")
+
+    operands = with_live_rows(
+        (
+            Operand("query", torch.bfloat16, f"[rows,{g.heads},{g.head_dim}]"),
+            Operand("kv_cache", torch.uint8, f"[pages,{page_stride_bytes}]"),
+            Operand("positions", torch.int64, "[rows]", align=8),
+            Operand("page_table", torch.int32, "[rows|1,table_stride]", align=4),
+            Operand("out", torch.bfloat16, f"[rows,{g.heads},{g.head_dim}]", "out"),
+            Operand("scratch", torch.uint8, "[full_attention_scratch_bytes]", "scratch"),
+            Operand("v_signs", torch.int32, f"[{g.head_dim // 32}]", align=4),
+        ),
+        live_rows,
+    )
+    return compile_program(
+        launch,
+        name="qwen_dense_full_gqa",
+        operands=operands,
+        scalars=(Scalar("rows"), Scalar("table_stride"), Scalar("splits")),
+        key=(max_rows, inner.key()) + (("live_rows",) if live_rows else ()),
+        geometry={
+            "heads": g.heads,
+            "kv_heads": g.kv_heads,
+            "head_dim": g.head_dim,
+            "page_rows": g.page_rows,
+            "record_bytes": record_bytes,
+            "kv_format": kv_format,
+            "base_layout": fmt,
+            "max_rows": max_rows,
+            "max_splits": int(max_splits),
+            "causal": True,
+            "indexed": False,
+            "empty_rows_zero": True,
+            "split_chunk": 0,
+            "per_row_splits": False,
+            "bms_version": KV_BMS_PAGE_VERSION,
+            "header_bytes": integer_page_layout(
+                g.kv_heads, g.head_dim, g.head_dim, fmt, page_rows=g.page_rows
+            ).header_bytes,
+            "page_stride_bytes": page_stride_bytes,
+            "rht_layout_version": RHT_LAYOUT_VERSION,
+            **({"live_rows": True} if live_rows else {}),
+        },
+        scratch={"scratch": lambda rows: full_attention_scratch_bytes(g, rows, int(max_splits))},
+        validate_scalars=validate,
+    )

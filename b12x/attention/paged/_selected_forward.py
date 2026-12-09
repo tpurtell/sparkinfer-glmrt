@@ -32,6 +32,7 @@ from cutlass.cute.nvgpu import warp, warpgroup
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import LayoutEnum
 
+from b12x.attention._shared.gqa_bms_rht128 import rht_bms_head_strided32
 from b12x.attention._shared.gqa_int_cache import (
     load_staged_int_group_scale_f16_bias,
     load_staged_int_group_scale_zp,
@@ -918,7 +919,18 @@ class _SelectedPositionPagedForwardKernel:
         splits: Int32,
         stream: cuda.CUstream,
         live_rows_ptr: cute.Pointer | None = None,
+        rht_v_signs: cute.Pointer | None = None,
     ) -> None:
+        if const_expr(rht_v_signs is not None):
+            if const_expr(
+                (not self.direct_output)
+                or (self.head_dim != 256)
+                or (self.tile_n < self.tile_m)
+            ):
+                raise ValueError(
+                    "fused RHT inverse in selected_positions requires direct_output=True, "
+                    "head_dim=256, and tile_n >= tile_m"
+                )
         query_layout, key_layout, value_layout, probability_layout = (
             self._shared_layouts()
         )
@@ -930,7 +942,7 @@ class _SelectedPositionPagedForwardKernel:
             else (rows + Int32(self.rows_per_cta - 1))
             // Int32(self.rows_per_cta)
         )
-        if const_expr(live_rows_ptr is None):
+        if const_expr(live_rows_ptr is None and rht_v_signs is None):
             self.kernel(
                 query,
                 key_cache,
@@ -956,6 +968,72 @@ class _SelectedPositionPagedForwardKernel:
                 probability_layout,
                 tiled_mma_qk,
                 tiled_mma_pv,
+            ).launch(
+                grid=(row_groups, self.kv_heads, splits),
+                block=(self.threads, 1, 1),
+                cluster=(1, 1, 1),
+                stream=stream,
+            )
+        elif const_expr(rht_v_signs is None):
+            self.kernel(
+                query,
+                key_cache,
+                value_cache,
+                k_descale,
+                v_descale,
+                block_table,
+                request_ids,
+                selected_positions,
+                query_positions,
+                partial_output,
+                partial_lse,
+                output,
+                num_cache_pages,
+                table_batch,
+                table_width,
+                softmax_scale,
+                rows,
+                splits,
+                query_layout,
+                key_layout,
+                value_layout,
+                probability_layout,
+                tiled_mma_qk,
+                tiled_mma_pv,
+                live_rows_ptr,
+            ).launch(
+                grid=(row_groups, self.kv_heads, splits),
+                block=(self.threads, 1, 1),
+                cluster=(1, 1, 1),
+                stream=stream,
+            )
+        elif const_expr(live_rows_ptr is None):
+            self.kernel(
+                query,
+                key_cache,
+                value_cache,
+                k_descale,
+                v_descale,
+                block_table,
+                request_ids,
+                selected_positions,
+                query_positions,
+                partial_output,
+                partial_lse,
+                output,
+                num_cache_pages,
+                table_batch,
+                table_width,
+                softmax_scale,
+                rows,
+                splits,
+                query_layout,
+                key_layout,
+                value_layout,
+                probability_layout,
+                tiled_mma_qk,
+                tiled_mma_pv,
+                rht_v_signs=rht_v_signs,
             ).launch(
                 grid=(row_groups, self.kv_heads, splits),
                 block=(self.threads, 1, 1),
@@ -989,6 +1067,7 @@ class _SelectedPositionPagedForwardKernel:
                 tiled_mma_qk,
                 tiled_mma_pv,
                 live_rows_ptr,
+                rht_v_signs,
             ).launch(
                 grid=(row_groups, self.kv_heads, splits),
                 block=(self.threads, 1, 1),
@@ -2138,6 +2217,7 @@ class _SelectedPositionPagedForwardKernel:
         copy_source_value: cute.Tensor,
         accumulator_output: cute.Tensor,
         softmax: Softmax,
+        rht_v_signs: cute.Pointer | None = None,
     ) -> None:
         request_id = request_ids[pass_row].to(Int64)
         query_position = query_positions[pass_row].to(Int64)
@@ -2771,7 +2851,87 @@ class _SelectedPositionPagedForwardKernel:
                 cute.make_identity_tensor((self.tile_m, self.head_dim))
             )
         )
-        if const_expr(self.rows_per_cta == 1):
+        if const_expr(rht_v_signs is not None):
+            # Fuse inverse RHT_128 directly before BF16 store by transposing the
+            # normalized FP32 MMA tile through dead shared_key / shared_value SMEM
+            # (0 extra SMEM, 0 extra global scratch, single BF16 rounding).
+            half_rows: cutlass.Constexpr = self.tile_n // 2
+            s_out_lo_addr = shared_ptr_to_u32(shared_key.iterator)
+            s_out_hi_addr = shared_ptr_to_u32(shared_value.iterator)
+            for m in cutlass.range_constexpr(cute.size(output_mn.shape[0])):
+                m_row = output_coordinates[m, 0][0]
+                scale = Float32(shared_row_scale[m_row])
+                output_mn[m, None].store(output_mn[m, None].load() * scale)
+                if const_expr(self.tile_m <= half_rows):
+                    row_base_addr = s_out_lo_addr + m_row * Int32(self.head_dim * 4)
+                else:
+                    is_hi = m_row >= Int32(half_rows)
+                    row_in_buf = cutlass.select_(
+                        is_hi, m_row - Int32(half_rows), m_row
+                    )
+                    buf_base = cutlass.select_(
+                        is_hi, s_out_hi_addr, s_out_lo_addr
+                    )
+                    row_base_addr = buf_base + row_in_buf * Int32(self.head_dim * 4)
+                for n in cutlass.range_constexpr(cute.size(output_mn.shape[1])):
+                    col = output_coordinates[m, n][1]
+                    st_shared_f32(
+                        row_base_addr + col * Int32(4), Float32(output_mn[m, n])
+                    )
+            cute.arch.sync_threads()
+            warp_id = thread // Int32(32)
+            lane = thread % Int32(32)
+            signs_addr = Int64(rht_v_signs.toint())
+            for r_iter in cutlass.range_constexpr(
+                (self.tile_m + self.pv_warps - 1) // self.pv_warps
+            ):
+                m_row = warp_id + Int32(r_iter * self.pv_warps)
+                if m_row < Int32(self.tile_m):
+                    if const_expr(self.rows_per_cta == 1):
+                        valid_row = m_row < Int32(self.heads_per_kv)
+                        query_row = pass_row
+                        query_head = first_query_head + m_row
+                    else:
+                        slot = m_row // Int32(self.slot_m)
+                        local_head = m_row - slot * Int32(self.slot_m)
+                        valid_row = (slot < slots_per_pass) & (
+                            local_head < Int32(self.heads_per_kv)
+                        )
+                        query_row = pass_row + slot
+                        query_head = first_query_head + local_head
+                    if valid_row:
+                        if const_expr(self.tile_m <= half_rows):
+                            row_base_addr = s_out_lo_addr + m_row * Int32(
+                                self.head_dim * 4
+                            )
+                        else:
+                            is_hi = m_row >= Int32(half_rows)
+                            row_in_buf = cutlass.select_(
+                                is_hi, m_row - Int32(half_rows), m_row
+                            )
+                            buf_base = cutlass.select_(
+                                is_hi, s_out_hi_addr, s_out_lo_addr
+                            )
+                            row_base_addr = buf_base + row_in_buf * Int32(
+                                self.head_dim * 4
+                            )
+                        vals = cute.make_rmem_tensor((8,), Float32)
+                        for j in cutlass.range_constexpr(8):
+                            vals[j] = ld_shared_f32(
+                                row_base_addr + (lane + Int32(32 * j)) * Int32(4)
+                            )
+                        rht_bms_head_strided32(
+                            vals, signs_addr, lane, 256, inverse=True
+                        )
+                        output_base = (
+                            query_row.to(Int64) * Int64(self.q_heads)
+                            + query_head.to(Int64)
+                        ) * Int64(self.head_dim)
+                        for j in cutlass.range_constexpr(8):
+                            output[
+                                output_base + (lane + Int32(32 * j)).to(Int64)
+                            ] = BFloat16(vals[j])
+        elif const_expr(self.rows_per_cta == 1):
             output_base = (
                 pass_row.to(Int64) * Int64(self.q_heads)
                 if const_expr(self.direct_output)
@@ -2855,6 +3015,7 @@ class _SelectedPositionPagedForwardKernel:
         tiled_mma_qk: cute.TiledMma,
         tiled_mma_pv: cute.TiledMma,
         live_rows_ptr: cute.Pointer | None = None,
+        rht_v_signs: cute.Pointer | None = None,
     ) -> None:
         row_group_idx, kv_head_idx, split_idx = cute.arch.block_idx()
         live = rows
@@ -3153,6 +3314,7 @@ class _SelectedPositionPagedForwardKernel:
                 copy_source_value,
                 accumulator_output,
                 softmax,
+                rht_v_signs=rht_v_signs,
             )
         else:
             shared_warp_mismatch = allocator.allocate_tensor(
@@ -3357,6 +3519,7 @@ class _SelectedPositionPagedForwardKernel:
                     copy_source_value,
                     accumulator_output,
                     softmax,
+                    rht_v_signs=rht_v_signs,
                 )
 
 

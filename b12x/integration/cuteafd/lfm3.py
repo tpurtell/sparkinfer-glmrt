@@ -1216,10 +1216,14 @@ class _QkvPostCore:
                    launch_rows: cute.Pointer, staging_slot_stride: Int64, launch_rows_stride: Int64,
                    rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None,
                    rht_k_signs: cute.Pointer | None = None, rht_v_signs: cute.Pointer | None = None):
-        if cutlass.const_expr((rht_k_signs is None) != (rht_v_signs is None)):
-            raise ValueError("RHT K/V sign tables must both be bound")
-        if cutlass.const_expr(rht_k_signs is not None and not self.is_bms):
+        if cutlass.const_expr((rht_k_signs is not None or rht_v_signs is not None) and not self.is_bms):
             raise ValueError("RHT sign tables require a BMS producer")
+        if cutlass.const_expr(rht_k_signs is not None and not self.k_is_bms):
+            raise ValueError("RHT K sign table requires BMS keys (i4mr)")
+        if cutlass.const_expr(rht_v_signs is not None and not self.v_is_bms):
+            raise ValueError("RHT V sign table requires BMS values")
+        if cutlass.const_expr(self.k_is_bms and ((rht_k_signs is None) != (rht_v_signs is None))):
+            raise ValueError("RHT i4mr requires both K and V sign tables")
         row = Int64(cute.arch.block_idx()[0])
         raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):

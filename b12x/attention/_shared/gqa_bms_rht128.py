@@ -1,10 +1,15 @@
 """Explicit RHT_128 composition primitives for BMS GQA.
 
-Only full D=128/256 Q/K and V heads are supported. The physical record
-layout and sealer are unchanged: the writer must BF16-round the rotated
-values once and use those same values for the open record and both staging
-owners. The signs are immutable per-layer device tables, never compile keys.
-An unrotated cache must never be opened as a rotated cache.
+For ``i4mr`` (BMS K + BMS V), both Q/K and V heads must be complete 128/256-dim
+blocks and rotate with ``k_signs`` / ``v_signs``. For ``i8:i4mr`` (INT8 K +
+BMS V), rotation is V-only: K stays unrotated INT8 (admitting asymmetric
+``k_dim`` such as MiMo 192/128), Q is unrotated, ``k_signs`` is omitted, and
+only V (128/256-dim) and attention output O rotate with ``v_signs``.
+
+The physical record layout and sealer are unchanged: the writer must BF16-round
+the rotated values once and use those same values for the open record and both
+staging owners. The signs are immutable per-layer device tables, never compile
+keys. An unrotated cache must never be opened as a rotated cache.
 """
 from __future__ import annotations
 
@@ -19,12 +24,21 @@ from .rht128 import (
 RHT_BMS_BASE_FORMAT = {"i4mr": "i4m", "i8:i4mr": "i8:i4m"}
 
 
-def rotated_bms_base_format(fmt: str, k_dim: int, v_dim: int) -> str:
-    """Resolve a rotated format only at an explicitly RHT-aware entry point."""
-    if k_dim not in (128, 256) or v_dim not in (128, 256):
-        raise ValueError("RHT_128 GQA requires complete 128/256-wide Q/K and V heads")
+def rotated_bms_rotates_k(fmt: str) -> bool:
+    """Return True iff the rotated BMS format rotates Q and K (``i4mr`` only)."""
     if fmt not in RHT_BMS_BASE_FORMAT:
         raise ValueError(f"not an RHT_128 BMS GQA format: {fmt!r}")
+    return fmt == "i4mr"
+
+
+def rotated_bms_base_format(fmt: str, k_dim: int, v_dim: int) -> str:
+    """Resolve a rotated format only at an explicitly RHT-aware entry point."""
+    if fmt not in RHT_BMS_BASE_FORMAT:
+        raise ValueError(f"not an RHT_128 BMS GQA format: {fmt!r}")
+    if v_dim not in (128, 256):
+        raise ValueError("RHT_128 GQA requires complete 128/256-wide V heads")
+    if fmt == "i4mr" and k_dim not in (128, 256):
+        raise ValueError("RHT_128 GQA i4mr requires complete 128/256-wide Q/K and V heads")
     return RHT_BMS_BASE_FORMAT[fmt]
 
 

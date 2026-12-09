@@ -16,6 +16,7 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--program", action="append", help="one public link name, repeatable; defaults to all")
     parser.add_argument("--include-bms", action="store_true", help="include opt-in BMS (i4m / i8:i4m) core programs")
+    parser.add_argument("--include-rht128", action="store_true", help="include opt-in RHT_128 BMS (i4mr / i8:i4mr) core programs")
     args = parser.parse_args()
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     import torch
@@ -25,7 +26,10 @@ def main():
 
     describe_target(args.arch)
     host = args.host_machine or ("x86_64" if args.arch == 120 else "aarch64")
-    inventory = program_inventory(include_bms=bool(args.include_bms or args.program))
+    inventory = program_inventory(
+        include_bms=bool(args.include_bms or args.program),
+        include_rht128=bool(args.include_rht128 or args.program),
+    )
     chosen = args.program or list(inventory)
     if len(set(chosen)) != len(chosen) or not set(chosen) <= inventory.keys():
         parser.error("expected distinct supported Qwen4 MoE nonexpert program names")

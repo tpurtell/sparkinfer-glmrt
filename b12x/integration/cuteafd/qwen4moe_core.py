@@ -9,14 +9,15 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64
 import torch
 
-from . import gqa_bms_seal, qwen4, qwen4_attention as attention, qwen4_gdn as gdn
+from . import gqa_bms_seal, qwen4, qwen4_attention as attention, qwen4_gdn as gdn, qwen4_rht128 as rht128
 from ._common import QWEN4_MOE, Operand, Scalar, compile_program
 from ._live_rows import exit_thread, load_live_rows, with_live_rows
 
 CAPACITIES = (64, 128, 4096)
 KV_SUFFIXES = {"bf16": "", "fp8": "_kv_fp8", "i8": "_kv_i8", "i8:i4": "_kv_i8_i4", "i4": "_kv_i4"}
 BMS_KV_SUFFIXES = {"i8:i4m": "_kv_i8_i4m", "i4m": "_kv_i4m"}
-ALL_KV_SUFFIXES = {**KV_SUFFIXES, **BMS_KV_SUFFIXES}
+RHT_BMS_KV_SUFFIXES = {"i8:i4mr": "_kv_i8_i4mr", "i4mr": "_kv_i4mr"}
+ALL_KV_SUFFIXES = {**KV_SUFFIXES, **BMS_KV_SUFFIXES, **RHT_BMS_KV_SUFFIXES}
 MAX_CONTEXT = 1_048_576
 
 
@@ -78,7 +79,7 @@ def compile_router_scores(g, *, live_rows: bool = False):
                   **({"live_rows": True} if live_rows else {})})
 
 
-def program_inventory(*, include_bms: bool = False):
+def program_inventory(*, include_bms: bool = False, include_rht128: bool = False):
     """Map the public link names to (capacity, compiler). All inputs here are static."""
     g = QWEN4_MOE
     items = {}
@@ -132,13 +133,20 @@ def program_inventory(*, include_bms: bool = False):
                     name=f"qwen4moe_bms_seal_from{tag}",
                 ),
             )
+    if include_rht128:
+        for fmt, tag in RHT_BMS_KV_SUFFIXES.items():
+            add(f"attn_post{tag}", 4096, rht128.compile_qwen4_rht128_post_aot, max_rows=4096, kv_format=fmt)
+            add(f"sparse_gqa{tag}_m64", 64, rht128.compile_qwen4_rht128_selected_attention_aot,
+                max_rows=64, kv_format=fmt, route="decode")
+            add(f"sparse_gqa{tag}_m4096", 4096, rht128.compile_qwen4_rht128_selected_attention_aot,
+                max_rows=4096, kv_format=fmt, route="prefill")
     return items
 
 
 def compile_qwen4moe_core(name, *, live_rows: bool = False):
     """Compile one exact checkpoint operand layout and expose its distinct link name."""
     try:
-        _, build = program_inventory(include_bms=True)[name]
+        _, build = program_inventory(include_bms=True, include_rht128=True)[name]
     except KeyError:
         raise ValueError(f"no Qwen4 MoE nonexpert export for {name!r}") from None
     if live_rows:
