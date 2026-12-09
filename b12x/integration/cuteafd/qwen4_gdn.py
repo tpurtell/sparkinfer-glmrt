@@ -66,7 +66,8 @@ from cutlass import Float32, Int32, Int64
 
 from ._fp8_weights import FP8_DECODE_ROWS, Fp8Projection, check_w8_mode, fp8_only_operands, fp8_operands, projection, \
     w8_scalars
-from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, Qwen4MoeGeometry, QwenHybridGeometry, Scalar, compile_program, qwen_core_name
+from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, Qwen4MoeGeometry, QwenHybridGeometry, Scalar, compile_program, qwen_core_name, \
+    qwen4moe_decode_tiles
 from ._glm_kernels import glm_projection
 from ._glmf_kernels import GlmfKdaConvState
 from ._live_rows import with_live_rows
@@ -226,8 +227,10 @@ class _Gdn:
         # w8 ("decode" / "prefill"): FP8-only projections (no BF16 weight operands).
         self.w8 = w8
         if w8 is None:
-            self.in_proj = projection(p, g.hidden, self.fp8, fixed_bf16=fixed)
-            self.o_proj = projection(g.hidden, v, self.fp8, fixed_bf16=fixed)
+            self.in_proj = projection(p, g.hidden, self.fp8, fixed_bf16=fixed,
+                                      fixed_tiles=qwen4moe_decode_tiles(p, g.hidden) if fixed else ())
+            self.o_proj = projection(g.hidden, v, self.fp8, fixed_bf16=fixed,
+                                     fixed_tiles=qwen4moe_decode_tiles(g.hidden, v) if fixed else ())
         else:
             rows = int(max_rows) if prefill else None
             # The block-FP8 (W8A8) GEMM wants whole 128-row blocks; P = 16480 is not.
