@@ -136,6 +136,7 @@ def build_cases(include_live: bool):
         ("qwen4moe_add", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_add", **kw(live))),
         ("qwen4moe_router_scores", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_router_scores", **kw(live))),
         ("qwen4moe_ple_fp8", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_ple_fp8", **kw(live))),
+        ("qwen4moe_head_fp8", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_head_fp8", **kw(live))),
         ("qwen4moe_index_expand", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_index_expand", **kw(live))),
         ("qwen4moe_gdn_m64", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_gdn_m64", **kw(live))),
         ("qwen4moe_gdn_m128", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_gdn_m128", **kw(live))),
