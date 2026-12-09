@@ -625,9 +625,14 @@ def test_ergo_reply_timing():
         reply = torch.empty(rows, topk, width if format == "bf16" else stride,
                             dtype=torch.bfloat16 if format == "bf16" else torch.uint8, device="cuda")
         write_ms = timed(lambda: writer.launch(x, empty, empty, empty, rowmap, reply, scalars=[rows, rows, 0, 0]))
-        table = _rank_regions([reply] * ranks)
+        # The timed launches did the whole job: the last record is the reference's.
+        assert torch.equal(reply[-1].cpu().view(torch.uint8).flatten(),
+                           _encode(x[-1].cpu(), format).view(torch.uint8).flatten())
+        replies = [reply.clone() for _ in range(ranks)]  # six distinct regions, as six ranks land them
+        table = _rank_regions(replies)
+        out.fill_(float("nan"))
         read_ms = timed(lambda: reader.launch(table, rowmap, ids, weights, scale, out, scalars=[ranks, rows, rows]))
-        assert torch.isfinite(out.float()).all()
+        assert torch.isfinite(out.float()).all() and out[-1].count_nonzero() > width // 2
         result["formats"][format] = {"row_bytes": stride, "write_ms": round(write_ms, 3), "combine_ms": round(read_ms, 3)}
     import warnings
     warnings.warn("reply timing " + json.dumps(result))  # reaches the log of a passing run

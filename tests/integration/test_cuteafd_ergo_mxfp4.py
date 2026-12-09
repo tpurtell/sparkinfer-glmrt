@@ -341,7 +341,12 @@ def test_checkpoint_combine(checkpoint, format):
     operands = (ids.to(device=device, dtype=torch.uint32), gamma.to(device), scale.to(device), out)
     program.launch(table, mapped, *operands, scalars=(2, 2, 2))
     difference = (out.cpu().float() - expected.float()).abs()
-    assert torch.equal(out.cpu(), expected), (int((difference > 0).sum()), float(difference.max()))
+    where = difference.flatten().argmax().item()
+    row, column = divmod(where, 8192)
+    sums = [(sum(_decode(p, format, 8192)[row, route, column].item() for p in encoded),
+             [_decode(p, format, 8192)[row, route, column].item() for p in encoded]) for route in range(ids.shape[1])]
+    assert torch.equal(out.cpu(), expected), (int((difference > 0).sum()), float(difference.max()), row, column,
+        out[row, column].item(), expected[row, column].item(), sums)
     out.zero_()
     program.launch(table, mapped, *operands, scalars=(2, 0, 2))
     assert out.count_nonzero() == 0
