@@ -2927,6 +2927,9 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             if cutlass.const_expr(ch == 0) or Int32(16 * ch) < valid:
                 cur_slot = u_cons % Int32(self.ws_raw_stages)
                 cur_raw = raw0 + cur_slot * Int32(4096)
+                # The warp's lanes read each other's staged raw bytes: every lane must be done
+                # with the slot about to be refilled before any lane's copy lands in it.
+                cute.arch.sync_warp()
                 if u_issued < total_u:
                     iss_slot = u_issued % Int32(self.ws_raw_stages)
                     self._ws_issue_raw_chunk_dyn(
@@ -2945,6 +2948,8 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                         cute.arch.cp_async_wait_group(0)
                 else:
                     cute.arch.cp_async_wait_group(0)
+                # cp.async completion is per thread; the rotation reads other lanes' copies.
+                cute.arch.sync_warp()
                 if cutlass.const_expr(self.a8_rot_f16):
                     self._ws_rotate_quant_chunk16_h2(cur_raw, a_slot, ch, ptid, sws, emit_t6_bias)
                 else:
@@ -3213,6 +3218,8 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                 p_half = (ptid >> Int32(4)) & Int32(1)
                 p_r0 = p_warp * Int32(4) + p_half * Int32(2)
                 raw_base = base + Int32(self.ws_raw_off)
+                # Lanes still rotating the previous tile's last chunk read the raw ring.
+                cute.arch.sync_warp()
                 self._ws_issue_raw_chunk_dyn(
                     a_src_base, rows, raw_base, Int32(0), Int32(0), p_r0, l16
                 )
