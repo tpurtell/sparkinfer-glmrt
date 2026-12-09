@@ -1235,7 +1235,7 @@ def compile_fitq_topk_sum_a8(
 class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
     """Warp-specialized FITQ INT8 (A8) routed-MoE prefill (SM120/SM121)."""
 
-    WS_ABI_VERSION = 313
+    WS_ABI_VERSION = 314
     WS_ROT_CTAS_PER_SM = 12
     WS_SLICE_DONE_OFF = 64     # workspace[16..79]: 64 int32s
     WS_FIN_CURSOR_OFF = 320    # workspace[80..143]: 64 int32s
@@ -1317,7 +1317,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         self.ws_dynamic = bool(dynamic_tiles)
         self.ws_bidir_claim = bool(self.ws_dynamic)
         self.ws_stream_store = False
-        self.ws_claim_state_words = 2
+        self.ws_claim_state_words = 0
         self.ws_rot_ctas_per_sm = int(self.WS_ROT_CTAS_PER_SM)
 
         cc = _resolve_target_cc()
@@ -1408,7 +1408,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                 + fc2_meta_bytes
                 + _TILE_STAGES * (self.ws_tile_slot + 2 * _BARRIER_BYTES)
                 + 4 * (_CLAIM_SLOTS + self.ws_claim_state_words)
-                + 8  # ws_cons_flag_off (2 int32s: is_last_flag, valid_rbs)
+                + 16  # ws_cons_flag_off (flag0, flag1, immutable valid_rbs, pad)
             )
             budget = int(max_shared_mem) - 1024 - fixed
             chosen_a, chosen_bc = 0, 0
@@ -1443,7 +1443,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             bar_t_empty = bar_t_full + _TILE_STAGES * _BARRIER_BYTES
             claim_off = bar_t_empty + _TILE_STAGES * _BARRIER_BYTES
             cons_flag_off = claim_off + 4 * (_CLAIM_SLOTS + self.ws_claim_state_words)
-            smem_bytes = cons_flag_off + 8
+            smem_bytes = cons_flag_off + 16
             return {
                 "a_slot": a_slot,
                 "a_stages": chosen_a,
@@ -2168,7 +2168,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                 vr = Int32(0)
                 for wi in cutlass.range_constexpr(self.ws_threads // 32):
                     vr += ld_shared_i32_relaxed(base + Int32(wi * 4))
-                st_shared_i32(base + Int32(self.ws_cons_flag_off + 4), vr)
+                st_shared_i32(base + Int32(self.ws_cons_flag_off + 8), vr)
         cute.arch.sync_threads()
 
         k_size = self.hidden_size if is_fc1 else self.intermediate_size
@@ -3224,6 +3224,8 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                     cur_buf_addr, a_dst, Int32(16 * s) + r_loc,
                                     r_loc, chunk, lane, sw_p, ptier0_u,
                                 )
+                                # Ensure all 8 threads of each row finished reading raw_buf before next cp.async!
+                                cute.arch.sync_warp()
                                 cur_buf = cur_buf ^ Int32(1)
 
                         s0, s1, s2, s3 = ns0, ns1, ns2, ns3
@@ -4187,7 +4189,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         acc = [cute.make_rmem_tensor((1,), Float32) for _ in range(n_acc)]
         valid_rbs = Int32(0)
         if cutlass.const_expr((not is_fc1) and self.ws_fc2_in_kernel_finalize):
-            valid_rbs = ld_shared_i32_relaxed(base + Int32(self.ws_cons_flag_off + 4))
+            valid_rbs = ld_shared_i32_relaxed(base + Int32(self.ws_cons_flag_off + 8))
         ws_base = get_ptr_as_int64(workspace, Int64(0))
         slice_done_base = ws_base + Int64(self.WS_SLICE_DONE_OFF)
         fin_cursor_base = ws_base + Int64(self.WS_FIN_CURSOR_OFF)
