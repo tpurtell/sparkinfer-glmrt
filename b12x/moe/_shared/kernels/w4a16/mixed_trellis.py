@@ -254,7 +254,14 @@ class MixedTrellis3Binding:
 
 @dataclass(frozen=True)
 class FitqWsA8ScratchContract:
-    """Typed scratch/accumulator ABI contract for FITQ WS A8 fused direct-reduce launches."""
+    """Typed scratch/accumulator ABI contract for FITQ WS A8 fused direct-reduce launches.
+
+    ``zero_initialized`` and ``exclusive_owner`` are immutable producer-upheld ownership
+    preconditions across calls and CUDA graph capture/replay (validated as pure host
+    metadata before any route-packing or kernel scratch mutation, without per-launch GPU
+    memory reads). External/AOT callers providing custom buffers must preserve zeroed
+    persistent ``workspace`` state between launches and exclusive non-concurrent ownership.
+    """
 
     abi_version: int
     schedule: str
@@ -4920,6 +4927,12 @@ def run_bound_mixed_trellis(
         raise RuntimeError(
             "mixed Trellis block-expert buffer is below request capacity"
         )
+    fitq_fused = bool(getattr(launch, "fitq_ws_a8_fused_reduce", False))
+    fitq_accum_shift = (
+        _validate_fitq_ws_a8_runtime_contract(x, topk_weights, topk_ids, binding, buffers)
+        if fitq_fused
+        else 0
+    )
     if launch.direct_topk_routes:
         # Map global expert ids inside the cooperative grid. Uniform Trellis
         # already follows this contract; saving one launch per MoE layer is
@@ -4941,12 +4954,6 @@ def run_bound_mixed_trellis(
             expert_counts=buffers.expert_counts,
         )
         raw_topk_ids = topk_ids.reshape(-1)
-    fitq_fused = bool(getattr(launch, "fitq_ws_a8_fused_reduce", False))
-    fitq_accum_shift = (
-        _validate_fitq_ws_a8_runtime_contract(x, topk_weights, topk_ids, binding, buffers)
-        if fitq_fused
-        else 0
-    )
     stream = current_cuda_stream()
     fitq_extra_kwargs = (
         {

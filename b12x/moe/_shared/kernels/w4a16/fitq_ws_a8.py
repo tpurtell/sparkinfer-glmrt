@@ -162,9 +162,13 @@ FITQ_WS_A8_CODE_MAX_MAG = {
     bits: float(FITQ_WS_A8_CENTRE2[bits]) * float(FITQ_WS_A8_OUTPUT_UNIT[bits])
     for bits in (4, 6)
 }
-# Conservative FP32 rounding margin absorbing K-loop sum, T6 2*facc+rb, H128, 1/sqrt(128),
-# srow/svh/wt products, and float rounding before cvt.rni.
+# Conservative FP32 rounding floor absorbing K-loop sum, T6 2*facc+rb recentering, H128,
+# 1/sqrt(128), srow/svh/wt products, and float rounding before cvt.rni. For larger K
+# (intermediate_size > 4096), compute_fitq_ws_a8_accum_shift scales above this floor via
+# 1 + 4*(I+64)*2^-24, and both eligibility and shift certification cap I at
+# FITQ_WS_A8_MAX_INTERMEDIATE_SIZE.
 FITQ_WS_A8_FP32_SAFETY = 1.001
+FITQ_WS_A8_MAX_INTERMEDIATE_SIZE = 65536
 # Runtime accum_shift bounds: accum_shift >= -125 guarantees q_shift = accum_shift + 127 - e_max
 # >= -252 for every finite FP32 e_max <= 254, covered losslessly by the two-factor normal FP32
 # power-of-2 split (s0, s1 in [2^{-126}, 2^{-63}]).
@@ -1148,6 +1152,12 @@ def fitq_ws_a8_fused_eligibility(
         return False, f"requires hidden_size > 0 divisible by 128, got {hidden}"
     if inter <= 0 or inter % 128 != 0:
         return False, f"requires intermediate_size > 0 divisible by 128, got {inter}"
+    if inter > FITQ_WS_A8_MAX_INTERMEDIATE_SIZE:
+        return (
+            False,
+            f"intermediate_size={inter} exceeds FITQ WS A8 fused K-envelope limit "
+            f"({FITQ_WS_A8_MAX_INTERMEDIATE_SIZE})",
+        )
     if int(fc1_tile_k) != 64 or int(fc2_tile_k) != 64:
         return False, f"requires K=64 tiles, got ({fc1_tile_k}, {fc2_tile_k})"
     tile_fc1, tile_fc2 = normalize_fitq_ws_a8_tile_n(
@@ -1312,7 +1322,15 @@ def compute_fitq_ws_a8_accum_shift(
     accum_bits: int,
     effective_weight_bound: float,
 ) -> int:
-    """Derive proven-safe fixed-point shift guaranteeing zero signed wrap in any arrival order.
+    """Derive certified fixed-point shift on the representable finite-intermediate domain.
+
+    Numeric domain preconditions (certified statically or by caller/model contract, with zero
+    per-request GPU inspection):
+      - Bound ``w2_srow`` and ``down_svh`` scales are finite (verified once at bind time).
+      - ``intermediate_size <= FITQ_WS_A8_MAX_INTERMEDIATE_SIZE`` (65536).
+      - Upstream FC1/FC2/H128 FP32 intermediates are representable and finite, and per-route
+        metadata products ``a_sc * |wt|`` are finite FP32 values (exponent bits ``<= 254``;
+        nonzero subnormals with exponent bits ``0`` are lifted to ``1`` in device code).
 
     Closed-form worst-case coherent absolute-sum bound on ``Sum_{r=0}^{top_k-1} |cvt.rni(y_r)|``:
       1. Centered FITQ max code * applied output unit factor: ``C_t * u_t`` (57*u4 or 225*u6),
@@ -1321,11 +1339,14 @@ def compute_fitq_ws_a8_accum_shift(
       3. Coherent unscaled H128 gain divided by ``sqrt(128)``: ``128 / sqrt(128) = sqrt(128)``.
       4. Exponent-floor factor: ``a_sc * |wt| < 2 * 2^{e_max - 127}`` (with subnormals lifted to ``e_max >= 1``).
       5. Max route count per token: ``top_k``.
-      6. Conservative FP32 rounding safety factor ``rho = 1.001`` plus exact per-route ``cvt.rni``
-         slack ``+top_k`` (conservatively exceeding ``+0.5 * top_k``).
+      6. Explicit K-dependent FP32 rounding + T6 recentering cancellation safety factor
+         ``rho(I) = max(FITQ_WS_A8_FP32_SAFETY, 1 + 4*(I + 64)*2^-24)`` (equals ``1.001`` for
+         all ``I <= 4096`` and dominates ``I/64`` block-rescaled accumulation + ``|2*facc| + |rb|``
+         cancellation + H128 + scaling), plus exact per-route ``cvt.rni`` slack ``+top_k``.
 
     Guarantees ``Sum_{r=0}^{top_k-1} |v_r| <= 2^{accum_bits - 1} - 1`` for every subset / partial sum
-    in any atomic arrival order. Returns ``0`` cleanly when ``effective_weight_bound == 0.0``.
+    in any atomic arrival order on the stated domain. Returns ``0`` cleanly when
+    ``effective_weight_bound == 0.0``.
     """
     inter = int(intermediate_size)
     k_routes = int(top_k)
@@ -1334,6 +1355,11 @@ def compute_fitq_ws_a8_accum_shift(
     if inter <= 0 or k_routes <= 0:
         raise ValueError(
             f"FITQ WS A8 accum_shift requires positive intermediate_size and top_k, got {inter}/{k_routes}"
+        )
+    if inter > FITQ_WS_A8_MAX_INTERMEDIATE_SIZE:
+        raise ValueError(
+            f"FITQ WS A8 intermediate_size={inter} exceeds certified K-envelope limit "
+            f"({FITQ_WS_A8_MAX_INTERMEDIATE_SIZE})"
         )
     if bits not in (32, 64):
         raise ValueError(f"unsupported accum_bits {bits}")
@@ -1345,6 +1371,7 @@ def compute_fitq_ws_a8_accum_shift(
         return 0
     # Strict float64 ceiling strictly <= 2^{bits-1} - 1 (avoids float(2^63 - 1) rounding up to 2^63).
     limit_f = float((1 << 31) - 1) if bits == 32 else math.nextafter(float(1 << 63), 0.0)
+    fp32_safety = max(FITQ_WS_A8_FP32_SAFETY, 1.0 + 4.0 * float(inter + 64) * (2.0 ** -24))
     worst_case_scale = (
         float(k_routes)
         * 2.0
@@ -1352,7 +1379,7 @@ def compute_fitq_ws_a8_accum_shift(
         * float(inter)
         * 127.0
         * b_eff
-        * FITQ_WS_A8_FP32_SAFETY
+        * fp32_safety
     )
     if not math.isfinite(worst_case_scale) or worst_case_scale <= 0.0:
         raise ValueError(

@@ -18,9 +18,11 @@ pytest.importorskip("torch")
 pytest.importorskip("cutlass")
 
 from b12x.moe._shared.kernels.w4a16 import kernel as w4a16  # noqa: E402
+from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mixed_trellis_mod  # noqa: E402
 from b12x.moe._shared.kernels.w4a16.fitq_ws_a8 import (  # noqa: E402
     FITQ_WS_A8_CODE_MAX_MAG,
     FITQ_WS_A8_FP32_SAFETY,
+    FITQ_WS_A8_MAX_INTERMEDIATE_SIZE,
     FITQ_WS_A8_MIN_ACCUM_SHIFT,
     FitqMixedTrellisWSA8Kernel,
     compute_fitq_w2_scale_bound,
@@ -32,6 +34,7 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis import (  # noqa: E402
     FitqWsA8ScratchContract,
     MixedTrellisBuffers,
     _validate_fitq_ws_a8_runtime_contract,
+    run_bound_mixed_trellis,
 )
 
 REFUSAL = "only through the mixed Trellis driver"
@@ -453,5 +456,157 @@ def test_fitq_ws_a8_runtime_scratch_contract_guard_cpu():
     ):
         with pytest.raises(ValueError):
             _validate_fitq_ws_a8_runtime_contract(x, wts, ids, bad_bind, bufs)
+
+
+def test_fitq_ws_a8_k_envelope_and_max_intermediate_size():
+    ok_max, reason_max = fitq_ws_a8_fused_eligibility(
+        trellis_codebook="fitq",
+        activations="a8",
+        warp_specialized=True,
+        hidden_size=4096,
+        intermediate_size=FITQ_WS_A8_MAX_INTERMEDIATE_SIZE,
+        fc1_tile_n=256,
+        fc2_tile_n=256,
+        capability=(12, 0),
+    )
+    assert ok_max is True, reason_max
+
+    ok_over, reason_over = fitq_ws_a8_fused_eligibility(
+        trellis_codebook="fitq",
+        activations="a8",
+        warp_specialized=True,
+        hidden_size=4096,
+        intermediate_size=FITQ_WS_A8_MAX_INTERMEDIATE_SIZE + 128,
+        fc1_tile_n=256,
+        fc2_tile_n=256,
+        capability=(12, 0),
+    )
+    assert ok_over is False
+    assert "K-envelope" in reason_over
+
+    with pytest.raises(ValueError, match="K-envelope"):
+        compute_fitq_ws_a8_accum_shift(
+            intermediate_size=FITQ_WS_A8_MAX_INTERMEDIATE_SIZE + 128,
+            top_k=8,
+            accum_bits=32,
+            effective_weight_bound=1.0,
+        )
+
+    # K <= 4096 stays bit-for-bit on the 1.001 floor; larger K up to 65536 scales rho(I) cleanly.
+    s_4096 = compute_fitq_ws_a8_accum_shift(
+        intermediate_size=4096, top_k=8, accum_bits=32, effective_weight_bound=1.0
+    )
+    s_65536 = compute_fitq_ws_a8_accum_shift(
+        intermediate_size=FITQ_WS_A8_MAX_INTERMEDIATE_SIZE,
+        top_k=8,
+        accum_bits=32,
+        effective_weight_bound=1.0,
+    )
+    assert s_65536 < s_4096
+    rho_65536 = max(FITQ_WS_A8_FP32_SAFETY, 1.0 + 4.0 * float(FITQ_WS_A8_MAX_INTERMEDIATE_SIZE + 64) * (2.0 ** -24))
+    assert (
+        math.ldexp(8 * 2.0 * math.sqrt(128.0) * FITQ_WS_A8_MAX_INTERMEDIATE_SIZE * 127.0 * 1.0 * rho_65536, s_65536)
+        + 8
+        <= (1 << 31) - 1
+    )
+
+
+def test_run_bound_mixed_trellis_validates_ws_a8_contract_before_route_pack(monkeypatch):
+    dev = torch.device("cpu")
+    size_m, hidden, inter, top_k = 4, 256, 256, 2
+    cap_rows = size_m * top_k
+    act_stride = (inter + inter // 16 + 15) & ~15
+    tok_exp_off = 1536
+    ws_words = (tok_exp_off + size_m * 4) // 4 + 16
+    abi = int(FitqMixedTrellisWSA8Kernel.WS_ABI_VERSION)
+
+    launch = SimpleNamespace(
+        size_m=size_m,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        top_k=top_k,
+        moe_block_size=16,
+        max_m_blocks=64,
+        direct_topk_routes=False,
+        row_addresses=False,
+        rotation_input_dtype="bf16",
+        route_ids_dtype=torch.int32,
+        broadcast_suh=False,
+        topk_sum=SimpleNamespace(full_rotation_output_dtype="bf16"),
+        fitq_ws_a8_fused_reduce=True,
+        fitq_ws_a8_abi_version=abi,
+        fitq_ws_a8_accum_bits=32,
+        fitq_ws_a8_workspace_words=ws_words,
+        fitq_ws_a8_tok_exp_off=tok_exp_off,
+        fitq_ws_a8_prerotate=False,
+    )
+    binding = SimpleNamespace(
+        launch=launch,
+        device=dev,
+        route_num_experts=4,
+        global_to_combined=None,
+        fitq_ws_a8_certified=True,
+        w2_fitq_scale_bound=1.0,
+        fitq_ws_a8_accum_shift=6,
+    )
+    x = torch.zeros((size_m, hidden), dtype=torch.bfloat16, device=dev)
+    wts = torch.ones((size_m, top_k), dtype=torch.float32, device=dev)
+    ids = torch.zeros((size_m, top_k), dtype=torch.int32, device=dev)
+    contract = FitqWsA8ScratchContract(
+        abi_version=abi,
+        schedule="fused",
+        capacity_rows=cap_rows,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        accum_bits=32,
+        workspace_words=ws_words,
+        tok_exp_off=tok_exp_off,
+        activated_stride_bytes=act_stride,
+        fc1_rot_bytes=0,
+        fc1_meta_bytes=0,
+        fc2_alias_mode="none",
+    )
+    workspace = torch.zeros((ws_words,), dtype=torch.int32, device=dev)
+    # Deliberately alias packed_route_indices inside workspace to verify route-pack never runs.
+    packed_alias = workspace[:128]
+    sentinel = packed_alias.clone()
+    buffers = MixedTrellisBuffers(
+        rotation_gate=torch.empty((16,), dtype=torch.float16, device=dev),
+        rotation_up=torch.empty((16,), dtype=torch.float16, device=dev),
+        fc1=torch.empty((16,), dtype=torch.float16, device=dev),
+        activated=torch.empty((cap_rows, act_stride // 2), dtype=torch.float16, device=dev),
+        fc2=torch.empty((16,), dtype=torch.float16, device=dev),
+        output=torch.empty((size_m, hidden), dtype=torch.bfloat16, device=dev),
+        packed_route_indices=packed_alias,
+        block_expert_ids=torch.empty((64,), dtype=torch.int32, device=dev),
+        packed_route_count=torch.empty((1,), dtype=torch.int32, device=dev),
+        expert_offsets=torch.empty((5,), dtype=torch.int32, device=dev),
+        expert_counts=torch.empty((4,), dtype=torch.int32, device=dev),
+        fc1_scratch=torch.empty((4,), dtype=torch.float32, device=dev),
+        fc2_scratch=torch.empty((4,), dtype=torch.float32, device=dev),
+        workspace=workspace,
+        ws_a8_contract=contract,
+    )
+
+    called = False
+
+    def _forbid_route_pack(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("pack_topk_routes_by_expert must not run before scratch contract validation")
+
+    monkeypatch.setattr(mixed_trellis_mod, "pack_topk_routes_by_expert", _forbid_route_pack)
+
+    with pytest.raises(ValueError, match="overlap packed_route_indices"):
+        run_bound_mixed_trellis(x, wts, ids, binding, buffers)
+    assert called is False
+    assert torch.equal(packed_alias, sentinel)
+
+    # Legacy missing contract must also fail before route packing.
+    buffers_legacy = replace(buffers, packed_route_indices=torch.zeros((128,), dtype=torch.int32, device=dev), ws_a8_contract=None)
+    with pytest.raises(ValueError, match="ws_a8_contract"):
+        run_bound_mixed_trellis(x, wts, ids, binding, buffers_legacy)
+    assert called is False
+
 
 
