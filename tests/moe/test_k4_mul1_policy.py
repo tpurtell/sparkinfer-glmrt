@@ -882,6 +882,7 @@ def test_ling_fixed64_is_explicit_static_k4_policy(capability, width, activation
                 swiglu_limit=limit, compact_weights=False, capability=capability)
     policy = ling3_fixed64_decode_policy(**args)
     assert policy.enable_k4_decode and policy.static_persistent_dispatch
+    assert policy.sm120_medm_direct_prerot == (capability == (12, 0))
     assert policy.profile_id == f"ling3_fixed64_sm{capability[0]}{capability[1]}"
     # The existing resolver is untouched, and a same-sized legacy program
     # cannot silently select the explicit Ling class.
@@ -892,3 +893,8 @@ def test_ling_fixed64_is_explicit_static_k4_policy(capability, width, activation
                        ("tier1_bits", 6), ("intermediate_size", 192), ("swiglu_limit", 7.0)]:
         with pytest.raises(ValueError, match="Ling fixed64"):
             ling3_fixed64_decode_policy(**{**args, key: value})
+    for bad_activation, bad_limit in (("silu", 10.0), ("silu_post_clamp", None),
+                                      ("silu", 0.0), ("silu_post_clamp", 0.0)):
+        with pytest.raises(ValueError, match="Ling fixed64"):
+            ling3_fixed64_decode_policy(**{**args, "activation": bad_activation,
+                                          "swiglu_limit": bad_limit})

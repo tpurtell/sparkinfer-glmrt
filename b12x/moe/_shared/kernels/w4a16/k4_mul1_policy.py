@@ -518,7 +518,8 @@ def ling3_fixed64_decode_policy(*, hidden_size: int, intermediate_size: int,
                     or (activation == "silu_post_clamp" and swiglu_limit == 10.0))):
         raise ValueError("Ling fixed64 decode requires exact K4 MUL1 H128 layout and off/post10 activation")
     return K4Mul1DecodePolicy(profile_id=f"ling3_fixed64_sm{cc[0]}{cc[1]}",
-                             enable_k4_decode=True, static_persistent_dispatch=True)
+                             enable_k4_decode=True, static_persistent_dispatch=True,
+                             sm120_medm_direct_prerot=(cc == (12, 0)))
 
 
 def resolve_k4_mul1_decode_policy(
