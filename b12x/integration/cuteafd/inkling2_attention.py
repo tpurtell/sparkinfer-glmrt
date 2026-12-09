@@ -322,7 +322,7 @@ def compile_inkling2_attention_aot(g: Inkling2Geometry = INKLING2_SMALL, *, kind
         )
     if kind == "local" and kv_format in GQA_BMS_FORMATS:
         raise ValueError(f"Inkling local/SWA attention does not support BMS format {kv_format!r}")
-    if kv_format not in (("bf16", "fp8", *GQA_ALL_INT_FORMATS) if kind == "global" else ("bf16", "i8")):
+    if kv_format not in (("bf16", "fp8", *GQA_ALL_INT_FORMATS) if kind == "global" else ("bf16", "fp8", "i8")):
         raise ValueError("unsupported Inkling global/local KV format")
     is_bms = kv_format in GQA_BMS_FORMATS
     if is_bms and g.page_rows != KV_BMS_SEAL_ROWS:

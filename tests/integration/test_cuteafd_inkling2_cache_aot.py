@@ -30,11 +30,20 @@ def _baseline_module(name):
     module = types.ModuleType(package + ".inkling2_attention_baseline")
     sys.modules[module.__name__] = module
     module.__package__ = package
-    source = (root / "inkling2_attention.py").read_text().replace(
-        "from ._inkling2_kernels import InklingGqaAttention, InklingSplitMerge", "")
-    module.__dict__.update(InklingGqaAttention=kernels.InklingGqaAttention,
-                           InklingSplitMerge=kernels.InklingSplitMerge)
-    exec(compile(source, str(root / "inkling2_attention.py"), "exec"), module.__dict__)
+    source_path = root / "inkling2_attention.py"
+    module.__file__ = str(source_path)
+    # The baseline is the actual pre-task ABI-v2 pin, not the older ABI-v1
+    # implementation whose split-merge rounding has since changed. Redirect
+    # the exact import to its separately loaded kernel module, including the
+    # split policy constant, rather than falling back to candidate classes.
+    source = source_path.read_text()
+    kernel_import = "from ._inkling2_kernels import DEFAULT_SPLIT_CHUNK, InklingGqaAttention, InklingSplitMerge"
+    assert source.count(kernel_import) == 1, "expected the pinned ABI-v2 Inkling baseline"
+    source = source.replace(kernel_import, kernel_import.replace("._inkling2_kernels", "._inkling2_baseline"))
+    exec(compile(source, str(source_path), "exec"), module.__dict__)
+    assert module.InklingGqaAttention is kernels.InklingGqaAttention
+    assert module.InklingSplitMerge is kernels.InklingSplitMerge
+    assert module.DEFAULT_SPLIT_CHUNK == kernels.DEFAULT_SPLIT_CHUNK
     return module
 
 
@@ -97,7 +106,6 @@ def test_exported_global_cache(tmp_path, rows, route, kv_format):
     sinks = torch.randn(rows, 48, device="cuda") + 4
     out = torch.empty_like(q)
     scratch = torch.empty(64 * 32 * 48 * 516, dtype=torch.uint8, device="cuda")
-    splits = 1 if route == "prefill" else 8
     program = compile_inkling2_attention_aot(g, kind="global", route=route,
                                             max_rows=64 if route == "decode" else 4096, kv_format=kv_format)
     candidate = ExportedProgram(program, tmp_path, "attention")
@@ -110,17 +118,25 @@ def test_exported_global_cache(tmp_path, rows, route, kv_format):
     expected = torch.empty_like(q)
     start = 0
     for member, count in enumerate(counts):
-        table = tables[member].repeat(count, 1) if route == "decode" else tables[member]
-        old_scalars = (count, stride if route == "decode" else 0) + ((splits,) if route == "decode" else ())
+        # Run one sequence independently through the pinned ABI-v2 wrapper:
+        # local table index/first-row are zero, tiles are relative to the slice.
+        table = tables[member:member + 1]
+        member_zero = torch.zeros(count, device="cuda", dtype=torch.int32)
+        member_tiles = torch.arange(0, count, 1 if route == "decode" else 10,
+                                    device="cuda", dtype=torch.int32)
+        member_scalars = (count, stride, len(member_tiles))
+        if baseline_program.geometry["runtime_sm_count"]:
+            member_scalars += (sms,)
         baseline.launch(q[start:start + count], reference_cache, positions[start:start + count], table,
-                        rel[start:start + count], sinks[start:start + count], expected[start:start + count],
-                        scratch, scalars=old_scalars)
+                        member_zero, member_zero, member_tiles, rel[start:start + count],
+                        sinks[start:start + count], expected[start:start + count], scratch,
+                        scalars=member_scalars)
         start += count
     torch.cuda.synchronize()
     # FP8 also matches exactly: baseline reads the same dequantized BF16 operands.
     assert torch.equal(out, expected), (out.float() - expected.float()).abs().max().item()
     # Independent dequantized-KV reference; verify causal/bias/sink addressing
-    # rather than relying solely on the old exported attention implementation.
+    # rather than relying solely on the pinned exported attention implementation.
     start = 0
     for member, count in enumerate(counts):
         physical = tables[member].long().repeat_interleave(64)*64 + torch.arange(
@@ -181,10 +197,12 @@ def test_exported_local_cache(tmp_path, route, rows):
         g, kind="local", route=route, max_rows=capacity), tmp_path, "old_local")
     start = 0
     for member, count in enumerate(counts):
+        member_tiles = torch.arange(0, count, 1 if route == "decode" else 10,
+                                    device="cuda", dtype=torch.int32)
         baseline.launch(q[start:start+count], records[start:start+count], original, positions[start:start+count],
                         slots[start:start+count], torch.zeros(count, device="cuda", dtype=torch.int32),
-                        rel[start:start+count], sinks[start:start+count], expected[start:start+count], scratch,
-                        scalars=(count,))
+                        member_tiles, rel[start:start+count], sinks[start:start+count],
+                        expected[start:start+count], scratch, scalars=(count, len(member_tiles)))
         start += count
     torch.cuda.synchronize()
     assert torch.equal(out, expected)
@@ -225,7 +243,7 @@ def test_exported_convolution_history_stride(tmp_path, width, dynamic, rows):
                         initial[member*stride:member*stride+3*width],
                         torch.zeros(count, device="cuda", dtype=torch.int32),
                         torch.zeros(count, device="cuda", dtype=torch.int64), expected[start:start+count],
-                        scalars=(count,))
+                        scalars=(count, 3*width))
         start += count
     torch.cuda.synchronize()
     assert torch.equal(out, expected)
@@ -265,7 +283,7 @@ def test_exported_fp8_pack_scatter_zero_and_skipped_slots(tmp_path, rows, dtype)
 
 
 @pytest.mark.parametrize("route", ["decode", "prefill"])
-@pytest.mark.parametrize("kind,kv_format", [("local", "bf16"), ("global", "bf16"), ("global", "fp8")])
+@pytest.mark.parametrize("kind,kv_format", [("local", "bf16"), ("local", "fp8"), ("global", "bf16"), ("global", "fp8")])
 def test_exported_half_heads_match_whole_cache_and_attention(tmp_path, route, kind, kv_format):
     from dataclasses import replace
     require_b12x()
