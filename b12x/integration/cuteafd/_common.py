@@ -706,13 +706,13 @@ def qwen4moe_decode_tiles(n: int, k: int) -> tuple:
 # Fixed K partitions (``_qwen4moe_splitk``) for the Qwen4 MoE projections whose decode launches leave
 # most SMs idle: the same contiguous K groups at every row count, folded in increasing part order.
 # Changes the FP32 summation order from the unsplit kernel (fidelity-qualified, #552 stage 2).
+# Parts from back-to-back L2-cold site timing (benchmarks/bench_cuteafd_qwen4moe_splitk.py); the
+# o_proj [2048, 4096] and shared down [2048, 512] sites run slower split and stay unsplit.
 QWEN4_MOE_SPLIT_K: dict[tuple[int, int], int] = {
-    (260, 8192): 8,   # HC down + inject
-    (256, 8192): 8,   # HC final mixer down
-    (2048, 4096): 4,  # GDN / attention o_proj
-    (1025, 2048): 4,  # shared expert gate|up|gate
-    (2048, 512): 2,   # shared expert down
-    (256, 2048): 4,   # router
+    (260, 8192): 16,  # HC down + inject (13.1 -> 5.2 us a call at C1)
+    (256, 8192): 16,  # HC final mixer down
+    (1025, 2048): 4,  # shared expert gate|up|gate (5.9 -> 5.2 us)
+    (256, 2048): 4,   # router (6.5 -> 3.2 us)
 }
 
 

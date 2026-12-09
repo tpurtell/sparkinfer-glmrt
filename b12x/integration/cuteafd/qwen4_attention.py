@@ -121,8 +121,7 @@ from cutlass import Float32, Int32, Int64
 from ._fp8_weights import FP8_DECODE_ROWS, Fp8Projection, check_w8_mode, fp8_only_operands, fp8_operands, projection, \
     w8_scalars
 from ._common import QWEN38_FLASH_NEXT, AotProgram, Operand, Qwen4Geometry, Qwen4MoeGeometry, Scalar, compile_program, qwen_core_name, \
-    qwen4moe_decode_tiles, qwen4moe_split_k
-from . import _qwen4moe_splitk as splitk
+    qwen4moe_decode_tiles
 from ._glm_kernels import glm_projection
 from ._live_rows import with_live_rows
 from ._qwen4_attention_kernels import (
@@ -1152,16 +1151,8 @@ def compile_qwen4_sparse_gqa_aot(g: Qwen4Geometry = QWEN38_FLASH_NEXT, *, max_ro
 # ---------------------------------------------------------------------------
 
 
-def _attn_o_splits(g: Qwen4Geometry) -> int:
-    return qwen4moe_split_k(g.hidden, g.heads * g.head_dim) if isinstance(g, Qwen4MoeGeometry) else 1
-
-
 def attn_o_scratch_bytes(g: Qwen4Geometry, rows: int) -> int:
-    """gated BF16 [rows, N*256], then (split o_proj) the FP32 partials [split, rows, H]."""
-    rows = max(int(rows), 1)
-    splits = _attn_o_splits(g)
-    return (_align(rows * g.heads * g.head_dim * 2)
-            + (_align(splitk.partial_bytes(g.hidden, splits, rows)) if splits > 1 else 0))
+    return _align(max(int(rows), 1) * g.heads * g.head_dim * 2)
 
 
 class _AttnO:
@@ -1169,15 +1160,8 @@ class _AttnO:
         self.g, self.fp8 = g, bool(fp8)
         self.gate = Qwen4GateMul(g.heads * g.head_dim)
         moe = isinstance(g, Qwen4MoeGeometry)
-        width = g.heads * g.head_dim
-        self.o_splits = _attn_o_splits(g) if not self.fp8 else 1
-        if self.o_splits > 1:
-            self.o_proj = splitk.SplitKBf16Projection(g.hidden, width, self.o_splits,
-                                                      qwen4moe_decode_tiles(g.hidden, width))
-            self.o_fold = splitk.FoldBf16(g.hidden, self.o_splits)
-        else:
-            self.o_proj = projection(g.hidden, width, self.fp8, fixed_bf16=moe,
-                                     fixed_tiles=qwen4moe_decode_tiles(g.hidden, width) if moe else ())
+        self.o_proj = projection(g.hidden, g.heads * g.head_dim, self.fp8, fixed_bf16=moe,
+                                 fixed_tiles=qwen4moe_decode_tiles(g.hidden, g.heads * g.head_dim) if moe else ())
 
     def key(self) -> tuple:
         return (self.o_proj.key(), self.g, self.fp8)
@@ -1193,13 +1177,7 @@ class _AttnO:
              live_rows_ptr: cute.Pointer | None = None):
         gated = _ptr(cutlass.BFloat16, Int64(scratch.toint()))
         self.gate._launch(attn, gate, gated, rows, stream, live_rows_ptr=live_rows_ptr)
-        if cutlass.const_expr(self.o_splits > 1):
-            part = _ptr(cutlass.Float32, Int64(scratch.toint())
-                        + _align_i64(Int64(rows) * Int64(self.g.heads * self.g.head_dim * 2)))
-            self.o_proj(gated, w_o, part, rows, stream, live_rows_ptr=live_rows_ptr)
-            self.o_fold._launch(part, out, rows, stream, live_rows_ptr=live_rows_ptr)
-        else:
-            self.o_proj(gated, w_o, w_o_fp8, w_o_scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
+        self.o_proj(gated, w_o, w_o_fp8, w_o_scale, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _AttnOLive:

@@ -536,8 +536,8 @@ def _shared_splits(g: Qwen4Geometry) -> tuple[int, int]:
         return 1, 1
     gate_up = qwen4moe_split_k(_shared_rows(g), g.hidden)
     down = qwen4moe_split_k(g.hidden, g.shared_inter)
-    if (gate_up > 1) != (down > 1):
-        raise ValueError("Qwen4 MoE splits the shared gate/up and down projections together or not at all")
+    if down > 1 and gate_up == 1:
+        raise ValueError("a split shared down needs the split gate/up's BF16 shared-gate logit")
     return gate_up, down
 
 
@@ -549,7 +549,8 @@ def shared_scratch_bytes(g: Qwen4Geometry, rows: int) -> int:
     gate_up, down = _shared_splits(g)
     if gate_up == 1:
         return base
-    plane = max(splitk.partial_bytes(_shared_rows(g), gate_up, rows), splitk.partial_bytes(g.hidden, down, rows))
+    plane = max(splitk.partial_bytes(_shared_rows(g), gate_up, rows),
+                splitk.partial_bytes(g.hidden, down, rows) if down > 1 else 0)
     return base + _align(rows * 2) + _align(plane)
 
 
@@ -562,12 +563,16 @@ class _Shared:
             raise ValueError("shared expert rows do not fit the gate/up/gate block")
         self.splits = _shared_splits(g)
         if self.splits[0] > 1:
-            # Fixed K partitions; the folds absorb Qwen4SwiGLU and Qwen4SharedGate.
+            # Fixed K partition; the fold absorbs Qwen4SwiGLU and keeps the BF16 shared-gate logit.
             self.gate_up = splitk.SplitKBf16Projection(self.rows, g.hidden, self.splits[0],
                                                        qwen4moe_decode_tiles(self.rows, g.hidden))
             self.swiglu = splitk.FoldSwiGLU(i, self.splits[0])
-            self.down = splitk.SplitKBf16Projection(g.hidden, i, self.splits[1], qwen4moe_decode_tiles(g.hidden, i))
-            self.scale = splitk.FoldSharedGate(g.hidden, self.splits[1])
+            if self.splits[1] > 1:
+                self.down = splitk.SplitKBf16Projection(g.hidden, i, self.splits[1], qwen4moe_decode_tiles(g.hidden, i))
+                self.scale = splitk.FoldSharedGate(g.hidden, self.splits[1])
+            else:
+                self.down = _projection(g.hidden, i, geometry=g)
+                self.scale = Qwen4SharedGate(g.hidden, 1, 0)  # the [rows] logit array
         else:
             self.gate_up = _projection(self.rows, g.hidden, geometry=g)
             self.swiglu = Qwen4SwiGLU(i, self.rows)
@@ -593,8 +598,13 @@ class _Shared:
             self.gate_up(x, w_gate_up, part, rows, stream, live_rows_ptr=live_rows_ptr)
             self.swiglu._launch(part, _ptr(bf16, hid), _ptr(bf16, logit, 2), rows, stream,
                                 live_rows_ptr=live_rows_ptr)
-            self.down(_ptr(bf16, hid), w_down, part, rows, stream, live_rows_ptr=live_rows_ptr)
-            self.scale._launch(part, _ptr(bf16, logit, 2), out, rows, stream, live_rows_ptr=live_rows_ptr)
+            if cutlass.const_expr(self.splits[1] > 1):
+                self.down(_ptr(bf16, hid), w_down, part, rows, stream, live_rows_ptr=live_rows_ptr)
+                self.scale._launch(part, _ptr(bf16, logit, 2), out, rows, stream, live_rows_ptr=live_rows_ptr)
+            else:
+                self.down(_ptr(bf16, hid), w_down, _ptr(bf16, down), rows, stream, live_rows_ptr=live_rows_ptr)
+                self.scale._launch(_ptr(bf16, logit, 2), _ptr(bf16, down), out, rows, stream,
+                                   live_rows_ptr=live_rows_ptr)
         else:
             self.gate_up(x, w_gate_up, _ptr(bf16, base), rows, stream, live_rows_ptr=live_rows_ptr)
             self.swiglu._launch(_ptr(bf16, base), _ptr(bf16, hid), rows, stream, live_rows_ptr=live_rows_ptr)
