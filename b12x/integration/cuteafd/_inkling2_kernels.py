@@ -185,7 +185,7 @@ class InklingGqaAttention(MimoGqaAttention):
             raise ValueError(
                 f"rotated BMS KV format {kv_format!r} (+RHT_128) is not yet supported in InklingGqaAttention"
             )
-        if kv_format not in (("bf16", "fp8", *GQA_ALL_INT_FORMATS) if paged else ("bf16", "i8")):
+        if kv_format not in (("bf16", "fp8", *GQA_ALL_INT_FORMATS) if paged else ("bf16", "fp8", "i8")):
             raise ValueError("unsupported Inkling global/local KV format")
         super().__init__(heads=heads, kv_heads=kv_heads, tokens=tokens, window=window, paged=paged, sink=True,
                          direct=direct, softmax_scale=softmax_scale, page_rows=page_rows, ring_rows=ring_rows,

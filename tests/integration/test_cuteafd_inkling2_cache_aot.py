@@ -265,7 +265,7 @@ def test_exported_fp8_pack_scatter_zero_and_skipped_slots(tmp_path, rows, dtype)
 
 
 @pytest.mark.parametrize("route", ["decode", "prefill"])
-@pytest.mark.parametrize("kind,kv_format", [("local", "bf16"), ("global", "bf16"), ("global", "fp8")])
+@pytest.mark.parametrize("kind,kv_format", [("local", "bf16"), ("local", "fp8"), ("global", "bf16"), ("global", "fp8")])
 def test_exported_half_heads_match_whole_cache_and_attention(tmp_path, route, kind, kv_format):
     from dataclasses import replace
     require_b12x()

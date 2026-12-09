@@ -242,3 +242,106 @@ def test_fp8_global_decode_verify_matches_decode_across_bucket_edges(geom_name, 
                 f"{geom_name} sm_count={sm_count} verify start={start_pos} pos={start_pos + r}: verify vs decode drifted "
                 f"(max diff {(out_verify[r].float() - out_decode[0].float()).abs().max().item()})"
             )
+
+
+@pytest.mark.parametrize("geom_name", ["small_tp1", "small_tp2", "mini"])
+@pytest.mark.parametrize("prefix", [1023, 1087, 2175])
+def test_fp8_local_ring_step_wrap_and_width(geom_name, prefix):
+    """Native generated K/V: independently decoded oracle, mixed member wrap,
+    exact full row commit and decode m64/m128/eager/graph/serial equality."""
+    require_b12x()
+    from b12x.integration.cuteafd import INKLING2_MINI, INKLING2_SMALL
+    from b12x.integration.cuteafd.inkling2_attention import compile_inkling2_attention_aot, prefill_tokens
+
+    g = {"small_tp1": INKLING2_SMALL,
+         "small_tp2": replace(INKLING2_SMALL, heads=24, kv_heads=4),
+         "mini": INKLING2_MINI}[geom_name]
+    torch.manual_seed(2301 + prefix)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    counts = (1, 8)
+    length = 1 + prefix + counts[1]
+    k = torch.randn((length, g.kv_heads, 128), device="cuda").bfloat16()
+    # Independent head/plane/token scales, not a zero or repeated fixture.
+    v = (torch.randn_like(k) * 3).contiguous()
+    codes, deq = _pack_and_dequant_fp8(k, v, g)
+    records = torch.cat((codes[:1], codes[1+prefix: length]))
+    rows = len(records)
+    pos = torch.tensor([0, *range(prefix,prefix+counts[1])], device="cuda", dtype=torch.int64)
+    slots = pos % g.ring_rows
+    slots[1:] += g.ring_rows
+    first = torch.tensor([0] + [1]*counts[1], device="cuda", dtype=torch.int32)
+    q = torch.randn((rows,g.heads,128), device="cuda").bfloat16()
+    rel = torch.randn((rows,g.heads,g.window), device="cuda").bfloat16()
+    sinks = torch.randn((rows,g.heads), device="cuda").float()
+    ring0 = torch.full((2*g.ring_rows,codes.shape[1]),0xA5,device="cuda",dtype=torch.uint8)
+    # Only chronological retained prior rows may be stored in the second ring.
+    lo = max(0,prefix-g.ring_rows)
+    ring0[g.ring_rows + torch.arange(lo,prefix,device="cuda") % g.ring_rows] = codes[1+lo:1+prefix]
+    expected = ring0.clone()
+    expected[slots] = records
+    scratch = torch.empty(1024,device="cuda",dtype=torch.uint8)
+
+    def launch(reader, ring, rs, qr, pr, sr, fr, tr, rr, sk):
+        out = torch.empty_like(qr)
+        reader.launch(qr,rs,ring,pr,sr,fr,tr,rr,sk,out,scratch,
+                      scalars=(len(qr),len(tr)))
+        return out
+
+    # Independent biased/sink F32 oracle over exactly the decoded stored K/V.
+    ref = torch.empty_like(q)
+    for row in range(rows):
+        p = int(pos[row])
+        start = 0 if row == 0 else 1
+        low = max(0,p-g.window+1)
+        keys,vals = deq[start+low:start+p+1].reshape(-1,2,g.kv_heads,128).unbind(1)
+        keys = keys.float().repeat_interleave(g.heads//g.kv_heads,1)
+        vals = vals.float().repeat_interleave(g.heads//g.kv_heads,1)
+        score = torch.einsum("hd,khd->hk",q[row].float(),keys) * g.softmax_scale
+        score += rel[row].float()[:,torch.arange(p-low,-1,-1,device="cuda")]
+        prob = torch.cat((score,sinks[row,:,None]),1).softmax(1)[:,:-1]
+        ref[row] = torch.einsum("hk,khd->hd",prob,vals).bfloat16()
+
+    def fresh():
+        return ring0.clone()
+
+    tiles = torch.arange(rows,device="cuda",dtype=torch.int32)
+    decode64 = compile_inkling2_attention_aot(g,kind="local",route="decode",max_rows=64,kv_format="fp8")
+    ring = fresh()
+    out = launch(decode64,ring,records,q,pos,slots,first,tiles,rel,sinks)
+    torch.cuda.synchronize()
+    assert torch.equal(ring,expected)
+    # Every row alone, including same-member speculative rows, must be
+    # identical to the packed result and leave exactly the same byte state.
+    sequential = fresh()
+    z = torch.zeros(1,device="cuda",dtype=torch.int32)
+    for row in range(rows):
+        sl = slice(row,row+1)
+        one = launch(decode64,sequential,records[sl],q[sl],pos[sl],slots[sl],z,z,rel[sl],sinks[sl])
+        torch.cuda.synchronize()
+        assert torch.equal(one[0],out[row])
+    assert torch.equal(sequential,expected)
+    decode128 = compile_inkling2_attention_aot(g,kind="local",route="decode",max_rows=128,kv_format="fp8")
+    wide = fresh()
+    wide_out = launch(decode128,wide,records,q,pos,slots,first,tiles,rel,sinks)
+    torch.cuda.synchronize()
+    assert torch.equal(wide_out,out) and torch.equal(wide,expected)
+    # Graph replay starts from the exact same restored ring, including scales.
+    graph_out = torch.empty_like(q)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        decode128.launch(q,records,wide,pos,slots,first,tiles,rel,sinks,graph_out,scratch,scalars=(rows,rows))
+    wide.copy_(ring0)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(graph_out,out) and torch.equal(wide,expected)
+
+    prefill = compile_inkling2_attention_aot(g,kind="local",route="prefill",max_rows=4096,kv_format="fp8")
+    ptiles = torch.tensor([0,*range(1,rows,prefill_tokens(g))],device="cuda",dtype=torch.int32)
+    pref_ring = fresh()
+    pout = launch(prefill,pref_ring,records,q,pos,slots,first,ptiles,rel,sinks)
+    torch.cuda.synchronize()
+    assert torch.equal(pref_ring,expected)
+    for actual in (out,pout):
+        assert torch.isfinite(actual).all()
+        cosine = torch.nn.functional.cosine_similarity(actual.float().flatten(1),ref.float().flatten(1),dim=1)
+        assert torch.min(cosine).item() > 0.9999
