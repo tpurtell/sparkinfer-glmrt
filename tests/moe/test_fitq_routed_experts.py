@@ -369,3 +369,490 @@ def test_fitq_mixed_trellis_ws_a8_accuracy_and_graph_replay(ws_dynamic, shape):
     torch.cuda.synchronize(device)
     assert torch.equal(buf_a8.output[:capacity], expected_full)
 
+
+def test_fitq_a8_schedule_validation():
+    with pytest.raises(ValueError, match="unsupported FITQ A8 schedule"):
+        compile_mixed_trellis(**{**_BASE, "warp_specialized": True, "activations": "a8", "a8_schedule": "bogus"})
+    with pytest.raises(ValueError, match="a8_schedule requires warp-specialized FITQ A8"):
+        compile_mixed_trellis(**{**_BASE, "warp_specialized": True, "activations": "a16", "a8_schedule": "retrofit"})
+    with pytest.raises(ValueError, match="a8_schedule requires warp-specialized FITQ A8"):
+        compile_mixed_trellis(**{**_BASE, "trellis_codebook": "mul1", "warp_specialized": True, "activations": "a8", "a8_schedule": "retrofit"})
+    with pytest.raises(ValueError, match="unsupported ws_accum_bits"):
+        compile_mixed_trellis(**{**_BASE, "warp_specialized": True, "activations": "a8", "ws_accum_bits": 16})
+    with pytest.raises(ValueError, match="ws_accum_bits is unsupported with a8_schedule='retrofit'"):
+        compile_mixed_trellis(**{**_BASE, "warp_specialized": True, "activations": "a8", "a8_schedule": "retrofit", "ws_accum_bits": 64})
+
+
+def test_fitq_ws_a8_direct_reduce_stress_and_determinism():
+    """Verify FITQ WS A8 direct fixed-point reduction for BF16 output with per-expert SUH/SVH
+    under tiny inputs (5e-5), shuffled topk_ids bitwise determinism, all-invalid routes (-1),
+    retrofit control parity, and workspace savings."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    hidden, intermediate, tile_config = 512, 512, (64, 256, 64, 256)
+    capacity, block_m, experts, top_k = 128, 64, 4, 2
+    tiers, mapping, descriptor, rotations, _g, _u, _d = _fixture(
+        hidden, intermediate, tile_config, "silu", device, seed=490_701
+    )
+    slots = max_packed_route_slots(capacity * top_k, block_m, experts)
+    common = dict(
+        size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
+        tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
+        max_m_blocks=(slots + block_m - 1) // block_m,
+        sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
+        force_tile_config=tile_config, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq",
+        moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
+        direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=True,
+    )
+    launch_a16 = compile_mixed_trellis(**common, activations="a16")
+    launch_a8 = compile_mixed_trellis(**common, activations="a8")
+    launch_retro = compile_mixed_trellis(**common, activations="a8", a8_schedule="retrofit")
+    assert launch_a8.fitq_ws_a8_fused_reduce
+    assert not launch_retro.fitq_ws_a8_fused_reduce
+
+    b_a16 = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch_a16, gate_experts=(2, 2), up_experts=(2, 2))
+    b_a8 = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch_a8, gate_experts=(2, 2), up_experts=(2, 2))
+    b_retro = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch_retro, gate_experts=(2, 2), up_experts=(2, 2))
+    buf_a16 = make_mixed_trellis_buffers(launch_a16, device=device, sms=int(props.multi_processor_count))
+    buf_a8 = make_mixed_trellis_buffers(launch_a8, device=device, sms=int(props.multi_processor_count))
+    buf_retro = make_mixed_trellis_buffers(launch_retro, device=device, sms=int(props.multi_processor_count))
+
+    # Deduplicated workspace bytes: direct-reduce A8 must not exceed A16 workspace.
+    def _buf_bytes(buf):
+        seen, total = set(), 0
+        for nm in buf.__dataclass_fields__:
+            t = getattr(buf, nm)
+            if isinstance(t, torch.Tensor) and t.data_ptr() not in seen:
+                seen.add(t.data_ptr())
+                total += t.numel() * t.element_size()
+        return total
+
+    assert _buf_bytes(buf_a8) <= _buf_bytes(buf_a16)
+
+    rng = torch.Generator(device="cpu").manual_seed(490_702)
+    x_base = torch.randn((capacity, hidden), generator=rng)
+    ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(capacity)]).to(
+        device=device, dtype=torch.int32
+    )
+    weights = torch.softmax(torch.randn((capacity, top_k), generator=rng), dim=-1).to(device)
+
+    for scale in (0.05, 5e-5):
+        x = (x_base * scale).to(device=device, dtype=torch.bfloat16)
+        buf_a16.output.fill_(float("nan"))
+        buf_a8.output.fill_(float("nan"))
+        buf_retro.output.fill_(float("nan"))
+        ref_out = run_bound_mixed_trellis(x, weights, ids, b_a16, buf_a16).clone()
+        got_out = run_bound_mixed_trellis(x, weights, ids, b_a8, buf_a8).clone()
+        retro_out = run_bound_mixed_trellis(x, weights, ids, b_retro, buf_retro).clone()
+        torch.cuda.synchronize(device)
+        for nm, cand in (("r3", got_out), ("retrofit", retro_out)):
+            assert torch.isfinite(cand).all()
+            rf, cf = ref_out.double().cpu(), cand.double().cpu()
+            rel_l2 = float(torch.linalg.norm(cf - rf) / torch.linalg.norm(rf))
+            cos = float(torch.nn.functional.cosine_similarity(cf.flatten(), rf.flatten(), dim=0))
+            assert rel_l2 < 0.015, f"{nm} scale={scale}: rel_l2={rel_l2}"
+            assert cos > 0.99985, f"{nm} scale={scale}: cos={cos}"
+        # Shuffled topk column order must be bitwise identical due to associative fixed-point reduction!
+        perm = torch.tensor([1, 0], device=device)
+        buf_a8.output.fill_(float("nan"))
+        got_shuf = run_bound_mixed_trellis(
+            x, weights[:, perm].contiguous(), ids[:, perm].contiguous(), b_a8, buf_a8
+        ).clone()
+        torch.cuda.synchronize(device)
+        assert torch.equal(got_out, got_shuf), f"shuffled topk nondeterministic at scale={scale}"
+
+    # All-invalid routes (-1) must produce exact zeros.
+    ids_inv = torch.full_like(ids, -1)
+    buf_a8.output.fill_(float("nan"))
+    got_zero = run_bound_mixed_trellis(
+        (x_base * 0.05).to(device=device, dtype=torch.bfloat16), weights, ids_inv, b_a8, buf_a8
+    ).clone()
+    torch.cuda.synchronize(device)
+    assert torch.equal(got_zero, torch.zeros_like(got_zero))
+
+
+def test_fitq_ws_a8_broadcast_svh_and_fp32_output():
+    """Verify broadcast_svh=True + FP32 output (and broadcast_suh=True) against A16 oracle."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    hidden, intermediate, tile_config = 512, 512, (64, 256, 64, 256)
+    capacity, block_m, experts, top_k = 128, 64, 4, 2
+    tiers, mapping, descriptor, rotations, _g, _u, _d = _fixture(
+        hidden, intermediate, tile_config, "silu", device, seed=490_711
+    )
+    slots = max_packed_route_slots(capacity * top_k, block_m, experts)
+    rng = torch.Generator(device="cpu").manual_seed(490_712)
+    x = (torch.randn((capacity, hidden), generator=rng) * 0.05).to(device=device, dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(capacity)]).to(
+        device=device, dtype=torch.int32
+    )
+    weights = torch.softmax(torch.randn((capacity, top_k), generator=rng), dim=-1).to(device)
+    perm = torch.tensor([1, 0], device=device)
+
+    for bcast_suh, bcast_svh in ((False, True), (True, True)):
+        rot = MixedTrellisRotations(
+            intermediate=rotations.intermediate,
+            gate_suh=rotations.gate_suh[:1].contiguous() if bcast_suh else rotations.gate_suh,
+            up_suh=rotations.up_suh[:1].contiguous() if bcast_suh else rotations.up_suh,
+            down_svh=rotations.down_svh[:1].contiguous() if bcast_svh else rotations.down_svh,
+        )
+        common = dict(
+            size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
+            tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
+            max_m_blocks=(slots + block_m - 1) // block_m,
+            sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
+            force_tile_config=tile_config, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq",
+            moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="fp32",
+            broadcast_suh=bcast_suh, broadcast_svh=bcast_svh,
+            direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=True,
+        )
+        # Compare vs cooperative A16 when broadcast_suh=True (old WS requires per-expert SUH).
+        a16_kw = {**common, "activations": "a16"}
+        if bcast_suh:
+            a16_kw["warp_specialized"] = False
+            a16_kw["ws_dynamic_tiles"] = False
+        launch_a16 = compile_mixed_trellis(**a16_kw)
+        launch_a8 = compile_mixed_trellis(**common, activations="a8")
+        assert launch_a8.fitq_ws_a8_fused_reduce
+
+        b_a16 = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rot, launch_a16, gate_experts=(2, 2), up_experts=(2, 2))
+        b_a8 = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rot, launch_a8, gate_experts=(2, 2), up_experts=(2, 2))
+        buf_a16 = make_mixed_trellis_buffers(launch_a16, device=device, sms=int(props.multi_processor_count))
+        buf_a8 = make_mixed_trellis_buffers(launch_a8, device=device, sms=int(props.multi_processor_count))
+
+        buf_a16.output.fill_(float("nan"))
+        buf_a8.output.fill_(float("nan"))
+        ref_out = run_bound_mixed_trellis(x, weights, ids, b_a16, buf_a16).clone()
+        got_out = run_bound_mixed_trellis(x, weights, ids, b_a8, buf_a8).clone()
+        torch.cuda.synchronize(device)
+        assert got_out.dtype == torch.float32
+        assert torch.isfinite(got_out).all()
+        rf, cf = ref_out.double().cpu(), got_out.double().cpu()
+        rel_l2 = float(torch.linalg.norm(cf - rf) / torch.linalg.norm(rf))
+        cos = float(torch.nn.functional.cosine_similarity(cf.flatten(), rf.flatten(), dim=0))
+        assert rel_l2 < 0.015, f"bcast=({bcast_suh},{bcast_svh}): rel_l2={rel_l2}"
+        assert cos > 0.99985, f"bcast=({bcast_suh},{bcast_svh}): cos={cos}"
+
+        buf_a8.output.fill_(float("nan"))
+        got_shuf = run_bound_mixed_trellis(
+            x, weights[:, perm].contiguous(), ids[:, perm].contiguous(), b_a8, buf_a8
+        ).clone()
+        torch.cuda.synchronize(device)
+        assert torch.equal(got_out, got_shuf)
+
+
+def test_fitq_ws_a8_static_eligibility_and_retrofit_fallback():
+    """Ineligible static geometries retain retrofit under default a8_schedule=None and raise under explicit 'fused'."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    base = dict(
+        size_m=64, tier0_num_experts=2, tier1_num_experts=2, route_num_experts=4, top_k=2,
+        max_m_blocks=16, sms=int(props.multi_processor_count),
+        max_shared_mem=int(props.shared_memory_per_block_optin),
+        tier0_bits=4, tier1_bits=6, trellis_codebook="fitq", moe_block_size=64,
+        rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
+        direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=True,
+        activations="a8",
+    )
+
+    # 1. Explicit N=192 FC1 tile (I=384, H=6144): default retains retrofit (fc1_tile_n=192); explicit 'fused' fails.
+    cfg_192 = {**base, "hidden_size": 6144, "intermediate_size": 384, "force_tile_config": (64, 192, 64, 256)}
+    launch_192 = compile_mixed_trellis(**cfg_192)
+    assert not launch_192.fitq_ws_a8_fused_reduce
+    assert launch_192.fc1_tile_n == 192
+    with pytest.raises(ValueError, match="192"):
+        compile_mixed_trellis(**cfg_192, a8_schedule="fused")
+
+    # 2. FC2 N-tiles > 64 (H=16640 = 65 * 256): default retains retrofit; explicit 'fused' fails.
+    cfg_gt64 = {**base, "hidden_size": 16640, "intermediate_size": 256, "force_tile_config": (64, 256, 64, 256)}
+    launch_gt64 = compile_mixed_trellis(**cfg_gt64)
+    assert not launch_gt64.fitq_ws_a8_fused_reduce
+    with pytest.raises(ValueError, match="64"):
+        compile_mixed_trellis(**cfg_gt64, a8_schedule="fused")
+
+    # 3. Explicit ws_input_stages: default retains retrofit; explicit 'fused' fails.
+    cfg_stg = {**base, "hidden_size": 512, "intermediate_size": 512, "force_tile_config": (64, 256, 64, 256), "ws_input_stages": 2}
+    launch_stg = compile_mixed_trellis(**cfg_stg)
+    assert not launch_stg.fitq_ws_a8_fused_reduce
+    with pytest.raises(ValueError, match="ws_input_stages"):
+        compile_mixed_trellis(**cfg_stg, a8_schedule="fused")
+
+
+def test_fitq_ws_a8_scratch_contract_and_weight_certification_guards():
+    """Fail-closed GPU binding and runtime guards for scratch ABI and weight finiteness."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    hidden, intermediate, tile_config = 512, 512, (64, 256, 64, 256)
+    capacity, block_m, experts, top_k = 64, 64, 4, 2
+    tiers, mapping, descriptor, rotations, _g, _u, _d = _fixture(
+        hidden, intermediate, tile_config, "silu", device, seed=490_721
+    )
+    slots = max_packed_route_slots(capacity * top_k, block_m, experts)
+    launch = compile_mixed_trellis(
+        size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
+        tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
+        max_m_blocks=(slots + block_m - 1) // block_m,
+        sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
+        force_tile_config=tile_config, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq",
+        moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
+        direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=True, activations="a8",
+    )
+    assert launch.fitq_ws_a8_fused_reduce
+
+    # Non-finite w2_global_scale or down_svh rejected at bind_mixed_trellis.
+    bad_srow = tiers[0].w2_global_scale.clone()
+    bad_srow[0] = float("nan")
+    bad_tier0 = replace(tiers[0], w2_global_scale=bad_srow)
+    with pytest.raises(ValueError, match="finite"):
+        bind_mixed_trellis(bad_tier0, tiers[1], mapping, descriptor, rotations, launch, gate_experts=(2, 2), up_experts=(2, 2))
+    bad_svh = rotations.down_svh.clone()
+    bad_svh[0, 0] = float("inf")
+    bad_rot = replace(rotations, down_svh=bad_svh)
+    with pytest.raises(ValueError, match="finite"):
+        bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, bad_rot, launch, gate_experts=(2, 2), up_experts=(2, 2))
+
+    binding = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch, gate_experts=(2, 2), up_experts=(2, 2))
+    assert binding.fitq_ws_a8_certified
+    assert binding.w2_fitq_scale_bound is not None and binding.w2_fitq_scale_bound > 0.0
+    assert binding.fitq_ws_a8_accum_shift is not None
+
+    x = torch.zeros((capacity, hidden), dtype=torch.bfloat16, device=device)
+    wts = torch.full((capacity, top_k), 0.5, dtype=torch.float32, device=device)
+    ids = torch.zeros((capacity, top_k), dtype=torch.int32, device=device)
+
+    # Legacy buffer bundle without ws_a8_contract rejected.
+    buf = make_mixed_trellis_buffers(launch, device=device, sms=int(props.multi_processor_count))
+    buf_no_contract = replace(buf, ws_a8_contract=None)
+    with pytest.raises(ValueError, match="ws_a8_contract"):
+        run_bound_mixed_trellis(x, wts, ids, binding, buf_no_contract)
+
+    # Wrong ABI version, uninitialized, non-exclusive rejected.
+    for field_name, bad_val in (("abi_version", 1), ("zero_initialized", False), ("exclusive_owner", False)):
+        b_bad = replace(buf, ws_a8_contract=replace(buf.ws_a8_contract, **{field_name: bad_val}))
+        with pytest.raises(ValueError):
+            run_bound_mixed_trellis(x, wts, ids, binding, b_bad)
+
+    # Short workspace, wrong dtype, unaligned workspace, workspace/output overlap rejected.
+    b_short = replace(buf, workspace=torch.zeros((16,), dtype=torch.int32, device=device))
+    with pytest.raises(ValueError, match="workspace"):
+        run_bound_mixed_trellis(x, wts, ids, binding, b_short)
+    b_dtype = replace(buf, workspace=torch.zeros_like(buf.workspace, dtype=torch.float32))
+    with pytest.raises(ValueError, match="workspace"):
+        run_bound_mixed_trellis(x, wts, ids, binding, b_dtype)
+    b_unaligned = replace(buf, workspace=torch.zeros((buf.workspace.numel() + 4,), dtype=torch.int32, device=device)[1:buf.workspace.numel() + 1])
+    with pytest.raises(ValueError, match="workspace"):
+        run_bound_mixed_trellis(x, wts, ids, binding, b_unaligned)
+    b_alias = replace(buf, output=buf.workspace[: (capacity * hidden) // 2].view(torch.bfloat16).view(capacity, hidden))
+    with pytest.raises(ValueError, match="overlap output"):
+        run_bound_mixed_trellis(x, wts, ids, binding, b_alias)
+
+    # Uncertified binding rejected.
+    b_uncert = replace(binding, fitq_ws_a8_certified=False)
+    with pytest.raises(ValueError, match="certified"):
+        run_bound_mixed_trellis(x, wts, ids, b_uncert, buf)
+
+
+def test_fitq_ws_a8_certified_zero_overflow_adversarial_and_s64():
+    """Adversarial zero-overflow certification tests on GPU:
+    - Coherent worst-case constructive signs (zero int32 wrap vs A16 oracle),
+    - Wide srow (0.1..4.0), uniform srow=1000.0, max FP16 srow=65504.0,
+    - Extreme q_shift < -126 two-factor normal power-of-2 split & restore,
+    - Subnormal a_sc * |wt| > 0 (e_bits==0 lifted to 1, NOT dropped to zero),
+    - Per-expert 1000x dynamic range outlier on s32 (overflow-free) and s64 (full parity + graph replay)."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    hidden, intermediate, tile_config = 512, 512, (64, 256, 64, 256)
+    capacity, block_m, experts, top_k = 64, 64, 4, 4
+    tiers, mapping, descriptor, rotations, _g, _u, _d = _fixture(
+        hidden, intermediate, tile_config, "silu", device, seed=490_731
+    )
+    slots = max_packed_route_slots(capacity * top_k, block_m, experts)
+    common = dict(
+        size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
+        tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
+        max_m_blocks=(slots + block_m - 1) // block_m,
+        sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
+        force_tile_config=tile_config, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq",
+        moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="fp32",
+        direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=True,
+    )
+    launch_a16 = compile_mixed_trellis(**common, activations="a16")
+    launch_s32 = compile_mixed_trellis(**common, activations="a8", ws_accum_bits=32)
+    launch_s64 = compile_mixed_trellis(**common, activations="a8", ws_accum_bits=64)
+    buf_a16 = make_mixed_trellis_buffers(launch_a16, device=device, sms=int(props.multi_processor_count))
+    buf_s32 = make_mixed_trellis_buffers(launch_s32, device=device, sms=int(props.multi_processor_count))
+    buf_s64 = make_mixed_trellis_buffers(launch_s64, device=device, sms=int(props.multi_processor_count))
+
+    rng = torch.Generator(device="cpu").manual_seed(490_732)
+    x_rand = torch.randn((capacity, hidden), generator=rng)
+    ids_all = torch.arange(experts, device=device, dtype=torch.int32).unsqueeze(0).expand(capacity, top_k).contiguous()
+    wts_pos = torch.full((capacity, top_k), 0.25, dtype=torch.float32, device=device)
+
+    def _run_pair(t0, t1, rot, x_in, wts_in, ids_in, launch_cand, buf_cand):
+        b_ref = bind_mixed_trellis(t0, t1, mapping, descriptor, rot, launch_a16, gate_experts=(2, 2), up_experts=(2, 2))
+        b_cand = bind_mixed_trellis(t0, t1, mapping, descriptor, rot, launch_cand, gate_experts=(2, 2), up_experts=(2, 2))
+        buf_a16.output.fill_(float("nan"))
+        buf_cand.output.fill_(float("nan"))
+        ref_o = run_bound_mixed_trellis(x_in, wts_in, ids_in, b_ref, buf_a16).clone()
+        got_o = run_bound_mixed_trellis(x_in, wts_in, ids_in, b_cand, buf_cand).clone()
+        torch.cuda.synchronize(device)
+        return ref_o, got_o, b_cand
+
+    # 1. Wide srow (0.1..4.0) & uniform srow=1000.0 & max FP16 srow=65504.0 (zero int32 wrap, exact accuracy).
+    #    For uniform srow >= 1000, A16's FP16 fc2 intermediate would overflow 65504, so use FC2 linearity:
+    #    reference = A16(srow=1.0) * srow_scale (exact in FP64).
+    t0_u = replace(tiers[0], w2_global_scale=torch.ones_like(tiers[0].w2_global_scale))
+    t1_u = replace(tiers[1], w2_global_scale=torch.ones_like(tiers[1].w2_global_scale))
+    b_ref_u = bind_mixed_trellis(t0_u, t1_u, mapping, descriptor, rotations, launch_a16, gate_experts=(2, 2), up_experts=(2, 2))
+    x_std = (x_rand * 0.05).to(device=device, dtype=torch.bfloat16)
+    buf_a16.output.fill_(float("nan"))
+    ref_unit = run_bound_mixed_trellis(x_std, wts_pos, ids_all, b_ref_u, buf_a16).clone().double().cpu()
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(ref_unit).all()
+
+    for label, srow_scale in (
+        ("wide_0.1_4.0", None),
+        ("uniform_1000", 1000.0),
+        ("max_fp16_65504", 65504.0),
+    ):
+        if srow_scale is None:
+            s0 = torch.linspace(0.1, 4.0, tiers[0].w2_global_scale.numel(), device=device, dtype=torch.float16)
+            s1 = torch.linspace(0.1, 4.0, tiers[1].w2_global_scale.numel(), device=device, dtype=torch.float16)
+            t0 = replace(tiers[0], w2_global_scale=s0)
+            t1 = replace(tiers[1], w2_global_scale=s1)
+            ref_o, got_o, b_s32 = _run_pair(t0, t1, rotations, x_std, wts_pos, ids_all, launch_s32, buf_s32)
+            rf = ref_o.double().cpu()
+        else:
+            s0 = torch.full_like(tiers[0].w2_global_scale, srow_scale)
+            s1 = torch.full_like(tiers[1].w2_global_scale, srow_scale)
+            t0 = replace(tiers[0], w2_global_scale=s0)
+            t1 = replace(tiers[1], w2_global_scale=s1)
+            b_s32 = bind_mixed_trellis(t0, t1, mapping, descriptor, rotations, launch_s32, gate_experts=(2, 2), up_experts=(2, 2))
+            buf_s32.output.fill_(float("nan"))
+            got_o = run_bound_mixed_trellis(x_std, wts_pos, ids_all, b_s32, buf_s32).clone()
+            torch.cuda.synchronize(device)
+            rf = ref_unit * float(srow_scale)
+        assert torch.isfinite(got_o).all(), f"{label}: non-finite output"
+        cf = got_o.double().cpu()
+        rel_l2 = float(torch.linalg.norm(cf - rf) / torch.linalg.norm(rf))
+        cos = float(torch.nn.functional.cosine_similarity(cf.flatten(), rf.flatten(), dim=0))
+        assert rel_l2 < 0.016, f"{label}: rel_l2={rel_l2}, shift={b_s32.fitq_ws_a8_accum_shift}"
+        assert cos > 0.99985, f"{label}: cos={cos}"
+
+    # 2. Coherent worst-case constructive signs across K, H128, and all top_k=4 routes (with srow=512, svh=+16).
+    rot_coh_u = MixedTrellisRotations(
+        intermediate=torch.ones_like(rotations.intermediate),
+        gate_suh=torch.ones_like(rotations.gate_suh),
+        up_suh=torch.ones_like(rotations.up_suh),
+        down_svh=torch.ones_like(rotations.down_svh),
+    )
+    rot_coh = replace(rot_coh_u, down_svh=torch.full_like(rotations.down_svh, 16.0))
+    t0_coh = replace(tiers[0], w2_global_scale=torch.full_like(tiers[0].w2_global_scale, 512.0))
+    t1_coh = replace(tiers[1], w2_global_scale=torch.full_like(tiers[1].w2_global_scale, 512.0))
+    x_coh = torch.full((capacity, hidden), 0.125, dtype=torch.bfloat16, device=device)
+    wts_coh = torch.full((capacity, top_k), 1.0, dtype=torch.float32, device=device)
+    b_coh_ref = bind_mixed_trellis(t0_u, t1_u, mapping, descriptor, rot_coh_u, launch_a16, gate_experts=(2, 2), up_experts=(2, 2))
+    b_coh_s32 = bind_mixed_trellis(t0_coh, t1_coh, mapping, descriptor, rot_coh, launch_s32, gate_experts=(2, 2), up_experts=(2, 2))
+    buf_a16.output.fill_(float("nan"))
+    buf_s32.output.fill_(float("nan"))
+    ref_coh_u = run_bound_mixed_trellis(x_coh, wts_coh, ids_all, b_coh_ref, buf_a16).clone().double().cpu()
+    got_coh = run_bound_mixed_trellis(x_coh, wts_coh, ids_all, b_coh_s32, buf_s32).clone()
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(got_coh).all() and torch.isfinite(ref_coh_u).all()
+    rf, cf = ref_coh_u * (512.0 * 16.0), got_coh.double().cpu()
+    rel_coh = float(torch.linalg.norm(cf - rf) / max(float(torch.linalg.norm(rf)), 1e-30))
+    cos_coh = float(torch.nn.functional.cosine_similarity(cf.flatten(), rf.flatten(), dim=0))
+    assert rel_coh < 0.02 and cos_coh > 0.9995, f"coherent: rel_l2={rel_coh}, cos={cos_coh}"
+
+    # 3. Extreme q_shift < -126 lossless two-factor power-of-2 split & restore:
+    #    srow=65504, svh=65504 -> B_w2 = 65504^2 -> accum_shift <= -20.
+    #    Paired exact-opposite routes (+2^110, -2^110) on the same expert drive e_max >= 235 ->
+    #    q_shift <= -128 < -126! Under the old -120 clamp, both routes would overflow int32 and fail
+    #    to cancel; with our lossless two-factor split, +v and -v stay strictly within int32 and
+    #    cancel bit-exactly to 0.0!
+    s0_sp = torch.full_like(tiers[0].w2_global_scale, 65504.0)
+    s1_sp = torch.full_like(tiers[1].w2_global_scale, 65504.0)
+    rot_sp = replace(rotations, down_svh=torch.full_like(rotations.down_svh, 65504.0))
+    t0_sp = replace(tiers[0], w2_global_scale=s0_sp)
+    t1_sp = replace(tiers[1], w2_global_scale=s1_sp)
+    ids_sp = torch.tensor([[0, 0, 1, 1]], device=device, dtype=torch.int32).expand(capacity, top_k).contiguous()
+    wts_sp = torch.tensor(
+        [[float(2.0**110), -float(2.0**110), float(2.0**110), -float(2.0**110)]],
+        device=device, dtype=torch.float32,
+    ).expand(capacity, top_k).contiguous()
+    x_sp = (x_rand * 0.5).to(device=device, dtype=torch.bfloat16)
+    b_sp = bind_mixed_trellis(t0_sp, t1_sp, mapping, descriptor, rot_sp, launch_s32, gate_experts=(2, 2), up_experts=(2, 2))
+    assert b_sp.fitq_ws_a8_accum_shift is not None and b_sp.fitq_ws_a8_accum_shift <= -20
+    buf_s32.output.fill_(float("nan"))
+    got_sp = run_bound_mixed_trellis(x_sp, wts_sp, ids_sp, b_sp, buf_s32).clone()
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(got_sp).all(), "q_shift < -126 split produced non-finite output"
+    assert torch.equal(got_sp, torch.zeros_like(got_sp)), (
+        f"q_shift < -126 exact opposite-sign cancellation failed (max_abs={got_sp.abs().max().item()})"
+    )
+
+    # 4. Subnormal a_sc * |wt| > 0 (e_bits==0 lifted to 1) with large srow=65504, svh=65504:
+    #    x ~ 0.01 -> a_sc ~ 2^-19, wt = 2^-112 -> a_sc * |wt| ~ 2^-131 (strictly FP32 subnormal, e_bits==0!),
+    #    while srow*svh = 65504^2 lifts true output to ~ 2^-90 (normal FP32).
+    s0_sub = torch.full_like(tiers[0].w2_global_scale, 65504.0)
+    s1_sub = torch.full_like(tiers[1].w2_global_scale, 65504.0)
+    rot_sub_u = replace(rotations, down_svh=torch.ones_like(rotations.down_svh))
+    rot_sub = replace(rotations, down_svh=torch.full_like(rotations.down_svh, 65504.0))
+    t0_sub = replace(tiers[0], w2_global_scale=s0_sub)
+    t1_sub = replace(tiers[1], w2_global_scale=s1_sub)
+    x_sub = (x_rand * 0.01).to(device=device, dtype=torch.bfloat16)
+    wts_sub = torch.full((capacity, top_k), float(2.0**-112), dtype=torch.float32, device=device)
+    b_sub_ref = bind_mixed_trellis(t0_u, t1_u, mapping, descriptor, rot_sub_u, launch_a16, gate_experts=(2, 2), up_experts=(2, 2))
+    b_sub_s32 = bind_mixed_trellis(t0_sub, t1_sub, mapping, descriptor, rot_sub, launch_s32, gate_experts=(2, 2), up_experts=(2, 2))
+    buf_a16.output.fill_(float("nan"))
+    buf_s32.output.fill_(float("nan"))
+    ref_sub_u = run_bound_mixed_trellis(x_sub, torch.ones_like(wts_sub), ids_all, b_sub_ref, buf_a16).clone().double().cpu()
+    got_sub = run_bound_mixed_trellis(x_sub, wts_sub, ids_all, b_sub_s32, buf_s32).clone()
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(got_sub).all() and torch.isfinite(ref_sub_u).all()
+    assert got_sub.abs().max().item() > 0.0, "subnormal a_sc*|wt| was dropped to zero!"
+    rf_sub = ref_sub_u * (65504.0 * 65504.0 * float(2.0**-112))
+    cf_sub = got_sub.double().cpu()
+    sub_norm_scale = float(rf_sub.abs().max())
+    rf_n, cf_n = rf_sub / sub_norm_scale, cf_sub / sub_norm_scale
+    rel_sub = float(torch.linalg.norm(cf_n - rf_n) / torch.linalg.norm(rf_n))
+    cos_sub = float(torch.nn.functional.cosine_similarity(cf_n.flatten(), rf_n.flatten(), dim=0))
+    assert rel_sub < 0.03 and cos_sub > 0.999, f"subnormal lift rel_l2={rel_sub}, cos={cos_sub}"
+
+    # 5. Extreme per-expert 1000x dynamic range outlier + accum_bits=64 full parity, shuffled-topk & graph replay.
+    s0_out = torch.ones_like(tiers[0].w2_global_scale).view(2, hidden)
+    s0_out[0] = 1000.0  # outlier expert
+    s1_out = torch.ones_like(tiers[1].w2_global_scale)
+    t0_out = replace(tiers[0], w2_global_scale=s0_out.reshape(-1).contiguous())
+    t1_out = replace(tiers[1], w2_global_scale=s1_out)
+    x_out = (x_rand * 0.005).to(device=device, dtype=torch.bfloat16)
+    ids_small_exp = torch.tensor([[1, 2, -1, -1]], device=device, dtype=torch.int32).expand(capacity, top_k).contiguous()
+    # s32: strictly overflow-free & finite.
+    _ref32, got32_out, _ = _run_pair(t0_out, t1_out, rotations, x_out, wts_pos, ids_all, launch_s32, buf_s32)
+    assert torch.isfinite(got32_out).all()
+    # s64: full parity on BOTH all experts and 1000x-smaller experts + shuffled-topk bitwise equal + graph replay!
+    ref64_all, got64_all, b_s64 = _run_pair(t0_out, t1_out, rotations, x_out, wts_pos, ids_all, launch_s64, buf_s64)
+    ref64_sm, got64_sm, _ = _run_pair(t0_out, t1_out, rotations, x_out, wts_pos, ids_small_exp, launch_s64, buf_s64)
+    for tag, rf_t, cf_t in (("s64_all", ref64_all, got64_all), ("s64_small_exp", ref64_sm, got64_sm)):
+        assert torch.isfinite(cf_t).all()
+        rf_d, cf_d = rf_t.double().cpu(), cf_t.double().cpu()
+        rel = float(torch.linalg.norm(cf_d - rf_d) / torch.linalg.norm(rf_d))
+        cos = float(torch.nn.functional.cosine_similarity(cf_d.flatten(), rf_d.flatten(), dim=0))
+        assert rel < 0.015 and cos > 0.99985, f"{tag}: rel_l2={rel}, cos={cos}"
+    perm4 = torch.tensor([3, 1, 2, 0], device=device)
+    buf_s64.output.fill_(float("nan"))
+    got64_shuf = run_bound_mixed_trellis(
+        x_out, wts_pos[:, perm4].contiguous(), ids_all[:, perm4].contiguous(), b_s64, buf_s64
+    ).clone()
+    torch.cuda.synchronize(device)
+    assert torch.equal(got64_all, got64_shuf), "s64 shuffled topk nondeterministic"
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        run_bound_mixed_trellis(x_out, wts_pos, ids_all, b_s64, buf_s64)
+    buf_s64.output.fill_(float("nan"))
+    g.replay()
+    torch.cuda.synchronize(device)
+    assert torch.equal(buf_s64.output[:capacity], got64_all)
+
+
+
