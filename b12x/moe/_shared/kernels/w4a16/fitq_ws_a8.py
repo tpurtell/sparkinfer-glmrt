@@ -45,6 +45,7 @@ Round 3 architecture (SM120 RTX PRO 6000 + SM121 GB10 Spark):
 from __future__ import annotations
 
 import math
+import struct
 from dataclasses import replace
 
 import cuda.bindings.driver as cuda
@@ -90,12 +91,15 @@ from b12x._lib.intrinsics import (
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils import current_cuda_stream, make_ptr
 from b12x.gemm.trellis_linear._fitq import (
+    FITQ_CENTRE2,
+    FITQ_OUTPUT_UNIT_BITS,
     FITQ_T4,
     FITQ_T6,
     fitq_lane_decode_consts,
     fitq_lane_words,
     fitq_split_to_s8x4x2_hoisted,
 )
+from b12x.moe._shared.trellis_codebooks import FITQ, normalize_mixed_codebook
 from b12x.moe._shared.kernels.activations import (
     SITU_DEFAULT_BETA,
     SITU_DEFAULT_LINEAR_BETA,
@@ -141,6 +145,31 @@ _RS_H128 = 0.088388347648  # 1 / sqrt(128)
 _RS_H128_DIV_127 = _RS_H128 / 127.0
 _INV_511 = 1.0 / 511.0
 _FITQ_TOPK_SUM_A8_CACHE: dict[tuple[object, ...], W4A16TopKSumCompileResult] = {}
+
+# Exact centered FITQ code magnitude multiplied by the output unit factor (unit / 2)
+# actually applied per column in FC2:
+#   T4: 57  * fp32(0x3D762ACF) = 3.4256668948...
+#   T6: 225 * fp32(0x3C96A4F8) = 4.1375722736...
+FITQ_WS_A8_OUTPUT_UNIT = {
+    4: struct.unpack("<f", struct.pack("<I", FITQ_OUTPUT_UNIT_BITS[FITQ_T4]))[0],
+    6: struct.unpack("<f", struct.pack("<I", FITQ_OUTPUT_UNIT_BITS[FITQ_T6]))[0],
+}
+FITQ_WS_A8_CENTRE2 = {
+    4: int(FITQ_CENTRE2[FITQ_T4]),
+    6: int(FITQ_CENTRE2[FITQ_T6]),
+}
+FITQ_WS_A8_CODE_MAX_MAG = {
+    bits: float(FITQ_WS_A8_CENTRE2[bits]) * float(FITQ_WS_A8_OUTPUT_UNIT[bits])
+    for bits in (4, 6)
+}
+# Conservative FP32 rounding margin absorbing K-loop sum, T6 2*facc+rb, H128, 1/sqrt(128),
+# srow/svh/wt products, and float rounding before cvt.rni.
+FITQ_WS_A8_FP32_SAFETY = 1.001
+# Runtime accum_shift bounds: accum_shift >= -125 guarantees q_shift = accum_shift + 127 - e_max
+# >= -252 for every finite FP32 e_max <= 254, covered losslessly by the two-factor normal FP32
+# power-of-2 split (s0, s1 in [2^{-126}, 2^{-63}]).
+FITQ_WS_A8_MIN_ACCUM_SHIFT = -125
+FITQ_WS_A8_MAX_ACCUM_SHIFT = 126
 
 # Tile header word count (16 int32s = 64 B, 16-byte aligned; holds dual gate+up meta for FC1).
 _FITQ_TILE_HEADER_WORDS = 16
@@ -789,35 +818,72 @@ def _bf16_prenorm_scales(m_u32: Uint32):
 
 
 @cute.jit
-def _tok_exp_to_int_scale(e_max: Uint32, target_shift: cutlass.Constexpr) -> Float32:
+def _tok_exp_to_int_scales(e_max: Uint32, accum_shift: Int32):
+    """Exact normal-FP32 power-of-2 scaling factors ``(s0, s1, q0, q1)`` for FC2 reduction.
+
+    Given ``e_max`` (biased FP32 exponent in ``[1, 254]`` with subnormals lifted to ``1``,
+    or ``0`` when all route contributions are zero) and runtime-certified ``accum_shift``:
+      - ``q_shift = accum_shift + 127 - e_max``
+      - Clamped to ``[-252, +126]``: clamping DOWN at ``+126`` only shrinks values (never
+        violates the overflow bound); ``-252`` spans 100% of finite FP16 weights
+        (``srow * svh <= 65504^2``) across all finite FP32 activations (``e_max <= 254``).
+      - When ``q_shift >= -126``: single factor ``(2^{q_shift}, 1.0, q_shift, 0)``.
+      - When ``q_shift < -126``: balanced two-factor split into two normal FP32 powers of 2
+        ``q0, q1 in [-126, -63]`` with ``q0 + q1 == q_shift`` (NEVER clamped upward to -120!).
+    """
     e_i = Int32(e_max)
-    q_shift = Int32(target_shift + 127) - e_i
-    q_shift = cutlass.select_(
-        q_shift < Int32(-120),
-        Int32(-120),
-        cutlass.select_(q_shift > Int32(120), Int32(120), q_shift),
+    q_shift = accum_shift + Int32(127) - e_i
+    q_clamped = cutlass.select_(
+        q_shift < Int32(-252),
+        Int32(-252),
+        cutlass.select_(q_shift > Int32(126), Int32(126), q_shift),
     )
-    return cutlass.select_(
+    need_split = q_clamped < Int32(-126)
+    neg_q = Int32(0) - q_clamped
+    q0_split = Int32(0) - (neg_q >> Int32(1))
+    q1_split = q_clamped - q0_split
+    q0 = cutlass.select_(need_split, q0_split, q_clamped)
+    q1 = cutlass.select_(need_split, q1_split, Int32(0))
+    s0 = cutlass.select_(
         e_i > Int32(0),
-        u32_as_f32(Uint32(Int32(127) + q_shift) << Uint32(23)),
+        u32_as_f32(Uint32(Int32(127) + q0) << Uint32(23)),
         Float32(0.0),
     )
+    s1 = cutlass.select_(
+        e_i > Int32(0),
+        u32_as_f32(Uint32(Int32(127) + q1) << Uint32(23)),
+        Float32(0.0),
+    )
+    return s0, s1, q0, q1
 
 
 @cute.jit
-def _tok_exp_from_int_scale(e_max: Uint32, target_shift: cutlass.Constexpr) -> Float32:
+def _tok_exp_from_int_scales(e_max: Uint32, accum_shift: Int32):
+    """Exact reciprocal normal-FP32 power-of-2 restore factors ``(r0, r1, q1)`` for finalize."""
     e_i = Int32(e_max)
-    q_shift = Int32(target_shift + 127) - e_i
-    q_shift = cutlass.select_(
-        q_shift < Int32(-120),
-        Int32(-120),
-        cutlass.select_(q_shift > Int32(120), Int32(120), q_shift),
+    q_shift = accum_shift + Int32(127) - e_i
+    q_clamped = cutlass.select_(
+        q_shift < Int32(-252),
+        Int32(-252),
+        cutlass.select_(q_shift > Int32(126), Int32(126), q_shift),
     )
-    return cutlass.select_(
+    need_split = q_clamped < Int32(-126)
+    neg_q = Int32(0) - q_clamped
+    q0_split = Int32(0) - (neg_q >> Int32(1))
+    q1_split = q_clamped - q0_split
+    q0 = cutlass.select_(need_split, q0_split, q_clamped)
+    q1 = cutlass.select_(need_split, q1_split, Int32(0))
+    r0 = cutlass.select_(
         e_i > Int32(0),
-        u32_as_f32(Uint32(Int32(127) - q_shift) << Uint32(23)),
+        u32_as_f32(Uint32(Int32(127) - q0) << Uint32(23)),
         Float32(0.0),
     )
+    r1 = cutlass.select_(
+        e_i > Int32(0),
+        u32_as_f32(Uint32(Int32(127) - q1) << Uint32(23)),
+        Float32(0.0),
+    )
+    return r0, r1, q1
 
 
 @cute.jit
@@ -953,8 +1019,363 @@ def fitq_ws_a8_prerotate_default(
     return cc == (12, 0)
 
 
+def normalize_fitq_ws_a8_tile_n(
+    *,
+    hidden_size: int,
+    intermediate_size: int,
+    fc1_tile_n: int,
+    fc2_tile_n: int,
+) -> tuple[int, int]:
+    """Normalize ``(tile_fc1, tile_fc2)`` for FITQ WS A8 without rewriting explicit ``192`` tiles.
+
+    Prefers ``N=256`` when ``128`` was requested on a 256-aligned dimension, and narrows
+    uniform ``256`` to ``128`` on FC1 when ``intermediate_size`` is an odd multiple of 128
+    (e.g. ``I=384``). Explicitly requested ``192`` tiles (or any tile outside ``(128, 256)``)
+    are preserved untouched so the static eligibility predicate rejects them cleanly.
+    """
+    tile_fc1 = int(fc1_tile_n)
+    tile_fc2 = int(fc2_tile_n)
+    inter = int(intermediate_size)
+    hidden = int(hidden_size)
+    if tile_fc1 == 128 and inter % 256 == 0:
+        tile_fc1 = 256
+    elif tile_fc1 == 256 and inter % 256 != 0 and inter % 128 == 0:
+        tile_fc1 = 128
+    if tile_fc2 == 128 and hidden % 256 == 0:
+        tile_fc2 = 256
+    return tile_fc1, tile_fc2
+
+
+def fitq_ws_a8_fused_eligibility(
+    *,
+    trellis_codebook: str | int,
+    activations: str,
+    warp_specialized: bool,
+    compact_weights: bool = False,
+    row_addresses: bool = False,
+    direct_topk_routes: bool = False,
+    coupled_hadamard: bool = False,
+    paired_boundary: str | None = None,
+    token_major_rotation: bool = False,
+    input_format: str = "bf16",
+    rotation_input_dtype: str = "bf16",
+    full_rotation_output_dtype: str = "bf16",
+    activation: str = "silu",
+    moe_block_size: int = 64,
+    fc2_moe_block_size: int | None = None,
+    fc2_schedule_route_block_factor: int = 1,
+    hidden_size: int = 4096,
+    intermediate_size: int = 1024,
+    fc1_tile_k: int = 64,
+    fc2_tile_k: int = 64,
+    fc1_tile_n: int = 256,
+    fc2_tile_n: int = 256,
+    tier0_bits: int = 4,
+    tier1_bits: int = 6,
+    ws_input_stages: int | None = None,
+    decode_schedule: object | None = None,
+    broadcast_suh: bool = False,
+    prerotate: bool | None = None,
+    accum_bits: int | None = None,
+    fc2_ep_rows: int | None = None,
+    capability: tuple[int, int] | None = None,
+    sqg_xor_cheb_t12_smem: bool = False,
+    weight_layout_trellis256_pair: bool = False,
+    weight_layout_trellis256_proj: bool = True,
+) -> tuple[bool, str]:
+    """Single pure static eligibility predicate for FITQ WS A8 fused direct-reduce.
+
+    Shared by ``compile_mixed_trellis`` and ``FitqMixedTrellisWSA8Kernel.__init__``.
+    Returns ``(True, "eligible")`` when all static fused requirements hold, or
+    ``(False, reason)`` otherwise. Never masks SMEM overflows or rewrites explicit ``192`` tiles.
+    """
+    try:
+        codebook = normalize_mixed_codebook(trellis_codebook)
+    except ValueError:
+        return False, f"unsupported trellis_codebook {trellis_codebook!r}"
+    if codebook != FITQ:
+        return False, f"requires FITQ codebook, got {codebook!r}"
+    if str(activations) != "a8":
+        return False, f"requires activations='a8', got {activations!r}"
+    if not bool(warp_specialized):
+        return False, "requires warp_specialized=True"
+    if bool(compact_weights):
+        return False, "compact_weights is unsupported by FITQ WS A8 fused"
+    if bool(row_addresses):
+        return False, "row_addresses is unsupported by FITQ WS A8 fused"
+    if bool(direct_topk_routes):
+        return False, "requires packed routes (direct_topk_routes=False)"
+    if bool(coupled_hadamard):
+        return False, "requires H128 rotation (coupled_hadamard=False)"
+    if paired_boundary is not None:
+        return False, "paired_boundary is unsupported by FITQ WS A8 fused"
+    if bool(token_major_rotation):
+        return False, "token_major_rotation is unsupported by FITQ WS A8 fused"
+    if str(input_format) != "bf16":
+        return False, f"requires input_format='bf16', got {input_format!r}"
+    if str(rotation_input_dtype) != "bf16":
+        return False, f"requires rotation_input_dtype='bf16', got {rotation_input_dtype!r}"
+    if str(full_rotation_output_dtype) not in ("bf16", "fp32"):
+        return (
+            False,
+            f"requires full_rotation_output_dtype in ('bf16', 'fp32'), got {full_rotation_output_dtype!r}",
+        )
+    if str(activation).strip().lower() not in ("silu", "silu_post_clamp", "situ"):
+        return False, f"unsupported activation {activation!r}"
+    if decode_schedule is not None:
+        return False, "decode_schedule is unsupported with warp-specialized FITQ WS A8 fused"
+    if ws_input_stages is not None:
+        return False, "explicit ws_input_stages is unsupported by FITQ WS A8 fused"
+    if bool(broadcast_suh) and prerotate is False:
+        return False, "broadcast_suh=True requires prerotate=True (or None)"
+    if bool(sqg_xor_cheb_t12_smem):
+        return False, "sqg_xor_cheb_t12_smem is unsupported by FITQ WS A8 fused"
+    if bool(weight_layout_trellis256_pair) or not bool(weight_layout_trellis256_proj):
+        return False, "requires projection-major non-pair trellis256 weights"
+    t0_b, t1_b = int(tier0_bits), int(tier1_bits)
+    if t0_b not in (4, 6) or t1_b not in (4, 6):
+        return False, f"requires FITQ tier bits in (4, 6), got ({t0_b}, {t1_b})"
+    block = int(moe_block_size)
+    if block not in (16, 32, 64):
+        return False, f"requires moe_block_size in (16, 32, 64), got {block}"
+    if fc2_moe_block_size is not None and int(fc2_moe_block_size) != block:
+        return False, f"requires fc2_moe_block_size == moe_block_size ({block})"
+    if int(fc2_schedule_route_block_factor) != 1:
+        return False, f"requires fc2_schedule_route_block_factor == 1, got {fc2_schedule_route_block_factor}"
+    hidden = int(hidden_size)
+    inter = int(intermediate_size)
+    if hidden <= 0 or hidden % 128 != 0:
+        return False, f"requires hidden_size > 0 divisible by 128, got {hidden}"
+    if inter <= 0 or inter % 128 != 0:
+        return False, f"requires intermediate_size > 0 divisible by 128, got {inter}"
+    if int(fc1_tile_k) != 64 or int(fc2_tile_k) != 64:
+        return False, f"requires K=64 tiles, got ({fc1_tile_k}, {fc2_tile_k})"
+    tile_fc1, tile_fc2 = normalize_fitq_ws_a8_tile_n(
+        hidden_size=hidden,
+        intermediate_size=inter,
+        fc1_tile_n=fc1_tile_n,
+        fc2_tile_n=fc2_tile_n,
+    )
+    if tile_fc1 not in (128, 256) or inter % tile_fc1 != 0:
+        return (
+            False,
+            f"FC1 N-tile {tile_fc1} is unsupported for intermediate_size={inter} "
+            "(FITQ WS A8 fused supports whole 128/256-wide N tiles only)",
+        )
+    if tile_fc2 not in (128, 256) or hidden % tile_fc2 != 0:
+        return (
+            False,
+            f"FC2 N-tile {tile_fc2} is unsupported for hidden_size={hidden} "
+            "(FITQ WS A8 fused supports whole 128/256-wide N tiles only)",
+        )
+    fc2_n_tiles = hidden // tile_fc2
+    if fc2_n_tiles > 64:
+        return (
+            False,
+            f"FC2 N-tile count {fc2_n_tiles} exceeds FITQ WS A8 fused limit of 64 "
+            f"(hidden_size={hidden}, tile_fc2={tile_fc2})",
+        )
+    cc = _resolve_target_cc() if capability is None else (int(capability[0]), int(capability[1]))
+    if cc not in ((12, 0), (12, 1)):
+        return False, f"requires target SM capability in ((12, 0), (12, 1)), got {cc}"
+    ab = 32 if accum_bits is None else int(accum_bits)
+    if ab not in (32, 64):
+        return False, f"requires accum_bits in (32, 64), got {ab}"
+    ep = 4 if fc2_ep_rows is None else int(fc2_ep_rows)
+    if ep not in (2, 4):
+        return False, f"requires fc2_ep_rows in (2, 4), got {ep}"
+    return True, "eligible"
+
+
+def compute_fitq_w2_scale_bound(
+    *,
+    tier0_w2_srow: torch.Tensor,
+    tier1_w2_srow: torch.Tensor,
+    tier0_bits: int,
+    tier1_bits: int,
+    down_svh: torch.Tensor,
+    hidden_size: int,
+    broadcast_svh: bool,
+    descriptor_map: torch.Tensor | None = None,
+    descriptor_bits: int = 9,
+    total_experts: int | None = None,
+) -> tuple[float, float]:
+    """Compute immutable tight block-coupled FC2 weight-scale envelope once at bind time.
+
+    Fails closed on any non-finite ``w2_srow`` or ``down_svh`` element.
+    Returns ``(B_w2, B_eff)`` where:
+      - ``B_w2  = max_{e, b} (max_{j in b} |w2_srow[e, b, j]| * max_{m in b} |down_svh[svh_e, b, m]|)``
+      - ``B_eff = max_{t in {0, 1}} (C_t * u_t * B_w2_t)``
+    with ``svh_e = 0`` when ``broadcast_svh=True`` else combined expert ``e``, and
+    ``C_t * u_t`` the exact centered FITQ code max magnitude times output unit factor
+    (``57 * u4`` for T4, ``225 * u6`` for T6). Handles all-zero ``B_w2 == 0.0`` cleanly.
+    """
+    hidden = int(hidden_size)
+    if hidden <= 0 or hidden % 128 != 0:
+        raise ValueError(f"FITQ WS A8 scale bound requires hidden_size divisible by 128, got {hidden}")
+    t0_b, t1_b = int(tier0_bits), int(tier1_bits)
+    if t0_b not in FITQ_WS_A8_CODE_MAX_MAG or t1_b not in FITQ_WS_A8_CODE_MAX_MAG:
+        raise ValueError(f"FITQ WS A8 scale bound requires tier bits in (4, 6), got ({t0_b}, {t1_b})")
+
+    srow0_f = tier0_w2_srow.detach().float()
+    srow1_f = tier1_w2_srow.detach().float()
+    svh_f = down_svh.detach().float()
+    if not (
+        bool(torch.isfinite(srow0_f).all().item())
+        and bool(torch.isfinite(srow1_f).all().item())
+        and bool(torch.isfinite(svh_f).all().item())
+    ):
+        raise ValueError("FITQ WS A8 requires finite w2_global_scale and down_svh tensors")
+
+    n_h128 = hidden // 128
+    if int(svh_f.numel()) == 0 or int(svh_f.numel()) % hidden != 0:
+        raise ValueError(
+            f"FITQ WS A8 down_svh element count {int(svh_f.numel())} is not a positive multiple of {hidden}"
+        )
+    svh_rows = int(svh_f.numel()) // hidden
+    if broadcast_svh and svh_rows != 1:
+        raise ValueError(f"FITQ WS A8 broadcast_svh=True expects 1 SVH row, got {svh_rows}")
+    svh_blk = svh_f.abs().reshape(svh_rows, n_h128, 128).amax(dim=-1)
+
+    tier_srows = (srow0_f, srow1_f)
+    tier_bits = (t0_b, t1_b)
+    tier_bounds = [0.0, 0.0]
+    use_desc = (
+        descriptor_map is not None
+        and total_experts is not None
+        and int(total_experts) > 0
+        and int(descriptor_map.numel()) >= 3 * int(total_experts)
+    )
+    if use_desc:
+        tot_e = int(total_experts)
+        d_row2 = (
+            descriptor_map.detach()
+            .reshape(-1)[2 * tot_e : 3 * tot_e]
+            .to(device=svh_f.device, dtype=torch.int64)
+        )
+        local_mask = (1 << int(descriptor_bits)) - 1
+        for t_idx, srow_f in enumerate(tier_srows):
+            if int(srow_f.numel()) % hidden != 0:
+                raise ValueError(
+                    f"FITQ WS A8 tier{t_idx} w2_global_scale count {int(srow_f.numel())} "
+                    f"is not divisible by hidden_size={hidden}"
+                )
+            fc2_e = int(srow_f.numel()) // hidden
+            if fc2_e <= 0:
+                continue
+            srow_blk = srow_f.abs().reshape(fc2_e, n_h128, 128).amax(dim=-1)
+            valid = d_row2 >= 0
+            d_tier = d_row2 >> int(descriptor_bits)
+            d_local = d_row2 & local_mask
+            sel = valid & (d_tier == t_idx) & (d_local >= 0) & (d_local < fc2_e)
+            comb_idx = torch.nonzero(sel, as_tuple=False).reshape(-1)
+            if int(comb_idx.numel()) == 0:
+                tier_bounds[t_idx] = 0.0
+                continue
+            loc_idx = d_local.index_select(0, comb_idx)
+            s_sel = srow_blk.index_select(0, loc_idx)
+            if broadcast_svh:
+                v_sel = svh_blk
+            elif int(comb_idx.max().item()) < svh_rows:
+                v_sel = svh_blk.index_select(0, comb_idx)
+            else:
+                v_sel = svh_blk.amax(dim=0, keepdim=True)
+            tier_bounds[t_idx] = float((s_sel * v_sel).amax().item())
+    else:
+        svh_max_blk = svh_blk.amax(dim=0, keepdim=True)
+        for t_idx, srow_f in enumerate(tier_srows):
+            if int(srow_f.numel()) % hidden != 0:
+                raise ValueError(
+                    f"FITQ WS A8 tier{t_idx} w2_global_scale count {int(srow_f.numel())} "
+                    f"is not divisible by hidden_size={hidden}"
+                )
+            fc2_e = int(srow_f.numel()) // hidden
+            if fc2_e <= 0:
+                continue
+            srow_blk = srow_f.abs().reshape(fc2_e, n_h128, 128).amax(dim=-1)
+            tier_bounds[t_idx] = float((srow_blk * svh_max_blk).amax().item())
+
+    b_w2 = max(tier_bounds[0], tier_bounds[1])
+    b_eff = max(
+        FITQ_WS_A8_CODE_MAX_MAG[tier_bits[0]] * tier_bounds[0],
+        FITQ_WS_A8_CODE_MAX_MAG[tier_bits[1]] * tier_bounds[1],
+    )
+    if not (math.isfinite(b_w2) and math.isfinite(b_eff)) or b_w2 < 0.0 or b_eff < 0.0:
+        raise ValueError(f"FITQ WS A8 invalid weight-scale bound: B_w2={b_w2}, B_eff={b_eff}")
+    return float(b_w2), float(b_eff)
+
+
+def compute_fitq_ws_a8_accum_shift(
+    *,
+    intermediate_size: int,
+    top_k: int,
+    accum_bits: int,
+    effective_weight_bound: float,
+) -> int:
+    """Derive proven-safe fixed-point shift guaranteeing zero signed wrap in any arrival order.
+
+    Closed-form worst-case coherent absolute-sum bound on ``Sum_{r=0}^{top_k-1} |cvt.rni(y_r)|``:
+      1. Centered FITQ max code * applied output unit factor: ``C_t * u_t`` (57*u4 or 225*u6),
+         folded with exact immutable block-coupled ``B_w2`` into ``B_eff = max_t(C_t * u_t * B_w2_t)``.
+      2. Coherent K-sum with ``|q_a| <= 127``: ``I * 127``.
+      3. Coherent unscaled H128 gain divided by ``sqrt(128)``: ``128 / sqrt(128) = sqrt(128)``.
+      4. Exponent-floor factor: ``a_sc * |wt| < 2 * 2^{e_max - 127}`` (with subnormals lifted to ``e_max >= 1``).
+      5. Max route count per token: ``top_k``.
+      6. Conservative FP32 rounding safety factor ``rho = 1.001`` plus exact per-route ``cvt.rni``
+         slack ``+top_k`` (conservatively exceeding ``+0.5 * top_k``).
+
+    Guarantees ``Sum_{r=0}^{top_k-1} |v_r| <= 2^{accum_bits - 1} - 1`` for every subset / partial sum
+    in any atomic arrival order. Returns ``0`` cleanly when ``effective_weight_bound == 0.0``.
+    """
+    inter = int(intermediate_size)
+    k_routes = int(top_k)
+    bits = int(accum_bits)
+    b_eff = float(effective_weight_bound)
+    if inter <= 0 or k_routes <= 0:
+        raise ValueError(
+            f"FITQ WS A8 accum_shift requires positive intermediate_size and top_k, got {inter}/{k_routes}"
+        )
+    if bits not in (32, 64):
+        raise ValueError(f"unsupported accum_bits {bits}")
+    if not math.isfinite(b_eff) or b_eff < 0.0:
+        raise ValueError(
+            f"FITQ WS A8 accum_shift requires finite non-negative effective_weight_bound, got {b_eff}"
+        )
+    if b_eff == 0.0:
+        return 0
+    # Strict float64 ceiling strictly <= 2^{bits-1} - 1 (avoids float(2^63 - 1) rounding up to 2^63).
+    limit_f = float((1 << 31) - 1) if bits == 32 else math.nextafter(float(1 << 63), 0.0)
+    worst_case_scale = (
+        float(k_routes)
+        * 2.0
+        * math.sqrt(128.0)
+        * float(inter)
+        * 127.0
+        * b_eff
+        * FITQ_WS_A8_FP32_SAFETY
+    )
+    if not math.isfinite(worst_case_scale) or worst_case_scale <= 0.0:
+        raise ValueError(
+            f"FITQ WS A8 worst-case coherent envelope overflowed float64: M={worst_case_scale}"
+        )
+    budget = limit_f - float(k_routes)
+    if budget <= 0.0:
+        raise ValueError(f"FITQ WS A8 top_k={k_routes} exceeds signed {bits}-bit budget")
+    shift = math.floor(math.log2(budget / worst_case_scale))
+    while math.ldexp(worst_case_scale, shift) + float(k_routes) > limit_f:
+        shift -= 1
+    if shift < FITQ_WS_A8_MIN_ACCUM_SHIFT:
+        raise ValueError(
+            f"FITQ WS A8 certified accum_shift={shift} falls below minimum lossless two-factor "
+            f"split range ({FITQ_WS_A8_MIN_ACCUM_SHIFT}) for B_eff={b_eff}"
+        )
+    if shift > FITQ_WS_A8_MAX_ACCUM_SHIFT:
+        shift = FITQ_WS_A8_MAX_ACCUM_SHIFT
+    return int(shift)
+
+
 # ---------------------------------------------------------------------------
-# Direct-reduce Finalize / No-op TopK-Sum companion kernel (exact 10-arg ABI)
+# Direct-reduce Finalize / No-op TopK-Sum companion kernel (11-arg runtime-shift ABI)
 # ---------------------------------------------------------------------------
 
 
@@ -967,7 +1388,7 @@ class FitqTopKSumA8Kernel:
     - When ``in_kernel_finalize=False`` (SM120 L2-hot 188-SM mode): 1 CTA (8 warps)
       per token reads ``tok_exp[tok]`` once, syncs, zeroes ``tok_exp[tok]``
       race-free, converts coalesced ``accum[slot, tok, half, sub, lane]`` to
-      ``output[tok, :]``, and zeroes ``accum`` in L2.
+      ``output[tok, :]`` using runtime scalar ``accum_shift``, and zeroes ``accum`` in L2.
     """
 
     WARPS_PER_CTA = 8
@@ -983,7 +1404,6 @@ class FitqTopKSumA8Kernel:
         broadcast_svh: bool = False,
         in_kernel_finalize: bool = True,
         accum_bits: int = 32,
-        target_shift: int = 10,
         size_m: int = 2048,
         slice_halves: int = 32,
         tok_exp_rel_off: int = 0,
@@ -997,7 +1417,6 @@ class FitqTopKSumA8Kernel:
         self.broadcast_svh = bool(broadcast_svh)
         self.in_kernel_finalize = bool(in_kernel_finalize)
         self.accum_bits = int(accum_bits)
-        self.target_shift = int(target_shift)
         self.size_m = int(size_m)
         self.slice_halves = int(slice_halves)
         self.tok_exp_rel_off = int(tok_exp_rel_off)
@@ -1015,6 +1434,7 @@ class FitqTopKSumA8Kernel:
         route_num_experts: Int32,
         active_m: Int32,
         stream: cuda.CUstream,
+        accum_shift: Int32,
     ):
         fc2_flat = cute.make_tensor(fc2_ptr, layout=cute.make_layout((Int64(1),), stride=(1,)))
         output_flat = cute.make_tensor(
@@ -1026,7 +1446,7 @@ class FitqTopKSumA8Kernel:
                     grid=[1, 1, 1], block=[32, 1, 1], stream=stream
                 )
         else:
-            self.kernel_finalize(fc2_flat, output_flat, active_m).launch(
+            self.kernel_finalize(fc2_flat, output_flat, active_m, accum_shift).launch(
                 grid=[active_m, 1, 1], block=[self.THREADS_PER_CTA, 1, 1], stream=stream
             )
 
@@ -1040,6 +1460,7 @@ class FitqTopKSumA8Kernel:
         accum_flat: cute.Tensor,
         output_flat: cute.Tensor,
         active_m: Int32,
+        accum_shift: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -1055,7 +1476,7 @@ class FitqTopKSumA8Kernel:
             cute.arch.sync_threads()
             if tid == Int32(0):
                 _st_global_s32(tok_exp_addr, Int32(0))
-            from_sc = _tok_exp_from_int_scale(e_max, self.target_shift)
+            r0, r1, q1_s = _tok_exp_from_int_scales(e_max, accum_shift)
             elem_b = 8 if self.accum_bits == 64 else 4
             half_stride_b = Int64(128 * elem_b)
             slice_halves = self.slice_halves
@@ -1086,10 +1507,10 @@ class FitqTopKSumA8Kernel:
                     _st_global_s64(a_ptr + sub_step, Int64(0))
                     _st_global_s64(a_ptr + Int64(2) * sub_step, Int64(0))
                     _st_global_s64(a_ptr + Int64(3) * sub_step, Int64(0))
-                    f0 = _s64_to_f32_rn(q0) * from_sc
-                    f1 = _s64_to_f32_rn(q1) * from_sc
-                    f2 = _s64_to_f32_rn(q2) * from_sc
-                    f3 = _s64_to_f32_rn(q3) * from_sc
+                    f0 = _s64_to_f32_rn(q0) * r0
+                    f1 = _s64_to_f32_rn(q1) * r0
+                    f2 = _s64_to_f32_rn(q2) * r0
+                    f3 = _s64_to_f32_rn(q3) * r0
                 else:
                     q0 = _ld_global_s32(a_ptr)
                     q1 = _ld_global_s32(a_ptr + sub_step)
@@ -1099,10 +1520,15 @@ class FitqTopKSumA8Kernel:
                     _st_global_s32(a_ptr + sub_step, Int32(0))
                     _st_global_s32(a_ptr + Int64(2) * sub_step, Int32(0))
                     _st_global_s32(a_ptr + Int64(3) * sub_step, Int32(0))
-                    f0 = _s32_to_f32_rn(q0) * from_sc
-                    f1 = _s32_to_f32_rn(q1) * from_sc
-                    f2 = _s32_to_f32_rn(q2) * from_sc
-                    f3 = _s32_to_f32_rn(q3) * from_sc
+                    f0 = _s32_to_f32_rn(q0) * r0
+                    f1 = _s32_to_f32_rn(q1) * r0
+                    f2 = _s32_to_f32_rn(q2) * r0
+                    f3 = _s32_to_f32_rn(q3) * r0
+                if q1_s != Int32(0):
+                    f0 = f0 * r1
+                    f1 = f1 * r1
+                    f2 = f2 * r1
+                    f3 = f3 * r1
                 col0 = Int64(blk * Int32(128) + lane * Int32(4))
                 if cutlass.const_expr(self.full_rotation_output_bf16):
                     st_global_v2_u32_l2hint(
@@ -1131,7 +1557,6 @@ def compile_fitq_topk_sum_a8(
     broadcast_svh: bool = False,
     in_kernel_finalize: bool = True,
     accum_bits: int = 32,
-    target_shift: int = 10,
     size_m: int = 2048,
     slice_halves: int = 32,
     tok_exp_rel_off: int = 0,
@@ -1142,7 +1567,7 @@ def compile_fitq_topk_sum_a8(
         raise ValueError("full_rotation_output_dtype must be 'fp32' or 'bf16'")
     cache_key = (
         "fitq_topk_sum_a8",
-        6,
+        7,
         int(topk),
         int(hidden_size),
         str(full_rotation_output_dtype),
@@ -1151,7 +1576,6 @@ def compile_fitq_topk_sum_a8(
         bool(broadcast_svh),
         bool(in_kernel_finalize),
         int(accum_bits),
-        int(target_shift),
         int(size_m),
         int(slice_halves),
         int(tok_exp_rel_off),
@@ -1174,7 +1598,6 @@ def compile_fitq_topk_sum_a8(
         broadcast_svh=broadcast_svh,
         in_kernel_finalize=in_kernel_finalize,
         accum_bits=accum_bits,
-        target_shift=target_shift,
         size_m=size_m,
         slice_halves=slice_halves,
         tok_exp_rel_off=tok_exp_rel_off,
@@ -1203,7 +1626,8 @@ def compile_fitq_topk_sum_a8(
         Int32(route_num_experts),
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("moe.w4a16.fitq_topk_sum_a8", 6, cache_key),
+        Int32(0),
+        compile_spec=KernelCompileSpec.from_key("moe.w4a16.fitq_topk_sum_a8", 7, cache_key),
         dsl_compile_options=OptLevel(2),
     )
     result = W4A16TopKSumCompileResult(
@@ -1235,7 +1659,7 @@ def compile_fitq_topk_sum_a8(
 class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
     """Warp-specialized FITQ INT8 (A8) routed-MoE prefill (SM120/SM121)."""
 
-    WS_ABI_VERSION = 314
+    WS_ABI_VERSION = 315
     WS_ROT_CTAS_PER_SM = 12
     WS_SLICE_DONE_OFF = 64     # workspace[16..79]: 64 int32s
     WS_FIN_CURSOR_OFF = 320    # workspace[80..143]: 64 int32s
@@ -1271,34 +1695,64 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             compact_weights=False,
         )
         d = driver
-        if not bool(d.fc1.fitq):
-            raise ValueError("FitqMixedTrellisWSA8Kernel requires FITQ codebook")
-        if d.direct_topk_routes or d.coupled_hadamard or d.rotation_input_dtype != "bf16":
-            raise ValueError(
-                "FitqMixedTrellisWSA8Kernel requires packed routes, H128 rotation, and BF16 inputs"
-            )
+        cc = _resolve_target_cc()
+        raw_tile_fc1, raw_tile_fc2 = (
+            (int(d.fc1.tile_n), int(d.fc2.tile_n))
+            if ws_tile_n is None
+            else (int(ws_tile_n[0]), int(ws_tile_n[1]))
+        )
+        has_pair = any(
+            bool(moe.fc1.weight_layout_trellis256_pair or moe.fc2.weight_layout_trellis256_pair)
+            for moe in (tier0, tier1)
+        )
+        has_proj = all(bool(moe.fc1.weight_layout_trellis256_proj) for moe in (tier0, tier1))
+        ok, reason = fitq_ws_a8_fused_eligibility(
+            trellis_codebook=d.trellis_codebook,
+            activations="a8" if bool(getattr(d, "activation_output_a8", True)) else "a16",
+            warp_specialized=True,
+            compact_weights=False,
+            row_addresses=False,
+            direct_topk_routes=bool(d.direct_topk_routes),
+            coupled_hadamard=bool(d.coupled_hadamard),
+            paired_boundary=None,
+            token_major_rotation=False,
+            input_format="bf16",
+            rotation_input_dtype=str(d.rotation_input_dtype),
+            full_rotation_output_dtype=str(full_rotation_output_dtype),
+            activation=str(d.activation),
+            moe_block_size=int(d.moe_block_size),
+            fc2_moe_block_size=int(d.fc2.moe_block_size),
+            fc2_schedule_route_block_factor=int(d.fc2.schedule_route_block_factor),
+            hidden_size=int(self.hidden_size),
+            intermediate_size=int(self.intermediate_size),
+            fc1_tile_k=int(d.fc1.tile_k),
+            fc2_tile_k=int(d.fc2.tile_k),
+            fc1_tile_n=raw_tile_fc1,
+            fc2_tile_n=raw_tile_fc2,
+            tier0_bits=int(tier0.trellis_bits),
+            tier1_bits=int(tier1.trellis_bits),
+            ws_input_stages=None,
+            decode_schedule=None,
+            broadcast_suh=bool(d.broadcast_suh),
+            prerotate=prerotate,
+            accum_bits=accum_bits,
+            fc2_ep_rows=fc2_ep_rows,
+            capability=cc,
+            sqg_xor_cheb_t12_smem=bool(d.sqg_xor_cheb_t12_smem),
+            weight_layout_trellis256_pair=has_pair,
+            weight_layout_trellis256_proj=has_proj,
+        )
+        if not ok:
+            raise ValueError(f"FitqMixedTrellisWSA8Kernel unsupported configuration: {reason}")
         block = int(d.moe_block_size)
-        if block not in (16, 32, 64):
-            raise ValueError("FitqMixedTrellisWSA8Kernel requires 16/32/64-row route blocks")
         hidden = int(self.hidden_size)
         inter = int(self.intermediate_size)
-        if hidden % 128 or inter % 128:
-            raise ValueError("FitqMixedTrellisWSA8Kernel requires H128-aligned hidden & inter")
-        if ws_tile_n is None:
-            tile_fc1, tile_fc2 = int(d.fc1.tile_n), int(d.fc2.tile_n)
-        else:
-            tile_fc1, tile_fc2 = int(ws_tile_n[0]), int(ws_tile_n[1])
-        # Prefer full N=256 whenever inter/hidden allow it.
-        if tile_fc1 == 128 and inter % 256 == 0:
-            tile_fc1 = 256
-        if tile_fc1 == 256 and inter % 256 != 0:
-            tile_fc1 = 128
-        if tile_fc2 == 128 and hidden % 256 == 0:
-            tile_fc2 = 256
-        if tile_fc1 not in (128, 256) or inter % tile_fc1:
-            raise ValueError("FC1 must hold whole 128/256-wide N tiles")
-        if tile_fc2 not in (128, 256) or hidden % tile_fc2:
-            raise ValueError("FC2 must hold whole 128/256-wide N tiles")
+        tile_fc1, tile_fc2 = normalize_fitq_ws_a8_tile_n(
+            hidden_size=hidden,
+            intermediate_size=inter,
+            fc1_tile_n=raw_tile_fc1,
+            fc2_tile_n=raw_tile_fc2,
+        )
 
         self.ws_m = block
         self.ws_mb = block // 16
@@ -1320,7 +1774,6 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         self.ws_claim_state_words = 0
         self.ws_rot_ctas_per_sm = int(self.WS_ROT_CTAS_PER_SM)
 
-        cc = _resolve_target_cc()
         self.ws_target_cc = cc
         if prerotate is None:
             self.ws_prerotate_a8 = fitq_ws_a8_prerotate_default(
@@ -1331,16 +1784,10 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             )
         else:
             self.ws_prerotate_a8 = bool(prerotate)
-        if self.broadcast_suh and not self.ws_prerotate_a8:
-            self.ws_prerotate_a8 = True
 
-        # Direct fixed-point FC2->output reduction geometry.
+        # Direct fixed-point FC2->output reduction geometry (accum_shift rides as runtime Int32).
         self.ws_accum_bits = 32 if accum_bits is None else int(accum_bits)
-        if self.ws_accum_bits not in (32, 64):
-            raise ValueError(f"unsupported accum_bits {self.ws_accum_bits}")
         fc2_n_tiles = hidden // tile_fc2
-        if fc2_n_tiles > 64:
-            raise ValueError("FC2 direct reduction supports at most 64 N-tiles")
         if fc2_in_kernel_finalize is None:
             self.ws_fc2_in_kernel_finalize = (cc == (12, 1))
         else:
@@ -1364,12 +1811,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             req_ring = (2 if req_nt_grp == 1 else 1) if fc2_ring_slots is None else int(fc2_ring_slots)
             self.ws_fc2_ring_slots = max(1, min(self.ws_fc2_n_slices, req_ring))
         self.ws_fc2_ep_rows = 4 if fc2_ep_rows is None else int(fc2_ep_rows)
-        if self.ws_fc2_ep_rows not in (2, 4):
-            raise ValueError("fc2_ep_rows must be 2 or 4")
         self.ws_fc2_ep_row_bytes = tile_fc2 * 4 + 32  # +8 floats -> 0-way bank conflicts across 4 rows!
-        max_u = max(float(tier0.fc2.fitq_output_unit), float(tier1.fc2.fitq_output_unit))
-        est_log2 = int(round(math.log2(max(1.0, math.sqrt(inter) * 127.0 * max_u))))
-        self.ws_accum_target_shift = (28 if self.ws_accum_bits == 64 else 15) - est_log2
         elem_b = 8 if self.ws_accum_bits == 64 else 4
         accum_bytes = (
             self.ws_fc2_ring_slots
@@ -1514,7 +1956,6 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             self.ws_fc2_ring_slots,
             self.ws_fc2_in_kernel_finalize,
             self.ws_fc2_ep_rows,
-            self.ws_accum_target_shift,
             self.ws_tok_exp_off,
             self._layout_fc1["a_stages"],
             self._layout_fc1["bc_stages"],
@@ -1556,7 +1997,9 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         self.shared_words = lay["shared_words"]
 
     # ------------------------------------------------------------------
-    # Host entry: exact same ABI as W4A16MixedTrellisWSKernel.__call__
+    # Host entry: extends W4A16MixedTrellisWSKernel.__call__ with trailing
+    # (down_svh_ptr, output_ptr, accum_shift) for fused direct-reduce FC2,
+    # leaving all non-fused controls (MCG/MUL1/A16/retrofit) ABI-unchanged.
     # ------------------------------------------------------------------
 
     @cute.jit
@@ -1608,6 +2051,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         route_num_experts: cutlass.Int32,
         down_svh_ptr: cute.Pointer,
         output_ptr: cute.Pointer,
+        accum_shift: cutlass.Int32,
     ):
         tier0_experts = Int64(tier0_num_experts)
         tier1_experts = Int64(tier1_num_experts)
@@ -1735,6 +2179,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             tier1_fc2_experts,
             active_m,
             workspace,
+            accum_shift,
         ).launch(
             grid=(grid_x, 1, 1),
             block=[self.ws_threads, 1, 1],
@@ -1801,8 +2246,12 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             wt_abs = _fabs_f32(
                 u32_as_f32(ld_global_nc_u32(topk_weights_base + Int64(route) * Int64(4)))
             )
-            e_bits = (_f32_as_u32(a_sc * wt_abs) >> Uint32(23)) & Uint32(0xFF)
-            if e_bits > Uint32(0):
+            a_nz = (_f32_as_u32(a_sc) & Uint32(0x7FFFFFFF)) > Uint32(0)
+            w_nz = (_f32_as_u32(wt_abs) & Uint32(0x7FFFFFFF)) > Uint32(0)
+            if a_nz and w_nz:
+                prod_u = _f32_as_u32(a_sc * wt_abs) & Uint32(0x7FFFFFFF)
+                e_bits = prod_u >> Uint32(23)
+                e_bits = cutlass.select_(e_bits == Uint32(0), Uint32(1), e_bits)
                 _red_max_u32(tok_exp_base + Int64(tok) * Int64(4), e_bits)
 
     @cute.kernel
@@ -2033,6 +2482,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             tier1_up_experts,
             active_m,
             workspace,
+            Int32(0),
         )
 
     @cute.kernel
@@ -2056,6 +2506,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         tier1_fc2_experts: Int32,
         active_m: Int32,
         workspace: cute.Tensor,
+        accum_shift: Int32,
     ):
         self._ws_gemm_a8(
             False,
@@ -2083,6 +2534,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             tier1_fc2_experts,
             active_m,
             workspace,
+            accum_shift,
         )
 
     @cute.jit
@@ -2113,6 +2565,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         tier1_hi_experts: Int32,
         active_m: Int32,
         workspace: cute.Tensor,
+        accum_shift: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -2223,6 +2676,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                 down_svh,
                 topk_weights,
                 workspace,
+                accum_shift,
             )
 
     # ------------------------------------------------------------------
@@ -3823,6 +4277,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         down_svh: cute.Tensor,
         topk_weights: cute.Tensor,
         workspace: cute.Tensor,
+        accum_shift: Int32,
     ):
         """Zero-bank-conflict FP32 SMEM transpose -> exact H128*svh*wt -> associative fixed-point REDG."""
         lane = tid & Int32(31)
@@ -3947,14 +4402,36 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                     u32_as_f32(u0), u32_as_f32(u1), u32_as_f32(u2), u32_as_f32(u3),
                                     sg0, sg1, sg2, sg3, sg4,
                                 )
-                                eff_sc = wt * _tok_exp_to_int_scale(
-                                    e_max, self.ws_accum_target_shift
-                                )
-                                if eff_sc != Float32(0.0):
-                                    y0 = (h0 * eff_sc) * sv0
-                                    y1 = (h1 * eff_sc) * sv1
-                                    y2 = (h2 * eff_sc) * sv2
-                                    y3 = (h3 * eff_sc) * sv3
+                                s0, s1, q0_s, q1_s = _tok_exp_to_int_scales(e_max, accum_shift)
+                                if e_max != Uint32(0) and wt != Float32(0.0):
+                                    y0 = Float32(0.0)
+                                    y1 = Float32(0.0)
+                                    y2 = Float32(0.0)
+                                    y3 = Float32(0.0)
+                                    if q1_s == Int32(0) and (
+                                        q0_s <= Int32(0) or _fabs_f32(wt) <= Float32(1.0)
+                                    ):
+                                        eff_sc = wt * s0
+                                        y0 = (h0 * eff_sc) * sv0
+                                        y1 = (h1 * eff_sc) * sv1
+                                        y2 = (h2 * eff_sc) * sv2
+                                        y3 = (h3 * eff_sc) * sv3
+                                    elif q1_s == Int32(0):
+                                        y0 = ((h0 * s0) * sv0) * wt
+                                        y1 = ((h1 * s0) * sv1) * wt
+                                        y2 = ((h2 * s0) * sv2) * wt
+                                        y3 = ((h3 * s0) * sv3) * wt
+                                    else:
+                                        eff_wt = wt * s1
+                                        y0 = ((h0 * s0) * eff_wt) * sv0
+                                        y1 = ((h1 * s0) * eff_wt) * sv1
+                                        y2 = ((h2 * s0) * eff_wt) * sv2
+                                        y3 = ((h3 * s0) * eff_wt) * sv3
+                                    if cutlass.const_expr(self.ws_accum_bits == 64):
+                                        y0 = cutlass.select_(sv0 != Float32(0.0), y0, Float32(0.0))
+                                        y1 = cutlass.select_(sv1 != Float32(0.0), y1, Float32(0.0))
+                                        y2 = cutlass.select_(sv2 != Float32(0.0), y2, Float32(0.0))
+                                        y3 = cutlass.select_(sv3 != Float32(0.0), y3, Float32(0.0))
                                     a_ptr = accum_slot_base + Int64(tok) * tok_stride_b
                                     if cutlass.const_expr(self.ws_accum_bits == 64):
                                         _red_add_s64(a_ptr, _f32_to_s64_rni(y0))
@@ -3979,6 +4456,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         active_m: Int32,
         c_out: cute.Tensor,
         workspace: cute.Tensor,
+        accum_shift: Int32,
     ):
         """Multi-CTA cooperative finalize: claim 64-unit chunks, store output, zero accum, release slot."""
         lane = tid & Int32(31)
@@ -4038,7 +4516,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                     h_in = unit - tok * Int32(slice_halves)
                     blk = slice_id * Int32(slice_halves) + h_in
                     e_max = ld_global_nc_u32(tok_exp_base + Int64(tok) * Int64(4))
-                    from_sc = _tok_exp_from_int_scale(e_max, self.ws_accum_target_shift)
+                    r0, r1, q1_s = _tok_exp_from_int_scales(e_max, accum_shift)
                     a_ptr = accum_slot_base + Int64(tok) * tok_stride_b + Int64(h_in) * half_stride_b
                     if cutlass.const_expr(self.ws_accum_bits == 64):
                         q0 = _ld_global_s64(a_ptr)
@@ -4049,10 +4527,10 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                         _st_global_s64(a_ptr + sub_step, Int64(0))
                         _st_global_s64(a_ptr + Int64(2) * sub_step, Int64(0))
                         _st_global_s64(a_ptr + Int64(3) * sub_step, Int64(0))
-                        f0 = _s64_to_f32_rn(q0) * from_sc
-                        f1 = _s64_to_f32_rn(q1) * from_sc
-                        f2 = _s64_to_f32_rn(q2) * from_sc
-                        f3 = _s64_to_f32_rn(q3) * from_sc
+                        f0 = _s64_to_f32_rn(q0) * r0
+                        f1 = _s64_to_f32_rn(q1) * r0
+                        f2 = _s64_to_f32_rn(q2) * r0
+                        f3 = _s64_to_f32_rn(q3) * r0
                     else:
                         q0 = _ld_global_s32(a_ptr)
                         q1 = _ld_global_s32(a_ptr + sub_step)
@@ -4062,10 +4540,15 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                         _st_global_s32(a_ptr + sub_step, Int32(0))
                         _st_global_s32(a_ptr + Int64(2) * sub_step, Int32(0))
                         _st_global_s32(a_ptr + Int64(3) * sub_step, Int32(0))
-                        f0 = _s32_to_f32_rn(q0) * from_sc
-                        f1 = _s32_to_f32_rn(q1) * from_sc
-                        f2 = _s32_to_f32_rn(q2) * from_sc
-                        f3 = _s32_to_f32_rn(q3) * from_sc
+                        f0 = _s32_to_f32_rn(q0) * r0
+                        f1 = _s32_to_f32_rn(q1) * r0
+                        f2 = _s32_to_f32_rn(q2) * r0
+                        f3 = _s32_to_f32_rn(q3) * r0
+                    if q1_s != Int32(0):
+                        f0 = f0 * r1
+                        f1 = f1 * r1
+                        f2 = f2 * r1
+                        f3 = f3 * r1
                     col0 = Int64(blk * Int32(128) + lane * Int32(4))
                     if cutlass.const_expr(self.full_rotation_output_bf16):
                         st_global_v2_u32_l2hint(
@@ -4100,6 +4583,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         active_m: Int32,
         c_out: cute.Tensor,
         workspace: cute.Tensor,
+        accum_shift: Int32,
     ):
         """Wait until slot_epoch[ring_slot] >= target_ep, helping finalize whenever ready."""
         ws_base = get_ptr_as_int64(workspace, Int64(0))
@@ -4130,7 +4614,8 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             elif act == Int32(1):
                 s_help = ep_help * Int32(self.ws_fc2_ring_slots) + ring_slot
                 self._ws_help_finalize_slice_a8(
-                    n_total, s_help, ring_slot, ep_help, tid, base, active_m, c_out, workspace
+                    n_total, s_help, ring_slot, ep_help, tid, base, active_m, c_out, workspace,
+                    accum_shift,
                 )
 
     @cute.jit
@@ -4183,6 +4668,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         down_svh: cute.Tensor,
         topk_weights: cute.Tensor,
         workspace: cute.Tensor,
+        accum_shift: Int32,
     ):
         n_acc = self.ws_mb * 2 * 2 * 4
         iacc = [cute.make_rmem_tensor((1,), Uint32) for _ in range(n_acc)]
@@ -4296,11 +4782,12 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                         need_epoch = slice_id // Int32(self.ws_fc2_ring_slots)
                         if need_epoch > Int32(0):
                             self._ws_wait_and_help_slot_a8(
-                                n_total, ring_slot, need_epoch, tid, base, active_m, c_out, workspace
+                                n_total, ring_slot, need_epoch, tid, base, active_m, c_out, workspace,
+                                accum_shift,
                             )
                     self._ws_store_fc2_direct_a8(
                         n_total, acc, tid, base, hdr, nt, valid, dscale, drs,
-                        down_svh, topk_weights, workspace,
+                        down_svh, topk_weights, workspace, accum_shift,
                     )
                     if cutlass.const_expr(self.ws_fc2_in_kernel_finalize):
                         if cutlass.const_expr(self.ws_n == 256):
@@ -4330,7 +4817,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                         if is_last_r != Int32(0):
                             self._ws_help_finalize_slice_a8(
                                 n_total, slice_id, ring_slot, need_epoch, tid, base, active_m,
-                                c_out, workspace,
+                                c_out, workspace, accum_shift,
                             )
                 _mbar_arrive(base + Int32(self.ws_bar_t_empty) + slot * Int32(_BARRIER_BYTES))
                 ti += Int32(1)
@@ -4344,7 +4831,8 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                         self.ws_fc2_n_slices - rs_idx + self.ws_fc2_ring_slots - 1
                     ) // self.ws_fc2_ring_slots
                     self._ws_wait_and_help_slot_a8(
-                        n_total, Int32(rs_idx), Int32(n_for_slot), tid, base, active_m, c_out, workspace
+                        n_total, Int32(rs_idx), Int32(n_for_slot), tid, base, active_m, c_out,
+                        workspace, accum_shift,
                     )
             if cutlass.const_expr(self.ws_n == 256):
                 _consumer_bar_sync()

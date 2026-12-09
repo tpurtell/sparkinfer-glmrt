@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from functools import partial
+import math
 from typing import Protocol, Sequence
 
 import cuda.bindings.driver as cuda
@@ -146,7 +147,10 @@ class MixedTrellisCompileResult:
     workspace_sms: int | None = field(default=None, kw_only=True)
     # Dedicated FITQ WS A8 fused direct-to-output FC2 reduction metadata.
     fitq_ws_a8_fused_reduce: bool = field(default=False, kw_only=True)
+    fitq_ws_a8_abi_version: int = field(default=0, kw_only=True)
+    fitq_ws_a8_accum_bits: int = field(default=0, kw_only=True)
     fitq_ws_a8_workspace_words: int = field(default=0, kw_only=True)
+    fitq_ws_a8_tok_exp_off: int = field(default=0, kw_only=True)
     fitq_ws_a8_prerotate: bool = field(default=False, kw_only=True)
     fitq_ws_a8_in_kernel_finalize: bool = field(default=False, kw_only=True)
 
@@ -214,6 +218,10 @@ class MixedTrellisBinding:
     up_suh_ptr: object
     global_to_combined_ptr: object
     down_svh_ptr: object
+    # Immutable FITQ WS A8 FC2 weight-scale certification computed once at bind time.
+    w2_fitq_scale_bound: float | None = field(default=None, kw_only=True)
+    fitq_ws_a8_accum_shift: int | None = field(default=None, kw_only=True)
+    fitq_ws_a8_certified: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -238,6 +246,30 @@ class MixedTrellis3Binding:
     up_suh_ptr: object
     global_to_combined_ptr: object
     down_svh_ptr: object
+    # Immutable FITQ WS A8 FC2 weight-scale certification computed once at bind time.
+    w2_fitq_scale_bound: float | None = field(default=None, kw_only=True)
+    fitq_ws_a8_accum_shift: int | None = field(default=None, kw_only=True)
+    fitq_ws_a8_certified: bool = field(default=False, kw_only=True)
+
+
+@dataclass(frozen=True)
+class FitqWsA8ScratchContract:
+    """Typed scratch/accumulator ABI contract for FITQ WS A8 fused direct-reduce launches."""
+
+    abi_version: int
+    schedule: str
+    capacity_rows: int
+    hidden_size: int
+    intermediate_size: int
+    accum_bits: int
+    workspace_words: int
+    tok_exp_off: int
+    activated_stride_bytes: int
+    fc1_rot_bytes: int
+    fc1_meta_bytes: int
+    fc2_alias_mode: str
+    zero_initialized: bool = True
+    exclusive_owner: bool = True
 
 
 @dataclass
@@ -256,6 +288,7 @@ class MixedTrellisBuffers:
     fc1_scratch: torch.Tensor
     fc2_scratch: torch.Tensor
     workspace: torch.Tensor
+    ws_a8_contract: FitqWsA8ScratchContract | None = None
 
 
 class MixedTrellisTier(Protocol):
@@ -2618,6 +2651,7 @@ def compile_mixed_trellis(
     workspace_sms: int | None = None,
     ws_prerotate: bool | None = None,
     a8_schedule: str | None = None,
+    ws_accum_bits: int | None = None,
     row_addresses: bool = False,
     _kimi_tp6_override: bool | None = None,
     _k4_decode_override: bool | None = None,
@@ -2635,6 +2669,13 @@ def compile_mixed_trellis(
             raise ValueError(f"unsupported FITQ A8 schedule {a8_schedule!r}")
         if not (warp_specialized and normalize_mixed_codebook(trellis_codebook) == FITQ and activations == "a8"):
             raise ValueError("a8_schedule requires warp-specialized FITQ A8")
+    if ws_accum_bits is not None:
+        if int(ws_accum_bits) not in (32, 64):
+            raise ValueError(f"unsupported ws_accum_bits {ws_accum_bits!r}")
+        if not (warp_specialized and normalize_mixed_codebook(trellis_codebook) == FITQ and activations == "a8"):
+            raise ValueError("ws_accum_bits requires warp-specialized FITQ A8")
+        if a8_schedule == "retrofit":
+            raise ValueError("ws_accum_bits is unsupported with a8_schedule='retrofit'")
     schedule = parse_decode_schedule(decode_schedule)
     if schedule is not None and (
         warp_specialized or paired_boundary is not None
@@ -2679,6 +2720,7 @@ def compile_mixed_trellis(
         raise ValueError("EXL3 A8 INT8 weight conversion requires MCG, MUL1, or FITQ")
     # 192-wide and unequal FC1/FC2 N tiles exist only in the warp-specialized
     # kernel; its cooperative sub-kernels (decode helpers, activation) keep 128.
+    raw_fc1_tile_n, raw_fc2_tile_n = fc1_tile_n, fc2_tile_n
     ws_tile_n = None
     if fc1_tile_n != fc2_tile_n or 192 in (fc1_tile_n, fc2_tile_n):
         if not warp_specialized:
@@ -2743,21 +2785,50 @@ def compile_mixed_trellis(
             **({} if schedule is None else schedule.kernel_options()),
         )
 
-    use_fitq_ws_a8 = (
-        a8_schedule != "retrofit"
-        and warp_specialized
+    use_fitq_ws_a8 = False
+    if (
+        warp_specialized
         and trellis_codebook == FITQ
         and activations == "a8"
-        and not compact_weights
-        and not row_addresses
-        and input_format == "bf16"
-        and str(activation).strip().lower() in ("silu", "silu_post_clamp", "situ")
-        and int(moe_block_size) in (16, 32, 64)
-        and int(hidden_size) % 128 == 0
-        and int(intermediate_size) % 128 == 0
-        and int(fc1_tile_k) == 64
-        and int(fc2_tile_k) == 64
-    )
+        and a8_schedule != "retrofit"
+    ):
+        from .fitq_ws_a8 import fitq_ws_a8_fused_eligibility
+
+        fused_ok, fused_reason = fitq_ws_a8_fused_eligibility(
+            trellis_codebook=trellis_codebook,
+            activations=activations,
+            warp_specialized=warp_specialized,
+            compact_weights=compact_weights,
+            row_addresses=row_addresses,
+            direct_topk_routes=direct_topk_routes,
+            coupled_hadamard=False,
+            paired_boundary=paired_boundary,
+            token_major_rotation=token_major_rotation,
+            input_format=input_format,
+            rotation_input_dtype=rotation_input_dtype,
+            full_rotation_output_dtype=full_rotation_output_dtype,
+            activation=activation,
+            moe_block_size=moe_block_size,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            fc1_tile_k=fc1_tile_k,
+            fc2_tile_k=fc2_tile_k,
+            fc1_tile_n=raw_fc1_tile_n,
+            fc2_tile_n=raw_fc2_tile_n,
+            tier0_bits=tier0_bits,
+            tier1_bits=tier1_bits,
+            ws_input_stages=ws_input_stages,
+            decode_schedule=schedule,
+            broadcast_suh=broadcast_suh,
+            prerotate=ws_prerotate,
+            accum_bits=ws_accum_bits,
+        )
+        if fused_ok:
+            use_fitq_ws_a8 = True
+        elif a8_schedule == "fused" or ws_accum_bits is not None:
+            raise ValueError(
+                f"FITQ WS A8 fused schedule is unsupported for this configuration: {fused_reason}"
+            )
 
     def build_kernel(grouped_m8_fc2: bool) -> W4A16MixedTrellisKernel:
         common = {"grouped_m8_fc2": grouped_m8_fc2}
@@ -2781,6 +2852,7 @@ def compile_mixed_trellis(
                     prerotate=ws_prerotate,
                     full_rotation_output_dtype=full_rotation_output_dtype,
                     broadcast_svh=broadcast_svh,
+                    accum_bits=ws_accum_bits,
                 )
             from .mixed_trellis_ws import W4A16MixedTrellisWSKernel
 
@@ -3043,7 +3115,6 @@ def compile_mixed_trellis(
             broadcast_svh=broadcast_svh,
             in_kernel_finalize=bool(kernel.ws_fc2_in_kernel_finalize),
             accum_bits=int(kernel.ws_accum_bits),
-            target_shift=int(kernel.ws_accum_target_shift),
             size_m=int(size_m),
             slice_halves=int(kernel.ws_fc2_slice_halves),
             tok_exp_rel_off=int(kernel.ws_tok_exp_off - kernel.WS_ACCUM_BASE_OFF),
@@ -3167,6 +3238,7 @@ def compile_mixed_trellis(
             *compile_args,
             make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
             make_ptr(fitq_out_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
+            Int32(0),
         )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
@@ -3228,7 +3300,10 @@ def compile_mixed_trellis(
         decode_schedule=decode_schedule,
         workspace_sms=workspace_sms,
         fitq_ws_a8_fused_reduce=bool(use_fitq_ws_a8),
+        fitq_ws_a8_abi_version=int(kernel.WS_ABI_VERSION) if use_fitq_ws_a8 else 0,
+        fitq_ws_a8_accum_bits=int(kernel.ws_accum_bits) if use_fitq_ws_a8 else 0,
         fitq_ws_a8_workspace_words=int(kernel.ws_workspace_words) if use_fitq_ws_a8 else 0,
+        fitq_ws_a8_tok_exp_off=int(kernel.ws_tok_exp_off) if use_fitq_ws_a8 else 0,
         fitq_ws_a8_prerotate=bool(kernel.ws_prerotate_a8) if use_fitq_ws_a8 else False,
         fitq_ws_a8_in_kernel_finalize=bool(kernel.ws_fc2_in_kernel_finalize) if use_fitq_ws_a8 else False,
     )
@@ -3565,12 +3640,33 @@ def _make_mixed_trellis_buffers(
                 dtype=torch.float16,
                 device=device,
             )
+            fc1_rot_bytes = int(rot_rows) * int(launch.hidden_size) * 2
+            fc1_meta_bytes = int(rot_rows) * (int(launch.hidden_size) // 8)
         else:
             rotation_gate = torch.empty((8,), dtype=torch.float16, device=device)
             rotation_up = rotation_gate
             fc1_buf = torch.empty((8,), dtype=torch.float16, device=device)
+            fc1_rot_bytes = 0
+            fc1_meta_bytes = 0
         fc2_buf = torch.empty((8,), dtype=torch.float16, device=device)
-        act_row_u16 = ((launch.intermediate_size + launch.intermediate_size // 16 + 15) & ~15) // 2
+        act_stride_bytes = (launch.intermediate_size + launch.intermediate_size // 16 + 15) & ~15
+        act_row_u16 = act_stride_bytes // 2
+        contract = FitqWsA8ScratchContract(
+            abi_version=int(getattr(launch, "fitq_ws_a8_abi_version", 0)),
+            schedule="fused",
+            capacity_rows=int(capacity_rows),
+            hidden_size=int(launch.hidden_size),
+            intermediate_size=int(launch.intermediate_size),
+            accum_bits=int(getattr(launch, "fitq_ws_a8_accum_bits", 32)),
+            workspace_words=int(ws_words),
+            tok_exp_off=int(getattr(launch, "fitq_ws_a8_tok_exp_off", 0)),
+            activated_stride_bytes=int(act_stride_bytes),
+            fc1_rot_bytes=int(fc1_rot_bytes),
+            fc1_meta_bytes=int(fc1_meta_bytes),
+            fc2_alias_mode="none",
+            zero_initialized=True,
+            exclusive_owner=True,
+        )
         return MixedTrellisBuffers(
             rotation_gate=rotation_gate,
             rotation_up=rotation_up,
@@ -3600,6 +3696,7 @@ def _make_mixed_trellis_buffers(
             fc1_scratch=torch.empty((4,), dtype=torch.float32, device=device),
             fc2_scratch=torch.empty((4,), dtype=torch.float32, device=device),
             workspace=workspace,
+            ws_a8_contract=contract,
         )
     # FC1 consumes rotation_gate before the grid-wide activation barrier. FC2
     # starts only after that barrier, so its output can safely reuse the same
@@ -4378,6 +4475,38 @@ def bind_mixed_trellis(
                 f"mixed Trellis {name} must be contiguous fp16 on {device} "
                 f"with {expected_elements} elements and at least 16-byte alignment"
             )
+    w2_fitq_scale_bound: float | None = None
+    fitq_ws_a8_accum_shift: int | None = None
+    fitq_ws_a8_certified = False
+    if getattr(launch, "fitq_ws_a8_fused_reduce", False):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "FITQ WS A8 weight-scale envelope certification must precede graph capture"
+            )
+        from .fitq_ws_a8 import (
+            compute_fitq_w2_scale_bound,
+            compute_fitq_ws_a8_accum_shift,
+        )
+
+        w2_fitq_scale_bound, eff_w2_bound = compute_fitq_w2_scale_bound(
+            tier0_w2_srow=tier0.w2_global_scale,
+            tier1_w2_srow=tier1.w2_global_scale,
+            tier0_bits=int(launch.tier0_bits),
+            tier1_bits=int(launch.tier1_bits),
+            down_svh=rotations.down_svh,
+            hidden_size=int(launch.hidden_size),
+            broadcast_svh=bool(launch.broadcast_svh),
+            descriptor_map=descriptor_map,
+            descriptor_bits=_descriptor_bits(route_num_experts),
+            total_experts=total_experts,
+        )
+        fitq_ws_a8_accum_shift = compute_fitq_ws_a8_accum_shift(
+            intermediate_size=int(launch.intermediate_size),
+            top_k=int(launch.top_k),
+            accum_bits=int(getattr(launch, "fitq_ws_a8_accum_bits", 32)),
+            effective_weight_bound=eff_w2_bound,
+        )
+        fitq_ws_a8_certified = True
     return MixedTrellisBinding(
         launch=launch,
         tiers=tiers,
@@ -4427,7 +4556,257 @@ def bind_mixed_trellis(
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
+        w2_fitq_scale_bound=w2_fitq_scale_bound,
+        fitq_ws_a8_accum_shift=fitq_ws_a8_accum_shift,
+        fitq_ws_a8_certified=fitq_ws_a8_certified,
     )
+
+
+def _tensor_byte_span(tensor: torch.Tensor) -> tuple[int, int]:
+    ptr = int(tensor.data_ptr())
+    return (ptr, ptr + int(tensor.numel()) * int(tensor.element_size()))
+
+
+def _spans_overlap(a: tuple[int, int], b: tuple[int, int]) -> bool:
+    return a[0] < b[1] and b[0] < a[1]
+
+
+def _validate_fitq_ws_a8_runtime_contract(
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    binding: MixedTrellisBinding,
+    buffers: MixedTrellisBuffers,
+) -> int:
+    """Fail-closed pure host-metadata validation for FITQ WS A8 fused launches.
+
+    Zero GPU inspection, zero stream sync, zero allocations. Validates immutable
+    bound weight certification, typed ``FitqWsA8ScratchContract`` metadata,
+    actual tensor dtype/device/contiguity/alignment/extents, and strict
+    non-overlap of the persistent ``workspace`` accumulator bank.
+    """
+    launch = binding.launch
+    if not getattr(binding, "fitq_ws_a8_certified", False):
+        raise ValueError(
+            "FITQ WS A8 fused launch requires certified bound weight scales "
+            "(fitq_ws_a8_certified must be True)"
+        )
+    w2_bound = getattr(binding, "w2_fitq_scale_bound", None)
+    if (
+        w2_bound is None
+        or isinstance(w2_bound, bool)
+        or not isinstance(w2_bound, (int, float))
+        or not math.isfinite(float(w2_bound))
+        or float(w2_bound) < 0.0
+    ):
+        raise ValueError(
+            f"FITQ WS A8 fused launch requires finite non-negative w2_fitq_scale_bound, got {w2_bound!r}"
+        )
+    accum_shift = getattr(binding, "fitq_ws_a8_accum_shift", None)
+    if (
+        accum_shift is None
+        or isinstance(accum_shift, bool)
+        or not isinstance(accum_shift, int)
+        or not (-125 <= accum_shift <= 126)
+    ):
+        raise ValueError(
+            f"FITQ WS A8 fused launch requires certified accum_shift in [-125, 126], got {accum_shift!r}"
+        )
+
+    contract = getattr(buffers, "ws_a8_contract", None)
+    if not isinstance(contract, FitqWsA8ScratchContract):
+        raise ValueError(
+            "FITQ WS A8 fused launch requires MixedTrellisBuffers.ws_a8_contract "
+            "(FitqWsA8ScratchContract); legacy or untyped buffer bundles are rejected"
+        )
+    expected_abi = int(getattr(launch, "fitq_ws_a8_abi_version", 0))
+    if expected_abi <= 0 or int(contract.abi_version) != expected_abi:
+        raise ValueError(
+            f"FITQ WS A8 scratch contract abi_version mismatch: "
+            f"buffer={contract.abi_version} vs launch={expected_abi}"
+        )
+    if contract.schedule != "fused":
+        raise ValueError(
+            f"FITQ WS A8 scratch contract requires schedule='fused', got {contract.schedule!r}"
+        )
+    if contract.zero_initialized is not True:
+        raise ValueError("FITQ WS A8 scratch contract requires zero_initialized=True")
+    if contract.exclusive_owner is not True:
+        raise ValueError("FITQ WS A8 scratch contract requires exclusive_owner=True")
+    if contract.fc2_alias_mode not in ("none", "hoisted_in_fc2"):
+        raise ValueError(
+            f"FITQ WS A8 scratch contract unsupported fc2_alias_mode {contract.fc2_alias_mode!r}"
+        )
+
+    expected_capacity_rows = int(launch.size_m) * int(launch.top_k)
+    expected_hidden = int(launch.hidden_size)
+    expected_inter = int(launch.intermediate_size)
+    expected_accum_bits = int(getattr(launch, "fitq_ws_a8_accum_bits", 0))
+    expected_ws_words = int(getattr(launch, "fitq_ws_a8_workspace_words", 0))
+    expected_tok_exp_off = int(getattr(launch, "fitq_ws_a8_tok_exp_off", 0))
+    expected_act_stride = (expected_inter + expected_inter // 16 + 15) & ~15
+    use_prerot = bool(getattr(launch, "fitq_ws_a8_prerotate", False))
+    rot_rows = int(launch.size_m) if bool(launch.broadcast_suh) else expected_capacity_rows
+    expected_rot_bytes = (rot_rows * expected_hidden * 2) if use_prerot else 0
+    expected_meta_bytes = (rot_rows * (expected_hidden // 8)) if use_prerot else 0
+
+    if (
+        int(contract.capacity_rows) != expected_capacity_rows
+        or int(contract.hidden_size) != expected_hidden
+        or int(contract.intermediate_size) != expected_inter
+        or int(contract.accum_bits) != expected_accum_bits
+        or expected_accum_bits not in (32, 64)
+        or int(contract.tok_exp_off) != expected_tok_exp_off
+        or expected_tok_exp_off < 1536
+        or int(contract.workspace_words) < expected_ws_words
+        or expected_ws_words <= 0
+        or int(contract.activated_stride_bytes) != expected_act_stride
+        or int(contract.fc1_rot_bytes) != expected_rot_bytes
+        or int(contract.fc1_meta_bytes) != expected_meta_bytes
+    ):
+        raise ValueError(
+            "FITQ WS A8 scratch contract does not match launch geometry/ABI: "
+            f"contract={contract!r}"
+        )
+
+    device = binding.device
+
+    def _check_tensor(name: str, t: torch.Tensor, dtype: torch.dtype, align: int, min_elems: int) -> None:
+        if (
+            not isinstance(t, torch.Tensor)
+            or t.dtype != dtype
+            or t.device != device
+            or not t.is_contiguous()
+            or int(t.numel()) < min_elems
+            or int(t.data_ptr()) % align != 0
+        ):
+            raise ValueError(
+                f"FITQ WS A8 buffer.{name} must be contiguous {dtype} on {device} "
+                f"with >= {min_elems} elements and {align}-byte alignment"
+            )
+
+    _check_tensor("workspace", buffers.workspace, torch.int32, 16, int(contract.workspace_words))
+    if int(buffers.workspace.numel()) * 4 < expected_tok_exp_off + int(launch.size_m) * 4:
+        raise ValueError(
+            "FITQ WS A8 buffer.workspace byte extent is below tok_exp_off + size_m * 4"
+        )
+    min_act_u16 = (expected_capacity_rows * expected_act_stride) // 2
+    _check_tensor("activated", buffers.activated, torch.float16, 16, min_act_u16)
+    if buffers.activated.ndim == 2:
+        if (
+            int(buffers.activated.shape[0]) < expected_capacity_rows
+            or int(buffers.activated.shape[1]) * 2 != expected_act_stride
+        ):
+            raise ValueError(
+                f"FITQ WS A8 buffer.activated 2D shape {tuple(buffers.activated.shape)} "
+                f"disagrees with capacity_rows={expected_capacity_rows}, "
+                f"stride_bytes={expected_act_stride}"
+            )
+    elif buffers.activated.ndim != 1:
+        raise ValueError(f"FITQ WS A8 buffer.activated must be 1D or 2D, got ndim={buffers.activated.ndim}")
+
+    _check_tensor(
+        "rotation_gate",
+        buffers.rotation_gate,
+        torch.float16,
+        16,
+        max(expected_rot_bytes // 2, 1),
+    )
+    _check_tensor("rotation_up", buffers.rotation_up, torch.float16, 16, 1)
+    _check_tensor(
+        "fc1",
+        buffers.fc1,
+        torch.float16,
+        16,
+        max(expected_meta_bytes // 2, 1),
+    )
+    _check_tensor("fc2", buffers.fc2, torch.float16, 16, 1)
+    if use_prerot:
+        if buffers.rotation_gate.ndim == 2:
+            if (
+                int(buffers.rotation_gate.shape[0]) < rot_rows
+                or int(buffers.rotation_gate.shape[1]) != expected_hidden
+            ):
+                raise ValueError(
+                    f"FITQ WS A8 buffer.rotation_gate 2D shape {tuple(buffers.rotation_gate.shape)} "
+                    f"disagrees with ({rot_rows}, {expected_hidden})"
+                )
+        elif buffers.rotation_gate.ndim != 1:
+            raise ValueError("FITQ WS A8 buffer.rotation_gate must be 1D or 2D")
+        if buffers.fc1.ndim == 2:
+            if (
+                int(buffers.fc1.shape[0]) < rot_rows
+                or int(buffers.fc1.shape[1]) * 2 != expected_hidden // 8
+            ):
+                raise ValueError(
+                    f"FITQ WS A8 buffer.fc1 metadata 2D shape {tuple(buffers.fc1.shape)} "
+                    f"disagrees with ({rot_rows}, {expected_hidden // 16})"
+                )
+        elif buffers.fc1.ndim != 1:
+            raise ValueError("FITQ WS A8 buffer.fc1 metadata must be 1D or 2D")
+
+    _check_tensor("packed_route_indices", buffers.packed_route_indices, torch.int32, 16, 1)
+    _check_tensor("block_expert_ids", buffers.block_expert_ids, torch.int32, 16, 1)
+    _check_tensor("packed_route_count", buffers.packed_route_count, torch.int32, 4, 1)
+    _check_tensor("expert_offsets", buffers.expert_offsets, torch.int32, 4, 1)
+    _check_tensor("expert_counts", buffers.expert_counts, torch.int32, 4, 1)
+    _check_tensor("fc1_scratch", buffers.fc1_scratch, torch.float32, 16, 1)
+    _check_tensor("fc2_scratch", buffers.fc2_scratch, torch.float32, 16, 1)
+
+    # Strict non-overlap checks (pure host address-range comparisons).
+    ws_span = _tensor_byte_span(buffers.workspace)
+    out_span = _tensor_byte_span(buffers.output)
+    act_span = _tensor_byte_span(buffers.activated)
+    rot_span = _tensor_byte_span(buffers.rotation_gate)
+    rot_up_span = _tensor_byte_span(buffers.rotation_up)
+    fc1_span = _tensor_byte_span(buffers.fc1)
+    fc2_span = _tensor_byte_span(buffers.fc2)
+    input_and_route_spans = (
+        ("x", _tensor_byte_span(x)),
+        ("topk_weights", _tensor_byte_span(topk_weights)),
+        ("topk_ids", _tensor_byte_span(topk_ids)),
+        ("packed_route_indices", _tensor_byte_span(buffers.packed_route_indices)),
+        ("block_expert_ids", _tensor_byte_span(buffers.block_expert_ids)),
+        ("packed_route_count", _tensor_byte_span(buffers.packed_route_count)),
+        ("expert_offsets", _tensor_byte_span(buffers.expert_offsets)),
+        ("expert_counts", _tensor_byte_span(buffers.expert_counts)),
+    )
+    for other_name, other_span in (
+        ("output", out_span),
+        ("activated", act_span),
+        ("rotation_gate", rot_span),
+        ("rotation_up", rot_up_span),
+        ("fc1", fc1_span),
+        ("fc2", fc2_span),
+        ("fc1_scratch", _tensor_byte_span(buffers.fc1_scratch)),
+        ("fc2_scratch", _tensor_byte_span(buffers.fc2_scratch)),
+        *input_and_route_spans,
+    ):
+        if _spans_overlap(ws_span, other_span):
+            raise ValueError(
+                f"FITQ WS A8 persistent workspace must not overlap {other_name}"
+            )
+    if _spans_overlap(act_span, out_span):
+        raise ValueError("FITQ WS A8 activated buffer must not overlap output")
+    for other_name, other_span in input_and_route_spans:
+        if _spans_overlap(act_span, other_span):
+            raise ValueError(f"FITQ WS A8 activated buffer must not overlap {other_name}")
+        if _spans_overlap(out_span, other_span):
+            raise ValueError(f"FITQ WS A8 output buffer must not overlap {other_name}")
+    if use_prerot:
+        if _spans_overlap(rot_span, fc1_span):
+            raise ValueError("FITQ WS A8 hoisted rotation_gate must not overlap fc1 metadata")
+        for buf_name, buf_span in (("rotation_gate", rot_span), ("fc1", fc1_span)):
+            if _spans_overlap(buf_span, act_span) or _spans_overlap(buf_span, out_span):
+                raise ValueError(f"FITQ WS A8 hoisted {buf_name} must not overlap activated/output")
+            for other_name, other_span in input_and_route_spans:
+                if _spans_overlap(buf_span, other_span):
+                    raise ValueError(f"FITQ WS A8 hoisted {buf_name} must not overlap {other_name}")
+            if contract.fc2_alias_mode == "none" and _spans_overlap(buf_span, fc2_span):
+                raise ValueError(
+                    f"FITQ WS A8 hoisted {buf_name} overlaps fc2 under fc2_alias_mode='none'"
+                )
+    return int(accum_shift)
 
 
 def run_bound_mixed_trellis(
@@ -4562,6 +4941,12 @@ def run_bound_mixed_trellis(
             expert_counts=buffers.expert_counts,
         )
         raw_topk_ids = topk_ids.reshape(-1)
+    fitq_fused = bool(getattr(launch, "fitq_ws_a8_fused_reduce", False))
+    fitq_accum_shift = (
+        _validate_fitq_ws_a8_runtime_contract(x, topk_weights, topk_ids, binding, buffers)
+        if fitq_fused
+        else 0
+    )
     stream = current_cuda_stream()
     fitq_extra_kwargs = (
         {
@@ -4574,8 +4959,9 @@ def run_bound_mixed_trellis(
                 cute.AddressSpace.gmem,
                 assumed_align=16,
             ),
+            "accum_shift": Int32(fitq_accum_shift),
         }
-        if getattr(launch, "fitq_ws_a8_fused_reduce", False)
+        if fitq_fused
         else {}
     )
     launch.compiled(
@@ -4630,12 +5016,13 @@ def run_bound_mixed_trellis(
         route_num_experts=Int32(binding.route_num_experts),
         **fitq_extra_kwargs,
     )
+    topk_sum_extra_args = (Int32(fitq_accum_shift),) if fitq_fused else ()
     launch.topk_sum.compiled(
         make_ptr(
             cutlass.Float16,
             (
                 buffers.workspace.data_ptr() + 1536
-                if getattr(launch, "fitq_ws_a8_fused_reduce", False)
+                if fitq_fused
                 and not getattr(launch, "fitq_ws_a8_in_kernel_finalize", False)
                 else buffers.fc2.data_ptr()
             ),
@@ -4670,6 +5057,7 @@ def run_bound_mixed_trellis(
         Int32(launch.topk_sum.route_num_experts),
         m,
         stream,
+        *topk_sum_extra_args,
     )
     return buffers.output[:m]
 
