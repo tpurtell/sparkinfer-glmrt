@@ -579,3 +579,56 @@ def test_combine_disjoint_rank_regions_and_table_replay(ranks, format):
     for buffer in buffers:
         assert (buffer[:offset] == 7).all()
         assert (buffer[offset + size:] == 7).all()
+
+
+def test_ergo_reply_timing():
+    """Writer and reader time per format at the Ergo prefill shape (set B12X_REPLY_TIMING to a JSON path).
+
+    One Spark rank writes rows x 8 records of 8192 values; the coordinator combines six ranks.
+    The difference between "i8" and "i8r" is the cost of the rotation on each side.
+    """
+    import json
+    import os
+    import time
+    target = os.environ.get("B12X_REPLY_TIMING")
+    if not target:
+        pytest.skip("set B12X_REPLY_TIMING to a result path to time the reply formats")
+    require_b12x()
+    from b12x.integration.cuteafd.ergo_exl3_rank import compile_ergo_exl3_partial_aot
+    from b12x.integration.cuteafd.ergo_tp import compile_ergo_tp_combine_aot
+    rows, ranks, topk, width, repeats = int(os.environ.get("B12X_REPLY_TIMING_ROWS", "2752")), 6, 8, 8192, 10
+    gen = torch.Generator().manual_seed(543)
+    x = randn(rows, topk, width, generator=gen).cuda()
+    rowmap = torch.arange(rows, dtype=torch.int32, device="cuda").view(torch.uint32)
+    ids = torch.randint(0, 256, (rows, topk), generator=gen).cuda().to(torch.uint32)
+    weights = torch.full((rows, topk), 1.0 / topk, device="cuda")
+    scale = torch.ones(256, width, device="cuda")
+    out = torch.empty(rows, width, dtype=torch.bfloat16, device="cuda")
+    empty = torch.empty(1, device="cuda")
+
+    def timed(launch):
+        launch()
+        torch.cuda.synchronize()
+        samples = []
+        for _ in range(repeats):
+            start = time.perf_counter()
+            launch()
+            torch.cuda.synchronize()
+            samples.append((time.perf_counter() - start) * 1e3)
+        return sorted(samples)[len(samples) // 2]
+
+    result = {"device": torch.cuda.get_device_name(), "rows": rows, "ranks": ranks, "formats": {}}
+    for format in ("bf16", "fp8", "nvfp4r", "i8", "i8r"):
+        writer = compile_ergo_exl3_partial_aot(format=format)
+        reader = compile_ergo_tp_combine_aot(format=format)
+        stride = writer.geometry["row_bytes"]
+        reply = torch.empty(rows, topk, width if format == "bf16" else stride,
+                            dtype=torch.bfloat16 if format == "bf16" else torch.uint8, device="cuda")
+        write_ms = timed(lambda: writer.launch(x, empty, empty, empty, rowmap, reply, scalars=[rows, rows, 0, 0]))
+        table = _rank_regions([reply] * ranks)
+        read_ms = timed(lambda: reader.launch(table, rowmap, ids, weights, scale, out, scalars=[ranks, rows, rows]))
+        assert torch.isfinite(out.float()).all()
+        result["formats"][format] = {"row_bytes": stride, "write_ms": round(write_ms, 3), "combine_ms": round(read_ms, 3)}
+    with open(target, "w") as handle:
+        json.dump(result, handle, indent=1)
+    print(json.dumps(result))
