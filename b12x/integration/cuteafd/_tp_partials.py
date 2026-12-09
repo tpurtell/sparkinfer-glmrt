@@ -6,7 +6,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics import cvt_e4m3_to_f32_via_f16
-from b12x.moe._shared.kernels.w4a16.expert_partial import decode_fp4, partial_row_bytes
+from b12x.moe._shared.kernels.w4a16.expert_partial import INTEGER_FORMATS, decode_fp4, partial_row_bytes
 from .pointwise import _add, _mul, _view
 
 
@@ -19,13 +19,13 @@ def _ue8m0_scale(code, *, loc=None, ip=None):
 
 
 class PartialReader:
-    # A reader of the rotated "i8r" record sums whole 128-column blocks and undoes the
-    # rotation itself; partial() and rank_sum() read one column at a time and cannot.
-    reads_rotated = False
+    # A reader of the "i8" / "i8r" records sums whole 128-column blocks (and undoes the
+    # rotation itself); partial() and rank_sum() read one column at a time.
+    reads_integer = False
 
     def __init__(self, width, topk, format):
-        if format == "i8r" and not self.reads_rotated:
-            raise ValueError(f"{type(self).__name__} has no reader for the rotated i8r record")
+        if format in INTEGER_FORMATS and not self.reads_integer:
+            raise ValueError(f"{type(self).__name__} has no reader for the {format} record")
         self.width, self.topk, self.format = width, topk, format
         self.stride = partial_row_bytes(width, format)
 
