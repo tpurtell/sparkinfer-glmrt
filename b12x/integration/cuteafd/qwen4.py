@@ -140,15 +140,16 @@ def _hc_splits(g: Qwen4Geometry, inject: bool) -> int:
 
 
 def hc_scratch_bytes(g: Qwen4Geometry, rows: int, inject: bool = True) -> int:
-    """normed [rows,C], d [rows,R(+4)], a [rows,R], u [rows,C] (BF16), then (split HC down) the
-    FP32 partials [split,rows,R(+4)]."""
+    """normed [rows,C], d [rows,R(+4)], a [rows,R], u [rows,C] (BF16). A split HC down's FP32
+    partials [split,rows,R(+4)] share u's region: the fold consumes them before HC up writes u."""
     rows = max(int(rows), 1)
     c, r = g.hc_width, g.hc_lowrank
     d_width = r + (g.hc_count if inject else 0)
     splits = _hc_splits(g, inject)
-    return (_align(rows * c * 2) + _align(rows * d_width * 2)
-            + _align(rows * r * 2) + _align(rows * c * 2)
-            + (_align(splitk.partial_bytes(d_width, splits, rows)) if splits > 1 else 0))
+    u = rows * c * 2
+    if splits > 1:
+        u = max(u, splitk.partial_bytes(d_width, splits, rows))
+    return _align(rows * c * 2) + _align(rows * d_width * 2) + _align(rows * r * 2) + _align(u)
 
 
 class _Hc:
@@ -189,7 +190,7 @@ class _Hc:
         self.norm._launch(delta, residual, inject, norm, residual_out, normed, rows, stream,
                           live_rows_ptr=live_rows_ptr)
         if cutlass.const_expr(self.splits > 1):
-            part = _ptr(cutlass.Float32, u_off + _align_i64(m * Int64(g.hc_width * 2)))
+            part = _ptr(cutlass.Float32, u_off)
             self.di(normed, w_di, part, rows, stream, live_rows_ptr=live_rows_ptr)
             self.gate._launch(part, _ptr(bf16, a_off), inject, rows, stream, live_rows_ptr=live_rows_ptr)
         else:
