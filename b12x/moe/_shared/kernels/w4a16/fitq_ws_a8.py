@@ -3014,8 +3014,8 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             for rh in cutlass.range_constexpr(2):
                 if cutlass.const_expr(rh == 0) or Int32(16 * mb + 8 * rh) < valid:
                     row = Int32(16 * mb + 8 * rh) + (lane >> Int32(2))
+                    w0, w1, w2, w3 = self._ws_quad_pack_f16_a8(acc, fitq_sc, mb, rh, b0, b1)
                     if row < valid:
-                        w0, w1, w2, w3 = self._ws_quad_pack_f16_a8(acc, fitq_sc, mb, rh, b0, b1)
                         st_shared_v4_u32(gate_base + row * Int32(2 * self.ws_n), w0, w1, w2, w3)
 
     @cute.jit
@@ -3245,12 +3245,12 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             for rh in cutlass.range_constexpr(2):
                 if cutlass.const_expr(rh == 0) or Int32(16 * mb + 8 * rh) < valid:
                     row = Int32(16 * mb + 8 * rh) + (lane >> Int32(2))
+                    w0, w1, w2, w3 = self._ws_quad_pack_f16_a8(acc, fitq_sc, mb, rh, b0, b1)
                     if row < valid:
                         route = ld_shared_i32_relaxed(
                             hdr + Int32(4 * _TILE_HEADER_WORDS) + row * Int32(4)
                         )
                         if route >= Int32(0):
-                            w0, w1, w2, w3 = self._ws_quad_pack_f16_a8(acc, fitq_sc, mb, rh, b0, b1)
                             w0, w1 = _round_fp12x2(w0), _round_fp12x2(w1)
                             w2, w3 = _round_fp12x2(w2), _round_fp12x2(w3)
                             high0 = prmt_b32(w0, w1, 0x7531)
