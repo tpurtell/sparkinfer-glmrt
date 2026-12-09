@@ -135,6 +135,7 @@ def build_cases(include_live: bool):
         ("qwen4moe_shared", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_shared", **kw(live))),
         ("qwen4moe_add", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_add", **kw(live))),
         ("qwen4moe_router_scores", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_router_scores", **kw(live))),
+        ("qwen4moe_router_partials", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_router_partials", **kw(live))),
         ("qwen4moe_ple_fp8", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_ple_fp8", **kw(live))),
         ("qwen4moe_index_expand", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_index_expand", **kw(live))),
         ("qwen4moe_gdn_m64", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_gdn_m64", **kw(live))),
@@ -596,6 +597,63 @@ def _split_counts(live: int) -> tuple[list[int], list[int]]:
     b = 1
     c = live - a - b
     return [a, b, c], [0, -1, 1]  # exercises multi-sequence + active -1 slot skip
+
+
+@pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")
+def test_qwen4moe_router_partials_fold_to_router_scores_gpu():
+    """#552 stage 3: router_partials is router_scores before FoldScores. Folding its FP32 parts in
+    increasing order and rounding once to BF16 gives router_scores' logits bit for bit, at decode
+    (64/128) and prefill extents; its live twin writes the same parts for live rows and none past them."""
+    import torch
+    from b12x.integration.cuteafd._common import QWEN4_MOE as g
+    from b12x.integration.cuteafd import qwen4moe_core as mc
+
+    dev = torch.device("cuda")
+    gen = torch.Generator(device="cpu").manual_seed(55203)
+    p_sc = mc.compile_qwen4moe_core("qwen4moe_router_scores")
+    p_pa = mc.compile_qwen4moe_core("qwen4moe_router_partials")
+    p_pl = mc.compile_qwen4moe_core("qwen4moe_router_partials", live_rows=True)
+    splits, e, h = p_pa.geometry["splits"], g.routed_experts, g.hidden
+    assert splits == p_sc.geometry["splits"] == 4
+    w = (torch.randn((e, h), generator=gen) * 0.2).bfloat16().to(dev)
+    x_all = (torch.randn((300, h), generator=gen) * 0.5).bfloat16().to(dev)
+    d_live = torch.zeros((1,), dtype=torch.uint32, device=dev)
+
+    def scratch(rows, program=p_pa):
+        return torch.full((program.scratch_bytes(rows)["scratch"] // 4,), float("nan"), dtype=torch.float32, device=dev)
+
+    def fold(parts, rows):
+        view = parts[: splits * rows * e].view(splits, rows, e)
+        acc = view[0].clone()
+        for part in range(1, splits):
+            acc = acc + view[part]
+        return acc.bfloat16().float()
+
+    for rows in (1, 7, 64, 128, 300):
+        x = x_all[:rows].contiguous()
+        parts = scratch(rows)
+        p_pa.launch(x, w, parts.view(torch.uint8), scalars=(rows,))
+        logits = torch.empty((rows, e), dtype=torch.float32, device=dev)
+        p_sc.launch(x, w, logits, scratch(rows).view(torch.uint8), scalars=(rows,))
+        torch.cuda.synchronize()
+        _assert_bits_eq(fold(parts, rows), logits, f"qwen4moe partials fold rows={rows}")
+        _assert_finite_nonzero(logits, "qwen4moe router logits")
+    for bucket in (64, 128):
+        for live in (0, 1, 13, bucket):
+            x_in = x_all[:bucket].clone()
+            x_in[live:].fill_(float("nan"))
+            d_live.fill_(live)
+            parts = scratch(bucket, p_pl)
+            p_pl.launch(x_in, w, parts.view(torch.uint8), d_live, scalars=(bucket,))
+            torch.cuda.synchronize()
+            view = parts[: splits * bucket * e].view(splits, bucket, e)
+            assert torch.isnan(view[:, live:]).all(), f"partials past live rows b={bucket} l={live}"
+            if live:
+                ref = scratch(bucket)
+                p_pa.launch(x_all[:bucket].contiguous(), w, ref.view(torch.uint8), scalars=(bucket,))
+                torch.cuda.synchronize()
+                ref_view = ref[: splits * bucket * e].view(splits, bucket, e)
+                _assert_bits_eq(view[:, :live], ref_view[:, :live], f"qwen4moe live partials b={bucket} l={live}")
 
 
 @pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")

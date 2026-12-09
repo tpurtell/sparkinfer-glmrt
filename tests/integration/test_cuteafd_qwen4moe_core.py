@@ -55,12 +55,12 @@ def test_exact_gate_up_tail_and_gdn_replay_abi(tmp_path, arch):
 @pytest.mark.parametrize("arch", (120, 121))
 def test_split_k_router_scratch_abi_and_workspace_scratch(tmp_path, arch):
     """#552 stage 2: the split-K router takes the step scratch; HC and shared scratch hold their partials."""
-    ops = ("qwen4moe_router_scores", "qwen4moe_hc_pre", "qwen4moe_shared")
+    ops = ("qwen4moe_router_scores", "qwen4moe_hc_pre", "qwen4moe_shared", "qwen4moe_router_partials")
     subprocess.run([sys.executable, str(ROOT / "scripts/export_qwen4moe_core.py"),
                     "--arch", str(arch), "--output", str(tmp_path),
                     *(arg for name in ops for arg in ("--program", name))], check=True,
                    env={**os.environ, "PYTHONPATH": str(ROOT), "CUDA_VISIBLE_DEVICES": ""})
-    router, hc_pre, shared = (json.loads((tmp_path / f"{name}.json").read_text()) for name in ops)
+    router, hc_pre, shared, partials = (json.loads((tmp_path / f"{name}.json").read_text()) for name in ops)
     assert [p[0] for p in router["abi"]["pointers"]] == ["x", "w", "logits", "scratch"]
     assert router["abi"]["pointers"][2] == ["logits", "float32", "[rows,256]", "out"]
     assert router["geometry"]["splits"] == 4
@@ -69,3 +69,7 @@ def test_split_k_router_scratch_abi_and_workspace_scratch(tmp_path, arch):
     assert router["scratch_bytes"] == {"scratch": 16_777_216}
     assert hc_pre["scratch_bytes"] == {"scratch": 139_493_376}
     assert shared["scratch_bytes"] == {"scratch": 96_550_912}
+    # Stage 3: the same projection without FoldScores; its parts stay in the router's scratch.
+    assert [p[0] for p in partials["abi"]["pointers"]] == ["x", "w", "scratch"]
+    assert partials["abi"]["scalars"] == router["abi"]["scalars"] == [["rows", "int32"]]
+    assert partials["geometry"]["splits"] == 4 and partials["scratch_bytes"] == router["scratch_bytes"]
