@@ -54,6 +54,19 @@ def imma_m16n8k32_s8(
 
 
 @dsl_user_op
+def imma_m16n8k16_s8(a0, a1, b, *, loc=None, ip=None):
+    """One native K16 signed-int8 dot, seeded with the FP32 conversion bias."""
+    result = _asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [Uint32(v).ir_value(loc=loc, ip=ip) for v in (a0, a1, b, A8_MAGIC_BITS)],
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+        "{$0,$1,$2,$3}, {$4,$5}, {$6}, {$7,$7,$7,$7};",
+        "=r,=r,=r,=r,r,r,r,r", loc=loc, ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
 def f16x2_pair_to_s8x4(lo, hi, *, loc=None, ip=None) -> Uint32:
     """Two f16x2 words (k 2t,2t+1 and 2t+8,2t+9) -> int8x4 of round(32 w):
     fma(w, 32, 1536) lands the integer in the low mantissa byte."""

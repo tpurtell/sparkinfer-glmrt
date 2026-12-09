@@ -611,3 +611,44 @@ def test_fitq_ws_a8_fused_rows_past_2gib(prerotate):
     for lo, hi in ((0, 4096), (first_high_token, capacity), (capacity - 4096, capacity)):
         rel, cos = _a8_error(new[lo:hi], ref[lo:hi])
         assert rel < 2.5e-2 and cos > 0.9995, f"tokens {lo}:{hi} rel_l2={rel} cos={cos}"
+
+
+def test_fitq_a8_direct_reduction_is_invariant_to_slot_order():
+    """Integer FC2 reductions must also agree across different packed rows and CTA claims."""
+    from b12x._lib.runtime_control import kernel_resolution_guard
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    hidden, inter, capacity, top_k = 1024, 512, 64, 4
+    tile = (64, 128, 64, 128)
+    fixture = _a8_fixture(hidden, inter, tile, device, seed=490_303)
+    common = _a8_common(capacity, hidden, inter, tile, 64, top_k, props, True)
+    sms = int(props.multi_processor_count)
+    _, exact, exact_buffers = _a8_arm(*fixture, common, device, sms, activations="a16")
+    _, direct, buffers = _a8_arm(
+        *fixture, common, device, sms, activations="a8", a8_schedule="direct")
+    rng = torch.Generator().manual_seed(490_304)
+    input_rows = torch.randn((capacity, hidden), generator=rng)
+    ids = torch.stack([torch.randperm(4, generator=rng) for _ in range(capacity)]).to(device, torch.int32)
+    ids[::4, 3] = -1
+    weights = torch.softmax(torch.randn((capacity, top_k), generator=rng), dim=1).to(device)
+
+    with kernel_resolution_guard("direct FITQ FC2"):
+        for mag in (5e-5, 0.05, 0.25):
+            x = (input_rows * mag).to(device, torch.bfloat16)
+            ref = run_bound_mixed_trellis(x, weights, ids, exact, exact_buffers).clone()
+            expected = run_bound_mixed_trellis(x, weights, ids, direct, buffers).clone()
+            rel, cos = _a8_error(expected, ref)
+            assert rel <= 0.0125 and cos >= 0.99992, (mag, rel, cos)
+            ids_reversed = ids.flip(1)
+            weights_reversed = weights.flip(1)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                run_bound_mixed_trellis(x, weights_reversed, ids_reversed, direct, buffers)
+            for _ in range(5):
+                buffers.output.fill_(float("nan"))
+                before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+                graph.replay()
+                torch.cuda.synchronize(device)
+                assert before == torch.cuda.memory_stats(device)["allocation.all.allocated"]
+                assert torch.equal(buffers.output, expected)

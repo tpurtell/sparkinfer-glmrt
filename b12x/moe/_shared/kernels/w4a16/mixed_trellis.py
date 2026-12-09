@@ -131,6 +131,8 @@ class MixedTrellisCompileResult:
     # launches of producer/consumer CTAs; FC1 rotates its input rows itself.
     warp_specialized: bool = field(default=False, kw_only=True)
     ws_prerotate: bool = field(default=False, kw_only=True)
+    a8_direct: bool = field(default=False, kw_only=True)
+    a8_rotation_rows: int = field(default=0, kw_only=True)
     # FC1 input rows: "bf16" [M, H], or "e4m3_k32" wire rows [M, H + H/32]
     # bytes (E4M3 values, then one UE8M0 scale per 32) that the
     # warp-specialized producers widen in shared memory.
@@ -209,6 +211,7 @@ class MixedTrellisBinding:
     up_suh_ptr: object
     global_to_combined_ptr: object
     down_svh_ptr: object
+    direct_bound: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -2740,7 +2743,7 @@ def compile_mixed_trellis(
             **({} if schedule is None else schedule.kernel_options()),
         )
 
-    if a8_schedule not in (None, "fused", "retrofit"):
+    if a8_schedule not in (None, "fused", "direct", "retrofit"):
         raise ValueError(f"unsupported a8_schedule {a8_schedule!r}")
     if (a8_schedule, a8_fc2_group, a8_srow_exact, a8_rot_f16, a8_gate_bits, a8_fc2_bits, a8_wide_scales,
             a8_fc2_srow_exact) != (None,) * 8 and not (
@@ -2768,6 +2771,10 @@ def compile_mixed_trellis(
         and int(fc2_tile_k) == 64
     )
 
+    direct = a8_schedule == "direct"
+    if direct and not use_fitq_ws_a8:
+        raise ValueError("direct FC2 requires the fused FITQ A8 schedule")
+
     def build_kernel(grouped_m8_fc2: bool) -> W4A16MixedTrellisKernel:
         common = {"grouped_m8_fc2": grouped_m8_fc2}
         if warp_specialized:
@@ -2788,6 +2795,8 @@ def compile_mixed_trellis(
                     ws_tile_n=ws_tile_n,
                     dynamic_tiles=ws_dynamic_tiles,
                     prerotate=ws_prerotate,
+                    direct=direct,
+                    direct_broadcast_svh=broadcast_svh,
                     fc2_group=fitq_a8_fc2_group,
                     srow_exact=fitq_a8_srow_exact,
                     rot_f16=True if a8_rot_f16 is None else bool(a8_rot_f16),
@@ -3055,6 +3064,7 @@ def compile_mixed_trellis(
             use_expert_map=True,
             full_rotation_output_dtype=full_rotation_output_dtype,
             broadcast_svh=broadcast_svh,
+            direct=direct,
             fc2_group=fitq_a8_fc2_group,
             srow_exact=fitq_a8_fc2_srow_exact,
             fc2_bits=fitq_a8_fc2_bits,
@@ -3171,6 +3181,11 @@ def compile_mixed_trellis(
         Int32(tier1_num_experts),
         Int32(route_num_experts),
     )
+    if direct:
+        compile_args += (
+            make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4),
+        )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
     )
@@ -3224,6 +3239,9 @@ def compile_mixed_trellis(
         fused_input_rotation=bool(fused_input_rotation) and not warp_specialized,
         warp_specialized=bool(warp_specialized),
         ws_prerotate=bool(getattr(kernel, "ws_prerotate", False)),
+        a8_direct=direct,
+        a8_rotation_rows=(int(size_m) * (1 if broadcast_suh else int(top_k))
+                          if direct and kernel.ws_prerotate_a8 else 0),
         input_format=str(input_format),
         row_addresses=bool(row_addresses),
         ws_input_stages=ws_input_stages,
@@ -3549,9 +3567,15 @@ def _make_mixed_trellis_buffers(
     # FC1 consumes rotation_gate before the grid-wide activation barrier. FC2
     # starts only after that barrier, so its output can safely reuse the same
     # storage without changing either phase's tensor layout.
-    rotation_gate = torch.empty(
-        (capacity_rows, launch.hidden_size), dtype=torch.float16, device=device
-    )
+    gate_shape = (capacity_rows, launch.hidden_size)
+    fc1_shape = (capacity_rows, fc1_cols)
+    if getattr(launch, "a8_direct", False):
+        # FC2 follows FC1 on one stream. Its token accumulators and binary scale
+        # headers reuse the retired input rotation storage.
+        accumulator_halfwords = launch.size_m * (launch.hidden_size + 4) * 2
+        gate_shape = (max(accumulator_halfwords, launch.a8_rotation_rows * launch.hidden_size),)
+        fc1_shape = (max(8, launch.a8_rotation_rows * (launch.hidden_size // 2)),)
+    rotation_gate = torch.empty(gate_shape, dtype=torch.float16, device=device)
     # A fused FC1 input rotation (and the warp-specialized kernels, which
     # rotate FC1 inputs in shared memory) never write or read the per-route
     # up copy; the gate buffer then only backs the FC2 output.
@@ -3567,7 +3591,7 @@ def _make_mixed_trellis_buffers(
     return MixedTrellisBuffers(
         rotation_gate=rotation_gate,
         rotation_up=rotation_up,
-        fc1=torch.empty((capacity_rows, fc1_cols), dtype=torch.float16, device=device),
+        fc1=torch.empty(fc1_shape, dtype=torch.float16, device=device),
         activated=torch.empty(
             (capacity_rows, launch.intermediate_size),
             dtype=torch.float16,
@@ -4323,7 +4347,15 @@ def bind_mixed_trellis(
                 f"mixed Trellis {name} must be contiguous fp16 on {device} "
                 f"with {expected_elements} elements and at least 16-byte alignment"
             )
+    direct_bound = None
+    if launch.a8_direct:
+        # Bound the fixed weights once when binding the already validated artifact.
+        # Keep the scalar on device so binding never synchronizes the host.
+        row_max = torch.maximum(tiers[0].w2_global_scale.abs().amax(),
+                                tiers[1].w2_global_scale.abs().amax()).float()
+        direct_bound = row_max * rotations.down_svh.abs().amax().float()
     return MixedTrellisBinding(
+        direct_bound=direct_bound,
         launch=launch,
         tiers=tiers,
         global_to_combined=global_to_combined,
@@ -4558,6 +4590,10 @@ def run_bound_mixed_trellis(
         tier0_up_experts=Int32(binding.up_counts[0]),
         tier1_up_experts=Int32(binding.up_counts[1]),
         route_num_experts=Int32(binding.route_num_experts),
+        **({"direct_svh_ptr": binding.down_svh_ptr,
+            "direct_bound_ptr": make_ptr(cutlass.Float32, binding.direct_bound.data_ptr(),
+                                         cute.AddressSpace.gmem, assumed_align=4)}
+           if launch.a8_direct else {}),
     )
     launch.topk_sum.compiled(
         make_ptr(
