@@ -11403,6 +11403,10 @@ def _get_dynamic_kernel(
         share_input_across_experts
         and (quant_mode == "nvfp4" or (quant_mode == "w4a8_mx" and w4a8_repacked))
     )
+    if share_input_across_experts and not w4a8_repacked and num_topk > 32:
+        # Each route warp stages its token's routes in 32 shared-memory slots that sit just
+        # before the pipeline mbarriers; a wider top-k would write into live barriers (#589).
+        raise ValueError(f"shared-input dynamic MoE supports top-k <= 32, got {num_topk}")
     activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)
     swiglu_limit, swiglu_alpha, swiglu_beta = _normalize_swiglu_params(
         activation_spec.activation,
