@@ -77,7 +77,7 @@ def test_projection_tier_rate_family_validation() -> None:
 @pytest.mark.parametrize("activations,warp_specialized,codebook,message", [
     ("fp8", True, "mcg", "unsupported EXL3 activations"),
     ("a8", False, "mcg", "requires the warp-specialized"),
-    ("a8", True, "sqg_e4m3", "requires the MCG codebook"),
+    ("a8", True, "sqg_e4m3", "A8 INT8 weight conversion requires MCG, MUL1, or FITQ"),
 ])
 def test_mixed_a8_rejects_unsupported_plans_before_cuda(
     activations, warp_specialized, codebook, message,
