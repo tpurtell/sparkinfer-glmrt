@@ -53,7 +53,7 @@ TP_SCHEMES = {
 
 ORACLE_ROW_COUNTS = (0, 1, 2, 4, 8, 16, 32, 39, 64, 67, 91, 256, 312, 866, 1024, 2048, 2688, 2752, 4096)
 BENCH_ROW_COUNTS = (1, 4, 8, 16, 32, 64, 256, 312, 866, 1024, 2048, 2688, 2730, 2731, 2752, 4096)
-WIRE_FORMATS = ("bf16", "nvfp4", "fp8")
+WIRE_FORMATS = ("bf16", "nvfp4", "fp8", "i8")
 
 
 def query_gpu_telemetry() -> dict:
@@ -123,12 +123,18 @@ def oracle_mxfp4_quant_dequant_f32(x: torch.Tensor) -> torch.Tensor:
 
 
 def encode_wire_torch(x: torch.Tensor, fmt: str) -> torch.Tensor:
-    """Independent wire-format encoder (bf16, fp8 K32 UE8M0, nvfp4 K16 E4M3) running on x.device."""
+    """Independent wire-format encoder (bf16, fp8 K32 UE8M0, nvfp4 K16 E4M3, i8 K1 per-64) running on x.device."""
     if fmt == "bf16":
         return x.to(torch.bfloat16).contiguous()
     xf = x.float().contiguous()
     width = xf.shape[-1]
     lead = xf.shape[:-1]
+    if fmt == "i8":
+        # u8 codes, one FP16 scale and one u8 zero point per 64 (the integer KV record's Torch oracle).
+        from b12x.attention._shared.kv_int_quant import quantize_group64_asym_torch
+        codes, scales, zeros = quantize_group64_asym_torch(xf.reshape(-1, width), bits=8)
+        out = torch.cat((codes.flatten(-2), scales.contiguous().view(torch.uint8), zeros), dim=-1)
+        return out.reshape(*lead, width + width // 32 + width // 64).contiguous()
     if fmt == "fp8":
         groups = xf.reshape(-1, width // 32, 32)
         amax = groups.abs().amax(dim=-1)
@@ -173,6 +179,11 @@ def decode_wire_torch(data: torch.Tensor, fmt: str, width: int) -> torch.Tensor:
         return data.float()
     lead = data.shape[:-1]
     flat = data.reshape(-1, data.shape[-1])
+    if fmt == "i8":
+        codes = flat[:, :width].float().reshape(-1, width // 64, 64)
+        scales = flat[:, width:width + width // 32].contiguous().view(torch.float16).float()
+        zeros = flat[:, width + width // 32:].float()
+        return ((codes - zeros.unsqueeze(-1)) * scales.unsqueeze(-1)).reshape(*lead, width)
     if fmt == "fp8":
         payload = flat[:, :width].view(torch.float8_e4m3fn).double()
         scales = torch.exp2(flat[:, width:].double() - 127.0)
