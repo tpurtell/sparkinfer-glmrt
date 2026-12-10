@@ -40,6 +40,53 @@ def test_check_rejects_bad_layouts(barriers, data, total):
 
 
 @pytest.mark.parametrize(
+    ("barriers", "data", "match"),
+    [
+        ([("b", 72, 64)], [], "start > stop"),
+        ([("b", 64, 72)], [("d", 90, 80)], "start > stop"),
+        ([("b", -8, 8)], [], "negative"),
+        ([("b", 64, 72)], [("d", -4, 8)], "negative"),
+        ([("b", 64.0, 72)], [], "not an int"),
+        ([("b", 64, "72")], [], "not an int"),
+        ([("b", 64, 72)], [("d", 0, 8.5)], "not an int"),
+        ([("b", True, 8)], [], "not an int"),
+        ([("b", 64, 64)], [], "is empty"),
+        ([("b", 64, 72)], [("d", 0)], "not .name, start, stop."),
+        ([("b", 64, 80), ("c", 72, 88)], [], "overlap"),
+        ([("c", 72, 88), ("b", 64, 80)], [], "overlap"),  # unordered input
+        ([(5, 64, 72)], [], "not a str"),
+    ],
+)
+def test_check_rejects_malformed_intervals(barriers, data, match):
+    with pytest.raises(AssertionError, match=match):
+        check_mbarriers_clear_of_data("layout", barriers, data)
+
+
+def test_check_allows_empty_data_and_unordered_input():
+    # Empty data ranges are no-ops; input order and data/data overlap are not constrained.
+    check_mbarriers_clear_of_data(
+        "layout", [("hi", 128, 136), ("lo", 64, 72)],
+        [("late", 100, 120), ("empty", 64, 64), ("dead", 0, 64), ("reuse", 10, 50)], total=136,
+    )
+
+
+@pytest.mark.parametrize("max_live", [8, 16])
+def test_gate_up_small_dyn_accepts_supported_live_rows(max_live):
+    from b12x.integration.cuteafd._nvfp4_moe_dynamic import GateUpSmallDyn
+
+    kernel = GateUpSmallDyn(inter=576, hidden=4608, experts=4, max_live=max_live)
+    assert kernel.max_live == max_live
+
+
+@pytest.mark.parametrize("max_live", [17, 0, -1])
+def test_gate_up_small_dyn_rejects_unsupported_live_rows(max_live):
+    from b12x.integration.cuteafd._nvfp4_moe_dynamic import GateUpSmallDyn
+
+    with pytest.raises(ValueError, match="at most 16 live rows"):
+        GateUpSmallDyn(inter=576, hidden=4608, experts=4, max_live=max_live)
+
+
+@pytest.mark.parametrize(
     "module",
     [
         # Module-level checks of the fixed-geometry carved rings and staging strides.
