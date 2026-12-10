@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from tests.conftest import require_b12x
 
 
 def case_module(name):
@@ -23,6 +24,7 @@ def case_module(name):
     ("fp8_row", 1, 6144, 154880, 1),
 ])
 def test_scaled_full_checkpoint_shape(encoding, side, k, n, rows):
+    require_b12x()
     c = case_module("test_native_scaled_linear").Case(encoding, side, k=k, n=n, rows=rows)
     c.partial.fill_(float("nan"))
     c.output.fill_(float("nan"))
@@ -44,6 +46,7 @@ def test_scaled_full_checkpoint_shape(encoding, side, k, n, rows):
 
 
 def test_trellis_full_checkpoint_shape():
+    require_b12x()
     c = case_module("test_native_trellis_linear").Case(k=2048, n=16384, rows=16)
     c.partial.fill_(float("nan"))
     c.output.fill_(float("nan"))
@@ -61,6 +64,7 @@ def test_trellis_full_checkpoint_shape():
 
 
 def test_embedding_full_checkpoint_shape():
+    require_b12x()
     from b12x.integration.cuteafd.fp8_row_embedding import compile_fp8_row_embedding_aot
     k, n = 6144, 154880
     payload = torch.randint(-32, 33, (n, k), device="cuda").to(torch.float8_e4m3fn)

@@ -11,9 +11,11 @@ from b12x.attention.paged.traits import (
 )
 
 from .test_attention_paged_planner import _make_inputs
+from tests.conftest import require_b12x
 
 
 def test_paged_decode_fp8_traits_match_flashinfer_shape_rules() -> None:
+    require_b12x()
     q, k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q = _make_inputs(
         q_seqlens=[1, 1],
         cache_seqlens=[2048, 4096],
@@ -40,6 +42,7 @@ def test_paged_decode_fp8_traits_match_flashinfer_shape_rules() -> None:
 
 
 def test_paged_extend_fp8_traits_expand_kv_tile_without_duplicate_bf16_cache() -> None:
+    require_b12x()
     q, k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q = _make_inputs(
         q_seqlens=[6, 5, 7, 4],
         cache_seqlens=[97, 81, 113, 68],
@@ -64,6 +67,7 @@ def test_paged_extend_fp8_traits_expand_kv_tile_without_duplicate_bf16_cache() -
 
 
 def test_paged_fp8_traits_use_more_kv_mmas_than_bf16_traits() -> None:
+    require_b12x()
     fp8_traits = select_paged_forward_traits(
         cta_tile_q=32,
         head_dim_qk=256,
@@ -238,6 +242,7 @@ def test_bf16_extend_can_force_narrow_tile(monkeypatch) -> None:
 
 
 def test_paged_bf16_decode_traits_cover_padded_sync_storage_for_128_vo() -> None:
+    require_b12x()
     traits = select_paged_forward_traits(
         cta_tile_q=16,
         head_dim_qk=128,
@@ -258,6 +263,7 @@ def test_paged_bf16_decode_traits_cover_padded_sync_storage_for_128_vo() -> None
 
 
 def test_paged_fp8_decode_traits_keep_minimax_head128_tile_within_page() -> None:
+    require_b12x()
     traits = select_paged_forward_traits(
         cta_tile_q=16,
         head_dim_qk=128,

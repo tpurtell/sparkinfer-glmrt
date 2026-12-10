@@ -1,6 +1,7 @@
 """Native scale semantics, deterministic arithmetic and graph contracts."""
 import pytest
 import torch
+from tests.conftest import require_b12x
 
 
 class Case:
@@ -42,6 +43,7 @@ class Case:
     ("fp8_row", 1, 256, 96),
 ])
 def test_benchmark_reference_weight(encoding, side, k, n):
+    require_b12x()
     from benchmarks.benchmark_exlr8_dense import reference_weight
     c = Case(encoding, side, k=k, n=n, rows=1)
     actual = reference_weight(encoding, k, n, side, c.payload, c.scales)
@@ -50,6 +52,7 @@ def test_benchmark_reference_weight(encoding, side, k, n):
 
 @pytest.mark.parametrize("encoding,side", [("mxfp8",1),("mxfp8",2),("int4_g32",1),("int4_g32",2),("fp8_row",1)])
 def test_accuracy_and_row_invariance(encoding,side):
+    require_b12x()
     c = Case(encoding,side)
     c.launch(4096)
     expected = c.output[:64].clone()
@@ -69,6 +72,7 @@ def test_accuracy_and_row_invariance(encoding,side):
 
 @pytest.mark.parametrize("encoding,side,live", [("mxfp8",1,17), ("mxfp8",2,65), ("int4_g32",2,129)])
 def test_scaled_graph_and_invalid_launch(encoding,side,live):
+    require_b12x()
     capacity = max(64, live)
     c = Case(encoding,side,k=256,n=32,rows=capacity)
     c.launch(live)
@@ -91,6 +95,7 @@ def test_scaled_graph_and_invalid_launch(encoding,side,live):
 
 @pytest.mark.parametrize("side", [1, 2])
 def test_ue8m0_edge_exponents(side):
+    require_b12x()
     c = Case("mxfp8",side,k=256,n=32,rows=1)
     # Each K32 sum is 32, making even scale zero's 2^-127 contribution normal.
     c.x.fill_(1)
@@ -106,6 +111,7 @@ def test_ue8m0_edge_exponents(side):
 
 @pytest.mark.parametrize("n", [32, 64, 96, 160])
 def test_fp8_row_prefill_column_tail(n):
+    require_b12x()
     c = Case("fp8_row", 1, k=256, n=n, rows=129)
     c.launch(129)
     expected = c.output.clone()
@@ -199,6 +205,7 @@ def test_glm_tp2_int4_native_slices(full_k, full_n, side):
     (128, 4096, 1), (128, 8192, 1),  # f_b/g_b, TP2 and TP1
 ])
 def test_flash_mxfp8_a16_exact_shapes(k, n, side):
+    require_b12x()
     from b12x._lib.runtime_control import kernel_resolution_guard
 
     capacity = 129
@@ -243,6 +250,7 @@ def test_flash_mxfp8_a16_exact_shapes(k, n, side):
 
 
 def test_fp8_embedding_gather():
+    require_b12x()
     from b12x.integration.cuteafd.fp8_row_embedding import compile_fp8_row_embedding_aot
     torch.manual_seed(408)
     hidden,vocabulary = 258,97

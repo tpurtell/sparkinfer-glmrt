@@ -165,6 +165,7 @@ def test_dynamic_attention_segments_isolate_images_and_skip_padding(lengths):
 
 
 def test_segmented_attention_keeps_single_segment_key():
+    require_b12x()
     from b12x.integration.cuteafd.vision_dynamic_attention import compile_dynamic_vision_attention_aot
     with pytest.raises(ValueError):
         compile_dynamic_vision_attention_aot(heads=16, dim=72, segments=0)

@@ -29,6 +29,7 @@ from b12x.moe.fused_moe._impl import (
     _e8m0_scale_to_w4a8_sfb_inplace,
     _logical_weight_to_w4a8_rp_inplace,
 )
+from tests.conftest import require_b12x
 
 
 def rp_word_offset(
@@ -80,6 +81,7 @@ def sfb_byte_offset(r: int, c: int, *, rows: int, k_tiles: int, rot: int) -> int
          "w13_half_tail"],
 )
 def test_rp_weight_inverse(rows: int, kdim: int, rot: int, half: int) -> None:
+    require_b12x()
     torch.manual_seed(0)
     dev = torch.device("cuda")
     logical = torch.randint(0, 256, (1, rows, kdim // 2), dtype=torch.uint8, device=dev)
@@ -136,6 +138,7 @@ def test_rp_weight_inverse(rows: int, kdim: int, rot: int, half: int) -> None:
     ids=["w13_rotated", "w2", "w13_n_tail", "w2_k_tail", "both_tails"],
 )
 def test_sfb_grid_inverse(rows: int, kdim: int, rot: int) -> None:
+    require_b12x()
     torch.manual_seed(0)
     dev = torch.device("cuda")
     scale_cols = kdim // 32

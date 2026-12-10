@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from ..conftest import require_module
+from ..conftest import require_module, require_b12x
 
 SNAPSHOT = Path(os.environ.get(
     "CUTEAFD_QWEN4_SNAPSHOT",
@@ -256,6 +256,7 @@ def test_qwen4_gdn_matches_transformers(layer_id):
 
 
 def test_qwen4_gdn_exports(tmp_path):
+    require_b12x()
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
     from b12x.integration.cuteafd.qwen4_gdn import compile_qwen4_gdn_aot
 

@@ -5,11 +5,13 @@ import torch
 
 from tests._reference.native_trellis import Reference
 from tests.gemm.test_native_trellis_transform import hadamard
+from tests.conftest import require_b12x
 
 
 @pytest.mark.parametrize("side", [1, 2])
 @pytest.mark.parametrize("codebook", ["mcg", "mul1"])
 def test_chunked_composed_forward(side, codebook):
+    require_b12x()
     from b12x.integration.cuteafd.trellis_dequant import compile_trellis_dequant_aot
     from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot, compile_trellis_output_aot
     from b12x.integration.cuteafd.pointwise import compile_bf16_projection_aot

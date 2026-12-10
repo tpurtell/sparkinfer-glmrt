@@ -3,6 +3,7 @@ import pytest
 import torch
 
 from .exlr8_oracle import hadamard, make_wire
+from tests.conftest import require_b12x
 
 
 def ingress_buffers(rows, hidden, fmt, seed=408):
@@ -20,6 +21,7 @@ def ingress_buffers(rows, hidden, fmt, seed=408):
     (7, 3, 64, 16), (256, 8, 64, 16), (288, 8, 64, 16),
     (288, 8, 4096, 64), (512, 8, 4096, 64)])
 def test_grouping_stable_packing_and_graph(experts, topk, max_rows, group_rows):
+    require_b12x()
     from b12x.integration.cuteafd.exlr8_glue import compile_exlr8_group_aot
 
     rows = max_rows
@@ -84,6 +86,7 @@ def test_grouping_stable_packing_and_graph(experts, topk, max_rows, group_rows):
 
 
 def test_grouping_overflow_does_not_publish_tables():
+    require_b12x()
     from b12x.integration.cuteafd.exlr8_glue import compile_exlr8_group_aot
 
     program = compile_exlr8_group_aot(experts=2, top_k=1, max_groups=1, hidden=128)
@@ -103,6 +106,7 @@ def test_grouping_overflow_does_not_publish_tables():
 @pytest.mark.parametrize("fmt", ["fp8_k32", "bf16"])
 @pytest.mark.parametrize("hidden", [128, 384, 6144])
 def test_ingress_reference_rows_ctas_and_graph(hidden, fmt):
+    require_b12x()
     from b12x.integration.cuteafd.exlr8_glue import compile_exlr8_group_aot
 
     rows = 64
