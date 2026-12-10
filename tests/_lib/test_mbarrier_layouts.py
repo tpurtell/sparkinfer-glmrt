@@ -74,3 +74,17 @@ def test_shared_input_dynamic_moe_rejects_topk_past_route_slots():
             256, 1, 1024, 512, 33, 1, topk_ids_dtype=torch.int32, fast_math=False,
             quant_mode="nvfp4", share_input_across_experts=True,
         )
+
+
+def test_dense_int_prefill_keeps_q_free_of_staging():
+    """The gather mbarriers sit in Q row 0's pad, the #492 shape; only data-free Q keeps it safe."""
+    import inspect
+
+    from b12x.attention.dense_mla import _prefill_int as m
+
+    source = inspect.getsource(m)
+    assert source.count("storage.q.data_ptr() + Int32(MBAR_OFFSET), dtype=cutlass.Uint64") == 1
+    # The output is staged in the record buffer, never over the dead Q rows.
+    assert "coalesced_emit_16x512_u16_from_smem(\n                        kv_base," in source
+    assert "coalesced_emit_16x512_u16_from_smem(q_" not in source
+    assert "pad_row = Int32(1) + q_row_slot * Int32(4) + (head_idx >> Int32(2))" in source

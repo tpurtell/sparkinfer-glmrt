@@ -632,11 +632,17 @@ class UnifiedDecodeKernel:
                 "records always zero a masked candidate's V)"
             )
         if self.native_dsv4_h8 or self.native_dsv4_h16:
-            packed_span = int(layout.kv_bufs) * int(
-                traits.bi
-            ) * _DSV4_PACKED_SMEM_STRIDE + int(layout.kv_bufs) * int(
-                layout.kv_sc_buf_bytes
+            # Model what the kernel stages: its row stride (the layout's for UE8M0 BF16 P.V)
+            # and the scale footer placed after two packed buffers. The full/empty mbarriers
+            # follow this span directly (CuteAFD #589).
+            packed_stride = (
+                int(layout.kv_smem_stride)
+                if traits.pv_bf16 and int(traits.scale_format) == int(ScaleFormat.UE8M0_BYTE)
+                else _DSV4_PACKED_SMEM_STRIDE
             )
+            packed_span = max(int(layout.kv_bufs), 2) * int(traits.bi) * packed_stride + int(
+                layout.kv_bufs
+            ) * int(layout.kv_sc_buf_bytes)
             available_span = int(layout.mbar_off) - int(layout.kv_fp8_off)
             if packed_span > available_span:
                 raise ValueError(
