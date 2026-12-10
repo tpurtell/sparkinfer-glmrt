@@ -1,12 +1,26 @@
 """Shared expert partial reply codecs and Muse canonical TP combine."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import numpy as np
 import pytest
 import torch
 from ..conftest import require_b12x
 from .._reference.host_stable import randn, sqrt_rn
 from .test_cuteafd_muse import _canonical_norm
+
+
+@contextmanager
+def _no_flush_denormal():
+    """Disable host FTZ for the duration of a test and restore the prior mode."""
+    prior = (torch.tensor([2.0 ** -140], dtype=torch.float32) * torch.tensor([1.0], dtype=torch.float32)).item() == 0.0
+    changed = torch.set_flush_denormal(False)
+    try:
+        yield
+    finally:
+        if changed:
+            torch.set_flush_denormal(prior)
 
 ROWS = (1, 8, 16, 64, 65, 80, 2752, 4096)
 FORMATS = ("bf16", "nvfp4", "fp8")
@@ -52,13 +66,20 @@ def _encode(x, format):
         chunks = [_encode(chunk, format) for chunk in records.split(256)]
         return torch.cat(chunks).reshape(*x.shape[:-1], chunks[0].shape[-1])
     if format == "bf16":
-        return x.bfloat16()
+        out = x.bfloat16()
+        # GPU cvt.rn.bf16x2.f32 / BFloat16() canonicalizes NaN to 0x7FFF (CPU torch writes 0xFFFF).
+        if torch.isnan(x).any():
+            qnan = torch.tensor(0x7FFF, dtype=torch.uint16).view(torch.bfloat16)
+            out = torch.where(torch.isnan(x), qnan, out)
+        return out
     block = 16 if format == "nvfp4" else 32
     groups = x.reshape(*x.shape[:-1], width // block, block)
     amax = groups.abs().amax(-1)
     if format == "nvfp4":
         # IEEE division like div_rn_f32 (no scalar reciprocal multiply near E4M3 ties).
-        scale = (amax / torch.full_like(amax, 6.0)).clamp(max=448).to(torch.float8_e4m3fn).float().clamp_min(2.0 ** -9)
+        pos = amax > 0
+        raw_scale = (amax / torch.full_like(amax, 6.0)).clamp(max=448).to(torch.float8_e4m3fn).float().clamp_min(2.0 ** -9)
+        scale = torch.where(pos, raw_scale, 1.0)
         values = groups / scale[..., None]
         grid = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6.])
         dist = (values.abs().clamp_max(6)[..., None] - grid).abs()
@@ -70,15 +91,25 @@ def _encode(x, format):
             best = torch.where(choose, i, best)
             minimum = torch.minimum(minimum, dist[..., i])
         code = best.byte() | (torch.signbit(values).byte() << 3)
+        # Blackwell cvt.rn.satfinite.e2m1x2.f32 maps NaN to nibble 0x7 (+6.0).
+        code = torch.where(torch.isnan(values), torch.tensor(7, dtype=torch.uint8), code)
         code = code.reshape(*x.shape[:-1], width)
         payload = code[..., ::2] | (code[..., 1::2] << 4)
-        scales = torch.where(amax == 0, 0., scale).to(torch.float8_e4m3fn).view(torch.uint8)
+        scales = torch.where(pos, scale, 0.).to(torch.float8_e4m3fn).view(torch.uint8)
         payload = torch.where((amax == 0).repeat_interleave(block // 2, -1), 0, payload)
     else:
-        scale = torch.exp2(torch.ceil(torch.log2(amax.double() / 448)).clamp(-127, 127)).float()
-        payload = (groups / scale[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8).reshape_as(x)
+        pos = amax > 0
+        exp = torch.ceil(torch.log2(amax.double() / 448)).clamp(-127, 127)
+        # fp8_scale() extracts the raw IEEE exponent for +Inf (255 - 135 = 120).
+        exp = torch.where(torch.isinf(amax), torch.tensor(120.0, dtype=torch.float64), exp)
+        scale = torch.where(pos, torch.exp2(exp).float(), 1.0)
+        scaled = groups / scale[..., None]
+        q = scaled.clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
+        # cvt.rn.satfinite.e4m3x2.f32 canonicalizes every NaN (including -NaN) to 0x7F.
+        q = torch.where(torch.isnan(scaled), torch.tensor(0x7F, dtype=torch.uint8), q)
+        payload = q.reshape_as(x)
         payload = torch.where((amax == 0).repeat_interleave(block, -1), 0, payload)
-        scales = (torch.log2(scale.double()) + 127).byte()
+        scales = torch.where(pos, exp + 127, 0.0).byte()
     return torch.cat((payload, scales), -1)
 
 
@@ -687,26 +718,45 @@ def test_ergo_partial_to_combine(ranks, rows, format):
 
 @pytest.mark.parametrize("format", ("nvfp4r", "i8", "i8r"))
 def test_ergo_reply_offsets_past_2gib(format):
-    """Int64 addressing: a writer source row and a combine output row whose byte offsets exceed 2^31."""
+    """Int64 addressing: writer source row, writer output row, and combine output row past 2^31 bytes."""
     require_b12x()
     from b12x.integration.cuteafd.ergo_exl3_rank import compile_ergo_exl3_partial_aot
     from b12x.integration.cuteafd.ergo_tp import compile_ergo_tp_combine_aot
     gen = torch.Generator().manual_seed(2 ** 31 % 977)
     topk, width = 8, 8192
     writer = compile_ergo_exl3_partial_aot(format=format)
+    stride = writer.geometry["row_bytes"]
     empty = torch.empty(1, device="cuda")
-    # Source row 8193 starts at (8193 * 8) * 8192 * 4 bytes > 2^31.
+    # 1. Writer source row 8193 starts at (8193 * 8) * 8192 * 4 bytes > 2^31.
     far = 8193
     source = torch.empty(far + 1, topk, width, device="cuda")
     part = randn(1, topk, width, generator=gen)
     source[far] = part[0].cuda()
-    reply = torch.empty(1, topk, writer.geometry["row_bytes"], dtype=torch.uint8, device="cuda")
+    reply = torch.empty(1, topk, stride, dtype=torch.uint8, device="cuda")
     rowmap = torch.tensor([far], dtype=torch.int32, device="cuda").view(torch.uint32)
     writer.launch(source, empty, empty, empty, rowmap, reply, scalars=[1, far + 1, 0, 0])
     torch.cuda.synchronize()
     assert torch.equal(reply.cpu(), _encode(part, format))
     del source
-    # Output row 131073 starts at 131073 * 8192 * 2 bytes > 2^31.
+    torch.cuda.empty_cache()
+    # 2. Writer output row where pair * stride > 2^31 bytes (all 8 routes of final region row past 2 GiB).
+    far_region = (2 ** 31) // (topk * stride) + 4
+    assert far_region * topk * stride > 2 ** 31
+    small_src = randn(2, topk, width, generator=gen)
+    out_far = torch.empty(far_region + 1, topk, stride, dtype=torch.uint8, device="cuda")
+    for idx in (0, 1, far_region - 1, far_region):
+        out_far[idx].fill_(0xA5)
+    far_map = torch.full((far_region + 1,), 0xFFFFFFFF, dtype=torch.uint32, device="cuda")
+    far_map[0] = 0
+    far_map[far_region] = 1
+    writer.launch(small_src.cuda(), empty, empty, empty, far_map, out_far, scalars=[far_region + 1, 2, 0, 0])
+    torch.cuda.synchronize()
+    assert torch.equal(out_far[0].cpu(), _encode(small_src[0], format))
+    assert torch.equal(out_far[far_region].cpu(), _encode(small_src[1], format))
+    assert (out_far[1] == 0xA5).all() and (out_far[far_region - 1] == 0xA5).all()
+    del out_far, far_map
+    torch.cuda.empty_cache()
+    # 3. Combine output row 131073 starts at 131073 * 8192 * 2 bytes > 2^31.
     far = 131073
     reader = compile_ergo_tp_combine_aot(format=format)
     ids = torch.zeros(far + 1, topk, dtype=torch.int64)
@@ -725,67 +775,165 @@ def test_ergo_reply_offsets_past_2gib(format):
     assert torch.isnan(out[:far]).all()
 
 
-@pytest.mark.parametrize(
-    "format,width",
-    (
-        ("bf16", 128),
-        ("bf16", 384),
-        ("nvfp4", 256),
-        ("nvfp4", 2048),
-        ("fp8", 1536),
-        ("fp8", 2048),
-        ("i8", 3072),
-        ("i8", 8192),
-        ("i8r", 3072),
-        ("i8r", 8192),
-        ("nvfp4r", 3072),
-        ("nvfp4r", 10240),
-    ),
-)
-def test_partial_codec_edge_widths_and_sentinels(format, width):
-    """Verify every tile-width / SMEM-staging branch, 0xFFFFFFFF/OOB sentinels, and row-count invariance."""
-    require_b12x()
-    from b12x.moe._shared.kernels.w4a16.expert_partial import compile_expert_partial_aot
-    torch.set_flush_denormal(False)
-    gen = torch.Generator().manual_seed(5740 + width)
-    rows, topk = 5, 8
-    x = randn(rows, topk, width, generator=gen)
+def _fill_nonfinite_and_edge_routes(x: torch.Tensor, gen: torch.Generator) -> None:
+    """Populate row 0's 8 routes with +-0.0, subnormals, NaN payloads, +-Inf, +-FLT_MAX, and ties (width >= 128)."""
+    flt_max = float(torch.finfo(torch.float32).max)
+    qnan_pos = torch.tensor(0x7FC00000, dtype=torch.uint32).view(torch.float32)
+    qnan_neg = torch.tensor(0xFFC00000, dtype=torch.uint32).view(torch.float32)
+    qnan_pay = torch.tensor(0x7FC12345, dtype=torch.uint32).view(torch.float32)
+    snan_pay = torch.tensor(0x7F812345, dtype=torch.uint32).view(torch.float32)
+    width = x.shape[-1]
     x[0, 0] = -0.0
     x[0, 1] = 0.0
-    if format in ("i8", "i8r"):
-        x[0, 2] = randn(width, generator=gen) * 1e-6
-        x[0, 3, 0], x[0, 3, 64], x[0, 3, 128] = float("nan"), float("inf"), -float("inf")
-        x[0, 4, :64] = torch.arange(64, dtype=torch.float32) - 31.5
-    expect = _encode(x, format).view(torch.uint8)
-    prog = compile_expert_partial_aot(width=width, topk=topk, format=format, rotated=False)
-    dtype = torch.bfloat16 if format == "bf16" else torch.uint8
-    cols = width if format == "bf16" else prog.geometry["row_bytes"]
-    empty = torch.empty(1, device="cuda")
-    data = x.cuda()
-    rowmap = torch.arange(rows, dtype=torch.int32, device="cuda").view(torch.uint32)
-    out = torch.empty(rows, topk, cols, dtype=dtype, device="cuda")
-    out.view(torch.uint8).fill_(0xA5)
-    prog.launch(data, empty, empty, empty, rowmap, out, scalars=[rows, rows, 0, 0])
-    torch.cuda.synchronize()
-    got = out.cpu().view(torch.uint8)
-    assert torch.equal(got, expect)
-    # 0xFFFFFFFF sentinel and OOB row >= rows leave their slots untouched.
-    sent_map = torch.tensor([0, -1, 2, rows, rows - 1], dtype=torch.int32, device="cuda").view(torch.uint32)
-    out_sent = torch.empty_like(out)
-    out_sent.view(torch.uint8).fill_(0x55)
-    prog.launch(data, empty, empty, empty, sent_map, out_sent, scalars=[rows, rows, 0, 0])
-    torch.cuda.synchronize()
-    got_sent = out_sent.cpu().view(torch.uint8)
-    assert torch.equal(got_sent[0], got[0])
-    assert (got_sent[1] == 0x55).all()
-    assert torch.equal(got_sent[2], got[2])
-    assert (got_sent[3] == 0x55).all()
-    assert torch.equal(got_sent[4], got[rows - 1])
-    # Single-row launch matches the full-batch output byte-for-byte.
-    one = torch.empty(1, topk, cols, dtype=dtype, device="cuda")
-    prog.launch(data, empty, empty, empty, rowmap[rows - 1:rows], one, scalars=[1, rows, 0, 0])
-    torch.cuda.synchronize()
-    assert torch.equal(one.cpu().view(torch.uint8), got[rows - 1:rows])
+    x[0, 2] = randn(width, generator=gen) * 1e-6
+    x[0, 2, :64] = torch.arange(64, dtype=torch.float32) - 31.5
+    # NaN lanes: mixed with finite, mixed NaN payloads, all-NaN block, and NaN+0-only block.
+    x[0, 3, 0] = qnan_pos
+    x[0, 3, 16] = qnan_neg
+    x[0, 3, 32] = qnan_pay
+    x[0, 3, 48] = snan_pay
+    x[0, 3, 64:96] = qnan_pos
+    x[0, 3, 96:128] = 0.0
+    x[0, 3, 97] = qnan_pos
+    # +-Inf lanes (mixed with finite, all-+Inf, all--Inf, and NaN+Inf+0 block).
+    x[0, 4, 0] = float("inf")
+    x[0, 4, 1] = -float("inf")
+    x[0, 4, 32:64] = float("inf")
+    x[0, 4, 64:96] = -float("inf")
+    x[0, 4, 96:128] = 0.0
+    x[0, 4, 97] = qnan_pos
+    x[0, 4, 98] = float("inf")
+    # +-FLT_MAX lanes (mixed with finite, all-+FLT_MAX, all--FLT_MAX).
+    x[0, 5, 0] = flt_max
+    x[0, 5, 1] = -flt_max
+    x[0, 5, 32:64] = flt_max
+    x[0, 5, 64:96] = -flt_max
+    # All-NaN row covering positive/negative quiet NaN, payload NaN, and signaling NaN.
+    x[0, 6, :] = qnan_pos
+    x[0, 6, 1::4] = qnan_neg
+    x[0, 6, 2::4] = qnan_pay
+    x[0, 6, 3::4] = snan_pay
+    # Subnormal / zero-adjacent block beside normal values.
+    x[0, 7, :32] = 2.0 ** -140
+    x[0, 7, 32:64] = -(2.0 ** -126)
+    x[0, 7, 64:96] = 0.0
+
+
+@pytest.mark.parametrize("format", CODECS)
+def test_partial_codec_nonfinite_matches_partial_writer(format):
+    """ExpertPartial must be 100% bit-identical to legacy PartialWriter.store on NaN payloads, +-Inf, +-FLT_MAX, +-0.0."""
+    require_b12x()
+    from b12x.moe._shared.kernels.w4a16.expert_partial import compile_expert_partial_aot
+    from ._partial_writer_oracle import compile_partial_writer_oracle_aot
+    with _no_flush_denormal():
+        width, rows, topk = 1024, 2, 8
+        gen = torch.Generator().manual_seed(1790 + len(format))
+        x = randn(rows, topk, width, generator=gen)
+        _fill_nonfinite_and_edge_routes(x, gen)
+        prog = compile_expert_partial_aot(width=width, topk=topk, format=format, rotated=False)
+        ref = compile_partial_writer_oracle_aot(width=width, topk=topk, format=format)
+        dtype = torch.bfloat16 if format == "bf16" else torch.uint8
+        cols = width if format == "bf16" else prog.geometry["row_bytes"]
+        data = x.cuda()
+        empty = torch.empty(1, device="cuda")
+        rowmap = torch.arange(rows, dtype=torch.int32, device="cuda").view(torch.uint32)
+        got = torch.empty(rows, topk, cols, dtype=dtype, device="cuda")
+        want_gpu = torch.empty_like(got)
+        got.view(torch.uint8).fill_(0xA5)
+        want_gpu.view(torch.uint8).fill_(0x5A)
+        prog.launch(data, empty, empty, empty, rowmap, got, scalars=[rows, rows, 0, 0])
+        ref.launch(data, want_gpu, scalars=[rows])
+        torch.cuda.synchronize()
+        got_u8 = got.cpu().view(torch.uint8)
+        want_u8 = want_gpu.cpu().view(torch.uint8)
+        assert torch.equal(got_u8, want_u8), f"{format}: ExpertPartial diverged from PartialWriter.store"
+        assert torch.equal(got_u8, _encode(x, format).view(torch.uint8)), f"{format}: diverged from CPU _encode"
+        # Host-side Int32 grid.x overflow guard rejects region_rows * topk * grid_z >= 2^31 fail-closed.
+        with pytest.raises(ValueError, match="grid.x overflow"):
+            prog.launch(data, empty, empty, empty, rowmap, got, scalars=[0x7FFF_FFFF, rows, 0, 0])
+
+
+EDGE_WIDTH_CASES = (
+    # bf16: gcd=1 (128, 384, 640, 1152), gcd=2 (256), gcd=4 (512), gcd=8 (1024, 8192)
+    ("bf16", 128),
+    ("bf16", 256),
+    ("bf16", 384),
+    ("bf16", 512),
+    ("bf16", 640),
+    ("bf16", 1024),
+    ("bf16", 1152),
+    ("bf16", 8192),
+    # nvfp4: gcd=2 (256, 768), gcd=4 (512), gcd=8 slabs=1 (1024, 3072), gcd=8 slabs=2 (2048)
+    ("nvfp4", 256),
+    ("nvfp4", 512),
+    ("nvfp4", 768),
+    ("nvfp4", 1024),
+    ("nvfp4", 2048),
+    ("nvfp4", 3072),
+    # fp8: gcd=4 (512, 1536), gcd=8 slabs=1 (1024, 3072), gcd=8 slabs=2 (2048)
+    ("fp8", 512),
+    ("fp8", 1024),
+    ("fp8", 1536),
+    ("fp8", 2048),
+    ("fp8", 3072),
+    # i8 / i8r: gcd=8 slabs=1 (1024, 3072) and slabs=2 (2048, 8192)
+    ("i8", 1024),
+    ("i8", 2048),
+    ("i8", 3072),
+    ("i8", 8192),
+    ("i8r", 1024),
+    ("i8r", 2048),
+    ("i8r", 3072),
+    ("i8r", 8192),
+    # nvfp4r: full_smem (<256 v4: 1024, 3072; ==256 v4: 8192) and streaming >8192 (9216, 10240)
+    ("nvfp4r", 1024),
+    ("nvfp4r", 3072),
+    ("nvfp4r", 8192),
+    ("nvfp4r", 9216),
+    ("nvfp4r", 10240),
+)
+
+
+@pytest.mark.parametrize("format,width", EDGE_WIDTH_CASES)
+def test_partial_codec_edge_widths_and_sentinels(format, width):
+    """Verify every tile-width / SMEM-staging branch, NaN/+-Inf/+-FLT_MAX, 0xFFFFFFFF/OOB sentinels, and row invariance."""
+    require_b12x()
+    from b12x.moe._shared.kernels.w4a16.expert_partial import compile_expert_partial_aot
+    with _no_flush_denormal():
+        gen = torch.Generator().manual_seed(5740 + width)
+        rows, topk = 5, 8
+        x = randn(rows, topk, width, generator=gen)
+        _fill_nonfinite_and_edge_routes(x, gen)
+        expect = _encode(x, format).view(torch.uint8)
+        prog = compile_expert_partial_aot(width=width, topk=topk, format=format, rotated=False)
+        dtype = torch.bfloat16 if format == "bf16" else torch.uint8
+        cols = width if format == "bf16" else prog.geometry["row_bytes"]
+        empty = torch.empty(1, device="cuda")
+        data = x.cuda()
+        rowmap = torch.arange(rows, dtype=torch.int32, device="cuda").view(torch.uint32)
+        out = torch.empty(rows, topk, cols, dtype=dtype, device="cuda")
+        out.view(torch.uint8).fill_(0xA5)
+        prog.launch(data, empty, empty, empty, rowmap, out, scalars=[rows, rows, 0, 0])
+        torch.cuda.synchronize()
+        got = out.cpu().view(torch.uint8)
+        assert torch.equal(got, expect)
+        # 0xFFFFFFFF sentinel and OOB row >= rows leave their slots untouched.
+        sent_map = torch.tensor([0, -1, 2, rows, rows - 1], dtype=torch.int32, device="cuda").view(torch.uint32)
+        out_sent = torch.empty_like(out)
+        out_sent.view(torch.uint8).fill_(0x55)
+        prog.launch(data, empty, empty, empty, sent_map, out_sent, scalars=[rows, rows, 0, 0])
+        torch.cuda.synchronize()
+        got_sent = out_sent.cpu().view(torch.uint8)
+        assert torch.equal(got_sent[0], got[0])
+        assert (got_sent[1] == 0x55).all()
+        assert torch.equal(got_sent[2], got[2])
+        assert (got_sent[3] == 0x55).all()
+        assert torch.equal(got_sent[4], got[rows - 1])
+        # Single-row launch matches the full-batch output byte-for-byte.
+        one = torch.empty(1, topk, cols, dtype=dtype, device="cuda")
+        prog.launch(data, empty, empty, empty, rowmap[rows - 1:rows], one, scalars=[1, rows, 0, 0])
+        torch.cuda.synchronize()
+        assert torch.equal(one.cpu().view(torch.uint8), got[rows - 1:rows])
 
 
 def test_ergo_reply_timing():

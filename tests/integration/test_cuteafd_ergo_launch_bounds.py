@@ -72,3 +72,58 @@ def test_ergo_tp_combine_accepts_hidden_8192(fmt, expected_passes):
 def test_ergo_tp_combine_rejects_unsupported_hidden_width(bad_width, fmt):
     with pytest.raises(ValueError, match="8192"):
         ergo_tp.ErgoTpCombine(bad_width, 8, fmt)
+
+
+@pytest.mark.parametrize("fmt,width,topk", [("i8", 8192, 8), ("nvfp4r", 8192, 8), ("bf16", 128, 8)])
+def test_expert_partial_grid_x_launch_bounds(monkeypatch, fmt, width, topk):
+    from cutlass.cutlass_dsl import cutlass_ast_decorators
+    from b12x.moe._shared.kernels.w4a16 import expert_partial
+
+    op = expert_partial.ExpertPartial(width, topk, fmt, rotated=False)
+    monkeypatch.setattr(expert_partial, "Int32", int)
+    monkeypatch.setattr(expert_partial, "const_expr", bool)
+    # If ExpertPartial.__call__ was already compiled in this process, CuTe rewrote its `if` via if_executor.
+    monkeypatch.setattr(
+        cutlass_ast_decorators,
+        "if_executor",
+        lambda pred, then_block, else_block=None, write_args=(), *_a, **_kw: (
+            then_block(*write_args) if pred else (else_block(*write_args) if else_block is not None else None)
+        ),
+    )
+    kernel = Mock()
+    monkeypatch.setattr(op, "row_kernel" if fmt == "nvfp4r" else "slab_kernel", kernel)
+    monkeypatch.setattr(op, "_row_storage" if fmt == "nvfp4r" else "_slab_storage", Mock(return_value="S"))
+    max_rows = 0x7FFF_FFFF // (topk * op.grid_z)
+    assert op.max_region_rows == max_rows
+    for region_rows, should_launch in ((-1, False), (0, False), (1, True), (max_rows, True), (max_rows + 1, False)):
+        kernel.reset_mock()
+        unwrap(type(op).__call__)(op, *([None] * 6), region_rows, 1024, 0, 0, None)
+        assert kernel.call_count == int(should_launch)
+        if should_launch:
+            grid_x = region_rows * topk * op.grid_z
+            assert 0 < grid_x < (1 << 31)
+            kernel.return_value.launch.assert_called_with(
+                grid=(grid_x, 1, 1), block=(256 if fmt == "nvfp4r" else op.threads, 1, 1), stream=None,
+            )
+
+
+@pytest.mark.parametrize("fmt", ["i8", "nvfp4r"])
+def test_expert_partial_validate_scalars_rejects_grid_overflow(monkeypatch, fmt):
+    from b12x.moe._shared.kernels.w4a16 import expert_partial
+
+    captured = {}
+
+    def _fake_compile(op, **kwargs):
+        captured["op"] = op
+        captured["validate_scalars"] = kwargs.get("validate_scalars")
+        return kwargs
+
+    monkeypatch.setattr(expert_partial, "compile_program", _fake_compile)
+    expert_partial.compile_expert_partial_aot(width=8192, topk=8, format=fmt, rotated=False)
+    validate = captured["validate_scalars"]
+    max_rows = captured["op"].max_region_rows
+    assert validate is not None
+    validate((0, 0, 0, 0))
+    validate((max_rows, max_rows, 0, 0))
+    with pytest.raises(ValueError, match="grid.x overflow"):
+        validate((max_rows + 1, max_rows + 1, 0, 0))

@@ -297,43 +297,47 @@ def _quantize_quad_i8(v0: Float32, v1: Float32, v2: Float32, v3: Float32,
 @cute.jit
 def _quantize_quad_fp8(v0: Float32, v1: Float32, v2: Float32, v3: Float32):
     """Quantize one lane's 4 columns of a 32-column FP8 group to packed u8x4 and UE8M0 scale byte."""
-    amax = cutlass.max(
-        cutlass.max(cute.math.abs(v0), cute.math.abs(v1)),
-        cutlass.max(cute.math.abs(v2), cute.math.abs(v3)),
-    )
+    amax = Float32(0.0)
+    amax = cutlass.max(amax, cute.math.abs(v0))
+    amax = cutlass.max(amax, cute.math.abs(v1))
+    amax = cutlass.max(amax, cute.math.abs(v2))
+    amax = cutlass.max(amax, cute.math.abs(v3))
     for shift in cutlass.range_constexpr(3):
         amax = cutlass.max(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << shift))
     scale, code = Float32(1.0), Uint32(0)
-    packed = Uint32(0)
     if amax > Float32(0.0):
         scale, code = fp8_scale(amax)
-        q0 = cvt_f32_to_e4m3(div_rn_f32(v0, scale))
-        q1 = cvt_f32_to_e4m3(div_rn_f32(v1, scale))
-        q2 = cvt_f32_to_e4m3(div_rn_f32(v2, scale))
-        q3 = cvt_f32_to_e4m3(div_rn_f32(v3, scale))
-        packed = q0 | (q1 << Uint32(8)) | (q2 << Uint32(16)) | (q3 << Uint32(24))
+    q0 = cvt_f32_to_e4m3(div_rn_f32(v0, scale))
+    q1 = cvt_f32_to_e4m3(div_rn_f32(v1, scale))
+    q2 = cvt_f32_to_e4m3(div_rn_f32(v2, scale))
+    q3 = cvt_f32_to_e4m3(div_rn_f32(v3, scale))
+    packed = q0 | (q1 << Uint32(8)) | (q2 << Uint32(16)) | (q3 << Uint32(24))
+    if amax == Float32(0.0):
+        packed = Uint32(0)
     return packed, code
 
 
 @cute.jit
 def _quantize_quad_nvfp4(v0: Float32, v1: Float32, v2: Float32, v3: Float32):
     """Quantize one lane's 4 columns of a 16-column NVFP4 group to packed u8x2 (in u32) and E4M3 scale byte."""
-    amax = cutlass.max(
-        cutlass.max(cute.math.abs(v0), cute.math.abs(v1)),
-        cutlass.max(cute.math.abs(v2), cute.math.abs(v3)),
-    )
+    amax = Float32(0.0)
+    amax = cutlass.max(amax, cute.math.abs(v0))
+    amax = cutlass.max(amax, cute.math.abs(v1))
+    amax = cutlass.max(amax, cute.math.abs(v2))
+    amax = cutlass.max(amax, cute.math.abs(v3))
     for shift in cutlass.range_constexpr(2):
         amax = cutlass.max(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << shift))
     scale, code = Float32(1.0), Uint32(0)
-    packed16 = Uint32(0)
     if amax > Float32(0.0):
         code = cvt_f32_to_e4m3(div_rn_f32(amax, Float32(6.0)))
         scale = cvt_e4m3_to_f32_via_f16(code)
         if scale < Float32(2.0 ** -9):
             scale, code = Float32(2.0 ** -9), Uint32(1)
-        b0 = _fp4_pair(div_rn_f32(v0, scale), div_rn_f32(v1, scale))
-        b1 = _fp4_pair(div_rn_f32(v2, scale), div_rn_f32(v3, scale))
-        packed16 = (b0 & Uint32(0xFF)) | ((b1 & Uint32(0xFF)) << Uint32(8))
+    b0 = _fp4_pair(div_rn_f32(v0, scale), div_rn_f32(v1, scale))
+    b1 = _fp4_pair(div_rn_f32(v2, scale), div_rn_f32(v3, scale))
+    packed16 = (b0 & Uint32(0xFF)) | ((b1 & Uint32(0xFF)) << Uint32(8))
+    if amax == Float32(0.0):
+        packed16 = Uint32(0)
     return packed16, code
 
 
@@ -364,6 +368,8 @@ class ExpertPartial(PartialWriter):
             self.grid_z = width // (self.slabs_per_cta * self.slab_cols)
             self.nvfp4r_full_smem = False
         self.tile_cols = self.slabs_per_cta * self.slab_cols
+        self.blocks_per_region = self.topk * self.grid_z
+        self.max_region_rows = 0x7FFF_FFFF // self.blocks_per_region
 
     def _slab_storage(self):
         if self.format in INTEGER_FORMATS:
@@ -412,7 +418,7 @@ class ExpertPartial(PartialWriter):
                  expert_map: cute.Pointer, row_map: cute.Pointer, out: cute.Pointer,
                  region_rows: Int32, rows: Int32, local_experts: Int32, experts: Int32,
                  stream: cuda.CUstream):
-        if region_rows > Int32(0):
+        if region_rows > Int32(0) and region_rows <= Int32(self.max_region_rows):
             if const_expr(self.format == "nvfp4r"):
                 self.row_kernel(
                     fc2, svh, ids, expert_map, row_map, out,
@@ -644,13 +650,10 @@ class ExpertPartial(PartialWriter):
                 values[4 * i + 1] = v1
                 values[4 * i + 2] = v2
                 values[4 * i + 3] = v3
-                amax = cutlass.max(
-                    amax,
-                    cutlass.max(
-                        cutlass.max(cute.math.abs(v0), cute.math.abs(v1)),
-                        cutlass.max(cute.math.abs(v2), cute.math.abs(v3)),
-                    ),
-                )
+                amax = cutlass.max(amax, cute.math.abs(v0))
+                amax = cutlass.max(amax, cute.math.abs(v1))
+                amax = cutlass.max(amax, cute.math.abs(v2))
+                amax = cutlass.max(amax, cute.math.abs(v3))
             for shift in cutlass.range_constexpr(5):
                 amax = cutlass.max(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << shift))
             if lane == Int32(0):
@@ -723,7 +726,17 @@ def compile_expert_partial_aot(*, width=4096, topk=8, format, rotated=True):
     stride = partial_row_bytes(width, format)
     if topk <= 0:
         raise ValueError("expert partials require positive topk")
-    return compile_program(ExpertPartial(width, topk, format, rotated), name=f"expert_partial_{format}",
+    op = ExpertPartial(width, topk, format, rotated)
+
+    def _validate_scalars(scalars):
+        region_rows = int(scalars[0])
+        if region_rows > op.max_region_rows:
+            raise ValueError(
+                f"expert_partial_{format}: grid.x overflow "
+                f"(region_rows={region_rows} * topk={topk} * grid_z={op.grid_z} >= 2^31)"
+            )
+
+    return compile_program(op, name=f"expert_partial_{format}",
         operands=(Operand("fc2", torch.float16 if rotated else torch.float32, f"[rows,{topk},{width}]"),
                   Operand("svh", torch.float16, f"[local_experts,{width}]"),
                   Operand("ids", torch.int32, f"[rows,{topk}]", align=4),
@@ -733,4 +746,5 @@ def compile_expert_partial_aot(*, width=4096, topk=8, format, rotated=True):
                           f"[region_rows,{topk},{width if format == 'bf16' else stride}]", "out")),
         scalars=tuple(Scalar(n) for n in ("region_rows", "rows", "local_experts", "experts")),
         key=(width, topk, format, rotated),
-        geometry=dict(width=width, topk=topk, format=format, rotated=rotated, row_bytes=stride))
+        geometry=dict(width=width, topk=topk, format=format, rotated=rotated, row_bytes=stride),
+        validate_scalars=_validate_scalars)
