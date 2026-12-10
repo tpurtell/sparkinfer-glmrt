@@ -60,7 +60,7 @@ def test_shared_reply_imports_canonical_tp_scale_helper():
     assert ergo_mxfp4._ue8m0_scale is _tp_partials._ue8m0_scale
 
 
-@pytest.mark.parametrize("fmt,expected_passes", [("bf16", 4), ("fp8", 2), ("nvfp4", 1)])
+@pytest.mark.parametrize("fmt,expected_passes", [("bf16", 4), ("fp8", 2), ("nvfp4", 1), ("nvfp4r", 1), ("i8", 4), ("i8r", 4)])
 def test_ergo_tp_combine_accepts_hidden_8192(fmt, expected_passes):
     op = ergo_tp.ErgoTpCombine(8192, 8, fmt)
     assert op.width == 8192
@@ -68,7 +68,7 @@ def test_ergo_tp_combine_accepts_hidden_8192(fmt, expected_passes):
 
 
 @pytest.mark.parametrize("bad_width", [128, 4096, 16384])
-@pytest.mark.parametrize("fmt", ["bf16", "fp8", "nvfp4"])
+@pytest.mark.parametrize("fmt", ["bf16", "fp8", "nvfp4", "nvfp4r", "i8", "i8r"])
 def test_ergo_tp_combine_rejects_unsupported_hidden_width(bad_width, fmt):
     with pytest.raises(ValueError, match="8192"):
         ergo_tp.ErgoTpCombine(bad_width, 8, fmt)

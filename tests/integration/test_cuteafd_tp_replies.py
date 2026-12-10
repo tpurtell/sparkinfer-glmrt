@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 from ..conftest import require_b12x
-from .._reference.host_stable import randn
+from .._reference.host_stable import randn, sqrt_rn
 from .test_cuteafd_muse import _canonical_norm
 
 ROWS = (1, 8, 16, 64, 65, 80, 2752, 4096)
@@ -110,6 +110,37 @@ def _decode(data, format, width):
     # ARM host Torch may flush an F32 subnormal scale before multiplying it;
     # widen the exact dyadic multiply, then round once to the F32 contract.
     return (values.reshape(*values.shape[:-1], width // 32, 32) * scales[..., None]).reshape_as(values).float()
+
+
+
+def _routed_reference(parts, scale, ids, gamma, rotated=False):
+    """The Ergo TP combine (ergo_tp.ErgoTpCombine) in its operation order, from decoded rank parts."""
+    value = parts[0]
+    for rank in parts[1:]:
+        value = value + rank
+    if rotated:  # "i8r": the ranks are summed in the rotated basis.
+        value = _rotation(value, inverse=True)
+    value = value.bfloat16().float()
+    # The shipping kernel assigns cols tid + 256*i to each thread.
+    lanes = value.square().unflatten(-1, (-1, 8, 32))
+    total = lanes[..., 0, :, :].clone()
+    for slab in range(1, lanes.shape[-3]):
+        total = total + lanes[..., slab, :, :]
+    for bit in range(5):
+        total = total + total[..., torch.arange(32) ^ (1 << bit)]
+    squares = total[..., 0, 0]
+    for warp in range(1, 8):
+        squares = squares + total[..., warp, 0]
+    # sqrt_rn: the kernel's sqrt.rn.f32. Host Torch sqrt is not correctly rounded on every
+    # CPU build (one F32 ulp on 4 of 16 checkpoint rows under AVX512), which can flip a
+    # BF16 tie downstream.
+    inv = 1.0 / sqrt_rn(squares / 8192 + 1e-12)
+    normed = ((value * inv[..., None]) * scale[ids]).bfloat16().float()
+    weighted = normed * gamma[..., None]
+    routed = weighted[:, 0]
+    for route in range(1, ids.shape[1]):
+        routed = routed + weighted[:, route]
+    return routed.bfloat16()
 
 
 def _combine(partials, weights, norm):
@@ -327,6 +358,15 @@ def test_partial_codec(rows, format):
     if format == "fp8":
         for route, value in enumerate((448., 449., 1.75, 2.0**-140, 2.0**-126, 2.0**120), 2):
             x[0, route] = value
+    if format in ("i8", "i8r") and rows > 0:
+        # FP16-subnormal group scales (span / 255 < 2^-14), the clamped FP16 maximum
+        # (span / 255 > 65504: codes saturate) and non-finite input, which the writer
+        # sanitizes after the "i8r" rotation has spread it over its 128-column block.
+        x[0, 3] = randn(width, generator=gen) * 1e-6
+        x[0, 3, 64:128] = torch.linspace(-3e-8, 3e-8, 64)
+        x[0, 4] = randn(width, generator=gen) * 1e9
+        x[0, 4, 128:192] = 65504.0 * 255
+        x[0, 5, 7], x[0, 5, 300], x[0, 5, 700] = float("nan"), float("inf"), -float("inf")
     if format == "nvfp4r":
         torch.set_flush_denormal(False)
         edges = _scale_edges(width)
@@ -581,6 +621,110 @@ def test_combine_disjoint_rank_regions_and_table_replay(ranks, format):
         assert (buffer[offset + size:] == 7).all()
 
 
+
+ERGO_REPLY_CASES = ((1, 1), (2, 64), (6, 65), (6, 129))
+
+
+@pytest.mark.parametrize("format", CODECS)
+@pytest.mark.parametrize("ranks,rows", ERGO_REPLY_CASES)
+def test_ergo_partial_to_combine(ranks, rows, format):
+    """Checkpoint-free Ergo reply path: the Spark writer (ergo_exl3 partial) is byte-exact to the
+    CPU codec, and the coordinator combine (ergo_tp) is bit-exact to _routed_reference over
+    those records, with masked expert slots and a CUDA graph replay on new replies."""
+    require_b12x()
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.integration.cuteafd.ergo_exl3_rank import compile_ergo_exl3_partial_aot
+    from b12x.integration.cuteafd.ergo_tp import compile_ergo_tp_combine_aot
+    gen = torch.Generator().manual_seed(1731 + 100 * ranks + rows)
+    topk, width = 8, 8192
+    writer = compile_ergo_exl3_partial_aot(format=format)
+    reader = compile_ergo_tp_combine_aot(format=format)
+    record = width if format == "bf16" else writer.geometry["row_bytes"]
+    dtype = torch.bfloat16 if format == "bf16" else torch.uint8
+    empty = torch.empty(1, device="cuda")
+    rowmap = torch.arange(rows, dtype=torch.int32, device="cuda").view(torch.uint32)
+    replies = [torch.empty(rows, topk, record, dtype=dtype, device="cuda") for _ in range(ranks)]
+    table = _rank_regions(replies)
+
+    def write():
+        # Routes span 2^0..2^-21 so row and group scales differ across records.
+        parts = randn(ranks, rows, topk, width, generator=gen) * torch.exp2(-3.0 * torch.arange(topk))[:, None]
+        for part, reply in zip(parts, replies):
+            reply.view(torch.uint8).fill_(0xA5)
+            writer.launch(part.cuda(), empty, empty, empty, rowmap, reply, scalars=[rows, rows, 0, 0])
+        torch.cuda.synchronize()
+        for part, reply in zip(parts, replies):
+            assert torch.equal(reply.cpu().view(torch.uint8), _encode(part, format).view(torch.uint8))
+        return [_decode(reply.cpu(), format, width) for reply in replies]
+
+    ids = torch.randint(0, 256, (rows, topk), generator=gen)
+    ids[0, 0] = -1
+    ids[-1, -1] = 256
+    valid = (ids >= 0) & (ids < 256)
+    weights = torch.rand(rows, topk, generator=gen) + 0.1
+    scale = 0.5 + torch.rand(256, width, generator=gen)
+    operands = (ids.to(torch.int32).view(torch.uint32).cuda(), weights.cuda(), scale.cuda())
+
+    def expected(decoded):
+        return _routed_reference(decoded, scale, ids.clamp(0, 255), torch.where(valid, weights, 0.0),
+                                 rotated=format == "i8r")
+
+    out = torch.full((rows, width), float("nan"), dtype=torch.bfloat16, device="cuda")
+    first = expected(write())
+    reader.launch(table, rowmap, *operands, out, scalars=[ranks, rows, rows])
+    torch.cuda.synchronize()
+    assert torch.equal(out.cpu(), first)
+    with kernel_resolution_guard("Rank region contents change between replays"):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            reader.launch(table, rowmap, *operands, out, scalars=[ranks, rows, rows])
+        second = expected(write())
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+    assert torch.equal(out.cpu(), second) and not torch.equal(first, second)
+
+
+@pytest.mark.parametrize("format", ("nvfp4r", "i8", "i8r"))
+def test_ergo_reply_offsets_past_2gib(format):
+    """Int64 addressing: a writer source row and a combine output row whose byte offsets exceed 2^31."""
+    require_b12x()
+    from b12x.integration.cuteafd.ergo_exl3_rank import compile_ergo_exl3_partial_aot
+    from b12x.integration.cuteafd.ergo_tp import compile_ergo_tp_combine_aot
+    gen = torch.Generator().manual_seed(2 ** 31 % 977)
+    topk, width = 8, 8192
+    writer = compile_ergo_exl3_partial_aot(format=format)
+    empty = torch.empty(1, device="cuda")
+    # Source row 8193 starts at (8193 * 8) * 8192 * 4 bytes > 2^31.
+    far = 8193
+    source = torch.empty(far + 1, topk, width, device="cuda")
+    part = randn(1, topk, width, generator=gen)
+    source[far] = part[0].cuda()
+    reply = torch.empty(1, topk, writer.geometry["row_bytes"], dtype=torch.uint8, device="cuda")
+    rowmap = torch.tensor([far], dtype=torch.int32, device="cuda").view(torch.uint32)
+    writer.launch(source, empty, empty, empty, rowmap, reply, scalars=[1, far + 1, 0, 0])
+    torch.cuda.synchronize()
+    assert torch.equal(reply.cpu(), _encode(part, format))
+    del source
+    # Output row 131073 starts at 131073 * 8192 * 2 bytes > 2^31.
+    far = 131073
+    reader = compile_ergo_tp_combine_aot(format=format)
+    ids = torch.zeros(far + 1, topk, dtype=torch.int64)
+    ids[far] = torch.randint(0, 256, (topk,), generator=gen)
+    weights = torch.zeros(far + 1, topk)
+    weights[far] = torch.rand(topk, generator=gen) + 0.1
+    scale = 0.5 + torch.rand(256, width, generator=gen)
+    out = torch.full((far + 1, width), float("nan"), dtype=torch.bfloat16, device="cuda")
+    rowmap = torch.tensor([far], dtype=torch.int32, device="cuda").view(torch.uint32)
+    reader.launch(_rank_regions([reply]), rowmap, ids.to(torch.int32).view(torch.uint32).cuda(), weights.cuda(),
+                  scale.cuda(), out, scalars=[1, 1, far + 1])
+    torch.cuda.synchronize()
+    want = _routed_reference([_decode(reply.cpu(), format, width)], scale, ids[far:], weights[far:],
+                             rotated=format == "i8r")
+    assert torch.equal(out[far:].cpu(), want)
+    assert torch.isnan(out[:far]).all()
+
+
 def test_ergo_reply_timing():
     """Writer and reader time per format at the Ergo prefill shape (set B12X_REPLY_TIMING to a JSON path).
 
@@ -633,6 +777,10 @@ def test_ergo_reply_timing():
         out.fill_(float("nan"))
         read_ms = timed(lambda: reader.launch(table, rowmap, ids, weights, scale, out, scalars=[ranks, rows, rows]))
         assert torch.isfinite(out.float()).all() and out[-1].count_nonzero() > width // 2
+        last = _decode(reply[-1:].cpu(), format, width)
+        expected = _routed_reference([last] * ranks, scale.cpu(), ids[-1:].cpu().long(), weights[-1:].cpu(),
+                                     rotated=format == "i8r")
+        assert torch.equal(out[-1:].cpu(), expected), format
         result["formats"][format] = {"row_bytes": stride, "write_ms": round(write_ms, 3), "combine_ms": round(read_ms, 3)}
     import warnings
     warnings.warn("reply timing " + json.dumps(result))  # reaches the log of a passing run

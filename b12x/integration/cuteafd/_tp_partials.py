@@ -40,7 +40,9 @@ class PartialReader:
             scale = cvt_e4m3_to_f32_via_f16(Uint32(data[base + Int64(self.width // 2) + col // Int64(16)]))
             value = _mul(decode_fp4(code), scale)
         elif cutlass.const_expr(self.format == "nvfp4r"):
-            # Row-scaled NVFP4 (expert_partial.py): rank_sum multiplies by the row scale.
+            # Row-scaled NVFP4 (expert_partial.py): this is the block value only. The record's
+            # value also needs its row scale, which rank_sum applies once per rank; a new
+            # caller of partial() must do the same.
             code = Uint32(data[base + col // Int64(2)])
             code = (code >> (Uint32(col % Int64(2)) * Uint32(4))) & Uint32(15)
             scale = cvt_e4m3_to_f32_via_f16(Uint32(data[base + Int64(self.width // 2) + col // Int64(16)]))

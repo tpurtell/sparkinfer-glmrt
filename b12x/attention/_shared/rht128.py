@@ -671,6 +671,7 @@ def rht128_transform(x: torch.Tensor, out: torch.Tensor, sign_words: torch.Tenso
 
 __all__ = [
     "RHT_BLOCK",
+    "RHT_HASH_MULTIPLIERS",
     "RHT_LAYOUTS",
     "RHT_MODES",
     "RHT_SCALE",
@@ -679,6 +680,8 @@ __all__ = [
     "compile_rht128_transform",
     "rht128_cache_size",
     "rht128_fp32_emulate",
+    "rht128_hash_multipliers",
+    "rht128_hash_signs",
     "rht128_lane_index",
     "rht128_lane_multipliers",
     "rht128_reference",

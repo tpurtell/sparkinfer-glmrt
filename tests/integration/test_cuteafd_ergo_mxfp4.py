@@ -14,7 +14,7 @@ import torch
 from ..conftest import require_b12x
 from ..attention.test_dsa_indexer_mxfp4 import _oracle_quant
 from .test_cuteafd_mxfp4_moe_aot import dequant
-from .test_cuteafd_tp_replies import _encode, _decode, _rank_regions, _rotation
+from .test_cuteafd_tp_replies import _encode, _decode, _rank_regions, _rotation, _routed_reference
 
 
 @pytest.fixture(scope="module")
@@ -293,32 +293,6 @@ def test_smem_fp32_up_epilogue_partial_64_col_tile(checkpoint):
     act_exact_obs = dequant(act_exact.cpu(), act_sf_exact.cpu()).float()
     act_exact_ref = act_ref_by_row[indices_exact.cpu().long() // 8]
     assert torch.nn.functional.cosine_similarity(act_exact_obs, act_exact_ref, dim=-1).amin() > 0.999
-
-
-def _routed_reference(parts, scale, ids, gamma, rotated=False):
-    value = parts[0]
-    for rank in parts[1:]:
-        value = value + rank
-    if rotated:  # "i8r": the ranks are summed in the rotated basis.
-        value = _rotation(value, inverse=True)
-    value = value.bfloat16().float()
-    # The shipping kernel assigns cols tid + 256*i to each thread.
-    lanes = value.square().unflatten(-1, (-1, 8, 32))
-    total = lanes[..., 0, :, :].clone()
-    for slab in range(1, lanes.shape[-3]):
-        total = total + lanes[..., slab, :, :]
-    for bit in range(5):
-        total = total + total[..., torch.arange(32) ^ (1 << bit)]
-    squares = total[..., 0, 0]
-    for warp in range(1, 8):
-        squares = squares + total[..., warp, 0]
-    inv = 1.0 / (squares / 8192 + 1e-12).sqrt()
-    normed = ((value * inv[..., None]) * scale[ids]).bfloat16().float()
-    weighted = normed * gamma[..., None]
-    routed = weighted[:, 0]
-    for route in range(1, ids.shape[1]):
-        routed = routed + weighted[:, route]
-    return routed.bfloat16()
 
 
 @pytest.mark.parametrize("format", ("bf16", "nvfp4", "fp8", "nvfp4r", "i8", "i8r"))
