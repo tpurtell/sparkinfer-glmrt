@@ -335,3 +335,33 @@ def test_selector_capacity_contract(monkeypatch):
                                  "values": 8192*rows, "indices": 8192*rows,
                                  "values_alt": 8192*rows, "indices_alt": 8192*rows}
                 assert sum(sizes.values()) == 40964*rows
+
+
+def test_quad_prefill_mbarriers_stay_outside_the_staged_output():
+    """CuteAFD #492: the Quad prefill kernels stage finished heads over the dead Q rows.
+
+    The gather mbarriers used to sit in row 0's pad, which is the staged slot of head 1 of each
+    16-head group, dims 72..79. A context switch between the staging stores and the emit restored
+    the mbarrier words over that slot and published non-finite latent values.
+    """
+    import inspect
+
+    from b12x.integration.cuteafd import ernie55_mla_dsa as m
+
+    # The failure shape: head h is staged at h * 1024 and dim chunk c at ((c ^ (h & 7)) * 16).
+    head, offset = divmod(m._QUAD_MBAR_OFF, 1024)
+    assert (head, ((offset // 16) ^ (head & 7)) * 8) == (1, 72)
+    assert m._QUAD_MBAR_OFF + 16 <= m._QUAD_STAGE_BYTES == 16 * 512 * 2
+
+    mbar = range(m._QUAD_MBAR_BASE, m._QUAD_MBAR_BASE + 2 * 8)
+    assert mbar.start >= m._QUAD_STAGE_BYTES
+    assert mbar.stop <= m._QUAD_Q_BYTES and mbar.start % 16 == 0
+    assert mbar.start == m._QUAD_MBAR_ROW * m._QUAD_Q_ROW_BYTES + m._QUAD_MBAR_OFF
+    # Pad rows already taken: 1..16 Q scales, 17 token masks, 18..49 running max/sum.
+    assert m._QUAD_MBAR_ROW not in range(0, 50)
+
+    for kernel in (m._PrefillQuadHG, m._PrefillQuadHGBf16):
+        source = inspect.getsource(kernel)
+        assert source.count("mbar_base = ") == 1
+        assert "mbar_base = cute.recast_ptr(st.q.data_ptr() + Int32(_QUAD_MBAR_BASE), dtype=Uint64)" in source
+        assert "coalesced_emit_16x512_u16_from_smem(q_addr, " in source

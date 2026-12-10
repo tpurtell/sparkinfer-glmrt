@@ -5996,6 +5996,16 @@ class _AttentionPrefill:
 _QUAD_Q_ROW_BYTES = 576 * 2 + 16  # 1168 B (16 B pad holds mbar/scales/masks/stats)
 _QUAD_Q_BYTES = 64 * _QUAD_Q_ROW_BYTES - 16  # 74,736 B
 _QUAD_MBAR_OFF = 576 * 2  # 1152 B
+# The finished heads are staged over the dead Q rows: 16 heads x 512 BF16 from the Q base.
+_QUAD_STAGE_BYTES = 16 * 512 * 2
+# Pad row of the two gather mbarriers. An mbarrier's memory must never be reused as plain data
+# without ``mbarrier.inval``: when the context is switched out mid-kernel (a second process
+# time-slicing the GPU), its restored state overwrites what was stored there. Row 0's pad lies
+# inside the staged output (head 1 of each 16-head group, dims 72..79), so they live in a free
+# pad row past it (rows 1..16 scales, 17 masks, 18..49 running max/sum).
+_QUAD_MBAR_ROW = 50
+_QUAD_MBAR_BASE = _QUAD_MBAR_ROW * _QUAD_Q_ROW_BYTES + _QUAD_MBAR_OFF
+assert _QUAD_STAGE_BYTES <= _QUAD_MBAR_BASE and _QUAD_MBAR_BASE + 16 <= _QUAD_Q_BYTES and _QUAD_MBAR_BASE % 16 == 0
 _QUAD_MASK = -1.0e30
 
 
@@ -6470,7 +6480,7 @@ class _PrefillQuadHG:
         q_addr = shared_ptr_to_u32(st.q.data_ptr())
         kv_base = shared_ptr_to_u32(st.kv.data_ptr())
         p_base = shared_ptr_to_u32(st.p.data_ptr())
-        mbar_base = cute.recast_ptr(st.q.data_ptr() + Int32(_QUAD_MBAR_OFF), dtype=Uint64)
+        mbar_base = cute.recast_ptr(st.q.data_ptr() + Int32(_QUAD_MBAR_BASE), dtype=Uint64)
         mask0_addr = self._tok_mask_addr(q_addr, Int32(0))
         mask1_addr = self._tok_mask_addr(q_addr, Int32(1))
 
@@ -6993,7 +7003,7 @@ class _PrefillQuadHGBf16:
         q_addr = shared_ptr_to_u32(st.q.data_ptr())
         kv_base = shared_ptr_to_u32(st.kv.data_ptr())
         p_base = shared_ptr_to_u32(st.p.data_ptr())
-        mbar_base = cute.recast_ptr(st.q.data_ptr() + Int32(_QUAD_MBAR_OFF), dtype=Uint64)
+        mbar_base = cute.recast_ptr(st.q.data_ptr() + Int32(_QUAD_MBAR_BASE), dtype=Uint64)
         mask0_addr = q_addr + Int32(17 * _QUAD_Q_ROW_BYTES + _QUAD_MBAR_OFF)
         mask1_addr = mask0_addr + Int32(4)
 
