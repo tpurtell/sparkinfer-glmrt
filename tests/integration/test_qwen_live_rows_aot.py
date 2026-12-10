@@ -154,10 +154,6 @@ def build_cases(include_live: bool):
             "qwen4moe_sparse_gqa_kv_fp8_m64", **kw(live))),
         ("qwen4moe_sparse_gqa_i8_i4_m64", lambda live: moe_core.compile_qwen4moe_core(
             "qwen4moe_sparse_gqa_kv_i8_i4_m64", **kw(live))),
-        # Qwen4-MoE FP8-at-load decode programs (FP8-only GDN both/in/out, attention in/o), m64 and m128
-        *((f"qwen4moe_{stem}_m{cap}", (lambda name: lambda live: moe_core.compile_qwen4moe_core(name, **kw(live)))(
-            f"qwen4moe_{stem}_m{cap}"))
-          for stem in ("gdn_w8", "gdn_w8in", "gdn_w8out", "attn_projection_w8", "attn_o_w8") for cap in (64, 128)),
         ("qwen4moe_w8a8_r64_u4_n1024", lambda live: moe_w8.compile_qwen4moe_w8a8_aot(
             max_rows=64, units_per_expert=4, owned_units=1024, **kw(live))),
         ("qwen4moe_w8a8_r64_u1_n128", lambda live: moe_w8.compile_qwen4moe_w8a8_aot(
@@ -349,9 +345,6 @@ for desc, fn in (
     ("moe_gdn_commit_m128", lambda: moe_core.compile_qwen4moe_core("qwen4moe_gdn_commit_m128", live_rows=True)),
     ("moe_gdn_m4096", lambda: moe_core.compile_qwen4moe_core("qwen4moe_gdn_m4096", live_rows=True)),
     ("moe_sparse_gqa_m4096", lambda: moe_core.compile_qwen4moe_core("qwen4moe_sparse_gqa_m4096", live_rows=True)),
-    *((f"moe_{{stem}}_m4096", (lambda name: lambda: moe_core.compile_qwen4moe_core(name, live_rows=True))(
-        f"qwen4moe_{{stem}}_m4096"))
-      for stem in ("gdn_w8", "gdn_w8in", "gdn_w8out", "attn_projection_w8", "attn_o_w8")),
 ):
     try:
         fn()
@@ -840,31 +833,30 @@ def test_qwen4_core_live_rows_gpu_bitwise(family: str):
                 assert torch.isnan(s_l[live:].float()).all()
                 assert torch.isnan(a_l[live:].float()).all()
 
-    # 4. head_fp8 (both families; the Qwen4 MoE head is an E4M3 copy made at load) & FlashNext-only
-    #    expert_input_quant
-    p_hf_e = qwen4.compile_qwen4_head_fp8_aot(g)
-    p_hf_l = qwen4.compile_qwen4_head_fp8_aot(g, live_rows=True)
-    w_hf, s_hf = _make_row_fp8_weight(g.vocab, h, gen=gen, device=dev)
-    for live in (0, 1, 3, 7, 16, 64):
-        x_in = x_clean.clone()
-        if live < 64:
-            x_in[live:].fill_(float("nan"))
-        out_l = torch.full((64, g.vocab), float("nan"), dtype=torch.float32, device=dev)
-        d_live.fill_(live)
-        p_hf_l.launch(x_in, w_hf, s_hf, out_l, d_live, scalars=(64,))
-        torch.cuda.synchronize()
-        if live > 0:
-            out_r = torch.empty((live, g.vocab), dtype=torch.float32, device=dev)
-            p_hf_e.launch(x_clean[:live], w_hf, s_hf, out_r, scalars=(live,))
-            torch.cuda.synchronize()
-            _assert_bits_eq(out_l[:live], out_r, f"head_fp8 l={live}")
-            _assert_finite_nonzero(out_l[:live], "head_fp8")
-        if live < 64:
-            assert torch.isnan(out_l[live:]).all()
-    del w_hf, s_hf, out_l
-    torch.cuda.empty_cache()
-
+    # 4. FlashNext-only: head_fp8 & expert_input_quant
     if family == "qwen4":
+        p_hf_e = qwen4.compile_qwen4_head_fp8_aot(g)
+        p_hf_l = qwen4.compile_qwen4_head_fp8_aot(g, live_rows=True)
+        w_hf, s_hf = _make_row_fp8_weight(g.vocab, h, gen=gen, device=dev)
+        for live in (0, 1, 3, 7, 16, 64):
+            x_in = x_clean.clone()
+            if live < 64:
+                x_in[live:].fill_(float("nan"))
+            out_l = torch.full((64, g.vocab), float("nan"), dtype=torch.float32, device=dev)
+            d_live.fill_(live)
+            p_hf_l.launch(x_in, w_hf, s_hf, out_l, d_live, scalars=(64,))
+            torch.cuda.synchronize()
+            if live > 0:
+                out_r = torch.empty((live, g.vocab), dtype=torch.float32, device=dev)
+                p_hf_e.launch(x_clean[:live], w_hf, s_hf, out_r, scalars=(live,))
+                torch.cuda.synchronize()
+                _assert_bits_eq(out_l[:live], out_r, f"head_fp8 l={live}")
+                _assert_finite_nonzero(out_l[:live], "head_fp8")
+            if live < 64:
+                assert torch.isnan(out_l[live:]).all()
+        del w_hf, s_hf, out_l
+        torch.cuda.empty_cache()
+
         p_eq_e = qwen4.compile_qwen4_expert_input_quant_aot(g)
         p_eq_l = qwen4.compile_qwen4_expert_input_quant_aot(g, live_rows=True)
         row_bytes = h + h // 32
@@ -972,17 +964,10 @@ def test_qwen4_ple_live_rows_gpu_bitwise(family: str, fp8: bool):
         ("qwen4", "w8", 128),
         ("qwen4moe", "bf16", 64),
         ("qwen4moe", "bf16", 128),
-        ("qwen4moe", "w8", 64),
-        ("qwen4moe", "w8", 128),
-        ("qwen4moe", "w8in", 64),
-        ("qwen4moe", "w8in", 128),
-        ("qwen4moe", "w8out", 64),
-        ("qwen4moe", "w8out", 128),
     ],
 )
 def test_qwen4_gdn_live_rows_gpu_bitwise(family: str, mode: str, max_rows: int):
-    """GPU oracle: qwen4_gdn (BF16/FP8/W8, m64/m128) & qwen4moe_gdn (BF16 and FP8-only both/in/out, m64/m128),
-    spec=0/1, poisoned tail, clamping. m128 live 65/128 cross the 64-row FP8 GEMV tile band."""
+    """GPU oracle: qwen4_gdn (BF16/FP8/W8, m64/m128) & qwen4moe_gdn (m64/m128), spec=0/1, poisoned tail, clamping."""
     import torch
     from b12x.integration.cuteafd._common import QWEN38_FLASH_NEXT, QWEN4_MOE
     from b12x.integration.cuteafd import qwen4_gdn as gdn
@@ -993,9 +978,8 @@ def test_qwen4_gdn_live_rows_gpu_bitwise(family: str, mode: str, max_rows: int):
     kw = {"max_rows": max_rows}
     if mode == "fp8":
         kw["fp8"] = True
-    elif mode in ("w8", "w8in", "w8out"):
+    elif mode == "w8":
         kw["fp8_only"] = "decode"
-        kw["fp8_parts"] = {"w8": "both", "w8in": "in", "w8out": "out"}[mode]
     elif max_rows == 128:
         kw["decode"] = True
     p_e = gdn.compile_qwen4_gdn_aot(g, **kw, live_rows=False)
@@ -1009,8 +993,8 @@ def test_qwen4_gdn_live_rows_gpu_bitwise(family: str, mode: str, max_rows: int):
     dt_bias = (torch.randn((vh,), generator=gen) * 0.5).to(dev)
     norm_w = (1.0 + 0.1 * torch.randn((g.gdn_head_dim,), generator=gen)).bfloat16().to(dev)
 
-    w_in_ops = (i_bf,) if mode in ("bf16", "w8out") else ((i_bf, i8, i_s) if mode == "fp8" else (i8, i_s))
-    w_out_ops = (o_bf,) if mode in ("bf16", "w8in") else ((o_bf, o8, o_s) if mode == "fp8" else (o8, o_s))
+    w_in_ops = (i_bf,) if mode == "bf16" else ((i_bf, i8, i_s) if mode == "fp8" else (i8, i_s))
+    w_out_ops = (o_bf,) if mode == "bf16" else ((o_bf, o8, o_s) if mode == "fp8" else (o8, o_s))
 
     x0 = (torch.randn((max_rows, h), generator=gen) * 0.5).bfloat16().to(dev)
     conv0 = (torch.randn((4, 3, c), generator=gen) * 0.3).bfloat16().to(dev)
@@ -1366,62 +1350,6 @@ def test_qwen4_attention_live_rows_gpu_bitwise(family: str):
                         _assert_finite_nonzero(out_l[:live], f"{family} sparse_gqa {fmt}")
                     if live < 16:
                         assert torch.isnan(out_l[live:].float()).all()
-
-
-@pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")
-@pytest.mark.parametrize("max_rows", [64, 128])
-def test_qwen4moe_attention_w8_live_rows_gpu_bitwise(max_rows: int):
-    """GPU oracle: Qwen4 MoE FP8-only attn_projection_w8 / attn_o_w8 (E4M3 copies made at load), m64 and
-    m128: live rows bitwise the exact launch, poisoned tail untouched; m128 live 65/128 cross the
-    64-row FP8 GEMV tile band."""
-    import torch
-    from b12x.integration.cuteafd._common import QWEN4_MOE as g
-    from b12x.integration.cuteafd import qwen4moe_core as mc
-
-    dev = torch.device("cuda")
-    gen = torch.Generator(device="cpu").manual_seed(35160 + max_rows)
-    d_live = torch.zeros((1,), dtype=torch.uint32, device=dev)
-    h, wd, width = g.hidden, g.heads * g.head_dim, g.attn_in_width
-    _, w_in_8, w_in_s = _make_block_fp8_weight(width, h, gen=gen, device=dev)
-    _, w_o_8, w_o_s = _make_block_fp8_weight(h, wd, gen=gen, device=dev)
-    x0 = (torch.randn((max_rows, h), generator=gen) * 0.5).bfloat16().to(dev)
-    attn0 = (torch.randn((max_rows, wd), generator=gen) * 0.5).bfloat16().to(dev)
-    gate0 = (torch.randn((max_rows, wd), generator=gen) * 0.5).bfloat16().to(dev)
-    pp_e = mc.compile_qwen4moe_core(f"qwen4moe_attn_projection_w8_m{max_rows}")
-    pp_l = mc.compile_qwen4moe_core(f"qwen4moe_attn_projection_w8_m{max_rows}", live_rows=True)
-    po_e = mc.compile_qwen4moe_core(f"qwen4moe_attn_o_w8_m{max_rows}")
-    po_l = mc.compile_qwen4moe_core(f"qwen4moe_attn_o_w8_m{max_rows}", live_rows=True)
-    o_sc_l = torch.empty((po_l.scratch_bytes(max_rows)["scratch"],), dtype=torch.uint8, device=dev)
-    o_sc_r = torch.empty_like(o_sc_l)
-    buckets = (4, 16, 64) if max_rows == 64 else (128,)
-    lives = (0, 1, 3, 7, 16, 64) if max_rows == 64 else (0, 1, 17, 64, 65, 100, 128)
-    for bucket in buckets:
-        for live in [lv for lv in lives if lv <= bucket]:
-            x_in, at_in, ga_in = x0[:bucket].clone(), attn0[:bucket].clone(), gate0[:bucket].clone()
-            if live < bucket:
-                for t in (x_in, at_in, ga_in):
-                    t[live:].fill_(float("nan"))
-            d_live.fill_(live)
-            proj_l = torch.full((pp_l.scratch_bytes(bucket)["scratch"] // 2,), float("nan"),
-                                dtype=torch.bfloat16, device=dev)
-            pp_l.launch(x_in, w_in_8, w_in_s, proj_l.view(torch.uint8), d_live, scalars=(bucket,))
-            o_l = torch.full((bucket, h), float("nan"), dtype=torch.bfloat16, device=dev)
-            po_l.launch(at_in, ga_in, w_o_8, w_o_s, o_l, o_sc_l, d_live, scalars=(bucket,))
-            torch.cuda.synchronize()
-            if live > 0:
-                proj_r = torch.empty((pp_e.scratch_bytes(live)["scratch"] // 2,), dtype=torch.bfloat16, device=dev)
-                pp_e.launch(x0[:live], w_in_8, w_in_s, proj_r.view(torch.uint8), scalars=(live,))
-                o_r = torch.empty((live, h), dtype=torch.bfloat16, device=dev)
-                po_e.launch(attn0[:live], gate0[:live], w_o_8, w_o_s, o_r, o_sc_r, scalars=(live,))
-                torch.cuda.synchronize()
-                _assert_bits_eq(proj_l[: live * width], proj_r[: live * width],
-                                f"qwen4moe attn_proj w8 m{max_rows} b={bucket} l={live}")
-                _assert_bits_eq(o_l[:live], o_r, f"qwen4moe attn_o w8 m{max_rows} b={bucket} l={live}")
-                _assert_finite_nonzero(proj_l[: live * width], "qwen4moe attn_proj w8")
-                _assert_finite_nonzero(o_l[:live], "qwen4moe attn_o w8")
-            if live < bucket:
-                assert torch.isnan(proj_l[live * width : bucket * width].float()).all()
-                assert torch.isnan(o_l[live:].float()).all()
 
 
 @pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")
