@@ -209,11 +209,12 @@ def test_qwen4_bms_contracts_411_vectors_and_fail_closed_cpu() -> None:
         with pytest.raises(ValueError, match="num_pages"):
             gqa_bms_seal.validate_num_pages(bad_pages)
 
-    # 4. qwen4moe_core inventory backwards compatibility (46 default, 56 with include_bms=True).
+    # 4. qwen4moe_core inventory backwards compatibility (49 default incl. the 3 #552 stage 3
+    #    programs, 59 with include_bms=True).
     base_inv = core.program_inventory()
     full_inv = core.program_inventory(include_bms=True)
-    assert len(base_inv) == 46
-    assert len(full_inv) == 56
+    assert len(base_inv) == 49
+    assert len(full_inv) == 59
     expected_bms = {
         "qwen4moe_attn_post_kv_i8_i4m",
         "qwen4moe_attn_post_kv_i4m",

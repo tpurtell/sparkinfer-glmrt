@@ -135,6 +135,9 @@ def build_cases(include_live: bool):
         ("qwen4moe_shared", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_shared", **kw(live))),
         ("qwen4moe_add", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_add", **kw(live))),
         ("qwen4moe_router_scores", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_router_scores", **kw(live))),
+        ("qwen4moe_router_partials", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_router_partials", **kw(live))),
+        ("qwen4moe_add_post_norm", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_add_post_norm", **kw(live))),
+        ("qwen4moe_hc_normed", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_hc_normed", **kw(live))),
         ("qwen4moe_ple_fp8", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_ple_fp8", **kw(live))),
         ("qwen4moe_index_expand", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_index_expand", **kw(live))),
         ("qwen4moe_gdn_m64", lambda live: moe_core.compile_qwen4moe_core("qwen4moe_gdn_m64", **kw(live))),
@@ -596,6 +599,134 @@ def _split_counts(live: int) -> tuple[list[int], list[int]]:
     b = 1
     c = live - a - b
     return [a, b, c], [0, -1, 1]  # exercises multi-sequence + active -1 slot skip
+
+
+@pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")
+def test_qwen4moe_add_post_norm_then_hc_normed_match_add_then_hc_post_pre_gpu():
+    """#552 stage 3 (c1): add_post_norm + hc_normed reproduce add + hc_post_pre bit for bit (delta,
+    residual_out, inject, y) at decode (64/128) and prefill extents; live twins write live rows only."""
+    import torch
+    from b12x.integration.cuteafd._common import QWEN4_MOE as g
+    from b12x.integration.cuteafd import qwen4moe_core as mc
+
+    dev = torch.device("cuda")
+    gen = torch.Generator(device="cpu").manual_seed(55204)
+    h, n, c = g.hidden, g.hc_count, g.hc_width
+    prog = {name: mc.compile_qwen4moe_core(f"qwen4moe_{name}") for name in ("add", "hc_post_pre", "add_post_norm", "hc_normed")}
+    live_prog = {name: mc.compile_qwen4moe_core(f"qwen4moe_{name}", live_rows=True) for name in ("add_post_norm", "hc_normed")}
+    di_rows = int(prog["hc_post_pre"].operands[4].shape.strip("[]").split(",")[0])
+    norm = (torch.randn((c,), generator=gen) * 0.1).bfloat16().to(dev)
+    w_di = (torch.randn((di_rows, c), generator=gen) * 0.02).bfloat16().to(dev)
+    w_up = (torch.randn((c, g.hc_lowrank), generator=gen) * 0.05).bfloat16().to(dev)
+    big = 300
+    a_all = (torch.randn((big, h), generator=gen) * 0.5).bfloat16().to(dev)
+    b_all = (torch.randn((big, h), generator=gen) * 0.5).bfloat16().to(dev)
+    s_all = (torch.randn((big, n, h), generator=gen)).bfloat16().to(dev)
+    inj_all = (torch.rand((big, n), generator=gen) * 2).bfloat16().to(dev)
+    d_live = torch.zeros((1,), dtype=torch.uint32, device=dev)
+
+    def scratch(program, rows):
+        return torch.empty((program.scratch_bytes(rows)["scratch"],), dtype=torch.uint8, device=dev)
+
+    def reference(rows):
+        delta = torch.empty((rows, h), dtype=torch.bfloat16, device=dev)
+        prog["add"].launch(a_all[:rows], b_all[:rows], delta, scalars=(rows,))
+        inject, s_out = inj_all[:rows].clone(), torch.empty((rows, n, h), dtype=torch.bfloat16, device=dev)
+        y = torch.empty((rows, h), dtype=torch.bfloat16, device=dev)
+        prog["hc_post_pre"].launch(delta, s_all[:rows], inject, norm, w_di, w_up, s_out, y,
+                                   scratch(prog["hc_post_pre"], rows), scalars=(rows,))
+        torch.cuda.synchronize()
+        return delta, s_out, inject, y
+
+    def fused(rows, bucket=None, live=None):
+        m = rows if bucket is None else bucket
+        nan = float("nan")
+        delta = torch.full((m, h), nan, dtype=torch.bfloat16, device=dev)
+        s_out = torch.full((m, n, h), nan, dtype=torch.bfloat16, device=dev)
+        normed = torch.full((m, n, h), nan, dtype=torch.bfloat16, device=dev)
+        y = torch.full((m, h), nan, dtype=torch.bfloat16, device=dev)
+        inject = inj_all[:m].clone()
+        if bucket is None:
+            prog["add_post_norm"].launch(a_all[:m], b_all[:m], s_all[:m], inject, norm, delta, s_out, normed, scalars=(m,))
+            prog["hc_normed"].launch(normed, inject, w_di, w_up, y, scratch(prog["hc_normed"], m), scalars=(m,))
+        else:
+            d_live.fill_(live)
+            live_prog["add_post_norm"].launch(a_all[:m], b_all[:m], s_all[:m], inject, norm, delta, s_out, normed,
+                                              d_live, scalars=(m,))
+            live_prog["hc_normed"].launch(normed, inject, w_di, w_up, y, scratch(live_prog["hc_normed"], m), d_live,
+                                          scalars=(m,))
+        torch.cuda.synchronize()
+        return delta, s_out, inject, y
+
+    labels = ("delta", "residual_out", "inject", "y")
+    for rows in (1, 7, 64, 128, big):
+        for label, got, want in zip(labels, fused(rows), reference(rows), strict=True):
+            _assert_bits_eq(got, want, f"qwen4moe c1 {label} rows={rows}")
+    for bucket in (64, 128):
+        for live in (0, 1, 13, bucket):
+            got = fused(None, bucket, live)
+            if live:
+                for label, g_t, want in zip(labels, got, reference(live), strict=True):
+                    _assert_bits_eq(g_t[:live], want, f"qwen4moe c1 live {label} b={bucket} l={live}")
+            for label, g_t in zip(("delta", "residual_out", "y"), (got[0], got[1], got[3]), strict=True):
+                assert torch.isnan(g_t[live:].float()).all(), f"c1 {label} past live rows b={bucket} l={live}"
+
+
+@pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")
+def test_qwen4moe_router_partials_fold_to_router_scores_gpu():
+    """#552 stage 3: router_partials is router_scores before FoldScores. Folding its FP32 parts in
+    increasing order and rounding once to BF16 gives router_scores' logits bit for bit, at decode
+    (64/128) and prefill extents; its live twin writes the same parts for live rows and none past them."""
+    import torch
+    from b12x.integration.cuteafd._common import QWEN4_MOE as g
+    from b12x.integration.cuteafd import qwen4moe_core as mc
+
+    dev = torch.device("cuda")
+    gen = torch.Generator(device="cpu").manual_seed(55203)
+    p_sc = mc.compile_qwen4moe_core("qwen4moe_router_scores")
+    p_pa = mc.compile_qwen4moe_core("qwen4moe_router_partials")
+    p_pl = mc.compile_qwen4moe_core("qwen4moe_router_partials", live_rows=True)
+    splits, e, h = p_pa.geometry["splits"], g.routed_experts, g.hidden
+    assert splits == p_sc.geometry["splits"] == 4
+    w = (torch.randn((e, h), generator=gen) * 0.2).bfloat16().to(dev)
+    x_all = (torch.randn((300, h), generator=gen) * 0.5).bfloat16().to(dev)
+    d_live = torch.zeros((1,), dtype=torch.uint32, device=dev)
+
+    def scratch(rows, program=p_pa):
+        return torch.full((program.scratch_bytes(rows)["scratch"] // 4,), float("nan"), dtype=torch.float32, device=dev)
+
+    def fold(parts, rows):
+        view = parts[: splits * rows * e].view(splits, rows, e)
+        acc = view[0].clone()
+        for part in range(1, splits):
+            acc = acc + view[part]
+        return acc.bfloat16().float()
+
+    for rows in (1, 7, 64, 128, 300):
+        x = x_all[:rows].contiguous()
+        parts = scratch(rows)
+        p_pa.launch(x, w, parts.view(torch.uint8), scalars=(rows,))
+        logits = torch.empty((rows, e), dtype=torch.float32, device=dev)
+        p_sc.launch(x, w, logits, scratch(rows).view(torch.uint8), scalars=(rows,))
+        torch.cuda.synchronize()
+        _assert_bits_eq(fold(parts, rows), logits, f"qwen4moe partials fold rows={rows}")
+        _assert_finite_nonzero(logits, "qwen4moe router logits")
+    for bucket in (64, 128):
+        for live in (0, 1, 13, bucket):
+            x_in = x_all[:bucket].clone()
+            x_in[live:].fill_(float("nan"))
+            d_live.fill_(live)
+            parts = scratch(bucket, p_pl)
+            p_pl.launch(x_in, w, parts.view(torch.uint8), d_live, scalars=(bucket,))
+            torch.cuda.synchronize()
+            view = parts[: splits * bucket * e].view(splits, bucket, e)
+            assert torch.isnan(view[:, live:]).all(), f"partials past live rows b={bucket} l={live}"
+            if live:
+                ref = scratch(bucket)
+                p_pa.launch(x_all[:bucket].contiguous(), w, ref.view(torch.uint8), scalars=(bucket,))
+                torch.cuda.synchronize()
+                ref_view = ref[: splits * bucket * e].view(splits, bucket, e)
+                _assert_bits_eq(view[:, :live], ref_view[:, :live], f"qwen4moe live partials b={bucket} l={live}")
 
 
 @pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")
