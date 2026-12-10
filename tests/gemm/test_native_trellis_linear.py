@@ -312,7 +312,8 @@ def test_geometry_codebooks(bits, codebook):
     assert (g["bits"], g["codebook"]) == (bits, codebook)
 
 
-@pytest.mark.parametrize("bits,codebook", [(1, "mcg"), (7, "mcg"), (6., "mcg"),
+# K1--K8 are all valid for every codebook (test_geometry_codebooks); K0/K9 are not.
+@pytest.mark.parametrize("bits,codebook", [(0, "mcg"), (9, "mcg"), (6., "mcg"),
     (True, "mcg"), (6, "sqg_fp16"), (4, "sqg_e4m3"), (6, "3inst"), (6, "unknown")])
 def test_geometry_fails_closed(bits, codebook):
     from b12x.integration.cuteafd.trellis_linear import geometry
