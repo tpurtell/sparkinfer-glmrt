@@ -32,9 +32,7 @@ from b12x.attention.dsa_indexer.scratch import (
 from b12x.attention.compressed_sparse_mla._scratch import (
     B12XCompressedSparseMLABinding,
     B12XCompressedSparseMLAScratchCaps,
-)
-from b12x.attention.compressed_sparse_mla import (
-    plan as plan_compressed_sparse_mla_scratch,
+    plan_compressed_sparse_mla_scratch,
 )
 from b12x.attention.sparse_mla._scratch import (
     B12XSparseMLABinding,
@@ -125,10 +123,19 @@ def test_compressed_sparse_mla_bind_is_views_only(monkeypatch, cache_format) -> 
             scratch=scratch, q=q, swa_indices=indices, swa_lengths=lengths,
             indexed_indices=indices, indexed_lengths=lengths, indexed_page_table=page_table,
         )
-    assert torch.all(scratch == 165)
+    # Binding only initializes the kernel's split-control words (chunk size and
+    # count for the planned capacity); every other scratch byte is untouched.
+    views = binding.scratch
+    control = torch.zeros_like(scratch, dtype=torch.bool)
+    for word in (views.kv_chunk_size_ptr, views.num_chunks_ptr):
+        offset = word.data_ptr() - scratch.data_ptr()
+        control[offset:offset + word.numel() * word.element_size()] = True
+    assert torch.all(scratch[~control] == 165)
+    assert views.kv_chunk_size_ptr.item() == views.kv_chunk_size_value > 0
+    assert views.num_chunks_ptr.item() == views.num_chunks_value > 0
     # Mutation through the consumer-visible final LSE is within caller storage.
-    binding.scratch.final_lse.zero_()
-    assert torch.count_nonzero(scratch != 165).item() == 4 * 8 * 4
+    views.final_lse.zero_()
+    assert torch.count_nonzero(scratch[~control] != 165).item() == 4 * 8 * 4
 
 
 def test_indexer_paged_scratch_plan_exposes_one_opaque_scratch_spec() -> None:
@@ -268,6 +275,8 @@ def test_indexer_common_plan_selects_sm12x_c4_decode_routes(
         },
     )()
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
+    # Caps resolve a bare "cuda" to the current ordinal; no device is needed.
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
     plan = plan_indexer_scratch(
         B12XIndexerScratchCaps(
@@ -880,6 +889,7 @@ def test_compressed_sparse_mla_decode_binding_supplies_runtime_tensors(
         raise AssertionError("binding path should not stage compressed MLA inputs")
 
     def fake_forward(**kwargs):
+        calls["prepared"] = kwargs["prepared"]
         calls["q_all"] = kwargs["q_all"]
         calls["swa_indices"] = kwargs["swa_indices"]
         calls["swa_lengths"] = kwargs["swa_topk_lengths"]
@@ -897,12 +907,16 @@ def test_compressed_sparse_mla_decode_binding_supplies_runtime_tensors(
         compressed_sparse_mla_kernel, "run_unified_decode", fake_forward
     )
 
+    # Decode runs only the launch its preparation selected.
+    launch = object()
     out = compressed_sparse_mla_impl.compressed_sparse_mla_decode_forward(
         binding=binding,
         swa_k_cache=swa_cache,
         sm_scale=1.0,
+        prepared=launch,
     )
 
+    assert calls["prepared"] is launch
     assert calls["q_all"].data_ptr() == q.data_ptr()
     assert calls["swa_indices"].data_ptr() == swa_indices.data_ptr()
     assert calls["swa_lengths"].data_ptr() == swa_lengths.data_ptr()
