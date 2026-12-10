@@ -1,0 +1,64 @@
+"""CuteAFD #589: no data byte range of a carved shared-memory buffer may overlap its mbarriers.
+
+An mbarrier's memory must never be reused as plain data without ``mbarrier.inval``. When another
+process time-slices the GPU, a context switch restores the barrier words over whatever a kernel
+stored there (#492: the ERNIE Quad prefill staged its output over its gather mbarriers).
+"""
+import importlib
+
+import pytest
+
+from b12x._lib.smem import check_mbarriers_clear_of_data
+
+
+def test_check_accepts_disjoint_ranges():
+    check_mbarriers_clear_of_data(
+        "ring", [("full+empty", 65536, 65600)], [("stages", 0, 65536), ("carry", 65664, 98432)],
+        total=98432,
+    )
+
+
+def test_check_rejects_the_492_shape():
+    # Gather mbarriers in row 0's pad (q + 1152) under the 16 x 1024 B staged heads.
+    with pytest.raises(AssertionError, match="staged output"):
+        check_mbarriers_clear_of_data("quad", [("gather", 1152, 1168)], [("staged output", 0, 16384)])
+
+
+@pytest.mark.parametrize(
+    ("barriers", "data", "total"),
+    [
+        ([("b", 64, 72)], [("d", 71, 80)], None),  # one byte of overlap
+        ([("b", 60, 68)], [], None),  # not 8-byte aligned
+        ([("b", 64, 68)], [], None),  # not whole 8-byte words
+        ([("b", 64, 80)], [], 72),  # past the buffer
+        ([("b", 64, 72)], [("d", 72, 90)], 80),  # data past the buffer
+    ],
+)
+def test_check_rejects_bad_layouts(barriers, data, total):
+    with pytest.raises(AssertionError):
+        check_mbarriers_clear_of_data("layout", barriers, data, total=total)
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        # Module-level checks of the fixed-geometry carved rings and staging strides.
+        "b12x.gemm.trellis_linear._fitq_a8",
+        "b12x.gemm.trellis_linear._fitq_prefill",
+        "b12x.gemm.trellis_linear._prefill_wide",
+        "b12x.integration.cuteafd._inkling2_mini_moe",
+    ],
+)
+def test_module_layout_checks_hold(module):
+    importlib.import_module(module)
+
+
+def test_wide_prefill_rings_place_barriers_between_stages_and_carry():
+    from b12x.gemm.trellis_linear import _prefill_wide as w
+
+    for stages, stage_bytes, bar_off, sc_off in (
+        (w._P128_STAGES, w._P128_STAGE_BYTES, w._P128_BAR_OFF, w._P128_SC_OFF),
+        (w._P128X96_STAGES, w._P128X96_STAGE_BYTES, w._P128X96_BAR_OFF, w._P128X96_SC_OFF),
+    ):
+        assert stages * stage_bytes <= bar_off and bar_off + 16 * stages <= sc_off
+

@@ -68,6 +68,7 @@ from b12x._lib.intrinsics import (
     st_shared_i32,
     u32_as_f32,
 )
+from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x.integration.cuteafd.pmul_contract import (
     CTAS_PER_SM,
     EXPERTS,
@@ -839,6 +840,50 @@ class PmulK1p5Kernel:
         self.ws_fc2_task_off = self.ws_fc2_hdr_off + _WS_TILE_STAGES * self.ws_fc2_hdr_bytes  # 97728 B
         self.ws_fc2_bar_off = self.ws_fc2_task_off + 16  # 97744 B
         self.ws_fc2_smem_bytes = self.ws_fc2_bar_off + 192  # 97936 B
+        self._check_mbarrier_layouts()
+
+    def _check_mbarrier_layouts(self):
+        """Every ring's mbarriers sit past all of its data, staging included (CuteAFD #589)."""
+        dec_fc1_bar = self.dec_fc1_bar_off
+        check_mbarriers_clear_of_data(
+            "pmul decode FC1", [("full", dec_fc1_bar, dec_fc1_bar + 8 * self.DECODE_FC1_STAGES)],
+            [("stage ring", 0, self.DECODE_FC1_STAGES * self.dec_fc1_stage_bytes),
+             # The gate/up epilogue stages over the dead ring from byte 0.
+             ("epilogue staging", 0, 2 * _EPI_HALF_BYTES)],
+            total=self.dec_fc1_smem_bytes,
+        )
+        dec_fc2_bar = self.dec_fc2_bar_off
+        check_mbarriers_clear_of_data(
+            "pmul decode FC2", [("full+A", dec_fc2_bar, dec_fc2_bar + 8 * (self.DECODE_FC2_STAGES + 1))],
+            [("pinned A + W ring", 0, self.dec_fc2_buf_bytes),
+             ("epilogue", self.dec_fc2_epi_off, self.dec_fc2_epi_off + 2 * _FC2_EPI_WG_BYTES)],
+            total=self.dec_fc2_smem_bytes,
+        )
+        ws_fc1_bar = self.ws_fc1_bar_off
+        check_mbarriers_clear_of_data(
+            "pmul WS FC1",
+            [("full+empty+tile", ws_fc1_bar, ws_fc1_bar + 16 * (self.WS_FC1_STAGES + _WS_TILE_STAGES))],
+            [("stage ring", 0, self.WS_FC1_STAGES * self.ws_fc1_stage_bytes),
+             ("epilogue", self.ws_fc1_epi_off, self.ws_fc1_epi_off + _WS_EPI_8ROW_BYTES),
+             ("tile headers", self.ws_fc1_hdr_off, self.ws_fc1_hdr_off + _WS_TILE_STAGES * self.ws_fc1_hdr_bytes),
+             ("row offsets", self.ws_fc1_poff_off, self.ws_fc1_poff_off + 3 * 32 * 4),
+             ("task slot", self.ws_fc1_task_off, self.ws_fc1_task_off + 16)],
+            total=self.ws_fc1_smem_bytes,
+        )
+        ws_fc2_bar = self.ws_fc2_bar_off
+        # bar4 full/empty 4+4, bar3 3+3, bar2 2+2, A ready/free 1+1, tile full/empty 2+2.
+        ws_fc2_barriers = 2 * 4 + 2 * 3 + 2 * 2 + 2 + 2 * _WS_TILE_STAGES
+        check_mbarriers_clear_of_data(
+            "pmul WS FC2", [("all", ws_fc2_bar, ws_fc2_bar + 8 * ws_fc2_barriers)],
+            [("pin4 A + W", 0, self.ws_fc2_pin4_w_off + self.WS_FC2_PIN4_W_STAGES * _FC2_W_PAIR_BYTES),
+             ("str4 ring", 0, self.WS_FC2_STR4_STAGES * self.ws_fc2_str4_stage_bytes),
+             ("str6 ring", 0, self.WS_FC2_STR6_STAGES * self.ws_fc2_str6_stage_bytes),
+             ("str8 ring", 0, self.WS_FC2_STR8_STAGES * self.ws_fc2_str8_stage_bytes),
+             ("epilogue", self.ws_fc2_epi_off, self.ws_fc2_epi_off + 2 * _FC2_EPI_WG_BYTES),
+             ("tile headers", self.ws_fc2_hdr_off, self.ws_fc2_hdr_off + _WS_TILE_STAGES * self.ws_fc2_hdr_bytes),
+             ("task slot", self.ws_fc2_task_off, self.ws_fc2_task_off + 16)],
+            total=self.ws_fc2_smem_bytes,
+        )
 
     @property
     def __cache_key__(self):

@@ -27,6 +27,7 @@ from b12x._lib.intrinsics import (
     shared_ptr_to_u32, st_global_v2_f32, st_global_v4_f32, st_shared_v4_u32,
     trellis_align_stream_u32x2, u32_as_f32,
 )
+from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
 from ._fitq import (
     FITQ_CODEBOOKS, FITQ_PLAIN8, FITQ_T4, fitq_cf_to_half2x4, fitq_lane_words,
@@ -1274,6 +1275,14 @@ class NativeTrellisLinear:
             if self.splits <= 1
             else self.ws_sc_off + (4 - self.ws_sc_m_start) * 16384
         )
+        # [4 x (A + B)][full + empty mbarriers][pad][split carry]: the carry starts past the pad
+        # and the epilogue otherwise writes global memory only (CuteAFD #589).
+        check_mbarriers_clear_of_data(
+            "native trellis WS", [("full+empty", self.ws_bar_off, self.ws_bar_off + 16 * _WS_STAGES)],
+            [("stage ring", 0, _WS_STAGES * self.ws_stage_bytes)]
+            + ([("split carry", self.ws_sc_off, self.ws_smem_bytes)] if self.splits > 1 else []),
+            total=self.ws_smem_bytes,
+        )
 
 
     @cute.jit
@@ -1311,6 +1320,11 @@ class NativeTrellisLinear:
         w_tile_bytes = 256 if self.e4m3 else 512
         stage_bytes = _PREFILL_BM * 64 * 2 + 16 * w_tile_bytes
         total_bytes = self.prefill_stages * stage_bytes + 128
+        bar_off = self.prefill_stages * stage_bytes
+        check_mbarriers_clear_of_data(
+            "native trellis prefill", [("full+empty", bar_off, bar_off + 16 * self.prefill_stages)],
+            [("stage ring", 0, bar_off)], total=total_bytes,
+        )
         class Storage:
             pass
         Storage.__annotations__ = {
@@ -1321,6 +1335,12 @@ class NativeTrellisLinear:
     def _prefill_128_storage(self):
         stage_bytes = _WS_A_STAGE_BYTES + 8192
         total_bytes = 2 * stage_bytes + 128 + (65536 if self.splits > 1 else 0)
+        check_mbarriers_clear_of_data(
+            "native trellis prefill 128x64", [("full+empty", 2 * stage_bytes, 2 * stage_bytes + 32)],
+            [("stage ring", 0, 2 * stage_bytes)]
+            + ([("split carry", 2 * stage_bytes + 128, total_bytes)] if self.splits > 1 else []),
+            total=total_bytes,
+        )
         class Storage:
             pass
         Storage.__annotations__ = {
@@ -1332,6 +1352,10 @@ class NativeTrellisLinear:
         a_stage_bytes = (_WS_A_STAGE_BYTES // 2) if half_m else _WS_A_STAGE_BYTES
         stage_bytes = a_stage_bytes + 4096
         total_bytes = 4 * stage_bytes + 128
+        check_mbarriers_clear_of_data(
+            "native trellis prefill x64", [("full+empty", 4 * stage_bytes, 4 * stage_bytes + 64)],
+            [("stage ring", 0, 4 * stage_bytes)], total=total_bytes,
+        )
         class Storage:
             pass
         Storage.__annotations__ = {
@@ -1342,6 +1366,12 @@ class NativeTrellisLinear:
     def _prefill_128x96_storage(self):
         stage_bytes = _WS_A_STAGE_BYTES + 6144
         total_bytes = 2 * stage_bytes + 128 + (49152 if self.splits > 1 else 0)
+        check_mbarriers_clear_of_data(
+            "native trellis prefill 128x96", [("full+empty", 2 * stage_bytes, 2 * stage_bytes + 32)],
+            [("stage ring", 0, 2 * stage_bytes)]
+            + ([("split carry", 2 * stage_bytes + 128, total_bytes)] if self.splits > 1 else []),
+            total=total_bytes,
+        )
         class Storage:
             pass
         Storage.__annotations__ = {
