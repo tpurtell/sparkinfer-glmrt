@@ -725,6 +725,69 @@ def test_ergo_reply_offsets_past_2gib(format):
     assert torch.isnan(out[:far]).all()
 
 
+@pytest.mark.parametrize(
+    "format,width",
+    (
+        ("bf16", 128),
+        ("bf16", 384),
+        ("nvfp4", 256),
+        ("nvfp4", 2048),
+        ("fp8", 1536),
+        ("fp8", 2048),
+        ("i8", 3072),
+        ("i8", 8192),
+        ("i8r", 3072),
+        ("i8r", 8192),
+        ("nvfp4r", 3072),
+        ("nvfp4r", 10240),
+    ),
+)
+def test_partial_codec_edge_widths_and_sentinels(format, width):
+    """Verify every tile-width / SMEM-staging branch, 0xFFFFFFFF/OOB sentinels, and row-count invariance."""
+    require_b12x()
+    from b12x.moe._shared.kernels.w4a16.expert_partial import compile_expert_partial_aot
+    torch.set_flush_denormal(False)
+    gen = torch.Generator().manual_seed(5740 + width)
+    rows, topk = 5, 8
+    x = randn(rows, topk, width, generator=gen)
+    x[0, 0] = -0.0
+    x[0, 1] = 0.0
+    if format in ("i8", "i8r"):
+        x[0, 2] = randn(width, generator=gen) * 1e-6
+        x[0, 3, 0], x[0, 3, 64], x[0, 3, 128] = float("nan"), float("inf"), -float("inf")
+        x[0, 4, :64] = torch.arange(64, dtype=torch.float32) - 31.5
+    expect = _encode(x, format).view(torch.uint8)
+    prog = compile_expert_partial_aot(width=width, topk=topk, format=format, rotated=False)
+    dtype = torch.bfloat16 if format == "bf16" else torch.uint8
+    cols = width if format == "bf16" else prog.geometry["row_bytes"]
+    empty = torch.empty(1, device="cuda")
+    data = x.cuda()
+    rowmap = torch.arange(rows, dtype=torch.int32, device="cuda").view(torch.uint32)
+    out = torch.empty(rows, topk, cols, dtype=dtype, device="cuda")
+    out.view(torch.uint8).fill_(0xA5)
+    prog.launch(data, empty, empty, empty, rowmap, out, scalars=[rows, rows, 0, 0])
+    torch.cuda.synchronize()
+    got = out.cpu().view(torch.uint8)
+    assert torch.equal(got, expect)
+    # 0xFFFFFFFF sentinel and OOB row >= rows leave their slots untouched.
+    sent_map = torch.tensor([0, -1, 2, rows, rows - 1], dtype=torch.int32, device="cuda").view(torch.uint32)
+    out_sent = torch.empty_like(out)
+    out_sent.view(torch.uint8).fill_(0x55)
+    prog.launch(data, empty, empty, empty, sent_map, out_sent, scalars=[rows, rows, 0, 0])
+    torch.cuda.synchronize()
+    got_sent = out_sent.cpu().view(torch.uint8)
+    assert torch.equal(got_sent[0], got[0])
+    assert (got_sent[1] == 0x55).all()
+    assert torch.equal(got_sent[2], got[2])
+    assert (got_sent[3] == 0x55).all()
+    assert torch.equal(got_sent[4], got[rows - 1])
+    # Single-row launch matches the full-batch output byte-for-byte.
+    one = torch.empty(1, topk, cols, dtype=dtype, device="cuda")
+    prog.launch(data, empty, empty, empty, rowmap[rows - 1:rows], one, scalars=[1, rows, 0, 0])
+    torch.cuda.synchronize()
+    assert torch.equal(one.cpu().view(torch.uint8), got[rows - 1:rows])
+
+
 def test_ergo_reply_timing():
     """Writer and reader time per format at the Ergo prefill shape (set B12X_REPLY_TIMING to a JSON path).
 
