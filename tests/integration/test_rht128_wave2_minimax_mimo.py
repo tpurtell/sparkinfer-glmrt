@@ -9,10 +9,14 @@ Covers:
       ``rht128_fp32_emulate(..., layout="strided32").bfloat16()``, reusing unrotated ``i4m`` sealers.
     - Fused read-only forward Q rotation + fused inverse V rotation inside ``PagedForwardKernel``:
       consecutive repeated calls on the exact same ``query`` prove zero input mutation and bitwise
-      repeatability; matches independent Torch oracle (open, sealed, mixed pages) and proves
-      ``Q @ K^T == (Q H) @ (K H)^T``; verifies base-2 LSE, poisoned tails, ``rows=0``, empty rows.
+      repeatability; matches independent FP64 Torch oracle (open, sealed, mixed pages) including
+      multi-tile full-warp extend (``8``, ``15``, ``19`` token requests across warps ``0..3`` and
+      ``packed_tile_start > 0``), proves ``Q @ K^T == (Q H) @ (K H)^T`` across all heads/layers,
+      cross-checks unrotated ``i4m`` vs rotated ``i4mr`` end-to-end, and verifies base-2 LSE,
+      poisoned tails, ``rows=0``, empty rows.
     - Big-PID ``pid * page_stride > 2^31`` Int64 addressing, strict ``spec == decode`` bitwise
-      invariance across widths ``1..=64``, and frozen CUDA graph capture/replay with 0 allocs.
+      invariance across widths ``1..=64``, and frozen CUDA graph capture/replay (both decode and
+      multi-tile extend with distinct in-place sign vectors) with 0 allocs.
   - MiMo-V2 V-only ``i8:i4mr`` (``mimo`` ``h64/4``, ``mimo2`` ``h32/2``, ``mimop`` ``h128/8``,
     ``mimop2`` ``h64/4``, ``full`` layers only, ``decode`` & ``prefill``):
     - ``mimo_full_qkv_post`` (``v_signs`` only, no ``k_signs``): Q and 192-dim INT8 K are bitwise
@@ -20,10 +24,12 @@ Covers:
       rotated V oracle bitwise; reuses unrotated ``i8:i4m`` sealers.
     - Decode (``MimoGqaAttention(direct=False)`` + fused ``_RhtMimoSplitMerge128``, 0 B extra
       scratch) and prefill (fused inverse in ``MimoGqaAttention(direct=True)`` via dead K/V SMEM,
-      ``attention_scratch_bytes == 1024 B``) match independent Torch oracle on open, sealed, and
-      mixed pages, with poisoned tails, ``rows=0``, and empty ``pos=-1`` rows.
+      ``attention_scratch_bytes == 1024 B``) match independent Torch oracle and cross-check
+      unrotated ``i8:i4m`` end-to-end on open, sealed, and mixed pages, with poisoned tails,
+      ``rows=0``, and empty ``pos=-1`` rows.
     - Big-PID ``pid * page_stride > 2^31`` Int64 addressing (decode + prefill), strict
-      ``spec == decode`` bitwise invariance across ``1..=64``, and frozen CUDA graph replay.
+      ``spec == decode`` bitwise invariance across ``1..=64``, and frozen CUDA graph replay
+      (both decode and multi-CTA prefill with distinct in-place sign vectors).
 """
 from __future__ import annotations
 
@@ -33,6 +39,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x.attention._shared.gqa_int_cache import (
@@ -122,6 +129,103 @@ def _rot_strided32(x: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
 
 def _inv_strided32(x: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
     return rht128_fp32_emulate(x.cpu(), signs, inverse=True, layout="strided32").bfloat16()
+
+
+def _torch_minimax_i4mr_oracle(
+    q: torch.Tensor,
+    kp: torch.Tensor,
+    vp: torch.Tensor,
+    kl,
+    vl,
+    n_pages: int,
+    selected: torch.Tensor,
+    visible: list[int],
+    ks: torch.Tensor,
+    vs: torch.Tensor,
+    *,
+    heads: int,
+    rows: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Independent FP64 Torch oracle over unpacked physical rotated MiniMax pages + inverse RHT_128."""
+    device = q.device
+    qh = heads * 16
+    qr_ref = _rot_strided32(q[:rows], ks).to(device)
+    kd = torch.cat([_unpack_planar_page(kp[p], kl, True) for p in range(n_pages)], dim=0)
+    vd = torch.cat([_unpack_planar_page(vp[p], vl, True) for p in range(n_pages)], dim=0)
+    inv_ln2 = 1.0 / math.log(2.0)
+    oracle_f32 = torch.zeros((rows, qh, 128), device=device, dtype=torch.float32)
+    oracle_lse = torch.full((rows, qh), float("-inf"), device=device, dtype=torch.float32)
+    for r in range(rows):
+        for h in range(heads):
+            hits = selected[h, r][selected[h, r] >= 0].tolist()
+            pos_list = [p for b in hits for p in range(b * 128, min((b + 1) * 128, visible[r]))]
+            if not pos_list:
+                continue
+            pos_t = torch.tensor(pos_list, device=device, dtype=torch.int64)
+            qr = qr_ref[r, h * 16 : (h + 1) * 16].double()
+            kr = kd[pos_t, h].double()
+            vr = vd[pos_t, h].double()
+            scores = qr @ kr.T * (128 ** -0.5)
+            oracle_lse[r, h * 16 : (h + 1) * 16] = (torch.logsumexp(scores, dim=-1) * inv_ln2).float()
+            oracle_f32[r, h * 16 : (h + 1) * 16] = (torch.softmax(scores, dim=-1) @ vr).float()
+    return _inv_strided32(oracle_f32, vs).to(device), oracle_lse
+
+
+def _torch_minimax_unrot_bf16_oracle(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    selected: torch.Tensor,
+    visible: list[int],
+    *,
+    heads: int,
+    rows: int,
+) -> torch.Tensor:
+    """Unrotated FP64 attention reference directly on unrotated BF16 Q/K/V (no RHT anywhere)."""
+    device = q.device
+    qh = heads * 16
+    out = torch.zeros((rows, qh, 128), device=device, dtype=torch.bfloat16)
+    for r in range(rows):
+        for h in range(heads):
+            hits = selected[h, r][selected[h, r] >= 0].tolist()
+            pos_list = [p for b in hits for p in range(b * 128, min((b + 1) * 128, visible[r]))]
+            if not pos_list:
+                continue
+            pos_t = torch.tensor(pos_list, device=device, dtype=torch.int64)
+            qr = q[r, h * 16 : (h + 1) * 16].double()
+            kr = k[pos_t, h].double()
+            vr = v[pos_t, h].double()
+            scores = qr @ kr.T * (128 ** -0.5)
+            out[r, h * 16 : (h + 1) * 16] = (torch.softmax(scores, dim=-1) @ vr).bfloat16()
+    return out
+
+
+def _torch_mimo_unrot_bf16_oracle(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    positions: torch.Tensor,
+    *,
+    kv_heads: int,
+    softmax_scale: float,
+) -> torch.Tensor:
+    """Unrotated attention reference directly on unrotated BF16 Q/K/V (no RHT anywhere)."""
+    rows, heads, _ = q.shape
+    group = heads // kv_heads
+    outs = []
+    for r in range(rows):
+        pos = int(positions[r].item())
+        if pos < 0:
+            outs.append(torch.zeros((heads, 128), dtype=torch.bfloat16, device=q.device))
+            continue
+        n_keys = pos + 1
+        qr = q[r].view(kv_heads, group, 192).double()
+        kf = k[:n_keys].permute(1, 0, 2).double()
+        vf = v[:n_keys].permute(1, 0, 2).double()
+        scores = torch.einsum("hgd,hnd->hgn", qr, kf) * softmax_scale
+        probs = torch.softmax(scores, dim=-1)
+        outs.append(torch.einsum("hgn,hnd->hgd", probs, vf).reshape(heads, 128).bfloat16())
+    return torch.stack(outs, dim=0)
 
 
 # ---------------------------------------------------------------------------
@@ -382,22 +486,50 @@ def test_minimax_i4mr_e2e_oracle_readonly_query_and_seal_gpu(heads: int, mode: s
     seal_lr.launch(lr[:, plane_c:], vp, lr_starts, lr_pids, scalars=[n_pages, 3])
     torch.cuda.synchronize()
 
+    # Also build unrotated i4m cache from the EXACT SAME unrotated K/V for end-to-end cross-check!
+    kp_unrot = torch.full((n_pages, kp_layout.page_stride_bytes), 0xEE, device=device, dtype=torch.uint8)
+    vp_unrot = torch.full((n_pages, vp_layout.page_stride_bytes), 0xEE, device=device, dtype=torch.uint8)
+    staging_unrot = torch.full((2, 64, stage_c), -91.0, device=device, dtype=torch.bfloat16)
+    lr_unrot = torch.full((n_tokens, stage_c), -91.0, device=device, dtype=torch.bfloat16)
+    pack_unrot = minimax.compile_minimax_kv_pack_aot(heads=heads, kv_format="i4m", live_rows=False)
+    pack_unrot.launch(
+        k, v, slots, kp_unrot, vp_unrot, staging_unrot, ss, lr_unrot,
+        scalars=[n_tokens, 64 * stage_c, stage_c],
+    )
+    torch.cuda.synchronize()
+    kp_unrot_open = kp_unrot.clone()
+    vp_unrot_open = vp_unrot.clone()
+    seal_s.launch(staging_unrot, kp_unrot, s_slots, s_pids, scalars=[64 * stage_c, n_pages, 1])
+    seal_lr.launch(lr_unrot, kp_unrot, lr_starts, lr_pids, scalars=[n_pages, 3])
+    seal_s.launch(staging_unrot[:, :, plane_c:], vp_unrot, s_slots, s_pids, scalars=[64 * stage_c, n_pages, 1])
+    seal_lr.launch(lr_unrot[:, plane_c:], vp_unrot, lr_starts, lr_pids, scalars=[n_pages, 3])
+    torch.cuda.synchronize()
+
     # Also build sealed-only pages 0..3 for pure-sealed check.
     cap, rows = 16, 8
     gen = torch.Generator(device=device).manual_seed(4933 + heads)
     q = (torch.randn((cap, qh, 128), generator=gen, device=device) * 0.45).bfloat16()
     q_before = q.clone()
-    qr_ref = _rot_strided32(q[:rows], ks).to(device)
 
-    # Verify mathematical orthogonality Q @ K^T == (Q H) @ (K H)^T directly
-    # (exact to FP32 machine precision in FP32, and within 1 BF16 ULP after BF16 rounding)!
-    qr_f32 = rht128_fp32_emulate(q[:4, :4].cpu(), ks, layout="strided32").to(device)
-    kr_f32 = rht128_fp32_emulate(k[:16, :1].cpu(), ks, layout="strided32").to(device)
-    raw_dots = torch.einsum("rqd,tkd->rtqk", q[:4, :4].double(), k[:16, :1].double())
-    rot_dots_f32 = torch.einsum("rqd,tkd->rtqk", qr_f32.double(), kr_f32.double())
-    rot_dots_bf16 = torch.einsum("rqd,tkd->rtqk", qr_ref[:4, :4].double(), kr_ref[:16, :1].to(device).double())
-    assert (raw_dots - rot_dots_f32).abs().max().item() < 1e-4
-    assert (raw_dots - rot_dots_bf16).abs().max().item() < 0.25
+    # Verify mathematical orthogonality Q @ K^T == (Q H) @ (K H)^T across ALL rows, ALL Q/KV heads,
+    # 64 K tokens, full D=128 head dim, and multiple distinct layer sign seeds!
+    q_ortho = q[:rows].view(rows, heads, 16, 128)
+    k_ortho = k[:64]
+    raw_dots = torch.einsum("rhgd,thd->rthg", q_ortho.double(), k_ortho.double())
+    for ortho_layer in (0, 11 + heads, 37):
+        (ks_l, _), _ = _make_signs(layer=ortho_layer, device=device)
+        qr_f32 = rht128_fp32_emulate(q[:rows].cpu(), ks_l, layout="strided32").to(device).view(rows, heads, 16, 128)
+        kr_f32 = rht128_fp32_emulate(k_ortho.cpu(), ks_l, layout="strided32").to(device)
+        rot_dots_f32 = torch.einsum("rhgd,thd->rthg", qr_f32.double(), kr_f32.double())
+        assert (raw_dots - rot_dots_f32).abs().max().item() < 1e-4, f"FP32 ortho failed at layer={ortho_layer}"
+        qr_bf16 = _rot_strided32(q[:rows], ks_l).to(device).view(rows, heads, 16, 128)
+        kr_bf16 = _rot_strided32(k_ortho, ks_l).to(device)
+        rot_dots_bf16 = torch.einsum("rhgd,thd->rthg", qr_bf16.double(), kr_bf16.double())
+        _assert_close_to_oracle(
+            rot_dots_bf16.float(), raw_dots.float(),
+            label=f"minimax_ortho_bf16_h{heads}_layer{ortho_layer}",
+            cos_min=0.9999, rel_l2_max=0.01,
+        )
 
     table = torch.arange(n_pages, device=device, dtype=torch.int32).repeat(cap, 1).contiguous()
     if mode == "extend":
@@ -423,9 +555,17 @@ def test_minimax_i4mr_e2e_oracle_readonly_query_and_seal_gpu(heads: int, mode: s
         max_rows=cap, max_batch=cap, mode=mode,
         query_heads=qh, kv_heads=heads, kv_format="i4mr", live_rows=False,
     )
+    prog_unrot = minimax_attention.compile_minimax_attention_aot(
+        max_rows=cap, max_batch=cap, mode=mode,
+        query_heads=qh, kv_heads=heads, kv_format="i4m", live_rows=False,
+    )
     scratch = torch.empty(prog.scratch_bytes(cap)["scratch"], device=device, dtype=torch.uint8)
+    unrot_bf16_ref = _torch_minimax_unrot_bf16_oracle(q, k, v, selected, visible, heads=heads, rows=rows)
 
-    for label, kp_cur, vp_cur in (("open", kp_open, vp_open), ("mixed_sealed_open", kp, vp)):
+    for label, kp_cur, vp_cur, kp_u, vp_u in (
+        ("open", kp_open, vp_open, kp_unrot_open, vp_unrot_open),
+        ("mixed_sealed_open", kp, vp, kp_unrot, vp_unrot),
+    ):
         out1 = torch.full_like(q, -91.0)
         lse1 = torch.full((cap, qh), -91.0, device=device, dtype=torch.float32)
         prog.launch(
@@ -455,28 +595,48 @@ def test_minimax_i4mr_e2e_oracle_readonly_query_and_seal_gpu(heads: int, mode: s
         assert (out1[rows - 1] == 0).all()
         assert torch.isneginf(lse1[rows - 1]).all()
 
-        # Independent Torch oracle over unpacked physical rotated pages + FP32 inverse RHT_128!
-        kd = torch.cat([_unpack_planar_page(kp_cur[p], kl, True) for p in range(n_pages)], dim=0)
-        vd = torch.cat([_unpack_planar_page(vp_cur[p], vl, True) for p in range(n_pages)], dim=0)
-        inv_ln2 = 1.0 / math.log(2.0)
-        oracle_f32 = torch.zeros((rows - 1, qh, 128), device=device, dtype=torch.float32)
-        oracle_lse = torch.zeros((rows - 1, qh), device=device, dtype=torch.float32)
-        for r in range(rows - 1):
-            for h in range(heads):
-                hits = selected[h, r][selected[h, r] >= 0].tolist()
-                pos_list = [p for b in hits for p in range(b * 128, min((b + 1) * 128, visible[r]))]
-                pos_t = torch.tensor(pos_list, device=device, dtype=torch.int64)
-                qr = qr_ref[r, h * 16 : (h + 1) * 16].double()
-                kr = kd[pos_t, h].double()
-                vr = vd[pos_t, h].double()
-                scores = qr @ kr.T * (128 ** -0.5)
-                oracle_lse[r, h * 16 : (h + 1) * 16] = (torch.logsumexp(scores, dim=-1) * inv_ln2).float()
-                oracle_f32[r, h * 16 : (h + 1) * 16] = (torch.softmax(scores, dim=-1) @ vr).float()
-        oracle_bf16 = _inv_strided32(oracle_f32, vs).to(device)
-        _assert_close_to_oracle(
-            out1[: rows - 1], oracle_bf16, label=f"minimax_i4mr_h{heads}_{mode}_{label}"
+        # Independent FP64 Torch oracle over unpacked physical rotated pages + FP32 inverse RHT_128!
+        oracle_bf16, oracle_lse = _torch_minimax_i4mr_oracle(
+            q, kp_cur, vp_cur, kl, vl, n_pages, selected, visible, ks, vs, heads=heads, rows=rows,
         )
-        assert (lse1[: rows - 1] - oracle_lse).abs().max().item() < 0.05
+        _assert_close_to_oracle(
+            out1[: rows - 1], oracle_bf16[: rows - 1], label=f"minimax_i4mr_h{heads}_{mode}_{label}"
+        )
+        assert (lse1[: rows - 1] - oracle_lse[: rows - 1]).abs().max().item() < 0.05
+
+        # End-to-end unrotated i4m vs rotated i4mr cross-check + unrotated exact BF16 reference!
+        out_unrot = torch.full_like(q, -91.0)
+        lse_unrot = torch.full((cap, qh), -91.0, device=device, dtype=torch.float32)
+        prog_unrot.launch(
+            q, kp_u, vp_u, table, lengths, cu, selected, out_unrot, lse_unrot, scratch,
+            scalars=[rows, len(lengths), n_pages, n_pages],
+        )
+        torch.cuda.synchronize()
+        _assert_close_to_oracle(
+            out1[: rows - 1], out_unrot[: rows - 1],
+            label=f"minimax_i4mr_vs_i4m_unrot_h{heads}_{mode}_{label}",
+            cos_min=0.985, rel_l2_max=0.18,
+        )
+        _assert_close_to_oracle(
+            out1[: rows - 1], unrot_bf16_ref[: rows - 1],
+            label=f"minimax_i4mr_vs_bf16_unrot_h{heads}_{mode}_{label}",
+            cos_min=0.985, rel_l2_max=0.18,
+        )
+
+    # Negative sign/layer coherence check: mismatched layer signs MUST diverge from unrotated output!
+    _, (kwds_bad, vwds_bad) = _make_signs(layer=77 + heads, device=device)
+    out_bad = torch.full_like(q, -91.0)
+    lse_bad = torch.full((cap, qh), -91.0, device=device, dtype=torch.float32)
+    prog.launch(
+        q, kp, vp, table, lengths, cu, selected, out_bad, lse_bad, scratch, kwds_bad, vwds_bad,
+        scalars=[rows, len(lengths), n_pages, n_pages],
+    )
+    torch.cuda.synchronize()
+    bad_cos = F.cosine_similarity(
+        out_bad[: rows - 1].float().reshape(1, -1),
+        unrot_bf16_ref[: rows - 1].float().reshape(1, -1),
+    ).item()
+    assert bad_cos < 0.5, f"minimax {mode}: mismatched signs unexpectedly close (cos={bad_cos:.4f})"
 
     # rows=0 leaves poisoned outputs untouched and query untouched.
     out0 = torch.full_like(q, -91.0)
@@ -488,6 +648,289 @@ def test_minimax_i4mr_e2e_oracle_readonly_query_and_seal_gpu(heads: int, mode: s
     torch.cuda.synchronize()
     assert (out0 == -91.0).all() and (lse0 == -91.0).all()
     assert torch.equal(q, q_before)
+
+
+@pytest.mark.parametrize("heads", [4, 2])
+def test_minimax_i4mr_extend_multitile_and_cuda_graph_gpu(heads: int) -> None:
+    """Multi-tile & full-warp MiniMax i4mr extend (8, 15, 19 tokens) + frozen CUDA graph replay.
+
+    Explicitly exercises:
+      - 8-token full Q tile (all 4 warps 0..3, fused loader rows 64..127, epilogue sQ slices
+        for warps 2..3 at forward_extend_generic.py:6392);
+      - 15-token (2 Q tiles, packed_tile_start=128, partial warp 3 + empty row inside tile 1)
+        and 19-token (3 Q tiles, full warps 0..3 at packed_tile_start=128 + partial tile 2 at
+        packed_tile_start=256) requests at both h64/4 and h32/2;
+      - Bit-exact read-only query, per-warp & per-tile FP64 Torch oracle checks, unrotated i4m
+        end-to-end cross-check, and CUDA graph capture/replay with distinct sign vectors!
+    """
+    require_b12x()
+    device = torch.device("cuda")
+    qh = heads * 16
+    kl = gqa_record_layout(heads, 128, 0, "i4m")
+    vl = gqa_record_layout(heads, 128, 0, "i4m")
+    kp_layout = gqa_bms_page_layout(kl, page_rows=64)
+    vp_layout = gqa_bms_page_layout(vl, page_rows=64)
+    plane_c = heads * 128
+    stage_c = 2 * plane_c
+
+    (ks_a, vs_a), (kwds_a, vwds_a) = _make_signs(layer=17 + heads, device=device)
+    (ks_b, vs_b), (kwds_b, vwds_b) = _make_signs(layer=73 + heads, device=device)
+
+    n_pages, n_tokens = 6, 365
+    k = _make_biased((n_tokens, heads, 128), device=device, seed=4961 + heads)
+    v = _make_biased((n_tokens, heads, 128), device=device, seed=4962 + heads)
+    slots = torch.arange(n_tokens, device=device, dtype=torch.int64)
+    ss = torch.full((n_tokens,), -1, device=device, dtype=torch.int32)
+    ss[:64] = 0
+    ss[320:] = 1
+
+    pack_rht = minimax.compile_minimax_kv_pack_aot(heads=heads, kv_format="i4mr", live_rows=False)
+    pack_unrot = minimax.compile_minimax_kv_pack_aot(heads=heads, kv_format="i4m", live_rows=False)
+    seal_s = minimax.compile_minimax_bms_seal_aot(heads=heads, kv_format="i4m")
+    seal_lr = minimax.compile_minimax_bms_seal_from_aot(heads=heads, kv_format="i4m")
+    s_slots = torch.tensor([0], device=device, dtype=torch.int32)
+    s_pids = torch.tensor([0], device=device, dtype=torch.int32)
+    lr_starts = torch.tensor([64, 128, 192], device=device, dtype=torch.int32)
+    lr_pids = torch.tensor([1, 2, 3], device=device, dtype=torch.int32)
+
+    staging = torch.full((2, 64, stage_c), -91.0, device=device, dtype=torch.bfloat16)
+    lr = torch.full((n_tokens, stage_c), -91.0, device=device, dtype=torch.bfloat16)
+
+    def _pack_and_seal_rht(kp_dst: torch.Tensor, vp_dst: torch.Tensor, kw: torch.Tensor, vw: torch.Tensor):
+        kp_dst.fill_(0xEE)
+        vp_dst.fill_(0xEE)
+        pack_rht.launch(
+            k, v, slots, kp_dst, vp_dst, staging, ss, lr, kw, vw,
+            scalars=[n_tokens, 64 * stage_c, stage_c],
+        )
+        torch.cuda.synchronize()
+        kp_open_snap = kp_dst.clone()
+        vp_open_snap = vp_dst.clone()
+        seal_s.launch(staging, kp_dst, s_slots, s_pids, scalars=[64 * stage_c, n_pages, 1])
+        seal_lr.launch(lr, kp_dst, lr_starts, lr_pids, scalars=[n_pages, 3])
+        seal_s.launch(staging[:, :, plane_c:], vp_dst, s_slots, s_pids, scalars=[64 * stage_c, n_pages, 1])
+        seal_lr.launch(lr[:, plane_c:], vp_dst, lr_starts, lr_pids, scalars=[n_pages, 3])
+        torch.cuda.synchronize()
+        return kp_open_snap, vp_open_snap
+
+    kp = torch.empty((n_pages, kp_layout.page_stride_bytes), device=device, dtype=torch.uint8)
+    vp = torch.empty((n_pages, vp_layout.page_stride_bytes), device=device, dtype=torch.uint8)
+    kp_open, vp_open = _pack_and_seal_rht(kp, vp, kwds_a, vwds_a)
+
+    # Unrotated i4m cache for multi-tile end-to-end cross-check.
+    kp_unrot = torch.full((n_pages, kp_layout.page_stride_bytes), 0xEE, device=device, dtype=torch.uint8)
+    vp_unrot = torch.full((n_pages, vp_layout.page_stride_bytes), 0xEE, device=device, dtype=torch.uint8)
+    pack_unrot.launch(
+        k, v, slots, kp_unrot, vp_unrot, staging, ss, lr,
+        scalars=[n_tokens, 64 * stage_c, stage_c],
+    )
+    seal_s.launch(staging, kp_unrot, s_slots, s_pids, scalars=[64 * stage_c, n_pages, 1])
+    seal_lr.launch(lr, kp_unrot, lr_starts, lr_pids, scalars=[n_pages, 3])
+    seal_s.launch(staging[:, :, plane_c:], vp_unrot, s_slots, s_pids, scalars=[64 * stage_c, n_pages, 1])
+    seal_lr.launch(lr[:, plane_c:], vp_unrot, lr_starts, lr_pids, scalars=[n_pages, 3])
+    torch.cuda.synchronize()
+
+    # Batch of 3 extend requests: 8 tokens (full tile 0, warps 0..3), 15 tokens (tiles 0..1,
+    # packed_tile_start=128 + empty row 22 in warp 3), 19 tokens (tiles 0..2, packed_tile_start=128/256).
+    cap = 64
+    req_lens = [8, 15, 19]
+    req_cache_lens = [n_tokens, 256, n_tokens]
+    rows = sum(req_lens)  # 42
+    batch = len(req_lens)
+    cu_list = [0, 8, 23, 42]
+    cu = torch.tensor(cu_list, device=device, dtype=torch.int32)
+    lengths = torch.tensor(req_cache_lens, device=device, dtype=torch.int32)
+    visible: list[int] = []
+    for req_idx, (q_len, c_len) in enumerate(zip(req_lens, req_cache_lens)):
+        for tok in range(q_len):
+            visible.append(c_len - q_len + tok + 1)
+    assert len(visible) == rows
+
+    empty_row = 22  # last token of 15-token req (tile 1, warp 3, packed_tile_start=128)
+    valid_rows = [r for r in range(rows) if r != empty_row]
+    selected = torch.full((heads, cap, 16), -1, device=device, dtype=torch.int32)
+    for h in range(heads):
+        for r in valid_rows:
+            n_blk = (visible[r] + 127) // 128
+            if n_blk >= 3 and (r + h) % 3 == 0:
+                # Non-uniform block subset inside the same 8-token union tile -> exercises union_masks!
+                selected[h, r, 0] = 0
+                selected[h, r, 1] = n_blk - 1
+            else:
+                selected[h, r, :n_blk] = torch.arange(n_blk, device=device, dtype=torch.int32)
+
+    gen = torch.Generator(device=device).manual_seed(4963 + heads)
+    q = (torch.randn((cap, qh, 128), generator=gen, device=device) * 0.45).bfloat16()
+    q_before = q.clone()
+    table = torch.arange(n_pages, device=device, dtype=torch.int32).repeat(cap, 1).contiguous()
+
+    ext = minimax_attention.compile_minimax_attention_aot(
+        max_rows=cap, max_batch=cap, mode="extend",
+        query_heads=qh, kv_heads=heads, kv_format="i4mr", live_rows=False,
+    )
+    ext_unrot = minimax_attention.compile_minimax_attention_aot(
+        max_rows=cap, max_batch=cap, mode="extend",
+        query_heads=qh, kv_heads=heads, kv_format="i4m", live_rows=False,
+    )
+    scratch = torch.empty(ext.scratch_bytes(cap)["scratch"], device=device, dtype=torch.uint8)
+
+    # Slices verifying EVERY warp of the 8-token full tile AND every tile with packed_tile_start > 0!
+    check_slices = (
+        ("req8_warp0", slice(0, 2)),
+        ("req8_warp1", slice(2, 4)),
+        ("req8_warp2", slice(4, 6)),
+        ("req8_warp3", slice(6, 8)),
+        ("req15_tile0", slice(8, 16)),
+        ("req15_tile1_p128", slice(16, 22)),
+        ("req19_tile0", slice(23, 31)),
+        ("req19_tile1_p128_full4w", slice(31, 39)),
+        ("req19_tile2_p256", slice(39, 42)),
+    )
+
+    eager_a = None
+    eager_lse_a = None
+    for label, kp_cur, vp_cur in (("open", kp_open, vp_open), ("mixed_sealed_open", kp, vp)):
+        out1 = torch.full_like(q, -91.0)
+        lse1 = torch.full((cap, qh), -91.0, device=device, dtype=torch.float32)
+        ext.launch(
+            q, kp_cur, vp_cur, table, lengths, cu, selected, out1, lse1, scratch, kwds_a, vwds_a,
+            scalars=[rows, batch, n_pages, n_pages],
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(q, q_before), f"minimax extend multitile {label}: query mutated!"
+        assert (out1[rows:] == -91.0).all() and (lse1[rows:] == -91.0).all()
+        assert (out1[empty_row] == 0).all() and torch.isneginf(lse1[empty_row]).all()
+
+        # Consecutive call on the exact same query buffer must be 100% bitwise identical.
+        out2 = torch.full_like(q, -91.0)
+        lse2 = torch.full((cap, qh), -91.0, device=device, dtype=torch.float32)
+        ext.launch(
+            q, kp_cur, vp_cur, table, lengths, cu, selected, out2, lse2, scratch, kwds_a, vwds_a,
+            scalars=[rows, batch, n_pages, n_pages],
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(q, q_before)
+        assert torch.equal(out1, out2) and torch.equal(lse1, lse2)
+
+        oracle_bf16, oracle_lse = _torch_minimax_i4mr_oracle(
+            q, kp_cur, vp_cur, kl, vl, n_pages, selected, visible, ks_a, vs_a, heads=heads, rows=rows,
+        )
+        for sl_name, sl in check_slices:
+            _assert_close_to_oracle(
+                out1[sl], oracle_bf16[sl],
+                label=f"minimax_i4mr_extend_h{heads}_{label}_{sl_name}",
+            )
+            assert (lse1[sl] - oracle_lse[sl]).abs().max().item() < 0.05, (
+                f"minimax_i4mr_extend_h{heads}_{label}_{sl_name}: LSE drift"
+            )
+        if label == "mixed_sealed_open":
+            eager_a, eager_lse_a = out1, lse1
+
+    assert eager_a is not None and eager_lse_a is not None
+
+    # End-to-end unrotated i4m vs rotated i4mr multi-tile extend cross-check.
+    out_unrot = torch.full_like(q, -91.0)
+    lse_unrot = torch.full((cap, qh), -91.0, device=device, dtype=torch.float32)
+    ext_unrot.launch(
+        q, kp_unrot, vp_unrot, table, lengths, cu, selected, out_unrot, lse_unrot, scratch,
+        scalars=[rows, batch, n_pages, n_pages],
+    )
+    torch.cuda.synchronize()
+    _assert_close_to_oracle(
+        eager_a[valid_rows], out_unrot[valid_rows],
+        label=f"minimax_i4mr_vs_i4m_multitile_extend_h{heads}",
+        cos_min=0.985, rel_l2_max=0.18,
+    )
+
+    # Frozen CUDA graph capture & replay for multi-tile MiniMax i4mr extend (MTP verify / prefill),
+    # verifying stable device addresses, 0 replay allocs, bitwise repeatability, AND distinct sign
+    # vectors swapped in-place across replays of the SAME captured graph!
+    kp_buf = kp.clone()
+    vp_buf = vp.clone()
+    kwds_buf = kwds_a.clone()
+    vwds_buf = vwds_a.clone()
+    g_out = torch.full_like(q, -91.0)
+    g_lse = torch.full((cap, qh), -91.0, device=device, dtype=torch.float32)
+    stable_ptrs = (
+        q.data_ptr(), kp_buf.data_ptr(), vp_buf.data_ptr(), g_out.data_ptr(),
+        g_lse.data_ptr(), scratch.data_ptr(), kwds_buf.data_ptr(), vwds_buf.data_ptr(),
+    )
+
+    with kernel_resolution_guard(f"MiniMax i4mr h{heads} multi-tile extend CUDA graph"):
+        # Warm up on fixed buffers, then capture.
+        ext.launch(
+            q, kp_buf, vp_buf, table, lengths, cu, selected, g_out, g_lse, scratch, kwds_buf, vwds_buf,
+            scalars=[rows, batch, n_pages, n_pages],
+        )
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            ext.launch(
+                q, kp_buf, vp_buf, table, lengths, cu, selected, g_out, g_lse, scratch, kwds_buf, vwds_buf,
+                scalars=[rows, batch, n_pages, n_pages],
+            )
+
+        # Replays 1 & 2 (Layer A signs): bitwise identical to eager_a, 0 allocs, stable addresses!
+        for _ in range(2):
+            g_out.fill_(-91.0)
+            g_lse.fill_(-91.0)
+            allocated = torch.cuda.memory_allocated()
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_allocated() == allocated
+            assert (
+                q.data_ptr(), kp_buf.data_ptr(), vp_buf.data_ptr(), g_out.data_ptr(),
+                g_lse.data_ptr(), scratch.data_ptr(), kwds_buf.data_ptr(), vwds_buf.data_ptr(),
+            ) == stable_ptrs
+            assert torch.equal(g_out, eager_a)
+            assert torch.equal(g_lse, eager_lse_a)
+            assert torch.equal(q, q_before)
+
+        # Dynamic sign-pointer probe: update vwds_buf in-place without repacking -> output MUST change!
+        vwds_buf.copy_(vwds_b)
+        g_out.fill_(-91.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert not torch.equal(g_out[:rows], eager_a[:rows]), "Captured extend graph ignored live v_signs update!"
+
+        # Replays 3 & 4 (distinct Layer B signs, coherent cache packed in-place -> NO recapture!).
+        _pack_and_seal_rht(kp_buf, vp_buf, kwds_b, vwds_b)
+        kwds_buf.copy_(kwds_b)
+        vwds_buf.copy_(vwds_b)
+        eager_b = torch.full_like(q, -91.0)
+        eager_lse_b = torch.full((cap, qh), -91.0, device=device, dtype=torch.float32)
+        ext.launch(
+            q, kp_buf, vp_buf, table, lengths, cu, selected, eager_b, eager_lse_b, scratch, kwds_buf, vwds_buf,
+            scalars=[rows, batch, n_pages, n_pages],
+        )
+        torch.cuda.synchronize()
+        oracle_b, oracle_lse_b = _torch_minimax_i4mr_oracle(
+            q, kp_buf, vp_buf, kl, vl, n_pages, selected, visible, ks_b, vs_b, heads=heads, rows=rows,
+        )
+        for sl_name, sl in check_slices:
+            _assert_close_to_oracle(
+                eager_b[sl], oracle_b[sl],
+                label=f"minimax_i4mr_extend_graph_layerB_h{heads}_{sl_name}",
+            )
+            assert (eager_lse_b[sl] - oracle_lse_b[sl]).abs().max().item() < 0.05
+        assert not torch.equal(eager_b[:rows], eager_a[:rows])
+
+        for _ in range(2):
+            g_out.fill_(-91.0)
+            g_lse.fill_(-91.0)
+            allocated = torch.cuda.memory_allocated()
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_allocated() == allocated
+            assert (
+                q.data_ptr(), kp_buf.data_ptr(), vp_buf.data_ptr(), g_out.data_ptr(),
+                g_lse.data_ptr(), scratch.data_ptr(), kwds_buf.data_ptr(), vwds_buf.data_ptr(),
+            ) == stable_ptrs
+            assert torch.equal(g_out, eager_b)
+            assert torch.equal(g_lse, eager_lse_b)
+            assert torch.equal(q, q_before)
+            assert (g_out[rows:] == -91.0).all() and (g_lse[rows:] == -91.0).all()
+            assert (g_out[empty_row] == 0).all() and torch.isneginf(g_lse[empty_row]).all()
 
 
 @pytest.mark.parametrize("heads", [4, 2])
@@ -802,29 +1245,29 @@ def test_mimo_i8_i4mr_e2e_oracle_and_seal_gpu(fam: str) -> None:
         assert torch.equal(kp_rht[: t1 - t0], kp_unr[: t1 - t0])
         assert torch.count_nonzero(cache_rht[p, page.headers_offset :]) == 0
 
-    # Save open-only snapshot before sealing.
+    # Save open-only snapshots before sealing (both rotated and unrotated!).
     cache_open = cache_rht.clone()
+    cache_unrot_open = cache_unrot.clone()
 
     # Reuse UNROTATED i8:i4m sealers (page 0 from staging, pages 1..2 from launch_rows; page 3 open).
     seal_s = ma.compile_mimo_bms_seal_aot(g, kv="i8:i4m")
     seal_lr = ma.compile_mimo_bms_seal_from_aot(g, kv="i8:i4m")
-    seal_s.launch(
-        stage_rht, cache_rht,
-        torch.tensor([0], device=device, dtype=torch.int32),
-        torch.tensor([0], device=device, dtype=torch.int32),
-        scalars=(64 * c, n_pages, 1),
-    )
-    seal_lr.launch(
-        lr_rht, cache_rht,
-        torch.tensor([64, 128], device=device, dtype=torch.int32),
-        torch.tensor([1, 2], device=device, dtype=torch.int32),
-        scalars=(n_pages, 2),
-    )
+    s_slots = torch.tensor([0], device=device, dtype=torch.int32)
+    s_pids = torch.tensor([0], device=device, dtype=torch.int32)
+    lr_starts = torch.tensor([64, 128], device=device, dtype=torch.int32)
+    lr_pids = torch.tensor([1, 2], device=device, dtype=torch.int32)
+    seal_s.launch(stage_rht, cache_rht, s_slots, s_pids, scalars=(64 * c, n_pages, 1))
+    seal_lr.launch(lr_rht, cache_rht, lr_starts, lr_pids, scalars=(n_pages, 2))
+    seal_s.launch(stage_unrot, cache_unrot, s_slots, s_pids, scalars=(64 * c, n_pages, 1))
+    seal_lr.launch(lr_unrot, cache_unrot, lr_starts, lr_pids, scalars=(n_pages, 2))
     torch.cuda.synchronize()
 
-    # 3. Decode (splits=1, 2, 4) & Prefill (1024 B scratch) readers on BOTH open & mixed sealed+open!
+    # 3. Decode (splits=1, 2, 4) & Prefill (1024 B scratch) readers on BOTH open & mixed sealed+open,
+    #    PLUS end-to-end cross-check against unrotated i8:i4m readers & unrotated BF16 reference!
     dec = ma.compile_mimo_attention_aot(g, kind="full", route="decode", max_rows=64, kv="i8:i4mr", live_rows=False)
     pre = ma.compile_mimo_attention_aot(g, kind="full", route="prefill", max_rows=4096, kv="i8:i4mr", live_rows=False)
+    dec_unrot = ma.compile_mimo_attention_aot(g, kind="full", route="decode", max_rows=64, kv="i8:i4m", live_rows=False)
+    pre_unrot = ma.compile_mimo_attention_aot(g, kind="full", route="prefill", max_rows=4096, kv="i8:i4m", live_rows=False)
     assert pre.scratch_bytes(4096)["scratch"] == 1024
     dec_scratch = torch.empty(dec.scratch_bytes(64)["scratch"], device=device, dtype=torch.uint8)
     pre_scratch = torch.empty(1024, device=device, dtype=torch.uint8)
@@ -838,7 +1281,30 @@ def test_mimo_i8_i4mr_e2e_oracle_and_seal_gpu(fam: str) -> None:
     pre_q = q_rht[n_tokens - prefill_rows :].contiguous()
     pre_q_before = pre_q.clone()
 
-    for label, physical in (("open", cache_open), ("mixed_sealed_open", cache_rht)):
+    dec_bf16_unrot = _torch_mimo_unrot_bf16_oracle(
+        eval_q, k_bf_ref, v_bf_ref, eval_pos, kv_heads=kv_heads, softmax_scale=g.softmax_scale,
+    )
+    pre_bf16_unrot = _torch_mimo_unrot_bf16_oracle(
+        pre_q, k_bf_ref, v_bf_ref, pre_pos, kv_heads=kv_heads, softmax_scale=g.softmax_scale,
+    )
+
+    for label, physical, physical_unrot in (
+        ("open", cache_open, cache_unrot_open),
+        ("mixed_sealed_open", cache_rht, cache_unrot),
+    ):
+        # Unrotated i8:i4m decode & prefill outputs on the exact same unrotated Q/K/V inputs.
+        out_dec_unrot = torch.full((len(eval_pos) + 3, heads, 128), -91.0, device=device, dtype=torch.bfloat16)
+        dec_unrot.launch(
+            eval_q, physical_unrot, eval_pos, table, out_dec_unrot, dec_scratch,
+            scalars=(len(eval_pos), 0, 2),
+        )
+        out_pre_unrot = torch.full((prefill_rows + 3, heads, 128), -91.0, device=device, dtype=torch.bfloat16)
+        pre_unrot.launch(
+            pre_q, physical_unrot, pre_pos, table, out_pre_unrot, pre_scratch,
+            scalars=(prefill_rows, 0),
+        )
+        torch.cuda.synchronize()
+
         # Decode across splits=1, 2, 4 + poisoned tail + empty pos=-1 -> 0.
         dec_oracle = _torch_mimo_i8_i4mr_oracle(
             eval_q, physical, table, eval_pos, vs, kv_heads=kv_heads, softmax_scale=g.softmax_scale,
@@ -857,6 +1323,16 @@ def test_mimo_i8_i4mr_e2e_oracle_and_seal_gpu(fam: str) -> None:
                 out[: len(eval_pos) - 1], dec_oracle[:-1],
                 label=f"mimo_{fam}_i8_i4mr_decode_s{splits}_{label}",
             )
+            _assert_close_to_oracle(
+                out[: len(eval_pos) - 1], out_dec_unrot[: len(eval_pos) - 1],
+                label=f"mimo_{fam}_i8_i4mr_vs_unrot_decode_s{splits}_{label}",
+                cos_min=0.985, rel_l2_max=0.18,
+            )
+            _assert_close_to_oracle(
+                out[: len(eval_pos) - 1], dec_bf16_unrot[:-1],
+                label=f"mimo_{fam}_i8_i4mr_vs_bf16_decode_s{splits}_{label}",
+                cos_min=0.985, rel_l2_max=0.18,
+            )
 
         # Prefill (fused inverse via dead K/V SMEM, 1024 B scratch) + poisoned tail.
         pre_oracle = _torch_mimo_i8_i4mr_oracle(
@@ -873,6 +1349,34 @@ def test_mimo_i8_i4mr_e2e_oracle_and_seal_gpu(fam: str) -> None:
         _assert_close_to_oracle(
             out_p[:prefill_rows], pre_oracle, label=f"mimo_{fam}_i8_i4mr_prefill_{label}",
         )
+        _assert_close_to_oracle(
+            out_p[:prefill_rows], out_pre_unrot[:prefill_rows],
+            label=f"mimo_{fam}_i8_i4mr_vs_unrot_prefill_{label}",
+            cos_min=0.985, rel_l2_max=0.18,
+        )
+        _assert_close_to_oracle(
+            out_p[:prefill_rows], pre_bf16_unrot,
+            label=f"mimo_{fam}_i8_i4mr_vs_bf16_prefill_{label}",
+            cos_min=0.985, rel_l2_max=0.18,
+        )
+
+    # Negative sign/layer coherence check: wrong layer's v_signs MUST fail cross-check!
+    _, (_, vwds_bad) = _make_signs(layer=97 + kv_heads, device=device)
+    out_dec_bad = torch.full((len(eval_pos) + 3, heads, 128), -91.0, device=device, dtype=torch.bfloat16)
+    dec.launch(eval_q, cache_rht, eval_pos, table, out_dec_bad, dec_scratch, vwds_bad, scalars=(len(eval_pos), 0, 2))
+    out_pre_bad = torch.full((prefill_rows + 3, heads, 128), -91.0, device=device, dtype=torch.bfloat16)
+    pre.launch(pre_q, cache_rht, pre_pos, table, out_pre_bad, pre_scratch, vwds_bad, scalars=(prefill_rows, 0))
+    torch.cuda.synchronize()
+    bad_dec_cos = F.cosine_similarity(
+        out_dec_bad[: len(eval_pos) - 1].float().reshape(1, -1),
+        dec_bf16_unrot[:-1].float().reshape(1, -1),
+    ).item()
+    bad_pre_cos = F.cosine_similarity(
+        out_pre_bad[:prefill_rows].float().reshape(1, -1),
+        pre_bf16_unrot.float().reshape(1, -1),
+    ).item()
+    assert bad_dec_cos < 0.5, f"mimo {fam} decode: mismatched v_signs unexpectedly close (cos={bad_dec_cos:.4f})"
+    assert bad_pre_cos < 0.5, f"mimo {fam} prefill: mismatched v_signs unexpectedly close (cos={bad_pre_cos:.4f})"
 
     # rows=0 leaves poisoned outputs untouched on both decode and prefill.
     out0 = torch.full((4, heads, 128), -91.0, device=device, dtype=torch.bfloat16)
@@ -880,6 +1384,149 @@ def test_mimo_i8_i4mr_e2e_oracle_and_seal_gpu(fam: str) -> None:
     pre.launch(pre_q[:4], cache_rht, pre_pos[:4], table, out0, pre_scratch, vwds, scalars=(0, 0))
     torch.cuda.synchronize()
     assert (out0 == -91.0).all()
+
+
+@pytest.mark.parametrize("fam", ["mimo", "mimo2", "mimop", "mimop2"])
+def test_mimo_i8_i4mr_prefill_cuda_graph_gpu(fam: str) -> None:
+    """Frozen CUDA graph capture & replay for MiMo V-only i8:i4mr prefill (multi-CTA, 1024 B scratch).
+
+    Verifies stable device addresses, 0 replay allocations, post-capture page sealing, bitwise-identical
+    outputs across multiple replays, AND distinct v_signs swapped in-place across replays of the SAME
+    captured graph without recapture.
+    """
+    require_b12x()
+    device = torch.device("cuda")
+    g = _MIMO_GEOMS[fam]
+    kv_heads, heads = g.full_kv_heads, g.heads
+    rec = integer_record_layout(kv_heads, 192, 128, "i8:i4m")
+    page = integer_page_layout(kv_heads, 192, 128, "i8:i4m", page_rows=64)
+    c = integer_bms_channels(rec)
+
+    (_, vs_a), (_, vwds_a) = _make_signs(layer=47 + kv_heads, device=device)
+    (_, vs_b), (_, vwds_b) = _make_signs(layer=89 + kv_heads, device=device)
+
+    n_pages, n_tokens = 4, 212
+    qkv = _make_biased((n_tokens, g.qkv_width("full")), device=device, seed=4971 + kv_heads)
+    cos_sin = _make_mimo_cos_sin(n_tokens + 8, g.rope_theta("full"), device=device)
+    positions = torch.arange(n_tokens, device=device, dtype=torch.int64)
+    slots = torch.arange(n_tokens, device=device, dtype=torch.int64)
+    ss = torch.full((n_tokens,), -1, device=device, dtype=torch.int32)
+    ss[:64] = 0
+    ss[192:] = 1
+
+    post_rht = ma.compile_mimo_qkv_post_aot(g, kind="full", max_rows=n_tokens, kv="i8:i4mr", live_rows=False)
+    seal_s = ma.compile_mimo_bms_seal_aot(g, kv="i8:i4m")
+    seal_lr = ma.compile_mimo_bms_seal_from_aot(g, kv="i8:i4m")
+    pre = ma.compile_mimo_attention_aot(g, kind="full", route="prefill", max_rows=4096, kv="i8:i4mr", live_rows=False)
+    assert pre.scratch_bytes(4096)["scratch"] == 1024
+
+    q_all = torch.empty((n_tokens, heads, 192), device=device, dtype=torch.bfloat16)
+    cache_buf = torch.full((n_pages, page.page_stride_bytes), 0xA5, device=device, dtype=torch.uint8)
+    stage_buf = torch.full((2, 64, c), -91.0, device=device, dtype=torch.bfloat16)
+    lr_buf = torch.full((n_tokens, c), -91.0, device=device, dtype=torch.bfloat16)
+    s_slots = torch.tensor([0], device=device, dtype=torch.int32)
+    s_pids = torch.tensor([0], device=device, dtype=torch.int32)
+    lr_starts = torch.tensor([64, 128], device=device, dtype=torch.int32)
+    lr_pids = torch.tensor([1, 2], device=device, dtype=torch.int32)
+
+    # Pack Layer A and seal page 0 only; leave pages 1..2 open until after CUDA graph capture!
+    post_rht.launch(
+        qkv, positions, cos_sin, slots, q_all, cache_buf, stage_buf, ss, lr_buf, vwds_a,
+        scalars=(n_tokens, 64 * c, c),
+    )
+    seal_s.launch(stage_buf, cache_buf, s_slots, s_pids, scalars=(64 * c, n_pages, 1))
+    torch.cuda.synchronize()
+
+    prefill_rows = 21  # 6 prefill CTAs (last CTA partial) + 3 poisoned tail rows
+    table = torch.tensor([[0, 1, 2, 3]], device=device, dtype=torch.int32)
+    pre_pos = torch.arange(n_tokens - prefill_rows, n_tokens, device=device, dtype=torch.int64)
+    pre_q = q_all[n_tokens - prefill_rows :].contiguous()
+    pre_q_before = pre_q.clone()
+    pre_scratch = torch.empty(1024, device=device, dtype=torch.uint8)
+    vwds_buf = vwds_a.clone()
+    out_g = torch.full((prefill_rows + 3, heads, 128), -91.0, device=device, dtype=torch.bfloat16)
+    stable_ptrs = (
+        pre_q.data_ptr(), cache_buf.data_ptr(), pre_pos.data_ptr(), table.data_ptr(),
+        out_g.data_ptr(), pre_scratch.data_ptr(), vwds_buf.data_ptr(),
+    )
+
+    with kernel_resolution_guard(f"MiMo {fam} i8:i4mr prefill CUDA graph"):
+        # Warm up & capture graph BEFORE sealing pages 1..2!
+        pre.launch(pre_q, cache_buf, pre_pos, table, out_g, pre_scratch, vwds_buf, scalars=(prefill_rows, 0))
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            pre.launch(pre_q, cache_buf, pre_pos, table, out_g, pre_scratch, vwds_buf, scalars=(prefill_rows, 0))
+
+        # Now seal pages 1..2 from launch_rows and replay SAME graph twice (Layer A signs)!
+        seal_lr.launch(lr_buf, cache_buf, lr_starts, lr_pids, scalars=(n_pages, 2))
+        torch.cuda.synchronize()
+
+        eager_a = torch.full_like(out_g, -91.0)
+        pre.launch(pre_q, cache_buf, pre_pos, table, eager_a, pre_scratch, vwds_buf, scalars=(prefill_rows, 0))
+        torch.cuda.synchronize()
+        oracle_a = _torch_mimo_i8_i4mr_oracle(
+            pre_q, cache_buf, table, pre_pos, vs_a, kv_heads=kv_heads, softmax_scale=g.softmax_scale,
+        )
+        _assert_close_to_oracle(eager_a[:prefill_rows], oracle_a, label=f"mimo_{fam}_prefill_graph_layerA")
+
+        for _ in range(2):
+            out_g.fill_(-91.0)
+            allocated = torch.cuda.memory_allocated()
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_allocated() == allocated
+            assert (
+                pre_q.data_ptr(), cache_buf.data_ptr(), pre_pos.data_ptr(), table.data_ptr(),
+                out_g.data_ptr(), pre_scratch.data_ptr(), vwds_buf.data_ptr(),
+            ) == stable_ptrs
+            assert torch.equal(out_g, eager_a)
+            assert (out_g[prefill_rows:] == -91.0).all()
+            assert torch.equal(pre_q, pre_q_before)
+
+        # Dynamic sign-pointer probe: swap vwds_buf in-place without repacking cache -> MUST diverge!
+        vwds_buf.copy_(vwds_b)
+        out_g.fill_(-91.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert not torch.equal(out_g[:prefill_rows], eager_a[:prefill_rows]), (
+            f"MiMo {fam} prefill graph ignored live v_signs update!"
+        )
+
+        # Re-pack & seal cache_buf in-place with distinct Layer B v_signs -> replay SAME graph twice!
+        cache_buf.fill_(0xA5)
+        post_rht.launch(
+            qkv, positions, cos_sin, slots, q_all, cache_buf, stage_buf, ss, lr_buf, vwds_b,
+            scalars=(n_tokens, 64 * c, c),
+        )
+        seal_s.launch(stage_buf, cache_buf, s_slots, s_pids, scalars=(64 * c, n_pages, 1))
+        seal_lr.launch(lr_buf, cache_buf, lr_starts, lr_pids, scalars=(n_pages, 2))
+        torch.cuda.synchronize()
+        # Q is untouched across different v_signs!
+        assert torch.equal(q_all[n_tokens - prefill_rows :], pre_q_before)
+
+        eager_b = torch.full_like(out_g, -91.0)
+        pre.launch(pre_q, cache_buf, pre_pos, table, eager_b, pre_scratch, vwds_buf, scalars=(prefill_rows, 0))
+        torch.cuda.synchronize()
+        oracle_b = _torch_mimo_i8_i4mr_oracle(
+            pre_q, cache_buf, table, pre_pos, vs_b, kv_heads=kv_heads, softmax_scale=g.softmax_scale,
+        )
+        _assert_close_to_oracle(eager_b[:prefill_rows], oracle_b, label=f"mimo_{fam}_prefill_graph_layerB")
+        assert not torch.equal(eager_b[:prefill_rows], eager_a[:prefill_rows])
+
+        for _ in range(2):
+            out_g.fill_(-91.0)
+            allocated = torch.cuda.memory_allocated()
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_allocated() == allocated
+            assert (
+                pre_q.data_ptr(), cache_buf.data_ptr(), pre_pos.data_ptr(), table.data_ptr(),
+                out_g.data_ptr(), pre_scratch.data_ptr(), vwds_buf.data_ptr(),
+            ) == stable_ptrs
+            assert torch.equal(out_g, eager_b)
+            assert (out_g[prefill_rows:] == -91.0).all()
+            assert torch.equal(pre_q, pre_q_before)
 
 
 @pytest.mark.parametrize("fam", ["mimo", "mimop"])
