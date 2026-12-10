@@ -214,3 +214,11 @@ def test_synthetic_launch_matrix(activations, width, input_format):
             for r in sorted({0, m - 1}):
                 program.launch(source, ids, *planes, mapped[r:r + 1], one, scratch, scalars=(1, m))
                 assert torch.equal(one, out[r:r + 1])
+
+
+@pytest.mark.parametrize("format", ["nvfp4r", "i8", "i8r"])
+def test_a8_refuses_row_scaled_reply_formats(format):
+    """Row-scaled reply formats need the row maximum before the first tile is stored."""
+    from b12x.integration.cuteafd.ergo_mxfp4_a8 import compile_ergo_mxfp4_a8_partials_aot
+    with pytest.raises(ValueError, match="bf16, nvfp4 or fp8"):
+        compile_ergo_mxfp4_a8_partials_aot(slice_width=1024, input_format="fp8", format=format)
