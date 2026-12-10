@@ -30,7 +30,10 @@ class PartialReader:
         self.stride = partial_row_bytes(width, format)
 
     @cute.jit
-    def partial(self, data: cute.Tensor, base: Int64, col: Int64):
+    def partial(self, address: Int64, base: Int64, col: Int64):
+        """Column col of the record at byte (or BF16 element) offset base in the region at address."""
+        data = _view(cute.make_ptr(BFloat16 if self.format == "bf16" else Uint8,
+            address, cute.AddressSpace.gmem, assumed_align=16))
         value = Float32(0.0)
         if cutlass.const_expr(self.format == "bf16"):
             value = Float32(data[base + col])
@@ -40,13 +43,14 @@ class PartialReader:
             scale = cvt_e4m3_to_f32_via_f16(Uint32(data[base + Int64(self.width // 2) + col // Int64(16)]))
             value = _mul(decode_fp4(code), scale)
         elif cutlass.const_expr(self.format == "nvfp4r"):
-            # Row-scaled NVFP4 (expert_partial.py): this is the block value only. The record's
-            # value also needs its row scale, which rank_sum applies once per rank; a new
-            # caller of partial() must do the same.
+            # Row-scaled NVFP4 (expert_partial.py). Exact: E2M1 * E4M3 has six significant
+            # bits and the row scale is a power of two.
             code = Uint32(data[base + col // Int64(2)])
             code = (code >> (Uint32(col % Int64(2)) * Uint32(4))) & Uint32(15)
             scale = cvt_e4m3_to_f32_via_f16(Uint32(data[base + Int64(self.width // 2) + col // Int64(16)]))
-            value = _mul(decode_fp4(code), scale)
+            row_scales = _view(cute.make_ptr(Float32, address + base + Int64(self.width // 2 + self.width // 16),
+                cute.AddressSpace.gmem, assumed_align=16))
+            value = _mul(_mul(decode_fp4(code), scale), Float32(row_scales[Int64(0)]))
         else:
             code = Uint32(data[base + col])
             scale = _ue8m0_scale(Uint32(data[base + Int64(self.width) + col // Int64(32)]))
@@ -59,13 +63,5 @@ class PartialReader:
         stride = self.width if self.format == "bf16" else self.stride
         base = (region * Int64(self.topk) + Int64(route)) * Int64(stride)
         for rank in cutlass.range(ranks, unroll=1):
-            data = _view(cute.make_ptr(BFloat16 if self.format == "bf16" else Uint8,
-                Int64(regions[Int64(rank)]), cute.AddressSpace.gmem, assumed_align=16))
-            value = self.partial(data, base, col)
-            if cutlass.const_expr(self.format == "nvfp4r"):
-                # Exact: E2M1 * E4M3 has six significant bits and the row scale is a power of two.
-                row_scales = _view(cute.make_ptr(Float32, Int64(regions[Int64(rank)]) + base
-                    + Int64(self.width // 2 + self.width // 16), cute.AddressSpace.gmem, assumed_align=16))
-                value = _mul(value, Float32(row_scales[Int64(0)]))
-            summed = _add(summed, value)
+            summed = _add(summed, self.partial(Int64(regions[Int64(rank)]), base, col))
         return summed

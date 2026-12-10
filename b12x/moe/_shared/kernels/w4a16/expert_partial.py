@@ -8,7 +8,6 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as cutlass_utils
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
 from cutlass._mlir.dialects import llvm
@@ -45,6 +44,8 @@ FORMATS = ("bf16", "nvfp4", "fp8", "nvfp4r", "i8", "i8r")
 # normal F32 numbers; an all-zero row stores 0.0, which makes an all-zero record
 # decode to zeros. Scaling by a power of two is exact, so the only rounding is
 # NVFP4's own: the relative error of a row does not depend on its magnitude.
+# Ceiling: a row maximum in about [3.35e38, FLT_MAX] rounds up past F32's top
+# and decodes to +-Inf (3.3e38 still decodes finite); activations never get there.
 ROW_SCALE_BYTES = 16
 
 # "i8": the integer record, K1 v1 asymmetric per-64 "i8" groups
@@ -277,7 +278,7 @@ class ExpertPartial(PartialWriter):
         warp, lane = thread // Int32(32), thread % Int32(32)
         slabs = self.width // 1024
         row = Int64(row_map[Int64(region)])
-        maxima = cutlass_utils.SmemAllocator().allocate_tensor(Float32, cute.make_layout((8,)))
+        maxima = cutlass.memory.SmemAllocator().allocate_tensor(Float32, cute.make_layout((8,)))
         values = cute.make_rmem_tensor((4 * slabs,), Float32)
         values.fill(0.0)
         # row_map is uint32: Int64() sign-extends 0xFFFFFFFF to -1, so bound both sides.
