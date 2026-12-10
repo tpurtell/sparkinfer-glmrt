@@ -59,23 +59,25 @@ class _Attention:
         from b12x.attention._shared.kv_int_quant import (
             KV_BMS_SEAL_ROWS, gqa_bms_page_layout, gqa_record_layout,
         )
-        if kv_format in ("i4mr", "i8:i4mr"):
+        if kv_format == "i8:i4mr":
             raise ValueError(
-                f"rotated BMS KV format {kv_format!r} (+RHT_128) is not yet supported in MiniMax attention"
+                f"rotated BMS KV format {kv_format!r} (+RHT_128) is not supported in MiniMax attention"
             )
         self.kv_format = kv_format
-        self.is_bms = kv_format in GQA_BMS_FORMATS
+        self.is_rht = kv_format == "i4mr"
+        base_fmt = "i4m" if self.is_rht else kv_format
+        self.is_bms = base_fmt in GQA_BMS_FORMATS
         self.int_layouts = None
         self.key_header_bytes = 0
         self.value_header_bytes = 0
-        if kv_format == "fp8":
+        if base_fmt == "fp8":
             self.record_bytes = self.value_record_bytes = fp8_kv_plane_bytes(kv_heads, 128)
             self.key_page_stride_bytes = self.value_page_stride_bytes = 64 * self.record_bytes
-        elif kv_format == "bf16":
+        elif base_fmt == "bf16":
             self.record_bytes = self.value_record_bytes = kv_heads * 256
             self.key_page_stride_bytes = self.value_page_stride_bytes = 64 * self.record_bytes
-        elif kv_format in GQA_ALL_INT_FORMATS:
-            kfmt, _, vfmt = kv_format.partition(":")
+        elif base_fmt in GQA_ALL_INT_FORMATS:
+            kfmt, _, vfmt = base_fmt.partition(":")
             self.int_layouts = (gqa_record_layout(kv_heads, 128, 0, kfmt),
                                 gqa_record_layout(kv_heads, 128, 0, vfmt or kfmt))
             self.record_bytes, self.value_record_bytes = (l.record_bytes for l in self.int_layouts)
@@ -131,7 +133,9 @@ class _Attention:
                 q2k_indices: cute.Pointer, output: cute.Pointer, lse: cute.Pointer,
                 scratch: cute.Pointer, rows: Int32, batch: Int32, table_stride: Int32,
                 pool_pages: Int64, stream: cuda.CUstream,
-                live_rows_ptr: cute.Pointer | None = None):
+                live_rows_ptr: cute.Pointer | None = None,
+                rht_k_signs: cute.Pointer | None = None,
+                rht_v_signs: cute.Pointer | None = None):
         work = rows if const_expr(self.mode == "decode") else (rows + 7) // 8 + batch
         requests = self._scratch(scratch, self.offsets["requests"])
         tiles = self._scratch(scratch, self.offsets["tiles"])
@@ -177,21 +181,39 @@ class _Attention:
             v = cute.recast_tensor(cute.make_tensor(value_cache, kl), cutlass.Uint8)
         dummy_float = self._tensor(cute.recast_ptr(zeros, dtype=cutlass.Float32), (1,), (1,))
         dummy_desc = self._tensor(cute.recast_ptr(zeros, dtype=Int64), (1,), (1,))
-        self.forward(
-            self._tensor(query, (rows, self.query_heads, 128), (self.query_heads * 128, 128, 1)), k, v,
-            self._tensor(page_table, (batch, table_stride), (Int64(table_stride), 1)),
-            self._tensor(cache_lengths, (batch,), (1,)),
-            self._tensor(cu_seqlens_q, (batch + 1,), (1,)),
-            self._tensor(requests, (work,), (1,)), self._tensor(tiles, (work,), (1,)),
-            self._tensor(zeros, (work,), (1,)), self._tensor(zeros, (batch + 1,), (1,)),
-            self._tensor(zeros, (1,), (1,)), self._tensor(zeros, (batch,), (1,)),
-            self._tensor(valid, (work,), (1,)),
-            self._tensor(q2k_indices, (self.kv_heads, self.rows, 16), (self.rows * 16, 16, 1)),
-            union_blocks, union_masks, union_counts, dummy_float, None,
-            self._tensor(output, (rows, self.query_heads, 128), (self.query_heads * 128, 128, 1)),
-            # The kernel indexes LSE as [head, row]; the ABI stores [rows,heads].
-            self._tensor(lse, (self.query_heads, rows), (1, self.query_heads)),
-            None, None, dummy_desc, dummy_desc, stream)
+        if const_expr(rht_k_signs is not None or rht_v_signs is not None):
+            self.forward(
+                self._tensor(query, (rows, self.query_heads, 128), (self.query_heads * 128, 128, 1)), k, v,
+                self._tensor(page_table, (batch, table_stride), (Int64(table_stride), 1)),
+                self._tensor(cache_lengths, (batch,), (1,)),
+                self._tensor(cu_seqlens_q, (batch + 1,), (1,)),
+                self._tensor(requests, (work,), (1,)), self._tensor(tiles, (work,), (1,)),
+                self._tensor(zeros, (work,), (1,)), self._tensor(zeros, (batch + 1,), (1,)),
+                self._tensor(zeros, (1,), (1,)), self._tensor(zeros, (batch,), (1,)),
+                self._tensor(valid, (work,), (1,)),
+                self._tensor(q2k_indices, (self.kv_heads, self.rows, 16), (self.rows * 16, 16, 1)),
+                union_blocks, union_masks, union_counts, dummy_float, None,
+                self._tensor(output, (rows, self.query_heads, 128), (self.query_heads * 128, 128, 1)),
+                # The kernel indexes LSE as [head, row]; the ABI stores [rows,heads].
+                self._tensor(lse, (self.query_heads, rows), (1, self.query_heads)),
+                None, None, dummy_desc, dummy_desc, stream,
+                rht_k_signs=rht_k_signs, rht_v_signs=rht_v_signs)
+        else:
+            self.forward(
+                self._tensor(query, (rows, self.query_heads, 128), (self.query_heads * 128, 128, 1)), k, v,
+                self._tensor(page_table, (batch, table_stride), (Int64(table_stride), 1)),
+                self._tensor(cache_lengths, (batch,), (1,)),
+                self._tensor(cu_seqlens_q, (batch + 1,), (1,)),
+                self._tensor(requests, (work,), (1,)), self._tensor(tiles, (work,), (1,)),
+                self._tensor(zeros, (work,), (1,)), self._tensor(zeros, (batch + 1,), (1,)),
+                self._tensor(zeros, (1,), (1,)), self._tensor(zeros, (batch,), (1,)),
+                self._tensor(valid, (work,), (1,)),
+                self._tensor(q2k_indices, (self.kv_heads, self.rows, 16), (self.rows * 16, 16, 1)),
+                union_blocks, union_masks, union_counts, dummy_float, None,
+                self._tensor(output, (rows, self.query_heads, 128), (self.query_heads * 128, 128, 1)),
+                # The kernel indexes LSE as [head, row]; the ABI stores [rows,heads].
+                self._tensor(lse, (self.query_heads, rows), (1, self.query_heads)),
+                None, None, dummy_desc, dummy_desc, stream)
 
     @cute.jit
     def __call__(self, query: cute.Pointer, key_cache: cute.Pointer, value_cache: cute.Pointer,
@@ -342,6 +364,24 @@ class _Attention:
             counts[Int64(wi) * self.kv_heads + head] = count
 
 
+class _AttentionRht:
+    def __init__(self, inner: _Attention):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, query: cute.Pointer, key_cache: cute.Pointer, value_cache: cute.Pointer,
+                 page_table: cute.Pointer, cache_lengths: cute.Pointer, cu_seqlens_q: cute.Pointer,
+                 q2k_indices: cute.Pointer, output: cute.Pointer, lse: cute.Pointer,
+                 scratch: cute.Pointer, k_signs: cute.Pointer, v_signs: cute.Pointer,
+                 rows: Int32, batch: Int32, table_stride: Int32, pool_pages: Int64,
+                 stream: cuda.CUstream):
+        if (rows > Int32(0)) & (batch > Int32(0)):
+            self.inner._launch(query, key_cache, value_cache, page_table, cache_lengths,
+                               cu_seqlens_q, q2k_indices, output, lse, scratch, rows, batch,
+                               table_stride, pool_pages, stream,
+                               rht_k_signs=k_signs, rht_v_signs=v_signs)
+
+
 class _AttentionLive:
     def __init__(self, inner: _Attention):
         self.inner = inner
@@ -360,15 +400,23 @@ class _AttentionLive:
 def compile_minimax_attention_aot(*, max_rows, max_batch, mode="decode", query_heads=64, kv_heads=4,
                                   kv_format="fp8", live_rows: bool = False):
     _validate_live_rows(live_rows)
+    if kv_format == "i8:i4mr":
+        raise ValueError(
+            f"rotated BMS KV format {kv_format!r} (+RHT_128) is not supported in MiniMax attention"
+        )
+    is_rht = kv_format == "i4mr"
+    if is_rht and live_rows:
+        raise ValueError("rotated BMS KV format 'i4mr' (+RHT_128) requires live_rows=False in MiniMax attention")
     if live_rows and mode != "decode":
         raise ValueError("live_rows is supported only for mode='decode'")
     from b12x.attention._shared.gqa_int_cache import GQA_BMS_FORMATS
     from b12x.attention._shared.kv_int_quant import KV_BMS_PAGE_VERSION
 
     launch = _Attention(int(max_rows), int(max_batch), mode, query_heads, kv_heads, kv_format)
+    base_fmt = "i4m" if is_rht else kv_format
     legacy = kv_format == "fp8"
     bf16 = kv_format == "bf16"
-    is_bms = kv_format in GQA_BMS_FORMATS
+    is_bms = base_fmt in GQA_BMS_FORMATS
     if legacy:
         record_bytes = value_bytes = (kv_heads * 132 + 15) // 16 * 16
     elif bf16:
@@ -408,13 +456,31 @@ def compile_minimax_attention_aot(*, max_rows, max_batch, mode="decode", query_h
         if is_bms
         else {}
     )
+    rht_geometry = {}
+    rht_key = ()
+    if is_rht:
+        from b12x.attention._shared.rht128 import RHT_BLOCK, RHT_LAYOUT_VERSION
+
+        launch = _AttentionRht(launch)
+        operands += (
+            Operand("k_signs", torch.int32, "[4]", align=4),
+            Operand("v_signs", torch.int32, "[4]", align=4),
+        )
+        rht_geometry = dict(
+            base_layout=base_fmt,
+            rht_layout_version=RHT_LAYOUT_VERSION,
+            rht_block=RHT_BLOCK,
+            q_rotation_fused=True,
+            inverse_fused=True,
+        )
+        rht_key = (RHT_LAYOUT_VERSION, "rht_fused_q_v")
     if live_rows:
         launch = _AttentionLive(launch)
         operands = with_live_rows(operands, True)
     return compile_program(launch, name=f"minimax_attention_{mode}", operands=operands,
         scalars=(Scalar("rows"), Scalar("batch"), Scalar("table_stride"), Scalar("pool_pages", "int64", "must fit signed int32 page extent")),
         key=(int(max_rows), int(max_batch), mode) + ((query_heads, kv_heads) if kv_heads != 4 else ())
-            + (() if legacy else (kv_format,)) + (("live_rows",) if live_rows else ()),
+            + (() if legacy else (kv_format,)) + rht_key + (("live_rows",) if live_rows else ()),
         scratch={"scratch": lambda rows: nbytes}, version=3,
         geometry=dict(max_rows=int(max_rows), max_batch=int(max_batch), page_rows=64,
                       query_heads=query_heads, kv_heads=kv_heads, head_dim=128, block_tokens=128,
@@ -423,4 +489,5 @@ def compile_minimax_attention_aot(*, max_rows, max_batch, mode="decode", query_h
                       **(dict(scale_offset=64 * kv_heads * 128, scale_stride=record_bytes - kv_heads * 128)
                          if legacy else dict(kv_format=kv_format, value_record_bytes=value_bytes)),
                       **bms_geometry,
+                      **rht_geometry,
                       **({"live_rows": True} if live_rows else {})), doc=__doc__)
