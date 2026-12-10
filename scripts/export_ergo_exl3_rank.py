@@ -8,8 +8,8 @@ from pathlib import Path
 import torch
 from b12x._lib.aot_target import describe_target
 from b12x.integration.cuteafd._common import exportable_compilation, validate_exported_header
-from b12x.integration.cuteafd.ergo_exl3_rank import compile_ergo_exl3_rank_aot, compile_ergo_exl3_route_rows_aot, WIDTHS
-from b12x.moe._shared.kernels.w4a16.expert_partial import compile_expert_partial_aot
+from b12x.integration.cuteafd.ergo_exl3_rank import (compile_ergo_exl3_partial_aot, compile_ergo_exl3_rank_aot,
+    compile_ergo_exl3_route_rows_aot, WIDTHS)
 
 
 def main():
@@ -26,9 +26,8 @@ def main():
     pending.extend((f"ergo_exl3_{name}", compile_ergo_exl3_route_rows_aot,
                     dict(ingress=ingress, max_rows=args.rows))
                    for name, ingress in (("gather", True), ("scatter", False)))
-    pending.extend((f"ergo_exl3_partial_{fmt}", compile_expert_partial_aot,
-                    dict(width=8192, topk=8, format=fmt, rotated=False))
-                   for fmt in ("bf16", "fp8", "nvfp4"))
+    pending.extend((f"ergo_exl3_partial_{fmt}", compile_ergo_exl3_partial_aot, dict(format=fmt))
+                   for fmt in ("bf16", "fp8", "nvfp4", "nvfp4r", "i8", "i8r"))
     for name, factory, kw in pending:
         print(name, kw, flush=True)
         with exportable_compilation():

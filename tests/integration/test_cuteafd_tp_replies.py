@@ -5,20 +5,48 @@ import numpy as np
 import pytest
 import torch
 from ..conftest import require_b12x
-from .._reference.host_stable import randn
+from .._reference.host_stable import randn, sqrt_rn
 from .test_cuteafd_muse import _canonical_norm
 
 ROWS = (1, 8, 16, 64, 65, 80, 2752, 4096)
 FORMATS = ("bf16", "nvfp4", "fp8")
+# The plain records, then the row-scaled NVFP4 and the (rotated) i8 records (H1024 widths only).
+CODECS = FORMATS + ("nvfp4r", "i8", "i8r")
+
+
+def _rotation(x, inverse=False):
+    """RHT_128 with the table-free signs, as the "i8r" writer (forward) and reader (inverse) apply it."""
+    from b12x.attention._shared.rht128 import rht128_fp32_emulate, rht128_hash_signs
+    return rht128_fp32_emulate(x.float(), rht128_hash_signs(x.shape[-1]), inverse=inverse, layout="contig4")
 
 
 def _rank_regions(data):
     return torch.tensor([plane.data_ptr() for plane in data], dtype=torch.int64, device="cuda")
 
 
+def _row_scale(x):
+    """The "nvfp4r" row scale: 2^(e - 10) for 2^e <= row maximum < 2^(e + 1), 0 for a zero row."""
+    amax = x.abs().amax(-1)
+    exponent = ((amax.view(torch.int32) >> 23) & 255) - 10
+    scale = (exponent.clamp(1, 253) << 23).view(torch.float32)
+    return torch.where(amax.view(torch.int32) == 0, 0., scale)
+
+
 def _encode(x, format):
     x = x.cpu().float().contiguous()
     width = x.shape[-1]
+    if format in ("i8", "i8r"):
+        # The (rotated) row as K1 v1 per-64 i8 groups: codes, FP16 scales, zero points.
+        from b12x.attention._shared.kv_int_quant import quantize_group64_asym_torch
+        codes, scales, zeros = quantize_group64_asym_torch(_rotation(x) if format == "i8r" else x, bits=8)
+        return torch.cat((codes.flatten(-2), scales.contiguous().view(torch.uint8), zeros), -1)
+    if format == "nvfp4r":
+        # Dividing by the power-of-two row scale is exact; the blocks are plain NVFP4.
+        scale = _row_scale(x)
+        inverse = torch.where(scale == 0, 0., 1 / scale)
+        trailer = torch.zeros(*scale.shape, 16, dtype=torch.uint8)
+        trailer[..., :4] = scale.unsqueeze(-1).contiguous().view(torch.uint8)
+        return torch.cat((_encode(x * inverse[..., None], "nvfp4"), trailer), -1)
     if x.numel() > 2**21 and format != "bf16":
         records = x.reshape(-1, width)
         chunks = [_encode(chunk, format) for chunk in records.split(256)]
@@ -55,8 +83,20 @@ def _encode(x, format):
 
 
 def _decode(data, format, width):
+    """The F32 values a reader sums over the ranks. For "i8r" they are in the rotated basis:
+    apply _rotation(sum, inverse=True) to the rank sum."""
     if format == "bf16":
         return data.float()
+    if format in ("i8", "i8r"):
+        codes = data[..., :width].float().unflatten(-1, (-1, 64))
+        scales = data[..., width:width + width // 32].contiguous().view(torch.float16).float()
+        zeros = data[..., width + width // 32:].float()
+        return ((codes - zeros[..., None]) * scales[..., None]).flatten(-2)
+    if format == "nvfp4r":
+        scale = data[..., -16:-12].contiguous().view(torch.float32)
+        assert not data[..., -12:].any()
+        # Exact in F64, then exactly representable in F32 (six significant bits).
+        return (_decode(data[..., :-16], "nvfp4", width).double() * scale.double()).float()
     if format == "nvfp4":
         packed, scales = data[..., :width // 2], data[..., width // 2:]
         code = torch.stack((packed & 15, packed >> 4), -1).flatten(-2)
@@ -70,6 +110,37 @@ def _decode(data, format, width):
     # ARM host Torch may flush an F32 subnormal scale before multiplying it;
     # widen the exact dyadic multiply, then round once to the F32 contract.
     return (values.reshape(*values.shape[:-1], width // 32, 32) * scales[..., None]).reshape_as(values).float()
+
+
+
+def _routed_reference(parts, scale, ids, gamma, rotated=False):
+    """The Ergo TP combine (ergo_tp.ErgoTpCombine) in its operation order, from decoded rank parts."""
+    value = parts[0]
+    for rank in parts[1:]:
+        value = value + rank
+    if rotated:  # "i8r": the ranks are summed in the rotated basis.
+        value = _rotation(value, inverse=True)
+    value = value.bfloat16().float()
+    # The shipping kernel assigns cols tid + 256*i to each thread.
+    lanes = value.square().unflatten(-1, (-1, 8, 32))
+    total = lanes[..., 0, :, :].clone()
+    for slab in range(1, lanes.shape[-3]):
+        total = total + lanes[..., slab, :, :]
+    for bit in range(5):
+        total = total + total[..., torch.arange(32) ^ (1 << bit)]
+    squares = total[..., 0, 0]
+    for warp in range(1, 8):
+        squares = squares + total[..., warp, 0]
+    # sqrt_rn: the kernel's sqrt.rn.f32. Host Torch sqrt is not correctly rounded on every
+    # CPU build (one F32 ulp on 4 of 16 checkpoint rows under AVX512), which can flip a
+    # BF16 tie downstream.
+    inv = 1.0 / sqrt_rn(squares / 8192 + 1e-12)
+    normed = ((value * inv[..., None]) * scale[ids]).bfloat16().float()
+    weighted = normed * gamma[..., None]
+    routed = weighted[:, 0]
+    for route in range(1, ids.shape[1]):
+        routed = routed + weighted[:, route]
+    return routed.bfloat16()
 
 
 def _combine(partials, weights, norm):
@@ -151,7 +222,127 @@ def test_empty_regions_in_uniform_wave(wide_format, active_format):
         assert torch.equal(combined, saved)
 
 
-@pytest.mark.parametrize("format", FORMATS)
+def _scale_edges(width):
+    """Rows on and around the row-scale exponent boundaries, the E4M3 floor and F32's ends."""
+    gen = torch.Generator().manual_seed(540)
+    rows = []
+    for peak in (2.0 ** 120, 3.0e38, 2688., 448., 2048., 2047.9999, 1024., 6., 1., .2, .06, 1e-3,
+                 2.0 ** -9, 1e-5, 1e-9, 2.0 ** -116, 2.0 ** -117, 2.0 ** -126, 2.0 ** -140, 2.0 ** -149):
+        row = (torch.rand(width, generator=gen) * 2 - 1) * peak
+        row[5] = -peak
+        rows.append(row)
+    mixed = randn(width, generator=gen) * .05
+    mixed[16:32] = 0                      # a zero block beside a live one
+    mixed[32:64] *= 2.0 ** -9             # small blocks in a larger row
+    mixed[64:80] *= 2.0 ** -15            # near the last full-mantissa block scale
+    mixed[80:96] *= 2.0 ** -19            # below the scaled 2^-9 floor
+    rows.extend((mixed, torch.zeros(width), -torch.zeros(width)))
+    return torch.stack(rows)
+
+
+def _relative_error(x, decoded):
+    return ((decoded - x).double().norm(dim=-1) / x.double().norm(dim=-1)).max().item()
+
+
+def test_row_scaled_nvfp4_reference():
+    """CPU reference of the "nvfp4r" record: layout, exactness and error bounds (no kernel)."""
+    from b12x.moe._shared.kernels.w4a16.expert_partial import partial_row_bytes
+    assert partial_row_bytes(8192, "nvfp4r") == 4624 and partial_row_bytes(1024, "nvfp4r") % 16 == 0
+    with pytest.raises(ValueError, match="H1024"):
+        partial_row_bytes(512, "nvfp4r")
+    torch.set_flush_denormal(False)
+    gen = torch.Generator().manual_seed(541)
+    width = 1024
+    x = randn(64, width, generator=gen)
+    encoded = _encode(x, "nvfp4r")
+    assert encoded.shape[-1] == partial_row_bytes(width, "nvfp4r")
+    # The row scale puts the row maximum in [1024, 2048): every block scale is at most 352.
+    scale = encoded[..., -16:-12].contiguous().view(torch.float32)
+    assert ((x.abs().amax(-1) / scale.squeeze(-1) >= 1024) & (x.abs().amax(-1) / scale.squeeze(-1) < 2048)).all()
+    assert encoded[..., width // 2:-16].view(torch.float8_e4m3fn).float().max() <= 352
+    reference = _relative_error(x, _decode(encoded, "nvfp4r", width))
+    assert reference < 0.12
+    # Scaling a row by a power of two scales its decoded values by the same power: the
+    # relative error does not depend on the magnitude. The plain record's does.
+    for power in (-100, -40, -17, -12, -9, -4, 3, 11, 60):
+        shifted = x * 2.0 ** power
+        decoded = _decode(_encode(shifted, "nvfp4r"), "nvfp4r", width)
+        assert torch.equal(decoded, _decode(encoded, "nvfp4r", width) * 2.0 ** power), power
+    # Against the row peak: flat at about 0.095 where the plain record goes from 0.10
+    # (peak 0.1) through 0.14 (0.03) to 0.9 (0.001).
+    unit = x / x.abs().amax(-1, keepdim=True)
+    for peak, plain in ((.2, None), (.06, .10), (.03, .13), (.003, .3), (.001, .8)):
+        small = unit * peak
+        assert _relative_error(small, _decode(_encode(small, "nvfp4r"), "nvfp4r", width)) < 0.12
+        if plain is not None:
+            assert _relative_error(small, _decode(_encode(small, "nvfp4"), "nvfp4", width)) > plain
+    # Per value: at most 3/16 of its block maximum (half the top E2M1 step, with the E4M3
+    # scale within 1/16 of amax / 6), wherever the block scale is a normal E4M3 number:
+    # for every block within 2^-13 of the row maximum, in every row that peaks at 2^-116
+    # or above (smaller peaks clamp the row scale at 2^-126).
+    edges = _scale_edges(width)
+    decoded = _decode(_encode(edges, "nvfp4r"), "nvfp4r", width)
+    assert torch.isfinite(decoded).all()
+    blocks, got = edges.unflatten(-1, (-1, 16)).double(), decoded.unflatten(-1, (-1, 16)).double()
+    block_max = blocks.abs().amax(-1, keepdim=True)
+    bounded = (block_max >= edges.abs().amax(-1).double()[:, None, None] * 2.0 ** -13).expand_as(blocks).clone()
+    bounded[17:20] = False
+    assert ((got - blocks).abs() <= block_max * 3 / 16)[bounded].all()
+    assert bounded[:17].all() and _relative_error(edges[:17], decoded[:17]) < 0.12
+    # A zero row is an all-zero record, and an all-zero record decodes to zeros.
+    assert not _encode(edges[-2:], "nvfp4r").any()
+    assert not _decode(torch.zeros(2, partial_row_bytes(width, "nvfp4r"), dtype=torch.uint8), "nvfp4r", width).any()
+
+
+def test_integer_record_reference():
+    """CPU reference of the "i8" and "i8r" records: layout, signs, zero rows and error (no kernel)."""
+    from b12x.attention._shared.rht128 import rht128_hash_signs
+    from b12x.moe._shared.kernels.w4a16.expert_partial import partial_row_bytes
+    for format in ("i8", "i8r"):
+        assert partial_row_bytes(8192, format) == 8576 and partial_row_bytes(1024, format) % 16 == 0
+        with pytest.raises(ValueError, match="H1024"):
+            partial_row_bytes(512, format)
+    signs = rht128_hash_signs(8192)
+    assert ((signs == 1) | (signs == -1)).all() and abs(signs.sum().item()) < 3 * 8192 ** .5
+    # No 128-block repeats another, and no block is all one sign.
+    blocks = signs.view(64, 128)
+    assert len({tuple(block.tolist()) for block in blocks}) == 64 and (blocks.sum(-1).abs() < 64).all()
+    gen = torch.Generator().manual_seed(542)
+    width = 1024
+    x = randn(64, width, generator=gen)
+    assert torch.allclose(_rotation(_rotation(x), inverse=True), x, atol=1e-5)
+    assert torch.allclose(_rotation(x).norm(dim=-1), x.norm(dim=-1), rtol=1e-5)
+    encoded = _encode(x, "i8r")
+    assert encoded.dtype == torch.uint8 and encoded.shape[-1] == partial_row_bytes(width, "i8r")
+    assert _relative_error(x, _rotation(_decode(encoded, "i8r", width), inverse=True)) < 0.012
+    # Heavy tails, which cost the unrotated K1 record most: one large value per 64.
+    spiky = x.clone()
+    spiky[:, ::64] *= 40
+    plain = _decode(_encode(spiky, "i8"), "i8", width)
+    assert _relative_error(x, _decode(_encode(x, "i8"), "i8", width)) < 0.012
+    rotated = _rotation(_decode(_encode(spiky, "i8r"), "i8r", width), inverse=True)
+    assert _relative_error(spiky, rotated) < 0.7 * _relative_error(spiky, plain) < 0.012
+    # Rank sums commute with the rotation up to F32 rounding.
+    parts = randn(6, 8, width, generator=gen)
+    decoded = _decode(_encode(parts, "i8r"), "i8r", width)
+    total = decoded[0]
+    for rank in decoded[1:]:
+        total = total + rank
+    assert torch.allclose(_rotation(total, inverse=True), _rotation(decoded, inverse=True).sum(0), atol=1e-5)
+    assert _relative_error(parts.sum(0), _rotation(total, inverse=True)) < 0.012
+    # The relative error does not depend on the magnitude, down to the FP16 scale's range.
+    for power in (-9, 3, 11):
+        shifted = _rotation(_decode(_encode(x * 2.0 ** power, "i8r"), "i8r", width), inverse=True)
+        assert _relative_error(x * 2.0 ** power, shifted) < 0.012, power
+    # A zero row is an all-zero record, and an all-zero record decodes to zeros.
+    zero = torch.stack((torch.zeros(width), -torch.zeros(width)))
+    for format in ("i8", "i8r"):
+        assert not _encode(zero, format).any()
+        assert not _decode(torch.zeros(2, partial_row_bytes(width, format), dtype=torch.uint8), format, width).any()
+    assert torch.isfinite(_decode(_encode(_scale_edges(width), "i8r"), "i8r", width)).all()
+
+
+@pytest.mark.parametrize("format", CODECS)
 @pytest.mark.parametrize("rows", ROWS)
 def test_partial_codec(rows, format):
     require_b12x()
@@ -159,7 +350,7 @@ def test_partial_codec(rows, format):
     # Codec qualification takes the exact F32 partial as input; the worker
     # unrotation is qualified separately against the existing epilogue.
     gen = torch.Generator().manual_seed(51)
-    width = 512  # Every format's unpadded record is 16-byte aligned.
+    width = 1024 if format in ("nvfp4r", "i8", "i8r") else 512  # Every format's unpadded record is 16-byte aligned.
     x = randn(rows, 8, width, generator=gen)
     x[0, 0] = -0.
     x[0, 1, :16] = torch.linspace(-1e-5, 1e-5, 16)
@@ -167,6 +358,20 @@ def test_partial_codec(rows, format):
     if format == "fp8":
         for route, value in enumerate((448., 449., 1.75, 2.0**-140, 2.0**-126, 2.0**120), 2):
             x[0, route] = value
+    if format in ("i8", "i8r") and rows > 0:
+        # FP16-subnormal group scales (span / 255 < 2^-14), the clamped FP16 maximum
+        # (span / 255 > 65504: codes saturate) and non-finite input, which the writer
+        # sanitizes after the "i8r" rotation has spread it over its 128-column block.
+        x[0, 3] = randn(width, generator=gen) * 1e-6
+        x[0, 3, 64:128] = torch.linspace(-3e-8, 3e-8, 64)
+        x[0, 4] = randn(width, generator=gen) * 1e9
+        x[0, 4, 128:192] = 65504.0 * 255
+        x[0, 5, 7], x[0, 5, 300], x[0, 5, 700] = float("nan"), float("inf"), -float("inf")
+    if format == "nvfp4r":
+        torch.set_flush_denormal(False)
+        edges = _scale_edges(width)
+        count = min(len(edges), rows * 8 - 3)
+        x.view(-1, width)[3:3 + count] = edges[:count]
     expect = _encode(x, format)
     program = compile_expert_partial_aot(width=width, topk=8, format=format, rotated=False)
     data = x.cuda()
@@ -181,7 +386,14 @@ def test_partial_codec(rows, format):
         assert torch.equal(small, out[row:row + 1])
 
 
-@pytest.mark.parametrize("format", FORMATS)
+@pytest.mark.parametrize("format", ("i8", "i8r"))
+def test_integer_records_need_a_block_reader(format):
+    from b12x.integration.cuteafd._tp_partials import PartialReader
+    with pytest.raises(ValueError, match=f"no reader for the {format} record"):
+        PartialReader(8192, 8, format)
+
+
+@pytest.mark.parametrize("format", FORMATS + ("nvfp4r",))
 @pytest.mark.parametrize("rows", ROWS)
 def test_tp_combine(rows, format):
     require_b12x()
@@ -189,6 +401,10 @@ def test_tp_combine(rows, format):
     gen = torch.Generator().manual_seed(52)
     ranks, topk, width = 2, 8, 4096
     partials = randn(ranks, rows, topk, width, generator=gen)
+    if format == "nvfp4r":
+        # A different row scale for every route and rank, down to rows the plain record crushes.
+        partials = partials * torch.exp2(-3. * torch.arange(topk))[:, None]
+        partials[1] = partials[1] * 2.0 ** -5
     encoded = _encode(partials, format)
     dequantized = _decode(encoded, format, width)
     weights = torch.rand(rows, topk, generator=gen)
@@ -201,11 +417,12 @@ def test_tp_combine(rows, format):
     out = torch.empty(rows, width, dtype=torch.bfloat16, device="cuda")
     table = _rank_regions(data)
     program.launch(table, rowmap, w, n, out, scalars=[ranks, rows, rows])
-    from ._muse_tp_contiguous_oracle import compile_contiguous_oracle_aot
-    old = torch.empty_like(out)
-    compile_contiguous_oracle_aot(format=format).launch(
-        data, rowmap, w, n, old, scalars=[ranks, rows, rows])
-    assert torch.equal(out.view(torch.int16), old.view(torch.int16))
+    if format != "nvfp4r":  # The frozen oracle predates the row-scaled record.
+        from ._muse_tp_contiguous_oracle import compile_contiguous_oracle_aot
+        old = torch.empty_like(out)
+        compile_contiguous_oracle_aot(format=format).launch(
+            data, rowmap, w, n, old, scalars=[ranks, rows, rows])
+        assert torch.equal(out.view(torch.int16), old.view(torch.int16))
     assert torch.equal(out.cpu(), expected), (out.cpu().float() - expected.float()).abs().max()
     small = torch.empty_like(out[:1])
     for row in sorted({0, rows // 2, rows - 1}):
@@ -224,7 +441,7 @@ def _unrotate(x):
     return (work * np.float32(0.088388347648)).reshape_as(x)
 
 
-@pytest.mark.parametrize("format", FORMATS)
+@pytest.mark.parametrize("format", CODECS)
 def test_rotated_partial_and_mixed_maps(format):
     require_b12x()
     from b12x.moe._shared.kernels.w4a16.expert_partial import compile_expert_partial_aot
@@ -402,3 +619,173 @@ def test_combine_disjoint_rank_regions_and_table_replay(ranks, format):
     for buffer in buffers:
         assert (buffer[:offset] == 7).all()
         assert (buffer[offset + size:] == 7).all()
+
+
+
+ERGO_REPLY_CASES = ((1, 1), (2, 64), (6, 65), (6, 129))
+
+
+@pytest.mark.parametrize("format", CODECS)
+@pytest.mark.parametrize("ranks,rows", ERGO_REPLY_CASES)
+def test_ergo_partial_to_combine(ranks, rows, format):
+    """Checkpoint-free Ergo reply path: the Spark writer (ergo_exl3 partial) is byte-exact to the
+    CPU codec, and the coordinator combine (ergo_tp) is bit-exact to _routed_reference over
+    those records, with masked expert slots and a CUDA graph replay on new replies."""
+    require_b12x()
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.integration.cuteafd.ergo_exl3_rank import compile_ergo_exl3_partial_aot
+    from b12x.integration.cuteafd.ergo_tp import compile_ergo_tp_combine_aot
+    gen = torch.Generator().manual_seed(1731 + 100 * ranks + rows)
+    topk, width = 8, 8192
+    writer = compile_ergo_exl3_partial_aot(format=format)
+    reader = compile_ergo_tp_combine_aot(format=format)
+    record = width if format == "bf16" else writer.geometry["row_bytes"]
+    dtype = torch.bfloat16 if format == "bf16" else torch.uint8
+    empty = torch.empty(1, device="cuda")
+    rowmap = torch.arange(rows, dtype=torch.int32, device="cuda").view(torch.uint32)
+    replies = [torch.empty(rows, topk, record, dtype=dtype, device="cuda") for _ in range(ranks)]
+    table = _rank_regions(replies)
+
+    def write():
+        # Routes span 2^0..2^-21 so row and group scales differ across records.
+        parts = randn(ranks, rows, topk, width, generator=gen) * torch.exp2(-3.0 * torch.arange(topk))[:, None]
+        for part, reply in zip(parts, replies):
+            reply.view(torch.uint8).fill_(0xA5)
+            writer.launch(part.cuda(), empty, empty, empty, rowmap, reply, scalars=[rows, rows, 0, 0])
+        torch.cuda.synchronize()
+        for part, reply in zip(parts, replies):
+            assert torch.equal(reply.cpu().view(torch.uint8), _encode(part, format).view(torch.uint8))
+        return [_decode(reply.cpu(), format, width) for reply in replies]
+
+    ids = torch.randint(0, 256, (rows, topk), generator=gen)
+    ids[0, 0] = -1
+    ids[-1, -1] = 256
+    valid = (ids >= 0) & (ids < 256)
+    weights = torch.rand(rows, topk, generator=gen) + 0.1
+    scale = 0.5 + torch.rand(256, width, generator=gen)
+    operands = (ids.to(torch.int32).view(torch.uint32).cuda(), weights.cuda(), scale.cuda())
+
+    def expected(decoded):
+        return _routed_reference(decoded, scale, ids.clamp(0, 255), torch.where(valid, weights, 0.0),
+                                 rotated=format == "i8r")
+
+    out = torch.full((rows, width), float("nan"), dtype=torch.bfloat16, device="cuda")
+    first = expected(write())
+    reader.launch(table, rowmap, *operands, out, scalars=[ranks, rows, rows])
+    torch.cuda.synchronize()
+    assert torch.equal(out.cpu(), first)
+    with kernel_resolution_guard("Rank region contents change between replays"):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            reader.launch(table, rowmap, *operands, out, scalars=[ranks, rows, rows])
+        second = expected(write())
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+    assert torch.equal(out.cpu(), second) and not torch.equal(first, second)
+
+
+@pytest.mark.parametrize("format", ("nvfp4r", "i8", "i8r"))
+def test_ergo_reply_offsets_past_2gib(format):
+    """Int64 addressing: a writer source row and a combine output row whose byte offsets exceed 2^31."""
+    require_b12x()
+    from b12x.integration.cuteafd.ergo_exl3_rank import compile_ergo_exl3_partial_aot
+    from b12x.integration.cuteafd.ergo_tp import compile_ergo_tp_combine_aot
+    gen = torch.Generator().manual_seed(2 ** 31 % 977)
+    topk, width = 8, 8192
+    writer = compile_ergo_exl3_partial_aot(format=format)
+    empty = torch.empty(1, device="cuda")
+    # Source row 8193 starts at (8193 * 8) * 8192 * 4 bytes > 2^31.
+    far = 8193
+    source = torch.empty(far + 1, topk, width, device="cuda")
+    part = randn(1, topk, width, generator=gen)
+    source[far] = part[0].cuda()
+    reply = torch.empty(1, topk, writer.geometry["row_bytes"], dtype=torch.uint8, device="cuda")
+    rowmap = torch.tensor([far], dtype=torch.int32, device="cuda").view(torch.uint32)
+    writer.launch(source, empty, empty, empty, rowmap, reply, scalars=[1, far + 1, 0, 0])
+    torch.cuda.synchronize()
+    assert torch.equal(reply.cpu(), _encode(part, format))
+    del source
+    # Output row 131073 starts at 131073 * 8192 * 2 bytes > 2^31.
+    far = 131073
+    reader = compile_ergo_tp_combine_aot(format=format)
+    ids = torch.zeros(far + 1, topk, dtype=torch.int64)
+    ids[far] = torch.randint(0, 256, (topk,), generator=gen)
+    weights = torch.zeros(far + 1, topk)
+    weights[far] = torch.rand(topk, generator=gen) + 0.1
+    scale = 0.5 + torch.rand(256, width, generator=gen)
+    out = torch.full((far + 1, width), float("nan"), dtype=torch.bfloat16, device="cuda")
+    rowmap = torch.tensor([far], dtype=torch.int32, device="cuda").view(torch.uint32)
+    reader.launch(_rank_regions([reply]), rowmap, ids.to(torch.int32).view(torch.uint32).cuda(), weights.cuda(),
+                  scale.cuda(), out, scalars=[1, 1, far + 1])
+    torch.cuda.synchronize()
+    want = _routed_reference([_decode(reply.cpu(), format, width)], scale, ids[far:], weights[far:],
+                             rotated=format == "i8r")
+    assert torch.equal(out[far:].cpu(), want)
+    assert torch.isnan(out[:far]).all()
+
+
+def test_ergo_reply_timing():
+    """Writer and reader time per format at the Ergo prefill shape (set B12X_REPLY_TIMING to a JSON path).
+
+    One Spark rank writes rows x 8 records of 8192 values; the coordinator combines six ranks.
+    The difference between "i8" and "i8r" is the cost of the rotation on each side.
+    """
+    import json
+    import os
+    import time
+    target = os.environ.get("B12X_REPLY_TIMING")
+    if not target:
+        pytest.skip("set B12X_REPLY_TIMING to a result path to time the reply formats")
+    require_b12x()
+    from b12x.integration.cuteafd.ergo_exl3_rank import compile_ergo_exl3_partial_aot
+    from b12x.integration.cuteafd.ergo_tp import compile_ergo_tp_combine_aot
+    rows, ranks, topk, width, repeats = int(os.environ.get("B12X_REPLY_TIMING_ROWS", "2752")), 6, 8, 8192, 10
+    gen = torch.Generator().manual_seed(543)
+    x = randn(rows, topk, width, generator=gen).cuda()
+    rowmap = torch.arange(rows, dtype=torch.int32, device="cuda").view(torch.uint32)
+    ids = torch.randint(0, 256, (rows, topk), generator=gen).cuda().to(torch.uint32)
+    weights = torch.full((rows, topk), 1.0 / topk, device="cuda")
+    scale = torch.ones(256, width, device="cuda")
+    out = torch.empty(rows, width, dtype=torch.bfloat16, device="cuda")
+    empty = torch.empty(1, device="cuda")
+
+    def timed(launch):
+        launch()
+        torch.cuda.synchronize()
+        samples = []
+        for _ in range(repeats):
+            start = time.perf_counter()
+            launch()
+            torch.cuda.synchronize()
+            samples.append((time.perf_counter() - start) * 1e3)
+        return sorted(samples)[len(samples) // 2]
+
+    result = {"device": torch.cuda.get_device_name(), "rows": rows, "ranks": ranks, "formats": {}}
+    for format in ("bf16", "fp8", "nvfp4r", "i8", "i8r"):
+        writer = compile_ergo_exl3_partial_aot(format=format)
+        reader = compile_ergo_tp_combine_aot(format=format)
+        stride = writer.geometry["row_bytes"]
+        reply = torch.empty(rows, topk, width if format == "bf16" else stride,
+                            dtype=torch.bfloat16 if format == "bf16" else torch.uint8, device="cuda")
+        write_ms = timed(lambda: writer.launch(x, empty, empty, empty, rowmap, reply, scalars=[rows, rows, 0, 0]))
+        # The timed launches did the whole job: the last record is the reference's.
+        assert torch.equal(reply[-1].cpu().view(torch.uint8).flatten(),
+                           _encode(x[-1].cpu(), format).view(torch.uint8).flatten())
+        replies = [reply.clone() for _ in range(ranks)]  # six distinct regions, as six ranks land them
+        table = _rank_regions(replies)
+        out.fill_(float("nan"))
+        read_ms = timed(lambda: reader.launch(table, rowmap, ids, weights, scale, out, scalars=[ranks, rows, rows]))
+        assert torch.isfinite(out.float()).all() and out[-1].count_nonzero() > width // 2
+        last = _decode(reply[-1:].cpu(), format, width)
+        expected = _routed_reference([last] * ranks, scale.cpu(), ids[-1:].cpu().long(), weights[-1:].cpu(),
+                                     rotated=format == "i8r")
+        assert torch.equal(out[-1:].cpu(), expected), format
+        result["formats"][format] = {"row_bytes": stride, "write_ms": round(write_ms, 3), "combine_ms": round(read_ms, 3)}
+    import warnings
+    warnings.warn("reply timing " + json.dumps(result))  # reaches the log of a passing run
+    try:
+        with open(target, "w") as handle:
+            json.dump(result, handle, indent=1)
+    except OSError:
+        pass

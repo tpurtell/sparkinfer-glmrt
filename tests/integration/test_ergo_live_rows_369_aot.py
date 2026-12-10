@@ -98,7 +98,7 @@ for op in ("pre", "post"):
     cases.append((f"norm_{{op}}", lambda live, o=op: er.compile_ergo_norm_aot(op=o, live_rows=live)))
 cases.append(("residual_gate", lambda live: er.compile_ergo_residual_gate_aot(live_rows=live)))
 
-for fmt in ("bf16", "fp8", "nvfp4"):
+for fmt in ("bf16", "fp8", "nvfp4", "nvfp4r", "i8", "i8r"):
     cases.append((f"tp_combine_{{fmt}}", lambda live, f=fmt: et.compile_ergo_tp_combine_aot(format=f, live_rows=live)))
 
 for w, inp, fmt in (
@@ -239,6 +239,19 @@ with exportable_compilation():
             f"base_stack={{base_max_stack}} live_stack={{live_max_stack}} LOCAL=0",
             flush=True,
         )
+
+# 2b. The Spark reply writer (host-grouped, no live twin): every format exports with no spill.
+with exportable_compilation():
+    for fmt in ("bf16", "fp8", "nvfp4", "nvfp4r", "i8", "i8r"):
+        sym = f"exl3_partial_{{fmt}}"
+        program = ex.compile_ergo_exl3_partial_aot(format=fmt)
+        program.export_to_c(str(out_dir), sym, sym)
+        validate_exported_header(program, out_dir / f"{{sym}}.h", sym)
+        for fn, reg, stack, shared, local in audit_object_res_usage(out_dir / f"{{sym}}.o", cubin_dir):
+            assert stack == 0 and local == 0, (
+                f"{{arch}} {{sym}} {{fn}}: REG={{reg}} STACK={{stack}} SHARED={{shared}} LOCAL={{local}}"
+            )
+        print(f"AUDIT {{arch}} {{sym}}: STACK=0 LOCAL=0", flush=True)
 
 # 3. Host-grouped Spark-worker-only EXL3 rank/route compilers must fail closed on live_rows=True.
 for desc, fn in (
@@ -984,7 +997,7 @@ def test_ergo_attention_big_pid_64bit_addressing_live_rows_gpu(kv_cache: str):
 
 
 @pytest.mark.skipif(not _has_sm12x_gpu(), reason="Requires SM12x CUDA GPU")
-@pytest.mark.parametrize("fmt", ["bf16", "fp8", "nvfp4"])
+@pytest.mark.parametrize("fmt", ["bf16", "fp8", "nvfp4", "nvfp4r", "i8", "i8r"])
 def test_ergo_tp_combine_live_rows_gpu(fmt: str):
     """GPU oracle: ergo_tp_combine across formats, ranks=1/2/6, permuted row_map, masked slots, sentinels, clamping."""
     import torch
@@ -1001,6 +1014,10 @@ def test_ergo_tp_combine_live_rows_gpu(fmt: str):
         dtype_p, cols_p = torch.bfloat16, h
     elif fmt == "fp8":
         dtype_p, cols_p = torch.uint8, h + h // 32
+    elif fmt in ("nvfp4r", "i8", "i8r"):
+        from b12x.moe._shared.kernels.w4a16.expert_partial import partial_row_bytes
+        from .test_cuteafd_tp_replies import _encode
+        dtype_p, cols_p = torch.uint8, partial_row_bytes(h, fmt)
     else:
         dtype_p, cols_p = torch.uint8, h // 2 + h // 16
 
@@ -1013,6 +1030,10 @@ def test_ergo_tp_combine_live_rows_gpu(fmt: str):
         elif fmt == "fp8":
             p_raw = (torch.randn((max_b, topk, h), generator=gen) * 0.5).bfloat16().to(dev)
             rank_clean.append(_encode_wire_input_fp8(p_raw.reshape(-1, h)).view(max_b, topk, cols_p))
+        elif fmt in ("nvfp4r", "i8", "i8r"):
+            # Real records from the CPU reference codec; routes span 2^0..2^-21 (row scales).
+            p_raw = torch.randn((max_b, topk, h), generator=gen) * torch.exp2(-3.0 * torch.arange(topk))[:, None]
+            rank_clean.append(_encode(p_raw, fmt).to(dev))
         else:
             # Valid E2M1 payload bytes + valid E4M3 positive scales.
             pay = torch.randint(0, 256, (max_b, topk, h // 2), generator=gen, dtype=torch.uint8).to(dev)
@@ -1561,7 +1582,7 @@ def test_ergo_live_rows_gpu_sanitizer_sweep():
     p_sp = {kv: ea.compile_ergo_qkv_post_aot(heads=heads, kind="swa", kv_cache=kv, live_rows=True) for kv in kvs}
     p_sa = {kv: ea.compile_ergo_attention_aot(heads=heads, kind="swa", kv_cache=kv, live_rows=True) for kv in kvs}
     p_sc = {kv: ea.compile_ergo_swa_commit_aot(heads=heads, kv_cache=kv, live_rows=True) for kv in kvs}
-    fmts = ("bf16", "fp8", "nvfp4")
+    fmts = ("bf16", "fp8", "nvfp4", "nvfp4r", "i8", "i8r")
     p_tp = {f: et.compile_ergo_tp_combine_aot(format=f, live_rows=True) for f in fmts}
     mx_specs = ((2048, "bf16", "bf16"), (1024, "fp8", "nvfp4"), (672, "fp8", "fp8"))
     p_mx = {s: em.compile_ergo_mxfp4_partials_aot(slice_width=s[0], input_format=s[1], format=s[2],
@@ -1598,6 +1619,9 @@ def test_ergo_live_rows_gpu_sanitizer_sweep():
     rm_clean = torch.arange(bucket, dtype=torch.int32, device=dev)
 
     exl3_addrs, _exl3_refs = _make_exl3_expert_bank(4, 2048, gen=gen, device=dev)
+    from .test_cuteafd_tp_replies import _encode
+    reply_records = {f: _encode(torch.randn((bucket, topk, h), generator=gen), f).to(dev)
+                     for f in ("nvfp4r", "i8", "i8r")}
     eg_ext = eg.scratch_extents(2048, bucket)
     eg_sc = (
         torch.empty((eg_ext["meta"] // 4,), dtype=torch.int32, device=dev),
@@ -1657,6 +1681,11 @@ def test_ergo_live_rows_gpu_sanitizer_sweep():
             prog.launch(xb if inp == "bf16" else xfp8, ids, *mx_w[w], rm.view(torch.uint32), out_m, mx_sc,
                         d_live, scalars=(bucket, bucket))
             tbl = torch.tensor([out_m.data_ptr(), out_m.data_ptr()], dtype=torch.int64, device=dev)
+            p_tp[fmt].launch(tbl, rm.view(torch.uint32), ids.view(torch.uint32), wts, exp_scale,
+                             torch.empty_like(xb), d_live, scalars=(2, bucket, bucket))
+
+        for fmt, records in reply_records.items():
+            tbl = torch.tensor([records.data_ptr(), records.data_ptr()], dtype=torch.int64, device=dev)
             p_tp[fmt].launch(tbl, rm.view(torch.uint32), ids.view(torch.uint32), wts, exp_scale,
                              torch.empty_like(xb), d_live, scalars=(2, bucket, bucket))
 
