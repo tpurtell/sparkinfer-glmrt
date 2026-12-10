@@ -406,9 +406,12 @@ def _native_route_policy():
             nodes.append(node)
         elif isinstance(node, ast.FunctionDef) and node.name in ("decode_rows", "decode_route_thresholds", "_k6_selective_routes"):
             nodes.append(node)
+    from b12x.gemm.trellis_linear._fitq import is_fitq
+
     namespace = {
         "__name__": "b12x.gemm.trellis_linear._native",
         "__package__": "b12x.gemm.trellis_linear",
+        "is_fitq": is_fitq,  # module-level import the extracted route policy uses
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), namespace)
     return namespace
