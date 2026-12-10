@@ -357,8 +357,20 @@ def test_quad_prefill_mbarriers_stay_outside_the_staged_output():
     assert mbar.start >= m._QUAD_STAGE_BYTES
     assert mbar.stop <= m._QUAD_Q_BYTES and mbar.start % 16 == 0
     assert mbar.start == m._QUAD_MBAR_ROW * m._QUAD_Q_ROW_BYTES + m._QUAD_MBAR_OFF
-    # Pad rows already taken: 1..16 Q scales, 17 token masks, 18..49 running max/sum.
-    assert m._QUAD_MBAR_ROW not in range(0, 50)
+    # Pad rows already taken: 1..16 Q scales, 17 token masks, 18..33 running max, 34..49 sums.
+    users = {
+        "scales": range(m._QUAD_SCALE_ROW, m._QUAD_SCALE_ROW + m._QUAD_PAD_HEAD_ROWS),
+        "masks": range(m._QUAD_MASK_ROW, m._QUAD_MASK_ROW + 1),
+        "max": range(m._QUAD_GMAX_ROW, m._QUAD_GMAX_ROW + m._QUAD_PAD_HEAD_ROWS),
+        "sum": range(m._QUAD_GSUM_ROW, m._QUAD_GSUM_ROW + m._QUAD_PAD_HEAD_ROWS),
+    }
+    assert [(r.start, r.stop) for r in users.values()] == [(1, 17), (17, 18), (18, 34), (34, 50)]
+    assert m._QUAD_MBAR_ROW == max(r.stop for r in users.values()) == 50
+    # Every pad-row user derives its row from the named bases, so a moved array moves the bound.
+    source = inspect.getsource(m)
+    for literal in ("Int32(1) + hg", "Int32(18) + hg", "Int32(34) + hg", "Int32(17 * _QUAD_Q_ROW_BYTES"):
+        assert literal not in source
+    assert source.count("Int32(_QUAD_MASK_ROW * _QUAD_Q_ROW_BYTES + _QUAD_MBAR_OFF)") == 2
 
     for kernel in (m._PrefillQuadHG, m._PrefillQuadHGBf16):
         source = inspect.getsource(kernel)
