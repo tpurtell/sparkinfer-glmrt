@@ -89,6 +89,7 @@ from b12x._lib.intrinsics import (
     u32_as_f32,
 )
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
+from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x._lib.utils import current_cuda_stream, make_ptr
 from b12x.gemm.trellis_linear._fitq import (
     FITQ_CENTRE2,
@@ -1913,6 +1914,13 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             claim_off = bar_t_empty + _TILE_STAGES * _BARRIER_BYTES
             cons_flag_off = claim_off + 4 * (_CLAIM_SLOTS + self.ws_claim_state_words)
             smem_bytes = cons_flag_off + 16
+            # Every data region (rings, raw ring, gate/FC2 staging, tile headers) precedes the
+            # mbarriers and the claim slots and consumer flags follow them (CuteAFD #589).
+            check_mbarriers_clear_of_data(
+                "FITQ Trellis WS A8", [("all", bar_a_full, claim_off)],
+                [("rings + staging + tiles", 0, bar_a_full), ("claim + flags", claim_off, smem_bytes)],
+                total=smem_bytes,
+            )
             return {
                 "a_slot": a_slot,
                 "a_stages": chosen_a,

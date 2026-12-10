@@ -1683,6 +1683,9 @@ class MoEDynamicKernelBackend:
             self.w4a8_small = self.tile_shape_mnk[0] <= 32
             self.w4a8_fused = self.w4a8_small and self.is_gated
             self.w4a8_depth = 2 if self.w4a8_fused else (4 if self.w4a8_small else 2)
+            # w4a8_pipe holds 8 Int32 flags (FC2 done counts at 16 + 4 * parity) and sits right
+            # before w4a8_tma_mbar, so the staging depth must keep them inside it (#589).
+            assert 16 + 4 * self.w4a8_depth <= 4 * 8
             self.w4a8_b_pad = 64 if self.w4a8_small else _W4A8_B_ROW_PAD
             self.w4a8_depth_log2 = self.w4a8_depth.bit_length() - 1
             self.w4a8_fc1_windows_per_slice = (

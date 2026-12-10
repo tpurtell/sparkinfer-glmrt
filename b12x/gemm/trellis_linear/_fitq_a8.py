@@ -40,6 +40,7 @@ from b12x._lib.intrinsics import (
     st_shared_f32,
     u32_as_f32,
 )
+from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 from b12x.moe._shared.kernels.w4a16.ws_a8 import (
@@ -99,6 +100,16 @@ _A8_P64_BAR_OFF = _A8_P64_STAGES * _A8_P64_STAGE_BYTES  # 32768 B
 _A8_P64_SMEM_BYTES = _A8_P64_BAR_OFF + 128  # 32896 B (2 CTAs/SM = 65792 B)
 _A8_P64_PRODUCER_REGS = 96
 _A8_P64_CONSUMER_REGS = 160
+# Each ring is [stages x (A + B)][full + empty mbarriers][pad]; the epilogue writes global memory
+# only, so no data range reaches the mbarriers (CuteAFD #589).
+check_mbarriers_clear_of_data(
+    "FITQ A8 P128", [("full+empty", _A8_P128_BAR_OFF, _A8_P128_BAR_OFF + 16 * _A8_P128_STAGES)],
+    [("stage ring", 0, _A8_P128_STAGES * _A8_P128_STAGE_BYTES)], total=_A8_P128_SMEM_BYTES,
+)
+check_mbarriers_clear_of_data(
+    "FITQ A8 P64", [("full+empty", _A8_P64_BAR_OFF, _A8_P64_BAR_OFF + 16 * _A8_P64_STAGES)],
+    [("stage ring", 0, _A8_P64_STAGES * _A8_P64_STAGE_BYTES)], total=_A8_P64_SMEM_BYTES,
+)
 
 
 @dsl_user_op

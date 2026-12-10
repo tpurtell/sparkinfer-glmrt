@@ -43,4 +43,35 @@ def make_tma_aligned_payload_storage(*, payload_bytes: int, num_stages: int):
     return cute.struct(SharedStorage)
 
 
-__all__ = ["make_smem_memrange_alias", "make_tma_aligned_payload_storage"]
+def check_mbarriers_clear_of_data(owner: str, barriers, data, *, total: int | None = None) -> None:
+    """Fail when a data byte range of one shared-memory buffer overlaps its mbarriers.
+
+    An mbarrier's memory must never be reused as plain data without ``mbarrier.inval``: when
+    the context is switched out mid-kernel (another process time-slicing the GPU), the restored
+    barrier state overwrites whatever was stored there (CuteAFD #492, ERNIE Quad prefill).
+    Kernels that carve barriers out of a raw byte buffer at computed offsets call this at
+    layout time with every range they write as data, including staging that reuses a dead
+    buffer. ``barriers`` and ``data`` are iterables of ``(name, start, stop)`` byte ranges.
+    """
+    barriers, data = tuple(barriers), tuple(data)
+    for name, start, stop in barriers:
+        if start % 8 != 0 or stop <= start or (stop - start) % 8 != 0:
+            raise AssertionError(f"{owner}: mbarriers {name} [{start}, {stop}) not 8-byte words")
+        if start < 0 or (total is not None and stop > total):
+            raise AssertionError(f"{owner}: mbarriers {name} [{start}, {stop}) outside [0, {total})")
+        for data_name, data_start, data_stop in data:
+            if data_start < stop and start < data_stop:
+                raise AssertionError(
+                    f"{owner}: {data_name} [{data_start}, {data_stop}) overlaps "
+                    f"mbarriers {name} [{start}, {stop})"
+                )
+    for data_name, data_start, data_stop in data:
+        if data_start < 0 or (total is not None and data_stop > total):
+            raise AssertionError(f"{owner}: {data_name} [{data_start}, {data_stop}) outside [0, {total})")
+
+
+__all__ = [
+    "check_mbarriers_clear_of_data",
+    "make_smem_memrange_alias",
+    "make_tma_aligned_payload_storage",
+]
