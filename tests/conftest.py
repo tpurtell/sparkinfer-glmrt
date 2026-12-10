@@ -61,13 +61,16 @@ def pytest_collection_modifyitems(config, items):
 
 
 def require_b12x():
-    """Skip unless running on a consumer-Blackwell (SM120/SM121) GPU."""
+    """Skip unless running on a consumer-Blackwell (SM120/SM121) GPU.
+
+    Usable inside a test or at module level (skips the whole module).
+    """
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
-        pytest.skip("CUDA required for experimental b12x tests")
+        pytest.skip("CUDA required for experimental b12x tests", allow_module_level=True)
     major, minor = torch.cuda.get_device_capability(torch.device("cuda"))
     if major != 12 or minor not in (0, 1):
-        pytest.skip(f"SM12x (SM120/SM121) GPU required, found sm_{major}{minor}")
+        pytest.skip(f"SM12x (SM120/SM121) GPU required, found sm_{major}{minor}", allow_module_level=True)
     return torch.device("cuda")
 
 
