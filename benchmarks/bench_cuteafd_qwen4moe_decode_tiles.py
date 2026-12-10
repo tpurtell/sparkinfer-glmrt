@@ -52,11 +52,11 @@ SMEM_LIMIT = 99 * 1024
 
 
 def candidates(n: int) -> list[tuple]:
-    """(warp_m, warp_n, tile_m, tile_n, stages, tile_k) 16-row tiles for a narrow shape."""
-    if n > 8192:
-        return []
+    """(warp_m, warp_n, tile_m, tile_n, stages, tile_k) 16-row tiles. The wide in_proj shapes (N > 8192)
+    launch N / 128 CTAs on ``prefill_config`` (97 for GDN in_proj on 188 SMs): try 32 and 64 columns."""
     out = []
-    for tile_n, warp_n, stages, tile_k in itertools.product((8, 16, 32, 64), (1, 2, 4), (6, 10), (64, 128)):
+    widths = (32, 64) if n > 8192 else (8, 16, 32, 64)
+    for tile_n, warp_n, stages, tile_k in itertools.product(widths, (1, 2, 4), (6, 10), (64, 128)):
         if tile_n % (8 * warp_n) or (16 + tile_n) * tile_k * 2 * stages + 1024 > SMEM_LIMIT:
             continue
         out.append((1, warp_n, 16, tile_n, stages, tile_k))

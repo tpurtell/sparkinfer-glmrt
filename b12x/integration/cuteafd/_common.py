@@ -695,6 +695,12 @@ QWEN4_MOE_DECODE_TILES: dict[tuple[int, int], tuple] = {
     (2048, 4096): ((16, 1, 4, 16, 32, 10), (32, 2, 2, 32, 32, 10), (64, 2, 2, 64, 64, 6)),
     (1025, 2048): ((16, 1, 4, 16, 32, 10), (32, 2, 2, 32, 32, 10), (64, 2, 2, 64, 64, 6)),
     (2048, 512): ((16, 1, 4, 16, 32, 10), (32, 2, 2, 32, 32, 10), (64, 2, 2, 64, 64, 6)),
+    # Wide in_proj shapes (#552 stage 4): prefill_config's 128 columns launch only N / 128 CTAs
+    # (97 for GDN in_proj on 188 SMs); 16-row tiles of 32 or 64 columns fill the GPU. Rows past 16
+    # keep prefill_config.
+    (12352, 2048): ((16, 1, 2, 16, 32, 6, 128),),  # GDN in_proj: 38.9 -> 36.9 us at 1-8 rows
+    (9856, 2048): ((16, 1, 4, 16, 64, 6, 64),),    # attention in_proj: 32.8 -> 28.7 us
+    (10240, 2048): ((16, 1, 1, 16, 32, 6, 64),),   # PLE key|value: 32.8 -> 30.7 us
 }
 
 
