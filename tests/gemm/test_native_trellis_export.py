@@ -14,9 +14,14 @@ import pytest
 @pytest.fixture(scope="module", autouse=True)
 def offline_compiler():
     from b12x._lib.compile_pool import _initialize_worker
+    from tests._lib.offline_state import restored_offline_state
     sms = int(os.environ.get("TRELLIS_EXPORT_SMS", "188"))
-    _initialize_worker(0, (12, 0), "trellis-export", "trellis-export", sms,
-                       101376, 102400, multiprocessing.Array("i", [0, 0]))
+    # The offline target outlives this module otherwise: later GPU tests would
+    # hit its fail-closed CUDA stand-ins instead of skipping or running.
+    with restored_offline_state():
+        _initialize_worker(0, (12, 0), "trellis-export", "trellis-export", sms,
+                           101376, 102400, multiprocessing.Array("i", [0, 0]))
+        yield
 
 
 def test_standalone_aot_export_has_portable_host_target(tmp_path, monkeypatch):

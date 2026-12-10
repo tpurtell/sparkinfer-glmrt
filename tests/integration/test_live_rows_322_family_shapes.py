@@ -166,15 +166,17 @@ def test_fixture_covers_every_qualified_family():
 @pytest.mark.skipif(os.environ.get("B12X_LIVE322_BUILD_ONLY") != "1", reason="CPU build check only")
 def test_bf16_gemm_live_and_exact_programs_build():
     from b12x._lib.aot_target import describe_target
+    from tests._lib.offline_state import restored_offline_state
 
-    describe_target("sm120")
     failed = []
-    for c in CONFIGS:
-        for live in (False, True):
-            try:
-                _compile(c, live)
-            except Exception as error:  # collect every failure, then fail once
-                failed.append(f"{_cid(c)} live={live}: {type(error).__name__}: {str(error)[:200]}")
+    with restored_offline_state():
+        describe_target("sm120")
+        for c in CONFIGS:
+            for live in (False, True):
+                try:
+                    _compile(c, live)
+                except Exception as error:  # collect every failure, then fail once
+                    failed.append(f"{_cid(c)} live={live}: {type(error).__name__}: {str(error)[:200]}")
     assert not failed, "\n".join(failed)
 
 
