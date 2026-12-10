@@ -23,7 +23,6 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.utils as cutlass_utils
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32, Uint64, const_expr
 
@@ -305,7 +304,7 @@ class _TiledMxfp4A8Projection(_TiledMxfp4Projection):
                out_sf: cute.Pointer, Storage: cutlass.Constexpr):
         block_col = Int32(cute.arch.block_idx()[0])
         rel_tile = Int32(cute.arch.block_idx()[1])
-        storage = cutlass_utils.SmemAllocator().allocate(Storage)
+        storage = cutlass.memory.SmemAllocator().allocate(Storage)
         t_lo = Int32(0) if const_expr(self.bucket_lo == 0) else meta[self.bucket_lo - 1]
         t_hi = meta[self.bucket_hi - 1]
         if rel_tile < t_hi - t_lo:
@@ -327,7 +326,7 @@ class _TiledMxfp4A8Projection(_TiledMxfp4Projection):
             ring = shared_ptr_to_u32(storage.ring.data_ptr())
             sfb_slab = shared_ptr_to_u32(storage.sfb_slab.data_ptr()) if const_expr(self.preload_up_sfb) else Int32(0)
             pair_smem = shared_ptr_to_u32(storage.pairs.data_ptr()) if const_expr(not self.up) else Int32(0)
-            out_policy = create_l2_evict_first_policy()
+            out_policy = create_l2_evict_first_policy() if const_expr(not self.up) else Uint64(0)
             l2_policy = weight_stream_policy(Int32(rem <= Int32(CHUNK_ROWS)))
 
             iters_a = _ceil(self.tile_m * self.a_chunks, self.threads)
@@ -420,16 +419,17 @@ class ExpertProjectionA8:
         if up:
             if n < 64 or n % 32:
                 raise ValueError("A8 up projection needs a 32-multiple slice of at least 64")
-            common = dict(k=k, n=n, up=True, writer=writer, use_l2_evict=True, preload_up_sfb=True)
+            # The MXFP8 up epilogue stores plain (the down projection reads it back at once), so no evict_out.
+            common = dict(k=k, n=n, up=True, writer=writer, use_l2_evict=True, preload_up_sfb=True, evict_out=False)
             self.sparse = _TiledMxfp4A8Projection(
                 tile_m=16, tile_n=64, k_block=256, stages=3, bucket_lo=0, bucket_hi=1,
-                warp_m_cnt=1, warp_n_cnt=2, evict_out=False, **common)
+                warp_m_cnt=1, warp_n_cnt=2, **common)
             self.mid = _TiledMxfp4A8Projection(
                 tile_m=96, tile_n=64, k_block=256, stages=2, bucket_lo=1, bucket_hi=2,
-                warp_m_cnt=3, warp_n_cnt=2, evict_out=True, **common)
+                warp_m_cnt=3, warp_n_cnt=2, **common)
             self.wide = _TiledMxfp4A8Projection(
                 tile_m=192, tile_n=64, k_block=128, stages=2, bucket_lo=2, bucket_hi=4,
-                warp_m_cnt=6, warp_n_cnt=2, evict_out=True, **common)
+                warp_m_cnt=6, warp_n_cnt=2, **common)
         else:
             common = dict(k=k, n=n, up=False, writer=writer, evict_out=True)
             self.sparse = _TiledMxfp4A8Projection(

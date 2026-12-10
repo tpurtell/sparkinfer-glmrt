@@ -7,6 +7,8 @@ BF16 input quantized with the wire rule, ReLU^2 intermediate quantized to MXFP8.
 import pytest
 import torch
 
+from b12x._lib.runtime_control import kernel_resolution_guard
+
 from ..conftest import require_b12x
 from .test_cuteafd_ergo_mxfp4 import _weights, checkpoint  # noqa: F401  (module fixture)
 from .test_cuteafd_mxfp4_moe_aot import dequant
@@ -89,20 +91,23 @@ def test_a8_checkpoint_projections(checkpoint, width, begin, input_format):
         for i in (0, 1, 15, 16, len(repeats) - 1):
             launch(mapped[i:i + 1], one, 1)
             assert torch.equal(one, output[i:i + 1])
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            launch(mapped, output, len(repeats))
-        before = output.clone()
-        output.zero_()
-        graph.replay()
-        assert torch.equal(output, before)
-        launch(mapped[:0], output, 0)
-        assert torch.equal(output, before)
-        ids[permutation[0].item(), 0] = -1
-        launch(mapped[:1], one, 1)
-        assert one[0, 0].count_nonzero() == 0
-        assert torch.equal(one[0, 1:], before[0, 1:])
-        ids[permutation[0].item(), 0] = local[repeats[permutation[0]], 0].item()
+        # Warm launches above resolved the program; capture, replay and the count-0/1
+        # launches below must not compile or load anything.
+        with kernel_resolution_guard(f"ergo_a8_{input_format}_w{width}_{format}_graph"):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                launch(mapped, output, len(repeats))
+            before = output.clone()
+            output.zero_()
+            graph.replay()
+            assert torch.equal(output, before)
+            launch(mapped[:0], output, 0)
+            assert torch.equal(output, before)
+            ids[permutation[0].item(), 0] = -1
+            launch(mapped[:1], one, 1)
+            assert one[0, 0].count_nonzero() == 0
+            assert torch.equal(one[0, 1:], before[0, 1:])
+            ids[permutation[0].item(), 0] = local[repeats[permutation[0]], 0].item()
 
 
 def _concentrated_route_ids(expert0_routes, total_rows):
@@ -146,9 +151,12 @@ def test_a8_buckets_and_row_invariance(checkpoint, width, begin):
                 assert torch.equal(one, output[r:r + 1])
 
 
+@pytest.mark.parametrize("format", ["bf16", "fp8"])
 @pytest.mark.parametrize("rows", [1, 8, 64, 128])
-def test_a8_live_rows_twin_matches_exact(checkpoint, rows):
-    """The BF16-input live twin (bucketed decode, m64/m128) keeps the exact program's bits."""
+def test_a8_live_rows_twin_matches_exact(checkpoint, rows, format):
+    """The BF16-input live twin (bucketed decode, m64/m128) keeps the exact program's bits
+    for every live count, from launches and from one graph replayed at several counts,
+    and never touches the padded rows (NaN input, routed to the active expert 0)."""
     device = require_b12x()
     read, prefix, x, experts, _, local, _ = checkpoint
     width = 2048
@@ -157,22 +165,44 @@ def test_a8_live_rows_twin_matches_exact(checkpoint, rows):
     source = x.bfloat16()[repeats].to(device)
     ids = local[repeats].to(device)
     mapped = torch.arange(rows, dtype=torch.int32, device=device).view(torch.uint32)
-    exact = _compile(width, "bf16", "bf16")
-    live = _compile(width, "bf16", "bf16", live_rows=True)
+    exact = _compile(width, "bf16", format)
+    live = _compile(width, "bf16", format, live_rows=True)
     bucket = 128
     scratch = torch.empty(exact.scratch_bytes(bucket)["scratch"], dtype=torch.uint8, device=device)
-    want = torch.empty(rows, 8, 8192, dtype=torch.bfloat16, device=device)
+    want = torch.empty_like(_encode(torch.zeros(rows, 8, 8192), format), device=device)
     exact.launch(source, ids, *planes, mapped, want, scratch, scalars=(rows, rows))
-    padded_source = torch.zeros(bucket, *source.shape[1:], dtype=source.dtype, device=device)
+    padded_source = torch.full((bucket, *source.shape[1:]), float("nan"), dtype=source.dtype, device=device)
     padded_source[:rows] = source
-    padded_ids = torch.full((bucket, 8), -1, dtype=torch.int32, device=device)
+    padded_ids = torch.zeros((bucket, 8), dtype=torch.int32, device=device)
     padded_ids[:rows] = ids
     padded_map = torch.arange(bucket, dtype=torch.int32, device=device).view(torch.uint32)
-    got = torch.full((bucket, 8, 8192), 7, dtype=torch.bfloat16, device=device)
-    live_rows = torch.tensor([rows], dtype=torch.int32, device=device)
-    live.launch(padded_source, padded_ids, *planes, padded_map, got, scratch, live_rows,
-                scalars=(bucket, bucket))
-    assert torch.equal(got[:rows], want)
+    got = torch.empty((bucket, *want.shape[1:]), dtype=want.dtype, device=device)
+    live_rows = torch.empty(1, dtype=torch.int32, device=device)
+
+    def run(count, replay=None):
+        got.fill_(7)
+        live_rows.fill_(count)
+        if replay is None:
+            live.launch(padded_source, padded_ids, *planes, padded_map, got, scratch, live_rows,
+                        scalars=(bucket, bucket))
+        else:
+            replay.replay()
+        torch.cuda.synchronize()
+        # Rows are independent, so a shorter live prefix keeps the same bits.
+        assert torch.equal(got[:count], want[:count])
+        assert (got[count:] == 7).all()
+
+    run(rows)  # resolves the live program
+    counts = sorted({rows, rows // 2, 0})
+    with kernel_resolution_guard(f"ergo_a8_live_{format}_{rows}"):
+        for count in counts:
+            run(count)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            live.launch(padded_source, padded_ids, *planes, padded_map, got, scratch, live_rows,
+                        scalars=(bucket, bucket))
+        for count in counts[::-1]:
+            run(count, graph)
 
 
 def _synthetic_planes(experts, width, device):
@@ -222,3 +252,17 @@ def test_a8_refuses_row_scaled_reply_formats(format):
     from b12x.integration.cuteafd.ergo_mxfp4_a8 import compile_ergo_mxfp4_a8_partials_aot
     with pytest.raises(ValueError, match="bf16, nvfp4 or fp8"):
         compile_ergo_mxfp4_a8_partials_aot(slice_width=1024, input_format="fp8", format=format)
+
+
+@pytest.mark.parametrize("kwargs", [
+    dict(slice_width=1040, input_format="fp8"),   # not a 32-multiple
+    dict(slice_width=32, input_format="fp8"),     # below the 64-column up tile
+    dict(slice_width=1024, input_format="fp8", max_rows=0),
+    dict(slice_width=1024, input_format="fp8", max_rows=4097),
+    dict(slice_width=1024, input_format="nvfp4"),
+    dict(slice_width=1024, input_format="fp8", live_rows=1),  # must be a bool
+])
+def test_a8_refuses_invalid_geometry(kwargs):
+    from b12x.integration.cuteafd.ergo_mxfp4_a8 import compile_ergo_mxfp4_a8_partials_aot
+    with pytest.raises(ValueError):
+        compile_ergo_mxfp4_a8_partials_aot(format="fp8", **kwargs)
