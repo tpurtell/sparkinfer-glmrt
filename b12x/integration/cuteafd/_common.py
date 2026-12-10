@@ -814,6 +814,13 @@ class AotProgram:
         return {name: int(fn(int(rows))) for name, fn in self.scratch.items()}
 
     def export_to_c(self, file_path: str, file_name: str, function_prefix: str, *, host_machine: str | None = None):
+        # An object-cache hit is a loaded binary with no IR; CuTe would export
+        # it by parsing the string "None" ("custom op 'None' is unknown").
+        if getattr(self.compiled, "ir_module", True) is None:
+            raise RuntimeError(
+                f"{self.name}: program came from the b12x object cache and has no IR to export; "
+                "compile it under exportable_compilation()"
+            )
         pin_aot_host_target(host_machine)
         return self.compiled.export_to_c(str(file_path), file_name, function_prefix)
 

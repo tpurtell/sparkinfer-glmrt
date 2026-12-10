@@ -41,7 +41,7 @@ def test_glmf_live_rows_aot_export_and_backwards_compat(tmp_path: Path, arch: st
 from pathlib import Path
 import torch
 from b12x._lib.aot_target import describe_target
-from b12x.integration.cuteafd._common import GLM53_FLASH, validate_exported_header
+from b12x.integration.cuteafd._common import GLM53_FLASH, exportable_compilation, validate_exported_header
 from b12x.integration.cuteafd.context_split import compile_scored_index_topk_aot
 from b12x.integration.cuteafd.dsv4_mhc import compile_dsv4_mhc_post_aot, compile_dsv4_mhc_pre_aot
 from b12x.integration.cuteafd.glmf import (
@@ -90,8 +90,10 @@ out_dir = Path({str(tmp_path)!r}) / {arch!r}
 out_dir.mkdir(parents=True, exist_ok=True)
 
 for label, build in cases:
-    base = build(False)
-    live = build(True)
+    # Exporting needs the IR, which an object-cache hit does not carry.
+    with exportable_compilation():
+        base = build(False)
+        live = build(True)
     # 1. Backwards compatibility: base program has no live_rows operand or geometry flag.
     assert "live_rows_ptr" not in [o.name for o in base.operands], label
     assert not base.geometry.get("live_rows"), label
@@ -125,6 +127,21 @@ print("OK")
     res = _run_py(code, tmp_path)
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
     assert res.stdout.strip().endswith("OK")
+
+
+def test_export_of_object_cache_hit_names_exportable_compilation(tmp_path: Path):
+    """A cached program has no IR; export says so instead of CuTe's "custom op 'None'"."""
+    from types import SimpleNamespace
+
+    from b12x.integration.cuteafd._common import AotProgram
+
+    def unreachable(*_args):
+        raise AssertionError("export reached CuTe")
+
+    cached = AotProgram(name="cached", compiled=SimpleNamespace(ir_module=None, export_to_c=unreachable),
+                        operands=(), scalars=())
+    with pytest.raises(RuntimeError, match="no IR to export.*exportable_compilation"):
+        cached.export_to_c(str(tmp_path), "cached", "cached")
 
 
 def test_live_rows_ptr_subclass_and_callsite_signatures():
