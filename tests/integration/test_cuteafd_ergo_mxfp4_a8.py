@@ -70,7 +70,7 @@ def test_a8_checkpoint_projections(checkpoint, width, begin, input_format):
     ids = local[repeats].to(device)
     permutation = torch.arange(len(repeats) - 1, -1, -1)
     mapped = permutation.to(device=device, dtype=torch.uint32)
-    for format in ("bf16", "nvfp4", "fp8"):
+    for format in ("bf16", "nvfp4", "fp8", "i8"):
         program = _compile(width, input_format, format)
         scratch = torch.empty(program.scratch_bytes(len(repeats))["scratch"], dtype=torch.uint8, device=device)
         wanted = _encode(expected[repeats[permutation]], format)
@@ -85,7 +85,7 @@ def test_a8_checkpoint_projections(checkpoint, width, begin, input_format):
         assert torch.isfinite(observed).all() and (observed != 0).any()
         # Exact MXFP8 operands; only the K32 tensor-core FP32 summation order (and an
         # output-code rounding tie it can cross) separates the device from the FP64 oracle.
-        minimum = 0.99999 if format == "bf16" else (0.999 if format == "fp8" else 0.995)
+        minimum = 0.99999 if format == "bf16" else (0.999 if format in ("fp8", "i8") else 0.995)
         assert torch.nn.functional.cosine_similarity(observed, oracle, dim=-1).amin() > minimum
         one = torch.empty_like(output[:1])
         for i in (0, 1, 15, 16, len(repeats) - 1):
@@ -128,7 +128,7 @@ def test_a8_buckets_and_row_invariance(checkpoint, width, begin):
     on_device = tuple(t.to(device) for t in planes)
     cases = [_concentrated_route_ids(24, 4), _concentrated_route_ids(100, 14),
              _concentrated_route_ids(136, 19), _concentrated_route_ids(136, 17)]
-    for format in ("bf16", "fp8", "nvfp4"):
+    for format in ("bf16", "fp8", "nvfp4", "i8"):
         program = _compile(width, "fp8", format)
         for route_ids in cases:
             m = route_ids.shape[0]
@@ -143,7 +143,7 @@ def test_a8_buckets_and_row_invariance(checkpoint, width, begin):
             observed = _decode(output.cpu(), format, 8192)
             oracle = _decode(wanted, format, 8192)
             assert torch.isfinite(observed).all()
-            minimum = 0.99999 if format == "bf16" else (0.999 if format == "fp8" else 0.995)
+            minimum = 0.99999 if format == "bf16" else (0.999 if format in ("fp8", "i8") else 0.995)
             assert torch.nn.functional.cosine_similarity(observed, oracle, dim=-1).amin() > minimum
             one = torch.empty_like(output[:1])
             for r in sorted({0, m // 2, m - 1}):
@@ -227,7 +227,7 @@ def test_synthetic_launch_matrix(activations, width, input_format):
     else:
         from b12x.integration.cuteafd.ergo_mxfp4 import compile_ergo_mxfp4_partials_aot as compile_
     planes = _synthetic_planes(2, width, device)
-    for format in ("bf16", "fp8", "nvfp4"):
+    for format in ("bf16", "fp8", "nvfp4", "i8"):
         program = compile_(slice_width=width, input_format=input_format, format=format)
         for route_ids in (_concentrated_route_ids(5, 2), _concentrated_route_ids(24, 4),
                           _concentrated_route_ids(100, 14), _concentrated_route_ids(136, 19)):
@@ -246,11 +246,12 @@ def test_synthetic_launch_matrix(activations, width, input_format):
                 assert torch.equal(one, out[r:r + 1])
 
 
-@pytest.mark.parametrize("format", ["nvfp4r", "i8", "i8r"])
-def test_a8_refuses_row_scaled_reply_formats(format):
-    """Row-scaled reply formats need the row maximum before the first tile is stored."""
+@pytest.mark.parametrize("format", ["nvfp4r", "i8r"])
+def test_a8_refuses_row_scaled_and_rotated_reply_formats(format):
+    """The row-scaled record needs the row maximum before the first tile is stored; the
+    epilogue applies no 128-column rotation."""
     from b12x.integration.cuteafd.ergo_mxfp4_a8 import compile_ergo_mxfp4_a8_partials_aot
-    with pytest.raises(ValueError, match="bf16, nvfp4 or fp8"):
+    with pytest.raises(ValueError, match="bf16, nvfp4, fp8 or i8"):
         compile_ergo_mxfp4_a8_partials_aot(slice_width=1024, input_format="fp8", format=format)
 
 

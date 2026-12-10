@@ -82,7 +82,7 @@ def test_checkpoint_projections(checkpoint, width, begin, input_format):
     ids = local[repeats].to(device)
     permutation = torch.arange(len(repeats) - 1, -1, -1)
     mapped = permutation.to(device=device, dtype=torch.uint32)
-    for format in ("bf16", "nvfp4", "fp8"):
+    for format in ("bf16", "nvfp4", "fp8", "i8"):
         program = compile_ergo_mxfp4_partials_aot(slice_width=width, input_format=input_format, format=format)
         scratch = torch.empty(program.scratch_bytes(len(repeats))["scratch"], dtype=torch.uint8, device=device)
         wanted = _encode(expected[repeats[permutation]], format)
@@ -146,7 +146,7 @@ def test_checkpoint_concentrated_narrow_widths(checkpoint, width, begin):
         _concentrated_route_ids(136, 17),  # 136 routes to e0 ending at the exact scratch boundary
     ]
 
-    for format in ("bf16", "fp8", "nvfp4"):
+    for format in ("bf16", "fp8", "nvfp4", "i8"):
         program = compile_ergo_mxfp4_partials_aot(slice_width=width, input_format="fp8", format=format)
         for route_ids in cases:
             m = route_ids.shape[0]
@@ -176,6 +176,129 @@ def test_checkpoint_concentrated_narrow_widths(checkpoint, width, begin):
             for r in sorted({0, m // 2, m - 1}):
                 program.launch(source, ids_dev, *on_device, mapped[r:r + 1], one, scratch, scalars=(1, m))
                 assert torch.equal(one, output[r:r + 1])
+
+
+# (tile_m, tile_n, warp_m_cnt, warp_n_cnt) of every down regime that writes partials: sparse
+# 16x128 / 4 warps, mid 96x64 and 128x64, wide 192x64 and the A4 K<=1024 wide 192x128 (64-column warps).
+I8_TILES = ((16, 128, 1, 4), (96, 64, 3, 2), (128, 64, 4, 2), (192, 64, 6, 2), (192, 128, 6, 2))
+
+
+def _i8_epilogue_probe(tile_m, tile_n, warp_m_cnt, warp_n_cnt):
+    """The down projections' _EpilogueMixin "i8" epilogue over F32 accumulators loaded in the
+    m16n8 fragment layout from a [rows, 8192] F32 tensor; tile row i stores pair perm[i]."""
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    import cutlass.utils as cutlass_utils
+    from cutlass import Float32, Int32, Int64, Uint8
+    from b12x._lib.intrinsics import create_l2_evict_first_policy, shared_ptr_to_u32, st_shared_i32
+    from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
+    from b12x.integration.cuteafd.ergo_mxfp4 import (HIDDEN, _check_i8_tile, _compute_epi_bytes,
+                                                      _EpilogueMixin, _view)
+    from b12x.moe._shared.kernels.w4a16.expert_partial import PartialWriter
+
+    class Probe(_EpilogueMixin):
+        def __init__(self):
+            self.writer, self.n, self.up = PartialWriter(HIDDEN, "i8"), HIDDEN, False
+            self.tile_m, self.tile_n = tile_m, tile_n
+            self.warp_m_cnt, self.warp_n_cnt = warp_m_cnt, warp_n_cnt
+            self.threads = 32 * warp_m_cnt * warp_n_cnt
+            self.warp_rows, self.warp_cols = tile_m // warp_m_cnt, tile_n // warp_n_cnt
+            self.m_tiles, self.n_tiles = self.warp_rows // 16, self.warp_cols // 8
+            self.frags = 4 * self.m_tiles * self.n_tiles
+            self.smem_fp32_epi, self.evict_out = False, True
+            _check_i8_tile(self)
+            self.epi_bytes = _compute_epi_bytes(False, tile_m, tile_n, self.warp_cols, "i8")
+
+        def _storage(self):
+            class Storage:
+                pass
+            Storage.__annotations__ = {
+                "ring": cute.struct.Align[cute.struct.MemRange[Uint8, self.epi_bytes], 128],
+                "pairs": cute.struct.Align[cute.struct.MemRange[Int32, self.tile_m], 16],
+            }
+            return cute.struct(Storage)
+
+        @cute.jit
+        def __call__(self, x: cute.Pointer, perm: cute.Pointer, out: cute.Pointer, rows: Int32,
+                     stream: cuda.CUstream):
+            self.kernel(_view(x), _view(perm), out, rows, self._storage()).launch(
+                grid=(HIDDEN // tile_n, (rows + Int32(tile_m - 1)) // Int32(tile_m), 1),
+                block=(self.threads, 1, 1), stream=stream)
+
+        @cute.kernel
+        def kernel(self, x, perm, out: cute.Pointer, rows: Int32, Storage: cutlass.Constexpr):
+            storage = cutlass_utils.SmemAllocator().allocate(Storage)
+            n_blk, m_blk, _ = cute.arch.block_idx()
+            tidx = Int32(cute.arch.thread_idx()[0])
+            warp, lane = tidx // Int32(32), tidx % Int32(32)
+            warp_m, warp_n = warp // Int32(self.warp_n_cnt), warp % Int32(self.warp_n_cnt)
+            q, c = lane // Int32(4), lane % Int32(4)
+            ring = shared_ptr_to_u32(storage.ring.data_ptr())
+            pair_smem = shared_ptr_to_u32(storage.pairs.data_ptr())
+            n0 = Int32(n_blk) * Int32(self.tile_n)
+            first = Int32(m_blk) * Int32(self.tile_m)
+            live = cutlass.min(rows - first, Int32(self.tile_m))
+            if tidx < live:
+                st_shared_i32(pair_smem + tidx * Int32(4), Int32(perm[Int64(first + tidx)]))
+            acc = cute.make_rmem_tensor((self.frags,), Float32)
+            for mt in cutlass.range_constexpr(self.m_tiles):
+                for half in cutlass.range_constexpr(2):
+                    r = warp_m * Int32(self.warp_rows) + Int32(16 * mt + 8 * half) + q
+                    for nt in cutlass.range_constexpr(self.n_tiles):
+                        for j in cutlass.range_constexpr(2):
+                            f = 4 * (self.n_tiles * mt + nt) + 2 * half + j
+                            col = n0 + warp_n * Int32(self.warp_cols) + Int32(8 * nt + j) + Int32(2) * c
+                            acc[f] = Float32(0.0)
+                            if first + r < rows:
+                                acc[f] = Float32(x[Int64(first + r) * Int64(HIDDEN) + Int64(col)])
+            cute.arch.sync_threads()
+            self._epilogue(ring, pair_smem, acc, out, out, Int64(first), n0, live,
+                           warp_m * Int32(self.warp_rows) < live, warp_m, warp_n, q, c, lane, tidx,
+                           create_l2_evict_first_policy())
+
+    probe = Probe()
+    return compile_program(
+        probe, name=f"ergo_mxfp4_i8_epilogue_probe_{tile_m}x{tile_n}_{warp_m_cnt}x{warp_n_cnt}",
+        operands=(Operand("x", torch.float32, "[rows,8192]"),
+                  Operand("perm", torch.int32, "[rows]", align=4),
+                  Operand("out", torch.uint8, f"[rows,{probe.writer.stride}]", "out")),
+        scalars=(Scalar("rows"),), key=(tile_m, tile_n, warp_m_cnt, warp_n_cnt))
+
+
+@pytest.mark.parametrize("tile", I8_TILES, ids=lambda t: "x".join(map(str, t)))
+def test_i8_epilogue_matches_group_codec(tile):
+    """The MXFP4 down epilogue's "i8" record is the shared group codec's, byte for byte: against the
+    Torch oracle (quantize_group64_asym_torch) and the PartialWriter.store_integer GPU oracle, on
+    random rows at 2^-20..2^20, zero / constant / one-sided groups, NaN, +-Inf, +-FLT_MAX, +-0.0 and
+    subnormals, with a partial last tile and a permuted pair map."""
+    from .._reference.host_stable import randn
+    from ._partial_writer_oracle import compile_partial_writer_oracle_aot
+    from .test_cuteafd_tp_replies import _fill_nonfinite_and_edge_routes, _no_flush_denormal
+    device = require_b12x()
+    tile_m = tile[0]
+    with _no_flush_denormal():
+        gen = torch.Generator().manual_seed(590 + sum(tile))
+        rows = 2 * tile_m + 5
+        x = randn(rows, 8192, generator=gen)
+        x *= torch.exp2(torch.randint(-20, 21, (rows, 1), generator=gen).float())
+        x[:, 64:128] = 0.0                       # a zero group on every row
+        x[:, 128:192] = 0.75                     # a constant (one-sided) group
+        x[:, 192:256] = -x[:, 192:256].abs()     # a negative-only group
+        x[3, :] = -0.0
+        x[4, :4096] = 2.0 ** -140                 # subnormals
+        _fill_nonfinite_and_edge_routes(x[8:16].view(1, 8, 8192), gen)
+        perm = torch.randperm(rows, generator=gen).int()
+        program = _i8_epilogue_probe(*tile)
+        out = torch.full((rows, 8576), 0xA5, dtype=torch.uint8, device=device)
+        program.launch(x.to(device), perm.to(device), out, scalars=(rows,))
+        oracle = compile_partial_writer_oracle_aot(width=8192, topk=1, format="i8")
+        want_gpu = torch.full((rows, 1, 8576), 0x5A, dtype=torch.uint8, device=device)
+        oracle.launch(x.view(rows, 1, 8192).to(device), want_gpu, scalars=(rows,))
+        torch.cuda.synchronize()
+        got = out.cpu()[perm.long()]  # tile row i was stored at pair perm[i]
+        assert torch.equal(got, _encode(x, "i8")), tile
+        assert torch.equal(got, want_gpu.cpu().view(rows, 8576)), tile
 
 
 def test_smem_fp32_up_epilogue_partial_64_col_tile(checkpoint):

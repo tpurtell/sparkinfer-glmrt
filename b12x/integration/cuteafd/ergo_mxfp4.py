@@ -67,6 +67,8 @@ from b12x._lib.intrinsics import (
     st_shared_v4_u32,
     weight_stream_policy,
 )
+from b12x.attention._shared.kv_int_quant import (compute_asym_scale_zp, fmax_f32, fmin_f32,
+                                                 quantize_value_u_asym, sanitize_f32_for_kv_quant)
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from b12x.moe._shared.kernels.w4a16.expert_partial import PartialWriter, _fp4_pair, fp8_scale
 from ._common import Operand, Scalar, compile_program
@@ -76,6 +78,9 @@ from ._tp_partials import _ue8m0_scale
 from .pointwise import _view
 
 HIDDEN, EXPERTS, TOPK = 8192, 256, 8
+# Partial records the down epilogue writes. Not "nvfp4r" (it stores each tile as it finishes,
+# before the row maximum is known) and not "i8r" (no 128-column rotation in the epilogue).
+PARTIAL_FORMATS = ("bf16", "nvfp4", "fp8", "i8")
 # Scratch metadata sizing retains the FFI TILE_ROWS=16 upper bound; _ErgoPrep chunks at CHUNK_ROWS=192.
 TILE_ROWS, TILE_COLS = 16, 32
 CHUNK_ROWS = 192
@@ -552,6 +557,9 @@ class _EpilogueMixin:
                         st_global_u16(sf_at, sf_word)
                 else:
                     st_global_u8(sf_at, Uint8(sf_word & Uint32(0xFF)))
+        elif const_expr(self.writer.format == "i8"):
+            self._epilogue_i8(epi_smem, pair_smem, acc, out, n0, live, warp_active,
+                              warp_m, warp_n, c, q, tidx, out_policy)
         else:
             ring_sf = epi_smem + Int32(self.tile_m * (self.tile_n // 2))
             if warp_active:
@@ -627,6 +635,117 @@ class _EpilogueMixin:
                         st_global_u16(sf_at, sf_w)
 
 
+    @cute.jit
+    def _epilogue_i8(self, epi_smem: Int32, pair_smem: Int32, acc: cute.Tensor, out: cute.Pointer,
+                     n0: Int32, live: Int32, warp_active, warp_m: Int32, warp_n: Int32,
+                     c: Int32, q: Int32, tidx: Int32, out_policy: Uint64):
+        """The "i8" record (expert_partial.py; K1 v1 asymmetric per-64 groups) from the F32 tile.
+
+        A group of 64 columns spans two 32-column MMA warps, so each quad first publishes the
+        zero-included (lo, hi) of its row's 32 columns, then every quad combines its group's two
+        halves and runs the shared group codec (compute_asym_scale_zp + quantize_value_u_asym
+        over sanitized values). Minimum and maximum are exact in any order, so the record is the
+        one _quantize_quad_i8 writes for the same F32 row, byte for byte.
+        """
+        cr = self.tile_n // 32
+        codes = epi_smem
+        bounds = epi_smem + Int32(self.tile_m * self.tile_n)
+        meta_s = bounds + Int32(self.tile_m * cr * 8)
+        meta_z = meta_s + Int32(self.tile_m * 4)
+        if warp_active:
+            for mt in cutlass.range_constexpr(self.m_tiles):
+                for half in cutlass.range_constexpr(2):
+                    r = warp_m * Int32(self.warp_rows) + Int32(16 * mt + 8 * half) + q
+                    for g32 in cutlass.range_constexpr(self.n_tiles // 4):
+                        lo, hi = Float32(0.0), Float32(0.0)
+                        for k in cutlass.range_constexpr(4):
+                            f = 4 * (self.n_tiles * mt + 4 * g32 + k) + 2 * half
+                            acc[f] = sanitize_f32_for_kv_quant(acc[f])
+                            acc[f + 1] = sanitize_f32_for_kv_quant(acc[f + 1])
+                            lo = fmin_f32(lo, fmin_f32(acc[f], acc[f + 1]))
+                            hi = fmax_f32(hi, fmax_f32(acc[f], acc[f + 1]))
+                        for shift in cutlass.range_constexpr(2):
+                            lo = fmin_f32(lo, Float32(cute.arch.shuffle_sync_bfly(lo, offset=1 << shift)))
+                            hi = fmax_f32(hi, Float32(cute.arch.shuffle_sync_bfly(hi, offset=1 << shift)))
+                        if c == Int32(0):
+                            chunk = (warp_n * Int32(self.warp_cols) + Int32(32 * g32)) // Int32(32)
+                            at = bounds + (r * Int32(cr) + chunk) * Int32(8)
+                            st_shared_f32(at, lo)
+                            st_shared_f32(at + Int32(4), hi)
+        cute.arch.sync_threads()
+        if warp_active:
+            for mt in cutlass.range_constexpr(self.m_tiles):
+                for half in cutlass.range_constexpr(2):
+                    r = warp_m * Int32(self.warp_rows) + Int32(16 * mt + 8 * half) + q
+                    for g32 in cutlass.range_constexpr(self.n_tiles // 4):
+                        col_g = warp_n * Int32(self.warp_cols) + Int32(32 * g32)
+                        chunk = col_g // Int32(32)
+                        at = bounds + r * Int32(cr * 8)
+                        lo = fmin_f32(ld_shared_f32(at + chunk * Int32(8)),
+                                      ld_shared_f32(at + (chunk ^ Int32(1)) * Int32(8)))
+                        hi = fmax_f32(ld_shared_f32(at + chunk * Int32(8) + Int32(4)),
+                                      ld_shared_f32(at + (chunk ^ Int32(1)) * Int32(8) + Int32(4)))
+                        bits, scale, zero = compute_asym_scale_zp(lo, hi, 255)
+                        for k in cutlass.range_constexpr(4):
+                            f = 4 * (self.n_tiles * mt + 4 * g32 + k) + 2 * half
+                            c0, c1 = Int32(0), Int32(0)
+                            if scale > Float32(0.0):
+                                c0 = quantize_value_u_asym(acc[f], scale, zero, 255)
+                                c1 = quantize_value_u_asym(acc[f + 1], scale, zero, 255)
+                            st_shared_u16(codes + r * Int32(self.tile_n) + col_g + Int32(8 * k) + Int32(2) * c,
+                                          Uint32(c0) | (Uint32(c1) << Uint32(8)))
+                        if c == Int32(0) and (chunk & Int32(1)) == Int32(0):
+                            g = chunk >> Int32(1)
+                            st_shared_u16(meta_s + r * Int32(4) + g * Int32(2), bits)
+                            st_shared_u8(meta_z + r * Int32(4) + g, Uint8(zero & Int32(0xFF)))
+        cute.arch.sync_threads()
+        chunks_row = self.tile_n // 16
+        out_base = Int64(out.toint())
+        stride_b = Int64(self.writer.stride)
+        width = self.writer.width
+        for it in cutlass.range_constexpr(_ceil(self.tile_m * chunks_row, self.threads)):
+            ci = tidx + Int32(it * self.threads)
+            row = ci // Int32(chunks_row)
+            ch = ci % Int32(chunks_row)
+            if row < live and row < Int32(self.tile_m):
+                pair = Int64(ld_shared_i32(pair_smem + row * Int32(4)))
+                v0, v1, v2, v3 = ld_shared_v4_u32(codes + row * Int32(self.tile_n) + ch * Int32(16))
+                dst_p = out_base + pair * stride_b + Int64(n0 + ch * Int32(16))
+                if const_expr(self.evict_out):
+                    st_global_v4_u32_l2hint(dst_p, v0, v1, v2, v3, out_policy)
+                else:
+                    st_global_v4_u32(dst_p, v0, v1, v2, v3)
+        if tidx < live and tidx < Int32(self.tile_m):
+            pair = Int64(ld_shared_i32(pair_smem + tidx * Int32(4)))
+            group0 = Int64(n0 // Int32(64))
+            scale_at = out_base + pair * stride_b + Int64(width) + group0 * Int64(2)
+            zp_at = out_base + pair * stride_b + Int64(width + width // 32) + group0
+            if const_expr(self.tile_n == 128):
+                s_word = ld_shared_u32(meta_s + tidx * Int32(4))
+                z_word = _ld_shared_u16_as_u32(meta_z + tidx * Int32(4))
+                if const_expr(self.evict_out):
+                    st_global_u32_l2hint(scale_at, s_word, out_policy)
+                    _st_global_u16_l2hint(zp_at, z_word, out_policy)
+                else:
+                    st_global_u32(scale_at, s_word)
+                    st_global_u16(zp_at, z_word)
+            else:
+                s_half = _ld_shared_u16_as_u32(meta_s + tidx * Int32(4))
+                if const_expr(self.evict_out):
+                    _st_global_u16_l2hint(scale_at, s_half, out_policy)
+                else:
+                    st_global_u16(scale_at, s_half)
+                st_global_u8(zp_at, Uint8(ld_shared_u8(meta_z + tidx * Int32(4))))
+
+
+def _check_i8_tile(proj) -> None:
+    """The "i8" down epilogue: whole 64-column groups per tile, MMA warps of 32 columns or more,
+    and one thread per tile row for the per-row metadata stores."""
+    if proj.tile_n not in (64, 128) or proj.warp_cols < 32 or proj.warp_cols % 32 or proj.threads < proj.tile_m:
+        raise ValueError(f"the i8 partial epilogue needs a 64/128-column tile of >= 32-column warps "
+                         f"and a thread per row, not {proj.tile_m}x{proj.tile_n} over {proj.warp_cols}-column warps")
+
+
 def _compute_epi_bytes(up: bool, tile_m: int, tile_n: int, warp_cols: int, fmt: str) -> int:
     if warp_cols < 32:
         return _size(tile_m * tile_n * 4)
@@ -634,6 +753,10 @@ def _compute_epi_bytes(up: bool, tile_m: int, tile_n: int, warp_cols: int, fmt: 
         return _size(tile_m * (tile_n // 2) + tile_m * (tile_n // 32))
     if fmt == "bf16":
         return _size(tile_m * tile_n * 2)
+    if fmt == "i8":
+        # u8 codes, then (lo, hi) F32 bounds per row and 32 columns, then one word of FP16 scales
+        # and one word of zero points per row (a tile holds at most two groups of 64).
+        return _size(tile_m * tile_n + tile_m * (tile_n // 32) * 8 + tile_m * 8)
     if fmt == "fp8":
         sf_row = 4 if tile_n <= 128 else tile_n // 32
         return _size(tile_m * tile_n + tile_m * sf_row)
@@ -688,6 +811,8 @@ class _TiledMxfp4Projection(_EpilogueMixin):
         self.sfb_slab_bytes = _size(self.tile_n * self.k_groups) if (
             self.preload_scales or self.preload_up_sfb) else 0
         self.smem_fp32_epi = self.warp_cols < 32
+        if not self.up and self.writer.format == "i8":
+            _check_i8_tile(self)
         epi_bytes = _compute_epi_bytes(self.up, self.tile_m, self.tile_n, self.warp_cols, self.writer.format)
         self.ring_bytes = max(self.stages * self.stage_bytes, epi_bytes)
 
@@ -1152,6 +1277,8 @@ class _LinearDownProjection(_EpilogueMixin):
         self.n_groups = _ceil(self.n_blocks, self.group_n)
 
         self.smem_fp32_epi = self.warp_cols < 32
+        if self.writer.format == "i8":
+            _check_i8_tile(self)
         self.epi_bytes = _compute_epi_bytes(False, self.tile_m, self.tile_n, self.warp_cols, self.writer.format)
         self.w_slab_bytes = _size(self.tile_n * self.row_stride)
         self.w_total_chunks = self.tile_n * self.cpr
@@ -1911,9 +2038,9 @@ def compile_ergo_mxfp4_partials_aot(*, slice_width, input_format, format, max_ro
         raise ValueError("Ergo intermediate slice must contain whole K32 blocks within 4096")
     if not 1 <= max_rows <= 4096 or input_format not in ("bf16", "fp8"):
         raise ValueError("Ergo partials require capacity 1..4096 and BF16 or FP8 K32 input")
-    if format not in ("bf16", "nvfp4", "fp8"):
+    if format not in PARTIAL_FORMATS:
         # The tiled epilogue stores each tile as it finishes, before the row maximum is known.
-        raise ValueError(f"Ergo MXFP4 partials write bf16, nvfp4 or fp8 records, not {format}")
+        raise ValueError(f"Ergo MXFP4 partials write bf16, nvfp4, fp8 or i8 records, not {format}")
     width = slice_width
     launch = (_ErgoMxfp4PartialsLive if live_rows else ErgoMxfp4Partials)(width, input_format, format, max_rows)
     record = HIDDEN if format == "bf16" else launch.writer.stride
