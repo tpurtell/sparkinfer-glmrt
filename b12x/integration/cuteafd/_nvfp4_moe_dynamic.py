@@ -1125,6 +1125,10 @@ class GateUpSmallDyn:
         self.max_live = int(max_live)
         if self.hidden <= 0 or self.hidden % 256 or self.inter <= 0 or self.inter % self.half_n:
             raise ValueError("GateUpSmallDyn requires H % 256 == 0 and I % 16 == 0")
+        if not 0 < self.max_live <= 16:
+            # The kernel initialises its weight-ring mbarriers at the top of every 16-row chunk,
+            # without mbarrier.inval, so only a single chunk per expert is valid (#589).
+            raise ValueError("GateUpSmallDyn supports at most 16 live rows per expert")
         self.row_bytes = self.hidden // 2
         self.scale_bytes = self.hidden // 16
         self.k_steps = self.row_bytes // self.k_bytes

@@ -47,6 +47,7 @@ def test_check_rejects_bad_layouts(barriers, data, total):
         "b12x.gemm.trellis_linear._fitq_prefill",
         "b12x.gemm.trellis_linear._prefill_wide",
         "b12x.integration.cuteafd._inkling2_mini_moe",
+        "b12x.integration.cuteafd.ernie55_mla_dsa",
     ],
 )
 def test_module_layout_checks_hold(module):
@@ -62,3 +63,14 @@ def test_wide_prefill_rings_place_barriers_between_stages_and_carry():
     ):
         assert stages * stage_bytes <= bar_off and bar_off + 16 * stages <= sc_off
 
+
+def test_shared_input_dynamic_moe_rejects_topk_past_route_slots():
+    # 32 route slots per route warp sit right before the pipeline mbarriers.
+    torch = pytest.importorskip("torch")
+    from b12x.moe.fused_moe._impl import _get_dynamic_kernel
+
+    with pytest.raises(ValueError, match="top-k <= 32"):
+        _get_dynamic_kernel(
+            256, 1, 1024, 512, 33, 1, topk_ids_dtype=torch.int32, fast_math=False,
+            quant_mode="nvfp4", share_input_across_experts=True,
+        )
