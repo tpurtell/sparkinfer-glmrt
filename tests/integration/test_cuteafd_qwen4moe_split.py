@@ -295,3 +295,50 @@ def test_shared_seams_against_reference(rows):
                    scratch, scalars=[1])
         torch.cuda.synchronize()
         assert _same(one_h, hidden[-1:]) and _same(one_l, logit[-1:])
+
+
+def test_live_twins_replay_in_a_captured_graph():
+    """One captured graph of the live twins replays at any live row count, bitwise the exact-row
+    launches, padding rows untouched (frozen graph, row count in device memory)."""
+    _gpu()
+    from b12x.integration.cuteafd._common import QWEN4_MOE as g
+
+    names = ("qwen4moe_attn_pack", "qwen4moe_attn_gate", "qwen4moe_shared_act", "qwen4moe_shared_gate")
+    exact = _programs(*names)
+    live = _programs(*names, live_rows=True)
+    gen = torch.Generator().manual_seed(640)
+    cap, h, i, q = 64, g.hidden, g.shared_inter, g.heads * g.head_dim
+    r = lambda *s: (torch.randn(*s, generator=gen) * 0.5).bfloat16().cuda()  # noqa: E731
+    parts = [r(cap, w) for w in (8192, 512, 512, 640)]
+    attn, gate_rows, x, gate, up, w_gate, down = r(cap, q), r(cap, q), r(cap, h), r(cap, i), r(cap, i), r(1, h), r(cap, h)
+    scratch = torch.empty(exact[2].scratch_bytes(cap)["scratch"], dtype=torch.uint8, device="cuda")
+
+    def outputs():
+        return [torch.full(s, float("nan"), dtype=torch.bfloat16, device="cuda")
+                for s in ((cap, g.attn_in_width), (cap, q), (cap, i), (cap,), (cap, h))]
+
+    def launch(programs, outs, rows, tail=()):
+        proj, gated, hidden, logit, out = outs
+        programs[0].launch(*parts, proj, *tail, scalars=[rows])
+        programs[1].launch(attn, gate_rows, gated, *tail, scalars=[rows])
+        programs[2].launch(x, gate, up, w_gate, hidden, logit, scratch, *tail, scalars=[rows])
+        programs[3].launch(logit, down, out, *tail, scalars=[rows])
+
+    live_rows = torch.tensor([cap], dtype=torch.int32, device="cuda")
+    captured = outputs()
+    launch(live, captured, cap, (live_rows,))  # warm (loads modules outside the capture)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch(live, captured, cap, (live_rows,))
+    for n in (1, 5, 33, 64):
+        want = outputs()
+        launch(exact, want, n)
+        for t in captured:
+            t.fill_(float("nan"))
+        live_rows.fill_(n)
+        graph.replay()
+        torch.cuda.synchronize()
+        for got, ref in zip(captured, want):
+            assert _same(got[:n], ref[:n])
+            assert torch.isnan(got[n:].float()).all()
