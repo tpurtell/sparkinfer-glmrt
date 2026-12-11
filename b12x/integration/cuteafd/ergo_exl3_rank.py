@@ -244,5 +244,15 @@ def compile_ergo_exl3_route_rows_aot(*, ingress, max_rows=2048, live_rows: bool 
 
 def compile_ergo_exl3_partial_aot(*, format):
     """The reply epilogue over the restored [rows, 8, 8192] F32 rank partials."""
+    if format == "i6":
+        from b12x.moe._shared.kernels.w4a16.expert_partial_ref import compile_expert_partial_ref_aot
+        return compile_expert_partial_ref_aot(width=HIDDEN, topk=TOPK, format="i6", reference=False)
     from b12x.moe._shared.kernels.w4a16.expert_partial import compile_expert_partial_aot
     return compile_expert_partial_aot(width=HIDDEN, topk=TOPK, format=format, rotated=False)
+
+
+def compile_ergo_exl3_partial_ref_aot(*, format):
+    """The referenced reply epilogue (CuteAFD RFC #573): ``expert_partial_{format}_ref`` over the
+    same F32 partials, with the route's canonical BF16 direction (``q``, per local expert)."""
+    from b12x.moe._shared.kernels.w4a16.expert_partial_ref import compile_expert_partial_ref_aot
+    return compile_expert_partial_ref_aot(width=HIDDEN, topk=TOPK, format=format, reference=True)
