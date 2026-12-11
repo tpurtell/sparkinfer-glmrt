@@ -43,6 +43,25 @@ def _allocate_binding(
     )
 
 
+def _cpu_state(caps: hc.Caps, operation: str = "grouped_rmsnorm"):
+    """An unlaunchable host state: binding and entry-point validation need no device."""
+    from b12x.norm.hyperconnection._impl import _HyperConnectionState
+
+    query = hc.HyperConnectionQuery(
+        dtype=str(caps.dtype).removeprefix("torch."), max_tokens=caps.max_tokens,
+        hidden_size=caps.hidden_size, streams=caps.streams, lowrank=caps.lowrank,
+        operation=operation,
+    )
+    from b12x.norm.hyperconnection._tuning import TUNING
+
+    config = TUNING.default_config(query, None)
+
+    def launch(*args, **kwargs):
+        raise AssertionError("host-only state must not launch")
+
+    return _HyperConnectionState(caps=caps, query=query, config=config, launch=launch)
+
+
 def _direct_grouped_rmsnorm(
     state: torch.Tensor,
     weight: torch.Tensor,
@@ -131,15 +150,15 @@ def test_reference_matches_explicit_target_expressions() -> None:
 
 
 def test_plan_bind_uses_live_views_and_no_scratch() -> None:
-    binding = _allocate_binding(
-        device="cpu",
+    state = _cpu_state(hc.Caps(device="cpu", max_tokens=8, hidden_size=64, lowrank=16))
+    binding = state.bind(
         tokens=3,
-        max_tokens=8,
-        hidden_size=64,
-        lowrank=16,
+        normalized=torch.empty((8, 256), dtype=torch.bfloat16),
+        bottleneck=torch.empty((8, 16), dtype=torch.bfloat16),
+        block_input=torch.empty((8, 64), dtype=torch.bfloat16),
     )
-    assert binding.plan.scratch_specs() == ()
-    assert binding.plan.output_shapes(tokens=3) == {
+    assert binding.state.scratch_specs() == ()
+    assert binding.state.output_shapes(tokens=3) == {
         "normalized": (3, 256),
         "bottleneck": (3, 16),
         "block_input": (3, 64),
@@ -289,11 +308,13 @@ def test_projection_readers_address_rows_beyond_int32_elements() -> None:
 
 
 def test_production_entry_point_never_falls_back_to_torch_on_cpu() -> None:
-    binding = _allocate_binding(device="cpu", tokens=1, hidden_size=64, lowrank=16)
+    from b12x.norm.hyperconnection._impl import run_grouped_rmsnorm_impl
+
+    prepared = _cpu_state(hc.Caps(device="cpu", max_tokens=1, hidden_size=64, lowrank=16))
     state = torch.zeros((1, 256), dtype=torch.bfloat16)
     weight = torch.zeros((256,), dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="require CUDA"):
-        hc.run_grouped_rmsnorm(state, weight, eps=1e-6, binding=binding)
+        run_grouped_rmsnorm_impl(state, weight, eps=1e-6, plan=prepared, out=torch.empty_like(state))
 
 
 def test_cute_combine_norm_dispatch_contract_is_explicit() -> None:
@@ -315,12 +336,11 @@ def test_cute_combine_norm_dispatch_contract_is_explicit() -> None:
 
 def test_bind_rejects_overlapping_outputs() -> None:
     caps = hc.Caps(device="cpu", max_tokens=2, hidden_size=8, lowrank=8)
-    plan = hc.plan(caps)
+    state = _cpu_state(caps)
     storage = torch.empty((64,), dtype=torch.bfloat16)
     normalized = storage.view(2, 32)
     with pytest.raises(ValueError, match="must not overlap"):
-        hc.bind(
-            plan,
+        state.bind(
             normalized=normalized,
             bottleneck=storage[:16].view(2, 8),
             block_input=torch.empty((2, 8), dtype=torch.bfloat16),
@@ -330,7 +350,7 @@ def test_bind_rejects_overlapping_outputs() -> None:
 @pytest.mark.parametrize("overlap_name", ["bottleneck", "block_input"])
 def test_bind_rejects_normalized_live_range_alias(overlap_name: str) -> None:
     caps = hc.Caps(device="cpu", max_tokens=2, hidden_size=8, lowrank=8)
-    plan = hc.plan(caps)
+    state = _cpu_state(caps)
     storage = torch.empty((64,), dtype=torch.bfloat16)
     normalized = storage.view(2, 32)
     outputs = {
@@ -340,15 +360,14 @@ def test_bind_rejects_normalized_live_range_alias(overlap_name: str) -> None:
     }
     outputs[overlap_name] = storage[:16].view(2, 8)
     with pytest.raises(ValueError, match=f"normalized and {overlap_name}"):
-        hc.bind(plan, **outputs)
+        state.bind(**outputs)
 
 
 def test_bind_allows_outputs_with_disjoint_live_ranges_to_share_storage() -> None:
     caps = hc.Caps(device="cpu", max_tokens=2, hidden_size=8, lowrank=8)
-    plan = hc.plan(caps)
+    state = _cpu_state(caps)
     shared = torch.empty((2, 8), dtype=torch.bfloat16)
-    binding = hc.bind(
-        plan,
+    binding = state.bind(
         normalized=torch.empty((2, 32), dtype=torch.bfloat16),
         bottleneck=shared,
         block_input=shared,
@@ -1452,7 +1471,7 @@ def test_stateless_add_retains_fp32_before_cancellation(output_dtype):
 
 
 def test_stateless_tails_frozen_live_counts_and_graph_mutation(request):
-    from b12x import freeze_kernel_resolution, unfreeze_kernel_resolution
+    from b12x._lib.runtime_control import kernel_resolution_guard
 
     device = require_sm120()
     capacity, width = 9, 257
@@ -1476,8 +1495,9 @@ def test_stateless_tails_frozen_live_counts_and_graph_mutation(request):
 
     launch(capacity)
     torch.cuda.synchronize(device)
-    request.addfinalizer(unfreeze_kernel_resolution)
-    freeze_kernel_resolution("stateless activation/add live row reuse")
+    guard = kernel_resolution_guard("stateless activation/add live row reuse")
+    guard.__enter__()
+    request.addfinalizer(lambda: guard.__exit__(None, None, None))
     outputs = (shared, vision, added, vision_added, confidence)
     pointers = tuple(t.data_ptr() for t in outputs)
     for rows in (0, 1, 7, capacity):
@@ -1512,7 +1532,7 @@ def test_stateless_tails_frozen_live_counts_and_graph_mutation(request):
 
 
 def test_ordinary_rmsnorm_preserves_fp32_weights_and_pointer_abi(request):
-    from b12x import freeze_kernel_resolution, unfreeze_kernel_resolution
+    from b12x._lib.runtime_control import kernel_resolution_guard
 
     device = require_sm120()
     capacity, streams, hidden = 7, 4, 256
@@ -1540,8 +1560,9 @@ def test_ordinary_rmsnorm_preserves_fp32_weights_and_pointer_abi(request):
     launch(capacity, rounded)
     launch(capacity, weights)
     torch.cuda.synchronize(device)
-    request.addfinalizer(unfreeze_kernel_resolution)
-    freeze_kernel_resolution("ordinary RMSNorm BF16/FP32 weight ABI")
+    guard = kernel_resolution_guard("ordinary RMSNorm BF16/FP32 weight ABI")
+    guard.__enter__()
+    request.addfinalizer(lambda: guard.__exit__(None, None, None))
     for rows in (1, 3, capacity):
         for weight in (rounded, weights):
             graph = torch.cuda.CUDAGraph()
