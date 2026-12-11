@@ -23,6 +23,12 @@ Round 3 architecture (SM120 RTX PRO 6000 + SM121 GB10 Spark):
      exact power-of-2 BF16 pre-normalized quarter-row H128 (``_a8_rot32_h2``)
      aliasing ``rotation_up`` -> ``rotation_gate`` and unlocking ``a_stages=3,
      bc_stages=4`` in FC1.
+   - **Shared FC1 rotation** (``shared_fc1_rotation=True``, needs ``broadcast_suh``:
+     one SUH for every expert and both projections, as MC-FITQ checkpoints ship it):
+     ``ws_token_quant_rot16_a8_kernel`` quantizes each token once into one INT8 row
+     (``H`` bytes + ``H/128`` float2 meta) with the in-tile ``_a8_rot16_h2`` numerics, so
+     the output is bit-identical to the SM121 in-tile producer while FC1 gathers INT8
+     rows straight from L2 for both projections (GB10 m2752 FC1 8.5 -> 6.0 ms).
    - Emits tight 16B-aligned L2-warm ``activated`` rows (``(I + I//16 + 15) & ~15``)
      and computes per-token shared exponent ``tok_exp[tok]`` via
      ``red.relaxed.gpu.global.max.u32`` for overflow-free fixed-point FC2 reduction.
@@ -1087,6 +1093,7 @@ def fitq_ws_a8_fused_eligibility(
     sqg_xor_cheb_t12_smem: bool = False,
     weight_layout_trellis256_pair: bool = False,
     weight_layout_trellis256_proj: bool = True,
+    shared_fc1_rotation: bool = False,
 ) -> tuple[bool, str]:
     """Single pure static eligibility predicate for FITQ WS A8 fused direct-reduce.
 
@@ -1133,6 +1140,8 @@ def fitq_ws_a8_fused_eligibility(
         return False, "explicit ws_input_stages is unsupported by FITQ WS A8 fused"
     if bool(broadcast_suh) and prerotate is False:
         return False, "broadcast_suh=True requires prerotate=True (or None)"
+    if bool(shared_fc1_rotation) and not bool(broadcast_suh):
+        return False, "shared_fc1_rotation=True requires broadcast_suh=True (one SUH for every expert)"
     if bool(sqg_xor_cheb_t12_smem):
         return False, "sqg_xor_cheb_t12_smem is unsupported by FITQ WS A8 fused"
     if bool(weight_layout_trellis256_pair) or not bool(weight_layout_trellis256_proj):
@@ -1714,6 +1723,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         fc2_ring_slots: int | None = None,
         fc2_in_kernel_finalize: bool | None = None,
         fc2_ep_rows: int | None = None,
+        shared_fc1_rotation: bool = False,
     ):
         super().__init__(
             driver=driver,
@@ -1769,6 +1779,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             sqg_xor_cheb_t12_smem=bool(d.sqg_xor_cheb_t12_smem),
             weight_layout_trellis256_pair=has_pair,
             weight_layout_trellis256_proj=has_proj,
+            shared_fc1_rotation=shared_fc1_rotation,
         )
         if not ok:
             raise ValueError(f"FitqMixedTrellisWSA8Kernel unsupported configuration: {reason}")
@@ -1812,6 +1823,12 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             )
         else:
             self.ws_prerotate_a8 = bool(prerotate)
+        # One SUH shared by every expert and by gate and up (#622): quantize each token's
+        # rotated X to INT8 once (H bytes/row, the in-tile ``_a8_rot16_h2`` numerics, so
+        # bit-identical to the SM121 in-tile producer) and let FC1 gather INT8 rows.
+        self.ws_shared_rot = bool(shared_fc1_rotation)
+        if self.ws_shared_rot:
+            self.ws_prerotate_a8 = True
 
         # Direct fixed-point FC2->output reduction geometry (accum_shift rides as runtime Int32).
         self.ws_accum_bits = 32 if accum_bits is None else int(accum_bits)
@@ -1996,7 +2013,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             self._layout_fc1["bc_stages"],
             self._layout_fc2["a_stages"],
             self._layout_fc2["bc_stages"],
-        )
+        ) + (("shared_fc1_rotation",) if self.ws_shared_rot else ())
 
     def _ws_set_phase(self, is_fc1: bool):
         tile_n = self.ws_tiles[0] if is_fc1 else self.ws_tiles[1]
@@ -2130,7 +2147,19 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         fc1_meta_src = fc1
         if cutlass.const_expr(self.ws_prerotate_a8):
             global_to_combined = flat(global_to_combined_ptr, route_num_experts.to(Int64))
-            if cutlass.const_expr(self.broadcast_suh):
+            if cutlass.const_expr(self.ws_shared_rot):
+                self.ws_token_quant_rot16_a8_kernel(
+                    rotation_input,
+                    rotation_gate,
+                    fc1,
+                    gate_suh,
+                    active_m,
+                ).launch(
+                    grid=(grid_x * Int32(self.ws_rot_ctas_per_sm), 1, 1),
+                    block=[256, 1, 1],
+                    stream=stream,
+                )
+            elif cutlass.const_expr(self.broadcast_suh):
                 self.ws_token_prerotate_a8_kernel(
                     rotation_input,
                     rotation_gate,
@@ -2358,6 +2387,77 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                     m_ptr = row_meta + (Int64(0) if cutlass.const_expr(proj == 0) else meta_half_b)
                     st_global_v2_u32(m_ptr, _f32_as_u32(a_sc), _f32_as_u32(bias))
             unit += stride
+
+    @cute.kernel
+    def ws_token_quant_rot16_a8_kernel(
+        self,
+        x_input: cute.Tensor,
+        q_out: cute.Tensor,
+        meta_out: cute.Tensor,
+        suh: cute.Tensor,
+        active_m: Int32,
+    ):
+        """Shared-SUH token pass (#622): one INT8 H128 row per token for both FC1 projections.
+
+        Eight threads per (token, H128 block), each holding the 16 K elements its in-tile
+        producer twin would (``_ws_rot_raw_slab16``), through the same ``_a8_rot16_h2``:
+        the INT8 payload and its ``(a_sc, t6_bias)`` are bit-identical to the in-tile ones.
+        Payload ``[T, H]`` INT8, meta ``[T, H/128]`` float2.
+        """
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        gdim, _, _ = cute.arch.grid_dim()
+        tid = Int32(tidx)
+        lane = tid & Int32(31)
+        chunk = tid & Int32(7)
+        nblk = Int32(self.hidden_size // 128)
+        unit = Int32(bidx) * Int32(32) + (tid >> Int32(3))
+        stride = Int32(gdim) * Int32(32)
+        total = active_m * nblk
+        h_i64 = Int64(self.hidden_size)
+        x_base = get_ptr_as_int64(x_input, Int64(0))
+        q_base = get_ptr_as_int64(q_out, Int64(0))
+        meta_base = get_ptr_as_int64(meta_out, Int64(0))
+        suh_base = get_ptr_as_int64(suh, Int64(0))
+        chunk_col = Int64(chunk * Int32(16))
+        # Every thread of a warp runs the same trip count (shuffles inside _a8_rot16_h2).
+        trips = (total + stride - Int32(1)) // stride
+        it = Int32(0)
+        while it < trips:
+            live = unit < total
+            safe = cutlass.select_(live, unit, Int32(0))
+            tok = safe // nblk
+            kb = safe - tok * nblk
+            col = Int64(kb) * Int64(128) + chunk_col
+            x0, x1, x2, x3 = ld_global_nc_v4_u32(x_base + (Int64(tok) * h_i64 + col) * Int64(2))
+            x4, x5, x6, x7 = ld_global_nc_v4_u32(
+                x_base + (Int64(tok) * h_i64 + col) * Int64(2) + Int64(16)
+            )
+            s0, s1, s2, s3 = ld_global_nc_v4_u32(suh_base + col * Int64(2))
+            s4, s5, s6, s7 = ld_global_nc_v4_u32(suh_base + col * Int64(2) + Int64(16))
+            xh = (
+                cvt_bf16x2_to_f16x2(x0),
+                cvt_bf16x2_to_f16x2(x1),
+                cvt_bf16x2_to_f16x2(x2),
+                cvt_bf16x2_to_f16x2(x3),
+                cvt_bf16x2_to_f16x2(x4),
+                cvt_bf16x2_to_f16x2(x5),
+                cvt_bf16x2_to_f16x2(x6),
+                cvt_bf16x2_to_f16x2(x7),
+            )
+            q, a_sc, bias = _a8_rot16_h2(
+                xh, (s0, s1, s2, s3, s4, s5, s6, s7), lane, bool(self.ws_has_t6)
+            )
+            if live:
+                st_global_v4_u32(q_base + Int64(tok) * h_i64 + col, q[0], q[1], q[2], q[3])
+                if chunk == Int32(0):
+                    st_global_v2_u32(
+                        meta_base + (Int64(tok) * Int64(nblk) + Int64(kb)) * Int64(8),
+                        _f32_as_u32(a_sc),
+                        _f32_as_u32(bias),
+                    )
+            unit += stride
+            it += Int32(1)
 
     @cute.kernel
     def ws_route_prerotate_a8_kernel(
@@ -3102,12 +3202,17 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         a_dst = base + Int32(self.ws_a_off) + slot * Int32(self.ws_a_slot)
         c = ptid & Int32(7)
         src_base = get_ptr_as_int64(a_src, Int64(0))
+        fc1_projs = 1 if self.ws_shared_rot else 2
         row_stride_b = (
-            Int64(2 * k_size)
+            Int64(fc1_projs * k_size)
             if cutlass.const_expr(is_fc1)
             else Int64((k_size + k_size // 16 + 15) & ~15)
         )
-        proj_off = Int64(proj) * Int64(k_size) if cutlass.const_expr(is_fc1) else Int64(0)
+        proj_off = (
+            Int64(proj) * Int64(k_size)
+            if cutlass.const_expr(is_fc1 and not self.ws_shared_rot)
+            else Int64(0)
+        )
         kb_off = proj_off + Int64(kblock) * Int64(128) + Int64(c) * Int64(16)
         for i in cutlass.range_constexpr(self.ws_m // 16):
             if cutlass.const_expr(i == 0) or Int32(16 * i) < avalid:
@@ -3126,8 +3231,12 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             safe_r = cutlass.select_(ok != Int32(0), row_id, Int32(0))
             if cutlass.const_expr(is_fc1):
                 meta_base = get_ptr_as_int64(a_meta_src, Int64(0))
-                meta_row_b = Int64(k_size // 8)
-                meta_proj_off = Int64(proj) * Int64(k_size // 16)
+                meta_row_b = Int64(fc1_projs * (k_size // 16))
+                meta_proj_off = (
+                    Int64(0)
+                    if cutlass.const_expr(self.ws_shared_rot)
+                    else Int64(proj) * Int64(k_size // 16)
+                )
                 meta_src_addr = (
                     meta_base + Int64(safe_r) * meta_row_b + meta_proj_off + Int64(kblock) * Int64(8)
                 )

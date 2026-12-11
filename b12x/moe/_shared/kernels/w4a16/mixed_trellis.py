@@ -153,6 +153,8 @@ class MixedTrellisCompileResult:
     fitq_ws_a8_tok_exp_off: int = field(default=0, kw_only=True)
     fitq_ws_a8_prerotate: bool = field(default=False, kw_only=True)
     fitq_ws_a8_in_kernel_finalize: bool = field(default=False, kw_only=True)
+    # One SUH shared by every expert and both FC1 projections: one INT8 row per token (#622).
+    fitq_ws_a8_shared_rotation: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -2659,6 +2661,7 @@ def compile_mixed_trellis(
     ws_prerotate: bool | None = None,
     a8_schedule: str | None = None,
     ws_accum_bits: int | None = None,
+    ws_shared_fc1_rotation: bool = False,
     row_addresses: bool = False,
     _kimi_tp6_override: bool | None = None,
     _k4_decode_override: bool | None = None,
@@ -2683,6 +2686,16 @@ def compile_mixed_trellis(
             raise ValueError("ws_accum_bits requires warp-specialized FITQ A8")
         if a8_schedule == "retrofit":
             raise ValueError("ws_accum_bits is unsupported with a8_schedule='retrofit'")
+    if ws_shared_fc1_rotation and not (
+        warp_specialized
+        and normalize_mixed_codebook(trellis_codebook) == FITQ
+        and activations == "a8"
+        and a8_schedule != "retrofit"
+        and broadcast_suh
+    ):
+        raise ValueError(
+            "ws_shared_fc1_rotation requires the fused FITQ WS A8 schedule with broadcast_suh=True"
+        )
     schedule = parse_decode_schedule(decode_schedule)
     if schedule is not None and (
         warp_specialized or paired_boundary is not None
@@ -2829,10 +2842,11 @@ def compile_mixed_trellis(
             broadcast_suh=broadcast_suh,
             prerotate=ws_prerotate,
             accum_bits=ws_accum_bits,
+            shared_fc1_rotation=ws_shared_fc1_rotation,
         )
         if fused_ok:
             use_fitq_ws_a8 = True
-        elif a8_schedule == "fused" or ws_accum_bits is not None:
+        elif a8_schedule == "fused" or ws_accum_bits is not None or ws_shared_fc1_rotation:
             raise ValueError(
                 f"FITQ WS A8 fused schedule is unsupported for this configuration: {fused_reason}"
             )
@@ -2860,6 +2874,7 @@ def compile_mixed_trellis(
                     full_rotation_output_dtype=full_rotation_output_dtype,
                     broadcast_svh=broadcast_svh,
                     accum_bits=ws_accum_bits,
+                    shared_fc1_rotation=ws_shared_fc1_rotation,
                 )
             from .mixed_trellis_ws import W4A16MixedTrellisWSKernel
 
@@ -3313,6 +3328,7 @@ def compile_mixed_trellis(
         fitq_ws_a8_tok_exp_off=int(kernel.ws_tok_exp_off) if use_fitq_ws_a8 else 0,
         fitq_ws_a8_prerotate=bool(kernel.ws_prerotate_a8) if use_fitq_ws_a8 else False,
         fitq_ws_a8_in_kernel_finalize=bool(kernel.ws_fc2_in_kernel_finalize) if use_fitq_ws_a8 else False,
+        fitq_ws_a8_shared_rotation=bool(kernel.ws_shared_rot) if use_fitq_ws_a8 else False,
     )
     _CACHE[cache_key] = result
     return result
@@ -3638,17 +3654,19 @@ def _make_mixed_trellis_buffers(
         use_prerot = bool(getattr(launch, "fitq_ws_a8_prerotate", False))
         if use_prerot:
             rot_rows = launch.size_m if getattr(launch, "broadcast_suh", False) else capacity_rows
+            # INT8 rows (two projections, or one shared row) viewed as FP16 words.
+            rot_projs = 1 if getattr(launch, "fitq_ws_a8_shared_rotation", False) else 2
             rotation_gate = torch.empty(
-                (rot_rows, launch.hidden_size), dtype=torch.float16, device=device
+                (rot_rows, launch.hidden_size * rot_projs // 2), dtype=torch.float16, device=device
             )
             rotation_up = rotation_gate
             fc1_buf = torch.empty(
-                (rot_rows, max(launch.hidden_size // 16, 1)),
+                (rot_rows, max(launch.hidden_size * rot_projs // 32, 1)),
                 dtype=torch.float16,
                 device=device,
             )
-            fc1_rot_bytes = int(rot_rows) * int(launch.hidden_size) * 2
-            fc1_meta_bytes = int(rot_rows) * (int(launch.hidden_size) // 8)
+            fc1_rot_bytes = int(rot_rows) * int(launch.hidden_size) * rot_projs
+            fc1_meta_bytes = int(rot_rows) * (int(launch.hidden_size) * rot_projs // 16)
         else:
             rotation_gate = torch.empty((8,), dtype=torch.float16, device=device)
             rotation_up = rotation_gate
@@ -4482,6 +4500,14 @@ def bind_mixed_trellis(
                 f"mixed Trellis {name} must be contiguous fp16 on {device} "
                 f"with {expected_elements} elements and at least 16-byte alignment"
             )
+    if getattr(launch, "fitq_ws_a8_shared_rotation", False):
+        # The shared row rotates with the gate SUH for both projections.
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("FITQ WS A8 shared-rotation SUH check must precede graph capture")
+        if rotations.up_suh.data_ptr() != rotations.gate_suh.data_ptr() and not torch.equal(
+            rotations.up_suh, rotations.gate_suh
+        ):
+            raise ValueError("FITQ WS A8 shared FC1 rotation requires identical gate and up SUH")
     w2_fitq_scale_bound: float | None = None
     fitq_ws_a8_accum_shift: int | None = None
     fitq_ws_a8_certified = False
@@ -4654,8 +4680,9 @@ def _validate_fitq_ws_a8_runtime_contract(
     expected_act_stride = (expected_inter + expected_inter // 16 + 15) & ~15
     use_prerot = bool(getattr(launch, "fitq_ws_a8_prerotate", False))
     rot_rows = int(launch.size_m) if bool(launch.broadcast_suh) else expected_capacity_rows
-    expected_rot_bytes = (rot_rows * expected_hidden * 2) if use_prerot else 0
-    expected_meta_bytes = (rot_rows * (expected_hidden // 8)) if use_prerot else 0
+    rot_projs = 1 if bool(getattr(launch, "fitq_ws_a8_shared_rotation", False)) else 2
+    expected_rot_bytes = (rot_rows * expected_hidden * rot_projs) if use_prerot else 0
+    expected_meta_bytes = (rot_rows * (expected_hidden * rot_projs // 16)) if use_prerot else 0
 
     if (
         int(contract.capacity_rows) != expected_capacity_rows
@@ -4732,22 +4759,22 @@ def _validate_fitq_ws_a8_runtime_contract(
         if buffers.rotation_gate.ndim == 2:
             if (
                 int(buffers.rotation_gate.shape[0]) < rot_rows
-                or int(buffers.rotation_gate.shape[1]) != expected_hidden
+                or int(buffers.rotation_gate.shape[1]) * 2 != expected_hidden * rot_projs
             ):
                 raise ValueError(
                     f"FITQ WS A8 buffer.rotation_gate 2D shape {tuple(buffers.rotation_gate.shape)} "
-                    f"disagrees with ({rot_rows}, {expected_hidden})"
+                    f"disagrees with ({rot_rows}, {expected_hidden * rot_projs // 2})"
                 )
         elif buffers.rotation_gate.ndim != 1:
             raise ValueError("FITQ WS A8 buffer.rotation_gate must be 1D or 2D")
         if buffers.fc1.ndim == 2:
             if (
                 int(buffers.fc1.shape[0]) < rot_rows
-                or int(buffers.fc1.shape[1]) * 2 != expected_hidden // 8
+                or int(buffers.fc1.shape[1]) * 2 != expected_hidden * rot_projs // 16
             ):
                 raise ValueError(
                     f"FITQ WS A8 buffer.fc1 metadata 2D shape {tuple(buffers.fc1.shape)} "
-                    f"disagrees with ({rot_rows}, {expected_hidden // 16})"
+                    f"disagrees with ({rot_rows}, {expected_hidden * rot_projs // 32})"
                 )
         elif buffers.fc1.ndim != 1:
             raise ValueError("FITQ WS A8 buffer.fc1 metadata must be 1D or 2D")
