@@ -3,9 +3,9 @@
 one-CTA ``VectorizedRms`` it replaced, bit for bit, and timed.
 
 For ``pre`` (F32 -> BF16) and ``post`` (BF16 -> F32) and each row count: the reference program
-(``VectorizedRms(8192)`` with Ergo's operands, the old exact route), ``ErgoNorm(ctas)`` for every
-``ctas`` and the ``_live`` twin at ``NORM_CTAS`` (``*live_rows_ptr`` = rows, then rows - 1, whose
-last row must stay untouched). Outputs start as NaN and are compared on integer views.
+(``VectorizedRms(8192)`` with Ergo's operands, the old exact route), ``ErgoNorm`` at one fixed
+``ctas`` for every ``ctas``, the shipped ``NORM_CTAS_BY_ROWS`` route and its ``_live`` twin
+(``*live_rows_ptr`` = rows, then rows - 1, whose last row must stay untouched). Outputs start as NaN and are compared on integer views.
 
 Timing: 200 back-to-back launches enqueued while the GPU sleeps, the median of 9 runs divided
 by 200. Inputs stay L2-resident, as a decode norm's input does.
@@ -52,7 +52,7 @@ def main() -> int:
 
     from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
     from b12x.integration.cuteafd._live_rows import with_live_rows
-    from b12x.integration.cuteafd.ergo_residual import NORM_CTAS, ErgoNorm, _ErgoNormLive
+    from b12x.integration.cuteafd.ergo_residual import ErgoNorm, _ErgoNormLive
     from b12x.integration.cuteafd.vision_rms import VectorizedRms
     import cutlass
     import cutlass.cute as cute
@@ -78,8 +78,9 @@ def main() -> int:
         for op in ("pre", "post"):
             program(Reference(), op, False, (op, "reference"))
             for c in CTAS:
-                program(ErgoNorm(c), op, False, (op, "ctas", c))
-            program(_ErgoNormLive(NORM_CTAS), op, True, (op, "live", NORM_CTAS))
+                program(ErgoNorm(((2**31 - 1, c),)), op, False, (op, "ctas", c))
+            program(ErgoNorm(), op, False, (op, "shipped") + ErgoNorm().key())
+            program(_ErgoNormLive(), op, True, (op, "live") + ErgoNorm().key())
         print("compiled")
         return 0
 
@@ -90,8 +91,9 @@ def main() -> int:
         src, dst = (torch.float32, torch.bfloat16) if op == "pre" else (torch.bfloat16, torch.float32)
         view = torch.int16 if dst == torch.bfloat16 else torch.int32
         ref = program(Reference(), op, False, (op, "reference"))
-        arms = [(f"ctas{c}", program(ErgoNorm(c), op, False, (op, "ctas", c)), False) for c in CTAS]
-        arms.append((f"live{NORM_CTAS}", program(_ErgoNormLive(NORM_CTAS), op, True, (op, "live", NORM_CTAS)), True))
+        arms = [(f"ctas{c}", program(ErgoNorm(((2**31 - 1, c),)), op, False, (op, "ctas", c)), False) for c in CTAS]
+        arms.append(("shipped", program(ErgoNorm(), op, False, (op, "shipped") + ErgoNorm().key()), False))
+        arms.append(("live", program(_ErgoNormLive(), op, True, (op, "live") + ErgoNorm().key()), True))
         weight = (1.0 + 0.1 * torch.randn(8192, generator=gen, device=dev)).float()
         for rows in rows_list:
             x = (3.0 * torch.randn((rows, 8192), generator=gen, device=dev)).to(src)

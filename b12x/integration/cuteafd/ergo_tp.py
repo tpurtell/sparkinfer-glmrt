@@ -354,29 +354,39 @@ class ErgoTpCombine(PartialReader):
                 row_off = (region * Int64(self.topk) + Int64(route)) * stride_bytes
                 if const_expr(self.integer):
                     self._sum_integer(vals_smem, ptrs, regions, ranks, row_off, thread, policy)
-                for p in cutlass.range_constexpr(0 if self.integer else passes):
-                    col0 = Int64(p * 256 * ep) + Int64(thread) * Int64(ep)
-                    summed = cute.make_rmem_tensor((ep,), Float32)
-                    summed.fill(0.0)
+                if const_expr(not self.integer):
+                    # Every pass of a rank pair in flight at once; each column still sums the
+                    # ranks in order 0, 1, ..., ranks - 1 from 0.
+                    summed = [cute.make_rmem_tensor((ep,), Float32) for _ in range(passes)]
+                    for p in cutlass.range_constexpr(passes):
+                        summed[p].fill(0.0)
                     pairs_r = ranks // Int32(2)
                     for rp in cutlass.range(pairs_r, unroll=1):
                         r0 = rp * Int32(2)
-                        p0 = self._load_one_rank(self._rank_base(r0, ptrs, regions) + row_off, col0, policy)
-                        p1 = self._load_one_rank(
-                            self._rank_base(r0 + Int32(1), ptrs, regions) + row_off, col0, policy)
-                        self._accum_one_rank(summed, p0)
-                        self._accum_one_rank(summed, p1)
+                        b0 = self._rank_base(r0, ptrs, regions) + row_off
+                        b1 = self._rank_base(r0 + Int32(1), ptrs, regions) + row_off
+                        p0 = [self._load_one_rank(b0, Int64(p * 256 * ep) + Int64(thread) * Int64(ep), policy)
+                              for p in range(passes)]
+                        p1 = [self._load_one_rank(b1, Int64(p * 256 * ep) + Int64(thread) * Int64(ep), policy)
+                              for p in range(passes)]
+                        for p in cutlass.range_constexpr(passes):
+                            self._accum_one_rank(summed[p], p0[p])
+                            self._accum_one_rank(summed[p], p1[p])
                     if (ranks & Int32(1)) != Int32(0):
-                        pr = self._load_one_rank(
-                            self._rank_base(ranks - Int32(1), ptrs, regions) + row_off, col0, policy)
-                        self._accum_one_rank(summed, pr)
-                    for sub in cutlass.range_constexpr(ep // 8):
-                        o = sub * 8
-                        q0 = pack_f32x2_to_bfloat2(summed[o + 0], summed[o + 1])
-                        q1 = pack_f32x2_to_bfloat2(summed[o + 2], summed[o + 3])
-                        q2 = pack_f32x2_to_bfloat2(summed[o + 4], summed[o + 5])
-                        q3 = pack_f32x2_to_bfloat2(summed[o + 6], summed[o + 7])
-                        st_shared_v4_u32(vals_smem + (Int32(col0) + Int32(o)) * Int32(2), q0, q1, q2, q3)
+                        bl = self._rank_base(ranks - Int32(1), ptrs, regions) + row_off
+                        pl = [self._load_one_rank(bl, Int64(p * 256 * ep) + Int64(thread) * Int64(ep), policy)
+                              for p in range(passes)]
+                        for p in cutlass.range_constexpr(passes):
+                            self._accum_one_rank(summed[p], pl[p])
+                    for p in cutlass.range_constexpr(passes):
+                        col0 = Int64(p * 256 * ep) + Int64(thread) * Int64(ep)
+                        for sub in cutlass.range_constexpr(ep // 8):
+                            o = sub * 8
+                            q0 = pack_f32x2_to_bfloat2(summed[p][o + 0], summed[p][o + 1])
+                            q1 = pack_f32x2_to_bfloat2(summed[p][o + 2], summed[p][o + 3])
+                            q2 = pack_f32x2_to_bfloat2(summed[p][o + 4], summed[p][o + 5])
+                            q3 = pack_f32x2_to_bfloat2(summed[p][o + 6], summed[p][o + 7])
+                            st_shared_v4_u32(vals_smem + (Int32(col0) + Int32(o)) * Int32(2), q0, q1, q2, q3)
                 cute.arch.sync_threads()
                 # Canonical RMS reduction tree: cols tid + 256*i, warp bfly, warp 0..7.
                 squares = Float32(0.0)

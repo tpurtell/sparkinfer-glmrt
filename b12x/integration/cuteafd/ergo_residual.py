@@ -25,9 +25,10 @@ def residual_gate_coefficients(weight):
     return b, r
 
 
-#: CTAs a decode row's norm spreads over (``ErgoNorm``); measured on SM120, see
-#: benchmarks/bench_cuteafd_ergo_norm.py.
-NORM_CTAS = 4
+#: CTAs a row's norm spreads over, by launch rows: ``(rows limit, ctas)`` in ascending limits, one
+#: CTA past the last (prefill, where the extra CTAs' redundant reductions cost more than they
+#: save). Every entry gives the same bits. Measured on SM120: benchmarks/bench_cuteafd_ergo_norm.py.
+NORM_CTAS_BY_ROWS = ((16, 8), (64, 4))
 
 
 class ErgoNorm:
@@ -39,26 +40,41 @@ class ErgoNorm:
     Loads and stores are 16-byte (F32) or 8-byte (BF16) vectors of those four columns.
     ``ctas`` CTAs share a row: each recomputes the whole row's reduction (the row is 16 or
     32 KiB, an L2 hit after the first CTA) and writes ``16 / ctas`` blocks, so a decode row
-    spreads its loads and stores over ``ctas`` SMs instead of one.
+    spreads its loads and stores over ``ctas`` SMs instead of one. ``ctas_by_rows`` picks
+    ``ctas`` by the launch ``rows`` (the bucket rows of a live launch).
     """
 
     width = 8192
     threads = 128
 
-    def __init__(self, ctas: int = 4, live_rows: bool = False):
-        if ctas not in (1, 2, 4, 8, 16):
-            raise ValueError("Ergo norm ctas must divide its 16 column blocks")
-        self.ctas = int(ctas)
-        self.live_rows = bool(live_rows)
+    def __init__(self, ctas_by_rows: tuple = NORM_CTAS_BY_ROWS):
+        self.ctas_by_rows = tuple((int(r), int(c)) for r, c in ctas_by_rows)
+        if not self.ctas_by_rows or any(c not in (1, 2, 4, 8, 16) for _, c in self.ctas_by_rows) or \
+                [r for r, _ in self.ctas_by_rows] != sorted({r for r, _ in self.ctas_by_rows}):
+            raise ValueError("Ergo norm ctas_by_rows: ascending row limits, ctas dividing 16 blocks")
+        self.floors = (0,) + tuple(r for r, _ in self.ctas_by_rows[:-1])
         self.blocks = self.width // (4 * self.threads)
-        self.own = self.blocks // self.ctas
+
+    def key(self) -> tuple:
+        return ("ctas_by_rows", self.ctas_by_rows)
 
     @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
-                 rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
-        if rows > Int32(0):
-            self.kernel(x, weight, out, rows, live_rows_ptr, Float32(1e-12)).launch(
-                grid=(rows, self.ctas, 1), block=(self.threads, 1, 1), stream=stream)
+                 rows: Int32, stream: cuda.CUstream):
+        self._launch(x, weight, out, rows, None, stream)
+
+    @cute.jit
+    def _launch(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer, rows: Int32,
+                live_rows_ptr: cute.Pointer | None, stream: cuda.CUstream):
+        for i in cutlass.range_constexpr(len(self.ctas_by_rows)):
+            if rows > Int32(self.floors[i]):
+                if rows <= Int32(self.ctas_by_rows[i][0]):
+                    ctas = self.ctas_by_rows[i][1]
+                    self.kernel(x, weight, out, rows, live_rows_ptr, Float32(1e-12), ctas).launch(
+                        grid=(rows, ctas, 1), block=(self.threads, 1, 1), stream=stream)
+        if rows > Int32(self.ctas_by_rows[-1][0]):
+            self.kernel(x, weight, out, rows, live_rows_ptr, Float32(1e-12), 1).launch(
+                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.jit
     def _load4(self, x: cute.Pointer, at: Int64):
@@ -69,7 +85,7 @@ class ErgoNorm:
 
     @cute.kernel
     def kernel(self, x: cute.Pointer, gamma: cute.Pointer, out: cute.Pointer, rows: Int32,
-               live_rows_ptr: cute.Pointer | None, epsilon: Float32):
+               live_rows_ptr: cute.Pointer | None, epsilon: Float32, ctas: cutlass.Constexpr):
         row = Int64(cute.arch.block_idx()[0])
         part = Int32(cute.arch.block_idx()[1])
         if cutlass.const_expr(live_rows_ptr is not None):
@@ -99,10 +115,11 @@ class ErgoNorm:
         inv = rsqrt_approx_ftz_f32(_add(div_rn_f32(combined, Float32(self.width)), epsilon))
         g = Int64(gamma.toint()) + Int64(tid * Int32(4)) * Int64(4)
         o = Int64(out.toint())
-        for j in cutlass.range_constexpr(self.own):
-            block = part * Int32(self.own) + Int32(j)
+        own = self.blocks // ctas
+        for j in cutlass.range_constexpr(own):
+            block = part * Int32(own) + Int32(j)
             at = Int64(block) * Int64(512)
-            if cutlass.const_expr(self.ctas == 1):
+            if cutlass.const_expr(ctas == 1):
                 v0, v1, v2, v3 = (values[4 * j + 0], values[4 * j + 1], values[4 * j + 2], values[4 * j + 3])
             else:
                 # Another CTA's block of the same row: the same values, an L1/L2 hit.
@@ -120,16 +137,13 @@ class ErgoNorm:
                                  pack_f32x2_to_bfloat2_rn(y2, y3))
 
 
-class _ErgoNormLive:
+class _ErgoNormLive(ErgoNorm):
     """``ErgoNorm`` with a trailing ``live_rows_ptr``: rows at or above ``*live_rows_ptr`` exit."""
-
-    def __init__(self, ctas: int = 4):
-        self.norm = ErgoNorm(ctas, live_rows=True)
 
     @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
                  live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.norm(x, weight, out, rows, stream, live_rows_ptr=live_rows_ptr)
+        self._launch(x, weight, out, rows, live_rows_ptr, stream)
 
 
 def compile_ergo_norm_aot(*, op, live_rows: bool = False):
@@ -139,11 +153,11 @@ def compile_ergo_norm_aot(*, op, live_rows: bool = False):
     if op not in ("pre", "post"):
         raise ValueError("Ergo norm must be pre (F32 to BF16) or post (BF16 to F32)")
     src, dst = (torch.float32, torch.bfloat16) if op == "pre" else (torch.bfloat16, torch.float32)
-    launch = _ErgoNormLive(NORM_CTAS) if live_rows else ErgoNorm(NORM_CTAS)
+    launch = _ErgoNormLive() if live_rows else ErgoNorm()
     return compile_program(launch, name=f"ergo_norm_{op}", operands=with_live_rows((
         Operand("x", src, "[rows,8192]"), Operand("weight", torch.float32, "[8192]"),
         Operand("out", dst, "[rows,8192]", "out")), live_rows), scalars=(Scalar("rows"),),
-        key=(8192, op, "ctas", NORM_CTAS) + (("live_rows",) if live_rows else ()),
+        key=(8192, op) + launch.key() + (("live_rows",) if live_rows else ()),
         geometry=dict(width=8192, epsilon=1e-12, reduction="aten_4warp_vec4_fma_down_shared",
                       **({"live_rows": True} if live_rows else {})))
 
