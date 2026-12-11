@@ -3076,18 +3076,19 @@ def _build_tp_moe_fp4_binding_from_views(
         if output is None:
             output = tensors["full_rotation_output"][:m]
         elif (
-            output.dtype != plan.full_rotation_output_dtype
+            # Either the planned output dtype (written directly) or the input
+            # dtype (cast from the planned scratch output below).
+            output.dtype not in {plan.full_rotation_output_dtype, a.dtype}
             or output.device != a.device
             or output.ndim != 2
             or tuple(output.shape)
             not in {(m, k), tuple(tensors["full_rotation_output"].shape)}
             or not output.is_contiguous()
-            or output.dtype not in {torch.float32, a.dtype}
         ):
             raise ValueError(
                 "full-rotation Trellis output must be a contiguous "
-                f"{plan.full_rotation_output_dtype} live or capacity buffer "
-                "on the input device"
+                f"{plan.full_rotation_output_dtype} or input-dtype live or "
+                "capacity buffer on the input device"
             )
         if output.dtype == a.dtype:
             output_cast_target = output[:m]

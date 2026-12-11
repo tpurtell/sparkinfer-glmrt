@@ -402,10 +402,16 @@ def test_mixed_kernel_tracks_shared_moe_body_contract(
     ]
     assert len(calls) == 1
 
-    # Every required driver parameter is supplied, nothing extra; trailing
-    # defaulted parameters (activation_hook, ...) may stay at their defaults.
-    inspect.signature(W4A16FusedMoeKernel._moe_body).bind(
-        None, *calls[0].args, **{keyword.arg: keyword.value for keyword in calls[0].keywords}
+    # The call must bind to the driver signature: every required parameter is
+    # passed, nothing extra or unknown. Defaulted hooks the mixed kernels do not
+    # use (span_count_smem_off, reverse_tail_wave, activation_hook) may be left out.
+    driver_signature = inspect.signature(W4A16FusedMoeKernel._moe_body)
+    assert not any(isinstance(arg, ast.Starred) for arg in calls[0].args)
+    assert all(keyword.arg is not None for keyword in calls[0].keywords)
+    driver_signature.bind(
+        None,
+        *calls[0].args,
+        **{keyword.arg: keyword.value for keyword in calls[0].keywords},
     )
     assert [ast.unparse(arg) for arg in calls[0].args[-12:]] == [
         "descriptor_map",
@@ -438,13 +444,22 @@ def test_mixed_runtime_tracks_topk_sum_contract() -> None:
     ]
     assert len(calls) == 1
 
-    # The FITQ fused route appends its accumulator shift through a starred
-    # tuple; every other route calls W4A16TopKSumKernel with no extras.
-    *args, extra = calls[0].args
-    assert ast.unparse(extra) == "*topk_sum_extra_args" and not calls[0].keywords
-    inspect.signature(W4A16TopKSumKernel.__call__).bind(None, *args)
-    inspect.signature(FitqTopKSumA8Kernel.__call__).bind(None, *args, "accum_shift")
-    assert [ast.unparse(arg) for arg in args[-4:]] == [
+    # The fixed arguments bind to the plain top-k sum. The one starred tail
+    # carries FITQ WS A8's runtime accum_shift, which only FitqTopKSumA8Kernel
+    # takes, as one trailing parameter after the plain ABI.
+    *fixed, extra = calls[0].args
+    assert not calls[0].keywords
+    assert not any(isinstance(arg, ast.Starred) for arg in fixed)
+    assert ast.unparse(extra) == "*topk_sum_extra_args"
+    sum_signature = inspect.signature(W4A16TopKSumKernel.__call__)
+    sum_parameters = list(sum_signature.parameters)
+    sum_signature.bind(None, *fixed)
+    assert len(fixed) == len(sum_parameters) - 1
+    assert list(inspect.signature(FitqTopKSumA8Kernel.__call__).parameters) == [
+        *sum_parameters,
+        "accum_shift",
+    ]
+    assert [ast.unparse(arg) for arg in fixed[-4:]] == [
         "Int32(launch.topk_sum.num_experts)",
         "Int32(launch.topk_sum.route_num_experts)",
         "m",

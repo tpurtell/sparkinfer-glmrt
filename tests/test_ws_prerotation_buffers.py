@@ -44,10 +44,21 @@ def test_rotation_is_stream_ordered_before_ws_fc1_without_cooperative_launch():
     launches = sorted((n for n in ast.walk(entry) if isinstance(n, ast.Call)
                        and isinstance(n.func, ast.Attribute) and n.func.attr == "launch"),
                       key=lambda n: n.lineno)
-    # ws_fused_fc1_act selects the fused FC1+activation launch in place of the
-    # separate FC1 and activation launches; either way rotation comes first.
+    # FC1 is either the fused FC1+activation kernel or plain FC1 then activation,
+    # chosen at compile time by ws_fused_fc1_act; either way it follows the rotation.
     assert [n.func.value.func.attr for n in launches] == [
-        "ws_rotation_kernel", "ws_fc1_act_kernel", "ws_fc1_kernel", "ws_act_kernel", "ws_fc2_kernel"]
+        "ws_rotation_kernel", "ws_fc1_act_kernel", "ws_fc1_kernel", "ws_act_kernel",
+        "ws_fc2_kernel"]
+    def launched(nodes):
+        return [n.func.value.func.attr for body in nodes for n in ast.walk(body)
+                if n in launches]
+    fused = next(n for n in ast.walk(entry) if isinstance(n, ast.If)
+                 and ast.unparse(n.test) == "cutlass.const_expr(self.ws_fused_fc1_act)")
+    assert launched(fused.body) == ["ws_fc1_act_kernel"]
+    assert launched(fused.orelse) == ["ws_fc1_kernel"]
+    unfused = next(n for n in ast.walk(entry) if isinstance(n, ast.If)
+                   and ast.unparse(n.test) == "cutlass.const_expr(not self.ws_fused_fc1_act)")
+    assert launched(unfused.body) == ["ws_act_kernel"] and not unfused.orelse
     for call in launches:
         assert any(k.arg == "stream" and isinstance(k.value, ast.Name)
                    and k.value.id == "stream" for k in call.keywords)

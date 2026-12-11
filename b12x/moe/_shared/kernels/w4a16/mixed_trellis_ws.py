@@ -3085,102 +3085,102 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                             facc[o + 1][0] = facc[o + 1][0] + rb0
                             facc[o + 2][0] = facc[o + 2][0] + rb1
                             facc[o + 3][0] = facc[o + 3][0] + rb1
-            return step, blk
-        b = Int32(0)
-        while b < blocks:
-            a_slot = blk % Int32(na)
-            unit0 = step >> Int32(2)
-            slot0 = unit0 % Int32(nc)
-            slot1 = (unit0 + Int32(1)) % Int32(nc)
-            _mbar_wait(
-                base + Int32(self.ws_bar_bc_full) + slot0 * Int32(_BARRIER_BYTES),
-                (unit0 // Int32(nc)) & Int32(1),
-            )
-            _mbar_wait(
-                base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
-                ((unit0 + Int32(1)) // Int32(nc)) & Int32(1),
-            )
-            _mbar_wait(
-                base + Int32(self.ws_bar_a_full) + a_slot * Int32(_BARRIER_BYTES),
-                (blk // Int32(na)) & Int32(1),
-            )
-            a_base = base + Int32(self.ws_a_off) + a_slot * Int32(self.ws_a_slot)
-            s_base = base + Int32(self.ws_s_off) + a_slot * Int32(self.ws_s_slot)
-            bc0 = base + Int32(self.ws_bc_off) + slot0 * Int32(self.ws_bc_slot)
-            bc1 = base + Int32(self.ws_bc_off) + slot1 * Int32(self.ws_bc_slot)
-            for ks in cutlass.range_constexpr(4):
-                b8 = [[[None, None], [None, None]], [[None, None], [None, None]]]
-                for qq in cutlass.range_constexpr(2):
-                    q = 2 * ks + qq
-                    row_addr = bc0 + Int32((q % 4) * row_bytes)
-                    if cutlass.const_expr(q >= 4):
-                        row_addr = bc1 + Int32((q % 4) * row_bytes)
-                    gemm = (self.tier0, self.tier1)[tier_idx].fc2
-                    if cutlass.const_expr(is_fc1):
-                        gemm = (self.tier0, self.tier1)[tier_idx].fc1
-                    for jj in cutlass.range_constexpr(2):
-                        wa, wb = self._ws_windows(
-                            gemm, row_addr, cw * Int32(2) + Int32(jj), lane, bits
-                        )
-                        frag = cute.make_rmem_tensor((2, 2), Uint32)
-                        if cutlass.const_expr("nodecode" in self.ws_exp):
-                            frag[0, 0] = wa
-                            frag[0, 1] = wb
-                            frag[1, 0] = wa
-                            frag[1, 1] = wb
-                        else:
-                            gemm._scaled_dequant_b_fragment_trellis256_bits(
-                                frag, wa, wb, lut_addr, bits
+        else:
+            b = Int32(0)
+            while b < blocks:
+                a_slot = blk % Int32(na)
+                unit0 = step >> Int32(2)
+                slot0 = unit0 % Int32(nc)
+                slot1 = (unit0 + Int32(1)) % Int32(nc)
+                _mbar_wait(
+                    base + Int32(self.ws_bar_bc_full) + slot0 * Int32(_BARRIER_BYTES),
+                    (unit0 // Int32(nc)) & Int32(1),
+                )
+                _mbar_wait(
+                    base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
+                    ((unit0 + Int32(1)) // Int32(nc)) & Int32(1),
+                )
+                _mbar_wait(
+                    base + Int32(self.ws_bar_a_full) + a_slot * Int32(_BARRIER_BYTES),
+                    (blk // Int32(na)) & Int32(1),
+                )
+                a_base = base + Int32(self.ws_a_off) + a_slot * Int32(self.ws_a_slot)
+                s_base = base + Int32(self.ws_s_off) + a_slot * Int32(self.ws_s_slot)
+                bc0 = base + Int32(self.ws_bc_off) + slot0 * Int32(self.ws_bc_slot)
+                bc1 = base + Int32(self.ws_bc_off) + slot1 * Int32(self.ws_bc_slot)
+                for ks in cutlass.range_constexpr(4):
+                    b8 = [[[None, None], [None, None]], [[None, None], [None, None]]]
+                    for qq in cutlass.range_constexpr(2):
+                        q = 2 * ks + qq
+                        row_addr = bc0 + Int32((q % 4) * row_bytes)
+                        if cutlass.const_expr(q >= 4):
+                            row_addr = bc1 + Int32((q % 4) * row_bytes)
+                        gemm = (self.tier0, self.tier1)[tier_idx].fc2
+                        if cutlass.const_expr(is_fc1):
+                            gemm = (self.tier0, self.tier1)[tier_idx].fc1
+                        for jj in cutlass.range_constexpr(2):
+                            wa, wb = self._ws_windows(
+                                gemm, row_addr, cw * Int32(2) + Int32(jj), lane, bits
                             )
-                        b8[jj][0][qq] = f16x2_pair_to_s8x4(frag[0, 0], frag[0, 1])
-                        b8[jj][1][qq] = f16x2_pair_to_s8x4(frag[1, 0], frag[1, 1])
-                a_regs = []
-                for mb in cutlass.range_constexpr(active):
-                    row = Int32(16 * mb) + lrow
-                    c = Int32(2 * ks) + lchunk
-                    pos = (c ^ row) & Int32(7)
-                    a_regs.append(ldmatrix_m8n8x4_b16(a_base + row * Int32(256) + pos * Int32(16)))
-                for jj in cutlass.range_constexpr(0 if "nomma" in self.ws_exp else 2):
-                    for mb in cutlass.range_constexpr(active):
-                        for h in cutlass.range_constexpr(2):
-                            o = ((mb * 2 + jj) * 2 + h) * 4
-                            if cutlass.const_expr(ks == 0):
-                                c0 = magic
-                                c1 = magic
-                                c2 = magic
-                                c3 = magic
+                            frag = cute.make_rmem_tensor((2, 2), Uint32)
+                            if cutlass.const_expr("nodecode" in self.ws_exp):
+                                frag[0, 0] = wa
+                                frag[0, 1] = wb
+                                frag[1, 0] = wa
+                                frag[1, 1] = wb
                             else:
-                                c0 = iacc[o][0]
-                                c1 = iacc[o + 1][0]
-                                c2 = iacc[o + 2][0]
-                                c3 = iacc[o + 3][0]
-                            d0, d1, d2, d3 = imma_m16n8k32_s8(
-                                c0, c1, c2, c3,
-                                a_regs[mb][0], a_regs[mb][1], a_regs[mb][2], a_regs[mb][3],
-                                b8[jj][h][0], b8[jj][h][1],
-                            )
-                            iacc[o][0] = d0
-                            iacc[o + 1][0] = d1
-                            iacc[o + 2][0] = d2
-                            iacc[o + 3][0] = d3
-            _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
-            _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
-            if cutlass.const_expr("nomma" not in self.ws_exp):
-                for mb in cutlass.range_constexpr(active):
-                    r0 = Int32(16 * mb) + (lane >> Int32(2))
-                    s0 = ld_shared_f32(s_base + r0 * Int32(4))
-                    s1 = ld_shared_f32(s_base + (r0 + Int32(8)) * Int32(4))
-                    for jj in cutlass.range_constexpr(2):
-                        for h in cutlass.range_constexpr(2):
-                            o = ((mb * 2 + jj) * 2 + h) * 4
-                            facc[o][0] = a8_rescale(facc[o][0], iacc[o][0], s0)
-                            facc[o + 1][0] = a8_rescale(facc[o + 1][0], iacc[o + 1][0], s0)
-                            facc[o + 2][0] = a8_rescale(facc[o + 2][0], iacc[o + 2][0], s1)
-                            facc[o + 3][0] = a8_rescale(facc[o + 3][0], iacc[o + 3][0], s1)
-            _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
-            step += Int32(8)
-            blk += Int32(1)
-            b += Int32(1)
+                                gemm._scaled_dequant_b_fragment_trellis256_bits(
+                                    frag, wa, wb, lut_addr, bits
+                                )
+                            b8[jj][0][qq] = f16x2_pair_to_s8x4(frag[0, 0], frag[0, 1])
+                            b8[jj][1][qq] = f16x2_pair_to_s8x4(frag[1, 0], frag[1, 1])
+                    a_regs = []
+                    for mb in cutlass.range_constexpr(active):
+                        row = Int32(16 * mb) + lrow
+                        c = Int32(2 * ks) + lchunk
+                        pos = (c ^ row) & Int32(7)
+                        a_regs.append(ldmatrix_m8n8x4_b16(a_base + row * Int32(256) + pos * Int32(16)))
+                    for jj in cutlass.range_constexpr(0 if "nomma" in self.ws_exp else 2):
+                        for mb in cutlass.range_constexpr(active):
+                            for h in cutlass.range_constexpr(2):
+                                o = ((mb * 2 + jj) * 2 + h) * 4
+                                if cutlass.const_expr(ks == 0):
+                                    c0 = magic
+                                    c1 = magic
+                                    c2 = magic
+                                    c3 = magic
+                                else:
+                                    c0 = iacc[o][0]
+                                    c1 = iacc[o + 1][0]
+                                    c2 = iacc[o + 2][0]
+                                    c3 = iacc[o + 3][0]
+                                d0, d1, d2, d3 = imma_m16n8k32_s8(
+                                    c0, c1, c2, c3,
+                                    a_regs[mb][0], a_regs[mb][1], a_regs[mb][2], a_regs[mb][3],
+                                    b8[jj][h][0], b8[jj][h][1],
+                                )
+                                iacc[o][0] = d0
+                                iacc[o + 1][0] = d1
+                                iacc[o + 2][0] = d2
+                                iacc[o + 3][0] = d3
+                _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
+                _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
+                if cutlass.const_expr("nomma" not in self.ws_exp):
+                    for mb in cutlass.range_constexpr(active):
+                        r0 = Int32(16 * mb) + (lane >> Int32(2))
+                        s0 = ld_shared_f32(s_base + r0 * Int32(4))
+                        s1 = ld_shared_f32(s_base + (r0 + Int32(8)) * Int32(4))
+                        for jj in cutlass.range_constexpr(2):
+                            for h in cutlass.range_constexpr(2):
+                                o = ((mb * 2 + jj) * 2 + h) * 4
+                                facc[o][0] = a8_rescale(facc[o][0], iacc[o][0], s0)
+                                facc[o + 1][0] = a8_rescale(facc[o + 1][0], iacc[o + 1][0], s0)
+                                facc[o + 2][0] = a8_rescale(facc[o + 2][0], iacc[o + 2][0], s1)
+                                facc[o + 3][0] = a8_rescale(facc[o + 3][0], iacc[o + 3][0], s1)
+                _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
+                step += Int32(8)
+                blk += Int32(1)
+                b += Int32(1)
         return step, blk
 
     @cute.jit

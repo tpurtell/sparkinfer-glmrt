@@ -2400,7 +2400,6 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
 
 _CACHE: dict[tuple[object, ...], MixedTrellisCompileResult] = {}
 _CACHE3: dict[tuple[object, ...], MixedTrellis3CompileResult] = {}
-_ROUTE_PACK_WARMED: set[tuple[object, ...]] = set()
 
 
 def _mixed_route_num_experts(
@@ -2439,22 +2438,14 @@ def warmup_mixed_trellis_route_pack(
     route_num_experts = _mixed_route_num_experts(
         expert_map, int(launch.topk_sum.route_num_experts)
     )
+    # Launch every bucket on every call; never memoize "already warmed" in the
+    # process. A preparation session evicts the Triton programs its plans do
+    # not retain, and the specialization also depends on these buffers'
+    # capacities, so a process-wide memo can vouch for a program that is no
+    # longer resident. Each launch is a cache hit when the program is loaded.
     warmed = 0
-    pending_keys: list[tuple[object, ...]] = []
     with torch.cuda.device(device):
-        device_index = int(torch.cuda.current_device())
         for token_count in route_pack_warmup_token_counts(launch.size_m):
-            key = (
-                device_index,
-                str(launch.route_ids_dtype),
-                int(token_count),
-                int(launch.top_k),
-                route_num_experts,
-                int(launch.moe_block_size),
-                True,
-            )
-            if key in _ROUTE_PACK_WARMED:
-                continue
             dummy_topk_ids = torch.zeros(
                 (token_count, launch.top_k),
                 dtype=launch.route_ids_dtype,
@@ -2471,10 +2462,8 @@ def warmup_mixed_trellis_route_pack(
                 expert_offsets=buffers.expert_offsets,
                 expert_counts=buffers.expert_counts,
             )
-            pending_keys.append(key)
             warmed += 1
         torch.cuda.current_stream(device).synchronize()
-        _ROUTE_PACK_WARMED.update(pending_keys)
     return warmed
 
 
@@ -2734,13 +2723,15 @@ def compile_mixed_trellis(
         )
     if activations == "a8" and trellis_codebook not in (MCG, MUL1, FITQ):
         raise ValueError("EXL3 A8 INT8 weight conversion requires MCG, MUL1, or FITQ")
-    # 192-wide and unequal FC1/FC2 N tiles exist only in the warp-specialized
-    # kernel; its cooperative sub-kernels (decode helpers, activation) keep 128.
+    # 192-wide N tiles exist only in the warp-specialized kernel. It also runs
+    # unequal FC1/FC2 N tiles itself; its cooperative sub-kernels (decode
+    # helpers, activation) keep 128. The cooperative kernel has run unequal FC1
+    # and FC2 N tiles natively since 08e15b4e, so those pass through unchanged.
     raw_fc1_tile_n, raw_fc2_tile_n = fc1_tile_n, fc2_tile_n
     ws_tile_n = None
-    if fc1_tile_n != fc2_tile_n or 192 in (fc1_tile_n, fc2_tile_n):
-        if not warp_specialized:
-            raise ValueError("192-wide or unequal N tiles require the warp-specialized kernel")
+    if 192 in (fc1_tile_n, fc2_tile_n) and not warp_specialized:
+        raise ValueError("192-wide N tiles require the warp-specialized kernel")
+    if warp_specialized and (fc1_tile_n != fc2_tile_n or 192 in (fc1_tile_n, fc2_tile_n)):
         ws_tile_n = (fc1_tile_n, fc2_tile_n)
         fc1_tile_n = fc2_tile_n = 128
     direct_topk_routes = bool(direct_topk_routes)
