@@ -281,17 +281,18 @@ def _check_head_program(kind, exported, module):
         assert torch.equal(output[:64], reference[:64])
 
 
-def test_vendor_double_rounding_cast():
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_vendor_double_rounding_cast(device):
     # These exact FP64 values straddle BF16 midpoint ties after narrowing F32.
-    require_b12x()
+    if device == "cuda":
+        require_b12x()
     values = torch.tensor([-0.00214385989420407, 0.020568848382026772,
                            0.05627441587694193, 0.047729490797792096], dtype=torch.float64)
     expected = torch.tensor([-0.00213623046875, 0.0205078125,
                             0.05615234375, 0.0478515625], dtype=torch.bfloat16)
-    for device in ("cpu", "cuda"):
-        x = values.to(device)
-        assert torch.equal(x.bfloat16().cpu(), expected)
-        assert torch.equal(x.bfloat16(), x.float().bfloat16())
+    x = values.to(device)
+    assert torch.equal(x.bfloat16().cpu(), expected)
+    assert torch.equal(x.bfloat16(), x.float().bfloat16())
 
 
 def _check_norm_program(kind, exported, module, geometry):

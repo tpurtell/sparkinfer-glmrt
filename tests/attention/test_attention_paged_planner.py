@@ -39,8 +39,8 @@ def _make_inputs(
     head_dim_vo: int = 256,
     dtype: torch.dtype = torch.bfloat16,
     kv_dtype: torch.dtype = torch.float8_e4m3fn,
+    device: str = "cuda",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    device = "cuda"
     batch = len(q_seqlens)
     total_q = sum(q_seqlens)
     q = torch.randn(total_q, q_heads, head_dim_qk, dtype=dtype, device=device)
@@ -108,14 +108,14 @@ def test_fp8_pv_repack_policy_rejects_other_contracts() -> None:
 
 
 def test_paged_infers_decode_mode() -> None:
-    require_b12x()
-    _, _, _, _, _, cu_seqlens_q = _make_inputs(q_seqlens=[1, 1, 1], cache_seqlens=[64, 128, 192])
+    # Mode inference reads host sequence offsets only.
+    _, _, _, _, _, cu_seqlens_q = _make_inputs(
+        q_seqlens=[1, 1, 1], cache_seqlens=[64, 128, 192], device="cpu")
     assert infer_paged_mode(cu_seqlens_q) == "decode"
 
 
 def test_paged_infers_extend_mode() -> None:
-    require_b12x()
-    _, _, _, _, _, cu_seqlens_q = _make_inputs(q_seqlens=[1, 6], cache_seqlens=[64, 128])
+    _, _, _, _, _, cu_seqlens_q = _make_inputs(q_seqlens=[1, 6], cache_seqlens=[64, 128], device="cpu")
     assert infer_paged_mode(cu_seqlens_q) == "extend"
 
 
