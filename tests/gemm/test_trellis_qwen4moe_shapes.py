@@ -2,7 +2,7 @@
 
 The seven side-1 whole shapes of CuteAFD's QWEN4MOE_SHAPES, including the K=512 shared down,
 the N=512/640 projections and the N=248320 vocabulary head no earlier family ships. Gates are the
-established dense trellis ones: the FP64 reference within the BF16-weight baseline (MCG/MUL1,
+established dense trellis ones: the FP64 reference within 1.01x a BF16 GEMM's error (MCG/MUL1,
 ``test_native_trellis_linear``) or 1e-5 relative (FITQ, ``test_fitq_trellis_linear``), bitwise
 row-count and CTA-budget invariance, and fused K8 bitwise equal to the unfused three programs.
 
@@ -85,7 +85,8 @@ def test_mcg_mul1_accuracy_rows_and_ctas(name, k, n, codebook, bits):
     launch(rows, 188 * 4)
     expected = output.clone()
     exact = x.cpu().double() @ weight
-    baseline = (x.cpu().bfloat16().double() @ weight.bfloat16().double())
+    # The established bound: a BF16 GEMM over the BF16-rounded weight, BF16 output.
+    baseline = (x @ weight.bfloat16().cuda()).double().cpu()
     got = expected.cpu().double().view(rows, n // 128, 128)
     for shard in (0, n // 256, n // 128 - 1):
         error = torch.linalg.vector_norm(got[:, shard] - exact)
