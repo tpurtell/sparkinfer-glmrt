@@ -154,6 +154,7 @@ class MixedTrellisCompileResult:
     fitq_ws_a8_tok_exp_off: int = field(default=0, kw_only=True)
     fitq_ws_a8_prerotate: bool = field(default=False, kw_only=True)
     fitq_ws_a8_in_kernel_finalize: bool = field(default=False, kw_only=True)
+    fitq_syav_ws_a16_fused_out: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -2846,6 +2847,21 @@ def compile_mixed_trellis(
                 f"FITQ WS A8 fused schedule is unsupported for this configuration: {fused_reason}"
             )
 
+    use_syav_ws_a16 = False
+    if warp_specialized and not use_fitq_ws_a8 and fitq_syav:
+        from .fitq_ws_a8 import _resolve_target_cc as _syav_ws_a16_cc
+
+        if (
+            int(tier0_bits) in (2, 3)
+            and int(tier1_bits) in (2, 3)
+            and activations == "a16"
+            and not compact_weights
+            and not row_addresses
+            and int(top_k) <= 16
+            and _syav_ws_a16_cc() == (12, 1)
+        ):
+            use_syav_ws_a16 = True
+
     def build_kernel(grouped_m8_fc2: bool) -> W4A16MixedTrellisKernel:
         common = {"grouped_m8_fc2": grouped_m8_fc2}
         if warp_specialized:
@@ -2855,7 +2871,14 @@ def compile_mixed_trellis(
                     "and no paired boundary"
                 )
             if use_fitq_ws_a8:
-                if fitq_syav and int(tier0_bits) in (2, 3) and int(tier1_bits) in (2, 3):
+                from .fitq_ws_a8 import _resolve_target_cc as _fitq_a8_target_cc
+
+                if (
+                    fitq_syav
+                    and int(tier0_bits) in (2, 3)
+                    and int(tier1_bits) in (2, 3)
+                    and _fitq_a8_target_cc() == (12, 1)
+                ):
                     from .fitq_ws_a8_syav import (
                         FitqMixedTrellisSyAvWSA8Kernel as _FitqWSA8Cls,
                     )
@@ -2874,6 +2897,26 @@ def compile_mixed_trellis(
                     full_rotation_output_dtype=full_rotation_output_dtype,
                     broadcast_svh=broadcast_svh,
                     accum_bits=ws_accum_bits,
+                )
+            if use_syav_ws_a16:
+                from .fitq_syav_ws_a16 import W4A16MixedTrellisSyAvWSKernel
+
+                return W4A16MixedTrellisSyAvWSKernel(
+                    driver=make_kernel(total_experts, tier0_bits, **common),
+                    tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
+                    tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
+                    descriptor_bits=descriptor_bits,
+                    max_shared_mem=int(max_shared_mem),
+                    input_format=input_format,
+                    ws_tile_n=ws_tile_n,
+                    input_stages=ws_input_stages,
+                    dynamic_tiles=ws_dynamic_tiles,
+                    activations=activations,
+                    compact_weights=compact_weights,
+                    prerotate=ws_prerotate,
+                    row_addresses=row_addresses,
+                    full_rotation_output_dtype=full_rotation_output_dtype,
+                    broadcast_svh=broadcast_svh,
                 )
             from .mixed_trellis_ws import W4A16MixedTrellisWSKernel
 
@@ -3191,20 +3234,44 @@ def compile_mixed_trellis(
             tok_exp_rel_off=int(kernel.ws_tok_exp_off - kernel.WS_ACCUM_BASE_OFF),
         )
     else:
-        topk_sum = compile_w4a16_topk_sum(
-            m=size_m,
-            topk=top_k,
-            hidden_size=hidden_size,
-            element_dtype="fp16",
-            full_rotation=True,
-            full_rotation_output_dtype=full_rotation_output_dtype,
-            num_experts=total_experts,
-            route_num_experts=route_num_experts,
-            route_ids_dtype=route_ids_dtype,
-            use_expert_map=True,
-            broadcast_svh=broadcast_svh,
-            row_addresses=row_addresses,
-        )
+        from .fitq_ws_a8 import _resolve_target_cc as _syav_topk_cc
+
+        if (
+            fitq_syav
+            and int(tier0_bits) in (2, 3)
+            and int(tier1_bits) in (2, 3)
+            and not row_addresses
+            and int(top_k) <= 16
+            and _syav_topk_cc() == (12, 1)
+        ):
+            from .fitq_syav_topk_sum import compile_fitq_syav_topk_sum
+
+            topk_sum = compile_fitq_syav_topk_sum(
+                topk=top_k,
+                hidden_size=hidden_size,
+                num_experts=total_experts,
+                route_num_experts=route_num_experts,
+                route_ids_dtype=route_ids_dtype,
+                use_expert_map=True,
+                full_rotation_output_dtype=full_rotation_output_dtype,
+                broadcast_svh=broadcast_svh,
+                in_kernel_finalize=bool(getattr(kernel, "ws_fc2_in_kernel_finalize", False)),
+            )
+        else:
+            topk_sum = compile_w4a16_topk_sum(
+                m=size_m,
+                topk=top_k,
+                hidden_size=hidden_size,
+                element_dtype="fp16",
+                full_rotation=True,
+                full_rotation_output_dtype=full_rotation_output_dtype,
+                num_experts=total_experts,
+                route_num_experts=route_num_experts,
+                route_ids_dtype=route_ids_dtype,
+                use_expert_map=True,
+                broadcast_svh=broadcast_svh,
+                row_addresses=row_addresses,
+            )
     # The schedule this program runs, as built: a prefetch depth past a GEMM's
     # K tiles builds the same program as that bound, and reports the bound.
     decode_schedule = None if schedule is None else effective_decode_schedule(kernel.driver)
@@ -3311,6 +3378,15 @@ def compile_mixed_trellis(
             make_ptr(fitq_out_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
             Int32(0),
         )
+    elif use_syav_ws_a16:
+        syav_out_dtype = (
+            cutlass.BFloat16 if full_rotation_output_dtype == "bf16" else cutlass.Float32
+        )
+        compile_args = (
+            *compile_args,
+            make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(syav_out_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
+        )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
     )
@@ -3377,6 +3453,7 @@ def compile_mixed_trellis(
         fitq_ws_a8_tok_exp_off=int(kernel.ws_tok_exp_off) if use_fitq_ws_a8 else 0,
         fitq_ws_a8_prerotate=bool(kernel.ws_prerotate_a8) if use_fitq_ws_a8 else False,
         fitq_ws_a8_in_kernel_finalize=bool(kernel.ws_fc2_in_kernel_finalize) if use_fitq_ws_a8 else False,
+        fitq_syav_ws_a16_fused_out=bool(use_syav_ws_a16),
     )
     _CACHE[cache_key] = result
     return result
@@ -5033,7 +5110,21 @@ def run_bound_mixed_trellis(
             "accum_shift": Int32(fitq_accum_shift),
         }
         if fitq_fused
-        else {}
+        else (
+            {
+                "down_svh_ptr": binding.down_svh_ptr,
+                "output_ptr": make_ptr(
+                    cutlass.BFloat16
+                    if launch.topk_sum.full_rotation_output_dtype == "bf16"
+                    else cutlass.Float32,
+                    buffers.output.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+            }
+            if getattr(launch, "fitq_syav_ws_a16_fused_out", False)
+            else {}
+        )
     )
     launch.compiled(
         make_ptr(

@@ -1213,3 +1213,73 @@ def test_fitq_syav_decode_and_ws_frozen_graph_invariance(monkeypatch):
                 assert torch.equal(buf_k.output[:cap], ref_y), f"syav ws {tag} graph cap={cap}"
     if cc == (12, 1):
         assert (64, True) in syav_a8_wide and (256, True) in syav_a8_wide, syav_a8_wide
+        # 3. SM121 WS A16 large-M specializations: multi-slice in-kernel FC2+topk (m=1024)
+        #    and 32x512 non-sliced FC2 (m=4096) with frozen resolution & CUDA-graph replay.
+        from b12x.moe._shared.kernels.w4a16 import fitq_syav_ws_a16
+
+        a16_modes = []
+        orig_a16_init = fitq_syav_ws_a16.W4A16MixedTrellisSyAvWSKernel.__init__
+
+        def _track_a16(self, *a, **kw):
+            orig_a16_init(self, *a, **kw)
+            a16_modes.append(
+                (
+                    int(kw["driver"].size_m),
+                    bool(self.ws_fc1_wide512),
+                    bool(self.ws_fc2_in_kernel_finalize),
+                    int(self.ws_fc2_n_slices),
+                    bool(self.ws_fc2_wide512),
+                )
+            )
+
+        monkeypatch.setattr(fitq_syav_ws_a16.W4A16MixedTrellisSyAvWSKernel, "__init__", _track_a16)
+        h_lg, i_lg, k_lg = 2048, 512, 4
+        t_lg, map_lg, desc_lg, rot_lg, g_lg, u_lg, d_lg = _fixture(
+            h_lg, i_lg, tile, "silu", device, seed=639_500, bits=(2, 3)
+        )
+        for cap_lg, live_lg in ((2048, (1, 17, 131)), (4096, (1, 17, 131))):
+            slots_lg = max_packed_route_slots(cap_lg * k_lg, 64, experts)
+            l_lg = compile_mixed_trellis(
+                size_m=cap_lg, hidden_size=h_lg, intermediate_size=i_lg,
+                tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=k_lg,
+                max_m_blocks=(slots_lg + 63) // 64, sms=sms, max_shared_mem=smem,
+                force_tile_config=tile, tier0_bits=2, tier1_bits=3, trellis_codebook="fitq",
+                moe_block_size=64, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
+                warp_specialized=True, ws_dynamic_tiles=True, activations="a16",
+            )
+            b_lg = bind_mixed_trellis(
+                t_lg[0], t_lg[1], map_lg, desc_lg, rot_lg, l_lg,
+                gate_experts=(2, 2), up_experts=(2, 2),
+            )
+            buf_lg = make_mixed_trellis_buffers(l_lg, device=device, sms=sms)
+            rng_lg = torch.Generator(device="cpu").manual_seed(639_600 + cap_lg)
+            x_lg = (torch.randn((cap_lg, h_lg), generator=rng_lg) * 0.05).to(
+                device=device, dtype=torch.bfloat16
+            )
+            ids_lg = torch.stack(
+                [torch.randperm(experts, generator=rng_lg)[:k_lg] for _ in range(cap_lg)]
+            ).to(device=device, dtype=torch.int32)
+            w_lg = torch.softmax(torch.randn((cap_lg, k_lg), generator=rng_lg), dim=-1).to(device)
+            _ = run_bound_mixed_trellis(x_lg[:1], w_lg[:1], ids_lg[:1], b_lg, buf_lg)
+            torch.cuda.synchronize(device)
+            with kernel_resolution_guard(f"syav ws a16 sm121 cap={cap_lg} live reuse"):
+                for rows in live_lg:
+                    buf_lg.output.fill_(float("nan"))
+                    y_lg = run_bound_mixed_trellis(
+                        x_lg[:rows], w_lg[:rows], ids_lg[:rows], b_lg, buf_lg
+                    ).clone()
+                    torch.cuda.synchronize(device)
+                    exp_lg = reference_fitq_routed_moe(
+                        x_lg[:rows], ids_lg[:rows], w_lg[:rows], g_lg, u_lg, d_lg, rot_lg,
+                        activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=64,
+                    )
+                    assert_bitwise_equal(y_lg, exp_lg, f"syav ws a16 sm121 cap={cap_lg} rows={rows}")
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    run_bound_mixed_trellis(x_lg[:131], w_lg[:131], ids_lg[:131], b_lg, buf_lg)
+                buf_lg.output.fill_(float("nan"))
+                g.replay()
+                torch.cuda.synchronize(device)
+                assert_bitwise_equal(buf_lg.output[:131], y_lg, f"syav ws a16 sm121 graph cap={cap_lg}")
+        assert any(m[0] == 2048 and m[1] and m[2] and m[3] >= 2 for m in a16_modes), a16_modes
+        assert any(m[0] == 4096 and m[1] and (not m[2]) and m[4] for m in a16_modes), a16_modes
