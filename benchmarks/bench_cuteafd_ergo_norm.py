@@ -7,8 +7,8 @@ For ``pre`` (F32 -> BF16) and ``post`` (BF16 -> F32) and each row count: the ref
 ``ctas`` and the ``_live`` twin at ``NORM_CTAS`` (``*live_rows_ptr`` = rows, then rows - 1, whose
 last row must stay untouched). Outputs start as NaN and are compared on integer views.
 
-Timing: 200 back-to-back launches captured in one CUDA graph (the decode graph's shape), the
-median of 20 replays divided by 200. Inputs stay L2-resident, as a decode norm's input does.
+Timing: 200 back-to-back launches enqueued while the GPU sleeps, the median of 9 runs divided
+by 200. Inputs stay L2-resident, as a decode norm's input does.
 
   python benchmarks/bench_cuteafd_ergo_norm.py [--rows 1,2,4,8,16,64] [--json out.json] [--compile-only]
 """
@@ -25,21 +25,18 @@ import torch
 CTAS = (1, 2, 4, 8, 16)
 
 
-def graph_us(launch, reps: int = 200, replays: int = 20) -> float:
-    stream = torch.cuda.Stream()
-    with torch.cuda.stream(stream):
-        launch()
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            for _ in range(reps):
-                launch()
+def graph_us(launch, reps: int = 200, runs: int = 9) -> float:
+    """Time per launch of ``reps`` back-to-back launches enqueued while the GPU sleeps (median of runs)."""
+    launch()
+    torch.cuda.synchronize()
     times = []
-    for _ in range(replays):
+    for _ in range(runs):
+        torch.cuda._sleep(20_000_000)
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        start.record(stream)
-        graph.replay()
-        end.record(stream)
+        start.record()
+        for _ in range(reps):
+            launch()
+        end.record()
         end.synchronize()
         times.append(start.elapsed_time(end) * 1000.0 / reps)
     return sorted(times)[len(times) // 2]

@@ -15,8 +15,9 @@ Per shape and row count, one program per arm (random BF16 weights and activation
   cand     one tile alone (``warp_layout``, ``tile_m``, ``tile_n``, stages, ``tile_k``); 16-row tiles
            are timed at rows <= 16, 32/64-row tiles at rows > 8
 
-Timing: the median of CUDA-event timings of one launch, L2 flushed before each launch and the GPU
-held busy while the host enqueues, the arms taken in turn every iteration (L2-cold weights).
+Timing: ``--iters`` launches back to back over distinct weight copies (more bytes than L2, so the
+weights stream cold as in a decode step), enqueued while the GPU sleeps; the median time per
+launch of 5 runs, the arms taken in turn.
 Outputs start as NaN and every arm is compared with ``current`` on integer views; a difference is
 marked ``!`` and fails the run. ``--compile-only`` builds every program without a GPU (fills the
 b12x disk compile cache for the timed run).
@@ -63,7 +64,7 @@ def candidates(n: int, k: int) -> list[tuple]:
     if n <= 1024:
         small = itertools.product((8, 16, 32), (1, 2, 4), (6, 10, 16), (64, 128, 256))
     else:
-        small = itertools.product((32, 64, 128), (1, 2, 4), (4, 6, 8), (64, 128))
+        small = itertools.product((16, 32, 64), (1, 2, 4), (4, 8, 12), (64, 128))
     for tile_n, warp_n, stages, tile_k in small:
         if tile_n % (8 * warp_n) or k % tile_k or not _fits(16, tile_n, stages, tile_k):
             continue
@@ -80,21 +81,24 @@ def tile_name(t) -> str:
     return f"{t[2]}m/{t[3]}n/w{t[0]}x{t[1]}/s{t[4]}/k{t[5]}"
 
 
-def time_us(launches, iters: int, flush: torch.Tensor) -> list[tuple[float, float]]:
+def time_us(launches, iters: int, copies: int) -> list[tuple[float, float]]:
+    """Per arm: ``iters`` launches back to back over ``copies`` distinct weight copies (more bytes
+    than L2, so every launch streams its weights cold, as in a decode step), enqueued while the GPU
+    sleeps; the time per launch of 5 such runs (median, min), the arms taken in turn every run."""
     for launch in launches:
-        launch()
+        launch(0)
     torch.cuda.synchronize()
     times = [[] for _ in launches]
-    for _ in range(iters):
+    for _ in range(5):
         for arm, launch in enumerate(launches):
-            flush.max()
-            torch.cuda._sleep(3_000_000)
+            torch.cuda._sleep(20_000_000)
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             start.record()
-            launch()
+            for i in range(iters):
+                launch(i % copies)
             end.record()
             end.synchronize()
-            times[arm].append(start.elapsed_time(end) * 1000.0)
+            times[arm].append(start.elapsed_time(end) * 1000.0 / iters)
     return [(sorted(t)[len(t) // 2], min(t)) for t in times]
 
 
@@ -131,7 +135,7 @@ def timed_at(tile, rows: int) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--json", type=Path)
-    parser.add_argument("--iters", type=int, default=30)
+    parser.add_argument("--iters", type=int, default=64)
     parser.add_argument("--rows", default="1,2,4,8,16,32,64")
     parser.add_argument("--shapes", default=",".join(f"{n}x{k}" for n, k in SHAPES))
     parser.add_argument("--compile-only", action="store_true")
@@ -172,23 +176,23 @@ def main() -> int:
 
     dev = "cuda"
     gen = torch.Generator(device=dev).manual_seed(0)
-    flush = torch.zeros(512 << 20, dtype=torch.uint8, device=dev)
     props = torch.cuda.get_device_properties(0)
     results, status = [], "passed"
     for n, k in shapes:
         arms = build(n, k)
         label, output, per_step = SHAPES[(n, k)]
-        w = (torch.randn((n, k), generator=gen, device=dev) / 16).bfloat16()
+        copies = max(2, min(64, -(-(768 << 20) // (n * k * 2))))
+        ws = [(torch.randn((n, k), generator=gen, device=dev) / 16).bfloat16() for _ in range(copies)]
         x = torch.randn((max(rows_list), k), generator=gen, device=dev).bfloat16()
         mib = n * k * 2 / 2**20
         print(f"\n[{n}, {k}] {label} ({mib:.0f} MiB, x{per_step} a C1 step); decode_tma_tiles {decode_tma_tiles(n, k)}")
         for rows in rows_list:
             out = torch.empty((rows, n), dtype=_torch_dtype(output), device=dev)
             live = [a for a in arms if a[0] != "cand" or timed_at(a[1], rows)]
-            launches = [partial(a[3].launch, x[:rows], w, out, scalars=(rows,)) for a in live]
-            outputs = [run(launch, out) for launch in launches]
+            launches = [lambda i, p=a[3]: p.launch(x[:rows], ws[i], out, scalars=(rows,)) for a in live]
+            outputs = [run(partial(launch, 0), out) for launch in launches]
             same = [same_bits(outputs[0], got) for got in outputs]
-            timed = time_us(launches, args.iters, flush)
+            timed = time_us(launches, args.iters, copies)
             cells = []
             for (arm, tile, _, _), ok, (median, low) in zip(live, same, timed):
                 cells.append({"shape": [n, k], "rows": rows, "arm": arm, "tile": tile, "us": round(median, 2),
@@ -205,7 +209,7 @@ def main() -> int:
             line += f"  ({sum(not c['same_bits'] for c in cells)} mismatches)"
             print(line, flush=True)
     report = {"benchmark": "bench_cuteafd_ergo_decode_tiles", "command": sys.argv, "device": props.name,
-              "sms": props.multi_processor_count, "iters": args.iters, "timing": "L2-cold median, CUDA events",
+              "sms": props.multi_processor_count, "iters": args.iters, "timing": "back-to-back launches over L2-exceeding weight copies, median of 5",
               "status": status, "results": results}
     if args.json is not None:
         args.json.write_text(json.dumps(report, indent=2) + "\n")
