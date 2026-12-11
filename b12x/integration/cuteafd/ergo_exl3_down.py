@@ -56,7 +56,9 @@ class _Down:
                  down_svh: cute.Pointer, down_rotated: cute.Pointer, rotation_table: cute.Pointer,
                  down_scales: cute.Pointer, partial: cute.Pointer, down_accum: cute.Pointer,
                  output: cute.Pointer, rows: Int32, cta_limit: Int32, stream: cuda.CUstream):
-        if rows > Int32(0) and rows <= Int32(self.g.max_rows) and cta_limit > Int32(0):
+        # The identity program covers the whole width in one launch: any other row count is refused.
+        launch_rows = rows == Int32(self.g.width) if cutlass.const_expr(self.identity) else rows > Int32(0)
+        if launch_rows and rows <= Int32(self.g.max_rows) and cta_limit > Int32(0):
             self.addresses(rotation_table, down_rotated).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
             if cutlass.const_expr(self.identity):
                 self.eye(x).launch(grid=(self.g.width, 1, 1), block=(128, 1, 1), stream=stream)
@@ -91,33 +93,45 @@ def _down_program(width, max_rows, identity):
     g = RankGeometry(width, max_rows)
     w, h = width, HIDDEN
     stride = _partial_stride(w)
-    x_role = "scratch" if identity else "in"
-    name = "ergo_exl3_dequant" if identity else "ergo_exl3_down"
+    # The identity (dequant) program has one fixed launch shape, rows == width: its operand
+    # shapes and scratch sizes are fixed, and the host helper and the kernel refuse other rows.
+    r = str(w) if identity else "rows"
     op = (
-        Operand("x", torch.float32, f"[rows,{w}]", x_role,
+        Operand("x", torch.float32, f"[{r},{w}]", "scratch" if identity else "in",
                 note="the identity (written here)" if identity else "power-of-two prescaled input"),
         Operand("down_trellis", torch.uint8, f"[{g.payload_bytes}]"),
         Operand("down_suh", torch.float16, f"[{w}]"),
         Operand("down_svh", torch.float16, f"[{h}]"),
-        Operand("down_rotated", torch.float16, f"[rows,{w}]", "scratch"),
+        Operand("down_rotated", torch.float16, f"[{r},{w}]", "scratch"),
         Operand("rotation_table", torch.int64, "[1]", "scratch"),
         Operand("down_scales", torch.float16, f"[{w//128}]", "scratch"),
-        Operand("partial", torch.float32, f"[rows,{stride}]", "scratch"),
-        Operand("down_accum", torch.float32, f"[rows,{h}]", "scratch"),
-        Operand("output", torch.float32, f"[rows,{h}]", "out"),
+        Operand("partial", torch.float32, f"[{r},{stride}]", "scratch"),
+        Operand("down_accum", torch.float32, f"[{r},{h}]", "scratch"),
+        Operand("output", torch.float32, f"[{r},{h}]", "out"),
     )
-    scratch = dict(down_rotated=lambda n: n*w*2, rotation_table=lambda _: 16,
-                   down_scales=lambda _: w//128*2, partial=lambda n: n*stride*4,
-                   down_accum=lambda n: n*h*4)
     if identity:
-        scratch = dict(x=lambda n: n*w*4, **scratch)
-    return compile_program(_Down(g, identity), name=name, operands=op,
-        scalars=(Scalar("rows"), Scalar("cta_limit")), key=(w, max_rows, identity),
+        scratch = dict(x=lambda _: w*w*4, down_rotated=lambda _: w*w*2, rotation_table=lambda _: 16,
+                       down_scales=lambda _: w//128*2, partial=lambda _: w*stride*4,
+                       down_accum=lambda _: w*h*4)
+    else:
+        scratch = dict(down_rotated=lambda n: n*w*2, rotation_table=lambda _: 16,
+                       down_scales=lambda _: w//128*2, partial=lambda n: n*stride*4,
+                       down_accum=lambda n: n*h*4)
+
+    def _validate_scalars(scalars):
+        rows = int(scalars[0])
+        if identity and rows != w:
+            raise ValueError(f"ergo_exl3_dequant_{w}: launch rows must be the full width {w}, got {rows}")
+        if not 0 < rows <= max_rows:
+            raise ValueError(f"ergo_exl3_down_{w}: rows {rows} outside 1..={max_rows}")
+
+    return compile_program(_Down(g, identity), name="ergo_exl3_dequant" if identity else "ergo_exl3_down",
+        operands=op, scalars=(Scalar("rows"), Scalar("cta_limit")), key=(w, max_rows, identity),
         geometry=dict(hidden=h, width=w, units=g.units, max_rows=max_rows, codebook="mul1",
                       multiplier=MUL1, bits=BITS, projections=["down"], payload_bytes=g.payload_bytes,
                       arithmetic_route="native_legacy_m16", input_dtype="f32", output_dtype="f32",
-                      identity=identity),
-        scratch=scratch, doc=__doc__)
+                      identity=identity, **({"launch_rows": w} if identity else {})),
+        scratch=scratch, doc=__doc__, validate_scalars=_validate_scalars)
 
 
 def compile_ergo_exl3_down_aot(*, width, max_rows=256):
@@ -126,7 +140,8 @@ def compile_ergo_exl3_down_aot(*, width, max_rows=256):
 
 
 def compile_ergo_exl3_dequant_aot(*, width):
-    """``ergo_exl3_dequant``: wt [width, 8192] F32, row j = W_r e_j (launch with rows = width)."""
+    """``ergo_exl3_dequant``: wt [width, 8192] F32, row j = W_r e_j. One fixed launch, rows ==
+    width (geometry ``launch_rows``); any other row count is refused."""
     if width not in GRAM_WIDTHS:
         raise ValueError(f"the svd fallback dequantizes Spark rank widths {GRAM_WIDTHS}, not {width}")
     return _down_program(width, width, True)

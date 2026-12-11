@@ -86,6 +86,17 @@ def reference_row_bytes(width: int, format: str, reference: bool) -> int:
     return plain + (TRAILER_BYTES if reference and format in APPENDED else 0)
 
 
+def _check_combination(format, reference, family):
+    """Refuse every (format, reference) pair the reply-reference programs do not implement."""
+    if type(reference) is not bool:
+        raise ValueError(f"{family}: reference must be a bool, not {reference!r}")
+    if format not in REF_FORMATS:
+        raise ValueError(f"{family}: reference-transform records are {'/'.join(REF_FORMATS)}, not {format!r}")
+    if not reference and format != "i6":
+        raise ValueError(f"{family}: the transform-off {format} program is not this factory's "
+                         "(only i6 has a transform-off program here)")
+
+
 def gain_offset(width: int, format: str) -> int:
     """Byte offset of the trailer gain in a referenced record."""
     plain = reference_row_bytes(width, format, False)
@@ -404,7 +415,9 @@ class ExpertPartialI6(ExpertPartialRef):
 
 def compile_expert_partial_ref_aot(*, width=8192, topk=8, format, reference=True):
     """``expert_partial_{format}_ref`` (``reference``), or the transform-off ``expert_partial_i6``
-    with ``expert_partial``'s ABI."""
+    with ``expert_partial``'s ABI. Any other combination is refused: the transform-off
+    fp8/i8/nvfp4r writers are ``expert_partial``'s."""
+    _check_combination(format, reference, "expert_partial")
     op = ExpertPartialRef(width, topk, format, reference) if reference else ExpertPartialI6(width, topk)
 
     def _validate_scalars(scalars):

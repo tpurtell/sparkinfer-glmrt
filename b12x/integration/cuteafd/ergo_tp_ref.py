@@ -44,8 +44,8 @@ from b12x._lib.intrinsics import (
 )
 from b12x.attention._shared.kv_int_quant import cvt_f16_bits_to_f32, u8x4_asym_sub_zp_to_bf16x2x2
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
-from b12x.moe._shared.kernels.w4a16.expert_partial_ref import (REF_FORMATS, e5m3_value, gain_offset,
-                                                              i6_field_value, reference_row_bytes)
+from b12x.moe._shared.kernels.w4a16.expert_partial_ref import (REF_FORMATS, _check_combination, e5m3_value,
+                                                              gain_offset, i6_field_value, reference_row_bytes)
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _bf16, _warp_sum
 from .ergo_tp import (ErgoTpCombine, _ld_global_nc_f32_l2hint, _ld_global_nc_u8_l2hint,
@@ -308,7 +308,9 @@ class ErgoTpCombineI6(ErgoTpCombineRef):
 
 
 def compile_ergo_tp_combine_ref_aot(*, format, reference=True):
-    """``ergo_tp_combine_{format}_ref`` (``reference``) or the transform-off ``ergo_tp_combine_i6``."""
+    """``ergo_tp_combine_{format}_ref`` (``reference``) or the transform-off ``ergo_tp_combine_i6``.
+    Any other combination is refused: the transform-off fp8/nvfp4r/i8 combines are ``ergo_tp``'s."""
+    _check_combination(format, reference, "ergo_tp_combine")
     launch = ErgoTpCombineRef(WIDTH, TOPK, format, True) if reference else ErgoTpCombineI6(WIDTH, TOPK)
     name = f"ergo_tp_combine_{format}" + ("_ref" if reference else "")
     staging = ((Operand("staging", torch.bfloat16, f"[{EXPERTS},ranks,{WIDTH}]",
