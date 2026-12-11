@@ -8,11 +8,12 @@ import torch
 import torch.nn.functional as F
 from cutlass import Float32, Int32, Int64
 
-from b12x._lib.intrinsics import div_rn_f32, rsqrt_approx_ftz_f32
+from b12x._lib.intrinsics import (div_rn_f32, ld_global_nc_v2_u32, ld_global_v4_f32, pack_f32x2_to_bfloat2_rn,
+                                  rsqrt_approx_ftz_f32, st_global_v2_u32, st_global_v4_f32)
+from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from ._common import Operand, Scalar, compile_program
 from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from .pointwise import _add, _fma, _mul, _view
-from .vision_rms import VectorizedRms
 
 
 def residual_gate_coefficients(weight):
@@ -24,65 +25,111 @@ def residual_gate_coefficients(weight):
     return b, r
 
 
+#: CTAs a decode row's norm spreads over (``ErgoNorm``); measured on SM120, see
+#: benchmarks/bench_cuteafd_ergo_norm.py.
+NORM_CTAS = 4
+
+
 class ErgoNorm:
-    def __init__(self):
-        self.norm = VectorizedRms(8192)
+    """Ergo's F32 -> BF16 (pre) and BF16 -> F32 (post) RMS norm of [rows, 8192].
+
+    The reduction is ``VectorizedRms``'s (ATen's four-warp vec4 tree), bit for bit: thread
+    ``t`` of 128 owns columns ``512 b + 4 t .. + 3`` of the 16 blocks ``b`` and sums their
+    squares with one FMA each in that order, then SHFL.DOWN 16..1 and ``(w0 + w2) + (w1 + w3)``.
+    Loads and stores are 16-byte (F32) or 8-byte (BF16) vectors of those four columns.
+    ``ctas`` CTAs share a row: each recomputes the whole row's reduction (the row is 16 or
+    32 KiB, an L2 hit after the first CTA) and writes ``16 / ctas`` blocks, so a decode row
+    spreads its loads and stores over ``ctas`` SMs instead of one.
+    """
+
+    width = 8192
+    threads = 128
+
+    def __init__(self, ctas: int = 4, live_rows: bool = False):
+        if ctas not in (1, 2, 4, 8, 16):
+            raise ValueError("Ergo norm ctas must divide its 16 column blocks")
+        self.ctas = int(ctas)
+        self.live_rows = bool(live_rows)
+        self.blocks = self.width // (4 * self.threads)
+        self.own = self.blocks // self.ctas
 
     @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
-                 rows: Int32, stream: cuda.CUstream):
-        if rows > Int32(0):
-            self.norm(x, weight, out, rows, Float32(1e-12), stream)
-
-
-class _ErgoNormLive:
-    def __init__(self, width: int = 8192):
-        self.width = width
-
-    @cute.jit
-    def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
-                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+                 rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if rows > Int32(0):
             self.kernel(x, weight, out, rows, live_rows_ptr, Float32(1e-12)).launch(
-                grid=(rows, 1, 1), block=(128, 1, 1), stream=stream)
+                grid=(rows, self.ctas, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
+    def _load4(self, x: cute.Pointer, at: Int64):
+        if cutlass.const_expr(x.dtype.width == 32):
+            return ld_global_v4_f32(Int64(x.toint()) + at * Int64(4))
+        w0, w1 = ld_global_nc_v2_u32(Int64(x.toint()) + at * Int64(2))
+        return _bf16_lo(w0), _bf16_hi(w0), _bf16_lo(w1), _bf16_hi(w1)
 
     @cute.kernel
-    def kernel(self, x: cute.Pointer, gamma: cute.Pointer, out: cute.Pointer,
-               rows: Int32, live_rows_ptr: cute.Pointer, epsilon: Float32):
+    def kernel(self, x: cute.Pointer, gamma: cute.Pointer, out: cute.Pointer, rows: Int32,
+               live_rows_ptr: cute.Pointer | None, epsilon: Float32):
         row = Int64(cute.arch.block_idx()[0])
-        if Int32(row) >= load_live_rows(rows, live_rows_ptr):
-            exit_thread()
-        x, gamma, out = _view(x), _view(gamma), _view(out)
+        part = Int32(cute.arch.block_idx()[1])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int32(row) >= load_live_rows(rows, live_rows_ptr):
+                exit_thread()
         tid = Int32(cute.arch.thread_idx()[0])
         lane, warp = tid % Int32(32), tid // Int32(32)
-        base = row * Int64(self.width)
+        base = row * Int64(self.width) + Int64(tid * Int32(4))
+        values = cute.make_rmem_tensor((self.blocks * 4,), Float32)
+        for block in cutlass.range_constexpr(self.blocks):
+            v0, v1, v2, v3 = self._load4(x, base + Int64(block * 512))
+            values[4 * block + 0] = v0
+            values[4 * block + 1] = v1
+            values[4 * block + 2] = v2
+            values[4 * block + 3] = v3
         squares = Float32(0.0)
-        for block in cutlass.range_constexpr((self.width + 511) // 512):
-            for element in cutlass.range_constexpr(4):
-                col = tid * Int32(4) + Int32(block * 512 + element)
-                if col < Int32(self.width):
-                    value = Float32(x[base + Int64(col)])
-                    squares = _fma(value, value, squares)
+        for i in cutlass.range_constexpr(self.blocks * 4):
+            squares = _fma(values[i], values[i], squares)
         for step in cutlass.range_constexpr(5):
             squares = _add(squares, Float32(cute.arch.shuffle_sync_down(squares, offset=16 >> step)))
         partial = cutlass.utils.SmemAllocator().allocate_tensor(Float32, cute.make_layout((4,)))
         if lane == Int32(0):
             partial[warp] = squares
         cute.arch.sync_threads()
-        if tid == Int32(0):
-            combined = _add(_add(Float32(partial[0]), Float32(partial[2])),
-                            _add(Float32(partial[1]), Float32(partial[3])))
-            variance = div_rn_f32(combined, Float32(self.width))
-            partial[0] = rsqrt_approx_ftz_f32(_add(variance, epsilon))
-        cute.arch.sync_threads()
-        inv = Float32(partial[0])
-        for block in cutlass.range_constexpr((self.width + 511) // 512):
-            for element in cutlass.range_constexpr(4):
-                col = tid * Int32(4) + Int32(block * 512 + element)
-                if col < Int32(self.width):
-                    out[base + Int64(col)] = _mul(
-                        Float32(gamma[col]), _mul(inv, Float32(x[base + Int64(col)]))
-                    ).to(out.element_type)
+        combined = _add(_add(Float32(partial[0]), Float32(partial[2])),
+                        _add(Float32(partial[1]), Float32(partial[3])))
+        inv = rsqrt_approx_ftz_f32(_add(div_rn_f32(combined, Float32(self.width)), epsilon))
+        g = Int64(gamma.toint()) + Int64(tid * Int32(4)) * Int64(4)
+        o = Int64(out.toint())
+        for j in cutlass.range_constexpr(self.own):
+            block = part * Int32(self.own) + Int32(j)
+            at = Int64(block) * Int64(512)
+            if cutlass.const_expr(self.ctas == 1):
+                v0, v1, v2, v3 = (values[4 * j + 0], values[4 * j + 1], values[4 * j + 2], values[4 * j + 3])
+            else:
+                # Another CTA's block of the same row: the same values, an L1/L2 hit.
+                v0, v1, v2, v3 = self._load4(x, base + at)
+            s0, s1, s2, s3 = ld_global_v4_f32(g + at * Int64(4))
+            y0 = _mul(s0, _mul(inv, v0))
+            y1 = _mul(s1, _mul(inv, v1))
+            y2 = _mul(s2, _mul(inv, v2))
+            y3 = _mul(s3, _mul(inv, v3))
+            dst = base + at
+            if cutlass.const_expr(out.dtype.width == 32):
+                st_global_v4_f32(o + dst * Int64(4), y0, y1, y2, y3)
+            else:
+                st_global_v2_u32(o + dst * Int64(2), pack_f32x2_to_bfloat2_rn(y0, y1),
+                                 pack_f32x2_to_bfloat2_rn(y2, y3))
+
+
+class _ErgoNormLive:
+    """``ErgoNorm`` with a trailing ``live_rows_ptr``: rows at or above ``*live_rows_ptr`` exit."""
+
+    def __init__(self, ctas: int = 4):
+        self.norm = ErgoNorm(ctas, live_rows=True)
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.norm(x, weight, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 def compile_ergo_norm_aot(*, op, live_rows: bool = False):
@@ -92,11 +139,11 @@ def compile_ergo_norm_aot(*, op, live_rows: bool = False):
     if op not in ("pre", "post"):
         raise ValueError("Ergo norm must be pre (F32 to BF16) or post (BF16 to F32)")
     src, dst = (torch.float32, torch.bfloat16) if op == "pre" else (torch.bfloat16, torch.float32)
-    launch = _ErgoNormLive(8192) if live_rows else ErgoNorm()
+    launch = _ErgoNormLive(NORM_CTAS) if live_rows else ErgoNorm(NORM_CTAS)
     return compile_program(launch, name=f"ergo_norm_{op}", operands=with_live_rows((
         Operand("x", src, "[rows,8192]"), Operand("weight", torch.float32, "[8192]"),
         Operand("out", dst, "[rows,8192]", "out")), live_rows), scalars=(Scalar("rows"),),
-        key=(8192, op) + (("live_rows",) if live_rows else ()),
+        key=(8192, op, "ctas", NORM_CTAS) + (("live_rows",) if live_rows else ()),
         geometry=dict(width=8192, epsilon=1e-12, reduction="aten_4warp_vec4_fma_down_shared",
                       **({"live_rows": True} if live_rows else {})))
 
