@@ -164,13 +164,52 @@ def test_dynamic_attention_segments_isolate_images_and_skip_padding(lengths):
         assert (one.float().transpose(0, 1) - ref).abs().max().item() < 2e-2, (start, n)
 
 
-def test_segmented_attention_keeps_single_segment_key():
-    # Both rejections happen before compilation, so this runs on a CPU host.
+def _single_segment_exports(destination):
+    """Runs in the spawned sm120 offline compiler: compile keys and exports."""
+    from b12x.integration.cuteafd import exportable_compilation
+    from b12x.integration.cuteafd import vision_dynamic_attention as module
+
+    keys = []
+    original = module.compile_program
+
+    def traced(launch, **kwargs):
+        keys.append(kwargs["key"])
+        return original(launch, **kwargs)
+
+    module.compile_program = traced
+    try:
+        geometries = []
+        for name, segments in (("default", None), ("explicit", 1)):
+            extra = {} if segments is None else {"segments": segments}
+            with exportable_compilation():
+                program = module.compile_dynamic_vision_attention_aot(heads=16, dim=96, **extra)
+            geometries.append((dict(program.geometry), program.abi))
+            directory = destination / name
+            directory.mkdir()
+            program.export_to_c(str(directory), "vision", "vision")
+    finally:
+        module.compile_program = original
+    return keys, geometries, torch.cuda.is_initialized()
+
+
+def test_segmented_attention_keeps_single_segment_key(tmp_path):
     from b12x.integration.cuteafd.vision_dynamic_attention import compile_dynamic_vision_attention_aot
+    from tests._lib.offline_child import described_target_process
+
+    # Rejected before any compile: no target needed. 16x96 is the Hy4 geometry
+    # now (6a8ed140); 16x64 stays unsupported.
     with pytest.raises(ValueError, match="segments"):
         compile_dynamic_vision_attention_aot(heads=16, dim=72, segments=0)
     with pytest.raises(ValueError, match="segments"):
         compile_dynamic_vision_attention_aot(heads=16, dim=72, segments=65)
-    # 16x96 is the supported Hy4 geometry (6a8ed140); 16x64 stays unsupported.
     with pytest.raises(ValueError, match="dynamic vision attention requires"):
         compile_dynamic_vision_attention_aot(heads=16, dim=64)
+    with described_target_process("sm120") as offline:
+        keys, geometries, cuda_initialized = offline.submit(_single_segment_exports, tmp_path).result()
+    assert keys == [(16, 96), (16, 96)]
+    assert geometries[0] == geometries[1]
+    assert "segments" not in geometries[0][0]
+    assert not cuda_initialized
+    for suffix in ("o", "h"):
+        assert (tmp_path / "default" / f"vision.{suffix}").read_bytes() == \
+            (tmp_path / "explicit" / f"vision.{suffix}").read_bytes()

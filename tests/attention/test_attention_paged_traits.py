@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from b12x.attention.paged.planner import create_paged_plan
@@ -12,6 +13,30 @@ from b12x.attention.paged.traits import (
 
 from .test_attention_paged_planner import _make_inputs
 from tests.conftest import require_b12x
+
+
+@pytest.fixture(scope="module")
+def offline_sm120():
+    """A spawned offline compiler whose CUDA device is the synthetic sm120 target.
+
+    Trait selection reads only device attributes, so these tests need no GPU;
+    the offline target never reaches the pytest process.
+    """
+    from tests._lib.offline_child import described_target_process
+
+    with described_target_process("sm120") as pool:
+        yield pool
+
+
+def _offline_traits(**kwargs):
+    """Runs in the offline child: select traits for its (synthetic) CUDA device."""
+    import torch
+
+    from b12x.attention.paged.traits import select_paged_forward_traits
+
+    traits = select_paged_forward_traits(device="cuda", **kwargs)
+    assert not torch.cuda.is_initialized()
+    return traits
 
 
 def test_paged_decode_fp8_traits_match_flashinfer_shape_rules() -> None:
@@ -66,24 +91,23 @@ def test_paged_extend_fp8_traits_expand_kv_tile_without_duplicate_bf16_cache() -
     assert traits.shared_storage_bytes == 49152
 
 
-def test_paged_fp8_traits_use_more_kv_mmas_than_bf16_traits() -> None:
-    require_b12x()
-    fp8_traits = select_paged_forward_traits(
+def test_paged_fp8_traits_use_more_kv_mmas_than_bf16_traits(offline_sm120) -> None:
+    fp8_traits = offline_sm120.submit(
+        _offline_traits,
         cta_tile_q=32,
         head_dim_qk=256,
         head_dim_vo=256,
         q_dtype=torch.bfloat16,
         kv_dtype=torch.float8_e4m3fn,
-        device="cuda",
-    )
-    bf16_traits = select_paged_forward_traits(
+    ).result()
+    bf16_traits = offline_sm120.submit(
+        _offline_traits,
         cta_tile_q=64,
         head_dim_qk=256,
         head_dim_vo=256,
         q_dtype=torch.bfloat16,
         kv_dtype=torch.bfloat16,
-        device="cuda",
-    )
+    ).result()
 
     assert fp8_traits.num_mma_kv == 4
     assert bf16_traits.num_mma_kv == 1
@@ -241,16 +265,15 @@ def test_bf16_extend_can_force_narrow_tile(monkeypatch) -> None:
     assert traits.num_ctas_per_sm == 2
 
 
-def test_paged_bf16_decode_traits_cover_padded_sync_storage_for_128_vo() -> None:
-    require_b12x()
-    traits = select_paged_forward_traits(
+def test_paged_bf16_decode_traits_cover_padded_sync_storage_for_128_vo(offline_sm120) -> None:
+    traits = offline_sm120.submit(
+        _offline_traits,
         cta_tile_q=16,
         head_dim_qk=128,
         head_dim_vo=128,
         q_dtype=torch.bfloat16,
         kv_dtype=torch.bfloat16,
-        device="cuda",
-    )
+    ).result()
 
     padded_sync_bytes = (
         traits.num_warps_kv
@@ -262,16 +285,15 @@ def test_paged_bf16_decode_traits_cover_padded_sync_storage_for_128_vo() -> None
     assert traits.shared_storage_bytes >= padded_sync_bytes
 
 
-def test_paged_fp8_decode_traits_keep_minimax_head128_tile_within_page() -> None:
-    require_b12x()
-    traits = select_paged_forward_traits(
+def test_paged_fp8_decode_traits_keep_minimax_head128_tile_within_page(offline_sm120) -> None:
+    traits = offline_sm120.submit(
+        _offline_traits,
         cta_tile_q=16,
         head_dim_qk=128,
         head_dim_vo=128,
         q_dtype=torch.bfloat16,
         kv_dtype=torch.float8_e4m3fn,
-        device="cuda",
-    )
+    ).result()
 
     assert traits.num_mma_kv == 1
     assert traits.cta_tile_kv == 64

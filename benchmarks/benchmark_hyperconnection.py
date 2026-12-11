@@ -3,6 +3,9 @@
 
 The measured path contains only public ``b12x.norm.hyperconnection`` entry
 points.  PyTorch expressions are correctness oracles and are never timed.
+Each operation is one declared plan, prepared with its default configuration
+before any timing; grouped RMSNorm, scaled SiLU and gate mean bind their plans
+to one shared set of capacity outputs.
 Projection GEMMs are outside the HyperConnection API, so the full-chain case
 uses precomputed projection outputs while preserving the dependency from
 grouped RMSNorm into gate reduction.
@@ -11,7 +14,7 @@ grouped RMSNorm into gate reduction.
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 import os
 import pathlib
@@ -19,7 +22,7 @@ import shlex
 import statistics
 import subprocess
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -27,6 +30,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import torch
 
 from b12x.norm import hyperconnection as hc
+from b12x.norm.hyperconnection import _impl
+from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
 from benchmarks.common import (
     bench_cuda_graph,
     bench_gpu_ms,
@@ -53,6 +58,17 @@ OPERATORS = (
     "full_chain",
 )
 MODES = ("eager", "graph")
+
+# One declaration per public operation; normalization epsilon is part of the
+# prepared invocation, so the measured eps must match it.
+DECLARATIONS = {
+    "grouped_rmsnorm": {"operation": "grouped_rmsnorm", "eps": EPS},
+    "scaled_silu": {"operation": "scaled_silu"},
+    "gate_mean": {"operation": "gate_mean"},
+    "combine": {"operation": "combine"},
+    "combine_norm": {"operation": "combine_norm", "eps": EPS},
+}
+BOUND_OPERATIONS = ("grouped_rmsnorm", "scaled_silu", "gate_mean")
 
 _OUTPUT_NAMES = {
     "grouped_rmsnorm": ("normalized",),
@@ -100,8 +116,8 @@ class Profile:
 @dataclass
 class _Case:
     profile: Profile
-    plan: hc.Plan
-    binding: hc.Binding
+    plans: Mapping[str, hc.Plan]
+    outputs: Mapping[str, torch.Tensor]
     state: torch.Tensor
     norm_weight: torch.Tensor
     projected_down: torch.Tensor
@@ -109,6 +125,7 @@ class _Case:
     gate_logits: torch.Tensor
     block_output: torch.Tensor
     injection_logits: torch.Tensor
+    bindings: Mapping[str, hc.Binding] = field(default_factory=dict)
 
     def launch(self, operator: str) -> tuple[torch.Tensor, ...]:
         if operator == "grouped_rmsnorm":
@@ -117,17 +134,21 @@ class _Case:
                     self.state,
                     self.norm_weight,
                     eps=EPS,
-                    binding=self.binding,
+                    binding=self.bindings["grouped_rmsnorm"],
                 ),
             )
         if operator == "scaled_silu":
-            return (hc.run_scaled_silu(self.projected_down, binding=self.binding),)
+            return (
+                hc.run_scaled_silu(
+                    self.projected_down, binding=self.bindings["scaled_silu"]
+                ),
+            )
         if operator == "gate_mean":
             return (
                 hc.run_gate_mean(
                     self.normalized_for_gate,
                     self.gate_logits,
-                    binding=self.binding,
+                    binding=self.bindings["gate_mean"],
                 ),
             )
         if operator == "combine":
@@ -136,7 +157,7 @@ class _Case:
                     self.state,
                     self.block_output,
                     self.injection_logits,
-                    plan=self.plan,
+                    plan=self.plans["combine"],
                 ),
             )
         if operator == "combine_norm":
@@ -146,23 +167,23 @@ class _Case:
                 self.injection_logits,
                 self.norm_weight,
                 eps=EPS,
-                plan=self.plan,
+                plan=self.plans["combine_norm"],
             )
         if operator == "full_chain":
             normalized = hc.run_grouped_rmsnorm(
                 self.state,
                 self.norm_weight,
                 eps=EPS,
-                binding=self.binding,
+                binding=self.bindings["grouped_rmsnorm"],
             )
             bottleneck = hc.run_scaled_silu(
                 self.projected_down,
-                binding=self.binding,
+                binding=self.bindings["scaled_silu"],
             )
             block_input = hc.run_gate_mean(
                 normalized,
                 self.gate_logits,
-                binding=self.binding,
+                binding=self.bindings["gate_mean"],
             )
             combined, next_normalized = hc.run_combine_norm(
                 self.state,
@@ -170,7 +191,7 @@ class _Case:
                 self.injection_logits,
                 self.norm_weight,
                 eps=EPS,
-                plan=self.plan,
+                plan=self.plans["combine_norm"],
             )
             return (
                 normalized,
@@ -259,47 +280,104 @@ class _Case:
         raise ValueError(f"unknown operator {operator!r}")
 
 
-def build_plan_binding(
+def declare_plans(
     *,
     device: torch.device | str,
     tokens: int,
-    policy=None,
-) -> tuple[hc.Plan, hc.Binding]:
-    """Build the public Caps -> plan -> bind lifecycle for one profile."""
+) -> dict[str, hc.Plan]:
+    """Declare one plan per public operation for one profile (no device work)."""
     profile = Profile(tokens=tokens)
-    device = torch.device(device)
+    caps = hc.Caps(
+        device=torch.device(device),
+        max_tokens=profile.tokens,
+        hidden_size=profile.hidden_size,
+        streams=profile.streams,
+        lowrank=profile.lowrank,
+        dtype=DTYPE,
+    )
+    return {
+        name: hc.plan(caps, invocation=FrozenMapping(invocation))
+        for name, invocation in DECLARATIONS.items()
+    }
+
+
+def allocate_outputs(
+    *,
+    device: torch.device | str,
+    tokens: int,
+) -> dict[str, torch.Tensor]:
+    """Caller-owned capacity outputs shared by the bound operations."""
+    profile = Profile(tokens=tokens)
     width = profile.streams * profile.hidden_size
-    plan = hc.plan(
-        hc.Caps(
-            device=device,
-            max_tokens=profile.tokens,
-            hidden_size=profile.hidden_size,
-            streams=profile.streams,
-            lowrank=profile.lowrank,
-            dtype=DTYPE,
+    return {
+        "normalized": torch.empty((profile.tokens, width), dtype=DTYPE, device=device),
+        "bottleneck": torch.empty(
+            (profile.tokens, profile.lowrank), dtype=DTYPE, device=device
         ),
-        policy=policy,
+        "block_input": torch.empty(
+            (profile.tokens, profile.hidden_size), dtype=DTYPE, device=device
+        ),
+    }
+
+
+def bind_plans(
+    plans: Mapping[str, hc.Plan],
+    outputs: Mapping[str, torch.Tensor],
+    *,
+    tokens: int,
+) -> dict[str, hc.Binding]:
+    """Bind each prepared output-producing plan to the shared capacity outputs."""
+    return {
+        name: hc.bind(plans[name], tokens=tokens, **outputs)
+        for name in BOUND_OPERATIONS
+    }
+
+
+def _prime_calls(case: "_Case") -> dict[str, Callable[[object], PreparedCall]]:
+    """Run each prepared state once on the profile's own inputs and outputs."""
+    outputs = case.outputs
+    return {
+        "grouped_rmsnorm": lambda state: PreparedCall(
+            run=lambda: _impl.run_grouped_rmsnorm_impl(
+                case.state, case.norm_weight, eps=EPS, plan=state,
+                out=outputs["normalized"],
+            )
+        ),
+        "scaled_silu": lambda state: PreparedCall(
+            run=lambda: _impl.run_scaled_silu_impl(
+                case.projected_down, plan=state, out=outputs["bottleneck"],
+            )
+        ),
+        "gate_mean": lambda state: PreparedCall(
+            run=lambda: _impl.run_gate_mean_impl(
+                case.normalized_for_gate, case.gate_logits, plan=state,
+                out=outputs["block_input"],
+            )
+        ),
+        "combine": lambda state: PreparedCall(
+            run=lambda: _impl.run_combine_impl(
+                case.state, case.block_output, case.injection_logits, plan=state,
+            )
+        ),
+        "combine_norm": lambda state: PreparedCall(
+            run=lambda: _impl.run_combine_norm_impl(
+                case.state, case.block_output, case.injection_logits,
+                case.norm_weight, eps=EPS, plan=state,
+            )
+        ),
+    }
+
+
+def prepare_case(case: "_Case", session: PreparationSession) -> None:
+    """Prepare every plan of the case, then bind the output-producing ones."""
+    primes = _prime_calls(case)
+    session.prepare(
+        tuple(
+            plan.request(name=f"hyperconnection.{name}", prepare_call=primes[name])
+            for name, plan in case.plans.items()
+        )
     )
-    binding = hc.bind(
-        plan,
-        tokens=profile.tokens,
-        normalized=torch.empty(
-            (profile.tokens, width),
-            dtype=DTYPE,
-            device=device,
-        ),
-        bottleneck=torch.empty(
-            (profile.tokens, profile.lowrank),
-            dtype=DTYPE,
-            device=device,
-        ),
-        block_input=torch.empty(
-            (profile.tokens, profile.hidden_size),
-            dtype=DTYPE,
-            device=device,
-        ),
-    )
-    return plan, binding
+    case.bindings = bind_plans(case.plans, case.outputs, tokens=case.profile.tokens)
 
 
 def parse_name_filter(
@@ -392,20 +470,14 @@ def _make_case(
     *,
     seed: int,
     device: torch.device,
-    policy=None,
 ) -> _Case:
     generator = torch.Generator(device=device)
     generator.manual_seed(seed)
     width = profile.streams * profile.hidden_size
-    plan, binding = build_plan_binding(
-        device=device,
-        tokens=profile.tokens,
-        policy=policy,
-    )
     return _Case(
         profile=profile,
-        plan=plan,
-        binding=binding,
+        plans=declare_plans(device=device, tokens=profile.tokens),
+        outputs=allocate_outputs(device=device, tokens=profile.tokens),
         state=_randn_bf16(
             (profile.tokens, width),
             generator=generator,
@@ -715,6 +787,7 @@ def main(argv: Iterable[str] | None = None) -> None:
             "torch_cuda_version": torch.version.cuda,
             "runtime_requirements": list(hc.META.requires),
             "timed_path": "b12x.norm.hyperconnection public runtime API",
+            "preparation": "one plan per operation, default configuration (autotune off)",
             "fallback_path": "none",
             "reference_timed": False,
             "profiles": [asdict(Profile(token)) for token in tokens],
@@ -728,15 +801,19 @@ def main(argv: Iterable[str] | None = None) -> None:
         }
     )
 
-    with torch.inference_mode():
-        for profile_index, token_count in enumerate(tokens):
-            profile = Profile(token_count)
-            case_seed = args.seed + profile_index * 1009
+    for profile_index, token_count in enumerate(tokens):
+        profile = Profile(token_count)
+        case_seed = args.seed + profile_index * 1009
+        with (
+            PreparationSession(device=device, autotune=False, compile_workers=0) as session,
+            torch.inference_mode(),
+        ):
             case = _make_case(
                 profile,
                 seed=case_seed,
                 device=device,
             )
+            prepare_case(case, session)
             for operator in operators:
                 eager_correctness = _correctness_gate(case, operator)
                 for mode in modes:

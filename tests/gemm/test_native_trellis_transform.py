@@ -70,8 +70,8 @@ def test_companion_bit_exact_rows_graph(dtype, features, output_dtype):
             assert torch.equal(output[:64].view(torch.int16), expected_out[:64].view(torch.int16))
 
 
-def test_ingress_f16_default_export_unchanged(tmp_path):
-    require_b12x()
+def _export_ingress_programs(destination):
+    """Runs in the spawned sm120 offline compiler; writes one export per program."""
     from b12x.integration.cuteafd import exportable_compilation
     from b12x.integration.cuteafd import trellis_transform as module
     from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
@@ -87,9 +87,17 @@ def test_ingress_f16_default_export_unchanged(tmp_path):
         default = module.compile_trellis_input_aot(features=7168)
         explicit = module.compile_trellis_input_aot(features=7168, output_dtype="f16")
     for name, program in (("legacy", legacy), ("default", default), ("explicit", explicit)):
-        directory = tmp_path/name
+        directory = destination/name
         directory.mkdir()
         program.export_to_c(str(directory), "ingress", "ingress")
+    return torch.cuda.is_initialized()
+
+
+def test_ingress_f16_default_export_unchanged(tmp_path):
+    from tests._lib.offline_child import described_target_process
+    # The export compiles for the synthetic sm120 target in a spawned process.
+    with described_target_process("sm120") as offline:
+        assert not offline.submit(_export_ingress_programs, tmp_path).result()
     for suffix in ("o", "h"):
         expected = (tmp_path/"legacy"/f"ingress.{suffix}").read_bytes()
         assert (tmp_path/"default"/f"ingress.{suffix}").read_bytes() == expected
