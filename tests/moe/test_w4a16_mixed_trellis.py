@@ -77,7 +77,7 @@ def test_projection_tier_rate_family_validation() -> None:
 @pytest.mark.parametrize("activations,warp_specialized,codebook,message", [
     ("fp8", True, "mcg", "unsupported EXL3 activations"),
     ("a8", False, "mcg", "requires the warp-specialized"),
-    ("a8", True, "sqg_e4m3", "requires the MCG codebook"),
+    ("a8", True, "sqg_e4m3", "requires MCG, MUL1, or FITQ"),
 ])
 def test_mixed_a8_rejects_unsupported_plans_before_cuda(
     activations, warp_specialized, codebook, message,
@@ -401,8 +401,17 @@ def test_mixed_kernel_tracks_shared_moe_body_contract(
     ]
     assert len(calls) == 1
 
-    driver_parameters = inspect.signature(W4A16FusedMoeKernel._moe_body).parameters
-    assert len(calls[0].args) + len(calls[0].keywords) == len(driver_parameters) - 1
+    # The call must bind to the driver signature: every required parameter is
+    # passed, nothing extra or unknown. Defaulted hooks the mixed kernels do not
+    # use (span_count_smem_off, reverse_tail_wave, activation_hook) may be left out.
+    driver_signature = inspect.signature(W4A16FusedMoeKernel._moe_body)
+    assert not any(isinstance(arg, ast.Starred) for arg in calls[0].args)
+    assert all(keyword.arg is not None for keyword in calls[0].keywords)
+    driver_signature.bind(
+        None,
+        *calls[0].args,
+        **{keyword.arg: keyword.value for keyword in calls[0].keywords},
+    )
     assert [ast.unparse(arg) for arg in calls[0].args[-12:]] == [
         "descriptor_map",
         "trellis_lut_addr",
@@ -434,9 +443,22 @@ def test_mixed_runtime_tracks_topk_sum_contract() -> None:
     ]
     assert len(calls) == 1
 
-    sum_parameters = inspect.signature(W4A16TopKSumKernel.__call__).parameters
-    assert len(calls[0].args) + len(calls[0].keywords) == len(sum_parameters) - 1
-    assert [ast.unparse(arg) for arg in calls[0].args[-4:]] == [
+    # The fixed arguments bind to the plain top-k sum. The one starred tail
+    # carries FITQ WS A8's runtime accum_shift, which only FitqTopKSumA8Kernel
+    # takes, as one trailing parameter after the plain ABI.
+    from b12x.moe._shared.kernels.w4a16.fitq_ws_a8 import FitqTopKSumA8Kernel
+
+    *fixed, extra = calls[0].args
+    assert not calls[0].keywords
+    assert not any(isinstance(arg, ast.Starred) for arg in fixed)
+    assert ast.unparse(extra) == "*topk_sum_extra_args"
+    sum_parameters = list(inspect.signature(W4A16TopKSumKernel.__call__).parameters)
+    assert len(fixed) == len(sum_parameters) - 1
+    assert list(inspect.signature(FitqTopKSumA8Kernel.__call__).parameters) == [
+        *sum_parameters,
+        "accum_shift",
+    ]
+    assert [ast.unparse(arg) for arg in fixed[-4:]] == [
         "Int32(launch.topk_sum.num_experts)",
         "Int32(launch.topk_sum.route_num_experts)",
         "m",

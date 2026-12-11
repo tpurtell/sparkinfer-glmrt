@@ -2714,13 +2714,15 @@ def compile_mixed_trellis(
         )
     if activations == "a8" and trellis_codebook not in (MCG, MUL1, FITQ):
         raise ValueError("EXL3 A8 INT8 weight conversion requires MCG, MUL1, or FITQ")
-    # 192-wide and unequal FC1/FC2 N tiles exist only in the warp-specialized
-    # kernel; its cooperative sub-kernels (decode helpers, activation) keep 128.
+    # 192-wide N tiles exist only in the warp-specialized kernel. It also runs
+    # unequal FC1/FC2 N tiles itself; its cooperative sub-kernels (decode
+    # helpers, activation) keep 128. The cooperative kernel has run unequal FC1
+    # and FC2 N tiles natively since 08e15b4e, so those pass through unchanged.
     raw_fc1_tile_n, raw_fc2_tile_n = fc1_tile_n, fc2_tile_n
     ws_tile_n = None
-    if fc1_tile_n != fc2_tile_n or 192 in (fc1_tile_n, fc2_tile_n):
-        if not warp_specialized:
-            raise ValueError("192-wide or unequal N tiles require the warp-specialized kernel")
+    if 192 in (fc1_tile_n, fc2_tile_n) and not warp_specialized:
+        raise ValueError("192-wide N tiles require the warp-specialized kernel")
+    if warp_specialized and (fc1_tile_n != fc2_tile_n or 192 in (fc1_tile_n, fc2_tile_n)):
         ws_tile_n = (fc1_tile_n, fc2_tile_n)
         fc1_tile_n = fc2_tile_n = 128
     direct_topk_routes = bool(direct_topk_routes)

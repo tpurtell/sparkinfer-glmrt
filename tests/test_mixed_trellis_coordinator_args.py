@@ -705,9 +705,12 @@ def test_f32_oracle_projection_descriptors_scales_rotations_and_clamp(family, ti
     actual = scope["coordinator_f32_oracle"]((*tiers, mapping, descriptors.flatten(), rotations),
                                             source, ids, weights, family)
     assert set(decoded_bits) == set(tier_bits)
-    # Independent scalar-route math with a parity-constructed normalized H128.
-    h = torch.tensor([[(-1.0) ** ((i & j).bit_count()) for j in range(128)] for i in range(128)]) / 128 ** 0.5
-    expected = torch.zeros_like(actual)
+    # Independent scalar-route math with a parity-constructed normalized H128,
+    # in float64 so the reference carries no F32 rounding of its own.
+    f64 = torch.float64
+    h = torch.tensor([[(-1.0) ** ((i & j).bit_count()) for j in range(128)] for i in range(128)],
+                     dtype=f64) / 128 ** 0.5
+    expected = torch.zeros(actual.shape, dtype=f64)
     clamped = False
     for row in range(4):
         for slot in range(2):
@@ -721,18 +724,25 @@ def test_f32_oracle_projection_descriptors_scales_rotations_and_clamp(family, ti
                 offset = (local + ([2, 1][tier] if projection == 1 else 0)) * words
                 payload = t.w13[offset:offset + words] if projection < 2 else t.w2[local * words:(local + 1) * words]
                 scale = t.w13_global_scale[local] if projection < 2 else t.w2_global_scale[local]
-                matrices.append(native_decode(payload, 128, 128, t.trellis_bits) * scale)
-            scales = rotations.intermediate[combined].split(128)
-            gate = (((source[row] * rotations.gate_suh[combined]) @ h) @ matrices[0]) @ h * scales[0]
-            up = (((source[row] * rotations.up_suh[combined]) @ h) @ matrices[1]) @ h * scales[1]
+                matrices.append(native_decode(payload, 128, 128, t.trellis_bits).to(f64) * scale.to(f64))
+            scales = rotations.intermediate[combined].to(f64).split(128)
+            x = source[row].to(f64)
+            gate = (((x * rotations.gate_suh[combined].to(f64)) @ h) @ matrices[0]) @ h * scales[0]
+            up = (((x * rotations.up_suh[combined].to(f64)) @ h) @ matrices[1]) @ h * scales[1]
             active = gate * torch.sigmoid(gate)
             if family == "step5":
                 clamped |= bool((active > 7).any() or (up.abs() > 7).any())
                 active, up = active.clamp(max=7), up.clamp(-7, 7)
-            down = ((((active * up * scales[2]) @ h) @ matrices[2]) @ h) * rotations.down_svh[combined]
-            expected[row] += down * weights[row, slot]
+            down = ((((active * up * scales[2]) @ h) @ matrices[2]) @ h) * rotations.down_svh[combined].to(f64)
+            expected[row] += down * weights[row, slot].to(f64)
     assert family != "step5" or clamped
-    torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.0001)
+    # The oracle is F32. Its rounding scales with the output magnitude, which
+    # reaches ~1.6e5 for the unclamped ML4 arm (F32 error vs float64 ~0.1 there),
+    # and its GEMM order differs by BLAS backend (x86 vs aarch64). Bound the error
+    # relative to the largest output: ~80 F32 ulps of it, far below any wiring
+    # mistake (wrong tier, scale, rotation or clamp moves outputs by O(max)).
+    torch.testing.assert_close(actual.to(f64), expected, rtol=0.0,
+                               atol=1.0e-5 * float(expected.abs().max()))
 
 
 @pytest.mark.parametrize("defect", [None, "rows", "graph", "determinism", "oracle"])
