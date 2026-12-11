@@ -347,6 +347,9 @@ def test_main_prints_no_stdout_on_failure(monkeypatch, capsys) -> None:
         raise benchmark_mla.BenchmarkFailure(case, "synthetic failure")
 
     monkeypatch.setattr(benchmark_mla, "collect_case_reports", fake_collect_case_reports)
+    # Output buffering is host logic; the faked reports need no device.
+    monkeypatch.setattr(benchmark_mla, "require_sm120", lambda: torch.device("cpu"))
+    monkeypatch.setattr(benchmark_mla, "resolve_l2_flush_bytes", lambda hint: 1 << 20)
 
     rc = benchmark_mla.main([])
 
@@ -376,6 +379,9 @@ def test_main_prints_buffered_case_lines_and_summary(monkeypatch, capsys) -> Non
         return [report]
 
     monkeypatch.setattr(benchmark_mla, "collect_case_reports", fake_collect_case_reports)
+    # Output buffering is host logic; the faked reports need no device.
+    monkeypatch.setattr(benchmark_mla, "require_sm120", lambda: torch.device("cpu"))
+    monkeypatch.setattr(benchmark_mla, "resolve_l2_flush_bytes", lambda hint: 1 << 20)
 
     rc = benchmark_mla.main([])
 
