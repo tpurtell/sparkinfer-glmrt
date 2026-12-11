@@ -61,6 +61,7 @@ from .ergo_mxfp4 import (
     CHUNK_ROWS,
     EXPERTS,
     HIDDEN,
+    PARTIAL_FORMATS,
     TILE_ROWS,
     TOPK,
     ErgoMxfp4Partials,
@@ -589,9 +590,9 @@ def compile_ergo_mxfp4_a8_partials_aot(*, slice_width, input_format, format, max
         raise ValueError("Ergo A8 intermediate slice must be whole K32 blocks in 64..4096")
     if not 1 <= max_rows <= 4096 or input_format not in ("bf16", "fp8"):
         raise ValueError("Ergo A8 partials require capacity 1..4096 and BF16 or FP8 K32 input")
-    if format not in ("bf16", "nvfp4", "fp8"):
+    if format not in PARTIAL_FORMATS:
         # The A4 tiled epilogue it reuses stores each tile as it finishes, before the row maximum is known.
-        raise ValueError(f"Ergo A8 partials write bf16, nvfp4 or fp8 records, not {format}")
+        raise ValueError(f"Ergo A8 partials write bf16, nvfp4, fp8 or i8 records, not {format}")
     width = slice_width
     launch = (_ErgoMxfp4A8PartialsLive if live_rows else ErgoMxfp4A8Partials)(width, input_format, format, max_rows)
     record = HIDDEN if format == "bf16" else launch.writer.stride
