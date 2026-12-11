@@ -425,15 +425,16 @@ def test_fitq_mixed_trellis_ws_a8_accuracy_and_graph_replay(ws_dynamic, shape):
 
 
 @pytest.mark.parametrize(
-    ("ws_dynamic", "prerotate", "shape"),
+    ("ws_dynamic", "prerotate", "block_m", "shape"),
     [
-        (False, None, (256, 256, (64, 128, 64, 128))),
-        (True, None, (512, 512, (64, 256, 64, 256))),
-        (True, False, (512, 512, (64, 256, 64, 256))),   # in-tile INT8 producer
-        (True, None, (2048, 512, (64, 256, 64, 256))),   # qwen4moe widths
+        (False, None, 64, (256, 256, (64, 128, 64, 128))),
+        (True, None, 64, (512, 512, (64, 256, 64, 256))),
+        (True, False, 64, (512, 512, (64, 256, 64, 256))),   # in-tile INT8 producer
+        (True, None, 64, (2048, 512, (64, 256, 64, 256))),   # qwen4moe widths
+        (False, None, 32, (2048, 512, (64, 256, 64, 256))),  # qwen4moe m256 export (32-row blocks)
     ],
 )
-def test_fitq_syav_ws_a8_accuracy_zero_point_and_graph_replay(ws_dynamic, prerotate, shape):
+def test_fitq_syav_ws_a8_accuracy_zero_point_and_graph_replay(ws_dynamic, prerotate, block_m, shape):
     """FITQ SyAv (t2 + t3 tiers) WS A8: INT8 ``q - 128`` fragments plus the zero point
     ``421/256 * sum_b a_sc[b] * rowsum[b]``. The output matches the SyAv WS A16 kernel
     (bitwise equal to the oracle, above) within the t4/t6 A8 bounds, and every stored
@@ -442,7 +443,7 @@ def test_fitq_syav_ws_a8_accuracy_zero_point_and_graph_replay(ws_dynamic, prerot
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     hidden, intermediate, tile_config = shape
-    capacity, block_m, experts, top_k = 256, 64, 4, 2
+    capacity, experts, top_k = 256, 4, 2
     tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
         hidden, intermediate, tile_config, "silu", device, seed=629_100 + hidden + int(ws_dynamic),
         bits=(2, 3))

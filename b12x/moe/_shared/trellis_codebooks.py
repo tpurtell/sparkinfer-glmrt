@@ -32,7 +32,7 @@ CODEBOOKS: tuple[str, ...] = (MCG, MUL1, SQG_E4M3, SQG_FP16)
 FITQ = "fitq"
 # Mixed Trellis decode id of each FITQ width (the per-tier code).
 FITQ_CODES: dict[int, str] = {2: "fitq_t2", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6"}
-# The SyAv widths: cooperative decode only (no warp-specialized, A8 or K4-decode kernel).
+# The SyAv widths: cooperative and warp-specialized A16, fused WS A8 (no A8 retrofit or K4-decode kernel).
 FITQ_SYAV_WIDTHS = frozenset({2, 3})
 
 MCG_MULTIPLIER = 0xCBAC1FED
