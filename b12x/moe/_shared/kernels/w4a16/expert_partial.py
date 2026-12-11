@@ -341,10 +341,108 @@ def _quantize_quad_nvfp4(v0: Float32, v1: Float32, v2: Float32, v3: Float32):
     return packed16, code
 
 
+@dsl_user_op
+def _is_nonfinite_f32(x, *, loc=None, ip=None):
+    return Uint32(llvm.inline_asm(T.i32(),
+        [Float32(x).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b32 bits, exp; .reg .pred nf; "
+        "mov.b32 bits, $1; and.b32 exp, bits, 0x7F800000; "
+        "setp.eq.u32 nf, exp, 0x7F800000; selp.u32 $0, 1, 0, nf; }",
+        "=r,f", has_side_effects=False, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _is_nonfinite_f32_bits(bits, *, loc=None, ip=None):
+    return Uint32(llvm.inline_asm(T.i32(),
+        [Uint32(bits).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b32 exp; .reg .pred nf; "
+        "and.b32 exp, $1, 0x7F800000; "
+        "setp.eq.u32 nf, exp, 0x7F800000; selp.u32 $0, 1, 0, nf; }",
+        "=r,r", has_side_effects=False, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _is_nonfinite_f16_bits(bits, *, loc=None, ip=None):
+    return Uint32(llvm.inline_asm(T.i32(),
+        [Uint32(bits).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b32 exp; .reg .pred nf; "
+        "and.b32 exp, $1, 0x7C00; "
+        "setp.eq.u32 nf, exp, 0x7C00; selp.u32 $0, 1, 0, nf; }",
+        "=r,r", has_side_effects=False, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _is_nonfinite_bf16x2(packed, *, loc=None, ip=None):
+    return Uint32(llvm.inline_asm(T.i32(),
+        [Uint32(packed).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b32 e0, e1; .reg .pred p0, p1, nf; "
+        "and.b32 e0, $1, 0x7F80; and.b32 e1, $1, 0x7F800000; "
+        "setp.eq.u32 p0, e0, 0x7F80; setp.eq.u32 p1, e1, 0x7F800000; "
+        "or.pred nf, p0, p1; selp.u32 $0, 1, 0, nf; }",
+        "=r,r", has_side_effects=False, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _is_nonfinite_e4m3_code(code, *, loc=None, ip=None):
+    return Uint32(llvm.inline_asm(T.i32(),
+        [Uint32(code).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b32 mag; .reg .pred nf; "
+        "and.b32 mag, $1, 0x7F; setp.eq.u32 nf, mag, 0x7F; selp.u32 $0, 1, 0, nf; }",
+        "=r,r", has_side_effects=False, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _is_nonfinite_ue8m0_code(code, *, loc=None, ip=None):
+    return Uint32(llvm.inline_asm(T.i32(),
+        [Uint32(code).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b32 c; .reg .pred nf; "
+        "and.b32 c, $1, 0xFF; setp.eq.u32 nf, c, 0xFF; selp.u32 $0, 1, 0, nf; }",
+        "=r,r", has_side_effects=False, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _ballot_sync_nz(val, *, loc=None, ip=None):
+    return Uint32(llvm.inline_asm(T.i32(),
+        [Uint32(val).ir_value(loc=loc, ip=ip)],
+        "{ .reg .pred p; setp.ne.u32 p, $1, 0; vote.sync.ballot.b32 $0, p, 0xFFFFFFFF; }",
+        "=r,r", has_side_effects=False, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _atomic_or_global_u32(addr, val, *, loc=None, ip=None):
+    return Uint32(llvm.inline_asm(T.i32(),
+        [Int64(addr).ir_value(loc=loc, ip=ip), Uint32(val).ir_value(loc=loc, ip=ip)],
+        "atom.global.or.b32 $0, [$1], $2;",
+        "=r,l,r", has_side_effects=True, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+
+
 class ExpertPartial(PartialWriter):
-    def __init__(self, width, topk, format, rotated=True):
+    def __init__(self, width, topk, format, rotated=True, *, fc2_dtype="fp16", check_nonfinite=False):
         super().__init__(width, format)
+        fc2_dtype = str(fc2_dtype).strip().lower()
+        if fc2_dtype not in ("fp16", "bf16"):
+            raise ValueError(f"unsupported expert partial fc2_dtype {fc2_dtype!r}")
+        if fc2_dtype == "bf16" and not rotated:
+            raise ValueError("fc2_dtype='bf16' requires rotated=True")
+        if type(check_nonfinite) is not bool:
+            raise ValueError("check_nonfinite must be a bool")
+        if check_nonfinite and type(self) is ExpertPartial:
+            raise ValueError(
+                "ExpertPartial does not implement non-finite checking; "
+                "use ExpertPartialChecked(..., check_nonfinite=True) or "
+                "compile_expert_partial_aot(..., check_nonfinite=True)"
+            )
         self.topk, self.rotated = topk, rotated
+        self.fc2_dtype = fc2_dtype
+        self.check_nonfinite = check_nonfinite
         self.hadamard = W4A16TopKSumKernel(topk=topk, hidden_size=width,
             element_dtype="fp16", full_rotation=True, num_experts=1)
         # Sequential 1D CTA layout with 16-byte SMEM-staged global stores for every format.
@@ -722,11 +820,379 @@ class ExpertPartial(PartialWriter):
                     cute.arch.sync_threads()
 
 
-def compile_expert_partial_aot(*, width=4096, topk=8, format, rotated=True):
+class ExpertPartialChecked(ExpertPartial):
+    """Fail-closed variant of ``ExpertPartial`` with a 7th ``nonfinite_flag`` pointer.
+
+    Checks post-Hadamard/``down_svh`` values (before any quantizer sanitization) and
+    quantizer scales for NaN/Inf. Clean finite paths emit zero global atomic traffic;
+    only a warp observing a non-finite value sets ``*nonfinite_flag |= 1`` from lane 0.
+    """
+
+    def __init__(self, width, topk, format, rotated=True, *, fc2_dtype="fp16", check_nonfinite=True):
+        if check_nonfinite is not True:
+            raise ValueError("ExpertPartialChecked requires check_nonfinite=True")
+        super().__init__(
+            width,
+            topk,
+            format,
+            rotated=rotated,
+            fc2_dtype=fc2_dtype,
+            check_nonfinite=True,
+        )
+
+    @cute.jit
+    def __call__(self, fc2: cute.Pointer, svh: cute.Pointer, ids: cute.Pointer,
+                 expert_map: cute.Pointer, row_map: cute.Pointer, out: cute.Pointer,
+                 nonfinite_flag: cute.Pointer,
+                 region_rows: Int32, rows: Int32, local_experts: Int32, experts: Int32,
+                 stream: cuda.CUstream):
+        if region_rows > Int32(0) and region_rows <= Int32(self.max_region_rows):
+            if const_expr(self.format == "nvfp4r"):
+                self.row_kernel_checked(
+                    fc2, svh, ids, expert_map, row_map, out, nonfinite_flag,
+                    rows, local_experts, experts, self._row_storage(),
+                ).launch(grid=(region_rows * Int32(self.topk), 1, 1), block=(256, 1, 1), stream=stream)
+            else:
+                self.slab_kernel_checked(
+                    fc2, svh, ids, expert_map, row_map, out, nonfinite_flag,
+                    rows, local_experts, experts, self._slab_storage(),
+                ).launch(
+                    grid=(region_rows * Int32(self.topk * self.grid_z), 1, 1),
+                    block=(self.threads, 1, 1),
+                    stream=stream,
+                )
+
+    @cute.jit
+    def _stage_quad_checked(self, v0: Float32, v1: Float32, v2: Float32, v3: Float32,
+                            col: Int64, local_col: Int64, slab_idx: Int32,
+                            warp: Int32, lane: Int32,
+                            codes_smem: Int32, scales_smem: Int32, zps_smem: Int32):
+        # Check post-Hadamard / down_svh values BEFORE any quantizer sanitization
+        # (e.g. sanitize_f32_for_kv_quant in i8/i8r maps NaN->0 and clamps +-Inf).
+        nf = (
+            _is_nonfinite_f32(v0)
+            | _is_nonfinite_f32(v1)
+            | _is_nonfinite_f32(v2)
+            | _is_nonfinite_f32(v3)
+        )
+        if const_expr(self.format in INTEGER_FORMATS):
+            packed, bits, zero = _quantize_quad_i8(
+                v0, v1, v2, v3, Int32(col >> Int64(7)), lane, self.format == "i8r",
+            )
+            nf = nf | _is_nonfinite_f16_bits(bits)
+            st_shared_u32(codes_smem + Int32(local_col), packed)
+            bits_hi = Uint32(cute.arch.shuffle_sync_bfly(bits, offset=16))
+            zp_hi = Int32(cute.arch.shuffle_sync_bfly(zero, offset=16))
+            if lane == Int32(0):
+                widx = slab_idx * Int32(self.slab_warps) + warp
+                st_shared_u32(scales_smem + widx * Int32(4), bits | (bits_hi << Uint32(16)))
+                st_shared_u16(zps_smem + widx * Int32(2), Uint32(zero) | (Uint32(zp_hi) << Uint32(8)))
+        elif const_expr(self.format == "bf16"):
+            b0 = pack_f32x2_to_bfloat2_rn(v0, v1)
+            b1 = pack_f32x2_to_bfloat2_rn(v2, v3)
+            nf = nf | _is_nonfinite_bf16x2(b0) | _is_nonfinite_bf16x2(b1)
+            st_shared_v2_u32(codes_smem + Int32(local_col) * Int32(2), b0, b1)
+        elif const_expr(self.format == "fp8"):
+            packed, code = _quantize_quad_fp8(v0, v1, v2, v3)
+            nf = nf | _is_nonfinite_ue8m0_code(code)
+            st_shared_u32(codes_smem + Int32(local_col), packed)
+            if (lane & Int32(7)) == Int32(0):
+                st_shared_u8(scales_smem + Int32(local_col >> Int64(5)), Uint8(code))
+        else:  # nvfp4
+            packed16, code = _quantize_quad_nvfp4(v0, v1, v2, v3)
+            nf = nf | _is_nonfinite_e4m3_code(code)
+            st_shared_u16(codes_smem + Int32(local_col >> Int64(1)), packed16)
+            if (lane & Int32(3)) == Int32(0):
+                st_shared_u8(scales_smem + Int32(local_col >> Int64(4)), Uint8(code))
+        return nf
+
+    @cute.kernel
+    def slab_kernel_checked(self, fc2_ptr: cute.Pointer, svh_ptr: cute.Pointer, ids_ptr: cute.Pointer,
+                            expert_map_ptr: cute.Pointer, row_map_ptr: cute.Pointer, out_ptr: cute.Pointer,
+                            nonfinite_flag_ptr: cute.Pointer,
+                            rows: Int32, local_experts: Int32, experts: Int32,
+                            Storage: cutlass.Constexpr):
+        bid = Int64(cute.arch.block_idx()[0])
+        tile = bid % Int64(self.grid_z)
+        pair = bid // Int64(self.grid_z)
+        region = pair // Int64(self.topk)
+        route = pair % Int64(self.topk)
+        row_map = _view(row_map_ptr)
+        row = Int64(row_map[region])
+        if row >= Int64(0) and row < Int64(rows):
+            thread = Int32(cute.arch.thread_idx()[0])
+            warp = thread >> Int32(5)
+            lane = thread & Int32(31)
+
+            fc2_addr = Int64(fc2_ptr.toint())
+            out_addr = Int64(out_ptr.toint())
+            nonfinite_addr = Int64(nonfinite_flag_ptr.toint())
+            fc2 = _view(fc2_ptr)
+            svh = _view(svh_ptr)
+            expert = Int32(0)
+            if const_expr(self.rotated):
+                ids = _view(ids_ptr)
+                expert_map = _view(expert_map_ptr)
+                raw = Int32(ids[row * Int64(self.topk) + route])
+                expert = Int32(-1)
+                if raw >= Int32(0) and raw < experts:
+                    expert = Int32(expert_map[Int64(raw)])
+
+            storage = cutlass.memory.SmemAllocator().allocate(Storage)
+            codes_smem = shared_ptr_to_u32(storage.codes.data_ptr())
+            scales_smem = shared_ptr_to_u32(storage.scales.data_ptr())
+            zps_smem = shared_ptr_to_u32(storage.zps.data_ptr())
+
+            source_elem = (row * Int64(self.topk) + route) * Int64(self.width)
+            tile_col0 = tile * Int64(self.tile_cols)
+
+            nf = Uint32(0)
+            if const_expr((not self.rotated) and self.slabs_per_cta == 2):
+                lc0 = Int64(thread) * Int64(4)
+                lc1 = Int64(self.slab_cols) + Int64(thread) * Int64(4)
+                c0 = tile_col0 + lc0
+                c1 = tile_col0 + lc1
+                a0, a1, a2, a3 = self._load_quad(fc2_addr, fc2, svh, source_elem, expert, c0, lane, local_experts)
+                b0, b1, b2, b3 = self._load_quad(fc2_addr, fc2, svh, source_elem, expert, c1, lane, local_experts)
+                nf = nf | self._stage_quad_checked(a0, a1, a2, a3, c0, lc0, Int32(0), warp, lane, codes_smem, scales_smem, zps_smem)
+                nf = nf | self._stage_quad_checked(b0, b1, b2, b3, c1, lc1, Int32(1), warp, lane, codes_smem, scales_smem, zps_smem)
+            else:
+                for s in cutlass.range_constexpr(self.slabs_per_cta):
+                    lc = Int64(s * self.slab_cols) + Int64(thread) * Int64(4)
+                    col = tile_col0 + lc
+                    v0, v1, v2, v3 = self._load_quad(fc2_addr, fc2, svh, source_elem, expert, col, lane, local_experts)
+                    nf = nf | self._stage_quad_checked(v0, v1, v2, v3, col, lc, Int32(s), warp, lane, codes_smem, scales_smem, zps_smem)
+
+            fault_mask = _ballot_sync_nz(nf)
+            if lane == Int32(0) and fault_mask != Uint32(0):
+                _atomic_or_global_u32(nonfinite_addr, Uint32(1))
+
+            cute.arch.sync_threads()
+
+            dst_row = out_addr + pair * Int64(self.stride)
+            if const_expr(self.format == "bf16"):
+                code_v4s = (self.tile_cols * 2) // 16
+                if thread < Int32(code_v4s):
+                    off = thread * Int32(16)
+                    q0, q1, q2, q3 = ld_shared_v4_u32(codes_smem + off)
+                    st_global_v4_u32(dst_row + tile_col0 * Int64(2) + Int64(off), q0, q1, q2, q3)
+            elif const_expr(self.format in INTEGER_FORMATS):
+                code_v4s = self.tile_cols // 16
+                scale_v4s = (self.tile_cols // 32) // 16
+                zp_v4s = (self.tile_cols // 64) // 16
+                tile_group0 = tile * Int64(self.tile_cols // 64)
+                scale_base = dst_row + Int64(self.width) + tile_group0 * Int64(2)
+                zp_base = dst_row + Int64(self.width + self.width // 32) + tile_group0
+                if thread < Int32(code_v4s):
+                    off = thread * Int32(16)
+                    q0, q1, q2, q3 = ld_shared_v4_u32(codes_smem + off)
+                    st_global_v4_u32(dst_row + tile_col0 + Int64(off), q0, q1, q2, q3)
+                elif thread < Int32(code_v4s + scale_v4s):
+                    si = thread - Int32(code_v4s)
+                    sc0, sc1, sc2, sc3 = ld_shared_v4_u32(scales_smem + si * Int32(16))
+                    st_global_v4_u32(scale_base + Int64(si) * Int64(16), sc0, sc1, sc2, sc3)
+                elif thread < Int32(code_v4s + scale_v4s + zp_v4s):
+                    zi = thread - Int32(code_v4s + scale_v4s)
+                    z0, z1, z2, z3 = ld_shared_v4_u32(zps_smem + zi * Int32(16))
+                    st_global_v4_u32(zp_base + Int64(zi) * Int64(16), z0, z1, z2, z3)
+            elif const_expr(self.format == "fp8"):
+                code_v4s = self.tile_cols // 16
+                scale_v4s = (self.tile_cols // 32) // 16
+                scale_base = dst_row + Int64(self.width) + tile * Int64(self.tile_cols // 32)
+                if thread < Int32(code_v4s):
+                    off = thread * Int32(16)
+                    q0, q1, q2, q3 = ld_shared_v4_u32(codes_smem + off)
+                    st_global_v4_u32(dst_row + tile_col0 + Int64(off), q0, q1, q2, q3)
+                elif thread < Int32(code_v4s + scale_v4s):
+                    si = thread - Int32(code_v4s)
+                    sc0, sc1, sc2, sc3 = ld_shared_v4_u32(scales_smem + si * Int32(16))
+                    st_global_v4_u32(scale_base + Int64(si) * Int64(16), sc0, sc1, sc2, sc3)
+            else:  # nvfp4
+                code_v4s = (self.tile_cols // 2) // 16
+                scale_v4s = (self.tile_cols // 16) // 16
+                scale_base = dst_row + Int64(self.width // 2) + tile * Int64(self.tile_cols // 16)
+                if thread < Int32(code_v4s):
+                    off = thread * Int32(16)
+                    q0, q1, q2, q3 = ld_shared_v4_u32(codes_smem + off)
+                    st_global_v4_u32(dst_row + (tile_col0 >> Int64(1)) + Int64(off), q0, q1, q2, q3)
+                elif thread < Int32(code_v4s + scale_v4s):
+                    si = thread - Int32(code_v4s)
+                    sc0, sc1, sc2, sc3 = ld_shared_v4_u32(scales_smem + si * Int32(16))
+                    st_global_v4_u32(scale_base + Int64(si) * Int64(16), sc0, sc1, sc2, sc3)
+
+    @cute.kernel
+    def row_kernel_checked(self, fc2_ptr: cute.Pointer, svh_ptr: cute.Pointer, ids_ptr: cute.Pointer,
+                           expert_map_ptr: cute.Pointer, row_map_ptr: cute.Pointer, out_ptr: cute.Pointer,
+                           nonfinite_flag_ptr: cute.Pointer,
+                           rows: Int32, local_experts: Int32, experts: Int32,
+                           Storage: cutlass.Constexpr):
+        pair = Int64(cute.arch.block_idx()[0])
+        region = pair // Int64(self.topk)
+        route = pair % Int64(self.topk)
+        row_map = _view(row_map_ptr)
+        row = Int64(row_map[region])
+        if row >= Int64(0) and row < Int64(rows):
+            thread = Int32(cute.arch.thread_idx()[0])
+            warp = thread >> Int32(5)
+            lane = thread & Int32(31)
+            slabs = self.width // 1024
+
+            fc2_addr = Int64(fc2_ptr.toint())
+            out_addr = Int64(out_ptr.toint())
+            nonfinite_addr = Int64(nonfinite_flag_ptr.toint())
+            fc2 = _view(fc2_ptr)
+            svh = _view(svh_ptr)
+
+            storage = cutlass.memory.SmemAllocator().allocate(Storage)
+            maxima = storage.maxima.get_tensor(cute.make_layout((8,)))
+            codes_smem = shared_ptr_to_u32(storage.codes.data_ptr())
+            scales_smem = shared_ptr_to_u32(storage.scales.data_ptr())
+
+            source_elem = (row * Int64(self.topk) + route) * Int64(self.width)
+            expert = Int32(0)
+            if const_expr(self.rotated):
+                ids = _view(ids_ptr)
+                expert_map = _view(expert_map_ptr)
+                raw = Int32(ids[row * Int64(self.topk) + route])
+                expert = Int32(-1)
+                if raw >= Int32(0) and raw < experts:
+                    expert = Int32(expert_map[Int64(raw)])
+
+            values = cute.make_rmem_tensor((4 * slabs,), Float32)
+            amax = Float32(0.0)
+            nf = Uint32(0)
+            for i in cutlass.range_constexpr(slabs):
+                col = Int64(i * 1024) + Int64(thread) * Int64(4)
+                v0, v1, v2, v3 = self._load_quad(fc2_addr, fc2, svh, source_elem, expert, col, lane, local_experts)
+                nf = (
+                    nf
+                    | _is_nonfinite_f32(v0)
+                    | _is_nonfinite_f32(v1)
+                    | _is_nonfinite_f32(v2)
+                    | _is_nonfinite_f32(v3)
+                )
+                values[4 * i] = v0
+                values[4 * i + 1] = v1
+                values[4 * i + 2] = v2
+                values[4 * i + 3] = v3
+                amax = cutlass.max(amax, cute.math.abs(v0))
+                amax = cutlass.max(amax, cute.math.abs(v1))
+                amax = cutlass.max(amax, cute.math.abs(v2))
+                amax = cutlass.max(amax, cute.math.abs(v3))
+            for shift in cutlass.range_constexpr(5):
+                amax = cutlass.max(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << shift))
+            if lane == Int32(0):
+                maxima[warp] = amax
+            cute.arch.sync_threads()
+            for w in cutlass.range_constexpr(8):
+                amax = cutlass.max(amax, Float32(maxima[w]))
+            bits, inverse = row_scale(amax)
+            nf = (
+                nf
+                | _is_nonfinite_f32(amax)
+                | _is_nonfinite_f32_bits(bits)
+                | _is_nonfinite_f32(inverse)
+            )
+            dst_row = out_addr + pair * Int64(self.stride)
+            if thread == Int32(0):
+                st_global_v4_u32(
+                    dst_row + Int64(self.width // 2 + self.width // 16),
+                    bits, Uint32(0), Uint32(0), Uint32(0),
+                )
+            if const_expr(self.nvfp4r_full_smem):
+                for i in cutlass.range_constexpr(slabs):
+                    local_col = Int64(i * 1024) + Int64(thread) * Int64(4)
+                    s0 = values[4 * i] * inverse
+                    s1 = values[4 * i + 1] * inverse
+                    s2 = values[4 * i + 2] * inverse
+                    s3 = values[4 * i + 3] * inverse
+                    packed16, code = _quantize_quad_nvfp4(s0, s1, s2, s3)
+                    nf = (
+                        nf
+                        | _is_nonfinite_f32(s0)
+                        | _is_nonfinite_f32(s1)
+                        | _is_nonfinite_f32(s2)
+                        | _is_nonfinite_f32(s3)
+                        | _is_nonfinite_e4m3_code(code)
+                    )
+                    st_shared_u16(codes_smem + Int32(local_col >> Int64(1)), packed16)
+                    if (lane & Int32(3)) == Int32(0):
+                        st_shared_u8(scales_smem + Int32(local_col >> Int64(4)), Uint8(code))
+                cute.arch.sync_threads()
+                code_v4s = (self.width // 2) // 16
+                scale_v4s = (self.width // 16) // 16
+                if const_expr(code_v4s == 256):
+                    off = thread * Int32(16)
+                    q0, q1, q2, q3 = ld_shared_v4_u32(codes_smem + off)
+                    st_global_v4_u32(dst_row + Int64(off), q0, q1, q2, q3)
+                    if thread < Int32(scale_v4s):
+                        sc0, sc1, sc2, sc3 = ld_shared_v4_u32(scales_smem + thread * Int32(16))
+                        st_global_v4_u32(dst_row + Int64(self.width // 2) + Int64(thread) * Int64(16), sc0, sc1, sc2, sc3)
+                else:
+                    if thread < Int32(code_v4s):
+                        off = thread * Int32(16)
+                        q0, q1, q2, q3 = ld_shared_v4_u32(codes_smem + off)
+                        st_global_v4_u32(dst_row + Int64(off), q0, q1, q2, q3)
+                    elif thread < Int32(code_v4s + scale_v4s):
+                        si = thread - Int32(code_v4s)
+                        sc0, sc1, sc2, sc3 = ld_shared_v4_u32(scales_smem + si * Int32(16))
+                        st_global_v4_u32(dst_row + Int64(self.width // 2) + Int64(si) * Int64(16), sc0, sc1, sc2, sc3)
+            else:
+                for i in cutlass.range_constexpr(slabs):
+                    s0 = values[4 * i] * inverse
+                    s1 = values[4 * i + 1] * inverse
+                    s2 = values[4 * i + 2] * inverse
+                    s3 = values[4 * i + 3] * inverse
+                    packed16, code = _quantize_quad_nvfp4(s0, s1, s2, s3)
+                    nf = (
+                        nf
+                        | _is_nonfinite_f32(s0)
+                        | _is_nonfinite_f32(s1)
+                        | _is_nonfinite_f32(s2)
+                        | _is_nonfinite_f32(s3)
+                        | _is_nonfinite_e4m3_code(code)
+                    )
+                    st_shared_u16(codes_smem + thread * Int32(2), packed16)
+                    if (lane & Int32(3)) == Int32(0):
+                        st_shared_u8(scales_smem + (thread >> Int32(2)), Uint8(code))
+                    cute.arch.sync_threads()
+                    if thread < Int32(32):
+                        off = thread * Int32(16)
+                        q0, q1, q2, q3 = ld_shared_v4_u32(codes_smem + off)
+                        st_global_v4_u32(dst_row + Int64(i * 512) + Int64(off), q0, q1, q2, q3)
+                    elif thread < Int32(36):
+                        si = thread - Int32(32)
+                        sc0, sc1, sc2, sc3 = ld_shared_v4_u32(scales_smem + si * Int32(16))
+                        st_global_v4_u32(dst_row + Int64(self.width // 2 + i * 64) + Int64(si) * Int64(16), sc0, sc1, sc2, sc3)
+                    cute.arch.sync_threads()
+
+            fault_mask = _ballot_sync_nz(nf)
+            if lane == Int32(0) and fault_mask != Uint32(0):
+                _atomic_or_global_u32(nonfinite_addr, Uint32(1))
+
+
+def compile_expert_partial_aot(
+    *, width=4096, topk=8, format, rotated=True, fc2_dtype="fp16", check_nonfinite=False,
+):
     stride = partial_row_bytes(width, format)
     if topk <= 0:
         raise ValueError("expert partials require positive topk")
-    op = ExpertPartial(width, topk, format, rotated)
+    fc2_dtype = str(fc2_dtype).strip().lower()
+    if fc2_dtype not in ("fp16", "bf16"):
+        raise ValueError(f"unsupported expert partial fc2_dtype {fc2_dtype!r}")
+    if fc2_dtype == "bf16" and not rotated:
+        raise ValueError("fc2_dtype='bf16' requires rotated=True")
+    if type(check_nonfinite) is not bool:
+        raise ValueError("check_nonfinite must be a bool")
+    op = (
+        ExpertPartialChecked(
+            width, topk, format, rotated, fc2_dtype=fc2_dtype, check_nonfinite=True
+        )
+        if check_nonfinite
+        else ExpertPartial(
+            width, topk, format, rotated, fc2_dtype=fc2_dtype, check_nonfinite=False
+        )
+    )
 
     def _validate_scalars(scalars):
         region_rows = int(scalars[0])
@@ -736,15 +1202,34 @@ def compile_expert_partial_aot(*, width=4096, topk=8, format, rotated=True):
                 f"(region_rows={region_rows} * topk={topk} * grid_z={op.grid_z} >= 2^31)"
             )
 
+    fc2_torch_dtype = (
+        (torch.bfloat16 if fc2_dtype == "bf16" else torch.float16)
+        if rotated
+        else torch.float32
+    )
+    operands = (
+        Operand("fc2", fc2_torch_dtype, f"[rows,{topk},{width}]"),
+        Operand("svh", torch.float16, f"[local_experts,{width}]"),
+        Operand("ids", torch.int32, f"[rows,{topk}]", align=4),
+        Operand("expert_map", torch.int32, "[experts]", align=4),
+        Operand("row_map", torch.uint32, "[region_rows]", align=4),
+        Operand("out", torch.bfloat16 if format == "bf16" else torch.uint8,
+                f"[region_rows,{topk},{width if format == 'bf16' else stride}]", "out"),
+    )
+    key = (width, topk, format, rotated)
+    geometry = dict(width=width, topk=topk, format=format, rotated=rotated, row_bytes=stride)
+    if fc2_dtype != "fp16":
+        key = (*key, ("fc2_dtype", fc2_dtype))
+        geometry["fc2_dtype"] = fc2_dtype
+    if check_nonfinite:
+        operands = (*operands, Operand("nonfinite_flag", torch.uint32, "[1]", "inout", align=4))
+        key = (*key, ("check_nonfinite", True))
+        geometry["check_nonfinite"] = True
+        geometry["max_region_rows"] = op.max_region_rows
+
     return compile_program(op, name=f"expert_partial_{format}",
-        operands=(Operand("fc2", torch.float16 if rotated else torch.float32, f"[rows,{topk},{width}]"),
-                  Operand("svh", torch.float16, f"[local_experts,{width}]"),
-                  Operand("ids", torch.int32, f"[rows,{topk}]", align=4),
-                  Operand("expert_map", torch.int32, "[experts]", align=4),
-                  Operand("row_map", torch.uint32, "[region_rows]", align=4),
-                  Operand("out", torch.bfloat16 if format == "bf16" else torch.uint8,
-                          f"[region_rows,{topk},{width if format == 'bf16' else stride}]", "out")),
+        operands=operands,
         scalars=tuple(Scalar(n) for n in ("region_rows", "rows", "local_experts", "experts")),
-        key=(width, topk, format, rotated),
-        geometry=dict(width=width, topk=topk, format=format, rotated=rotated, row_bytes=stride),
+        key=key,
+        geometry=geometry,
         validate_scalars=_validate_scalars)
