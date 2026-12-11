@@ -2724,12 +2724,13 @@ def compile_mixed_trellis(
             "fitq routed experts run over resident per-expert weights "
             "(no compact, paired-boundary, non-WS A8, row-address or wire-input variant)"
         )
-    # SyAv tiers decode only in the cooperative kernel (W4A16FusedMoeKernel).
+    # SyAv tiers decode in the cooperative and warp-specialized A16 kernels and
+    # in the fused FITQ WS A8 kernel (not the A8 retrofit schedule).
     fitq_syav = trellis_codebook == FITQ and bool(FITQ_SYAV_WIDTHS.intersection(bits))
-    if fitq_syav and (warp_specialized or activations != "a16"):
+    if fitq_syav and activations == "a8" and a8_schedule == "retrofit":
         raise ValueError(
-            "fitq SyAv (K2 t2 / K3 t3) routed experts run on the cooperative "
-            "A16 mixed Trellis kernel only (no warp-specialized or A8 variant)"
+            "fitq SyAv (K2 t2 / K3 t3) INT8 prefill runs on the fused FITQ WS A8 "
+            "schedule only (no retrofit)"
         )
     if activations == "a8" and trellis_codebook not in (MCG, MUL1, FITQ):
         raise ValueError("EXL3 A8 INT8 weight conversion requires MCG, MUL1, or FITQ")
@@ -2840,7 +2841,7 @@ def compile_mixed_trellis(
         )
         if fused_ok:
             use_fitq_ws_a8 = True
-        elif a8_schedule == "fused" or ws_accum_bits is not None:
+        elif a8_schedule == "fused" or ws_accum_bits is not None or fitq_syav:
             raise ValueError(
                 f"FITQ WS A8 fused schedule is unsupported for this configuration: {fused_reason}"
             )

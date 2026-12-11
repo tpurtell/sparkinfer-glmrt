@@ -106,12 +106,19 @@ from b12x._lib.intrinsics import (
 )
 from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x.gemm.trellis_linear._fitq import (
+    FITQ_SYAV_ZERO_POINT,
+    FITQ_T2,
+    FITQ_T3,
     FITQ_T4,
     FITQ_T6,
     fitq_lane_decode_consts,
     fitq_lane_words,
     fitq_split_to_half2x4_hoisted,
     fitq_split_to_s8x4x2_hoisted,
+    fitq_syav_lane_keys,
+    fitq_syav_lane_layout,
+    fitq_syav_windows,
+    fitq_syav_windows_to_half2x4,
 )
 from b12x.moe._shared.kernels.activations import (
     SITU_DEFAULT_BETA,
@@ -587,6 +594,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self.ws_fitq = bool(d.fc1.fitq)
         if self.ws_fitq and (compact_weights or self.ernie_pipe):
             raise ValueError("fitq warp-specialized prefill runs over resident weights")
+        # FITQ SyAv (t2/t3) tiers: q - 128 fragments plus per-chain zero-point MMAs (A16 only).
+        self.ws_syav = any(bool(moe.fc1.fitq_syav) for moe in (tier0, tier1))
+        if self.ws_syav and activations != "a16":
+            raise ValueError("fitq SyAv INT8 prefill runs on the fused FITQ WS A8 kernel")
         self.ws_bidir_claim = bool(
             ws_policy.bidir_claim and self.ws_dynamic and not compact_weights
         )
@@ -2828,6 +2839,74 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             self._ws_mma_step(active, mb_count, chain, jj, acc, a_regs, b_frag)
 
     @cute.jit
+    def _ws_kloop_step_syav(
+        self,
+        bits: cutlass.Constexpr,
+        active: cutlass.Constexpr,
+        mb_count: cutlass.Constexpr,
+        chain: cutlass.Constexpr,
+        acc,
+        zacc,
+        a_addr_q: Int32,
+        row_addr: Int32,
+        cw: Int32,
+        w0_b: Int32,
+        w1_b: Int32,
+        w2_b: Int32,
+        o0: Int32,
+        o1: Int32,
+        cross,
+        k0: Uint32,
+        k1: Uint32,
+    ):
+        """FITQ SyAv K16 step: the lane's two stream windows (2 or 3 LDS, no
+        shuffle) -> exact FP16 ``q - 128`` fragments -> MMAs into the chain,
+        plus one zero-point MMA per M16 block (the activation fragment
+        against the constant FP16 ``421/256``) into the chain's ``zacc``."""
+        a_regs = []
+        for mb in cutlass.range_constexpr(active):
+            a_regs.append(ldmatrix_m8n8x4_b16(a_addr_q + Int32(4096 * mb)))
+        kind = FITQ_T2 if cutlass.const_expr(bits == 2) else FITQ_T3
+        tile_bytes = 32 * bits
+        for jj in cutlass.range_constexpr(2):
+            tile = row_addr + (cw * Int32(2) + Int32(jj)) * Int32(tile_bytes)
+            t0 = ld_shared_u32(tile + w0_b)
+            t1 = ld_shared_u32(tile + w1_b)
+            t2 = t1
+            if cutlass.const_expr(cross is not None):
+                t2 = ld_shared_u32(tile + w2_b)
+            x0, x1 = fitq_syav_windows(t0, t1, t2, o0, o1, cross, kind)
+            b_frag = fitq_syav_windows_to_half2x4(x0, x1, k0, k1)
+            self._ws_mma_step(active, mb_count, chain, jj, acc, a_regs, b_frag)
+        zp = Uint32(FITQ_SYAV_ZERO_POINT * 0x10001)
+        for mb in cutlass.range_constexpr(active):
+            # Every column of the constant-B MMA is the same row sum, so the
+            # two column slots of a row share one register.
+            z = (chain * mb_count + mb) * 2
+            d0, _d1, d2, _d3 = f16_mma_m16n8k16_f32(
+                zacc[z][0], zacc[z][0], zacc[z + 1][0], zacc[z + 1][0],
+                a_regs[mb][0], a_regs[mb][1], a_regs[mb][2], a_regs[mb][3], zp, zp,
+            )
+            zacc[z][0] = d0
+            zacc[z + 1][0] = d2
+
+    @cute.jit
+    def _ws_fold_syav_zero_point(self, active: cutlass.Constexpr, acc, zacc):
+        """Each chain's zero-point row sums into its accumulators, before the
+        store folds the chains (the cooperative kernel's per-warp fold)."""
+        mb_count = self.ws_mb
+        for chain in cutlass.range_constexpr(2):
+            for mb in cutlass.range_constexpr(active):
+                z = (chain * mb_count + mb) * 2
+                for jj in cutlass.range_constexpr(2):
+                    for h in cutlass.range_constexpr(2):
+                        o = (((chain * mb_count + mb) * 2 + jj) * 2 + h) * 4
+                        acc[o][0] = acc[o][0] + zacc[z][0]
+                        acc[o + 1][0] = acc[o + 1][0] + zacc[z][0]
+                        acc[o + 2][0] = acc[o + 2][0] + zacc[z + 1][0]
+                        acc[o + 3][0] = acc[o + 3][0] + zacc[z + 1][0]
+
+    @cute.jit
     def _ws_kloop(
         self,
         is_fc1: cutlass.Constexpr,
@@ -2840,6 +2919,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         tid: Int32,
         step: Int32,
         blk: Int32,
+        zacc=None,
     ):
         """One tile's K loop. Each 128-wide block waits once for its A slot
         and both compressed units, then runs eight K16 steps
@@ -2860,11 +2940,24 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         gemm = (self.tier0, self.tier1)[tier_idx].fc2
         if cutlass.const_expr(is_fc1):
             gemm = (self.tier0, self.tier1)[tier_idx].fc1
+        syav = bool(gemm.fitq_syav)
         fitq_fast = (
             gemm.fitq
+            and not syav
             and "nodecode" not in self.ws_exp
             and "nomma" not in self.ws_exp
         )
+        if cutlass.const_expr(syav):
+            if cutlass.const_expr(zacc is None):
+                raise ValueError("FITQ SyAv WS K loop needs zero-point accumulators")
+            kind = FITQ_T2 if cutlass.const_expr(bits == 2) else FITQ_T3
+            sw0, sw1, sw2, so0, so1, scross = fitq_syav_lane_layout(lane, kind)
+            sw0_b = sw0 * Int32(4)
+            sw1_b = sw1 * Int32(4)
+            sw2_b = sw2 * Int32(4)
+            sk0, sk1 = fitq_syav_lane_keys(lane)
+            for i in cutlass.range_constexpr(4 * mb_count):
+                zacc[i][0] = cutlass.Float32(0.0)
         if cutlass.const_expr(fitq_fast):
             kind = FITQ_T4 if cutlass.const_expr(bits == 4) else FITQ_T6
             ci, pi, fi = fitq_lane_words(lane, kind)
@@ -2900,7 +2993,12 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 c = Int32(2 * q) + lchunk
                 pos = (c & Int32(8)) | ((c & Int32(7)) ^ lrow7)
                 a_addr_q = a_row_base + pos * Int32(16)
-                if cutlass.const_expr(fitq_fast):
+                if cutlass.const_expr(syav):
+                    self._ws_kloop_step_syav(
+                        bits, active, mb_count, chain, acc, zacc, a_addr_q, row_addr, cw,
+                        sw0_b, sw1_b, sw2_b, so0, so1, scross, sk0, sk1,
+                    )
+                elif cutlass.const_expr(fitq_fast):
                     self._ws_kloop_step_fitq(
                         bits, active, mb_count, chain, acc, a_addr_q, row_addr, cw,
                         ci_b, pi_b, fi_b, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh,
@@ -2916,6 +3014,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             step += Int32(8)
             blk += Int32(1)
             b += Int32(1)
+        if cutlass.const_expr(syav):
+            self._ws_fold_syav_zero_point(active, acc, zacc)
         return step, blk
 
     @cute.jit
@@ -3706,6 +3806,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             n_acc = self.ws_mb * 2 * 2 * 4
             iacc = [cute.make_rmem_tensor((1,), Uint32) for _ in range(n_acc)]
         acc = [cute.make_rmem_tensor((1,), cutlass.Float32) for _ in range(n_acc)]
+        # FITQ SyAv: per-chain zero-point row sums (two rows per M16 block).
+        zacc = None
+        if cutlass.const_expr(self.ws_syav and not self.ws_a8):
+            zacc = [cute.make_rmem_tensor((1,), cutlass.Float32) for _ in range(4 * self.ws_mb)]
         step = Int32(0)
         blk = Int32(0)
         ti = Int32(0)
@@ -3778,11 +3882,13 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                             else:
                                 if tier == Int32(0):
                                     step, blk = self._ws_kloop(
-                                        is_fc1, 0, active, live_k, acc, base, lut_addr, tid, step, blk
+                                        is_fc1, 0, active, live_k, acc, base, lut_addr, tid, step, blk,
+                                        zacc,
                                     )
                                 else:
                                     step, blk = self._ws_kloop(
-                                        is_fc1, 1, active, live_k, acc, base, lut_addr, tid, step, blk
+                                        is_fc1, 1, active, live_k, acc, base, lut_addr, tid, step, blk,
+                                        zacc,
                                     )
                             if cutlass.const_expr(is_fc1 and self.ws_fused_fc1_act):
                                 half_tiles = Int32((n_total // 2) // self.ws_n)

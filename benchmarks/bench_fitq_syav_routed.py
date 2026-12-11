@@ -6,7 +6,14 @@ A "uniform" arm puts 255 experts in its tier and the last one in the other
 (each tier of the two-tier kernel holds at least one expert). Tiles are random int16 (every SyAv bit pattern is a
 legal stream); timing does not depend on the values.
 
+An arm name may carry a kernel suffix: ``@ws`` (warp-specialized A16 prefill) or
+``@a8`` (fused FITQ WS A8 prefill, FITQ arms only), both with 64-row route blocks
+and static tile claims, as the Qwen4 MoE coordinator packages export them;
+``@ws-dyn`` / ``@a8-dyn`` claim tiles dynamically. Without a suffix the arm runs
+the cooperative kernel.
+
     python3 benchmarks/bench_fitq_syav_routed.py --rows 1,8,32,80,256,1024,4096
+    python3 benchmarks/bench_fitq_syav_routed.py --arms fitq-k2,fitq-k2@ws,fitq-k2@a8 --rows 1024,4096
 """
 from __future__ import annotations
 
@@ -83,10 +90,27 @@ def _time(fn, warmup, replays):
     return statistics.median(s.elapsed_time(e) * 1000.0 for s, e in zip(starts, ends))
 
 
+KERNELS = {
+    "coop": {},
+    "ws": {"warp_specialized": True},
+    "ws-dyn": {"warp_specialized": True, "ws_dynamic_tiles": True},
+    "a8": {"warp_specialized": True, "activations": "a8"},
+    "a8-dyn": {"warp_specialized": True, "ws_dynamic_tiles": True, "activations": "a8"},
+}
+
+
+def split_arm(name):
+    base, _, kernel = name.partition("@")
+    return base, kernel or "coop"
+
+
 def run_arm(name, rows, block, device, props, replays):
-    codebook, bits, uniform_tier = ARMS[name]
+    base, kernel = split_arm(name)
+    codebook, bits, uniform_tier = ARMS[base]
     tile = _projection_mixed_tile_config(None, hidden_size=HIDDEN, intermediate_size=INTERMEDIATE,
                                          token_count=rows, direct_topk_routes=False)
+    if kernel != "coop":
+        tile = (64, 256, 64, 256)  # the warp-specialized kernels reproduce K64 tiles only
     counts = [1, 1]
     counts[uniform_tier] = EXPERTS - 1
     tiers = [_tier(bits[t], counts[t], codebook, tile, 619 + t, device) for t in range(2)]
@@ -105,7 +129,7 @@ def run_arm(name, rows, block, device, props, replays):
         max_m_blocks=(slots + block - 1) // block, sms=int(props.multi_processor_count),
         max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=tile,
         tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook=codebook, moe_block_size=block,
-        rotation_input_dtype="bf16", full_rotation_output_dtype="bf16")
+        rotation_input_dtype="bf16", full_rotation_output_dtype="bf16", **KERNELS[kernel])
     binding = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch)
     buffers = make_mixed_trellis_buffers(launch, device=device, sms=int(props.multi_processor_count))
     gen = torch.Generator(device="cpu").manual_seed(rows)
@@ -115,7 +139,7 @@ def run_arm(name, rows, block, device, props, replays):
     weights = torch.softmax(torch.randn((rows, TOPK), generator=gen), dim=-1).to(device)
     us = _time(lambda: run_bound_mixed_trellis(x, weights, ids, binding, buffers), 5, replays)
     return {"arm": name, "rows": rows, "block": block, "tile": list(tile), "us": round(us, 2),
-            "kernel": type(launch.kernel).__name__ if hasattr(launch, "kernel") else None}
+            "kernel": kernel, "fused_a8": bool(getattr(launch, "fitq_ws_a8_fused_reduce", False))}
 
 
 def main():
@@ -130,9 +154,10 @@ def main():
     props = torch.cuda.get_device_properties(device)
     print(json.dumps({"device": props.name, "sms": props.multi_processor_count}), flush=True)
     for rows in (int(v) for v in args.rows.split(",")):
-        blocks = [8] if rows <= 80 else [int(v) for v in args.prefill_blocks.split(",")]
-        for block in blocks:
-            for arm in args.arms.split(","):
+        coop_blocks = [8] if rows <= 80 else [int(v) for v in args.prefill_blocks.split(",")]
+        for arm in args.arms.split(","):
+            # Warp-specialized arms run 64-row route blocks at every row count.
+            for block in (coop_blocks if split_arm(arm)[1] == "coop" else [64]):
                 print(json.dumps(run_arm(arm, rows, block, device, props, args.replays)), flush=True)
 
 

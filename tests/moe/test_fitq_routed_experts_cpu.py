@@ -105,14 +105,42 @@ _SYAV_MIXED = dict(size_m=256, hidden_size=512, intermediate_size=256, tier0_num
                    trellis_codebook="fitq", moe_block_size=64)
 
 
-@pytest.mark.parametrize("option", [
-    {"warp_specialized": True},
-    {"warp_specialized": True, "activations": "a8"},
-    {"activations": "a8"},
+@pytest.mark.parametrize(("option", "match"), [
+    ({"activations": "a8"}, "A8 requires the warp-specialized"),
+    ({"warp_specialized": True, "activations": "a8", "a8_schedule": "retrofit"}, "SyAv"),
+    # A SyAv tier beside a split-trellis tier has no fused A8 schedule (and no retrofit).
+    ({"warp_specialized": True, "activations": "a8", "tier1_bits": 4}, "both SyAv"),
+    ({"warp_specialized": True, "activations": "a8", "ws_input_stages": 2}, "ws_input_stages"),
 ])
-def test_fitq_syav_runs_on_the_cooperative_a16_kernel_only(option):
-    with pytest.raises(ValueError, match="SyAv|A8 requires the warp-specialized"):
+def test_fitq_syav_int8_prefill_runs_on_the_fused_ws_a8_schedule_only(option, match):
+    with pytest.raises(ValueError, match=match):
         mixed_trellis_mod.compile_mixed_trellis(**{**_SYAV_MIXED, **option})
+
+
+def test_fitq_syav_ws_a8_eligibility_and_code_bound():
+    """SyAv tiers are fused-A8 eligible as a pair; the scale bound covers
+    |q - 128| <= 128 plus the zero point 421/256 under the row factor srow * unit."""
+    for cc in ((12, 0), (12, 1)):
+        ok, reason = fitq_ws_a8_fused_eligibility(
+            trellis_codebook="fitq", activations="a8", warp_specialized=True, hidden_size=2048,
+            intermediate_size=512, tier0_bits=2, tier1_bits=3, capability=cc)
+        assert ok, reason
+        for bits in ((2, 4), (3, 6), (4, 3)):
+            ok, reason = fitq_ws_a8_fused_eligibility(
+                trellis_codebook="fitq", activations="a8", warp_specialized=True, hidden_size=2048,
+                intermediate_size=512, tier0_bits=bits[0], tier1_bits=bits[1], capability=cc)
+            assert not ok and "both SyAv" in reason
+    for bits, unit in ((2, 0x3C99E99B), (3, 0x3CAB35F1)):
+        unit_f = struct.unpack("<f", struct.pack("<I", unit))[0]
+        assert FITQ_WS_A8_CODE_MAX_MAG[bits] == (128.0 + 421.0 / 256.0) * unit_f
+        # An upper bound of the largest centred code |255 - 32347/256| = 32933/256.
+        assert FITQ_WS_A8_CODE_MAX_MAG[bits] >= (32933.0 / 256.0) * unit_f
+    srow = torch.full((2 * 512,), 2.0, dtype=torch.float16)
+    svh = torch.full((4, 512), 0.5, dtype=torch.float16)
+    b_w2, b_eff = compute_fitq_w2_scale_bound(
+        tier0_w2_srow=srow, tier1_w2_srow=srow, tier0_bits=2, tier1_bits=3, down_svh=svh,
+        hidden_size=512, broadcast_svh=False)
+    assert b_w2 == 1.0 and b_eff == FITQ_WS_A8_CODE_MAX_MAG[3]
 
 
 def test_fitq_ws_a8_static_eligibility_predicate():
