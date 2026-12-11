@@ -95,6 +95,8 @@ class K4Mul1WSPolicy:
     override_prerotate: bool | None = None
     # Optional activation CTA/SM override for block <= 32.
     act_ctas_per_sm_small_block: int | None = None
+    # Use producer-warp ZP MMA ring for FITQ SyAv (avoids consumer ZP MMAs & spills at b64).
+    syav_prod_zp: bool = False
 
     def __post_init__(self) -> None:
         if self.fused_fc1_act and not self.bidir_claim:
@@ -492,6 +494,37 @@ def resolve_k4_mul1_ws_policy(
             fused_fc1_act=False,
             widen_fc1_from_128_to_256=(int(intermediate_size) % 256 == 0),
             widen_fc2_from_128_to_256=True,
+        )
+        return replace(pol, **ws_override) if ws_override else pol
+
+    # 7. FITQ SyAv (K2 t2 / K3 t3) on SM120 (RTX PRO 6000 / RTX 5090):
+    #    Enable dynamic bidirectional tile claiming, fused FC1+Act+H128 at
+    #    block in (32, 64), N-tile widening, and in-tile rotation when the
+    #    prerotated FP16 buffer would exceed L2 (> 128 MiB).
+    if (
+        cc == (12, 0)
+        and str(codebook).strip().lower() == FITQ
+        and int(tier0_bits) in (2, 3)
+        and int(tier1_bits) in (2, 3)
+        and not compact_weights
+    ):
+        prerot_bytes = int(capacity) * int(top_k) * int(hidden_size) * 4
+        pol = K4Mul1WSPolicy(
+            profile_id="fitq_syav_sm120",
+            use_k4_pipe=False,
+            force_dynamic_tiles=True,
+            bidir_claim=True,
+            stream_store=(int(capacity) >= 1024),
+            override_prerotate=(False if prerot_bytes > 128 * 1024 * 1024 else None),
+            fused_fc1_act=(
+                int(block) in (32, 64)
+                and int(intermediate_size) % 256 == 0
+                and str(activation).strip().lower() in ("situ", "silu", "silu_post_clamp")
+            ),
+            widen_fc1_from_128_to_256=(int(intermediate_size) % 256 == 0),
+            widen_fc2_from_128_to_256=(int(hidden_size) % 256 == 0),
+            act_ctas_per_sm_small_block=10,
+            syav_prod_zp=(int(block) >= 64),
         )
         return replace(pol, **ws_override) if ws_override else pol
 

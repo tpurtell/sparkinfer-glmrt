@@ -1856,7 +1856,8 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         self.broadcast_svh = bool(broadcast_svh)
         self.full_rotation_output_bf16 = str(full_rotation_output_dtype) == "bf16"
         self.ws_prerotate = False
-        self.ws_dynamic = bool(dynamic_tiles)
+        self.ws_syav_sm120 = bool(self.ws_has_syav and cc == (12, 0))
+        self.ws_dynamic = bool(dynamic_tiles) or (self.ws_syav_sm120 and int(d.size_m) >= 512)
         self.ws_bidir_claim = bool(self.ws_dynamic)
         self.ws_stream_store = False
         self.ws_claim_state_words = 0
@@ -3892,13 +3893,21 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         b0 = ld_shared_u32(t0 + w1_b)
         c0 = b0
         if cutlass.const_expr(cross is not None):
-            c0 = ld_shared_u32(t0 + w2_b)
+            if cutlass.const_expr(self.ws_syav_sm120):
+                if cross:
+                    c0 = ld_shared_u32(t0 + w2_b)
+            else:
+                c0 = ld_shared_u32(t0 + w2_b)
         t1 = row_addr1 + t_off
         a1 = ld_shared_u32(t1 + w0_b)
         b1 = ld_shared_u32(t1 + w1_b)
         c1 = b1
         if cutlass.const_expr(cross is not None):
-            c1 = ld_shared_u32(t1 + w2_b)
+            if cutlass.const_expr(self.ws_syav_sm120):
+                if cross:
+                    c1 = ld_shared_u32(t1 + w2_b)
+            else:
+                c1 = ld_shared_u32(t1 + w2_b)
         return a0, b0, c0, a1, b1, c1
 
     @cute.jit
@@ -4018,6 +4027,20 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                     a0, b0, c0, a1, b1, c1 = self._ws_load_syav_pair(
                         cross, nra0, nra1, t_off0, w0_b, w1_b, w2_b
                     )
+                elif cutlass.const_expr(self.ws_syav_sm120):
+                    # All 12 SyAv weight prefetch regs are dead here: drain metadata and
+                    # release a_slot early while ks==3 jj==1 IMMAs and a8_rescale run.
+                    meta_base = a_base + Int32(self.ws_a_payload_bytes)
+                    for mb in cutlass.range_constexpr(active):
+                        r0 = Int32(16 * mb) + (lane >> Int32(2))
+                        r1 = r0 + Int32(8)
+                        su0, ru0 = ld_shared_v2_u32(meta_base + r0 * Int32(8))
+                        su1, ru1 = ld_shared_v2_u32(meta_base + r1 * Int32(8))
+                        s_rows[2 * mb][0] = u32_as_f32(su0)
+                        s_rows[2 * mb + 1][0] = u32_as_f32(su1)
+                        zr[2 * mb][0] = zr[2 * mb][0] + _s32_bits_to_f32_rn(ru0) * u32_as_f32(su0)
+                        zr[2 * mb + 1][0] = zr[2 * mb + 1][0] + _s32_bits_to_f32_rn(ru1) * u32_as_f32(su1)
+                    _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
                 for mb in cutlass.range_constexpr(active):
                     for h in cutlass.range_constexpr(2):
                         o = ((mb * 2 + 1) * 2 + h) * 4
@@ -4037,17 +4060,18 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                         iacc[o][0], iacc[o + 1][0], iacc[o + 2][0], iacc[o + 3][0] = d0, d1, d2, d3
 
             _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
-            meta_base = a_base + Int32(self.ws_a_payload_bytes)
-            for mb in cutlass.range_constexpr(active):
-                r0 = Int32(16 * mb) + (lane >> Int32(2))
-                r1 = r0 + Int32(8)
-                su0, ru0 = ld_shared_v2_u32(meta_base + r0 * Int32(8))
-                su1, ru1 = ld_shared_v2_u32(meta_base + r1 * Int32(8))
-                s_rows[2 * mb][0] = u32_as_f32(su0)
-                s_rows[2 * mb + 1][0] = u32_as_f32(su1)
-                zr[2 * mb][0] = zr[2 * mb][0] + _s32_bits_to_f32_rn(ru0) * u32_as_f32(su0)
-                zr[2 * mb + 1][0] = zr[2 * mb + 1][0] + _s32_bits_to_f32_rn(ru1) * u32_as_f32(su1)
-            _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
+            if cutlass.const_expr(not self.ws_syav_sm120):
+                meta_base = a_base + Int32(self.ws_a_payload_bytes)
+                for mb in cutlass.range_constexpr(active):
+                    r0 = Int32(16 * mb) + (lane >> Int32(2))
+                    r1 = r0 + Int32(8)
+                    su0, ru0 = ld_shared_v2_u32(meta_base + r0 * Int32(8))
+                    su1, ru1 = ld_shared_v2_u32(meta_base + r1 * Int32(8))
+                    s_rows[2 * mb][0] = u32_as_f32(su0)
+                    s_rows[2 * mb + 1][0] = u32_as_f32(su1)
+                    zr[2 * mb][0] = zr[2 * mb][0] + _s32_bits_to_f32_rn(ru0) * u32_as_f32(su0)
+                    zr[2 * mb + 1][0] = zr[2 * mb + 1][0] + _s32_bits_to_f32_rn(ru1) * u32_as_f32(su1)
+                _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
 
             for mb in cutlass.range_constexpr(active):
                 s0 = s_rows[2 * mb][0]
