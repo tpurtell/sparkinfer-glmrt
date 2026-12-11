@@ -256,3 +256,37 @@ def compile_ergo_exl3_partial_ref_aot(*, format):
     same F32 partials, with the route's canonical BF16 direction (``q``, per local expert)."""
     from b12x.moe._shared.kernels.w4a16.expert_partial_ref import compile_expert_partial_ref_aot
     return compile_expert_partial_ref_aot(width=HIDDEN, topk=TOPK, format=format, reference=True)
+
+
+_ERGO_ROT_PARTIAL_RECORDS = {
+    "bf16": "bf16",
+    "nvfp4": "nvfp4r",
+    "nvfp4r": "nvfp4r",
+    "fp8": "fp8",
+    "i8": "i8",
+}
+
+
+def compile_ergo_exl3_rot_partial_aot(*, format, fc2_dtype="bf16"):
+    """Rotated fail-closed reply epilogue over grouped Ergo [rows, 8, 8192] fc2 partials.
+
+    Accepts ``bf16``, ``nvfp4`` (row-scaled ``nvfp4r``), ``nvfp4r``, ``fp8``, and ``i8``.
+    Uses ``rotated=True`` and permanent fail-closed ``check_nonfinite=True`` (7-pointer
+    ABI with ``nonfinite_flag``). Legacy ``compile_ergo_exl3_partial_aot`` and
+    ``compile_ergo_exl3_partial_ref_aot`` remain unchanged.
+    """
+    fmt = str(format).strip().lower()
+    if fmt not in _ERGO_ROT_PARTIAL_RECORDS:
+        raise ValueError(
+            f"unsupported rotated Ergo EXL3 partial format {format!r}; "
+            "expected one of bf16, nvfp4, nvfp4r, fp8, i8"
+        )
+    from b12x.moe._shared.kernels.w4a16.expert_partial import compile_expert_partial_aot
+    return compile_expert_partial_aot(
+        width=HIDDEN,
+        topk=TOPK,
+        format=_ERGO_ROT_PARTIAL_RECORDS[fmt],
+        rotated=True,
+        fc2_dtype=fc2_dtype,
+        check_nonfinite=True,
+    )

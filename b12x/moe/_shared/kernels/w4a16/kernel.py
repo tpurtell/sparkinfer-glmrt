@@ -80,6 +80,7 @@ from b12x._lib.intrinsics import (
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
     pack_f32x2_to_bfloat2,
+    pack_f32x2_to_bfloat2_rn,
     pack_f32x2_to_f16x2,
     prefetch_bulk_global_l2,
     prefetch_global_l2,
@@ -1089,6 +1090,8 @@ class W4A16GemmKernel:
         l2_prefetch_k_tiles: int = 0,
         compile_sms: int | None = None,
         mixed_fitq_row_scales: bool = False,
+        fc1_is_gated: bool = True,
+        output_dtype: str | None = None,
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
@@ -1236,6 +1239,26 @@ class W4A16GemmKernel:
         self.element_dtype = element_dtype
         self.is_fp16 = element_dtype == "fp16"
         self.epilogue_relu2 = epilogue_activation == "relu2"
+        if output_dtype is not None:
+            output_dtype = str(output_dtype).lower()
+            if output_dtype not in {"bf16", "fp16"}:
+                raise ValueError(f"unsupported output_dtype {output_dtype!r}")
+            if output_dtype == element_dtype:
+                output_dtype = None
+        if output_dtype is not None:
+            if (
+                element_dtype != "fp16"
+                or output_dtype != "bf16"
+                or self.epilogue_relu2
+                or bool(fused_topk_sum)
+                or bool(mul_topk_weights)
+            ):
+                raise ValueError(
+                    "W4A16GemmKernel output_dtype='bf16' requires fp16 MMA operands "
+                    "without epilogue_relu2, mul_topk_weights, or fused_topk_sum"
+                )
+        self.output_dtype = output_dtype
+        self.fc1_is_gated = bool(fc1_is_gated)
         self.weight_layout = weight_layout
         self.trellis_bits = trellis_bits
         self.trellis_codebook = trellis_codebook
@@ -1274,13 +1297,18 @@ class W4A16GemmKernel:
         self.weight_layout_trellis256_proj = (
             self.weight_layout_trellis256 and w13_layout == "trellis_t256_proj"
         )
-        if self.weight_layout_trellis256_proj and (
-            self.size_n % 2 != 0 or (self.size_n // 2) % self.tile_n != 0
-        ):
-            raise ValueError(
-                "trellis_t256_proj requires each FC1 projection to contain "
-                "an integral number of CTA N tiles"
-            )
+        if self.weight_layout_trellis256_proj:
+            if self.fc1_is_gated:
+                if self.size_n % 2 != 0 or (self.size_n // 2) % self.tile_n != 0:
+                    raise ValueError(
+                        "trellis_t256_proj requires each FC1 projection to contain "
+                        "an integral number of CTA N tiles"
+                    )
+            elif self.size_n % self.tile_n != 0:
+                raise ValueError(
+                    "ungated trellis_t256_proj requires FC1 N to contain "
+                    "an integral number of CTA N tiles"
+                )
         self.b_region_variable = self.weight_layout_trellis256
         self.scale_format = scale_format
         self.native_nvfp4_scales = (
@@ -1596,7 +1624,11 @@ class W4A16GemmKernel:
             self.small_m_splitk,
             self.skip_empty_m_blocks,
             self.fused_input_rotation,
-        ) + self._memory_schedule_key()
+        ) + self._memory_schedule_key() + (
+            () if self.fc1_is_gated else (("fc1_is_gated", False),)
+        ) + (
+            () if self.output_dtype is None else (("output_dtype", self.output_dtype),)
+        )
 
     def _memory_schedule_key(self) -> tuple[object, ...]:
         """Present only when a memory-schedule option is on, so the keys of
@@ -1697,7 +1729,9 @@ class W4A16GemmKernel:
 
     @cute.jit
     def _st_shared_elem_from_f32(self, addr: Int32, val: cutlass.Float32):
-        if cutlass.const_expr(self.is_fp16):
+        if cutlass.const_expr(self.output_dtype == "bf16"):
+            st_shared_bf16_from_f32(addr, val)
+        elif cutlass.const_expr(self.is_fp16):
             st_shared_f16_from_f32(addr, val)
         else:
             st_shared_bf16_from_f32(addr, val)
@@ -2137,7 +2171,9 @@ class W4A16GemmKernel:
             for i in cutlass.range_constexpr((rows + warps - 1) // warps):
                 row = (tid >> Int32(5)) + Int32(i * warps)
                 if row < Int32(rows):
-                    if cutlass.const_expr(self.weight_layout_trellis256_proj):
+                    if cutlass.const_expr(
+                        self.weight_layout_trellis256_proj and self.fc1_is_gated
+                    ):
                         t256_half_n16 = t256_n16 // 2
                         t256_out_n16 = output_n_tile * Int32(self.cta_n_blocks)
                         t256_proj = (t256_out_n16 >= Int32(t256_half_n16)).to(Int32)
@@ -5324,8 +5360,11 @@ class W4A16GemmKernel:
                 # with the same logical projection boundary used by B staging.
                 # The selected source still lands in the one existing A SMEM
                 # stage, so this adds neither shared memory nor MMA work.
-                if output_n_tile >= Int32(self.n_tiles // 2):
-                    a_src = get_ptr_as_int64(a_alt_bf16_flat, a_int4 * Int32(8))
+                if cutlass.const_expr(self.fc1_is_gated):
+                    if output_n_tile >= Int32(self.n_tiles // 2):
+                        a_src = get_ptr_as_int64(a_alt_bf16_flat, a_int4 * Int32(8))
+                else:
+                    a_src = get_ptr_as_int64(a_alt_bf16_flat, a_int4 * Int64(8))
             if cutlass.const_expr(self.has_k_tile_tail):
                 a_k_int4 = tile_idx * Int32(self.a_gl_rd_delta_o) + a_gl_rd_col0
                 if row < block_valid_rows and a_k_int4 < a_gl_stride:
@@ -5514,11 +5553,15 @@ class W4A16GemmKernel:
                         compact_n16 = Int64(t256_n16)
                         local_n16 = output_n_tile.to(Int64) * Int64(self.cta_n_blocks)
                         if cutlass.const_expr(compact_fc1):
-                            if cutlass.const_expr(full_width):
-                                compact_n16 = Int64(t256_n16 // 2)
+                            if cutlass.const_expr(self.fc1_is_gated):
+                                if cutlass.const_expr(full_width):
+                                    compact_n16 = Int64(t256_n16 // 2)
+                                else:
+                                    compact_n16 = live_width.to(Int64) // Int64(16)
+                                local_n16 = local_n16 % Int64(t256_n16 // 2)
                             else:
-                                compact_n16 = live_width.to(Int64) // Int64(16)
-                            local_n16 = local_n16 % Int64(t256_n16 // 2)
+                                if cutlass.const_expr(not full_width):
+                                    compact_n16 = live_width.to(Int64) // Int64(16)
                         b_src_i64 = (
                             weight_offset
                             + (tile_idx.to(Int64) * Int64(self.cta_k_blocks)
@@ -5526,7 +5569,9 @@ class W4A16GemmKernel:
                             + local_n16 * Int64(t256_tile_u32)
                             + t256_in_kt.to(Int64) * Int64(4)
                         )
-                    elif cutlass.const_expr(self.weight_layout_trellis256_proj):
+                    elif cutlass.const_expr(
+                        self.weight_layout_trellis256_proj and self.fc1_is_gated
+                    ):
                         t256_half_n16 = t256_n16 // 2
                         t256_out_n16 = output_n_tile * Int32(self.cta_n_blocks)
                         t256_proj = (
@@ -5740,9 +5785,16 @@ class W4A16GemmKernel:
         half = lane >> Int32(4)
         warp = tid >> Int32(5)
         warps = self.cta_threads // 32
-        s_off = expert * Int32(self.size_k) + k_tile * Int32(64) + l16 * Int32(8)
-        s_addr = get_ptr_as_int64(suh_gate, s_off)
-        if output_n_tile >= Int32(self.n_tiles // 2):
+        if cutlass.const_expr(self.fc1_is_gated):
+            s_off = expert * Int32(self.size_k) + k_tile * Int32(64) + l16 * Int32(8)
+            s_addr = get_ptr_as_int64(suh_gate, s_off)
+            if output_n_tile >= Int32(self.n_tiles // 2):
+                s_addr = get_ptr_as_int64(suh_up, s_off)
+        else:
+            s_off = (
+                Int64(expert) * Int64(self.size_k)
+                + Int64(k_tile * Int32(64) + l16 * Int32(8))
+            )
             s_addr = get_ptr_as_int64(suh_up, s_off)
         suh = ld_global_nc_v4_u32(s_addr)
         stage = pipe0
@@ -6658,7 +6710,10 @@ class W4A16GemmKernel:
         c1: cutlass.Float32,
         write_scale: cutlass.Float32,
     ):
-        packed = self._pack_f32x2_to_elem2(c0 * write_scale, c1 * write_scale)
+        if cutlass.const_expr(self.output_dtype == "bf16"):
+            packed = pack_f32x2_to_bfloat2_rn(c0 * write_scale, c1 * write_scale)
+        else:
+            packed = self._pack_f32x2_to_elem2(c0 * write_scale, c1 * write_scale)
         st_shared_u32(
             smem_base + Int32(self.sh_red_off * 16) + half2_idx * Int32(4),
             packed,
@@ -6907,6 +6962,7 @@ class W4A16FusedMoeKernel:
         phase_l2_prefetch: bool = False,
         workspace_sms: int | None = None,
         mixed_fitq_row_scales: bool = False,
+        fc2_dtype: str = "fp16",
     ):
         activation = normalize_moe_activation(activation)
         is_gated = validate_activation(activation)
@@ -7064,9 +7120,9 @@ class W4A16FusedMoeKernel:
                 raise ValueError(
                     "intermediate_rotation is only supported for trellis_t256"
                 )
-            if not is_gated or self.activation_is_swigluoai:
+            if self.activation_is_swigluoai or (not is_gated and activation != "relu2"):
                 raise ValueError(
-                    "intermediate_rotation requires gated silu or situ (not oai)"
+                    "intermediate_rotation requires gated silu or situ (not oai), or rotated relu2"
                 )
             if int(intermediate_size) % 128 != 0:
                 raise ValueError(
@@ -7120,6 +7176,52 @@ class W4A16FusedMoeKernel:
                 raise ValueError(
                     "coupled Hadamard requires intermediate_size % 128 == 0"
                 )
+        fc2_dtype = str(fc2_dtype).lower()
+        if fc2_dtype not in {"fp16", "bf16"}:
+            raise ValueError(f"unsupported fc2_dtype {fc2_dtype!r}")
+        self.fc2_dtype = fc2_dtype
+        if self.intermediate_rotation and not is_gated:
+            if (
+                activation != "relu2"
+                or weight_layout != "trellis_t256"
+                or w13_layout != "trellis_t256_proj"
+                or not self.full_rotation
+                or element_dtype != "fp16"
+                or self.rotation_input_dtype != "bf16"
+                or swiglu_limit is not None
+                or int(intermediate_size) % 128 != 0
+                or int(hidden_size) % 128 != 0
+                or self.trellis_codebook not in (MCG, MUL1)
+                or self.coupled_hadamard
+                or self.broadcast_suh
+                or self.activation_output_a8
+                or self.fused_input_rotation
+                or self.collect_activation_amax
+                or self.tc_decode_fused_sum
+                or self.small_m_splitk
+                or self.fc1_trellis_pair_kind is not None
+                or self.direct_topk_routes
+                or self.apply_router_weight_on_input
+            ):
+                raise ValueError(
+                    "ungated intermediate_rotation is supported only for full-rotation "
+                    "FP16/BF16-input MCG/MUL1 trellis_t256_proj relu2 without "
+                    "coupled/broadcast/a8/fused-input/amax/tc-decode/splitk/pair/direct-route modes"
+                )
+        if self.fc2_dtype != "fp16":
+            if (
+                not self.intermediate_rotation
+                or not self.full_rotation
+                or is_gated
+                or activation != "relu2"
+                or element_dtype != "fp16"
+                or self.activation_output_a8
+                or self.trellis_codebook not in (MCG, MUL1)
+            ):
+                raise ValueError(
+                    "fc2_dtype='bf16' is supported only for full-rotation ungated "
+                    "relu2 MCG/MUL1 trellis_t256"
+                )
         self.dual_a = bool(
             self.intermediate_rotation
             and weight_layout == "trellis_t256"
@@ -7142,7 +7244,7 @@ class W4A16FusedMoeKernel:
             moe_block_size=moe_block_size,
             max_m_blocks=max_m_blocks,
             element_dtype=element_dtype,
-            epilogue_activation=None if is_gated else "relu2",
+            epilogue_activation=None if (is_gated or self.intermediate_rotation) else "relu2",
             weight_layout=weight_layout,
             scale_format=scale_format,
             w13_layout=w13_layout,
@@ -7164,6 +7266,7 @@ class W4A16FusedMoeKernel:
             l2_evict_first_b=l2_evict_first_b,
             l2_prefetch_k_tiles=fc1_l2_prefetch_k_tiles,
             compile_sms=workspace_sms,
+            fc1_is_gated=is_gated,
         )
         self.fc2 = W4A16GemmKernel(
             size_m=routed_rows,
@@ -7201,6 +7304,7 @@ class W4A16FusedMoeKernel:
             l2_evict_first_b=l2_evict_first_b,
             l2_prefetch_k_tiles=fc2_l2_prefetch_k_tiles,
             compile_sms=workspace_sms,
+            output_dtype=(self.fc2_dtype if self.fc2_dtype != "fp16" else None),
         )
         # Prefetch each GEMM's first tile into L2 before the grid barrier that
         # precedes it (the rotation phase's for FC1, FC1's own for FC2): the
@@ -7290,7 +7394,7 @@ class W4A16FusedMoeKernel:
             self.blocks_per_sm,
         ) + (("activation_output_a8",) if self.activation_output_a8 else ()) + (
             ("phase_l2_prefetch",) if getattr(self, "phase_l2_prefetch", False) else ()
-        )
+        ) + ((("fc2_dtype", self.fc2_dtype),) if self.fc2_dtype != "fp16" else ())
 
     def _require_wired_l2_prefetch(self) -> None:
         """The FC1/FC2 next-tile and phase L2 prefetches run only through the
@@ -7911,7 +8015,7 @@ class W4A16FusedMoeKernel:
                     fc2_bf16_flat[zidx] = zzero
                     zidx += zstride
 
-        if cutlass.const_expr(self.activation_is_gated):
+        if cutlass.const_expr(self.activation_is_gated or self.intermediate_rotation):
             self.fc1._run_persistent_gemm(
                 a_bf16_flat,
                 a_alt_bf16_flat,
@@ -8153,52 +8257,77 @@ class W4A16FusedMoeKernel:
             ):
                 token = route // Int32(self.top_k)
                 col0 = blk * Int32(128) + elem
-                x_base = token * Int32(self.hidden_size) + col0
-                if cutlass.const_expr(self.broadcast_suh):
-                    s_base = col0
+                if cutlass.const_expr(self.activation_is_gated):
+                    x_base = token * Int32(self.hidden_size) + col0
+                    if cutlass.const_expr(self.broadcast_suh):
+                        s_base = col0
+                    else:
+                        s_base = expert * Int32(self.hidden_size) + col0
+                    out_base = route * Int32(self.hidden_size) + col0
+
+                    x0 = cutlass.Float16(
+                        x_input_flat[x_base + Int32(0)].to(cutlass.Float32)
+                    ).to(cutlass.Float32)
+                    x1 = cutlass.Float16(
+                        x_input_flat[x_base + Int32(1)].to(cutlass.Float32)
+                    ).to(cutlass.Float32)
+                    x2 = cutlass.Float16(
+                        x_input_flat[x_base + Int32(2)].to(cutlass.Float32)
+                    ).to(cutlass.Float32)
+                    x3 = cutlass.Float16(
+                        x_input_flat[x_base + Int32(3)].to(cutlass.Float32)
+                    ).to(cutlass.Float32)
+                    sg0 = suh_gate_flat[s_base + Int32(0)].to(cutlass.Float32)
+                    sg1 = suh_gate_flat[s_base + Int32(1)].to(cutlass.Float32)
+                    sg2 = suh_gate_flat[s_base + Int32(2)].to(cutlass.Float32)
+                    sg3 = suh_gate_flat[s_base + Int32(3)].to(cutlass.Float32)
+                    su0 = suh_up_flat[s_base + Int32(0)].to(cutlass.Float32)
+                    su1 = suh_up_flat[s_base + Int32(1)].to(cutlass.Float32)
+                    su2 = suh_up_flat[s_base + Int32(2)].to(cutlass.Float32)
+                    su3 = suh_up_flat[s_base + Int32(3)].to(cutlass.Float32)
+
+                    g0 = cutlass.Float16(x0 * sg0).to(cutlass.Float32)
+                    g1 = cutlass.Float16(x1 * sg1).to(cutlass.Float32)
+                    g2 = cutlass.Float16(x2 * sg2).to(cutlass.Float32)
+                    g3 = cutlass.Float16(x3 * sg3).to(cutlass.Float32)
+                    u0 = cutlass.Float16(x0 * su0).to(cutlass.Float32)
+                    u1 = cutlass.Float16(x1 * su1).to(cutlass.Float32)
+                    u2 = cutlass.Float16(x2 * su2).to(cutlass.Float32)
+                    u3 = cutlass.Float16(x3 * su3).to(cutlass.Float32)
+                    gh0, gh1, gh2, gh3 = self._had128_quad(g0, g1, g2, g3, lane)
+                    uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
+                    a_gate_flat[out_base + Int32(0)] = cutlass.Float16(gh0)
+                    a_gate_flat[out_base + Int32(1)] = cutlass.Float16(gh1)
+                    a_gate_flat[out_base + Int32(2)] = cutlass.Float16(gh2)
+                    a_gate_flat[out_base + Int32(3)] = cutlass.Float16(gh3)
+                    a_up_flat[out_base + Int32(0)] = cutlass.Float16(uh0)
+                    a_up_flat[out_base + Int32(1)] = cutlass.Float16(uh1)
+                    a_up_flat[out_base + Int32(2)] = cutlass.Float16(uh2)
+                    a_up_flat[out_base + Int32(3)] = cutlass.Float16(uh3)
                 else:
-                    s_base = expert * Int32(self.hidden_size) + col0
-                out_base = route * Int32(self.hidden_size) + col0
-
-                x0 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(0)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x1 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(1)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x2 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(2)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                x3 = cutlass.Float16(
-                    x_input_flat[x_base + Int32(3)].to(cutlass.Float32)
-                ).to(cutlass.Float32)
-                sg0 = suh_gate_flat[s_base + Int32(0)].to(cutlass.Float32)
-                sg1 = suh_gate_flat[s_base + Int32(1)].to(cutlass.Float32)
-                sg2 = suh_gate_flat[s_base + Int32(2)].to(cutlass.Float32)
-                sg3 = suh_gate_flat[s_base + Int32(3)].to(cutlass.Float32)
-                su0 = suh_up_flat[s_base + Int32(0)].to(cutlass.Float32)
-                su1 = suh_up_flat[s_base + Int32(1)].to(cutlass.Float32)
-                su2 = suh_up_flat[s_base + Int32(2)].to(cutlass.Float32)
-                su3 = suh_up_flat[s_base + Int32(3)].to(cutlass.Float32)
-
-                g0 = cutlass.Float16(x0 * sg0).to(cutlass.Float32)
-                g1 = cutlass.Float16(x1 * sg1).to(cutlass.Float32)
-                g2 = cutlass.Float16(x2 * sg2).to(cutlass.Float32)
-                g3 = cutlass.Float16(x3 * sg3).to(cutlass.Float32)
-                u0 = cutlass.Float16(x0 * su0).to(cutlass.Float32)
-                u1 = cutlass.Float16(x1 * su1).to(cutlass.Float32)
-                u2 = cutlass.Float16(x2 * su2).to(cutlass.Float32)
-                u3 = cutlass.Float16(x3 * su3).to(cutlass.Float32)
-                gh0, gh1, gh2, gh3 = self._had128_quad(g0, g1, g2, g3, lane)
-                uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
-                a_gate_flat[out_base + Int32(0)] = cutlass.Float16(gh0)
-                a_gate_flat[out_base + Int32(1)] = cutlass.Float16(gh1)
-                a_gate_flat[out_base + Int32(2)] = cutlass.Float16(gh2)
-                a_gate_flat[out_base + Int32(3)] = cutlass.Float16(gh3)
-                a_up_flat[out_base + Int32(0)] = cutlass.Float16(uh0)
-                a_up_flat[out_base + Int32(1)] = cutlass.Float16(uh1)
-                a_up_flat[out_base + Int32(2)] = cutlass.Float16(uh2)
-                a_up_flat[out_base + Int32(3)] = cutlass.Float16(uh3)
+                    col0_i64 = Int64(col0)
+                    x_off = Int64(token) * Int64(self.hidden_size) + col0_i64
+                    if cutlass.const_expr(self.broadcast_suh):
+                        s_off = col0_i64
+                    else:
+                        s_off = Int64(expert) * Int64(self.hidden_size) + col0_i64
+                    out_off = Int64(route) * Int64(self.hidden_size) + col0_i64
+                    xw0, xw1 = ld_global_nc_v2_u32(
+                        get_ptr_as_int64(x_input_flat, x_off)
+                    )
+                    sw0, sw1 = ld_global_nc_v2_u32(
+                        get_ptr_as_int64(suh_up_flat, s_off)
+                    )
+                    xh0 = cvt_bf16x2_to_f16x2(xw0)
+                    xh1 = cvt_bf16x2_to_f16x2(xw1)
+                    u0, u1 = f16x2_to_f32x2(half2_mul(xh0, sw0))
+                    u2, u3 = f16x2_to_f32x2(half2_mul(xh1, sw1))
+                    uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
+                    st_global_v2_u32(
+                        get_ptr_as_int64(a_up_flat, out_off),
+                        pack_f32x2_to_f16x2(uh0, uh1),
+                        pack_f32x2_to_f16x2(uh2, uh3),
+                    )
             unit += gw_stride
 
     @cute.jit
@@ -8547,7 +8676,265 @@ class W4A16FusedMoeKernel:
             unit += gw_stride
 
     @cute.jit
+    def _run_activation_compact_ungated_relu2(
+        self,
+        fc1_bf16_flat: cute.Tensor,
+        activated_bf16_flat: cute.Tensor,
+        rot_scales_flat: cute.Tensor,
+        packed_route_indices: cute.Tensor,
+        block_expert_ids: cute.Tensor,
+        packed_route_count: cute.Tensor,
+        weight_num_experts: Int32,
+        tid: Int32,
+        cta: Int32,
+        grid_x: Int32,
+        active_m: cutlass.Int32,
+    ):
+        lane = tid & Int32(31)
+        warp_in_cta = tid >> Int32(5)
+        warps_per_cta = Int32(self.cta_threads // 32)
+        nblk = Int32(self.intermediate_size // 128)
+        live_routes = active_m * Int32(self.top_k)
+        route_count = packed_route_count[Int32(0)].to(Int32)
+        fc1_cols_i64 = Int64(self.fc1_cols)
+        isz_i64 = Int64(self.intermediate_size)
+        rot_row_i64 = Int64(2 * self.intermediate_size)
+        fc1_base = get_ptr_as_int64(fc1_bf16_flat, Int64(0))
+        act_base = get_ptr_as_int64(activated_bf16_flat, Int64(0))
+        rot_base = get_ptr_as_int64(rot_scales_flat, Int64(0))
+        gwarp = cta * warps_per_cta + warp_in_cta
+        gw_stride = grid_x * warps_per_cta
+        total_units = route_count * nblk
+        elem = lane * Int32(4)
+        unit = gwarp
+        while unit < total_units:
+            route_pos = unit // nblk
+            blk = unit - route_pos * nblk
+            row = packed_route_indices[route_pos].to(Int32)
+            expert = block_expert_ids[route_pos // Int32(self.moe_block_size)].to(Int32)
+            if (
+                row >= Int32(0)
+                and row < live_routes
+                and expert >= Int32(0)
+                and expert < weight_num_experts
+            ):
+                col0_i64 = Int64(blk * Int32(128) + elem)
+                u_byte_off = (Int64(row) * fc1_cols_i64 + col0_i64) * Int64(2)
+                s_byte_off = (Int64(expert) * rot_row_i64 + col0_i64) * Int64(2)
+                up01, up23 = ld_global_nc_v2_u32(fc1_base + u_byte_off)
+                svu01, svu23 = ld_global_nc_v2_u32(rot_base + s_byte_off)
+                sd01, sd23 = ld_global_nc_v2_u32(rot_base + s_byte_off + isz_i64 * Int64(2))
+                u0, u1 = f16x2_to_f32x2(up01)
+                u2, u3 = f16x2_to_f32x2(up23)
+                uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
+                svu0, svu1 = f16x2_to_f32x2(svu01)
+                svu2, svu3 = f16x2_to_f32x2(svu23)
+                sd0, sd1 = f16x2_to_f32x2(sd01)
+                sd2, sd3 = f16x2_to_f32x2(sd23)
+                # Exact trellis_transform.py:92-101 BF16 ReLU^2 boundary.
+                r0 = cutlass.max(
+                    cutlass.BFloat16(uh0 * svu0).to(cutlass.Float32),
+                    cutlass.Float32(0.0),
+                )
+                r1 = cutlass.max(
+                    cutlass.BFloat16(uh1 * svu1).to(cutlass.Float32),
+                    cutlass.Float32(0.0),
+                )
+                r2 = cutlass.max(
+                    cutlass.BFloat16(uh2 * svu2).to(cutlass.Float32),
+                    cutlass.Float32(0.0),
+                )
+                r3 = cutlass.max(
+                    cutlass.BFloat16(uh3 * svu3).to(cutlass.Float32),
+                    cutlass.Float32(0.0),
+                )
+                a0 = cutlass.BFloat16(r0 * r0).to(cutlass.Float32) * sd0
+                a1 = cutlass.BFloat16(r1 * r1).to(cutlass.Float32) * sd1
+                a2 = cutlass.BFloat16(r2 * r2).to(cutlass.Float32) * sd2
+                a3 = cutlass.BFloat16(r3 * r3).to(cutlass.Float32) * sd3
+                o0, o1, o2, o3 = self._had128_quad(a0, a1, a2, a3, lane)
+                out_byte_off = (Int64(row) * isz_i64 + col0_i64) * Int64(2)
+                st_global_v2_u32(
+                    act_base + out_byte_off,
+                    pack_f32x2_to_f16x2(o0, o1),
+                    pack_f32x2_to_f16x2(o2, o3),
+                )
+            unit += gw_stride
+
+    @cute.jit
+    def _run_activation_ws_chunked_ungated_relu2(
+        self,
+        fc1_bf16_flat: cute.Tensor,
+        activated_bf16_flat: cute.Tensor,
+        rot_scales_flat: cute.Tensor,
+        packed_route_indices: cute.Tensor,
+        block_expert_ids: cute.Tensor,
+        packed_route_count: cute.Tensor,
+        weight_num_experts: Int32,
+        tid: Int32,
+        cta: Int32,
+        grid_x: Int32,
+        active_m: cutlass.Int32,
+    ):
+        lane = tid & Int32(31)
+        warp_in_cta = tid >> Int32(5)
+        warps_per_cta = Int32(self.cta_threads // 32)
+        nblk = Int32(self.intermediate_size // 128)
+        live_routes = active_m * Int32(self.top_k)
+        route_count = packed_route_count[Int32(0)].to(Int32)
+        fc1_cols_i64 = Int64(self.fc1_cols)
+        isz_i64 = Int64(self.intermediate_size)
+        rot_row_i64 = Int64(2 * self.intermediate_size)
+        gwarp = cta * warps_per_cta + warp_in_cta
+        gw_stride = grid_x * warps_per_cta
+        rows_per_unit = 4
+        chunks_per_rb = self.moe_block_size // rows_per_unit
+        rb_count = route_count // Int32(self.moe_block_size)
+        units_per_rb = Int32(chunks_per_rb) * nblk
+        total_units = rb_count * units_per_rb
+        elem = lane * Int32(4)
+        sg0 = _lane_bit_sign_f32(lane, Int32(1))
+        sg1 = _lane_bit_sign_f32(lane, Int32(2))
+        sg2 = _lane_bit_sign_f32(lane, Int32(4))
+        sg3 = _lane_bit_sign_f32(lane, Int32(8))
+        sg4 = _lane_bit_sign_f32(lane, Int32(16))
+        fc1_base_ptr = get_ptr_as_int64(fc1_bf16_flat, Int64(0))
+        act_base_ptr = get_ptr_as_int64(activated_bf16_flat, Int64(0))
+        rot_base_ptr = get_ptr_as_int64(rot_scales_flat, Int64(0))
+        unit = gwarp
+        while unit < total_units:
+            rb = unit // units_per_rb
+            rem = unit - rb * units_per_rb
+            chunk = rem // nblk
+            blk = rem - chunk * nblk
+            base_pos = rb * Int32(self.moe_block_size) + chunk * Int32(rows_per_unit)
+            row0 = packed_route_indices[base_pos].to(Int32)
+            expert = Int32(-1)
+            if row0 >= Int32(0) and row0 < live_routes:
+                expert = block_expert_ids[rb].to(Int32)
+            if expert >= Int32(0) and expert < weight_num_experts:
+                col0_i64 = Int64(blk * Int32(128) + elem)
+                s_byte_off = (Int64(expert) * rot_row_i64 + col0_i64) * Int64(2)
+                svu_01, svu_23 = ld_global_nc_v2_u32(rot_base_ptr + s_byte_off)
+                sd_01, sd_23 = ld_global_nc_v2_u32(
+                    rot_base_ptr + s_byte_off + isz_i64 * Int64(2)
+                )
+                row_cur = row0
+                ok_cur = Int32(1)
+                u_ptr_init = fc1_base_ptr + (Int64(row0) * fc1_cols_i64 + col0_i64) * Int64(2)
+                up01_cur, up23_cur = ld_global_nc_v2_u32(u_ptr_init)
+
+                svu0, svu1 = f16x2_to_f32x2(svu_01)
+                svu2, svu3 = f16x2_to_f32x2(svu_23)
+                sd0, sd1 = f16x2_to_f32x2(sd_01)
+                sd2, sd3 = f16x2_to_f32x2(sd_23)
+                for r_idx in cutlass.range_constexpr(rows_per_unit):
+                    up01_nxt = Uint32(0)
+                    up23_nxt = Uint32(0)
+                    row_nxt = Int32(0)
+                    ok_nxt = Int32(0)
+                    if cutlass.const_expr(r_idx + 1 < rows_per_unit):
+                        row_nxt = packed_route_indices[base_pos + Int32(r_idx + 1)].to(Int32)
+                        ok_nxt = (row_nxt >= Int32(0) and row_nxt < live_routes).to(Int32)
+                        rv_safe = cutlass.select_(ok_nxt != Int32(0), row_nxt, Int32(0))
+                        u_ptr_nxt = (
+                            fc1_base_ptr
+                            + (Int64(rv_safe) * fc1_cols_i64 + col0_i64) * Int64(2)
+                        )
+                        up01_nxt, up23_nxt = _ld_global_nc_v2_u32_pred(u_ptr_nxt, ok_nxt)
+                    if cutlass.const_expr(r_idx == 0) or ok_cur != Int32(0):
+                        u0, u1 = f16x2_to_f32x2(up01_cur)
+                        u2, u3 = f16x2_to_f32x2(up23_cur)
+                        uh0, uh1, uh2, uh3 = self._had128_quad_branchless(
+                            u0, u1, u2, u3, sg0, sg1, sg2, sg3, sg4
+                        )
+                        # Exact trellis_transform.py:92-101 BF16 ReLU^2 boundary.
+                        r0 = cutlass.max(
+                            cutlass.BFloat16(uh0 * svu0).to(cutlass.Float32),
+                            cutlass.Float32(0.0),
+                        )
+                        r1 = cutlass.max(
+                            cutlass.BFloat16(uh1 * svu1).to(cutlass.Float32),
+                            cutlass.Float32(0.0),
+                        )
+                        r2 = cutlass.max(
+                            cutlass.BFloat16(uh2 * svu2).to(cutlass.Float32),
+                            cutlass.Float32(0.0),
+                        )
+                        r3 = cutlass.max(
+                            cutlass.BFloat16(uh3 * svu3).to(cutlass.Float32),
+                            cutlass.Float32(0.0),
+                        )
+                        a0 = cutlass.BFloat16(r0 * r0).to(cutlass.Float32) * sd0
+                        a1 = cutlass.BFloat16(r1 * r1).to(cutlass.Float32) * sd1
+                        a2 = cutlass.BFloat16(r2 * r2).to(cutlass.Float32) * sd2
+                        a3 = cutlass.BFloat16(r3 * r3).to(cutlass.Float32) * sd3
+                        o0, o1, o2, o3 = self._had128_quad_branchless(
+                            a0, a1, a2, a3, sg0, sg1, sg2, sg3, sg4
+                        )
+                        out_ptr = act_base_ptr + (Int64(row_cur) * isz_i64 + col0_i64) * Int64(2)
+                        st_global_v2_u32(
+                            out_ptr,
+                            pack_f32x2_to_f16x2(o0, o1),
+                            pack_f32x2_to_f16x2(o2, o3),
+                        )
+                    if cutlass.const_expr(r_idx + 1 < rows_per_unit):
+                        row_cur = row_nxt
+                        ok_cur = ok_nxt
+                        up01_cur = up01_nxt
+                        up23_cur = up23_nxt
+            unit += gw_stride
+
+    @cute.jit
     def _run_activation_compact(
+        self,
+        fc1_bf16_flat: cute.Tensor,
+        activated_bf16_flat: cute.Tensor,
+        rot_scales_flat: cute.Tensor,
+        packed_route_indices: cute.Tensor,
+        block_expert_ids: cute.Tensor,
+        packed_route_count: cute.Tensor,
+        expert_map_flat: cute.Tensor,
+        weight_num_experts: Int32,
+        route_num_experts: Int32,
+        tid: Int32,
+        cta: Int32,
+        grid_x: Int32,
+        active_m: cutlass.Int32,
+    ):
+        if cutlass.const_expr(not self.activation_is_gated):
+            self._run_activation_compact_ungated_relu2(
+                fc1_bf16_flat,
+                activated_bf16_flat,
+                rot_scales_flat,
+                packed_route_indices,
+                block_expert_ids,
+                packed_route_count,
+                weight_num_experts,
+                tid,
+                cta,
+                grid_x,
+                active_m,
+            )
+        else:
+            self._run_activation_compact_gated(
+                fc1_bf16_flat,
+                activated_bf16_flat,
+                rot_scales_flat,
+                packed_route_indices,
+                block_expert_ids,
+                packed_route_count,
+                expert_map_flat,
+                weight_num_experts,
+                route_num_experts,
+                tid,
+                cta,
+                grid_x,
+                active_m,
+            )
+
+    @cute.jit
+    def _run_activation_compact_gated(
         self,
         fc1_bf16_flat: cute.Tensor,
         activated_bf16_flat: cute.Tensor,
@@ -8761,6 +9148,20 @@ class W4A16FusedMoeKernel:
                 expert_map_flat,
                 weight_num_experts,
                 route_num_experts,
+                tid,
+                cta,
+                grid_x,
+                active_m,
+            )
+        elif cutlass.const_expr(not self.activation_is_gated):
+            self._run_activation_ws_chunked_ungated_relu2(
+                fc1_bf16_flat,
+                activated_bf16_flat,
+                rot_scales_flat,
+                packed_route_indices,
+                block_expert_ids,
+                packed_route_count,
+                weight_num_experts,
                 tid,
                 cta,
                 grid_x,
@@ -9242,6 +9643,10 @@ class W4A16FusedMoeKernel:
         active_m: cutlass.Int32,
     ):
         if cutlass.const_expr(self.intermediate_rotation):
+            if cutlass.const_expr(not self.activation_is_gated):
+                raise ValueError(
+                    "ungated rotated activation requires compact or ws-chunked path"
+                )
             # Rotation-aware epilogue (trellis_t256 tail).  Warp-cooperative over
             # (routed-row, 128-block) units; each warp owns one 128-wide block of
             # a row's intermediate.  Per row r the FC1 output is [gate(I) | up(I)]
@@ -10012,8 +10417,14 @@ class W4A16TopKSumKernel:
                 raise ValueError(
                     "full-rotation top-k sum output dtype must be 'fp32' or 'bf16'"
                 )
-            if self.element_dtype != "fp16":
-                raise ValueError("full-rotation top-k sum requires fp16 route values")
+            if self.element_dtype not in {"fp16", "bf16"}:
+                raise ValueError("full-rotation top-k sum requires fp16 or bf16 route values")
+            if self.element_dtype == "bf16" and (
+                self.coupled_hadamard or self.reply_format != 0 or self.row_addresses
+            ):
+                raise ValueError(
+                    "bf16 full-rotation top-k sum requires uncoupled non-row-address reply_format=0"
+                )
             if self.hidden_size % 128 != 0:
                 raise ValueError(
                     "full-rotation top-k sum requires hidden_size % 128 == 0"
@@ -10381,8 +10792,12 @@ class W4A16TopKSumKernel:
                 hs2 = cutlass.Float32(0.0)
                 hs3 = cutlass.Float32(0.0)
                 if post_valid != Int32(0):
-                    v0, v1 = f16x2_to_f32x2(p01)
-                    v2, v3 = f16x2_to_f32x2(p23)
+                    if cutlass.const_expr(self.is_fp16):
+                        v0, v1 = f16x2_to_f32x2(p01)
+                        v2, v3 = f16x2_to_f32x2(p23)
+                    else:
+                        v0, v1 = bfloat2_to_float2_scaled(p01, cutlass.Float32(1.0))
+                        v2, v3 = bfloat2_to_float2_scaled(p23, cutlass.Float32(1.0))
                     h0, h1, h2, h3 = self._had128_quad(v0, v1, v2, v3, lane)
                     s0, s1 = f16x2_to_f32x2(post_sp01)
                     s2, s3 = f16x2_to_f32x2(post_sp23)
@@ -10886,8 +11301,12 @@ class W4A16TopKSumKernel:
                         sp01, sp23 = ld_global_nc_v2_u32(
                             get_ptr_as_int64(svh_flat, Int64(sbase))
                         )
-                        v0, v1 = f16x2_to_f32x2(p01)
-                        v2, v3 = f16x2_to_f32x2(p23)
+                        if cutlass.const_expr(self.is_fp16):
+                            v0, v1 = f16x2_to_f32x2(p01)
+                            v2, v3 = f16x2_to_f32x2(p23)
+                        else:
+                            v0, v1 = bfloat2_to_float2_scaled(p01, cutlass.Float32(1.0))
+                            v2, v3 = bfloat2_to_float2_scaled(p23, cutlass.Float32(1.0))
                         h0, h1, h2, h3 = self._had128_quad(v0, v1, v2, v3, lane)
                         s0, s1 = f16x2_to_f32x2(sp01)
                         s2, s3 = f16x2_to_f32x2(sp23)
@@ -11117,8 +11536,12 @@ class W4A16TopKSumKernel:
                             p01, p23 = _ld_global_nc_v2_u32_evict_first(
                                 get_ptr_as_int64(fc2_flat, base), fc2_policy
                             )
-                        v0, v1 = f16x2_to_f32x2(p01)
-                        v2, v3 = f16x2_to_f32x2(p23)
+                        if cutlass.const_expr(self.is_fp16):
+                            v0, v1 = f16x2_to_f32x2(p01)
+                            v2, v3 = f16x2_to_f32x2(p23)
+                        else:
+                            v0, v1 = bfloat2_to_float2_scaled(p01, cutlass.Float32(1.0))
+                            v2, v3 = bfloat2_to_float2_scaled(p23, cutlass.Float32(1.0))
                         h0, h1, h2, h3 = self._had128_quad(v0, v1, v2, v3, lane)
                         s0, s1 = f16x2_to_f32x2(sp01)
                         s2, s3 = f16x2_to_f32x2(sp23)
@@ -11366,8 +11789,12 @@ class W4A16TopKSumKernel:
         sg3: cutlass.Float32,
         sg4: cutlass.Float32,
     ):
-        v0, v1 = f16x2_to_f32x2(p01)
-        v2, v3 = f16x2_to_f32x2(p23)
+        if cutlass.const_expr(self.is_fp16):
+            v0, v1 = f16x2_to_f32x2(p01)
+            v2, v3 = f16x2_to_f32x2(p23)
+        else:
+            v0, v1 = bfloat2_to_float2_scaled(p01, cutlass.Float32(1.0))
+            v2, v3 = bfloat2_to_float2_scaled(p23, cutlass.Float32(1.0))
         h0, h1, h2, h3 = self._had128_quad_branchless(
             v0, v1, v2, v3, sg0, sg1, sg2, sg3, sg4
         )

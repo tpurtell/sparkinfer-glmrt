@@ -1,0 +1,526 @@
+"""CPU-only structural, ABI, fail-closed guard, cache-key, and meta-buffer tests
+for Item #574 Phase 1a (Ergo EXL3 K4 MUL1 ungated relu2 grouped MoE + rotated
+fail-closed ExpertPartial).
+"""
+from __future__ import annotations
+
+import inspect
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+pytest.importorskip("cutlass")
+
+from b12x.integration.cuteafd.ergo_exl3_rank import (
+    EXPERTS as ERGO_EXPERTS,
+    HIDDEN as ERGO_HIDDEN,
+    INTERMEDIATE as ERGO_INTERMEDIATE,
+    TOPK as ERGO_TOPK,
+    compile_ergo_exl3_rot_partial_aot,
+)
+from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mixed_trellis_module
+from b12x.moe._shared.kernels.w4a16.expert_partial import (
+    ExpertPartial,
+    ExpertPartialChecked,
+    compile_expert_partial_aot,
+    partial_row_bytes,
+)
+from b12x.moe._shared.kernels.w4a16.kernel import (
+    W4A16FusedMoeKernel,
+    W4A16GemmKernel,
+    W4A16TopKSumKernel,
+)
+from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
+    MixedTrellisBuffers,
+    MixedTrellisCompileResult,
+    W4A16MixedTrellisKernel,
+    compile_mixed_trellis,
+    compile_mixed_trellis3,
+    make_mixed_trellis_buffers,
+)
+from b12x.moe._shared.kernels.w4a16.mixed_trellis_ws import W4A16MixedTrellisWSKernel
+
+
+def _mock_cuda_props(monkeypatch, *, sms: int = 48, smem: int = 101376) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: SimpleNamespace(
+            multi_processor_count=sms,
+            shared_memory_per_block_optin=smem,
+        ),
+    )
+
+
+def _base_ungated_moe_kwargs(**overrides) -> dict:
+    kwargs = dict(
+        size_m=16,
+        hidden_size=8192,
+        intermediate_size=768,
+        num_experts=16,
+        top_k=8,
+        activation="relu2",
+        swiglu_limit=None,
+        apply_router_weight_on_input=False,
+        zero_fc2_output=False,
+        fc1_tile_n=128,
+        fc1_tile_k=64,
+        fc2_tile_n=128,
+        fc2_tile_k=64,
+        moe_block_size=8,
+        max_m_blocks=128,
+        element_dtype="fp16",
+        fc2_dtype="bf16",
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        w13_layout="trellis_t256_proj",
+        trellis_bits=4,
+        trellis_codebook="mul1",
+        intermediate_rotation=True,
+        full_rotation=True,
+        workspace_sms=48,
+        rotation_input_dtype="bf16",
+        broadcast_suh=False,
+        direct_topk_routes=False,
+        schedule_whole_tiles=True,
+        fused_input_rotation=False,
+        activation_output_a8=False,
+    )
+    kwargs.update(overrides)
+    return kwargs
+
+
+@pytest.mark.parametrize("width", [640, 768])
+@pytest.mark.parametrize("fc2_dtype", ["fp16", "bf16"])
+def test_ungated_rotated_relu2_constructs_for_both_ergo_widths(
+    monkeypatch, width: int, fc2_dtype: str
+) -> None:
+    """BLOCKER 3 + Catch #2: both 640 and 768 ungated rotated relu2 construct cleanly."""
+    _mock_cuda_props(monkeypatch)
+    moe = W4A16FusedMoeKernel(**_base_ungated_moe_kwargs(intermediate_size=width, fc2_dtype=fc2_dtype))
+    assert moe.activation == "relu2"
+    assert moe.activation_is_gated is False
+    assert moe.intermediate_rotation is True
+    assert moe.full_rotation is True
+    assert moe.fc1_cols == width
+    assert moe.fc1.size_n == width
+    assert moe.fc1.fc1_is_gated is False
+    # Catch #5: rotated FC1 must NEVER run ReLU2 inside FC1 GEMM epilogue.
+    assert moe.fc1.epilogue_relu2 is False
+    assert moe.fc2_dtype == fc2_dtype
+    assert moe.fc2.output_dtype == ("bf16" if fc2_dtype == "bf16" else None)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"weight_layout": "packed_int4"}, "weight_layout"),
+        ({"w13_layout": "trellis_t256_gate_up"}, "w13_layout"),
+        ({"full_rotation": False}, "ungated intermediate_rotation"),
+        ({"element_dtype": "bf16"}, "fp16 GEMM operands"),
+        ({"rotation_input_dtype": "fp16"}, "ungated intermediate_rotation"),
+        ({"trellis_codebook": "fitq", "mixed_fitq_row_scales": True}, "ungated intermediate_rotation"),
+        ({"coupled_hadamard": True}, "ungated intermediate_rotation"),
+        ({"broadcast_suh": True}, "ungated intermediate_rotation"),
+        ({"activation_output_a8": True}, "ungated intermediate_rotation"),
+        ({"fused_input_rotation": True}, "ungated intermediate_rotation"),
+        ({"collect_activation_amax": True}, "ungated intermediate_rotation"),
+        ({"tc_decode_fused_sum": True}, "tc_decode_fused_sum|ungated intermediate_rotation"),
+        ({"direct_topk_routes": True}, "ungated intermediate_rotation"),
+        ({"apply_router_weight_on_input": True}, "router weights|ungated intermediate_rotation"),
+        ({"fc1_trellis_pair_kind": "P34", "fc2_trellis_pair_kind": "P34"}, "pair|ungated intermediate_rotation"),
+        ({"swiglu_limit": 7.0}, "swiglu_limit"),
+        ({"fc2_dtype": "fp32"}, "unsupported fc2_dtype"),
+        ({"activation": "silu", "fc2_dtype": "bf16"}, "ungated relu2"),
+        ({"activation": "swigluoai_uninterleave", "fc2_dtype": "fp16"}, "not oai"),
+    ],
+)
+def test_ungated_rotated_relu2_fail_closed_constructor_guards(
+    monkeypatch, overrides: dict, match: str
+) -> None:
+    """Every unsupported ungated rotated mode fails closed in W4A16FusedMoeKernel.__init__."""
+    _mock_cuda_props(monkeypatch)
+    kwargs = _base_ungated_moe_kwargs(**overrides)
+    with pytest.raises(ValueError, match=match):
+        W4A16FusedMoeKernel(**kwargs)
+
+
+def test_gemm_and_moe_and_ws_default_cache_keys_zero_diff(monkeypatch) -> None:
+    """Defaults omit fc1_is_gated, output_dtype, and fc2_dtype from __cache_key__ (0-diff)."""
+    _mock_cuda_props(monkeypatch)
+
+    gemm_base = dict(
+        size_m=16,
+        tile_n=128,
+        tile_k=64,
+        moe_block_size=8,
+        max_m_blocks=16,
+        num_experts=4,
+        top_k=8,
+        mul_topk_weights=False,
+        element_dtype="fp16",
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        trellis_bits=4,
+        trellis_codebook="mul1",
+        schedule_whole_tiles=True,
+    )
+    g_default = W4A16GemmKernel(
+        **gemm_base,
+        size_n=1536,
+        size_k=512,
+        w13_layout="trellis_t256_proj",
+    )
+    assert "fc1_is_gated" not in repr(g_default.__cache_key__)
+    assert "output_dtype" not in repr(g_default.__cache_key__)
+
+    g_ungated = W4A16GemmKernel(
+        **gemm_base,
+        size_n=640,
+        size_k=512,
+        w13_layout="trellis_t256_proj",
+        fc1_is_gated=False,
+    )
+    assert ("fc1_is_gated", False) in g_ungated.__cache_key__
+    assert "output_dtype" not in repr(g_ungated.__cache_key__)
+
+    g_bf16_out = W4A16GemmKernel(
+        **gemm_base,
+        size_n=512,
+        size_k=640,
+        w13_layout="packed",
+        output_dtype="bf16",
+    )
+    assert ("output_dtype", "bf16") in g_bf16_out.__cache_key__
+
+    # Gated size_n=640 still rejects (640 // 2 = 320 % 128 != 0)
+    with pytest.raises(ValueError, match="integral number of CTA N tiles"):
+        W4A16GemmKernel(
+            **gemm_base,
+            size_n=640,
+            size_k=512,
+            w13_layout="trellis_t256_proj",
+            fc1_is_gated=True,
+        )
+
+    # Gated MoE default omits fc2_dtype from __cache_key__
+    moe_gated = W4A16FusedMoeKernel(
+        **_base_ungated_moe_kwargs(activation="silu", fc2_dtype="fp16")
+    )
+    assert "fc2_dtype" not in repr(moe_gated.__cache_key__)
+
+    moe_relu2_fp16 = W4A16FusedMoeKernel(**_base_ungated_moe_kwargs(fc2_dtype="fp16"))
+    moe_relu2_bf16 = W4A16FusedMoeKernel(**_base_ungated_moe_kwargs(fc2_dtype="bf16"))
+    assert "fc2_dtype" not in repr(moe_relu2_fp16.__cache_key__)
+    assert ("fc2_dtype", "bf16") in moe_relu2_bf16.__cache_key__
+    assert moe_relu2_fp16.__cache_key__ != moe_relu2_bf16.__cache_key__
+
+    # WS kernel omits fc2_dtype when "fp16", includes when "bf16", rejects bf16 on gated
+    def _make_ws(activation: str, fc2_dtype: str, ws_tile_n=(128, 256)):
+        kw = _base_ungated_moe_kwargs(
+            size_m=256,
+            activation=activation,
+            fc2_dtype=fc2_dtype,
+            moe_block_size=16,
+            max_m_blocks=256,
+            fc1_tile_k=64,
+            fc1_tile_n=128,
+            fc2_tile_k=64,
+            fc2_tile_n=128,
+        )
+        d = W4A16FusedMoeKernel(**kw)
+        t0 = W4A16FusedMoeKernel(**{**kw, "num_experts": 15, "trellis_bits": 4})
+        t1 = W4A16FusedMoeKernel(**{**kw, "num_experts": 1, "trellis_bits": 5})
+        return W4A16MixedTrellisWSKernel(
+            driver=d,
+            tier0=t0,
+            tier1=t1,
+            descriptor_bits=9,
+            max_shared_mem=101376,
+            ws_tile_n=ws_tile_n,
+            compact_weights=True,
+            prerotate=False,
+            fc2_dtype=fc2_dtype,
+        )
+
+    ws_gated = _make_ws("silu", "fp16")
+    assert "fc2_dtype" not in repr(ws_gated.__cache_key__)
+
+    ws_ergo_fp16 = _make_ws("relu2", "fp16")
+    ws_ergo_bf16 = _make_ws("relu2", "bf16")
+    ws_ergo_n192 = _make_ws("relu2", "bf16", ws_tile_n=(192, 256))
+    assert "fc2_dtype" not in repr(ws_ergo_fp16.__cache_key__)
+    assert ("fc2_dtype", "bf16") in ws_ergo_bf16.__cache_key__
+    assert ws_ergo_fp16.__cache_key__ != ws_ergo_bf16.__cache_key__
+    assert ws_ergo_n192.ws_tiles == (192, 256)
+
+    with pytest.raises(ValueError, match="ungated"):
+        kw_g = _base_ungated_moe_kwargs(size_m=256, activation="silu", fc2_dtype="fp16", moe_block_size=16)
+        W4A16MixedTrellisWSKernel(
+            driver=W4A16FusedMoeKernel(**kw_g),
+            tier0=W4A16FusedMoeKernel(**{**kw_g, "num_experts": 15, "trellis_bits": 4}),
+            tier1=W4A16FusedMoeKernel(**{**kw_g, "num_experts": 1, "trellis_bits": 5}),
+            descriptor_bits=9,
+            max_shared_mem=101376,
+            compact_weights=True,
+            prerotate=False,
+            fc2_dtype="bf16",
+        )
+
+
+def test_compile_mixed_trellis_fail_closed_before_cuda() -> None:
+    common = dict(
+        size_m=16,
+        hidden_size=8192,
+        intermediate_size=768,
+        tier0_num_experts=256,
+        tier1_num_experts=1,
+        top_k=8,
+        max_m_blocks=128,
+        sms=48,
+        max_shared_mem=101376,
+        force_tile_config=(64, 128, 64, 128),
+        tier0_bits=4,
+        tier1_bits=5,
+        trellis_codebook="mul1",
+        activation="relu2",
+        fc2_dtype="bf16",
+        compact_weights=True,
+    )
+    for bad_overrides, match in [
+        ({"fc2_dtype": "fp32"}, "unsupported mixed Trellis fc2_dtype"),
+        ({"activation": "silu", "fc2_dtype": "bf16"}, "fc2_dtype='bf16'"),
+        ({"swiglu_limit": 7.0}, "swiglu_limit"),
+        ({"paired_boundary": "first"}, "paired_boundary"),
+        ({"activations": "a8", "warp_specialized": True}, "activations='a16'"),
+        ({"row_addresses": True, "warp_specialized": True}, "row_addresses"),
+        ({"direct_topk_routes": True}, "direct_topk_routes"),
+        ({"broadcast_suh": True}, "broadcast_suh"),
+        ({"fused_input_rotation": True}, "fused_input_rotation"),
+        ({"trellis_codebook": "fitq", "tier1_bits": 6, "compact_weights": False}, "MCG or MUL1"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            compile_mixed_trellis(**{**common, **bad_overrides})
+
+    # Three-tier mixed trellis rejects ungated activation
+    with pytest.raises(ValueError, match="gated activation"):
+        compile_mixed_trellis3(
+            size_m=16,
+            hidden_size=512,
+            intermediate_size=256,
+            tier0_num_experts=2,
+            tier1_num_experts=2,
+            tier2_num_experts=2,
+            top_k=2,
+            max_m_blocks=16,
+            sms=48,
+            max_shared_mem=101376,
+            force_tile_config=(64, 128, 64, 128),
+            activation="relu2",
+        )
+
+
+def test_meta_buffers_explicit_allocation_owners_across_all_ergo_capacities() -> None:
+    """Catch #9: rotation_gate stays FP16 across m1..m4096; fc2 aliases via allocation_owners
+    without relying on meta .data_ptr() (which is 0 for all meta tensors).
+    """
+    all_caps = [
+        # (size_m, warp_specialized, moe_block_size)
+        (1, False, 8),
+        (16, False, 8),
+        (80, False, 8),
+        (128, False, 8),
+        (256, True, 16),
+        (1024, True, 16),
+        (2048, True, 16),
+        (2752, True, 16),
+        (4096, True, 16),
+    ]
+    owner_dtypes = set()
+    for size_m, ws, blk in all_caps:
+        plan = SimpleNamespace(
+            workspace_sms=48,
+            size_m=size_m,
+            top_k=ERGO_TOPK,
+            hidden_size=ERGO_HIDDEN,
+            intermediate_size=768,
+            direct_topk_routes=False,
+            moe_block_size=blk,
+            max_m_blocks=size_m * ERGO_TOPK + 512,
+            blocks_per_sm=1,
+            row_addresses=False,
+            fused_input_rotation=False,
+            warp_specialized=ws,
+            ws_prerotate=False,
+            activation="relu2",
+            fc2_dtype="bf16",
+            topk_sum=SimpleNamespace(
+                full_rotation_output_dtype="bf16",
+                route_num_experts=ERGO_EXPERTS,
+            ),
+        )
+        buf = make_mixed_trellis_buffers(plan, device=torch.device("meta"), sms=48)
+        cap_rows = size_m * ERGO_TOPK
+        # Owner dtype MUST stay FP16 uniformly across all capacities (no Exl3WorkspaceLayout conflict)
+        assert buf.rotation_gate.dtype == torch.float16
+        owner_dtypes.add(buf.rotation_gate.dtype)
+        # No wasted duplicate rotation_up buffer for ungated cooperative OR WS
+        assert buf.rotation_up is buf.rotation_gate
+        # Ungated FC1 is 1 * intermediate_size (not 2x)
+        assert tuple(buf.fc1.shape) == (cap_rows, 768)
+        assert buf.fc1.dtype == torch.float16
+        assert tuple(buf.activated.shape) == (cap_rows, 768)
+        assert buf.activated.dtype == torch.float16
+        # fc2 is BF16 view aliasing rotation_gate via explicit allocation_owners metadata
+        assert buf.fc2.dtype == torch.bfloat16
+        assert tuple(buf.fc2.shape) == (cap_rows, ERGO_HIDDEN)
+        assert buf.fc2.numel() * buf.fc2.element_size() == buf.rotation_gate.numel() * buf.rotation_gate.element_size()
+        assert buf.allocation_owners == {"fc2": "rotation_gate"}
+        # Confirm meta data_ptr() is 0 everywhere (proving why explicit allocation_owners is mandatory!)
+        assert buf.fc1.untyped_storage().data_ptr() == 0
+        assert buf.rotation_gate.untyped_storage().data_ptr() == 0
+        assert buf.fc2.untyped_storage().data_ptr() == 0
+    assert owner_dtypes == {torch.float16}
+
+    # Gated FP16 default keeps allocation_owners is None and distinct rotation_up on cooperative
+    gated_plan = SimpleNamespace(
+        workspace_sms=48,
+        size_m=16,
+        top_k=8,
+        hidden_size=4096,
+        intermediate_size=768,
+        direct_topk_routes=False,
+        moe_block_size=8,
+        max_m_blocks=512,
+        blocks_per_sm=1,
+        row_addresses=False,
+        fused_input_rotation=False,
+        warp_specialized=False,
+        ws_prerotate=False,
+        activation="silu",
+        fc2_dtype="fp16",
+        topk_sum=SimpleNamespace(full_rotation_output_dtype="bf16", route_num_experts=256),
+    )
+    gated_buf = make_mixed_trellis_buffers(gated_plan, device=torch.device("meta"), sms=48)
+    assert gated_buf.allocation_owners is None
+    assert gated_buf.fc2 is gated_buf.rotation_gate
+    assert gated_buf.rotation_up is not gated_buf.rotation_gate
+    assert tuple(gated_buf.fc1.shape) == (16 * 8, 2 * 768)
+
+
+@pytest.mark.parametrize(
+    ("rank", "expected_640", "expected_768"),
+    [
+        (0, 170, 86),
+        (1, 170, 86),
+        (2, 171, 85),
+        (3, 171, 85),
+        (4, 171, 85),
+        (5, 171, 85),
+    ],
+)
+def test_compact_trellis_layout_ungated_ergo_tp6_rotated_widths(
+    rank: int, expected_640: int, expected_768: int
+) -> None:
+    """Verify 7-row compact descriptor ABI with gate_counts==(0,0) on all 6 Ergo TP6 ranks
+    (171x640 + 85x768 and 170x640 + 86x768) plus 1 padded K5 dummy slot.
+    """
+    # Actual Ergo RankUnits::Rotated ownership pattern (world=6, layer=0, 32 H128 units).
+    widths = [
+        sum(1 for u in range(ERGO_INTERMEDIATE // 128) if (32 * e + u) % 6 == rank) * 128
+        for e in range(ERGO_EXPERTS)
+    ]
+    assert widths.count(640) == expected_640
+    assert widths.count(768) == expected_768
+    # 256 K4 experts in tier 0, 1 padded slot (slot 256) for tier 1 (K5 dummy).
+    gate_row = [-1] * (ERGO_EXPERTS + 1)
+    up_row = [*range(ERGO_EXPERTS), -1]
+    down_row = [*range(ERGO_EXPERTS), -1]
+    width_row = [*widths, -1]
+
+    packed, payloads, counts = mixed_trellis_module._compact_trellis_layout(
+        [gate_row, up_row, down_row, width_row],
+        hidden_size=ERGO_HIDDEN,
+        intermediate_size=768,
+        bits=(4, 5),
+        descriptor_bits=9,
+    )
+    assert len(packed) == 7
+    assert counts == ((0, ERGO_EXPERTS, ERGO_EXPERTS), (0, 0, 0))
+    # Zero gate bytes; tier0 up and down bytes match sum(H * w_e * 4 / 32) int32 elements exactly.
+    expected_i32 = sum(ERGO_HIDDEN * w * 4 // 32 for w in widths)
+    assert payloads == ((expected_i32, expected_i32), (0, 0))
+    assert all(v == -1 for v in packed[4])  # gate offsets all -1
+    assert packed[5][0] == 0
+    assert packed[6][0] == 0
+    assert packed[5][-1] == -1 and packed[6][-1] == -1
+
+
+def test_expert_partial_abi_and_ergo_rot_partial_validation() -> None:
+    """Verify 6-pointer shipping ABI vs 7-pointer checked ABI and Ergo format validation."""
+    base_params = list(inspect.signature(ExpertPartial.__call__).parameters.keys())
+    checked_params = list(inspect.signature(ExpertPartialChecked.__call__).parameters.keys())
+    assert "nonfinite_flag" not in base_params
+    assert checked_params == [
+        *base_params[:7],  # self, fc2, svh, ids, expert_map, row_map, out
+        "nonfinite_flag",
+        *base_params[7:],  # region_rows, rows, local_experts, experts, stream
+    ]
+
+    # Default ExpertPartial works with shipping defaults
+    op_default = ExpertPartial(4096, 8, "bf16", rotated=True)
+    assert op_default.fc2_dtype == "fp16" and op_default.check_nonfinite is False
+
+    # Rejects bf16 when rotated=False and non-bool check_nonfinite
+    with pytest.raises(ValueError, match="rotated=True"):
+        ExpertPartial(8192, 8, "i8", rotated=False, fc2_dtype="bf16")
+    with pytest.raises(ValueError, match="unsupported expert partial fc2_dtype"):
+        ExpertPartial(8192, 8, "i8", rotated=True, fc2_dtype="fp32")
+    with pytest.raises(ValueError, match="check_nonfinite must be a bool"):
+        ExpertPartial(8192, 8, "i8", rotated=True, check_nonfinite=1)  # type: ignore[arg-type]
+
+    # compile_ergo_exl3_rot_partial_aot rejects unsupported formats before compilation
+    for bad_fmt in ("i8r", "i6", "fp4", "invalid"):
+        with pytest.raises(ValueError, match="unsupported rotated Ergo EXL3 partial format"):
+            compile_ergo_exl3_rot_partial_aot(format=bad_fmt)
+
+    # Verify Ergo partial row bytes for all 4 Phase 1a wire formats
+    assert partial_row_bytes(ERGO_HIDDEN, "bf16") == ERGO_HIDDEN * 2
+    assert partial_row_bytes(ERGO_HIDDEN, "nvfp4r") == ERGO_HIDDEN // 2 + ERGO_HIDDEN // 16 + 16
+    assert partial_row_bytes(ERGO_HIDDEN, "fp8") == ERGO_HIDDEN + ERGO_HIDDEN // 32
+    assert partial_row_bytes(ERGO_HIDDEN, "i8") == ERGO_HIDDEN + ERGO_HIDDEN // 32 + ERGO_HIDDEN // 64
+
+
+def test_topk_sum_bf16_admission_and_guards() -> None:
+    """W4A16TopKSumKernel admits element_dtype='bf16' strictly for uncoupled reply_format=0."""
+    k_bf16 = W4A16TopKSumKernel(
+        topk=8,
+        hidden_size=8192,
+        element_dtype="bf16",
+        full_rotation=True,
+        full_rotation_output_dtype="bf16",
+        num_experts=256,
+        route_num_experts=256,
+        use_expert_map=True,
+    )
+    assert k_bf16.is_fp16 is False
+    for bad_kw in (
+        {"coupled_hadamard": True},
+        {"reply_format": 1},
+        {"row_addresses": True},
+    ):
+        with pytest.raises(ValueError, match="bf16 full-rotation top-k sum"):
+            W4A16TopKSumKernel(
+                topk=8,
+                hidden_size=8192,
+                element_dtype="bf16",
+                full_rotation=True,
+                full_rotation_output_dtype="bf16",
+                num_experts=256,
+                route_num_experts=256,
+                use_expert_map=True,
+                **bad_kw,
+            )

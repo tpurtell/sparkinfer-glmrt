@@ -40,6 +40,10 @@ from b12x._lib.intrinsics import (
 )
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils import current_cuda_stream, make_ptr
+from b12x.moe._shared.kernels.activations import (
+    is_gated_moe_activation,
+    normalize_moe_activation,
+)
 from b12x.moe._shared.trellis_codebooks import (
     FITQ,
     FITQ_CODES,
@@ -153,6 +157,8 @@ class MixedTrellisCompileResult:
     fitq_ws_a8_tok_exp_off: int = field(default=0, kw_only=True)
     fitq_ws_a8_prerotate: bool = field(default=False, kw_only=True)
     fitq_ws_a8_in_kernel_finalize: bool = field(default=False, kw_only=True)
+    activation: str = field(default="silu", kw_only=True)
+    fc2_dtype: str = field(default="fp16", kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -191,7 +197,7 @@ def _normalize_mixed_trellis_format(
 @dataclass(frozen=True)
 class MixedTrellisRotations:
     intermediate: torch.Tensor
-    gate_suh: torch.Tensor
+    gate_suh: torch.Tensor | None
     up_suh: torch.Tensor
     down_svh: torch.Tensor
 
@@ -296,6 +302,7 @@ class MixedTrellisBuffers:
     fc2_scratch: torch.Tensor
     workspace: torch.Tensor
     ws_a8_contract: FitqWsA8ScratchContract | None = None
+    allocation_owners: dict[str, str] | None = None
 
 
 class MixedTrellisTier(Protocol):
@@ -304,7 +311,7 @@ class MixedTrellisTier(Protocol):
     num_experts: int
     trellis_codebook: str | int
     intermediate_rotations: torch.Tensor
-    gate_suh: torch.Tensor
+    gate_suh: torch.Tensor | None
     up_suh: torch.Tensor
     down_svh: torch.Tensor
     w13: torch.Tensor
@@ -400,6 +407,8 @@ class W4A16MixedTrellisKernel:
         if paired_boundary not in (None, "first", "last"):
             raise ValueError("paired boundary must be first, last, or None")
         if paired_boundary is not None:
+            if not is_gated_moe_activation(driver.activation):
+                raise ValueError("paired boundary requires a gated activation")
             if driver.intermediate_size < 256 or driver.intermediate_size % 128:
                 raise ValueError("paired boundary requires at least two whole resident H128 blocks")
             for moe in (driver, tier0, tier1):
@@ -586,9 +595,12 @@ class W4A16MixedTrellisKernel:
         # FC1 half boundary aligned to whole CTA N tiles.
         descriptor_row = Int32(2)
         if cutlass.const_expr(is_fc1):
-            fc1_half_tiles = Int32(self.driver.fc1.n_tiles // 2)
-            descriptor_row = Int32(0)
-            if output_n_tile >= fc1_half_tiles:
+            if cutlass.const_expr(self.driver.activation_is_gated):
+                fc1_half_tiles = Int32(self.driver.fc1.n_tiles // 2)
+                descriptor_row = Int32(0)
+                if output_n_tile >= fc1_half_tiles:
+                    descriptor_row = Int32(1)
+            else:
                 descriptor_row = Int32(1)
         if combined_expert >= Int32(0) and combined_expert < total_experts:
             descriptor = descriptor_map[
@@ -614,8 +626,12 @@ class W4A16MixedTrellisKernel:
                 compact_weight = (weight_offset, live_width, is_fc1, full_width)
                 if cutlass.const_expr(not full_width):
                     if cutlass.const_expr(is_fc1):
-                        if output_n_tile % fc1_half_tiles >= live_width // Int32(self.driver.fc1.tile_n):
-                            descriptor = Int32(-1)
+                        if cutlass.const_expr(self.driver.activation_is_gated):
+                            if output_n_tile % fc1_half_tiles >= live_width // Int32(self.driver.fc1.tile_n):
+                                descriptor = Int32(-1)
+                        else:
+                            if output_n_tile >= live_width // Int32(self.driver.fc1.tile_n):
+                                descriptor = Int32(-1)
                     else:
                         reduce_tile_count = live_width // Int32(self.driver.fc2.tile_k)
             if cutlass.const_expr(self.paired_boundary is not None):
@@ -648,8 +664,11 @@ class W4A16MixedTrellisKernel:
                 # independent count, since per-projection membership lets the
                 # two differ. Both remain real bounds.
                 if cutlass.const_expr(is_fc1):
-                    tier0_in_bounds = local_expert < tier0_gate_experts
-                    if output_n_tile >= fc1_half_tiles:
+                    if cutlass.const_expr(self.driver.activation_is_gated):
+                        tier0_in_bounds = local_expert < tier0_gate_experts
+                        if output_n_tile >= fc1_half_tiles:
+                            tier0_in_bounds = local_expert < tier0_up_experts
+                    else:
                         tier0_in_bounds = local_expert < tier0_up_experts
                 else:
                     tier0_in_bounds = local_expert < tier0_fc2_experts
@@ -687,8 +706,11 @@ class W4A16MixedTrellisKernel:
                         active_size_m,
                     )
                 if cutlass.const_expr(is_fc1):
-                    tier1_in_bounds = local_expert < tier1_gate_experts
-                    if output_n_tile >= fc1_half_tiles:
+                    if cutlass.const_expr(self.driver.activation_is_gated):
+                        tier1_in_bounds = local_expert < tier1_gate_experts
+                        if output_n_tile >= fc1_half_tiles:
+                            tier1_in_bounds = local_expert < tier1_up_experts
+                    else:
                         tier1_in_bounds = local_expert < tier1_up_experts
                 else:
                     tier1_in_bounds = local_expert < tier1_fc2_experts
@@ -763,9 +785,12 @@ class W4A16MixedTrellisKernel:
         total_experts = tier0_num_experts + tier1_num_experts
         descriptor_row = Int32(2)
         if cutlass.const_expr(is_fc1):
-            fc1_half_tiles = Int32(self.driver.fc1.n_tiles // 2)
-            descriptor_row = Int32(0)
-            if output_n_tile >= fc1_half_tiles:
+            if cutlass.const_expr(self.driver.activation_is_gated):
+                fc1_half_tiles = Int32(self.driver.fc1.n_tiles // 2)
+                descriptor_row = Int32(0)
+                if output_n_tile >= fc1_half_tiles:
+                    descriptor_row = Int32(1)
+            else:
                 descriptor_row = Int32(1)
         if combined_expert >= Int32(0) and combined_expert < total_experts:
             descriptor = descriptor_map[
@@ -775,9 +800,13 @@ class W4A16MixedTrellisKernel:
                 tier = descriptor >> Int32(self.descriptor_bits)
                 local_expert = descriptor & Int32((1 << self.descriptor_bits) - 1)
                 if cutlass.const_expr(is_fc1):
-                    tier0_in_bounds = local_expert < tier0_gate_experts
-                    tier1_in_bounds = local_expert < tier1_gate_experts
-                    if output_n_tile >= fc1_half_tiles:
+                    if cutlass.const_expr(self.driver.activation_is_gated):
+                        tier0_in_bounds = local_expert < tier0_gate_experts
+                        tier1_in_bounds = local_expert < tier1_gate_experts
+                        if output_n_tile >= fc1_half_tiles:
+                            tier0_in_bounds = local_expert < tier0_up_experts
+                            tier1_in_bounds = local_expert < tier1_up_experts
+                    else:
                         tier0_in_bounds = local_expert < tier0_up_experts
                         tier1_in_bounds = local_expert < tier1_up_experts
                 else:
@@ -872,18 +901,32 @@ class W4A16MixedTrellisKernel:
         tier1_experts = cutlass.Int64(tier1_num_experts)
         total_experts = tier0_experts + tier1_experts
 
-        t0_w13 = cute.make_tensor(
-            t0_w13_ptr,
-            layout=cute.make_layout(
-                (
-                    tier0_gate
-                    * cutlass.Int64(self.hidden_size // 16)
-                    * cutlass.Int64(self.driver.fc1_cols // 16)
-                    * cutlass.Int64(8 * self.tier0.trellis_bits),
+        if cutlass.const_expr(self.driver.activation_is_gated):
+            t0_w13 = cute.make_tensor(
+                t0_w13_ptr,
+                layout=cute.make_layout(
+                    (
+                        tier0_gate
+                        * cutlass.Int64(self.hidden_size // 16)
+                        * cutlass.Int64(self.driver.fc1_cols // 16)
+                        * cutlass.Int64(8 * self.tier0.trellis_bits),
+                    ),
+                    stride=(1,),
                 ),
-                stride=(1,),
-            ),
-        )
+            )
+        else:
+            t0_w13 = cute.make_tensor(
+                t0_w13_ptr,
+                layout=cute.make_layout(
+                    (
+                        cutlass.Int64(tier0_up_experts)
+                        * cutlass.Int64(self.hidden_size // 16)
+                        * cutlass.Int64(self.driver.fc1_cols // 16)
+                        * cutlass.Int64(8 * self.tier0.trellis_bits),
+                    ),
+                    stride=(1,),
+                ),
+            )
         t0_w2 = cute.make_tensor(
             t0_w2_ptr,
             layout=cute.make_layout(
@@ -896,18 +939,32 @@ class W4A16MixedTrellisKernel:
                 stride=(1,),
             ),
         )
-        t1_w13 = cute.make_tensor(
-            t1_w13_ptr,
-            layout=cute.make_layout(
-                (
-                    tier1_gate
-                    * cutlass.Int64(self.hidden_size // 16)
-                    * cutlass.Int64(self.driver.fc1_cols // 16)
-                    * cutlass.Int64(8 * self.tier1.trellis_bits),
+        if cutlass.const_expr(self.driver.activation_is_gated):
+            t1_w13 = cute.make_tensor(
+                t1_w13_ptr,
+                layout=cute.make_layout(
+                    (
+                        tier1_gate
+                        * cutlass.Int64(self.hidden_size // 16)
+                        * cutlass.Int64(self.driver.fc1_cols // 16)
+                        * cutlass.Int64(8 * self.tier1.trellis_bits),
+                    ),
+                    stride=(1,),
                 ),
-                stride=(1,),
-            ),
-        )
+            )
+        else:
+            t1_w13 = cute.make_tensor(
+                t1_w13_ptr,
+                layout=cute.make_layout(
+                    (
+                        cutlass.Int64(tier1_up_experts)
+                        * cutlass.Int64(self.hidden_size // 16)
+                        * cutlass.Int64(self.driver.fc1_cols // 16)
+                        * cutlass.Int64(8 * self.tier1.trellis_bits),
+                    ),
+                    stride=(1,),
+                ),
+            )
         t1_w2 = cute.make_tensor(
             t1_w2_ptr,
             layout=cute.make_layout(
@@ -1017,13 +1074,22 @@ class W4A16MixedTrellisKernel:
                 (route_num_experts.to(cutlass.Int64),), stride=(1,)
             ),
         )
-        intermediate_rotations = cute.make_tensor(
-            intermediate_rotations_ptr,
-            layout=cute.make_layout(
-                (total_experts * cutlass.Int64(3 * self.intermediate_size),),
-                stride=(1,),
-            ),
-        )
+        if cutlass.const_expr(self.driver.activation_is_gated):
+            intermediate_rotations = cute.make_tensor(
+                intermediate_rotations_ptr,
+                layout=cute.make_layout(
+                    (total_experts * cutlass.Int64(3 * self.intermediate_size),),
+                    stride=(1,),
+                ),
+            )
+        else:
+            intermediate_rotations = cute.make_tensor(
+                intermediate_rotations_ptr,
+                layout=cute.make_layout(
+                    (total_experts * cutlass.Int64(2 * self.intermediate_size),),
+                    stride=(1,),
+                ),
+            )
         suh_rows = total_experts
         if cutlass.const_expr(self.driver.broadcast_suh):
             suh_rows = cutlass.Int64(1)
@@ -1184,15 +1250,34 @@ class W4A16MixedTrellisKernel:
                 for j in cutlass.range_constexpr(self.top_k):
                     expert_j = experts[j]
                     if expert_j >= Int32(0):
-                        s_off = expert_j * hidden + col
-                        out_off = (token * Int32(self.top_k) + Int32(j)) * hidden + col
-                        for proj in cutlass.range_constexpr(2):
-                            suh = gate_suh
-                            out = a_gate
-                            if cutlass.const_expr(proj == 1):
-                                suh = up_suh
-                                out = a_up
-                            sw0, sw1 = ld_global_nc_v2_u32(get_ptr_as_int64(suh, s_off))
+                        if cutlass.const_expr(self.driver.activation_is_gated):
+                            s_off = expert_j * hidden + col
+                            out_off = (token * Int32(self.top_k) + Int32(j)) * hidden + col
+                            for proj in cutlass.range_constexpr(2):
+                                suh = gate_suh
+                                out = a_gate
+                                if cutlass.const_expr(proj == 1):
+                                    suh = up_suh
+                                    out = a_up
+                                sw0, sw1 = ld_global_nc_v2_u32(get_ptr_as_int64(suh, s_off))
+                                s0, s1 = half2_to_float2_scaled(sw0, cutlass.Float32(1.0))
+                                s2, s3 = half2_to_float2_scaled(sw1, cutlass.Float32(1.0))
+                                v0, v1 = half2_to_float2_scaled(
+                                    pack_f32x2_to_f16x2(x0 * s0, x1 * s1), cutlass.Float32(1.0)
+                                )
+                                v2, v3 = half2_to_float2_scaled(
+                                    pack_f32x2_to_f16x2(x2 * s2, x3 * s3), cutlass.Float32(1.0)
+                                )
+                                h0, h1, h2, h3 = self.driver._had128_quad(v0, v1, v2, v3, lane)
+                                st_global_v2_u32(
+                                    get_ptr_as_int64(out, out_off),
+                                    pack_f32x2_to_f16x2(h0, h1),
+                                    pack_f32x2_to_f16x2(h2, h3),
+                                )
+                        else:
+                            s_off = Int64(expert_j) * Int64(self.hidden_size) + Int64(col)
+                            out_off = (Int64(token) * Int64(self.top_k) + Int64(j)) * Int64(self.hidden_size) + Int64(col)
+                            sw0, sw1 = ld_global_nc_v2_u32(get_ptr_as_int64(up_suh, s_off))
                             s0, s1 = half2_to_float2_scaled(sw0, cutlass.Float32(1.0))
                             s2, s3 = half2_to_float2_scaled(sw1, cutlass.Float32(1.0))
                             v0, v1 = half2_to_float2_scaled(
@@ -1203,7 +1288,7 @@ class W4A16MixedTrellisKernel:
                             )
                             h0, h1, h2, h3 = self.driver._had128_quad(v0, v1, v2, v3, lane)
                             st_global_v2_u32(
-                                get_ptr_as_int64(out, out_off),
+                                get_ptr_as_int64(a_up, out_off),
                                 pack_f32x2_to_f16x2(h0, h1),
                                 pack_f32x2_to_f16x2(h2, h3),
                             )
@@ -1279,70 +1364,107 @@ class W4A16MixedTrellisKernel:
                     ok_cur = (ex0 >= Int32(0)).to(Int32)
                     safe_ex0 = cutlass.select_(ok_cur != Int32(0), ex0, Int32(0))
                     s0_off = (Int64(safe_ex0) * hidden_i64 + col_i64) * Int64(2)
-                    cur_gw0, cur_gw1 = _ld_global_nc_v2_u32_pred(gsuh_base + s0_off, ok_cur)
-                    cur_uw0, cur_uw1 = _ld_global_nc_v2_u32_pred(usuh_base + s0_off, ok_cur)
-                    xh0 = cvt_bf16x2_to_f16x2_via_f32(xw0)
-                    xh1 = cvt_bf16x2_to_f16x2_via_f32(xw1)
-                    j = Int32(0)
-                    while j < topk_i32:
-                        next_j = j + Int32(1)
-                        ok_nxt = Int32(0)
-                        nxt_gw0 = Uint32(0)
-                        nxt_gw1 = Uint32(0)
-                        nxt_uw0 = Uint32(0)
-                        nxt_uw1 = Uint32(0)
-                        if next_j < topk_i32:
-                            ex_nxt = cute.arch.shuffle_sync(my_expert, next_j)
-                            ok_nxt = (ex_nxt >= Int32(0)).to(Int32)
-                            safe_nxt = cutlass.select_(ok_nxt != Int32(0), ex_nxt, Int32(0))
-                            sn_off = (Int64(safe_nxt) * hidden_i64 + col_i64) * Int64(2)
-                            nxt_gw0, nxt_gw1 = _ld_global_nc_v2_u32_pred(
-                                gsuh_base + sn_off, ok_nxt
-                            )
-                            nxt_uw0, nxt_uw1 = _ld_global_nc_v2_u32_pred(
-                                usuh_base + sn_off, ok_nxt
-                            )
-                        if ok_cur != Int32(0):
-                            gv0, gv1 = f16x2_to_f32x2(half2_mul(xh0, cur_gw0))
-                            gv2, gv3 = f16x2_to_f32x2(half2_mul(xh1, cur_gw1))
-                            uv0, uv1 = f16x2_to_f32x2(half2_mul(xh0, cur_uw0))
-                            uv2, uv3 = f16x2_to_f32x2(half2_mul(xh1, cur_uw1))
-                            gh0, gh1, gh2, gh3, uh0, uh1, uh2, uh3 = (
-                                self.driver._had128_quad_pair_branchless(
-                                    gv0,
-                                    gv1,
-                                    gv2,
-                                    gv3,
-                                    uv0,
-                                    uv1,
-                                    uv2,
-                                    uv3,
-                                    sg0,
-                                    sg1,
-                                    sg2,
-                                    sg3,
-                                    sg4,
+                    if cutlass.const_expr(self.driver.activation_is_gated):
+                        cur_gw0, cur_gw1 = _ld_global_nc_v2_u32_pred(gsuh_base + s0_off, ok_cur)
+                        cur_uw0, cur_uw1 = _ld_global_nc_v2_u32_pred(usuh_base + s0_off, ok_cur)
+                        xh0 = cvt_bf16x2_to_f16x2_via_f32(xw0)
+                        xh1 = cvt_bf16x2_to_f16x2_via_f32(xw1)
+                        j = Int32(0)
+                        while j < topk_i32:
+                            next_j = j + Int32(1)
+                            ok_nxt = Int32(0)
+                            nxt_gw0 = Uint32(0)
+                            nxt_gw1 = Uint32(0)
+                            nxt_uw0 = Uint32(0)
+                            nxt_uw1 = Uint32(0)
+                            if next_j < topk_i32:
+                                ex_nxt = cute.arch.shuffle_sync(my_expert, next_j)
+                                ok_nxt = (ex_nxt >= Int32(0)).to(Int32)
+                                safe_nxt = cutlass.select_(ok_nxt != Int32(0), ex_nxt, Int32(0))
+                                sn_off = (Int64(safe_nxt) * hidden_i64 + col_i64) * Int64(2)
+                                nxt_gw0, nxt_gw1 = _ld_global_nc_v2_u32_pred(
+                                    gsuh_base + sn_off, ok_nxt
                                 )
-                            )
-                            out_byte_off = (
-                                (tok_base_i64 + Int64(j)) * hidden_i64 + col_i64
-                            ) * Int64(2)
-                            st_global_v2_u32(
-                                ag_base + out_byte_off,
-                                pack_f32x2_to_f16x2(gh0, gh1),
-                                pack_f32x2_to_f16x2(gh2, gh3),
-                            )
-                            st_global_v2_u32(
-                                au_base + out_byte_off,
-                                pack_f32x2_to_f16x2(uh0, uh1),
-                                pack_f32x2_to_f16x2(uh2, uh3),
-                            )
-                        ok_cur = ok_nxt
-                        cur_gw0 = nxt_gw0
-                        cur_gw1 = nxt_gw1
-                        cur_uw0 = nxt_uw0
-                        cur_uw1 = nxt_uw1
-                        j = next_j
+                                nxt_uw0, nxt_uw1 = _ld_global_nc_v2_u32_pred(
+                                    usuh_base + sn_off, ok_nxt
+                                )
+                            if ok_cur != Int32(0):
+                                gv0, gv1 = f16x2_to_f32x2(half2_mul(xh0, cur_gw0))
+                                gv2, gv3 = f16x2_to_f32x2(half2_mul(xh1, cur_gw1))
+                                uv0, uv1 = f16x2_to_f32x2(half2_mul(xh0, cur_uw0))
+                                uv2, uv3 = f16x2_to_f32x2(half2_mul(xh1, cur_uw1))
+                                gh0, gh1, gh2, gh3, uh0, uh1, uh2, uh3 = (
+                                    self.driver._had128_quad_pair_branchless(
+                                        gv0,
+                                        gv1,
+                                        gv2,
+                                        gv3,
+                                        uv0,
+                                        uv1,
+                                        uv2,
+                                        uv3,
+                                        sg0,
+                                        sg1,
+                                        sg2,
+                                        sg3,
+                                        sg4,
+                                    )
+                                )
+                                out_byte_off = (
+                                    (tok_base_i64 + Int64(j)) * hidden_i64 + col_i64
+                                ) * Int64(2)
+                                st_global_v2_u32(
+                                    ag_base + out_byte_off,
+                                    pack_f32x2_to_f16x2(gh0, gh1),
+                                    pack_f32x2_to_f16x2(gh2, gh3),
+                                )
+                                st_global_v2_u32(
+                                    au_base + out_byte_off,
+                                    pack_f32x2_to_f16x2(uh0, uh1),
+                                    pack_f32x2_to_f16x2(uh2, uh3),
+                                )
+                            ok_cur = ok_nxt
+                            cur_gw0 = nxt_gw0
+                            cur_gw1 = nxt_gw1
+                            cur_uw0 = nxt_uw0
+                            cur_uw1 = nxt_uw1
+                            j = next_j
+                    else:
+                        cur_uw0, cur_uw1 = _ld_global_nc_v2_u32_pred(usuh_base + s0_off, ok_cur)
+                        xh0 = cvt_bf16x2_to_f16x2_via_f32(xw0)
+                        xh1 = cvt_bf16x2_to_f16x2_via_f32(xw1)
+                        j = Int32(0)
+                        while j < topk_i32:
+                            next_j = j + Int32(1)
+                            ok_nxt = Int32(0)
+                            nxt_uw0 = Uint32(0)
+                            nxt_uw1 = Uint32(0)
+                            if next_j < topk_i32:
+                                ex_nxt = cute.arch.shuffle_sync(my_expert, next_j)
+                                ok_nxt = (ex_nxt >= Int32(0)).to(Int32)
+                                safe_nxt = cutlass.select_(ok_nxt != Int32(0), ex_nxt, Int32(0))
+                                sn_off = (Int64(safe_nxt) * hidden_i64 + col_i64) * Int64(2)
+                                nxt_uw0, nxt_uw1 = _ld_global_nc_v2_u32_pred(
+                                    usuh_base + sn_off, ok_nxt
+                                )
+                            if ok_cur != Int32(0):
+                                uv0, uv1 = f16x2_to_f32x2(half2_mul(xh0, cur_uw0))
+                                uv2, uv3 = f16x2_to_f32x2(half2_mul(xh1, cur_uw1))
+                                uh0, uh1, uh2, uh3 = self.driver._had128_quad_branchless(
+                                    uv0, uv1, uv2, uv3, sg0, sg1, sg2, sg3, sg4
+                                )
+                                out_byte_off = (
+                                    (tok_base_i64 + Int64(j)) * hidden_i64 + col_i64
+                                ) * Int64(2)
+                                st_global_v2_u32(
+                                    au_base + out_byte_off,
+                                    pack_f32x2_to_f16x2(uh0, uh1),
+                                    pack_f32x2_to_f16x2(uh2, uh3),
+                                )
+                            ok_cur = ok_nxt
+                            cur_uw0 = nxt_uw0
+                            cur_uw1 = nxt_uw1
+                            j = next_j
                     blk += Int32(1)
             else:
                 experts = []
@@ -1365,15 +1487,34 @@ class W4A16MixedTrellisKernel:
                     for j in cutlass.range_constexpr(self.top_k):
                         expert_j = experts[j]
                         if expert_j >= Int32(0):
-                            s_off = expert_j * hidden + col
-                            out_off = (token * Int32(self.top_k) + Int32(j)) * hidden + col
-                            for proj in cutlass.range_constexpr(2):
-                                suh = gate_suh
-                                out = a_gate
-                                if cutlass.const_expr(proj == 1):
-                                    suh = up_suh
-                                    out = a_up
-                                sw0, sw1 = ld_global_nc_v2_u32(get_ptr_as_int64(suh, s_off))
+                            if cutlass.const_expr(self.driver.activation_is_gated):
+                                s_off = expert_j * hidden + col
+                                out_off = (token * Int32(self.top_k) + Int32(j)) * hidden + col
+                                for proj in cutlass.range_constexpr(2):
+                                    suh = gate_suh
+                                    out = a_gate
+                                    if cutlass.const_expr(proj == 1):
+                                        suh = up_suh
+                                        out = a_up
+                                    sw0, sw1 = ld_global_nc_v2_u32(get_ptr_as_int64(suh, s_off))
+                                    s0, s1 = half2_to_float2_scaled(sw0, cutlass.Float32(1.0))
+                                    s2, s3 = half2_to_float2_scaled(sw1, cutlass.Float32(1.0))
+                                    v0, v1 = half2_to_float2_scaled(
+                                        pack_f32x2_to_f16x2(x0 * s0, x1 * s1), cutlass.Float32(1.0)
+                                    )
+                                    v2, v3 = half2_to_float2_scaled(
+                                        pack_f32x2_to_f16x2(x2 * s2, x3 * s3), cutlass.Float32(1.0)
+                                    )
+                                    h0, h1, h2, h3 = self.driver._had128_quad(v0, v1, v2, v3, lane)
+                                    st_global_v2_u32(
+                                        get_ptr_as_int64(out, out_off),
+                                        pack_f32x2_to_f16x2(h0, h1),
+                                        pack_f32x2_to_f16x2(h2, h3),
+                                    )
+                            else:
+                                s_off = Int64(expert_j) * Int64(self.hidden_size) + Int64(col)
+                                out_off = (Int64(token) * Int64(self.top_k) + Int64(j)) * Int64(self.hidden_size) + Int64(col)
+                                sw0, sw1 = ld_global_nc_v2_u32(get_ptr_as_int64(up_suh, s_off))
                                 s0, s1 = half2_to_float2_scaled(sw0, cutlass.Float32(1.0))
                                 s2, s3 = half2_to_float2_scaled(sw1, cutlass.Float32(1.0))
                                 v0, v1 = half2_to_float2_scaled(
@@ -1384,7 +1525,7 @@ class W4A16MixedTrellisKernel:
                                 )
                                 h0, h1, h2, h3 = self.driver._had128_quad(v0, v1, v2, v3, lane)
                                 st_global_v2_u32(
-                                    get_ptr_as_int64(out, out_off),
+                                    get_ptr_as_int64(a_up, out_off),
                                     pack_f32x2_to_f16x2(h0, h1),
                                     pack_f32x2_to_f16x2(h2, h3),
                                 )
@@ -2639,6 +2780,7 @@ def compile_mixed_trellis(
     moe_block_size: int = 8,
     rotation_input_dtype: str = "bf16",
     full_rotation_output_dtype: str = "fp32",
+    fc2_dtype: str = "fp16",
     route_ids_dtype: torch.dtype = torch.int32,
     direct_topk_routes: bool = False,
     broadcast_suh: bool = False,
@@ -2663,6 +2805,34 @@ def compile_mixed_trellis(
     _kimi_tp6_override: bool | None = None,
     _k4_decode_override: bool | None = None,
 ) -> MixedTrellisCompileResult:
+    activation = normalize_moe_activation(activation)
+    is_gated = is_gated_moe_activation(activation)
+    fc2_dtype = str(fc2_dtype).strip().lower()
+    if fc2_dtype not in ("fp16", "bf16"):
+        raise ValueError(f"unsupported mixed Trellis fc2_dtype {fc2_dtype!r}")
+    if not is_gated:
+        if activation != "relu2":
+            raise ValueError(
+                f"ungated mixed Trellis supports only activation='relu2', got {activation!r}"
+            )
+        if swiglu_limit is not None:
+            raise ValueError("ungated mixed Trellis does not accept swiglu_limit")
+        if paired_boundary is not None:
+            raise ValueError("ungated mixed Trellis does not support paired_boundary")
+        if activations != "a16":
+            raise ValueError("ungated mixed Trellis requires activations='a16'")
+        if row_addresses:
+            raise ValueError("ungated mixed Trellis does not support row_addresses")
+        if direct_topk_routes:
+            raise ValueError("ungated mixed Trellis does not support direct_topk_routes")
+        if broadcast_suh:
+            raise ValueError("ungated mixed Trellis does not support broadcast_suh")
+        if fused_input_rotation:
+            raise ValueError("ungated mixed Trellis does not support fused_input_rotation")
+        if rotation_input_dtype != "bf16":
+            raise ValueError("ungated mixed Trellis requires rotation_input_dtype='bf16'")
+        if input_format != "bf16":
+            raise ValueError("ungated mixed Trellis requires input_format='bf16'")
     if row_addresses and not 0 < int(size_m) <= 8192:
         raise ValueError("row-address WS capacity must be in 1..8192")
     if row_addresses and (not warp_specialized or activations != "a16"):
@@ -2725,6 +2895,17 @@ def compile_mixed_trellis(
         )
     if activations == "a8" and trellis_codebook not in (MCG, MUL1, FITQ):
         raise ValueError("EXL3 A8 INT8 weight conversion requires MCG, MUL1, or FITQ")
+    if not is_gated and trellis_codebook not in (MCG, MUL1):
+        raise ValueError("ungated mixed Trellis requires MCG or MUL1 codebook")
+    if fc2_dtype == "bf16" and (
+        is_gated
+        or activations != "a16"
+        or row_addresses
+        or trellis_codebook not in (MCG, MUL1)
+    ):
+        raise ValueError(
+            "mixed Trellis fc2_dtype='bf16' is supported only for ungated relu2 A16 MCG/MUL1"
+        )
     # 192-wide and unequal FC1/FC2 N tiles exist only in the warp-specialized
     # kernel; its cooperative sub-kernels (decode helpers, activation) keep 128.
     raw_fc1_tile_n, raw_fc2_tile_n = fc1_tile_n, fc2_tile_n
@@ -2774,6 +2955,7 @@ def compile_mixed_trellis(
             fc2_moe_block_size=(8 if grouped_m8_fc2 else moe_block_size),
             fc2_schedule_route_block_factor=(2 if grouped_m8_fc2 else 1),
             element_dtype="fp16",
+            fc2_dtype=fc2_dtype,
             weight_layout="trellis_t256",
             scale_format="e4m3_k32",
             w13_layout="trellis_t256_proj",
@@ -2877,6 +3059,7 @@ def compile_mixed_trellis(
                 compact_weights=compact_weights,
                 prerotate=ws_prerotate,
                 row_addresses=row_addresses,
+                fc2_dtype=fc2_dtype,
             )
         use_kimi_tp6 = (
             _kimi_tp6_override
@@ -3131,7 +3314,7 @@ def compile_mixed_trellis(
             m=size_m,
             topk=top_k,
             hidden_size=hidden_size,
-            element_dtype="fp16",
+            element_dtype=fc2_dtype,
             full_rotation=True,
             full_rotation_output_dtype=full_rotation_output_dtype,
             num_experts=total_experts,
@@ -3163,8 +3346,9 @@ def compile_mixed_trellis(
 
     compile_m = _fake_m_for_specialization(size_m)
     compile_rows = compile_m * top_k
-    fc1_cols = 2 * intermediate_size
+    fc1_cols = (2 if is_gated else 1) * intermediate_size
     cutlass_dtype = cutlass.Float16
+    fc2_cutlass_dtype = cutlass.BFloat16 if fc2_dtype == "bf16" else cutlass.Float16
     rotation_dtype = (
         cutlass.Uint8
         if input_format == "e4m3_k32"
@@ -3202,7 +3386,7 @@ def compile_mixed_trellis(
         *tier_args(),
         tensor(cutlass_dtype, compile_rows * fc1_cols),
         tensor(cutlass_dtype, compile_rows * intermediate_size),
-        tensor(cutlass_dtype, compile_rows * hidden_size),
+        tensor(fc2_cutlass_dtype, compile_rows * hidden_size),
         tensor(cutlass.Int32, compile_rows if direct_topk_routes else moe_block_size),
         tensor(
             cutlass.Int64 if route_ids_dtype == torch.int64 else cutlass.Int32,
@@ -3313,6 +3497,8 @@ def compile_mixed_trellis(
         fitq_ws_a8_tok_exp_off=int(kernel.ws_tok_exp_off) if use_fitq_ws_a8 else 0,
         fitq_ws_a8_prerotate=bool(kernel.ws_prerotate_a8) if use_fitq_ws_a8 else False,
         fitq_ws_a8_in_kernel_finalize=bool(kernel.ws_fc2_in_kernel_finalize) if use_fitq_ws_a8 else False,
+        activation=activation,
+        fc2_dtype=fc2_dtype,
     )
     _CACHE[cache_key] = result
     return result
@@ -3349,6 +3535,8 @@ def compile_mixed_trellis3(
 ) -> MixedTrellis3CompileResult:
     """Compile the dedicated three-bitrate cooperative Trellis grid."""
 
+    if not is_gated_moe_activation(normalize_moe_activation(activation)):
+        raise ValueError("three-tier mixed Trellis requires a gated activation")
     schedule = parse_decode_schedule(decode_schedule)
     if schedule is not None and (schedule.fc1_prefetch_k_tiles or schedule.fc2_prefetch_k_tiles or schedule.phase_prefetch):
         raise ValueError("multi-tier decode schedules support evict-first only")
@@ -3628,7 +3816,9 @@ def _make_mixed_trellis_buffers(
             f"{route_blocks} blocks, but the launch was compiled for "
             f"{launch.max_m_blocks}"
         )
-    fc1_cols = 2 * launch.intermediate_size
+    is_gated = is_gated_moe_activation(getattr(launch, "activation", "silu"))
+    fc2_dtype = getattr(launch, "fc2_dtype", "fp16")
+    fc1_cols = (2 if is_gated else 1) * launch.intermediate_size
     if getattr(launch, "fitq_ws_a8_fused_reduce", False):
         ws_words = max(
             max(sms * 4, launch.blocks_per_sm * sms) + 256,
@@ -3715,7 +3905,7 @@ def _make_mixed_trellis_buffers(
     # rotate FC1 inputs in shared memory) never write or read the per-route
     # up copy; the gate buffer then only backs the FC2 output.
     rotation_up = rotation_gate
-    if not (
+    if is_gated and not (
         getattr(launch, "fused_input_rotation", False)
         or (getattr(launch, "warp_specialized", False)
             and not getattr(launch, "ws_prerotate", False))
@@ -3723,6 +3913,12 @@ def _make_mixed_trellis_buffers(
         rotation_up = torch.empty(
             (capacity_rows, launch.hidden_size), dtype=torch.float16, device=device
         )
+    if fc2_dtype == "bf16":
+        fc2 = rotation_gate.view(torch.bfloat16)
+        allocation_owners: dict[str, str] | None = {"fc2": "rotation_gate"}
+    else:
+        fc2 = rotation_gate
+        allocation_owners = None
     return MixedTrellisBuffers(
         rotation_gate=rotation_gate,
         rotation_up=rotation_up,
@@ -3732,7 +3928,7 @@ def _make_mixed_trellis_buffers(
             dtype=torch.float16,
             device=device,
         ),
-        fc2=rotation_gate,
+        fc2=fc2,
         output=torch.empty(
             (launch.size_m,) if launch.row_addresses else (launch.size_m, launch.hidden_size),
             dtype=(
@@ -3775,6 +3971,7 @@ def _make_mixed_trellis_buffers(
             dtype=torch.int32,
             device=device,
         ),
+        allocation_owners=allocation_owners,
     )
 
 
@@ -4081,11 +4278,16 @@ def combine_trellis_rotations(
 ) -> MixedTrellisRotations:
     """Materialize one tier-ordered table set once during model preparation."""
     tiers = (tier0, tier1, *additional_tiers)
+    gate_suh = (
+        None
+        if any(tier.gate_suh is None for tier in tiers)
+        else torch.cat(tuple(tier.gate_suh for tier in tiers), dim=0).contiguous()
+    )
     return MixedTrellisRotations(
         intermediate=torch.cat(
             tuple(tier.intermediate_rotations for tier in tiers), dim=0
         ).contiguous(),
-        gate_suh=torch.cat(tuple(tier.gate_suh for tier in tiers), dim=0).contiguous(),
+        gate_suh=gate_suh,
         up_suh=torch.cat(tuple(tier.up_suh for tier in tiers), dim=0).contiguous(),
         down_svh=torch.cat(tuple(tier.down_svh for tier in tiers), dim=0).contiguous(),
     )
@@ -4360,7 +4562,8 @@ def bind_mixed_trellis(
     """Validate immutable two-tier artifacts and bind their launch pointers."""
 
     _require_capture_safe_descriptor_metadata(descriptor_map)
-    if (gate_experts is None) != (up_experts is None):
+    is_gated = is_gated_moe_activation(getattr(launch, "activation", "silu"))
+    if is_gated and (gate_experts is None) != (up_experts is None):
         raise ValueError(
             "mixed Trellis projection-tight storage requires paired "
             "gate_experts/up_experts"
@@ -4369,8 +4572,14 @@ def bind_mixed_trellis(
         int(launch.tier0_num_experts),
         int(launch.tier1_num_experts),
     )
-    gate_counts = _mixed_trellis_projection_counts("gate_experts", gate_experts, counts)
+    gate_counts = _mixed_trellis_projection_counts(
+        "gate_experts", gate_experts, counts if is_gated else (0, 0)
+    )
     up_counts = _mixed_trellis_projection_counts("up_experts", up_experts, counts)
+    if not is_gated and gate_counts != (0, 0):
+        raise ValueError(
+            f"ungated mixed Trellis requires gate_experts==(0, 0), got {gate_counts}"
+        )
     tiers = (tier0, tier1)
     bits = (launch.tier0_bits, launch.tier1_bits)
     device = tier0.w13.device
@@ -4449,16 +4658,11 @@ def bind_mixed_trellis(
         up_counts=up_counts,
         descriptor_bits=_descriptor_bits(route_num_experts),
     )
-    for name, table, expected_elements in (
+    rotation_checks: list[tuple[str, torch.Tensor, int]] = [
         (
             "intermediate rotations",
             rotations.intermediate,
-            total_experts * 3 * launch.intermediate_size,
-        ),
-        (
-            "gate SUH",
-            rotations.gate_suh,
-            (1 if launch.broadcast_suh else total_experts) * launch.hidden_size,
+            total_experts * (3 if is_gated else 2) * launch.intermediate_size,
         ),
         (
             "up SUH",
@@ -4470,7 +4674,30 @@ def bind_mixed_trellis(
             rotations.down_svh,
             (1 if launch.broadcast_svh else total_experts) * launch.hidden_size,
         ),
-    ):
+    ]
+    if is_gated:
+        if rotations.gate_suh is None:
+            raise ValueError("mixed Trellis gate SUH is required for gated activations")
+        rotation_checks.insert(
+            1,
+            (
+                "gate SUH",
+                rotations.gate_suh,
+                (1 if launch.broadcast_suh else total_experts) * launch.hidden_size,
+            ),
+        )
+    elif rotations.gate_suh is not None and int(rotations.gate_suh.numel()) > 0:
+        if (
+            rotations.gate_suh.dtype != torch.float16
+            or rotations.gate_suh.device != device
+            or not rotations.gate_suh.is_contiguous()
+            or int(rotations.gate_suh.data_ptr()) % 16 != 0
+        ):
+            raise ValueError(
+                f"mixed Trellis gate SUH must be contiguous fp16 on {device} "
+                "with at least 16-byte alignment"
+            )
+    for name, table, expected_elements in rotation_checks:
         if (
             table.dtype != torch.float16
             or table.device != device
@@ -4482,6 +4709,11 @@ def bind_mixed_trellis(
                 f"mixed Trellis {name} must be contiguous fp16 on {device} "
                 f"with {expected_elements} elements and at least 16-byte alignment"
             )
+    bound_gate_suh_ptr = (
+        rotations.gate_suh.data_ptr()
+        if (is_gated or (rotations.gate_suh is not None and int(rotations.gate_suh.numel()) > 0))
+        else rotations.up_suh.data_ptr()
+    )
     w2_fitq_scale_bound: float | None = None
     fitq_ws_a8_accum_shift: int | None = None
     fitq_ws_a8_certified = False
@@ -4541,7 +4773,7 @@ def bind_mixed_trellis(
         ),
         gate_suh_ptr=make_ptr(
             cutlass.Float16,
-            rotations.gate_suh.data_ptr(),
+            bound_gate_suh_ptr,
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
@@ -4928,6 +5160,19 @@ def run_bound_mixed_trellis(
             "mixed Trellis block-expert buffer is below request capacity"
         )
     fitq_fused = bool(getattr(launch, "fitq_ws_a8_fused_reduce", False))
+    fc2_is_bf16 = (not fitq_fused) and getattr(launch, "fc2_dtype", "fp16") == "bf16"
+    if not fitq_fused:
+        expected_fc2_dtype = torch.bfloat16 if fc2_is_bf16 else torch.float16
+        if (
+            buffers.fc2.dtype != expected_fc2_dtype
+            or buffers.fc2.device != binding.device
+            or not buffers.fc2.is_contiguous()
+            or int(buffers.fc2.data_ptr()) % 16 != 0
+        ):
+            raise ValueError(
+                "mixed Trellis fc2 buffer must be contiguous, 16-byte-aligned "
+                f"{expected_fc2_dtype} on {binding.device}"
+            )
     fitq_accum_shift = (
         _validate_fitq_ws_a8_runtime_contract(x, topk_weights, topk_ids, binding, buffers)
         if fitq_fused
@@ -5026,7 +5271,7 @@ def run_bound_mixed_trellis(
     topk_sum_extra_args = (Int32(fitq_accum_shift),) if fitq_fused else ()
     launch.topk_sum.compiled(
         make_ptr(
-            cutlass.Float16,
+            cutlass.BFloat16 if fc2_is_bf16 else cutlass.Float16,
             (
                 buffers.workspace.data_ptr() + 1536
                 if fitq_fused
@@ -5178,6 +5423,8 @@ def bind_mixed_trellis3(
         up_counts=up_counts,
         descriptor_bits=_descriptor_bits(route_num_experts),
     )
+    if rotations.gate_suh is None:
+        raise ValueError("mixed Trellis gate SUH is required for three-tier launches")
     for name, table, expected_elements in (
         (
             "intermediate rotations",
