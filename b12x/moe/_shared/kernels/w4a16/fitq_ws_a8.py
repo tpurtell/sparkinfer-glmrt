@@ -1856,7 +1856,12 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         self.broadcast_svh = bool(broadcast_svh)
         self.full_rotation_output_bf16 = str(full_rotation_output_dtype) == "bf16"
         self.ws_prerotate = False
-        self.ws_dynamic = bool(dynamic_tiles)
+        # SyAv tiers on SM121 (GB10) always claim tiles dynamically: with the
+        # static round-robin an expert's route blocks start on different CTAs
+        # at different times and each streams the expert's weights from
+        # LPDDR5X again (Qwen4 MoE layer, K2: m1024 2524 -> 1294 us, m4096
+        # 9119 -> 4251 us). Bit-identical, and static per capacity and device.
+        self.ws_dynamic = bool(dynamic_tiles) or bool(self.ws_has_syav and cc == (12, 1))
         self.ws_bidir_claim = bool(self.ws_dynamic)
         self.ws_stream_store = False
         self.ws_claim_state_words = 0

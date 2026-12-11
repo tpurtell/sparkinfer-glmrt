@@ -754,7 +754,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             else int(self.WS_ACT_CTAS_PER_SM)
         )
 
-        # Timing probes only (wrong numerics): nodecode, nomma, norot; a_l2
+        # Timing probes only (wrong numerics): nodecode, nomma, norot, nozp (SyAv); a_l2
         # (every input row is row 0), w_l2 (every tile streams the first
         # tile's weights), nostore (no output stores).
 
@@ -2878,6 +2878,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             x0, x1 = fitq_syav_windows(t0, t1, t2, o0, o1, cross, kind)
             b_frag = fitq_syav_windows_to_half2x4(x0, x1, k0, k1)
             self._ws_mma_step(active, mb_count, chain, jj, acc, a_regs, b_frag)
+        if cutlass.const_expr("nozp" in self.ws_exp):
+            return
         zp = Uint32(FITQ_SYAV_ZERO_POINT * 0x10001)
         for mb in cutlass.range_constexpr(active):
             # Every column of the constant-B MMA is the same row sum, so the

@@ -2981,7 +2981,9 @@ def compile_mixed_trellis(
                     or _decode_policy.enable_k4_decode
                 )
                 and trellis_codebook in (MCG, MUL1, FITQ)
-                and not fitq_syav
+                # SyAv decodes here only as the (K2 t2, K3 t3) pair, admitted by
+                # its own decode policy (fitq_k23_sm121).
+                and (not fitq_syav or (int(tier0_bits), int(tier1_bits)) == (2, 3))
                 and rotation_input_dtype == "bf16"
                 and int(size_m) <= 80
                 and int(moe_block_size) == 8

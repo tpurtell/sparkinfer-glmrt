@@ -495,6 +495,20 @@ def resolve_k4_mul1_ws_policy(
         )
         return replace(pol, **ws_override) if ws_override else pol
 
+    # 7. FITQ SyAv (2, 3) routed experts (K2 t2 / K3 t3) on SM121 (GB10).
+    if (
+        cc == (12, 1)
+        and str(codebook).strip().lower() == FITQ
+        and (int(tier0_bits), int(tier1_bits)) == (2, 3)
+    ):
+        # Dynamic tile claims share an expert's weight stream through L2
+        # (Qwen4 MoE layer, K2 WS A16: m1024 1464 -> 1430 us, m4096 4920 ->
+        # 4781 us). Measured and not taken: bidirectional claims (tie), stream
+        # stores (+3%), fused FC1 activation (+3..12%), a 4-stage input ring
+        # (tie) and hoisted prerotation (+30..44%).
+        pol = K4Mul1WSPolicy(profile_id="fitq_k23_sm121", force_dynamic_tiles=True)
+        return replace(pol, **ws_override) if ws_override else pol
+
     return K4Mul1WSPolicy()
 
 
@@ -718,6 +732,29 @@ def resolve_k4_mul1_decode_policy(
             return replace(pol, **decode_override) if decode_override else pol
         pol = K4Mul1DecodePolicy(
             profile_id="fitq_k46_sm121",
+            enable_k4_decode=(full_rotation_output_dtype in ("fp32", "bf16")),
+            preserve_parent_shared_words=True,
+            use_bw_aw_decode=False,
+            use_branchless_rot=True,
+            use_act_l2_evict=True,
+            sync_before_poll_and_epilogue=True,
+            static_persistent_dispatch=True,
+            keep_l2_small_m1=False,
+            wait_nanosleep=32,
+        )
+        return replace(pol, **decode_override) if decode_override else pol
+
+    # 7. FITQ SyAv (2, 3) routed experts (K2 t2 / K3 t3) on SM121: the same
+    #    static persistent small-M / med-M decode as (4, 6). SM120 keeps the
+    #    cooperative kernel.
+    if (
+        cc == (12, 1)
+        and str(codebook).strip().lower() == FITQ
+        and (int(tier0_bits), int(tier1_bits)) == (2, 3)
+        and not compact_weights
+    ):
+        pol = K4Mul1DecodePolicy(
+            profile_id="fitq_k23_sm121",
             enable_k4_decode=(full_rotation_output_dtype in ("fp32", "bf16")),
             preserve_parent_shared_words=True,
             use_bw_aw_decode=False,
