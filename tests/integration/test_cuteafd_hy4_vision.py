@@ -165,9 +165,12 @@ def test_dynamic_attention_segments_isolate_images_and_skip_padding(lengths):
 
 
 def test_segmented_attention_keeps_single_segment_key():
-    require_b12x()
+    # Both rejections happen before compilation, so this runs on a CPU host.
     from b12x.integration.cuteafd.vision_dynamic_attention import compile_dynamic_vision_attention_aot
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="segments"):
         compile_dynamic_vision_attention_aot(heads=16, dim=72, segments=0)
-    with pytest.raises(ValueError):
-        compile_dynamic_vision_attention_aot(heads=16, dim=96)
+    with pytest.raises(ValueError, match="segments"):
+        compile_dynamic_vision_attention_aot(heads=16, dim=72, segments=65)
+    # 16x96 is the supported Hy4 geometry (6a8ed140); 16x64 stays unsupported.
+    with pytest.raises(ValueError, match="dynamic vision attention requires"):
+        compile_dynamic_vision_attention_aot(heads=16, dim=64)
