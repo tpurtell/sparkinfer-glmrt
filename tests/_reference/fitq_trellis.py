@@ -2,18 +2,33 @@
 
 Storage contract: GPTQModel ``docs/exl3-fitq-layout.md``. The code math is the
 FITQ format's (https://github.com/Morrowmake/fitq, Apache-2.0; ``FORMAT.md``
-sections 5.2, 6.3 and 6.7). The coarse state is read bit by bit from the
-circular stream, as the format's normative decoder does, rather than with the
-word shifts the kernels use.
+sections 5.2, 6.1, 6.2, 6.3 and 6.7). The trellis state is read bit by bit from
+the circular stream, as the format's normative decoder does, rather than with
+the word shifts the kernels use.
+
+Codes: the split-trellis ``fitq_t4`` / ``fitq_t6`` (section 6.3), ``fitq_plain8``
+(5.2), and the SyAv family (6.2), table-driven over its step width ``kS``:
+``fitq_t2`` (8), ``fitq_t2p5`` (10) and ``fitq_t3`` (12). A SyAv tile is its
+stream words in order (layout section 3.3). ``fitq_t2p5`` (2.5 bits, 20 words
+per tile) has no integer MC width; it is decoded here for the format's sake.
 """
 import numpy as np
 import torch
 
-BITS = {"fitq_t4": 4, "fitq_t6": 6, "fitq_plain8": 8}
+BITS = {"fitq_t2": 2, "fitq_t2p5": 2.5, "fitq_t3": 3, "fitq_t4": 4, "fitq_t6": 6, "fitq_plain8": 8}
 K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
 K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
-CENTRE = {"fitq_t4": 28.5, "fitq_t6": 112.5, "fitq_plain8": 128.0}
-UNIT_BITS = {"fitq_t4": 0x3DF62ACF, "fitq_t6": 0x3D16A4F8}
+# FORMAT.md 6.2: one 4-constant table, one mask and one centre for the whole SyAv family; kS bits per step.
+SYAV_KS = {"fitq_t2": 8, "fitq_t2p5": 10, "fitq_t3": 12}
+SYAV_K = (0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED)
+SYAV_M = 0x87878787
+SYAV_CENTRE = 32347 / 256
+CENTRE = {"fitq_t2": SYAV_CENTRE, "fitq_t2p5": SYAV_CENTRE, "fitq_t3": SYAV_CENTRE,
+          "fitq_t4": 28.5, "fitq_t6": 112.5, "fitq_plain8": 128.0}
+# FORMAT.md 6.7: the converter's default units (fp32 bits); MC stores no unit, these are the codes' constants.
+UNIT_BITS = {"fitq_t2": 0x3C99E99B, "fitq_t2p5": 0x3CA84241, "fitq_t3": 0x3CAB35F1,
+             "fitq_t4": 0x3DF62ACF, "fitq_t6": 0x3D16A4F8}
+TILE_WORDS = {codebook: int(8 * bits) for codebook, bits in BITS.items()}
 M32 = 0xFFFFFFFF
 
 
@@ -22,17 +37,42 @@ def _f32(bits):
 
 
 def tile_words(data, codebook):
-    bits = BITS[codebook]
-    if len(data) % (32 * bits):
+    width = TILE_WORDS[codebook]
+    if len(data) % (4 * width):
         raise ValueError("expected complete tiles")
     words = np.frombuffer(bytes(data), dtype="<u4").astype(np.int64)
-    return torch.from_numpy(words).reshape(-1, 8 * bits)
+    return torch.from_numpy(words).reshape(-1, width)
+
+
+def syav_ring_codes(words, codebook, values=256):
+    """FORMAT.md 6.6 ``decode_ring`` for SyAv rings ``words [rings, ceil(values * kS / 128)]``: step ``t`` reads
+    the 32 stream bits ending before bit ``kS * (t + 1)``, modulo ``B = values / 4 * kS``, bit by bit."""
+    kS = SYAV_KS[codebook]
+    if values <= 0 or values % 32:
+        raise ValueError("a ring holds a positive multiple of 32 values")
+    steps = values // 4
+    total = steps * kS
+    words = torch.as_tensor(words, dtype=torch.int64).reshape(-1, (total + 31) // 32)
+    rings = words.shape[0]
+    stream = ((words[:, :, None] >> torch.arange(31, -1, -1)) & 1).reshape(rings, -1)[:, :total]
+    q = torch.empty((rings, values), dtype=torch.int64)
+    for t in range(steps):
+        x = torch.zeros(rings, dtype=torch.int64)
+        for bit in range(32):
+            x = (x << 1) | stream[:, (kS * (t + 1) - 32 + bit) % total]
+        r1 = (x * SYAV_K[t & 3]) & M32
+        r = ((r1 & SYAV_M) * 0x11 + r1) & M32
+        for v in range(4):
+            q[:, 4 * t + v] = (r >> (8 * v)) & 255
+    return q
 
 
 def decode_codes(data, codebook):
     """Unsigned codes ``q[tile, p]`` in the tile's value order, ``p = 0..255``."""
     words = tile_words(data, codebook)
     tiles = words.shape[0]
+    if codebook in SYAV_KS:
+        return syav_ring_codes(words, codebook)
     if codebook == "fitq_plain8":
         return torch.from_numpy(np.frombuffer(bytes(data), dtype=np.uint8).astype(np.int64)).reshape(tiles, 256)
     width = 2 if codebook == "fitq_t4" else 3
@@ -68,6 +108,9 @@ def tile_matrix(values):
 
 def engine_fragments(data, codebook):
     """The exact integers the kernels feed the MMA: ``2q - 2*centre`` (plain8: ``u - 128``)."""
+    if codebook in SYAV_KS:
+        raise ValueError(f"{codebook}: the SyAv centre 32347/256 has no integer 2q - 2c fragment; no engine "
+                         "fragment contract is defined for the SyAv codes yet")
     q = decode_codes(data, codebook)
     return q - 128 if codebook == "fitq_plain8" else 2 * q - int(2 * CENTRE[codebook])
 
@@ -75,6 +118,8 @@ def engine_fragments(data, codebook):
 def engine_scale(srow, codebook):
     """FP32 factor the kernels apply per output feature: ``fp32(srow) * unit / 2``."""
     s = srow.to(torch.float32)
+    if codebook in SYAV_KS:
+        raise ValueError(f"{codebook}: no engine scale contract is defined for the SyAv codes yet")
     if codebook == "fitq_plain8":
         return s
     return s * (_f32(UNIT_BITS[codebook]) * torch.tensor(0.5, dtype=torch.float32))
