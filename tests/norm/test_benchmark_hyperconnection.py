@@ -35,29 +35,54 @@ def test_profiles_fix_qwen38_flash_next_geometry() -> None:
         benchmark.Profile(1, hidden_size=4096)
 
 
-@pytest.mark.xfail(
-    strict=True, raises=TypeError,
-    reason="benchmark_hyperconnection still declares one multi-operation plan with policy=; "
-    "77351c13 made each HyperConnection plan one prepared operation (needs a GPU-validated port)",
-)
-def test_public_plan_bind_lifecycle_has_exact_capacity_shapes() -> None:
-    plan, binding = benchmark.build_plan_binding(device="cpu", tokens=3)
+def test_declarations_prepare_one_operation_each() -> None:
+    plans = benchmark.declare_plans(device="cpu", tokens=3)
 
-    assert isinstance(plan, hc.Plan)
-    assert isinstance(binding, hc.Binding)
-    assert plan.caps == hc.Caps(
-        device="cpu",
-        max_tokens=3,
-        hidden_size=2560,
-        streams=4,
-        lowrank=320,
-        dtype=torch.bfloat16,
-    )
-    assert binding.tokens == 3
-    assert binding.normalized.shape == (3, 4 * 2560)
-    assert binding.bottleneck.shape == (3, 320)
-    assert binding.block_input.shape == (3, 2560)
-    assert plan.scratch_specs() == ()
+    assert tuple(plans) == benchmark.OPERATORS[:-1]
+    assert len({plan.handle for plan in plans.values()}) == len(plans)
+    for name, plan in plans.items():
+        assert isinstance(plan, hc.Plan)
+        assert plan.component_id == "norm.hyperconnection"
+        assert plan.query.operation == name
+        assert (
+            plan.query.max_tokens,
+            plan.query.hidden_size,
+            plan.query.streams,
+            plan.query.lowrank,
+            plan.query.dtype,
+        ) == (3, 2560, 4, 320, "bfloat16")
+        assert plan.query.eps == benchmark.EPS
+        assert plan.prepared is None
+        assert plan.scratch_specs() == ()
+    assert set(benchmark.BOUND_OPERATIONS) <= set(plans)
+
+
+def test_public_plan_bind_lifecycle_has_exact_capacity_shapes() -> None:
+    from b12x.preparation import PreparationSession
+    from tests.conftest import require_b12x
+
+    device = require_b12x()
+    with (
+        PreparationSession(device=device, autotune=False, compile_workers=0) as session,
+        torch.inference_mode(),
+    ):
+        case = benchmark._make_case(benchmark.Profile(3), seed=7, device=device)
+        benchmark.prepare_case(case, session)
+
+        assert set(case.bindings) == set(benchmark.BOUND_OPERATIONS)
+        for name, plan in case.plans.items():
+            assert plan.prepared is not None
+            assert plan.scratch_specs() == ()
+        for name, binding in case.bindings.items():
+            assert isinstance(binding, hc.Binding)
+            assert binding.plan is case.plans[name]
+            assert binding.tokens == 3
+            assert binding.normalized.shape == (3, 4 * 2560)
+            assert binding.bottleneck.shape == (3, 320)
+            assert binding.block_input.shape == (3, 2560)
+            assert binding.normalized_capacity is case.outputs["normalized"]
+        for operator in benchmark.OPERATORS:
+            benchmark._correctness_gate(case, operator)
 
 
 def test_cli_filters_cover_every_public_runtime_entry_point() -> None:
