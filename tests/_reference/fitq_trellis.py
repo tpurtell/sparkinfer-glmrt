@@ -54,7 +54,7 @@ def syav_ring_codes(words, codebook, values=256):
     total = steps * kS
     words = torch.as_tensor(words, dtype=torch.int64).reshape(-1, (total + 31) // 32)
     rings = words.shape[0]
-    stream = ((words[:, :, None] >> torch.arange(31, -1, -1)) & 1).reshape(rings, -1)[:, :total]
+    stream = ((words[:, :, None] >> torch.arange(31, -1, -1)) & 1).reshape(rings, 32 * words.shape[1])[:, :total]
     q = torch.empty((rings, values), dtype=torch.int64)
     for t in range(steps):
         x = torch.zeros(rings, dtype=torch.int64)

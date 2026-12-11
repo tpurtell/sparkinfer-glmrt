@@ -90,6 +90,17 @@ def test_syav_all_zero_stream_decodes_to_zero_codes(codebook):
     assert not ref.decode_codes(bytes(4 * ref.TILE_WORDS[codebook]), codebook).any()
 
 
+@pytest.mark.parametrize("codebook", sorted(TILES) + ["fitq_t4", "fitq_t6", "fitq_plain8"])
+def test_zero_tiles_decode_to_an_empty_result(codebook):
+    assert ref.decode_codes(b"", codebook).shape == (0, 256)
+
+
+@pytest.mark.parametrize("codebook", sorted(TILES))
+def test_syav_partial_tile_is_refused(codebook):
+    with pytest.raises(ValueError, match="complete tiles"):
+        ref.decode_codes(bytes(4 * ref.TILE_WORDS[codebook] + 4), codebook)
+
+
 @pytest.mark.parametrize("codebook", sorted(TILES))
 def test_syav_has_no_engine_fragment_contract_yet(codebook):
     with pytest.raises(ValueError, match="SyAv"):
