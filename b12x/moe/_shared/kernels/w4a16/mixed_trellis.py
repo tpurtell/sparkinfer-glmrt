@@ -2399,7 +2399,6 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
 
 _CACHE: dict[tuple[object, ...], MixedTrellisCompileResult] = {}
 _CACHE3: dict[tuple[object, ...], MixedTrellis3CompileResult] = {}
-_ROUTE_PACK_WARMED: set[tuple[object, ...]] = set()
 
 
 def _mixed_route_num_experts(
@@ -2438,22 +2437,14 @@ def warmup_mixed_trellis_route_pack(
     route_num_experts = _mixed_route_num_experts(
         expert_map, int(launch.topk_sum.route_num_experts)
     )
+    # Launch every bucket on every call; never memoize "already warmed" in the
+    # process. A preparation session evicts the Triton programs its plans do
+    # not retain, and the specialization also depends on these buffers'
+    # capacities, so a process-wide memo can vouch for a program that is no
+    # longer resident. Each launch is a cache hit when the program is loaded.
     warmed = 0
-    pending_keys: list[tuple[object, ...]] = []
     with torch.cuda.device(device):
-        device_index = int(torch.cuda.current_device())
         for token_count in route_pack_warmup_token_counts(launch.size_m):
-            key = (
-                device_index,
-                str(launch.route_ids_dtype),
-                int(token_count),
-                int(launch.top_k),
-                route_num_experts,
-                int(launch.moe_block_size),
-                True,
-            )
-            if key in _ROUTE_PACK_WARMED:
-                continue
             dummy_topk_ids = torch.zeros(
                 (token_count, launch.top_k),
                 dtype=launch.route_ids_dtype,
@@ -2470,10 +2461,8 @@ def warmup_mixed_trellis_route_pack(
                 expert_offsets=buffers.expert_offsets,
                 expert_counts=buffers.expert_counts,
             )
-            pending_keys.append(key)
             warmed += 1
         torch.cuda.current_stream(device).synchronize()
-        _ROUTE_PACK_WARMED.update(pending_keys)
     return warmed
 
 
