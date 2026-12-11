@@ -102,7 +102,7 @@ from b12x.gemm.trellis_linear._fitq import (
 from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
 from b12x.moe._shared.trellis_codebooks import FITQ, MCG, MUL1
 
-from .k4_mul1_policy import resolve_k4_mul1_decode_policy
+from .k4_mul1_policy import K4Mul1DecodePolicy, resolve_k4_mul1_decode_policy
 from .kernel import W4A16FusedMoeKernel, _lane_bit_sign_f32
 from .mixed_trellis import W4A16MixedTrellisKernel
 
@@ -698,6 +698,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         descriptor_bits: int = 9,
         compact_weights: bool = False,
         preserve_parent_shared_words: bool = False,
+        ling_policy: K4Mul1DecodePolicy | None = None,
     ):
         super().__init__(
             driver=driver,
@@ -733,7 +734,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         self.t1_fitq_unit = float(self.tier1.fc1.fitq_output_unit) if self.is_fitq else 1.0
         self.max_bits = max(int(self.tier0.trellis_bits), int(self.tier1.trellis_bits))
         self.is_m1_bucket = int(self.size_m) == 1
-        decode_policy = resolve_k4_mul1_decode_policy(
+        decode_policy = ling_policy or resolve_k4_mul1_decode_policy(
             hidden_size=int(self.hidden_size),
             intermediate_size=int(self.intermediate_size),
             top_k=int(self.top_k),
@@ -5119,6 +5120,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         tier1: W4A16FusedMoeKernel,
         descriptor_bits: int = 9,
         compact_weights: bool = False,
+        ling_policy: K4Mul1DecodePolicy | None = None,
     ):
         super().__init__(
             driver=driver,
@@ -5153,7 +5155,7 @@ class W4A16MixedTrellisSM120K4Decode(W4A16MixedTrellisKernel):
         self.t1_fitq_unit = float(self.tier1.fc1.fitq_output_unit) if self.is_fitq else 1.0
         self.max_bits = max(int(self.tier0.trellis_bits), int(self.tier1.trellis_bits))
         self.is_m1_bucket = int(self.size_m) == 1
-        decode_policy = resolve_k4_mul1_decode_policy(
+        decode_policy = ling_policy or resolve_k4_mul1_decode_policy(
             hidden_size=int(self.hidden_size),
             intermediate_size=int(self.intermediate_size),
             top_k=int(self.top_k),

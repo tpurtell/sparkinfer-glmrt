@@ -869,3 +869,32 @@ def test_k4_decode_explicit_tier_pair_guard_and_compact_ernie_sm120() -> None:
         )
         assert k120.ernie_sm120 is expect_ernie
         assert k120.decode_policy_profile == ("ernie55f_sm120" if expect_ernie else "default")
+
+
+@pytest.mark.parametrize("capability", ((12, 0), (12, 1)))
+@pytest.mark.parametrize("width", (128, 256, 384, 512, 640, 1280))
+@pytest.mark.parametrize("activation,limit", (("silu", None), ("silu_post_clamp", 10.0)))
+def test_ling_fixed64_is_explicit_static_k4_policy(capability, width, activation, limit):
+    from b12x.moe._shared.kernels.w4a16.k4_mul1_policy import ling3_fixed64_decode_policy
+
+    args = dict(hidden_size=4096, intermediate_size=width, route_num_experts=512,
+                top_k=8, tier0_bits=4, tier1_bits=5, codebook="mul1", activation=activation,
+                swiglu_limit=limit, compact_weights=False, capability=capability)
+    policy = ling3_fixed64_decode_policy(**args)
+    assert policy.enable_k4_decode and policy.static_persistent_dispatch
+    assert policy.sm120_medm_direct_prerot == (capability == (12, 0))
+    assert policy.profile_id == f"ling3_fixed64_sm{capability[0]}{capability[1]}"
+    # The existing resolver is untouched, and a same-sized legacy program
+    # cannot silently select the explicit Ling class.
+    legacy_args = {k: v for k, v in args.items() if k not in ("swiglu_limit", "route_num_experts")}
+    legacy = resolve_k4_mul1_decode_policy(**legacy_args, has_swiglu_limit=limit is not None)
+    assert not legacy.profile_id.startswith("ling3_")
+    for key, value in [("route_num_experts", 256), ("compact_weights", True), ("codebook", "fitq"),
+                       ("tier1_bits", 6), ("intermediate_size", 192), ("swiglu_limit", 7.0)]:
+        with pytest.raises(ValueError, match="Ling fixed64"):
+            ling3_fixed64_decode_policy(**{**args, key: value})
+    for bad_activation, bad_limit in (("silu", 10.0), ("silu_post_clamp", None),
+                                      ("silu", 0.0), ("silu_post_clamp", 0.0)):
+        with pytest.raises(ValueError, match="Ling fixed64"):
+            ling3_fixed64_decode_policy(**{**args, "activation": bad_activation,
+                                          "swiglu_limit": bad_limit})

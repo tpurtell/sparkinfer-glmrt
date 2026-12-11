@@ -43,6 +43,8 @@ latency, set the ring depths.
 
 from __future__ import annotations
 
+from ._fp8_activation_contract import post_silu_contract_key
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -145,7 +147,8 @@ class StreamFp8GateUp:
         # qmma: W8A8 block-scaled E4M3 x E4M3 MMAs (see the module docstring);
         # else both operands widen to BF16 (the reference's bf16(w * s)).
         self.row_addresses = bool(row_addresses)
-        self.post_silu = activation == "silu_post_clamp_fp32_product"
+        self.post_silu_key = post_silu_contract_key(activation, self.limit)
+        self.post_silu = bool(self.post_silu_key)
         self.qmma = bool(qmma)
         if self.inter % self.inter_alignment or self.hidden % 128:
             raise ValueError(f"stream gate/up needs {self.inter_alignment}-aligned I and 128-aligned H")
@@ -159,7 +162,7 @@ class StreamFp8GateUp:
 
     def key(self) -> tuple:
         return ("stream_gate_up", 4, self.inter, self.hidden, self.experts, self.limit, self.a_ring, self.w_ring,
-                self.qmma) + (("silu_post_clamp_fp32_product",) if self.post_silu else ()) + (
+                self.qmma) + self.post_silu_key + (
                     ("row_addresses",) if self.row_addresses else ()) + (
                     ("wire_align8",) if self.row_bytes % 16 else ())
 
