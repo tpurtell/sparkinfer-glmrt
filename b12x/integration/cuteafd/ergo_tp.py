@@ -503,6 +503,12 @@ class _ErgoTpCombineLive(ErgoTpCombine):
 def compile_ergo_tp_combine_aot(*, format, live_rows: bool = False):
     if not isinstance(live_rows, bool):
         raise ValueError("live_rows must be a bool")
+    if format == "i6":
+        # Spark i6 replies combine eagerly: ergo_tp_ref's reader, with this ABI and no _live twin.
+        if live_rows:
+            raise ValueError("the i6 Spark-reply combine has no live_rows twin")
+        from .ergo_tp_ref import compile_ergo_tp_combine_ref_aot
+        return compile_ergo_tp_combine_ref_aot(format="i6", reference=False)
     width, topk = 8192, 8
     launch = (_ErgoTpCombineLive if live_rows else ErgoTpCombine)(width, topk, format)
     return compile_program(launch, name=f"ergo_tp_combine_{format}",
