@@ -76,15 +76,18 @@ def test_ergo_tp_combine_rejects_unsupported_hidden_width(bad_width, fmt):
 
 @pytest.mark.parametrize("fmt,width,topk", [("i8", 8192, 8), ("nvfp4r", 8192, 8), ("bf16", 128, 8)])
 def test_expert_partial_grid_x_launch_bounds(monkeypatch, fmt, width, topk):
-    from cutlass.cutlass_dsl import cutlass_ast_decorators
+    from cutlass.base_dsl import ast_helpers
     from b12x.moe._shared.kernels.w4a16 import expert_partial
 
     op = expert_partial.ExpertPartial(width, topk, fmt, rotated=False)
     monkeypatch.setattr(expert_partial, "Int32", int)
-    monkeypatch.setattr(expert_partial, "const_expr", bool)
-    # If ExpertPartial.__call__ was already compiled in this process, CuTe rewrote its `if` via if_executor.
+    # If ExpertPartial.__call__ was already compiled in this process (a GPU test ran first), CuTe rewrote its
+    # `if` in place to call ast_helpers.if_executor, which would emit an scf.if with no MLIR context. Run the
+    # branch as plain Python instead. The rewritten code looks the executor up on ast_helpers at call time, so
+    # that module is the one to patch (cutlass_ast_decorators only re-exports it). The real const_expr passes plain
+    # Python values through, and the rewritten code rejects a stand-in such as bool, so it is left alone.
     monkeypatch.setattr(
-        cutlass_ast_decorators,
+        ast_helpers,
         "if_executor",
         lambda pred, then_block, else_block=None, write_args=(), *_a, **_kw: (
             then_block(*write_args) if pred else (else_block(*write_args) if else_block is not None else None)
