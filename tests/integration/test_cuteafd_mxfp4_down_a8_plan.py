@@ -90,7 +90,8 @@ def test_measured_decode_partition_is_fixed_across_capacities_and_hardware(rows,
         _sm121=lambda: spark)
     exec(compile(ast.Module(body=[init], type_ignores=[]), str(source), "exec"), env)
     geometry = SimpleNamespace(hidden=hidden, slice=width, experts=16, top_k=8,
-        weights="mxfp4", swiglu_limit=0., activation="silu_bf16_product")
+        weights="mxfp4", swiglu_limit=0., activation="silu_bf16_product",
+        ling_fixed64=False)
     selected = SimpleNamespace()
     env["__init__"](selected, geometry, "decode", rows, True)
     expected = 4 if spark and hidden == 6144 and width in (672, 704) else matching

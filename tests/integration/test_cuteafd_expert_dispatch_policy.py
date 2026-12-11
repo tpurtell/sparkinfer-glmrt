@@ -281,7 +281,8 @@ def test_indirect_row_address_resolver_and_singleton_key_contract():
                                    AddressSpace=SimpleNamespace(gmem=0))}
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"), env)
     obj = SimpleNamespace(row_addresses=False, row_bytes=4224, inter=384, hidden=4096, experts=256,
-                          limit=0.0, a_ring=3, w_ring=3, qmma=True, post_silu=False)
+                          limit=0.0, a_ring=3, w_ring=3, qmma=True, post_silu=False,
+                          post_silu_key=())
     pointer = SimpleNamespace(toint=lambda: 0x100000)
     old_key = env["key"](obj)
     assert env["row_address"](obj, pointer, 2) == 0x100000 + 2 * 4224
