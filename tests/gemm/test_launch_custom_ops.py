@@ -173,6 +173,80 @@ def test_dense_gemm_launch_has_fake_dispatch() -> None:
         )
 
 
+def _written_arguments(op) -> list[str]:
+    schema = op.default._schema
+    return sorted(arg.name for arg in schema.arguments if arg.alias_info is not None and arg.alias_info.is_write)
+
+
+def test_mhc_prepared_ops_have_fake_dispatch() -> None:
+    """The prepared mHC custom ops (77351c13 replaced the per-stage launch ops)."""
+    __import__("b12x.norm.mhc._impl")
+    __import__("b12x.norm.mhc._kernels")
+    ops = torch.ops.b12x
+    tokens, mult, hidden = 2, 4, 4096
+    mixes = mult * (2 + mult)
+
+    # Mutation contracts: only the declared caller-owned outputs are written.
+    assert _written_arguments(ops.mhc_pre_planned_functional) == []
+    assert _written_arguments(ops.mhc_post_pre_planned_functional) == []
+    assert _written_arguments(ops.mhc_post_planned_functional) == []
+    assert _written_arguments(ops.mhc_head_planned_functional) == []
+    assert _written_arguments(ops.mhc_pre_lagged_planned_functional) == ["pre_out"]
+    assert _written_arguments(ops.mhc_post_pre_lagged_planned_functional) == ["pre_out"]
+    assert _written_arguments(ops.mhc_collapse) == ["out"]
+    assert _written_arguments(ops.mhc_head_launch) == ["out"]
+    assert _written_arguments(ops.mhc_head_with_collapsed_launch) == ["collapsed_out", "out"]
+    assert len(ops.mhc_pre_planned_functional.default._schema.returns) == 4
+    assert len(ops.mhc_post_planned_functional.default._schema.returns) == 1
+    assert len(ops.mhc_collapse.default._schema.returns) == 0
+
+    def check_functional(outputs, residual):
+        layer_input, post, comb, collapsed = outputs
+        assert (layer_input.shape, layer_input.dtype) == ((tokens, mult, hidden), residual.dtype)
+        assert (post.shape, post.dtype) == ((tokens, mult), torch.float32)
+        assert (comb.shape, comb.dtype) == ((tokens, mult, mult), torch.float32)
+        assert (collapsed.shape, collapsed.dtype) == ((tokens, hidden), residual.dtype)
+
+    with FakeTensorMode():
+        residual = torch.empty((tokens, mult, hidden), dtype=torch.bfloat16)
+        x = torch.empty((tokens, hidden), dtype=torch.bfloat16)
+        fn = torch.empty((mixes, mult * hidden), dtype=torch.float32)
+        fn_bf16 = torch.empty((mixes, mult * hidden), dtype=torch.bfloat16)
+        hc_scale = torch.empty((3,), dtype=torch.float32)
+        hc_base = torch.empty((mixes,), dtype=torch.float32)
+        norm_weight = torch.empty((hidden,), dtype=torch.float32)
+        prev_post = torch.empty((tokens, mult), dtype=torch.float32)
+        prev_comb = torch.empty((tokens, mult, mult), dtype=torch.float32)
+        pre_mix = torch.empty((tokens, mult), dtype=torch.float32)
+        pre_out = torch.empty((tokens, hidden), dtype=torch.bfloat16)
+        out = torch.empty((tokens, hidden), dtype=torch.bfloat16)
+        collapsed_out = torch.empty((tokens, hidden), dtype=torch.bfloat16)
+        handle = 1
+
+        check_functional(ops.mhc_pre_planned_functional(
+            residual, fn, hc_scale, hc_base, norm_weight, 1e-6, 1e-6, 20, 1e-6, handle), residual)
+        check_functional(ops.mhc_pre_lagged_planned_functional(
+            residual, fn, hc_scale, hc_base, pre_mix, pre_out, norm_weight,
+            1e-6, 1e-6, 20, 1e-6, handle), residual)
+        check_functional(ops.mhc_post_pre_planned_functional(
+            x, residual, prev_post, prev_comb, fn, hc_scale, hc_base, fn_bf16, norm_weight,
+            1e-6, 1e-6, 20, 1e-6, handle), residual)
+        check_functional(ops.mhc_post_pre_lagged_planned_functional(
+            x, residual, prev_post, prev_comb, fn, hc_scale, hc_base, None, pre_mix, pre_out,
+            None, 1e-6, 1e-6, 20, 1e-6, handle), residual)
+        post = ops.mhc_post_planned_functional(x, residual, prev_post, prev_comb, handle)
+        assert (post.shape, post.dtype) == (residual.shape, residual.dtype)
+        head = ops.mhc_head_planned_functional(
+            residual, fn, hc_scale, hc_base, norm_weight, 1e-6, 1e-6, 1e-6)
+        assert (head.shape, head.dtype) == ((tokens, hidden), residual.dtype)
+        assert ops.mhc_collapse(residual, pre_mix, out, handle) is None
+        assert ops.mhc_collapse(residual, None, out, handle) is None
+        assert ops.mhc_head_launch(
+            residual, fn, hc_scale, hc_base, norm_weight, out, 1e-6, 1e-6, 1e-6) is None
+        assert ops.mhc_head_with_collapsed_launch(
+            residual, fn, hc_scale, hc_base, norm_weight, collapsed_out, out, 1e-6, 1e-6, 1e-6) is None
+
+
 def test_tp_moe_launch_ops_have_fake_dispatch() -> None:
     __import__("b12x.moe.fused_moe._impl")
 
