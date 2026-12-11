@@ -44,7 +44,7 @@ def graph_us(launch, reps: int = 200, runs: int = 9) -> float:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--rows", default="1,2,4,8,16,64")
+    parser.add_argument("--rows", default="1,2,4,8,16,64,65")
     parser.add_argument("--json", type=Path)
     parser.add_argument("--compile-only", action="store_true")
     args = parser.parse_args()

@@ -38,6 +38,8 @@ from b12x._lib.intrinsics import (
 )
 from b12x.attention._shared.kv_int_quant import cvt_f16_bits_to_f32, u8x4_asym_sub_zp_to_bf16x2x2
 from b12x.attention._shared.rht128 import rht128_hash_multipliers, rht128_warp_inverse
+from b12x._lib import aot_target
+from b12x._lib.utils import get_max_active_clusters
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _bf16, _warp_sum
@@ -146,12 +148,42 @@ def _ld_cluster_v2_u32(address: Int32, *, loc=None, ip=None):
     return tuple(Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(2))
 
 
+# One CTA a route: Ergo's top-8 is the cluster size, and 8 is CUDA's portable maximum
+# cluster size, so any cluster-capable device can co-schedule it (16 KiB shared, 256
+# threads a CTA). Phase 2 gives CTA c columns 1024c..1024c+1023: 256 threads x 4 columns.
+ERGO_TP_CLUSTER = 8
+
+
+def require_ergo_tp_cluster() -> None:
+    """Refuse clearly where ErgoTpCombine's 8-CTA cluster cannot launch.
+
+    The compile target must support thread block clusters (sm_90+). On a live device the
+    occupancy probe must also co-schedule at least one 8-CTA cluster. An offline (CPU)
+    export has only the target architecture to go on, and 8 is the portable cluster size.
+    """
+    major, minor = torch.cuda.get_device_capability(torch.cuda.current_device())
+    if major < 9:
+        raise ValueError(
+            f"ErgoTpCombine needs {ERGO_TP_CLUSTER}-CTA thread block clusters (sm_90+); "
+            f"the target is sm_{major}{minor}")
+    if aot_target.is_offline():
+        return
+    if get_max_active_clusters(ERGO_TP_CLUSTER) < 1:
+        raise ValueError(
+            f"ErgoTpCombine needs {ERGO_TP_CLUSTER}-CTA thread block clusters; this device "
+            f"co-schedules none (cudaOccupancyMaxActiveClusters = 0)")
+
+
 class ErgoTpCombine(PartialReader):
     reads_integer = True
 
     def __init__(self, width, topk, format):
         if width != 8192:
             raise ValueError(f"ErgoTpCombine is specialized for hidden width 8192, got {width}")
+        if topk != ERGO_TP_CLUSTER:
+            raise ValueError(
+                f"ErgoTpCombine is specialized for top-{ERGO_TP_CLUSTER} (one CTA a route, "
+                f"{width // ERGO_TP_CLUSTER} columns a CTA), got topk={topk}")
         super().__init__(width, topk, format)
         # Match each format's per-pass width to a single 16-byte (v4.u32) global load.
         # "nvfp4r" (row-scaled NVFP4, expert_partial.py) reads like "nvfp4" plus one row scale.
@@ -186,6 +218,9 @@ class ErgoTpCombine(PartialReader):
                 weights: cute.Pointer, scale: cute.Pointer, out: cute.Pointer,
                 live_rows_ptr: cute.Pointer | None, ranks: Int32, region_rows: Int32, rows: Int32,
                 stream: cuda.CUstream):
+        # Host-side, at compile time (JIT and AOT export alike): refuse a target that
+        # cannot launch the 8-CTA cluster before any program exists.
+        require_ergo_tp_cluster()
         if region_rows > Int32(0):
             self.kernel(
                 *(_view(p) for p in (rank_regions, row_map, ids, weights)),
@@ -455,7 +490,9 @@ class _ErgoTpCombineLive(ErgoTpCombine):
 def compile_ergo_tp_combine_aot(*, format, live_rows: bool = False):
     if not isinstance(live_rows, bool):
         raise ValueError("live_rows must be a bool")
-    width, topk = 8192, 8
+    width, topk = 8192, ERGO_TP_CLUSTER
+    # Checked here as well as at trace time: a compile-cache hit skips the trace.
+    require_ergo_tp_cluster()
     launch = (_ErgoTpCombineLive if live_rows else ErgoTpCombine)(width, topk, format)
     return compile_program(launch, name=f"ergo_tp_combine_{format}",
         operands=with_live_rows((Operand("rank_regions", torch.int64, "[ranks]", align=8),
