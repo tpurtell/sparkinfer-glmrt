@@ -607,6 +607,16 @@ def test_fitq_ws_a8_shared_rotation_bitwise_matches_in_tile_producer(ws_dynamic,
     torch.cuda.synchronize(device)
     assert torch.equal(buf_shared.output[:capacity], want)
 
+    # Equal coefficients in distinct allocations and shapes ([1, H] gate, [H] up) are accepted.
+    flat = MixedTrellisRotations(intermediate=rotations.intermediate, gate_suh=suh,
+                                 up_suh=suh.reshape(-1).clone(), down_svh=rotations.down_svh)
+    b_flat = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, flat, launch_shared,
+                                gate_experts=(2, 2), up_experts=(2, 2))
+    buf_shared.output.fill_(float("nan"))
+    got = run_bound_mixed_trellis(x, weights, ids, b_flat, buf_shared).clone()
+    torch.cuda.synchronize(device)
+    assert torch.equal(got, want)
+
     # Refusals: per-expert SUH tables, differing gate/up SUH, no broadcast SUH.
     with pytest.raises(ValueError, match="SUH"):
         bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, per_expert, launch_shared,

@@ -4501,11 +4501,12 @@ def bind_mixed_trellis(
                 f"with {expected_elements} elements and at least 16-byte alignment"
             )
     if getattr(launch, "fitq_ws_a8_shared_rotation", False):
-        # The shared row rotates with the gate SUH for both projections.
+        # The shared row rotates with the gate SUH for both projections. The kernel reads each
+        # table as one flat row, so compare coefficients regardless of the [H] / [1, H] shape.
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("FITQ WS A8 shared-rotation SUH check must precede graph capture")
         if rotations.up_suh.data_ptr() != rotations.gate_suh.data_ptr() and not torch.equal(
-            rotations.up_suh, rotations.gate_suh
+            rotations.up_suh.reshape(-1), rotations.gate_suh.reshape(-1)
         ):
             raise ValueError("FITQ WS A8 shared FC1 rotation requires identical gate and up SUH")
     w2_fitq_scale_bound: float | None = None
