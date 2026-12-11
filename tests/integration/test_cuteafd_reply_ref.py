@@ -446,3 +446,48 @@ def test_dequant_is_the_down_chain_on_the_identity_and_gram_is_fixed_order(width
     assert np.array_equal(o.view(np.uint32), total.view(np.uint32))
     reference = dense_wt.astype(np.float64) @ dense_wt.T.astype(np.float64)
     assert np.abs(g - reference).max() <= 1e-3 * np.abs(reference).max()
+
+
+# -- refusals ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("format,reference", [
+    ("fp8", False), ("nvfp4r", False), ("i8", False),           # their transform-off programs are not these
+    ("bf16", True), ("bf16", False), ("nvfp4", True), ("nvfp4", False), ("i8r", True), ("i8r", False),
+    ("i6", 1), ("fp8", "yes"), ("i6", None),
+])
+def test_factories_refuse_unsupported_format_reference_pairs(format, reference):
+    from b12x.integration.cuteafd.ergo_tp_ref import compile_ergo_tp_combine_ref_aot
+    from b12x.moe._shared.kernels.w4a16.expert_partial_ref import compile_expert_partial_ref_aot
+    with pytest.raises(ValueError):
+        compile_expert_partial_ref_aot(format=format, reference=reference)
+    with pytest.raises(ValueError):
+        compile_ergo_tp_combine_ref_aot(format=format, reference=reference)
+
+
+@pytest.mark.parametrize("format", ("bf16", "nvfp4", "i8r"))
+def test_ergo_reference_factories_refuse_formats_without_a_reference(format):
+    from b12x.integration.cuteafd.ergo_exl3_rank import compile_ergo_exl3_partial_ref_aot
+    with pytest.raises(ValueError):
+        compile_ergo_exl3_partial_ref_aot(format=format)
+
+
+@pytest.mark.parametrize("width", (640, 768))
+def test_dequant_has_one_full_width_launch(width):
+    """The identity dequant covers the whole width in one launch: fixed operand shapes and
+    scratch, a refusal on the host for any other row count, and a kernel that writes
+    nothing if such a launch gets past the host."""
+    require_b12x()
+    import dataclasses
+    from b12x.integration.cuteafd.ergo_exl3_down import compile_ergo_exl3_dequant_aot
+    program = compile_ergo_exl3_dequant_aot(width=width)
+    assert program.geometry["launch_rows"] == width == program.geometry["max_rows"]
+    assert all("rows" not in shape for _, _, shape, _ in program.abi["pointers"])
+    assert program.scratch_bytes(1) == program.scratch_bytes(width) == program.scratch_bytes(4096)
+    w = _exl3_operands(width, torch.Generator().manual_seed(width))
+    scratch = torch.empty(width, width, device="cuda")
+    for rows in (1, width - 1, width // 2, width + 1):
+        with pytest.raises(ValueError, match="full width"):
+            _run_down(program, scratch, w, rows)
+    unchecked = dataclasses.replace(program, validate_scalars=None)
+    out = _run_down(unchecked, scratch, w, width // 2)
+    assert torch.isnan(out).all()
