@@ -16,6 +16,7 @@ from b12x._lib.intrinsics import (
     shared_ptr_to_u32,
     u32_as_f32,
 )
+from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
 from ._fitq import (
@@ -80,6 +81,12 @@ _P128X64_BAR_OFF = _P128X64_STAGES * _P128X64_STAGE_BYTES  # 98304 B
 _P128X64_SMEM_BYTES = _P128X64_BAR_OFF + 128  # 98432 B <= 101376 B
 _P128X64_PRODUCER_REGS = 104
 _P128X64_CONSUMER_REGS = 192
+# [4 x (A + B)][full + empty mbarriers][pad]; the epilogue writes global memory only (#589).
+check_mbarriers_clear_of_data(
+    "FITQ prefill P128x64",
+    [("full+empty", _P128X64_BAR_OFF, _P128X64_BAR_OFF + 16 * _P128X64_STAGES)],
+    [("stage ring", 0, _P128X64_STAGES * _P128X64_STAGE_BYTES)], total=_P128X64_SMEM_BYTES,
+)
 
 
 @cute.jit

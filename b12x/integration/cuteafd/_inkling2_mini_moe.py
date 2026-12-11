@@ -294,6 +294,9 @@ _NV4_GU_SFA_BOX_BYTES = _NV4_GU_BOX_M * 16                 # 512
 _NV4_GU_SFA_STAGE_BYTES = STREAM_TILE_M * 16               # 2048
 _NV4_GU_SC_COLS = MINI_HIDDEN // 16                        # 144 (36 u32 words)
 _NV4_GU_SC_STRIDE = _NV4_GU_SC_COLS + 4                    # 148 (37 u32 words -> odd -> 0 conflicts)
+# The mbarriers follow "sc" directly: the scale preload (2 * HALF_N rows of SC_COLS bytes at
+# SC_STRIDE) must stay inside it (CuteAFD #589).
+assert _NV4_GU_SC_COLS <= _NV4_GU_SC_STRIDE
 
 
 def mini_nvfp4_gate_up_layouts():
@@ -617,6 +620,8 @@ _NV4_DN_A_STAGE_BYTES = STREAM_TILE_M * _NV4_DN_K_BYTES    # 8192
 _NV4_DN_SC_COLS = MINI_INTER // 16                         # 72 (18 u32 words)
 _NV4_DN_SC_STRIDE = _NV4_DN_SC_COLS + 4                    # 76 (19 u32 words -> odd -> 0 conflicts)
 _NV4_DN_OUT_STRIDE = _NV4_DN_TILE_N * 2 + 16               # 272 B (32 rows = 8704 B)
+# The mbarriers follow "epi" directly: 32 staged rows of TILE_N BF16 must fit their stride (#589).
+assert _NV4_DN_TILE_N * 2 <= _NV4_DN_OUT_STRIDE
 
 
 def mini_nvfp4_down_layouts():
@@ -901,6 +906,8 @@ _MX8_DN_W_STAGE_BYTES = _MX8_DN_TILE_N * _MX8_DN_K_BLOCK   # 16384
 _MX8_DN_A_BOX_BYTES = _MX8_DN_BOX_M * _MX8_DN_K_BLOCK      # 4096
 _MX8_DN_A_STAGE_BYTES = STREAM_TILE_M * _MX8_DN_K_BLOCK    # 16384
 _MX8_DN_OUT_STRIDE = _MX8_DN_TILE_N * 2 + 16               # 272 B
+# The mbarriers follow "epi" directly: 32 staged rows of TILE_N BF16 must fit their stride (#589).
+assert _MX8_DN_TILE_N * 2 <= _MX8_DN_OUT_STRIDE
 
 
 def mini_mxfp8_down_layouts():
@@ -1177,6 +1184,9 @@ _MX8_GU_SC_COLS = MINI_HIDDEN // 32                        # 72 B (18 u32 words)
 _MX8_GU_SC_STRIDE = _MX8_GU_SC_COLS + 4                    # 76 B (19 u32 words -> odd -> 0 conflicts)
 _MX8_GU_ACT_ROW_BYTES = mxfp8_down_row_bytes(MINI_INTER)   # 1200 B
 _MX8_GU_ACT_STRIDE = _MX8_GU_COLS * 2 + 16                 # 144 B (128 * 144 = 18432 B <= 32768 B)
+# The mbarriers follow "sc" directly: the unguarded scale preload covers exactly 2 * COLS rows only
+# when the launch has MINI_MMA_THREADS threads and the word count divides by it (#589).
+assert _MX8_GU_SC_COLS <= _MX8_GU_SC_STRIDE and (2 * _MX8_GU_COLS * (_MX8_GU_SC_COLS // 4)) % MINI_MMA_THREADS == 0
 
 
 def mini_mxfp8_gate_up_layout():

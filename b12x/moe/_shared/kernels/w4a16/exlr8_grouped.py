@@ -38,6 +38,7 @@ from b12x._lib.intrinsics import (
     st_shared_v4_u32,
     u32_as_f32,
 )
+from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 from .mixed_trellis_ws import (
@@ -967,6 +968,21 @@ class Exlr8GroupedKernel(Exlr8A16Kernel):
         self.fc1_hdr_off = self.FC1_STAGES * self.fc1_stage_bytes
         self.fc1_bar_off = self.fc1_hdr_off + _FC1_TILE_STAGES * self.fc1_hdr_bytes
         self.fc1_smem_bytes = self.fc1_bar_off + 8 * 2 * (self.FC1_STAGES + _FC1_TILE_STAGES)
+        check_mbarriers_clear_of_data(
+            "EXLR8 grouped FC1", [("full+empty+tile", self.fc1_bar_off, self.fc1_smem_bytes)],
+            [("stage ring", 0, self.FC1_STAGES * self.fc1_stage_bytes),
+             ("tile headers", self.fc1_hdr_off, self.fc1_hdr_off + _FC1_TILE_STAGES * self.fc1_hdr_bytes)],
+            total=self.fc1_smem_bytes,
+        )
+        # FC2 ring (fc2_ws_kernel): [stages x (A + B)][full + empty mbarriers][16 B meta per stage].
+        fc2_stage = group_rows * 256 + 16384
+        fc2_bar = self.FC2_STAGES * fc2_stage
+        check_mbarriers_clear_of_data(
+            "EXLR8 grouped FC2", [("full+empty", fc2_bar, fc2_bar + 16 * self.FC2_STAGES)],
+            [("stage ring", 0, fc2_bar),
+             ("stage meta", fc2_bar + 16 * self.FC2_STAGES, fc2_bar + 32 * self.FC2_STAGES)],
+            total=4 * self.FC2_STAGES * (group_rows * 64 + 4096 + 8),
+        )
         # The warp-specialized FC1 tile is the 64-row group (four M16 tiles).
         self.fc1_ws = bool(self.FC1_WS) and group_rows == 64
         if (self.fc1_ws and self.shared_memory_bytes is not None

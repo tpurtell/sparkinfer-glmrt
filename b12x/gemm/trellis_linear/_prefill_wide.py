@@ -35,6 +35,7 @@ from b12x._lib.intrinsics import (
     shared_ptr_to_u32,
     u32_as_f32,
 )
+from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x.moe._shared.kernels.w4a16.exlr8 import _side_value
 
 from ._fitq import (
@@ -103,6 +104,24 @@ _P64_PRODUCER_THREADS = 128
 _P64_CONSUMER_THREADS = 128
 _P64_PRODUCER_REGS = 96
 _P64_CONSUMER_REGS = 160
+# Each ring is [stages x (A + B)][full + empty mbarriers][pad][split carry]. The split carry
+# (sc_idx * per-M-tile bytes + slot * 2048 + 256 consumer threads x 8 B) starts past the pad
+# and the epilogue writes global memory only, so no data range reaches the mbarriers (#589).
+check_mbarriers_clear_of_data(
+    "wide prefill P128", [("full+empty", _P128_BAR_OFF, _P128_BAR_OFF + 16 * _P128_STAGES)],
+    [("stage ring", 0, _P128_STAGES * _P128_STAGE_BYTES),
+     ("split carry", _P128_SC_OFF, _P128_SC_OFF + (4 - _P128_SC_M_START) * 8 * 2048)],
+)
+check_mbarriers_clear_of_data(
+    "wide prefill P128x96",
+    [("full+empty", _P128X96_BAR_OFF, _P128X96_BAR_OFF + 16 * _P128X96_STAGES)],
+    [("stage ring", 0, _P128X96_STAGES * _P128X96_STAGE_BYTES),
+     ("split carry", _P128X96_SC_OFF, _P128X96_SC_OFF + (4 - _P128X96_SC_M_START) * 6 * 2048)],
+)
+check_mbarriers_clear_of_data(
+    "wide prefill P64", [("full+empty", _P64_BAR_OFF, _P64_BAR_OFF + 16 * _P64_STAGES)],
+    [("stage ring", 0, _P64_STAGES * _P64_STAGE_BYTES)], total=_P64_SMEM_BYTES,
+)
 
 
 @dsl_user_op

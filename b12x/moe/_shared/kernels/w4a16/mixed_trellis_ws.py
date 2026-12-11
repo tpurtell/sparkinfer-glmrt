@@ -104,6 +104,7 @@ from b12x._lib.intrinsics import (
     st_shared_v4_u32,
     trellis_align_stream_u32x2,
 )
+from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x.gemm.trellis_linear._fitq import (
     FITQ_T4,
     FITQ_T6,
@@ -666,6 +667,13 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             bar_t_empty = bar_t_full + _TILE_STAGES * _BARRIER_BYTES
             claim_off = bar_t_empty + _TILE_STAGES * _BARRIER_BYTES
             smem_bytes = claim_off + 4 * (_CLAIM_SLOTS + self.ws_claim_state_words)
+            # Every data region (rings, gate/up staging, tile headers) precedes the mbarriers and
+            # the claim slots follow them (CuteAFD #589).
+            check_mbarriers_clear_of_data(
+                "mixed Trellis WS", [("all", bar, claim_off)],
+                [("rings + staging + tiles", 0, bar), ("claim slots", claim_off, smem_bytes)],
+                total=smem_bytes,
+            )
             return {
                 "a_stages": la,
                 "bc_stages": lbc,

@@ -5998,12 +5998,18 @@ _QUAD_Q_BYTES = 64 * _QUAD_Q_ROW_BYTES - 16  # 74,736 B
 _QUAD_MBAR_OFF = 576 * 2  # 1152 B
 # The finished heads are staged over the dead Q rows: 16 heads x 512 BF16 from the Q base.
 _QUAD_STAGE_BYTES = 16 * 512 * 2
+# The 16 B row pads hold per-head Float32 side data, four heads per row, for all 64 heads.
+_QUAD_PAD_HEAD_ROWS = 64 // (16 // 4)  # 16 pad rows per per-head array
+_QUAD_SCALE_ROW = 1  # Q scales (integer KV only)
+_QUAD_MASK_ROW = _QUAD_SCALE_ROW + _QUAD_PAD_HEAD_ROWS  # token masks of the two key halves
+_QUAD_GMAX_ROW = _QUAD_MASK_ROW + 1  # running row maxima
+_QUAD_GSUM_ROW = _QUAD_GMAX_ROW + _QUAD_PAD_HEAD_ROWS  # running row sums
 # Pad row of the two gather mbarriers. An mbarrier's memory must never be reused as plain data
 # without ``mbarrier.inval``: when the context is switched out mid-kernel (a second process
 # time-slicing the GPU), its restored state overwrites what was stored there. Row 0's pad lies
-# inside the staged output (head 1 of each 16-head group, dims 72..79), so they live in a free
-# pad row past it (rows 1..16 scales, 17 masks, 18..49 running max/sum).
-_QUAD_MBAR_ROW = 50
+# inside the staged output (head 1 of each 16-head group, dims 72..79), so they live in the first
+# pad row past every other pad-row user.
+_QUAD_MBAR_ROW = _QUAD_GSUM_ROW + _QUAD_PAD_HEAD_ROWS
 _QUAD_MBAR_BASE = _QUAD_MBAR_ROW * _QUAD_Q_ROW_BYTES + _QUAD_MBAR_OFF
 assert _QUAD_STAGE_BYTES <= _QUAD_MBAR_BASE and _QUAD_MBAR_BASE + 16 <= _QUAD_Q_BYTES and _QUAD_MBAR_BASE % 16 == 0
 _QUAD_MASK = -1.0e30
@@ -6012,14 +6018,14 @@ _QUAD_MASK = -1.0e30
 @cute.jit
 def _quad_gmax_addr(q_addr: Int32, hg: Int32, h_in_hg: Int32) -> Int32:
     """Running row maxima (64 Float32) packed into unused Q pad rows 18..33."""
-    pad_row = Int32(18) + hg * Int32(4) + (h_in_hg >> Int32(2))
+    pad_row = Int32(_QUAD_GMAX_ROW) + hg * Int32(4) + (h_in_hg >> Int32(2))
     return q_addr + pad_row * Int32(_QUAD_Q_ROW_BYTES) + Int32(_QUAD_MBAR_OFF) + (h_in_hg & Int32(3)) * Int32(4)
 
 
 @cute.jit
 def _quad_gsum_addr(q_addr: Int32, hg: Int32, h_in_hg: Int32) -> Int32:
     """Running row sums (64 Float32) packed into unused Q pad rows 34..49."""
-    pad_row = Int32(34) + hg * Int32(4) + (h_in_hg >> Int32(2))
+    pad_row = Int32(_QUAD_GSUM_ROW) + hg * Int32(4) + (h_in_hg >> Int32(2))
     return q_addr + pad_row * Int32(_QUAD_Q_ROW_BYTES) + Int32(_QUAD_MBAR_OFF) + (h_in_hg & Int32(3)) * Int32(4)
 
 
@@ -6101,12 +6107,12 @@ class _PrefillQuadHG:
 
     @cute.jit
     def _q_scale_addr(self, q_addr: Int32, hg: Int32, h: Int32) -> Int32:
-        pad_row = Int32(1) + hg * Int32(4) + (h >> Int32(2))
+        pad_row = Int32(_QUAD_SCALE_ROW) + hg * Int32(4) + (h >> Int32(2))
         return q_addr + pad_row * Int32(_QUAD_Q_ROW_BYTES) + Int32(_QUAD_MBAR_OFF) + (h & Int32(3)) * Int32(4)
 
     @cute.jit
     def _tok_mask_addr(self, q_addr: Int32, half_idx: Int32) -> Int32:
-        return q_addr + Int32(17 * _QUAD_Q_ROW_BYTES + _QUAD_MBAR_OFF) + half_idx * Int32(4)
+        return q_addr + Int32(_QUAD_MASK_ROW * _QUAD_Q_ROW_BYTES + _QUAD_MBAR_OFF) + half_idx * Int32(4)
 
     @cute.jit
     def _stage_query(self, q_gmem_base: Int64, q_addr: Int32, tid: Int32):
@@ -7004,7 +7010,7 @@ class _PrefillQuadHGBf16:
         kv_base = shared_ptr_to_u32(st.kv.data_ptr())
         p_base = shared_ptr_to_u32(st.p.data_ptr())
         mbar_base = cute.recast_ptr(st.q.data_ptr() + Int32(_QUAD_MBAR_BASE), dtype=Uint64)
-        mask0_addr = q_addr + Int32(17 * _QUAD_Q_ROW_BYTES + _QUAD_MBAR_OFF)
+        mask0_addr = q_addr + Int32(_QUAD_MASK_ROW * _QUAD_Q_ROW_BYTES + _QUAD_MBAR_OFF)
         mask1_addr = mask0_addr + Int32(4)
 
         if tid == Int32(0):

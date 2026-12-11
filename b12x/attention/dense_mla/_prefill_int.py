@@ -77,6 +77,7 @@ from b12x._lib.intrinsics import (
     st_shared_v4_u32,
     u32_as_f32,
 )
+from b12x._lib.smem import check_mbarriers_clear_of_data
 from b12x.attention._shared.kv_int_quant import (
     MlaRecordLayout,
     cvt_f16_bits_to_f32,
@@ -135,6 +136,16 @@ STAGING_BYTES = SUM_OFFSET + 4096
 # gather.  The two gather mbarriers sit in the pad of the first staged query row.
 MBAR_OFFSET = QK_DIM * 2
 Q_BYTES = QUERY_TILE * HEADS_PER_TILE * Q_ROW_BYTES - (Q_ROW_BYTES - QK_DIM * 2)
+# Row 0's pad is safe only because nothing is staged over the Q rows: the query stores stay below
+# QK_DIM * 2 in every row, the Q scales use the pads of rows 1..16, and the output is staged in
+# the record buffer. Staging over Q would put plain data on live mbarriers (CuteAFD #492, #589).
+check_mbarriers_clear_of_data(
+    "dense MLA int prefill Q", [("gather", MBAR_OFFSET, MBAR_OFFSET + 16)],
+    [(f"Q row {row}", row * Q_ROW_BYTES, row * Q_ROW_BYTES + QK_DIM * 2)
+     for row in range(QUERY_TILE * HEADS_PER_TILE)]
+    + [("Q scales", 1 * Q_ROW_BYTES + MBAR_OFFSET, 16 * Q_ROW_BYTES + MBAR_OFFSET + 16)],
+    total=Q_BYTES,
+)
 # CuTe DSL reserves a static shared partition next to the dynamic storage.
 _STATIC_SMEM = 1024
 _MASK = -1.0e30
