@@ -7,10 +7,10 @@ A "uniform" arm puts 255 experts in its tier and the last one in the other
 legal stream); timing does not depend on the values.
 
 An arm name may carry a kernel suffix: ``@ws`` (warp-specialized A16 prefill) or
-``@a8`` (fused FITQ WS A8 prefill, FITQ arms only), both with 64-row route blocks
-and static tile claims, as the Qwen4 MoE coordinator packages export them;
-``@ws-dyn`` / ``@a8-dyn`` claim tiles dynamically. Without a suffix the arm runs
-the cooperative kernel.
+``@a8`` (fused FITQ WS A8 prefill, FITQ arms only), both with static tile claims
+and ``--ws-blocks`` route blocks (64; the Qwen4 MoE coordinator packages export
+32 at m256); ``@ws-dyn`` / ``@a8-dyn`` claim tiles dynamically. Without a suffix
+the arm runs the cooperative kernel.
 
     python3 benchmarks/bench_fitq_syav_routed.py --rows 1,8,32,80,256,1024,4096
     python3 benchmarks/bench_fitq_syav_routed.py --arms fitq-k2,fitq-k2@ws,fitq-k2@a8 --rows 1024,4096
@@ -148,6 +148,8 @@ def main():
     parser.add_argument("--rows", default="1,8,32,80,256,1024,4096")
     parser.add_argument("--prefill-blocks", default="8,64",
                         help="route blocks tried above 80 rows (decode rows use 8)")
+    parser.add_argument("--ws-blocks", default="64",
+                        help="route blocks of the warp-specialized (@ws, @a8) arms")
     parser.add_argument("--replays", type=int, default=50)
     args = parser.parse_args()
     device = torch.device("cuda", torch.cuda.current_device())
@@ -156,8 +158,8 @@ def main():
     for rows in (int(v) for v in args.rows.split(",")):
         coop_blocks = [8] if rows <= 80 else [int(v) for v in args.prefill_blocks.split(",")]
         for arm in args.arms.split(","):
-            # Warp-specialized arms run 64-row route blocks at every row count.
-            for block in (coop_blocks if split_arm(arm)[1] == "coop" else [64]):
+            ws_blocks = [int(v) for v in args.ws_blocks.split(",")]
+            for block in (coop_blocks if split_arm(arm)[1] == "coop" else ws_blocks):
                 print(json.dumps(run_arm(arm, rows, block, device, props, args.replays)), flush=True)
 
 
