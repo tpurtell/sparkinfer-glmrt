@@ -255,17 +255,28 @@ def test_qwen4_gdn_matches_transformers(layer_id):
             assert entry[4] >= 0.9999, entry
 
 
-def test_qwen4_gdn_exports(tmp_path):
-    require_b12x()
+def _export_qwen4_gdn(destination, rows):
+    """Runs in the spawned sm120 offline compiler: export and check the header."""
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
     from b12x.integration.cuteafd.qwen4_gdn import compile_qwen4_gdn_aot
 
-    for rows in (64, 4096):
-        with exportable_compilation():
-            prog = compile_qwen4_gdn_aot(max_rows=rows)
-        stem = f"qwen4_gdn_m{rows}"
-        prog.export_to_c(str(tmp_path), stem, "cuteafd_" + stem)
-        validate_exported_header(prog, tmp_path / f"{stem}.h", "cuteafd_" + stem)
+    with exportable_compilation():
+        prog = compile_qwen4_gdn_aot(max_rows=rows)
+    stem = f"qwen4_gdn_m{rows}"
+    prog.export_to_c(str(destination), stem, "cuteafd_" + stem)
+    checked = validate_exported_header(prog, destination / f"{stem}.h", "cuteafd_" + stem)
+    return checked["argument_count"], len(prog.operands) + len(prog.scalars), torch.cuda.is_initialized()
+
+
+def test_qwen4_gdn_exports(tmp_path):
+    from tests._lib.offline_child import described_target_process
+
+    with described_target_process("sm120") as offline:
+        for rows in (64, 4096):
+            arguments, abi, cuda_initialized = offline.submit(_export_qwen4_gdn, tmp_path, rows).result()
+            assert arguments == abi + 1  # every pointer and scalar, then the stream
+            assert not cuda_initialized
+            assert (tmp_path / f"qwen4_gdn_m{rows}.o").stat().st_size > 0
 
 
 if __name__ == "__main__":
