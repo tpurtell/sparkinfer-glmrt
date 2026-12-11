@@ -828,3 +828,30 @@ def fitq_syav_windows_to_half2x4(x0: Uint32, x1: Uint32, k0: Uint32, k1: Uint32,
         "\n".join(lines + ["}"]), "=&r,=&r,=&r,=&r,r,r,r,r", has_side_effects=False,
         is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
     return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def fitq_syav_windows_to_s8x4x2(x0: Uint32, x1: Uint32, k0: Uint32, k1: Uint32, *, loc=None, ip=None):
+    """One lane's two SyAv steps as exact signed INT8x4 words ``q - 128`` in IMMA
+    B-fragment order (word ``h`` = step ``h``, the byte order of
+    :func:`fitq_syav_windows_to_half2x4`'s pairs ``2h``, ``2h + 1``).
+
+    The caller adds the zero point ``(128 - centre) * sum_k x``: with INT8
+    activations that is ``421/256`` times the exact INT32 row sum per block.
+    """
+    lines = ["{ .reg .b32 r1, m, r;"]
+    for step, (x_op, k_op) in enumerate((("$2", "$4"), ("$3", "$5"))):
+        lines += [
+            f"mul.lo.u32 r1, {x_op}, {k_op};",
+            f"and.b32 m, r1, {FITQ_SYAV_MASK:#x};",
+            "mad.lo.u32 r, m, 17, r1;",
+            f"xor.b32 ${step}, r, 0x80808080;",
+        ]
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(x0).ir_value(loc=loc, ip=ip), Uint32(x1).ir_value(loc=loc, ip=ip),
+         Uint32(k0).ir_value(loc=loc, ip=ip), Uint32(k1).ir_value(loc=loc, ip=ip)],
+        "\n".join(lines + ["}"]), "=&r,=&r,r,r,r,r", has_side_effects=False,
+        is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return (Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+            Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)))
