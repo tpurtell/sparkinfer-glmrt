@@ -102,9 +102,24 @@ def test_syav_partial_tile_is_refused(codebook):
 
 
 @pytest.mark.parametrize("codebook", sorted(TILES))
-def test_syav_has_no_engine_fragment_contract_yet(codebook):
-    with pytest.raises(ValueError, match="SyAv"):
-        ref.engine_fragments(bytes(4 * ref.TILE_WORDS[codebook]), codebook)
+def test_syav_engine_contract_is_q_minus_128_plus_zero_point(codebook):
+    """Kernel contract: fragments ``q - 128`` (exact FP16 integers), the per-row zero point ``128 - centre``
+    (exact FP16 421/256) and the row factor ``fp32(srow) * unit`` give the format's values."""
+    words = np.array(_xorshift_words(4 * ref.TILE_WORDS[codebook]), dtype="<u4").tobytes()
+    q = ref.decode_codes(words, codebook)
+    fragments = ref.engine_fragments(words, codebook)
+    zero_point = ref.engine_zero_point(codebook)
+    assert zero_point == 421 / 256 and float(np.float16(zero_point)) == zero_point
+    assert torch.equal(fragments, q - 128)
+    assert fragments.min() >= -128 and fragments.max() <= 127
+    assert torch.equal(fragments.to(torch.float64) + zero_point, q.to(torch.float64) - ref.SYAV_CENTRE)
+    srow = torch.tensor([0.25, 1.0, 3.5, 2.0**-14], dtype=torch.float16)
+    scale = ref.engine_scale(srow, codebook)
+    assert torch.equal(scale, srow.float() * ref._f32(ref.UNIT_BITS[codebook]))
+    values = (fragments[:, :4].to(torch.float64) + zero_point) * scale.to(torch.float64)
+    expected = ref.format_weight(q[:, :4], srow.expand(q.shape[0], 4), codebook).to(torch.float64)
+    torch.testing.assert_close(values, expected, rtol=2e-7, atol=0)
+    assert ref.engine_zero_point("fitq_t4") is None
 
 
 @pytest.mark.parametrize("codebook", ["fitq_t2", "fitq_t3"])

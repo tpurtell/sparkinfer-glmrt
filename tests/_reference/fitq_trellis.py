@@ -107,21 +107,28 @@ def tile_matrix(values):
 
 
 def engine_fragments(data, codebook):
-    """The exact integers the kernels feed the MMA: ``2q - 2*centre`` (plain8: ``u - 128``)."""
-    if codebook in SYAV_KS:
-        raise ValueError(f"{codebook}: the SyAv centre 32347/256 has no integer 2q - 2c fragment; no engine "
-                         "fragment contract is defined for the SyAv codes yet")
+    """The exact integers the kernels feed the MMA: ``2q - 2*centre`` (plain8 and SyAv: ``q - 128``).
+
+    The SyAv centre 32347/256 is not a half-integer, so SyAv fragments are ``q - 128`` and the kernels add
+    :func:`engine_zero_point` times each activation row's sum (see the routed-expert kernel contract)."""
     q = decode_codes(data, codebook)
-    return q - 128 if codebook == "fitq_plain8" else 2 * q - int(2 * CENTRE[codebook])
+    return q - 128 if codebook == "fitq_plain8" or codebook in SYAV_KS else 2 * q - int(2 * CENTRE[codebook])
+
+
+def engine_zero_point(codebook):
+    """The per-row zero point weight ``128 - centre`` of the SyAv fragments (``421/256``, exact in FP16);
+    ``None`` for codes whose fragments carry their centre."""
+    return 128.0 - SYAV_CENTRE if codebook in SYAV_KS else None
 
 
 def engine_scale(srow, codebook):
-    """FP32 factor the kernels apply per output feature: ``fp32(srow) * unit / 2``."""
+    """FP32 factor the kernels apply per output feature: ``fp32(srow) * unit / 2`` (plain8: ``fp32(srow)``,
+    SyAv: ``fp32(srow) * unit``)."""
     s = srow.to(torch.float32)
-    if codebook in SYAV_KS:
-        raise ValueError(f"{codebook}: no engine scale contract is defined for the SyAv codes yet")
     if codebook == "fitq_plain8":
         return s
+    if codebook in SYAV_KS:
+        return s * _f32(UNIT_BITS[codebook])
     return s * (_f32(UNIT_BITS[codebook]) * torch.tensor(0.5, dtype=torch.float32))
 
 
