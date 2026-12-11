@@ -266,6 +266,10 @@ def test_fitq_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, ws
         (512, 64, False, None, (512, 256, (64, 256, 64, 256))),  # prefill, 64-row blocks
         (16, 8, False, None, (2048, 512, (128, 128, 128, 128))),   # qwen4moe m16 decode, K128 (4 chains)
         (256, 64, False, None, (2048, 512, (64, 256, 64, 256))),   # qwen4moe prefill tiles
+        (1, 8, False, None, (2048, 512, (64, 256, 64, 256))),      # qwen4moe m1 (SM121: persistent SyAv decode, M1 ring)
+        (8, 8, False, None, (2048, 512, (64, 256, 64, 256))),      # qwen4moe m8 (SM121: persistent SyAv decode)
+        (32, 8, False, None, (2048, 512, (64, 256, 64, 256))),     # qwen4moe m32 (SM121: med-M K4 decode)
+        (16, 8, False, None, (512, 256, (64, 128, 64, 128))),      # m16 (SM121: persistent, N128 parent tiles)
         (256, 64, False, "static", (256, 256, (64, 128, 64, 128))),   # WS prefill
         (512, 64, False, "dynamic", (512, 512, (64, 256, 64, 256))),  # WS, dynamic claims
         (256, 32, False, "static", (512, 256, (64, 128, 64, 128))),   # WS, 32-row blocks
@@ -277,6 +281,48 @@ def test_fitq_syav_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direc
     """SyAv K2/K3 tiers: ``q - 128`` fragments plus the per-chain zero-point MMA,
     in the cooperative and the warp-specialized kernels."""
     _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, (2, 3))
+
+
+def test_fitq_syav_decode_kernel_selection(monkeypatch):
+    """SM121 decodes SyAv (K2 t2, K3 t3) K64 capacities up to 80 rows without the
+    cooperative kernel, static per capacity: the dedicated SyAv decode kernel to
+    m16 (persistent), the K4-decode kernel's SyAv consume above (med-M). SM120
+    keeps the cooperative kernel."""
+    from b12x.moe._shared.kernels.w4a16 import mixed_trellis_k4, mixed_trellis_syav_decode
+
+    built = []
+    for cls in (
+        mixed_trellis_syav_decode.W4A16MixedTrellisSyAvDecode,
+        mixed_trellis_k4.W4A16MixedTrellisK4Decode,
+        mixed_trellis_k4.W4A16MixedTrellisSM120K4Decode,
+    ):
+        init = cls.__init__
+
+        def wrapped(self, *a, _init=init, _name=cls.__name__, **kw):
+            _init(self, *a, **kw)
+            built.append((_name, bool(getattr(self, "is_fitq_syav", False)), bool(self.has_medm_arm)))
+        monkeypatch.setattr(cls, "__init__", wrapped)
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    sm121 = torch.cuda.get_device_capability(device) == (12, 1)
+    for capacity, expected in (
+        (2, ("W4A16MixedTrellisSyAvDecode", False, False)),
+        (16, ("W4A16MixedTrellisSyAvDecode", False, False)),
+        (17, ("W4A16MixedTrellisK4Decode", True, True)),
+        (48, ("W4A16MixedTrellisK4Decode", True, True)),
+    ):
+        built.clear()
+        slots = max_packed_route_slots(capacity * 2, 8, 4)
+        compile_mixed_trellis(
+            size_m=capacity, hidden_size=256, intermediate_size=256, tier0_num_experts=2,
+            tier1_num_experts=2, route_num_experts=4, top_k=2, max_m_blocks=(slots + 7) // 8,
+            sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
+            force_tile_config=(64, 128, 64, 128), tier0_bits=2, tier1_bits=3, trellis_codebook="fitq",
+            moe_block_size=8, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16")
+        if sm121:
+            assert built == [expected], (capacity, built)
+        else:
+            assert not built
 
 
 def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits):
@@ -1086,14 +1132,18 @@ def test_fitq_syav_decode_and_ws_frozen_graph_invariance(monkeypatch):
         hidden, intermediate, tile, "silu", device, seed=639_001, bits=(2, 3)
     )
 
+    from b12x.moe._shared.kernels.w4a16 import mixed_trellis_k4
+
     syav_decode_hits = []
-    orig_dec_init = mixed_trellis_syav_decode.W4A16MixedTrellisSyAvDecode.__init__
+    for dec_cls in (
+        mixed_trellis_syav_decode.W4A16MixedTrellisSyAvDecode,  # capacities <= 16
+        mixed_trellis_k4.W4A16MixedTrellisK4Decode,  # med-M capacities
+    ):
+        def _track_dec(self, *a, _init=dec_cls.__init__, **kw):
+            syav_decode_hits.append(int(kw["driver"].size_m))
+            return _init(self, *a, **kw)
 
-    def _track_dec(self, *a, **kw):
-        syav_decode_hits.append(int(kw["driver"].size_m))
-        return orig_dec_init(self, *a, **kw)
-
-    monkeypatch.setattr(mixed_trellis_syav_decode.W4A16MixedTrellisSyAvDecode, "__init__", _track_dec)
+        monkeypatch.setattr(dec_cls, "__init__", _track_dec)
 
     syav_a8_wide = []
     orig_a8_init = fitq_ws_a8_syav.FitqMixedTrellisSyAvWSA8Kernel.__init__
@@ -1113,7 +1163,7 @@ def test_fitq_syav_decode_and_ws_frozen_graph_invariance(monkeypatch):
         w = torch.softmax(torch.randn((rows, top_k), generator=rng), dim=-1).to(device)
         return x, w, ids
 
-    # 1. Decode buckets: cap=1, cap=8, cap=32 (SM121 uses W4A16MixedTrellisSyAvDecode)
+    # 1. Decode buckets: cap=1, cap=8, cap=32 (SM121: SyAv decode kernel to m16, K4-decode SyAv consume above)
     for cap, live_list in ((1, (1,)), (8, (1, 3, 8)), (32, (1, 7, 16, 32))):
         slots = max_packed_route_slots(cap * top_k, 8, experts)
         launch = compile_mixed_trellis(
@@ -1124,7 +1174,7 @@ def test_fitq_syav_decode_and_ws_frozen_graph_invariance(monkeypatch):
             moe_block_size=8, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
         )
         if cc == (12, 1):
-            assert cap in syav_decode_hits, f"expected W4A16MixedTrellisSyAvDecode for cap={cap}"
+            assert cap in syav_decode_hits, f"expected a non-cooperative SyAv decode kernel for cap={cap}"
         binding = bind_mixed_trellis(
             tiers[0], tiers[1], mapping, descriptor, rotations, launch,
             gate_experts=(2, 2), up_experts=(2, 2),

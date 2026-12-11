@@ -9,9 +9,8 @@ Key SyAv specializations:
    and L2-working-set-aware FC2 reduction ring sizing:
    - Single L2-hot slice (``nt_group=fc2_n_tiles, ring_slots=1``) when the full
      accumulator fits ``<= 2 MiB`` (e.g. ``m=256``).
-   - ``nt_group=2, ring_slots=2`` when two ring slots fit ``<= 8 MiB`` (``m=1024``).
-   - ``nt_group=2, ring_slots=1`` above ``8 MiB`` (``m=4096``), avoiding 24 MiB L2
-     thrashing.
+   - ``nt_group=2, ring_slots=1`` above that (``m=1024``, ``m=4096``), avoiding
+     24 MiB L2 thrashing.
 2. SM121 single-pass ``32 x 512`` fused FC1+Act (``ws_fc1_wide512``) when ``block==32``
    or static ``avg_routes_per_expert >= 64``:
    - Rotates each route ONCE into SMEM across all 512 intermediate columns (2x less
@@ -175,14 +174,10 @@ class FitqMixedTrellisSyAvWSA8Kernel(FitqMixedTrellisWSA8Kernel):
             while fc2_n_tiles % req_nt != 0:
                 req_nt -= 1
             if eff_ring_slots is None:
-                n_slices = fc2_n_tiles // req_nt
-                slice_halves = req_nt * (tile_fc2 // 128)
-                single_slot_bytes = int(driver.size_m) * slice_halves * 128 * elem_b
-                eff_ring_slots = (
-                    2
-                    if (n_slices > 1 and 2 * single_slot_bytes <= 8 * 1024 * 1024)
-                    else 1
-                )
+                # One ring slot at every capacity: at m1024 (two slots fit 8 MiB)
+                # a single slot still measures faster on GB10 (Qwen4 MoE layer,
+                # K2 1232-1256 -> 1216-1224 us, K3 1483-1505 -> 1428-1471 us).
+                eff_ring_slots = 1
 
         self.ws_fc1_wide512 = False
         super().__init__(

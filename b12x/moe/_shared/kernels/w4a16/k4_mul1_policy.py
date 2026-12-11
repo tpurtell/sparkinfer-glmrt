@@ -498,8 +498,9 @@ def resolve_k4_mul1_ws_policy(
     # 7. FITQ SyAv (t2/t3) routed experts on SM121 (GB10):
     #    Dynamic bidirectional tile claims keep multi-block expert weights hot
     #    in L2, fused FC1+act+H128 eliminates the FC1 global round-trip and
-    #    separate activation kernel across block=32/64, and streaming stores
-    #    preserve L2 at large capacities (size_m >= 1024).
+    #    separate activation kernel across block=32/64. Streaming stores start
+    #    at size_m >= 4096: at m1024/m2048 they measure ~3% / ~1.5% slower than
+    #    cached stores on the Qwen4 MoE layer, and are neutral at m4096.
     if (
         cc == (12, 1)
         and str(codebook).strip().lower() == FITQ
@@ -517,7 +518,7 @@ def resolve_k4_mul1_ws_policy(
             use_k4_pipe=False,
             force_dynamic_tiles=True,
             bidir_claim=True,
-            stream_store=(int(capacity) >= 1024),
+            stream_store=(int(capacity) >= 4096),
             fused_fc1_act=can_fuse,
             widen_fc1_from_128_to_256=(int(intermediate_size) % 256 == 0),
             widen_fc2_from_128_to_256=(int(hidden_size) % 256 == 0),
@@ -747,6 +748,28 @@ def resolve_k4_mul1_decode_policy(
             return replace(pol, **decode_override) if decode_override else pol
         pol = K4Mul1DecodePolicy(
             profile_id="fitq_k46_sm121",
+            enable_k4_decode=(full_rotation_output_dtype in ("fp32", "bf16")),
+            preserve_parent_shared_words=True,
+            use_bw_aw_decode=False,
+            use_branchless_rot=True,
+            use_act_l2_evict=True,
+            sync_before_poll_and_epilogue=True,
+            static_persistent_dispatch=True,
+            keep_l2_small_m1=False,
+            wait_nanosleep=32,
+        )
+        return replace(pol, **decode_override) if decode_override else pol
+
+    # 7. FITQ SyAv (2, 3) routed experts (K2 t2 / K3 t3) on SM121: flags of the
+    #    K4-decode kernel when it runs the SyAv pair (med-M capacities).
+    if (
+        cc == (12, 1)
+        and str(codebook).strip().lower() == FITQ
+        and (int(tier0_bits), int(tier1_bits)) == (2, 3)
+        and not compact_weights
+    ):
+        pol = K4Mul1DecodePolicy(
+            profile_id="fitq_k23_sm121",
             enable_k4_decode=(full_rotation_output_dtype in ("fp32", "bf16")),
             preserve_parent_shared_words=True,
             use_bw_aw_decode=False,

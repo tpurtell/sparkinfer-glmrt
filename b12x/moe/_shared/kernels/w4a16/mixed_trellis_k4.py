@@ -48,6 +48,13 @@ across ``m1``, ``m8``, and ``m80``):
      (``K16 % 4 in {0, 1}`` and ``{2, 3}``) of the production K64 kernel, uses
      hoisted 64-bit B and A pointers outside the K-loop, 1-cycle ``prmt.b32``
      K4 ring extraction, and adaptive per-block L2 evict-first policy.
+4. FITQ SyAv (K2 ``fitq_t2`` / K3 ``fitq_t3``) tier pairs (SM121 only): each
+   lane reads its two stream windows from the staged tile (2 or 3 LDS, no
+   shuffle) and decodes exact FP16 ``q - 128`` fragments; every warp row (K
+   chain) runs one zero-point MMA per K16 (the activation fragment against
+   the constant FP16 ``421/256``) into four trailing accumulator slots and
+   folds them into its accumulators before the cross-warp fold, as the
+   cooperative kernel's warps do (bitwise equal to the SyAv oracle).
 """
 
 from __future__ import annotations
@@ -94,13 +101,20 @@ from b12x.moe._shared.kernels.activations import (
     SITU_DEFAULT_LINEAR_BETA,
 )
 from b12x.gemm.trellis_linear._fitq import (
+    FITQ_SYAV_ZERO_POINT,
+    FITQ_T2,
+    FITQ_T3,
     FITQ_T4,
     FITQ_T6,
     fitq_cf_to_half2x4_hoisted,
     fitq_lane_decode_consts,
+    fitq_syav_lane_keys,
+    fitq_syav_lane_layout,
+    fitq_syav_windows,
+    fitq_syav_windows_to_half2x4,
 )
 from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
-from b12x.moe._shared.trellis_codebooks import FITQ, MCG, MUL1
+from b12x.moe._shared.trellis_codebooks import FITQ, FITQ_SYAV_WIDTHS, MCG, MUL1
 
 from .k4_mul1_policy import resolve_k4_mul1_decode_policy
 from .kernel import W4A16FusedMoeKernel, _lane_bit_sign_f32
@@ -684,6 +698,116 @@ def _consume_slab_fitq(
                     acc[jj * 4 + 0][0], acc[jj * 4 + 1][0], acc[jj * 4 + 2][0], acc[jj * 4 + 3][0] = d0, d1, d2, d3
 
 
+# FITQ SyAv zero-point accumulator slots after the 4 * n_frags GEMM ones.
+_SYAV_ZP_SLOTS = 4
+
+
+@cute.jit
+def _consume_slab_fitq_syav(
+    bits: cutlass.Constexpr[int],
+    tile_n: cutlass.Constexpr[int],
+    n_frags: cutlass.Constexpr[int],
+    b_stage_base: Int32,
+    a_rd_stage0: Int32,
+    a_rd_stage1: Int32,
+    a_sub_stride: Int32,
+    warp_row: Int32,
+    w_n: Int32,
+    lane: Int32,
+    acc,
+):
+    """Consume one K128 SMEM slab of FITQ SyAv K2/K3 tiles.
+
+    Each lane reads its two stream windows from the staged tile (2 LDS for
+    ``fitq_t2``, 3 for ``fitq_t3``; no shuffle), decodes the exact FP16
+    ``q - 128`` fragments and runs the usual MMAs, plus one zero-point MMA per
+    K16 (the activation fragment against the constant FP16 ``421/256``) into
+    the ``_SYAV_ZP_SLOTS`` trailing accumulator slots of this warp's chain.
+    """
+    cta_n_blocks = tile_n // 16
+    tile_bytes = 32 * bits
+    k16_bytes = cta_n_blocks * tile_bytes
+    kind = FITQ_T2 if bits == 2 else FITQ_T3
+    zb = 4 * n_frags
+
+    w0, w1, w2, o0, o1, cross = fitq_syav_lane_layout(lane, kind)
+    k0, k1 = fitq_syav_lane_keys(lane)
+    w0_b = w0 * Int32(4)
+    w1_b = w1 * Int32(4)
+    w2_b = w2 * Int32(4)
+    zp = Uint32(FITQ_SYAV_ZERO_POINT * 0x10001)
+
+    b_warp_base = (
+        b_stage_base
+        + warp_row * Int32(2 * k16_bytes)
+        + w_n * Int32(n_frags * tile_bytes)
+    )
+    sub_steps = ((0, 0), (0, 1), (1, 0), (1, 1))
+    # Double-buffered: the next K16's A fragment and stream words load before
+    # this K16's MMAs issue.
+    a0_cur, a1_cur = ldmatrix_m8n8x2_b16(a_rd_stage0)
+    t0_cur = []
+    t1_cur = []
+    t2_cur = []
+    for jj in cutlass.range_constexpr(n_frags):
+        tb = b_warp_base + Int32(jj * tile_bytes)
+        t0_cur.append(ld_shared_u32(tb + w0_b))
+        t1_cur.append(ld_shared_u32(tb + w1_b))
+        if cutlass.const_expr(bits == 3):
+            t2_cur.append(ld_shared_u32(tb + w2_b))
+        else:
+            t2_cur.append(t1_cur[jj])
+    for s_idx in cutlass.range_constexpr(4):
+        if cutlass.const_expr(s_idx + 1 < 4):
+            nxt_sub, nxt_kk = sub_steps[s_idx + 1]
+            nxt_sub_off = Int32(0) if cutlass.const_expr(nxt_sub == 0) else a_sub_stride
+            nxt_a_addr = (
+                a_rd_stage0 if cutlass.const_expr(nxt_kk == 0) else a_rd_stage1
+            ) + nxt_sub_off
+            a0_nxt, a1_nxt = ldmatrix_m8n8x2_b16(nxt_a_addr)
+            nxt_b_base = b_warp_base + Int32((nxt_sub * 4 + nxt_kk) * k16_bytes)
+            t0_nxt = []
+            t1_nxt = []
+            t2_nxt = []
+            for jj in cutlass.range_constexpr(n_frags):
+                tb = nxt_b_base + Int32(jj * tile_bytes)
+                t0_nxt.append(ld_shared_u32(tb + w0_b))
+                t1_nxt.append(ld_shared_u32(tb + w1_b))
+                if cutlass.const_expr(bits == 3):
+                    t2_nxt.append(ld_shared_u32(tb + w2_b))
+                else:
+                    t2_nxt.append(t1_nxt[jj])
+        for jj in cutlass.range_constexpr(n_frags):
+            x0, x1 = fitq_syav_windows(
+                t0_cur[jj], t1_cur[jj], t2_cur[jj], o0, o1, cross, kind
+            )
+            q0, q1, q2, q3 = fitq_syav_windows_to_half2x4(x0, x1, k0, k1)
+            d0, d1, d2, d3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+                acc[jj * 4 + 0][0], acc[jj * 4 + 1][0], acc[jj * 4 + 2][0], acc[jj * 4 + 3][0],
+                q0, q2, q1, q3, a0_cur, a1_cur,
+            )
+            acc[jj * 4 + 0][0], acc[jj * 4 + 1][0], acc[jj * 4 + 2][0], acc[jj * 4 + 3][0] = d0, d1, d2, d3
+        z0, z1, z2, z3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+            acc[zb + 0][0], acc[zb + 1][0], acc[zb + 2][0], acc[zb + 3][0],
+            zp, zp, zp, zp, a0_cur, a1_cur,
+        )
+        acc[zb + 0][0], acc[zb + 1][0], acc[zb + 2][0], acc[zb + 3][0] = z0, z1, z2, z3
+        if cutlass.const_expr(s_idx + 1 < 4):
+            a0_cur, a1_cur = a0_nxt, a1_nxt
+            t0_cur, t1_cur, t2_cur = t0_nxt, t1_nxt, t2_nxt
+
+
+@cute.jit
+def _fold_syav_zero_point(n_frags: cutlass.Constexpr[int], acc):
+    """Add this warp's (chain's) zero-point sums to its accumulators, before
+    the cross-warp fold: fragment ``4 * jj + i`` holds token
+    ``2 * (lane % 4) + (i & 1)`` like slot ``4 * n_frags + i``."""
+    zb = 4 * n_frags
+    for jj in cutlass.range_constexpr(n_frags):
+        for i in cutlass.range_constexpr(4):
+            acc[jj * 4 + i][0] = acc[jj * 4 + i][0] + acc[zb + i][0]
+
+
 class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
     """SM121 (GB10) non-cooperative K4 mixed-Trellis decode/verify kernel."""
 
@@ -708,9 +832,24 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
             compact_weights=compact_weights,
             token_major_rotation=False,
         )
+        # FITQ SyAv (K2 t2 / K3 t3) tiers: both tiers SyAv, SM121 only.
+        self.is_fitq_syav = (
+            self.tier0.trellis_codebook == FITQ
+            and (int(self.tier0.trellis_bits), int(self.tier1.trellis_bits)) == (2, 3)
+        )
         if (
-            (self.tier0.trellis_bits, self.tier1.trellis_bits)
-            not in ((3, 4), (4, 2), (4, 3), (4, 4), (4, 5), (4, 6))
+            (
+                (self.tier0.trellis_bits, self.tier1.trellis_bits)
+                not in ((3, 4), (4, 2), (4, 3), (4, 4), (4, 5), (4, 6))
+                and not self.is_fitq_syav
+            )
+            or (
+                self.tier0.trellis_codebook == FITQ
+                and not self.is_fitq_syav
+                and bool(FITQ_SYAV_WIDTHS.intersection(
+                    (int(self.tier0.trellis_bits), int(self.tier1.trellis_bits))
+                ))
+            )
             or self.tier0.trellis_codebook not in (MCG, MUL1, FITQ)
             or self.driver.moe_block_size != 8
             or self.driver.fc2.moe_block_size != 8
@@ -729,6 +868,7 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                 "W4A16MixedTrellisK4Decode requires SM121 MCG, MUL1, or FITQ K4 cooperative m8 geometry"
             )
         self.is_fitq = self.tier0.trellis_codebook == FITQ
+        self.acc_extra_slots = _SYAV_ZP_SLOTS if self.is_fitq_syav else 0
         self.t0_fitq_unit = float(self.tier0.fc1.fitq_output_unit) if self.is_fitq else 1.0
         self.t1_fitq_unit = float(self.tier1.fc1.fitq_output_unit) if self.is_fitq else 1.0
         self.max_bits = max(int(self.tier0.trellis_bits), int(self.tier1.trellis_bits))
@@ -1487,6 +1627,12 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         lane: Int32,
         acc,
     ):
+        if cutlass.const_expr(self.is_fitq_syav):
+            _consume_slab_fitq_syav(
+                bits, tile_n, n_frags, b_stage_base, a_rd_stage0, a_rd_stage1,
+                a_sub_stride, warp_row, w_n, lane, acc,
+            )
+            return
         if cutlass.const_expr(self.is_fitq):
             prev_lane, fk0_0, fk1_0, fk0_1, fk1_1, fsh0, fsh1, ffsh = fitq_lane_decode_consts(lane)
             _consume_slab_fitq(
@@ -2176,6 +2322,9 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         out_base = smem_base
         out_stride_elem = tile_n + 8
 
+        if cutlass.const_expr(self.is_fitq_syav):
+            _fold_syav_zero_point(n_frags, acc)
+
         if warp_row == Int32(1):
             for jj in cutlass.range_constexpr(n_frags):
                 f_addr = (
@@ -2435,6 +2584,9 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
         collide with epilogue SMEM.
         """
         fold_base = smem_base + Int32(fold_off)
+
+        if cutlass.const_expr(self.is_fitq_syav):
+            _fold_syav_zero_point(2, acc)
 
         if warp_row == Int32(1):
             for jj in cutlass.range_constexpr(2):
@@ -3014,13 +3166,14 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                 next_s = Int32(0)
                 next_c += Int32(1)
 
+        acc_slots = 4 * n_frags + self.acc_extra_slots
         acc = [
-            cute.make_rmem_tensor((1,), cutlass.Float32) for _ in range(4 * n_frags)
+            cute.make_rmem_tensor((1,), cutlass.Float32) for _ in range(acc_slots)
         ]
 
         c_idx = Int32(0)
         while c_idx < n_chunk:
-            for idx in cutlass.range_constexpr(4 * n_frags):
+            for idx in cutlass.range_constexpr(acc_slots):
                 acc[idx].fill(0.0)
 
             s = Int32(0)
@@ -4347,11 +4500,12 @@ class W4A16MixedTrellisK4Decode(W4A16MixedTrellisKernel):
                                     else (live_width >> Int32(7))
                                 )
 
+                                acc_slots = 4 * n_frags + self.acc_extra_slots
                                 acc = [
                                     cute.make_rmem_tensor((1,), cutlass.Float32)
-                                    for _ in range(4 * n_frags)
+                                    for _ in range(acc_slots)
                                 ]
-                                for idx in cutlass.range_constexpr(4 * n_frags):
+                                for idx in cutlass.range_constexpr(acc_slots):
                                     acc[idx].fill(0.0)
 
                                 global_scale_f32 = cutlass.Float32(1.0)

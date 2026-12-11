@@ -2855,7 +2855,16 @@ def compile_mixed_trellis(
                     "and no paired boundary"
                 )
             if use_fitq_ws_a8:
-                if fitq_syav and int(tier0_bits) in (2, 3) and int(tier1_bits) in (2, 3):
+                # The SyAv A8 specialization is an SM121 (GB10) schedule; SM120
+                # keeps the shared fused A8 kernel (its cubins stay byte-identical).
+                if (
+                    fitq_syav
+                    and int(tier0_bits) in (2, 3)
+                    and int(tier1_bits) in (2, 3)
+                    and torch.cuda.is_available()
+                    and torch.cuda.get_device_capability(torch.cuda.current_device())
+                    == (12, 1)
+                ):
                     from .fitq_ws_a8_syav import (
                         FitqMixedTrellisSyAvWSA8Kernel as _FitqWSA8Cls,
                     )
@@ -3071,6 +3080,26 @@ def compile_mixed_trellis(
             and torch.cuda.get_device_capability(torch.cuda.current_device())
             == (12, 1)
         )
+        # Med-M capacities (17..80 rows: rot -> FC1 N128 -> act -> FC2) of the
+        # (K2 t2, K3 t3) pair run the K4-decode kernel's SyAv consume, measured
+        # 0.5-1.5% ahead of the dedicated SyAv decode kernel's med-M arm at m32;
+        # the persistent small-M capacities (<= 16 rows) use the latter. Static
+        # per capacity, never a branch on live rows.
+        if (
+            use_sm121_syav_decode
+            and int(size_m) > 16
+            and (int(tier0_bits), int(tier1_bits)) == (2, 3)
+        ):
+            from .mixed_trellis_k4 import W4A16MixedTrellisK4Decode
+
+            return W4A16MixedTrellisK4Decode(
+                driver=make_kernel(total_experts, tier0_bits, **common),
+                tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
+                tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
+                descriptor_bits=descriptor_bits,
+                compact_weights=compact_weights,
+                preserve_parent_shared_words=True,
+            )
         if use_sm121_syav_decode:
             from .mixed_trellis_syav_decode import W4A16MixedTrellisSyAvDecode
 

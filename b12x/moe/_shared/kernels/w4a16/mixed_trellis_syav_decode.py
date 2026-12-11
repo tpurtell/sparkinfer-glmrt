@@ -185,54 +185,68 @@ def _consume_slab_syav(
                 a0_cur, a1_cur = a0_nxt, a1_nxt
                 t0_cur, t1_cur, t2_cur = t0_nxt, t1_nxt, t2_nxt
     else:
-        for sub in cutlass.range_constexpr(2):
-            sub_off = Int32(0) if cutlass.const_expr(sub == 0) else a_sub_stride
-            for kk in cutlass.range_constexpr(2):
-                a_addr = (
-                    a_rd_stage0 if cutlass.const_expr(kk == 0) else a_rd_stage1
-                ) + sub_off
-                a0, a1 = ldmatrix_m8n8x2_b16(a_addr)
-                b_sub_base = b_warp_base + Int32((sub * 4 + kk) * k16_bytes)
-                u0_c, u1_c, u2_c = _load_syav_words(b_sub_base, w0_b, w1_b, w2_b, cross)
+        # Wide tiles (n_frags == 4): double-buffered across K16 steps.
+        # The next K16's A fragment and every stream word (unpredicated: no
+        # per-lane branch) load before this K16's MMAs issue.
+        sub_steps = ((0, 0), (0, 1), (1, 0), (1, 1))
+        a0_cur, a1_cur = ldmatrix_m8n8x2_b16(a_rd_stage0)
+        t0_cur = []
+        t1_cur = []
+        t2_cur = []
+        for jj in cutlass.range_constexpr(n_frags):
+            tb = b_warp_base + Int32(jj * tile_bytes)
+            t0_cur.append(ld_shared_u32(tb + w0_b))
+            t1_cur.append(ld_shared_u32(tb + w1_b))
+            if cutlass.const_expr(bits == 3):
+                t2_cur.append(ld_shared_u32(tb + w2_b))
+            else:
+                t2_cur.append(t1_cur[jj])
+        for s_idx in cutlass.range_constexpr(4):
+            if cutlass.const_expr(s_idx + 1 < 4):
+                nxt_sub, nxt_kk = sub_steps[s_idx + 1]
+                nxt_sub_off = Int32(0) if cutlass.const_expr(nxt_sub == 0) else a_sub_stride
+                nxt_a_addr = (
+                    a_rd_stage0 if cutlass.const_expr(nxt_kk == 0) else a_rd_stage1
+                ) + nxt_sub_off
+                a0_nxt, a1_nxt = ldmatrix_m8n8x2_b16(nxt_a_addr)
+                nxt_b_base = b_warp_base + Int32((nxt_sub * 4 + nxt_kk) * k16_bytes)
+                t0_nxt = []
+                t1_nxt = []
+                t2_nxt = []
                 for jj in cutlass.range_constexpr(n_frags):
-                    if cutlass.const_expr(jj + 1 < n_frags):
-                        u0_n, u1_n, u2_n = _load_syav_words(
-                            b_sub_base + Int32((jj + 1) * tile_bytes),
-                            w0_b, w1_b, w2_b, cross,
-                        )
-                    x0, x1 = fitq_syav_windows(u0_c, u1_c, u2_c, o0, o1, cross, kind)
-                    o0_j, o1_j, o2_j, o3_j = fitq_syav_windows_to_half2x4(x0, x1, k0, k1)
-                    d0, d1, d2, d3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
-                        acc[jj * 4 + 0][0],
-                        acc[jj * 4 + 1][0],
-                        acc[jj * 4 + 2][0],
-                        acc[jj * 4 + 3][0],
-                        o0_j,
-                        o2_j,
-                        o1_j,
-                        o3_j,
-                        a0,
-                        a1,
-                    )
-                    acc[jj * 4 + 0][0] = d0
-                    acc[jj * 4 + 1][0] = d1
-                    acc[jj * 4 + 2][0] = d2
-                    acc[jj * 4 + 3][0] = d3
-                    if cutlass.const_expr(jj + 1 < n_frags):
-                        u0_c, u1_c, u2_c = u0_n, u1_n, u2_n
-                if compute_zp != Int32(0):
-                    zd0, zd1, _zd2, _zd3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
-                        zacc[0][0], zacc[1][0], zacc[0][0], zacc[1][0],
-                        zp, zp, zp, zp, a0, a1,
-                    )
-                    zacc[0][0] = zd0
-                    zacc[1][0] = zd1
+                    tb = nxt_b_base + Int32(jj * tile_bytes)
+                    t0_nxt.append(ld_shared_u32(tb + w0_b))
+                    t1_nxt.append(ld_shared_u32(tb + w1_b))
+                    if cutlass.const_expr(bits == 3):
+                        t2_nxt.append(ld_shared_u32(tb + w2_b))
+                    else:
+                        t2_nxt.append(t1_nxt[jj])
+            for jj in cutlass.range_constexpr(n_frags):
+                x0, x1 = fitq_syav_windows(
+                    t0_cur[jj], t1_cur[jj], t2_cur[jj], o0, o1, cross, kind
+                )
+                o0_j, o1_j, o2_j, o3_j = fitq_syav_windows_to_half2x4(x0, x1, k0, k1)
+                d0, d1, d2, d3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+                    acc[jj * 4 + 0][0], acc[jj * 4 + 1][0], acc[jj * 4 + 2][0], acc[jj * 4 + 3][0],
+                    o0_j, o2_j, o1_j, o3_j, a0_cur, a1_cur,
+                )
+                acc[jj * 4 + 0][0], acc[jj * 4 + 1][0], acc[jj * 4 + 2][0], acc[jj * 4 + 3][0] = d0, d1, d2, d3
+            if compute_zp != Int32(0):
+                zd0, zd1, _zd2, _zd3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+                    zacc[0][0], zacc[1][0], zacc[0][0], zacc[1][0],
+                    zp, zp, zp, zp, a0_cur, a1_cur,
+                )
+                zacc[0][0] = zd0
+                zacc[1][0] = zd1
+            if cutlass.const_expr(s_idx + 1 < 4):
+                a0_cur, a1_cur = a0_nxt, a1_nxt
+                t0_cur, t1_cur, t2_cur = t0_nxt, t1_nxt, t2_nxt
 
 
 class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
     """SM121 (GB10) non-cooperative FITQ SyAv (t2/t3) decode/verify kernel."""
 
-    SYAV_DECODE_VERSION = 1
+    SYAV_DECODE_VERSION = 2
 
     def __init__(
         self,
@@ -280,6 +294,10 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
                 "W4A16MixedTrellisSyAvDecode requires SM121 FITQ SyAv (t2/t3) non-compact m8 geometry"
             )
         self.is_fitq = True
+        # This class carries its own SyAv consume and zero-point fold; the
+        # K4-decode kernel's SyAv branches stay off.
+        self.is_fitq_syav = False
+        self.acc_extra_slots = 0
         self.t0_fitq_unit = float(self.tier0.fc1.fitq_output_unit)
         self.t1_fitq_unit = float(self.tier1.fc1.fitq_output_unit)
         self.max_bits = max(int(self.tier0.trellis_bits), int(self.tier1.trellis_bits))
