@@ -275,17 +275,48 @@ def test_fitq_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, ws
 )
 def test_fitq_syav_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, ws, shape):
     """SyAv K2/K3 tiers: ``q - 128`` fragments plus the per-chain zero-point MMA,
-    in the cooperative and the warp-specialized kernels."""
-    _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, (2, 3))
+    in the cooperative and the warp-specialized kernels (decode capacities run
+    the cooperative kernel here; the K4-decode kernels are the next test)."""
+    _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, (2, 3), k4_decode=False)
 
 
-def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits):
+@pytest.mark.parametrize(
+    ("capacity", "shape"),
+    [
+        (1, (256, 256, (64, 128, 64, 128))),      # m1 bucket (4-stage ring, 256 B A rows)
+        (8, (256, 256, (64, 128, 64, 128))),      # persistent small-M
+        (16, (512, 512, (64, 256, 64, 256))),     # persistent small-M, 256-wide parent tiles
+        (16, (2048, 512, (64, 256, 64, 256))),    # qwen4moe widths, persistent
+        (32, (2048, 512, (64, 256, 64, 256))),    # qwen4moe widths, med-M PDL chain
+        (80, (512, 512, (64, 256, 64, 256))),     # med-M PDL chain at the decode cap
+    ],
+)
+def test_fitq_syav_k4_decode_bitwise_matches_oracle(capacity, shape, monkeypatch):
+    """SyAv K2/K3 tiers in the SM120 / SM121 K4-decode kernels (persistent small-M
+    and the med-M PDL chain): the same oracle, bitwise, at several live row counts
+    of one compiled capacity."""
+    from b12x.moe._shared.kernels.w4a16 import mixed_trellis_k4
+
+    selected = []
+    for cls in (mixed_trellis_k4.W4A16MixedTrellisK4Decode, mixed_trellis_k4.W4A16MixedTrellisSM120K4Decode):
+        def recorder(self, *args, _init=cls.__init__, _name=cls.__name__, **kwargs):
+            selected.append(_name)
+            _init(self, *args, **kwargs)
+        monkeypatch.setattr(cls, "__init__", recorder)
+    _check_bitwise_against_oracle(capacity, 8, False, None, shape, (2, 3), seed_salt=638)
+    if torch.cuda.get_device_capability(torch.cuda.current_device()) == (12, 1):
+        assert not selected  # SM121 keeps the cooperative kernel for SyAv decode
+    else:
+        assert selected and set(selected) == {"W4A16MixedTrellisSM120K4Decode"}
+
+
+def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits, *, k4_decode=None, seed_salt=0):
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     hidden, intermediate, tile_config = shape
     experts, top_k = 4, 2
     tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
-        hidden, intermediate, tile_config, "silu", device, seed=463_000 + capacity + block_m, bits=bits)
+        hidden, intermediate, tile_config, "silu", device, seed=463_000 + capacity + block_m + seed_salt, bits=bits)
     slots = capacity * top_k if direct else max_packed_route_slots(capacity * top_k, block_m, experts)
     launch = compile_mixed_trellis(
         size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
@@ -295,7 +326,7 @@ def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits):
         force_tile_config=tile_config, tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq",
         moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
         direct_topk_routes=direct, warp_specialized=ws is not None,
-        ws_dynamic_tiles=ws == "dynamic")
+        ws_dynamic_tiles=ws == "dynamic", _k4_decode_override=k4_decode)
     assert launch.trellis_codebook == "fitq"
     assert bool(launch.warp_specialized) == (ws is not None)
     binding = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch,
@@ -306,7 +337,7 @@ def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits):
     ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(capacity)])
     weights = torch.softmax(torch.randn((capacity, top_k), generator=rng), dim=-1).to(device)
     ids = ids.to(device=device, dtype=torch.int32)
-    for rows in sorted({1, 3, capacity // 2 + 1, capacity}):
+    for rows in sorted({1, min(3, capacity), min(capacity // 2 + 1, capacity), capacity}):
         buffers.output.fill_(float("nan"))
         actual = run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], binding, buffers).clone()
         torch.cuda.synchronize(device)

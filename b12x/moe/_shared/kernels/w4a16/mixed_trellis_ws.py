@@ -126,7 +126,7 @@ from b12x.moe._shared.kernels.activations import (
 )
 from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
 
-from .k4_mul1_policy import resolve_k4_mul1_ws_policy
+from .k4_mul1_policy import _resolve_capability, resolve_k4_mul1_ws_policy
 from .kernel import _SQG_XOR_CHEB_T12_LUT_ENTRIES, _lane_bit_sign_f32
 from .ws_a8 import (
     A8_MAGIC_BITS,
@@ -161,6 +161,22 @@ _CLAIM_SLOTS = 16
 # --------------------------------------------------------------------------
 # mbarrier primitives on 32-bit shared addresses
 # --------------------------------------------------------------------------
+
+
+@dsl_user_op
+def _consumer_bar_sync_n(threads: int, *, loc=None, ip=None):
+    """Named barrier 3 over the ``threads`` consumer threads (FITQ SyAv zero-point exchange)."""
+    llvm.inline_asm(
+        None,
+        [],
+        f"bar.sync 3, {threads};",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
@@ -594,10 +610,20 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self.ws_fitq = bool(d.fc1.fitq)
         if self.ws_fitq and (compact_weights or self.ernie_pipe):
             raise ValueError("fitq warp-specialized prefill runs over resident weights")
-        # FITQ SyAv (t2/t3) tiers: q - 128 fragments plus per-chain zero-point MMAs (A16 only).
+        # FITQ SyAv (t2/t3) tiers: q - 128 fragments plus per-chain zero-point MMAs (A16
+        # only). The zero point of a (chain, M16 block) is the same for every column of
+        # the tile, so each consumer warp runs the zero-point chain of ONE M16 block
+        # (``cw % active``; one extra LDSM + MMA per K16 instead of ``active`` MMAs; SM120,
+        # 64-row route blocks: at 32 rows the exchange costs more than it saves) and
+        # the warps exchange the sums through a double-buffered SMEM table (two tile
+        # parities x two chains x M16 blocks x 16 rows of FP32) at the end of the tile.
         self.ws_syav = any(bool(moe.fc1.fitq_syav) for moe in (tier0, tier1))
         if self.ws_syav and activations != "a16":
             raise ValueError("fitq SyAv INT8 prefill runs on the fused FITQ WS A8 kernel")
+        # SM120 only (CuteAFD #638); SM121 keeps one zero-point MMA per M16 block per warp.
+        self.ws_syav_shared_zp = bool(
+            self.ws_syav and block >= 64 and _resolve_capability(None) == (12, 0))
+        self.ws_zp_bytes = 2 * 2 * (block // 16) * 16 * 4 if self.ws_syav_shared_zp else 0
         self.ws_bidir_claim = bool(
             ws_policy.bidir_claim and self.ws_dynamic and not compact_weights
         )
@@ -634,7 +660,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             _TILE_STAGES * (self.ws_tile_slot + 2 * _BARRIER_BYTES)
             + 4 * (_CLAIM_SLOTS + self.ws_claim_state_words)
         )
-        budget = int(max_shared_mem) - 1024 - fixed
+        budget = int(max_shared_mem) - 1024 - fixed - self.ws_zp_bytes
         a_stages = 2
         bc_stages = 0
         # input_stages forces the input-row ring depth (weight ring >= 2).
@@ -667,7 +693,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             s_off = bc_off + lbc * self.ws_bc_slot
             gate_off = s_off + la * self.ws_s_slot
             up_tmp_off = gate_off + gate_bytes
-            tile_off = up_tmp_off + up_tmp_bytes
+            zp_off = up_tmp_off + up_tmp_bytes
+            tile_off = zp_off + self.ws_zp_bytes
             bar = tile_off + _TILE_STAGES * self.ws_tile_slot
             bar_a_raw = bar
             bar_a_full = bar_a_raw + la * _BARRIER_BYTES
@@ -693,6 +720,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 "s_off": s_off,
                 "gate_off": gate_off,
                 "up_tmp_off": up_tmp_off,
+                "zp_off": zp_off,
                 "tile_off": tile_off,
                 "bar_a_raw": bar_a_raw,
                 "bar_a_full": bar_a_full,
@@ -777,6 +805,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             self.ws_rot_ctas_per_sm,
             self.ws_act_ctas_per_sm,
         )
+        if self.ws_syav_shared_zp:
+            key += ("syav_shared_zp",)
         if self.ernie_sm120:
             key += (("ernie_sm120",),)
         if self.ernie_sm121:
@@ -822,6 +852,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self.ws_s_off = layout["s_off"]
         self.ws_gate_off = layout["gate_off"]
         self.ws_up_tmp_off = layout["up_tmp_off"]
+        self.ws_zp_off = layout["zp_off"]
         self.ws_tile_off = layout["tile_off"]
         self.ws_bar_a_raw = layout["bar_a_raw"]
         self.ws_bar_a_full = layout["bar_a_full"]
@@ -2858,11 +2889,13 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         cross,
         k0: Uint32,
         k1: Uint32,
+        zp_a_off: Int32,
     ):
         """FITQ SyAv K16 step: the lane's two stream windows (2 or 3 LDS, no
         shuffle) -> exact FP16 ``q - 128`` fragments -> MMAs into the chain,
-        plus one zero-point MMA per M16 block (the activation fragment
-        against the constant FP16 ``421/256``) into the chain's ``zacc``."""
+        plus ONE zero-point MMA (the activation fragment of this warp's M16
+        block ``cw % active``, at ``a_addr_q + zp_a_off``, against the constant
+        FP16 ``421/256``) into the chain's ``zacc``."""
         a_regs = []
         for mb in cutlass.range_constexpr(active):
             a_regs.append(ldmatrix_m8n8x4_b16(a_addr_q + Int32(4096 * mb)))
@@ -2879,16 +2912,31 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             b_frag = fitq_syav_windows_to_half2x4(x0, x1, k0, k1)
             self._ws_mma_step(active, mb_count, chain, jj, acc, a_regs, b_frag)
         zp = Uint32(FITQ_SYAV_ZERO_POINT * 0x10001)
-        for mb in cutlass.range_constexpr(active):
-            # Every column of the constant-B MMA is the same row sum, so the
-            # two column slots of a row share one register.
-            z = (chain * mb_count + mb) * 2
+        if cutlass.const_expr(self.ws_syav_shared_zp):
+            # Every column of the constant-B MMA is the same row sum, so the two
+            # column slots of a row share one register.
+            if cutlass.const_expr(active == 1):
+                za = a_regs[0]
+            else:
+                za = ldmatrix_m8n8x4_b16(a_addr_q + zp_a_off)
+            z = chain * 2
             d0, _d1, d2, _d3 = f16_mma_m16n8k16_f32(
                 zacc[z][0], zacc[z][0], zacc[z + 1][0], zacc[z + 1][0],
-                a_regs[mb][0], a_regs[mb][1], a_regs[mb][2], a_regs[mb][3], zp, zp,
+                za[0], za[1], za[2], za[3], zp, zp,
             )
             zacc[z][0] = d0
             zacc[z + 1][0] = d2
+        else:
+            for mb in cutlass.range_constexpr(active):
+                # Every column of the constant-B MMA is the same row sum, so the
+                # two column slots of a row share one register.
+                z = (chain * mb_count + mb) * 2
+                d0, _d1, d2, _d3 = f16_mma_m16n8k16_f32(
+                    zacc[z][0], zacc[z][0], zacc[z + 1][0], zacc[z + 1][0],
+                    a_regs[mb][0], a_regs[mb][1], a_regs[mb][2], a_regs[mb][3], zp, zp,
+                )
+                zacc[z][0] = d0
+                zacc[z + 1][0] = d2
 
     @cute.jit
     def _ws_fold_syav_zero_point(self, active: cutlass.Constexpr, acc, zacc):
@@ -2907,6 +2955,44 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                         acc[o + 3][0] = acc[o + 3][0] + zacc[z + 1][0]
 
     @cute.jit
+    def _ws_fold_syav_zero_point_shared(self, active: cutlass.Constexpr, acc, zacc, base: Int32,
+                                        tid: Int32, zp_mb: Int32, zp_parity: Int32):
+        """Each chain's zero-point row sums into its accumulators, before the
+        store folds the chains (the cooperative kernel's per-warp fold). Every
+        warp publishes the two chain sums of its M16 block ``zp_mb`` to this
+        tile parity's SMEM table (warps sharing a block write equal values);
+        after one consumer barrier every warp folds all the blocks' sums."""
+        lane = tid & Int32(31)
+        mb_count = self.ws_mb
+        table = (
+            base + Int32(self.ws_zp_off)
+            + zp_parity * Int32(self.ws_zp_bytes // 2)
+            + (lane >> Int32(2)) * Int32(4)
+        )
+        if cutlass.const_expr(active > 1):
+            for chain in cutlass.range_constexpr(2):
+                slot = table + (Int32(chain * mb_count) + zp_mb) * Int32(64)
+                st_shared_f32(slot, zacc[chain * 2][0])
+                st_shared_f32(slot + Int32(32), zacc[chain * 2 + 1][0])
+            _consumer_bar_sync_n(self.ws_consumer_threads)
+        for chain in cutlass.range_constexpr(2):
+            for mb in cutlass.range_constexpr(active):
+                if cutlass.const_expr(active > 1):
+                    slot = table + Int32((chain * mb_count + mb) * 64)
+                    z0 = ld_shared_f32(slot)
+                    z1 = ld_shared_f32(slot + Int32(32))
+                else:
+                    z0 = zacc[chain * 2][0]
+                    z1 = zacc[chain * 2 + 1][0]
+                for jj in cutlass.range_constexpr(2):
+                    for h in cutlass.range_constexpr(2):
+                        o = (((chain * mb_count + mb) * 2 + jj) * 2 + h) * 4
+                        acc[o][0] = acc[o][0] + z0
+                        acc[o + 1][0] = acc[o + 1][0] + z0
+                        acc[o + 2][0] = acc[o + 2][0] + z1
+                        acc[o + 3][0] = acc[o + 3][0] + z1
+
+    @cute.jit
     def _ws_kloop(
         self,
         is_fc1: cutlass.Constexpr,
@@ -2920,6 +3006,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         step: Int32,
         blk: Int32,
         zacc=None,
+        zp_parity: Int32 = Int32(0),
     ):
         """One tile's K loop. Each 128-wide block waits once for its A slot
         and both compressed units, then runs eight K16 steps
@@ -2956,8 +3043,14 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             sw1_b = sw1 * Int32(4)
             sw2_b = sw2 * Int32(4)
             sk0, sk1 = fitq_syav_lane_keys(lane)
-            for i in cutlass.range_constexpr(4 * mb_count):
+            for i in cutlass.range_constexpr(4 if self.ws_syav_shared_zp else 4 * mb_count):
                 zacc[i][0] = cutlass.Float32(0.0)
+            # Shared zero point: this warp's M16 block (cw % active) and its A-fragment offset.
+            zp_mb = Int32(0)
+            zp_a_off = Int32(0)
+            if cutlass.const_expr(self.ws_syav_shared_zp):
+                zp_mb = cw % Int32(active)
+                zp_a_off = zp_mb * Int32(4096)
         if cutlass.const_expr(fitq_fast):
             kind = FITQ_T4 if cutlass.const_expr(bits == 4) else FITQ_T6
             ci, pi, fi = fitq_lane_words(lane, kind)
@@ -2996,7 +3089,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 if cutlass.const_expr(syav):
                     self._ws_kloop_step_syav(
                         bits, active, mb_count, chain, acc, zacc, a_addr_q, row_addr, cw,
-                        sw0_b, sw1_b, sw2_b, so0, so1, scross, sk0, sk1,
+                        sw0_b, sw1_b, sw2_b, so0, so1, scross, sk0, sk1, zp_a_off,
                     )
                 elif cutlass.const_expr(fitq_fast):
                     self._ws_kloop_step_fitq(
@@ -3015,7 +3108,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             blk += Int32(1)
             b += Int32(1)
         if cutlass.const_expr(syav):
-            self._ws_fold_syav_zero_point(active, acc, zacc)
+            if cutlass.const_expr(self.ws_syav_shared_zp):
+                self._ws_fold_syav_zero_point_shared(active, acc, zacc, base, tid, zp_mb, zp_parity)
+            else:
+                self._ws_fold_syav_zero_point(active, acc, zacc)
         return step, blk
 
     @cute.jit
@@ -3809,7 +3905,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         # FITQ SyAv: per-chain zero-point row sums (two rows per M16 block).
         zacc = None
         if cutlass.const_expr(self.ws_syav and not self.ws_a8):
-            zacc = [cute.make_rmem_tensor((1,), cutlass.Float32) for _ in range(4 * self.ws_mb)]
+            zacc = [
+                cute.make_rmem_tensor((1,), cutlass.Float32)
+                for _ in range(4 if self.ws_syav_shared_zp else 4 * self.ws_mb)
+            ]
         step = Int32(0)
         blk = Int32(0)
         ti = Int32(0)
@@ -3883,12 +3982,12 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 if tier == Int32(0):
                                     step, blk = self._ws_kloop(
                                         is_fc1, 0, active, live_k, acc, base, lut_addr, tid, step, blk,
-                                        zacc,
+                                        zacc, ti & Int32(1),
                                     )
                                 else:
                                     step, blk = self._ws_kloop(
                                         is_fc1, 1, active, live_k, acc, base, lut_addr, tid, step, blk,
-                                        zacc,
+                                        zacc, ti & Int32(1),
                                     )
                             if cutlass.const_expr(is_fc1 and self.ws_fused_fc1_act):
                                 half_tiles = Int32((n_total // 2) // self.ws_n)

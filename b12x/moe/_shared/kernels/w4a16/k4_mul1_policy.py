@@ -730,6 +730,27 @@ def resolve_k4_mul1_decode_policy(
         )
         return replace(pol, **decode_override) if decode_override else pol
 
+    # 7. FITQ SyAv (2, 3) routed experts (K2 t2 / K3 t3) on SM120: the same static
+    #    persistent small-M / med-M decode as FITQ (4, 6). SM121 keeps the
+    #    cooperative kernel (CuteAFD #638 is SM120-only; Spark is #639).
+    if (
+        str(codebook).strip().lower() == FITQ
+        and (int(tier0_bits), int(tier1_bits)) == (2, 3)
+        and not compact_weights
+        and cc == (12, 0)
+    ):
+        pol = K4Mul1DecodePolicy(
+            profile_id="fitq_k23_sm120",
+            enable_k4_decode=(full_rotation_output_dtype in ("fp32", "bf16")),
+            use_branchless_rot=True,
+            static_persistent_dispatch=True,
+            sm120_min_blocks_per_mp=True,
+            sm120_rot_nanosleep=16,
+            sm120_fc2_wait_nanosleep=32,
+            sm120_medm_direct_prerot=True,
+        )
+        return replace(pol, **decode_override) if decode_override else pol
+
     return K4Mul1DecodePolicy()
 
 
