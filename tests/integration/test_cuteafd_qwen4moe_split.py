@@ -283,7 +283,7 @@ def test_shared_seams_against_reference(rows):
     silu = torch.nn.functional.silu(gate.double()).bfloat16()
     want_hidden = (silu.double() * up.double()).bfloat16()
     want_logit = (x.double() @ w_gate.double().T)[:, 0]
-    want_out = (torch.sigmoid(logit.double()).bfloat16().double() * down.double()).bfloat16()
+    want_out = (torch.sigmoid(logit.double()).bfloat16().double()[:, None] * down.double()).bfloat16()
     assert _ulps(hidden, want_hidden) <= 1
     assert (logit.double() - want_logit).abs().max() <= want_logit.abs().max() * 2 ** -8 + 1e-6
     assert _ulps(out, want_out) <= 1
