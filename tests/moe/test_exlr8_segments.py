@@ -11,7 +11,7 @@ from b12x.integration.cuteafd.exlr8_glue import compile_exlr8_group_aot
 from benchmarks.benchmark_exlr8_a16 import compact_unit_descriptors
 from tests.moe.exlr8_oracle import Case, make_wire
 from tests.moe.test_exlr8_grouped import buffers, run
-from ..conftest import require_env
+from ..conftest import require_env, require_b12x
 
 
 def _run_exlr8_segments(activation, aot_dir=None):
@@ -103,6 +103,7 @@ def _run_exlr8_segments(activation, aot_dir=None):
 
 def test_glmf_288_expert_segments_exported_grouping_matches_ordinary(tmp_path):
     """The real GLMF expert domain crosses the 256-thread prefix-scan boundary."""
+    require_b12x()
     from b12x.integration.cuteafd import exportable_compilation
     from tests.moe.segment_aot import ExportedProgram
 

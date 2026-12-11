@@ -33,6 +33,7 @@ from tests.attention.test_paged_indexer_integration import (
     _make_real_page_table,
     _paged_index_logits,
 )
+from tests.conftest import require_b12x
 
 _PAGE = 64
 _ROWS = 16
@@ -228,6 +229,7 @@ def _assert_selects_true_topk(
 def test_paged_prefill_topk_selects_true_topk_at_long_context(
     monkeypatch, seq_len: int
 ) -> None:
+    require_b12x()
     device = torch.device("cuda")
     scene = _build_scene(device, seq_len, "monotonic")
     selected = _run_indexer(
@@ -238,6 +240,7 @@ def test_paged_prefill_topk_selects_true_topk_at_long_context(
 
 def test_paged_prefill_topk_all_equal_scores_tie_fill(monkeypatch) -> None:
     """One bucket holds every token: the fallback must tie-fill the whole top-k."""
+    require_b12x()
     device = torch.device("cuda")
     scene = _build_scene(device, 32768, "equal")
     selected = _run_indexer(
@@ -248,6 +251,7 @@ def test_paged_prefill_topk_all_equal_scores_tie_fill(monkeypatch) -> None:
 
 def test_paged_prefill_topk_512_all_equal_scores_tie_fill(monkeypatch) -> None:
     """The top-k-512 buffer policy preserves exact tie-fill semantics."""
+    require_b12x()
     device = torch.device("cuda")
     scene = _build_scene(device, 8192, "equal", topk=512)
     selected = _run_indexer(
@@ -258,6 +262,7 @@ def test_paged_prefill_topk_512_all_equal_scores_tie_fill(monkeypatch) -> None:
 
 def test_paged_prefill_topk_logical_output_two_level_fold(monkeypatch) -> None:
     """output_physical_slots=False routes through the two-level (extent-split + row) fold."""
+    require_b12x()
     device = torch.device("cuda")
     scene = _build_scene(device, 32768, "monotonic")
     selected = _run_indexer(
@@ -268,6 +273,7 @@ def test_paged_prefill_topk_logical_output_two_level_fold(monkeypatch) -> None:
 
 def test_paged_prefill_topk_logical_output_adaptive_carry(monkeypatch) -> None:
     """A zero candidate budget selects the exact carry path for logical output."""
+    require_b12x()
     monkeypatch.setenv("B12X_INDEXER_TWO_LEVEL_FOLD", "auto")
     monkeypatch.setenv("B12X_INDEXER_TWO_LEVEL_FOLD_MAX_MIB", "0")
     device = torch.device("cuda")
@@ -285,6 +291,7 @@ def test_paged_prefill_topk_carry_fold_overflow(monkeypatch) -> None:
     exactly fills the 8192-slot buffer; the next fold adds the carried 2048 winners and
     therefore overflows, exercising the virtual (carry-aware) exact fallback.
     """
+    require_b12x()
     device = torch.device("cuda")
     scene = _build_scene(device, 32768, "equal")
     selected = _run_indexer(
@@ -306,6 +313,7 @@ def test_paged_prefill_topk_width_does_not_recompile(monkeypatch) -> None:
     Two consecutive prefill runs at distinct page-table widths must compile the
     tiled top-k kernel exactly once: the second width reuses the first's cubin.
     """
+    require_b12x()
     from b12x._lib.compiler import clear_compile_cache, compile_cache_info
 
     device = torch.device("cuda")
@@ -351,6 +359,7 @@ def test_paged_topk_512_high_page_ids_graph_replay(
     monkeypatch, output_physical_slots: bool,
 ) -> None:
     """Read live packed cache pages past the signed 32-bit byte-offset limit."""
+    require_b12x()
     device = torch.device("cuda")
     scene = _build_scene(device, 8192, "monotonic", topk=512)
     packed = scene["index_k_cache"]

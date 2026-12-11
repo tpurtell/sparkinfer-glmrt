@@ -5,10 +5,12 @@ import torch
 
 from tests._reference.helpers import prepare_tp_moe_fp4_experts
 from tests.moe.test_v41_expert_numerics import quantized_rows
+from tests.conftest import require_b12x
 
 
 @pytest.mark.parametrize('n', [576, 1152])
 def test_native_compact_boundaries_and_live_rows(n):
+    require_b12x()
     from b12x._lib.runtime_control import kernel_resolution_guard
     from b12x.moe._shared.kernels.w4a8_compact_micro import (
         _layout, launch_w4a8_compact_micro, micro_scratch_nbytes,
@@ -75,6 +77,7 @@ def test_native_compact_boundaries_and_live_rows(n):
 
 @pytest.mark.parametrize('n,hybrid', [(1152,False),(1152,True),(576,True)])
 def test_compact_wire_pipeline_live_rows(n, hybrid):
+    require_b12x()
     import cutlass
     import cutlass.cute as cute
     from cutlass.cute.runtime import from_dlpack

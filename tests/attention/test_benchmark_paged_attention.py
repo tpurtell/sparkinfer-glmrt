@@ -264,6 +264,7 @@ def test_decode_replay_cases_reject_zero_contexts() -> None:
 
 
 def test_decode_graph_bucket_policy_defaults_to_heuristic_qwen35_capture_contract() -> None:
+    require_b12x()
     policy = _resolve_decode_graph_bucket_policy(
         batch=1,
         q_dtype=torch.bfloat16,
@@ -289,6 +290,7 @@ def test_decode_graph_bucket_policy_defaults_to_heuristic_qwen35_capture_contrac
 
 
 def test_decode_graph_bucket_policy_kv4_uses_kv_head_aware_chunk_budget() -> None:
+    require_b12x()
     policy = _resolve_decode_graph_bucket_policy(
         batch=16,
         q_dtype=torch.bfloat16,
@@ -320,6 +322,7 @@ def test_decode_graph_bucket_policy_kv4_uses_kv_head_aware_chunk_budget() -> Non
 
 
 def test_decode_graph_bucket_policy_accepts_manual_chunk_capacity() -> None:
+    require_b12x()
     policy = _resolve_decode_graph_bucket_policy(
         batch=2,
         q_dtype=torch.bfloat16,
@@ -407,6 +410,7 @@ def test_decode_graph_bucket_policy_rejects_fixed_split_override() -> None:
 
 
 def test_decode_graph_bucket_policy_accepts_graph_cta_sweep_override() -> None:
+    require_b12x()
     policy = _resolve_decode_graph_bucket_policy(
         batch=1,
         q_dtype=torch.bfloat16,

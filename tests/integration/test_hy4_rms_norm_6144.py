@@ -7,6 +7,7 @@ import sys
 
 import pytest
 import torch
+from tests.conftest import require_b12x
 
 
 def _rms_norm_ref_f64(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
@@ -16,6 +17,7 @@ def _rms_norm_ref_f64(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5) 
 
 
 def test_hy4_rms_norm_6144_oracle_row_invariance_and_graph():
+    require_b12x()
     from b12x.integration.cuteafd.pointwise import AffineNorm, compile_affine_norm_aot
     from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
 
