@@ -91,15 +91,17 @@ def _deterministic_seed():
 def _no_offline_target_leak(request):
     """Fail the module that leaves this process in offline AOT mode.
 
-    ``describe_target`` is one-way; a module that sets it up in-process must
-    undo it (``tests._lib.offline_state.restored_offline_state``), or every
-    later GPU test hits its fail-closed CUDA stand-ins instead of skipping.
+    ``describe_target`` is one-way: it also loads runtime libraries and builds
+    compiler state that restoring Python globals cannot undo. Run offline AOT
+    work in a spawned process (``tests._lib.offline_child`` or a subprocess),
+    or every later GPU test hits its fail-closed CUDA stand-ins instead of
+    skipping.
     """
     yield
     aot_target = sys.modules.get("b12x._lib.aot_target")
     if aot_target is not None and aot_target.is_offline():
         pytest.fail(
             f"{request.module.__name__} left an offline AOT target active; "
-            "wrap it in tests._lib.offline_state.restored_offline_state()",
+            "run offline AOT work in a spawned process (tests._lib.offline_child)",
             pytrace=False,
         )

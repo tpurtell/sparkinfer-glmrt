@@ -53,13 +53,15 @@ with restored_offline_state():
                        multiprocessing.Array("i", [0, 0]))
     during = state()
     assert aot_target.is_offline() and torch.cuda.is_available()
-    # Every recorded piece really changed, so the restore below is not vacuous.
+    # The setup changes every scalar piece and all 14 Torch CUDA entrypoints.
     unchanged = [key for key in before if key not in ("torch_cuda", "cache_contexts",
-                 "worker_triton_compiles", "triton_driver") and during[key] == before[key]]
+                 "worker_triton_compiles") and during[key] == before[key]]
     assert not unchanged, unchanged
-    assert all(during["torch_cuda"][n] is not before["torch_cuda"][n]
-               for n in ("is_available", "_lazy_init", "get_device_properties"))
+    kept = [n for n in _TORCH_CUDA_NAMES if during["torch_cuda"][n] is before["torch_cuda"][n]]
+    assert not kept, kept
     assert during["runtime_libraries"] and during["active_target"] is not None
+    # Setup alone leaves these two as they were; change them here so their
+    # restore is exercised too instead of passing trivially.
     compiler._DEVICE_COMPILE_CACHE_CONTEXTS[("probe", 0)] = ("offline-state",)
     compile_pool._WORKER_TRITON_COMPILES += 1
 after = state()
