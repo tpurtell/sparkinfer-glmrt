@@ -19,6 +19,7 @@ import torch
 from b12x.attention._shared.kv_int_quant import pack_mla_record_torch, parse_mla_kv_cache
 from b12x.integration.cuteafd.kimi_mla import KimiMlaGeometry, compile_kimi_dense_mla_aot
 from tests.integration.test_cuteafd_mla_k2_int_bf16 import _dense_mla_fp32_oracle
+from tests.conftest import require_b12x
 
 FORMATS = ("i8:bf16", "i8:i8", "i4:bf16", "i4:i8")
 # name -> (latent magnitude of group 2, query magnitude on group 5).  The
@@ -139,6 +140,7 @@ def _run(kv_cache: str, case: str):
 @pytest.mark.parametrize("case", list(CASES_ALL))
 @pytest.mark.parametrize("kv_cache", FORMATS)
 def test_extend_is_finite_and_bf16_tier_over_the_legal_range(kv_cache, case):
+    require_b12x()
     r = _run(kv_cache, case)
     assert r["finite"], f"{kv_cache} {case}: {r['nonfinite']} Inf/NaN outputs"
     assert r["cos"] > 0.9999, f"{kv_cache} {case}: cos {r['cos']:.7f}"

@@ -163,11 +163,8 @@ def test_fixture_covers_every_qualified_family():
         assert c["programs"] and c["n"] > 0 and c["k"] > 0 and c["out"] in ("BFloat16", "Float32")
 
 
-@pytest.mark.skipif(os.environ.get("B12X_LIVE322_BUILD_ONLY") != "1", reason="CPU build check only")
-def test_bf16_gemm_live_and_exact_programs_build():
-    from b12x._lib.aot_target import describe_target
-
-    describe_target("sm120")
+def _build_every_config():
+    """Runs in the spawned sm120 offline compiler; returns failures as text."""
     failed = []
     for c in CONFIGS:
         for live in (False, True):
@@ -175,6 +172,16 @@ def test_bf16_gemm_live_and_exact_programs_build():
                 _compile(c, live)
             except Exception as error:  # collect every failure, then fail once
                 failed.append(f"{_cid(c)} live={live}: {type(error).__name__}: {str(error)[:200]}")
+    return failed
+
+
+@pytest.mark.skipif(os.environ.get("B12X_LIVE322_BUILD_ONLY") != "1", reason="CPU build check only")
+def test_bf16_gemm_live_and_exact_programs_build():
+    from tests._lib.offline_child import described_target_process
+
+    # The offline sm120 target lives only in a dedicated spawned process.
+    with described_target_process("sm120") as offline:
+        failed = offline.submit(_build_every_config).result()
     assert not failed, "\n".join(failed)
 
 

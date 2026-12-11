@@ -8,6 +8,7 @@ from safetensors.torch import save_file
 
 from b12x.loader._checkpoint import DirectWeightSession
 from b12x.loader._pool import shared_pool, weight_pool
+from tests.conftest import require_b12x
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -17,6 +18,7 @@ def test_tp_column_slices_preserve_padding_and_expand_bf16(
     tmp_path, rank, padded, dtype
 ):
     """TP rows must read the selected columns without overwriting row padding."""
+    require_b12x()
     expected = torch.arange(2 * 128 * 256, dtype=torch.float32).to(torch.bfloat16)
     expected = expected.reshape(2, 128, 256)
     path = tmp_path / "tp.safetensors"
@@ -47,6 +49,7 @@ def test_tp_column_slices_preserve_padding_and_expand_bf16(
 
 
 def test_transform_materialization_owns_values_after_session_close(tmp_path):
+    require_b12x()
     expected = torch.arange(4096, dtype=torch.float32).reshape(32, 128)
     path = tmp_path / "transform.safetensors"
     save_file({"weight": expected}, path)
@@ -65,6 +68,7 @@ def test_transform_materialization_owns_values_after_session_close(tmp_path):
 def test_direct_read_exact_bytes_in_final_locked_destination(
     tmp_path, offset, allocation
 ):
+    require_b12x()
     path = tmp_path / "payload"
     expected = bytes(range(256)) * 65537
     with path.open("wb") as output:
@@ -111,6 +115,7 @@ def test_direct_read_exact_bytes_in_final_locked_destination(
 
 
 def test_descriptor_views_read_the_selected_source_into_fused_parameters(tmp_path):
+    require_b12x()
     path = tmp_path / "model.safetensors"
     expected = torch.arange(128 * 64, dtype=torch.float32).reshape(128, 64)
     save_file({"layer.weight": expected, "layer.scale": torch.tensor(2.0)}, path)
@@ -137,6 +142,7 @@ def test_descriptor_views_read_the_selected_source_into_fused_parameters(tmp_pat
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e8m0fnu])
 def test_mxfp4_tp_shards_preserve_packed_bytes_and_exponents(tmp_path, tp_size, dtype):
     """Signed FP4 payloads and E8M0 views must not undergo numeric FP8 casts."""
+    require_b12x()
     bits = torch.arange(256, dtype=torch.uint8).repeat(64).reshape(256, 64)
     path = tmp_path / "packed.safetensors"
     save_file({"weight": bits.view(dtype)}, path)
@@ -161,6 +167,7 @@ def test_mxfp4_tp_shards_preserve_packed_bytes_and_exponents(tmp_path, tp_size, 
 
 
 def test_truncated_direct_input_fails_without_buffered_retry(tmp_path):
+    require_b12x()
     path = tmp_path / "short"
     path.write_bytes(bytes(4096))
     with shared_pool(), DirectWeightSession() as session:
@@ -182,6 +189,7 @@ def test_truncated_direct_input_fails_without_buffered_retry(tmp_path):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float64])
 def test_dtype_conversion_reuses_bounded_locked_scratch(tmp_path, dtype):
+    require_b12x()
     path = tmp_path / "model.safetensors"
     expected = torch.arange((8 << 20) + 128, dtype=torch.float32) / 1024
     save_file({"weight": expected}, path)
@@ -201,6 +209,7 @@ def test_dtype_conversion_reuses_bounded_locked_scratch(tmp_path, dtype):
 def test_bf16_expands_in_final_fp32_allocation_without_transform_scratch(
     tmp_path, count
 ):
+    require_b12x()
     path = tmp_path / "model.safetensors"
     # Include every BF16 bit pattern, including signed zeros, subnormals and NaNs.
     bits = torch.arange(count, dtype=torch.int32).to(torch.int16)
@@ -230,6 +239,7 @@ def test_batch_reorders_disjoint_destinations_and_retains_views_until_completion
     tmp_path,
     allocation,
 ):
+    require_b12x()
     path = tmp_path / "weights.safetensors"
     expected = torch.arange(1024 * 1024, dtype=torch.float32).reshape(256, -1)
     save_file({"weight": expected}, path)
@@ -252,6 +262,7 @@ def test_batch_reorders_disjoint_destinations_and_retains_views_until_completion
 
 
 def test_batch_rejects_overlaps_before_writing_any_destination(tmp_path):
+    require_b12x()
     path = tmp_path / "weights.safetensors"
     save_file({"weight": torch.ones(128)}, path)
     with shared_pool(), DirectWeightSession() as session:
@@ -265,6 +276,7 @@ def test_batch_rejects_overlaps_before_writing_any_destination(tmp_path):
 
 
 def test_failed_batch_drains_workers_and_allows_an_independent_next_batch(tmp_path):
+    require_b12x()
     path = tmp_path / "weights.safetensors"
     save_file({"weight": torch.arange(4096, dtype=torch.float32)}, path)
     with shared_pool(), DirectWeightSession(io_threads=4) as session:
@@ -285,6 +297,7 @@ def test_failed_batch_drains_workers_and_allows_an_independent_next_batch(tmp_pa
 
 
 def test_scalar_metadata_reads_are_coalesced_and_keep_independent_values(tmp_path):
+    require_b12x()
     path = tmp_path / "scales.safetensors"
     values = {f"scale_{i:04d}": torch.tensor(float(i)) for i in range(2048)}
     save_file(values, path)
@@ -296,6 +309,7 @@ def test_scalar_metadata_reads_are_coalesced_and_keep_independent_values(tmp_pat
 
 
 def test_cpu_scale_descriptors_keep_sources_alive_and_write_in_one_batch():
+    require_b12x()
     with shared_pool(), DirectWeightSession(io_threads=4) as session:
         destination = torch.zeros(2048, device="cuda")
         for index in range(2048):

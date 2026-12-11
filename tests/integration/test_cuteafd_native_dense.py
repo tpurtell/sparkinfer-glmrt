@@ -5,10 +5,12 @@ import torch
 from b12x.integration.cuteafd.native_dense import compile_swiglu_split_aot, compile_f32_narrow_pack_aot
 from b12x.integration.cuteafd._glm_kernels import GlmSwiGLU
 from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
+from tests.conftest import require_b12x
 
 
 @pytest.mark.parametrize("inter", [6144, 12288])
 def test_split_swiglu_exact(inter):
+    require_b12x()
     split = compile_swiglu_split_aot(inter=inter)
     packed = compile_program(GlmSwiGLU(inter), name="test_swiglu", operands=(
         Operand("gate_up", torch.bfloat16, f"[rows,{2*inter}]"),
@@ -27,6 +29,7 @@ def test_split_swiglu_exact(inter):
 @pytest.mark.parametrize("width,pitch,c0", [(2048,2624,0), (576,2624,2048),
     (128,160,0), (32,160,128)])
 def test_narrow_pack_preserves_other_columns(width, pitch, c0):
+    require_b12x()
     program = compile_f32_narrow_pack_aot(width=width, pitch=pitch)
     source = torch.randn(65, width, device="cuda")
     destination = torch.full((65, pitch), 123., device="cuda", dtype=torch.bfloat16)

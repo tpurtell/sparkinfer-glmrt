@@ -25,6 +25,7 @@ from b12x.attention.paged._scratch import (
     plan_decode_graph_scratch_envelope,
     plan_paged_attention_scratch,
 )
+from tests.conftest import require_b12x
 
 
 def _make_inputs(
@@ -38,8 +39,8 @@ def _make_inputs(
     head_dim_vo: int = 256,
     dtype: torch.dtype = torch.bfloat16,
     kv_dtype: torch.dtype = torch.float8_e4m3fn,
+    device: str = "cuda",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    device = "cuda"
     batch = len(q_seqlens)
     total_q = sum(q_seqlens)
     q = torch.randn(total_q, q_heads, head_dim_qk, dtype=dtype, device=device)
@@ -107,16 +108,19 @@ def test_fp8_pv_repack_policy_rejects_other_contracts() -> None:
 
 
 def test_paged_infers_decode_mode() -> None:
-    _, _, _, _, _, cu_seqlens_q = _make_inputs(q_seqlens=[1, 1, 1], cache_seqlens=[64, 128, 192])
+    # Mode inference reads host sequence offsets only.
+    _, _, _, _, _, cu_seqlens_q = _make_inputs(
+        q_seqlens=[1, 1, 1], cache_seqlens=[64, 128, 192], device="cpu")
     assert infer_paged_mode(cu_seqlens_q) == "decode"
 
 
 def test_paged_infers_extend_mode() -> None:
-    _, _, _, _, _, cu_seqlens_q = _make_inputs(q_seqlens=[1, 6], cache_seqlens=[64, 128])
+    _, _, _, _, _, cu_seqlens_q = _make_inputs(q_seqlens=[1, 6], cache_seqlens=[64, 128], device="cpu")
     assert infer_paged_mode(cu_seqlens_q) == "extend"
 
 
 def test_paged_decode_plan_ignores_fixed_split_metadata() -> None:
+    require_b12x()
     q, k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q = _make_inputs(
         q_seqlens=[1, 1],
         cache_seqlens=[2048, 4096],
@@ -144,6 +148,7 @@ def test_paged_decode_plan_ignores_fixed_split_metadata() -> None:
 
 
 def test_paged_eager_decode_plan_honors_explicit_forced_split_kv() -> None:
+    require_b12x()
     q, k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q = _make_inputs(
         q_seqlens=[1, 1],
         cache_seqlens=[2048, 4096],
@@ -167,6 +172,7 @@ def test_paged_eager_decode_plan_honors_explicit_forced_split_kv() -> None:
 
 
 def test_paged_scratch_shapes_follow_plan_metadata() -> None:
+    require_b12x()
     q, k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q = _make_inputs(
         q_seqlens=[1, 6],
         cache_seqlens=[2048, 8192],
@@ -225,6 +231,7 @@ def test_paged_scratch_shapes_follow_plan_metadata() -> None:
 
 
 def test_paged_fp8_decode_plan_uses_single_kv_span() -> None:
+    require_b12x()
     q, k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q = _make_inputs(
         q_seqlens=[1] * 8,
         cache_seqlens=[8192] * 8,
@@ -249,6 +256,7 @@ def test_paged_fp8_decode_plan_uses_single_kv_span() -> None:
 def test_paged_short_extend_plan_uses_cta_tile_q_16(
     kv_dtype: torch.dtype,
 ) -> None:
+    require_b12x()
     q, k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q = _make_inputs(
         q_seqlens=[4],
         cache_seqlens=[4096],
@@ -272,6 +280,7 @@ def test_paged_short_extend_plan_uses_cta_tile_q_16(
 def test_paged_verify_plan_uses_decode_style_split_kv(
     kv_dtype: torch.dtype,
 ) -> None:
+    require_b12x()
     q, k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q = _make_inputs(
         q_seqlens=[4],
         cache_seqlens=[65536],
@@ -299,6 +308,7 @@ def test_paged_verify_plan_uses_decode_style_split_kv(
 
 
 def test_paged_plan_disables_split_kv_when_merge_backend_is_unsupported() -> None:
+    require_b12x()
     q, k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q = _make_inputs(
         q_seqlens=[6] * 8,
         cache_seqlens=[8192] * 8,
@@ -323,6 +333,7 @@ def test_paged_plan_disables_split_kv_when_merge_backend_is_unsupported() -> Non
 
 
 def test_paged_graph_budget_is_independent_of_cache_length() -> None:
+    require_b12x()
     short_inputs = _make_inputs(
         q_seqlens=[1] * 8,
         cache_seqlens=[2048] * 8,
@@ -356,6 +367,7 @@ def test_paged_graph_budget_is_independent_of_cache_length() -> None:
 
 
 def test_paged_graph_mode_falls_back_when_heuristic_overflows_budget() -> None:
+    require_b12x()
     q, k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q = _make_inputs(
         q_seqlens=[6] * 8,
         cache_seqlens=[128000] * 8,
@@ -377,6 +389,7 @@ def test_paged_graph_mode_falls_back_when_heuristic_overflows_budget() -> None:
 
 
 def test_paged_extend_plan_respects_fixed_partial_row_budget() -> None:
+    require_b12x()
     q, k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q = _make_inputs(
         q_seqlens=[128],
         cache_seqlens=[128 * 64],
@@ -404,6 +417,7 @@ def test_paged_extend_plan_respects_fixed_partial_row_budget() -> None:
 
 
 def test_paged_extend_plan_budget_can_force_nosplit() -> None:
+    require_b12x()
     q, k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q = _make_inputs(
         q_seqlens=[64],
         cache_seqlens=[256 * 64],
@@ -431,6 +445,7 @@ def test_paged_extend_plan_budget_can_force_nosplit() -> None:
 
 
 def test_paged_extend_plan_rejects_fixed_split_smaller_than_full_span() -> None:
+    require_b12x()
     q, k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q = _make_inputs(
         q_seqlens=[6] * 8,
         cache_seqlens=[8192] * 8,
@@ -453,6 +468,7 @@ def test_paged_extend_plan_rejects_fixed_split_smaller_than_full_span() -> None:
 
 
 def test_paged_graph_mode_defaults_to_decode_graph_split_heuristic() -> None:
+    require_b12x()
     batch = 7
     q, k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q = _make_inputs(
         q_seqlens=[1] * batch,
@@ -491,6 +507,7 @@ def test_paged_graph_mode_defaults_to_decode_graph_split_heuristic() -> None:
 
 
 def test_paged_graph_decode_auto_split_preserves_explicit_opt_outs() -> None:
+    require_b12x()
     inputs = _make_inputs(
         q_seqlens=[1] * 4,
         cache_seqlens=[8192] * 4,
@@ -516,6 +533,7 @@ def test_paged_graph_decode_auto_split_preserves_explicit_opt_outs() -> None:
 
 
 def test_paged_graph_decode_auto_split_uses_short_window_chunk_policy() -> None:
+    require_b12x()
     q, k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q = _make_inputs(
         q_seqlens=[1],
         cache_seqlens=[8192],
@@ -572,6 +590,7 @@ def test_paged_graph_decode_auto_split_uses_short_window_chunk_policy() -> None:
 
 
 def test_paged_graph_decode_auto_split_falls_back_with_fixed_capacity() -> None:
+    require_b12x()
     inputs = _make_inputs(
         q_seqlens=[1] * 8,
         cache_seqlens=[8192] * 8,
@@ -609,6 +628,7 @@ def test_paged_graph_decode_auto_split_falls_back_with_fixed_capacity() -> None:
 
 
 def test_decode_graph_capacity_is_static_exact_and_capacity_aware() -> None:
+    require_b12x()
     capacity = plan_decode_graph_capacity(
         device=torch.device("cuda"),
         q_dtype=torch.bfloat16,
@@ -657,6 +677,7 @@ def test_decode_graph_capacity_is_static_exact_and_capacity_aware() -> None:
 
 
 def test_decode_graph_capacity_counts_multiple_query_tiles() -> None:
+    require_b12x()
     capacity = plan_decode_graph_capacity(
         device=torch.device("cuda"),
         q_dtype=torch.bfloat16,
@@ -979,6 +1000,7 @@ def test_decode_graph_scratch_envelope_applies_direct_only_storage_cap(
 
 
 def test_prepare_decode_graph_replay_state_respects_direct_only_caps() -> None:
+    require_b12x()
     caps = B12XPagedAttentionScratchCaps(
         device=torch.device("cuda"),
         mode="decode",
@@ -1011,6 +1033,7 @@ def test_prepare_decode_graph_replay_state_respects_direct_only_caps() -> None:
 
 
 def test_prepare_windowed_decode_uses_nonmonotone_lut_worst_page_count() -> None:
+    require_b12x()
     capacity = plan_decode_graph_capacity(
         device=torch.device("cuda"),
         q_dtype=torch.bfloat16,
@@ -1672,6 +1695,7 @@ def test_paged_non_policy_chunk_selection_still_produces_valid_plans(
     cache_seqlens: list[int],
     kv_dtype: torch.dtype,
 ) -> None:
+    require_b12x()
     q, k_cache, v_cache, page_table, cache_seqlens_t, cu_seqlens_q = _make_inputs(
         q_seqlens=q_seqlens,
         cache_seqlens=cache_seqlens,

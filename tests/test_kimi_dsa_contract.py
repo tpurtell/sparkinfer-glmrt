@@ -1,4 +1,5 @@
 """CPU export contracts; GPU QDQ and binary identity are separate gates."""
+import __future__
 import ast
 from dataclasses import dataclass
 import math
@@ -47,9 +48,13 @@ def test_kimi_index_post_explicit_qdq_abi():
     nodes = [n for n in tree.body if isinstance(n, (ast.ClassDef, ast.FunctionDef))]
     ns = dict(dataclass=dataclass, math=math, GlmIndexPost=constructor(), _IndexProducer=object,
         torch=SimpleNamespace(bfloat16="bf16", int64="i64", float32="f32", uint8="u8", float8_e4m3fn="e4m3"),
+        cute=SimpleNamespace(jit=lambda fn: fn, kernel=lambda fn: fn),
+        with_live_rows=lambda operands, live_rows: operands,
         Operand=lambda *args, **kwargs: (args, kwargs), Scalar=lambda name: name,
         compile_program=lambda launch, **kwargs: dict(launch=launch, **kwargs))
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), "kimi", "exec"), ns)
+    # The module's ``from __future__ import annotations`` keeps CuTe annotations unevaluated.
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "kimi", "exec",
+                 flags=__future__.annotations.compiler_flag), ns)
     result = ns["compile_kimi_index_post_aot"](max_rows=4096)
     core = result["launch"]
     assert (core.scale_format, core.query_amax_floor, core.key_amax_floor) == ("ue8m0", 1e-10, 1e-4)
@@ -72,7 +77,7 @@ def test_kimi_sparse_context_reuses_partial_and_global_selection():
     tree = ast.parse((ROOT / "kimi_dsa.py").read_text())
     functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
     partial = ast.unparse(functions["compile_kimi_sparse_mla_partial_aot"])
-    assert "_ContextPartial(g, int(max_rows), 2048, head_begin, 48, 16, page_size=1)" in partial
+    assert "_ContextPartial(g, int(max_rows), 2048, head_begin, 48, 16, page_size=1, live_rows=live_rows)" in partial
     assert "'lse_base': 2" in partial
     assert "head_begin not in (0, 48)" in partial
     ordinary = ast.unparse(functions["compile_kimi_sparse_mla_aot"])
@@ -108,6 +113,8 @@ def test_kimi_sparse_mla_descriptor_matches_generated_header(partial, row_chunk_
         _ContextPartial=lambda *a, **k: launch,
         _SparseAttentionChunks=lambda *a, **k: launch,
         _SparsePartialChunks=lambda *a, **k: launch,
+        _resolve_bms=lambda g, bms: False,  # the selected-token-gather (non-BMS) programs
+        with_live_rows=lambda operands, live_rows: operands,
         torch=SimpleNamespace(bfloat16="bf16", uint8="u8", int32="i32", float32="f32"),
         Operand=lambda name, *a, **k: SimpleNamespace(name=name),
         Scalar=lambda name, ctype="int32": SimpleNamespace(name=name, ctype=ctype),

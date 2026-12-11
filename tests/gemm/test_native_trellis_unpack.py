@@ -8,7 +8,7 @@ import torch
 
 from tests._reference.native_trellis import Reference
 from tests.gemm.test_native_dense_checkpoint import reference
-from ..conftest import require_env
+from ..conftest import require_env, require_b12x
 
 
 def qualify(raw, core, side, *, rows=65):
@@ -66,6 +66,7 @@ def qualify(raw, core, side, *, rows=65):
 
 @pytest.mark.parametrize("side", [1, 2])
 def test_synthetic_unpack(side):
+    require_b12x()
     k, n = 2048, 256
     rng = np.random.default_rng(408)
     raw = rng.integers(256, size=k*n//2, dtype=np.uint8).tobytes()

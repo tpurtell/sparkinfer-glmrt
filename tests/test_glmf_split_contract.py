@@ -23,8 +23,10 @@ class Geometry(SimpleNamespace):
 
 
 class Primitive:
+    is_bms = False  # the default FP8 KV writer, not the BMS sealer
+
     def __init__(self, *args, **kwargs):
-        self.pack = self.absorb = self.uv = self
+        self.pack = self.absorb = self.uv = self.norm = self
 
 
 G = Geometry(hidden=4096, heads=64, q_lora_rank=1536, kv_lora_rank=512,
@@ -351,8 +353,9 @@ def test_hqa_direct_widen_only_measured_recipes(n, k, warps, groups, rows, cap,
         groups=groups, gemv_rows=rows, cap=cap, out_dtype=dtype,
         cutlass=SimpleNamespace(BFloat16="bf16")))
     assert bool(actual) == selected
+    # __call__ (and its live-row variant) dispatch the GEMV through _launch_gemv.
     call = next(node for node in projection.body
-                if isinstance(node, ast.FunctionDef) and node.name == "__call__")
+                if isinstance(node, ast.FunctionDef) and node.name == "_launch_gemv")
     assert any(isinstance(node, ast.If) and ast.unparse(node.test) == "rows == Int32(16)"
                for node in ast.walk(call))
 
@@ -387,8 +390,9 @@ def test_hqa_m64_only_measured_recipe(n, k, warps, groups, rows, cap,
         groups=groups, gemv_rows=rows, cap=cap, out_dtype=dtype,
         wide_groups=wide_groups, cutlass=SimpleNamespace(BFloat16="bf16")))
     assert bool(actual) == selected
+    # __call__ (and its live-row variant) dispatch the GEMV through _launch_gemv.
     call = next(node for node in projection.body
-                if isinstance(node, ast.FunctionDef) and node.name == "__call__")
+                if isinstance(node, ast.FunctionDef) and node.name == "_launch_gemv")
     assert any(isinstance(node, ast.If) and ast.unparse(node.test) == "rows == Int32(64)"
                for node in ast.walk(call))
 

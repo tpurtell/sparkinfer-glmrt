@@ -7,6 +7,7 @@ import torch
 
 from tests._reference.native_trellis import Reference
 from tests.gemm.test_native_trellis_linear import KIMI_SHAPES
+from tests.conftest import require_b12x
 
 
 def hadamard(x):
@@ -32,6 +33,7 @@ def hadamard64(x):
 @pytest.mark.parametrize("features", [128, 7168, 12288, 163840])
 @pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float32])
 def test_companion_bit_exact_rows_graph(dtype, features, output_dtype):
+    require_b12x()
     from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot, compile_trellis_output_aot
     from b12x._lib.runtime_control import kernel_resolution_guard
     rows = 64 if features == 163840 else 4096
@@ -69,6 +71,7 @@ def test_companion_bit_exact_rows_graph(dtype, features, output_dtype):
 
 
 def test_ingress_f16_default_export_unchanged(tmp_path):
+    require_b12x()
     from b12x.integration.cuteafd import exportable_compilation
     from b12x.integration.cuteafd import trellis_transform as module
     from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
@@ -95,6 +98,7 @@ def test_ingress_f16_default_export_unchanged(tmp_path):
 
 @pytest.mark.parametrize("features", [128, 7168])
 def test_bf16_rotated_single_round(features):
+    require_b12x()
     from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot
     x = torch.randn(256, features, device="cuda", dtype=torch.bfloat16)*.03
     suh = torch.randn(features, device="cuda", dtype=torch.float16)*.2
@@ -117,6 +121,7 @@ def test_bf16_rotated_single_round(features):
         reason="opt-in composed Kimi geometry gate"))
     for k,n in KIMI_SHAPES])
 def test_composed_forward_f64(bits, codebook, side, k, n):
+    require_b12x()
     from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot, compile_trellis_output_aot
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
     rows = 64
@@ -221,6 +226,7 @@ def test_real_writer_fixture(side):
 @pytest.mark.parametrize("codebook", ["mcg", "mul1"])
 @pytest.mark.parametrize("side", [1, 2])
 def test_grouped_companion_bitwise_equality_and_composed_qkvg(codebook, side):
+    require_b12x()
     from b12x._lib.runtime_control import kernel_resolution_guard
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
     from b12x.integration.cuteafd.trellis_transform import compile_trellis_input_aot, compile_trellis_output_aot

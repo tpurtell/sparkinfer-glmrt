@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from tests.conftest import require_b12x
 
 
 # Representative K8 shapes covering all nine shared EXL3 families, both codebooks,
@@ -97,6 +98,7 @@ def _run_unfused_oracle(
 @pytest.mark.parametrize("output_dtype", ["bf16", "f32", "raw_f32"])
 @pytest.mark.parametrize("k,n", [(1152, 256), (2048, 512), (4096, 8192)])
 def test_fused_k8_bitwise_exact_rows_cta_and_graph(codebook, side, output_dtype, k, n):
+    require_b12x()
     from b12x._lib.runtime_control import kernel_resolution_guard
     from b12x.gemm.trellis_linear._fused_k8 import fused_scratch_bytes
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_fused_aot
@@ -162,6 +164,7 @@ def test_fused_k8_bitwise_exact_rows_cta_and_graph(codebook, side, output_dtype,
 
 @pytest.mark.parametrize("family,name,k,n,side,codebook,output_dtype", FAMILY_GATE_SHAPES)
 def test_fused_k8_all_families_bitwise_oracle(family, name, k, n, side, codebook, output_dtype):
+    require_b12x()
     from b12x.gemm.trellis_linear._fused_k8 import fused_scratch_bytes
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_fused_aot
 

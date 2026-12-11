@@ -2,10 +2,9 @@
 import pytest
 import torch
 
-from b12x.gemm._shared.block_fp8 import (
-    BlockFP8LinearScratchCaps, block_fp8_linear_mxfp8,
-    pack_block_fp8_linear_weight_mxfp8, plan_block_fp8_linear_scratch,
-)
+from b12x.gemm import block_fp8_linear as bfl
+from b12x.gemm._shared.block_fp8 import block_fp8_linear_mxfp8, pack_block_fp8_linear_weight_mxfp8
+from b12x.preparation import PreparationSession, PreparedCall
 from tests.conftest import require_b12x
 
 
@@ -28,44 +27,58 @@ def test_native_v41_scales_gemm_and_graph(tokens, n, k):
     assert torch.equal(packed.weight.values.reshape(n,k).view(torch.uint8), original)
     expected_scales = scale.view(torch.uint8).repeat_interleave(32,dim=0)
     assert torch.equal(packed.weight.scale_rows.reshape(n,k//32).view(torch.uint8), expected_scales)
-    plan = plan_block_fp8_linear_scratch(BlockFP8LinearScratchCaps(
-        device=x.device, max_tokens=tokens, in_features=k, out_features=n, block_size=(32,32)))
-    scratch = tuple(torch.empty(shape, dtype=dtype, device='cuda') for shape,dtype in plan.shapes_and_dtypes())
+    caps = bfl.Caps(device=x.device, max_tokens=tokens, in_features=k, out_features=n, block_size=(32,32))
+    declaration = bfl.plan(caps)
+    functional = bfl.plan(bfl.Caps(device=x.device, max_tokens=tokens, in_features=k, out_features=n,
+                                   block_size=(32,32), output_mode="functional"))
     out = torch.empty((tokens,n,1), device='cuda', dtype=torch.bfloat16)
-    binding = plan.bind(scratch=scratch, source=x, packed_weight=packed, output=out,
-                        expected_m=tokens, activation_block_size=32)
-    weight = w.float() * scale.float().repeat_interleave(32,dim=0).repeat_interleave(32,dim=1)
+    owned = {}
 
-    def reference():
-        blocks = x.float().reshape(tokens,k//32,32)
-        scales = torch.exp2(torch.ceil(torch.log2(blocks.abs().amax(-1).clamp_min(1e-4)/448)))
-        recovered = ((blocks/scales[...,None]).to(torch.float8_e4m3fn).float()*scales[...,None]).reshape(tokens,k)
-        prior = torch.backends.cuda.matmul.allow_tf32
-        try:
-            torch.backends.cuda.matmul.allow_tf32 = False
-            return (recovered @ weight.T).bfloat16()
-        finally:
-            torch.backends.cuda.matmul.allow_tf32 = prior
+    def prepare(state):
+        (spec,) = state.scratch.scratch_specs()
+        owned["scratch"] = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+        binding = state.bind(scratch=owned["scratch"], source=x, packed_weight=packed, output=out,
+                             expected_m=tokens, activation_block_size=32)
+        return PreparedCall(run=lambda: state.run_binding(binding), output=out)
 
-    def check(actual):
-        expected = reference()
-        assert torch.isfinite(actual).all() and actual.abs().sum() > 0
-        torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.02)
-        similarity = torch.nn.functional.cosine_similarity(actual.float().flatten(),expected.float().flatten(),dim=0)
-        assert similarity > 0.99999
+    with PreparationSession(device=x.device, autotune=False, compile_workers=2) as session:
+        session.prepare((declaration.request(name="linear", prepare_call=prepare),
+                         functional.request(name="functional",
+                                            prepare_call=lambda state: PreparedCall(run=lambda: state.run(x, packed)))))
+        binding = bfl.bind(declaration, scratch=owned["scratch"], source=x, packed_weight=packed, output=out,
+                           expected_m=tokens, activation_block_size=32)
+        weight = w.float() * scale.float().repeat_interleave(32,dim=0).repeat_interleave(32,dim=1)
 
-    for _ in range(3): binding.run()
-    check(out[:,:,0])
-    check(block_fp8_linear_mxfp8(source=x,packed_weight=packed,expected_m=tokens))
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph): binding.run()
-    x.mul_(-0.5)
-    allocated = torch.cuda.memory_allocated()
-    graph.replay()
-    assert torch.cuda.memory_allocated() == allocated
-    check(out[:,:,0])
-    assert torch.equal(w.view(torch.uint8), original)
+        def reference():
+            blocks = x.float().reshape(tokens,k//32,32)
+            scales = torch.exp2(torch.ceil(torch.log2(blocks.abs().amax(-1).clamp_min(1e-4)/448)))
+            recovered = ((blocks/scales[...,None]).to(torch.float8_e4m3fn).float()*scales[...,None]).reshape(tokens,k)
+            prior = torch.backends.cuda.matmul.allow_tf32
+            try:
+                torch.backends.cuda.matmul.allow_tf32 = False
+                return (recovered @ weight.T).bfloat16()
+            finally:
+                torch.backends.cuda.matmul.allow_tf32 = prior
+
+        def check(actual):
+            expected = reference()
+            assert torch.isfinite(actual).all() and actual.abs().sum() > 0
+            torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.02)
+            similarity = torch.nn.functional.cosine_similarity(actual.float().flatten(),expected.float().flatten(),dim=0)
+            assert similarity > 0.99999
+
+        for _ in range(3): binding.run()
+        check(out[:,:,0])
+        check(block_fp8_linear_mxfp8(source=x,packed_weight=packed,plan=functional))
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph): binding.run()
+        x.mul_(-0.5)
+        allocated = torch.cuda.memory_allocated()
+        graph.replay()
+        assert torch.cuda.memory_allocated() == allocated
+        check(out[:,:,0])
+        assert torch.equal(w.view(torch.uint8), original)
 
 
 @pytest.mark.parametrize("slices", [2, 4])

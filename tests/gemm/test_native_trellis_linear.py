@@ -2,6 +2,7 @@
 import numpy as np
 import pytest
 import torch
+from tests.conftest import require_b12x
 
 
 def reference(codebook="e4m3"):
@@ -42,6 +43,7 @@ class Case:
 @pytest.mark.parametrize("side,bits,codebook", [(1, 4, "e4m3"), (2, 4, "e4m3"), (1, 2, "e4m3"), (2, 3, "e4m3"), (1, 4, "f16"), (2, 3, "f16"), *[(side, bits, cb) for side in (1, 2) for bits in range(1, 9) for cb in ("mcg", "mul1")]])
 @pytest.mark.parametrize("input_dtype", ["f16", "bf16"])
 def test_accuracy_rows_and_cta_invariance(side, bits, codebook, input_dtype):
+    require_b12x()
     c = Case(side=side, bits=bits, codebook=codebook, input_dtype=input_dtype)
     c.launch(64, rotation=0)
     other_expected = c.output[:64].clone()
@@ -76,6 +78,7 @@ def test_accuracy_rows_and_cta_invariance(side, bits, codebook, input_dtype):
 def test_folded_decode_all_widths_and_cta_budgets(side, k):
     # A partial final K split and a one-CTA grid exercise both loops. Freeze
     # against the unchanged prefill arithmetic, not the candidate's C64 route.
+    require_b12x()
     c = Case(k=k, n=128, side=side, rows=80)
     c.launch(80)
     expected = c.output[:64].clone()
@@ -87,6 +90,7 @@ def test_folded_decode_all_widths_and_cta_budgets(side, k):
 
 
 def test_graph_replay_and_invalid_launch():
+    require_b12x()
     c = Case(k=128, n=128, rows=64)
     c.launch(17)
     expected = c.output[:17].clone()
@@ -109,6 +113,7 @@ def test_graph_replay_and_invalid_launch():
 @pytest.mark.parametrize("bits", list(range(1, 9)))
 @pytest.mark.parametrize("codebook", ["e4m3", "f16", "mcg", "mul1"])
 def test_bit_exact_decode(bits, codebook):
+    require_b12x()
     import cutlass
     import cutlass.cute as cute
     from cutlass import Int32, Int64
@@ -312,7 +317,8 @@ def test_geometry_codebooks(bits, codebook):
     assert (g["bits"], g["codebook"]) == (bits, codebook)
 
 
-@pytest.mark.parametrize("bits,codebook", [(1, "mcg"), (7, "mcg"), (6., "mcg"),
+# K1--K8 are all valid for every codebook (test_geometry_codebooks); K0/K9 are not.
+@pytest.mark.parametrize("bits,codebook", [(0, "mcg"), (9, "mcg"), (6., "mcg"),
     (True, "mcg"), (6, "sqg_fp16"), (4, "sqg_e4m3"), (6, "3inst"), (6, "unknown")])
 def test_geometry_fails_closed(bits, codebook):
     from b12x.integration.cuteafd.trellis_linear import geometry
@@ -323,6 +329,7 @@ def test_geometry_fails_closed(bits, codebook):
 @pytest.mark.parametrize("bits", [5, 6])
 @pytest.mark.parametrize("codebook", ["mcg", "mul1"])
 def test_high_rate_graph_replay_and_frozen_resolution(bits, codebook):
+    require_b12x()
     from b12x._lib.runtime_control import kernel_resolution_guard
     c = Case(k=128, n=128, rows=64, bits=bits, codebook=codebook)
     c.launch(64)
@@ -371,6 +378,7 @@ def baseline_native_type():
 @pytest.mark.parametrize("bits", [5, 6])
 @pytest.mark.parametrize("codebook", ["mcg", "mul1"])
 def test_wide_vs_base_bitwise_equality(side, bits, codebook, monkeypatch):
+    require_b12x()
     Base = baseline_native_type()
     from b12x.gemm.trellis_linear import _native
     from b12x.integration.cuteafd import exportable_compilation
@@ -400,6 +408,7 @@ def test_wide_vs_base_bitwise_equality(side, bits, codebook, monkeypatch):
 @pytest.mark.parametrize("input_dtype", ["f16", "bf16"])
 @pytest.mark.parametrize("codebook", ["mcg", "e4m3"])
 def test_k6_pair_vs_base_bitwise_equality(k, side, input_dtype, codebook, monkeypatch):
+    require_b12x()
     from b12x.gemm.trellis_linear import _native
     from b12x.integration.cuteafd import exportable_compilation
     from b12x._lib.runtime_control import kernel_resolution_guard
@@ -426,6 +435,7 @@ def test_k6_pair_vs_base_bitwise_equality(k, side, input_dtype, codebook, monkey
 
 @pytest.mark.parametrize("k", [1152, 6144, 7168])
 def test_k6_ragged_k_avoids_pair_route(k, monkeypatch):
+    require_b12x()
     from b12x.gemm.trellis_linear import _native
     from b12x.integration.cuteafd import exportable_compilation
 
@@ -457,6 +467,7 @@ def test_grouped_geometry_fails_closed(groups, rotation_count):
     marks=pytest.mark.skipif(__import__("os").environ.get("NATIVE_TRELLIS_FULL_SHAPES") != "1",
                              reason="opt-in full Kimi grouped geometry gate"))])
 def test_grouped_qkvg_bitwise_equality_and_graph_replay(side, bits, codebook, input_dtype, k, n):
+    require_b12x()
     from b12x._lib.runtime_control import kernel_resolution_guard
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_aot
 
@@ -541,6 +552,7 @@ def test_grouped_qkvg_bitwise_equality_and_graph_replay(side, bits, codebook, in
 @pytest.mark.parametrize("side", [1, 2])
 @pytest.mark.parametrize("bits,codebook", [(4, "e4m3"), (6, "mcg"), (6, "mul1")])
 def test_prefill_vs_base_bitwise_and_row_invariance(side, bits, codebook, monkeypatch):
+    require_b12x()
     import cutlass.cute as cute
     from cutlass import Int32
     from cuda.bindings import driver as cuda
@@ -585,6 +597,7 @@ def test_prefill_vs_base_bitwise_and_row_invariance(side, bits, codebook, monkey
 @pytest.mark.parametrize("bits,codebook", [(4, "e4m3")])
 @pytest.mark.parametrize("input_dtype", ["f16", "bf16"])
 def test_prefill_ws_bitwise_and_row_invariance(side, bits, codebook, input_dtype):
+    require_b12x()
     from b12x._lib.runtime_control import kernel_resolution_guard
     c = Case(k=1152, n=256, side=side, bits=bits, rows=512, codebook=codebook, input_dtype=input_dtype)
     c.output.fill_(float("nan"))
@@ -623,6 +636,7 @@ def test_prefill_ws_bitwise_and_row_invariance(side, bits, codebook, input_dtype
     ("mul1", 6),
 ])
 def test_bf16_input_fp64_oracle_and_range(side, codebook, bits):
+    require_b12x()
     c = Case(k=1152, n=128, side=side, bits=bits, rows=256,
              codebook=codebook, input_dtype="bf16")
     # Include BF16 mantissas not representable in E4M3 and rows outside F16 range.
@@ -693,6 +707,7 @@ def test_inkling_head_output_shards_byte_exact(bits):
     (4096, 3072, 2),
 ])
 def test_prefill_128_body_bitwise_equality(codebook, bits, k, n, side, monkeypatch):
+    require_b12x()
     from b12x.gemm.trellis_linear import _native
     from b12x.integration.cuteafd import exportable_compilation
     from b12x._lib.runtime_control import kernel_resolution_guard
@@ -728,6 +743,7 @@ def test_prefill_128_body_bitwise_equality(codebook, bits, k, n, side, monkeypat
     (8192, 4096, 2),
 ])
 def test_glmf_k8_decode_mul1_bitwise_equality(k, n, side, monkeypatch):
+    require_b12x()
     from b12x.gemm.trellis_linear import _glmf_k8
     from b12x.integration.cuteafd import exportable_compilation
     from b12x._lib.runtime_control import kernel_resolution_guard

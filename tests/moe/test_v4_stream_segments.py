@@ -14,6 +14,7 @@ from b12x.moe._shared.kernels.v4_stream_pipeline import (
     stream_scratch_specs,
 )
 from tests.moe.test_v41_exact_slices import pack
+from tests.conftest import require_b12x
 
 
 def _run_native_segments(hidden, intermediate, coded, profile=None, *, experts=None, routing_mode="two_hot", aot_dir=None):
@@ -142,17 +143,21 @@ def _run_native_segments(hidden, intermediate, coded, profile=None, *, experts=N
 
 @pytest.mark.parametrize("hidden,intermediate,coded", [(5120, 576, True), (4096, 512, False), (7168, 768, False)])
 def test_native_segments_match_singletons_and_row_curve(hidden, intermediate, coded):
+    require_b12x()
     _run_native_segments(hidden, intermediate, coded)
 
 
 @pytest.mark.parametrize("arm", ["ordinary", "segments"])
 def test_profile_8192_flash(arm):
+    require_b12x()
     _run_native_segments(4096, 512, False, profile=arm)
 
 
 def test_native_pro384_uniform_segments_curve():
+    require_b12x()
     _run_native_segments(7168, 768, False, experts=384, routing_mode="uniform")
 
 
 def test_native_segments_exported_header_and_byte_oracle(tmp_path):
+    require_b12x()
     _run_native_segments(5120, 288, True, experts=384, routing_mode="uniform", aot_dir=tmp_path)

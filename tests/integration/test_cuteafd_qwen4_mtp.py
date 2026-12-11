@@ -16,6 +16,7 @@ from __future__ import annotations
 from functools import lru_cache
 
 import torch
+from tests.conftest import require_b12x
 
 
 def _bf16(*shape, scale=1.0, device="cuda"):
@@ -78,6 +79,7 @@ def gdn_step(prog, layer, g, conv, state, x, slots, seq_first, replay, spec):
 
 
 def test_gdn_verify_by_replay(fp8: bool = True):
+    require_b12x()
     from b12x.integration.cuteafd import QWEN38_FLASH_NEXT as g
     from b12x.integration.cuteafd.qwen4_gdn import gdn_replay_layout
 
@@ -136,6 +138,7 @@ def test_gdn_verify_by_replay(fp8: bool = True):
 
 
 def test_ple_verify_by_replay():
+    require_b12x()
     from b12x.integration.cuteafd import QWEN38_FLASH_NEXT as g
     from b12x.integration.cuteafd.qwen4 import compile_qwen4_ple_aot, compile_qwen4_ple_commit_aot
 
@@ -186,6 +189,7 @@ def test_ple_verify_by_replay():
 
 
 def test_mtp_feedback():
+    require_b12x()
     from b12x.integration.cuteafd import QWEN38_FLASH_NEXT as g
     from b12x.integration.cuteafd.qwen4 import compile_qwen4_mtp_feedback_aot
     from b12x.sequence.mtp_feedback.reference import feedback
@@ -215,6 +219,7 @@ def test_mtp_feedback():
 
 
 def test_head_fp8():
+    require_b12x()
     from b12x.integration.cuteafd import QWEN38_FLASH_NEXT as g
     from b12x.integration.cuteafd.qwen4 import compile_qwen4_head_fp8_aot
 

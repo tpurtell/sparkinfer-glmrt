@@ -21,6 +21,7 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
 from b12x.sequence._shared.disk_table import MappedHostAllocation
 from benchmarks.benchmark_exlr8_a16 import make_wire
 from tests.moe.test_w4a16_mixed_trellis import _prepared
+from tests.conftest import require_b12x
 
 
 def test_compressed_reply_addresses_refused():
@@ -194,6 +195,7 @@ def test_live_segment_arena_holds_the_compiled_maximum_route_pack(rows):
     into every live-row arena: its packed-route and block tables are sized at
     the compiled maximum, so a merged wave below the maximum is never refused
     or overrun (the bridge validates, and post-prefix initializes, the bucket)."""
+    require_b12x()
     device = torch.device("cuda", 0)
     props = torch.cuda.get_device_properties(device)
     if (props.major, props.minor) != (12, 1):

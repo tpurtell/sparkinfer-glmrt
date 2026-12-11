@@ -9,10 +9,12 @@ from safetensors.torch import save_file
 
 from b12x.loader._checkpoint import DirectWeightSession
 from b12x.loader._pool import owns_storage, weight_allocation, weight_pool
+from tests.conftest import require_b12x
 
 
 @pytest.fixture
 def session():
+    require_b12x()  # weight_allocation() queries the device
     if weight_allocation() != "device":
         pytest.skip("discrete-GPU checkpoint transport required")
     with (

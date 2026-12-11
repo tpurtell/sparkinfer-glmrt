@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from b12x._lib.runtime_control import kernel_resolution_guard
+from tests.conftest import require_b12x
 from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
 from b12x.integration.cuteafd.fir_history import compile_fir_history_commit_aot
 from b12x.integration.cuteafd.inkling2_convolution import compile_inkling2_convolution_aot
@@ -20,6 +21,7 @@ from b12x.integration.cuteafd.inkling2_convolution_replay import compile_inkling
 
 @pytest.fixture(scope="module", params=["commit", (4608, False), (1024, False), (1024, True)])
 def program(request, tmp_path_factory):
+    require_b12x()  # compiles for, links against and launches on the local GPU
     kind = request.param
     with exportable_compilation():
         p = (compile_fir_history_commit_aot() if kind == "commit" else

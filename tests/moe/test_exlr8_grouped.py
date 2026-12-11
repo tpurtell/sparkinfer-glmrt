@@ -10,7 +10,7 @@ from benchmarks.benchmark_exlr8_a16 import compact_unit_descriptors, compact_pro
 from b12x.integration.cuteafd.exlr8_glue import compile_exlr8_group_aot
 from b12x._lib.runtime_control import kernel_resolution_guard
 from .exlr8_oracle import Case, make_wire
-from ..conftest import require_env
+from ..conftest import require_env, require_b12x
 
 
 def assert_matches_decode(actual, expected, weights):
@@ -202,6 +202,7 @@ def test_checkpoint_grouped_matches_chunks(group_rows, units):
 @pytest.mark.parametrize("format", [1, 2])
 def test_all_producer_adapters_store_identical_shared_input(hidden, format):
     """Identical hidden-domain values produce identical payload and scale bytes."""
+    require_b12x()
     import cuda.bindings.driver as cuda
     import cutlass
     import cutlass.cute as cute
@@ -266,6 +267,7 @@ def test_all_producer_adapters_store_identical_shared_input(hidden, format):
 
 @pytest.mark.parametrize("variant", ["baseline", "k1_k23_coalesced"])
 def test_decode_core_reply_matches_opaque_bytes_and_graph(variant):
+    require_b12x()
     from b12x.integration.cuteafd.expert_reply import compile_exlr8_reply_aot
     from b12x.moe._shared.kernels.w4a16.expert_reply import compile_expert_reply_aot
     hidden, units, topk, capacity, rows = 256, 1, 2, 16, 17
@@ -363,6 +365,7 @@ def test_decode_core_reply_matches_opaque_bytes_and_graph(variant):
 def test_grouped_compressed_reply_matches_bf16_codec_and_graph(
         hidden, group_rows, activations, grouped_rows, fc2_partials):
     """Exercise shipped F16/F32 schedules and assert H6144 really slices."""
+    require_b12x()
     from b12x.moe._shared.kernels.w4a16.expert_reply import compile_expert_reply_aot
     from b12x.moe._shared.kernels.w4a16.exlr8_grouped import resolve_fc2_slice_geometry
     from benchmarks.bench_exlr8_grouped_prefill import runtime_l2_bytes
@@ -453,6 +456,7 @@ def test_grouped_compressed_reply_matches_bf16_codec_and_graph(
 
 @pytest.mark.parametrize("units", [1, 16])
 def test_every_live_row_count_matches_decode(units):
+    require_b12x()
     torch.cuda.set_per_process_memory_fraction(0.25)
     # Two K128 blocks: block 1's pinned FMA uses its own scale load and the
     # partial plane is written after both blocks accumulate. Cross-split
@@ -575,6 +579,7 @@ def test_checkpoint_grouped_a8_oracle_and_invariance(group_rows, units):
 
 @pytest.mark.parametrize("units", [1, 16])
 def test_every_live_row_count_a8_invariance(units):
+    require_b12x()
     torch.cuda.set_per_process_memory_fraction(0.25)
     hidden, topk, rows = 256, 2, 4096
     gen = torch.Generator(device="cuda").manual_seed(408)
@@ -637,6 +642,7 @@ def test_every_live_row_count_a8_invariance(units):
 @pytest.mark.parametrize("limit", [0, 10])
 def test_swiglu_clamp_gpu_matches_flash_reference_and_graph(limit):
     """Qualify the production clamp against GlmSwiGLU, without a checkpoint."""
+    require_b12x()
     import cutlass
     import cutlass.cute as cute
     from cutlass import Float32, Int32

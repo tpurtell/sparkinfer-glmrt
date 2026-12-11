@@ -5,24 +5,36 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 
 
-def test_mhc_decode_split_n_environment_override(monkeypatch) -> None:
-    import b12x.norm.mhc._kernels as residual_kernels
+def _mhc_decode_launch(*, num_tokens, hidden_size, compute_capability, controls=None):
+    """Lower one small post_pre mHC call; it takes the decode route."""
+    from types import SimpleNamespace
 
-    monkeypatch.setenv("B12X_MHC_DECODE_SPLITS", "4")
-    monkeypatch.setenv("B12X_MHC_DECODE_TILE_N", "3")
-    assert residual_kernels._selected_post_pre_decode_split_n(
-        num_tokens=16,
-        hidden_size=4096,
-        compute_capability=(12, 1),
-    ) == (4, 3)
+    from b12x.norm.mhc._preparation import _lower_native
+    from b12x.norm.mhc._tuning import MhcQuery
+    from b12x.preparation import FrozenMapping
+
+    # Environment controls are captured into the query when the call is planned.
+    query = MhcQuery(dtype="bfloat16", max_tokens=num_tokens, hidden_size=hidden_size,
+                     split_k=1, operation="post_pre", controls=FrozenMapping(controls or {}))
+    config = SimpleNamespace(backend="native", lagged_prepare=False)
+    device = SimpleNamespace(identity=SimpleNamespace(compute_capability=compute_capability))
+    launch = _lower_native(query, config, device)
+    assert launch.route == "decode"
+    return launch
 
 
-def test_mhc_sm121_decode_split_n_policy(monkeypatch) -> None:
-    import b12x.norm.mhc._kernels as residual_kernels
+def test_mhc_decode_split_n_environment_override() -> None:
+    launch = _mhc_decode_launch(
+        num_tokens=16, hidden_size=4096, compute_capability=(12, 1),
+        controls={"B12X_MHC_DECODE_SPLITS": "4", "B12X_MHC_DECODE_TILE_N": "3"},
+    )
+    assert (launch.source_splits, launch.decode_tile_n) == (4, 3)
 
-    monkeypatch.delenv("B12X_MHC_DECODE_SPLITS", raising=False)
-    monkeypatch.delenv("B12X_MHC_DECODE_TILE_N", raising=False)
-    select = residual_kernels._selected_post_pre_decode_split_n
+
+def test_mhc_sm121_decode_split_n_policy() -> None:
+    def select(**kwargs):
+        launch = _mhc_decode_launch(**kwargs)
+        return launch.source_splits, launch.decode_tile_n
 
     assert select(num_tokens=4, hidden_size=4096, compute_capability=(12, 1)) == (0, 0)
     assert select(num_tokens=8, hidden_size=4096, compute_capability=(12, 1)) == (4, 6)
@@ -31,25 +43,17 @@ def test_mhc_sm121_decode_split_n_policy(monkeypatch) -> None:
     assert select(num_tokens=16, hidden_size=7168, compute_capability=(12, 1)) == (0, 0)
 
 
-def test_mhc_decode_finalize_threads_environment_override(monkeypatch) -> None:
-    import b12x.norm.mhc._kernels as residual_kernels
-
-    monkeypatch.setenv("B12X_MHC_DECODE_FINALIZE_THREADS", "128")
-    assert (
-        residual_kernels._selected_mhc_decode_finalize_threads(
-            num_tokens=16,
-            hidden_size=4096,
-            compute_capability=(12, 1),
-        )
-        == 128
+def test_mhc_decode_finalize_threads_environment_override() -> None:
+    launch = _mhc_decode_launch(
+        num_tokens=16, hidden_size=4096, compute_capability=(12, 1),
+        controls={"B12X_MHC_DECODE_FINALIZE_THREADS": "128"},
     )
+    assert launch.finalize_threads == 128
 
 
-def test_mhc_sm121_decode_finalize_policy(monkeypatch) -> None:
-    import b12x.norm.mhc._kernels as residual_kernels
-
-    monkeypatch.delenv("B12X_MHC_DECODE_FINALIZE_THREADS", raising=False)
-    select = residual_kernels._selected_mhc_decode_finalize_threads
+def test_mhc_sm121_decode_finalize_policy() -> None:
+    def select(**kwargs):
+        return _mhc_decode_launch(**kwargs).finalize_threads
 
     assert select(num_tokens=4, hidden_size=4096, compute_capability=(12, 1)) == 0
     assert select(num_tokens=8, hidden_size=4096, compute_capability=(12, 1)) == 512
@@ -58,11 +62,9 @@ def test_mhc_sm121_decode_finalize_policy(monkeypatch) -> None:
     assert select(num_tokens=16, hidden_size=7168, compute_capability=(12, 1)) == 0
 
 
-def test_mhc_sm121_decode_partial_group_policy(monkeypatch) -> None:
-    import b12x.norm.mhc._kernels as residual_kernels
-
-    monkeypatch.delenv("B12X_MHC_PARTIALS_PER_CTA", raising=False)
-    select = residual_kernels._selected_post_pre_partials_per_cta
+def test_mhc_sm121_decode_partial_group_policy() -> None:
+    def select(**kwargs):
+        return _mhc_decode_launch(**kwargs).partials_per_cta
 
     assert select(num_tokens=2, hidden_size=4096, compute_capability=(12, 1)) == 4
     assert select(num_tokens=4, hidden_size=4096, compute_capability=(12, 1)) == 9
@@ -70,28 +72,20 @@ def test_mhc_sm121_decode_partial_group_policy(monkeypatch) -> None:
     assert select(num_tokens=16, hidden_size=4096, compute_capability=(12, 1)) == 25
 
 
-def test_mhc_decode_partial_group_policy_preserves_sm120(monkeypatch) -> None:
-    import b12x.norm.mhc._kernels as residual_kernels
-
-    monkeypatch.delenv("B12X_MHC_PARTIALS_PER_CTA", raising=False)
-    select = residual_kernels._selected_post_pre_partials_per_cta
+def test_mhc_decode_partial_group_policy_preserves_sm120() -> None:
+    def select(**kwargs):
+        return _mhc_decode_launch(**kwargs).partials_per_cta
 
     assert select(num_tokens=16, hidden_size=4096, compute_capability=(12, 0)) == 4
     assert select(num_tokens=16, hidden_size=7168, compute_capability=(12, 1)) == 4
 
 
-def test_mhc_decode_partial_group_environment_override(monkeypatch) -> None:
-    import b12x.norm.mhc._kernels as residual_kernels
-
-    monkeypatch.setenv("B12X_MHC_PARTIALS_PER_CTA", "7")
-    assert (
-        residual_kernels._selected_post_pre_partials_per_cta(
-            num_tokens=16,
-            hidden_size=4096,
-            compute_capability=(12, 1),
-        )
-        == 7
+def test_mhc_decode_partial_group_environment_override() -> None:
+    launch = _mhc_decode_launch(
+        num_tokens=16, hidden_size=4096, compute_capability=(12, 1),
+        controls={"B12X_MHC_PARTIALS_PER_CTA": "7"},
     )
+    assert launch.partials_per_cta == 7
 
 
 def test_dense_gemm_launch_has_fake_dispatch() -> None:
@@ -179,67 +173,78 @@ def test_dense_gemm_launch_has_fake_dispatch() -> None:
         )
 
 
-def test_mhc_launch_ops_have_fake_dispatch() -> None:
+def _written_arguments(op) -> list[str]:
+    schema = op.default._schema
+    return sorted(arg.name for arg in schema.arguments if arg.alias_info is not None and arg.alias_info.is_write)
+
+
+def test_mhc_prepared_ops_have_fake_dispatch() -> None:
+    """The prepared mHC custom ops (77351c13 replaced the per-stage launch ops)."""
+    __import__("b12x.norm.mhc._impl")
     __import__("b12x.norm.mhc._kernels")
+    ops = torch.ops.b12x
+    tokens, mult, hidden = 2, 4, 4096
+    mixes = mult * (2 + mult)
+
+    # Mutation contracts: only the declared caller-owned outputs are written.
+    assert _written_arguments(ops.mhc_pre_planned_functional) == []
+    assert _written_arguments(ops.mhc_post_pre_planned_functional) == []
+    assert _written_arguments(ops.mhc_post_planned_functional) == []
+    assert _written_arguments(ops.mhc_head_planned_functional) == []
+    assert _written_arguments(ops.mhc_pre_lagged_planned_functional) == ["pre_out"]
+    assert _written_arguments(ops.mhc_post_pre_lagged_planned_functional) == ["pre_out"]
+    assert _written_arguments(ops.mhc_collapse) == ["out"]
+    assert _written_arguments(ops.mhc_head_launch) == ["out"]
+    assert _written_arguments(ops.mhc_head_with_collapsed_launch) == ["collapsed_out", "out"]
+    assert len(ops.mhc_pre_planned_functional.default._schema.returns) == 4
+    assert len(ops.mhc_post_planned_functional.default._schema.returns) == 1
+    assert len(ops.mhc_collapse.default._schema.returns) == 0
+
+    def check_functional(outputs, residual):
+        layer_input, post, comb, collapsed = outputs
+        assert (layer_input.shape, layer_input.dtype) == ((tokens, mult, hidden), residual.dtype)
+        assert (post.shape, post.dtype) == ((tokens, mult), torch.float32)
+        assert (comb.shape, comb.dtype) == ((tokens, mult, mult), torch.float32)
+        assert (collapsed.shape, collapsed.dtype) == ((tokens, hidden), residual.dtype)
 
     with FakeTensorMode():
-        residual = torch.empty((2, 4096), dtype=torch.bfloat16)
-        x = torch.empty((2, 4096), dtype=torch.bfloat16)
-        fn = torch.empty((4, 4096), dtype=torch.float32)
-        partials = torch.empty((2, 64, 25), dtype=torch.float32)
-        prev_post = torch.empty((2, 24), dtype=torch.float32)
-        prev_comb = torch.empty((2, 24), dtype=torch.float32)
-        out = torch.empty((2, 4096), dtype=torch.bfloat16)
-        scale = torch.empty((24,), dtype=torch.float32)
-        bias = torch.empty((24,), dtype=torch.float32)
-        y = torch.empty((2, 4096), dtype=torch.bfloat16)
-        post = torch.empty((2, 24), dtype=torch.float32)
-        comb = torch.empty((2, 24), dtype=torch.float32)
-        norm_weight = torch.empty((4096,), dtype=torch.float32)
+        residual = torch.empty((tokens, mult, hidden), dtype=torch.bfloat16)
+        x = torch.empty((tokens, hidden), dtype=torch.bfloat16)
+        fn = torch.empty((mixes, mult * hidden), dtype=torch.float32)
+        fn_bf16 = torch.empty((mixes, mult * hidden), dtype=torch.bfloat16)
+        hc_scale = torch.empty((3,), dtype=torch.float32)
+        hc_base = torch.empty((mixes,), dtype=torch.float32)
+        norm_weight = torch.empty((hidden,), dtype=torch.float32)
+        prev_post = torch.empty((tokens, mult), dtype=torch.float32)
+        prev_comb = torch.empty((tokens, mult, mult), dtype=torch.float32)
+        pre_mix = torch.empty((tokens, mult), dtype=torch.float32)
+        pre_out = torch.empty((tokens, hidden), dtype=torch.bfloat16)
+        out = torch.empty((tokens, hidden), dtype=torch.bfloat16)
+        collapsed_out = torch.empty((tokens, hidden), dtype=torch.bfloat16)
+        handle = 1
 
-        torch.ops.b12x.mhc_pre_partial_launch(residual, fn, partials, out, True)
-        torch.ops.b12x.mhc_post_pre_partial_launch(
-            x,
-            residual,
-            prev_post,
-            prev_comb,
-            fn,
-            partials,
-            out,
-            True,
-        )
-        torch.ops.b12x.mhc_finalize_gram_launch(
-            residual,
-            partials,
-            scale,
-            bias,
-            y,
-            post,
-            comb,
-            norm_weight,
-            1e-6,
-            1e-6,
-            4,
-            1e-6,
-            True,
-            False,
-            1,
-            0,
-            None,
-            None,
-        )
-        torch.ops.b12x.mhc_prefill_tf32_project_launch(
-            torch.empty((2, 4, 4096), dtype=torch.bfloat16),
-            torch.empty((24, 16384), dtype=torch.float32),
-            partials,
-            64,
-            24,
-            64,
-            2,
-            4,
-            1,
-            8,
-        )
+        check_functional(ops.mhc_pre_planned_functional(
+            residual, fn, hc_scale, hc_base, norm_weight, 1e-6, 1e-6, 20, 1e-6, handle), residual)
+        check_functional(ops.mhc_pre_lagged_planned_functional(
+            residual, fn, hc_scale, hc_base, pre_mix, pre_out, norm_weight,
+            1e-6, 1e-6, 20, 1e-6, handle), residual)
+        check_functional(ops.mhc_post_pre_planned_functional(
+            x, residual, prev_post, prev_comb, fn, hc_scale, hc_base, fn_bf16, norm_weight,
+            1e-6, 1e-6, 20, 1e-6, handle), residual)
+        check_functional(ops.mhc_post_pre_lagged_planned_functional(
+            x, residual, prev_post, prev_comb, fn, hc_scale, hc_base, None, pre_mix, pre_out,
+            None, 1e-6, 1e-6, 20, 1e-6, handle), residual)
+        post = ops.mhc_post_planned_functional(x, residual, prev_post, prev_comb, handle)
+        assert (post.shape, post.dtype) == (residual.shape, residual.dtype)
+        head = ops.mhc_head_planned_functional(
+            residual, fn, hc_scale, hc_base, norm_weight, 1e-6, 1e-6, 1e-6)
+        assert (head.shape, head.dtype) == ((tokens, hidden), residual.dtype)
+        assert ops.mhc_collapse(residual, pre_mix, out, handle) is None
+        assert ops.mhc_collapse(residual, None, out, handle) is None
+        assert ops.mhc_head_launch(
+            residual, fn, hc_scale, hc_base, norm_weight, out, 1e-6, 1e-6, 1e-6) is None
+        assert ops.mhc_head_with_collapsed_launch(
+            residual, fn, hc_scale, hc_base, norm_weight, collapsed_out, out, 1e-6, 1e-6, 1e-6) is None
 
 
 def test_tp_moe_launch_ops_have_fake_dispatch() -> None:

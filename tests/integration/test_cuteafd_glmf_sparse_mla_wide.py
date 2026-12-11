@@ -59,7 +59,9 @@ def test_explicit_card_plan_reaches_compiler_and_scratch(monkeypatch, sms):
     seen = []
     def decode(g, rows, fp32, full, sm_count, plan_capacity_rows, **kwargs):
         seen.append((g, rows, fp32, full, sm_count, plan_capacity_rows))
-        return SimpleNamespace(buckets=buckets, key=("decode", buckets))
+        # The exporter reads the launch's KV layout (FP8 records here) for BMS geometry.
+        return SimpleNamespace(buckets=buckets, key=("decode", buckets),
+                               kv_layout=module._kv_layout(g, kwargs.get("kv_cache", "fp8")))
     monkeypatch.setattr(module, "_Decode", decode)
     monkeypatch.setattr(module, "compile_program", lambda *_, **kwargs: kwargs)
     program = compile_glm_sparse_mla_aot(G, route="decode", max_rows=128,

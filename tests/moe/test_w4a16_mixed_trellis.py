@@ -12,6 +12,7 @@ import torch
 pytest.importorskip("cutlass")
 
 from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mixed_trellis_module
+from b12x.moe._shared.kernels.w4a16.fitq_ws_a8 import FitqTopKSumA8Kernel
 from b12x.moe._shared.kernels.w4a16.host import (
     make_w4a16_packed_buffers,
     max_packed_route_slots,
@@ -77,7 +78,7 @@ def test_projection_tier_rate_family_validation() -> None:
 @pytest.mark.parametrize("activations,warp_specialized,codebook,message", [
     ("fp8", True, "mcg", "unsupported EXL3 activations"),
     ("a8", False, "mcg", "requires the warp-specialized"),
-    ("a8", True, "sqg_e4m3", "requires the MCG codebook"),
+    ("a8", True, "sqg_e4m3", "A8 INT8 weight conversion requires MCG, MUL1, or FITQ"),
 ])
 def test_mixed_a8_rejects_unsupported_plans_before_cuda(
     activations, warp_specialized, codebook, message,
@@ -401,8 +402,11 @@ def test_mixed_kernel_tracks_shared_moe_body_contract(
     ]
     assert len(calls) == 1
 
-    driver_parameters = inspect.signature(W4A16FusedMoeKernel._moe_body).parameters
-    assert len(calls[0].args) + len(calls[0].keywords) == len(driver_parameters) - 1
+    # Every required driver parameter is supplied, nothing extra; trailing
+    # defaulted parameters (activation_hook, ...) may stay at their defaults.
+    inspect.signature(W4A16FusedMoeKernel._moe_body).bind(
+        None, *calls[0].args, **{keyword.arg: keyword.value for keyword in calls[0].keywords}
+    )
     assert [ast.unparse(arg) for arg in calls[0].args[-12:]] == [
         "descriptor_map",
         "trellis_lut_addr",
@@ -434,9 +438,13 @@ def test_mixed_runtime_tracks_topk_sum_contract() -> None:
     ]
     assert len(calls) == 1
 
-    sum_parameters = inspect.signature(W4A16TopKSumKernel.__call__).parameters
-    assert len(calls[0].args) + len(calls[0].keywords) == len(sum_parameters) - 1
-    assert [ast.unparse(arg) for arg in calls[0].args[-4:]] == [
+    # The FITQ fused route appends its accumulator shift through a starred
+    # tuple; every other route calls W4A16TopKSumKernel with no extras.
+    *args, extra = calls[0].args
+    assert ast.unparse(extra) == "*topk_sum_extra_args" and not calls[0].keywords
+    inspect.signature(W4A16TopKSumKernel.__call__).bind(None, *args)
+    inspect.signature(FitqTopKSumA8Kernel.__call__).bind(None, *args, "accum_shift")
+    assert [ast.unparse(arg) for arg in args[-4:]] == [
         "Int32(launch.topk_sum.num_experts)",
         "Int32(launch.topk_sum.route_num_experts)",
         "m",

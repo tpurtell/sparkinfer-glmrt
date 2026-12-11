@@ -8,6 +8,7 @@ import torch
 from b12x.attention import sparse_mla
 from b12x.attention._shared.mla.prefill import _topk_container
 from b12x.attention._shared.mla.traits import ModelType
+from b12x.attention.sparse_mla._scratch import plan_sparse_mla_scratch
 
 
 @pytest.mark.parametrize(
@@ -56,52 +57,51 @@ def test_glm_binding_requires_the_planned_topk_width(
     short_width: int,
 ) -> None:
     rows = 2
-    plan = sparse_mla.plan(
-        sparse_mla.Caps(
-            device="cpu",
-            num_q_heads=8,
-            max_q_rows=rows,
-            max_width=planned_width,
-            softmax_scale=256**-0.5,
-            kv_dtype=torch.uint8,
-            head_dim=head_dim,
-            v_head_dim=512,
-            page_size=64,
-            model_type=model_type,
-            mode="extend",
-        )
+    # The width contract lives in the planned scratch layout that the prepared
+    # plan binds through; it needs no device preparation.
+    caps = sparse_mla.Caps(
+        device="cpu",
+        num_q_heads=8,
+        max_q_rows=rows,
+        max_width=planned_width,
+        softmax_scale=256**-0.5,
+        kv_dtype=torch.uint8,
+        head_dim=head_dim,
+        v_head_dim=512,
+        page_size=64,
+        model_type=model_type,
+        mode="extend",
     )
-    (scratch_spec,) = plan.scratch_specs()
+    layout = plan_sparse_mla_scratch(caps)
+    (scratch_spec,) = layout.scratch_specs()
     scratch = torch.empty(scratch_spec.shape, dtype=scratch_spec.dtype)
     q = torch.empty((rows, 8, head_dim), dtype=torch.bfloat16)
     cache_seqlens = torch.full((rows,), 4096, dtype=torch.int32)
     active_counts = torch.full((rows,), 128, dtype=torch.int32)
-    kv_cache = torch.empty((1, 64, plan.caps.cache_record_bytes), dtype=torch.uint8)
+    kv_cache = torch.empty((1, 64, caps.cache_record_bytes), dtype=torch.uint8)
 
     with pytest.raises(
         ValueError, match=f"must match the planned top-k width {planned_width}"
     ):
-        sparse_mla.bind(
-            plan,
+        layout.bind(
             scratch=scratch,
             q=q,
             kv_cache=kv_cache,
             selected_indices=torch.empty((rows, short_width), dtype=torch.int32),
-            cache_lengths=cache_seqlens,
-            selected_lengths=active_counts,
+            cache_seqlens_int32=cache_seqlens,
+            nsa_cache_seqlens_int32=active_counts,
         )
 
     selected_indices = torch.empty((rows, planned_width), dtype=torch.int32)
-    binding = sparse_mla.bind(
-        plan,
+    binding = layout.bind(
         scratch=scratch,
         q=q,
         kv_cache=kv_cache,
         selected_indices=selected_indices,
-        cache_lengths=cache_seqlens,
-        selected_lengths=active_counts,
+        cache_seqlens_int32=cache_seqlens,
+        nsa_cache_seqlens_int32=active_counts,
     )
-    assert binding.runtime.selected_indices is selected_indices
+    assert binding.selected_indices is selected_indices
 
 
 def test_glm_prefill_dispatch_keeps_the_bound_index_storage(monkeypatch) -> None:

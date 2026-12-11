@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from b12x._lib.runtime_control import kernel_resolution_guard
+from tests.conftest import require_b12x
 from b12x.integration.cuteafd import exportable_compilation
 from b12x.integration.cuteafd.inkling2_convolution import compile_inkling2_convolution_aot
 from b12x.integration.cuteafd.inkling2_convolution_strided import compile_inkling2_convolution_strided_aot
@@ -20,6 +21,7 @@ from .test_fir_history_aot import program as _export_fixture, timing
 
 @pytest.fixture(scope="module", params=[(4608, False), (1024, False), (1024, True)])
 def program(request, tmp_path_factory):
+    require_b12x()  # compiles for, links against and launches on the local GPU
     # Reuse the exported-object linker/launcher, not its replay compiler.
     from . import test_fir_history_aot as shared
     original = shared.compile_inkling2_convolution_replay_aot

@@ -12,12 +12,14 @@ import pytest
 import torch
 
 from b12x._lib.runtime_control import kernel_resolution_guard
+from tests.conftest import require_b12x
 from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
 from b12x.integration.cuteafd import inkling_drafter as kernels
 
 
 @pytest.fixture(scope="module", params=["dflare_mix", "mask_init", "recurrent_gate", "head_fold", "logit_finish", "residual_norm", ("qk_norm_rope", 48, 8), ("qk_norm_rope", 24, 4), ("qk_norm_rope", 0, 8), ("qk_norm_rope", 0, 4), ("silu_mul", 18432), ("silu_mul", 9216), ("bias_add", 768), ("bias_add", 201024), ("kv_store", 8, "fp8"), ("kv_store", 4, "fp8"), ("kv_store", 8, "bf16"), ("kv_store", 4, "bf16")])
 def program(request, tmp_path_factory):
+    require_b12x()  # compiles for, links against and launches on the local GPU
     kind = request.param
     geometry = kind[1:] if isinstance(kind, tuple) else None
     kind = kind[0] if geometry else kind
@@ -279,16 +281,18 @@ def _check_head_program(kind, exported, module):
         assert torch.equal(output[:64], reference[:64])
 
 
-def test_vendor_double_rounding_cast():
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_vendor_double_rounding_cast(device):
     # These exact FP64 values straddle BF16 midpoint ties after narrowing F32.
+    if device == "cuda":
+        require_b12x()
     values = torch.tensor([-0.00214385989420407, 0.020568848382026772,
                            0.05627441587694193, 0.047729490797792096], dtype=torch.float64)
     expected = torch.tensor([-0.00213623046875, 0.0205078125,
                             0.05615234375, 0.0478515625], dtype=torch.bfloat16)
-    for device in ("cpu", "cuda"):
-        x = values.to(device)
-        assert torch.equal(x.bfloat16().cpu(), expected)
-        assert torch.equal(x.bfloat16(), x.float().bfloat16())
+    x = values.to(device)
+    assert torch.equal(x.bfloat16().cpu(), expected)
+    assert torch.equal(x.bfloat16(), x.float().bfloat16())
 
 
 def _check_norm_program(kind, exported, module, geometry):

@@ -55,7 +55,8 @@ def test_official_maximum_65536_rows_without_new_compile_key(heads,dim):
     assert torch.isfinite(lse).all()
 
 
-@pytest.mark.parametrize("heads,dim",[(0,128),(12,80),(16,96)])
+# 16x96 became the Hy4 vision geometry (6a8ed140); 16x64 stays unsupported.
+@pytest.mark.parametrize("heads,dim",[(0,128),(12,80),(16,64)])
 def test_invalid_dynamic_geometry(heads,dim):
     from b12x.integration.cuteafd.vision_dynamic_attention import compile_dynamic_vision_attention_aot
     with pytest.raises(ValueError):

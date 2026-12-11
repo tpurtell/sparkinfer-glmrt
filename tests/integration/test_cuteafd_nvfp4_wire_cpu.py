@@ -16,11 +16,14 @@ def test_nvfp4_wire_rows_aot_compiles_cpu(tmp_path: Path, arch: int) -> None:
     code = f"""
 from pathlib import Path
 from b12x._lib.aot_target import describe_target
+from b12x.integration.cuteafd import exportable_compilation
 from b12x.integration.cuteafd.nvfp4_wire import compile_nvfp4_wire_rows_aot
 
 describe_target({arch})
 for mode, conv in (("calibrated", "multiplier"), ("calibrated", "divisor"), ("dynamic", "multiplier")):
-    prog = compile_nvfp4_wire_rows_aot(hidden=3072, max_rows=64, mode=mode, scale_convention=conv)
+    # Exporting needs the IR, which an object-cache hit does not carry.
+    with exportable_compilation():
+        prog = compile_nvfp4_wire_rows_aot(hidden=3072, max_rows=64, mode=mode, scale_convention=conv)
     assert prog.name == f"nvfp4_wire_rows_{{mode}}"
     out = Path({str(tmp_path)!r}) / f"{{mode}}_{{conv}}"
     out.mkdir(parents=True, exist_ok=True)

@@ -21,6 +21,9 @@ class Operand:
 
 
 class Primitive:
+    is_bms = False  # the default FP8 KV writer, not the BMS sealer
+    page_stride_bytes = 41984
+
     def __init__(self, **kwargs):
         self.config = kwargs
 

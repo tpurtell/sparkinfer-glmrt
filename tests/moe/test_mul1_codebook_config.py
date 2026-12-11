@@ -725,9 +725,9 @@ def test_ws_a8_accepts_mul1_and_separates_cache_keys_on_cpu(
     assert mul1_a8.__cache_key__ != mul1_a16.__cache_key__
 
     if bits == (3, 4) and input_format == "bf16":
-        with pytest.raises(ValueError, match="A8 activation output requires MCG or MUL1"):
+        with pytest.raises(ValueError, match="A8 activation output requires MCG, MUL1, or FITQ"):
             make_moe(2, 3, "sqg_e4m3", True)
-        with pytest.raises(ValueError, match="requires the MCG codebook"):
+        with pytest.raises(ValueError, match="A8 INT8 weight conversion requires MCG, MUL1, or FITQ"):
             mt_mod.compile_mixed_trellis(
                 size_m=64,
                 hidden_size=512,

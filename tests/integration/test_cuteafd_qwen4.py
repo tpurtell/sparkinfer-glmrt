@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from ..conftest import require_module
+from ..conftest import require_module, require_b12x
 
 SNAPSHOT = Path(os.environ.get(
     "CUTEAFD_QWEN4_SNAPSHOT",
@@ -130,6 +130,7 @@ ROWS = (1, 7, 64, 1024)
 
 
 def test_hc_pre_post_head():
+    require_b12x()
     p = programs()
     h = config().hidden_size
     worst = 1.0

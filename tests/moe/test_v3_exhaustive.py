@@ -16,6 +16,7 @@ import hashlib
 import inspect
 import sys
 import time
+from tests.conftest import require_b12x
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -66,6 +67,7 @@ def check_close(actual_bf16: torch.Tensor, expected_bf16: torch.Tensor, label: o
 
 
 def test_exhaustive_1_to_4096():
+    require_b12x()
     torch.cuda.set_per_process_memory_fraction(0.25)
     hidden, units, topk, rows = 256, 16, 2, 4096
     gen = torch.Generator(device="cuda").manual_seed(408)
@@ -134,6 +136,7 @@ def test_exhaustive_1_to_4096():
 
 def test_hidden6144_sliced_and_unsliced():
     """Exercise hidden=6144 (48 blocks) across sliced (<=512, 513..1024) and unsliced (>1024) row counts."""
+    require_b12x()
     hidden, units, topk, max_rows = 6144, 4, 8, 4096
     capacity = (max_rows * topk + 63) // 64 + 256
     gen = torch.Generator(device="cuda").manual_seed(4080)
