@@ -2855,9 +2855,15 @@ def compile_mixed_trellis(
                     "and no paired boundary"
                 )
             if use_fitq_ws_a8:
-                from .fitq_ws_a8 import FitqMixedTrellisWSA8Kernel
+                from .fitq_ws_a8 import FitqMixedTrellisWSA8Kernel, _resolve_target_cc
 
-                return FitqMixedTrellisWSA8Kernel(
+                if fitq_syav and _resolve_target_cc() == (12, 0):
+                    from .fitq_ws_a8_syav import FitqMixedTrellisSM120SyAvWSA8Kernel
+
+                    ws_a8_cls = FitqMixedTrellisSM120SyAvWSA8Kernel
+                else:
+                    ws_a8_cls = FitqMixedTrellisWSA8Kernel
+                return ws_a8_cls(
                     driver=make_kernel(total_experts, tier0_bits, **common),
                     tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
                     tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),

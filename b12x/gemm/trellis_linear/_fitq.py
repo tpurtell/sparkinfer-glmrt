@@ -855,3 +855,101 @@ def fitq_syav_windows_to_s8x4x2(x0: Uint32, x1: Uint32, k0: Uint32, k1: Uint32, 
         is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
     return (Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
             Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)))
+
+
+@dsl_user_op
+def fitq_syav_windows_to_half2x4_interleaved(
+    x0: Uint32, x1: Uint32, k0: Uint32, k1: Uint32, *, loc=None, ip=None
+):
+    """Interleaved 2-step SyAv decode to four exact FP16 pairs of ``q - 128`` (bitwise identical)."""
+    lines = [
+        "{ .reg .b32 r10, r11, m0, m1, r0, r1, p0, p1, p2, p3, kexp, kneg;",
+        "mov.b32 kexp, 0x64646464;",
+        f"mov.b32 kneg, {_half_const(128):#x};",
+        "mul.lo.u32 r10, $4, $6;",
+        "mul.lo.u32 r11, $5, $7;",
+        f"and.b32 m0, r10, {FITQ_SYAV_MASK:#x};",
+        f"and.b32 m1, r11, {FITQ_SYAV_MASK:#x};",
+        "mad.lo.u32 r0, m0, 17, r10;",
+        "mad.lo.u32 r1, m1, 17, r11;",
+        "prmt.b32 p0, r0, kexp, 0x4140;",
+        "prmt.b32 p1, r0, kexp, 0x4342;",
+        "prmt.b32 p2, r1, kexp, 0x4140;",
+        "prmt.b32 p3, r1, kexp, 0x4342;",
+        "add.rn.f16x2 $0, p0, kneg;",
+        "add.rn.f16x2 $1, p1, kneg;",
+        "add.rn.f16x2 $2, p2, kneg;",
+        "add.rn.f16x2 $3, p3, kneg;",
+        "}",
+    ]
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [
+            Uint32(x0).ir_value(loc=loc, ip=ip),
+            Uint32(x1).ir_value(loc=loc, ip=ip),
+            Uint32(k0).ir_value(loc=loc, ip=ip),
+            Uint32(k1).ir_value(loc=loc, ip=ip),
+        ],
+        "\n".join(lines),
+        "=&r,=&r,=&r,=&r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def fitq_syav_windows_to_s8x4x2_pair(
+    x0_0: Uint32,
+    x1_0: Uint32,
+    x0_1: Uint32,
+    x1_1: Uint32,
+    k0: Uint32,
+    k1: Uint32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """4-way interleaved SyAv decode for two K16 rows -> ``(b0_q0, b1_q0, b0_q1, b1_q1)``."""
+    lines = [
+        "{ .reg .b32 r10, r11, r12, r13, m0, m1, m2, m3, r0, r1, r2, r3;",
+        "mul.lo.u32 r10, $4, $8;",
+        "mul.lo.u32 r11, $5, $9;",
+        "mul.lo.u32 r12, $6, $8;",
+        "mul.lo.u32 r13, $7, $9;",
+        f"and.b32 m0, r10, {FITQ_SYAV_MASK:#x};",
+        f"and.b32 m1, r11, {FITQ_SYAV_MASK:#x};",
+        f"and.b32 m2, r12, {FITQ_SYAV_MASK:#x};",
+        f"and.b32 m3, r13, {FITQ_SYAV_MASK:#x};",
+        "mad.lo.u32 r0, m0, 17, r10;",
+        "mad.lo.u32 r1, m1, 17, r11;",
+        "mad.lo.u32 r2, m2, 17, r12;",
+        "mad.lo.u32 r3, m3, 17, r13;",
+        "xor.b32 $0, r0, 0x80808080;",
+        "xor.b32 $1, r1, 0x80808080;",
+        "xor.b32 $2, r2, 0x80808080;",
+        "xor.b32 $3, r3, 0x80808080;",
+        "}",
+    ]
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [
+            Uint32(x0_0).ir_value(loc=loc, ip=ip),
+            Uint32(x1_0).ir_value(loc=loc, ip=ip),
+            Uint32(x0_1).ir_value(loc=loc, ip=ip),
+            Uint32(x1_1).ir_value(loc=loc, ip=ip),
+            Uint32(k0).ir_value(loc=loc, ip=ip),
+            Uint32(k1).ir_value(loc=loc, ip=ip),
+        ],
+        "\n".join(lines),
+        "=&r,=&r,=&r,=&r,r,r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))
