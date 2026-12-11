@@ -50,3 +50,43 @@ def test_exact_gate_up_tail_and_gdn_replay_abi(tmp_path, arch):
         assert record["host_machine"] == ("x86_64" if arch == 120 else "aarch64")
         assert int.from_bytes((tmp_path / f"{name}.o").read_bytes()[18:20], "little") == (62 if arch == 120 else 183)
         assert record["header"]["argument_count"] == len(record["abi"]["pointers"]) + len(record["abi"]["scalars"]) + 1
+
+
+@pytest.mark.parametrize("arch", (120, 121))
+def test_split_k_router_scratch_abi_and_workspace_scratch(tmp_path, arch):
+    """#552 stage 2: the split-K router takes the step scratch; HC and shared scratch hold their partials."""
+    ops = ("qwen4moe_router_scores", "qwen4moe_hc_pre", "qwen4moe_shared", "qwen4moe_router_partials")
+    subprocess.run([sys.executable, str(ROOT / "scripts/export_qwen4moe_core.py"),
+                    "--arch", str(arch), "--output", str(tmp_path),
+                    *(arg for name in ops for arg in ("--program", name))], check=True,
+                   env={**os.environ, "PYTHONPATH": str(ROOT), "CUDA_VISIBLE_DEVICES": ""})
+    router, hc_pre, shared, partials = (json.loads((tmp_path / f"{name}.json").read_text()) for name in ops)
+    assert [p[0] for p in router["abi"]["pointers"]] == ["x", "w", "logits", "scratch"]
+    assert router["abi"]["pointers"][2] == ["logits", "float32", "[rows,256]", "out"]
+    assert router["geometry"]["splits"] == 4
+    assert router["geometry"]["logits_rounding"] == "bf16_before_fp32_softmax"
+    # Rows 4096: router partials 4 x 4096 x 256 F32; HC partials share u; shared adds logit + partials.
+    assert router["scratch_bytes"] == {"scratch": 16_777_216}
+    assert hc_pre["scratch_bytes"] == {"scratch": 139_493_376}
+    assert shared["scratch_bytes"] == {"scratch": 96_550_912}
+    # Stage 3: the same projection without FoldScores; its parts stay in the router's scratch.
+    assert [p[0] for p in partials["abi"]["pointers"]] == ["x", "w", "scratch"]
+    assert partials["abi"]["scalars"] == router["abi"]["scalars"] == [["rows", "int32"]]
+    assert partials["geometry"]["splits"] == 4 and partials["scratch_bytes"] == router["scratch_bytes"]
+
+
+@pytest.mark.parametrize("arch", (120, 121))
+def test_add_post_norm_and_hc_normed_abi(tmp_path, arch):
+    """#552 stage 3 (c1): the MoE output's add, post and norm in one program, then the site's rest."""
+    ops = ("qwen4moe_add_post_norm", "qwen4moe_hc_normed", "qwen4moe_hc_post_pre")
+    subprocess.run([sys.executable, str(ROOT / "scripts/export_qwen4moe_core.py"),
+                    "--arch", str(arch), "--output", str(tmp_path),
+                    *(arg for name in ops for arg in ("--program", name))], check=True,
+                   env={**os.environ, "PYTHONPATH": str(ROOT), "CUDA_VISIBLE_DEVICES": ""})
+    fused, normed, post_pre = (json.loads((tmp_path / f"{name}.json").read_text()) for name in ops)
+    assert [p[0] for p in fused["abi"]["pointers"]] == ["a", "b", "residual", "inject", "norm", "out", "residual_out", "normed"]
+    assert fused["abi"]["pointers"][7] == ["normed", "bfloat16", "[rows,4,2048]", "out"]
+    assert fused.get("scratch_bytes", {}) in ({}, {"scratch": 0})
+    assert [p[0] for p in normed["abi"]["pointers"]] == ["normed", "inject", "w_di", "w_up", "y", "scratch"]
+    assert normed["scratch_bytes"] == post_pre["scratch_bytes"]
+    assert fused["abi"]["scalars"] == normed["abi"]["scalars"] == [["rows", "int32"]]

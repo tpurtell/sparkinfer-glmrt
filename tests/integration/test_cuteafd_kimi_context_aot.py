@@ -67,6 +67,46 @@ def test_partial_compile_contract(monkeypatch):
         k.compile_kimi_mla_partial_aot(k.MlaDraftGeometry())
 
 
+@pytest.mark.parametrize("cache", ["bf16", "fp8", "i8:bf16", "i8:i8", "i4:bf16", "i4:i8"])
+@pytest.mark.parametrize("cap", [64, 128])
+@pytest.mark.parametrize("begin,tile", [(0, 8), (0, 16), (48, 8), (48, 16)])
+@pytest.mark.parametrize("live", [False, True])
+def test_per_row_partial_compile_contract(monkeypatch, cache, cap, begin, tile, live):
+    from b12x.integration.cuteafd import kimi_mla as k
+    calls = []
+    monkeypatch.setattr(k, "compile_program", lambda launch, **kw: calls.append(launch) or kw)
+    kw = dict(max_rows=cap, head_begin=begin, heads_per_tile=tile,
+              device_splits=True, live_rows=live)
+    g = k.KimiMlaGeometry(kv_cache=cache)
+    scalar = k.compile_kimi_mla_partial_aot(g, **kw)
+    vector = k.compile_kimi_mla_partial_aot(g, **kw, per_row_splits=True)
+    assert "per_row_splits" not in scalar["geometry"]
+    assert vector["geometry"] == {**scalar["geometry"], "per_row_splits": True}
+    assert scalar["key"] != vector["key"]
+    assert "per_row_splits_v1" in vector["key"]
+    assert scalar["scalars"] == vector["scalars"]
+    assert [p.name for p in scalar["operands"]] == [p.name for p in vector["operands"]]
+    assert scalar["operands"][8].shape == "[1]"
+    assert vector["operands"][8].shape == "[rows]"
+    assert vector["operands"][8].align == 4
+    assert scalar["scratch"]["scratch"](cap) == vector["scratch"]["scratch"](cap)
+    assert vector["scratch"]["scratch"](cap) == cap * 48 * 16 * (512 * 2 + 4)
+    assert not calls[0].core.forward.per_row_splits and not calls[0].core.merge.per_row_splits
+    assert calls[1].core.forward.per_row_splits and calls[1].core.merge.per_row_splits
+
+
+def test_per_row_partial_rejects_scalar_bms_and_draft(monkeypatch):
+    from b12x.integration.cuteafd import kimi_mla as k
+    monkeypatch.setattr(k, "compile_program", lambda launch, **kw: kw)
+    with pytest.raises(ValueError, match="non-BMS Context device"):
+        k.compile_kimi_mla_partial_aot(per_row_splits=True)
+    with pytest.raises(ValueError, match="non-BMS Context device"):
+        k.compile_kimi_mla_partial_aot(k.KimiMlaGeometry(kv_cache="i4m"),
+                                       device_splits=True, per_row_splits=True)
+    with pytest.raises(ValueError, match="h96 target"):
+        k.compile_kimi_mla_partial_aot(k.MlaDraftGeometry(),
+                                       device_splits=True, per_row_splits=True)
+
 def test_draft_partial_compile_contract(monkeypatch):
     from b12x.integration.cuteafd import kimi_mla as k
     calls = []

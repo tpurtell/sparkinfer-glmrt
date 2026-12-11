@@ -6,9 +6,9 @@ route with a fixed M16 tile for every row count, and H128 rotations. No gate
 plane, dense weight or padded intermediate exists. The caller groups routed
 rows by expert and width class; this is an allocation-free building block,
 not a fused all-expert scheduler. The output is an unweighted F32 rank partial
-in the restored output basis; use the existing expert_partial(rotated=False)
-epilogue on the final [rows, topk, 8192] buffer. No RMS or route weights enter
-the rank computation.
+in the restored output basis; use the expert_partial(rotated=False) epilogue
+(compile_ergo_exl3_partial_aot) on the final [rows, topk, 8192] buffer. No RMS
+or route weights enter the rank computation.
 """
 from __future__ import annotations
 
@@ -240,3 +240,9 @@ def compile_ergo_exl3_route_rows_aot(*, ingress, max_rows=2048, live_rows: bool 
                   Operand("output",dtype,out_shape,"out" if ingress else "inout")),
         scalars=(Scalar("rows"),Scalar("region_rows"),Scalar("cta_limit")),
         key=(ingress,max_rows),geometry=dict(hidden=HIDDEN,topk=TOPK,max_rows=max_rows,ingress=ingress))
+
+
+def compile_ergo_exl3_partial_aot(*, format):
+    """The reply epilogue over the restored [rows, 8, 8192] F32 rank partials."""
+    from b12x.moe._shared.kernels.w4a16.expert_partial import compile_expert_partial_aot
+    return compile_expert_partial_aot(width=HIDDEN, topk=TOPK, format=format, rotated=False)

@@ -193,9 +193,10 @@ def test_qwen4moe_core_rht128_inventory_backwards_compat(monkeypatch):
     base_inv = moe_core.program_inventory()
     bms_inv = moe_core.program_inventory(include_bms=True)
     rht_inv = moe_core.program_inventory(include_bms=True, include_rht128=True)
-    assert len(base_inv) == 46
-    assert len(bms_inv) == 56
-    assert len(rht_inv) == 62
+    # 46 core programs + the 3 #552 stage 3 programs; +10 BMS; +6 RHT_128.
+    assert len(base_inv) == 49
+    assert len(bms_inv) == 59
+    assert len(rht_inv) == 65
     expected_rht = {
         "qwen4moe_attn_post_kv_i4mr",
         "qwen4moe_attn_post_kv_i8_i4mr",

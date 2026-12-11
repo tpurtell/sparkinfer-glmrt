@@ -48,6 +48,7 @@ from b12x._lib.intrinsics import (
     st_global_u32, st_global_v2_f32, st_global_v2_u32, st_global_v4_u32,
     st_shared_f32, st_shared_v4_u32, u32_as_f32,
 )
+from b12x.attention._shared.gqa_bms_rht128 import rht_bms_head_strided32
 from b12x.attention._shared.gqa_int_cache import (
     GQA_ALL_INT_FORMATS, GQA_BMS_FORMATS, GQA_INT_FORMATS,
     decode_packed_int_group_scale_f16_bias, integer_bms_channels, integer_page_layout,
@@ -409,7 +410,8 @@ class MimoQkvRope:
                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None,
                 staging: cute.Pointer | None = None, staging_slots: cute.Pointer | None = None,
                 launch_rows: cute.Pointer | None = None, staging_slot_stride: Int64 | None = None,
-                launch_rows_stride: Int64 | None = None):
+                launch_rows_stride: Int64 | None = None,
+                rht_v_signs: cute.Pointer | None = None):
         m = Int64(rows)
         qkv_t = cute.make_tensor(qkv, cute.make_layout((m, self.width), stride=(self.width, 1)))
         pos_t = cute.make_tensor(positions, cute.make_layout((m,)))
@@ -427,7 +429,19 @@ class MimoQkvRope:
                     "MimoQkvRope BMS requires staging, staging_slots, launch_rows, "
                     "staging_slot_stride, and launch_rows_stride"
                 )
-            if rows > Int32(0):
+            if const_expr(rht_v_signs is not None):
+                if const_expr(not self.v_is_bms or self.v_head not in (128, 256)):
+                    raise ValueError("MimoQkvRope rht_v_signs requires 128/256-dim BMS values")
+                if const_expr(live_rows_ptr is not None):
+                    raise ValueError("MimoQkvRope rht_v_signs requires live_rows=False")
+                if rows > Int32(0):
+                    stage_slots_t = cute.make_tensor(staging_slots, cute.make_layout((m,)))
+                    self.bms_kernel(
+                        qkv_t, pos_t, cos_sin, slots_t, query_t, cache,
+                        staging, stage_slots_t, launch_rows, staging_slot_stride, launch_rows_stride,
+                        rht_v_signs=rht_v_signs,
+                    ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+            elif rows > Int32(0):
                 stage_slots_t = cute.make_tensor(staging_slots, cute.make_layout((m,)))
                 if const_expr(live_rows_ptr is None):
                     self.bms_kernel(
@@ -441,6 +455,8 @@ class MimoQkvRope:
                         rows, live_rows_ptr,
                     ).launch(grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
         else:
+            if const_expr(rht_v_signs is not None):
+                raise ValueError("non-BMS MimoQkvRope does not accept rht_v_signs")
             if const_expr(
                 staging is not None
                 or staging_slots is not None
@@ -543,7 +559,8 @@ class MimoQkvRope:
                    query: cute.Tensor, cache: cute.Pointer, staging: cute.Pointer,
                    staging_slots: cute.Tensor, launch_rows: cute.Pointer, staging_slot_stride: Int64,
                    launch_rows_stride: Int64,
-                   rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
+                   rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None,
+                   rht_v_signs: cute.Pointer | None = None):
         token = Int64(cute.arch.block_idx()[0])
         if const_expr(live_rows_ptr is not None):
             if token >= Int64(load_live_rows(rows, live_rows_ptr)):
@@ -583,7 +600,13 @@ class MimoQkvRope:
             )
             launch_valid = launch_rows_stride > Int64(0)
             launch_row = Int64(launch_rows.toint()) + token * (launch_rows_stride * Int64(2))
-            self._record_bms(qkv, token, rec, cs, tidx, stage_row, stage_valid, launch_row, launch_valid)
+            if const_expr(rht_v_signs is not None):
+                self._record_bms_rht_v(
+                    qkv, token, rec, cs, tidx, stage_row, stage_valid, launch_row, launch_valid,
+                    rht_v_signs,
+                )
+            else:
+                self._record_bms(qkv, token, rec, cs, tidx, stage_row, stage_valid, launch_row, launch_valid)
             zero_record_pad(rec, tidx, self.int_layout)
             if in_page == Int64(0):
                 zero_bms_page_headers(
@@ -663,6 +686,62 @@ class MimoQkvRope:
                         )
                         for j in cutlass.range_constexpr(v_per):
                             dst_l[Int32(32 * j) + lane] = vals[j].to(BFloat16)
+
+    @cute.jit
+    def _record_bms_rht_v(self, qkv: cute.Tensor, token: Int64, record: Int64, cs: cute.Pointer, tidx: Int32,
+                          stage_row: Int64, stage_valid, launch_row: Int64, launch_valid,
+                          rht_v_signs: cute.Pointer):
+        """V-only RHT_128 open-page BMS record write (K untouched INT8, V rotated before pack & mirror)."""
+        warp_id = tidx // Int32(32)
+        lane = tidx % Int32(32)
+        k0 = Int64(self.q_width)
+        v_src = k0 + Int64(self.kv_heads * self.k_stride)
+        k_per = self.head // 32
+        v_per = self.v_head // 32
+        cos_v = Float32(cs[lane])
+        sin_v = Float32(cs[Int32(ROPE_HALF) + lane])
+        units = 2 * self.kv_heads
+        for it in cutlass.range_constexpr(_ceil(units, self.threads // 32)):
+            unit = Int32(it * (self.threads // 32)) + warp_id
+            if unit < Int32(self.kv_heads):
+                h = Int64(unit)
+                src = k0 + h * Int64(self.k_stride)
+                k_vals = cute.make_rmem_tensor(cute.make_layout((k_per,)), Float32)
+                x1 = Float32(qkv[token, src + Int64(lane)])
+                x2 = Float32(qkv[token, src + Int64(ROPE_HALF) + Int64(lane)])
+                k_vals[0] = _bf16(x1 * cos_v - x2 * sin_v)
+                k_vals[1] = _bf16(x2 * cos_v + x1 * sin_v)
+                for j in cutlass.range_constexpr(2, k_per):
+                    k_vals[j] = Float32(qkv[token, src + Int64(32 * j) + Int64(lane)])
+                store_bms_open_head_strided32(k_vals, record, unit, lane, self.int_layout, True)
+            elif unit < Int32(units):
+                h = Int64(unit - Int32(self.kv_heads))
+                v_vals = cute.make_rmem_tensor(cute.make_layout((v_per,)), Float32)
+                for j in cutlass.range_constexpr(v_per):
+                    v_vals[j] = _bf16(Float32(qkv[token, v_src + h * Int64(self.v_head) + Int64(32 * j) + Int64(lane)])
+                                      * Float32(self.v_scale))
+                rht_bms_head_strided32(v_vals, Int64(rht_v_signs.toint()), lane, self.v_head, False)
+                for j in cutlass.range_constexpr(v_per):
+                    v_vals[j] = _bf16(v_vals[j])
+                store_bms_open_head_strided32(v_vals, record, Int32(h), lane, self.int_layout, False)
+                if stage_valid:
+                    dst_s = cute.make_tensor(
+                        cute.make_ptr(BFloat16,
+                                      stage_row + Int64(self.k_stage_bytes) + h * Int64(self.v_head * 2),
+                                      cute.AddressSpace.gmem, assumed_align=16),
+                        cute.make_layout((self.v_head,)),
+                    )
+                    for j in cutlass.range_constexpr(v_per):
+                        dst_s[Int32(32 * j) + lane] = v_vals[j].to(BFloat16)
+                if launch_valid:
+                    dst_l = cute.make_tensor(
+                        cute.make_ptr(BFloat16,
+                                      launch_row + Int64(self.k_stage_bytes) + h * Int64(self.v_head * 2),
+                                      cute.AddressSpace.gmem, assumed_align=16),
+                        cute.make_layout((self.v_head,)),
+                    )
+                    for j in cutlass.range_constexpr(v_per):
+                        dst_l[Int32(32 * j) + lane] = v_vals[j].to(BFloat16)
 
 
     @cute.jit
@@ -1012,9 +1091,29 @@ class MimoGqaAttention:
                 page_table: cute.Pointer, ring_slots: cute.Pointer, seq_first: cute.Pointer,
                 sinks: cute.Pointer, out: cute.Pointer, partial_out: cute.Pointer, partial_lse: cute.Pointer,
                 rows: Int32, table_stride: Int32, splits: Int32, stream: cuda.CUstream,
-                live_rows_ptr: cute.Pointer | None = None):
+                live_rows_ptr: cute.Pointer | None = None,
+                rht_v_signs: cute.Pointer | None = None):
         if const_expr(live_rows_ptr is not None and self.tokens != 1):
             raise ValueError("MimoGqaAttention live_rows is supported only for decode (tokens == 1)")
+        if const_expr(rht_v_signs is not None):
+            if const_expr(
+                not self.direct
+                or self.pipe2
+                or not self.is_bms
+                or not self.v_is_bms
+                or self.sink
+                or self.use_d256_verify_i8
+                or self.per_row_splits
+                or self.use_m_row0_only
+                or self.v_head not in (128, 256)
+                or self.head < self.v_head
+                or self.tile_m > self.tile_n
+                or live_rows_ptr is not None
+            ):
+                raise ValueError(
+                    "MimoGqaAttention rht_v_signs requires direct non-pipe2 sinkless BMS attention "
+                    "with v_head in (128, 256), head >= v_head, tile_m <= tile_n, and live_rows=False"
+                )
         grid_splits = splits
         if const_expr(self.per_row_splits and self.paged and not self.contiguous):
             if table_stride > Int32(0):
@@ -1034,7 +1133,15 @@ class MimoGqaAttention:
                     ).launch(grid=(rows, self.kv_heads, grid_splits), block=(128, 1, 1), stream=stream)
         else:
             q_layout, k_layout, v_layout, p_layout = self._layouts()
-            if const_expr(live_rows_ptr is None):
+            if const_expr(rht_v_signs is not None):
+                if rows > Int32(0):
+                    k = self.kernel(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
+                                    partial_lse, rows, table_stride, splits, q_layout, k_layout, v_layout, p_layout,
+                                    self._tiled_mma_qk(), self._tiled_mma_pv(), rht_v_signs=rht_v_signs)
+                    k.launch(
+                        grid=((rows + Int32(self.tokens - 1)) // Int32(self.tokens), self.kv_heads, grid_splits),
+                        block=(self.threads, 1, 1), stream=stream)
+            elif const_expr(live_rows_ptr is None):
                 k = self.kernel(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
                                 partial_lse, rows, table_stride, splits, q_layout, k_layout, v_layout, p_layout,
                                 self._tiled_mma_qk(), self._tiled_mma_pv())
@@ -2905,7 +3012,8 @@ class MimoGqaAttention:
                out: cute.Pointer, partial_out: cute.Pointer, partial_lse: cute.Pointer, rows: Int32,
                table_stride: Int32, depth: Int32, q_layout: cute.ComposedLayout, k_layout: cute.ComposedLayout,
                v_layout: cute.ComposedLayout, p_layout: cute.ComposedLayout, tiled_mma_qk: cute.TiledMma,
-               tiled_mma_pv: cute.TiledMma, live_rows_ptr: cute.Pointer | None = None):
+               tiled_mma_pv: cute.TiledMma, live_rows_ptr: cute.Pointer | None = None,
+               rht_v_signs: cute.Pointer | None = None):
         if const_expr(live_rows_ptr is not None):
             if Int64(cute.arch.block_idx()[0]) >= Int64(load_live_rows(rows, live_rows_ptr)):
                 exit_thread()
@@ -2920,6 +3028,10 @@ class MimoGqaAttention:
                 self._cta(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
                           partial_lse, rows, table_stride, cap, row_splits, q_layout, k_layout, v_layout,
                           p_layout, tiled_mma_qk, tiled_mma_pv)
+        elif const_expr(rht_v_signs is not None):
+            self._cta(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
+                      partial_lse, rows, table_stride, depth, depth, q_layout, k_layout, v_layout, p_layout,
+                      tiled_mma_qk, tiled_mma_pv, rht_v_signs=rht_v_signs)
         else:
             self._cta(q, cache, kv_step, positions, page_table, ring_slots, seq_first, sinks, out, partial_out,
                       partial_lse, rows, table_stride, depth, depth, q_layout, k_layout, v_layout, p_layout,
@@ -2931,7 +3043,8 @@ class MimoGqaAttention:
              out: cute.Pointer, partial_out: cute.Pointer, partial_lse: cute.Pointer, rows: Int32,
              table_stride: Int32, splits: Int32, row_splits: Int32, q_layout: cute.ComposedLayout,
              k_layout: cute.ComposedLayout, v_layout: cute.ComposedLayout, p_layout: cute.ComposedLayout,
-             tiled_mma_qk: cute.TiledMma, tiled_mma_pv: cute.TiledMma):
+             tiled_mma_qk: cute.TiledMma, tiled_mma_pv: cute.TiledMma,
+             rht_v_signs: cute.Pointer | None = None):
         """One CTA. Tile ``t`` of the row belongs to split ``t % row_splits``; partials and LSE
         are laid out with the launch-wide ``splits`` stride."""
         block, kv_head_idx, split_idx = cute.arch.block_idx()
@@ -3337,37 +3450,86 @@ class MimoGqaAttention:
         o_coords = layout_utils.reshape_acc_to_mn(
             tiled_mma_pv.get_slice(thread).partition_C(cute.make_identity_tensor((self.tile_m, self.v_head))))
         o_rows: cutlass.Constexpr = 1 if self.use_m_row0_only else cute.size(o_mn.shape[0])
-        for m in cutlass.range_constexpr(o_rows):
-            o_row = o_coords[m, 0][0]
-            o_scale = Float32(s_scale[Int32(self.tile_m) + o_row]) if const_expr(self.pipe2) \
-                else Float32(s_scale[o_row])
-            o_token = o_row // Int32(self.group)
-            if (o_token < live) & (o_row < Int32(self.tokens * self.group)):
-                o_head = Int64(kv_head * Int32(self.group) + o_row % Int32(self.group))
-                row = row0 + Int64(o_token)
-                for n in cutlass.range_constexpr(cute.size(o_mn.shape[1])):
-                    dim = Int64(o_coords[m, n][1])
-                    value = Float32(o_mn[m, n]) * o_scale
-                    if const_expr(self.direct):
-                        o_t = cute.make_tensor(out, cute.make_layout((Int64(rows) * Int64(self.heads * self.v_head),)))
-                        o_t[(row * Int64(self.heads) + o_head) * Int64(self.v_head) + dim] = BFloat16(value)
-                    elif const_expr(self.per_row_splits):
-                        # A one-split row is final here (its merge CTAs exit); longer rows leave
-                        # normalized FP32 partials for MimoRowSplitMerge.
-                        if row_splits == Int32(1):
-                            o_t = cute.make_tensor(
-                                out, cute.make_layout((Int64(rows) * Int64(self.heads * self.v_head),)))
+        if const_expr(rht_v_signs is not None):
+            # Fuse inverse RHT_128 directly before BF16 store via dead s_k / s_v SMEM
+            # (0 extra SMEM, 0 extra global scratch, single BF16 rounding).
+            half_rows: cutlass.Constexpr = self.tile_n // 2
+            s_out_lo_addr = shared_ptr_to_u32(s_k.iterator)
+            s_out_hi_addr = shared_ptr_to_u32(s_v.iterator)
+            for m in cutlass.range_constexpr(o_rows):
+                o_row = o_coords[m, 0][0]
+                o_scale = Float32(s_scale[o_row])
+                o_token = o_row // Int32(self.group)
+                if (o_token < live) & (o_row < Int32(self.tokens * self.group)):
+                    if const_expr(self.tile_m <= half_rows):
+                        row_base_addr = s_out_lo_addr + o_row * Int32(self.v_head * 4)
+                    else:
+                        is_hi = o_row >= Int32(half_rows)
+                        row_in_buf = cutlass.select_(is_hi, o_row - Int32(half_rows), o_row)
+                        buf_base = cutlass.select_(is_hi, s_out_hi_addr, s_out_lo_addr)
+                        row_base_addr = buf_base + row_in_buf * Int32(self.v_head * 4)
+                    for n in cutlass.range_constexpr(cute.size(o_mn.shape[1])):
+                        col = o_coords[m, n][1]
+                        st_shared_f32(row_base_addr + col * Int32(4), Float32(o_mn[m, n]) * o_scale)
+            cute.arch.sync_threads()
+            warp_id = thread // Int32(32)
+            lane = thread % Int32(32)
+            signs_addr = Int64(rht_v_signs.toint())
+            v_per: cutlass.Constexpr = self.v_head // 32
+            o_t = cute.make_tensor(out, cute.make_layout((Int64(rows) * Int64(self.heads * self.v_head),)))
+            for r_iter in cutlass.range_constexpr((self.tile_m + self.pv_warps - 1) // self.pv_warps):
+                m_row = warp_id + Int32(r_iter * self.pv_warps)
+                if m_row < Int32(self.tile_m):
+                    o_token = m_row // Int32(self.group)
+                    if (o_token < live) & (m_row < Int32(self.tokens * self.group)):
+                        if const_expr(self.tile_m <= half_rows):
+                            row_base_addr = s_out_lo_addr + m_row * Int32(self.v_head * 4)
+                        else:
+                            is_hi = m_row >= Int32(half_rows)
+                            row_in_buf = cutlass.select_(is_hi, m_row - Int32(half_rows), m_row)
+                            buf_base = cutlass.select_(is_hi, s_out_hi_addr, s_out_lo_addr)
+                            row_base_addr = buf_base + row_in_buf * Int32(self.v_head * 4)
+                        vals = cute.make_rmem_tensor((v_per,), Float32)
+                        for j in cutlass.range_constexpr(v_per):
+                            vals[j] = ld_shared_f32(row_base_addr + (lane + Int32(32 * j)) * Int32(4))
+                        rht_bms_head_strided32(vals, signs_addr, lane, self.v_head, inverse=True)
+                        o_head = Int64(kv_head * Int32(self.group) + m_row % Int32(self.group))
+                        row = row0 + Int64(o_token)
+                        out_base = (row * Int64(self.heads) + o_head) * Int64(self.v_head)
+                        for j in cutlass.range_constexpr(v_per):
+                            o_t[out_base + Int64(lane + Int32(32 * j))] = BFloat16(vals[j])
+        else:
+            for m in cutlass.range_constexpr(o_rows):
+                o_row = o_coords[m, 0][0]
+                o_scale = Float32(s_scale[Int32(self.tile_m) + o_row]) if const_expr(self.pipe2) \
+                    else Float32(s_scale[o_row])
+                o_token = o_row // Int32(self.group)
+                if (o_token < live) & (o_row < Int32(self.tokens * self.group)):
+                    o_head = Int64(kv_head * Int32(self.group) + o_row % Int32(self.group))
+                    row = row0 + Int64(o_token)
+                    for n in cutlass.range_constexpr(cute.size(o_mn.shape[1])):
+                        dim = Int64(o_coords[m, n][1])
+                        value = Float32(o_mn[m, n]) * o_scale
+                        if const_expr(self.direct):
+                            o_t = cute.make_tensor(out, cute.make_layout((Int64(rows) * Int64(self.heads * self.v_head),)))
                             o_t[(row * Int64(self.heads) + o_head) * Int64(self.v_head) + dim] = BFloat16(value)
+                        elif const_expr(self.per_row_splits):
+                            # A one-split row is final here (its merge CTAs exit); longer rows leave
+                            # normalized FP32 partials for MimoRowSplitMerge.
+                            if row_splits == Int32(1):
+                                o_t = cute.make_tensor(
+                                    out, cute.make_layout((Int64(rows) * Int64(self.heads * self.v_head),)))
+                                o_t[(row * Int64(self.heads) + o_head) * Int64(self.v_head) + dim] = BFloat16(value)
+                            else:
+                                po = cute.make_tensor(partial_out, cute.make_layout((Int64(rows) * Int64(
+                                    MAX_SPLITS * self.heads * self.v_head),)))
+                                po[((row * Int64(splits) + Int64(split)) * Int64(self.heads) + o_head)
+                                   * Int64(self.v_head) + dim] = value
                         else:
                             po = cute.make_tensor(partial_out, cute.make_layout((Int64(rows) * Int64(
                                 MAX_SPLITS * self.heads * self.v_head),)))
-                            po[((row * Int64(splits) + Int64(split)) * Int64(self.heads) + o_head)
-                               * Int64(self.v_head) + dim] = value
-                    else:
-                        po = cute.make_tensor(partial_out, cute.make_layout((Int64(rows) * Int64(
-                            MAX_SPLITS * self.heads * self.v_head),)))
-                        po[((row * Int64(splits) + Int64(split)) * Int64(self.heads) + o_head) * Int64(self.v_head)
-                           + dim] = value
+                            po[((row * Int64(splits) + Int64(split)) * Int64(self.heads) + o_head) * Int64(self.v_head)
+                               + dim] = value
 
 
 class MimoKvWiden:
@@ -3615,6 +3777,58 @@ class MimoSplitMerge:
             o[(row * Int64(self.heads) + head) * Int64(self.v_head) + dim] = BFloat16(result)
         else:
             o[(row * Int64(self.heads) + head) * Int64(self.v_head) + dim] = BFloat16(acc / total)
+
+
+class _RhtMimoSplitMerge128:
+    """MiMo full-attention ordered split merge with fused register-block inverse RHT_128 before BF16."""
+
+    def __init__(self, *, heads: int):
+        self.heads = int(heads)
+
+    @cute.jit
+    def _launch(self, partial_out: cute.Pointer, partial_lse: cute.Pointer,
+                out: cute.Pointer, v_signs: cute.Pointer,
+                rows: Int32, splits: Int32, stream: cuda.CUstream):
+        if (rows > Int32(0)) & (splits > Int32(0)):
+            self.kernel(partial_out, partial_lse, out, v_signs, splits).launch(
+                grid=(rows, self.heads, 1), block=(32, 1, 1), stream=stream
+            )
+
+    @cute.kernel
+    def kernel(self, partial_out: cute.Pointer, partial_lse: cute.Pointer,
+               out: cute.Pointer, v_signs: cute.Pointer, splits: Int32):
+        row_i, head_i, _ = cute.arch.block_idx()
+        lane = Int32(cute.arch.thread_idx()[0])
+        head, row = Int64(head_i), Int64(row_i)
+        lse = cute.make_tensor(partial_lse, cute.make_layout((Int64(1) << Int64(40),)))
+        po = cute.make_tensor(partial_out, cute.make_layout((Int64(1) << Int64(40),)))
+        o = cute.make_tensor(out, cute.make_layout((Int64(1) << Int64(40),)))
+        top = Float32(-Float32.inf)
+        for s in cutlass.range(splits, unroll=1):
+            value = Float32(lse[(row * Int64(splits) + Int64(s)) * Int64(self.heads) + head])
+            if value > top:
+                top = value
+        total = Float32(0.0)
+        acc = cute.make_rmem_tensor((4,), Float32)
+        for j in cutlass.range_constexpr(4):
+            acc[j] = Float32(0.0)
+        for s in cutlass.range(splits, unroll=1):
+            base = (row * Int64(splits) + Int64(s)) * Int64(self.heads) + head
+            value = Float32(lse[base])
+            if value > -Float32.inf:
+                w = cute.math.exp2((value - top) * Float32(LOG2_E), fastmath=False)
+                total = total + w
+                for j in cutlass.range_constexpr(4):
+                    acc[j] = acc[j] + w * Float32(po[base * Int64(128) + Int64(32 * j) + Int64(lane)])
+        for j in cutlass.range_constexpr(4):
+            result = Float32(0.0)
+            if total > Float32(0.0):
+                result = acc[j] / total
+            acc[j] = result
+        rht_bms_head_strided32(acc, Int64(v_signs.toint()), lane, 128, inverse=True)
+        out_base = (row * Int64(self.heads) + head) * Int64(128)
+        for j in cutlass.range_constexpr(4):
+            o[out_base + Int64(32 * j) + Int64(lane)] = BFloat16(acc[j])
 
 
 class MimoRowSplitMerge:

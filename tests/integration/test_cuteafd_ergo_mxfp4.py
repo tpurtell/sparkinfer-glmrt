@@ -14,7 +14,7 @@ import torch
 from ..conftest import require_b12x
 from ..attention.test_dsa_indexer_mxfp4 import _oracle_quant
 from .test_cuteafd_mxfp4_moe_aot import dequant
-from .test_cuteafd_tp_replies import _encode, _decode, _rank_regions
+from .test_cuteafd_tp_replies import _encode, _decode, _rank_regions, _rotation, _routed_reference
 
 
 @pytest.fixture(scope="module")
@@ -295,31 +295,8 @@ def test_smem_fp32_up_epilogue_partial_64_col_tile(checkpoint):
     assert torch.nn.functional.cosine_similarity(act_exact_obs, act_exact_ref, dim=-1).amin() > 0.999
 
 
-def _routed_reference(parts, scale, ids, gamma):
-    value = parts[0]
-    for rank in parts[1:]:
-        value = value + rank
-    value = value.bfloat16().float()
-    # The shipping kernel assigns cols tid + 256*i to each thread.
-    lanes = value.square().unflatten(-1, (-1, 8, 32))
-    total = lanes[..., 0, :, :].clone()
-    for slab in range(1, lanes.shape[-3]):
-        total = total + lanes[..., slab, :, :]
-    for bit in range(5):
-        total = total + total[..., torch.arange(32) ^ (1 << bit)]
-    squares = total[..., 0, 0]
-    for warp in range(1, 8):
-        squares = squares + total[..., warp, 0]
-    inv = 1.0 / (squares / 8192 + 1e-12).sqrt()
-    normed = ((value * inv[..., None]) * scale[ids]).bfloat16().float()
-    weighted = normed * gamma[..., None]
-    routed = weighted[:, 0]
-    for route in range(1, ids.shape[1]):
-        routed = routed + weighted[:, route]
-    return routed.bfloat16()
-
-
-def test_checkpoint_combine(checkpoint):
+@pytest.mark.parametrize("format", ("bf16", "nvfp4", "fp8", "nvfp4r", "i8", "i8r"))
+def test_checkpoint_combine(checkpoint, format):
     device = require_b12x()
     from b12x.integration.cuteafd.ergo_tp import compile_ergo_tp_combine_aot
     read, prefix, x, experts, ids, local, gamma = checkpoint
@@ -328,34 +305,40 @@ def test_checkpoint_combine(checkpoint):
     parts = [_reference(x, local, _weights(read, prefix, experts, start, 672))
              for start in (2752, 3424)]
     mapped = torch.tensor([1, 0], dtype=torch.uint32, device=device)
-    for format in ("bf16", "nvfp4", "fp8"):
-        encoded = [_encode(p, format) for p in parts]
-        expected = _routed_reference([_decode(p, format, 8192) for p in encoded], scale, ids, gamma)
-        data = [p.flip(0).to(device) for p in encoded]
-        table = _rank_regions(data)
-        out = torch.empty_like(expected, device=device)
-        program = compile_ergo_tp_combine_aot(format=format)
-        operands = (ids.to(device=device, dtype=torch.uint32), gamma.to(device), scale.to(device), out)
-        program.launch(table, mapped, *operands, scalars=(2, 2, 2))
-        assert torch.equal(out.cpu(), expected)
-        out.zero_()
-        program.launch(table, mapped, *operands, scalars=(2, 0, 2))
-        assert out.count_nonzero() == 0
-        # Masked expert slots (-1 / 0xFFFFFFFF and >= 256) must be skipped cleanly
-        # without sign-extended out-of-bounds reads into scale.
-        masked_ids = ids.clone()
-        masked_ids[0, 0] = -1
-        masked_ids[1, 7] = 256
-        masked_expected = _routed_reference(
-            [_decode(p, format, 8192) for p in encoded], scale, masked_ids.clamp(0, 255),
-            torch.where((masked_ids >= 0) & (masked_ids < 256), gamma, 0.0),
-        )
-        out.zero_()
-        program.launch(
-            table, mapped, masked_ids.to(device=device, dtype=torch.int32).view(torch.uint32),
-            gamma.to(device), scale.to(device), out, scalars=(2, 2, 2),
-        )
-        assert torch.equal(out.cpu(), masked_expected)
+    encoded = [_encode(p, format) for p in parts]
+    expected = _routed_reference([_decode(p, format, 8192) for p in encoded], scale, ids, gamma,
+                                 rotated=format == "i8r")
+    data = [p.flip(0).to(device) for p in encoded]
+    table = _rank_regions(data)
+    out = torch.empty_like(expected, device=device)
+    program = compile_ergo_tp_combine_aot(format=format)
+    operands = (ids.to(device=device, dtype=torch.uint32), gamma.to(device), scale.to(device), out)
+    program.launch(table, mapped, *operands, scalars=(2, 2, 2))
+    difference = (out.cpu().float() - expected.float()).abs()
+    where = difference.flatten().argmax().item()
+    row, column = divmod(where, 8192)
+    sums = [(sum(_decode(p, format, 8192)[row, route, column].item() for p in encoded),
+             [_decode(p, format, 8192)[row, route, column].item() for p in encoded]) for route in range(ids.shape[1])]
+    assert torch.equal(out.cpu(), expected), (int((difference > 0).sum()), float(difference.max()), row, column,
+        out[row, column].item(), expected[row, column].item(), sums)
+    out.zero_()
+    program.launch(table, mapped, *operands, scalars=(2, 0, 2))
+    assert out.count_nonzero() == 0
+    # Masked expert slots (-1 / 0xFFFFFFFF and >= 256) must be skipped cleanly
+    # without sign-extended out-of-bounds reads into scale.
+    masked_ids = ids.clone()
+    masked_ids[0, 0] = -1
+    masked_ids[1, 7] = 256
+    masked_expected = _routed_reference(
+        [_decode(p, format, 8192) for p in encoded], scale, masked_ids.clamp(0, 255),
+        torch.where((masked_ids >= 0) & (masked_ids < 256), gamma, 0.0), rotated=format == "i8r",
+    )
+    out.zero_()
+    program.launch(
+        table, mapped, masked_ids.to(device=device, dtype=torch.int32).view(torch.uint32),
+        gamma.to(device), scale.to(device), out, scalars=(2, 2, 2),
+    )
+    assert torch.equal(out.cpu(), masked_expected)
 
 
 def test_checkpoint_rms_oracle(checkpoint):
@@ -364,12 +347,13 @@ def test_checkpoint_rms_oracle(checkpoint):
     parts = [_reference(x, local, _weights(read, prefix, experts, start, 672))
              for start in (2752, 3424)]
     scale = read(prefix + "expert_output_norm.scale")
-    for format in ("bf16", "nvfp4", "fp8"):
+    for format in ("bf16", "nvfp4", "fp8", "nvfp4r", "i8", "i8r"):
         wire = [_decode(_encode(p, format), format, 8192) for p in parts]
-        summed = (wire[0] + wire[1]).bfloat16().float()
+        summed = wire[0] + wire[1]
+        summed = (_rotation(summed, inverse=True) if format == "i8r" else summed).bfloat16().float()
         normalized = torch.nn.functional.rms_norm(summed, (8192,), eps=1e-12)
         routed = (((normalized * scale[ids]).bfloat16().float() * gamma[..., None]).sum(1)).bfloat16()
-        canonical = _routed_reference(wire, scale, ids, gamma)
+        canonical = _routed_reference(wire, scale, ids, gamma, rotated=format == "i8r")
         # PyTorch may use a different F32 RMS tree. Compare the BF16 outputs.
         assert canonical.count_nonzero() and torch.isfinite(canonical).all()
         torch.testing.assert_close(canonical, routed, rtol=2**-7, atol=2**-14)

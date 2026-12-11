@@ -695,12 +695,36 @@ QWEN4_MOE_DECODE_TILES: dict[tuple[int, int], tuple] = {
     (2048, 4096): ((16, 1, 4, 16, 32, 10), (32, 2, 2, 32, 32, 10), (64, 2, 2, 64, 64, 6)),
     (1025, 2048): ((16, 1, 4, 16, 32, 10), (32, 2, 2, 32, 32, 10), (64, 2, 2, 64, 64, 6)),
     (2048, 512): ((16, 1, 4, 16, 32, 10), (32, 2, 2, 32, 32, 10), (64, 2, 2, 64, 64, 6)),
+    # Wide in_proj shapes (#552 stage 4): prefill_config's 128 columns launch only N / 128 CTAs
+    # (97 for GDN in_proj on 188 SMs); 16-row tiles of 32 or 64 columns fill the GPU. Rows past 16
+    # keep prefill_config.
+    (12352, 2048): ((16, 1, 2, 16, 32, 6, 128),),  # GDN in_proj: 38.9 -> 36.9 us at 1-8 rows
+    (9856, 2048): ((16, 1, 4, 16, 64, 6, 64),),    # attention in_proj: 32.8 -> 28.7 us
+    (10240, 2048): ((16, 1, 1, 16, 32, 6, 64),),   # PLE key|value: 32.8 -> 30.7 us
 }
 
 
 def qwen4moe_decode_tiles(n: int, k: int) -> tuple:
     """``QWEN4_MOE_DECODE_TILES`` entry for a fixed Qwen4 MoE BF16 projection, else ``()``."""
     return QWEN4_MOE_DECODE_TILES.get((int(n), int(k)), ())
+
+
+# Fixed K partitions (``_qwen4moe_splitk``) for the Qwen4 MoE projections whose decode launches leave
+# most SMs idle: the same contiguous K groups at every row count, folded in increasing part order.
+# Changes the FP32 summation order from the unsplit kernel (fidelity-qualified, #552 stage 2).
+# Parts from back-to-back L2-cold site timing (benchmarks/bench_cuteafd_qwen4moe_splitk.py); the
+# o_proj [2048, 4096] and shared down [2048, 512] sites run slower split and stay unsplit.
+QWEN4_MOE_SPLIT_K: dict[tuple[int, int], int] = {
+    (260, 8192): 16,  # HC down + inject (13.1 -> 5.2 us a call at C1)
+    (256, 8192): 16,  # HC final mixer down
+    (1025, 2048): 4,  # shared expert gate|up|gate (5.9 -> 5.2 us)
+    (256, 2048): 4,   # router (6.5 -> 3.2 us)
+}
+
+
+def qwen4moe_split_k(n: int, k: int) -> int:
+    """``QWEN4_MOE_SPLIT_K`` parts for a Qwen4 MoE BF16 projection, else 1 (unsplit)."""
+    return QWEN4_MOE_SPLIT_K.get((int(n), int(k)), 1)
 
 
 _TORCH_TO_CUTE = {

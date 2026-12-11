@@ -222,13 +222,24 @@ def test_mimo_gqa_bms_contracts_411_vectors_and_fail_closed_cpu() -> None:
         with pytest.raises(ValueError, match="RHT_128"):
             qwen_dense.compile_qwen_dense_full_gqa_aot(QWEN35_9B, max_rows=64, kv_format=rot_fmt)
         with pytest.raises(ValueError, match="RHT_128"):
-            ma.compile_mimo_qkv_post_aot(MIMO_V2_FLASH, kind="full", max_rows=64, kv=rot_fmt)
+            ma.compile_mimo_qkv_post_aot(MIMO_V2_FLASH, kind="swa", max_rows=64, kv=rot_fmt)
         with pytest.raises(ValueError, match="RHT_128"):
-            ma.compile_mimo_attention_aot(MIMO_V2_FLASH, kind="full", route="decode", max_rows=64, kv=rot_fmt)
+            ma.compile_mimo_attention_aot(MIMO_V2_FLASH, kind="swa", route="decode", max_rows=64, kv=rot_fmt)
+        with pytest.raises(ValueError, match="RHT_128"):
+            ma.compile_mimo_producer_aot(MIMO_V2_FLASH, kind="full", max_rows=64, kv=rot_fmt)
         with pytest.raises(ValueError, match="RHT_128"):
             lfm3.compile_qkv_post(kv_heads=4, fmt=rot_fmt, active_pairs=32)
         with pytest.raises(ValueError, match="RHT_128"):
             lfm3.compile_gqa_gated(kv_heads=4, fmt=rot_fmt, max_rows=64)
+    # MiMo permanently refuses i4mr (k_dim=192) and requires exact-row live_rows=False for i8:i4mr.
+    with pytest.raises(ValueError, match="RHT_128"):
+        ma.compile_mimo_qkv_post_aot(MIMO_V2_FLASH, kind="full", max_rows=64, kv="i4mr")
+    with pytest.raises(ValueError, match="RHT_128"):
+        ma.compile_mimo_attention_aot(MIMO_V2_FLASH, kind="full", route="decode", max_rows=64, kv="i4mr")
+    with pytest.raises(ValueError, match="RHT_128"):
+        ma.compile_mimo_qkv_post_aot(MIMO_V2_FLASH, kind="full", max_rows=64, kv="i8:i4mr", live_rows=True)
+    with pytest.raises(ValueError, match="RHT_128"):
+        ma.compile_mimo_attention_aot(MIMO_V2_FLASH, kind="full", route="decode", max_rows=64, kv="i8:i4mr", live_rows=True)
 
     for fmt in BMS_FORMATS:
         with pytest.raises(ValueError, match="page_rows == 64"):

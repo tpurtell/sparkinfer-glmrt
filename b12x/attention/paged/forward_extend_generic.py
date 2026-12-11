@@ -60,6 +60,11 @@ from b12x.attention._shared.kv_int_quant import (
     u8x8_sub_zp_bf16x2x4,
     zp_to_magic_f32,
 )
+from b12x.attention._shared.rht128 import (
+    rht128_lane_multipliers,
+    rht128_warp_forward,
+    rht128_warp_inverse,
+)
 from b12x._lib.intrinsics import (
     get_ptr_as_int64,
     shared_ptr_to_u32,
@@ -82,6 +87,7 @@ from b12x._lib.intrinsics import (
     ld_global_nc_u32,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
+    ld_shared_f32,
     ld_shared_u32,
     ld_shared_v2_u32,
     ld_shared_v4_u32,
@@ -94,12 +100,16 @@ from b12x._lib.intrinsics import (
     ldmatrix_m16n16x1_trans_b8,
     mxfp8_mma_m16n8k32_f32_e4m3,
     pack_f32x2_to_bfloat2,
+    pack_f32x2_to_bfloat2_rn,
     pack_f32x2_to_half2,
     frag_layout_swizzle_16b_to_8b,
     frag_layout_swizzle_16b_to_8b_trans,
+    st_global_u16,
     st_global_v4_u32,
+    st_shared_f32,
     st_shared_u32,
     st_shared_v4_u32,
+    u32_as_f32,
 )
 
 from ._selected_forward_config import SELECTION_WIDTH
@@ -2963,6 +2973,127 @@ def _load_q_permuted_int_decode(
         st_shared_u32(dst_base + ((c8 + Int32(1)) ^ row_swiz) * Int32(16), b)
         st_shared_u32(dst_base + ((c8 + Int32(2)) ^ row_swiz) * Int32(16), c)
         st_shared_u32(dst_base + ((c8 + Int32(3)) ^ row_swiz) * Int32(16), e)
+
+
+@cute.jit
+def _load_q_permuted_int_decode_rht128(
+    mQBytes: cute.Tensor,
+    q_start: Int32,
+    packed_tile_start: Int32,
+    packed_tile_rows: Int32,
+    kv_head_idx: Int32,
+    group_size: Int32,
+    num_q_heads: Int32,
+    q_token_stride_bytes: Int32,
+    q_head_stride_bytes: Int32,
+    q_smem_base_addr: Int32,
+    tidx: Int32,
+    rht_k_signs: cute.Pointer,
+):
+    """Fused read-only D128 BF16 query load + strided32 RHT_128 forward into K1 raw-decode sQ."""
+    warp_id = tidx >> Int32(5)
+    lane = tidx & Int32(31)
+    m_k = cute.make_rmem_tensor((4,), Float32)
+    rht128_lane_multipliers(m_k, Int64(rht_k_signs.toint()), Int32(0), lane, "strided32")
+    q_vals = cute.make_rmem_tensor((4,), Float32)
+    is_even = (lane & Int32(1)) == Int32(0)
+    u = (lane >> Int32(3)) & Int32(1)
+    pair = (lane & Int32(7)) >> Int32(1)
+    for r_iter in cutlass.range_constexpr(4):
+        m = warp_id + Int32(r_iter * 4)
+        for j in cutlass.range_constexpr(4):
+            q_vals[j] = Float32(0.0)
+        if m < packed_tile_rows:
+            packed_q = packed_tile_start + m
+            q_tok = packed_q // group_size
+            q_lane = packed_q - q_tok * group_size
+            q_head = kv_head_idx * group_size + q_lane
+            if q_head < num_q_heads:
+                row_byte = (
+                    (q_start + q_tok).to(Int64) * Int64(q_token_stride_bytes)
+                    + q_head.to(Int64) * Int64(q_head_stride_bytes)
+                )
+                row_ptr = get_ptr_as_int64(mQBytes, row_byte)
+                for j in cutlass.range_constexpr(4):
+                    q_vals[j] = u32_as_f32(
+                        ld_global_nc_u16(row_ptr + Int64(lane + Int32(j * 32)) * Int64(2))
+                        << Uint32(16)
+                    )
+                rht128_warp_forward(q_vals, m_k, lane)
+        row_swiz = m & Int32(7)
+        for j in cutlass.range_constexpr(4):
+            partner = Float32(cute.arch.shuffle_sync_bfly(q_vals[j], offset=1))
+            if is_even:
+                packed = pack_f32x2_to_bfloat2_rn(q_vals[j], partner)
+                tid = (lane >> Int32(4)) + Int32(2 * (j & 1))
+                c_word = Int32((j // 2) * 8) + u * Int32(4) + pair
+                dst_addr = (
+                    q_smem_base_addr
+                    + m * Int32(256)
+                    + tid * Int32(4)
+                    + (c_word ^ row_swiz) * Int32(16)
+                )
+                st_shared_u32(dst_addr, packed)
+
+
+@cute.jit
+def _load_q_permuted_128b_rht128(
+    mQBytes: cute.Tensor,
+    q_start: Int32,
+    packed_tile_start: Int32,
+    packed_tile_rows: Int32,
+    kv_head_idx: Int32,
+    group_size: Int32,
+    num_q_heads: Int32,
+    q_token_stride_bytes: Int32,
+    q_head_stride_bytes: Int32,
+    q_smem_base_addr: Int32,
+    tidx: Int32,
+    rht_k_signs: cute.Pointer,
+    cta_tile_q: cutlass.Constexpr,
+    total_warps: cutlass.Constexpr,
+    upcast_stride_q: cutlass.Constexpr,
+):
+    """Fused read-only D128 BF16 query load + strided32 RHT_128 forward into 128b-permuted sQ."""
+    warp_id = tidx >> Int32(5)
+    lane = tidx & Int32(31)
+    rows_per_warp: cutlass.Constexpr = cta_tile_q // total_warps
+    m_k = cute.make_rmem_tensor((4,), Float32)
+    rht128_lane_multipliers(m_k, Int64(rht_k_signs.toint()), Int32(0), lane, "strided32")
+    q_vals = cute.make_rmem_tensor((4,), Float32)
+    is_even = (lane & Int32(1)) == Int32(0)
+    word_in_chunk = (lane & Int32(7)) >> Int32(1)
+    for r_iter in cutlass.range_constexpr(rows_per_warp):
+        row_idx = warp_id * Int32(rows_per_warp) + Int32(r_iter)
+        for j in cutlass.range_constexpr(4):
+            q_vals[j] = Float32(0.0)
+        if row_idx < packed_tile_rows:
+            packed_q = packed_tile_start + row_idx
+            q_tok = packed_q // group_size
+            q_lane = packed_q - q_tok * group_size
+            q_head = kv_head_idx * group_size + q_lane
+            if q_head < num_q_heads:
+                row_byte = (
+                    (q_start + q_tok).to(Int64) * Int64(q_token_stride_bytes)
+                    + q_head.to(Int64) * Int64(q_head_stride_bytes)
+                )
+                row_ptr = get_ptr_as_int64(mQBytes, row_byte)
+                for j in cutlass.range_constexpr(4):
+                    q_vals[j] = u32_as_f32(
+                        ld_global_nc_u16(row_ptr + Int64(lane + Int32(j * 32)) * Int64(2))
+                        << Uint32(16)
+                    )
+                rht128_warp_forward(q_vals, m_k, lane)
+        for j in cutlass.range_constexpr(4):
+            partner = Float32(cute.arch.shuffle_sync_bfly(q_vals[j], offset=1))
+            if is_even:
+                packed = pack_f32x2_to_bfloat2_rn(q_vals[j], partner)
+                vec_idx = (lane >> Int32(3)) + Int32(j * 4)
+                dst_byte_idx = (
+                    _permuted_offset_128b(row_idx, vec_idx, upcast_stride_q) * Int32(16)
+                    + word_in_chunk * Int32(4)
+                )
+                st_shared_u32(q_smem_base_addr + dst_byte_idx, packed)
 
 
 @dsl_user_op
@@ -6150,6 +6281,183 @@ class PagedForwardKernel:
                         Int32(row_valid),
                     )
 
+    @cute.jit
+    def _rht_v_inverse_epilogue(
+        self,
+        rht_v_signs: cute.Pointer,
+        sSyncO: cute.Tensor,
+        sSyncMD: cute.Tensor,
+        sQ: cute.Tensor,
+        o_frag: cute.Tensor,
+        m_frag: cute.Tensor,
+        d_frag: cute.Tensor,
+        row_local_idx: cute.Tensor,
+        q_head_idx_frag: cute.Tensor,
+        q_row_idx_frag: cute.Tensor,
+        row_valid: cute.Tensor,
+        mO: cute.Tensor,
+        mOFlat: cute.Tensor,
+        mLSE: cute.Tensor,
+        q_start: Int32,
+        packed_tile_start: Int32,
+        packed_tile_rows: Int32,
+        kv_head_idx: Int32,
+        group_size: Int32,
+        lane: Int32,
+        lane_group: Int32,
+        lane_pair_base: Int32,
+        warp_q_idx: Int32,
+        warp_kv_idx: Int32,
+        warp_row_base: Int32,
+        valid_work,
+        store_enabled,
+        num_mma_q: cutlass.Constexpr,
+        num_mma_d_vo: cutlass.Constexpr,
+    ):
+        """Fused FP32 inverse RHT_128 (strided32) before single RN BF16 mO store (0 extra scratch/SMEM)."""
+        mO_base_ptr = get_ptr_as_int64(mOFlat, Int64(0))
+        m_v = cute.make_rmem_tensor((4,), Float32)
+        rht128_lane_multipliers(m_v, Int64(rht_v_signs.toint()), Int32(0), lane, "strided32")
+        out_vals = cute.make_rmem_tensor((4,), Float32)
+        if const_expr(self.traits.num_warps_kv > 1):
+            warp_linear = warp_kv_idx * Int32(self.traits.num_warps_q) + warp_q_idx
+            merge_scale = cute.make_rmem_tensor(
+                cute.make_layout((self.traits.num_warps_kv,), stride=(1,)),
+                Float32,
+            )
+            for r_iter in cutlass.range_constexpr(
+                (self.traits.cta_tile_q + self.total_warps - 1) // self.total_warps
+            ):
+                r_packed = warp_linear + Int32(r_iter * self.total_warps)
+                if valid_work and r_packed < packed_tile_rows:
+                    packed_q_idx = packed_tile_start + r_packed
+                    token_local = packed_q_idx // group_size
+                    q_group_lane = packed_q_idx - token_local * group_size
+                    q_head_idx = kv_head_idx * group_size + q_group_lane
+                    q_row_idx = q_start + token_local
+                    merged_m = Float32(-Float32.inf)
+                    merged_d = Float32(1.0)
+                    inv_d = Float32(0.0)
+                    merge_scale.fill(0.0)
+                    for kv_warp in cutlass.range_constexpr(self.traits.num_warps_kv):
+                        part_m = sSyncMD[kv_warp, r_packed, 0]
+                        part_d = sSyncMD[kv_warp, r_packed, 1]
+                        if merged_m == -Float32.inf:
+                            merged_m = part_m
+                            merged_d = part_d
+                        elif part_m != -Float32.inf:
+                            new_m = attention_ops.fmax(merged_m, part_m)
+                            merged_d = Float32(
+                                merged_d * _exp2_approx_ftz_f32(merged_m - new_m)
+                                + part_d * _exp2_approx_ftz_f32(part_m - new_m)
+                            )
+                            merged_m = new_m
+                    if merged_m != -Float32.inf:
+                        inv_d = cute.arch.rcp_approx(merged_d)
+                        for kv_warp in cutlass.range_constexpr(self.traits.num_warps_kv):
+                            part_m = sSyncMD[kv_warp, r_packed, 0]
+                            merge_scale[kv_warp] = (
+                                Float32(0.0)
+                                if part_m == -Float32.inf
+                                else _exp2_approx_ftz_f32(part_m - merged_m)
+                            )
+                    if lane == Int32(0):
+                        row_lse = (
+                            Float32(-Float32.inf)
+                            if merged_m == -Float32.inf
+                            else Float32(merged_m + cute.math.log2(merged_d, fastmath=True))
+                        )
+                        mLSE[q_head_idx, q_row_idx] = row_lse
+                    for j in cutlass.range_constexpr(4):
+                        dim = lane + Int32(32 * j)
+                        val = Float32(0.0)
+                        if merged_m != -Float32.inf:
+                            acc = Float32(0.0)
+                            for kv_warp in cutlass.range_constexpr(self.traits.num_warps_kv):
+                                acc += sSyncO[kv_warp, r_packed, dim] * merge_scale[kv_warp]
+                            val = acc * inv_d
+                        out_vals[j] = val
+                    rht128_warp_inverse(out_vals, m_v, lane)
+                    out_row_ptr = mO_base_ptr + (
+                        Int64(q_row_idx) * Int64(mO.shape[1]) + Int64(q_head_idx)
+                    ) * Int64(256)
+                    for j in cutlass.range_constexpr(4):
+                        st_global_u16(
+                            out_row_ptr + Int64(lane + Int32(32 * j)) * Int64(2),
+                            pack_f32x2_to_bfloat2_rn(out_vals[j], Float32(0.0)),
+                        )
+        else:
+            # All warps must finish reading sQ before reusing it for per-warp FP32 transpose.
+            cute.arch.sync_threads()
+            s_out_warp_base = shared_ptr_to_u32(sQ.iterator) + warp_q_idx * Int32(8 * 128 * 4)
+            for mma_q in cutlass.range_constexpr(num_mma_q):
+                for row_slot in cutlass.range_constexpr(2):
+                    q_head_idx = q_head_idx_frag[mma_q, row_slot]
+                    q_row_idx = q_row_idx_frag[mma_q, row_slot]
+                    valid_row_store = row_valid[mma_q, row_slot] != 0
+                    merged_m = Float32(-Float32.inf)
+                    merged_d = Float32(1.0)
+                    inv_d = Float32(0.0)
+                    if store_enabled and valid_row_store:
+                        merged_m = m_frag[mma_q, row_slot]
+                        merged_d = d_frag[mma_q, row_slot]
+                        if merged_m != -Float32.inf:
+                            inv_d = cute.arch.rcp_approx(merged_d)
+                    row_smem_base = s_out_warp_base + lane_group * Int32(128 * 4)
+                    for mma_d in cutlass.range_constexpr(num_mma_d_vo):
+                        dim_low = mma_d * 16 + lane_pair_base
+                        dim_high = dim_low + 8
+                        reg_base = row_slot * 2
+                        out_low0 = Float32(0.0)
+                        out_low1 = Float32(0.0)
+                        out_high0 = Float32(0.0)
+                        out_high1 = Float32(0.0)
+                        if (
+                            store_enabled
+                            and valid_row_store
+                            and merged_m != -Float32.inf
+                        ):
+                            out_low0 = o_frag[mma_q, mma_d, reg_base + 0] * inv_d
+                            out_low1 = o_frag[mma_q, mma_d, reg_base + 1] * inv_d
+                            out_high0 = o_frag[mma_q, mma_d, reg_base + 4] * inv_d
+                            out_high1 = o_frag[mma_q, mma_d, reg_base + 5] * inv_d
+                        if store_enabled and valid_row_store:
+                            st_shared_f32(row_smem_base + (dim_low + 0) * Int32(4), out_low0)
+                            st_shared_f32(row_smem_base + (dim_low + 1) * Int32(4), out_low1)
+                            st_shared_f32(row_smem_base + (dim_high + 0) * Int32(4), out_high0)
+                            st_shared_f32(row_smem_base + (dim_high + 1) * Int32(4), out_high1)
+                    if store_enabled and valid_row_store and lane_pair_base == 0:
+                        row_lse = (
+                            Float32(-Float32.inf)
+                            if merged_m == -Float32.inf
+                            else Float32(merged_m + cute.math.log2(merged_d, fastmath=True))
+                        )
+                        mLSE[q_head_idx, q_row_idx] = row_lse
+                    cute.arch.sync_warp()
+                    for r_in_slot in cutlass.range_constexpr(8):
+                        r_packed = warp_row_base + Int32(mma_q * 16 + row_slot * 8 + r_in_slot)
+                        if valid_work and r_packed < packed_tile_rows:
+                            r_smem = s_out_warp_base + Int32(r_in_slot * 128 * 4)
+                            for j in cutlass.range_constexpr(4):
+                                out_vals[j] = ld_shared_f32(
+                                    r_smem + (lane + Int32(32 * j)) * Int32(4)
+                                )
+                            rht128_warp_inverse(out_vals, m_v, lane)
+                            packed_q_idx = packed_tile_start + r_packed
+                            token_local = packed_q_idx // group_size
+                            q_group_lane = packed_q_idx - token_local * group_size
+                            q_head_idx_r = kv_head_idx * group_size + q_group_lane
+                            q_row_idx_r = q_start + token_local
+                            out_row_ptr = mO_base_ptr + (
+                                Int64(q_row_idx_r) * Int64(mO.shape[1]) + Int64(q_head_idx_r)
+                            ) * Int64(256)
+                            for j in cutlass.range_constexpr(4):
+                                st_global_u16(
+                                    out_row_ptr + Int64(lane + Int32(32 * j)) * Int64(2),
+                                    pack_f32x2_to_bfloat2_rn(out_vals[j], Float32(0.0)),
+                                )
+                    cute.arch.sync_warp()
+
     @staticmethod
     def can_implement(
         dtype_q: Type[cutlass.Numeric],
@@ -6206,6 +6514,8 @@ class PagedForwardKernel:
         mKTmaDescPtrs: cute.Tensor,
         mVTmaDescPtrs: cute.Tensor,
         stream: cuda.CUstream,
+        rht_k_signs: cute.Pointer | None = None,
+        rht_v_signs: cute.Pointer | None = None,
     ):
         if const_expr(len(mQ.shape) != 3):
             raise ValueError("mQ must have shape (total_q, q_heads, head_dim)")
@@ -6362,37 +6672,98 @@ class PagedForwardKernel:
                     internal_type=self.kv_tma_internal_type,
                 )
 
-        compiled_kernel = self.kernel(
-            mQ,
-            mKCache,
-            mVCache,
-            tma_tensor_K,
-            tma_tensor_V,
-            mPageTable,
-            mCacheSeqlens,
-            mCuSeqlensQ,
-            mRequestIndices,
-            mQoTileIndices,
-            mKvTileIndices,
-            mOIndptr,
-            mKvChunkSizePtr,
-            mKvWindowStartTokens,
-            mBlockValidMask,
-            mQ2KIndices,
-            mMSAUnionBlocks,
-            mMSAUnionMasks,
-            mMSAUnionCounts,
-            mAttentionSinkBias,
-            mRelativeAttentionBias,
-            mO,
-            mLSE,
-            mKDescale,
-            mVDescale,
-            mKTmaDescPtrs,
-            mVTmaDescPtrs,
-            tma_atom_K,
-            tma_atom_V,
-        )
+        if const_expr(rht_k_signs is not None or rht_v_signs is not None):
+            if const_expr(
+                self.int_plane_layouts is None
+                or self.traits.head_dim_qk != 128
+                or self.traits.head_dim_vo != 128
+                or self.dtype_q != cutlass.BFloat16
+                or self.dtype_o != cutlass.BFloat16
+                or self.split_kv
+                or self.use_kv_repack_fp16
+                or self.traits.cta_tile_q % self.total_warps != 0
+            ):
+                raise ValueError(
+                    "PagedForwardKernel RHT_128 requires D128 BF16 non-split integer BMS traits"
+                )
+            if const_expr(rht_k_signs is not None and not self.int_k_is_bms):
+                raise ValueError("PagedForwardKernel rht_k_signs requires BMS keys")
+            if const_expr(rht_v_signs is not None and not self.int_v_is_bms):
+                raise ValueError("PagedForwardKernel rht_v_signs requires BMS values")
+            if const_expr(
+                rht_v_signs is not None
+                and self.traits.num_warps_kv == 1
+                and self.traits.cta_tile_q * self.traits.head_dim_qk * 2
+                < self.traits.num_warps_q * 8 * 128 * 4
+            ):
+                raise ValueError(
+                    "PagedForwardKernel RHT_128 extend epilogue requires sQ >= num_warps_q * 4096 B"
+                )
+            compiled_kernel = self.kernel(
+                mQ,
+                mKCache,
+                mVCache,
+                tma_tensor_K,
+                tma_tensor_V,
+                mPageTable,
+                mCacheSeqlens,
+                mCuSeqlensQ,
+                mRequestIndices,
+                mQoTileIndices,
+                mKvTileIndices,
+                mOIndptr,
+                mKvChunkSizePtr,
+                mKvWindowStartTokens,
+                mBlockValidMask,
+                mQ2KIndices,
+                mMSAUnionBlocks,
+                mMSAUnionMasks,
+                mMSAUnionCounts,
+                mAttentionSinkBias,
+                mRelativeAttentionBias,
+                mO,
+                mLSE,
+                mKDescale,
+                mVDescale,
+                mKTmaDescPtrs,
+                mVTmaDescPtrs,
+                tma_atom_K,
+                tma_atom_V,
+                rht_k_signs=rht_k_signs,
+                rht_v_signs=rht_v_signs,
+            )
+        else:
+            compiled_kernel = self.kernel(
+                mQ,
+                mKCache,
+                mVCache,
+                tma_tensor_K,
+                tma_tensor_V,
+                mPageTable,
+                mCacheSeqlens,
+                mCuSeqlensQ,
+                mRequestIndices,
+                mQoTileIndices,
+                mKvTileIndices,
+                mOIndptr,
+                mKvChunkSizePtr,
+                mKvWindowStartTokens,
+                mBlockValidMask,
+                mQ2KIndices,
+                mMSAUnionBlocks,
+                mMSAUnionMasks,
+                mMSAUnionCounts,
+                mAttentionSinkBias,
+                mRelativeAttentionBias,
+                mO,
+                mLSE,
+                mKDescale,
+                mVDescale,
+                mKTmaDescPtrs,
+                mVTmaDescPtrs,
+                tma_atom_K,
+                tma_atom_V,
+            )
         compiled_kernel.launch(
             grid=(mBlockValidMask.shape[0], mKCache.shape[2], 1),
             block=[32, self.traits.num_warps_q, self.traits.num_warps_kv],
@@ -6431,6 +6802,8 @@ class PagedForwardKernel:
         mVTmaDescPtrs: cute.Tensor,
         tma_atom_K: cute.CopyAtom | None,
         tma_atom_V: cute.CopyAtom | None,
+        rht_k_signs: cute.Pointer | None = None,
+        rht_v_signs: cute.Pointer | None = None,
     ):
         lane, warp_q_idx, warp_kv_idx = cute.arch.thread_idx()
         work_idx, kv_head_idx, _ = cute.arch.block_idx()
@@ -7326,17 +7699,21 @@ class PagedForwardKernel:
                 cute.make_layout((1, 1, 2), stride=(2, 2, 1)),
             )
         merged_store_v128 = const_expr(
-            self.traits.num_warps_kv > 1 and self.dtype_o == cutlass.BFloat16
+            self.traits.num_warps_kv > 1
+            and self.dtype_o == cutlass.BFloat16
+            and rht_v_signs is None
         )
         split_store_v128 = const_expr(
             self.split_kv
             and self.traits.num_warps_kv == 1
             and self.dtype_o == cutlass.BFloat16
+            and rht_v_signs is None
         )
         final_store_v128 = const_expr(
             not self.split_kv
             and self.traits.num_warps_kv == 1
             and self.dtype_o == cutlass.BFloat16
+            and rht_v_signs is None
         )
         sOStage = cute.make_tensor(
             sQ.iterator,
@@ -7355,7 +7732,38 @@ class PagedForwardKernel:
         tc_upcast_stride_vo = self.traits.head_dim_vo // tc_upcast_elems_vo
         tc_upcast_stride_plane = self.kv_tma_plane_head_dim // tc_upcast_elems_plane
         if const_expr(self.use_int_raw_decode):
-            _load_q_permuted_int_decode(
+            if const_expr(rht_k_signs is not None):
+                _load_q_permuted_int_decode_rht128(
+                    mQBytes,
+                    q_start,
+                    packed_tile_start,
+                    packed_tile_rows,
+                    kv_head_idx,
+                    group_size,
+                    mQ.shape[1],
+                    q_token_stride_bytes,
+                    q_head_stride_bytes,
+                    shared_ptr_to_u32(sQ.iterator),
+                    tidx,
+                    rht_k_signs,
+                )
+            else:
+                _load_q_permuted_int_decode(
+                    mQBytes,
+                    q_start,
+                    packed_tile_start,
+                    packed_tile_rows,
+                    kv_head_idx,
+                    group_size,
+                    mQ.shape[1],
+                    q_token_stride_bytes,
+                    q_head_stride_bytes,
+                    shared_ptr_to_u32(sQ.iterator),
+                    tidx,
+                )
+            cute.arch.sync_threads()
+        elif const_expr(rht_k_signs is not None):
+            _load_q_permuted_128b_rht128(
                 mQBytes,
                 q_start,
                 packed_tile_start,
@@ -7367,6 +7775,10 @@ class PagedForwardKernel:
                 q_head_stride_bytes,
                 shared_ptr_to_u32(sQ.iterator),
                 tidx,
+                rht_k_signs,
+                self.traits.cta_tile_q,
+                self.total_warps,
+                self.traits.upcast_stride_q,
             )
             cute.arch.sync_threads()
         elif const_expr(self.traits.num_warps_kv > 1):
@@ -9687,7 +10099,39 @@ class PagedForwardKernel:
         partial_row_idx = Int32(0)
         dim_low = Int32(0)
         dim_high = Int32(0)
-        if const_expr(self.traits.num_warps_kv > 1):
+        if const_expr(rht_v_signs is not None):
+            self._rht_v_inverse_epilogue(
+                rht_v_signs,
+                sSyncO,
+                sSyncMD,
+                sQ,
+                o_frag,
+                m_frag,
+                d_frag,
+                row_local_idx,
+                q_head_idx_frag,
+                q_row_idx_frag,
+                row_valid,
+                mO,
+                mOFlat,
+                mLSE,
+                q_start,
+                packed_tile_start,
+                packed_tile_rows,
+                kv_head_idx,
+                group_size,
+                lane,
+                lane_group,
+                lane_pair_base,
+                warp_q_idx,
+                warp_kv_idx,
+                warp_row_base,
+                valid_work,
+                store_enabled,
+                num_mma_q,
+                num_mma_d_vo,
+            )
+        elif const_expr(self.traits.num_warps_kv > 1):
             split_epilogue_sync_stage = const_expr(
                 (
                     self.int_plane_layouts is not None

@@ -335,9 +335,28 @@ class _Experts:
                 arow1 = Int32(pair_row[arow1])
         kdim: cutlass.Constexpr = self.width if fc2 else HIDDEN
         outdim: cutlass.Constexpr = HIDDEN if fc2 else 2 * self.width
+        blocks: cutlass.Constexpr = kdim // GROUP
+        # Software pipeline over K128 blocks: pass j loads block j's operands (weights from DRAM,
+        # activation words, the three scales) into registers, then runs block j - 1's MMAs on the
+        # operands the previous pass loaded, so a warp keeps two blocks of loads in flight instead
+        # of paying one memory round trip per block. Same operands, MMAs and accumulation order:
+        # bitwise identical. The extra last pass re-reads the last block (a cache hit).
+        nxt_w = cute.make_rmem_tensor(cute.make_layout(8), Uint32)
+        nxt_a = cute.make_rmem_tensor(cute.make_layout(16), Uint32)
+        nxt_s = cute.make_rmem_tensor(cute.make_layout(3), Float32)
+        cur_w = cute.make_rmem_tensor(cute.make_layout(8), Uint32)
+        cur_a = cute.make_rmem_tensor(cute.make_layout(16), Uint32)
+        cur_s = cute.make_rmem_tensor(cute.make_layout(3), Float32)
         accum = cute.make_rmem_tensor(cute.make_layout(4), Float32)
         accum.fill(Float32(0))
-        for block_k in cutlass.range(kdim // GROUP, unroll=1):
+        for j in cutlass.range(blocks + 1, unroll=1):
+            for i in cutlass.range_constexpr(8):
+                cur_w[i] = nxt_w[i]
+            for i in cutlass.range_constexpr(16):
+                cur_a[i] = nxt_a[i]
+            for i in cutlass.range_constexpr(3):
+                cur_s[i] = nxt_s[i]
+            block_k = cutlass.min(Int32(j), Int32(blocks - 1))
             as0, as1 = Float32(0), Float32(0)
             if g < live:
                 as0 = Float32(scales_a[Int64(arow0) * Int64(kdim // GROUP) + Int64(block_k)])
@@ -352,8 +371,7 @@ class _Experts:
                 ws = Float32(
                     scale_base[(first + Int64(n0 // GROUP)) * Int64(HIDDEN // GROUP) + Int64(block_k)]
                 )
-            part = cute.make_rmem_tensor(cute.make_layout(4), Float32)
-            part.fill(Float32(0))
+            nxt_s[0], nxt_s[1], nxt_s[2] = as0, as1, ws
             for step in cutlass.range_constexpr(GROUP // 32):
                 kk = Int32(step * 32) + k4
                 ai = (Int32(block_k) * Int32(GROUP) + kk) // Int32(4)
@@ -364,15 +382,23 @@ class _Experts:
                 if g + Int32(8) < live:
                     ap = Int64(arow1) * Int64(kdim // 4) + Int64(ai)
                     a1, a3 = Uint32(a[ap]), Uint32(a[ap + Int64(4)])
+                nxt_a[4 * step], nxt_a[4 * step + 1] = a0, a1
+                nxt_a[4 * step + 2], nxt_a[4 * step + 3] = a2, a3
                 bp = weight_base + wrow + Int64(kk)
-                b0 = ld_global_nc_u32(bp)
-                b1 = ld_global_nc_u32(bp + Int64(16))
-                part[0], part[1], part[2], part[3] = mma_m16n8k32_f32_e4m3(
-                    part[0], part[1], part[2], part[3], a0, a1, a2, a3, b0, b1
-                )
-            for i in cutlass.range_constexpr(4):
-                ascale = as0 if cutlass.const_expr(i < 2) else as1
-                accum[i] = accum[i] + (part[i] * ascale) * ws
+                nxt_w[2 * step] = ld_global_nc_u32(bp)
+                nxt_w[2 * step + 1] = ld_global_nc_u32(bp + Int64(16))
+            if j > Int32(0):
+                part = cute.make_rmem_tensor(cute.make_layout(4), Float32)
+                part.fill(Float32(0))
+                for step in cutlass.range_constexpr(GROUP // 32):
+                    part[0], part[1], part[2], part[3] = mma_m16n8k32_f32_e4m3(
+                        part[0], part[1], part[2], part[3],
+                        cur_a[4 * step], cur_a[4 * step + 1], cur_a[4 * step + 2], cur_a[4 * step + 3],
+                        cur_w[2 * step], cur_w[2 * step + 1],
+                    )
+                for i in cutlass.range_constexpr(4):
+                    ascale = cur_s[0] if cutlass.const_expr(i < 2) else cur_s[1]
+                    accum[i] = accum[i] + (part[i] * ascale) * cur_s[2]
         col = out_n + (lane % Int32(4)) * Int32(2)
         for hi in cutlass.range_constexpr(2):
             if g + Int32(8 * hi) < live:

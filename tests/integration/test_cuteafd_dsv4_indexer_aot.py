@@ -101,7 +101,12 @@ def _assert_same_selection(actual, expected, lengths, topk):
 @pytest.mark.parametrize("family", ["dsv4", "glm", "glmf"])
 def test_export_geometry_declares_cooperative_minimum_sms(monkeypatch, route, cooperative, ctas, minimum, family):
     from b12x.integration.cuteafd import dsv4_indexer, glm_indexer, GLM53_FLASH
+    if route == "paged_fused":
+        monkeypatch.setenv("B12X_DSA_TOPK_DETERMINISTIC", "0")
+    else:
+        monkeypatch.delenv("B12X_DSA_TOPK_DETERMINISTIC", raising=False)
     launch = SimpleNamespace(topk=512, route=route, supertile=4096, runtime_sm_count=route == "paged_fused",
+                             deterministic=(route != "paged_fused"),
                              layout=SimpleNamespace(nbytes=64, fused_ctas_per_group=ctas),
                              fused=SimpleNamespace(coop_merge_possible=cooperative), key=lambda: ())
     monkeypatch.setattr(dsv4_indexer, "_TopK", lambda *_, **__: launch)
@@ -122,27 +127,43 @@ def test_export_geometry_declares_cooperative_minimum_sms(monkeypatch, route, co
 
 @pytest.fixture(scope="module")
 def programs():
+    import os
     require_b12x()
     from b12x.integration.cuteafd import FLASH, PRO, exportable_compilation
     from b12x.integration.cuteafd.dsv4_indexer import compile_dsv4_index_topk_aot as build
 
     with exportable_compilation():
-        return {
+        built = {
             "prefill": build(FLASH, max_rows=512, max_pages=40, mode="prefill"),
             "prefill_chunks": build(FLASH, max_rows=64, max_pages=1100, mode="prefill"),
-            "decode_fused": build(FLASH, max_rows=16, max_pages=300, mode="decode"),
+            "decode_small": build(FLASH, max_rows=16, max_pages=300, mode="decode"),
             "decode_tiled": build(FLASH, max_rows=48, max_pages=300, mode="decode"),
             "pro_prefill": build(PRO, max_rows=256, max_pages=40, mode="prefill"),
             "pro_decode": build(PRO, max_rows=4, max_pages=300, mode="decode"),
         }
+        prev = os.environ.get("B12X_DSA_TOPK_DETERMINISTIC")
+        os.environ["B12X_DSA_TOPK_DETERMINISTIC"] = "0"
+        try:
+            built["decode_fused"] = build(FLASH, max_rows=16, max_pages=300, mode="decode")
+        finally:
+            if prev is None:
+                os.environ.pop("B12X_DSA_TOPK_DETERMINISTIC", None)
+            else:
+                os.environ["B12X_DSA_TOPK_DETERMINISTIC"] = prev
+        return built
 
 
 def test_routes_match_the_prepared_plan(programs):
     assert programs["prefill"].geometry["route"] == "packed_contiguous"
     assert programs["prefill_chunks"].geometry["supertile_tokens"] < 1100 * 64
-    assert programs["decode_fused"].geometry["route"] == "paged_fused"
+    # Deterministic default refuses arrival-order paged_fused even for max_rows <= 16.
+    assert programs["decode_small"].geometry["route"] == "paged_tiled"
+    assert programs["decode_small"].geometry["runtime_sm_count"] is True
     assert programs["decode_tiled"].geometry["route"] == "paged_tiled"
-    assert programs["pro_decode"].geometry["route"] == "paged_fused"
+    assert programs["pro_decode"].geometry["route"] == "paged_tiled"
+    assert programs["pro_decode"].geometry["runtime_sm_count"] is True
+    # Explicit B12X_DSA_TOPK_DETERMINISTIC=0 A/B build still resolves paged_fused.
+    assert programs["decode_fused"].geometry["route"] == "paged_fused"
 
 
 @pytest.fixture(scope="module")
@@ -196,8 +217,9 @@ def _decode_case(pool, rows, width, seed, *, high=False, stride=None):
 
 
 @pytest.mark.parametrize(("key", "rows", "width", "high", "stride"), [
-    ("decode_fused", 1, 300, False, None), ("decode_fused", 5, 120, True, 301),
-    ("decode_fused", 16, 300, False, None),
+    ("decode_small", 1, 300, False, None), ("decode_small", 5, 120, True, 301),
+    ("decode_small", 16, 300, False, None),
+    ("decode_fused", 1, 300, False, None), ("decode_fused", 16, 300, False, None),
     ("decode_tiled", 17, 300, False, None), ("decode_tiled", 48, 77, True, 128),
     ("decode_tiled", 3, 300, False, None),
     ("pro_decode", 4, 300, False, None),
@@ -280,7 +302,7 @@ def test_fused_decode_replays_in_cuda_graph(programs, pool):
         assert torch.equal(_sorted(output), _sorted(eager))
 
 
-@pytest.mark.parametrize("key", ["prefill", "decode_fused", "decode_tiled"])
+@pytest.mark.parametrize("key", ["prefill", "decode_small", "decode_fused", "decode_tiled"])
 def test_export_to_c_signature(programs, key, tmp_path):
     info = check_export(programs[key], tmp_path, f"dsv4_index_topk_{key}")
     assert info["argument_count"] == len(programs[key].operands) + len(programs[key].scalars) + 1

@@ -499,18 +499,60 @@ def _bms_geometry_dict(
     }
 
 
+def _validate_count(count: object, *, name: str = "count") -> int:
+    if isinstance(count, bool) or not isinstance(count, int):
+        raise ValueError(f"{name} must be an int, got {count!r}")
+    if count < 0:
+        raise ValueError(f"{name} must be non-negative, got {count}")
+    return count
+
+
+def _validate_optional_staging_slot_stride(
+    staging_slot_stride: object,
+    *,
+    min_stride: int,
+    name: str = "staging_slot_stride",
+) -> int:
+    """Validate optional persistent staging stride (0 disabled, or multiple of 8 >= min_stride)."""
+    if isinstance(staging_slot_stride, bool) or not isinstance(staging_slot_stride, int):
+        raise ValueError(f"{name} must be an int, got {staging_slot_stride!r}")
+    if staging_slot_stride == 0:
+        return validate_staging_slot_stride(staging_slot_stride, name=name)
+    return validate_staging_slot_stride(staging_slot_stride, min_stride=min_stride, name=name)
+
+
 def _make_staging_seal_scalar_validator(min_stride: int):
     def _validate(scalars: Sequence[object]) -> None:
-        staging_slot_stride, num_pages, _ = scalars
-        validate_staging_slot_stride(staging_slot_stride, min_stride=min_stride)
+        staging_slot_stride, num_pages, count = scalars
+        c = _validate_count(count, name="count")
+        if (
+            c == 0
+            and isinstance(staging_slot_stride, int)
+            and not isinstance(staging_slot_stride, bool)
+            and staging_slot_stride == 0
+        ):
+            validate_staging_slot_stride(staging_slot_stride)
+        else:
+            validate_staging_slot_stride(staging_slot_stride, min_stride=min_stride)
+        validate_num_pages(num_pages)
+
+    return _validate
+
+
+def _make_open_pack_scalar_validator(min_stride: int):
+    def _validate(scalars: Sequence[object]) -> None:
+        staging_slot_stride, num_pages, rows = scalars
+        _validate_count(rows, name="rows")
+        _validate_optional_staging_slot_stride(staging_slot_stride, min_stride=min_stride)
         validate_num_pages(num_pages)
 
     return _validate
 
 
 def _validate_direct_seal_scalars(scalars: Sequence[object]) -> None:
-    num_pages, _ = scalars
+    num_pages, count = scalars
     validate_num_pages(num_pages)
+    _validate_count(count, name="count")
 
 
 def compile_gqa_bms_seal_aot(
@@ -532,9 +574,9 @@ def compile_gqa_bms_seal_aot(
         kv_cache             u8    [pages,page_stride_bytes]   inout
         source_slots         i32   [count]                     in  (<0 skips)
         page_ids             i32   [count]                     in  (<0 or >=num_pages skips)
-        staging_slot_stride  int64 BF16 elements between source slots (non-negative multiple of 8)
+        staging_slot_stride  int64 BF16 elements between source slots (multiple of 8 >= 64*C when count > 0; 0 allowed only when count == 0)
         num_pages            int64 page capacity of kv_cache (bounds check: 0 <= page_id < num_pages)
-        count                int32 runtime number of pages to seal (0 is a safe no-op)
+        count                int32 runtime number of pages to seal (>=0; 0 is a safe no-op)
     """
     layout, page_layout, _, channels, geo_fmt = _resolve_gqa_bms_layout(
         kv_heads=kv_heads,
@@ -560,7 +602,8 @@ def compile_gqa_bms_seal_aot(
             Scalar(
                 "staging_slot_stride",
                 "int64",
-                f"BF16 elements between source slots (multiple of 8, >= {KV_BMS_SEAL_ROWS * channels})",
+                f"BF16 elements between source slots (multiple of 8 >= {KV_BMS_SEAL_ROWS * channels} "
+                "when count > 0; 0 allowed only when count == 0)",
             ),
             Scalar("num_pages", "int64", "kv_cache pool page count (bounds check: page_id < num_pages)"),
             Scalar("count"),
@@ -724,6 +767,20 @@ def compile_gqa_bms_open_pack_aot(
     non-negative ``staging_slots[row]`` must map to the same 64-token physical page
     (``physical_slots[row] // 64``). The runtime must split any page-crossing chunk at the 64-token
     boundary and seal the completed page before reusing that staging slot for the next page.
+    Rows with ``staging_slots[row] < 0`` write their K1 open record (and zero headers on
+    ``in_page == 0``) while skipping ``staging`` with zero dereference.
+
+    ABI::
+
+        k                    bf16  [rows,kv_heads,k_dim]       in
+        v                    bf16  [rows,kv_heads,v_dim]       in  (omitted when v_dim == 0)
+        kv_cache             u8    [pages,page_stride_bytes]   inout
+        staging              bf16  [staging_slots,64,C]        inout (ignored when staging_slots[row] < 0)
+        physical_slots       i64   [rows]                      in  (<0 or >=num_pages*64 skips)
+        staging_slots        i32   [rows]                      in  (<0 skips staging)
+        staging_slot_stride  int64 BF16 elements between staging slots (0 when staging disabled with staging_slots < 0, or multiple of 8 >= 64*C)
+        num_pages            int64 page capacity of kv_cache (bounds check: 0 <= slot < num_pages * 64)
+        rows                 int32 runtime row count (>=0; 0 is a safe no-op)
     """
     layout, page_layout, _, channels, _ = _resolve_gqa_bms_layout(
         kv_heads=kv_heads, head_dim=head_dim, k_dim=k_dim, v_dim=v_dim, kv_format=kv_format
@@ -758,7 +815,8 @@ def compile_gqa_bms_open_pack_aot(
             Scalar(
                 "staging_slot_stride",
                 "int64",
-                "BF16 elements between staging slots (non-negative multiple of 8)",
+                f"BF16 elements between staging slots (0 when staging disabled with staging_slots < 0, "
+                f"or multiple of 8 >= {KV_BMS_SEAL_ROWS * channels})",
             ),
             Scalar("num_pages", "int64", "kv_cache pool page count (bounds check: slot < num_pages * 64)"),
             Scalar("rows"),
@@ -773,5 +831,5 @@ def compile_gqa_bms_open_pack_aot(
             layout.v_fmt,
         ),
         geometry=_bms_geometry_dict(layout, page_layout, channels, kv_format, "open_pack"),
-        validate_scalars=_validate_staging_seal_scalars,
+        validate_scalars=_make_open_pack_scalar_validator(KV_BMS_SEAL_ROWS * channels),
     )

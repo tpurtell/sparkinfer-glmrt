@@ -5,29 +5,92 @@ only when a worker selects per-route partial replies.
 """
 from __future__ import annotations
 
+import math
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
+from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32, const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from b12x._lib.intrinsics import (cvt_f32_to_e4m3, cvt_e4m3_to_f32_via_f16,
-                                 div_rn_f32)
+from b12x._lib.intrinsics import (
+    cvt_e4m3_to_f32_via_f16,
+    cvt_f32_to_e4m3,
+    div_rn_f32,
+    ld_global_nc_v4_u32,
+    ld_shared_v4_u32,
+    pack_f32x2_to_bfloat2_rn,
+    shared_ptr_to_u32,
+    st_global_v4_u32,
+    st_shared_u8,
+    st_shared_u16,
+    st_shared_u32,
+    st_shared_v2_u32,
+    u32_as_f32,
+)
+from b12x.attention._shared.kv_int_quant import (compute_asym_scale_zp, fmax_f32, fmin_f32,
+                                                 quantize_value_u_asym, sanitize_f32_for_kv_quant)
+from b12x.attention._shared.rht128 import rht128_hash_multipliers, rht128_warp_forward
 from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
 from b12x.integration.cuteafd.pointwise import _view
 from .kernel import W4A16TopKSumKernel
 
 
-FORMATS = ("bf16", "nvfp4", "fp8")
+FORMATS = ("bf16", "nvfp4", "fp8", "nvfp4r", "i8", "i8r")
+
+# "nvfp4r": the row-scaled NVFP4 record, for partials that are normalized after
+# the reply (per-expert RMS norm), where a row may be arbitrarily small.
+#
+#   [width/2]   E2M1 values, two per byte, low nibble first
+#   [width/16]  one E4M3 scale per 16 values
+#   [16]        the row scale as little-endian F32, then 12 zero bytes
+#
+# value = E2M1 * E4M3 scale * row scale. The plain record has no row scale: E4M3
+# has full 3-bit mantissas only down to 2^-6 and nothing below 2^-9, so a block
+# whose largest value is under 6 * 2^-6 (0.094) gets a coarse scale and one
+# under 6 * 2^-9 (0.012) is crushed.
+#
+# The row scale is the power of two 2^(e - 10), where 2^e <= row maximum <
+# 2^(e + 1): the row divided by it peaks in [1024, 2048), so every block scale is
+# at most 352 (E4M3 reaches 448) and keeps a full mantissa down to 2^-13.4 of
+# the row maximum. The biased exponent is clamped to 1..253, so the scale and its reciprocal are
+# normal F32 numbers; an all-zero row stores 0.0, which makes an all-zero record
+# decode to zeros. Scaling by a power of two is exact, so the only rounding is
+# NVFP4's own: the relative error of a row does not depend on its magnitude.
+# Ceiling: a row maximum in about [3.35e38, FLT_MAX] rounds up past F32's top
+# and decodes to +-Inf (3.3e38 still decodes finite); activations never get there.
+ROW_SCALE_BYTES = 16
+
+# "i8": the integer record, K1 v1 asymmetric per-64 "i8" groups
+# (attention/_shared/kv_int_quant.py):
+#
+#   [width]      u8 codes
+#   [width/32]   one FP16 scale per 64 values, little-endian
+#   [width/64]   one u8 zero point per 64 values
+#
+# value = (code - zero point) * scale.
+#
+# "i8r": the same record of the row rotated by RHT_128 a 128-column block at a
+# time (attention/_shared/rht128.py, table-free signs). The reader sums the
+# ranks in the rotated basis and applies the inverse rotation once per row,
+# before any per-column weight; an RMS over the row is the same in either basis.
+INTEGER_FORMATS = ("i8", "i8r")
 
 
 def partial_row_bytes(width, format):
     if width <= 0 or width % 128 or format not in FORMATS:
-        raise ValueError("expert partials require a positive H128 width and bf16/nvfp4/fp8")
+        raise ValueError("expert partials require a positive H128 width and bf16/nvfp4/fp8/nvfp4r/i8/i8r")
+    if format == "nvfp4r" and width % 1024:
+        raise ValueError("row-scaled NVFP4 partials require an H1024 width")
+    if format in INTEGER_FORMATS and width % 1024:
+        raise ValueError("i8 partials require an H1024 width")
     stride = {"bf16": width * 2, "nvfp4": width // 2 + width // 16,
-              "fp8": width + width // 32}[format]
+              "fp8": width + width // 32,
+              "nvfp4r": width // 2 + width // 16 + ROW_SCALE_BYTES,
+              "i8": width + width // 32 + width // 64,
+              "i8r": width + width // 32 + width // 64}[format]
     if stride % 16:
         raise ValueError(f"expert partial {format} width {width} has a non-16-byte-aligned record ({stride} bytes)")
     return stride
@@ -74,6 +137,35 @@ def fp8_scale(amax, *, loc=None, ip=None):
             Uint32(llvm.extractvalue(T.i32(), result, [1])))
 
 
+@dsl_user_op
+def row_scale(amax, *, loc=None, ip=None):
+    """The row scale of the "nvfp4r" record for a row maximum: (F32 bits, reciprocal).
+
+    2^(e - 10) for 2^e <= amax < 2^(e + 1), biased exponent clamped to 1..253;
+    (0, 0.0) for a zero maximum. Multiplying a row by the reciprocal is exact.
+    """
+    result = llvm.inline_asm(llvm.StructType.get_literal([T.i32(), T.f32()]),
+        [Float32(amax).ir_value()], """
+        { .reg .pred zero; .reg .b32 bits, inverse; .reg .s32 exponent;
+          mov.b32 bits, $2;
+          setp.eq.u32 zero, bits, 0;
+          bfe.u32 exponent, bits, 23, 8;
+          sub.s32 exponent, exponent, 10;
+          max.s32 exponent, exponent, 1;
+          min.s32 exponent, exponent, 253;
+          shl.b32 bits, exponent, 23;
+          sub.s32 exponent, 254, exponent;
+          shl.b32 inverse, exponent, 23;
+          @zero mov.b32 bits, 0;
+          @zero mov.b32 inverse, 0;
+          mov.b32 $0, bits;
+          mov.b32 $1, inverse;
+        }""", "=r,=f,f", has_side_effects=False, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT)
+    return (Uint32(llvm.extractvalue(T.i32(), result, [0])),
+            Float32(llvm.extractvalue(T.f32(), result, [1])))
+
+
 @cute.jit
 def decode_fp4(code: Uint32):
     magnitude = code & Uint32(7)
@@ -94,8 +186,39 @@ class PartialWriter:
         self.stride = partial_row_bytes(width, format)
 
     @cute.jit
+    def store_integer(self, values, out, pair, col, lane):
+        """The "i8" / "i8r" record of one warp-owned 128-column block: lane l holds columns
+        col .. col + 3 = 4 l .. 4 l + 3 of the block (RHT layout "contig4")."""
+        base = pair * Int64(self.stride)
+        if cutlass.const_expr(self.format == "i8r"):
+            m = cute.make_rmem_tensor((4,), Float32)
+            rht128_hash_multipliers(m, Int32(col // Int64(128)), lane, "contig4")
+            rht128_warp_forward(values, m, lane)
+        # Lanes 0..15 hold the block's first group of 64, lanes 16..31 the second.
+        lo, hi = Float32(0.0), Float32(0.0)
+        for j in cutlass.range_constexpr(4):
+            values[j] = sanitize_f32_for_kv_quant(values[j])
+            lo, hi = fmin_f32(lo, values[j]), fmax_f32(hi, values[j])
+        for shift in cutlass.range_constexpr(4):
+            lo = fmin_f32(lo, Float32(cute.arch.shuffle_sync_bfly(lo, offset=1 << shift)))
+            hi = fmax_f32(hi, Float32(cute.arch.shuffle_sync_bfly(hi, offset=1 << shift)))
+        bits, scale, zero = compute_asym_scale_zp(lo, hi, 255)
+        for j in cutlass.range_constexpr(4):
+            code = Int32(0)
+            if scale > Float32(0.0):
+                code = quantize_value_u_asym(values[j], scale, zero, 255)
+            out[base + col + Int64(j)] = Uint8(code & Int32(0xFF))
+        if lane % Int32(16) == Int32(0):
+            group = col // Int64(64)
+            out[base + Int64(self.width) + group * Int64(2)] = Uint8(bits & Uint32(0xFF))
+            out[base + Int64(self.width) + group * Int64(2) + Int64(1)] = Uint8(bits >> Uint32(8))
+            out[base + Int64(self.width + self.width // 32) + group] = Uint8(zero & Int32(0xFF))
+
+    @cute.jit
     def store(self, values, out, pair, col, lane, mask=0xFFFFFFFF):
         base = pair * Int64(self.stride)
+        if cutlass.const_expr(self.format in INTEGER_FORMATS):
+            raise ValueError("an integer record is stored a whole 128-column block at a time (store_integer)")
         if cutlass.const_expr(self.format == "bf16"):
             base = pair * Int64(self.width)
             for j in cutlass.range_constexpr(4):
@@ -104,10 +227,12 @@ class PartialWriter:
             amax = Float32(0.0)
             for j in cutlass.range_constexpr(4):
                 amax = cutlass.max(amax, cute.math.abs(values[j]))
-            for shift in cutlass.range_constexpr(2 if self.format == "nvfp4" else 3):
+            for shift in cutlass.range_constexpr(3 if self.format == "fp8" else 2):
                 amax = cutlass.max(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << shift, mask=mask))
             scale, code = Float32(1.0), Uint32(0)
-            if cutlass.const_expr(self.format == "nvfp4"):
+            # A row-scaled record stores its blocks as plain NVFP4; the caller has
+            # already multiplied the values by the reciprocal row scale.
+            if cutlass.const_expr(self.format != "fp8"):
                 if amax > Float32(0.0):
                     code = cvt_f32_to_e4m3(div_rn_f32(amax, Float32(6.0)))
                     scale = cvt_e4m3_to_f32_via_f16(code)
@@ -133,59 +258,485 @@ class PartialWriter:
                     out[base + Int64(self.width) + col // Int64(32)] = Uint8(code)
 
 
+@cute.jit
+def _quantize_quad_i8(v0: Float32, v1: Float32, v2: Float32, v3: Float32,
+                      col_block: Int32, lane: Int32, is_i8r: cutlass.Constexpr):
+    """Quantize one lane's 4 columns of a 128-column block to packed u8x4, FP16 scale bits, and zp."""
+    if const_expr(is_i8r):
+        vals = cute.make_rmem_tensor((4,), Float32)
+        vals[0], vals[1], vals[2], vals[3] = v0, v1, v2, v3
+        m = cute.make_rmem_tensor((4,), Float32)
+        rht128_hash_multipliers(m, col_block, lane, "contig4")
+        rht128_warp_forward(vals, m, lane)
+        v0, v1, v2, v3 = vals[0], vals[1], vals[2], vals[3]
+    x0 = sanitize_f32_for_kv_quant(v0)
+    x1 = sanitize_f32_for_kv_quant(v1)
+    x2 = sanitize_f32_for_kv_quant(v2)
+    x3 = sanitize_f32_for_kv_quant(v3)
+    lo = fmin_f32(Float32(0.0), fmin_f32(fmin_f32(x0, x1), fmin_f32(x2, x3)))
+    hi = fmax_f32(Float32(0.0), fmax_f32(fmax_f32(x0, x1), fmax_f32(x2, x3)))
+    for shift in cutlass.range_constexpr(4):
+        lo = fmin_f32(lo, Float32(cute.arch.shuffle_sync_bfly(lo, offset=1 << shift)))
+        hi = fmax_f32(hi, Float32(cute.arch.shuffle_sync_bfly(hi, offset=1 << shift)))
+    bits, scale, zero = compute_asym_scale_zp(lo, hi, 255)
+    packed = Uint32(0)
+    if scale > Float32(0.0):
+        c0 = quantize_value_u_asym(x0, scale, zero, 255)
+        c1 = quantize_value_u_asym(x1, scale, zero, 255)
+        c2 = quantize_value_u_asym(x2, scale, zero, 255)
+        c3 = quantize_value_u_asym(x3, scale, zero, 255)
+        packed = (
+            Uint32(c0)
+            | (Uint32(c1) << Uint32(8))
+            | (Uint32(c2) << Uint32(16))
+            | (Uint32(c3) << Uint32(24))
+        )
+    return packed, bits, zero
+
+
+@cute.jit
+def _quantize_quad_fp8(v0: Float32, v1: Float32, v2: Float32, v3: Float32):
+    """Quantize one lane's 4 columns of a 32-column FP8 group to packed u8x4 and UE8M0 scale byte."""
+    amax = Float32(0.0)
+    amax = cutlass.max(amax, cute.math.abs(v0))
+    amax = cutlass.max(amax, cute.math.abs(v1))
+    amax = cutlass.max(amax, cute.math.abs(v2))
+    amax = cutlass.max(amax, cute.math.abs(v3))
+    for shift in cutlass.range_constexpr(3):
+        amax = cutlass.max(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << shift))
+    scale, code = Float32(1.0), Uint32(0)
+    if amax > Float32(0.0):
+        scale, code = fp8_scale(amax)
+    q0 = cvt_f32_to_e4m3(div_rn_f32(v0, scale))
+    q1 = cvt_f32_to_e4m3(div_rn_f32(v1, scale))
+    q2 = cvt_f32_to_e4m3(div_rn_f32(v2, scale))
+    q3 = cvt_f32_to_e4m3(div_rn_f32(v3, scale))
+    packed = q0 | (q1 << Uint32(8)) | (q2 << Uint32(16)) | (q3 << Uint32(24))
+    if amax == Float32(0.0):
+        packed = Uint32(0)
+    return packed, code
+
+
+@cute.jit
+def _quantize_quad_nvfp4(v0: Float32, v1: Float32, v2: Float32, v3: Float32):
+    """Quantize one lane's 4 columns of a 16-column NVFP4 group to packed u8x2 (in u32) and E4M3 scale byte."""
+    amax = Float32(0.0)
+    amax = cutlass.max(amax, cute.math.abs(v0))
+    amax = cutlass.max(amax, cute.math.abs(v1))
+    amax = cutlass.max(amax, cute.math.abs(v2))
+    amax = cutlass.max(amax, cute.math.abs(v3))
+    for shift in cutlass.range_constexpr(2):
+        amax = cutlass.max(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << shift))
+    scale, code = Float32(1.0), Uint32(0)
+    if amax > Float32(0.0):
+        code = cvt_f32_to_e4m3(div_rn_f32(amax, Float32(6.0)))
+        scale = cvt_e4m3_to_f32_via_f16(code)
+        if scale < Float32(2.0 ** -9):
+            scale, code = Float32(2.0 ** -9), Uint32(1)
+    b0 = _fp4_pair(div_rn_f32(v0, scale), div_rn_f32(v1, scale))
+    b1 = _fp4_pair(div_rn_f32(v2, scale), div_rn_f32(v3, scale))
+    packed16 = (b0 & Uint32(0xFF)) | ((b1 & Uint32(0xFF)) << Uint32(8))
+    if amax == Float32(0.0):
+        packed16 = Uint32(0)
+    return packed16, code
+
+
 class ExpertPartial(PartialWriter):
     def __init__(self, width, topk, format, rotated=True):
         super().__init__(width, format)
         self.topk, self.rotated = topk, rotated
         self.hadamard = W4A16TopKSumKernel(topk=topk, hidden_size=width,
             element_dtype="fp16", full_rotation=True, num_experts=1)
+        # Sequential 1D CTA layout with 16-byte SMEM-staged global stores for every format.
+        # On GB10 mapped-host RDMA send buffers (cudaHostAllocMapped), full-warp 128-bit
+        # sequential writes eliminate both uncoalesced byte-store overhead and IOMMU/TLB thrashing.
+        self.slab_warps = 8 if format == "nvfp4r" else math.gcd(8, width // 128)
+        self.threads = self.slab_warps * 32
+        self.slab_cols = self.slab_warps * 128
+        if format == "nvfp4r":
+            self.slabs_per_cta = width // 1024
+            self.grid_z = 1
+            self.nvfp4r_full_smem = width <= 8192
+        elif format == "bf16":
+            self.slabs_per_cta = 1
+            self.grid_z = width // self.slab_cols
+            self.nvfp4r_full_smem = False
+        else:
+            # 2048-col tiles (2 slabs of 1024) align i8/i8r zero points to full 32B sectors
+            # and let unrotated paths overlap two 16B loads per lane in flight.
+            self.slabs_per_cta = 2 if (self.slab_warps == 8 and (width // 1024) % 2 == 0) else 1
+            self.grid_z = width // (self.slabs_per_cta * self.slab_cols)
+            self.nvfp4r_full_smem = False
+        self.tile_cols = self.slabs_per_cta * self.slab_cols
+        self.blocks_per_region = self.topk * self.grid_z
+        self.max_region_rows = 0x7FFF_FFFF // self.blocks_per_region
+
+    def _slab_storage(self):
+        if self.format in INTEGER_FORMATS:
+            code_n = self.tile_cols
+            scale_n = self.tile_cols // 32
+            zp_n = self.tile_cols // 64
+        elif self.format == "bf16":
+            code_n = self.tile_cols * 2
+            scale_n = 16
+            zp_n = 16
+        elif self.format == "fp8":
+            code_n = self.tile_cols
+            scale_n = self.tile_cols // 32
+            zp_n = 16
+        else:  # nvfp4
+            code_n = self.tile_cols // 2
+            scale_n = self.tile_cols // 16
+            zp_n = 16
+
+        class Storage:
+            pass
+
+        Storage.__annotations__ = {
+            "codes": cute.struct.Align[cute.struct.MemRange[Uint8, code_n], 16],
+            "scales": cute.struct.Align[cute.struct.MemRange[Uint8, scale_n], 16],
+            "zps": cute.struct.Align[cute.struct.MemRange[Uint8, zp_n], 16],
+        }
+        return cute.struct(Storage)
+
+    def _row_storage(self):
+        code_n = self.width // 2 if self.nvfp4r_full_smem else 512
+        scale_n = self.width // 16 if self.nvfp4r_full_smem else 64
+
+        class Storage:
+            pass
+
+        Storage.__annotations__ = {
+            "maxima": cute.struct.Align[cute.struct.MemRange[Float32, 8], 16],
+            "codes": cute.struct.Align[cute.struct.MemRange[Uint8, code_n], 16],
+            "scales": cute.struct.Align[cute.struct.MemRange[Uint8, scale_n], 16],
+        }
+        return cute.struct(Storage)
 
     @cute.jit
     def __call__(self, fc2: cute.Pointer, svh: cute.Pointer, ids: cute.Pointer,
                  expert_map: cute.Pointer, row_map: cute.Pointer, out: cute.Pointer,
                  region_rows: Int32, rows: Int32, local_experts: Int32, experts: Int32,
                  stream: cuda.CUstream):
-        if region_rows > Int32(0):
-            self.kernel(fc2, svh, ids, expert_map, row_map, out, rows, local_experts, experts).launch(
-                grid=(region_rows, self.topk, self.width // 128), block=(32, 1, 1), stream=stream)
+        if region_rows > Int32(0) and region_rows <= Int32(self.max_region_rows):
+            if const_expr(self.format == "nvfp4r"):
+                self.row_kernel(
+                    fc2, svh, ids, expert_map, row_map, out,
+                    rows, local_experts, experts, self._row_storage(),
+                ).launch(grid=(region_rows * Int32(self.topk), 1, 1), block=(256, 1, 1), stream=stream)
+            else:
+                self.slab_kernel(
+                    fc2, svh, ids, expert_map, row_map, out,
+                    rows, local_experts, experts, self._slab_storage(),
+                ).launch(
+                    grid=(region_rows * Int32(self.topk * self.grid_z), 1, 1),
+                    block=(self.threads, 1, 1),
+                    stream=stream,
+                )
+
+    @cute.jit
+    def _load_quad(self, fc2_addr: Int64, fc2, svh, source_elem: Int64, expert: Int32,
+                   col: Int64, lane: Int32, local_experts: Int32):
+        if const_expr(self.rotated):
+            v0, v1, v2, v3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+            if expert >= Int32(0) and expert < local_experts:
+                base = source_elem + col
+                h0, h1, h2, h3 = self.hadamard._had128_quad(
+                    Float32(fc2[base]), Float32(fc2[base + Int64(1)]),
+                    Float32(fc2[base + Int64(2)]), Float32(fc2[base + Int64(3)]), lane)
+                sbase = Int64(expert) * Int64(self.width) + col
+                v0 = h0 * Float32(svh[sbase])
+                v1 = h1 * Float32(svh[sbase + Int64(1)])
+                v2 = h2 * Float32(svh[sbase + Int64(2)])
+                v3 = h3 * Float32(svh[sbase + Int64(3)])
+            return v0, v1, v2, v3
+        u0, u1, u2, u3 = ld_global_nc_v4_u32(fc2_addr + (source_elem + col) * Int64(4))
+        return u32_as_f32(u0), u32_as_f32(u1), u32_as_f32(u2), u32_as_f32(u3)
+
+    @cute.jit
+    def _stage_quad(self, v0: Float32, v1: Float32, v2: Float32, v3: Float32,
+                    col: Int64, local_col: Int64, slab_idx: Int32,
+                    warp: Int32, lane: Int32,
+                    codes_smem: Int32, scales_smem: Int32, zps_smem: Int32):
+        if const_expr(self.format in INTEGER_FORMATS):
+            packed, bits, zero = _quantize_quad_i8(
+                v0, v1, v2, v3, Int32(col >> Int64(7)), lane, self.format == "i8r",
+            )
+            st_shared_u32(codes_smem + Int32(local_col), packed)
+            bits_hi = Uint32(cute.arch.shuffle_sync_bfly(bits, offset=16))
+            zp_hi = Int32(cute.arch.shuffle_sync_bfly(zero, offset=16))
+            if lane == Int32(0):
+                widx = slab_idx * Int32(self.slab_warps) + warp
+                st_shared_u32(scales_smem + widx * Int32(4), bits | (bits_hi << Uint32(16)))
+                st_shared_u16(zps_smem + widx * Int32(2), Uint32(zero) | (Uint32(zp_hi) << Uint32(8)))
+        elif const_expr(self.format == "bf16"):
+            b0 = pack_f32x2_to_bfloat2_rn(v0, v1)
+            b1 = pack_f32x2_to_bfloat2_rn(v2, v3)
+            st_shared_v2_u32(codes_smem + Int32(local_col) * Int32(2), b0, b1)
+        elif const_expr(self.format == "fp8"):
+            packed, code = _quantize_quad_fp8(v0, v1, v2, v3)
+            st_shared_u32(codes_smem + Int32(local_col), packed)
+            if (lane & Int32(7)) == Int32(0):
+                st_shared_u8(scales_smem + Int32(local_col >> Int64(5)), Uint8(code))
+        else:  # nvfp4
+            packed16, code = _quantize_quad_nvfp4(v0, v1, v2, v3)
+            st_shared_u16(codes_smem + Int32(local_col >> Int64(1)), packed16)
+            if (lane & Int32(3)) == Int32(0):
+                st_shared_u8(scales_smem + Int32(local_col >> Int64(4)), Uint8(code))
 
     @cute.kernel
-    def kernel(self, fc2: cute.Pointer, svh: cute.Pointer, ids: cute.Pointer,
-               expert_map: cute.Pointer, row_map: cute.Pointer, out: cute.Pointer,
-               rows: Int32, local_experts: Int32, experts: Int32):
-        fc2, svh, ids, expert_map, row_map, out = (_view(p) for p in (fc2, svh, ids, expert_map, row_map, out))
-        region, route, slab = cute.arch.block_idx()
-        lane = Int32(cute.arch.thread_idx()[0])
-        row = Int64(row_map[Int64(region)])
-        col = Int64(slab) * Int64(128) + Int64(lane) * Int64(4)
-        values = cute.make_rmem_tensor((4,), Float32)
-        values.fill(0.0)
+    def slab_kernel(self, fc2_ptr: cute.Pointer, svh_ptr: cute.Pointer, ids_ptr: cute.Pointer,
+                    expert_map_ptr: cute.Pointer, row_map_ptr: cute.Pointer, out_ptr: cute.Pointer,
+                    rows: Int32, local_experts: Int32, experts: Int32,
+                    Storage: cutlass.Constexpr):
+        """Sequential 1D tile writer for i8, i8r, bf16, fp8, and nvfp4 records.
+
+        Block index walks tiles innermost, then routes, then regions so concurrent CTAs stream
+        contiguously through both fc2 and out. Each CTA stages codes and metadata into aligned
+        shared memory and emits full 128-bit (v4.u32) global stores in a single parallel pass.
+        """
+        bid = Int64(cute.arch.block_idx()[0])
+        tile = bid % Int64(self.grid_z)
+        pair = bid // Int64(self.grid_z)
+        region = pair // Int64(self.topk)
+        route = pair % Int64(self.topk)
+        row_map = _view(row_map_ptr)
+        row = Int64(row_map[region])
         # row_map is uint32: Int64() sign-extends 0xFFFFFFFF to -1, so bound both sides.
+        # region/row are CTA-uniform, so all threads enter or skip the block barrier together.
         if row >= Int64(0) and row < Int64(rows):
-            if cutlass.const_expr(self.rotated):
-                raw = Int32(ids[row * Int64(self.topk) + Int64(route)])
+            thread = Int32(cute.arch.thread_idx()[0])
+            warp = thread >> Int32(5)
+            lane = thread & Int32(31)
+
+            fc2_addr = Int64(fc2_ptr.toint())
+            out_addr = Int64(out_ptr.toint())
+            fc2 = _view(fc2_ptr)
+            svh = _view(svh_ptr)
+            expert = Int32(0)
+            if const_expr(self.rotated):
+                ids = _view(ids_ptr)
+                expert_map = _view(expert_map_ptr)
+                raw = Int32(ids[row * Int64(self.topk) + route])
                 expert = Int32(-1)
                 if raw >= Int32(0) and raw < experts:
                     expert = Int32(expert_map[Int64(raw)])
-                if expert >= Int32(0) and expert < local_experts:
-                    base = (row * Int64(self.topk) + Int64(route)) * Int64(self.width) + col
-                    v0, v1, v2, v3 = self.hadamard._had128_quad(
-                        Float32(fc2[base]), Float32(fc2[base + Int64(1)]),
-                        Float32(fc2[base + Int64(2)]), Float32(fc2[base + Int64(3)]), lane)
-                    values[0], values[1], values[2], values[3] = v0, v1, v2, v3
-                    for j in cutlass.range_constexpr(4):
-                        values[j] = values[j] * Float32(svh[Int64(expert) * Int64(self.width) + col + Int64(j)])
+
+            storage = cutlass.memory.SmemAllocator().allocate(Storage)
+            codes_smem = shared_ptr_to_u32(storage.codes.data_ptr())
+            scales_smem = shared_ptr_to_u32(storage.scales.data_ptr())
+            zps_smem = shared_ptr_to_u32(storage.zps.data_ptr())
+
+            source_elem = (row * Int64(self.topk) + route) * Int64(self.width)
+            tile_col0 = tile * Int64(self.tile_cols)
+
+            if const_expr((not self.rotated) and self.slabs_per_cta == 2):
+                lc0 = Int64(thread) * Int64(4)
+                lc1 = Int64(self.slab_cols) + Int64(thread) * Int64(4)
+                c0 = tile_col0 + lc0
+                c1 = tile_col0 + lc1
+                a0, a1, a2, a3 = self._load_quad(fc2_addr, fc2, svh, source_elem, expert, c0, lane, local_experts)
+                b0, b1, b2, b3 = self._load_quad(fc2_addr, fc2, svh, source_elem, expert, c1, lane, local_experts)
+                self._stage_quad(a0, a1, a2, a3, c0, lc0, Int32(0), warp, lane, codes_smem, scales_smem, zps_smem)
+                self._stage_quad(b0, b1, b2, b3, c1, lc1, Int32(1), warp, lane, codes_smem, scales_smem, zps_smem)
             else:
-                for j in cutlass.range_constexpr(4):
-                    values[j] = Float32(fc2[(row * Int64(self.topk) + Int64(route)) * Int64(self.width) + col + Int64(j)])
-            self.store(values, out, Int64(region) * Int64(self.topk) + Int64(route), col, lane)
+                for s in cutlass.range_constexpr(self.slabs_per_cta):
+                    lc = Int64(s * self.slab_cols) + Int64(thread) * Int64(4)
+                    col = tile_col0 + lc
+                    v0, v1, v2, v3 = self._load_quad(fc2_addr, fc2, svh, source_elem, expert, col, lane, local_experts)
+                    self._stage_quad(v0, v1, v2, v3, col, lc, Int32(s), warp, lane, codes_smem, scales_smem, zps_smem)
+
+            cute.arch.sync_threads()
+
+            dst_row = out_addr + pair * Int64(self.stride)
+            if const_expr(self.format == "bf16"):
+                code_v4s = (self.tile_cols * 2) // 16
+                if thread < Int32(code_v4s):
+                    off = thread * Int32(16)
+                    q0, q1, q2, q3 = ld_shared_v4_u32(codes_smem + off)
+                    st_global_v4_u32(dst_row + tile_col0 * Int64(2) + Int64(off), q0, q1, q2, q3)
+            elif const_expr(self.format in INTEGER_FORMATS):
+                code_v4s = self.tile_cols // 16
+                scale_v4s = (self.tile_cols // 32) // 16
+                zp_v4s = (self.tile_cols // 64) // 16
+                tile_group0 = tile * Int64(self.tile_cols // 64)
+                scale_base = dst_row + Int64(self.width) + tile_group0 * Int64(2)
+                zp_base = dst_row + Int64(self.width + self.width // 32) + tile_group0
+                if thread < Int32(code_v4s):
+                    off = thread * Int32(16)
+                    q0, q1, q2, q3 = ld_shared_v4_u32(codes_smem + off)
+                    st_global_v4_u32(dst_row + tile_col0 + Int64(off), q0, q1, q2, q3)
+                elif thread < Int32(code_v4s + scale_v4s):
+                    si = thread - Int32(code_v4s)
+                    sc0, sc1, sc2, sc3 = ld_shared_v4_u32(scales_smem + si * Int32(16))
+                    st_global_v4_u32(scale_base + Int64(si) * Int64(16), sc0, sc1, sc2, sc3)
+                elif thread < Int32(code_v4s + scale_v4s + zp_v4s):
+                    zi = thread - Int32(code_v4s + scale_v4s)
+                    z0, z1, z2, z3 = ld_shared_v4_u32(zps_smem + zi * Int32(16))
+                    st_global_v4_u32(zp_base + Int64(zi) * Int64(16), z0, z1, z2, z3)
+            elif const_expr(self.format == "fp8"):
+                code_v4s = self.tile_cols // 16
+                scale_v4s = (self.tile_cols // 32) // 16
+                scale_base = dst_row + Int64(self.width) + tile * Int64(self.tile_cols // 32)
+                if thread < Int32(code_v4s):
+                    off = thread * Int32(16)
+                    q0, q1, q2, q3 = ld_shared_v4_u32(codes_smem + off)
+                    st_global_v4_u32(dst_row + tile_col0 + Int64(off), q0, q1, q2, q3)
+                elif thread < Int32(code_v4s + scale_v4s):
+                    si = thread - Int32(code_v4s)
+                    sc0, sc1, sc2, sc3 = ld_shared_v4_u32(scales_smem + si * Int32(16))
+                    st_global_v4_u32(scale_base + Int64(si) * Int64(16), sc0, sc1, sc2, sc3)
+            else:  # nvfp4
+                code_v4s = (self.tile_cols // 2) // 16
+                scale_v4s = (self.tile_cols // 16) // 16
+                scale_base = dst_row + Int64(self.width // 2) + tile * Int64(self.tile_cols // 16)
+                if thread < Int32(code_v4s):
+                    off = thread * Int32(16)
+                    q0, q1, q2, q3 = ld_shared_v4_u32(codes_smem + off)
+                    st_global_v4_u32(dst_row + (tile_col0 >> Int64(1)) + Int64(off), q0, q1, q2, q3)
+                elif thread < Int32(code_v4s + scale_v4s):
+                    si = thread - Int32(code_v4s)
+                    sc0, sc1, sc2, sc3 = ld_shared_v4_u32(scales_smem + si * Int32(16))
+                    st_global_v4_u32(scale_base + Int64(si) * Int64(16), sc0, sc1, sc2, sc3)
+
+    @cute.kernel
+    def row_kernel(self, fc2_ptr: cute.Pointer, svh_ptr: cute.Pointer, ids_ptr: cute.Pointer,
+                   expert_map_ptr: cute.Pointer, row_map_ptr: cute.Pointer, out_ptr: cute.Pointer,
+                   rows: Int32, local_experts: Int32, experts: Int32,
+                   Storage: cutlass.Constexpr):
+        """One 256-thread block per nvfp4r record: sequential pair order and 16B coalesced stores.
+
+        Warp w owns the 128-column slabs w, w + 8, ...; each thread keeps its four columns per
+        slab in registers between the row maximum and the store, so the source is read once.
+        """
+        pair = Int64(cute.arch.block_idx()[0])
+        region = pair // Int64(self.topk)
+        route = pair % Int64(self.topk)
+        row_map = _view(row_map_ptr)
+        row = Int64(row_map[region])
+        # row_map is uint32: Int64() sign-extends 0xFFFFFFFF to -1, so bound both sides.
+        if row >= Int64(0) and row < Int64(rows):
+            thread = Int32(cute.arch.thread_idx()[0])
+            warp = thread >> Int32(5)
+            lane = thread & Int32(31)
+            slabs = self.width // 1024
+
+            fc2_addr = Int64(fc2_ptr.toint())
+            out_addr = Int64(out_ptr.toint())
+            fc2 = _view(fc2_ptr)
+            svh = _view(svh_ptr)
+
+            storage = cutlass.memory.SmemAllocator().allocate(Storage)
+            maxima = storage.maxima.get_tensor(cute.make_layout((8,)))
+            codes_smem = shared_ptr_to_u32(storage.codes.data_ptr())
+            scales_smem = shared_ptr_to_u32(storage.scales.data_ptr())
+
+            source_elem = (row * Int64(self.topk) + route) * Int64(self.width)
+            expert = Int32(0)
+            if const_expr(self.rotated):
+                ids = _view(ids_ptr)
+                expert_map = _view(expert_map_ptr)
+                raw = Int32(ids[row * Int64(self.topk) + route])
+                expert = Int32(-1)
+                if raw >= Int32(0) and raw < experts:
+                    expert = Int32(expert_map[Int64(raw)])
+
+            values = cute.make_rmem_tensor((4 * slabs,), Float32)
+            amax = Float32(0.0)
+            for i in cutlass.range_constexpr(slabs):
+                col = Int64(i * 1024) + Int64(thread) * Int64(4)
+                v0, v1, v2, v3 = self._load_quad(fc2_addr, fc2, svh, source_elem, expert, col, lane, local_experts)
+                values[4 * i] = v0
+                values[4 * i + 1] = v1
+                values[4 * i + 2] = v2
+                values[4 * i + 3] = v3
+                amax = cutlass.max(amax, cute.math.abs(v0))
+                amax = cutlass.max(amax, cute.math.abs(v1))
+                amax = cutlass.max(amax, cute.math.abs(v2))
+                amax = cutlass.max(amax, cute.math.abs(v3))
+            for shift in cutlass.range_constexpr(5):
+                amax = cutlass.max(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << shift))
+            if lane == Int32(0):
+                maxima[warp] = amax
+            cute.arch.sync_threads()
+            for w in cutlass.range_constexpr(8):
+                amax = cutlass.max(amax, Float32(maxima[w]))
+            bits, inverse = row_scale(amax)
+            dst_row = out_addr + pair * Int64(self.stride)
+            if thread == Int32(0):
+                st_global_v4_u32(
+                    dst_row + Int64(self.width // 2 + self.width // 16),
+                    bits, Uint32(0), Uint32(0), Uint32(0),
+                )
+            if const_expr(self.nvfp4r_full_smem):
+                for i in cutlass.range_constexpr(slabs):
+                    local_col = Int64(i * 1024) + Int64(thread) * Int64(4)
+                    packed16, code = _quantize_quad_nvfp4(
+                        values[4 * i] * inverse,
+                        values[4 * i + 1] * inverse,
+                        values[4 * i + 2] * inverse,
+                        values[4 * i + 3] * inverse,
+                    )
+                    st_shared_u16(codes_smem + Int32(local_col >> Int64(1)), packed16)
+                    if (lane & Int32(3)) == Int32(0):
+                        st_shared_u8(scales_smem + Int32(local_col >> Int64(4)), Uint8(code))
+                cute.arch.sync_threads()
+                code_v4s = (self.width // 2) // 16
+                scale_v4s = (self.width // 16) // 16
+                if const_expr(code_v4s == 256):
+                    off = thread * Int32(16)
+                    q0, q1, q2, q3 = ld_shared_v4_u32(codes_smem + off)
+                    st_global_v4_u32(dst_row + Int64(off), q0, q1, q2, q3)
+                    if thread < Int32(scale_v4s):
+                        sc0, sc1, sc2, sc3 = ld_shared_v4_u32(scales_smem + thread * Int32(16))
+                        st_global_v4_u32(dst_row + Int64(self.width // 2) + Int64(thread) * Int64(16), sc0, sc1, sc2, sc3)
+                else:
+                    if thread < Int32(code_v4s):
+                        off = thread * Int32(16)
+                        q0, q1, q2, q3 = ld_shared_v4_u32(codes_smem + off)
+                        st_global_v4_u32(dst_row + Int64(off), q0, q1, q2, q3)
+                    elif thread < Int32(code_v4s + scale_v4s):
+                        si = thread - Int32(code_v4s)
+                        sc0, sc1, sc2, sc3 = ld_shared_v4_u32(scales_smem + si * Int32(16))
+                        st_global_v4_u32(dst_row + Int64(self.width // 2) + Int64(si) * Int64(16), sc0, sc1, sc2, sc3)
+            else:
+                for i in cutlass.range_constexpr(slabs):
+                    packed16, code = _quantize_quad_nvfp4(
+                        values[4 * i] * inverse,
+                        values[4 * i + 1] * inverse,
+                        values[4 * i + 2] * inverse,
+                        values[4 * i + 3] * inverse,
+                    )
+                    st_shared_u16(codes_smem + thread * Int32(2), packed16)
+                    if (lane & Int32(3)) == Int32(0):
+                        st_shared_u8(scales_smem + (thread >> Int32(2)), Uint8(code))
+                    cute.arch.sync_threads()
+                    if thread < Int32(32):
+                        off = thread * Int32(16)
+                        q0, q1, q2, q3 = ld_shared_v4_u32(codes_smem + off)
+                        st_global_v4_u32(dst_row + Int64(i * 512) + Int64(off), q0, q1, q2, q3)
+                    elif thread < Int32(36):
+                        si = thread - Int32(32)
+                        sc0, sc1, sc2, sc3 = ld_shared_v4_u32(scales_smem + si * Int32(16))
+                        st_global_v4_u32(dst_row + Int64(self.width // 2 + i * 64) + Int64(si) * Int64(16), sc0, sc1, sc2, sc3)
+                    cute.arch.sync_threads()
 
 
 def compile_expert_partial_aot(*, width=4096, topk=8, format, rotated=True):
     stride = partial_row_bytes(width, format)
     if topk <= 0:
         raise ValueError("expert partials require positive topk")
-    return compile_program(ExpertPartial(width, topk, format, rotated), name=f"expert_partial_{format}",
+    op = ExpertPartial(width, topk, format, rotated)
+
+    def _validate_scalars(scalars):
+        region_rows = int(scalars[0])
+        if region_rows > op.max_region_rows:
+            raise ValueError(
+                f"expert_partial_{format}: grid.x overflow "
+                f"(region_rows={region_rows} * topk={topk} * grid_z={op.grid_z} >= 2^31)"
+            )
+
+    return compile_program(op, name=f"expert_partial_{format}",
         operands=(Operand("fc2", torch.float16 if rotated else torch.float32, f"[rows,{topk},{width}]"),
                   Operand("svh", torch.float16, f"[local_experts,{width}]"),
                   Operand("ids", torch.int32, f"[rows,{topk}]", align=4),
@@ -195,4 +746,5 @@ def compile_expert_partial_aot(*, width=4096, topk=8, format, rotated=True):
                           f"[region_rows,{topk},{width if format == 'bf16' else stride}]", "out")),
         scalars=tuple(Scalar(n) for n in ("region_rows", "rows", "local_experts", "experts")),
         key=(width, topk, format, rotated),
-        geometry=dict(width=width, topk=topk, format=format, rotated=rotated, row_bytes=stride))
+        geometry=dict(width=width, topk=topk, format=format, rotated=rotated, row_bytes=stride),
+        validate_scalars=_validate_scalars)

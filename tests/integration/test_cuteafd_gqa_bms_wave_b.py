@@ -291,15 +291,21 @@ def test_wave_b_bms_contracts_fail_closed_and_non_regression_cpu() -> None:
         with pytest.raises(ValueError, match="RHT_128"):
             muse.compile_muse_bms_seal_aot(heads=128, kv_format=rot_fmt)
         with pytest.raises(ValueError, match="RHT_128"):
-            minimax.compile_minimax_kv_pack_aot(heads=4, kv_format=rot_fmt)
-        with pytest.raises(ValueError, match="RHT_128"):
             minimax.compile_minimax_bms_seal_aot(heads=4, kv_format=rot_fmt)
         with pytest.raises(ValueError, match="RHT_128"):
-            minimax_attention.compile_minimax_attention_aot(
-                max_rows=16, max_batch=16, mode="decode", kv_format=rot_fmt
-            )
-        with pytest.raises(ValueError, match="RHT_128"):
             ma.compile_mimo_bms_seal_aot(MIMO_V2_FLASH, kv=rot_fmt)
+    with pytest.raises(ValueError, match="RHT_128"):
+        minimax.compile_minimax_kv_pack_aot(heads=4, kv_format="i8:i4mr")
+    with pytest.raises(ValueError, match="RHT_128"):
+        minimax.compile_minimax_kv_pack_aot(heads=4, kv_format="i4mr", live_rows=True)
+    with pytest.raises(ValueError, match="RHT_128"):
+        minimax_attention.compile_minimax_attention_aot(
+            max_rows=16, max_batch=16, mode="decode", kv_format="i8:i4mr"
+        )
+    with pytest.raises(ValueError, match="RHT_128"):
+        minimax_attention.compile_minimax_attention_aot(
+            max_rows=16, max_batch=16, mode="decode", kv_format="i4mr", live_rows=True
+        )
 
     for fmt in BMS_FORMATS:
         with pytest.raises(ValueError, match="page_rows == 64"):

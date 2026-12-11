@@ -209,11 +209,12 @@ def test_qwen4_bms_contracts_411_vectors_and_fail_closed_cpu() -> None:
         with pytest.raises(ValueError, match="num_pages"):
             gqa_bms_seal.validate_num_pages(bad_pages)
 
-    # 4. qwen4moe_core inventory backwards compatibility (46 default, 56 with include_bms=True).
+    # 4. qwen4moe_core inventory backwards compatibility (49 default incl. the 3 #552 stage 3
+    #    programs, 59 with include_bms=True).
     base_inv = core.program_inventory()
     full_inv = core.program_inventory(include_bms=True)
-    assert len(base_inv) == 46
-    assert len(full_inv) == 56
+    assert len(base_inv) == 49
+    assert len(full_inv) == 59
     expected_bms = {
         "qwen4moe_attn_post_kv_i8_i4m",
         "qwen4moe_attn_post_kv_i4m",
@@ -237,6 +238,189 @@ def test_qwen4_bms_contracts_411_vectors_and_fail_closed_cpu() -> None:
     ):
         with pytest.raises(ValueError, match="live_rows"):
             core.compile_qwen4moe_core(eager_seal, live_rows=True)
+
+
+def test_gqa_bms_seal_aot_validate_scalars_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CPU-only regression test for all shared GQA BMS AOT compilers & their ``validate_scalars`` callbacks."""
+    from b12x.integration.cuteafd import gqa_bms_seal
+    from b12x.integration.cuteafd._common import AotProgram
+
+    def _fake_compile_program(
+        launch,
+        *,
+        name,
+        operands,
+        scalars,
+        key,
+        geometry=None,
+        scratch=None,
+        doc="",
+        version=1,
+        validate_scalars=None,
+    ) -> AotProgram:
+        return AotProgram(
+            name=name,
+            compiled=launch,
+            operands=tuple(operands),
+            scalars=tuple(scalars),
+            geometry=dict(geometry or {}),
+            scratch=dict(scratch or {}),
+            doc=doc,
+            validate_scalars=validate_scalars,
+        )
+
+    monkeypatch.setattr(gqa_bms_seal, "compile_program", _fake_compile_program)
+
+    # Dual-plane (Qwen4, Qwen Dense, Step-5/MiMo asymmetric, Muse, LFM3/Inkling2) + single-plane (v_dim=0).
+    cases = [
+        # (kv_heads, k_dim, v_dim, kv_format, expected_channels)
+        (2, 256, 256, "i4m", 1024),
+        (2, 256, 256, "i8:i4m", 512),
+        (4, 256, 256, "i4m", 2048),
+        (4, 256, 256, "i8:i4m", 1024),
+        (4, 192, 128, "i4m", 1280),
+        (4, 192, 128, "i8:i4m", 512),
+        (16, 64, 64, "i4m", 2048),
+        (16, 64, 64, "i8:i4m", 1024),
+        (8, 128, 128, "i4m", 2048),
+        (8, 128, 128, "i8:i4m", 1024),
+        (4, 128, 0, "i4m", 512),
+        (2, 128, 0, "i4m", 256),
+    ]
+
+    for kv_heads, k_dim, v_dim, kv_format, channels in cases:
+        min_stride = 64 * channels
+        kw = dict(kv_heads=kv_heads, k_dim=k_dim, v_dim=v_dim, kv_format=kv_format)
+
+        open_prog = gqa_bms_seal.compile_gqa_bms_open_pack_aot(**kw)
+        seal_prog = gqa_bms_seal.compile_gqa_bms_seal_aot(**kw)
+        lr_prog = gqa_bms_seal.compile_gqa_bms_seal_from_launch_rows_aot(**kw)
+        kv_prog = gqa_bms_seal.compile_gqa_bms_seal_from_kv_aot(**kw)
+
+        # Verify ABI & geometry metadata across all 4 AOT entry points.
+        expected_open_src = ["k", "v"] if v_dim > 0 else ["k"]
+        assert [o.name for o in open_prog.operands] == [
+            *expected_open_src, "kv_cache", "staging", "physical_slots", "staging_slots"
+        ]
+        assert [s.name for s in open_prog.scalars] == ["staging_slot_stride", "num_pages", "rows"]
+        assert open_prog.geometry["mode"] == "open_pack"
+        assert open_prog.geometry["staging_channels"] == channels
+
+        assert [s.name for s in seal_prog.scalars] == ["staging_slot_stride", "num_pages", "count"]
+        assert seal_prog.geometry["mode"] == "staging"
+        assert seal_prog.geometry["staging_channels"] == channels
+
+        assert [s.name for s in lr_prog.scalars] == ["num_pages", "count"]
+        assert lr_prog.geometry["mode"] == "launch_rows"
+        assert [s.name for s in kv_prog.scalars] == ["num_pages", "count"]
+        assert kv_prog.geometry["mode"] == "from_kv"
+
+        # 1. open_pack validate_scalars: 0 disables staging (staging_slots < 0 or rows == 0);
+        #    nonzero strides must be 8-aligned and >= 64 * channels.
+        v_open = open_prog.validate_scalars
+        assert v_open is not None
+        for ok in (
+            (0, 0, 0),
+            (0, 16, 0),
+            (0, 16, 8),
+            (min_stride, 0, 0),
+            (min_stride, 16, 192),
+            (min_stride + 8, 16, 1),
+            (3 * min_stride, 64, 192),
+        ):
+            v_open(ok)
+        for bad_misaligned in (1, 2, 4, 7, min_stride + 2, min_stride + 4):
+            with pytest.raises(ValueError, match="multiple of 8"):
+                v_open((bad_misaligned, 16, 8))
+            with pytest.raises(ValueError, match="multiple of 8"):
+                v_open((bad_misaligned, 16, 0))
+        for bad_stride in (-8, -1, 8, channels, min_stride - 8, True, False, 0.0, float(min_stride), "0", None):
+            with pytest.raises(ValueError, match="staging_slot_stride"):
+                v_open((bad_stride, 16, 8))
+            with pytest.raises(ValueError, match="staging_slot_stride"):
+                v_open((bad_stride, 16, 0))
+        for bad_pages in (-1, -64, True, False, 1.0, None):
+            with pytest.raises(ValueError, match="num_pages"):
+                v_open((min_stride, bad_pages, 8))
+            with pytest.raises(ValueError, match="num_pages"):
+                v_open((0, bad_pages, 0))
+        for bad_rows in (-1, -64, True, False, 1.0, None):
+            with pytest.raises(ValueError, match="rows"):
+                v_open((min_stride, 16, bad_rows))
+            with pytest.raises(ValueError, match="rows"):
+                v_open((0, 16, bad_rows))
+
+        # 2. staging seal validate_scalars: requires >= 64 * channels when count > 0;
+        #    0 allowed only when count == 0.
+        v_seal = seal_prog.validate_scalars
+        assert v_seal is not None
+        for ok in (
+            (0, 0, 0),
+            (0, 16, 0),
+            (min_stride, 0, 0),
+            (min_stride, 16, 3),
+            (min_stride + 8, 16, 1),
+            (3 * min_stride, 64, 4),
+        ):
+            v_seal(ok)
+        with pytest.raises(ValueError, match="staging_slot_stride"):
+            v_seal((0, 16, 1))
+        for bad_misaligned in (1, 4, 7, min_stride + 4):
+            with pytest.raises(ValueError, match="multiple of 8"):
+                v_seal((bad_misaligned, 16, 1))
+            with pytest.raises(ValueError, match="multiple of 8"):
+                v_seal((bad_misaligned, 16, 0))
+        for bad_stride in (-8, -1, 8, channels, min_stride - 8, True, False, 0.0, float(min_stride), "0", None):
+            with pytest.raises(ValueError, match="staging_slot_stride"):
+                v_seal((bad_stride, 16, 2))
+            with pytest.raises(ValueError, match="staging_slot_stride"):
+                v_seal((bad_stride, 16, 0))
+        for bad_pages in (-1, -64, True, False, 1.0, None):
+            with pytest.raises(ValueError, match="num_pages"):
+                v_seal((min_stride, bad_pages, 2))
+        for bad_count in (-1, -64, True, False, 1.0, None):
+            with pytest.raises(ValueError, match="count"):
+                v_seal((min_stride, 16, bad_count))
+
+        # 3. direct sealers (launch_rows & from_kv): validate num_pages >= 0 and count >= 0.
+        for direct_prog in (lr_prog, kv_prog):
+            v_dir = direct_prog.validate_scalars
+            assert v_dir is not None
+            for ok in ((0, 0), (16, 0), (16, 3), (1_000_000, 64)):
+                v_dir(ok)
+            for bad_pages in (-1, -64, True, False, 1.0, None):
+                with pytest.raises(ValueError, match="num_pages"):
+                    v_dir((bad_pages, 2))
+            for bad_count in (-1, -64, True, False, 1.0, None):
+                with pytest.raises(ValueError, match="count"):
+                    v_dir((16, bad_count))
+
+    # Explicit padded staging_channels + geometry_kv_format (Wave B planar sealers) binds min_stride to staging_channels.
+    padded_seal = gqa_bms_seal.compile_gqa_bms_seal_aot(
+        kv_heads=4, k_dim=192, v_dim=0, kv_format="i4m", staging_channels=1536, geometry_kv_format="i8:i4m"
+    )
+    assert padded_seal.validate_scalars is not None
+    padded_seal.validate_scalars((64 * 1536, 8, 2))
+    padded_seal.validate_scalars((0, 8, 0))
+    with pytest.raises(ValueError, match="staging_slot_stride"):
+        padded_seal.validate_scalars((64 * 768, 8, 2))
+
+    # Unsupported formats fail closed on all 4 compilers (including i4m:i8 and single-plane i8:i4m).
+    for bad_kw in (
+        dict(kv_heads=4, k_dim=128, v_dim=128, kv_format="i4m:i8"),
+        dict(kv_heads=4, k_dim=128, v_dim=0, kv_format="i4m:i8"),
+        dict(kv_heads=4, k_dim=128, v_dim=0, kv_format="i8:i4m"),
+    ):
+        for fn in (
+            gqa_bms_seal.compile_gqa_bms_open_pack_aot,
+            gqa_bms_seal.compile_gqa_bms_seal_aot,
+            gqa_bms_seal.compile_gqa_bms_seal_from_launch_rows_aot,
+            gqa_bms_seal.compile_gqa_bms_seal_from_kv_aot,
+        ):
+            with pytest.raises(ValueError):
+                fn(**bad_kw)
+
+    assert not torch.cuda.is_initialized(), "CPU regression test must not initialize CUDA"
 
 
 @pytest.mark.parametrize("arch", (120, 121))
