@@ -41,6 +41,8 @@ from ._qwen4moe_topology import (
 
 TOP_K = 8
 TILE_M = 16
+# Largest decode/verify program capacity (DECODE_ROWS is at most 128); larger capacities are prefill.
+DECODE_CAPACITY_MAX = 128
 
 
 def _max_tiles(rows: int) -> int:
@@ -100,8 +102,32 @@ class ExpertPlan:
         return offset + size
 
 
+@dataclass(frozen=True)
+class ProjectTiles:
+    """One routed projection's CTA shape: ``warps_n`` m16n8 column tiles, each split into ``splits``
+    K slices on their own warps (``warps_n * splits`` warps a CTA)."""
+
+    warps_n: int = 4
+    splits: int = 1
+
+    def check(self, k_blocks: int):
+        if self.warps_n not in (1, 2, 4, 8) or self.splits not in (1, 2, 4, 8):
+            raise ValueError("warps_n and splits must be 1, 2, 4 or 8")
+        if self.warps_n * self.splits > 16 or k_blocks % self.splits:
+            raise ValueError(f"{self} does not tile {k_blocks} K128 blocks in at most 16 warps")
+
+
+# Measured on RTX PRO 6000 (one MoE layer, L2-cold, rows 1/4/8/16/64): 31.65/74.98/130.3/229.8/440.8 us
+# with four column tiles and no split for both, 31.10/70.33/125.95/225.0/438.0 us with these.
+DECODE_FC1 = ProjectTiles(warps_n=1, splits=4)
+DECODE_FC2 = ProjectTiles(warps_n=2, splits=1)
+
+
 class _Experts:
-    def __init__(self, plan: ExpertPlan):
+    def __init__(self, plan: ExpertPlan, fc1: ProjectTiles = ProjectTiles(), fc2: ProjectTiles = ProjectTiles()):
+        fc1.check(HIDDEN // GROUP)
+        fc2.check(plan.units_per_expert)
+        self.fc1, self.fc2 = fc1, fc2
         self.width = plan.width
         self.units = plan.units_per_expert
         self.capacity = plan.max_rows
@@ -176,14 +202,16 @@ class _Experts:
             # step). Same MMA/scale instruction sequence: results are unchanged.
             self.project(
                 x8, xs, gate, gate_scale, up, up_scale, first_unit, meta, pair_row, gu, False
-            ).launch(grid=(tiles, 2 * self.width // 32, 1), block=(128, 1, 1), stream=stream,
+            ).launch(grid=(tiles, 2 * self.width // (8 * self.fc1.warps_n), 1),
+                     block=(32 * self.fc1.warps_n * self.fc1.splits, 1, 1), stream=stream,
                      min_blocks_per_mp=1)
             self.quantize(gu, act8, act_s, meta, True).launch(
                 grid=(pairs, self.units, 1), block=(32, 1, 1), stream=stream
             )
             self.project(
                 act8, act_s, down, down_scale, down, down_scale, first_unit, meta, pair_row, y, True
-            ).launch(grid=(tiles, HIDDEN // 32, 1), block=(128, 1, 1), stream=stream,
+            ).launch(grid=(tiles, HIDDEN // (8 * self.fc2.warps_n), 1),
+                     block=(32 * self.fc2.warps_n * self.fc2.splits, 1, 1), stream=stream,
                      min_blocks_per_mp=1)
             if cutlass.const_expr(live_rows_ptr is None):
                 self.combine(y, weights, slots, pair_pos, out).launch(
@@ -302,7 +330,10 @@ class _Experts:
         out: cute.Pointer,
         fc2: cutlass.Constexpr,
     ):
-        """A warp computes one m16n8 tile, zeroing inactive A lanes before each MMA."""
+        """A warp computes one m16n8 tile over its K slice, zeroing inactive A lanes before each MMA."""
+        cfg: cutlass.Constexpr = self.fc2 if fc2 else self.fc1
+        warps_n: cutlass.Constexpr = cfg.warps_n
+        splits: cutlass.Constexpr = cfg.splits
         tile, block_n, _ = cute.arch.block_idx()
         if Int32(tile) >= Int32(meta[1]):
             _exit_thread()
@@ -315,9 +346,12 @@ class _Experts:
         first = Int64(first_unit[expert])
         tid = Int32(cute.arch.thread_idx()[0])
         lane = tid % Int32(32)
+        warp = tid // Int32(32)
+        wn = warp % Int32(warps_n)
+        ks = warp // Int32(warps_n)
         g = lane // Int32(4)
         k4 = (lane % Int32(4)) * Int32(4)
-        n0 = Int32(block_n) * Int32(32) + (tid // Int32(32)) * Int32(8)
+        n0 = Int32(block_n) * Int32(8 * warps_n) + wn * Int32(8)
         weight_base = Int64(weight.toint())
         scale_base = scales_w
         out_n = n0
@@ -335,28 +369,28 @@ class _Experts:
                 arow1 = Int32(pair_row[arow1])
         kdim: cutlass.Constexpr = self.width if fc2 else HIDDEN
         outdim: cutlass.Constexpr = HIDDEN if fc2 else 2 * self.width
-        blocks: cutlass.Constexpr = kdim // GROUP
-        # Software pipeline over K128 blocks: pass j loads block j's operands (weights from DRAM,
-        # activation words, the three scales) into registers, then runs block j - 1's MMAs on the
-        # operands the previous pass loaded, so a warp keeps two blocks of loads in flight instead
-        # of paying one memory round trip per block. Same operands, MMAs and accumulation order:
-        # bitwise identical. The extra last pass re-reads the last block (a cache hit).
+        per: cutlass.Constexpr = kdim // GROUP // splits
+        k_first = ks * Int32(per)
+        accum = cute.make_rmem_tensor(cute.make_layout(4), Float32)
+        accum.fill(Float32(0))
+        # Software pipeline over the slice's K128 blocks: pass j loads block j's operands (weights from
+        # DRAM, activation words, the three scales) into registers, then runs block j - 1's MMAs on the
+        # operands the previous pass loaded. Blocks accumulate in increasing K. The extra last pass
+        # re-reads the slice's last block (a cache hit).
         nxt_w = cute.make_rmem_tensor(cute.make_layout(8), Uint32)
         nxt_a = cute.make_rmem_tensor(cute.make_layout(16), Uint32)
         nxt_s = cute.make_rmem_tensor(cute.make_layout(3), Float32)
         cur_w = cute.make_rmem_tensor(cute.make_layout(8), Uint32)
         cur_a = cute.make_rmem_tensor(cute.make_layout(16), Uint32)
         cur_s = cute.make_rmem_tensor(cute.make_layout(3), Float32)
-        accum = cute.make_rmem_tensor(cute.make_layout(4), Float32)
-        accum.fill(Float32(0))
-        for j in cutlass.range(blocks + 1, unroll=1):
+        for j in cutlass.range(per + 1, unroll=1):
             for i in cutlass.range_constexpr(8):
                 cur_w[i] = nxt_w[i]
             for i in cutlass.range_constexpr(16):
                 cur_a[i] = nxt_a[i]
             for i in cutlass.range_constexpr(3):
                 cur_s[i] = nxt_s[i]
-            block_k = cutlass.min(Int32(j), Int32(blocks - 1))
+            block_k = k_first + cutlass.min(Int32(j), Int32(per - 1))
             as0, as1 = Float32(0), Float32(0)
             if g < live:
                 as0 = Float32(scales_a[Int64(arow0) * Int64(kdim // GROUP) + Int64(block_k)])
@@ -399,12 +433,29 @@ class _Experts:
                 for i in cutlass.range_constexpr(4):
                     ascale = cur_s[0] if cutlass.const_expr(i < 2) else cur_s[1]
                     accum[i] = accum[i] + (part[i] * ascale) * cur_s[2]
-        col = out_n + (lane % Int32(4)) * Int32(2)
-        for hi in cutlass.range_constexpr(2):
-            if g + Int32(8 * hi) < live:
-                dst = Int64(group_start + g + Int32(8 * hi)) * Int64(outdim) + Int64(col)
-                out[dst] = accum[2 * hi].to(BFloat16)
-                out[dst + Int64(1)] = accum[2 * hi + 1].to(BFloat16)
+        if cutlass.const_expr(splits > 1):
+            # K slices meet in shared memory and slice 0 adds them in increasing K order: a fixed
+            # order per output element, independent of the live row count.
+            red = cutlass.utils.SmemAllocator().allocate_tensor(
+                Float32, cute.make_layout(((splits - 1) * warps_n * 128,)), 16
+            )
+            if ks > Int32(0):
+                base = ((ks - Int32(1)) * Int32(warps_n) + wn) * Int32(128) + lane * Int32(4)
+                for i in cutlass.range_constexpr(4):
+                    red[base + Int32(i)] = accum[i]
+            cute.arch.sync_threads()
+            if ks == Int32(0):
+                for s in cutlass.range_constexpr(splits - 1):
+                    base = (Int32(s * warps_n) + wn) * Int32(128) + lane * Int32(4)
+                    for i in cutlass.range_constexpr(4):
+                        accum[i] = accum[i] + Float32(red[base + Int32(i)])
+        if ks == Int32(0):
+            col = out_n + (lane % Int32(4)) * Int32(2)
+            for hi in cutlass.range_constexpr(2):
+                if g + Int32(8 * hi) < live:
+                    dst = Int64(group_start + g + Int32(8 * hi)) * Int64(outdim) + Int64(col)
+                    out[dst] = accum[2 * hi].to(BFloat16)
+                    out[dst + Int64(1)] = accum[2 * hi + 1].to(BFloat16)
 
     @cute.kernel
     def combine(
@@ -462,11 +513,22 @@ class _ExpertsLive:
         )
 
 
+def project_tiles(max_rows: int) -> tuple[ProjectTiles, ProjectTiles]:
+    """The gate|up and down CTA shapes of a program capacity. Decode and verify capacities (at most
+    ``DECODE_CAPACITY_MAX`` rows) split gate|up's K=2048 into four slices on one column tile per CTA, and
+    run down (K = 512) on two column tiles per CTA. The choice depends only on the static capacity,
+    never on the live row count. Prefill capacities keep four column tiles and no K split."""
+    if max_rows <= DECODE_CAPACITY_MAX:
+        return DECODE_FC1, DECODE_FC2
+    return ProjectTiles(), ProjectTiles()
+
+
 def compile_qwen4moe_w8a8_aot(*, max_rows: int, units_per_expert: int, owned_units: int,
                               live_rows: bool = False):
     """Compile one attested local slice; both target and MTP use the same ABI."""
     plan = ExpertPlan(max_rows, units_per_expert, owned_units)
-    program = _Experts(plan)
+    fc1, fc2 = project_tiles(max_rows)
+    program = _Experts(plan, fc1, fc2)
     program_launch = _ExpertsLive(program) if live_rows else program
     fp8, f32, bf = torch.float8_e4m3fn, torch.float32, torch.bfloat16
     operands = with_live_rows((
@@ -503,6 +565,8 @@ def compile_qwen4moe_w8a8_aot(*, max_rows: int, units_per_expert: int, owned_uni
             "weight_scale": "f32_128x128",
             "wire": "bf16",
             "tile_m": TILE_M,
+            "fc1_tiles": [fc1.warps_n, fc1.splits],
+            "fc2_tiles": [fc2.warps_n, fc2.splits],
             "scratch_regions": plan.regions(),
             **({"live_rows": True} if live_rows else {}),
         },

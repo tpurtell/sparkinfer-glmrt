@@ -210,6 +210,9 @@ def test_typed_program(monkeypatch):
         assert prog["scratch"]["scratch"](1) == expected_scratch
         assert prog["scratch"]["scratch"](rows) == expected_scratch
         assert prog["geometry"]["recipe"] == "qwen4moe:fp8"
+        decode = rows <= moe.DECODE_CAPACITY_MAX
+        assert prog["geometry"]["fc1_tiles"] == ([1, 4] if decode else [4, 1])
+        assert prog["geometry"]["fc2_tiles"] == ([2, 1] if decode else [4, 1])
 
     prog = moe.compile_qwen4moe_w8a8_aot(max_rows=64, units_per_expert=1, owned_units=205)
     abi = prog["operands"]
@@ -230,6 +233,25 @@ def test_typed_program(monkeypatch):
     assert [x.dtype for x in abi[:4]] == [torch.bfloat16, torch.int32, torch.bfloat16, torch.int16]
     assert [x.dtype for x in abi[4:10]] == [torch.float8_e4m3fn, torch.float32] * 3
     assert abi[8].shape == "[205,2048,128]" and abi[9].shape == "[205,16,1]"
+
+
+@pytest.mark.parametrize("rows", [1, 64, 128, 129, 2752, 4096])
+def test_project_tiles_follow_static_capacity(rows):
+    """Decode/verify capacities split gate|up's K over four warps; prefill capacities keep one K pass.
+    Only the static capacity selects the shape, so every live row count of a program shares its order."""
+    fc1, fc2 = moe.project_tiles(rows)
+    if rows <= 128:
+        assert (fc1, fc2) == (moe.ProjectTiles(1, 4), moe.ProjectTiles(2, 1))
+    else:
+        assert (fc1, fc2) == (moe.ProjectTiles(4, 1), moe.ProjectTiles(4, 1))
+    for units in (1, 2, 4):
+        moe._Experts(moe.ExpertPlan(rows, units, 256 * units), fc1, fc2)
+
+
+@pytest.mark.parametrize("tiles,k_blocks", [((3, 1), 16), ((1, 3), 16), ((1, 8), 4), ((8, 4), 16), ((1, 4), 2)])
+def test_reject_invalid_project_tiles(tiles, k_blocks):
+    with pytest.raises(ValueError):
+        moe.ProjectTiles(*tiles).check(k_blocks)
 
 
 @pytest.mark.parametrize(
