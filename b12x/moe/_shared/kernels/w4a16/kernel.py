@@ -8676,6 +8676,45 @@ class W4A16FusedMoeKernel:
             unit += gw_stride
 
     @cute.jit
+    def _rotated_relu2_quad(
+        self,
+        uh0: cutlass.Float32,
+        uh1: cutlass.Float32,
+        uh2: cutlass.Float32,
+        uh3: cutlass.Float32,
+        svu0: cutlass.Float32,
+        svu1: cutlass.Float32,
+        svu2: cutlass.Float32,
+        svu3: cutlass.Float32,
+        sd0: cutlass.Float32,
+        sd1: cutlass.Float32,
+        sd2: cutlass.Float32,
+        sd3: cutlass.Float32,
+    ):
+        """Exact trellis_transform.py:92-101 BF16 ReLU^2 boundary for four elements."""
+        r0 = cutlass.max(
+            cutlass.BFloat16(uh0 * svu0).to(cutlass.Float32),
+            cutlass.Float32(0.0),
+        )
+        r1 = cutlass.max(
+            cutlass.BFloat16(uh1 * svu1).to(cutlass.Float32),
+            cutlass.Float32(0.0),
+        )
+        r2 = cutlass.max(
+            cutlass.BFloat16(uh2 * svu2).to(cutlass.Float32),
+            cutlass.Float32(0.0),
+        )
+        r3 = cutlass.max(
+            cutlass.BFloat16(uh3 * svu3).to(cutlass.Float32),
+            cutlass.Float32(0.0),
+        )
+        a0 = cutlass.BFloat16(r0 * r0).to(cutlass.Float32) * sd0
+        a1 = cutlass.BFloat16(r1 * r1).to(cutlass.Float32) * sd1
+        a2 = cutlass.BFloat16(r2 * r2).to(cutlass.Float32) * sd2
+        a3 = cutlass.BFloat16(r3 * r3).to(cutlass.Float32) * sd3
+        return a0, a1, a2, a3
+
+    @cute.jit
     def _run_activation_compact_ungated_relu2(
         self,
         fc1_bf16_flat: cute.Tensor,
@@ -8731,27 +8770,9 @@ class W4A16FusedMoeKernel:
                 svu2, svu3 = f16x2_to_f32x2(svu23)
                 sd0, sd1 = f16x2_to_f32x2(sd01)
                 sd2, sd3 = f16x2_to_f32x2(sd23)
-                # Exact trellis_transform.py:92-101 BF16 ReLU^2 boundary.
-                r0 = cutlass.max(
-                    cutlass.BFloat16(uh0 * svu0).to(cutlass.Float32),
-                    cutlass.Float32(0.0),
+                a0, a1, a2, a3 = self._rotated_relu2_quad(
+                    uh0, uh1, uh2, uh3, svu0, svu1, svu2, svu3, sd0, sd1, sd2, sd3
                 )
-                r1 = cutlass.max(
-                    cutlass.BFloat16(uh1 * svu1).to(cutlass.Float32),
-                    cutlass.Float32(0.0),
-                )
-                r2 = cutlass.max(
-                    cutlass.BFloat16(uh2 * svu2).to(cutlass.Float32),
-                    cutlass.Float32(0.0),
-                )
-                r3 = cutlass.max(
-                    cutlass.BFloat16(uh3 * svu3).to(cutlass.Float32),
-                    cutlass.Float32(0.0),
-                )
-                a0 = cutlass.BFloat16(r0 * r0).to(cutlass.Float32) * sd0
-                a1 = cutlass.BFloat16(r1 * r1).to(cutlass.Float32) * sd1
-                a2 = cutlass.BFloat16(r2 * r2).to(cutlass.Float32) * sd2
-                a3 = cutlass.BFloat16(r3 * r3).to(cutlass.Float32) * sd3
                 o0, o1, o2, o3 = self._had128_quad(a0, a1, a2, a3, lane)
                 out_byte_off = (Int64(row) * isz_i64 + col0_i64) * Int64(2)
                 st_global_v2_u32(
@@ -8848,27 +8869,9 @@ class W4A16FusedMoeKernel:
                         uh0, uh1, uh2, uh3 = self._had128_quad_branchless(
                             u0, u1, u2, u3, sg0, sg1, sg2, sg3, sg4
                         )
-                        # Exact trellis_transform.py:92-101 BF16 ReLU^2 boundary.
-                        r0 = cutlass.max(
-                            cutlass.BFloat16(uh0 * svu0).to(cutlass.Float32),
-                            cutlass.Float32(0.0),
+                        a0, a1, a2, a3 = self._rotated_relu2_quad(
+                            uh0, uh1, uh2, uh3, svu0, svu1, svu2, svu3, sd0, sd1, sd2, sd3
                         )
-                        r1 = cutlass.max(
-                            cutlass.BFloat16(uh1 * svu1).to(cutlass.Float32),
-                            cutlass.Float32(0.0),
-                        )
-                        r2 = cutlass.max(
-                            cutlass.BFloat16(uh2 * svu2).to(cutlass.Float32),
-                            cutlass.Float32(0.0),
-                        )
-                        r3 = cutlass.max(
-                            cutlass.BFloat16(uh3 * svu3).to(cutlass.Float32),
-                            cutlass.Float32(0.0),
-                        )
-                        a0 = cutlass.BFloat16(r0 * r0).to(cutlass.Float32) * sd0
-                        a1 = cutlass.BFloat16(r1 * r1).to(cutlass.Float32) * sd1
-                        a2 = cutlass.BFloat16(r2 * r2).to(cutlass.Float32) * sd2
-                        a3 = cutlass.BFloat16(r3 * r3).to(cutlass.Float32) * sd3
                         o0, o1, o2, o3 = self._had128_quad_branchless(
                             a0, a1, a2, a3, sg0, sg1, sg2, sg3, sg4
                         )

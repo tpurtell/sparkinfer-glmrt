@@ -302,7 +302,16 @@ class MixedTrellisBuffers:
     fc2_scratch: torch.Tensor
     workspace: torch.Tensor
     ws_a8_contract: FitqWsA8ScratchContract | None = None
-    allocation_owners: dict[str, str] | None = None
+
+    @property
+    def allocation_owners(self) -> dict[str, str] | None:
+        """Explicit storage-owner map for dtype-aliased buffer views (e.g. BF16 fc2 -> rotation_gate).
+
+        Exposed as a property rather than a dataclass field so callers iterating
+        ``dataclasses.fields(buffers)`` (such as shipping CuteAFD AOT exporters)
+        observe the exact unchanged device-buffer field inventory.
+        """
+        return getattr(self, "_allocation_owners", None)
 
 
 class MixedTrellisTier(Protocol):
@@ -1197,6 +1206,39 @@ class W4A16MixedTrellisKernel:
         )
 
     @cute.jit
+    def _rotate_ungated_up_quad(
+        self,
+        x0: cutlass.Float32,
+        x1: cutlass.Float32,
+        x2: cutlass.Float32,
+        x3: cutlass.Float32,
+        up_suh: cute.Tensor,
+        a_up: cute.Tensor,
+        expert_j: Int32,
+        token: Int32,
+        j: Int32,
+        col: Int32,
+        lane: Int32,
+    ):
+        s_off = Int64(expert_j) * Int64(self.hidden_size) + Int64(col)
+        out_off = (Int64(token) * Int64(self.top_k) + Int64(j)) * Int64(self.hidden_size) + Int64(col)
+        sw0, sw1 = ld_global_nc_v2_u32(get_ptr_as_int64(up_suh, s_off))
+        s0, s1 = half2_to_float2_scaled(sw0, cutlass.Float32(1.0))
+        s2, s3 = half2_to_float2_scaled(sw1, cutlass.Float32(1.0))
+        v0, v1 = half2_to_float2_scaled(
+            pack_f32x2_to_f16x2(x0 * s0, x1 * s1), cutlass.Float32(1.0)
+        )
+        v2, v3 = half2_to_float2_scaled(
+            pack_f32x2_to_f16x2(x2 * s2, x3 * s3), cutlass.Float32(1.0)
+        )
+        h0, h1, h2, h3 = self.driver._had128_quad(v0, v1, v2, v3, lane)
+        st_global_v2_u32(
+            get_ptr_as_int64(a_up, out_off),
+            pack_f32x2_to_f16x2(h0, h1),
+            pack_f32x2_to_f16x2(h2, h3),
+        )
+
+    @cute.jit
     def _run_input_rotation_token_major(
         self,
         x_input: cute.Tensor,
@@ -1275,22 +1317,8 @@ class W4A16MixedTrellisKernel:
                                     pack_f32x2_to_f16x2(h2, h3),
                                 )
                         else:
-                            s_off = Int64(expert_j) * Int64(self.hidden_size) + Int64(col)
-                            out_off = (Int64(token) * Int64(self.top_k) + Int64(j)) * Int64(self.hidden_size) + Int64(col)
-                            sw0, sw1 = ld_global_nc_v2_u32(get_ptr_as_int64(up_suh, s_off))
-                            s0, s1 = half2_to_float2_scaled(sw0, cutlass.Float32(1.0))
-                            s2, s3 = half2_to_float2_scaled(sw1, cutlass.Float32(1.0))
-                            v0, v1 = half2_to_float2_scaled(
-                                pack_f32x2_to_f16x2(x0 * s0, x1 * s1), cutlass.Float32(1.0)
-                            )
-                            v2, v3 = half2_to_float2_scaled(
-                                pack_f32x2_to_f16x2(x2 * s2, x3 * s3), cutlass.Float32(1.0)
-                            )
-                            h0, h1, h2, h3 = self.driver._had128_quad(v0, v1, v2, v3, lane)
-                            st_global_v2_u32(
-                                get_ptr_as_int64(a_up, out_off),
-                                pack_f32x2_to_f16x2(h0, h1),
-                                pack_f32x2_to_f16x2(h2, h3),
+                            self._rotate_ungated_up_quad(
+                                x0, x1, x2, x3, up_suh, a_up, expert_j, token, Int32(j), col, lane
                             )
                 blk += Int32(1)
             unit += unit_stride
@@ -1512,22 +1540,8 @@ class W4A16MixedTrellisKernel:
                                         pack_f32x2_to_f16x2(h2, h3),
                                     )
                             else:
-                                s_off = Int64(expert_j) * Int64(self.hidden_size) + Int64(col)
-                                out_off = (Int64(token) * Int64(self.top_k) + Int64(j)) * Int64(self.hidden_size) + Int64(col)
-                                sw0, sw1 = ld_global_nc_v2_u32(get_ptr_as_int64(up_suh, s_off))
-                                s0, s1 = half2_to_float2_scaled(sw0, cutlass.Float32(1.0))
-                                s2, s3 = half2_to_float2_scaled(sw1, cutlass.Float32(1.0))
-                                v0, v1 = half2_to_float2_scaled(
-                                    pack_f32x2_to_f16x2(x0 * s0, x1 * s1), cutlass.Float32(1.0)
-                                )
-                                v2, v3 = half2_to_float2_scaled(
-                                    pack_f32x2_to_f16x2(x2 * s2, x3 * s3), cutlass.Float32(1.0)
-                                )
-                                h0, h1, h2, h3 = self.driver._had128_quad(v0, v1, v2, v3, lane)
-                                st_global_v2_u32(
-                                    get_ptr_as_int64(a_up, out_off),
-                                    pack_f32x2_to_f16x2(h0, h1),
-                                    pack_f32x2_to_f16x2(h2, h3),
+                                self._rotate_ungated_up_quad(
+                                    x0, x1, x2, x3, up_suh, a_up, expert_j, token, Int32(j), col, lane
                                 )
                     blk += Int32(1)
             unit += unit_stride
@@ -2833,6 +2847,10 @@ def compile_mixed_trellis(
             raise ValueError("ungated mixed Trellis requires rotation_input_dtype='bf16'")
         if input_format != "bf16":
             raise ValueError("ungated mixed Trellis requires input_format='bf16'")
+        if _kimi_tp6_override:
+            raise ValueError("ungated mixed Trellis does not support _kimi_tp6_override")
+        if _k4_decode_override:
+            raise ValueError("ungated mixed Trellis does not support _k4_decode_override")
     if row_addresses and not 0 < int(size_m) <= 8192:
         raise ValueError("row-address WS capacity must be in 1..8192")
     if row_addresses and (not warp_specialized or activations != "a16"):
@@ -3061,7 +3079,7 @@ def compile_mixed_trellis(
                 row_addresses=row_addresses,
                 fc2_dtype=fc2_dtype,
             )
-        use_kimi_tp6 = (
+        use_kimi_tp6 = is_gated and (
             _kimi_tp6_override
             if _kimi_tp6_override is not None
             else (
@@ -3142,7 +3160,7 @@ def compile_mixed_trellis(
             compact_weights=bool(compact_weights),
             full_rotation_output_dtype=str(full_rotation_output_dtype),
         )
-        use_sm121_k4_decode = (
+        use_sm121_k4_decode = is_gated and (
             _k4_decode_override
             if _k4_decode_override is not None
             else (
@@ -3919,7 +3937,7 @@ def _make_mixed_trellis_buffers(
     else:
         fc2 = rotation_gate
         allocation_owners = None
-    return MixedTrellisBuffers(
+    buf = MixedTrellisBuffers(
         rotation_gate=rotation_gate,
         rotation_up=rotation_up,
         fc1=torch.empty((capacity_rows, fc1_cols), dtype=torch.float16, device=device),
@@ -3971,8 +3989,10 @@ def _make_mixed_trellis_buffers(
             dtype=torch.int32,
             device=device,
         ),
-        allocation_owners=allocation_owners,
     )
+    if allocation_owners is not None:
+        buf._allocation_owners = allocation_owners
+    return buf
 
 
 def make_mixed_trellis_segment_buffers(
@@ -4686,17 +4706,8 @@ def bind_mixed_trellis(
                 (1 if launch.broadcast_suh else total_experts) * launch.hidden_size,
             ),
         )
-    elif rotations.gate_suh is not None and int(rotations.gate_suh.numel()) > 0:
-        if (
-            rotations.gate_suh.dtype != torch.float16
-            or rotations.gate_suh.device != device
-            or not rotations.gate_suh.is_contiguous()
-            or int(rotations.gate_suh.data_ptr()) % 16 != 0
-        ):
-            raise ValueError(
-                f"mixed Trellis gate SUH must be contiguous fp16 on {device} "
-                "with at least 16-byte alignment"
-            )
+    elif rotations.gate_suh is not None:
+        raise ValueError("mixed Trellis gate SUH must be None for ungated activations")
     for name, table, expected_elements in rotation_checks:
         if (
             table.dtype != torch.float16
@@ -4710,9 +4721,7 @@ def bind_mixed_trellis(
                 f"with {expected_elements} elements and at least 16-byte alignment"
             )
     bound_gate_suh_ptr = (
-        rotations.gate_suh.data_ptr()
-        if (is_gated or (rotations.gate_suh is not None and int(rotations.gate_suh.numel()) > 0))
-        else rotations.up_suh.data_ptr()
+        rotations.gate_suh.data_ptr() if is_gated else rotations.up_suh.data_ptr()
     )
     w2_fitq_scale_bound: float | None = None
     fitq_ws_a8_accum_shift: int | None = None
@@ -5161,17 +5170,16 @@ def run_bound_mixed_trellis(
         )
     fitq_fused = bool(getattr(launch, "fitq_ws_a8_fused_reduce", False))
     fc2_is_bf16 = (not fitq_fused) and getattr(launch, "fc2_dtype", "fp16") == "bf16"
-    if not fitq_fused:
-        expected_fc2_dtype = torch.bfloat16 if fc2_is_bf16 else torch.float16
+    if fc2_is_bf16:
         if (
-            buffers.fc2.dtype != expected_fc2_dtype
+            buffers.fc2.dtype != torch.bfloat16
             or buffers.fc2.device != binding.device
             or not buffers.fc2.is_contiguous()
             or int(buffers.fc2.data_ptr()) % 16 != 0
         ):
             raise ValueError(
-                "mixed Trellis fc2 buffer must be contiguous, 16-byte-aligned "
-                f"{expected_fc2_dtype} on {binding.device}"
+                "mixed Trellis bf16 fc2 buffer must be contiguous, 16-byte-aligned "
+                f"torch.bfloat16 on {binding.device}"
             )
     fitq_accum_shift = (
         _validate_fitq_ws_a8_runtime_contract(x, topk_weights, topk_ids, binding, buffers)

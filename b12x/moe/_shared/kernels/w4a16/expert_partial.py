@@ -434,6 +434,12 @@ class ExpertPartial(PartialWriter):
             raise ValueError("fc2_dtype='bf16' requires rotated=True")
         if type(check_nonfinite) is not bool:
             raise ValueError("check_nonfinite must be a bool")
+        if check_nonfinite and type(self) is ExpertPartial:
+            raise ValueError(
+                "ExpertPartial does not implement non-finite checking; "
+                "use ExpertPartialChecked(..., check_nonfinite=True) or "
+                "compile_expert_partial_aot(..., check_nonfinite=True)"
+            )
         self.topk, self.rotated = topk, rotated
         self.fc2_dtype = fc2_dtype
         self.check_nonfinite = check_nonfinite
@@ -822,6 +828,18 @@ class ExpertPartialChecked(ExpertPartial):
     only a warp observing a non-finite value sets ``*nonfinite_flag |= 1`` from lane 0.
     """
 
+    def __init__(self, width, topk, format, rotated=True, *, fc2_dtype="fp16", check_nonfinite=True):
+        if check_nonfinite is not True:
+            raise ValueError("ExpertPartialChecked requires check_nonfinite=True")
+        super().__init__(
+            width,
+            topk,
+            format,
+            rotated=rotated,
+            fc2_dtype=fc2_dtype,
+            check_nonfinite=True,
+        )
+
     @cute.jit
     def __call__(self, fc2: cute.Pointer, svh: cute.Pointer, ids: cute.Pointer,
                  expert_map: cute.Pointer, row_map: cute.Pointer, out: cute.Pointer,
@@ -1207,6 +1225,7 @@ def compile_expert_partial_aot(
         operands = (*operands, Operand("nonfinite_flag", torch.uint32, "[1]", "inout", align=4))
         key = (*key, ("check_nonfinite", True))
         geometry["check_nonfinite"] = True
+        geometry["max_region_rows"] = op.max_region_rows
 
     return compile_program(op, name=f"expert_partial_{format}",
         operands=operands,

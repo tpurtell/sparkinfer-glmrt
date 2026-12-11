@@ -2,26 +2,31 @@
 
 Validates on SM120 (maxq) and SM121 (kakapo):
 1. Independent F32/BF16 numerical oracle matching trellis_transform.py BF16 ReLU^2 boundary
-   across BOTH live rank widths (768 and 640) AND mixed-width TP6 compact (171x640+85x768,
-   170x640+86x768), explicitly verifying the 640-wide 4th N192 tile tail (cols 576..639,
-   rem_n16=4, row_bytes=512 B) + NaN-poisoned tail slots past 640!
+   (with exact butterfly H128 + BF16 RN-vs-RZ ULP verification) across BOTH live rank widths
+   (768 and 640) AND mixed-width TP6 compact (171x640+85x768, 170x640+86x768), explicitly
+   verifying the 640-wide 4th N192 tile tail (cols 576..639, rem_n16=4, row_bytes=512 B) +
+   NaN-poisoned tail slots past 640!
 2. Cooperative decode (m1, m16, m80, m128) + WS prefill (m256, m1024, m2048, m2752, m4096;
-   both N128 (64,128,64,256) and N192 (64,192,64,256)) with fc2_dtype="bf16", end-to-end
-   through compile_ergo_exl3_rot_partial_aot for all 4 wire formats (bf16, nvfp4, fp8, i8)
-   and through run_bound_mixed_trellis (v41_exl3_sum).
+   both N128 (64,128,64,256) and N192 (64,192,64,256)) with fc2_dtype="bf16", PLUS BOTH
+   ungated input-rotation paths (ws_prerotate=True / default AND token_major_rotation=True),
+   end-to-end through compile_ergo_exl3_rot_partial_aot for all 4 canonical wire formats
+   (bf16, nvfp4r, fp8, i8) and through run_bound_mixed_trellis (v41_exl3_sum).
 3. Layer-5 high-magnitude activation stress test (|fc2| ~ 65k-90k, post-invH128 > 100k):
    proves fc2_dtype="bf16" stays finite & accurate with nonfinite_flag==0 where
    fc2_dtype="fp16" overflows to +-Inf and sets nonfinite_flag==1.
-4. Permanent fail-closed nonfinite_flag injection across all 4 wire formats (bf16, nvfp4,
+4. Permanent fail-closed nonfinite_flag injection across all 4 wire formats (bf16, nvfp4r,
    fp8, i8): NaN/+Inf/-Inf in fc2 or down_svh -> flag==1; clean inputs or non-finite in
    unrouted/remote-expert fc2 -> flag==0.
-5. 64-bit Int64 big-offset addressing test past the 2^31 byte boundary (both ExpertPartial
-   with high row_map indices and grouped MoE high-offset buffers).
-6. Frozen-callable multi-M CUDA graph capture/replay (kernel_resolution_guard, zero replay
-   allocations) + 9-point strict bitwise decode/verify invariance across
-   M in {1, 2, 11, 12, 16, 17, 64, 80, 128} on BOTH live widths (768 and 640) and across
-   DECODE_ROWS=64 / DECODE_ROWS=128 capacities.
-7. Muse TP6 (width=4096, 6-pointer ABI) bitwise non-regression smoke test.
+5. 64-bit Int64 big-offset addressing test past the 2^31 byte boundary: ExpertPartialChecked
+   across all 4 canonical wire formats (bf16, i8, fp8, nvfp4r) with row_map=[17000] (> 2.23 GiB)
+   AND grouped MoE executing with high-offset (> 2.15 GiB) buffer views.
+6. Frozen-callable multi-M CUDA graph capture & multi-replay with in-place input mutations
+   (kernel_resolution_guard, memory_stats allocation-count invariance, stable addresses,
+   bitwise match vs eager) + full multi-row 9-point strict bitwise decode/verify invariance
+   across ALL live rows 0..M-1 for M in {1, 2, 11, 12, 16, 17, 64, 80, 128} on BOTH live
+   widths (768 and 640) and across DECODE_ROWS=64 / DECODE_ROWS=128 capacities.
+7. Muse TP6 (width=4096, 6-pointer ABI) bitwise exact (0-bit diff) verification against the
+   independent IEEE CPU reference, legacy GPU PartialWriter oracle, and 7-pointer checked ABI.
 """
 from __future__ import annotations
 
@@ -61,6 +66,7 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
 )
 from tests._reference.native_trellis import Reference
 from tests.integration._partial_writer_oracle import compile_partial_writer_oracle_aot
+from tests.integration.test_cuteafd_tp_replies import _encode as _tp_encode, _unrotate as _tp_unrotate
 
 
 def _sm12x_available() -> bool:
@@ -98,9 +104,71 @@ def _had128_matrix(device: torch.device) -> torch.Tensor:
     return out.to(device=device)
 
 
-def _apply_h128(x: torch.Tensor, h128: torch.Tensor) -> torch.Tensor:
-    orig_shape = x.shape
-    return (x.float().reshape(-1, 128) @ h128).reshape(orig_shape)
+def _apply_h128(x: torch.Tensor, _h128: torch.Tensor | None = None) -> torch.Tensor:
+    """Exact 7-stage Walsh-Hadamard butterfly + * float32(0.088388347648) matching _had128_quad."""
+    work = x.float().reshape(*x.shape[:-1], -1, 128)
+    for stage in range(7):
+        pairs = work.reshape(*work.shape[:-1], -1, 2, 1 << stage)
+        lo, hi = pairs[..., 0, :].clone(), pairs[..., 1, :].clone()
+        work = torch.stack((lo + hi, lo - hi), -2).reshape_as(work)
+    return (work * np.float32(0.088388347648)).reshape_as(x)
+
+
+def _bf16_ordered_int(x: torch.Tensor) -> torch.Tensor:
+    """Map finite BF16 values to monotonic int32 ordinals (with +0 == -0 == 0)."""
+    u = x.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+    return torch.where((u & 0x8000) != 0, 0x8000 - u, u)
+
+
+def _assert_fc2_bf16_rn_rounding(
+    fc2_actual: torch.Tensor,
+    activated_actual: torch.Tensor,
+    topk_ids: torch.Tensor,
+    fix: _ErgoCompactFixture,
+    label: str,
+) -> None:
+    """[N1] Prove FC2 BF16 store uses IEEE RN (would catch RZ or satfinite).
+
+    Computes exact F32 ``activated_actual @ w_down_ref`` for every live route (isolating
+    the FC2 MMA + BF16 store rounding from upstream FC1/ReLU^2 drift) and checks:
+      1. >= 99.9% of all elements are within 1 BF16 ULP of F32->BF16 RN;
+      2. max ULP error on non-tiny elements (|x| >= 1e-2 * rms) is <= 2 ULP;
+      3. on elements where RN and RZ disagree (|x| >= 1e-2 * rms), >= 99.5% match RN
+         (an RZ kernel would drop to ~0% on this set).
+    """
+    m, topk = topk_ids.shape
+    act_3d = activated_actual[: m * topk].reshape(m, topk, fix.i_max)
+    fc2_f32 = torch.empty((m, topk, fix.hidden), dtype=torch.float32, device=fc2_actual.device)
+    for tok in range(m):
+        for slot in range(topk):
+            e = int(topk_ids[tok, slot].item())
+            w_e = fix.widths[e]
+            fc2_f32[tok, slot] = act_3d[tok, slot, :w_e].float() @ fix.w_down_ref[e].float()
+
+    fc2_rn = fc2_f32.to(torch.bfloat16)
+    fc2_rz = ((fc2_f32.contiguous().view(torch.int32) >> 16) & 0xFFFF).to(torch.int16).view(torch.bfloat16)
+
+    ulp_rn = (_bf16_ordered_int(fc2_actual) - _bf16_ordered_int(fc2_rn)).abs()
+    frac_le1 = float((ulp_rn <= 1).float().mean().item())
+    assert frac_le1 >= 0.999, f"{label}: BF16 RN ULP<=1 fraction={frac_le1:.6f} < 0.999"
+
+    rms = float(fc2_f32.square().mean().sqrt().item())
+    sig_mask = fc2_f32.abs() >= (0.01 * max(rms, 1e-6))
+    assert sig_mask.any(), f"{label}: expected non-trivial FC2 magnitudes"
+    max_sig_ulp = int(ulp_rn[sig_mask].max().item())
+    assert max_sig_ulp <= 2, f"{label}: BF16 RN max ULP={max_sig_ulp} > 2 on significant elements"
+
+    rn_vs_rz_mask = sig_mask & (fc2_rn.view(torch.int16) != fc2_rz.view(torch.int16))
+    assert int(rn_vs_rz_mask.sum().item()) > 100, f"{label}: insufficient RN-vs-RZ probe elements"
+    rn_match = float(
+        (fc2_actual.view(torch.int16)[rn_vs_rz_mask] == fc2_rn.view(torch.int16)[rn_vs_rz_mask])
+        .float()
+        .mean()
+        .item()
+    )
+    assert rn_match >= 0.995, (
+        f"{label}: BF16 RN-vs-RZ discriminator match={rn_match:.6f} < 0.995 (suspected RZ/wrong rounding!)"
+    )
 
 
 @dataclass
@@ -524,6 +592,7 @@ def test_ergo_grouped_dual_width_and_mixed_tp6_oracle(
     )
     assert rel_l2_fc2.item() < 0.015, f"{width_mode}/{mode}: fc2 rel_l2={rel_l2_fc2.item():.5f}"
     assert cos_fc2.item() > 0.9995, f"{width_mode}/{mode}: fc2 cos={cos_fc2.item():.6f}"
+    _assert_fc2_bf16_rn_rounding(fc2_actual, buffers.activated, topk_ids, fix, f"{width_mode}/{mode}")
 
     # Verify full v41_exl3_sum (run_bound_mixed_trellis) with fc2_dtype="bf16"
     summed = run_bound_mixed_trellis(x, topk_weights, topk_ids, binding, buffers).clone()
@@ -533,13 +602,12 @@ def test_ergo_grouped_dual_width_and_mixed_tp6_oracle(
     assert torch.isfinite(summed).all()
     assert rel_l2_sum.item() < 0.015, f"{width_mode}/{mode}: sum rel_l2={rel_l2_sum.item():.5f}"
 
-    # End-to-end through compile_ergo_exl3_rot_partial_aot for all 4 Phase 1a wire formats!
+    # End-to-end through compile_ergo_exl3_rot_partial_aot for all 4 Phase 1a canonical wire formats!
     if mode in ("coop_m16", "ws_n192_m256") and width_mode in ("all_640", "mixed_tp6"):
         row_map = _u32_arange(live_m, device)
-        for fmt in ("bf16", "nvfp4", "fp8", "i8"):
+        for fmt in ("bf16", "nvfp4r", "fp8", "i8"):
             prog = compile_ergo_exl3_rot_partial_aot(format=fmt, fc2_dtype="bf16")
-            record_fmt = "nvfp4r" if fmt == "nvfp4" else fmt
-            stride = partial_row_bytes(hidden, record_fmt)
+            stride = partial_row_bytes(hidden, fmt)
             out_wire = (
                 torch.empty((live_m, topk, hidden), dtype=torch.bfloat16, device=device)
                 if fmt == "bf16"
@@ -558,10 +626,151 @@ def test_ergo_grouped_dual_width_and_mixed_tp6_oracle(
             )
             torch.cuda.synchronize()
             assert _u32_scalar(nf_flag) == 0, f"unexpected nonfinite_flag on clean {fmt} output"
-            decoded = _decode_wire_partial(out_wire, record_fmt, hidden).to(device)
+            decoded = _decode_wire_partial(out_wire, fmt, hidden).to(device)
             rel_wire = (decoded - restored_ref).norm() / restored_ref.norm().clamp_min(1e-6)
-            tol = {"bf16": 0.015, "i8": 0.025, "fp8": 0.05, "nvfp4": 0.16}[fmt]
+            tol = {"bf16": 0.015, "i8": 0.025, "fp8": 0.05, "nvfp4r": 0.16}[fmt]
             assert rel_wire.item() < tol, f"{width_mode}/{mode}/{fmt}: wire rel_l2={rel_wire.item():.5f}"
+
+
+@pytest.mark.parametrize(
+    ("case_name", "size_m", "live_m", "tiles", "blk", "ws", "ws_prerotate", "ws_dyn", "token_major"),
+    [
+        ("ws_prerotate_n128", 256, 24, (64, 128, 64, 256), 16, True, True, False, False),
+        ("ws_prerotate_n192_b64_dyn", 256, 48, (64, 192, 64, 256), 64, True, True, True, False),
+        ("ws_prerotate_default_auto", 256, 24, (64, 192, 64, 256), 16, True, None, False, False),
+        ("coop_token_major_m16", 16, 11, (64, 128, 64, 128), 8, False, None, False, True),
+        ("coop_token_major_m128", 128, 37, (64, 128, 64, 128), 8, False, None, False, True),
+    ],
+)
+def test_ergo_ungated_input_rotation_modes_ws_prerotate_and_token_major(
+    case_name: str,
+    size_m: int,
+    live_m: int,
+    tiles: tuple[int, int, int, int],
+    blk: int,
+    ws: bool,
+    ws_prerotate: bool | None,
+    ws_dyn: bool,
+    token_major: bool,
+) -> None:
+    """[I4] Exercises BOTH previously untested ungated input-rotation GPU paths:
+      - ws_prerotate=True (hoisted WS prerotation, the SM120 default when ws_prerotate=None)
+      - token_major_rotation=True (cooperative token-major input rotation)
+    on mixed 640/768 compact widths with fc2_dtype='bf16', NaN-poisoned tail slots past 640,
+    BF16 RN ULP verification, ExpertPartialChecked nonfinite_flag==0, and parity against the
+    in-tile / per-route control path.
+    """
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    hidden, i_max, topk, num_experts = ERGO_HIDDEN, 768, ERGO_TOPK, 16
+    widths = [640 if (e % 3 != 0) else 768 for e in range(num_experts)]
+    fix = _build_ergo_compact_fixture(
+        hidden=hidden, i_max=i_max, widths=widths, device=device, seed=404 + len(case_name)
+    )
+    h128 = _had128_matrix(device)
+    max_blocks = (max_packed_route_slots(size_m * topk, blk, num_experts) + blk - 1) // blk
+
+    def _compile_and_run(*, prerot: bool | None, tok_maj: bool):
+        launch = compile_mixed_trellis(
+            size_m=size_m,
+            hidden_size=hidden,
+            intermediate_size=i_max,
+            tier0_num_experts=num_experts,
+            tier1_num_experts=1,
+            top_k=topk,
+            max_m_blocks=max_blocks,
+            sms=props.multi_processor_count,
+            max_shared_mem=props.shared_memory_per_block_optin,
+            force_tile_config=tiles,
+            tier0_bits=4,
+            tier1_bits=5,
+            trellis_codebook="mul1",
+            activation="relu2",
+            moe_block_size=blk,
+            rotation_input_dtype="bf16",
+            full_rotation_output_dtype="bf16",
+            fc2_dtype="bf16",
+            route_num_experts=num_experts,
+            compact_weights=True,
+            warp_specialized=ws,
+            ws_prerotate=prerot,
+            ws_dynamic_tiles=ws_dyn,
+            token_major_rotation=tok_maj,
+        )
+        buffers = make_mixed_trellis_buffers(launch, device=device, sms=props.multi_processor_count)
+        assert buffers.fc2.dtype == torch.bfloat16
+        assert buffers.rotation_up is buffers.rotation_gate
+        assert buffers.allocation_owners == {"fc2": "rotation_gate"}
+        binding = bind_mixed_trellis(
+            fix.tier0,
+            fix.tier1,
+            fix.global_to_combined,
+            fix.descriptor_map,
+            fix.rotations,
+            launch,
+            gate_experts=(0, 0),
+            up_experts=(num_experts, 0),
+        )
+        warmup_mixed_trellis_route_pack(launch, buffers, expert_map=fix.global_to_combined)
+        buffers.fc1[:, 640:].fill_(float("nan"))
+        buffers.activated[:, 640:].fill_(float("nan"))
+        fc2_out = _run_grouped_fc2_only(x, topk_weights, topk_ids, binding, buffers).clone()
+        act_snap = buffers.activated[: live_m * topk].clone()
+        torch.cuda.synchronize()
+        return launch, fc2_out, act_snap
+
+    torch.manual_seed(40442)
+    x = (torch.randn(live_m, hidden, device=device) * 0.15).to(torch.bfloat16).contiguous()
+    topk_ids = torch.stack(
+        [torch.randperm(num_experts, device=device, dtype=torch.int32)[:topk] for _ in range(live_m)]
+    ).contiguous()
+    topk_weights = torch.softmax(torch.randn(live_m, topk, device=device), dim=-1).contiguous()
+
+    launch, fc2_actual, act_actual = _compile_and_run(prerot=ws_prerotate, tok_maj=token_major)
+    if ws:
+        expected_prerot = (props.minor == 0) if ws_prerotate is None else ws_prerotate
+        assert launch.ws_prerotate is expected_prerot, (
+            f"{case_name}: expected ws_prerotate={expected_prerot}, got {launch.ws_prerotate}"
+        )
+
+    assert fc2_actual.dtype == torch.bfloat16
+    assert torch.isfinite(fc2_actual).all()
+    assert torch.count_nonzero(fc2_actual).item() > 0
+
+    fc2_ref, restored_ref = _ergo_oracle_fc2_and_restored(x, topk_ids, fix, h128, fc2_dtype="bf16")
+    rel_l2 = (fc2_actual.float() - fc2_ref.float()).norm() / fc2_ref.float().norm().clamp_min(1e-6)
+    cos = torch.nn.functional.cosine_similarity(
+        fc2_actual.float().flatten(), fc2_ref.float().flatten(), dim=0
+    )
+    assert rel_l2.item() < 0.015, f"{case_name}: fc2 rel_l2={rel_l2.item():.5f}"
+    assert cos.item() > 0.9995, f"{case_name}: fc2 cos={cos.item():.6f}"
+    _assert_fc2_bf16_rn_rounding(fc2_actual, act_actual, topk_ids, fix, case_name)
+
+    # Bitwise parity against the control rotation path (ws_prerotate=False / token_major_rotation=False)
+    _, fc2_ctrl, _ = _compile_and_run(prerot=False if ws else None, tok_maj=False)
+    assert torch.equal(fc2_actual, fc2_ctrl), (
+        f"{case_name}: ungated input-rotation path diverged from control rotation path!"
+    )
+
+    # End-to-end through ExpertPartialChecked -> nonfinite_flag == 0
+    prog_i8 = compile_ergo_exl3_rot_partial_aot(format="i8", fc2_dtype="bf16")
+    out_i8 = torch.empty((live_m, topk, partial_row_bytes(hidden, "i8")), dtype=torch.uint8, device=device)
+    nf_flag = _u32_zeros(1, device)
+    prog_i8.launch(
+        fc2_actual,
+        fix.down_svh_ref[:num_experts],
+        topk_ids,
+        fix.global_to_combined,
+        _u32_arange(live_m, device),
+        out_i8,
+        nf_flag,
+        scalars=[live_m, live_m, num_experts, num_experts],
+    )
+    torch.cuda.synchronize()
+    assert _u32_scalar(nf_flag) == 0, f"{case_name}: unexpected nonfinite_flag on clean output"
+    decoded = _decode_wire_partial(out_i8, "i8", hidden).to(device)
+    rel_wire = (decoded - restored_ref).norm() / restored_ref.norm().clamp_min(1e-6)
+    assert rel_wire.item() < 0.025, f"{case_name}: i8 wire rel_l2={rel_wire.item():.5f}"
 
 
 def test_layer5_high_magnitude_bf16_vs_fp16_cliff() -> None:
@@ -681,16 +890,15 @@ def test_layer5_high_magnitude_bf16_vs_fp16_cliff() -> None:
     assert flags["fp16"] == 1, "expected ExpertPartialChecked to catch FP16 overflow"
 
 
-@pytest.mark.parametrize("fmt", ["bf16", "nvfp4", "fp8", "i8"])
+@pytest.mark.parametrize("fmt", ["bf16", "nvfp4r", "fp8", "i8"])
 def test_expert_partial_checked_nonfinite_fault_injection(fmt: str) -> None:
-    """Permanent fail-closed nonfinite_flag across all 4 wire formats (including i8 BEFORE
+    """Permanent fail-closed nonfinite_flag across all 4 canonical wire formats (including i8 BEFORE
     sanitize_f32_for_kv_quant!): catches NaN/+Inf/-Inf in fc2 or down_svh, stays 0 on clean
     inputs and on non-finite values in remote/unrouted expert slots.
     """
     device = torch.device("cuda", torch.cuda.current_device())
     hidden, topk, rows, local_experts, experts = ERGO_HIDDEN, ERGO_TOPK, 4, 8, 16
-    record_fmt = "nvfp4r" if fmt == "nvfp4" else fmt
-    stride = partial_row_bytes(hidden, record_fmt)
+    stride = partial_row_bytes(hidden, fmt)
     prog = compile_ergo_exl3_rot_partial_aot(format=fmt, fc2_dtype="bf16")
 
     torch.manual_seed(57499)
@@ -753,15 +961,19 @@ def test_expert_partial_checked_nonfinite_fault_injection(fmt: str) -> None:
 
 
 def test_int64_big_offset_addressing_past_2gb() -> None:
-    """AGENTS.md 64-bit addressing rule: park live fc2 rows past the 2^31 byte boundary
-    (> 2.15 GiB) and prove ExpertPartialChecked matches low-offset output bit-for-bit.
+    """[N3] AGENTS.md 64-bit addressing rule:
+    1. Park live fc2 rows past the 2^31 byte boundary (> 2.23 GiB) and prove ExpertPartialChecked
+       matches low-offset output bit-for-bit across ALL 4 canonical wire formats
+       (bf16, i8, fp8, nvfp4r).
+    2. Run grouped MoE with rotation_gate/fc2 sliced past the 2^31 byte offset inside a >2.2 GiB
+       backing pool and prove bit-for-bit equality with standard low-offset buffers.
     """
     device = torch.device("cuda", torch.cuda.current_device())
     hidden, topk, local_experts = ERGO_HIDDEN, ERGO_TOPK, 4
     # Row byte stride for fc2[row, topk, hidden] bf16 = 8 * 8192 * 2 = 131,072 bytes.
     # 2^31 / 131,072 = 16,384 rows -> park live row at 17,000 (~2.23 GiB > 2^31 bytes!).
     high_row = 17000
-    total_rows = high_row + 2
+    total_rows = high_row + 16
     # Allocate mostly-uninitialized big pool (~2.23 GiB bf16) and populate only row 0 and high_row.
     big_fc2 = torch.empty((total_rows, topk, hidden), dtype=torch.bfloat16, device=device)
     torch.manual_seed(6464)
@@ -778,10 +990,9 @@ def test_int64_big_offset_addressing_past_2gb() -> None:
     ids[high_row].copy_(route_pattern)
     expert_map = torch.arange(local_experts, dtype=torch.int32, device=device)
 
-    for fmt in ("bf16", "i8", "nvfp4"):
+    for fmt in ("bf16", "i8", "fp8", "nvfp4r"):
         prog = compile_ergo_exl3_rot_partial_aot(format=fmt, fc2_dtype="bf16")
-        record_fmt = "nvfp4r" if fmt == "nvfp4" else fmt
-        stride = partial_row_bytes(hidden, record_fmt)
+        stride = partial_row_bytes(hidden, fmt)
         out_lo = (
             torch.empty((1, topk, hidden), dtype=torch.bfloat16, device=device)
             if fmt == "bf16"
@@ -805,20 +1016,81 @@ def test_int64_big_offset_addressing_past_2gb() -> None:
         torch.cuda.synchronize()
         assert _u32_scalar(flag_lo) == 0 and _u32_scalar(flag_hi) == 0
         assert torch.equal(out_lo, out_hi), f"Int64 big-offset mismatch for {fmt}"
-    del big_fc2
+
+    # Part 2: Grouped MoE executing with rotation_gate / rotation_up / fc2 views parked >2.15 GiB
+    # into the big pool, proving 64-bit pointer arithmetic matches low-offset buffers bit-for-bit.
+    props = torch.cuda.get_device_properties(device)
+    num_experts = 8
+    fix = _build_ergo_compact_fixture(
+        hidden=hidden, i_max=768, widths=[640, 768] * 4, device=device, seed=6465, decode_reference=False
+    )
+    launch = compile_mixed_trellis(
+        size_m=16,
+        hidden_size=hidden,
+        intermediate_size=768,
+        tier0_num_experts=num_experts,
+        tier1_num_experts=1,
+        top_k=topk,
+        max_m_blocks=(max_packed_route_slots(16 * topk, 8, num_experts) + 7) // 8,
+        sms=props.multi_processor_count,
+        max_shared_mem=props.shared_memory_per_block_optin,
+        force_tile_config=(64, 128, 64, 128),
+        tier0_bits=4,
+        tier1_bits=5,
+        trellis_codebook="mul1",
+        activation="relu2",
+        moe_block_size=8,
+        rotation_input_dtype="bf16",
+        full_rotation_output_dtype="bf16",
+        fc2_dtype="bf16",
+        route_num_experts=num_experts,
+        compact_weights=True,
+        warp_specialized=False,
+    )
+    binding = bind_mixed_trellis(
+        fix.tier0, fix.tier1, fix.global_to_combined, fix.descriptor_map, fix.rotations,
+        launch, gate_experts=(0, 0), up_experts=(num_experts, 0),
+    )
+    buf_lo = make_mixed_trellis_buffers(launch, device=device, sms=props.multi_processor_count)
+    buf_hi = make_mixed_trellis_buffers(launch, device=device, sms=props.multi_processor_count)
+    # Re-point buf_hi's rotation_gate / rotation_up / fc2 to the tail of big_fc2 (> 2.23 GiB offset)
+    tail_fp16 = big_fc2[high_row : high_row + 16].view(torch.float16).reshape(16 * topk, hidden)
+    assert tail_fp16.data_ptr() - big_fc2.data_ptr() > (1 << 31)
+    assert tail_fp16.is_contiguous() and (tail_fp16.data_ptr() % 16 == 0)
+    buf_hi.rotation_gate = tail_fp16
+    buf_hi.rotation_up = tail_fp16
+    buf_hi.fc2 = tail_fp16.view(torch.bfloat16)
+    warmup_mixed_trellis_route_pack(launch, buf_lo, expert_map=fix.global_to_combined)
+    warmup_mixed_trellis_route_pack(launch, buf_hi, expert_map=fix.global_to_combined)
+
+    x = (torch.randn(4, hidden, device=device) * 0.15).to(torch.bfloat16).contiguous()
+    tids = torch.stack(
+        [torch.randperm(num_experts, device=device, dtype=torch.int32)[:topk] for _ in range(4)]
+    ).contiguous()
+    tw = torch.softmax(torch.randn(4, topk, device=device), dim=-1).contiguous()
+    fc2_lo = _run_grouped_fc2_only(x, tw, tids, binding, buf_lo).clone()
+    fc2_hi = _run_grouped_fc2_only(x, tw, tids, binding, buf_hi).clone()
+    torch.cuda.synchronize()
+    assert torch.equal(fc2_lo, fc2_hi), "Grouped MoE high-offset buffer view diverged!"
+
+    del big_fc2, buf_lo, buf_hi
     torch.cuda.empty_cache()
 
 
 @pytest.mark.parametrize("width", [768, 640])
 def test_nine_point_bitwise_invariance_and_frozen_graph_replay(width: int) -> None:
-    """Unified Decode/Verify ABI (#597) + Rev 3 §4.2:
+    """[I3] + [N2] Unified Decode/Verify ABI (#597) + Rev 3 §4.2:
     - Compiles ONE uniform cooperative kernel at capacity DECODE_ROWS=128 (and verifies
-      DECODE_ROWS=64 capacity produces bitwise identical outputs too!).
+      DECODE_ROWS=64 capacity produces bitwise identical outputs across ALL live rows!).
     - Under kernel_resolution_guard (frozen resolution, zero new compiles):
-      verifies strict bit-for-bit identical row-0 fc2 and i8/bf16 wire partial outputs across
-      all 9 live row counts M in {1, 2, 11, 12, 16, 17, 64, 80, 128}.
-    - Captures and replays CUDA graphs across multiple live counts with zero replay allocations
-      and stable buffer addresses.
+      verifies strict bit-for-bit identical fc2 AND i8 wire partial outputs across ALL live
+      rows 0..M-1 (covering varying intra-block MMA positions and partially filled block
+      tails!) for all 9 live row counts M in {1, 2, 11, 12, 16, 17, 64, 80, 128} against
+      the M=128 reference.
+    - Captures CUDA graphs for M=1 and M=17, mutates x_g/ids_g/w_g IN PLACE across 3
+      distinct replays, asserts zero allocator calls via torch.cuda.memory_stats(), stable
+      buffer addresses, nonfinite_flag==0, and bitwise equality of ALL graph_m rows against
+      eager runs.
     """
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
@@ -875,56 +1147,65 @@ def test_nine_point_bitwise_invariance_and_frozen_graph_replay(width: int) -> No
 
     torch.manual_seed(12864)
     x_full = (torch.randn(128, hidden, device=device) * 0.2).to(torch.bfloat16).contiguous()
-    ids_full = torch.stack(
-        [torch.randperm(num_experts, device=device, dtype=torch.int32)[:topk] for _ in range(128)]
-    ).contiguous()
+    # Deliberately mix heavily shared hot experts (0..3) and varied experts (0..15) so routes
+    # land at every intra-block position 0..7 AND partially filled block tails across M.
+    rows_ids = []
+    for r in range(128):
+        perm = torch.randperm(num_experts, device=device, dtype=torch.int32)
+        hot = torch.tensor([0, 1, 2, 3], device=device, dtype=torch.int32)
+        rest = perm[~torch.isin(perm, hot)][: topk - 4]
+        rows_ids.append(torch.cat([hot, rest]))
+    ids_full = torch.stack(rows_ids).contiguous()
     weights_full = torch.softmax(torch.randn(128, topk, device=device), dim=-1).contiguous()
 
-    row_map_1 = _u32_tensor([0], device)
-    out_i8_ref = torch.empty((1, topk, stride_i8), dtype=torch.uint8, device=device)
-    flag_ref = _u32_zeros(1, device)
-
     nine_points = (1, 2, 11, 12, 16, 17, 64, 80, 128)
-    ref_fc2_row0: torch.Tensor | None = None
-    ref_i8_row0: torch.Tensor | None = None
 
-    with kernel_resolution_guard("ergo574 9-point invariance"):
+    with kernel_resolution_guard("ergo574 9-point full-row invariance"):
+        # Reference at M=128 across ALL 128 rows (fc2 AND i8 wire records).
+        ref_fc2_128 = _run_grouped_fc2_only(x_full, weights_full, ids_full, bind_128, buf_128).clone()
+        ref_i8_128 = torch.empty((128, topk, stride_i8), dtype=torch.uint8, device=device)
+        flag_128 = _u32_zeros(1, device)
+        prog_i8.launch(
+            ref_fc2_128, fix.down_svh_ref[:num_experts], ids_full,
+            fix.global_to_combined, _u32_arange(128, device), ref_i8_128, flag_128,
+            scalars=[128, 128, num_experts, num_experts],
+        )
+        torch.cuda.synchronize()
+        assert _u32_scalar(flag_128) == 0
+        assert torch.isfinite(ref_fc2_128).all()
+
+        # Check ALL live rows 0..M-1 for every M in the 9-point set!
         for live_m in nine_points:
             fc2_m = _run_grouped_fc2_only(
                 x_full[:live_m], weights_full[:live_m], ids_full[:live_m], bind_128, buf_128
             ).clone()
-            out_i8 = torch.empty((1, topk, stride_i8), dtype=torch.uint8, device=device)
-            flag = _u32_zeros(1, device)
+            out_i8_m = torch.empty((live_m, topk, stride_i8), dtype=torch.uint8, device=device)
+            flag_m = _u32_zeros(1, device)
             prog_i8.launch(
                 fc2_m, fix.down_svh_ref[:num_experts], ids_full[:live_m],
-                fix.global_to_combined, row_map_1, out_i8, flag,
-                scalars=[1, live_m, num_experts, num_experts],
+                fix.global_to_combined, _u32_arange(live_m, device), out_i8_m, flag_m,
+                scalars=[live_m, live_m, num_experts, num_experts],
             )
             torch.cuda.synchronize()
-            assert _u32_scalar(flag) == 0
-            assert torch.isfinite(fc2_m[0]).all()
-            if ref_fc2_row0 is None:
-                ref_fc2_row0 = fc2_m[0].clone()
-                ref_i8_row0 = out_i8.clone()
-            else:
-                assert torch.equal(fc2_m[0], ref_fc2_row0), (
-                    f"width={width} M={live_m} fc2 row0 diverged from M=1!"
-                )
-                assert torch.equal(out_i8, ref_i8_row0), (
-                    f"width={width} M={live_m} i8 wire row0 diverged from M=1!"
-                )
+            assert _u32_scalar(flag_m) == 0
+            assert torch.equal(fc2_m, ref_fc2_128[:live_m]), (
+                f"width={width} M={live_m}: fc2 rows 0..{live_m - 1} diverged from M=128 reference!"
+            )
+            assert torch.equal(out_i8_m, ref_i8_128[:live_m]), (
+                f"width={width} M={live_m}: i8 wire rows 0..{live_m - 1} diverged from M=128 reference!"
+            )
 
-        # Cross-capacity bitwise parity: DECODE_ROWS=64 matches DECODE_ROWS=128 at M=1 and M=16
+        # Cross-capacity bitwise parity across ALL live rows: DECODE_ROWS=64 == DECODE_ROWS=128
         for live_m in (1, 16, 64):
             fc2_64 = _run_grouped_fc2_only(
                 x_full[:live_m], weights_full[:live_m], ids_full[:live_m], bind_64, buf_64
             ).clone()
             torch.cuda.synchronize()
-            assert torch.equal(fc2_64[0], ref_fc2_row0), (
+            assert torch.equal(fc2_64, ref_fc2_128[:live_m]), (
                 f"width={width} DECODE_ROWS=64 M={live_m} diverged from DECODE_ROWS=128!"
             )
 
-        # Single-graph CUDA capture & replay for M=1 and M=17 under frozen resolution, zero allocs
+        # [N2] Multi-replay CUDA graph test with IN-PLACE input mutations + memory_stats check
         for graph_m in (1, 17):
             x_g = x_full[:graph_m].clone()
             ids_g = ids_full[:graph_m].clone()
@@ -946,21 +1227,57 @@ def test_nine_point_bitwise_invariance_and_frozen_graph_replay(width: int) -> No
                         fix.global_to_combined, rmap_g, out_g, flag_g,
                         scalars=[graph_m, graph_m, num_experts, num_experts],
                     )
-                alloc_before = torch.cuda.memory_allocated(device)
-                graph.replay()
-                torch.cuda.synchronize()
-                assert torch.cuda.memory_allocated(device) == alloc_before
-                assert _u32_scalar(flag_g) == 0
-                assert torch.equal(out_g[0:1], ref_i8_row0)
-                assert (buf_128.fc1.data_ptr(), buf_128.activated.data_ptr(), buf_128.fc2.data_ptr()) == addrs
+                for start in (0, 23, 71):
+                    # Mutate captured input/output buffers IN PLACE before each replay!
+                    x_g.copy_(x_full[start : start + graph_m])
+                    ids_g.copy_(ids_full[start : start + graph_m])
+                    w_g.copy_(weights_full[start : start + graph_m])
+                    out_g.zero_()
+                    flag_g.zero_()
+                    torch.cuda.synchronize()
+
+                    stats_before = torch.cuda.memory_stats(device)
+                    allocs_before = stats_before.get("allocation.all.allocated", 0)
+                    segs_before = stats_before.get("segment.all.allocated", 0)
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    stats_after = torch.cuda.memory_stats(device)
+                    assert stats_after.get("allocation.all.allocated", 0) == allocs_before, (
+                        f"width={width} graph_m={graph_m} start={start}: replay allocated GPU memory!"
+                    )
+                    assert stats_after.get("segment.all.allocated", 0) == segs_before
+                    assert _u32_scalar(flag_g) == 0
+                    assert (buf_128.fc1.data_ptr(), buf_128.activated.data_ptr(), buf_128.fc2.data_ptr()) == addrs
+                    # Bitwise compare ALL graph_m rows against the M=128 reference AND a fresh eager run!
+                    assert torch.equal(out_g, ref_i8_128[start : start + graph_m]), (
+                        f"width={width} graph_m={graph_m} start={start}: graph replay diverged from M=128 ref!"
+                    )
+                    fc2_eager = _run_grouped_fc2_only(x_g, w_g, ids_g, bind_128, buf_128).clone()
+                    out_eager = torch.empty_like(out_g)
+                    flag_eager = _u32_zeros(1, device)
+                    prog_i8.launch(
+                        fc2_eager, fix.down_svh_ref[:num_experts], ids_g,
+                        fix.global_to_combined, rmap_g, out_eager, flag_eager,
+                        scalars=[graph_m, graph_m, num_experts, num_experts],
+                    )
+                    torch.cuda.synchronize()
+                    assert _u32_scalar(flag_eager) == 0
+                    assert torch.equal(out_g, out_eager), (
+                        f"width={width} graph_m={graph_m} start={start}: graph replay diverged from eager!"
+                    )
             finally:
                 graph.reset()
 
 
 @pytest.mark.parametrize("fmt", ["bf16", "nvfp4", "fp8"])
 def test_muse_tp6_expert_partial_6ptr_abi_non_regression(fmt: str) -> None:
-    """Muse TP6 (width=4096, topk=8, rotated=True, default 6-pointer ABI) stays bitwise exact
-    and retains exact default 6-operand ABI with no fc2_dtype/check_nonfinite keys.
+    """[I2] Muse TP6 (width=4096, topk=8, rotated=True, default 6-pointer ABI) bitwise exact check:
+    1. Default 6-pointer ExpertPartial retains exact 6-operand ABI with zero new geometry keys.
+    2. Output is BITWISE EXACT (0-bit diff) against BOTH the independent CPU IEEE butterfly+encoder
+       reference (_unrotate + _encode) AND the legacy GPU PartialWriter oracle fed the exact
+       butterfly-restored F32 tensor (no loose tolerance hacks!).
+    3. 7-pointer ExpertPartialChecked(..., check_nonfinite=True) output is BITWISE EXACT (0-bit diff)
+       against the 6-pointer ExpertPartial output on clean inputs with nonfinite_flag == 0.
     """
     device = torch.device("cuda", torch.cuda.current_device())
     width, topk, rows, local_experts = 4096, 8, 4, 8
@@ -969,8 +1286,8 @@ def test_muse_tp6_expert_partial_6ptr_abi_non_regression(fmt: str) -> None:
     assert "nonfinite_flag" not in [op.name for op in prog.operands]
     assert "fc2_dtype" not in prog.geometry
     assert "check_nonfinite" not in prog.geometry
+    assert "max_region_rows" not in prog.geometry
 
-    h128 = _had128_matrix(device)
     torch.manual_seed(4096)
     fc2 = (torch.randn(rows, topk, width, device=device) * 0.5).to(torch.float16).contiguous()
     svh = torch.where(
@@ -989,28 +1306,32 @@ def test_muse_tp6_expert_partial_6ptr_abi_non_regression(fmt: str) -> None:
         fc2, svh, ids, expert_map, row_map, out,
         scalars=[rows, rows, local_experts, local_experts],
     )
-    # Build restored F32 reference and pass through legacy PartialWriter oracle
-    restored = torch.empty((rows, topk, width), dtype=torch.float32, device=device)
-    for r in range(rows):
-        for k in range(topk):
-            e = int(ids[r, k].item())
-            restored[r, k] = _apply_h128(fc2[r, k].float(), h128) * svh[e].float()
+
+    # Exact butterfly H128 + svh on CPU matching _had128_quad bit-for-bit
+    restored_cpu = _tp_unrotate(fc2.cpu()) * svh.cpu()[ids.cpu().long()].float()
+    expect_cpu = _tp_encode(restored_cpu, fmt)
+
     oracle_prog = compile_partial_writer_oracle_aot(width=width, topk=topk, format=fmt)
     out_oracle = torch.empty_like(out)
-    oracle_prog.launch(restored, out_oracle, scalars=[rows])
+    oracle_prog.launch(restored_cpu.to(device=device).contiguous(), out_oracle, scalars=[rows])
     torch.cuda.synchronize()
-    decoded_actual = _decode_wire_partial(out, fmt, width)
-    decoded_oracle = _decode_wire_partial(out_oracle, fmt, width)
-    rel_l2 = (decoded_actual - decoded_oracle).norm() / decoded_oracle.norm().clamp_min(1e-6)
-    # 1-ULP butterfly vs matmul F32 Hadamard tie-breaks can flip a single quantized bucket
-    # in fp8/nvfp4; verify tight numerical agreement AND exact bitwise equality with
-    # check_nonfinite=True (proving nonfinite checking changes zero output bits on clean inputs).
-    tol = {"bf16": 1e-3, "fp8": 6e-3, "nvfp4": 1.5e-2}[fmt]
-    assert rel_l2.item() < tol, f"Muse {fmt} rel_l2={rel_l2.item():.6f}"
 
+    # 1. Bitwise exact (0-bit diff) against independent CPU IEEE encoder
+    assert torch.equal(out.cpu().view(torch.uint8), expect_cpu.view(torch.uint8)), (
+        f"Muse {fmt}: 6-ptr ExpertPartial diverged from independent CPU IEEE reference!"
+    )
+    # 2. Bitwise exact (0-bit diff) against legacy GPU PartialWriter oracle
+    assert torch.equal(out.view(torch.uint8), out_oracle.view(torch.uint8)), (
+        f"Muse {fmt}: 6-ptr ExpertPartial diverged from GPU PartialWriter oracle!"
+    )
+
+    # 3. Bitwise exact (0-bit diff) against 7-pointer ExpertPartialChecked on clean inputs
     prog_chk = compile_expert_partial_aot(
         width=width, topk=topk, format=fmt, rotated=True, fc2_dtype="fp16", check_nonfinite=True
     )
+    assert len(prog_chk.operands) == 7
+    assert prog_chk.geometry["check_nonfinite"] is True
+    assert prog_chk.geometry["max_region_rows"] > 0
     out_chk = torch.empty_like(out)
     flag_chk = _u32_zeros(1, device)
     prog_chk.launch(
@@ -1019,7 +1340,9 @@ def test_muse_tp6_expert_partial_6ptr_abi_non_regression(fmt: str) -> None:
     )
     torch.cuda.synchronize()
     assert _u32_scalar(flag_chk) == 0
-    assert torch.equal(out, out_chk), f"Muse {fmt}: checked vs unchecked output bits differed!"
+    assert torch.equal(out.view(torch.uint8), out_chk.view(torch.uint8)), (
+        f"Muse {fmt}: checked vs unchecked output bits differed!"
+    )
 
 
 @pytest.mark.parametrize("tp6_rank", [0, 2])  # rank 0: 170x640+86x768; rank 2: 171x640+85x768
@@ -1170,11 +1493,29 @@ def test_ergo_full_256e_tp6_all_nine_capacities_n128_and_n192(tp6_rank: int) -> 
             x_pool[:live_m], weights_pool[:live_m], ids_pool[:live_m], binding, buffers
         )
         row0 = fc2_out[0].clone()
+        act_row0 = buffers.activated[:topk].clone()
         row_last = fc2_out[live_m - 1].clone()
         torch.cuda.synchronize()
         assert torch.isfinite(row0).all() and torch.isfinite(row_last).all()
         rel = (row0.float() - ref_row0.float()).norm() / ref_row0.float().norm().clamp_min(1e-6)
         assert rel.item() < 0.015, f"rank={tp6_rank} cap={size_m} tiles={tiles}: rel={rel.item():.5f}"
+        # [N1] BF16 RN ULP check on row0 (640-wide + 768-wide mix) against exact F32 act @ w_down
+        row0_f32 = torch.empty((topk, hidden), dtype=torch.float32, device=device)
+        for slot in range(topk):
+            e = int(ids_pool[0, slot].item())
+            w_e = widths[e]
+            _, w_dn = decoded_cache[e]
+            row0_f32[slot] = act_row0[slot, :w_e].float() @ w_dn.float()
+        row0_rn = row0_f32.to(torch.bfloat16)
+        ulp0 = (_bf16_ordered_int(row0) - _bf16_ordered_int(row0_rn)).abs()
+        assert float((ulp0 <= 1).float().mean().item()) >= 0.999, (
+            f"rank={tp6_rank} cap={size_m} tiles={tiles}: BF16 RN ULP<=1 < 0.999"
+        )
+        rms0 = float(row0_f32.square().mean().sqrt().item())
+        sig0 = row0_f32.abs() >= (0.01 * max(rms0, 1e-6))
+        assert int(ulp0[sig0].max().item()) <= 2, (
+            f"rank={tp6_rank} cap={size_m} tiles={tiles}: BF16 RN max ULP > 2"
+        )
         if not ws:
             if coop_row0_ref is None:
                 coop_row0_ref = row0.clone()

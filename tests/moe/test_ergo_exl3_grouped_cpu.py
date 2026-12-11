@@ -4,6 +4,7 @@ fail-closed ExpertPartial).
 """
 from __future__ import annotations
 
+from dataclasses import fields
 import inspect
 from types import SimpleNamespace
 
@@ -34,7 +35,9 @@ from b12x.moe._shared.kernels.w4a16.kernel import (
 from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
     MixedTrellisBuffers,
     MixedTrellisCompileResult,
+    MixedTrellisRotations,
     W4A16MixedTrellisKernel,
+    bind_mixed_trellis,
     compile_mixed_trellis,
     compile_mixed_trellis3,
     make_mixed_trellis_buffers,
@@ -300,6 +303,8 @@ def test_compile_mixed_trellis_fail_closed_before_cuda() -> None:
         ({"direct_topk_routes": True}, "direct_topk_routes"),
         ({"broadcast_suh": True}, "broadcast_suh"),
         ({"fused_input_rotation": True}, "fused_input_rotation"),
+        ({"_kimi_tp6_override": True}, "_kimi_tp6_override"),
+        ({"_k4_decode_override": True}, "_k4_decode_override"),
         ({"trellis_codebook": "fitq", "tier1_bits": 6, "compact_weights": False}, "MCG or MUL1"),
     ]:
         with pytest.raises(ValueError, match=match):
@@ -379,6 +384,9 @@ def test_meta_buffers_explicit_allocation_owners_across_all_ergo_capacities() ->
         assert tuple(buf.fc2.shape) == (cap_rows, ERGO_HIDDEN)
         assert buf.fc2.numel() * buf.fc2.element_size() == buf.rotation_gate.numel() * buf.rotation_gate.element_size()
         assert buf.allocation_owners == {"fc2": "rotation_gate"}
+        # allocation_owners is a property, not a dataclass field, so shipping exporters
+        # iterating dataclasses.fields(buffers) observe the exact unchanged field set.
+        assert "allocation_owners" not in {f.name for f in fields(buf)}
         # Confirm meta data_ptr() is 0 everywhere (proving why explicit allocation_owners is mandatory!)
         assert buf.fc1.untyped_storage().data_ptr() == 0
         assert buf.rotation_gate.untyped_storage().data_ptr() == 0
@@ -474,6 +482,17 @@ def test_expert_partial_abi_and_ergo_rot_partial_validation() -> None:
     op_default = ExpertPartial(4096, 8, "bf16", rotated=True)
     assert op_default.fc2_dtype == "fp16" and op_default.check_nonfinite is False
 
+    # [I5] ExpertPartial(check_nonfinite=True) MUST fail closed instead of silently building
+    # an unchecked 6-pointer kernel; ExpertPartialChecked enforces check_nonfinite=True.
+    with pytest.raises(ValueError, match="ExpertPartialChecked"):
+        ExpertPartial(8192, 8, "i8", rotated=True, check_nonfinite=True)
+    with pytest.raises(ValueError, match="requires check_nonfinite=True"):
+        ExpertPartialChecked(8192, 8, "i8", rotated=True, check_nonfinite=False)
+    op_checked = ExpertPartialChecked(8192, 8, "i8", rotated=True, fc2_dtype="bf16", check_nonfinite=True)
+    assert op_checked.fc2_dtype == "bf16" and op_checked.check_nonfinite is True
+    op_checked_default = ExpertPartialChecked(8192, 8, "nvfp4r", rotated=True, fc2_dtype="bf16")
+    assert op_checked_default.check_nonfinite is True
+
     # Rejects bf16 when rotated=False and non-bool check_nonfinite
     with pytest.raises(ValueError, match="rotated=True"):
         ExpertPartial(8192, 8, "i8", rotated=False, fc2_dtype="bf16")
@@ -482,8 +501,8 @@ def test_expert_partial_abi_and_ergo_rot_partial_validation() -> None:
     with pytest.raises(ValueError, match="check_nonfinite must be a bool"):
         ExpertPartial(8192, 8, "i8", rotated=True, check_nonfinite=1)  # type: ignore[arg-type]
 
-    # compile_ergo_exl3_rot_partial_aot rejects unsupported formats before compilation
-    for bad_fmt in ("i8r", "i6", "fp4", "invalid"):
+    # [N4] compile_ergo_exl3_rot_partial_aot accepts canonical formats only (no 'nvfp4' alias shim)
+    for bad_fmt in ("nvfp4", "i8r", "i6", "fp4", "invalid"):
         with pytest.raises(ValueError, match="unsupported rotated Ergo EXL3 partial format"):
             compile_ergo_exl3_rot_partial_aot(format=bad_fmt)
 
@@ -524,3 +543,95 @@ def test_topk_sum_bf16_admission_and_guards() -> None:
                 use_expert_map=True,
                 **bad_kw,
             )
+
+
+def test_bind_mixed_trellis_ungated_requires_gate_suh_none(monkeypatch) -> None:
+    """[N5] Ungated bind_mixed_trellis requires rotations.gate_suh is None and binds up_suh."""
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    hidden, inter, num_live = 256, 128, 2
+    total_slots = num_live + 1
+    packed_desc, payloads, _ = mixed_trellis_module._compact_trellis_layout(
+        [[-1] * total_slots, [0, 1, -1], [0, 1, -1], [128, 128, -1]],
+        hidden_size=hidden,
+        intermediate_size=inter,
+        bits=(4, 5),
+        descriptor_bits=9,
+    )
+    desc = torch.tensor(packed_desc, dtype=torch.int32).flatten().contiguous()
+    desc._mt_projection_counts = ((0, 0), (num_live, 0))
+    g2c = torch.arange(num_live, dtype=torch.int32)
+    dummy_u8 = torch.zeros(4, dtype=torch.uint8)
+    inter_rot = torch.ones((total_slots, 2 * inter), dtype=torch.float16).contiguous()
+    up_suh = torch.ones((total_slots, hidden), dtype=torch.float16).contiguous()
+    down_svh = torch.ones((total_slots, hidden), dtype=torch.float16).contiguous()
+    tier0 = SimpleNamespace(
+        num_experts=num_live,
+        trellis_codebook="mul1",
+        intermediate_rotations=inter_rot[:num_live],
+        gate_suh=None,
+        up_suh=up_suh[:num_live],
+        down_svh=down_svh[:num_live],
+        w13=torch.zeros(payloads[0][0], dtype=torch.int32),
+        w2=torch.zeros(payloads[0][1], dtype=torch.int32),
+        w13_scale=dummy_u8,
+        w2_scale=dummy_u8,
+        w13_global_scale=torch.ones(num_live, dtype=torch.float32),
+        w2_global_scale=torch.ones(num_live, dtype=torch.float32),
+    )
+    tier1 = SimpleNamespace(
+        num_experts=1,
+        trellis_codebook="mul1",
+        intermediate_rotations=inter_rot[num_live:],
+        gate_suh=None,
+        up_suh=up_suh[num_live:],
+        down_svh=down_svh[num_live:],
+        w13=torch.zeros(4, dtype=torch.int32),
+        w2=torch.zeros(4, dtype=torch.int32),
+        w13_scale=dummy_u8,
+        w2_scale=dummy_u8,
+        w13_global_scale=torch.ones(1, dtype=torch.float32),
+        w2_global_scale=torch.empty(0, dtype=torch.float32),
+    )
+    fake_launch = SimpleNamespace(
+        activation="relu2",
+        fc2_dtype="bf16",
+        tier0_num_experts=num_live,
+        tier1_num_experts=1,
+        tier0_bits=4,
+        tier1_bits=5,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        compact_weights=True,
+        paired_boundary=None,
+        warp_specialized=False,
+        fc1_tile_n=128,
+        trellis_codebook="mul1",
+        broadcast_suh=False,
+        broadcast_svh=False,
+        fitq_ws_a8_fused_reduce=False,
+        topk_sum=SimpleNamespace(route_num_experts=num_live),
+    )
+
+    # Non-None gate_suh (even empty) MUST be rejected for ungated activations.
+    for bad_gate_suh in (
+        torch.ones((total_slots, hidden), dtype=torch.float16),
+        torch.empty(0, dtype=torch.float16),
+    ):
+        rot_bad = MixedTrellisRotations(
+            intermediate=inter_rot, gate_suh=bad_gate_suh, up_suh=up_suh, down_svh=down_svh
+        )
+        with pytest.raises(ValueError, match="gate SUH must be None for ungated"):
+            bind_mixed_trellis(
+                tier0, tier1, g2c, desc, rot_bad, fake_launch,
+                gate_experts=(0, 0), up_experts=(num_live, 0),
+            )
+
+    # gate_suh=None succeeds and binds up_suh pointer into gate_suh_ptr slot.
+    rot_ok = MixedTrellisRotations(
+        intermediate=inter_rot, gate_suh=None, up_suh=up_suh, down_svh=down_svh
+    )
+    binding = bind_mixed_trellis(
+        tier0, tier1, g2c, desc, rot_ok, fake_launch,
+        gate_experts=(0, 0), up_experts=(num_live, 0),
+    )
+    assert binding.gate_suh_ptr._pointer == binding.up_suh_ptr._pointer == up_suh.data_ptr()
