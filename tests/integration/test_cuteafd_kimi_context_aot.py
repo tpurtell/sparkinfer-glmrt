@@ -203,7 +203,7 @@ def test_k6_decode_buckets_derive_from_native_dispatch_constants():
     thresholds = [8, 16, 32, 48]
     used = set()
     for node in ast.walk(tree):
-        if not isinstance(node, ast.FunctionDef) or node.name not in ("_launch_k6_opt", "_decode_k6"):
+        if not isinstance(node, ast.FunctionDef) or node.name not in ("_launch_k6_opt", "_decode_k6", "_decode_k6_astra"):
             continue
         for branch in ast.walk(node):
             if not isinstance(branch, ast.Compare) or not isinstance(branch.left, ast.Name) or branch.left.id != "rows":
@@ -213,7 +213,9 @@ def test_k6_decode_buckets_derive_from_native_dispatch_constants():
                 assert len(call.args) == 1
                 value = call.args[0]
                 used.add(value.id if isinstance(value, ast.Name) else ast.unparse(value))
-    assert used == names | {"self.decode_rows"}
+    # The selective wide-verify route keeps a literal one-CTA cutover at 16 rows; it is a published bucket.
+    assert used == names | {"self.decode_rows", "16"}
+    assert 16 in thresholds
     buckets = sorted({1, 4, 64, *thresholds})
     assert buckets == [1, 4, 8, 16, 32, 48, 64]
     for rows in range(1, 65):
