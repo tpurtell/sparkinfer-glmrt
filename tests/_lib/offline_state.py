@@ -7,7 +7,11 @@ synthetic device and binds the compiler's cache identity, with no way back. A
 test that sets it up inside the shared pytest process would leave every later
 test in offline mode, so GPU tests raise "offline AOT compilation cannot
 initialize CUDA" instead of skipping. ``restored_offline_state`` records every
-piece of process state the setup touches and puts it back on exit.
+piece of Python-visible process state the setup touches and puts it back on
+exit. It cannot unload the runtime libraries the setup loads with RTLD_GLOBAL
+or reverse compiler work done meanwhile, so tests that need an offline target
+run it in a spawned child (tests/_lib/offline_child.py); this remains the guard
+for anything that must touch the target in-process.
 """
 from __future__ import annotations
 
@@ -34,7 +38,7 @@ def restored_offline_state() -> Iterator[None]:
     from triton import knobs
     from triton.runtime import driver
 
-    from b12x._lib import aot_target, compiler
+    from b12x._lib import aot_target, compile_pool, compiler
 
     dsl_envar = CuTeDSL._get_dsl().envar
     threads = torch.get_num_threads()
@@ -53,6 +57,7 @@ def restored_offline_state() -> Iterator[None]:
         mp.setattr(cuda_helpers, "get_device_attribute", cuda_helpers.get_device_attribute)
         mp.setattr(knobs.compilation, "listener", knobs.compilation.listener)
         mp.setattr(driver, "_active", driver._active)
+        mp.setattr(compile_pool, "_WORKER_TRITON_COMPILES", compile_pool._WORKER_TRITON_COMPILES)
         try:
             yield
         finally:
