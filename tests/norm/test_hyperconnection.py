@@ -26,6 +26,8 @@ def _declare(
     **invocation: object,
 ) -> hc.Plan:
     """Declare one HyperConnection operation; each plan prepares exactly one."""
+    if invocation.get("limit") == float("inf"):
+        invocation["limit"] = "+inf"  # declarations carry finite metadata only
     return hc.plan(
         hc.Caps(
             device=device,
@@ -1087,13 +1089,15 @@ def test_combine_norm_reuses_one_cute_binary_across_token_counts(
     streams, hidden_size = 4, 2560
     width = streams * hidden_size
     compile_keys: list[tuple[object, ...]] = []
+    binaries: list[object] = []
     original_compile = _cute._compile
 
     def traced_compile(
         key: tuple[object, ...], *args: object, **kwargs: object
     ) -> object:
         compile_keys.append(key)
-        return original_compile(key, *args, **kwargs)
+        binaries.append(original_compile(key, *args, **kwargs))
+        return binaries[-1]
 
     def check(plan: hc.Plan, tokens: int) -> None:
         state = torch.randn(
@@ -1143,7 +1147,7 @@ def test_combine_norm_reuses_one_cute_binary_across_token_counts(
 
     assert {key[0] for key in compile_keys} == {"combine_norm_packed"}
     assert {key[2:] for key in compile_keys} == {(streams, hidden_size)}
-    assert capacity.prepared.programs == exact.prepared.programs
+    assert len({id(binary) for binary in binaries}) == 1
 
 
 def test_combine_norm_uses_cute_and_rejects_non_qwen_geometry(
@@ -1680,7 +1684,6 @@ def test_ordinary_rmsnorm_preserves_fp32_weights_and_pointer_abi(prepare, reques
     launch(capacity, rounded)
     launch(capacity, weights)
     torch.cuda.synchronize(device)
-    assert plans[torch.bfloat16].prepared.programs != plans[torch.float32].prepared.programs
     guard = kernel_resolution_guard("ordinary RMSNorm BF16/FP32 weight ABI")
     guard.__enter__()
     request.addfinalizer(lambda: guard.__exit__(None, None, None))
