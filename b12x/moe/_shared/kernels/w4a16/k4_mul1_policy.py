@@ -499,7 +499,7 @@ def resolve_k4_mul1_ws_policy(
 
     # 7. FITQ SyAv (K2 t2 / K3 t3) on SM120 (RTX PRO 6000 / RTX 5090):
     #    Enable dynamic bidirectional tile claiming, fused FC1+Act+H128 at
-    #    block in (32, 64), N-tile widening, and in-tile rotation when the
+    #    32-row blocks, N-tile widening, and in-tile rotation when the
     #    prerotated FP16 buffer would exceed L2 (> 128 MiB).
     if (
         cc == (12, 0)
@@ -516,8 +516,11 @@ def resolve_k4_mul1_ws_policy(
             bidir_claim=True,
             stream_store=(int(capacity) >= 1024),
             override_prerotate=(False if prerot_bytes > 128 * 1024 * 1024 else None),
+            # Fused FC1+Act pays at 32-row blocks only (Qwen4 MoE m256: 178 -> 174 us K2,
+            # 224 -> 217 us K3); at 64-row blocks the unfused launches are faster
+            # (m1024 321 -> 312 us, m4096 995 -> 951 us K2).
             fused_fc1_act=(
-                int(block) in (32, 64)
+                int(block) == 32
                 and int(intermediate_size) % 256 == 0
                 and str(activation).strip().lower() in ("situ", "silu", "silu_post_clamp")
             ),
