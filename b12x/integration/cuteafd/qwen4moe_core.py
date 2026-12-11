@@ -9,7 +9,8 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64
 import torch
 
-from . import gqa_bms_seal, qwen4, qwen4_attention as attention, qwen4_gdn as gdn, qwen4_rht128 as rht128
+from . import gqa_bms_seal, qwen4, qwen4_attention as attention, qwen4_gdn as gdn, qwen4_rht128 as rht128, \
+    qwen4moe_split as split
 from ._common import QWEN4_MOE, Operand, Scalar, compile_program, qwen4moe_decode_tiles, qwen4moe_split_k
 from . import _qwen4moe_splitk as splitk
 from ._live_rows import exit_thread, load_live_rows, with_live_rows
@@ -187,8 +188,12 @@ def compile_router_scores(g, *, live_rows: bool = False):
         geometry=geometry)
 
 
-def program_inventory(*, include_bms: bool = False, include_rht128: bool = False):
-    """Map the public link names to (capacity, compiler). All inputs here are static."""
+def program_inventory(*, include_bms: bool = False, include_rht128: bool = False, include_compact: bool = False):
+    """Map the public link names to (capacity, compiler). All inputs here are static.
+
+    ``include_compact`` adds the MC compact-core (K8/K6 trellis) projection seams
+    (``qwen4moe_split``): the GDN layer over projected q|k|v and z rows per capacity and the
+    row-generic attention pack / gate and shared-expert stages."""
     g = QWEN4_MOE
     items = {}
     def add(stem, rows, compiler, **options):
@@ -244,6 +249,11 @@ def program_inventory(*, include_bms: bool = False, include_rht128: bool = False
                     name=f"qwen4moe_bms_seal_from{tag}",
                 ),
             )
+    if include_compact:
+        for cap in CAPACITIES:
+            add(f"gdn_projected_m{cap}", cap, split.compile_qwen4moe_gdn_projected_aot, max_rows=cap)
+        for stem in split.COMPACT_STAGES:
+            add(stem, 4096, getattr(split, f"compile_qwen4moe_{stem}_aot"))
     if include_rht128:
         for fmt, tag in RHT_BMS_KV_SUFFIXES.items():
             add(f"attn_post{tag}", 4096, rht128.compile_qwen4_rht128_post_aot, max_rows=4096, kv_format=fmt)
@@ -257,7 +267,7 @@ def program_inventory(*, include_bms: bool = False, include_rht128: bool = False
 def compile_qwen4moe_core(name, *, live_rows: bool = False):
     """Compile one exact checkpoint operand layout and expose its distinct link name."""
     try:
-        _, build = program_inventory(include_bms=True, include_rht128=True)[name]
+        _, build = program_inventory(include_bms=True, include_rht128=True, include_compact=True)[name]
     except KeyError:
         raise ValueError(f"no Qwen4 MoE nonexpert export for {name!r}") from None
     if live_rows:

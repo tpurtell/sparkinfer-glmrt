@@ -17,6 +17,8 @@ def main():
     parser.add_argument("--program", action="append", help="one public link name, repeatable; defaults to all")
     parser.add_argument("--include-bms", action="store_true", help="include opt-in BMS (i4m / i8:i4m) core programs")
     parser.add_argument("--include-rht128", action="store_true", help="include opt-in RHT_128 BMS (i4mr / i8:i4mr) core programs")
+    parser.add_argument("--include-compact", action="store_true",
+                        help="include the opt-in MC compact-core (K8/K6 trellis) projection seams")
     args = parser.parse_args()
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     import torch
@@ -29,6 +31,7 @@ def main():
     inventory = program_inventory(
         include_bms=bool(args.include_bms or args.program),
         include_rht128=bool(args.include_rht128 or args.program),
+        include_compact=bool(args.include_compact or args.program),
     )
     chosen = args.program or list(inventory)
     if len(set(chosen)) != len(chosen) or not set(chosen) <= inventory.keys():
