@@ -8,6 +8,8 @@ value order; the storage contract is GPTQModel ``docs/exl3-fitq-layout.md``:
 - ``fitq_t4`` (K4, 32 words): ``T[2j] = C[j]``, ``T[2j+1] = F[j]``.
 - ``fitq_t6`` (K6, 48 words): ``T[3j] = C[j]``, ``T[3j+1+h] = F[2j+h]``.
 - ``fitq_plain8`` (K8): byte ``p`` of the tile is value ``p``; ``q = u - 128``.
+- ``fitq_t2`` (K2, 16 words) and ``fitq_t3`` (K3, 24 words): one FITQ SyAv stream
+  (``FORMAT.md`` 6.1/6.2, layout section 3.3) stored as is, ``kS`` = 8 / 12 bits per step.
 
 Lane ``l`` holds steps ``2l`` and ``2l+1`` (group ``j = l >> 1``, phases
 ``2*(l & 1)`` and ``2*(l & 1) + 1``), so a lane decodes from its group's coarse
@@ -18,6 +20,13 @@ plain8) in FP16; they are also exact in BF16. The per-output row scale and the
 code unit multiply the FP32 GEMM output, before the caller's output Hadamard:
 ``output[n] *= fp32(srow[n]) * unit / 2``. The FP16 ``srow`` vector follows the
 tile payload: ``payload[tiles * 32 * bits + 2 * n]``.
+
+The SyAv centre ``32347/256`` is not a half-integer, so its codes have no exact
+``2q - 2c`` fragment: SyAv fragments are the exact integers ``q - 128`` and the
+GEMM adds the zero point ``(128 - centre) * sum_k x[m, k]`` per row in FP32 (an
+MMA of the activation fragment against the constant :data:`FITQ_SYAV_ZERO_POINT`
+in a separate accumulator, folded in before the row factor). The row factor is
+``fp32(srow[n]) * unit`` (no halving).
 """
 from __future__ import annotations
 
@@ -30,20 +39,35 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 FITQ_T4 = "fitq_t4"
 FITQ_T6 = "fitq_t6"
 FITQ_PLAIN8 = "fitq_plain8"
+# Dense-linear FITQ codes; the SyAv codes below are routed-expert-only.
 FITQ_BITS = {FITQ_T4: 4, FITQ_T6: 6, FITQ_PLAIN8: 8}
 FITQ_CODEBOOKS = tuple(FITQ_BITS)
+FITQ_T2 = "fitq_t2"
+FITQ_T3 = "fitq_t3"
+# SyAv step width kS per code (FORMAT.md 6.2): a tile is 64 steps, 2*kS words.
+FITQ_SYAV_KS = {FITQ_T2: 8, FITQ_T3: 12}
+FITQ_SYAV_K = (0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED)
+FITQ_SYAV_MASK = 0x87878787
+# FP16 bits of 128 - 32347/256 = 421/256, exact in FP16 (and the fragment is q - 128).
+FITQ_SYAV_ZERO_POINT = 0x3E94
 
 FITQ_K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
 FITQ_K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
 # Twice the centre: fragments hold 2*q - FITQ_CENTRE2 (plain8: q - 128).
 FITQ_CENTRE2 = {FITQ_T4: 57, FITQ_T6: 225}
 # FP32 bits of the factor applied with the row scale: unit / 2, or one.
-FITQ_OUTPUT_UNIT_BITS = {FITQ_T4: 0x3D762ACF, FITQ_T6: 0x3C96A4F8, FITQ_PLAIN8: 0x3F800000}
+FITQ_OUTPUT_UNIT_BITS = {FITQ_T4: 0x3D762ACF, FITQ_T6: 0x3C96A4F8, FITQ_PLAIN8: 0x3F800000,
+                         FITQ_T2: 0x3C99E99B, FITQ_T3: 0x3CAB35F1}
 
 
 def is_fitq(codebook) -> bool:
     """True for a FITQ codebook id; ``mul1`` decode flags (bools) are not."""
     return isinstance(codebook, str) and codebook in FITQ_BITS
+
+
+def is_fitq_syav(codebook) -> bool:
+    """True for a FITQ SyAv code id (``fitq_t2`` / ``fitq_t3``)."""
+    return isinstance(codebook, str) and codebook in FITQ_SYAV_KS
 
 
 def fitq_payload_bytes(input_features: int, output_features: int, codebook: str) -> int:
@@ -723,3 +747,84 @@ def fitq_cf_to_s8x4x2_hoisted(
     return fitq_split_to_s8x4x2_hoisted(
         coarse, previous, fine, k0_0, k1_0, k0_1, k1_1, sh0, sh1, fsh, kind
     )
+
+
+def fitq_syav_lane_layout(lane: Int32, kind: str):
+    """Per-lane SyAv window geometry ``(w0, w1, w2, o0, o1, cross)``.
+
+    Lane ``l`` decodes steps ``2l`` and ``2l + 1``. Step ``2l`` reads the 32
+    stream bits from ``a = kS*(2l+1) - 32`` (mod ``B = 64*kS``), word ``w0 =
+    a >> 5`` at bit offset ``o0 = a & 31``; step ``2l + 1`` starts ``kS`` bits
+    later at ``o0 + kS``, which crosses into the next word pair when it
+    reaches 32 (``cross``; only ``fitq_t3`` can, ``fitq_t2`` ends at bit 32
+    exactly, which the clamped funnel shift takes). ``w1``/``w2`` are the
+    following words, circular over the tile's ``2*kS`` words.
+    """
+    ks = FITQ_SYAV_KS[kind]
+    stream_bits = 64 * ks
+    words = 2 * ks
+    a = (Int32(ks) * (Int32(2) * lane + Int32(1)) + Int32(stream_bits - 32)) % Int32(stream_bits)
+    w0 = a >> Int32(5)
+    o0 = a & Int32(31)
+    w1 = (w0 + Int32(1)) % Int32(words)
+    w2 = (w0 + Int32(2)) % Int32(words)
+    o1 = o0 + Int32(ks)
+    if kind == FITQ_T2:
+        return w0, w1, w2, o0, o1, None
+    cross = o1 > Int32(32)
+    return w0, w1, w2, o0, cutlass.select_(cross, o1 - Int32(32), o1), cross
+
+
+@dsl_user_op
+def _funnel_left(hi: Uint32, lo: Uint32, shift: Int32, *, loc=None, ip=None) -> Uint32:
+    """Upper 32 bits of ``(hi:lo) << shift`` (``shift`` clamped to 32)."""
+    return Uint32(llvm.inline_asm(
+        T.i32(), [Uint32(lo).ir_value(loc=loc, ip=ip), Uint32(hi).ir_value(loc=loc, ip=ip),
+                  Int32(shift).ir_value(loc=loc, ip=ip)],
+        "shf.l.clamp.b32 $0, $1, $2, $3;", "=r,r,r,r",
+        has_side_effects=False, is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+
+
+def fitq_syav_windows(t0: Uint32, t1: Uint32, t2: Uint32, o0: Int32, o1: Int32, cross, kind: str):
+    """The lane's two 32-bit SyAv states from its words ``T[w0], T[w1], T[w2]``."""
+    x0 = _funnel_left(t0, t1, o0)
+    if kind == FITQ_T2:
+        return x0, _funnel_left(t0, t1, o1)
+    hi = cutlass.select_(cross, t1, t0)
+    lo = cutlass.select_(cross, t2, t1)
+    return x0, _funnel_left(hi, lo, o1)
+
+
+def fitq_syav_lane_keys(lane: Int32):
+    """The value-word multipliers ``(K[(2l) & 3], K[(2l + 1) & 3])`` of lane ``l``."""
+    odd = (lane & Int32(1)) != Int32(0)
+    return (cutlass.select_(odd, Uint32(FITQ_SYAV_K[2]), Uint32(FITQ_SYAV_K[0])),
+            cutlass.select_(odd, Uint32(FITQ_SYAV_K[3]), Uint32(FITQ_SYAV_K[1])))
+
+
+@dsl_user_op
+def fitq_syav_windows_to_half2x4(x0: Uint32, x1: Uint32, k0: Uint32, k1: Uint32, *, loc=None, ip=None):
+    """One lane's two SyAv steps as four exact FP16 pairs of ``q - 128``.
+
+    ``r1 = x * K``, ``r = (r1 & 0x87878787) * 0x11 + r1``; byte ``v`` of ``r``
+    is ``q[4t + v]``, rebased as ``(1024 + q) - 1152`` in FP16.
+    """
+    lines = ["{ .reg .b32 r1, m, r, p, kexp, kneg;", "mov.b32 kexp, 0x64646464;",
+             f"mov.b32 kneg, {_half_const(128):#x};"]
+    for step, (x_op, k_op) in enumerate((("$4", "$6"), ("$5", "$7"))):
+        lines += [
+            f"mul.lo.u32 r1, {x_op}, {k_op};",
+            f"and.b32 m, r1, {FITQ_SYAV_MASK:#x};",
+            "mad.lo.u32 r, m, 17, r1;",
+        ]
+        for pair, selector in enumerate((0x4140, 0x4342)):
+            lines += [f"prmt.b32 p, r, kexp, {selector:#x};",
+                      f"add.rn.f16x2 ${2 * step + pair}, p, kneg;"]
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [Uint32(x0).ir_value(loc=loc, ip=ip), Uint32(x1).ir_value(loc=loc, ip=ip),
+         Uint32(k0).ir_value(loc=loc, ip=ip), Uint32(k1).ir_value(loc=loc, ip=ip)],
+        "\n".join(lines + ["}"]), "=&r,=&r,=&r,=&r,r,r,r,r", has_side_effects=False,
+        is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(4))

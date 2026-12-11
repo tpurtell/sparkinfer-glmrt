@@ -43,6 +43,7 @@ from b12x._lib.utils import current_cuda_stream, make_ptr
 from b12x.moe._shared.trellis_codebooks import (
     FITQ,
     FITQ_CODES,
+    FITQ_SYAV_WIDTHS,
     MCG,
     MUL1,
     normalize_codebook,
@@ -2724,6 +2725,13 @@ def compile_mixed_trellis(
             "fitq routed experts run over resident per-expert weights "
             "(no compact, paired-boundary, non-WS A8, row-address or wire-input variant)"
         )
+    # SyAv tiers decode only in the cooperative kernel (W4A16FusedMoeKernel).
+    fitq_syav = trellis_codebook == FITQ and bool(FITQ_SYAV_WIDTHS.intersection(bits))
+    if fitq_syav and (warp_specialized or activations != "a16"):
+        raise ValueError(
+            "fitq SyAv (K2 t2 / K3 t3) routed experts run on the cooperative "
+            "A16 mixed Trellis kernel only (no warp-specialized or A8 variant)"
+        )
     if activations == "a8" and trellis_codebook not in (MCG, MUL1, FITQ):
         raise ValueError("EXL3 A8 INT8 weight conversion requires MCG, MUL1, or FITQ")
     # 192-wide and unequal FC1/FC2 N tiles exist only in the warp-specialized
@@ -2991,6 +2999,7 @@ def compile_mixed_trellis(
                     or _decode_policy.enable_k4_decode
                 )
                 and trellis_codebook in (MCG, MUL1, FITQ)
+                and not fitq_syav
                 and rotation_input_dtype == "bf16"
                 and int(size_m) <= 80
                 and int(moe_block_size) == 8
@@ -3045,6 +3054,7 @@ def compile_mixed_trellis(
                 or _decode_policy.enable_k4_decode
             )
             and trellis_codebook in (MCG, MUL1, FITQ)
+            and not fitq_syav
             and rotation_input_dtype == "bf16"
             and full_rotation_output_dtype in ("fp32", "bf16")
             and int(size_m) <= 80

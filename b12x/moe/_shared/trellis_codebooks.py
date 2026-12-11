@@ -14,7 +14,7 @@ setting; four are defined:
 
 ``fitq`` (MC-FITQ, :mod:`b12x.gemm.trellis_linear._fitq`) is a routed-expert
 codebook of the mixed Trellis kernels only: K4 tiles are ``fitq_t4`` and K6
-tiles ``fitq_t6``. It is not a BTX or fused-MoE codebook, so it stays out of
+tiles ``fitq_t6`` (split trellis), K2 ``fitq_t2`` and K3 ``fitq_t3`` (SyAv). It is not a BTX or fused-MoE codebook, so it stays out of
 :data:`CODEBOOKS`; :func:`normalize_mixed_codebook` admits it.
 
 This module is torch-free. Kernel modules embed the ids as compile-time
@@ -31,7 +31,9 @@ SQG_FP16 = "sqg_fp16"
 CODEBOOKS: tuple[str, ...] = (MCG, MUL1, SQG_E4M3, SQG_FP16)
 FITQ = "fitq"
 # Mixed Trellis decode id of each FITQ width (the per-tier code).
-FITQ_CODES: dict[int, str] = {4: "fitq_t4", 6: "fitq_t6"}
+FITQ_CODES: dict[int, str] = {2: "fitq_t2", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6"}
+# The SyAv widths: cooperative decode only (no warp-specialized, A8 or K4-decode kernel).
+FITQ_SYAV_WIDTHS = frozenset({2, 3})
 
 MCG_MULTIPLIER = 0xCBAC1FED
 MUL1_MULTIPLIER = 0x83DCD12D
@@ -89,4 +91,5 @@ def validate_codebook_bits(codebook: str, bits: int) -> None:
     if codebook == SQG_FP16 and bits not in (5, 6):
         raise ValueError("sqg_fp16 is defined only for uniform K5/K6")
     if codebook == FITQ and bits not in FITQ_CODES:
-        raise ValueError("fitq routed experts are defined only for K4 (t4) and K6 (t6)")
+        raise ValueError(
+            "fitq routed experts are defined only for K2 (t2), K3 (t3), K4 (t4) and K6 (t6)")

@@ -6,6 +6,11 @@ fragments ``2q - 2*centre`` and the FP32 row factor ``fp32(fitq_srow) *
 unit / 2``). Its GEMMs accumulate those fragments in the kernel's MMA order,
 multiply each FP32 column by its row factor and round to FP16, then run the
 same intermediate and output rotations as the MCG/MUL1 oracle.
+
+SyAv tiers (K2 ``fitq_t2``, K3 ``fitq_t3``) feed ``q - 128`` and add the zero
+point ``(128 - centre) * sum_k x`` per row: each MMA chain also accumulates
+the activations against the constant FP16 ``421/256`` and folds that sum into
+its partial before the chains reduce; the row factor is ``fp32(srow) * unit``.
 """
 
 from __future__ import annotations
@@ -43,7 +48,7 @@ from tests.moe.test_mul1_routed_experts import (
     assert_bitwise_equal,
 )
 
-CODES = {4: "fitq_t4", 6: "fitq_t6"}
+CODES = {2: "fitq_t2", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6"}
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
 
 
@@ -63,13 +68,19 @@ class FitqProjection:
             tiles.reshape(k // 16, n // 16, 16, 16).permute(0, 2, 1, 3).reshape(k, n).to(torch.float16)
         )
         self.scale = ref.engine_scale(self.srow.cpu(), code).to(device)
+        self.zero_point = ref.engine_zero_point(code)
 
 
 _GEMM_CACHE: dict[tuple[int, int, int, int], object] = {}
 
 
-def _exact_gemm_f32(a_f16: torch.Tensor, b_f16: torch.Tensor, *, tile_k: int = 64) -> torch.Tensor:
-    """The MCG/MUL1 oracle's ``m16n8k16`` chain GEMM, returning its FP32 sums."""
+def _exact_gemm_f32(a_f16: torch.Tensor, b_f16: torch.Tensor, *, tile_k: int = 64,
+                    zero_point: float | None = None) -> torch.Tensor:
+    """The MCG/MUL1 oracle's ``m16n8k16`` chain GEMM, returning its FP32 sums.
+
+    ``zero_point`` (SyAv): each chain also accumulates its activations against
+    that constant FP16 weight and adds the sum to its partial before the
+    chains reduce, as the kernel's warps do."""
     m, k = a_f16.shape
     _, n = b_f16.shape
     chains = tile_k // 32
@@ -79,7 +90,8 @@ def _exact_gemm_f32(a_f16: torch.Tensor, b_f16: torch.Tensor, *, tile_k: int = 6
     b_work = b_f16.contiguous()
     c_work = torch.empty((rows, n), dtype=torch.float32, device=a_f16.device)
     a_flat, b_flat, c_flat = a_work.reshape(-1), b_work.reshape(-1), c_work.reshape(-1)
-    key = (k, n, chains, rows)
+    key = (k, n, chains, rows, zero_point)
+    zp_word = 0 if zero_point is None else int(np.array([zero_point, zero_point], dtype=np.float16).view(np.uint32)[0])
     if key not in _GEMM_CACHE:
         k_iters = k // tile_k
 
@@ -93,9 +105,11 @@ def _exact_gemm_f32(a_f16: torch.Tensor, b_f16: torch.Tensor, *, tile_k: int = 6
             n_col0 = n_tile * Int32(16) + c
             n_col1 = n_col0 + Int32(8)
             acc = cute.make_rmem_tensor((chains, 4), Float32)
+            zacc = cute.make_rmem_tensor((chains, 4), Float32)
             for ch in cutlass.range_constexpr(chains):
                 for j in cutlass.range_constexpr(4):
                     acc[ch, j] = Float32(0.0)
+                    zacc[ch, j] = Float32(0.0)
             for kt in range(k_iters):
                 for ch in cutlass.range_constexpr(chains):
                     for sub in cutlass.range_constexpr(2):
@@ -113,6 +127,18 @@ def _exact_gemm_f32(a_f16: torch.Tensor, b_f16: torch.Tensor, *, tile_k: int = 6
                         acc[ch, 1] = d1
                         acc[ch, 2] = d2
                         acc[ch, 3] = d3
+                        if cutlass.const_expr(zero_point is not None):
+                            zp = cutlass.Uint32(zp_word)
+                            z0, z1, z2, z3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+                                zacc[ch, 0], zacc[ch, 1], zacc[ch, 2], zacc[ch, 3], zp, zp, zp, zp, a0, a1)
+                            zacc[ch, 0] = z0
+                            zacc[ch, 1] = z1
+                            zacc[ch, 2] = z2
+                            zacc[ch, 3] = z3
+            if cutlass.const_expr(zero_point is not None):
+                for ch in cutlass.range_constexpr(chains):
+                    for j in cutlass.range_constexpr(4):
+                        acc[ch, j] = acc[ch, j] + zacc[ch, j]
             if cutlass.const_expr(chains == 4):
                 s = [acc[0, j] + ((acc[1, j] + acc[3, j]) + acc[2, j]) for j in range(4)]
             else:
@@ -138,7 +164,7 @@ def _exact_gemm_f32(a_f16: torch.Tensor, b_f16: torch.Tensor, *, tile_k: int = 6
 
 def _fitq_gemm(a_f16: torch.Tensor, proj: FitqProjection, tile_k: int) -> torch.Tensor:
     """FP16(acc * row factor): the kernel's FITQ store before the output Hadamard."""
-    acc = _exact_gemm_f32(a_f16, proj.fragments.to(a_f16.device), tile_k=tile_k)
+    acc = _exact_gemm_f32(a_f16, proj.fragments.to(a_f16.device), tile_k=tile_k, zero_point=proj.zero_point)
     return (acc * proj.scale[None, :]).to(torch.float16)
 
 
@@ -171,9 +197,9 @@ def reference_fitq_routed_moe(x, topk_ids, topk_weights, gate, up, down, rotatio
 GATE_TIERS, UP_TIERS, DOWN_TIERS = (0, 1, 0, 1), (1, 0, 0, 1), (0, 1, 1, 0)
 
 
-def _fixture(hidden, intermediate, tile_config, activation, device, seed):
-    """Four experts over t4/t6 tiers; gate, up and down of one expert may sit in different tiers."""
-    bits = (4, 6)
+def _fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(4, 6)):
+    """Four experts over two tiers (t4/t6, or the SyAv t2/t3); gate, up and down of one
+    expert may sit in different tiers."""
     experts = len(GATE_TIERS)
     gate = [FitqProjection(hidden, intermediate, bits[GATE_TIERS[e]], seed + 7 * e, device) for e in range(experts)]
     up = [FitqProjection(hidden, intermediate, bits[UP_TIERS[e]], seed + 7 * e + 1, device) for e in range(experts)]
@@ -226,19 +252,41 @@ def _fixture(hidden, intermediate, tile_config, activation, device, seed):
     ],
 )
 def test_fitq_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, ws, shape):
+    _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, (4, 6))
+
+
+@pytest.mark.parametrize(
+    ("capacity", "block_m", "direct", "shape"),
+    [
+        (8, 8, False, (256, 256, (64, 128, 64, 128))),     # decode, M8 store
+        (16, 8, True, (256, 256, (64, 128, 64, 128))),     # direct decode routes
+        (80, 8, False, (512, 512, (64, 256, 64, 256))),    # 256-wide N tiles
+        (256, 8, False, (256, 256, (64, 128, 64, 128))),   # prefill, M8 blocks
+        (256, 16, False, (256, 256, (64, 128, 64, 128))),  # prefill, large-M store
+        (512, 64, False, (512, 256, (64, 256, 64, 256))),  # prefill, 64-row blocks
+        (16, 8, False, (2048, 512, (128, 128, 128, 128))),   # qwen4moe m16 decode, K128 (4 chains)
+        (256, 64, False, (2048, 512, (64, 256, 64, 256))),   # qwen4moe prefill tiles
+    ],
+)
+def test_fitq_syav_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, shape):
+    """SyAv K2/K3 tiers: ``q - 128`` fragments plus the per-chain zero-point MMA."""
+    _check_bitwise_against_oracle(capacity, block_m, direct, None, shape, (2, 3))
+
+
+def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits):
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     hidden, intermediate, tile_config = shape
     experts, top_k = 4, 2
     tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
-        hidden, intermediate, tile_config, "silu", device, seed=463_000 + capacity + block_m)
+        hidden, intermediate, tile_config, "silu", device, seed=463_000 + capacity + block_m, bits=bits)
     slots = capacity * top_k if direct else max_packed_route_slots(capacity * top_k, block_m, experts)
     launch = compile_mixed_trellis(
         size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
         tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
         max_m_blocks=slots if direct else (slots + block_m - 1) // block_m,
         sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
-        force_tile_config=tile_config, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq",
+        force_tile_config=tile_config, tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq",
         moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
         direct_topk_routes=direct, warp_specialized=ws is not None,
         ws_dynamic_tiles=ws == "dynamic")
@@ -259,7 +307,7 @@ def test_fitq_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, ws
         expected = reference_fitq_routed_moe(
             x[:rows], ids[:rows], weights[:rows], gate, up, down, rotations,
             activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=tile_config[0])
-        assert_bitwise_equal(actual, expected, f"fitq m{capacity} b{block_m} rows{rows}")
+        assert_bitwise_equal(actual, expected, f"fitq {bits} m{capacity} b{block_m} rows{rows}")
 
 
 def test_fitq_row_scale_table_is_the_raw_srow_planes():
@@ -291,9 +339,9 @@ def test_fitq_refuses_unsupported_mixed_variants(option):
         compile_mixed_trellis(**{**_BASE, **option})
 
 
-def test_fitq_routed_experts_are_k4_and_k6_only():
+def test_fitq_routed_experts_are_k2_k3_k4_and_k6_only():
     with pytest.raises(ValueError, match="K4"):
-        compile_mixed_trellis(**{**_BASE, "tier0_bits": 3, "tier1_bits": 4})
+        compile_mixed_trellis(**{**_BASE, "tier0_bits": 5, "tier1_bits": 6})
 
 
 @pytest.mark.parametrize(
@@ -856,3 +904,57 @@ def test_fitq_ws_a8_certified_zero_overflow_adversarial_and_s64():
 
 
 
+
+
+@pytest.mark.parametrize("code", ["fitq_t2", "fitq_t3"])
+def test_fitq_syav_lane_decode_matches_oracle(code):
+    """Per-lane SyAv windows and value words, against the oracle's bit-by-bit stream read
+    (FORMAT.md 6.8 vector tile, the quantizer's encoded golden tile, and random tiles)."""
+    import base64
+    import json
+    from pathlib import Path
+
+    from b12x.gemm.trellis_linear._fitq import (
+        fitq_syav_lane_keys,
+        fitq_syav_lane_layout,
+        fitq_syav_windows,
+        fitq_syav_windows_to_half2x4,
+    )
+
+    width = ref.TILE_WORDS[code]
+    golden = json.loads((Path(ref.__file__).parent / "data" / "mc_fitq_syav_golden_decode.json").read_text())
+    tiles = [base64.b64decode(golden[section][code]["tile_int16_b64"]) for section in ("decode", "encoded")]
+    rng = np.random.default_rng(619)
+    tiles += [rng.integers(0, 2**32, size=width, dtype=np.uint64).astype("<u4").tobytes() for _ in range(62)]
+    tiles += [bytes(4 * width), b"\xff" * (4 * width)]
+    data = b"".join(tiles)
+    count = len(tiles)
+    device = torch.device("cuda", torch.cuda.current_device())
+    words = torch.from_numpy(np.frombuffer(data, dtype="<u4").astype(np.int64).astype(np.int32)).to(device)
+    out = torch.zeros(count * 256, dtype=torch.float16, device=device)
+    out_u32 = out.view(torch.int32)
+
+    @cute.kernel
+    def _decode(w_t: cute.Tensor, o_t: cute.Tensor):
+        lane, _, _ = cute.arch.thread_idx()
+        tile, _, _ = cute.arch.block_idx()
+        w0, w1, w2, o0, o1, cross = fitq_syav_lane_layout(lane, code)
+        base = tile * Int32(width)
+        t0 = cutlass.Uint32(w_t[base + w0])
+        t1 = cutlass.Uint32(w_t[base + w1])
+        t2 = cutlass.Uint32(w_t[base + w2])
+        x0, x1 = fitq_syav_windows(t0, t1, t2, o0, o1, cross, code)
+        k0, k1 = fitq_syav_lane_keys(lane)
+        frags = fitq_syav_windows_to_half2x4(x0, x1, k0, k1)
+        for i in cutlass.range_constexpr(4):
+            o_t[tile * Int32(128) + lane * Int32(4) + Int32(i)] = Int32(frags[i])
+
+    @cute.jit
+    def _launch(w_t: cute.Tensor, o_t: cute.Tensor, stream):
+        _decode(w_t, o_t).launch(grid=(count, 1, 1), block=(32, 1, 1), stream=stream)
+
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    _launch(from_dlpack(words), from_dlpack(out_u32), stream)
+    torch.cuda.synchronize(device)
+    expected = ref.engine_fragments(data, code).to(torch.float16).reshape(-1)
+    assert torch.equal(out.cpu(), expected), code

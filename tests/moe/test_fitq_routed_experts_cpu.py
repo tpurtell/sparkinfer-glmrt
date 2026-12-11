@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import math
+import struct
 from types import SimpleNamespace
 
 import pytest
@@ -80,6 +81,38 @@ def test_run_w4a16_moe_refuses_fitq_prepared_weights():
     with pytest.raises(ValueError, match=REFUSAL):
         w4a16.run_w4a16_moe(None, prepared, None, None, activation="silu", intermediate_cache13=None,
                             intermediate_cache2=None, output=None)
+
+
+@pytest.mark.parametrize("bits", [2, 3])
+def test_fitq_syav_tiers_flag_the_zero_point_and_their_unit(bits):
+    """K2/K3 FITQ tiers are SyAv (q - 128 plus the zero point, row factor srow * unit);
+    K4/K6 stay split-trellis (2q - 2c, srow * unit / 2)."""
+    from b12x.gemm.trellis_linear._fitq import FITQ_OUTPUT_UNIT_BITS, FITQ_T4
+
+    unit = {2: 0x3C99E99B, 3: 0x3CAB35F1}[bits]
+    fused = w4a16.W4A16FusedMoeKernel(**{**FUSED, "trellis_bits": bits}, trellis_codebook="fitq",
+                                      mixed_fitq_row_scales=True)
+    assert fused.fc1.fitq_syav and fused.fc2.fitq_syav
+    assert fused.fc1.fitq_output_unit == struct.unpack("<f", struct.pack("<I", unit))[0]
+    split = w4a16.W4A16FusedMoeKernel(**FUSED, trellis_codebook="fitq", mixed_fitq_row_scales=True)
+    assert not split.fc1.fitq_syav
+    assert split.fc1.fitq_output_unit == struct.unpack("<f", struct.pack("<I", FITQ_OUTPUT_UNIT_BITS[FITQ_T4]))[0]
+
+
+_SYAV_MIXED = dict(size_m=256, hidden_size=512, intermediate_size=256, tier0_num_experts=2,
+                   tier1_num_experts=2, top_k=2, max_m_blocks=16, sms=48, max_shared_mem=101376,
+                   force_tile_config=(64, 128, 64, 128), tier0_bits=2, tier1_bits=3,
+                   trellis_codebook="fitq", moe_block_size=64)
+
+
+@pytest.mark.parametrize("option", [
+    {"warp_specialized": True},
+    {"warp_specialized": True, "activations": "a8"},
+    {"activations": "a8"},
+])
+def test_fitq_syav_runs_on_the_cooperative_a16_kernel_only(option):
+    with pytest.raises(ValueError, match="SyAv|A8 requires the warp-specialized"):
+        mixed_trellis_mod.compile_mixed_trellis(**{**_SYAV_MIXED, **option})
 
 
 def test_fitq_ws_a8_static_eligibility_predicate():
