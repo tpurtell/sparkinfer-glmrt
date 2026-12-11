@@ -495,6 +495,35 @@ def resolve_k4_mul1_ws_policy(
         )
         return replace(pol, **ws_override) if ws_override else pol
 
+    # 7. FITQ SyAv (t2/t3) routed experts on SM121 (GB10):
+    #    Dynamic bidirectional tile claims keep multi-block expert weights hot
+    #    in L2, fused FC1+act+H128 eliminates the FC1 global round-trip and
+    #    separate activation kernel across block=32/64, and streaming stores
+    #    preserve L2 at large capacities (size_m >= 1024).
+    if (
+        cc == (12, 1)
+        and str(codebook).strip().lower() == FITQ
+        and int(tier0_bits) in (2, 3)
+        and int(tier1_bits) in (2, 3)
+        and not compact_weights
+    ):
+        can_fuse = (
+            int(block) in (32, 64)
+            and (int(intermediate_size) % 256 == 0 or int(intermediate_size) % 128 == 0)
+            and str(activation).strip().lower() in ("situ", "silu", "silu_post_clamp")
+        )
+        pol = K4Mul1WSPolicy(
+            profile_id="fitq_syav_sm121",
+            use_k4_pipe=False,
+            force_dynamic_tiles=True,
+            bidir_claim=True,
+            stream_store=(int(capacity) >= 1024),
+            fused_fc1_act=can_fuse,
+            widen_fc1_from_128_to_256=(int(intermediate_size) % 256 == 0),
+            widen_fc2_from_128_to_256=(int(hidden_size) % 256 == 0),
+        )
+        return replace(pol, **ws_override) if ws_override else pol
+
     return K4Mul1WSPolicy()
 
 

@@ -1066,3 +1066,150 @@ def test_fitq_syav_lane_decode_matches_oracle(code):
     torch.cuda.synchronize(device)
     expected = ref.engine_fragments(data, code).to(torch.float16).reshape(-1)
     assert torch.equal(out.cpu(), expected), code
+
+
+def test_fitq_syav_decode_and_ws_frozen_graph_invariance(monkeypatch):
+    """Frozen kernel resolution + CUDA graph replay across multiple live row counts for
+    SyAv (t2/t3) decode (m1/m8/m32), WS A16, and WS A8 (including SM121 32x512 single-pass FC1)."""
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.moe._shared.kernels.w4a16 import fitq_ws_a8_syav, mixed_trellis_syav_decode
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    cc = (int(props.major), int(props.minor))
+    sms = int(props.multi_processor_count)
+    smem = int(props.shared_memory_per_block_optin)
+    hidden, intermediate = 512, 512
+    tile = (64, 256, 64, 256)
+    experts, top_k = 4, 2
+    tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
+        hidden, intermediate, tile, "silu", device, seed=639_001, bits=(2, 3)
+    )
+
+    syav_decode_hits = []
+    orig_dec_init = mixed_trellis_syav_decode.W4A16MixedTrellisSyAvDecode.__init__
+
+    def _track_dec(self, *a, **kw):
+        syav_decode_hits.append(int(kw["driver"].size_m))
+        return orig_dec_init(self, *a, **kw)
+
+    monkeypatch.setattr(mixed_trellis_syav_decode.W4A16MixedTrellisSyAvDecode, "__init__", _track_dec)
+
+    syav_a8_wide = []
+    orig_a8_init = fitq_ws_a8_syav.FitqMixedTrellisSyAvWSA8Kernel.__init__
+
+    def _track_a8(self, *a, **kw):
+        orig_a8_init(self, *a, **kw)
+        syav_a8_wide.append((int(kw["driver"].size_m), bool(self.ws_fc1_wide512)))
+
+    monkeypatch.setattr(fitq_ws_a8_syav.FitqMixedTrellisSyAvWSA8Kernel, "__init__", _track_a8)
+
+    def _make_inputs(rows: int, seed: int):
+        rng = torch.Generator(device="cpu").manual_seed(seed)
+        x = (torch.randn((rows, hidden), generator=rng) * 0.05).to(device=device, dtype=torch.bfloat16)
+        ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(rows)]).to(
+            device=device, dtype=torch.int32
+        )
+        w = torch.softmax(torch.randn((rows, top_k), generator=rng), dim=-1).to(device)
+        return x, w, ids
+
+    # 1. Decode buckets: cap=1, cap=8, cap=32 (SM121 uses W4A16MixedTrellisSyAvDecode)
+    for cap, live_list in ((1, (1,)), (8, (1, 3, 8)), (32, (1, 7, 16, 32))):
+        slots = max_packed_route_slots(cap * top_k, 8, experts)
+        launch = compile_mixed_trellis(
+            size_m=cap, hidden_size=hidden, intermediate_size=intermediate,
+            tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
+            max_m_blocks=(slots + 7) // 8, sms=sms, max_shared_mem=smem,
+            force_tile_config=tile, tier0_bits=2, tier1_bits=3, trellis_codebook="fitq",
+            moe_block_size=8, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
+        )
+        if cc == (12, 1):
+            assert cap in syav_decode_hits, f"expected W4A16MixedTrellisSyAvDecode for cap={cap}"
+        binding = bind_mixed_trellis(
+            tiers[0], tiers[1], mapping, descriptor, rotations, launch,
+            gate_experts=(2, 2), up_experts=(2, 2),
+        )
+        buf = make_mixed_trellis_buffers(launch, device=device, sms=sms)
+        x, w, ids = _make_inputs(cap, 639_100 + cap)
+        _ = run_bound_mixed_trellis(x[:1], w[:1], ids[:1], binding, buf)
+        torch.cuda.synchronize(device)
+        with kernel_resolution_guard(f"syav decode cap={cap} live row reuse"):
+            for rows in live_list:
+                buf.output.fill_(float("nan"))
+                actual = run_bound_mixed_trellis(x[:rows], w[:rows], ids[:rows], binding, buf).clone()
+                torch.cuda.synchronize(device)
+                expected = reference_fitq_routed_moe(
+                    x[:rows], ids[:rows], w[:rows], gate, up, down, rotations,
+                    activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=64,
+                )
+                assert_bitwise_equal(actual, expected, f"syav decode frozen cap={cap} rows={rows}")
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                run_bound_mixed_trellis(x, w, ids, binding, buf)
+            buf.output.fill_(float("nan"))
+            g.replay()
+            torch.cuda.synchronize(device)
+            assert_bitwise_equal(buf.output[:cap], actual, f"syav decode graph cap={cap}")
+
+    # 2. WS A16 & WS A8 (block=32 & block=64 -> exercises wide512=True on SM121!)
+    for cap, blk, live_list in ((64, 32, (1, 17, 64)), (256, 64, (1, 17, 65, 256))):
+        slots = max_packed_route_slots(cap * top_k, blk, experts)
+        common = dict(
+            size_m=cap, hidden_size=hidden, intermediate_size=intermediate,
+            tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
+            max_m_blocks=(slots + blk - 1) // blk, sms=sms, max_shared_mem=smem,
+            force_tile_config=tile, tier0_bits=2, tier1_bits=3, trellis_codebook="fitq",
+            moe_block_size=blk, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
+            warp_specialized=True, ws_dynamic_tiles=True,
+        )
+        l_a16 = compile_mixed_trellis(**common, activations="a16")
+        l_a8 = compile_mixed_trellis(**common, activations="a8")
+        b_a16 = bind_mixed_trellis(
+            tiers[0], tiers[1], mapping, descriptor, rotations, l_a16,
+            gate_experts=(2, 2), up_experts=(2, 2),
+        )
+        b_a8 = bind_mixed_trellis(
+            tiers[0], tiers[1], mapping, descriptor, rotations, l_a8,
+            gate_experts=(2, 2), up_experts=(2, 2),
+        )
+        buf16 = make_mixed_trellis_buffers(l_a16, device=device, sms=sms)
+        buf8 = make_mixed_trellis_buffers(l_a8, device=device, sms=sms)
+        x, w, ids = _make_inputs(cap, 639_200 + cap)
+        _ = run_bound_mixed_trellis(x[:1], w[:1], ids[:1], b_a16, buf16)
+        _ = run_bound_mixed_trellis(x[:1], w[:1], ids[:1], b_a8, buf8)
+        torch.cuda.synchronize(device)
+        with kernel_resolution_guard(f"syav ws cap={cap} blk={blk} live row reuse"):
+            for rows in live_list:
+                buf16.output.fill_(float("nan"))
+                buf8.output.fill_(float("nan"))
+                y16 = run_bound_mixed_trellis(x[:rows], w[:rows], ids[:rows], b_a16, buf16).clone()
+                y8 = run_bound_mixed_trellis(x[:rows], w[:rows], ids[:rows], b_a8, buf8).clone()
+                torch.cuda.synchronize(device)
+                exp = reference_fitq_routed_moe(
+                    x[:rows], ids[:rows], w[:rows], gate, up, down, rotations,
+                    activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=64,
+                )
+                assert_bitwise_equal(y16, exp, f"syav ws a16 frozen cap={cap} blk={blk} rows={rows}")
+                assert torch.isfinite(y8).all()
+                rel = float(
+                    torch.linalg.norm(y8.float().cpu() - y16.float().cpu())
+                    / torch.linalg.norm(y16.float().cpu()).clamp_min(1e-6)
+                )
+                cos = float(
+                    torch.nn.functional.cosine_similarity(
+                        y8.float().cpu().flatten(), y16.float().cpu().flatten(), dim=0
+                    )
+                )
+                assert rel < 2.5e-2 and cos > 0.9995, (
+                    f"syav ws a8 frozen cap={cap} blk={blk} rows={rows}: rel={rel}, cos={cos}"
+                )
+            for tag, bind_k, buf_k, ref_y in (("a16", b_a16, buf16, y16), ("a8", b_a8, buf8, y8)):
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    run_bound_mixed_trellis(x, w, ids, bind_k, buf_k)
+                buf_k.output.fill_(float("nan"))
+                g.replay()
+                torch.cuda.synchronize(device)
+                assert torch.equal(buf_k.output[:cap], ref_y), f"syav ws {tag} graph cap={cap}"
+    if cc == (12, 1):
+        assert (64, True) in syav_a8_wide and (256, True) in syav_a8_wide, syav_a8_wide

@@ -2855,9 +2855,14 @@ def compile_mixed_trellis(
                     "and no paired boundary"
                 )
             if use_fitq_ws_a8:
-                from .fitq_ws_a8 import FitqMixedTrellisWSA8Kernel
+                if fitq_syav and int(tier0_bits) in (2, 3) and int(tier1_bits) in (2, 3):
+                    from .fitq_ws_a8_syav import (
+                        FitqMixedTrellisSyAvWSA8Kernel as _FitqWSA8Cls,
+                    )
+                else:
+                    from .fitq_ws_a8 import FitqMixedTrellisWSA8Kernel as _FitqWSA8Cls
 
-                return FitqMixedTrellisWSA8Kernel(
+                return _FitqWSA8Cls(
                     driver=make_kernel(total_experts, tier0_bits, **common),
                     tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
                     tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
@@ -3027,6 +3032,54 @@ def compile_mixed_trellis(
                     (_is_extended_sm121_k4 or _decode_policy.preserve_parent_shared_words)
                     and _k4_decode_override is None
                 ),
+            )
+        use_sm121_syav_decode = (
+            _k4_decode_override is not False
+            and fitq_syav
+            and int(tier0_bits) in (2, 3)
+            and int(tier1_bits) in (2, 3)
+            and not compact_weights
+            and rotation_input_dtype == "bf16"
+            and full_rotation_output_dtype in ("fp32", "bf16")
+            and int(size_m) <= 80
+            and int(moe_block_size) == 8
+            and not grouped_m8_fc2
+            and not direct_topk_routes
+            and not broadcast_suh
+            and paired_boundary is None
+            and not token_major_rotation
+            and not fused_input_rotation
+            and activations == "a16"
+            and input_format == "bf16"
+            and not row_addresses
+            and str(activation).strip().lower()
+            in ("silu", "silu_post_clamp", "situ")
+            and int(fc1_tile_k) == 64
+            and int(fc2_tile_k) == 64
+            and int(fc1_tile_n) in (128, 256)
+            and int(fc2_tile_n) in (128, 256)
+            and int(hidden_size) % 128 == 0
+            and int(intermediate_size) % 128 == 0
+            and schedule
+            in (
+                None,
+                MixedTrellisDecodeSchedule(),
+                MixedTrellisDecodeSchedule(l2_evict_first_b=True),
+            )
+            and not _w4a16_small_m_splitk_enabled()
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability(torch.cuda.current_device())
+            == (12, 1)
+        )
+        if use_sm121_syav_decode:
+            from .mixed_trellis_syav_decode import W4A16MixedTrellisSyAvDecode
+
+            return W4A16MixedTrellisSyAvDecode(
+                driver=make_kernel(total_experts, tier0_bits, **common),
+                tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
+                tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
+                descriptor_bits=descriptor_bits,
+                compact_weights=compact_weights,
             )
         use_sm120_k4_decode = (
             _k4_decode_override is not False

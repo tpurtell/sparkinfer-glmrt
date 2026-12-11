@@ -350,6 +350,21 @@ def _consumer_bar_sync_128(*, loc=None, ip=None):
 
 
 @dsl_user_op
+def _consumer_bar_sync_192(*, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [],
+        "bar.sync 2, 192;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _cp_async_u32_pred(smem_addr: Int32, gmem_addr: Int64, pred: Int32, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
@@ -610,7 +625,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             and not compact_weights
             and activations != "a8"
             and (tile_fc1 == 256 if is_ernie55f_sm121 else tile_fc1 in (128, 256))
-            and block == 64
+            and (block in (32, 64) if self.ws_syav else block == 64)
             and int(self.intermediate_size) % tile_fc1 == 0
             and str(d.activation).strip().lower() in ("situ", "silu", "silu_post_clamp")
         )
@@ -629,9 +644,12 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         # FITQ A8 stores each row's per-K128 scale (+ t6 bias) in the unused bytes
         # 128..135 of the row's 256-byte A slot, preserving a_stages=3, bc_stages=4.
         self.ws_s_slot = (0 if self.ws_fitq else 4 * block) if self.ws_a8 else 0
+        # FITQ SyAv A16: 512 B (block=64) SMEM scratch for warp-sharded ZP broadcast.
+        zsmem_bytes = (2 * self.ws_mb * 16 * 4) if (self.ws_syav and not self.ws_a8) else 0
 
         fixed = (
-            _TILE_STAGES * (self.ws_tile_slot + 2 * _BARRIER_BYTES)
+            zsmem_bytes
+            + _TILE_STAGES * (self.ws_tile_slot + 2 * _BARRIER_BYTES)
             + 4 * (_CLAIM_SLOTS + self.ws_claim_state_words)
         )
         budget = int(max_shared_mem) - 1024 - fixed
@@ -645,7 +663,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         forced_a = int(os.environ.get("B12X_WS_A_STAGES", "0")) or int(input_stages or 0) or policy_a
         if forced_a not in (0, 2, 3, 4, 5, 6):
             raise ValueError(f"warp-specialized input stages must be 2..6, got {forced_a}")
-        for candidate_a in ((forced_a,) if forced_a else (3, 2)):
+        a_candidates = (forced_a,) if forced_a else ((4, 3, 2) if (self.ws_syav and not self.ws_a8) else (3, 2))
+        for candidate_a in a_candidates:
             rest = budget - candidate_a * (self.ws_a_slot + self.ws_s_slot + 3 * _BARRIER_BYTES)
             candidate_bc = (
                 min(_MAX_BC_STAGES, rest // (self.ws_bc_slot + 2 * _BARRIER_BYTES))
@@ -667,7 +686,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             s_off = bc_off + lbc * self.ws_bc_slot
             gate_off = s_off + la * self.ws_s_slot
             up_tmp_off = gate_off + gate_bytes
-            tile_off = up_tmp_off + up_tmp_bytes
+            zsmem_off = up_tmp_off + up_tmp_bytes
+            tile_off = zsmem_off + zsmem_bytes
             bar = tile_off + _TILE_STAGES * self.ws_tile_slot
             bar_a_raw = bar
             bar_a_full = bar_a_raw + la * _BARRIER_BYTES
@@ -693,6 +713,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 "s_off": s_off,
                 "gate_off": gate_off,
                 "up_tmp_off": up_tmp_off,
+                "zsmem_off": zsmem_off,
                 "tile_off": tile_off,
                 "bar_a_raw": bar_a_raw,
                 "bar_a_full": bar_a_full,
@@ -714,28 +735,53 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self._ws_layout_fc1_fused = None
         if want_fused_fc1_act:
             # Fuse gate + up + activation (SiTU or clamped/unclamped SiLU) + H128
-            # into ws_fc1_act_kernel via an SMEM gate staging tile (64 x tile_fc1 x 2B)
+            # into ws_fc1_act_kernel via an SMEM gate staging tile (block x tile_fc1 x 2B)
             # and a 4-row up slab buffer (4 x tile_fc1 x 2B), avoiding the full fc1
             # global round-trip and separate activation kernel launch.
             fused_gate_bytes = block * tile_fc1 * 2
             fused_up_tmp_bytes = 4 * tile_fc1 * 2
-            fused_a_stages = 2
-            fused_bc_stages = 3
-            if tile_fc1 == 128:
-                cand_layout = _make_smem_layout(
-                    2, 4, gate_bytes=fused_gate_bytes, up_tmp_bytes=fused_up_tmp_bytes
+            if self.ws_syav:
+                fused_a_stages = 2
+                fused_bc_stages = 0
+                fused_budget = int(max_shared_mem) - 1024 - fixed - fused_gate_bytes - fused_up_tmp_bytes
+                for cand_a in (4, 3, 2):
+                    rest = fused_budget - cand_a * (self.ws_a_slot + self.ws_s_slot + 3 * _BARRIER_BYTES)
+                    cand_bc = (
+                        min(_MAX_BC_STAGES, rest // (self.ws_bc_slot + 2 * _BARRIER_BYTES))
+                        if rest > 0
+                        else 0
+                    )
+                    if cand_bc >= 4 or (cand_a == 2 and cand_bc >= 2):
+                        fused_a_stages, fused_bc_stages = cand_a, cand_bc
+                        break
+                if fused_bc_stages >= 2:
+                    fused_layout = _make_smem_layout(
+                        fused_a_stages,
+                        fused_bc_stages,
+                        gate_bytes=fused_gate_bytes,
+                        up_tmp_bytes=fused_up_tmp_bytes,
+                    )
+                    if fused_layout["smem_bytes"] + 1024 <= int(max_shared_mem):
+                        self.ws_fused_fc1_act = True
+                        self._ws_layout_fc1_fused = fused_layout
+            else:
+                fused_a_stages = 2
+                fused_bc_stages = 3
+                if tile_fc1 == 128:
+                    cand_layout = _make_smem_layout(
+                        2, 4, gate_bytes=fused_gate_bytes, up_tmp_bytes=fused_up_tmp_bytes
+                    )
+                    if cand_layout["smem_bytes"] + 1024 <= int(max_shared_mem):
+                        fused_bc_stages = 4
+                fused_layout = _make_smem_layout(
+                    fused_a_stages,
+                    fused_bc_stages,
+                    gate_bytes=fused_gate_bytes,
+                    up_tmp_bytes=fused_up_tmp_bytes,
                 )
-                if cand_layout["smem_bytes"] + 1024 <= int(max_shared_mem):
-                    fused_bc_stages = 4
-            fused_layout = _make_smem_layout(
-                fused_a_stages,
-                fused_bc_stages,
-                gate_bytes=fused_gate_bytes,
-                up_tmp_bytes=fused_up_tmp_bytes,
-            )
-            if fused_layout["smem_bytes"] + 1024 <= int(max_shared_mem):
-                self.ws_fused_fc1_act = True
-                self._ws_layout_fc1_fused = fused_layout
+                if fused_layout["smem_bytes"] + 1024 <= int(max_shared_mem):
+                    self.ws_fused_fc1_act = True
+                    self._ws_layout_fc1_fused = fused_layout
         assert not self.ws_fused_fc1_act or self.ws_bidir_claim
 
         self._ws_set_phase(True)
@@ -795,6 +841,12 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 self.ws_fused_fc1_act,
                 self.ws_stream_store,
             ),)
+        if self.ws_syav:
+            key += ((
+                "fitq_syav_ws_v1",
+                self._ws_layout_fc1_fused["a_stages"] if self._ws_layout_fc1_fused is not None else 0,
+                self._ws_layout_fc1_fused["bc_stages"] if self._ws_layout_fc1_fused is not None else 0,
+            ),)
         return key + (("row_addresses",),) if self.row_addresses else key
 
     def _ws_set_phase(self, is_fc1: bool):
@@ -822,6 +874,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self.ws_s_off = layout["s_off"]
         self.ws_gate_off = layout["gate_off"]
         self.ws_up_tmp_off = layout["up_tmp_off"]
+        self.ws_zsmem_off = layout["zsmem_off"]
         self.ws_tile_off = layout["tile_off"]
         self.ws_bar_a_raw = layout["bar_a_raw"]
         self.ws_bar_a_full = layout["bar_a_full"]
@@ -2523,9 +2576,9 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                         self._ws_rotate_block(base, a_slot, dvalid, suh_w, ptid)
                     _mbar_arrive(base + Int32(self.ws_bar_a_full) + a_slot * Int32(_BARRIER_BYTES))
                 if blk >= Int32(1):
-                    # On ernie_pipe with pipelined K4, consumers release bc[slot0] at q==3
+                    # On ernie_pipe or pipelined SyAv A16, consumers release bc[slot0] at q==3
                     # before a_slot and bc[slot1] at block end, so issue _u=0 first.
-                    bc_iters_before_a = 1 if self.ernie_pipe else 0
+                    bc_iters_before_a = 1 if (self.ernie_pipe or (self.ws_syav and not self.ws_a8)) else 0
                     for _u in cutlass.range_constexpr(bc_iters_before_a):
                         if ct < total_tiles:
                             fill = bc_issued % Int32(nc)
@@ -2905,6 +2958,207 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                         acc[o + 1][0] = acc[o + 1][0] + zacc[z][0]
                         acc[o + 2][0] = acc[o + 2][0] + zacc[z + 1][0]
                         acc[o + 3][0] = acc[o + 3][0] + zacc[z + 1][0]
+
+    @cute.jit
+    def _ws_kloop_syav(
+        self,
+        tier_idx: cutlass.Constexpr,
+        active: cutlass.Constexpr,
+        k_size: Int32,
+        acc,
+        zacc,
+        base: Int32,
+        tid: Int32,
+        step: Int32,
+        blk: Int32,
+    ):
+        """Pipelined FITQ SyAv (t2/t3) A16 K loop with warp-sharded zero-point MMA.
+
+        - Shards the ``2 * active`` ``(chain, mb)`` zero-point MMAs across the
+          consumer warps (1 pair = 2 live FP32 regs/warp when
+          ``ws_consumer_warps >= 2 * ws_mb``, else 2 pairs = 4 regs), cutting
+          ZP MMAs up to 8x and eliminating all consumer register spills.
+        - Broadcasts the exact FP32 per-row zero-point sums via ``ws_zsmem_off``
+          (512 B for block=64) before folding into ``acc`` (100% bitwise exact).
+        - Releases ``bc[slot0]`` early at ``q == 3`` and predicates K3 third-word
+          LDS on ``scross`` (25% of lanes).
+        """
+        bits = self.ws_bits[tier_idx]
+        kind = FITQ_T2 if cutlass.const_expr(bits == 2) else FITQ_T3
+        tile_bytes = 32 * bits
+        lane = tid & Int32(31)
+        cw = tid >> Int32(5)
+        na = self.ws_a_stages
+        nc = self.ws_bc_stages
+        mb_count = self.ws_mb
+        blocks = Int32(k_size // 128)
+        row_bytes = self.ws_n16 * tile_bytes
+        lrow = lane & Int32(15)
+        lrow7 = lane & Int32(7)
+        lchunk = lane >> Int32(4)
+
+        sw0, sw1, sw2, so0, so1, scross = fitq_syav_lane_layout(lane, kind)
+        sw0_b = sw0 * Int32(4)
+        sw1_b = sw1 * Int32(4)
+        sw2_b = sw2 * Int32(4)
+        sk0, sk1 = fitq_syav_lane_keys(lane)
+        t_off0 = (cw * Int32(2)) * Int32(tile_bytes)
+        t_off1 = (cw * Int32(2) + Int32(1)) * Int32(tile_bytes)
+
+        one_pair = self.ws_consumer_warps >= 2 * mb_count
+        z_regs = 2 if one_pair else 4
+        for i in cutlass.range_constexpr(z_regs):
+            zacc[i][0] = cutlass.Float32(0.0)
+        my_chain = cw & Int32(1)
+        my_mb = (cw >> Int32(1)) if cutlass.const_expr(one_pair) else cw
+        zp = Uint32(FITQ_SYAV_ZERO_POINT * 0x10001)
+
+        b = Int32(0)
+        while b < blocks:
+            a_slot = blk % Int32(na)
+            unit0 = step >> Int32(2)
+            slot0 = unit0 % Int32(nc)
+            slot1 = (unit0 + Int32(1)) % Int32(nc)
+            _mbar_wait(
+                base + Int32(self.ws_bar_bc_full) + slot0 * Int32(_BARRIER_BYTES),
+                (unit0 // Int32(nc)) & Int32(1),
+            )
+            _mbar_wait(
+                base + Int32(self.ws_bar_a_full) + a_slot * Int32(_BARRIER_BYTES),
+                (blk // Int32(na)) & Int32(1),
+            )
+            a_base = base + Int32(self.ws_a_off) + a_slot * Int32(self.ws_a_slot)
+            a_row_base = a_base + lrow * Int32(256)
+            bc0 = base + Int32(self.ws_bc_off) + slot0 * Int32(self.ws_bc_slot)
+            bc1 = base + Int32(self.ws_bc_off) + slot1 * Int32(self.ws_bc_slot)
+
+            tile_p = bc0 + t_off0
+            t0_c = ld_shared_u32(tile_p + sw0_b)
+            t1_c = ld_shared_u32(tile_p + sw1_b)
+            t2_c = t1_c
+            if cutlass.const_expr(scross is not None):
+                if scross:
+                    t2_c = ld_shared_u32(tile_p + sw2_b)
+
+            for q in cutlass.range_constexpr(8):
+                chain = (q % 4) // 2
+                row_addr = (bc0 if cutlass.const_expr(q < 4) else bc1) + Int32((q % 4) * row_bytes)
+                c = Int32(2 * q) + lchunk
+                pos = (c & Int32(8)) | ((c & Int32(7)) ^ lrow7)
+                a_addr_q = a_row_base + pos * Int32(16)
+                a_regs = []
+                for mb in cutlass.range_constexpr(active):
+                    a_regs.append(ldmatrix_m8n8x4_b16(a_addr_q + Int32(4096 * mb)))
+
+                x0, x1 = fitq_syav_windows(t0_c, t1_c, t2_c, so0, so1, scross, kind)
+                b_frag0 = fitq_syav_windows_to_half2x4(x0, x1, sk0, sk1)
+                tile1 = row_addr + t_off1
+                t0_c = ld_shared_u32(tile1 + sw0_b)
+                t1_c = ld_shared_u32(tile1 + sw1_b)
+                t2_c = t1_c
+                if cutlass.const_expr(scross is not None):
+                    if scross:
+                        t2_c = ld_shared_u32(tile1 + sw2_b)
+                self._ws_mma_step(active, mb_count, chain, 0, acc, a_regs, b_frag0)
+
+                x0, x1 = fitq_syav_windows(t0_c, t1_c, t2_c, so0, so1, scross, kind)
+                b_frag1 = fitq_syav_windows_to_half2x4(x0, x1, sk0, sk1)
+                if cutlass.const_expr(q == 3):
+                    _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot0 * Int32(_BARRIER_BYTES))
+                    _mbar_wait(
+                        base + Int32(self.ws_bar_bc_full) + slot1 * Int32(_BARRIER_BYTES),
+                        ((unit0 + Int32(1)) // Int32(nc)) & Int32(1),
+                    )
+                if cutlass.const_expr(q < 7):
+                    nq = q + 1
+                    n_row = (bc0 if cutlass.const_expr(nq < 4) else bc1) + Int32((nq % 4) * row_bytes)
+                    ntile0 = n_row + t_off0
+                    t0_c = ld_shared_u32(ntile0 + sw0_b)
+                    t1_c = ld_shared_u32(ntile0 + sw1_b)
+                    t2_c = t1_c
+                    if cutlass.const_expr(scross is not None):
+                        if scross:
+                            t2_c = ld_shared_u32(ntile0 + sw2_b)
+                self._ws_mma_step(active, mb_count, chain, 1, acc, a_regs, b_frag1)
+
+                # Warp-sharded exact zero-point MMA (bitwise identical).
+                if cutlass.const_expr(one_pair):
+                    if my_chain == Int32(chain):
+                        for mb in cutlass.range_constexpr(active):
+                            if my_mb == Int32(mb):
+                                zd0, _zd1, zd2, _zd3 = f16_mma_m16n8k16_f32(
+                                    zacc[0][0], zacc[0][0], zacc[1][0], zacc[1][0],
+                                    a_regs[mb][0], a_regs[mb][1], a_regs[mb][2], a_regs[mb][3],
+                                    zp, zp,
+                                )
+                                zacc[0][0] = zd0
+                                zacc[1][0] = zd2
+                else:
+                    for mb in cutlass.range_constexpr(active):
+                        if my_mb == Int32(mb):
+                            if cutlass.const_expr(chain == 0):
+                                zd0, _zd1, zd2, _zd3 = f16_mma_m16n8k16_f32(
+                                    zacc[0][0], zacc[0][0], zacc[1][0], zacc[1][0],
+                                    a_regs[mb][0], a_regs[mb][1], a_regs[mb][2], a_regs[mb][3],
+                                    zp, zp,
+                                )
+                                zacc[0][0] = zd0
+                                zacc[1][0] = zd2
+                            else:
+                                zd0, _zd1, zd2, _zd3 = f16_mma_m16n8k16_f32(
+                                    zacc[2][0], zacc[2][0], zacc[3][0], zacc[3][0],
+                                    a_regs[mb][0], a_regs[mb][1], a_regs[mb][2], a_regs[mb][3],
+                                    zp, zp,
+                                )
+                                zacc[2][0] = zd0
+                                zacc[3][0] = zd2
+
+            _mbar_arrive(base + Int32(self.ws_bar_bc_empty) + slot1 * Int32(_BARRIER_BYTES))
+            _mbar_arrive(base + Int32(self.ws_bar_a_empty) + a_slot * Int32(_BARRIER_BYTES))
+            step += Int32(8)
+            blk += Int32(1)
+            b += Int32(1)
+
+        # Broadcast exact per-row zero-point sums across consumer warps and fold.
+        zsmem_base = base + Int32(self.ws_zsmem_off)
+        row_id = lane >> Int32(2)
+        if (lane & Int32(3)) == Int32(0) and my_mb < Int32(active):
+            if cutlass.const_expr(one_pair):
+                z_idx = (my_chain * Int32(mb_count) + my_mb) * Int32(16) + row_id
+                st_shared_f32(zsmem_base + z_idx * Int32(4), zacc[0][0])
+                st_shared_f32(zsmem_base + (z_idx + Int32(8)) * Int32(4), zacc[1][0])
+            else:
+                z_idx0 = my_mb * Int32(16) + row_id
+                z_idx1 = (Int32(mb_count) + my_mb) * Int32(16) + row_id
+                st_shared_f32(zsmem_base + z_idx0 * Int32(4), zacc[0][0])
+                st_shared_f32(zsmem_base + (z_idx0 + Int32(8)) * Int32(4), zacc[1][0])
+                st_shared_f32(zsmem_base + z_idx1 * Int32(4), zacc[2][0])
+                st_shared_f32(zsmem_base + (z_idx1 + Int32(8)) * Int32(4), zacc[3][0])
+        if cutlass.const_expr(self.ws_n == 256):
+            _consumer_bar_sync()
+        elif cutlass.const_expr(self.ws_n == 192):
+            _consumer_bar_sync_192()
+        else:
+            _consumer_bar_sync_128()
+        for chain in cutlass.range_constexpr(2):
+            for mb in cutlass.range_constexpr(active):
+                z_off_b = (Int32((chain * mb_count + mb) * 16) + row_id) * Int32(4)
+                z0 = ld_shared_f32(zsmem_base + z_off_b)
+                z1 = ld_shared_f32(zsmem_base + z_off_b + Int32(32))
+                for jj in cutlass.range_constexpr(2):
+                    for h in cutlass.range_constexpr(2):
+                        o = (((chain * mb_count + mb) * 2 + jj) * 2 + h) * 4
+                        acc[o][0] = acc[o][0] + z0
+                        acc[o + 1][0] = acc[o + 1][0] + z0
+                        acc[o + 2][0] = acc[o + 2][0] + z1
+                        acc[o + 3][0] = acc[o + 3][0] + z1
+        if cutlass.const_expr(self.ws_n == 256):
+            _consumer_bar_sync()
+        elif cutlass.const_expr(self.ws_n == 192):
+            _consumer_bar_sync_192()
+        else:
+            _consumer_bar_sync_128()
+        return step, blk
 
     @cute.jit
     def _ws_kloop(
@@ -3806,10 +4060,12 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             n_acc = self.ws_mb * 2 * 2 * 4
             iacc = [cute.make_rmem_tensor((1,), Uint32) for _ in range(n_acc)]
         acc = [cute.make_rmem_tensor((1,), cutlass.Float32) for _ in range(n_acc)]
-        # FITQ SyAv: per-chain zero-point row sums (two rows per M16 block).
+        # FITQ SyAv: warp-sharded zero-point row sums (2 FP32 regs/warp when
+        # ws_consumer_warps >= 2 * ws_mb, else 4 regs/warp).
         zacc = None
         if cutlass.const_expr(self.ws_syav and not self.ws_a8):
-            zacc = [cute.make_rmem_tensor((1,), cutlass.Float32) for _ in range(4 * self.ws_mb)]
+            z_regs = 2 if self.ws_consumer_warps >= 2 * self.ws_mb else 4
+            zacc = [cute.make_rmem_tensor((1,), cutlass.Float32) for _ in range(z_regs)]
         step = Int32(0)
         blk = Int32(0)
         ti = Int32(0)
@@ -3878,6 +4134,15 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 else:
                                     step, blk = self._ws_kloop_ernie_k4_pipe(
                                         is_fc1, 1, active, live_k, acc, base, lut_addr, tid, step, blk
+                                    )
+                            elif cutlass.const_expr(self.ws_syav):
+                                if tier == Int32(0):
+                                    step, blk = self._ws_kloop_syav(
+                                        0, active, live_k, acc, zacc, base, tid, step, blk
+                                    )
+                                else:
+                                    step, blk = self._ws_kloop_syav(
+                                        1, active, live_k, acc, zacc, base, tid, step, blk
                                     )
                             else:
                                 if tier == Int32(0):
