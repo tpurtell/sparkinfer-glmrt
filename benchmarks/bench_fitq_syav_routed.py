@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Warmed CUDA-graph time of one routed MoE layer at Qwen4-35B-A3B geometry
-(H2048, I512, E256, top-8) for FITQ SyAv K2/K3 against MCG K2/K3 and FITQ K4/K6.
+(H2048, I512, E256, top-8) for FITQ SyAv K2/K2.5/K3 against MCG K2/K3 and FITQ K4/K6.
+``fitq-k2p5`` is the 2.5 bpw t2p5 tier (key 25) of a [25, 3] package; it runs the
+cooperative kernel at every row count (no specialized decode, WS or A8 kernel).
 
 A "uniform" arm puts 255 experts in its tier and the last one in the other
 (each tier of the two-tier kernel holds at least one expert). Tiles are random int16 (every SyAv bit pattern is a
@@ -40,6 +42,7 @@ from b12x.moe.fused_moe._impl import _projection_mixed_tile_config
 HIDDEN, INTERMEDIATE, EXPERTS, TOPK = 2048, 512, 256, 8
 ARMS = {
     "fitq-k2": ("fitq", (2, 3), 0),
+    "fitq-k2p5": ("fitq", (25, 3), 0),
     "fitq-k3": ("fitq", (2, 3), 1),
     "mcg-k2": ("mcg", (2, 3), 0),
     "mcg-k3": ("mcg", (2, 3), 1),
@@ -57,14 +60,13 @@ def _tier(bits, experts, codebook, tile, seed, device):
     prepared = prepare_trellis256_moe_weights(
         hidden_size=HIDDEN, intermediate_size=INTERMEDIATE, num_experts=experts, activation="silu",
         fc1_tile_n=tile[1], fc2_tile_n=tile[3], device=device, seed=seed, params_dtype=torch.float16,
-        w13_layout="trellis_t256_proj", trellis_bits=bits,
-        codebook="mul1" if codebook == "fitq" else codebook,
+        w13_layout="trellis_t256_proj", trellis_bits=bits, codebook=codebook,
         gate_suh=scales((experts, HIDDEN)), up_suh=scales((experts, HIDDEN)),
         intermediate_rotations=scales((experts, 3 * INTERMEDIATE)), down_svh=scales((experts, HIDDEN)),
         tile_config=tile)
     if codebook == "fitq":
         prepared = replace(
-            prepared, trellis=replace(prepared.trellis, codebook="fitq"),
+            prepared,
             w13_global_scale=fitq_row_scale_table([scales((INTERMEDIATE,)) for _ in range(2 * experts)],
                                                   device=device),
             w2_global_scale=fitq_row_scale_table([scales((HIDDEN,)) for _ in range(experts)], device=device))
