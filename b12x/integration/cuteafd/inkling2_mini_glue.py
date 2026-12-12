@@ -58,6 +58,7 @@ from b12x._lib.intrinsics import (
     fmin_f32,
 )
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from ._glm_kernels import (
     _bf16,
     _block_sum,
@@ -125,13 +126,27 @@ class _MiniFastNorm:
     @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
+        self._launch(x, weight, out, rows, stream)
+
+    @cute.jit
+    def _launch(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if rows > Int32(0):
-            self.kernel(x, weight, out).launch(
-                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(x, weight, out).launch(
+                    grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+            else:
+                self.kernel(x, weight, out, rows, live_rows_ptr).launch(
+                    grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
-    def kernel(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer):
+    def kernel(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # One CTA per row: padded rows leave before any load or store.
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tid = Int64(cute.arch.thread_idx()[0])
         base = row * Int64(self.width)
         storage = utils.SmemAllocator().allocate(_reduction_storage(1, self.threads // 32))
@@ -166,14 +181,29 @@ class _MiniResidualNorm:
     def __call__(self, arena: cute.Pointer, query: cute.Pointer, weight: cute.Pointer,
                  out: cute.Pointer, rows: Int32, arena_rows: Int32, candidates: Int32,
                  stream: cuda.CUstream):
+        self._launch(arena, query, weight, out, rows, arena_rows, candidates, stream)
+
+    @cute.jit
+    def _launch(self, arena: cute.Pointer, query: cute.Pointer, weight: cute.Pointer,
+                out: cute.Pointer, rows: Int32, arena_rows: Int32, candidates: Int32,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if rows > Int32(0):
-            self.kernel(arena, query, weight, out, rows, arena_rows, candidates).launch(
-                grid=(rows, self.queries, 1), block=(self.threads, 1, 1), stream=stream)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(arena, query, weight, out, rows, arena_rows, candidates).launch(
+                    grid=(rows, self.queries, 1), block=(self.threads, 1, 1), stream=stream)
+            else:
+                self.kernel(arena, query, weight, out, rows, arena_rows, candidates, live_rows_ptr).launch(
+                    grid=(rows, self.queries, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, arena: cute.Pointer, query: cute.Pointer, weight: cute.Pointer,
-               out: cute.Pointer, rows: Int32, arena_rows: Int32, candidates: Int32):
+               out: cute.Pointer, rows: Int32, arena_rows: Int32, candidates: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # One CTA per (row, query); the output keeps the bucket query pitch.
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         q = Int64(cute.arch.block_idx()[1])
         tid = Int64(cute.arch.thread_idx()[0])
         tid32 = Int32(cute.arch.thread_idx()[0])
@@ -261,14 +291,29 @@ class _MiniLoopBlendNorm:
     @cute.jit
     def __call__(self, dest: cute.Pointer, msg: cute.Pointer, forget_gain: cute.Pointer,
                  weight: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self._launch(dest, msg, forget_gain, weight, out, rows, stream)
+
+    @cute.jit
+    def _launch(self, dest: cute.Pointer, msg: cute.Pointer, forget_gain: cute.Pointer,
+                weight: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         if rows > Int32(0):
-            self.kernel(dest, msg, forget_gain, weight, out, rows).launch(
-                grid=(rows, self.slots, 1), block=(self.threads, 1, 1), stream=stream)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(dest, msg, forget_gain, weight, out, rows).launch(
+                    grid=(rows, self.slots, 1), block=(self.threads, 1, 1), stream=stream)
+            else:
+                self.kernel(dest, msg, forget_gain, weight, out, rows, live_rows_ptr).launch(
+                    grid=(rows, self.slots, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, dest: cute.Pointer, msg: cute.Pointer, forget_gain: cute.Pointer,
-               weight: cute.Pointer, out: cute.Pointer, rows: Int32):
+               weight: cute.Pointer, out: cute.Pointer, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # One CTA per (row, slot); slot planes keep the bucket row pitch.
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         slot = Int64(cute.arch.block_idx()[1])
         tid = Int64(cute.arch.thread_idx()[0])
         tid32 = Int32(cute.arch.thread_idx()[0])
@@ -329,15 +374,31 @@ class _MiniResidualPairNorm:
     def __call__(self, arena: cute.Pointer, query: cute.Pointer, msg: cute.Pointer,
                  mixed_out: cute.Pointer, paired_out: cute.Pointer,
                  rows: Int32, arena_rows: Int32, candidates: Int32, stream: cuda.CUstream):
+        self._launch(arena, query, msg, mixed_out, paired_out, rows, arena_rows, candidates, stream)
+
+    @cute.jit
+    def _launch(self, arena: cute.Pointer, query: cute.Pointer, msg: cute.Pointer,
+                mixed_out: cute.Pointer, paired_out: cute.Pointer,
+                rows: Int32, arena_rows: Int32, candidates: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         if rows > Int32(0):
-            self.kernel(arena, query, msg, mixed_out, paired_out, rows, arena_rows, candidates).launch(
-                grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(arena, query, msg, mixed_out, paired_out, rows, arena_rows, candidates).launch(
+                    grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+            else:
+                self.kernel(arena, query, msg, mixed_out, paired_out, rows, arena_rows, candidates,
+                            live_rows_ptr).launch(
+                    grid=(rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, arena: cute.Pointer, query: cute.Pointer, msg: cute.Pointer,
                mixed_out: cute.Pointer, paired_out: cute.Pointer,
-               rows: Int32, arena_rows: Int32, candidates: Int32):
+               rows: Int32, arena_rows: Int32, candidates: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tid = Int64(cute.arch.thread_idx()[0])
         stride = Int64(arena_rows) * Int64(self.hidden)
         base = row * Int64(self.hidden)
@@ -420,17 +481,37 @@ class _MiniAttnCrossPairNorm:
                  prev_arena: cute.Pointer, cross_query: cute.Pointer,
                  dest_out: cute.Pointer, msg_out: cute.Pointer, paired_out: cute.Pointer,
                  rows: Int32, arena_rows: Int32, candidates: Int32, stream: cuda.CUstream):
+        self._launch(arena, attn_query, prev_arena, cross_query, dest_out, msg_out, paired_out,
+                     rows, arena_rows, candidates, stream)
+
+    @cute.jit
+    def _launch(self, arena: cute.Pointer, attn_query: cute.Pointer,
+                prev_arena: cute.Pointer, cross_query: cute.Pointer,
+                dest_out: cute.Pointer, msg_out: cute.Pointer, paired_out: cute.Pointer,
+                rows: Int32, arena_rows: Int32, candidates: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         if rows > Int32(0):
-            self.kernel(arena, attn_query, prev_arena, cross_query,
-                        dest_out, msg_out, paired_out, rows, arena_rows, candidates).launch(
-                grid=(rows, 4, 1), block=(self.threads, 1, 1), stream=stream)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(arena, attn_query, prev_arena, cross_query,
+                            dest_out, msg_out, paired_out, rows, arena_rows, candidates).launch(
+                    grid=(rows, 4, 1), block=(self.threads, 1, 1), stream=stream)
+            else:
+                self.kernel(arena, attn_query, prev_arena, cross_query,
+                            dest_out, msg_out, paired_out, rows, arena_rows, candidates,
+                            live_rows_ptr).launch(
+                    grid=(rows, 4, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, arena: cute.Pointer, attn_query: cute.Pointer,
                prev_arena: cute.Pointer, cross_query: cute.Pointer,
                dest_out: cute.Pointer, msg_out: cute.Pointer, paired_out: cute.Pointer,
-               rows: Int32, arena_rows: Int32, candidates: Int32):
+               rows: Int32, arena_rows: Int32, candidates: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # One CTA per (row, slot): slot planes keep the bucket row pitch.
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         slot = Int64(cute.arch.block_idx()[1])
         tid = Int64(cute.arch.thread_idx()[0])
         stride = Int64(arena_rows) * Int64(self.hidden)
@@ -576,6 +657,26 @@ class _MiniAttnPrep:
         rows: Int32, history_slot_stride: Int64, history_lag_stride: Int64, replay_row_stride: Int64,
         stream: cuda.CUstream,
     ):
+        self._launch(q, q_scale, r, r_scale, positions, q_out, rel_input_out,
+                     k_bf16, k_weight, k_dynamic, k_history,
+                     v_bf16, v_weight, v_dynamic, v_history,
+                     first, conv_slots, cache_slots, cache, k_replay, v_replay,
+                     rows, history_slot_stride, history_lag_stride, replay_row_stride, stream)
+
+    @cute.jit
+    def _launch(
+        self,
+        q: cute.Pointer, q_scale: cute.Pointer,
+        r: cute.Pointer, r_scale: cute.Pointer,
+        positions: cute.Pointer,
+        q_out: cute.Pointer, rel_input_out: cute.Pointer,
+        k_bf16: cute.Pointer, k_weight: cute.Pointer, k_dynamic: cute.Pointer, k_history: cute.Pointer,
+        v_bf16: cute.Pointer, v_weight: cute.Pointer, v_dynamic: cute.Pointer, v_history: cute.Pointer,
+        first: cute.Pointer, conv_slots: cute.Pointer, cache_slots: cute.Pointer, cache: cute.Pointer,
+        k_replay: cute.Pointer, v_replay: cute.Pointer,
+        rows: Int32, history_slot_stride: Int64, history_lag_stride: Int64, replay_row_stride: Int64,
+        stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None,
+    ):
         if (rows > Int32(0) and rows <= Int32(self.max_rows)
                 and history_lag_stride >= Int64(KV_WIDTH)
                 and history_slot_stride >= Int64(TAPS - 1) * history_lag_stride
@@ -583,14 +684,26 @@ class _MiniAttnPrep:
             qr_ctas = (rows * Int32(HEADS) + Int32(3)) // Int32(4)
             kv_ctas = Int32(16) * rows
             total_ctas = kv_ctas + qr_ctas * Int32(2)
-            self.kernel(
-                q, q_scale, r, r_scale, positions, q_out, rel_input_out,
-                k_bf16, k_weight, k_dynamic, k_history,
-                v_bf16, v_weight, v_dynamic, v_history,
-                first, conv_slots, cache_slots, cache,
-                k_replay, v_replay,
-                rows, qr_ctas, history_slot_stride, history_lag_stride, replay_row_stride,
-            ).launch(grid=(total_ctas, 1, 1), block=(self.threads, 1, 1), stream=stream)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(
+                    q, q_scale, r, r_scale, positions, q_out, rel_input_out,
+                    k_bf16, k_weight, k_dynamic, k_history,
+                    v_bf16, v_weight, v_dynamic, v_history,
+                    first, conv_slots, cache_slots, cache,
+                    k_replay, v_replay,
+                    rows, qr_ctas, history_slot_stride, history_lag_stride, replay_row_stride,
+                ).launch(grid=(total_ctas, 1, 1), block=(self.threads, 1, 1), stream=stream)
+            else:
+                # The bucket keeps the CTA map; the live count bounds every row the CTAs touch.
+                self.kernel(
+                    q, q_scale, r, r_scale, positions, q_out, rel_input_out,
+                    k_bf16, k_weight, k_dynamic, k_history,
+                    v_bf16, v_weight, v_dynamic, v_history,
+                    first, conv_slots, cache_slots, cache,
+                    k_replay, v_replay,
+                    rows, qr_ctas, history_slot_stride, history_lag_stride, replay_row_stride,
+                    live_rows_ptr,
+                ).launch(grid=(total_ctas, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
@@ -604,11 +717,16 @@ class _MiniAttnPrep:
         first: cute.Pointer, conv_slots: cute.Pointer, cache_slots: cute.Pointer, cache: cute.Pointer,
         k_replay: cute.Pointer, v_replay: cute.Pointer,
         rows: Int32, qr_ctas: Int32, history_slot_stride: Int64, history_lag_stride: Int64,
-        replay_row_stride: Int64,
+        replay_row_stride: Int64, live_rows_ptr: cute.Pointer | None = None,
     ):
         bid = Int32(cute.arch.block_idx()[0])
         tid32 = Int32(cute.arch.thread_idx()[0])
         tid = Int64(tid32)
+        # Rows past ``extent`` are padding: no segment starts or continues there, so the
+        # last live row ends the last sequence (its K/V history commit included).
+        extent = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            extent = load_live_rows(rows, live_rows_ptr)
         storage = utils.SmemAllocator().allocate(_attn_prep_storage(self.fp8))
         sums = storage.sums.get_tensor(cute.make_layout((1, 4)))
         if cutlass.const_expr(self.fp8):
@@ -619,6 +737,9 @@ class _MiniAttnPrep:
         if bid < k_ctas:
             # K branch: one CTA per (segment_start_row, head); non-start CTAs exit immediately.
             seg_start = bid // Int32(8)
+            if cutlass.const_expr(live_rows_ptr is not None):
+                if seg_start >= extent:
+                    exit_thread()
             if Int32(first[Int64(seg_start)]) == seg_start and tid32 < Int32(32):
                 head = Int64(bid % Int32(8))
                 lane = tid
@@ -640,7 +761,7 @@ class _MiniAttnPrep:
                         else:
                             sw[j, lag] = Float32(k_weight[col * Int64(TAPS) + Int64(TAPS - 1 - lag)])
                 row_i = seg_start
-                while row_i < rows and Int32(first[Int64(row_i)]) == seg_start:
+                while row_i < extent and Int32(first[Int64(row_i)]) == seg_start:
                     row = Int64(row_i)
                     dyn0 = Float32(0)
                     dyn1 = Float32(0)
@@ -721,6 +842,9 @@ class _MiniAttnPrep:
             # V branch: one CTA per (segment_start_row, head), all 128 threads match _Norm(V).
             vbid = bid - k_ctas
             seg_start = vbid // Int32(8)
+            if cutlass.const_expr(live_rows_ptr is not None):
+                if seg_start >= extent:
+                    exit_thread()
             if Int32(first[Int64(seg_start)]) == seg_start:
                 head = Int64(vbid % Int32(8))
                 col = head * Int64(HEAD_DIM) + tid
@@ -740,7 +864,7 @@ class _MiniAttnPrep:
                     w2 = Float32(v_weight[col * Int64(TAPS) + Int64(1)])
                     w3 = Float32(v_weight[col * Int64(TAPS)])
                 row_i = seg_start
-                while row_i < rows and Int32(first[Int64(row_i)]) == seg_start:
+                while row_i < extent and Int32(first[Int64(row_i)]) == seg_start:
                     row = Int64(row_i)
                     cur = _add_rn(Float32(0.0), Float32(v_bf16[row * Int64(KV_WIDTH) + col]))
                     if cutlass.const_expr(self.replay):
@@ -806,7 +930,7 @@ class _MiniAttnPrep:
             q_bid = Int64(bid - kv_ctas)
             head_row = q_bid * Int64(4) + tid // Int64(32)
             lane = tid % Int64(32)
-            if head_row < Int64(rows) * Int64(HEADS):
+            if head_row < Int64(extent) * Int64(HEADS):
                 head, row = head_row % Int64(HEADS), head_row // Int64(HEADS)
                 values = cute.make_rmem_tensor((4,), Float32)
                 square = Float32(0)
@@ -831,7 +955,7 @@ class _MiniAttnPrep:
             r_bid = Int64(bid - kv_ctas - qr_ctas)
             head_row = r_bid * Int64(4) + tid // Int64(32)
             lane = tid % Int64(32)
-            if head_row < Int64(rows) * Int64(HEADS):
+            if head_row < Int64(extent) * Int64(HEADS):
                 head, row = head_row % Int64(HEADS), head_row // Int64(HEADS)
                 val = Float32(0)
                 if lane < Int64(REL_DIM):
@@ -871,15 +995,36 @@ class _MiniPostAttnConv:
         history_slot_stride: Int64, history_lag_stride: Int64, replay_row_stride: Int64,
         stream: cuda.CUstream,
     ):
+        self._launch(x_bf16, weight, history, first, slots, partial, arena, out_base, replay, rows, arena_rows, mlp_cand_idx,
+                     history_slot_stride, history_lag_stride, replay_row_stride, stream)
+
+    @cute.jit
+    def _launch(
+        self,
+        x_bf16: cute.Pointer, weight: cute.Pointer, history: cute.Pointer,
+        first: cute.Pointer, slots: cute.Pointer,
+        partial: cute.Pointer, arena: cute.Pointer, out_base: cute.Pointer,
+        replay: cute.Pointer,
+        rows: Int32, arena_rows: Int32, mlp_cand_idx: Int32,
+        history_slot_stride: Int64, history_lag_stride: Int64, replay_row_stride: Int64,
+        stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None,
+    ):
         if (rows > Int32(0) and rows <= Int32(self.max_rows)
                 and history_lag_stride >= Int64(HIDDEN)
                 and history_slot_stride >= Int64(TAPS - 1) * history_lag_stride
                 and (not self.replay or replay_row_stride >= Int64(HIDDEN))):
-            self.kernel(
-                x_bf16, weight, history, first, slots, partial, arena, out_base, replay,
-                rows, arena_rows, mlp_cand_idx, history_slot_stride, history_lag_stride,
-                replay_row_stride,
-            ).launch(grid=(HIDDEN // self.threads, rows, 1), block=(self.threads, 1, 1), stream=stream)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(
+                    x_bf16, weight, history, first, slots, partial, arena, out_base, replay,
+                    rows, arena_rows, mlp_cand_idx, history_slot_stride, history_lag_stride,
+                    replay_row_stride,
+                ).launch(grid=(HIDDEN // self.threads, rows, 1), block=(self.threads, 1, 1), stream=stream)
+            else:
+                self.kernel(
+                    x_bf16, weight, history, first, slots, partial, arena, out_base, replay,
+                    rows, arena_rows, mlp_cand_idx, history_slot_stride, history_lag_stride,
+                    replay_row_stride, live_rows_ptr,
+                ).launch(grid=(HIDDEN // self.threads, rows, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
@@ -890,8 +1035,15 @@ class _MiniPostAttnConv:
         replay: cute.Pointer,
         rows: Int32, arena_rows: Int32, mlp_cand_idx: Int32,
         history_slot_stride: Int64, history_lag_stride: Int64, replay_row_stride: Int64,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         seg_start = Int32(cute.arch.block_idx()[1])
+        # Padded rows neither start nor continue a sequence: the last live row commits.
+        extent = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            extent = load_live_rows(rows, live_rows_ptr)
+            if seg_start >= extent:
+                exit_thread()
         if Int32(first[Int64(seg_start)]) == seg_start:
             col = Int64(cute.arch.block_idx()[0]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
             w0 = Float32(weight[col * Int64(TAPS) + Int64(3)])
@@ -907,7 +1059,7 @@ class _MiniPostAttnConv:
             h1 = Float32(history[hbase + history_lag_stride])
             h2 = Float32(history[hbase + Int64(2) * history_lag_stride])
             row_i = seg_start
-            while row_i < rows and Int32(first[Int64(row_i)]) == seg_start:
+            while row_i < extent and Int32(first[Int64(row_i)]) == seg_start:
                 row = Int64(row_i)
                 idx = row * Int64(HIDDEN) + col
                 cur = _add_rn(Float32(0.0), Float32(x_bf16[idx]))
@@ -957,15 +1109,36 @@ class _MiniPostMlpConvResidual:
         history_slot_stride: Int64, history_lag_stride: Int64, replay_row_stride: Int64,
         stream: cuda.CUstream,
     ):
+        self._launch(x_bf16, weight, history, first, slots, base, partial, arena, replay, rows, arena_rows, mlp_cand_idx,
+                     history_slot_stride, history_lag_stride, replay_row_stride, stream)
+
+    @cute.jit
+    def _launch(
+        self,
+        x_bf16: cute.Pointer, weight: cute.Pointer, history: cute.Pointer,
+        first: cute.Pointer, slots: cute.Pointer,
+        base: cute.Pointer, partial: cute.Pointer, arena: cute.Pointer,
+        replay: cute.Pointer,
+        rows: Int32, arena_rows: Int32, mlp_cand_idx: Int32,
+        history_slot_stride: Int64, history_lag_stride: Int64, replay_row_stride: Int64,
+        stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None,
+    ):
         if (rows > Int32(0) and rows <= Int32(self.max_rows)
                 and history_lag_stride >= Int64(HIDDEN)
                 and history_slot_stride >= Int64(TAPS - 1) * history_lag_stride
                 and (not self.replay or replay_row_stride >= Int64(HIDDEN))):
-            self.kernel(
-                x_bf16, weight, history, first, slots, base, partial, arena, replay,
-                rows, arena_rows, mlp_cand_idx, history_slot_stride, history_lag_stride,
-                replay_row_stride,
-            ).launch(grid=(HIDDEN // self.threads, rows, 1), block=(self.threads, 1, 1), stream=stream)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(
+                    x_bf16, weight, history, first, slots, base, partial, arena, replay,
+                    rows, arena_rows, mlp_cand_idx, history_slot_stride, history_lag_stride,
+                    replay_row_stride,
+                ).launch(grid=(HIDDEN // self.threads, rows, 1), block=(self.threads, 1, 1), stream=stream)
+            else:
+                self.kernel(
+                    x_bf16, weight, history, first, slots, base, partial, arena, replay,
+                    rows, arena_rows, mlp_cand_idx, history_slot_stride, history_lag_stride,
+                    replay_row_stride, live_rows_ptr,
+                ).launch(grid=(HIDDEN // self.threads, rows, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
@@ -976,8 +1149,15 @@ class _MiniPostMlpConvResidual:
         replay: cute.Pointer,
         rows: Int32, arena_rows: Int32, mlp_cand_idx: Int32,
         history_slot_stride: Int64, history_lag_stride: Int64, replay_row_stride: Int64,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
         seg_start = Int32(cute.arch.block_idx()[1])
+        # Padded rows neither start nor continue a sequence: the last live row commits.
+        extent = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            extent = load_live_rows(rows, live_rows_ptr)
+            if seg_start >= extent:
+                exit_thread()
         if Int32(first[Int64(seg_start)]) == seg_start:
             col = Int64(cute.arch.block_idx()[0]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
             w0 = Float32(weight[col * Int64(TAPS) + Int64(3)])
@@ -992,7 +1172,7 @@ class _MiniPostMlpConvResidual:
             h1 = Float32(history[hbase + history_lag_stride])
             h2 = Float32(history[hbase + Int64(2) * history_lag_stride])
             row_i = seg_start
-            while row_i < rows and Int32(first[Int64(row_i)]) == seg_start:
+            while row_i < extent and Int32(first[Int64(row_i)]) == seg_start:
                 row = Int64(row_i)
                 idx = row * Int64(HIDDEN) + col
                 cur = _add_rn(Float32(0.0), Float32(x_bf16[idx]))
@@ -1085,53 +1265,202 @@ class _MiniFastRouter:
                 )
 
 
-def compile_inkling2_mini_fast_norm_aot(*, width: int = HIDDEN, eps: float = 1e-6, max_rows: int = 4096):
+class _MiniFastNormLive:
+    def __init__(self, inner: _MiniFastNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(x, weight, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _MiniResidualNormLive:
+    def __init__(self, inner: _MiniResidualNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, arena: cute.Pointer, query: cute.Pointer, weight: cute.Pointer,
+                 out: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, arena_rows: Int32,
+                 candidates: Int32, stream: cuda.CUstream):
+        self.inner._launch(arena, query, weight, out, rows, arena_rows, candidates, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
+class _MiniLoopBlendNormLive:
+    def __init__(self, inner: _MiniLoopBlendNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, dest: cute.Pointer, msg: cute.Pointer, forget_gain: cute.Pointer,
+                 weight: cute.Pointer, out: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner._launch(dest, msg, forget_gain, weight, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _MiniResidualPairNormLive:
+    def __init__(self, inner: _MiniResidualPairNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, arena: cute.Pointer, query: cute.Pointer, msg: cute.Pointer,
+                 mixed_out: cute.Pointer, paired_out: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, arena_rows: Int32, candidates: Int32, stream: cuda.CUstream):
+        self.inner._launch(arena, query, msg, mixed_out, paired_out, rows, arena_rows, candidates, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
+class _MiniAttnCrossPairNormLive:
+    def __init__(self, inner: _MiniAttnCrossPairNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, arena: cute.Pointer, attn_query: cute.Pointer,
+                 prev_arena: cute.Pointer, cross_query: cute.Pointer,
+                 dest_out: cute.Pointer, msg_out: cute.Pointer, paired_out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, arena_rows: Int32, candidates: Int32,
+                 stream: cuda.CUstream):
+        self.inner._launch(arena, attn_query, prev_arena, cross_query, dest_out, msg_out, paired_out,
+                           rows, arena_rows, candidates, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _MiniAttnPrepLive:
+    def __init__(self, inner: _MiniAttnPrep):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        q: cute.Pointer, q_scale: cute.Pointer,
+        r: cute.Pointer, r_scale: cute.Pointer,
+        positions: cute.Pointer,
+        q_out: cute.Pointer, rel_input_out: cute.Pointer,
+        k_bf16: cute.Pointer, k_weight: cute.Pointer, k_dynamic: cute.Pointer, k_history: cute.Pointer,
+        v_bf16: cute.Pointer, v_weight: cute.Pointer, v_dynamic: cute.Pointer, v_history: cute.Pointer,
+        first: cute.Pointer, conv_slots: cute.Pointer, cache_slots: cute.Pointer, cache: cute.Pointer,
+        k_replay: cute.Pointer, v_replay: cute.Pointer, live_rows_ptr: cute.Pointer,
+        rows: Int32, history_slot_stride: Int64, history_lag_stride: Int64, replay_row_stride: Int64,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(q, q_scale, r, r_scale, positions, q_out, rel_input_out,
+                           k_bf16, k_weight, k_dynamic, k_history,
+                           v_bf16, v_weight, v_dynamic, v_history,
+                           first, conv_slots, cache_slots, cache, k_replay, v_replay,
+                           rows, history_slot_stride, history_lag_stride, replay_row_stride, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
+class _MiniPostAttnConvLive:
+    def __init__(self, inner: _MiniPostAttnConv):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        x_bf16: cute.Pointer, weight: cute.Pointer, history: cute.Pointer,
+        first: cute.Pointer, slots: cute.Pointer,
+        partial: cute.Pointer, arena: cute.Pointer, out_base: cute.Pointer,
+        replay: cute.Pointer, live_rows_ptr: cute.Pointer,
+        rows: Int32, arena_rows: Int32, mlp_cand_idx: Int32,
+        history_slot_stride: Int64, history_lag_stride: Int64, replay_row_stride: Int64,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(x_bf16, weight, history, first, slots, partial, arena, out_base, replay,
+                           rows, arena_rows, mlp_cand_idx, history_slot_stride, history_lag_stride,
+                           replay_row_stride, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _MiniPostMlpConvResidualLive:
+    def __init__(self, inner: _MiniPostMlpConvResidual):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(
+        self,
+        x_bf16: cute.Pointer, weight: cute.Pointer, history: cute.Pointer,
+        first: cute.Pointer, slots: cute.Pointer,
+        base: cute.Pointer, partial: cute.Pointer, arena: cute.Pointer,
+        replay: cute.Pointer, live_rows_ptr: cute.Pointer,
+        rows: Int32, arena_rows: Int32, mlp_cand_idx: Int32,
+        history_slot_stride: Int64, history_lag_stride: Int64, replay_row_stride: Int64,
+        stream: cuda.CUstream,
+    ):
+        self.inner._launch(x_bf16, weight, history, first, slots, base, partial, arena, replay,
+                           rows, arena_rows, mlp_cand_idx, history_slot_stride, history_lag_stride,
+                           replay_row_stride, stream, live_rows_ptr=live_rows_ptr)
+
+
+def _check_live_rows(live_rows) -> None:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {live_rows!r}")
+
+
+def _live_key(live_rows: bool) -> tuple:
+    return ("live_rows",) if live_rows else ()
+
+
+def _live_geometry(live_rows: bool) -> dict:
+    return {"live_rows": True} if live_rows else {}
+
+
+def compile_inkling2_mini_fast_norm_aot(*, width: int = HIDDEN, eps: float = 1e-6, max_rows: int = 4096,
+                                       live_rows: bool = False):
+    """``live_rows`` appends ``live_rows_ptr`` after ``out``: rows past it exit."""
+    _check_live_rows(live_rows)
     if (type(width) is not int or width != HIDDEN or not math.isfinite(eps) or eps <= 0
             or type(max_rows) is not int or not 1 <= max_rows <= 2**31 - 1):
         raise ValueError("invalid Inkling 2 Mini fast norm geometry")
+    norm = _MiniFastNorm(width, eps)
     return compile_program(
-        _MiniFastNorm(width, eps), name="inkling2_mini_fast_norm",
-        operands=(
+        _MiniFastNormLive(norm) if live_rows else norm, name="inkling2_mini_fast_norm",
+        operands=with_live_rows((
             Operand("x", torch.float32, f"[rows,{width}]"),
             Operand("weight", torch.bfloat16, f"[{width}]"),
             Operand("out", torch.bfloat16, f"[rows,{width}]", "out"),
-        ),
+        ), live_rows),
         scalars=(Scalar("rows"),),
-        key=(width, eps, max_rows),
-        geometry=dict(width=width, eps=eps, output_dtype="torch.bfloat16", max_rows=max_rows),
+        key=(width, eps, max_rows) + _live_key(live_rows),
+        geometry=dict(width=width, eps=eps, output_dtype="torch.bfloat16", max_rows=max_rows,
+                      **_live_geometry(live_rows)),
         doc=__doc__,
     )
 
 
 def compile_inkling2_mini_residual_norm_aot(
     *, hidden: int = HIDDEN, queries: int = 1, max_candidates: int = 5,
-    eps: float = 1e-6, max_rows: int = 4096,
+    eps: float = 1e-6, max_rows: int = 4096, live_rows: bool = False,
 ):
+    """``live_rows`` appends ``live_rows_ptr`` after ``out``: rows past it exit."""
+    _check_live_rows(live_rows)
     if (type(hidden) is not int or hidden != HIDDEN or queries not in (1, 3)
             or max_candidates != 5 or not math.isfinite(eps) or eps <= 0
             or type(max_rows) is not int or not 1 <= max_rows <= 2**31 - 1):
         raise ValueError("invalid Inkling 2 Mini residual_norm geometry")
+    launch = _MiniResidualNorm(hidden, queries, max_candidates, eps)
     return compile_program(
-        _MiniResidualNorm(hidden, queries, max_candidates, eps),
+        _MiniResidualNormLive(launch) if live_rows else launch,
         name="inkling2_mini_residual_norm",
-        operands=(
+        operands=with_live_rows((
             Operand("arena", torch.float32, f"[{max_candidates},arena_rows,{hidden}]"),
             Operand("query", torch.float32, f"[{queries},{hidden}]"),
             Operand("weight", torch.bfloat16, f"[{queries},{hidden}]"),
             Operand("out", torch.bfloat16, f"[{queries},rows,{hidden}]", "out"),
-        ),
+        ), live_rows),
         scalars=(Scalar("rows"), Scalar("arena_rows"), Scalar("candidates")),
-        key=(hidden, queries, max_candidates, eps, max_rows),
+        key=(hidden, queries, max_candidates, eps, max_rows) + _live_key(live_rows),
         geometry=dict(hidden=hidden, queries=queries, max_candidates=max_candidates,
-                      eps=eps, output_dtype="torch.bfloat16", max_rows=max_rows),
+                      eps=eps, output_dtype="torch.bfloat16", max_rows=max_rows,
+                      **_live_geometry(live_rows)),
         doc=__doc__,
     )
 
 
 def compile_inkling2_mini_loop_blend_norm_aot(
     *, hidden: int = HIDDEN, slots: int = 1, broadcast_dest: bool = False,
-    broadcast_weight: bool = False, eps: float = 1e-6, max_rows: int = 4096,
+    broadcast_weight: bool = False, eps: float = 1e-6, max_rows: int = 4096, live_rows: bool = False,
 ):
+    """``live_rows`` appends ``live_rows_ptr`` after ``out``: rows past it exit."""
+    _check_live_rows(live_rows)
     if (type(hidden) is not int or hidden != HIDDEN or slots not in (1, 3)
             or (slots == 1 and (broadcast_dest or broadcast_weight))
             or not math.isfinite(eps) or eps <= 0
@@ -1139,61 +1468,71 @@ def compile_inkling2_mini_loop_blend_norm_aot(
         raise ValueError("invalid Inkling 2 Mini fast loop_blend_norm geometry")
     dest_slots = 1 if broadcast_dest else slots
     w_slots = 1 if broadcast_weight else slots
+    launch = _MiniLoopBlendNorm(hidden, slots, broadcast_dest, broadcast_weight, eps)
     return compile_program(
-        _MiniLoopBlendNorm(hidden, slots, broadcast_dest, broadcast_weight, eps),
+        _MiniLoopBlendNormLive(launch) if live_rows else launch,
         name="inkling2_mini_loop_blend_norm_fast",
-        operands=(
+        operands=with_live_rows((
             Operand("dest", torch.float32, f"[{dest_slots},rows,{hidden}]"),
             Operand("msg", torch.float32, f"[{slots},rows,{hidden}]"),
             Operand("forget_gain", torch.float32, f"[{slots},rows,{2 * hidden}]"),
             Operand("weight", torch.bfloat16, f"[{w_slots},{hidden}]"),
             Operand("out", torch.bfloat16, f"[{slots},rows,{hidden}]", "out"),
-        ),
+        ), live_rows),
         scalars=(Scalar("rows"),),
-        key=(hidden, slots, broadcast_dest, broadcast_weight, eps, max_rows),
+        key=(hidden, slots, broadcast_dest, broadcast_weight, eps, max_rows) + _live_key(live_rows),
         geometry=dict(hidden=hidden, slots=slots, broadcast_dest=broadcast_dest,
-                      broadcast_weight=broadcast_weight, eps=eps, max_rows=max_rows),
+                      broadcast_weight=broadcast_weight, eps=eps, max_rows=max_rows,
+                      **_live_geometry(live_rows)),
         doc=__doc__,
     )
 
 
 def compile_inkling2_mini_residual_pair_norm_aot(
     *, hidden: int = HIDDEN, max_candidates: int = 5, eps: float = 1e-6, max_rows: int = 4096,
+    live_rows: bool = False,
 ):
+    """``live_rows`` appends ``live_rows_ptr`` after ``paired_out``: rows past it exit."""
+    _check_live_rows(live_rows)
     if (type(hidden) is not int or hidden != HIDDEN or max_candidates != 5
             or not math.isfinite(eps) or eps <= 0
             or type(max_rows) is not int or not 1 <= max_rows <= 2**31 - 1):
         raise ValueError("invalid Inkling 2 Mini residual_pair_norm geometry")
+    launch = _MiniResidualPairNorm(hidden, max_candidates, eps)
     return compile_program(
-        _MiniResidualPairNorm(hidden, max_candidates, eps),
+        _MiniResidualPairNormLive(launch) if live_rows else launch,
         name="inkling2_mini_residual_pair_norm",
-        operands=(
+        operands=with_live_rows((
             Operand("arena", torch.float32, f"[{max_candidates},arena_rows,{hidden}]"),
             Operand("query", torch.float32, f"[1,{hidden}]"),
             Operand("msg", torch.float32, f"[rows,{hidden}]"),
             Operand("mixed_out", torch.float32, f"[rows,{hidden}]", "out"),
             Operand("paired_out", torch.bfloat16, f"[rows,{2 * hidden}]", "out"),
-        ),
+        ), live_rows),
         scalars=(Scalar("rows"), Scalar("arena_rows"), Scalar("candidates")),
-        key=(hidden, max_candidates, eps, max_rows),
-        geometry=dict(hidden=hidden, slots=1, max_candidates=max_candidates, eps=eps, max_rows=max_rows),
+        key=(hidden, max_candidates, eps, max_rows) + _live_key(live_rows),
+        geometry=dict(hidden=hidden, slots=1, max_candidates=max_candidates, eps=eps, max_rows=max_rows,
+                      **_live_geometry(live_rows)),
         doc=__doc__,
     )
 
 
 def compile_inkling2_mini_attn_cross_pair_norm_aot(
     *, hidden: int = HIDDEN, broadcast_dest: bool = False, max_candidates: int = 5,
-    eps: float = 1e-6, max_rows: int = 4096,
+    eps: float = 1e-6, max_rows: int = 4096, live_rows: bool = False,
 ):
+    """``live_rows`` appends ``live_rows_ptr`` after ``paired_out``: rows past it exit."""
+    _check_live_rows(live_rows)
     if (type(hidden) is not int or hidden != HIDDEN or max_candidates != 5
             or not math.isfinite(eps) or eps <= 0
             or type(max_rows) is not int or not 1 <= max_rows <= 2**31 - 1):
         raise ValueError("invalid Inkling 2 Mini attn_cross_pair_norm geometry")
     dest_slots = 1 if broadcast_dest else 3
+    launch = _MiniAttnCrossPairNorm(hidden, broadcast_dest, max_candidates, eps)
     return compile_program(
-        _MiniAttnCrossPairNorm(hidden, broadcast_dest, max_candidates, eps),
+        _MiniAttnCrossPairNormLive(launch) if live_rows else launch,
         name="inkling2_mini_attn_cross_pair_norm",
-        operands=(
+        operands=with_live_rows((
             Operand("arena", torch.float32, f"[{max_candidates},arena_rows,{hidden}]"),
             Operand("attn_query", torch.float32, f"[{dest_slots},{hidden}]"),
             Operand("prev_arena", torch.float32, f"[2,arena_rows,{hidden}]"),
@@ -1201,27 +1540,33 @@ def compile_inkling2_mini_attn_cross_pair_norm_aot(
             Operand("dest_out", torch.float32, f"[{dest_slots},rows,{hidden}]", "out"),
             Operand("msg_out", torch.float32, f"[4,rows,{hidden}]", "out"),
             Operand("paired_out", torch.bfloat16, f"[3,rows,{2 * hidden}]", "out"),
-        ),
+        ), live_rows),
         scalars=(Scalar("rows"), Scalar("arena_rows"), Scalar("candidates")),
-        key=(hidden, broadcast_dest, max_candidates, eps, max_rows),
+        key=(hidden, broadcast_dest, max_candidates, eps, max_rows) + _live_key(live_rows),
         geometry=dict(hidden=hidden, broadcast_dest=broadcast_dest,
-                      max_candidates=max_candidates, eps=eps, max_rows=max_rows),
+                      max_candidates=max_candidates, eps=eps, max_rows=max_rows,
+                      **_live_geometry(live_rows)),
         doc=__doc__,
     )
 
 
 def compile_inkling2_mini_attn_prep_aot(
     *, local: bool, fp8: bool = False, replay: bool = False, max_rows: int = 64,
+    live_rows: bool = False,
 ):
+    """``live_rows`` appends ``live_rows_ptr`` after ``v_replay``: rows past it clip, convolve,
+    sink, pack and commit nothing, and the last live row ends the last sequence."""
+    _check_live_rows(live_rows)
     if (local and fp8) or type(max_rows) is not int or not 1 <= max_rows <= 64:
         raise ValueError("invalid Inkling 2 Mini attn_prep geometry")
     w_shape = f"[{KV_WIDTH},{TAPS}]" if local else f"[{TAPS},{KV_WIDTH}]"
     cache_dtype = torch.uint8 if fp8 else torch.bfloat16
     cache_shape = f"[slots,{2 * KV_WIDTH + 2 * KV_HEADS * 4}]" if fp8 else f"[slots,{2 * KV_WIDTH}]"
+    launch = _MiniAttnPrep(local=local, fp8=fp8, replay=replay, max_rows=max_rows)
     return compile_program(
-        _MiniAttnPrep(local=local, fp8=fp8, replay=replay, max_rows=max_rows),
+        _MiniAttnPrepLive(launch) if live_rows else launch,
         name=f"inkling2_mini_attn_prep_{'local' if local else 'global'}_{'fp8' if fp8 else 'bf16'}_{'replay' if replay else 'strided'}",
-        operands=(
+        operands=with_live_rows((
             Operand("q", torch.bfloat16, f"[rows,{HEADS},{HEAD_DIM}]"),
             Operand("q_scale", torch.bfloat16, f"[{HEADS},{HEAD_DIM}]"),
             Operand("r", torch.bfloat16, f"[rows,{HEADS},{REL_DIM}]"),
@@ -1243,32 +1588,37 @@ def compile_inkling2_mini_attn_prep_aot(
             Operand("cache", cache_dtype, cache_shape, "inout"),
             Operand("k_replay", torch.float32, f"[{max_rows},{KV_WIDTH}]", "out"),
             Operand("v_replay", torch.float32, f"[{max_rows},{KV_WIDTH}]", "out"),
-        ),
+        ), live_rows),
         scalars=(
             Scalar("rows"),
             Scalar("history_slot_stride", "int64"),
             Scalar("history_lag_stride", "int64"),
             Scalar("replay_row_stride", "int64"),
         ),
-        key=(bool(local), bool(fp8), bool(replay), max_rows),
+        key=(bool(local), bool(fp8), bool(replay), max_rows) + _live_key(live_rows),
         geometry=dict(
             local=bool(local), fp8=bool(fp8), replay=bool(replay),
             heads=HEADS, kv_heads=KV_HEADS, head_dim=HEAD_DIM,
             rel_dim=REL_DIM, rel_padded=REL_PADDED, taps=TAPS, max_rows=max_rows,
+            **_live_geometry(live_rows),
         ),
         doc=__doc__,
     )
 
 
 def compile_inkling2_mini_post_attn_conv_aot(
-    *, starts_block: bool, replay: bool = False, max_rows: int = 64,
+    *, starts_block: bool, replay: bool = False, max_rows: int = 64, live_rows: bool = False,
 ):
+    """``live_rows`` appends ``live_rows_ptr`` after ``replay``: rows past it convolve, sink,
+    write and commit nothing, and the last live row ends the last sequence."""
+    _check_live_rows(live_rows)
     if type(max_rows) is not int or not 1 <= max_rows <= 64:
         raise ValueError("invalid Inkling 2 Mini post_attn_conv geometry")
+    launch = _MiniPostAttnConv(starts_block=starts_block, replay=replay, max_rows=max_rows)
     return compile_program(
-        _MiniPostAttnConv(starts_block=starts_block, replay=replay, max_rows=max_rows),
+        _MiniPostAttnConvLive(launch) if live_rows else launch,
         name=f"inkling2_mini_post_attn_conv_{'start' if starts_block else 'cont'}_{'replay' if replay else 'strided'}",
-        operands=(
+        operands=with_live_rows((
             Operand("x_bf16", torch.bfloat16, f"[rows,{HIDDEN}]"),
             Operand("weight", torch.bfloat16, f"[{HIDDEN},{TAPS}]"),
             Operand("history", torch.float32, f"[slots,{TAPS - 1},{HIDDEN}]", "inout"),
@@ -1278,7 +1628,7 @@ def compile_inkling2_mini_post_attn_conv_aot(
             Operand("arena", torch.float32, f"[5,arena_rows,{HIDDEN}]", "inout"),
             Operand("out_base", torch.float32, f"[rows,{HIDDEN}]", "out"),
             Operand("replay", torch.float32, f"[{max_rows},{HIDDEN}]", "out"),
-        ),
+        ), live_rows),
         scalars=(
             Scalar("rows"),
             Scalar("arena_rows"),
@@ -1287,22 +1637,27 @@ def compile_inkling2_mini_post_attn_conv_aot(
             Scalar("history_lag_stride", "int64"),
             Scalar("replay_row_stride", "int64"),
         ),
-        key=(bool(starts_block), bool(replay), max_rows),
+        key=(bool(starts_block), bool(replay), max_rows) + _live_key(live_rows),
         geometry=dict(
             hidden=HIDDEN, taps=TAPS, starts_block=bool(starts_block),
-            replay=bool(replay), max_rows=max_rows,
+            replay=bool(replay), max_rows=max_rows, **_live_geometry(live_rows),
         ),
         doc=__doc__,
     )
 
 
-def compile_inkling2_mini_post_mlp_conv_residual_aot(*, replay: bool = False, max_rows: int = 64):
+def compile_inkling2_mini_post_mlp_conv_residual_aot(*, replay: bool = False, max_rows: int = 64,
+                                                   live_rows: bool = False):
+    """``live_rows`` appends ``live_rows_ptr`` after ``replay``: rows past it convolve, sink,
+    write and commit nothing, and the last live row ends the last sequence."""
+    _check_live_rows(live_rows)
     if type(max_rows) is not int or not 1 <= max_rows <= 64:
         raise ValueError("invalid Inkling 2 Mini post_mlp_conv_residual geometry")
+    launch = _MiniPostMlpConvResidual(replay=replay, max_rows=max_rows)
     return compile_program(
-        _MiniPostMlpConvResidual(replay=replay, max_rows=max_rows),
+        _MiniPostMlpConvResidualLive(launch) if live_rows else launch,
         name=f"inkling2_mini_post_mlp_conv_residual_{'replay' if replay else 'strided'}",
-        operands=(
+        operands=with_live_rows((
             Operand("x_bf16", torch.bfloat16, f"[rows,{HIDDEN}]"),
             Operand("weight", torch.bfloat16, f"[{HIDDEN},{TAPS}]"),
             Operand("history", torch.float32, f"[slots,{TAPS - 1},{HIDDEN}]", "inout"),
@@ -1312,7 +1667,7 @@ def compile_inkling2_mini_post_mlp_conv_residual_aot(*, replay: bool = False, ma
             Operand("partial", torch.float32, f"[rows,{HIDDEN}]", "out"),
             Operand("arena", torch.float32, f"[5,arena_rows,{HIDDEN}]", "inout"),
             Operand("replay", torch.float32, f"[{max_rows},{HIDDEN}]", "out"),
-        ),
+        ), live_rows),
         scalars=(
             Scalar("rows"),
             Scalar("arena_rows"),
@@ -1321,8 +1676,9 @@ def compile_inkling2_mini_post_mlp_conv_residual_aot(*, replay: bool = False, ma
             Scalar("history_lag_stride", "int64"),
             Scalar("replay_row_stride", "int64"),
         ),
-        key=(bool(replay), max_rows),
-        geometry=dict(hidden=HIDDEN, taps=TAPS, replay=bool(replay), max_rows=max_rows),
+        key=(bool(replay), max_rows) + _live_key(live_rows),
+        geometry=dict(hidden=HIDDEN, taps=TAPS, replay=bool(replay), max_rows=max_rows,
+                      **_live_geometry(live_rows)),
         doc=__doc__,
     )
 

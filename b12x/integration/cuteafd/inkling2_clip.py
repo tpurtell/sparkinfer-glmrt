@@ -17,6 +17,7 @@ import torch
 from b12x._lib.intrinsics import div_rn_f32, fmax_f32, fmin_f32
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _warp_sum
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 
 
 class _Clip:
@@ -26,16 +27,30 @@ class _Clip:
         self.scaled, self.floor, self.alpha = scaled, floor, float(alpha)
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, scale: cute.Pointer, positions: cute.Pointer,
+                out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(x, scale, positions, out, rows).launch(
+                grid=((rows * self.heads + 3) // 4, 1, 1), block=(128, 1, 1), stream=stream)
+        else:
+            self.kernel(x, scale, positions, out, rows, live_rows_ptr).launch(
+                grid=((rows * self.heads + 3) // 4, 1, 1), block=(128, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, scale: cute.Pointer, positions: cute.Pointer,
                  out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
-        self.kernel(x, scale, positions, out, rows).launch(
-            grid=((rows * self.heads + 3) // 4, 1, 1), block=(128, 1, 1), stream=stream)
+        self._launch(x, scale, positions, out, rows, stream)
 
     @cute.kernel
     def kernel(self, x: cute.Pointer, scale: cute.Pointer, positions: cute.Pointer,
-               out: cute.Pointer, rows: Int32):
+               out: cute.Pointer, rows: Int32, live_rows_ptr: cute.Pointer | None = None):
         tid = Int64(cute.arch.thread_idx()[0])
         head_row = Int64(cute.arch.block_idx()[0]) * Int64(4) + tid // Int64(32)
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # A warp owns one (row, head); whole warps past the live rows exit.
+            if head_row >= Int64(load_live_rows(rows, live_rows_ptr)) * Int64(self.heads):
+                exit_thread()
         lane = tid % Int64(32)
         if head_row < Int64(rows) * Int64(self.heads):
             head, row = head_row % Int64(self.heads), head_row // Int64(self.heads)
@@ -62,23 +77,39 @@ class _Clip:
                     out[head_row * Int64(self.dim) + col] = (values[j] * factor) * tau
 
 
+class _ClipLive:
+    def __init__(self, inner: _Clip):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, scale: cute.Pointer, positions: cute.Pointer,
+                 out: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(x, scale, positions, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
 def compile_inkling2_clip_aot(*, heads: int, dim: int, threshold: float, eps: float = 1e-6,
                              scaled: bool = True, log_floor: int = 0, log_alpha: float = 0.,
-                             max_rows: int = 4096, dtype=torch.bfloat16):
+                             max_rows: int = 4096, dtype=torch.bfloat16, live_rows: bool = False):
+    """Inkling L2 clip (``live_rows``: trailing ``live_rows_ptr``; rows past it store nothing)."""
     import math
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {live_rows!r}")
     if (type(heads) is not int or heads <= 0 or dim not in (16, 128)
             or not math.isfinite(threshold) or threshold <= 0 or not math.isfinite(eps) or eps <= 0
             or type(log_floor) is not int or log_floor < 0 or not math.isfinite(log_alpha) or log_alpha < 0
             or type(max_rows) is not int or not 1 <= max_rows <= (2**31 - 1) // heads
             or dtype not in (torch.bfloat16, torch.float32)):
         raise ValueError("invalid Inkling clip geometry/scales/capacity/dtype")
+    clip = _Clip(heads, dim, threshold, eps, scaled, log_floor, log_alpha)
     return compile_program(
-        _Clip(heads, dim, threshold, eps, scaled, log_floor, log_alpha), name="inkling2_clip",
-        operands=(Operand("x", dtype, f"[rows,{heads},{dim}]"),
+        _ClipLive(clip) if live_rows else clip, name="inkling2_clip",
+        operands=with_live_rows((Operand("x", dtype, f"[rows,{heads},{dim}]"),
                   Operand("scale", torch.bfloat16, f"[{heads},{dim}]"),
                   Operand("positions", torch.int64, "[rows]", align=8),
-                  Operand("out", dtype, f"[rows,{heads},{dim}]", "out")),
+                  Operand("out", dtype, f"[rows,{heads},{dim}]", "out")), live_rows),
         scalars=(Scalar("rows"),),
-        key=(heads, dim, threshold, eps, scaled, log_floor, log_alpha, max_rows, dtype),
+        key=(heads, dim, threshold, eps, scaled, log_floor, log_alpha, max_rows, dtype)
+            + (("live_rows",) if live_rows else ()),
         geometry=dict(heads=heads, dim=dim, threshold=threshold, eps=eps, scaled=scaled,
-                      log_floor=log_floor, log_alpha=log_alpha, max_rows=max_rows), doc=__doc__)
+                      log_floor=log_floor, log_alpha=log_alpha, max_rows=max_rows,
+                      **({"live_rows": True} if live_rows else {})), doc=__doc__)

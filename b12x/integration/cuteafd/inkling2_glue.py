@@ -53,14 +53,27 @@ class _Norm:
         self.width, self.heads, self.weighted, self.eps = width, heads, weighted, float(eps)
 
     @cute.jit
+    def _launch(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel(x, weight, out).launch(grid=(rows, self.heads, 1),
+                block=(self.threads, 1, 1), stream=stream)
+        else:
+            self.kernel(x, weight, out, rows, live_rows_ptr).launch(grid=(rows, self.heads, 1),
+                block=(self.threads, 1, 1), stream=stream)
+
+    @cute.jit
     def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
-        self.kernel(x, weight, out).launch(grid=(rows, self.heads, 1),
-            block=(self.threads, 1, 1), stream=stream)
+        self._launch(x, weight, out, rows, stream)
 
     @cute.kernel
-    def kernel(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer):
+    def kernel(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+               rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row, head, _ = cute.arch.block_idx()
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if Int64(row) >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         tid = Int64(cute.arch.thread_idx()[0])
         base = (Int64(row)*Int64(self.heads)+Int64(head))*Int64(self.width)
         storage = utils.SmemAllocator().allocate(_reduction_storage(1, self.threads//32))
@@ -79,6 +92,16 @@ class _Norm:
             if cutlass.const_expr(self.weighted):
                 result = result*Float32(weight[Int64(head)*Int64(self.width)+col])
             out[base+col] = result
+
+
+class _NormLive:
+    def __init__(self, inner: _Norm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, weight: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(x, weight, out, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _Pack:
@@ -529,19 +552,25 @@ def compile_padded_transpose_aot(*, dtype=torch.bfloat16, rows=16, cols=1024, pa
 
 
 def compile_inkling2_norm_aot(*, width=4608, heads=1, weighted=True, eps=1e-6,
-                             output_dtype=torch.bfloat16, max_rows=4096):
+                             output_dtype=torch.bfloat16, max_rows=4096, live_rows: bool = False):
+    """Inkling RMSNorm (``live_rows``: trailing ``live_rows_ptr``; rows past it exit)."""
     import math
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {live_rows!r}")
     if (type(width) is not int or width <= 0 or width%128 or type(heads) is not int or heads <= 0
             or not math.isfinite(eps) or eps<=0 or output_dtype not in (torch.bfloat16, torch.float32)
             or type(max_rows) is not int or not 1 <= max_rows <= 2**31-1):
         raise ValueError("invalid Inkling RMSNorm geometry")
-    return compile_program(_Norm(width, heads, weighted, eps), name="inkling2_norm",
-        operands=(Operand("x", torch.float32, f"[rows,{heads},{width}]"),
+    norm = _Norm(width, heads, weighted, eps)
+    return compile_program(_NormLive(norm) if live_rows else norm, name="inkling2_norm",
+        operands=with_live_rows((Operand("x", torch.float32, f"[rows,{heads},{width}]"),
                   Operand("weight", torch.bfloat16, f"[{heads},{width}]"),
-                  Operand("out", output_dtype, f"[rows,{heads},{width}]", "out")),
-        scalars=(Scalar("rows"),), key=(width, heads, weighted, eps, output_dtype, max_rows),
+                  Operand("out", output_dtype, f"[rows,{heads},{width}]", "out")), live_rows),
+        scalars=(Scalar("rows"),),
+        key=(width, heads, weighted, eps, output_dtype, max_rows) + (("live_rows",) if live_rows else ()),
         geometry=dict(width=width, heads=heads, weighted=weighted, eps=eps,
-                      output_dtype=str(output_dtype), max_rows=max_rows), doc=__doc__)
+                      output_dtype=str(output_dtype), max_rows=max_rows,
+                      **({"live_rows": True} if live_rows else {})), doc=__doc__)
 
 
 def compile_inkling2_kv_pack_aot(

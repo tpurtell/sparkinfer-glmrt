@@ -270,6 +270,24 @@ class InklingGqaAttention(MimoGqaAttention):
                  page_table: cute.Pointer, table_indices: cute.Pointer, tile_rows: cute.Pointer, ring_slots: cute.Pointer, seq_first: cute.Pointer,
                  rel: cute.Pointer, sinks: cute.Pointer, out: cute.Pointer, partial_out: cute.Pointer,
                  partial_lse: cute.Pointer, rows: Int32, table_stride: Int32, tiles: Int32, splits: Int32, stream: cuda.CUstream):
+        self._launch_inkling(q, cache, kv_step, positions, page_table, table_indices, tile_rows, ring_slots, seq_first,
+                             rel, sinks, out, partial_out, partial_lse, rows, table_stride, tiles, splits, stream)
+
+    def live_rows_unsupported(self) -> str | None:
+        """Why this geometry has no ``live_rows_ptr`` route (``None`` when it has one)."""
+        if self.tokens != 1:
+            return "Inkling attention live_rows is decode only (tokens == 1)"
+        return None
+
+    @cute.jit
+    def _launch_inkling(self, q: cute.Pointer, cache: cute.Pointer, kv_step: cute.Pointer, positions: cute.Pointer,
+                        page_table: cute.Pointer, table_indices: cute.Pointer, tile_rows: cute.Pointer,
+                        ring_slots: cute.Pointer, seq_first: cute.Pointer, rel: cute.Pointer, sinks: cute.Pointer,
+                        out: cute.Pointer, partial_out: cute.Pointer, partial_lse: cute.Pointer, rows: Int32,
+                        table_stride: Int32, tiles: Int32, splits: Int32, stream: cuda.CUstream,
+                        live_rows_ptr: cute.Pointer | None = None):
+        if const_expr(live_rows_ptr is not None and self.live_rows_unsupported() is not None):
+            raise ValueError(self.live_rows_unsupported())
         grid_splits = splits
         if const_expr(self.per_row_splits and self.paged):
             if table_stride > Int32(0):
@@ -278,20 +296,37 @@ class InklingGqaAttention(MimoGqaAttention):
                 grid_splits = cutlass.select_(splits < cap_s, splits, cap_s)
         if const_expr(self.use_verify_i8):
             if (tiles > Int32(0)) & (rows > Int32(0)) & (splits > Int32(0)):
-                k = self.verify_i8_kernel(
-                    q, cache, kv_step, positions, page_table, table_indices, tile_rows, ring_slots,
-                    seq_first, rel, sinks, out, partial_out, partial_lse, rows, table_stride, tiles, splits,
-                )
-                k.launch(grid=(tiles, self.kv_heads, grid_splits), block=(128, 1, 1), stream=stream)
+                if const_expr(live_rows_ptr is None):
+                    k = self.verify_i8_kernel(
+                        q, cache, kv_step, positions, page_table, table_indices, tile_rows, ring_slots,
+                        seq_first, rel, sinks, out, partial_out, partial_lse, rows, table_stride, tiles, splits,
+                    )
+                    k.launch(grid=(tiles, self.kv_heads, grid_splits), block=(128, 1, 1), stream=stream)
+                else:
+                    # Decode tiles are one row each; tiles past the live rows exit in-kernel.
+                    k = self.verify_i8_kernel(
+                        q, cache, kv_step, positions, page_table, table_indices, tile_rows, ring_slots,
+                        seq_first, rel, sinks, out, partial_out, partial_lse, rows, table_stride, tiles, splits,
+                        live_rows_ptr,
+                    )
+                    k.launch(grid=(tiles, self.kv_heads, grid_splits), block=(128, 1, 1), stream=stream)
         else:
             q_layout, k_layout, v_layout, p_layout = self._layouts()
             if const_expr(self.pipe_kv):
                 q_layout = k_layout
-            self.kernel(q, cache, kv_step, positions, page_table, table_indices, tile_rows, ring_slots, seq_first, rel, sinks, out, partial_out,
-                        partial_lse, rows, table_stride, tiles, splits, q_layout, k_layout, v_layout, p_layout,
-                        self._tiled_mma_qk(), self._tiled_mma_pv()).launch(
-                grid=(tiles, self.kv_heads, grid_splits),
-                block=(self.threads, 1, 1), stream=stream)
+            if const_expr(live_rows_ptr is None):
+                self.kernel(q, cache, kv_step, positions, page_table, table_indices, tile_rows, ring_slots, seq_first, rel, sinks, out, partial_out,
+                            partial_lse, rows, table_stride, tiles, splits, q_layout, k_layout, v_layout, p_layout,
+                            self._tiled_mma_qk(), self._tiled_mma_pv()).launch(
+                    grid=(tiles, self.kv_heads, grid_splits),
+                    block=(self.threads, 1, 1), stream=stream)
+            else:
+                # Decode tiles are one row each; tiles past the live rows exit in-kernel.
+                self.kernel(q, cache, kv_step, positions, page_table, table_indices, tile_rows, ring_slots, seq_first, rel, sinks, out, partial_out,
+                            partial_lse, rows, table_stride, tiles, splits, q_layout, k_layout, v_layout, p_layout,
+                            self._tiled_mma_qk(), self._tiled_mma_pv(), live_rows_ptr).launch(
+                    grid=(tiles, self.kv_heads, grid_splits),
+                    block=(self.threads, 1, 1), stream=stream)
 
     @cute.jit
     def _row_splits_count(self, p_val: Int64, max_splits: Int32) -> Int32:
@@ -1675,8 +1710,12 @@ class InklingGqaAttention(MimoGqaAttention):
         table_stride: Int32,
         tiles: Int32,
         splits: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
-        """Fused Inkling 2 i8 decode/verify kernel with per-row splits and M-burst coalescing."""
+        """Fused Inkling 2 i8 decode/verify kernel with per-row splits and M-burst coalescing.
+
+        ``live_rows_ptr`` (decode only, one row per tile): tiles at or past the live row count
+        exit before any load, and M-burst coalescing never scans past the live tiles."""
         block, kv_head_idx, split_idx = cute.arch.block_idx()
         thread = Int32(cute.arch.thread_idx()[0])
         kv_head = Int32(kv_head_idx)
@@ -1704,6 +1743,9 @@ class InklingGqaAttention(MimoGqaAttention):
         pt_t = cute.make_tensor(page_table, cute.make_layout((Int64(1) << Int64(50),)))
 
         row0 = Int64(tile_t[Int64(block)])
+        if const_expr(live_rows_ptr is not None):
+            if Int64(block) >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         p_self = Int64(-1)
         if row0 < Int64(rows):
             p_self = Int64(pos_t[row0])
@@ -1760,6 +1802,9 @@ class InklingGqaAttention(MimoGqaAttention):
                         )
                     )
                     rem_tiles = Int64(tiles) - Int64(block)
+                    if const_expr(live_rows_ptr is not None):
+                        rem_live = Int64(load_live_rows(rows, live_rows_ptr)) - Int64(block)
+                        rem_tiles = cutlass.select_(rem_live < rem_tiles, rem_live, rem_tiles)
                     max_cand = Int32(cutlass.select_(rem_chunk < rem_tiles, rem_chunk, rem_tiles))
                     if p_self < Int64(0):
                         max_cand = Int32(1)
@@ -2983,14 +3028,26 @@ class InklingSplitMerge(MimoSplitMerge):
     def __call__(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
                  sinks: cute.Pointer, out: cute.Pointer, rows: Int32, max_splits: Int32,
                  stream: cuda.CUstream):
-        if const_expr(self.v_head == 128):
-            if (rows > Int32(0)) & (max_splits > Int32(0)):
-                self.kernel(partial_out, partial_lse, positions, sinks, out, rows, max_splits).launch(
-                    grid=(self.heads, rows, 1), block=(32, 1, 1), stream=stream)
+        self._launch_inkling(partial_out, partial_lse, positions, sinks, out, rows, max_splits, stream)
+
+    @cute.jit
+    def _launch_inkling(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
+                        sinks: cute.Pointer, out: cute.Pointer, rows: Int32, max_splits: Int32,
+                        stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        if const_expr(live_rows_ptr is None):
+            if const_expr(self.v_head == 128):
+                if (rows > Int32(0)) & (max_splits > Int32(0)):
+                    self.kernel(partial_out, partial_lse, positions, sinks, out, rows, max_splits).launch(
+                        grid=(self.heads, rows, 1), block=(32, 1, 1), stream=stream)
+            else:
+                if (rows > Int32(0)) & (max_splits > Int32(0)):
+                    self.kernel(partial_out, partial_lse, positions, sinks, out, rows, max_splits).launch(
+                        grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
         else:
             if (rows > Int32(0)) & (max_splits > Int32(0)):
-                self.kernel(partial_out, partial_lse, positions, sinks, out, rows, max_splits).launch(
-                    grid=(self.heads, rows, 1), block=(self.v_head, 1, 1), stream=stream)
+                self.kernel(partial_out, partial_lse, positions, sinks, out, rows, max_splits, live_rows_ptr).launch(
+                    grid=(self.heads, rows, 1), block=(32 if self.v_head == 128 else self.v_head, 1, 1),
+                    stream=stream)
 
     @cute.kernel
     def kernel(self, partial_out: cute.Pointer, partial_lse: cute.Pointer, positions: cute.Pointer,
