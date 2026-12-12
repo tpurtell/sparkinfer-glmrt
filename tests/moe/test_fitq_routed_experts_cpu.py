@@ -195,6 +195,7 @@ def test_fitq_ws_a8_static_eligibility_predicate():
         dict(accum_bits=16),
         dict(fc2_ep_rows=8),
         dict(broadcast_suh=True, prerotate=False),
+        dict(shared_fc1_rotation=True),
         dict(direct_topk_routes=True),
         dict(compact_weights=True),
         dict(row_addresses=True),
@@ -221,6 +222,21 @@ def test_fitq_ws_a8_static_eligibility_predicate():
         kw.update(overrides)
         ok, _reason = fitq_ws_a8_fused_eligibility(**kw)
         assert not ok, f"expected ineligible for overrides={overrides}"
+
+    # The shared FC1 rotation (#622) needs one broadcast SUH; it is eligible on both arches.
+    for cc in ((12, 0), (12, 1)):
+        ok, reason = fitq_ws_a8_fused_eligibility(
+            trellis_codebook="fitq", activations="a8", warp_specialized=True, hidden_size=4096,
+            intermediate_size=1024, fc1_tile_n=256, fc2_tile_n=256, capability=cc,
+            broadcast_suh=True, shared_fc1_rotation=True,
+        )
+        assert ok, reason
+    ok, reason = fitq_ws_a8_fused_eligibility(
+        trellis_codebook="fitq", activations="a8", warp_specialized=True, hidden_size=4096,
+        intermediate_size=1024, fc1_tile_n=256, fc2_tile_n=256, capability=(12, 1),
+        shared_fc1_rotation=True,
+    )
+    assert not ok and "broadcast_suh" in reason
 
 
 def test_fitq_ws_a8_closed_form_scale_bound_and_accum_shift():
@@ -865,3 +881,57 @@ def test_fitq_syav_cpu_aot_target_kernel_selection(monkeypatch):
 
 
 
+
+
+def test_fitq_ws_a8_shared_rotation_scratch_contract_cpu():
+    """#622: the shared FC1 rotation keeps one INT8 row and one meta row per token."""
+    dev = torch.device("cpu")
+    size_m, top_k, hidden, inter = 16, 2, 256, 256
+    act_stride = (inter + inter // 16 + 15) & ~15
+    tok_exp_off = 1536 + size_m * hidden * 4
+    ws_words = (tok_exp_off + 256) // 4
+    abi = FitqMixedTrellisWSA8Kernel.WS_ABI_VERSION
+    common = dict(size_m=size_m, top_k=top_k, hidden_size=hidden, intermediate_size=inter,
+                  broadcast_suh=True, fitq_ws_a8_fused_reduce=True, fitq_ws_a8_abi_version=abi,
+                  fitq_ws_a8_accum_bits=32, fitq_ws_a8_workspace_words=ws_words,
+                  fitq_ws_a8_tok_exp_off=tok_exp_off, fitq_ws_a8_prerotate=True,
+                  fitq_ws_a8_in_kernel_finalize=False)
+    x = torch.empty((size_m, hidden), dtype=torch.bfloat16, device=dev)
+    wts = torch.ones((size_m, top_k), dtype=torch.float32, device=dev)
+    ids = torch.zeros((size_m, top_k), dtype=torch.int32, device=dev)
+
+    def bufs(rot_bytes, meta_bytes):
+        rot = torch.empty((size_m, rot_bytes // (2 * size_m)), dtype=torch.float16, device=dev)
+        contract = FitqWsA8ScratchContract(
+            abi_version=abi, schedule="fused", capacity_rows=size_m * top_k, hidden_size=hidden,
+            intermediate_size=inter, accum_bits=32, workspace_words=ws_words, tok_exp_off=tok_exp_off,
+            activated_stride_bytes=act_stride, fc1_rot_bytes=rot_bytes, fc1_meta_bytes=meta_bytes,
+            fc2_alias_mode="none", zero_initialized=True, exclusive_owner=True)
+        return MixedTrellisBuffers(
+            rotation_gate=rot, rotation_up=rot,
+            fc1=torch.empty((size_m, meta_bytes // (2 * size_m)), dtype=torch.float16, device=dev),
+            activated=torch.empty((size_m * top_k, act_stride // 2), dtype=torch.float16, device=dev),
+            fc2=torch.empty((8,), dtype=torch.float16, device=dev),
+            output=torch.empty((size_m, hidden), dtype=torch.bfloat16, device=dev),
+            packed_route_indices=torch.empty((64,), dtype=torch.int32, device=dev),
+            block_expert_ids=torch.empty((8,), dtype=torch.int32, device=dev),
+            packed_route_count=torch.empty((1,), dtype=torch.int32, device=dev),
+            expert_offsets=torch.empty((5,), dtype=torch.int32, device=dev),
+            expert_counts=torch.empty((4,), dtype=torch.int32, device=dev),
+            fc1_scratch=torch.empty((4,), dtype=torch.float32, device=dev),
+            fc2_scratch=torch.empty((4,), dtype=torch.float32, device=dev),
+            workspace=torch.zeros((ws_words,), dtype=torch.int32, device=dev),
+            ws_a8_contract=contract)
+
+    shared = SimpleNamespace(launch=SimpleNamespace(**common, fitq_ws_a8_shared_rotation=True), device=dev,
+                             fitq_ws_a8_certified=True, w2_fitq_scale_bound=1.0, fitq_ws_a8_accum_shift=6)
+    paired = SimpleNamespace(launch=SimpleNamespace(**common), device=dev, fitq_ws_a8_certified=True,
+                             w2_fitq_scale_bound=1.0, fitq_ws_a8_accum_shift=6)
+    one_row = (size_m * hidden, size_m * (hidden // 16))
+    two_rows = (size_m * hidden * 2, size_m * (hidden // 8))
+    assert _validate_fitq_ws_a8_runtime_contract(x, wts, ids, shared, bufs(*one_row)) == 6
+    assert _validate_fitq_ws_a8_runtime_contract(x, wts, ids, paired, bufs(*two_rows)) == 6
+    with pytest.raises(ValueError, match="contract"):
+        _validate_fitq_ws_a8_runtime_contract(x, wts, ids, shared, bufs(*two_rows))
+    with pytest.raises(ValueError, match="contract"):
+        _validate_fitq_ws_a8_runtime_contract(x, wts, ids, paired, bufs(*one_row))

@@ -789,6 +789,95 @@ def test_fitq_ws_a8_broadcast_svh_and_fp32_output():
         assert torch.equal(got_out, got_shuf)
 
 
+@pytest.mark.parametrize(("ws_dynamic", "capacity"), [(False, 256), (True, 192)])
+def test_fitq_ws_a8_shared_rotation_bitwise_matches_in_tile_producer(ws_dynamic, capacity):
+    """#622: one shared SUH -> one INT8 row per token, bit-identical to the SM121 in-tile producer."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    hidden, intermediate, tile_config = 512, 512, (64, 256, 64, 256)
+    block_m, experts, top_k = 64, 4, 2
+    tiers, mapping, descriptor, rotations, _g, _u, _d = _fixture(
+        hidden, intermediate, tile_config, "silu", device, seed=622_000 + capacity
+    )
+    suh = rotations.gate_suh[:1].contiguous()
+    per_expert = MixedTrellisRotations(
+        intermediate=rotations.intermediate, gate_suh=suh.expand(experts, hidden).contiguous(),
+        up_suh=suh.expand(experts, hidden).contiguous(), down_svh=rotations.down_svh)
+    shared = MixedTrellisRotations(
+        intermediate=rotations.intermediate, gate_suh=suh, up_suh=suh, down_svh=rotations.down_svh)
+    slots = max_packed_route_slots(capacity * top_k, block_m, experts)
+    common = dict(
+        size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
+        tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
+        max_m_blocks=(slots + block_m - 1) // block_m,
+        sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
+        force_tile_config=tile_config, tier0_bits=4, tier1_bits=6, trellis_codebook="fitq",
+        moe_block_size=block_m, rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
+        direct_topk_routes=False, warp_specialized=True, ws_dynamic_tiles=ws_dynamic,
+        activations="a8", a8_schedule="fused",
+    )
+    launch_tile = compile_mixed_trellis(**common, ws_prerotate=False)
+    launch_shared = compile_mixed_trellis(**common, broadcast_suh=True, ws_shared_fc1_rotation=True)
+    assert not launch_tile.fitq_ws_a8_prerotate and not launch_tile.fitq_ws_a8_shared_rotation
+    assert launch_shared.fitq_ws_a8_prerotate and launch_shared.fitq_ws_a8_shared_rotation
+    b_tile = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, per_expert, launch_tile,
+                                gate_experts=(2, 2), up_experts=(2, 2))
+    b_shared = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, shared, launch_shared,
+                                  gate_experts=(2, 2), up_experts=(2, 2))
+    buf_tile = make_mixed_trellis_buffers(launch_tile, device=device, sms=int(props.multi_processor_count))
+    buf_shared = make_mixed_trellis_buffers(launch_shared, device=device, sms=int(props.multi_processor_count))
+    # One INT8 row and one (a_sc, t6_bias) row per token.
+    assert buf_shared.rotation_gate.numel() * 2 == capacity * hidden
+    assert buf_shared.fc1.numel() * 2 == capacity * (hidden // 16)
+
+    rng = torch.Generator(device="cpu").manual_seed(622 + capacity)
+    x = torch.randn((capacity, hidden), generator=rng)
+    x[3] *= 1e-4  # exercise the tiny-block lift
+    x[5] = 0.0
+    x = (x * 0.5).to(device=device, dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(experts, generator=rng)[:top_k] for _ in range(capacity)]).to(
+        device=device, dtype=torch.int32)
+    weights = torch.softmax(torch.randn((capacity, top_k), generator=rng), dim=-1).to(device)
+    for rows in (1, 37, capacity):
+        buf_tile.output.fill_(float("nan"))
+        buf_shared.output.fill_(float("nan"))
+        want = run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], b_tile, buf_tile).clone()
+        got = run_bound_mixed_trellis(x[:rows], weights[:rows], ids[:rows], b_shared, buf_shared).clone()
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(got).all()
+        assert torch.equal(got, want), f"shared rotation dyn={ws_dynamic} rows={rows} differs"
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        run_bound_mixed_trellis(x, weights, ids, b_shared, buf_shared)
+    buf_shared.output.fill_(float("nan"))
+    g.replay()
+    torch.cuda.synchronize(device)
+    assert torch.equal(buf_shared.output[:capacity], want)
+
+    # Equal coefficients in distinct allocations and shapes ([1, H] gate, [H] up) are accepted.
+    flat = MixedTrellisRotations(intermediate=rotations.intermediate, gate_suh=suh,
+                                 up_suh=suh.reshape(-1).clone(), down_svh=rotations.down_svh)
+    b_flat = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, flat, launch_shared,
+                                gate_experts=(2, 2), up_experts=(2, 2))
+    buf_shared.output.fill_(float("nan"))
+    got = run_bound_mixed_trellis(x, weights, ids, b_flat, buf_shared).clone()
+    torch.cuda.synchronize(device)
+    assert torch.equal(got, want)
+
+    # Refusals: per-expert SUH tables, differing gate/up SUH, no broadcast SUH.
+    with pytest.raises(ValueError, match="SUH"):
+        bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, per_expert, launch_shared,
+                           gate_experts=(2, 2), up_experts=(2, 2))
+    split = MixedTrellisRotations(intermediate=rotations.intermediate, gate_suh=suh,
+                                  up_suh=(-suh).contiguous(), down_svh=rotations.down_svh)
+    with pytest.raises(ValueError, match="identical gate and up SUH"):
+        bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, split, launch_shared,
+                           gate_experts=(2, 2), up_experts=(2, 2))
+    with pytest.raises(ValueError, match="broadcast_suh"):
+        compile_mixed_trellis(**common, ws_shared_fc1_rotation=True)
+
+
 def test_fitq_ws_a8_static_eligibility_and_retrofit_fallback():
     """Ineligible static geometries retain retrofit under default a8_schedule=None and raise under explicit 'fused'."""
     device = torch.device("cuda", torch.cuda.current_device())
