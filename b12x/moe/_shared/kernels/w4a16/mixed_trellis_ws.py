@@ -674,8 +674,9 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             and activations == "a16"
             and not self.ws_syav_zsmem
             and (
-                ws_policy.syav_prod_zp
-                or (block >= 64 and _ws_syav_target_cc() == (12, 0))
+                (block >= 64 and _ws_syav_target_cc() == (12, 0))
+                if ws_policy.syav_prod_zp is None
+                else ws_policy.syav_prod_zp
             )
         )
         self.ws_zp_slot = (2 * block * 4) if self.ws_syav_prod_zp else 0
@@ -1099,7 +1100,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                     "syav_prod_zp_v1",
                     self._ws_layout_fc1_fused["bc_stages"] if self._ws_layout_fc1_fused is not None else 0,
                 ),)
-            if self.ws_syav_gate_pad or (
+            if self.ws_syav_gate_pad or self.ws_syav_fc1_32x512 or (
                 self.ws_syav
                 and (
                     self.ws_stream_store_fc1 != self.ws_stream_store

@@ -99,7 +99,7 @@ class K4Mul1WSPolicy:
     stream_store_fc1: bool | None = None
     stream_store_fc2: bool | None = None
     # Use producer-warp ZP MMA ring for FITQ SyAv (avoids consumer ZP MMAs & spills at b64).
-    syav_prod_zp: bool = False
+    syav_prod_zp: bool | None = None  # None uses the block-size default.
     # Zero-bank-conflict +64B gate/up SMEM, ping-pong 8-row up_tmp, and warp-contiguous ZP rotation.
     syav_gate_pad: bool = False
     # Unfused 32x512 wide-N FC1 (halves in-tile H128 rotations & ZP MMAs on m >= 4096).

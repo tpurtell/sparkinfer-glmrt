@@ -382,6 +382,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
         self.persistent_tile_n = req_tile_n
         self.persistent_threads = 64 if self.persistent_tile_n == 32 else 128
         self.persistent_warps = self.persistent_threads // 32
+        self.fc1_fallback_warps = 4
         self.persistent_a_slab_bytes = (
             _A_SLAB_BYTES_M1 if self.is_m1_bucket else _A_SLAB_BYTES_FULL
         )
@@ -623,7 +624,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                 do_fused_act,
             ).launch(
                 grid=(fc1_n_tiles, max_live_blocks, 1),
-                block=[128, 1, 1],
+                block=[32 * self.fc1_fallback_warps, 1, 1],
                 use_pdl=True,
                 stream=stream,
             )
@@ -907,6 +908,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
         valid_rows: Int32,
         warp_id: Int32,
         lane: Int32,
+        warps: cutlass.Constexpr[int],
     ):
         nblk = Int32(self.intermediate_size // 128)
         total_units = valid_rows * nblk
@@ -939,7 +941,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
             )
             out_off = Int64(route) * isz + Int64(col0)
             st_global_v2_u32(activated_base + out_off * Int64(2), p01, p23)
-            u += Int32(self.persistent_warps)
+            u += Int32(warps)
 
     # ------------------------------------------------------------------
     # Disjoint-SMEM epilogue (2-chain AND 4-chain, 2048 B fold buffer)
@@ -2267,6 +2269,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                         valid_rows,
                                         warp_id,
                                         lane,
+                                        self.persistent_warps,
                                     )
                                 cute.arch.sync_threads()
                                 if tid == Int32(0):
@@ -2680,6 +2683,7 @@ class W4A16MixedTrellisSM120SyAvDecode(W4A16MixedTrellisKernel):
                                 valid_rows,
                                 warp_id,
                                 lane,
+                                self.fc1_fallback_warps,
                             )
 
         if pdl_signaled == Int32(0):

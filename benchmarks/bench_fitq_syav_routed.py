@@ -104,6 +104,16 @@ def split_arm(name):
     return base, kernel or "coop"
 
 
+def _compile_arm(kernel, **kwargs):
+    if kernel == "a8":
+        # SM120 SyAv otherwise switches to dynamic claims at 512 rows.
+        from b12x.moe._shared.kernels.w4a16.fitq_ws_a8_syav import sm120_syav_a8_override
+
+        with sm120_syav_a8_override({"dynamic_tiles": False}):
+            return compile_mixed_trellis(**kwargs, **KERNELS[kernel])
+    return compile_mixed_trellis(**kwargs, **KERNELS[kernel])
+
+
 def run_arm(name, rows, block, device, props, replays):
     base, kernel = split_arm(name)
     codebook, bits, uniform_tier = ARMS[base]
@@ -123,13 +133,13 @@ def run_arm(name, rows, block, device, props, replays):
     mapping, descriptor = build_projection_tiered_maps(assignment, assignment, assignment,
                                                       tier_slots=tuple(counts), device=device)
     slots = max_packed_route_slots(rows * TOPK, block, EXPERTS)
-    launch = compile_mixed_trellis(
+    launch = _compile_arm(kernel,
         size_m=rows, hidden_size=HIDDEN, intermediate_size=INTERMEDIATE, tier0_num_experts=counts[0],
         tier1_num_experts=counts[1], route_num_experts=EXPERTS, top_k=TOPK,
         max_m_blocks=(slots + block - 1) // block, sms=int(props.multi_processor_count),
         max_shared_mem=int(props.shared_memory_per_block_optin), force_tile_config=tile,
         tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook=codebook, moe_block_size=block,
-        rotation_input_dtype="bf16", full_rotation_output_dtype="bf16", **KERNELS[kernel])
+        rotation_input_dtype="bf16", full_rotation_output_dtype="bf16")
     binding = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch)
     buffers = make_mixed_trellis_buffers(launch, device=device, sms=int(props.multi_processor_count))
     gen = torch.Generator(device="cpu").manual_seed(rows)
