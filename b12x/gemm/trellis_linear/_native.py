@@ -236,6 +236,25 @@ def _k6_selective_routes(g):
     return "", gate_up
 
 
+def _bf16_fold_warps(g):
+    """Warps per K1024 split on underfilled SM120 decode projections."""
+    if (g.get("groups", 1) != 1 or g.get("input_dtype") != "bf16"
+            or g["codebook"] not in ("mcg", "mul1")):
+        return 0
+    shape = (g["input_features"], g["output_features"], g["sharded_side"])
+    if shape == (4096, 2048, 1) and g["bits"] in (4, 6, 8):
+        warps = 4
+    elif g["bits"] == 4 and shape in ((2048, 8192, 1), (2048, 9216, 1)):
+        warps = 4
+    elif g["bits"] == 4 and (shape == (6144, 4096, 2)
+                             or (shape == (8192, 4096, 1) and g["codebook"] == "mcg")):
+        warps = 1
+    else:
+        return 0
+    from b12x._lib.gating import get_compute_capability
+    return warps if get_compute_capability() == (12, 0) else 0
+
+
 def decode_rows(g):
     measured = DECODE_ROWS_BY_SHAPE.get((g["bits"], g["output_features"], g["input_features"]))
     if (measured is not None and g.get("groups", 1) == 1 and g["codebook"] in ("mcg", "mul1")
@@ -249,6 +268,8 @@ def decode_rows(g):
 def decode_route_thresholds(g):
     """Actual arithmetic edges below row 64, not a cross-program superset."""
     from ._glmf_k8 import glmf_k8_route_thresholds, is_glmf_k8_mcg
+    if _bf16_fold_warps(g):
+        return ()
     if is_glmf_k8_mcg(g):
         return glmf_k8_route_thresholds(g)
     bits, k, n, splits = (g[key] for key in ("bits", "input_features", "output_features", "splits"))
@@ -1246,6 +1267,7 @@ class NativeTrellisLinear:
                              and g["sharded_side"] == 1 and g.get("groups", 1) == 1)
         self.verify_wide1 = (self.input_bf16 and g["codebook"] in ("mcg", "mul1") and
                              (self.k, self.n, g["sharded_side"]) in _K6_VERIFY_WIDE1)
+        self.fold_workers = _bf16_fold_warps(g)
         # High-rate windows need more live registers than the frozen K2--K4 path.
         self.min_blocks_per_mp = 2 if self.bits >= 5 else self.CTAS_PER_SM
         self.input_units = g["sharded_side"] == 2
@@ -1731,11 +1753,131 @@ class NativeTrellisLinear:
                 Int32(0), Int32(0), Int32(0), tiles, cta_limit, stream,
             )
 
+    @cute.kernel
+    def multiply_folded_bf16(
+        self, inputs: cute.Tensor, payload: cute.Tensor, scales: cute.Tensor,
+        output: cute.Tensor, rows: Int32, rotation_id: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
+    ):
+        """Own one M16 x N16 tile, folding K1024 splits in the CTA.
+
+        The first warp of each split applies its K128 scales in registers.
+        Other warps publish unscaled K128 results, so the output lanes can
+        continue the same FMA chain, then add splits in ascending order.
+        """
+        from ._prefill_wide import _dequant_bf16_tile
+
+        rows = _kernel_rows(rows, live_rows_ptr)
+        tid, _, _ = cute.arch.thread_idx()
+        task, _, _ = cute.arch.block_idx()
+        step, _, _ = cute.arch.grid_dim()
+        lane, warp = tid & Int32(31), tid >> Int32(5)
+        blocks = 8 // self.fold_workers
+        split, group = warp // Int32(self.fold_workers), warp % Int32(self.fold_workers)
+        stride = 1 if self.fold_workers == 1 else 8
+        prev = (lane + Int32(31)) & Int32(31)
+        tiles = ((rows + Int32(15)) // Int32(16)) * Int32(self.n // 16)
+        x = inputs[rotation_id]
+        w_lane = lane
+        if cutlass.const_expr(self.bits == 6):
+            w_lane = (lane >> Int32(1)) * Int32(3) + (lane & Int32(1))
+        elif cutlass.const_expr(self.bits == 8):
+            w_lane = lane * Int32(2)
+        w = payload.iterator.toint() + w_lane.to(Int64) * Int64(4)
+        smem = cutlass_utils.SmemAllocator()
+        storage = smem.allocate(self._k6_opt_storage(256 * self.splits * stride))
+        shared = shared_ptr_to_u32(storage.smem.data_ptr())
+        while task < tiles:
+            nt = task % Int32(self.n // 16)
+            mt = task // Int32(self.n // 16)
+            policy = weight_stream_policy((mt * Int32(16) + Int32(16) >= rows).to(Int32))
+            row = mt * Int32(16) + (lane >> Int32(2))
+            xc = x + (lane & Int32(3)).to(Int64) * Int64(4)
+            x0 = xc + min(row, rows - Int32(1)).to(Int64) * Int64(self.k * 2)
+            x1 = xc + min(row + Int32(8), rows - Int32(1)).to(Int64) * Int64(self.k * 2)
+            total = cute.make_rmem_tensor((2, 4), Float32)
+            total.fill(Float32(0))
+            for b in cutlass.range(blocks, unroll=1):
+                kb = split * Int32(8) + group * Int32(blocks) + b
+                if kb < Int32(self.k // 128):
+                    tile = (nt >> Int32(3)) * Int32(self.k // 2) + kb * Int32(64) + (nt & Int32(7))
+                    if cutlass.const_expr(self.input_units):
+                        tile = kb * Int32(self.n // 2) + (nt >> Int32(3)) * Int32(64) + (nt & Int32(7))
+                    wk = w + tile.to(Int64) * Int64(32 * self.bits)
+                    xa = x0 + kb.to(Int64) * Int64(256)
+                    xb = x1 + kb.to(Int64) * Int64(256)
+                    acc = cute.make_rmem_tensor((2, 4), Float32)
+                    acc.fill(Float32(0))
+                    scale = _side_value(scales.iterator.toint(), kb)
+                    for i in cutlass.range_constexpr(8):
+                        a0 = ld_global_nc_u32_offset(xa, i * 32)
+                        a1 = ld_global_nc_u32_offset(xb, i * 32)
+                        a2 = ld_global_nc_u32_offset(xa, i * 32 + 16)
+                        a3 = ld_global_nc_u32_offset(xb, i * 32 + 16)
+                        if cutlass.const_expr(self.bits == 8):
+                            u, v = _ld_l2_v2_off_pf(wk, i * 2048, policy)
+                        else:
+                            u = _ld_l2_off_pure(wk, i * 256 * self.bits, policy)
+                            v = Uint32(0)
+                            if cutlass.const_expr(self.bits == 6):
+                                v = _ld_l2_off_pure(wk, i * 1536 + 4, policy)
+                        shift = ((lane & Int32(1)) ^ Int32(1)) << Int32(4)
+                        b0, b1, b2, b3 = _dequant_bf16_tile(
+                            u, v, prev, shift, Int32(0), self.bits, self.mul1)
+                        acc[0, 0], acc[0, 1], acc[0, 2], acc[0, 3] = self.mma_ready(
+                            acc[0, 0], acc[0, 1], acc[0, 2], acc[0, 3], a0, a1, a2, a3, b0, b1)
+                        acc[1, 0], acc[1, 1], acc[1, 2], acc[1, 3] = self.mma_ready(
+                            acc[1, 0], acc[1, 1], acc[1, 2], acc[1, 3], a0, a1, a2, a3, b2, b3)
+                    if group == Int32(0):
+                        for n in cutlass.range_constexpr(2):
+                            for j in cutlass.range_constexpr(4):
+                                total[n, j] = fma_rn_f32(acc[n, j], scale, total[n, j])
+                    else:
+                        for n in cutlass.range_constexpr(2):
+                            for half in cutlass.range_constexpr(2):
+                                st_shared_v2_f32_offset(shared + lane * Int32(8) + kb * Int32(1024),
+                                    (half * 2 + n) * 256, acc[n, half * 2], acc[n, half * 2 + 1])
+            if group == Int32(0):
+                for n in cutlass.range_constexpr(2):
+                    for half in cutlass.range_constexpr(2):
+                        st_shared_v2_f32_offset(shared + lane * Int32(8) + split * Int32(stride * 1024),
+                            (half * 2 + n) * 256, total[n, half * 2], total[n, half * 2 + 1])
+            cute.arch.sync_threads()
+            # Each lane reduces a contiguous pair in the MMA fragment.
+            pair = tid
+            while pair < Int32(128):
+                off = pair >> Int32(5)
+                r = mt * Int32(16) + (off >> Int32(1)) * Int32(8) + (lane >> Int32(2))
+                col = nt * Int32(16) + (off & Int32(1)) * Int32(8) + (lane & Int32(3)) * Int32(2)
+                if r < rows:
+                    src = shared + pair * Int32(8)
+                    s0, s1 = Float32(0), Float32(0)
+                    for sp in cutlass.range_constexpr(self.splits):
+                        v0, v1 = ld_shared_v2_f32_offset(src, sp * stride * 1024)
+                        for j in cutlass.range_constexpr(blocks, 8):
+                            if cutlass.const_expr(sp * 8 + j < self.k // 128):
+                                f0, f1 = ld_shared_v2_f32_offset(src, sp * stride * 1024 + j * 1024)
+                                factor = _side_value(scales.iterator.toint(), Int32(sp * 8 + j))
+                                v0 = fma_rn_f32(f0, factor, v0)
+                                v1 = fma_rn_f32(f1, factor, v1)
+                        s0, s1 = s0 + v0, s1 + v1
+                    addr = output.iterator.toint() + (r.to(Int64) * Int64(self.n) + col.to(Int64)) * Int64(4)
+                    st_global_v2_f32(addr, s0, s1)
+                pair += Int32(32 * self.splits * self.fold_workers)
+            if task + step < tiles:
+                cute.arch.sync_threads()
+            task += step
+
     @cute.jit
     def _decode(self, inputs: cute.Tensor, payload: cute.Tensor,
                 scales: cute.Tensor, partial: cute.Tensor, output: cute.Tensor,
                 rows: Int32, rotation_id: Int32, cta_limit: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
-        if cutlass.const_expr(self.compact_head):
+        if cutlass.const_expr(self.fold_workers > 0):
+            tiles = ((rows + Int32(15)) // Int32(16)) * Int32(self.n // 16)
+            self.multiply_folded_bf16(inputs, payload, scales, output, rows, rotation_id, live_rows_ptr).launch(
+                grid=(min(tiles, cta_limit), 1, 1), block=(32 * self.splits * self.fold_workers, 1, 1),
+                min_blocks_per_mp=1, stream=stream)
+        elif cutlass.const_expr(self.compact_head):
             if rows <= Int32(16):
                 # Shard width affects grid and addressing, not the K fold.
                 if cutlass.const_expr(self.compact_head_shard and self.bits == 6):

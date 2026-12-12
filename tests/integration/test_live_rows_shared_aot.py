@@ -35,10 +35,12 @@ TRELLIS_CASES = (
     ("k8_opt_split1", 1024, 8192, 8, "mul1", 1),
     ("k8_wide", 16384, 6144, 8, "mcg", 1),
     ("k4_legacy", 4096, 4096, 4, "mul1", 1),
+    ("k4_qkv", 2048, 9216, 4, "mcg", 1),
+    ("k4_tp2_input_units", 6144, 4096, 4, "mul1", 2),
 )
 # Kernel census subset: every live kernel family without the vocabulary head's compile time.
 CENSUS_CASES = ("k6_low_route_wide_verify", "k6_folded_parallel_k128", "k6_verify_folded",
-                "k6_pair", "k8_mult", "k8_opt_split1", "k8_wide", "k4_legacy")
+                "k6_pair", "k8_mult", "k8_opt_split1", "k8_wide", "k4_legacy", "k4_qkv", "k4_tp2_input_units")
 FP8_CASES = ((4096, 16384, "bf16"), (8192, 1536, "bf16"), (6144, 2048, "f32"))
 BF16_CASES = ((4096, 4096, "bf16"), (2048, 6144, "f32"))
 
@@ -198,7 +200,7 @@ def test_live_rows_ptr_threaded_through_trellis_decode():
         "_launch_k8_opt", "_launch_k8_mult", "_decode_k8", "_launch_parallel_k128", "_launch_k6_opt",
         "_launch_k6_pair", "_launch_k6_wide_one", "_decode_k6", "_decode_k6_astra",
         "reduce_gemini", "reduce_nc_128", "multiply_narrow", "multiply_gemini", "multiply_wide_gemini",
-        "multiply_folded", "multiply_k6_folded", "multiply", "multiply_wide", "reduce",
+        "multiply_folded", "multiply_folded_bf16", "multiply_k6_folded", "multiply", "multiply_wide", "reduce",
         "multiply_k6_pair", "multiply_k6_wide", "multiply_k8_wide", "multiply_k8_opt_narrow",
         "multiply_k8_opt_16", "multiply_k6_opt_narrow", "multiply_k6_opt_16",
     )

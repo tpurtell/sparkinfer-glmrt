@@ -404,7 +404,8 @@ def _native_route_policy():
                  t.id in ("DECODE_ROWS_BY_SHAPE", "_FOLDED_DECODE_ROWS", "_GEMINI_NARROW_ROWS"))
                 for t in node.targets):
             nodes.append(node)
-        elif isinstance(node, ast.FunctionDef) and node.name in ("decode_rows", "decode_route_thresholds", "_k6_selective_routes"):
+        elif isinstance(node, ast.FunctionDef) and node.name in (
+                "decode_rows", "decode_route_thresholds", "_k6_selective_routes", "_bf16_fold_warps"):
             nodes.append(node)
     from b12x.gemm.trellis_linear._fitq import is_fitq
 
@@ -415,6 +416,23 @@ def _native_route_policy():
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), namespace)
     return namespace
+
+
+@pytest.mark.parametrize("bits", [4, 6, 8])
+def test_folded_bf16_route_has_no_live_row_edges(bits, monkeypatch):
+    from b12x._lib import gating
+
+    policy = _native_route_policy()
+    g = dict(bits=bits, input_features=4096, output_features=2048, splits=4, groups=1,
+             sharded_side=1, codebook="mcg", input_dtype="bf16", max_rows=64)
+    monkeypatch.setattr(gating, "get_compute_capability", lambda: (12, 0))
+    assert policy["_bf16_fold_warps"](g) == 4
+    assert policy["decode_route_thresholds"](g) == ()
+    for key, value in (("groups", 4), ("input_dtype", "f16"), ("codebook", "e4m3")):
+        assert policy["_bf16_fold_warps"](dict(g, **{key: value})) == 0
+    monkeypatch.setattr(gating, "get_compute_capability", lambda: (12, 1))
+    assert policy["_bf16_fold_warps"](g) == 0
+    assert bool(policy["decode_route_thresholds"](g)) == (bits != 4)
 
 
 def test_measured_decode_rows_are_scoped_to_qualified_format_and_storage_sides():
