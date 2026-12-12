@@ -687,4 +687,5 @@ def test_large_fitq_prerotation_policy_is_capacity_and_device_specific(inter, to
     assert resolve(256).profile_id == "default"
     assert resolve(4096, (12, 1)).profile_id == "default"
     assert resolve(1024).override_prerotate is None
-    assert resolve(4096).override_prerotate is False
+    # I=1536 repeats a producer-side rotation for six FC1 N tiles: it keeps the hoisted kernel.
+    assert resolve(4096).override_prerotate is (False if inter == 512 else None)

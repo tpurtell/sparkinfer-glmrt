@@ -1856,7 +1856,13 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         self.broadcast_svh = bool(broadcast_svh)
         self.full_rotation_output_bf16 = str(full_rotation_output_dtype) == "bf16"
         self.ws_prerotate = False
-        self.ws_dynamic = bool(dynamic_tiles)
+        # Long SM120 prefill tiles claim dynamically: with about 32 to 128 routes per expert
+        # the per-CTA static split leaves SMs idle behind the fullest blocks (#656).
+        sm120_large_m = (
+            cc == (12, 0) and int(d.size_m) >= 1024 and block == 64
+            and (hidden, inter, int(d.top_k)) in ((2048, 512, 8), (2048, 1536, 4))
+        )
+        self.ws_dynamic = bool(dynamic_tiles) or sm120_large_m
         self.ws_bidir_claim = bool(self.ws_dynamic)
         self.ws_stream_store = False
         self.ws_claim_state_words = 0

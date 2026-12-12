@@ -518,7 +518,11 @@ def resolve_k4_mul1_ws_policy(
             profile_id="fitq_k46_large_sm120",
             force_dynamic_tiles=True,
             bidir_claim=True,
-            override_prerotate=False if pair_bytes >= (128 << 20) else None,
+            # Producer-side rotation repeats per N tile: it pays for the two FC1 tiles of
+            # I=512, not for the six of I=1536.
+            override_prerotate=(
+                False if pair_bytes >= (128 << 20) and int(intermediate_size) == 512 else None
+            ),
         )
         return replace(pol, **ws_override) if ws_override else pol
 
