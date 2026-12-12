@@ -64,8 +64,8 @@ class Case:
         self.x = x * 0.01
         for e, w in enumerate(self.widths):
             def scale(size, index):
-                return _make_distinct_matrix(1, size, torch.float16, seed=6540 + e * 6 + index,
-                                             device="cuda").flatten() * 0.25
+                return _make_distinct_matrix(4, size, torch.float16, seed=6540 + e * 6 + index,
+                                             device="cuda")[0] * 0.25
             up = _make_dense_payload(H, w, bits, False, 65000 + e)
             down = _make_dense_payload(w, H, bits, False, 66000 + e)
             if high and e == 0:
