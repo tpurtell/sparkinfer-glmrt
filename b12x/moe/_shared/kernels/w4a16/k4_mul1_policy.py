@@ -504,6 +504,24 @@ def resolve_k4_mul1_ws_policy(
         )
         return replace(pol, **ws_override) if ws_override else pol
 
+    # Per-route FP16 gate+up rotations can evict the very next FC1 tile.
+    # Recompute in the producer warps once the planned pair spans L2.
+    if (
+        cc == (12, 0)
+        and str(codebook).strip().lower() == FITQ
+        and (int(tier0_bits), int(tier1_bits)) == (4, 6)
+        and (hidden_size, intermediate_size, top_k) in ((2048, 512, 8), (2048, 1536, 4))
+        and int(block) == 64 and int(capacity) >= 1024
+    ):
+        pair_bytes = int(capacity) * int(top_k) * int(hidden_size) * 4
+        pol = K4Mul1WSPolicy(
+            profile_id="fitq_k46_large_sm120",
+            force_dynamic_tiles=True,
+            bidir_claim=True,
+            override_prerotate=False if pair_bytes >= (128 << 20) else None,
+        )
+        return replace(pol, **ws_override) if ws_override else pol
+
     # 7. FITQ SyAv (K2 t2 / K3 t3) on SM120 (RTX PRO 6000 / RTX 5090):
     #    Enable dynamic bidirectional tile claiming, fused FC1+Act+H128 at
     #    block in (32, 64), N-tile widening, and in-tile rotation when the
