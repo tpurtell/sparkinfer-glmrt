@@ -85,7 +85,14 @@ def curve(shape, precision, distribution, repeats, device):
             run(seg)
             with kernel_resolution_guard("FITQ segment timing capture"), torch.cuda.graph(graph):
                 run(seg)
+        # The eager warmups already wrote the expected rows: poison both outputs with
+        # different bit patterns, so only the replays' own stores can make them agree.
+        for j in range(units):
+            y[j].view(torch.int16).fill_(0x7FC1)
+            single[j].output[:width].view(torch.int16).fill_(0x7FC2)
+        for graph in graphs:
             graph.replay()
+        torch.cuda.synchronize()
         for j in range(units):
             assert_bitwise_equal(y[j], single[j].output[:width], f"{shape} {precision} {rows} member {j}")
         samples = [[], []]

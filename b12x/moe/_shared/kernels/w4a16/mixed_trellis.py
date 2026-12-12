@@ -13,7 +13,7 @@ belong to the serving framework; B12X owns only the prepared kernel path.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from functools import partial
 import math
 from typing import Protocol, Sequence
@@ -5387,8 +5387,20 @@ def _validate_fitq_ws_a8_runtime_contract(
     return int(accum_shift)
 
 
+def _check_fitq_ws_a8_fc2_split_tables(tables: torch.Tensor, buffers, live: dict) -> None:
+    """The half-wave FC2 route tables reuse ``buffers.fc2`` (unused by the fused A8 program):
+    they must be disjoint from every buffer the launch reads or writes, or packing them would
+    overwrite FC1/FC2 inputs, scratch or the output address table."""
+    span = _tensor_byte_span(tables)
+    others = {f.name: getattr(buffers, f.name) for f in fields(MixedTrellisBuffers)
+              if f.name != "fc2" and isinstance(getattr(buffers, f.name), torch.Tensor)}
+    for name, tensor in {**others, **live}.items():
+        if tensor is not None and tensor.numel() and _spans_overlap(span, _tensor_byte_span(tensor)):
+            raise ValueError(f"FITQ WS A8 FC2 token-range route tables (fc2) must not overlap {name}")
+
+
 def _fitq_ws_a8_fc2_passes(launch, binding, buffers, topk_ids, topk_weights, packed,
-                           block_experts, packed_count) -> dict:
+                           block_experts, packed_count, x=None) -> dict:
     """FC2 route tables for the fused FITQ WS A8 program.
 
     A row-address wave above ``fitq_ws_a8_fc2_split_rows`` runs FC2 as two token-range
@@ -5415,6 +5427,9 @@ def _fitq_ws_a8_fc2_passes(launch, binding, buffers, topk_ids, topk_weights, pac
     tables = buffers.fc2.view(-1).view(torch.int32)
     if tables.numel() < words:
         raise ValueError("FITQ WS A8 merged-wave buffers lack the FC2 token-range route tables")
+    _check_fitq_ws_a8_fc2_split_tables(tables[:words], buffers, dict(
+        x=x, topk_ids=topk_ids, topk_weights=topk_weights, packed_route_indices_live=packed,
+        block_expert_ids_live=block_experts, packed_route_count_live=packed_count))
     first = _fitq_ws_a8_fc2_split_point(m)
     blocks_w, slots_w = (blocks + 63) & ~63, (slots + 63) & ~63
     passes = []
@@ -5609,7 +5624,7 @@ def run_bound_mixed_trellis(
             ),
             "accum_shift": Int32(fitq_accum_shift),
             **(_fitq_ws_a8_fc2_passes(launch, binding, buffers, topk_ids, topk_weights, packed,
-                                      block_experts, packed_count) if launch.row_addresses else {}),
+                                      block_experts, packed_count, x) if launch.row_addresses else {}),
         }
         if fitq_fused
         else (

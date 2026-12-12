@@ -979,3 +979,30 @@ def test_fitq_segment_arena_capacity_and_ownership(prerotate, broadcast, shared)
         assert _validate_fitq_ws_a8_runtime_contract(x, weights, ids, binding, buffers) == 6
         with pytest.raises(ValueError, match="row bounds"):
             _validate_fitq_ws_a8_runtime_contract(torch.empty(rows + 1), weights, ids, binding, buffers)
+
+
+def test_fitq_ws_a8_fc2_split_tables_must_be_disjoint_from_every_launch_buffer():
+    """The half-wave FC2 route tables reuse buffers.fc2: packing them must never overwrite
+    an input, a route table, scratch or the output address table (#659 review 2199)."""
+    from dataclasses import fields
+
+    arena = torch.zeros(64 * 1024, dtype=torch.uint8)
+    names = [f.name for f in fields(mixed_trellis_mod.MixedTrellisBuffers) if f.name != "ws_a8_contract"]
+    chunk = 2048
+    regions = {name: arena[i * chunk:(i + 1) * chunk] for i, name in enumerate(names)}
+    buffers = mixed_trellis_mod.MixedTrellisBuffers(**regions)
+    tables = buffers.fc2.view(torch.int32)[:64]
+    x = arena[40 * 1024:41 * 1024]
+    live = dict(x=x, topk_ids=arena[41 * 1024:41 * 1024 + 64], topk_weights=None)
+    mixed_trellis_mod._check_fitq_ws_a8_fc2_split_tables(tables, buffers, live)
+    # A caller fc2 that overlaps any launch buffer or live input is refused before packing.
+    for name in [n for n in names if n != "fc2"]:
+        aliased = replace(buffers, fc2=getattr(buffers, name))
+        with pytest.raises(ValueError, match=f"must not overlap {name}"):
+            mixed_trellis_mod._check_fitq_ws_a8_fc2_split_tables(
+                aliased.fc2.view(torch.int32)[:64], aliased, live)
+    straddle = replace(buffers, fc2=arena[40 * 1024 - 128:40 * 1024 + 128])
+    with pytest.raises(ValueError, match="must not overlap x"):
+        mixed_trellis_mod._check_fitq_ws_a8_fc2_split_tables(straddle.fc2.view(torch.int32), straddle, live)
+    # Only the table span counts: the rest of a larger fc2 may sit beside x.
+    mixed_trellis_mod._check_fitq_ws_a8_fc2_split_tables(straddle.fc2.view(torch.int32)[:32], straddle, live)
