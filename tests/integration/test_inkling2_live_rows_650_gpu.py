@@ -9,6 +9,7 @@ program's, and one captured graph must replay correctly as the header changes.
 from __future__ import annotations
 
 import dataclasses
+import zlib
 
 import pytest
 
@@ -31,16 +32,26 @@ def _equal(a: torch.Tensor, b: torch.Tensor) -> bool:
     return torch.equal(_bits(a), _bits(b))
 
 
+# Output sentinel: finite and exact in BF16 and F32, so a padded row a twin computed from
+# NaN-poisoned inputs (NaN) or from finite garbage cannot pass for "not stored".
+_SENTINEL = -1032.0
+
+
 def _poison(t: torch.Tensor) -> torch.Tensor:
     if t.dtype in (torch.int32, torch.int64):
         return t.fill_(-7)
-    return t.fill_(float("nan"))
+    return t.fill_(_SENTINEL)
 
 
 def _untouched(t: torch.Tensor) -> bool:
     if t.dtype in (torch.int32, torch.int64):
         return bool((t == -7).all())
-    return bool(torch.isnan(t.float()).all())
+    return _equal(t, torch.full_like(t, _SENTINEL))
+
+
+def _seed(*key) -> int:
+    """Stable per-case seed (``hash`` of a string is randomized per process)."""
+    return zlib.crc32(repr(key).encode()) & 0xFFFF
 
 
 def _lives(bucket: int) -> list[int]:
@@ -55,11 +66,18 @@ def device():
 def _rowwise(device, name, base, live, inputs, outputs, scalars_at, pad_inputs=()):
     """Exact at ``L`` vs live at a bucket ``B``; outputs are ``[rows, ...]`` tensors."""
     header = torch.zeros(4, dtype=torch.int32, device=device)
+    pristine = {name_in: inputs[name_in].clone() for name_in in pad_inputs}
+
+    def pad(rows, bucket):
+        # Every case starts from the finite inputs (in place, so a captured graph sees them);
+        # only this case's padded rows [rows, bucket) hold garbage the twin must never read.
+        for name_in in pad_inputs:
+            inputs[name_in].copy_(pristine[name_in])
+            inputs[name_in][rows:bucket] = float("nan")
+
     for bucket in BUCKETS:
         for rows in _lives(bucket):
-            for name_in in pad_inputs:
-                # Padded input rows hold garbage the twin must never read into a live row.
-                inputs[name_in][rows:bucket] = float("nan")
+            pad(rows, bucket)
             ref = [_poison(o.clone()) for o in outputs]
             got = [_poison(o.clone()) for o in outputs]
             base.launch(*inputs.values(), *ref, scalars=scalars_at(rows))
@@ -73,13 +91,16 @@ def _rowwise(device, name, base, live, inputs, outputs, scalars_at, pad_inputs=(
     # One capture at the widest bucket replays every live count.
     bucket = BUCKETS[-1]
     got = [_poison(o.clone()) for o in outputs]
+    pad(bucket, bucket)
     header[0] = bucket
+    header[1] = bucket
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         live.launch(*inputs.values(), *got, header, scalars=scalars_at(bucket))
     for rows in (1, 3, 17, 33, bucket):
         for o in got:
             _poison(o)
+        pad(rows, bucket)
         header[0] = rows
         graph.replay()
         ref = [_poison(o.clone()) for o in outputs]
@@ -167,7 +188,7 @@ def test_inkling2_norm_clip_gate_residual_router_live(device):
         for bucket in BUCKETS:
             for rows in _lives(bucket):
                 ids_r, ids_g = (torch.full((cap, 8), -7, dtype=torch.int32, device=device) for _ in range(2))
-                w_r, w_g = (torch.full((cap, 8), float("nan"), device=device) for _ in range(2))
+                w_r, w_g = (_poison(torch.empty((cap, 8), device=device)) for _ in range(2))
                 masked = logits.clone()
                 masked[rows:bucket] = float("nan")
                 base.launch(logits, bias, ids_r, w_r, scalars=(rows,))
@@ -187,7 +208,7 @@ def test_inkling2_kv_pack_live(device, kv_format, input_dtype):
     here, so a stray write would show), and live rows write the exact program's bytes."""
     from b12x.integration.cuteafd.inkling2_glue import compile_inkling2_kv_pack_aot
 
-    gen = torch.Generator(device=device).manual_seed(hash((kv_format, str(input_dtype))) & 0xFFFF)
+    gen = torch.Generator(device=device).manual_seed(_seed(kv_format, str(input_dtype)))
     cap = BUCKETS[-1]
     for heads in (8, 4):
         kw = dict(heads=heads, input_dtype=input_dtype, kv_format=kv_format)
@@ -383,7 +404,7 @@ def test_inkling2_decode_attention_live(device, geometry, kind, kv_format):
          "mini": INKLING2_MINI}[geometry]
     kw = dict(kind=kind, route="decode", max_rows=64, kv_format=kv_format)
     base, live = compile_inkling2_attention_aot(g, **kw), compile_inkling2_attention_aot(g, **kw, live_rows=True)
-    gen = torch.Generator(device=device).manual_seed(hash((geometry, kind, kv_format)) & 0xFFFF)
+    gen = torch.Generator(device=device).manual_seed(_seed(geometry, kind, kv_format))
     header = torch.zeros(4, dtype=torch.int32, device=device)
     scratch = torch.empty(max(attention_scratch_bytes(g, kind, "decode", 64, 32), 1024), dtype=torch.uint8,
                           device=device)
