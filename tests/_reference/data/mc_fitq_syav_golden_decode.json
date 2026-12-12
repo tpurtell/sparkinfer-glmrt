@@ -1,5 +1,5 @@
 {
- "source": "GPTQModel 1167d8e2e tests/data/fitq/mc_fitq_syav_golden.json (decode section; encoded = fitq_<code>_keep64 states of fixture 0 as an MC tile), layout docs/exl3-fitq-layout.md 3.3",
+ "source": "GPTQModel 1167d8e2e tests/data/fitq/mc_fitq_syav_golden.json (decode section; encoded = fitq_<code>_keep64 states of fixture 0 as an MC tile), layout docs/exl3-fitq-layout.md 3.3; fitq_t2p5: decode = the FORMAT.md 6.8 stream tile, encoded = the fitq_t2p5_keep64 states of fixture 0 in the same golden, both decoded by the fork",
  "fitq_commit": "e9345aa",
  "decode": {
   "fitq_t2": {
@@ -53,6 +53,32 @@
    ],
    "tile_int16_b64": "pVqYh6MkWxXE9CBImKyzgYgHOnBN4qgpHU/KiSluGMWnYnjTEUuxOvg9v2n4JQ9OoGS+/BXqZTXGzsaMaa3a9pJGjM2do5ruyYPC55T6xEC/vlQtPnzj6gwv+ykhqUvP",
    "q_u8_b64": "9qzmlXyMlGgSPhrutng5WsxtuXVIrpDH1jZ6dbiiuGmiloBYcLcji856GKZUt85+SNNuczp2h2aUnJt1WjyltEi3Z5zG7n3vYIposzimILZ0t5xAho3JjoxTw45O3869kn5M1H50i6+cvLPehjGrpHqQ5G20hObudHqrkRituCtyRCShqIzVUUaO3WoSv2qCjoK9O1BT34ZwjXCGtE4qqJ59nimCO7M1oHu8jGCVpbyGpk9+1KnfKSxxWYxqMi22aJV7IzZHwe2YvIckuDrNPcZTrHiCjoNRjqevn4ZzaBmE5DCvwM6URGRSYIPWsFW6EIMAaMZTnys8jcLOYjloYA=="
+  },
+  "fitq_t2p5": {
+   "fitq_words_hex": [
+    "87985AA5",
+    "155B24A3",
+    "4820F4C4",
+    "81B3AC98",
+    "703A0788",
+    "29A8E24D",
+    "89CA4F1D",
+    "C5186E29",
+    "D37862A7",
+    "3AB14B11",
+    "69BF3DF8",
+    "4E0F25F8",
+    "FCBE64A0",
+    "3565EA15",
+    "8CC6CEC6",
+    "F6DAAD69",
+    "CD8C4692",
+    "EE9AA39D",
+    "E7C283C9",
+    "40C4FA94"
+   ],
+   "tile_int16_b64": "pVqYh6MkWxXE9CBImKyzgYgHOnBN4qgpHU/KiSluGMWnYnjTEUuxOvg9v2n4JQ9OoGS+/BXqZTXGzsaMaa3a9pJGjM2do5ruyYPC55T6xEA=",
+   "q_u8_b64": "lFZzalpR26VqR1PkgmqffnhwSEFsEJRTVK6AaiDDYk+qj3lJSGiU3HDllN6AdGh8zj55aDZQP3pCAPa3aGlkLEx1pc90kTVNViFRiqp5ornGrJ5zgrdiWDK0xqY4piC2CEW/rXKTcnLkbncJXJlaqkjTjedegVlEVNVvuJKHan5Mk6VrpoFvaoRIuqec3GtLqD1ieNbGpHGGGaSLzFufgMTuwTY2RkNjGod07kRXYz2cWljCkIkZR3b3uT20TiqoYltP30yne5NcNnx+Wkdr936aamB6ttulfkhqWTSFdpgkV41AxI+grnCtq3m+LD9Kpq6TelA4a+XEc4CRSLbAOQ=="
   }
  },
  "encoded": {
@@ -63,6 +89,10 @@
   "fitq_t3": {
    "tile_int16_b64": "VI3NoJ/uCGZYvNniZRiKVG8BZu4f0VhR13OtleC98j/qccwDoDs1Q96OvcwKWVqcMF9DsT5E341o/astxTW+l0c/XCVNPLb75x4DbDUX/X00itOXR3nVmSggNF1igpuZ",
    "q_u8_b64": "WN1oR2KBYBrMPotZaLIQvYZ5io6Eo3OlXn6zSniqpBJ4bIm0GHRpXeShuCvUJDWLXN+ONmJEkoTSPmMyZolUV7yGwLSmrH6PNtelXCyy1IRUh4ZgNjp2U45hfKVEt7dwynhpMm6MjJqQtG7Bio9uO56Knp1gXXe+amgtU2RQcgCQnp3H1iBbWghZV0qmXJOIum+fWoJay3qGWv/VSHJyoMKNYK+KcsasVIVLV3Akf8qwZo18roHUqKZ8oIZasFFxQDanqoSyQ3m+lnTJSnAz5opihJeOZWBoOEeWaWi8SGxufl2ZigC0o7qLfUNogiPW1LaQYipvo4s4QI4SXH0hUg=="
+  },
+  "fitq_t2p5": {
+   "tile_int16_b64": "Gklaj3AoJM9gEfx1ttF6EeAflNPj5EOgB6JTtcDefx71/lLSCguajQLk9aaxO7mLSZzoDPyySnk6nr9/e6wdgmYS2+Q5NndMnJ/c+3nKEKs=",
+   "q_u8_b64": "TttiSmh7YRnMOJRMVrEarnB1mYx+l2yMYnqiWZCsnhiGepWxEmpxaeSdpinSQDSXYu18IUpYlZHOMVEzYIRbQq50vK+kpHaSOMeXYiKv34dklZlaIDx3UY5jda9Grad7woF6MGKGgZ6YtGy/jI5zMZyTl6dqX3OvhGs6U2Q8dhKimY66xBpyWQA6SzimU5WKwHGdX25RxISGWu6/SGWEm76VYamOY7+nVIFfXmwZdNy+YoZ5roHNsa5rnn1Uqz16OEefqXyvPnGkm2zHWGw+5nhki6mMVl9wVkONc166Tl9ohGeqlgmhmb6HhUFmhBK35KZ/cEJ7r440UXogWn4gQg=="
   }
  }
 }

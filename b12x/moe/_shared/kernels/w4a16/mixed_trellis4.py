@@ -483,56 +483,56 @@ class W4A16MixedTrellis4Kernel(W4A16MixedTrellisKernel):
             tier0_gate
             * cutlass.Int64(self.hidden_size // 16)
             * cutlass.Int64(self.driver.fc1_cols // 16)
-            * cutlass.Int64(8 * self.tier0.trellis_bits),
+            * cutlass.Int64(self.tier0.trellis_tile_u32),
         )
         t0_w2 = weight_tensor(
             t0_w2_ptr,
             tier0_fc2
             * cutlass.Int64(self.intermediate_size // 16)
             * cutlass.Int64(self.hidden_size // 16)
-            * cutlass.Int64(8 * self.tier0.trellis_bits),
+            * cutlass.Int64(self.tier0.trellis_tile_u32),
         )
         t1_w13 = weight_tensor(
             t1_w13_ptr,
             tier1_gate
             * cutlass.Int64(self.hidden_size // 16)
             * cutlass.Int64(self.driver.fc1_cols // 16)
-            * cutlass.Int64(8 * self.tier1.trellis_bits),
+            * cutlass.Int64(self.tier1.trellis_tile_u32),
         )
         t1_w2 = weight_tensor(
             t1_w2_ptr,
             tier1_fc2
             * cutlass.Int64(self.intermediate_size // 16)
             * cutlass.Int64(self.hidden_size // 16)
-            * cutlass.Int64(8 * self.tier1.trellis_bits),
+            * cutlass.Int64(self.tier1.trellis_tile_u32),
         )
         t2_w13 = weight_tensor(
             t2_w13_ptr,
             tier2_gate
             * cutlass.Int64(self.hidden_size // 16)
             * cutlass.Int64(self.driver.fc1_cols // 16)
-            * cutlass.Int64(8 * self.tier2.trellis_bits),
+            * cutlass.Int64(self.tier2.trellis_tile_u32),
         )
         t3_w13 = weight_tensor(
             t3_w13_ptr,
             tier3_gate
             * cutlass.Int64(self.hidden_size // 16)
             * cutlass.Int64(self.driver.fc1_cols // 16)
-            * cutlass.Int64(8 * self.tier3.trellis_bits),
+            * cutlass.Int64(self.tier3.trellis_tile_u32),
         )
         t2_w2 = weight_tensor(
             t2_w2_ptr,
             tier2_fc2
             * cutlass.Int64(self.intermediate_size // 16)
             * cutlass.Int64(self.hidden_size // 16)
-            * cutlass.Int64(8 * self.tier2.trellis_bits),
+            * cutlass.Int64(self.tier2.trellis_tile_u32),
         )
         t3_w2 = weight_tensor(
             t3_w2_ptr,
             tier3_fc2
             * cutlass.Int64(self.intermediate_size // 16)
             * cutlass.Int64(self.hidden_size // 16)
-            * cutlass.Int64(8 * self.tier3.trellis_bits),
+            * cutlass.Int64(self.tier3.trellis_tile_u32),
         )
 
         t0_w13_scales = weight_tensor(
