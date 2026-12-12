@@ -794,3 +794,90 @@ def test_expert_partial_checked_sm121_gated_and_sm120_untouched() -> None:
 
     ep_sm121_i8 = ExpertPartialCheckedSM121(8192, 8, "i8", rotated=True, fc2_dtype="bf16")
     assert ep_sm121_i8.use_pdl is True
+
+
+@pytest.mark.parametrize("intermediate_size,eligible", [(8064, True), (8192, False)])
+def test_sm121_ungated_decode_width_limit_dispatch(monkeypatch, intermediate_size: int, eligible: bool) -> None:
+    """The block cache word holds the live width in 13 bits: 8064 (widest H128
+    width below 8192) dispatches the SM121 decode kernel, 8192 falls back to the
+    generic cooperative kernel instead of aliasing ROT_READY."""
+    from b12x._lib import aot_target
+    from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis_ergo_k4 import (
+        ERGO_DECODE_MAX_INTERMEDIATE,
+        W4A16MixedTrellisUngatedK4Decode,
+    )
+
+    assert ERGO_DECODE_MAX_INTERMEDIATE == 8064
+    selected: list[object] = []
+
+    def _fake_compile(kernel, *args, **kwargs):
+        selected.append(kernel)
+        return object()
+
+    target = aot_target.TARGETS["sm121"]
+    monkeypatch.setattr(mt, "_CACHE", {})
+    monkeypatch.setattr(mt, "b12x_compile", _fake_compile)
+    monkeypatch.setattr(mt, "compile_w4a16_topk_sum", lambda **kw: object())
+    monkeypatch.setattr(mt, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(mt, "_trellis256_execution_lut", lambda dev, cb: None)
+    monkeypatch.setattr(aot_target, "_ACTIVE_TARGET", target)
+    _mock_cuda_props(monkeypatch)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (12, 1))
+    mt.compile_mixed_trellis(
+        size_m=16,
+        hidden_size=8192,
+        intermediate_size=intermediate_size,
+        tier0_num_experts=255,
+        tier1_num_experts=1,
+        top_k=8,
+        max_m_blocks=128,
+        sms=target.multi_processor_count,
+        max_shared_mem=target.shared_memory_per_block_optin,
+        force_tile_config=(64, 128, 64, 128),
+        tier0_bits=4,
+        tier1_bits=5,
+        trellis_codebook="mul1",
+        activation="relu2",
+        fc2_dtype="bf16",
+        rotation_input_dtype="bf16",
+    )
+    assert len(selected) == 1
+    assert isinstance(selected[0], W4A16MixedTrellisUngatedK4Decode) is eligible
+    assert isinstance(selected[0], W4A16MixedTrellisKernel)
+
+
+@pytest.mark.parametrize("intermediate_size", [8192, 8320])
+def test_sm121_ungated_decode_constructor_refuses_widths_past_cache_field(
+    monkeypatch, intermediate_size: int
+) -> None:
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis_ergo_k4 import (
+        W4A16MixedTrellisUngatedK4Decode,
+    )
+
+    _mock_cuda_props(monkeypatch)
+    kw = _base_ungated_moe_kwargs(intermediate_size=intermediate_size)
+    d = W4A16FusedMoeKernel(**kw)
+    t0 = W4A16FusedMoeKernel(**{**kw, "num_experts": 15, "trellis_bits": 4})
+    t1 = W4A16FusedMoeKernel(**{**kw, "num_experts": 1, "trellis_bits": 5})
+    with pytest.raises(ValueError, match="13 bits"):
+        W4A16MixedTrellisUngatedK4Decode(driver=d, tier0=t0, tier1=t1, tier0_bits=4, tier1_bits=5)
+    kw = _base_ungated_moe_kwargs(intermediate_size=8064)
+    d = W4A16FusedMoeKernel(**kw)
+    t0 = W4A16FusedMoeKernel(**{**kw, "num_experts": 15, "trellis_bits": 4})
+    t1 = W4A16FusedMoeKernel(**{**kw, "num_experts": 1, "trellis_bits": 5})
+    W4A16MixedTrellisUngatedK4Decode(driver=d, tier0=t0, tier1=t1, tier0_bits=4, tier1_bits=5)
+
+
+def test_sm121_ungated_decode_constructor_refuses_tags_past_cache_field(monkeypatch) -> None:
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis_ergo_k4 import (
+        W4A16MixedTrellisUngatedK4Decode,
+    )
+
+    _mock_cuda_props(monkeypatch)
+    kw = _base_ungated_moe_kwargs(max_m_blocks=2048)
+    d = W4A16FusedMoeKernel(**kw)
+    t0 = W4A16FusedMoeKernel(**{**kw, "num_experts": 15, "trellis_bits": 4})
+    t1 = W4A16FusedMoeKernel(**{**kw, "num_experts": 1, "trellis_bits": 5})
+    with pytest.raises(ValueError, match="11 bits"):
+        W4A16MixedTrellisUngatedK4Decode(driver=d, tier0=t0, tier1=t1, tier0_bits=4, tier1_bits=5)

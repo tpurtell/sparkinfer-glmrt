@@ -2673,6 +2673,11 @@ def _apply_mixed_residency(kernel, requested: int | None, max_shared_mem: int) -
     kernel.blocks_per_sm = requested
 
 
+# Widest H128 intermediate the SM121 ungated decode kernel's 13-bit cache
+# live-width field holds (mixed_trellis_ergo_k4.ERGO_DECODE_MAX_INTERMEDIATE).
+_ERGO_DECODE_MAX_INTERMEDIATE = 8064
+
+
 @dataclass(frozen=True)
 class MixedTrellisDecodeSchedule:
     """When, and with which L2 policy, the cooperative kernel fetches weight
@@ -2933,6 +2938,7 @@ def compile_mixed_trellis(
         and int(fc2_tile_n) in (128, 256)
         and int(hidden_size) % 128 == 0
         and int(intermediate_size) % 128 == 0
+        and int(intermediate_size) <= _ERGO_DECODE_MAX_INTERMEDIATE
         and schedule
         in (
             None,

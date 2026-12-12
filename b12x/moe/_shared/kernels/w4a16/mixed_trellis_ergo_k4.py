@@ -25,21 +25,26 @@ gated, or non-Ergo kernel or cubin):
      divisions in the K-loop across K4/K5/K6/K8, bit-exact MUL1 K4 ``bw_aw`` and
      K8 ``LDS.64`` + latency-hidden ``PRMT`` decoders, branchless L2 evict-first
      weight streaming, and zero-barrier dead compact tile retirement in ``tid == 0``.
-   - Fused last-CTA ungated ReLU^2 activation + dynamic ``WS_READY_LIST`` release:
-     the final FC1 task of any route block ``rb`` runs exact ``trellis_transform.py``
-     BF16 ReLU^2 + ``down_suh`` + H128 out of L2 and publishes ``rb + 1`` into the
-     lock-free ``WS_READY_LIST`` queue—eliminating head-of-line blocking on mixed
-     640/768 widths and preventing idle FC2 CTAs from hammering L2 or stealing cold
-     prefetch bandwidth during FC1.
+   - Fused last-CTA ungated ReLU^2 activation: the final FC1 task of any route
+     block ``rb`` runs exact ``trellis_transform.py`` BF16 ReLU^2 + ``down_suh`` +
+     H128 out of L2 and sets the block's activation-ready bit in its ``WS_STATE``
+     word, which FC2 tasks acquire (the ``WS_READY_LIST`` queue is an opt-in
+     ``use_ready_list=True`` experiment, never selected by default).
    - Phase 2 (``_ACT_FC2``): continuously pipelined multi-tile chunks with disjoint
      epilogue SMEM, IEEE round-to-nearest-even BF16 (``cvt.rn.bf16.f32``) or FP16
      stores, and ``griddepcontrol_launch_dependents()`` PDL release into
      ``ExpertPartialCheckedSM121``.
-2. Capacity-general lock-free state & ready-list arrays:
-   - Inline in zero-initialized ``workspace[7..]`` whenever ``7 + 2 * max_m_blocks
-     <= ws_cap`` (zero init overhead at ``cap=1``); otherwise lock-free CTA-0 zero
-     init in ``fc1_scratch`` with clean last-CTA workspace reset for CUDA graph
-     replay.
+2. Capacity-general lock-free per-block state:
+   - One ``WS_STATE`` word per route block (FC1 count, activation-ready bit, rot
+     split count), plus a ``WS_READY_LIST`` slot per block only when
+     ``use_ready_list=True``. It lives inline in zero-initialized ``workspace[7..]``
+     whenever it fits ``ws_cap`` (zero init overhead at ``cap=1``); otherwise
+     lock-free CTA-0 zero init in ``fc1_scratch`` with clean last-CTA workspace
+     reset for CUDA graph replay.
+   - The per-CTA block cache word packs the block tag (``rb + 1``, 11 bits) and
+     the live intermediate width (13 bits), so the kernel requires
+     ``max_m_blocks <= 2047`` and ``intermediate_size <= 8064`` (largest H128
+     width below 8192); wider shapes use the generic cooperative kernel.
    - ``preserve_parent_shared_words=False`` by default so ``launch.shared_memory_bytes``
      reports the exact ``Storage`` footprint of the compiled persistent kernel.
 """
@@ -85,7 +90,7 @@ from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
 from b12x.moe._shared.trellis_codebooks import MCG, MUL1
 
 from .kernel import W4A16FusedMoeKernel, _lane_bit_sign_f32
-from .mixed_trellis import W4A16MixedTrellisKernel
+from .mixed_trellis import _ERGO_DECODE_MAX_INTERMEDIATE, W4A16MixedTrellisKernel
 from .mixed_trellis_k4 import (
     _ACT_ACT_ONLY,
     _ACT_EXIT,
@@ -118,6 +123,9 @@ from b12x._lib.intrinsics import cp_async4_shared_global_pred
 #   bits  0..15: FC1 completed task count (0..65535)
 #   bit      16: activation-ready bit (used when use_ready_list=False)
 #   bits 20..30: completed rot split count (step 0x00100000, supports 1..1024 splits)
+# Largest H128 intermediate width the 13-bit cache live-width field holds.
+ERGO_DECODE_MAX_INTERMEDIATE = ((_CACHE_LW_MASK >> _CACHE_LW_SHIFT) // 128) * 128
+assert ERGO_DECODE_MAX_INTERMEDIATE == _ERGO_DECODE_MAX_INTERMEDIATE == 8064
 _UNG_FC1_CNT_MASK = 0x0000FFFF
 _UNG_ACT_READY_BIT = 0x00010000
 _UNG_ROT_DONE_STEP = 0x00100000
@@ -318,6 +326,20 @@ class W4A16MixedTrellisUngatedK4Decode(W4A16MixedTrellisKernel):
             raise ValueError(
                 "W4A16MixedTrellisUngatedK4Decode requires SM121 ungated relu2 "
                 "MCG/MUL1 K2..K6/K8 cooperative m8 geometry with size_m <= 128"
+            )
+        # The block cache word holds the tag (rb + 1) in _CACHE_TAG_MASK and the
+        # live width in _CACHE_LW_MASK; a wider value would alias the valid or
+        # ROT_READY bits (8192 decodes as width 0 with ROT_READY set).
+        if self.intermediate_size > ERGO_DECODE_MAX_INTERMEDIATE:
+            raise ValueError(
+                "W4A16MixedTrellisUngatedK4Decode packs the live width into 13 bits: "
+                f"intermediate_size must be <= {ERGO_DECODE_MAX_INTERMEDIATE}, "
+                f"got {self.intermediate_size}"
+            )
+        if int(self.driver.max_m_blocks) > _CACHE_TAG_MASK:
+            raise ValueError(
+                "W4A16MixedTrellisUngatedK4Decode packs the route-block tag into 11 bits: "
+                f"max_m_blocks must be <= {_CACHE_TAG_MASK}, got {self.driver.max_m_blocks}"
             )
 
         self.tier0_bits = t0_bits
