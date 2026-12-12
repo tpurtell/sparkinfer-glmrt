@@ -29,11 +29,12 @@ Round 3 architecture (SM120 RTX PRO 6000 + SM121 GB10 Spark):
      (``H`` bytes + ``H/128`` float2 meta) with the in-tile ``_a8_rot16_h2`` numerics, so
      the output is bit-identical to the SM121 in-tile producer while FC1 gathers INT8
      rows straight from L2 for both projections (GB10 m2752 FC1 8.5 -> 6.0 ms).
-   - **Merged waves** (``row_addresses=True``, needs the shared rotation and the in-kernel
-     finalize): ``rotation_input`` and ``output`` are Int64 tables of absolute row byte
-     addresses, read only by the token pass and written only by the finalize, so two queued
-     units run as one launch (one FC1 and one FC2 weight pass) and every member row keeps
-     its singleton bits (GB10 GLM Flash TP2, 2 x 2752 rows: 20.5 -> 16.3 ms).
+   - **Merged waves** (``row_addresses=True``, every FC1 rotation mode): ``rotation_input``
+     and ``output`` are Int64 tables of absolute row byte addresses, so two queued units run
+     as one launch with one FC1 weight pass and every member row keeps its singleton bits.
+     On SM121 a wave whose FC2 accumulator bank would not stay in L2 runs FC2 as two
+     token-range passes (GB10 GLM Flash TP2 K4, against two singleton launches: 2 x 2752
+     rows about 21 -> 16 ms, 2 x 4096 rows about 25 -> 22 ms).
    - Emits tight 16B-aligned L2-warm ``activated`` rows (``(I + I//16 + 15) & ~15``)
      and computes per-token shared exponent ``tok_exp[tok]`` via
      ``red.relaxed.gpu.global.max.u32`` for overflow-free fixed-point FC2 reduction.
@@ -56,7 +57,6 @@ Round 3 architecture (SM120 RTX PRO 6000 + SM121 GB10 Spark):
 from __future__ import annotations
 
 import math
-import os
 import struct
 from dataclasses import replace
 
@@ -196,8 +196,8 @@ _FITQ_CONSUMER_REGS = 192
 # Double-buffered 16-row coalesced L2::128B cp.async raw BF16 ring: 2 x 4096 B = 8192 B.
 _RAW_SLAB_BYTES = 4096
 _RAW_RING_BYTES = 2 * _RAW_SLAB_BYTES
-# One FC2 slice's accumulator bank a merged wave keeps beside the weight stream in GB10's
-# 24 MiB L2 (two-tile slices of 256-wide tiles: 2 KiB per token, so 6144 rows).
+# The FC2 slice accumulator bank one pass keeps beside the weight stream in GB10's 24 MiB L2
+# (two-tile slices of 256-wide tiles: 2 KiB per token, so 6144 rows).
 _FC2_L2_ACCUM_BYTES = 12 << 20
 
 # Packed FP16 H128 + quantize constants.
@@ -316,11 +316,17 @@ def _s64_to_f32_rn(v: Int64, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
-def _red_add_s32(addr: Int64, val: Int32, *, loc=None, ip=None):
+def _red_add_s32(addr: Int64, val: Int32, *, retain=False, loc=None, ip=None):
+    # On GB10 the full segment accumulator spans 16 MiB of the 24 MiB L2.
+    # Prioritize it over streaming route activations until slice finalization.
+    op = "red.relaxed.gpu.global.add.s32 [$0], $1;"
+    if retain:
+        op = ("{ .reg .b64 p; createpolicy.fractional.L2::evict_last.b64 p, 1.0; "
+              "red.relaxed.gpu.global.L2::cache_hint.add.s32 [$0], $1, p; }")
     _asm(
         None,
         [Int64(addr).ir_value(loc=loc, ip=ip), Int32(val).ir_value(loc=loc, ip=ip)],
-        "red.relaxed.gpu.global.add.s32 [$0], $1;",
+        op,
         "l,r",
         side_effects=True,
         loc=loc,
@@ -1122,8 +1128,6 @@ def fitq_ws_a8_fused_eligibility(
         return False, "requires warp_specialized=True"
     if bool(compact_weights):
         return False, "compact_weights is unsupported by FITQ WS A8 fused"
-    if bool(row_addresses) and not bool(shared_fc1_rotation):
-        return False, "row_addresses requires shared_fc1_rotation=True (the token pass reads the addressed rows)"
     if bool(direct_topk_routes):
         return False, "requires packed routes (direct_topk_routes=False)"
     if bool(coupled_hadamard):
@@ -1453,6 +1457,7 @@ class FitqTopKSumA8Kernel:
         size_m: int = 2048,
         slice_halves: int = 32,
         tok_exp_rel_off: int = 0,
+        row_addresses: bool = False,
     ):
         if hidden_size % 128:
             raise ValueError("FitqTopKSumA8Kernel requires hidden_size divisible by 128")
@@ -1466,6 +1471,7 @@ class FitqTopKSumA8Kernel:
         self.size_m = int(size_m)
         self.slice_halves = int(slice_halves)
         self.tok_exp_rel_off = int(tok_exp_rel_off)
+        self.row_addresses = bool(row_addresses)
 
     @cute.jit
     def __call__(
@@ -1577,15 +1583,21 @@ class FitqTopKSumA8Kernel:
                     f3 = f3 * r1
                 col0 = Int64(blk * Int32(128) + lane * Int32(4))
                 if cutlass.const_expr(self.full_rotation_output_bf16):
+                    dst = out_base + (Int64(tok) * h_i64 + col0) * Int64(2)
+                    if cutlass.const_expr(self.row_addresses):
+                        dst = output_flat[Int64(tok)] + col0 * Int64(2)
                     st_global_v2_u32_l2hint(
-                        out_base + (Int64(tok) * h_i64 + col0) * Int64(2),
+                        dst,
                         _pack_f32x2_to_bf16x2_exact(f0, f1),
                         _pack_f32x2_to_bf16x2_exact(f2, f3),
                         policy,
                     )
                 else:
+                    dst = out_base + (Int64(tok) * h_i64 + col0) * Int64(4)
+                    if cutlass.const_expr(self.row_addresses):
+                        dst = output_flat[Int64(tok)] + col0 * Int64(4)
                     _st_global_v4_f32_l2hint(
-                        out_base + (Int64(tok) * h_i64 + col0) * Int64(4),
+                        dst,
                         f0, f1, f2, f3, policy,
                     )
                 blk += Int32(self.WARPS_PER_CTA)
@@ -1606,6 +1618,7 @@ def compile_fitq_topk_sum_a8(
     size_m: int = 2048,
     slice_halves: int = 32,
     tok_exp_rel_off: int = 0,
+    row_addresses: bool = False,
 ) -> W4A16TopKSumCompileResult:
     if route_ids_dtype not in (torch.int32, torch.int64):
         raise TypeError("top-k route expert ids must be int32 or int64")
@@ -1626,6 +1639,8 @@ def compile_fitq_topk_sum_a8(
         int(slice_halves),
         int(tok_exp_rel_off),
     )
+    if row_addresses:
+        cache_key += (("row_addresses",),)
     cached = _FITQ_TOPK_SUM_A8_CACHE.get(cache_key)
     if cached is not None:
         return attach_programs(
@@ -1647,10 +1662,11 @@ def compile_fitq_topk_sum_a8(
         size_m=size_m,
         slice_halves=slice_halves,
         tok_exp_rel_off=tok_exp_rel_off,
+        row_addresses=row_addresses,
     )
     fc2_fake = make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16)
     out_dtype = cutlass.BFloat16 if full_rotation_output_dtype == "bf16" else cutlass.Float32
-    output_fake = make_ptr(out_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
+    output_fake = make_ptr(Int64 if row_addresses else out_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     topk_weights_fake = make_ptr(cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4)
     route_cutlass_dtype = cutlass.Int32 if route_ids_dtype == torch.int32 else cutlass.Int64
     route_align = 4 if route_ids_dtype == torch.int32 else 8
@@ -1813,9 +1829,9 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         self.ws_a8 = True
         self.ws_wire = False
         # Merged waves (#623): ``rotation_input`` and ``output`` are Int64 tables of absolute
-        # row byte addresses. Only the shared token pass reads X and only the in-kernel
-        # finalize writes the reply, so FC1/FC2 and their scratch are the ordinary ones and
-        # every member row is bit-identical to its singleton launch.
+        # row byte addresses. Only the X loads (token pass, route prerotation or in-tile
+        # producer) and the reply stores (in-kernel finalize, or the SM120 top-k companion)
+        # use them, so every member row is bit-identical to its singleton launch.
         self.row_addresses = bool(row_addresses)
         self.broadcast_suh = bool(d.broadcast_suh)
         self.broadcast_svh = bool(broadcast_svh)
@@ -1851,10 +1867,6 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             self.ws_fc2_in_kernel_finalize = (cc == (12, 1))
         else:
             self.ws_fc2_in_kernel_finalize = bool(fc2_in_kernel_finalize)
-        if self.row_addresses and not self.ws_fc2_in_kernel_finalize:
-            raise ValueError(
-                "FitqMixedTrellisWSA8Kernel row_addresses requires the in-kernel FC2 finalize"
-            )
         if fc2_nt_group is None:
             if self.ws_fc2_in_kernel_finalize:
                 req_nt_grp = 1 if inter <= 256 else 2
@@ -1876,24 +1888,20 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         self.ws_fc2_ep_rows = 4 if fc2_ep_rows is None else int(fc2_ep_rows)
         self.ws_fc2_ep_row_bytes = tile_fc2 * 4 + 32  # +8 floats -> 0-way bank conflicts across 4 rows!
         elem_b = 8 if self.ws_accum_bits == 64 else 4
-        # Merged waves (#623): one slice's accumulators (rows x slice columns) must stay in L2
-        # beside the weight stream. A row-address program serves 2-unit waves up to its
-        # capacity, so waves above ``ws_fc2_large_rows`` run a second FC2 kernel with
-        # single-tile slices (half the accumulator bank, twice the activation passes). GB10,
-        # GLM Flash TP2 width 1024, two merged 4096-row units: FC2 14.0 -> 13.1 ms, wave
-        # 25.06 -> 24.22 ms (4/4 interleaved pairs); m5504 keeps the two-tile slices (single-tile
-        # FC2 8.1 vs 7.7 ms). Same accumulator base, exponents and INT32 sums: identical bits.
-        self.ws_fc2_large_rows = 0
-        if (
-            self.row_addresses
-            and fc2_nt_group is None
-            and fc2_ring_slots is None
-            and self.ws_fc2_ring_slots == 1
-            and self.ws_fc2_slice_nt == 2
-        ):
+        # Merged waves (#623). FC2 is row-linear, not weight-stream bound, and one slice's
+        # accumulators (rows x slice columns) must stay in L2 beside the weight stream. So a
+        # wave above ``ws_fc2_split_rows`` runs FC2 as two token-range passes that reuse one
+        # accumulator bank, as two singleton launches would, while FC1 keeps its single merged
+        # weight pass. GB10, two merged 4096-row units: GLM Flash TP2 FC2 13.6 -> 11.0 ms, wave
+        # 24.7 -> 22.2 ms; H2048/I1536/E64 wave 9.4 -> 7.8 ms. Two 2752-row units keep one pass
+        # (FC2 7.6 vs 8.2 ms split). Integer sums: the same bits either way.
+        self._ws_fc2_tok_base = None
+        self.ws_fc2_split = bool(self.row_addresses and self.ws_fc2_in_kernel_finalize)
+        self.ws_fc2_split_rows = 0
+        if self.ws_fc2_split and self.ws_fc2_ring_slots == 1:
             rows = _FC2_L2_ACCUM_BYTES // (self.ws_fc2_slice_halves * 128 * elem_b)
             if rows < int(d.size_m):
-                self.ws_fc2_large_rows = int(rows)
+                self.ws_fc2_split_rows = int(rows)
         accum_bytes = (
             self.ws_fc2_ring_slots
             * int(d.size_m)
@@ -2015,10 +2023,6 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             want_a=(4, 3, 2) if self.ws_fc2_ep_rows == 2 else (3, 2),
         )
 
-        # Timing probes only (wrong numerics), B12X_WS_A8_EXP: fc2_noepi (no FC2 epilogue),
-        # fc2_noatom (no accumulator adds), fc2_noload (no per-row weight/exponent loads).
-        self.ws_exp = frozenset(filter(None, os.environ.get("B12X_WS_A8_EXP", "").split(",")))
-
         self._ws_set_phase(True)
         self.blocks_per_sm = 1
         max_smem = max(self._layout_fc1["smem_bytes"], self._layout_fc2["smem_bytes"])
@@ -2055,16 +2059,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             self._layout_fc2["bc_stages"],
         ) + (("shared_fc1_rotation",) if self.ws_shared_rot else ()) + (
             ("row_addresses",) if self.row_addresses else ()
-        ) + ((("exp",) + tuple(sorted(self.ws_exp)),) if self.ws_exp else ()) + (
-            (("fc2_large_rows", self.ws_fc2_large_rows),) if self.ws_fc2_large_rows else ()
         )
-
-    def _ws_set_fc2_slices(self, slice_nt: int):
-        """Trace-time FC2 slice geometry (set before an FC2 kernel is traced); one ring slot."""
-        tile_fc2 = self.ws_tiles[1]
-        self.ws_fc2_slice_nt = int(slice_nt)
-        self.ws_fc2_n_slices = (int(self.hidden_size) // tile_fc2) // int(slice_nt)
-        self.ws_fc2_slice_halves = int(slice_nt) * (tile_fc2 // 128)
 
     def _ws_set_phase(self, is_fc1: bool):
         tile_n = self.ws_tiles[0] if is_fc1 else self.ws_tiles[1]
@@ -2155,6 +2150,16 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         down_svh_ptr: cute.Pointer,
         output_ptr: cute.Pointer,
         accum_shift: cutlass.Int32,
+        fc2_routes_ptr: cute.Pointer,
+        fc2_blocks_ptr: cute.Pointer,
+        fc2_count_ptr: cute.Pointer,
+        fc2_rows: cutlass.Int32,
+        tail_routes_ptr: cute.Pointer,
+        tail_blocks_ptr: cute.Pointer,
+        tail_count_ptr: cute.Pointer,
+        tail_activated_ptr: cute.Pointer,
+        tail_topk_weights_ptr: cute.Pointer,
+        tail_output_ptr: cute.Pointer,
     ):
         tier0_experts = Int64(tier0_num_experts)
         tier1_experts = Int64(tier1_num_experts)
@@ -2278,90 +2283,36 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         )
 
         self._ws_set_phase(False)
-        if cutlass.const_expr(self.ws_fc2_large_rows > 0):
-            if active_m > Int32(self.ws_fc2_large_rows):
-                self._ws_set_fc2_slices(1)
-                self.ws_fc2_a8_large_kernel(
-                    activated,
-                    t0_w2,
-                    t1_w2,
-                    t0_w2_global,
-                    t1_w2_global,
-                    output_out,
-                    down_svh,
-                    topk_weights,
-                    packed_route_indices,
-                    block_expert_ids,
-                    packed_route_count,
-                    descriptor_map,
-                    tier0_num_experts,
-                    tier1_num_experts,
-                    tier0_fc2_experts,
-                    tier1_fc2_experts,
-                    active_m,
-                    workspace,
-                    accum_shift,
-                ).launch(
-                    grid=(grid_x, 1, 1),
-                    block=[self.ws_threads, 1, 1],
-                    min_blocks_per_mp=1,
-                    stream=stream,
-                )
-                self._ws_set_fc2_slices(2)
-            else:
-                self.ws_fc2_a8_kernel(
-                    activated,
-                    t0_w2,
-                    t1_w2,
-                    t0_w2_global,
-                    t1_w2_global,
-                    output_out,
-                    down_svh,
-                    topk_weights,
-                    packed_route_indices,
-                    block_expert_ids,
-                    packed_route_count,
-                    descriptor_map,
-                    tier0_num_experts,
-                    tier1_num_experts,
-                    tier0_fc2_experts,
-                    tier1_fc2_experts,
-                    active_m,
-                    workspace,
-                    accum_shift,
-                ).launch(
-                    grid=(grid_x, 1, 1),
-                    block=[self.ws_threads, 1, 1],
-                    min_blocks_per_mp=1,
-                    stream=stream,
-                )
-        else:
-            self.ws_fc2_a8_kernel(
-                activated,
-                t0_w2,
-                t1_w2,
-                t0_w2_global,
-                t1_w2_global,
-                output_out,
-                down_svh,
-                topk_weights,
-                packed_route_indices,
-                block_expert_ids,
-                packed_route_count,
-                descriptor_map,
-                tier0_num_experts,
-                tier1_num_experts,
-                tier0_fc2_experts,
-                tier1_fc2_experts,
-                active_m,
-                workspace,
-                accum_shift,
-            ).launch(
-                grid=(grid_x, 1, 1),
-                block=[self.ws_threads, 1, 1],
-                min_blocks_per_mp=1,
-                stream=stream,
-            )
+        fc2_routes = packed_route_indices
+        fc2_blocks = block_expert_ids
+        fc2_count = packed_route_count
+        fc2_m = active_m
+        if cutlass.const_expr(self.ws_fc2_split):
+            # Merged waves (#623): the host may run FC2 as two token-range passes, each with
+            # its own expert-packed route tables (FC1 keeps the one merged pass).
+            fc2_routes = flat(fc2_routes_ptr, Int64(self.ws_m))
+            fc2_blocks = flat(fc2_blocks_ptr, Int64(1))
+            fc2_count = flat(fc2_count_ptr, Int64(1))
+            fc2_m = fc2_rows
+        fc2_weights = (t0_w2, t1_w2, t0_w2_global, t1_w2_global)
+        fc2_experts = (
+            descriptor_map, tier0_num_experts, tier1_num_experts, tier0_fc2_experts, tier1_fc2_experts,
+        )
+        self.ws_fc2_a8_kernel(
+            activated, *fc2_weights, output_out, down_svh, topk_weights,
+            fc2_routes, fc2_blocks, fc2_count, *fc2_experts, fc2_m, workspace, accum_shift,
+        ).launch(grid=(grid_x, 1, 1), block=[self.ws_threads, 1, 1], min_blocks_per_mp=1, stream=stream)
+        if cutlass.const_expr(self.ws_fc2_split):
+            tail_m = active_m - fc2_rows
+            if tail_m > Int32(0):
+                self.ws_fc2_a8_tail_kernel(
+                    flat(tail_activated_ptr, Int64(16)), *fc2_weights,
+                    flat(tail_output_ptr, tail_m.to(Int64)), down_svh,
+                    flat(tail_topk_weights_ptr, tail_m.to(Int64) * Int64(self.top_k)),
+                    flat(tail_routes_ptr, Int64(self.ws_m)), flat(tail_blocks_ptr, Int64(1)),
+                    flat(tail_count_ptr, Int64(1)), *fc2_experts, tail_m, workspace, accum_shift,
+                    fc2_rows,
+                ).launch(grid=(grid_x, 1, 1), block=[self.ws_threads, 1, 1], min_blocks_per_mp=1, stream=stream)
         self.ws_smem_bytes = self._ws_max_smem_bytes
         self.shared_words = self._ws_max_shared_words
 
@@ -2467,9 +2418,10 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             blk_col = Int64(kb) * Int64(128) + part_col
             xb = []
             for i in cutlass.range_constexpr(4):
-                x0, x1, x2, x3 = ld_global_nc_v4_u32(
-                    x_base + (Int64(tok) * h_i64 + blk_col) * Int64(2) + Int64(16 * i)
-                )
+                src = x_base + (Int64(tok) * h_i64 + blk_col) * Int64(2) + Int64(16 * i)
+                if cutlass.const_expr(self.row_addresses):
+                    src = x_input[Int64(tok)] + blk_col * Int64(2) + Int64(16 * i)
+                x0, x1, x2, x3 = ld_global_nc_v4_u32(src)
                 xb.extend((x0, x1, x2, x3))
             mb = _b32_and(xb[0], Uint32(_A8_H2_ABS_MASK))
             for i in cutlass.range_constexpr(1, 16):
@@ -2616,9 +2568,10 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             blk_col = Int64(kb) * Int64(128) + part_col
             xb = []
             for i in cutlass.range_constexpr(4):
-                x0, x1, x2, x3 = ld_global_nc_v4_u32(
-                    x_base + (Int64(tok) * h_i64 + blk_col) * Int64(2) + Int64(16 * i)
-                )
+                src = x_base + (Int64(tok) * h_i64 + blk_col) * Int64(2) + Int64(16 * i)
+                if cutlass.const_expr(self.row_addresses):
+                    src = x_input[Int64(tok)] + blk_col * Int64(2) + Int64(16 * i)
+                x0, x1, x2, x3 = ld_global_nc_v4_u32(src)
                 xb.extend((x0, x1, x2, x3))
             mb = _b32_and(xb[0], Uint32(_A8_H2_ABS_MASK))
             for i in cutlass.range_constexpr(1, 16):
@@ -2786,7 +2739,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         )
 
     @cute.kernel
-    def ws_fc2_a8_large_kernel(
+    def ws_fc2_a8_tail_kernel(
         self,
         a_src: cute.Tensor,
         t0_w: cute.Tensor,
@@ -2807,8 +2760,11 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         active_m: Int32,
         workspace: cute.Tensor,
         accum_shift: Int32,
+        tok_base: Int32,
     ):
-        """``ws_fc2_a8_kernel`` traced with single-tile slices (waves above ``ws_fc2_large_rows``)."""
+        """``ws_fc2_a8_kernel`` over the token range that starts at ``tok_base``: every table is
+        the range's own (local rows) except the per-token exponents, read at ``tok_base + row``."""
+        self._ws_fc2_tok_base = tok_base
         self._ws_gemm_a8(
             False,
             a_src,
@@ -2837,6 +2793,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             workspace,
             accum_shift,
         )
+        self._ws_fc2_tok_base = None
 
     @cute.jit
     def _ws_gemm_a8(
@@ -3458,6 +3415,8 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         h_i64 = Int64(self.hidden_size)
         col0 = Int64(kblock) * Int64(128) + Int64(chunk * Int32(8))
         src0 = a_src_base + (Int64(safe_tok) * h_i64 + col0) * Int64(2)
+        if cutlass.const_expr(self.row_addresses):
+            src0 = _ld_global_s64(a_src_base + Int64(safe_tok) * Int64(8)) + col0 * Int64(2)
         row_b = raw_buf_addr + r_loc * Int32(256)
         nbytes = ok * Int32(16)
         _cp_async16_zfill(row_b + ((chunk ^ r_loc) & Int32(7)) * Int32(16), src0, nbytes)
@@ -4645,6 +4604,8 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         )
         sub_step = Int64(32 * elem_b)
         tok_exp_base = ws_base + Int64(self.ws_tok_exp_off)
+        if cutlass.const_expr(self._ws_fc2_tok_base is not None):
+            tok_exp_base = tok_exp_base + Int64(self._ws_fc2_tok_base) * Int64(4)
         wt_base = get_ptr_as_int64(topk_weights, Int64(0))
 
         fitq_sc = []
@@ -4656,7 +4617,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             fitq_sc.append((rs0 * scale, rs1 * scale))
 
         n_subs = 8 // ep_rows
-        for mb in cutlass.range_constexpr(0 if "fc2_noepi" in self.ws_exp else self.ws_mb):
+        for mb in cutlass.range_constexpr(self.ws_mb):
             for rh in cutlass.range_constexpr(2):
                 if cutlass.const_expr(mb == 0 and rh == 0) or _warp_all_i32(
                     (Int32(16 * mb + 8 * rh) < valid).to(Int32)
@@ -4708,9 +4669,6 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                 )
                                 wt = u32_as_f32(ld_global_nc_u32(wt_base + Int64(route) * Int64(4)))
                                 e_max = ld_global_nc_u32(tok_exp_base + Int64(tok) * Int64(4))
-                                if cutlass.const_expr("fc2_noload" in self.ws_exp):
-                                    wt = Float32(0.125)
-                                    e_max = Uint32(120)
                                 h0, h1, h2, h3 = _had128_quad_unscaled_branchless(
                                     u32_as_f32(u0), u32_as_f32(u1), u32_as_f32(u2), u32_as_f32(u3),
                                     sg0, sg1, sg2, sg3, sg4,
@@ -4746,18 +4704,17 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                         y2 = cutlass.select_(sv2 != Float32(0.0), y2, Float32(0.0))
                                         y3 = cutlass.select_(sv3 != Float32(0.0), y3, Float32(0.0))
                                     a_ptr = accum_slot_base + Int64(tok) * tok_stride_b
-                                    if cutlass.const_expr("fc2_noatom" in self.ws_exp):
-                                        pass
-                                    elif cutlass.const_expr(self.ws_accum_bits == 64):
+                                    if cutlass.const_expr(self.ws_accum_bits == 64):
                                         _red_add_s64(a_ptr, _f32_to_s64_rni(y0))
                                         _red_add_s64(a_ptr + sub_step, _f32_to_s64_rni(y1))
                                         _red_add_s64(a_ptr + Int64(2) * sub_step, _f32_to_s64_rni(y2))
                                         _red_add_s64(a_ptr + Int64(3) * sub_step, _f32_to_s64_rni(y3))
                                     else:
-                                        _red_add_s32(a_ptr, _f32_to_s32_rni(y0))
-                                        _red_add_s32(a_ptr + sub_step, _f32_to_s32_rni(y1))
-                                        _red_add_s32(a_ptr + Int64(2) * sub_step, _f32_to_s32_rni(y2))
-                                        _red_add_s32(a_ptr + Int64(3) * sub_step, _f32_to_s32_rni(y3))
+                                        keep_ring = self.row_addresses and self.ws_fc2_in_kernel_finalize
+                                        _red_add_s32(a_ptr, _f32_to_s32_rni(y0), retain=keep_ring)
+                                        _red_add_s32(a_ptr + sub_step, _f32_to_s32_rni(y1), retain=keep_ring)
+                                        _red_add_s32(a_ptr + Int64(2) * sub_step, _f32_to_s32_rni(y2), retain=keep_ring)
+                                        _red_add_s32(a_ptr + Int64(3) * sub_step, _f32_to_s32_rni(y3), retain=keep_ring)
 
     @cute.jit
     def _ws_help_finalize_slice_a8(
@@ -4790,6 +4747,8 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         )
         sub_step = Int64(32 * elem_b)
         tok_exp_base = ws_base + Int64(self.ws_tok_exp_off)
+        if cutlass.const_expr(self._ws_fc2_tok_base is not None):
+            tok_exp_base = tok_exp_base + Int64(self._ws_fc2_tok_base) * Int64(4)
         fin_cursor_addr = ws_base + Int64(self.WS_FIN_CURSOR_OFF) + Int64(slice_id) * Int64(4)
         fin_done_addr = ws_base + Int64(self.WS_FIN_DONE_OFF) + Int64(slice_id) * Int64(4)
         slot_epoch_addr = ws_base + Int64(self.WS_SLOT_EPOCH_OFF) + Int64(slot) * Int64(4)
@@ -4999,6 +4958,8 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         slot_epoch_base = ws_base + Int64(self.WS_SLOT_EPOCH_OFF)
         slot_ready_base = ws_base + Int64(self.WS_SLOT_READY_OFF)
         tok_exp_base = ws_base + Int64(self.ws_tok_exp_off)
+        if cutlass.const_expr(self._ws_fc2_tok_base is not None):
+            tok_exp_base = tok_exp_base + Int64(self._ws_fc2_tok_base) * Int64(4)
         cons_done_addr = ws_base + Int64(8)
         expected_slice_tiles = valid_rbs * Int32(self.ws_fc2_slice_nt)
         step = Int32(0)

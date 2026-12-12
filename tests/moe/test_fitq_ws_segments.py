@@ -41,7 +41,7 @@ EXPERTS, TOP_K, BLOCK = 4, 2, 64
 
 
 def _launch(props, *, capacity, hidden, intermediate, tile, activations, row_addresses, shared,
-            in_kernel_finalize_cc=True):
+            mode="shared"):
     slots = max_packed_route_slots(capacity * TOP_K, BLOCK, EXPERTS)
     options = dict(
         size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
@@ -55,7 +55,13 @@ def _launch(props, *, capacity, hidden, intermediate, tile, activations, row_add
     if activations == "a8":
         options.update(a8_schedule="fused")
         if shared:
-            options.update(broadcast_suh=True, ws_shared_fc1_rotation=True)
+            # The four fused A8 FC1 rotation modes; "shared" is the MC-FITQ shipping one.
+            options.update({
+                "shared": dict(broadcast_suh=True, ws_shared_fc1_rotation=True),
+                "bcast": dict(broadcast_suh=True, ws_prerotate=True),
+                "prerot": dict(ws_prerotate=True),
+                "intile": dict(ws_prerotate=False),
+            }[mode])
     else:
         options.update(ws_prerotate=False)
     return compile_mixed_trellis(**options)
@@ -118,8 +124,12 @@ def _check_replies(members, order, hidden, label):
         ("a8", (512, 512, (64, 256, 64, 256)), 256, 512, (256, 201, 77, 1)),
         ("a8", (512, 256, (64, 128, 64, 256)), 192, 384, (192, 130, 64)),
         ("a8", (1024, 512, (64, 256, 64, 256)), 344, 8192, (344, 344, 311, 40)),
-        # Above fitq_ws_a8_fc2_large_rows (6144): the single-tile-slice FC2 kernel.
+        # Above fitq_ws_a8_fc2_split_rows (6144): FC2 runs as two token-range passes.
         ("a8", (512, 512, (64, 256, 64, 256)), 3200, 8192, (3200, 3072, 1100)),
+        ("a8:bcast", (512, 512, (64, 256, 64, 256)), 256, 512, (256, 201, 77, 1)),
+        ("a8:prerot", (512, 256, (64, 128, 64, 256)), 192, 384, (192, 130, 64)),
+        ("a8:intile", (512, 512, (64, 256, 64, 256)), 256, 512, (256, 201, 77, 1)),
+        ("a8:intile", (512, 512, (64, 256, 64, 256)), 3200, 8192, (3200, 3072, 1100)),
         ("a16", (512, 512, (64, 256, 64, 256)), 256, 512, (256, 201, 77, 1)),
         ("a16", (512, 256, (64, 128, 64, 128)), 192, 8192, (192, 130, 64)),
     ],
@@ -127,29 +137,34 @@ def _check_replies(members, order, hidden, label):
 def test_fitq_merged_wave_members_match_singletons(activations, shape, single_capacity, maximum, lengths):
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
+    activations, _, mode = activations.partition(":")
+    mode = mode or "shared"
     a8 = activations == "a8"
-    if a8 and (props.major, props.minor) != (12, 1):
-        pytest.skip("FITQ A8 merged waves need the SM121 in-kernel finalize")
+    sm121 = (props.major, props.minor) == (12, 1)
     hidden, intermediate, tile = shape
     tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
         hidden, intermediate, tile, "silu", device, seed=623_000 + hidden + intermediate + int(a8))
     sms = int(props.multi_processor_count)
-    if a8:
+    a16_rotations = rotations
+    if a8 and mode in ("shared", "bcast"):
         # MC-FITQ checkpoints rotate every expert's gate and up input with one SUH.
         suh = rotations.gate_suh[:1].contiguous()
         rotations = MixedTrellisRotations(intermediate=rotations.intermediate, gate_suh=suh, up_suh=suh,
                                           down_svh=rotations.down_svh)
+        a16_rotations = replace(rotations, gate_suh=suh.expand(EXPERTS, hidden).contiguous(),
+                                up_suh=suh.expand(EXPERTS, hidden).contiguous())
     single = _launch(props, capacity=single_capacity, hidden=hidden, intermediate=intermediate, tile=tile,
-                     activations=activations, row_addresses=False, shared=True)
+                     activations=activations, row_addresses=False, shared=True, mode=mode)
     merged = _launch(props, capacity=maximum, hidden=hidden, intermediate=intermediate, tile=tile,
-                     activations=activations, row_addresses=True, shared=True)
+                     activations=activations, row_addresses=True, shared=True, mode=mode)
     assert merged.row_addresses and not single.row_addresses
     assert merged.trellis_codebook == "fitq" and merged.activations == activations
     if a8:
-        assert merged.fitq_ws_a8_fc2_large_rows == (6144 if maximum == 8192 else 0)
-        assert single.fitq_ws_a8_fc2_large_rows == 0
-        assert merged.fitq_ws_a8_fused_reduce and merged.fitq_ws_a8_shared_rotation
-        assert merged.fitq_ws_a8_in_kernel_finalize
+        assert merged.fitq_ws_a8_fc2_split_rows == (6144 if maximum == 8192 and sm121 else 0)
+        assert single.fitq_ws_a8_fc2_split_rows == 0
+        assert merged.fitq_ws_a8_fused_reduce
+        assert merged.fitq_ws_a8_shared_rotation == (mode == "shared")
+        assert merged.fitq_ws_a8_in_kernel_finalize == sm121
         assert merged.fitq_ws_a8_abi_version == single.fitq_ws_a8_abi_version
     bind = lambda launch: bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch,
                                              gate_experts=(2, 2), up_experts=(2, 2))
@@ -160,9 +175,7 @@ def test_fitq_merged_wave_members_match_singletons(activations, shape, single_ca
     if a8:
         a16_single = _launch(props, capacity=single_capacity, hidden=hidden, intermediate=intermediate,
                              tile=tile, activations="a16", row_addresses=False, shared=False)
-        per_expert = replace(rotations, gate_suh=rotations.gate_suh.expand(EXPERTS, hidden).contiguous(),
-                             up_suh=rotations.up_suh.expand(EXPERTS, hidden).contiguous())
-        a16_bind = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, per_expert, a16_single,
+        a16_bind = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, a16_rotations, a16_single,
                                       gate_experts=(2, 2), up_experts=(2, 2))
         a16_buf = make_mixed_trellis_buffers(a16_single, device=device, sms=sms)
     for m in members:
@@ -193,13 +206,15 @@ def test_fitq_merged_wave_members_match_singletons(activations, shape, single_ca
                 m["reply"].fill_(GUARD)
             x_addr, y_addr, ids, weights = _merged_tables(members, order, hidden, device)
             rows = int(x_addr.numel())
-            if a8:
+            if a8 and cases % 2:
+                # Capacity-sized arena.
                 live = make_mixed_trellis_buffers(merged, device=device, sms=sms)
                 assert live.output.dtype == torch.int64 and tuple(live.output.shape) == (maximum,)
             else:
                 live = make_mixed_trellis_segment_buffers(merged, rows=rows, device=device, sms=sms)
-                live.fc1.fill_(float("nan"))
-                live.fc2.fill_(float("nan"))
+                if not a8:
+                    live.fc1.fill_(float("nan"))
+                    live.fc2.fill_(float("nan"))
             live.activated.fill_(float("nan"))
             live = replace(live, output=y_addr)
             # Route-pack buckets depend on live rows; warm outside the resolution guard.
@@ -208,6 +223,11 @@ def test_fitq_merged_wave_members_match_singletons(activations, shape, single_ca
                 packed_route_indices=live.packed_route_indices, block_expert_ids=live.block_expert_ids,
                 packed_route_count=live.packed_route_count, expert_offsets=live.expert_offsets,
                 expert_counts=live.expert_counts)
+            if a8 and rows > merged.fitq_ws_a8_fc2_split_rows > 0:
+                # Each FC2 token range packs its own routes: warm both buckets too.
+                first = ((rows + 1) // 2 + 1) & ~1
+                for part in (ids[:first], ids[first:]):
+                    pack_topk_routes_by_expert(part, BLOCK, EXPERTS, expert_map=mapping)
             with kernel_resolution_guard("FITQ merged wave"):
                 run_bound_mixed_trellis(x_addr, weights, ids, b_merged, live)
             torch.cuda.synchronize(device)
@@ -235,9 +255,7 @@ def test_fitq_a8_row_addresses_refusals():
                 force_tile_config=(64, 256, 64, 256), tier0_bits=4, tier1_bits=6,
                 trellis_codebook="fitq", moe_block_size=64, warp_specialized=True,
                 activations="a8", row_addresses=True, full_rotation_output_dtype="bf16")
-    with pytest.raises(ValueError, match="ws_shared_fc1_rotation"):
-        compile_mixed_trellis(**base)
-    with pytest.raises(ValueError, match="ws_shared_fc1_rotation|retrofit"):
+    with pytest.raises(ValueError, match="row addresses require"):
         compile_mixed_trellis(**base, broadcast_suh=True, ws_shared_fc1_rotation=True, a8_schedule="retrofit")
     with pytest.raises(ValueError, match="1..8192"):
         compile_mixed_trellis(**{**base, "size_m": 8193}, broadcast_suh=True, ws_shared_fc1_rotation=True)
@@ -247,10 +265,8 @@ def test_fitq_a8_row_addresses_static_eligibility():
     from b12x.moe._shared.kernels.w4a16.fitq_ws_a8 import fitq_ws_a8_fused_eligibility
 
     common = dict(trellis_codebook="fitq", activations="a8", warp_specialized=True, hidden_size=4096,
-                  intermediate_size=1024, fc1_tile_n=256, fc2_tile_n=256, capability=(12, 1),
-                  row_addresses=True)
-    ok, reason = fitq_ws_a8_fused_eligibility(**common)
-    assert not ok and "shared_fc1_rotation" in reason
-    ok, reason = fitq_ws_a8_fused_eligibility(**common, broadcast_suh=True, shared_fc1_rotation=True)
-    assert ok, reason
-
+                  intermediate_size=1024, fc1_tile_n=256, fc2_tile_n=256, row_addresses=True)
+    for capability in ((12, 1), (12, 0)):
+        for rotation in (dict(), dict(broadcast_suh=True), dict(broadcast_suh=True, shared_fc1_rotation=True)):
+            ok, reason = fitq_ws_a8_fused_eligibility(**common, capability=capability, **rotation)
+            assert ok, reason
