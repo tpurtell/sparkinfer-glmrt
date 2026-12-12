@@ -1159,3 +1159,55 @@ def test_fitq_sm120_large_prefill_tail_and_replay(bits):
             assert torch.cuda.memory_stats()["allocated_bytes.all.allocated"] == before
             assert torch.equal(buffers.output[:rows], mutated)
             x.neg_()
+
+
+def test_fitq_sm120_k4_a8_shared_suh_dynamic_claims_are_bitwise_static():
+    """Shared-SUH K4 A8 claims tiles dynamically at long capacities with the static bits.
+
+    The FC2 reduction is exact fixed point, so neither the claim order nor
+    the capacity changes the result: compare the explicit static and dynamic
+    kernels at 512 rows, and the long-capacity default against both.
+    """
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("SM120 prefill policy")
+    props = torch.cuda.get_device_properties(device)
+    hidden, inter, topk, experts = 2048, 1536, 4, 4
+    tile = (64, 256, 64, 256)
+    tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
+        hidden, inter, tile, "silu", device, seed=697_101)
+    suh = rotations.gate_suh[:1].contiguous()
+    rotations = replace(rotations, gate_suh=suh, up_suh=suh)
+    reference_rotations = replace(rotations, gate_suh=suh.expand(experts, -1), up_suh=suh.expand(experts, -1))
+    gen = torch.Generator().manual_seed(697_102)
+    rows = 512
+    x = (torch.randn(rows, hidden, generator=gen) * 0.05).to(device=device, dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(experts, generator=gen) for _ in range(rows)]).to(device, torch.int32)
+    weights = torch.softmax(torch.randn(rows, topk, generator=gen), dim=-1).to(device)
+
+    def build(capacity, **extra):
+        packed = max_packed_route_slots(capacity * topk, 64, experts)
+        launch = compile_mixed_trellis(
+            size_m=capacity, hidden_size=hidden, intermediate_size=inter, top_k=topk,
+            tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts,
+            max_m_blocks=(packed + 63) // 64, sms=props.multi_processor_count,
+            max_shared_mem=props.shared_memory_per_block_optin, force_tile_config=tile,
+            tier0_bits=4, tier1_bits=6, trellis_codebook="fitq", moe_block_size=64,
+            rotation_input_dtype="bf16", full_rotation_output_dtype="bf16", broadcast_suh=True,
+            warp_specialized=True, activations="a8", **extra)
+        binding = bind_mixed_trellis(*tiers, mapping, descriptor, rotations, launch,
+                                     gate_experts=(2, 2), up_experts=(2, 2))
+        buffers = make_mixed_trellis_buffers(launch, device=device, sms=props.multi_processor_count)
+        return lambda m: run_bound_mixed_trellis(x[:m], weights[:m], ids[:m], binding, buffers).clone()
+
+    static = build(rows, ws_dynamic_tiles=False)
+    arms = {"dynamic": build(rows, ws_dynamic_tiles=True), "long default": build(4096)}
+    for m in (17, 131, rows):
+        want = static(m)
+        expected = reference_fitq_routed_moe(
+            x[:m], ids[:m], weights[:m], gate, up, down, reference_rotations,
+            activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=64).float()
+        assert (want.float() - expected).norm() / expected.norm() < 0.025
+        for name, run in arms.items():
+            assert_bitwise_equal(run(m), want, f"shared-SUH K4 A8 {name} rows={m}")
+            assert_bitwise_equal(run(m), want, f"shared-SUH K4 A8 {name} repeat rows={m}")
