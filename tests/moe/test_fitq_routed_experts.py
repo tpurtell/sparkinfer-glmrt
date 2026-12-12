@@ -947,23 +947,29 @@ def test_fitq_ws_a8_certified_zero_overflow_adversarial_and_s64():
 
 
 
-@pytest.mark.parametrize("mode,reply", [("a16", "bf16"), ("shared", "bf16"), ("tile", "fp32"),
-                                        ("route", "bf16"), ("broadcast", "bf16")])
-def test_fitq_segments_boundary_and_replay(mode, reply):
+@pytest.mark.parametrize("mode,reply,hidden", [
+    ("a16", "bf16", 256), ("shared", "bf16", 256), ("tile", "fp32", 256),
+    ("route", "bf16", 256), ("broadcast", "bf16", 256),
+    ("shared", "bf16", 1024),
+])
+def test_fitq_segments_boundary_and_replay(mode, reply, hidden):
     """A merged launch must reproduce two independent members, including high pool offsets."""
     from b12x._lib.runtime_control import kernel_resolution_guard
     from b12x.moe._shared.kernels.w4a16.mixed_trellis import make_mixed_trellis_segment_buffers
 
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
-    hidden, tile, capacity = 256, (64, 128, 64, 128), 256
+    capacity = 256
+    intermediate = 512 if hidden == 1024 else 256
+    tile = (64, 256, 64, 256) if hidden == 1024 else _BASE["force_tile_config"]
     tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
-        hidden, hidden, tile, "silu", device, seed=623_000)
+        hidden, intermediate, tile, "silu", device, seed=623_000)
     broadcast = mode in ("shared", "broadcast")
     if broadcast:
         g = rotations.gate_suh[:1]
         rotations = replace(rotations, gate_suh=g, up_suh=g if mode == "shared" else rotations.up_suh[:1])
-    args = dict(_BASE, size_m=capacity, hidden_size=hidden, max_m_blocks=16, sms=props.multi_processor_count,
+    args = dict(_BASE, size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
+                force_tile_config=tile, max_m_blocks=16, sms=props.multi_processor_count,
                 max_shared_mem=props.shared_memory_per_block_optin, full_rotation_output_dtype=reply,
                 rotation_input_dtype="bf16", warp_specialized=True, ws_dynamic_tiles=True,
                 activations="a16" if mode == "a16" else "a8", ws_prerotate=mode in ("route", "shared", "broadcast"),
@@ -994,6 +1000,14 @@ def test_fitq_segments_boundary_and_replay(mode, reply):
         tables = addresses(sources)
         buf.output.copy_(addresses([t[1:-1] for t in replies]))
         ids = torch.rand((m, 4), generator=rng, device=device).topk(2).indices.int()
+        if hidden == 1024 and m == 79:
+            # Two 65-row experts plus two 14-row experts exhaust all six
+            # possible packed blocks. Four of the blocks are partial.
+            ids[:65] = torch.tensor([0, 1], device=device)
+            ids[65:] = torch.tensor([2, 3], device=device)
+            if merged.fitq_ws_a8_packed_act:
+                assert buf.activated.shape[0] == 6 * 64
+                assert merged.fitq_ws_a8_tok_exp_off == 1536 + capacity * 256 * 4
         wts = torch.randn((m, 2), generator=rng, device=device).softmax(-1)
         for src in sources:
             src.normal_(std=0.05, generator=rng)
@@ -1021,6 +1035,8 @@ def test_fitq_segments_boundary_and_replay(mode, reply):
                                                     swiglu_limit=None, output_dtype=dtype, tile_k=tile[0])
                 assert_bitwise_equal(expected, oracle)
             before = torch.cuda.memory_stats()["allocated_bytes.all.allocated"]
+            # Padded lanes in a bulk transfer may contain arbitrary old data.
+            buf.activated.fill_(float("nan"))
             with kernel_resolution_guard("FITQ segment replay"):
                 graph.replay()
                 torch.cuda.synchronize()

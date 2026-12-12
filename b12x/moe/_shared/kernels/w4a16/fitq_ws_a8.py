@@ -1827,7 +1827,9 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         self.ws_dynamic = bool(dynamic_tiles)
         self.ws_bidir_claim = bool(self.ws_dynamic)
         self.ws_stream_store = False
-        self.ws_claim_state_words = 0
+        # Store (tile, combined expert, gate tier/id, up tier/id) for
+        # indirect launches. Other launches only need the tile number.
+        self.ws_claim_words = 6 if self.row_addresses else 1
         self.ws_rot_ctas_per_sm = int(self.WS_ROT_CTAS_PER_SM)
 
         self.ws_target_cc = cc
@@ -1854,7 +1856,16 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             self.ws_fc2_in_kernel_finalize = (cc == (12, 1))
         else:
             self.ws_fc2_in_kernel_finalize = bool(fc2_in_kernel_finalize)
-        if fc2_nt_group is None:
+        # Reserve one 8 MiB bank for a full 8192 x 256 x int32 segment.
+        # Choose once from geometry, never from a replay's live token count.
+        self.ws_packed_act = (
+            self.row_addresses and self.ws_fc2_in_kernel_finalize and self.ws_dynamic
+            and inter > 256
+            and fc2_nt_group is None and fc2_ring_slots is None
+        )
+        if self.ws_packed_act:
+            req_nt_grp = 1
+        elif fc2_nt_group is None:
             if self.ws_fc2_in_kernel_finalize:
                 req_nt_grp = 1 if inter <= 256 else 2
             else:
@@ -1871,7 +1882,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             self.ws_fc2_ring_slots = self.ws_fc2_n_slices
         else:
             req_ring = (2 if req_nt_grp == 1 else 1) if fc2_ring_slots is None else int(fc2_ring_slots)
-            self.ws_fc2_ring_slots = max(1, min(self.ws_fc2_n_slices, req_ring))
+            self.ws_fc2_ring_slots = 1 if self.ws_packed_act else max(1, min(self.ws_fc2_n_slices, req_ring))
         self.ws_fc2_ep_rows = 4 if fc2_ep_rows is None else int(fc2_ep_rows)
         self.ws_fc2_ep_row_bytes = tile_fc2 * 4 + 32  # +8 floats -> 0-way bank conflicts across 4 rows!
         elem_b = 8 if self.ws_accum_bits == 64 else 4
@@ -1911,7 +1922,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                 + raw_ring_bytes
                 + fc2_meta_bytes
                 + _TILE_STAGES * (self.ws_tile_slot + 2 * _BARRIER_BYTES)
-                + 4 * (_CLAIM_SLOTS + self.ws_claim_state_words)
+                + 4 * _CLAIM_SLOTS * self.ws_claim_words
                 + 16  # ws_cons_flag_off (flag0, flag1, immutable valid_rbs, pad)
             )
             budget = int(max_shared_mem) - 1024 - fixed
@@ -1946,7 +1957,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             bar_t_full = bar_bc_empty + chosen_bc * _BARRIER_BYTES
             bar_t_empty = bar_t_full + _TILE_STAGES * _BARRIER_BYTES
             claim_off = bar_t_empty + _TILE_STAGES * _BARRIER_BYTES
-            cons_flag_off = claim_off + 4 * (_CLAIM_SLOTS + self.ws_claim_state_words)
+            cons_flag_off = claim_off + 4 * _CLAIM_SLOTS * self.ws_claim_words
             smem_bytes = cons_flag_off + 16
             # Every data region (rings, raw ring, gate/FC2 staging, tile headers) precedes the
             # mbarriers and the claim slots and consumer flags follow them (CuteAFD #589).
@@ -2030,7 +2041,9 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             self._layout_fc1["bc_stages"],
             self._layout_fc2["a_stages"],
             self._layout_fc2["bc_stages"],
-        ) + (("shared_fc1_rotation",) if self.ws_shared_rot else ()) + (("row_addresses",) if self.row_addresses else ())
+        ) + (("shared_fc1_rotation",) if self.ws_shared_rot else ()) + (
+            ("row_addresses", self.ws_packed_act, self.ws_claim_words) if self.row_addresses else ()
+        )
 
     def _ws_set_phase(self, is_fc1: bool):
         tile_n = self.ws_tiles[0] if is_fc1 else self.ws_tiles[1]
@@ -2743,8 +2756,9 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         base = shared_ptr_to_u32(storage.words.data_ptr())
 
         if tid == Int32(0):
+            a_arrivals = 1 if (not is_fc1 and self.ws_packed_act) else _PRODUCER_THREADS
             for s in cutlass.range_constexpr(self.ws_a_stages):
-                _mbar_init(base + Int32(self.ws_bar_a_full + 8 * s), Int32(_PRODUCER_THREADS))
+                _mbar_init(base + Int32(self.ws_bar_a_full + 8 * s), Int32(a_arrivals))
                 _mbar_init(
                     base + Int32(self.ws_bar_a_empty + 8 * s), Int32(self.ws_consumer_threads)
                 )
@@ -2945,7 +2959,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         ut = Int32(-1)
         ul = Int32(0)
         if cutlass.const_expr(self.ws_dynamic):
-            slot = claim_base + (j % Int32(_CLAIM_SLOTS)) * Int32(4)
+            slot = claim_base + (j % Int32(_CLAIM_SLOTS)) * Int32(4 * self.ws_claim_words)
             if j >= nclaimed:
                 if ptid == Int32(0):
                     c = total_tiles
@@ -2980,6 +2994,15 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                             ok = (cgt >= Int32(0) and cut >= Int32(0)).to(Int32)
                             if ok != Int32(0):
                                 c = c_tile
+                                if cutlass.const_expr(self.row_addresses):
+                                    # The A, B and tile-header cursors need the same
+                                    # expert. Publish the already-validated descriptor.
+                                    st_shared_i32(slot + Int32(4), _cb)
+                                    st_shared_i32(slot + Int32(8), cgt)
+                                    st_shared_i32(slot + Int32(12), _cgl)
+                                    if cutlass.const_expr(is_fc1):
+                                        st_shared_i32(slot + Int32(16), cut)
+                                        st_shared_i32(slot + Int32(20), _cul)
                                 found = Int32(1)
                             else:
                                 raw_k = _atom_add_relaxed_gpu(counter_addr, Int32(1))
@@ -2989,7 +3012,19 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             t = ld_shared_i32_relaxed(slot)
             j += Int32(1)
             if t < total_tiles:
-                rb, nt, combined, gt, gl, ut, ul = self._ws_tile_meta(is_fc1, t, *meta)
+                if cutlass.const_expr(self.row_addresses):
+                    rb = t // n_tiles
+                    nt = t - rb * n_tiles
+                    combined = ld_shared_i32_relaxed(slot + Int32(4))
+                    gt = ld_shared_i32_relaxed(slot + Int32(8))
+                    gl = ld_shared_i32_relaxed(slot + Int32(12))
+                    if cutlass.const_expr(is_fc1):
+                        ut = ld_shared_i32_relaxed(slot + Int32(16))
+                        ul = ld_shared_i32_relaxed(slot + Int32(20))
+                    else:
+                        ut, ul = gt, gl
+                else:
+                    rb, nt, combined, gt, gl, ut, ul = self._ws_tile_meta(is_fc1, t, *meta)
         else:
             found = Int32(0)
             while found == Int32(0):
@@ -3216,6 +3251,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         a_meta_src: cute.Tensor,
         rows: cute.Tensor,
         avalid: Int32,
+        rb: Int32,
         base: Int32,
         slot: Int32,
         kblock: Int32,
@@ -3224,6 +3260,34 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         bar: Int32,
     ):
         a_dst = base + Int32(self.ws_a_off) + slot * Int32(self.ws_a_slot)
+        if cutlass.const_expr(not is_fc1 and self.ws_packed_act):
+            # FC1 emitted one complete A-stage image per route block and
+            # K128 group, including the float2 metadata following the INT8s.
+            if ptid == Int32(0):
+                unit = Int64(rb) * Int64(k_size // 128) + Int64(kblock)
+                src = get_ptr_as_int64(a_src, Int64(0)) + unit * Int64(self.ws_a_slot)
+                _mbar_arrive_expect_tx(bar, Int32(self.ws_a_slot))
+                cp_async_bulk_g2s_mbar(a_dst, src, Int32(self.ws_a_slot), bar)
+        else:
+            self._ws_gather_a_int8(
+                is_fc1, k_size, a_src, a_meta_src, rows, avalid, a_dst, kblock, proj, ptid, bar
+            )
+
+    @cute.jit
+    def _ws_gather_a_int8(
+        self,
+        is_fc1: cutlass.Constexpr,
+        k_size: cutlass.Constexpr,
+        a_src: cute.Tensor,
+        a_meta_src: cute.Tensor,
+        rows: cute.Tensor,
+        avalid: Int32,
+        a_dst: Int32,
+        kblock: Int32,
+        proj: Int32,
+        ptid: Int32,
+        bar: Int32,
+    ):
         c = ptid & Int32(7)
         src_base = get_ptr_as_int64(a_src, Int64(0))
         fc1_projs = 1 if self.ws_shared_rot else 2
@@ -3517,7 +3581,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             for i in cutlass.range_constexpr(na):
                 if at < total_tiles:
                     self._ws_issue_a_int8(
-                        is_fc1, k_size, a_src, a_meta_src, rows, avalid, base, Int32(i), ab, aproj, ptid,
+                        is_fc1, k_size, a_src, a_meta_src, rows, avalid, arb, base, Int32(i), ab, aproj, ptid,
                         base + Int32(self.ws_bar_a_full + i * _BARRIER_BYTES),
                     )
                     a_issued += Int32(1)
@@ -3632,12 +3696,16 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                             )
                             if at < total_tiles:
                                 fill = a_issued % Int32(na)
-                                _mbar_wait(
-                                    base + Int32(self.ws_bar_a_empty) + fill * Int32(_BARRIER_BYTES),
-                                    ((a_issued // Int32(na)) & Int32(1)) ^ Int32(1),
-                                )
+                                # Only the bulk-copy issuer participates in this
+                                # ring. A nonissuer could otherwise miss an entire
+                                # empty phase while the consumer advances.
+                                if cutlass.const_expr(is_fc1 or not self.ws_packed_act) or ptid == Int32(0):
+                                    _mbar_wait(
+                                        base + Int32(self.ws_bar_a_empty) + fill * Int32(_BARRIER_BYTES),
+                                        ((a_issued // Int32(na)) & Int32(1)) ^ Int32(1),
+                                    )
                                 self._ws_issue_a_int8(
-                                    is_fc1, k_size, a_src, a_meta_src, rows, avalid, base, fill, ab, aproj,
+                                    is_fc1, k_size, a_src, a_meta_src, rows, avalid, arb, base, fill, ab, aproj,
                                     ptid, base + Int32(self.ws_bar_a_full) + fill * Int32(_BARRIER_BYTES),
                                 )
                                 a_issued += Int32(1)
@@ -4275,6 +4343,10 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         topk_weights_base = get_ptr_as_int64(topk_weights, Int64(0))
         tok_exp_base = get_ptr_as_int64(workspace, Int64(0)) + Int64(self.ws_tok_exp_off)
 
+        if cutlass.const_expr(self.ws_packed_act):
+            rb = ld_shared_i32_relaxed(hdr + Int32(4))
+            unit = Int64(rb) * Int64(self.intermediate_size // 128) + Int64(act_kb)
+            act_base_ptr += unit * Int64(self.ws_a_slot)
         up_tmp = base + Int32(self.ws_fc2_meta_off)
         up_st_col = cw * Int32(32) + Int32(8) * q
         up_st_base = up_tmp + up_st_col * Int32(2)
@@ -4414,13 +4486,20 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                     ho0, ho1, ho2, ho3 = _had128_quad_unscaled_branchless(
                                         a0, a1, a2, a3, sg0, sg1, sg2, sg3, sg4
                                     )
-                                    row_base = act_base_ptr + Int64(route) * Int64(
-                                        (self.intermediate_size + self.intermediate_size // 16 + 15) & ~15
-                                    )
+                                    if cutlass.const_expr(self.ws_packed_act):
+                                        # Match the consumer's XOR swizzle in 16-byte chunks.
+                                        word = lane ^ ((r_full & Int32(7)) << Int32(2))
+                                        q_dst = act_base_ptr + Int64(r_full * Int32(128) + word * Int32(4))
+                                        meta_dst = act_base_ptr + Int64(self.ws_a_payload_bytes) + Int64(r_full) * Int64(8)
+                                    else:
+                                        row_base = act_base_ptr + Int64(route) * Int64(
+                                            (self.intermediate_size + self.intermediate_size // 16 + 15) & ~15
+                                        )
+                                        q_dst = row_base + act_col0_i64
+                                        meta_dst = row_base + act_meta_off
                                     self._quantize_and_store_a8_warp(
                                         ho0, ho1, ho2, ho3, lane, odd, src_lane,
-                                        row_base + act_col0_i64,
-                                        row_base + act_meta_off,
+                                        q_dst, meta_dst,
                                         route,
                                         topk_weights_base,
                                         tok_exp_base,
@@ -4867,6 +4946,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         slot_ready_base = ws_base + Int64(self.WS_SLOT_READY_OFF)
         tok_exp_base = ws_base + Int64(self.ws_tok_exp_off)
         cons_done_addr = ws_base + Int64(8)
+        current_slice = Int32(0)
         expected_slice_tiles = valid_rbs * Int32(self.ws_fc2_slice_nt)
         step = Int32(0)
         blk = Int32(0)
@@ -4963,11 +5043,15 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                         slice_id = nt // Int32(self.ws_fc2_slice_nt)
                         ring_slot = slice_id % Int32(self.ws_fc2_ring_slots)
                         need_epoch = slice_id // Int32(self.ws_fc2_ring_slots)
-                        if need_epoch > Int32(0):
+                        # A CTA consumes monotonically increasing slices. One acquire
+                        # on entry covers every tile until its last reduction.
+                        if need_epoch > current_slice:
                             self._ws_wait_and_help_slot_a8(
                                 n_total, ring_slot, need_epoch, tid, base, active_m, c_out, workspace,
                                 accum_shift,
                             )
+                            if cutlass.const_expr(self.ws_packed_act):
+                                current_slice = need_epoch
                     self._ws_store_fc2_direct_a8(
                         n_total, acc, tid, base, hdr, nt, valid, dscale, drs,
                         down_svh, topk_weights, workspace, accum_shift,
@@ -4987,21 +5071,26 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                     slot_ready_base + Int64(ring_slot) * Int64(4),
                                     Uint32(need_epoch + Int32(1)),
                                 )
-                            st_shared_i32(base + Int32(self.ws_cons_flag_off), is_last)
-                        if cutlass.const_expr(self.ws_n == 256):
-                            _consumer_bar_sync()
-                        else:
-                            _consumer_bar_sync_128()
-                        is_last_r = ld_shared_i32_relaxed(base + Int32(self.ws_cons_flag_off))
-                        if cutlass.const_expr(self.ws_n == 256):
-                            _consumer_bar_sync()
-                        else:
-                            _consumer_bar_sync_128()
-                        if is_last_r != Int32(0):
-                            self._ws_help_finalize_slice_a8(
-                                n_total, slice_id, ring_slot, need_epoch, tid, base, active_m,
-                                c_out, workspace, accum_shift,
-                            )
+                            # The next slice's acquire and the final drain already
+                            # help retire the bank. No cross-warp last-tile election
+                            # is needed here on the single-slot segment path.
+                            if cutlass.const_expr(not self.ws_packed_act):
+                                st_shared_i32(base + Int32(self.ws_cons_flag_off), is_last)
+                        if cutlass.const_expr(not self.ws_packed_act):
+                            if cutlass.const_expr(self.ws_n == 256):
+                                _consumer_bar_sync()
+                            else:
+                                _consumer_bar_sync_128()
+                            is_last_r = ld_shared_i32_relaxed(base + Int32(self.ws_cons_flag_off))
+                            if cutlass.const_expr(self.ws_n == 256):
+                                _consumer_bar_sync()
+                            else:
+                                _consumer_bar_sync_128()
+                            if is_last_r != Int32(0):
+                                self._ws_help_finalize_slice_a8(
+                                    n_total, slice_id, ring_slot, need_epoch, tid, base, active_m,
+                                    c_out, workspace, accum_shift,
+                                )
                 _mbar_arrive(base + Int32(self.ws_bar_t_empty) + slot * Int32(_BARRIER_BYTES))
                 ti += Int32(1)
 

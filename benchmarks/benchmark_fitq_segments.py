@@ -15,7 +15,7 @@ import torch
 
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mix
-from b12x.moe._shared.kernels.w4a16.host import route_pack_capacity
+from b12x.moe._shared.kernels.w4a16.host import fitq_spark_prefill_wave_units, route_pack_capacity
 from tests.moe.test_mul1_routed_experts import assert_bitwise_equal
 from tests.moe.test_w4a16_mixed_trellis import _prepared
 
@@ -25,6 +25,7 @@ TILE = (64, 256, 64, 256)
 
 def curve(shape, precision, distribution, repeats, device):
     h, i, e, k = SHAPES[shape]
+    wave_limit = fitq_spark_prefill_wave_units(activations=precision, num_experts=e, top_k=k)
     props = torch.cuda.get_device_properties(device)
     rng = torch.Generator(device=device).manual_seed(623)
     counts = {"t4": (e, 1), "t6": (1, e), "mixed": (e // 2, e // 2)}[distribution]
@@ -100,7 +101,7 @@ def curve(shape, precision, distribution, repeats, device):
                 samples[idx].append(start.elapsed_time(stop))
         a, b = map(statistics.median, samples)
         print(json.dumps(dict(shape=shape, precision=precision, experts=distribution, rows=rows, units=units,
-                              exact=True, flat_ms=a, segment_ms=b, speedup=a / b,
+                              exact=True, flat_ms=a, segment_ms=b, speedup=a / b, wave_limit=wave_limit,
                               tok_s=1e3 * rows / b, samples_ms=samples)), flush=True)
         for graph in graphs:
             graph.reset()

@@ -683,7 +683,8 @@ def test_fitq_ws_a8_shared_rotation_scratch_contract_cpu():
 
 @pytest.mark.parametrize("prerotate,broadcast,shared", [(False, False, False), (True, False, False),
                                                         (True, True, False), (True, True, True)])
-def test_fitq_segment_arena_capacity_and_ownership(prerotate, broadcast, shared):
+@pytest.mark.parametrize("packed", [False, True])
+def test_fitq_segment_arena_capacity_and_ownership(prerotate, broadcast, shared, packed):
     """Live activation bytes, fixed route/accumulator extents, no alias of external tables."""
     dev = torch.device("cpu")
     launch = SimpleNamespace(
@@ -691,13 +692,15 @@ def test_fitq_segment_arena_capacity_and_ownership(prerotate, broadcast, shared)
         max_m_blocks=16, workspace_sms=48, blocks_per_sm=1, broadcast_suh=broadcast,
         row_addresses=True, warp_specialized=True, ws_prerotate=False,
         fitq_ws_a8_fused_reduce=True, fitq_ws_a8_shared_rotation=shared, fitq_ws_a8_prerotate=prerotate,
+        fitq_ws_a8_packed_act=packed,
         fitq_ws_a8_workspace_words=65536, fitq_ws_a8_tok_exp_off=250880,
         fitq_ws_a8_accum_bits=32, fitq_ws_a8_abi_version=7, topk_sum=SimpleNamespace(route_num_experts=4))
     binding = SimpleNamespace(device=dev, launch=launch, fitq_ws_a8_certified=True,
                               w2_fitq_scale_bound=1.0, fitq_ws_a8_accum_shift=6)
     for rows in (1, 77, 256):
         regions = mixed_trellis_mod.mixed_trellis_segment_scratch_regions(launch, rows=rows, sms=48)
-        assert regions["activated"] == rows * 2 * 272
+        act_rows = min(rows * 2, (rows * 2 + 4 * 63) // 64) * 64 if packed else rows * 2
+        assert regions["activated"] == act_rows * 272
         assert regions["workspace"] == 65536 * 4
         assert regions["rotation_gate"] == (
             rows * (1 if broadcast else 2) * (1 if shared else 2) * 512 if prerotate else 16)
@@ -716,5 +719,18 @@ def test_fitq_segment_arena_capacity_and_ownership(prerotate, broadcast, shared)
         ids = torch.empty((rows, 2), dtype=torch.int32)
         weights = torch.empty((rows, 2), dtype=torch.float32)
         assert _validate_fitq_ws_a8_runtime_contract(x, weights, ids, binding, buffers) == 6
+        if packed:
+            short = replace(buffers, activated=buffers.activated[:-1])
+            with pytest.raises(ValueError, match="buffer.activated"):
+                _validate_fitq_ws_a8_runtime_contract(x, weights, ids, binding, short)
         with pytest.raises(ValueError, match="row bounds"):
             _validate_fitq_ws_a8_runtime_contract(torch.empty(rows + 1), weights, ids, binding, buffers)
+
+@pytest.mark.parametrize("experts,top_k,a8_limit", [(64, 4, 1), (256, 8, 2), (288, 8, 2)])
+def test_fitq_spark_wave_limit(experts, top_k, a8_limit):
+    from b12x.moe._shared.kernels.w4a16.host import fitq_spark_prefill_wave_units
+
+    for activations, expected in (("a8", a8_limit), ("a16", 2)):
+        assert fitq_spark_prefill_wave_units(
+            activations=activations, num_experts=experts, top_k=top_k
+        ) == expected

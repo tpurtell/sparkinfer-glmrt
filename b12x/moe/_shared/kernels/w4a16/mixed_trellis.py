@@ -155,6 +155,7 @@ class MixedTrellisCompileResult:
     fitq_ws_a8_in_kernel_finalize: bool = field(default=False, kw_only=True)
     # One SUH shared by every expert and both FC1 projections: one INT8 row per token (#622).
     fitq_ws_a8_shared_rotation: bool = field(default=False, kw_only=True)
+    fitq_ws_a8_packed_act: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -3337,6 +3338,7 @@ def compile_mixed_trellis(
         fitq_ws_a8_prerotate=bool(kernel.ws_prerotate_a8) if use_fitq_ws_a8 else False,
         fitq_ws_a8_in_kernel_finalize=bool(kernel.ws_fc2_in_kernel_finalize) if use_fitq_ws_a8 else False,
         fitq_ws_a8_shared_rotation=bool(kernel.ws_shared_rot) if use_fitq_ws_a8 else False,
+        fitq_ws_a8_packed_act=bool(kernel.ws_packed_act) if use_fitq_ws_a8 else False,
     )
     _CACHE[cache_key] = result
     return result
@@ -3622,6 +3624,16 @@ def compile_mixed_trellis3(
     return result
 
 
+def _fitq_ws_a8_activated_rows(launch, routes: int) -> int:
+    if not getattr(launch, "fitq_ws_a8_packed_act", False):
+        return routes
+    # A bulk load includes every row in its route block, even at a ragged
+    # expert tail. Only full blocks can occur within the packed-slot bound.
+    block = launch.moe_block_size
+    slots = max_packed_route_slots(routes, block, launch.topk_sum.route_num_experts)
+    return slots // block * block
+
+
 def _fitq_ws_a8_scratch_contract(launch, rows: int, sms: int) -> FitqWsA8ScratchContract:
     routes = rows * launch.top_k
     rot_rows = rows if launch.broadcast_suh else routes
@@ -3812,7 +3824,7 @@ def mixed_trellis_segment_scratch_regions(
         # FC2 writes to its fixed-stride accumulator ring. Only the rotation,
         # metadata, activation and output address table shrink with live rows.
         regions.update(rotation_gate=max(16, spec.fc1_rot_bytes), fc1=max(16, spec.fc1_meta_bytes),
-                       activated=spec.capacity_rows * spec.activated_stride_bytes,
+                       activated=_fitq_ws_a8_activated_rows(launch, spec.capacity_rows) * spec.activated_stride_bytes,
                        workspace=4 * spec.workspace_words, fc2=16)
     return regions
 
@@ -3844,7 +3856,7 @@ def make_mixed_trellis_segment_buffers(
         spec = _fitq_ws_a8_scratch_contract(launch, rows, launch.workspace_sms or sms)
         tensors["ws_a8_contract"] = spec
         shapes = dict(rotation_gate=(-1,), fc1=(-1,), fc2=(-1,),
-                      activated=(routes, spec.activated_stride_bytes // 2))
+                      activated=(-1, spec.activated_stride_bytes // 2))
     for name, size in regions.items():
         dtype = (torch.float16 if name in shapes else torch.int64 if name == "output"
                  else torch.float32 if name.endswith("scratch") else torch.int32)
@@ -4749,11 +4761,12 @@ def _validate_fitq_ws_a8_runtime_contract(
         raise ValueError(
             "FITQ WS A8 buffer.workspace byte extent is below tok_exp_off + size_m * 4"
         )
-    min_act_u16 = (expected_capacity_rows * expected_act_stride) // 2
+    act_rows = _fitq_ws_a8_activated_rows(launch, expected_capacity_rows)
+    min_act_u16 = (act_rows * expected_act_stride) // 2
     _check_tensor("activated", buffers.activated, torch.float16, 16, min_act_u16)
     if buffers.activated.ndim == 2:
         if (
-            int(buffers.activated.shape[0]) < expected_capacity_rows
+            int(buffers.activated.shape[0]) < act_rows
             or int(buffers.activated.shape[1]) * 2 != expected_act_stride
         ):
             raise ValueError(

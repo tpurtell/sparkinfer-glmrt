@@ -254,6 +254,22 @@ def max_w4a16_route_capacity(routed_rows: int, num_experts: int) -> tuple[int, i
     return max(route_slots, 1), max(route_blocks, 1)
 
 
+def fitq_spark_prefill_wave_units(*, activations: str, num_experts: int, top_k: int) -> int:
+    """Plan the maximum number of independent FITQ Spark prefill units per launch.
+
+    Use the model's routed expert count, excluding any unused storage slots.
+    On GB10 a 4096-token unit already averages over two 64-route blocks
+    per expert when E/k < 32. There the A8 accumulator traffic outweighs
+    a second unit's weight reuse. Keep contiguous singleton plans in that
+    regime. Explicit row-address calls remain available for measurement.
+    """
+    if activations not in ("a8", "a16") or not 0 < top_k <= num_experts:
+        raise ValueError("invalid FITQ Spark activation or routing geometry")
+    if activations == "a8" and num_experts < 32 * top_k:
+        return 1
+    return 2
+
+
 def exl3_ws_segment_scratch_regions(*, rows: int, maximum: int, hidden: int,
                                     intermediate: int, topk: int, experts: int,
                                     block: int, max_m_blocks: int, sms: int) -> dict[str, int]:
@@ -463,6 +479,7 @@ __all__ = [
     "W4A16BufferPlan",
     "W4A16PackedBuffers",
     "W4A16PackedShape",
+    "fitq_spark_prefill_wave_units",
     "make_w4a16_packed_buffers",
     "max_w4a16_route_capacity",
     "packed_gemm_scratch_elements",

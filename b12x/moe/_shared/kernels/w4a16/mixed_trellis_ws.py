@@ -603,7 +603,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             and int(self.intermediate_size) % tile_fc1 == 0
             and str(d.activation).strip().lower() in ("situ", "silu", "silu_post_clamp")
         )
-        self.ws_claim_state_words = 2 if self.ws_bidir_claim else 0
+        self.ws_cache_claims = self.ws_fitq and self.row_addresses and not self.ws_bidir_claim
+        self.ws_claim_state_words = 2 if self.ws_bidir_claim else (3 * _CLAIM_SLOTS if self.ws_cache_claims else 0)
         self.ws_tiles = (tile_fc1, tile_fc2)
         self.ws_bits = (int(tier0.trellis_bits), int(tier1.trellis_bits))
         self.ws_max_bits = max(self.ws_bits)
@@ -784,6 +785,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 self.ws_fused_fc1_act,
                 self.ws_stream_store,
             ),)
+        if self.ws_fitq and self.row_addresses:
+            return key + (("fitq_row_addresses", 2, self.ws_cache_claims),)
         return key + (("row_addresses",),) if self.row_addresses else key
 
     def _ws_set_phase(self, is_fc1: bool):
@@ -1498,7 +1501,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         if cutlass.const_expr(self.ws_dynamic):
             # A claim slot holds a tile with weights (thread 0 skips the rest),
             # so cursors lag the claimer by at most their ring depths in slots.
-            slot = claim_base + (j % Int32(_CLAIM_SLOTS)) * Int32(4)
+            slot = claim_base + (j % Int32(_CLAIM_SLOTS)) * Int32(16 if self.ws_cache_claims else 4)
             if j >= nclaimed:
                 if ptid == Int32(0):
                     if cutlass.const_expr(not self.ws_bidir_claim):
@@ -1510,6 +1513,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                             else:
                                 _rb, _nt, _comb, c_tier, _local = self._ws_tile_meta(is_fc1, c, *meta)
                                 if c_tier >= Int32(0):
+                                    if cutlass.const_expr(self.ws_cache_claims):
+                                        st_shared_i32(slot + Int32(4), _comb)
+                                        st_shared_i32(slot + Int32(8), c_tier)
+                                        st_shared_i32(slot + Int32(12), _local)
                                     found = Int32(1)
                                 else:
                                     c = _atom_add_relaxed_gpu(counter_addr, Int32(1))
@@ -1572,7 +1579,14 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             t = ld_shared_i32_relaxed(slot)
             j += Int32(1)
             if t < total_tiles:
-                rb, nt, combined, tier, local = self._ws_tile_meta(is_fc1, t, *meta)
+                if cutlass.const_expr(self.ws_cache_claims):
+                    rb = t // n_tiles
+                    nt = t - rb * n_tiles
+                    combined = ld_shared_i32_relaxed(slot + Int32(4))
+                    tier = ld_shared_i32_relaxed(slot + Int32(8))
+                    local = ld_shared_i32_relaxed(slot + Int32(12))
+                else:
+                    rb, nt, combined, tier, local = self._ws_tile_meta(is_fc1, t, *meta)
         else:
             while found == Int32(0):
                 t = cta + j * grid
@@ -1766,20 +1780,25 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         (rows ptid/16 + 8i): tokens for FC1, routes for FC2, -1 for padding."""
         if cutlass.const_expr((is_fc1 and self.ws_wire) or (not is_fc1 and self.ws_a8)):
             self._ws_load_rows_wire(rows, packed_route_indices, rb, ptid, live, a_src, is_fc1)
-        elif cutlass.const_expr(self.ws_fitq and self.row_addresses and is_fc1):
-            # One indirect gather per half warp. Lane i resolves row r+8i once,
-            # then broadcasts the 64-bit address to its 16 chunk owners.
+        elif cutlass.const_expr(self.ws_fitq and self.row_addresses):
+            # One lookup per half warp. Share a 64-bit absolute address in FC1,
+            # or just the route ID in FC2 (scale to bytes at issue time).
             lane = ptid & Int32(15)
             r = (ptid >> Int32(4)) + (lane % Int32(self.ws_m // 8)) * Int32(8)
             idx = packed_route_indices[Int64(rb) * Int64(self.ws_m) + Int64(r)].to(Int32)
-            addr = Int64(-256)  # stays negative after adding the chunk offset
-            if idx < live:
-                addr = a_src[Int64(idx // Int32(self.top_k))]
             src_lane = ptid & Int32(16)
-            for i in cutlass.range_constexpr(self.ws_m // 8):
-                lo = cute.arch.shuffle_sync(addr.to(Uint32), src_lane + Int32(i))
-                hi = cute.arch.shuffle_sync((addr >> Int64(32)).to(Int32), src_lane + Int32(i))
-                rows[i] = ((Int64(hi) << Int64(32)) | Int64(lo)) + Int64(lane * Int32(16))
+            if cutlass.const_expr(is_fc1):
+                addr = Int64(-256)  # stays negative after adding the chunk offset
+                if idx < live:
+                    addr = a_src[Int64(idx // Int32(self.top_k))]
+                for i in cutlass.range_constexpr(self.ws_m // 8):
+                    lo = cute.arch.shuffle_sync(addr.to(Uint32), src_lane + Int32(i))
+                    hi = cute.arch.shuffle_sync((addr >> Int64(32)).to(Int32), src_lane + Int32(i))
+                    rows[i] = ((Int64(hi) << Int64(32)) | Int64(lo)) + Int64(lane * Int32(16))
+            else:
+                for i in cutlass.range_constexpr(self.ws_m // 8):
+                    route = cute.arch.shuffle_sync(idx, src_lane + Int32(i))
+                    rows[i] = cutlass.select_(route < live, route, Int32(-1))
         else:
             c_off = (ptid & Int32(15)) * Int32(8)
             for i in cutlass.range_constexpr(self.ws_m // 8):
@@ -2101,6 +2120,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 src_addr = a_src_base + Int64(row_off) * Int64(2)
                 if cutlass.const_expr(row_addresses):
                     src_addr = row_off + Int64(kblock) * Int64(256)
+                elif cutlass.const_expr(self.row_addresses and self.ws_fitq):
+                    src_addr = a_src_base + Int64(row_off) * Int64(2 * k_size) + Int64(c * Int32(16))
                 if cutlass.const_expr("a_l2" in self.ws_exp):
                     src_addr = a_src_base + Int64(c * Int32(16))
                 cp_async4_shared_global(
