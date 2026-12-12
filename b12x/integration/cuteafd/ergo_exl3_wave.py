@@ -19,7 +19,9 @@ from b12x._lib.intrinsics import (
     ld_global_nc_u32, ld_global_nc_v4_u32, st_global_v2_f32, st_global_v4_f32,
     u32_as_f32, weight_stream_policy,
 )
-from b12x.gemm.trellis_linear._native import NativeTrellisLinear, decode_tile_from_base
+from b12x.gemm.trellis_linear._native import (
+    NativeTrellisLinear, _decode_k6_pair_shfl, decode_tile_from_base,
+)
 from b12x.moe._shared.kernels.w4a16.expert_partial import ExpertPartialChecked
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 from ._common import Operand, Scalar, compile_program
@@ -82,6 +84,13 @@ class _Projection(NativeTrellisLinear):
                     tile = nb // Int32(2) * Int32(64)
                 tile += (nb & Int32(1)) * Int32(4) + warp
                 base += tile.to(Int64) * Int64(32 * self.bits)
+                if cutlass.const_expr(self.bits == 6):
+                    # Two lanes cover three ring words. Load their overlapping
+                    # pairs and shuffle the preceding word for the 16-bit halo.
+                    word = (lane >> Int32(1)) * Int32(3) + (lane & Int32(1))
+                    base += word.to(Int64) * Int64(4)
+                    prev = (lane + Int32(31)) & Int32(31)
+                    shift = ((lane & Int32(1)) ^ Int32(1)) << Int32(4)
                 policy = weight_stream_policy(((chunk + Int32(1)) * Int32(16) >= count).to(Int32))
                 total = cute.make_rmem_tensor((2, 4), Float32)
                 total.fill(Float32(0.0))
@@ -98,8 +107,12 @@ class _Projection(NativeTrellisLinear):
                         a1 = ld_global_nc_u32(x1 + ka + Int64(k16 * 32))
                         a2 = ld_global_nc_u32(x0 + ka + Int64(k16 * 32 + 16))
                         a3 = ld_global_nc_u32(x1 + ka + Int64(k16 * 32 + 16))
-                        b = decode_tile_from_base(kb_base + Int64(k16 * 8 * 32 * self.bits),
-                                                  lane, self.bits, False, True, policy)
+                        if cutlass.const_expr(self.bits == 6):
+                            b = _decode_k6_pair_shfl(kb_base, k16 * 1536, prev, shift,
+                                                     False, True, False, policy)
+                        else:
+                            b = decode_tile_from_base(kb_base + Int64(k16 * 8 * 32 * self.bits),
+                                                      lane, self.bits, False, True, policy)
                         for j in cutlass.range_constexpr(2):
                             d = self.mma(acc[j, 0], acc[j, 1], acc[j, 2], acc[j, 3],
                                          a0, a1, a2, a3, b[2*j], b[2*j+1])
