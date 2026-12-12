@@ -103,28 +103,33 @@ def test_inkling2_norm_clip_gate_residual_router_live(device):
         return (torch.randn(shape, generator=gen, device=device) * scale).to(dtype)
 
     for width, heads, weighted, out_dtype in ((4608, 1, True, torch.bfloat16), (2304, 1, True, torch.bfloat16),
-                                              (128, 8, False, torch.float32), (128, 4, False, torch.float32)):
+                                              (128, 8, False, torch.float32), (128, 4, False, torch.float32),
+                                              (128, 8, False, torch.bfloat16), (128, 4, False, torch.bfloat16)):
         kw = dict(width=width, heads=heads, weighted=weighted, output_dtype=out_dtype)
         base, live = compile_inkling2_norm_aot(**kw), compile_inkling2_norm_aot(**kw, live_rows=True)
         inputs = {"x": randn(cap, heads, width), "w": randn(heads, width, dtype=torch.bfloat16, scale=0.1)}
         _rowwise(device, f"norm_{width}_{heads}", base, live, inputs,
                  [torch.empty(cap, heads, width, dtype=out_dtype, device=device)], lambda r: (r,), ("x",))
 
-    for parts in (1, 2):
+    # Small (48 heads, TP1/TP2) runs the F32 clips; Mini's unfused integer-KV chain (24 heads)
+    # runs the BF16 clips.
+    for q_heads, kv_heads, dtype in ((48, 8, torch.float32), (24, 8, torch.float32), (24, 4, torch.float32),
+                                     (48, 8, torch.bfloat16), (24, 8, torch.bfloat16)):
         for local in (True, False):
-            for name, heads, dim, threshold, scaled in (("q", 48 // parts, 128, 128**.5*2, True),
-                                                        ("k", 8 // parts, 128, 128**.5*2, False),
-                                                        ("r", 48 // parts, 16, 8., True)):
+            for name, heads, dim, threshold, scaled in (("q", q_heads, 128, 128**.5*2, True),
+                                                        ("k", kv_heads, 128, 128**.5*2, False),
+                                                        ("r", q_heads, 16, 8., True)):
                 if name == "k" and not local:
                     continue
-                kw = dict(heads=heads, dim=dim, threshold=threshold, scaled=scaled, dtype=torch.float32,
+                kw = dict(heads=heads, dim=dim, threshold=threshold, scaled=scaled, dtype=dtype,
                           log_floor=0 if local else 128000, log_alpha=0. if local else 0.1)
                 base, live = compile_inkling2_clip_aot(**kw), compile_inkling2_clip_aot(**kw, live_rows=True)
-                inputs = {"x": randn(cap, heads, dim, scale=8.0),
+                parts = f"{q_heads}_{kv_heads}_{str(dtype).split('.')[-1]}"
+                inputs = {"x": randn(cap, heads, dim, scale=8.0, dtype=dtype),
                           "scale": (randn(heads, dim, scale=0.2) + 1).bfloat16(),
                           "positions": torch.randint(0, 300000, (cap,), generator=gen, device=device)}
                 _rowwise(device, f"clip_{local}_{name}_{parts}", base, live, inputs,
-                         [torch.empty(cap, heads, dim, device=device)], lambda r: (r,), ("x",))
+                         [torch.empty(cap, heads, dim, dtype=dtype, device=device)], lambda r: (r,), ("x",))
 
     for width in (6144, 3072):
         base = compile_inkling2_gate_aot(width=width, dtype=torch.float32)
@@ -173,6 +178,53 @@ def test_inkling2_norm_clip_gate_residual_router_live(device):
                 # Padded rows publish masked routes; rows past the bucket stay untouched.
                 assert bool((ids_g[rows:bucket] == -1).all()) and bool((w_g[rows:bucket] == 0).all())
                 assert bool((ids_g[bucket:] == -7).all()) and _untouched(w_g[bucket:])
+
+
+@pytest.mark.parametrize("kv_format", ["bf16", "fp8", "i8", "i8:i4", "i4"])
+@pytest.mark.parametrize("input_dtype", [torch.float32, torch.bfloat16])
+def test_inkling2_kv_pack_live(device, kv_format, input_dtype):
+    """KV record writers: a padded row never writes a record (its slot is a real, distinct slot
+    here, so a stray write would show), and live rows write the exact program's bytes."""
+    from b12x.integration.cuteafd.inkling2_glue import compile_inkling2_kv_pack_aot
+
+    gen = torch.Generator(device=device).manual_seed(hash((kv_format, str(input_dtype))) & 0xFFFF)
+    cap = BUCKETS[-1]
+    for heads in (8, 4):
+        kw = dict(heads=heads, input_dtype=input_dtype, kv_format=kv_format)
+        base, live = compile_inkling2_kv_pack_aot(**kw), compile_inkling2_kv_pack_aot(**kw, live_rows=True)
+        width = [o for o in base.operands if o.name == "cache"][0].shape.split(",")[1].rstrip("]")
+        record = int(width.split()[0])
+        cache_dtype = torch.bfloat16 if kv_format == "bf16" else torch.uint8
+        k = (torch.randn((cap, heads, 128), generator=gen, device=device) * 2).to(input_dtype)
+        v = (torch.randn((cap, heads, 128), generator=gen, device=device) * 2).to(input_dtype)
+        slots = torch.randperm(3 * cap, generator=gen, device=device)[:cap].to(torch.int64)
+        if cache_dtype == torch.uint8:
+            initial = torch.randint(0, 256, (3 * cap, record), generator=gen, device=device, dtype=torch.uint8)
+        else:
+            initial = torch.randn((3 * cap, record), generator=gen, device=device).bfloat16()
+        header = torch.zeros(4, dtype=torch.int32, device=device)
+        for bucket in BUCKETS:
+            for rows in _lives(bucket):
+                ref, got = initial.clone(), initial.clone()
+                base.launch(k, v, slots, ref, scalars=(rows,))
+                header[0] = rows
+                header[1] = bucket
+                live.launch(k, v, slots, got, header, scalars=(bucket,))
+                torch.cuda.synchronize()
+                assert _equal(got, ref), (kv_format, str(input_dtype), heads, bucket, rows)
+        graph_cache = initial.clone()
+        header[0] = cap
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            live.launch(k, v, slots, graph_cache, header, scalars=(cap,))
+        for rows in (1, 3, 17, 33, cap):
+            graph_cache.copy_(initial)
+            ref = initial.clone()
+            header[0] = rows
+            graph.replay()
+            base.launch(k, v, slots, ref, scalars=(rows,))
+            torch.cuda.synchronize()
+            assert _equal(graph_cache, ref), (kv_format, str(input_dtype), heads, "graph", rows)
 
 
 def _fir_case(device, gen, width, heads, dynamic, rows, bucket, slots_total=7):
