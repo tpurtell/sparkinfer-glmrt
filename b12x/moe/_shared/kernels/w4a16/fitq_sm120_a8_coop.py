@@ -60,6 +60,7 @@ from .fitq_ws_a8 import (
 from .kernel import _lane_bit_sign_f32
 from .mixed_trellis_k4 import _cp_async4_l2hint
 from .mixed_trellis_ws import (
+    _cp_async_u32_pred,
     _atom_add_acq_rel_gpu,
     _atom_add_relaxed_gpu,
     _st_relaxed_gpu_u32,
@@ -219,6 +220,26 @@ class CoopSM120SyAvA8Mixin:
         cute.arch.cp_async_commit_group()
 
     @cute.jit
+    def _coop_fc2_fold_metadata(
+        self, wt_smem_p: Int32, emax_smem_p: Int32, tid: Int32,
+        wt_bits: Uint32, em_bits: Uint32, accum_shift: Int32,
+    ):
+        wt_f = u32_as_f32(wt_bits)
+        s0_p, _s1_p, q0_p, q1_p = _tok_exp_to_int_scales(em_bits, accum_shift)
+        if (
+            cutlass.const_expr(self.ws_accum_bits == 32)
+            and em_bits != Uint32(0)
+            and wt_f != Float32(0.0)
+            and q1_p == Int32(0)
+            and (q0_p <= Int32(0) or _fabs_f32(wt_f) <= Float32(1.0))
+        ):
+            st_shared_i32(wt_smem_p + tid * Int32(4), Int32(_f32_as_u32(wt_f * s0_p)))
+            st_shared_i32(emax_smem_p + tid * Int32(4), Int32(-2147483648))
+        else:
+            st_shared_i32(wt_smem_p + tid * Int32(4), Int32(wt_bits))
+            st_shared_i32(emax_smem_p + tid * Int32(4), Int32(em_bits))
+
+    @cute.jit
     def _coop_fc2_kloop_syav_a8(
         self,
         bits: cutlass.Constexpr,
@@ -234,6 +255,7 @@ class CoopSM120SyAvA8Mixin:
         a_src: cute.Tensor,
         b_row0: Int64,
         warp_has_rows: Int32,
+        accum_shift: Int32,
     ):
         """Pipelined 3-CTA/SM cooperative-A8 FC2 K-loop (zero mbarriers, reg=167, STACK=0)."""
         from .fitq_ws_a8_syav import _a8_rescale_x4
@@ -284,6 +306,16 @@ class CoopSM120SyAvA8Mixin:
             cute.arch.cp_async_wait_group(1)
         else:
             cute.arch.cp_async_wait_group(0)
+        if cutlass.const_expr(self.ws_gather_routes):
+            # Each lane owns its original two copies until the CTA barrier.
+            if tid < Int32(eff_m):
+                wt_smem_p = r_smem + Int32(eff_m * 4)
+                emax_smem_p = wt_smem_p + Int32(eff_m * 4)
+                self._coop_fc2_fold_metadata(
+                    wt_smem_p, emax_smem_p, tid,
+                    ld_shared_u32(wt_smem_p + tid * Int32(4)),
+                    ld_shared_u32(emax_smem_p + tid * Int32(4)), accum_shift,
+                )
         cute.arch.sync_threads()
 
         for kb in cutlass.range(n_kblocks, unroll=1):
@@ -664,26 +696,29 @@ class CoopSM120SyAvA8Mixin:
                             if cutlass.const_expr((self.top_k & (self.top_k - 1)) == 0)
                             else r_val // Int32(self.top_k)
                         )
-                        wt_bits = ld_global_nc_u32(
-                            get_ptr_as_int64(topk_weights, Int64(0)) + Int64(r_val) * Int64(4)
-                        )
-                        em_bits = ld_global_nc_u32(
-                            ws_base_c + Int64(self.ws_tok_exp_off) + Int64(tok_p) * Int64(4)
-                        )
-                        wt_f = u32_as_f32(wt_bits)
-                        s0_p, _s1_p, q0_p, q1_p = _tok_exp_to_int_scales(em_bits, accum_shift)
-                        if (
-                            cutlass.const_expr(self.ws_accum_bits == 32)
-                            and em_bits != Uint32(0)
-                            and wt_f != Float32(0.0)
-                            and q1_p == Int32(0)
-                            and (q0_p <= Int32(0) or _fabs_f32(wt_f) <= Float32(1.0))
-                        ):
-                            st_shared_i32(wt_smem_p + tid * Int32(4), Int32(_f32_as_u32(wt_f * s0_p)))
-                            st_shared_i32(emax_smem_p + tid * Int32(4), Int32(-2147483648))
+                        if cutlass.const_expr(self.ws_gather_routes):
+                            # Issue into the first A+B cp.async group. Its wait and
+                            # CTA barrier precede the first MMA and all row reads.
+                            _cp_async_u32_pred(
+                                wt_smem_p + tid * Int32(4),
+                                get_ptr_as_int64(topk_weights, Int64(r_val)),
+                                Int32(1),
+                            )
+                            _cp_async_u32_pred(
+                                emax_smem_p + tid * Int32(4),
+                                ws_base_c + Int64(self.ws_tok_exp_off) + Int64(tok_p) * Int64(4),
+                                Int32(1),
+                            )
                         else:
-                            st_shared_i32(wt_smem_p + tid * Int32(4), Int32(wt_bits))
-                            st_shared_i32(emax_smem_p + tid * Int32(4), Int32(em_bits))
+                            wt_bits = ld_global_nc_u32(
+                                get_ptr_as_int64(topk_weights, Int64(0)) + Int64(r_val) * Int64(4)
+                            )
+                            em_bits = ld_global_nc_u32(
+                                ws_base_c + Int64(self.ws_tok_exp_off) + Int64(tok_p) * Int64(4)
+                            )
+                            self._coop_fc2_fold_metadata(
+                                wt_smem_p, emax_smem_p, tid, wt_bits, em_bits, accum_shift
+                            )
                     else:
                         st_shared_i32(wt_smem_p + tid * Int32(4), Int32(0))
                         st_shared_i32(emax_smem_p + tid * Int32(4), Int32(0))
@@ -709,7 +744,7 @@ class CoopSM120SyAvA8Mixin:
                     ) * Int64(4)
                     self._coop_fc2_kloop_syav_a8(
                         bits_d, lay, k_size, n_total, acc, iacc, base,
-                        tid, w_n, lane, a_src, b_row0_d, warp_has_rows,
+                        tid, w_n, lane, a_src, b_row0_d, warp_has_rows, accum_shift,
                     )
                 else:
                     bits_d1 = self.ws_bits[1]
@@ -720,7 +755,7 @@ class CoopSM120SyAvA8Mixin:
                     ) * Int64(4)
                     self._coop_fc2_kloop_syav_a8(
                         bits_d1, lay, k_size, n_total, acc, iacc, base,
-                        tid, w_n, lane, a_src, b_row0_d1, warp_has_rows,
+                        tid, w_n, lane, a_src, b_row0_d1, warp_has_rows, accum_shift,
                     )
 
                 # Overlaid half-block FC2 direct-reduce epilogue (reg <= 167, STACK=0).
