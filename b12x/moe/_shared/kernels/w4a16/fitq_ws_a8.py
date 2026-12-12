@@ -2067,6 +2067,10 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         self.ws_consumer_slots = tile_n
         self.ws_threads = self.ws_consumer_slots + _PRODUCER_THREADS
         self.ws_setmaxnreg = self.ws_threads > 256
+        self.ws_producer_threads = _PRODUCER_THREADS
+        self.ws_prod_rows = _PRODUCER_THREADS // 8
+        self.ws_producer_regs = _FITQ_PRODUCER_REGS
+        self.ws_consumer_regs = _FITQ_CONSUMER_REGS
         lay = self._layout_fc1 if is_fc1 else self._layout_fc2
         self.ws_a_slot = lay["a_slot"]
         self.ws_a_stages = lay["a_stages"]
@@ -2685,7 +2689,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
 
         if tid == Int32(0):
             for s in cutlass.range_constexpr(self.ws_a_stages):
-                _mbar_init(base + Int32(self.ws_bar_a_full + 8 * s), Int32(_PRODUCER_THREADS))
+                _mbar_init(base + Int32(self.ws_bar_a_full + 8 * s), Int32(self.ws_producer_threads))
                 _mbar_init(
                     base + Int32(self.ws_bar_a_empty + 8 * s), Int32(self.ws_consumer_threads)
                 )
@@ -2695,7 +2699,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                     base + Int32(self.ws_bar_bc_empty + 8 * s), Int32(self.ws_consumer_threads)
                 )
             for s in cutlass.range_constexpr(_TILE_STAGES):
-                _mbar_init(base + Int32(self.ws_bar_t_full + 8 * s), Int32(_PRODUCER_THREADS))
+                _mbar_init(base + Int32(self.ws_bar_t_full + 8 * s), Int32(self.ws_producer_threads))
                 _mbar_init(
                     base + Int32(self.ws_bar_t_empty + 8 * s), Int32(self.ws_consumer_threads)
                 )
@@ -2729,7 +2733,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
 
         if tid >= Int32(self.ws_consumer_slots):
             if cutlass.const_expr(self.ws_setmaxnreg):
-                cute.arch.warpgroup_reg_dealloc(_FITQ_PRODUCER_REGS)
+                cute.arch.warpgroup_reg_dealloc(self.ws_producer_regs)
             self._ws_producer_a8(
                 is_fc1,
                 k_size,
@@ -2761,7 +2765,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             )
         else:
             if cutlass.const_expr(self.ws_setmaxnreg):
-                cute.arch.warpgroup_reg_alloc(_FITQ_CONSUMER_REGS)
+                cute.arch.warpgroup_reg_alloc(self.ws_consumer_regs)
             self._ws_consumer_a8(
                 is_fc1,
                 k_size,
@@ -2844,6 +2848,27 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             return rb, nt, combined, dt, dl, dt, dl
 
     @cute.jit
+    def _ws_producer_sync(self):
+        _producer_bar_sync()
+
+    @cute.jit
+    def _ws_claim_rb(
+        self,
+        is_fc1: cutlass.Constexpr,
+        raw_rb: Int32,
+        route_blocks: Int32,
+        n_tiles: Int32,
+        grid: Int32,
+    ):
+        """Route block of the ``raw_rb``-th dynamic claim: alternate from both ends."""
+        half_rb = raw_rb >> Int32(1)
+        return cutlass.select_(
+            (raw_rb & Int32(1)) == Int32(0),
+            half_rb,
+            route_blocks - Int32(1) - half_rb,
+        )
+
+    @cute.jit
     def _ws_next_claim(
         self,
         is_fc1: cutlass.Constexpr,
@@ -2908,12 +2933,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                 raw_rb = rem // slice_nt
                                 nt_in = rem - raw_rb * slice_nt
                                 c_nt = slice_id * slice_nt + nt_in
-                            half_rb = raw_rb >> Int32(1)
-                            c_rb = cutlass.select_(
-                                (raw_rb & Int32(1)) == Int32(0),
-                                half_rb,
-                                route_blocks - Int32(1) - half_rb,
-                            )
+                            c_rb = self._ws_claim_rb(is_fc1, raw_rb, route_blocks, n_tiles, grid)
                             c_tile = c_rb * n_tiles + c_nt
                             _rb, _nt, _cb, cgt, _cgl, cut, _cul = self._ws_tile_meta(
                                 is_fc1, c_tile, *meta
@@ -2925,7 +2945,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                             else:
                                 raw_k = _atom_add_relaxed_gpu(counter_addr, Int32(1))
                     st_shared_i32(slot, c)
-                _producer_bar_sync()
+                self._ws_producer_sync()
                 nclaimed = j + Int32(1)
             t = ld_shared_i32_relaxed(slot)
             j += Int32(1)
@@ -3137,9 +3157,9 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         live: Int32,
     ):
         use_token_id = is_fc1 and self.broadcast_suh
-        for i in cutlass.range_constexpr(self.ws_m // 16 + 1):
-            r = (ptid >> Int32(3)) + Int32(16 * i)
-            if cutlass.const_expr(i == self.ws_m // 16):
+        for i in cutlass.range_constexpr(self.ws_m // self.ws_prod_rows + 1):
+            r = (ptid >> Int32(3)) + Int32(self.ws_prod_rows * i)
+            if cutlass.const_expr(i == self.ws_m // self.ws_prod_rows):
                 r = ptid
             row_id = Int32(-1)
             if r < Int32(self.ws_m):
@@ -3174,9 +3194,9 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         )
         proj_off = Int64(proj) * Int64(k_size) if cutlass.const_expr(is_fc1) else Int64(0)
         kb_off = proj_off + Int64(kblock) * Int64(128) + Int64(c) * Int64(16)
-        for i in cutlass.range_constexpr(self.ws_m // 16):
-            if cutlass.const_expr(i == 0) or Int32(16 * i) < avalid:
-                r = (ptid >> Int32(3)) + Int32(16 * i)
+        for i in cutlass.range_constexpr(self.ws_m // self.ws_prod_rows):
+            if cutlass.const_expr(i == 0) or Int32(self.ws_prod_rows * i) < avalid:
+                r = (ptid >> Int32(3)) + Int32(self.ws_prod_rows * i)
                 row_id = rows[i]
                 ok = (row_id >= Int32(0)).to(Int32)
                 safe_r = cutlass.select_(ok != Int32(0), row_id, Int32(0))
@@ -3186,7 +3206,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                     ok * Int32(16),
                 )
         if ptid < Int32(self.ws_m):
-            row_id = rows[self.ws_m // 16]
+            row_id = rows[self.ws_m // self.ws_prod_rows]
             ok = (row_id >= Int32(0)).to(Int32)
             safe_r = cutlass.select_(ok != Int32(0), row_id, Int32(0))
             if cutlass.const_expr(is_fc1):
@@ -3435,7 +3455,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         t1_unit = self.tier1.fc1.fitq_output_unit if is_fc1 else self.tier1.fc2.fitq_output_unit
 
         if cutlass.const_expr(use_direct_int8):
-            rows = cute.make_rmem_tensor((self.ws_m // 16 + 1,), Int32)
+            rows = cute.make_rmem_tensor((self.ws_m // self.ws_prod_rows + 1,), Int32)
             ja, nclaimed, at, arb, _ant, _acomb, _agt, _agl, _aut, _aul = self._ws_next_claim(
                 is_fc1, Int32(0), nclaimed, *claim, *meta
             )

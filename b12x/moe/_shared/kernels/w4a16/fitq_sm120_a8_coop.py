@@ -516,12 +516,7 @@ class CoopSM120SyAvA8Mixin:
                     else:
                         raw_rb = raw_k // n_tiles
                         nt_try = raw_k - raw_rb * n_tiles
-                        half_rb = raw_rb >> Int32(1)
-                        rb_try = cutlass.select_(
-                            (raw_rb & Int32(1)) == Int32(0),
-                            half_rb,
-                            route_blocks - Int32(1) - half_rb,
-                        )
+                        rb_try = self._ws_claim_rb(False, raw_rb, route_blocks, n_tiles, grid)
                         comb = block_expert_ids[rb_try].to(Int32)
                         dt, dl = self._ws_proj_tier(
                             comb, Int32(2), tier0_fc2_experts, tier1_fc2_experts,
