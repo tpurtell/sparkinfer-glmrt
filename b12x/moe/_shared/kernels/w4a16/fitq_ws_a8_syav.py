@@ -1100,6 +1100,15 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                         if _warp_all_i32((slab_base < valid).to(Int32)) != Int32(0):
                             sub_lo = Int32(sub * sub_rows)
                             if cutlass.const_expr(self.ws_store_matrix):
+                                # The second slab's publish barrier retires
+                                # all reads of gate rows 0..7. Alternate that
+                                # space with up_tmp thereafter. Publishing
+                                # slab s also retires reads of slab s-1.
+                                if cutlass.const_expr(mb > 0 and rh == 0):
+                                    up_tmp = base + Int32(self.ws_gate_hi_off)
+                                else:
+                                    up_tmp = base + Int32(self.ws_fc2_meta_off)
+                                up_ld_base = up_tmp + half_col_b
                                 addr = up_tmp + (lane & Int32(7)) * Int32(row_bytes)
                                 addr += cw * Int32(64) + (lane >> Int32(3)) * Int32(16)
                                 _store_mma_rows(addr, w0, w1, w2, w3)
@@ -1221,10 +1230,17 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                                             self.ws_stream_store,
                                             route_weight,
                                         )
-                            if cutlass.const_expr(self.ws_n == 256):
+                            if cutlass.const_expr(self.ws_store_matrix):
+                                # Slabs 0 and 1 both use up_tmp.
+                                if cutlass.const_expr(mb == 0 and rh == 0):
+                                    _consumer_bar_sync()
+                            elif cutlass.const_expr(self.ws_n == 256):
                                 _consumer_bar_sync()
                             else:
                                 _consumer_bar_sync_128()
+        if cutlass.const_expr(self.ws_store_matrix):
+            # Even partial tiles must finish before gate storage is reused.
+            _consumer_bar_sync()
 
     # ------------------------------------------------------------------
     # FC2 Direct-Reduce Row Emit & Ping-Pong 8-Row Fallback Epilogue

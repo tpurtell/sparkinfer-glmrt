@@ -1856,8 +1856,6 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         self.broadcast_svh = bool(broadcast_svh)
         self.full_rotation_output_bf16 = str(full_rotation_output_dtype) == "bf16"
         self.ws_prerotate = False
-        self.ws_dynamic = bool(dynamic_tiles)
-        self.ws_bidir_claim = bool(self.ws_dynamic)
         self.ws_stream_store = False
         self.ws_claim_state_words = 0
         self.ws_rot_ctas_per_sm = int(self.WS_ROT_CTAS_PER_SM)
@@ -1870,6 +1868,10 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             and not self.broadcast_suh and not self.broadcast_svh
             and fc2_ep_rows in (None, 4)
         )
+        # On wide split-trellis tiles let each CTA claim work as soon as
+        # it retires. The existing workspace counter resets at kernel exit.
+        self.ws_dynamic = bool(dynamic_tiles) or (self.ws_gather_routes and self.ws_bits == (4, 6))
+        self.ws_bidir_claim = self.ws_dynamic
         self.ws_target_cc = cc
         if prerotate is None:
             self.ws_prerotate_a8 = fitq_ws_a8_prerotate_default(
@@ -2064,7 +2066,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             self._layout_fc1["bc_stages"],
             self._layout_fc2["a_stages"],
             self._layout_fc2["bc_stages"],
-        ) + (("gather_routes_v1",) if self.ws_gather_routes else ())
+        ) + (("gather_routes_v2",) if self.ws_gather_routes else ())
 
     def _ws_set_phase(self, is_fc1: bool):
         tile_n = self.ws_tiles[0] if is_fc1 else self.ws_tiles[1]
@@ -2488,9 +2490,21 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         part_col = Int64(part * Int32(32))
         route_passes = (self.top_k + 7) // 8
 
+        # A quad owns one expert and H128. For top-4, assign the
+        # otherwise idle upper half-warp to the adjacent H128 of the same
+        # token. Both halves share the expert gather. All H128 butterflies
+        # and integer reductions stay within their original four lanes.
+        pair_blocks = self.ws_gather_routes and self.top_k == 4
+        if cutlass.const_expr(pair_blocks):
+            nblk = Int32(self.hidden_size // 256)
+            total = active_m * nblk
+            quad = quad & Int32(3)
+
         while unit < total:
             tok = unit // nblk
             kb = unit - tok * nblk
+            if cutlass.const_expr(pair_blocks):
+                kb = kb * Int32(2) + (lane >> Int32(4))
             blk_col = Int64(kb) * Int64(128) + part_col
             xb = []
             for i in cutlass.range_constexpr(4):
