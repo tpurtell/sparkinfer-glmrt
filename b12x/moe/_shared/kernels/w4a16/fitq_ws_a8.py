@@ -1901,17 +1901,20 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         self.ws_claim_state_words = 0
         self.ws_rot_ctas_per_sm = int(self.WS_ROT_CTAS_PER_SM)
 
+        long_sm120 = (
+            cc == (12, 0) and int(d.size_m) >= 1024 and block == 64
+            and (hidden, inter, int(d.top_k)) in ((2048, 512, 8), (2048, 1536, 4))
+        )
         # Four warps own each 128-column half in both epilogues. On long
         # SM120 tiles each warp can gather all its route metadata in one LDG.
         self.ws_gather_routes = (
-            cc == (12, 0) and int(d.size_m) >= 1024 and block == 64
-            and (hidden, inter, int(d.top_k)) in ((2048, 512, 8), (2048, 1536, 4))
-            and not self.broadcast_suh and not self.broadcast_svh
+            long_sm120 and not self.broadcast_suh and not self.broadcast_svh
             and fc2_ep_rows in (None, 4)
         )
         # On wide split-trellis tiles let each CTA claim work as soon as
-        # it retires. The existing workspace counter resets at kernel exit.
-        self.ws_dynamic = bool(dynamic_tiles) or (self.ws_gather_routes and self.ws_bits == (4, 6))
+        # it retires, with per-expert or shared (broadcast) SUH alike. The
+        # existing workspace counter resets at kernel exit.
+        self.ws_dynamic = bool(dynamic_tiles) or (long_sm120 and self.ws_bits == (4, 6))
         self.ws_bidir_claim = self.ws_dynamic
         self.ws_target_cc = cc
         if prerotate is None:

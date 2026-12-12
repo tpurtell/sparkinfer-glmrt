@@ -1023,3 +1023,43 @@ def test_large_fitq_prerotation_policy_is_capacity_and_device_specific(inter, to
     assert resolve(4096, (12, 1)).profile_id == "default"
     assert resolve(1024).override_prerotate is None
     assert resolve(4096).override_prerotate is (False if inter == 512 else None)
+
+
+@pytest.mark.parametrize("broadcast_suh", [False, True])
+@pytest.mark.parametrize("inter,topk,experts", [(512, 8, 256), (1536, 4, 64)])
+def test_large_sm120_k4_a8_claims_dynamically_with_shared_suh(monkeypatch, broadcast_suh, inter, topk, experts):
+    """Dynamic K4 A8 tile claims follow the shape, not the per-expert route gather."""
+    from b12x.moe._shared.kernels.w4a16 import fitq_ws_a8 as ws_a8_mod
+    from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots
+
+    class Built(Exception):
+        pass
+
+    init = FitqMixedTrellisWSA8Kernel.__init__
+
+    def stop(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        raise Built(self)
+
+    monkeypatch.setattr(ws_a8_mod, "_resolve_target_cc", lambda: (12, 0))
+    monkeypatch.setattr(FitqMixedTrellisWSA8Kernel, "__init__", stop)
+
+    def kernel(capacity):
+        slots = max_packed_route_slots(capacity * topk, 64, experts)
+        with pytest.raises(Built) as built:
+            mixed_trellis_mod.compile_mixed_trellis(
+                size_m=capacity, hidden_size=2048, intermediate_size=inter,
+                tier0_num_experts=experts - 1, tier1_num_experts=1, route_num_experts=experts,
+                top_k=topk, max_m_blocks=(slots + 63) // 64, sms=188, max_shared_mem=101376,
+                force_tile_config=(64, 256, 64, 256), tier0_bits=4, tier1_bits=6,
+                trellis_codebook="fitq", moe_block_size=64, rotation_input_dtype="bf16",
+                full_rotation_output_dtype="bf16", direct_topk_routes=False,
+                broadcast_suh=broadcast_suh, warp_specialized=True, activations="a8")
+        return built.value.args[0]
+
+    large = kernel(4096)
+    assert isinstance(large, FitqMixedTrellisWSA8Kernel)
+    assert large.ws_dynamic and large.ws_bidir_claim
+    assert large.ws_gather_routes is not broadcast_suh
+    small = kernel(256)
+    assert not small.ws_dynamic and not small.ws_gather_routes
