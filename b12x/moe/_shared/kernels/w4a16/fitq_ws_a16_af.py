@@ -83,11 +83,15 @@ class W4A16MixedTrellisFitqWSAFKernel(FitqWSFc2ArriveMixin, W4A16MixedTrellisWSK
             self.ws_stream_store = self._ws_af_stream_store and (
                 is_fc1 or not self.ws_fc2_in_kernel_finalize
             )
+            self.ws_cur_stream_store = self.ws_stream_store_fc1 if is_fc1 else (
+                self.ws_stream_store_fc2 and not self.ws_fc2_in_kernel_finalize
+            )
 
     def _ws_next_claim(self, is_fc1, j, nclaimed, cta, grid, total_tiles, claim_base,
-                       counter_addr, ptid, n_tiles, block_expert_ids, descriptor_map,
-                       tier0_num_experts, tier1_num_experts, tier0_lo_experts,
-                       tier1_lo_experts, tier0_hi_experts, tier1_hi_experts):
+                       counter_addr, ptid, packed_route_indices, live, n_tiles,
+                       block_expert_ids, descriptor_map, tier0_num_experts,
+                       tier1_num_experts, tier0_lo_experts, tier1_lo_experts,
+                       tier0_hi_experts, tier1_hi_experts):
         # Trace-time dispatch: the FC2 launch claims column-slice-major.
         if not is_fc1 and self.ws_fc2_in_kernel_finalize:
             return self._ws_next_claim_fc2_af(
@@ -97,9 +101,9 @@ class W4A16MixedTrellisFitqWSAFKernel(FitqWSFc2ArriveMixin, W4A16MixedTrellisWSK
             )
         return W4A16MixedTrellisWSKernel._ws_next_claim(
             self, is_fc1, j, nclaimed, cta, grid, total_tiles, claim_base, counter_addr,
-            ptid, n_tiles, block_expert_ids, descriptor_map, tier0_num_experts,
-            tier1_num_experts, tier0_lo_experts, tier1_lo_experts, tier0_hi_experts,
-            tier1_hi_experts,
+            ptid, packed_route_indices, live, n_tiles, block_expert_ids, descriptor_map,
+            tier0_num_experts, tier1_num_experts, tier0_lo_experts, tier1_lo_experts,
+            tier0_hi_experts, tier1_hi_experts,
         )
 
     @cute.jit
