@@ -49,6 +49,10 @@ class FitqTrellisLinear(NativeTrellisLinear):
         self.row_scale_offset = self.k * self.n * self.bits // 8
         self.output_unit_bits = FITQ_OUTPUT_UNIT_BITS[self.fitq]
         self.fitq_decode = FitqDecode(g)
+        self.sm120_decode = None
+        from ._sm120_decode import Sm120Decode, supports_sm120_decode
+        if supports_sm120_decode(g):
+            self.sm120_decode = Sm120Decode(g)
         self.fitq_wide_prefill_enabled = (
             self.input_bf16 and g.get("groups", 1) == 1 and self.max_rows > 64
         )
@@ -218,10 +222,14 @@ class FitqTrellisLinear(NativeTrellisLinear):
         else:
             if sms > Int32(64):
                 if (
-                    cutlass.const_expr(self.splits > 1 and self.n <= 1536)
+                    cutlass.const_expr(
+                        ((self.splits > 1 and self.n <= 1536) or (self.splits >= 4 and self.n >= 512))
+                        if self.is_sm120
+                        else (self.splits > 1 and self.n <= 1536)
+                    )
                     and tiles64 < sms
                 ):
-                    # Narrow underfilled prefill shapes (kv_a N=512, shared_gu N=1024 at m=512)
+                    # Narrow/underfilled multi-split prefill shapes (e.g. qwen4_o 4096x2048 m=256)
                     # saturate SM120 occupancy via split-K + fused-srow reduce.
                     mode = Int32(4)
                 elif tiles64 <= sms + Int32(8) and cutlass.const_expr(w_bits <= 24 * 1024 * 1024 * 8):
@@ -476,6 +484,8 @@ class FitqTrellisLinear(NativeTrellisLinear):
                     self.glmf_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
             else:
                 self.glmf_k8(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream)
+        elif cutlass.const_expr(self.sm120_decode is not None):
+            self.sm120_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
         else:
             self.fitq_decode(inputs, payload, scales, partial, output, rows, rotation_id, cta_limit, stream, live_rows_ptr=live_rows_ptr)
 

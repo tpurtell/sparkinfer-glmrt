@@ -271,6 +271,8 @@ class FitqPrefillA8:
         self.asc_off = ((self.max_rows * self.k + 255) // 256) * 256
         self.bias_off = self.asc_off + ((self.max_rows * (self.k // 128) * 4 + 255) // 256) * 256
         self.part_off = self.bias_off + ((self.max_rows * 4 + 255) // 256) * 256
+        from ._sm120_decode import resolve_target_cc
+        self.is_sm120 = resolve_target_cc() == (12, 0)
 
     def _quant_storage(self):
         class Storage:
@@ -652,6 +654,40 @@ class FitqPrefillA8:
                 a_frag[m_local, 0], a_frag[m_local, 1], a_frag[m_local, 2], a_frag[m_local, 3] = na0, na1, na2, na3
 
     @cute.jit
+    def _imma_128_last_j1_rescaled(
+        self, total: cute.Tensor, iacc: cute.Tensor, a_frag: cute.Tensor,
+        b0: Uint32, b1: Uint32, b2: Uint32, b3: Uint32,
+        asc_kb: Int64, row_base: Int32, r_max: Int32,
+    ):
+        for m_local in cutlass.range_constexpr(4):
+            r0 = min(row_base + Int32(m_local * 16), r_max)
+            r1 = min(row_base + Int32(m_local * 16 + 8), r_max)
+            s0 = ld_global_nc_f32(asc_kb + r0.to(Int64) * Int64(4))
+            s1 = ld_global_nc_f32(asc_kb + r1.to(Int64) * Int64(4))
+            a0, a1, a2, a3 = a_frag[m_local, 0], a_frag[m_local, 1], a_frag[m_local, 2], a_frag[m_local, 3]
+            d0, d1, d2, d3 = imma_m16n8k32_s8(
+                iacc[m_local, 2, 0], iacc[m_local, 2, 1], iacc[m_local, 2, 2], iacc[m_local, 2, 3],
+                a0, a1, a2, a3, b0, b1,
+            )
+            iacc[m_local, 2, 0], iacc[m_local, 2, 1], iacc[m_local, 2, 2], iacc[m_local, 2, 3] = d0, d1, d2, d3
+            for n in cutlass.range_constexpr(2):
+                total[m_local, n, 0] = a8_rescale(total[m_local, n, 0], iacc[m_local, n, 0], s0)
+                total[m_local, n, 1] = a8_rescale(total[m_local, n, 1], iacc[m_local, n, 1], s0)
+                total[m_local, n, 2] = a8_rescale(total[m_local, n, 2], iacc[m_local, n, 2], s1)
+                total[m_local, n, 3] = a8_rescale(total[m_local, n, 3], iacc[m_local, n, 3], s1)
+            d0, d1, d2, d3 = imma_m16n8k32_s8(
+                iacc[m_local, 3, 0], iacc[m_local, 3, 1], iacc[m_local, 3, 2], iacc[m_local, 3, 3],
+                a0, a1, a2, a3, b2, b3,
+            )
+            iacc[m_local, 3, 0], iacc[m_local, 3, 1], iacc[m_local, 3, 2], iacc[m_local, 3, 3] = d0, d1, d2, d3
+            for n_rel in cutlass.range_constexpr(2):
+                n = 2 + n_rel
+                total[m_local, n, 0] = a8_rescale(total[m_local, n, 0], iacc[m_local, n, 0], s0)
+                total[m_local, n, 1] = a8_rescale(total[m_local, n, 1], iacc[m_local, n, 1], s0)
+                total[m_local, n, 2] = a8_rescale(total[m_local, n, 2], iacc[m_local, n, 2], s1)
+                total[m_local, n, 3] = a8_rescale(total[m_local, n, 3], iacc[m_local, n, 3], s1)
+
+    @cute.jit
     def _consume_128_a8_tile(
         self, total: cute.Tensor, m_block: Int32, nb: Int32,
         scratch_t: cute.Tensor, payload_t: cute.Tensor, output_t: cute.Tensor,
@@ -703,29 +739,44 @@ class FitqPrefillA8:
                 else:
                     bj1_0, bj1_1, bj1_2, bj1_3 = _ld_ring_v4_u32_offset(cons_b_base + s_off, 4608)
                     self._imma_128_half_j(iacc, a_frag, bj0_0, bj0_1, bj0_2, bj0_3, 0, False, cons_a_base0, Int32(0))
-                    self._imma_128_half_j(iacc, a_frag, bj1_0, bj1_1, bj1_2, bj1_3, 1, False, cons_a_base0, Int32(0))
+                    if cutlass.const_expr(self.is_sm120):
+                        asc_kb = scratch_t.iterator.toint() + Int64(self.asc_off) + (kb.to(Int64) * rows.to(Int64)) * Int64(4)
+                        self._imma_128_last_j1_rescaled(total, iacc, a_frag, bj1_0, bj1_1, bj1_2, bj1_3, asc_kb, row_base, r_max)
+                    else:
+                        self._imma_128_half_j(iacc, a_frag, bj1_0, bj1_1, bj1_2, bj1_3, 1, False, cons_a_base0, Int32(0))
                     _mbar_arrive(bar_empty + stage * Int32(8))
                     step_k128 += Int32(1)
-            asc_kb = scratch_t.iterator.toint() + Int64(self.asc_off) + (kb.to(Int64) * rows.to(Int64)) * Int64(4)
-            for m_local in cutlass.range_constexpr(4):
-                r0 = min(row_base + Int32(m_local * 16), r_max)
-                r1 = min(row_base + Int32(m_local * 16 + 8), r_max)
-                s0 = ld_global_nc_f32(asc_kb + r0.to(Int64) * Int64(4))
-                s1 = ld_global_nc_f32(asc_kb + r1.to(Int64) * Int64(4))
-                for n in cutlass.range_constexpr(4):
-                    total[m_local, n, 0] = a8_rescale(total[m_local, n, 0], iacc[m_local, n, 0], s0)
-                    total[m_local, n, 1] = a8_rescale(total[m_local, n, 1], iacc[m_local, n, 1], s0)
-                    total[m_local, n, 2] = a8_rescale(total[m_local, n, 2], iacc[m_local, n, 2], s1)
-                    total[m_local, n, 3] = a8_rescale(total[m_local, n, 3], iacc[m_local, n, 3], s1)
-            if kb + Int32(1) < num_kb:
-                n_stage = (step_k128 & Int32(1)) * Int32(2)
-                ns_off = n_stage * Int32(_A8_P128_STAGE_BYTES)
-                _mbar_wait_ticks(bar_full + n_stage * Int32(8), (step_k128 >> Int32(1)) & Int32(1))
+            if cutlass.const_expr(self.is_sm120):
+                if kb + Int32(1) < num_kb:
+                    n_stage = (step_k128 & Int32(1)) * Int32(2)
+                    ns_off = n_stage * Int32(_A8_P128_STAGE_BYTES)
+                    _mbar_wait_ticks(bar_full + n_stage * Int32(8), (step_k128 >> Int32(1)) & Int32(1))
+                    for m_local in cutlass.range_constexpr(4):
+                        a_frag[m_local, 0], a_frag[m_local, 1], a_frag[m_local, 2], a_frag[m_local, 3] = (
+                            ldmatrix_m8n8x4_b16_offset(cons_a_base0 + ns_off, m_local * 1024)
+                        )
+                    bj0_0, bj0_1, bj0_2, bj0_3 = _ld_ring_v4_u32_offset(cons_b_base + ns_off, 0)
+            else:
+                asc_kb = scratch_t.iterator.toint() + Int64(self.asc_off) + (kb.to(Int64) * rows.to(Int64)) * Int64(4)
                 for m_local in cutlass.range_constexpr(4):
-                    a_frag[m_local, 0], a_frag[m_local, 1], a_frag[m_local, 2], a_frag[m_local, 3] = (
-                        ldmatrix_m8n8x4_b16_offset(cons_a_base0 + ns_off, m_local * 1024)
-                    )
-                bj0_0, bj0_1, bj0_2, bj0_3 = _ld_ring_v4_u32_offset(cons_b_base + ns_off, 0)
+                    r0 = min(row_base + Int32(m_local * 16), r_max)
+                    r1 = min(row_base + Int32(m_local * 16 + 8), r_max)
+                    s0 = ld_global_nc_f32(asc_kb + r0.to(Int64) * Int64(4))
+                    s1 = ld_global_nc_f32(asc_kb + r1.to(Int64) * Int64(4))
+                    for n in cutlass.range_constexpr(4):
+                        total[m_local, n, 0] = a8_rescale(total[m_local, n, 0], iacc[m_local, n, 0], s0)
+                        total[m_local, n, 1] = a8_rescale(total[m_local, n, 1], iacc[m_local, n, 1], s0)
+                        total[m_local, n, 2] = a8_rescale(total[m_local, n, 2], iacc[m_local, n, 2], s1)
+                        total[m_local, n, 3] = a8_rescale(total[m_local, n, 3], iacc[m_local, n, 3], s1)
+                if kb + Int32(1) < num_kb:
+                    n_stage = (step_k128 & Int32(1)) * Int32(2)
+                    ns_off = n_stage * Int32(_A8_P128_STAGE_BYTES)
+                    _mbar_wait_ticks(bar_full + n_stage * Int32(8), (step_k128 >> Int32(1)) & Int32(1))
+                    for m_local in cutlass.range_constexpr(4):
+                        a_frag[m_local, 0], a_frag[m_local, 1], a_frag[m_local, 2], a_frag[m_local, 3] = (
+                            ldmatrix_m8n8x4_b16_offset(cons_a_base0 + ns_off, m_local * 1024)
+                        )
+                    bj0_0, bj0_1, bj0_2, bj0_3 = _ld_ring_v4_u32_offset(cons_b_base + ns_off, 0)
 
         tid_e = Int32(cute.arch.thread_idx()[0])
         lane_e = tid_e & Int32(31)
@@ -1005,41 +1056,97 @@ class FitqPrefillA8:
                         a_frag[m_local, 0], a_frag[m_local, 1], a_frag[m_local, 2], a_frag[m_local, 3] = na0, na1, na2, na3
                     _mbar_arrive(bar_empty + stage * Int32(8))
                 else:
-                    for m_local in cutlass.range_constexpr(2):
-                        a0, a1, a2, a3 = a_frag[m_local, 0], a_frag[m_local, 1], a_frag[m_local, 2], a_frag[m_local, 3]
-                        for j in cutlass.range_constexpr(2):
-                            n0, n1 = 2 * j, 2 * j + 1
-                            d0, d1, d2, d3 = imma_m16n8k32_s8(
-                                iacc[m_local, n0, 0], iacc[m_local, n0, 1], iacc[m_local, n0, 2], iacc[m_local, n0, 3],
-                                a0, a1, a2, a3, b1[j, 0], b1[j, 1],
-                            )
-                            iacc[m_local, n0, 0], iacc[m_local, n0, 1], iacc[m_local, n0, 2], iacc[m_local, n0, 3] = d0, d1, d2, d3
-                            d0, d1, d2, d3 = imma_m16n8k32_s8(
-                                iacc[m_local, n1, 0], iacc[m_local, n1, 1], iacc[m_local, n1, 2], iacc[m_local, n1, 3],
-                                a0, a1, a2, a3, b1[j, 2], b1[j, 3],
-                            )
-                            iacc[m_local, n1, 0], iacc[m_local, n1, 1], iacc[m_local, n1, 2], iacc[m_local, n1, 3] = d0, d1, d2, d3
-                    _mbar_arrive(bar_empty + stage * Int32(8))
-                    step_k128 += Int32(1)
-                    if kb + Int32(1) < kb_end:
-                        n_stage = (step_k128 & Int32(1)) * Int32(2)
-                        ns_off = n_stage * Int32(_A8_P64_STAGE_BYTES)
-                        _mbar_wait_ticks(bar_full + n_stage * Int32(8), (step_k128 >> Int32(1)) & Int32(1))
-                        b0[0, 0], b0[0, 1], b0[0, 2], b0[0, 3] = _ld_ring_v4_u32_offset(cons_b_base + ns_off, 0)
-                        b0[1, 0], b0[1, 1], b0[1, 2], b0[1, 3] = _ld_ring_v4_u32_offset(cons_b_base + ns_off, 512)
+                    if cutlass.const_expr(self.is_sm120):
+                        asc_kb = asc_ptr + (kb.to(Int64) * rows.to(Int64)) * Int64(4)
+                        sc_m = cute.make_rmem_tensor((2, 2), Float32)
                         for m_local in cutlass.range_constexpr(2):
-                            a_frag[m_local, 0], a_frag[m_local, 1], a_frag[m_local, 2], a_frag[m_local, 3] = (
-                                ldmatrix_m8n8x4_b16_offset(cons_a_base0 + ns_off, m_local * 1024)
+                            sc_m[m_local, 0] = ld_global_nc_f32(asc_kb + r0_c[m_local].to(Int64) * Int64(4))
+                            sc_m[m_local, 1] = ld_global_nc_f32(asc_kb + r1_c[m_local].to(Int64) * Int64(4))
+                        for m_local in cutlass.range_constexpr(2):
+                            a0, a1, a2, a3 = a_frag[m_local, 0], a_frag[m_local, 1], a_frag[m_local, 2], a_frag[m_local, 3]
+                            d0, d1, d2, d3 = imma_m16n8k32_s8(
+                                iacc[m_local, 0, 0], iacc[m_local, 0, 1], iacc[m_local, 0, 2], iacc[m_local, 0, 3],
+                                a0, a1, a2, a3, b1[0, 0], b1[0, 1],
                             )
-            asc_kb = asc_ptr + (kb.to(Int64) * rows.to(Int64)) * Int64(4)
-            for m_local in cutlass.range_constexpr(2):
-                s0 = ld_global_nc_f32(asc_kb + r0_c[m_local].to(Int64) * Int64(4))
-                s1 = ld_global_nc_f32(asc_kb + r1_c[m_local].to(Int64) * Int64(4))
-                for n in cutlass.range_constexpr(4):
-                    total[m_local, n, 0] = a8_rescale(total[m_local, n, 0], iacc[m_local, n, 0], s0)
-                    total[m_local, n, 1] = a8_rescale(total[m_local, n, 1], iacc[m_local, n, 1], s0)
-                    total[m_local, n, 2] = a8_rescale(total[m_local, n, 2], iacc[m_local, n, 2], s1)
-                    total[m_local, n, 3] = a8_rescale(total[m_local, n, 3], iacc[m_local, n, 3], s1)
+                            iacc[m_local, 0, 0], iacc[m_local, 0, 1], iacc[m_local, 0, 2], iacc[m_local, 0, 3] = d0, d1, d2, d3
+                            d0, d1, d2, d3 = imma_m16n8k32_s8(
+                                iacc[m_local, 1, 0], iacc[m_local, 1, 1], iacc[m_local, 1, 2], iacc[m_local, 1, 3],
+                                a0, a1, a2, a3, b1[0, 2], b1[0, 3],
+                            )
+                            iacc[m_local, 1, 0], iacc[m_local, 1, 1], iacc[m_local, 1, 2], iacc[m_local, 1, 3] = d0, d1, d2, d3
+                            d0, d1, d2, d3 = imma_m16n8k32_s8(
+                                iacc[m_local, 2, 0], iacc[m_local, 2, 1], iacc[m_local, 2, 2], iacc[m_local, 2, 3],
+                                a0, a1, a2, a3, b1[1, 0], b1[1, 1],
+                            )
+                            iacc[m_local, 2, 0], iacc[m_local, 2, 1], iacc[m_local, 2, 2], iacc[m_local, 2, 3] = d0, d1, d2, d3
+                            s0, s1 = sc_m[m_local, 0], sc_m[m_local, 1]
+                            for n in cutlass.range_constexpr(2):
+                                total[m_local, n, 0] = a8_rescale(total[m_local, n, 0], iacc[m_local, n, 0], s0)
+                                total[m_local, n, 1] = a8_rescale(total[m_local, n, 1], iacc[m_local, n, 1], s0)
+                                total[m_local, n, 2] = a8_rescale(total[m_local, n, 2], iacc[m_local, n, 2], s1)
+                                total[m_local, n, 3] = a8_rescale(total[m_local, n, 3], iacc[m_local, n, 3], s1)
+                            d0, d1, d2, d3 = imma_m16n8k32_s8(
+                                iacc[m_local, 3, 0], iacc[m_local, 3, 1], iacc[m_local, 3, 2], iacc[m_local, 3, 3],
+                                a0, a1, a2, a3, b1[1, 2], b1[1, 3],
+                            )
+                            iacc[m_local, 3, 0], iacc[m_local, 3, 1], iacc[m_local, 3, 2], iacc[m_local, 3, 3] = d0, d1, d2, d3
+                        _mbar_arrive(bar_empty + stage * Int32(8))
+                        step_k128 += Int32(1)
+                        if kb + Int32(1) < kb_end:
+                            n_stage = (step_k128 & Int32(1)) * Int32(2)
+                            ns_off = n_stage * Int32(_A8_P64_STAGE_BYTES)
+                            _mbar_wait_ticks(bar_full + n_stage * Int32(8), (step_k128 >> Int32(1)) & Int32(1))
+                            b0[0, 0], b0[0, 1], b0[0, 2], b0[0, 3] = _ld_ring_v4_u32_offset(cons_b_base + ns_off, 0)
+                            b0[1, 0], b0[1, 1], b0[1, 2], b0[1, 3] = _ld_ring_v4_u32_offset(cons_b_base + ns_off, 512)
+                            for m_local in cutlass.range_constexpr(2):
+                                a_frag[m_local, 0], a_frag[m_local, 1], a_frag[m_local, 2], a_frag[m_local, 3] = (
+                                    ldmatrix_m8n8x4_b16_offset(cons_a_base0 + ns_off, m_local * 1024)
+                                )
+                        for m_local in cutlass.range_constexpr(2):
+                            s0, s1 = sc_m[m_local, 0], sc_m[m_local, 1]
+                            for n_rel in cutlass.range_constexpr(2):
+                                n = 2 + n_rel
+                                total[m_local, n, 0] = a8_rescale(total[m_local, n, 0], iacc[m_local, n, 0], s0)
+                                total[m_local, n, 1] = a8_rescale(total[m_local, n, 1], iacc[m_local, n, 1], s0)
+                                total[m_local, n, 2] = a8_rescale(total[m_local, n, 2], iacc[m_local, n, 2], s1)
+                                total[m_local, n, 3] = a8_rescale(total[m_local, n, 3], iacc[m_local, n, 3], s1)
+                    else:
+                        for m_local in cutlass.range_constexpr(2):
+                            a0, a1, a2, a3 = a_frag[m_local, 0], a_frag[m_local, 1], a_frag[m_local, 2], a_frag[m_local, 3]
+                            for j in cutlass.range_constexpr(2):
+                                n0, n1 = 2 * j, 2 * j + 1
+                                d0, d1, d2, d3 = imma_m16n8k32_s8(
+                                    iacc[m_local, n0, 0], iacc[m_local, n0, 1], iacc[m_local, n0, 2], iacc[m_local, n0, 3],
+                                    a0, a1, a2, a3, b1[j, 0], b1[j, 1],
+                                )
+                                iacc[m_local, n0, 0], iacc[m_local, n0, 1], iacc[m_local, n0, 2], iacc[m_local, n0, 3] = d0, d1, d2, d3
+                                d0, d1, d2, d3 = imma_m16n8k32_s8(
+                                    iacc[m_local, n1, 0], iacc[m_local, n1, 1], iacc[m_local, n1, 2], iacc[m_local, n1, 3],
+                                    a0, a1, a2, a3, b1[j, 2], b1[j, 3],
+                                )
+                                iacc[m_local, n1, 0], iacc[m_local, n1, 1], iacc[m_local, n1, 2], iacc[m_local, n1, 3] = d0, d1, d2, d3
+                        _mbar_arrive(bar_empty + stage * Int32(8))
+                        step_k128 += Int32(1)
+                        if kb + Int32(1) < kb_end:
+                            n_stage = (step_k128 & Int32(1)) * Int32(2)
+                            ns_off = n_stage * Int32(_A8_P64_STAGE_BYTES)
+                            _mbar_wait_ticks(bar_full + n_stage * Int32(8), (step_k128 >> Int32(1)) & Int32(1))
+                            b0[0, 0], b0[0, 1], b0[0, 2], b0[0, 3] = _ld_ring_v4_u32_offset(cons_b_base + ns_off, 0)
+                            b0[1, 0], b0[1, 1], b0[1, 2], b0[1, 3] = _ld_ring_v4_u32_offset(cons_b_base + ns_off, 512)
+                            for m_local in cutlass.range_constexpr(2):
+                                a_frag[m_local, 0], a_frag[m_local, 1], a_frag[m_local, 2], a_frag[m_local, 3] = (
+                                    ldmatrix_m8n8x4_b16_offset(cons_a_base0 + ns_off, m_local * 1024)
+                                )
+            if cutlass.const_expr(not self.is_sm120):
+                asc_kb = asc_ptr + (kb.to(Int64) * rows.to(Int64)) * Int64(4)
+                for m_local in cutlass.range_constexpr(2):
+                    s0 = ld_global_nc_f32(asc_kb + r0_c[m_local].to(Int64) * Int64(4))
+                    s1 = ld_global_nc_f32(asc_kb + r1_c[m_local].to(Int64) * Int64(4))
+                    for n in cutlass.range_constexpr(4):
+                        total[m_local, n, 0] = a8_rescale(total[m_local, n, 0], iacc[m_local, n, 0], s0)
+                        total[m_local, n, 1] = a8_rescale(total[m_local, n, 1], iacc[m_local, n, 1], s0)
+                        total[m_local, n, 2] = a8_rescale(total[m_local, n, 2], iacc[m_local, n, 2], s1)
+                        total[m_local, n, 3] = a8_rescale(total[m_local, n, 3], iacc[m_local, n, 3], s1)
             kb += Int32(1)
 
         if cutlass.const_expr(to_partial):
