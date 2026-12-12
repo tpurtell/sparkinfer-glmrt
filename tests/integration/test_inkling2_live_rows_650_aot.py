@@ -202,7 +202,6 @@ with exportable_compilation():
         assert live.operands[-1].dtype == torch.int32 and live.operands[-1].align == 4, label
         assert live.scalars == base.scalars, label
         assert live.geometry.pop("live_rows") is True, label
-        live.geometry.pop("masked_route_id", None)
         assert live.geometry == base.geometry, label
         for prog, sym in ((base, f"{{label}}_base"), (live, f"{{label}}_live")):
             prog.export_to_c(str(out_dir), sym, sym)

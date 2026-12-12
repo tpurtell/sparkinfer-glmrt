@@ -208,7 +208,7 @@ def compile_inkling2_router_aot(*, experts=384, topk=8, route_scale=1., max_rows
         scalars=(Scalar("rows"),),
         key=(experts, topk, route_scale, max_rows) + (("live_rows",) if live_rows else ()),
         geometry=dict(experts=experts, topk=topk, route_scale=route_scale, max_rows=max_rows,
-                      **({"live_rows": True, "masked_route_id": -1} if live_rows else {})), doc=__doc__)
+                      **({"live_rows": True} if live_rows else {})), doc=__doc__)
 
 
 def compile_inkling2_gate_aot(*, width, situ=False, gate_cap=4., up_cap=25., max_rows=4096,
