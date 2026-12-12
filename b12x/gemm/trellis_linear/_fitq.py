@@ -8,8 +8,9 @@ value order; the storage contract is GPTQModel ``docs/exl3-fitq-layout.md``:
 - ``fitq_t4`` (K4, 32 words): ``T[2j] = C[j]``, ``T[2j+1] = F[j]``.
 - ``fitq_t6`` (K6, 48 words): ``T[3j] = C[j]``, ``T[3j+1+h] = F[2j+h]``.
 - ``fitq_plain8`` (K8): byte ``p`` of the tile is value ``p``; ``q = u - 128``.
-- ``fitq_t2`` (K2, 16 words) and ``fitq_t3`` (K3, 24 words): one FITQ SyAv stream
-  (``FORMAT.md`` 6.1/6.2, layout section 3.3) stored as is, ``kS`` = 8 / 12 bits per step.
+- ``fitq_t2`` (K2, 16 words), ``fitq_t2p5`` (2.5 bpw, width key 25, 20 words) and
+  ``fitq_t3`` (K3, 24 words): one FITQ SyAv stream (``FORMAT.md`` 6.1/6.2, layout
+  section 3.3) stored as is, ``kS`` = 8 / 10 / 12 bits per step.
 
 Lane ``l`` holds steps ``2l`` and ``2l+1`` (group ``j = l >> 1``, phases
 ``2*(l & 1)`` and ``2*(l & 1) + 1``), so a lane decodes from its group's coarse
@@ -19,7 +20,7 @@ Decoded fragments are the exact integers ``2*q - 2*centre`` (``u - 128`` for
 plain8) in FP16; they are also exact in BF16. The per-output row scale and the
 code unit multiply the FP32 GEMM output, before the caller's output Hadamard:
 ``output[n] *= fp32(srow[n]) * unit / 2``. The FP16 ``srow`` vector follows the
-tile payload: ``payload[tiles * 32 * bits + 2 * n]``.
+tile payload: ``payload[tiles * fitq_tile_bytes(code) + 2 * n]``.
 
 The SyAv centre ``32347/256`` is not a half-integer, so its codes have no exact
 ``2q - 2c`` fragment: SyAv fragments are the exact integers ``q - 128`` and the
@@ -43,9 +44,10 @@ FITQ_PLAIN8 = "fitq_plain8"
 FITQ_BITS = {FITQ_T4: 4, FITQ_T6: 6, FITQ_PLAIN8: 8}
 FITQ_CODEBOOKS = tuple(FITQ_BITS)
 FITQ_T2 = "fitq_t2"
+FITQ_T2P5 = "fitq_t2p5"
 FITQ_T3 = "fitq_t3"
 # SyAv step width kS per code (FORMAT.md 6.2): a tile is 64 steps, 2*kS words.
-FITQ_SYAV_KS = {FITQ_T2: 8, FITQ_T3: 12}
+FITQ_SYAV_KS = {FITQ_T2: 8, FITQ_T2P5: 10, FITQ_T3: 12}
 FITQ_SYAV_K = (0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED)
 FITQ_SYAV_MASK = 0x87878787
 # FP16 bits of 128 - 32347/256 = 421/256, exact in FP16 (and the fragment is q - 128).
@@ -57,7 +59,7 @@ FITQ_K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
 FITQ_CENTRE2 = {FITQ_T4: 57, FITQ_T6: 225}
 # FP32 bits of the factor applied with the row scale: unit / 2, or one.
 FITQ_OUTPUT_UNIT_BITS = {FITQ_T4: 0x3D762ACF, FITQ_T6: 0x3C96A4F8, FITQ_PLAIN8: 0x3F800000,
-                         FITQ_T2: 0x3C99E99B, FITQ_T3: 0x3CAB35F1}
+                         FITQ_T2: 0x3C99E99B, FITQ_T2P5: 0x3CA84241, FITQ_T3: 0x3CAB35F1}
 
 
 def is_fitq(codebook) -> bool:
@@ -66,13 +68,21 @@ def is_fitq(codebook) -> bool:
 
 
 def is_fitq_syav(codebook) -> bool:
-    """True for a FITQ SyAv code id (``fitq_t2`` / ``fitq_t3``)."""
+    """True for a FITQ SyAv code id (``fitq_t2`` / ``fitq_t2p5`` / ``fitq_t3``)."""
     return isinstance(codebook, str) and codebook in FITQ_SYAV_KS
+
+
+def fitq_tile_bytes(codebook: str) -> int:
+    """Bytes of one 16x16 tile of ``codebook``: ``8 * kS`` for SyAv (80 for ``fitq_t2p5``), else ``32 * K``."""
+    if codebook in FITQ_SYAV_KS:
+        return 8 * FITQ_SYAV_KS[codebook]
+    return 32 * FITQ_BITS[codebook]
 
 
 def fitq_payload_bytes(input_features: int, output_features: int, codebook: str) -> int:
     """Tile bytes plus the trailing FP16 row scales."""
-    return input_features * output_features * FITQ_BITS[codebook] // 8 + 2 * output_features
+    tiles = (input_features // 16) * (output_features // 16)
+    return tiles * fitq_tile_bytes(codebook) + 2 * output_features
 
 
 def fitq_lane_words(lane: Int32, kind: str):
@@ -756,9 +766,10 @@ def fitq_syav_lane_layout(lane: Int32, kind: str):
     stream bits from ``a = kS*(2l+1) - 32`` (mod ``B = 64*kS``), word ``w0 =
     a >> 5`` at bit offset ``o0 = a & 31``; step ``2l + 1`` starts ``kS`` bits
     later at ``o0 + kS``, which crosses into the next word pair when it
-    reaches 32 (``cross``; only ``fitq_t3`` can, ``fitq_t2`` ends at bit 32
-    exactly, which the clamped funnel shift takes). ``w1``/``w2`` are the
-    following words, circular over the tile's ``2*kS`` words.
+    passes 32 (``cross``; ``fitq_t2p5`` and ``fitq_t3`` can, ``fitq_t2`` ends
+    at bit 32 exactly, which the clamped funnel shift takes; so does an
+    uncrossed ``o1 = 32``). ``w1``/``w2`` are the following words, circular
+    over the tile's ``2*kS`` words.
     """
     ks = FITQ_SYAV_KS[kind]
     stream_bits = 64 * ks

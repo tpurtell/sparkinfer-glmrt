@@ -14,8 +14,13 @@ setting; four are defined:
 
 ``fitq`` (MC-FITQ, :mod:`b12x.gemm.trellis_linear._fitq`) is a routed-expert
 codebook of the mixed Trellis kernels only: K4 tiles are ``fitq_t4`` and K6
-tiles ``fitq_t6`` (split trellis), K2 ``fitq_t2`` and K3 ``fitq_t3`` (SyAv). It is not a BTX or fused-MoE codebook, so it stays out of
+tiles ``fitq_t6`` (split trellis), K2 ``fitq_t2``, K2.5 ``fitq_t2p5`` and K3
+``fitq_t3`` (SyAv). It is not a BTX or fused-MoE codebook, so it stays out of
 :data:`CODEBOOKS`; :func:`normalize_mixed_codebook` admits it.
+
+A tier's integer width key is its FITQ code id: ``K`` bits per weight for the
+integer-rate codes, ``10 * rate`` for a non-integer rate (``fitq_t2p5`` is
+25). Tile sizes always come from :func:`trellis_tile_u32`, never ``8 * key``.
 
 This module is torch-free. Kernel modules embed the ids as compile-time
 constants, so the ids participate in kernel cache keys.
@@ -30,10 +35,29 @@ SQG_FP16 = "sqg_fp16"
 
 CODEBOOKS: tuple[str, ...] = (MCG, MUL1, SQG_E4M3, SQG_FP16)
 FITQ = "fitq"
+# The width key (FITQ code id) of the 2.5 bpw SyAv code: 10 * rate.
+FITQ_T2P5_BITS = 25
 # Mixed Trellis decode id of each FITQ width (the per-tier code).
-FITQ_CODES: dict[int, str] = {2: "fitq_t2", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6"}
-# The SyAv widths: cooperative and warp-specialized A16, fused WS A8 (no A8 retrofit or K4-decode kernel).
-FITQ_SYAV_WIDTHS = frozenset({2, 3})
+FITQ_CODES: dict[int, str] = {
+    2: "fitq_t2", FITQ_T2P5_BITS: "fitq_t2p5", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6"}
+# The SyAv widths. t2/t3 run the cooperative and warp-specialized A16 kernels
+# and the fused WS A8 kernel (no A8 retrofit or K4-decode kernel); t2p5 runs
+# the cooperative A16 kernel only.
+FITQ_SYAV_WIDTHS = frozenset({2, FITQ_T2P5_BITS, 3})
+# u32 stream words per 16x16 tile of the width keys that are not bits per
+# weight (16 * rate int16); every other key K holds 8 * K words.
+_TILE_U32_BY_KEY: dict[int, int] = {FITQ_T2P5_BITS: 20}
+
+
+def trellis_tile_u32(bits: int) -> int:
+    """u32 words of one 16x16 ``trellis_t256`` tile of width key ``bits``."""
+    bits = int(bits)
+    return _TILE_U32_BY_KEY.get(bits, 8 * bits)
+
+
+def trellis_tile_bytes(bits: int) -> int:
+    """Bytes of one 16x16 ``trellis_t256`` tile of width key ``bits`` (80 for t2p5)."""
+    return 4 * trellis_tile_u32(bits)
 
 MCG_MULTIPLIER = 0xCBAC1FED
 MUL1_MULTIPLIER = 0x83DCD12D
@@ -92,4 +116,5 @@ def validate_codebook_bits(codebook: str, bits: int) -> None:
         raise ValueError("sqg_fp16 is defined only for uniform K5/K6")
     if codebook == FITQ and bits not in FITQ_CODES:
         raise ValueError(
-            "fitq routed experts are defined only for K2 (t2), K3 (t3), K4 (t4) and K6 (t6)")
+            "fitq routed experts are defined only for K2 (t2), K2.5 (t2p5, key 25), "
+            "K3 (t3), K4 (t4) and K6 (t6)")
