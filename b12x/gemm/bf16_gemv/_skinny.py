@@ -26,6 +26,7 @@ from b12x._lib.live_rows import exit_thread, load_live_rows
 __all__ = [
     "COMPENSATED_TILES_BY_ROWS",
     "DECODE_TMA_TILES",
+    "ERGO_STATIC_TILES",
     "RoutedBf16Projection",
     "RowTiledBf16Projection",
     "RowTiledSkinnyBf16Gemv",
@@ -34,6 +35,7 @@ __all__ = [
     "TmaBf16Projection",
     "decode_tma_tiles",
     "default_decode_tma_tiles",
+    "ergo_static_tiles",
     "prefill_config",
     "skinny_config",
     "skinny_max_rows",
@@ -538,6 +540,28 @@ def default_decode_tma_tiles(n: int, k: int) -> tuple:
     if n <= 4096:
         return ((16, 1, 4, 16, 32, 10), (32, 2, 2, 32, 32, 10), (64, 2, 2, 64, 64, 6))
     return ((16, 1, 4, 16, 64, 9), (32, 2, 2, 32, 64, 8), (64, 2, 2, 64, 64, 6))
+
+
+# Ergo's static BF16 core (the ``*_static`` exports; Ergo only, so no other family's
+# programs change). ``prefill_config`` launched N / 128 CTAs at every row count (the
+# 256-expert router 4 CTAs on 188 SMs). Each entry retiles the same uncompensated K16 MMA
+# accumulation: bitwise identical to prefill_config at every row count
+# (benchmarks/bench_cuteafd_ergo_decode_tiles.py, 0 mismatches). SM120 RTX PRO 6000, back-to-back
+# launches over L2-exceeding weight copies, us per launch at rows 1 / 16 / 64:
+#   router 256x8192 F32   30.8 / 30.9 / 30.9  ->   9.7 /  9.5 / 14.7
+#   wo|shared 8192x8192   86.8 / 87.5 / 88.1  ->  83.3 / 83.7 / 84.9
+#   qkv 10240x8192       107.2 / 107.8 / 109.5 -> 103.6 / 104.0 / 106.0
+# Rows past 64 (prefill) keep prefill_config.
+ERGO_STATIC_TILES = {
+    (256, 8192): ((16, 1, 2, 16, 16, 6, 128), (64, 2, 2, 32, 32, 8)),
+    (8192, 8192): ((16, 1, 4, 16, 64, 8), (64, 2, 2, 32, 64, 6)),
+    (10240, 8192): ((16, 1, 4, 16, 64, 8), (64, 2, 2, 32, 64, 6)),
+}
+
+
+def ergo_static_tiles(n: int, k: int) -> tuple:
+    """``ERGO_STATIC_TILES`` row tiles of one Ergo static projection, or () (``prefill_config``)."""
+    return ERGO_STATIC_TILES.get((int(n), int(k)), ())
 
 
 def decode_tma_tiles(n: int, k: int) -> tuple:

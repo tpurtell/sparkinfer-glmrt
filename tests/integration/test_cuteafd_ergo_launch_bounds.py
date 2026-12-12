@@ -127,3 +127,60 @@ def test_expert_partial_validate_scalars_rejects_grid_overflow(monkeypatch, fmt)
     validate((max_rows, max_rows, 0, 0))
     with pytest.raises(ValueError, match="grid.x overflow"):
         validate((max_rows + 1, max_rows + 1, 0, 0))
+
+
+@pytest.mark.parametrize("topk", [1, 4, 16])
+def test_ergo_tp_combine_rejects_topk_other_than_cluster(topk):
+    # Phase 2 maps CTA c to columns 1024c..1024c+1023 (256 threads x 4): only top-8 covers 8192.
+    with pytest.raises(ValueError, match="top-8"):
+        ergo_tp.ErgoTpCombine(8192, topk, "bf16")
+
+
+def _fake_device(monkeypatch, capability, *, offline, clusters):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    monkeypatch.setattr(ergo_tp.aot_target, "is_offline", lambda: offline)
+    probed = []
+    monkeypatch.setattr(ergo_tp, "get_max_active_clusters", lambda n: probed.append(n) or clusters)
+    return probed
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_ergo_tp_cluster_refuses_pre_cluster_targets(monkeypatch, offline):
+    _fake_device(monkeypatch, (8, 9), offline=offline, clusters=1)
+    with pytest.raises(ValueError, match="sm_90\\+.*sm_89"):
+        ergo_tp.require_ergo_tp_cluster()
+
+
+def test_ergo_tp_cluster_refuses_device_without_an_8_cta_cluster(monkeypatch):
+    probed = _fake_device(monkeypatch, (12, 0), offline=False, clusters=0)
+    with pytest.raises(ValueError, match="co-schedules none"):
+        ergo_tp.require_ergo_tp_cluster()
+    assert probed == [8]
+
+
+@pytest.mark.parametrize("capability", [(12, 0), (12, 1)])
+def test_ergo_tp_cluster_accepts_sm12x(monkeypatch, capability):
+    probed = _fake_device(monkeypatch, capability, offline=False, clusters=2)
+    ergo_tp.require_ergo_tp_cluster()
+    assert probed == [8]
+    # Offline export: the target architecture alone decides; no device probe.
+    probed = _fake_device(monkeypatch, capability, offline=True, clusters=0)
+    ergo_tp.require_ergo_tp_cluster()
+    assert probed == []
+
+
+@pytest.mark.parametrize("live_rows", [False, True])
+def test_ergo_tp_combine_export_checks_cluster_before_compiling(monkeypatch, live_rows):
+    def refuse():
+        raise ValueError("no 8-CTA cluster here")
+
+    def never_compile(*_args, **_kwargs):
+        raise AssertionError("compiled after a refused cluster check")
+
+    monkeypatch.setattr(ergo_tp, "require_ergo_tp_cluster", refuse)
+    monkeypatch.setattr(ergo_tp, "compile_program", never_compile)
+    with pytest.raises(ValueError, match="no 8-CTA cluster here"):
+        ergo_tp.compile_ergo_tp_combine_aot(format="bf16", live_rows=live_rows)
