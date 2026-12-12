@@ -2668,8 +2668,10 @@ def compile_mixed_trellis(
 ) -> MixedTrellisCompileResult:
     if row_addresses and not 0 < int(size_m) <= 8192:
         raise ValueError("row-address WS capacity must be in 1..8192")
-    if row_addresses and (not warp_specialized or activations != "a16"):
-        raise ValueError("row addresses require WS A16 (BF16 or E4M3 K32 input)")
+    if row_addresses and (not warp_specialized or (
+        activations != "a16" and (normalize_mixed_codebook(trellis_codebook) != FITQ or a8_schedule == "retrofit")
+    )):
+        raise ValueError("row addresses require WS A16 or fused FITQ WS A8")
     if activations not in ("a16", "a8"):
         raise ValueError(f"unsupported EXL3 activations {activations!r}")
     if activations == "a8" and not warp_specialized:
@@ -2730,11 +2732,11 @@ def compile_mixed_trellis(
     if trellis_codebook == FITQ and (
         compact_weights or paired_boundary is not None
         or (activations == "a8" and not warp_specialized)
-        or row_addresses or input_format != "bf16"
+        or input_format != "bf16"
     ):
         raise ValueError(
             "fitq routed experts run over resident per-expert weights "
-            "(no compact, paired-boundary, non-WS A8, row-address or wire-input variant)"
+            "(no compact, paired-boundary, non-WS A8 or wire-input variant)"
         )
     if activations == "a8" and trellis_codebook not in (MCG, MUL1, FITQ):
         raise ValueError("EXL3 A8 INT8 weight conversion requires MCG, MUL1, or FITQ")
@@ -2805,6 +2807,10 @@ def compile_mixed_trellis(
             **({} if schedule is None else schedule.kernel_options()),
         )
 
+    # Merged waves have many M blocks per expert. Claim adjacent tiles together
+    # to keep each expert's weights in L2 across both segments.
+    if row_addresses and trellis_codebook == FITQ:
+        ws_dynamic_tiles = True
     use_fitq_ws_a8 = False
     if (
         warp_specialized
@@ -2846,7 +2852,7 @@ def compile_mixed_trellis(
         )
         if fused_ok:
             use_fitq_ws_a8 = True
-        elif a8_schedule == "fused" or ws_accum_bits is not None or ws_shared_fc1_rotation:
+        elif row_addresses or a8_schedule == "fused" or ws_accum_bits is not None or ws_shared_fc1_rotation:
             raise ValueError(
                 f"FITQ WS A8 fused schedule is unsupported for this configuration: {fused_reason}"
             )
@@ -2875,6 +2881,7 @@ def compile_mixed_trellis(
                     broadcast_svh=broadcast_svh,
                     accum_bits=ws_accum_bits,
                     shared_fc1_rotation=ws_shared_fc1_rotation,
+                    row_addresses=row_addresses,
                 )
             from .mixed_trellis_ws import W4A16MixedTrellisWSKernel
 
@@ -3140,6 +3147,7 @@ def compile_mixed_trellis(
             size_m=int(size_m),
             slice_halves=int(kernel.ws_fc2_slice_halves),
             tok_exp_rel_off=int(kernel.ws_tok_exp_off - kernel.WS_ACCUM_BASE_OFF),
+            row_addresses=row_addresses,
         )
     else:
         topk_sum = compile_w4a16_topk_sum(
@@ -3259,7 +3267,7 @@ def compile_mixed_trellis(
         compile_args = (
             *compile_args,
             make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(fitq_out_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Int64 if row_addresses else fitq_out_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
             Int32(0),
         )
     raise_if_kernel_resolution_frozen(
@@ -3614,6 +3622,27 @@ def compile_mixed_trellis3(
     return result
 
 
+def _fitq_ws_a8_scratch_contract(launch, rows: int, sms: int) -> FitqWsA8ScratchContract:
+    routes = rows * launch.top_k
+    rot_rows = rows if launch.broadcast_suh else routes
+    projections = 1 if launch.fitq_ws_a8_shared_rotation else 2
+    rot_bytes = rot_rows * launch.hidden_size * projections if launch.fitq_ws_a8_prerotate else 0
+    return FitqWsA8ScratchContract(
+        abi_version=launch.fitq_ws_a8_abi_version,
+        schedule="fused",
+        capacity_rows=routes,
+        hidden_size=launch.hidden_size,
+        intermediate_size=launch.intermediate_size,
+        accum_bits=launch.fitq_ws_a8_accum_bits,
+        workspace_words=max(max(4, launch.blocks_per_sm) * sms + 256, launch.fitq_ws_a8_workspace_words),
+        tok_exp_off=launch.fitq_ws_a8_tok_exp_off,
+        activated_stride_bytes=(launch.intermediate_size + launch.intermediate_size // 16 + 15) & ~15,
+        fc1_rot_bytes=rot_bytes,
+        fc1_meta_bytes=rot_bytes // 16,
+        fc2_alias_mode="none",
+    )
+
+
 def _make_mixed_trellis_buffers(
     launch: MixedTrellisCompileResult | MixedTrellis3CompileResult,
     *,
@@ -3646,52 +3675,18 @@ def _make_mixed_trellis_buffers(
         )
     fc1_cols = 2 * launch.intermediate_size
     if getattr(launch, "fitq_ws_a8_fused_reduce", False):
-        ws_words = max(
-            max(sms * 4, launch.blocks_per_sm * sms) + 256,
-            int(getattr(launch, "fitq_ws_a8_workspace_words", 0)),
-        )
-        workspace = torch.zeros(ws_words, dtype=torch.int32, device=device)
-        use_prerot = bool(getattr(launch, "fitq_ws_a8_prerotate", False))
-        if use_prerot:
-            rot_rows = launch.size_m if getattr(launch, "broadcast_suh", False) else capacity_rows
-            # INT8 rows (two projections, or one shared row) viewed as FP16 words.
-            rot_projs = 1 if getattr(launch, "fitq_ws_a8_shared_rotation", False) else 2
-            rotation_gate = torch.empty(
-                (rot_rows, launch.hidden_size * rot_projs // 2), dtype=torch.float16, device=device
-            )
-            rotation_up = rotation_gate
-            fc1_buf = torch.empty(
-                (rot_rows, max(launch.hidden_size * rot_projs // 32, 1)),
-                dtype=torch.float16,
-                device=device,
-            )
-            fc1_rot_bytes = int(rot_rows) * int(launch.hidden_size) * rot_projs
-            fc1_meta_bytes = int(rot_rows) * (int(launch.hidden_size) * rot_projs // 16)
-        else:
-            rotation_gate = torch.empty((8,), dtype=torch.float16, device=device)
-            rotation_up = rotation_gate
-            fc1_buf = torch.empty((8,), dtype=torch.float16, device=device)
-            fc1_rot_bytes = 0
-            fc1_meta_bytes = 0
+        if launch.row_addresses:
+            return make_mixed_trellis_segment_buffers(launch, rows=launch.size_m, device=device, sms=sms)
+        contract = _fitq_ws_a8_scratch_contract(launch, launch.size_m, sms)
+        workspace = torch.zeros(contract.workspace_words, dtype=torch.int32, device=device)
+        rot_rows = launch.size_m if launch.broadcast_suh else capacity_rows
+        rot_shape = (rot_rows, contract.fc1_rot_bytes // (2 * rot_rows)) if contract.fc1_rot_bytes else (8,)
+        meta_shape = (rot_rows, contract.fc1_meta_bytes // (2 * rot_rows)) if contract.fc1_meta_bytes else (8,)
+        rotation_gate = torch.empty(rot_shape, dtype=torch.float16, device=device)
+        rotation_up = rotation_gate
+        fc1_buf = torch.empty(meta_shape, dtype=torch.float16, device=device)
         fc2_buf = torch.empty((8,), dtype=torch.float16, device=device)
-        act_stride_bytes = (launch.intermediate_size + launch.intermediate_size // 16 + 15) & ~15
-        act_row_u16 = act_stride_bytes // 2
-        contract = FitqWsA8ScratchContract(
-            abi_version=int(getattr(launch, "fitq_ws_a8_abi_version", 0)),
-            schedule="fused",
-            capacity_rows=int(capacity_rows),
-            hidden_size=int(launch.hidden_size),
-            intermediate_size=int(launch.intermediate_size),
-            accum_bits=int(getattr(launch, "fitq_ws_a8_accum_bits", 32)),
-            workspace_words=int(ws_words),
-            tok_exp_off=int(getattr(launch, "fitq_ws_a8_tok_exp_off", 0)),
-            activated_stride_bytes=int(act_stride_bytes),
-            fc1_rot_bytes=int(fc1_rot_bytes),
-            fc1_meta_bytes=int(fc1_meta_bytes),
-            fc2_alias_mode="none",
-            zero_initialized=True,
-            exclusive_owner=True,
-        )
+        act_row_u16 = contract.activated_stride_bytes // 2
         return MixedTrellisBuffers(
             rotation_gate=rotation_gate,
             rotation_up=rotation_up,
@@ -3796,6 +3791,32 @@ def _make_mixed_trellis_buffers(
     )
 
 
+def mixed_trellis_segment_scratch_regions(
+    launch: MixedTrellisCompileResult, *, rows: int, sms: int,
+) -> dict[str, int]:
+    """Ordered byte counts for a segment arena with 256-byte region alignment."""
+    from .host import exl3_ws_segment_scratch_regions
+
+    if not launch.row_addresses or not launch.warp_specialized or launch.ws_prerotate:
+        raise ValueError("segment buffers require row-address WS without A16 prerotation")
+    if launch.workspace_sms is not None and sms > launch.workspace_sms:
+        raise ValueError("mixed Trellis workspace SM capacity is smaller than the device")
+    sms = int(launch.workspace_sms or sms)
+    regions = exl3_ws_segment_scratch_regions(
+        rows=rows, maximum=launch.size_m, hidden=launch.hidden_size,
+        intermediate=launch.intermediate_size, topk=launch.top_k,
+        experts=int(launch.topk_sum.route_num_experts), block=launch.moe_block_size,
+        max_m_blocks=launch.max_m_blocks, sms=sms)
+    if launch.fitq_ws_a8_fused_reduce:
+        spec = _fitq_ws_a8_scratch_contract(launch, rows, sms)
+        # FC2 writes to its fixed-stride accumulator ring. Only the rotation,
+        # metadata, activation and output address table shrink with live rows.
+        regions.update(rotation_gate=max(16, spec.fc1_rot_bytes), fc1=max(16, spec.fc1_meta_bytes),
+                       activated=spec.capacity_rows * spec.activated_stride_bytes,
+                       workspace=4 * spec.workspace_words, fc2=16)
+    return regions
+
+
 def make_mixed_trellis_segment_buffers(
     launch: MixedTrellisCompileResult, *, rows: int, device: torch.device, sms: int,
     scratch: torch.Tensor | None = None,
@@ -3805,16 +3826,7 @@ def make_mixed_trellis_segment_buffers(
     Graph replay must retain this arena and both external address tables until
     queued GPU work drains. No allocation happens when ``scratch`` is supplied.
     """
-    from .host import exl3_ws_segment_scratch_regions
-
-    if not launch.row_addresses or not launch.warp_specialized or launch.ws_prerotate:
-        raise ValueError("segment buffers require row-address WS with in-tile rotation")
-    sms = int(launch.workspace_sms or sms)
-    regions = exl3_ws_segment_scratch_regions(
-        rows=rows, maximum=launch.size_m, hidden=launch.hidden_size,
-        intermediate=launch.intermediate_size, topk=launch.top_k,
-        experts=int(launch.topk_sum.route_num_experts), block=launch.moe_block_size,
-        max_m_blocks=launch.max_m_blocks, sms=sms)
+    regions = mixed_trellis_segment_scratch_regions(launch, rows=rows, sms=sms)
     total = sum((n + 255) & ~255 for n in regions.values())
     if scratch is None:
         scratch = torch.empty(total, dtype=torch.uint8, device=device)
@@ -3828,6 +3840,11 @@ def make_mixed_trellis_segment_buffers(
     shapes = dict(rotation_gate=(routes, launch.hidden_size),
                   fc1=(routes, 2 * launch.intermediate_size),
                   activated=(routes, launch.intermediate_size))
+    if launch.fitq_ws_a8_fused_reduce:
+        spec = _fitq_ws_a8_scratch_contract(launch, rows, launch.workspace_sms or sms)
+        tensors["ws_a8_contract"] = spec
+        shapes = dict(rotation_gate=(-1,), fc1=(-1,), fc2=(-1,),
+                      activated=(routes, spec.activated_stride_bytes // 2))
     for name, size in regions.items():
         dtype = (torch.float16 if name in shapes else torch.int64 if name == "output"
                  else torch.float32 if name.endswith("scratch") else torch.int32)
@@ -3835,7 +3852,9 @@ def make_mixed_trellis_segment_buffers(
         tensors[name] = view.reshape(shapes[name]) if name in shapes else view
         offset += (size + 255) & ~255
     tensors["workspace"].zero_()
-    tensors["rotation_up"] = tensors["fc2"] = tensors["rotation_gate"]
+    tensors["rotation_up"] = tensors["rotation_gate"]
+    if not launch.fitq_ws_a8_fused_reduce:
+        tensors["fc2"] = tensors["rotation_gate"]
     return MixedTrellisBuffers(**tensors)
 
 
@@ -4672,7 +4691,12 @@ def _validate_fitq_ws_a8_runtime_contract(
             f"FITQ WS A8 scratch contract unsupported fc2_alias_mode {contract.fc2_alias_mode!r}"
         )
 
-    expected_capacity_rows = int(launch.size_m) * int(launch.top_k)
+    capacity = int(launch.size_m)
+    if getattr(launch, "row_addresses", False):
+        capacity, remainder = divmod(contract.capacity_rows, launch.top_k)
+        if remainder or not x.shape[0] <= capacity <= launch.size_m:
+            raise ValueError("FITQ WS A8 segment scratch contract is outside the live/compiled row bounds")
+    expected_capacity_rows = capacity * int(launch.top_k)
     expected_hidden = int(launch.hidden_size)
     expected_inter = int(launch.intermediate_size)
     expected_accum_bits = int(getattr(launch, "fitq_ws_a8_accum_bits", 0))
@@ -4680,7 +4704,7 @@ def _validate_fitq_ws_a8_runtime_contract(
     expected_tok_exp_off = int(getattr(launch, "fitq_ws_a8_tok_exp_off", 0))
     expected_act_stride = (expected_inter + expected_inter // 16 + 15) & ~15
     use_prerot = bool(getattr(launch, "fitq_ws_a8_prerotate", False))
-    rot_rows = int(launch.size_m) if bool(launch.broadcast_suh) else expected_capacity_rows
+    rot_rows = capacity if bool(launch.broadcast_suh) else expected_capacity_rows
     rot_projs = 1 if bool(getattr(launch, "fitq_ws_a8_shared_rotation", False)) else 2
     expected_rot_bytes = (rot_rows * expected_hidden * rot_projs) if use_prerot else 0
     expected_meta_bytes = (rot_rows * (expected_hidden * rot_projs // 16)) if use_prerot else 0
@@ -4987,9 +5011,9 @@ def run_bound_mixed_trellis(
         {
             "down_svh_ptr": binding.down_svh_ptr,
             "output_ptr": make_ptr(
-                cutlass.BFloat16
-                if launch.topk_sum.full_rotation_output_dtype == "bf16"
-                else cutlass.Float32,
+                cutlass.Int64 if launch.row_addresses else (
+                    cutlass.BFloat16 if launch.topk_sum.full_rotation_output_dtype == "bf16" else cutlass.Float32
+                ),
                 buffers.output.data_ptr(),
                 cute.AddressSpace.gmem,
                 assumed_align=16,

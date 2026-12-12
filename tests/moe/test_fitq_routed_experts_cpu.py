@@ -137,7 +137,6 @@ def test_fitq_ws_a8_static_eligibility_predicate():
         dict(shared_fc1_rotation=True),
         dict(direct_topk_routes=True),
         dict(compact_weights=True),
-        dict(row_addresses=True),
         dict(input_format="e4m3_k32"),
         dict(trellis_codebook="mul1"),
         dict(activations="a16"),
@@ -167,7 +166,7 @@ def test_fitq_ws_a8_static_eligibility_predicate():
         ok, reason = fitq_ws_a8_fused_eligibility(
             trellis_codebook="fitq", activations="a8", warp_specialized=True, hidden_size=4096,
             intermediate_size=1024, fc1_tile_n=256, fc2_tile_n=256, capability=cc,
-            broadcast_suh=True, shared_fc1_rotation=True,
+            broadcast_suh=True, shared_fc1_rotation=True, row_addresses=True,
         )
         assert ok, reason
     ok, reason = fitq_ws_a8_fused_eligibility(
@@ -680,3 +679,42 @@ def test_fitq_ws_a8_shared_rotation_scratch_contract_cpu():
         _validate_fitq_ws_a8_runtime_contract(x, wts, ids, shared, bufs(*two_rows))
     with pytest.raises(ValueError, match="contract"):
         _validate_fitq_ws_a8_runtime_contract(x, wts, ids, paired, bufs(*one_row))
+
+
+@pytest.mark.parametrize("prerotate,broadcast,shared", [(False, False, False), (True, False, False),
+                                                        (True, True, False), (True, True, True)])
+def test_fitq_segment_arena_capacity_and_ownership(prerotate, broadcast, shared):
+    """Live activation bytes, fixed route/accumulator extents, no alias of external tables."""
+    dev = torch.device("cpu")
+    launch = SimpleNamespace(
+        size_m=256, hidden_size=512, intermediate_size=256, top_k=2, moe_block_size=64,
+        max_m_blocks=16, workspace_sms=48, blocks_per_sm=1, broadcast_suh=broadcast,
+        row_addresses=True, warp_specialized=True, ws_prerotate=False,
+        fitq_ws_a8_fused_reduce=True, fitq_ws_a8_shared_rotation=shared, fitq_ws_a8_prerotate=prerotate,
+        fitq_ws_a8_workspace_words=65536, fitq_ws_a8_tok_exp_off=250880,
+        fitq_ws_a8_accum_bits=32, fitq_ws_a8_abi_version=7, topk_sum=SimpleNamespace(route_num_experts=4))
+    binding = SimpleNamespace(device=dev, launch=launch, fitq_ws_a8_certified=True,
+                              w2_fitq_scale_bound=1.0, fitq_ws_a8_accum_shift=6)
+    for rows in (1, 77, 256):
+        regions = mixed_trellis_mod.mixed_trellis_segment_scratch_regions(launch, rows=rows, sms=48)
+        assert regions["activated"] == rows * 2 * 272
+        assert regions["workspace"] == 65536 * 4
+        assert regions["rotation_gate"] == (
+            rows * (1 if broadcast else 2) * (1 if shared else 2) * 512 if prerotate else 16)
+        total = sum((n + 255) & ~255 for n in regions.values())
+        arena = torch.full((total + 512,), 0xAA, dtype=torch.uint8)
+        start = 256 - arena.data_ptr() % 256
+        scratch = arena[start:start + total]
+        args = dict(launch=launch, rows=rows, device=dev, sms=48)
+        with pytest.raises(ValueError, match="sufficient bytes"):
+            mixed_trellis_mod.make_mixed_trellis_segment_buffers(**args, scratch=scratch[:-1])
+        buffers = mixed_trellis_mod.make_mixed_trellis_segment_buffers(**args, scratch=scratch)
+        assert torch.all(arena[:start] == 0xAA) and torch.all(arena[start + total:] == 0xAA)
+        assert not torch.count_nonzero(buffers.workspace)
+        assert buffers.output.dtype == torch.int64 and buffers.output.numel() == rows
+        x = torch.empty(rows, dtype=torch.int64)
+        ids = torch.empty((rows, 2), dtype=torch.int32)
+        weights = torch.empty((rows, 2), dtype=torch.float32)
+        assert _validate_fitq_ws_a8_runtime_contract(x, weights, ids, binding, buffers) == 6
+        with pytest.raises(ValueError, match="row bounds"):
+            _validate_fitq_ws_a8_runtime_contract(torch.empty(rows + 1), weights, ids, binding, buffers)
