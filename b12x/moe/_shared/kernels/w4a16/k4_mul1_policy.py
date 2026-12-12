@@ -95,6 +95,15 @@ class K4Mul1WSPolicy:
     override_prerotate: bool | None = None
     # Optional activation CTA/SM override for block <= 32.
     act_ctas_per_sm_small_block: int | None = None
+    # Optional per-phase streaming global store overrides (None falls back to stream_store).
+    stream_store_fc1: bool | None = None
+    stream_store_fc2: bool | None = None
+    # Use producer-warp ZP MMA ring for FITQ SyAv (avoids consumer ZP MMAs & spills at b64).
+    syav_prod_zp: bool = False
+    # Zero-bank-conflict +64B gate/up SMEM, ping-pong 8-row up_tmp, and warp-contiguous ZP rotation.
+    syav_gate_pad: bool = False
+    # Unfused 32x512 wide-N FC1 (halves in-tile H128 rotations & ZP MMAs on m >= 4096).
+    syav_fc1_32x512: bool = False
 
     def __post_init__(self) -> None:
         if self.fused_fc1_act and not self.bidir_claim:
@@ -492,6 +501,80 @@ def resolve_k4_mul1_ws_policy(
             fused_fc1_act=False,
             widen_fc1_from_128_to_256=(int(intermediate_size) % 256 == 0),
             widen_fc2_from_128_to_256=True,
+        )
+        return replace(pol, **ws_override) if ws_override else pol
+
+    # 7. FITQ SyAv (K2 t2 / K3 t3) on SM120 (RTX PRO 6000 / RTX 5090):
+    #    Enable dynamic bidirectional tile claiming, fused FC1+Act+H128 at
+    #    block in (32, 64), N-tile widening, and in-tile rotation when the
+    #    prerotated FP16 buffer would exceed L2 (> 128 MiB).
+    if (
+        cc == (12, 0)
+        and str(codebook).strip().lower() == FITQ
+        and int(tier0_bits) in (2, 3)
+        and int(tier1_bits) in (2, 3)
+        and not compact_weights
+    ):
+        prerot_bytes = int(capacity) * int(top_k) * int(hidden_size) * 4
+        fc2_bytes = int(capacity) * int(top_k) * int(hidden_size) * 2
+        in_tile_rot = prerot_bytes > 128 * 1024 * 1024
+        pol = K4Mul1WSPolicy(
+            profile_id="fitq_syav_sm120",
+            use_k4_pipe=False,
+            force_dynamic_tiles=True,
+            bidir_claim=True,
+            stream_store=(int(capacity) >= 1024),
+            stream_store_fc1=False,
+            stream_store_fc2=(fc2_bytes > 64 * 1024 * 1024),
+            override_prerotate=(False if in_tile_rot else None),
+            # When prerotating (m <= 1024), fused FC1+Act avoids the extra global round-trip.
+            # When rotating in-tile (m >= 4096, prerot_bytes > 128 MiB), unfused FC1 gives
+            # a_stages=3, bc_stages=6..8 while L2 holds the 67 MiB fc1 buffer (-43 us!).
+            fused_fc1_act=(
+                (not in_tile_rot)
+                and int(block) in (32, 64)
+                and int(intermediate_size) % 256 == 0
+                and str(activation).strip().lower() in ("situ", "silu", "silu_post_clamp")
+            ),
+            widen_fc1_from_128_to_256=(int(intermediate_size) % 256 == 0),
+            widen_fc2_from_128_to_256=(int(hidden_size) % 256 == 0),
+            act_ctas_per_sm_small_block=10,
+            syav_prod_zp=(int(block) >= 64),
+            syav_gate_pad=True,
+            syav_fc1_32x512=(
+                in_tile_rot
+                and int(block) == 64
+                and int(intermediate_size) % 512 == 0
+            ),
+        )
+        return replace(pol, **ws_override) if ws_override else pol
+
+    # 8. FITQ SyAv (t2/t3) routed experts on SM121 (GB10):
+    #    Dynamic bidirectional tile claims keep multi-block expert weights hot
+    #    in L2, fused FC1+act+H128 eliminates the FC1 global round-trip and
+    #    separate activation kernel across block=32/64, and streaming stores
+    #    preserve L2 at large capacities (size_m >= 1024).
+    if (
+        cc == (12, 1)
+        and str(codebook).strip().lower() == FITQ
+        and int(tier0_bits) in (2, 3)
+        and int(tier1_bits) in (2, 3)
+        and not compact_weights
+    ):
+        can_fuse = (
+            int(block) in (32, 64)
+            and (int(intermediate_size) % 256 == 0 or int(intermediate_size) % 128 == 0)
+            and str(activation).strip().lower() in ("situ", "silu", "silu_post_clamp")
+        )
+        pol = K4Mul1WSPolicy(
+            profile_id="fitq_syav_sm121",
+            use_k4_pipe=False,
+            force_dynamic_tiles=True,
+            bidir_claim=True,
+            stream_store=(int(capacity) >= 1024),
+            fused_fc1_act=can_fuse,
+            widen_fc1_from_128_to_256=(int(intermediate_size) % 256 == 0),
+            widen_fc2_from_128_to_256=(int(hidden_size) % 256 == 0),
         )
         return replace(pol, **ws_override) if ws_override else pol
 
