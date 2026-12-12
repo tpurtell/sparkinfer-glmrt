@@ -1000,8 +1000,11 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
         intermediate_rotations: cute.Tensor,
         topk_weights: cute.Tensor,
         workspace: cute.Tensor,
+        pf_wt: Uint32,
     ):
-        """Fuse bank-conflict-free FP16 gate SMEM + register up -> SwiGLU/SiTU -> H128 -> INT8."""
+        """Fuse bank-conflict-free FP16 gate SMEM + register up -> SwiGLU/SiTU -> H128 -> INT8.
+        ``pf_wt``: lane l holds row ``4 l + (warp & 3)``'s top-k weight bits
+        (``_ws_prefetch_row_scalars``)."""
         lane = tid & Int32(31)
         cw = tid >> Int32(5)
         q = lane & Int32(3)
@@ -1045,7 +1048,6 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
         act_base_ptr = get_ptr_as_int64(c_out, Int64(0))
         act_col0_i64 = Int64(act_col0)
         act_meta_off = isz_i64 + Int64(act_kb) * Int64(8)
-        topk_weights_base = get_ptr_as_int64(topk_weights, Int64(0))
         tok_exp_base = get_ptr_as_int64(workspace, Int64(0)) + Int64(self.ws_tok_exp_off)
 
         row_bytes = self.ws_gate_row_bytes
@@ -1093,6 +1095,9 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                                         hdr + Int32(4 * _FITQ_TILE_HEADER_WORDS) + r_full * Int32(4)
                                     )
                                     if _warp_all_i32((route >= Int32(0)).to(Int32)) != Int32(0):
+                                        wt_bits = cute.arch.shuffle_sync(
+                                            pf_wt, (slab_base >> Int32(2)) + Int32(rr)
+                                        )
                                         gp01, gp23 = ld_shared_v2_u32(
                                             gate_ld_base + r_full * Int32(row_bytes)
                                         )
@@ -1184,7 +1189,7 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                                             row_base + act_col0_i64,
                                             row_base + act_meta_off,
                                             route,
-                                            topk_weights_base,
+                                            wt_bits,
                                             tok_exp_base,
                                             self.ws_stream_store,
                                         )
@@ -1280,6 +1285,13 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                 _red_add_s64(a_ptr + Int64(2) * sub_step, _f32_to_s64_rni(y2))
                 _red_add_s64(a_ptr + Int64(3) * sub_step, _f32_to_s64_rni(y3))
 
+    def _ws_epilogue_row_stride(self, is_fc1: bool) -> int:
+        # The FP16-gate FC1 slab (4 or 8 rows) and the ping-pong FC2 slab (8 rows) both give
+        # warp w rows 4 l + w.
+        if (not is_fc1) and not (self.ws_fc2_pingpong_ep8 and self.ws_n in (128, 256)):
+            return super()._ws_epilogue_row_stride(is_fc1)
+        return 4
+
     @cute.jit
     def _ws_store_fc2_direct_a8(
         self,
@@ -1296,11 +1308,13 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
         topk_weights: cute.Tensor,
         workspace: cute.Tensor,
         accum_shift: Int32,
+        pf_wt: Uint32,
+        pf_e: Uint32,
     ):
         if cutlass.const_expr(not (self.ws_fc2_pingpong_ep8 and self.ws_n in (128, 256))):
             super()._ws_store_fc2_direct_a8(
                 n_total, acc, tid, base, hdr, nt, valid, scale, row_scales,
-                down_svh, topk_weights, workspace, accum_shift,
+                down_svh, topk_weights, workspace, accum_shift, pf_wt, pf_e,
             )
             return
 
@@ -1348,8 +1362,6 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
             + Int64(lane) * Int64(elem_b)
         )
         sub_step = Int64(32 * elem_b)
-        tok_exp_base = ws_base + Int64(self.ws_tok_exp_off)
-        wt_base = get_ptr_as_int64(topk_weights, Int64(0))
 
         fitq_sc_u32 = []
         sc_col = cw * Int32(32) + Int32(2) * q
@@ -1382,6 +1394,11 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
 
                     r_a = slab_base + w_in_half
                     r_b = r_a + Int32(4)
+                    # Rows 4 l + w: lane (slab_base / 4) holds r_a's scalars, the next lane r_b's.
+                    pf_wt_a = cute.arch.shuffle_sync(pf_wt, slab_base >> Int32(2))
+                    pf_e_a = cute.arch.shuffle_sync(pf_e, slab_base >> Int32(2))
+                    pf_wt_b = cute.arch.shuffle_sync(pf_wt, (slab_base >> Int32(2)) + Int32(1))
+                    pf_e_b = cute.arch.shuffle_sync(pf_e, (slab_base >> Int32(2)) + Int32(1))
                     do_a = Int32(0)
                     do_b = Int32(0)
                     tok_a = Int32(0)
@@ -1410,8 +1427,8 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                                 if cutlass.const_expr((self.top_k & (self.top_k - 1)) == 0)
                                 else rt_a // Int32(self.top_k)
                             )
-                            wt_a = u32_as_f32(ld_global_nc_u32(wt_base + Int64(rt_a) * Int64(4)))
-                            emax_a = ld_global_nc_u32(tok_exp_base + Int64(tok_a) * Int64(4))
+                            wt_a = u32_as_f32(pf_wt_a)
+                            emax_a = pf_e_a
                             do_a = Int32(1)
                     if _warp_all_i32((r_b < valid).to(Int32)) != Int32(0):
                         rt_b = ld_shared_i32_relaxed(
@@ -1424,8 +1441,8 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                                 if cutlass.const_expr((self.top_k & (self.top_k - 1)) == 0)
                                 else rt_b // Int32(self.top_k)
                             )
-                            wt_b = u32_as_f32(ld_global_nc_u32(wt_base + Int64(rt_b) * Int64(4)))
-                            emax_b = ld_global_nc_u32(tok_exp_base + Int64(tok_b) * Int64(4))
+                            wt_b = u32_as_f32(pf_wt_b)
+                            emax_b = pf_e_b
                             do_b = Int32(1)
 
                     if do_a != Int32(0) or do_b != Int32(0):
@@ -1537,6 +1554,9 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                     occupied = Int32(1)
                 if occupied > Int32(self.ws_mb):
                     occupied = Int32(self.ws_mb)
+                pf_wt, pf_e = self._ws_prefetch_row_scalars(
+                    is_fc1, hdr, valid, tid, topk_weights, workspace
+                )
 
                 if cutlass.const_expr(is_fc1):
                     gtier = ld_shared_i32_relaxed(hdr + Int32(12))
@@ -1588,7 +1608,7 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                     if cutlass.const_expr(self.ws_fp16_gate):
                         self._ws_act_store_fp16_a8(
                             acc, tid, base, hdr, nt, valid, uscale, urs,
-                            c_out, intermediate_rotations, topk_weights, workspace,
+                            c_out, intermediate_rotations, topk_weights, workspace, pf_wt,
                         )
                     else:
                         gscale = ld_shared_f32(hdr + Int32(16))
@@ -1597,7 +1617,7 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                         grs = lo_grs | (hi_grs << Int64(32))
                         self._ws_act_store_s10_a8(
                             acc, tid, base, hdr, nt, valid, gscale, grs, uscale, urs,
-                            c_out, intermediate_rotations, topk_weights, workspace,
+                            c_out, intermediate_rotations, topk_weights, workspace, pf_wt,
                         )
                 else:
                     dtier = ld_shared_i32_relaxed(hdr + Int32(12))
@@ -1630,7 +1650,7 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                             )
                     self._ws_store_fc2_direct_a8(
                         n_total, acc, tid, base, hdr, nt, valid, dscale, drs,
-                        down_svh, topk_weights, workspace, accum_shift,
+                        down_svh, topk_weights, workspace, accum_shift, pf_wt, pf_e,
                     )
                     if cutlass.const_expr(self.ws_fc2_in_kernel_finalize):
                         if cutlass.const_expr(self.ws_n == 256):

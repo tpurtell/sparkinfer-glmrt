@@ -2301,11 +2301,12 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         q_dst: Int64,
         meta_addr: Int64,
         route: Int32,
-        topk_weights_base: Int64,
+        wt_bits: Uint32,
         tok_exp_base: Int64,
         stream_store: cutlass.Constexpr,
     ):
-        """Quantize 128 unscaled H128 elems across one warp -> IMMA-order INT8 + (a_sc, t6_bias) + tok_exp."""
+        """Quantize 128 unscaled H128 elems across one warp -> IMMA-order INT8 + (a_sc, t6_bias) + tok_exp.
+        ``wt_bits`` is the route's top-k weight (FP32 bits), prefetched at tile start."""
         amax = _fmax_abs_f32(_fmax_abs_f32(Float32(0.0), h0), h1)
         amax = _fmax_abs_f32(_fmax_abs_f32(amax, h2), h3)
         for st in cutlass.range_constexpr(5):
@@ -2343,9 +2344,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             else:
                 st_global_v2_u32(meta_addr, _f32_as_u32(a_sc), _f32_as_u32(t6_b))
             tok = route // Int32(self.top_k)
-            wt_abs = _fabs_f32(
-                u32_as_f32(ld_global_nc_u32(topk_weights_base + Int64(route) * Int64(4)))
-            )
+            wt_abs = _fabs_f32(u32_as_f32(wt_bits))
             a_nz = (_f32_as_u32(a_sc) & Uint32(0x7FFFFFFF)) > Uint32(0)
             w_nz = (_f32_as_u32(wt_abs) & Uint32(0x7FFFFFFF)) > Uint32(0)
             if a_nz and w_nz:
@@ -4365,8 +4364,10 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         intermediate_rotations: cute.Tensor,
         topk_weights: cute.Tensor,
         workspace: cute.Tensor,
+        pf_wt: Uint32,
     ):
-        """Fuse pre-row-scale 10-bit gate SMEM + register up -> SwiGLU/SiTU -> H128 -> INT8 + tok_exp."""
+        """Fuse pre-row-scale 10-bit gate SMEM + register up -> SwiGLU/SiTU -> H128 -> INT8 + tok_exp.
+        ``pf_wt``: lane s holds slab s's top-k weight bits (``_ws_prefetch_row_scalars``)."""
         lane = tid & Int32(31)
         cw = tid >> Int32(5)
         q = lane & Int32(3)
@@ -4410,7 +4411,6 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         act_base_ptr = get_ptr_as_int64(c_out, Int64(0))
         act_col0_i64 = Int64(act_col0)
         act_meta_off = isz_i64 + Int64(act_kb) * Int64(8)
-        topk_weights_base = get_ptr_as_int64(topk_weights, Int64(0))
         tok_exp_base = get_ptr_as_int64(workspace, Int64(0)) + Int64(self.ws_tok_exp_off)
 
         up_tmp = base + Int32(self.ws_fc2_meta_off)
@@ -4466,6 +4466,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                     hdr + Int32(4 * _FITQ_TILE_HEADER_WORDS) + r_full * Int32(4)
                                 )
                                 if _warp_all_i32((route >= Int32(0)).to(Int32)) != Int32(0):
+                                    wt_bits = cute.arch.shuffle_sync(pf_wt, slab_base >> Int32(2))
                                     g_hi = ld_shared_u32(
                                         gate_hi_base + r_full * Int32(self.ws_n)
                                     )
@@ -4560,7 +4561,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                         row_base + act_col0_i64,
                                         row_base + act_meta_off,
                                         route,
-                                        topk_weights_base,
+                                        wt_bits,
                                         tok_exp_base,
                                         self.ws_stream_store,
                                     )
@@ -4586,8 +4587,12 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         topk_weights: cute.Tensor,
         workspace: cute.Tensor,
         accum_shift: Int32,
+        pf_wt: Uint32,
+        pf_e: Uint32,
     ):
-        """Zero-bank-conflict FP32 SMEM transpose -> exact H128*svh*wt -> associative fixed-point REDG."""
+        """Zero-bank-conflict FP32 SMEM transpose -> exact H128*svh*wt -> associative fixed-point REDG.
+        ``pf_wt`` / ``pf_e``: lane s holds slab s's top-k weight bits and its token's shared
+        exponent (``_ws_prefetch_row_scalars``)."""
         lane = tid & Int32(31)
         cw = tid >> Int32(5)
         q = lane & Int32(3)
@@ -4642,8 +4647,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             + Int64(lane) * Int64(elem_b)
         )
         sub_step = Int64(32 * elem_b)
-        tok_exp_base = ws_base + Int64(self.ws_tok_exp_off)
-        wt_base = get_ptr_as_int64(topk_weights, Int64(0))
+        slab_shift = 1 if ep_rows == 2 else 2
 
         fitq_sc = []
         sc_col = cw * Int32(32) + Int32(2) * q
@@ -4679,6 +4683,8 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                 _consumer_bar_sync()
                             else:
                                 _consumer_bar_sync_128()
+                            # Read the slab row into registers, release the slab, then run the
+                            # butterfly and the scale math while the next slab is staged.
                             do_row = Int32(0)
                             route = Int32(-1)
                             u0 = Uint32(0)
@@ -4698,19 +4704,21 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                 _consumer_bar_sync()
                             else:
                                 _consumer_bar_sync_128()
+                            pf_lane = slab_base >> Int32(slab_shift)
+                            wt_bits = cute.arch.shuffle_sync(pf_wt, pf_lane)
+                            e_max = cute.arch.shuffle_sync(pf_e, pf_lane)
+                            h0, h1, h2, h3 = _had128_quad_unscaled_branchless(
+                                u32_as_f32(u0), u32_as_f32(u1), u32_as_f32(u2), u32_as_f32(u3),
+                                sg0, sg1, sg2, sg3, sg4,
+                            )
+                            s0, s1, q0_s, q1_s = _tok_exp_to_int_scales(e_max, accum_shift)
                             if do_row != Int32(0):
                                 tok = (
                                     route >> Int32(int(math.log2(self.top_k)))
                                     if cutlass.const_expr((self.top_k & (self.top_k - 1)) == 0)
                                     else route // Int32(self.top_k)
                                 )
-                                wt = u32_as_f32(ld_global_nc_u32(wt_base + Int64(route) * Int64(4)))
-                                e_max = ld_global_nc_u32(tok_exp_base + Int64(tok) * Int64(4))
-                                h0, h1, h2, h3 = _had128_quad_unscaled_branchless(
-                                    u32_as_f32(u0), u32_as_f32(u1), u32_as_f32(u2), u32_as_f32(u3),
-                                    sg0, sg1, sg2, sg3, sg4,
-                                )
-                                s0, s1, q0_s, q1_s = _tok_exp_to_int_scales(e_max, accum_shift)
+                                wt = u32_as_f32(wt_bits)
                                 if e_max != Uint32(0) and wt != Float32(0.0):
                                     y0 = Float32(0.0)
                                     y1 = Float32(0.0)
@@ -4960,6 +4968,47 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                 )
             unit += stride
 
+    def _ws_epilogue_row_stride(self, is_fc1: bool) -> int:
+        """Rows between one warp's consecutive epilogue rows: the FC1 act slab is 4 rows,
+        the FC2 direct-reduce slab ``ws_fc2_ep_rows`` (2 or 4)."""
+        return 4 if is_fc1 else self.ws_fc2_ep_rows
+
+    @cute.jit
+    def _ws_prefetch_row_scalars(
+        self,
+        is_fc1: cutlass.Constexpr,
+        hdr: Int32,
+        valid: Int32,
+        tid: Int32,
+        topk_weights: cute.Tensor,
+        workspace: cute.Tensor,
+    ):
+        """The epilogue's per-row global scalars, issued at tile start so their L2 latency
+        hides behind the K loop instead of stalling every epilogue slab. Warp w of a half
+        handles rows ``l * stride + w`` (``_ws_epilogue_row_stride``); lane l loads that
+        row's top-k weight bits and (FC2) its token's shared exponent, and the epilogue
+        reads them back with one shuffle. Same words the epilogue loaded before, so outputs
+        are bitwise unchanged."""
+        lane = tid & Int32(31)
+        w_in_half = (tid >> Int32(5)) & Int32(3)
+        r = lane * Int32(self._ws_epilogue_row_stride(is_fc1)) + w_in_half
+        wt = Uint32(0)
+        e_max = Uint32(0)
+        if r < valid:
+            route = ld_shared_i32_relaxed(hdr + Int32(4 * _FITQ_TILE_HEADER_WORDS) + r * Int32(4))
+            if route >= Int32(0):
+                wt = ld_global_nc_u32(get_ptr_as_int64(topk_weights, Int64(0)) + Int64(route) * Int64(4))
+                if cutlass.const_expr(not is_fc1):
+                    tok = (
+                        route >> Int32(int(math.log2(self.top_k)))
+                        if cutlass.const_expr((self.top_k & (self.top_k - 1)) == 0)
+                        else route // Int32(self.top_k)
+                    )
+                    e_max = ld_global_nc_u32(
+                        get_ptr_as_int64(workspace, Int64(0)) + Int64(self.ws_tok_exp_off) + Int64(tok) * Int64(4)
+                    )
+        return wt, e_max
+
     @cute.jit
     def _ws_consumer_a8(
         self,
@@ -5013,6 +5062,9 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                     occupied = Int32(1)
                 if occupied > Int32(self.ws_mb):
                     occupied = Int32(self.ws_mb)
+                pf_wt, pf_e = self._ws_prefetch_row_scalars(
+                    is_fc1, hdr, valid, tid, topk_weights, workspace
+                )
 
                 if cutlass.const_expr(is_fc1):
                     # Pass 0: Gate -> pre-row-scale compact 10-bit SMEM
@@ -5062,7 +5114,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                     urs = lo_urs | (hi_urs << Int64(32))
                     self._ws_act_store_s10_a8(
                         acc, tid, base, hdr, nt, valid, gscale, grs, uscale, urs,
-                        c_out, intermediate_rotations, topk_weights, workspace,
+                        c_out, intermediate_rotations, topk_weights, workspace, pf_wt,
                     )
                 else:
                     dtier = ld_shared_i32_relaxed(hdr + Int32(12))
@@ -5095,7 +5147,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                             )
                     self._ws_store_fc2_direct_a8(
                         n_total, acc, tid, base, hdr, nt, valid, dscale, drs,
-                        down_svh, topk_weights, workspace, accum_shift,
+                        down_svh, topk_weights, workspace, accum_shift, pf_wt, pf_e,
                     )
                     if cutlass.const_expr(self.ws_fc2_in_kernel_finalize):
                         if cutlass.const_expr(self.ws_n == 256):
