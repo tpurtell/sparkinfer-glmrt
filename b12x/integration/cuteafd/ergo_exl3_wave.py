@@ -19,9 +19,7 @@ from b12x._lib.intrinsics import (
     ld_global_nc_u32, ld_global_nc_v4_u32, st_global_v2_f32, st_global_v4_f32,
     u32_as_f32, weight_stream_policy,
 )
-from b12x.gemm.trellis_linear._native import (
-    NativeTrellisLinear, _decode_k6_pair_shfl, decode_tile_from_base,
-)
+from b12x.gemm.trellis_linear._native import NativeTrellisLinear, decode_tile_from_base
 from b12x.moe._shared.kernels.w4a16.expert_partial import ExpertPartialChecked
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 from ._common import Operand, Scalar, compile_program
@@ -39,17 +37,21 @@ def _tiles(pairs, experts):
 
 
 class _Projection(NativeTrellisLinear):
-    """Four warps per N64, each warp streaming a single native N16 stripe."""
+    """Four warps per CTA, each streaming one or two native N16 stripes."""
 
     def __init__(self, k, n, bits, side, experts, cap):
         super().__init__(geometry(k, n, bits=bits, codebook="mul1", max_rows=cap,
                                   sharded_side=side, rotation_count=1))
         self.experts = experts
+        # Full-width K6 has enough independent work to share the activation
+        # fragment over two N16 tiles. TP shards use the finer N64 CTA grid.
+        self.frags = 2 if bits == 6 and min(k, n) >= 2048 else 1
+        self.cols = 64 * self.frags
 
     @cute.jit
     def run(self, rotated, addresses, widths, meta, partial, pairs, limit, stream):
         self.multiply_wave(*(_view(p) for p in (rotated, addresses, widths, meta, partial))).launch(
-            grid=(min(pairs * Int32(self.n // 64 * self.splits), limit), 1, 1),
+            grid=(min(pairs * Int32(self.n // self.cols * self.splits), limit), 1, 1),
             block=(128, 1, 1), stream=stream)
 
     @cute.kernel
@@ -57,17 +59,17 @@ class _Projection(NativeTrellisLinear):
         tid = Int32(cute.arch.thread_idx()[0])
         lane, warp = tid & Int32(31), tid >> Int32(5)
         task, step = Int32(cute.arch.block_idx()[0]), Int32(cute.arch.grid_dim()[0])
-        stripes = Int32(self.n // 64 * self.splits)
+        stripes = Int32(self.n // self.cols * self.splits)
         while task < meta[1] * stripes:
             code = meta[META_HEAD + 3 * self.experts + task // stripes]
             expert, chunk = code & Int32(65535), code >> Int32(16)
             split = task % Int32(self.splits)
-            nb = (task // Int32(self.splits)) % Int32(self.n // 64)
+            nb = (task // Int32(self.splits)) % Int32(self.n // self.cols)
             units = widths[expert] // Int32(128)
             k_units, n_units = Int32(self.k // 128), units
             if cutlass.const_expr(self.input_units):
                 k_units, n_units = units, Int32(self.n // 128)
-            if nb < n_units * Int32(2) and split * Int32(8) < k_units:
+            if nb < n_units * Int32(128 // self.cols) and split * Int32(8) < k_units:
                 count = meta[META_HEAD + expert]
                 begin = meta[META_HEAD + self.experts + expert]
                 end = begin + count
@@ -79,20 +81,13 @@ class _Projection(NativeTrellisLinear):
                 x0 = x + min(row0, end - Int32(1)).to(Int64) * Int64(self.k * 2)
                 x1 = x + min(row1, end - Int32(1)).to(Int64) * Int64(self.k * 2)
                 base = addresses[expert * Int32(6) + Int32(3 if self.input_units else 0)]
-                tile = nb // Int32(2) * Int32(self.k // 128 * 64)
+                tile = nb // Int32(128 // self.cols) * Int32(self.k // 128 * 64)
                 if cutlass.const_expr(self.input_units):
-                    tile = nb // Int32(2) * Int32(64)
-                tile += (nb & Int32(1)) * Int32(4) + warp
+                    tile = nb // Int32(128 // self.cols) * Int32(64)
+                tile += (nb % Int32(128 // self.cols) * Int32(4) + warp) * Int32(self.frags)
                 base += tile.to(Int64) * Int64(32 * self.bits)
-                if cutlass.const_expr(self.bits == 6):
-                    # Two lanes cover three ring words. Load their overlapping
-                    # pairs and shuffle the preceding word for the 16-bit halo.
-                    word = (lane >> Int32(1)) * Int32(3) + (lane & Int32(1))
-                    base += word.to(Int64) * Int64(4)
-                    prev = (lane + Int32(31)) & Int32(31)
-                    shift = ((lane & Int32(1)) ^ Int32(1)) << Int32(4)
                 policy = weight_stream_policy(((chunk + Int32(1)) * Int32(16) >= count).to(Int32))
-                total = cute.make_rmem_tensor((2, 4), Float32)
+                total = cute.make_rmem_tensor((2 * self.frags, 4), Float32)
                 total.fill(Float32(0.0))
                 # Match _legacy's eight independent K128 sums per split.
                 for block in cutlass.range(min(Int32(8), k_units - split * Int32(8)), unroll=1):
@@ -100,31 +95,29 @@ class _Projection(NativeTrellisLinear):
                     ka = kb.to(Int64) * Int64(256)
                     kb_base = base + kb.to(Int64) * Int64(64 * 32 * self.bits * (
                         self.n // 128 if self.input_units else 1))
-                    acc = cute.make_rmem_tensor((2, 4), Float32)
+                    acc = cute.make_rmem_tensor((2 * self.frags, 4), Float32)
                     acc.fill(Float32(0.0))
                     for k16 in cutlass.range_constexpr(8):
                         a0 = ld_global_nc_u32(x0 + ka + Int64(k16 * 32))
                         a1 = ld_global_nc_u32(x1 + ka + Int64(k16 * 32))
                         a2 = ld_global_nc_u32(x0 + ka + Int64(k16 * 32 + 16))
                         a3 = ld_global_nc_u32(x1 + ka + Int64(k16 * 32 + 16))
-                        if cutlass.const_expr(self.bits == 6):
-                            b = _decode_k6_pair_shfl(kb_base, k16 * 1536, prev, shift,
-                                                     False, True, False, policy)
-                        else:
-                            b = decode_tile_from_base(kb_base + Int64(k16 * 8 * 32 * self.bits),
-                                                      lane, self.bits, False, True, policy)
-                        for j in cutlass.range_constexpr(2):
-                            d = self.mma(acc[j, 0], acc[j, 1], acc[j, 2], acc[j, 3],
-                                         a0, a1, a2, a3, b[2*j], b[2*j+1])
-                            for v in cutlass.range_constexpr(4):
-                                acc[j, v] = d[v]
-                    for j in cutlass.range_constexpr(2):
+                        for frag in cutlass.range_constexpr(self.frags):
+                            addr = kb_base + Int64((k16 * 8 + frag) * 32 * self.bits)
+                            b = decode_tile_from_base(addr, lane, self.bits, False, True, policy)
+                            for j in cutlass.range_constexpr(2):
+                                index = 2 * frag + j
+                                d = self.mma(acc[index, 0], acc[index, 1], acc[index, 2], acc[index, 3],
+                                             a0, a1, a2, a3, b[2*j], b[2*j+1])
+                                for v in cutlass.range_constexpr(4):
+                                    acc[index, v] = d[v]
+                    for j in cutlass.range_constexpr(2 * self.frags):
                         for v in cutlass.range_constexpr(4):
                             total[j, v] += acc[j, v]
-                col = nb * Int32(64) + warp * Int32(16) + (lane & Int32(3)) * Int32(2)
+                col = nb * Int32(self.cols) + warp * Int32(16 * self.frags) + (lane & Int32(3)) * Int32(2)
                 off = (row0.to(Int64) * Int64(self.splits) + split.to(Int64)) * Int64(self.n)
                 dest = Int64(partial.iterator.toint()) + (off + col.to(Int64)) * Int64(4)
-                for j in cutlass.range_constexpr(2):
+                for j in cutlass.range_constexpr(2 * self.frags):
                     if row0 < end:
                         st_global_v2_f32(dest + Int64(j * 32), total[j, 0], total[j, 1])
                     if row1 < end:
