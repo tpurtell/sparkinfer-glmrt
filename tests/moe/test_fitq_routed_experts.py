@@ -1422,3 +1422,141 @@ def test_fitq_syav_decode_and_ws_frozen_graph_invariance(monkeypatch):
                 assert_bitwise_equal(buf_lg.output[:131], y_lg, f"syav ws a16 sm121 graph cap={cap_lg}")
         assert any(m[0] == 2048 and m[1] and m[2] and m[3] >= 2 for m in a16_modes), a16_modes
         assert any(m[0] == 4096 and m[1] and (not m[2]) and m[4] for m in a16_modes), a16_modes
+
+
+def test_fitq_syav_decode_cap80_repeated_mutated_graph_replays(monkeypatch):
+    """Regression test for the SM121 med-M fused-pair SMEM WAR race in _fold_to_fp16_smem.
+
+    Runs 32 consecutive mutated-input CUDA-graph replays at cap=80 across
+    rows=(1, 3, 41, 80) and verifies bitwise equality against eager execution
+    on every replay. Before the sync_threads() WAR barrier at _fold_to_fp16_smem
+    entry, SM121 failed intermittently (~95% of replays at rows=41 and rows=80).
+    """
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.moe._shared.kernels.w4a16 import (
+        mixed_trellis_syav_decode_sm120,
+        mixed_trellis_syav_decode_sm121,
+    )
+
+    device = torch.device("cuda")
+    cc = torch.cuda.get_device_capability(device)
+    props = torch.cuda.get_device_properties(device)
+    sms = int(props.multi_processor_count)
+    smem = int(props.shared_memory_per_block_optin)
+
+    cap, block_m, hidden, intermediate, experts, top_k = 80, 8, 512, 512, 4, 2
+    tile = (64, 256, 64, 256)
+    tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
+        hidden, intermediate, tile, "silu", device, seed=639_880, bits=(2, 3)
+    )
+
+    sm120_hits: list[int] = []
+    sm121_hits: list[int] = []
+    orig_120 = mixed_trellis_syav_decode_sm120.W4A16MixedTrellisSM120SyAvDecode.__init__
+    orig_121 = mixed_trellis_syav_decode_sm121.W4A16MixedTrellisSyAvDecode.__init__
+
+    def _track_120(self, *a, **kw):
+        orig_120(self, *a, **kw)
+        sm120_hits.append(int(kw["driver"].size_m))
+
+    def _track_121(self, *a, **kw):
+        orig_121(self, *a, **kw)
+        sm121_hits.append(int(kw["driver"].size_m))
+
+    monkeypatch.setattr(
+        mixed_trellis_syav_decode_sm120.W4A16MixedTrellisSM120SyAvDecode, "__init__", _track_120
+    )
+    monkeypatch.setattr(
+        mixed_trellis_syav_decode_sm121.W4A16MixedTrellisSyAvDecode, "__init__", _track_121
+    )
+
+    slots = max_packed_route_slots(cap * top_k, block_m, experts)
+    launch = compile_mixed_trellis(
+        size_m=cap,
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        tier0_num_experts=2,
+        tier1_num_experts=2,
+        route_num_experts=experts,
+        top_k=top_k,
+        max_m_blocks=(slots + block_m - 1) // block_m,
+        sms=sms,
+        max_shared_mem=smem,
+        force_tile_config=tile,
+        tier0_bits=2,
+        tier1_bits=3,
+        trellis_codebook="fitq",
+        moe_block_size=block_m,
+        rotation_input_dtype="bf16",
+        full_rotation_output_dtype="bf16",
+        direct_topk_routes=False,
+    )
+    if cc == (12, 0):
+        assert cap in sm120_hits and not sm121_hits
+    elif cc == (12, 1):
+        assert cap in sm121_hits and not sm120_hits
+
+    binding = bind_mixed_trellis(
+        tiers[0], tiers[1], mapping, descriptor, rotations, launch,
+        gate_experts=(2, 2), up_experts=(2, 2),
+    )
+    buf = make_mixed_trellis_buffers(launch, device=device, sms=sms)
+
+    def _make_batch(seed: int):
+        rng = torch.Generator(device="cpu").manual_seed(seed)
+        x = (torch.randn((cap, hidden), generator=rng) * 0.05).to(
+            device=device, dtype=torch.bfloat16
+        )
+        ids = torch.stack(
+            [torch.randperm(experts, generator=rng)[:top_k] for _ in range(cap)]
+        ).to(device=device, dtype=torch.int32)
+        w = torch.softmax(torch.randn((cap, top_k), generator=rng), dim=-1).to(device)
+        return x, w, ids
+
+    x0, w0, ids0 = _make_batch(639_881)
+    x1, w1, ids1 = _make_batch(639_882)
+    _ = run_bound_mixed_trellis(x0[:1], w0[:1], ids0[:1], binding, buf)
+    torch.cuda.synchronize(device)
+
+    n_replays = 32
+    with kernel_resolution_guard("syav cap=80 repeated mutated graph replays"):
+        for rows in (1, 3, 41, 80):
+            buf.output.fill_(float("nan"))
+            eager0 = run_bound_mixed_trellis(x0[:rows], w0[:rows], ids0[:rows], binding, buf).clone()
+            torch.cuda.synchronize(device)
+            buf.output.fill_(float("nan"))
+            eager1 = run_bound_mixed_trellis(x1[:rows], w1[:rows], ids1[:rows], binding, buf).clone()
+            torch.cuda.synchronize(device)
+
+            ref0 = reference_fitq_routed_moe(
+                x0[:rows], ids0[:rows], w0[:rows], gate, up, down, rotations,
+                activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=64,
+            )
+            ref1 = reference_fitq_routed_moe(
+                x1[:rows], ids1[:rows], w1[:rows], gate, up, down, rotations,
+                activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=64,
+            )
+            assert_bitwise_equal(eager0, ref0, f"cap=80 rows={rows} eager0 vs oracle")
+            assert_bitwise_equal(eager1, ref1, f"cap=80 rows={rows} eager1 vs oracle")
+
+            x_buf = x0[:rows].clone()
+            w_buf = w0[:rows].clone()
+            ids_buf = ids0[:rows].clone()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                run_bound_mixed_trellis(x_buf, w_buf, ids_buf, binding, buf)
+
+            for rep in range(n_replays):
+                use1 = (rep & 1) == 1
+                x_buf.copy_(x1[:rows] if use1 else x0[:rows])
+                w_buf.copy_(w1[:rows] if use1 else w0[:rows])
+                ids_buf.copy_(ids1[:rows] if use1 else ids0[:rows])
+                buf.output.fill_(float("nan"))
+                graph.replay()
+                torch.cuda.synchronize(device)
+                expected = eager1 if use1 else eager0
+                assert_bitwise_equal(
+                    buf.output[:rows],
+                    expected,
+                    f"cap=80 rows={rows} replay={rep} graph vs eager",
+                )

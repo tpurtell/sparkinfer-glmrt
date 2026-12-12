@@ -670,4 +670,198 @@ def test_run_bound_mixed_trellis_validates_ws_a8_contract_before_route_pack(monk
     assert called is False
 
 
+def test_fitq_syav_cpu_aot_target_kernel_selection(monkeypatch):
+    """CPU-only AOT dispatch test covering SM120, SM121, and non-SM12x SyAv selection."""
+    from dataclasses import replace
+
+    from b12x._lib import aot_target
+    from b12x.moe._shared.kernels.w4a16 import (
+        fitq_syav_topk_sum,
+        fitq_syav_ws_a16,
+        fitq_ws_a8,
+        fitq_ws_a8_syav_sm120,
+        fitq_ws_a8_syav_sm121,
+        mixed_trellis as mt,
+        mixed_trellis_syav_decode_sm120,
+        mixed_trellis_syav_decode_sm121,
+        mixed_trellis_ws,
+    )
+    from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots
+
+    selected_kernels: list[object] = []
+    selected_topk: list[tuple[str, dict[str, object]]] = []
+
+    def _fake_compile(kernel, *args, **kwargs):
+        selected_kernels.append(kernel)
+        return object()
+
+    def _fake_w4a16_topk(**kw):
+        selected_topk.append(("w4a16", kw))
+        return object()
+
+    def _fake_syav_topk(**kw):
+        selected_topk.append(("syav_sm121", kw))
+        return object()
+
+    def _fake_a8_topk(**kw):
+        selected_topk.append(("fitq_ws_a8", kw))
+        return object()
+
+    monkeypatch.setattr(mt, "_CACHE", {})
+    monkeypatch.setattr(mt, "b12x_compile", _fake_compile)
+    monkeypatch.setattr(mt, "compile_w4a16_topk_sum", _fake_w4a16_topk)
+    monkeypatch.setattr(fitq_syav_topk_sum, "compile_fitq_syav_topk_sum", _fake_syav_topk)
+    monkeypatch.setattr(fitq_ws_a8, "compile_fitq_topk_sum_a8", _fake_a8_topk)
+    monkeypatch.setattr(mt, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(mt, "_trellis256_execution_lut", lambda dev, cb: None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    sm90_target = replace(
+        aot_target.TARGETS["sm120"],
+        arch="sm90",
+        dsl_arch="sm_90a",
+        major=9,
+        minor=0,
+        name="Synthetic SM90 (offline AOT)",
+    )
+
+    def _dispatch(target, **overrides):
+        selected_kernels.clear()
+        selected_topk.clear()
+        monkeypatch.setattr(aot_target, "_ACTIVE_TARGET", target)
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda *_a, **_kw: (target.major, target.minor)
+        )
+        assert fitq_ws_a8._resolve_target_cc() == (target.major, target.minor)
+        size_m = int(overrides.get("size_m", 32))
+        top_k = int(overrides.get("top_k", 8))
+        moe_block = int(overrides.get("moe_block_size", 8))
+        route_experts = int(overrides.get("route_num_experts", 256))
+        slots = max_packed_route_slots(size_m * top_k, moe_block, route_experts)
+        kw = dict(
+            size_m=size_m,
+            hidden_size=2048,
+            intermediate_size=512,
+            tier0_num_experts=128,
+            tier1_num_experts=128,
+            route_num_experts=route_experts,
+            top_k=top_k,
+            max_m_blocks=(slots + moe_block - 1) // moe_block,
+            sms=target.multi_processor_count,
+            max_shared_mem=target.shared_memory_per_block_optin,
+            force_tile_config=(64, 256, 64, 256),
+            tier0_bits=2,
+            tier1_bits=3,
+            trellis_codebook="fitq",
+            moe_block_size=moe_block,
+            rotation_input_dtype="bf16",
+            full_rotation_output_dtype="bf16",
+            direct_topk_routes=False,
+        )
+        kw.update(overrides)
+        mt.compile_mixed_trellis(**kw)
+        assert len(selected_kernels) == 1 and len(selected_topk) == 1
+        return selected_kernels[0], selected_topk[0]
+
+    # 1. Decode (k64 & k128): SM120 vs SM121 vs SM90 fallback
+    k_120_dec, ts_120_dec = _dispatch(aot_target.TARGETS["sm120"], size_m=80)
+    assert type(k_120_dec) is mixed_trellis_syav_decode_sm120.W4A16MixedTrellisSM120SyAvDecode
+    assert ts_120_dec[0] == "w4a16"
+
+    k_120_k128, _ = _dispatch(
+        aot_target.TARGETS["sm120"], size_m=32, force_tile_config=(128, 128, 128, 128)
+    )
+    assert type(k_120_k128) is mixed_trellis_syav_decode_sm120.W4A16MixedTrellisSM120SyAvDecode
+
+    k_121_dec, ts_121_dec = _dispatch(aot_target.TARGETS["sm121"], size_m=80)
+    assert type(k_121_dec) is mixed_trellis_syav_decode_sm121.W4A16MixedTrellisSyAvDecode
+    assert ts_121_dec[0] == "syav_sm121" and ts_121_dec[1]["in_kernel_finalize"] is False
+
+    k_121_k128, ts_121_k128 = _dispatch(
+        aot_target.TARGETS["sm121"], size_m=32, force_tile_config=(128, 128, 128, 128)
+    )
+    assert type(k_121_k128) is mt.W4A16MixedTrellisKernel
+    assert ts_121_k128[0] == "syav_sm121"
+
+    k_90_dec, ts_90_dec = _dispatch(sm90_target, size_m=32)
+    assert type(k_90_dec) is mt.W4A16MixedTrellisKernel
+    assert ts_90_dec[0] == "w4a16"
+
+    # 2. WS A16: SM120 W4A16MixedTrellisWSKernel vs SM121 W4A16MixedTrellisSyAvWSKernel
+    k_120_wsa16, ts_120_wsa16 = _dispatch(
+        aot_target.TARGETS["sm120"],
+        size_m=1024,
+        moe_block_size=64,
+        warp_specialized=True,
+        ws_dynamic_tiles=True,
+        activations="a16",
+    )
+    assert type(k_120_wsa16) is mixed_trellis_ws.W4A16MixedTrellisWSKernel
+    assert k_120_wsa16.ws_syav_prod_zp is True and k_120_wsa16.ws_syav_zsmem is False
+    assert ts_120_wsa16[0] == "w4a16"
+
+    k_121_wsa16, ts_121_wsa16 = _dispatch(
+        aot_target.TARGETS["sm121"],
+        size_m=1024,
+        moe_block_size=64,
+        warp_specialized=True,
+        ws_dynamic_tiles=True,
+        activations="a16",
+    )
+    assert type(k_121_wsa16) is fitq_syav_ws_a16.W4A16MixedTrellisSyAvWSKernel
+    assert k_121_wsa16.ws_syav_zsmem is True and k_121_wsa16.ws_syav_prod_zp is False
+    assert ts_121_wsa16[0] == "syav_sm121" and ts_121_wsa16[1]["in_kernel_finalize"] is True
+
+    # SM121 SyAv WS A16 fallback outside W4A16MixedTrellisSyAvWSKernel coverage (top_k > 16)
+    # must NOT enter SM120's prod_zp path.
+    k_121_wsa16_fb, ts_121_wsa16_fb = _dispatch(
+        aot_target.TARGETS["sm121"],
+        size_m=256,
+        top_k=32,
+        moe_block_size=64,
+        warp_specialized=True,
+        ws_dynamic_tiles=True,
+        activations="a16",
+    )
+    assert type(k_121_wsa16_fb) is mixed_trellis_ws.W4A16MixedTrellisWSKernel
+    assert k_121_wsa16_fb.ws_syav_prod_zp is False and k_121_wsa16_fb.ws_syav_zsmem is False
+    assert ts_121_wsa16_fb[0] == "w4a16"
+
+    # 3. WS A8: SM120 vs SM121 vs non-SyAv (4, 6)
+    k_120_a8, ts_120_a8 = _dispatch(
+        aot_target.TARGETS["sm120"],
+        size_m=1024,
+        moe_block_size=64,
+        warp_specialized=True,
+        ws_dynamic_tiles=True,
+        activations="a8",
+    )
+    assert type(k_120_a8) is fitq_ws_a8_syav_sm120.FitqMixedTrellisSM120SyAvWSA8Kernel
+    assert ts_120_a8[0] == "fitq_ws_a8"
+
+    k_121_a8, ts_121_a8 = _dispatch(
+        aot_target.TARGETS["sm121"],
+        size_m=1024,
+        moe_block_size=64,
+        warp_specialized=True,
+        ws_dynamic_tiles=True,
+        activations="a8",
+    )
+    assert type(k_121_a8) is fitq_ws_a8_syav_sm121.FitqMixedTrellisSyAvWSA8Kernel
+    assert ts_121_a8[0] == "fitq_ws_a8"
+
+    k_121_nonsyav_a8, _ = _dispatch(
+        aot_target.TARGETS["sm121"],
+        size_m=1024,
+        moe_block_size=64,
+        tier0_bits=4,
+        tier1_bits=6,
+        warp_specialized=True,
+        ws_dynamic_tiles=True,
+        activations="a8",
+    )
+    assert type(k_121_nonsyav_a8) is fitq_ws_a8.FitqMixedTrellisWSA8Kernel
+
+
 

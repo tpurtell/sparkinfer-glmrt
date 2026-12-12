@@ -604,9 +604,10 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
             ).launch(
                 grid=(pair_fc1_n_tiles, max_live_blocks, 1),
                 block=[128, 1, 1],
-                # Keep rot_kernel -> fc1 serialized so SM121 CUDA graph replay
-                # never overlaps rot_kernel writes to rotation_gate with fc1.
-                use_pdl=False,
+                # PDL contract: every live and early-exit CTA waits via
+                # griddepcontrol_wait() (Pass 1 pdl_wait=True, Pass 2/3/tail
+                # pdl_waited==0 guards) before reading rotation_gate/rotation_up.
+                use_pdl=True,
                 stream=stream,
             )
             self.fc2_kernel(
@@ -1314,6 +1315,12 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
         row_scales_addr: Int64,
     ):
         """Fold warp_row 1 -> 0 and store exact rounded FP16 ``8 x (tile_n+8)`` into ``out_base``."""
+        # Barrier before writing fold_base: _syav_medm_pair_smem_layout overlays
+        # fold_base [2176..6272) onto B slabs [0..stages*b_stage_bytes), and
+        # _run_gemm_kloop exits its final K-slab without a trailing sync_threads().
+        # Without this barrier, warp_row==1 overwrites stage-0 B weights while
+        # warp_row==0 is still reading them in the final K-slab.
+        cute.arch.sync_threads()
         fold_base = smem_base + Int32(fold_off)
         out_stride_elem = tile_n + 8
         if warp_row == Int32(1):
@@ -1425,7 +1432,7 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
         smem_base = shared_ptr_to_u32(storage.words.data_ptr())
 
         actual_blocks = packed_route_count[Int32(0)].to(Int32) >> Int32(3)
-        pdl_signaled = Int32(0)
+        pdl_waited = Int32(0)
 
         if rb < actual_blocks:
             total_experts = tier0_num_experts + tier1_num_experts
@@ -1504,7 +1511,7 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
                                 )
                                 self._run_gemm_kloop(
                                     bits0, tile_n, cta_threads, n_frags, stages,
-                                    _A_SLAB_BYTES_FULL, False, False, False, False,
+                                    _A_SLAB_BYTES_FULL, False, True, False, False,
                                     b_stage_bytes, a_off, zero16_off, a_stride_bytes,
                                     rotation_gate, Int64(0), a_gate_base,
                                     get_ptr_as_int64(t0_w13, Int64(0)), b_base_0, b_k16_0,
@@ -1533,7 +1540,7 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
                                 )
                                 self._run_gemm_kloop(
                                     bits1, tile_n, cta_threads, n_frags, stages,
-                                    _A_SLAB_BYTES_FULL, False, False, False, False,
+                                    _A_SLAB_BYTES_FULL, False, True, False, False,
                                     b_stage_bytes, a_off, zero16_off, a_stride_bytes,
                                     rotation_gate, Int64(0), a_gate_base,
                                     get_ptr_as_int64(t1_w13, Int64(0)), b_base_1, b_k16_1,
@@ -1551,9 +1558,13 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
                             gp01_0, gp23_0 = ld_shared_v2_u32(smem_base + off0)
                             gp01_1, gp23_1 = ld_shared_v2_u32(smem_base + off1)
                             cute.arch.sync_threads()
+                            pdl_waited = Int32(1)
 
                         # --- PASS 2: UP -> smem_base (8 x 136 FP16 in SMEM) ---
                         if u_is_t0 or u_is_t1:
+                            if pdl_waited == Int32(0):
+                                cute.arch.griddepcontrol_wait()
+                                pdl_waited = Int32(1)
                             for idx in cutlass.range_constexpr(4 * n_frags):
                                 acc[idx].fill(0.0)
                             a_up_base = get_ptr_as_int64(rotation_up, Int64(0))
@@ -1633,8 +1644,10 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
                             cute.arch.sync_threads()
 
                         # Overlap fc2_kernel W2 prefetch with Pass 3 activation/H128 epilogue.
+                        if pdl_waited == Int32(0):
+                            cute.arch.griddepcontrol_wait()
+                            pdl_waited = Int32(1)
                         cute.arch.griddepcontrol_launch_dependents()
-                        pdl_signaled = Int32(1)
 
                         # --- PASS 3: IN-REGISTER FUSED ACT + H128 -> activated ---
                         isz = Int64(self.intermediate_size)
@@ -1665,7 +1678,8 @@ class W4A16MixedTrellisSyAvDecode(W4A16MixedTrellisK4Decode):
                                 out_elem = Int64(route_r) * isz + Int64(col0)
                                 st_global_v2_u32(act_base + out_elem * Int64(2), p01, p23)
 
-        if pdl_signaled == Int32(0):
+        if pdl_waited == Int32(0):
+            cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
 
     @cute.kernel

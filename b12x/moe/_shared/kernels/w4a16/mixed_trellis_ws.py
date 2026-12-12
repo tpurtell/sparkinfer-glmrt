@@ -661,11 +661,16 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         if self.ws_syav and activations != "a16":
             raise ValueError("fitq SyAv INT8 prefill runs on the fused FITQ WS A8 kernel")
         self.ws_syav_zsmem = bool(self.ws_syav and activations == "a16" and self.WS_SYAV_ZSMEM)
+        from .fitq_ws_a8 import _resolve_target_cc as _ws_syav_target_cc
+
         self.ws_syav_prod_zp = bool(
             self.ws_syav
             and activations == "a16"
             and not self.ws_syav_zsmem
-            and (ws_policy.syav_prod_zp or block >= 64)
+            and (
+                ws_policy.syav_prod_zp
+                or (block >= 64 and _ws_syav_target_cc() == (12, 0))
+            )
         )
         self.ws_zp_slot = (2 * block * 4) if self.ws_syav_prod_zp else 0
         self.ws_zp_slot_default = self.ws_zp_slot
