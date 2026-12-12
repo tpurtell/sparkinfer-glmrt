@@ -19,6 +19,8 @@ from b12x._lib.intrinsics import (
     cvt_e4m3_to_f32_via_f16,
     cvt_f32_to_e4m3,
     div_rn_f32,
+    f16x2_to_f32x2,
+    ld_global_v2_u32,
     ld_global_nc_v4_u32,
     ld_shared_v4_u32,
     pack_f32x2_to_bfloat2_rn,
@@ -35,7 +37,7 @@ from b12x.attention._shared.kv_int_quant import (compute_asym_scale_zp, fmax_f32
 from b12x.attention._shared.rht128 import rht128_hash_multipliers, rht128_warp_forward
 from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
 from b12x.integration.cuteafd.pointwise import _view
-from .kernel import W4A16TopKSumKernel
+from .kernel import W4A16TopKSumKernel, _lane_bit_sign_f32
 
 
 FORMATS = ("bf16", "nvfp4", "fp8", "nvfp4r", "i8", "i8r")
@@ -443,6 +445,12 @@ class ExpertPartial(PartialWriter):
         self.topk, self.rotated = topk, rotated
         self.fc2_dtype = fc2_dtype
         self.check_nonfinite = check_nonfinite
+        self.ergo_decode = (
+            check_nonfinite and rotated and fc2_dtype == "bf16"
+            and (width, topk) == (8192, 8) and format in ("bf16", "fp8", "i8", "nvfp4r")
+            and torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 1)
+        )
+        self.row_warps = 16 if self.ergo_decode else 8
         self.hadamard = W4A16TopKSumKernel(topk=topk, hidden_size=width,
             element_dtype="fp16", full_rotation=True, num_experts=1)
         # Sequential 1D CTA layout with 16-byte SMEM-staged global stores for every format.
@@ -505,7 +513,7 @@ class ExpertPartial(PartialWriter):
             pass
 
         Storage.__annotations__ = {
-            "maxima": cute.struct.Align[cute.struct.MemRange[Float32, 8], 16],
+            "maxima": cute.struct.Align[cute.struct.MemRange[Float32, self.row_warps], 16],
             "codes": cute.struct.Align[cute.struct.MemRange[Uint8, code_n], 16],
             "scales": cute.struct.Align[cute.struct.MemRange[Uint8, scale_n], 16],
         }
@@ -841,6 +849,29 @@ class ExpertPartialChecked(ExpertPartial):
         )
 
     @cute.jit
+    def _checked_quad(self, fc2_addr, fc2, svh, source_elem, expert, col, lane, local_experts):
+        if const_expr(self.ergo_decode):
+            # The producer publishes FC2 at the dependency barrier. All
+            # addresses are quad-aligned and all four values share a route.
+            a, b, c, d = Float32(0), Float32(0), Float32(0), Float32(0)
+            if expert >= Int32(0) and expert < local_experts:
+                sbase = Int64(expert) * Int64(self.width) + col
+                s01, s23 = ld_global_v2_u32(Int64(svh.iterator.toint()) + sbase * Int64(2))
+                x, y = ld_global_v2_u32(fc2_addr + (source_elem + col) * Int64(2))
+                h0, h1, h2, h3 = self.hadamard._had128_quad_branchless(
+                    u32_as_f32(x << Uint32(16)), u32_as_f32(x & Uint32(0xffff0000)),
+                    u32_as_f32(y << Uint32(16)), u32_as_f32(y & Uint32(0xffff0000)),
+                    _lane_bit_sign_f32(lane, Int32(1)), _lane_bit_sign_f32(lane, Int32(2)),
+                    _lane_bit_sign_f32(lane, Int32(4)), _lane_bit_sign_f32(lane, Int32(8)),
+                    _lane_bit_sign_f32(lane, Int32(16)),
+                )
+                s0, s1 = f16x2_to_f32x2(s01)
+                s2, s3 = f16x2_to_f32x2(s23)
+                a, b, c, d = h0 * s0, h1 * s1, h2 * s2, h3 * s3
+            return a, b, c, d
+        return self._load_quad(fc2_addr, fc2, svh, source_elem, expert, col, lane, local_experts)
+
+    @cute.jit
     def __call__(self, fc2: cute.Pointer, svh: cute.Pointer, ids: cute.Pointer,
                  expert_map: cute.Pointer, row_map: cute.Pointer, out: cute.Pointer,
                  nonfinite_flag: cute.Pointer,
@@ -851,7 +882,8 @@ class ExpertPartialChecked(ExpertPartial):
                 self.row_kernel_checked(
                     fc2, svh, ids, expert_map, row_map, out, nonfinite_flag,
                     rows, local_experts, experts, self._row_storage(),
-                ).launch(grid=(region_rows * Int32(self.topk), 1, 1), block=(256, 1, 1), stream=stream)
+                ).launch(grid=(region_rows * Int32(self.topk), 1, 1), block=(self.row_warps * 32, 1, 1),
+                         stream=stream, use_pdl=self.ergo_decode)
             else:
                 self.slab_kernel_checked(
                     fc2, svh, ids, expert_map, row_map, out, nonfinite_flag,
@@ -859,7 +891,7 @@ class ExpertPartialChecked(ExpertPartial):
                 ).launch(
                     grid=(region_rows * Int32(self.topk * self.grid_z), 1, 1),
                     block=(self.threads, 1, 1),
-                    stream=stream,
+                    stream=stream, use_pdl=self.ergo_decode,
                 )
 
     @cute.jit
@@ -947,20 +979,22 @@ class ExpertPartialChecked(ExpertPartial):
             tile_col0 = tile * Int64(self.tile_cols)
 
             nf = Uint32(0)
+            if const_expr(self.ergo_decode):
+                cute.arch.griddepcontrol_wait()
             if const_expr((not self.rotated) and self.slabs_per_cta == 2):
                 lc0 = Int64(thread) * Int64(4)
                 lc1 = Int64(self.slab_cols) + Int64(thread) * Int64(4)
                 c0 = tile_col0 + lc0
                 c1 = tile_col0 + lc1
-                a0, a1, a2, a3 = self._load_quad(fc2_addr, fc2, svh, source_elem, expert, c0, lane, local_experts)
-                b0, b1, b2, b3 = self._load_quad(fc2_addr, fc2, svh, source_elem, expert, c1, lane, local_experts)
+                a0, a1, a2, a3 = self._checked_quad(fc2_addr, fc2, svh, source_elem, expert, c0, lane, local_experts)
+                b0, b1, b2, b3 = self._checked_quad(fc2_addr, fc2, svh, source_elem, expert, c1, lane, local_experts)
                 nf = nf | self._stage_quad_checked(a0, a1, a2, a3, c0, lc0, Int32(0), warp, lane, codes_smem, scales_smem, zps_smem)
                 nf = nf | self._stage_quad_checked(b0, b1, b2, b3, c1, lc1, Int32(1), warp, lane, codes_smem, scales_smem, zps_smem)
             else:
                 for s in cutlass.range_constexpr(self.slabs_per_cta):
                     lc = Int64(s * self.slab_cols) + Int64(thread) * Int64(4)
                     col = tile_col0 + lc
-                    v0, v1, v2, v3 = self._load_quad(fc2_addr, fc2, svh, source_elem, expert, col, lane, local_experts)
+                    v0, v1, v2, v3 = self._checked_quad(fc2_addr, fc2, svh, source_elem, expert, col, lane, local_experts)
                     nf = nf | self._stage_quad_checked(v0, v1, v2, v3, col, lc, Int32(s), warp, lane, codes_smem, scales_smem, zps_smem)
 
             fault_mask = _ballot_sync_nz(nf)
@@ -1035,7 +1069,8 @@ class ExpertPartialChecked(ExpertPartial):
             thread = Int32(cute.arch.thread_idx()[0])
             warp = thread >> Int32(5)
             lane = thread & Int32(31)
-            slabs = self.width // 1024
+            slab_cols = self.row_warps * 128
+            slabs = self.width // slab_cols
 
             fc2_addr = Int64(fc2_ptr.toint())
             out_addr = Int64(out_ptr.toint())
@@ -1044,7 +1079,7 @@ class ExpertPartialChecked(ExpertPartial):
             svh = _view(svh_ptr)
 
             storage = cutlass.memory.SmemAllocator().allocate(Storage)
-            maxima = storage.maxima.get_tensor(cute.make_layout((8,)))
+            maxima = storage.maxima.get_tensor(cute.make_layout((self.row_warps,)))
             codes_smem = shared_ptr_to_u32(storage.codes.data_ptr())
             scales_smem = shared_ptr_to_u32(storage.scales.data_ptr())
 
@@ -1058,12 +1093,14 @@ class ExpertPartialChecked(ExpertPartial):
                 if raw >= Int32(0) and raw < experts:
                     expert = Int32(expert_map[Int64(raw)])
 
+            if const_expr(self.ergo_decode):
+                cute.arch.griddepcontrol_wait()
             values = cute.make_rmem_tensor((4 * slabs,), Float32)
             amax = Float32(0.0)
             nf = Uint32(0)
             for i in cutlass.range_constexpr(slabs):
-                col = Int64(i * 1024) + Int64(thread) * Int64(4)
-                v0, v1, v2, v3 = self._load_quad(fc2_addr, fc2, svh, source_elem, expert, col, lane, local_experts)
+                col = Int64(i * slab_cols) + Int64(thread) * Int64(4)
+                v0, v1, v2, v3 = self._checked_quad(fc2_addr, fc2, svh, source_elem, expert, col, lane, local_experts)
                 nf = (
                     nf
                     | _is_nonfinite_f32(v0)
@@ -1084,7 +1121,7 @@ class ExpertPartialChecked(ExpertPartial):
             if lane == Int32(0):
                 maxima[warp] = amax
             cute.arch.sync_threads()
-            for w in cutlass.range_constexpr(8):
+            for w in cutlass.range_constexpr(self.row_warps):
                 amax = cutlass.max(amax, Float32(maxima[w]))
             bits, inverse = row_scale(amax)
             nf = (
@@ -1101,7 +1138,7 @@ class ExpertPartialChecked(ExpertPartial):
                 )
             if const_expr(self.nvfp4r_full_smem):
                 for i in cutlass.range_constexpr(slabs):
-                    local_col = Int64(i * 1024) + Int64(thread) * Int64(4)
+                    local_col = Int64(i * slab_cols) + Int64(thread) * Int64(4)
                     s0 = values[4 * i] * inverse
                     s1 = values[4 * i + 1] * inverse
                     s2 = values[4 * i + 2] * inverse
@@ -1121,7 +1158,7 @@ class ExpertPartialChecked(ExpertPartial):
                 cute.arch.sync_threads()
                 code_v4s = (self.width // 2) // 16
                 scale_v4s = (self.width // 16) // 16
-                if const_expr(code_v4s == 256):
+                if const_expr(code_v4s == self.row_warps * 32):
                     off = thread * Int32(16)
                     q0, q1, q2, q3 = ld_shared_v4_u32(codes_smem + off)
                     st_global_v4_u32(dst_row + Int64(off), q0, q1, q2, q3)
@@ -1224,6 +1261,8 @@ def compile_expert_partial_aot(
     if check_nonfinite:
         operands = (*operands, Operand("nonfinite_flag", torch.uint32, "[1]", "inout", align=4))
         key = (*key, ("check_nonfinite", True))
+        if op.ergo_decode:
+            key = (*key, ("ergo_decode_sm121", 1))
         geometry["check_nonfinite"] = True
         geometry["max_region_rows"] = op.max_region_rows
 

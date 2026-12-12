@@ -69,6 +69,7 @@ from b12x._lib.intrinsics import (
     packed_dequant_e4m3x4_to_half2x2,
     packed_dequant_e8m0x4_to_bfloat2x2,
     packed_dequant_e8m0x4_to_half2x2,
+    packed_dequant_trellis_highrate_to_half2x4,
     packed_dequant_trellis_mul1_to_half2x4,
     packed_dequant_trellis_to_bfloat2x4,
     packed_dequant_trellis_to_half2x4,
@@ -1097,6 +1098,7 @@ class W4A16GemmKernel:
         l2_evict_first_b: bool = False,
         l2_prefetch_k_tiles: int = 0,
         compile_sms: int | None = None,
+        ergo_k8: bool = False,
         mixed_fitq_row_scales: bool = False,
         fc1_is_gated: bool = True,
         output_dtype: str | None = None,
@@ -1119,12 +1121,17 @@ class W4A16GemmKernel:
             source_n_rotation = 0
         if weight_layout == "trellis_t256":
             _check_trellis256_codebook(trellis_codebook, mixed_fitq_row_scales)
-            if trellis_bits not in _TRELLIS256_BITS:
+            if ergo_k8:
+                if (trellis_codebook != MUL1 or trellis_bits != 8 or element_dtype != "fp16"
+                        or torch.cuda.get_device_capability() != (12, 1)):
+                    raise ValueError("Ergo K8 requires SM121 FP16 MUL1")
+            elif trellis_bits not in _TRELLIS256_BITS:
                 raise ValueError(
                     "trellis_t256 bits must be one of "
                     f"{_TRELLIS256_BITS}, got {trellis_bits}"
                 )
-            validate_codebook_bits(trellis_codebook, trellis_bits)
+            else:
+                validate_codebook_bits(trellis_codebook, trellis_bits)
             if scale_format != "e4m3_k32":
                 raise ValueError(
                     "trellis_t256 W4A16 weights require scale_format='e4m3_k32'"
@@ -4710,6 +4717,13 @@ class W4A16GemmKernel:
                 o0, o1, o2, o3 = packed_dequant_trellis_to_bfloat2x4(
                     win_a, win_b, int(bits)
                 )
+        elif cutlass.const_expr(int(bits) == 8):
+            # Cooperative reference for SM121 Ergo. The lane owns two
+            # consecutive words and borrows the last byte of its predecessor.
+            prev = cute.arch.shuffle_sync(win_b, (cute.arch.lane_idx() + Int32(31)) & Int32(31))
+            o0, o1, o2, o3 = packed_dequant_trellis_highrate_to_half2x4(
+                prev, win_a, win_b, Int32(0), 8, True
+            )
         elif cutlass.const_expr(self.trellis_codebook == MUL1):
             o0, o1, o2, o3 = packed_dequant_trellis_mul1_to_half2x4(
                 win_a, win_b, int(bits)
@@ -5054,6 +5068,12 @@ class W4A16GemmKernel:
             for jj in cutlass.range_constexpr(4):
                 tbase = base_u32 + Int32(jj * tile_u32)
                 wa[jj], wb[jj] = self._fitq_lane_words(b_region, tbase, lane)
+        elif cutlass.const_expr(self.trellis_bits == 8):
+            for jj in cutlass.range_constexpr(4):
+                tbase = base_u32 + Int32(jj * tile_u32)
+                wa[jj], wb[jj] = ld_shared_v2_u32(
+                    b_region + (tbase + lane * Int32(2)) * Int32(4)
+                )
         elif cutlass.const_expr(self.trellis_bits == 4):
             # K4's eight codes occupy exactly one ring word per lane.  The
             # preceding word is already held by the preceding warp lane.
@@ -7050,6 +7070,7 @@ class W4A16FusedMoeKernel:
         fc2_l2_prefetch_k_tiles: int = 0,
         phase_l2_prefetch: bool = False,
         workspace_sms: int | None = None,
+        ergo_k8: bool = False,
         mixed_fitq_row_scales: bool = False,
         fc2_dtype: str = "fp16",
     ):
@@ -7339,6 +7360,7 @@ class W4A16FusedMoeKernel:
             w13_layout=w13_layout,
             trellis_bits=self.trellis_bits,
             trellis_codebook=self.trellis_codebook,
+            ergo_k8=ergo_k8,
             mixed_fitq_row_scales=mixed_fitq_row_scales,
             trellis_pair_kind=self.fc1_trellis_pair_kind,
             trellis_rate_axis=(
@@ -7378,6 +7400,7 @@ class W4A16FusedMoeKernel:
             w13_layout=("packed" if weight_layout == "trellis_t256" else w13_layout),
             trellis_bits=self.trellis_bits,
             trellis_codebook=self.trellis_codebook,
+            ergo_k8=ergo_k8,
             mixed_fitq_row_scales=mixed_fitq_row_scales,
             trellis_pair_kind=self.fc2_trellis_pair_kind,
             trellis_rate_axis=(
