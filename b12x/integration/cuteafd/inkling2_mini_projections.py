@@ -43,6 +43,7 @@ from b12x.gemm.bf16_gemv._skinny import (
     _ld_stream,
 )
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import issue_live_rows, resolve_live_rows, with_live_rows
 
 SMALL_ROW_MAX = 8
 STOCK_TILES = ((16, 1, 4, 16, 64, 6),)
@@ -169,7 +170,7 @@ class FusedAttnInTmaKernel:
                      wsink: cute.Pointer, wk: cute.Pointer, wv: cute.Pointer,
                      out_q: cute.Pointer, out_r: cute.Pointer, out_gate: cute.Pointer,
                      out_sink: cute.Pointer, out_k: cute.Pointer, out_v: cute.Pointer,
-                     rows: Int32, stream: cuda.CUstream):
+                     rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         sA_layout, sB_layout = self._get_smem_layouts()
         tiled_mma = self._get_tiled_mma()
         SharedStorage = self._get_shared_storage_cls(sA_layout, sB_layout)
@@ -186,17 +187,30 @@ class FusedAttnInTmaKernel:
         tma_wr, g_wr = self._make_tma_b(wr, self.N_R, sB_tma)
         tma_ws, g_ws = self._make_tma_b(wsink, self.N_SINK, sB_tma)
 
-        self.kernel_local(
-            g_xq, g_xk, g_xv, g_wq, g_wg, g_wk, g_wv, g_wr, g_ws,
-            tma_xq, tma_xk, tma_xv, tma_wq, tma_wg, tma_wk, tma_wv, tma_wr, tma_ws,
-            out_q, out_gate, out_k, out_v, out_r, out_sink,
-            sA_layout, sB_layout, tiled_mma, SharedStorage, rows,
-        ).launch(
-            grid=(self.total_tiles, 1, 1),
-            block=[self.num_threads, 1, 1],
-            stream=stream,
-            min_blocks_per_mp=1,
-        )
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel_local(
+                g_xq, g_xk, g_xv, g_wq, g_wg, g_wk, g_wv, g_wr, g_ws,
+                tma_xq, tma_xk, tma_xv, tma_wq, tma_wg, tma_wk, tma_wv, tma_wr, tma_ws,
+                out_q, out_gate, out_k, out_v, out_r, out_sink,
+                sA_layout, sB_layout, tiled_mma, SharedStorage, rows,
+            ).launch(
+                grid=(self.total_tiles, 1, 1),
+                block=[self.num_threads, 1, 1],
+                stream=stream,
+                min_blocks_per_mp=1,
+            )
+        else:
+            self.kernel_local(
+                g_xq, g_xk, g_xv, g_wq, g_wg, g_wk, g_wv, g_wr, g_ws,
+                tma_xq, tma_xk, tma_xv, tma_wq, tma_wg, tma_wk, tma_wv, tma_wr, tma_ws,
+                out_q, out_gate, out_k, out_v, out_r, out_sink,
+                sA_layout, sB_layout, tiled_mma, SharedStorage, rows, live_rows_ptr,
+            ).launch(
+                grid=(self.total_tiles, 1, 1),
+                block=[self.num_threads, 1, 1],
+                stream=stream,
+                min_blocks_per_mp=1,
+            )
 
     @cute.jit
     def launch_global(self, xq: cute.Pointer, xk: cute.Pointer, xv: cute.Pointer,
@@ -206,7 +220,7 @@ class FusedAttnInTmaKernel:
                       out_q: cute.Pointer, out_r: cute.Pointer, out_gate: cute.Pointer,
                       out_sink: cute.Pointer, out_k: cute.Pointer, out_v: cute.Pointer,
                       out_k_dyn: cute.Pointer, out_v_dyn: cute.Pointer,
-                      rows: Int32, stream: cuda.CUstream):
+                      rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         sA_layout, sB_layout = self._get_smem_layouts()
         tiled_mma = self._get_tiled_mma()
         SharedStorage = self._get_shared_storage_cls(sA_layout, sB_layout)
@@ -225,21 +239,35 @@ class FusedAttnInTmaKernel:
         tma_wkd, g_wkd = self._make_tma_b(wk_dyn, self.N_DYN, sB_tma)
         tma_wvd, g_wvd = self._make_tma_b(wv_dyn, self.N_DYN, sB_tma)
 
-        self.kernel_global(
-            g_xq, g_xk, g_xv, g_wq, g_wg, g_wk, g_wv, g_wr, g_ws, g_wkd, g_wvd,
-            tma_xq, tma_xk, tma_xv, tma_wq, tma_wg, tma_wk, tma_wv, tma_wr, tma_ws, tma_wkd, tma_wvd,
-            out_q, out_gate, out_k, out_v, out_r, out_sink, out_k_dyn, out_v_dyn,
-            sA_layout, sB_layout, tiled_mma, SharedStorage, rows,
-        ).launch(
-            grid=(self.total_tiles, 1, 1),
-            block=[self.num_threads, 1, 1],
-            stream=stream,
-            min_blocks_per_mp=1,
-        )
+        if cutlass.const_expr(live_rows_ptr is None):
+            self.kernel_global(
+                g_xq, g_xk, g_xv, g_wq, g_wg, g_wk, g_wv, g_wr, g_ws, g_wkd, g_wvd,
+                tma_xq, tma_xk, tma_xv, tma_wq, tma_wg, tma_wk, tma_wv, tma_wr, tma_ws, tma_wkd, tma_wvd,
+                out_q, out_gate, out_k, out_v, out_r, out_sink, out_k_dyn, out_v_dyn,
+                sA_layout, sB_layout, tiled_mma, SharedStorage, rows,
+            ).launch(
+                grid=(self.total_tiles, 1, 1),
+                block=[self.num_threads, 1, 1],
+                stream=stream,
+                min_blocks_per_mp=1,
+            )
+        else:
+            self.kernel_global(
+                g_xq, g_xk, g_xv, g_wq, g_wg, g_wk, g_wv, g_wr, g_ws, g_wkd, g_wvd,
+                tma_xq, tma_xk, tma_xv, tma_wq, tma_wg, tma_wk, tma_wv, tma_wr, tma_ws, tma_wkd, tma_wvd,
+                out_q, out_gate, out_k, out_v, out_r, out_sink, out_k_dyn, out_v_dyn,
+                sA_layout, sB_layout, tiled_mma, SharedStorage, rows, live_rows_ptr,
+            ).launch(
+                grid=(self.total_tiles, 1, 1),
+                block=[self.num_threads, 1, 1],
+                stream=stream,
+                min_blocks_per_mp=1,
+            )
 
     @cute.jit
     def _compute_epilogue(self, sA, sB, load_pipeline, tiled_mma, tidx,
-                          local_tile: Int32, n_lim: Int32, o_ptr: Int64, is_f32: Int32, num_tokens: Int32):
+                          local_tile: Int32, n_lim: Int32, o_ptr: Int64, is_f32: Int32, num_tokens: Int32,
+                          raw_live: Int32 | None = None):
         consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_stages)
         thr_mma = tiled_mma.get_slice(tidx)
         tCsA = thr_mma.partition_A(sA)
@@ -267,6 +295,10 @@ class FusedAttnInTmaKernel:
             consumer_state.advance()
 
         coordinates = thr_mma.partition_C(cute.make_identity_tensor((self.tile_m, self.tile_n)))
+        if cutlass.const_expr(raw_live is not None):
+            # The single M tile runs its mainloop under the header load and stores only
+            # live rows (none when the count is 0).
+            num_tokens = resolve_live_rows(raw_live, num_tokens)
         if is_f32 == Int32(0):
             for pair in cutlass.range_constexpr(cute.size(acc) // 2):
                 coord = coordinates[2 * pair]
@@ -329,9 +361,13 @@ class FusedAttnInTmaKernel:
                      out_q: cute.Pointer, out_gate: cute.Pointer, out_k: cute.Pointer,
                      out_v: cute.Pointer, out_r: cute.Pointer, out_sink: cute.Pointer,
                      sA_layout: cute.ComposedLayout, sB_layout: cute.ComposedLayout,
-                     tiled_mma: cute.TiledMma, SharedStorage: cutlass.Constexpr, num_tokens: Int32):
+                     tiled_mma: cute.TiledMma, SharedStorage: cutlass.Constexpr, num_tokens: Int32,
+                     live_rows_ptr: cute.Pointer | None = None):
         tidx, _, _ = cute.arch.thread_idx()
         bid = Int32(cute.arch.block_idx()[0])
+        raw_live = None
+        if cutlass.const_expr(live_rows_ptr is not None):
+            raw_live = issue_live_rows(num_tokens, live_rows_ptr)
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
         smem = cutlass_utils.SmemAllocator()
@@ -379,7 +415,11 @@ class FusedAttnInTmaKernel:
             is_f32 = Int32(1)
 
         if warp_idx < Int32(self.num_compute_warps):
-            self._compute_epilogue(sA, sB, load_pipeline, tiled_mma, tidx, local_tile, n_lim, o_ptr, is_f32, num_tokens)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self._compute_epilogue(sA, sB, load_pipeline, tiled_mma, tidx, local_tile, n_lim, o_ptr, is_f32, num_tokens)
+            else:
+                self._compute_epilogue(sA, sB, load_pipeline, tiled_mma, tidx, local_tile, n_lim, o_ptr, is_f32,
+                                       num_tokens, raw_live)
         elif warp_idx == Int32(self.producer_warp):
             if bid < Int32(self.tq):
                 tAsA, tAgA = self._tma_part_a(tma_xq, g_xq, sA)
@@ -420,9 +460,13 @@ class FusedAttnInTmaKernel:
                       out_v: cute.Pointer, out_r: cute.Pointer, out_sink: cute.Pointer,
                       out_k_dyn: cute.Pointer, out_v_dyn: cute.Pointer,
                       sA_layout: cute.ComposedLayout, sB_layout: cute.ComposedLayout,
-                      tiled_mma: cute.TiledMma, SharedStorage: cutlass.Constexpr, num_tokens: Int32):
+                      tiled_mma: cute.TiledMma, SharedStorage: cutlass.Constexpr, num_tokens: Int32,
+                      live_rows_ptr: cute.Pointer | None = None):
         tidx, _, _ = cute.arch.thread_idx()
         bid = Int32(cute.arch.block_idx()[0])
+        raw_live = None
+        if cutlass.const_expr(live_rows_ptr is not None):
+            raw_live = issue_live_rows(num_tokens, live_rows_ptr)
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
         smem = cutlass_utils.SmemAllocator()
@@ -480,7 +524,11 @@ class FusedAttnInTmaKernel:
             is_f32 = Int32(1)
 
         if warp_idx < Int32(self.num_compute_warps):
-            self._compute_epilogue(sA, sB, load_pipeline, tiled_mma, tidx, local_tile, n_lim, o_ptr, is_f32, num_tokens)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self._compute_epilogue(sA, sB, load_pipeline, tiled_mma, tidx, local_tile, n_lim, o_ptr, is_f32, num_tokens)
+            else:
+                self._compute_epilogue(sA, sB, load_pipeline, tiled_mma, tidx, local_tile, n_lim, o_ptr, is_f32,
+                                       num_tokens, raw_live)
         elif warp_idx == Int32(self.producer_warp):
             if bid < Int32(self.tq):
                 tAsA, tAgA = self._tma_part_a(tma_xq, g_xq, sA)
@@ -629,18 +677,30 @@ class _RoutedAttnInTmaLocal:
                  out_q: cute.Pointer, out_r: cute.Pointer, out_gate: cute.Pointer,
                  out_sink: cute.Pointer, out_k: cute.Pointer, out_v: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
+        self._launch(xq, xk, xv, wq, wr, wgate, wsink, wk, wv,
+                     out_q, out_r, out_gate, out_sink, out_k, out_v, rows, stream)
+
+    @cute.jit
+    def _launch(self, xq: cute.Pointer, xk: cute.Pointer, xv: cute.Pointer,
+                wq: cute.Pointer, wr: cute.Pointer, wgate: cute.Pointer,
+                wsink: cute.Pointer, wk: cute.Pointer, wv: cute.Pointer,
+                out_q: cute.Pointer, out_r: cute.Pointer, out_gate: cute.Pointer,
+                out_sink: cute.Pointer, out_k: cute.Pointer, out_v: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
+        # The bucket picks the route and every tile; the live count only skips M tiles and
+        # masks stores.
         if rows <= Int32(SMALL_ROW_MAX):
             self.small.launch_local(
                 xq, xk, xv, wq, wr, wgate, wsink, wk, wv,
-                out_q, out_r, out_gate, out_sink, out_k, out_v, rows, stream,
+                out_q, out_r, out_gate, out_sink, out_k, out_v, rows, stream, live_rows_ptr=live_rows_ptr,
             )
         else:
-            self.stock_q(xq, wq, out_q, rows, stream)
-            self.stock_r(xq, wr, out_r, rows, stream)
-            self.stock_q(xq, wgate, out_gate, rows, stream)
-            self.stock_sink(xq, wsink, out_sink, rows, stream)
-            self.stock_kv(xk, wk, out_k, rows, stream)
-            self.stock_kv(xv, wv, out_v, rows, stream)
+            self.stock_q(xq, wq, out_q, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.stock_r(xq, wr, out_r, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.stock_q(xq, wgate, out_gate, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.stock_sink(xq, wsink, out_sink, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.stock_kv(xk, wk, out_k, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.stock_kv(xv, wv, out_v, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _RoutedAttnInTmaGlobal:
@@ -663,20 +723,67 @@ class _RoutedAttnInTmaGlobal:
                  out_sink: cute.Pointer, out_k: cute.Pointer, out_v: cute.Pointer,
                  out_k_dyn: cute.Pointer, out_v_dyn: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
+        self._launch(xq, xk, xv, wq, wr, wgate, wsink, wk, wv, wk_dyn, wv_dyn,
+                     out_q, out_r, out_gate, out_sink, out_k, out_v, out_k_dyn, out_v_dyn, rows, stream)
+
+    @cute.jit
+    def _launch(self, xq: cute.Pointer, xk: cute.Pointer, xv: cute.Pointer,
+                wq: cute.Pointer, wr: cute.Pointer, wgate: cute.Pointer,
+                wsink: cute.Pointer, wk: cute.Pointer, wv: cute.Pointer,
+                wk_dyn: cute.Pointer, wv_dyn: cute.Pointer,
+                out_q: cute.Pointer, out_r: cute.Pointer, out_gate: cute.Pointer,
+                out_sink: cute.Pointer, out_k: cute.Pointer, out_v: cute.Pointer,
+                out_k_dyn: cute.Pointer, out_v_dyn: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if rows <= Int32(SMALL_ROW_MAX):
             self.small.launch_global(
                 xq, xk, xv, wq, wr, wgate, wsink, wk, wv, wk_dyn, wv_dyn,
                 out_q, out_r, out_gate, out_sink, out_k, out_v, out_k_dyn, out_v_dyn, rows, stream,
+                live_rows_ptr=live_rows_ptr,
             )
         else:
-            self.stock_q(xq, wq, out_q, rows, stream)
-            self.stock_r(xq, wr, out_r, rows, stream)
-            self.stock_q(xq, wgate, out_gate, rows, stream)
-            self.stock_sink(xq, wsink, out_sink, rows, stream)
-            self.stock_kv(xk, wk, out_k, rows, stream)
-            self.stock_dyn(xk, wk_dyn, out_k_dyn, rows, stream)
-            self.stock_kv(xv, wv, out_v, rows, stream)
-            self.stock_dyn(xv, wv_dyn, out_v_dyn, rows, stream)
+            self.stock_q(xq, wq, out_q, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.stock_r(xq, wr, out_r, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.stock_q(xq, wgate, out_gate, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.stock_sink(xq, wsink, out_sink, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.stock_kv(xk, wk, out_k, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.stock_dyn(xk, wk_dyn, out_k_dyn, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.stock_kv(xv, wv, out_v, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.stock_dyn(xv, wv_dyn, out_v_dyn, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _RoutedAttnInTmaLocalLive:
+    def __init__(self, inner: _RoutedAttnInTmaLocal):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, xq: cute.Pointer, xk: cute.Pointer, xv: cute.Pointer,
+                 wq: cute.Pointer, wr: cute.Pointer, wgate: cute.Pointer,
+                 wsink: cute.Pointer, wk: cute.Pointer, wv: cute.Pointer,
+                 out_q: cute.Pointer, out_r: cute.Pointer, out_gate: cute.Pointer,
+                 out_sink: cute.Pointer, out_k: cute.Pointer, out_v: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(xq, xk, xv, wq, wr, wgate, wsink, wk, wv,
+                           out_q, out_r, out_gate, out_sink, out_k, out_v, rows, stream,
+                           live_rows_ptr=live_rows_ptr)
+
+
+class _RoutedAttnInTmaGlobalLive:
+    def __init__(self, inner: _RoutedAttnInTmaGlobal):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, xq: cute.Pointer, xk: cute.Pointer, xv: cute.Pointer,
+                 wq: cute.Pointer, wr: cute.Pointer, wgate: cute.Pointer,
+                 wsink: cute.Pointer, wk: cute.Pointer, wv: cute.Pointer,
+                 wk_dyn: cute.Pointer, wv_dyn: cute.Pointer,
+                 out_q: cute.Pointer, out_r: cute.Pointer, out_gate: cute.Pointer,
+                 out_sink: cute.Pointer, out_k: cute.Pointer, out_v: cute.Pointer,
+                 out_k_dyn: cute.Pointer, out_v_dyn: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(xq, xk, xv, wq, wr, wgate, wsink, wk, wv, wk_dyn, wv_dyn,
+                           out_q, out_r, out_gate, out_sink, out_k, out_v, out_k_dyn, out_v_dyn,
+                           rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _RoutedRouterProj:
@@ -693,20 +800,29 @@ class _RoutedRouterProj:
             self.stock(x, w, out, rows, stream)
 
 
+def _check_live_rows(live_rows) -> None:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {live_rows!r}")
+
+
 def _validate_max_rows(max_rows: int) -> int:
     if type(max_rows) is not int or not 1 <= max_rows <= 2**31 - 1:
         raise ValueError("invalid Inkling 2 Mini projection max_rows")
     return max_rows
 
 
-def compile_inkling2_mini_attn_in_proj_local_aot(*, max_rows: int = 4096):
-    """Fused 6-output local attention-input BF16/F32 projection for Inkling 2 Mini."""
+def compile_inkling2_mini_attn_in_proj_local_aot(*, max_rows: int = 4096, live_rows: bool = False):
+    """Fused 6-output local attention-input BF16/F32 projection for Inkling 2 Mini.
+
+    ``live_rows`` appends ``live_rows_ptr`` after ``out_v``: the bucket keeps the route and
+    the tiles; M tiles past the live count leave and partial tiles mask their stores."""
+    _check_live_rows(live_rows)
     max_rows = _validate_max_rows(max_rows)
     launch = _RoutedAttnInTmaLocal(**ATTN_IN_TMA_CFG)
     return compile_program(
-        launch,
+        _RoutedAttnInTmaLocalLive(launch) if live_rows else launch,
         name="inkling2_mini_attn_in_proj_local",
-        operands=(
+        operands=with_live_rows((
             Operand("xq", torch.bfloat16, "[rows,2304]"),
             Operand("xk", torch.bfloat16, "[rows,2304]"),
             Operand("xv", torch.bfloat16, "[rows,2304]"),
@@ -722,9 +838,10 @@ def compile_inkling2_mini_attn_in_proj_local_aot(*, max_rows: int = 4096):
             Operand("out_sink", torch.float32, "[rows,24]", "out"),
             Operand("out_k", torch.bfloat16, "[rows,1024]", "out"),
             Operand("out_v", torch.bfloat16, "[rows,1024]", "out"),
-        ),
+        ), live_rows),
         scalars=(Scalar("rows"),),
-        key=("attn_in_local", max_rows, tuple(sorted(ATTN_IN_TMA_CFG.items()))),
+        key=("attn_in_local", max_rows, tuple(sorted(ATTN_IN_TMA_CFG.items())))
+        + (("live_rows",) if live_rows else ()),
         geometry=dict(
             width=2304,
             small_row_max=SMALL_ROW_MAX,
@@ -732,19 +849,23 @@ def compile_inkling2_mini_attn_in_proj_local_aot(*, max_rows: int = 4096):
             outputs=[3072, 384, 3072, 24, 1024, 1024],
             reduction="ordered_k16",
             max_rows=max_rows,
+            **({"live_rows": True} if live_rows else {}),
         ),
         doc=__doc__,
     )
 
 
-def compile_inkling2_mini_attn_in_proj_global_aot(*, max_rows: int = 4096):
-    """Fused 8-output global attention-input BF16/F32 projection for Inkling 2 Mini."""
+def compile_inkling2_mini_attn_in_proj_global_aot(*, max_rows: int = 4096, live_rows: bool = False):
+    """Fused 8-output global attention-input BF16/F32 projection for Inkling 2 Mini.
+
+    ``live_rows`` appends ``live_rows_ptr`` after ``out_v_dyn`` (see the local program)."""
+    _check_live_rows(live_rows)
     max_rows = _validate_max_rows(max_rows)
     launch = _RoutedAttnInTmaGlobal(**ATTN_IN_TMA_CFG)
     return compile_program(
-        launch,
+        _RoutedAttnInTmaGlobalLive(launch) if live_rows else launch,
         name="inkling2_mini_attn_in_proj_global",
-        operands=(
+        operands=with_live_rows((
             Operand("xq", torch.bfloat16, "[rows,2304]"),
             Operand("xk", torch.bfloat16, "[rows,2304]"),
             Operand("xv", torch.bfloat16, "[rows,2304]"),
@@ -764,9 +885,10 @@ def compile_inkling2_mini_attn_in_proj_global_aot(*, max_rows: int = 4096):
             Operand("out_v", torch.bfloat16, "[rows,1024]", "out"),
             Operand("out_k_dyn", torch.float32, "[rows,32]", "out"),
             Operand("out_v_dyn", torch.float32, "[rows,32]", "out"),
-        ),
+        ), live_rows),
         scalars=(Scalar("rows"),),
-        key=("attn_in_global", max_rows, tuple(sorted(ATTN_IN_TMA_CFG.items()))),
+        key=("attn_in_global", max_rows, tuple(sorted(ATTN_IN_TMA_CFG.items())))
+        + (("live_rows",) if live_rows else ()),
         geometry=dict(
             width=2304,
             small_row_max=SMALL_ROW_MAX,
@@ -774,6 +896,7 @@ def compile_inkling2_mini_attn_in_proj_global_aot(*, max_rows: int = 4096):
             outputs=[3072, 384, 3072, 24, 1024, 1024, 32, 32],
             reduction="ordered_k16",
             max_rows=max_rows,
+            **({"live_rows": True} if live_rows else {}),
         ),
         doc=__doc__,
     )

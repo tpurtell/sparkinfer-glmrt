@@ -32,6 +32,7 @@ import torch
 from b12x._lib.intrinsics import div_rn_f32
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _block_sum, _reduction_storage, _rsqrt
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 
 
 class _LoopPairNorm:
@@ -46,13 +47,27 @@ class _LoopPairNorm:
     @cute.jit
     def __call__(self, dest: cute.Pointer, msg: cute.Pointer, out: cute.Pointer,
                  rows: Int32, stream: cuda.CUstream):
+        self._launch(dest, msg, out, rows, stream)
+
+    @cute.jit
+    def _launch(self, dest: cute.Pointer, msg: cute.Pointer, out: cute.Pointer,
+                rows: Int32, stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if rows > Int32(0):
-            self.kernel(dest, msg, out, rows).launch(
-                grid=(rows, self.slots, 1), block=(self.threads, 1, 1), stream=stream)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(dest, msg, out, rows).launch(
+                    grid=(rows, self.slots, 1), block=(self.threads, 1, 1), stream=stream)
+            else:
+                self.kernel(dest, msg, out, rows, live_rows_ptr).launch(
+                    grid=(rows, self.slots, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
-    def kernel(self, dest: cute.Pointer, msg: cute.Pointer, out: cute.Pointer, rows: Int32):
+    def kernel(self, dest: cute.Pointer, msg: cute.Pointer, out: cute.Pointer, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # One CTA per (row, slot); slot planes keep the bucket row pitch.
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         slot = Int64(cute.arch.block_idx()[1])
         tid = Int64(cute.arch.thread_idx()[0])
         dest_slot = Int64(0) if cutlass.const_expr(self.broadcast_dest) else slot
@@ -98,14 +113,28 @@ class _LoopBlendNorm:
     @cute.jit
     def __call__(self, dest: cute.Pointer, msg: cute.Pointer, forget_gain: cute.Pointer,
                  weight: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self._launch(dest, msg, forget_gain, weight, out, rows, stream)
+
+    @cute.jit
+    def _launch(self, dest: cute.Pointer, msg: cute.Pointer, forget_gain: cute.Pointer,
+                weight: cute.Pointer, out: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         if rows > Int32(0):
-            self.kernel(dest, msg, forget_gain, weight, out, rows).launch(
-                grid=(rows, self.slots, 1), block=(self.threads, 1, 1), stream=stream)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(dest, msg, forget_gain, weight, out, rows).launch(
+                    grid=(rows, self.slots, 1), block=(self.threads, 1, 1), stream=stream)
+            else:
+                self.kernel(dest, msg, forget_gain, weight, out, rows, live_rows_ptr).launch(
+                    grid=(rows, self.slots, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, dest: cute.Pointer, msg: cute.Pointer, forget_gain: cute.Pointer,
-               weight: cute.Pointer, out: cute.Pointer, rows: Int32):
+               weight: cute.Pointer, out: cute.Pointer, rows: Int32,
+               live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         slot = Int64(cute.arch.block_idx()[1])
         tid = Int64(cute.arch.thread_idx()[0])
         dest_slot = Int64(0) if cutlass.const_expr(self.broadcast_dest) else slot
@@ -135,6 +164,32 @@ class _LoopBlendNorm:
             out[msg_base + col] = BFloat16(values[j] * inv * Float32(weight[w_base + col]))
 
 
+class _LoopPairNormLive:
+    def __init__(self, inner: _LoopPairNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, dest: cute.Pointer, msg: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(dest, msg, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _LoopBlendNormLive:
+    def __init__(self, inner: _LoopBlendNorm):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, dest: cute.Pointer, msg: cute.Pointer, forget_gain: cute.Pointer,
+                 weight: cute.Pointer, out: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 stream: cuda.CUstream):
+        self.inner._launch(dest, msg, forget_gain, weight, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def _check_live_rows(live_rows) -> None:
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {live_rows!r}")
+
+
 def _validate_common(hidden: int, slots: int, eps: float, max_rows: int) -> None:
     if (type(hidden) is not int or hidden <= 0 or hidden % 256
             or type(slots) is not int or slots not in (1, 3)
@@ -145,54 +200,64 @@ def _validate_common(hidden: int, slots: int, eps: float, max_rows: int) -> None
 
 def compile_inkling2_loop_pair_norm_aot(
     *, hidden: int = 2304, slots: int = 1, broadcast_dest: bool = False,
-    eps: float = 1e-6, max_rows: int = 4096,
+    eps: float = 1e-6, max_rows: int = 4096, live_rows: bool = False,
 ):
-    """Unweighted F32 RMSNorm of (dest, msg) concatenated into BF16 [slots, rows, 2*hidden]."""
+    """Unweighted F32 RMSNorm of (dest, msg) concatenated into BF16 [slots, rows, 2*hidden].
+
+    ``live_rows`` appends ``live_rows_ptr`` after ``out``: rows past it exit."""
+    _check_live_rows(live_rows)
     _validate_common(hidden, slots, eps, max_rows)
     if broadcast_dest and slots == 1:
         raise ValueError("broadcast_dest requires slots > 1")
     dest_slots = 1 if broadcast_dest else slots
+    launch = _LoopPairNorm(hidden, slots, broadcast_dest, eps)
     return compile_program(
-        _LoopPairNorm(hidden, slots, broadcast_dest, eps),
+        _LoopPairNormLive(launch) if live_rows else launch,
         name="inkling2_loop_pair_norm",
-        operands=(
+        operands=with_live_rows((
             Operand("dest", torch.float32, f"[{dest_slots},rows,{hidden}]"),
             Operand("msg", torch.float32, f"[{slots},rows,{hidden}]"),
             Operand("out", torch.bfloat16, f"[{slots},rows,{2 * hidden}]", "out"),
-        ),
+        ), live_rows),
         scalars=(Scalar("rows"),),
-        key=(hidden, slots, broadcast_dest, eps, max_rows),
+        key=(hidden, slots, broadcast_dest, eps, max_rows) + (("live_rows",) if live_rows else ()),
         geometry=dict(hidden=hidden, slots=slots, broadcast_dest=broadcast_dest,
-                      eps=eps, max_rows=max_rows),
+                      eps=eps, max_rows=max_rows, **({"live_rows": True} if live_rows else {})),
         doc=__doc__,
     )
 
 
 def compile_inkling2_loop_blend_norm_aot(
     *, hidden: int = 2304, slots: int = 1, broadcast_dest: bool = False,
-    broadcast_weight: bool = False, eps: float = 1e-6, max_rows: int = 4096,
+    broadcast_weight: bool = False, eps: float = 1e-6, max_rows: int = 4096, live_rows: bool = False,
 ):
-    """Fused F32 tanh-gated blend (1-tanh(f))*dest + tanh(g)*msg + weighted RMSNorm -> BF16."""
+    """Fused F32 tanh-gated blend (1-tanh(f))*dest + tanh(g)*msg + weighted RMSNorm -> BF16.
+
+    ``live_rows`` appends ``live_rows_ptr`` after ``out``: rows past it exit."""
+    _check_live_rows(live_rows)
     _validate_common(hidden, slots, eps, max_rows)
     if (broadcast_dest or broadcast_weight) and slots == 1:
         raise ValueError("broadcast flags require slots > 1")
     dest_slots = 1 if broadcast_dest else slots
     w_slots = 1 if broadcast_weight else slots
+    launch = _LoopBlendNorm(hidden, slots, broadcast_dest, broadcast_weight, eps)
     return compile_program(
-        _LoopBlendNorm(hidden, slots, broadcast_dest, broadcast_weight, eps),
+        _LoopBlendNormLive(launch) if live_rows else launch,
         name="inkling2_loop_blend_norm",
-        operands=(
+        operands=with_live_rows((
             Operand("dest", torch.float32, f"[{dest_slots},rows,{hidden}]"),
             Operand("msg", torch.float32, f"[{slots},rows,{hidden}]"),
             Operand("forget_gain", torch.float32, f"[{slots},rows,{2 * hidden}]",
                     note="stacked [forget; gain] F32 pre-tanh logits per row"),
             Operand("weight", torch.bfloat16, f"[{w_slots},{hidden}]"),
             Operand("out", torch.bfloat16, f"[{slots},rows,{hidden}]", "out"),
-        ),
+        ), live_rows),
         scalars=(Scalar("rows"),),
-        key=(hidden, slots, broadcast_dest, broadcast_weight, eps, max_rows),
+        key=(hidden, slots, broadcast_dest, broadcast_weight, eps, max_rows)
+        + (("live_rows",) if live_rows else ()),
         geometry=dict(hidden=hidden, slots=slots, broadcast_dest=broadcast_dest,
-                      broadcast_weight=broadcast_weight, eps=eps, max_rows=max_rows),
+                      broadcast_weight=broadcast_weight, eps=eps, max_rows=max_rows,
+                      **({"live_rows": True} if live_rows else {})),
         doc=__doc__,
     )
 
@@ -221,20 +286,42 @@ class _ControllerDownSplitK:
     @cute.jit
     def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer,
                  partial: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self._launch(x, w, out, partial, rows, stream)
+
+    @cute.jit
+    def _launch(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer,
+                partial: cute.Pointer, rows: Int32, stream: cuda.CUstream,
+                live_rows_ptr: cute.Pointer | None = None):
         xt = cute.make_tensor(x, cute.make_layout((rows, self.k), stride=(self.k, 1)))
         wt = cute.make_tensor(w, cute.make_layout((self.n, self.k), stride=(self.k, 1)))
         pt = cute.make_tensor(partial, cute.make_layout((rows * self.splits, self.n), stride=(self.n, 1)))
-        if rows <= Int32(self.decode_limit):
-            self.decode(xt, wt, pt, rows, stream)
+        if cutlass.const_expr(live_rows_ptr is None):
+            if rows <= Int32(self.decode_limit):
+                self.decode(xt, wt, pt, rows, stream)
+            else:
+                self.prefill(xt, wt, pt, rows, stream)
+            self.fold(partial, out, rows).launch(
+                grid=((rows * self.n + self.threads - 1) // self.threads, 1, 1),
+                block=(self.threads, 1, 1), stream=stream)
         else:
-            self.prefill(xt, wt, pt, rows, stream)
-        self.fold(partial, out, rows).launch(
-            grid=((rows * self.n + self.threads - 1) // self.threads, 1, 1),
-            block=(self.threads, 1, 1), stream=stream)
+            # The bucket picks the route, the tiles and the K partition (partials keep the
+            # bucket split pitch); the live count only skips M tiles and masks stores.
+            if rows <= Int32(self.decode_limit):
+                self.decode(xt, wt, pt, rows, stream, live_rows_ptr=live_rows_ptr)
+            else:
+                self.prefill(xt, wt, pt, rows, stream, live_rows_ptr=live_rows_ptr)
+            self.fold(partial, out, rows, live_rows_ptr).launch(
+                grid=((rows * self.n + self.threads - 1) // self.threads, 1, 1),
+                block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
-    def fold(self, partial: cute.Pointer, out: cute.Pointer, rows: Int32):
+    def fold(self, partial: cute.Pointer, out: cute.Pointer, rows: Int32,
+             live_rows_ptr: cute.Pointer | None = None):
         i = Int64(cute.arch.block_idx()[0]) * self.threads + Int64(cute.arch.thread_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # One output element per thread; elements of padded rows fold nothing.
+            if i >= Int64(load_live_rows(rows, live_rows_ptr)) * self.n:
+                exit_thread()
         stride = Int64(rows) * self.n
         if i < stride:
             acc = Float32(partial[i])
@@ -243,37 +330,71 @@ class _ControllerDownSplitK:
             out[i] = BFloat16(acc)
 
 
-def compile_inkling2_mini_controller_down_aot(*, max_rows: int = 4096):
-    """Target-only down projection. BF16 rank, fixed K partition at every width."""
+class _ControllerDownSplitKLive:
+    def __init__(self, inner: _ControllerDownSplitK):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer, partial: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner._launch(x, w, out, partial, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _ControllerUpLive:
+    def __init__(self, inner):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, w: cute.Pointer, out: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, stream: cuda.CUstream):
+        self.inner(x, w, out, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+def compile_inkling2_mini_controller_down_aot(*, max_rows: int = 4096, live_rows: bool = False):
+    """Target-only down projection. BF16 rank, fixed K partition at every width.
+
+    ``live_rows`` appends ``live_rows_ptr`` after ``partial``: the bucket keeps the route
+    and the K partition; rows past the live count store no partial and fold nothing."""
+    _check_live_rows(live_rows)
     if not 1 <= max_rows <= 4096:
         raise ValueError("Mini controller row capacity must be in 1..4096")
     launch = _ControllerDownSplitK()
     return compile_program(
-        launch, name="inkling2_mini_controller_down", operands=(
+        _ControllerDownSplitKLive(launch) if live_rows else launch,
+        name="inkling2_mini_controller_down", operands=with_live_rows((
             Operand("x", torch.bfloat16, "[rows,4608]"),
             Operand("w", torch.bfloat16, "[64,4608]"),
             Operand("out", torch.bfloat16, "[rows,64]", "out"),
             Operand("partial", torch.float32, "[8,rows,64]", "out"),
-        ), scalars=(Scalar("rows"),), key=(max_rows, 8, 16),
+        ), live_rows), scalars=(Scalar("rows"),),
+        key=(max_rows, 8, 16) + (("live_rows",) if live_rows else ()),
         geometry=dict(width=4608, outputs=64, output_dtype="torch.bfloat16",
-                      reduction="split8_ordered_k16_fold", splits=8),
+                      reduction="split8_ordered_k16_fold", splits=8,
+                      **({"live_rows": True} if live_rows else {})),
         scratch={"partial": lambda rows: 8 * rows * 64 * 4},
     )
 
 
-def compile_inkling2_mini_controller_up_aot(*, max_rows: int = 4096):
-    """Target-only forget/gain projection, preserving the original K16 order."""
+def compile_inkling2_mini_controller_up_aot(*, max_rows: int = 4096, live_rows: bool = False):
+    """Target-only forget/gain projection, preserving the original K16 order.
+
+    ``live_rows`` appends ``live_rows_ptr`` after ``out``: the bucket keeps the tiles; M
+    tiles past the live count leave and partial tiles mask their stores."""
     from b12x.gemm.bf16_gemv._skinny import TmaBf16Projection
+    _check_live_rows(live_rows)
     if not 1 <= max_rows <= 4096:
         raise ValueError("Mini controller row capacity must be in 1..4096")
     tiles = ((16, 1, 4, 16, 64, 6),)
     launch = TmaBf16Projection(4608, 64, out_dtype=Float32, tiles_by_rows=tiles)
     return compile_program(
-        launch, name="inkling2_mini_controller_up", operands=(
+        _ControllerUpLive(launch) if live_rows else launch,
+        name="inkling2_mini_controller_up", operands=with_live_rows((
             Operand("x", torch.bfloat16, "[rows,64]"),
             Operand("w", torch.bfloat16, "[4608,64]"),
             Operand("out", torch.float32, "[rows,4608]", "out"),
-        ), scalars=(Scalar("rows"),), key=(max_rows, launch.key()),
+        ), live_rows), scalars=(Scalar("rows"),),
+        key=(max_rows, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry=dict(width=64, outputs=4608, output_dtype="torch.float32",
-                      reduction="ordered_k16", tiles_by_rows=tiles),
+                      reduction="ordered_k16", tiles_by_rows=tiles,
+                      **({"live_rows": True} if live_rows else {})),
     )
