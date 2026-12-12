@@ -7,7 +7,8 @@ unit / 2``). Its GEMMs accumulate those fragments in the kernel's MMA order,
 multiply each FP32 column by its row factor and round to FP16, then run the
 same intermediate and output rotations as the MCG/MUL1 oracle.
 
-SyAv tiers (K2 ``fitq_t2``, K3 ``fitq_t3``) feed ``q - 128`` and add the zero
+SyAv tiers (K2 ``fitq_t2``, 2.5 bpw ``fitq_t2p5`` with tier key 25, K3
+``fitq_t3``) feed ``q - 128`` and add the zero
 point ``(128 - centre) * sum_k x`` per row: each MMA chain also accumulates
 the activations against the constant FP16 ``421/256`` and folds that sum into
 its partial before the chains reduce; the row factor is ``fp32(srow) * unit``.
@@ -48,7 +49,7 @@ from tests.moe.test_mul1_routed_experts import (
     assert_bitwise_equal,
 )
 
-CODES = {2: "fitq_t2", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6"}
+CODES = {2: "fitq_t2", 25: "fitq_t2p5", 3: "fitq_t3", 4: "fitq_t4", 6: "fitq_t6"}
 pytestmark = pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120 or SM121 GPU")
 
 
@@ -57,12 +58,13 @@ class FitqProjection:
 
     def __init__(self, k: int, n: int, bits: int, seed: int, device: torch.device):
         rng = np.random.default_rng(seed)
-        raw = rng.integers(-32768, 32768, size=(k // 16, n // 16, 16 * bits), dtype=np.int16)
+        code = CODES[bits]
+        # Every bit pattern is a legal tile (a SyAv tile is any stream); t2p5 tiles are 40 int16.
+        raw = rng.integers(-32768, 32768, size=(k // 16, n // 16, 2 * ref.TILE_WORDS[code]), dtype=np.int16)
         self.trellis = torch.from_numpy(raw).to(device)
         self.suh = torch.from_numpy(rng.choice([-1.0, 1.0], k).astype(np.float16)).to(device)
         self.svh = torch.from_numpy(rng.choice([-1.0, 1.0], n).astype(np.float16)).to(device)
         self.srow = torch.from_numpy(rng.uniform(0.25, 4.0, n).astype(np.float16)).to(device)
-        code = CODES[bits]
         tiles = ref.tile_matrix(ref.engine_fragments(raw.tobytes(), code))
         self.fragments = (
             tiles.reshape(k // 16, n // 16, 16, 16).permute(0, 2, 1, 3).reshape(k, n).to(torch.float16)
@@ -197,13 +199,25 @@ def reference_fitq_routed_moe(x, topk_ids, topk_weights, gate, up, down, rotatio
 GATE_TIERS, UP_TIERS, DOWN_TIERS = (0, 1, 0, 1), (1, 0, 0, 1), (0, 1, 1, 0)
 
 
+# Every expert in tier 0: a uniform checkpoint, its adjacent tier 1 empty (one unreferenced slot).
+UNIFORM_TIERS = ((0, 0, 0, 0),) * 3
+
+
 def _fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(4, 6)):
-    """Four experts over two tiers (t4/t6, or the SyAv t2/t3); gate, up and down of one
-    expert may sit in different tiers."""
-    experts = len(GATE_TIERS)
-    gate = [FitqProjection(hidden, intermediate, bits[GATE_TIERS[e]], seed + 7 * e, device) for e in range(experts)]
-    up = [FitqProjection(hidden, intermediate, bits[UP_TIERS[e]], seed + 7 * e + 1, device) for e in range(experts)]
-    down = [FitqProjection(intermediate, hidden, bits[DOWN_TIERS[e]], seed + 7 * e + 2, device) for e in range(experts)]
+    """Four experts over two tiers, two slots each (see :func:`_tiered_fixture`)."""
+    return _tiered_fixture(hidden, intermediate, tile_config, activation, device, seed, bits)[:7]
+
+
+def _tiered_fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(4, 6), assign=None):
+    """Four experts over two tiers (t4/t6, or the SyAv t2/t3 / t2p5/t3); gate, up and down of one
+    expert may sit in different tiers. ``assign`` = (gate, up, down) tier ids per expert; a tier no
+    projection uses holds one unreferenced slot (one dummy W13 plane and one dummy W2 expert).
+    Returns the tiers, maps, rotations, projections and the per-tier ``(slots, gate, up)`` counts."""
+    gate_tiers, up_tiers, down_tiers = assign or (GATE_TIERS, UP_TIERS, DOWN_TIERS)
+    experts = len(gate_tiers)
+    gate = [FitqProjection(hidden, intermediate, bits[gate_tiers[e]], seed + 7 * e, device) for e in range(experts)]
+    up = [FitqProjection(hidden, intermediate, bits[up_tiers[e]], seed + 7 * e + 1, device) for e in range(experts)]
+    down = [FitqProjection(intermediate, hidden, bits[down_tiers[e]], seed + 7 * e + 2, device) for e in range(experts)]
     rotations = MixedTrellisRotations(
         intermediate=torch.cat((torch.stack([p.svh for p in gate]), torch.stack([p.svh for p in up]),
                                 torch.stack([p.suh for p in down])), dim=1).contiguous(),
@@ -211,30 +225,37 @@ def _fixture(hidden, intermediate, tile_config, activation, device, seed, bits=(
         up_suh=torch.stack([p.suh for p in up]).contiguous(),
         down_svh=torch.stack([p.svh for p in down]).contiguous(),
     )
-    tiers = []
+    tiers, counts = [], []
     for tier, tier_bits in enumerate(bits):
-        g = [gate[e] for e in range(experts) if GATE_TIERS[e] == tier]
-        u = [up[e] for e in range(experts) if UP_TIERS[e] == tier]
-        d = [down[e] for e in range(experts) if DOWN_TIERS[e] == tier]
-        w13 = torch.stack((torch.stack([p.trellis for p in g]), torch.stack([p.trellis for p in u]))).contiguous()
-        w2 = torch.stack([p.trellis for p in d]).contiguous()
-        slots = len(g)
-        # Preparation only wraps the native tiles; the codebook id then becomes FITQ.
+        g = [gate[e] for e in range(experts) if gate_tiers[e] == tier]
+        u = [up[e] for e in range(experts) if up_tiers[e] == tier]
+        d = [down[e] for e in range(experts) if down_tiers[e] == tier]
+        assert len(g) == len(u), "the projection-major W13 pairs one gate with one up plane per slot"
+        dummy = [FitqProjection(hidden, intermediate, tier_bits, seed + 997 * (tier + 1), device)]
+        slots = max(len(g), 1)
+        w13 = torch.stack((torch.stack([p.trellis for p in g or dummy]),
+                           torch.stack([p.trellis for p in u or dummy]))).contiguous()
+        w2 = torch.stack([p.trellis for p in d] or [FitqProjection(
+            intermediate, hidden, tier_bits, seed + 991 * (tier + 1), device).trellis]).contiguous()
+        # Preparation only wraps the native tiles.
         prepared = prepare_trellis256_moe_weights(
             w13, w2, hidden_size=hidden, intermediate_size=intermediate, num_experts=slots,
             activation=activation, fc1_tile_n=tile_config[1], fc2_tile_n=tile_config[3],
             params_dtype=torch.float16, w13_layout="trellis_t256_proj", trellis_bits=tier_bits,
-            codebook="mul1", gate_suh=rotations.gate_suh[:slots].contiguous(),
+            codebook="fitq", gate_suh=rotations.gate_suh[:slots].contiguous(),
             up_suh=rotations.up_suh[:slots].contiguous(),
             intermediate_rotations=rotations.intermediate[:slots].contiguous(),
             down_svh=rotations.down_svh[:slots].contiguous(), tile_config=tile_config)
+        if not g:  # an empty tier binds one dummy plane and no FC1 row scales
+            prepared = replace(prepared, w13=prepared.w13[: prepared.w13.numel() // 2])
         tiers.append(replace(
-            prepared, trellis=replace(prepared.trellis, codebook="fitq"),
+            prepared,
             w13_global_scale=fitq_row_scale_table([p.srow for p in g] + [p.srow for p in u], device=device),
-            w2_global_scale=fitq_row_scale_table([p.srow for p in d], device=device)))
+            w2_global_scale=fitq_row_scale_table([p.srow for p in d] or [down[0].srow], device=device)))
+        counts.append((slots, len(g), len(u)))
     mapping, descriptor = build_projection_tiered_maps(
-        GATE_TIERS, UP_TIERS, DOWN_TIERS, tier_slots=(2, 2), device=device)
-    return tiers, mapping, descriptor, rotations, gate, up, down
+        gate_tiers, up_tiers, down_tiers, tier_slots=tuple(c[0] for c in counts), device=device)
+    return tiers, mapping, descriptor, rotations, gate, up, down, counts
 
 
 @pytest.mark.parametrize(
@@ -278,6 +299,39 @@ def test_fitq_syav_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direc
     in the cooperative and the warp-specialized kernels (decode capacities run
     the cooperative kernel here; the dedicated SyAv decode kernels are next)."""
     _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, (2, 3), k4_decode=False)
+
+
+_T2P5_CASES = [
+    (8, 8, False, (256, 256, (64, 128, 64, 128))),      # decode, M8 store
+    (16, 8, True, (256, 256, (64, 128, 64, 128))),      # direct decode routes
+    (16, 8, False, (2048, 512, (128, 128, 128, 128))),  # qwen4moe m16 decode, K128 (4 chains)
+    (80, 8, False, (512, 512, (64, 256, 64, 256))),     # 256-wide N tiles, the decode cap
+    (8, 8, False, (2048, 512, (64, 256, 64, 256))),     # qwen4moe decode widths
+    (256, 16, False, (256, 256, (64, 128, 64, 128))),   # prefill, large-M store
+    (256, 64, False, (256, 256, (64, 128, 64, 128))),   # prefill, 64-row blocks
+    (256, 64, False, (2048, 512, (64, 256, 64, 256))),  # qwen4moe prefill tiles
+]
+
+
+@pytest.mark.parametrize("assign", ["mixed", "t2p5_only"])
+@pytest.mark.parametrize(("capacity", "block_m", "direct", "shape"), _T2P5_CASES)
+def test_fitq_t2p5_mixed_trellis_bitwise_matches_oracle(capacity, block_m, direct, shape, assign, monkeypatch):
+    """t2p5 (key 25, 20-word tiles) beside t3 in the cooperative kernel, bitwise against the oracle chain GEMM
+    with the per-chain zero point: experts split over t2p5/t3 per projection, or every expert t2p5 with the
+    t3 tier empty. The dispatcher builds the cooperative kernel at every row count (no specialized kernel)."""
+    from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
+
+    built = []
+    init = mt.W4A16MixedTrellisKernel.__init__
+
+    def recorder(self, *args, **kwargs):
+        built.append(type(self).__name__)
+        init(self, *args, **kwargs)
+
+    monkeypatch.setattr(mt.W4A16MixedTrellisKernel, "__init__", recorder)
+    _check_bitwise_against_oracle(capacity, block_m, direct, None, shape, (25, 3), seed_salt=631,
+                                  assign=UNIFORM_TIERS if assign == "t2p5_only" else None)
+    assert built and set(built) == {"W4A16MixedTrellisKernel"}, built
 
 
 @pytest.mark.parametrize(
@@ -371,17 +425,19 @@ def test_fitq_syav_decode_kernel_selection(monkeypatch):
             assert not built, (cc, capacity, built)
 
 
-def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits, *, k4_decode=None, seed_salt=0):
+def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits, *, k4_decode=None, seed_salt=0,
+                                  assign=None):
     device = torch.device("cuda", torch.cuda.current_device())
     props = torch.cuda.get_device_properties(device)
     hidden, intermediate, tile_config = shape
     experts, top_k = 4, 2
-    tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
-        hidden, intermediate, tile_config, "silu", device, seed=463_000 + capacity + block_m + seed_salt, bits=bits)
+    tiers, mapping, descriptor, rotations, gate, up, down, counts = _tiered_fixture(
+        hidden, intermediate, tile_config, "silu", device, seed=463_000 + capacity + block_m + seed_salt, bits=bits,
+        assign=assign)
     slots = capacity * top_k if direct else max_packed_route_slots(capacity * top_k, block_m, experts)
     launch = compile_mixed_trellis(
         size_m=capacity, hidden_size=hidden, intermediate_size=intermediate,
-        tier0_num_experts=2, tier1_num_experts=2, route_num_experts=experts, top_k=top_k,
+        tier0_num_experts=counts[0][0], tier1_num_experts=counts[1][0], route_num_experts=experts, top_k=top_k,
         max_m_blocks=slots if direct else (slots + block_m - 1) // block_m,
         sms=int(props.multi_processor_count), max_shared_mem=int(props.shared_memory_per_block_optin),
         force_tile_config=tile_config, tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq",
@@ -391,7 +447,7 @@ def _check_bitwise_against_oracle(capacity, block_m, direct, ws, shape, bits, *,
     assert launch.trellis_codebook == "fitq"
     assert bool(launch.warp_specialized) == (ws is not None)
     binding = bind_mixed_trellis(tiers[0], tiers[1], mapping, descriptor, rotations, launch,
-                                 gate_experts=(2, 2), up_experts=(2, 2))
+                                 gate_experts=(counts[0][1], counts[1][1]), up_experts=(counts[0][2], counts[1][2]))
     buffers = make_mixed_trellis_buffers(launch, device=device, sms=int(props.multi_processor_count))
     rng = torch.Generator(device="cpu").manual_seed(463 + capacity)
     x = (torch.randn((capacity, hidden), generator=rng) * 0.05).to(device=device, dtype=torch.bfloat16)
@@ -1195,7 +1251,7 @@ def test_fitq_ws_a8_certified_zero_overflow_adversarial_and_s64():
 
 
 
-@pytest.mark.parametrize("code", ["fitq_t2", "fitq_t3"])
+@pytest.mark.parametrize("code", ["fitq_t2", "fitq_t2p5", "fitq_t3"])
 def test_fitq_syav_lane_decode_matches_oracle(code):
     """Per-lane SyAv windows and value words, against the oracle's bit-by-bit stream read
     (FORMAT.md 6.8 vector tile, the quantizer's encoded golden tile, and random tiles)."""

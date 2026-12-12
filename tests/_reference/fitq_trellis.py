@@ -9,8 +9,10 @@ the word shifts the kernels use.
 Codes: the split-trellis ``fitq_t4`` / ``fitq_t6`` (section 6.3), ``fitq_plain8``
 (5.2), and the SyAv family (6.2), table-driven over its step width ``kS``:
 ``fitq_t2`` (8), ``fitq_t2p5`` (10) and ``fitq_t3`` (12). A SyAv tile is its
-stream words in order (layout section 3.3). ``fitq_t2p5`` (2.5 bits, 20 words
-per tile) has no integer MC width; it is decoded here for the format's sake.
+stream words in order (layout section 3.3). ``fitq_t2p5`` (2.5 bits) is an MC
+width with ``.fitq`` marker 25 (its code id, also the kernels' tier key) and a
+tile of 20 words (40 int16, 80 bytes); its engine contract is the SyAv one
+(``q - 128`` fragments, zero point ``421/256``, row factor ``fp32(srow) * unit``).
 """
 import numpy as np
 import torch
@@ -20,6 +22,8 @@ K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)
 K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)
 # FORMAT.md 6.2: one 4-constant table, one mask and one centre for the whole SyAv family; kS bits per step.
 SYAV_KS = {"fitq_t2": 8, "fitq_t2p5": 10, "fitq_t3": 12}
+# The ``.fitq`` marker / kernel tier key of each SyAv code: K bits per weight, or 10 * rate (t2p5).
+SYAV_CODE_IDS = {"fitq_t2": 2, "fitq_t2p5": 25, "fitq_t3": 3}
 SYAV_K = (0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED)
 SYAV_M = 0x87878787
 SYAV_CENTRE = 32347 / 256

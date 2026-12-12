@@ -686,8 +686,10 @@ def test_run_bound_mixed_trellis_validates_ws_a8_contract_before_route_pack(monk
     assert called is False
 
 
-def test_fitq_syav_cpu_aot_target_kernel_selection(monkeypatch):
-    """CPU-only AOT dispatch test covering SM120, SM121, and non-SM12x SyAv selection."""
+def _aot_dispatcher(monkeypatch):
+    """CPU-only AOT dispatch of compile_mixed_trellis: returns ``(_dispatch, mt, sm90_target)``, where
+    ``_dispatch(target, **overrides)`` compiles a Qwen4-width FITQ tier pair for ``target`` (default SyAv
+    [2, 3]) and returns the one selected kernel object and its top-k sum ``(kind, kwargs)``."""
     from dataclasses import replace
 
     from b12x._lib import aot_target
@@ -745,6 +747,7 @@ def test_fitq_syav_cpu_aot_target_kernel_selection(monkeypatch):
     def _dispatch(target, **overrides):
         selected_kernels.clear()
         selected_topk.clear()
+        mt._CACHE.clear()  # the cache key has no target: every dispatch compiles
         monkeypatch.setattr(aot_target, "_ACTIVE_TARGET", target)
         monkeypatch.setattr(
             torch.cuda, "get_device_capability", lambda *_a, **_kw: (target.major, target.minor)
@@ -779,6 +782,24 @@ def test_fitq_syav_cpu_aot_target_kernel_selection(monkeypatch):
         mt.compile_mixed_trellis(**kw)
         assert len(selected_kernels) == 1 and len(selected_topk) == 1
         return selected_kernels[0], selected_topk[0]
+
+    return _dispatch, mt, sm90_target
+
+
+def test_fitq_syav_cpu_aot_target_kernel_selection(monkeypatch):
+    """CPU-only AOT dispatch test covering SM120, SM121, and non-SM12x SyAv selection."""
+    from b12x._lib import aot_target
+    from b12x.moe._shared.kernels.w4a16 import (
+        fitq_syav_ws_a16,
+        fitq_ws_a8,
+        fitq_ws_a8_syav_sm120,
+        fitq_ws_a8_syav_sm121,
+        mixed_trellis_syav_decode_sm120,
+        mixed_trellis_syav_decode_sm121,
+        mixed_trellis_ws,
+    )
+
+    _dispatch, mt, sm90_target = _aot_dispatcher(monkeypatch)
 
     # 1. Decode (k64 & k128): SM120 vs SM121 vs SM90 fallback
     k_120_dec, ts_120_dec = _dispatch(aot_target.TARGETS["sm120"], size_m=80)
@@ -881,6 +902,111 @@ def test_fitq_syav_cpu_aot_target_kernel_selection(monkeypatch):
 
 
 
+
+
+_T2P5_DECODE = ((1, 8, (64, 256, 64, 256)), (8, 8, (64, 256, 64, 256)), (32, 8, (64, 256, 64, 256)),
+                (80, 8, (64, 256, 64, 256)), (16, 8, (128, 128, 128, 128)))
+_T2P5_PREFILL = ((256, 8, (64, 256, 64, 256)), (1024, 64, (64, 256, 64, 256)), (4096, 64, (64, 256, 64, 256)))
+
+
+@pytest.mark.parametrize("bits", [(25, 3), (3, 25)])
+def test_fitq_t2p5_dispatch_falls_back_to_the_cooperative_kernel(monkeypatch, bits):
+    """A tier set with t2p5 (key 25) compiles the cooperative mixed Trellis kernel and the plain top-k sum at
+    decode and prefill row counts on SM120 and SM121: the specialized SyAv decode kernels, the SM121 SyAv top-k
+    sum, WS A16 and A8 are t2/t3 code. [2, 3] still selects them (the same shapes)."""
+    from b12x._lib import aot_target
+    from b12x.moe._shared.kernels.w4a16 import (
+        mixed_trellis_syav_decode_sm120,
+        mixed_trellis_syav_decode_sm121,
+    )
+
+    _dispatch, mt, _ = _aot_dispatcher(monkeypatch)
+    for name in ("sm120", "sm121"):
+        target = aot_target.TARGETS[name]
+        for size_m, block, tiles in _T2P5_DECODE + _T2P5_PREFILL:
+            kernel, topk = _dispatch(target, size_m=size_m, moe_block_size=block, force_tile_config=tiles,
+                                     tier0_bits=bits[0], tier1_bits=bits[1])
+            assert type(kernel) is mt.W4A16MixedTrellisKernel, (name, size_m, type(kernel))
+            assert topk[0] == "w4a16", (name, size_m, topk[0])
+            assert {kernel.tier0.trellis_bits, kernel.tier1.trellis_bits} == {25, 3}
+            assert kernel.tier0.fc1.fitq_syav and kernel.tier1.fc2.fitq_syav
+        specialized = (mixed_trellis_syav_decode_sm120.W4A16MixedTrellisSM120SyAvDecode
+                       if name == "sm120" else mixed_trellis_syav_decode_sm121.W4A16MixedTrellisSyAvDecode)
+        kernel, _ = _dispatch(target, size_m=8, moe_block_size=8, tier0_bits=2, tier1_bits=3)
+        assert type(kernel) is specialized
+
+
+@pytest.mark.parametrize(("option", "match"), [
+    ({"warp_specialized": True, "ws_dynamic_tiles": True}, "cooperative mixed Trellis kernel only"),
+    ({"warp_specialized": True, "activations": "a8"}, "no INT8"),
+    ({"activations": "a8"}, "A8 requires the warp-specialized"),
+])
+def test_fitq_t2p5_refuses_ws_and_a8(option, match):
+    """t2p5 has no warp-specialized or INT8 kernel."""
+    kw = {**_SYAV_MIXED, "size_m": 1024, "max_m_blocks": 64, "tier0_bits": 25, **option}
+    with pytest.raises(ValueError, match=match):
+        mixed_trellis_mod.compile_mixed_trellis(**kw)
+
+
+def test_fitq_t2p5_tables_and_tile_geometry():
+    """One tile width everywhere: key 25 is fitq_t2p5 with 20 words (80 bytes) per tile, kS 10 and its unit;
+    the codebook tables, the oracle and the GEMM's B staging agree, and integer keys keep 8 * K words."""
+    from b12x.gemm.trellis_linear import _fitq
+    from b12x.moe._shared import trellis_codebooks as tc
+    from tests._reference import fitq_trellis as ref
+
+    assert _fitq.FITQ_T2P5 == "fitq_t2p5" == tc.FITQ_CODES[tc.FITQ_T2P5_BITS] and tc.FITQ_T2P5_BITS == 25
+    assert tc.FITQ_SYAV_WIDTHS == {2, 25, 3}
+    tc.validate_codebook_bits(tc.FITQ, 25)
+    for codebook in ("mcg", "mul1", "sqg_e4m3"):
+        with pytest.raises(ValueError):
+            tc.validate_codebook_bits(codebook, 25)
+    for key, code in tc.FITQ_CODES.items():
+        assert tc.trellis_tile_bytes(key) == _fitq.fitq_tile_bytes(code) == 4 * ref.TILE_WORDS[code]
+        assert _fitq.FITQ_OUTPUT_UNIT_BITS[code] == (ref.UNIT_BITS[code] if code in ref.SYAV_KS
+                                                     else ref.UNIT_BITS[code] - (1 << 23))
+    assert _fitq.FITQ_SYAV_KS == ref.SYAV_KS
+    assert {key: tc.trellis_tile_u32(key) for key in (2, 3, 4, 5, 6, 25)} == {
+        2: 16, 3: 24, 4: 32, 5: 40, 6: 48, 25: 20}
+    assert _fitq.fitq_payload_bytes(2048, 512, "fitq_t2p5") == 2048 * 512 * 5 // 16 + 2 * 512
+    assert _fitq.fitq_payload_bytes(2048, 512, "fitq_t3") == 2048 * 512 * 3 // 8 + 2 * 512
+    fused = w4a16.W4A16FusedMoeKernel(**{**FUSED, "trellis_bits": 25}, trellis_codebook="fitq",
+                                      mixed_fitq_row_scales=True)
+    three = w4a16.W4A16FusedMoeKernel(**{**FUSED, "trellis_bits": 3}, trellis_codebook="fitq",
+                                      mixed_fitq_row_scales=True)
+    for gemm, ref_gemm in ((fused.fc1, three.fc1), (fused.fc2, three.fc2)):
+        assert gemm.fitq_syav and gemm.trellis_tile_u32 == 20 and gemm.b_unit_bytes == 10
+        assert gemm.fitq_output_unit == struct.unpack("<f", struct.pack("<I", 0x3CA84241))[0]
+        assert gemm.b_sh_stage_bytes * 12 == ref_gemm.b_sh_stage_bytes * 10 and gemm.b_sh_stage_bytes % 16 == 0
+        assert gemm.l2_prefetch_row_bytes == gemm.cta_n_blocks * 80
+        assert gemm.blocks_per_sm == ref_gemm.blocks_per_sm and gemm.shared_words <= ref_gemm.shared_words
+    assert fused.trellis_tile_u32 == 20
+    with pytest.raises(ValueError, match="got 25"):
+        w4a16.W4A16FusedMoeKernel(**{**FUSED, "trellis_bits": 25}, trellis_codebook="mul1")
+
+
+def test_fitq_t2p5_tier_storage_is_sized_by_its_tile_width():
+    """Tier storage validation sizes a t2p5 tier by 20 words per tile and refuses a t3-sized payload."""
+    hidden, inter, experts = 256, 128, 2
+    tiles = (hidden // 16) * (inter // 16)
+
+    def tier(words_per_tile):
+        return SimpleNamespace(
+            w13=torch.zeros(2 * experts * tiles * words_per_tile, dtype=torch.int32),
+            w2=torch.zeros(experts * tiles * words_per_tile, dtype=torch.int32),
+            w13_scale=torch.zeros(4, dtype=torch.uint8), w2_scale=torch.zeros(4, dtype=torch.uint8),
+            w13_global_scale=torch.ones(2 * experts * inter, dtype=torch.float16),
+            w2_global_scale=torch.ones(experts * hidden, dtype=torch.float16))
+
+    check = dict(name="tier0", expected_experts=experts, bits=25, hidden_size=hidden, intermediate_size=inter,
+                 device=torch.device("cpu"), fitq=True)
+    mixed_trellis_mod._validate_mixed_trellis_tier_storage(tier=tier(20), **check)
+    with pytest.raises(ValueError, match="w2 must be"):
+        mixed_trellis_mod._validate_mixed_trellis_tier_storage(tier=tier(24), **{**check, "expected_experts": 1})
+    with pytest.raises(ValueError, match="projection planes"):
+        mixed_trellis_mod._validate_mixed_trellis_tier_storage(
+            tier=SimpleNamespace(**{**vars(tier(20)), "w13": torch.zeros(2 * experts * tiles * 24,
+                                                                         dtype=torch.int32)}), **check)
 
 
 def test_fitq_ws_a8_shared_rotation_scratch_contract_cpu():

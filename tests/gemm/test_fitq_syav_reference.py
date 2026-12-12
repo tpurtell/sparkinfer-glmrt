@@ -122,7 +122,7 @@ def test_syav_engine_contract_is_q_minus_128_plus_zero_point(codebook):
     assert ref.engine_zero_point("fitq_t4") is None
 
 
-@pytest.mark.parametrize("codebook", ["fitq_t2", "fitq_t3"])
+@pytest.mark.parametrize("codebook", ["fitq_t2", "fitq_t2p5", "fitq_t3"])
 def test_syav_oracle_matches_quantizer_golden_tiles(codebook):
     """The quantizer's golden tiles (its own reference decoder) decode to the same codes: the FORMAT.md 6.8 stream
     tile and a tile its SyAv encoder wrote (FITQ's reference encoder states on a Gaussian fixture)."""
@@ -131,10 +131,59 @@ def test_syav_oracle_matches_quantizer_golden_tiles(codebook):
     for section in ("decode", "encoded"):
         entry = golden[section][codebook]
         tile = base64.b64decode(entry["tile_int16_b64"])
-        assert len(tile) == 32 * ref.BITS[codebook]
+        assert len(tile) == 4 * ref.TILE_WORDS[codebook] == 32 * ref.BITS[codebook]
         expected = np.frombuffer(base64.b64decode(entry["q_u8_b64"]), dtype=np.uint8)
         assert ref.decode_codes(tile, codebook)[0].tolist() == expected.tolist()
     words = [int(w, 16) for w in golden["decode"][codebook]["fitq_words_hex"]]
     assert words == _xorshift_words(ref.TILE_WORDS[codebook])
     q = ref.decode_codes(np.array(words, dtype="<u4").tobytes(), codebook)[0]
     assert _sum_check(q) == (TILES[codebook]["total"], TILES[codebook]["check"])
+
+
+def _lane_window_codes(words, codebook):
+    """The kernels' per-lane SyAv word windows (``fitq_syav_lane_layout`` / ``fitq_syav_windows``): lane ``l``
+    reads ``x0`` at stream bit ``a = kS*(2l+1) - 32 mod B`` from words ``w0, w0+1`` and ``x1`` ``kS`` bits later,
+    from ``w0+1, w0+2`` when ``o0 + kS > 32`` (a clamped funnel shift takes ``o1 = 32``). Returns the codes and
+    the number of crossing lanes."""
+    kS, width = ref.SYAV_KS[codebook], ref.TILE_WORDS[codebook]
+
+    def funnel(hi, lo, shift):  # upper 32 bits of (hi:lo) << min(shift, 32)
+        return (((hi << 32) | lo) << min(shift, 32) >> 32) & M32
+
+    q, crossing = [0] * 256, 0
+    for lane in range(32):
+        a = (kS * (2 * lane + 1) - 32) % (64 * kS)
+        w0, o0 = a >> 5, a & 31
+        t0, t1, t2 = (words[(w0 + i) % width] for i in range(3))
+        o1 = o0 + kS
+        cross = o1 > 32
+        crossing += cross
+        x1 = funnel(t1, t2, o1 - 32) if cross else funnel(t0, t1, o1)
+        for step, x in ((2 * lane, funnel(t0, t1, o0)), (2 * lane + 1, x1)):
+            r1 = (x * ref.SYAV_K[step & 3]) & M32
+            r = ((r1 & ref.SYAV_M) * 0x11 + r1) & M32
+            for v in range(4):
+                q[4 * step + v] = (r >> (8 * v)) & 255
+    return q, crossing
+
+
+@pytest.mark.parametrize("codebook", sorted(TILES))
+def test_syav_lane_word_windows_match_the_stream_read(codebook):
+    """Every lane's word-window geometry against the oracle's bit-by-bit read: the FORMAT.md 6.8 tile and 64
+    random tiles. t2 never crosses into a third word; t2p5 (kS 10) and t3 (kS 12) do."""
+    width = ref.TILE_WORDS[codebook]
+    rng = np.random.default_rng(631)
+    tiles = [_xorshift_words(width)] + [rng.integers(0, 2**32, size=width, dtype=np.uint64).tolist()
+                                        for _ in range(64)]
+    for words in tiles:
+        q, crossing = _lane_window_codes(words, codebook)
+        assert q == ref.decode_codes(np.array(words, dtype="<u4").tobytes(), codebook)[0].tolist()
+        assert (crossing > 0) == (codebook != "fitq_t2"), crossing
+
+
+def test_t2p5_code_id_and_tile_width():
+    """t2p5 is marker / tier key 25 with a 20-word (40 int16, 80 byte) tile: 2.5 bits per weight."""
+    assert ref.SYAV_CODE_IDS == {"fitq_t2": 2, "fitq_t2p5": 25, "fitq_t3": 3}
+    assert ref.TILE_WORDS["fitq_t2p5"] == 20 and 4 * ref.TILE_WORDS["fitq_t2p5"] * 8 == 256 * 2.5
+    with pytest.raises(ValueError, match="complete tiles"):
+        ref.decode_codes(bytes(4 * 16), "fitq_t2p5")
