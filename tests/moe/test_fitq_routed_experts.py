@@ -255,6 +255,13 @@ def _tiered_fixture(hidden, intermediate, tile_config, activation, device, seed,
         counts.append((slots, len(g), len(u)))
     mapping, descriptor = build_projection_tiered_maps(
         gate_tiers, up_tiers, down_tiers, tier_slots=tuple(c[0] for c in counts), device=device)
+    # Rotation tables cover the combined namespace (sum of tier slots); an empty tier's
+    # unreferenced slot pads it past the routed experts.
+    pad = sum(c[0] for c in counts) - experts
+    if pad:
+        rotations = MixedTrellisRotations(**{
+            name: torch.cat((table, table[-1:].expand(pad, -1))).contiguous()
+            for name, table in vars(rotations).items()})
     return tiers, mapping, descriptor, rotations, gate, up, down, counts
 
 
