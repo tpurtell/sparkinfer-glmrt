@@ -48,6 +48,7 @@ from b12x.attention._shared.kv_int_quant import KV_BMS_PAGE_VERSION, KV_BMS_SEAL
 
 from ._common import INKLING2_MINI, INKLING2_SMALL, AotProgram, Inkling2Geometry, Operand, Scalar, compile_program
 from ._inkling2_kernels import DEFAULT_SPLIT_CHUNK, InklingGqaAttention, InklingSplitMerge
+from ._live_rows import with_live_rows
 from ._inkling2_mini_prefill import (
     InklingM128IntPrefill,
     InklingMiniGlobalFp8Prefill,
@@ -230,7 +231,8 @@ class _GlobalAttention:
     def run(self, q: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer, page_table: cute.Pointer,
             table_indices: cute.Pointer, seq_first: cute.Pointer, tile_rows: cute.Pointer,
             rel: cute.Pointer, sinks: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer, rows: Int32,
-            table_stride: Int32, tiles: Int32, device_sm_count: Int32, stream: cuda.CUstream):
+            table_stride: Int32, tiles: Int32, device_sm_count: Int32, stream: cuda.CUstream,
+            live_rows_ptr: cute.Pointer | None = None):
         base = Int64(scratch.toint())
         partials = cute.make_ptr(cutlass.Float32, base, cute.AddressSpace.gmem, assumed_align=16)
         lse_off = base + (Int64(rows) * Int64(self.max_splits * self.g.heads * self.g.head_dim * 4)
@@ -251,12 +253,24 @@ class _GlobalAttention:
                 active_splits = limit
             if active_splits < Int32(1):
                 active_splits = Int32(1)
-            self.attn(q, kv_cache, kv_cache, positions, page_table, table_indices, tile_rows, seq_first, seq_first,
-                      rel, sinks, out, partials, lse, rows, table_stride, tiles, active_splits, stream)
-            self.merge(partials, lse, positions, sinks, out, rows, active_splits, stream)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.attn(q, kv_cache, kv_cache, positions, page_table, table_indices, tile_rows, seq_first, seq_first,
+                          rel, sinks, out, partials, lse, rows, table_stride, tiles, active_splits, stream)
+                self.merge(partials, lse, positions, sinks, out, rows, active_splits, stream)
+            else:
+                self.attn._launch_inkling(q, kv_cache, kv_cache, positions, page_table, table_indices, tile_rows,
+                                          seq_first, seq_first, rel, sinks, out, partials, lse, rows, table_stride,
+                                          tiles, active_splits, stream, live_rows_ptr=live_rows_ptr)
+                self.merge._launch_inkling(partials, lse, positions, sinks, out, rows, active_splits, stream,
+                                           live_rows_ptr=live_rows_ptr)
         else:
-            self.attn(q, kv_cache, kv_cache, positions, page_table, table_indices, tile_rows, seq_first, seq_first, rel,
-                      sinks, out, partials, lse, rows, table_stride, tiles, Int32(1), stream)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.attn(q, kv_cache, kv_cache, positions, page_table, table_indices, tile_rows, seq_first, seq_first, rel,
+                          sinks, out, partials, lse, rows, table_stride, tiles, Int32(1), stream)
+            else:
+                self.attn._launch_inkling(q, kv_cache, kv_cache, positions, page_table, table_indices, tile_rows,
+                                          seq_first, seq_first, rel, sinks, out, partials, lse, rows, table_stride,
+                                          tiles, Int32(1), stream, live_rows_ptr=live_rows_ptr)
 
 
 class _GlobalAttentionDecode(_GlobalAttention):
@@ -277,6 +291,46 @@ class _GlobalAttentionDirect(_GlobalAttention):
                  table_stride: Int32, tiles: Int32, stream: cuda.CUstream):
         self.run(q, kv_cache, positions, page_table, table_indices, seq_first, tile_rows, rel, sinks, out, scratch,
                  rows, table_stride, tiles, Int32(0), stream)
+
+
+class _GlobalAttentionDecodeLive:
+    """``_GlobalAttentionDecode`` with a trailing ``live_rows_ptr``: decode rows past it exit."""
+
+    def __init__(self, inner: _GlobalAttentionDecode):
+        self.inner = inner
+        self.attn = inner.attn
+
+    def key(self) -> tuple:
+        return self.inner.key()
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer, page_table: cute.Pointer,
+                 table_indices: cute.Pointer, seq_first: cute.Pointer, tile_rows: cute.Pointer,
+                 rel: cute.Pointer, sinks: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, table_stride: Int32, tiles: Int32,
+                 device_sm_count: Int32, stream: cuda.CUstream):
+        self.inner.run(q, kv_cache, positions, page_table, table_indices, seq_first, tile_rows, rel, sinks, out,
+                       scratch, rows, table_stride, tiles, device_sm_count, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _GlobalAttentionDirectLive:
+    """``_GlobalAttentionDirect`` with a trailing ``live_rows_ptr``: decode rows past it exit."""
+
+    def __init__(self, inner: _GlobalAttentionDirect):
+        self.inner = inner
+        self.attn = inner.attn
+
+    def key(self) -> tuple:
+        return self.inner.key()
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, kv_cache: cute.Pointer, positions: cute.Pointer, page_table: cute.Pointer,
+                 table_indices: cute.Pointer, seq_first: cute.Pointer, tile_rows: cute.Pointer,
+                 rel: cute.Pointer, sinks: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer,
+                 live_rows_ptr: cute.Pointer, rows: Int32, table_stride: Int32, tiles: Int32,
+                 stream: cuda.CUstream):
+        self.inner.run(q, kv_cache, positions, page_table, table_indices, seq_first, tile_rows, rel, sinks, out,
+                       scratch, rows, table_stride, tiles, Int32(0), stream, live_rows_ptr=live_rows_ptr)
 
 
 class _LocalAttention:
@@ -310,11 +364,51 @@ class _LocalAttention:
                   Int32(0), tiles, Int32(1), stream)
         self.commit(kv_step, ring, ring_slots, seq_first, rows, stream)
 
+    @cute.jit
+    def run_live(self, q: cute.Pointer, kv_step: cute.Pointer, ring: cute.Pointer, positions: cute.Pointer,
+                 ring_slots: cute.Pointer, seq_first: cute.Pointer, tile_rows: cute.Pointer, rel: cute.Pointer,
+                 sinks: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, tiles: Int32, stream: cuda.CUstream):
+        f32 = cute.make_ptr(cutlass.Float32, Int64(scratch.toint()), cute.AddressSpace.gmem, assumed_align=16)
+        i32 = cute.make_ptr(cutlass.Int32, Int64(seq_first.toint()), cute.AddressSpace.gmem, assumed_align=4)
+        self.attn._launch_inkling(q, ring, kv_step, positions, i32, i32, tile_rows, ring_slots, seq_first, rel, sinks,
+                                  out, f32, f32, rows, Int32(0), tiles, Int32(1), stream, live_rows_ptr=live_rows_ptr)
+        # The ring commit's sequence ends come from the live rows, not the bucket.
+        self.commit._launch(kv_step, ring, ring_slots, seq_first, rows, stream, live_rows_ptr=live_rows_ptr)
+
+
+class _LocalAttentionLive:
+    """``_LocalAttention`` with a trailing ``live_rows_ptr``: decode rows past it exit."""
+
+    def __init__(self, inner: _LocalAttention):
+        self.inner = inner
+        self.attn = inner.attn
+
+    def key(self) -> tuple:
+        return self.inner.key()
+
+    @cute.jit
+    def __call__(self, q: cute.Pointer, kv_step: cute.Pointer, ring: cute.Pointer, positions: cute.Pointer,
+                 ring_slots: cute.Pointer, seq_first: cute.Pointer, tile_rows: cute.Pointer, rel: cute.Pointer,
+                 sinks: cute.Pointer, out: cute.Pointer, scratch: cute.Pointer, live_rows_ptr: cute.Pointer,
+                 rows: Int32, tiles: Int32, stream: cuda.CUstream):
+        self.inner.run_live(q, kv_step, ring, positions, ring_slots, seq_first, tile_rows, rel, sinks, out, scratch,
+                            live_rows_ptr, rows, tiles, stream)
+
 
 def compile_inkling2_attention_aot(g: Inkling2Geometry = INKLING2_SMALL, *, kind: str, route: str, max_rows: int,
                                    max_splits: int = DEFAULT_MAX_SPLITS, split_chunk: int = DEFAULT_SPLIT_CHUNK,
-                                   kv_format: str = "bf16"):
-    """Biased-sink GQA attention of ``kind`` for ``rows <= max_rows``; see the module docstring."""
+                                   kv_format: str = "bf16", live_rows: bool = False):
+    """Biased-sink GQA attention of ``kind`` for ``rows <= max_rows``; see the module docstring.
+
+    ``live_rows`` (decode only) appends ``live_rows_ptr`` after ``scratch``: attention tiles,
+    split merges and the local ring commit past the live rows exit, and the ring commit
+    ends each sequence at its last live row.
+    """
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {live_rows!r}")
+    if live_rows and route != "decode":
+        raise ValueError("Inkling attention live_rows is decode only")
     max_rows = _check(kind, route, max_rows)
     if kv_format in ("i4mr", "i8:i4mr"):
         raise ValueError(
@@ -392,9 +486,20 @@ def compile_inkling2_attention_aot(g: Inkling2Geometry = INKLING2_SMALL, *, kind
             "staging_channels": bms_channels,
             "staging_row_bytes": bms_channels * 2,
         })
+    if live_rows:
+        reason = launch.attn.live_rows_unsupported() if isinstance(launch.attn, InklingGqaAttention) else (
+            f"{type(launch.attn).__name__} has no live_rows route")
+        if reason is not None:
+            raise ValueError(reason)
+        if kind == "global":
+            launch = (_GlobalAttentionDecodeLive if runtime_sm_count else _GlobalAttentionDirectLive)(launch)
+        else:
+            launch = _LocalAttentionLive(launch)
+        operands = with_live_rows(operands, True)
+        geometry["live_rows"] = True
     return compile_program(
         launch, name=f"inkling2_{kind}_attention", operands=operands, scalars=scalars,
-        key=("cache_v2", max_rows, kind, route, kv_format, launch.key()),
+        key=("cache_v2", max_rows, kind, route, kv_format, launch.key()) + (("live_rows",) if live_rows else ()),
         geometry=geometry,
         scratch={"scratch": lambda rows: attention_scratch_bytes(g, kind, route, rows, max_splits)},
         doc=__doc__,

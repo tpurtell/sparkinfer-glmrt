@@ -14,6 +14,7 @@ import torch
 from cutlass import Float32, Int32, Int64, Uint32
 
 from ._common import Operand, Scalar, compile_program
+from ._live_rows import exit_thread, load_live_rows, with_live_rows
 from .inkling2_convolution import _mul_rn
 
 
@@ -31,26 +32,51 @@ class _ConvolutionReplay:
                  history: cute.Pointer, first: cute.Pointer, slots: cute.Pointer,
                  out: cute.Pointer, replay: cute.Pointer, rows: Int32, history_slot_stride_elements: Int64, history_lag_stride_elements: Int64,
                  replay_row_stride_elements: Int64, stream: cuda.CUstream):
+        self._launch(x, weight, dynamic, history, first, slots, out, replay, rows,
+                     history_slot_stride_elements, history_lag_stride_elements,
+                     replay_row_stride_elements, stream)
+
+    @cute.jit
+    def _launch(self, x: cute.Pointer, weight: cute.Pointer, dynamic: cute.Pointer,
+                history: cute.Pointer, first: cute.Pointer, slots: cute.Pointer,
+                out: cute.Pointer, replay: cute.Pointer, rows: Int32, history_slot_stride_elements: Int64,
+                history_lag_stride_elements: Int64, replay_row_stride_elements: Int64,
+                stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
         if (rows > 0 and rows <= self.max_rows and history_lag_stride_elements >= self.width
                 and history_slot_stride_elements >= (self.taps - 1) * history_lag_stride_elements
                 and replay_row_stride_elements >= self.width):
-            self.convolve(x, weight, dynamic, history, first, slots, out, rows,
-                          history_slot_stride_elements, history_lag_stride_elements,
-                          replay, replay_row_stride_elements).launch(
-                grid=(rows, (self.width + self.threads - 1) // self.threads, 1),
-                block=(self.threads, 1, 1), stream=stream)
-            self.commit(x, history, first, slots, rows, history_slot_stride_elements,
-                        history_lag_stride_elements).launch(
-                grid=(rows, (self.width + self.threads - 1) // self.threads, 1),
-                block=(self.threads, 1, 1), stream=stream)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.convolve(x, weight, dynamic, history, first, slots, out, rows,
+                              history_slot_stride_elements, history_lag_stride_elements,
+                              replay, replay_row_stride_elements).launch(
+                    grid=(rows, (self.width + self.threads - 1) // self.threads, 1),
+                    block=(self.threads, 1, 1), stream=stream)
+                self.commit(x, history, first, slots, rows, history_slot_stride_elements,
+                            history_lag_stride_elements).launch(
+                    grid=(rows, (self.width + self.threads - 1) // self.threads, 1),
+                    block=(self.threads, 1, 1), stream=stream)
+            else:
+                self.convolve(x, weight, dynamic, history, first, slots, out, rows,
+                              history_slot_stride_elements, history_lag_stride_elements,
+                              replay, replay_row_stride_elements, True, live_rows_ptr).launch(
+                    grid=(rows, (self.width + self.threads - 1) // self.threads, 1),
+                    block=(self.threads, 1, 1), stream=stream)
+                self.commit(x, history, first, slots, rows, history_slot_stride_elements,
+                            history_lag_stride_elements, live_rows_ptr).launch(
+                    grid=(rows, (self.width + self.threads - 1) // self.threads, 1),
+                    block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def convolve(self, x: cute.Pointer, weight: cute.Pointer, dynamic: cute.Pointer,
                  history: cute.Pointer, first: cute.Pointer, slots: cute.Pointer,
                  out: cute.Pointer, rows: Int32, history_slot_stride_elements: Int64, history_lag_stride_elements: Int64,
                  replay: cute.Pointer, replay_row_stride_elements: Int64,
-                 replay_sink: cutlass.Constexpr = True):
+                 replay_sink: cutlass.Constexpr = True, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # Padded rows neither read history nor sink a replay row.
+            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         col = Int64(cute.arch.block_idx()[1]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
         if row < Int64(rows) and col < Int64(self.width):
             if cutlass.const_expr(replay_sink):
@@ -79,12 +105,20 @@ class _ConvolutionReplay:
 
     @cute.kernel
     def commit(self, x: cute.Pointer, history: cute.Pointer, first: cute.Pointer,
-               slots: cute.Pointer, rows: Int32, history_slot_stride_elements: Int64, history_lag_stride_elements: Int64):
+               slots: cute.Pointer, rows: Int32, history_slot_stride_elements: Int64, history_lag_stride_elements: Int64,
+               live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
+        # Each sequence commits from its last row. A bucket's padded rows are not
+        # part of any sequence, so the live count (not the bucket) ends the last one.
+        extent = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            extent = load_live_rows(rows, live_rows_ptr)
+            if row >= Int64(extent):
+                exit_thread()
         col = Int64(cute.arch.block_idx()[1]) * Int64(self.threads) + Int64(cute.arch.thread_idx()[0])
-        if row < Int64(rows) and col < Int64(self.width):
-            last = row + Int64(1) == Int64(rows)
-            if row + Int64(1) < Int64(rows):
+        if row < Int64(extent) and col < Int64(self.width):
+            last = row + Int64(1) == Int64(extent)
+            if row + Int64(1) < Int64(extent):
                 last = Int64(first[row + Int64(1)]) != Int64(first[row])
             if last:
                 begin, slot = Int64(first[row]), Int64(slots[row])
@@ -102,15 +136,34 @@ class _ConvolutionReplay:
 
 
 
+class _ConvolutionReplayLive:
+    def __init__(self, inner: _ConvolutionReplay):
+        self.inner = inner
+
+    @cute.jit
+    def __call__(self, x: cute.Pointer, weight: cute.Pointer, dynamic: cute.Pointer,
+                 history: cute.Pointer, first: cute.Pointer, slots: cute.Pointer,
+                 out: cute.Pointer, replay: cute.Pointer, live_rows_ptr: cute.Pointer, rows: Int32,
+                 history_slot_stride_elements: Int64, history_lag_stride_elements: Int64,
+                 replay_row_stride_elements: Int64, stream: cuda.CUstream):
+        self.inner._launch(x, weight, dynamic, history, first, slots, out, replay, rows,
+                           history_slot_stride_elements, history_lag_stride_elements,
+                           replay_row_stride_elements, stream, live_rows_ptr=live_rows_ptr)
+
+
 def compile_inkling2_convolution_replay_aot(*, width: int, taps: int = 4,
                                           heads: int = 1, dynamic: bool = False,
-                                          max_rows: int = 64):
+                                          max_rows: int = 64, live_rows: bool = False):
     """F32 producer; capture source rows in the same convolve launch.
 
     ABI: x, weight, dynamic, history, first, slots, out, replay, rows:i32,
     history_slot_stride_elements:i64, history_lag_stride_elements:i64,
-    replay_row_stride_elements:i64, stream.
+    replay_row_stride_elements:i64, stream. ``live_rows`` appends ``live_rows_ptr``
+    after ``replay``: rows past it neither convolve, sink nor commit, and the last
+    live row ends the last sequence.
     """
+    if not isinstance(live_rows, bool):
+        raise ValueError(f"live_rows must be a bool, got {live_rows!r}")
     if (type(width) is not int or width <= 0 or width > 11264
             or type(taps) is not int or taps != 4
             or type(heads) is not int or heads <= 0 or width % heads
@@ -118,8 +171,9 @@ def compile_inkling2_convolution_replay_aot(*, width: int, taps: int = 4,
         raise ValueError("invalid FIR replay convolution geometry")
     kind = "dynamic" if dynamic else "static"
     key = (width, taps, heads, kind) if max_rows == 64 else (width, taps, heads, kind, max_rows)
-    return compile_program(_ConvolutionReplay(width, taps, heads, dynamic, max_rows=max_rows),
-        name=f"inkling2_{kind}_convolution_replay", operands=(
+    convolution = _ConvolutionReplay(width, taps, heads, dynamic, max_rows=max_rows)
+    return compile_program(_ConvolutionReplayLive(convolution) if live_rows else convolution,
+        name=f"inkling2_{kind}_convolution_replay", operands=with_live_rows((
             Operand("x", torch.float32, f"[rows,{width}]"),
             Operand("weight", torch.bfloat16, f"[{taps},{width}]" if dynamic else f"[{width},{taps}]"),
             Operand("dynamic", torch.float32, f"[rows,{heads},{taps}]"),
@@ -128,10 +182,11 @@ def compile_inkling2_convolution_replay_aot(*, width: int, taps: int = 4,
             Operand("slots", torch.int64, "[rows]", align=8),
             Operand("out", torch.float32, f"[rows,{width}]", "out"),
             Operand("replay", torch.float32, f"[{max_rows},{width}]", "out"),
-        ), scalars=(Scalar("rows"), Scalar("history_slot_stride_elements", "int64"),
+        ), live_rows), scalars=(Scalar("rows"), Scalar("history_slot_stride_elements", "int64"),
                     Scalar("history_lag_stride_elements", "int64"),
                     Scalar("replay_row_stride_elements", "int64")),
-        key=key,
+        key=key + (("live_rows",) if live_rows else ()),
         geometry={"width": width, "taps": taps, "heads": heads,
-                  "dynamic": bool(dynamic), "max_rows": max_rows, "history": "newest_first"},
+                  "dynamic": bool(dynamic), "max_rows": max_rows, "history": "newest_first",
+                  **({"live_rows": True} if live_rows else {})},
         doc=__doc__)
