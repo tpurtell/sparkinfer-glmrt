@@ -519,6 +519,12 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         is_ernie55f_sm120 = ws_policy.is_ernie_sm120
         is_ernie55f_sm121 = ws_policy.is_ernie_sm121
         self.ws_policy_profile = ws_policy.profile_id
+        self.ws_gather_scales = (
+            self.ws_policy_profile in ("fitq_syav_sm120", "fitq_k46_large_sm120")
+            and int(d.size_m) >= 1024 and block == 64
+            and (int(self.hidden_size), int(self.intermediate_size), int(d.top_k))
+            in ((2048, 512, 8), (2048, 1536, 4))
+        )
         # Dynamic tile claims (a global counter in the zero-initialized
         # workspace, reset by the last CTA): the route blocks of one expert
         # start together, so the follower's weight reads hit L2 instead of
@@ -945,6 +951,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
             self.ws_rot_ctas_per_sm,
             self.ws_act_ctas_per_sm,
         )
+        if self.ws_gather_scales:
+            key += (("gather_scales_v1",),)
         if self.ernie_sm120:
             key += (("ernie_sm120",),)
         if self.ernie_sm121:
@@ -3978,6 +3986,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         c_out: cute.Tensor,
         row_scales: Int64 | None = None,
         zp_base: Int32 | None = None,
+        scale_lane=None,
     ):
         """fp16((chain0 + chain1) * scale) for the warp's 32 columns of every
         occupied row (the cooperative kernel's fold and _write_bf16x2_shared
@@ -4010,7 +4019,15 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         fitq_sc_u32 = []
         if cutlass.const_expr(row_scales is not None):
             sc_base = cw * Int32(warp_cols) + Int32(2) * q
-            if cutlass.const_expr(zp_base is not None):
+            if cutlass.const_expr(scale_lane is not None):
+                for w_idx in cutlass.range_constexpr(2 * jj_count):
+                    word = cute.arch.shuffle_sync(scale_lane, q + Int32(4 * w_idx))
+                    if cutlass.const_expr(zp_base is not None):
+                        fitq_sc_u32.append(word)
+                    else:
+                        rs0, rs1 = f16x2_to_f32x2(word)
+                        fitq_sc.append((rs0 * scale, rs1 * scale))
+            elif cutlass.const_expr(zp_base is not None):
                 for w_idx in cutlass.range_constexpr(2 * jj_count):
                     fitq_sc_u32.append(
                         ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
@@ -4574,6 +4591,18 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                 row_scales = None
                 if cutlass.const_expr(self.ws_fitq):
                     row_scales = self._ws_header_row_scales(hdr)
+                # A warp covers 32 or 64 columns. Load their packed FP16
+                # scales before the K loop, holding just one register per
+                # lane instead of four or eight across the accumulator chain.
+                scale_lane = None
+                # The wider split-trellis FC1 K loop needs the register for its
+                # own operands. Its unfused epilogue loads scales as before.
+                if cutlass.const_expr(
+                    self.ws_gather_scales and (not is_fc1 or (self.ws_syav and not self.ws_fused_fc1_act))
+                ):
+                    pairs = 8 * self.ws_jj
+                    pair = (tid >> Int32(5)) * Int32(pairs) + (tid & Int32(pairs - 1))
+                    scale_lane = ld_global_nc_u32(row_scales + Int64(pair) * Int64(4))
                 live_k = Int32(k_size)
                 if cutlass.const_expr(self.compact_weights):
                     live_k = ld_shared_i32_relaxed(hdr + Int32(20))
@@ -4655,7 +4684,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 else:
                                     self._ws_store(
                                         active, n_total, acc, tid, hdr, nt, valid, scale, c_out,
-                                        row_scales, zp_base,
+                                        row_scales, zp_base, scale_lane=scale_lane,
                                     )
                             elif cutlass.const_expr(use_pipe_k4):
                                 if tier == Int32(0):
@@ -4687,7 +4716,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 else:
                                     self._ws_store(
                                         active, n_total, acc, tid, hdr, nt, valid, scale, c_out,
-                                        row_scales,
+                                        row_scales, scale_lane=scale_lane,
                                     )
                             elif cutlass.const_expr(self.ws_syav and self.ws_syav_gate_pad):
                                 if tier == Int32(0):
@@ -4722,7 +4751,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 else:
                                     self._ws_store(
                                         active, n_total, acc, tid, hdr, nt, valid, scale, c_out,
-                                        row_scales,
+                                        row_scales, scale_lane=scale_lane,
                                     )
                             else:
                                 if tier == Int32(0):
@@ -4756,7 +4785,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
                                 else:
                                     self._ws_store(
                                         active, n_total, acc, tid, hdr, nt, valid, scale, c_out,
-                                        row_scales,
+                                        row_scales, scale_lane=scale_lane,
                                     )
                 _mbar_arrive(base + Int32(self.ws_bar_t_empty) + slot * Int32(_BARRIER_BYTES))
                 ti += Int32(1)
