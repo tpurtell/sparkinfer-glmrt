@@ -3150,6 +3150,8 @@ def compile_mixed_trellis(
                         )
                     else:
                         _FitqWSA8Cls = FitqMixedTrellisWSA8Kernel
+                elif row_addresses:
+                    from .fitq_ws_a8 import FitqMixedTrellisWSA8SegmentsKernel as _FitqWSA8Cls
                 else:
                     _FitqWSA8Cls = FitqMixedTrellisWSA8Kernel
 
@@ -3166,7 +3168,7 @@ def compile_mixed_trellis(
                     broadcast_svh=broadcast_svh,
                     accum_bits=ws_accum_bits,
                 )
-                if _FitqWSA8Cls is FitqMixedTrellisWSA8Kernel:
+                if _FitqWSA8Cls is FitqMixedTrellisWSA8Kernel or row_addresses:
                     a8_kwargs["shared_fc1_rotation"] = ws_shared_fc1_rotation
                     a8_kwargs["row_addresses"] = row_addresses
                 return _FitqWSA8Cls(**a8_kwargs)
