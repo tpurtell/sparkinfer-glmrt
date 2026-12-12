@@ -671,3 +671,20 @@ def test_run_bound_mixed_trellis_validates_ws_a8_contract_before_route_pack(monk
 
 
 
+
+
+@pytest.mark.parametrize("inter,topk", [(512, 8), (1536, 4)])
+def test_large_fitq_prerotation_policy_is_capacity_and_device_specific(inter, topk):
+    from b12x.moe._shared.kernels.w4a16.k4_mul1_policy import resolve_k4_mul1_ws_policy
+
+    def resolve(capacity, cc=(12, 0)):
+        return resolve_k4_mul1_ws_policy(
+            hidden_size=2048, intermediate_size=inter, top_k=topk,
+            tier0_bits=4, tier1_bits=6, codebook="fitq", activation="silu",
+            has_swiglu_limit=False, compact_weights=False, row_addresses=False,
+            ws_wire=False, activations="a16", block=64, capacity=capacity, capability=cc)
+
+    assert resolve(256).profile_id == "default"
+    assert resolve(4096, (12, 1)).profile_id == "default"
+    assert resolve(1024).override_prerotate is None
+    assert resolve(4096).override_prerotate is False

@@ -1066,3 +1066,96 @@ def test_fitq_syav_lane_decode_matches_oracle(code):
     torch.cuda.synchronize(device)
     expected = ref.engine_fragments(data, code).to(torch.float16).reshape(-1)
     assert torch.equal(out.cpu(), expected), code
+
+
+@pytest.mark.parametrize("bits", [(2, 3), (4, 6)])
+def test_fitq_sm120_large_prefill_tail_and_replay(bits):
+    """Exercise the large-capacity policies with partial and full 64-row blocks.
+
+    Put the four generated experts at the end of a 512-expert pool for
+    split trellises. The final two K6 up projections start beyond 2 GiB.
+    """
+    from b12x._lib.runtime_control import kernel_resolution_guard
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("SM120 prefill policy")
+    props = torch.cuda.get_device_properties(device)
+    hidden, inter, topk, capacity = 2048, 1536, 4, 4096
+    tile = (64, 256, 64, 256)
+    tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
+        hidden, inter, tile, "silu", device, seed=79810, bits=bits)
+    reference_rotations = rotations
+    prefix = 508 if bits == (4, 6) else 0
+    slots = (2, prefix + 2)
+    if prefix:
+        def tail(tensor, planes):
+            src = tensor.view(planes, 2, -1)
+            out = tensor.new_empty((planes, slots[1], src.shape[2]))
+            out[:, -2:].copy_(src)
+            return out.flatten()
+
+        high = tiers[1]
+        w13 = tail(high.w13, 2)
+        assert w13.view(2, slots[1], -1)[1, -2].data_ptr() - w13.data_ptr() > 2**31
+        tiers[1] = replace(
+            high, num_experts=slots[1], w13=w13, w2=tail(high.w2, 1),
+            w13_global_scale=high.w13_global_scale.view(2, 2, -1).repeat(1, slots[1] // 2, 1).flatten(),
+            w2_global_scale=high.w2_global_scale.repeat(slots[1] // 2))
+        rotations = MixedTrellisRotations(**{
+            name: getattr(rotations, name).repeat(sum(slots) // 4, 1)
+            for name in ("intermediate", "gate_suh", "up_suh", "down_svh")
+        })
+        mapping, descriptor = build_projection_tiered_maps(
+            *[(1,) * prefix + row for row in (GATE_TIERS, UP_TIERS, DOWN_TIERS)],
+            tier_slots=slots, device=device)
+
+    gen = torch.Generator().manual_seed(79811)
+    rows = 131
+    x = (torch.randn(rows, hidden, generator=gen) * 0.05).to(device=device, dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(4, generator=gen) for _ in range(rows)]).to(device, torch.int32)
+    routed_ids = ids + prefix
+    weights = torch.softmax(torch.randn(rows, topk, generator=gen), dim=-1).to(device)
+    packed = max_packed_route_slots(capacity * topk, 64, sum(slots))
+    expected = reference_fitq_routed_moe(
+        x, ids, weights, gate, up, down, reference_rotations,
+        activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=64)
+    for activations in ("a16", "a8"):
+        launch = compile_mixed_trellis(
+            size_m=capacity, hidden_size=hidden, intermediate_size=inter, top_k=topk,
+            tier0_num_experts=slots[0], tier1_num_experts=slots[1], route_num_experts=sum(slots),
+            max_m_blocks=(packed + 63) // 64, sms=props.multi_processor_count,
+            max_shared_mem=props.shared_memory_per_block_optin, force_tile_config=tile,
+            tier0_bits=bits[0], tier1_bits=bits[1], trellis_codebook="fitq", moe_block_size=64,
+            rotation_input_dtype="bf16", full_rotation_output_dtype="bf16",
+            warp_specialized=True, activations=activations)
+        binding = bind_mixed_trellis(*tiers, mapping, descriptor, rotations, launch)
+        buffers = make_mixed_trellis_buffers(launch, device=device, sms=props.multi_processor_count)
+
+        def run(m):
+            return run_bound_mixed_trellis(x[:m], weights[:m], routed_ids[:m], binding, buffers)
+
+        for m in (17, rows):
+            run(m)
+        with kernel_resolution_guard("large FITQ prefill"):
+            for m in (17, rows):
+                actual = run(m)
+                if activations == "a16":
+                    assert_bitwise_equal(actual, expected[:m], f"large FITQ {bits} rows={m}")
+                else:
+                    ref = expected[:m].float()
+                    assert (actual.float() - ref).norm() / ref.norm() < 0.025
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                run(rows)
+            unmutated = actual.clone()
+            x.neg_()
+            mutated = run(rows).clone()
+            assert not torch.equal(mutated, unmutated)
+            buffers.output.fill_(float("nan"))
+            before = torch.cuda.memory_stats()["allocated_bytes.all.allocated"]
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_stats()["allocated_bytes.all.allocated"] == before
+            assert torch.equal(buffers.output[:rows], mutated)
+            x.neg_()
