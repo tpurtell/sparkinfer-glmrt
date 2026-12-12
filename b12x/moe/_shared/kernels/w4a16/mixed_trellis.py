@@ -155,6 +155,9 @@ class MixedTrellisCompileResult:
     fitq_ws_a8_in_kernel_finalize: bool = field(default=False, kw_only=True)
     # One SUH shared by every expert and both FC1 projections: one INT8 row per token (#622).
     fitq_ws_a8_shared_rotation: bool = field(default=False, kw_only=True)
+    # Row-address FITQ WS A8 (#623): waves above this many rows run the single-tile-slice
+    # FC2 kernel (0: one FC2 schedule).
+    fitq_ws_a8_fc2_large_rows: int = field(default=0, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -2663,13 +2666,24 @@ def compile_mixed_trellis(
     ws_accum_bits: int | None = None,
     ws_shared_fc1_rotation: bool = False,
     row_addresses: bool = False,
+    ws_fc2_schedule: tuple[int | None, int | None, int | None] | None = None,
     _kimi_tp6_override: bool | None = None,
     _k4_decode_override: bool | None = None,
 ) -> MixedTrellisCompileResult:
     if row_addresses and not 0 < int(size_m) <= 8192:
         raise ValueError("row-address WS capacity must be in 1..8192")
-    if row_addresses and (not warp_specialized or activations != "a16"):
-        raise ValueError("row addresses require WS A16 (BF16 or E4M3 K32 input)")
+    if row_addresses and not (
+        warp_specialized
+        and (
+            activations == "a16"
+            # FITQ WS A8 merged waves (#623): the shared token pass reads the addressed rows.
+            or (activations == "a8" and ws_shared_fc1_rotation and a8_schedule != "retrofit")
+        )
+    ):
+        raise ValueError(
+            "row addresses require warp-specialized A16 (BF16 or E4M3 K32 input) "
+            "or the fused FITQ WS A8 schedule with ws_shared_fc1_rotation"
+        )
     if activations not in ("a16", "a8"):
         raise ValueError(f"unsupported EXL3 activations {activations!r}")
     if activations == "a8" and not warp_specialized:
@@ -2686,6 +2700,14 @@ def compile_mixed_trellis(
             raise ValueError("ws_accum_bits requires warp-specialized FITQ A8")
         if a8_schedule == "retrofit":
             raise ValueError("ws_accum_bits is unsupported with a8_schedule='retrofit'")
+    if ws_fc2_schedule is not None and not (
+        warp_specialized and normalize_mixed_codebook(trellis_codebook) == FITQ
+        and activations == "a8" and a8_schedule != "retrofit" and len(ws_fc2_schedule) == 3
+    ):
+        raise ValueError(
+            "ws_fc2_schedule=(N tiles per slice, ring slots, epilogue rows) requires the fused "
+            "FITQ WS A8 schedule"
+        )
     if ws_shared_fc1_rotation and not (
         warp_specialized
         and normalize_mixed_codebook(trellis_codebook) == FITQ
@@ -2730,11 +2752,11 @@ def compile_mixed_trellis(
     if trellis_codebook == FITQ and (
         compact_weights or paired_boundary is not None
         or (activations == "a8" and not warp_specialized)
-        or row_addresses or input_format != "bf16"
+        or input_format != "bf16"
     ):
         raise ValueError(
             "fitq routed experts run over resident per-expert weights "
-            "(no compact, paired-boundary, non-WS A8, row-address or wire-input variant)"
+            "(no compact, paired-boundary, non-WS A8 or wire-input variant)"
         )
     if activations == "a8" and trellis_codebook not in (MCG, MUL1, FITQ):
         raise ValueError("EXL3 A8 INT8 weight conversion requires MCG, MUL1, or FITQ")
@@ -2846,7 +2868,8 @@ def compile_mixed_trellis(
         )
         if fused_ok:
             use_fitq_ws_a8 = True
-        elif a8_schedule == "fused" or ws_accum_bits is not None or ws_shared_fc1_rotation:
+        elif (a8_schedule == "fused" or ws_accum_bits is not None or ws_shared_fc1_rotation
+              or ws_fc2_schedule is not None):
             raise ValueError(
                 f"FITQ WS A8 fused schedule is unsupported for this configuration: {fused_reason}"
             )
@@ -2875,6 +2898,10 @@ def compile_mixed_trellis(
                     broadcast_svh=broadcast_svh,
                     accum_bits=ws_accum_bits,
                     shared_fc1_rotation=ws_shared_fc1_rotation,
+                    row_addresses=row_addresses,
+                    **({} if ws_fc2_schedule is None else dict(
+                        fc2_nt_group=ws_fc2_schedule[0], fc2_ring_slots=ws_fc2_schedule[1],
+                        fc2_ep_rows=ws_fc2_schedule[2])),
                 )
             from .mixed_trellis_ws import W4A16MixedTrellisWSKernel
 
@@ -3254,7 +3281,8 @@ def compile_mixed_trellis(
     )
     if use_fitq_ws_a8:
         fitq_out_dtype = (
-            cutlass.BFloat16 if full_rotation_output_dtype == "bf16" else cutlass.Float32
+            cutlass.Int64 if row_addresses
+            else cutlass.BFloat16 if full_rotation_output_dtype == "bf16" else cutlass.Float32
         )
         compile_args = (
             *compile_args,
@@ -3329,6 +3357,7 @@ def compile_mixed_trellis(
         fitq_ws_a8_prerotate=bool(kernel.ws_prerotate_a8) if use_fitq_ws_a8 else False,
         fitq_ws_a8_in_kernel_finalize=bool(kernel.ws_fc2_in_kernel_finalize) if use_fitq_ws_a8 else False,
         fitq_ws_a8_shared_rotation=bool(kernel.ws_shared_rot) if use_fitq_ws_a8 else False,
+        fitq_ws_a8_fc2_large_rows=int(kernel.ws_fc2_large_rows) if use_fitq_ws_a8 else 0,
     )
     _CACHE[cache_key] = result
     return result
@@ -3703,9 +3732,10 @@ def _make_mixed_trellis_buffers(
             ),
             fc2=fc2_buf,
             output=torch.empty(
-                (launch.size_m, launch.hidden_size),
+                (launch.size_m,) if launch.row_addresses else (launch.size_m, launch.hidden_size),
                 dtype=(
-                    torch.bfloat16
+                    torch.int64 if launch.row_addresses
+                    else torch.bfloat16
                     if launch.topk_sum.full_rotation_output_dtype == "bf16"
                     else torch.float32
                 ),
@@ -4987,7 +5017,8 @@ def run_bound_mixed_trellis(
         {
             "down_svh_ptr": binding.down_svh_ptr,
             "output_ptr": make_ptr(
-                cutlass.BFloat16
+                cutlass.Int64 if launch.row_addresses
+                else cutlass.BFloat16
                 if launch.topk_sum.full_rotation_output_dtype == "bf16"
                 else cutlass.Float32,
                 buffers.output.data_ptr(),
@@ -5065,7 +5096,9 @@ def run_bound_mixed_trellis(
             assumed_align=16,
         ),
         make_ptr(
-            cutlass.Int64 if launch.row_addresses else (
+            # The fused FITQ A8 companion never writes under the in-kernel finalize and keeps
+            # its reply-typed pointer (one program for contiguous and row-addressed replies).
+            cutlass.Int64 if launch.row_addresses and not fitq_fused else (
                 cutlass.BFloat16
                 if launch.topk_sum.full_rotation_output_dtype == "bf16"
                 else cutlass.Float32

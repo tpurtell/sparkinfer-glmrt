@@ -283,7 +283,8 @@ _BASE = dict(size_m=64, hidden_size=512, intermediate_size=256, tier0_num_expert
     {"compact_weights": True},
     {"paired_boundary": "last"},
     {"warp_specialized": False, "activations": "a8"},
-    {"warp_specialized": True, "row_addresses": True},
+    {"warp_specialized": False, "row_addresses": True},
+    {"warp_specialized": True, "row_addresses": True, "activations": "a8"},
     {"warp_specialized": True, "input_format": "e4m3_k32"},
 ])
 def test_fitq_refuses_unsupported_mixed_variants(option):
