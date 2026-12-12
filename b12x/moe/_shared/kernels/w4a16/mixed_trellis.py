@@ -3120,7 +3120,9 @@ def compile_mixed_trellis(
     ):
         from .fitq_ws_a8 import _resolve_target_cc as _fitq_ws_af_cc
 
-        use_fitq_ws_a16_af = _fitq_ws_af_cc() == (12, 1)
+        # A/B only (#659, never land): CuteAFD has no consumer of the #647 fused top-k sum
+        # yet (its SM121 A16 sum object has no CUDA image), so these exports keep the sum.
+        use_fitq_ws_a16_af = False and _fitq_ws_af_cc() == (12, 1)
 
     def build_kernel(grouped_m8_fc2: bool) -> W4A16MixedTrellisKernel:
         common = {"grouped_m8_fc2": grouped_m8_fc2}
