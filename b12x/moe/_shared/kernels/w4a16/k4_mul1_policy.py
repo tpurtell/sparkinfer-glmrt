@@ -505,7 +505,8 @@ def resolve_k4_mul1_ws_policy(
         return replace(pol, **ws_override) if ws_override else pol
 
     # Per-route FP16 gate+up rotations can evict the very next FC1 tile.
-    # Recompute in the producer warps once the planned pair spans L2.
+    # Recompute in the producer when the pair spans L2 and there are
+    # only two N tiles. Six-way reuse on GLM favors hoisting even then.
     if (
         cc == (12, 0)
         and str(codebook).strip().lower() == FITQ
@@ -518,7 +519,7 @@ def resolve_k4_mul1_ws_policy(
             profile_id="fitq_k46_large_sm120",
             force_dynamic_tiles=True,
             bidir_claim=True,
-            override_prerotate=False if pair_bytes >= (128 << 20) else None,
+            override_prerotate=False if intermediate_size == 512 and pair_bytes >= (128 << 20) else None,
         )
         return replace(pol, **ws_override) if ws_override else pol
 
