@@ -307,11 +307,17 @@ def _s64_to_f32_rn(v: Int64, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
-def _red_add_s32(addr: Int64, val: Int32, *, loc=None, ip=None):
+def _red_add_s32(addr: Int64, val: Int32, *, retain=False, loc=None, ip=None):
+    # On GB10 the full segment accumulator spans 16 MiB of the 24 MiB L2.
+    # Prioritize it over streaming route activations until slice finalization.
+    op = "red.relaxed.gpu.global.add.s32 [$0], $1;"
+    if retain:
+        op = ("{ .reg .b64 p; createpolicy.fractional.L2::evict_last.b64 p, 1.0; "
+              "red.relaxed.gpu.global.L2::cache_hint.add.s32 [$0], $1, p; }")
     _asm(
         None,
         [Int64(addr).ir_value(loc=loc, ip=ip), Int32(val).ir_value(loc=loc, ip=ip)],
-        "red.relaxed.gpu.global.add.s32 [$0], $1;",
+        op,
         "l,r",
         side_effects=True,
         loc=loc,
@@ -4603,10 +4609,11 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                         _red_add_s64(a_ptr + Int64(2) * sub_step, _f32_to_s64_rni(y2))
                                         _red_add_s64(a_ptr + Int64(3) * sub_step, _f32_to_s64_rni(y3))
                                     else:
-                                        _red_add_s32(a_ptr, _f32_to_s32_rni(y0))
-                                        _red_add_s32(a_ptr + sub_step, _f32_to_s32_rni(y1))
-                                        _red_add_s32(a_ptr + Int64(2) * sub_step, _f32_to_s32_rni(y2))
-                                        _red_add_s32(a_ptr + Int64(3) * sub_step, _f32_to_s32_rni(y3))
+                                        keep_ring = self.row_addresses and self.ws_fc2_in_kernel_finalize
+                                        _red_add_s32(a_ptr, _f32_to_s32_rni(y0), retain=keep_ring)
+                                        _red_add_s32(a_ptr + sub_step, _f32_to_s32_rni(y1), retain=keep_ring)
+                                        _red_add_s32(a_ptr + Int64(2) * sub_step, _f32_to_s32_rni(y2), retain=keep_ring)
+                                        _red_add_s32(a_ptr + Int64(3) * sub_step, _f32_to_s32_rni(y3), retain=keep_ring)
 
     @cute.jit
     def _ws_help_finalize_slice_a8(

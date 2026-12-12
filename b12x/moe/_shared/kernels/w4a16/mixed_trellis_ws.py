@@ -1766,6 +1766,20 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         (rows ptid/16 + 8i): tokens for FC1, routes for FC2, -1 for padding."""
         if cutlass.const_expr((is_fc1 and self.ws_wire) or (not is_fc1 and self.ws_a8)):
             self._ws_load_rows_wire(rows, packed_route_indices, rb, ptid, live, a_src, is_fc1)
+        elif cutlass.const_expr(self.ws_fitq and self.row_addresses and is_fc1):
+            # One indirect gather per half warp. Lane i resolves row r+8i once,
+            # then broadcasts the 64-bit address to its 16 chunk owners.
+            lane = ptid & Int32(15)
+            r = (ptid >> Int32(4)) + (lane % Int32(self.ws_m // 8)) * Int32(8)
+            idx = packed_route_indices[Int64(rb) * Int64(self.ws_m) + Int64(r)].to(Int32)
+            addr = Int64(-256)  # stays negative after adding the chunk offset
+            if idx < live:
+                addr = a_src[Int64(idx // Int32(self.top_k))]
+            src_lane = ptid & Int32(16)
+            for i in cutlass.range_constexpr(self.ws_m // 8):
+                lo = cute.arch.shuffle_sync(addr.to(Uint32), src_lane + Int32(i))
+                hi = cute.arch.shuffle_sync((addr >> Int64(32)).to(Int32), src_lane + Int32(i))
+                rows[i] = ((Int64(hi) << Int64(32)) | Int64(lo)) + Int64(lane * Int32(16))
         else:
             c_off = (ptid & Int32(15)) * Int32(8)
             for i in cutlass.range_constexpr(self.ws_m // 8):
