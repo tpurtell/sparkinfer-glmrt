@@ -2888,10 +2888,53 @@ def compile_mixed_trellis(
     fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n = (
         int(value) for value in force_tile_config
     )
-    trellis_codebook, bits = _normalize_mixed_trellis_format(
-        trellis_codebook,
-        (tier0_bits, tier1_bits),
+    _raw_bits = (int(tier0_bits), int(tier1_bits))
+    _norm_cb = normalize_mixed_codebook(trellis_codebook)
+    _sm121_ungated_decode_eligible = (
+        not is_gated
+        and activation == "relu2"
+        and not warp_specialized
+        and _k4_decode_override is not False
+        and _norm_cb in (MCG, MUL1)
+        and all(b in (2, 3, 4, 5, 6, 8) for b in _raw_bits)
+        and rotation_input_dtype == "bf16"
+        and full_rotation_output_dtype in ("bf16", "fp32")
+        and fc2_dtype in ("fp16", "bf16")
+        and int(size_m) <= 128
+        and int(moe_block_size) == 8
+        and not direct_topk_routes
+        and not broadcast_suh
+        and paired_boundary is None
+        and not token_major_rotation
+        and not fused_input_rotation
+        and activations == "a16"
+        and input_format == "bf16"
+        and not row_addresses
+        and int(fc1_tile_k) == 64
+        and int(fc2_tile_k) == 64
+        and int(fc1_tile_n) in (128, 256)
+        and int(fc2_tile_n) in (128, 256)
+        and int(hidden_size) % 128 == 0
+        and int(intermediate_size) % 128 == 0
+        and schedule
+        in (
+            None,
+            MixedTrellisDecodeSchedule(),
+            MixedTrellisDecodeSchedule(l2_evict_first_b=True),
+        )
+        and not _w4a16_small_m_splitk_enabled()
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability(torch.cuda.current_device()) == (12, 1)
     )
+    if _sm121_ungated_decode_eligible and (
+        _raw_bits[0] == _raw_bits[1] or 8 in _raw_bits
+    ):
+        trellis_codebook, bits = _norm_cb, _raw_bits
+    else:
+        trellis_codebook, bits = _normalize_mixed_trellis_format(
+            trellis_codebook,
+            (tier0_bits, tier1_bits),
+        )
     tier0_bits, tier1_bits = bits
     if trellis_codebook == FITQ and (
         compact_weights or paired_boundary is not None
@@ -3291,53 +3334,23 @@ def compile_mixed_trellis(
                 ling_policy=ling_policy,
             )
         use_sm121_ungated_k4_decode = (
-            not is_gated
-            and activation == "relu2"
-            and _k4_decode_override is not False
-            and (int(tier0_bits), int(tier1_bits))
-            in ((3, 4), (4, 2), (4, 3), (4, 4), (4, 5), (4, 6))
-            and trellis_codebook in (MCG, MUL1)
-            and rotation_input_dtype == "bf16"
-            and full_rotation_output_dtype in ("bf16", "fp32")
-            and fc2_dtype in ("fp16", "bf16")
-            and int(size_m) <= 128
-            and int(moe_block_size) == 8
+            _sm121_ungated_decode_eligible
             and not grouped_m8_fc2
-            and not direct_topk_routes
-            and not broadcast_suh
-            and paired_boundary is None
-            and not token_major_rotation
-            and not fused_input_rotation
-            and activations == "a16"
-            and input_format == "bf16"
-            and not row_addresses
-            and int(fc1_tile_k) == 64
-            and int(fc2_tile_k) == 64
-            and int(fc1_tile_n) in (128, 256)
-            and int(fc2_tile_n) in (128, 256)
-            and int(hidden_size) % 128 == 0
-            and int(intermediate_size) % 128 == 0
-            and schedule
-            in (
-                None,
-                MixedTrellisDecodeSchedule(),
-                MixedTrellisDecodeSchedule(l2_evict_first_b=True),
-            )
-            and not _w4a16_small_m_splitk_enabled()
-            and torch.cuda.is_available()
-            and torch.cuda.get_device_capability(torch.cuda.current_device())
-            == (12, 1)
         )
         if use_sm121_ungated_k4_decode:
             from .mixed_trellis_ergo_k4 import W4A16MixedTrellisUngatedK4Decode
 
+            p0_bits = 6 if int(tier0_bits) == 8 else int(tier0_bits)
+            p1_bits = 6 if int(tier1_bits) == 8 else int(tier1_bits)
             return W4A16MixedTrellisUngatedK4Decode(
-                driver=make_kernel(total_experts, tier0_bits, **common),
-                tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
-                tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
+                driver=make_kernel(total_experts, p0_bits, **common),
+                tier0=make_kernel(int(tier0_num_experts), p0_bits, **common),
+                tier1=make_kernel(int(tier1_num_experts), p1_bits, **common),
                 descriptor_bits=descriptor_bits,
                 compact_weights=compact_weights,
-                preserve_parent_shared_words=True,
+                tier0_bits=int(tier0_bits),
+                tier1_bits=int(tier1_bits),
+                preserve_parent_shared_words=False,
             )
         if ling_policy is not None:
             raise ValueError("Ling fixed64 cannot fall back to generic mixed Trellis")
@@ -4409,7 +4422,7 @@ def _compact_trellis_layout(rows, *, hidden_size, intermediate_size, bits, descr
         raise ValueError("compact descriptor requires four equally sized source rows")
     if hidden_size <= 0 or hidden_size % 128 or intermediate_size <= 0 or intermediate_size % 128:
         raise ValueError("compact descriptor geometry must use whole H128 blocks")
-    if len(bits) != 2 or any(bit not in (2, 3, 4, 5, 6) for bit in bits):
+    if len(bits) != 2 or any(bit not in (2, 3, 4, 5, 6, 8) for bit in bits):
         raise ValueError("compact descriptor requires two supported trellis tiers")
     offsets = [[-1] * len(rows[0]) for _ in range(3)]
     sizes = [[0, 0, 0] for _ in bits]

@@ -637,52 +637,69 @@ def test_bind_mixed_trellis_ungated_requires_gate_suh_none(monkeypatch) -> None:
     assert binding.gate_suh_ptr._pointer == binding.up_suh_ptr._pointer == up_suh.data_ptr()
 
 
-@pytest.mark.parametrize("size_m,expected_ctas_per_sm,expected_fc2_chunk", [
-    (1, 4, 1),
-    (16, 4, 8),
-    (80, 4, 8),
-    (128, 4, 8),
-])
-@pytest.mark.parametrize("tier1_bits", [5, 6])
+@pytest.mark.parametrize("size_m", [1, 16, 80, 128])
+@pytest.mark.parametrize("tier_bits", [(4, 5), (4, 6), (4, 8), (6, 6), (8, 8)])
+@pytest.mark.parametrize("intermediate_size", [768, 3584])
 @pytest.mark.parametrize("fc2_dtype", ["bf16", "fp16"])
 def test_sm121_ungated_k4_decode_construction_and_cache_key(
     monkeypatch,
     size_m: int,
-    expected_ctas_per_sm: int,
-    expected_fc2_chunk: int,
-    tier1_bits: int,
+    tier_bits: tuple[int, int],
+    intermediate_size: int,
     fc2_dtype: str,
 ) -> None:
-    """W4A16MixedTrellisUngatedK4Decode constructs cleanly across K4/K5/K6,
-    cap=1..128, bf16/fp16, preserves parent SMEM budget, and keeps zero live dims
-    in __cache_key__."""
+    """W4A16MixedTrellisUngatedK4Decode constructs cleanly across K4/K5/K6/K8
+    (mixed and uniform), unified N128/K64 3-stage 2-CTA/SM geometry, cap=1..128,
+    reports exact persistent SMEM bytes, and keeps zero live dims in __cache_key__."""
     from b12x.moe._shared.kernels.w4a16.mixed_trellis_ergo_k4 import (
         W4A16MixedTrellisUngatedK4Decode,
+        _ergo_persistent_smem_layout,
     )
 
     _mock_cuda_props(monkeypatch)
+    t0_b, t1_b = tier_bits
+    p0_b = 6 if t0_b == 8 else t0_b
+    p1_b = 6 if t1_b == 8 else t1_b
     kw = _base_ungated_moe_kwargs(
         size_m=size_m,
-        intermediate_size=768,
+        intermediate_size=intermediate_size,
         fc2_dtype=fc2_dtype,
         max_m_blocks=512,
     )
-    d = W4A16FusedMoeKernel(**kw)
-    t0 = W4A16FusedMoeKernel(**{**kw, "num_experts": 15, "trellis_bits": 4})
-    t1 = W4A16FusedMoeKernel(**{**kw, "num_experts": 1, "trellis_bits": tier1_bits})
+    d = W4A16FusedMoeKernel(**{**kw, "trellis_bits": p0_b})
+    t0 = W4A16FusedMoeKernel(**{**kw, "num_experts": 15, "trellis_bits": p0_b})
+    t1 = W4A16FusedMoeKernel(**{**kw, "num_experts": 1, "trellis_bits": p1_b})
     k = W4A16MixedTrellisUngatedK4Decode(
         driver=d,
         tier0=t0,
         tier1=t1,
         descriptor_bits=9,
-        compact_weights=True,
-        preserve_parent_shared_words=True,
+        compact_weights=(intermediate_size == 768),
+        tier0_bits=t0_b,
+        tier1_bits=t1_b,
+        preserve_parent_shared_words=False,
     )
+    assert k.persistent_tile_n == 128
+    assert k.persistent_tile_k == 64
+    assert k.tier0_bits == t0_b
+    assert k.tier1_bits == t1_b
+    assert k.is_uniform_bits is (t0_b == t1_b)
     assert k.is_m1_bucket is (size_m == 1)
     assert k.fc2_is_bf16 is (fc2_dtype == "bf16")
-    assert k.fc2_max_chunk == expected_fc2_chunk
-    # K4/K5 fits <= 24 KB SMEM (4 CTAs/SM); K6 fits 3 CTAs/SM.
-    assert k.persistent_ctas_per_sm == (expected_ctas_per_sm if tier1_bits <= 5 else 3)
+    assert k.fc2_max_chunk == 1
+    assert k.persistent_stages == 3
+    assert k.persistent_ctas_per_sm == 2
+    assert k.epilogue_passes == 1
+    assert k.use_ready_list is False
+    _, _, _, _, _, expected_words = _ergo_persistent_smem_layout(
+        k.persistent_tile_n,
+        k.persistent_tile_k,
+        k.max_bits,
+        k.persistent_stages,
+        k.persistent_a_slab_bytes,
+        k.epilogue_passes,
+    )
+    assert k.shared_words == expected_words
     assert "sm121_ungated_k4_decode_persistent" in repr(k.__cache_key__)
     # Identical static config produces identical cache key.
     k2 = W4A16MixedTrellisUngatedK4Decode(
@@ -690,10 +707,34 @@ def test_sm121_ungated_k4_decode_construction_and_cache_key(
         tier0=t0,
         tier1=t1,
         descriptor_bits=9,
-        compact_weights=True,
-        preserve_parent_shared_words=True,
+        compact_weights=(intermediate_size == 768),
+        tier0_bits=t0_b,
+        tier1_bits=t1_b,
+        preserve_parent_shared_words=False,
     )
     assert k.__cache_key__ == k2.__cache_key__
+
+
+def test_sm121_ungated_k8_distinct_cache_key_from_k6(monkeypatch) -> None:
+    """(8, 8) and (6, 6) share surrogate parent K6 kernels yet keep distinct cache keys."""
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis_ergo_k4 import (
+        W4A16MixedTrellisUngatedK4Decode,
+    )
+
+    _mock_cuda_props(monkeypatch)
+    kw = _base_ungated_moe_kwargs(size_m=16, intermediate_size=3584, max_m_blocks=128)
+    d = W4A16FusedMoeKernel(**{**kw, "trellis_bits": 6})
+    t0 = W4A16FusedMoeKernel(**{**kw, "num_experts": 15, "trellis_bits": 6})
+    t1 = W4A16FusedMoeKernel(**{**kw, "num_experts": 1, "trellis_bits": 6})
+    k6 = W4A16MixedTrellisUngatedK4Decode(
+        driver=d, tier0=t0, tier1=t1, tier0_bits=6, tier1_bits=6
+    )
+    k8 = W4A16MixedTrellisUngatedK4Decode(
+        driver=d, tier0=t0, tier1=t1, tier0_bits=8, tier1_bits=8
+    )
+    assert k6.__cache_key__ != k8.__cache_key__
+    assert k6.shared_words < k8.shared_words
+    assert k6.tier0_bits == 6 and k8.tier0_bits == 8
 
 
 def test_sm121_ungated_k4_decode_fail_closed_guards(monkeypatch) -> None:
@@ -718,24 +759,38 @@ def test_sm121_ungated_k4_decode_fail_closed_guards(monkeypatch) -> None:
             )
 
 
-def test_expert_partial_checked_pdl_and_nvfp4r_row_warps() -> None:
-    """ExpertPartialChecked defaults to use_pdl=True and row_warps=16 on wide nvfp4r
-    without altering 6-pointer ExpertPartial."""
-    ep_chk_nv = ExpertPartialChecked(8192, 8, "nvfp4r", rotated=True, fc2_dtype="bf16")
-    assert ep_chk_nv.use_pdl is True
-    assert ep_chk_nv.row_warps == 16
-    assert ep_chk_nv.row_threads == 512
-    assert ep_chk_nv.row_slabs == 4
+def test_expert_partial_checked_sm121_gated_and_sm120_untouched() -> None:
+    """Base ExpertPartial and ExpertPartialChecked remain untouched (zero SM120 leakage);
+    ExpertPartialCheckedSM121 enables PDL and wide-CTA nvfp4r only on SM121."""
+    from b12x.moe._shared.kernels.w4a16.expert_partial import (
+        ExpertPartialCheckedSM121,
+    )
 
-    ep_chk_small = ExpertPartialChecked(1024, 8, "nvfp4r", rotated=True, fc2_dtype="bf16")
-    assert ep_chk_small.row_warps == 8
-    assert ep_chk_small.row_threads == 256
-    assert ep_chk_small.row_slabs == 1
-
-    ep_chk_i8 = ExpertPartialChecked(8192, 8, "i8", rotated=True, fc2_dtype="bf16")
-    assert ep_chk_i8.use_pdl is True
-
-    # 6-pointer shipping ExpertPartial retains original attributes untouched.
+    # Base classes retain original attributes untouched for SM120 / non-Ergo paths.
     ep_base = ExpertPartial(4096, 8, "nvfp4", rotated=True)
     assert not hasattr(ep_base, "use_pdl")
     assert not hasattr(ep_base, "row_warps")
+
+    ep_chk_base = ExpertPartialChecked(8192, 8, "nvfp4r", rotated=True, fc2_dtype="bf16")
+    assert not hasattr(ep_chk_base, "use_pdl")
+    assert not hasattr(ep_chk_base, "row_warps")
+
+    # SM121 specialization enables PDL and wide-CTA nvfp4r.
+    ep_sm121_nv = ExpertPartialCheckedSM121(8192, 8, "nvfp4r", rotated=True, fc2_dtype="bf16")
+    assert ep_sm121_nv.use_pdl is True
+    assert ep_sm121_nv.row_warps == 32
+    assert ep_sm121_nv.row_threads == 1024
+    assert ep_sm121_nv.row_slabs == 2
+
+    ep_sm121_2k = ExpertPartialCheckedSM121(2048, 8, "nvfp4r", rotated=True, fc2_dtype="bf16")
+    assert ep_sm121_2k.row_warps == 16
+    assert ep_sm121_2k.row_threads == 512
+    assert ep_sm121_2k.row_slabs == 1
+
+    ep_sm121_1k = ExpertPartialCheckedSM121(1024, 8, "nvfp4r", rotated=True, fc2_dtype="bf16")
+    assert ep_sm121_1k.row_warps == 8
+    assert ep_sm121_1k.row_threads == 256
+    assert ep_sm121_1k.row_slabs == 1
+
+    ep_sm121_i8 = ExpertPartialCheckedSM121(8192, 8, "i8", rotated=True, fc2_dtype="bf16")
+    assert ep_sm121_i8.use_pdl is True

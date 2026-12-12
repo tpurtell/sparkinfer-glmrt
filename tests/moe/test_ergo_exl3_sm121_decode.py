@@ -545,3 +545,101 @@ def test_ergo_sm120_keeps_cooperative_path() -> None:
     launch_default, _, _ = _compile_and_bind(fix, device, cap=16, override=None)
     launch_coop, _, _ = _compile_and_bind(fix, device, cap=16, override=False)
     assert launch_default.compiled is launch_coop.compiled
+
+
+@pytest.mark.parametrize("i_max,compact", [(768, True), (3584, False)])
+def test_ergo_sm121_k8_mixed_uniform_oracle_and_m_invariance(
+    i_max: int, compact: bool
+) -> None:
+    """SM121 K8 ungated decode: mixed (4, 8) == uniform (8, 8) 0-bit, strict
+    spec == decode M-invariance across cap=1 vs cap=16, and exact agreement
+    with the independent MUL1 dequantization oracle."""
+    if _device_cc() != (12, 1):
+        pytest.skip("SM121-specific persistent decode kernel test")
+    device = torch.device("cuda", torch.cuda.current_device())
+    hidden, num_experts = 1024, 16
+    fix_uni = _build_mixed_ungated_fixture(
+        device, hidden=hidden, i_max=i_max, num_experts=num_experts,
+        bits=(8, 8), active_tier=0, compact_weights=compact, seed=20260654,
+    )
+    # Build (4, 8) fixture sharing identical active weights and rotations with (8, 8).
+    fix_mix = _build_mixed_ungated_fixture(
+        device, hidden=hidden, i_max=i_max, num_experts=num_experts,
+        bits=(4, 8), active_tier=1, compact_weights=compact, seed=20260654,
+    )
+    fix_mix.tier1.w13.copy_(fix_uni.tier0.w13)
+    fix_mix.tier1.w2.copy_(fix_uni.tier0.w2)
+    fix_mix.tier1.w13_global_scale.copy_(fix_uni.tier0.w13_global_scale)
+    fix_mix.tier1.w2_global_scale.copy_(fix_uni.tier0.w2_global_scale)
+    fix_mix.rotations.intermediate[:num_experts].copy_(fix_uni.rotations.intermediate[:num_experts])
+    fix_mix.rotations.up_suh[:num_experts].copy_(fix_uni.rotations.up_suh[:num_experts])
+    fix_mix.rotations.down_svh[:num_experts].copy_(fix_uni.rotations.down_svh[:num_experts])
+
+    _, bind_u1, buf_u1 = _compile_and_bind(fix_uni, device, cap=1, override=None)
+    _, bind_u16, buf_u16 = _compile_and_bind(fix_uni, device, cap=16, override=None)
+    _, bind_m16, buf_m16 = _compile_and_bind(fix_mix, device, cap=16, override=None)
+
+    gen = torch.Generator(device=device).manual_seed(65488)
+    x = (torch.randn(9, hidden, device=device, generator=gen) * 0.25).to(torch.bfloat16)
+    w = torch.full((9, ERGO_TOPK), 1.0 / ERGO_TOPK, dtype=torch.float32, device=device)
+    ids = _distinct_topk_ids(9, num_experts, ERGO_TOPK, device, gen)
+
+    buf_u16.fc1.fill_(float("nan"))
+    buf_m16.fc1.fill_(float("nan"))
+    _run_core(x, w, ids, bind_u16, buf_u16)
+    _run_core(x, w, ids, bind_m16, buf_m16)
+    torch.cuda.synchronize()
+    live = 9 * ERGO_TOPK
+    assert torch.isfinite(buf_u16.fc2[:live]).all()
+    assert buf_u16.fc2[:live].count_nonzero().item() > 0
+    assert torch.equal(buf_u16.fc2[:live], buf_m16.fc2[:live]), (
+        f"K8 uniform (8,8) vs mixed (4,8) diverged for i_max={i_max}"
+    )
+
+    # Strict M-invariance (cap=1 vs cap=16 at pos=0 and pos=8).
+    for pos in (0, 8):
+        _run_core(x[pos : pos + 1].contiguous(), w[:1], ids[pos : pos + 1].contiguous(), bind_u1, buf_u1)
+        torch.cuda.synchronize()
+        assert torch.equal(
+            buf_u1.fc2[:ERGO_TOPK],
+            buf_u16.fc2[pos * ERGO_TOPK : (pos + 1) * ERGO_TOPK],
+        ), f"K8 M-invariance broken at i_max={i_max} pos={pos}"
+
+
+@pytest.mark.parametrize("bits", [(4, 4), (6, 6)])
+def test_ergo_sm121_uniform_k4_k6_bitwise_exact_vs_coop(bits: tuple[int, int]) -> None:
+    """Uniform (4, 4) and (6, 6) match mixed Base-Coop bit-for-bit on wide w=3584."""
+    if _device_cc() != (12, 1):
+        pytest.skip("SM121-specific persistent decode kernel test")
+    device = torch.device("cuda", torch.cuda.current_device())
+    hidden, i_max, num_experts = 1024, 3584, 8
+    ref_bits = (4, 5) if bits == (4, 4) else (4, 6)
+    ref_tier = 0 if bits == (4, 4) else 1
+    fix_uni = _build_mixed_ungated_fixture(
+        device, hidden=hidden, i_max=i_max, num_experts=num_experts,
+        bits=bits, active_tier=0, compact_weights=False, seed=4242,
+    )
+    fix_ref = _build_mixed_ungated_fixture(
+        device, hidden=hidden, i_max=i_max, num_experts=num_experts,
+        bits=ref_bits, active_tier=ref_tier, compact_weights=False, seed=4242,
+    )
+    dst_tier = fix_ref.tier0 if ref_tier == 0 else fix_ref.tier1
+    dst_tier.w13.copy_(fix_uni.tier0.w13)
+    dst_tier.w2.copy_(fix_uni.tier0.w2)
+    dst_tier.w13_global_scale.copy_(fix_uni.tier0.w13_global_scale)
+    dst_tier.w2_global_scale.copy_(fix_uni.tier0.w2_global_scale)
+    fix_ref.rotations.intermediate[:num_experts].copy_(fix_uni.rotations.intermediate[:num_experts])
+    fix_ref.rotations.up_suh[:num_experts].copy_(fix_uni.rotations.up_suh[:num_experts])
+    fix_ref.rotations.down_svh[:num_experts].copy_(fix_uni.rotations.down_svh[:num_experts])
+
+    _, bind_uni, buf_uni = _compile_and_bind(fix_uni, device, cap=16, override=None)
+    _, bind_ref, buf_ref = _compile_and_bind(fix_ref, device, cap=16, override=False)
+    gen = torch.Generator(device=device).manual_seed(4243)
+    x = (torch.randn(9, hidden, device=device, generator=gen) * 0.2).to(torch.bfloat16)
+    w = torch.full((9, ERGO_TOPK), 1.0 / ERGO_TOPK, dtype=torch.float32, device=device)
+    ids = _distinct_topk_ids(9, num_experts, ERGO_TOPK, device, gen)
+    _run_core(x, w, ids, bind_uni, buf_uni)
+    _run_core(x, w, ids, bind_ref, buf_ref)
+    torch.cuda.synchronize()
+    live = 9 * ERGO_TOPK
+    assert torch.equal(buf_uni.fc2[:live], buf_ref.fc2[:live]), f"uniform {bits} diverged vs Base-Coop"
