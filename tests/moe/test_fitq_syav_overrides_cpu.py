@@ -10,7 +10,7 @@ pytest.importorskip("cutlass")
 
 from b12x._lib.aot_target import target_for  # noqa: E402
 from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mixed  # noqa: E402
-from b12x.moe._shared.kernels.w4a16 import mixed_trellis_syav_decode as decode  # noqa: E402
+from b12x.moe._shared.kernels.w4a16 import mixed_trellis_syav_decode_sm120 as decode  # noqa: E402
 from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots  # noqa: E402
 from b12x.moe._shared.kernels.w4a16.k4_mul1_policy import k4_mul1_policy_override  # noqa: E402
 
@@ -69,8 +69,8 @@ def test_syav_zp_policy(plan):
     assert default.ws_syav_prod_zp and not consumer.ws_syav_prod_zp
     assert default.__cache_key__ != consumer.__cache_key__
     assert plan().__cache_key__ == default.__cache_key__
-    # SM121 has no SM120-specific policy. Its original block-size rule still applies.
-    assert plan(arch=121).ws_syav_prod_zp
+    # SM121 uses its own zero-SMEM / consumer-ZP path and never enables SM120 prod_zp by default.
+    assert not plan(arch=121).ws_syav_prod_zp
     assert not plan(rows=256, block=32, arch=121).ws_syav_prod_zp
 
 

@@ -109,7 +109,7 @@ def split_arm(name):
 def _compile_arm(kernel, **kwargs):
     if kernel == "a8":
         # SM120 SyAv otherwise switches to dynamic claims at 512 rows.
-        from b12x.moe._shared.kernels.w4a16.fitq_ws_a8_syav import sm120_syav_a8_override
+        from b12x.moe._shared.kernels.w4a16.fitq_ws_a8_syav_sm120 import sm120_syav_a8_override
 
         with sm120_syav_a8_override({"dynamic_tiles": False}):
             return compile_mixed_trellis(**kwargs, **KERNELS[kernel])
