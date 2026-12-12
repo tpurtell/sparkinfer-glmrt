@@ -277,8 +277,6 @@ class InklingGqaAttention(MimoGqaAttention):
         """Why this geometry has no ``live_rows_ptr`` route (``None`` when it has one)."""
         if self.tokens != 1:
             return "Inkling attention live_rows is decode only (tokens == 1)"
-        if self.use_verify_i8:
-            return "the Inkling i8 verify kernel has no live_rows route"
         return None
 
     @cute.jit
@@ -298,11 +296,20 @@ class InklingGqaAttention(MimoGqaAttention):
                 grid_splits = cutlass.select_(splits < cap_s, splits, cap_s)
         if const_expr(self.use_verify_i8):
             if (tiles > Int32(0)) & (rows > Int32(0)) & (splits > Int32(0)):
-                k = self.verify_i8_kernel(
-                    q, cache, kv_step, positions, page_table, table_indices, tile_rows, ring_slots,
-                    seq_first, rel, sinks, out, partial_out, partial_lse, rows, table_stride, tiles, splits,
-                )
-                k.launch(grid=(tiles, self.kv_heads, grid_splits), block=(128, 1, 1), stream=stream)
+                if const_expr(live_rows_ptr is None):
+                    k = self.verify_i8_kernel(
+                        q, cache, kv_step, positions, page_table, table_indices, tile_rows, ring_slots,
+                        seq_first, rel, sinks, out, partial_out, partial_lse, rows, table_stride, tiles, splits,
+                    )
+                    k.launch(grid=(tiles, self.kv_heads, grid_splits), block=(128, 1, 1), stream=stream)
+                else:
+                    # Decode tiles are one row each; tiles past the live rows exit in-kernel.
+                    k = self.verify_i8_kernel(
+                        q, cache, kv_step, positions, page_table, table_indices, tile_rows, ring_slots,
+                        seq_first, rel, sinks, out, partial_out, partial_lse, rows, table_stride, tiles, splits,
+                        live_rows_ptr,
+                    )
+                    k.launch(grid=(tiles, self.kv_heads, grid_splits), block=(128, 1, 1), stream=stream)
         else:
             q_layout, k_layout, v_layout, p_layout = self._layouts()
             if const_expr(self.pipe_kv):
@@ -1703,8 +1710,12 @@ class InklingGqaAttention(MimoGqaAttention):
         table_stride: Int32,
         tiles: Int32,
         splits: Int32,
+        live_rows_ptr: cute.Pointer | None = None,
     ):
-        """Fused Inkling 2 i8 decode/verify kernel with per-row splits and M-burst coalescing."""
+        """Fused Inkling 2 i8 decode/verify kernel with per-row splits and M-burst coalescing.
+
+        ``live_rows_ptr`` (decode only, one row per tile): tiles at or past the live row count
+        exit before any load, and M-burst coalescing never scans past the live tiles."""
         block, kv_head_idx, split_idx = cute.arch.block_idx()
         thread = Int32(cute.arch.thread_idx()[0])
         kv_head = Int32(kv_head_idx)
@@ -1732,6 +1743,9 @@ class InklingGqaAttention(MimoGqaAttention):
         pt_t = cute.make_tensor(page_table, cute.make_layout((Int64(1) << Int64(50),)))
 
         row0 = Int64(tile_t[Int64(block)])
+        if const_expr(live_rows_ptr is not None):
+            if Int64(block) >= Int64(load_live_rows(rows, live_rows_ptr)):
+                exit_thread()
         p_self = Int64(-1)
         if row0 < Int64(rows):
             p_self = Int64(pos_t[row0])
@@ -1788,6 +1802,9 @@ class InklingGqaAttention(MimoGqaAttention):
                         )
                     )
                     rem_tiles = Int64(tiles) - Int64(block)
+                    if const_expr(live_rows_ptr is not None):
+                        rem_live = Int64(load_live_rows(rows, live_rows_ptr)) - Int64(block)
+                        rem_tiles = cutlass.select_(rem_live < rem_tiles, rem_live, rem_tiles)
                     max_cand = Int32(cutlass.select_(rem_chunk < rem_tiles, rem_chunk, rem_tiles))
                     if p_self < Int64(0):
                         max_cand = Int32(1)

@@ -396,6 +396,10 @@ class _LocalAttentionLive:
                             live_rows_ptr, rows, tiles, stream)
 
 
+#: KV formats with a ``live_rows`` decode route (bitwise against the exact program).
+LIVE_KV_FORMATS = ("bf16", "fp8", "i8", "i8:i4", "i4")
+
+
 def compile_inkling2_attention_aot(g: Inkling2Geometry = INKLING2_SMALL, *, kind: str, route: str, max_rows: int,
                                    max_splits: int = DEFAULT_MAX_SPLITS, split_chunk: int = DEFAULT_SPLIT_CHUNK,
                                    kv_format: str = "bf16", live_rows: bool = False):
@@ -403,12 +407,18 @@ def compile_inkling2_attention_aot(g: Inkling2Geometry = INKLING2_SMALL, *, kind
 
     ``live_rows`` (decode only) appends ``live_rows_ptr`` after ``scratch``: attention tiles,
     split merges and the local ring commit past the live rows exit, and the ring commit
-    ends each sequence at its last live row.
+    ends each sequence at its last live row. Its formats are an explicit list, independent of
+    the kernel specialization a geometry selects: BF16, FP8 and the K1 integer records
+    (``i8``, ``i8:i4``, ``i4``; the global ``i8:i8`` verify kernel included). BMS pages and any
+    other format fail closed.
     """
     if not isinstance(live_rows, bool):
         raise ValueError(f"live_rows must be a bool, got {live_rows!r}")
     if live_rows and route != "decode":
         raise ValueError("Inkling attention live_rows is decode only")
+    if live_rows and kv_format not in LIVE_KV_FORMATS:
+        raise ValueError(f"Inkling attention live_rows has no route for kv_format {kv_format!r} "
+                         f"(supported: {', '.join(LIVE_KV_FORMATS)})")
     max_rows = _check(kind, route, max_rows)
     if kv_format in ("i4mr", "i8:i4mr"):
         raise ValueError(

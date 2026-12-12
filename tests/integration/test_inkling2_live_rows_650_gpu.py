@@ -265,6 +265,7 @@ def test_inkling2_fir_strided_and_replay_live(device, width, dynamic):
 
 def _attention_inputs(g, kind, kv_format, rows, bucket, context, device, gen):
     """Decode rows over two sequences at long contexts; padded rows carry poison operands."""
+    from b12x.attention._shared.gqa_int_cache import integer_record_layout
     from b12x.integration.cuteafd.inkling2_attention import record_bytes
 
     extent = g.extent(kind)
@@ -283,22 +284,36 @@ def _attention_inputs(g, kind, kv_format, rows, bucket, context, device, gen):
     first_t = torch.tensor(first + list(range(rows, bucket)), dtype=torch.int32, device=device)
     tiles = torch.arange(bucket, dtype=torch.int32, device=device)
     width = record_bytes(g, kv_format)
+
+    def records(n):
+        """``n`` cache records: random payload, small finite descales (FP32 tail or K1 FP16 group scales)."""
+        if kv_format == "bf16":
+            return (torch.randn((n, g.record_elems), generator=gen, device=device)).bfloat16()
+        out = torch.randint(0, 120, (n, width), generator=gen, device=device, dtype=torch.uint8)
+        if kv_format == "fp8":
+            out[:, g.record_elems:] = torch.full((n, (width - g.record_elems) // 4), 0.01,
+                                                 device=device).view(torch.uint8)
+            return out
+        lay = integer_record_layout(g.kv_heads, g.head_dim, g.head_dim, kv_format)
+        for offset, groups in ((lay.k_scales_offset, lay.k_groups_per_head),
+                               (lay.v_scales_offset, lay.v_groups_per_head)):
+            scales = torch.full((n, g.kv_heads * groups), 0.01, dtype=torch.float16, device=device)
+            out[:, offset:offset + 2 * g.kv_heads * groups] = scales.view(torch.uint8)
+        return out
+
     if kind == "global":
         pages_per = -(-(context + 64) // g.page_rows)
         page_table = torch.stack([torch.randperm(2 * pages_per, device=device)[:pages_per] for _ in range(2)]).int()
-        cache = (torch.randn((2 * pages_per * g.page_rows, g.record_elems), generator=gen, device=device)).bfloat16()
-        if kv_format != "bf16":
-            cache = torch.randint(0, 120, (2 * pages_per * g.page_rows, width), generator=gen, device=device,
-                                  dtype=torch.uint8)
-            # The FP32 K/V descales live in the record tail; keep them small and finite.
-            tail = torch.full((cache.shape[0], (width - g.record_elems) // 4), 0.01, device=device)
-            cache[:, g.record_elems:] = tail.view(torch.uint8)
+        cache = records(2 * pages_per * g.page_rows)
         indices = torch.tensor(seq + [0] * (bucket - rows), dtype=torch.int32, device=device)
         return dict(q=q, cache=cache, positions=positions, page_table=page_table, indices=indices, first=first_t,
                     tiles=tiles, rel=rel, sinks=sinks), (pages_per,)
-    ring = (torch.randn((2 * g.ring_rows, g.record_elems), generator=gen, device=device)).bfloat16()
-    kv_step = (torch.randn((bucket, g.record_elems), generator=gen, device=device)).bfloat16()
-    kv_step[rows:] = float("nan")
+    ring = records(2 * g.ring_rows)
+    kv_step = records(bucket)
+    if kv_format == "bf16":
+        kv_step[rows:] = float("nan")
+    else:
+        kv_step[rows:] = 0xFF  # an integer record a padded commit would visibly corrupt the ring with
     ring_slots = torch.tensor([s * g.ring_rows + positions[r].item() % g.ring_rows for r, s in enumerate(seq)]
                               + [-1] * (bucket - rows), dtype=torch.int64, device=device)
     return dict(q=q, kv_step=kv_step, ring=ring, positions=positions, ring_slots=ring_slots, first=first_t,
@@ -306,7 +321,8 @@ def _attention_inputs(g, kind, kv_format, rows, bucket, context, device, gen):
 
 
 @pytest.mark.parametrize("geometry", ["small", "small_tp2", "mini"])
-@pytest.mark.parametrize("kind,kv_format", [("local", "bf16"), ("global", "bf16"), ("global", "fp8")])
+@pytest.mark.parametrize("kind,kv_format", [("local", "bf16"), ("local", "i8"), ("global", "bf16"), ("global", "fp8"),
+                                            ("global", "i8"), ("global", "i8:i4"), ("global", "i4")])
 def test_inkling2_decode_attention_live(device, geometry, kind, kv_format):
     from b12x.integration.cuteafd import INKLING2_MINI, INKLING2_SMALL
     from b12x.integration.cuteafd.inkling2_attention import attention_scratch_bytes, compile_inkling2_attention_aot

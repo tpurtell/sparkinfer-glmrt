@@ -9,7 +9,8 @@ that gain a ``live_rows_ptr`` twin:
 - ``inkling2_residual``: attention-residual mix
 - ``inkling2_convolution_strided`` / ``inkling2_convolution_replay``: the FIR short conv,
   whose history commit ends the last sequence at the last live row
-- ``inkling2_attention``: decode attention (tile exit, split merge, local ring commit)
+- ``inkling2_attention``: decode attention (tile exit, split merge, local ring commit) for BF16,
+  FP8 and K1 integer records (the i8:i8 global verify kernel included)
 
 A twin keeps the exact program's operands plus a trailing ``live_rows_ptr``, its scalars and
 its geometry plus ``live_rows: true``; ``live_rows=False`` keeps every exact program
@@ -102,13 +103,14 @@ def build_cases(include_live: bool):
             cases.append((f"conv_{tag}_replay_m{rows}", lambda live, w=width, h=heads, d=dynamic, r=rows:
                           compile_inkling2_convolution_replay_aot(width=w, heads=h, dynamic=d, max_rows=r, **kw(live))))
     for gname, g in (("small", INKLING2_SMALL), ("small_tp2", SMALL_TP2), ("mini", INKLING2_MINI)):
-        for kind, kv_format in (("local", "bf16"), ("global", "bf16"), ("global", "fp8")):
+        for kind, kv_format in (("local", "bf16"), ("local", "i8"), ("global", "bf16"), ("global", "fp8"),
+                                ("global", "i8"), ("global", "i8:i4"), ("global", "i4")):
             for rows in (64, 128):
-                cases.append((f"attn_{gname}_{kind}_{kv_format}_m{rows}", lambda live, g=g, k=kind, f=kv_format, r=rows:
+                cases.append((f"attn_{gname}_{kind}_{kv_format.replace(':', '_')}_m{rows}", lambda live, g=g, k=kind, f=kv_format, r=rows:
                               compile_inkling2_attention_aot(g, kind=k, route="decode", max_rows=r, kv_format=f, **kw(live))))
     for heads in (8, 4):
-        for kv_format in ("bf16", "fp8"):
-            cases.append((f"kv_pack_{kv_format}_h{heads}_f32", lambda live, h=heads, f=kv_format:
+        for kv_format in ("bf16", "fp8", "i8", "i8:i4", "i4"):
+            cases.append((f"kv_pack_{kv_format.replace(':', '_')}_h{heads}_f32", lambda live, h=heads, f=kv_format:
                           compile_inkling2_kv_pack_aot(heads=h, input_dtype=f32, kv_format=f, **kw(live))))
     return cases
 """
@@ -218,7 +220,8 @@ with exportable_compilation():
               f"LOCAL={{max(r[3] for r in b)}}->{{max(r[3] for r in l)}}")
 for desc, fn in (
     ("prefill attention", lambda: compile_inkling2_attention_aot(kind="global", route="prefill", max_rows=4096, live_rows=True)),
-    ("i8 verify attention", lambda: compile_inkling2_attention_aot(kind="global", route="decode", max_rows=64, kv_format="i8", live_rows=True)),
+    ("BMS attention", lambda: compile_inkling2_attention_aot(kind="global", route="decode", max_rows=64, kv_format="i4m", live_rows=True)),
+    ("BMS attention", lambda: compile_inkling2_attention_aot(kind="global", route="decode", max_rows=64, kv_format="i8:i4m", live_rows=True)),
 ):
     try:
         fn()
