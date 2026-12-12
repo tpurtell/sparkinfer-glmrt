@@ -429,11 +429,12 @@ _BASE = dict(size_m=64, hidden_size=512, intermediate_size=256, tier0_num_expert
     {"compact_weights": True},
     {"paired_boundary": "last"},
     {"warp_specialized": False, "activations": "a8"},
-    {"warp_specialized": True, "row_addresses": True},
+    {"warp_specialized": False, "row_addresses": True},
+    {"warp_specialized": True, "row_addresses": True, "activations": "a8", "a8_schedule": "retrofit"},
     {"warp_specialized": True, "input_format": "e4m3_k32"},
 ])
 def test_fitq_refuses_unsupported_mixed_variants(option):
-    with pytest.raises(ValueError, match="fitq|warp-specialized"):
+    with pytest.raises(ValueError, match="fitq|warp-specialized|fused FITQ"):
         compile_mixed_trellis(**{**_BASE, **option})
 
 
@@ -1738,3 +1739,93 @@ def test_fitq_ws_a16_arrive_finalize_partial_routes(monkeypatch, budget_nt, bits
             activation="silu", swiglu_limit=None, output_dtype=torch.bfloat16, tile_k=tile[0])
         assert_bitwise_equal(
             actual, expected, f"ws a16 arrive {bits} fc2+16B rows={rows} budget={budget_nt}")
+
+
+@pytest.mark.parametrize("mode,reply", [("a16", "bf16"), ("shared", "bf16"), ("tile", "fp32"),
+                                        ("route", "bf16"), ("broadcast", "bf16")])
+def test_fitq_segments_boundary_and_replay(mode, reply):
+    """A merged launch must reproduce two independent members, including high pool offsets."""
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import make_mixed_trellis_segment_buffers
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    hidden, tile, capacity = 256, (64, 128, 64, 128), 256
+    tiers, mapping, descriptor, rotations, gate, up, down = _fixture(
+        hidden, hidden, tile, "silu", device, seed=623_000)
+    broadcast = mode in ("shared", "broadcast")
+    if broadcast:
+        g = rotations.gate_suh[:1]
+        rotations = replace(rotations, gate_suh=g, up_suh=g if mode == "shared" else rotations.up_suh[:1])
+    args = dict(_BASE, size_m=capacity, hidden_size=hidden, max_m_blocks=16, sms=props.multi_processor_count,
+                max_shared_mem=props.shared_memory_per_block_optin, full_rotation_output_dtype=reply,
+                rotation_input_dtype="bf16", warp_specialized=True, ws_dynamic_tiles=True,
+                activations="a16" if mode == "a16" else "a8", ws_prerotate=mode in ("route", "shared", "broadcast"),
+                broadcast_suh=broadcast, ws_shared_fc1_rotation=mode == "shared")
+    plain, merged = [compile_mixed_trellis(**args, row_addresses=seg) for seg in (False, True)]
+    assert plain.compiled is not merged.compiled
+    bound, segmented = [
+        bind_mixed_trellis(*tiers, mapping, descriptor, rotations, launch, gate_experts=(2, 2), up_experts=(2, 2))
+        for launch in (plain, merged)]
+    flat = make_mixed_trellis_buffers(plain, device=device, sms=args["sms"])
+    dtype = torch.bfloat16 if reply == "bf16" else torch.float32
+    # Place the second input and first reply more than 2 GiB from their peers.
+    span = (1 << 31) + 4096
+    pool = torch.empty(span + (capacity + 2) * hidden * 8, dtype=torch.uint8, device=device)
+    rng = torch.Generator(device=device).manual_seed(623)
+    for m, split in ((79, 15), (capacity, 127)):
+        buf = make_mixed_trellis_segment_buffers(merged, rows=m, device=device, sms=args["sms"])
+        sources, replies = [], []
+        for start, count in ((0, split), (span, m - split)):
+            src = pool[start:start + count * hidden * 2].view(torch.bfloat16).view(count, hidden)
+            sources.append(src)
+        for start, count in ((span, split), (0, m - split)):
+            offset = start + capacity * hidden * 2
+            replies.append(pool[offset:offset + (count + 2) * hidden * dtype.itemsize].view(dtype).view(-1, hidden))
+        def addresses(members):
+            return torch.cat([t.data_ptr() + torch.arange(len(t), device=device) * t.stride(0) * t.element_size()
+                              for t in members])
+        tables = addresses(sources)
+        buf.output.copy_(addresses([t[1:-1] for t in replies]))
+        ids = torch.rand((m, 4), generator=rng, device=device).topk(2).indices.int()
+        wts = torch.randn((m, 2), generator=rng, device=device).softmax(-1)
+        for src in sources:
+            src.normal_(std=0.05, generator=rng)
+        run_bound_mixed_trellis(tables, wts, ids, segmented, buf)
+        graph = torch.cuda.CUDAGraph()
+        with kernel_resolution_guard("FITQ segment capture"), torch.cuda.graph(graph):
+            run_bound_mixed_trellis(tables, wts, ids, segmented, buf)
+        for reverse in (False, True):
+            for src, dst in zip(sources, replies):
+                src.normal_(std=0.05, generator=rng)
+                dst.fill_(17)
+            if reverse:
+                tables.copy_(tables.flip(0))
+                buf.output.copy_(buf.output.flip(0))
+                ids.copy_(ids.flip(0))
+            x = torch.cat(sources)
+            if reverse:
+                x = x.flip(0)
+            parts = (slice(None, m - split), slice(m - split, None)) if reverse else (
+                slice(None, split), slice(split, None))
+            expected = torch.cat([run_bound_mixed_trellis(x[s], wts[s], ids[s], bound, flat).clone()
+                                  for s in parts])
+            if mode == "a16":
+                oracle = reference_fitq_routed_moe(x, ids, wts, gate, up, down, rotations, activation="silu",
+                                                    swiglu_limit=None, output_dtype=dtype, tile_k=tile[0])
+                assert_bitwise_equal(expected, oracle)
+            before = torch.cuda.memory_stats()["allocated_bytes.all.allocated"]
+            with kernel_resolution_guard("FITQ segment replay"):
+                graph.replay()
+                torch.cuda.synchronize()
+            assert torch.cuda.memory_stats()["allocated_bytes.all.allocated"] == before
+            actual = torch.cat([t[1:-1] for t in replies])
+            assert_bitwise_equal(actual.flip(0) if reverse else actual, expected, mode)
+            for t in replies:
+                assert (t[[0, -1]] == 17).all()
+        ids.fill_(-1)
+        graph.replay()
+        for t in replies:
+            assert not torch.count_nonzero(t[1:-1])
+        torch.cuda.synchronize()
+        graph.reset()
