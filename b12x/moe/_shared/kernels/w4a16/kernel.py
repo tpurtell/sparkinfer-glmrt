@@ -118,6 +118,7 @@ from b12x.moe._shared.trellis_codebooks import (
     MUL1,
     SQG_E4M3,
     SQG_FP16,
+    trellis_tile_u32,
     validate_codebook_bits,
 )
 from b12x.gemm.trellis_linear._fitq import (
@@ -1119,7 +1120,9 @@ class W4A16GemmKernel:
             source_n_rotation = 0
         if weight_layout == "trellis_t256":
             _check_trellis256_codebook(trellis_codebook, mixed_fitq_row_scales)
-            if trellis_bits not in _TRELLIS256_BITS:
+            # FITQ width keys (code ids, e.g. t2p5 = 25) are checked against
+            # the FITQ codes by validate_codebook_bits.
+            if trellis_bits not in _TRELLIS256_BITS and trellis_codebook != FITQ:
                 raise ValueError(
                     "trellis_t256 bits must be one of "
                     f"{_TRELLIS256_BITS}, got {trellis_bits}"
@@ -1269,6 +1272,9 @@ class W4A16GemmKernel:
         self.fc1_is_gated = bool(fc1_is_gated)
         self.weight_layout = weight_layout
         self.trellis_bits = trellis_bits
+        # u32 words per 16x16 tile: 8 * bits, or the FITQ code's stream words
+        # (t2p5, width key 25: 20). Every B tile size and address uses this.
+        self.trellis_tile_u32 = trellis_tile_u32(trellis_bits)
         self.trellis_codebook = trellis_codebook
         self.trellis_pair_kind = trellis_pair_kind
         self.trellis_rate_axis = trellis_rate_axis
@@ -1286,7 +1292,7 @@ class W4A16GemmKernel:
         self.fitq_output_unit = (
             struct.unpack("<f", struct.pack("<I", FITQ_OUTPUT_UNIT_BITS[FITQ_CODES[self.trellis_bits]]))[0]
             if self.fitq else None)
-        # FITQ SyAv (t2/t3): fragments q - 128 plus the per-row zero point
+        # FITQ SyAv (t2/t2p5/t3): fragments q - 128 plus the per-row zero point
         # (128 - centre) * sum_k x, accumulated by one extra MMA per K16 into
         # _SYAV_ZP_SLOTS trailing accumulator slots and folded in before the
         # cross-warp reduction (see _syav_fold_zero_point).
@@ -1464,7 +1470,7 @@ class W4A16GemmKernel:
             scale_format=scale_format,
             weight_layout=weight_layout,
             weight_bits=(
-                max(4, self.trellis_bits) if self.weight_layout_trellis256 else 4
+                max(4, -(-self.trellis_tile_u32 // 8)) if self.weight_layout_trellis256 else 4
             ),
         )
 
@@ -1494,11 +1500,11 @@ class W4A16GemmKernel:
                 "fused input rotation requires packed whole-tile token-major dual-A "
                 "Trellis FC1 with 64-wide K tiles, H128-aligned K and 16+ row blocks"
             )
-        # Native t256 uses 4*bits bytes per 32 codes;
-        # packed/modelopt use 16 bytes for the same logical unit.
+        # Native t256 uses 4*bits bytes per 32 codes (an eighth of a tile:
+        # 10 for t2p5); packed/modelopt use 16 bytes for the same logical unit.
         self.b_unit_bytes = 16
         if self.weight_layout_trellis256:
-            self.b_unit_bytes = 4 * self.trellis_bits
+            self.b_unit_bytes = self.trellis_tile_u32 // 2
             if self.weight_layout_trellis256_pair:
                 if self.trellis_rate_axis == "k":
                     self.b_unit_bytes = 16
@@ -1546,7 +1552,7 @@ class W4A16GemmKernel:
         self.l2_prefetch_k_tiles = min(self.l2_prefetch_k_tiles, self.k_tiles)
         # One bulk prefetch per K16 row of the tile: its cta_n_blocks Trellis
         # tiles are contiguous in both the projection-major and packed layouts.
-        self.l2_prefetch_row_bytes = self.cta_n_blocks * 32 * self.trellis_bits
+        self.l2_prefetch_row_bytes = self.cta_n_blocks * 4 * self.trellis_tile_u32
         # Lane 0 of each warp issues the rows in turn (unrolled): bound it.
         if self.l2_prefetch_k_tiles * self.cta_k_blocks > self.cta_threads:
             raise ValueError("L2 prefetch rows exceed 32 per warp")
@@ -2176,7 +2182,7 @@ class W4A16GemmKernel:
         route indices. Only cache state changes, never the computed values."""
         rows = self.l2_prefetch_k_tiles * self.cta_k_blocks
         warps = self.cta_threads // 32
-        t256_tile_u32 = 8 * self.trellis_bits
+        t256_tile_u32 = self.trellis_tile_u32
         t256_n16 = self.size_n // 16
         # Lane 0 of every warp takes rows warp, warp + warps, ...: a bulk
         # prefetch takes a uniform address, so one active lane per warp keeps
@@ -5031,7 +5037,7 @@ class W4A16GemmKernel:
         b_region = (
             smem_base + Int32(self.sh_b_off * 16) + pipe * Int32(self.b_sh_stage_bytes)
         )
-        tile_u32 = 8 * self.trellis_bits
+        tile_u32 = self.trellis_tile_u32
         base_u32 = (kt_local * Int32(self.cta_n_blocks) + Int32(4) * w_n) * Int32(
             tile_u32
         )
@@ -5617,11 +5623,11 @@ class W4A16GemmKernel:
                             (t256_in_kt < actual_chunks).to(Int32),
                         )
             else:
-                t256_tile_u32 = 8 * self.trellis_bits
+                t256_tile_u32 = self.trellis_tile_u32
                 t256_expert_u32 = (
                     (self.size_k // 16) * t256_n16 * t256_tile_u32
                 )
-                t256_chunks_per_kt = self.cta_n_blocks * (2 * self.trellis_bits)
+                t256_chunks_per_kt = self.cta_n_blocks * (t256_tile_u32 // 4)
                 t256_total_chunks = self.cta_k_blocks * t256_chunks_per_kt
                 if cutlass.const_expr(self.l2_evict_first_b):
                     b_l2_policy = create_l2_evict_first_policy()
@@ -7146,6 +7152,7 @@ class W4A16FusedMoeKernel:
         self.swiglu_beta = float(swiglu_beta)
         self.weight_layout = weight_layout
         self.trellis_bits = int(trellis_bits)
+        self.trellis_tile_u32 = trellis_tile_u32(self.trellis_bits)
         self.trellis_codebook = str(trellis_codebook).lower()
         if self.weight_layout == "trellis_t256":
             _check_trellis256_codebook(self.trellis_codebook, mixed_fitq_row_scales)

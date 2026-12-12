@@ -8,6 +8,8 @@ from dataclasses import dataclass, replace
 import torch
 
 from b12x.moe._shared.trellis_codebooks import (
+    FITQ,
+    FITQ_T2P5_BITS,
     MCG,
     MCG_MULTIPLIER,
     MUL1,
@@ -15,6 +17,7 @@ from b12x.moe._shared.trellis_codebooks import (
     SQG_E4M3,
     SQG_FP16,
     normalize_codebook,
+    trellis_tile_u32,
     validate_codebook_bits,
 )
 
@@ -1596,8 +1599,13 @@ def _trellis256_random_native_tensor(
     return raw.to(torch.int32).contiguous()
 
 
-def _trellis256_bits_from_native_tensor(tensor: torch.Tensor, *, name: str) -> int:
-    """Recover the trellis bitrate from the native tile's final dimension."""
+def _trellis256_bits_from_native_tensor(
+    tensor: torch.Tensor, *, name: str, fitq: bool = False
+) -> int:
+    """Recover the trellis bitrate from the native tile's final dimension.
+
+    A FITQ tile of 40 int16 (20 int32) words is the 2.5 bpw ``fitq_t2p5``,
+    width key :data:`FITQ_T2P5_BITS`."""
     if tensor.ndim < 1:
         raise ValueError(f"trellis_t256 {name} must have at least one dimension")
     words_per_bit = 16 if tensor.dtype == torch.int16 else 8
@@ -1607,6 +1615,8 @@ def _trellis256_bits_from_native_tensor(tensor: torch.Tensor, *, name: str) -> i
             f"got {tensor.dtype}"
         )
     last = int(tensor.shape[-1])
+    if fitq and last * 8 == words_per_bit * trellis_tile_u32(FITQ_T2P5_BITS):
+        return FITQ_T2P5_BITS
     if last % words_per_bit != 0:
         raise ValueError(
             f"trellis_t256 {name} final dimension {last} is not a native "
@@ -1630,8 +1640,9 @@ def _trellis256_flat_native_view(
     device: torch.device,
 ) -> torch.Tensor:
     trellis_bits = int(trellis_bits)
-    expected_i16_shape = (*expected_prefix_shape, 16 * trellis_bits)
-    expected_i32_shape = (*expected_prefix_shape, 8 * trellis_bits)
+    tile_u32 = trellis_tile_u32(trellis_bits)
+    expected_i16_shape = (*expected_prefix_shape, 2 * tile_u32)
+    expected_i32_shape = (*expected_prefix_shape, tile_u32)
     if tensor.device != device:
         raise ValueError(
             f"trellis_t256 {name} must be on {device}, got {tensor.device}"
@@ -1642,8 +1653,8 @@ def _trellis256_flat_native_view(
         expected_shape = expected_i32_shape
     else:
         raise TypeError(
-            f"trellis_t256 {name} must be native int16 tiles ({16 * trellis_bits} words) "
-            f"or the identical int32 view ({8 * trellis_bits} words), got {tensor.dtype}"
+            f"trellis_t256 {name} must be native int16 tiles ({2 * tile_u32} words) "
+            f"or the identical int32 view ({tile_u32} words), got {tensor.dtype}"
         )
     if tuple(tensor.shape) != expected_shape:
         raise ValueError(
@@ -1708,14 +1719,14 @@ def prepare_trellis256_moe_weights(
     fc2_tile_n = int(fc2_tile_n)
     if params_dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("trellis_t256 W4A16 weights require fp16 or bf16 activations")
+    # ``codebook="fitq"`` wraps MC-FITQ routed-expert tiles (no checkpoint
+    # marker); their width keys are FITQ code ids (t2p5 = 25).
+    fitq = isinstance(codebook, str) and codebook.strip().lower() == FITQ
+    if fitq and (mcg is not None or mul1 is not None):
+        raise ValueError("fitq trellis tiles take no mcg=/mul1= marker")
+    native_bits = (2, 3, 4, 5, 6) + ((FITQ_T2P5_BITS,) if fitq else ())
     requested_trellis_bits = None if trellis_bits is None else int(trellis_bits)
-    if requested_trellis_bits is not None and requested_trellis_bits not in (
-        2,
-        3,
-        4,
-        5,
-        6,
-    ):
+    if requested_trellis_bits is not None and requested_trellis_bits not in native_bits:
         raise ValueError(
             "trellis_t256 bits must be one of 2, 3, 4, 5, or 6, "
             f"got {requested_trellis_bits}"
@@ -1774,7 +1785,7 @@ def prepare_trellis256_moe_weights(
             "trellis_t256 has no FC2 logical-tail path: "
             f"FC2_N={hidden_size} must be divisible by fc2_tile_n={fc2_tile_n}"
         )
-    normalized_codebook = resolve_exl3_checkpoint_codebook(
+    normalized_codebook = FITQ if fitq else resolve_exl3_checkpoint_codebook(
         mcg=mcg,
         mul1=mul1,
         codebook=codebook,
@@ -1811,20 +1822,20 @@ def prepare_trellis256_moe_weights(
                 num_experts,
                 hidden_size // 16,
                 intermediate_size // 16,
-                8 * resolved_trellis_bits,
+                trellis_tile_u32(resolved_trellis_bits),
             )
         else:
             w13_i32_shape = (
                 num_experts,
                 hidden_size // 16,
                 w13_rows // 16,
-                8 * resolved_trellis_bits,
+                trellis_tile_u32(resolved_trellis_bits),
             )
         w2_i32_shape = (
             num_experts,
             intermediate_size // 16,
             hidden_size // 16,
-            8 * resolved_trellis_bits,
+            trellis_tile_u32(resolved_trellis_bits),
         )
         packed_w13 = _trellis256_random_native_tensor(
             w13_i32_shape, device=resolved_device, generator=generator
@@ -1834,14 +1845,14 @@ def prepare_trellis256_moe_weights(
         ).reshape(-1)
     else:
         assert w13 is not None and w2 is not None
-        w13_bits = _trellis256_bits_from_native_tensor(w13, name="w13")
-        w2_bits = _trellis256_bits_from_native_tensor(w2, name="w2")
+        w13_bits = _trellis256_bits_from_native_tensor(w13, name="w13", fitq=fitq)
+        w2_bits = _trellis256_bits_from_native_tensor(w2, name="w2", fitq=fitq)
         if w13_bits != w2_bits:
             raise ValueError(
                 f"trellis_t256 w13/w2 bitrate mismatch: {w13_bits} vs {w2_bits}"
             )
         resolved_trellis_bits = w13_bits
-        if resolved_trellis_bits not in (2, 3, 4, 5, 6):
+        if resolved_trellis_bits not in native_bits:
             raise ValueError(
                 "trellis_t256 tensors must encode 2, 3, 4, 5, or "
                 f"6 bpw, got {resolved_trellis_bits}"

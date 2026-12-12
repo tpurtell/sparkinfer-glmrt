@@ -48,10 +48,12 @@ from b12x.moe._shared.trellis_codebooks import (
     FITQ,
     FITQ_CODES,
     FITQ_SYAV_WIDTHS,
+    FITQ_T2P5_BITS,
     MCG,
     MUL1,
     normalize_codebook,
     normalize_mixed_codebook,
+    trellis_tile_u32,
     validate_codebook_bits,
 )
 
@@ -925,7 +927,7 @@ class W4A16MixedTrellisKernel:
                         tier0_gate
                         * cutlass.Int64(self.hidden_size // 16)
                         * cutlass.Int64(self.driver.fc1_cols // 16)
-                        * cutlass.Int64(8 * self.tier0.trellis_bits),
+                        * cutlass.Int64(self.tier0.trellis_tile_u32),
                     ),
                     stride=(1,),
                 ),
@@ -938,7 +940,7 @@ class W4A16MixedTrellisKernel:
                         cutlass.Int64(tier0_up_experts)
                         * cutlass.Int64(self.hidden_size // 16)
                         * cutlass.Int64(self.driver.fc1_cols // 16)
-                        * cutlass.Int64(8 * self.tier0.trellis_bits),
+                        * cutlass.Int64(self.tier0.trellis_tile_u32),
                     ),
                     stride=(1,),
                 ),
@@ -950,7 +952,7 @@ class W4A16MixedTrellisKernel:
                     tier0_fc2
                     * cutlass.Int64(self.intermediate_size // 16)
                     * cutlass.Int64(self.hidden_size // 16)
-                    * cutlass.Int64(8 * self.tier0.trellis_bits),
+                    * cutlass.Int64(self.tier0.trellis_tile_u32),
                 ),
                 stride=(1,),
             ),
@@ -963,7 +965,7 @@ class W4A16MixedTrellisKernel:
                         tier1_gate
                         * cutlass.Int64(self.hidden_size // 16)
                         * cutlass.Int64(self.driver.fc1_cols // 16)
-                        * cutlass.Int64(8 * self.tier1.trellis_bits),
+                        * cutlass.Int64(self.tier1.trellis_tile_u32),
                     ),
                     stride=(1,),
                 ),
@@ -976,7 +978,7 @@ class W4A16MixedTrellisKernel:
                         cutlass.Int64(tier1_up_experts)
                         * cutlass.Int64(self.hidden_size // 16)
                         * cutlass.Int64(self.driver.fc1_cols // 16)
-                        * cutlass.Int64(8 * self.tier1.trellis_bits),
+                        * cutlass.Int64(self.tier1.trellis_tile_u32),
                     ),
                     stride=(1,),
                 ),
@@ -988,7 +990,7 @@ class W4A16MixedTrellisKernel:
                     tier1_fc2
                     * cutlass.Int64(self.intermediate_size // 16)
                     * cutlass.Int64(self.hidden_size // 16)
-                    * cutlass.Int64(8 * self.tier1.trellis_bits),
+                    * cutlass.Int64(self.tier1.trellis_tile_u32),
                 ),
                 stride=(1,),
             ),
@@ -2204,42 +2206,42 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
             tier0_gate
             * cutlass.Int64(self.hidden_size // 16)
             * cutlass.Int64(self.driver.fc1_cols // 16)
-            * cutlass.Int64(8 * self.tier0.trellis_bits),
+            * cutlass.Int64(self.tier0.trellis_tile_u32),
         )
         t0_w2 = weight_tensor(
             t0_w2_ptr,
             tier0_fc2
             * cutlass.Int64(self.intermediate_size // 16)
             * cutlass.Int64(self.hidden_size // 16)
-            * cutlass.Int64(8 * self.tier0.trellis_bits),
+            * cutlass.Int64(self.tier0.trellis_tile_u32),
         )
         t1_w13 = weight_tensor(
             t1_w13_ptr,
             tier1_gate
             * cutlass.Int64(self.hidden_size // 16)
             * cutlass.Int64(self.driver.fc1_cols // 16)
-            * cutlass.Int64(8 * self.tier1.trellis_bits),
+            * cutlass.Int64(self.tier1.trellis_tile_u32),
         )
         t1_w2 = weight_tensor(
             t1_w2_ptr,
             tier1_fc2
             * cutlass.Int64(self.intermediate_size // 16)
             * cutlass.Int64(self.hidden_size // 16)
-            * cutlass.Int64(8 * self.tier1.trellis_bits),
+            * cutlass.Int64(self.tier1.trellis_tile_u32),
         )
         t2_w13 = weight_tensor(
             t2_w13_ptr,
             tier2_gate
             * cutlass.Int64(self.hidden_size // 16)
             * cutlass.Int64(self.driver.fc1_cols // 16)
-            * cutlass.Int64(8 * self.tier2.trellis_bits),
+            * cutlass.Int64(self.tier2.trellis_tile_u32),
         )
         t2_w2 = weight_tensor(
             t2_w2_ptr,
             tier2_fc2
             * cutlass.Int64(self.intermediate_size // 16)
             * cutlass.Int64(self.hidden_size // 16)
-            * cutlass.Int64(8 * self.tier2.trellis_bits),
+            * cutlass.Int64(self.tier2.trellis_tile_u32),
         )
 
         t0_w13_scales = weight_tensor(
@@ -2922,6 +2924,17 @@ def compile_mixed_trellis(
     # SyAv tiers decode in the cooperative and warp-specialized A16 kernels and
     # in the fused FITQ WS A8 kernel (not the A8 retrofit schedule).
     fitq_syav = trellis_codebook == FITQ and bool(FITQ_SYAV_WIDTHS.intersection(bits))
+    # t2p5 (key 25) runs the cooperative A16 kernel only, decode and prefill:
+    # the specialized SyAv decode, WS and A8 kernels are t2/t3 code.
+    if trellis_codebook == FITQ and FITQ_T2P5_BITS in bits:
+        if activations == "a8":
+            raise ValueError(
+                "fitq t2p5 (key 25) has no INT8 (A8) kernel; its prefill is A16 "
+                "on the cooperative kernel")
+        if warp_specialized:
+            raise ValueError(
+                "fitq t2p5 (key 25) runs on the cooperative mixed Trellis kernel "
+                "only (warp_specialized=False)")
     if fitq_syav and activations == "a8" and a8_schedule == "retrofit":
         raise ValueError(
             "fitq SyAv (K2 t2 / K3 t3) INT8 prefill runs on the fused FITQ WS A8 "
@@ -4664,8 +4677,9 @@ def _validate_mixed_trellis_tier_storage(
     # which is the tensor that actually carries the data, then require the
     # global-scale vector to agree. Deriving it from the scale vector instead
     # would report a malformed scale as a confusing W2 extent error.
+    tile_u32 = trellis_tile_u32(bits)
     w2_expert_stride = (
-        (int(intermediate_size) // 16) * (int(hidden_size) // 16) * (8 * bits)
+        (int(intermediate_size) // 16) * (int(hidden_size) // 16) * tile_u32
     )
     w2_elements = int(tier.w2.numel())
     # The FC2 expert count is independent of the FC1 gate/up slot counts.
@@ -4703,7 +4717,7 @@ def _validate_mixed_trellis_tier_storage(
     # gate_experts + up_experts. One dummy plane is permitted only when both
     # projection counts are zero.
     _proj_stride = (
-        (int(hidden_size) // 16) * (int(intermediate_size) // 16) * (8 * bits)
+        (int(hidden_size) // 16) * (int(intermediate_size) // 16) * tile_u32
     )
     _w13_planes = int(tier.w13.numel()) // _proj_stride if _proj_stride else 0
     _expected_w13_planes = max(gate_experts + up_experts, 1)
@@ -4731,7 +4745,7 @@ def _validate_mixed_trellis_tier_storage(
             (fc2_experts
             * (int(intermediate_size) // 16)
             * (int(hidden_size) // 16)
-            * (8 * bits)) if compact_payload is None else max(compact_payload[1], 4),
+            * tile_u32) if compact_payload is None else max(compact_payload[1], 4),
         ),
         # Native Trellis decodes its codebook tiles directly. These scale
         # pointers retain the prepared four-byte dummy ABI and are not the

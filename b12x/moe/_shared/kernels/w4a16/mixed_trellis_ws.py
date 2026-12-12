@@ -124,6 +124,7 @@ from b12x.gemm.trellis_linear._fitq import (
     fitq_syav_windows_to_half2x4,
     fitq_syav_windows_to_half2x4_interleaved,
 )
+from b12x.moe._shared.trellis_codebooks import FITQ_T2P5_BITS
 from b12x.moe._shared.kernels.activations import (
     SITU_DEFAULT_BETA,
     SITU_DEFAULT_LINEAR_BETA,
@@ -651,6 +652,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
         self.ws_fitq = bool(d.fc1.fitq)
         if self.ws_fitq and (compact_weights or self.ernie_pipe):
             raise ValueError("fitq warp-specialized prefill runs over resident weights")
+        if self.ws_fitq and FITQ_T2P5_BITS in (int(tier0.trellis_bits), int(tier1.trellis_bits)):
+            raise ValueError("fitq t2p5 (key 25) runs on the cooperative mixed Trellis kernel only")
         # FITQ SyAv (t2/t3) tiers at block >= 64: producer warps compute exact per-chain
         # zero-point MMAs into a 2-stage SMEM ring (eliminating consumer ZP MMAs and
         # S128 register spills on both SM120 and SM121). At block <= 32, active <= 2 fits
