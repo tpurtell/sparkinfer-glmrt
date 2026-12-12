@@ -154,7 +154,10 @@ class MixedTrellisCompileResult:
     fitq_ws_a8_tok_exp_off: int = field(default=0, kw_only=True)
     fitq_ws_a8_prerotate: bool = field(default=False, kw_only=True)
     fitq_ws_a8_in_kernel_finalize: bool = field(default=False, kw_only=True)
-    fitq_syav_ws_a16_fused_out: bool = field(default=False, kw_only=True)
+    fitq_ws_a16_fused_out: bool = field(default=False, kw_only=True)
+    # Zeroed int32 workspace words the FITQ WS A16 arrive-finalize FC2 needs
+    # (claim counter + one arrival counter per token and FC2 N tile).
+    fitq_ws_a16_af_workspace_words: int = field(default=0, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -2861,6 +2864,21 @@ def compile_mixed_trellis(
             and _syav_ws_a16_cc() == (12, 1)
         ):
             use_syav_ws_a16 = True
+    use_fitq_ws_a16_af = False
+    if (
+        warp_specialized
+        and not use_fitq_ws_a8
+        and not use_syav_ws_a16
+        and trellis_codebook == FITQ
+        and not fitq_syav
+        and activations == "a16"
+        and not compact_weights
+        and not row_addresses
+        and int(top_k) <= 16
+    ):
+        from .fitq_ws_a8 import _resolve_target_cc as _fitq_ws_af_cc
+
+        use_fitq_ws_a16_af = _fitq_ws_af_cc() == (12, 1)
 
     def build_kernel(grouped_m8_fc2: bool) -> W4A16MixedTrellisKernel:
         common = {"grouped_m8_fc2": grouped_m8_fc2}
@@ -2920,10 +2938,7 @@ def compile_mixed_trellis(
                 )
             from .mixed_trellis_ws import W4A16MixedTrellisWSKernel
 
-            return W4A16MixedTrellisWSKernel(
-                driver=make_kernel(total_experts, tier0_bits, **common),
-                tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
-                tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
+            ws_args = dict(
                 descriptor_bits=descriptor_bits,
                 max_shared_mem=int(max_shared_mem),
                 input_format=input_format,
@@ -2934,6 +2949,27 @@ def compile_mixed_trellis(
                 compact_weights=compact_weights,
                 prerotate=ws_prerotate,
                 row_addresses=row_addresses,
+            )
+            if use_fitq_ws_a16_af:
+                # SM121 FITQ A16: the FC2 finalizes the top-k sum where it fits
+                # (dynamic claims: the same results, any claim order).
+                from .fitq_ws_a16_af import W4A16MixedTrellisFitqWSAFKernel
+
+                af_kernel = W4A16MixedTrellisFitqWSAFKernel(
+                    driver=make_kernel(total_experts, tier0_bits, **common),
+                    tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
+                    tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
+                    full_rotation_output_dtype=full_rotation_output_dtype,
+                    broadcast_svh=broadcast_svh,
+                    **{**ws_args, "dynamic_tiles": True},
+                )
+                if af_kernel.ws_fc2_in_kernel_finalize:
+                    return af_kernel
+            return W4A16MixedTrellisWSKernel(
+                driver=make_kernel(total_experts, tier0_bits, **common),
+                tier0=make_kernel(int(tier0_num_experts), int(tier0_bits), **common),
+                tier1=make_kernel(int(tier1_num_experts), int(tier1_bits), **common),
+                **ws_args,
             )
         use_kimi_tp6 = (
             _kimi_tp6_override
@@ -3195,6 +3231,11 @@ def compile_mixed_trellis(
             max_shared_mem=max_shared_mem,
         )
         _apply_mixed_residency(kernel, force_blocks_per_sm, max_shared_mem)
+    # The FITQ WS A16 kernels whose FC2 writes the output (no top-k sum kernel).
+    fitq_ws_a16_af = use_fitq_ws_a16_af and bool(
+        getattr(kernel, "ws_fc2_in_kernel_finalize", False)
+    )
+    fitq_ws_a16_fused_out = use_syav_ws_a16 or fitq_ws_a16_af
     # shared_words is the complete dynamically allocated MemRange used by the
     # cooperative kernel. CUDA permits a launch exactly at the device's
     # opt-in shared-memory limit; rejecting an additional 512 bytes here
@@ -3236,7 +3277,7 @@ def compile_mixed_trellis(
     else:
         from .fitq_ws_a8 import _resolve_target_cc as _syav_topk_cc
 
-        if (
+        if fitq_ws_a16_af or (
             fitq_syav
             and int(tier0_bits) in (2, 3)
             and int(tier1_bits) in (2, 3)
@@ -3378,7 +3419,7 @@ def compile_mixed_trellis(
             make_ptr(fitq_out_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
             Int32(0),
         )
-    elif use_syav_ws_a16:
+    elif fitq_ws_a16_fused_out:
         syav_out_dtype = (
             cutlass.BFloat16 if full_rotation_output_dtype == "bf16" else cutlass.Float32
         )
@@ -3453,7 +3494,10 @@ def compile_mixed_trellis(
         fitq_ws_a8_tok_exp_off=int(kernel.ws_tok_exp_off) if use_fitq_ws_a8 else 0,
         fitq_ws_a8_prerotate=bool(kernel.ws_prerotate_a8) if use_fitq_ws_a8 else False,
         fitq_ws_a8_in_kernel_finalize=bool(kernel.ws_fc2_in_kernel_finalize) if use_fitq_ws_a8 else False,
-        fitq_syav_ws_a16_fused_out=bool(use_syav_ws_a16),
+        fitq_ws_a16_fused_out=bool(fitq_ws_a16_fused_out),
+        fitq_ws_a16_af_workspace_words=(
+            int(kernel.ws_fc2_arrive_words) if fitq_ws_a16_fused_out else 0
+        ),
     )
     _CACHE[cache_key] = result
     return result
@@ -3912,7 +3956,12 @@ def _make_mixed_trellis_buffers(
             device=device,
         ),
         workspace=torch.zeros(
-            max(sms * 4, launch.blocks_per_sm * sms) + 2,
+            max(
+                sms * 4,
+                launch.blocks_per_sm * sms,
+                int(getattr(launch, "fitq_ws_a16_af_workspace_words", 0)),
+            )
+            + 2,
             dtype=torch.int32,
             device=device,
         ),
@@ -5039,6 +5088,12 @@ def run_bound_mixed_trellis(
         )
     if int(x.data_ptr()) % 16 != 0:
         raise ValueError("mixed Trellis input must have at least 16-byte alignment")
+    af_words = int(getattr(launch, "fitq_ws_a16_af_workspace_words", 0))
+    if af_words and int(buffers.workspace.numel()) < af_words:
+        raise ValueError(
+            f"FITQ WS A16 arrive-finalize workspace needs {af_words} int32 words, "
+            f"got {int(buffers.workspace.numel())}"
+        )
 
     live_routes = m * launch.top_k
     required_route_slots = (
@@ -5122,7 +5177,7 @@ def run_bound_mixed_trellis(
                     assumed_align=16,
                 ),
             }
-            if getattr(launch, "fitq_syav_ws_a16_fused_out", False)
+            if getattr(launch, "fitq_ws_a16_fused_out", False)
             else {}
         )
     )

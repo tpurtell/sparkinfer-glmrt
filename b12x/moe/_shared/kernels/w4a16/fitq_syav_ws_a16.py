@@ -10,12 +10,11 @@ Key SM121 SyAv A16 specializations (100% bitwise equal to ``#619`` oracle):
    sub-blocks on ``block == 64`` tails, uses 2-reg warp-sharded ZP (only 1 ZP
    MMA per 32 HMMAs, zero producer stalls, 1 consumer sync/tile), and runs
    half-step interleaved ``_fitq_syav_win_to_half2x2`` with ``a_stages = 3``.
-2. L2-resident sliced in-kernel exact bitwise ``ws_fc2 + topk_sum``: slices FC2
-   into L2-fitting ``nt_group * tile_fc2`` column groups (``8.4 MB`` at
-   ``m=256/1024``, ``16.8 MB`` at ``m=4096``), keeps FP16 ``fc2_slice`` hot in
-   GB10's 24 MiB L2, and runs exact ``r = 0..top_k-1`` FP32 ``H128 * svh * wt``
-   cooperative finalization directly to ``output`` with ``Int64`` pool-scaled
-   offsets and zero extra DRAM allocations.
+2. Arrive-finalize ``ws_fc2`` (``fitq_ws_fc2_arrive``) while ``activated`` and
+   one column slice of FP16 rows fit GB10's L2: the tile that completes a
+   token's N tile runs the exact ``r = 0..top_k-1`` FP32 ``H128 * svh * wt``
+   sum into ``output``, so no top-k kernel runs and nothing waits grid-wide.
+3. ``32x512`` FC2 (``ws_fc2_wide512``) for large M, followed by the top-k sum.
 """
 
 from __future__ import annotations
@@ -23,8 +22,7 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import Float32, Int32, Int64, Uint32, dsl_user_op
+from cutlass.cutlass_dsl import Float32, Int32, Int64, Uint32
 
 from b12x._lib.intrinsics import (
     cp_async4_shared_global_pred,
@@ -67,21 +65,12 @@ from b12x.moe._shared.kernels.activations import (
     SITU_DEFAULT_LINEAR_BETA,
 )
 
-from .fitq_ws_a8 import _st_global_v4_f32_l2hint
 from .kernel import (
     _SQG_XOR_CHEB_T12_LUT_ENTRIES,
     _lane_bit_sign_f32,
-    _ld_global_nc_i32_pred,
-    _ld_global_nc_v2_u32_evict_first_pred_barrier,
-    _ld_global_nc_v2_u32_pred,
-    _pack_f32x2_to_bf16x2_exact,
-    _vote_ballot_u32,
 )
-from .mixed_trellis_k4 import (
-    _cp_async4_pred_l2hint,
-    _ld_global_acquire_gpu_i32,
-    _nanosleep,
-)
+from .fitq_ws_fc2_arrive import _WS_FC2_CLAIM_OFF, FitqWSFc2ArriveMixin
+from .mixed_trellis_k4 import _cp_async4_pred_l2hint
 from .mixed_trellis_ws import (
     _BARRIER_BYTES,
     _CLAIM_SLOTS,
@@ -96,8 +85,6 @@ from .mixed_trellis_ws import (
     _atom_add_acq_rel_gpu,
     _atom_add_relaxed_gpu,
     _consumer_bar_sync,
-    _consumer_bar_sync_128,
-    _consumer_bar_sync_192,
     _cp_async_mbar_arrive_noinc,
     _fence_mbar_init,
     _fitq_syav_win_to_half2x2,
@@ -108,32 +95,11 @@ from .mixed_trellis_ws import (
     _st_relaxed_gpu_u32,
 )
 
-# Workspace offsets for sliced FC2 (ws_fc1 uses words 0..1; slice counters use 8..55).
-_WS_FC2_CLAIM_OFF = 8
-_WS_FC2_GEMM_DONE_OFF = 24
-_WS_FC2_FIN_DONE_OFF = 40
-_WS_FC2_MAX_SLICES = 16
 
+class W4A16MixedTrellisSyAvWSKernel(FitqWSFc2ArriveMixin, W4A16MixedTrellisWSKernel):
+    """SM121 FITQ SyAv (t2/t3) WS A16 kernel: wide512 FC1, arrive-finalize FC2."""
 
-@dsl_user_op
-def _fence_acq_rel_gpu(*, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [],
-        "fence.acq_rel.gpu;",
-        "",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
-    """SM121 FITQ SyAv (t2/t3) WS A16 kernel with wide512 FC1 & L2-sliced FC2+topk."""
-
-    SYAV_WS_A16_VERSION = 3
+    SYAV_WS_A16_VERSION = 4
 
     def __init__(
         self,
@@ -274,49 +240,11 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
                         "shared_words": (smem_bytes + 3) // 4,
                     }
 
-        # --- Weapon 2: L2-resident sliced in-kernel exact bitwise FC2 + topk_sum ---
-        # Activate ONLY when full fc2 overflows L2 (> 10 MiB) AND activated + one
-        # fc2 slice fit together inside 20 MiB L2 (e.g. m=1024: 8.4 + 8.4 = 16.8 MB).
-        # At m=256 (8.4 MB), non-sliced ws_fc2 + 1-warp/4-warp PDL topk_sum is already
-        # L2-hot; at m=4096 (33.5 MB activated), slicing re-reads activated 8x.
-        tile_fc2 = int(self.ws_tiles[1])
-        hidden = int(self.hidden_size)
-        inter = int(self.intermediate_size)
-        cap_routes = int(driver.size_m) * int(self.top_k)
-        fc2_n_tiles = hidden // tile_fc2 if (tile_fc2 > 0 and hidden % tile_fc2 == 0) else 0
-        slice_bytes_per_nt = cap_routes * tile_fc2 * 2
-        total_fc2_bytes = cap_routes * hidden * 2
-        act_bytes = cap_routes * inter * 2
-
-        self.ws_fc2_in_kernel_finalize = False
-        self.ws_fc2_nt_group = fc2_n_tiles
-        self.ws_fc2_n_slices = 1
-        self.ws_fc2_slice_cols = hidden
+        # --- Weapon 2: arrive-finalize FC2 (in-kernel exact bitwise top-k sum) ---
+        # (fitq_ws_fc2_arrive). Not used once ``activated`` alone overflows the L2
+        # budget (m=4096: slicing would re-read it per slice).
         self.ws_fc2_evict_act = False
-
-        if (
-            self.ws_dynamic
-            and not self.row_addresses
-            and not self.compact_weights
-            and int(self.top_k) <= 16
-            and tile_fc2 in (128, 256)
-            and hidden % tile_fc2 == 0
-            and 1 <= fc2_n_tiles <= _WS_FC2_MAX_SLICES
-            and total_fc2_bytes > 10 * 1024 * 1024
-            and act_bytes + slice_bytes_per_nt <= 20 * 1024 * 1024
-        ):
-            avail = max(slice_bytes_per_nt, 20 * 1024 * 1024 - act_bytes)
-            max_nt = max(1, min(fc2_n_tiles, avail // max(1, slice_bytes_per_nt)))
-            nt_group = max_nt
-            while fc2_n_tiles % nt_group != 0:
-                nt_group -= 1
-            n_slices = fc2_n_tiles // nt_group
-            if 1 <= n_slices <= _WS_FC2_MAX_SLICES and (act_bytes + nt_group * slice_bytes_per_nt <= 20 * 1024 * 1024):
-                self.ws_fc2_in_kernel_finalize = True
-                self.ws_fc2_nt_group = nt_group
-                self.ws_fc2_n_slices = n_slices
-                self.ws_fc2_slice_cols = nt_group * tile_fc2
-                self.ws_fc2_evict_act = False
+        self._ws_af_configure(driver.size_m, max_shared_mem, self._ws_layout_default["smem_bytes"])
 
         # --- Weapon 3: 32x512 non-sliced FC2 for large M (e.g. m=4096) ---
         # Halves activated loads & ldmatrix (4 tiles of 512 instead of 8 tiles of 256),
@@ -330,8 +258,8 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
             and not self.row_addresses
             and int(self.ws_m) == 64
             and int(driver.size_m) >= 2048
-            and hidden % 512 == 0
-            and tile_fc2 == 256
+            and int(self.hidden_size) % 512 == 0
+            and int(self.ws_tiles[1]) == 256
         ):
             w_a_slot = 32 * 256
             w_bc_slot = 4 * 32 * 32 * self.ws_max_bits
@@ -410,6 +338,8 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
             max_smem = max(max_smem, self._ws_layout_fc1_wide512["smem_bytes"])
         if self._ws_layout_fc2_wide512 is not None:
             max_smem = max(max_smem, self._ws_layout_fc2_wide512["smem_bytes"])
+        if self.ws_fc2_in_kernel_finalize:
+            max_smem = max(max_smem, self._ws_af_smem_bytes)
         self._ws_max_smem_bytes = max_smem
         self._ws_max_shared_words = (max_smem + 3) // 4
         self.ws_smem_bytes = max_smem
@@ -423,9 +353,8 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
                 self.SYAV_WS_A16_VERSION,
                 self.ws_fc1_wide512,
                 self.ws_fc2_wide512,
-                self.ws_fc2_in_kernel_finalize,
-                self.ws_fc2_nt_group,
                 self.ws_fc2_evict_act,
+                *self._ws_af_cache_key(),
                 self.full_rotation_output_dtype,
                 self.broadcast_svh,
             ),
@@ -619,6 +548,10 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
                 tier1_up_experts,
                 active_m,
                 workspace,
+                raw_topk_ids,
+                global_to_combined,
+                output_flat,
+                route_num_experts,
             ).launch(
                 grid=(grid_x, 1, 1),
                 block=[self.ws_threads, 1, 1],
@@ -649,6 +582,10 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
                 tier1_up_experts,
                 active_m,
                 workspace,
+                raw_topk_ids,
+                global_to_combined,
+                output_flat,
+                route_num_experts,
             ).launch(
                 grid=(grid_x, 1, 1),
                 block=[self.ws_threads, 1, 1],
@@ -678,6 +615,10 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
                 tier1_up_experts,
                 active_m,
                 workspace,
+                raw_topk_ids,
+                global_to_combined,
+                output_flat,
+                route_num_experts,
             ).launch(
                 grid=(grid_x, 1, 1),
                 block=[self.ws_threads, 1, 1],
@@ -704,7 +645,7 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
         # --- FC2 (+ in-kernel exact bitwise topk_sum OR wide512 FC2) ---
         self._ws_set_phase(False)
         if cutlass.const_expr(self.ws_fc2_in_kernel_finalize):
-            self.ws_fc2_sliced_kernel(
+            self.ws_fc2_arrive_kernel(
                 activated,
                 t0_w2,
                 t1_w2,
@@ -783,15 +724,6 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
                 stream=stream,
             )
 
-    @cute.jit
-    def _clear_fc2_slice_workspace(self, workspace: cute.Tensor, bidx: Int32, tid: Int32):
-        if cutlass.const_expr(self.ws_fc2_in_kernel_finalize):
-            if bidx == Int32(0) and tid < Int32(3 * _WS_FC2_MAX_SLICES):
-                _st_relaxed_gpu_u32(
-                    get_ptr_as_int64(workspace, Int64(_WS_FC2_CLAIM_OFF) + Int64(tid)),
-                    Int32(0),
-                )
-
     @cute.kernel
     def ws_fc1_act_syav_kernel(
         self,
@@ -817,10 +749,19 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
         tier1_up_experts: Int32,
         active_m: Int32,
         workspace: cute.Tensor,
+        raw_topk_ids: cute.Tensor,
+        global_to_combined: cute.Tensor,
+        output_flat: cute.Tensor,
+        route_num_experts: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
-        self._clear_fc2_slice_workspace(workspace, Int32(bidx), Int32(tidx))
+        gdim, _, _ = cute.arch.grid_dim()
+        self._fc2_arrive_init(
+            workspace, raw_topk_ids, global_to_combined, output_flat, route_num_experts,
+            tier0_num_experts + tier1_num_experts, active_m, Int32(bidx), Int32(tidx),
+            Int32(gdim), self.ws_threads,
+        )
         self._ws_gemm(
             True,
             a_src, t0_w, t1_w, t0_global, t1_global, c_out, intermediate_rotations,
@@ -854,10 +795,19 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
         tier1_up_experts: Int32,
         active_m: Int32,
         workspace: cute.Tensor,
+        raw_topk_ids: cute.Tensor,
+        global_to_combined: cute.Tensor,
+        output_flat: cute.Tensor,
+        route_num_experts: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
-        self._clear_fc2_slice_workspace(workspace, Int32(bidx), Int32(tidx))
+        gdim, _, _ = cute.arch.grid_dim()
+        self._fc2_arrive_init(
+            workspace, raw_topk_ids, global_to_combined, output_flat, route_num_experts,
+            tier0_num_experts + tier1_num_experts, active_m, Int32(bidx), Int32(tidx),
+            Int32(gdim), self.ws_threads,
+        )
         self._ws_gemm(
             True,
             a_src, t0_w, t1_w, t0_global, t1_global, c_out, a_src,
@@ -895,12 +845,20 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
         tier1_up_experts: Int32,
         active_m: Int32,
         workspace: cute.Tensor,
+        raw_topk_ids: cute.Tensor,
+        global_to_combined: cute.Tensor,
+        output_flat: cute.Tensor,
+        route_num_experts: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         gdim, _, _ = cute.arch.grid_dim()
         tid = Int32(tidx)
-        self._clear_fc2_slice_workspace(workspace, Int32(bidx), tid)
+        self._fc2_arrive_init(
+            workspace, raw_topk_ids, global_to_combined, output_flat, route_num_experts,
+            tier0_num_experts + tier1_num_experts, active_m, Int32(bidx), Int32(tidx),
+            Int32(gdim), self.ws_threads,
+        )
 
         smem = cutlass.utils.SmemAllocator()
 
@@ -1699,22 +1657,6 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
         return step, blk
 
     @cute.jit
-    def _ws_transpose_4_f16x2(self, w, b0: Int32, b1: Int32):
-        t0 = cute.arch.shuffle_sync_bfly(cutlass.select_(b1 != Int32(0), w[0], w[2]), offset=2)
-        t1 = cute.arch.shuffle_sync_bfly(cutlass.select_(b1 != Int32(0), w[1], w[3]), offset=2)
-        w[2] = cutlass.select_(b1 != Int32(0), w[2], t0)
-        w[3] = cutlass.select_(b1 != Int32(0), w[3], t1)
-        w[0] = cutlass.select_(b1 != Int32(0), t0, w[0])
-        w[1] = cutlass.select_(b1 != Int32(0), t1, w[1])
-        t0 = cute.arch.shuffle_sync_bfly(cutlass.select_(b0 != Int32(0), w[0], w[1]), offset=1)
-        t1 = cute.arch.shuffle_sync_bfly(cutlass.select_(b0 != Int32(0), w[2], w[3]), offset=1)
-        w[1] = cutlass.select_(b0 != Int32(0), w[1], t0)
-        w[3] = cutlass.select_(b0 != Int32(0), w[3], t1)
-        w[0] = cutlass.select_(b0 != Int32(0), t0, w[0])
-        w[2] = cutlass.select_(b0 != Int32(0), t1, w[2])
-        return w
-
-    @cute.jit
     def _ws_store_gate_wide512(
         self,
         active: cutlass.Constexpr,
@@ -2036,7 +1978,7 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
                 ti += Int32(1)
 
     # ==================================================================
-    # WEAPON 2: L2-resident sliced in-kernel exact bitwise FC2 + topk_sum
+    # WEAPON 2: arrive-finalize FC2 (in-kernel exact bitwise top-k sum)
     # ==================================================================
 
     @cute.jit
@@ -2068,83 +2010,8 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
         _cp_async_mbar_arrive_noinc(bar)
 
     @cute.jit
-    def _ws_next_claim_fc2_slice(
+    def _ws_producer_fc2_af(
         self,
-        slice_idx: Int32,
-        j: Int32,
-        nclaimed: Int32,
-        route_blocks: Int32,
-        nt_group: cutlass.Constexpr[int],
-        n_tiles_full: Int32,
-        claim_base: Int32,
-        counter_addr: Int64,
-        ptid: Int32,
-        block_expert_ids: cute.Tensor,
-        descriptor_map: cute.Tensor,
-        tier0_num_experts: Int32,
-        tier1_num_experts: Int32,
-        tier0_fc2_experts: Int32,
-        tier1_fc2_experts: Int32,
-    ):
-        meta = (
-            n_tiles_full, block_expert_ids, descriptor_map,
-            tier0_num_experts, tier1_num_experts,
-            tier0_fc2_experts, tier1_fc2_experts,
-            tier0_fc2_experts, tier1_fc2_experts,
-        )
-        nt_start = slice_idx * Int32(nt_group)
-        slice_total = route_blocks * Int32(nt_group)
-        slot = claim_base + (j % Int32(_CLAIM_SLOTS)) * Int32(4)
-        if j >= nclaimed:
-            if ptid == Int32(0):
-                c = slice_total
-                found = Int32(0)
-                raw_k = _atom_add_relaxed_gpu(counter_addr, Int32(1))
-                while found == Int32(0):
-                    if raw_k >= slice_total:
-                        c = slice_total
-                        found = Int32(1)
-                    else:
-                        if cutlass.const_expr(self.ws_bidir_claim):
-                            raw_rb = raw_k // Int32(nt_group)
-                            c_nt_loc = raw_k - raw_rb * Int32(nt_group)
-                            half_rb = raw_rb >> Int32(1)
-                            c_rb = cutlass.select_(
-                                (raw_rb & Int32(1)) == Int32(0),
-                                half_rb,
-                                route_blocks - Int32(1) - half_rb,
-                            )
-                        else:
-                            c_rb = raw_k // Int32(nt_group)
-                            c_nt_loc = raw_k - c_rb * Int32(nt_group)
-                        c_full = c_rb * n_tiles_full + nt_start + c_nt_loc
-                        _rb, _nt, _comb, c_tier, _loc = self._ws_tile_meta(False, c_full, *meta)
-                        if c_tier >= Int32(0):
-                            c = c_rb * Int32(nt_group) + c_nt_loc
-                            found = Int32(1)
-                        else:
-                            raw_k = _atom_add_relaxed_gpu(counter_addr, Int32(1))
-                st_shared_i32(slot, c)
-            _producer_bar_sync()
-            nclaimed = j + Int32(1)
-        t_loc = ld_shared_i32_relaxed(slot)
-        j += Int32(1)
-        rb = Int32(0)
-        nt = Int32(0)
-        combined = Int32(0)
-        tier = Int32(-1)
-        local = Int32(0)
-        if t_loc < slice_total:
-            rb_loc = t_loc // Int32(nt_group)
-            nt_loc = t_loc - rb_loc * Int32(nt_group)
-            t_full = rb_loc * n_tiles_full + nt_start + nt_loc
-            rb, nt, combined, tier, local = self._ws_tile_meta(False, t_full, *meta)
-        return j, nclaimed, t_loc, rb, nt, combined, tier, local
-
-    @cute.jit
-    def _ws_producer_fc2_slice(
-        self,
-        slice_idx: Int32,
         base: Int32,
         ptid: Int32,
         active_m: Int32,
@@ -2169,7 +2036,7 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
         lane = ptid & Int32(31)
         n_tiles_full = Int32(n_total // self.ws_n)
         route_blocks = packed_route_count[Int32(0)].to(Int32) // Int32(self.ws_m)
-        slice_total = route_blocks * Int32(nt_group)
+        claim_total = route_blocks * n_tiles_full
         live = active_m * Int32(self.top_k)
         na = self.ws_a_stages
         nc = self.ws_bc_stages
@@ -2177,7 +2044,7 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
         c_units = Int32(k_size // 64)
         total_experts = tier0_num_experts + tier1_num_experts
         claim_base = base + Int32(self.ws_claim_off)
-        counter_addr = get_ptr_as_int64(workspace, Int64(_WS_FC2_CLAIM_OFF) + Int64(slice_idx))
+        counter_addr = get_ptr_as_int64(workspace, Int64(_WS_FC2_CLAIM_OFF))
 
         claim_args = (
             route_blocks, nt_group, n_tiles_full, claim_base, counter_addr, ptid,
@@ -2188,15 +2055,15 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
         nclaimed = Int32(0)
 
         # Weight cursor & prologue.
-        jc, nclaimed, ct, _crb, cnt, _ccomb, ctier, clocal = self._ws_next_claim_fc2_slice(
-            slice_idx, Int32(0), nclaimed, *claim_args
+        jc, nclaimed, ct, _crb, cnt, _ccomb, ctier, clocal = self._ws_next_claim_fc2_af(
+            Int32(0), nclaimed, *claim_args
         )
         cu = Int32(0)
         crow0 = Int64(0)
         cstride = Int64(0)
         crow_bytes = Int32(0)
         clast = Int32(0)
-        if ct < slice_total and ptid == Int32(0):
+        if ct < claim_total and ptid == Int32(0):
             crow0, cstride, crow_bytes = self._ws_weight_row(
                 False, n_total, k_size, cnt, n_tiles_full, clocal, ctier, t0_w, t1_w,
                 tier0_fc2_experts, tier1_fc2_experts, _ccomb, descriptor_map, total_experts,
@@ -2205,17 +2072,17 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
 
         bc_issued = Int32(0)
         for i in cutlass.range_constexpr(nc):
-            if ct < slice_total:
+            if ct < claim_total:
                 if ptid == Int32(0):
                     self._ws_issue_bc(base, Int32(i), cu, crow0, cstride, crow_bytes, clast, ctier)
                 bc_issued += Int32(1)
                 cu += Int32(1)
                 if cu == c_units:
                     cu = Int32(0)
-                    jc, nclaimed, ct, _crb, cnt, _ccomb, ctier, clocal = self._ws_next_claim_fc2_slice(
-                        slice_idx, jc, nclaimed, *claim_args
+                    jc, nclaimed, ct, _crb, cnt, _ccomb, ctier, clocal = self._ws_next_claim_fc2_af(
+                        jc, nclaimed, *claim_args
                     )
-                    if ct < slice_total and ptid == Int32(0):
+                    if ct < claim_total and ptid == Int32(0):
                         crow0, cstride, crow_bytes = self._ws_weight_row(
                             False, n_total, k_size, cnt, n_tiles_full, clocal, ctier, t0_w, t1_w,
                             tier0_fc2_experts, tier1_fc2_experts, _ccomb, descriptor_map, total_experts,
@@ -2224,18 +2091,18 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
 
         # Input-row cursor & prologue.
         rows = cute.make_rmem_tensor((self.ws_m // 8,), Int32)
-        ja, nclaimed, at, arb, _ant, _acomb, _atier, _alocal = self._ws_next_claim_fc2_slice(
-            slice_idx, Int32(0), nclaimed, *claim_args
+        ja, nclaimed, at, arb, _ant, _acomb, _atier, _alocal = self._ws_next_claim_fc2_af(
+            Int32(0), nclaimed, *claim_args
         )
         ab = Int32(0)
         prev_arb = Int32(-1)
-        if at < slice_total:
+        if at < claim_total:
             self._ws_load_rows(False, k_size, rows, packed_route_indices, arb, ptid, live, a_src)
             prev_arb = arb
         a_issued = Int32(0)
         a_bar_base = Int32(self.ws_bar_a_full)
         for i in cutlass.range_constexpr(na):
-            if at < slice_total:
+            if at < claim_total:
                 self._ws_issue_a_fc2_evict(
                     a_src, rows, base, Int32(i), ab, ptid,
                     base + a_bar_base + Int32(i * _BARRIER_BYTES),
@@ -2244,22 +2111,22 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
                 ab += Int32(1)
                 if ab == blocks_per_tile:
                     ab = Int32(0)
-                    ja, nclaimed, at, arb, _ant, _acomb, _atier, _alocal = self._ws_next_claim_fc2_slice(
-                        slice_idx, ja, nclaimed, *claim_args
+                    ja, nclaimed, at, arb, _ant, _acomb, _atier, _alocal = self._ws_next_claim_fc2_af(
+                        ja, nclaimed, *claim_args
                     )
-                    if at < slice_total and arb != prev_arb:
+                    if at < claim_total and arb != prev_arb:
                         self._ws_load_rows(
                             False, k_size, rows, packed_route_indices, arb, ptid, live, a_src
                         )
                         prev_arb = arb
 
         # Block cursor.
-        jd, nclaimed, dt, drb, dnt, dcomb, dtier, dlocal = self._ws_next_claim_fc2_slice(
-            slice_idx, Int32(0), nclaimed, *claim_args
+        jd, nclaimed, dt, drb, dnt, dcomb, dtier, dlocal = self._ws_next_claim_fc2_af(
+            Int32(0), nclaimed, *claim_args
         )
         blk = Int32(0)
         ti = Int32(0)
-        while dt < slice_total:
+        while dt < claim_total:
             dvalid = Int32(0)
             if ptid < Int32(32):
                 dvalid = self._ws_valid_rows(packed_route_indices, drb, live, lane)
@@ -2276,7 +2143,7 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
                     self._ws_fitq_row_scales(False, n_total, t0_global, dlocal, dnt),
                 )
             self._ws_publish_tile(
-                base, ti, dvalid, drb, dnt - slice_idx * Int32(nt_group), dtier, scale,
+                base, ti, dvalid, drb, dnt, dtier, scale,
                 packed_route_indices, live, ptid, Int32(k_size), Int32(n_total), False,
                 dcomb, False, row_scales,
             )
@@ -2284,7 +2151,7 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
             b = Int32(0)
             while b < blocks_per_tile:
                 if blk >= Int32(1):
-                    if ct < slice_total:
+                    if ct < claim_total:
                         fill = bc_issued % Int32(nc)
                         if ptid == Int32(0):
                             _mbar_wait(
@@ -2297,16 +2164,16 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
                         if cu == c_units:
                             cu = Int32(0)
                             jc, nclaimed, ct, _crb, cnt, _ccomb, ctier, clocal = (
-                                self._ws_next_claim_fc2_slice(slice_idx, jc, nclaimed, *claim_args)
+                                self._ws_next_claim_fc2_af(jc, nclaimed, *claim_args)
                             )
-                            if ct < slice_total and ptid == Int32(0):
+                            if ct < claim_total and ptid == Int32(0):
                                 crow0, cstride, crow_bytes = self._ws_weight_row(
                                     False, n_total, k_size, cnt, n_tiles_full, clocal, ctier,
                                     t0_w, t1_w, tier0_fc2_experts, tier1_fc2_experts,
                                     _ccomb, descriptor_map, total_experts,
                                 )
                                 clast = self._ws_last_block(block_expert_ids, _crb, route_blocks)
-                    if at < slice_total:
+                    if at < claim_total:
                         fill = a_issued % Int32(na)
                         _mbar_wait(
                             base + Int32(self.ws_bar_a_empty) + fill * Int32(_BARRIER_BYTES),
@@ -2321,14 +2188,14 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
                         if ab == blocks_per_tile:
                             ab = Int32(0)
                             ja, nclaimed, at, arb, _ant, _acomb, _atier, _alocal = (
-                                self._ws_next_claim_fc2_slice(slice_idx, ja, nclaimed, *claim_args)
+                                self._ws_next_claim_fc2_af(ja, nclaimed, *claim_args)
                             )
-                            if at < slice_total and arb != prev_arb:
+                            if at < claim_total and arb != prev_arb:
                                 self._ws_load_rows(
                                     False, k_size, rows, packed_route_indices, arb, ptid, live, a_src
                                 )
                                 prev_arb = arb
-                    if ct < slice_total:
+                    if ct < claim_total:
                         fill = bc_issued % Int32(nc)
                         if ptid == Int32(0):
                             _mbar_wait(
@@ -2341,9 +2208,9 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
                         if cu == c_units:
                             cu = Int32(0)
                             jc, nclaimed, ct, _crb, cnt, _ccomb, ctier, clocal = (
-                                self._ws_next_claim_fc2_slice(slice_idx, jc, nclaimed, *claim_args)
+                                self._ws_next_claim_fc2_af(jc, nclaimed, *claim_args)
                             )
-                            if ct < slice_total and ptid == Int32(0):
+                            if ct < claim_total and ptid == Int32(0):
                                 crow0, cstride, crow_bytes = self._ws_weight_row(
                                     False, n_total, k_size, cnt, n_tiles_full, clocal, ctier,
                                     t0_w, t1_w, tier0_fc2_experts, tier1_fc2_experts,
@@ -2352,8 +2219,8 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
                                 clast = self._ws_last_block(block_expert_ids, _crb, route_blocks)
                 blk += Int32(1)
                 b += Int32(1)
-            jd, nclaimed, dt, drb, dnt, dcomb, dtier, dlocal = self._ws_next_claim_fc2_slice(
-                slice_idx, jd, nclaimed, *claim_args
+            jd, nclaimed, dt, drb, dnt, dcomb, dtier, dlocal = self._ws_next_claim_fc2_af(
+                jd, nclaimed, *claim_args
             )
         self._ws_publish_tile(
             base, ti, Int32(-1), Int32(0), Int32(0), Int32(0), Float32(0.0),
@@ -2361,229 +2228,16 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
         )
 
     @cute.jit
-    def _ws_store_fc2_slice_l2(
-        self,
-        active: cutlass.Constexpr,
-        slice_cols: cutlass.Constexpr[int],
-        acc,
-        tid: Int32,
-        hdr: Int32,
-        nt_local: Int32,
-        valid: Int32,
-        scale: Float32,
-        fc2_buf: cute.Tensor,
-        row_scales: Int64,
+    def _ws_af_kloop(
+        self, tier: cutlass.Constexpr, active: cutlass.Constexpr, acc, zacc, base: Int32,
+        lut_addr: Int64, tid: Int32, step: Int32, blk: Int32, ti: Int32,
     ):
-        """Exact FP16 store to L2-pinned ``fc2_slice[route, col_local]`` (never evict_first)."""
-        lane = tid & Int32(31)
-        cw = tid >> Int32(5)
-        q = lane & Int32(3)
-        b0 = q & Int32(1)
-        b1 = q >> Int32(1)
-        mb_count = self.ws_mb
-        col_local = nt_local * Int32(self.ws_n) + cw * Int32(32) + Int32(8) * q
-        sc_base = cw * Int32(32) + Int32(2) * q
-        fitq_sc = []
-        for w_idx in cutlass.range_constexpr(4):
-            rs0, rs1 = f16x2_to_f32x2(
-                ld_global_nc_u32(row_scales + (sc_base + Int32(8 * w_idx)).to(Int64) * Int64(2))
-            )
-            fitq_sc.append((rs0 * scale, rs1 * scale))
-        for mb in cutlass.range_constexpr(active):
-            for rh in cutlass.range_constexpr(2):
-                if cutlass.const_expr(rh == 0) or Int32(16 * mb + 8 * rh) < valid:
-                    row = Int32(16 * mb + 8 * rh) + (lane >> Int32(2))
-                    w = []
-                    for jj in cutlass.range_constexpr(2):
-                        for h in cutlass.range_constexpr(2):
-                            o0 = (((0 * mb_count + mb) * 2 + jj) * 2 + h) * 4 + 2 * rh
-                            o1 = (((1 * mb_count + mb) * 2 + jj) * 2 + h) * 4 + 2 * rh
-                            v0 = acc[o0][0] + acc[o1][0]
-                            v1 = acc[o0 + 1][0] + acc[o1 + 1][0]
-                            sc0, sc1 = fitq_sc[2 * jj + h]
-                            w.append(Int32(pack_f32x2_to_f16x2(v0 * sc0, v1 * sc1)))
-                    w = self._ws_transpose_4_f16x2(w, b0, b1)
-                    if row < valid:
-                        route = ld_shared_i32_relaxed(
-                            hdr + Int32(4 * _TILE_HEADER_WORDS) + row * Int32(4)
-                        )
-                        out_ptr = get_ptr_as_int64(
-                            fc2_buf, Int64(route) * Int64(slice_cols) + Int64(col_local)
-                        )
-                        st_global_v4_u32(
-                            out_ptr, Uint32(w[0]), Uint32(w[1]), Uint32(w[2]), Uint32(w[3])
-                        )
-
-    @cute.jit
-    def _ws_consumer_fc2_slice(
-        self,
-        base: Int32,
-        tid: Int32,
-        fc2_buf: cute.Tensor,
-    ):
-        k_size = self.intermediate_size
-        slice_cols = self.ws_fc2_slice_cols
-        n_acc = 2 * self.ws_mb * 2 * 2 * 4
-        acc = [cute.make_rmem_tensor((1,), Float32) for _ in range(n_acc)]
-        z_regs = 2 if self.ws_consumer_warps >= 2 * self.ws_mb else 4
-        zacc = [cute.make_rmem_tensor((1,), Float32) for _ in range(z_regs)]
-        step = Int32(0)
-        blk = Int32(0)
-        ti = Int32(0)
-        done = Int32(0)
-        while done == Int32(0):
-            slot = ti % Int32(_TILE_STAGES)
-            _mbar_wait(
-                base + Int32(self.ws_bar_t_full) + slot * Int32(_BARRIER_BYTES),
-                (ti // Int32(_TILE_STAGES)) & Int32(1),
-            )
-            hdr = base + Int32(self.ws_tile_off) + slot * Int32(self.ws_tile_slot)
-            valid = ld_shared_i32_relaxed(hdr)
-            if valid < Int32(0):
-                done = Int32(1)
-            else:
-                nt_local = ld_shared_i32_relaxed(hdr + Int32(8))
-                tier = ld_shared_i32_relaxed(hdr + Int32(12))
-                scale = ld_shared_f32(hdr + Int32(16))
-                row_scales = self._ws_header_row_scales(hdr)
-                for i in cutlass.range_constexpr(n_acc):
-                    acc[i][0] = Float32(0.0)
-                occupied = (valid + Int32(15)) // Int32(16)
-                if occupied < Int32(1):
-                    occupied = Int32(1)
-                if occupied > Int32(self.ws_mb):
-                    occupied = Int32(self.ws_mb)
-                for active in cutlass.range_constexpr(1, self.ws_mb + 1):
-                    if occupied == Int32(active):
-                        if tier == Int32(0):
-                            step, blk = self._ws_kloop_syav(
-                                0, active, Int32(k_size), acc, zacc, base, tid, step, blk, ti
-                            )
-                        else:
-                            step, blk = self._ws_kloop_syav(
-                                1, active, Int32(k_size), acc, zacc, base, tid, step, blk, ti
-                            )
-                        self._ws_store_fc2_slice_l2(
-                            active, slice_cols, acc, tid, hdr, nt_local, valid, scale,
-                            fc2_buf, row_scales,
-                        )
-                _mbar_arrive(base + Int32(self.ws_bar_t_empty) + slot * Int32(_BARRIER_BYTES))
-                ti += Int32(1)
-
-    @cute.jit
-    def _syav_finalize_fc2_slice(
-        self,
-        slice_idx: Int32,
-        fc2_buf: cute.Tensor,
-        output_flat: cute.Tensor,
-        topk_weights: cute.Tensor,
-        raw_topk_ids: cute.Tensor,
-        global_to_combined: cute.Tensor,
-        down_svh: cute.Tensor,
-        weight_num_experts: Int32,
-        route_num_experts: Int32,
-        active_m: Int32,
-        tid: Int32,
-        bidx: Int32,
-        gdim: Int32,
-    ):
-        """Cooperative exact bitwise top-k H128*svh*wt over L2-hot ``fc2_slice``."""
-        slice_cols = self.ws_fc2_slice_cols
-        slice_h128 = slice_cols // 128
-        h128_base = slice_idx * Int32(slice_h128)
-        lane = tid & Int32(31)
-        warp = tid >> Int32(5)
-        warps_per_cta = self.ws_consumer_warps
-        total_warps = gdim * Int32(warps_per_cta)
-        total_units = active_m * Int32(slice_h128)
-        evict_pol = create_l2_evict_first_policy()
-
-        sg0 = _lane_bit_sign_f32(lane, Int32(1))
-        sg1 = _lane_bit_sign_f32(lane, Int32(2))
-        sg2 = _lane_bit_sign_f32(lane, Int32(4))
-        sg3 = _lane_bit_sign_f32(lane, Int32(8))
-        sg4 = _lane_bit_sign_f32(lane, Int32(16))
-
-        topk = self.top_k
-        u = bidx * Int32(warps_per_cta) + warp
-        while u < total_units:
-            token = u // Int32(slice_h128)
-            h_loc = u - token * Int32(slice_h128)
-            col0_loc = h_loc * Int32(128) + lane * Int32(4)
-            col0_glb = (h128_base + h_loc) * Int32(128) + lane * Int32(4)
-
-            my_valid = Int32(0)
-            my_expert = Int32(0)
-            my_weight = Float32(0.0)
-            if lane < Int32(topk):
-                row_l = Int64(token) * Int64(topk) + Int64(lane)
-                raw_ex = raw_topk_ids[row_l].to(Int32)
-                in_map = (raw_ex >= Int32(0) and raw_ex < route_num_experts).to(Int32)
-                safe_raw = cutlass.select_(in_map != Int32(0), raw_ex, Int32(0))
-                ex = _ld_global_nc_i32_pred(
-                    get_ptr_as_int64(global_to_combined, Int64(safe_raw)), in_map
-                )
-                if in_map == Int32(0):
-                    ex = Int32(-1)
-                if ex >= Int32(0) and ex < weight_num_experts:
-                    my_valid = Int32(1)
-                    my_expert = ex
-                    my_weight = topk_weights[row_l].to(Float32)
-
-            valid_mask = _vote_ballot_u32(my_valid)
-            acc0 = Float32(0.0)
-            acc1 = Float32(0.0)
-            acc2 = Float32(0.0)
-            acc3 = Float32(0.0)
-            base_row0 = Int64(token) * Int64(topk * slice_cols) + Int64(col0_loc)
-
-            r = Int32(0)
-            while r < Int32(topk):
-                v_r = Int32((valid_mask >> Uint32(r)) & Uint32(1))
-                row_r = base_row0 + Int64(r) * Int64(slice_cols)
-                p01, p23 = _ld_global_nc_v2_u32_evict_first_pred_barrier(
-                    get_ptr_as_int64(fc2_buf, row_r), v_r, evict_pol
-                )
-                if cutlass.const_expr(self.broadcast_svh):
-                    s_r = Int64(col0_glb)
-                else:
-                    ex_r = cute.arch.shuffle_sync(my_expert, r)
-                    s_r = Int64(ex_r) * Int64(self.hidden_size) + Int64(col0_glb)
-                sp01, sp23 = _ld_global_nc_v2_u32_pred(
-                    get_ptr_as_int64(down_svh, s_r), v_r
-                )
-                w_r = cute.arch.shuffle_sync(my_weight, r)
-                v0, v1 = f16x2_to_f32x2(p01)
-                v2, v3 = f16x2_to_f32x2(p23)
-                h0, h1, h2, h3 = self.driver._had128_quad_branchless(
-                    v0, v1, v2, v3, sg0, sg1, sg2, sg3, sg4
-                )
-                s0, s1 = f16x2_to_f32x2(sp01)
-                s2, s3 = f16x2_to_f32x2(sp23)
-                acc0 = acc0 + (h0 * s0) * w_r
-                acc1 = acc1 + (h1 * s1) * w_r
-                acc2 = acc2 + (h2 * s2) * w_r
-                acc3 = acc3 + (h3 * s3) * w_r
-                r += Int32(1)
-
-            out_base = Int64(token) * Int64(self.hidden_size) + Int64(col0_glb)
-            if cutlass.const_expr(self.full_rotation_output_bf16):
-                st_global_v2_u32_l2hint(
-                    get_ptr_as_int64(output_flat, out_base),
-                    _pack_f32x2_to_bf16x2_exact(acc0, acc1),
-                    _pack_f32x2_to_bf16x2_exact(acc2, acc3),
-                    evict_pol,
-                )
-            else:
-                _st_global_v4_f32_l2hint(
-                    get_ptr_as_int64(output_flat, out_base),
-                    acc0, acc1, acc2, acc3,
-                    evict_pol,
-                )
-            u += total_warps
+        return self._ws_kloop_syav(
+            tier, active, Int32(self.intermediate_size), acc, zacc, base, tid, step, blk, ti
+        )
 
     @cute.kernel
-    def ws_fc2_sliced_kernel(
+    def ws_fc2_arrive_kernel(
         self,
         a_src: cute.Tensor,
         t0_w: cute.Tensor,
@@ -2609,8 +2263,6 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
         workspace: cute.Tensor,
     ):
         tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
-        gdim, _, _ = cute.arch.grid_dim()
         tid = Int32(tidx)
 
         smem = cutlass.utils.SmemAllocator()
@@ -2618,89 +2270,54 @@ class W4A16MixedTrellisSyAvWSKernel(W4A16MixedTrellisWSKernel):
         @cute.struct
         class Storage:
             words: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Uint32, self.shared_words], 1024
+                cute.struct.MemRange[cutlass.Uint32, (self._ws_af_smem_bytes + 3) // 4], 1024
             ]
 
         storage = smem.allocate(Storage)
         base = shared_ptr_to_u32(storage.words.data_ptr())
         weight_num_experts = tier0_num_experts + tier1_num_experts
 
-        # Keep producer (88 regs) and consumer (208 regs) CFG branches strictly
-        # disjoint across all slices so setmaxnreg applies cleanly with STACK=0.
+        if tid == Int32(0):
+            for st in cutlass.range_constexpr(self.ws_a_stages):
+                _mbar_init(base + Int32(self.ws_bar_a_raw + 8 * st), Int32(_PRODUCER_THREADS))
+                _mbar_init(base + Int32(self.ws_bar_a_full + 8 * st), Int32(_PRODUCER_THREADS))
+                _mbar_init(
+                    base + Int32(self.ws_bar_a_empty + 8 * st), Int32(self.ws_consumer_threads)
+                )
+            for st in cutlass.range_constexpr(self.ws_bc_stages):
+                _mbar_init(base + Int32(self.ws_bar_bc_full + 8 * st), Int32(1))
+                _mbar_init(
+                    base + Int32(self.ws_bar_bc_empty + 8 * st), Int32(self.ws_consumer_threads)
+                )
+            for st in cutlass.range_constexpr(_TILE_STAGES):
+                _mbar_init(base + Int32(self.ws_bar_t_full + 8 * st), Int32(_PRODUCER_THREADS))
+                _mbar_init(
+                    base + Int32(self.ws_bar_t_empty + 8 * st), Int32(self.ws_consumer_threads)
+                )
+            st_shared_i32(base + Int32(self._ws_af_list_off), Int32(0))
+            st_shared_i32(base + Int32(self._ws_af_list_off + 4), Int32(0))
+            _fence_mbar_init()
+        cute.arch.sync_threads()
+
         if tid >= Int32(self.ws_consumer_slots):
             if cutlass.const_expr(self.ws_setmaxnreg):
                 cute.arch.warpgroup_reg_dealloc(_PRODUCER_REGS)
-            ptid = tid - Int32(self.ws_consumer_slots)
-            s = Int32(0)
-            while s < Int32(self.ws_fc2_n_slices):
-                if ptid == Int32(0):
-                    for st in cutlass.range_constexpr(self.ws_a_stages):
-                        _mbar_init(base + Int32(self.ws_bar_a_raw + 8 * st), Int32(_PRODUCER_THREADS))
-                        _mbar_init(base + Int32(self.ws_bar_a_full + 8 * st), Int32(_PRODUCER_THREADS))
-                        _mbar_init(
-                            base + Int32(self.ws_bar_a_empty + 8 * st), Int32(self.ws_consumer_threads)
-                        )
-                    for st in cutlass.range_constexpr(self.ws_bc_stages):
-                        _mbar_init(base + Int32(self.ws_bar_bc_full + 8 * st), Int32(1))
-                        _mbar_init(
-                            base + Int32(self.ws_bar_bc_empty + 8 * st), Int32(self.ws_consumer_threads)
-                        )
-                    for st in cutlass.range_constexpr(_TILE_STAGES):
-                        _mbar_init(base + Int32(self.ws_bar_t_full + 8 * st), Int32(_PRODUCER_THREADS))
-                        _mbar_init(
-                            base + Int32(self.ws_bar_t_empty + 8 * st), Int32(self.ws_consumer_threads)
-                        )
-                    _fence_mbar_init()
-                cute.arch.sync_threads()
-
-                self._ws_producer_fc2_slice(
-                    s, base, ptid, active_m,
-                    a_src, t0_w, t1_w, t0_global, t1_global,
-                    packed_route_indices, block_expert_ids, packed_route_count, descriptor_map,
-                    tier0_num_experts, tier1_num_experts, tier0_fc2_experts, tier1_fc2_experts,
-                    workspace,
-                )
-
-                cute.arch.sync_threads()
-                if ptid == Int32(0):
-                    _fence_acq_rel_gpu()
-                    gemm_done_addr = get_ptr_as_int64(workspace, Int64(_WS_FC2_GEMM_DONE_OFF) + Int64(s))
-                    _atom_add_acq_rel_gpu(gemm_done_addr, Int32(1))
-                    while _ld_global_acquire_gpu_i32(gemm_done_addr) < Int32(gdim):
-                        _nanosleep(Int32(32))
-                cute.arch.sync_threads()
-
-                if cutlass.const_expr(self.ws_fc2_n_slices > 1):
-                    if s + Int32(1) < Int32(self.ws_fc2_n_slices):
-                        cute.arch.sync_threads()
-                        if ptid == Int32(0):
-                            fin_done_addr = get_ptr_as_int64(workspace, Int64(_WS_FC2_FIN_DONE_OFF) + Int64(s))
-                            _atom_add_acq_rel_gpu(fin_done_addr, Int32(1))
-                            while _ld_global_acquire_gpu_i32(fin_done_addr) < Int32(gdim):
-                                _nanosleep(Int32(32))
-                        cute.arch.sync_threads()
-                s += Int32(1)
+            self._ws_producer_fc2_af(
+                base, tid - Int32(self.ws_consumer_slots), active_m,
+                a_src, t0_w, t1_w, t0_global, t1_global,
+                packed_route_indices, block_expert_ids, packed_route_count, descriptor_map,
+                tier0_num_experts, tier1_num_experts, tier0_fc2_experts, tier1_fc2_experts,
+                workspace,
+            )
         else:
             if cutlass.const_expr(self.ws_setmaxnreg):
                 cute.arch.warpgroup_reg_alloc(_CONSUMER_REGS)
-            s = Int32(0)
-            while s < Int32(self.ws_fc2_n_slices):
-                cute.arch.sync_threads()
-                if tid < Int32(self.ws_consumer_threads):
-                    self._ws_consumer_fc2_slice(base, tid, fc2_buf)
-                cute.arch.sync_threads()
-                cute.arch.sync_threads()
-                if tid < Int32(self.ws_consumer_threads):
-                    self._syav_finalize_fc2_slice(
-                        s, fc2_buf, output_flat, topk_weights, raw_topk_ids, global_to_combined,
-                        down_svh, weight_num_experts, route_num_experts, active_m,
-                        tid, Int32(bidx), Int32(gdim),
-                    )
-                if cutlass.const_expr(self.ws_fc2_n_slices > 1):
-                    if s + Int32(1) < Int32(self.ws_fc2_n_slices):
-                        cute.arch.sync_threads()
-                        cute.arch.sync_threads()
-                s += Int32(1)
+            if tid < Int32(self.ws_consumer_threads):
+                self._ws_consumer_fc2_af(
+                    base, tid, Int64(0), fc2_buf, output_flat, topk_weights, raw_topk_ids,
+                    global_to_combined, down_svh, weight_num_experts, route_num_experts,
+                    workspace,
+                )
 
     # ==================================================================
     # WEAPON 3: 32x512 non-sliced FC2 for large M (halves activated loads)
