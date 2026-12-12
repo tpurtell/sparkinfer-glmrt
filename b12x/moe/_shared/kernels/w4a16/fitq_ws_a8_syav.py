@@ -115,6 +115,19 @@ def sm120_syav_a8_override(cfg: dict[str, Any] | None) -> Iterator[None]:
 
 
 @dsl_user_op
+def _store_mma_rows(addr: Int32, w0, w1, w2, w3, *, loc=None, ip=None):
+    """Store four packed MMA fragments to an 8x32 FP16 slab."""
+    _asm(
+        None,
+        [Int32(addr).ir_value(loc=loc, ip=ip)]
+        + [Uint32(w).ir_value(loc=loc, ip=ip) for w in (w0, w1, w2, w3)],
+        "stmatrix.sync.aligned.m8n8.x4.shared.b16 [$0], {$1,$2,$3,$4};",
+        "r,r,r,r,r",
+        side_effects=True, loc=loc, ip=ip,
+    )
+
+
+@dsl_user_op
 def _a8_rescale_x4(
     f0: Float32,
     f1: Float32,
@@ -434,6 +447,7 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
             self.ws_coop_fc2 = False
             self._coop_fc2_layout = None
 
+        self.ws_store_matrix = self.ws_gather_routes and self.ws_fc1_up_rows == 8
         self._ws_set_phase(True)
         max_smem = max(
             self._layout_fc1["smem_bytes"],
@@ -931,6 +945,8 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                 w.append(
                     Int32(pack_f32x2_to_f16x2(acc[o][0] * (rs0 * scale), acc[o + 1][0] * (rs1 * scale)))
                 )
+        if cutlass.const_expr(self.ws_store_matrix):
+            return Uint32(w[0]), Uint32(w[1]), Uint32(w[2]), Uint32(w[3])
         t0 = cute.arch.shuffle_sync_bfly(cutlass.select_(b1 != Int32(0), w[0], w[2]), offset=2)
         t1 = cute.arch.shuffle_sync_bfly(cutlass.select_(b1 != Int32(0), w[1], w[3]), offset=2)
         w[2] = cutlass.select_(b1 != Int32(0), w[2], t0)
@@ -982,7 +998,14 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                     w0, w1, w2, w3 = self._ws_quad_pack_f16_sm120_a8(
                         acc, fitq_sc_u32, gscale, mb, rh, b0, b1
                     )
-                    if row < valid:
+                    if cutlass.const_expr(self.ws_store_matrix):
+                        # Each group of eight lanes supplies the eight row
+                        # addresses for one of the four adjacent m8n8 tiles.
+                        r = Int32(16 * mb + 8 * rh) + (lane & Int32(7))
+                        addr = base + Int32(self.ws_gate_hi_off) + r * Int32(row_bytes)
+                        addr += cw * Int32(64) + (lane >> Int32(3)) * Int32(16)
+                        _store_mma_rows(addr, w0, w1, w2, w3)
+                    elif row < valid:
                         st_shared_v4_u32(gate_base + row * Int32(row_bytes), w0, w1, w2, w3)
 
     @cute.jit
@@ -1046,6 +1069,8 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
         act_col0_i64 = Int64(act_col0)
         act_meta_off = isz_i64 + Int64(act_kb) * Int64(8)
         topk_weights_base = get_ptr_as_int64(topk_weights, Int64(0))
+        if cutlass.const_expr(self.ws_gather_routes):
+            w_lanes, _ = self._ws_route_gather(hdr, tid, topk_weights_base)
         tok_exp_base = get_ptr_as_int64(workspace, Int64(0)) + Int64(self.ws_tok_exp_off)
 
         row_bytes = self.ws_gate_row_bytes
@@ -1074,7 +1099,11 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                         slab_base = Int32(16 * mb + 8 * rh + sub * sub_rows)
                         if _warp_all_i32((slab_base < valid).to(Int32)) != Int32(0):
                             sub_lo = Int32(sub * sub_rows)
-                            if cutlass.const_expr(sub_rows == 8) or (
+                            if cutlass.const_expr(self.ws_store_matrix):
+                                addr = up_tmp + (lane & Int32(7)) * Int32(row_bytes)
+                                addr += cw * Int32(64) + (lane >> Int32(3)) * Int32(16)
+                                _store_mma_rows(addr, w0, w1, w2, w3)
+                            elif cutlass.const_expr(sub_rows == 8) or (
                                 row_in_8 >= sub_lo and row_in_8 < sub_lo + Int32(sub_rows)
                             ):
                                 st_shared_v4_u32(
@@ -1179,6 +1208,9 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                                         row_base = act_base_ptr + Int64(route) * Int64(
                                             (self.intermediate_size + self.intermediate_size // 16 + 15) & ~15
                                         )
+                                        route_weight = None
+                                        if cutlass.const_expr(self.ws_gather_routes):
+                                            route_weight = cute.arch.shuffle_sync(w_lanes, r_full >> Int32(2))
                                         self._quantize_and_store_a8_warp(
                                             ho0, ho1, ho2, ho3, lane, odd, src_lane,
                                             row_base + act_col0_i64,
@@ -1187,6 +1219,7 @@ class FitqMixedTrellisSM120SyAvWSA8Kernel(CoopSM120SyAvA8Mixin, FitqMixedTrellis
                                             topk_weights_base,
                                             tok_exp_base,
                                             self.ws_stream_store,
+                                            route_weight,
                                         )
                             if cutlass.const_expr(self.ws_n == 256):
                                 _consumer_bar_sync()

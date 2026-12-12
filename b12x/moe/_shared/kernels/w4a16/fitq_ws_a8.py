@@ -1862,6 +1862,14 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         self.ws_claim_state_words = 0
         self.ws_rot_ctas_per_sm = int(self.WS_ROT_CTAS_PER_SM)
 
+        # Four warps own each 128-column half in both epilogues. On long
+        # SM120 tiles each warp can gather all its route metadata in one LDG.
+        self.ws_gather_routes = (
+            cc == (12, 0) and int(d.size_m) >= 1024 and block == 64
+            and (hidden, inter, int(d.top_k)) in ((2048, 512, 8), (2048, 1536, 4))
+            and not self.broadcast_suh and not self.broadcast_svh
+            and fc2_ep_rows in (None, 4)
+        )
         self.ws_target_cc = cc
         if prerotate is None:
             self.ws_prerotate_a8 = fitq_ws_a8_prerotate_default(
@@ -2056,7 +2064,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             self._layout_fc1["bc_stages"],
             self._layout_fc2["a_stages"],
             self._layout_fc2["bc_stages"],
-        )
+        ) + (("gather_routes_v1",) if self.ws_gather_routes else ())
 
     def _ws_set_phase(self, is_fc1: bool):
         tile_n = self.ws_tiles[0] if is_fc1 else self.ws_tiles[1]
@@ -2289,6 +2297,20 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
     # ------------------------------------------------------------------
 
     @cute.jit
+    def _ws_route_gather(self, hdr: Int32, tid: Int32, weight_base: Int64, exp_base=None):
+        """Keep one row per lane, broadcasting it as each H128 reaches its epilogue."""
+        row = (tid & Int32(15)) * Int32(4) + ((tid >> Int32(5)) & Int32(3))
+        route = ld_shared_i32_relaxed(hdr + Int32(4 * _FITQ_TILE_HEADER_WORDS) + row * Int32(4))
+        # Invalid slots are masked by the epilogue. Use a legal address even
+        # for those lanes so the two gathers issue without branch divergence.
+        safe = cutlass.select_(route >= Int32(0), route, Int32(0))
+        weight = ld_global_nc_u32(weight_base + Int64(safe) * Int64(4))
+        exponent = Uint32(0)
+        if cutlass.const_expr(exp_base is not None):
+            exponent = ld_global_nc_u32(exp_base + Int64(safe // Int32(self.top_k)) * Int64(4))
+        return weight, exponent
+
+    @cute.jit
     def _quantize_and_store_a8_warp(
         self,
         h0: Float32,
@@ -2304,6 +2326,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         topk_weights_base: Int64,
         tok_exp_base: Int64,
         stream_store: cutlass.Constexpr,
+        route_weight=None,
     ):
         """Quantize 128 unscaled H128 elems across one warp -> IMMA-order INT8 + (a_sc, t6_bias) + tok_exp."""
         amax = _fmax_abs_f32(_fmax_abs_f32(Float32(0.0), h0), h1)
@@ -2343,9 +2366,12 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
             else:
                 st_global_v2_u32(meta_addr, _f32_as_u32(a_sc), _f32_as_u32(t6_b))
             tok = route // Int32(self.top_k)
-            wt_abs = _fabs_f32(
-                u32_as_f32(ld_global_nc_u32(topk_weights_base + Int64(route) * Int64(4)))
-            )
+            if cutlass.const_expr(route_weight is not None):
+                wt_abs = _fabs_f32(u32_as_f32(route_weight))
+            else:
+                wt_abs = _fabs_f32(
+                    u32_as_f32(ld_global_nc_u32(topk_weights_base + Int64(route) * Int64(4)))
+                )
             a_nz = (_f32_as_u32(a_sc) & Uint32(0x7FFFFFFF)) > Uint32(0)
             w_nz = (_f32_as_u32(wt_abs) & Uint32(0x7FFFFFFF)) > Uint32(0)
             if a_nz and w_nz:
@@ -4411,6 +4437,8 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         act_col0_i64 = Int64(act_col0)
         act_meta_off = isz_i64 + Int64(act_kb) * Int64(8)
         topk_weights_base = get_ptr_as_int64(topk_weights, Int64(0))
+        if cutlass.const_expr(self.ws_gather_routes):
+            w_lanes, _ = self._ws_route_gather(hdr, tid, topk_weights_base)
         tok_exp_base = get_ptr_as_int64(workspace, Int64(0)) + Int64(self.ws_tok_exp_off)
 
         up_tmp = base + Int32(self.ws_fc2_meta_off)
@@ -4555,6 +4583,9 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                     row_base = act_base_ptr + Int64(route) * Int64(
                                         (self.intermediate_size + self.intermediate_size // 16 + 15) & ~15
                                     )
+                                    route_weight = None
+                                    if cutlass.const_expr(self.ws_gather_routes):
+                                        route_weight = cute.arch.shuffle_sync(w_lanes, r_full >> Int32(2))
                                     self._quantize_and_store_a8_warp(
                                         ho0, ho1, ho2, ho3, lane, odd, src_lane,
                                         row_base + act_col0_i64,
@@ -4563,6 +4594,7 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                         topk_weights_base,
                                         tok_exp_base,
                                         self.ws_stream_store,
+                                        route_weight,
                                     )
                             if cutlass.const_expr(self.ws_n == 256):
                                 _consumer_bar_sync()
@@ -4645,6 +4677,9 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
         tok_exp_base = ws_base + Int64(self.ws_tok_exp_off)
         wt_base = get_ptr_as_int64(topk_weights, Int64(0))
 
+        if cutlass.const_expr(self.ws_gather_routes):
+            w_lanes, e_lanes = self._ws_route_gather(hdr, tid, wt_base, tok_exp_base)
+
         fitq_sc = []
         sc_col = cw * Int32(32) + Int32(2) * q
         for w_idx in cutlass.range_constexpr(4):
@@ -4704,8 +4739,13 @@ class FitqMixedTrellisWSA8Kernel(W4A16MixedTrellisKernel):
                                     if cutlass.const_expr((self.top_k & (self.top_k - 1)) == 0)
                                     else route // Int32(self.top_k)
                                 )
-                                wt = u32_as_f32(ld_global_nc_u32(wt_base + Int64(route) * Int64(4)))
-                                e_max = ld_global_nc_u32(tok_exp_base + Int64(tok) * Int64(4))
+                                if cutlass.const_expr(self.ws_gather_routes):
+                                    src = slab_base >> Int32(2)
+                                    wt = u32_as_f32(cute.arch.shuffle_sync(w_lanes, src))
+                                    e_max = cute.arch.shuffle_sync(e_lanes, src)
+                                else:
+                                    wt = u32_as_f32(ld_global_nc_u32(wt_base + Int64(route) * Int64(4)))
+                                    e_max = ld_global_nc_u32(tok_exp_base + Int64(tok) * Int64(4))
                                 h0, h1, h2, h3 = _had128_quad_unscaled_branchless(
                                     u32_as_f32(u0), u32_as_f32(u1), u32_as_f32(u2), u32_as_f32(u3),
                                     sg0, sg1, sg2, sg3, sg4,
