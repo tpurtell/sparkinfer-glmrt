@@ -635,3 +635,107 @@ def test_bind_mixed_trellis_ungated_requires_gate_suh_none(monkeypatch) -> None:
         gate_experts=(0, 0), up_experts=(num_live, 0),
     )
     assert binding.gate_suh_ptr._pointer == binding.up_suh_ptr._pointer == up_suh.data_ptr()
+
+
+@pytest.mark.parametrize("size_m,expected_ctas_per_sm,expected_fc2_chunk", [
+    (1, 4, 1),
+    (16, 4, 8),
+    (80, 4, 8),
+    (128, 4, 8),
+])
+@pytest.mark.parametrize("tier1_bits", [5, 6])
+@pytest.mark.parametrize("fc2_dtype", ["bf16", "fp16"])
+def test_sm121_ungated_k4_decode_construction_and_cache_key(
+    monkeypatch,
+    size_m: int,
+    expected_ctas_per_sm: int,
+    expected_fc2_chunk: int,
+    tier1_bits: int,
+    fc2_dtype: str,
+) -> None:
+    """W4A16MixedTrellisUngatedK4Decode constructs cleanly across K4/K5/K6,
+    cap=1..128, bf16/fp16, preserves parent SMEM budget, and keeps zero live dims
+    in __cache_key__."""
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis_ergo_k4 import (
+        W4A16MixedTrellisUngatedK4Decode,
+    )
+
+    _mock_cuda_props(monkeypatch)
+    kw = _base_ungated_moe_kwargs(
+        size_m=size_m,
+        intermediate_size=768,
+        fc2_dtype=fc2_dtype,
+        max_m_blocks=512,
+    )
+    d = W4A16FusedMoeKernel(**kw)
+    t0 = W4A16FusedMoeKernel(**{**kw, "num_experts": 15, "trellis_bits": 4})
+    t1 = W4A16FusedMoeKernel(**{**kw, "num_experts": 1, "trellis_bits": tier1_bits})
+    k = W4A16MixedTrellisUngatedK4Decode(
+        driver=d,
+        tier0=t0,
+        tier1=t1,
+        descriptor_bits=9,
+        compact_weights=True,
+        preserve_parent_shared_words=True,
+    )
+    assert k.is_m1_bucket is (size_m == 1)
+    assert k.fc2_is_bf16 is (fc2_dtype == "bf16")
+    assert k.fc2_max_chunk == expected_fc2_chunk
+    # K4/K5 fits <= 24 KB SMEM (4 CTAs/SM); K6 fits 3 CTAs/SM.
+    assert k.persistent_ctas_per_sm == (expected_ctas_per_sm if tier1_bits <= 5 else 3)
+    assert "sm121_ungated_k4_decode_persistent" in repr(k.__cache_key__)
+    # Identical static config produces identical cache key.
+    k2 = W4A16MixedTrellisUngatedK4Decode(
+        driver=d,
+        tier0=t0,
+        tier1=t1,
+        descriptor_bits=9,
+        compact_weights=True,
+        preserve_parent_shared_words=True,
+    )
+    assert k.__cache_key__ == k2.__cache_key__
+
+
+def test_sm121_ungated_k4_decode_fail_closed_guards(monkeypatch) -> None:
+    """W4A16MixedTrellisUngatedK4Decode rejects gated, >128 cap, non-m8, and non-relu2."""
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis_ergo_k4 import (
+        W4A16MixedTrellisUngatedK4Decode,
+    )
+
+    _mock_cuda_props(monkeypatch)
+    for bad_kw in (
+        {"activation": "silu", "fc2_dtype": "fp16"},
+        {"size_m": 256},
+        {"moe_block_size": 16},
+    ):
+        kw = _base_ungated_moe_kwargs(**bad_kw)
+        d = W4A16FusedMoeKernel(**kw)
+        t0 = W4A16FusedMoeKernel(**{**kw, "num_experts": 15, "trellis_bits": 4})
+        t1 = W4A16FusedMoeKernel(**{**kw, "num_experts": 1, "trellis_bits": 5})
+        with pytest.raises(ValueError, match="W4A16MixedTrellisUngatedK4Decode"):
+            W4A16MixedTrellisUngatedK4Decode(
+                driver=d, tier0=t0, tier1=t1, compact_weights=True
+            )
+
+
+def test_expert_partial_checked_pdl_and_nvfp4r_row_warps() -> None:
+    """ExpertPartialChecked defaults to use_pdl=True and row_warps=16 on wide nvfp4r
+    without altering 6-pointer ExpertPartial."""
+    ep_chk_nv = ExpertPartialChecked(8192, 8, "nvfp4r", rotated=True, fc2_dtype="bf16")
+    assert ep_chk_nv.use_pdl is True
+    assert ep_chk_nv.row_warps == 16
+    assert ep_chk_nv.row_threads == 512
+    assert ep_chk_nv.row_slabs == 4
+
+    ep_chk_small = ExpertPartialChecked(1024, 8, "nvfp4r", rotated=True, fc2_dtype="bf16")
+    assert ep_chk_small.row_warps == 8
+    assert ep_chk_small.row_threads == 256
+    assert ep_chk_small.row_slabs == 1
+
+    ep_chk_i8 = ExpertPartialChecked(8192, 8, "i8", rotated=True, fc2_dtype="bf16")
+    assert ep_chk_i8.use_pdl is True
+
+    # 6-pointer shipping ExpertPartial retains original attributes untouched.
+    ep_base = ExpertPartial(4096, 8, "nvfp4", rotated=True)
+    assert not hasattr(ep_base, "use_pdl")
+    assert not hasattr(ep_base, "row_warps")

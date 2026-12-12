@@ -820,15 +820,148 @@ class ExpertPartial(PartialWriter):
                     cute.arch.sync_threads()
 
 
+from cutlass import Uint64
+from b12x._lib.intrinsics import create_l2_evict_first_policy, f16x2_to_f32x2
+from .kernel import _lane_bit_sign_f32
+
+
+@dsl_user_op
+def _bf16x2_to_f32x2(packed: Uint32, *, loc=None, ip=None):
+    """Exact bit-for-bit unpack of packed bf16x2 (lo, hi) to two float32 values."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Uint32(packed).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b32 lo, hi;
+            shl.b32 lo, $2, 16;
+            and.b32 hi, $2, 0xFFFF0000;
+            mov.b32 $0, lo;
+            mov.b32 $1, hi;
+        }
+        """,
+        "=f,=f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_v2_u32_pred(addr: Int64, pred: Int32, *, loc=None, ip=None):
+    """Predicated read-only 64-bit load (safe before griddepcontrol_wait for static svh)."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip), Int32(pred).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .pred p;
+            setp.ne.s32 p, $3, 0;
+            @p ld.global.nc.v2.u32 {$0, $1}, [$2];
+            @!p mov.b32 $0, 0;
+            @!p mov.b32 $1, 0;
+        }
+        """,
+        "=r,=r,l,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_v2_u32_ef_pred_barrier(
+    addr: Int64, pred: Int32, policy: Uint64, *, loc=None, ip=None
+):
+    """L2 evict-first 64-bit load ordered strictly after griddepcontrol_wait."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Int32(pred).ir_value(loc=loc, ip=ip),
+            Uint64(policy).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .pred p;
+            setp.ne.s32 p, $3, 0;
+            @p ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {$0, $1}, [$2], $4;
+            @!p mov.b32 $0, 0;
+            @!p mov.b32 $1, 0;
+        }
+        """,
+        "=r,=r,l,r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_v4_u32_barrier(addr: Int64, *, loc=None, ip=None):
+    """128-bit load ordered strictly after griddepcontrol_wait (unrotated FP32 fc2)."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
 class ExpertPartialChecked(ExpertPartial):
     """Fail-closed variant of ``ExpertPartial`` with a 7th ``nonfinite_flag`` pointer.
 
     Checks post-Hadamard/``down_svh`` values (before any quantizer sanitization) and
     quantizer scales for NaN/Inf. Clean finite paths emit zero global atomic traffic;
     only a warp observing a non-finite value sets ``*nonfinite_flag |= 1`` from lane 0.
+
+    Uses PDL (``use_pdl=True``) to overlap launch and static ``svh`` preloads with
+    the predecessor MoE tail, barrier-ordered 64-bit evict-first ``fc2`` loads
+    strictly after ``griddepcontrol_wait()``, exact vectorized BF16/FP16 unpacking,
+    hoisted branchless H128 signs, and wide-CTA ``nvfp4r`` row sweeps.
     """
 
-    def __init__(self, width, topk, format, rotated=True, *, fc2_dtype="fp16", check_nonfinite=True):
+    def __init__(
+        self,
+        width,
+        topk,
+        format,
+        rotated=True,
+        *,
+        fc2_dtype="fp16",
+        check_nonfinite=True,
+        row_warps=None,
+        use_pdl=True,
+    ):
         if check_nonfinite is not True:
             raise ValueError("ExpertPartialChecked requires check_nonfinite=True")
         super().__init__(
@@ -839,6 +972,34 @@ class ExpertPartialChecked(ExpertPartial):
             fc2_dtype=fc2_dtype,
             check_nonfinite=True,
         )
+        self.use_pdl = bool(use_pdl)
+        if row_warps is not None:
+            rw = int(row_warps)
+            if rw not in (8, 16, 32) or (format == "nvfp4r" and width % (rw * 128) != 0):
+                raise ValueError(f"invalid row_warps={rw} for width={width} format={format}")
+            self.row_warps = rw
+        elif format == "nvfp4r" and self.nvfp4r_full_smem and width >= 2048 and width % 2048 == 0:
+            self.row_warps = 16
+        else:
+            self.row_warps = 8
+        self.row_threads = self.row_warps * 32
+        self.row_slab_cols = self.row_warps * 128
+        self.row_slabs = width // self.row_slab_cols if format == "nvfp4r" else 0
+
+    def _row_storage_checked(self):
+        code_n = self.width // 2 if self.nvfp4r_full_smem else 512
+        scale_n = self.width // 16 if self.nvfp4r_full_smem else 64
+        maxima_n = self.row_warps
+
+        class Storage:
+            pass
+
+        Storage.__annotations__ = {
+            "maxima": cute.struct.Align[cute.struct.MemRange[Float32, maxima_n], 16],
+            "codes": cute.struct.Align[cute.struct.MemRange[Uint8, code_n], 16],
+            "scales": cute.struct.Align[cute.struct.MemRange[Uint8, scale_n], 16],
+        }
+        return cute.struct(Storage)
 
     @cute.jit
     def __call__(self, fc2: cute.Pointer, svh: cute.Pointer, ids: cute.Pointer,
@@ -850,8 +1011,13 @@ class ExpertPartialChecked(ExpertPartial):
             if const_expr(self.format == "nvfp4r"):
                 self.row_kernel_checked(
                     fc2, svh, ids, expert_map, row_map, out, nonfinite_flag,
-                    rows, local_experts, experts, self._row_storage(),
-                ).launch(grid=(region_rows * Int32(self.topk), 1, 1), block=(256, 1, 1), stream=stream)
+                    rows, local_experts, experts, self._row_storage_checked(),
+                ).launch(
+                    grid=(region_rows * Int32(self.topk), 1, 1),
+                    block=(self.row_threads, 1, 1),
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
             else:
                 self.slab_kernel_checked(
                     fc2, svh, ids, expert_map, row_map, out, nonfinite_flag,
@@ -860,7 +1026,41 @@ class ExpertPartialChecked(ExpertPartial):
                     grid=(region_rows * Int32(self.topk * self.grid_z), 1, 1),
                     block=(self.threads, 1, 1),
                     stream=stream,
+                    use_pdl=self.use_pdl,
                 )
+
+    @cute.jit
+    def _unpack_and_unrotate_quad(
+        self,
+        p01: Uint32,
+        p23: Uint32,
+        sp01: Uint32,
+        sp23: Uint32,
+        valid_expert: Int32,
+        sg0: Float32,
+        sg1: Float32,
+        sg2: Float32,
+        sg3: Float32,
+        sg4: Float32,
+    ):
+        v0, v1, v2, v3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+        if valid_expert != Int32(0):
+            if const_expr(self.fc2_dtype == "bf16"):
+                f0, f1 = _bf16x2_to_f32x2(p01)
+                f2, f3 = _bf16x2_to_f32x2(p23)
+            else:
+                f0, f1 = f16x2_to_f32x2(p01)
+                f2, f3 = f16x2_to_f32x2(p23)
+            h0, h1, h2, h3 = self.hadamard._had128_quad_branchless(
+                f0, f1, f2, f3, sg0, sg1, sg2, sg3, sg4
+            )
+            s0, s1 = f16x2_to_f32x2(sp01)
+            s2, s3 = f16x2_to_f32x2(sp23)
+            v0 = h0 * s0
+            v1 = h1 * s1
+            v2 = h2 * s2
+            v3 = h3 * s3
+        return v0, v1, v2, v3
 
     @cute.jit
     def _stage_quad_checked(self, v0: Float32, v1: Float32, v2: Float32, v3: Float32,
@@ -925,11 +1125,11 @@ class ExpertPartialChecked(ExpertPartial):
             lane = thread & Int32(31)
 
             fc2_addr = Int64(fc2_ptr.toint())
+            svh_addr = Int64(svh_ptr.toint())
             out_addr = Int64(out_ptr.toint())
             nonfinite_addr = Int64(nonfinite_flag_ptr.toint())
-            fc2 = _view(fc2_ptr)
-            svh = _view(svh_ptr)
             expert = Int32(0)
+            valid_expert = Int32(0)
             if const_expr(self.rotated):
                 ids = _view(ids_ptr)
                 expert_map = _view(expert_map_ptr)
@@ -937,6 +1137,7 @@ class ExpertPartialChecked(ExpertPartial):
                 expert = Int32(-1)
                 if raw >= Int32(0) and raw < experts:
                     expert = Int32(expert_map[Int64(raw)])
+                valid_expert = (expert >= Int32(0) and expert < local_experts).to(Int32)
 
             storage = cutlass.memory.SmemAllocator().allocate(Storage)
             codes_smem = shared_ptr_to_u32(storage.codes.data_ptr())
@@ -946,22 +1147,97 @@ class ExpertPartialChecked(ExpertPartial):
             source_elem = (row * Int64(self.topk) + route) * Int64(self.width)
             tile_col0 = tile * Int64(self.tile_cols)
 
+            # Preload static down_svh scales before griddepcontrol_wait() so cold
+            # LPDDR5X svh fetches overlap with the predecessor FC2 tail.
+            pre_sp01 = []
+            pre_sp23 = []
+            if const_expr(self.rotated):
+                svh_row_off = Int64(expert) * Int64(self.width)
+                for s in cutlass.range_constexpr(self.slabs_per_cta):
+                    col = tile_col0 + Int64(s * self.slab_cols) + Int64(thread) * Int64(4)
+                    sp01, sp23 = _ld_global_nc_v2_u32_pred(
+                        svh_addr + (svh_row_off + col) * Int64(2), valid_expert
+                    )
+                    pre_sp01.append(sp01)
+                    pre_sp23.append(sp23)
+
+            if const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
+
+            fc2_policy = create_l2_evict_first_policy()
             nf = Uint32(0)
-            if const_expr((not self.rotated) and self.slabs_per_cta == 2):
+            if const_expr(self.rotated):
+                sg0 = _lane_bit_sign_f32(lane, Int32(1))
+                sg1 = _lane_bit_sign_f32(lane, Int32(2))
+                sg2 = _lane_bit_sign_f32(lane, Int32(4))
+                sg3 = _lane_bit_sign_f32(lane, Int32(8))
+                sg4 = _lane_bit_sign_f32(lane, Int32(16))
+                if const_expr(self.slabs_per_cta == 2):
+                    lc0 = Int64(thread) * Int64(4)
+                    lc1 = Int64(self.slab_cols) + Int64(thread) * Int64(4)
+                    c0 = tile_col0 + lc0
+                    c1 = tile_col0 + lc1
+                    p01_0, p23_0 = _ld_global_nc_v2_u32_ef_pred_barrier(
+                        fc2_addr + (source_elem + c0) * Int64(2), valid_expert, fc2_policy
+                    )
+                    p01_1, p23_1 = _ld_global_nc_v2_u32_ef_pred_barrier(
+                        fc2_addr + (source_elem + c1) * Int64(2), valid_expert, fc2_policy
+                    )
+                    a0, a1, a2, a3 = self._unpack_and_unrotate_quad(
+                        p01_0, p23_0, pre_sp01[0], pre_sp23[0], valid_expert,
+                        sg0, sg1, sg2, sg3, sg4,
+                    )
+                    nf = nf | self._stage_quad_checked(
+                        a0, a1, a2, a3, c0, lc0, Int32(0), warp, lane,
+                        codes_smem, scales_smem, zps_smem,
+                    )
+                    b0, b1, b2, b3 = self._unpack_and_unrotate_quad(
+                        p01_1, p23_1, pre_sp01[1], pre_sp23[1], valid_expert,
+                        sg0, sg1, sg2, sg3, sg4,
+                    )
+                    nf = nf | self._stage_quad_checked(
+                        b0, b1, b2, b3, c1, lc1, Int32(1), warp, lane,
+                        codes_smem, scales_smem, zps_smem,
+                    )
+                else:
+                    for s in cutlass.range_constexpr(self.slabs_per_cta):
+                        lc = Int64(s * self.slab_cols) + Int64(thread) * Int64(4)
+                        col = tile_col0 + lc
+                        p01, p23 = _ld_global_nc_v2_u32_ef_pred_barrier(
+                            fc2_addr + (source_elem + col) * Int64(2), valid_expert, fc2_policy
+                        )
+                        v0, v1, v2, v3 = self._unpack_and_unrotate_quad(
+                            p01, p23, pre_sp01[s], pre_sp23[s], valid_expert,
+                            sg0, sg1, sg2, sg3, sg4,
+                        )
+                        nf = nf | self._stage_quad_checked(
+                            v0, v1, v2, v3, col, lc, Int32(s), warp, lane,
+                            codes_smem, scales_smem, zps_smem,
+                        )
+            elif const_expr(self.slabs_per_cta == 2):
                 lc0 = Int64(thread) * Int64(4)
                 lc1 = Int64(self.slab_cols) + Int64(thread) * Int64(4)
                 c0 = tile_col0 + lc0
                 c1 = tile_col0 + lc1
-                a0, a1, a2, a3 = self._load_quad(fc2_addr, fc2, svh, source_elem, expert, c0, lane, local_experts)
-                b0, b1, b2, b3 = self._load_quad(fc2_addr, fc2, svh, source_elem, expert, c1, lane, local_experts)
-                nf = nf | self._stage_quad_checked(a0, a1, a2, a3, c0, lc0, Int32(0), warp, lane, codes_smem, scales_smem, zps_smem)
-                nf = nf | self._stage_quad_checked(b0, b1, b2, b3, c1, lc1, Int32(1), warp, lane, codes_smem, scales_smem, zps_smem)
+                u0, u1, u2, u3 = _ld_global_nc_v4_u32_barrier(fc2_addr + (source_elem + c0) * Int64(4))
+                w0, w1, w2, w3 = _ld_global_nc_v4_u32_barrier(fc2_addr + (source_elem + c1) * Int64(4))
+                nf = nf | self._stage_quad_checked(
+                    u32_as_f32(u0), u32_as_f32(u1), u32_as_f32(u2), u32_as_f32(u3),
+                    c0, lc0, Int32(0), warp, lane, codes_smem, scales_smem, zps_smem,
+                )
+                nf = nf | self._stage_quad_checked(
+                    u32_as_f32(w0), u32_as_f32(w1), u32_as_f32(w2), u32_as_f32(w3),
+                    c1, lc1, Int32(1), warp, lane, codes_smem, scales_smem, zps_smem,
+                )
             else:
                 for s in cutlass.range_constexpr(self.slabs_per_cta):
                     lc = Int64(s * self.slab_cols) + Int64(thread) * Int64(4)
                     col = tile_col0 + lc
-                    v0, v1, v2, v3 = self._load_quad(fc2_addr, fc2, svh, source_elem, expert, col, lane, local_experts)
-                    nf = nf | self._stage_quad_checked(v0, v1, v2, v3, col, lc, Int32(s), warp, lane, codes_smem, scales_smem, zps_smem)
+                    u0, u1, u2, u3 = _ld_global_nc_v4_u32_barrier(fc2_addr + (source_elem + col) * Int64(4))
+                    nf = nf | self._stage_quad_checked(
+                        u32_as_f32(u0), u32_as_f32(u1), u32_as_f32(u2), u32_as_f32(u3),
+                        col, lc, Int32(s), warp, lane, codes_smem, scales_smem, zps_smem,
+                    )
 
             fault_mask = _ballot_sync_nz(nf)
             if lane == Int32(0) and fault_mask != Uint32(0):
@@ -1035,21 +1311,22 @@ class ExpertPartialChecked(ExpertPartial):
             thread = Int32(cute.arch.thread_idx()[0])
             warp = thread >> Int32(5)
             lane = thread & Int32(31)
-            slabs = self.width // 1024
+            slabs = self.row_slabs
+            preload_slabs = slabs if slabs <= 4 else 4
 
             fc2_addr = Int64(fc2_ptr.toint())
+            svh_addr = Int64(svh_ptr.toint())
             out_addr = Int64(out_ptr.toint())
             nonfinite_addr = Int64(nonfinite_flag_ptr.toint())
-            fc2 = _view(fc2_ptr)
-            svh = _view(svh_ptr)
 
             storage = cutlass.memory.SmemAllocator().allocate(Storage)
-            maxima = storage.maxima.get_tensor(cute.make_layout((8,)))
+            maxima = storage.maxima.get_tensor(cute.make_layout((self.row_warps,)))
             codes_smem = shared_ptr_to_u32(storage.codes.data_ptr())
             scales_smem = shared_ptr_to_u32(storage.scales.data_ptr())
 
             source_elem = (row * Int64(self.topk) + route) * Int64(self.width)
             expert = Int32(0)
+            valid_expert = Int32(0)
             if const_expr(self.rotated):
                 ids = _view(ids_ptr)
                 expert_map = _view(expert_map_ptr)
@@ -1057,35 +1334,123 @@ class ExpertPartialChecked(ExpertPartial):
                 expert = Int32(-1)
                 if raw >= Int32(0) and raw < experts:
                     expert = Int32(expert_map[Int64(raw)])
+                valid_expert = (expert >= Int32(0) and expert < local_experts).to(Int32)
 
+            pre_sp01 = []
+            pre_sp23 = []
+            svh_row_off = Int64(expert) * Int64(self.width)
+            if const_expr(self.rotated):
+                for i in cutlass.range_constexpr(preload_slabs):
+                    col = Int64(i * self.row_slab_cols) + Int64(thread) * Int64(4)
+                    sp01, sp23 = _ld_global_nc_v2_u32_pred(
+                        svh_addr + (svh_row_off + col) * Int64(2), valid_expert
+                    )
+                    pre_sp01.append(sp01)
+                    pre_sp23.append(sp23)
+
+            if const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
+
+            fc2_policy = create_l2_evict_first_policy()
             values = cute.make_rmem_tensor((4 * slabs,), Float32)
             amax = Float32(0.0)
             nf = Uint32(0)
-            for i in cutlass.range_constexpr(slabs):
-                col = Int64(i * 1024) + Int64(thread) * Int64(4)
-                v0, v1, v2, v3 = self._load_quad(fc2_addr, fc2, svh, source_elem, expert, col, lane, local_experts)
-                nf = (
-                    nf
-                    | _is_nonfinite_f32(v0)
-                    | _is_nonfinite_f32(v1)
-                    | _is_nonfinite_f32(v2)
-                    | _is_nonfinite_f32(v3)
-                )
-                values[4 * i] = v0
-                values[4 * i + 1] = v1
-                values[4 * i + 2] = v2
-                values[4 * i + 3] = v3
-                amax = cutlass.max(amax, cute.math.abs(v0))
-                amax = cutlass.max(amax, cute.math.abs(v1))
-                amax = cutlass.max(amax, cute.math.abs(v2))
-                amax = cutlass.max(amax, cute.math.abs(v3))
+            if const_expr(self.rotated):
+                sg0 = _lane_bit_sign_f32(lane, Int32(1))
+                sg1 = _lane_bit_sign_f32(lane, Int32(2))
+                sg2 = _lane_bit_sign_f32(lane, Int32(4))
+                sg3 = _lane_bit_sign_f32(lane, Int32(8))
+                sg4 = _lane_bit_sign_f32(lane, Int32(16))
+                if const_expr(slabs <= 4):
+                    p01s = []
+                    p23s = []
+                    for i in cutlass.range_constexpr(slabs):
+                        col = Int64(i * self.row_slab_cols) + Int64(thread) * Int64(4)
+                        p01, p23 = _ld_global_nc_v2_u32_ef_pred_barrier(
+                            fc2_addr + (source_elem + col) * Int64(2), valid_expert, fc2_policy
+                        )
+                        p01s.append(p01)
+                        p23s.append(p23)
+                    for i in cutlass.range_constexpr(slabs):
+                        v0, v1, v2, v3 = self._unpack_and_unrotate_quad(
+                            p01s[i], p23s[i], pre_sp01[i], pre_sp23[i], valid_expert,
+                            sg0, sg1, sg2, sg3, sg4,
+                        )
+                        nf = (
+                            nf
+                            | _is_nonfinite_f32(v0)
+                            | _is_nonfinite_f32(v1)
+                            | _is_nonfinite_f32(v2)
+                            | _is_nonfinite_f32(v3)
+                        )
+                        values[4 * i] = v0
+                        values[4 * i + 1] = v1
+                        values[4 * i + 2] = v2
+                        values[4 * i + 3] = v3
+                        amax = cutlass.max(amax, cute.math.abs(v0))
+                        amax = cutlass.max(amax, cute.math.abs(v1))
+                        amax = cutlass.max(amax, cute.math.abs(v2))
+                        amax = cutlass.max(amax, cute.math.abs(v3))
+                else:
+                    for i in cutlass.range_constexpr(slabs):
+                        col = Int64(i * self.row_slab_cols) + Int64(thread) * Int64(4)
+                        p01, p23 = _ld_global_nc_v2_u32_ef_pred_barrier(
+                            fc2_addr + (source_elem + col) * Int64(2), valid_expert, fc2_policy
+                        )
+                        if const_expr(i < preload_slabs):
+                            sp01, sp23 = pre_sp01[i], pre_sp23[i]
+                        else:
+                            sp01, sp23 = _ld_global_nc_v2_u32_pred(
+                                svh_addr + (svh_row_off + col) * Int64(2), valid_expert
+                            )
+                        v0, v1, v2, v3 = self._unpack_and_unrotate_quad(
+                            p01, p23, sp01, sp23, valid_expert,
+                            sg0, sg1, sg2, sg3, sg4,
+                        )
+                        nf = (
+                            nf
+                            | _is_nonfinite_f32(v0)
+                            | _is_nonfinite_f32(v1)
+                            | _is_nonfinite_f32(v2)
+                            | _is_nonfinite_f32(v3)
+                        )
+                        values[4 * i] = v0
+                        values[4 * i + 1] = v1
+                        values[4 * i + 2] = v2
+                        values[4 * i + 3] = v3
+                        amax = cutlass.max(amax, cute.math.abs(v0))
+                        amax = cutlass.max(amax, cute.math.abs(v1))
+                        amax = cutlass.max(amax, cute.math.abs(v2))
+                        amax = cutlass.max(amax, cute.math.abs(v3))
+            else:
+                for i in cutlass.range_constexpr(slabs):
+                    col = Int64(i * self.row_slab_cols) + Int64(thread) * Int64(4)
+                    u0, u1, u2, u3 = _ld_global_nc_v4_u32_barrier(fc2_addr + (source_elem + col) * Int64(4))
+                    v0, v1, v2, v3 = u32_as_f32(u0), u32_as_f32(u1), u32_as_f32(u2), u32_as_f32(u3)
+                    nf = (
+                        nf
+                        | _is_nonfinite_f32(v0)
+                        | _is_nonfinite_f32(v1)
+                        | _is_nonfinite_f32(v2)
+                        | _is_nonfinite_f32(v3)
+                    )
+                    values[4 * i] = v0
+                    values[4 * i + 1] = v1
+                    values[4 * i + 2] = v2
+                    values[4 * i + 3] = v3
+                    amax = cutlass.max(amax, cute.math.abs(v0))
+                    amax = cutlass.max(amax, cute.math.abs(v1))
+                    amax = cutlass.max(amax, cute.math.abs(v2))
+                    amax = cutlass.max(amax, cute.math.abs(v3))
+
             for shift in cutlass.range_constexpr(5):
                 amax = cutlass.max(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << shift))
             if lane == Int32(0):
                 maxima[warp] = amax
             cute.arch.sync_threads()
-            for w in cutlass.range_constexpr(8):
-                amax = cutlass.max(amax, Float32(maxima[w]))
+            amax = Float32(maxima[lane & Int32(self.row_warps - 1)])
+            for shift in cutlass.range_constexpr(self.row_warps.bit_length() - 1):
+                amax = cutlass.max(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << shift))
             bits, inverse = row_scale(amax)
             nf = (
                 nf
@@ -1101,7 +1466,7 @@ class ExpertPartialChecked(ExpertPartial):
                 )
             if const_expr(self.nvfp4r_full_smem):
                 for i in cutlass.range_constexpr(slabs):
-                    local_col = Int64(i * 1024) + Int64(thread) * Int64(4)
+                    local_col = Int64(i * self.row_slab_cols) + Int64(thread) * Int64(4)
                     s0 = values[4 * i] * inverse
                     s1 = values[4 * i + 1] * inverse
                     s2 = values[4 * i + 2] * inverse
@@ -1121,7 +1486,16 @@ class ExpertPartialChecked(ExpertPartial):
                 cute.arch.sync_threads()
                 code_v4s = (self.width // 2) // 16
                 scale_v4s = (self.width // 16) // 16
-                if const_expr(code_v4s == 256):
+                if const_expr(self.row_threads >= code_v4s + scale_v4s):
+                    if thread < Int32(code_v4s):
+                        off = thread * Int32(16)
+                        q0, q1, q2, q3 = ld_shared_v4_u32(codes_smem + off)
+                        st_global_v4_u32(dst_row + Int64(off), q0, q1, q2, q3)
+                    elif thread < Int32(code_v4s + scale_v4s):
+                        si = thread - Int32(code_v4s)
+                        sc0, sc1, sc2, sc3 = ld_shared_v4_u32(scales_smem + si * Int32(16))
+                        st_global_v4_u32(dst_row + Int64(self.width // 2) + Int64(si) * Int64(16), sc0, sc1, sc2, sc3)
+                elif const_expr(code_v4s == 256):
                     off = thread * Int32(16)
                     q0, q1, q2, q3 = ld_shared_v4_u32(codes_smem + off)
                     st_global_v4_u32(dst_row + Int64(off), q0, q1, q2, q3)
