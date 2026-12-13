@@ -89,6 +89,39 @@ def _warp_gemm_direct(tiled_mma, acc, fragment_a, fragment_b, shared_a, shared_b
         cute.gemm(tiled_mma, acc, fragment_a[None, None, k], fragment_b[None, None, k], acc)
 
 
+@cute.jit
+def _warp_gemm_direct_live(
+    tiled_mma, acc, fragment_a, fragment_b, shared_a, shared_b, copy_a, copy_b,
+    warp_m_base: Int32, m_stride: Int32, live_m: Int32,
+):
+    """Same exact K16 MMA order as ``_warp_gemm_direct``, skipping dead M-subtiles past ``live_m``."""
+    target_a = copy_a.retile(fragment_a)
+    target_b = copy_b.retile(fragment_b)
+    m_subs = cute.size(acc.shape[1])
+    k_blocks = cute.size(shared_a.shape[2])
+    cute.copy(copy_b, shared_b[None, None, 0], target_b[None, None, 0])
+    for mi in cutlass.range_constexpr(m_subs):
+        if warp_m_base + Int32(mi) * m_stride < live_m:
+            cute.copy(copy_a, shared_a[None, mi, 0], target_a[None, mi, 0])
+    for k in cutlass.range_constexpr(k_blocks):
+        if k < k_blocks - 1:
+            cute.copy(copy_b, shared_b[None, None, k + 1], target_b[None, None, k + 1])
+            for mi in cutlass.range_constexpr(m_subs):
+                if warp_m_base + Int32(mi) * m_stride < live_m:
+                    cute.copy(copy_a, shared_a[None, mi, k + 1], target_a[None, mi, k + 1])
+        for mi in cutlass.range_constexpr(m_subs):
+            if warp_m_base + Int32(mi) * m_stride < live_m:
+                acc_m = cute.make_tensor(
+                    acc[None, mi, None].iterator,
+                    cute.make_layout((acc.shape[0], 1, acc.shape[2]), stride=(acc.stride[0], 0, acc.stride[2])),
+                )
+                a_mk = cute.make_tensor(
+                    fragment_a[None, mi, k].iterator,
+                    cute.make_layout((fragment_a.shape[0], 1), stride=(fragment_a.stride[0], 0)),
+                )
+                cute.gemm(tiled_mma, acc_m, a_mk, fragment_b[None, None, k], acc_m)
+
+
 class Bf16PrefillKernel:
     """TMA-fed BF16 matrix product with FP32 accumulators and runtime rows."""
 
@@ -399,7 +432,7 @@ class Bf16PrefillKernel:
         n_tile: Int32,
         k_part: Int32,
     ):
-        # Prefetch static weight tiles via TMA ahead of griddepcontrol_wait();
+        # Prefetch up to 2 static weight tiles via TMA ahead of griddepcontrol_wait();
         # issue dynamic activation A loads strictly after griddepcontrol_wait().
         pre_b = min(2, self.num_stages, self.k_tiles)
         b_state = pipeline.make_pipeline_state(
@@ -490,6 +523,22 @@ class Bf16PrefillKernel:
     ):
         tidx, _, _ = cute.arch.thread_idx()
         m_tile, n_tile, block_z = cute.arch.block_idx()
+        if const_expr(live_rows_ptr is not None):
+            # Dead M tiles (m_tile > 0 with m_tile * tile_m >= live) exit immediately
+            # before SMEM barrier init, sync_threads, or TMA descriptor prefetch.
+            if m_tile > Int32(0):
+                if const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_wait()
+                early_live = load_live_rows(num_tokens, live_rows_ptr)
+                if const_expr(live_rows_min is not None):
+                    if early_live < live_rows_min:
+                        if const_expr(self.use_pdl):
+                            cute.arch.griddepcontrol_launch_dependents()
+                        exit_thread()
+                if m_tile * Int32(self.tile_m) >= early_live:
+                    if const_expr(self.use_pdl):
+                        cute.arch.griddepcontrol_launch_dependents()
+                    exit_thread()
         live_tokens = num_tokens
         raw_live = num_tokens
         if const_expr(live_rows_ptr is not None and not self.use_pdl):
@@ -533,27 +582,6 @@ class Bf16PrefillKernel:
             cta_layout_vmnk=cute.make_layout((1, 1, 1, 1)),
         )
         cute.arch.sync_threads()
-        if const_expr(live_rows_ptr is not None):
-            # The first M tile does not wait for the header here: a bucketed step has a
-            # live row in it, so it runs its mainloop while the load is in flight and masks
-            # its stores by the live count at the epilogue (none if the count is 0). A later
-            # M tile resolves the count after the CTA prologue, before any TMA load, and
-            # leaves (CTA-uniform) if it holds no live row.
-            if m_tile > Int32(0):
-                if const_expr(self.use_pdl):
-                    cute.arch.griddepcontrol_wait()
-                    early_live = load_live_rows(num_tokens, live_rows_ptr)
-                else:
-                    early_live = resolve_live_rows(raw_live, num_tokens)
-                if const_expr(live_rows_min is not None):
-                    if early_live < live_rows_min:
-                        if const_expr(self.use_pdl):
-                            cute.arch.griddepcontrol_launch_dependents()
-                        exit_thread()
-                if m_tile * Int32(self.tile_m) >= early_live:
-                    if const_expr(self.use_pdl):
-                        cute.arch.griddepcontrol_launch_dependents()
-                    exit_thread()
 
         gA = cute.local_tile(
             source,
@@ -601,8 +629,9 @@ class Bf16PrefillKernel:
                 warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4),
                 cutlass.BFloat16,
             )
+            n_per_warp = self.tile_n // (self.warp_layout[1] if self.warp_layout is not None else 1)
             smem_copy_atom_B = cute.make_copy_atom(
-                warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4),
+                warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=2 if n_per_warp == 8 else 4),
                 cutlass.BFloat16,
             )
             smem_thr_copy_A = cute.make_tiled_copy_A(
@@ -616,89 +645,30 @@ class Bf16PrefillKernel:
             tSsA = smem_thr_copy_A.partition_S(sA)
             tSsB = smem_thr_copy_B.partition_S(sB)
 
-            if const_expr(self.cross_stage_pipe):
-                target_a = smem_thr_copy_A.retile(tCrA)
-                target_b = smem_thr_copy_B.retile(tCrB)
-                num_k_blocks = cute.size(tSsA.shape[2])
-                peek = load_pipeline.consumer_try_wait(consumer_state)
-                load_pipeline.consumer_wait(consumer_state, peek)
-                cute.copy(
-                    smem_thr_copy_A,
-                    tSsA[None, None, 0, consumer_state.index],
-                    target_a[None, None, 0],
-                )
-                cute.copy(
-                    smem_thr_copy_B,
-                    tSsB[None, None, 0, consumer_state.index],
-                    target_b[None, None, 0],
-                )
-                if const_expr(self.k_tiles > 1):
-                    eff_unroll = min(self.k_unroll, self.k_tiles - 1)
-                    for _k_tile in cutlass.range(self.k_tiles - 1, unroll=eff_unroll):
-                        for k_block in cutlass.range_constexpr(num_k_blocks):
-                            k_next = 0 if k_block + 1 == num_k_blocks else k_block + 1
-                            if k_block == num_k_blocks - 1:
-                                cute.arch.fence_view_async_shared()
-                                load_pipeline.consumer_release(consumer_state)
-                                consumer_state.advance()
-                                peek = load_pipeline.consumer_try_wait(consumer_state)
-                                load_pipeline.consumer_wait(consumer_state, peek)
-                            cute.copy(
-                                smem_thr_copy_A,
-                                tSsA[None, None, k_next, consumer_state.index],
-                                target_a[None, None, k_next],
-                            )
-                            cute.copy(
-                                smem_thr_copy_B,
-                                tSsB[None, None, k_next, consumer_state.index],
-                                target_b[None, None, k_next],
-                            )
-                            cute.gemm(
-                                thr_mma,
-                                acc,
-                                tCrA[None, None, k_block],
-                                tCrB[None, None, k_block],
-                                acc,
-                            )
-                for k_block in cutlass.range_constexpr(num_k_blocks):
-                    if k_block < num_k_blocks - 1:
-                        cute.copy(
-                            smem_thr_copy_A,
-                            tSsA[None, None, k_block + 1, consumer_state.index],
-                            target_a[None, None, k_block + 1],
-                        )
-                        cute.copy(
-                            smem_thr_copy_B,
-                            tSsB[None, None, k_block + 1, consumer_state.index],
-                            target_b[None, None, k_block + 1],
-                        )
-                    else:
-                        cute.arch.fence_view_async_shared()
-                        load_pipeline.consumer_release(consumer_state)
-                        consumer_state.advance()
-                    cute.gemm(
-                        thr_mma,
-                        acc,
-                        tCrA[None, None, k_block],
-                        tCrB[None, None, k_block],
-                        acc,
-                    )
-            else:
-                for _k_tile in cutlass.range(self.k_tiles, unroll_full=self.unroll_k):
-                    load_pipeline.consumer_wait(consumer_state)
-                    if const_expr(self.compensated):
-                        _warp_gemm(
-                            thr_mma,
-                            acc,
-                            correction,
-                            tCrA,
-                            tCrB,
-                            tSsA[None, None, None, consumer_state.index],
-                            tSsB[None, None, None, consumer_state.index],
-                            smem_thr_copy_A,
-                            smem_thr_copy_B,
-                        )
-                    else:
+            coordinates = thr_mma.partition_C(
+                cute.make_identity_tensor((self.tile_m, self.tile_n))
+            )
+            use_live_msub_skip = (
+                live_rows_ptr is not None
+                and not self.compensated
+                and not self.cross_stage_pipe
+                and cute.size(acc.shape[1]) > 1
+            )
+            if const_expr(use_live_msub_skip):
+                if const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_wait()
+                    live_tokens_pre = load_live_rows(num_tokens, live_rows_ptr)
+                else:
+                    live_tokens_pre = resolve_live_rows(raw_live, num_tokens)
+                if const_expr(live_rows_min is not None):
+                    live_tokens_pre = cutlass.select_(live_tokens_pre < live_rows_min, Int32(0), live_tokens_pre)
+                live_m = live_tokens_pre - m_tile * Int32(self.tile_m)
+                warp_m_base = coordinates[(0, 0, 0)][0] & Int32(~15)
+                wm_cnt = self.warp_layout[0] if self.warp_layout is not None else self.num_compute_warps
+                m_stride = Int32(16 * wm_cnt)
+                if live_m >= Int32(self.tile_m):
+                    for _k_tile in cutlass.range(self.k_tiles, unroll_full=self.unroll_k):
+                        load_pipeline.consumer_wait(consumer_state)
                         _warp_gemm_direct(
                             thr_mma,
                             acc,
@@ -709,24 +679,139 @@ class Bf16PrefillKernel:
                             smem_thr_copy_A,
                             smem_thr_copy_B,
                         )
-                    cute.arch.fence_view_async_shared()
-                    load_pipeline.consumer_release(consumer_state)
-                    consumer_state.advance()
-
-            coordinates = thr_mma.partition_C(
-                cute.make_identity_tensor((self.tile_m, self.tile_n))
-            )
-            store_rows = live_tokens
-            if const_expr(live_rows_ptr is not None):
-                # Resolved at the first store: rows past the live count (and every row when
-                # the count is under live_rows_min, where the grid would leave) store nothing.
-                if const_expr(self.use_pdl):
-                    cute.arch.griddepcontrol_wait()
-                    store_rows = load_live_rows(num_tokens, live_rows_ptr)
+                        cute.arch.fence_view_async_shared()
+                        load_pipeline.consumer_release(consumer_state)
+                        consumer_state.advance()
                 else:
-                    store_rows = resolve_live_rows(raw_live, num_tokens)
-                if const_expr(live_rows_min is not None):
-                    store_rows = cutlass.select_(store_rows < live_rows_min, Int32(0), store_rows)
+                    for _k_tile in cutlass.range(self.k_tiles, unroll_full=self.unroll_k):
+                        load_pipeline.consumer_wait(consumer_state)
+                        if warp_m_base < live_m:
+                            _warp_gemm_direct_live(
+                                thr_mma,
+                                acc,
+                                tCrA,
+                                tCrB,
+                                tSsA[None, None, None, consumer_state.index],
+                                tSsB[None, None, None, consumer_state.index],
+                                smem_thr_copy_A,
+                                smem_thr_copy_B,
+                                warp_m_base,
+                                m_stride,
+                                live_m,
+                            )
+                        cute.arch.fence_view_async_shared()
+                        load_pipeline.consumer_release(consumer_state)
+                        consumer_state.advance()
+                store_rows = live_tokens_pre
+            else:
+                if const_expr(self.cross_stage_pipe):
+                    target_a = smem_thr_copy_A.retile(tCrA)
+                    target_b = smem_thr_copy_B.retile(tCrB)
+                    num_k_blocks = cute.size(tSsA.shape[2])
+                    peek = load_pipeline.consumer_try_wait(consumer_state)
+                    load_pipeline.consumer_wait(consumer_state, peek)
+                    cute.copy(
+                        smem_thr_copy_A,
+                        tSsA[None, None, 0, consumer_state.index],
+                        target_a[None, None, 0],
+                    )
+                    cute.copy(
+                        smem_thr_copy_B,
+                        tSsB[None, None, 0, consumer_state.index],
+                        target_b[None, None, 0],
+                    )
+                    if const_expr(self.k_tiles > 1):
+                        eff_unroll = min(self.k_unroll, self.k_tiles - 1)
+                        for _k_tile in cutlass.range(self.k_tiles - 1, unroll=eff_unroll):
+                            for k_block in cutlass.range_constexpr(num_k_blocks):
+                                k_next = 0 if k_block + 1 == num_k_blocks else k_block + 1
+                                if k_block == num_k_blocks - 1:
+                                    cute.arch.fence_view_async_shared()
+                                    load_pipeline.consumer_release(consumer_state)
+                                    consumer_state.advance()
+                                    peek = load_pipeline.consumer_try_wait(consumer_state)
+                                    load_pipeline.consumer_wait(consumer_state, peek)
+                                cute.copy(
+                                    smem_thr_copy_A,
+                                    tSsA[None, None, k_next, consumer_state.index],
+                                    target_a[None, None, k_next],
+                                )
+                                cute.copy(
+                                    smem_thr_copy_B,
+                                    tSsB[None, None, k_next, consumer_state.index],
+                                    target_b[None, None, k_next],
+                                )
+                                cute.gemm(
+                                    thr_mma,
+                                    acc,
+                                    tCrA[None, None, k_block],
+                                    tCrB[None, None, k_block],
+                                    acc,
+                                )
+                    for k_block in cutlass.range_constexpr(num_k_blocks):
+                        if k_block < num_k_blocks - 1:
+                            cute.copy(
+                                smem_thr_copy_A,
+                                tSsA[None, None, k_block + 1, consumer_state.index],
+                                target_a[None, None, k_block + 1],
+                            )
+                            cute.copy(
+                                smem_thr_copy_B,
+                                tSsB[None, None, k_block + 1, consumer_state.index],
+                                target_b[None, None, k_block + 1],
+                            )
+                        else:
+                            cute.arch.fence_view_async_shared()
+                            load_pipeline.consumer_release(consumer_state)
+                            consumer_state.advance()
+                        cute.gemm(
+                            thr_mma,
+                            acc,
+                            tCrA[None, None, k_block],
+                            tCrB[None, None, k_block],
+                            acc,
+                        )
+                else:
+                    for _k_tile in cutlass.range(self.k_tiles, unroll_full=self.unroll_k):
+                        load_pipeline.consumer_wait(consumer_state)
+                        if const_expr(self.compensated):
+                            _warp_gemm(
+                                thr_mma,
+                                acc,
+                                correction,
+                                tCrA,
+                                tCrB,
+                                tSsA[None, None, None, consumer_state.index],
+                                tSsB[None, None, None, consumer_state.index],
+                                smem_thr_copy_A,
+                                smem_thr_copy_B,
+                            )
+                        else:
+                            _warp_gemm_direct(
+                                thr_mma,
+                                acc,
+                                tCrA,
+                                tCrB,
+                                tSsA[None, None, None, consumer_state.index],
+                                tSsB[None, None, None, consumer_state.index],
+                                smem_thr_copy_A,
+                                smem_thr_copy_B,
+                            )
+                        cute.arch.fence_view_async_shared()
+                        load_pipeline.consumer_release(consumer_state)
+                        consumer_state.advance()
+
+                store_rows = live_tokens
+                if const_expr(live_rows_ptr is not None):
+                    # Resolved at the first store: rows past the live count (and every row when
+                    # the count is under live_rows_min, where the grid would leave) store nothing.
+                    if const_expr(self.use_pdl):
+                        cute.arch.griddepcontrol_wait()
+                        store_rows = load_live_rows(num_tokens, live_rows_ptr)
+                    else:
+                        store_rows = resolve_live_rows(raw_live, num_tokens)
+                    if const_expr(live_rows_min is not None):
+                        store_rows = cutlass.select_(store_rows < live_rows_min, Int32(0), store_rows)
             if const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_launch_dependents()
             if const_expr(output.element_type == cutlass.BFloat16 and self.n % 2 == 0):

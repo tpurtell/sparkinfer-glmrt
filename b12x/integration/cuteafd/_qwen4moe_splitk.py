@@ -140,28 +140,36 @@ class FoldScores(_Fold):
 class FoldHcGate(_Fold):
     """``d = bf16(sum)`` over ``[rows, lowrank + streams]``; ``a = bf16(silu(bf16(d / streams)))``
     for the low-rank columns and ``inject_s = bf16(2 * bf16(sigmoid(bf16(d / streams))))``
-    (``Qwen4HcGate`` on the folded ``d``)."""
+    (``Qwen4HcGate`` on the folded ``d``). Uses one 256-thread CTA per row when ``lowrank <= 256``."""
 
     def __init__(self, lowrank: int, streams: int, splits: int, inject: bool = True, *, use_pdl: bool = False):
         self.lowrank, self.streams, self.inject = int(lowrank), int(streams), bool(inject)
         self.use_pdl = bool(use_pdl)
+        self.single_cta = self.lowrank <= 256
         super().__init__(self.lowrank + (self.streams if self.inject else 0), splits)
 
     @cute.jit
     def _launch(self, partial: cute.Pointer, a: cute.Pointer, inject: cute.Pointer, rows: Int32,
                 stream: cuda.CUstream, live_rows_ptr: cute.Pointer | None = None):
-        if cutlass.const_expr(live_rows_ptr is None):
-            self.kernel(partial, a, inject, rows).launch(
-                grid=self._grid(rows), block=(THREADS, 1, 1), use_pdl=self.use_pdl, stream=stream)
-        else:
-            self.kernel(partial, a, inject, rows, live_rows_ptr).launch(
-                grid=self._grid(rows), block=(THREADS, 1, 1), use_pdl=self.use_pdl, stream=stream)
+        if rows > Int32(0):
+            if cutlass.const_expr(self.single_cta):
+                grid = (rows, 1, 1)
+                block = (256, 1, 1)
+            else:
+                grid = self._grid(rows)
+                block = (THREADS, 1, 1)
+            if cutlass.const_expr(live_rows_ptr is None):
+                self.kernel(partial, a, inject, rows).launch(
+                    grid=grid, block=block, use_pdl=self.use_pdl, stream=stream)
+            else:
+                self.kernel(partial, a, inject, rows, live_rows_ptr).launch(
+                    grid=grid, block=block, use_pdl=self.use_pdl, stream=stream)
 
     @cute.kernel
     def kernel(self, partial: cute.Pointer, a: cute.Pointer, inject: cute.Pointer, rows: Int32,
                live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
-        col = Int64(cute.arch.block_idx()[1]) * Int64(THREADS) + Int64(cute.arch.thread_idx()[0])
+        tidx = Int64(cute.arch.thread_idx()[0])
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(live_rows_ptr is not None):
@@ -172,16 +180,29 @@ class FoldHcGate(_Fold):
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_launch_dependents()
         scale = Float32(1.0 / self.streams)
-        if col < Int64(self.n):
-            d = _bf16(self._sum(partial, rows, row, col))
-            if col < Int64(self.lowrank):
+        if cutlass.const_expr(self.single_cta):
+            if tidx < Int64(self.lowrank):
+                d = _bf16(self._sum(partial, rows, row, tidx))
                 a_t = cute.make_tensor(a, cute.make_layout((Int64(rows) * Int64(self.lowrank),)))
-                a_t[row * Int64(self.lowrank) + col] = _silu(_bf16(d * scale)).to(BFloat16)
-            else:
-                if cutlass.const_expr(self.inject):
-                    e = _bf16(_sigmoid(_bf16(d * scale)))
+                a_t[row * Int64(self.lowrank) + tidx] = _silu(_bf16(d * scale)).to(BFloat16)
+            if cutlass.const_expr(self.inject):
+                if tidx < Int64(self.streams):
+                    d_i = _bf16(self._sum(partial, rows, row, Int64(self.lowrank) + tidx))
+                    e = _bf16(_sigmoid(_bf16(d_i * scale)))
                     inj = cute.make_tensor(inject, cute.make_layout((Int64(rows) * Int64(self.streams),)))
-                    inj[row * Int64(self.streams) + col - Int64(self.lowrank)] = (Float32(2.0) * e).to(BFloat16)
+                    inj[row * Int64(self.streams) + tidx] = (Float32(2.0) * e).to(BFloat16)
+        else:
+            col = Int64(cute.arch.block_idx()[1]) * Int64(THREADS) + tidx
+            if col < Int64(self.n):
+                d = _bf16(self._sum(partial, rows, row, col))
+                if col < Int64(self.lowrank):
+                    a_t = cute.make_tensor(a, cute.make_layout((Int64(rows) * Int64(self.lowrank),)))
+                    a_t[row * Int64(self.lowrank) + col] = _silu(_bf16(d * scale)).to(BFloat16)
+                else:
+                    if cutlass.const_expr(self.inject):
+                        e = _bf16(_sigmoid(_bf16(d * scale)))
+                        inj = cute.make_tensor(inject, cute.make_layout((Int64(rows) * Int64(self.streams),)))
+                        inj[row * Int64(self.streams) + col - Int64(self.lowrank)] = (Float32(2.0) * e).to(BFloat16)
 
 
 class FoldSwiGLU(_Fold):

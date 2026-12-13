@@ -588,6 +588,7 @@ class _SelectedPositionPagedForwardKernel:
         inline_scale_offsets: tuple[int, int] | None = None,
         int_layout=None,
         int_value_layout=None,
+        implicit_row_tables: bool = False,
     ) -> None:
         self.q_heads = int(q_heads)
         self.selection_width = int(selection_width)
@@ -702,6 +703,9 @@ class _SelectedPositionPagedForwardKernel:
             and (self.v_hdr_layout is not None)
             and (self.k_hdr_layout.header_bytes == self.v_hdr_layout.header_bytes)
         )
+        self.implicit_row_tables = bool(implicit_row_tables)
+        if self.implicit_row_tables and (self.head_dim != 256 or self.heads_per_kv != 8):
+            raise ValueError("implicit_row_tables requires D256 and GQA8")
         if self.head_dim == 256 and 8 < self.heads_per_kv < 16:
             self.slot_m = 16
             self.qk_warps = 2
@@ -946,8 +950,8 @@ class _SelectedPositionPagedForwardKernel:
     ) -> None:
         vectors_per_row = self.head_dim // 16
         total_vectors = self.tile_n * vectors_per_row
-        # Map each worker thread to consecutive vectors within a token where possible so
-        # inline scale loads are reused across iterations on the same token.
+        # Inline per-token FP32 K/V scales are folded post-QK-MMA and post-Softmax,
+        # so widening is exact E4M3 -> BF16 with zero FP32 scale ALU or BF16 repacks.
         iters = (total_vectors + worker_threads - 1) // worker_threads
         for vector_iter in cutlass.range_constexpr(iters):
             linear_vector = worker_tid + Int32(vector_iter * worker_threads)
@@ -959,16 +963,6 @@ class _SelectedPositionPagedForwardKernel:
                 y10, y11 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x1)
                 y20, y21 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x2)
                 y30, y31 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x3)
-                if const_expr(self.inline_scale_offsets is not None):
-                    scale = ld_shared_f32(meta_addr + token * Int32(4))
-                    y00 = self._descale_pair(y00, scale)
-                    y01 = self._descale_pair(y01, scale)
-                    y10 = self._descale_pair(y10, scale)
-                    y11 = self._descale_pair(y11, scale)
-                    y20 = self._descale_pair(y20, scale)
-                    y21 = self._descale_pair(y21, scale)
-                    y30 = self._descale_pair(y30, scale)
-                    y31 = self._descale_pair(y31, scale)
                 destination0 = shared_ptr_to_u32(
                     destination.iterator
                     + cute.crd2idx((token, dimension_base), destination.layout)
@@ -2127,6 +2121,8 @@ class _SelectedPositionPagedForwardKernel:
         copy_source_query: cute.Tensor,
         copy_source_key: cute.Tensor,
         softmax: Softmax,
+        s_k_meta_addr: Int32,
+        s_v_meta_addr: Int32,
         is_first: cutlass.Constexpr,
     ) -> None:
         if thread < Int32(self.qk_warps * 32):
@@ -2154,13 +2150,18 @@ class _SelectedPositionPagedForwardKernel:
                     cute.make_identity_tensor((self.tile_m, self.tile_n))
                 )
             )
-            for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
-                for n in cutlass.range_constexpr(cute.size(score_mn.shape[1])):
+            for n in cutlass.range_constexpr(cute.size(score_mn.shape[1])):
+                tok_n = score_coordinates[0, n][1]
+                k_tok_scale = Float32(1.0)
+                if const_expr(self.async_fp8 and self.inline_scale_offsets is not None):
+                    k_tok_scale = ld_shared_f32(s_k_meta_addr + tok_n * Int32(4))
+                tok_invalid = Int64(key_bases[stage, tok_n]) < Int64(0)
+                for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
                     coordinate = score_coordinates[m, n]
+                    if const_expr(self.async_fp8 and self.inline_scale_offsets is not None):
+                        score_mn[m, n] = score_mn[m, n] * k_tok_scale
                     if const_expr(self.rows_per_cta == 1):
-                        if (coordinate[0] >= Int32(self.heads_per_kv)) | (
-                            Int64(key_bases[stage, coordinate[1]]) < Int64(0)
-                        ):
+                        if (coordinate[0] >= Int32(self.heads_per_kv)) | tok_invalid:
                             score_mn[m, n] = -Float32.inf
                     else:
                         m_row = coordinate[0]
@@ -2169,7 +2170,7 @@ class _SelectedPositionPagedForwardKernel:
                         if (
                             (slot >= slots_per_pass)
                             | (local_head >= Int32(self.heads_per_kv))
-                            | (Int64(key_bases[stage, coordinate[1]]) < Int64(0))
+                            | tok_invalid
                         ):
                             score_mn[m, n] = -Float32.inf
 
@@ -2178,12 +2179,18 @@ class _SelectedPositionPagedForwardKernel:
                 is_first=is_first,
                 check_inf=True,
             )
-            for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
-                for n in cutlass.range_constexpr(cute.size(score_mn.shape[1])):
+            for n in cutlass.range_constexpr(cute.size(score_mn.shape[1])):
+                tok_n = score_coordinates[0, n][1]
+                v_tok_scale = Float32(1.0)
+                if const_expr(self.async_fp8 and self.inline_scale_offsets is not None):
+                    v_tok_scale = ld_shared_f32(s_v_meta_addr + tok_n * Int32(4))
+                for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
                     coordinate = score_coordinates[m, n]
-                    shared_probability[coordinate[0], coordinate[1]] = BFloat16(
-                        score_mn[m, n]
-                    )
+                    p_val = score_mn[m, n]
+                    if const_expr(self.async_fp8 and self.inline_scale_offsets is not None):
+                        p_val = p_val * v_tok_scale
+                    shared_probability[coordinate[0], coordinate[1]] = BFloat16(p_val)
+            for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
                 if score_coordinates[m, 0][1] == Int32(0):
                     shared_row_scale[score_coordinates[m, 0][0]] = row_scale[m]
 
@@ -2378,7 +2385,10 @@ class _SelectedPositionPagedForwardKernel:
         softmax: Softmax,
         rht_v_signs: cute.Pointer | None = None,
     ) -> None:
-        request_id = request_ids[pass_row].to(Int64)
+        if const_expr(self.implicit_row_tables):
+            request_id = cutlass.select_(table_batch == Int64(1), Int64(0), pass_row.to(Int64))
+        else:
+            request_id = request_ids[pass_row].to(Int64)
         query_position = query_positions[pass_row].to(Int64)
         request_valid = (request_id >= Int64(0)) & (request_id < table_batch)
         position_base = (
@@ -2568,6 +2578,8 @@ class _SelectedPositionPagedForwardKernel:
             copy_source_query,
             copy_source_key,
             softmax,
+            s_k_meta_addr,
+            s_v_meta_addr,
             is_first=True,
         )
         if thread >= Int32(self.qk_warps * 32):
@@ -2812,6 +2824,8 @@ class _SelectedPositionPagedForwardKernel:
                 copy_source_query,
                 copy_source_key,
                 softmax,
+                s_k_meta_addr,
+                s_v_meta_addr,
                 is_first=False,
             )
             if thread >= Int32(self.qk_warps * 32):

@@ -26,15 +26,18 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+import cutlass.utils as cutlass_utils
 from cutlass import BFloat16, Float32, Int32, Int64
 
 from b12x._lib.intrinsics import (
     div_rn_f32,
     ld_global_nc_v2_u32,
     ld_global_v4_f32,
+    ld_shared_v4_f32,
+    shared_ptr_to_u32,
     st_global_v4_f32,
+    st_shared_v4_f32,
 )
-from b12x.attention._shared.kv_int_quant import shfl_idx_f32
 from b12x.gemm.bf16_gemv._skinny import _bf16_hi, _bf16_lo
 
 from ._glm_kernels import _rsqrt, _warp_sum
@@ -224,9 +227,10 @@ class Qwen4GdnRecurrent:
 
     threads = 256
     v_block = 8
+    t_block = 8
 
     def __init__(self, *, heads: int, key_heads: int, ab_stride: int, eps: float = 1.0e-6,
-                 replay_rows: int = REPLAY_ROWS):
+                 replay_rows: int = REPLAY_ROWS, use_pdl: bool = True):
         self.heads, self.key_heads = int(heads), int(key_heads)
         self.ratio = self.heads // self.key_heads
         self.key_width = self.key_heads * HEAD
@@ -236,6 +240,7 @@ class Qwen4GdnRecurrent:
         self.eps = float(eps)
         self.scale = HEAD ** -0.5
         self.replay_rows = int(replay_rows)
+        self.use_pdl = bool(use_pdl)
 
     @cute.jit
     def _launch(self, qkv: cute.Pointer, a_raw: cute.Pointer, b_raw: cute.Pointer, a_log: cute.Pointer,
@@ -255,11 +260,13 @@ class Qwen4GdnRecurrent:
         out_t = cute.make_tensor(out, cute.make_layout((m, self.width), stride=(self.width, 1)))
         if cutlass.const_expr(live_rows_ptr is None):
             self.kernel(qkv_t, a_t, b_t, alog_t, dt_t, state, slots_t, out_t, replay, spec, rows).launch(
-                grid=(self.heads, HEAD // self.v_block, 1), block=(self.threads, 1, 1), stream=stream)
+                grid=(self.heads, HEAD // self.v_block, 1), block=(self.threads, 1, 1),
+                use_pdl=self.use_pdl, stream=stream)
         else:
             self.kernel(qkv_t, a_t, b_t, alog_t, dt_t, state, slots_t, out_t,
                         replay, spec, rows, live_rows_ptr).launch(
-                grid=(self.heads, HEAD // self.v_block, 1), block=(self.threads, 1, 1), stream=stream)
+                grid=(self.heads, HEAD // self.v_block, 1), block=(self.threads, 1, 1),
+                use_pdl=self.use_pdl, stream=stream)
 
     @cute.jit
     def __call__(self, qkv: cute.Pointer, a_raw: cute.Pointer, b_raw: cute.Pointer, a_log: cute.Pointer,
@@ -279,127 +286,202 @@ class Qwen4GdnRecurrent:
                replay_ptr: cute.Pointer, spec: Int32, rows: Int32,
                live_rows_ptr: cute.Pointer | None = None):
         head = Int64(cute.arch.block_idx()[0])
+        v_cta = Int64(cute.arch.block_idx()[1])
         tidx = Int32(cute.arch.thread_idx()[0])
-        live = rows
-        if cutlass.const_expr(live_rows_ptr is not None):
-            live = load_live_rows(rows, live_rows_ptr)
-        layout = gdn_replay_layout(self.key_heads, self.heads, self.qkv_width, self.replay_rows)
-        base = Int64(replay_ptr.toint())
-        replay_k = _replay_f32(base + Int64(layout["k"]), self.key_heads, HEAD, self.replay_rows)
-        replay_v = _replay_f32(base + Int64(layout["v"]), self.heads, HEAD, self.replay_rows)
-        replay_g = _replay_f32(base + Int64(layout["gates"]), self.heads, 2, self.replay_rows)
-        # Warp 0 of the first CTA of a key head's first value head records the key;
-        # thread 0 of each head's first CTA its decay and beta.
-        first_cta = Int32(cute.arch.block_idx()[1]) == Int32(0)
-        key_head = head % Int64(self.ratio) == Int64(0)
-        lane = tidx % Int32(32)
-        warp_id = tidx // Int32(32)
-        v_row = Int64(cute.arch.block_idx()[1]) * Int64(self.v_block) + Int64(warp_id)
-        k0 = Int64(lane) * Int64(4)
-        kcol = (head // Int64(self.ratio)) * Int64(HEAD)
-        vcol = Int64(2 * self.key_width) + head * Int64(HEAD)
-        qkv_base = Int64(qkv.iterator.toint())
-        state_base = Int64(state.toint())
-        state_row_off = (v_row * Int64(HEAD) + k0) * Int64(4)
-        replay_k_base = base + Int64(layout["k"])
-        kh = head // Int64(self.ratio)
+        lane = tidx & Int32(31)
+        warp_id = tidx >> Int32(5)
 
-        s0 = Float32(0.0)
-        s1 = Float32(0.0)
-        s2 = Float32(0.0)
-        s3 = Float32(0.0)
+        # Preload static per-head decay parameters ahead of PDL wait.
         rate = Float32(0.0)
         bias = Float32(0.0)
         if lane == Int32(0):
             rate = cute.math.exp(Float32(a_log[head]), fastmath=False)
             bias = Float32(dt_bias[head])
-        current = Int64(-1)
-        for t in cutlass.range(live, unroll=1):
-            row = Int64(t)
-            slot = Int64(slots[row])
-            if slot != current:
-                if current >= Int64(0):
-                    if spec == Int32(0):
-                        old_addr = (
-                            state_base
-                            + ((current * Int64(self.heads) + head) * Int64(HEAD * HEAD)) * Int64(4)
-                            + state_row_off
-                        )
-                        st_global_v4_f32(old_addr, s0, s1, s2, s3)
-                if slot >= Int64(0):
-                    new_addr = (
-                        state_base
-                        + ((slot * Int64(self.heads) + head) * Int64(HEAD * HEAD)) * Int64(4)
-                        + state_row_off
-                    )
-                    s0, s1, s2, s3 = ld_global_v4_f32(new_addr)
-                else:
-                    s0, s1, s2, s3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-                current = slot
 
-            row_qkv = qkv_base + row * Int64(self.qkv_width * 2)
-            qw0, qw1 = ld_global_nc_v2_u32(row_qkv + (kcol + k0) * Int64(2))
-            kw0, kw1 = ld_global_nc_v2_u32(row_qkv + (Int64(self.key_width) + kcol + k0) * Int64(2))
-            q0, q1, q2, q3 = _bf16_lo(qw0), _bf16_hi(qw0), _bf16_lo(qw1), _bf16_hi(qw1)
-            k_0, k_1, k_2, k_3 = _bf16_lo(kw0), _bf16_hi(kw0), _bf16_lo(kw1), _bf16_hi(kw1)
-            q_sq = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3
-            k_sq = k_0 * k_0 + k_1 * k_1 + k_2 * k_2 + k_3 * k_3
-            q_inv = _rsqrt(_warp_sum(q_sq) + Float32(self.eps))
-            k_inv = _rsqrt(_warp_sum(k_sq) + Float32(self.eps))
-            q0 = q0 * q_inv * Float32(self.scale)
-            q1 = q1 * q_inv * Float32(self.scale)
-            q2 = q2 * q_inv * Float32(self.scale)
-            q3 = q3 * q_inv * Float32(self.scale)
-            k_0 = k_0 * k_inv
-            k_1 = k_1 * k_inv
-            k_2 = k_2 * k_inv
-            k_3 = k_3 * k_inv
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
 
-            decay_l = Float32(0.0)
-            beta_l = Float32(0.0)
-            if lane == Int32(0):
-                x = Float32(a_raw[row, head]) + bias
-                softplus = x
-                if x <= Float32(20.0):
-                    softplus = cute.math.log1p(cute.math.exp(x, fastmath=False), fastmath=False)
-                decay_l = cute.math.exp(-rate * softplus, fastmath=False)
-                beta_l = _bf16(_sigmoid(Float32(b_raw[row, head])))
-            decay = shfl_idx_f32(decay_l, Int32(0))
-            beta = shfl_idx_f32(beta_l, Int32(0))
+        live = rows
+        if cutlass.const_expr(live_rows_ptr is not None):
+            live = load_live_rows(rows, live_rows_ptr)
+        if live <= Int32(0):
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_launch_dependents()
+            exit_thread()
 
-            if spec != Int32(0):
-                if first_cta:
-                    if key_head:
-                        if tidx < Int32(32):
+        smem = cutlass_utils.SmemAllocator()
+        s_q = smem.allocate_tensor(
+            element_type=Float32,
+            layout=cute.make_layout((self.t_block, HEAD), stride=(HEAD, 1)),
+            byte_alignment=16,
+        )
+        s_k = smem.allocate_tensor(
+            element_type=Float32,
+            layout=cute.make_layout((self.t_block, HEAD), stride=(HEAD, 1)),
+            byte_alignment=16,
+        )
+        s_decay = smem.allocate_tensor(
+            element_type=Float32,
+            layout=cute.make_layout((self.t_block,), stride=(1,)),
+            byte_alignment=16,
+        )
+        s_beta = smem.allocate_tensor(
+            element_type=Float32,
+            layout=cute.make_layout((self.t_block,), stride=(1,)),
+            byte_alignment=16,
+        )
+        s_v = smem.allocate_tensor(
+            element_type=Float32,
+            layout=cute.make_layout((self.t_block, self.v_block), stride=(self.v_block, 1)),
+            byte_alignment=16,
+        )
+        s_q_addr = shared_ptr_to_u32(s_q.iterator)
+        s_k_addr = shared_ptr_to_u32(s_k.iterator)
+
+        layout = gdn_replay_layout(self.key_heads, self.heads, self.qkv_width, self.replay_rows)
+        base = Int64(replay_ptr.toint())
+        replay_v = _replay_f32(base + Int64(layout["v"]), self.heads, HEAD, self.replay_rows)
+        replay_g = _replay_f32(base + Int64(layout["gates"]), self.heads, 2, self.replay_rows)
+        first_cta = Int32(cute.arch.block_idx()[1]) == Int32(0)
+        key_head = head % Int64(self.ratio) == Int64(0)
+        v_row = v_cta * Int64(self.v_block) + Int64(warp_id)
+        k0 = Int64(lane) * Int64(4)
+        kh = head // Int64(self.ratio)
+        kcol = kh * Int64(HEAD)
+        vcol = Int64(2 * self.key_width) + head * Int64(HEAD)
+        qkv_base = Int64(qkv.iterator.toint())
+        state_base = Int64(state.toint())
+        state_row_off = (v_row * Int64(HEAD) + k0) * Int64(4)
+        replay_k_base = base + Int64(layout["k"])
+
+        # Prefetch initial state[slots[0]] immediately so DRAM/L2 load overlaps with
+        # the tile-0 parallel q/k/decay/beta/v precompute across all 8 warps!
+        current = Int64(slots[0])
+        s0, s1, s2, s3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+        if current >= Int64(0):
+            init_addr = (
+                state_base
+                + ((current * Int64(self.heads) + head) * Int64(HEAD * HEAD)) * Int64(4)
+                + state_row_off
+            )
+            s0, s1, s2, s3 = ld_global_v4_f32(init_addr)
+
+        t0 = Int32(0)
+        while t0 < live:
+            rem = live - t0
+            tile_len = cutlass.select_(rem < Int32(self.t_block), rem, Int32(self.t_block))
+
+            # 1. Parallel 8-warp precompute: warp w prepares token t0 + w (8x less
+            # redundant q/k L2-norm, exp/log1p/sigmoid, and coalesced v loads).
+            if warp_id < tile_len:
+                p_row = Int64(t0 + warp_id)
+                row_qkv = qkv_base + p_row * Int64(self.qkv_width * 2)
+                qw0, qw1 = ld_global_nc_v2_u32(row_qkv + (kcol + k0) * Int64(2))
+                kw0, kw1 = ld_global_nc_v2_u32(row_qkv + (Int64(self.key_width) + kcol + k0) * Int64(2))
+                q0, q1, q2, q3 = _bf16_lo(qw0), _bf16_hi(qw0), _bf16_lo(qw1), _bf16_hi(qw1)
+                k_0, k_1, k_2, k_3 = _bf16_lo(kw0), _bf16_hi(kw0), _bf16_lo(kw1), _bf16_hi(kw1)
+                q_sq = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3
+                k_sq = k_0 * k_0 + k_1 * k_1 + k_2 * k_2 + k_3 * k_3
+                q_inv = _rsqrt(_warp_sum(q_sq) + Float32(self.eps))
+                k_inv = _rsqrt(_warp_sum(k_sq) + Float32(self.eps))
+                q_sc = q_inv * Float32(self.scale)
+                q0 = q0 * q_sc
+                q1 = q1 * q_sc
+                q2 = q2 * q_sc
+                q3 = q3 * q_sc
+                k_0 = k_0 * k_inv
+                k_1 = k_1 * k_inv
+                k_2 = k_2 * k_inv
+                k_3 = k_3 * k_inv
+
+                sm_off = (warp_id * Int32(HEAD) + Int32(k0)) * Int32(4)
+                st_shared_v4_f32(s_q_addr + sm_off, q0, q1, q2, q3)
+                st_shared_v4_f32(s_k_addr + sm_off, k_0, k_1, k_2, k_3)
+
+                if lane == Int32(0):
+                    x = Float32(a_raw[p_row, head]) + bias
+                    softplus = x
+                    if x <= Float32(20.0):
+                        softplus = cute.math.log1p(cute.math.exp(x, fastmath=False), fastmath=False)
+                    dec = cute.math.exp(-rate * softplus, fastmath=False)
+                    bet = _bf16(_sigmoid(Float32(b_raw[p_row, head])))
+                    s_decay[warp_id] = dec
+                    s_beta[warp_id] = bet
+                    if spec != Int32(0):
+                        if first_cta:
+                            replay_g[p_row, head, 0] = dec
+                            replay_g[p_row, head, 1] = bet
+
+                if spec != Int32(0):
+                    if first_cta:
+                        if key_head:
                             rk_addr = (
                                 replay_k_base
-                                + ((row * Int64(self.key_heads) + kh) * Int64(HEAD) + k0) * Int64(4)
+                                + ((p_row * Int64(self.key_heads) + kh) * Int64(HEAD) + k0) * Int64(4)
                             )
                             st_global_v4_f32(rk_addr, k_0, k_1, k_2, k_3)
-                    if tidx == Int32(0):
-                        replay_g[row, head, 0] = decay
-                        replay_g[row, head, 1] = beta
 
-            v_l = Float32(0.0)
-            if lane == Int32(0):
-                v_l = Float32(qkv[row, vcol + v_row])
-                if spec != Int32(0):
-                    replay_v[row, head, v_row] = v_l
-            v = shfl_idx_f32(v_l, Int32(0))
+                if lane < Int32(self.v_block):
+                    v_idx = v_cta * Int64(self.v_block) + Int64(lane)
+                    v_val = Float32(qkv[p_row, vcol + v_idx])
+                    s_v[warp_id, lane] = v_val
+                    if spec != Int32(0):
+                        replay_v[p_row, head, v_idx] = v_val
 
-            s0 = s0 * decay
-            s1 = s1 * decay
-            s2 = s2 * decay
-            s3 = s3 * decay
-            memory = s0 * k_0 + s1 * k_1 + s2 * k_2 + s3 * k_3
-            delta = (v - _warp_sum(memory)) * beta
-            s0 = s0 + k_0 * delta
-            s1 = s1 + k_1 * delta
-            s2 = s2 + k_2 * delta
-            s3 = s3 + k_3 * delta
-            o = _warp_sum(s0 * q0 + s1 * q1 + s2 * q2 + s3 * q3)
-            if lane == Int32(0):
-                out[row, head * Int64(HEAD) + v_row] = o.to(BFloat16)
+            cute.arch.sync_threads()
+
+            # 2. Tight register + SMEM recurrence over the precomputed tile.
+            for dt in cutlass.range(tile_len, unroll=1):
+                row = Int64(t0 + dt)
+                slot = Int64(slots[row])
+                if slot != current:
+                    if current >= Int64(0):
+                        if spec == Int32(0):
+                            old_addr = (
+                                state_base
+                                + ((current * Int64(self.heads) + head) * Int64(HEAD * HEAD)) * Int64(4)
+                                + state_row_off
+                            )
+                            st_global_v4_f32(old_addr, s0, s1, s2, s3)
+                    if slot >= Int64(0):
+                        new_addr = (
+                            state_base
+                            + ((slot * Int64(self.heads) + head) * Int64(HEAD * HEAD)) * Int64(4)
+                            + state_row_off
+                        )
+                        s0, s1, s2, s3 = ld_global_v4_f32(new_addr)
+                    else:
+                        s0, s1, s2, s3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+                    current = slot
+
+                sm_off = (dt * Int32(HEAD) + Int32(k0)) * Int32(4)
+                k_0, k_1, k_2, k_3 = ld_shared_v4_f32(s_k_addr + sm_off)
+                q0, q1, q2, q3 = ld_shared_v4_f32(s_q_addr + sm_off)
+                decay = Float32(s_decay[dt])
+                beta = Float32(s_beta[dt])
+                v = Float32(s_v[dt, warp_id])
+
+                s0 = s0 * decay
+                s1 = s1 * decay
+                s2 = s2 * decay
+                s3 = s3 * decay
+                memory = s0 * k_0 + s1 * k_1 + s2 * k_2 + s3 * k_3
+                delta = (v - _warp_sum(memory)) * beta
+                s0 = s0 + k_0 * delta
+                s1 = s1 + k_1 * delta
+                s2 = s2 + k_2 * delta
+                s3 = s3 + k_3 * delta
+                o = _warp_sum(s0 * q0 + s1 * q1 + s2 * q2 + s3 * q3)
+                if lane == Int32(0):
+                    out[row, head * Int64(HEAD) + v_row] = o.to(BFloat16)
+
+            t0 = t0 + Int32(self.t_block)
+            if t0 < live:
+                cute.arch.sync_threads()
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+
         if current >= Int64(0):
             if spec == Int32(0):
                 old_addr = (
