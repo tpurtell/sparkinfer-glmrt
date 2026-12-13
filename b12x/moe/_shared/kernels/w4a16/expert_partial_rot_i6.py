@@ -22,6 +22,17 @@ class ExpertPartialRotI6(ExpertPartialRef):
         # Only the grouped loader is used. The wire layout belongs to _stage_i6.
         self.loader = ExpertPartial(width, topk, "bf16", rotated=True, fc2_dtype="bf16")
 
+    def _storage(self):
+        # Plain i6 needs the row maxima and aligned record only (no gain reduction).
+        class Storage:
+            pass
+
+        Storage.__annotations__ = {
+            "maxima": cute.struct.Align[cute.struct.MemRange[Float32, 8], 16],
+            "record": cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, self.stride], 16],
+        }
+        return cute.struct(Storage)
+
     @cute.jit
     def __call__(self, fc2: cute.Pointer, svh: cute.Pointer, ids: cute.Pointer,
                  expert_map: cute.Pointer, row_map: cute.Pointer, out: cute.Pointer,
@@ -79,6 +90,7 @@ class ExpertPartialRotI6(ExpertPartialRef):
 
 
 def compile_expert_partial_rot_i6_aot(*, width, topk, fc2_dtype):
+    fc2_dtype = str(fc2_dtype).strip().lower()
     if fc2_dtype != "bf16":
         raise ValueError("rotated i6 requires bf16 fc2")
     op = ExpertPartialRotI6(width, topk)
