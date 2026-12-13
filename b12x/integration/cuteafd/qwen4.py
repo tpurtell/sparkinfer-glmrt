@@ -162,11 +162,24 @@ class _Hc:
         self.g, self.post, self.inject = g, post, inject
         c, r = g.hc_width, g.hc_lowrank
         self.d_width = r + (g.hc_count if inject else 0)
-        self.norm = Qwen4HcNorm(g.hidden, g.hc_count, g.norm_eps, post)
+        from ._common import qwen4moe_sm120
+        from ._qwen4moe_hc import HcUpMix
+        self.fused = qwen4moe_sm120(g) and (g.hidden, g.hc_count, r) == (2048, 4, 256)
+        self.norm = Qwen4HcNorm(g.hidden, g.hc_count, g.norm_eps, post, independent=self.fused)
+        self.up_mix = HcUpMix()
         self.splits = _hc_splits(g, inject)
         if self.splits > 1:
             # Fixed K partition; the fold computes d and absorbs Qwen4HcGate.
-            self.di = splitk.SplitKBf16Projection(self.d_width, c, self.splits, qwen4moe_decode_tiles(self.d_width, c))
+            if self.fused:
+                from b12x.gemm.bf16_gemv._skinny import TmaBf16Projection
+                # One tile schedule for every width. Preserve the 16 contiguous
+                # K partitions and ordered fold of the previous projection.
+                self.di = TmaBf16Projection(self.d_width, c, out_dtype=cutlass.Float32, tiles_by_rows=(),
+                                            split_k=self.splits, warp_layout=(2, 2), tile_m=32,
+                                            tile_n=16, num_stages=8)
+            else:
+                self.di = splitk.SplitKBf16Projection(self.d_width, c, self.splits,
+                                                       qwen4moe_decode_tiles(self.d_width, c))
             self.gate = splitk.FoldHcGate(r, g.hc_count, self.splits, inject)
         else:
             self.di = _projection(self.d_width, c, geometry=g)
@@ -175,7 +188,7 @@ class _Hc:
         self.mix = Qwen4HcMix(g.hidden, g.hc_count)
 
     def key(self) -> tuple:
-        return (self.g, self.post, self.inject, _key(self.di), _key(self.up))
+        return (self.g, self.post, self.inject, self.fused, _key(self.di), _key(self.up))
 
     @cute.jit
     def body(self, delta: cute.Pointer, residual: cute.Pointer, inject: cute.Pointer, norm: cute.Pointer,
@@ -207,8 +220,11 @@ class _Hc:
             self.di(normed, w_di, _ptr(bf16, d_off), rows, stream, live_rows_ptr=live_rows_ptr)
             self.gate._launch(_ptr(bf16, d_off), _ptr(bf16, a_off), inject, rows, stream,
                               live_rows_ptr=live_rows_ptr)
-        self.up(_ptr(bf16, a_off), w_up, _ptr(bf16, u_off), rows, stream, live_rows_ptr=live_rows_ptr)
-        self.mix._launch(_ptr(bf16, u_off), normed, y, rows, stream, live_rows_ptr=live_rows_ptr)
+        if cutlass.const_expr(self.fused):
+            self.up_mix(_ptr(bf16, a_off), w_up, normed, y, rows, stream, live_rows_ptr=live_rows_ptr)
+        else:
+            self.up(_ptr(bf16, a_off), w_up, _ptr(bf16, u_off), rows, stream, live_rows_ptr=live_rows_ptr)
+            self.mix._launch(_ptr(bf16, u_off), normed, y, rows, stream, live_rows_ptr=live_rows_ptr)
 
 
 class _HcPre(_Hc):

@@ -682,6 +682,11 @@ QWEN38_27B = QwenDenseGeometry(name="qwen38_27b", hidden=5120, intermediate=1740
 QWEN38_FLASH_NEXT = Qwen4Geometry()
 QWEN4_MOE = Qwen4MoeGeometry()
 
+
+def qwen4moe_sm120(g: Qwen4Geometry) -> bool:
+    return isinstance(g, Qwen4MoeGeometry) and torch.cuda.get_device_capability() == (12, 0)
+
+
 # Qwen4 MoE's fixed BF16 projections: decode/verify row tiles per weight shape [N, K]
 # (``RowTiledBf16Projection`` entries). Every entry retiles ``prefill_config``'s K16 MMA
 # accumulation, so a single token, verify rows and prefill keep one per-element K order

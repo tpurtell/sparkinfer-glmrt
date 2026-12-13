@@ -562,6 +562,7 @@ class _SelectedPositionPagedForwardKernel:
         inline_scale_offsets: tuple[int, int] | None = None,
         int_layout=None,
         int_value_layout=None,
+        implicit_row_tables: bool = False,
     ) -> None:
         self.q_heads = int(q_heads)
         self.selection_width = int(selection_width)
@@ -675,7 +676,15 @@ class _SelectedPositionPagedForwardKernel:
             and (self.v_hdr_layout is not None)
             and (self.k_hdr_layout.header_bytes == self.v_hdr_layout.header_bytes)
         )
-        if self.head_dim == 256 and self.heads_per_kv < 16:
+        # Verify tokens generally have distinct causal bounds. Grouping them
+        # serializes up to four full passes through the selected KV tiles.
+        self.implicit_row_tables = implicit_row_tables
+        if implicit_row_tables:
+            if self.head_dim != 256 or self.heads_per_kv != 8:
+                raise ValueError("independent verify requires D256 and GQA8")
+            self.slot_m = 32
+            self.qk_warps = 2
+        elif self.head_dim == 256 and self.heads_per_kv < 16:
             self.slot_m = 8 if self.heads_per_kv <= 8 else 16
             self.qk_warps = 2
         else:
@@ -2219,7 +2228,11 @@ class _SelectedPositionPagedForwardKernel:
         softmax: Softmax,
         rht_v_signs: cute.Pointer | None = None,
     ) -> None:
-        request_id = request_ids[pass_row].to(Int64)
+        if const_expr(self.implicit_row_tables):
+            # The MoE caller either broadcasts one table or supplies one per row.
+            request_id = cutlass.select_(table_batch == Int64(1), Int64(0), pass_row.to(Int64))
+        else:
+            request_id = request_ids[pass_row].to(Int64)
         query_position = query_positions[pass_row].to(Int64)
         request_valid = (request_id >= Int64(0)) & (request_id < table_batch)
         position_base = (
