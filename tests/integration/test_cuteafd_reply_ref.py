@@ -491,3 +491,53 @@ def test_dequant_has_one_full_width_launch(width):
     unchecked = dataclasses.replace(program, validate_scalars=None)
     out = _run_down(unchecked, scratch, w, width // 2)
     assert torch.isnan(out).all()
+
+
+def test_grouped_i6_checked_writer_matches_oracle():
+    """BF16 grouped FC2 -> inverse rotation in F32 -> PR4 plain i6 record."""
+    require_b12x()
+    from b12x.integration.cuteafd.ergo_exl3_rank import compile_ergo_exl3_rot_partial_aot
+    from .test_cuteafd_tp_replies import _unrotate
+
+    case = json.loads(FIXTURE.read_text())["cases"]["fixture-s1-n24"]
+    y, scales = O.fixture_rows(case["seed"], case["rows"], WIDTH)
+    rows = len(y) // TOPK
+    fc2 = torch.from_numpy(y).reshape(rows, TOPK, WIDTH).bfloat16()
+    svh = torch.from_numpy(O.bf16(scales)).half()
+    ids = torch.arange(len(y), dtype=torch.int32).reshape(rows, TOPK)
+    expert_map = torch.arange(len(y) - 1, -1, -1, dtype=torch.int32)
+    ids[-1, :2] = torch.tensor([-1, len(y)])  # invalid global ids
+    expert_map[-2:] = torch.tensor([-1, len(y)])  # missing / invalid local experts
+    restored = _unrotate(fc2) * svh.flip(0).reshape_as(fc2).float()
+    restored[-1, :2] = 0
+    restored[-1, -2:] = 0
+    expected = O.i6_encode(restored.numpy())
+
+    program = compile_ergo_exl3_rot_partial_aot(format="i6")
+    assert program.geometry["row_bytes"] == 6416
+    assert program.geometry["check_nonfinite"] and program.geometry["rotated"]
+    row_map = torch.tensor([2, -1, 0, rows, 1, 2], dtype=torch.int32)
+    out = torch.full((len(row_map) + 1, TOPK, 6416), 0xA5, dtype=torch.uint8, device="cuda")
+    flag = torch.full((1,), 2, dtype=torch.int32, device="cuda")
+
+    def launch(count=len(row_map)):
+        program.launch(fc2.cuda(), svh.cuda(), ids.cuda(), expert_map.cuda(),
+                       row_map.cuda().view(torch.uint32), out[:-1], flag.view(torch.uint32),
+                       scalars=[count, rows, len(svh), len(expert_map)])
+        torch.cuda.synchronize()
+
+    fc2[-1, 0, 0] = float("nan")  # masked route must not read FC2
+    launch()
+    assert flag.item() == 2
+    got = out.cpu().numpy()
+    assert np.array_equal(got[[0, 2, 4, 5]], expected[[2, 0, 1, 2]])
+    assert (got[[1, 3, 6]] == 0xA5).all()
+    out.fill_(0xA5)
+    launch(1)
+    assert np.array_equal(out[0].cpu().numpy(), expected[2])
+    assert (out[1:] == 0xA5).all()
+    for bad in (float("inf"), float("nan")):
+        flag.fill_(2)
+        fc2[1, 3, -1] = bad
+        launch()
+        assert flag.item() == 3

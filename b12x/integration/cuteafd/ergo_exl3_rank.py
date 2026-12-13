@@ -258,22 +258,25 @@ def compile_ergo_exl3_partial_ref_aot(*, format):
     return compile_expert_partial_ref_aot(width=HIDDEN, topk=TOPK, format=format, reference=True)
 
 
-_ERGO_ROT_PARTIAL_FORMATS = ("bf16", "nvfp4r", "fp8", "i8")
+_ERGO_ROT_PARTIAL_FORMATS = ("bf16", "nvfp4r", "fp8", "i8", "i6")
 
 
 def compile_ergo_exl3_rot_partial_aot(*, format, fc2_dtype="bf16"):
     """Rotated fail-closed reply epilogue over grouped Ergo [rows, 8, 8192] fc2 partials.
 
-    Accepts canonical wire record formats ``bf16``, ``nvfp4r``, ``fp8``, and ``i8`` only.
+    Accepts canonical wire record formats ``bf16``, ``nvfp4r``, ``fp8``, and ``i8``, plus ``i6`` for BF16 fc2.
     Uses ``rotated=True`` and permanent fail-closed ``check_nonfinite=True`` (7-pointer
     ABI with ``nonfinite_flag``). Legacy ``compile_ergo_exl3_partial_aot`` and
     ``compile_ergo_exl3_partial_ref_aot`` remain unchanged.
     """
     fmt = str(format).strip().lower()
+    if fmt == "i6":
+        from b12x.moe._shared.kernels.w4a16.expert_partial_rot_i6 import compile_expert_partial_rot_i6_aot
+        return compile_expert_partial_rot_i6_aot(width=HIDDEN, topk=TOPK, fc2_dtype=fc2_dtype)
     if fmt not in _ERGO_ROT_PARTIAL_FORMATS:
         raise ValueError(
             f"unsupported rotated Ergo EXL3 partial format {format!r}; "
-            "expected one of bf16, nvfp4r, fp8, i8"
+            "expected one of bf16, nvfp4r, fp8, i8, i6"
         )
     from b12x.moe._shared.kernels.w4a16.expert_partial import compile_expert_partial_aot
     return compile_expert_partial_aot(
