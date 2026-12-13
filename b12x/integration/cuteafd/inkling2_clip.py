@@ -17,7 +17,7 @@ import torch
 from b12x._lib.intrinsics import div_rn_f32, fmax_f32, fmin_f32
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _warp_sum
-from ._live_rows import exit_thread, load_live_rows, with_live_rows
+from ._live_rows import exit_thread, issue_live_rows, load_row_held, resolve_live_rows, with_live_rows
 
 
 class _Clip:
@@ -47,10 +47,9 @@ class _Clip:
                out: cute.Pointer, rows: Int32, live_rows_ptr: cute.Pointer | None = None):
         tid = Int64(cute.arch.thread_idx()[0])
         head_row = Int64(cute.arch.block_idx()[0]) * Int64(4) + tid // Int64(32)
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            # A warp owns one (row, head); whole warps past the live rows exit.
-            if head_row >= Int64(load_live_rows(rows, live_rows_ptr)) * Int64(self.heads):
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         lane = tid % Int64(32)
         if head_row < Int64(rows) * Int64(self.heads):
             head, row = head_row % Int64(self.heads), head_row // Int64(self.heads)
@@ -65,11 +64,21 @@ class _Clip:
                         value = value * Float32(scale[head * Int64(self.dim) + col])
                 values[j] = value
                 square = square + value * value
+            position = Int64(0)
+            if cutlass.const_expr(live_rows_ptr is not None and self.floor > 0):
+                position = load_row_held(positions, row)
             norm = cute.math.sqrt(_warp_sum(square), fastmath=False)
+            if cutlass.const_expr(live_rows_ptr is not None):
+                # A warp owns one (row, head). Resolved after the norm's shuffles, so the
+                # header load overlaps the value loads; warps past the live rows store nothing.
+                if row >= Int64(resolve_live_rows(raw_live, rows)):
+                    exit_thread()
             factor = fmin_f32(Float32(1), div_rn_f32(Float32(self.threshold), norm + Float32(self.eps)))
             tau = Float32(1)
             if cutlass.const_expr(self.floor > 0):
-                ratio = div_rn_f32((positions[row] + Int64(1)).to(Float32), Float32(self.floor))
+                if cutlass.const_expr(live_rows_ptr is None):
+                    position = positions[row]
+                ratio = div_rn_f32((position + Int64(1)).to(Float32), Float32(self.floor))
                 tau = Float32(1) + Float32(self.alpha) * cute.math.log(fmax_f32(Float32(1), ratio), fastmath=False)
             for j in cutlass.range_constexpr((self.dim + 31) // 32):
                 col = lane + Int64(j * 32)

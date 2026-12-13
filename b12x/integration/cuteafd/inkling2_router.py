@@ -19,7 +19,7 @@ import torch
 from b12x._lib.intrinsics import div_rn_f32, fabs_f32, fmax_f32, fmin_f32
 from ._common import Operand, Scalar, compile_program
 from ._glm_kernels import _reduction_storage
-from ._live_rows import exit_thread, load_live_rows, with_live_rows
+from ._live_rows import exit_thread, issue_live_rows, load_value_held, resolve_live_rows, with_live_rows
 
 
 class _Router:
@@ -49,14 +49,9 @@ class _Router:
                rows: Int32 | None = None, live_rows_ptr: cute.Pointer | None = None):
         row = Int64(cute.arch.block_idx()[0])
         tid = Int32(cute.arch.thread_idx()[0])
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            # Rows past the live count read no logits and publish masked routes
-            # (id -1, weight 0) so an in-graph expert stage skips them.
-            if row >= Int64(load_live_rows(rows, live_rows_ptr)):
-                if tid < Int32(self.topk):
-                    ids[row*Int64(self.topk)+Int64(tid)] = Int32(-1)
-                    weights[row*Int64(self.topk)+Int64(tid)] = Float32(0)
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         slots = (self.experts + self.threads - 1) // self.threads
         scores = cute.make_rmem_tensor((slots,), Float32)
         raw = cute.make_rmem_tensor((slots,), Float32)
@@ -67,9 +62,22 @@ class _Router:
             expert = tid + Int32(j*self.threads)
             score, value = Float32(-float("inf")), Float32(0)
             if expert < Int32(self.experts):
-                value = Float32(logits[row*Int64(self.experts)+Int64(expert)])
-                score = div_rn_f32(Float32(1), Float32(1)+cute.math.exp(-value, fastmath=False)) + Float32(bias[expert])
+                if cutlass.const_expr(live_rows_ptr is None):
+                    value = Float32(logits[row*Int64(self.experts)+Int64(expert)])
+                    score = div_rn_f32(Float32(1), Float32(1)+cute.math.exp(-value, fastmath=False)) + Float32(bias[expert])
+                else:
+                    value = load_value_held(logits, row*Int64(self.experts)+Int64(expert))
+                    offset = load_value_held(bias, Int64(expert))
+                    score = div_rn_f32(Float32(1), Float32(1)+cute.math.exp(-value, fastmath=False)) + offset
             scores[j], raw[j] = score, value
+        if cutlass.const_expr(live_rows_ptr is not None):
+            # Resolved after the row's logits are in flight. Rows past the live count publish
+            # masked routes (id -1, weight 0) so an in-graph expert stage skips them.
+            if row >= Int64(resolve_live_rows(raw_live, rows)):
+                if tid < Int32(self.topk):
+                    ids[row*Int64(self.topk)+Int64(tid)] = Int32(-1)
+                    weights[row*Int64(self.topk)+Int64(tid)] = Float32(0)
+                exit_thread()
         maximum = Float32(-float("inf"))
         for choice in cutlass.range_constexpr(self.topk):
             best = Float32(-float("inf"))
@@ -159,20 +167,35 @@ class _Gate:
     def kernel(self, x: cute.Pointer, gate: cute.Pointer, gamma: cute.Pointer,
                out: cute.Pointer, rows: Int32, live_rows_ptr: cute.Pointer | None = None):
         at = Int64(cute.arch.block_idx()[0])*Int64(self.threads)+Int64(cute.arch.thread_idx()[0])
+        raw_live = rows
         if cutlass.const_expr(live_rows_ptr is not None):
-            # Elementwise and row-major: elements past the live rows exit.
-            if at >= Int64(load_live_rows(rows, live_rows_ptr))*Int64(self.width):
-                exit_thread()
+            raw_live = issue_live_rows(rows, live_rows_ptr)
         if at < Int64(rows)*Int64(self.width):
             if cutlass.const_expr(self.situ):
-                g, u = Float32(x[at*Int64(2)]), Float32(x[at*Int64(2)+Int64(1)])
+                if cutlass.const_expr(live_rows_ptr is None):
+                    g, u = Float32(x[at*Int64(2)]), Float32(x[at*Int64(2)+Int64(1)])
+                else:
+                    g, u = load_value_held(x, at*Int64(2)), load_value_held(x, at*Int64(2)+Int64(1))
                 sigmoid = div_rn_f32(Float32(1), Float32(1)+cute.math.exp(-g, fastmath=False))
                 capped_gate = Float32(self.gate_cap)*cute.math.tanh(div_rn_f32(g, Float32(self.gate_cap)), fastmath=False)
                 capped_up = Float32(self.up_cap)*cute.math.tanh(div_rn_f32(u, Float32(self.up_cap)), fastmath=False)
-                out[at] = ((capped_gate*sigmoid)*capped_up)*Float32(gamma[at//Int64(self.width)])
+                if cutlass.const_expr(live_rows_ptr is None):
+                    out[at] = ((capped_gate*sigmoid)*capped_up)*Float32(gamma[at//Int64(self.width)])
+                else:
+                    scale = load_value_held(gamma, at//Int64(self.width))
+                    # Elementwise and row-major: elements past the live rows store nothing.
+                    if at >= Int64(resolve_live_rows(raw_live, rows))*Int64(self.width):
+                        exit_thread()
+                    out[at] = ((capped_gate*sigmoid)*capped_up)*scale
             else:
-                g = Float32(gate[at])
-                out[at] = Float32(x[at])*div_rn_f32(Float32(1), Float32(1)+cute.math.exp(-g, fastmath=False))
+                if cutlass.const_expr(live_rows_ptr is None):
+                    g = Float32(gate[at])
+                    out[at] = Float32(x[at])*div_rn_f32(Float32(1), Float32(1)+cute.math.exp(-g, fastmath=False))
+                else:
+                    g, value = load_value_held(gate, at), load_value_held(x, at)
+                    if at >= Int64(resolve_live_rows(raw_live, rows))*Int64(self.width):
+                        exit_thread()
+                    out[at] = value*div_rn_f32(Float32(1), Float32(1)+cute.math.exp(-g, fastmath=False))
 
 
 class _GateLive:

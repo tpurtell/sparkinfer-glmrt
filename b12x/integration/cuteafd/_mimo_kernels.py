@@ -68,7 +68,7 @@ from b12x.attention.paged._selected_forward import _cp_async_load_128b_zfill
 
 from ._fp8_weights import _e4m3x8_scaled_bf16, _ld_f32
 from ._glm_kernels import _bf16, _warp_max
-from ._live_rows import exit_thread, load_live_rows
+from ._live_rows import exit_thread, issue_live_rows, load_live_rows, load_row_held, resolve_live_rows
 from ._gqa_warp_verify import (
     finalize_scale_m0_warp, finalize_scale_warp, load_q_regs_slice,
     online_softmax_pack_m0_n32_sp,
@@ -4231,7 +4231,12 @@ class MimoRingCommit:
         row = Int64(cute.arch.block_idx()[0])
         effective_rows = rows
         if const_expr(live_rows_ptr is not None):
-            effective_rows = load_live_rows(rows, live_rows_ptr)
+            # The row's ring slot and sequence load with the header, ahead of the exit; their
+            # values are used only for a live row.
+            raw_live = issue_live_rows(rows, live_rows_ptr)
+            slot = load_row_held(ring_slots, row)
+            row_first = load_row_held(seq_first, row)
+            effective_rows = resolve_live_rows(raw_live, rows)
             if row >= Int64(effective_rows):
                 exit_thread()
         tidx = Int64(cute.arch.thread_idx()[0])
@@ -4241,8 +4246,10 @@ class MimoRingCommit:
         later_first = Int64(-1)
         if later < Int64(effective_rows):
             later_first = Int64(first[later])
-        slot = Int64(slots[row])
-        if (later_first != Int64(first[row])) & (slot >= Int64(0)):
+        if const_expr(live_rows_ptr is None):
+            slot = Int64(slots[row])
+            row_first = Int64(first[row])
+        if (later_first != row_first) & (slot >= Int64(0)):
             src = Int64(kv_step.toint()) + row * Int64(self.record_bytes)
             dst = Int64(ring.toint()) + slot * Int64(self.record_bytes)
             for it in cutlass.range_constexpr(_ceil(self.vectors, self.threads)):
