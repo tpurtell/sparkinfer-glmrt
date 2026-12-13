@@ -213,7 +213,7 @@ def test_wire_validation_and_legacy_keys():
     for wire in (False, True):
         a = ChunkRowsA4(k=6144, wire=wire, experts=128, scale_rows=1024)
         assert a.key() == ("chunk_rows_a4", 2, 6144, wire, 128, a.in_offset)
-    assert ChunkRowsDyn(k=4608, experts=384).key() == ("chunk_rows_dyn", 2, 4608, 384)
+    assert ChunkRowsDyn(k=4608, experts=384).key() == ("chunk_rows_dyn", 3, 4608, 384)
     for kwargs in (dict(mode="unknown"), dict(mode="calibrated", scale_convention="unknown")):
         with pytest.raises(ValueError):
             compile_nvfp4_wire_rows_aot(hidden=6144, max_rows=8192, **kwargs)

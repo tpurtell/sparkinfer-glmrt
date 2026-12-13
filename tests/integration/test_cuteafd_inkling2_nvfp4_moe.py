@@ -383,13 +383,14 @@ def _stage_program(g, capacity):
             ids_i = cute.make_ptr(cutlass.Int32, Int64(ids.toint()), cute.AddressSpace.gmem, assumed_align=4)
             route.prep(ids_i, meta, pair_row, pair_pos, rows, pairs, stream)
             route.gamma(pair_pos, weights, gamma, rows, stream)
-            route.rows_in(x, pair_row, meta, xq, xs, xamax, pairs, stream)
+            pair_index = cute.make_ptr(cutlass.Int32, Int64(y.toint()), cute.AddressSpace.gmem, assumed_align=4)
+            route.rows_in(x, pair_row, meta, xq, xs, xamax, pair_index, pairs, stream)
             if cutlass.const_expr(route.mini_prefill):
                 # One fixed pair of kernels (no small/wide split) and no exchange diagnostics.
                 max_groups = mini_max_groups(e, pairs)
                 route.gate_up(xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, mt, stream, max_groups=max_groups,
                               row_amax=xamax, gamma=gamma, act_bf16=act16, act_amax_part=part)
-                route.act(act16, part, meta, aq, a_s, aamax, mt, stream)
+                route.act(act16, part, pair_index, aq, a_s, aamax, pairs, stream)
                 route.down(aq, a_s, meta, w2, s2, y, mt, stream, row_amax=aamax, max_groups=max_groups)
             else:
                 dyn = dict(row_amax=xamax, gamma=gamma, act_bf16=act16, act_amax_part=part,
@@ -404,7 +405,7 @@ def _stage_program(g, capacity):
                     route.small_gate[2](xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, mt, stream, **dyn)
                 if pairs > Int32(16):
                     route.gate_up(xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, mt, stream, **dyn)
-                route.act(act16, part, meta, aq, a_s, aamax, mt, stream)
+                route.act(act16, part, pair_index, aq, a_s, aamax, pairs, stream)
                 if Int32(k * (h // 128)) >= sms * Int32(2):
                     route.small_down[2](aq, a_s, meta, w2, s2, y, mt, stream, row_amax=aamax)
                 elif Int32(k * (h // 64)) >= sms * Int32(2):

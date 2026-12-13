@@ -215,7 +215,9 @@ class ChunkRowsDyn:
     """Chunk-padded dynamic NVFP4 activations of the chunk rows from BF16 ``[rows, K]``:
     packed ``[max_tiles * 128, K/2]``, E4M3 scales ``[max_tiles * 128, K/16]`` and the
     row amax ``[max_tiles * 128]``. One CTA per live grouped pair; the whole CTA
-    reduces the row amax first, then one thread per 16-value group quantizes."""
+    reduces the row amax first, then one thread per 16-value group quantizes.
+    ``pair_index [pairs]`` (int32) gets each CTA's chunk-padded row, or -1 for a pair
+    slot no route fills, so :class:`ChunkActDyn` needs no second search."""
 
     threads = 128
 
@@ -229,19 +231,21 @@ class ChunkRowsDyn:
             raise ValueError("K must be a multiple of 16")
 
     def key(self) -> tuple:
-        return ("chunk_rows_dyn", 2, self.k, self.experts) + (("nvfp4_input",) if self.input_kind == "nvfp4" else ())
+        return ("chunk_rows_dyn", 3, self.k, self.experts) + (("nvfp4_input",) if self.input_kind == "nvfp4" else ())
 
     @cute.jit
     def __call__(self, src: cute.Pointer, pair_row: cute.Pointer, meta: cute.Pointer, aq: cute.Pointer,
-                 a_s: cute.Pointer, amax: cute.Pointer, pairs: Int32, stream: cuda.CUstream):
-        self.kernel(src, pair_row, meta, aq, a_s, amax).launch(
+                 a_s: cute.Pointer, amax: cute.Pointer, pair_index: cute.Pointer, pairs: Int32,
+                 stream: cuda.CUstream):
+        self.kernel(src, pair_row, meta, aq, a_s, amax, pair_index).launch(
             grid=(pairs, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(self, src: cute.Pointer, pair_row: cute.Pointer, meta: cute.Pointer, aq: cute.Pointer,
-               a_s: cute.Pointer, amax: cute.Pointer):
+               a_s: cute.Pointer, amax: cute.Pointer, pair_index: cute.Pointer):
         p = Int32(cute.arch.block_idx()[0])
         tidx = Int32(cute.arch.thread_idx()[0])
+        padded_row = Int32(-1)
         smem = cutlass_utils.SmemAllocator()
         red = smem.allocate_tensor(element_type=Float32, layout=cute.make_layout((self.threads,)), byte_alignment=16)
         tile = Int32(0)
@@ -258,6 +262,7 @@ class ChunkRowsDyn:
             r = p - first
             i = Int64(tile) * Int64(STREAM_TILE_M) + Int64(r)
             if r < live:
+                padded_row = Int32(i)
                 source = _i32_at(Int64(pair_row.toint()), first + r)
                 row_at = Int64(src.toint()) + Int64(source) * Int64(self.row_bytes)
                 if const_expr(self.input_kind == "nvfp4"):
@@ -287,6 +292,8 @@ class ChunkRowsDyn:
                                 values[2 * q] = _bf16_lo(words[q])
                                 values[2 * q + 1] = _bf16_hi(words[q])
                             _quantize_row16_dyn(values, encoder, decoder, outer, packed_at, scale_at)
+        if tidx == Int32(0):
+            _set_i32(Int64(pair_index.toint()), p, padded_row)
 
 
 class StreamNvfp4LinearDyn(StreamNvfp4LinearA4):
@@ -660,63 +667,61 @@ class StreamNvfp4GateUpDyn(StreamNvfp4GateUpA4):
 
 class ChunkActDyn:
     """Dynamic NVFP4 quantization of the BF16 act rows written by :class:`StreamNvfp4GateUpDyn`:
-    the row amax is the max over its ``parts`` partial amaxes; one CTA per chunk row,
-    one thread per 16-value group. Writes packed act, E4M3 scales and the row amax."""
+    the row amax is the max over its ``parts`` partial amaxes; one CTA per routed pair
+    (``pair_index`` from :class:`ChunkRowsDyn`; -1 is an unfilled pair slot), not one per
+    row of every mostly empty 128-row chunk, and one thread per 16-value group. Writes
+    packed act, E4M3 scales and the row amax."""
 
     threads = 128
 
-    def __init__(self, *, inter: int, experts: int, parts: int):
-        self.inter, self.experts, self.parts = int(inter), int(experts), int(parts)
+    def __init__(self, *, inter: int, parts: int):
+        self.inter, self.parts = int(inter), int(parts)
         if self.inter <= 0 or self.inter % 16 or self.parts <= 0:
             raise ValueError("I must be a positive multiple of 16; parts must be positive")
         # One partial per 16-column group of the row (the gate/up CTAs write parts * (half_n/16) of them).
         self.partials = self.inter // 16
 
     def key(self) -> tuple:
-        return ("chunk_act_dyn", 3, self.inter, self.experts, self.parts)
+        return ("chunk_act_dyn", 4, self.inter, self.parts)
 
     @cute.jit
-    def __call__(self, act_bf16: cute.Pointer, act_amax_part: cute.Pointer, meta: cute.Pointer, aq: cute.Pointer,
-                 a_s: cute.Pointer, amax: cute.Pointer, max_tiles: Int32, stream: cuda.CUstream):
-        self.kernel(act_bf16, act_amax_part, meta, aq, a_s, amax).launch(
-            grid=(max_tiles * Int32(STREAM_TILE_M), 1, 1), block=(self.threads, 1, 1), stream=stream)
+    def __call__(self, act_bf16: cute.Pointer, act_amax_part: cute.Pointer, pair_index: cute.Pointer,
+                 aq: cute.Pointer, a_s: cute.Pointer, amax: cute.Pointer, pairs: Int32, stream: cuda.CUstream):
+        self.kernel(act_bf16, act_amax_part, pair_index, aq, a_s, amax).launch(
+            grid=(pairs, 1, 1), block=(self.threads, 1, 1), stream=stream)
 
     @cute.kernel
-    def kernel(self, act_bf16: cute.Pointer, act_amax_part: cute.Pointer, meta: cute.Pointer, aq: cute.Pointer,
-               a_s: cute.Pointer, amax: cute.Pointer):
-        i32 = Int32(cute.arch.block_idx()[0])
+    def kernel(self, act_bf16: cute.Pointer, act_amax_part: cute.Pointer, pair_index: cute.Pointer,
+               aq: cute.Pointer, a_s: cute.Pointer, amax: cute.Pointer):
         tidx = Int32(cute.arch.thread_idx()[0])
-        tile = i32 // Int32(STREAM_TILE_M)
-        r = i32 % Int32(STREAM_TILE_M)
-        if tile < _i32_at(Int64(meta.toint()), 1):
-            e, first, live = _chunk(meta, self.experts, tile)
-            if r < live:
-                i = Int64(i32)
-                row_amax = Float32(0.0)
-                for part in cutlass.range_constexpr(self.partials):
-                    row_amax = fmax_f32(row_amax, _ld_f32(Int64(act_amax_part.toint())
-                                                          + (i * Int64(self.partials) + Int64(part)) * Int64(4)))
-                if tidx == Int32(0):
-                    st_global_f32(Int64(amax.toint()) + i * Int64(4), row_amax)
-                encoder, decoder, outer = _row_factors(row_amax)
-                groups = self.inter // 16
-                row_at = Int64(act_bf16.toint()) + i * Int64(self.inter) * Int64(2)
-                for it in cutlass.range_constexpr(_ceil(groups, self.threads)):
-                    grp = Int32(it * self.threads) + tidx
-                    if grp < Int32(groups):
-                        values = cute.make_rmem_tensor(cute.make_layout((16,), stride=(1,)), Float32)
-                        at = row_at + Int64(grp) * Int64(32)
-                        lo, hi = _ld_v2_u32(at)
-                        lo2, hi2 = _ld_v2_u32(at + Int64(8))
-                        lo3, hi3 = _ld_v2_u32(at + Int64(16))
-                        lo4, hi4 = _ld_v2_u32(at + Int64(24))
-                        words = (lo, hi, lo2, hi2, lo3, hi3, lo4, hi4)
-                        for q in cutlass.range_constexpr(8):
-                            values[2 * q] = _bf16_lo(words[q])
-                            values[2 * q + 1] = _bf16_hi(words[q])
-                        _quantize_row16_dyn(values, encoder, decoder, outer,
-                                            Int64(aq.toint()) + i * Int64(self.inter // 2) + Int64(grp) * Int64(8),
-                                            Int64(a_s.toint()) + i * Int64(groups) + Int64(grp))
+        padded_row = _i32_at(Int64(pair_index.toint()), Int32(cute.arch.block_idx()[0]))
+        if padded_row >= Int32(0):
+            i = Int64(padded_row)
+            row_amax = Float32(0.0)
+            for part in cutlass.range_constexpr(self.partials):
+                row_amax = fmax_f32(row_amax, _ld_f32(Int64(act_amax_part.toint())
+                                                      + (i * Int64(self.partials) + Int64(part)) * Int64(4)))
+            if tidx == Int32(0):
+                st_global_f32(Int64(amax.toint()) + i * Int64(4), row_amax)
+            encoder, decoder, outer = _row_factors(row_amax)
+            groups = self.inter // 16
+            row_at = Int64(act_bf16.toint()) + i * Int64(self.inter) * Int64(2)
+            for it in cutlass.range_constexpr(_ceil(groups, self.threads)):
+                grp = Int32(it * self.threads) + tidx
+                if grp < Int32(groups):
+                    values = cute.make_rmem_tensor(cute.make_layout((16,), stride=(1,)), Float32)
+                    at = row_at + Int64(grp) * Int64(32)
+                    lo, hi = _ld_v2_u32(at)
+                    lo2, hi2 = _ld_v2_u32(at + Int64(8))
+                    lo3, hi3 = _ld_v2_u32(at + Int64(16))
+                    lo4, hi4 = _ld_v2_u32(at + Int64(24))
+                    words = (lo, hi, lo2, hi2, lo3, hi3, lo4, hi4)
+                    for q in cutlass.range_constexpr(8):
+                        values[2 * q] = _bf16_lo(words[q])
+                        values[2 * q + 1] = _bf16_hi(words[q])
+                    _quantize_row16_dyn(values, encoder, decoder, outer,
+                                        Int64(aq.toint()) + i * Int64(self.inter // 2) + Int64(grp) * Int64(8),
+                                        Int64(a_s.toint()) + i * Int64(groups) + Int64(grp))
 
 
 # ---------------------------------------------------------------------------

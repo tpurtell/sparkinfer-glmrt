@@ -1121,7 +1121,7 @@ class _StreamNvfp4DynRoute:
         if self.mini_prefill:
             self.gate_up = StreamNvfp4GateUpDyn(inter=i, hidden=h, experts=e, mini_prefill=True, **caps)
             self.small_gate = ()
-            self.act = ChunkActDyn(inter=i, experts=e, parts=i // 64)
+            self.act = ChunkActDyn(inter=i, parts=i // 64)
             self.down = StreamNvfp4LinearDyn(n=h, k=i, experts=e, mini_prefill=True)
             self.small_down = ()
         else:
@@ -1129,7 +1129,7 @@ class _StreamNvfp4DynRoute:
             self.small_gate = tuple(StreamNvfp4GateUpDyn(inter=i, hidden=h, experts=e, tile_m=16, tile_n=n,
                                                          live_max=16, stages=SMALL_GATE_STAGES, **caps)
                                     for n in (32, 64, 128))
-            self.act = ChunkActDyn(inter=i, experts=e, parts=i // 64)
+            self.act = ChunkActDyn(inter=i, parts=i // 64)
             # GB10 Inkling TP4 prefill stages its native K576 as 256 + 256 + 64.
             # The final masked load keeps packed weight and scale strides exact.
             inkling_rank = (h, i, e, k) == (4608, 576, 384, 8)
@@ -1224,13 +1224,15 @@ class _StreamNvfp4DynRoute:
         else:
             self.prep(ids_i, meta, pair_row, pair_pos, rows, pairs, stream)
             self.gamma(pair_pos, weights, gamma, rows, stream)
-            self.rows_in(x, pair_row, meta, xq, xs, xamax, pairs, stream)
+            # Each pair's chunk-padded row, kept in the down's output region until the down runs.
+            pair_index = ptr(cutlass.Int32, y_at)
+            self.rows_in(x, pair_row, meta, xq, xs, xamax, pair_index, pairs, stream)
             if cutlass.const_expr(self.mini_prefill):
                 dyn = dict(row_amax=xamax, gamma=gamma, act_bf16=act16, act_amax_part=part)
                 max_groups = mini_max_groups(g.experts, pairs)
                 self.gate_up(xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, max_tiles, stream,
                              max_groups=max_groups, **dyn)
-                self.act(act16, part, meta, aq, a_s, aamax, max_tiles, stream)
+                self.act(act16, part, pair_index, aq, a_s, aamax, pairs, stream)
                 self.down(aq, a_s, meta, w2, s2, y, max_tiles, stream, row_amax=aamax, max_groups=max_groups)
             else:
                 dyn = dict(row_amax=xamax, gamma=gamma, act_bf16=act16, act_amax_part=part)
@@ -1244,7 +1246,7 @@ class _StreamNvfp4DynRoute:
                     self.small_gate[2](xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, max_tiles, stream, **dyn)
                 if pairs > Int32(16):
                     self.gate_up(xq, xs, meta, w1, s1, w3, s3, s2, aq, a_s, max_tiles, stream, **dyn)
-                self.act(act16, part, meta, aq, a_s, aamax, max_tiles, stream)
+                self.act(act16, part, pair_index, aq, a_s, aamax, pairs, stream)
                 if Int32(g.top_k * (g.hidden // 128)) >= sms * Int32(2):
                     self.small_down[2](aq, a_s, meta, w2, s2, y, max_tiles, stream, row_amax=aamax)
                 elif Int32(g.top_k * (g.hidden // 64)) >= sms * Int32(2):

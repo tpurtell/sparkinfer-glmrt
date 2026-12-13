@@ -461,3 +461,36 @@ def test_inkling2_mini_nvfp4_geometry():
     g = _geometry()
     assert (g.hidden, g.intermediate, g.slice, g.experts, g.top_k) == (2304, 1152, 1152, 128, 8)
     assert g.kind == "nvfp4dyn" and g.dynamic_nvfp4 and g.activation == "situ"
+
+
+@pytest.mark.parametrize("capacity,live,bucket", [(64, 1, 4), (64, 3, 4), (64, 5, 8), (64, 9, 16), (64, 33, 48),
+                                                   (1024, 5, 8), (1024, 700, 1024)])
+def test_inkling2_mini_nvfp4_padded_rows_keep_live_bits(capacity, live, bucket):
+    """A bucketed decode graph launches the package at bucket rows with route id -1 on the padded ones
+    (#728): the live rows keep the bits of a launch at the live count, whatever earlier launches left in
+    the scratch (the pair index the activation kernel walks lives there and holds -1 for those pairs).
+    Capacity 64 is the decode route, 1024 the Mini prefill route."""
+    from b12x.integration.cuteafd.fp8_moe import compile_fp8_moe_aot, fp8_moe_scratch_bytes
+
+    g = _geometry()
+    w, _ = small_nvfp4._weights(g, g.intermediate)
+    program = compile_fp8_moe_aot(g=g, route="stream", max_rows=capacity, wire=False)
+    gen = torch.Generator(device="cuda").manual_seed(728 + bucket)
+    x = torch.randn(bucket, g.hidden, device="cuda", generator=gen).bfloat16()
+    ids = torch.rand(bucket, g.experts, device="cuda", generator=gen).topk(g.top_k, -1).indices.int().contiguous()
+    weights = torch.rand(bucket, g.top_k, device="cuda", generator=gen).contiguous()
+
+    def run(rows, x, ids, weights, fill):
+        out = torch.full((rows, g.hidden), float("nan"), dtype=torch.bfloat16, device="cuda")
+        scratch = torch.full((fp8_moe_scratch_bytes(g, "stream", capacity, False),), fill, dtype=torch.uint8,
+                             device="cuda")
+        program.launch(x, ids, weights, *w, out, scratch, scalars=(rows,))
+        torch.cuda.synchronize()
+        return out
+
+    exact = run(live, x[:live].contiguous(), ids[:live].contiguous(), weights[:live].contiguous(), 0)
+    x[live:] = float("nan")
+    ids[live:], weights[live:] = -1, 0
+    for fill in (0, 0x7F):
+        padded = run(bucket, x, ids, weights, fill)
+        assert torch.equal(padded[:live].view(torch.int16), exact.view(torch.int16)), (live, bucket, fill)
