@@ -733,6 +733,11 @@ def _target_splits(caps: Caps, rows: int) -> tuple[int, int]:
     )
 
 
+def _stable_count_nbytes(rows: int, blocks: int) -> int:
+    """One stable top-k count buffer, aligned: prepared Triton programs assume 16-byte pointers."""
+    return _align_up(rows * blocks * torch.int32.itemsize)
+
+
 def _scratch_layout(
     caps: Caps,
 ) -> tuple[_ScratchLayout, int, int, int, int, int]:
@@ -788,7 +793,7 @@ def _scratch_layout(
     )
     stable_topk_blocks = math.ceil(score_workspace_width / _STABLE_TOPK_BLOCK)
     stable_topk_nbytes = (
-        2 * workspace_q_rows * stable_topk_blocks * torch.int32.itemsize
+        2 * _stable_count_nbytes(workspace_q_rows, stable_topk_blocks)
         + workspace_q_rows
         * int(caps.group_budget)
         * (torch.float32.itemsize + torch.int32.itemsize)
@@ -2242,7 +2247,7 @@ def _qsa_decode_impl(
     )
     stable_topk_blocks = math.ceil(int(score_workspace_width) / _STABLE_TOPK_BLOCK)
     stable_offset = int(topk_offset_bytes)
-    stable_count_nbytes = work_rows * stable_topk_blocks * torch.int32.itemsize
+    stable_count_nbytes = _stable_count_nbytes(work_rows, stable_topk_blocks)
     tie_counts = _scratch_view(
         scratch,
         offset_bytes=stable_offset,
@@ -3565,11 +3570,12 @@ def run(
             raise ValueError("index_ready must be recorded on the QSA plan device")
     with torch.cuda.device(binding.state.caps.device):
         main_stream = torch.cuda.current_stream()
-        stream.wait_event(index_ready)
+        # torch.compile drops Stream.wait_event; Event.wait stays in the graph.
+        index_ready.wait(stream)
         with torch.cuda.stream(stream):
             _run(binding, **inputs, selection_only=True)
             binding._selection_done.record(stream)
-        main_stream.wait_event(binding._selection_done)
+        binding._selection_done.wait(main_stream)
         result = _run_attention(
             binding,
             query=query,
