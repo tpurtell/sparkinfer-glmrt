@@ -501,8 +501,10 @@ def test_expert_partial_abi_and_ergo_rot_partial_validation() -> None:
     with pytest.raises(ValueError, match="check_nonfinite must be a bool"):
         ExpertPartial(8192, 8, "i8", rotated=True, check_nonfinite=1)  # type: ignore[arg-type]
 
+    with pytest.raises(ValueError, match="requires bf16"):
+        compile_ergo_exl3_rot_partial_aot(format="i6", fc2_dtype="fp16")
     # [N4] compile_ergo_exl3_rot_partial_aot accepts canonical formats only (no 'nvfp4' alias shim)
-    for bad_fmt in ("nvfp4", "i8r", "i6", "fp4", "invalid"):
+    for bad_fmt in ("nvfp4", "i8r", "fp4", "invalid"):
         with pytest.raises(ValueError, match="unsupported rotated Ergo EXL3 partial format"):
             compile_ergo_exl3_rot_partial_aot(format=bad_fmt)
 
